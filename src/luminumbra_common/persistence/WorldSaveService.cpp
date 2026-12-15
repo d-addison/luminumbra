@@ -2080,6 +2080,15 @@ bool WriteDurableRegionTemp(const std::filesystem::path& destination,
         }
     }
 
+    bool stable_write_time = false;
+    if (written_version) {
+        // Win32 can defer automatic last-write updates until the write handle
+        // closes. Set the completed write time while the staging file is still
+        // exclusive so that its version can be verified again after close.
+        FILETIME write_time{};
+        ::GetSystemTimeAsFileTime(&write_time);
+        stable_write_time = ::SetFileTime(file, nullptr, nullptr, &write_time) != 0;
+    }
     if (!Detail::FlushSavedFile(file)) {
         const DWORD error = ::GetLastError();
         ::CloseHandle(file);
@@ -2090,6 +2099,8 @@ bool WriteDurableRegionTemp(const std::filesystem::path& destination,
                      WindowsErrorMessage(error));
         return false;
     }
+    if (stable_write_time && !SavedInputFile::native_version(file, *written_version))
+        *written_version = {};
     if (identity) {
         BY_HANDLE_FILE_INFORMATION info{};
         if (!::GetFileInformationByHandle(file, &info) ||
@@ -2497,6 +2508,7 @@ WorldSaveService::SaveFactsScope*& ActiveFacts() {
 struct WrittenRegionDigest {
     MemberDigest digest;
     SavedInputFile::Version version{};
+    std::int64_t validation_started = 0;
     std::uint64_t observation_revision = 0;
 };
 
@@ -2611,7 +2623,11 @@ bool ReplaceMember(const std::filesystem::path& temp,
             std::equal(version.begin(), version.begin() + 6, written->version.begin())) {
             const auto root = destination.parent_path().parent_path().parent_path();
             if (auto* transaction = SaveTransaction::active_for(root))
-                transaction->remember_written_digest(destination, written->digest, version);
+                transaction->remember_written_digest(destination,
+                                                     written->digest,
+                                                     version,
+                                                     written->validation_started,
+                                                     written->observation_revision);
         }
     }
     report_snapshot_step("after-replace", destination);
@@ -3432,6 +3448,10 @@ bool WriteRegionFile(const std::filesystem::path& path,
     std::string admission_error;
     const auto root = path.parent_path().parent_path().parent_path();
     const auto* active = SaveTransaction::active_for(root);
+    if (active) {
+        written.validation_started = SaveTransaction::written_digest_validation_start();
+        written.observation_revision = snapshot_observation_revision();
+    }
     const bool admitted =
         active && DigestRegionRecords(path, records, written.digest, admission_error);
     std::filesystem::path temp_path;
@@ -3442,8 +3462,6 @@ bool WriteRegionFile(const std::filesystem::path& path,
         else
             ReclaimAbandonedStaging(staging);
     }
-    if (admitted)
-        written.observation_revision = snapshot_observation_revision();
     if (!WriteDurableRegionTemp(staging,
                                 bytes,
                                 temp_path,
@@ -4136,6 +4154,7 @@ struct WorldPersistenceInventory {
 
 WorldPersistenceInventory ReadWorldPersistenceInventory(const std::filesystem::path& save_dir,
                                                         const std::stop_token& stop,
+                                                        bool has_generation,
                                                         AuthorityReadBudget* budget = nullptr) {
     RefuseObsoleteWorldArtifacts(save_dir, budget);
     WorldPersistenceInventory inventory;
@@ -4213,6 +4232,11 @@ WorldPersistenceInventory ReadWorldPersistenceInventory(const std::filesystem::p
                                           Filesystem::GenericUtf8PathString(entry_path));
         }
     }
+    // An empty destination is a clean miss. Installed snapshot members may
+    // never supply an implicit revision, even if both controls were removed.
+    if (!has_generation && inventory.present &&
+        (!inventory.region_files.empty() || !SaveTransaction::active_for(save_dir)))
+        throw WorldPersistenceRefusal(WorldSaveService::kObsoleteTerrainMessage);
     return inventory;
 }
 
@@ -4234,15 +4258,19 @@ bool PublishTransactionManifest(const std::filesystem::path& save_dir,
     return WorldSaveService::write_member_bytes(save_dir, kManifest, bytes, errors);
 }
 
+nlohmann::json WorldManifest(bool indexed) {
+    return {{"schema", indexed ? kIndexedWorldManifestSchema : kWorldManifestSchema},
+            {"container", "LMR1"},
+            {"container_version", kRegionVersion},
+            {"terrainGenerationRevision", WorldSaveService::kTerrainGenerationRevision}};
+}
+
 bool WriteWorldManifest(const std::filesystem::path& manifest_path,
                         std::vector<std::string>* errors) {
     const detail::RegionFileWriteGuard transaction(manifest_path);
     const auto save_dir = manifest_path.parent_path().parent_path().parent_path();
     const auto* active = SaveTransaction::active_for(save_dir);
-    const nlohmann::json manifest = {
-        {"schema", active ? kIndexedWorldManifestSchema : kWorldManifestSchema},
-        {"container", "LMR1"},
-        {"container_version", kRegionVersion}};
+    const auto manifest = WorldManifest(active != nullptr);
 
     std::string bytes;
     if (!BoundedJsonDump(manifest, SavedInputLimits::kManifestBytes, bytes, 4)) {
@@ -4273,6 +4301,19 @@ bool WriteWorldManifest(const std::filesystem::path& manifest_path,
         return false;
     }
     return true;
+}
+
+bool MissingWorldControls(const std::filesystem::path& save_dir) {
+    return SavedInputFile(save_dir / "world_info.json").missing() &&
+           SavedInputFile(WorldSaveService::world_manifest_path(save_dir)).missing();
+}
+
+// A validated standalone save can start with a plant roster or an anchor
+// ledger, before any chunks exist. Indexed writers finalize their own envelope.
+bool EnsureStandaloneManifest(const std::filesystem::path& save_dir,
+                              std::vector<std::string>* errors) {
+    return !MissingWorldControls(save_dir) ||
+           WriteWorldManifest(WorldSaveService::world_manifest_path(save_dir), errors);
 }
 
 // Pure value parser shared by admission and clock restoration. Semantic diagnostics precede
@@ -4308,6 +4349,22 @@ bool ValidWeatherScheduleAnchor(const nlohmann::json& anchor) {
         Vec3(anchor.at(0).get<float>(), anchor.at(1).get<float>(), anchor.at(2).get<float>()));
 }
 
+// Metadata-only worlds and standalone chunk snapshots each need a generation
+// marker. Never infer a revision from the platform that is opening the save.
+std::string CheckTerrainGenerationRevision(const nlohmann::json& document) {
+    const auto revision = document.find("terrainGenerationRevision");
+    if (revision == document.end())
+        return WorldSaveService::kObsoleteTerrainMessage;
+    if (!revision->is_number_integer() || (!revision->is_number_unsigned() && *revision < 0))
+        return "corrupt terrain generation revision";
+    const auto value = revision->get<std::uint64_t>();
+    if (value < WorldSaveService::kTerrainGenerationRevision)
+        return WorldSaveService::kObsoleteTerrainMessage;
+    if (value > WorldSaveService::kTerrainGenerationRevision)
+        return "unsupported future terrain generation revision " + revision->dump();
+    return {};
+}
+
 // Metadata gate shared by load_world and member_digest. Returns an empty string when the file is
 // absent or valid, else the rejection message. Malformed JSON throws like before.
 std::string CheckMetadataValue(const nlohmann::json& metadata,
@@ -4330,6 +4387,8 @@ std::string CheckMetadataValue(const nlohmann::json& metadata,
             return "unsupported future world metadata container version " + version.dump();
         return "corrupt world metadata container version";
     }
+    if (const auto error = CheckTerrainGenerationRevision(metadata); !error.empty())
+        return error;
     const bool scheduled = version == kScheduledWeatherMetadataVersion;
     if (metadata.contains("weatherSchedule") != scheduled ||
         metadata.contains("weatherScheduleTick") != scheduled ||
@@ -4390,6 +4449,10 @@ std::string CheckMetadataVersionInput(const nlohmann::json& metadata) {
          metadata.at("container_version") != WorldSaveService::kContainerVersion &&
          metadata.at("container_version") != WorldSaveService::kIndexedMetadataVersion))
         return CheckMetadataValue(metadata);
+    if (metadata.contains("container_version") && metadata.at("container_version") != 1) {
+        if (const auto error = CheckTerrainGenerationRevision(metadata); !error.empty())
+            return error;
+    }
     if (auto seed_error = world::ValidateWorldSeedMetadata(metadata); !seed_error.empty())
         return seed_error;
     return world::ValidateTerrainMesherRevisionMetadata(metadata);
@@ -4441,7 +4504,7 @@ std::string CheckManifestValue(const nlohmann::json& manifest) {
             return "unsupported future world manifest container version " + version.dump();
         return "corrupt world manifest container version";
     }
-    return {};
+    return CheckTerrainGenerationRevision(manifest);
 }
 
 // Fingerprint of a region file's lod-0 record stream: records by ascending id, each as
@@ -4659,6 +4722,11 @@ public:
             m_ok = active->protect(relative_paths, errors);
             return;
         }
+        if (const char* error = PublicationFilesystem::SaveVolumeError(save_dir)) {
+            m_ok = false;
+            AddError(errors, error);
+            return;
+        }
         WorldSaveService::SaveFormat format;
         if (!journal_pending(save_dir) &&
             !WorldSaveService::read_save_format(save_dir, format, errors)) {
@@ -4828,17 +4896,19 @@ bool SnapshotMemberForRegionFile(const std::filesystem::path& region_file,
     return true;
 }
 
-bool VerifyRegionMembership(const std::filesystem::path& region_file,
-                            const std::vector<RegionRecord>& records,
+// Admit the save before opening a region, even for direct region readers.
+bool ReadVerifiedRegionFile(const std::filesystem::path& region_file,
+                            std::vector<RegionRecord>& records,
                             std::vector<std::string>* errors,
                             const SnapshotIndex* admitted_index = nullptr,
-                            bool* strict_water = nullptr) {
+                            bool* strict_water = nullptr,
+                            bool missing_allowed = true) {
     if (strict_water)
         *strict_water = false;
     std::filesystem::path save_dir;
     std::string relative;
     if (!SnapshotMemberForRegionFile(region_file, save_dir, relative))
-        return true;
+        return ReadRegionFile(region_file, records, errors, {}, missing_allowed);
     SnapshotIndex loaded;
     if (!admitted_index) {
         WorldSaveService::SaveFormat format;
@@ -4846,6 +4916,8 @@ bool VerifyRegionMembership(const std::filesystem::path& region_file,
             return false;
         admitted_index = &loaded;
     }
+    if (!ReadRegionFile(region_file, records, errors, {}, missing_allowed))
+        return false;
     if (admitted_index->generation == 0)
         return true;
     if (strict_water)
@@ -5105,6 +5177,14 @@ bool WorldSaveService::read_save_format(const std::filesystem::path& save_dir,
             return false;
         }
     }
+    if (metadata_missing && manifest_missing) {
+        try {
+            ReadWorldPersistenceInventory(save_dir, stop, false);
+        } catch (const std::exception& error) {
+            AddError(errors, error.what());
+            return false;
+        }
+    }
     SnapshotIndex index;
     if (!read_snapshot_index(save_dir, index, errors, stop))
         return false;
@@ -5160,9 +5240,7 @@ bool WorldSaveService::finalize_indexed_envelope(const std::filesystem::path& sa
                 return false;
         }
     }
-    const nlohmann::json manifest = {{"schema", kIndexedWorldManifestSchema},
-                                     {"container", "LMR1"},
-                                     {"container_version", kRegionVersion}};
+    const auto manifest = WorldManifest(true);
     std::string bytes;
     if (!BoundedJsonDump(manifest, SavedInputLimits::kManifestBytes, bytes, 4))
         return false;
@@ -5436,9 +5514,10 @@ bool ReadWeatherSchedule(const std::filesystem::path& save_dir,
         const auto error = CheckMetadataValue(metadata);
         if (!error.empty()) {
             AddError(errors,
-                     metadata.contains("weatherSchedule") ||
-                             metadata.contains("weatherScheduleTick") ||
-                             metadata.contains("weatherScheduleAnchor")
+                     error != WorldSaveService::kObsoleteTerrainMessage &&
+                             (metadata.contains("weatherSchedule") ||
+                              metadata.contains("weatherScheduleTick") ||
+                              metadata.contains("weatherScheduleAnchor"))
                          ? "Corrupt weather schedule metadata: " + error
                          : error);
             return false;
@@ -5811,6 +5890,8 @@ bool WorldSaveService::PreparedPlantWrite::publish(const std::filesystem::path& 
         return false;
     TransactionScope scope(save_dir, {}, errors, !m_identity_bytes.empty());
     if (!scope.ok())
+        return false;
+    if (!m_empty && !scope.engaged() && !EnsureStandaloneManifest(save_dir, errors))
         return false;
     const std::filesystem::path path = plant_entities_path(save_dir);
     const detail::RegionFileWriteGuard transaction(path);
@@ -6472,6 +6553,8 @@ bool WorldSaveService::save_active_regions(world::ActiveRegionLedger& ledger,
         return false;
     }
     try {
+        if (!artifacts && !scope.engaged() && !EnsureStandaloneManifest(save_dir, errors))
+            return false;
         const auto path = active_regions_path(save_dir);
         if (artifacts) {
             artifacts->create_directory(path.parent_path().parent_path());
@@ -7190,10 +7273,7 @@ bool WorldSaveService::read_container_records(const std::filesystem::path& regio
     const detail::SnapshotReadOwnership ownership;
     out_records.clear();
     std::vector<RegionRecord> raw_records;
-    if (!ReadRegionFile(region_file, raw_records, errors, {}, true)) {
-        return false;
-    }
-    if (!VerifyRegionMembership(region_file, raw_records, errors))
+    if (!ReadVerifiedRegionFile(region_file, raw_records, errors))
         return false;
     out_records.reserve(raw_records.size());
     for (const RegionRecord& raw : raw_records) {
@@ -7217,8 +7297,7 @@ bool WorldSaveService::read_region_chunks(const std::filesystem::path& region_fi
     out_chunks.clear();
     bool strict_water = false;
     std::vector<RegionRecord> raw_records;
-    if (!ReadRegionFile(region_file, raw_records, errors, {}, true) ||
-        !VerifyRegionMembership(region_file, raw_records, errors, nullptr, &strict_water)) {
+    if (!ReadVerifiedRegionFile(region_file, raw_records, errors, nullptr, &strict_water)) {
         return false;
     }
     for (const RegionRecord& record : raw_records) {
@@ -7258,8 +7337,8 @@ bool ReadAuthoritativeRegionChunks(const std::filesystem::path& region_file,
     }
     bool strict_water = false;
     std::vector<RegionRecord> raw_records;
-    if (!ReadRegionFile(region_file, raw_records, errors, {}, missing_allowed) ||
-        !VerifyRegionMembership(region_file, raw_records, errors, admitted_index, &strict_water)) {
+    if (!ReadVerifiedRegionFile(
+            region_file, raw_records, errors, admitted_index, &strict_water, missing_allowed)) {
         return false;
     }
     for (const RegionRecord& record : raw_records) {
@@ -7354,7 +7433,16 @@ bool WorldSaveService::upsert_container_records(const SaveOwnership&,
         const bool has_lod0 = std::any_of(records.begin(), records.end(), [](const auto& record) {
             return record.lod_level == 0;
         });
-        if (has_lod0 && SnapshotMemberForRegionFile(region_file, scoped_save_dir, scoped_member)) {
+        const bool world_region =
+            SnapshotMemberForRegionFile(region_file, scoped_save_dir, scoped_member);
+        // Far-only records bypass TransactionScope, but still belong to the
+        // same world and must never recreate a missing generation marker.
+        if (!has_lod0 && world_region && !SaveTransaction::active_for(scoped_save_dir)) {
+            SaveFormat format;
+            if (!read_save_format(scoped_save_dir, format, errors))
+                return false;
+        }
+        if (has_lod0 && world_region) {
             scope = std::make_unique<TransactionScope>(
                 scoped_save_dir, std::vector<std::string>{scoped_member}, errors);
             if (!scope->ok())
@@ -7402,6 +7490,8 @@ bool WorldSaveService::upsert_container_records(const SaveOwnership&,
             ReclaimAbandonedStaging(region_staging_path(region_file), true);
             return !scope || scope->commit(errors);
         }
+        if (world_region && !EnsureStandaloneManifest(scoped_save_dir, errors))
+            return false;
         return WriteRegionFile(region_file, raw_records, errors) &&
                (!scope || scope->commit(errors));
     } catch (const std::exception& e) {
@@ -9793,7 +9883,8 @@ bool WorldSaveService::AuthorityWindowReader::admit(const std::filesystem::path&
             throw std::runtime_error("unknown authority index status or envelope limit exceeded");
         const auto index = AuthorityEnvelopeIndex(envelope, budget);
         candidate->generation = index.generation;
-        auto inventory = ReadWorldPersistenceInventory(candidate->root, {}, &budget);
+        auto inventory =
+            ReadWorldPersistenceInventory(candidate->root, {}, envelope[0] || envelope[1], &budget);
         // Scratch peaks include the retained member prefix. Fix that prefix
         // order independently of filesystem directory enumeration.
         std::sort(inventory.region_files.begin(), inventory.region_files.end());
@@ -10106,10 +10197,8 @@ WorldSaveService::read_chunk(const std::filesystem::path& save_dir,
         const bool cached_region = region != nullptr;
         if (!region) {
             std::vector<RegionRecord> read_records;
-            if (!ReadRegionFile(path, read_records, &errors, {}, true))
+            if (!ReadVerifiedRegionFile(path, read_records, &errors, &admission->index))
                 return fail(errors.empty() ? "unreadable chunk region" : errors.front());
-            if (!VerifyRegionMembership(path, read_records, &errors, &admission->index))
-                return fail(errors.empty() ? "inconsistent snapshot" : errors.front());
             read_region = IndexChunkReadRegion(std::move(read_records));
             if (read_region.records.empty() && SavedInputFile(path).missing())
                 read_region = {};
@@ -10322,7 +10411,8 @@ bool WorldSaveService::load_world_impl(WorldStreamingState& state,
             (!manifest_missing && manifest.at("schema") == kIndexedWorldManifestSchema);
         if (!indexed && requires_index)
             return reject("inconsistent snapshot: index missing");
-        auto inventory = ReadWorldPersistenceInventory(save_dir, stop);
+        auto inventory =
+            ReadWorldPersistenceInventory(save_dir, stop, !metadata_missing || !manifest_missing);
         if (!inventory.directories_present)
             return false;
         auto& region_files = inventory.region_files;

@@ -94,6 +94,18 @@ class UploadBudgetWiring(unittest.TestCase):
         self.assertIn("SelectSurveyWaterfalls(", survey)
         self.assertIn("return WaterfallCrestDepth(*w, site);", survey)
 
+    def test_survey_rechecks_each_settled_target_before_waterfall_analysis(self):
+        survey = read(RENDERING / "SceneSurvey.cpp")
+        target = body(survey, "for (const SurveyTarget& t : targets)")
+        settled = target.index("if (!settle_uploads(")
+        guard = body(target[settled:], "if (capture_verdict)")
+        self.assertLess(guard.index("glfwGetFramebufferSize("), guard.index("JudgeCaptureSize("))
+        refusal = compact(body(guard, "if (!size.accepted)"))
+        self.assertIn("capture_verdict->mark_unmeasured(size.detail); return false;", refusal)
+        for operation in ("pipeline.waterfall_sheet_diagnostic(", "ClassifyWaterfallSheet(",
+                          "SceneSurveyWaterfall {}", "ScanFrame("):
+            self.assertLess(target.index(guard) + len(guard), target.index(operation), operation)
+
     def test_waterfall_survey_depth_probe_labels_the_unticked_session(self):
         survey = read(RENDERING / "SceneSurvey.cpp")
         self.assertEqual(survey.count("session was not ticked"), 1)

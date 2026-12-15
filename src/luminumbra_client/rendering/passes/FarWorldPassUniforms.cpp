@@ -30,6 +30,8 @@ void FarWorldPassUniforms::CacheLocations(GLuint program) noexcept {
     program_ = program;
     if (!program_)
         return;
+    records_ = glGetUniformLocation(program_, "u_farUseRecords");
+    using_records_ = false;
     ladder_ = glGetUniformLocation(program_, "u_farWorldLadder");
     bias_ = glGetUniformLocation(program_, "u_farRayBiasMeters");
     near_ = glGetUniformLocation(program_, "u_farClipNearRadius");
@@ -50,6 +52,8 @@ void FarWorldPassUniforms::Reset() noexcept {
     Refresh();
     if (!program_)
         return;
+    glProgramUniform1i(program_, records_, 0);
+    using_records_ = false;
     glProgramUniform1i(program_, ladder_, 0);
     glProgramUniform1f(program_, bias_, 0);
     glProgramUniform1i(program_, count_, 0);
@@ -82,6 +86,14 @@ bool FarWorldPassUniforms::Prepare(const FarWorldDrawCommand& command) noexcept 
         glProgramUniform1i(program_, count_, command.live_cell_count);
         first_ = false;
     }
+    if (using_records_ != command.use_draw_record) {
+        if (records_ < 0)
+            return false;
+        using_records_ = command.use_draw_record;
+        glProgramUniform1i(program_, records_, using_records_ ? 1 : 0);
+    }
+    if (using_records_)
+        return true;
     // Residency visits tier-contiguous V5 -> V1. Spacing, edge and radii are
     // tier invariants; every tile still uploads its exact origin/arrival spans.
     if (tier_edge_ != command.tile_edge_meters) {
@@ -89,17 +101,7 @@ bool FarWorldPassUniforms::Prepare(const FarWorldDrawCommand& command) noexcept 
         glProgramUniform1f(program_, edge_, tier_edge_);
         glProgramUniform1f(
             program_, outer_, static_cast<float>(command.horizontal_outer_clip_meters));
-        // Ineligible arrival records leave their finer radius at zero. Derive
-        // this tier invariant from the table so a later eligible tile in the
-        // same tier receives the correct clip-aware replacement radius.
-        float finer_radius = 0;
-        for (std::size_t tier = 2; tier <= World::kFarTierCount; ++tier) {
-            if (tier_edge_ == static_cast<float>(World::kFarTierTable[tier - 1].tile_edge_meters)) {
-                finer_radius = static_cast<float>(World::FarWantedRadiusMeters(tier - 1));
-                break;
-            }
-        }
-        glProgramUniform1f(program_, finer_outer_, finer_radius);
+        glProgramUniform1f(program_, finer_outer_, FarWorldFinerOuterRadius(tier_edge_));
         glProgramUniform1f(program_, bias_, static_cast<float>(command.view_ray_bias_meters));
     }
     glProgramUniform1i(program_, arrival_, command.arrival_eligible ? 1 : 0);

@@ -3401,6 +3401,13 @@ GameSession::PrepareWorldCreation(const WorldPreparationOptions& options,
     prepared->transient = options.transient_creation;
     if (stop.stop_requested())
         return prepared;
+    if (!prepared->transient) {
+        if (const char* error = Persistence::PublicationFilesystem::SaveVolumeError(
+                options.save_root / "worlds/saves")) {
+            prepared->error = error;
+            return prepared;
+        }
+    }
     if (name.size() > Persistence::SavedInputLimits::kWorldNameBytes ||
         seed.size() > Persistence::SavedInputLimits::kWorldSeedBytes) {
         prepared->error =
@@ -3544,6 +3551,10 @@ bool GameSession::AdoptCreatedWorld(WorldPreparation& prepared,
     const bool transient = prepared.transient;
     const auto worldPath = prepared.options.save_root / "worlds/saves" / metadata.worldId;
     if (!transient) {
+        if (const char* error = Persistence::PublicationFilesystem::SaveVolumeError(worldPath)) {
+            m_worldOpenError = error;
+            return false;
+        }
         try {
             Persistence::PublicationFilesystem::create_directories(worldPath.parent_path());
             if (artifacts)
@@ -3720,6 +3731,8 @@ GameSession::PrepareWorldLoad(const WorldPreparationOptions& options,
             worldId,
             stop,
             Persistence::SavedWorldValidation::DeferredToPreparation);
+        if (saved.pending_recovery && saved.error.empty())
+            saved.error = "World unavailable: snapshot recovery is pending.";
     }
     // Refusals ahead of preparation's validation still report saved-world damage first.
     const auto refuse_before_validation = [&](const std::string& message) {
@@ -5985,6 +5998,10 @@ bool GameSession::ReconcileWorldStateMetadataTo(const fs::path& save_dir,
         return false;
     if (bytes.empty())
         return true;
+    if (const char* error = Persistence::PublicationFilesystem::SaveVolumeError(save_dir)) {
+        LUMINUMBRA_CORE_ERROR("{}", error);
+        return false;
+    }
     // This session operation may create a new metadata-only destination.
     std::error_code directory_error;
     Persistence::PublicationFilesystem::create_directories(save_dir, directory_error);
@@ -6075,10 +6092,15 @@ bool GameSession::SaveWorldMetadataTo(const fs::path& save_dir,
                                       Persistence::CreatedWorldArtifacts* artifacts,
                                       const std::string* owner_bytes) const {
     if (FoliageStep::PersistencePending(*this) || !IsSimulationTickBoundary() || save_dir.empty() ||
-        !ClockConfigurationCompatible(save_dir) ||
         ((m_transientWorld || m_metadata.worldId.empty()) &&
          (m_activeRegionsEnabled || !m_renderCalendar)) ||
-        !m_worldUsable || !SavedPresetCompatible(save_dir))
+        !m_worldUsable)
+        return false;
+    if (const char* error = Persistence::PublicationFilesystem::SaveVolumeError(save_dir)) {
+        LUMINUMBRA_CORE_ERROR("{}", error);
+        return false;
+    }
+    if (!ClockConfigurationCompatible(save_dir) || !SavedPresetCompatible(save_dir))
         return false;
     std::string bytes;
     if (!PrepareWorldMetadataTo(save_dir, true, bytes, owner_bytes))
@@ -6172,7 +6194,9 @@ bool GameSession::PrepareWorldMetadataTo(const fs::path& save_dir,
             return true;
         }
         if (missing)
-            metadata = {{"container_version", Persistence::WorldSaveService::kContainerVersion}};
+            metadata = {{"container_version", Persistence::WorldSaveService::kContainerVersion},
+                        {"terrainGenerationRevision",
+                         Persistence::WorldSaveService::kTerrainGenerationRevision}};
         metadata.erase("renderCalendar");
         if (transient_owners && m_renderCalendar) {
             metadata["renderCalendar"] = WorldClock(0, *m_renderCalendar).calendar_metadata();
@@ -6219,6 +6243,7 @@ bool GameSession::PrepareWorldMetadataTo(const fs::path& save_dir,
     // Using nlohmann::json for robust saving
     nlohmann::json metadata_json = {
         {"container_version", Persistence::WorldSaveService::kContainerVersion},
+        {"terrainGenerationRevision", Persistence::WorldSaveService::kTerrainGenerationRevision},
         {"presetFormat", Persistence::kSavedPresetFormat},
         {"presetIdentity", Persistence::StableChecksum(m_savedPresetJson)},
         {"name", m_metadata.name},
@@ -6501,6 +6526,10 @@ bool GameSession::SaveWorldStateToImpl(const std::filesystem::path& save_dir,
                                        bool write_metadata) {
     ResetSaveWork(report);
     if (!m_worldUsable || FoliageStep::PersistencePending(*this)) {
+        return false;
+    }
+    if (const char* error = Persistence::PublicationFilesystem::SaveVolumeError(save_dir)) {
+        LUMINUMBRA_CORE_ERROR("{}", error);
         return false;
     }
     // Drain before lending session state to the worker: a one-worker pool must

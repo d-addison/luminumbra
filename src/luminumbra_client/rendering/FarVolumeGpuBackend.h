@@ -160,7 +160,7 @@ public:
     }
     // Single-record oracle; production uses DrawOwnedFarDrawRecords multi-draw.
     // Requires an uploaded record for this slot and an owned record pass.
-    // One pre-draw error read; draw errors belong to the end-of-pass drain.
+    // Tile errors belong to the end-of-pass drain.
     virtual bool DrawOwnedPooledTileRecord(const FarVolumePoolSlot& slot,
                                            std::int32_t index_count,
                                            std::uint32_t record_index) noexcept {
@@ -192,15 +192,14 @@ public:
         return cells.empty();
     }
     virtual void UnbindLiveOwnership() noexcept {}
-    // Consume pass errors after unbinding: errors that in-pass draw checks read after a draw, and
-    // the end-of-pass drain. Drivers without deferred error reporting return zero;
+    // Consume pass errors after unbinding. Drivers without deferred error reporting return zero;
     // a nonzero count invalidates the whole pass.
     virtual std::uint32_t TakeDrainedErrorCount() noexcept {
         return 0;
     }
     virtual void ReleaseLiveOwnership() noexcept {}
     // True only while a submission snapshot owns the draw state; tiles may then
-    // skip state queries until UnbindLiveOwnership, reading one error per draw.
+    // skip all state and error queries until UnbindLiveOwnership.
     virtual bool SubmissionStateOwned() const noexcept {
         return false;
     }
@@ -296,5 +295,52 @@ std::unique_ptr<FarVolumeGpuAllocation> UploadFarVolumeGpu(const FarVolumeRender
 // owned submissions restore it once in the driver's UnbindLiveOwnership.
 bool DrawFarVolumeGpu(const FarVolumeGpuAllocation& allocation,
                       FarVolumeGpuDriver& driver) noexcept;
+
+// Synchronous, ordered submission for both residency owners. A mixed pass
+// flushes its pooled prefix before the first immediate draw. Once the VAO and
+// tile-local SSBO ranges change, the remainder must use immediate draws too.
+// Counts are provisional until Finish and the owner's pass error drain succeed.
+class FarVolumeDrawBatch {
+public:
+    FarVolumeDrawBatch(FarVolumeGpuDriver& driver, const FarWorldPrepareDraw& prepare) noexcept
+        : driver_(driver)
+        , prepare_(prepare)
+        , staging_(prepare.allow_records && driver.SubmissionStateOwned() &&
+                   driver.BeginFarDrawRecords()) {}
+
+    bool Prepare(const FarVolumeGlAllocation& allocation, FarWorldDrawCommand& command) {
+        if (failed_ || !allocation.UsesDriver(driver_))
+            return false;
+        if (staging_ && allocation.pooled() && count_ < kFarDrawRecordCapacity) {
+            command.use_draw_record = true;
+            if (!prepare_(command))
+                return false;
+            std::uint32_t index = 0;
+            if (!driver_.AppendFarDrawRecord(allocation.pool_slot(),
+                                             MakeFarDrawRecordValues(command),
+                                             command.index_count,
+                                             index))
+                return false;
+            ++count_;
+            return true;
+        }
+        return Finish() && prepare_(command);
+    }
+
+    bool Finish() noexcept {
+        if (staging_ && count_ != 0) {
+            failed_ = !driver_.UploadFarDrawRecords() || !driver_.BindFarDrawRecordPass() ||
+                      !driver_.DrawOwnedFarDrawRecords();
+        }
+        staging_ = false;
+        return !failed_;
+    }
+
+private:
+    FarVolumeGpuDriver& driver_;
+    const FarWorldPrepareDraw& prepare_;
+    bool staging_, failed_ = false;
+    std::size_t count_ = 0;
+};
 
 } // namespace Luminumbra::Rendering

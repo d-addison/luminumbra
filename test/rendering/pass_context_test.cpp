@@ -3351,12 +3351,12 @@ TEST(PassContext, HeldWarmupFramePumpsFarSessionOnlyOnce) {
     EXPECT_FALSE(pipeline.render_uploads_settled());
     EXPECT_EQ(pumps, 2);
     const auto& diagnostic = pipeline.far_world_diagnostic();
-    ASSERT_TRUE(diagnostic.refresh_work);
+    const auto* refresh_work = diagnostic.refresh_work ? &*diagnostic.refresh_work : nullptr;
+    ASSERT_NE(refresh_work, nullptr);
     EXPECT_TRUE(diagnostic.source_failure.ok());
     // The held frame captured the source. Only the measured slice may sample it.
-    EXPECT_GT(diagnostic.refresh_work->capture_work, 0u);
-    EXPECT_LE(diagnostic.refresh_work->capture_work,
-              FarWorldSessionLimits(nullptr).operations_per_pump);
+    EXPECT_GT(refresh_work->capture_work, 0u);
+    EXPECT_LE(refresh_work->capture_work, FarWorldSessionLimits(nullptr).operations_per_pump);
 }
 
 TEST(PassContext, QualificationUploadsDrainBeforeDispatchAndTemporalHistory) {

@@ -418,10 +418,10 @@ FarWorldSubmitStats FarWorldHandoffRenderer::Submit(const std::array<double, 3>&
     struct Context {
         FarWorldHandoffRenderer& owner;
         const std::array<double, 3>& camera;
-        const FarWorldPrepareDraw& prepare;
+        FarVolumeDrawBatch batch;
         FarWorldSubmitStats& stats;
         std::size_t next_diagnostic = 0;
-    } context{*this, camera, prepare, stats};
+    } context{*this, camera, {*driver_, prepare}, stats};
     try {
         handoff_->VisitServingDraws(
             [](void* opaque, const FarVolumeDrawRecord& record) {
@@ -439,7 +439,9 @@ FarWorldSubmitStats FarWorldHandoffRenderer::Submit(const std::array<double, 3>&
                 }
                 command.live_cell_count =
                     static_cast<std::int32_t>(c.owner.ownership_.cells().size());
-                if (!c.prepare(command) || !DrawFarVolumeGpu(*allocation, *c.owner.driver_)) {
+                if (!c.batch.Prepare(*allocation, command) ||
+                    (!command.use_draw_record &&
+                     !DrawFarVolumeGpu(*allocation, *c.owner.driver_))) {
                     ++c.stats.refused;
                     return;
                 }
@@ -458,7 +460,7 @@ FarWorldSubmitStats FarWorldHandoffRenderer::Submit(const std::array<double, 3>&
         finish_submission(true);
         throw;
     }
-    finish_submission(false);
+    finish_submission(!context.batch.Finish());
     return stats;
 }
 const FarVolumeHandoff* FarWorldHandoffRenderer::Handoff() const {

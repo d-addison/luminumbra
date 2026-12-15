@@ -372,7 +372,7 @@ def validate(catalog: dict, root: Path) -> list[str]:
         require(frame_targets["p99_max_ms"] == 16.67 and frame_targets["reported_target_ms"] == 8.33
                 and frame_targets["foliage_draw_target_ms"] == 0.6, "accepted target values changed")
         source = local_file(root, "src/luminumbra_client/core/RuntimeScenarioConfig.h").read_text(encoding="utf-8")
-        discovered = set(re.findall(r'return scenario == "([^"]+)"', source))
+        discovered = set(re.findall(r'return scenario == ScenarioName::(\w+);', source))
         require(NON_VISUAL_SELECTORS <= discovered,
                 "non-visual selector exemption names a selector the client no longer defines")
         selectors = discovered - NON_VISUAL_SELECTORS

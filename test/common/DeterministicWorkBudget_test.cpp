@@ -67,6 +67,25 @@ std::vector<Chunk*> ReferenceRenderableScan(const Systems::SHIELD_WorldSystem& w
     return reference;
 }
 
+// A sparse stage repeats one timer value at its top ranks. lower * (1 - w) + upper * w rounds
+// 0.000775 at the 600-tick p99 rank one ulp above itself, so p99 exceeded the maximum and the
+// capture tool refused the distribution as unsorted.
+TEST(DeterministicWorkBudget, SimBudgetPercentilesStayOrderedForEqualTopSamples) {
+    using luminumbra::simulation::SimBudgetStage;
+    SimBudgetTelemetry telemetry;
+    telemetry.SetEnabled(true);
+    for (std::uint64_t tick = 1; tick <= 600; ++tick)
+        telemetry.Record(SimBudgetStage::Fire, tick, 0, 0.000775);
+    const auto summary = telemetry.Summarize(SimBudgetStage::Fire);
+    EXPECT_EQ(summary.p50_ms, 0.000775);
+    EXPECT_EQ(summary.p95_ms, 0.000775);
+    EXPECT_EQ(summary.p99_ms, 0.000775);
+    EXPECT_EQ(summary.max_ms, 0.000775);
+    EXPECT_LE(summary.p50_ms, summary.p95_ms);
+    EXPECT_LE(summary.p95_ms, summary.p99_ms);
+    EXPECT_LE(summary.p99_ms, summary.max_ms);
+}
+
 TEST(DeterministicWorkBudget, RenderableViewReusesIdleStorageAndMatchesResidentOrder) {
     Systems::SHIELD_WorldSystem world(nullptr, nullptr, FlatWorkBudgetTerrain(), 1337);
     EXPECT_TRUE(world.renderable_chunks_view().empty());
