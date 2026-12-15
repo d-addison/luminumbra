@@ -159,6 +159,10 @@ water field independently of the composite. Revision-17 identities
 (`76ed4b4f10779f45` enabled, `55226f4e073e8f0c` off) fail admission.
 The cursor metadata and the byte encodings of valid world hashes stay unchanged.
 
+Revision 18 (issue #471) removes streamed residency from idle ledger retention.
+Peer and replay admission reject revision-17 identities (`76ed4b4f10779f45`
+enabled, `55226f4e073e8f0c` off).
+
 Revision 11 (issue #1514) replaces the regional weather producer with slow,
 spatially coherent lattice noise and gates Snow on the cold season; page bytes keep their
 format. Revision 10 (issue #1331) applies in both region modes. Crop births
@@ -175,17 +179,15 @@ identify as `55226f4e073e8f0c`. Earlier enabled identities `342142f30fc7d753`,
 replay envelopes, checkpoints and Hello fields carry the changed identities
 without a codec change. World, water, foliage and field state projections are unchanged.
 
-Historical saves continue through the existing validated readers, not a historical
-simulation lane: admitted saves resume under the current enabled rules. Existing
-owner stamps, field sections, water grids, Q32 debt and cursors supply continuation;
-no new durable state or save version is introduced. Invalid continuation still
+Save metadata and manifests require [authority rules revision 18](@ref simulation-authority-compatibility).
+Admitted saves resume from existing owner stamps, field sections, water grids,
+Q32 debt and cursors. Invalid continuation still
 refuses before adoption. Water resumes at the restored clock without catch-up.
 The explicitly disabled path retains the legacy consumers and water policy.
 The parameterised 3,600-tick budget parity coverage retains its existing
 three passes per region mode; it is not duplicated in sanitizer shards.
 
-The continuation boundary is covered by the following registered regressions;
-native execution of this coverage remains pending:
+The following regressions cover the continuation boundary.
 
 | Regression | Boundary pinned |
 | --- | --- |

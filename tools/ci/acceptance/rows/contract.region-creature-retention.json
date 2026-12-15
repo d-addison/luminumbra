@@ -24,7 +24,7 @@
     },
     {
       "kind": "ctest",
-      "ref": "GameSessionHeadlessWorldTest.IdleRetentionMatchesWorkAndAllResidentOwnership"
+      "ref": "GameSessionHeadlessWorldTest.IdleRetentionUsesWorkRegardlessOfStreamedResidency"
     },
     {
       "kind": "ctest",

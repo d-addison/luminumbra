@@ -1534,10 +1534,10 @@
       "source": "Luminumbra test fixtures"
     },
     {
-      "bytes": 270,
+      "bytes": 302,
       "license": "MIT",
       "path": "test/fixtures/saves/revision6-hills/world_info.json",
-      "sha256": "6b171b2989cd34a13672bc49e6883451aa2127f8c1a145459f0262d6ba7803e5",
+      "sha256": "e7f96be0daf222d50a012b0af4b333ee586a046345d7708a299e02a5e28bc36d",
       "source": "Luminumbra test fixtures"
     },
     {

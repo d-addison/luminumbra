@@ -134,8 +134,6 @@ public:
     // Test overrides for individual authority consumers. Production selects the
     // negotiated regional profile; these overrides are never shipping settings.
     struct AuthorityProfileOptions {
-        // Residency eviction remains separate from regional cadence activation.
-        bool residency_free_eviction = false;
         bool regional_water = false;
         bool simulation_host_integration = false;
         bool elapsed_consumers = false;
@@ -237,7 +235,7 @@ public:
         std::uint64_t simulation_tick = 0;
         std::uint64_t world_revision = 0;
         bool active_regions = true;
-        bool regional_water = false;
+        bool regional_water = true;
         bool aether_state = false;
         bool job_system_available = false;
         bool transient_creation = false;
@@ -790,7 +788,7 @@ public:
     // Noclip and invalid inputs preserve the last valid input and committed anchor.
     void SetLocalPlayerSimulationPosition(const Vec3& feet, bool walking);
     void SetReplicatedSimulationAnchors(std::vector<Vec3> anchors);
-    // Dormant host wiring shares the ownership profile until negotiated activation.
+    // Production uses the same active-region gate for host physics and fixed-tick water.
     [[nodiscard]] bool SimulationHostIntegrationEnabled() const {
         return m_activeRegionsEnabled && m_authorityProfile.simulation_host_integration;
     }
@@ -891,6 +889,9 @@ public:
     std::filesystem::path GetSaveRootPath() const;
 
 private:
+    [[nodiscard]] bool RegionalWaterEnabled() const {
+        return m_activeRegionsEnabled && m_authorityProfile.regional_water;
+    }
     // Advances regional water for one fixed tick; a no-op with active regions off.
     void UpdateRegionalWaterFromSimulation();
     struct AuthorityProfileTag {};

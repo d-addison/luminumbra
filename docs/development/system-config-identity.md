@@ -195,6 +195,9 @@ revision-8 identity `bafe22eabc5fc385` refuse peer and replay admission before
 advancement. Historical replay parsing remains available for inspection. Older regional saves
 without a creature binding validate the roster against the resolved policy
 before adoption. Bound ledgers also require matching content on reload.
+advancement. Historical replay parsing remains available for inspection. Save
+metadata and region manifests require [authority rules revision 18](@ref simulation-authority-compatibility).
+World-state, water and replay checkpoint encodings remain unchanged.
 
 The current vectors in `SystemConfig_test.cpp` cover the complete encoding
 (339 bytes off, 359 bytes enabled): the 297-byte registry/session prefix with the
@@ -510,4 +513,4 @@ water fields reports `water/cursor`. Unknown shapes report `water`.
 A mismatched Hello is terminal before simulation, input admission, checkpoint
 comparison or replay publication. Pending connected handshakes and transient send
 refusals remain retryable without duplicate Hello transmission. This changes no
-Hello, checkpoint, replay, configuration or save layout.
+Hello, checkpoint, replay or configuration layout.
