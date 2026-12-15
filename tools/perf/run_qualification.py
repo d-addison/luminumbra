@@ -81,7 +81,7 @@ CANONICAL_SURFACE_SCRIPT = 'tools/perf/fixtures/surface-flight.traversal'
 # AC8 commits their scripts and binds them here.
 BOUND_TRAVERSAL_SCRIPTS = {'surface-flight': CANONICAL_SURFACE_SCRIPT}
 BOUND_TRAVERSAL_SHA256 = {
-    'surface-flight': 'ea0606eecc7905b863edee2cc6e24b42ac6ad06cd40085c209c9d27ac3bfb7af',
+    'surface-flight': 'a65bd935d83b363db40c57b5cf5bb34f48538446788912c816e758c4889b81c6',
 }
 
 

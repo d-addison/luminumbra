@@ -112,7 +112,7 @@ if("${CMAKE_CXX_COMPILER_ID}" STREQUAL "MSVC")
             set_source_files_properties(FastSIMD/FastSIMD_Level_SSE41.cpp PROPERTIES COMPILE_FLAGS "/arch:SSE2")
             set_source_files_properties(FastSIMD/FastSIMD_Level_SSE42.cpp PROPERTIES COMPILE_FLAGS "/arch:SSE2")
         endif()
-        set_source_files_properties(FastSIMD/FastSIMD_Level_AVX2.cpp PROPERTIES COMPILE_FLAGS "/arch:AVX2")
+        set_source_files_properties(FastSIMD/FastSIMD_Level_AVX2.cpp PROPERTIES COMPILE_FLAGS "/arch:AVX2 /fp:precise")
         set_source_files_properties(FastSIMD/PreciseAVX.cpp PROPERTIES
             COMPILE_FLAGS "/arch:AVX2 /fp:precise /GL-")
         set_source_files_properties(FastSIMD/FastSIMD_Level_AVX512.cpp PROPERTIES COMPILE_FLAGS "/arch:AVX512")
@@ -138,7 +138,13 @@ elseif("${CMAKE_CXX_COMPILER_ID}" STREQUAL "Clang" OR "${CMAKE_CXX_COMPILER_ID}"
         set_source_files_properties(FastSIMD/FastSIMD_Level_SSSE3.cpp PROPERTIES COMPILE_FLAGS "-mssse3")
         set_source_files_properties(FastSIMD/FastSIMD_Level_SSE41.cpp PROPERTIES COMPILE_FLAGS "-msse4.1")
         set_source_files_properties(FastSIMD/FastSIMD_Level_SSE42.cpp PROPERTIES COMPILE_FLAGS "-msse4.2")
-        set_source_files_properties(FastSIMD/FastSIMD_Level_AVX2.cpp PROPERTIES COMPILE_FLAGS "-mavx2 -mfma")
+        # Keep the product grouping in InterpQuintic on the world generation
+        # backend. FastSIMD's explicit FMA instructions remain enabled.
+        if(MSVC)
+            set_source_files_properties(FastSIMD/FastSIMD_Level_AVX2.cpp PROPERTIES COMPILE_FLAGS "/arch:AVX2 /fp:precise")
+        else()
+            set_source_files_properties(FastSIMD/FastSIMD_Level_AVX2.cpp PROPERTIES COMPILE_FLAGS "-mavx2 -mfma -fno-associative-math")
+        endif()
         # Source options follow FastNoise's -ffast-math target option. Disable
         # approximate rewrites and LTO for this boundary, retaining the existing
         # operation ordering and explicit FMA in every noise generator.

@@ -51,6 +51,7 @@ class WaterSystem;
 class WeatherSystem;                               // Weather-driven rain passthrough.
 inline constexpr int kSurfaceSamplingRevision = 2; // Complete material and activation sampling.
 inline constexpr int kClimateTerrainRevision = 3;
+inline constexpr int kCaveRoofTerrainRevision = 4;
 struct TerrainGenParams {
     // The preset load result carries its immutable inputs through parameter
     // adoption (including GameSession create/open). Null retains direct loading.
@@ -584,6 +585,8 @@ public:
     }
 
     // ---  structures ---
+    // True if a generated structure stamps any corner of this one-metre XZ cell.
+    bool StructureOccupiesSurfaceCell(int x, int z) const;
     bool structures_enabled() const {
         return m_structures_enabled;
     }
