@@ -2430,6 +2430,13 @@ target_link_libraries(audio_disabled_test PRIVATE
     glm
 )
 
+# Exercise the smoke's manifest reader without linking a renderer or creating a window.
+add_executable(far_horizon_stations_test client/FarHorizonStations_test.cpp
+    ../src/luminumbra_client/core/scenarios/FarHorizonStations.cpp)
+target_include_directories(far_horizon_stations_test PRIVATE ../src/luminumbra_client)
+target_link_libraries(far_horizon_stations_test PRIVATE gtest_main nlohmann_json)
+luminumbra_configure_first_party_target(far_horizon_stations_test)
+
 # Capture pinning and size admission are pure policies without a GL dependency.
 add_executable(capture_size_policy_test rendering/capture_size_policy_test.cpp)
 target_include_directories(capture_size_policy_test PRIVATE ../src/luminumbra_client)
@@ -2898,6 +2905,7 @@ set(LUMINUMBRA_GTEST_TARGETS
     audio_disabled_test
     capture_scale_test
     capture_size_policy_test
+    far_horizon_stations_test
     isolation_config_test
 )
 

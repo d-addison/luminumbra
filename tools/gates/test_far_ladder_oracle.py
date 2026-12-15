@@ -10,7 +10,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from far_ladder_oracle import (ArtifactError, IDENTITY, SNAPSHOT_FIELDS, TIER_COUNTERS,
-                               legacy_count, read_artifact, validate_artifact, wanted_tiles)
+                               legacy_count, read_artifact, validate_artifact,
+                               validate_manifest, wanted_tiles)
 
 
 def fixture(mode="ladder", mixed=False, camera=(-512.0, 12.0, 1024.0)):
@@ -138,6 +139,143 @@ def required_station_fixture(mode="ladder"):
         a["stations"].append(row)
     a["expected_stations"] = 5
     return a
+
+
+def manifest_fixture(horizon_x=32):
+    a = required_station_fixture()
+    a["world_seed"] = 424242
+    for row in a["stations"]:
+        row["kind"] = "fixed"
+    manifest = dict(schema="luminumbra.farlod_stations.v1", world_preset="fixture",
+                    seed=424242, stations=[])
+    for index, (kind, y) in enumerate((("deep-interior", -48), ("horizon-16km", 120))):
+        name = "custom-" + kind
+        x = horizon_x if kind == "horizon-16km" else 32
+        pose = dict(x=x, y=y, z=-32, yaw=0, pitch=0)
+        manifest["stations"].append(dict(name=name, kind=kind, pose=pose))
+        row = fixture(camera=(x, y, -32))["stations"][0]
+        row.update(name=name, kind=kind, requested_pose=pose.copy())
+        s = row["snapshot"]
+        s["frame_id"] = 14 + index
+        if kind == "horizon-16km":
+            # +X endpoint at (16416,-32) lies in tile (5,2,-1).
+            tile = next(t for t in s["tiles"] if t["desired"]["key"] == [5, 2, -1])
+            tile.update(state="Uploaded", terrain_indices=3)
+            tier = s["tiers"][4]
+            tier.update(draws=1, indices=3, uploaded_pairs=1, empty_pairs=tier["empty_pairs"]-1)
+            s.update(submission_occurred=True, draws=1, indices=3)
+            row["horizon_control"] = dict(radius_m=16384, below_horizon_pixels=1000,
+                below_horizon_sky_pixels=19, void_cluster_count=0, band_resolved=True,
+                band_pixels=1000, band_sky_pixels=19, band_void_cluster_count=0,
+                far_attributable_sliver_px=142)
+        a["stations"].append(row)
+    a["expected_stations"] = len(a["stations"])
+    return a, manifest
+
+
+class ManifestTests(unittest.TestCase):
+    def test_manifest_requires_fixed_and_discovered_stations(self):
+        artifact, manifest = manifest_fixture()
+        self.assertTrue(validate_artifact(artifact, manifest=manifest)["LadderChecked"])
+        for fault in ("missing", "renamed", "wrong-kind", "pose", "custom-manifest",
+                      "wrong-preset", "wrong-seed", "missing-fixed", "reordered"):
+            a, m = copy.deepcopy((artifact, manifest))
+            row = a["stations"][5]
+            if fault == "missing":
+                del a["stations"][5]
+                a["expected_stations"] -= 1
+            if fault == "missing-fixed":
+                del a["stations"][2]
+                a["expected_stations"] -= 1
+            if fault == "renamed": row["name"] = "other"
+            if fault == "wrong-kind": row["kind"] = "arch"
+            if fault == "pose":
+                row["camera"]["world_y"] += 1
+                row["snapshot"]["camera"][1] += 1
+            if fault == "custom-manifest": m["stations"][0]["pose"]["yaw"] = -90
+            if fault == "wrong-preset": m["world_preset"] = "other"
+            if fault == "wrong-seed": m["seed"] += 1
+            if fault == "reordered": m["stations"].reverse()
+            with self.subTest(fault=fault), self.assertRaisesRegex(ArtifactError, "manifest"):
+                validate_artifact(a, manifest=m)
+
+    def test_manifest_pose_all_axes_and_exact_request(self):
+        for field in ("world_x", "world_y", "world_z", "yaw_degrees", "pitch_degrees"):
+            a, m = manifest_fixture()
+            row = a["stations"][5]
+            row["camera"][field] += 0.06
+            with self.subTest(field=field), self.assertRaisesRegex(ArtifactError, "manifest pose"):
+                validate_artifact(a, manifest=m)
+        a, m = manifest_fixture()
+        a["stations"][5]["camera"]["yaw_degrees"] = 360.01
+        validate_artifact(a, manifest=m)
+        m["stations"][0]["pose"]["y"] += 0.001
+        with self.assertRaisesRegex(ArtifactError, "manifest"):
+            validate_artifact(a, manifest=m)
+
+    def test_invalid_manifests_and_name_only_bypass(self):
+        a, m = manifest_fixture()
+        for mutation in (lambda s: s.clear(), lambda s: s.append(s[0]),
+                         lambda s: s[0].update(kind="unknown"), lambda s: s[0].update(name="../escape"),
+                         lambda s: s[0].update(name="elevated"), lambda s: s[0]["pose"].update(x=True),
+                         lambda s: s[0]["pose"].update(yaw=float("nan")),
+                         lambda s: s[0]["pose"].update(pitch=90), lambda s: s[0]["pose"].pop("z")):
+            bad = copy.deepcopy(m)
+            mutation(bad["stations"])
+            with self.assertRaises(ArtifactError):
+                validate_artifact(a, manifest=bad)
+        with self.assertRaisesRegex(ArtifactError, "manifest"):
+            validate_artifact(a, required_stations=[row["name"] for row in a["stations"]])
+
+    def test_manifest_cannot_request_unrepresentable_camera(self):
+        _, manifest = manifest_fixture()
+        manifest["stations"][0]["pose"]["x"] = 8388607.75
+        with self.assertRaisesRegex(ArtifactError, "precision"):
+            validate_manifest(manifest)
+
+    def test_outer_tile_just_touching_from_outside_cannot_cover_inward_band(self):
+        # At the origin, tile (5,2,-1) starts at 16384. A draw there alone
+        # provides no geometry on the inner side of the horizon.
+        artifact, manifest = manifest_fixture(horizon_x=0)
+        with self.assertRaisesRegex(ArtifactError, "missing outer draw"):
+            validate_artifact(artifact, manifest=manifest)
+
+    def test_16km_control_rejects_short_radius_empty_edge_sky_seam_and_sliver(self):
+        for field, bad in (("radius_m", 16383), ("below_horizon_pixels", 0),
+                           ("below_horizon_sky_pixels", 20), ("void_cluster_count", 1),
+                           ("band_resolved", False), ("band_pixels", 0), ("band_sky_pixels", 20),
+                           ("band_void_cluster_count", 1), ("far_attributable_sliver_px", 143)):
+            a, m = manifest_fixture()
+            a["stations"][-1]["horizon_control"][field] = bad
+            with self.subTest(field=field), self.assertRaisesRegex(ArtifactError, "horizon control"):
+                validate_artifact(a, manifest=m)
+        a, m = manifest_fixture()
+        row = a["stations"][-1]
+        row["snapshot"] = fixture(camera=(32, 120, -32))["stations"][0]["snapshot"]
+        row["snapshot"]["frame_id"] = 15
+        with self.assertRaisesRegex(ArtifactError, "horizon control"):
+            validate_artifact(a, manifest=m)
+        a, m = manifest_fixture()
+        row = a["stations"][-1]
+        row["ladder"]["resident_tiles"].remove([5, 2, -1])
+        with self.assertRaisesRegex(ArtifactError, "missing_expected"):
+            validate_artifact(a, manifest=m)
+
+    def test_cli_manifest_mismatch(self):
+        with tempfile.TemporaryDirectory() as d:
+            artifact = Path(d) / "artifact.json"
+            manifest = Path(d) / "manifest.json"
+            a, m = manifest_fixture()
+            artifact.write_text(json.dumps(a), encoding="utf-8")
+            cmd = [sys.executable, "-B", str(Path(__file__).with_name("far_ladder_oracle.py")),
+                   "validate", str(artifact), "--manifest", str(manifest)]
+            manifest.write_text(json.dumps(m), encoding="utf-8")
+            subprocess.run(cmd, check=True, capture_output=True)
+            m["stations"][0]["pose"]["x"] += 1
+            manifest.write_text(json.dumps(m), encoding="utf-8")
+            result = subprocess.run(cmd, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("manifest", result.stderr)
 
 
 class HorizonValidatorTests(unittest.TestCase):
@@ -528,6 +666,15 @@ class SessionValidatorTests(unittest.TestCase):
             tile["built_span"] = [(-320 // edge) * edge, ((128 + edge - 1) // edge) * edge]
         return artifact
 
+    def test_smoke_starts_clock_after_pose_and_excludes_untimed_frames(self):
+        core = Path(__file__).resolve().parents[2] / "src/luminumbra_client/core"
+        drive = (core / "ScenarioRunnerDrive.cpp").read_text(encoding="utf-8")
+        capture = (core / "ScenarioRunnerCapture.cpp").read_text(encoding="utf-8")
+        self.assertLess(drive.index("ApplyFarLodHorizonCamera("),
+                        drive.index("farlod_horizon_station_started_at ="))
+        self.assertLess(capture.index("farlod_horizon_timed_station == farlod_horizon_applied_station"),
+                        capture.index("farlod_horizon_station_started_at"))
+
     def test_native_gate_dispatch_preserves_mode_requirements(self):
         gate = Path(__file__).with_name("validate-engine-frontier.ps1").read_text(encoding="utf-8")
         start = gate.index("function Test-FarLodHorizon {")
@@ -536,6 +683,15 @@ class SessionValidatorTests(unittest.TestCase):
         self.assertIn('Assert-FarHorizonV2Artifact -Path', body)
         self.assertIn('-Renderer ($FarWorldRenderer.ToLowerInvariant())', body)
         self.assertIn('if ($wantLadder) {', body)
+        self.assertLess(body.index('far_horizon_manifest.py'), body.index('Invoke-Checked'))
+        self.assertIn('--preset $preset --out $manifest', body)
+        self.assertIn('@("--station-manifest", $manifest)', body)
+        self.assertIn(') + $stationArgs)', body)
+        self.assertIn('-Manifest $manifest', body)
+        self.assertIn('"--hidden-window"', body)
+        self.assertIn('"--no-audio"', body)
+        facade = Path(__file__).with_name("far-ladder-oracle.ps1").read_text(encoding="utf-8")
+        self.assertIn('@("--manifest", $Manifest)', facade)
         self.assertIn('$station.snapshot.authority_kind -cne "session"', body)
         self.assertIn('Assert-FarHorizonLegacyCompatibility -SelectedEvidence $oracleResult', body)
         for check in ('Assert-FarLodHorizonStationCoverage', 'oracle.legacy.$counter',

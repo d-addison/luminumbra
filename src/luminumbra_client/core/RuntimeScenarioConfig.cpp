@@ -478,6 +478,13 @@ ParseRuntimeScenarioConfig(int argc, char* argv[], const std::filesystem::path& 
     config.persistence_session_dir =
         GetCommandLineOption(argc, argv, "--persistence-session-dir", "");
     config.world_preset = GetCommandLineOption(argc, argv, "--world-preset", "");
+    if (HasCommandLineOption(argc, argv, "--station-manifest")) {
+        config.station_manifest = GetCommandLineOption(argc, argv, "--station-manifest", "");
+        if (!config.farlod_horizon_smoke() || config.station_manifest.empty()) {
+            throw std::invalid_argument(
+                "--station-manifest requires farlod_horizon_smoke and a path");
+        }
+    }
     if (config.perf_lever_timing()) {
         config.world_preset = "flat_lands";
         config.no_ui = true;
