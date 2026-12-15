@@ -1,9 +1,11 @@
+#include "../support/SystemConfigVariants.h"
 #include "../support/UniqueTempPath.h"
 #include "../support/WorldgenTestData.h"
 #include "luminumbra_common/core/JobSystem.h"
 #include "luminumbra_common/core/Log.h"
 #include "luminumbra_common/core/LogDispatcherSink.h"
 #include "luminumbra_common/net/LockstepSession.h"
+#include "luminumbra_common/net/ReplicationAdmission.h"
 #include "luminumbra_common/persistence/ReplacementOutputFile.h"
 #include "luminumbra_common/persistence/SaveTransaction.h"
 #include "luminumbra_common/persistence/SavedInputFile.h"
@@ -313,6 +315,107 @@ protected:
         options.root = root.string();
     }
 };
+
+class SimulationContentAdmission : public ReplayModeAdmission {
+protected:
+    Luminumbra::TestSupport::SpeciesIdentityFixture content;
+
+    void SetUp() override {
+        ReplayModeAdmission::SetUp();
+        options.root = content.Root().string();
+        options.ticks = 1;
+        auto preset = content.Preset();
+        preset["generation_params"]["terrain"]["surface_sampling_revision"] = 1;
+        options.preset_json_override = preset.dump();
+        const auto sim = content.Root() / "data/common/sim";
+        fs::create_directories(sim);
+        std::ofstream policy(sim / "distant_policy.json");
+        policy << R"({"schema":"luminumbra.distant_policy.v1","creature_species":{},
+            "population":{"max_creatures":4,"max_per_species":3,"max_per_region":2}})";
+        policy.close();
+        ASSERT_TRUE(policy.good());
+    }
+};
+
+TEST_F(SimulationContentAdmission, PeersAndPlaybackRequireTheRecordedContentBeforeBoot) {
+    namespace net = Luminumbra::Net;
+    using replay::ConfigurationRefusal;
+    ASSERT_EQ(RunRecord(options), 0) << logs.str();
+    const auto recording = replay::ReadReplay(options.record_path);
+    ASSERT_TRUE(recording.has_value());
+    if (!recording)
+        return;
+    const auto& header = recording->header;
+    const auto host = RuntimeHelloFrom(options);
+    ASSERT_EQ(header.system_config_identity, host.system_config_identity);
+    ASSERT_EQ(header.preset_content_hash, host.preset_content_hash);
+    ASSERT_FALSE(header.preset_content_hash.empty());
+
+    ConfigurationRefusal refusal{};
+    auto incompatible = header;
+    incompatible.system_config_identity.clear();
+    EXPECT_FALSE(ReplayRunnerConfigFrom(options, incompatible, &refusal));
+    EXPECT_EQ(refusal, ConfigurationRefusal::IncompatibleConfiguration);
+    for (const bool match : {false, true}) {
+        SCOPED_TRACE(match);
+        content.Write("deer.json",
+                      match ? content.OriginalBytes()
+                            : R"({"id":"deer","brain":{"wander_weight":0.9}})");
+        const auto peer = RuntimeHelloFrom(options);
+        ASSERT_EQ(peer.system_config_identity, host.system_config_identity);
+        ASSERT_FALSE(peer.preset_content_hash.empty());
+        EXPECT_EQ(peer.preset_content_hash == host.preset_content_hash, match);
+        const auto frame = net::EncodeHello(peer);
+        net::LockstepConfig config;
+        config.seed = host.seed;
+        config.preset = host.preset;
+        config.system_config_identity = header.system_config_identity;
+        config.preset_content_hash = header.preset_content_hash;
+        auto [local, remote] = net::MakeLoopbackPair();
+        ASSERT_TRUE(remote->SendFrame(frame));
+        net::LockstepSession lockstep(config, local.get(), {});
+        EXPECT_EQ(lockstep.Handshake(), match);
+        EXPECT_EQ(lockstep.AgreedTick(), 0u);
+
+        net::ReplicationAdmissionState admission(
+            net::ReplicationAdmissionRole::Host, host, peer.client_id);
+        admission.Begin(0);
+        if (admission.OnFrame(frame, net::FrameDelivery::Reliable) ==
+            net::ReplicationAdmissionAction::SendAck) {
+            admission.OnAckSendResult(true);
+        }
+        EXPECT_EQ(admission.admitted(), match);
+        EXPECT_EQ(admission.failed(), !match);
+
+        EXPECT_EQ(ReplayRunnerConfigFrom(options, header, &refusal).has_value(), match);
+        EXPECT_EQ(refusal,
+                  match ? ConfigurationRefusal::None
+                        : ConfigurationRefusal::SimulationContentIdentityMismatch);
+        logs.str("");
+        EXPECT_EQ(RunReplay(options), match ? 0 : 1) << logs.str();
+        if (match) {
+            EXPECT_EQ(Artifact().at("passed"), true);
+        } else {
+            EXPECT_NE(logs.str().find("simulation content identity mismatch"), std::string::npos)
+                << logs.str();
+            EXPECT_FALSE(fs::exists(options.artifact_path));
+            EXPECT_EQ(logs.str().find("Water resolution wired:"), std::string::npos);
+        }
+    }
+}
+
+TEST_F(SimulationContentAdmission, DisabledRegionsPreserveHelloAndReplayIdentityBytes) {
+    options.systems_config_override = luminumbra::core::SystemConfig::FromJsonString(
+        R"({"sim":{"active_regions":{"enabled":false}}})");
+    const auto hello = Luminumbra::Net::EncodeHello(RuntimeHelloFrom(options));
+    ASSERT_EQ(RunRecord(options), 0) << logs.str();
+    // Two consecutive little-endian length-prefixed identities, with the new-world
+    // calendar and the original preset/species hash, even with an authored policy.
+    const std::string pinned = std::string("\x10\0\0\0", 4) + "00ada289355652b6" +
+                               std::string("\x10\0\0\0", 4) + "a6863d1779c2f6b9";
+    EXPECT_NE(std::string(hello.begin(), hello.end()).find(pinned), std::string::npos);
+    EXPECT_NE(ReadReplayModeFile(options.record_path).find(pinned), std::string::npos);
+}
 
 using CaptureRefusalCase = std::tuple<std::uint64_t, std::size_t, bool>;
 
@@ -1029,12 +1132,12 @@ TEST_F(ReplayModeAdmission, RegionalCadenceRejectsIncompatibleAuthority) {
         return;
     EXPECT_EQ(replay::kLrec1BootVersion, 5u);
     EXPECT_EQ(recorded->header.version, replay::kLrec1BootVersion);
-    EXPECT_EQ(recorded->header.authority_boot->authority_rules_revision, 17u);
+    EXPECT_EQ(recorded->header.authority_boot->authority_rules_revision, 18u);
     EXPECT_TRUE(ReplayRunnerConfigFrom(options, recorded->header).has_value());
     ASSERT_EQ(RunReplay(options), 0) << logs.str();
     // All historical enabled identities are readable, but cannot select the
     // current authority. A mismatched descriptor alone must also refuse.
-    for (unsigned mutation = 0; mutation < 12; ++mutation) {
+    for (unsigned mutation = 0; mutation < 13; ++mutation) {
         SCOPED_TRACE(mutation);
         auto changed = *recorded;
         if (!changed.header.authority_boot) {
@@ -1083,11 +1186,15 @@ TEST_F(ReplayModeAdmission, RegionalCadenceRejectsIncompatibleAuthority) {
             changed.header.system_config_identity = "342142f30fc7d753";
             boot.system_config_identity = changed.header.system_config_identity;
             boot.authority_rules_revision = 15;
-        } else {
+        } else if (mutation == 11) {
             // Revision 16 predates persistent regional creature ownership.
             changed.header.system_config_identity = "2f9b14f07886cb10";
             boot.system_config_identity = changed.header.system_config_identity;
             boot.authority_rules_revision = 16;
+        } else {
+            changed.header.system_config_identity = "76ed4b4f10779f45";
+            boot.system_config_identity = changed.header.system_config_identity;
+            boot.authority_rules_revision = 17;
         }
         EXPECT_FALSE(ReplayRunnerConfigFrom(options, changed.header).has_value());
         if (mutation == 4) {

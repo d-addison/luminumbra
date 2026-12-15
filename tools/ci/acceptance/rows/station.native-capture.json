@@ -1,17 +1,30 @@
 {
   "id": "station.native-capture",
   "source": "docs/distant-world.md#station-discovery-req-e4",
-  "statement": "Existing oracle negative controls retain inclusive 90-second readiness, camera-derived per-tier Uploaded/Empty coverage, sky, seam, edge, binding, span and water refusals. Integration of arbitrary discovery pose/name manifests and native receipts for every row, profile and display remains planned.",
-  "status": "partial",
+  "statement": "The smoke accepts seeded station manifests alongside the five fixed views. Headless checks bind names, kinds and poses and reject custom-manifest mismatches, stale coverage and readiness past 90 seconds. Native receipts for each capture, profile and display are pending.",
+  "status": "needs-native-run",
   "evidence": [
     {
-      "kind": "script",
-      "ref": "tools/gates/test_far_ladder_oracle.py"
+      "kind": "ctest",
+      "ref": "FarHorizonStations.ManifestAppendsAbsolutePosesAfterFixedViews"
     },
     {
-      "kind": "doc",
+      "kind": "ctest",
+      "ref": "FarHorizonStations.RejectsInvalidInputsWithoutFallingBackToFixedViews"
+    },
+    {
+      "kind": "ctest",
+      "ref": "FarHorizonStations.KeepsFinalCaptureWindowAndNeverSkipsAPendingPose"
+    },
+    {
+      "kind": "ctest",
+      "ref": "FarHorizonV2ValidatorContract"
+    },
+    {
+      "kind": "native",
       "ref": "tools/gates/validate-engine-frontier.ps1",
-      "planned": "Integrate arbitrary discovery pose/name manifests with exact pose and world/render binding clocks, custom-manifest mismatch controls and per-row/profile/display native receipts; owner: native capture"
+      "command": "pwsh tools/gates/validate-engine-frontier.ps1 -Mode FarLodHorizon -BuildPreset release -FarWorldRenderer Ladder",
+      "receipt_schema": "luminumbra.farlod_horizon.v2"
     }
   ],
   "requirements": [

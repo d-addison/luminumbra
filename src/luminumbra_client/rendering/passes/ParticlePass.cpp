@@ -882,6 +882,7 @@ ParticlePass::CallerState ParticlePass::CallerState::QueryExternal() {
 
 std::size_t ParticlePass::execute_external(const RenderContext& ctx, const Camera& camera) {
     LUMIN_PROFILE_ZONE_N("GL ParticlePass.execute_external");
+    PassGl::ScopedDebugMarker group("particles");
     return execute(ctx, camera, CallerState::QueryExternal());
 }
 

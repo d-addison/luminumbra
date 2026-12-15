@@ -145,6 +145,13 @@ def fake_worker():
                 recover(explicit=True)
             else:
                 parents(index.parent)
+                if "--replace-inode" in sys.argv:
+                    # Same bytes, different identity, no directory barrier.
+                    replacement = save / "replacement"
+                    replacement.write_bytes((save / members[0]).read_bytes())
+                    replacement.replace(save / members[0])
+                if "--volatile-stage" in sys.argv:
+                    (save / "snapshot.json.tmp.1.2").write_bytes(b"unpublished")
                 step("before-replace")
                 document = {"schema": "luminumbra.snapshot.v1", "generation": generation, "tick": generation, "txn_id": generation, "anchors": [],
                             "members": [{"path": name, "class": "authoritative", "state": "present",
@@ -164,6 +171,11 @@ def fake_worker():
     result = {"recovery_identity": "native-device-inode" if "--native-identity" in sys.argv else "path", "mode": mode, "success": not errors, "RecoveryOutcome": outcome,
               "errors": errors, "steps": steps, "fault_armed": fault_armed,
               "journal_present": journal.exists() or carrier.exists()}
+    if "--non-object" in sys.argv:
+        result = []
+    elif "--malformed-fault" in sys.argv and fault_armed:
+        result["fault_armed"] = "false"
+        del result["success"]
     Path(os.environ["LUM_RQ_RESULT"]).write_text(json.dumps(result) + "\n", encoding="utf-8")
     return int(bool(errors))
 
@@ -281,10 +293,20 @@ class RunnerTests(unittest.TestCase):
                 if flags == ('--ignore-kill',):
                     self.assertIn("unreached injection", failure["reason"])
 
+    @unittest.skipUnless(NATIVE_AVAILABLE, "requires Linux and cc")
+    def test_native_identity_replays_only_durable_names(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            code, verdict = self.invoke(temporary, "--cells", "abort_initial_creation.abrupt_vm_reset",
+                                        command=fake_command("--native-identity", "--volatile-stage"))
+            self.assertEqual(code, 0)
+            self.assertEqual(verdict["counts"]["simulated_passed"], 1)
+            cell = Path(temporary) / "output/cells/posix/abort_initial_creation.abrupt_vm_reset"
+            self.assertEqual((cell / "powerloss/volatile/snapshot.json.tmp.1.2").read_bytes(), b"unpublished")
+
     def test_native_identity_copy_is_unevaluated_without_forging_journals(self):
         with tempfile.TemporaryDirectory() as temporary:
             code, verdict = self.invoke(temporary, "--cells", "abort_initial_creation.abrupt_vm_reset",
-                                        command=fake_command("--native-identity"))
+                                        command=fake_command("--native-identity", "--replace-inode"))
             self.assertEqual(code, 0)
             self.assertEqual(verdict["counts"]["failed"], 0)
             self.assertEqual(verdict["counts"]["unevaluated"], 54)
@@ -344,6 +366,17 @@ class RunnerTests(unittest.TestCase):
             self.assertEqual(code, 1)
             self.assertIn("missing worker result", next(item["reason"] for item in verdict["cells"] if item["status"] == "failed"))
 
+    @unittest.skipUnless(NATIVE_AVAILABLE, "requires Linux and cc")
+    def test_malformed_record_fails_the_cell_and_retains_verdict(self):
+        for flag in ("--non-object", "--malformed-fault"):
+            with self.subTest(flag=flag), tempfile.TemporaryDirectory() as temporary:
+                code, verdict = self.invoke(temporary, "--cells", "matching_restore.injected_fault",
+                                            command=fake_command(flag))
+                self.assertEqual(code, 1)
+                self.assertEqual(verdict["counts"]["failed"], 1)
+                failure = next(item for item in verdict["cells"] if item["status"] == "failed")
+                self.assertIn("malformed worker result", failure["reason"])
+
     def test_cli_stdout_and_exit_codes(self):
         with tempfile.TemporaryDirectory() as temporary:
             base = Path(temporary)
@@ -365,6 +398,22 @@ class RunnerTests(unittest.TestCase):
                     self.invoke(temporary, *option)
                 self.assertEqual(raised.exception.code, 2)
                 self.assertFalse((Path(temporary) / "output").exists())
+
+    def test_bwrap_only_preloads_observer_in_worker(self):
+        # Loading the shim into the launcher would log an extra root with
+        # sequence 1 before the worker starts its own log at sequence 1.
+        stopped = {"returncode": 1, "timed_out": False, "duration_seconds": 0}
+        with tempfile.TemporaryDirectory() as temporary, mock.patch.object(
+                runner, "child", return_value=stopped) as launch:
+            cell = Path(temporary) / "cell"
+            library = cell.parent / "observer.so"
+            runner.run_cell(cell, runner.DEFINITIONS["matching_restore"], "injected_fault",
+                            ["worker"], library, "bwrap", [], 1)
+            self.assertIsNone(launch.call_args.kwargs["env"].get("LD_PRELOAD"))
+            command = launch.call_args.args[0]
+            start = command.index("--setenv")
+            self.assertEqual(command[start:start + 3], ["--setenv", "LD_PRELOAD", str(library)])
+            self.assertLess(start, command.index("--"))
 
     def test_non_linux_and_unusable_sandbox(self):
         with tempfile.TemporaryDirectory() as temporary, mock.patch.object(runner.sys, "platform", "darwin"):

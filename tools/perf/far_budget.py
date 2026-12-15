@@ -41,6 +41,10 @@ APPROVAL_HASHES = ('matrix_sha256', 'baseline_sha256', 'limits_sha256',
                    'client_sha256', 'build_manifest_sha256', 'systems_config_sha256')
 
 
+class LimitsApprovalError(ValueError):
+    """The selected limits are outside the owner-reviewed release policy."""
+
+
 def validate_approval(approval, revision):
     """The operator supplies owner-reviewed authority separately from the receipt.
 
@@ -68,18 +72,18 @@ def reviewed_limits(payload, approval, revision, matrix):
     """Only an independently pinned, reviewed production file may supply ceilings."""
     validate_approval(approval, revision)
     if approval['limits_sha256'] != digest(payload):
-        raise ValueError('reviewed limits identity mismatch')
+        raise LimitsApprovalError('reviewed limits identity mismatch')
     limits = decode(payload)
     exact(limits, ('schema', 'status', 'run_kind', 'profile_id', 'baseline_sha256',
                    'matrix_sha256', 'tiers', 'global_caps'), 'far budget limits')
     if (limits['schema'] != LIMITS_SCHEMA or limits['status'] != 'reviewed' or
             limits['run_kind'] != 'production'):
-        raise ValueError('enforcement requires reviewed production limits')
+        raise LimitsApprovalError('enforcement requires reviewed production limits')
     for key in ('profile_id', 'baseline_sha256', 'matrix_sha256'):
         if limits[key] != approval[key]:
-            raise ValueError('reviewed limits differ from approval: ' + key)
+            raise LimitsApprovalError('reviewed limits differ from approval: ' + key)
     if limits['matrix_sha256'] != digest(canonical(matrix)):
-        raise ValueError('reviewed limits require the approved matrix')
+        raise LimitsApprovalError('reviewed limits require the approved matrix')
     tiers = limits['tiers']
     if not isinstance(tiers, list) or len(tiers) != 5:
         raise ValueError('limits require V1 through V5')

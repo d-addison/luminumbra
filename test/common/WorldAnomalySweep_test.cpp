@@ -26,8 +26,10 @@
 
 #include "../../tools/HydroDomain.h"
 #include "../../tools/StationDiscoveryArguments.h"
+#include "../../tools/WorldAnomalyChecks.h"
 #include "../fixtures/TerrainFixtureParams.h"
 #include "systems/SHIELD_WorldSystem.h"
+#include "world/Chunk.h"
 #include "world/FarLodStore.h"
 #include "world/TerrainPresetLoader.h"
 #include "world/WorldAnomalySweep.h"
@@ -64,6 +66,9 @@ SweepSource Plane() {
     };
     source.density = [](double, double y, double) {
         return y - 10;
+    };
+    source.volume_density = [](double, double y, double, double h, int) {
+        return y - h;
     };
     source.water_level = [](double, double) {
         return -100.0;
@@ -115,6 +120,153 @@ bool HasClockTime(const std::string& text) {
 
 std::int64_t Millimetres(double value) {
     return std::llround(value * 1000);
+}
+
+// Supply independent chunk lattices. A scalar world-space height callback cannot
+// express two different answers on opposite sides of the same shared face.
+struct ChunkFixture {
+    bool split_face = false;
+    bool split_sdf = false;
+    bool thin_roof = false;
+    int roof_height = 10;
+    double prop_offset = 0;
+
+    void Generate(Chunk& chunk) const {
+        const auto coords = chunk.get_coords();
+        constexpr std::size_t width = CHUNK_SIZE_X + 1;
+        constexpr std::size_t height = CHUNK_SIZE_Y + 1;
+        chunk.heightmap_data.assign(width * (CHUNK_SIZE_Z + 1), 10);
+        chunk.sdf_data.resize(chunk.heightmap_data.size() * height);
+        for (std::size_t z = 0; z <= CHUNK_SIZE_Z; ++z) {
+            for (std::size_t x = 0; x <= CHUNK_SIZE_X; ++x) {
+                const bool origin = coords.x == 0 && coords.z == 0;
+                const bool damaged = origin && split_face && x == CHUNK_SIZE_X && z == 3;
+                const bool opening = origin && x == 4 && z == 6;
+                const float surface =
+                    opening ? static_cast<float>(roof_height) : (damaged ? 12.0f : 10.0f);
+                chunk.heightmap_data[x + width * z] = surface;
+                for (std::size_t y = 0; y <= CHUNK_SIZE_Y; ++y) {
+                    const int wy = coords.y * CHUNK_SIZE_Y + static_cast<int>(y);
+                    const bool cave =
+                        opening && wy >= roof_height - 8 && wy <= roof_height - (thin_roof ? 2 : 3);
+                    const bool shifted = origin && split_sdf && x == 7 && z == CHUNK_SIZE_Z;
+                    chunk.sdf_data[x + width * (y + height * z)] =
+                        cave ? 1.0f : static_cast<float>(wy) - (shifted ? 11.0f : surface);
+                }
+            }
+        }
+    }
+
+    SweepReport Run() const {
+        auto options = TestOptions();
+        options.thin_roof_threshold_m = 2;
+        auto source = Plane();
+        source.props = [this](double x, double z) {
+            return std::vector<SweepProp>{{"tree", x, 10 + prop_offset, z, 0}};
+        };
+        return WorldAnomalySweepTool::RunVoxelSweep(
+            source, options, [this](Chunk& chunk) { Generate(chunk); });
+    }
+};
+
+TEST(WorldAnomalySweep, SharedChunkFaceFindsDisagreementAtOneWorldCoordinate) {
+    ChunkFixture fixture;
+    EXPECT_TRUE(fixture.Run().findings.empty());
+    fixture.split_face = true;
+    const auto seams = CheckFindings(fixture.Run(), "chunk_seam_gap");
+    ASSERT_EQ(seams.size(), 1U);
+    EXPECT_EQ(seams.front().x, CHUNK_SIZE_X);
+    EXPECT_EQ(seams.front().z, 3);
+    EXPECT_EQ(seams.front().measured_m, 2);
+    EXPECT_EQ(seams.front().threshold_m, 0.25);
+}
+
+TEST(WorldAnomalySweep, ZFaceDetectsVoxelDisagreementWithIdenticalHeightmaps) {
+    ChunkFixture fixture;
+    fixture.split_sdf = true;
+    const auto seams = CheckFindings(fixture.Run(), "chunk_seam_gap");
+    ASSERT_EQ(seams.size(), 1U);
+    EXPECT_EQ(seams.front().x, 7);
+    EXPECT_EQ(seams.front().z, CHUNK_SIZE_Z);
+    EXPECT_EQ(seams.front().measured_m, 1);
+}
+
+TEST(WorldAnomalySweep, RoofInFixtureChunkOutsideCentreColumn) {
+    ChunkFixture fixture;
+    EXPECT_TRUE(fixture.Run().findings.empty());
+    fixture.thin_roof = true;
+    const auto roofs = CheckFindings(fixture.Run(), "thin_roof");
+    ASSERT_EQ(roofs.size(), 1U);
+    EXPECT_EQ(roofs.front().x, 4);
+    EXPECT_EQ(roofs.front().z, 6);
+    EXPECT_EQ(roofs.front().measured_m, 1);
+    EXPECT_EQ(roofs.front().threshold_m, 2);
+}
+
+TEST(WorldAnomalySweep, RoofOverAirInTheSlabBelow) {
+    ChunkFixture fixture;
+    fixture.roof_height = 1;
+    EXPECT_TRUE(CheckFindings(fixture.Run(), "thin_roof").empty());
+    fixture.thin_roof = true;
+    const auto roofs = CheckFindings(fixture.Run(), "thin_roof");
+    ASSERT_EQ(roofs.size(), 1U);
+    EXPECT_EQ(roofs.front().y, 1);
+    EXPECT_EQ(roofs.front().measured_m, 1);
+}
+
+TEST(WorldAnomalySweep, VoxelSupportDistinguishesSolidFromMissingGround) {
+    const auto run = [](float density, double base = 10) {
+        auto source = Plane();
+        source.props = [base](double x, double z) {
+            return std::vector<SweepProp>{{"tree", x, base, z, 0}};
+        };
+        return WorldAnomalySweepTool::RunVoxelSweep(source, TestOptions(), [density](Chunk& chunk) {
+            ChunkFixture{}.Generate(chunk);
+            std::ranges::fill(chunk.sdf_data, density);
+        });
+    };
+    const auto air = run(1);
+    ASSERT_GT(air.props_checked, 0U);
+    ASSERT_EQ(air.findings.size(), air.props_checked);
+    for (const auto& finding : air.findings) {
+        EXPECT_EQ(finding.check_id, "prop_floating");
+        EXPECT_TRUE(finding.no_ground_found);
+    }
+    EXPECT_TRUE(run(1, -100).findings.empty());
+    const auto solid = run(-1);
+    EXPECT_TRUE(solid.findings.empty());
+    EXPECT_TRUE(std::ranges::any_of(solid.skipped_classes, [](const SweepSkip& skip) {
+        return skip.class_id == "prop_surface";
+    }));
+}
+
+TEST(WorldAnomalySweep, VoxelSupportCoversEverySelectedAnchorIncludingTheLastClass) {
+    ChunkFixture fixture;
+    fixture.prop_offset = 0.5;
+    const auto clean = fixture.Run();
+    EXPECT_TRUE(clean.findings.empty());
+    std::size_t selected = 0;
+    for (const auto& category : clean.classes) {
+        selected += category.selected;
+    }
+    EXPECT_EQ(clean.prop_anchors, selected);
+    fixture.prop_offset = 2;
+    const auto report = fixture.Run();
+    const auto floating = CheckFindings(report, "prop_floating");
+    ASSERT_EQ(floating.size(), selected);
+    EXPECT_EQ(floating.back().class_id, "lod_seam");
+    EXPECT_EQ(floating.back().measured_m, 2);
+    const auto json =
+        nlohmann::json::parse(WorldAnomalySweepTool::VoxelSweepJson(report, "fixture"));
+    EXPECT_EQ(json.at("options").at("seed"), TestOptions().seed);
+    EXPECT_EQ(json.at("options").at("chunk_seam_tolerance_mm"), 250);
+    for (const auto& category : json.at("classes")) {
+        EXPECT_EQ(category.at("finding_count"), category.at("selected"));
+    }
+    fixture.prop_offset = -2;
+    const auto buried = CheckFindings(fixture.Run(), "prop_buried");
+    ASSERT_EQ(buried.size(), selected);
+    EXPECT_EQ(buried.back().measured_m, -2);
 }
 
 TEST(WorldAnomalySweep, CleanSyntheticWorldHasNoFindings) {
@@ -239,7 +391,7 @@ TEST(WorldAnomalySweep, LodSeamCrackReportedAtPerturbedVertex) {
     // Perturb exactly one coarse endpoint. Its adjacent odd fine vertex sees
     // half the endpoint displacement through coarse edge interpolation.
     source.coarse_height = [seam_x, seam_z](double x, double z, int spacing) {
-        return spacing == 8 && x == seam_x && z == seam_z - 4 ? 12.0 : 10.0;
+        return spacing == 8 && x == seam_x && z == seam_z - 4 ? 28.0 : 10.0;
     };
     const auto report = RunSweep(source, TestOptions());
     const auto matches = CheckFindings(report, "lod_seam_gap");
@@ -249,13 +401,56 @@ TEST(WorldAnomalySweep, LodSeamCrackReportedAtPerturbedVertex) {
     EXPECT_EQ(Millimetres(matches[0].z), Millimetres(seam_z));
     EXPECT_EQ(Millimetres(matches[0].measured_m), 1000);
     EXPECT_EQ(matches[0].fine_height_m, 10);
-    EXPECT_EQ(matches[0].coarse_height_m, 11);
+    EXPECT_EQ(matches[0].coarse_height_m, 19);
+}
+
+TEST(WorldAnomalySweep, OnlyTheHigherLegacySkirtCanCoverTheStep) {
+    for (double offset : {-8.25, -8.5, 4.25, 4.5}) {
+        auto source = Plane();
+        source.coarse_height = [offset](double, double, int step) {
+            return step == 4 ? 10.0 + offset : 10.0;
+        };
+        const auto gaps = CheckFindings(RunSweep(source, TestOptions()), "lod_seam_gap");
+        const auto regions = std::ranges::count_if(
+            gaps, [](const SweepFinding& f) { return f.detail.starts_with("region_"); });
+        EXPECT_EQ(regions > 0, offset == -8.5 || offset == 4.5) << offset;
+    }
+}
+
+TEST(WorldAnomalySweep, VolumeProxyUsesTheTierFieldAtOneColumn) {
+    auto source = Plane();
+    source.coarse_height = [](double, double z, int) {
+        return 10.0 + std::cos(z);
+    };
+    source.volume_density = [](double, double y, double z, double, int) {
+        return y - (10.0 + std::cos(z));
+    };
+    for (const auto& gap : CheckFindings(RunSweep(source, TestOptions()), "lod_seam_gap"))
+        EXPECT_FALSE(gap.detail.starts_with("V")) << gap.detail;
+
+    source.volume_density = [](double, double y, double, double, int step) {
+        return y - (step == 8 ? 10.5 : 10.0);
+    };
+    source.coarse_height = Plane().coarse_height;
+    const auto gaps = CheckFindings(RunSweep(source, TestOptions()), "lod_seam_gap");
+    ASSERT_EQ(gaps.size(), 2u);
+    for (const auto& gap : gaps) {
+        EXPECT_EQ(gap.measured_m, 0.5);
+        EXPECT_TRUE(gap.detail == "V1/V2:height_proxy" || gap.detail == "V2/V3:height_proxy");
+    }
+    source.volume_density = [](double, double, double, double, int) {
+        return 1.0;
+    };
+    EXPECT_THROW(RunSweep(source, TestOptions()), std::runtime_error);
 }
 
 TEST(WorldAnomalySweep, FullResolutionHandoverAndAllTierBoundariesAreChecked) {
     auto source = Plane();
     source.coarse_height = [](double, double, int spacing) {
-        return spacing == 4 ? 12.0 : 10.0;
+        return spacing == 4 ? 16.0 : 10.0;
+    };
+    source.volume_density = [](double, double y, double, double h, int step) {
+        return y - h - (step == 4 ? 2.0 : 0.0);
     };
     const auto report = RunSweep(source, TestOptions());
     const auto camera = report.classes[4].samples[0];
@@ -268,8 +463,8 @@ TEST(WorldAnomalySweep, FullResolutionHandoverAndAllTierBoundariesAreChecked) {
         return finding.detail == "full_resolution/F1@176m";
     }));
     // Make every adjacent spacing pair disagree, including V4/V5.
-    source.coarse_height = [](double, double, int spacing) {
-        return static_cast<double>(spacing);
+    source.volume_density = [](double, double y, double, double h, int step) {
+        return y - h + step;
     };
     const auto tiers = CheckFindings(RunSweep(source, TestOptions()), "lod_seam_gap");
     EXPECT_EQ(tiers.size(), legacy_probes + 4);
@@ -297,7 +492,7 @@ SweepOptions SeamOptions(int seed) {
 SweepSource FineTierOffsetPlane() {
     auto source = Plane();
     source.coarse_height = [](double, double, int spacing) {
-        return spacing == 4 ? 12.0 : 10.0;
+        return spacing == 4 ? 16.0 : 10.0;
     };
     return source;
 }
@@ -497,7 +692,9 @@ TEST(WorldAnomalySweep, SlopeRankingAndCaveRankingUseStableTies) {
     auto options = TestOptions();
     options.samples_per_class = 4;
     source.height = [](double x, double) {
-        return x * x;
+        // Keep the parabola across the entire slope pool and its gradients.
+        // Distant volume columns also query this height, up to 8 km away.
+        return std::min(x * x, 10000.0);
     };
     source.surface_break_cell_size_m = 32;
     source.surface_break = [](int x, int z) {
@@ -968,12 +1165,72 @@ TEST(WorldAnomalySweep, CliUsageErrorsReturnTwoBeforeOpeningPreset) {
     EXPECT_EQ(Cli({"sweep", "--preset"}), 2);
     EXPECT_EQ(Cli({"sweep", "--preset", "missing.json"}), 2);
     EXPECT_EQ(Cli({"sweep", "--preset", "missing.json", "--seed", "1e38"}), 2);
+    EXPECT_EQ(Cli({"sweep", "--preset", "missing.json", "--seed", "0", "--sampling-seed", "-1"}),
+              2);
     EXPECT_EQ(Cli({"sweep", "--preset", "missing.json", "--seed", "0", "--seed", "0"}), 2);
     EXPECT_EQ(Cli({"sweep", "--preset", "missing.json", "--seed", "0", "--samples-per-class", "0"}),
               2);
+    for (const auto& limit : {"0", "9", "1.5"}) {
+        EXPECT_EQ(
+            Cli({"sweep", "--preset", "missing.json", "--seed", "0", "--thin-roof-voxels", limit}),
+            2);
+    }
     EXPECT_EQ(Cli({"sweep", "--preset", "missing.json", "--seed", "0", "--extent-m", "nan"}), 2);
     EXPECT_EQ(Cli({"sweep", "--preset", "missing.json", "--seed", "0", "--out", ""}), 2);
     EXPECT_EQ(Cli({"sweep", "--preset", "missing.json", "--seed", "0"}), 1);
+}
+
+TEST(WorldAnomalySweepWorld, Atlas424242HasNoFindings) {
+    const auto preset =
+        std::filesystem::path(LUMINUMBRA_SOURCE_ROOT) / "worlds/atlas/presets/default.json";
+    std::ostringstream output;
+    auto* previous = std::cout.rdbuf(output.rdbuf());
+    const int status = Cli({"sweep", "--seed", "424242", "--fail-on-findings"}, preset);
+    std::cout.rdbuf(previous);
+    const auto report = nlohmann::json::parse(output.str());
+    EXPECT_EQ(report.at("options").at("sampling_seed"), 1057593446);
+    EXPECT_EQ(report.at("prop_anchors"), 20);
+    EXPECT_GE(report.at("props_checked").get<int>(), 900);
+    ASSERT_EQ(report.at("classes").size(), 5U);
+    for (const auto& category : report.at("classes")) {
+        EXPECT_EQ(category.at("selected"), 4) << category;
+        EXPECT_EQ(category.at("finding_count"), 0) << category;
+    }
+    for (const auto& skip : report.at("skipped_classes")) {
+        EXPECT_EQ(skip.at("class"), "volumetric_mesh") << skip;
+    }
+    EXPECT_TRUE(report.at("findings").empty()) << report.at("findings");
+    EXPECT_EQ(status, 0);
+}
+
+TEST(WorldAnomalySweepWorld, AtlasRoofRevisionPreservesOldSavesAndLeavesTheMouthOpen) {
+    auto loaded = LoadTerrainPreset(std::filesystem::path(LUMINUMBRA_SOURCE_ROOT) /
+                                    "worlds/atlas/presets/default.json");
+    ASSERT_TRUE(loaded.ok);
+    for (const int revision : {3, 4}) {
+        loaded.params.surface_sampling_revision = revision;
+        const Systems::SHIELD_WorldSystem world(nullptr, nullptr, loaded.params, 424242);
+        const auto scope = world.acquire_worldgen_sample_scope();
+        const auto density = [&](float y) {
+            return world.get_density_at({-3592.200f, y, 3940.174f});
+        };
+        EXPECT_GT(density(-14.8f), 0) << revision;
+        EXPECT_LT(density(-15.1f), 0) << revision;
+        EXPECT_EQ(density(-16.9f) < 0, revision == 4);
+    }
+}
+
+TEST(WorldAnomalySweepWorld, AtlasPropsAvoidStampedColumns) {
+    const auto loaded = LoadTerrainPreset(std::filesystem::path(LUMINUMBRA_SOURCE_ROOT) /
+                                          "worlds/atlas/presets/default.json");
+    ASSERT_TRUE(loaded.ok);
+    const Systems::SHIELD_WorldSystem world(nullptr, nullptr, loaded.params, 424242);
+    const auto scope = world.acquire_worldgen_sample_scope();
+    ASSERT_TRUE(world.StructureOccupiesSurfaceCell(4072, 3958));
+    const auto placements = WorldAnomalySweepTool::DressingProps(world, 4050, 3942.042);
+    ASSERT_FALSE(placements.empty());
+    for (const auto& prop : placements)
+        EXPECT_FALSE(std::floor(prop.x) == 4072 && std::floor(prop.z) == 3958);
 }
 
 std::uint64_t ProbeDigest(const Systems::SHIELD_WorldSystem& world) {
@@ -989,6 +1246,53 @@ std::uint64_t ProbeDigest(const Systems::SHIELD_WorldSystem& world) {
         fold(world.BiomeIdAt(position[0], position[2]));
     }
     return digest;
+}
+
+// Keep the CTest workload independent of the full horizon scatter. Other tests
+// exercise its shipping adapter and injected anchor errors separately.
+TEST(WorldAnomalySweepWorld, FixedBudgetVoxelSweepRepeatsBytesAndVariesPointsBySeed) {
+    if (!spdlog::get("LUMINUMBRA")) {
+        spdlog::register_logger(std::make_shared<spdlog::logger>(
+            "LUMINUMBRA", std::make_shared<spdlog::sinks::null_sink_mt>()));
+    }
+    const auto loaded = LoadTerrainPreset(std::filesystem::path(LUMINUMBRA_SOURCE_ROOT) /
+                                          "worlds/atlas/presets/flat_lands.json");
+    ASSERT_TRUE(loaded.ok);
+    const auto run = [&](int seed) {
+        auto options = TestOptions();
+        options.seed = seed;
+        const Systems::SHIELD_WorldSystem world(nullptr, nullptr, loaded.params, seed);
+        const auto probes = ProbeDigest(world);
+        const auto water = world.debug_water_state_hash();
+        const auto scope = world.acquire_worldgen_sample_scope();
+        std::size_t chunks = 0;
+        const auto report = WorldAnomalySweepTool::RunVoxelSweep(
+            MakeSweepSource(world), options, [&](Chunk& chunk) {
+                world.GenerateChunkData(chunk);
+                ++chunks;
+            });
+        EXPECT_GE(chunks, 4U);
+        EXPECT_LE(chunks, 4 * report.classes.size());
+        EXPECT_EQ(ProbeDigest(world), probes);
+        EXPECT_EQ(world.debug_water_state_hash().hash, water.hash);
+        return WorldAnomalySweepTool::VoxelSweepJson(report, loaded.preset_content_hash);
+    };
+    const auto first = run(7);
+    const auto same = run(7);
+    const auto other = run(8);
+    EXPECT_EQ(first, same);
+    const auto document = nlohmann::json::parse(first);
+    EXPECT_FALSE(document.at("build").get<std::string>().empty());
+    EXPECT_EQ(document.at("preset_content_hash"), loaded.preset_content_hash);
+    const auto points = [](const nlohmann::json& json) {
+        auto samples = nlohmann::json::array();
+        for (const auto& category : json.at("classes")) {
+            samples.push_back(category.at("samples"));
+        }
+        return samples;
+    };
+    EXPECT_EQ(points(document), points(nlohmann::json::parse(same)));
+    EXPECT_NE(points(document), points(nlohmann::json::parse(other)));
 }
 
 TEST(WorldAnomalySweepWorld, SameSeedByteIdenticalAndWorldHashesUnchanged) {

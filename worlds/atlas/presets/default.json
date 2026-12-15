@@ -4,7 +4,7 @@
   "schema_rev": 9,
   "generation_params": {
     "terrain": {
-      "surface_sampling_revision": 3,
+      "surface_sampling_revision": 4,
       "base_frequency": 0.01,
       "base_amplitude": 34.0,
       "octaves": 6,

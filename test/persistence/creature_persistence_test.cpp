@@ -1,5 +1,6 @@
 #include <gtest/gtest.h>
 
+#include "../support/GameSessionTestWorld.h"
 #include "ai/CreaturePersistence.h"
 #include "ai/DecompositionSystem.h"
 #include "ai/LifespanSystem.h"
@@ -22,8 +23,11 @@
 #include "components/ScavengerComponent.h"
 #include "components/TerritoryComponents.h"
 #include "components/ThirstComponents.h"
+#include "core/JobSystem.h"
 #include "core/WaterComponents.h"
 #include "persistence/PlantPersistence.h"
+#include "persistence/SaveTransaction.h"
+#include "persistence/WorldSaveService.h"
 #include "world/ActiveRegionLedger.h"
 #include "world/GroundObjectStore.h"
 #include "world/WorldClock.h"
@@ -32,9 +36,12 @@
 #include <entt/entity/fwd.hpp>
 #include <entt/entt.hpp>
 
+#include <algorithm>
 #include <bit>
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
+#include <fstream>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -1528,28 +1535,34 @@ TEST(CreaturePersistence, PresentControllerEarnsOnlyItsCompactBytes) {
     }
 }
 
-TEST(CreaturePersistence, NearLimitLegacyNeedsNeverLoadThenFailStampedSave) {
+std::string NearLimitNeedsDocument(std::size_t name_size, bool legacy, std::uint16_t species = 1) {
     entt::registry registry;
     const auto e = Creature(registry, 1);
+    registry.get<C::CreatureComponent>(e).species_id = species;
     registry.emplace<C::NeedsComponent>(e).needs = {{std::string(1024, 'a'), 0.0f, 0.0f},
                                                     {std::string(1024, 'b'), 0.0f, 0.0f},
-                                                    {std::string(940, 'c'), 0.0f, 0.0f}};
+                                                    {std::string(name_size, 'c'), 0.0f, 0.0f}};
     auto prototype = A::BuildCreatureSnapshot(registry).entities.front();
-    prototype.components.erase("Controller");
+    if (legacy)
+        prototype.components.erase("Controller");
+    std::string bytes = "{\"entities\":[";
+    bytes.reserve(A::kMaxStampedCreatureBytes);
+    for (std::size_t i = 1; i <= A::kMaxCreatures; ++i) {
+        if (i != 1)
+            bytes += ',';
+        prototype.components["Region"]["data"]["persistent_id"] = i;
+        bytes += nlohmann::json{{"id", i}, {"components", prototype.components}}.dump();
+    }
+    bytes += "],\"schema\":\"";
+    bytes += A::kCreatureSchema;
+    bytes += "\"}\n";
+    return bytes;
+}
+
+TEST(CreaturePersistence, NearLimitLegacyNeedsNeverLoadThenFailStampedSave) {
     for (const std::size_t name_size : {940u, 955u}) {
         SCOPED_TRACE(name_size);
-        prototype.components["Needs"]["data"]["needs"][2]["name"] = std::string(name_size, 'c');
-        std::string bytes = "{\"entities\":[";
-        bytes.reserve(A::kMaxStampedCreatureBytes);
-        for (std::size_t i = 1; i <= A::kMaxCreatures; ++i) {
-            if (i != 1)
-                bytes += ',';
-            prototype.components["Region"]["data"]["persistent_id"] = i;
-            bytes += nlohmann::json{{"id", i}, {"components", prototype.components}}.dump();
-        }
-        bytes += "],\"schema\":\"";
-        bytes += A::kCreatureSchema;
-        bytes += "\"}\n";
+        const auto bytes = NearLimitNeedsDocument(name_size, true);
         ASSERT_EQ(bytes.size(), 66873718u + A::kMaxCreatures * (name_size - 940));
         A::CreatureSnapshot loaded;
         std::string error;
@@ -1566,6 +1579,76 @@ TEST(CreaturePersistence, NearLimitLegacyNeedsNeverLoadThenFailStampedSave) {
             EXPECT_TRUE(loaded.entities.empty());
         }
     }
+}
+
+TEST(CreaturePersistence, NearLimitLegacyWorldInspectsLoadsAndSavesStampedRoster) {
+    namespace P = Luminumbra::Persistence;
+    using Luminumbra::TestSupport::ReadClockTestFile;
+    const Luminumbra::TestSupport::HeadlessRoot root;
+    Luminumbra::JobSystem jobs;
+    jobs.startup(1);
+    Luminumbra::world::GameSession source, loaded;
+    for (auto* session : {&source, &loaded}) {
+        session->SetJobSystem(&jobs);
+        session->SetRootPath(root.root_string());
+        session->SetActiveRegionsEnabled(true);
+    }
+    // The distant policy admits only captured species, so install one real species and
+    // spend its longer decimal ID out of the third need name. Every pinned size stays put.
+    const auto species_dir = root.path() / "data/common/creatures/species";
+    std::filesystem::create_directories(species_dir);
+    std::filesystem::copy_file(std::filesystem::path(LUMINUMBRA_SOURCE_ROOT) /
+                                   "data/common/creatures/species/grovestrider.json",
+                               species_dir / "grovestrider.json");
+    const auto species = C::CreatureSpeciesId16("grovestrider");
+    const std::size_t name_size = 940 - (std::to_string(species).size() - 1);
+    ASSERT_TRUE(source.CreateWorld("Near limit", "1337", "default"));
+    const auto save = source.GetWorldSaveDir();
+    const auto path = save / A::kCreaturePath;
+    auto ledger = source.GetActiveRegionLedger();
+    ASSERT_TRUE(ledger.reserve_persistent_ids(A::kMaxCreatures + 1));
+    ledger.activate_owned({0, 0}, WorldClock{});
+    ASSERT_TRUE(P::WorldSaveService::save_active_regions(ledger, WorldClock{}, save));
+    ASSERT_TRUE(source.LoadWorldStateFrom(save)) << source.GetWorldOpenError();
+    source.GetRegistry().get<C::CreatureComponent>(Creature(source.GetRegistry(), 1)).species_id =
+        species;
+    ASSERT_TRUE(source.SaveWorldState());
+
+    // Keep the real populated owner and allocator. Install a historical member without
+    // passing it through today's controller-stamping writer or its admission checks.
+    {
+        const auto legacy = NearLimitNeedsDocument(name_size, true, species);
+        ASSERT_EQ(legacy.size(), 66'873'718u);
+        P::SnapshotIndex index;
+        ASSERT_TRUE(P::read_snapshot_index(save, index, nullptr));
+        const auto member =
+            std::ranges::find(index.members, A::kCreaturePath, &P::SnapshotMember::path);
+        ASSERT_NE(member, index.members.end());
+        member->bytes = legacy.size();
+        member->fnv64 = P::fnv1a64_bytes(legacy.data(), legacy.size());
+        ASSERT_TRUE(std::ofstream(path, std::ios::binary) << legacy);
+        ASSERT_TRUE(std::ofstream(P::snapshot_index_path(save), std::ios::binary)
+                    << P::encode_snapshot_index(index));
+    }
+
+    std::vector<std::string> errors;
+    ASSERT_TRUE(P::WorldSaveService::inspect_save(save, &errors)) << testing::PrintToString(errors);
+    ASSERT_TRUE(loaded.LoadWorld(source.GetMetadata().worldId)) << loaded.GetWorldOpenError();
+    const auto& registry = loaded.GetRegistry();
+    const auto creatures = registry.view<const C::CreatureComponent>();
+    ASSERT_EQ(creatures.size(), A::kMaxCreatures);
+    for (const auto entity : creatures) {
+        ASSERT_TRUE(registry.all_of<C::CreatureControllerComponent>(entity));
+        ASSERT_FALSE(registry.get<C::CreatureControllerComponent>(entity).physics_controlled);
+        ASSERT_FALSE(registry.all_of<C::CreaturePhysicsComponent>(entity));
+    }
+    ASSERT_EQ(std::filesystem::file_size(path), 66'873'718u);
+    ASSERT_TRUE(loaded.SaveWorldState());
+    const auto stamped = ReadClockTestFile(path);
+    ASSERT_EQ(stamped.size(), 67'905'910u);
+    // Compare every identity, need and stamp without printing a 64 MiB diff on failure.
+    EXPECT_TRUE(stamped == NearLimitNeedsDocument(name_size, false, species));
+    EXPECT_TRUE(P::WorldSaveService::inspect_save(save, &errors)) << testing::PrintToString(errors);
 }
 
 TEST(CreaturePersistence, MinimalRecordHasPinnedIntegerBitEncoding) {

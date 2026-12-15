@@ -1,9 +1,63 @@
 # Far streaming budget measurements
 
-Version v0.3.2 is in preparation. The issue #133 harness measures, proposes
-limits and checks evidence against an independently approved file. No production
-limits ship with the harness. Native measurements, owner review, runtime limits
-and release qualification remain pending.
+For v0.3.3, issue #133 gates deterministic far-tier counts in CI. Native
+timing belongs to the v0.8.0 profiling tracker #2367. The separate production
+qualification workflow still requires native captures and independent approval.
+
+## Headless count gate {#far-headless-counts}
+
+`tools/perf/qualification/far-counts.json` records one measurement per world
+for each counter and the reviewed inclusive limits. The profile is specific
+to the headless test. It cannot serve as a production approval or prove edit
+persistence under #132.
+
+`BudgetWorlds/FarBudgetCounts.HeadlessMatrix` runs in the same auto-discovered
+`common_tests` CTest suite as `FarBudgetWorldSpec`. Each case creates an isolated
+saved world from the matrix preset and seed 424242, checks the terrain identity
+and uses the session Ladder policy. The CPU path has no display or graphics
+profile input, so each world supplies one sample for both profiles and displays.
+
+* `wanted_records` is the maximum number of keys in each tier of the full
+  wanted set at the settled pose and every traversal tick, including tick zero.
+* To bound build work, each case replays the ordered terrain actions before
+  requesting one complete tile at (0, 0) in each of V1–V5. These tiles include
+  the cave opening and the edited pit and ridge. The test uses the matrix
+  warmup bound, a fixed clock and one worker drained between frames.
+  This samples cold fill and submission at the edit site. Only the wanted
+  set is measured across the whole traversal.
+* Dense geometry exceeds the development mesh ceilings of 300,000 vertices
+  and 1,000,000 indices. For example, mountains V1 submits 2,161,590 indices.
+  The test allows 524,288 vertices and 4,194,304 indices per mesh so it can
+  observe uploads and draws. Session pools, frame allowances and production
+  code are unchanged.
+* `refresh` counts source assembly operations, planning operations, admission
+  operations and copied live records across the five tiles. The refresh shares
+  one source, so these counts stay together.
+* `reservation_operations` counts nonzero reservation attempts in each tier's
+  pool. `resident_bytes` is its peak combined CPU and logical GPU charge through
+  the completed build and upload, including scratch. V5 also owns shared
+  session controls and source storage.
+* `builds`, `uploads` and `upload_bytes` sum attempts and attempted geometry
+  bytes through cold fill. The renderer submits the settled tiles once through
+  the headless driver. `draws` counts logical tile draws and `indices` includes
+  terrain and water. Refused, incomplete or missing coverage fails the test.
+
+Each limit is `peak + peak // 10`, where `peak` is the largest of the four
+observations for that tier and counter. Rounding down allows modest growth
+in work and storage while a second build, upload or draw for a single tile
+still fails. The same rule applies to shared refresh counters. The existing
+`FarBudgetWorldSpecsPython` test checks the canonical matrix digest, world
+coverage and arithmetic. CI never updates the baseline from a candidate.
+
+To review a change, run the following twice in a configured release build.
+Compare the `far-counts` JSON rows by world, excluding test runner output.
+Review any differences, retain the new rows in `measurements` and recompute
+`limits` only for an intentional change.
+
+```sh
+cmake --build build/release --target common_tests --parallel 2
+ctest --test-dir build/release --parallel 2 --no-tests=error -V -R 'FarBudget'
+```
 
 ## Matrix and dependencies
 
@@ -36,6 +90,41 @@ all-tier bake persistence. The acceptance reader still requires issue #132.
 Missing inputs or dependencies produce incomplete cells. The runner refuses
 malformed inputs, paths that escape the root and identity mismatches. Missing
 measurements never appear as measured zeros.
+
+## Headless 20 km drift {#far-world-drift}
+
+Build `common_tests` and select `ctest -L streaming -R '^FarWorldDrift[.]'`
+in the build tree. The two tests in `test/rendering/FarWorldDrift_test.cpp`
+qualify wanted-set drift for [#131](https://github.com/d-addison/luminumbra/issues/131)
+and moving residency for [#2228](https://github.com/d-addison/luminumbra/issues/2228).
+The short server smoke remains separate.
+
+Each run visits 41 stations. From XZ (−8104, −5304) metres, travel 4 km
+along +X, then 11 km in (+300, +400) metre strides, then retrace 5 km.
+The test sums the 40 stride lengths. At 10 km it switches from seed 1337 to
+7331 in the default preset and edits terrain at (−504, −504). The edited
+chunk must be parked by the turn and live again at the finish. The streamed
+chunk and the far producer's parked and live copies must agree on the edit.
+Its V1 tile must leave residency and regain coverage through a fresh build.
+
+At every station an independent integer scan compares all V1–V5 keys using
+the tile edges, radii and one-brick overlap for V1–V4 in
+`src/luminumbra_common/world/FarTierTable.h`. Moving only the oracle camera
+one V5 tile must fail the comparison even with equal counts.
+
+Production streaming uses a one-chunk radius cap. The far producer captures
+every requested window. Six batches of one job per tier use a dry test field
+to exercise the build queue and CPU residency without a GPU. A span change
+invalidates completed work before collection, and the world swap invalidates
+queued work. Neither batch may supply coverage. FIFO and seeded job ordering
+(`LUMINUMBRA_JOB_THROTTLE=42`) must service the same jobs in different orders
+and produce byte-identical chunk and composite authority hashes before the
+swap and at the finish. Transient availability may differ. Increasing the
+edit radius from 2 m to 3 m in a third run must change both final hashes
+while preserving both pre-swap hashes.
+
+This count-based check stays inside the 32 km extent. Native visual quality,
+timing and floating-origin support beyond that extent remain separate work.
 
 ## Running the harness {#running-the-harness}
 

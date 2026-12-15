@@ -1,0 +1,241 @@
+{
+  "count_tolerance": 0,
+  "measurements": [
+    {
+      "bricks": 2048,
+      "false_openings": [
+        5,
+        65283
+      ],
+      "generation_samples": 384000,
+      "interior_air": [
+        377679,
+        392206
+      ],
+      "mesh_samples": 155262,
+      "mode": "BandLimited",
+      "mouths": [
+        9,
+        12
+      ],
+      "openings": [
+        211,
+        253
+      ],
+      "phase_flips": [
+        20068,
+        629828
+      ],
+      "silhouette": [
+        65342,
+        65417
+      ],
+      "tier": 3,
+      "triangles": 107186,
+      "unique_build_samples": 221788,
+      "y_m": [
+        -64,
+        128
+      ]
+    },
+    {
+      "bricks": 2048,
+      "false_openings": [
+        5,
+        65283
+      ],
+      "generation_samples": 384000,
+      "interior_air": [
+        377679,
+        392206
+      ],
+      "mesh_samples": 155262,
+      "mode": "BoxFiltered",
+      "mouths": [
+        9,
+        12
+      ],
+      "openings": [
+        211,
+        253
+      ],
+      "phase_flips": [
+        20068,
+        629828
+      ],
+      "silhouette": [
+        65342,
+        65417
+      ],
+      "tier": 3,
+      "triangles": 107186,
+      "unique_build_samples": 221788,
+      "y_m": [
+        -64,
+        128
+      ]
+    },
+    {
+      "bricks": 1077,
+      "false_openings": [
+        146,
+        65283
+      ],
+      "generation_samples": 256000,
+      "interior_air": [
+        1,
+        392206
+      ],
+      "mesh_samples": 103738,
+      "mode": "BandLimited",
+      "mouths": [
+        4,
+        12
+      ],
+      "openings": [
+        98,
+        253
+      ],
+      "phase_flips": [
+        304,
+        629828
+      ],
+      "silhouette": [
+        65216,
+        65417
+      ],
+      "tier": 4,
+      "triangles": 36490,
+      "unique_build_samples": 150805,
+      "y_m": [
+        -128,
+        128
+      ]
+    },
+    {
+      "bricks": 2048,
+      "false_openings": [
+        9340,
+        65283
+      ],
+      "generation_samples": 256000,
+      "interior_air": [
+        288766,
+        392206
+      ],
+      "mesh_samples": 159468,
+      "mode": "BoxFiltered",
+      "mouths": [
+        6,
+        12
+      ],
+      "openings": [
+        164,
+        253
+      ],
+      "phase_flips": [
+        64154,
+        629828
+      ],
+      "silhouette": [
+        56074,
+        65417
+      ],
+      "tier": 4,
+      "triangles": 119502,
+      "unique_build_samples": 159468,
+      "y_m": [
+        -128,
+        128
+      ]
+    },
+    {
+      "bricks": 1101,
+      "false_openings": [
+        1279,
+        65283
+      ],
+      "generation_samples": 256000,
+      "interior_air": [
+        0,
+        392206
+      ],
+      "mesh_samples": 106161,
+      "mode": "BandLimited",
+      "mouths": [
+        0,
+        12
+      ],
+      "openings": [
+        24,
+        253
+      ],
+      "phase_flips": [
+        1610,
+        629828
+      ],
+      "silhouette": [
+        63643,
+        65417
+      ],
+      "tier": 5,
+      "triangles": 33244,
+      "unique_build_samples": 150801,
+      "y_m": [
+        -256,
+        256
+      ]
+    },
+    {
+      "bricks": 2048,
+      "false_openings": [
+        57669,
+        65283
+      ],
+      "generation_samples": 256000,
+      "interior_air": [
+        278235,
+        392206
+      ],
+      "mesh_samples": 164065,
+      "mode": "BoxFiltered",
+      "mouths": [
+        10,
+        12
+      ],
+      "openings": [
+        213,
+        253
+      ],
+      "phase_flips": [
+        192064,
+        629828
+      ],
+      "silhouette": [
+        7683,
+        65417
+      ],
+      "tier": 5,
+      "triangles": 126554,
+      "unique_build_samples": 164065,
+      "y_m": [
+        -256,
+        256
+      ]
+    }
+  ],
+  "origin_xz_m": [
+    -8192,
+    8192
+  ],
+  "preset": "cave_dense",
+  "preset_content_hash": "6a26ccf02310a876",
+  "reference_spacing_m": 8,
+  "reference_width_m": 2048,
+  "reference_y_m": [
+    -64,
+    128
+  ],
+  "seed": 1337,
+  "surface_sampling_revision": 3
+}
