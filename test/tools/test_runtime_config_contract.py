@@ -533,7 +533,7 @@ class RuntimeConfigSourceContract(unittest.TestCase):
                   "menuPreviewState.scene_image.release_scene_image();",
                   "worldgenPreview.reset();", "render_pipeline_owner->shutdown();",
                   "render_pipeline_owner.reset();", "developerConsole.Shutdown();",
-                  "worldGenViewer.reset();", "ImGui_ImplOpenGL3_Shutdown();",
+                  "worldGenViewer.reset();", "ImGuiBackend::shutdown();",
                   "ImGui_ImplGlfw_Shutdown();", "ImGui::DestroyContext();",
                   "finish_shutdown();", "glfwDestroyWindow(window);", "glfwTerminate();")
         positions = [teardown.index(stage) for stage in stages]
@@ -570,7 +570,7 @@ class RuntimeConfigSourceContract(unittest.TestCase):
         self.assertIn("if(window){glfwDestroyWindow(window);window=nullptr;}"
                       "glfwTerminate();glfw_initialized=false;", teardown)
         self.assertIn("GLFWwindow*window=nullptr;boolimgui_started=false;", self.client)
-        self.assertIn('ImGui_ImplOpenGL3_Init("#version450");imgui_started=true;', self.client)
+        self.assertIn('ImGuiBackend::initialize(window);imgui_started=true;', self.client)
         self.assertIn("if(window){glfwMakeContextCurrent(window);}", teardown)
         self.assertIn("if(window){glfwSetWindowCloseCallback(window,nullptr);", teardown)
         for creation in ("g_uiManager=std::make_unique<", "render_pipeline_owner=std::make_unique<"):
@@ -578,7 +578,7 @@ class RuntimeConfigSourceContract(unittest.TestCase):
                                self.client.index("if(!gladLoadGLLoader("))
         mismatch = cpp_block(self.client, "if(!capture_size.empty()&&")
         self.assertIn("teardown_client(ignore_shutdown,[]{});return2;", mismatch)
-        self.assertLess(self.client.index('ImGui_ImplOpenGL3_Init("#version450");'),
+        self.assertLess(self.client.index('ImGuiBackend::initialize(window);'),
                         self.client.index("if(!capture_size.empty()&&"))
         self.assertLess(self.client.index("if(!capture_size.empty()&&"),
                         self.client.index("g_uiManager=std::make_unique<"))

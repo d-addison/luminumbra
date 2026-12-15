@@ -774,7 +774,7 @@ class NamedPassWiring(unittest.TestCase):
         group = main.index('PassGl::ScopedDebugGroup ui_group("UI")')
         end = main.index('if (g_rb_active || frame_attribution_enabled)', group)
         self.assertIn('g_uiManager->Render()', main[group:end])
-        self.assertIn('ImGui_ImplOpenGL3_RenderDrawData', main[group:end])
+        self.assertIn('ImGuiBackend::render', main[group:end])
 
     def test_far_world_submission_is_named_where_gl_is_available(self):
         pipeline = read(CLIENT / 'rendering/RenderPipeline.cpp')
