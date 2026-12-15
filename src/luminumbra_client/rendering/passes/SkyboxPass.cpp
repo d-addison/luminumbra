@@ -2,6 +2,7 @@
 #include "../DiagnosticDrawTable.h"
 #include "../ExposureModel.h"
 #include "../GBufferTargets.h"
+#include "PassGlHelpers.h"
 #include "core/Profiler.h"
 #include "rendering/rhi/DrawResources.h"
 

@@ -3,6 +3,7 @@
 #include "../IndexedUniformNames.h"
 #include "../RenderingDefaults.h"
 #include "DebugViewPass.h"
+#include "PassGlHelpers.h"
 #include "core/Profiler.h"
 #include "core/StrictNumeric.h"
 #include "rendering/PerfLeverProbe.h"
