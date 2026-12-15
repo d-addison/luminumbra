@@ -3,6 +3,7 @@
 #include "core/FoliageVisualReport.h"
 
 #include "core/RuntimeScenarioConfig.h"
+#include "core/scenarios/FarHorizonStations.h"
 #include "luminumbra_common/net/ReplicationEndpoint.h"
 #include "luminumbra_common/systems/SHIELD_WorldSystem.h"
 #include "nlohmann/json.hpp"
@@ -959,16 +960,6 @@ void WritePlayerViewAnalysis(
 // boundary (~192 m at the smoke radii) is analyzed with the below-horizon
 // sky-leak predicate and the strict void-cluster machinery - any sky/void
 // band at the live/far boundary fails the station.
-struct FarLodHorizonStation {
-    std::string name;
-    float yaw_degrees = 0.0f;
-    float pitch_degrees = 0.0f;
-    // Camera height above the spawn-column terrain (eye level or elevated).
-    float eye_height_meters = 1.8f;
-};
-
-std::vector<FarLodHorizonStation> BuildFarLodHorizonStations();
-
 void ApplyFarLodHorizonCamera(Luminumbra::world::GameSession* game_session,
                               Luminumbra::Rendering::Camera* camera,
                               const FarLodHorizonStation& station);
@@ -1123,7 +1114,8 @@ void WriteFarLodHorizonAnalysis(const std::filesystem::path& artifact_dir,
                                 double baseline_gbuffer_gpu_ms,
                                 double far_gbuffer_gpu_ms,
                                 bool gpu_timers_supported,
-                                bool enforce_sky_ratio);
+                                bool enforce_sky_ratio,
+                                std::uint32_t world_seed = 0);
 
 // --- skinned_mesh_visual_smoke: skinned G-Buffer stage gate ---
 // Spawns a procedurally generated rigged test mesh (LMS2 +.lanim written

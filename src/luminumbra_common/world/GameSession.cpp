@@ -17,6 +17,7 @@
 #include "Chunk.h"
 #include "FarWorldAuthorityProducer.h"
 #include "MarchingCubes.h"
+#include "StormReloadAccess.h"
 #include "SurfaceWorkBudget.h"
 #include "TerrainCollision.h"
 #include "TerrainSpawn.h"
@@ -8442,6 +8443,98 @@ bool GameSession::CaptureOwnerContinuation(std::string& bytes) const {
             {.chunk_id = chunk_id, .body_id = body.GetIndexAndSequenceNumber()});
     }
     return Persistence::EncodeOwnerContinuation(record, bytes);
+}
+
+namespace {
+
+// Forwards the storm quit/reload evidence capture's reads (and its two scenario/test
+// writes) to one session. Built from a const session, the mutators refuse.
+class GameSessionStormReloadAccess final : public StormReloadAccess {
+public:
+    explicit GameSessionStormReloadAccess(const GameSession& session)
+        : m_session(session) {}
+    explicit GameSessionStormReloadAccess(GameSession& session)
+        : m_session(session)
+        , m_mutable(&session) {}
+
+    const std::string& WorldOpenError() const override {
+        return m_session.GetWorldOpenError();
+    }
+    const FieldPageState& Fields() const override {
+        return m_session.GetFieldPages();
+    }
+    const WorldMetadata& Metadata() const override {
+        return m_session.GetMetadata();
+    }
+    const Vec3& AmbientAnchor() const override {
+        return m_session.GetAmbientFieldAnchor();
+    }
+    std::uint64_t SimulationTickCount() const override {
+        return m_session.GetSimulationTickCount();
+    }
+    const std::string& PresetContentHash() const override {
+        return m_session.PresetContentHash();
+    }
+    std::string SystemConfigIdentity() const override {
+        return m_session.SystemConfigIdentity();
+    }
+
+    Vec2 SampleGroundWind(const Vec3& position) const override {
+        return m_session.SampleRegionalWind(position, Systems::WindLayer::Ground);
+    }
+    Systems::WeatherSample SampleWeather(const Vec3& position) const override {
+        return m_session.SampleRegionalWeather(position);
+    }
+    float SampleAether(const Vec3& position) const override {
+        return m_session.SampleRegionalAether(position);
+    }
+
+    std::string RegionalWindSubHash() const override {
+        return m_session.ComputeRegionalWindSubHash();
+    }
+    std::string RegionalWeatherSubHash() const override {
+        return m_session.ComputeRegionalWeatherSubHash();
+    }
+    std::string RegionalAetherSubHash() const override {
+        return m_session.ComputeRegionalAetherSubHash();
+    }
+    std::string AetherStateSubHash() const override {
+        return m_session.ComputeAetherStateSubHash();
+    }
+    std::string WeatherSystemSubHash() const override {
+        const auto* weather_system = m_session.GetWeatherSystem();
+        return weather_system ? weather_system->ComputeWeatherSubHash() : std::string();
+    }
+
+    bool SetWeatherAge(RegionKey owner, std::uint64_t active_age) override {
+        if (m_mutable == nullptr) {
+            return false;
+        }
+        return const_cast<FieldPageState&>(m_mutable->GetFieldPages())
+            .set_weather_age(owner, active_age);
+    }
+    bool SaveFullSnapshotTo(const std::filesystem::path& save_dir) override {
+        if (m_mutable == nullptr) {
+            return false;
+        }
+        WorldStateSaveReport report;
+        return m_mutable->SaveWorldStateTo(save_dir, &report, /*full_snapshot=*/true) &&
+               report.saved;
+    }
+
+private:
+    const GameSession& m_session;
+    GameSession* m_mutable = nullptr;
+};
+
+} // namespace
+
+std::unique_ptr<StormReloadAccess> MakeStormReloadAccess(const GameSession& session) {
+    return std::make_unique<GameSessionStormReloadAccess>(session);
+}
+
+std::unique_ptr<StormReloadAccess> MakeStormReloadAccess(GameSession& session) {
+    return std::make_unique<GameSessionStormReloadAccess>(session);
 }
 
 } // namespace Luminumbra::world
