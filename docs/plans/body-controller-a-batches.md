@@ -796,7 +796,7 @@ to resolve these is stale. Keep them fixed. The following are proposals
 for gaps in the contracts, pending owner review.
 
 **Owner decisions, 2026-12-15.** The owner accepted all eight proposed
-rulings below (Q1–Q8) as written. Wave 1 (A1.1, A2.1, A3.1) starts now,
+rulings below (Q1–Q8) as written. The first three batches (A1.1, A2.1, A3.1) start now,
 ahead of v0.3.3. Session integration, the revision bump and the cutover
 keep their existing gates.
 
