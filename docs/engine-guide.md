@@ -17,14 +17,14 @@ fallback, including when obsolete artifacts coexist with current region files.
 | World metadata | `world_info.json` declares `container_version: 2` for ordinary unindexed saves, or `container_version: 3` with `snapshotFormat: 1` for indexed saves; missing versions are obsolete |
 | Seed conversion | New worlds store `seedConversionVersion: 1` and uint32 `resolvedSeed`; both absent retains legacy conversion |
 | Terrain generation | `terrainGenerationRevision` must be the integer `1` in each world metadata file and region manifest |
-| Terrain mesher revision | New worlds store uint32 `terrainMesherRevision` (current: `kTerrainMesherRevision` in `MarchingCubes.h`); absent reads as 0 and means saved terrain meshes may predate the current mesher |
-| Region container | `chunks/region/r.<rx>.<rz>.lmr`: `LMR1` magic, little-endian `u16` container version `2`, `u16` record count, record headers and LZ4 payloads |
+| Terrain mesher revision | Lod-0 records can carry a uint32 revision. Untagged records use `terrainMesherRevision` from `world_info.json`, which defaults to 0. |
+| Region container | `chunks/region/r.<rx>.<rz>.lmr` begins with `LMR1` magic, a little-endian `u16` version and a `u16` record count. Version 2 uses 18-byte record headers. Version 3 extends the headers in regions with terrain mesh revisions. Both use LZ4 payloads. |
 | World manifest | `chunks/region/world-manifest.json`: unindexed schema `luminumbra.persistence.world_manifest.v1`, indexed schema `luminumbra.persistence.world_manifest.v2`; both use `container: "LMR1"`, `container_version: 2` |
 | Far-LOD record payload | `FSD2` magic, payload version `3` inside the LMR1 container |
 | Terrain preset | New presets use integer `schema_rev: 9` with sampling revision `3`. Revision `6` and omitted revisions retain historical missing-field semantics |
 
-Manifest schemas v1 and v2 are distinct from LMR1 container v2, FSD2 payload
-v3, and project version 0.3.0. Lod-0 records retain the canonical
+Manifest schemas v1 and v2 have independent versions from the LMR1 containers and
+FSD2 payload v3. Lod-0 records retain the canonical
 `world_state_snapshot.v1` in-memory serialization. This does not restore support
 for obsolete on-disk snapshots, their backups, LMR1 v1, or older far-LOD payloads.
 
@@ -104,18 +104,25 @@ conversion for nonnumeric text on the toolchain that created the world; reopenin
 and resaving retain that absence. This additive conversion version is independent
 of the metadata envelope and leaves world-hash encoding unchanged.
 
-New worlds also record uint32 `terrainMesherRevision` in `world_info.json`: the
-revision of the terrain mesher whose output the world's chunk records may hold
-(`kTerrainMesherRevision` in `MarchingCubes.h`; bump it whenever mesher output
-changes for the same input). Saved terrain meshes are reused on load only when the
-stored value equals the current constant. An absent, older or newer value drops the
-persisted terrain mesh of every adopted chunk that has terrain authority and queues
-it for the normal remesh; water meshes come from a separate generator and are kept.
-A save made by this build stamps the lower of the revision the world was opened with
-and the current constant, because partial saves leave older chunk records in place:
-an upgraded old world keeps its stale (absent) stamp rather than vouching for records
-it did not rewrite. Readers and writers refuse a value that is not an integer in
-the uint32 range. The field is additive and does not change `kAuthorityRulesRevision`.
+New worlds record the current `terrainMesherRevision` in `world_info.json`.
+Update `kTerrainMesherRevision` in `MarchingCubes.h` when mesher output changes for
+the same input. On adoption, a terrain mesh is reusable when its record revision
+equals the current mesher revision. Records without an explicit revision inherit
+the world stamp. Stale terrain meshes are dropped and queued for streaming
+remesh. Water meshes use a separate generator and are retained.
+
+When streaming rebuilds a stale mesh, the next save that includes its chunk
+records the new revision. An incremental save preserves untouched records.
+Indexed Save-As carries the source revision with copied records. The world earns
+the current stamp when every destination lod-0 record resolves to the current
+revision, including records outside the resident set.
+
+LMR1 region version 3 appends a little-endian uint32 to each 18-byte record
+header. Flag bit `0x04` marks an explicit revision and is valid only on lod-0
+records. A clear flag requires zero in the extension and uses the world stamp.
+Indexed snapshots include explicit revision bytes in their region member
+digests. Regions without explicit revisions use version 2. Metadata and world
+manifest versions and simulation authority rules retain their existing values.
 
 LREC1 server recordings store `(uint64(1) << 32) | resolvedSeed` in the existing
 `seed` slot and retain the original `seed_string`, including empty input. Playback

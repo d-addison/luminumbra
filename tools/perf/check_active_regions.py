@@ -286,24 +286,35 @@ def saved_record(member, record_id):
     """Select a lod-0 record only after validating the complete LMR1 framing."""
     require(uint(record_id) and len(member) >= 8 and member[:4] == b"LMR1", "invalid region header")
     version, count = struct.unpack_from("<HH", member, 4)
-    require(version == 2 and count > 0 and count <= (len(member) - 8) // 18,
+    extended = version == 3
+    header_size = 22 if extended else 18
+    require(version in (2, 3) and count > 0 and count <= (len(member) - 8) // header_size,
             "invalid region version or manifest")
-    position = 8 + count * 18
+    position = 8 + count * header_size
     selected = None
     decoded = 0
+    has_revision = False
     keys = set()
     # u16 count bounds headers to 65535; only the selected record is decoded.
     for index in range(count):
-        identity, lod, flags, size, compressed = struct.unpack_from("<QBBII", member, 8 + index * 18)
+        offset = 8 + index * header_size
+        identity, lod, flags, size, compressed = struct.unpack_from("<QBBII", member, offset)
+        allowed_flags = 7 if extended else 3
         decoded += size
-        require(lod <= 2 and flags & ~3 == 0 and (lod, identity) not in keys
+        require(lod <= 2 and flags & ~allowed_flags == 0 and (lod, identity) not in keys
                 and 0 < size <= MAX_RECORD and decoded <= MAX_REGION_DECODED
                 and 0 < compressed <= MAX_RECORD + MAX_RECORD // 255 + 16
                 and compressed <= len(member) - position, "invalid region record")
+        if extended:
+            revision, = struct.unpack_from("<I", member, offset + 18)
+            tagged = bool(flags & 4)
+            require(lod == 0 if tagged else revision == 0, "invalid terrain mesh revision header")
+            has_revision |= tagged
         keys.add((lod, identity))
         if lod == 0 and identity == record_id:
             selected = (position, compressed, size)
         position += compressed
+    require(not extended or has_revision, "missing terrain mesh revisions")
     require(position == len(member) and selected is not None, "missing edited record or trailing region bytes")
     position, compressed, size = selected
     return decode_lz4(memoryview(member)[position:position + compressed], size)

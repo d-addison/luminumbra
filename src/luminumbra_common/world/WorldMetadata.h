@@ -20,8 +20,7 @@ struct WorldMetadata {
     // Zero means both seed fields were absent on disk: retain legacy conversion.
     std::uint32_t seedConversionVersion = 0;
     std::uint32_t resolvedSeed = 0;
-    // Terrain mesher revision recorded on disk; zero when the field is absent (a save
-    // that predates it). Sessions always write the current World::MarchingCubes revision.
+    // World stamp for records without their own terrain mesh revision, or zero when absent.
     std::uint32_t terrainMesherRevision = 0;
 };
 

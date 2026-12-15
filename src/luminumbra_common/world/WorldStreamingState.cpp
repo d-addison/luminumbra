@@ -1,4 +1,5 @@
 #include "WorldStreamingState.h"
+#include "MarchingCubes.h"
 #include "core/Profiler.h"
 
 #include <algorithm>
@@ -113,14 +114,17 @@ std::vector<WorldStreamingState::ChunkPtr> WorldStreamingState::snapshot_chunks(
     return chunks;
 }
 
-std::vector<ChunkID> WorldStreamingState::dirty_chunk_ids() const {
+std::vector<ChunkID> WorldStreamingState::dirty_chunk_ids(bool include_rebuilt_terrain) const {
     std::vector<ChunkID> ids;
 
     {
         LUMIN_PROFILE_LOCK(
             std::shared_lock<std::shared_mutex>, lock, m_chunks_mutex, "World chunks lock wait");
         for (const auto& [id, chunk] : m_chunks) {
-            if (chunk && chunk->is_voxel_data_dirty()) {
+            if (chunk &&
+                (chunk->is_voxel_data_dirty() ||
+                 (include_rebuilt_terrain &&
+                  chunk->rebuilt_terrain_mesh(World::MarchingCubes::kTerrainMesherRevision)))) {
                 ids.push_back(id);
             }
         }

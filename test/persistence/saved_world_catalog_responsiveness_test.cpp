@@ -332,8 +332,10 @@ TEST_F(SavedWorldCatalogResponsiveness, CatalogKeepsCompleteLoadAndWriterRefusal
             damaged[4] = 1;
             expected = WorldSaveService::kObsoleteWorldMessage;
         } else if (fault == 4) {
-            damaged[4] = 3;
-            expected = "unsupported future LMR1 container version 3" + suffix;
+            constexpr auto future = WorldSaveService::kTerrainMeshRegionVersion + 1;
+            damaged[4] = static_cast<char>(future);
+            expected =
+                "unsupported future LMR1 container version " + std::to_string(future) + suffix;
         } else {
             P::SnapshotIndex index;
             std::vector<std::string> errors;

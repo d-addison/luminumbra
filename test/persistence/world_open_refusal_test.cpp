@@ -60,6 +60,7 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <initializer_list>
 #include <ios>
 #include <limits>
 #include <map>
@@ -315,7 +316,8 @@ protected:
         } else if (kind == 2) {
             Write(save / "chunks/world-state.json.bak", "obsolete backup");
         } else if (kind == 3 || kind == 4 || kind == 5) {
-            bytes[4] = kind == 5 ? 3 : 1;
+            bytes[4] =
+                static_cast<char>(kind == 5 ? WorldSaveService::kTerrainMeshRegionVersion + 1 : 1);
             if (kind == 3)
                 fs::remove(manifest);
             if (kind == 4) {
@@ -823,21 +825,27 @@ protected:
     }
 
     // Replaces the fixture's chunk with a Ready chunk that carries persisted render buffers.
-    void SaveReadyChunk(bool terrain_mesh) {
+    void SaveReadyChunk(bool terrain_mesh, std::initializer_list<IVec3> coords = {IVec3(0)}) {
         fs::remove_all(save / "chunks");
         WorldStreamingState state;
-        auto chunk = state.get_or_create_chunk(IVec3(0, 0, 0));
-        chunk->sdf_data.assign(static_cast<std::size_t>(CHUNK_SIZE_X + 1) * (CHUNK_SIZE_Y + 1) *
-                                   (CHUNK_SIZE_Z + 1),
-                               1.0f);
-        chunk->heightmap_data.assign(
-            static_cast<std::size_t>(CHUNK_SIZE_X + 1) * (CHUNK_SIZE_Z + 1), 8.0f);
-        chunk->mark_sdf_loaded_or_edited();
-        if (terrain_mesh) {
-            AddTriangle(*chunk, false);
+        for (const auto& coord : coords) {
+            auto chunk = state.get_or_create_chunk(coord);
+            for (int z = 0; z <= CHUNK_SIZE_Z; ++z) {
+                for (int y = 0; y <= CHUNK_SIZE_Y; ++y) {
+                    for (int x = 0; x <= CHUNK_SIZE_X; ++x) {
+                        chunk->sdf_data.push_back(static_cast<float>(y) - 8.5f);
+                    }
+                }
+            }
+            chunk->heightmap_data.assign(
+                static_cast<std::size_t>(CHUNK_SIZE_X + 1) * (CHUNK_SIZE_Z + 1), 8.5f);
+            chunk->mark_sdf_loaded_or_edited();
+            if (terrain_mesh) {
+                AddTriangle(*chunk, false);
+            }
+            AddTriangle(*chunk, true);
+            chunk->set_state(ChunkState::Ready);
         }
-        AddTriangle(*chunk, true);
-        chunk->set_state(ChunkState::Ready);
         ASSERT_TRUE(WorldSaveService{}.save_world(state, save));
     }
 
@@ -851,19 +859,31 @@ protected:
         Write(save / "world_info.json", metadata.dump());
     }
 
-    std::shared_ptr<Chunk> LoadFixtureChunk(GameSession& session) {
+    std::shared_ptr<Chunk> LoadFixtureChunk(GameSession& session,
+                                            const std::string& id = "fixture",
+                                            const IVec3& coords = IVec3(0),
+                                            bool indexed = false) {
         session.SetRootPath(RootString());
         session.SetJobSystem(&jobs);
-        session.SetActiveRegionsEnabled(false);
-        if (!session.LoadWorld("fixture")) {
+        session.SetActiveRegionsEnabled(indexed);
+        if (!session.LoadWorld(id)) {
             return nullptr;
         }
-        for (const auto& chunk : session.GetWorldSystem()->snapshot_streamed_chunks()) {
-            if (chunk->get_coords() == IVec3(0, 0, 0)) {
-                return chunk;
-            }
+        return session.GetWorldSystem()->find_streamed_chunk(coords);
+    }
+
+    void StreamMesh(GameSession& session, const Chunk& chunk) {
+        auto& world = *session.GetWorldSystem();
+        world.debug_set_streaming_radius_cap(1);
+        const Vec3 anchor =
+            Vec3(chunk.get_coords()) * Vec3(CHUNK_SIZE_X, CHUNK_SIZE_Y, CHUNK_SIZE_Z) +
+            Vec3(8.0f, 8.0f, 8.0f);
+        for (int frame = 0; frame < 4; ++frame) {
+            world.update(session.GetRegistry(), anchor, nullptr, false);
+            world.wait_for_streaming_jobs();
         }
-        return nullptr;
+        ASSERT_EQ(chunk.get_state(), ChunkState::Ready);
+        ASSERT_GT(chunk.mesh_indices.size(), 3u);
     }
 
     void ExpectQueuedForRemesh(const Chunk& chunk) {
@@ -912,18 +932,18 @@ TEST_F(TerrainMesherRevision, StaleReadyChunkWithEmptyMeshIsQueuedForRemesh) {
 }
 
 TEST_F(TerrainMesherRevision, NewerRevisionIsHandledAsStaleWithoutRefusing) {
+    constexpr auto future = Luminumbra::World::MarchingCubes::kTerrainMesherRevision + 1;
     SaveReadyChunk(true);
-    SetStoredRevision(Luminumbra::World::MarchingCubes::kTerrainMesherRevision + 1);
+    SetStoredRevision(future);
     GameSession session;
     const auto chunk = LoadFixtureChunk(session);
     ASSERT_NE(chunk, nullptr) << session.GetWorldOpenError();
     ExpectQueuedForRemesh(*chunk);
-    // A later save never claims more than this build produced.
+    // The untouched record still inherits the revision of the build that wrote it.
     ASSERT_TRUE(session.SaveWorld());
     const auto metadata = nlohmann::json::parse(Read(save / "world_info.json"));
     ASSERT_TRUE(metadata.contains("terrainMesherRevision"));
-    EXPECT_EQ(metadata.at("terrainMesherRevision"),
-              static_cast<std::uint32_t>(Luminumbra::World::MarchingCubes::kTerrainMesherRevision));
+    EXPECT_EQ(metadata.at("terrainMesherRevision"), future);
 }
 
 TEST_F(TerrainMesherRevision, CurrentRevisionKeepsPersistedTerrainMesh) {
@@ -949,6 +969,92 @@ TEST_F(TerrainMesherRevision, StaleWorldKeepsItsStampAcrossSaves) {
     ASSERT_TRUE(session.SaveWorld());
     const auto metadata = nlohmann::json::parse(Read(save / "world_info.json"));
     EXPECT_FALSE(metadata.contains("terrainMesherRevision"));
+}
+
+TEST_F(TerrainMesherRevision, PreFixWorldEarnsStampAfterStreamingRemeshAndSave) {
+    using namespace Luminumbra::World::MarchingCubes;
+    SaveReadyChunk(true);
+    SetStoredRevision(nullptr);
+    const auto region = WorldSaveService::region_file_path(save, 0, 0);
+    const auto stale_bytes = Read(region);
+    std::size_t rebuilt_indices = 0;
+    {
+        GameSession session;
+        const auto chunk = LoadFixtureChunk(session);
+        ASSERT_NE(chunk, nullptr) << session.GetWorldOpenError();
+        ExpectQueuedForRemesh(*chunk);
+        StreamMesh(session, *chunk);
+        rebuilt_indices = chunk->mesh_indices.size();
+        WorldSaveService::set_interrupt_before_region_replace_for_testing(true);
+        EXPECT_FALSE(session.SaveWorldState());
+        WorldSaveService::set_interrupt_before_region_replace_for_testing(false);
+        EXPECT_TRUE(Read(region) == stale_bytes);
+        ASSERT_TRUE(session.SaveWorldState());
+    }
+    EXPECT_FALSE(Read(region) == stale_bytes);
+    const auto metadata = nlohmann::json::parse(Read(save / "world_info.json"));
+    EXPECT_EQ(metadata.value("terrainMesherRevision", 0u), kTerrainMesherRevision);
+    WorldStreamingState on_disk;
+    std::vector<std::string> errors;
+    ASSERT_TRUE(WorldSaveService{}.load_world(on_disk, save, errors));
+    ResetTerrainMeshBuildStats();
+    GameSession reopened;
+    const auto chunk = LoadFixtureChunk(reopened);
+    ASSERT_NE(chunk, nullptr) << reopened.GetWorldOpenError();
+    EXPECT_EQ(chunk->get_state(), ChunkState::Ready);
+    EXPECT_EQ(chunk->mesh_indices.size(), rebuilt_indices);
+    std::size_t dropped = 0;
+    for (const auto& stored : on_disk.snapshot_chunks()) {
+        const auto loaded = reopened.GetWorldSystem()->find_streamed_chunk(stored->get_coords());
+        if (stored->get_state() == ChunkState::Ready &&
+            (!loaded || loaded->get_state() != ChunkState::Ready ||
+             loaded->mesh_indices != stored->mesh_indices)) {
+            ++dropped;
+        }
+    }
+    EXPECT_EQ(dropped, 0u);
+    EXPECT_EQ(GetTerrainMeshBuildStats().jobs, 0u);
+}
+
+TEST_F(TerrainMesherRevision, ColdStaleRecordBlocksIncrementalAndSaveAsStamps) {
+    using namespace Luminumbra::World::MarchingCubes;
+    constexpr auto stale_revision = kTerrainMesherRevision + 1;
+    const std::array cold_coords{IVec3(29, 0, 0), IVec3(64, 0, 0)};
+    SaveReadyChunk(true, {IVec3(0), cold_coords.front(), cold_coords.back()});
+    SetStoredRevision(stale_revision);
+    GameSession session;
+    const auto near = LoadFixtureChunk(session, "fixture", IVec3(0), true);
+    ASSERT_NE(near, nullptr) << session.GetWorldOpenError();
+    for (const auto& coords : cold_coords)
+        ASSERT_EQ(session.GetWorldSystem()->find_streamed_chunk(coords), nullptr);
+    StreamMesh(session, *near);
+    const auto rebuilt_indices = near->mesh_indices;
+    ASSERT_TRUE(session.SaveWorldState());
+
+    const auto exported = save.parent_path() / "exported";
+    ASSERT_TRUE(session.SaveWorldStateTo(exported, nullptr, true));
+    for (const auto& directory : {save, exported}) {
+        SCOPED_TRACE(directory.filename().generic_string());
+        const auto metadata = nlohmann::json::parse(Read(directory / "world_info.json"));
+        const auto stamp = metadata.value("terrainMesherRevision", 0u);
+        EXPECT_NE(stamp, kTerrainMesherRevision);
+        WorldStreamingState on_disk;
+        std::vector<std::string> errors;
+        ASSERT_TRUE(WorldSaveService{}.load_world(on_disk, directory, errors));
+        for (const auto& coords : cold_coords) {
+            const auto cold = on_disk.find_chunk(coords);
+            ASSERT_NE(cold, nullptr);
+            EXPECT_EQ(cold->mesh_indices.size(), 3u);
+            EXPECT_EQ(cold->terrain_mesh_revision.value_or(stamp), stale_revision);
+        }
+
+        GameSession reopened;
+        const auto retained =
+            LoadFixtureChunk(reopened, directory.filename().generic_string(), IVec3(0), true);
+        ASSERT_NE(retained, nullptr) << reopened.GetWorldOpenError();
+        EXPECT_EQ(retained->mesh_indices, rebuilt_indices);
+        EXPECT_EQ(retained->get_state(), ChunkState::Ready);
+    }
 }
 
 TEST_F(TerrainMesherRevision, NewWorldStampsCurrentRevisionAndRoundTrips) {
@@ -6400,8 +6506,31 @@ TEST_F(WorldOpenRefusal, SaveAsWithTrailingSeparatorRetainsCanonicalPendingEdits
         EXPECT_EQ(exported.find_chunk(chunk->get_id())->heightmap_data, chunk->heightmap_data);
         ASSERT_TRUE(session->SaveWorldState());
         EXPECT_FALSE(chunk->is_voxel_data_dirty());
-        EXPECT_EQ(Read(WorldSaveService::region_file_path(canonical, 0, 0)),
-                  Read(WorldSaveService::region_file_path(destination, 0, 0)));
+        const auto read_records = [&](const fs::path& path, auto& records) {
+            return WorldSaveService::read_container_records(
+                WorldSaveService::region_file_path(path, 0, 0), records, &errors);
+        };
+        std::vector<WorldSaveService::ContainerRecord> canonical_records;
+        std::vector<WorldSaveService::ContainerRecord> exported_records;
+        ASSERT_TRUE(read_records(canonical, canonical_records));
+        ASSERT_TRUE(read_records(destination, exported_records));
+        ASSERT_EQ(canonical_records.size(), exported_records.size());
+        const auto read_stamp = [](const fs::path& path) {
+            return world::ReadTerrainMesherRevision(
+                nlohmann::json::parse(Read(path / "world_info.json")));
+        };
+        const auto canonical_stamp = read_stamp(canonical);
+        const auto exported_stamp = read_stamp(destination);
+        for (std::size_t i = 0; i < canonical_records.size(); ++i) {
+            const auto& original = canonical_records[i];
+            const auto& copy = exported_records[i];
+            EXPECT_EQ(original.id, copy.id);
+            EXPECT_EQ(original.lod_level, copy.lod_level);
+            EXPECT_EQ(original.flags, copy.flags);
+            EXPECT_TRUE(original.payload == copy.payload) << original.id;
+            EXPECT_EQ(original.terrain_mesh_revision.value_or(canonical_stamp),
+                      copy.terrain_mesh_revision.value_or(exported_stamp));
+        }
         runner.Shutdown();
     }
 }

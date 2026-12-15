@@ -920,7 +920,8 @@ private:
     void RestoreAmbientFieldsAtTick(std::uint64_t tick);
     bool SaveWorldMetadataTo(const std::filesystem::path& save_dir,
                              Persistence::CreatedWorldArtifacts* artifacts = nullptr,
-                             const std::string* owner_bytes = nullptr) const;
+                             const std::string* owner_bytes = nullptr,
+                             std::optional<std::uint32_t> terrain_revision = std::nullopt) const;
     bool SaveWorldStateToImpl(const std::filesystem::path& save_dir,
                               WorldStateSaveReport* report,
                               bool full_snapshot,
@@ -928,10 +929,13 @@ private:
     bool PrepareWorldMetadataTo(const std::filesystem::path& save_dir,
                                 bool full_metadata,
                                 std::string& bytes,
-                                const std::string* owner_bytes = nullptr) const;
+                                const std::string* owner_bytes = nullptr,
+                                std::optional<std::uint32_t> terrain_revision = std::nullopt) const;
     friend class GameSessionGroundMetadataTest;
-    bool ReconcileWorldStateMetadataTo(const std::filesystem::path& save_dir,
-                                       const std::string* owner_bytes = nullptr);
+    bool
+    ReconcileWorldStateMetadataTo(const std::filesystem::path& save_dir,
+                                  const std::string* owner_bytes = nullptr,
+                                  std::optional<std::uint32_t> terrain_revision = std::nullopt);
     struct LoadedWorldState;
     bool ReadWorldStateFrom(const std::filesystem::path& save_dir,
                             LoadedWorldState& state,

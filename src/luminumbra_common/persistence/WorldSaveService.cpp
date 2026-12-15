@@ -26,6 +26,7 @@
 #include "world/ActiveRegionLedger.h"
 #include "world/Chunk.h"
 #include "world/FarLodStore.h"
+#include "world/MarchingCubes.h"
 #include "world/WorldClock.h"
 #include "world/WorldMetadata.h"
 #include "world/WorldStreamingState.h"
@@ -508,9 +509,14 @@ constexpr std::size_t kRegionFileHeaderSize = 8;
 // Record header: u64 id | u8 lod_level | u8 flags | u32 uncompressed_size |
 // u32 compressed_size.
 constexpr std::size_t kRecordHeaderSize = 18;
+// The extended record header appends a u32 revision. Its presence flag
+// distinguishes an explicit unknown revision (0) from the world-stamp fallback.
+constexpr std::size_t kTerrainMeshRecordHeaderSize = kRecordHeaderSize + 4;
 
 constexpr std::uint8_t kRecordFlagEdited = 0x01;
 constexpr std::uint8_t kRecordFlagWaterPresent = 0x02;
+constexpr std::uint8_t kRecordFlagTerrainMeshRevision = 0x04;
+constexpr std::uint8_t kLegacyRecordFlags = kRecordFlagEdited | kRecordFlagWaterPresent;
 
 // Discovery may follow a directory link only within the resolved save root.
 // Payload leaves still use no-follow, same-handle type/length/read admission.
@@ -762,7 +768,20 @@ struct RegionRecord {
     std::uint8_t flags = 0;
     std::uint32_t uncompressed_size = 0;
     std::string compressed_payload;
+    std::optional<std::uint32_t> terrain_mesh_revision = std::nullopt;
 };
+
+bool RegionHasTerrainMeshRevision(const std::vector<RegionRecord>& records) {
+    return std::ranges::any_of(records, [](const RegionRecord& record) {
+        return record.terrain_mesh_revision.has_value();
+    });
+}
+
+std::uint8_t RegionRecordWireFlags(const RegionRecord& record) {
+    return record.terrain_mesh_revision
+               ? static_cast<std::uint8_t>(record.flags | kRecordFlagTerrainMeshRevision)
+               : record.flags;
+}
 
 int FloorDiv(int value, int divisor) {
     const int quotient = value / divisor;
@@ -3230,13 +3249,15 @@ bool ReadRegionFile(const std::filesystem::path& path,
                     bool missing_allowed = false,
                     AuthorityReadBudget* budget = nullptr,
                     const SavedInputFile::Version* expected_version = nullptr,
-                    SavedInputFile::Version* admitted_version = nullptr) {
+                    SavedInputFile::Version* admitted_version = nullptr,
+                    bool headers_only = false) {
     LUMIN_PROFILE_ZONE_N("File save read");
     if (budget && !AuthorityReadBudget::Charge(1, budget->limits.probes, budget->probes)) {
         AddError(errors, "authority probe limit exceeded");
         return false;
     }
-    RegionReadCounter().fetch_add(1, std::memory_order_relaxed);
+    if (!headers_only)
+        RegionReadCounter().fetch_add(1, std::memory_order_relaxed);
     if (stop.stop_requested()) {
         AddError(errors, "Saved-world validation cancelled.");
         return false;
@@ -3277,13 +3298,16 @@ bool ReadRegionFile(const std::filesystem::path& path,
         AddError(errors, WorldSaveService::kObsoleteWorldMessage);
         return false;
     }
-    if (version > kRegionVersion)
+    const bool terrain_mesh_header = version == WorldSaveService::kTerrainMeshRegionVersion;
+    if (version != kRegionVersion && !terrain_mesh_header)
         return refuse("unsupported future LMR1 container version " + std::to_string(version));
+    const auto record_header_size =
+        terrain_mesh_header ? kTerrainMeshRecordHeaderSize : kRecordHeaderSize;
     const auto count = ReadU16(control + 6);
     if (budget && (!AuthorityReadBudget::Charge(count, budget->limits.records, budget->records) ||
                    !AuthorityReadBudget::Charge(count, budget->limits.headers, budget->headers)))
         return refuse("authority record or header limit exceeded");
-    const std::size_t manifest_bytes = static_cast<std::size_t>(count) * kRecordHeaderSize;
+    const std::size_t manifest_bytes = static_cast<std::size_t>(count) * record_header_size;
     if (file_size < kRegionFileHeaderSize + manifest_bytes)
         return refuse("region file record manifest is truncated");
     // The 8-byte control is validated before buffering anything proportional.
@@ -3299,20 +3323,34 @@ bool ReadRegionFile(const std::filesystem::path& path,
     std::set<std::pair<u8, u64>> keys;
     std::uint64_t payload_bytes = 0;
     std::uint64_t work_bytes = 0;
+    const auto allowed_flags = terrain_mesh_header
+                                   ? kLegacyRecordFlags | kRecordFlagTerrainMeshRevision
+                                   : kLegacyRecordFlags;
     for (std::size_t index = 0; index < count; ++index) {
         if (stop.stop_requested())
             return refuse("Saved-world validation cancelled.");
         const auto* entry =
-            reinterpret_cast<const unsigned char*>(manifest.data()) + index * kRecordHeaderSize;
+            reinterpret_cast<const unsigned char*>(manifest.data()) + index * record_header_size;
         auto& record = candidate[index];
         record.id = ReadU64(entry);
         record.lod_level = entry[8];
-        record.flags = entry[9];
+        const auto flags = entry[9];
+        record.flags = flags & kLegacyRecordFlags;
         record.uncompressed_size = ReadU32(entry + 10);
         const auto compressed_size = ReadU32(entry + 14);
-        if (record.lod_level > 2 || (record.flags & ~3u) != 0u ||
+        if (record.lod_level > 2 || (flags & ~allowed_flags) != 0 ||
             !keys.emplace(record.lod_level, record.id).second)
             return refuse("corrupt or unknown region record header");
+        if (terrain_mesh_header) {
+            const auto revision = ReadU32(entry + kRecordHeaderSize);
+            if ((flags & kRecordFlagTerrainMeshRevision) != 0) {
+                if (record.lod_level != 0)
+                    return refuse("unexpected terrain mesh revision on a far record");
+                record.terrain_mesh_revision = revision;
+            } else if (revision != 0) {
+                return refuse("unexpected terrain mesh revision without a presence flag");
+            }
+        }
         if (record.uncompressed_size == 0 ||
             record.uncompressed_size > SavedInputLimits::kRegionRecordBytes ||
             compressed_size == 0 || compressed_size > SavedInputLimits::kRegionCompressedBytes ||
@@ -3334,12 +3372,18 @@ bool ReadRegionFile(const std::filesystem::path& path,
         return refuse("region record payload is truncated: payload lengths do not match file size");
     if (payload_bytes != available_payload_bytes)
         return refuse("region file payload lengths do not match file size");
+    if (terrain_mesh_header && !RegionHasTerrainMeshRevision(candidate))
+        return refuse("extended region header is missing terrain mesh revisions");
+    if (headers_only) {
+        out_records = std::move(candidate);
+        return true;
+    }
     // All declared sizes and aggregate decompression work pass before any payload allocation.
     for (std::size_t index = 0; index < count; ++index) {
         if (stop.stop_requested())
             return refuse("Saved-world validation cancelled.");
         const auto* entry =
-            reinterpret_cast<const unsigned char*>(manifest.data()) + index * kRecordHeaderSize;
+            reinterpret_cast<const unsigned char*>(manifest.data()) + index * record_header_size;
         auto& payload = candidate[index].compressed_payload;
         payload.resize(ReadU32(entry + 14));
         if (!input.read_exact(payload.data(), payload.size(), stop))
@@ -3364,7 +3408,8 @@ bool AdmitRegionWrite(const std::vector<RegionRecord>& records, std::vector<std:
     std::uint64_t work_bytes = 0;
     std::set<std::pair<u8, u64>> keys;
     for (const auto& record : records) {
-        if (record.lod_level > 2 || (record.flags & ~3u) != 0u ||
+        if (record.lod_level > 2 || (record.flags & ~kLegacyRecordFlags) != 0 ||
+            (record.lod_level != 0 && record.terrain_mesh_revision) ||
             !keys.emplace(record.lod_level, record.id).second || record.uncompressed_size == 0 ||
             record.uncompressed_size > SavedInputLimits::kRegionRecordBytes ||
             record.compressed_payload.empty() ||
@@ -3398,6 +3443,16 @@ bool CreatePayloadDirectory(const std::filesystem::path& destination,
     return false;
 }
 
+void AppendRegionRecordHeader(std::string& bytes, const RegionRecord& record, bool extended) {
+    AppendU64(bytes, record.id);
+    bytes.push_back(static_cast<char>(record.lod_level));
+    bytes.push_back(static_cast<char>(RegionRecordWireFlags(record)));
+    AppendU32(bytes, record.uncompressed_size);
+    AppendU32(bytes, static_cast<std::uint32_t>(record.compressed_payload.size()));
+    if (extended)
+        AppendU32(bytes, record.terrain_mesh_revision.value_or(0));
+}
+
 bool WriteRegionFile(const std::filesystem::path& path,
                      std::vector<RegionRecord>& records,
                      std::vector<std::string>* errors,
@@ -3414,7 +3469,9 @@ bool WriteRegionFile(const std::filesystem::path& path,
     });
 
     std::string bytes;
-    std::size_t total_bytes = kRegionFileHeaderSize + records.size() * kRecordHeaderSize;
+    const bool extended = RegionHasTerrainMeshRevision(records);
+    const auto record_header_size = extended ? kTerrainMeshRecordHeaderSize : kRecordHeaderSize;
+    std::size_t total_bytes = kRegionFileHeaderSize + records.size() * record_header_size;
     for (const RegionRecord& record : records) {
         if (record.compressed_payload.size() > std::numeric_limits<std::uint32_t>::max() ||
             record.compressed_payload.size() > bytes.max_size() - total_bytes) {
@@ -3428,16 +3485,12 @@ bool WriteRegionFile(const std::filesystem::path& path,
     bytes.reserve(total_bytes);
 
     bytes.append(kRegionMagic, sizeof(kRegionMagic));
-    AppendU16(bytes, kRegionVersion);
+    AppendU16(bytes, extended ? WorldSaveService::kTerrainMeshRegionVersion : kRegionVersion);
     AppendU16(bytes, static_cast<std::uint16_t>(records.size()));
     std::uint64_t owners_rewritten = 0;
     for (const RegionRecord& record : records) {
         owners_rewritten += record.lod_level == 0 ? 1u : 0u;
-        AppendU64(bytes, record.id);
-        bytes.push_back(static_cast<char>(record.lod_level));
-        bytes.push_back(static_cast<char>(record.flags));
-        AppendU32(bytes, record.uncompressed_size);
-        AppendU32(bytes, static_cast<std::uint32_t>(record.compressed_payload.size()));
+        AppendRegionRecordHeader(bytes, record, extended);
     }
     for (const RegionRecord& record : records) {
         bytes.append(record.compressed_payload);
@@ -3586,6 +3639,7 @@ std::shared_ptr<Chunk> DecodeChunkRecord(const RegionRecord& record,
     } else if ((record.flags & kRecordFlagEdited) == 0u) {
         chunks.front()->mark_sdf_generated_current_params();
     }
+    chunks.front()->terrain_mesh_revision = record.terrain_mesh_revision;
     return chunks.front();
 }
 
@@ -3606,6 +3660,7 @@ struct ChunkRecordKey {
     std::uint8_t flags = 0;
     std::uint32_t uncompressed_size = 0;
     std::string_view compressed_payload;
+    std::optional<std::uint32_t> terrain_mesh_revision;
     friend bool operator==(const ChunkRecordKey&, const ChunkRecordKey&) = default;
 };
 
@@ -3614,7 +3669,8 @@ ChunkRecordKey ChunkRecordKeyOf(const RegionRecord& record) {
                           record.lod_level,
                           record.flags,
                           record.uncompressed_size,
-                          record.compressed_payload};
+                          record.compressed_payload,
+                          record.terrain_mesh_revision};
 }
 
 // Validation still reads the current file and checks region/index identity.
@@ -4535,9 +4591,11 @@ MemberDigest Lod0Fingerprint(const std::vector<RegionRecord>& records) {
     for (const RegionRecord* record : lod0) {
         std::string header;
         AppendU64(header, record->id);
-        header.push_back(static_cast<char>(record->flags));
+        header.push_back(static_cast<char>(RegionRecordWireFlags(*record)));
         AppendU32(header, record->uncompressed_size);
         AppendU32(header, static_cast<std::uint32_t>(record->compressed_payload.size()));
+        if (record->terrain_mesh_revision)
+            AppendU32(header, *record->terrain_mesh_revision);
         fold(header);
         fold(record->compressed_payload);
         digest.bytes += header.size() + record->compressed_payload.size();
@@ -4593,6 +4651,7 @@ private:
             const RegionRecord& current = *lod0[index];
             if (known.id != current.id || known.flags != current.flags ||
                 known.uncompressed_size != current.uncompressed_size ||
+                known.terrain_mesh_revision != current.terrain_mesh_revision ||
                 known.compressed_payload != current.compressed_payload)
                 return false;
         }
@@ -5152,6 +5211,7 @@ bool WorldSaveService::read_save_format(const std::filesystem::path& save_dir,
             AddError(errors, error);
             return false;
         }
+        format.terrain_mesher_revision = world::ReadTerrainMesherRevision(metadata);
     }
     if (!ReadSavedJson(world_manifest_path(save_dir),
                        SavedInputLimits::kManifestBytes,
@@ -7228,6 +7288,33 @@ bool WorldSaveService::has_chunk_snapshot(const std::filesystem::path& save_dir)
            decoded_chunks != 0;
 }
 
+bool WorldSaveService::terrain_meshes_current(const std::filesystem::path& save_dir,
+                                              std::uint32_t legacy_revision,
+                                              bool& current,
+                                              std::vector<std::string>* errors) {
+    try {
+        const auto inventory = ReadWorldPersistenceInventory(save_dir, {}, true);
+        for (const auto& path : inventory.region_files) {
+            std::vector<RegionRecord> records;
+            if (!ReadRegionFile(path, records, errors, {}, false, nullptr, nullptr, nullptr, true))
+                return false;
+            if (std::ranges::any_of(records, [legacy_revision](const RegionRecord& record) {
+                    return record.lod_level == 0 &&
+                           record.terrain_mesh_revision.value_or(legacy_revision) !=
+                               World::MarchingCubes::kTerrainMesherRevision;
+                })) {
+                current = false;
+                return true;
+            }
+        }
+        current = true;
+        return true;
+    } catch (const std::exception& error) {
+        AddError(errors, error.what());
+        return false;
+    }
+}
+
 bool WorldSaveService::validate_save(const std::filesystem::path& save_dir,
                                      std::vector<std::string>* errors,
                                      const std::stop_token& stop) {
@@ -7278,6 +7365,7 @@ bool WorldSaveService::read_container_records(const std::filesystem::path& regio
         record.id = raw.id;
         record.lod_level = raw.lod_level;
         record.flags = raw.flags;
+        record.terrain_mesh_revision = raw.terrain_mesh_revision;
         if (!DecompressPayload(raw, record.payload, errors)) {
             out_records.clear();
             return false;
@@ -7466,6 +7554,7 @@ bool WorldSaveService::upsert_container_records(const SaveOwnership&,
             raw.id = record.id;
             raw.lod_level = record.lod_level;
             raw.flags = record.flags;
+            raw.terrain_mesh_revision = record.terrain_mesh_revision;
             if (!CompressPayload(record.payload, raw, errors, SaveWork().bytes_compressed)) {
                 return false;
             }
@@ -9720,16 +9809,15 @@ std::shared_ptr<Chunk> DecodeAuthorityRecord(const RegionRecord& record,
 ChunkReadCache::Region IndexChunkReadRegion(std::vector<RegionRecord> records) {
     ChunkReadCache::Region region;
     region.header.append(kRegionMagic, sizeof(kRegionMagic));
-    AppendU16(region.header, kRegionVersion);
+    const bool extended = RegionHasTerrainMeshRevision(records);
+    const auto record_header_size = extended ? kTerrainMeshRecordHeaderSize : kRecordHeaderSize;
+    AppendU16(region.header,
+              extended ? WorldSaveService::kTerrainMeshRegionVersion : kRegionVersion);
     AppendU16(region.header, static_cast<std::uint16_t>(records.size()));
-    std::uint64_t offset = kRegionFileHeaderSize + records.size() * kRecordHeaderSize;
+    std::uint64_t offset = kRegionFileHeaderSize + records.size() * record_header_size;
     for (std::size_t i = 0; i < records.size(); ++i) {
         const auto& record = records[i];
-        AppendU64(region.header, record.id);
-        region.header.push_back(static_cast<char>(record.lod_level));
-        region.header.push_back(static_cast<char>(record.flags));
-        AppendU32(region.header, record.uncompressed_size);
-        AppendU32(region.header, static_cast<std::uint32_t>(record.compressed_payload.size()));
+        AppendRegionRecordHeader(region.header, record, extended);
         if (record.lod_level == 0)
             region.positions.emplace(record.id, std::pair{i, offset});
         offset += record.compressed_payload.size();
@@ -10228,6 +10316,10 @@ WorldSaveService::read_chunk(const std::filesystem::path& save_dir,
             else
                 RepairOwnedWaterRecordFlag(*result.chunk, record);
             result.chunk->normalize_for_park();
+            if (!result.chunk->terrain_mesh_revision &&
+                admission->format.terrain_mesher_revision !=
+                    World::MarchingCubes::kTerrainMesherRevision)
+                result.chunk->terrain_mesh_revision = admission->format.terrain_mesher_revision;
             result.status = ChunkReadStatus::Found;
             return result;
         }
@@ -10723,10 +10815,12 @@ struct WorldSaveService::PreparedWorldWrite::Data {
 WorldSaveService::PreparedWorldWrite::PreparedWorldWrite() = default;
 WorldSaveService::PreparedWorldWrite::~PreparedWorldWrite() = default;
 
-bool WorldSaveService::PreparedWorldWrite::prepare(const WorldStreamingState& state,
-                                                   const std::filesystem::path& save_dir,
-                                                   bool dirty_only,
-                                                   std::vector<std::string>* errors) {
+bool WorldSaveService::PreparedWorldWrite::prepare(
+    const WorldStreamingState& state,
+    const std::filesystem::path& save_dir,
+    bool dirty_only,
+    std::vector<std::string>* errors,
+    std::optional<std::uint32_t> destination_terrain_revision) {
     m_data.reset();
     auto candidate = std::make_unique<Data>();
     candidate->save_dir = save_dir;
@@ -10735,7 +10829,7 @@ bool WorldSaveService::PreparedWorldWrite::prepare(const WorldStreamingState& st
             return false;
         std::set<std::pair<int, int>> dirty_regions;
         if (dirty_only) {
-            for (const auto id : state.dirty_chunk_ids()) {
+            for (const auto id : state.dirty_chunk_ids(destination_terrain_revision.has_value())) {
                 if (const auto chunk = state.find_chunk(id)) {
                     int rx = 0, rz = 0;
                     region_coords_for_chunk(chunk->get_coords(), rx, rz);
@@ -10804,8 +10898,25 @@ bool WorldSaveService::PreparedWorldWrite::prepare(const WorldStreamingState& st
                     previous_flags = records[existing->second].flags;
                 }
                 record.flags = ChunkRecordFlags(*chunk, previous_flags);
+                record.terrain_mesh_revision = chunk->terrain_mesh_revision;
+                if (destination_terrain_revision) {
+                    constexpr auto current = World::MarchingCubes::kTerrainMesherRevision;
+                    const bool rebuilt = chunk->rebuilt_terrain_mesh(current);
+                    const bool terrain_absent =
+                        chunk->sdf_data.empty() && chunk->heightmap_data.empty() &&
+                        chunk->mesh_vertices.empty() && chunk->mesh_indices.empty();
+                    const auto revision = rebuilt || terrain_absent
+                                              ? current
+                                              : record.terrain_mesh_revision.value_or(current);
+                    if (revision != *destination_terrain_revision || rebuilt)
+                        record.terrain_mesh_revision = revision;
+                    else if (revision != current)
+                        record.terrain_mesh_revision.reset();
+                }
 
                 if (existing != record_index.end() && record.flags == previous_flags &&
+                    record.terrain_mesh_revision ==
+                        records[existing->second].terrain_mesh_revision &&
                     AdmittedChunkRecordCache().matches_serialized(
                         ChunkRecordKeyOf(records[existing->second]),
                         ChunkSnapshotInputBytes(*chunk)))

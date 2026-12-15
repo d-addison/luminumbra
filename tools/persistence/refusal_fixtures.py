@@ -212,19 +212,29 @@ def _frame(path, version):
         header = handle.read(8)
         require(len(header) == 8 and header[:4] == b"LMR1", "invalid region header")
         actual_version, count = struct.unpack("<HH", header[4:])
-        require(actual_version == version and count > 0, "region version/count mismatch")
-        payload_offset = 8 + count * 18
+        extended = actual_version == version + 1
+        require((actual_version == version or extended) and count > 0, "region version/count mismatch")
+        header_size = 22 if extended else 18
+        allowed_flags = 7 if extended else 3
+        has_revision = False
+        payload_offset = 8 + count * header_size
         require(size >= payload_offset, "truncated record headers")
         keys = set()
         for _ in range(count):
-            record = handle.read(18)
-            require(len(record) == 18, "truncated record header")
-            identity, lod, flags, raw_size, compressed_size = struct.unpack("<QBBII", record)
-            require(lod <= 2 and flags & ~3 == 0 and (lod, identity) not in keys,
+            record = handle.read(header_size)
+            require(len(record) == header_size, "truncated record header")
+            identity, lod, flags, raw_size, compressed_size = struct.unpack_from("<QBBII", record)
+            require(lod <= 2 and flags & ~allowed_flags == 0 and (lod, identity) not in keys,
                     "unknown or duplicate region record")
+            if extended:
+                revision, = struct.unpack_from("<I", record, 18)
+                tagged = bool(flags & 4)
+                require(lod == 0 if tagged else revision == 0, "invalid terrain mesh revision header")
+                has_revision |= tagged
             require(raw_size > 0 and compressed_size > 0, "empty record payload")
             keys.add((lod, identity))
             payload_offset += compressed_size
+        require(not extended or has_revision, "missing terrain mesh revisions")
         require(payload_offset == size, "region payload framing/count/length mismatch")
     return size
 

@@ -5662,7 +5662,8 @@ namespace {
 bool CopyDurableRegionsForSave(const Systems::SHIELD_WorldSystem& world,
                                const WorldStreamingState& state,
                                const fs::path& source_dir,
-                               const fs::path& save_dir) {
+                               const fs::path& save_dir,
+                               std::uint32_t destination_revision) {
     // Transfer each source region once. Resident/parked truth supersedes disk;
     // memory and decode work are bounded by one admitted region at a time.
     Persistence::WorldSaveService copier;
@@ -5676,6 +5677,14 @@ bool CopyDurableRegionsForSave(const Systems::SHIELD_WorldSystem& world,
         Persistence::WorldSaveService::region_coords_for_chunk(coords, rx, rz);
         disk_regions[{rx, rz}].insert(id);
     }
+    if (disk_regions.empty())
+        return true;
+    Persistence::WorldSaveService::SaveFormat source_format;
+    if (!Persistence::WorldSaveService::read_save_format(source_dir, source_format, &copy_errors)) {
+        for (const auto& error : copy_errors)
+            LUMINUMBRA_CORE_ERROR("World save-as failed: {}", error);
+        return false;
+    }
     bool copied = true;
     for (const auto& [region, expected] : disk_regions) {
         std::vector<std::shared_ptr<Chunk>> chunks;
@@ -5686,9 +5695,16 @@ bool CopyDurableRegionsForSave(const Systems::SHIELD_WorldSystem& world,
             break;
         }
         WorldStreamingState transferred;
-        for (const auto& chunk : chunks)
-            if (expected.contains(chunk->get_id()))
-                transferred.insert_chunk(chunk);
+        for (const auto& chunk : chunks) {
+            if (!expected.contains(chunk->get_id()))
+                continue;
+            // A legacy record used the source world stamp. Retain its provenance
+            // explicitly so the destination's stamp cannot vouch for this copy.
+            if (!chunk->terrain_mesh_revision &&
+                source_format.terrain_mesher_revision != destination_revision)
+                chunk->terrain_mesh_revision = source_format.terrain_mesher_revision;
+            transferred.insert_chunk(chunk);
+        }
         if (transferred.size() != expected.size()) {
             copy_errors.push_back("expected durable chunk missing during save-as");
             copied = false;
@@ -5944,11 +5960,12 @@ bool GameSession::SaveWorld() {
 }
 
 bool GameSession::ReconcileWorldStateMetadataTo(const fs::path& save_dir,
-                                                const std::string* owner_bytes) {
+                                                const std::string* owner_bytes,
+                                                std::optional<std::uint32_t> terrain_revision) {
     if (m_activeRegionsEnabled || m_renderCalendar.has_value() || m_weatherSchedule)
-        return SaveWorldMetadataTo(save_dir, nullptr, owner_bytes);
+        return SaveWorldMetadataTo(save_dir, nullptr, owner_bytes, terrain_revision);
     std::string bytes;
-    if (!PrepareWorldMetadataTo(save_dir, false, bytes, owner_bytes))
+    if (!PrepareWorldMetadataTo(save_dir, false, bytes, owner_bytes, terrain_revision))
         return false;
     if (bytes.empty())
         return true;
@@ -6009,10 +6026,8 @@ bool GameSession::SavedPresetCompatible(const fs::path& save_dir) const {
 }
 
 namespace {
-// What this session may claim about the terrain meshes in its saves. A world created by
-// this build is current. A loaded world keeps the revision it was opened with: partial
-// saves leave older chunk records in place, so only a rewrite of every record could
-// raise it. A revision from a newer build is lowered to this build's own.
+// Metadata creation and standalone reconciliation use the session's known revision.
+// State saves pass the revision established from the destination record inventory.
 std::uint32_t SavedTerrainMesherRevision(const WorldMetadata& metadata) {
     return std::min(metadata.terrainMesherRevision, World::MarchingCubes::kTerrainMesherRevision);
 }
@@ -6044,7 +6059,8 @@ bool PersistSavedPreset(const fs::path& save_dir,
 
 bool GameSession::SaveWorldMetadataTo(const fs::path& save_dir,
                                       Persistence::CreatedWorldArtifacts* artifacts,
-                                      const std::string* owner_bytes) const {
+                                      const std::string* owner_bytes,
+                                      std::optional<std::uint32_t> terrain_revision) const {
     if (FoliageStep::PersistencePending(*this) || !IsSimulationTickBoundary() || save_dir.empty() ||
         ((m_transientWorld || m_metadata.worldId.empty()) &&
          (m_activeRegionsEnabled || !m_renderCalendar)) ||
@@ -6057,7 +6073,7 @@ bool GameSession::SaveWorldMetadataTo(const fs::path& save_dir,
     if (!ClockConfigurationCompatible(save_dir) || !SavedPresetCompatible(save_dir))
         return false;
     std::string bytes;
-    if (!PrepareWorldMetadataTo(save_dir, true, bytes, owner_bytes))
+    if (!PrepareWorldMetadataTo(save_dir, true, bytes, owner_bytes, terrain_revision))
         return false;
     if (!Persistence::WorldSaveService::validate_save(save_dir))
         return false;
@@ -6084,7 +6100,32 @@ bool GameSession::SaveWorldMetadataTo(const fs::path& save_dir,
 bool GameSession::PrepareWorldMetadataTo(const fs::path& save_dir,
                                          bool full_metadata,
                                          std::string& bytes,
-                                         const std::string* owner_bytes) const {
+                                         const std::string* owner_bytes,
+                                         std::optional<std::uint32_t> terrain_revision) const {
+    const auto dump_metadata = [&](nlohmann::json& metadata, std::uint32_t prior_revision) {
+        const auto set_revision = [&](std::uint32_t revision) {
+            if (revision != 0)
+                metadata["terrainMesherRevision"] = revision;
+            else
+                metadata.erase("terrainMesherRevision");
+        };
+        const auto dump = [&] {
+            return Persistence::AdmitMetadata(metadata) &&
+                   Persistence::BoundedJsonDump(
+                       metadata, Persistence::SavedInputLimits::kMetadataBytes, bytes, 4) &&
+                   Persistence::WorldSaveService::admit_metadata_bytes(bytes);
+        };
+        const auto revision = terrain_revision.value_or(prior_revision);
+        set_revision(revision);
+        if (dump())
+            return true;
+        if (revision != World::MarchingCubes::kTerrainMesherRevision || prior_revision == revision)
+            return false;
+        // A large legacy metadata envelope can still save when it has no room for the optional
+        // stamp.
+        set_revision(prior_revision);
+        return dump();
+    };
     nlohmann::json owner_metadata;
     bool owner_metadata_missing = true;
     if (owner_bytes) {
@@ -6168,13 +6209,7 @@ bool GameSession::PrepareWorldMetadataTo(const fs::path& save_dir,
                     : Persistence::WorldSaveService::kContainerVersion;
         }
         metadata["waterSimCursor"] = cursor;
-        // A partial save never raises what the destination already records.
-        if (const auto revision = std::min(SavedTerrainMesherRevision(m_metadata),
-                                           ReadTerrainMesherRevision(metadata));
-            revision != 0)
-            metadata["terrainMesherRevision"] = revision;
-        else
-            metadata.erase("terrainMesherRevision");
+        const auto prior_revision = ReadTerrainMesherRevision(metadata);
         if (owner_bytes) {
             metadata["owner_continuation"] = *owner_bytes;
         }
@@ -6185,9 +6220,7 @@ bool GameSession::PrepareWorldMetadataTo(const fs::path& save_dir,
             const auto& anchor = m_weatherSystem->ScheduleAnchor();
             metadata["weatherScheduleAnchor"] = {anchor.x, anchor.y, anchor.z};
         }
-        if (!Persistence::BoundedJsonDump(
-                metadata, Persistence::SavedInputLimits::kMetadataBytes, bytes, 4) ||
-            !Persistence::WorldSaveService::admit_metadata_bytes(bytes)) {
+        if (!dump_metadata(metadata, prior_revision)) {
             LUMINUMBRA_CORE_ERROR(
                 "Saved-input admission refused: metadata exceeds 2 MiB compatibility limit.");
             return false;
@@ -6220,8 +6253,6 @@ bool GameSession::PrepareWorldMetadataTo(const fs::path& save_dir,
         metadata_json["seedConversionVersion"] = m_metadata.seedConversionVersion;
         metadata_json["resolvedSeed"] = m_metadata.resolvedSeed;
     }
-    if (const auto revision = SavedTerrainMesherRevision(m_metadata); revision != 0)
-        metadata_json["terrainMesherRevision"] = revision;
     if (!m_activeRegionsEnabled && m_renderCalendar)
         metadata_json["renderCalendar"] = WorldClock(0, *m_renderCalendar).calendar_metadata();
     if (m_activeRegionsEnabled) {
@@ -6244,13 +6275,11 @@ bool GameSession::PrepareWorldMetadataTo(const fs::path& save_dir,
     if (owner_bytes) {
         metadata_json["owner_continuation"] = *owner_bytes;
     }
-    if (!Persistence::AdmitMetadata(metadata_json) ||
-        !Persistence::BoundedJsonDump(
-            metadata_json, Persistence::SavedInputLimits::kMetadataBytes, bytes, 4)) {
+    if (!dump_metadata(metadata_json, SavedTerrainMesherRevision(m_metadata))) {
         LUMINUMBRA_CORE_ERROR("Saved-input admission refused: metadata compatibility limit.");
         return false;
     }
-    return Persistence::WorldSaveService::admit_metadata_bytes(bytes);
+    return true;
 }
 
 std::filesystem::path GameSession::GetSaveRootPath() const {
@@ -6542,7 +6571,8 @@ bool GameSession::SaveWorldStateToImpl(const std::filesystem::path& save_dir,
             // including calm counters, even when its depth and flux match generation.
             if (m_activeRegionsEnabled && !full_snapshot && chunk &&
                 chunk->sdf_provenance() == ChunkSdfProvenance::GeneratedCurrentParams &&
-                !chunk->needs_authority() && !chunk->is_voxel_data_dirty())
+                !chunk->needs_authority() && !chunk->is_voxel_data_dirty() &&
+                !chunk->rebuilt_terrain_mesh(World::MarchingCubes::kTerrainMesherRevision))
                 continue;
             state.insert_chunk(chunk);
         }
@@ -6596,7 +6626,7 @@ bool GameSession::SaveWorldStateToImpl(const std::filesystem::path& save_dir,
             if (auto* transaction = Persistence::SaveTransaction::active_for(save_dir))
                 transaction->defer_until_commit(std::move(committed));
         };
-        const std::vector<ChunkID> dirty_ids = state.dirty_chunk_ids();
+        const std::vector<ChunkID> dirty_ids = state.dirty_chunk_ids(true);
         result.chunks_dirty = dirty_ids.size();
         if (report)
             *report = result;
@@ -6614,6 +6644,10 @@ bool GameSession::SaveWorldStateToImpl(const std::filesystem::path& save_dir,
             return false;
 
         std::vector<std::string> errors;
+        Persistence::WorldSaveService::SaveFormat destination_format;
+        if (!Persistence::WorldSaveService::read_save_format(save_dir, destination_format, &errors))
+            return false;
+        const auto destination_revision = destination_format.terrain_mesher_revision;
         std::error_code source_path_error;
         const auto source_directory =
             Filesystem::WeaklyCanonicalPath(m_regionDurableDirectory, source_path_error);
@@ -6648,7 +6682,8 @@ bool GameSession::SaveWorldStateToImpl(const std::filesystem::path& save_dir,
             !prepared_plants.prepare(plant_snapshot, &errors) ||
             (write_fields && !prepared_fields.prepare(m_fieldPages, &errors)) ||
             (write_chunks &&
-             !prepared_chunks.prepare(state, save_dir, !full_snapshot && has_snapshot, &errors))) {
+             !prepared_chunks.prepare(
+                 state, save_dir, !full_snapshot && has_snapshot, &errors, destination_revision))) {
             for (const auto& error : errors)
                 LUMINUMBRA_CORE_ERROR("World state admission refused: {}", error);
             return false;
@@ -6691,11 +6726,13 @@ bool GameSession::SaveWorldStateToImpl(const std::filesystem::path& save_dir,
             return false;
         }
         if (retarget &&
-            !CopyDurableRegionsForSave(*m_worldSystem, state, m_regionDurableDirectory, save_dir)) {
+            !CopyDurableRegionsForSave(
+                *m_worldSystem, state, m_regionDurableDirectory, save_dir, destination_revision)) {
             return false;
         }
 
-        if (retarget && write_chunks && !prepared_chunks.prepare(state, save_dir, false, &errors))
+        if (retarget && write_chunks &&
+            !prepared_chunks.prepare(state, save_dir, false, &errors, destination_revision))
             return false;
         if (prepared_energy.state.has_value()) {
             if (auto* transaction = Persistence::SaveTransaction::active_for(save_dir);
@@ -6710,7 +6747,7 @@ bool GameSession::SaveWorldStateToImpl(const std::filesystem::path& save_dir,
         // so an older worker result cannot integrate against newly persisted chunks.
         if (write_chunks) {
             for (const ChunkID id : dirty_ids) {
-                if (const auto chunk = state.find_chunk(id))
+                if (const auto chunk = state.find_chunk(id); chunk && chunk->is_voxel_data_dirty())
                     m_worldSystem->notify_far_lod_authority_durable(chunk->get_coords());
             }
         }
@@ -6774,19 +6811,39 @@ bool GameSession::SaveWorldStateToImpl(const std::filesystem::path& save_dir,
         // Publish complete-save metadata and reconcile presentation calendars only
         // after every payload succeeds, before acknowledging any dirty chunks.
         write_metadata = write_metadata && !m_transientWorld;
+        bool all_current = false;
         if (ok)
-            ok = write_metadata ? SaveWorldMetadataTo(save_dir, nullptr, owner_record)
-                                : ReconcileWorldStateMetadataTo(save_dir, owner_record);
+            ok = Persistence::WorldSaveService::terrain_meshes_current(
+                save_dir, destination_revision, all_current, &errors);
+        constexpr auto current = World::MarchingCubes::kTerrainMesherRevision;
+        const auto saved_revision =
+            all_current ? current : (destination_revision == current ? 0u : destination_revision);
+        if (ok)
+            ok = write_metadata
+                     ? SaveWorldMetadataTo(save_dir, nullptr, owner_record, saved_revision)
+                     : ReconcileWorldStateMetadataTo(save_dir, owner_record, saved_revision);
         for (const auto& error : errors)
             LUMINUMBRA_CORE_ERROR("World state save failed: {}", error);
         if (!ok)
             return false;
 
         if (m_transientWorld || canonical_save) {
-            if (auto* transaction = Persistence::SaveTransaction::active_for(save_dir))
-                transaction->defer_until_commit(acknowledge);
-            else
+            std::vector<std::shared_ptr<Chunk>> rebuilt_chunks;
+            for (const auto id : dirty_ids) {
+                const auto chunk = state.find_chunk(id);
+                if (chunk && chunk->rebuilt_terrain_mesh(current))
+                    rebuilt_chunks.push_back(chunk);
+            }
+            const auto acknowledge_saved = [acknowledge,
+                                            rebuilt_chunks = std::move(rebuilt_chunks)] {
                 acknowledge();
+                for (const auto& chunk : rebuilt_chunks)
+                    chunk->terrain_mesh_revision = World::MarchingCubes::kTerrainMesherRevision;
+            };
+            if (auto* transaction = Persistence::SaveTransaction::active_for(save_dir))
+                transaction->defer_until_commit(acknowledge_saved);
+            else
+                acknowledge_saved();
         }
         if (m_activeRegionsEnabled && canonical_save) {
             const auto expected_ledger = m_activeRegionLedger.canonical_bytes();
@@ -7457,8 +7514,11 @@ void GameSession::AdoptWorldStateFrom(const fs::path& save_dir, LoadedWorldState
         // Meshes baked by an older terrain mesher (or one this build cannot vouch for) are
         // dropped and the chunk is queued for a fresh mesh. A Ready chunk with an empty mesh
         // is queued too: the older mesher could have left a hole where a surface was.
-        if (saved.terrain_mesher_revision != World::MarchingCubes::kTerrainMesherRevision &&
+        const auto terrain_revision =
+            chunk->terrain_mesh_revision.value_or(saved.terrain_mesher_revision);
+        if (terrain_revision != World::MarchingCubes::kTerrainMesherRevision &&
             chunk->discard_terrain_mesh_for_remesh()) {
+            chunk->terrain_mesh_revision = terrain_revision;
             ++remeshed_for_revision;
         }
         const bool has_mesh = !chunk->mesh_vertices.empty() && !chunk->mesh_indices.empty();
@@ -7473,11 +7533,10 @@ void GameSession::AdoptWorldStateFrom(const fs::path& save_dir, LoadedWorldState
     }
 
     if (remeshed_for_revision > 0) {
-        LUMINUMBRA_CORE_INFO(
-            "Terrain mesher revision {} (current {}): {} saved chunk meshes dropped for remesh",
-            saved.terrain_mesher_revision,
-            World::MarchingCubes::kTerrainMesherRevision,
-            remeshed_for_revision);
+        LUMINUMBRA_CORE_INFO("Terrain mesher revision mismatch: {} saved chunk meshes dropped for "
+                             "remesh (current {})",
+                             remeshed_for_revision,
+                             World::MarchingCubes::kTerrainMesherRevision);
     }
 
     // Legacy boot-time water-resolution migration (regional water defers resizing

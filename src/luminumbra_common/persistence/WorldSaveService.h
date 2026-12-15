@@ -195,8 +195,9 @@ private:
 // Persists WorldStreamingState snapshots beneath a world save directory.
 //
 // Current layout: chunks/region/r.<rx>.<rz>.lmr and world-manifest.json.
-// LMR1: magic | u16 version=2 | u16 record_count | record headers | LZ4 payloads.
+// LMR1: magic | u16 version (2 or 3) | u16 record_count | record headers | LZ4 payloads.
 // Record headers: u64 id | u8 lod | u8 flags | u32 raw_size | u32 compressed_size.
+// Version 3 appends a u32 terrain mesh revision (present when flags includes bit 0x04).
 // Lod-0 payloads retain canonical in-memory world_state_snapshot.v1 serialization.
 // Obsolete disk formats are refused; migration is not supported.
 class WorldSaveService {
@@ -215,12 +216,15 @@ public:
 
     // LMR payload wire version; metadata envelopes have their own version boundary.
     static constexpr std::uint16_t kContainerVersion = 2;
+    // Only LMR regions with explicit terrain mesh stamps use the extended record header.
+    static constexpr std::uint16_t kTerrainMeshRegionVersion = kContainerVersion + 1;
     static constexpr std::uint16_t kIndexedMetadataVersion = 3;
     // Revision 0 (absent) predates the portable simplex noise arithmetic.
     static constexpr std::uint32_t kTerrainGenerationRevision = 1;
     struct SaveFormat {
         bool indexed = false;
         bool requires_index = false;
+        std::uint32_t terrain_mesher_revision = 0;
     };
     // Present invalid control files refuse; only v2 metadata/v1 manifests permit index absence.
     static bool read_save_format(const std::filesystem::path& save_dir,
@@ -373,6 +377,11 @@ public:
     static bool has_world_save(const std::filesystem::path& save_dir);
     // A ledger or other sibling record alone is not an initial chunk snapshot.
     static bool has_chunk_snapshot(const std::filesystem::path& save_dir);
+    // Inspect the final destination record headers while the caller holds save ownership.
+    static bool terrain_meshes_current(const std::filesystem::path& save_dir,
+                                       std::uint32_t legacy_revision,
+                                       bool& current,
+                                       std::vector<std::string>* errors);
 
     // Validates all existing persistence artifacts before a writer may modify them.
     // A missing save is valid. Diagnostics distinguish obsolete, future and corrupt files.
@@ -436,6 +445,7 @@ public:
         u8 lod_level = 0;
         u8 flags = 0;
         std::string payload; // uncompressed payload bytes
+        std::optional<std::uint32_t> terrain_mesh_revision = std::nullopt;
     };
     // Reads and decompresses every record of a region file. A missing file is
     // a clean miss: returns true with out_records empty.
@@ -906,7 +916,8 @@ public:
         bool prepare(const WorldStreamingState& state,
                      const std::filesystem::path& save_dir,
                      bool dirty_only,
-                     std::vector<std::string>* errors = nullptr);
+                     std::vector<std::string>* errors = nullptr,
+                     std::optional<std::uint32_t> destination_terrain_revision = std::nullopt);
         bool publish(std::vector<std::string>* errors = nullptr,
                      std::size_t* regions_written = nullptr);
 

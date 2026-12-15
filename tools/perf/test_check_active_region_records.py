@@ -50,6 +50,10 @@ class ActiveRegionRecordEvidenceContract(EvidenceFixture):
     def test_region_and_lz4_framing_refusals_and_overlap(self):
         member = region()
         self.assertEqual(check.saved_record(member, 7), b"edit")
+        extended = (b"LMR1" + struct.pack("<HH", 3, 1) + member[8:17]
+                    + bytes([member[17] | 4]) + member[18:26] + struct.pack("<I", 1)
+                    + member[26:])
+        self.assertEqual(check.saved_record(extended, 7), b"edit")
         pair = region(others=((9, b"sibling"),))
         first_size = struct.unpack_from("<I", pair, 22)[0]
         reordered = (pair[:8] + pair[26:44] + pair[8:26]

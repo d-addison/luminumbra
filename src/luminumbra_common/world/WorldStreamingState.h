@@ -37,7 +37,7 @@ public:
     // Ids of chunks whose voxel data is dirty (unsaved post-generation edits),
     // sorted ascending. Computed from the chunk flags so there is no separate
     // dirty set to keep in sync.
-    std::vector<ChunkID> dirty_chunk_ids() const;
+    std::vector<ChunkID> dirty_chunk_ids(bool include_rebuilt_terrain = false) const;
 
 private:
     mutable std::shared_mutex m_chunks_mutex;

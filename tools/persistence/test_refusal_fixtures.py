@@ -178,6 +178,14 @@ class RefusalFixtureContract(unittest.TestCase):
                 self.rejected()
                 path.write_bytes(before)
 
+    def test_source_allows_mixed_region_versions(self):
+        legacy = region(records=[(5, 0, 1, 8, b"opaque")])
+        extended = (b"LMR1" + struct.pack("<HH", 3, 1) + legacy[8:17] + bytes([5])
+                    + legacy[18:26] + struct.pack("<I", 1) + legacy[26:])
+        write(self.save / self.first, extended)
+        self.create()
+        fixtures.verify(self.output)
+
     def test_invalid_region_framing_headers_and_lengths(self):
         path = self.save / self.first
         good = path.read_bytes()

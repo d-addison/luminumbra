@@ -11,6 +11,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <utility>
 #include <vector>
 
@@ -392,7 +393,8 @@ public:
     // nothing to rebuild and is left alone. Call only after workers have drained.
     // Returns true when the chunk was queued.
     bool discard_terrain_mesh_for_remesh() {
-        if (sdf_data.empty() && heightmap_data.empty()) {
+        if (sdf_data.empty() && heightmap_data.empty() && mesh_vertices.empty() &&
+            mesh_indices.empty()) {
             return false;
         }
         invalidate_near_terrain_snapshot();
@@ -472,6 +474,13 @@ public:
                    epoch, epoch + 1u, std::memory_order_acq_rel, std::memory_order_acquire)) {}
     }
 
+    // Absence uses the world stamp for a decoded legacy record. Adoption records a
+    // stale fallback before invalidating the LOD; a published terrain mesh sets a new LOD.
+    std::optional<std::uint32_t> terrain_mesh_revision;
+    [[nodiscard]] bool rebuilt_terrain_mesh(std::uint32_t revision) const {
+        return terrain_mesh_revision && *terrain_mesh_revision != revision &&
+               current_lod.load(std::memory_order_acquire) >= 0;
+    }
     std::vector<VoxelVertex> mesh_vertices;
     std::vector<u32> mesh_indices;
     std::vector<VoxelVertex> water_mesh_vertices;

@@ -25,10 +25,12 @@ keys and nonfinite numbers. Input JSON is limited to 1 MiB per file.
 
 The producer reads the single `constexpr` container version declaration in
 `src/luminumbra_common/persistence/WorldSaveService.h`, and reads the engine's
-full committed HEAD using a read-only subprocess. Metadata, native manifest and
-all region container versions must agree. Region checks require the 8-byte LMR1
-header, 18-byte record headers, supported header fields, unique record keys,
-nonempty payloads and an exact framed length. They do not decompress payloads.
+full committed HEAD using a read-only subprocess. Metadata and the native manifest
+must agree on the base container version. Regions may use that version or its
+terrain mesh revision extension. Region checks require the 8-byte LMR1 header,
+18-byte base or 22-byte extended record headers, supported fields, unique record
+keys, nonempty payloads and an exact framed length. They inspect compressed
+payload lengths without decoding the payloads.
 
 The output preserves an unchanged baseline at `worlds/saves/ID/` and writes these
 direct save-directory clones in fixed order:

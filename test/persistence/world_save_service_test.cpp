@@ -6760,7 +6760,7 @@ TEST(WorldSaveService, AuthorityWindowRefusesMalformedPartialAndUnsupportedConta
         else if (damage == 1)
             bytes.pop_back();
         else if (damage == 2)
-            bytes[4] = 3;
+            bytes[4] = static_cast<char>(WorldSaveService::kTerrainMeshRegionVersion + 1);
         else if (damage == 3)
             bytes[8 + 8] = 3;
         else
