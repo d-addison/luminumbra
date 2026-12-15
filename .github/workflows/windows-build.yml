@@ -157,10 +157,10 @@ jobs:
           echo "route=$route" >> "$GITHUB_OUTPUT"
       - name: Install standalone Python test dependencies
         if: ${{ needs.changes.outputs.needs_cpp == 'false' || needs.changes.outputs.needs_python != 'false' }}
-        env:
-          CI_PYTHON_EXECUTABLE: ${{ steps.python.outputs.python-path }}
-        run: |
-          & "$env:CI_PYTHON_EXECUTABLE" -m pip install --disable-pip-version-check numpy Pillow jsonschema
+        uses: ./tools/ci/packages
+        with:
+          list: pip/contracts.txt
+          python: ${{ steps.python.outputs.python-path }}
       - name: Run registered local-check deadlines
         id: local-contracts
         shell: bash
@@ -212,10 +212,10 @@ jobs:
           & "$env:CI_PYTHON_EXECUTABLE" tools/ci/qualification_capture.py preflight --lane windows-msvc --expected-sha "$env:QUALIFICATION_EXPECTED_SHA"
       - name: Install Python test dependencies
         if: ${{ needs.changes.outputs.needs_cpp != 'false' }}
-        env:
-          CI_PYTHON_EXECUTABLE: ${{ steps.python.outputs.python-path }}
-        run: |
-          & "$env:CI_PYTHON_EXECUTABLE" -m pip install --disable-pip-version-check numpy Pillow
+        uses: ./tools/ci/packages
+        with:
+          list: pip/native.txt
+          python: ${{ steps.python.outputs.python-path }}
       - name: Disable compiler cache for qualification captures
         if: ${{ needs.changes.outputs.needs_cpp != 'false' && (github.event_name == 'workflow_dispatch' && inputs.qualification_capture) }}
         shell: pwsh
@@ -293,6 +293,12 @@ jobs:
           # precompiled-header failure; the report step reads it back.
           "CCACHE_LOGFILE=$(Join-Path $env:RUNNER_TEMP 'ccache.log')" >> $env:GITHUB_ENV
           ccache -z
+      - name: Stage pinned CMake dependencies
+        if: ${{ needs.changes.outputs.needs_cpp != 'false' }}
+        uses: ./tools/ci/sources
+        with:
+          profile: core
+          python: ${{ steps.python.outputs.python-path }}
       - name: Configure, build, and test
         if: ${{ needs.changes.outputs.needs_cpp != 'false' }}
         id: native
@@ -320,7 +326,7 @@ jobs:
           }
           python -I -B tools/ci/rmlui_source.py init --root build/release
           if ($LASTEXITCODE -ne 0) { throw 'RmlUi workspace initialization failed' }
-          cmake --preset release -DCMAKE_C_COMPILER=cl -DCMAKE_CXX_COMPILER=cl "-DPython3_EXECUTABLE=$env:CI_PYTHON_EXECUTABLE" `
+          cmake --preset release -DCMAKE_C_COMPILER=cl -DCMAKE_CXX_COMPILER=cl "-DPython3_EXECUTABLE=$env:CI_PYTHON_EXECUTABLE" -C scratch/offline-init.cmake `
             -DCMAKE_C_FLAGS=/Z7 '-DCMAKE_CXX_FLAGS=/Z7 /EHsc' `
             -DCMAKE_DISABLE_PRECOMPILE_HEADERS=ON -DGENERATE_DEBUG_SYMBOLS=OFF `
             '-DCMAKE_EXE_LINKER_FLAGS=/DEBUG /OPT:REF /OPT:ICF' @compilerLaunchers
@@ -460,13 +466,13 @@ jobs:
           python -I -B tools/ci/windows_runner_preflight.py --lane native
           python -I -B tools/ci/rmlui_source.py init --root build/package-off
           if ($LASTEXITCODE -ne 0) { throw 'RmlUi workspace initialization failed' }
-          cmake -S . -B build/package-off -G Ninja -DBUILD_TESTING=OFF -DENABLE_BINARY_RELEASES=OFF "-DPython3_EXECUTABLE=$env:CI_PYTHON_EXECUTABLE"
+          cmake -S . -B build/package-off -G Ninja -DBUILD_TESTING=OFF -DENABLE_BINARY_RELEASES=OFF "-DPython3_EXECUTABLE=$env:CI_PYTHON_EXECUTABLE" -C scratch/offline-init.cmake
           if (Test-Path build/package-off/CPackConfig.cmake) { throw 'binary packaging enabled while disabled' }
           python -I -B tools/assets/acquire.py
           if ($LASTEXITCODE -ne 0) { throw 'Game asset acquisition failed' }
           python -I -B tools/ci/rmlui_source.py init --root build/package-windows
           if ($LASTEXITCODE -ne 0) { throw 'RmlUi workspace initialization failed' }
-          cmake -S . -B build/package-windows -G Ninja -DCMAKE_BUILD_TYPE=Release "-DPython3_EXECUTABLE=$env:CI_PYTHON_EXECUTABLE" `
+          cmake -S . -B build/package-windows -G Ninja -DCMAKE_BUILD_TYPE=Release "-DPython3_EXECUTABLE=$env:CI_PYTHON_EXECUTABLE" -C scratch/offline-init.cmake `
             -DBUILD_TESTING=OFF -DENABLE_BINARY_RELEASES=ON -DLUMINUMBRA_WARNINGS_AS_ERRORS=ON
           cmake --build build/package-windows --target package --parallel 4
 
@@ -525,10 +531,10 @@ jobs:
         shell: pwsh
         run: '& "${{ steps.python.outputs.python-path }}" -I -B tools/ci/windows_runner_preflight.py --lane host-msvc'
       - name: Install standalone Python test dependencies
-        env:
-          CI_PYTHON_EXECUTABLE: ${{ steps.python.outputs.python-path }}
-        run: |
-          & "$env:CI_PYTHON_EXECUTABLE" -m pip install --disable-pip-version-check numpy Pillow jsonschema
+        uses: ./tools/ci/packages
+        with:
+          list: pip/contracts.txt
+          python: ${{ steps.python.outputs.python-path }}
       - name: Stage jq
         shell: pwsh
         run: |
@@ -633,20 +639,17 @@ jobs:
         run: python tools/ci/qualification_capture.py preflight --lane windows-ucrt64 --expected-sha "$env:QUALIFICATION_EXPECTED_SHA"
       - name: Set up MSYS2 UCRT64
         uses: msys2/setup-msys2@3c51bf698df1e37b2261f53cb67797b97761185c # v2
+        id: msys
         with:
           cache: false
           msystem: UCRT64
-          update: true
-          install: >-
-            git
-            jq
-            mingw-w64-ucrt-x86_64-ccache
-            mingw-w64-ucrt-x86_64-cmake
-            mingw-w64-ucrt-x86_64-gcc
-            mingw-w64-ucrt-x86_64-ninja
-            mingw-w64-ucrt-x86_64-python
-            mingw-w64-ucrt-x86_64-python-numpy
-            mingw-w64-ucrt-x86_64-python-pillow
+          update: false
+      - name: Install MSYS2 packages
+        uses: ./tools/ci/packages
+        with:
+          list: pacman/ucrt64.txt
+          msys-root: ${{ steps.msys.outputs.msys2-location }}
+          python: ${{ steps.python.outputs.python-path }}
       - name: Verify MSYS2 compiler tools
         shell: msys2 {0}
         run: python -I -B tools/ci/windows_runner_preflight.py --lane ucrt64
@@ -690,6 +693,11 @@ jobs:
               throw "Mesa3D archive is missing x64/$dll"
             }
           }
+      - name: Stage pinned CMake dependencies
+        uses: ./tools/ci/sources
+        with:
+          profile: core
+          python: ${{ steps.python.outputs.python-path }}
       - name: Prepare fresh RmlUi build root
         shell: msys2 {0}
         env:
@@ -703,7 +711,7 @@ jobs:
         env:
           CI_PYTHON_EXECUTABLE: ${{ steps.python.outputs.python-path }}
         run: >-
-          cmake --preset release -DCMAKE_C_COMPILER_LAUNCHER=ccache "-DPython3_EXECUTABLE=$CI_PYTHON_EXECUTABLE"
+          cmake --preset release -DCMAKE_C_COMPILER_LAUNCHER=ccache "-DPython3_EXECUTABLE=$CI_PYTHON_EXECUTABLE" -C scratch/offline-init.cmake
           -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
           -DCMAKE_C_FLAGS=-g1 -DCMAKE_CXX_FLAGS=-g1
           -DCMAKE_DISABLE_PRECOMPILE_HEADERS=ON
