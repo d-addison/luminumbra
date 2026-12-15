@@ -144,6 +144,10 @@ SavedWorld InspectSavedWorld(const fs::path& root,
     }
     try {
         const auto save = root / "worlds/saves" / world_id;
+        if (const char* error = PublicationFilesystem::SaveVolumeError(save)) {
+            result.error = error;
+            return result;
+        }
         if (!PublicationFilesystem::is_directory(save) || PublicationFilesystem::is_symlink(save))
             return result;
         const auto metadata_path = save / "world_info.json";

@@ -1078,7 +1078,7 @@ add_executable(luminumbra_client_app IMPORTED)
 set_target_properties(luminumbra_client_app PROPERTIES
     IMPORTED_LOCATION [=[{Path(sys.executable).as_posix()}]=])
 function(gtest_discover_tests target)
-    cmake_parse_arguments(discovery "NO_PRETTY_VALUES" "DISCOVERY_TIMEOUT;TEST_LIST" "PROPERTIES" ${{ARGN}})
+    cmake_parse_arguments(discovery "NO_PRETTY_VALUES" "DISCOVERY_TIMEOUT;TEST_LIST;TEST_FILTER" "PROPERTIES" ${{ARGN}})
     if(NOT discovery_DISCOVERY_TIMEOUT EQUAL 120 OR discovery_UNPARSED_ARGUMENTS)
         message(FATAL_ERROR "Unexpected discovery arguments")
     endif()

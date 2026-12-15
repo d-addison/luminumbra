@@ -6,6 +6,7 @@
 #include "luminumbra_common/persistence/SavedWorldCatalog.h"
 #include "luminumbra_common/persistence/WorldSaveService.h"
 #include "luminumbra_common/world/Chunk.h"
+#include "luminumbra_common/world/GameSession.h"
 #include "luminumbra_common/world/WorldStreamingState.h"
 
 #include "../support/PersistenceFileOps.h"
@@ -4602,6 +4603,26 @@ TEST(SaveTransaction, AbortFlushFailureRetainsRecoveryEvidence) {
     EXPECT_EQ(Tree(save.path()), baseline);
 }
 
+TEST(SaveTransaction, FailureBeforeInitialJournalBarrierDiscardsEmptyDirectories) {
+    TempSave save;
+    ASSERT_TRUE(CommitOnce(save.path(), 1, {{"world_info.json", "old"}}));
+    const auto baseline = Tree(save.path());
+    {
+        const HookGuard hook(+[](const char* step, const fs::path&) {
+            if (std::string_view(step) == "crash-undo-created")
+                throw std::runtime_error("initial journal directory barrier failed");
+        });
+        SaveTransaction transaction(save.path(), 2, {}, &RawDigest);
+        std::vector<std::string> errors;
+        EXPECT_FALSE(transaction.begin(&errors));
+        ASSERT_FALSE(errors.empty());
+        EXPECT_NE(errors.front().find("directory barrier failed"), std::string::npos);
+    }
+    EXPECT_FALSE(journal_pending(save.path()));
+    EXPECT_EQ(Tree(save.path()), baseline);
+    EXPECT_EQ(recover_pending_journal(save.path(), nullptr), RecoveryOutcome::NothingToDo);
+}
+
 TEST(SaveTransaction, MatchingRestoreFailureBlocksCleanup) {
     TempSave save;
     ASSERT_TRUE(CommitOnce(save.path(), 1, {{"world_info.json", "old"}}));
@@ -4653,6 +4674,58 @@ TEST(SaveTransaction, ReceiptDiscoverySurvivesControlAndDirectoryRetirement) {
         EXPECT_EQ(Tree(save.path()), baseline);
         EXPECT_EQ(recover_pending_journal(save.path(), nullptr), RecoveryOutcome::NothingToDo);
     }
+}
+
+TEST(SaveTransaction, ReFSRefusedBeforePublishingJournalOrPreset) {
+    TempSave root;
+    const auto save = root.path() / "worlds/saves/fixture";
+    ASSERT_TRUE(CommitOnce(save, 1, {{"world_info.json", "old"}}));
+    Put(save / "preset.json", "{}");
+    const auto baseline = Tree(save);
+
+    struct ResetVolumeProbe {
+        ~ResetVolumeProbe() {
+            PublicationFilesystem::set_save_volume_probe_for_testing(nullptr);
+        }
+    } reset_volume_probe;
+    PublicationFilesystem::set_save_volume_probe_for_testing(
+        +[](const fs::path&) { return PublicationFilesystem::SaveVolume::ReFS; });
+    // Model a volume where cleanup cannot qualify the namespace barrier after
+    // publishing the receipt carrier. An early refusal never reaches that write.
+    static bool attempted_receipt = false;
+    attempted_receipt = false;
+    const HookGuard hook(+[](const char* step, const fs::path&) {
+        if (std::string_view(step) == "crash-receipt-carrier-published") {
+            attempted_receipt = true;
+            throw std::runtime_error("injected receipt namespace barrier failure");
+        }
+    });
+    SaveTransaction transaction(save, 2, {}, &RawDigest);
+    std::vector<std::string> errors;
+    const bool began = transaction.begin(&errors);
+    EXPECT_FALSE(began);
+    if (began) {
+        ASSERT_TRUE(transaction.protect({"world_info.json"}, &errors));
+        ASSERT_TRUE(WorldSaveService::write_member_bytes(save, "world_info.json", "new", &errors));
+        transaction.abort(&errors);
+    }
+    EXPECT_FALSE(attempted_receipt);
+    ASSERT_FALSE(errors.empty());
+    EXPECT_NE(errors.front().find("ReFS"), std::string::npos);
+    EXPECT_FALSE(journal_pending(save));
+    EXPECT_FALSE(fs::exists(journal_directory(save)));
+    EXPECT_TRUE(FindReceiptCarrier(save).empty());
+    EXPECT_EQ(Tree(save), baseline);
+
+    const auto inspected = InspectSavedWorld(root.path(), "fixture");
+    EXPECT_FALSE(inspected.pending_recovery);
+    EXPECT_NE(inspected.error.find("ReFS"), std::string::npos);
+
+    world::GameSession::WorldPreparationOptions options;
+    options.save_root = root.path();
+    const auto prepared =
+        world::GameSession::PrepareWorldCreation(options, "new", "seed", "default", nullptr);
+    EXPECT_NE(world::GameSession::WorldPreparationError(*prepared).find("ReFS"), std::string::npos);
 }
 
 TEST(SaveTransaction, AbortRetriesRecordedCleanupWithoutRepeatingRollback) {
@@ -5722,6 +5795,26 @@ TEST(SaveTransaction, RetainedUnknownJournalAllowsRepeatedSaveAndReopen) {
         EXPECT_EQ(Get(save.path() / "world_info.json"), "old");
         CheckRetainedSaveCycles(save.path(), carrier);
     }
+}
+
+TEST(SaveTransaction, WorldPreparationRefusesRetainedReceiptsBeforeParsingPreset) {
+    TempSave root;
+    const auto save = root.path() / "worlds/saves/fixture";
+    fs::path carrier;
+    InterruptCleanup(save, carrier);
+    ASSERT_FALSE(carrier.empty());
+    InstallUnqualifiedReceipts(save, carrier, ReceiptEncoding::UnknownVolume);
+    ASSERT_NE(recover_pending_journal(save, nullptr), RecoveryOutcome::Failed);
+    ASSERT_TRUE(journal_pending(save));
+
+    world::GameSession::WorldPreparationOptions options;
+    options.save_root = root.path();
+    options.job_system_available = true;
+    const auto prepared = world::GameSession::PrepareWorldLoad(options, "fixture");
+    EXPECT_NE(
+        world::GameSession::WorldPreparationError(*prepared).find("snapshot recovery is pending"),
+        std::string::npos);
+    EXPECT_TRUE(journal_pending(save));
 }
 
 TEST(SaveTransaction, CompletedSerialOnlyCarrierDoesNotBlockLaterCleanupOrReopen) {

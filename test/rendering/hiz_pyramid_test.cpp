@@ -266,6 +266,7 @@ public:
         current() = this;
         m_create_program = glad_glCreateProgram;
         m_create_textures = glad_glCreateTextures;
+        m_texture_storage = glad_glTextureStorage2D;
         m_gen_textures = glad_glGenTextures;
         m_use_program = glad_glUseProgram;
         m_bind_texture_unit = glad_glBindTextureUnit;
@@ -282,6 +283,7 @@ public:
     ~GlCallCounter() {
         glad_glCreateProgram = m_create_program;
         glad_glCreateTextures = m_create_textures;
+        glad_glTextureStorage2D = m_texture_storage;
         glad_glGenTextures = m_gen_textures;
         glad_glUseProgram = m_use_program;
         glad_glBindTextureUnit = m_bind_texture_unit;
@@ -318,8 +320,16 @@ public:
     int dispatch_compute() const {
         return count_dispatch_compute;
     }
+    void refuse_storage() {
+        glad_glTextureStorage2D = RefuseStorage;
+    }
+    GLuint refused_texture() const {
+        return m_refused_texture;
+    }
 
 private:
+    GLuint m_refused_texture = 0;
+    PFNGLTEXTURESTORAGE2DPROC m_texture_storage = nullptr;
     int count_create_program = 0;
     int count_create_textures = 0;
     int count_gen_textures = 0;
@@ -338,6 +348,10 @@ private:
     static void GLAPIENTRY CreateTextures(GLenum target, GLsizei n, GLuint* textures) {
         ++current()->count_create_textures;
         current()->m_create_textures(target, n, textures);
+    }
+    static void GLAPIENTRY RefuseStorage(GLuint texture, GLsizei, GLenum, GLsizei, GLsizei) {
+        // Leave a real texture name with no storage, without exhausting GPU memory.
+        current()->m_refused_texture = texture;
     }
     static void GLAPIENTRY GenTextures(GLsizei n, GLuint* textures) {
         ++current()->count_gen_textures;
@@ -363,7 +377,8 @@ private:
     }
     static void GLAPIENTRY DispatchCompute(GLuint x, GLuint y, GLuint z) {
         ++current()->count_dispatch_compute;
-        current()->m_dispatch_compute(x, y, z);
+        if (!current()->m_refused_texture)
+            current()->m_dispatch_compute(x, y, z);
     }
 
     PFNGLCREATEPROGRAMPROC m_create_program = nullptr;
@@ -519,6 +534,36 @@ TEST(HizPyramidPassGl, EnabledPassRejectsBadInputWithoutDispatching) {
     EXPECT_EQ(counter.dispatch_compute(), 0);
     EXPECT_FALSE(pass.program_ready());
     glDeleteTextures(1, &depth_texture);
+}
+
+TEST(HizPyramidPassGl, FailedStorageIsDeletedWithoutDispatchAndSameSizeRetries) {
+    const HizGlContext gl;
+    ASSERT_TRUE(gl.ready()) << gl.error();
+    const auto depth = MakeDepth(8, 8, 3);
+    const GLuint depth_texture = UploadDepth(depth, 8, 8);
+    const HizPyramidPass::Input input{depth_texture, 8, 8};
+    HizPyramidPass pass;
+    pass.set_enabled(true);
+    {
+        GlCallCounter counter;
+        counter.refuse_storage();
+        EXPECT_EQ(pass.execute(input, LUMINUMBRA_SOURCE_ROOT), HizPyramidPass::Status::Failed);
+        EXPECT_NE(counter.refused_texture(), 0u);
+        EXPECT_FALSE(glIsTexture(counter.refused_texture()));
+        EXPECT_EQ(counter.dispatch_compute(), 0);
+        EXPECT_EQ(pass.pyramid_texture(), 0u);
+        ASSERT_EQ(pass.level_count(), 0u);
+    }
+    {
+        const GlCallCounter counter;
+        EXPECT_EQ(pass.execute(input, LUMINUMBRA_SOURCE_ROOT), HizPyramidPass::Status::Built);
+        EXPECT_EQ(counter.create_textures(), 1);
+        EXPECT_EQ(counter.dispatch_compute(), static_cast<int>(Hiz::LevelCount(8, 8)));
+        EXPECT_EQ(CompareAgainstReference(pass, Hiz::BuildReference(depth, 8, 8), "retry"), 0u);
+    }
+    pass.destroy();
+    glDeleteTextures(1, &depth_texture);
+    EXPECT_EQ(glGetError(), static_cast<GLenum>(GL_NO_ERROR));
 }
 
 TEST(HizPyramidPassGl, EveryLevelMatchesTheCpuReferenceBitForBit) {

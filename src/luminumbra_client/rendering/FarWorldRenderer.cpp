@@ -920,9 +920,9 @@ FarWorldSubmitStats FarWorldRenderer::Submit(const std::array<double, 3>& camera
     struct Visit {
         FarWorldRenderer& owner;
         const std::array<double, 3>& camera;
-        const FarWorldPrepareDraw& prepare;
+        FarVolumeDrawBatch batch;
         FarWorldSubmitStats& stats;
-    } context{*this, camera, prepare, stats};
+    } context{*this, camera, {*driver_, prepare}, stats};
     struct ResetSubmission {
         bool& submitting;
         ~ResetSubmission() {
@@ -947,7 +947,9 @@ FarWorldSubmitStats FarWorldRenderer::Submit(const std::array<double, 3>& camera
                 }
                 command.live_cell_count =
                     static_cast<std::int32_t>(v.owner.ownership_.cells().size());
-                if (!v.prepare(command) || !DrawFarVolumeGpu(*record.resource, *v.owner.driver_)) {
+                if (!v.batch.Prepare(*allocation, command) ||
+                    (!command.use_draw_record &&
+                     !DrawFarVolumeGpu(*allocation, *v.owner.driver_))) {
                     ++v.stats.refused;
                     ++tier_stats.draw_refusals;
                     v.owner.submission_refusal_ = FarWorldSubmissionRefusal::DrawRejected;
@@ -966,7 +968,7 @@ FarWorldSubmitStats FarWorldRenderer::Submit(const std::array<double, 3>& camera
         finish_submission(true);
         throw;
     }
-    finish_submission(false);
+    finish_submission(!context.batch.Finish());
     return stats;
 }
 

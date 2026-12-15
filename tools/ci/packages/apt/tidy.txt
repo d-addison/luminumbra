@@ -1,0 +1,16 @@
+build-essential
+clang
+clang-tidy
+cmake
+extra-cmake-modules
+libfreetype6-dev
+libgl1-mesa-dev
+libglu1-mesa-dev
+libwayland-dev
+libxkbcommon-dev
+ninja-build
+pkg-config
+python3-numpy
+python3-pil
+wayland-protocols
+xorg-dev

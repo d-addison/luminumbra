@@ -1160,7 +1160,6 @@ void GBufferPass::geometry_pass_chunks(const RenderContext& ctx,
     PassGl::ScopedDebugGroup group("terrain");
     Shader* shader = geometry_shader(input.far_selection.effective).get();
     auto* capture = GBufferDiagnosticCapture::Current();
-    FarWorldDiagnosticDraw diagnostic_draw(capture);
     FarWorldPassUniforms diagnostic_uniforms;
     const bool surface = DebugViewPass::geometry_requested();
     if (surface && !capture) {
@@ -1267,17 +1266,13 @@ void GBufferPass::geometry_pass_chunks(const RenderContext& ctx,
     // draws stay inside the gbuffer GPU timer window; they are excluded from
     // the shadow cascades (ShadowPass never sees them).
     // Scope resets the shared program after refusal, draw errors or exceptions.
+    // Live terrain can switch programs. Rebind the selected capture variant once
+    // so assigning each ladder identity requires no current-program query.
+    if (capture && input.far_selection.effective == FarWorldMode::Ladder)
+        shader->use();
+    FarWorldDiagnosticDraw diagnostic_draw(capture, shader);
     FarWorldPassUniformScope ladder_uniform_reset(uniforms);
-    const auto far_stats = SubmitSelectedFarWorld(
-        input.far_selection,
-        [&] {
-            FarWorldSubmitStats result;
-            if (input.legacy_far)
-                input.legacy_far->draw_gbuffer(
-                    *shader, view, frustum_planes, result.draws, result.indices);
-            return result;
-        },
-        input.submit_ladder,
+    FarWorldPrepareDraw prepare_far(
         [&uniforms, capture, &diagnostic_draw](const FarWorldDrawCommand& command) {
             if (!uniforms.Prepare(command)) {
                 return false;
@@ -1290,6 +1285,18 @@ void GBufferPass::geometry_pass_chunks(const RenderContext& ctx,
             }
             return true;
         });
+    prepare_far.allow_records = !capture && uniforms.SupportsRecords();
+    const auto far_stats = SubmitSelectedFarWorld(
+        input.far_selection,
+        [&] {
+            FarWorldSubmitStats result;
+            if (input.legacy_far)
+                input.legacy_far->draw_gbuffer(
+                    *shader, view, frustum_planes, result.draws, result.indices);
+            return result;
+        },
+        input.submit_ladder,
+        prepare_far);
     if (capture && far_stats.refused) {
         capture->abort();
     }

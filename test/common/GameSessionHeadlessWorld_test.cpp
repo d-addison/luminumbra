@@ -2033,8 +2033,9 @@ TEST_P(SavedWorldPresetTest, UnmarkedLegacySaveUsesFrozenPresetAndEmbedsItOnResa
                   historical);
     const auto save = Root().path() / "worlds/saves/legacy";
     fs::create_directories(save);
-    WriteSavedPresetTestJson(save / "world_info.json",
-                             {{"container_version", 2}, {"worldType", "default"}});
+    WriteSavedPresetTestJson(
+        save / "world_info.json",
+        {{"container_version", 2}, {"terrainGenerationRevision", 1}, {"worldType", "default"}});
     const auto before = SavedPresetTestDiskBytes(Root().path());
     const auto inspected = P::InspectSavedWorld(Root().path(), "legacy");
     ASSERT_TRUE(inspected.error.empty()) << inspected.error;
@@ -4289,6 +4290,7 @@ TEST(GameSessionHeadlessWorldTest, ExplicitlyDisabledKeepsLegacyMetadataBytesAnd
     // Clock keys remain absent; the preset marker and identity apply to every new world.
     const nlohmann::json legacy = {
         {"container_version", 2},
+        {"terrainGenerationRevision", 1},
         {"presetFormat", 1},
         {"presetIdentity",
          P::StableChecksum(
@@ -10202,7 +10204,8 @@ void WriteSessionFieldInput(const GameSession& session,
     fs::create_directories(directory);
     auto ledger = session.GetActiveRegionLedger();
     ledger.mark_edited(kFieldOwner, session.GetWorldClock());
-    nlohmann::json metadata = {{"container_version", P::WorldSaveService::kContainerVersion}};
+    nlohmann::json metadata = {{"container_version", P::WorldSaveService::kContainerVersion},
+                               {"terrainGenerationRevision", 1}};
     session.GetWorldClock().write_metadata(metadata);
     // Field pages are indexed-envelope members, so the fixture is committed through a transaction.
     P::WorldSaveService::SaveFactsScope facts(directory);
@@ -10599,7 +10602,8 @@ void LoadScheduledFieldFixture(GameSession& session,
     ASSERT_TRUE(session.CreateWorld("Scheduled fields", "1337", "default"));
     const auto input = root.path() / "scheduled-field-input";
     fs::create_directories(input);
-    nlohmann::json metadata = {{"container_version", P::WorldSaveService::kContainerVersion}};
+    nlohmann::json metadata = {{"container_version", P::WorldSaveService::kContainerVersion},
+                               {"terrainGenerationRevision", 1}};
     WorldClock(ledger.tick()).write_metadata(metadata);
     {
         P::WorldSaveService::SaveFactsScope facts(input);
@@ -14711,7 +14715,8 @@ void CheckLegacyEnergyCapacityAdmission(bool oversized) {
     const auto ledger = ScheduledFieldLedger(31, owners);
     const auto input = root.path() / "legacy-energy-capacity";
     fs::create_directories(input);
-    nlohmann::json metadata = {{"container_version", P::WorldSaveService::kContainerVersion}};
+    nlohmann::json metadata = {{"container_version", P::WorldSaveService::kContainerVersion},
+                               {"terrainGenerationRevision", 1}};
     WorldClock(31).write_metadata(metadata);
     ASSERT_TRUE(
         P::WorldSaveService::write_file_durably(input / "world_info.json", metadata.dump()));
@@ -19330,7 +19335,8 @@ void CheckPlantOnlyHistoryLoad(
     }
     const auto input = root.path() / "plant-only-history";
     fs::create_directories(input);
-    nlohmann::json metadata = {{"container_version", P::WorldSaveService::kContainerVersion}};
+    nlohmann::json metadata = {{"container_version", P::WorldSaveService::kContainerVersion},
+                               {"terrainGenerationRevision", 1}};
     clock.write_metadata(metadata);
     auto snapshot = Foliage::BuildPlantEntitySnapshot(plants, persistent);
     if (!persistent) {
@@ -21694,8 +21700,10 @@ TEST(GameSessionHeadlessWorldTest, DormantHostProfileMatchesDevelWorldHashAndExa
         if (!entry.is_regular_file())
             continue;
         ++files;
-        EXPECT_EQ(ReadClockTestFile(entry.path()),
-                  ReadClockTestFile(fixture / entry.path().filename()));
+        EXPECT_EQ(
+            ReadClockTestFile(entry.path()),
+            Luminumbra::TestSupport::ExpectedRegionMember(
+                entry.path().filename(), ReadClockTestFile(fixture / entry.path().filename())));
     }
     EXPECT_EQ(files, 2u);
     EXPECT_FALSE(fs::exists(P::WorldSaveService::active_regions_path(save)));
@@ -21707,8 +21715,10 @@ TEST(GameSessionHeadlessWorldTest, DormantHostProfileMatchesDevelWorldHashAndExa
             continue;
         }
         ++profile_files;
-        EXPECT_EQ(ReadClockTestFile(entry.path()),
-                  ReadClockTestFile(fixture / entry.path().filename()));
+        EXPECT_EQ(
+            ReadClockTestFile(entry.path()),
+            Luminumbra::TestSupport::ExpectedRegionMember(
+                entry.path().filename(), ReadClockTestFile(fixture / entry.path().filename())));
     }
     EXPECT_EQ(profile_files, 2u);
 }

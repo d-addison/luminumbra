@@ -1,0 +1,12 @@
+build-essential
+cmake
+extra-cmake-modules
+libfreetype6-dev
+libgl1-mesa-dev
+libglu1-mesa-dev
+libwayland-dev
+libxkbcommon-dev
+ninja-build
+pkg-config
+wayland-protocols
+xorg-dev

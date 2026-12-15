@@ -1554,10 +1554,10 @@ int main(int argc, char* argv[]) {
         return 0;
     }
     // After --version (which runs nothing), a --verdict-out run replaces any stale verdict
-    // before ANY admission or option check,
-    // so every later refusal (temporal, path, benchmark, camera, scene or capture options)
-    // leaves a complete, unmeasured verdict rather than a previous run's pass. Only a
-    // missing path refuses first. The logger is not initialized yet, so report on stderr.
+    // before ANY admission or option check, so every later refusal (scenario, temporal,
+    // path, benchmark, camera or capture options) leaves a complete, unmeasured verdict
+    // rather than a previous run's pass. Only a missing path refuses first. The logger is
+    // not initialized yet, so report on stderr.
     const std::string verdict_out_arg = GetCommandLineOption(argc, argv, "--verdict-out", "");
     const std::filesystem::path verdict_out = Luminumbra::Filesystem::PathFromUtf8(verdict_out_arg);
     const bool verdict_requested = HasCommandLineOption(argc, argv, "--verdict-out");
@@ -1577,6 +1577,14 @@ int main(int argc, char* argv[]) {
                          Luminumbra::Filesystem::GenericUtf8PathString(verdict_out).c_str());
             return 2;
         }
+    }
+    // The client and QA app share this entry point. Refuse unknown scenarios before
+    // the path parser or logger can create any other output.
+    try {
+        (void)ResolveRuntimeScenario(argc, argv);
+    } catch (const std::invalid_argument& error) {
+        std::fprintf(stderr, "%s\n", error.what());
+        return 2;
     }
     const auto benchmark_process_start = std::chrono::steady_clock::now();
     ClientRuntimeState runtime;
@@ -5347,6 +5355,8 @@ int main(int argc, char* argv[]) {
                     Luminumbra::Persistence::SavedWorldValidation::Catalog);
                 if (!saved.error.empty())
                     throw std::runtime_error(saved.error);
+                if (saved.pending_recovery)
+                    throw std::runtime_error("World unavailable: snapshot recovery is pending.");
                 const auto preset = nlohmann::json::parse(saved.preset_json);
                 const auto* world = gameSession->GetWorldSystem();
                 benchmark_world_identity = {

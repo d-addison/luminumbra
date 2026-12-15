@@ -70,9 +70,9 @@ class CacheRetentionTests(unittest.TestCase):
         ]), [1])
 
     def test_fast_dependency_sources_retain_one_exact_key_generation_per_branch(self):
-        caches = [self.cache(1, "fast-deps-v1-Linux-old", size=500_000_000),
-                  self.cache(2, "fast-deps-v1-Linux-new", size=500_000_000),
-                  self.cache(3, "fast-deps-v1-Linux-main", "refs/heads/main", size=500_000_000)]
+        caches = [self.cache(1, "sources-v1-Linux-core-old", size=500_000_000),
+                  self.cache(2, "sources-v1-Linux-core-new", size=500_000_000),
+                  self.cache(3, "sources-v1-Linux-core-main", "refs/heads/main", size=500_000_000)]
         self.assertEqual(self.obsolete(caches), [1])
         self.assertEqual(self.budget, 9_500_000_000)
 
