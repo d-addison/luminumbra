@@ -967,6 +967,7 @@ GBufferDrawStats GBufferPass::execute_external(const RenderContext& ctx,
                                                entt::registry& registry,
                                                const GBufferPassInput& input) {
     LUMIN_PROFILE_ZONE_N("GL GBufferPass.execute_external");
+    PassGl::ScopedDebugMarker group("gbuffer");
     return execute(ctx, registry, input, CallerState::QueryExternal());
 }
 
@@ -1102,7 +1103,6 @@ GBufferDrawStats GBufferPass::execute(const RenderContext& ctx,
         // Pass 2: Render all instanced static meshes
         geometry_pass_static_meshes(ctx, input, registry, camera, fp, stats, caller);
         if (authored) {
-            PassGl::ScopedDebugGroup authored_group("authored_mesh");
             DebugViewPass::unsupported_surface();
             // Established above; mesh subpasses only change bindings/culling.
             const StaticDrawPass::CallerState authored_caller{
