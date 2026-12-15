@@ -82,9 +82,9 @@ BOUND_TRAVERSAL_SCRIPTS = {
     'edited-world-tour': 'tools/perf/fixtures/far-edited.traversal',
 }
 BOUND_TRAVERSAL_SHA256 = {
-    'surface-flight': 'ea0606eecc7905b863edee2cc6e24b42ac6ad06cd40085c209c9d27ac3bfb7af',
-    'cave-walk': '020f81422c7d113687dd11f7f4bceea6ff4cec6ee0228c7149bc1f3ecabcae64',
-    'edited-world-tour': 'efc46c335b1a3e2800d7201b8ddd5002385be3e5173b5919a21657d503ab482c',
+    'surface-flight': 'a65bd935d83b363db40c57b5cf5bb34f48538446788912c816e758c4889b81c6',
+    'cave-walk': '199ca744ae7fa53ed775120afeb956acbc7790e9f3c8f9e2882bb4ec9e86938c',
+    'edited-world-tour': 'b03f7c9ea144f7cc5d3e1ed29aae2b05f2e516486072364c61c0b2ee5c0e0151',
 }
 
 

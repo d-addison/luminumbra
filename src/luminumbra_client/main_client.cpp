@@ -6614,6 +6614,9 @@ int main(int argc, char* argv[]) {
                         dcbs.density_at = [ws](float x, float y, float z) {
                             return ws->get_density_at(Luminumbra::Vec3(x, y, z));
                         };
+                        dcbs.structure_in_cell = [ws](int x, int z) {
+                            return ws->StructureOccupiesSurfaceCell(x, z);
+                        };
                         dcbs.vegetation_density = [ws](float x, float z) {
                             return ws->biomes_enabled() ? ws->biome_table()
                                                               .vegetation_for(ws->BiomeIdAt(x, z))

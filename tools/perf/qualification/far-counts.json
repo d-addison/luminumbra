@@ -1,7 +1,7 @@
 {
   "schema": "luminumbra.far_count_budgets.v1",
   "status": "reviewed",
-  "matrix_sha256": "48b04e1bad355652e8064d7c7db9584b83a8573e2a00a573f50b1d5a959361ee",
+  "matrix_sha256": "16cc67bbb79c42bf371548041faf4fd0e9c1b87d6910ef844c2684303168a09c",
   "limits": {
     "V1": {
       "wanted_records": 26,
@@ -46,7 +46,7 @@
     "V5": {
       "wanted_records": 22,
       "reservation_operations": 472160,
-      "resident_bytes": 58686905,
+      "resident_bytes": 58689650,
       "builds": 1,
       "uploads": 1,
       "upload_bytes": 1192184,
@@ -105,7 +105,7 @@
       "V5": {
         "wanted_records": 20,
         "reservation_operations": 429184,
-        "resident_bytes": 52320260,
+        "resident_bytes": 52322756,
         "builds": 1,
         "uploads": 1,
         "upload_bytes": 1083804,
@@ -163,7 +163,7 @@
       "V5": {
         "wanted_records": 20,
         "reservation_operations": 394630,
-        "resident_bytes": 50707348,
+        "resident_bytes": 50709844,
         "builds": 1,
         "uploads": 1,
         "upload_bytes": 882432,
@@ -221,7 +221,7 @@
       "V5": {
         "wanted_records": 20,
         "reservation_operations": 397444,
-        "resident_bytes": 52371732,
+        "resident_bytes": 52374228,
         "builds": 1,
         "uploads": 1,
         "upload_bytes": 889680,
@@ -279,7 +279,7 @@
       "V5": {
         "wanted_records": 20,
         "reservation_operations": 429237,
-        "resident_bytes": 53351732,
+        "resident_bytes": 53354228,
         "builds": 1,
         "uploads": 1,
         "upload_bytes": 1083804,

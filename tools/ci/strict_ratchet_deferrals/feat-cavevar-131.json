@@ -1,0 +1,1 @@
+{"schema": 1, "selection": "d3ed31dee63a10b02fbd50e68f2f1ea3193fdc0a787507847c29a4b81ab13463", "reason": "The new cave measurement tool and CTest registration select 144 compiler-unit pairs; the full required builds compile and run them."}

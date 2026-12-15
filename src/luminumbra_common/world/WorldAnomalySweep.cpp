@@ -16,6 +16,7 @@
 #include "../systems/SHIELD_WorldSystem.h"
 #include "FarLodStore.h"
 #include "FarTierTable.h"
+#include "FarVolume.h"
 
 namespace Luminumbra::world {
 namespace {
@@ -230,7 +231,7 @@ public:
     DensitySampler(const SweepSource& source, SweepReport& report)
         : m_source(source)
         , m_report(report) {}
-    double At(double x, double y, double z) {
+    double At(double x, double y, double z, int spacing = 0, double height = 0) {
         if (m_report.density_samples == kSweepMaxDensitySamples) {
             throw DensityBudgetReached{};
         }
@@ -238,7 +239,8 @@ public:
         Checked(x);
         Checked(y);
         Checked(z);
-        const double value = m_source.density(x, y, z);
+        const double value =
+            spacing ? m_source.volume_density(x, y, z, height, spacing) : m_source.density(x, y, z);
         if (!std::isfinite(value)) {
             throw std::runtime_error("non-finite density query");
         }
@@ -411,29 +413,16 @@ double Coarse(const SweepSource& source, double x, double z, int spacing) {
         static_cast<float>(Checked(source.coarse_height(x, z, spacing)))));
 }
 
-void SeamGap(const SweepSource& source,
-             SweepReport& report,
+void SeamGap(SweepReport& report,
              const SweepClassResult& result,
              std::size_t sample_index,
              double x,
              double z,
-             int fine_step,
-             bool along_x,
+             double fine_height,
+             double coarse_height,
              const std::string& detail,
-             bool full_resolution = false) {
-    double fine_height = 0, coarse_height = 0;
-    if (full_resolution) {
-        fine_height = Height(source, x, z);
-        coarse_height = Coarse(source, x, z, fine_step);
-    } else {
-        const double offset_x = along_x ? fine_step : 0;
-        const double offset_z = along_x ? 0 : fine_step;
-        fine_height = Coarse(source, x, z, fine_step);
-        coarse_height = (Coarse(source, x - offset_x, z - offset_z, 2 * fine_step) +
-                         Coarse(source, x + offset_x, z + offset_z, 2 * fine_step)) /
-                        2;
-    }
-    const double gap = std::abs(fine_height - coarse_height);
+             double skirt = 0) {
+    const double gap = std::max(0.0, std::abs(fine_height - coarse_height) - skirt);
     if (gap > report.options.lod_seam_tolerance_m) {
         auto finding = Finding(result,
                                sample_index,
@@ -450,22 +439,56 @@ void SeamGap(const SweepSource& source,
     }
 }
 
-void CheckSeams(const SweepSource& source, SweepReport& report) {
+// The volume ladder overlaps. Probe the fields at a common horizontal
+// coordinate, including off-grid on the coarser side. Use each tier's own
+// vertical lattice and linear edge crossing, as in the volume mesher.
+double VolumeHeight(DensitySampler& density, double x, double z, double height, int step) {
+    double y = (std::ceil(height / step) + 1) * step;
+    double above = density.At(x, y, z, step, height);
+    while (y > height - World::kFarVolumeInteriorDepthMeters) {
+        y -= step;
+        const double below = density.At(x, y, z, step, height);
+        if (above >= 0 && below < 0)
+            return y + step * (-below / (above - below));
+        above = below;
+    }
+    throw std::runtime_error("volume proxy found no surface in the tier column");
+}
+
+void CheckSeams(const SweepSource& source, SweepReport& report, DensitySampler& density) {
     const auto& result = report.classes[4];
+    if (!source.volume_density)
+        report.skipped_classes.push_back(
+            {"volumetric_proxy", "volume density provider unavailable"});
     for (std::size_t i = 0; i < result.samples.size(); ++i) {
         const auto& camera = result.samples[i];
         for (const auto& probe : PlanLegacySeamProbes(camera.x, camera.z)) {
-            SeamGap(source,
-                    report,
+            const double x = probe.x, z = probe.z;
+            const int step = probe.fine_step;
+            const double fine = Coarse(source, x, z, step);
+            if (probe.full_resolution) {
+                SeamGap(report, result, i, x, z, Height(source, x, z), fine, probe.detail);
+                continue;
+            }
+            const double dx = probe.along_x ? step : 0;
+            const double dz = probe.along_x ? 0 : step;
+            const double coarse = (Coarse(source, x - dx, z - dz, 2 * step) +
+                                   Coarse(source, x + dx, z + dz, 2 * step)) /
+                                  2;
+            // Only the downward skirt on the higher side can cover this gap.
+            const auto higher = fine > coarse ? World::FarLodTier::F1 : World::FarLodTier::F2;
+            SeamGap(report,
                     result,
                     i,
-                    probe.x,
-                    probe.z,
-                    probe.fine_step,
-                    probe.along_x,
+                    x,
+                    z,
+                    fine,
+                    coarse,
                     probe.detail,
-                    probe.full_resolution);
+                    World::FarLodSkirtDepthMeters(higher));
         }
+        if (!source.volume_density)
+            continue;
         for (std::size_t tier_index = 0; tier_index + 1 < World::kFarTierTable.size();
              ++tier_index) {
             const auto& tier = World::kFarTierTable[tier_index];
@@ -474,14 +497,16 @@ void CheckSeams(const SweepSource& source, SweepReport& report) {
             const double x =
                 std::floor((camera.x + tier.outer_radius_meters) / coarse_step) * coarse_step;
             const double z = std::floor(camera.z / coarse_step) * coarse_step + spacing;
-            SeamGap(source,
-                    report,
+            const double height = Height(source, x, z);
+            const double fine = VolumeHeight(density, x, z, height, spacing);
+            const double coarse = VolumeHeight(density, x, z, height, 2 * spacing);
+            SeamGap(report,
                     result,
                     i,
                     x,
                     z,
-                    spacing,
-                    false,
+                    fine,
+                    coarse,
                     "V" + std::to_string(tier_index + 1) + "/V" + std::to_string(tier_index + 2) +
                         ":height_proxy");
         }
@@ -616,6 +641,13 @@ SweepSource MakeSweepSource(const Systems::SHIELD_WorldSystem& world) {
         return world.get_density_at(
             {static_cast<float>(x), static_cast<float>(y), static_cast<float>(z)});
     };
+    source.volume_density = [&world](double x, double y, double z, double height, int step) {
+        return world.SamplePristineFarDensity(
+            {static_cast<float>(x), static_cast<float>(y), static_cast<float>(z)},
+            static_cast<float>(height),
+            static_cast<std::uint32_t>(step),
+            World::FarCaveMode::BandLimited);
+    };
     source.water_level = [&world](double x, double z) {
         return world.WaterLevelAt(static_cast<float>(x), static_cast<float>(z));
     };
@@ -639,6 +671,7 @@ SweepReport RunSweep(const SweepSource& source, const SweepOptions& options) {
     }
     SweepReport report;
     report.options = options;
+    report.sampling_seed = options.seed;
     for (const auto* id : kClasses) {
         SweepClassResult result;
         result.class_id = id;
@@ -662,9 +695,9 @@ SweepReport RunSweep(const SweepSource& source, const SweepOptions& options) {
     if (!source.props) {
         report.skipped_classes.push_back({"props", "prop producer unavailable"});
     }
-    CheckSeams(source, report);
     DensitySampler density(source, report);
     try {
+        CheckSeams(source, report, density);
         bool prop_coverage_truncated = false;
         for (std::size_t class_index = 0; class_index < report.classes.size(); ++class_index) {
             const auto& result = report.classes[class_index];

@@ -1329,7 +1329,18 @@ TEST(FarLodRegionMesher, FixtureRegionMeshIsDeterministic) {
                 kFixtureSeed,
                 static_cast<unsigned long long>(HashMeshBytes(mesh_f2)));
     EXPECT_EQ(stats_f2.skirt_quads, 256u);
-    EXPECT_EQ(mesh_f2.vertices.size(), 65u * 65u + 256u * 4u);
+    ASSERT_EQ(mesh_f2.vertices.size(), 65u * 65u + 256u * 4u);
+    // The seam sweep can only credit the downward coverage actually emitted.
+    const auto check_drop = [](const FarLodRegionMesh& mesh, std::size_t start, FarLodTier tier) {
+        for (std::size_t i = start; i + 3 < mesh.vertices.size(); i += 4) {
+            const auto& v = mesh.vertices;
+            EXPECT_FLOAT_EQ(v[i].position.y - v[i + 3].position.y, FarLodSkirtDepthMeters(tier));
+            EXPECT_FLOAT_EQ(v[i + 1].position.y - v[i + 2].position.y,
+                            FarLodSkirtDepthMeters(tier));
+        }
+    };
+    check_drop(first, 129u * 129u, FarLodTier::F1);
+    check_drop(mesh_f2, 65u * 65u, FarLodTier::F2);
     EXPECT_EQ(HashMeshBytes(mesh_f2), HashMeshBytes(mesh_f2_repeat))
         << "zero-brick F2 mesh bytes must remain deterministic";
     // Re-pinned for cave_style/shaping_enabled retirement. Every toolchain shares this golden.

@@ -173,6 +173,7 @@ set(CLIENT_QA_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/core/scenarios/AtmosphereAudio.cpp
     ${CMAKE_CURRENT_LIST_DIR}/core/scenarios/CloudShadow.cpp
     ${CMAKE_CURRENT_LIST_DIR}/core/scenarios/CreatureSliceSmoke.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/core/scenarios/FarHorizonStations.cpp
     ${CMAKE_CURRENT_LIST_DIR}/core/scenarios/FarLodHorizonSmoke.cpp
     ${CMAKE_CURRENT_LIST_DIR}/core/scenarios/FoliageInstancing.cpp
     ${CMAKE_CURRENT_LIST_DIR}/core/scenarios/LightningStrike.cpp

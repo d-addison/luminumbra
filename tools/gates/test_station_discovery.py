@@ -18,6 +18,8 @@ HERE = Path(__file__).resolve().parent
 SPEC = importlib.util.spec_from_file_location("station_contract", HERE / "station_discovery_contract.py")
 contract = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(contract)
+sys.path.insert(0, str(HERE))
+import far_horizon_manifest as horizon
 
 
 def document(kind="mouth"):
@@ -39,6 +41,22 @@ def candidate(x=0, z=0, cz=0, cx=0, index=0):
 
 
 class ContractTests(unittest.TestCase):
+    def test_frontier_manifest_requires_complete_matching_discovery(self):
+        preset = "mountains"
+        docs = [document(q["kind"]) | dict(seed=424242, query=q) for q in horizon.queries(preset)]
+        docs[0]["candidates"] = [dict(id="horizon-16km-control-z-p0-x-p0-i-0",
+                                      anchor_mm=[0, 0, 0], pose=dict(x=0, y=80, z=0, yaw=0, pitch=0))]
+        docs[1]["candidates"] = [dict(id="deep-interior-z-p0-x-p0-i-26",
+                                      anchor_mm=[0, -24000, 0], pose=dict(x=0, y=-24, z=0, yaw=0, pitch=0))]
+        manifest = horizon.build_manifest(preset, docs)
+        self.assertEqual([row["kind"] for row in manifest["stations"]], ["horizon-16km", "deep-interior"])
+        with self.assertRaisesRegex(ValueError, "incomplete discovery"):
+            horizon.build_manifest(preset, docs[:1])
+        for change in (dict(seed=1), dict(inputs_sha256="c" * 64), dict(engine_revision="d" * 40),
+                       dict(candidates=[]), dict(query=docs[1]["query"] | dict(radius_m=64))):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                horizon.build_manifest(preset, [docs[0], docs[1] | change])
+
     def test_diagnostic_hydro_validation_precedes_world_construction(self):
         for filename in ("station_discovery.cpp", "world_anomaly_sweep.cpp"):
             with self.subTest(filename=filename):
@@ -177,6 +195,42 @@ class ContractTests(unittest.TestCase):
         self.assertIn("add_test(NAME StationDiscoveryNumericRefusals", registration)
         self.assertIn('--numeric-cli "$<TARGET_FILE:station_discovery_numeric_environment>"',
                       registration)
+
+    def test_deep_interior_requires_buried_eye_and_long_cardinal_view(self):
+        value = document("deep-interior")
+        value["query"].update(view_distance_m=32)
+        station = {"id": "deep-interior-z-p0-x-p0-i-1", "anchor_mm": [0, 4000, 0],
+                   "pose": dict(x=0, y=4, z=0, yaw=-90, pitch=0)}
+        value["candidates"] = [station]
+        contract.validate(value)
+        for field, invalid in (("yaw", 45), ("pitch", 2), ("y", 4.5), ("z", 1)):
+            with self.subTest(field=field):
+                bad = copy.deepcopy(value)
+                bad["candidates"][0]["pose"][field] = invalid
+                self.refused(bad)
+        for change in (dict(view_distance_m=31), dict(y_range_m=[0, 15]),
+                       dict(origin_mm=[contract.HORIZONTAL_MM - 20000, 0])):
+            bad = copy.deepcopy(value)
+            bad["query"].update(change)
+            self.refused(bad)
+        for token in ("mouth-z-p0-x-p0-i-1", "deep-interior-z-p0-x-p1-i-1",
+                      "deep-interior-z-p0-x-p0-i-2"):
+            station["id"] = token
+            self.refused(value)
+
+    def test_16km_control_is_distinct_and_level(self):
+        value = document("horizon-16km")
+        value["query"]["view_distance_m"] = 16384
+        station = {"id": "horizon-16km-control-z-p0-x-p0-i-0", "anchor_mm": [0, 0, 0],
+                   "pose": dict(x=0, y=80, z=0, yaw=0, pitch=0)}
+        value["candidates"] = [station]
+        contract.validate(value)
+        for change in (dict(y=1.8), dict(pitch=-20), dict(x=1)):
+            bad = copy.deepcopy(value)
+            bad["candidates"][0]["pose"].update(change)
+            self.refused(bad)
+        value["query"]["view_distance_m"] = 16383
+        self.refused(value)
 
     def test_empty_completed_document(self):
         self.assertEqual(contract.validate(document())["candidates"], [])
@@ -556,6 +610,25 @@ class ContractTests(unittest.TestCase):
 
 class NativeSmoke(unittest.TestCase):
     cli = None
+
+    def test_frontier_presets_and_cave_dense_repeat(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "stations.json"
+            for preset, portals in (("default", ["mouth"]), ("mountains", []),
+                                    ("archipelago", []), ("cave_dense", ["mouth", "arch"])):
+                with self.subTest(preset=preset):
+                    command = [sys.executable, "-I", "-B", str(HERE / "far_horizon_manifest.py"),
+                               "--discovery", self.cli, "--preset", preset, "--out", str(output)]
+                    subprocess.run(command, check=True)
+                    raw = output.read_bytes()
+                    docs = contract.loads(output.with_suffix(".discovery.json").read_bytes())
+                    self.assertEqual(contract.loads(raw), horizon.build_manifest(preset, docs))
+                    self.assertEqual([d["query"]["kind"] for d in docs],
+                                     ["horizon-16km", "deep-interior", *portals])
+                    self.assertEqual(docs[1]["query"]["view_distance_m"], 256)
+                    if preset == "cave_dense":
+                        subprocess.run(command, check=True)
+                        self.assertEqual(output.read_bytes(), raw)
 
     @staticmethod
     def flat_preset():
