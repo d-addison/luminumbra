@@ -1441,8 +1441,8 @@ class RuntimeConfigSourceContract(unittest.TestCase):
         end = service.index("boolWorldSaveService::load_plant_entities(", start)
         save = service[start:end]
         self.assertIn("constautostaging=save_dir/path.filename();", save)
-        self.assertLess(save.index("ReclaimAbandonedStaging(staging);"),
-                        save.index("if(m_empty)"))
+        self.assertLess(save.index("ReclaimAbandonedStaging(staging,true);"),
+                        save.index("FileBytesEqual(path,m_bytes)"))
         self.assertIn("WriteFileDurably(path,", save)
         self.assertIn(",staging,errors)", save)
 
@@ -1569,7 +1569,7 @@ class RuntimeConfigSourceContract(unittest.TestCase):
         ownership = sequence.index(guard)
         # The worker callback keeps ownership across all phases and early returns.
         self.assertEqual(sequence[:ownership].count("{") - sequence[:ownership].count("}"), 2)
-        for capture in ("quiesce_streaming_jobs_for_save();", "BuildPlantEntitySnapshot(m_registry)",
+        for capture in ("quiesce_streaming_jobs_for_save();", "BuildPlantEntitySnapshot(m_registry,plant_snapshot,plant_error)",
                         "state.dirty_chunk_ids()"):
             self.assertLess(sequence.index(capture), ownership)
         for operation in ("ClockConfigurationCompatible(save_dir)",
@@ -1663,18 +1663,16 @@ class RuntimeConfigSourceContract(unittest.TestCase):
         self.assertLess(fixture.index("WorldSaveService{}.save_world("),
                         fixture.index("WorldSaveService::save_metadata("))
 
-    def test_empty_plant_roster_checks_removal_error(self):
+    def test_empty_plant_roster_has_the_same_indexed_publication_as_a_live_roster(self):
         service = compact_cpp((ROOT / "src/luminumbra_common/persistence/WorldSaveService.cpp")
                               .read_text(encoding="utf-8"))
-        start = service.index("if(m_empty){")
-        end = service.index("returnFlushRemovalDirectory(path,errors)&&scope.commit(errors);", start)
-        empty_roster = service[start:end]
-        self.assertIn("PublicationFilesystem::remove(path,ec);}if(ec){", empty_roster)
-        self.assertLess(empty_roster.index("LockPublication(path)"),
-                        empty_roster.index("PublicationFilesystem::remove(path,ec)"))
-        self.assertIn("if(!AllowPublication(path,true,errors)){", empty_roster)
-        self.assertIn("returnfalse;", empty_roster)
-        self.assertIn("returnFlushRemovalDirectory(path,errors)&&scope.commit(errors);", service[end:])
+        writer = cpp_block(service, "boolWorldSaveService::PreparedPlantWrite::publish(")
+        self.assertIn("TransactionScopescope(save_dir,{kPlantPath},errors,true);", writer)
+        self.assertNotIn("m_empty", writer)
+        self.assertNotIn("remove(", writer)
+        self.assertLess(writer.index("TransactionScopescope(save_dir,{kPlantPath},errors,true);"),
+                        writer.index("FileBytesEqual(path,m_bytes)"))
+        self.assertIn("WriteFileDurably(path,m_bytes,staging,errors)&&scope.commit(errors)", writer)
 
 
 class CaptureFailureSourceContract(unittest.TestCase):
