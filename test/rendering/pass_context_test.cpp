@@ -38,8 +38,10 @@
 #include "luminumbra_client/rendering/passes/SsaoPass.h"
 #include "luminumbra_client/rendering/passes/StaticDrawPass.h"
 #include "luminumbra_client/rendering/passes/TaauPass.h"
+#include "luminumbra_client/rendering/rhi/Timestamps.h"
 #include "luminumbra_client/rendering/rhi/gl/Resources.h"
 #include "luminumbra_common/components/CoreComponents.h"
+#include "luminumbra_common/core/GraphicsPresetClassifier.h"
 #include "luminumbra_common/core/GraphicsPresets.h"
 #include "luminumbra_common/core/JobSystem.h"
 #include "luminumbra_common/persistence/WorldSaveService.h"
@@ -2879,7 +2881,7 @@ TEST(PassContext, FoliageActualDrawFeedbackSurvivesReloadAndPreservesFrameIdenti
             if (phase == 1)
                 phase = 2;
         }
-        glFinish();
+        glFlush();
         if (frame == 4) {
             ASSERT_TRUE(pass.begin_qualification());
         }
@@ -2892,8 +2894,17 @@ TEST(PassContext, FoliageActualDrawFeedbackSurvivesReloadAndPreservesFrameIdenti
     ASSERT_EQ(proof.vertices[1].vertices.size(), 768u);
     ASSERT_EQ(proof.gpu.size(), 64u);
     EXPECT_LT(proof.vertices[0].source_frame, proof.vertices[1].source_frame);
+    // Software rendering preserves query identity but cannot supply GPU times.
+    const bool software = luminumbra::core::IsSoftwareGlRenderer(
+        reinterpret_cast<const char*>(glGetString(GL_VENDOR)),
+        reinterpret_cast<const char*>(glGetString(GL_RENDERER)));
+    EXPECT_EQ(Rhi::Timestamps::supported(), !software);
     for (std::size_t i = 0; i < proof.gpu.size(); ++i) {
-        EXPECT_GT(proof.gpu[i].milliseconds, 0);
+        if (software) {
+            EXPECT_EQ(proof.gpu[i].milliseconds, -1.0);
+        } else {
+            EXPECT_GT(proof.gpu[i].milliseconds, 0);
+        }
         EXPECT_EQ(proof.gpu[i].query_id, i + 1);
         EXPECT_NE(proof.gpu[i].source_frame, proof.vertices[0].source_frame);
         EXPECT_NE(proof.gpu[i].source_frame, proof.vertices[1].source_frame);
