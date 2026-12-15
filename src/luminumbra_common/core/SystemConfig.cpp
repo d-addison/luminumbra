@@ -724,6 +724,8 @@ SimulationIdentityValues::SimulationIdentityValues() {
 }
 
 std::uint32_t SimulationIdentityValues::EffectiveAuthorityRulesRevision() const {
+    if (!enabled[static_cast<std::size_t>(SysKey::SimActiveRegions)])
+        return kNonRegionalAuthorityRulesRevision;
     return kAuthorityRulesRevision;
 }
 

@@ -2803,6 +2803,7 @@ int main(int argc, char* argv[]) {
     // + (next slice) scenario spawn-suppression.
     renderPipeline.set_isolation_config(Luminumbra::Client::ScenarioHarness::ParseIsolationConfig(
         scenario_config.isolation_layers, scenario_config.isolation_backdrop));
+    renderPipeline.set_terrain_culling(scenario_config.terrain_culling);
     // far-LOD tile builds ride the JobSystem Normal lane.
     renderPipeline.attach_farlod_job_system(&jobSystem);
     renderPipeline.set_far_world_cave_policy(Luminumbra::Rendering::ResolveFarWorldCaveField(
@@ -3387,9 +3388,7 @@ int main(int argc, char* argv[]) {
             return;
         }
         const bool opened =
-            scenario_config.persistence_roundtrip_smoke() &&
-                    scenario_config.persistence_phase == "load" &&
-                    !scenario_config.persistence_session_dir.empty()
+            scenario_config.restores_session_directory()
                 ? gameSession->LoadWorldStateFrom(scenario_config.persistence_session_dir)
                 : gameSession->LoadWorldState();
         if (!opened) {
@@ -4337,7 +4336,7 @@ int main(int argc, char* argv[]) {
             : ((scenario_config.water_visual_smoke() || scenario_config.material_visual_smoke() ||
                 scenario_config.auto_world_smoke() ||
                 scenario_config.persistence_roundtrip_smoke() ||
-                scenario_config.creature_slice_smoke() ||
+                scenario_config.storm_reload_smoke() || scenario_config.creature_slice_smoke() ||
                 //  cinematic: the wildlife scene needs a real waterline for the
                 // animal to wander to, so it joins the archipelago water group.
                 (scenario_config.skinned_mesh_visual_smoke() && scenario_config.wildlife) ||
@@ -5032,12 +5031,9 @@ int main(int argc, char* argv[]) {
                     break; // Loaded worlds already adopted their prepared state.
                 if (!entry_restore_started) {
                     entry_restore_started = true;
-                    const auto save_directory =
-                        scenario_config.persistence_roundtrip_smoke() &&
-                                scenario_config.persistence_phase == "load" &&
-                                !scenario_config.persistence_session_dir.empty()
-                            ? scenario_config.persistence_session_dir
-                            : gameSession->GetWorldSaveDir();
+                    const auto save_directory = scenario_config.restores_session_directory()
+                                                    ? scenario_config.persistence_session_dir
+                                                    : gameSession->GetWorldSaveDir();
                     entry_cpu_job = jobSystem.dispatch_batch(
                         {[&,
                           options = gameSession->CaptureWorldPreparationOptions(),

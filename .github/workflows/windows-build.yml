@@ -457,6 +457,8 @@ jobs:
         shell: pwsh
         env:
           CI_PYTHON_EXECUTABLE: ${{ steps.python.outputs.python-path }}
+          # GLAD reads its packaged gl.xml with the locale encoding; force UTF-8.
+          PYTHONUTF8: "1"
         run: |
           $pythonExecutable = $env:CI_PYTHON_EXECUTABLE
           $ErrorActionPreference = 'Stop'
