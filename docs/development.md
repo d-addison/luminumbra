@@ -21,7 +21,7 @@ CMake 3.20.
 
 Linux builds require OpenGL, X11/Wayland development headers, FreeType, and the
 usual compiler and package-configuration tools. The Ubuntu build packages are in
-[`apt/build.txt`](../tools/ci/packages/apt/build.txt). [Daily Windows](windows-daily-runner.md) validates
+`tools/ci/packages/apt/build.txt`. [Daily Windows](windows-daily-runner.md) validates
 both Visual C++ and MSYS2 UCRT64 through `.github/workflows/windows-build.yml`.
 
 ## C++ style
@@ -100,7 +100,7 @@ eligible runs. A failed download or invalid cache fails the step. For a failed
 log, `python3 -B tools/ci/dependency_outage.py job.log` identifies common
 mirror and DNS errors and always exits unsuccessfully.
 
-- `packages-v1` hashes the selected [package list](../tools/ci/packages/).
+- `packages-v1` hashes the selected package list in `tools/ci/packages/`.
   Apt also keys on the Ubuntu source list and runner `ImageOS` and `ImageVersion`.
   Only signed Ubuntu Noble repositories participate. A cold update must
   succeed, while a hit installs local debs with `--no-download`.
