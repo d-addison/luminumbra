@@ -614,8 +614,10 @@ add_executable(world_content_kit_test
     audio/part_audio_test.cpp
     support/AllocationScope.cpp
     ../src/luminumbra_client/audio/MiniaudioManager.cpp
-    ../src/luminumbra_client/audio/AudioSpatialCluster.cpp
+    ../src/luminumbra_client/audio/AudioSpatialCluster.cpp)
+add_custom_target(world_content_fixture DEPENDS
     "${kit_fixture_dir}/near.glb" "${kit_fixture_dir}/far.glb" "${kit_fixture_dir}/readback.glb")
+add_dependencies(world_content_kit_test world_content_fixture)
 target_compile_definitions(world_content_kit_test PRIVATE
     LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}" KIT_FIXTURE_DIR="${kit_fixture_dir}")
 target_include_directories(world_content_kit_test PRIVATE ../src ../src/luminumbra_client)
@@ -1095,6 +1097,7 @@ add_executable(pass_context_test
     rendering/diagnostic_contributions_test.cpp
     # Evidence reuse, stable surface slots and column-local invalidation on both backends.
     rendering/foliage_rebuild_test.cpp
+    rendering/ground_cover_test.cpp
     # Includes deterministic CPU/compute work budgets, idle zero and stale results.
     # Fresh-pass equivalence and moving horizons on both scatter backends.
     rendering/foliage_invalidation_test.cpp
@@ -1102,7 +1105,9 @@ add_executable(pass_context_test
     rendering/hiz_pyramid_test.cpp
 )
 
+add_dependencies(pass_context_test world_content_fixture)
 target_compile_definitions(pass_context_test PRIVATE
+    KIT_FIXTURE_DIR="${kit_fixture_dir}"
     LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}"
     LUMINUMBRA_TEST_ARTIFACT_DIR="${CMAKE_BINARY_DIR}/test-artifacts"
 )
