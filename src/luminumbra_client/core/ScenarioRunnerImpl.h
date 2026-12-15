@@ -54,6 +54,7 @@ public:
 private:
     struct RuntimeWorldSweepBackend;
     bool driveTemporalAudit();
+    void runPerfLeverTiming();
     Rendering::CaptureManifestInput scenarioCaptureManifest() const;
     bool refuseScenarioCapture(std::string_view reason);
     bool scenarioCaptureReady(int width, int height);

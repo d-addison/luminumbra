@@ -4,21 +4,25 @@
         <link type="text/css" href="base.rcss" />
         <link type="text/css" href="game_theme.rcss" />
     </head>
-    <body id="world_selection" class="fade-in">
-        <div class="container">
-            <h1>select world</h1>
-            <div class="title-ornament">&#9670;</div>
+    <body id="world_selection">
+        <img class="grain" src="film-grain"/>
+        <img class="motes" src="film-motes"/>
+        <div class="library">
+            <div class="eyebrow">Continue</div>
+            <h1>Saved worlds</h1>
             <div id="world_list" class="list-container">
                 <p id="world_list_status" class="text-secondary hidden"></p>
-                <div id="no_worlds" class="text-center p-lg hidden">
-                    <p class="text-lg mb-md">No saved worlds yet</p>
-                    <p class="text-sm text-secondary">Create a world to get started.</p>
+                <div id="no_worlds" class="hidden">
+                    <p>No saved worlds yet</p>
+                    <p class="text-secondary">Create a world to get started.</p>
                 </div>
-                <div id="world_list_items" class="cards-row"></div>
+                <div id="world_list_items"></div>
             </div>
-            <button id="load_selected_btn" class="btn" disabled>Load selected world</button>
-            <button id="new_world_btn" data-screen="world_creation.rml" class="btn btn-secondary">Create world</button>
-            <span id="back_btn" class="back-link">&#8249; back</span>
+            <div class="actions">
+                <button id="back_btn">Back</button>
+                <button id="new_world_btn" data-screen="world_creation.rml">New World</button>
+                <button id="load_selected_btn" class="primary" disabled>Load selected world</button>
+            </div>
         </div>
         <div id="notification" class="notification hidden">
             <span id="notification_text"></span>

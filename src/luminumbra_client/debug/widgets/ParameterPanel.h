@@ -17,7 +17,7 @@ inline bool DrawParameters(const std::vector<UI::Parameter>& parameters,
     }
     bool edited = false;
     ImGui::BeginDisabled(history.Empty());
-    if (ImGui::SmallButton("Undo edit"))
+    if (ImGui::Button("Undo edit"))
         edited = history.Undo(access.write);
     ImGui::EndDisabled();
     for (const auto& p : parameters) {
@@ -32,7 +32,12 @@ inline bool DrawParameters(const std::vector<UI::Parameter>& parameters,
             "%s %s%s", p.label.c_str(), p.units.c_str(), p.restart ? " (restart required)" : "");
         if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
             ImGui::SetTooltip("%s", p.tooltip.c_str());
-        ImGui::SetNextItemWidth(-75);
+        const float resetWidth = ImGui::CalcTextSize("Default").x +
+                                 2 * ImGui::GetStyle().FramePadding.x +
+                                 ImGui::GetStyle().ItemSpacing.x;
+        const bool stack =
+            ImGui::GetContentRegionAvail().x < resetWidth + ImGui::GetFontSize() * 10;
+        ImGui::SetNextItemWidth(stack ? -1.0f : -resetWidth);
         bool changed = false;
         if (auto* enabled = std::get_if<bool>(&next))
             changed = ImGui::Checkbox("##value", enabled);
@@ -61,8 +66,9 @@ inline bool DrawParameters(const std::vector<UI::Parameter>& parameters,
             }
         }
         bool continuing = ImGui::IsItemActive() && !ImGui::IsItemActivated();
-        ImGui::SameLine();
-        if (ImGui::SmallButton("Default")) {
+        if (!stack || std::holds_alternative<bool>(next))
+            ImGui::SameLine();
+        if (ImGui::Button("Default")) {
             next = p.initial;
             changed = true;
             continuing = false;

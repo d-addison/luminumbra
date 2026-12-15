@@ -10,6 +10,7 @@ import re
 import struct
 
 from fixture_paths import read_bytes, resolve_reference
+from gl_renderer import require_hardware_gl_renderer
 
 
 # Recorded foliage byte hashes retain the historical FNV-1a seed.
@@ -92,6 +93,10 @@ def validate(root: Path):
     require(report['schema'] == 'luminumbra.foliage_instancing.v3', 'v3 evidence required')
     require(report['profile'] == 'luminumbra.foliage_control.v2', 'wrong workload profile')
     require(not report.get('refusal'), 'producer refused')
+    try:
+        renderer = require_hardware_gl_renderer(report)
+    except ValueError as error:
+        raise Refusal(str(error)) from error
     require(report['functional_control']['passed'] is True, 'functional controls failed')
     require(report['qualification']['visual_approved'] is False, 'visual approval is outside this gate')
     require(report['gl_debug']['errors'] == 0, 'GL errors')
@@ -234,6 +239,7 @@ def validate(root: Path):
             len(samples) == 64, 'weakened timing contract')
     for name in ('gl_vendor', 'gl_renderer', 'gl_version'):
         require(type(timer[name]) is str and bool(timer[name].strip()), 'missing actual GL identity')
+        require(timer[name] == renderer[name.removeprefix('gl_')], 'GPU timer differs from gl_renderer')
     frames = set(); counts = [0, 0]; values = []; previous = 0
     for index, sample in enumerate(samples):
         phase_index = integer(sample['phase']) - 1
@@ -251,6 +257,7 @@ def validate(root: Path):
     require(report['passed'] is True and report['qualification']['status'] == 'complete' and
             report['qualification']['missing'] == [], 'producer full qualification failed')
     return {'schema': 'luminumbra.foliage_evidence_validation.v1', 'passed': True,
+            'gl_renderer': renderer,
             'visual_approved': False, 'rebuild_bytes': len(first), 'sampled_vertices': 1536,
             'unique_gpu_frames': 64, 'gpu_mean_ms': sum(values)/64, 'gpu_maximum_ms': max(values),
             'scope': 'same-device native renderer; not cross-host or Blender edit latency',

@@ -56,10 +56,4 @@ FarWorldSessionLimits(std::uint64_t (*now)(const void*) noexcept,
     limits.refresh_frames = 65'536;
     return limits;
 }
-// Transitional spelling for the renderer until it binds saved-world sessions.
-inline FarWorldSessionQualificationLimits
-FarWorldDiagnosticsSessionLimits(std::uint64_t (*now)(const void*) noexcept,
-                                 const void* context = nullptr) noexcept {
-    return FarWorldSessionLimits(now, context);
-}
 } // namespace Luminumbra::Rendering

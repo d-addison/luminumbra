@@ -168,6 +168,16 @@ class CatalogTests(unittest.TestCase):
         finally:
             path.write_bytes(previous)
 
+    def test_non_visual_selector_exemption_cannot_go_stale(self):
+        path = self.root / "src/luminumbra_client/core/RuntimeScenarioConfig.h"
+        previous = path.read_bytes()
+        try:
+            path.write_bytes(previous.replace(b'return scenario == ScenarioName::perf_lever_timing;',
+                                              b'return scenario == ScenarioName::retired_timing;'))
+            self.rejected("non-visual selector exemption")
+        finally:
+            path.write_bytes(previous)
+
     def test_source_discovery_catches_new_ui_page(self):
         path = self.root / "data/ui/new_page.rml"
         try:

@@ -44,6 +44,10 @@ struct PhysicsOwnerState;
 struct FarWorldAuthorityConfig;
 } // namespace Luminumbra::World
 
+namespace Luminumbra::Ecs {
+struct EntityRegistrySnapshot;
+} // namespace Luminumbra::Ecs
+
 namespace Luminumbra::Persistence {
 class CreatedWorldArtifacts;
 struct AuthorityCaptureResult;
@@ -790,6 +794,8 @@ public:
     [[nodiscard]] std::optional<Vec3> DefaultSimulationSmokeAnchor() const;
     // Const diagnostic: count wet cell pairs at the selected X region seam.
     [[nodiscard]] int SimulationSmokeWetRegionSeamPairs(const Vec3& anchor) const;
+    // Opt a kinematic creature into regional simulation and durable identity.
+    bool AdmitCreature(entt::entity entity);
     void NotifyGroundObjectEdit(const Vec3& position);
     void PinActiveRegion(RegionKey key, bool pinned);
     void RecordActiveRegionWork(RegionWork work);
@@ -963,6 +969,27 @@ private:
     std::optional<RegionSchedulerConfig> m_regionSchedulerOverride;
     ActiveRegionLedger m_activeRegionLedger;
     void ReplaceActiveRegionLedger(ActiveRegionLedger ledger);
+    std::vector<RegionKey> m_creatureOwners, m_nextCreatureOwners;
+    void SyncCreatureRegions();
+    void SyncCreatureRegionsWhen(bool enabled) {
+        if (enabled)
+            SyncCreatureRegions();
+    }
+    void AdvanceCreatureRegions();
+    // Advances persistent creature regions when any are owned; returns whether they are.
+    bool AdvancePersistentCreatureRegions() {
+        const bool persistent = m_activeRegionsEnabled && !m_creatureOwners.empty();
+        if (persistent)
+            AdvanceCreatureRegions();
+        return persistent;
+    }
+    ActiveRegionLedger* CreatureRegionLedger(bool persistent) {
+        return persistent ? &m_activeRegionLedger : nullptr;
+    }
+    bool PrepareCreatureSave(const std::filesystem::path& save_dir,
+                             const Ecs::EntityRegistrySnapshot& plants,
+                             std::string& bytes,
+                             bool& remove);
     RegionSchedule m_regionSchedule;
     // Reused by the per-tick consumer gate so steady-state ticks allocate nothing.
     std::vector<std::uint64_t> m_consumerGateScratch;

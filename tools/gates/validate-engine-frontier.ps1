@@ -4146,6 +4146,19 @@ function Test-PopulatedWorldReplay {
     if ($analysis.world_hash -ne $expectedHash) {
         throw "populated world replay end hash $($analysis.world_hash) != pinned golden $expectedHash (the populated ecology world diverged / non-deterministic)"
     }
+    # Separate regional continuation over 30 simulated minutes at 30 Hz.
+    $continuation = Join-Path $artifactDir "populated-continuation.json"
+    if (Test-Path $continuation) {
+        Remove-Item $continuation
+    }
+    & $serverExe --populated-continuation --ticks 54000 --artifact $continuation
+    if ($LASTEXITCODE -ne 0) {
+        throw "Populated continuation producer failed ($LASTEXITCODE)"
+    }
+    & python3 -B (Join-Path $ScriptDir "validate_populated_continuation.py") $continuation
+    if ($LASTEXITCODE -ne 0) {
+        throw "Populated continuation evidence failed ($LASTEXITCODE)"
+    }
     Write-Host ("PopulatedWorldReplay gate passed: populated world_hash={0} == world_hash_replay (pinned golden), ecology sub-hash={1} run==replay, non-vacuous (entity_count {2} -> {3}), {4} ticks x 2 runs" -f `
         $analysis.world_hash, $analysis.sub_hashes.ecology, `
         $analysis.entity_count_start, $analysis.entity_count_end, $analysis.ticks_requested)

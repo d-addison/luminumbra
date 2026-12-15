@@ -1,30 +1,9 @@
 #pragma once
 
-// gate-populated-world-replay: the id-ordered ECOLOGY sub-hash.
-//
-// This is the sim-truth checksum over the live creature roster that the
-// PopulatedWorldReplay gate (and the canonical world_hash, approach a) fold in
-// as the 6th term. It mirrors the gtest projection in
-// test/sim/ecology_pipeline_test.cpp:84-106 (the `Snapshot` function) field-for-
-// field and in the SAME order, so the binary/gate and the gtest agree on exactly
-// what "creature state" means: per id-sorted creature -- position(3),
-// wish-velocity(2), hunger, stamina, eaten flag, then (when present) genome
-// (move_speed, generation, age_ticks), alarm level, and pack state (coord_x,
-// coord_z, in_pack).
-//
-// NEUTRALITY (additivity guard, architecture contract): an EMPTY roster (no
-// CreatureComponent) hashes to the empty string -- byte-identical to the scent
-// sub-hash's "empty when no participant opted in" contract
-// (GameSession::ComputeScentSubHash). This is what lets ComposeWorldHash append
-// `|ecology:` and leave the five existing sub-terms byte-identical: at the gate
-// default (empty roster) the appended value is empty, so the composite differs
-// from the pre-fold composite ONLY by the literal `|ecology:` suffix.
-//
-// DETERMINISM: id-ordered traversal (entity ids sorted ascending), so
-// the hash is independent of registry/view iteration order; no RNG, no wall
-// clock, no libm transcendentals -- it only READS clamped sim floats and emits a
-// canonical text the StableChecksum (fnv1a_64_stable_json) folds. Pure function
-// of the registry state => byte-exact across re-runs.
+// Regional creatures use the same canonical, persistent-ID-ordered component
+// inventory and reference encoding as save/load. Retain the v2 projection for
+// legacy rosters and the empty-string identity for worlds without creatures.
+#include "CreaturePersistence.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -50,6 +29,11 @@ namespace luminumbra::ai {
 // creatures (additivity-neutral; mirrors ComputeScentSubHash).
 inline std::string ComputeEcologySubHash(const entt::registry& registry) {
     namespace Comp = ::Luminumbra::Components;
+
+    if (!registry.view<const Comp::CreatureRegionComponent>().empty()) {
+        return ::Luminumbra::Persistence::StableChecksum(
+            "ecology:v3:" + SerializeCreatureSnapshot(BuildCreatureSnapshot(registry)));
+    }
 
     // id-sorted creature set -> stable order independent of view iteration order
     // (exactly the gtest Snapshot's sort key: entt::to_integral ascending).

@@ -91,11 +91,42 @@ debounced persistence. The performance HUD and developer bindings keep their
 own immediate preference lifecycle. Window mode and resolution in the menu
 take effect at restart. The F8 display tools retain live native window controls.
 
-The game theme is `data/ui/game_theme.rcss`. Layout uses density-independent
-units and text uses root-relative sizes. The host sets density, root font
-size and the contrast class. ImGui has a separate style adapter and shares
-the profile scale. Schema 1 user preferences accept absent dock, text scale
-and contrast fields. The game does not put these preferences in world saves.
+## UI theme review
+
+Hybrid (C) is the default for new and migrated profiles. Settings → Accessibility
+offers all three themes, text and interface scale, high contrast and reduced
+motion. Apply & save writes `user.video.theme_id` and `user.video.reduced_motion`
+in settings schema 2. Revert restores the checkpoint and Defaults selects C.
+
+The palette file `data/ui/themes.json` still uses its own schema 1.
+`SettingsBridge::GetThemeId` supplies the user's choice and
+`RmlUiManager::SetThemeId` switches the open screen and developer palette
+without replacing the document. An invalid request or incomplete palette
+leaves the current theme intact.
+
+| ID | Direction | Trade-off |
+|---|---|---|
+| A | Photographic novel, elevated | The asymmetric title, gold rules and grain frame a large view of the world. It has the quietest motion. |
+| B | Luminous dark | The centered glass panel keeps the title readable over bright scenes. It covers the center of the landscape and uses more blur and glow. |
+| C | Hybrid | The open composition keeps the landscape visible. Mint actions stand out from the warm type, with more movement behind the text than A. |
+
+The file interface expands color roles such as `$ink` and `$accent66`
+before RmlUi parses RCSS. The optional last two hex digits set alpha.
+Theme media queries in `game_theme.rcss` and `pages.rcss` select geometry,
+materials and motion. The game renderer draws original line icons, film
+grain and a seeded light mask. The main menu lets the host's live world
+show through. The developer style uses the same colors and bundled Lora.
+
+Density follows the smaller of width / 1040 and height / 720, with a
+floor of 0.875 before the user's scale. Type also follows the profile text
+multiplier. Push fades in from 13 dp right over 180 ms and Back returns
+from 10 dp left over 140 ms. Hover changes colors or indentation over
+120–150 ms. Toggle knobs travel for 160 ms. The light mask drifts for
+13 seconds in each direction. The presentation clock drives these effects.
+Scripted capture mode suppresses navigation transitions. Reduce motion hides
+the motes and disables page and control animations. High contrast also hides
+the motes and uses opaque surfaces. Large text stacks the graphics columns
+and moves long lists into vertical scroll regions above the footer actions.
 
 ## Content and ownership
 
@@ -165,3 +196,63 @@ uses a temporary profile and shows the reasons for unavailable game services.
 These captures exercise layout and styling. Full-scene and physical controller
 acceptance are separate from these fixtures. Keep capture output in the build
 directory. See [the visual catalog](visual-catalog-ui.md) for scenario coverage.
+
+### Reproduce the hybrid UI review {#reproduce-the-hybrid-ui-review}
+
+From the source root with the debug preset configured, Xvfb and ImageMagick
+installed, run
+
+```sh
+cmake --build --preset debug -j4 --target ui_smoke_test worldgen_preview_test
+LP_NUM_THREADS=4 xvfb-run -a bash test/ui/theme_c.sh
+python3 -B test/ui/check_mockups.py --theme-c --sheets
+```
+
+The script captures 22 views at 800 × 600, 1280 × 720, 1920 × 1080 and
+2560 × 1440, at 100% and 150% text size. Each resolution has a separate
+`Ui/ThemeCReview.DISABLED_Capture` test case. The PNGs and measured layouts
+live in `build/debug/test-artifacts/ui/theme-c/{default,large}/`. The two sheets
+are `theme-c-sheet.png` and `theme-c-sizes.png` in the parent directory.
+`bash test/ui/theme_c.sh --sheets-only` rebuilds the sheets and checks the
+measurements. When a baseline is present in `theme-c-before/default/1280x720/`
+it also builds side-by-side comparisons in `theme-c-pairs/`.
+
+The gate checks the expected view, line widths, clipping, control dimensions,
+theme roles, version labels and contrast. It composites nested surface colors
+over white to model bright scenery behind text. The developer view covers the
+console and two docked panels. See the [review report](ui-theme-c.md) for
+evidence and limits.
+
+### Reproduce the three theme mockups
+
+From the source root with the debug preset configured, a GL-capable Xvfb
+display and ImageMagick's `montage` installed, run
+
+```sh
+cmake --build --preset debug --target worldgen_preview_test ui_smoke_test -j4
+LP_NUM_THREADS=4 xvfb-run -a bash test/ui/mockups.sh
+```
+
+The opt-in world preview test builds a mountain scene at seed 4242 with
+the engine render pipeline, waits for terrain uploads, and writes a
+1920 × 1080 frame to `test-artifacts/ui/preview.png` in the build.
+The UI test draws the actual documents and developer panels over that
+same frame in a hidden framebuffer. This makes the comparison repeatable.
+The saved-world catalog uses three fixture entries. No game process or
+existing player profile is required.
+
+Look under `build/debug/test-artifacts/ui/mockups/` for `A/`, `B/`, `C/`
+and the corresponding `A-sheet.png`, `B-sheet.png` and `C-sheet.png`.
+The sheet rows show main menu and saved worlds, creation and graphics,
+accessibility and pause, HUD and developer panels, then the 800 × 600
+and 2560 × 1440 menus. The other PNGs use 1280 × 720. Additional layouts
+exercise every settings tab and the remaining RmlUi views at both endpoints.
+
+Run `python3 -B test/ui/check_mockups.py --sheets` to recheck artifacts.
+Only the review sidecars add measured glyph bounds, scroll context,
+computed control colors checked against theme tokens, and the ImGui
+style check. Vertical scrolling is permitted inside scrollable content.
+The gate checks a 4% title inset, a 28 px minimum control size at default
+scale, the exact VERSION string, and WCAG AA 4.5 to 1 for authored text
+and surface color pairs. The contrast check covers the tokens. Review
+transparency over changing scenes and non-default user scales separately.

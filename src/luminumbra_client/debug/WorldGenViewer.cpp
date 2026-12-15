@@ -210,7 +210,7 @@ void WorldGenViewer::DrawContents(Systems::SHIELD_WorldSystem* main_world_system
         RegenerateTexture();
     ImGui::InputText("Filter fields", filter.data(), filter.size());
     ImGui::SameLine();
-    if (ImGui::SmallButton("Clear"))
+    if (ImGui::Button("Clear"))
         filter.front() = 0;
     if (Debug::DrawParameters(m_draft.fields, m_draft.Access(), m_history, filter.data()))
         m_dirty = true;
@@ -253,10 +253,10 @@ void WorldGenViewer::RenderLayerGraphPanel() {
         ImGui::BeginChild(LayerStageId(n.stage),
                           ImVec2(0, 0),
                           ImGuiChildFlags_AutoResizeY | ImGuiChildFlags_Border);
-        ImGui::TextColored(n.present ? ImVec4(0.7f, 0.9f, 1.0f, 1.0f)
-                                     : ImVec4(0.5f, 0.5f, 0.5f, 1.0f),
-                           "%s",
-                           LayerStageLabel(n.stage));
+        ImGui::TextColored(
+            ImGui::GetStyleColorVec4(n.present ? ImGuiCol_PlotLines : ImGuiCol_TextDisabled),
+            "%s",
+            LayerStageLabel(n.stage));
         if (!n.present) {
             ImGui::TextDisabled("  (inactive in this preset)");
         } else if (n.params.is_object()) {
@@ -274,9 +274,10 @@ void WorldGenViewer::RenderLayerGraphPanel() {
     const nlohmann::json compiled = CompileLayerGraph(graph);
     const bool bit_exact = (compiled == gp);
     ImGui::Separator();
-    ImGui::TextColored(bit_exact ? ImVec4(0.5f, 1.0f, 0.5f, 1.0f) : ImVec4(1.0f, 0.4f, 0.4f, 1.0f),
-                       "compile(graph) %s bit-exact to generation_params",
-                       bit_exact ? "==" : "!=");
+    ImGui::TextColored(
+        ImGui::GetStyleColorVec4(bit_exact ? ImGuiCol_PlotLines : ImGuiCol_PlotLinesHovered),
+        "compile(graph) %s bit-exact to generation_params",
+        bit_exact ? "==" : "!=");
 }
 
 void WorldGenViewer::RegenerateTexture() {

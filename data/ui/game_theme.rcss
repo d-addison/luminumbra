@@ -1,1099 +1,361 @@
-/* ============================================================================
-   game_theme.rcss — "Zen / Photographic Calm" visual language.
-   Palette: warm-dusk near-black #16130E · ivory ink #F2EDE4 · sage #8FA68E ·
-   dusk-gold focus #C9A86A · warm surfaces #1F1B14 · hairlines #3A3326.
-   Type: Lora serif, light weight, generous letter-spacing, lots of space.
-   Linked AFTER base.rcss (which supplies block/inline structural defaults).
-   ============================================================================ */
-
+/* Colour roles come from themes.json. A trailing pair of hex digits is opacity.
+   The underlying world stays live, including outside the creation controls. */
 body {
-    width: 100%;
-    height: 100%;
-    color: #F2EDE4;
-    font-family: Lora;
-    /* The menus render over the live golden-hour world (main_client renders a scenic world
-       behind the menu branch). Keep the field transparent so the world shows through; a gentle
-       top-to-bottom darkening veil lifts text legibility without hiding the vista. When the
-       backdrop is disabled the cleared back buffer shows through as near-black. */
-    background-color: transparent;
-    decorator: linear-gradient(180deg, rgba(11,9,6,90) 0%, rgba(11,9,6,40) 35%, rgba(11,9,6,120) 100%);
+    width: 100%; height: 100%;
+    font-family: Lora; line-height: 125%; color: $ink;
+    decorator: radial-gradient(ellipse at 65% 43%, $paper22 8%, $paper66 60%, $paperdf 100%);
 }
+body#main_menu, body#settings, body#world_selection, .pause-overlay, .modal-overlay {
+    display: flex; align-items: center; justify-content: center;
+}
+h1, h2, h3 { font-weight: normal; }
+h1 { font-size: 2.375rem; color: $ink; }
+.eyebrow, .param-group-heading {
+    font-size: 0.8125rem; letter-spacing: 3dp; color: $highlight; text-transform: uppercase;
+}
+.text-secondary, .field-help, .hints { color: $muted; font-size: 0.9375rem; }
+.icon, .advance, .seal, .grain, .motes, .frame { pointer-events: none; }
+.icon { width: 20dp; height: 20dp; vertical-align: middle; margin-right: 12dp; image-color: $accent; }
+.seal { width: 64dp; height: 64dp; image-color: $highlight; }
+.grain, .motes { position: absolute; top: 0; left: 0; width: 100%; height: 100%; }
+.motes { display: none; image-color: $accent; animation: 13s sine-in-out infinite alternate drift; }
+@keyframes drift {
+    from { transform: translate(-7dp, 14dp); opacity: 0.5; }
+    to { transform: translate(12dp, -22dp); opacity: 0.78; }
+}
+@keyframes enter {
+    from { opacity: 0; transform: translateX(13dp); }
+    to { opacity: 1; transform: translateX(0dp); }
+}
+@keyframes return-page {
+    from { opacity: 0; transform: translateX(-10dp); }
+    to { opacity: 1; transform: translateX(0dp); }
+}
+body.screen-enter { animation: 0.18s cubic-out enter; }
+body.screen-return { animation: 0.14s cubic-out return-page; }
 
-/* RmlUi needs explicit scrollbar dimensions; an auto-width vertical scrollbar
-   otherwise consumes the entire scroll container's content width. */
+/* Form surfaces and native RmlUi widget parts. */
 scrollbarvertical { width: 12dp; }
-scrollbarvertical slidertrack { background-color: rgba(22, 19, 14, 140); }
-scrollbarvertical sliderbar {
-    width: 12dp;
-    min-height: 30dp;
-    background-color: rgba(201, 168, 106, 110);
+scrollbarvertical slidertrack { background-color: $paper; }
+scrollbarvertical sliderbar { width: 12dp; min-height: 36dp; background-color: $rule; border-radius: 5dp; }
+scrollbarvertical sliderbar:hover { background-color: $accent; }
+button, select, input, .btn, .toggle, .keybind-rebind, .gallery-back, .preset-chip,
+.preview-weather, .preview-reset, .param-tab, .customize-header, .preset-delete {
+    display: inline-block; box-sizing: border-box; tab-index: auto; cursor: pointer;
+    color: $ink; background-color: $field; border: 1dp $rule; border-radius: 3dp;
+    min-height: 36dp; min-width: 36dp; line-height: 36dp;
+    padding: 0 16dp; text-align: center; vertical-align: middle;
+    transition: background-color 0.15s cubic-out, color 0.12s linear-in-out;
 }
-scrollbarvertical sliderbar:hover { background-color: #C9A86A; }
-
-/* Main menu: centre the hero + nav, raised toward the upper third. */
-body#main_menu {
-    display: flex;
-    flex-direction: column;
-    justify-content: flex-start;
-    align-items: center;
+button:hover, select:hover, input:hover, .btn:hover, .toggle:hover, .keybind-rebind:hover,
+.gallery-back:hover, .preset-chip:hover, .preview-weather:hover, .preview-reset:hover,
+.param-tab:hover, .customize-header:hover, .preset-delete:hover {
+    background-color: $hover; border-color: $accent; color: $highlight;
 }
-
-body#main_menu.container {
-    padding-top: 18%;
+button.primary, .primary, .preset-chip.selected, .preview-weather.selected, .param-tab.active {
+    background-color: $accent; color: $inverse; border-color: $accent;
 }
-
-/* ---- Title / hero ---- */
-h1 {
-    font-size: 6.0rem;
-    text-align: center;
-    color: #F6F1E8;
-    font-weight: normal;
-    letter-spacing: 22dp;
-    margin-top: 8dp;
-    margin-bottom: 10dp;
+button.primary:hover, button.primary:active { color: $inverse; background-color: $highlight; }
+button.primary .icon, .primary .advance { image-color: $inverse; }
+/* Selected chips invert luminance. Only animate their outline so that foreground
+   and fill never meet at a low-contrast midpoint. */
+.preset-chip, .preview-weather, .param-tab { transition: border-color 0.15s cubic-out; }
+input, select { text-align: left; padding: 0 12dp; height: 40dp; line-height: 36dp; }
+input { cursor: text; }
+select selectarrow {
+    width: 9dp; height: 9dp; margin: 8dp 5dp 0 0;
+    border-right: 2dp $accent; border-bottom: 2dp $accent; transform: rotate(45deg);
 }
-
-p.subtitle {
-    text-align: center;
-    font-style: italic;
-    color: #C9B89A;
-    font-size: 1.0625rem;
-    letter-spacing: 5dp;
-    margin-bottom: 32dp;
+select selectbox { background-color: $panel; border: 1dp $rule; max-height: 210dp; overflow-y: auto; }
+select option { display: block; color: $ink; padding: 0 12dp; line-height: 36dp; }
+select option:hover, select option:checked { color: $highlight; background-color: $hover; }
+input.settings-slider {
+    display: block; width: 100%; padding: 0; margin: 0; height: 34dp;
+    cursor: pointer; border-width: 0; background-color: transparent;
 }
-
-/* Shared title ornaments (used across settings / world pages). */
-.title-divider {
-    display: block;
-    width: 64dp;
-    height: 1dp;
-    margin: 0 auto 40dp auto;
-    background-color: rgba(201, 168, 106, 110);
-}
-
-.title-ornament {
-    text-align: center;
-    color: rgba(201, 168, 106, 150);
-    font-size: 0.6875rem;
-    letter-spacing: 2dp;
-    margin-bottom: 26dp;
-}
-
-/* ---- Main-menu navigation ---- */
-div#nav {
-    text-align: center;
-    width: 360dp;
-    margin-left: auto;
-    margin-right: auto;
-}
-
-/* Base button: a frosted pill — translucent warm fill, dusk-gold hairline, blur. */
-button {
-    height: 58dp;
-    line-height: 56dp;          /* vertically centre the single-line label */
-    padding-left: 28dp;
-    padding-right: 28dp;
-    background-color: rgba(34, 28, 20, 140);
-    border-width: 1dp;
-    border-color: rgba(201, 168, 106, 110);
-    border-radius: 26dp;
-    color: #EDE5D6;
-    font-size: 1.25rem;
-    font-weight: normal;
-    font-family: Lora;
-    text-align: center;
-    backdrop-filter: blur(12px);
-    box-shadow: 0dp 2dp 18dp rgba(8, 6, 4, 120);
-}
-
-button:hover {
-    background-color: rgba(201, 168, 106, 60);
-    border-color: rgba(201, 168, 106, 200);
-    color: #FFF9EE;
-    box-shadow: 0dp 0dp 22dp rgba(201, 168, 106, 90);
-}
-
-button:active {
-    background-color: rgba(201, 168, 106, 110);
-    border-color: #C9A86A;
-    color: #16130E;
-}
-
-/* Main-menu navigation: the big stacked, centered frosted pills. */
-#nav button {
-    display: block;
-    width: 360dp;
-    margin-bottom: 16dp;
-    margin-left: auto;
-    margin-right: auto;
-    letter-spacing: 4dp;
-}
-
-/* Small inline buttons — the filter row in Load World. */
-.btn-sm {
-    height: auto;
-    width: auto;
-    padding-top: 6dp;
-    padding-bottom: 6dp;
-    font-size: 0.9375rem;
-    margin-right: 8dp;
-}
-
-.container {
-    text-align: center;
-    width: 100%;
-}
-
-.version-info {
-    position: absolute;
-    bottom: 18dp;
-    right: 20dp;
-    color: rgba(180, 168, 140, 90);
-    font-size: 0.6875rem;
-    letter-spacing: 1dp;
-}
-
-/* ============================================================================
-   Forms / settings — same Zen palette, left-aligned, spacious.
-   ============================================================================ */
-
-.form-container {
-    width: 660dp;
-    margin-left: auto;
-    margin-right: auto;
-    text-align: left;
-}
-
-.settings-container {
-    max-height: none;
-    overflow: visible;
-}
-
-/* body#settings layout — flex-centre the panel. */
-body#settings {
-    display: flex;
-    flex-direction: column;
-    justify-content: center;
-    align-items: center;
-}
-
-/* body#settings header */
-body#settings h1 {
-    font-size: 2.625rem;
-    letter-spacing: 16dp;
-    color: #F2EDE4;
-    font-weight: normal;
-    margin: 0 0 6dp 0;
-    text-align: center;
-}
-
-/* One frosted panel containing both columns. */
-.settings-panel {
-    width: 1080dp;
-    max-width: 76%;
-    margin: 0 auto;
-    padding: 48dp 64dp 40dp;
-    text-align: left;
-    background-color: rgba(24, 20, 15, 150);
-    backdrop-filter: blur(22px);
-    border-width: 1dp;
-    border-color: rgba(242, 237, 228, 28);
-    box-shadow: 0dp 18dp 60dp rgba(0, 0, 0, 120);
-}
-
-.settings-columns {
-    display: flex;
-    flex-direction: row;
-    justify-content: space-between;
-}
-
-.settings-column {
-    width: 47%;
-}
-
-/* The old cards are neutralized into plain blocks inside the panel. */
-.settings-section {
-    background-color: transparent;
-    border-width: 0;
-    padding: 0;
-    margin-bottom: 0;
-}
-
-h2 {
-    font-weight: normal;
-    letter-spacing: 2dp;
-}
-
-h2.settings-heading {
-    font-size: 0.9375rem;
-    color: rgba(206, 189, 158, 210);
-    font-weight: normal;
-    letter-spacing: 4dp;
-    margin-bottom: 22dp;
-    border-bottom-width: 0;
-    padding-bottom: 0;
-}
-
-.settings-row {
-    display: block;
-    margin-bottom: 22dp;
-}
-
-.settings-row label {
-    display: block;
-    color: rgba(224, 215, 198, 200);
-    font-size: 1.0rem;
-    margin-bottom: 8dp;
-    letter-spacing: 1dp;
-}
-
-.settings-value {
-    color: #C9A86A;
-    font-size: 0.9375rem;
-    float: right;
-}
-
-/* Inline rows (vsync toggle / window-mode stepper). */
-.settings-row-inline {
-    display: flex;
-    flex-direction: row;
-    justify-content: space-between;
-    align-items: center;
-    margin-bottom: 18dp;
-}
-.settings-row-inline label {
-    display: block;
-    color: rgba(224, 215, 198, 200);
-    font-size: 1.0rem;
-    letter-spacing: 1dp;
-    margin-bottom: 0;
-}
-
-/* VSync toggle pill. */
-.toggle {
-    display: inline-block;
-    width: 46dp;
-    padding: 0;
-    text-align: left;
-    line-height: 18dp;
-    height: 22dp;
-    border-radius: 11dp;
-    background-color: rgba(60, 54, 40, 160);
-    border-width: 1dp;
-    border-color: rgba(242, 237, 228, 30);
-}
-.toggle.on { background-color: rgba(143, 166, 142, 220); }
-.toggle-knob {
-    display: inline-block;
-    width: 16dp;
-    height: 16dp;
-    border-radius: 8dp;
-    margin-top: 2dp;
-    margin-left: 3dp;
-    background-color: #F2EDE4;
-}
-.toggle.on .toggle-knob { margin-left: 27dp; }
-
-/* Window-mode stepper. */
-.stepper {
-    display: flex;
-    flex-direction: row;
-    align-items: center;
-}
-.stepper-arrow {
-    color: rgba(216, 207, 188, 130);
-    font-size: 0.9375rem;
-    padding: 0 10dp;
-}
-.stepper-arrow:hover { color: #F2EDE4; }
-.stepper-value {
-    color: #D8CFBC;
-    font-size: 0.9375rem;
-    letter-spacing: 1dp;
-}
-
-/* Keybind rows (right column). */
-.keybind-row {
-    display: flex;
-    flex-direction: row;
-    justify-content: space-between;
-    align-items: center;
-    padding: 9dp 12dp;
-    margin-bottom: 4dp;
-}
-.keybind-row.selected {
-    background-color: rgba(143, 166, 142, 90);
-    border-width: 1dp;
-    border-color: rgba(143, 166, 142, 130);
-}
-.keybind-row:hover { background-color: rgba(242, 237, 228, 18); }
-.keybind-label {
-    color: rgba(224, 215, 198, 200);
-    font-size: 0.9375rem;
-    letter-spacing: 1dp;
-}
-.keybind-row.selected.keybind-label { color: #F2EDE4; }
-.keybind-chip {
-    color: #D8CFBC;
-    font-size: 0.875rem;
-    letter-spacing: 1dp;
-}
-
-/* Centered text-link back action. */
-.back-link {
-    display: block;
-    text-align: center;
-    margin-top: 30dp;
-    color: rgba(216, 207, 188, 130);
-    font-size: 0.9375rem;
-    letter-spacing: 3dp;
-    background-color: transparent;
-    border-width: 0;
-    box-shadow: none;
-    backdrop-filter: none;
-    border-radius: 0;
-}
-.back-link:hover {
-    color: #F2EDE4;
-    background-color: transparent;
-    border-width: 0;
-    box-shadow: none;
-}
-
-.form-control {
-    display: block;
-    width: 100%;
-    height: 38dp;
-    background-color: #14110C;
-    border-width: 1dp;
-    border-color: #3A3326;
-    color: #F2EDE4;
-    font-size: 1.0rem;
-    font-family: Lora;
-    padding-left: 10dp;
-    padding-right: 10dp;
-}
-
-.form-control:focus {
-    border-color: #C9A86A;
-}
-
-select.form-control { height: 38dp; }
-select.form-control option {
-    background-color: #14110C;
-    color: #F2EDE4;
-}
-
-.settings-slider {
-    height: 24dp;
-    padding-left: 0dp;
-    padding-right: 0dp;
-}
-
-input.settings-slider slidertrack {
-    background-color: rgba(242, 237, 228, 70);
-    border-width: 0;
-    height: 4dp;
-    margin-top: 10dp;
-}
-
+input.settings-slider slidertrack { height: 5dp; margin-top: 14dp; border-radius: 3dp; background-color: $rail; }
+input.settings-slider sliderprogress { height: 5dp; background-color: $accent; border-radius: 3dp; }
 input.settings-slider sliderbar {
-    width: 14dp;
-    height: 14dp;
-    /* Vertically centre the 14dp knob on the 4dp track (margin-top:10dp): the knob
-       centre must sit at the track centre. track top=10, centre=12; knob top must be
-       12-7=5 -> margin-top relative to track top = 5-10 = -5dp (was -6, 1dp high). */
-    margin-top: -5dp;
-    border-radius: 7dp;
-    background-color: #D8CFBC;
-    border-width: 0dp;
+    width: 16dp; height: 16dp; margin-top: 7dp; background-color: $accent;
+    border: 2dp $paper; border-radius: 10dp; box-shadow: $accent77 0 0 0 1dp;
 }
-
-input.settings-slider sliderbar:hover { background-color: #F2EDE4; }
-
-.field-help {
-    color: #8A8270;
-    font-size: 0.8125rem;
-    font-style: italic;
-    margin-top: 5dp;
+input.settings-slider:hover sliderbar, input.settings-slider:focus sliderbar {
+    background-color: $highlight; box-shadow: $highlight88 0 0 9dp 2dp;
 }
-
-.settings-keybinds { color: #B3A892; font-size: 0.875rem; }
-
-.button-container {
-    text-align: center;
-    margin-top: 16dp;
+.toggle {
+    position: relative; width: 60dp; height: 34dp; line-height: 30dp;
+    border-radius: 18dp; padding: 0; text-align: left;
 }
-
-.button-container button {
-    display: inline-block;
-    width: 200dp;
-    margin-left: 10dp;
-    margin-right: 10dp;
+.toggle-knob {
+    position: absolute; top: 5dp; left: 5dp; width: 22dp; height: 22dp; border-radius: 12dp;
+    background-color: $muted; transition: left 0.16s cubic-out;
 }
+.toggle.on { background-color: $accent; }
+.toggle.on .toggle-knob { left: 31dp; background-color: $inverse; }
+.stepper { display: flex; align-items: center; }
+.stepper-arrow { width: 42dp; padding: 0; font-size: 1.5rem; color: $accent; }
+.stepper-value { width: 145dp; text-align: center; color: $ink; }
+.actions { display: flex; justify-content: flex-end; align-items: center; border-top: 1dp $rule; padding-top: 16dp; }
+.actions button { margin-left: 10dp; line-height: 40dp; }
+.actions #back_btn { margin-left: 0; margin-right: auto; }
+.actions .primary { padding: 0 24dp; }
 
-/* Primary action (Create World) — a soft sage-green affirmative. */
-.btn-success {
-    border-color: #6E8A6A;
-    color: #BFD6B6;
+/* Frontispiece */
+body#main_menu {
+    justify-content: flex-start;
+    decorator: linear-gradient(90deg, $paperfa, $papereb 26%, $paperc7 43%, $paper00 76%),
+               radial-gradient(ellipse at 68% 46%, transparent 20%, $paper55 58%, $paperf2 100%);
 }
-.btn-success:hover {
-    background-color: #6E8A6A;
-    border-color: #8FA68E;
-    color: #16130E;
+.frame { position: absolute; left: 2.3%; top: 4%; width: 95.4%; height: 92%; border: 1px $accent69; }
+.folio { position: relative; width: 440dp; margin-left: 9%; }
+.imprint { display: flex; align-items: center; margin-bottom: 12dp; }
+.rule { height: 1px; width: 224dp; margin-left: 18dp; decorator: linear-gradient(90deg, $accentaa, $accent00); }
+#main_menu h1 { font-size: 4.25rem; letter-spacing: 1dp; }
+.subtitle { margin: 4dp 0 36dp 4dp; font-size: 1.25rem; font-style: italic; color: $highlight; letter-spacing: 2dp; }
+#nav { width: 300dp; }
+#nav button {
+    display: block; position: relative; width: 100%; text-align: left;
+    font-size: 1.25rem; padding: 0 20dp; line-height: 48dp;
+    border-width: 0 0 1px 0; border-color: $rule; border-radius: 0;
+    margin-bottom: 4dp; background-color: $paper44;
 }
-
-.notification {
-    position: absolute;
-    top: 24dp;
-    left: 50%;
-    margin-left: -170dp;
-    width: 340dp;
-    padding: 14dp;
-    background-color: #1F1B14;
-    border-width: 1dp;
-    border-color: #8FA68E;
-    color: #F2EDE4;
-    text-align: center;
-    font-size: 0.9375rem;
+#nav button.primary { background-color: $accent; margin-bottom: 12dp; border: 1dp $highlight; }
+#nav button:hover { background-color: $hover; }
+#nav button.primary:hover { background-color: $highlight; }
+#nav .icon { margin-right: 19dp; }
+.advance { position: absolute; right: 18dp; top: 14dp; width: 21dp; height: 21dp; image-color: $highlight;
+    opacity: 0; transition: opacity 0.15s linear-in-out, right 0.15s cubic-out; }
+#nav button:hover .advance, #nav button:focus-visible .advance, #nav .primary .advance { opacity: 1; right: 13dp; }
+.version-info { background-color: $papere6; padding: 4dp 8dp; position: absolute; right: 4.3%; bottom: 6.5%; font-size: 0.875rem; letter-spacing: 2dp; color: $ink; }
+.pause-overlay { width: 100%; height: 100%; background-color: $paper66; backdrop-filter: blur(10px); }
+.pause-panel, .library, .creation-panel, .preview-section, .settings-panel, .modal,
+.gallery-container, .verdict-panel, .codex-panel {
+    box-sizing: border-box; border: 1dp $rule; border-top-color: $highlight;
+    background-color: $panelf1; box-shadow: #0007 0 6dp 12dp;
+    decorator: linear-gradient(140deg, $highlight0c, transparent 50%);
 }
+.pause-panel { position: relative; width: 400dp; text-align: center; padding: 32dp 48dp 40dp; backdrop-filter: blur(10px); }
+.pause-panel h1 { margin: 6dp 0 26dp; }
+#pause #nav button, #graphics_reset { backdrop-filter: blur(12px); }
+.library { position: relative; width: 720dp; max-width: 90%; padding: 36dp 44dp; }
+.library h1 { margin: 6dp 0 28dp; }
+.list-container { max-height: 41vh; min-height: 150dp; overflow-y: auto; margin-bottom: 20dp; }
+.list-item { display: block; text-align: left; width: 100%; padding: 12dp 20dp; margin-bottom: 8dp;
+    line-height: 145%; border-color: $rule77; border-left: 3dp $rule; }
+.list-item.selected { background-color: $hover; border-color: $accent; }
+.list-item-title { font-size: 1.25rem; color: $highlight; }
+.list-item-description { font-size: 0.9375rem; color: $muted; }
+.list-item.unavailable .list-item-description { color: $highlight; }
 
-.notification.hidden { display: none; }
-.hidden { display: none; }
-
-/* ============================================================================
-   World selection (world_selection.rml) — cards, utilities, delete modal.
-   ============================================================================ */
-/* Search / filters hidden in the photo-card layout. */
-.search-container { display: none; }
-.filter-buttons { display: none; }
-
-/* World selection header. */
-body#world_selection h1 {
-    font-size: 2.5rem;
-    letter-spacing: 8dp;
-    color: #E8E0D2;
-    margin: 28dp 0 8dp;
+/* Chapter index and settings page */
+.settings-panel { position: relative; display: flex; width: 1040dp; max-width: 94%; height: 89%; backdrop-filter: blur(22px); }
+.settings-index { width: 22%; box-sizing: border-box; background-color: $paper9c; border-right: 1px $rule; padding-top: 36dp; }
+.settings-index .seal { margin: 0 0 19dp 23dp; width: 52dp; height: 52dp; }
+.settings-index .eyebrow { margin-left: 25dp; }
+#settings_tabs { margin-top: 29dp; }
+#settings_tabs button {
+    display: block; width: 100%; text-align: left; font-size: 1rem;
+    background-color: $paper44; border-radius: 0; border-width: 0 0 0 3dp; border-color: transparent;
+    line-height: 52dp; padding-left: 20dp; text-transform: capitalize;
+    transition: padding-left 0.15s cubic-out;
 }
-
-.list-container {
-    text-align: center;
-    overflow: visible;
-    max-height: none;
-    margin-bottom: 28dp;
+#settings_tabs button:hover { background-color: $field; padding-left: 25dp; }
+#settings_tabs button.selected { background-color: $hover; border-color: $accent; color: $accent; }
+.settings-page { width: 78%; padding: 24dp 32dp 20dp; box-sizing: border-box; display: flex; flex-direction: column; }
+#section_title { text-transform: capitalize; margin-bottom: 16dp; }
+#settings_body { flex: 1; overflow-y: auto; min-height: 0; padding-right: 10dp; }
+#settings_actions { margin-top: 12dp; }
+.settings-row, .settings-row-inline, .keybind-row {
+    display: flex; justify-content: space-between; align-items: center; min-height: 52dp;
 }
-
-/* Centered row of photo cards. */
-.cards-row {
-    display: flex;
-    flex-direction: row;
-    justify-content: center;
-    align-items: flex-start;
+#settings_body .settings-row, .settings-row-inline { border-bottom: 1px $rule55; }
+#settings_body select { width: 43%; }
+#settings_body input.settings-slider { width: 51%; }
+.settings-value, .knob-value, .param-value, .keybind-chip { color: $accent; margin-left: 8dp; }
+#settings_body .btn { margin: 10dp 0; }
+.keybind-row { display: flex; width: 100%; min-height: 38dp; margin-bottom: 4dp; }
+.preset-tools { display: flex; align-items: center; margin-bottom: 10dp; }
+.preset-tools button { margin-left: 8dp; padding: 0 12dp; font-size: 0.9375rem; }
+#settings_body .preset-tools .settings-row { flex: 1; min-height: 38dp; border-width: 0; }
+#settings_body .preset-tools select { flex: 1; margin-left: 14dp; }
+#graphics_hardware, #graphics_status, #graphics_state { font-size: 0.875rem; color: $muted; }
+.settings-columns { display: flex; margin-top: 10dp; justify-content: space-between; }
+.settings-column { width: 47%; }
+#page_graphics .settings-column .settings-row {
+    display: block; min-height: 69dp; padding: 6dp 0 4dp;
+    box-sizing: border-box; border-width: 0;
 }
+.settings-column label { margin-bottom: 4dp; }
+#settings_body .settings-column select, #settings_body .settings-column input.settings-slider { width: 100%; }
+#settings_body .settings-column .settings-value { float: right; }
+#fields_accessibility .settings-row { min-height: 56dp; }
+.sample { margin-top: 20dp; padding: 16dp 20dp; background-color: $paper99; border-left: 2dp $accent; }
+.sample p { margin-top: 9dp; font-size: 1.125rem; }
+.sample p.text-secondary { font-size: 1rem; }
 
-.list-item {
-    display: block;
-    width: 300dp;
-    margin: 0 14dp;
-    padding: 14dp 14dp 18dp;
-    text-align: center;
-    background-color: rgba(28, 24, 17, 110);
-    backdrop-filter: blur(14px);
-    border-width: 1dp;
-    border-color: rgba(242, 237, 228, 28);
-    border-radius: 6dp;
-    box-shadow: 0dp 18dp 40dp rgba(8, 6, 4, 150);
-}
-.list-item:hover {
-    border-color: rgba(242, 237, 228, 60);
-    background-color: rgba(34, 29, 20, 130);
-}
-.list-item.selected {
-    border-color: #C9A86A;
-    box-shadow: 0dp 18dp 40dp rgba(8, 6, 4, 170);
-}
-
-.list-item-title {
-    color: #E8E0D2;
-    font-size: 1.375rem;
-    font-weight: normal;
-    letter-spacing: 2dp;
-    text-align: center;
-    margin-top: 14dp;
-    margin-bottom: 6dp;
-}
-
-.list-item-description {
-    color: #8A8270;
-    font-size: 0.75rem;
-    letter-spacing: 1dp;
-    text-align: center;
-}
-
-/* Save lists remain usable with more than three worlds. */
-body#world_selection .list-container { max-height: 55vh; overflow-y: auto; }
-body#world_selection .cards-row { flex-direction: column; align-items: center; }
-body#world_selection .list-item { width: 80%; height: auto; margin: 6dp 0; line-height: 140%; }
-body#world_selection .list-item.unavailable .list-item-description { color: #D8A39A; }
-body#world_selection .list-item-description { white-space: normal; }
-
-/* Thumbnail styling used while a capture is loading or unavailable. */
-.world-thumbnail {
-    display: block;
-    width: 100%;
-    height: 150dp;
-    background-color: #14110C;
-    decorator: linear-gradient(135deg, #2A2114 0%, #17130C 60%, #0B0906 100%);
-    border-width: 1dp;
-    border-color: rgba(242, 237, 228, 22);
-    border-radius: 4dp;
-}
-
-/* Selection dot under each card. */
-.select-dot {
-    display: block;
-    width: 6dp;
-    height: 6dp;
-    margin: 12dp auto 0;
-    border-radius: 4dp;
-    background-color: #C9A86A;
-    opacity: 0;
-}
-.list-item.selected.select-dot { opacity: 1; }
-
-.btn-danger { border-color: #7A4A42; color: #D8A39A; }
-.btn-danger:hover { background-color: #7A4A42; border-color: #9A6A60; color: #16130E; }
-
-button:disabled { color: #6E6656; border-color: #2A2620; }
-
-/* Utility classes used across the form / list pages. */
-.text-center { text-align: center; }
-.text-sm { font-size: 0.875rem; }
-.text-lg { font-size: 1.375rem; }
-.text-secondary { color: #8A8270; }
-.mb-md { margin-bottom: 12dp; }
-.mb-lg { margin-bottom: 24dp; }
-.mt-md { margin-top: 12dp; }
-.p-lg { padding: 24dp; }
-
-/* Delete-confirmation modal. */
-.modal-overlay {
-    position: absolute;
-    top: 0;
-    left: 0;
-    width: 100%;
-    height: 100%;
-    background-color: rgba(8, 6, 4, 205);
-    display: flex;
-    flex-direction: column;
-    justify-content: center;
-    align-items: center;
-}
-/*.modal-overlay's display:flex is defined after.hidden{display:none}, so a plain
-.hidden can't win on equal specificity — make the hidden state explicit for modals. */
-.modal-overlay.hidden { display: none; }
-.modal {
-    width: 440dp;
-    padding: 26dp;
-    background-color: #1F1B14;
-    border-width: 1dp;
-    border-color: #3A3326;
-    text-align: center;
-}
-.modal-title { color: #C9A86A; font-size: 1.5rem; font-weight: normal; letter-spacing: 2dp; }
-.modal-body { margin-top: 12dp; margin-bottom: 20dp; color: #D8CFBC; }
-.modal-footer { display: flex; flex-direction: row; justify-content: center; margin-top: 8dp; }
-.modal-footer button { margin-left: 8dp; margin-right: 8dp; }
-
-/* ============================================================================
-   World creation (world_creation.rml) — frosted panel, underline fields,
-   preset chips, single wide create.
-   ============================================================================ */
-body#world_creation {
-    display: block;
-}
-
+/* Keep primary actions outside the scrolling form, leaving the world exposed. */
 .creation-panel {
-    width: 64%;
-    max-width: 1000dp;
-    box-sizing: border-box;
-    height: 94vh;
-    overflow-y: auto;
-    margin: 3vh auto;
-    padding: 24dp 36dp;
-    text-align: center;
-    background-color: rgba(22, 19, 14, 140);
-    backdrop-filter: blur(22px);
-    border-width: 1dp;
-    border-color: rgba(242, 237, 228, 28);
-    box-shadow: 0dp 24dp 70dp rgba(8, 6, 4, 150);
-    border-radius: 2dp;
+    position: absolute; top: 4%; height: 92%; left: 4%; width: 440dp;
+    display: flex; flex-direction: column; padding: 20dp 24dp; backdrop-filter: blur(22px);
 }
-
-#world_creation h1 {
-    font-size: 2.5rem;
-    letter-spacing: 14dp;
-    color: #EDE6D8;
-    margin: 4dp 0 6dp;
+.creation-panel h1 { font-size: 2.125rem; margin-bottom: 10dp; }
+.form-container { flex: 1; min-height: 0; overflow-y: auto; margin-bottom: 8dp; padding: 0 10dp 0 4dp; }
+#world_creation_form .form-group { margin-bottom: 7dp; }
+#world_creation_form .form-group label { margin-bottom: 2dp; color: $muted; }
+#world_creation_form .form-control { width: 100%; }
+.preset-row, .param-tabs, .preview-weather-row { display: flex; flex-wrap: wrap; }
+.preset-chip, .param-tab, .preview-weather, .preview-reset {
+    font-size: 0.9375rem; padding: 0 10dp; margin: 0 5dp 4dp 0; line-height: 32dp;
 }
-
-#world_creation .title-ornament { margin-bottom: 34dp; }
-#world_creation .preview-hint { position: static; display: block; margin-top: 12dp; }
-
-/*   — live world-preview diorama. The pane is a TRANSPARENT
-   framed hole: the host blits the rendered candidate world into this rect under
-   the panel, so the pane itself only draws the frosted frame + vignette. */
-.preview-section {
-    width: 100%;
-    margin-bottom: 30dp;
-}
-.preview-pane {
-    width: 100%;
-    height: 320dp;
-    position: relative;
-    background-color: transparent;
-    border-width: 1dp;
-    border-color: rgba(242, 237, 228, 45);
-    box-shadow: 0dp 18dp 50dp rgba(8, 6, 4, 150), inset 0dp 0dp 60dp rgba(8, 6, 4, 90);
-    border-radius: 2dp;
-}
-/* Soft edge-darkening so the slice reads as a model on a table, not infinite
-   terrain. A radial vignette via inset shadow over the framed render. */
-.preview-vignette {
-    width: 100%;
-    height: 100%;
-    box-shadow: inset 0dp 0dp 90dp 20dp rgba(8, 6, 4, 170);
-    border-radius: 2dp;
-}
-.preview-reset {
-    position: absolute;
-    top: 10dp;
-    right: 12dp;
-    height: 26dp;
-    line-height: 24dp;
-    padding: 0 12dp;
-    background-color: rgba(20, 17, 11, 150);
-    border-width: 1dp;
-    border-color: rgba(242, 237, 228, 55);
-    color: #D8CDB8;
-    font-size: 0.75rem;
-    letter-spacing: 2dp;
-}
-.preview-reset:hover { border-color: #C9A86A; color: #F4EFE6; }
-.preview-hint {
-    position: absolute;
-    bottom: 8dp;
-    left: 0;
-    width: 100%;
-    text-align: center;
-    color: rgba(216, 205, 184, 150);
-    font-size: 0.6875rem;
-    letter-spacing: 3dp;
-}
-.preview-controls { margin-top: 14dp; }
-.preview-weather-row {
-    display: flex;
-    flex-direction: row;
-    margin-bottom: 12dp;
-}
-.preview-weather {
-    flex: 1 1 0;
-    height: 34dp;
-    line-height: 32dp;
-    margin-right: 8dp;
-    background-color: rgba(20, 17, 11, 110);
-    border-width: 1dp;
-    border-color: rgba(242, 237, 228, 38);
-    color: #C9C0AE;
-    font-size: 0.8125rem;
-    letter-spacing: 2dp;
-    text-align: center;
-}
-.preview-weather:last-child { margin-right: 0; }
-.preview-weather:hover { border-color: #8FA68E; color: #F2EDE4; }
-.preview-weather.selected {
-    background-color: rgba(143, 166, 142, 70);
-    border-color: #B6CBAE;
-    color: #F4EFE6;
-}
-.preview-tod-row label {
-    color: #C3B9A2;
-    font-size: 0.8125rem;
-    letter-spacing: 3dp;
-}
-
-#world_creation .form-container {
-    width: 100%;
-    text-align: left;
-}
-
-#world_creation .form-group {
-    margin-bottom: 28dp;
-}
-
-#world_creation .form-group label {
-    display: block;
-    color: #C3B9A2;
-    font-size: 0.8125rem;
-    letter-spacing: 3dp;
-    margin-bottom: 8dp;
-}
-
-/* Underline-style inputs. */
-#world_creation .form-control {
-    background-color: transparent;
-    border-width: 0;
-    border-bottom-width: 1dp;
-    border-bottom-color: rgba(242, 237, 228, 70);
-    height: 34dp;
-    font-size: 1.125rem;
-    padding: 0;
-}
-#world_creation .form-control:focus {
-    border-bottom-color: #C9A86A;
-}
-
-/* Landscape preset chips. */
-.preset-row {
-    display: flex;
-    flex-direction: row;
-    margin-top: 4dp;
-}
-.preset-chip {
-    flex: 1 1 0;
-    height: 42dp;
-    line-height: 40dp;
-    margin-right: 10dp;
-    background-color: rgba(20, 17, 11, 110);
-    border-width: 1dp;
-    border-color: rgba(242, 237, 228, 38);
-    color: #C9C0AE;
-    font-size: 0.9375rem;
-    letter-spacing: 2dp;
-    text-align: center;
-}
-.preset-chip:last-child { margin-right: 0; }
-.preset-chip:hover {
-    border-color: #8FA68E;
-    color: #F2EDE4;
-}
-.preset-chip.selected {
-    background-color: rgba(143, 166, 142, 70);
-    border-color: #B6CBAE;
-    color: #F4EFE6;
-}
-
-/* Saved user presets: a second chip row (dusk-gold tint to set them apart from curated) +
-   the inline "save preset" control. */
-.user-preset-row { margin-top: 8dp; }
-.user-preset-row:empty { margin-top: 0; }
-.user-preset-chip { border-color: rgba(201, 168, 106, 90); color: #D8C6A2; }
-.user-preset-chip.selected {
-    background-color: rgba(201, 168, 106, 70);
-    border-color: #C9A86A;
-    color: #F4EFE6;
-}
-
-.save-preset-group {
-    display: flex;
-    flex-direction: row;
-    align-items: center;
-    margin-top: 18dp;
-    padding-top: 16dp;
-    border-top-width: 1dp;
-    border-top-color: rgba(242, 237, 228, 22);
-}
-.save-preset-name {
-    flex: 1 1 0;
-    height: 34dp;
-    background-color: transparent;
-    border-width: 0;
-    border-bottom-width: 1dp;
-    border-bottom-color: rgba(242, 237, 228, 45);
-    color: #F2EDE4;
-    font-size: 0.9375rem;
-    font-family: Lora;
-    margin-right: 14dp;
-}
-.save-preset-name:focus { border-bottom-color: #C9A86A; }
-.save-preset-btn {
-    height: 36dp;
-    line-height: 34dp;
-    padding-left: 18dp;
-    padding-right: 18dp;
-    background-color: rgba(20, 17, 11, 110);
-    border-width: 1dp;
-    border-color: rgba(201, 168, 106, 110);
-    color: #EDE6D8;
-    font-size: 0.8125rem;
-    letter-spacing: 2dp;
-}
-.save-preset-btn:hover { background-color: rgba(201, 168, 106, 80); border-color: #C9A86A; color: #16130E; }
-.rename-preset-btn { margin-left: 8dp; }
-
-/* Per-chip delete affordance on saved user presets (curated chips have none). */
-.user-preset-chip { position: relative; }
-.preset-delete {
-    margin-left: 8dp;
-    color: rgba(242, 237, 228, 120);
-    font-size: 0.6875rem;
-}
-.preset-delete:hover { color: #E8765A; }
-
-#world_creation #create_btn {
-    display: block;
-    width: 64%;
-    max-width: 400dp;
-    margin: 0 auto;
-    height: 48dp;
-    line-height: 46dp;
-    background-color: rgba(20, 17, 11, 110);
-    border-width: 1dp;
-    border-color: rgba(242, 237, 228, 55);
-    border-radius: 0;
-    backdrop-filter: none;
-    box-shadow: none;
-    color: #EDE6D8;
-    font-size: 0.9375rem;
-    letter-spacing: 5dp;
-}
-#world_creation #create_btn:hover {
-    background-color: rgba(143, 166, 142, 90);
-    border-color: #B6CBAE;
-    color: #16130E;
-    box-shadow: none;
-}
-
-/* ---- Collapsible "customize world" advanced worldgen params ---- */
-/* The semantic knobs are the default surface — a prominent
-   "world feel" block above the advanced fold. Same dusk palette as the params. */
-.knob-section {
-    margin-top: 20dp;
-    margin-bottom: 8dp;
-}
-
-/* Flex [label][slider][value] rows so the live value reads beside its
-   slider (align-items:center) instead of floated above a full-width slider. The
-   compound selectors (.settings-row.knob-row /.settings-row.param-row) target
-   ONLY the create-world slider rows; the inline toggle rows (.settings-row-inline
-.param-row) and the shared block.settings-row keep their own layout. */
-.settings-row.knob-row,
-.settings-row.param-row,
-.settings-row.preview-tod-row {
-    display: flex;
-    flex-direction: row;
-    align-items: center;
-    margin-bottom: 12dp;
-}
-.settings-row.knob-row label,
-.settings-row.param-row label,
-.settings-row.preview-tod-row label {
-    width: 42%;
-    margin-bottom: 0;
-    font-size: 0.875rem;
-    color: rgba(224, 215, 198, 200);
-    letter-spacing: 1dp;
-}
-.settings-row.knob-row.settings-slider,
-.settings-row.param-row.settings-slider,
-.settings-row.preview-tod-row.settings-slider {
-    flex: 1 1 auto;
-}
-.knob-row label {
-    color: rgba(232, 222, 204, 220);
-}
-.knob-value,
-.param-value {
-    width: 58dp;
-    margin-left: 10dp;
-    text-align: right;
-    color: #C9A86A;
-    font-size: 0.8125rem;
-}
-
-.customize-section {
-    margin-top: 24dp;
-}
-
-/* Clickable header row — dusk-gold hairline above, spread label + caret. */
-.customize-header {
-    display: flex;
-    flex-direction: row;
-    justify-content: space-between;
-    align-items: center;
-    padding-top: 16dp;
-    padding-bottom: 4dp;
-    border-top-width: 1dp;
-    border-top-color: rgba(201, 168, 106, 90);
-    letter-spacing: 3dp;
-}
-.customize-header:hover.customize-label { color: #F2EDE4; }
-.customize-header:hover.customize-caret { color: #E0C488; }
-
-.customize-label {
-    color: #C9C0AE;
-    font-size: 0.8125rem;
-    letter-spacing: 3dp;
-}
-.customize-caret {
-    color: #C9A86A;
-    font-size: 1.0rem;
-    letter-spacing: 0;
-}
-
-/* The advanced groups are tab panes (one shown at a time), so the
-   body no longer needs to be a bounded scroll container. Dropping overflow-y:auto
-   removes the RmlUi scroll-container that intercepted slider drags inside the
-   panel — sliders are now directly draggable. */
-.customize-body {
-    margin-top: 14dp;
-}
-.customize-body.collapsed { display: none; }
-
-/* Advanced-param TAB strip + panes (). A chip row toggles.active on one
-   pane; only the active pane renders, so the long advanced column no longer
-   scrolls and the inactive groups don't pile up vertically. */
-.param-tabs {
-    display: flex;
-    flex-direction: row;
-    margin-bottom: 14dp;
-}
-.param-tab {
-    color: rgba(216, 207, 188, 150);
-    font-size: 0.8125rem;
-    letter-spacing: 2dp;
-    padding: 5dp 14dp;
-    margin-right: 6dp;
-    border-bottom-width: 2dp;
-    border-bottom-color: rgba(201, 168, 106, 0);
-}
-.param-tab:hover { color: #F2EDE4; }
-.param-tab.active {
-    color: #E0C488;
-    border-bottom-color: rgba(201, 168, 106, 200);
-}
-.param-pane { display: none; }
+.param-group-heading { margin: 6dp 0; }
+.param-row, .preview-tod-row { min-height: 36dp; }
+.knob-row, .knob-row input.settings-slider { min-height: 32dp; }
+.creation-panel .actions { padding-top: 10dp; }
+.knob-row label, .param-row label { width: 36%; font-size: 0.9375rem; }
+.knob-row input.settings-slider, .param-row input.settings-slider, .preview-tod-row input.settings-slider { flex: 1; }
+.knob-value, .param-value { width: 64dp; text-align: right; font-size: 0.9375rem; }
+.customize-header { display: flex; justify-content: space-between; margin: 4dp 0; }
+.param-pane, .customize-body.collapsed { display: none; }
 .param-pane.active { display: block; }
+.save-preset-btn, .save-preset-name { margin: 5dp 0; }
+.preset-delete { padding: 0; margin-left: 6dp; }
+.preview-section { position: absolute; bottom: 5%; right: 4%; width: 392dp; max-width: 43%; padding: 16dp; }
+.preview-weather, .preview-reset { padding: 0 5dp; margin-right: 3dp; }
+.preview-tod-row label { margin-right: 16dp; }
+.preview-hint { display: block; color: $muted; font-size: 0.875rem; font-style: italic; margin-top: 5dp; }
+.modal-overlay { position: absolute; left: 0; top: 0; width: 100%; height: 100%; background-color: $paperbb; }
+.modal { width: 500dp; max-width: 88%; padding: 32dp; }
+.modal-body { margin: 20dp 0; line-height: 140%; }
+/* Leave the footer actions uncovered. */
+.notification {
+    position: absolute; z-index: 4; right: 4%; top: 6%; width: 300dp; max-width: 46%; box-sizing: border-box;
+    pointer-events: none; padding: 16dp 20dp; background-color: $paper;
+    border: 1dp $rule; border-left: 4dp $accent; box-shadow: $paper99 0 4dp 12dp;
+}
+#main_menu .notification { border-left-color: $highlight; top: auto; bottom: 15%; }
+#notification_text { display: block; word-break: break-word; }
+#preset_overwrite_name, #preset_delete_name { display: block; color: $accent; margin: 4dp 0; word-break: break-word; }
+.modal-overlay { z-index: 3; }
+.modal-title { color: $highlight; font-size: 1.5rem; }
+.modal-body .text-secondary { margin-top: 8dp; }
+button.btn-danger.primary { background-color: $highlight; border-color: $highlight; }
+button.btn-danger.primary:hover { background-color: $accent; }
+#creation_progress { margin-top: 12dp; color: $accent; text-align: center; }
+.progress-container { background-color: $field; height: 8dp; margin-bottom: 8dp; }
+.progress-bar { background-color: $accent; height: 100%; box-shadow: $accent44 0 0 8dp; }
+.preview-section .eyebrow { margin-bottom: 8dp; }
+.hidden, body .hidden, #settings_body .hidden, #world_creation_form .hidden { display: none; }
 
-.param-group {
-    margin-bottom: 18dp;
+/* Luminous glass and the two-colour letterpress variant. */
+@media not (theme: A) {
+    .motes { display: block; }
+    .grain { display: none; }
+    .pause-panel, .settings-panel, .library, .creation-panel, .preview-section,
+    .gallery-container, .codex-panel, .modal, .verdict-panel {
+        background-color: $panelf2; box-shadow: $accent35 0 0 12dp, $paper99 0 6dp 12dp;
+        decorator: radial-gradient(ellipse at 92% 0%, $accent0c, transparent 64%);
+    }
+    button.primary, .toggle.on, input.settings-slider sliderbar { box-shadow: $accent66 0 0 14dp; }
+    #main_menu { background-color: $paper55; }
 }
-.param-group-heading {
-    font-size: 0.8125rem;
-    letter-spacing: 4dp;
-    color: rgba(201, 184, 154, 200);
-    font-weight: normal;
-    margin-top: 0;
-    margin-bottom: 12dp;
+@media (theme: B) {
+    body#main_menu { justify-content: center;
+        decorator: radial-gradient(ellipse at 50% 32%, $accent25, $panel70 45%, $paperdf); }
+    .frame, .rule { display: none; }
+    .folio { margin-left: 0; width: 440dp; padding: 28dp 0 34dp; border: 1dp $accent55; border-radius: 28dp;
+        text-align: center; background-color: $panele0; backdrop-filter: blur(22px);
+        box-shadow: $accent44 0 0 22dp;
+        decorator: radial-gradient(circle at 50% 10%, $accent28, transparent 42%); }
+    .imprint { justify-content: center; }
+    #main_menu h1 { font-size: 2.7rem; text-transform: uppercase; letter-spacing: 3dp; }
+    .subtitle { margin: 8dp 0 28dp; font-size: 1.125rem; font-style: normal; color: $accent; }
+    .pause-panel { width: 418dp; }
+    #nav { margin: 0 auto; width: 320dp; }
+    #nav button { border-radius: 12dp; border: 1dp $rule; background-color: $fieldaa; margin-bottom: 8dp; }
+    #nav button.primary { box-shadow: $accent66 0 0 20dp; }
+    .settings-panel, .creation-panel, .preview-section, .library, .pause-panel, .modal { border-radius: 20dp; }
+    button, .btn, input, select, .preset-chip, .preview-weather, .preview-reset, .sample { border-radius: 8dp; }
+    .settings-index { border-radius: 20dp 0 0 20dp; }
+}
+@media (theme: C) {
+    .grain { display: block; opacity: 0.6; }
+    .frame { border-color: $highlight88; }
+    #main_menu .imprint .seal { image-color: $accent; }
+    #main_menu .folio {
+        background-color: $paperb8; padding: 20dp 32dp; margin-left: 6%;
+        border-left: 1px $highlight99; box-shadow: $paper66 12dp 0 32dp;
+    }
+    #main_menu h1 { color: $highlight; }
+    #main_menu .subtitle { color: $ink; }
+    #nav button.primary { border-color: $accent; box-shadow: $accent66 0 0 18dp; }
+    #nav button { border-left: 2dp $accent66; background-color: $panel88; }
+}
+body.backdrop-half #graphics_reset, body#pause.backdrop-half #nav button { backdrop-filter: blur(6px); }
+body.backdrop-half .settings-panel, body.backdrop-half .creation-panel, body.backdrop-half .folio { backdrop-filter: blur(11px); }
+body.backdrop-off #graphics_reset, body#pause.backdrop-off #nav button, body.backdrop-off .settings-panel,
+body.backdrop-off .creation-panel, body.backdrop-off .folio { backdrop-filter: none; }
+body.contrast .settings-panel, body.contrast .library, body.contrast .pause-panel,
+body.contrast .creation-panel, body.contrast .preview-section, body#main_menu.contrast .folio, body.contrast .modal, body.contrast .codex-panel, body.contrast .gallery-container, body.contrast .verdict-panel, body.contrast .photo-readout, body.contrast .hud-objective, body.contrast .hud-tutorial, body.contrast .hud-corner, body.contrast .hud-farming { background-color: $paper; }
+body.contrast label, body.contrast .text-secondary { color: #ffffff; }
+button:focus-visible, select:focus-visible, input:focus-visible, .keybind-rebind:focus-visible,
+.gallery-back:focus-visible, .preset-chip:focus-visible, .preview-weather:focus-visible,
+.preview-reset:focus-visible, .customize-header:focus-visible, .toggle:focus-visible,
+.param-tab:focus-visible, .save-preset-btn:focus-visible, .preset-delete:focus-visible {
+    box-shadow: $paper 0 0 0 2dp, $highlight 0 0 0 4dp;
+}
+#settings_tabs button:focus-visible { box-shadow: inset $highlight 0 0 0 1dp; }
+
+/* Large type keeps primary actions in view and moves dense options into the scroll area. */
+.large-type #settings_tabs button { padding: 0 4dp 0 8dp; font-size: 0.9375rem; }
+.large-type #settings_tabs .icon { margin-right: 8dp; }
+.large-type .settings-index { width: 25%; }
+.large-type .settings-page { width: 75%; padding: 20dp; }
+.large-type #settings_actions button { padding: 0 12dp; margin-left: 8dp; }
+.large-type #settings_actions #back_btn { margin-left: 0; }
+.large-type .preset-tools { flex-wrap: wrap; justify-content: space-between; }
+.large-type #settings_body .preset-tools .settings-row { flex: auto; width: 100%; margin-bottom: 8dp; }
+.large-type .preset-tools button { padding: 0 8dp; margin-left: 0; }
+.large-type .settings-columns { display: block; }
+.large-type .settings-column { width: 100%; }
+.large-type .settings-column .settings-row { margin-bottom: 8dp; }
+.large-type .settings-row, .large-type .settings-row-inline { min-height: 54dp; }
+.large-type .sample { margin-top: 12dp; padding: 12dp 16dp; }
+.large-type .sample p { margin-top: 4dp; }
+.large-type .settings-row label { padding-right: 8dp; }
+.large-type .knob-row label, .large-type .param-row label { padding-right: 8dp; }
+.large-type .list-container { max-height: 44vh; }
+.large-type .list-item { padding: 8dp 16dp; line-height: 130%; }
+.large-type .knob-row, .large-type .param-row { min-height: 44dp; }
+.large-type .knob-row label, .large-type .param-row label { width: 47%; }
+.large-type .preview-tod-row { min-height: 40dp; }
+.large-type .preview-weather, .large-type .preview-reset { width: 31%; margin: 0 4dp 4dp 0; }
+.large-type #nav button { font-size: 1.125rem; }
+body#main_menu.large-type .folio { width: 560dp; }
+body#main_menu.large-type h1 { font-size: 3.875rem; }
+body#main_menu.large-type .subtitle { margin-bottom: 24dp; }
+.large-type .actions .primary { padding: 0 16dp; }
+@media (theme: B) {
+    body#main_menu.large-type h1 { font-size: 2.625rem; }
 }
 
-/* Tighter than the stock.settings-row (applies to the inline toggle rows too;
-   the slider rows get their flex layout from the.settings-row.param-row block
-   above)..param-value styling lives with.knob-value above (flex sibling). */
-.param-row {
-    margin-bottom: 12dp;
+/* Keep the label legible when a filled control is selected or pressed. */
+button:active, select:active, input:active, .btn:active, .keybind-rebind:active,
+.preset-chip:active, .preview-weather:active, .preview-reset:active,
+.param-tab:active, .customize-header:active, .preset-delete:active,
+#nav button:active, #settings_tabs button:active {
+    color: $accent; background-color: $paper; border-color: $highlight;
 }
-
-/* Graphics quality changes only backdrop filters; other filters and shadows retain their rules. */
-body.backdrop-half button { backdrop-filter: blur(6px); }
-body.backdrop-half .settings-panel { backdrop-filter: blur(11px); }
-body.backdrop-half .list-item { backdrop-filter: blur(7px); }
-body.backdrop-half .creation-panel { backdrop-filter: blur(11px); }
-body.backdrop-off button,
-body.backdrop-off .settings-panel,
-body.backdrop-off .list-item,
-body.backdrop-off .creation-panel { backdrop-filter: none; }
-
-/* Keep the full settings form reachable at smaller window sizes and larger UI scales. */
-body#settings .settings-panel {
-    box-sizing: border-box;
-    max-height: 92vh;
-    overflow-y: auto;
+#nav button.primary:active, button.primary:active, .preset-chip.selected:hover,
+.preview-weather.selected:hover, .param-tab.active:hover, .toggle.on:hover {
+    background-color: $highlight; color: $inverse;
 }
-.graphics-section { margin-top: 28dp; }
-#graphics_hardware, #graphics_status, #graphics_state {
-    margin-top: 10dp;
-    margin-bottom: 10dp;
-    font-size: 0.875rem;
+input.settings-slider:active sliderbar { border-color: $highlight; background-color: $paper; }
+button:disabled, button.primary:disabled, select:disabled, input:disabled, .btn:disabled {
+    color: $muted; background-color: $paper; border-color: $rule; box-shadow: none; cursor: default;
 }
-
-/* Shared navigation and accessible focus. Font sizes use the root text scale. */
-button, input, select, .keybind-rebind, .back-link, .gallery-back, .list-item,
-.preset-chip, .toggle, .stepper-arrow { tab-index: auto; }
-button:focus-visible, select:focus-visible, input:focus-visible,
-.keybind-rebind:focus-visible, .back-link:focus-visible, .gallery-back:focus-visible,
-.list-item:focus-visible, .preset-chip:focus-visible {
-    color: #FFF9E6;
-    background-color: #514329;
-    border-color: #F6C672;
+input.settings-slider:disabled sliderbar, input.settings-slider:disabled sliderprogress {
+    background-color: $rail; box-shadow: none;
 }
-@keyframes menu-entry {
-    from { opacity: 0.68; }
-    to { opacity: 1; }
-}
-body.screen-enter { animation: 0.14s ease-out menu-entry; }
-body.contrast { color: #FFFFFF; }
-body#settings.contrast, body#main_menu.contrast, body#world_creation.contrast,
-body#world_selection.contrast { background-color: rgba(8, 8, 8, 210); }
-body.contrast label, body.contrast span, body.contrast button, body.contrast select,
-body.contrast h2, body.contrast input, body.contrast p { color: #FFFFFF; }
-body.contrast button, body.contrast select, body.contrast .settings-panel {
-    background-color: #101010;
-    border-color: #FFFFFF;
-}
-body.contrast button:focus, body.contrast input:focus, body.contrast select:focus {
-    color: #101010;
-    background-color: #FFE08B;
-}
-
-body#settings .settings-panel {
-    width: 86%;
-    max-width: 960dp;
-    height: 80%;
-    padding: 2% 3%;
-    background-color: rgba(20, 17, 14, 227);
-    display: flex;
-    flex-direction: column;
-}
-body#settings h1 { font-size: 1.9rem; letter-spacing: 6dp; margin-bottom: 12dp; }
-#settings_tabs, #settings_actions {
-    display: block;
-    text-align: center;
-    flex-shrink: 0;
-}
-#settings_body {
-    flex: 1;
-    min-height: 0;
-    overflow: auto;
-    margin: 12dp 0dp;
-    padding: 0dp 12dp;
-}
-#settings_tabs button, #settings_actions button, #settings_body button.btn,
-#graphics_reset, #graphics_detect, #graphics_retry_save {
-    height: 1.65rem;
-    line-height: 1.6rem;
-    font-size: 0.95rem;
-    width: auto;
-    padding: 6dp 10dp;
-    margin: 2dp;
-    letter-spacing: 0dp;
-}
-#settings_tabs button.selected, #apply_settings_btn {
-    background-color: #CEB27B;
-    color: #16130E;
-}
-#settings_body .settings-row { margin: 8dp 0dp; }
-#settings_body .settings-row-inline { margin: 8dp 0dp; }
-#settings_body .form-control { box-sizing: border-box; width: 96%; }
-#settings_body .settings-slider { width: 96%; }
-#settings_body .stepper-arrow { height: 1.5rem; line-height: 1.4rem; }
-#settings_body .settings-row-inline { padding-right: 12dp; }
-#settings_body .settings-value { margin-left: 10dp; }
-#settings_body .stepper-arrow { width: auto; padding: 1dp 8dp; margin: 0; }
-#settings_body .hidden { display: none; }
-#settings_body .keybind-row { tab-index: auto; }
-
-#page_display, #page_graphics, #page_controls, #page_audio, #page_accessibility {
-    height: 100%;
-    overflow: auto;
-}
+body.reduced-motion .motes, body.contrast .motes { display: none; animation: none; }
+body.reduced-motion, body.reduced-motion *, body.reduced-motion .toggle-knob, body.reduced-motion #settings_tabs button,
+body.reduced-motion #nav .advance { animation: none; transition: none; }
