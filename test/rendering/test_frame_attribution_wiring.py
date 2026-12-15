@@ -1520,6 +1520,8 @@ class ProgramCreationCoverage(unittest.TestCase):
             ("exempt", 'UI renderer startup, not the world frame loop.'),
         ('ui/gl3/RmlUi_Renderer_GL3.cpp', 'CreateProgram'):
             ("exempt", 'UI renderer startup through CreateShaders, not the world frame loop.'),
+        ('rendering/rhi/gl/UiPrograms.cpp', 'CreateProgram'):
+            ("exempt", 'UI renderer startup through Programs::Data::create, outside the world frame loop.'),
     }
 
     def test_every_program_creation_has_a_live_startup_prewarm_or_exemption(self):

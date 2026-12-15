@@ -3087,6 +3087,7 @@ class UploadBudgetWiring(unittest.TestCase):
             'src/luminumbra_client/rendering/rhi/gl/ResourceStorage.cpp': 2,
             'src/luminumbra_client/rendering/passes/ChunkGeometryPool.cpp': 2,
             'src/luminumbra_client/ui/gl3/RmlUi_Renderer_GL3.cpp': 1,
+            'src/luminumbra_client/rendering/rhi/gl/Ui.cpp': 1,
         }
         found = {}
         for path in sorted((ROOT / 'src').rglob('*')):
