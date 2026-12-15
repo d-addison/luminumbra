@@ -4189,6 +4189,8 @@ target_include_directories(qualification_bake_test PRIVATE ../src)
 target_compile_definitions(qualification_bake_test PRIVATE LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
 luminumbra_configure_first_party_target(qualification_bake_test)
 add_test(NAME QualificationBake COMMAND qualification_bake_test)
+add_test(NAME QualificationFixturesPython COMMAND "${Python3_EXECUTABLE}" -I -B
+    ${CMAKE_SOURCE_DIR}/tools/perf/test_qualification_fixtures.py)
 
 add_executable(render_measurement_test rendering/render_measurement_test.cpp)
 target_link_libraries(render_measurement_test PRIVATE gtest)

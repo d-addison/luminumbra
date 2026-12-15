@@ -167,19 +167,28 @@ def snapshot_script(work, world, source_root=budget.ROOT):
 def launch_cell(out, matrix, cell, world, *, client, runtime_root, build_manifest, timeout,
                 calibration=False):
     admit_cell(cell, matrix)
+    request = capture_request(out, matrix, cell, world, client, runtime_root, calibration=calibration)
+    return launch_request(out, cell, request, world if budget.uses_script(cell) else None,
+                          client=client, runtime_root=runtime_root, build_manifest=build_manifest,
+                          timeout=timeout)
+
+
+def launch_request(out, cell, request, script_source, *, client, runtime_root, build_manifest,
+                   timeout, preset=None):
     selected = paths(out, cell)
     work = out / 'work' / cell['id']
     work.mkdir(parents=True)
     save_root = work / 'storage'
     save_root.mkdir()
-    if budget.uses_script(cell):
-        snapshot_script(work, world)
-    argv, declaration, overrides = capture_request(out, matrix, cell, world, client, runtime_root,
-                                                    calibration=calibration)
+    if script_source is not None:
+        snapshot_script(work, script_source)
+    argv, declaration, overrides = request
     systems = runtime_root / 'data/common/systems.json'
     process.atomic_write(declaration, budget.canonical(overrides))
     environment = qualification.isolated_environment(work)
     qualification.reset_settings(work)
+    if preset:
+        qualification.seed_preset(work, preset)
     if str(client).endswith('.py'):
         argv = [sys.executable, '-I', '-B', str(client)] + argv[1:]
     try:
@@ -252,7 +261,7 @@ def assess(args, matrix):
     failures = budget.enforce(index, matrix, root, input_bytes(args.budget, budget.MAX_MATRIX_BYTES),
                               approval, args.expected_revision)
     report = dict(schema='luminumbra.far_budget_verdict.v1', state='fail' if failures else 'pass',
-                  scope='Far-tier residency and streaming counters only. Edited terrain is live.',
+                  scope='Far-tier residency and streaming counters only. Edited terrain requires a committed snapshot and bake.',
                   evidence_sha256=budget.digest(payload), approval_sha256=budget.digest(budget.canonical(approval)),
                   profile_id=approval['profile_id'], limits_sha256=approval['limits_sha256'],
                   violations=failures)

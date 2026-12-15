@@ -33,6 +33,15 @@ TEST_P(QualificationBake, MeasuredEditCommitsAndBakesEveryTier) {
     EXPECT_EQ(script.contentIdentity,
               std::to_string(
                   World::ComputeTerrainParamsHash(terrain->get_params(), terrain->get_seed())));
+    if (script.kind == "cave" && script.preset == "default") {
+        std::ifstream poses(root / "tools/perf/qualification/recording-poses.json");
+        const auto candidates = nlohmann::json::parse(poses);
+        for (const auto& [name, pose] : candidates.items()) {
+            const float surface =
+                terrain->GetTerrainHeightAt(pose.at("x").get<float>(), pose.at("z").get<float>());
+            EXPECT_GT(pose.at("y").get<float>(), surface) << name;
+        }
+    }
     for (const auto& action : script.actions) {
         const Vec3 position(static_cast<float>(action.position[0]),
                             static_cast<float>(action.position[1]),
@@ -65,5 +74,9 @@ TEST_P(QualificationBake, MeasuredEditCommitsAndBakesEveryTier) {
     }
 }
 
-INSTANTIATE_TEST_SUITE_P(Canonical, QualificationBake, testing::Values("far-cave-dense.traversal"));
+INSTANTIATE_TEST_SUITE_P(Canonical,
+                         QualificationBake,
+                         testing::Values("cave.traversal",
+                                         "far-cave-dense.traversal",
+                                         "far-edited.traversal"));
 } // namespace
