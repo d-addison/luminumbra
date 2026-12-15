@@ -640,7 +640,9 @@ class NamedPassWiring(unittest.TestCase):
         # preview-frame perf job measures through llvmpipe). Only the paired
         # pass-timing ring refuses software timestamps.
         self.assertNotIn('IsSoftwareGlRenderer', support)
-        self.assertIn('IsSoftwareGlRenderer(identity(GL_VENDOR), identity(GL_RENDERER))', compact(setup))
+        probe = block(backend, 'bool Timestamps::software_renderer()')
+        self.assertIn('IsSoftwareGlRenderer(identity(GL_VENDOR), identity(GL_RENDERER))', compact(probe))
+        self.assertIn('const bool software = Rhi::Timestamps::software_renderer();', setup)
         self.assertIn('GpuPassTimingRing<Rhi::Timestamps>', setup)
         self.assertIn('m_pass_timing->initialize(true, !software)', setup)
 

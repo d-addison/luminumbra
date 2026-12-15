@@ -36,7 +36,6 @@
 #include "luminumbra_common/core/CaptureContentPaths.h"
 #include "luminumbra_common/core/DeterministicMath.h"
 #include "luminumbra_common/core/Environment.h"
-#include "luminumbra_common/core/GraphicsPresetClassifier.h"
 #include "luminumbra_common/core/GraphicsPresets.h"
 #include "luminumbra_common/persistence/CreatedWorldArtifacts.h"
 #include "luminumbra_common/systems/SHIELD_WorldSystem.h"
@@ -2734,12 +2733,7 @@ void RenderPipeline::set_gpu_pass_timing(bool enabled, std::string_view renderer
         return;
     m_pass_timing = std::make_unique<Client::Measurement::GpuPassTimingRing<Rhi::Timestamps>>();
     // Software drivers may expose functioning timestamps for CPU rasterization.
-    const auto identity = [](GLenum field) -> std::string_view {
-        const auto* value = glGetString ? glGetString(field) : nullptr;
-        return value ? reinterpret_cast<const char*>(value) : "";
-    };
-    const bool software =
-        luminumbra::core::IsSoftwareGlRenderer(identity(GL_VENDOR), identity(GL_RENDERER));
+    const bool software = Rhi::Timestamps::software_renderer();
     m_pass_timing->initialize(true, !software);
     m_pass_timing_recorder =
         std::make_unique<Client::Measurement::GpuPassTimingRecorder>(true, "logs", renderer_report);

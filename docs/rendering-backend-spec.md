@@ -567,7 +567,8 @@ census, leaving **3,424** across 56 files. Integration removed 6 hot query
 sites, leaving **3,418**. Step 4 removes another 89 sites, leaving **3,329**
 across 51 files. Step 5 removes 321 more sites, leaving **3,008** across
 46 files. Step 6 removes 77 sites from the step 4 tree, leaving **3,252**.
-The integration of steps 5 and 6 leaves **2,932** across 43 files.
+The integration of steps 5 and 6 leaves **2,931** across 43 files, after routing
+the software-renderer probe through the timestamp backend.
 
 Each row below includes the preceding GL checks while GL is changing. Rows with
 multiple passes or subsystems are repeated **once per named pass or subsystem**,
