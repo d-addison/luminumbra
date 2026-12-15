@@ -110,18 +110,26 @@ TEST_F(PhysicalMaterialTest, PhysicalValuesAreOrderedSensibly) {
 TEST_F(PhysicalMaterialTest, BurnParametersSeedCombustibleComponent) {
     const auto loaded = PhysicalMaterialRegistry::Parse(registry);
     const auto dry = CombustibleSeed(*loaded.Find("wood_dry"));
-    ASSERT_TRUE(dry.has_value());
+    if (!dry.has_value()) {
+        FAIL() << "dry wood has no combustible seed";
+    }
     EXPECT_EQ(dry->fuel_milli, 900);
     EXPECT_EQ(dry->moisture_milli, 100);
     EXPECT_EQ(dry->burn_ticks_remaining, 1800u);
     EXPECT_FLOAT_EQ(dry->ignition_radius, 1.5f);
     EXPECT_EQ(dry->state(), Luminumbra::Components::BurnState::Unburnt);
     const auto wet = CombustibleSeed(*loaded.Find("wood_wet"));
-    ASSERT_TRUE(wet.has_value());
+    if (!wet.has_value()) {
+        FAIL() << "wet wood has no combustible seed";
+    }
     EXPECT_GT(wet->moisture_milli, dry->moisture_milli);
     for (const char* id : {"steel", "stone", "glass", "soil", "wood_charred", "bone", "fired_clay"})
         EXPECT_FALSE(CombustibleSeed(*loaded.Find(id)).has_value()) << id;
-    EXPECT_GT(CombustibleSeed(*loaded.Find("thatch"))->ignition_radius, dry->ignition_radius);
+    const auto thatch = CombustibleSeed(*loaded.Find("thatch"));
+    if (!thatch.has_value()) {
+        FAIL() << "thatch has no combustible seed";
+    }
+    EXPECT_GT(thatch->ignition_radius, dry->ignition_radius);
 }
 
 TEST_F(PhysicalMaterialTest, MassFollowsDensityAndVolume) {
