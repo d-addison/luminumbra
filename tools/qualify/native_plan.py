@@ -37,6 +37,7 @@ import subprocess
 import sys
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from functools import cached_property
 from pathlib import Path
 from types import ModuleType
 from typing import Any, Callable, Iterable, Iterator, Mapping
@@ -871,8 +872,11 @@ class Plan:
     def candidate(self) -> str:
         return self.document["candidate"]
 
-    @property
+    @cached_property
     def digest(self) -> str:
+        # Computed once per plan. Receipts, batch opens and blocked jobs all ask
+        # for it, and re-hashing the whole document each time is O(N^2) on a
+        # large lane. The document is not changed after the plan is built.
         return hashlib.sha256(self.to_bytes()).hexdigest()
 
     def to_bytes(self) -> bytes:
