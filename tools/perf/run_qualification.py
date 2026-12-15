@@ -76,12 +76,15 @@ CANONICAL_DISPLAYS = ('3840x1600', '3440x1440')
 CANONICAL_WARMUP = 400
 CANONICAL_FIXED_FRAMES = 240
 CANONICAL_SURFACE_SCRIPT = 'tools/perf/fixtures/surface-flight.traversal'
-# The traversal script each traversal workload must carry to be canonical. cave-walk and
-# edited-world-tour are deliberately absent: they stay non-canonical (never qualify) until
-# AC8 commits their scripts and binds them here.
-BOUND_TRAVERSAL_SCRIPTS = {'surface-flight': CANONICAL_SURFACE_SCRIPT}
+BOUND_TRAVERSAL_SCRIPTS = {
+    'surface-flight': CANONICAL_SURFACE_SCRIPT,
+    'cave-walk': 'tools/perf/fixtures/cave.traversal',
+    'edited-world-tour': 'tools/perf/fixtures/far-edited.traversal',
+}
 BOUND_TRAVERSAL_SHA256 = {
     'surface-flight': 'ea0606eecc7905b863edee2cc6e24b42ac6ad06cd40085c209c9d27ac3bfb7af',
+    'cave-walk': '020f81422c7d113687dd11f7f4bceea6ff4cec6ee0228c7149bc1f3ecabcae64',
+    'edited-world-tour': 'efc46c335b1a3e2800d7201b8ddd5002385be3e5173b5919a21657d503ab482c',
 }
 
 
@@ -418,10 +421,22 @@ def canonical_record(result):
         return result['measured_frames'] == CANONICAL_FIXED_FRAMES
     traversal = result.get('traversal') or {}
     expected = BOUND_TRAVERSAL_SHA256.get(result['workload'])
-    return (result['script'] is not None
-            and BOUND_TRAVERSAL_SCRIPTS.get(result['workload']) == result['script']
-            and expected is not None and traversal.get('sha256') == expected
-            and traversal.get('verified') is True)
+    if (not isinstance(traversal, dict) or result['script'] is None
+            or BOUND_TRAVERSAL_SCRIPTS.get(workload) != result['script']
+            or expected is None or traversal.get('sha256') != expected
+            or traversal.get('verified') is not True):
+        return False
+    if matrix_lib.scripted_kind(result):
+        try:
+            cell = dict(result, script_sha256=expected)
+            payload, _, problem = matrix_lib.traversal_snapshot(cell, planner.ROOT)
+            if problem:
+                return False
+            manifest = render_contract.traversal_manifest(payload.decode('utf-8'))
+            render_contract.validate_checkpoint(traversal.get('checkpoint'), manifest, CANONICAL_WARMUP)
+        except (OSError, TypeError, KeyError, ValueError):
+            return False
+    return True
 
 
 def cell_qualifies(result):

@@ -95,7 +95,7 @@
         "data/common/atlas_biomes.json": "8a828ba71e8d0b725da0b2ebd128f4869549ba155889b9ac8cb2fc8b85fa9347"
       },
       "script": "tools/perf/fixtures/far-edited.traversal",
-      "script_sha256": "4643d653f74a70d591e7c4b546094f95c7a0b7854279f88560f97ccba839429b",
+      "script_sha256": "efc46c335b1a3e2800d7201b8ddd5002385be3e5173b5919a21657d503ab482c",
       "pose": {
         "x": -23,
         "y": 120,

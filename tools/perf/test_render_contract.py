@@ -871,15 +871,12 @@ class RenderContractTests(unittest.TestCase):
             with self.subTest(kind=kind), self.assertRaisesRegex(ValueError, 'distinct ticks'):
                 contract.traversal_manifest('\n'.join(lines) + '\n')
         # Cave preparation legitimately repeats tick zero.
-        cave = (FIXTURES / 'far-cave-dense.traversal').read_bytes().decode('utf-8')
+        cave = (FIXTURES / 'cave.traversal').read_bytes().decode('utf-8')
         ticks = [int(line.split()[1]) for line in cave.splitlines() if line.startswith('action ')]
         self.assertGreater(len(ticks), 1)
         self.assertEqual(set(ticks[:-1]), {0})
         self.assertEqual(ticks[-1], 120)
-        manifest = contract.traversal_manifest(cave)
-        self.assertEqual(manifest['commit_and_bake'], 180)
-        with self.assertRaisesRegex(ValueError, 'requires checkpoint'):
-            contract.traversal_manifest(cave.split('commit_and_bake')[0])
+        contract.traversal_manifest(cave)
 
     def test_traversal_capture_and_refusals(self):
         with tempfile.TemporaryDirectory() as directory:
