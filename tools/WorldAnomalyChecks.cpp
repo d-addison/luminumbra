@@ -236,9 +236,8 @@ RunVoxelSweep(SweepSource source, const SweepOptions& options, const GenerateChu
     auto placements = std::exchange(source.props, {});
     ValidateSweepOptions(options);
     auto selection = options;
-    selection.seed = SamplingSeed(options.seed);
+    selection.sampling_seed = options.sampling_seed.value_or(SamplingSeed(options.seed));
     auto report = RunSweep(source, selection);
-    report.options = options;
     if (placements) {
         std::erase_if(report.skipped_classes,
                       [](const SweepSkip& skip) { return skip.class_id == "props"; });
@@ -311,7 +310,6 @@ std::string VoxelSweepJson(const SweepReport& report, const std::string& preset_
     auto document = nlohmann::ordered_json::parse(ToJson(report));
     document["build"] = std::string(luminumbra::core::kEngineVersionString);
     document["preset_content_hash"] = preset_hash;
-    document["options"]["sampling_seed"] = SamplingSeed(report.options.seed);
     auto& limits = document["limits"];
     const auto anchors = report.classes.size() * report.options.samples_per_class;
     limits["prop_anchors"] = anchors;

@@ -56,7 +56,7 @@ std::int64_t Mm(double value) {
 }
 SplitMix ClassRng(const SweepOptions& options, std::size_t class_index) {
     return SplitMix(
-        static_cast<std::uint64_t>(options.seed) ^
+        static_cast<std::uint64_t>(options.sampling_seed.value_or(options.seed)) ^
         (std::uint64_t{0xd1b54a32d192ed03ULL} * static_cast<std::uint64_t>(class_index + 1)));
 }
 SweepSample RandomSample(SplitMix& rng, const SweepOptions& options) {
@@ -488,6 +488,29 @@ void CheckSeams(const SweepSource& source, SweepReport& report) {
     }
 }
 
+// World-up look-at pose. Integer millimetres keep the portable report independent
+// of libm angle conversions. The scene writer derives native yaw and pitch.
+nlohmann::ordered_json ReviewCamera(const SweepReport& report, const SweepFinding& finding) {
+    const std::array target{Mm(finding.x), Mm(finding.y), Mm(finding.z)};
+    auto eye = target;
+    const bool lod = finding.check_id == "lod_seam_gap";
+    if (lod) {
+        // The sampled X/Z determines which regions own the adjoining LOD tiers.
+        const auto& sample = report.classes.at(4).samples.at(finding.sample_index);
+        eye = {Mm(sample.x),
+               Mm(std::max({0.0, sample.camera_ground_m, finding.y})) + 32000,
+               Mm(sample.z)};
+    } else {
+        eye[0] += 3000;
+        eye[1] += 4000;
+        eye[2] += 4000;
+        if (finding.check_id == "prop_buried") {
+            eye[1] -= Mm(finding.measured_m);
+        }
+    }
+    return {{"position_mm", eye}, {"target_mm", target}, {"fov_deg", lod ? 18 : 60}};
+}
+
 void SortFindings(SweepReport& report) {
     const auto class_order = [](const std::string& id) {
         return std::find(kClasses.begin(), kClasses.end(), id) - kClasses.begin();
@@ -585,7 +608,9 @@ std::vector<SweepSeamProbe> PlanLegacySeamProbes(double camera_x, double camera_
 }
 
 void ValidateSweepOptions(const SweepOptions& options) {
-    if (options.seed < 0 || options.seed > 2147483615 || options.samples_per_class == 0 ||
+    const int sampling_seed = options.sampling_seed.value_or(options.seed);
+    if (options.seed < 0 || options.seed > 2147483615 || sampling_seed < 0 ||
+        sampling_seed > 2147483615 || options.samples_per_class == 0 ||
         options.samples_per_class > kSweepMaxSamplesPerClass ||
         options.candidate_pool_per_class < options.samples_per_class ||
         options.candidate_pool_per_class > kSweepMaxCandidatesPerClass ||
@@ -650,7 +675,9 @@ SweepReport RunSweep(const SweepSource& source, const SweepOptions& options) {
     SelectBorders(source, report, false);
     auto rng = ClassRng(options, 4);
     for (std::size_t i = 0; i < options.samples_per_class; ++i) {
-        report.classes[4].samples.push_back(RandomSample(rng, options));
+        auto camera = RandomSample(rng, options);
+        camera.camera_ground_m = Height(source, camera.x, camera.z);
+        report.classes[4].samples.push_back(camera);
         ++report.classes[4].examined;
     }
     for (auto& result : report.classes) {
@@ -729,6 +756,9 @@ std::string ToJson(const SweepReport& report) {
                            {"buried_tolerance_mm", Mm(options.buried_tolerance_m)},
                            {"thin_roof_threshold_mm", Mm(options.thin_roof_threshold_m)},
                            {"lod_seam_tolerance_mm", Mm(options.lod_seam_tolerance_m)}};
+    if (options.sampling_seed) {
+        document["options"]["sampling_seed"] = *options.sampling_seed;
+    }
     document["limits"] = {
         {"density_samples", kSweepMaxDensitySamples},
         {"catalogue_cells", kSweepMaxCatalogueCells},
@@ -780,6 +810,7 @@ std::string ToJson(const SweepReport& report) {
             item["fine_height_mm"] = Mm(finding.fine_height_m);
             item["coarse_interpolated_height_mm"] = Mm(finding.coarse_height_m);
         }
+        item["review_camera"] = ReviewCamera(report, finding);
         document["findings"].push_back(std::move(item));
     }
     return document.dump(2) + '\n';

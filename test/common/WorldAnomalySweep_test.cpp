@@ -178,6 +178,32 @@ TEST(WorldAnomalySweep, SharedChunkFaceFindsDisagreementAtOneWorldCoordinate) {
     EXPECT_EQ(seams.front().threshold_m, 0.25);
 }
 
+TEST(WorldAnomalySweep, ReviewCamerasFollowOnlyFindingsAndRepeatExactly) {
+    using WorldAnomalySweepTool::VoxelSweepJson;
+    ChunkFixture fixture;
+    const auto clean = VoxelSweepJson(fixture.Run(), "fixture");
+    EXPECT_EQ(clean.find("review_camera"), std::string::npos);
+    fixture.split_face = true;
+    fixture.thin_roof = true;
+    fixture.prop_offset = -2;
+    const auto first = VoxelSweepJson(fixture.Run(), "fixture");
+    EXPECT_EQ(first, VoxelSweepJson(fixture.Run(), "fixture"));
+    const auto report = nlohmann::json::parse(first);
+    ASSERT_GE(report.at("findings").size(), 3U);
+    for (const auto& finding : report.at("findings")) {
+        ASSERT_TRUE(finding.contains("review_camera")) << finding;
+        const auto& camera = finding.at("review_camera");
+        EXPECT_EQ(
+            camera.at("target_mm"),
+            nlohmann::json::array({finding.at("x_mm"), finding.at("y_mm"), finding.at("z_mm")}));
+        const auto& eye = camera.at("position_mm");
+        ASSERT_EQ(eye.size(), 3U);
+        EXPECT_TRUE(std::ranges::all_of(eye, [](const auto& n) { return n.is_number_integer(); }));
+        EXPECT_GT(eye[1], 10000);
+        EXPECT_NE(eye[2], finding.at("z_mm"));
+    }
+}
+
 TEST(WorldAnomalySweep, ZFaceDetectsVoxelDisagreementWithIdenticalHeightmaps) {
     ChunkFixture fixture;
     fixture.split_sdf = true;
@@ -399,6 +425,15 @@ TEST(WorldAnomalySweep, LodSeamCrackReportedAtPerturbedVertex) {
     EXPECT_EQ(Millimetres(matches[0].measured_m), 1000);
     EXPECT_EQ(matches[0].fine_height_m, 10);
     EXPECT_EQ(matches[0].coarse_height_m, 11);
+    const auto document = nlohmann::json::parse(ToJson(report));
+    const auto& finding = document.at("findings").at(0);
+    ASSERT_TRUE(finding.contains("review_camera"));
+    const auto& review = finding.at("review_camera");
+    EXPECT_EQ(review.at("position_mm").at(0), Millimetres(camera.x));
+    EXPECT_EQ(review.at("position_mm").at(2), Millimetres(camera.z));
+    EXPECT_GT(review.at("position_mm").at(1), 10000);
+    EXPECT_EQ(review.at("target_mm"),
+              nlohmann::json::array({Millimetres(seam_x), 10000, Millimetres(seam_z)}));
 }
 
 TEST(WorldAnomalySweep, FullResolutionHandoverAndAllTierBoundariesAreChecked) {
@@ -595,6 +630,11 @@ TEST(WorldAnomalySweep, SeededSelectionAndUnavailableClasses) {
     const auto second = RunSweep(source, changed);
     EXPECT_NE(first.classes[0].samples[0].x, second.classes[0].samples[0].x);
     EXPECT_NE(ToJson(first), ToJson(second));
+    changed.sampling_seed = options.seed;
+    const auto fixed = nlohmann::json::parse(ToJson(RunSweep(source, changed)));
+    EXPECT_EQ(fixed.at("options").at("seed"), changed.seed);
+    EXPECT_EQ(fixed.at("options").at("sampling_seed"), options.seed);
+    EXPECT_EQ(fixed.at("classes"), nlohmann::json::parse(ToJson(first)).at("classes"));
     for (const auto& result : first.classes) {
         EXPECT_LE(result.selected, options.samples_per_class);
         EXPECT_EQ(result.selected, result.samples.size());
@@ -1128,6 +1168,9 @@ TEST(WorldAnomalySweep, CliUsageErrorsReturnTwoBeforeOpeningPreset) {
     EXPECT_EQ(Cli({"sweep", "--preset", "missing.json", "--seed", "0", "--extent-m", "nan"}), 2);
     EXPECT_EQ(Cli({"sweep", "--preset", "missing.json", "--seed", "0", "--out", ""}), 2);
     EXPECT_EQ(Cli({"sweep", "--preset", "missing.json", "--seed", "0"}), 1);
+    EXPECT_EQ(Cli({"sweep", "--preset", "missing.json", "--seed", "0", "--sampling-seed", "7"}), 1);
+    EXPECT_EQ(Cli({"sweep", "--preset", "missing.json", "--seed", "0", "--sampling-seed", "-1"}),
+              2);
 }
 
 std::uint64_t ProbeDigest(const Systems::SHIELD_WorldSystem& world) {

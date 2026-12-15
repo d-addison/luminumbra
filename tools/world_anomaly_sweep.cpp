@@ -127,7 +127,8 @@ CliOptions Parse(int argc, ArgumentChar** argv) {
             continue;
         }
         if (key != "--preset" && key != "--seed" && key != "--samples-per-class" &&
-            key != "--extent-m" && key != "--out" && key != "--thin-roof-voxels") {
+            key != "--extent-m" && key != "--out" && key != "--thin-roof-voxels" &&
+            key != "--sampling-seed") {
             throw UsageError("unknown argument");
         }
         if (++index == argc) {
@@ -142,6 +143,8 @@ CliOptions Parse(int argc, ArgumentChar** argv) {
             }
         } else if (key == "--seed") {
             options.sweep.seed = Number<int>(argv[index]);
+        } else if (key == "--sampling-seed") {
+            options.sweep.sampling_seed = Number<int>(argv[index]);
         } else if (key == "--thin-roof-voxels") {
             const auto voxels = Number<int>(argv[index]);
             if (voxels < 1 || voxels > 8) {
@@ -251,10 +254,11 @@ int RunCli(int argc, ArgumentChar** argv) {
         }
         return options.fail_on_findings && !report.findings.empty() ? 1 : 0;
     } catch (const UsageError& error) {
-        std::cerr << "usage: world_anomaly_sweep --preset <path> --seed <int> "
-                     "[--samples-per-class N] [--extent-m M] [--thin-roof-voxels N] "
-                     "[--out <file>] [--fail-on-findings]\n"
-                  << error.what() << '\n';
+        std::cerr
+            << "usage: world_anomaly_sweep --preset <path> --seed <int> "
+               "[--sampling-seed N] [--samples-per-class N] [--extent-m M] [--thin-roof-voxels N] "
+               "[--out <file>] [--fail-on-findings]\n"
+            << error.what() << '\n';
         return 2;
     } catch (const std::exception& error) {
         std::cerr << "world anomaly sweep failed: " << error.what() << '\n';

@@ -23,6 +23,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 PYTHON_TESTS = (
     "tools/test_visual_critique.py",
     "tools/test_frame_defects.py",
+    "tools/test_world_anomaly_report.py",
     "tools/test_timelapse_critique.py",
     "tools/test_timelapse_verdict.py",
     "tools/test_visual_critique_gate.py",
@@ -351,6 +352,7 @@ CI_ENTRYPOINTS = (
         "tools/assets/acquire.py", "tools/blender/authoring/probes/run.py",
         "tools/gates/shader-scenes.py",
         "tools/check_runtime_data_manifest.py", "tools/check_sdf_contract_doc.py",
+        "tools/world_anomaly_report.py",
         "tools/config_codegen.py", "tools/perf/capture_sim_budget.py",
         "tools/perf/capture_active_regions.py", "tools/perf/check_active_regions.py",
         "tools/perf/capture_active_region_tour.py", "tools/perf/check_active_region_tour.py",

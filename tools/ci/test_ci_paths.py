@@ -925,7 +925,7 @@ with open(os.environ['GITHUB_OUTPUT'], 'a', encoding="utf-8") as f:
         self.assertIn("    timeout-minutes: ${{ github.event_name == 'pull_request' && "
                       "github.base_ref == 'main' && 120 || 60 }}\n", jobs["linux"])
         aggregate = jobs["linux-result"]
-        self.assertIn("    needs: [changes, linux, python-contracts]\n", aggregate)
+        self.assertIn("    needs: [changes, linux, python-contracts, anomaly-sweep]\n", aggregate)
         refusal = aggregate.split("      - name: Reject invalid dependencies\n", 1)[1].split(
             "      - name: ", 1)[0]
         self.assertIn("exit 1", refusal)
@@ -939,11 +939,30 @@ with open(os.environ['GITHUB_OUTPUT'], 'a', encoding="utf-8") as f:
                 expression = condition.removeprefix("${{ ").removesuffix(" }}")
                 for name, result in (("changes", classification), ("linux", native), ("python-contracts", python)):
                     expression = expression.replace(f"needs.{name}.result", repr(result))
+                expression = expression.replace("needs.anomaly-sweep.result", repr("success"))
+                expression = expression.replace("needs.changes.outputs.needs_cpp", repr("true"))
                 expression = expression.replace("!cancelled()", repr(not cancelled)).replace("always()", "True")
                 expression = expression.replace("&&", "and").replace("||", "or")
                 with self.subTest(classification=classification, native=native, python=python,
                                   cancelled=cancelled, indent=indent):
                     self.assertEqual(bool(eval(expression, {"__builtins__": {}})), expected)
+
+    def test_anomaly_shards_can_skip_only_on_the_non_native_route(self):
+        workflow = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        body = workflow.split("  linux-result:\n", 1)[1]
+        refusal = body.split("      - name: Reject invalid dependencies\n", 1)[1]
+        for cpp, result in product(("true", "false", ""), ("success", "skipped", "failure", "cancelled", "", "unknown")):
+            invalid = result != "success" and (cpp != "false" or result != "skipped")
+            for block, indent in ((body, 4), (refusal, 8)):
+                expression = re.search(rf"^{' ' * indent}if: (.*)$", block, re.MULTILINE)[1]
+                expression = expression.removeprefix("${{ ").removesuffix(" }}")
+                expression = expression.replace("needs.anomaly-sweep.result", repr(result))
+                expression = expression.replace("needs.changes.outputs.needs_cpp", repr(cpp))
+                expression = re.sub(r"needs\.[\w-]+\.result", repr("success"), expression)
+                expression = expression.replace("!cancelled()", "False").replace("always()", "True")
+                expression = expression.replace("&&", "and").replace("||", "or")
+                with self.subTest(cpp=cpp, result=result, indent=indent):
+                    self.assertEqual(bool(eval(expression, {"__builtins__": {}})), invalid)
 
     def test_route_is_visible_in_log_summary_and_step_output(self):
         workflow = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
@@ -975,6 +994,7 @@ with open(os.environ['GITHUB_OUTPUT'], 'a', encoding="utf-8") as f:
             ("ci", "gns-compile-probe", "ready-native"),
             ("ci", "diligent-rhi", "ready-native"),
             ("ci", "tidy-shard", "ready-native"),
+            ("ci", "anomaly-sweep", "ready-native"),
             ("ci", "tidy", "aggregate"),
             ("ci", "linux-result", "required-aggregate"),
             ("windows-build", "windows-msvc-result", "required-aggregate"),
@@ -1113,6 +1133,8 @@ with open(os.environ['GITHUB_OUTPUT'], 'a', encoding="utf-8") as f:
                         # test_workflow_policy; here it is a passing dependency.
                         expression = expression.replace("needs.fast-lane.result", repr("success"))
                         expression = expression.replace("needs.python-contracts.result", repr("success"))
+                        expression = expression.replace("needs.anomaly-sweep.result", repr("success"))
+                        expression = expression.replace("needs.changes.outputs.needs_cpp", repr("true"))
                         expression = expression.replace("needs.windows-msvc-python-contracts.result", repr("success"))
                         expression = expression.replace("github.event_name", repr("push"))
                         expression = expression.replace("github.event.pull_request.draft", "False")
