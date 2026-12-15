@@ -4504,6 +4504,15 @@ script.write_text('changed input', encoding='utf-8')
         matrix["rows"][0]["source"] = "docs/d.md#ghost"
         self.assertErrorContains(matrix, "source anchor not found")
 
+    def test_explicit_heading_id_is_the_source_anchor(self) -> None:
+        doc = self.root / "docs/d.md"
+        doc.write_text("# Section\n## Receipt policy {#receipt-policy}\n", encoding="utf-8")
+        matrix = baseline_matrix()
+        matrix["rows"][0]["source"] = "docs/d.md#receipt-policy"
+        self.assertEqual(self.errors(matrix), [])
+        matrix["rows"][0]["source"] = "docs/d.md#receipt-policy-receipt-policy"
+        self.assertErrorContains(matrix, "source anchor not found")
+
     def test_heading_parses_are_shared_without_stale_results_or_mutable_aliases(self) -> None:
         text = "# Shared source headings\n## Repeated\n## Repeated\n"
         with mock.patch.object(MODULE, "heading_slug", wraps=MODULE.heading_slug) as slug:
@@ -9534,9 +9543,9 @@ watchdog.join()
                           for case in (*_MATRIX_CLASSES, AcceptanceRecoveryTests, AcceptanceMatrixPublicTreeTests)
                           for name in loader.getTestCaseNames(case)
                           if name != "test_crash_fixture_matches_terminated_publication"})
-        self.assertEqual(len(original), 265)
+        self.assertEqual(len(original), 266)
         self.assertEqual(hashlib.sha256("\n".join(original).encode("utf-8")).hexdigest(),
-                         "a82996290bd3c8712d8c25b905a93ce70955fe46be56b00a5751ecbb4cd91b8c")
+                         "58ae9b65581a4573b8e6bbaf276f9d58e3b5e7d3addef981b76029d6440286cc")
         selected = [test.id() for number in range(_CONTRACT_PARTITIONS) for test in contract_suite(number)]
         known = {type(test).__name__ + "." + test._testMethodName for number in range(_CONTRACT_PARTITIONS)
                  for test in contract_suite(number)}

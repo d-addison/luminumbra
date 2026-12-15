@@ -46,8 +46,6 @@ LOCK_NAME = '.qualification.lock'
 BUILD_SCHEMA = 'luminumbra.performance_build.v1'
 EXPANDED_REASON = 'requires far_coverage evidence from the far-world runtime workstream'
 REFRESH_TEXT = re.compile(r'[0-9]{1,4}')
-SETTINGS_NAME = 'settings'
-SETTINGS_KEYS = ('HOME', 'USERPROFILE', 'APPDATA', 'XDG_CONFIG_HOME', 'XDG_DATA_HOME')
 RUNTIME_SENTINELS = ('res/shaders/g_buffer.vert', 'data/audio/music.bank.json',
                      'worlds/atlas/presets/default.json')
 EXPECTED_FOV = 45.0  # The client default from SystemConfig.
@@ -85,7 +83,6 @@ BOUND_TRAVERSAL_SCRIPTS = {'surface-flight': CANONICAL_SURFACE_SCRIPT}
 BOUND_TRAVERSAL_SHA256 = {
     'surface-flight': 'ea0606eecc7905b863edee2cc6e24b42ac6ad06cd40085c209c9d27ac3bfb7af',
 }
-TRAVERSAL_MAX_BYTES = 64 * 1024  # Traversal manifests are bounded to 64 KiB.
 
 
 class UsageError(ValueError):
@@ -107,21 +104,26 @@ def sanitized_environment():
 
 def isolated_environment(out_dir, environment=None):
     """Client environment with user-settings locations redirected into out-dir/settings."""
-    settings = Path(out_dir) / SETTINGS_NAME
     result = sanitized_environment() if environment is None else dict(environment)
-    for key in SETTINGS_KEYS:
-        result[key] = str(settings)
+    result.update(matrix_lib.settings_environment(out_dir))
     return result
 
 
 def reset_settings(out_dir):
     """Remove whatever an earlier run left in out-dir/settings, then recreate it empty."""
-    settings = Path(out_dir) / SETTINGS_NAME
+    settings = Path(out_dir) / matrix_lib.SETTINGS_NAME
     if settings.is_dir():
         shutil.rmtree(settings, ignore_errors=False)
     elif settings.exists():
         settings.unlink()
     settings.mkdir(parents=True)
+
+
+def seed_preset(out_dir, preset):
+    path = matrix_lib.settings_overlay_path(out_dir)
+    path.parent.mkdir()
+    overlay = matrix_lib.settings_overlay(preset)
+    runner.atomic_write(path, (json.dumps(overlay) + '\n').encode('utf-8'))
 
 
 def set_aside(path):
@@ -283,14 +285,22 @@ def finish(cell, state, reason, artifact, verdict=None, *, checker_canonical,
            gl_debug=None):
     """Cell result; the artifact path and adapter are reported only when the file exists."""
     present = Path(artifact).is_file()
-    return {'id': cell['id'], 'workload': cell['workload'], 'kind': cell['kind'],
-                'warmup_frames': cell['warmup_frames'], 'measured_frames': cell['measured_frames'],
-                'script': cell['script'], 'state': state, 'reason': reason,
-                'adapter': adapter_triple(read_json_object(artifact, capture=True)) if present else None,
-                'artifact': Path(artifact).relative_to(out_dir).as_posix() if present else None,
-                'verdict': verdict, 'checker_canonical': checker_canonical,
-                'matrix_canonical': matrix_canonical, 'client': client_evidence,
-                'traversal': traversal_evidence, 'gl_debug': gl_debug}
+    data = read_json_object(artifact, capture=True) if present else None
+    distribution = None
+    if data and state in ('pass', 'fail'):
+        # Keep raw frame samples and any extra capture fields in the artifact only.
+        fields = (*render_contract.STATS, 'unit', 'sample_count', 'unavailable_count')
+        blocks = data['distribution']
+        distribution = {metric: {key: blocks[metric][key] for key in fields if key in blocks[metric]}
+                        for metric in render_contract.METRICS if metric in blocks}
+    return {**matrix_lib.cell_metadata(cell),
+            'warmup_frames': cell['warmup_frames'], 'measured_frames': cell['measured_frames'],
+            'script': cell['script'], 'state': state, 'reason': reason,
+            'adapter': adapter_triple(data), 'distribution': distribution,
+            'artifact': Path(artifact).relative_to(out_dir).as_posix() if present else None,
+            'verdict': verdict, 'checker_canonical': checker_canonical,
+            'matrix_canonical': matrix_canonical, 'client': client_evidence,
+            'traversal': traversal_evidence, 'gl_debug': gl_debug}
 
 
 def binding_mismatch(cell, data):
@@ -306,11 +316,15 @@ def binding_mismatch(cell, data):
         return 'warmup_frames'
     if cell['kind'] == 'fixed_view' and data.get('frames') != cell['measured_frames']:
         return 'frames'
+    try:
+        matrix_lib.validate_preset_capture(data, cell['graphics_preset'])
+    except ValueError:
+        return 'graphics_preset'
     return None
 
 
-def verdict_reason(verdict, data, cell):
-    """None when a checker-passed verdict reconciles with the capture and cell, else the reason."""
+def verdict_reason(verdict, data, cell, *, floor_failed=False):
+    """Reconcile the checker's exit, floor and preset target with the measured cell."""
     # --verdict-out writes render_budget.evaluate(data), a full v1 envelope, despite
     # the checker's local variable being named 'floor'. Do not accept a bare floor.
     if not isinstance(verdict, dict) or any(key not in verdict for key in VERDICT_KEYS):
@@ -323,9 +337,9 @@ def verdict_reason(verdict, data, cell):
     if (floor['verdict'] not in ('pass', 'fail') or floor['limit_ms'] != render_budget.FLOOR_MS
             or not finite(floor['p99_ms'])):
         return 'verdict missing/malformed'
-    if floor['verdict'] == 'fail':
+    if (floor['verdict'] == 'fail') != floor_failed:
         return 'verdict-disagrees-with-checker'
-    if floor['p99_ms'] > floor['limit_ms']:
+    if (floor['p99_ms'] > floor['limit_ms']) != floor_failed:
         return 'verdict-does-not-match-capture: p99_ms'
     distribution = data.get('distribution')
     block = distribution.get('frame_wall_ms') if isinstance(distribution, dict) else None
@@ -348,6 +362,12 @@ def verdict_reason(verdict, data, cell):
         return 'verdict-does-not-match-capture: frames'
     if floor['p99_ms'] != capture_p99:
         return 'verdict-does-not-match-capture: p99_ms'
+    p50 = block.get('p50')
+    target = verdict['target']
+    if (not finite(p50) or type(target.get('p99_met')) is not bool
+            or type(target.get('p50_met')) is not bool
+            or target != render_budget.target_block(name, p50, capture_p99, cell['graphics_preset'])):
+        return 'verdict-does-not-match-capture: target'
     return None
 
 
@@ -374,7 +394,12 @@ def canonical_record(result):
     workload, profile, display = parts
     if result['workload'] != workload:
         return False
-    if result.get('profile', profile) != profile or result.get('display', display) != display:
+    preset = result.get('graphics_preset')
+    if (result.get('profile') != profile or result.get('display') != display
+            or preset not in matrix_lib.PRESET_FPS
+            or result.get('preset_revision') != matrix_lib.PRESET_REVISION
+            or result.get('target_fps') != matrix_lib.PRESET_FPS[preset]
+            or result.get('target_ms') != matrix_lib.preset_target_ms(preset)):
         return False
     if CANONICAL_KINDS.get(result['workload']) != result['kind']:
         return False
@@ -825,14 +850,11 @@ def run_cell(cell, matrix, *, client, out_dir, root, python, checker, timeout_se
             command += ['--declare-render-overrides', str(declaration)]
             traversal_path = None
             if cell['kind'] == 'traversal':
-                with (Path(root) / cell['script']).open('rb') as source:
-                    payload = source.read(TRAVERSAL_MAX_BYTES + 1)
-                if len(payload) > TRAVERSAL_MAX_BYTES:
-                    return record('invalid', 'traversal exceeds 64 KiB', artifact)
-                traversal_evidence = {'sha256': hashlib.sha256(payload).hexdigest(),
-                                      'verified': False}
-                if traversal_evidence['sha256'] != cell['script_sha256']:
-                    return record('invalid', 'traversal SHA-256 mismatch', artifact)
+                payload, digest, problem = matrix_lib.traversal_snapshot(cell, root)
+                if digest is not None:
+                    traversal_evidence = {'sha256': digest, 'verified': False}
+                if problem:
+                    return record('invalid', problem, artifact)
                 traversal_path = work / 'workload.traversal'
                 runner.atomic_write(traversal_path, payload)
                 command[command.index('--traversal') + 1] = str(traversal_path)
@@ -912,10 +934,13 @@ def run_cell(cell, matrix, *, client, out_dir, root, python, checker, timeout_se
     if not unchanged:
         return record('invalid', 'capture evidence: checked hash mismatch', artifact)
     verdict = read_json_object(verdict_path)
-    if checked.returncode == 0:
-        reason = verdict_reason(verdict, data or {}, cell)
+    if checked.returncode in (0, FLOOR_FAILURE_EXIT):
+        failed = checked.returncode == FLOOR_FAILURE_EXIT
+        reason = verdict_reason(verdict, data or {}, cell, floor_failed=failed)
         if reason is not None:
             return record('invalid', reason, artifact, verdict)
+        if failed:
+            return record('fail', 'floor', artifact, verdict)
         if client_evidence.get('native_build') is True:
             gl_debug = run_gl_debug_pass(
                 cell, command, client=client, build_manifest=build_manifest,
@@ -940,14 +965,13 @@ def run_cell(cell, matrix, *, client, out_dir, root, python, checker, timeout_se
             if not traversal_evidence['verified']:
                 return record('invalid', 'traversal changed during debug evidence pass', artifact, verdict)
         return record('pass', None, artifact, verdict)
-    if checked.returncode == FLOOR_FAILURE_EXIT:
-        return record('fail', 'floor', artifact, verdict)
     return record('invalid', f'checker exit {checked.returncode}', artifact, verdict)
 
 
 def run_cells(matrix, *, client, out_dir, root=planner.ROOT, python=sys.executable,
               only=None, timeout_seconds=DEFAULT_TIMEOUT_SECONDS, checker=None,
-              environment=None, matrix_canonical=None, build_manifest=None, runtime_root=None):
+              environment=None, matrix_canonical=None, build_manifest=None, runtime_root=None,
+              preset=matrix_lib.DEFAULT_PRESET):
     """Run every selected cell in matrix order; return one result dict per cell."""
     out_dir = runner.resolve_path(out_dir)
     client = resolve_client(str(client))
@@ -961,10 +985,11 @@ def run_cells(matrix, *, client, out_dir, root=planner.ROOT, python=sys.executab
     # A replacement checker may run, but its results never count toward qualification.
     checker_canonical = (runner.resolve_path(checker)
                         == runner.resolve_path(Path(root) / matrix_lib.VALIDATOR))
-    selected_cells = planner.select(matrix_lib.cells(matrix), only)
+    selected_cells = planner.select(matrix_lib.cells(matrix, preset), only)
     for cell in selected_cells:
         matrix_lib.admit_cell(cell)
     reset_settings(out_dir)
+    seed_preset(out_dir, preset)
     environment = isolated_environment(out_dir, environment)
     return [run_cell(cell, matrix, client=client, out_dir=out_dir, root=root, python=python,
                      checker=checker, timeout_seconds=timeout_seconds,
@@ -988,11 +1013,13 @@ def display_entries(matrix, declared_refresh):
     return entries
 
 
-def aggregate(matrix, results, *, partial, declared_refresh, matrix_provenance=None):
+def aggregate(matrix, results, *, partial, declared_refresh, matrix_provenance=None,
+              preset=matrix_lib.DEFAULT_PRESET):
     """Build the luminumbra.render_qualification.v1 document from cell results."""
     declared = dict(declared_refresh)
     provenance = matrix_identity(matrix) if matrix_provenance is None else matrix_provenance
     displays = display_entries(matrix, declared)
+    refresh = {item['id']: item['refresh_hz'] for item in displays}
     summary = {state: 0 for state in STATES}
     for result in results:
         summary[result['state']] += 1
@@ -1016,7 +1043,8 @@ def aggregate(matrix, results, *, partial, declared_refresh, matrix_provenance=N
     render_floor = (provenance['canonical'] and complete_universe
                     and poses_confirmed
                     and qualified == CANONICAL_RENDERER
-                    and all(cell_qualifies(result) for result in results)
+                    and all(result.get('graphics_preset') == preset and cell_qualifies(result)
+                            for result in results)
                     and adapter_identical and adapter_matches and not undeclared)
     reasons = []
     if not poses_confirmed:
@@ -1032,18 +1060,9 @@ def aggregate(matrix, results, *, partial, declared_refresh, matrix_provenance=N
         reasons.append('qualification_evidence_incomplete')
     return {
         'schema': SCHEMA, 'matrix_schema': matrix['schema'], 'partial': partial,
-        'matrix': provenance,
+        'matrix': provenance, 'graphics_preset': preset,
         'qualified_renderer': qualified, 'declared_refresh': declared, 'displays': displays,
-        'cells': [{'id': result['id'], 'workload': result['workload'], 'kind': result['kind'],
-                    'warmup_frames': result['warmup_frames'],
-                    'measured_frames': result['measured_frames'], 'script': result['script'],
-                    'state': result['state'], 'reason': result['reason'],
-                    'adapter': result['adapter'], 'artifact': result['artifact'],
-                    'verdict': result['verdict'], 'checker_canonical': result['checker_canonical'],
-                    'matrix_canonical': result.get('matrix_canonical', False),
-                    'client': result.get('client'), 'traversal': result.get('traversal'),
-                    'gl_debug': result.get('gl_debug')}
-               for result in results],
+        'cells': [dict(result, refresh_hz=refresh.get(result['display'])) for result in results],
         'summary': summary, 'adapter_identical': adapter_identical,
         'adapter_matches_qualified': adapter_matches, 'harness_complete': harness_complete,
         'render_floor_qualified': render_floor, 'expanded_qualified': False,
@@ -1109,13 +1128,14 @@ def resolve_checker(text):
     return str(runner.resolve_path(text)) if Path(text).exists() else text
 
 
-def run_dry(matrix, args, out_dir):
+def run_dry(matrix, args, out_dir, declared):
     client = resolve_client(str(args.client))
     if not Path(client).is_absolute():
         client = str(runner.resolve_executable(client, Path.cwd()))
     runtime_root = resolve_runtime_root(client, args.runtime_root)
     plan = planner.build_plan(matrix, client=client, out_dir=out_dir, root=planner.ROOT,
-                              python=sys.executable, only=args.only)
+                              python=sys.executable, only=args.only, preset=args.preset,
+                              declared_refresh=declared)
     for cell in plan['cells']:
         if cell['command'] is not None:
             save_root = out_dir / 'work' / cell['id'] / 'storage'
@@ -1160,6 +1180,7 @@ def build_parser():
                              'the selected client executable ancestors')
     parser.add_argument('--matrix', type=Path, default=planner.DEFAULT_MATRIX,
                         help='Qualification matrix JSON (default: committed matrix)')
+    planner.add_preset_argument(parser)
     parser.add_argument('--build-manifest', type=Path,
                         help='performance-build.json extended with client.sha256; '
                              'required for native qualification')
@@ -1192,7 +1213,7 @@ def main(argv=None):
         build_manifest = load_build_manifest(args.build_manifest)
         host_record = load_host_record(args.host_record)
         declared = parse_declarations(args.declare_refresh, matrix)
-        for cell in planner.select(matrix_lib.cells(matrix), args.only):
+        for cell in planner.select(matrix_lib.cells(matrix, args.preset), args.only):
             matrix_lib.admit_cell(cell)
     except (matrix_lib.MatrixError, UsageError) as error:
         print(f'run_qualification: {error}', file=sys.stderr)
@@ -1219,7 +1240,7 @@ def main(argv=None):
         os.close(descriptor)
         if args.dry_run:
             try:
-                code = run_dry(matrix, args, out_dir)
+                code = run_dry(matrix, args, out_dir, declared)
                 if host_record is not None:
                     runner.atomic_write(out_dir / 'host-dryrun.json', host_record)
                 return code
@@ -1235,7 +1256,7 @@ def main(argv=None):
 def run_locked(matrix, args, out_dir, client, checker, declared, provenance, build_manifest,
                host_record=None):
     """Execute and atomically publish while main owns the directory lock."""
-    for cell in planner.select(matrix_lib.cells(matrix), args.only):
+    for cell in planner.select(matrix_lib.cells(matrix, args.preset), args.only):
         matrix_lib.admit_cell(cell)
     path = out_dir / QUALIFICATION_NAME
     try:
@@ -1248,9 +1269,11 @@ def run_locked(matrix, args, out_dir, client, checker, declared, provenance, bui
         results = run_cells(matrix, client=client, out_dir=out_dir,
                             only=args.only, timeout_seconds=args.timeout_seconds,
                             checker=checker, matrix_canonical=provenance['canonical'],
-                            build_manifest=build_manifest, runtime_root=args.runtime_root)
+                            build_manifest=build_manifest, runtime_root=args.runtime_root,
+                            preset=args.preset)
         payload = aggregate(matrix, results, partial=args.only is not None,
-                            declared_refresh=declared, matrix_provenance=provenance)
+                            declared_refresh=declared, matrix_provenance=provenance,
+                            preset=args.preset)
     except Exception as error:  # noqa: BLE001 - Any failure must leave an unqualified record.
         return fail_closed(path, error, host_record, previous_host=previous_host)
     try:

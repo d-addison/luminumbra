@@ -180,6 +180,9 @@ class DependencyTests(unittest.TestCase):
                 shutil.copyfile(source, Path(command[command.index("--dest") + 1]) / source.name)
                 return
             self.assertIn("--no-index", command)
+            # Distro-owned copies (Debian's typing_extensions on Ubuntu runners)
+            # have no RECORD file, so pip must shadow them, not uninstall them.
+            self.assertIn("--ignore-installed", command)
             wheel = Path(command[command.index("--find-links") + 1]) / source.name
             self.assertIn(hashlib.sha256(wheel.read_bytes()).hexdigest(), path.read_text(encoding="utf-8"))
             with zipfile.ZipFile(wheel) as archive:
@@ -199,6 +202,28 @@ class DependencyTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "corrupt"):
                 packages.install(path, self.cache, key, True)
             self.assertEqual(run.call_count, 3)
+
+    def test_read_only_system_site_packages_install_to_the_user_scheme(self):
+        path = self.root / "pip/test.txt"
+        path.parent.mkdir()
+        path.write_text("demo==1 --hash=sha256:" + "0" * 64, encoding="utf-8")
+        installs = []
+
+        def fake_pip(command):
+            if "install" in command:
+                installs.append(command)
+
+        for writable, expected in ((False, True), (True, False)):
+            with patch.object(packages, "run", side_effect=fake_pip), \
+                    patch.object(packages.sys, "prefix", packages.sys.base_prefix), \
+                    patch.object(packages.os, "access", return_value=writable):
+                packages.pip(path, self.cache, True)
+            self.assertEqual("--user" in installs[-1], expected)
+        with patch.object(packages, "run", side_effect=fake_pip), \
+                patch.object(packages.sys, "prefix", str(self.root / "venv")), \
+                patch.object(packages.os, "access", return_value=False):
+            packages.pip(path, self.cache, True)
+        self.assertNotIn("--user", installs[-1])
 
     def test_pacman_replays_database_and_archives_with_no_refresh_or_remote_server(self):
         for relative in ("pacman/attribution.txt", "pacman/ucrt64.txt"):

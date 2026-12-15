@@ -2068,12 +2068,33 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
                 with self.subTest(job=job_id):
                     self.assertEqual(value(step, "timeout-minutes", 8), "25")
                     self.assertIsNone(value(step, "continue-on-error", 8))
-                    self.assertTrue(value(step, "uses", 8).endswith("/tools/ci/packages"))
+                    self.assertEqual(value(step, "uses", 8),
+                                     "./ci-tools/tools/ci/packages" if job_id == "server-smoke-comparison"
+                                     else "./tools/ci/packages")
                     self.assertEqual(value(step, "list", 10),
                                      "apt/build.txt" if job_id == "preview-frame" else "apt/server.txt")
         self.assertCountEqual(install_jobs, [
             "preview-frame", "server-smoke-comparison", "qualification-capture",
         ])
+
+    def test_server_smoke_takes_the_apt_helper_from_the_workflow_revision(self):
+        job = jobs(self.workflows["performance.yml"])["server-smoke-comparison"]
+        ordered = steps(job)
+        names = [value(step, "- name", 6) for step in ordered]
+        helper = ordered[names.index("Check out dependency helper")]
+        self.assertLess(names.index("Check out dependency helper"),
+                        names.index("Install build dependencies"))
+        self.assertEqual(value(helper, "ref", 10), "${{ github.sha }}")
+        self.assertEqual(value(helper, "path", 10), "ci-tools")
+        self.assertEqual(value(helper, "sparse-checkout", 10), "tools/ci/")
+        self.assertEqual(value(helper, "persist-credentials", 10), "false")
+
+    def test_no_workflow_runs_the_apt_helper_from_a_compared_checkout(self):
+        pattern = re.compile(r"(?:(?<=\./)|(?<![\w/.-]))(?:head|base)/tools/ci/(?:apt_install\.sh|packages\b)")
+        violations = [f"{path.name}:{number}" for path in workflow_files(ROOT)
+                      for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1)
+                      if pattern.search(line)]
+        self.assertEqual([], violations, "a compared checkout may predate the helper")
 
     def test_server_smoke_pull_requests_compare_against_the_merge_base(self):
         job = jobs(self.workflows["performance.yml"])["server-smoke-comparison"]

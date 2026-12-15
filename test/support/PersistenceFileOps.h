@@ -4,6 +4,11 @@
 #include <cstdint>
 #include <filesystem>
 
+namespace Luminumbra::Persistence::PublicationFilesystem {
+enum class SaveVolume;
+void set_save_volume_probe_for_testing(SaveVolume (*probe)(const std::filesystem::path&));
+} // namespace Luminumbra::Persistence::PublicationFilesystem
+
 // Injection for deterministic sharing-violation regressions. Install before
 // starting threads and disarm after joining them. Read notifications bracket an
 // actually open native stream. Publication is called under the exclusive lock,

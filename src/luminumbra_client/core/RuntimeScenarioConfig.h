@@ -21,6 +21,50 @@ struct WeatherSchedule;
 
 namespace Luminumbra::Client::ScenarioHarness {
 
+namespace ScenarioName {
+// Generate both the dispatch constants and the startup admission list from these names.
+#define LUMINUMBRA_RUNTIME_SCENARIO_NAMES(X)                                                       \
+    X(auto_world_smoke)                                                                            \
+    X(lod_ground_smoke)                                                                            \
+    X(water_visual_smoke)                                                                          \
+    X(material_visual_smoke)                                                                       \
+    X(skybox_visual_smoke)                                                                         \
+    X(weather_visual_smoke)                                                                        \
+    X(particle_emitter_determinism_smoke)                                                          \
+    X(cloud_shadow_smoke)                                                                          \
+    X(foliage_visual_smoke)                                                                        \
+    X(precipitation_smoke)                                                                         \
+    X(timeofday_sweep_smoke)                                                                       \
+    X(lod_boundary_oscillation_smoke)                                                              \
+    X(lod_seam_arrival_smoke)                                                                      \
+    X(persistence_roundtrip_smoke)                                                                 \
+    X(player_view_smoke)                                                                           \
+    X(farlod_horizon_smoke)                                                                        \
+    X(skinned_mesh_visual_smoke)                                                                   \
+    X(creature_slice_smoke)                                                                        \
+    X(window_mode_stress_smoke)                                                                    \
+    X(networked_session_smoke)                                                                     \
+    X(world_visual_sweep)                                                                          \
+    X(forced_crash)                                                                                \
+    X(temporal_audit)
+
+#define LUMINUMBRA_DECLARE_SCENARIO_NAME(name) inline constexpr std::string_view name = #name;
+LUMINUMBRA_RUNTIME_SCENARIO_NAMES(LUMINUMBRA_DECLARE_SCENARIO_NAME)
+#undef LUMINUMBRA_DECLARE_SCENARIO_NAME
+
+inline constexpr std::array kKnownNames = {
+#define LUMINUMBRA_SCENARIO_NAME_ENTRY(name) name,
+    LUMINUMBRA_RUNTIME_SCENARIO_NAMES(LUMINUMBRA_SCENARIO_NAME_ENTRY)
+#undef LUMINUMBRA_SCENARIO_NAME_ENTRY
+};
+
+#undef LUMINUMBRA_RUNTIME_SCENARIO_NAMES
+} // namespace ScenarioName
+
+// Resolve the CLI name or its environment fallback without creating outputs.
+// Throws std::invalid_argument naming an unrecognized nonempty scenario.
+std::string ResolveRuntimeScenario(int argc, char* argv[]);
+
 bool HasCommandLineFlag(int argc, char* argv[], const std::string& flag);
 // Value-taking options accept both --option value and --option=value, including
 // an empty assignment so validation cannot confuse it with an absent option.
@@ -218,33 +262,33 @@ struct RuntimeScenarioConfig {
         return !scenario.empty();
     }
     bool auto_world_smoke() const {
-        return scenario == "auto_world_smoke";
+        return scenario == ScenarioName::auto_world_smoke;
     }
     bool lod_ground_smoke() const {
-        return scenario == "lod_ground_smoke";
+        return scenario == ScenarioName::lod_ground_smoke;
     }
     bool water_visual_smoke() const {
-        return scenario == "water_visual_smoke";
+        return scenario == ScenarioName::water_visual_smoke;
     }
     bool material_visual_smoke() const {
-        return scenario == "material_visual_smoke";
+        return scenario == ScenarioName::material_visual_smoke;
     }
     bool skybox_visual_smoke() const {
-        return scenario == "skybox_visual_smoke";
+        return scenario == ScenarioName::skybox_visual_smoke;
     }
     bool weather_visual_smoke() const {
-        return scenario == "weather_visual_smoke";
+        return scenario == ScenarioName::weather_visual_smoke;
     }
     //  spawns the fixture particle emitter, snapshots the
     // sim-deterministic emitter descriptor set, and captures a particle render.
     bool particle_emitter_determinism_smoke() const {
-        return scenario == "particle_emitter_determinism_smoke";
+        return scenario == ScenarioName::particle_emitter_determinism_smoke;
     }
     // partly-cloudy fixture; asserts the moving cast-shadow signature
     // on terrain (ROI luminance delta as a cloud-shadow edge drifts) + cloud layer
     // present in the sky.
     bool cloud_shadow_smoke() const {
-        return scenario == "cloud_shadow_smoke";
+        return scenario == ScenarioName::cloud_shadow_smoke;
     }
     // instanced foliage scatter. Loads the scatter set, builds the
     // deterministic per-chunk scatter over the visible live ring, samples the
@@ -254,45 +298,45 @@ struct RuntimeScenarioConfig {
     // wind-sway response (calm vs windy displacement differs), and the FoliagePass
     // GPU-timer budget.  (one-way, never writes world_hash).
     bool foliage_visual_smoke() const {
-        return scenario == "foliage_visual_smoke";
+        return scenario == ScenarioName::foliage_visual_smoke;
     }
     // rain precipitation through the  particle framework, driven
     // by the replicated weather state and wind-advected (slant) from the  wind
     // field. Captures a calm vs a windy rain frame so the gate can assert precip
     // particles present AND that they slant with wind.
     bool precipitation_smoke() const {
-        return scenario == "precipitation_smoke";
+        return scenario == ScenarioName::precipitation_smoke;
     }
     bool timeofday_sweep_smoke() const {
-        return scenario == "timeofday_sweep_smoke";
+        return scenario == ScenarioName::timeofday_sweep_smoke;
     }
     bool lod_boundary_oscillation_smoke() const {
-        return scenario == "lod_boundary_oscillation_smoke";
+        return scenario == ScenarioName::lod_boundary_oscillation_smoke;
     }
     bool lod_seam_arrival_smoke() const {
-        return scenario == "lod_seam_arrival_smoke";
+        return scenario == ScenarioName::lod_seam_arrival_smoke;
     }
     bool persistence_roundtrip_smoke() const {
-        return scenario == "persistence_roundtrip_smoke";
+        return scenario == ScenarioName::persistence_roundtrip_smoke;
     }
     bool player_view_smoke() const {
-        return scenario == "player_view_smoke";
+        return scenario == ScenarioName::player_view_smoke;
     }
     bool farlod_horizon_smoke() const {
-        return scenario == "farlod_horizon_smoke";
+        return scenario == ScenarioName::farlod_horizon_smoke;
     }
     bool skinned_mesh_visual_smoke() const {
-        return scenario == "skinned_mesh_visual_smoke";
+        return scenario == ScenarioName::skinned_mesh_visual_smoke;
     }
     bool creature_slice_smoke() const {
-        return scenario == "creature_slice_smoke";
+        return scenario == ScenarioName::creature_slice_smoke;
     }
     bool window_mode_stress_smoke() const {
-        return scenario == "window_mode_stress_smoke";
+        return scenario == ScenarioName::window_mode_stress_smoke;
     }
     // client renders a server-owned world over the lockstep transport.
     bool networked_session_smoke() const {
-        return scenario == "networked_session_smoke";
+        return scenario == ScenarioName::networked_session_smoke;
     }
     //  deterministic multi-angle/time/weather/season world
     // capture matrix for orchestrator visual review.  (drives the
@@ -301,10 +345,10 @@ struct RuntimeScenarioConfig {
     // LUMINUMBRA_VISUAL_SWEEP=1 env flag (the latter mapped in
     // ParseRuntimeScenarioConfig so existing auto/server launches can opt in).
     bool world_visual_sweep() const {
-        return scenario == "world_visual_sweep";
+        return scenario == ScenarioName::world_visual_sweep;
     }
     bool forced_crash() const {
-        return scenario == "forced_crash";
+        return scenario == ScenarioName::forced_crash;
     }
 
     // True for any scenario that captures pixel-ROI screenshots and therefore

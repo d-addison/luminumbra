@@ -24,6 +24,16 @@
 
 namespace Luminumbra::Persistence::PublicationFilesystem {
 
+enum class SaveVolume {
+    Supported,
+    ReFS,
+    Unsupported,
+    Unknown
+};
+
+// Returns a diagnostic when the destination cannot support snapshot publication and recovery.
+const char* SaveVolumeError(const std::filesystem::path& path);
+
 // All persistence path I/O goes through NativeFilePath: Windows needs extended
 // absolute paths independently of process manifests, OS opt-in and STL vendor.
 // POSIX receives the original path. Keep conversion errors in error_code APIs;
