@@ -175,6 +175,8 @@ TEST(FarVolumeUpload, AllTierWetPlaneTraversalChargesOnlySharedCompactVertices) 
         request.water_bound = FarWorldWaterBound{false, 0, 0};
         const auto result = Build(queue, request);
         ASSERT_TRUE(result);
+        if (!result)
+            return;
         ASSERT_EQ(result->status(), FarVolumeBuildStatus::Ready);
         EXPECT_EQ(FarVolumeRenderRetainedBytes(result->mesh()), bytes);
         const auto backend = [&](const FarVolumeRenderMesh& mesh) {
