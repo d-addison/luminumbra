@@ -12,6 +12,10 @@
 #include <utility>
 #include <vector>
 
+// Keep existing sessions on the legacy format until indexed publication is available.
+// The transaction cutover removes this marker and the transient handle together.
+#define LUMINUMBRA_LEGACY_PLANT_STORAGE 1
+
 namespace Luminumbra::Ecs {
 
 struct EntityComponentSnapshot {
@@ -30,6 +34,8 @@ struct EntitySnapshotRecord {
 struct EntityRegistrySnapshot {
     std::vector<EntitySnapshotRecord> entities;
     bool persistent_identity = false;
+    // Zero distinguishes an existing v1 projection from a v2 allocator cursor.
+    std::uint64_t next_id = 0;
 };
 
 inline const char* EntitySnapshotSchema() {
