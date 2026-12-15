@@ -7,6 +7,7 @@
 #include "WorldSaveEncoding.h"
 #include "ai/CreaturePersistence.h"
 #include "core/Profiler.h"
+#include "core/SystemConfig.h"
 #include "systems/WeatherSystem.h"
 #include "world/FarVolumeMemory.h"
 
@@ -4263,7 +4264,8 @@ nlohmann::json WorldManifest(bool indexed) {
             {"container", "LMR1"},
             {"container_version", kRegionVersion},
             {"terrainGenerationRevision", WorldSaveService::kTerrainGenerationRevision},
-            {"authorityRulesRevision", 18}};
+            {"authorityRulesRevision",
+             luminumbra::core::SimulationIdentityValues::kAuthorityRulesRevision}};
 }
 
 bool WriteWorldManifest(const std::filesystem::path& manifest_path,
@@ -4371,8 +4373,7 @@ std::string CheckTerrainGenerationRevision(const nlohmann::json& document) {
 std::string CheckSaveRevisions(const nlohmann::json& document) {
     if (const auto error = CheckTerrainGenerationRevision(document); !error.empty())
         return error;
-    // Save controls first carry an authority marker at revision 18.
-    constexpr std::uint32_t current = 18;
+    constexpr auto current = luminumbra::core::SimulationIdentityValues::kAuthorityRulesRevision;
     const auto revision = document.find("authorityRulesRevision");
     if (revision != document.end()) {
         if (!revision->is_number_integer() || (!revision->is_number_unsigned() && *revision < 0))
