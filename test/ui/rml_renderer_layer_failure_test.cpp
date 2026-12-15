@@ -11,9 +11,17 @@
 #include <RmlUi/Core/SystemInterface.h>
 #include <RmlUi/Core/Vertex.h>
 
+#include "app/MenuScreens.h"
+#include "rendering/rhi/AsyncReadbackRing.h"
+#include "rendering/rhi/ImGuiBackend.h"
+#include "rendering/rhi/gl/FrameBuffers.h"
 #include <array>
 #include <cstddef>
+#include <cstring>
+#include <imgui.h>
 #include <memory>
+#include <string>
+#include <thread>
 
 namespace {
 class QuietSystem final : public Rml::SystemInterface {
@@ -520,5 +528,248 @@ TEST_F(RmlRendererLayerFailure, TextureStorageDrainsStaleErrorsWithBoundedWork) 
         renderer->ReleaseTexture(failed_texture);
     }
     EXPECT_EQ(glGetError(), GL_NO_ERROR);
+}
+// Exercise the real callbacks with a fixed output extent. Only publish a completed
+// copy. Keep the entire attachment in gtest XML for a cross-build byte comparison.
+class RhiUi : public RmlRendererLayerFailure {
+protected:
+    using Pixel = std::array<unsigned char, 4>;
+    std::array<Pixel, 64 * 64> pixels{};
+    static constexpr Pixel black{0, 0, 0, 255};
+    static constexpr Pixel white{255, 255, 255, 255};
+
+    void SetUp() override {
+        ASSERT_NO_FATAL_FAILURE(RmlRendererLayerFailure::SetUp());
+        RecordProperty("renderer", reinterpret_cast<const char*>(glGetString(GL_RENDERER)));
+        glClearColor(0, 0, 0, 1);
+        glClear(GL_COLOR_BUFFER_BIT);
+    }
+    void Capture(const char* label) {
+        namespace Rhi = Luminumbra::Rendering::Rhi;
+        Rhi::AsyncReadbackRing ring;
+        ASSERT_TRUE(ring.ensure(sizeof(pixels)));
+        ASSERT_TRUE(ring.begin());
+        GLuint buffer = 0;
+        glGenBuffers(1, &buffer);
+        glBindBuffer(GL_PIXEL_PACK_BUFFER, buffer);
+        glBufferData(GL_PIXEL_PACK_BUFFER, sizeof(pixels), nullptr, GL_STREAM_READ);
+        glReadPixels(0, 0, 64, 64, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+        glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+        Rhi::Gl::BorrowedBuffer staging(buffer, sizeof(pixels));
+        const bool copied = ring.copy_region(staging.handle(), 0, 0, sizeof(pixels));
+        glDeleteBuffers(1, &buffer);
+        ASSERT_TRUE(copied);
+        ring.submit();
+        const void* data = nullptr;
+        std::size_t bytes = 0;
+        for (int poll = 0; poll < 100000 && !ring.consume(&data, &bytes); ++poll)
+            std::this_thread::yield();
+        ASSERT_NE(data, nullptr);
+        ASSERT_EQ(bytes, sizeof(pixels));
+        std::memcpy(pixels.data(), data, bytes);
+        std::string encoded = "64x64:RGBA8:U8:";
+        constexpr char hex[] = "0123456789abcdef";
+        for (const auto& pixel : pixels) {
+            for (const auto channel : pixel) {
+                encoded += hex[channel >> 4];
+                encoded += hex[channel & 15];
+            }
+        }
+        RecordProperty(label, encoded);
+        EXPECT_EQ(glGetError(), GL_NO_ERROR);
+    }
+    Pixel At(int x, int y) const {
+        return pixels.at(static_cast<std::size_t>((63 - y) * 64 + x));
+    }
+};
+
+TEST_F(RmlRendererLayerFailure, RetiredTokensCannotDrawOrChangeTheClip) {
+    BeginFrame();
+    const auto retired_texture = texture;
+    renderer->ReleaseTexture(texture);
+    texture = GenerateTexture();
+    ASSERT_NE(texture, 0u);
+    ASSERT_NE(texture, retired_texture);
+    injection->ResetCounters();
+    const auto state = ReadDrawState();
+    renderer->RenderGeometry(geometry, {}, retired_texture);
+    const auto retired_geometry = geometry;
+    renderer->ReleaseGeometry(geometry);
+    geometry = {};
+    renderer->RenderGeometry(retired_geometry, {}, texture);
+    renderer->RenderShader(gradient, retired_geometry, {}, {});
+    renderer->RenderToClipMask(Rml::ClipMaskOperation::Set, retired_geometry, {});
+    EXPECT_EQ(injection->draws, 0u);
+    EXPECT_EQ(injection->stencil_clears, 0u);
+    EXPECT_EQ(ReadDrawState(), state);
+    ExpectResolve();
+}
+
+TEST_F(RhiUi, NestedClip) {
+    BeginFrame();
+    renderer->SetScissorRegion(Rml::Rectanglei::FromPositionSize({9, 5}, {17, 10}));
+    renderer->EnableClipMask(true);
+    renderer->RenderToClipMask(Rml::ClipMaskOperation::Set, geometry, {4, 4});
+    renderer->RenderToClipMask(Rml::ClipMaskOperation::Intersect, geometry, {7, 8});
+    renderer->RenderGeometry(geometry, {7, 6}, {});
+    renderer->RenderToClipMask(Rml::ClipMaskOperation::SetInverse, geometry, {2, 0});
+    renderer->RenderGeometry(geometry, {18, 6}, texture);
+    renderer->EnableClipMask(false);
+    renderer->EnableScissorRegion(false);
+    EndFrame();
+    Capture("clipped");
+    EXPECT_EQ(At(11, 11), white);
+    EXPECT_EQ(At(7, 11), black);
+    EXPECT_EQ(At(15, 7), black);
+    EXPECT_EQ(At(14, 16), black);
+    EXPECT_NE(At(24, 10), black);
+    EXPECT_EQ(At(26, 10), black);
+}
+
+TEST_F(RhiUi, ResizeOffsetAndTransform) {
+    glEnable(GL_DEPTH_TEST);
+    glViewport(1, 3, 55, 51);
+    const auto draw = [&] {
+        renderer->BeginFrame();
+        const auto transform = Rml::Matrix4f::Translate(3.f, 2.f, 0.f);
+        renderer->SetTransform(&transform);
+        renderer->RenderGeometry(geometry, {1, 1}, texture);
+        renderer->EndFrame();
+        std::array<GLint, 4> viewport{};
+        glGetIntegerv(GL_VIEWPORT, viewport.data());
+        EXPECT_EQ(viewport, (std::array<GLint, 4>{1, 3, 55, 51}));
+        EXPECT_TRUE(glIsEnabled(GL_DEPTH_TEST));
+    };
+    draw();
+    Capture("original");
+    EXPECT_GT(At(8, 7)[0], 200);
+    EXPECT_EQ(At(3, 7), black);
+    glClear(GL_COLOR_BUFFER_BIT);
+    renderer->SetViewport(41, 37, 6, 4);
+    draw();
+    Capture("resized");
+    EXPECT_EQ(At(8, 7), black);
+    EXPECT_GT(At(14, 30)[0], 200);
+    EXPECT_GT(At(14, 38)[2], 200);
+}
+
+TEST_F(RhiUi, LayersAndFilters) {
+    BeginFrame();
+    renderer->SetScissorRegion(Rml::Rectanglei::FromPositionSize({3, 2}, {45, 39}));
+    const auto child = PushLayer();
+    const auto inner = PushLayer();
+    renderer->RenderShader(gradient, geometry, {11, 10}, {});
+    Rml::Dictionary parameters;
+    parameters["sigma"] = 3.75f;
+    parameters["value"] = 0.5f;
+    const std::array filters{renderer->CompileFilter("blur", parameters),
+                             renderer->CompileFilter("brightness", parameters),
+                             renderer->CompileFilter("opacity", parameters)};
+    renderer->CompositeLayers(
+        inner, child, Rml::BlendMode::Replace, {filters.data(), filters.size()});
+    for (const auto filter : filters)
+        renderer->ReleaseFilter(filter);
+    PopLayer();
+    renderer->CompositeLayers(child, 0, Rml::BlendMode::Blend, {});
+    PopLayer();
+    renderer->EnableScissorRegion(false);
+    EndFrame();
+    Capture("filtered");
+    EXPECT_GT(At(14, 17)[0], At(14, 17)[2]);
+    EXPECT_GT(At(23, 17)[2], At(23, 17)[0]);
+    EXPECT_NE(At(9, 17), black);
+    EXPECT_LT(At(16, 17)[0], 64);
+    EXPECT_EQ(At(2, 18), black);
+}
+
+TEST_F(RhiUi, SavedLayerAndMask) {
+    BeginFrame();
+    const auto child = PushLayer();
+    renderer->RenderGeometry(geometry, {}, texture);
+    const auto saved = renderer->SaveLayerAsTexture();
+    ASSERT_NE(saved, 0u);
+    PopLayer();
+    PushLayer();
+    renderer->RenderGeometry(geometry, {8, 0}, {});
+    const auto mask = renderer->SaveLayerAsMaskImage();
+    ASSERT_NE(mask, 0u);
+    PopLayer();
+    EXPECT_EQ(PushLayer(), child);
+    renderer->RenderGeometry(geometry, {}, saved);
+    renderer->CompositeLayers(child, 0, Rml::BlendMode::Blend, {&mask, 1});
+    PopLayer();
+    renderer->ReleaseFilter(mask);
+    renderer->EnableScissorRegion(false);
+    renderer->RenderGeometry(geometry, {20, 0}, saved);
+    renderer->ReleaseTexture(saved);
+    EndFrame();
+    Capture("masked");
+    EXPECT_EQ(At(4, 4), black);
+    EXPECT_GT(At(12, 4)[1], 200);
+    EXPECT_GT(At(24, 4)[0], 200);
+    EXPECT_GT(At(24, 12)[2], 200);
+}
+
+TEST_F(RhiUi, MenuPreview) {
+    Luminumbra::Client::App::MenuSceneImage image;
+    ASSERT_TRUE(image.ensure_scene_image(64, 64));
+    glEnable(GL_SCISSOR_TEST);
+    glScissor(4, 32, 25, 12);
+    glClearColor(1, 1, 1, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glScissor(0, 0, 1, 1);
+    glEnable(GL_FRAMEBUFFER_SRGB);
+    image.copy_scene_image(true);
+    glDisable(GL_SCISSOR_TEST);
+    glClearColor(0, 0, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glEnable(GL_SCISSOR_TEST);
+    image.copy_scene_image(false);
+    EXPECT_TRUE(glIsEnabled(GL_SCISSOR_TEST));
+    EXPECT_TRUE(glIsEnabled(GL_FRAMEBUFFER_SRGB));
+    EXPECT_EQ(FramebufferBinding(), 0);
+    Capture("restored");
+    EXPECT_EQ(At(10, 25), white);
+    EXPECT_EQ(At(10, 35), black);
+    ASSERT_TRUE(image.ensure_scene_image(31, 39));
+    EXPECT_FALSE(image.ensure_scene_image(0, 0));
+}
+
+TEST_F(RhiUi, ImGuiViewport) {
+    namespace Rhi = Luminumbra::Rendering::Rhi;
+    Rhi::PreviewImage preview(Rhi::PreviewUse::TerrainSlice);
+    ASSERT_TRUE(preview.ensure(1, 1));
+    const auto retired = preview.texture();
+    ASSERT_TRUE(preview.ensure(2, 2));
+    EXPECT_FALSE(preview.resources().valid(retired));
+    constexpr std::array<unsigned char, 12> colors{255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 255};
+    ASSERT_TRUE(preview.upload_rgb(colors));
+    ImGui::CreateContext();
+    auto& io = ImGui::GetIO();
+    io.IniFilename = nullptr;
+    io.DisplaySize = {32, 32};
+    io.DisplayFramebufferScale = {2, 2};
+    ASSERT_TRUE(Luminumbra::Rendering::Rhi::ImGuiBackend::initialize());
+    Luminumbra::Rendering::Rhi::ImGuiBackend::new_frame();
+    ImGui::NewFrame();
+    auto* draw = ImGui::GetBackgroundDrawList();
+    draw->PushClipRect({6, 3}, {18, 14});
+    draw->AddImage(Rhi::ImGuiBackend::image(preview), {1, 1}, {21, 21});
+    draw->PopClipRect();
+    draw->AddRectFilled({24, 24}, {30, 30}, IM_COL32_WHITE);
+    ImGui::Render();
+    glViewport(3, 2, 44, 48);
+    Luminumbra::Rendering::Rhi::ImGuiBackend::render(ImGui::GetDrawData());
+    std::array<GLint, 4> viewport{};
+    glGetIntegerv(GL_VIEWPORT, viewport.data());
+    EXPECT_EQ(viewport, (std::array<GLint, 4>{3, 2, 44, 48}));
+    Luminumbra::Rendering::Rhi::ImGuiBackend::shutdown();
+    ImGui::DestroyContext();
+    Capture("viewport");
+    EXPECT_EQ(At(10, 10), black);
+    EXPECT_GT(At(13, 11)[0], 200);
+    EXPECT_GT(At(31, 11)[1], 200);
+    EXPECT_EQ(At(15, 29), black);
+    EXPECT_EQ(At(52, 52), white);
 }
 } // namespace

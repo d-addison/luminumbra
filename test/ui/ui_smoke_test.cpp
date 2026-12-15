@@ -606,6 +606,13 @@ private:
 };
 
 TEST(UiSmokeTest, CapturesMaintainedMenuScreenshots) {
+    // Compare the same transition tick independently of shader startup and host speed.
+    struct RestoreClock {
+        ~RestoreClock() {
+            Luminumbra::Client::presentation_clock().use_wall_clock();
+        }
+    } restore_clock;
+    Luminumbra::Client::presentation_clock().set_capture_tick(0, 60);
     HiddenGlContext context;
     if (!context.ready()) {
         GTEST_SKIP() << context.error();
