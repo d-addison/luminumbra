@@ -2127,6 +2127,15 @@ target_link_libraries(jolt_tunneling_test PRIVATE
     luminumbra_common
 )
 
+# Physical material wiring into Jolt body creation: friction, restitution and mass land on real
+# bodies, unmarked bodies keep Jolt's defaults. Real PhysicsSystem, no GL.
+add_executable(physical_material_body_test physics/physical_material_body_test.cpp)
+target_compile_definitions(physical_material_body_test PRIVATE
+    LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
+target_include_directories(physical_material_body_test PRIVATE ../src ../src/luminumbra_common ../include)
+target_link_libraries(physical_material_body_test PRIVATE gtest_main luminumbra_common)
+luminumbra_configure_first_party_target(physical_material_body_test)
+
 # Physics surface queries for audio raycasts: real Jolt surface normals
 # (flat/ramp/from-below opposition flip, dynamic-sphere radial) + the worldgen
 # material seam (SurfaceVertexMaterial vs the legacy Y-band fallback). Drives
@@ -2910,6 +2919,7 @@ set(LUMINUMBRA_GTEST_TARGETS
     world_open_refusal_test
     runtime_surface_options_test
     jolt_tunneling_test
+    physical_material_body_test
     surface_query_test
     audio_occlusion_test
     audio_propagation_metrics_test

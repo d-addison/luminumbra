@@ -315,6 +315,8 @@ PYTHON_SELF_CHECKS = {
     "tools/blender/test_geonodes_bake.py": ("tools/blender/test_geonodes_bake.py",),
     "tools/blender/validate_glb.py": ("tools/blender/test_validate_glb.py",),
     "tools/blender/test_validate_glb.py": ("tools/blender/test_validate_glb.py",),
+    "tools/assets/physical_materials.py": ("tools/assets/test_physical_materials.py",),
+    "tools/assets/test_physical_materials.py": ("tools/assets/test_physical_materials.py",),
 }
 
 
