@@ -30,6 +30,7 @@ __declspec(dllexport) extern const int AmdPowerXpressRequestHighPerformance = 1;
 #include "app/InputCallbacks.h"
 #include "app/MenuScreens.h"
 #include "app/ProcgenPalettes.h"
+#include "app/QualificationBake.h"
 #include "app/RegisterDeveloperWidgets.h"
 #include "app/RenderBenchmarkReport.h"
 #include "app/RenderConfiguration.h"
@@ -4548,6 +4549,8 @@ int main(int argc, char* argv[]) {
     Measurement::ObservationRecords<Measurement::CameraObservation, Measurement::kMaxFrames>
         traversal_camera_records(observation_capacity);
     std::size_t workload_action_index = 0;
+    std::optional<std::uint64_t> last_edit_frame;
+    nlohmann::json workload_checkpoint;
     Measurement::ObservationRecords<Measurement::ActionObservation, 64> workload_action_records(
         benchmark_v4 ? 64 : 0);
     Measurement::ObservationRecords<Measurement::WorkloadObservation, Measurement::kMaxFrames>
@@ -5497,6 +5500,8 @@ int main(int argc, char* argv[]) {
                     },
                     [&](const Measurement::Traversal::Action& action,
                         const Measurement::ActionResult& result) {
+                        if (measuring_v3 && result.succeeded && result.modified_chunks > 0)
+                            last_edit_frame = measured_frame_id;
                         workload_action_records.append(
                             {action.tick, action.name, result.succeeded, result.modified_chunks});
                         if (!result.succeeded)
@@ -5506,6 +5511,27 @@ int main(int argc, char* argv[]) {
                     exit_code = 2;
                     glfwSetWindowShouldClose(window, true);
                     break;
+                }
+                if (measuring_v3 && traversal->commit_and_bake == traversal_target_tick) {
+                    try {
+                        if (!session_persistence_allowed() || !last_edit_frame)
+                            throw std::runtime_error("missing measured edit or save permission");
+                        renderPipeline.wait_for_accepted_far_tile_writes();
+                        const auto selection = renderPipeline.far_world_reporting_state().selection;
+                        const auto policy =
+                            renderPipeline.far_world_renderer().CavePolicy(selection);
+                        workload_checkpoint =
+                            Measurement::qualification_checkpoint(*gameSession,
+                                                                  *traversal,
+                                                                  *last_edit_frame,
+                                                                  measured_frame_id,
+                                                                  policy.requested.value());
+                    } catch (const std::exception& error) {
+                        LUMINUMBRA_CORE_ERROR("Benchmark checkpoint failed: {}", error.what());
+                        exit_code = 2;
+                        glfwSetWindowShouldClose(window, true);
+                        break;
+                    }
                 }
             }
             const auto pose = traversal->sample(traversal_target_tick);
@@ -8808,6 +8834,8 @@ int main(int argc, char* argv[]) {
                                            {"modified_chunks", record.modified_chunks}});
                     }
                     j["workload"]["observations"] = workload_observations;
+                    if (traversal->commit_and_bake)
+                        j["workload"]["checkpoint"] = workload_checkpoint;
                     auto& reload = j["workload"]["reload"] = nullptr;
                     if (const auto& result = reload_interval.result())
                         reload = {{"request_frame", result->request_frame},

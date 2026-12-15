@@ -1,0 +1,1 @@
+{"schema": 1, "selection": "9e67b5039bfad77c9a92cb566e6cff98a54ebe7a92c90bb5674a5bfbed6f9b49", "reason": "Existing clang-tidy findings in files touched by the native qualification change; tracked by the strict ratchet and cleared in a follow-up."}

@@ -358,6 +358,13 @@ void workload_definitions() {
         std::istringstream input(recipe);
         const auto sequence = Traversal::read(input);
         require(sequence.kind == "edit" && sequence.actions.size() == 28);
+        require(sequence.commit_and_bake == 1380);
+        for (const auto invalid : {"0", "1360", "1801", "1380 extra"}) {
+            refuses([&] {
+                std::istringstream rejected(recipe.substr(0, recipe.find("1380")) + invalid);
+                Traversal::read(rejected);
+            });
+        }
         require(sequence.actions.front().name == "dig" && sequence.actions.back().name == "fill");
         for (const auto& [before, after] :
              std::vector<std::pair<std::string, std::string>>{{"action 280 dig", "action 0 dig"},
@@ -470,7 +477,22 @@ void workload_dispatch() {
         cave.actions, cursor, 0, edit, unexpected, unexpected, unexpected, unexpected, record));
     require(dispatch_actions(
         cave.actions, cursor, 0, edit, unexpected, unexpected, unexpected, unexpected, record));
-    require(positions.size() == cave.actions.size());
+    require(positions.size() + 1 == cave.actions.size());
+    require(cave.actions.back().tick == 120 && cave.commit_and_bake == 180);
+    require(dispatch_actions(
+        cave.actions,
+        cursor,
+        120,
+        [](const Traversal::Action& action, bool fill) {
+            require(!fill && action.tick == 120);
+            return ActionResult{true, 1};
+        },
+        unexpected,
+        unexpected,
+        unexpected,
+        unexpected,
+        record));
+    require(cursor == cave.actions.size());
     for (std::size_t index = 0; index < positions.size(); ++index)
         require(positions[index] == cave.actions[index].position);
 
