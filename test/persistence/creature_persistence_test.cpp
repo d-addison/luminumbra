@@ -1535,9 +1535,10 @@ TEST(CreaturePersistence, PresentControllerEarnsOnlyItsCompactBytes) {
     }
 }
 
-std::string NearLimitNeedsDocument(std::size_t name_size, bool legacy) {
+std::string NearLimitNeedsDocument(std::size_t name_size, bool legacy, std::uint16_t species = 1) {
     entt::registry registry;
     const auto e = Creature(registry, 1);
+    registry.get<C::CreatureComponent>(e).species_id = species;
     registry.emplace<C::NeedsComponent>(e).needs = {{std::string(1024, 'a'), 0.0f, 0.0f},
                                                     {std::string(1024, 'b'), 0.0f, 0.0f},
                                                     {std::string(name_size, 'c'), 0.0f, 0.0f}};
@@ -1592,6 +1593,15 @@ TEST(CreaturePersistence, NearLimitLegacyWorldInspectsLoadsAndSavesStampedRoster
         session->SetRootPath(root.root_string());
         session->SetActiveRegionsEnabled(true);
     }
+    // The distant policy admits only captured species, so install one real species and
+    // spend its longer decimal ID out of the third need name. Every pinned size stays put.
+    const auto species_dir = root.path() / "data/common/creatures/species";
+    std::filesystem::create_directories(species_dir);
+    std::filesystem::copy_file(std::filesystem::path(LUMINUMBRA_SOURCE_ROOT) /
+                                   "data/common/creatures/species/grovestrider.json",
+                               species_dir / "grovestrider.json");
+    const auto species = C::CreatureSpeciesId16("grovestrider");
+    const std::size_t name_size = 940 - (std::to_string(species).size() - 1);
     ASSERT_TRUE(source.CreateWorld("Near limit", "1337", "default"));
     const auto save = source.GetWorldSaveDir();
     const auto path = save / A::kCreaturePath;
@@ -1600,13 +1610,14 @@ TEST(CreaturePersistence, NearLimitLegacyWorldInspectsLoadsAndSavesStampedRoster
     ledger.activate_owned({0, 0}, WorldClock{});
     ASSERT_TRUE(P::WorldSaveService::save_active_regions(ledger, WorldClock{}, save));
     ASSERT_TRUE(source.LoadWorldStateFrom(save)) << source.GetWorldOpenError();
-    Creature(source.GetRegistry(), 1);
+    source.GetRegistry().get<C::CreatureComponent>(Creature(source.GetRegistry(), 1)).species_id =
+        species;
     ASSERT_TRUE(source.SaveWorldState());
 
     // Keep the real populated owner and allocator. Install a historical member without
     // passing it through today's controller-stamping writer or its admission checks.
     {
-        const auto legacy = NearLimitNeedsDocument(940, true);
+        const auto legacy = NearLimitNeedsDocument(name_size, true, species);
         ASSERT_EQ(legacy.size(), 66'873'718u);
         P::SnapshotIndex index;
         ASSERT_TRUE(P::read_snapshot_index(save, index, nullptr));
@@ -1636,7 +1647,7 @@ TEST(CreaturePersistence, NearLimitLegacyWorldInspectsLoadsAndSavesStampedRoster
     const auto stamped = ReadClockTestFile(path);
     ASSERT_EQ(stamped.size(), 67'905'910u);
     // Compare every identity, need and stamp without printing a 64 MiB diff on failure.
-    EXPECT_TRUE(stamped == NearLimitNeedsDocument(940, false));
+    EXPECT_TRUE(stamped == NearLimitNeedsDocument(name_size, false, species));
     EXPECT_TRUE(P::WorldSaveService::inspect_save(save, &errors)) << testing::PrintToString(errors);
 }
 
