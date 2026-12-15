@@ -246,9 +246,9 @@ distant-world evidence.
   [state hashes and diagnostics](https://github.com/d-addison/luminumbra/issues/140)
   and [simulation budgets](https://github.com/d-addison/luminumbra/issues/129).
   Retain paired flag-state evidence and the activation and freezing log.
-  [#2228](https://github.com/d-addison/luminumbra/issues/2228) requires a 20 km
-  moving-residency route in addition to the short `Test-MovingResidency` smoke in
-  `tools/gates/validate-engine-frontier.ps1`.
+  The [headless 20 km route](@ref far-world-drift) for
+  [#2228](https://github.com/d-addison/luminumbra/issues/2228) complements the
+  short `Test-MovingResidency` smoke in `tools/gates/validate-engine-frontier.ps1`.
 - [#141](https://github.com/d-addison/luminumbra/issues/141) and
   [#2229](https://github.com/d-addison/luminumbra/issues/2229) require
   revision-matched native results, save/load continuation, replay and
