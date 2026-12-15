@@ -8,6 +8,7 @@ Run from anywhere: python3 -I -m unittest discover -s tools/rendering/acceptance
 
 import contextlib
 import copy
+import hashlib
 import io
 import json
 import re
@@ -112,6 +113,33 @@ def _run(argv):
 
 
 class MatrixSchemaTests(unittest.TestCase):
+    def test_world_content_route_pins(self):
+        path = HERE / "world_content_routes.v1.json"
+        pins = json.loads(path.read_text(encoding="utf-8"))
+        canonical = json.dumps(pins, sort_keys=True, separators=(",", ":")).encode()
+        self.assertEqual(hashlib.sha256(canonical).hexdigest(),
+                         "3ce62c68e08ed50f7ec606b58b1209087b46a29f618cdc8c4796333b7378caf2",
+                         "review the world content routes before changing the pin")
+        machine = pins["machine"].copy()
+        source = REPO_ROOT / machine.pop("source")
+        profile = json.loads(source.read_text(encoding="utf-8"))["profile"]
+        self.assertEqual(machine, {key: profile[key] for key in machine})
+        recipe = pins["recipe"]
+        self.assertEqual(REPO_ROOT / recipe["matrix"], MATRIX_PATH)
+        self.assertEqual(recipe["seed"], sm.IMPLIED_SEED)
+        self.assertEqual({a for a in recipe["arguments"] if a.startswith("--")}
+                         - _client_flag_literals(), set())
+        for row in _load_matrix()["scenes"]:
+            self.assertEqual(pins["poses"][row["id"]], row["scene"]["camera"])
+        self.assertEqual(set(pins["routes"]), {"forest", "coast", "falls", "cave"})
+        for route in pins["routes"].values():
+            preset = REPO_ROOT / "worlds/atlas/presets" / (route["preset"] + ".json")
+            self.assertTrue(preset.is_file(), preset)
+            for endpoint in route["endpoints"]:
+                self.assertIn(endpoint["pose"], pins["poses"])
+                weather = endpoint["weather"]
+                self.assertEqual(pins["weather"][weather], WEATHER_VARIANTS[weather])
+
     def test_checked_in_matrix_is_valid(self):
         sm.validate_matrix(_load_matrix())
 

@@ -1,0 +1,151 @@
+# Atlas producer qualification {#atlas-producer-qualification}
+
+The reference remains Blender **5.2.4 LTS**. Blender **5.2.5 LTS** is a
+candidate. The checker works offline with immutable snapshots. It never starts
+Blender or the game. The synthetic tests establish detector coverage. Production
+readback, native views and a joint supported-profile decision are still open.
+
+## Check a delivery
+
+Collect the producer's build hash and bundled exporter ID independently from
+the candidate installation. Keep the evidence directory outside the source
+tree. Run from the repository root.
+
+```sh
+python3 -B tools/blender/check_export_parity.py "$EXPORT_ROOT" \
+  --candidate-build-hash "$BLENDER_525_BUILD_HASH" \
+  --candidate-exporter-id "$BLENDER_525_EXPORTER_ID" \
+  --report "$EVIDENCE/export-parity.json"
+```
+
+The root holds `MANIFEST.json` and both version trees. Each of
+`5.2.4` and `5.2.5` has `prop`, `plant` and `rig`, each containing
+`run1` and `run2`. Every run has one `receipt.json` and a contiguous set
+of `lod0.glb`, `lod1.glb` and so on. The top-level manifest has no agreed
+field contract here. Require a nonempty JSON object and record its raw SHA-256
+for review. Derive the required twelve runs independently of its contents.
+
+The checker uses the reference Blender build and glTF exporter ID documented
+in `tools/blender/authoring/README.md`. Each version
+must have one build hash, build date and exporter ID across all six runs.
+Omitting both candidate options performs a consistency check only. The
+report then marks the candidate's `independent_identity` false. A consistent
+mislabel across all candidate receipts requires the independent pins to detect.
+Check the launcher, source and exporter provenance against the producer's
+records during review. The immutable handoff excludes the original files.
+
+Exit 0 means all comparisons passed. Exit 1 records a refusal and prints
+the failing runs, files and fields. Exit 2 indicates usage or report I/O failure.
+Keep the `luminumbra.export_parity.v1` report, original receipts, GLBs and
+manifest together for each attempt, including failures. Review the reported
+identities, per-run fields and decoded bindings before making any support or
+repository pin change.
+
+## Receipt and binary conventions {#atlas-export-receipt}
+
+`tools/blender/export_receipt.v1.schema.json` defines
+`luminumbra.export_receipt.v1`. Load a path with `load_receipt` in
+`tools/blender/export_receipt.py`. Every declared member is required.
+Only `exporter.settings` is an open JSON object. The loader also checks
+duplicate keys, finite values, integer tokens, unique names, paths and levels,
+and positive clip rates. Hashes use lowercase hexadecimal SHA-256. The shared
+authoring reader bounds each JSON file to 1 MiB and each GLB to 256 MiB.
+
+The following conventions make the field list testable. Confirm them with
+the first producer sample before interpreting a refusal as an exporter defect.
+
+* `asset` is the directory role and `asset_id` is the stable part identifier.
+  Use the bare Blender version and a text build date. The launcher and
+  `validate_glb` exit codes must both be zero. Validator output is captured text.
+  Lum reruns the profile on **every** GLB from the bytes it hashes.
+* Use compact UTF-8 JSON with sorted object keys, no trailing newline and
+  `ensure_ascii=False` for the settings, weight and channel digests. Use the
+  decoded numeric values and preserve array order. Input paths are stable
+  source labels. Output paths are run-local basenames in increasing LOD order.
+  Count indexed triangles once per mesh primitive using the decoded indices.
+* List every named node in glTF order, including sockets. Supply local
+  translation in metres, XYZW quaternion and scale, filling omitted values
+  with zero translation, identity rotation and unit scale. Export TRS directly.
+  List nodes prefixed `socket_` (case insensitive) as sockets with the exact
+  node name, immediate parent name or null, and the same local translation and
+  rotation. At least one socket must be exercised across the set.
+* List bound material names in glTF material order and stable sound IDs in
+  producer order. Each LOD must reproduce the run's one shared set of nodes,
+  sockets, materials, skin and clips. A producer with distinct per-LOD rig
+  summaries needs a reviewed representation before that delivery can pass.
+* Static exports use null skin and null or empty clips. The rig exercises both.
+  `skin.joints` counts skin 0 joints. `max_influences` counts the largest
+  number of positive lanes per vertex. Hash an array per primitive in mesh
+  order, each containing the vertex pairs `[JOINTS_0, WEIGHTS_0]` in order.
+  Keep all four lanes and decode normalized integer weights.
+* For each animation hash the ordered array of channels, each represented by
+  `[target_node_name, path, interpolation, seconds, output_vectors]`. Default
+  interpolation is `LINEAR`. Include spline tangents. The sorted union of key
+  times must form a uniform baked grid of at least two samples. Count both
+  endpoints in `frames`. Recover `fps` as intervals divided by duration,
+  allowing relative error of one part per million for float32 time storage.
+  A single key cannot establish an independent rate.
+
+Within a version, compare the entire validated receipt apart from validator
+stdout, including input and output hashes, settings and transforms. Across
+versions compare part and input identity, units, axes, material and sound IDs,
+LODs, skin, clips and sockets. Compare decoded per-primitive bindings, joint
+order and pose, inverse binds and socket ancestors too. Only cross-version
+socket transforms use `SOCKET_TOLERANCE` of 0.00001 per component. GLB
+file hashes may differ between Blender versions.
+
+Run `python3 -B tools/blender/test_check_export_parity.py` for generated
+fixtures. CTest `WorldContentKit` admits a separately pinned static fixture
+and uses the asset processor's cgltf reader to check its socket, parent,
+translation and bound material. This test covers admission and import of the
+source bytes. The kit API returns metadata only. A compiled production asset
+still needs its own readback.
+
+## Visual capture routes {#atlas-world-content-routes}
+
+Review `tools/rendering/acceptance/world_content_routes.v1.json` and its
+independent digest in `tools/rendering/acceptance/test_scene_matrix.py`
+together. Run `python3 -B tools/rendering/acceptance/test_scene_matrix.py`
+after a deliberate change. The pins describe ordered stills. They make no
+claim about movement between endpoints or native visual approval.
+
+Use the Windows 11, Ryzen 7 9800X3D, RTX 5070 Ti and driver 595.97 profile
+from the [historical visual receipts](../visual-baselines.md). Use the pinned
+Release compiler, OpenGL 4.5 core, High revision 4, no overrides, full layers
+and 1920 × 1080 at native scale. Record the actual GL vendor, renderer and
+version, build commit, executable and content hashes, preset dependency hash,
+settings and world seed. A changed machine, missing subject or unmatched
+settings require review before comparison.
+
+| Route | World and camera sequence | Review |
+| --- | --- | --- |
+| Forest | Default, ground → elevated → ground | Check ground cover and canopy. At the oblique elevated pose also retain separate RenderDoc Quad Overdraw (Draw) overlays for ground cover and instanced trees with event IDs, legend and pose, following the [GPU capture guide](../gpu-capture-recipe.md). |
+| Coast | Archipelago, elevated → high → elevated | Require both land and water, a readable shoreline and continuous distant coverage in the aerial view. |
+| Falls | Mountains, waterfall_0, clear → rain → clear | Keep the same crest and foot. Require a live sheet, landing, foam and spray, with rain present in the middle image. |
+| Cave | Default, ground → cave_air → ground at night | Confirm live dry air, visible roof and floor and a readable return edge. Record flooding or a blocked view as a failure. |
+
+1. Use a clean settings directory and the recipe arguments. The client implies
+   seed 424242. Keep the requested windowed resolution and verify the actual
+   framebuffer in the manifest. Leave benchmark and profiling options off.
+2. For fixed views use the named camera from
+   `tools/rendering/acceptance/scene_matrix.json`. The file-only generator
+   `python3 -B tools/rendering/acceptance/scene_matrix.py --out "$EVIDENCE/scenes"`
+   supplies the templates. Apply the route's preset, time and endpoint weather.
+   For each endpoint write `scene.json` with only `camera`, `time_of_day`,
+   `weather` and a unique `screenshot` path ending in `original.ppm`.
+3. For falls first retain the Mountains `--survey` output. Use the
+   `waterfall_0` row of `survey.json` and matching `SceneSurveyWaterfall`
+   record. The live selector ranks crests at least 0.25 m deep first, then
+   largest drop, then baked order. Record the site index, crest, foot and
+   live factor. Take `cam`, yaw and pitch from that downstream view and use
+   the pinned 55° FOV. Freeze this numeric pose for both runs and both packs.
+   Refuse missing or changed site evidence. The local `WaterfallVisual`
+   dressing test does not supply the rainy world image.
+4. Capture every endpoint twice in route order with fresh worlds and separate
+   output directories. The scene path settles for 55 frames, waits for uploads
+   and captures the back buffer before UI. Keep the original lossless PPM,
+   its SHA-256, the scene file, log and matching complete
+   `original.manifest.json`. Check the observed camera, tick, seed, weather,
+   time and resolved settings using the [capture manifest](../visual-regression.md).
+   Review the same endpoints for the accepted and candidate packs. Store the
+   evidence externally. Native timing belongs to the v0.8.0 profiling work.

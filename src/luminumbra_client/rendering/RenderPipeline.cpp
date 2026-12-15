@@ -36,7 +36,6 @@
 #include "luminumbra_common/core/CaptureContentPaths.h"
 #include "luminumbra_common/core/DeterministicMath.h"
 #include "luminumbra_common/core/Environment.h"
-#include "luminumbra_common/core/GraphicsPresetClassifier.h"
 #include "luminumbra_common/core/GraphicsPresets.h"
 #include "luminumbra_common/persistence/CreatedWorldArtifacts.h"
 #include "luminumbra_common/systems/SHIELD_WorldSystem.h"
@@ -247,6 +246,7 @@ public:
             return;
         }
         LUMIN_PROFILE_ZONE_N("GL PostPass.execute");
+        PassGl::ScopedDebugMarker group("post");
         const GLboolean depth_enabled = glIsEnabled(GL_DEPTH_TEST);
         const GLboolean blend_enabled = glIsEnabled(GL_BLEND);
         const GLboolean cull_enabled = glIsEnabled(GL_CULL_FACE);
@@ -1679,15 +1679,23 @@ bool RenderPipeline::capture_ssao_parity(const std::filesystem::path& out_dir,
         glReadPixels(0, 0, w, h, GL_RED, GL_FLOAT, buf.data());
     };
 
+    const auto render_ssao = [&]() {
+        {
+            PassGl::ScopedDebugMarker group("ssao");
+            m_ssao_pass->execute_ssao(ctx);
+        }
+        {
+            PassGl::ScopedDebugMarker group("ssao_blur");
+            m_ssao_pass->execute_blur(ctx);
+        }
+    };
     bool determinism_ok = true;
     std::vector<float> b1, b2;
     for (int q = 0; q <= 3; ++q) {
         ctx.ssao_quality = q;
-        m_ssao_pass->execute_ssao(ctx);
-        m_ssao_pass->execute_blur(ctx);
+        render_ssao();
         readback_blur(b1);
-        m_ssao_pass->execute_ssao(ctx);
-        m_ssao_pass->execute_blur(ctx);
+        render_ssao();
         readback_blur(b2);
         if (b1 != b2) {
             determinism_ok = false;
@@ -2834,12 +2842,7 @@ void RenderPipeline::set_gpu_pass_timing(bool enabled, std::string_view renderer
         return;
     m_pass_timing = std::make_unique<Client::Measurement::GpuPassTimingRing<Rhi::Timestamps>>();
     // Software drivers may expose functioning timestamps for CPU rasterization.
-    const auto identity = [](GLenum field) -> std::string_view {
-        const auto* value = glGetString ? glGetString(field) : nullptr;
-        return value ? reinterpret_cast<const char*>(value) : "";
-    };
-    const bool software =
-        luminumbra::core::IsSoftwareGlRenderer(identity(GL_VENDOR), identity(GL_RENDERER));
+    const bool software = Rhi::Timestamps::software_renderer();
     m_pass_timing->initialize(true, !software);
     m_pass_timing_recorder =
         std::make_unique<Client::Measurement::GpuPassTimingRecorder>(true, "logs", renderer_report);

@@ -17,9 +17,7 @@ WORKFLOWS = ROOT / ".github" / "workflows"
 LAUNCHER = re.compile(r"COMPILER_LAUNCHER=ccache\b")
 PROVIDES = re.compile(
     r"^\s*- name: Stage ccache$"            # Windows MSVC: verified archive put on GITHUB_PATH
-    r"|\bGet-Command ccache\b"               # guarded: launcher only when ccache resolves
-    r"|^\s*build-essential ccache\b"        # inline Ubuntu apt package list
-    r"|\bmingw-w64-ucrt-x86_64-ccache\b",   # inline MSYS2 UCRT64 package
+    r"|\bGet-Command ccache\b",               # guarded: launcher only when ccache resolves
     re.MULTILINE)
 
 
@@ -36,7 +34,7 @@ def provides_ccache(before_launcher):
     if PROVIDES.search(before_launcher):
         return True
     for step in re.split(r"^      - ", before_launcher, flags=re.M):
-        if not re.search(r"uses: \./(?:head/)?tools/ci/packages$", step, re.M):
+        if not re.search(r"uses: \./(?:ci-tools/)?tools/ci/packages$", step, re.M):
             continue
         item = re.search(r"^          list: ((apt|pacman)/[a-z0-9-]+\.txt)$", step, re.M)
         if item:
@@ -72,6 +70,11 @@ class CcacheProvisioningTests(unittest.TestCase):
         self.assertTrue(provides_ccache(step + "pacman/ucrt64.txt"))
         self.assertFalse(provides_ccache(step + "apt/docs.txt"))
         self.assertFalse(provides_ccache(step + "pacman/attribution.txt"))
+        # Workflows that build a base checkout load the helper from a
+        # separate infrastructure checkout of the running revision.
+        helper = step.replace("./tools/", "./ci-tools/tools/")
+        self.assertTrue(provides_ccache(helper + "apt/server.txt"))
+        self.assertFalse(provides_ccache(helper + "apt/docs.txt"))
 
     def test_an_unguarded_launcher_is_refused(self):
         import tempfile
