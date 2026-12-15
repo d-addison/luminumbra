@@ -5,7 +5,9 @@
 #include <cmath>
 #include <cstdint>
 #include <memory>
+#include <span>
 #include <string>
+#include <vector>
 
 using Luminumbra::Common::AudioEventHandle;
 using Luminumbra::Common::AudioEventID;
@@ -41,6 +43,16 @@ enum class BusId : uint8_t {
     Ui,
 };
 
+// Prepared off the device thread. Mono fallback PCM already includes gain
+// and pitch. Optional recordings use the same start sample and position.
+struct PropVoice {
+    std::uint64_t sample;
+    glm::vec3 point;
+    std::string recording;
+    float gain, pitch;
+    std::vector<float> fallback;
+};
+
 class IAudioManager {
 public:
     virtual ~IAudioManager() = default;
@@ -51,6 +63,9 @@ public:
     // Backend availability, independent of saved volume levels. This does not
     // assert that a particular sound is audible or that an output device works.
     virtual bool IsPlaybackEnabled() const = 0;
+
+    virtual void PlayPropVoices(std::span<const PropVoice>) {}
+    virtual void ClearPropVoices() {}
 
     virtual bool LoadBank(const std::string& bankPath) = 0;
     virtual void UnloadBank(const std::string& bankPath) = 0;

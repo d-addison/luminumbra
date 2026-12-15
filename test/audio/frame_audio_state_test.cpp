@@ -13,6 +13,13 @@ using Luminumbra::Client::App::FrameAudioState;
 
 class RecordingAudio final : public Luminumbra::Client::IAudioManager {
 public:
+    std::vector<Luminumbra::Client::PropVoice> props;
+    void PlayPropVoices(std::span<const Luminumbra::Client::PropVoice> batch) override {
+        props.insert(props.end(), batch.begin(), batch.end());
+    }
+    void ClearPropVoices() override {
+        props.clear();
+    }
     std::vector<std::string> stopped;
     bool Init() override {
         return true;
@@ -60,6 +67,42 @@ public:
         return true;
     }
 };
+
+TEST(FrameAudioState, PropRecordingChoicePreservesFallbackAndWorldLifetime) {
+    using namespace Luminumbra::Client::PropAudio;
+    FrameAudioState frame;
+    RecordingAudio backend;
+    Cue cue{{{42, 1, "latch"}, 1, "contact"},
+            Layer::Contact,
+            8050,
+            {1, 2, 3},
+            {480, 120, 0.5f, 1, 0.1f, 400, "unavailable", false}};
+    auto invalid = cue;
+    invalid.phase = invalid.recipe.samples;
+    EXPECT_THROW(frame.props.Submit(invalid), std::invalid_argument);
+    ASSERT_TRUE(frame.props.Submit(cue));
+    cue.recipe.suppress_recording = true;
+    ++cue.event.ordinal;
+    cue.sample += kTick;
+    ASSERT_TRUE(frame.props.Submit(cue));
+    frame.props.Flush(&backend);
+    ASSERT_EQ(backend.props.size(), 2u);
+    const auto& first = backend.props[0];
+    const auto& second = backend.props[1];
+    EXPECT_EQ(first.recording, "unavailable");
+    EXPECT_TRUE(second.recording.empty());
+    EXPECT_EQ(second.sample - first.sample, kTick);
+    EXPECT_EQ(first.point, cue.point);
+    ASSERT_EQ(first.fallback.size(), cue.recipe.samples);
+    EXPECT_GT(first.fallback.front(), 0);
+    EXPECT_EQ(first.fallback.back(), 0);
+    EXPECT_EQ(first.fallback, second.fallback);
+    frame.props.Flush(&backend);
+    EXPECT_EQ(backend.props.size(), 2u);
+    frame.Reset(&backend);
+    EXPECT_TRUE(backend.props.empty());
+    EXPECT_TRUE(frame.props.Submit(cue));
+}
 
 void ExpectFresh(const FrameAudioState& audio) {
     EXPECT_TRUE(audio.pendingThunder.empty());
