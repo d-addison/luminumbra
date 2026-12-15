@@ -44,6 +44,8 @@ uniform vec3  u_sunDirection;  // light travel direction
 uniform vec3  u_sunColor;
 uniform float u_sunIntensity;
 uniform vec3  u_ambientColor;
+// Nonzero when the batch is alpha-blended, zero when it is additive.
+uniform int   u_alphaBlendBatch;
 
 struct PointLight {
     vec3  position;
@@ -123,12 +125,14 @@ void main() {
 
     vec4 finalColor = fs_in.color;
     if (isAmbientMote) {
-        // Dust scatters local light rather than emitting it. Clear reversed-Z
+        // Dust scatters the light already reaching the surface behind it. It
+        // brightens that surface in proportion and adds no light of its own, so
+        // a sunlit mote over shade cannot read as a white speck. Clear reversed-Z
         // depth is sky: suppress that backdrop so dust cannot resemble stars.
         float skyFade = sceneDepthRaw > 0.0 ? 1.0 : 0.0;
         float distanceFade = 1.0 - smoothstep(4.0, 24.0, fs_in.distanceToCamera);
-        finalColor.rgb *= clamp(lit, vec3(0.0), vec3(1.0));
-        finalColor.a *= shape * softFade * skyFade * distanceFade;
+        float scatter = clamp(dot(lit, vec3(0.2126, 0.7152, 0.0722)), 0.0, 1.0);
+        finalColor.a *= shape * softFade * skyFade * distanceFade * scatter;
     } else if (isRain || isSnow) {
         // Precipitation scatters scene light; it is not a magical emitter.
         float illumination = clamp(dot(lit, vec3(0.2126, 0.7152, 0.0722)), 0.04, 1.0);
@@ -156,6 +160,13 @@ void main() {
         discard;
     }
 
+    // ParticlePass blends premultiplied colour over the scene by one minus
+    // source alpha. Alpha-blended batches cover the scene by their alpha and
+    // additive batches keep all of it. Dust writes no colour and a negative
+    // alpha, so the float target is scaled by one plus the dust coverage.
+    finalColor = isAmbientMote ? vec4(0.0, 0.0, 0.0, -finalColor.a)
+                               : vec4(finalColor.rgb * finalColor.a,
+                                      u_alphaBlendBatch != 0 ? finalColor.a : 0.0);
     FragColor = finalColor;
 
 #ifdef LUMIN_DIAG_IDS
