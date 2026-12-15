@@ -740,9 +740,10 @@ class RuntimeConfigSourceContract(unittest.TestCase):
         self.assertNotIn("ValidateWorldConfig(", preparation)
         self.assertIn("ValidateWorldConfigInputs(options.root_path,worldType,"
                       "options.required_assets)", preparation)
-        self.assertEqual(preparation.count("LoadTerrainPresetFromJson("), 1)
+        # The distant policy loader wraps the preset load so both share one parse.
+        self.assertEqual(preparation.count("DistantPolicy::LoadSessionPreset("), 1)
         self.assertLess(preparation.index("ResolveEffectivePreset(resolved,presetUse)"),
-                        preparation.index("LoadTerrainPresetFromJson(resolved,"))
+                        preparation.index("LoadSessionPreset(resolved,"))
         self.assertLess(preparation.index("if(!preset.ok)"),
                         preparation.index("prepared->ready=true"))
         self.assertNotIn("create_director", preparation)
