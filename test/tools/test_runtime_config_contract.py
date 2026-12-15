@@ -552,9 +552,13 @@ class RuntimeConfigSourceContract(unittest.TestCase):
         # destructor below still runs when the manager releases it.
         self.assertIn("classGameRendererfinal:publicRenderInterface_GL3{", ui_header)
         self.assertIn("GameRendererm_renderInterface;", ui_header)
-        self.assertIn("RenderLayerStackrender_layers;", gl3_header)
+        self.assertIn("RenderLayerStackrender_layers{canvas};", gl3_header)
         gl3_destructor = cpp_block(gl3_source, "RenderInterface_GL3::~RenderInterface_GL3()")
-        self.assertIn("Gfx::DestroyShaders(*program_data);", gl3_destructor)
+        self.assertIn("ReleaseGeometry(fullscreen_quad_geometry);", gl3_destructor)
+        self.assertIn("RmlGfx::Programsprograms;", gl3_header)
+        programs = compact_cpp((ROOT / "src/luminumbra_client/rendering/rhi/gl/UiPrograms.cpp")
+                               .read_text(encoding="utf-8"))
+        self.assertIn("EnumArray<Program,ProgramId>programs{};", programs)
         layer_destructor = cpp_block(gl3_source, "RenderInterface_GL3::RenderLayerStack::~RenderLayerStack()")
         self.assertIn("DestroyFramebuffers();", layer_destructor)
 
