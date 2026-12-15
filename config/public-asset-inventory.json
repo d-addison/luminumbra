@@ -1499,6 +1499,13 @@
       "source": "Luminumbra test fixtures"
     },
     {
+      "bytes": 3970,
+      "license": "MIT",
+      "path": "test/fixtures/far_volume/cave-dense.json",
+      "sha256": "0be0b3590916e15f7932cd1ec3151ccb0479338d12cbe22d72adb662fc8cc2df",
+      "source": "Luminumbra test fixtures"
+    },
+    {
       "bytes": 3750,
       "license": "MIT",
       "path": "test/fixtures/far_volume/export_foundation.cpp",
