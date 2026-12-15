@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""Plan and record the canonical fixtures without scoring performance."""
+"""Plan, record and ingest the canonical fixtures without scoring performance."""
 import argparse
+import copy
 import json
 from pathlib import Path
 import re
@@ -16,6 +17,7 @@ import render_contract as contract
 import render_runner_process as process
 import run_far_budget as launcher
 import run_qualification as runner
+import validate_render_capture as capture
 
 DIRECTORY = planner.DEFAULT_MATRIX.parent
 IDENTITIES = DIRECTORY / 'native-identities.json'
@@ -204,6 +206,106 @@ def validate(matrix, budget, native, jobs, revision=None):
     return pending
 
 
+def screenshot_digest(root, cell):
+    width, height = cell['width'], cell['height']
+    header = f'P6\n{width} {height}\n255\n'.encode('ascii')
+    size = len(header) + width * height * 3
+    screenshot = far.read(root, 'cells/' + cell['id'] + '.ppm', size)
+    if not screenshot.startswith(header) or len(screenshot) != size:
+        raise ValueError('invalid pose screenshot')
+    return far.digest(screenshot)
+
+
+def observe(root, job, budget, build):
+    cell = job['cell']
+    paths = launcher.paths(root, cell)
+    snapshots = {key: far.read(root, paths[key].relative_to(root).as_posix(),
+                               runner.MAX_FILE_BYTES if key == 'receipt' else runner.MAX_CAPTURE_BYTES)
+                 for key in ('capture', 'retained', 'receipt')}
+    proof = launcher.custody(root, cell, snapshots)
+    receipt = far.decode(snapshots['receipt'])
+    client = proof['client']
+    argv, _, overrides = job['request']
+    if (client.get('build_revision') != build['revision']
+            or client['sha256'] != build['client_sha256']
+            or client['build_manifest_sha256'] != build['build_manifest_sha256']
+            or client.get('systems_config_sha256') != build['systems_config_sha256']
+            or proof['systems_config']['sha256'] != build['systems_config_sha256']
+            or proof['systems_config']['path'] != overrides['cli:--systems-config']
+            or receipt['command'] != argv or receipt['client_path'] != argv[0]
+            or receipt['runtime_root'] != argv[argv.index('--runtime-root') + 1]
+            or receipt['save_root'] != argv[argv.index('--save-root') + 1]):
+        raise ValueError('wrong command or native build')
+    data = far.decode(snapshots['capture'])
+    effective = data['settings']['effective_render']
+    if (effective['window_mode'] != 'headless' or effective['window_visible'] is not False
+            or data['debug_overrides'] != dict(active=overrides, declared=overrides)):
+        raise ValueError('wrong visibility or render overrides')
+    observed = world_identity(data['workload'])
+    if (observed != world_identity(job['world'])
+            or data['world_content_identity'] != observed['content_identity']):
+        raise ValueError('capture world identity mismatch')
+    source = job['source']
+    path = far.ROOT / source['script'] if source else None
+    if source and far.digest(data['workload']['script'].encode('utf-8')) != source['script_sha256']:
+        raise ValueError('embedded script digest mismatch')
+    if 'world' in cell:
+        far.validate_capture(data, budget, cell, job['world'], path)
+    else:
+        pose = cell['pose']
+        capture.validate(data, argparse.Namespace(
+            position=[pose[k] for k in ('x', 'y', 'z')] if pose else None,
+            yaw=pose and pose['yaw'], pitch=pose and pose['pitch'],
+            tod=pose and cell['time_of_day'], fov=pose and runner.EXPECTED_FOV,
+            profile=cell['profile'], width=cell['width'], height=cell['height'],
+            warmup_frames=cell['warmup_frames'], frames=cell['measured_frames'],
+            workload_kind=qm.scripted_kind(cell) or cell['kind'], traversal=path,
+            graphics_preset=cell['graphics_preset'], qualified_renderer=runner.CANONICAL_RENDERER,
+            require_geometry=bool(pose), require_settled=bool(pose), require_camera_chunk=bool(pose),
+            require_controller=False, require_distinct_controller=False,
+            require_checkpoint='checkpoint' in job['plan']))
+    row = dict(capture_sha256=far.digest(snapshots['capture']), receipt_sha256=proof['receipt_sha256'])
+    if 'checkpoint' in job['plan']:
+        row['checkpoint'] = data['workload']['checkpoint']
+    measured = None
+    if cell['workload'] in VIEWS:
+        row['screenshot_sha256'] = screenshot_digest(root, cell)
+        camera = data['camera']
+        measured = dict(zip(qm.POSE_KEYS, map(float, [*camera['position'], camera['yaw'], camera['pitch']])))
+        if camera_values(measured) != camera_values(cell['pose']):
+            raise ValueError('native camera differs from recording request')
+    return row, measured, observed
+
+
+def ingest(root, jobs, matrix, budget, build):
+    matrix = copy.deepcopy(matrix)
+    cells, poses, worlds = {}, {}, {}
+    for name, job in jobs.items():
+        try:
+            row, pose, world = observe(root, job, budget, build)
+        except (ValueError, KeyError, OSError, TypeError) as error:
+            raise ValueError(f'{name}: {error}') from error
+        cells[name] = row
+        cell = job['cell']
+        if pose and poses.setdefault(cell['workload'], pose) != pose:
+            raise ValueError('native cameras disagree: ' + name)
+        if 'world' in cell and worlds.setdefault(cell['world'], world) != world:
+            raise ValueError('native worlds disagree: ' + name)
+    for view in matrix['workloads']:
+        key = view['id']
+        if key in VIEWS:
+            if key not in SCENES:
+                view['pose'] = poses[key]
+            view['pose_provenance'] = provenance(cells, key)
+    qm.validate_matrix(matrix)
+    native = dict(schema=SCHEMA, poses=poses, worlds=worlds,
+                  run=dict(build, cells=cells, cells_sha256=identity(cells), matrix_sha256=identity(matrix),
+                           far_matrix_sha256=identity(budget)))
+    if validate(matrix, budget, native, jobs, build['revision']):
+        raise ValueError('incomplete native recording')
+    return matrix, native
+
+
 def native_build(args, client, runtime, budget):
     manifest = runner.load_build_manifest(args.build_manifest)
     if (not manifest or not args.expected_revision or manifest.get('revision') != args.expected_revision
@@ -221,9 +323,13 @@ def native_build(args, client, runtime, budget):
     return manifest, build
 
 
+def publish(path, value):
+    process.atomic_write(path, (json.dumps(value, indent=2, allow_nan=False) + '\n').encode('utf-8'))
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('mode', choices=('check', 'plan', 'record'), nargs='?', default='check')
+    parser.add_argument('mode', choices=('check', 'plan', 'record', 'ingest'), nargs='?', default='check')
     parser.add_argument('--out-dir', type=Path, help='Native evidence directory outside this checkout')
     parser.add_argument('--client', type=Path)
     parser.add_argument('--runtime-root', type=Path, default=far.ROOT)
@@ -233,28 +339,33 @@ def main(argv=None):
     try:
         if args.mode != 'check' and not args.out_dir:
             raise ValueError('supply --out-dir for the native run')
-        if args.mode == 'record' and not args.client:
+        if args.mode in ('record', 'ingest') and not args.client:
             raise ValueError('supply --client for the native run')
         root = launcher.outside_tree(args.out_dir) if args.out_dir else Path('evidence')
         client = process.resolve_path(args.client) if args.client else 'luminumbra_client_app'
         runtime = process.resolve_path(args.runtime_root)
         matrix, budget = qm.load_matrix(planner.DEFAULT_MATRIX), far.load_matrix()
         jobs = recipes(matrix, budget, load(DIRECTORY / 'recording-poses.json'), root, client, runtime)
-        if args.mode == 'record':
-            manifest, _ = native_build(args, client, runtime, budget)
-            root.mkdir(parents=True, exist_ok=False)
-            (root / 'cells').mkdir()
-            for name, job in jobs.items():
-                print('Recording ' + name, file=sys.stderr, flush=True)
-                errors = launcher.launch_request(
-                    root, job['cell'], job['request'], job['source'], client=client,
-                    runtime_root=runtime, build_manifest=manifest, timeout=runner.DEFAULT_TIMEOUT_SECONDS,
-                    preset=job['cell'].get('graphics_preset'))
-                if errors:
-                    raise ValueError(name + ': ' + ', '.join(errors))
-            print(json.dumps(dict(state='recorded', cells=len(jobs))))
-            return 0
-        native = load(IDENTITIES)
+        if args.mode in ('record', 'ingest'):
+            manifest, build = native_build(args, client, runtime, budget)
+            if args.mode == 'record':
+                root.mkdir(parents=True, exist_ok=False)
+                (root / 'cells').mkdir()
+                for name, job in jobs.items():
+                    print('Recording ' + name, file=sys.stderr, flush=True)
+                    errors = launcher.launch_request(
+                        root, job['cell'], job['request'], job['source'], client=client,
+                        runtime_root=runtime, build_manifest=manifest, timeout=runner.DEFAULT_TIMEOUT_SECONDS,
+                        preset=job['cell'].get('graphics_preset'))
+                    if errors:
+                        raise ValueError(name + ': ' + ', '.join(errors))
+                print(json.dumps(dict(state='recorded', cells=len(jobs))))
+                return 0
+            matrix, native = ingest(root, jobs, matrix, budget, build)
+            publish(planner.DEFAULT_MATRIX, matrix)
+            publish(IDENTITIES, native)
+        else:
+            native = load(IDENTITIES)
         pending = validate(matrix, budget, native, jobs, args.expected_revision)
         report = dict(state='pending_native' if pending else 'complete', pending=pending,
                       rendering=36, far_budget=32)

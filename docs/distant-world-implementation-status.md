@@ -284,8 +284,9 @@ matrices serve different purposes.
 - **36 rendering cells.** `tools/perf/qualification/matrix.json` crosses six
   fixed views and three traversals with both profiles and displays. Ground,
   high altitude and cave air need native pose confirmation. Forest, shoreline
-  and mountain vista lack recorded poses. Surface flight has a pinned script.
-  Cave walk and the edited-world tour lack canonical scripts and digests.
+  and mountain vista lack recorded poses. All three traversals have pinned scripts
+  and digests. The recording plan in `tools/perf/qualification/README.md`
+  includes all 36 cells and keeps unconfirmed poses pending.
   See `run_cell` and `aggregate` in `tools/perf/run_qualification.py` and
   `test_unconfirmed_authored_poses_are_reported_without_launch` in
   `tools/perf/test_run_qualification.py`.
@@ -293,8 +294,8 @@ matrices serve different purposes.
   use `tools/perf/qualification/far-budgets.json` for settled and traversal
   workloads across default, mountains, cave-dense and edited worlds, both
   profiles and both displays. The headless world test checks preset identities,
-  traversal clearance and live terrain changes. Edited measurements still lack
-  evidence of a committed edit and all-tier bake. The [budget runner](far-streaming-budgets.md)
+  traversal clearance and live terrain changes. `QualificationBake` checks
+  committed terrain readback and V1–V5 baking for the scripted edits. The [budget runner](far-streaming-budgets.md)
   can propose limits and check reviewed caps offline. Native measurements,
   owner review and requalification with the approved configuration remain pending.
 

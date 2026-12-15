@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Headless controls for native workload preparation and admission."""
 import contextlib
+import copy
 import hashlib
 import io
 import json
@@ -18,6 +19,7 @@ import render_contract
 import run_qualification as runner
 import test_render_contract as controls
 import validate_qualification as fixtures
+from test_run_far_budget import write_evidence
 
 
 class NativeFixtures(unittest.TestCase):
@@ -65,6 +67,8 @@ class FixtureAdmission(unittest.TestCase):
         self.budget = far_budget.load_matrix()
         self.candidates = fixtures.load(fixtures.DIRECTORY / 'recording-poses.json')
         self.jobs = self.expand()
+        self.build = dict(revision='1' * 40, client_sha256='a' * 64,
+                          build_manifest_sha256='b' * 64, systems_config_sha256='c' * 64)
 
     def expand(self):
         return fixtures.recipes(self.matrix, self.budget, self.candidates, self.root,
@@ -105,7 +109,7 @@ class FixtureAdmission(unittest.TestCase):
         native = dict(schema=fixtures.SCHEMA, poses=dict.fromkeys(fixtures.VIEWS),
                       worlds=dict.fromkeys(far_budget.WORLDS), run=None)
         with mock.patch.object(fixtures, 'IDENTITIES', self.root / 'pending.json'):
-            fixtures.IDENTITIES.write_text(json.dumps(native), encoding='utf-8')
+            fixtures.publish(fixtures.IDENTITIES, native)
             output = io.StringIO()
             with contextlib.redirect_stdout(output):
                 self.assertEqual(fixtures.main([]), 3)
@@ -137,6 +141,114 @@ class FixtureAdmission(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'noncanonical traversal'):
                     self.expand()
                 entry['script_sha256'] = cell['script_sha256']
+
+    def synthetic_run(self):
+        # Exercise real receipt, command, digest and matrix binding. Detailed per-frame
+        # checks have separate full-length synthetic controls in test_far_budget.
+        for key, job in self.jobs.items():
+            cell, world = job['cell'], job['world']
+            command, _, overrides = job['request']
+            workload = fixtures.world_identity(world)
+            if job['source']:
+                workload['script'] = (planner.ROOT / job['source']['script']).read_text(encoding='utf-8')
+            if 'checkpoint' in job['plan']:
+                workload['checkpoint'] = controls.checkpoint(job['manifest'], 400)
+            data = dict(settings=dict(effective_render=dict(window_mode='headless', window_visible=False)),
+                        debug_overrides=dict(active=overrides, declared=overrides), workload=workload,
+                        world_content_identity=workload['content_identity'])
+            if cell['workload'] in fixtures.VIEWS:
+                pose = cell['pose']
+                data['camera'] = dict(position=[pose[k] for k in ('x', 'y', 'z')],
+                                      yaw=pose['yaw'], pitch=pose['pitch'])
+            template = dict(cell, world=world['id'], workload='traversal' if job['source'] else 'settled')
+            paths, receipt = write_evidence(self.root, self.budget, template, world, data)
+            receipt['command'] = command
+            receipt['client'].update(build_revision=self.build['revision'], systems_config_sha256='c' * 64)
+            fixtures.publish(paths['receipt'], receipt)
+
+    def ingest(self):
+        with mock.patch.object(fixtures.capture, 'validate'), mock.patch.object(far_budget, 'validate_capture'), \
+                mock.patch.object(fixtures, 'screenshot_digest', return_value='d' * 64):
+            return fixtures.ingest(self.root, self.jobs, self.matrix, self.budget, self.build)
+
+    def test_complete_run_then_placeholder_stale_missing_and_invalid_bakes(self):
+        self.synthetic_run()
+        matrix, native = self.ingest()
+        self.assertFalse(fixtures.validate(matrix, self.budget, native, self.jobs))
+        self.assertTrue(all(qm.readiness(c, planner.ROOT)[0] == 'ready' for c in qm.cells(matrix)))
+        with self.assertRaisesRegex(ValueError, 'revision'):
+            fixtures.validate(matrix, self.budget, native, self.jobs, '2' * 40)
+        bad = copy.deepcopy(native)
+        bad['worlds']['edited'] = None
+        self.assertEqual(fixtures.validate(matrix, self.budget, bad, self.jobs), ['world/edited'])
+        bad['worlds']['edited'] = dict(native['worlds']['edited'], content_identity='0')
+        with self.assertRaisesRegex(ValueError, 'stale'):
+            fixtures.validate(matrix, self.budget, bad, self.jobs)
+        bad = copy.deepcopy(native)
+        bad['poses']['forest-settled']['x'] += 1
+        with self.assertRaisesRegex(ValueError, 'stale'):
+            fixtures.validate(matrix, self.budget, bad, self.jobs)
+        name = 'edited.quality.3840x1600.traversal'
+        for mutate in (lambda c: c.pop('checkpoint'),
+                       lambda c: c['checkpoint'].update(committed=False),
+                       lambda c: c['checkpoint'].update(frame=2200),
+                       lambda c: c['checkpoint'].update(edit_tick=0),
+                       lambda c: c['checkpoint'].update(previous_generation=3),
+                       lambda c: c['checkpoint']['tiers'].pop(),
+                       lambda c: c['checkpoint']['tiers'][0].update(generation=1),
+                       lambda c: c['checkpoint']['tiers'][2].update(tiles=0),
+                       lambda c: c['checkpoint']['tiers'][4].update(digest='fnv1a64:' + '1' * 16)):
+            bad = copy.deepcopy(native)
+            mutate(bad['run']['cells'][name])
+            with self.assertRaises(ValueError):
+                fixtures.validate(matrix, self.budget, bad, self.jobs)
+        del native['run']['cells'][name]
+        with self.assertRaisesRegex(ValueError, 'native cells'):
+            fixtures.validate(matrix, self.budget, native, self.jobs)
+
+    def test_ingestion_publishes_only_after_all_cells_validate(self):
+        self.synthetic_run()
+        matrix = self.root / 'matrix.json'
+        native = self.root / 'native-identities.json'
+        fixtures.publish(matrix, self.matrix)
+        fixtures.publish(native, fixtures.load(fixtures.IDENTITIES))
+        before = [path.read_bytes() for path in (matrix, native)]
+        args = ['ingest', '--client', str(self.root / 'client'), '--out-dir', str(self.root),
+                '--runtime-root', str(self.root / 'runtime'), '--expected-revision', self.build['revision']]
+        last = list(self.jobs.values())[-1]
+        retained = fixtures.launcher.paths(self.root, last['cell'])['retained']
+        original = retained.read_bytes()
+        retained.write_bytes(original + b' ')
+        output = io.StringIO()
+        with contextlib.ExitStack() as stack:
+            for patch in (mock.patch.object(fixtures, 'IDENTITIES', native),
+                          mock.patch.object(planner, 'DEFAULT_MATRIX', matrix),
+                          mock.patch.object(fixtures, 'native_build', return_value=({}, self.build)),
+                          mock.patch.object(fixtures, 'screenshot_digest', return_value='d' * 64),
+                          mock.patch.object(fixtures.capture, 'validate'),
+                          mock.patch.object(far_budget, 'validate_capture'),
+                          contextlib.redirect_stdout(output), contextlib.redirect_stderr(io.StringIO())):
+                stack.enter_context(patch)
+            self.assertEqual(fixtures.main(args), 1)
+            self.assertEqual(before, [path.read_bytes() for path in (matrix, native)])
+            retained.write_bytes(original)
+            self.assertEqual(fixtures.main(args), 0)
+            self.assertEqual(json.loads(output.getvalue())['state'], 'complete')
+            self.assertEqual(fixtures.main(['check', '--expected-revision', self.build['revision']]), 0)
+            self.assertEqual(fixtures.main(['check', '--expected-revision', '3' * 40]), 1)
+
+    def test_ingest_refuses_wrong_build_and_changed_capture(self):
+        self.synthetic_run()
+        build = self.build.copy()
+        self.build.update(revision='2' * 40)
+        with self.assertRaisesRegex(ValueError, 'wrong command or native build'):
+            self.ingest()
+        self.build = build
+        first = next(iter(self.jobs.values()))
+        path = fixtures.launcher.paths(self.root, first['cell'])['capture']
+        path.write_bytes(path.read_bytes() + b' ')
+        with self.assertRaisesRegex(ValueError, 'hash mismatch'):
+            self.ingest()
 
 
 if __name__ == '__main__':

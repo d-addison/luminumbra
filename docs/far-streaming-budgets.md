@@ -79,14 +79,15 @@ The complete matrix and its digest accompany the evidence index.
 The v2 matrix requires a boolean `content_identity_placeholder` for every
 world. A verified terrain hash can be any canonical unsigned 64-bit decimal
 string, including `"0"` or `"1"`. A placeholder requires a `blocked_by` reason.
-All four worlds have verified native identities and pinned scripts. See
+All four worlds have headless terrain identity checks and pinned scripts. See
 the fixture provenance in `tools/perf/fixtures/far-worlds.md` for the seed,
 camera checks and edit recipe. Both edited workloads apply all 28 live edits
-and require current all-tier coverage after the last edit. The settled run
+and require current all-tier coverage after the measured commit and bake. The settled run
 keeps the scripted setup in the cold/settling phase and measures the final
 240 stationary frames with settled coverage and empty queues. The traversal
-measures all 1800 ticks. Neither run establishes committed authority or
-all-tier bake persistence. The acceptance reader still requires issue #132.
+measures all 1800 ticks. Each checkpoint verifies a committed edit and an
+in-memory bake of every tier. Native identity recording and validation are
+documented in `tools/perf/qualification/README.md`.
 Missing inputs or dependencies produce incomplete cells. The runner refuses
 malformed inputs, paths that escape the root and identity mismatches. Missing
 measurements never appear as measured zeros.
