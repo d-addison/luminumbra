@@ -2431,12 +2431,6 @@ TEST_P(SavedWorldPresetTest, InvalidLivePlantRefusesBeforeAnySnapshotPayloadWrit
     ASSERT_NO_FATAL_FAILURE(PreparePendingSnapshot(session, chunk, true));
     auto plants = session.GetRegistry().view<C::PlantTag, C::PlantGenomeComponent>();
     ASSERT_NE(plants.begin(), plants.end());
-#ifdef LUMINUMBRA_LEGACY_PLANT_STORAGE
-    plants.get<C::PlantGenomeComponent>(*plants.begin()).genes[0] =
-        std::numeric_limits<float>::infinity();
-    const PendingSnapshotState pending(session);
-    const RetainedCreationState retained(session);
-#else
     const PendingSnapshotState pending(session);
     const RetainedCreationState retained(session);
     const auto plant = *plants.begin();
@@ -2444,18 +2438,15 @@ TEST_P(SavedWorldPresetTest, InvalidLivePlantRefusesBeforeAnySnapshotPayloadWrit
     const auto original = gene;
     gene = std::numeric_limits<float>::infinity();
     EXPECT_THROW((void)session.ComputePlantSubHash(), std::invalid_argument);
-#endif
     const auto disk = SavedPresetTestDiskBytes(Root().path());
     const auto destination = Root().path() / "invalid-live-plant";
     EXPECT_FALSE(session.SaveWorldStateTo(destination));
     EXPECT_FALSE(fs::exists(destination));
     EXPECT_FALSE(session.SaveWorldState());
-#ifndef LUMINUMBRA_LEGACY_PLANT_STORAGE
     ASSERT_TRUE(session.GetRegistry().valid(plant));
     auto& retained_gene = plants.get<C::PlantGenomeComponent>(plant).genes[0];
     ASSERT_EQ(retained_gene, std::numeric_limits<float>::infinity());
     retained_gene = original;
-#endif
     retained.ExpectUnchanged(session);
     pending.ExpectUnchanged(session, *chunk);
     EXPECT_EQ(SavedPresetTestDiskBytes(Root().path()), disk);
@@ -2486,11 +2477,7 @@ TEST_P(SavedWorldPresetTest, InvalidPlantProjectionRefusesAllLoadPathsWithoutAdo
                             : entry == 1 ? session.LoadWorldFrom(world_id, Root().path())
                                          : session.LoadWorldStateFrom(save);
         EXPECT_FALSE(loaded);
-#ifdef LUMINUMBRA_LEGACY_PLANT_STORAGE
-        EXPECT_NE(session.GetWorldOpenError().find("invalid plant component"), std::string::npos);
-#else
         EXPECT_NE(session.GetWorldOpenError().find("Corrupt plant authority:"), std::string::npos);
-#endif
         retained.ExpectUnchanged(session);
         pending.ExpectUnchanged(session, *chunk);
         EXPECT_EQ(SavedPresetTestDiskBytes(Root().path()), disk);
@@ -2518,14 +2505,10 @@ TEST_P(SavedWorldPresetTest, GenericPartialPlantRecordsRefuseAllLoadPathsBeforeA
                    (component.type == "PlantGenome" && (mask & 2u) == 0) ||
                    (component.type == "PlantGrowth" && (mask & 4u) == 0);
         });
-#ifdef LUMINUMBRA_LEGACY_PLANT_STORAGE
-        ASSERT_TRUE(P::WorldSaveService::save_plant_entities(snapshot, save));
-#else
         EXPECT_FALSE(P::WorldSaveService::save_plant_entities(snapshot, save));
         ASSERT_TRUE(P::WorldSaveService::write_file_durably(
             P::WorldSaveService::plant_entities_path(save),
             Luminumbra::Ecs::SerializeEntityRegistrySnapshotJson(snapshot)));
-#endif
         const auto disk = SavedPresetTestDiskBytes(Root().path());
         for (int entry = 0; entry < 3; ++entry) {
             SCOPED_TRACE(entry);
@@ -2533,11 +2516,7 @@ TEST_P(SavedWorldPresetTest, GenericPartialPlantRecordsRefuseAllLoadPathsBeforeA
                                 : entry == 1 ? session.LoadWorldFrom(world_id, Root().path())
                                              : session.LoadWorldStateFrom(save);
             EXPECT_FALSE(loaded);
-#ifdef LUMINUMBRA_LEGACY_PLANT_STORAGE
-            EXPECT_NE(session.GetWorldOpenError().find("invalid plant snapshot"),
-#else
             EXPECT_NE(session.GetWorldOpenError().find("Corrupt plant authority:"),
-#endif
                       std::string::npos);
             retained.ExpectUnchanged(session);
             pending.ExpectUnchanged(session, *chunk);
@@ -4319,22 +4298,6 @@ TEST(GameSessionHeadlessWorldTest, ExplicitlyDisabledKeepsLegacyMetadataBytesAnd
     const auto path = session.GetWorldSaveDir() / "world_info.json";
     const auto& m = session.GetMetadata();
     // Clock keys remain absent; the preset marker and identity apply to every new world.
-#ifdef LUMINUMBRA_LEGACY_PLANT_STORAGE
-    const nlohmann::json legacy = {
-        {"container_version", 2},
-        {"terrainGenerationRevision", 1},
-        {"presetFormat", 1},
-        {"presetIdentity",
-         P::StableChecksum(
-             nlohmann::json::parse(ReadClockTestFile(session.GetWorldSaveDir() / "preset.json"))
-                 .dump())},
-        {"name", m.name},
-        {"seed", m.seed},
-        {"worldType", m.worldType},
-        {"creationTime", m.creationTime},
-        {"spawnPoint", {{"x", m.spawnPoint.x}, {"y", m.spawnPoint.y}, {"z", m.spawnPoint.z}}},
-        {"waterSimCursor", std::size_t{0}}};
-#else
     nlohmann::json expected = {
         {"container_version", P::WorldSaveService::kIndexedMetadataVersion},
         {"snapshotFormat", 1},
@@ -4352,13 +4315,6 @@ TEST(GameSessionHeadlessWorldTest, ExplicitlyDisabledKeepsLegacyMetadataBytesAnd
         {"creationTime", m.creationTime},
         {"spawnPoint", {{"x", m.spawnPoint.x}, {"y", m.spawnPoint.y}, {"z", m.spawnPoint.z}}},
         {"waterSimCursor", std::size_t{0}}};
-#endif
-#ifdef LUMINUMBRA_LEGACY_PLANT_STORAGE
-    const auto before = legacy.dump(4) + "\n";
-    std::ofstream(path, std::ios::binary | std::ios::trunc) << before;
-    ASSERT_TRUE(session.LoadWorld(m.worldId));
-    EXPECT_EQ(session.GetRenderCalendar(), Luminumbra::world::WorldCalendar::Legacy());
-#else
     if (m.seedConversionVersion != 0) {
         expected["seedConversionVersion"] = m.seedConversionVersion;
         expected["resolvedSeed"] = m.resolvedSeed;
@@ -4367,7 +4323,6 @@ TEST(GameSessionHeadlessWorldTest, ExplicitlyDisabledKeepsLegacyMetadataBytesAnd
     ASSERT_EQ(ReadClockTestFile(path), before);
     ASSERT_TRUE(session.LoadWorld(m.worldId));
     EXPECT_EQ(session.GetRenderCalendar(), Luminumbra::world::WorldCalendar{});
-#endif
     for (int i = 0; i < 10; ++i)
         session.TickSimulation(session.GetSimulationClock().fixed_dt());
     EXPECT_EQ(session.FoldClockIntoEcologyHash("legacy-ecology"), "legacy-ecology");
@@ -5810,10 +5765,6 @@ TEST(GameSessionHeadlessWorldTest, IdleRetentionUsesWorkRegardlessOfStreamedResi
     staged.mark_edited(edited, WorldClock{});
     staged.mark_edited(resident, WorldClock{});
     staged.mark_edited(loading, WorldClock{});
-#ifdef LUMINUMBRA_LEGACY_PLANT_STORAGE
-    std::uint64_t plant_id = 0;
-    ASSERT_TRUE(staged.allocate_persistent_id(plant_id));
-#endif
     // Stage just before retention without advancing thousands of simulation ticks.
     const WorldClock before_idle(ActiveRegionLedger::kIdleEvictionTicks - 1);
     staged.schedule(before_idle, std::span<const Luminumbra::Vec3>{});
@@ -5829,22 +5780,14 @@ TEST(GameSessionHeadlessWorldTest, IdleRetentionUsesWorkRegardlessOfStreamedResi
         current->SetReplicatedSimulationAnchors({});
         // A dormant runtime plant owns its region even without pending growth work.
         auto& registry = current->GetRegistry();
-#ifdef LUMINUMBRA_LEGACY_PLANT_STORAGE
-        const auto plant = registry.create();
-        registry.emplace<Luminumbra::Components::PlantTag>(plant);
-#else
         // Issue the identity after loading so the saved empty roster and ledger agree.
         const auto plant =
             ClockTestPlant(registry, {plant_owner.x * 32.0f + 8, 0, plant_owner.z * 32.0f + 8});
         const auto plant_id = registry.get<C::SimulationIdentityComponent>(plant).id;
-#endif
         registry.emplace<Luminumbra::Components::PlantRegionComponent>(
             plant,
             Luminumbra::Components::PlantRegionComponent{
                 plant_id, plant_owner.x, plant_owner.z, 0});
-#ifdef LUMINUMBRA_LEGACY_PLANT_STORAGE
-        registry.emplace<Luminumbra::Components::SimulationIdentityComponent>(plant, plant_id);
-#endif
     }
 
     for (const auto key : {resident, pristine, loading, pristine_loading}) {
@@ -6406,11 +6349,7 @@ void EnableSnapshotSession(GameSession& session, const HeadlessRoot& root, JobSy
 
 } // namespace
 
-#ifdef LUMINUMBRA_LEGACY_PLANT_STORAGE
-TEST(GameSessionHeadlessWorldTest, SnapshotFlagOnSaveWritesIndexAndMarkerAndFlagOffDoesNot) {
-#else
 TEST(GameSessionHeadlessWorldTest, SnapshotBothModesWriteIndexAndMarker) {
-#endif
     const HeadlessRoot root;
     JobSystem jobs;
     jobs.startup(1);
@@ -6441,19 +6380,11 @@ TEST(GameSessionHeadlessWorldTest, SnapshotBothModesWriteIndexAndMarker) {
     ASSERT_TRUE(plain.CreateWorld("Snapshot off", "1337", "default"));
     ASSERT_TRUE(plain.SaveWorldState());
     const auto plain_save = plain.GetWorldSaveDir();
-#ifdef LUMINUMBRA_LEGACY_PLANT_STORAGE
-    EXPECT_FALSE(P::snapshot_index_exists(plain_save));
-    EXPECT_FALSE(fs::exists(P::journal_directory(plain_save)));
-    const auto plain_info =
-        nlohmann::json::parse(ReadClockTestFile(plain_save / "world_info.json"));
-    EXPECT_FALSE(plain_info.contains("snapshotFormat"));
-#else
     EXPECT_TRUE(P::snapshot_index_exists(plain_save));
     EXPECT_FALSE(fs::exists(P::journal_directory(plain_save)));
     const auto plain_info =
         nlohmann::json::parse(ReadClockTestFile(plain_save / "world_info.json"));
     EXPECT_EQ(plain_info.at("snapshotFormat"), 1);
-#endif
 }
 
 TEST(GameSessionHeadlessWorldTest, SnapshotReloadRoundTripsAndEachSaveBumpsGeneration) {
@@ -6583,22 +6514,12 @@ TEST(GameSessionHeadlessWorldTest, SnapshotTamperedMemberIsRefused) {
     }
     GameSession legacy;
     EnableSnapshotSession(legacy, root, jobs);
-#ifdef LUMINUMBRA_LEGACY_PLANT_STORAGE
-    (void)legacy.LoadWorld(worldId);
-    EXPECT_NE(legacy.GetWorldOpenError().find("inconsistent snapshot"), std::string::npos);
-#else
     EXPECT_FALSE(legacy.LoadWorld(worldId));
     EXPECT_EQ(legacy.GetWorldOpenError(),
               "Corrupt plant authority: missing or inconsistent indexed plant member.");
-#endif
 }
 
-#ifdef LUMINUMBRA_LEGACY_PLANT_STORAGE
-TEST(GameSessionHeadlessWorldTest,
-     SnapshotLegacyWorldWithoutIndexOrMarkerLoadsAndUpgradesOnFirstFlagOnSave) {
-#else
 TEST(GameSessionHeadlessWorldTest, SnapshotPlantV2OpensInBothRegionModes) {
-#endif
     const HeadlessRoot root;
     JobSystem jobs;
     jobs.startup(1);
@@ -6610,11 +6531,7 @@ TEST(GameSessionHeadlessWorldTest, SnapshotPlantV2OpensInBothRegionModes) {
     ASSERT_TRUE(owner.SaveWorldState());
     const auto save = owner.GetWorldSaveDir();
     const auto worldId = owner.GetMetadata().worldId;
-#ifdef LUMINUMBRA_LEGACY_PLANT_STORAGE
-    EXPECT_FALSE(P::snapshot_index_exists(save));
-#else
     EXPECT_TRUE(P::snapshot_index_exists(save));
-#endif
     GameSession legacy;
     EnableSnapshotSession(legacy, root, jobs);
     ASSERT_TRUE(legacy.LoadWorld(worldId));
@@ -7154,11 +7071,7 @@ TEST(GameSessionHeadlessWorldTest, WaterOnlySaveWithRegionsOffKeepsDigestThrough
     ASSERT_TRUE(owner.SaveWorldState());
     const auto save = owner.GetWorldSaveDir();
     const auto world_id = owner.GetMetadata().worldId;
-#ifdef LUMINUMBRA_LEGACY_PLANT_STORAGE
-    ASSERT_FALSE(P::snapshot_index_exists(save));
-#else
     ASSERT_TRUE(P::snapshot_index_exists(save));
-#endif
     EXPECT_EQ(chunk->sdf_provenance(), Luminumbra::ChunkSdfProvenance::GeneratedCurrentParams);
     EXPECT_FALSE(chunk->has_terrain_authority());
     EXPECT_EQ(Digest(save, key, {chunk}), digest);
@@ -7222,14 +7135,12 @@ TEST(GameSessionHeadlessWorldTest, LegacyEvolvedWaterOnGeneratedChunkSurvivesReg
     chunk->water_depth_mm.assign(64, 123);
     chunk->water_bed_mm.assign(64, 0);
     chunk->water_edge_flux.assign(128, 0);
-#ifndef LUMINUMBRA_LEGACY_PLANT_STORAGE
     // Indexed regional admission requires a complete column to promote unowned water.
     chunk->current_water_resolution.store(8);
     chunk->water_level_data.assign(64, 0.123f);
     chunk->water_flow_data.assign(64, Luminumbra::Vec2(0.0f));
     chunk->water_sim_terrain_height.assign(64, 0.0f);
     chunk->water_rest_level.assign(64, 0.123f);
-#endif
     chunk->has_water_sim.store(true);
     // No water-state mark: this fixture is the old record shape, water without its flag.
     chunk->mark_dirty_for_save();
@@ -7237,11 +7148,7 @@ TEST(GameSessionHeadlessWorldTest, LegacyEvolvedWaterOnGeneratedChunkSurvivesReg
     ASSERT_TRUE(owner.SaveWorldState());
     const auto save = owner.GetWorldSaveDir();
     const auto worldId = owner.GetMetadata().worldId;
-#ifdef LUMINUMBRA_LEGACY_PLANT_STORAGE
-    ASSERT_FALSE(P::snapshot_index_exists(save));
-#else
     ASSERT_TRUE(P::snapshot_index_exists(save));
-#endif
     const auto evolved = chunk->water_depth_mm;
     {
         // The legacy record carries the water but not the edited flag.
@@ -7254,11 +7161,7 @@ TEST(GameSessionHeadlessWorldTest, LegacyEvolvedWaterOnGeneratedChunkSurvivesReg
         EXPECT_FALSE(legacy->has_water_authority());
         EXPECT_EQ(legacy->water_depth_mm, evolved);
     }
-#ifdef LUMINUMBRA_LEGACY_PLANT_STORAGE
-    GameSession upgraded{kLegacyCadenceProfile, GameSession::AuthorityProfileTestOnly{}};
-#else
     GameSession upgraded;
-#endif
     EnableSnapshotSession(upgraded, root, jobs);
     ASSERT_TRUE(upgraded.LoadWorld(worldId));
     const auto adopted = upgraded.GetWorldSystem()->find_streamed_chunk(distant);
@@ -7272,11 +7175,7 @@ TEST(GameSessionHeadlessWorldTest, LegacyEvolvedWaterOnGeneratedChunkSurvivesReg
     ASSERT_NE(indexed.chunk, nullptr);
     EXPECT_TRUE(indexed.chunk->has_water_authority());
     EXPECT_EQ(indexed.chunk->water_depth_mm, evolved);
-#ifdef LUMINUMBRA_LEGACY_PLANT_STORAGE
-    GameSession reopened{kLegacyCadenceProfile, GameSession::AuthorityProfileTestOnly{}};
-#else
     GameSession reopened;
-#endif
     EnableSnapshotSession(reopened, root, jobs);
     ASSERT_TRUE(reopened.LoadWorld(worldId));
     ASSERT_TRUE(reopened.GetWorldSystem()->restore_authoritative_chunk(distant));
@@ -11374,18 +11273,6 @@ TEST(GameSessionHeadlessWorldTest, DisabledActivationKeepsExactSaveTree) {
     ASSERT_TRUE(source.CreateWorld("Disabled activation", "1337", "default"));
     ASSERT_TRUE(source.SaveWorld());
     const auto save = source.GetWorldSaveDir();
-#ifdef LUMINUMBRA_LEGACY_PLANT_STORAGE
-    const auto original = SavedPresetTestDiskBytes(save);
-    ASSERT_TRUE(loaded.LoadWorld(source.GetMetadata().worldId)) << loaded.GetWorldOpenError();
-    ASSERT_TRUE(loaded.SaveWorld());
-    EXPECT_EQ(SavedPresetTestDiskBytes(save), original);
-    ASSERT_TRUE(loaded.LoadWorldStateFrom(save));
-    const auto state_save = root.path() / "disabled-state";
-    ASSERT_TRUE(source.SaveWorldStateTo(state_save));
-    const auto state_original = SavedPresetTestDiskBytes(state_save);
-    ASSERT_TRUE(loaded.SaveWorldStateTo(state_save));
-    EXPECT_EQ(SavedPresetTestDiskBytes(state_save), state_original);
-#else
     // The transaction index advances its generation even for an identical payload.
     const auto payloads = [](const fs::path& dir) {
         auto tree = SavedPresetTestDiskBytes(dir);
@@ -11402,7 +11289,6 @@ TEST(GameSessionHeadlessWorldTest, DisabledActivationKeepsExactSaveTree) {
     const auto state_original = payloads(state_save);
     ASSERT_TRUE(loaded.SaveWorldStateTo(state_save));
     EXPECT_EQ(payloads(state_save), state_original);
-#endif
     for (int step = 0; step < 3; ++step) {
         ASSERT_NO_FATAL_FAILURE(TickOnce(source));
         ASSERT_NO_FATAL_FAILURE(TickOnce(loaded));
@@ -11410,20 +11296,12 @@ TEST(GameSessionHeadlessWorldTest, DisabledActivationKeepsExactSaveTree) {
     const auto continued = root.path() / "disabled-continued";
     ASSERT_TRUE(source.SaveWorldStateTo(state_save));
     ASSERT_TRUE(loaded.SaveWorldStateTo(continued));
-#ifdef LUMINUMBRA_LEGACY_PLANT_STORAGE
-    EXPECT_EQ(SavedPresetTestDiskBytes(continued), SavedPresetTestDiskBytes(state_save));
-#else
     EXPECT_EQ(payloads(continued), payloads(state_save));
-#endif
     for (const auto& directory : {save, state_save, continued}) {
         EXPECT_FALSE(fs::exists(P::WorldSaveService::field_pages_path(directory)));
         EXPECT_FALSE(fs::exists(directory / "chunks/region/active-regions.arl"));
-#ifdef LUMINUMBRA_LEGACY_PLANT_STORAGE
-        EXPECT_FALSE(P::snapshot_index_exists(directory));
-#else
         EXPECT_TRUE(P::snapshot_index_exists(directory));
         EXPECT_TRUE(P::WorldSaveService::validate_save(directory));
-#endif
     }
 }
 
@@ -16450,12 +16328,8 @@ void CheckFoliageConsumerRollback(bool standard_exception,
         ASSERT_TRUE(ledger.allocate_persistent_id(parent_id));
     }
     ASSERT_NO_FATAL_FAILURE(LoadScheduledFieldFixture(session, root, jobs, ledger, {}));
-#ifdef LUMINUMBRA_LEGACY_PLANT_STORAGE
-    const auto plant = ClockTestPlant(session.GetRegistry(), {32.0f, 0.0f, 32.0f});
-#else
     const auto plant =
         ClockTestPlant(session.GetRegistry(), {32.0f, 0.0f, 32.0f}, first_id ? 0 : parent_id);
-#endif
     session.GetRegistry().emplace<C::PlantRegionComponent>(
         plant, C::PlantRegionComponent{parent_id, 0, 0, std::uint64_t{31}});
     auto& growth = session.GetRegistry().get<C::PlantGrowthComponent>(plant);
@@ -16632,11 +16506,7 @@ void CheckFoliageCallbacks(bool birth, int failure) {
     ASSERT_NO_FATAL_FAILURE(LoadScheduledFieldFixture(session, root, jobs, ledger, {}));
     const auto plant = ClockTestPlant(session.GetRegistry(), {32.0f, 0.0f, 32.0f});
     if (birth) {
-#ifdef LUMINUMBRA_LEGACY_PLANT_STORAGE
-        const auto parent = ClockTestPlant(session.GetRegistry(), {34.0f, 0.0f, 32.0f});
-#else
         const auto parent = ClockTestPlant(session.GetRegistry(), {34.0f, 0.0f, 32.0f}, parent_id);
-#endif
         session.GetRegistry().emplace<C::PlantRegionComponent>(
             parent, C::PlantRegionComponent{parent_id, 0, 0, std::uint64_t{31}});
         session.GetRegistry().get<C::PlantGrowthComponent>(parent).stage =
@@ -16791,15 +16661,11 @@ void CheckIndependentFoliageParticipant(bool complete) {
     ASSERT_NO_FATAL_FAILURE(LoadScheduledFieldFixture(session, root, jobs, ledger, {}));
     for (int index = 0; index < 2; ++index) {
         const auto entity = session.GetRegistry().create();
-#ifdef LUMINUMBRA_LEGACY_PLANT_STORAGE
-        session.GetRegistry().emplace<Participant>(entity);
-#else
         auto& registry = session.GetRegistry();
         auto& source = registry.ctx().get<Foliage::PlantIdentitySource>();
         registry.emplace<C::SimulationIdentityComponent>(
             entity, Luminumbra::simulation::AllocateSimulationIdentity(*source.ledger).value());
         registry.emplace<Participant>(entity);
-#endif
         if (complete) {
             session.GetRegistry().emplace<C::TransformComponent>(entity).position = {
                 32.0f + static_cast<float>(index), 0.0f, 32.0f};
@@ -16930,11 +16796,7 @@ TEST(GameSessionHeadlessWorldTest, ExhaustedCallbackAllocatorStopsTheFrameAfterF
     ASSERT_TRUE(ledger.allocate_persistent_id(identity));
     ASSERT_NO_FATAL_FAILURE(ExhaustPersistentAllocator(ledger));
     ASSERT_NO_FATAL_FAILURE(LoadScheduledFieldFixture(session, root, jobs, ledger, {}));
-#ifdef LUMINUMBRA_LEGACY_PLANT_STORAGE
-    const auto plant = ClockTestPlant(session.GetRegistry(), {32.0f, 0.0f, 32.0f});
-#else
     const auto plant = ClockTestPlant(session.GetRegistry(), {32.0f, 0.0f, 32.0f}, identity);
-#endif
     int later_callbacks = 0;
     session.GetSimulationEventBus().subscribe([&](const auto&) {
         EXPECT_EQ(session.GetFoliageRegistryPublications(), 1u);
@@ -16974,11 +16836,7 @@ TEST(GameSessionHeadlessWorldTest, WaterObserverAllocatorChangesRefuseStaleFolia
     std::uint64_t parent_id = 0;
     ASSERT_TRUE(ledger.allocate_persistent_id(parent_id));
     ASSERT_NO_FATAL_FAILURE(LoadScheduledFieldFixture(session, root, jobs, ledger, {}));
-#ifdef LUMINUMBRA_LEGACY_PLANT_STORAGE
-    const auto plant = ClockTestPlant(session.GetRegistry(), {32.0f, 0.0f, 32.0f});
-#else
     const auto plant = ClockTestPlant(session.GetRegistry(), {32.0f, 0.0f, 32.0f}, parent_id);
-#endif
     session.GetRegistry().emplace<C::PlantRegionComponent>(
         plant, C::PlantRegionComponent{parent_id, 0, 0, std::uint64_t{31}});
     session.GetRegistry().get<C::PlantGrowthComponent>(plant).stage =
@@ -17019,11 +16877,7 @@ TEST(GameSessionHeadlessWorldTest, WaterObserverLatchedFaultAbortsFoliageAndRegi
     ASSERT_TRUE(ledger.allocate_persistent_id(identity));
     ASSERT_NO_FATAL_FAILURE(ExhaustPersistentAllocator(ledger));
     ASSERT_NO_FATAL_FAILURE(LoadScheduledFieldFixture(session, root, jobs, ledger, {}));
-#ifdef LUMINUMBRA_LEGACY_PLANT_STORAGE
-    ClockTestPlant(session.GetRegistry(), {32.0f, 0.0f, 32.0f});
-#else
     ClockTestPlant(session.GetRegistry(), {32.0f, 0.0f, 32.0f}, identity);
-#endif
     const auto plants = FoliageSnapshot(session.GetRegistry());
     const auto pages = session.GetFieldPages().serialize();
     const auto ages = session.GetActiveRegionLedger().energy_ages();
@@ -17215,12 +17069,10 @@ TEST(GameSessionHeadlessWorldTest, FoliageSelectionPreservesReferenceViewsAndSha
         // Overlapping and disjoint participant pools must share the same global
         // handle order, including the components copied along with participants.
         Foliage::stage_detail::Participants([&]<typename T> {
-#ifndef LUMINUMBRA_LEGACY_PLANT_STORAGE
             if constexpr (std::is_same_v<T, C::PlantTag>) {
                 ordered.push_back(ClockTestPlant(live, {}));
                 return;
             }
-#endif
             const auto entity = live.create();
             live.emplace<T>(entity);
             live.emplace<C::TransformComponent>(entity);
@@ -17992,11 +17844,7 @@ TEST(GameSessionHeadlessWorldTest, FoliageThawToReducedResumesWithoutAnyDueOwner
     ASSERT_TRUE(fields.set_soil({8, 8}, 0));
     ASSERT_NO_FATAL_FAILURE(LoadScheduledFieldFixture(session, root, jobs, ledger, fields));
     session.SetReplicatedSimulationAnchors({});
-#ifdef LUMINUMBRA_LEGACY_PLANT_STORAGE
-    const auto plant = ClockTestPlant(session.GetRegistry(), {8, 0, 8});
-#else
     const auto plant = ClockTestPlant(session.GetRegistry(), {8, 0, 8}, id);
-#endif
     session.GetRegistry().emplace<C::PlantRegionComponent>(plant, id, 0, 0, std::uint64_t{30});
     session.GetRegistry().get<C::PlantGrowthComponent>(plant).last_tick = 30;
     ASSERT_NE(ActiveRegionLedger::phase(kFieldOwner, 2), 31u % 4);
@@ -18738,22 +18586,11 @@ void CheckPlantOnlyPublicationDeadline(bool persistent, bool remove_plant) {
     ASSERT_TRUE(ledger.allocate_persistent_id(id));
     ASSERT_NO_FATAL_FAILURE(LoadScheduledFieldFixture(session, root, jobs, ledger, {}));
     auto& registry = session.GetRegistry();
-#ifdef LUMINUMBRA_LEGACY_PLANT_STORAGE
-    const auto parent = ClockTestPlant(registry, {});
-    // Place the annual across a boundary from its deterministic offspring.
-    // The Reduced destination is empty during preparation; the birth gives it
-    // its first persisted plant after live source/page admission has ended.
-    auto rng = luminumbra::core::DeterministicRng::seeded(
-        Foliage::kGerminationSeedOffset,
-        persistent ? id : Foliage::PlantSimulationId(registry, parent),
-        34);
-#else
     const auto parent = ClockTestPlant(registry, {}, id);
     // Place the annual across a boundary from its deterministic offspring.
     // The Reduced destination is empty during preparation; the birth gives it
     // its first persisted plant after live source/page admission has ended.
     auto rng = luminumbra::core::DeterministicRng::seeded(Foliage::kGerminationSeedOffset, id, 34);
-#endif
     const float angle = rng.next_unit() * 6.2831853f;
     const float radius = 1.0f + rng.next_unit() * 2.0f;
     const float dx = radius * Luminumbra::DeterministicMath::Cos(angle);
@@ -18905,12 +18742,8 @@ TEST(GameSessionHeadlessWorldTest, FoliageBetweenTickPlantsCannotSaveExpiredOwne
         auto& registry = session.GetRegistry();
         const auto plant = ClockTestPlant(
             registry,
-#ifdef LUMINUMBRA_LEGACY_PLANT_STORAGE
-            {static_cast<float>(owner.x * 512 + 8), 0, static_cast<float>(owner.z * 512 + 8)});
-#else
             {static_cast<float>(owner.x * 512 + 8), 0, static_cast<float>(owner.z * 512 + 8)},
             id);
-#endif
         auto& growth = registry.get<C::PlantGrowthComponent>(plant);
         growth.planted_tick = growth.last_tick = 32;
         if (persistent) {
@@ -18985,12 +18818,8 @@ TEST(GameSessionHeadlessWorldTest, EmptyPlantOnlyOwnerRetiresWhileAnotherOwnerPu
         auto& registry = session.GetRegistry();
         const auto plant = ClockTestPlant(
             registry,
-#ifdef LUMINUMBRA_LEGACY_PLANT_STORAGE
-            {static_cast<float>(owner.x * 512 + 8), 0, static_cast<float>(owner.z * 512 + 8)});
-#else
             {static_cast<float>(owner.x * 512 + 8), 0, static_cast<float>(owner.z * 512 + 8)},
             id);
-#endif
         if (persistent) {
             registry.emplace<C::PlantRegionComponent>(
                 plant, id, owner.x, owner.z, std::uint64_t{33});
@@ -19099,11 +18928,7 @@ void CheckPublishedFoliageFaultSave(bool standard_exception) {
     ASSERT_TRUE(ledger.allocate_persistent_id(identity));
     ASSERT_NO_FATAL_FAILURE(LoadScheduledFieldFixture(session, root, jobs, ledger, {}));
     auto& registry = session.GetRegistry();
-#ifdef LUMINUMBRA_LEGACY_PLANT_STORAGE
-    const auto plant = ClockTestPlant(registry, {8, 0, 8});
-#else
     const auto plant = ClockTestPlant(registry, {8, 0, 8}, identity);
-#endif
     registry.emplace<C::PlantRegionComponent>(
         plant, identity, kFieldOwner.x, kFieldOwner.z, std::uint64_t{31});
     int callbacks = 0;
@@ -19539,39 +19364,18 @@ void CheckPlantOnlyHistoryLoad(
     if (!empty) {
         const auto plant = ClockTestPlant(plants, position);
         plants.get<C::PlantGrowthComponent>(plant).last_tick = prior_tick;
-#ifdef LUMINUMBRA_LEGACY_PLANT_STORAGE
-        if (persistent) {
-            std::uint64_t id = 0;
-            ASSERT_TRUE(ledger.allocate_persistent_id(id));
-            plants.emplace<C::PlantRegionComponent>(plant, id, owner.x, owner.z, prior_tick);
-        }
-#else
         std::uint64_t id = 0;
         ASSERT_TRUE(ledger.allocate_persistent_id(id));
         plants.replace<C::SimulationIdentityComponent>(plant, id);
         if (persistent)
             plants.emplace<C::PlantRegionComponent>(plant, id, owner.x, owner.z, prior_tick);
-#endif
     }
     const auto input = root.path() / "plant-only-history";
     fs::create_directories(input);
     nlohmann::json metadata = {{"container_version", P::WorldSaveService::kContainerVersion},
                                {"terrainGenerationRevision", 1}};
     clock.write_metadata(metadata);
-#ifdef LUMINUMBRA_LEGACY_PLANT_STORAGE
-    auto snapshot = Foliage::BuildPlantEntitySnapshot(plants, persistent);
-    if (!persistent) {
-        if (!empty) {
-            snapshot.entities.front().components.push_back(
-                {"FuturePlantMetadata", {{"version", 1}}});
-        }
-        snapshot.entities.push_back(
-            {.entity_id = 1000, .name = "future-entity", .components = {}, .legacy_entity_id = 0});
-        Luminumbra::Ecs::SortEntityRegistrySnapshot(snapshot);
-    }
-#else
     auto snapshot = Foliage::BuildPlantEntitySnapshot(plants, ledger.next_persistent_id());
-#endif
     {
         P::WorldSaveService::SaveFactsScope facts(input);
         P::SaveTransaction transaction(
@@ -21924,21 +21728,10 @@ TEST(GameSessionHeadlessWorldTest, DormantHostProfileMatchesDevelWorldHashAndExa
         if (!entry.is_regular_file())
             continue;
         ++files;
-#ifdef LUMINUMBRA_LEGACY_PLANT_STORAGE
-        EXPECT_EQ(
-            ReadClockTestFile(entry.path()),
-            Luminumbra::TestSupport::ExpectedRegionMember(
-                entry.path().filename(), ReadClockTestFile(fixture / entry.path().filename())));
-#else
         EXPECT_EQ(ReadClockTestFile(entry.path()),
                   Luminumbra::TestSupport::ExpectedRegionMember(fixture, entry.path().filename()));
-#endif
     }
-#ifdef LUMINUMBRA_LEGACY_PLANT_STORAGE
-    EXPECT_EQ(files, 2u);
-#else
     EXPECT_EQ(files, 4u);
-#endif
     EXPECT_FALSE(fs::exists(P::WorldSaveService::active_regions_path(save)));
     const auto profile_save = root.path() / "profile-golden-save";
     ASSERT_TRUE(expected.SaveWorldStateTo(profile_save));
@@ -21948,21 +21741,10 @@ TEST(GameSessionHeadlessWorldTest, DormantHostProfileMatchesDevelWorldHashAndExa
             continue;
         }
         ++profile_files;
-#ifdef LUMINUMBRA_LEGACY_PLANT_STORAGE
-        EXPECT_EQ(
-            ReadClockTestFile(entry.path()),
-            Luminumbra::TestSupport::ExpectedRegionMember(
-                entry.path().filename(), ReadClockTestFile(fixture / entry.path().filename())));
-#else
         EXPECT_EQ(ReadClockTestFile(entry.path()),
                   Luminumbra::TestSupport::ExpectedRegionMember(fixture, entry.path().filename()));
-#endif
     }
-#ifdef LUMINUMBRA_LEGACY_PLANT_STORAGE
-    EXPECT_EQ(profile_files, 2u);
-#else
     EXPECT_EQ(profile_files, 4u);
-#endif
 }
 
 TEST(GameSessionHeadlessWorldTest, SmokeSeamDiagnosticRequiresReadyCompletePairedWater) {
@@ -22882,24 +22664,16 @@ TEST(GameSessionHeadlessWorldTest, OpenPlantPayloadRemovalUsesPlatformFileSemant
         EXPECT_EQ(SavedPresetTestDiskBytes(save), before);
 #else
         EXPECT_TRUE(session.SaveWorldState());
-#ifdef LUMINUMBRA_LEGACY_PLANT_STORAGE
-        EXPECT_FALSE(fs::exists(payload));
-#else
         EXPECT_TRUE(fs::exists(payload));
         EXPECT_TRUE(nlohmann::json::parse(ReadClockTestFile(payload)).at("entities").empty());
-#endif
 #endif
         std::ostringstream retained;
         retained << opened.rdbuf();
         EXPECT_EQ(retained.str(), before.at("chunks/region/plant-entities.json"));
         opened.close();
         ASSERT_TRUE(session.SaveWorldState());
-#ifdef LUMINUMBRA_LEGACY_PLANT_STORAGE
-        EXPECT_FALSE(fs::exists(payload));
-#else
         EXPECT_TRUE(fs::exists(payload));
         EXPECT_TRUE(nlohmann::json::parse(ReadClockTestFile(payload)).at("entities").empty());
-#endif
     }
 }
 
@@ -22948,14 +22722,8 @@ TEST(GameSessionHeadlessWorldTest, OpenIndexedPayloadRemovalsUsePlatformFileSema
     const HeadlessRoot root;
     JobSystem jobs;
     jobs.startup(1);
-    constexpr const char* members[] = {
-#ifdef LUMINUMBRA_LEGACY_PLANT_STORAGE
-        "chunks/region/plant-identities.json",
-#endif
-        FieldPageState::kRelativePath,
-        Luminumbra::world::GroundObjectStore::kRelativePath,
-    };
-    for (const auto* member : members) {
+    for (const auto* member :
+         {FieldPageState::kRelativePath, Luminumbra::world::GroundObjectStore::kRelativePath}) {
         SCOPED_TRACE(member);
         GameSession session;
         EnableSnapshotSession(session, root, jobs);
@@ -22972,24 +22740,18 @@ TEST(GameSessionHeadlessWorldTest, OpenIndexedPayloadRemovalsUsePlatformFileSema
         std::uint64_t plant_id = 0;
         ASSERT_TRUE(ledger.allocate_persistent_id(ground_id));
         ASSERT_TRUE(ledger.allocate_persistent_id(plant_id));
-#ifndef LUMINUMBRA_LEGACY_PLANT_STORAGE
         // The next save uses the live cursor and must not rewind the seeded roster.
         auto& source = session.GetRegistry().ctx().get<Foliage::PlantIdentitySource>();
         ASSERT_TRUE(source.ledger->reserve_persistent_ids(ledger.next_persistent_id()));
-#endif
         Luminumbra::world::GroundObjectStore ground;
         ASSERT_TRUE(ground.insert({.id = ground_id, .type = 1, .x_mm = 8000, .z_mm = 8000}));
         entt::registry plants;
         const auto plant = ClockTestPlant(plants, {8, 0, 8});
         plants.emplace<C::PlantRegionComponent>(
             plant, plant_id, kFieldOwner.x, kFieldOwner.z, session.GetWorldClock().tick());
-#ifdef LUMINUMBRA_LEGACY_PLANT_STORAGE
-        const auto snapshot = luminumbra::foliage::BuildPlantEntitySnapshot(plants, true);
-#else
         plants.replace<C::SimulationIdentityComponent>(plant, plant_id);
         const auto snapshot =
             luminumbra::foliage::BuildPlantEntitySnapshot(plants, ledger.next_persistent_id());
-#endif
         std::string plant_error;
         ASSERT_TRUE(
             luminumbra::foliage::ValidatePlantEntitySnapshot(snapshot, ledger, ground, plant_error))
@@ -23011,9 +22773,7 @@ TEST(GameSessionHeadlessWorldTest, OpenIndexedPayloadRemovalsUsePlatformFileSema
             ASSERT_TRUE(transaction.commit(&errors));
         }
         ASSERT_TRUE(P::WorldSaveService::validate_save(save));
-#ifndef LUMINUMBRA_LEGACY_PLANT_STORAGE
         EXPECT_FALSE(fs::exists(save / P::WorldSaveService::kRetiredPlantPath));
-#endif
         const auto payload = save / member;
         std::ifstream opened(payload, std::ios::binary);
         ASSERT_TRUE(opened.is_open());
