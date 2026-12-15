@@ -19558,8 +19558,9 @@ void CheckStampedHistoryLoad(StampEvidence evidence) {
     ASSERT_TRUE(GameSession::WorldPreparationError(*prepared).empty());
     ASSERT_TRUE(session.AdoptPreparedWorld(prepared));
     const auto& admitted = session.GetActiveRegionLedger();
-    ASSERT_TRUE(admitted.foliage_completion(owner));
-    EXPECT_EQ(*admitted.foliage_completion(owner), clock.tick());
+    const auto completion = admitted.foliage_completion(owner);
+    ASSERT_TRUE(completion.has_value());
+    EXPECT_EQ(completion.value(), clock.tick());
 }
 
 TEST(GameSessionHeadlessWorldTest, WorldAdmissionHonorsPersistedAndLegacyCompletionEvidence) {
