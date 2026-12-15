@@ -72,6 +72,9 @@ def fixture_script(text):
 # /proc read can see 'R' or 'S' on a loaded host (#1902). Poll with a bound.
 # Gone from /proc means it was reaped, which is also dead.
 PROCESS_DEAD_STATES = (None, "Z", "X")
+# Built once at import. Tests that mock os.name to "posix" must not construct a
+# Path while patched: on Windows that selects PosixPath, which cannot exist there.
+PROC_ROOT = Path("/proc")
 # How long the fixture descendant outlives the start of the stopped-state check.
 SLOW_EXIT_DELAY = 0.5
 
@@ -79,7 +82,7 @@ SLOW_EXIT_DELAY = 0.5
 def read_process_state(pid):
     """State letter from /proc/<pid>/stat, or None when the process is gone."""
     try:
-        text = (Path("/proc") / str(pid) / "stat").read_text(encoding="ascii")
+        text = (PROC_ROOT / str(pid) / "stat").read_text(encoding="ascii")
     except (FileNotFoundError, ProcessLookupError):
         return None
     fields = text.rsplit(") ", 1)
@@ -2943,7 +2946,7 @@ class OwnedCommandLifetime(unittest.TestCase):
         # The descendant has been signalled, but dying takes scheduler time. Wait
         # for the death (bounded) before asserting that no work continues.
         if os.name == "posix":
-            if (Path("/proc") / str(pid) / "stat").exists():
+            if (PROC_ROOT / str(pid) / "stat").exists():
                 state = wait_for_process_death(pid, sleep=time.sleep, clock=time.monotonic)
                 self.assertIn(state, PROCESS_DEAD_STATES,
                               f"descendant did not stop; descendant still in state {state!r} after {HANG_GUARD} s")
@@ -5106,6 +5109,27 @@ def command_partition(suite, partition):
 
 
 class FixtureWorkContracts(unittest.TestCase):
+    def test_proc_paths_are_not_constructed_inside_functions(self):
+        # The child-exit tests patch os.name to "posix" to drive the /proc branch.
+        # A Path built at call time then becomes a PosixPath, which Windows refuses
+        # (UnsupportedOperation), so the branch could only run on POSIX hosts.
+        tree = ast.parse(Path(__file__).read_text(encoding="utf-8"))
+        late = []
+
+        def is_proc_path(node):
+            return (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+                    and node.func.id in ("Path", "PurePath") and node.args
+                    and isinstance(node.args[0], ast.Constant)
+                    and isinstance(node.args[0].value, str)
+                    and node.args[0].value.startswith("/proc"))
+
+        for function in ast.walk(tree):
+            if isinstance(function, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+                body = function.body if isinstance(function.body, list) else [function.body]
+                late += [node.lineno for statement in body for node in ast.walk(statement)
+                         if is_proc_path(node)]
+        self.assertEqual(sorted(set(late)), [], "build /proc paths from a module-level Path")
+
     def test_child_exit_observation_handles_missing_invalid_and_expired_status(self):
         self.root = Path("fixture")
         cases = ((FileNotFoundError(), None, ""),

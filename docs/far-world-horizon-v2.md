@@ -276,3 +276,21 @@ S8 saved/edited authority and S9–S13 cave selection, fog/reconstruction, retir
 shadow reception and ladder water are outside this slice. Legacy water is not
 used as evidence of ladder water. Native GPU seams, caves, elevated views, Empty
 fixtures, memory calibration, fog/water and edited saves remain **NEEDS-NATIVE-RUN**.
+
+## Discovered Ladder stations {#far-horizon-discovered-stations}
+
+The frontier gate uses `tools/gates/far_horizon_manifest.py` and
+`luminumbra_station_discovery` at seed 424242. Each preset keeps the five fixed
+views and adds a deep interior and a level +X control 80 m above terrain.
+Default and `cave_dense` add a mouth. The latter also adds an arch.
+The interior eye sits at least 24 m below terrain with 8 m of sampled solid
+roof. The gate requires a 256 m clear sightline sampled every metre.
+
+Keep `stations.json` and `stations.discovery.json` with each capture. The QA
+smoke reads the first file via `--station-manifest`. Its
+`luminumbra.farlod_stations.v1` document binds `world_preset` and `seed` to
+ordered extra stations with `name`, `kind` and absolute `pose` (x, y, z in metres,
+yaw and pitch in degrees). Pass that same file to the v2 validator via
+`--manifest`. The 16 km control requires V5 draw coverage through 16,384 m,
+the 17,408 m plane and the sky, seam and paired edge checks. Native capture
+evidence remains pending.
