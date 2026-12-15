@@ -42,7 +42,6 @@
 #include "luminumbra_client/rendering/rhi/gl/Compute.h"
 #include "luminumbra_client/rendering/rhi/gl/Resources.h"
 #include "luminumbra_common/components/CoreComponents.h"
-#include "luminumbra_common/core/GraphicsPresetClassifier.h"
 #include "luminumbra_common/core/GraphicsPresets.h"
 #include "luminumbra_common/core/JobSystem.h"
 #include "luminumbra_common/persistence/WorldSaveService.h"
@@ -325,7 +324,7 @@ TEST(PassContext, LightingAndSkyboxKnownAndExternalEntriesAreEquivalent) {
                             glDisable(GL_CULL_FACE);
                         // No depth attachment reproduces the reduced-resolution dome target.
                         glDisable(GL_DEPTH_TEST);
-                        const SkyboxPass::CallerState caller{.cull_enabled = enabled};
+                        const SkyboxPass::CallerState caller{.cull_enabled = enabled != GL_FALSE};
                         const auto before = sky_draws;
                         if (external)
                             skybox.execute_external(ctx, camera, replay);
@@ -336,7 +335,8 @@ TEST(PassContext, LightingAndSkyboxKnownAndExternalEntriesAreEquivalent) {
                     } else {
                         if (!enabled)
                             glDisable(GL_DEPTH_TEST);
-                        const LightingPass::CallerState caller{.depth_test_enabled = enabled};
+                        const LightingPass::CallerState caller{.depth_test_enabled =
+                                                                   enabled != GL_FALSE};
                         if (external)
                             lighting.execute_external(ctx);
                         else
@@ -2895,17 +2895,10 @@ TEST(PassContext, FoliageActualDrawFeedbackSurvivesReloadAndPreservesFrameIdenti
     ASSERT_EQ(proof.vertices[1].vertices.size(), 768u);
     ASSERT_EQ(proof.gpu.size(), 64u);
     EXPECT_LT(proof.vertices[0].source_frame, proof.vertices[1].source_frame);
-    // Software rendering preserves query identity but cannot supply GPU times.
-    const bool software = luminumbra::core::IsSoftwareGlRenderer(
-        reinterpret_cast<const char*>(glGetString(GL_VENDOR)),
-        reinterpret_cast<const char*>(glGetString(GL_RENDERER)));
-    EXPECT_EQ(Rhi::Timestamps::supported(), !software);
+    // Software drivers keep per-frame timers, so every renderer supplies GPU times.
+    EXPECT_TRUE(Rhi::Timestamps::supported());
     for (std::size_t i = 0; i < proof.gpu.size(); ++i) {
-        if (software) {
-            EXPECT_EQ(proof.gpu[i].milliseconds, -1.0);
-        } else {
-            EXPECT_GT(proof.gpu[i].milliseconds, 0);
-        }
+        EXPECT_GT(proof.gpu[i].milliseconds, 0);
         EXPECT_EQ(proof.gpu[i].query_id, i + 1);
         EXPECT_NE(proof.gpu[i].source_frame, proof.vertices[0].source_frame);
         EXPECT_NE(proof.gpu[i].source_frame, proof.vertices[1].source_frame);

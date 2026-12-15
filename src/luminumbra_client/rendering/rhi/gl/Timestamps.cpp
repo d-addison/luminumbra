@@ -2,10 +2,12 @@
 #include "LegacyLabels.h"
 #include "LegacyResources.h"
 #include "ResourceTable.h"
+#include "luminumbra_common/core/GraphicsPresetClassifier.h"
 
 #include <glad/glad.h>
 #include <optional>
 #include <stdexcept>
+#include <string_view>
 #include <vector>
 
 namespace Luminumbra::Rendering {
@@ -30,6 +32,14 @@ unsigned Timestamps::counter_bits() {
     if (glGetQueryiv)
         glGetQueryiv(GL_TIMESTAMP, GL_QUERY_COUNTER_BITS, &bits);
     return bits > 0 && bits <= 64 ? static_cast<unsigned>(bits) : 0u;
+}
+
+bool Timestamps::software_renderer() {
+    const auto identity = [](GLenum field) -> std::string_view {
+        const auto* value = glGetString ? glGetString(field) : nullptr;
+        return value ? reinterpret_cast<const char*>(value) : "";
+    };
+    return luminumbra::core::IsSoftwareGlRenderer(identity(GL_VENDOR), identity(GL_RENDERER));
 }
 
 bool Timestamps::supported() {

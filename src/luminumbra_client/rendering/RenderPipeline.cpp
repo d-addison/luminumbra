@@ -36,7 +36,6 @@
 #include "luminumbra_common/core/CaptureContentPaths.h"
 #include "luminumbra_common/core/DeterministicMath.h"
 #include "luminumbra_common/core/Environment.h"
-#include "luminumbra_common/core/GraphicsPresetClassifier.h"
 #include "luminumbra_common/core/GraphicsPresets.h"
 #include "luminumbra_common/persistence/CreatedWorldArtifacts.h"
 #include "luminumbra_common/systems/SHIELD_WorldSystem.h"
@@ -44,7 +43,6 @@
 #include "luminumbra_common/world/NearTerrainMeshSnapshot.h"
 #include "passes/AerialPass.h"
 #include "passes/DebugViewPass.h" // render-only G-buffer debug visualizer (default-OFF)
-#include "passes/FinalBlitPass.h" // -T01: FinalBlit on the RenderContext seam
 #include "passes/FoliagePass.h"
 #include "passes/FroxelPass.h"
 #include "passes/GBufferPass.h"
@@ -56,6 +54,7 @@
 #include "passes/ParticlePass.h"
 #include "passes/PassGlHelpers.h"    // Push and pop debug-group markers.
 #include "passes/PlantProcgenPass.h" //  render-only procedural plants (flag-gated)
+#include "passes/PostPass.h"
 #include "passes/ShadowPass.h"
 #include "passes/SkyboxPass.h"
 #include "passes/SsaoPass.h"
@@ -188,105 +187,6 @@ constexpr const char* kGpuTimerPassNames[] = {
 
 } // namespace
 
-// Owns the final colour step. The disabled branch delegates to the original
-// blit verbatim; the shared screen quad is supplied by the pipeline.
-class PostPass {
-public:
-    void init(const std::filesystem::path& root, RenderResourceRegistry& registry) {
-        m_shader = std::make_unique<Shader>((root / "res/shaders/ssao.vert").string().c_str(),
-                                            (root / "res/shaders/post.frag").string().c_str());
-        const auto* layout = FindPassExpectedLayout("post");
-        if (!m_shader->IsValid() || !layout || !m_shader->ValidateLayout(*layout))
-            throw std::runtime_error("Post shader initialization failed");
-
-        // Fixed bound: 32^3 RGBA texels (512 KiB of CPU float upload data).
-        constexpr u32 size = 32;
-        std::vector<float> texels(size * size * size * 4u);
-        for (u32 blue = 0; blue < size; ++blue)
-            for (u32 green = 0; green < size; ++green)
-                for (u32 red = 0; red < size; ++red) {
-                    const auto offset = ((blue * size + green) * size + red) * 4u;
-                    texels[offset] = static_cast<float>(red) / (size - 1u);
-                    texels[offset + 1u] = static_cast<float>(green) / (size - 1u);
-                    texels[offset + 2u] = static_cast<float>(blue) / (size - 1u);
-                    texels[offset + 3u] = 1.0f;
-                }
-        TextureDesc desc;
-        desc.width = desc.height = desc.depth = size;
-        desc.internal_format = GL_RGBA16F;
-        desc.format = GL_RGBA;
-        desc.type = GL_FLOAT;
-        desc.min_filter = desc.mag_filter = GL_LINEAR;
-        desc.wrap_s = desc.wrap_t = desc.wrap_r = GL_CLAMP_TO_EDGE;
-        desc.expected_layout = "sampled";
-        desc.debug_label = "post_look_lut";
-        m_lut = GlResources::name(registry, registry.create_texture("post_look_lut", desc));
-        if (!m_lut)
-            throw std::runtime_error("Post LUT allocation failed");
-        glTextureSubImage3D(m_lut, 0, 0, 0, 0, size, size, size, GL_RGBA, GL_FLOAT, texels.data());
-        if (glGetError() != GL_NO_ERROR)
-            throw std::runtime_error("Post LUT upload failed");
-    }
-
-    void destroy(RenderResourceRegistry& registry) {
-        registry.destroy_owned("post_look_lut");
-        m_lut = 0;
-        m_shader.reset();
-    }
-
-    Shader* shader() const {
-        return m_shader.get();
-    }
-    u32 lut() const {
-        return m_lut;
-    }
-
-    void execute(const RenderContext& ctx, u32 scene_color, bool enabled) const {
-        if (!enabled) {
-            FinalBlitPass{}.execute(ctx);
-            return;
-        }
-        LUMIN_PROFILE_ZONE_N("GL PostPass.execute");
-        const GLboolean depth_enabled = glIsEnabled(GL_DEPTH_TEST);
-        const GLboolean blend_enabled = glIsEnabled(GL_BLEND);
-        const GLboolean cull_enabled = glIsEnabled(GL_CULL_FACE);
-        GLint viewport[4]{};
-        glGetIntegerv(GL_VIEWPORT, viewport);
-        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, ctx.dest_fbo().id);
-        glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
-        glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
-        glViewport(
-            0, 0, static_cast<GLsizei>(ctx.dest_width()), static_cast<GLsizei>(ctx.dest_height()));
-        glDisable(GL_DEPTH_TEST);
-        glDisable(GL_BLEND);
-        glDisable(GL_CULL_FACE);
-        m_shader->use();
-        m_shader->setInt("u_scene", 0);
-        m_shader->setInt("u_lookLut", 1);
-        glActiveTexture(GL_TEXTURE0);
-        glBindTexture(GL_TEXTURE_2D, scene_color);
-        glActiveTexture(GL_TEXTURE1);
-        glBindTexture(GL_TEXTURE_3D, m_lut);
-        glBindVertexArray(ctx.screen_quad_vao);
-        AttributedGl::Submit(glDrawArrays, GLenum{GL_TRIANGLE_STRIP}, 0, 4);
-        glBindVertexArray(0);
-        glBindTexture(GL_TEXTURE_3D, 0);
-        glActiveTexture(GL_TEXTURE0);
-        glBindTexture(GL_TEXTURE_2D, 0);
-        if (depth_enabled)
-            glEnable(GL_DEPTH_TEST);
-        if (blend_enabled)
-            glEnable(GL_BLEND);
-        if (cull_enabled)
-            glEnable(GL_CULL_FACE);
-        glViewport(viewport[0], viewport[1], viewport[2], viewport[3]);
-    }
-
-private:
-    std::unique_ptr<Shader> m_shader;
-    u32 m_lut = 0;
-};
-
 // --- CONSTRUCTOR / DESTRUCTOR ---
 
 // A Ladder session reserves both bounded wanted sets once.
@@ -408,7 +308,6 @@ RenderPipeline::RenderPipeline()
                   GL_RGBA8,
                   10);
     track_texture("material_lut", m_materialLUT, 256, 4, 1, GL_RGBA8, 1);
-    track_texture("ssao_noise", m_ssao_pass->ssao().noiseTexture, 4, 4, 1, GL_RGB16F, 1);
     m_render_registry.track_buffer_allocation(
         "screen_quad", m_screen_quad_vbo, 20u * sizeof(float));
     // Unregistered: foliage, froxels, glass, readback, cached meshes, sky and
@@ -506,7 +405,7 @@ bool RenderPipeline::startup(u32 screen_width,
                           screen_width,
                           screen_height); // OUTPUT res: TAAU history/backbuffer stay at output
         init_halfres_cloud();             // no-op unless cloud quality was set > 0 before startup
-        m_skybox_pass->init_geometry();
+        m_skybox_pass->init_geometry(&m_render_registry);
         m_particle_pass->init_buffers(); //  persistent-mapped instance pool
         m_foliage_pass->init_buffers();  //  persistent-mapped scatter pool
         m_foliage_pass->use_rendered_ground();
@@ -1175,6 +1074,7 @@ RenderContext RenderPipeline::make_ssao_context(const Camera& camera) {
     ctx.internal_width = m_internal_width; //
     ctx.internal_height = m_internal_height;
     ctx.registry = &m_render_registry;
+    ctx.fullscreen = GlResources::fullscreen_inputs(m_render_registry, m_screen_quad_vao);
     ctx.screen_quad_vao = m_screen_quad_vao;
     ctx.ssao_quality = m_ssao_quality;
     ctx.gbuffer_position = GlResources::legacy_texture(
@@ -1324,6 +1224,7 @@ RenderContext RenderPipeline::make_lighting_context(const Camera& camera) {
     ctx.internal_width = m_internal_width; //
     ctx.internal_height = m_internal_height;
     ctx.registry = &m_render_registry;
+    ctx.fullscreen = GlResources::fullscreen_inputs(m_render_registry, m_screen_quad_vao);
     ctx.screen_quad_vao = m_screen_quad_vao;
 
     // Group B — G-buffer attachment handles (adopt-by-name; wrap-existing GL names).
@@ -1430,6 +1331,7 @@ RenderContext RenderPipeline::make_skybox_context(const Camera& camera) {
     ctx.internal_width = m_internal_width; //
     ctx.internal_height = m_internal_height;
     ctx.registry = &m_render_registry;
+    ctx.fullscreen = GlResources::fullscreen_inputs(m_render_registry, m_screen_quad_vao);
     ctx.screen_quad_vao = m_screen_quad_vao;
     ctx.time_seconds = m_wall_clock_time;
     ctx.sun = m_sun;
@@ -1450,6 +1352,8 @@ RenderContext RenderPipeline::make_skybox_context(const Camera& camera) {
             m_render_registry, "sky_view_lut", m_sky_lut.sky_view_texture());
         ctx.transmittance_lut = GlResources::legacy_texture(
             m_render_registry, "transmittance_lut", m_sky_lut.transmittance_texture());
+        ctx.sky_view = m_render_registry.texture("sky_view_lut");
+        ctx.transmittance = m_render_registry.texture("transmittance_lut");
     }
     // Weather-overlay reaches (also harmless for the dome path, which ignores them).
     ctx.lit_scene = adopt_fbo(GlResources::target_name(m_render_registry, "lighting_fbo"));
@@ -1674,15 +1578,23 @@ bool RenderPipeline::capture_ssao_parity(const std::filesystem::path& out_dir,
         glReadPixels(0, 0, w, h, GL_RED, GL_FLOAT, buf.data());
     };
 
+    const auto render_ssao = [&]() {
+        {
+            PassGl::ScopedDebugMarker group("ssao");
+            m_ssao_pass->execute_ssao(ctx);
+        }
+        {
+            PassGl::ScopedDebugMarker group("ssao_blur");
+            m_ssao_pass->execute_blur(ctx);
+        }
+    };
     bool determinism_ok = true;
     std::vector<float> b1, b2;
     for (int q = 0; q <= 3; ++q) {
         ctx.ssao_quality = q;
-        m_ssao_pass->execute_ssao(ctx);
-        m_ssao_pass->execute_blur(ctx);
+        render_ssao();
         readback_blur(b1);
-        m_ssao_pass->execute_ssao(ctx);
-        m_ssao_pass->execute_blur(ctx);
+        render_ssao();
         readback_blur(b2);
         if (b1 != b2) {
             determinism_ok = false;
@@ -2139,7 +2051,7 @@ RenderPipeline::RenderResourceRegistryStats RenderPipeline::get_resource_registr
     stats.textures += count(m_treeImpostorAlbedo);
     stats.textures += count(m_treeImpostorNormal);
     stats.textures += count(m_materialLUT);
-    stats.textures += count(m_post_pass->lut());
+    stats.textures += count(GlResources::name(m_render_registry, m_post_pass->lut()));
     stats.textures += count(m_lighting_pass->environment_brdf_texture());
     stats.textures += count(m_water_pass->flat_normal_texture());
     stats.textures += count(m_water_pass->neutral_flow_texture());
@@ -2156,11 +2068,11 @@ RenderPipeline::RenderResourceRegistryStats RenderPipeline::get_resource_registr
 
     stats.renderbuffers += count(m_lighting_pass->lighting_fbo().depth_texture);
     stats.buffers += count(m_screen_quad_vbo);
-    stats.buffers += count(m_skybox_pass->vbo());
+    stats.buffers += m_skybox_pass->mesh().vertices ? 1u : 0u;
     stats.buffers += count(m_gbuffer_pass->instance_matrix_vbo());
     stats.buffers += count(m_gbuffer_pass->joint_palette_ssbo());
     stats.vertex_arrays += count(m_screen_quad_vao);
-    stats.vertex_arrays += count(m_skybox_pass->vao());
+    stats.vertex_arrays += m_skybox_pass->mesh().geometry ? 1u : 0u;
     //  particle pass VAO + persistent-mapped instance ring buffers.
     // Released in cleanup_gpu_resources -> ParticlePass::destroy_buffers, so
     // they count 0 after shutdown (empty-after-shutdown invariant holds).
@@ -2829,12 +2741,7 @@ void RenderPipeline::set_gpu_pass_timing(bool enabled, std::string_view renderer
         return;
     m_pass_timing = std::make_unique<Client::Measurement::GpuPassTimingRing<Rhi::Timestamps>>();
     // Software drivers may expose functioning timestamps for CPU rasterization.
-    const auto identity = [](GLenum field) -> std::string_view {
-        const auto* value = glGetString ? glGetString(field) : nullptr;
-        return value ? reinterpret_cast<const char*>(value) : "";
-    };
-    const bool software =
-        luminumbra::core::IsSoftwareGlRenderer(identity(GL_VENDOR), identity(GL_RENDERER));
+    const bool software = Rhi::Timestamps::software_renderer();
     m_pass_timing->initialize(true, !software);
     m_pass_timing_recorder =
         std::make_unique<Client::Measurement::GpuPassTimingRecorder>(true, "logs", renderer_report);
@@ -4133,7 +4040,7 @@ void RenderPipeline::execute_stage_lighting(const Camera& camera) {
     begin_gpu_pass_timer(GpuTimerPass::Lighting);
     // G-buffer establishes depth testing; plant/decal stages retain or restore it,
     // SSAO only changes bindings, and diagnostic replay restores its entry state.
-    const LightingPass::CallerState caller{.depth_test_enabled = GL_TRUE};
+    const LightingPass::CallerState caller{.depth_test_enabled = true};
     const bool sky_replaces_color = m_cloud_quality > 0 && m_halfres_cloud.fbo &&
                                     m_cloud_composite_shader && m_cloud_composite_shader->IsValid();
     m_lighting_pass->execute(m_frame_lighting_ctx, caller, sky_replaces_color);
@@ -4147,25 +4054,15 @@ void RenderPipeline::execute_stage_depth_blit_to_lighting(const Camera& camera) 
     // 5. COPY DEPTH TO LIGHTING FBO SO SKYBOX AND WATER SHARE THE G-BUFFER OCCLUSION
     record_frame_stage("depth_blit_to_lighting");
     begin_gpu_pass_timer(GpuTimerPass::DepthBlitToLighting);
-    glBindFramebuffer(GL_READ_FRAMEBUFFER, m_gbuffer_pass->gbuffer().fbo_id);
-    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, m_lighting_pass->lighting_fbo().fbo_id);
-    // Lighting already copied the depth when the sky depth test rejected sky pixels.
-    if (!m_lighting_pass->depth_copied_from_gbuffer()) {
-        // both G-buffer and lighting are internal-sized; copy the internal depth rect
-        // (a screen-sized rect would leave the internal depth garbage at scale<1.0 -> the skybox
-        // depth-mask fails and the sky goes dark). At scale 1.0 internal==screen
-        // (byte-identical).
-        glBlitFramebuffer(0,
-                          0,
-                          static_cast<GLint>(m_internal_width),
-                          static_cast<GLint>(m_internal_height),
-                          0,
-                          0,
-                          static_cast<GLint>(m_internal_width),
-                          static_cast<GLint>(m_internal_height),
-                          GL_DEPTH_BUFFER_BIT,
-                          GL_NEAREST);
-    }
+    // Both attachments are internal-sized. Keep the read/draw bindings even
+    // when the deferred draw already populated the depth attachment.
+    const Rhi::Extent extent{m_internal_width, m_internal_height};
+    (void)Rhi::current_device().graphics().copy_depth({m_render_registry,
+                                                       m_render_registry.fbo("gbuffer_fbo"),
+                                                       m_render_registry.lit_scene().target,
+                                                       extent,
+                                                       extent},
+                                                      m_lighting_pass->depth_copied_from_gbuffer());
     end_gpu_pass_timer(GpuTimerPass::DepthBlitToLighting);
 }
 
@@ -4178,7 +4075,6 @@ void RenderPipeline::execute_stage_skybox(const Camera& camera) {
     RenderContext skybox_ctx = make_skybox_context(camera);
     // Lighting explicitly enables culling; neither lighting nor the depth blit changes it.
     // Both cloud-resolution paths therefore enter the dome with culling enabled.
-    const SkyboxPass::CallerState caller{.cull_enabled = GL_TRUE};
     if (m_cloud_quality > 0 && m_halfres_cloud.fbo && m_cloud_composite_shader &&
         m_cloud_composite_shader->IsValid()) {
         // Render-optimization (cloud-raymarch-optimization, ): raymarch the
@@ -4191,60 +4087,32 @@ void RenderPipeline::execute_stage_skybox(const Camera& camera) {
         // (a) Dome -> reduced-res FBO. No depth attachment / depth test off: the
         //     dome fills every texel (the sky mask is reapplied at composite time).
         begin_gpu_pass_timer(GpuTimerPass::CloudDome);
-        const GLboolean blend_was = glIsEnabled(GL_BLEND);
-        if (blend_was)
-            glDisable(GL_BLEND);
-        glBindFramebuffer(GL_FRAMEBUFFER, m_halfres_cloud.fbo);
-        glViewport(0,
-                   0,
-                   static_cast<GLsizei>(m_halfres_cloud.width),
-                   static_cast<GLsizei>(m_halfres_cloud.height));
-        glDisable(GL_DEPTH_TEST);
-        glDepthMask(GL_FALSE);
-        m_skybox_pass->execute(skybox_ctx, camera, false, caller);
+        const auto target =
+            GlResources::import_target(m_render_registry, "cloud_halfres", m_halfres_cloud.fbo);
+        m_skybox_pass->execute(skybox_ctx,
+                               camera,
+                               false,
+                               {.cull_enabled = true,
+                                .target = target,
+                                .extent = {m_halfres_cloud.width, m_halfres_cloud.height},
+                                .reduced = true});
         end_gpu_pass_timer(GpuTimerPass::CloudDome);
         begin_gpu_pass_timer(GpuTimerPass::CloudComposite);
-        // (b) Depth-masked upsample composite -> lighting FBO (full res). Writes the
-        //     bilinear-upsampled sky only where the scene depth is the far plane.
-        glBindFramebuffer(GL_FRAMEBUFFER, m_lighting_pass->lighting_fbo().fbo_id);
-        glViewport(0,
-                   0,
-                   static_cast<GLsizei>(m_internal_width),
-                   static_cast<GLsizei>(m_internal_height)); // into internal lighting FBO
-        glDisable(GL_DEPTH_TEST);
-        glDepthMask(GL_FALSE);
-        m_cloud_composite_shader->use();
-        glActiveTexture(GL_TEXTURE0);
-        glBindTexture(GL_TEXTURE_2D, m_halfres_cloud.color_texture);
-        glActiveTexture(GL_TEXTURE1);
-        glBindTexture(GL_TEXTURE_2D, m_gbuffer_pass->gbuffer().depth_texture);
-        m_cloud_composite_shader->setInt("u_cloudColor", 0);
-        m_cloud_composite_shader->setInt("u_sceneDepth", 1);
-        glBindVertexArray(m_screen_quad_vao);
-        Luminumbra::Rendering::AttributedGl::Submit(glDrawArrays, GLenum{GL_TRIANGLE_STRIP}, 0, 4);
-        glBindVertexArray(0);
-        glActiveTexture(GL_TEXTURE1);
-        glBindTexture(GL_TEXTURE_2D, 0);
-        glActiveTexture(GL_TEXTURE0);
-        glBindTexture(GL_TEXTURE_2D, 0);
-        glDepthMask(GL_TRUE);
-        glEnable(GL_DEPTH_TEST);
-        if (blend_was)
-            glEnable(GL_BLEND);
+        const auto clouds = GlResources::import_texture(
+            m_render_registry, "cloud_halfres", m_halfres_cloud.color_texture);
+        SkyboxPass::composite(skybox_ctx, *m_cloud_composite_shader, clouds);
         end_gpu_pass_timer(GpuTimerPass::CloudComposite);
     } else {
         begin_gpu_pass_timer(GpuTimerPass::CloudDome);
-        glBindFramebuffer(GL_FRAMEBUFFER, m_lighting_pass->lighting_fbo().fbo_id);
-        glViewport(0,
-                   0,
-                   static_cast<GLsizei>(m_internal_width),
-                   static_cast<GLsizei>(
-                       m_internal_height)); // skybox must not inherit a stale (screen) viewport
-        m_skybox_pass->execute(skybox_ctx, camera, false, caller);
+        m_skybox_pass->execute(skybox_ctx,
+                               camera,
+                               false,
+                               {.cull_enabled = true,
+                                .target = skybox_ctx.fullscreen.scene.target,
+                                .extent = {m_internal_width, m_internal_height}});
         end_gpu_pass_timer(GpuTimerPass::CloudDome);
     }
     end_gpu_pass_timer(GpuTimerPass::Skybox);
-    glBindVertexArray(0); // Unbind after skybox pass
 }
 
 Rendering::RenderGraphPlan RenderPipeline::plan_frame_passes() const {
@@ -4732,10 +4600,12 @@ void RenderPipeline::execute_stage_final_blit(const Camera& camera) {
         ctx.offscreen_w = m_offscreen_target_w;
         ctx.offscreen_h = m_offscreen_target_h;
         ctx.registry = &m_render_registry;
+        ctx.fullscreen = GlResources::fullscreen_inputs(m_render_registry, m_screen_quad_vao);
         ctx.lit_scene = adopt_fbo(GlResources::target_name(m_render_registry, "lighting_fbo"));
         ctx.screen_quad_vao = m_screen_quad_vao;
-        m_post_pass->execute(
-            ctx, m_lighting_pass->lighting_fbo().color_texture, m_post_lut_enabled);
+        const auto destination =
+            GlResources::import_target(m_render_registry, "presentation", ctx.dest_fbo().id);
+        m_post_pass->execute(ctx, destination, m_post_lut_enabled);
     }
     m_last_render_pass_stats.final_blits++;
     end_gpu_pass_timer(GpuTimerPass::FinalBlit);
@@ -5135,6 +5005,9 @@ void RenderPipeline::init_shaders() {
     m_cloud_composite_shader = std::make_unique<Shader>(
         (m_root_path / "res/shaders/ssao.vert").string().c_str(),
         (m_root_path / "res/shaders/cloud_composite.frag").string().c_str());
+    if (m_cloud_composite_shader->IsValid() &&
+        !m_cloud_composite_shader->ValidateLayout(*FindPassExpectedLayout("cloud_composite")))
+        m_cloud_composite_shader.reset();
     m_god_rays_pass->init_shader(m_root_path);
     m_taau_pass->init_shader(m_root_path);
 }
@@ -5273,6 +5146,8 @@ void RenderPipeline::set_cloud_quality(int quality) {
 }
 
 void RenderPipeline::destroy_halfres_cloud() {
+    GlResources::import_target(m_render_registry, "cloud_halfres", 0);
+    GlResources::import_texture(m_render_registry, "cloud_halfres", 0);
     if (m_halfres_cloud.color_texture) {
         glDeleteTextures(1, &m_halfres_cloud.color_texture);
         m_halfres_cloud.color_texture = 0;
@@ -5407,6 +5282,7 @@ RenderContext RenderPipeline::make_taau_context() {
     ctx.internal_width = m_internal_width; //
     ctx.internal_height = m_internal_height;
     ctx.registry = &m_render_registry;
+    ctx.fullscreen = GlResources::fullscreen_inputs(m_render_registry, m_screen_quad_vao);
     ctx.screen_quad_vao = m_screen_quad_vao;
     ctx.lit_scene_color =
         adopt_texture(GlResources::texture_name(m_render_registry, "lighting_color"));

@@ -10,9 +10,11 @@ import json
 import os
 from pathlib import Path, PurePosixPath, PureWindowsPath
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import zipfile
 import xml.etree.ElementTree as ET
 
@@ -34,6 +36,7 @@ PARAMETERS = {"seed": "1337", "ticks": 600, "surface_radius": 1, "collision_radi
 PREFIX = "AMBIENT_RECEIPT "
 SERVER_BINARY = "build/qualification-build/bin/luminumbra_server_app"
 BASELINE = ROOT / "tools/perf/baselines/sim-budgets.json"
+COMMAND_TIMEOUT = 120
 
 
 def require(value, message):
@@ -77,7 +80,7 @@ def module(name):
 
 def command(argv):
     result = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True,
-                            text=True, encoding="utf-8", timeout=120, check=False)
+                            text=True, encoding="utf-8", timeout=COMMAND_TIMEOUT, check=False)
     require(result.returncode == 0, f"command failed: {argv[0]}")
     return result.stdout.strip()
 
@@ -99,9 +102,48 @@ def identity(lane, expected, environment, checkout):
             "lane": lane, "job_name": LANES[lane][1]}
 
 
-def source_identity(lane, expected):
-    result = identity(lane, expected, os.environ, command(["git", "-C", str(ROOT), "rev-parse", "HEAD"]))
-    dirty = command(["git", "-C", str(ROOT), "status", "--porcelain"]).splitlines()
+def git_status(argv, version, evidence_dir):
+    binary = argv[0]
+    started = time.monotonic()
+    try:
+        try:
+            return command(argv)
+        finally:
+            elapsed = time.monotonic() - started
+            print(f"Qualification git status ({binary}, {version}) took {elapsed:.3f} s", flush=True)
+    except subprocess.TimeoutExpired:
+        pass
+
+    # A tracked-only retry can identify where Git stalls, but cannot prove the
+    # checkout clean. Inherit stderr so the legacy performance trace reaches CI.
+    trace = evidence_dir.resolve() / "qualification-git-status.trace"
+    started = time.monotonic()
+    try:
+        trace.parent.mkdir(parents=True, exist_ok=True)
+        trace.unlink(missing_ok=True)
+        retry = subprocess.run([*argv, "--untracked-files=no"], stdin=subprocess.DEVNULL,
+                               stdout=subprocess.DEVNULL, timeout=COMMAND_TIMEOUT, check=False,
+                               env=dict(os.environ, GIT_TRACE_PERFORMANCE="1", GIT_TRACE2_PERF=trace.as_posix()))
+        outcome = f"retry exited {retry.returncode}"
+    except subprocess.TimeoutExpired:
+        outcome = "retry timed out"
+    except OSError as error:
+        outcome = f"retry failed ({error})"
+    retry_elapsed = time.monotonic() - started
+    raise ValueError(f"git status ({binary}, {version}) timed out after {elapsed:.3f} s; "
+                     f"tracked-only {outcome} after {retry_elapsed:.3f} s; performance trace: {trace}")
+
+
+def source_identity(lane, expected, evidence_dir):
+    git = shutil.which("git")
+    require(git, "git not found on PATH")
+    local_git = [git, "-C", str(ROOT)]
+    result = identity(lane, expected, os.environ, command([*local_git, "rev-parse", "HEAD"]))
+    try:
+        version = command([git, "--version"])
+    except (ValueError, OSError, subprocess.SubprocessError) as error:
+        version = f"version unavailable ({error})"
+    dirty = git_status([*local_git, "status", "--porcelain"], version, evidence_dir).splitlines()
     # Name the paths: a step that writes into the checkout is otherwise hard to find.
     require(not dirty, "source checkout is dirty: " + "; ".join(line.strip() for line in dirty[:8]))
     result["source_dirty"] = False
@@ -111,7 +153,7 @@ def source_identity(lane, expected):
 
 
 def preflight(lane, expected):
-    source_identity(lane, expected)
+    source_identity(lane, expected, ROOT / "build/qualification")
     dependencies = ("capture_sim_budget", "sim_budget_io", "propose_sim_budgets", "check_sim_budgets") if lane == "server-capture" else ("compare_ambient_receipts",)
     for name in dependencies:
         module(name)
@@ -215,7 +257,7 @@ def asan_producers(binding, records):
 def write_shard(args):
     require(args.lane in SHARDED_LANES, "shard requires a sharded lane")
     require(type(args.shard) is int and args.shard in capture_shard_ids(args.lane), "invalid capture shard")
-    binding = source_identity(args.lane, args.expected_sha)
+    binding = source_identity(args.lane, args.expected_sha, args.output.parent)
     outcomes = json.loads(os.environ.get("QUALIFICATION_PRODUCERS", "{}"))
     successful_producers(args.lane, outcomes)
     record = dict(binding, shard=args.shard, producers=outcomes,
@@ -270,7 +312,7 @@ def write_manifest(args):
     document = {"schema": SCHEMA, "status": "incomplete", "lane": args.lane,
                 "native_qualified": False, "binary_availability": "not-exported"}
     try:
-        binding = source_identity(args.lane, args.expected_sha)
+        binding = source_identity(args.lane, args.expected_sha, args.output.parent)
         outcomes = json.loads(os.environ.get("QUALIFICATION_PRODUCERS", "{}"))
         if args.lane in SHARDED_LANES:
             label = "ASan" if args.lane == "asan" else "Linux GCC"

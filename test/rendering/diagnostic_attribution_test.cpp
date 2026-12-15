@@ -242,18 +242,28 @@ std::string WithoutRefusalOnlyCode(std::string source) {
     return source;
 }
 
-void ForwardSubmissionContract(const std::string& draw, const std::string& fragment) {
+void ForwardSubmissionContract(const std::string& draw,
+                               const std::string& fragment,
+                               bool encoded = false) {
     Contains(draw, "std::optional<GBufferDiagnosticAttachment> diagnostic_attachment;");
     Contains(draw, "if (auto* capture = GBufferDiagnosticCapture::Current())");
-    Contains(draw, "DiagnosticExtent{ctx.internal_w(), ctx.internal_h()}");
+    Contains(draw,
+             encoded ? "scene.target, {ctx.internal_w(), ctx.internal_h()}"
+                     : "DiagnosticExtent{ctx.internal_w(), ctx.internal_h()}");
     Contains(draw, "draw_shader = capture->variant(draw_shader, false)");
     Contains(draw, "capture->write_current({.mesh_path = {},");
     Contains(draw, ".lod = 0");
     Contains(draw, ".ownership = DiagnosticOwnership::Live");
     Contains(draw, ".pass = DiagnosticPass::Forward");
     Contains(draw, ".provenance = DiagnosticProvenance::Mesh");
-    EXPECT_LT(draw.find("diagnostic_attachment.emplace("), draw.find("draw_shader->use()"));
-    EXPECT_LT(draw.find("capture->write_current("), draw.find("AttributedGl::Submit"));
+    if (encoded) {
+        EXPECT_LT(draw.find("Rhi::attach_forward("), draw.find("capture->variant("));
+        Contains(draw, ".write = Rhi::ParameterWriter(write)");
+    } else {
+        EXPECT_LT(draw.find("diagnostic_attachment.emplace("), draw.find("draw_shader->use()"));
+    }
+    EXPECT_LT(draw.find("capture->write_current("),
+              draw.find(encoded ? "graphics().draw_fullscreen(" : "AttributedGl::Submit"));
     EXPECT_EQ(Count(draw, "capture->write_current("), 1u);
     Contains(fragment,
              "#ifdef LUMIN_DIAG_IDS\nlayout (location = 6) out uvec4 gDiagnosticIds;\n"
@@ -4019,18 +4029,24 @@ TEST(DiagnosticAttribution, WeatherOverlayAttributesItsOriginalOpaqueCompositeDr
     const auto draw = Body(Read("src/luminumbra_client/rendering/passes/SkyboxPass.cpp"),
                            "const glm::mat4& projection)");
     const auto shader = Read("res/shaders/weather_system.frag");
-    ForwardSubmissionContract(draw, shader);
-    Contains(draw, "glGetNamedFramebufferAttachmentParameteriv(ctx.lit_scene.id,");
-    Contains(draw, "GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE");
-    Contains(draw, "if (attachment_type == GL_TEXTURE)");
-    Contains(draw, "GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME");
-    Contains(WithoutWhitespace(draw),
-             "diagnostic_attachment.emplace(ctx.lit_scene.id,static_cast<GLuint>(color_texture),");
+    ForwardSubmissionContract(draw, shader, true);
+    const auto attach = Body(Read("src/luminumbra_client/rendering/rhi/gl/DrawResources.cpp"),
+                             "void attach_forward(");
+    Contains(attach, "glGetNamedFramebufferAttachmentParameteriv(framebuffer,");
+    Contains(attach, "GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE");
+    Contains(attach, "if (attachment_type == GL_TEXTURE)");
+    Contains(attach, "GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME");
+    Contains(WithoutWhitespace(attach),
+             "diagnostic_attachment.emplace(framebuffer,static_cast<GLuint>(color_texture),");
     Contains(draw, ".shader_variant = \"weather_overlay\"");
     Contains(draw, ".generated_mesh = \"weather-overlay/fullscreen-quad\"");
-    EXPECT_LT(draw.find("if (!m_weather_shader"), draw.find("diagnostic_attachment.emplace("));
-    EXPECT_LT(draw.find("if (!ctx.lit_scene.id"), draw.find("diagnostic_attachment.emplace("));
-    EXPECT_EQ(Count(draw, "glDrawArrays,"), 1u);
+    EXPECT_LT(draw.find("if (!m_weather_shader"), draw.find("Rhi::attach_forward("));
+    EXPECT_LT(draw.find("if (!registry.valid(scene.target)"), draw.find("Rhi::attach_forward("));
+    EXPECT_EQ(Count(draw, "graphics().draw_fullscreen("), 1u);
+    const auto submit =
+        Body(Read("src/luminumbra_client/rendering/rhi/gl/GraphicsDevice.cpp"), "void submit(");
+    EXPECT_EQ(Count(submit, "glDrawArrays,"), 1u);
+    EXPECT_LT(submit.find("draw.write(program)"), submit.find("glDrawArrays,"));
     EXPECT_EQ(draw.find("weather_overlay_contributor_uninstrumented"), std::string::npos);
     using namespace Luminumbra::Rendering;
     DiagnosticDrawTable table;
@@ -4067,14 +4083,13 @@ TEST(DiagnosticAttribution, WeatherOverlayCaptureOffBytesAndCaptureProgramRestor
     const auto source = Read("src/luminumbra_client/rendering/passes/SkyboxPass.cpp");
     const auto draw = Body(source, "const glm::mat4& projection)");
     EXPECT_EQ(SourceHash(WithoutForwardSubmissionDiagnostics(draw, "m_weather_shader")),
-              0x522af1534eb516d0ull);
+              0x8768a7d97b8ba040ull);
     EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(Read("res/shaders/weather_system.frag"), 3)),
               0xf5c096c426706274ull);
     Contains(draw, "WeatherProgramRestore diagnostic_program;");
     Contains(draw, "diagnostic_program.shader = m_weather_shader.get();");
     const auto restore = Body(source, "~WeatherProgramRestore()");
-    Contains(restore,
-             "if (shader) {\n            AttributedGl::UseProgram(glUseProgram, shader->Id());");
+    Contains(restore, "if (shader) {\n            shader->use();");
     // Attachment destruction precedes restoring the production program, also on unwind.
     EXPECT_LT(draw.find("WeatherProgramRestore diagnostic_program;"),
               draw.find("std::optional<GBufferDiagnosticAttachment> diagnostic_attachment;"));

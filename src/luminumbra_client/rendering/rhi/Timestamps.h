@@ -13,6 +13,8 @@ namespace Luminumbra::Rendering::Rhi {
 struct Timestamps {
     using Query = TimestampHandle;
     static bool supported();
+    // Software drivers may expose working timestamps for CPU rasterization.
+    static bool software_renderer();
     static unsigned counter_bits();
     static void create(Query* queries, std::size_t count);
     static void destroy(const Query* queries, std::size_t count);

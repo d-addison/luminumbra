@@ -3294,14 +3294,20 @@ class SkyLutContinuity(unittest.TestCase):
             self.assertNotRegex(entry, r"\b(?:while|for)\s*\(")
             self.assertNotIn("std::this_thread", entry)
         for entry in (submit, dispatch):
-            for publication in ("glTexSubImage2D", "update_texture(",
+            for publication in ("glTexSubImage2D", "update_texture(", "upload_sky_view_from_gpu(",
                                 "reduce_sky_view_ambient(", "m_sky_ambient =",
                                 "m_skyview_sun_dir ="):
                 self.assertNotIn(publication, entry)
         timeout = adopt.index("if (status == GL_TIMEOUT_EXPIRED)")
         failure = adopt.index("if (status != GL_ALREADY_SIGNALED")
         copy = adopt.index("std::memcpy(")
-        upload = adopt.index("update_texture(")
+        gpu_upload_call = "upload_sky_view_from_gpu(m_skyview_ssbo, m_skyview_tex);"
+        self.assertIn(gpu_upload_call, adopt)
+        upload = adopt.index(gpu_upload_call)
+        gpu_upload = compact(body(self.source, "void upload_sky_view_from_gpu("))
+        self.assertIn("glBindBuffer(GL_PIXEL_UNPACK_BUFFER, ssbo);", gpu_upload)
+        self.assertIn("GL_RGB, GL_FLOAT, nullptr);", gpu_upload)
+        self.assertIn("glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);", gpu_upload)
         reduce = adopt.index("reduce_sky_view_ambient(m_deferred_sun)")
         self.assertLess(timeout, failure)
         self.assertLess(failure, copy)
@@ -4109,10 +4115,13 @@ class UniformCacheWiring(unittest.TestCase):
         # generation: no per-element names, no per-frame name strings.
         self.assertNotIn("std::to_string(", ssao)
         self.assertNotIn("m_sample_names", ssao)
-        self.assertIn("ResolvePassUniformLocations( m_sample_location, *m_ssao.ssaoShader,", compact(ssao))
-        self.assertIn("m_sample_location.Reset();", body(ssao, "void SsaoPass::init_shaders("))
-        self.assertIn("m_sample_location.Reset();", body(ssao, "void SsaoPass::reset_shaders("))
-        self.assertEqual(ssao.count("glUniform3fv("), 1)
+        self.assertEqual(ssao.count('"u_samples[0]"'), 1)
+        self.assertIn("std::span<const Vec3>", ssao)
+        uniforms = read(RENDERING / "rhi/gl/Program.cpp")
+        upload = body(uniforms, "std::span<const Vec3> values)")
+        self.assertIn("registry().find(program)", upload)
+        self.assertIn("linked->getUniformLocation(name)", upload)
+        self.assertEqual(upload.count("glUniform3fv("), 1)
 
 
 class AerialIlluminationTests(unittest.TestCase):
