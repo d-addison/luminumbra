@@ -871,11 +871,15 @@ class RenderContractTests(unittest.TestCase):
             with self.subTest(kind=kind), self.assertRaisesRegex(ValueError, 'distinct ticks'):
                 contract.traversal_manifest('\n'.join(lines) + '\n')
         # Cave preparation legitimately repeats tick zero.
-        cave = (FIXTURES / 'cave.traversal').read_bytes().decode('utf-8')
+        cave = (FIXTURES / 'far-cave-dense.traversal').read_bytes().decode('utf-8')
         ticks = [int(line.split()[1]) for line in cave.splitlines() if line.startswith('action ')]
         self.assertGreater(len(ticks), 1)
-        self.assertEqual(set(ticks), {0})
-        contract.traversal_manifest(cave)
+        self.assertEqual(set(ticks[:-1]), {0})
+        self.assertEqual(ticks[-1], 120)
+        manifest = contract.traversal_manifest(cave)
+        self.assertEqual(manifest['commit_and_bake'], 180)
+        with self.assertRaisesRegex(ValueError, 'requires checkpoint'):
+            contract.traversal_manifest(cave.split('commit_and_bake')[0])
 
     def test_traversal_capture_and_refusals(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -1249,6 +1253,15 @@ class RenderContractTests(unittest.TestCase):
         self.assertTrue(all(isinstance(value, (int, float)) for value in result['max_absolute_errors'].values()))
 
 
+def checkpoint(manifest, warmup):
+    edit = manifest['actions'][-1]['tick']
+    tick = manifest['commit_and_bake']
+    return dict(edit_tick=edit, edit_frame=warmup + edit - 1, tick=tick, frame=warmup + tick - 1,
+                committed=True, previous_generation=2, generation=3, snapshot_digest='fnv1a64:' + 'a' * 16,
+                tiers=[dict(tier=i, generation=3, tiles=2, bricks=5, digest='fnv1a64:' + str(i) * 16)
+                       for i in range(1, 6)])
+
+
 def workload_artifact(kind, script):
     """Synthetic state evidence; never a native timing or scene qualification."""
     manifest = contract.traversal_manifest(script.read_bytes().decode('utf-8'))
@@ -1272,13 +1285,15 @@ def workload_artifact(kind, script):
     data['excluded_windows'][-1].update(first_frame=count + 2, last_frame=count + 2)
     observed = data['workload']
     observed.update({key: value for key, value in manifest.items()
-                     if key not in ('path', 'point_ticks', 'actions')})
+                     if key not in ('path', 'point_ticks', 'actions', 'commit_and_bake')})
     observed.update(expected_frames=count, actual_ticks=count, script=script.read_bytes().decode('utf-8'),
                     script_path=script.name, measured_duration_seconds=0.001,
                     camera_samples=[contract.camera_sample(manifest, tick) for tick in range(1, count + 1)],
                     actions=[dict(tick=a['tick'], name=a['name'], succeeded=True,
                                   modified_chunks=1 if a['name'] in ('dig', 'fill') else 0)
                              for a in manifest['actions']], observations=[], reload=None)
+    if 'commit_and_bake' in manifest:
+        observed['checkpoint'] = checkpoint(manifest, 2)
     state, paused = 'gameplay', False
     document = 'hud'
     for tick in range(1, count + 1):
@@ -1374,7 +1389,7 @@ class ScriptedWorkloadTests(unittest.TestCase):
                     tokens[1] = '1'
                 elif tokens[0] == 'expected_ticks':
                     tokens[1] = '30'
-                elif tokens[0] in ('point', 'action'):
+                elif tokens[0] in ('point', 'action', 'commit_and_bake'):
                     self.assertEqual(int(tokens[1]) % 60, 0)
                     tokens[1] = str(int(tokens[1]) // 60)
                 lines[index] = ' '.join(tokens)

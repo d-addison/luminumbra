@@ -4183,6 +4183,13 @@ set_tests_properties(AudioShutdownTransition PROPERTIES TIMEOUT 15)
 add_test(NAME AudioShutdownSourceContract COMMAND "${Python3_EXECUTABLE}" -I -B
     "${CMAKE_SOURCE_DIR}/test/tools/check_audio_shutdown_contract.py")
 
+add_executable(qualification_bake_test rendering/qualification_bake_test.cpp)
+target_link_libraries(qualification_bake_test PRIVATE gtest_main luminumbra_common)
+target_include_directories(qualification_bake_test PRIVATE ../src)
+target_compile_definitions(qualification_bake_test PRIVATE LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
+luminumbra_configure_first_party_target(qualification_bake_test)
+add_test(NAME QualificationBake COMMAND qualification_bake_test)
+
 add_executable(render_measurement_test rendering/render_measurement_test.cpp)
 target_link_libraries(render_measurement_test PRIVATE gtest)
 target_include_directories(render_measurement_test PRIVATE ../src)
