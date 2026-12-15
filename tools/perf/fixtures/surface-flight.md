@@ -21,8 +21,9 @@ separately retuned `temperate_forest` or `caverns` presets. The frozen revision-
 save fixture retains its original identity. No runtime simulation hash was
 inferred from these calculations.
 
-Schema 8 added complete activation and material sampling. Schema 9 now
-selects climate terrain with `surface_sampling_revision` 3. The traversal
-uses preset checksum `94470a731111cfd6` from the frozen-preset test oracle
-and native content identity `16529643185356425388` from the headless
-`terrain_report` at seed 424242. Earlier measurements describe earlier terrain.
+Schema 8 added complete activation and material sampling. Schema 9 introduced
+climate terrain in sampling revision 3. Atlas default selects sampling revision
+4 for roof clearance at carved openings. The traversal uses preset checksum
+`f204372e7e97450d` from the frozen-preset test oracle and content identity
+`6842380690415991833` from `ComputeTerrainParamsHash` at seed 424242.
+Earlier measurements describe earlier terrain.
