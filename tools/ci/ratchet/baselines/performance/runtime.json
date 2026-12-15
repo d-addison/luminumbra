@@ -81,14 +81,6 @@
       "symbol": "RenderInterface_GL3::BeginFrame( )"
     },
     {
-      "construct": "glIsEnabled ( GL_BLEND )",
-      "count": 1,
-      "file": "src/luminumbra_client/rendering/passes/GodRaysPass.cpp",
-      "key": "1ec2d5ef52ef5744228d39e38df0e4cd88957e5ce13169fc3c71e26e14b36c1b",
-      "rule": "hot-gl-query",
-      "symbol": "Luminumbra::Rendering::GodRaysPass::execute( const RenderContext & ctx )"
-    },
-    {
       "construct": "glGetIntegerv ( GL_BLEND_DST_RGB , & glstate_backup . blend_dst_rgb )",
       "count": 1,
       "file": "src/luminumbra_client/ui/gl3/RmlUi_Renderer_GL3.cpp",
@@ -329,14 +321,6 @@
       "symbol": "Luminumbra::Rendering::PlantProcgenPass::execute( const RenderContext & ctx , const Camera & camera )"
     },
     {
-      "construct": "glIsEnabled ( GL_DEPTH_TEST )",
-      "count": 1,
-      "file": "src/luminumbra_client/rendering/passes/GodRaysPass.cpp",
-      "key": "b5e45f4c06372e07ad56e1cc99d33f3c94a076884fdc98f611b7312756022fb6",
-      "rule": "hot-gl-query",
-      "symbol": "Luminumbra::Rendering::GodRaysPass::execute( const RenderContext & ctx )"
-    },
-    {
       "construct": "glGetIntegerv ( GL_BLEND_DST_ALPHA , & glstate_backup . blend_dst_alpha )",
       "count": 1,
       "file": "src/luminumbra_client/ui/gl3/RmlUi_Renderer_GL3.cpp",
@@ -351,14 +335,6 @@
       "key": "bfd0ab8c20f61e604d6936b2fae7867e8e62493fae3fa8ff1010580c852fe56d",
       "rule": "hot-gl-query",
       "symbol": "RenderInterface_GL3::BeginFrame( )"
-    },
-    {
-      "construct": "glIsEnabled ( GL_BLEND )",
-      "count": 1,
-      "file": "src/luminumbra_client/rendering/passes/AerialPass.cpp",
-      "key": "c0e44648e22ce443e1a4eb070637ffa40822528968a5fb2949ce40fc83eace0f",
-      "rule": "hot-gl-query",
-      "symbol": "Luminumbra::Rendering::AerialPass::execute( const RenderContext & ctx )"
     },
     {
       "construct": "RunWorkerBoundary ( m_jobSystem , \"region-freeze-digest\" , [ & ] { if ( ! digest_operation ) { digest_operation . emplace ( directory , m_regionRequiresIndex ) ; } digest = digest_operation -> digest ( key , inputs ) ; } )",
@@ -479,22 +455,6 @@
       "key": "e779fdfb94a8d86606bfe87fe415d6c5122efa9199a5248cb80412fcc5691626",
       "rule": "hot-gl-query",
       "symbol": "Luminumbra::Rendering::RenderPipeline::collect_gpu_pass_timers( )"
-    },
-    {
-      "construct": "glIsEnabled ( GL_DEPTH_TEST )",
-      "count": 1,
-      "file": "src/luminumbra_client/rendering/passes/AerialPass.cpp",
-      "key": "e864fc90681f05d13a2e831b066968c4c54b4829ae7be49ea9975259f3902e6b",
-      "rule": "hot-gl-query",
-      "symbol": "Luminumbra::Rendering::AerialPass::execute( const RenderContext & ctx )"
-    },
-    {
-      "construct": "glGetUniformLocation ( m_reduce_program , \"u_scene\" )",
-      "count": 1,
-      "file": "src/luminumbra_client/rendering/passes/LuminanceMeterPass.cpp",
-      "key": "e9201f85d4da7a8509f4f1dc2b19679cc406944a4cc5905dd68355f7e6f19387",
-      "rule": "hot-gl-query",
-      "symbol": "Luminumbra::Rendering::LuminanceMeterPass::execute( const RenderContext & ctx , const std :: filesystem :: path & root_path )"
     },
     {
       "construct": "glGetIntegerv ( GL_STENCIL_BACK_WRITEMASK , & glstate_backup . stencil_back . writemask )",
