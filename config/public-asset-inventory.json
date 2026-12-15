@@ -225,6 +225,13 @@
       "source": "Luminumbra first-party runtime data"
     },
     {
+      "bytes": 30713,
+      "license": "MIT",
+      "path": "data/common/physical_materials.json",
+      "sha256": "65cf776853c711a257436abca7baddb58e22f179388928845a956f4b58d85f34",
+      "source": "Luminumbra first-party runtime data"
+    },
+    {
       "bytes": 506,
       "license": "MIT",
       "path": "data/common/scenario/skinned_showcase_model.json",

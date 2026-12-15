@@ -620,6 +620,14 @@ target_include_directories(world_content_kit_test SYSTEM PRIVATE ../vendor/cgltf
 target_link_libraries(world_content_kit_test PRIVATE gtest_main nlohmann_json)
 luminumbra_configure_first_party_target(world_content_kit_test)
 add_test(NAME WorldContentKit COMMAND world_content_kit_test)
+
+# Physical material registry: strict data load, bank-backed audio fallbacks, burn seeds.
+add_executable(physical_material_test materials/physical_material_test.cpp)
+target_compile_definitions(physical_material_test PRIVATE LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
+target_include_directories(physical_material_test PRIVATE ../src)
+target_link_libraries(physical_material_test PRIVATE gtest_main luminumbra_common)
+luminumbra_configure_first_party_target(physical_material_test)
+add_test(NAME PhysicalMaterial COMMAND physical_material_test)
 add_test(NAME BlenderExportParityPython COMMAND "${Python3_EXECUTABLE}" -B
     ${CMAKE_SOURCE_DIR}/tools/blender/test_check_export_parity.py)
 
