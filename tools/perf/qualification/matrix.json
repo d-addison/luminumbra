@@ -35,7 +35,7 @@
    "pose_provenance": "unrecorded: operator records position/yaw/pitch on the qualification machine"},
   {"id": "surface-flight", "kind": "traversal",
    "script": "tools/perf/fixtures/surface-flight.traversal",
-   "script_sha256": "ea0606eecc7905b863edee2cc6e24b42ac6ad06cd40085c209c9d27ac3bfb7af",
+   "script_sha256": "a65bd935d83b363db40c57b5cf5bb34f48538446788912c816e758c4889b81c6",
    "blocked_by": null},
   {"id": "cave-walk", "kind": "traversal", "script": null, "script_sha256": null,
    "blocked_by": "traversal v2 events (fw #132); spec only"},
