@@ -3441,6 +3441,7 @@ void RenderPipeline::render_frame(entt::registry& registry,
     m_diagnostic_capture = std::move(diagnostic_frame);
     m_diagnostic_deferred_only = deferred_only_capture;
     m_foliage_pass->begin_ground_frame();
+    m_plant_procgen_pass->begin_plant_frame();
 }
 
 FarReplayCamera RenderPipeline::replay_camera(const Camera& camera) const {

@@ -3217,6 +3217,7 @@ int main(int argc, char* argv[]) {
         scenario_ready = false;
         release_player_controller();
         g_procgen = {};
+        g_procgen.live.load(root_dir / "data/common/foliage/scatter_set.json");
         g_app.worldDressing = {};
         g_app.foragers = {};
         g_app.weather = {};

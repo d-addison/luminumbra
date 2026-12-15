@@ -75,6 +75,19 @@
       "density_weight": 0.3
     }
   ],
+  "plant_visual": {
+    "schema": "luminumbra.plant_visual.v1",
+    "enabled": true,
+    "_source": "Procedural stand-ins for the Atlas fixture. Scales are relative to the live growth stage. Cover supplies the leaf tint and the shared patch sound.",
+    "species": [
+      {"id": "frostberry", "cover": "dwarf_shrub", "grazed": 0.48, "recovering": 0.74, "healthy": 1.0},
+      {"id": "maize", "cover": "reed", "grazed": 0.40, "recovering": 0.72, "healthy": 1.0},
+      {"id": "moonpetal", "cover": "flower", "grazed": 0.42, "recovering": 0.70, "healthy": 1.0},
+      {"id": "oak", "cover": "fern", "grazed": 0.80, "recovering": 0.90, "healthy": 1.0},
+      {"id": "sungourd", "cover": "dry_shrub", "grazed": 0.50, "recovering": 0.76, "healthy": 1.0},
+      {"id": "wheat", "cover": "grass_tuft", "grazed": 0.35, "recovering": 0.65, "healthy": 1.0}
+    ]
+  },
   "cover": {
     "schema": "luminumbra.cover.v1",
     "biomes": {
