@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
 #include <limits>
 #include <random>
 #include <string>
@@ -14,6 +15,11 @@
 #include "luminumbra/core/Types.h"
 #include "luminumbra_common/systems/SHIELD_WorldSystem.h"
 #include "luminumbra_common/world/StationDiscovery.h"
+#include "luminumbra_common/world/TerrainPresetLoader.h"
+
+#ifndef LUMINUMBRA_SOURCE_ROOT
+#define LUMINUMBRA_SOURCE_ROOT "."
+#endif
 
 namespace {
 using namespace Luminumbra;
@@ -587,6 +593,31 @@ TEST(StationDiscovery, SeededWorldControlsMatchFlatTerrainGolden) {
             EXPECT_FLOAT_EQ(actual.pose.pitch, expected[i].pitch);
         }
     }
+}
+
+// tools/gates/far_horizon_manifest.py requires one mouth station from the Atlas
+// default preset at DEFAULT_MOUTH_ORIGIN_M with a 128 m radius and 8 m sightline.
+// Surface sampling revision changes move or remove portals. Fail here, in
+// common_tests, with the preset and window named, before the CLI smoke does.
+TEST(StationDiscovery, DefaultPresetHasTheManifestMouth) {
+    const auto loaded = world::LoadTerrainPreset(std::filesystem::path(LUMINUMBRA_SOURCE_ROOT) /
+                                                 "worlds/atlas/presets/default.json");
+    ASSERT_TRUE(loaded.ok);
+    const WorldSystem world(nullptr, nullptr, loaded.params, 424242);
+    StationQuery query;
+    query.kind = StationKind::Mouth;
+    query.origin_mm = {672 * 1000, -8756 * 1000}; // DEFAULT_MOUTH_ORIGIN_M
+    query.radius_m = 128;
+    query.view_distance_m = 8;
+    query.y_range_m = {-128, 128};
+    query.limit = 1;
+    const auto result = DiscoverStations(world, query);
+    ASSERT_TRUE(result.ok) << result.error;
+    ASSERT_EQ(result.candidates.size(), 1u)
+        << "atlas default (surface_sampling_revision " << loaded.params.surface_sampling_revision
+        << ") has no mouth station near the far_horizon_manifest.py window; "
+           "move DEFAULT_MOUTH_ORIGIN_M to a discovered portal";
+    EXPECT_EQ(result.candidates.front().id, "mouth-z-n69-x-p5-i-3862");
 }
 
 TEST(StationDiscovery, BoundsAndCellBudgetRefuseWithoutPartialResults) {
