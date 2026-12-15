@@ -1580,7 +1580,7 @@ class RuntimeConfigSourceContract(unittest.TestCase):
                           "write_file_durably(energy_path,prepared_energy.bytes)",
                           "SaveWorldMetadataTo(", "ReconcileWorldStateMetadataTo(",
                           "saved_ledger.mark_saved(",
-                          "transaction->defer_until_commit(acknowledge)"):
+                          "transaction->defer_until_commit(acknowledge_saved)"):
             self.assertLess(ownership, sequence.index(operation))
 
     def test_writers_hold_shared_ownership_through_cleanup_and_publication(self):
