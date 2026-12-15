@@ -14,13 +14,6 @@ endif()
 
 option(LUMINUMBRA_BUILD_TOOLS "Build optional command-line content tools" OFF)
 if(LUMINUMBRA_BUILD_TOOLS OR BUILD_TESTING)
-    add_executable(luminumbra_far_cave_measurement far_cave_measurement.cpp)
-    target_link_libraries(luminumbra_far_cave_measurement PRIVATE luminumbra_common)
-    target_compile_definitions(luminumbra_far_cave_measurement PRIVATE
-        LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
-    luminumbra_configure_first_party_target(luminumbra_far_cave_measurement)
-    luminumbra_pin_fp_determinism(luminumbra_far_cave_measurement)
-
     add_executable(luminumbra_active_regions_bench active_regions_bench.cpp)
     target_include_directories(luminumbra_active_regions_bench PRIVATE "${CMAKE_SOURCE_DIR}/src")
     target_link_libraries(luminumbra_active_regions_bench PRIVATE luminumbra_common)
@@ -29,6 +22,13 @@ if(LUMINUMBRA_BUILD_TOOLS OR BUILD_TESTING)
     if(MINGW)
         target_link_options(luminumbra_active_regions_bench PRIVATE -municode)
     endif()
+
+    add_executable(luminumbra_far_cave_measurement far_cave_measurement.cpp)
+    target_link_libraries(luminumbra_far_cave_measurement PRIVATE luminumbra_common)
+    target_compile_definitions(luminumbra_far_cave_measurement PRIVATE
+        LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
+    luminumbra_configure_first_party_target(luminumbra_far_cave_measurement)
+    luminumbra_pin_fp_determinism(luminumbra_far_cave_measurement)
 endif()
 
 if(LUMINUMBRA_BUILD_TOOLS)
