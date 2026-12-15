@@ -4023,12 +4023,9 @@ void GameSession::RunRegionScheduler(std::uint64_t current_tick) {
                                 owned_regions->insert(ActiveRegionLedger::region_at(position));
                         }
                     }
-                    if (m_authorityProfile.residency_free_eviction) {
-                        // Anchors refresh proximity; the ledger retains durable edits.
-                        return owned_regions->contains(key);
-                    }
-                    return owned_regions->contains(key) ||
-                           (m_worldSystem && m_worldSystem->has_region_members(key.x, key.z));
+                    // Proximity and edits are already protected by the ledger.
+                    // Streamed chunks can differ between otherwise identical peers.
+                    return owned_regions->contains(key);
                 });
             m_scentDueCacheValid = false;
             m_regionWork.clear();

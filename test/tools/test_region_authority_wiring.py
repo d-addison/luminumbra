@@ -371,10 +371,9 @@ class RegionAuthorityWiring(unittest.TestCase):
         schedule = function(session, "void GameSession::RunRegionScheduler(")
         enabled = function(schedule, "if (m_activeRegionsEnabled && !m_regionFault)")
         probe = function(enabled, "[this, &owned_regions](RegionKey key)")
-        opt_in = function(probe, "if (m_authorityProfile.residency_free_eviction)")
-        self.assertEqual(opt_in, "return owned_regions->contains(key);")
-        self.assertNotIn("has_region_members", opt_in)
-        self.assertNotIn("m_worldSystem", opt_in)
+        self.assertTrue(probe.endswith("return owned_regions->contains(key);"))
+        self.assertNotIn("has_region_members", probe)
+        self.assertNotIn("m_worldSystem", probe)
         for owner in ("m_groundObjects.owns_region(key)", "m_fieldPages.owns_region(key)",
                       "m_energyFieldState->OwnsRegion(key)", "m_regionWork",
                       "PlantRegionComponent", "owned_regions->contains(key)"):
@@ -383,9 +382,8 @@ class RegionAuthorityWiring(unittest.TestCase):
             encoding="utf-8")
         peer = function(native, "TEST(GameSessionHeadlessWorldTest, "
                         "IdleRetentionUsesWorkRegardlessOfStreamedResidency)")
-        self.assertIn("const GameSession::AuthorityProfileOptions profile{.residency_free_eviction = true};", peer)
-        self.assertIn("GameSession session(profile, GameSession::AuthorityProfileTestOnly{}),", peer)
-        self.assertIn("peer(profile, GameSession::AuthorityProfileTestOnly{});", peer)
+        self.assertIn("GameSession session, peer;", peer)
+        self.assertNotIn("AuthorityProfileTestOnly", peer)
         for assertion in (
                 "EXPECT_EQ(session.GetRegionSchedule(), peer.GetRegionSchedule());",
                 "EXPECT_EQ(session.GetActiveRegionLedger().canonical_bytes(), "
@@ -821,37 +819,24 @@ class RegionAuthorityWiring(unittest.TestCase):
         self.assertLess(tick.index("foliage_step->Commit(*this);"),
                         tick.index("deliver_events();", tick.index("foliage_step->Commit(*this);")))
 
-    def test_default_eviction_preserves_legacy_residency_probe(self):
+    def test_default_eviction_has_no_independent_shipping_switch(self):
         session = (ROOT / "src/luminumbra_common/world/GameSession.cpp").read_text(
             encoding="utf-8")
-        schedule = function(session, "void GameSession::RunRegionScheduler(")
-        enabled = function(schedule, "if (m_activeRegionsEnabled && !m_regionFault)")
-        probe = function(enabled, "[this, &owned_regions](RegionKey key)")
-        self.assertTrue(probe.endswith(
-            "} return owned_regions->contains(key) || "
-            "(m_worldSystem && m_worldSystem->has_region_members(key.x, key.z));"))
-        self.assertEqual(probe.count("m_authorityProfile.residency_free_eviction"), 1)
         header = (ROOT / "src/luminumbra_common/world/GameSession.h").read_text(
             encoding="utf-8")
-        self.assertEqual(function(header, "struct AuthorityProfileOptions"),
-                         "bool residency_free_eviction = false; bool regional_water = false; bool simulation_host_integration = false; bool elapsed_consumers = false;")
+        self.assertNotIn("residency_free_eviction", header + session)
         self.assertIn("const AuthorityProfileOptions m_authorityProfile;", header)
-        self.assertNotIn(": GameSession(AuthorityProfileOptions{}, AuthorityProfileTag{}) {}", session)
         self.assertIn(": m_authorityProfile(authority_profile)", session)
-        # Uses are confined to construction, eviction, water and elapsed-consumer gates.
-        # Config and save formats share the negotiated production selection;
-        # the override object itself remains outside their encodings.
-        self.assertEqual(session.count("m_authorityProfile"), 20)
-        self.assertEqual(session.count("m_authorityProfile.regional_water"), 10)
-        self.assertEqual(session.count("residency_free_eviction"), 1)
         native = (ROOT / "test/common/GameSessionHeadlessWorld_test.cpp").read_text(
             encoding="utf-8")
         default = function(native, "TEST(GameSessionHeadlessWorldTest, "
-                           "IdleRetentionMatchesWorkAndAllResidentOwnership)")
-        self.assertIn("GameSession session;", default)
-        self.assertNotIn("AuthorityProfileOptions", default)
-        self.assertIn("pending, duplicate, zero_count, resident, pristine, loading, pristine_loading", default)
-        self.assertIn("DormantEvictionProfileDoesNotAffectDisabledRegions", native)
+                           "DefaultRegionsEvictPristineHistoryAndReopenParkedVoxelEdit)")
+        self.assertNotIn("AuthorityProfileTestOnly", default)
+        for token in ("data/common/systems.json", "ASSERT_TRUE(options.regional_water)",
+                      "EditTerrainVoxel", "GetRegionSchedule().evicted", "reopened.LoadWorld(",
+                      "EXPECT_EQ(restored.chunk->sdf_data, sdf)"):
+            self.assertIn(token, default)
+        self.assertIn("DisabledRegionsKeepLegacyScheduling", native)
 
     def test_far_authority_capture_is_bounded_and_regressions_are_registered(self):
         source = SOURCE.read_text(encoding="utf-8")

@@ -14,8 +14,9 @@ Indexed authority durability and rehydration are implemented, with native qualif
 Durable completed work and ground-object continuation, durable regional fields/weather/scent/energy
 and regional foliage/water continuation (issue #242) are implemented for v0.3.2
 (in preparation), with native qualification pending. The per-system continuation and transaction requirements below
-remain qualification obligations after implementation. Regional continuation performance/default enablement
-is planned for v0.4.0 as [issue #320](https://github.com/d-addison/luminumbra/issues/320).
+remain qualification obligations after implementation. In v0.3.3, active regions select idle eviction independent of streamed
+chunks and fixed-tick regional water by default, with profiling deferred to
+v0.8.0 under [issue #610](https://github.com/d-addison/luminumbra/issues/610).
 No current-candidate native qualification is claimed and no acceptance threshold
 is waived by source landing.
 

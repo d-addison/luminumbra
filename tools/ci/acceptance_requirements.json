@@ -21,8 +21,8 @@
     {
       "id": "dw.intro.006",
       "source": "docs/distant-world.md#distant-world-and-distant-simulation-contract",
-      "quote": "Regional continuation performance/default enablement is planned for v0.4.0 as [issue #320](https://github.com/d-addison/luminumbra/issues/320).",
-      "text": "Regional continuation performance/default enablement is planned for v0.4.0 as [issue #320](https://github.com/d-addison/luminumbra/issues/320)."
+      "quote": "In v0.3.3, active regions select idle eviction independent of streamed chunks and fixed-tick regional water by default, with profiling deferred to v0.8.0 under [issue #610](https://github.com/d-addison/luminumbra/issues/610).",
+      "text": "In v0.3.3, active regions select idle eviction independent of streamed chunks and fixed-tick regional water by default, with profiling deferred to v0.8.0 under [issue #610](https://github.com/d-addison/luminumbra/issues/610)."
     },
     {
       "id": "dw.intro.007",
@@ -3285,14 +3285,14 @@
     {
       "id": "ar.activation.062",
       "source": "docs/active-regions.md#activation-and-ordering",
-      "quote": "On the first ownership probe of a tick, the host builds one set of pending work keys and all resident chunk region keys, including pristine and `Loading` chunks.",
-      "text": "On the first ownership probe of a tick, the host builds one set of pending work keys and all resident chunk region keys, including pristine and `Loading` chunks."
+      "quote": "On the first ownership probe that needs it each tick, the host collects region keys for pending work, plants and live creatures.",
+      "text": "On the first ownership probe that needs it each tick, the host collects region keys for pending work, plants and live creatures."
     },
     {
       "id": "ar.activation.063",
       "source": "docs/active-regions.md#activation-and-ordering",
-      "quote": "These residents protect scheduling history even when they contribute no frozen content.",
-      "text": "These residents protect scheduling history even when they contribute no frozen content."
+      "quote": "Edits protect scheduling history through the ledger even after a chunk is parked, while pristine or `Loading` chunks alone cannot retain it.",
+      "text": "Edits protect scheduling history through the ledger even after a chunk is parked, while pristine or `Loading` chunks alone cannot retain it."
     },
     {
       "id": "ar.activation.064",

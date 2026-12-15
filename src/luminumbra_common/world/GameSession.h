@@ -133,8 +133,6 @@ public:
     // Test overrides for individual authority consumers. Production selects the
     // negotiated regional profile; these overrides are never shipping settings.
     struct AuthorityProfileOptions {
-        // Residency eviction remains separate from regional cadence activation.
-        bool residency_free_eviction = false;
         bool regional_water = false;
         bool simulation_host_integration = false;
         bool elapsed_consumers = false;

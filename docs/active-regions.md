@@ -86,10 +86,10 @@ flag leaves every other eviction condition in force, including ambient pages
 and completed work. Live runtime-only creatures also protect their current
 region through the ownership probe.
 
-Idle retention probes ownership only for otherwise evictable records. On the first
-ownership probe of a tick, the host builds one set of pending work keys and all
-resident chunk region keys, including pristine and `Loading` chunks. These residents protect scheduling
-history even when they contribute no frozen content. Consumed work stops owning
+Idle retention probes ownership only for otherwise evictable records. On the first ownership probe that needs it each tick,
+the host collects region keys for pending work, plants and live creatures.
+Edits protect scheduling history through the ledger even after a chunk is parked,
+while pristine or `Loading` chunks alone cannot retain it. Consumed work stops owning
 records on the next tick.
 
 Invalid host input never throws out of the session. Non-finite or out-of-range
