@@ -1,0 +1,941 @@
+#include "luminumbra_common/components/SimulationIdentityComponent.h"
+#include "luminumbra_common/containers/ContainerOps.h"
+#include "luminumbra_common/containers/ContainerPersistence.h"
+#include "luminumbra_common/containers/ContainerReplication.h"
+#include "luminumbra_common/persistence/AuthorityContributor.h"
+
+#include "../support/UniqueTempPath.h"
+
+#include <filesystem>
+#include <map>
+#include <stdexcept>
+
+#include <gtest/gtest.h>
+
+#include <algorithm>
+#include <fstream>
+#include <functional>
+#include <string>
+#include <vector>
+
+#include <nlohmann/json.hpp>
+
+namespace {
+namespace C = Luminumbra::Containers;
+using Luminumbra::Components::SimulationIdentityComponent;
+using Json = nlohmann::json;
+
+constexpr std::uint64_t kChestId = 11;
+constexpr std::uint64_t kJarId = 12;
+
+// Synthetic items only: the engine knows no game items.
+C::ItemTraitsTable MakeItems() {
+    C::ItemTraitsTable items;
+    std::string error;
+    EXPECT_TRUE(items.Add("test_pebble", {10, 5, 20, {"mineral"}}, error)) << error;
+    EXPECT_TRUE(items.Add("test_apple", {150, 200, 10, {"food"}}, error)) << error;
+    EXPECT_TRUE(items.Add("test_brick", {2000, 1500, 4, {"heavy"}}, error)) << error;
+    EXPECT_TRUE(items.Add("test_flask", {300, 500, 1, {"liquid"}}, error)) << error;
+    return items;
+}
+
+Json LoadKit() {
+    std::ifstream in(CONTAINER_KIT_FIXTURE, std::ios::binary);
+    EXPECT_TRUE(in.good());
+    return Json::parse(in);
+}
+
+C::ContainerDefinitionTable MakeDefinitions() {
+    C::ContainerDefinitionTable defs;
+    std::string error;
+    EXPECT_TRUE(defs.AddFromKitJson(LoadKit(), error)) << error;
+    return defs;
+}
+
+struct Harness {
+    C::ItemTraitsTable items = MakeItems();
+    C::ContainerDefinitionTable defs = MakeDefinitions();
+    C::ContainerEventStream events;
+    C::ContainerComponent chest = C::MakeContainer(*defs.Find("test_chest"));
+    C::ContainerComponent jar = C::MakeContainer(*defs.Find("test_jar"));
+    C::ItemStore bag = C::MakeStore(4, 50'000, 50'000);
+    std::uint64_t tick = 100;
+
+    C::OpContext Ctx() {
+        return C::OpContext{items, defs, &events, tick};
+    }
+    C::Actor Near() {
+        return C::Actor{500, 0, 0, &bag};
+    }
+    C::Actor Far() {
+        return C::Actor{9000, 0, 0, &bag};
+    }
+    void OpenChest() {
+        ASSERT_TRUE(C::Open(Ctx(), kChestId, chest, Near()).ok());
+        for (int i = 0; i < 8; ++i)
+            C::TickContainer(Ctx(), kChestId, chest);
+        ASSERT_EQ(chest.lid, C::LidState::Open);
+        (void)events.Drain();
+    }
+    void OpenJar() {
+        ASSERT_TRUE(C::Open(Ctx(), kJarId, jar, Near()).ok());
+        (void)events.Drain();
+    }
+    void Give(std::uint32_t slot, const char* id, std::uint32_t count) {
+        bag.slots[slot] = C::ItemStack{id, count};
+    }
+};
+
+class ContainerTest : public ::testing::Test, public Harness {};
+
+// --- Kit definition ------------------------------------------------------------------------------
+
+TEST_F(ContainerTest, FixtureKitParsesTwoContainerPropsAndSkipsPlainParts) {
+    EXPECT_EQ(defs.size(), 2u);
+    const auto* chest_def = defs.Find("test_chest");
+    ASSERT_NE(chest_def, nullptr);
+    EXPECT_EQ(chest_def->slots, 4u);
+    EXPECT_EQ(chest_def->articulation, "lid_node");
+    EXPECT_EQ(chest_def->open_cue.event, "test_chest_open");
+    EXPECT_EQ(chest_def->refuse_cue.fallback, "container_refuse");
+    EXPECT_TRUE(chest_def->lockable);
+    const auto* jar_def = defs.Find("test_jar");
+    ASSERT_NE(jar_def, nullptr);
+    EXPECT_EQ(jar_def->access_radius_mm, 800u);
+    EXPECT_TRUE(jar_def->articulation.empty());
+    EXPECT_EQ(defs.Find("test_plain_prop"), nullptr);
+}
+
+TEST_F(ContainerTest, DefinitionParserRefusesEveryMalformedField) {
+    const Json good = LoadKit().at("parts").at(0).at("container");
+    const std::vector<std::pair<const char*, std::function<void(Json&)>>> mutations = {
+        {"unknown key",
+         [](Json& j) {
+             j["bogus"] = 1;
+         }},
+        {"missing slots",
+         [](Json& j) {
+             j.erase("slots");
+         }},
+        {"zero slots",
+         [](Json& j) {
+             j["slots"] = 0;
+         }},
+        {"too many slots",
+         [](Json& j) {
+             j["slots"] = 65;
+         }},
+        {"float slots",
+         [](Json& j) {
+             j["slots"] = 4.5;
+         }},
+        {"negative mass",
+         [](Json& j) {
+             j["max_mass_g"] = -1;
+         }},
+        {"zero volume",
+         [](Json& j) {
+             j["max_volume_ml"] = 0;
+         }},
+        {"missing access",
+         [](Json& j) {
+             j.erase("access");
+         }},
+        {"bad frame name",
+         [](Json& j) {
+             j["access"]["frame"] = "bad name";
+         }},
+        {"zero radius",
+         [](Json& j) {
+             j["access"]["radius_mm"] = 0;
+         }},
+        {"huge radius",
+         [](Json& j) {
+             j["access"]["radius_mm"] = 10001;
+         }},
+        {"bad tag",
+         [](Json& j) {
+             j["allowed_tags"] = {"Bad"};
+         }},
+        {"duplicate tag",
+         [](Json& j) {
+             j["denied_tags"] = {"liquid", "liquid"};
+         }},
+        {"tag allowed and denied",
+         [](Json& j) {
+             j["allowed_tags"] = {"liquid"};
+         }},
+        {"too many tags",
+         [](Json& j) {
+             j["allowed_tags"] = Json::array();
+             for (int i = 0; i < 17; ++i)
+                 j["allowed_tags"].push_back("t" + std::to_string(i));
+         }},
+        {"articulation not a string",
+         [](Json& j) {
+             j["articulation"] = 3;
+         }},
+        {"settle too long",
+         [](Json& j) {
+             j["settle_ticks"]["open"] = 121;
+         }},
+        {"settle without articulation",
+         [](Json& j) {
+             j.erase("articulation");
+         }},
+        {"bad cue event",
+         [](Json& j) {
+             j["cues"]["open"]["event"] = "Not Valid";
+         }},
+        {"unknown cue",
+         [](Json& j) {
+             j["cues"]["scream"] = Json::object();
+         }},
+        {"lockable not bool",
+         [](Json& j) {
+             j["lockable"] = "yes";
+         }},
+    };
+    for (const auto& [name, mutate] : mutations) {
+        Json bad = good;
+        mutate(bad);
+        C::ContainerDefinition out;
+        std::string error;
+        EXPECT_FALSE(C::ParseContainerDefinition(bad, "test_chest", out, error)) << name;
+        EXPECT_FALSE(error.empty()) << name;
+    }
+    C::ContainerDefinition out;
+    std::string error;
+    EXPECT_FALSE(C::ParseContainerDefinition(good, "Bad-Id", out, error));
+    EXPECT_TRUE(C::ParseContainerDefinition(good, "test_chest", out, error)) << error;
+}
+
+TEST_F(ContainerTest, KitLoadIsTransactionalAndRefusesDuplicates) {
+    Json kit = LoadKit();
+    kit["parts"].push_back({{"id", "test_chest"}, {"container", kit["parts"][0]["container"]}});
+    C::ContainerDefinitionTable table;
+    std::string error;
+    EXPECT_FALSE(table.AddFromKitJson(kit, error));
+    EXPECT_EQ(table.size(), 0u);
+    kit = LoadKit();
+    kit["parts"][1]["container"]["slots"] = 0;
+    EXPECT_FALSE(table.AddFromKitJson(kit, error));
+    EXPECT_EQ(table.size(), 0u);
+}
+
+TEST_F(ContainerTest, ItemTableRefusesInvalidIds) {
+    C::ItemTraitsTable table;
+    std::string error;
+    EXPECT_FALSE(table.Add("Bad", {1, 1, 1, {}}, error));
+    EXPECT_FALSE(table.Add("farming-seed", {1, 1, 1, {}}, error));
+    EXPECT_FALSE(table.Add("ok", {1, 1, 0, {}}, error));
+    EXPECT_TRUE(table.Add("ok", {1, 1, 1, {}}, error));
+    EXPECT_FALSE(table.Add("ok", {1, 1, 1, {}}, error));
+}
+
+// --- Operation validation matrix
+// -------------------------------------------------------------------
+
+struct Case {
+    const char* name;
+    std::function<void(Harness&)> setup;
+    std::function<C::OpResult(Harness&)> run;
+    C::Refusal expected;
+};
+
+TEST_F(ContainerTest, RefusalMatrixLeavesEveryStateUnchangedAndEmitsOneRefusal) {
+    const auto open_chest = [](Harness& t) {
+        t.OpenChest();
+    };
+    const std::vector<Case> cases = {
+        {"open out of reach",
+         [](Harness&) {},
+         [](Harness& t) { return C::Open(t.Ctx(), kChestId, t.chest, t.Far()); },
+         C::Refusal::OutOfReach},
+        {"open unknown definition",
+         [](Harness& t) { t.chest.definition_id = "test_missing"; },
+         [](Harness& t) { return C::Open(t.Ctx(), kChestId, t.chest, t.Near()); },
+         C::Refusal::UnknownDefinition},
+        {"open already open",
+         open_chest,
+         [](Harness& t) { return C::Open(t.Ctx(), kChestId, t.chest, t.Near()); },
+         C::Refusal::AlreadyOpen},
+        {"open while closing",
+         [](Harness& t) {
+             t.OpenChest();
+             ASSERT_TRUE(C::Close(t.Ctx(), kChestId, t.chest, t.Near()).ok());
+             (void)t.events.Drain();
+         },
+         [](Harness& t) { return C::Open(t.Ctx(), kChestId, t.chest, t.Near()); },
+         C::Refusal::Busy},
+        {"open locked",
+         [](Harness& t) { ASSERT_TRUE(C::Lock(t.Ctx(), kChestId, t.chest, t.Near(), 77).ok()); },
+         [](Harness& t) { return C::Open(t.Ctx(), kChestId, t.chest, t.Near()); },
+         C::Refusal::Locked},
+        {"close already closed",
+         [](Harness&) {},
+         [](Harness& t) { return C::Close(t.Ctx(), kChestId, t.chest, t.Near()); },
+         C::Refusal::AlreadyClosed},
+        {"close while opening",
+         [](Harness& t) { ASSERT_TRUE(C::Open(t.Ctx(), kChestId, t.chest, t.Near()).ok()); },
+         [](Harness& t) { return C::Close(t.Ctx(), kChestId, t.chest, t.Near()); },
+         C::Refusal::Busy},
+        {"lock not lockable",
+         [](Harness&) {},
+         [](Harness& t) { return C::Lock(t.Ctx(), kJarId, t.jar, t.Near(), 5); },
+         C::Refusal::NotLockable},
+        {"lock when open",
+         open_chest,
+         [](Harness& t) { return C::Lock(t.Ctx(), kChestId, t.chest, t.Near(), 5); },
+         C::Refusal::NotClosed},
+        {"lock with zero code",
+         [](Harness&) {},
+         [](Harness& t) { return C::Lock(t.Ctx(), kChestId, t.chest, t.Near(), 0); },
+         C::Refusal::WrongCode},
+        {"lock twice",
+         [](Harness& t) { ASSERT_TRUE(C::Lock(t.Ctx(), kChestId, t.chest, t.Near(), 5).ok()); },
+         [](Harness& t) { return C::Lock(t.Ctx(), kChestId, t.chest, t.Near(), 5); },
+         C::Refusal::AlreadyLocked},
+        {"unlock when not locked",
+         [](Harness&) {},
+         [](Harness& t) { return C::Unlock(t.Ctx(), kChestId, t.chest, t.Near(), 5); },
+         C::Refusal::NotLocked},
+        {"unlock wrong code",
+         [](Harness& t) { ASSERT_TRUE(C::Lock(t.Ctx(), kChestId, t.chest, t.Near(), 5).ok()); },
+         [](Harness& t) { return C::Unlock(t.Ctx(), kChestId, t.chest, t.Near(), 6); },
+         C::Refusal::WrongCode},
+        {"take while closed",
+         [](Harness& t) { t.chest.store.slots[0] = {"test_apple", 2}; },
+         [](Harness& t) { return C::Take(t.Ctx(), kChestId, t.chest, t.Near(), 0, 1); },
+         C::Refusal::NotOpen},
+        {"take out of reach",
+         [](Harness& t) {
+             t.OpenChest();
+             t.chest.store.slots[0] = {"test_apple", 2};
+         },
+         [](Harness& t) { return C::Take(t.Ctx(), kChestId, t.chest, t.Far(), 0, 1); },
+         C::Refusal::OutOfReach},
+        {"take invalid slot",
+         open_chest,
+         [](Harness& t) { return C::Take(t.Ctx(), kChestId, t.chest, t.Near(), 9, 1); },
+         C::Refusal::InvalidSlot},
+        {"take zero count",
+         [](Harness& t) {
+             t.OpenChest();
+             t.chest.store.slots[0] = {"test_apple", 2};
+         },
+         [](Harness& t) { return C::Take(t.Ctx(), kChestId, t.chest, t.Near(), 0, 0); },
+         C::Refusal::InvalidCount},
+        {"take empty slot",
+         open_chest,
+         [](Harness& t) { return C::Take(t.Ctx(), kChestId, t.chest, t.Near(), 1, 1); },
+         C::Refusal::SlotEmpty},
+        {"take more than present",
+         [](Harness& t) {
+             t.OpenChest();
+             t.chest.store.slots[0] = {"test_apple", 2};
+         },
+         [](Harness& t) { return C::Take(t.Ctx(), kChestId, t.chest, t.Near(), 0, 3); },
+         C::Refusal::NotEnoughItems},
+        {"take without an inventory",
+         [](Harness& t) {
+             t.OpenChest();
+             t.chest.store.slots[0] = {"test_apple", 2};
+         },
+         [](Harness& t) {
+             return C::Take(t.Ctx(), kChestId, t.chest, C::Actor{0, 0, 0, nullptr}, 0, 1);
+         },
+         C::Refusal::NoInventory},
+        {"take with no room",
+         [](Harness& t) {
+             t.OpenChest();
+             t.chest.store.slots[0] = {"test_flask", 1};
+             t.bag = C::MakeStore(1, 50'000, 50'000);
+             t.bag.slots[0] = {"test_pebble", 20};
+         },
+         [](Harness& t) { return C::Take(t.Ctx(), kChestId, t.chest, t.Near(), 0, 1); },
+         C::Refusal::NoRoom},
+        {"take over the actor mass limit",
+         [](Harness& t) {
+             t.OpenChest();
+             t.chest.store.slots[0] = {"test_brick", 4};
+             t.bag = C::MakeStore(4, 5000, 50'000);
+         },
+         [](Harness& t) { return C::Take(t.Ctx(), kChestId, t.chest, t.Near(), 0, 3); },
+         C::Refusal::MassLimit},
+        {"put into a closed container",
+         [](Harness& t) { t.Give(0, "test_apple", 2); },
+         [](Harness& t) { return C::Put(t.Ctx(), kChestId, t.chest, t.Near(), 0, 1); },
+         C::Refusal::NotOpen},
+        {"put a filtered item",
+         [](Harness& t) {
+             t.OpenChest();
+             t.Give(0, "test_flask", 1);
+         },
+         [](Harness& t) { return C::Put(t.Ctx(), kChestId, t.chest, t.Near(), 0, 1); },
+         C::Refusal::FilterRejected},
+        {"put an item outside the allow list",
+         [](Harness& t) {
+             t.OpenJar();
+             t.Give(0, "test_pebble", 3);
+         },
+         [](Harness& t) { return C::Put(t.Ctx(), kJarId, t.jar, t.Near(), 0, 1); },
+         C::Refusal::FilterRejected},
+        {"put an unknown item",
+         [](Harness& t) {
+             t.OpenChest();
+             t.Give(0, "test_unlisted", 3);
+         },
+         [](Harness& t) { return C::Put(t.Ctx(), kChestId, t.chest, t.Near(), 0, 1); },
+         C::Refusal::UnknownItem},
+        {"put over the mass limit",
+         [](Harness& t) {
+             t.OpenChest();
+             t.Give(0, "test_brick", 3);
+         },
+         [](Harness& t) { return C::Put(t.Ctx(), kChestId, t.chest, t.Near(), 0, 3); },
+         C::Refusal::MassLimit},
+        {"put over the volume limit",
+         [](Harness& t) {
+             t.OpenJar();
+             t.Give(0, "test_apple", 6);
+         },
+         [](Harness& t) { return C::Put(t.Ctx(), kJarId, t.jar, t.Near(), 0, 6); },
+         C::Refusal::VolumeLimit},
+        {"put with no slot room",
+         [](Harness& t) {
+             t.OpenJar();
+             t.jar.store.slots[0] = {"test_apple", 1};
+             t.jar.store.slots[1] = {"test_flask", 1};
+             t.Give(0, "test_apple", 1);
+             t.jar.store.slots[0].count = 10; // full stack, cannot merge
+         },
+         [](Harness& t) { return C::Put(t.Ctx(), kJarId, t.jar, t.Near(), 0, 1); },
+         C::Refusal::NoRoom},
+        {"put from an invalid actor slot",
+         open_chest,
+         [](Harness& t) { return C::Put(t.Ctx(), kChestId, t.chest, t.Near(), 7, 1); },
+         C::Refusal::InvalidSlot},
+        {"transfer to itself",
+         open_chest,
+         [](Harness& t) {
+             return C::Transfer(t.Ctx(), kChestId, t.chest, kChestId, t.chest, t.Near(), 0, 1);
+         },
+         C::Refusal::SameStore},
+        {"transfer with a closed destination",
+         [](Harness& t) {
+             t.OpenChest();
+             t.chest.store.slots[0] = {"test_apple", 2};
+         },
+         [](Harness& t) {
+             return C::Transfer(t.Ctx(), kChestId, t.chest, kJarId, t.jar, t.Near(), 0, 1);
+         },
+         C::Refusal::NotOpen},
+    };
+    for (const auto& test_case : cases) {
+        SCOPED_TRACE(test_case.name);
+        // Fresh fixture per case so setups cannot leak into each other.
+        Harness fresh;
+        test_case.setup(fresh);
+        if (HasFatalFailure())
+            return;
+        (void)fresh.events.Drain();
+        const C::ContainerComponent chest_before = fresh.chest;
+        const C::ContainerComponent jar_before = fresh.jar;
+        const C::ItemStore bag_before = fresh.bag;
+        const C::OpResult result = test_case.run(fresh);
+        EXPECT_EQ(result.refusal, test_case.expected) << C::RefusalName(result.refusal);
+        EXPECT_EQ(result.moved, 0u);
+        EXPECT_TRUE(fresh.chest.SameState(chest_before));
+        EXPECT_TRUE(fresh.jar.SameState(jar_before));
+        EXPECT_EQ(fresh.chest.revision, chest_before.revision);
+        EXPECT_EQ(fresh.jar.revision, jar_before.revision);
+        EXPECT_EQ(fresh.bag, bag_before);
+        ASSERT_EQ(fresh.events.pending().size(), 1u);
+        const auto& event = fresh.events.pending()[0];
+        EXPECT_EQ(event.kind, C::EventKind::Refused);
+        EXPECT_EQ(event.refusal, test_case.expected);
+        EXPECT_FALSE(event.cue_fallback.empty());
+        // Validation-only calls agree with the mutating verbs, so the UI never lies.
+    }
+}
+
+// --- Successful operations and feedback
+// ---------------------------------------------------------------
+
+TEST_F(ContainerTest, OpenWithSettleEmitsStartCueThenSettleCueOnTheLandingTick) {
+    ASSERT_TRUE(C::Open(Ctx(), kChestId, chest, Near()).ok());
+    EXPECT_EQ(chest.lid, C::LidState::Opening);
+    EXPECT_EQ(chest.settle_remaining, 6u);
+    ASSERT_EQ(events.pending().size(), 1u);
+    EXPECT_EQ(events.pending()[0].kind, C::EventKind::OpenStarted);
+    EXPECT_EQ(events.pending()[0].cue, "test_chest_open");
+    EXPECT_EQ(events.pending()[0].cue_fallback, "container_open");
+    // No item access mid-swing.
+    EXPECT_EQ(C::CheckTake(Ctx(), chest, Near(), 0, 1), C::Refusal::NotOpen);
+    for (int step = 1; step <= 6; ++step) {
+        tick = 100 + static_cast<std::uint64_t>(step);
+        C::TickContainer(Ctx(), kChestId, chest);
+        EXPECT_EQ(chest.lid, step == 6 ? C::LidState::Open : C::LidState::Opening);
+    }
+    const auto drained = events.Drain();
+    ASSERT_EQ(drained.size(), 2u);
+    EXPECT_EQ(drained[1].kind, C::EventKind::OpenSettled);
+    EXPECT_EQ(drained[1].tick, 106u);
+    // Further ticks are silent: no settle pending, no event.
+    C::TickContainer(Ctx(), kChestId, chest);
+    EXPECT_TRUE(events.pending().empty());
+}
+
+TEST_F(ContainerTest, ContainerWithoutArticulationOpensAndSettlesImmediatelyInOrder) {
+    ASSERT_TRUE(C::Open(Ctx(), kJarId, jar, Near()).ok());
+    EXPECT_EQ(jar.lid, C::LidState::Open);
+    const auto drained = events.Drain();
+    ASSERT_EQ(drained.size(), 2u);
+    EXPECT_EQ(drained[0].kind, C::EventKind::OpenStarted);
+    EXPECT_EQ(drained[1].kind, C::EventKind::OpenSettled);
+    EXPECT_EQ(drained[0].ordinal, 0u);
+    EXPECT_EQ(drained[1].ordinal, 1u);
+}
+
+TEST_F(ContainerTest, EveryStateChangeEmitsFeedbackAndBumpsTheRevisionOnce) {
+    const auto revision_after = [&](const char* what, std::function<C::OpResult()> op) {
+        const std::uint32_t before = chest.revision;
+        (void)events.Drain();
+        const C::OpResult result = op();
+        EXPECT_TRUE(result.ok()) << what;
+        EXPECT_FALSE(events.pending().empty()) << what << ": state changed without feedback";
+        EXPECT_EQ(chest.revision, before + 1) << what;
+    };
+    Give(0, "test_apple", 4);
+    revision_after("open", [&] { return C::Open(Ctx(), kChestId, chest, Near()); });
+    for (int i = 0; i < 6; ++i)
+        C::TickContainer(Ctx(), kChestId, chest);
+    revision_after("put", [&] { return C::Put(Ctx(), kChestId, chest, Near(), 0, 4); });
+    revision_after("take", [&] { return C::Take(Ctx(), kChestId, chest, Near(), 0, 1); });
+    revision_after("close", [&] { return C::Close(Ctx(), kChestId, chest, Near()); });
+    for (int i = 0; i < 8; ++i)
+        C::TickContainer(Ctx(), kChestId, chest);
+    revision_after("lock", [&] { return C::Lock(Ctx(), kChestId, chest, Near(), 9); });
+    revision_after("unlock", [&] { return C::Unlock(Ctx(), kChestId, chest, Near(), 9); });
+}
+
+TEST_F(ContainerTest, TakePutMergeStacksLowestSlotFirstAndKeepEmptiedSlotsClean) {
+    OpenChest();
+    chest.store.slots[1] = {"test_pebble", 15};
+    chest.store.slots[3] = {"test_pebble", 5};
+    Give(0, "test_pebble", 12);
+    // 12 pebbles: 5 fill slot 1 (cap 20), 7 go into slot 3.
+    const auto result = C::Put(Ctx(), kChestId, chest, Near(), 0, 12);
+    ASSERT_TRUE(result.ok());
+    EXPECT_EQ(result.moved, 12u);
+    EXPECT_EQ(chest.store.slots[1].count, 20u);
+    EXPECT_EQ(chest.store.slots[3].count, 12u);
+    EXPECT_TRUE(bag.slots[0].empty());
+    EXPECT_TRUE(bag.slots[0].item_id.empty());
+    // Taking the whole of slot 3 clears the id as well as the count.
+    ASSERT_TRUE(C::Take(Ctx(), kChestId, chest, Near(), 3, 12).ok());
+    EXPECT_EQ(chest.store.slots[3], C::ItemStack{});
+    EXPECT_EQ(bag.slots[0], (C::ItemStack{"test_pebble", 12}));
+}
+
+TEST_F(ContainerTest, ExactMassAndVolumeBoundariesAreAdmitted) {
+    OpenChest();
+    Give(0, "test_brick", 4);
+    Give(1, "test_brick", 4);
+    // 4 bricks = 8000 g > 5000 g; 2 bricks = 4000 g fits, 2 more brings 8000 g.
+    EXPECT_EQ(C::CheckPut(Ctx(), chest, Near(), 0, 4), C::Refusal::MassLimit);
+    ASSERT_TRUE(C::Put(Ctx(), kChestId, chest, Near(), 0, 2).ok());
+    EXPECT_EQ(C::StoreMassG(chest.store, items), 4000u);
+    EXPECT_EQ(C::CheckPut(Ctx(), chest, Near(), 0, 1), C::Refusal::MassLimit);
+    // Pebbles fill the remaining 1000 g exactly: 100 pebbles across slots (stack 20).
+    Give(2, "test_pebble", 20);
+    ASSERT_TRUE(C::Put(Ctx(), kChestId, chest, Near(), 2, 20).ok());
+    EXPECT_EQ(C::StoreMassG(chest.store, items), 4200u);
+}
+
+TEST_F(ContainerTest, TransferMovesBetweenContainersAndEmitsPairedCues) {
+    OpenChest();
+    OpenJar();
+    chest.store.slots[0] = {"test_apple", 3};
+    const std::uint32_t chest_rev = chest.revision, jar_rev = jar.revision;
+    ASSERT_TRUE(C::Transfer(Ctx(), kChestId, chest, kJarId, jar, Near(), 0, 2).ok());
+    EXPECT_EQ(chest.store.slots[0].count, 1u);
+    EXPECT_EQ(jar.store.slots[0], (C::ItemStack{"test_apple", 2}));
+    EXPECT_EQ(chest.revision, chest_rev + 1);
+    EXPECT_EQ(jar.revision, jar_rev + 1);
+    const auto drained = events.Drain();
+    ASSERT_EQ(drained.size(), 2u);
+    EXPECT_EQ(drained[0].kind, C::EventKind::ItemTaken);
+    EXPECT_EQ(drained[0].container_id, kChestId);
+    EXPECT_EQ(drained[1].kind, C::EventKind::ItemPut);
+    EXPECT_EQ(drained[1].container_id, kJarId);
+    EXPECT_EQ(drained[1].item_id, "test_apple");
+    // Both containers must be in reach.
+    jar.access_x_mm = 5000;
+    EXPECT_EQ(C::CheckTransfer(Ctx(), chest, jar, Near(), 0, 1), C::Refusal::OutOfReach);
+}
+
+TEST_F(ContainerTest, EventStreamIsBoundedAndCountsDroppedEvents) {
+    for (std::size_t i = 0; i < C::ContainerEventStream::kMaxEvents + 5; ++i)
+        (void)C::Open(Ctx(), kChestId, chest, Far()); // each is a Refused event
+    EXPECT_EQ(events.pending().size(), C::ContainerEventStream::kMaxEvents);
+    EXPECT_EQ(events.dropped(), 5u);
+    (void)events.Drain();
+    EXPECT_EQ(events.dropped(), 0u);
+}
+
+TEST_F(ContainerTest, ContextActionListShowsDisabledRowsWithReasons) {
+    Give(0, "test_apple", 2);
+    auto actions = C::ListContextActions(Ctx(), chest, Near());
+    ASSERT_GE(actions.size(), 3u);
+    EXPECT_EQ(actions[0].verb, C::Verb::Open);
+    EXPECT_TRUE(actions[0].enabled());
+    EXPECT_EQ(actions[1].verb, C::Verb::Lock);
+    EXPECT_TRUE(actions[1].enabled());
+    const auto put = std::find_if(actions.begin(), actions.end(), [](const C::ContextAction& a) {
+        return a.verb == C::Verb::Put;
+    });
+    ASSERT_NE(put, actions.end());
+    EXPECT_EQ(put->why_not, C::Refusal::NotOpen);
+    OpenChest();
+    chest.store.slots[2] = {"test_pebble", 4};
+    actions = C::ListContextActions(Ctx(), chest, Near());
+    EXPECT_EQ(actions[0].verb, C::Verb::Close);
+    for (const auto& a : actions) {
+        if (a.verb == C::Verb::Take || a.verb == C::Verb::Put) {
+            EXPECT_TRUE(a.enabled()) << C::VerbName(a.verb);
+        }
+    }
+    // The list is exactly what the verbs would do.
+    for (const auto& a : actions) {
+        if (a.verb == C::Verb::Take) {
+            EXPECT_EQ(C::CheckTake(Ctx(), chest, Near(), a.slot, a.count), a.why_not);
+        }
+    }
+    EXPECT_EQ(C::ListContextActions(Ctx(), chest, Far())[0].why_not, C::Refusal::OutOfReach);
+}
+
+TEST_F(ContainerTest, AiActorUsesTheSameVerbsAsAPlayer) {
+    // An AI is an Actor with a position and a carried store; there is no AI-specific path.
+    C::ItemStore creature_pack = C::MakeStore(2, 1000, 1000);
+    C::Actor creature{-700, 100, 0, &creature_pack};
+    ASSERT_TRUE(C::Open(Ctx(), kJarId, jar, creature).ok());
+    jar.store.slots[0] = {"test_apple", 2};
+    ASSERT_TRUE(C::Take(Ctx(), kJarId, jar, creature, 0, 2).ok());
+    EXPECT_EQ(creature_pack.slots[0], (C::ItemStack{"test_apple", 2}));
+}
+
+// --- Zero-instance behaviour
+// -----------------------------------------------------------------------
+
+TEST_F(ContainerTest, RegistryWithoutContainersDoesNoWorkAndEmitsNothing) {
+    entt::registry registry;
+    (void)registry.create();
+    C::TickContainers(registry, Ctx());
+    EXPECT_TRUE(events.pending().empty());
+    EXPECT_TRUE(C::CanonicalContainerState(registry).empty());
+    EXPECT_TRUE(C::SerializeContainerSnapshot(C::BuildContainerSnapshot(registry)).empty());
+}
+
+TEST_F(ContainerTest, TickContainersSettlesInAscendingIdentityOrderRegardlessOfCreationOrder) {
+    for (const bool reverse : {false, true}) {
+        entt::registry registry;
+        std::vector<std::uint64_t> ids = {31, 7, 19};
+        if (reverse)
+            std::reverse(ids.begin(), ids.end());
+        for (const auto id : ids) {
+            const auto e = registry.create();
+            registry.emplace<SimulationIdentityComponent>(e, id);
+            auto& c = registry.emplace<C::ContainerComponent>(
+                e, C::MakeContainer(*defs.Find("test_chest")));
+            ASSERT_TRUE(C::Open(Ctx(), id, c, Near()).ok());
+        }
+        (void)events.Drain();
+        for (int i = 0; i < 6; ++i)
+            C::TickContainers(registry, Ctx());
+        const auto drained = events.Drain();
+        ASSERT_EQ(drained.size(), 3u);
+        EXPECT_EQ(drained[0].container_id, 7u);
+        EXPECT_EQ(drained[1].container_id, 19u);
+        EXPECT_EQ(drained[2].container_id, 31u);
+    }
+}
+
+// --- Persistence ---------------------------------------------------------------------------------
+
+entt::registry MakeWorld(Harness& t, bool reverse) {
+    entt::registry registry;
+    std::vector<std::pair<std::uint64_t, const char*>> specs = {{kChestId, "test_chest"},
+                                                                {kJarId, "test_jar"}};
+    if (reverse)
+        std::reverse(specs.begin(), specs.end());
+    for (const auto& [id, def] : specs) {
+        const auto e = registry.create();
+        registry.emplace<SimulationIdentityComponent>(e, id);
+        registry.emplace<C::ContainerComponent>(e, C::MakeContainer(*t.defs.Find(def)));
+    }
+    return registry;
+}
+
+void Populate(Harness& t, entt::registry& registry) {
+    for (const auto e : registry.view<C::ContainerComponent>()) {
+        auto& c = registry.get<C::ContainerComponent>(e);
+        const auto id = registry.get<SimulationIdentityComponent>(e).id;
+        if (id == kChestId) {
+            c.store.slots[0] = {"test_apple", 3};
+            c.store.slots[2] = {"test_brick", 1};
+            ASSERT_TRUE(C::Lock(t.Ctx(), id, c, t.Near(), 424242).ok());
+        } else {
+            c.store.slots[1] = {"test_flask", 1};
+            ASSERT_TRUE(C::Open(t.Ctx(), id, c, t.Near()).ok());
+        }
+    }
+}
+
+TEST_F(ContainerTest, SaveRoundTripIsByteExactAndIndependentOfCreationOrder) {
+    entt::registry a = MakeWorld(*this, false);
+    entt::registry b = MakeWorld(*this, true);
+    Populate(*this, a);
+    Populate(*this, b);
+    const std::string bytes = C::CanonicalContainerState(a);
+    ASSERT_FALSE(bytes.empty());
+    EXPECT_EQ(bytes, C::CanonicalContainerState(b));
+
+    C::ContainerSnapshot loaded;
+    std::string error;
+    ASSERT_TRUE(C::LoadContainerSnapshot(bytes, defs, items, loaded, error)) << error;
+    entt::registry restored;
+    C::ApplyContainerSnapshot(restored, loaded);
+    EXPECT_EQ(C::CanonicalContainerState(restored), bytes);
+    // Restored limits and filters come from the kit, not the save.
+    for (const auto e : restored.view<C::ContainerComponent>()) {
+        const auto& c = restored.get<C::ContainerComponent>(e);
+        EXPECT_EQ(c.store.max_mass_g, defs.Find(c.definition_id)->max_mass_g);
+    }
+}
+
+TEST_F(ContainerTest, SaveRoundTripThroughTheMemberFile) {
+    entt::registry world = MakeWorld(*this, false);
+    Populate(*this, world);
+    const std::string bytes = C::CanonicalContainerState(world);
+    const auto dir = Luminumbra::TestSupport::CreateUniqueTempDirectory("containers");
+    std::string error;
+    ASSERT_TRUE(C::WriteContainerStateMember(dir, bytes, error)) << error;
+    std::string read;
+    ASSERT_TRUE(C::ReadContainerStateMember(dir, read, error)) << error;
+    EXPECT_EQ(read, bytes);
+    // Emptying the containers removes the member so they do not resurrect on reopen.
+    ASSERT_TRUE(C::WriteContainerStateMember(dir, {}, error)) << error;
+    ASSERT_TRUE(C::ReadContainerStateMember(dir, read, error)) << error;
+    EXPECT_TRUE(read.empty());
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+}
+
+TEST_F(ContainerTest, DecodeRefusesEveryTruncationAndLeavesOutputUntouched) {
+    entt::registry world = MakeWorld(*this, false);
+    Populate(*this, world);
+    const std::string bytes = C::CanonicalContainerState(world);
+    C::ContainerSnapshot sentinel;
+    sentinel.containers.resize(1);
+    sentinel.containers[0].id = 99;
+    for (std::size_t length = 1; length < bytes.size(); ++length) {
+        C::ContainerSnapshot out = sentinel;
+        std::string error;
+        EXPECT_FALSE(C::LoadContainerSnapshot(
+            std::string_view(bytes).substr(0, length), defs, items, out, error))
+            << "length " << length;
+        EXPECT_EQ(out.containers.size(), 1u);
+        EXPECT_EQ(out.containers[0].id, 99u);
+    }
+    // Any single flipped byte is caught by the checksum or a field check.
+    for (std::size_t index = 0; index < bytes.size(); ++index) {
+        std::string corrupt = bytes;
+        corrupt[index] = static_cast<char>(corrupt[index] ^ 0x5a);
+        C::ContainerSnapshot out;
+        std::string error;
+        EXPECT_FALSE(C::LoadContainerSnapshot(corrupt, defs, items, out, error))
+            << "byte " << index;
+    }
+}
+
+TEST_F(ContainerTest, DecodeRefusesStateThatViolatesTheKitDefinition) {
+    entt::registry world = MakeWorld(*this, false);
+    Populate(*this, world);
+    const auto refuses = [&](const char* name, const std::function<void(entt::registry&)>& mutate) {
+        entt::registry copy = MakeWorld(*this, false);
+        Populate(*this, copy);
+        mutate(copy);
+        const std::string bytes = C::CanonicalContainerState(copy);
+        C::ContainerSnapshot out;
+        std::string error;
+        EXPECT_FALSE(C::LoadContainerSnapshot(bytes, defs, items, out, error)) << name;
+        EXPECT_FALSE(error.empty()) << name;
+    };
+    const auto chest_of = [&](entt::registry& r) -> C::ContainerComponent& {
+        for (const auto e : r.view<C::ContainerComponent>())
+            if (r.get<SimulationIdentityComponent>(e).id == kChestId)
+                return r.get<C::ContainerComponent>(e);
+        throw std::logic_error("chest missing");
+    };
+    refuses("unknown definition", [&](auto& r) { chest_of(r).definition_id = "test_ghost"; });
+    refuses("slot count differs", [&](auto& r) { chest_of(r).store.slots.pop_back(); });
+    refuses("unknown item", [&](auto& r) { chest_of(r).store.slots[1] = {"test_ghost", 1}; });
+    refuses("stack over item limit",
+            [&](auto& r) { chest_of(r).store.slots[1] = {"test_pebble", 21}; });
+    refuses("filtered item", [&](auto& r) { chest_of(r).store.slots[1] = {"test_flask", 1}; });
+    refuses("over the mass limit",
+            [&](auto& r) { chest_of(r).store.slots[1] = {"test_brick", 4}; });
+    refuses("settle without movement", [&](auto& r) { chest_of(r).settle_remaining = 3; });
+    refuses("locked while open", [&](auto& r) { chest_of(r).lid = C::LidState::Open; });
+    refuses("lock code while unlocked", [&](auto& r) { chest_of(r).locked = false; });
+}
+
+TEST_F(ContainerTest, ZeroContainersContributeNothingToAnyHash) {
+    entt::registry empty;
+    C::ContainerAuthorityContributor contributor;
+    contributor.Refresh(empty);
+    EXPECT_TRUE(contributor.canonical_state().empty());
+    EXPECT_TRUE(contributor.ComputeHash().empty());
+    Luminumbra::Persistence::AuthorityContributorRegistry registry;
+    ASSERT_TRUE(registry.Register(contributor));
+    EXPECT_TRUE(registry.SerializeCanonicalState().empty());
+    // The registered-but-empty contributor leaves the legacy golden hashes byte-identical.
+    EXPECT_EQ(Luminumbra::Persistence::ComposeWorldHash(
+                  "chunk", "wind", "weather", "aether", "scent", "ecology", "plant", registry),
+              "76950c71eb8bf95e");
+    EXPECT_EQ(Luminumbra::Persistence::ComposeWorldHash("", "", "", "", "", "", "", registry),
+              "9deb9f80f9012248");
+}
+
+TEST_F(ContainerTest, ContainersChangeTheHashAndContentChangesItAgain) {
+    entt::registry world = MakeWorld(*this, false);
+    C::ContainerAuthorityContributor contributor;
+    Luminumbra::Persistence::AuthorityContributorRegistry registry;
+    ASSERT_TRUE(registry.Register(contributor));
+    const auto hash = [&] {
+        contributor.Refresh(world);
+        return Luminumbra::Persistence::ComposeWorldHash(
+            "chunk", "wind", "weather", "aether", "scent", "ecology", "plant", registry);
+    };
+    const std::string with_empty_containers = hash();
+    EXPECT_NE(with_empty_containers, "76950c71eb8bf95e");
+    Populate(*this, world);
+    const std::string with_content = hash();
+    EXPECT_NE(with_content, with_empty_containers);
+    EXPECT_EQ(hash(), with_content); // stable across repeated reads
+    world.clear();
+    EXPECT_EQ(hash(), "76950c71eb8bf95e"); // removing every container restores the legacy hash
+}
+
+// --- Replication ---------------------------------------------------------------------------------
+
+TEST_F(ContainerTest, ReplicationDeltaMirrorsServerStateAndNeverSendsTheLockCode) {
+    entt::registry world = MakeWorld(*this, false);
+    Populate(*this, world);
+    std::map<std::uint64_t, C::ContainerReplState> mirror;
+    C::AckedRevisions acked;
+    auto msg = C::BuildContainerDelta(world, 200, acked);
+    ASSERT_EQ(msg.changed.size(), 2u);
+    EXPECT_LT(msg.changed[0].id, msg.changed[1].id);
+    const auto frame = C::EncodeContainerDelta(msg);
+    // The secret lock code (424242 = 0x67932) must not appear on the wire.
+    const std::vector<std::uint8_t> secret = {0x32, 0x79, 0x06, 0x00};
+    EXPECT_EQ(std::search(frame.begin(), frame.end(), secret.begin(), secret.end()), frame.end());
+    C::ContainerDeltaMsg decoded;
+    ASSERT_TRUE(C::DecodeContainerDelta(frame, decoded));
+    EXPECT_EQ(decoded.changed, msg.changed);
+    C::ApplyContainerDelta(mirror, decoded);
+    C::AckContainerDelta(acked, decoded);
+    EXPECT_EQ(mirror.size(), 2u);
+    EXPECT_TRUE(mirror.at(kChestId).locked);
+    EXPECT_EQ(mirror.at(kChestId).slots[0], (C::ItemStack{"test_apple", 3}));
+
+    // Acked and unchanged: nothing is sent.
+    const auto quiet = C::BuildContainerDelta(world, 201, acked);
+    EXPECT_TRUE(quiet.empty());
+    EXPECT_TRUE(C::EncodeContainerDelta(quiet).empty());
+
+    // One change goes out alone.
+    for (const auto e : world.view<C::ContainerComponent>()) {
+        if (world.get<SimulationIdentityComponent>(e).id == kJarId) {
+            auto& jar_c = world.get<C::ContainerComponent>(e);
+            jar_c.store.slots[0] = {"test_apple", 1};
+            ++jar_c.revision;
+        }
+    }
+    const auto one = C::BuildContainerDelta(world, 202, acked);
+    ASSERT_EQ(one.changed.size(), 1u);
+    EXPECT_EQ(one.changed[0].id, kJarId);
+    // A dropped message strands nothing: without an ack the same change is sent again.
+    EXPECT_EQ(C::BuildContainerDelta(world, 203, acked).changed, one.changed);
+}
+
+TEST_F(ContainerTest, ReplicationBudgetsDeferExcessAndDeliveryCompletesAfterAcks) {
+    entt::registry world;
+    for (std::uint64_t id = 1; id <= 10; ++id) {
+        const auto e = world.create();
+        world.emplace<SimulationIdentityComponent>(e, id);
+        world.emplace<C::ContainerComponent>(e, C::MakeContainer(*defs.Find("test_jar")));
+    }
+    C::ContainerReplBudgets budgets;
+    budgets.max_records = 4;
+    std::map<std::uint64_t, C::ContainerReplState> mirror;
+    C::AckedRevisions acked;
+    std::size_t messages = 0;
+    while (true) {
+        const auto msg = C::BuildContainerDelta(world, messages, acked, budgets);
+        if (msg.empty())
+            break;
+        EXPECT_LE(msg.changed.size(), 4u);
+        C::ApplyContainerDelta(mirror, msg);
+        C::AckContainerDelta(acked, msg);
+        ASSERT_LT(++messages, 10u);
+    }
+    EXPECT_EQ(messages, 3u);
+    EXPECT_EQ(mirror.size(), 10u);
+
+    // The byte budget always admits at least one record so progress is guaranteed.
+    C::ContainerReplBudgets tiny;
+    tiny.max_bytes = 1;
+    const auto first = C::BuildContainerDelta(world, 0, {}, tiny);
+    EXPECT_EQ(first.changed.size(), 1u);
+}
+
+TEST_F(ContainerTest, ReplicationReportsRemovedAndHonoursInterest) {
+    entt::registry world = MakeWorld(*this, false);
+    C::AckedRevisions acked;
+    auto msg = C::BuildContainerDelta(world, 1, acked);
+    C::AckContainerDelta(acked, msg);
+    const auto only_jar = [](std::uint64_t id) {
+        return id == kJarId;
+    };
+    const auto narrowed = C::BuildContainerDelta(world, 2, acked, {}, only_jar);
+    EXPECT_TRUE(narrowed.changed.empty());
+    ASSERT_EQ(narrowed.removed.size(), 1u);
+    EXPECT_EQ(narrowed.removed[0], kChestId);
+    world.clear();
+    const auto gone = C::BuildContainerDelta(world, 3, acked);
+    EXPECT_EQ(gone.removed.size(), 2u);
+    std::map<std::uint64_t, C::ContainerReplState> mirror;
+    C::ApplyContainerDelta(mirror, msg);
+    C::ApplyContainerDelta(mirror, gone);
+    EXPECT_TRUE(mirror.empty());
+}
+
+TEST_F(ContainerTest, ReplicationDecodeRefusesEveryTruncation) {
+    entt::registry world = MakeWorld(*this, false);
+    Populate(*this, world);
+    const auto frame = C::EncodeContainerDelta(C::BuildContainerDelta(world, 5, {}));
+    for (std::size_t length = 1; length < frame.size(); ++length) {
+        const std::vector<std::uint8_t> cut(frame.begin(), frame.begin() + length);
+        C::ContainerDeltaMsg out;
+        EXPECT_FALSE(C::DecodeContainerDelta(cut, out)) << "length " << length;
+    }
+    C::ContainerDeltaMsg out;
+    EXPECT_TRUE(C::DecodeContainerDelta({}, out));
+    EXPECT_TRUE(out.empty());
+}
+
+} // namespace
