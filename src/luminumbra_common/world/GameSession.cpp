@@ -1296,9 +1296,12 @@ struct GameSession::FoliageStep {
         has_registry_work = luminumbra::foliage::FoliageRegistryStage::HasWork(
             selected, session.m_authorityProfile.elapsed_consumers);
         if (has_registry_work || !step.pages.empty() || !windows.resumes.empty()) {
-            step.registry.Begin(selected,
-                                ledger.next_persistent_id(),
-                                session.m_authorityProfile.elapsed_consumers);
+            const bool elapsed = session.m_authorityProfile.elapsed_consumers;
+#ifdef LUMINUMBRA_LEGACY_PLANT_STORAGE
+            step.registry.Begin(selected, ledger.next_persistent_id(), elapsed);
+#else
+            step.registry.Begin(selected, ledger, elapsed);
+#endif
         }
         step.replay = std::make_unique<luminumbra::foliage::FoliageWindowReplay>(
             step.pages, step.field_windows, target_tick, true);
@@ -1327,19 +1330,34 @@ struct GameSession::FoliageStep {
     static RegionConsumerGate
     Gate(GameSession& session, const entt::registry& candidate, const FoliageStep* step) {
         if (!session.m_activeRegionsEnabled) {
+#ifdef LUMINUMBRA_LEGACY_PLANT_STORAGE
             return {};
+#else
+            return RegionConsumerGate(RegionConsumerGate::PlantIdentity::Simulation);
+#endif
         }
         if (session.m_authorityProfile.elapsed_consumers) {
             return RegionConsumerGate(
                 candidate,
                 session.m_foliageStep->consumer_due,
                 session.m_consumerGateScratch,
+#ifdef LUMINUMBRA_LEGACY_PLANT_STORAGE
                 RegionConsumerGate::PlantIdentity::Legacy,
+#else
+                RegionConsumerGate::PlantIdentity::Simulation,
+#endif
                 RegionElapsedTicks(session.m_foliageStep->consumer_windows.elapsed),
                 session.m_worldClock.tick());
         }
         const auto& owners = step ? step->due : session.m_regionSchedule.due;
+#ifdef LUMINUMBRA_LEGACY_PLANT_STORAGE
         return RegionConsumerGate(candidate, owners, session.m_consumerGateScratch);
+#else
+        return RegionConsumerGate(candidate,
+                                  owners,
+                                  session.m_consumerGateScratch,
+                                  RegionConsumerGate::PlantIdentity::Simulation);
+#endif
     }
     void AdvanceReplay() {
         if (advanced || !replay || replay->remaining_steps() == 0) {
@@ -1459,7 +1477,11 @@ struct GameSession::FoliageStep {
                 selected, session.m_authorityProfile.elapsed_consumers);
             step.registry.Abort();
             step.registry.Begin(selected,
+#ifdef LUMINUMBRA_LEGACY_PLANT_STORAGE
                                 session.m_activeRegionLedger.next_persistent_id(),
+#else
+                                session.m_activeRegionLedger,
+#endif
                                 session.m_authorityProfile.elapsed_consumers);
         }
         // A newly discovered long window waits for preflight on the next update.
@@ -1695,6 +1717,7 @@ struct GameSession::FoliageStep {
             return fol::NutrientAt(*session.m_soilGrid, position.x, position.z, x, z, 1.0f);
         }
         return fol::MoistureAt(*session.m_irrigationGrid, position.x, position.z, x, z, 1.0f);
+#ifdef LUMINUMBRA_LEGACY_PLANT_STORAGE
     }
     static bool AllocateIdentity(GameSession& session,
                                  std::uint64_t tick,
@@ -1716,6 +1739,7 @@ struct GameSession::FoliageStep {
             return false;
         }
         return true;
+#endif
     }
     void PreparePublication(GameSession& session) {
         for (auto entity :
@@ -1993,6 +2017,10 @@ bool GameSession::AdoptPreparedWorld(const std::shared_ptr<WorldPreparation>& pr
     // Consuming a prepared result twice must never replace live state twice.
     prepared->ready = false;
     if (prepared->state_only) {
+#ifndef LUMINUMBRA_LEGACY_PLANT_STORAGE
+        if (!AdmitRosterReplacement(prepared->loaded))
+            return false;
+#endif
         AdoptWorldStateFrom(prepared->state_directory, prepared->loaded);
         return true;
     }
@@ -2002,6 +2030,7 @@ bool GameSession::AdoptPreparedWorld(const std::shared_ptr<WorldPreparation>& pr
 // Session composition only: systems remain owned by the session. No stored hooks or
 // borrowed callbacks survive execution of a tick.
 struct GameSession::EcologySchedule {
+    luminumbra::foliage::PlantHashScratch plant_hash;
     ModuleRegistry modules;
     PhaseScheduler scheduler;
 
@@ -2130,6 +2159,13 @@ GameSession::GameSession(const AuthorityProfileOptions& authority_profile,
                          AuthorityProfileTag /*tag*/)
     : m_authorityProfile(authority_profile)
     , m_ecologySchedule(std::make_unique<EcologySchedule>()) {
+#ifndef LUMINUMBRA_LEGACY_PLANT_STORAGE
+    // PlantTag is the common admission point for farming, scenario and scatter
+    // factories. Restores and staged births already carry their issued identity.
+    m_registry.ctx().emplace<luminumbra::foliage::PlantIdentitySource>(&m_activeRegionLedger);
+    m_registry.on_construct<Components::PlantTag>().connect<&GameSession::AssignPlantIdentity>(
+        *this);
+#endif
     m_scriptState = std::make_unique<Luminumbra::scripting::LuaState>();
     m_registry.on_destroy<Luminumbra::Components::CreaturePhysicsComponent>()
         .connect<&RemoveCreatureAvatar>(*this);
@@ -3071,6 +3107,7 @@ std::uint32_t GameSession::TickSimulation(double frame_dt, bool defer_water_auth
                                                TelemetryComp::TransformComponent>(foliage_registry);
                 });
                 if (!foliage_registry.view<Comp::CropLifecycleComponent>().empty()) {
+#ifdef LUMINUMBRA_LEGACY_PLANT_STORAGE
                     const auto allocate_identity = [this, current_tick, foliage_step](
                                                        std::uint64_t& id) {
                         return FoliageStep::AllocateIdentity(*this, current_tick, foliage_step, id);
@@ -3082,6 +3119,18 @@ std::uint32_t GameSession::TickSimulation(double frame_dt, bool defer_water_auth
                         fol::RunCropLifecycleOnTick(
                             foliage_registry, current_tick, 0, foliage_gate, allocate_identity);
                     }
+#else
+                    auto& allocator = foliage_step ? foliage_step->registry.identity_allocator()
+                                                   : m_activeRegionLedger;
+                    const auto lifecycle =
+                        elapsed_consumers
+                            ? fol::RunCropLifecycleRegional(
+                                  foliage_registry, current_tick, foliage_gate, 0, allocator)
+                            : fol::RunCropLifecycleOnTick(
+                                  foliage_registry, current_tick, 0, foliage_gate, allocator);
+                    if (lifecycle.identity_exhausted)
+                        LatchRegionFault(current_tick, "persistent id space exhausted");
+#endif
                     if (m_regionFault) {
                         return i + 1;
                     }
@@ -6275,11 +6324,18 @@ bool GameSession::PrepareWorldMetadataTo(const fs::path& save_dir,
         metadata_json["ambientFieldAnchor"] = {{"x", m_ambientFieldAnchor.x},
                                                {"y", m_ambientFieldAnchor.y},
                                                {"z", m_ambientFieldAnchor.z}};
+#ifdef LUMINUMBRA_LEGACY_PLANT_STORAGE
         // Marks a directory that must carry a snapshot index (downgrade guard, S4). Written only
         // inside a snapshot transaction, so the marker and the index always appear together.
         metadata_json["snapshotFormat"] = 1;
         metadata_json["container_version"] = Persistence::WorldSaveService::kIndexedMetadataVersion;
+#endif
     }
+#ifndef LUMINUMBRA_LEGACY_PLANT_STORAGE
+    // The indexed v2 roster is mandatory in both region modes, including creation.
+    metadata_json["snapshotFormat"] = 1;
+    metadata_json["container_version"] = Persistence::WorldSaveService::kIndexedMetadataVersion;
+#endif
     if (m_weatherSchedule) {
         metadata_json["container_version"] = Persistence::kScheduledWeatherMetadataVersion;
         metadata_json["weatherSchedule"] = m_weatherSchedule->canonical_bytes();
@@ -6347,8 +6403,10 @@ bool AdmitSavePayloadRemoval(const fs::path& path) {
 }
 
 struct SavePayloadRemovals {
+#ifdef LUMINUMBRA_LEGACY_PLANT_STORAGE
     bool plant_entities;
     bool plant_identities;
+#endif
     bool field_pages;
     bool energy;
     bool ground_objects;
@@ -6362,6 +6420,7 @@ bool GroundSavePayloadIsEmpty(const GroundObjectStore& objects,
 }
 
 bool AdmitSavePayloadRemovals(const fs::path& directory, const SavePayloadRemovals& removals) {
+#ifdef LUMINUMBRA_LEGACY_PLANT_STORAGE
     // Six optional payloads; no world or directory traversal is added here.
     const std::array<std::pair<bool, fs::path>, 6> members{{
         {removals.creatures, directory / luminumbra::ai::kCreaturePath},
@@ -6372,6 +6431,15 @@ bool AdmitSavePayloadRemovals(const fs::path& directory, const SavePayloadRemova
         {removals.energy, directory / "aether_state.efs"},
         {removals.ground_objects, Persistence::WorldSaveService::ground_objects_path(directory)},
     }};
+#else
+    // Four optional payloads; no world or directory traversal is added here.
+    const std::array<std::pair<bool, fs::path>, 4> members{{
+        {removals.creatures, directory / luminumbra::ai::kCreaturePath},
+        {removals.field_pages, Persistence::WorldSaveService::field_pages_path(directory)},
+        {removals.energy, directory / "aether_state.efs"},
+        {removals.ground_objects, Persistence::WorldSaveService::ground_objects_path(directory)},
+    }};
+#endif
     for (const auto& [removing, path] : members) {
         if (removing && !AdmitSavePayloadRemoval(path)) {
             LUMINUMBRA_CORE_ERROR("World state save refused: cannot prepare payload removal: {}",
@@ -6648,6 +6716,7 @@ bool GameSession::SaveWorldStateToImpl(const std::filesystem::path& save_dir,
         }
         result.chunks_total = state.size();
 
+#ifdef LUMINUMBRA_LEGACY_PLANT_STORAGE
         //  project the live plant roster ONCE and persist it as a sibling file in
         // BOTH the dirty-empty and the normal save path (plants are independent of chunk
         // dirtiness). An empty roster writes NO file, so a no-plant save stays byte-identical (the
@@ -6666,6 +6735,17 @@ bool GameSession::SaveWorldStateToImpl(const std::filesystem::path& save_dir,
             LUMINUMBRA_CORE_ERROR("Saved-input admission refused: invalid plant component value.");
             return false;
         }
+#else
+        Ecs::EntityRegistrySnapshot plant_snapshot;
+        std::string plant_error;
+        if (!luminumbra::foliage::BuildPlantEntitySnapshot(
+                m_registry, plant_snapshot, plant_error) ||
+            !luminumbra::foliage::ValidatePlantEntitySnapshot(
+                plant_snapshot, m_activeRegionLedger, m_groundObjects, plant_error)) {
+            LUMINUMBRA_CORE_ERROR("World save refused: {}", plant_error);
+            return false;
+        }
+#endif
 
         std::string creature_bytes;
         bool remove_creatures = false;
@@ -6770,8 +6850,10 @@ bool GameSession::SaveWorldStateToImpl(const std::filesystem::path& save_dir,
         // A Windows CRT reader without FILE_SHARE_DELETE must leave the save untouched.
         // This is admission only. The transaction still rechecks identity at removal.
         const SavePayloadRemovals removals{
+#ifdef LUMINUMBRA_LEGACY_PLANT_STORAGE
             .plant_entities = plant_snapshot.entities.empty(),
             .plant_identities = !persistent_plants || plant_snapshot.entities.empty(),
+#endif
             .field_pages = write_fields && m_fieldPages.empty(),
             .energy = prepared_energy.state.has_value() && prepared_energy.remove,
             .ground_objects = m_activeRegionsEnabled && write_metadata && !m_transientWorld &&
@@ -6783,6 +6865,7 @@ bool GameSession::SaveWorldStateToImpl(const std::filesystem::path& save_dir,
         if (!AdmitSavePayloadRemovals(save_dir, removals)) {
             return false;
         }
+#ifdef LUMINUMBRA_LEGACY_PLANT_STORAGE
         if ((m_activeRegionsEnabled || m_continuationOptions.owner_continuation ||
              Persistence::snapshot_index_exists(save_dir)) &&
             !Persistence::SaveTransaction::active_for(save_dir)) {
@@ -6791,6 +6874,14 @@ bool GameSession::SaveWorldStateToImpl(const std::filesystem::path& save_dir,
             if (!outer)
                 return false;
         }
+#else
+        if (!Persistence::SaveTransaction::active_for(save_dir)) {
+            outer =
+                StartOuterSave(save_dir, m_worldClock.tick(), m_activeRegionLedger.local_anchor());
+            if (!outer)
+                return false;
+        }
+#endif
 
         if (m_activeRegionsEnabled && !m_regionDurableDirectory.empty() &&
             (source_path_error || target_path_error)) {
@@ -6996,6 +7087,10 @@ bool GameSession::LoadWorldStateFrom(const std::filesystem::path& save_dir) {
             return false;
         }
     }
+#ifndef LUMINUMBRA_LEGACY_PLANT_STORAGE
+    if (!AdmitRosterReplacement(state))
+        return false;
+#endif
     AdoptWorldStateFrom(save_dir, state);
     return true;
 }
@@ -7204,6 +7299,13 @@ bool GameSession::ReadPreparedWorldState(
                 *state.ledger, save_dir, &errors, state.clock, stop)) {
             error =
                 errors.empty() ? std::string(ActiveRegionLedger::kCorruptMessage) : errors.front();
+#ifndef LUMINUMBRA_LEGACY_PLANT_STORAGE
+            return false;
+        }
+        if (!state.ledger->reserve_persistent_ids(state.plants.next_id)) {
+            state.input_refused = true;
+            error = "Corrupt plant authority: invalid allocator cursor.";
+#endif
             return false;
         }
         if (!Persistence::WorldSaveService::load_ground_objects(state.ground_objects,
@@ -7442,6 +7544,49 @@ bool GameSession::ReadPreparedWorldState(
     return !cancelled();
 }
 
+// Full opening replaces the world. Only in-session adoption has live residents
+// outside the saved roster, or a newer allocator cursor which must survive.
+bool GameSession::AdmitRosterReplacement(LoadedWorldState& saved) {
+    const auto next = std::max(saved.plants.next_id, m_activeRegionLedger.next_persistent_id());
+    const auto refuse = [this]() {
+        m_worldOpenError = "Corrupt plant authority: conflicting participant identity or capacity.";
+        return false;
+    };
+    if (saved.ledger && !saved.ledger->reserve_persistent_ids(next))
+        return refuse();
+    std::set<std::uint64_t> ids;
+    for (const auto& plant : saved.plants.entities)
+        ids.insert(plant.entity_id);
+    for (const auto& creature : saved.creatures.entities)
+        ids.insert(creature.id);
+    for (const auto& entry : saved.ground_objects.objects())
+        ids.insert(entry.first);
+    for (const auto entity : m_registry.view<const Components::SimulationIdentityComponent>()) {
+        if (m_registry.all_of<Components::PlantTag>(entity) ||
+            (m_activeRegionsEnabled &&
+             m_registry.all_of<Components::CreatureComponent, Components::CreatureRegionComponent>(
+                 entity)))
+            continue;
+        const auto id = m_registry.get<Components::SimulationIdentityComponent>(entity).id;
+        if (!simulation::IsValidSimulationId(id) ||
+            id >= m_activeRegionLedger.next_persistent_id() || !ids.insert(id).second)
+            return refuse();
+    }
+    auto residents = m_registry.storage<entt::entity>().free_list() -
+                     m_registry.view<Components::PlantTag>().size();
+    if (m_activeRegionsEnabled) {
+        for (const auto entity :
+             m_registry.view<Components::CreatureComponent, Components::CreatureRegionComponent>())
+            if (!m_registry.all_of<Components::PlantTag>(entity))
+                --residents;
+    }
+    if (saved.plants.entities.size() + saved.creatures.entities.size() >
+        entt::entt_traits<entt::entity>::entity_mask - residents)
+        return refuse();
+    saved.plants.next_id = next;
+    return true;
+}
+
 void GameSession::AdoptWorldStateFrom(const fs::path& save_dir, LoadedWorldState& saved) {
     DisableFarWorldAuthorityProducer();
     if (saved.owner_physics) {
@@ -7538,10 +7683,12 @@ void GameSession::AdoptWorldStateFrom(const fs::path& save_dir, LoadedWorldState
                                                                   : m_windFieldSystem.get());
         }
     }
+#ifdef LUMINUMBRA_LEGACY_PLANT_STORAGE
     if (!saved.snapshot_present && !m_activeRegionsEnabled) {
         m_worldSystem->SetWaterSimWindowCursor(saved.water_sim_cursor);
         return; // legacy fresh world
     }
+#endif
     auto& loaded = saved.chunks;
     std::size_t adopted = 0;
     std::size_t remeshed_for_revision = 0;
@@ -7616,6 +7763,7 @@ void GameSession::AdoptWorldStateFrom(const fs::path& save_dir, LoadedWorldState
         }
     }
 
+#ifdef LUMINUMBRA_LEGACY_PLANT_STORAGE
     // Plant numeric projection was admitted before any live state changed. A persistent
     // roster on either side requires replacement so the restored ledger has no stale owners.
     if (saved.plants.persistent_identity ||
@@ -7624,8 +7772,29 @@ void GameSession::AdoptWorldStateFrom(const fs::path& save_dir, LoadedWorldState
         const std::vector<entt::entity> stale(stale_view.begin(), stale_view.end());
         m_registry.destroy(stale.begin(), stale.end());
     }
-    luminumbra::foliage::ApplyPlantEntitySnapshot(m_registry, saved.plants);
+#else
+    if (!saved.ledger && !m_activeRegionLedger.reserve_persistent_ids(saved.plants.next_id))
+        throw std::logic_error("Admitted plant cursor could not be restored");
+    // Release both outgoing rosters before resolving any incoming ID. A role
+    // change across snapshots must not appear to collide with a stale owner.
+    const auto old_plants = m_registry.view<Components::PlantTag>();
+    std::vector<entt::entity> stale(old_plants.begin(), old_plants.end());
+    m_registry.destroy(stale.begin(), stale.end());
     if (m_activeRegionsEnabled) {
+        const auto old =
+            m_registry.view<Components::CreatureComponent, Components::CreatureRegionComponent>();
+        stale.assign(old.begin(), old.end());
+        m_registry.destroy(stale.begin(), stale.end());
+    }
+#endif
+#ifdef LUMINUMBRA_LEGACY_PLANT_STORAGE
+    luminumbra::foliage::ApplyPlantEntitySnapshot(m_registry, saved.plants);
+#else
+    if (!luminumbra::foliage::ApplyPlantEntitySnapshot(m_registry, saved.plants))
+        throw std::logic_error("Admitted plant roster could not be restored");
+#endif
+    if (m_activeRegionsEnabled) {
+#ifdef LUMINUMBRA_LEGACY_PLANT_STORAGE
         const auto old = m_registry.view<Components::CreatureComponent>();
         std::vector<entt::entity> stale;
         for (const auto entity : old)
@@ -7633,6 +7802,7 @@ void GameSession::AdoptWorldStateFrom(const fs::path& save_dir, LoadedWorldState
                 m_registry.all_of<Components::CreatureRegionComponent>(entity))
                 stale.push_back(entity);
         m_registry.destroy(stale.begin(), stale.end());
+#endif
         if (!saved.creatures.entities.empty())
             luminumbra::ai::ApplyCreatureSnapshot(m_registry, saved.creatures);
         SyncCreatureRegions();
@@ -8190,9 +8360,13 @@ std::string GameSession::ComputeScentSubHash() const {
     return Persistence::StableChecksum(bytes.str());
 }
 
-bool GameSession::HasPlantParticipants() const {
-    auto plants = m_registry.view<const Luminumbra::Components::PlantTag>();
-    return plants.begin() != plants.end();
+void GameSession::AssignPlantIdentity(entt::registry& registry, entt::entity plant) {
+    if (registry.all_of<Components::SimulationIdentityComponent>(plant))
+        return;
+    const auto identity = simulation::AllocateSimulationIdentity(m_activeRegionLedger);
+    if (!identity)
+        throw std::length_error("Plant simulation identity exhausted");
+    registry.emplace<Components::SimulationIdentityComponent>(plant, *identity);
 }
 
 void GameSession::InitializeEnergyFieldState() {
@@ -8223,7 +8397,8 @@ std::string GameSession::ComputeAetherStateSubHash() const {
 }
 
 std::string GameSession::ComputePlantSubHash() const {
-    if (!HasPlantParticipants()) {
+#ifdef LUMINUMBRA_LEGACY_PLANT_STORAGE
+    if (m_registry.view<const Components::PlantTag>().empty()) {
         return {};
     }
     // Hash the id-ordered sequence of integer growth state (geometry is visual-only;
@@ -8246,6 +8421,10 @@ std::string GameSession::ComputePlantSubHash() const {
               << g.growth_points << ',' << g.stress_points << ';';
     }
     return Persistence::StableChecksum(bytes.str());
+#else
+    return luminumbra::foliage::PlantProjection(
+        m_registry, m_activeRegionLedger.next_persistent_id(), m_ecologySchedule->plant_hash);
+#endif
 }
 
 } // namespace Luminumbra::world

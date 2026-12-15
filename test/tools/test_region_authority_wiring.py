@@ -2435,8 +2435,8 @@ class SimulationHostWiring(unittest.TestCase):
         for token in (".simulation_host_integration = true", "s->SetActiveRegionsEnabled(false)",
                       "expected.SetHostSimulationAnchors(ignored)",
                       "expected.PrepareSimulationCollisions(1)", "ExpectSameWorldHash(session, expected)",
-                      "expected.SaveWorldStateTo(profile_save)", "EXPECT_EQ(profile_files, 2u)",
-                      "ReadClockTestFile(fixture / entry.path().filename())"):
+                      "expected.SaveWorldStateTo(profile_save)", "EXPECT_EQ(profile_files, 4u)",
+                      "ExpectedRegionMember(fixture, entry.path().filename())"):
             self.assertIn(token, golden)
 
     def test_native_host_regressions_are_registered_and_nonvacuous(self):

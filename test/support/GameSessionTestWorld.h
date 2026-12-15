@@ -8,7 +8,9 @@
 #include "luminumbra_common/ai/EcologyHash.h"
 #include "luminumbra_common/components/CoreComponents.h"
 #include "luminumbra_common/components/PlantComponents.h"
+#include "luminumbra_common/ecs/EntitySnapshot.h"
 #include "luminumbra_common/persistence/WorldPersistenceRoundtrip.h"
+#include "luminumbra_common/simulation/SimulationIdentity.h"
 #include "luminumbra_common/systems/AetherFieldSystem.h"
 #include "luminumbra_common/systems/SHIELD_WorldSystem.h"
 #include "luminumbra_common/systems/WeatherSystem.h"
@@ -109,6 +111,7 @@ inline std::string SessionWorldHash(GameSession& session) {
                                                      hashes.at("plants"));
 }
 
+#ifdef LUMINUMBRA_LEGACY_PLANT_STORAGE
 inline entt::entity ClockTestPlant(entt::registry& registry, const Luminumbra::Vec3& position) {
     const auto plant = registry.create();
     registry.emplace<Luminumbra::Components::PlantTag>(plant);
@@ -117,13 +120,40 @@ inline entt::entity ClockTestPlant(entt::registry& registry, const Luminumbra::V
     registry.emplace<Luminumbra::Components::TransformComponent>(plant).position = position;
     return plant;
 }
+#else
+inline entt::entity ClockTestPlant(entt::registry& registry,
+                                   const Luminumbra::Vec3& position,
+                                   std::uint64_t reserved_id = 0) {
+    const auto plant = registry.create();
+    using namespace Luminumbra;
+    if (reserved_id) {
+        registry.emplace<Components::SimulationIdentityComponent>(plant, reserved_id);
+    } else if (!registry.ctx().contains<simulation::PlantIdentitySource>()) {
+        auto& ledger = registry.ctx().emplace<world::ActiveRegionLedger>();
+        registry.emplace<Components::SimulationIdentityComponent>(
+            plant, simulation::AllocateSimulationIdentity(ledger).value());
+    }
+    registry.emplace<Luminumbra::Components::PlantTag>(plant);
+    registry.emplace<Luminumbra::Components::PlantGenomeComponent>(plant).genes.fill(0.5f);
+    registry.emplace<Luminumbra::Components::PlantGrowthComponent>(plant);
+    registry.emplace<Luminumbra::Components::TransformComponent>(plant).position = position;
+    return plant;
+}
+#endif
 
+#ifdef LUMINUMBRA_LEGACY_PLANT_STORAGE
 // Preserve the historical fixture bytes, including whitespace. The only change
 // to the expected region manifest is the required terrain generation marker.
 inline std::string ExpectedRegionMember(const fs::path& name, std::string bytes) {
     if (name == "world-manifest.json" && bytes.ends_with("\n}\n"))
         bytes.insert(bytes.size() - 3, ",\n    \"terrainGenerationRevision\": 1");
     return bytes;
+#else
+// Compare the unchanged chunk to the historical oracle and each indexed
+// singleton to its own production capture.
+inline std::string ExpectedRegionMember(const fs::path& fixture, const fs::path& name) {
+    return ReadClockTestFile(name == "r.0.0.lmr" ? fixture / name : fixture / "v2" / name);
+#endif
 }
 
 inline void AdoptRegionGoldenChunk(GameSession& session, int x) {

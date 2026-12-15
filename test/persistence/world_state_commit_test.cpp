@@ -2,6 +2,7 @@
 #include "../support/UniqueTempPath.h"
 #include "../support/WorldgenTestData.h"
 #include "luminumbra_common/core/JobSystem.h"
+#include "luminumbra_common/ecs/EntitySnapshot.h"
 #include "luminumbra_common/persistence/WorldSaveService.h"
 #include "luminumbra_common/systems/SHIELD_WorldSystem.h"
 #include "luminumbra_common/world/Chunk.h"
@@ -115,16 +116,26 @@ protected:
         ASSERT_TRUE(save_incrementally());
         EXPECT_EQ(fs::exists(save / "world_info.json"), GetParam());
         if (!GetParam()) {
+#ifdef LUMINUMBRA_LEGACY_PLANT_STORAGE
             EXPECT_EQ(fs::exists(save), dirty);
             EXPECT_FALSE(fs::exists(save / "preset.json"));
             EXPECT_EQ(fs::exists(WorldSaveService::world_manifest_path(save)), dirty);
+#else
+            EXPECT_TRUE(fs::exists(WorldSaveService::plant_entities_path(save)));
+            EXPECT_FALSE(fs::exists(save / "preset.json"));
+            EXPECT_TRUE(fs::exists(WorldSaveService::world_manifest_path(save)));
+#endif
             EXPECT_EQ(fs::exists(WorldSaveService::region_file_path(save, 0, 0)), dirty);
             std::size_t files = 0;
             if (fs::exists(save)) {
                 for (const auto& entry : fs::recursive_directory_iterator(save))
                     files += entry.is_regular_file() ? 1u : 0u;
             }
+#ifdef LUMINUMBRA_LEGACY_PLANT_STORAGE
             EXPECT_EQ(files, dirty ? 2u : 0u);
+#else
+            EXPECT_EQ(files, dirty ? 4u : 3u);
+#endif
         }
         session.GetWorldSystem()->SetWaterSimWindowCursor(65);
         ASSERT_TRUE(save_incrementally());
@@ -424,11 +435,19 @@ TEST_P(WorldStateCommit, MetadataOnlySaveCreatesFreshDestinationAfterAdmission) 
     ASSERT_FALSE(fs::exists(destination));
     ASSERT_TRUE(session.SaveWorldStateTo(destination));
     EXPECT_EQ(Metadata(destination).at("waterSimCursor"), 19u);
+#ifdef LUMINUMBRA_LEGACY_PLANT_STORAGE
     EXPECT_EQ(fs::exists(WorldSaveService::world_manifest_path(destination)), GetParam());
+#else
+    EXPECT_TRUE(fs::exists(WorldSaveService::world_manifest_path(destination)));
+#endif
     EXPECT_FALSE(fs::exists(destination / "aether_state.efs"));
     if (!GetParam()) {
         EXPECT_FALSE(Metadata(destination).contains("renderCalendar"));
+#ifdef LUMINUMBRA_LEGACY_PLANT_STORAGE
         EXPECT_FALSE(fs::exists(destination / "chunks"));
+#else
+        EXPECT_TRUE(fs::exists(WorldSaveService::plant_entities_path(destination)));
+#endif
         EXPECT_FALSE(fs::exists(destination / "preset.json"));
     }
     // A malformed metadata destination still refuses before creating siblings.
