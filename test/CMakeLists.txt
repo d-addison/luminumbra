@@ -2119,6 +2119,34 @@ target_link_libraries(jolt_tunneling_test PRIVATE
     luminumbra_common
 )
 
+# Destructible props: fracture sidecar loader, staged break/support/debris/settle
+# simulation, persistence and replication codecs. The synthetic wall fixture is
+# generated at build time by the same script the Python contract tests use.
+set(fracture_fixture_dir "${CMAKE_CURRENT_BINARY_DIR}/fracture")
+set(fracture_fixture_script "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/fracture/make_fracture_fixture.py")
+add_custom_command(
+    OUTPUT "${fracture_fixture_dir}/synthetic_wall.glb" "${fracture_fixture_dir}/synthetic_wall.fracture.json"
+    COMMAND "${Python3_EXECUTABLE}" -B "${fracture_fixture_script}" "${fracture_fixture_dir}"
+    DEPENDS "${fracture_fixture_script}" "${CMAKE_SOURCE_DIR}/tools/blender/fixtures/make_fixtures.py"
+            "${CMAKE_SOURCE_DIR}/tools/blender/validate_glb.py"
+    VERBATIM)
+add_executable(destruction_test
+    destruction/destruction_test.cpp
+    "${fracture_fixture_dir}/synthetic_wall.glb" "${fracture_fixture_dir}/synthetic_wall.fracture.json")
+target_compile_definitions(destruction_test PRIVATE
+    FRACTURE_FIXTURE_DIR="${fracture_fixture_dir}")
+target_include_directories(destruction_test PRIVATE
+../src
+../src/luminumbra_common
+../include
+)
+target_link_libraries(destruction_test PRIVATE
+    gtest_main
+    luminumbra_common
+)
+add_test(NAME FractureContractPython COMMAND "${Python3_EXECUTABLE}" -B
+    ${CMAKE_SOURCE_DIR}/tools/blender/test_validate_fracture.py)
+
 # Physics surface queries for audio raycasts: real Jolt surface normals
 # (flat/ramp/from-below opposition flip, dynamic-sphere radial) + the worldgen
 # material seam (SurfaceVertexMaterial vs the legacy Y-band fallback). Drives
@@ -2902,6 +2930,7 @@ set(LUMINUMBRA_GTEST_TARGETS
     world_open_refusal_test
     runtime_surface_options_test
     jolt_tunneling_test
+    destruction_test
     surface_query_test
     audio_occlusion_test
     audio_propagation_metrics_test

@@ -45,6 +45,17 @@ namespace Systems {
 class SHIELD_WorldSystem;
 class JoltRuntimeLease;
 
+// Owning handle to the shared, reference-counted Jolt runtime (factory, type
+// registration, allocators). Holding one keeps the runtime alive for a private
+// JPH::PhysicsSystem owned by another module (for example the destruction debris
+// world) without going through PhysicsSystem. Destroy every Jolt object created
+// under the lease before releasing it.
+struct JoltRuntimeLeaseDeleter {
+    void operator()(JoltRuntimeLease* lease) const noexcept;
+};
+using JoltRuntimeLeaseHandle = std::unique_ptr<JoltRuntimeLease, JoltRuntimeLeaseDeleter>;
+JoltRuntimeLeaseHandle acquire_jolt_runtime_lease();
+
 struct ChunkCollisionData {
     JPH::BodyID body_id;
 };

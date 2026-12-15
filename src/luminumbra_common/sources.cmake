@@ -10,6 +10,12 @@ set(COMMON_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/ai/CreaturePersistence.cpp
     ${CMAKE_CURRENT_LIST_DIR}/ai/DistantPolicy.cpp
 
+    # Destruction
+    ${CMAKE_CURRENT_LIST_DIR}/destruction/FractureSet.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/destruction/DebrisWorld.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/systems/DestructionSystem.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/persistence/DestructionPersistence.cpp
+
     # Game items
     ${CMAKE_CURRENT_LIST_DIR}/game/ItemCatalogue.cpp
 
