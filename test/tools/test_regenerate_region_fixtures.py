@@ -24,9 +24,15 @@ SPEC.loader.exec_module(REGEN)
 
 
 def capture(indexed=False):
+    # One LOD-0 origin record, one byte of payload. The index covers its
+    # logical header and payload, excluding the container header and LOD.
     region = b"LMR1" + bytes(20)
+    if indexed:
+        region = (b"LMR1" + bytes([2, 0, 1, 0]) + bytes(9) + bytes([1])
+                  + (1).to_bytes(4, "little") * 2 + b"x")
     manifest = {"container": "LMR1", "container_version": 2, "terrainGenerationRevision": 1,
-                "schema": "luminumbra.persistence.world_manifest.v1"}
+                "schema": "luminumbra.persistence.world_manifest.v2" if indexed
+                else "luminumbra.persistence.world_manifest.v1"}
     scenarios = {}
     for scenario in REGEN.SCENARIOS:
         payloads = {REGEN.REGION: region, REGEN.MANIFEST: REGEN.canonical_json(manifest)}
@@ -36,11 +42,12 @@ def capture(indexed=False):
                 else "luminumbra.ecs.entity_snapshot.v1",
                 "entities": [{}] if scenario.endswith("plant-edit") else [], "next_id": 2})
         if indexed:
+            indexed_bytes = {**payloads, REGEN.REGION: bytes(8) + region[17:]}
             payloads[REGEN.INDEX] = REGEN.canonical_json({
                 "schema": "luminumbra.snapshot.v1", "generation": 1, "tick": 7,
                 "txn_id": 1, "anchors": [[0.0, 0.0, 0.0]], "members": [
                     {"path": name, "state": "present", "class": "authoritative",
-                     "bytes": len(payloads[name]), "fnv64": REGEN.fnv64(payloads[name]),
+                     "bytes": len(indexed_bytes[name]), "fnv64": REGEN.fnv64(indexed_bytes[name]),
                      "generation": 1} for name in sorted(payloads)]})
         members = {name: {"bytes": len(data), "hex": data.hex(), "fnv64": REGEN.fnv64(data)}
                    for name, data in payloads.items()}
@@ -53,6 +60,24 @@ def capture(indexed=False):
 
 
 class RegionFixtureRegeneratorTests(unittest.TestCase):
+    def test_indexed_region_binds_logical_record_and_requires_indexed_manifest(self):
+        value = capture(indexed=True)
+        REGEN.artifacts(REGEN.canonical_json(value))
+        for path in (REGEN.REGION, REGEN.MANIFEST):
+            changed = capture(indexed=True)
+            members = changed["scenarios"]["devel-off"]["members"]
+            index = json.loads(bytes.fromhex(members[REGEN.INDEX]["hex"]))
+            if path == REGEN.MANIFEST:
+                members[path] = capture()["scenarios"]["devel-off"]["members"][path]
+            for record in index["members"]:
+                if record["path"] == path:
+                    record.update(bytes=members[path]["bytes"], fnv64=members[path]["fnv64"])
+            payload = REGEN.canonical_json(index)
+            members[REGEN.INDEX] = {"hex": payload.hex(), "bytes": len(payload),
+                                    "fnv64": REGEN.fnv64(payload)}
+            with self.assertRaises(ValueError):
+                REGEN.artifacts(REGEN.canonical_json(changed))
+
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory(prefix="region-regenerator-")
         self.addCleanup(self.temporary.cleanup)
