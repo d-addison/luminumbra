@@ -19559,8 +19559,10 @@ void CheckStampedHistoryLoad(StampEvidence evidence) {
     ASSERT_TRUE(session.AdoptPreparedWorld(prepared));
     const auto& admitted = session.GetActiveRegionLedger();
     const auto completion = admitted.foliage_completion(owner);
-    ASSERT_TRUE(completion.has_value());
-    EXPECT_EQ(completion.value(), clock.tick());
+    if (!completion.has_value()) {
+        FAIL() << "admitted ledger lost the foliage completion stamp";
+    }
+    EXPECT_EQ(*completion, clock.tick());
 }
 
 TEST(GameSessionHeadlessWorldTest, WorldAdmissionHonorsPersistedAndLegacyCompletionEvidence) {
