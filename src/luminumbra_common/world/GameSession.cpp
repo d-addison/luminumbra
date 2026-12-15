@@ -2601,9 +2601,7 @@ std::uint32_t GameSession::TickSimulation(double frame_dt, bool defer_water_auth
                                              m_activeRegionsEnabled,
                                              creature_gate,
                                              CreatureRegionLedger(persistent_creatures));
-            if (persistent_creatures) {
-                AdvanceCoarseCreatures(*creature_admission);
-            }
+            AdvanceCoarseCreaturesWhen(persistent_creatures, creature_admission);
             auto scheduled_fields = PrepareScheduledFieldPages(current_tick);
             auto* field_candidate = scheduled_fields ? &*scheduled_fields : nullptr;
             m_regionalFieldView = field_candidate;
@@ -2807,7 +2805,7 @@ std::uint32_t GameSession::TickSimulation(double frame_dt, bool defer_water_auth
                         m_speciesTable.get(),
                         creature_admission,
                         CreatureRegionLedger(persistent_creatures),
-                        persistent_creatures ? m_distantPolicy.get() : nullptr);
+                        CreatureDistantPolicy(persistent_creatures));
                     if (repro.born > 0) {
                         LUMINUMBRA_CORE_INFO(
                             ": {} offspring born (sexual) at tick {}", repro.born, current_tick);

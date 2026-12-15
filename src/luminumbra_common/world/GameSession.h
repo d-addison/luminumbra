@@ -1001,6 +1001,15 @@ private:
                                             m_jobSystem,
                                             m_regionCompletedWork);
     }
+    // Steps coarse creatures only while persistent regions are owned; a no-op otherwise.
+    void AdvanceCoarseCreaturesWhen(bool persistent,
+                                    luminumbra::ai::CreatureTickAdmission* admission) {
+        if (persistent)
+            AdvanceCoarseCreatures(*admission);
+    }
+    const luminumbra::ai::DistantPolicy* CreatureDistantPolicy(bool persistent) const {
+        return persistent ? m_distantPolicy.get() : nullptr;
+    }
     ActiveRegionLedger* CreatureRegionLedger(bool persistent) {
         return persistent ? &m_activeRegionLedger : nullptr;
     }
