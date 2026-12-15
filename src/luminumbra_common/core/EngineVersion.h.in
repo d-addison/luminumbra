@@ -99,6 +99,7 @@ inline constexpr std::array<std::string_view, 113> kEarlyScanValueOptions = {
     "--skinned-albedo-texture",
     "--skinned-normal-texture",
     "--soak-cycles",
+    "--station-manifest",
     "--survey",
     "--systems-config",
     "--temporal-audit-plan",
