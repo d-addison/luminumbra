@@ -97,7 +97,12 @@ class RuntimeConfigSourceContract(unittest.TestCase):
         self.assertIn("Persistence::WorldClockAuthority::ReadMetadata(metadata,clock,error)", service)
         self.assertIn("Persistence::WorldClockAuthority::WriteMetadata(clock,metadata)", service)
         fold = cpp_block(session, "GameSession::FoldClockIntoEcologyHash(")
-        self.assertIn("Persistence::WorldClockAuthority::CanonicalBytes(m_worldClock)", fold)
+        self.assertIn("AuthorityHashState::Capture(*this).FoldEcology(ecology_hash)", fold)
+        authority = compact_cpp((ROOT / "src/luminumbra_common/world/AuthorityHashState.cpp")
+                                .read_text(encoding="utf-8"))
+        capture = cpp_block(authority, "AuthorityHashState::Capture(")
+        self.assertIn("Persistence::WorldClockAuthority::CanonicalBytes(session.GetWorldClock())",
+                      capture)
         self.assertIn("Persistence::WorldClockAuthority::WriteMetadata(m_worldClock,metadata_json)", session)
         adapter = compact_cpp((ROOT / "src/luminumbra_common/persistence/WorldClockAuthority.h")
                               .read_text(encoding="utf-8"))
@@ -108,7 +113,8 @@ class RuntimeConfigSourceContract(unittest.TestCase):
         self.assertIn("contributors.LegacyCanonicalState(modules,kRequiredModules,kContributorId)", adapter)
 
     def test_clock_contributor_registration_stays_in_game_source(self):
-        for relative in ("persistence/WorldSaveService.cpp", "world/GameSession.cpp"):
+        for relative in ("persistence/WorldSaveService.cpp", "world/GameSession.cpp",
+                         "world/AuthorityHashState.cpp"):
             with self.subTest(source=relative):
                 source = (ROOT / "src/luminumbra_common" / relative).read_text(encoding="utf-8")
                 self.assertNotIn("WorldClockAuthorityAdapter", source)

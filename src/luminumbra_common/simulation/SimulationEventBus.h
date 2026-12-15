@@ -28,6 +28,22 @@ struct SimulationEvent {
     [[nodiscard]] std::size_t canonical_size() const;
 };
 
+// Ground delivery has its own JSON budget and codec. The shared sequence cursor
+// orders both sources after a restore.
+inline bool IsGroundNotification(std::string_view topic) noexcept {
+    return topic == "ground.spawned" || topic == "ground.despawned";
+}
+
+struct PendingEventUsage {
+    static constexpr std::size_t kMaxEvents = 16384;
+    static constexpr std::size_t kMaxTextBytes = 8u * 1024u * 1024u;
+    std::size_t count = 0;
+    std::size_t text_bytes = 0;
+
+    // Refuse before consuming a sequence or changing either total.
+    void add(std::string_view topic, std::string_view payload);
+};
+
 struct EventBusReplayResult {
     bool passed = false;
     std::string checksum;
@@ -35,7 +51,27 @@ struct EventBusReplayResult {
 };
 
 class OrderedEventBus {
+    struct PendingEvent;
+
 public:
+    // Prepared once at a load boundary. Swapping into a live bus cannot allocate
+    // or dispatch callbacks. Ordinary ticks never replace the queue.
+    class PreparedBatch {
+        friend class OrderedEventBus;
+        std::vector<PendingEvent> events;
+        std::map<std::string, std::size_t, std::less<>> bytes;
+        PendingEventUsage usage;
+        std::uint64_t cursor = 0;
+    };
+    [[nodiscard]] static PreparedBatch prepare_pending(std::vector<SimulationEvent> events,
+                                                       std::uint64_t next_sequence,
+                                                       bool durable = true);
+    void install_pending(PreparedBatch batch) noexcept;
+    void set_durable(bool enabled);
+    [[nodiscard]] PendingEventUsage pending_usage() const noexcept {
+        return usage_;
+    }
+
     using Handler = std::function<void(const SimulationEvent&)>;
 
     // Throws std::overflow_error without mutation when the sequence cursor is exhausted.
@@ -74,6 +110,8 @@ public:
         // Event object bytes plus topic/payload bytes copied into delivery results.
         std::size_t delivered_copy_bytes = 0;
         std::size_t scratch_growths = 0;
+        // Records inspected for full replacement accounting, never for an idle drain.
+        std::size_t replacement_records = 0;
     };
     // Cumulative saturating work counters; clear/restore do not reset them.
     [[nodiscard]] const DrainWork& drain_work() const noexcept {
@@ -195,6 +233,13 @@ private:
                         count_work(drain_work_.delivered_copy_bytes, pending.event.topic.size());
                         count_work(drain_work_.delivered_copy_bytes, pending.event.payload.size());
                     }
+                    // Keep the failed event and suffix charged during callbacks so
+                    // reentrant publication cannot take their reserved capacity.
+                    if (durable_ && !IsGroundNotification(pending.event.topic)) {
+                        --usage_.count;
+                        usage_.text_bytes -=
+                            pending.event.topic.size() + pending.event.payload.size();
+                    }
                 }
             } catch (...) {
                 requeue();
@@ -206,6 +251,8 @@ private:
         }
     }
 
+    bool durable_ = false;
+    PendingEventUsage usage_;
     bool order_dirty_ = false;
     std::vector<PendingEvent> due_scratch_;
     DrainWork drain_work_;

@@ -339,6 +339,11 @@ public:
     // Const diagnostic: cumulative comparisons maintaining runtime priority order.
     // An unchanged rank/proximity/membership adds zero; never persisted or hashed.
     [[nodiscard]] std::uint64_t priority_comparisons() const noexcept;
+    [[nodiscard]] bool needs_frozen_projection_adoption() const noexcept {
+        return !m_legacyFrozenDigests.empty();
+    }
+    // Cold adoption only. Resolve every missing stamp before mutating any record.
+    void adopt_frozen_projection(const DurableDigest& digest);
     [[nodiscard]] std::string canonical_bytes() const;
     // Throws std::length_error if the envelope would exceed kMaxFileBytes.
     [[nodiscard]] std::string encode() const;

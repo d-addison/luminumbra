@@ -525,6 +525,9 @@ public:
     // integer growth state for run==replay verification; empty when no plants.
     [[nodiscard]] std::string ComputePlantSubHash() const;
 
+    const entt::registry& GetRegistry() const {
+        return m_registry;
+    }
     entt::registry& GetRegistry() {
         return m_registry;
     }
@@ -677,6 +680,7 @@ public:
 
     // Set before creating/opening a world, like the other sim feature keys.
     void SetActiveRegionsEnabled(bool enabled) {
+        m_simulationEventBus.set_durable(enabled);
         m_activeRegionsEnabled = enabled;
     }
     [[nodiscard]] bool ActiveRegionsEnabled() const {
@@ -858,6 +862,9 @@ public:
     }
     [[nodiscard]] const luminumbra::core::SimulationClock& GetSimulationClock() const noexcept {
         return m_simulationClock;
+    }
+    const luminumbra::simulation::OrderedEventBus& GetSimulationEventBus() const noexcept {
+        return m_simulationEventBus;
     }
     luminumbra::simulation::OrderedEventBus& GetSimulationEventBus() noexcept {
         return m_simulationEventBus;
