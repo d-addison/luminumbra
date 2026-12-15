@@ -1413,11 +1413,11 @@ Run the critique for both captures even if a verdict flags a defect.
 ```bash
 client=build/release/bin/luminumbra_client_app
 out=$(mktemp -d)
-common=(--hidden-window --no-audio --no-ui --auto-create-world --auto-enter-world --world-preset default)
+common=(--no-audio --no-ui --auto-create-world --auto-enter-world --world-preset default)
 for mode in normal uncull; do
   extra=()
   if [ "$mode" = uncull ]; then extra=(--no-terrain-culling); fi
-  "$client" "${common[@]}" "${extra[@]}" --save-root "$out/$mode-saves" \
+  "$client" --hidden-window "${common[@]}" "${extra[@]}" --save-root "$out/$mode-saves" \
     --timelapse-frames 97 --timelapse-tod dusk --timelapse-daystep 0.0104166667 \
     --timelapse-ticks 60 --timelapse-weather clear --timelapse-dir "$out/$mode" \
     --verdict-out "$out/$mode-verdict.json"
@@ -1452,7 +1452,7 @@ for scene in fog.normal fog.uncull ground.clear elevated.clear ground.snow; do
   base="$out/scenes/$scene"
   extra=()
   if [ "$scene" = fog.uncull ]; then extra=(--no-terrain-culling); fi
-  "$client" "${common[@]}" "${extra[@]}" --save-root "$out/$scene-saves" --scene-config "$base.scene.json"
+  "$client" --hidden-window "${common[@]}" "${extra[@]}" --save-root "$out/$scene-saves" --scene-config "$base.scene.json"
   python3 -B tools/visual_critique.py scene "$base.ppm" --config "$base.scene.json" \
     --strict --json "$base.critique.json"
 done
