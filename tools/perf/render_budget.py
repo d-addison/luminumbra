@@ -9,6 +9,7 @@ import math
 
 import qualification_matrix as matrix_lib
 import render_contract
+from gl_renderer import require_hardware_gl_renderer
 
 FLOOR_MS = 16.67
 TARGET_MS = 8.33
@@ -38,6 +39,7 @@ def evaluate(data, *, graphics_preset=None):
     if data.get('schema') not in render_contract.SCHEMAS:
         raise BudgetInputError('floor requires a v3/v4 render capture')
     try:
+        renderer = require_hardware_gl_renderer(data)
         render_contract.validate_window_visibility(data)
     except ValueError as error:
         raise BudgetInputError(str(error)) from error
@@ -55,6 +57,7 @@ def evaluate(data, *, graphics_preset=None):
         raise BudgetInputError('frame_wall_ms sample_count does not match frames')
     return {
         'schema': VERDICT_SCHEMA,
+        'gl_renderer': renderer,
         'workload_kind': data['workload']['kind'],
         'profile': data['profile']['name'],
         'adapter': {key: data['adapter'][key] for key in ('vendor', 'renderer', 'version')},
@@ -66,4 +69,5 @@ def evaluate(data, *, graphics_preset=None):
 
 
 def verdict_passes(verdict):
-    return verdict['floor']['verdict'] == 'pass'
+    require_hardware_gl_renderer(verdict)
+    return verdict['floor'].get('verdict') == 'pass'

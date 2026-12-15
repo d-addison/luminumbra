@@ -524,6 +524,7 @@ def eviction_order(rows):
 def measurements(data, *, settled_start=None):
     if not isinstance(data.get('far_budget'), dict):
         raise ValueError('far budget evidence is missing')
+    perf.require_hardware_gl_renderer(data)
     render_contract.validate_far_budget(data)
     rows = data['far_budget']['frames']
     grouped = {'cold_or_settling': [], 'measured': []}
@@ -571,18 +572,23 @@ def validate_authority(data, *, calibration):
     elif DIAGNOSTICS_OVERRIDE in active or binding['enabled'] or binding['epoch']:
         raise ValueError('diagnostic evidence cannot qualify as a production run')
 
+    session = binding if calibration else far.get('session_binding')
+    if session is not None and (not session['attached'] or not session['epoch'] or
+                                session['refused'] or session['refusal'] != 'None' or session['error']):
+        raise ValueError('session authority requires an attached far ladder binding')
     for row in far['frames']:
         if (row['requested_mode'] != 'ladder' or row['effective_mode'] != 'ladder' or
                 row['refusal'] != 'None' or row['submission_refusal'] != 'None' or row['suppressed']):
             raise ValueError('Legacy fallback or refused far submission cannot qualify')
-        if calibration:
-            if row.get('authority_kind') != 'session' or row['world_epoch'] != binding['epoch']:
-                raise ValueError('calibration requires session authority at the attached epoch')
+        if session is not None:
+            if row.get('authority_kind') != 'session' or row['world_epoch'] != session['epoch']:
+                raise ValueError('expected session authority at the attached epoch')
             # A traversal can include streaming work. Require fresh authority without
             # applying the settled view's empty-queue rule to a moving camera.
             perf._validate_far_authority(row, ladder_baseline=True)
-        elif int(row['content_identity']) == 0:
-            raise ValueError('production requires a nonzero far fixture identity')
+        elif row.get('authority_kind') == 'session' or int(row['content_identity']) == 0:
+            raise ValueError('production requires a bound session or a nonzero far fixture identity')
+    return session
 
 
 def validate_edits(data, matrix, cell, world):
@@ -643,7 +649,7 @@ def evaluate(data, matrix, cell, world, traversal=None, *, calibration=False):
             tod=0.04, fov=qualification.EXPECTED_FOV, qualified_renderer=matrix['renderer'],
             traversal=None, require_geometry=True, require_settled=True, require_camera_chunk=True,
             require_controller=False, require_distinct_controller=False, ladder_baseline=True))
-    validate_authority(data, calibration=calibration)
+    session = validate_authority(data, calibration=calibration)
     settled_start = None
     if world['id'] == 'edited':
         if not isinstance(data.get('far_budget'), dict):
@@ -659,8 +665,8 @@ def evaluate(data, matrix, cell, world, traversal=None, *, calibration=False):
     if metrics['phases']['measured'] is None:
         raise ValueError('measured phase is missing')
     for row in data['far_budget']['frames']:
-        if calibration and row['accepted'] and (
-                row['world_epoch'] != data['far_world']['diagnostics_binding']['epoch'] or
+        if session is not None and row['accepted'] and (
+                row['world_epoch'] != session['epoch'] or
                 not row['target_serial']):
             raise ValueError('accepted budget cohort lacks the attached session epoch or target')
         for tier in row['tiers']:

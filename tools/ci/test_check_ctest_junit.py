@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 
 import contextlib
+import fnmatch
 import importlib.util
 import io
+import re
 import sys
 import tempfile
 import unittest
@@ -17,6 +19,36 @@ assert SPEC and SPEC.loader
 MODULE = importlib.util.module_from_spec(SPEC)
 sys.modules[SPEC.name] = MODULE
 SPEC.loader.exec_module(MODULE)
+
+
+ROOT = Path(__file__).resolve().parents[2]
+DISABLED_TEST = re.compile(r"\bTEST(_F|_P)?\s*\(\s*(\w+)\s*,\s*(DISABLED_\w+)\s*\)")
+INSTANTIATION = re.compile(r"\bINSTANTIATE_TEST_SUITE_P\s*\(\s*(\w+)\s*,\s*(\w+)\s*,")
+MANUAL_FILTER = re.compile(r'set\(LUMINUMBRA_MANUAL_GTESTS_\w+\s+"([^"]+)"\s*\)')
+
+
+def disabled_gtest_names(sources: dict[str, str]) -> list[str]:
+    """Return a CTest-style name for every DISABLED_ case in the given sources."""
+    names = []
+    for text in sources.values():
+        prefixes = {}
+        for prefix, suite in INSTANTIATION.findall(text):
+            prefixes.setdefault(suite, prefix)
+        for kind, suite, test in DISABLED_TEST.findall(text):
+            if kind == "_P":
+                names.append(f"{prefixes.get(suite, '')}/{suite}.{test}/0")
+            else:
+                names.append(f"{suite}.{test}")
+    return names
+
+
+def unexcluded_disabled_gtests(sources: dict[str, str], cmake: str) -> tuple[list[str], list[str]]:
+    """Disabled cases CTest would register, and exclusions that match no case."""
+    patterns = [pattern for value in MANUAL_FILTER.findall(cmake) for pattern in value.split(":")]
+    names = disabled_gtest_names(sources)
+    missing = [name for name in names if not any(fnmatch.fnmatchcase(name, p) for p in patterns)]
+    stale = [p for p in patterns if not any(fnmatch.fnmatchcase(name, p) for name in names)]
+    return missing, stale
 
 
 def skipped_case(name: str, reason: str | None) -> ET.Element:
@@ -158,6 +190,30 @@ class CTestSkipAuditTests(unittest.TestCase):
             report.write_text('<testsuite><testcase name="Case" status="run" result="completed"/></testsuite>', encoding="utf-8")
             with mock.patch.object(sys, "argv", [str(MODULE_PATH), str(report)]), contextlib.redirect_stdout(io.StringIO()):
                 self.assertEqual(MODULE.main(), 0)
+
+    def test_disabled_gtests_are_excluded_from_ctest_discovery(self):
+        # The shard merge refuses a JUnit report with any disabled total, so a
+        # DISABLED_ manual capture case must be named in a discovery exclusion.
+        sources = {
+            str(path): path.read_text(encoding="utf-8", errors="replace")
+            for path in sorted((ROOT / "test").rglob("*.cpp"))
+        }
+        cmake = (ROOT / "test/CMakeLists.txt").read_text(encoding="utf-8")
+        missing, stale = unexcluded_disabled_gtests(sources, cmake)
+        self.assertEqual(missing, [], "DISABLED_ cases would register in CTest")
+        self.assertEqual(stale, [], "discovery exclusions match no DISABLED_ case")
+
+    def test_disabled_gtest_detector_flags_unlisted_and_stale_names(self):
+        source = {
+            "a.cpp": "TEST(Menu, DISABLED_Plate) {}\n"
+                     "TEST_P(Review, DISABLED_Capture) {}\n"
+                     "INSTANTIATE_TEST_SUITE_P(Ui, Review, testing::Values(1));\n"
+        }
+        bare = unexcluded_disabled_gtests(source, "")
+        self.assertEqual(bare, (["Menu.DISABLED_Plate", "Ui/Review.DISABLED_Capture/0"], []))
+        cmake = 'set(LUMINUMBRA_MANUAL_GTESTS_x\n    "Ui/Review.DISABLED_Capture/*:Gone.DISABLED_Old")'
+        self.assertEqual(unexcluded_disabled_gtests(source, cmake),
+                         (["Menu.DISABLED_Plate"], ["Gone.DISABLED_Old"]))
 
     def test_allow_list_is_empty(self):
         # Every previously allow-listed test now genuinely runs. Guard against a

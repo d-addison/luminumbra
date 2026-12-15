@@ -7,6 +7,8 @@
 #include <fstream>
 #include <locale>
 #include <ostream>
+#include <string>
+#include <string_view>
 
 namespace Luminumbra::Client::Measurement {
 
@@ -510,7 +512,9 @@ private:
 
 class GpuPassTimingRecorder {
 public:
-    GpuPassTimingRecorder(bool enabled, const std::filesystem::path& logs)
+    GpuPassTimingRecorder(bool enabled,
+                          const std::filesystem::path& logs,
+                          std::string_view renderer_report)
         : enabled_(enabled) {
         if (!enabled_)
             return;
@@ -519,6 +523,11 @@ public:
         std::filesystem::create_directories(logs_, error);
         if (error)
             return;
+        // Clear stale device evidence before replacing either CSV. Publish only after both close.
+        renderer_output_.open(logs_ / "gpu-pass-timing.json");
+        if (!renderer_output_)
+            return;
+        renderer_report_ = renderer_report;
         output_.imbue(std::locale::classic());
         output_.open(logs_ / "gpu-pass-timing.csv");
         if (output_)
@@ -564,7 +573,11 @@ public:
         summary_.write_paired(paired_summary);
         summary_output.close();
         paired_summary.close();
-        finish_ok_ = !summary_output.fail() && !paired_summary.fail();
+        if (summary_output.fail() || paired_summary.fail())
+            return false;
+        renderer_output_ << renderer_report_ << '\n';
+        renderer_output_.close();
+        finish_ok_ = !renderer_output_.fail();
         return finish_ok_;
     }
 
@@ -572,6 +585,8 @@ private:
     bool enabled_ = false, finished_ = false, finish_ok_ = false;
     std::filesystem::path logs_;
     std::ofstream output_, paired_;
+    std::ofstream renderer_output_;
+    std::string renderer_report_;
     GpuPassTimingSummary summary_;
 };
 

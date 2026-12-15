@@ -2512,7 +2512,7 @@ class SessionUsabilitySourceContract(unittest.TestCase):
         load = self.function(source, "load_world", "WorldSaveService::")
         inspect = self.function(source, "inspect_save", "WorldSaveService::")
         validate = self.function(source, "validate_save", "WorldSaveService::")
-        self.assertRegex(load, r"return load_world_impl\([\s\S]*,\s*false\);")
+        self.assertRegex(load, r"return load_world_impl\([\s\S]*decoded_chunk_count,\s*false,\s*nullptr,\s*creatures\);")
         self.assertRegex(inspect, r"load_world_impl\([\s\S]*nullptr,\s*nullptr,\s*true,\s*payloads_verified\);")
         self.assertIn(".load_world(", validate)
         self.assertNotIn("load_world_impl", validate)

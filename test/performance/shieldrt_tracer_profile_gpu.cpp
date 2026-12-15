@@ -377,6 +377,11 @@ TracerRun TimeTracer(GLuint program, GLuint out_buffer, int ray_count) {
 
 } // namespace
 
+TEST(ShieldRtTracerProfileGpu, ExcludesMesaD3D12FromHardwareTimings) {
+    EXPECT_TRUE(IsSoftwareRenderer("D3D12 (NVIDIA GeForce RTX 5070 Ti)"));
+    EXPECT_FALSE(IsSoftwareRenderer("NVIDIA GeForce RTX 5070 Ti/PCIe/SSE2"));
+}
+
 TEST(ShieldRtTracerProfileGpu, HeightfieldMarchVsSdfSphereTraceWallClock) {
     HiddenGlContext ctx("shieldrt_tracer_profile_gpu");
     if (!ctx.ready()) {

@@ -303,6 +303,16 @@ target_include_directories(server_smoke_artifact_test_support PRIVATE ../src)
 target_link_libraries(server_smoke_artifact_test_support PUBLIC luminumbra_common)
 luminumbra_configure_first_party_target(server_smoke_artifact_test_support)
 
+add_test(NAME PopulatedContinuationContract
+    COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/tools/gates/test_populated_continuation.py"
+            "$<TARGET_FILE:luminumbra_server_app>")
+
+add_executable(creature_continuation_test common/CreatureContinuation_test.cpp)
+target_include_directories(creature_continuation_test PRIVATE ../src)
+target_compile_definitions(creature_continuation_test PRIVATE LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
+target_link_libraries(creature_continuation_test PRIVATE gtest_main luminumbra_common)
+luminumbra_configure_first_party_target(creature_continuation_test)
+
 add_executable(common_tests
     ${_authority_profile_test_seam}
     ${MATERIAL_REGISTRY_TEST_SOURCES}
@@ -2797,6 +2807,7 @@ set(LUMINUMBRA_GTEST_TARGETS
     morph_asset_test
     game_assets_test
     common_tests
+    creature_continuation_test
     net_sockets_transport_test
     filesystem_path_test
     unique_temp_path_test
@@ -2934,7 +2945,26 @@ endif()
 # GL. Skip honesty is NOT enforced here in CMake: CI post-processes the JUnit output with
 # tools/ci/check_ctest_junit.py, which fails the lane on any skipped or disabled test not
 # present in the script's hard-coded ALLOWED_SKIPS set.
+# Manual capture tools live beside the tests they reuse and stay DISABLED_ so a
+# plain run never writes review images; test/ui/theme_c.sh and mockups.sh run them
+# with --gtest_also_run_disabled_tests. CTest must not register them: the JUnit
+# merge refuses any disabled total. Exclude exact names only, so a real test that
+# someone disables still reaches the gate and fails it.
+set(LUMINUMBRA_MANUAL_GTESTS_worldgen_preview_test
+    "WorldgenPreviewTest.DISABLED_MenuPlate")
+set(LUMINUMBRA_MANUAL_GTESTS_ui_smoke_test
+    "Ui/ThemeCReview.DISABLED_Capture/*:UiSmokeTest.DISABLED_ThemeMockups")
+if(CMAKE_VERSION VERSION_LESS 3.22)
+    message(STATUS "CMake ${CMAKE_VERSION} cannot filter discovery; manual capture "
+                   "cases register as disabled CTest entries")
+endif()
 foreach(_lum_gtest_target ${LUMINUMBRA_GTEST_TARGETS})
+    set(_lum_discovery_filter)
+    if(DEFINED LUMINUMBRA_MANUAL_GTESTS_${_lum_gtest_target}
+            AND NOT CMAKE_VERSION VERSION_LESS 3.22)
+        set(_lum_discovery_filter
+            TEST_FILTER "-${LUMINUMBRA_MANUAL_GTESTS_${_lum_gtest_target}}")
+    endif()
     # common_tests is parallel-safe by construction: its temp-dir fixtures use
     # per-instance unique roots and its socket tests bind ephemeral ports
     # (Listen(0)), so no RESOURCE_LOCK is needed. New tests in the aggregate
@@ -2973,6 +3003,7 @@ foreach(_lum_gtest_target ${LUMINUMBRA_GTEST_TARGETS})
         # program binary cache hit skips, and must not write the user's cache
         # directory. ProgramBinaryCache_test covers the cache with explicit paths.
         gtest_discover_tests(${_lum_gtest_target} DISCOVERY_TIMEOUT 120
+            ${_lum_discovery_filter}
             TEST_LIST ${_lum_gtest_target}_TESTS
             PROPERTIES RESOURCE_LOCK luminumbra_gl_context
                        ENVIRONMENT "LUMINUMBRA_SHADER_CACHE=0")

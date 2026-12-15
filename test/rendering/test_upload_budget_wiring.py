@@ -1712,18 +1712,18 @@ class UploadBudgetWiring(unittest.TestCase):
         self.assertIn('"test/rendering/test_upload_budget_wiring.py"', python_tests)
 
     def test_normal_play_attaches_and_pumps_session_authority(self):
-        enabled = "renderPipeline.enable_far_ladder_diagnostics(jobSystem, far_session_host);"
+        enabled = "renderPipeline.enable_far_world_session(jobSystem, far_session_host);"
         self.assertEqual(self.main.count(enabled), 1)
-        opt_in = body(self.main, 'if (HasCommandLineFlag(argc, argv, "--far-ladder-diagnostics") &&')
-        self.assertIn(enabled, opt_in)
-        self.assertIn("EnableFarWorldAuthorityProducer(config, error)", opt_in)
-        self.assertLess(opt_in.index("EnableFarWorldAuthorityProducer(config, error)"),
-                        opt_in.index("AcquireFarWorldCaptureBinding()"))
-        self.assertIn("session->IsSimulationTickBoundary()", opt_in)
-        self.assertIn("session->GetWorldSystem() == &world", opt_in)
-        self.assertIn("/*prepare_only=*/true", opt_in)
-        prepare = body(self.pipeline, "void RenderPipeline::prepare_far_session_diagnostics(")
-        for suppression in ("!m_far_session_diagnostics", "m_far_world_preview",
+        host = body(self.main, "if (g_systemConfig.enabled(luminumbra::core::SysKey::RenderFarWorldLadder))")
+        self.assertIn(enabled, host)
+        self.assertIn("EnableFarWorldAuthorityProducer(config, error)", host)
+        self.assertLess(host.index("EnableFarWorldAuthorityProducer(config, error)"),
+                        host.index("AcquireFarWorldCaptureBinding()"))
+        self.assertIn("session->IsSimulationTickBoundary()", host)
+        self.assertIn("session->GetWorldSystem() == &world", host)
+        self.assertIn("/*prepare_only=*/true", host)
+        prepare = body(self.pipeline, "void RenderPipeline::prepare_far_world_session(")
+        for suppression in ("!m_far_session", "m_far_world_preview",
                             "m_offscreen_target_active", "m_far_world_paired",
                             "!m_far_world_submission", "state.paused"):
             self.assertIn(suppression, prepare)
@@ -1732,7 +1732,7 @@ class UploadBudgetWiring(unittest.TestCase):
         self.assertLess(prepare.index("state.host.ready("), prepare.index("controller->Configure("))
         self.assertLess(prepare.index("state.host.attach("), prepare.index("controller->Attach("))
         self.assertIn("controller->Attach(producer, world)", prepare)
-        self.assertIn("FarWorldDiagnosticsSessionLimits(", prepare)
+        self.assertIn("FarWorldSessionLimits(", prepare)
         self.assertIn("FarLadderBindingRefusal(configured,", prepare)
         self.assertIn("m_far_ladder_binding.Refuse(refusal, error)", prepare)
         self.assertNotIn("Refuse(configured, error)", prepare)
@@ -1741,58 +1741,67 @@ class UploadBudgetWiring(unittest.TestCase):
         self.assertIn("m_far_ladder_binding.Refuse(FarWorldRefusal::InvalidCavePolicy,", prepare)
         self.assertIn("m_far_ladder_binding.epoch = m_far_world_epoch", prepare)
         self.assertIn("m_far_ladder_binding.attached = true", prepare)
-        self.assertIn("Measurement::add_far_ladder_binding(j, binding_report);", self.main)
+        self.assertRegex(self.main, r"Measurement::add_far_ladder_binding\(\s*j, binding_report, "
+                         r"far_ladder_diagnostics\);")
         self.assertIn("systems.json render.far_world_ladder.enabled is false.", self.main)
         self.assertLess(self.main.index("Measurement::add_far_world_reporting(j,"),
-                        self.main.index("Measurement::add_far_ladder_binding(j,"))
+                        self.main.index("Measurement::add_far_ladder_binding("))
         self.assertIn("state.host.prepare(state.host.context)", prepare)
         self.assertIn("state.controller->Request(state.wanted)", prepare)
-        self.assertIn("state.controller->Pump(m_far_world_frame + 1)", prepare)
+        self.assertIn("state.host.benchmark_warmup && state.host.benchmark_warmup()", prepare)
+        self.assertIn("state.controller->Pump(m_far_world_frame + 1, warmup)", prepare)
         frame = body(self.pipeline, "void RenderPipeline::render_frame(")
-        self.assertLess(frame.index("prepare_far_session_diagnostics(world_system, camera)"),
+        self.assertLess(frame.index("prepare_far_world_session(world_system, camera, presentation)"),
                         frame.index("select_frame_far_world("))
         self.assertLess(frame.index("select_frame_far_world("), frame.index("prepare_frame("))
         self.assertIn("purpose == FarWorldPurpose::World", frame)
         replay = body(self.pipeline, "bool RenderPipeline::render_far_world_off_pair(")
-        for forbidden in ("prepare_far_session_diagnostics", "PumpFarWorldAuthorityCapture",
+        for forbidden in ("prepare_far_world_session", "PumpFarWorldAuthorityCapture",
                           "->Pump(", "BindFixture("):
             self.assertNotIn(forbidden, replay)
         self.assertNotIn("BindFixture(", self.pipeline)
         self.assertNotIn("BindFixture(", self.main)
 
-    def test_diagnostics_host_refuses_incomplete_callbacks_before_allocation(self):
-        enable = body(self.pipeline, "void RenderPipeline::enable_far_ladder_diagnostics(")
+    def test_binding_refusal_reaches_log_hud_and_benchmark(self):
+        select = body(self.pipeline, "void RenderPipeline::select_frame_far_world(")
+        self.assertIn("m_far_ladder_binding.Resolve(selection)", select)
+        self.assertIn("Far world: requested={} effective={} refusal={}", self.main)
+        self.assertIn("FarWorldRefusalName(far_state.selection.refusal)", self.main)
+        overlay = read(RENDERING.parent / "app/DebugOverlays.cpp")
+        self.assertIn("renderPipeline.far_world_reporting_state().selection", overlay)
+        for field in ("requested", "effective", "refusal"):
+            self.assertIn("selection." + field, overlay)
+
+    def test_session_host_refuses_incomplete_callbacks_before_allocation(self):
+        enable = body(self.pipeline, "void RenderPipeline::enable_far_world_session(")
         self.assertRegex(compact(enable),
-                         r"if \(!m_far_session_diagnostics && host.context && host.ready && "
+                         r"if \(!m_far_session && host.context && host.ready && "
                          r"host.attach && host.prepare && host.fence\) \{ "
-                         r"m_far_session_diagnostics = std::make_unique<FarSessionDiagnostics>\(jobs, host\); "
+                         r"m_far_session = std::make_unique<FarSessionState>\(jobs, host\); "
                          r"m_far_ladder_binding.enabled = true; \}")
         self.assertNotIn('world/GameSession.h', self.pipeline)
 
-    def test_default_path_has_no_session_authority_attachment(self):
+    def test_reference_ladder_request_installs_session_authority_without_diagnostics(self):
+        default = json.loads((ROOT / "data/common/systems.json").read_bytes())["render"]["far_world_ladder"]
+        self.assertTrue(default["enabled"])
+        self.assertEqual(default["params"]["cave_field"], 0)
+        # Match the host block itself so a separate config read elsewhere in
+        # main cannot hide a diagnostics-only guard on the actual binding.
+        guard = re.search(r"if \(([^{};]+)\) \{\s*const Luminumbra::Rendering::"
+                          r"RenderPipeline::FarSessionHost far_session_host", self.main)
+        self.assertIsNotNone(guard)
+        self.assertEqual(compact(guard.group(1)),
+                         "g_systemConfig.enabled(luminumbra::core::SysKey::RenderFarWorldLadder)")
+        self.assertIn("g_app.benchmark.warmupFrames < g_app.capture.render_benchmark_warmup", self.main)
         constructor = body(self.pipeline, "RenderPipeline::RenderPipeline()")
-        self.assertNotIn("enable_far_ladder_diagnostics", constructor)
-        self.assertNotIn("FarSessionDiagnostics", constructor)
+        self.assertNotIn("enable_far_world_session", constructor)
+        self.assertNotIn("FarSessionState", constructor)
         self.assertNotIn("FarWorldSessionController", constructor)
         frame = body(self.pipeline, "void RenderPipeline::render_frame(")
-        self.assertRegex(frame, r"if \(m_far_session_diagnostics && purpose == FarWorldPurpose::World\)\s*"
-                         r"prepare_far_session_diagnostics\(world_system, camera\);")
+        self.assertRegex(frame, r"if \(m_far_session && purpose == FarWorldPurpose::World\)\s*"
+                         r"prepare_far_world_session\(world_system, camera, presentation\);")
         header = read(RENDERING / "RenderPipeline.h")
-        self.assertIn("std::unique_ptr<FarSessionDiagnostics> m_far_session_diagnostics;", header)
-        # Evaluate every combination: diagnostics is explicitly OFF without the
-        # flag, including systems.json's existing requested-Ladder default.
-        guard = re.search(r'if \((HasCommandLineFlag\(argc, argv, "--far-ladder-diagnostics"\) &&\s*'
-                          r'g_systemConfig.enabled\(luminumbra::core::SysKey::RenderFarWorldLadder\))\)',
-                          self.main).group(1)
-        predicate = guard.replace('HasCommandLineFlag(argc, argv, "--far-ladder-diagnostics")',
-                                  'diagnostics').replace(
-            'g_systemConfig.enabled(luminumbra::core::SysKey::RenderFarWorldLadder)', 'ladder')
-        predicate = compact(predicate).replace('&&', 'and')
-        for diagnostics in (False, True):
-            for ladder in (False, True):
-                self.assertEqual(eval(predicate, {"__builtins__": {}},
-                                      dict(diagnostics=diagnostics, ladder=ladder)),
-                                 diagnostics and ladder)
+        self.assertIn("std::unique_ptr<FarSessionState> m_far_session;", header)
 
     def test_diagnostics_refresh_receipts_are_terminal_and_bounded(self):
         controller = read(RENDERING / "FarWorldSessionController.cpp")
@@ -1817,7 +1826,7 @@ class UploadBudgetWiring(unittest.TestCase):
                         boundary.index("if (m_farWorldAuthorityProducer->capture_status().active)"))
         self.assertIn("if (!prepare_only)", boundary)
         self.assertIn("return false;", body(boundary, "if (Persistence::SaveTransaction::active_for("))
-        prepare = body(self.pipeline, "void RenderPipeline::prepare_far_session_diagnostics(")
+        prepare = body(self.pipeline, "void RenderPipeline::prepare_far_world_session(")
         self.assertRegex(prepare, r"if \(!state.host.prepare\(state.host.context\)\)\s*return;")
 
     def test_far_binding_preserves_world_entry_commit_order(self):
@@ -1850,11 +1859,11 @@ class UploadBudgetWiring(unittest.TestCase):
         swap = body(pipeline, "void RenderPipeline::prepare_world_swap()")
         self.assertLess(swap.index("controller.reset()"), swap.index("m_far_world->PrepareWorldSwap()"))
         shutdown = body(pipeline, "void RenderPipeline::cleanup_gpu_resources()")
-        self.assertLess(shutdown.index("m_far_session_diagnostics.reset()"),
+        self.assertLess(shutdown.index("m_far_session.reset()"),
                         shutdown.index("m_far_world->Shutdown()"))
         preview = (ROOT / "src/luminumbra_client/world/WorldgenPreview.cpp").read_text(
             encoding="utf-8")
-        self.assertNotIn("enable_far_ladder_diagnostics", preview)
+        self.assertNotIn("enable_far_world_session", preview)
         self.assertNotIn("BindFixture(", preview)
 
     def test_save_fence_preserves_current_world_until_quit_save_succeeds(self):
@@ -3318,7 +3327,17 @@ class SkyLutContinuity(unittest.TestCase):
             values = {name: bool(mask & (1 << bit)) for bit, (name, _) in enumerate(fields)}
             self.assertEqual(eval(predicate, {"__builtins__": {}}, values), mask == 1, values)
 
-    def test_only_interactive_main_call_can_request_deferred_publication(self):
+    def test_lever_sweep_keeps_the_water_pass_live_with_a_fixed_dry_input(self):
+        pipeline = read(RENDERING / "RenderPipeline.cpp")
+        snapshot = compact(body(pipeline, "void RenderPipeline::execute_stage_opaque_snapshot("))
+        self.assertIn("m_frame_water_input.draw_items.clear(); if (!PerfLeverProbe::current && "
+                      "m_isolation_config.renders(Client::ScenarioHarness::IsolationLayer::Water)) {",
+                      snapshot)
+        water = compact(body(pipeline, "void RenderPipeline::execute_stage_water("))
+        self.assertIn("m_water_pass->execute(", water)
+        self.assertNotIn("PerfLeverProbe::current", water)
+
+    def test_only_interactive_main_and_scoped_lever_timing_request_deferred_publication(self):
         main = read(ROOT / "src/luminumbra_client/main_client.cpp")
         policy_start = main.index("const auto sky_publication = SkyLut::select_publication(")
         policy_end = main.index("renderPipeline.render_frame(", policy_start)
@@ -3364,8 +3383,18 @@ class SkyLutContinuity(unittest.TestCase):
         header = read(RENDERING / "RenderPipeline.h")
         declaration = header.split("void render_frame(", 1)[1].split(";", 1)[0]
         self.assertIn("SkyAtmosphereLut::Publication::SameFrame", declaration)
-        # All sibling callers (menus, startup, scenarios, preview, survey, tests)
-        # omit the opt-in; newly added bypasses must be reviewed explicitly.
+        # The timing-only sweep is the sole QA caller. Its settling frames,
+        # pixel captures and every other sibling caller stay synchronous.
+        timing = "src/luminumbra_client/core/scenarios/PerfLeverTiming.cpp"
+        sweep = compact(read(ROOT / timing))
+        self.assertIn("const auto sky_publication = SkyAtmosphereLut::select_publication( "
+                      "{.interactive = PerfLeverProbe::current && "
+                      "PerformanceLevers().Enabled(PerfLever::SkyLutAsyncReadback)});", sweep)
+        self.assertIn("MeasurePerfLevers<GlBenchmarkTimestamps>", sweep)
+        runner = compact(read(ROOT / "src/luminumbra_client/core/ScenarioRunnerCapture.cpp"))
+        self.assertIn("if (scenario_config.perf_lever_timing() && scenario_ready && "
+                      "!scenario_failed && !scenario_timed_run_complete) { runPerfLeverTiming();",
+                      runner)
         calls = []
         for directory in ("src", "test"):
             for path in (ROOT / directory).rglob("*.cpp"):
@@ -3377,7 +3406,7 @@ class SkyLutContinuity(unittest.TestCase):
                         # The seventh slot is the diagnostic capture policy.
                         self.assertLessEqual(len(arguments.split(",")), 7, str(path))
                     self.assertNotIn("Publication::Deferred", arguments)
-        self.assertEqual(calls, ["src/luminumbra_client/main_client.cpp"])
+        self.assertCountEqual(calls, ["src/luminumbra_client/main_client.cpp", timing])
         pipeline = read(RENDERING / "RenderPipeline.cpp")
         render = compact(body(pipeline, "void RenderPipeline::render_frame("))
         self.assertIn("presentation, sky_publication);", render)

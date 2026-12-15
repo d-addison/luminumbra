@@ -31,6 +31,7 @@ def receipt_evidence(root):
 
     matrix = budget.load_matrix()
     verdict = {'schema': budget.render_budget.VERDICT_SCHEMA,
+               'gl_renderer': controls.artifact()['gl_renderer'],
                'floor': {'verdict': 'pass', 'limit_ms': budget.render_budget.FLOOR_MS, 'p99_ms': 1}}
     # Keep these repeated custody fixtures small. Only the counters consumed
     # by the independent ceiling check are relevant to the mocked summaries.
@@ -596,7 +597,9 @@ class FarBudgetTests(unittest.TestCase):
             cell = next(c for c in cells if c['world'] == world['id'] and c['workload'] == 'traversal')
             result = budget.evaluate(data, matrix, cell, world, script)
             self.assertEqual(result['state'], 'complete')
-            self.assertFalse(budget.render_budget.verdict_passes(result['verdict']))
+            self.assertEqual(result['verdict']['schema'], budget.HEADLESS_TIMING)
+            with self.assertRaisesRegex(ValueError, 'gl_renderer'):
+                budget.render_budget.verdict_passes(result['verdict'])
             self.assertEqual(result['metrics']['phases']['measured']['frames'], 1800)
             if kind == 'edit':
                 settled = next(c for c in cells if c['world'] == 'edited' and c['workload'] == 'settled')
@@ -877,6 +880,27 @@ class FarBudgetTests(unittest.TestCase):
                     budget.evaluate(broken, matrix, cell, world, script)
             self.assertTrue(any('commit' in r for r in budget.dependencies(
                 edited, dict(cell, world='edited'), require_saved=True)))
+
+    def test_production_accepts_only_current_bound_session_authority(self):
+        with tempfile.TemporaryDirectory() as directory:
+            data, matrix, cell, world, script = synthetic_capture(Path(directory))
+            enable_calibration(data)
+            for overrides in data['debug_overrides'].values():
+                del overrides['cli:--far-ladder-diagnostics']
+            far = data['far_world']
+            far['session_binding'] = far['diagnostics_binding']
+            far['diagnostics_binding'] = default_binding()
+            self.assertEqual(budget.evaluate(data, matrix, cell, world, script)['state'], 'complete')
+            for mutate in (lambda d: d['far_world'].pop('session_binding'),
+                           lambda d: d['far_world']['session_binding'].update(attached=False),
+                           lambda d: d['far_world']['session_binding'].update(epoch=13),
+                           lambda d: d['far_world']['frames'][1].update(latest_target_ready=False),
+                           lambda d: d['far_world']['frames'][1].update(serving_serial=6),
+                           lambda d: d['far_budget']['frames'][0].update(world_epoch=13)):
+                broken = copy.deepcopy(data)
+                mutate(broken)
+                with self.assertRaises(ValueError):
+                    budget.evaluate(broken, matrix, cell, world, script)
 
     def test_production_rejects_diagnostics_even_with_valid_ladder_frames(self):
         with tempfile.TemporaryDirectory() as directory:

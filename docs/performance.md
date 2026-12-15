@@ -5,6 +5,72 @@ whole-frame profiling. Measurements compare a candidate revision with its base
 using the same scenario, preset, compiler, operating system, CPU/GPU class, driver,
 and runtime settings.
 
+## Per-pass timings for render optimizations
+
+Use the QA executable from an optimized [perf build](development.md). Run from
+the repository root on a native GPU with OpenGL timestamp queries. This hidden
+window diagnostic runs separately from the [render benchmark](render-benchmark.md)
+and its visible-window qualification. Use a fresh output directory. In a POSIX
+shell run
+
+```sh
+cmake --build --preset perf -j4 --target luminumbra_client_qa_app &&
+build/perf/bin/luminumbra_client_qa_app --scenario perf_lever_timing \
+  --hidden-window --no-audio --no-ui --no-menu-backdrop \
+  --save-root "$PWD/build/lever-run/saves" \
+  --runtime-artifact-dir "$PWD/build/lever-run" &&
+python3 -B tools/perf/report_perf_levers.py build/lever-run/perf-lever-timing.json \
+  > build/lever-run/perf-lever-deltas.json
+```
+
+The QA client writes `perf-lever-timing.json` (schema
+`luminumbra.perf_lever_timing.v1`) alongside `last-known-runtime.json`,
+`streaming-telemetry.json` and `shutdown.json`. The Python tool writes
+`perf-lever-deltas.json` (schema `luminumbra.perf_lever_deltas.v1`). Exit 0
+means every lever had evidence, 1 leaves valid results in `levers` and reasons
+in `refused`, and 2 indicates unreadable or structurally invalid input.
+
+The scenario creates one `flat_lands` world with seed `424242`, settles uploads,
+then holds the simulation tick and material animation time. It disables far
+submission, temporal upscaling and metered exposure and enables GPU sky updates
+for this run. Every measured and warmup frame gives the real water pass an
+empty draw list so distant water cannot mask the dry-scene optimizations.
+Six views pan from −90° to 60° at the same spawn-relative eye.
+Each `path` entry gives yaw, pitch and solar time. The same sun is requested
+twice so the deferred path can submit and then publish. The timing scenario
+alone opts into this behavior among QA scenarios. Ordinary pixel captures
+still use same-frame publication.
+
+Each round starts with all switches on (`off` is empty), followed by four runs
+with one switch off. The order of those four rotates between rounds. The
+render thread scopes the comparison to one frame at a time, overriding any
+valid `LUMIN_PERF_LEVERS_OFF` selection. The first complete round warms both
+paths and is discarded. `rounds` holds the eight measured repetitions with
+per-frame `cpu_ms`, `gpu_ms` and work counters for these passes.
+
+| Switch | Pass | Evidence required in each paired sweep |
+|---|---|---|
+| `static_prop_spatial` | `gbuffer` | The spatial index visits cells and rejects some candidates. Off scans the same entire prop population. |
+| `water_caustics_skip` | `water` | No caustics draw on the dry path, one actual generator draw per frame with the skip disabled. |
+| `opaque_copy_prune` | `opaque_snapshot` | The graph skips the unused copy. Off submits a texture copy each frame. The interval includes the decision. |
+| `sky_lut_async_readback` | `sky_view_refresh` | Successful deferred submission and adoption per sun change versus successful synchronous GPU readback. CPU fallback cannot qualify. |
+
+The validator also checks that other passes' work counters match at each
+pose. A wet scene, absent props, GPU fallback or missing counter can prevent
+attribution even when timings differ. Inspect the raw frames for that pass.
+CPU time covers submission including in-pass waits. GPU timestamps bracket
+the same region. The client resolves them after each frame, outside the CPU
+intervals, so these numbers describe serialized pass costs.
+
+For each clock the tool averages the six frames in a run, subtracts the
+same-round baseline from the off run and reports the median of those eight
+differences as `delta` in ms/frame. Positive means enabling the optimization
+saved time. The `band` spans the smallest and largest paired differences.
+Pairing limits slow drift and whole sweeps keep correlated views and adjacent
+sky updates together. This is observed repeatability, without a confidence
+level. A band crossing zero leaves the direction uncertain even when counters
+prove that work changed.
+
 ## Interactive performance HUD
 
 The developer registry's `perf.hud` is available in Release and QA clients and
@@ -68,7 +134,7 @@ or warm runs without hits are unevaluated (exit 3); malformed input, a malformed
 repeated completion marker, or a marker before the last summary exits 2. All supplied runs must pass for
 exit 0. Store skip counters explain why a cold run may have stored nothing.
 
-Runtime boot metrics use schema `luminumbra.runtime_boot.v2`. The top-level
+Runtime boot metrics use schema `luminumbra.runtime_boot.v3`. The top-level
 `shader_cache` object in `runtime_boot.json` has the same fields, order and tokens
 as the summary line: `state`, `reason`, `formats`, `hits`, `misses`, `rejects`,
 `stores`, `skip_zero_length`, `skip_too_large`, `skip_short_write`,
@@ -84,16 +150,18 @@ Each directory holds a `runtime_boot.json`; any nonempty subset of roles works.
 Warm captures require an enabled cache and at least one hit. Fill captures require
 at least one store. A cold capture is only a baseline and is never refused for its
 cache state. Refusals name the cause, exit 1, and emit no comparison. Invalid input,
-including schema v1 captures that predate cache recording, exits 2. Passing captures
-exit 0; when cold and warm are both supplied, the comparison contains cold divided
-by warm for p50/p95/p99, rounded to four decimal places. Zero warm timings or
+including v1 captures without cache evidence and v2 captures without renderer
+evidence, exits 2. Passing captures exit 0. With both cold and warm captures,
+the tool divides cold by warm for p50/p95/p99 and rounds the ratios to four
+decimal places. Zero warm timings or
 unrepresentable ratios produce JSON `null`. Without `--json`, the tool prints each
 capture and its refusal reason or `OK`.
 
 The manual `test/performance/run_runtime_boot_metrics.ps1` runner accepts
 `-CacheRole fill` or `-CacheRole warm` to apply these checks to its capture before
-budget evaluation. Its default `-CacheRole none` omits cache validation. Every run
-copies `shader_cache` into the observed block of `runtime_boot_summary.json`.
+budget evaluation. Its default `-CacheRole none` skips the cache check. The
+runner requires hardware renderer evidence for every cache role. Each run
+copies `gl_renderer` and `shader_cache` into the observed block of `runtime_boot_summary.json`.
 
 ### Program creation and first-use measurements
 
@@ -485,6 +553,21 @@ measurement so a change can be traced from end-to-end symptoms to a subsystem an
 then to code.
 
 ## Render capture state
+
+Native client timings need a GPU running OpenGL directly, even with a hidden
+window. On WSLg, use `DISPLAY=:0`, `WAYLAND_DISPLAY=wayland-0` and
+`XDG_RUNTIME_DIR=/mnt/wslg/runtime-dir`. Check the startup `LUMINUMBRA:` line
+for the GL vendor, renderer and version. A renderer such as
+`D3D12 (NVIDIA GeForce RTX 5070 Ti)` identifies Mesa's D3D12 translation layer.
+Benchmarks, boot metrics, profiling and timing scenarios refuse this layer
+and software renderers before warmup. The
+[`--allow-software-renderer` flag](render-benchmark.md)
+permits diagnostics only. Timing validators reject both kinds of results
+and captures with missing renderer evidence.
+
+When sampling OpenGL with `perf.py run`, supply `--renderer opengl --evidence PATH`
+and have the workload write its native JSON there on every iteration. The runner
+includes `gl_renderer` in the comparability key and refuses device changes.
 
 For Windows OpenGL GPU evidence with RenderDoc or Nsight Graphics, follow the
 [GPU capture recipe](gpu-capture-recipe.md), including the separate timestamp run

@@ -77,32 +77,41 @@ class GraphicsUiContract(unittest.TestCase):
                       "graphics_state.ScheduleSave(glfwGetTime());", main)
 
     def test_every_authored_backdrop_has_off_and_half_rules(self):
-        authored = 0
+        # The pause document links both sheets, so a backdrop authored in the
+        # theme may take its quality overrides from the page sheet.
+        quality = {}
         for name in ("game_theme.rcss", "pages.rcss"):
-            entries = rules(ROOT / "data/ui" / name)
-            quality = {}
-            for selectors, body in entries:
+            for selectors, body in rules(ROOT / "data/ui" / name):
                 match = re.search(r"backdrop-filter\s*:\s*([^;]+);", body)
                 if match:
                     for selector in selectors:
                         quality[selector] = match[1].strip()
-            expected = ({"button": 12, ".settings-panel": 22, ".list-item": 14,
-                         ".creation-panel": 22} if name == "game_theme.rcss" else
-                        {".pause-overlay": 10, ".pause-panel": 10})
-            for selector, radius in expected.items():
-                self.assertEqual(quality[selector], f"blur({radius}px)")
-            for selector, value in quality.items():
-                if "backdrop-" in selector or value == "none":
-                    continue
-                with self.subTest(sheet=name, selector=selector):
-                    radius = re.fullmatch(r"blur\((\d+(?:\.\d+)?)px\)", value)
-                    self.assertIsNotNone(radius)
-                    authored += 1
-                    expected = float(radius.group(1)) / 2
-                    self.assertEqual(quality[f"body.backdrop-half {selector}"], f"blur({expected:g}px)")
-                    self.assertEqual(quality[f"body.backdrop-off {selector}"], "none")
-            self.assertFalse(any("backdrop-full" in selector for selector in quality))
-        self.assertEqual(authored, 6)
+        expected = {"#pause #nav button": 12, "#graphics_reset": 12, ".settings-panel": 22,
+                    ".creation-panel": 22, ".folio": 22, ".pause-overlay": 10,
+                    ".pause-panel": 10}
+        for selector, radius in expected.items():
+            self.assertEqual(quality[selector], f"blur({radius}px)")
+
+        def scoped(mode, selector):
+            # "#pause x" is scoped by the body id, so its overrides read "body#pause.mode x".
+            body_id, _, rest = selector.partition(" ")
+            if body_id.startswith("#") and rest:
+                return f"body{body_id}.backdrop-{mode} {rest}"
+            return f"body.backdrop-{mode} {selector}"
+
+        authored = 0
+        for selector, value in quality.items():
+            if "backdrop-" in selector or value == "none":
+                continue
+            with self.subTest(selector=selector):
+                radius = re.fullmatch(r"blur\((\d+(?:\.\d+)?)px\)", value)
+                self.assertIsNotNone(radius)
+                authored += 1
+                half = float(radius.group(1)) / 2
+                self.assertEqual(quality[scoped("half", selector)], f"blur({half:g}px)")
+                self.assertEqual(quality[scoped("off", selector)], "none")
+        self.assertFalse(any("backdrop-full" in selector for selector in quality))
+        self.assertEqual(authored, len(expected))
 
     def test_preset_targets_ranges_and_enum_choices(self):
         body = ET.parse(ROOT / "data/ui/settings.rml").getroot()

@@ -1051,10 +1051,10 @@
       "source": "Luminumbra first-party runtime data"
     },
     {
-      "bytes": 967,
+      "bytes": 1289,
       "license": "MIT",
       "path": "data/ui/codex.rml",
-      "sha256": "804c0c6f0e5623a9bf1183b397d8aa959b9b3e82ce100c005df4688c21fd8e01",
+      "sha256": "5b668cafca8a0b15e0e9bf8a50e4eda920b53a51813fe0b998127a8284e1b8a8",
       "source": "Luminumbra first-party runtime data"
     },
     {
@@ -1086,59 +1086,59 @@
       "source": "Luminumbra first-party runtime data"
     },
     {
-      "bytes": 2311,
+      "bytes": 2228,
       "license": "MIT",
       "path": "data/ui/gallery.rml",
-      "sha256": "04da371f8d6ce86ebae9598caa17ed5cb10a3942025236577e3f9277c1345ef8",
+      "sha256": "8248ce48b97f1b49cbca5d2767e23541209ea68b3300b34a5a3aa0309214821a",
       "source": "Luminumbra first-party runtime data"
     },
     {
-      "bytes": 29217,
+      "bytes": 22361,
       "license": "MIT",
       "path": "data/ui/game_theme.rcss",
-      "sha256": "fc13c46ed4ca50b0851b822906d3228e77da20c1be2d816e76025ed2f4675ec7",
+      "sha256": "ecb9d0272894a01308882ae061541d0dc552dbfc0c89ffc9096ddab31a7574b8",
       "source": "Luminumbra first-party runtime data"
     },
     {
-      "bytes": 2694,
+      "bytes": 1876,
       "license": "MIT",
       "path": "data/ui/hud.rml",
-      "sha256": "46bb268ab4576a5df2d029f3c620e5eb6e51a36ec4d82313b9ff45f4b7a0b387",
+      "sha256": "784f3b30d852782ccda6f2b9aaa150ac875729c4dfdc5a46e47c52d18c191736",
       "source": "Luminumbra first-party runtime data"
     },
     {
-      "bytes": 1767,
+      "bytes": 1706,
       "license": "MIT",
       "path": "data/ui/main_menu.rml",
-      "sha256": "ae013c02a739fcf62888ca64ad0845a195829da3380d25c84eef27b84eec7a91",
+      "sha256": "3776ccad26c0db5c8b976809f9c96cefcde395af9d768d23d7c99388c62ab17a",
       "source": "Luminumbra first-party runtime data"
     },
     {
-      "bytes": 14349,
+      "bytes": 5632,
       "license": "MIT",
       "path": "data/ui/pages.rcss",
-      "sha256": "8afce59ce3f8d4776858d1caa3d3c9942975a1a6b90c1d9a12b50bc9465308c7",
+      "sha256": "2e588314a8ecf5be5737fbebda88ca33818b7b4a1b16f83ea65de7f48e35a4af",
       "source": "Luminumbra first-party runtime data"
     },
     {
-      "bytes": 1117,
+      "bytes": 1416,
       "license": "MIT",
       "path": "data/ui/pause.rml",
-      "sha256": "df1d6844a1a09cbad0171103b83cea22ba67888331ecd5f4e111b6ce856d214a",
+      "sha256": "8113190beaa26f0b7d427aefbcbe691b75638fc2d2c3a9e2ad2d1d3f36264f91",
       "source": "Luminumbra first-party runtime data"
     },
     {
-      "bytes": 4359,
+      "bytes": 3409,
       "license": "MIT",
       "path": "data/ui/photo_mode.rml",
-      "sha256": "a95a6b77336eec961b8dd29061341ad4a9f54027182e9906e5ca3325696c8e98",
+      "sha256": "cd1ced620b251bf91dbe5535b5cdd8e7d860401e240d864b3cb260bcf87df7db",
       "source": "Luminumbra first-party runtime data"
     },
     {
-      "bytes": 13251,
+      "bytes": 15302,
       "license": "MIT",
       "path": "data/ui/settings.rml",
-      "sha256": "5f3f44c05bd8961b988b2b6dda7a8546c7c2930bc1123006233db84fd1147284",
+      "sha256": "12cc8aaff78f2d6b84461f320d80618dd9271911a1eefc179152f37dfc284a8c",
       "source": "Luminumbra first-party runtime data"
     },
     {
@@ -1212,17 +1212,17 @@
       "source": "Luminumbra first-party runtime data"
     },
     {
-      "bytes": 27506,
+      "bytes": 26692,
       "license": "MIT",
       "path": "data/ui/world_creation.rml",
-      "sha256": "fa6d3d5f578cdbb7132898692d9d36f313b7f2ec7b20e135e94f114caba2e5f6",
+      "sha256": "f755c2718c8e8ac9084159253e4d3e9fd1afe3bc22844bc799399a61c988fc0a",
       "source": "Luminumbra first-party runtime data"
     },
     {
-      "bytes": 1262,
+      "bytes": 1283,
       "license": "MIT",
       "path": "data/ui/world_selection.rml",
-      "sha256": "da2e8cc16da33aeb57a6877b65da8ccd6de1ff5006556aa8c120d32298af9a8b",
+      "sha256": "df65cf38fd7ce067a05e6188292f991957c0a67de481332e647eca2e2a6d84f4",
       "source": "Luminumbra first-party runtime data"
     },
     {

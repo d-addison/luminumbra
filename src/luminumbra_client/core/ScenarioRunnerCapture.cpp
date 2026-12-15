@@ -500,6 +500,12 @@ bool ScenarioRunnerImpl::writeScenarioBackbuffer(const std::filesystem::path& pa
 }
 
 void ScenarioRunnerImpl::onPreRenderWorldSweep() {
+    if (scenario_config.perf_lever_timing() && scenario_ready && !scenario_failed &&
+        !scenario_timed_run_complete) {
+        runPerfLeverTiming();
+        return;
+    }
+
     //  run the entire deterministic capture matrix
     // (times-of-day x angles x weather x season) in ONE synchronous pass
     // once the world is ready, then self-complete. The render_and_read
