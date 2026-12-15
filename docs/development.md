@@ -409,12 +409,12 @@ evidence.
 Native validation against each platform's unsharded inventory is still required
 before rollout; offline regressions do not establish platform qualification.
 
-Blocking clang-tidy analysis runs in three path-hash shards on standard Ubuntu
+Blocking clang-tidy analysis runs in five path-hash shards on standard Ubuntu
 runners, each with a 60-minute timeout. Together they analyse every configured
 first-party translation unit and its headers on every executed merged-tip run;
 pushes use `writeonly` caching and never skip analysis. PRs restore only their
 matching shard's cache. The required `Static analysis / clang-tidy` check aggregates the
-shards and requires all three to succeed whenever native analysis is needed.
+shards and requires all five to succeed whenever native analysis is needed.
 The shards use the same path gate as other heavy lanes. On ready PRs where
 classification succeeds with `needs_cpp=false`, skipped shards produce a successful
 aggregate with an explicit routed-skip summary. Missing or failed classification
