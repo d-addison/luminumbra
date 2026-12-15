@@ -1,1 +1,1 @@
-{"schema": 1, "selection": "be083d851db07ad0fc37ad9c8357b427607205af9a2c183daa6b474e1fb60a96", "reason": "Existing clang-tidy findings in files touched by the anomaly review cameras, heatmaps and seed shards change; tracked by the strict ratchet and cleared in a follow-up."}
+{"schema": 1, "selection": "2bb7ec92de6541b8c04011c06c7b51429ffa0ab78cf5683d96396f088a0b0a09", "reason": "Existing clang-tidy findings in files touched by the anomaly review cameras, heatmaps and seed shards change; tracked by the strict ratchet and cleared in a follow-up."}
