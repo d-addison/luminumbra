@@ -495,14 +495,28 @@ class UploadBudgetWiring(unittest.TestCase):
                               dict(terrain_mesh_required=required, has_active_mesh=active))
                 self.assertEqual(actual, required and not active)
 
+    def test_upload_activity_and_candidates_share_one_inventory_visit_per_lane(self):
+        manage = body(self.pipeline, "void RenderPipeline::manage_mesh_gpu_resources(")
+        loop = "for (const auto& chunk : chunks)"
+        self.assertEqual(manage.count(loop), 1)
+        visit = compact(body(manage, loop))
+        self.assertEqual(visit.count("records.find(chunk.id)"), 1)
+        self.assertLess(visit.index("last_seen_frame = resource_frame"),
+                        visit.index("!chunk.water_metadata_valid"))
+        self.assertLess(visit.index("frames_since_inactive >= inactive_ttl"),
+                        visit.index("m_near_terrain_refinement.observe("))
+        self.assertIn("destination.push_back(", visit)
+        self.assertLess(manage.index("for (const auto id : expired)"),
+                        manage.index("refresh_uploads("))
+
     def test_water_only_activity_retires_terrain_allocation_and_ground_support(self):
         manage = body(self.pipeline, "void RenderPipeline::manage_mesh_gpu_resources(")
         activity = compact(body(manage, "for (const auto& chunk : chunks)"))
         self.assertEqual(activity.count("found->second.last_seen_frame = resource_frame;"), 1)
         # Evaluate the actual admission condition for both template instantiations.
         # The old unconditional insert must fail on a water-only terrain record.
-        match = re.search(r"if \((.*?)\) \{ const auto found = records.find\(chunk.id\);", activity)
-        condition = match.group(1) if match else "True"
+        self.assertIn("if (active) { found->second.last_seen_frame = resource_frame;", activity)
+        condition = re.search(r"const bool active = (.*?);", activity).group(1)
         condition = condition.replace("chunk.has_terrain_mesh()", "terrain")
         condition = condition.replace("||", " or ").replace("&&", " and ")
         for water in (False, True):

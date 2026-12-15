@@ -3704,7 +3704,17 @@ void SHIELD_WorldSystem::update(entt::registry& registry,
             deferred_indices.emplace(m_deferred_meshing[index].chunk->get_id(), index);
         }
 
-        // Chunk state logging removed from hot path - too expensive
+        // Project each anchor once per pass. Keep the common single-anchor
+        // case allocation-free and defer its distance until the chunk is selected.
+        const bool single_anchor = anchor_positions.size() == 1;
+        const IVec3 single_chunk =
+            single_anchor ? world_to_chunk_coords(anchor_positions.front()) : IVec3(0);
+        std::vector<IVec3> anchor_chunks;
+        if (anchor_positions.size() > 1) {
+            anchor_chunks.reserve(anchor_positions.size());
+            for (const auto& anchor : anchor_positions)
+                anchor_chunks.push_back(world_to_chunk_coords(anchor));
+        }
 
         bool skipped_pending_lod_recheck = false;
         const auto collect_candidate = [&](const std::shared_ptr<Chunk>& chunk_ptr) {
@@ -3720,21 +3730,19 @@ void SHIELD_WorldSystem::update(entt::registry& registry,
                 return;
             }
 
-            // Closest anchor to this chunk (multi-anchor LOD: the finest detail any anchor
-            // demands wins). One anchor -> that anchor, identical to the historical
-            // camera_position.
-            Vec3 closest_anchor = anchor_positions.empty() ? Vec3(0.0f) : anchor_positions[0];
-            if (anchor_positions.size() > 1) {
-                const IVec3 lod_chunk = chunk_ptr->get_coords();
-                float best = 1e30f;
-                for (const Vec3& a : anchor_positions) {
-                    const IVec3 d = lod_chunk - world_to_chunk_coords(a);
-                    const float ds =
-                        static_cast<float>(horizontal_distance_sq(d.x, d.z) + d.y * d.y);
-                    if (ds < best) {
-                        best = ds;
-                        closest_anchor = a;
-                    }
+            // LOD and queue priority use the same nearest chunk. Preserve the
+            // first exact anchor position on ties for continuous LOD hysteresis.
+            const auto distance_to = [&](const IVec3& anchor) {
+                const IVec3 d = chunk_ptr->get_coords() - anchor;
+                return static_cast<float>(horizontal_distance_sq(d.x, d.z) + d.y * d.y);
+            };
+            Vec3 closest_anchor = anchor_positions.empty() ? Vec3(0.0f) : anchor_positions.front();
+            float distance_sq = 1e30f;
+            for (std::size_t i = 0; i < anchor_chunks.size(); ++i) {
+                const float distance = distance_to(anchor_chunks[i]);
+                if (distance < distance_sq) {
+                    distance_sq = distance;
+                    closest_anchor = anchor_positions[i];
                 }
             }
 
@@ -3835,17 +3843,8 @@ void SHIELD_WorldSystem::update(entt::registry& registry,
                 const int vertical_surface_distance =
                     chunk_y > span.max_y ? chunk_y - span.max_y
                                          : (chunk_y < span.min_y ? span.min_y - chunk_y : 0);
-                // Meshing priority by distance to the CLOSEST anchor (multi-anchor). One
-                // anchor -> identical to the historical camera-relative distance.
-                const IVec3 mc_coords = chunk_ptr->get_coords();
-                float distance_sq = 1e30f;
-                for (const Vec3& a : anchor_positions) {
-                    const IVec3 delta = mc_coords - world_to_chunk_coords(a);
-                    distance_sq =
-                        std::min(distance_sq,
-                                 static_cast<float>(horizontal_distance_sq(delta.x, delta.z) +
-                                                    delta.y * delta.y));
-                }
+                if (single_anchor)
+                    distance_sq = distance_to(single_chunk);
                 meshing_candidates.push_back({chunk_ptr,
                                               required_lod,
                                               state == Luminumbra::ChunkState::Ready &&
@@ -4307,6 +4306,8 @@ bool SHIELD_WorldSystem::update_chunk_activation(const std::vector<Vec3>& anchor
         // dedupes a chunk reached from multiple anchors and upgrades it to the CLOSEST
         // anchor's priority metrics; a chunk wanted by ANY anchor is enumerated.
         // One anchor -> the historical single-disc scan, unchanged.
+        std::unordered_set<u64> surface_centres;
+        std::size_t columns_per_disc = 0;
         for (std::size_t ai = 0; ai < anchors.size(); ++ai) {
             const IVec3 camera_chunk = camera_chunks[ai];
             // Surface streaming alone never requests deeper cave chunks. Once the
@@ -4333,6 +4334,13 @@ bool SHIELD_WorldSystem::update_chunk_activation(const std::vector<Vec3>& anchor
                     }
                 }
             }
+            // Surface priority depends only on X/Z. Stacked anchors still
+            // contribute their own cave cubes above and exact generation LOD
+            // below, but another identical disc cannot change the wanted set.
+            const auto centre =
+                World::ActivationResidencyIndex::column_key(camera_chunk.x, camera_chunk.z);
+            if (anchors.size() > 1 && !surface_centres.insert(centre).second)
+                continue;
             for (int dz = -target_radius; dz <= target_radius; ++dz) {
                 for (int dx = -target_radius; dx <= target_radius; ++dx) {
                     const int horizontal_dist2 = horizontal_distance_sq(dx, dz);
@@ -4346,7 +4354,8 @@ bool SHIELD_WorldSystem::update_chunk_activation(const std::vector<Vec3>& anchor
                     const ColumnSurfaceSpan span = column_surface_span(chunk_x, chunk_z);
                     const int ring_distance = horizontal_ring_distance(dx, dz);
 
-                    ++m_last_streaming_budget_stats.target_surface_columns;
+                    if (ai == 0)
+                        ++columns_per_disc;
                     // Activate EVERY chunk-Y the column's isosurface passes through,
                     // at every ring. Beyond ring 12 the old code streamed exactly one
                     // chunk per column; any coarse cell whose surface lay in another
@@ -4397,7 +4406,8 @@ bool SHIELD_WorldSystem::update_chunk_activation(const std::vector<Vec3>& anchor
         m_activation_index.replace_wanted(to_create);
         m_activation_plan_camera_chunks = camera_chunks;
         m_activation_plan_radius = target_radius;
-        m_activation_plan_surface_columns = m_last_streaming_budget_stats.target_surface_columns;
+        // Telemetry counts logical per-anchor demand, including overlapping discs.
+        m_activation_plan_surface_columns = columns_per_disc * anchors.size();
         m_activation_plan_valid = true;
     }
     const auto& to_create = m_activation_index.pending();

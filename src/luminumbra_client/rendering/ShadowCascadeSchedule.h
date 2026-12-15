@@ -116,7 +116,7 @@ public:
         // Interval-one cascades are always due, so the checks only matter when amortised.
         bool full = true;
         if (amortised() && m_plan && !m_force_pending && !in.force_full_refresh)
-            full = RequiresFullRefresh(in);
+            full = RequiresFullRefresh(in, *m_plan);
 
         Mask mask{};
         for (std::size_t i = 0; i < kCascadeCount; ++i)
@@ -148,8 +148,7 @@ private:
         return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z);
     }
 
-    bool RequiresFullRefresh(const Inputs& in) const noexcept {
-        const State& prev = *m_plan;
+    static bool RequiresFullRefresh(const Inputs& in, const State& prev) noexcept {
         if (!Finite(in.camera_position) || !Finite(in.camera_forward) ||
             !Finite(in.light_direction))
             return true;

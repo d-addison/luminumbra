@@ -1914,6 +1914,14 @@ class StreamingLifecycleSourceContract(unittest.TestCase):
                                 .read_text(encoding="utf-8"))
         cls.native = (ROOT / "test/common/ActivationResidencyIndex_test.cpp").read_text(encoding="utf-8")
 
+    def test_meshing_reuses_anchor_chunks_and_one_nearest_distance(self):
+        update = cpp_block(self.world, "voidSHIELD_WorldSystem::update(entt::registry&registry,"
+                           "conststd::vector<Vec3>&anchor_positions,")
+        candidate = cpp_block(update, "constautocollect_candidate=")
+        self.assertNotIn("world_to_chunk_coords(", candidate)
+        self.assertEqual(candidate.count("horizontal_distance_sq("), 1)
+        self.assertIn("distance_sq", candidate[candidate.index("meshing_candidates.push_back("):])
+
     def test_both_census_boundaries_read_exact_transition_counts(self):
         update = cpp_block(self.world, "voidSHIELD_WorldSystem::update(entt::registry&registry,"
                            "conststd::vector<Vec3>&anchor_positions,")
