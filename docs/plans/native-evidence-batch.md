@@ -289,4 +289,11 @@ Land the combined n5 once, the soak branch before F2, the quantisation branch be
 | What is current crash qualification versus history? | Recommend 100 × 20 MSVC starts and both final smoke receipts, with the prior 50 same-debuggee iterations retained as history. Require a specific debugger protocol if a fresh same-debuggee repeat is mandatory. Fresh processes cannot certify that property. Define who can attest a promotion with different build provenance. |
 | Who signs and how is identity established? | Default to a named owner decision bound to immutable digests in the private orchestrator, with explicit reviewer and trusted approval provenance. Digests alone cannot authenticate a reviewer. If cryptographic attestation is required, identify the existing external signer and verification policy before J. |
 
+**Owner decisions, 2026-12-15.**
+
+- **Candidate and host matrix:** as recommended above. The candidate is one integrated SHA. The Windows RTX reference qualifies the canonical set, the soak and the visual comparisons. Crash qualification is MSVC with 100 × 20 starts, and the prior 50 iterations are kept as history. Portable captures run on Linux/WSLg and Windows. Sign-off is a named owner decision bound to the result digests, with no cryptographic signer.
+- **Recovery lab:** the Linux model only, for this batch. Correct the durability guide to the v6 journal. The Windows MSVC and UCRT64 guest cells move to #2556 in the next milestone. Batches B, D and I keep a named seam for those guests. No physical power-loss claim.
+- **64-anchor proof:** C1 paired fresh processes are accepted. The active-regions authority change lands under its own scoped revision.
+- **Before-images:** comparison cells stay pending. The H tooling ships, the Ladder and moon comparisons are recorded as pending, and #1418 makes no reduction claim without comparable historical counts.
+
 Two further corrections need no new tuning decision. The #2227 placeholder wording is stale and the three proposed poses still need human confirmation. The #1422 timing criterion, mixed horizon timing verdict and cadence duration comparisons remain outside this release's sign-off under the v0.8.0 decision. The #2202 branch already tightened the material test, leaving fresh native frames and gate evidence outstanding.
