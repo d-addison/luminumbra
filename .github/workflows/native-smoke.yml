@@ -106,6 +106,11 @@ jobs:
           if ($env:REQUESTED_VERSION -and $env:REQUESTED_VERSION -cne $version) { throw 'VERSION mismatch' }
           "commit=$sha" >> $env:GITHUB_OUTPUT
           "version=$version" >> $env:GITHUB_OUTPUT
+      - name: Stage pinned CMake dependencies
+        uses: ./tools/ci/sources
+        with:
+          profile: core
+          python: ${{ steps.python.outputs.python-path }}
       - name: Build Windows client
         id: build
         shell: pwsh
@@ -134,7 +139,7 @@ jobs:
           }
           python -I -B tools/ci/rmlui_source.py init --root build/release
           if ($LASTEXITCODE -ne 0) { throw 'RmlUi workspace initialization failed' }
-          cmake --preset release -DCMAKE_C_COMPILER=cl -DCMAKE_CXX_COMPILER=cl "-DPython3_EXECUTABLE=$env:CI_PYTHON_EXECUTABLE" `
+          cmake --preset release -DCMAKE_C_COMPILER=cl -DCMAKE_CXX_COMPILER=cl "-DPython3_EXECUTABLE=$env:CI_PYTHON_EXECUTABLE" -C scratch/offline-init.cmake `
             -DCMAKE_C_FLAGS=/Z7 '-DCMAKE_CXX_FLAGS=/Z7 /EHsc' `
             -DCMAKE_DISABLE_PRECOMPILE_HEADERS=ON -DGENERATE_DEBUG_SYMBOLS=OFF -DBUILD_TESTING=OFF `
             '-DCMAKE_EXE_LINKER_FLAGS=/DEBUG /OPT:REF /OPT:ICF' @compilerLaunchers

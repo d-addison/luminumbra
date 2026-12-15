@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
 """Refusal regressions for manual CI evidence; no native processes are launched."""
+from contextlib import redirect_stderr, redirect_stdout
 import importlib.util
+import io
 import json
 from pathlib import Path, PurePosixPath, PureWindowsPath
+import subprocess
 import tempfile
 import types
 import unittest
@@ -575,14 +578,70 @@ class CaptureContract(unittest.TestCase):
         with patch.object(capture, "command", return_value=OTHER), self.assertRaisesRegex(ValueError, "same candidate"):
             capture.validate_chain(HEAD, [])
 
+    def test_git_status_timeout_refuses_with_both_timings_and_trace(self):
+        lane = "windows-ucrt64"
+        git = str(self.root / "Git tools" / "git.exe")
+        local_git = [git, "-C", str(capture.ROOT)]
+        status = ["status", "--porcelain"]
+        version = "git version 2.51.0"
+        for retry_times_out in (False, True):
+            with self.subTest(retry_times_out=retry_times_out):
+                output = self.root.resolve() / str(retry_times_out) / "qualification-capture.json"
+                trace = output.with_name("qualification-git-status.trace")
+                calls = []
+
+                def run(argv, *, timeout, env=None, **_kwargs):
+                    calls.append((argv, timeout))
+                    if argv[-1] == "--version":
+                        return subprocess.CompletedProcess(argv, 0, stdout=version)
+                    if argv[-1] == "HEAD":
+                        return subprocess.CompletedProcess(argv, 0, stdout=HEAD)
+                    if argv[-1] == "--porcelain":
+                        raise subprocess.TimeoutExpired(argv, timeout)
+                    self.assertEqual(env["GIT_TRACE_PERFORMANCE"], "1")
+                    self.assertTrue(Path(env["GIT_TRACE2_PERF"]).is_absolute())
+                    self.assertEqual(Path(env["GIT_TRACE2_PERF"]), trace)
+                    trace.write_bytes(b"git trace")
+                    if retry_times_out:
+                        raise subprocess.TimeoutExpired(argv, timeout)
+                    return subprocess.CompletedProcess(argv, 0, stdout="")
+
+                elapsed = 120.5 if retry_times_out else 0.75
+                stdout = io.StringIO()
+                stderr = io.StringIO()
+                with patch("shutil.which", return_value=git), patch("subprocess.run", side_effect=run), \
+                        patch("time.monotonic", side_effect=(0, 120.25, 200, 200 + elapsed)), \
+                        patch.dict(capture.os.environ, environment(lane), clear=True), \
+                        redirect_stdout(stdout), redirect_stderr(stderr):
+                    self.assertEqual(capture.main(["write", "--lane", lane, "--expected-sha", HEAD,
+                                                   "--output", str(output)]), 1)
+                document = capture.read_json(output)
+                self.assertEqual(document["status"], "incomplete")
+                for part in (git, version, "120.250 s", f"{elapsed:.3f} s", str(trace),
+                             "retry timed out" if retry_times_out else "retry exited 0"):
+                    self.assertIn(part, document["error"])
+                self.assertIn(document["error"], stderr.getvalue())
+                self.assertIn(f"Qualification git status ({git}, {version}) took 120.250 s", stdout.getvalue())
+                self.assertEqual(trace.read_bytes(), b"git trace")
+                self.assertIn(([git, "--version"], 120), calls)
+                self.assertEqual([call for call in calls if "status" in call[0]], [
+                    (local_git + status, 120),
+                    (local_git + status + ["--untracked-files=no"], 120),
+                ])
+
     def test_dirty_source_refusal_names_the_paths(self):
         # The server-capture lane refused three dispatches as dirty without saying why;
         # a server run had written logs/crash/ into the checkout.
         status = "?? logs/\n M tools/perf/capture_sim_budget.py"
+        stdout = io.StringIO()
         with patch.object(capture, "identity", return_value={}), \
-                patch.object(capture, "command", side_effect=[HEAD, status]):
+                patch("shutil.which", return_value="git"), \
+                patch.object(capture, "command", side_effect=[HEAD, "git version test", status]), \
+                patch("time.monotonic", side_effect=(1, 1.25)), redirect_stdout(stdout):
             with self.assertRaisesRegex(ValueError, r"dirty: \?\? logs/; M tools/perf/capture_sim_budget\.py$"):
-                capture.source_identity("server-capture", HEAD)
+                capture.source_identity("server-capture", HEAD, self.root)
+        self.assertIn("Qualification git status (git, git version test) took 0.250 s", stdout.getvalue())
+        self.assertFalse((self.root / "qualification-git-status.trace").exists())
 
     def test_server_capture_wrong_revision_dirty_parameters_and_command_refuse(self):
         source = self.root.resolve()

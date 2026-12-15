@@ -16,6 +16,7 @@ using Rhi::group_timing;
 using Rhi::pop_debug_group;
 using Rhi::push_debug_group;
 using Rhi::ScopedDebugGroup;
+using Rhi::ScopedDebugMarker;
 using Rhi::Gl::label_gl_object;
 
 enum class ClipDepth {

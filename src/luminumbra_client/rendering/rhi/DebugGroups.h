@@ -48,4 +48,20 @@ private:
     std::size_t pass_ = static_cast<std::size_t>(-1);
 };
 
+// Capture-only scopes for calls outside the frame graph and substeps of
+// already timed passes. These must not issue a second set of timestamp queries.
+struct ScopedDebugMarker {
+    explicit ScopedDebugMarker(const char* label)
+        : pushed_(push_debug_group(label)) {}
+    ~ScopedDebugMarker() {
+        if (pushed_)
+            pop_debug_group();
+    }
+    ScopedDebugMarker(const ScopedDebugMarker&) = delete;
+    ScopedDebugMarker& operator=(const ScopedDebugMarker&) = delete;
+
+private:
+    bool pushed_;
+};
+
 } // namespace Luminumbra::Rendering::Rhi

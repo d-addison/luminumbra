@@ -3,6 +3,7 @@
 #include "../Shader.h"
 #include "../rhi/DrawResources.h"
 #include "FinalBlitPass.h"
+#include "PassGlHelpers.h"
 #include <stdexcept>
 namespace Luminumbra::Rendering {
 // The ungraded path uses a filtered blit. Grading samples the same lit
@@ -61,6 +62,7 @@ public:
             return;
         }
         LUMIN_PROFILE_ZONE_N("GL PostPass.execute");
+        PassGl::ScopedDebugMarker group("post");
         if (!ctx.registry || !m_shader)
             return;
         const auto inputs = ctx.fullscreen_inputs();
