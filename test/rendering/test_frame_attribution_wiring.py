@@ -6323,7 +6323,7 @@ class DeferredRasterDiagnosticWiring(unittest.TestCase):
         self.assertEqual(fingerprint(without_guard(self.lighting, "LUMIN_DIAG_CONTRIBUTIONS")),
                          0xca0e7a67a2020815)
         self.assertEqual(fingerprint(without_guard(self.fragment, "LUMIN_DIAG_SURFACE")),
-                         0xd23b10efca96ebdf)
+                         0x871d7e0f5ba20c70)
 
     def test_twilight_mist_density_retains_one_day_envelope(self):
         aerial = read(ROOT / "res/shaders/volumetric_lighting.frag")

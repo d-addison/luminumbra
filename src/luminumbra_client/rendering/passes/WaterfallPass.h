@@ -65,6 +65,33 @@ inline glm::vec3 SurveyWaterfallDownstream(const WaterfallSite& site) {
     return run > 1e-3f && std::isfinite(run) ? delta / run : glm::vec3(1.0f, 0.0f, 0.0f);
 }
 
+// Horizontal frame of one baked sheet: the crest XZ, the unit downstream azimuth,
+// and the sheet/pool extents. build_geometry bakes the quads from it and execute
+// hands the same values to the shader, which fades the curtain sides and shapes
+// the plunge pool in that frame instead of drawing two hard-edged flat quads.
+struct WaterfallSheetFrame {
+    glm::vec2 crest_xz{0.0f};
+    glm::vec2 flow{1.0f, 0.0f};
+    float half_width = 0.0f;
+    float run = 0.0f;
+    float pool_half = 0.0f;
+};
+
+inline WaterfallSheetFrame ComputeWaterfallSheetFrame(const WaterfallSite& site) {
+    constexpr float kMinWidth = 2.0f; // a sane minimum sheet width (m)
+    constexpr float kMinRun = 0.5f;   // ensure the foot is advanced downstream
+    // Downhill flow azimuth in XZ. Guard div-by-zero on normalize (fallback +X).
+    glm::vec2 flow = site.flow_dir;
+    const float flow_len = std::sqrt(flow.x * flow.x + flow.y * flow.y);
+    flow = flow_len > 1e-5f ? flow / flow_len : glm::vec2(1.0f, 0.0f);
+    const float half_width = std::max(site.width, kMinWidth) * 0.5f;
+    return {.crest_xz = glm::vec2(site.crest.x, site.crest.z),
+            .flow = flow,
+            .half_width = half_width,
+            .run = std::max(site.run_length, kMinRun),
+            .pool_half = std::max(half_width * 1.6f, 2.0f)};
+}
+
 // Waterfall dressing pass extracted from RenderPipeline. The world-deterministic
 // site cache, baked sheet geometry, shader, bake, and draw stay together under
 // one owner; per-frame state arrives through RenderContext.
@@ -146,15 +173,25 @@ public:
         float live_factor = 0.0f;
         float crest_y = 0.0f;
         float foot_y = 0.0f;
+        // u_sheet_frame (crest XZ, flow XZ) and u_sheet_extent (half width, run,
+        // pool half size). Zero for missing sites; the shader then skips shaping.
+        glm::vec4 frame{0.0f};
+        glm::vec3 extent{0.0f};
     };
     // Exact per-site values submitted by execute; no world queries or GL context.
     // Uploaded geometry owns the crest height, including during partial adoption.
     // Missing sites return zeros, matching sheet_diagnostic.
     SheetUniforms sheet_uniforms(std::size_t site_index) const {
-        return {
+        SheetUniforms uniforms{
             .live_factor = site_index < m_live_factors.size() ? m_live_factors[site_index] : 0.0f,
             .crest_y = site_index < m_sheet_tops.size() ? m_sheet_tops[site_index].y : 0.0f,
             .foot_y = site_index < m_sheet_sites.size() ? m_sheet_sites[site_index].foot.y : 0.0f};
+        if (site_index < m_sheet_sites.size()) {
+            const auto frame = ComputeWaterfallSheetFrame(m_sheet_sites[site_index]);
+            uniforms.frame = glm::vec4(frame.crest_xz, frame.flow);
+            uniforms.extent = glm::vec3(frame.half_width, frame.run, frame.pool_half);
+        }
+        return uniforms;
     }
     WaterfallSiteCache& waterfall_cache() {
         return m_sites;
@@ -168,9 +205,9 @@ private:
     void update_sheet_tops(const Systems::SHIELD_WorldSystem& world);
     WaterfallSiteCache m_sites;
     std::unique_ptr<Shader> m_shader;
-    // u_live_factor, u_crest_y, u_foot_y locations for the per-segment loop; diagnostic
-    // variants use call-local storage.
-    PassUniformLocations<3> m_sheet_locations;
+    // u_live_factor, u_crest_y, u_foot_y, u_sheet_frame, u_sheet_extent locations for the
+    // per-segment loop; diagnostic variants use call-local storage.
+    PassUniformLocations<5> m_sheet_locations;
     // Baked waterfall sheet geometry. One vertical world-space quad plus one
     // plunge-pool quad (12 verts, interleaved pos+normal) per detected site,
     // packed in fixed-size pages. Render-only, never hashed.

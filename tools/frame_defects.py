@@ -23,12 +23,24 @@ Flags (all blocking in --strict, proven red/quiet by tools/test_frame_defects.py
   CANOPY_SHADOW_ORANGE   shadows that are markedly more orange than the lit
                          ground they fall on, in high-sun frames (#873
                          "orange-brown canopy shadows").
+  WATER_TRIANGLE_CHECKER many grid-sized teal or red-brown right triangles: half of
+                         every water quad drawn, the other half missing (#2543
+                         "broken triangular water").
+  FLAT_WHITE_PLATE       a large, convex, flat-shaded neutral-white polygon below the
+                         sky: an opaque foam card (#2543 waterfall sheet/plunge pool).
+  GRASS_SPECULAR_BLOTCH  bright near-neutral blobs set inside green vegetation: a
+                         glossy GGX highlight on grass that should be matte (#2543
+                         "shiny grass").
+  WATER_BED_GAP          red-brown riverbed patches walled in by water: holes and
+                         bands in the water sheet where the bed shows through bare
+                         (#2543 "red-brown bands under the water").
 
 Thresholds: the first two copy the native, native-calibrated constants. The other
-three are PROVISIONAL: they are placed with headroom between the synthetic defect
+seven are PROVISIONAL: they are placed with headroom between the synthetic defect
 fixtures and the synthetic clean/hard-negative fixtures in the tests, and have
 not been confirmed against a native recapture of the defect (the only real
-captures pinned in the tests are two sky crops for the floating dots). Every constant is in THRESHOLDS; retune only together with a
+captures pinned in the tests are two sky crops for the floating dots and the
+#2543 waterfall-site frames before and after the fix). Every constant is in THRESHOLDS; retune only together with a
 fixture in tools/test_frame_defects.py. The native batch rows that recapture the
 defects (B2, B6, B7, B9, B10) are the confirmation step.
 """
@@ -84,12 +96,56 @@ THRESHOLDS = {
     "canopy_min_shift": 0.10,           # warmth (R-B)/(R+B) above the lit neighbourhood
     "canopy_min_fraction": 0.005,       # warm-shifted shadow pixels / frame
     "canopy_min_warm_share": 0.5,       # of all shadow pixels
+    # --- WATER_TRIANGLE_CHECKER (provisional; #2543 waterfall-site frames) ---
+    "tri_teal_margin": (25.0, 20.0),    # teal water: G > R + a and B > R + b (0..255)
+    "tri_brown_margin": 20.0,           # red-brown bed: R > G + m and R > B + m
+    "tri_min_fraction": 1e-4,           # one triangle's area / frame
+    "tri_max_fraction": 8e-3,
+    "tri_min_rows": 3,
+    "tri_max_split_rows": 0.2,          # rows with more than one run: a triangle is convex
+    "tri_min_fit_r2": 0.8,              # width(row) is a straight line
+    "tri_min_taper": 0.6,               # fitted width change / widest row: it closes to a point
+    "tri_min_count": 4,
+    "tri_flag_per_megapixel": 60.0,     # real terrain frames measured <= 9
+    # --- FLAT_WHITE_PLATE (provisional; #2543 waterfall sheet and pool) ---
+    "plate_min_channel": 190.0,         # every channel at least this (0..255)
+    "plate_max_spread": 24.0,           # max - min channel: neutral white (pale sky is greener)
+    "plate_min_fraction": 0.01,
+    "plate_min_solidity": 0.8,          # area / convex hull: a polygon, not ragged foam
+    "plate_max_luma_std": 0.035,        # flat shading inside the plate
+    "plate_min_centroid": 0.3,          # fraction of the height: below the sky band
+    "plate_min_height": 0.08,           # fraction of the height: the bright horizon glow is a thin strip
+    # --- GRASS_SPECULAR_BLOTCH (provisional; #2543 waterfall-site frames) ---
+    "veg_min_green_lead": (6.0, 12.0),  # vegetation: G > R + a and G > B + b (0..255)
+    "veg_min_spread": 20.0,             # max - min channel: saturated enough to be foliage
+    "veg_max_luma": 0.55,
+    "blotch_min_luma": 0.62,
+    "blotch_max_spread": 64.0,          # near-neutral highlight, not yellow sand or green lit grass
+    "blotch_max_green_lead": 8.0,       # mean G - R per blob: warm sun glare, not mint foam on water
+    "blotch_max_blue_lead": 6.0,        # B <= R + this: not blue-white foam, snow or sky
+    "blotch_neighbourhood": 0.04,       # vegetation window radius, fraction of the height
+    "blotch_min_vegetation": 0.35,      # share of the window that is vegetation
+    "blotch_min_pixels": 3,
+    "blotch_min_count": 4,
+    "blotch_flag_fraction": 0.008,      # blotch pixels / (vegetation + blotch); evidence corpus max 0.0048
+    # --- WATER_BED_GAP (provisional; #2543 waterfall-site frames) ---
+    "bed_min_red_lead": (12.0, 8.0),     # red-brown bed: R > G + a and R > B + b (0..255)
+    "bed_luma": (0.20, 0.75),
+    "bed_water_lead": 8.0,               # water tint: G and B both above R by this
+    "bed_water_luma": (0.08, 0.70),      # water tint luma; brighter cyan is open sky
+    "bed_min_water_fraction": 0.02,      # frame share of water tint before gaps count
+    "bed_min_pixels": 6,
+    "bed_ring": 3,                       # px around the patch's bounding box
+    "bed_min_ring_water": 0.60,          # share of the ring that is water: a hole in the sheet
+    "bed_min_count": 2,
+    "bed_flag_fraction": 0.015,          # gap pixels / (water + gap); evidence corpus max 0.0085
 }
 
 MAX_RUNS = 400000  # connected-component work bound (runs, not pixels)
 
 FLAGS = ("EDGE_BLACK_WEDGE", "BRIGHT_SPECKS", "SNOW_RAIN_STREAKS", "DUSK_FOG_WEDGE",
-         "CANOPY_SHADOW_ORANGE")
+         "CANOPY_SHADOW_ORANGE", "WATER_TRIANGLE_CHECKER", "FLAT_WHITE_PLATE",
+         "GRASS_SPECULAR_BLOTCH", "WATER_BED_GAP")
 
 
 # --- shared helpers ------------------------------------------------------------
@@ -448,6 +504,218 @@ def canopy_shadow_orange(prep):
             "detected": (fraction >= t["canopy_min_fraction"] and share >= t["canopy_min_warm_share"])}
 
 
+# --- WATER_TRIANGLE_CHECKER -----------------------------------------------------
+def _triangle_fit(comp, t):
+    """(r2, taper) of width-per-row against a straight line, or None when the
+    component is not a single convex run per row over a contiguous row span."""
+    import numpy as np
+
+    rows = comp["rows"]
+    span, counts = np.unique(rows, return_counts=True)
+    if len(span) < t["tri_min_rows"] or len(span) != span[-1] - span[0] + 1:
+        return None
+    if (counts > 1).sum() > t["tri_max_split_rows"]*len(span):
+        return None
+    widths = np.zeros(len(span))
+    np.add.at(widths, rows - span[0], comp["c1"] - comp["c0"])
+    y = np.arange(len(span), dtype=np.float64)
+    slope, intercept = np.polyfit(y, widths, 1)
+    ss = float(((widths - widths.mean())**2).sum())
+    if ss <= 0.0:
+        return None
+    r2 = 1.0 - float(((widths - (slope*y + intercept))**2).sum()) / ss
+    return r2, abs(slope)*(len(span) - 1)/widths.max()
+
+
+def water_triangle_checker(prep):
+    """Small teal or red-brown regions shaped like right triangles: half of every
+    water quad drawn and the other half missing over the river bed (#2543
+    "broken triangular water"). Real water edges are long ragged shorelines,
+    not dozens of grid-sized triangles."""
+    import numpy as np
+
+    t = THRESHOLDS
+    r, g, b = prep.rgb[..., 0], prep.rgb[..., 1], prep.rgb[..., 2]
+    h, w = prep.luma.shape
+    teal_r, teal_b = t["tri_teal_margin"]
+    masks = {"teal": (g > r + teal_r) & (b > r + teal_b),
+             "brown": (r > g + t["tri_brown_margin"]) & (r > b + t["tri_brown_margin"])}
+    counts, saturated = {}, False
+    for name, mask in masks.items():
+        comps, sat = components(mask, False)
+        saturated |= sat
+        found = 0
+        for comp in comps:
+            fraction = comp["pixels"]/(h*w)
+            if not t["tri_min_fraction"] <= fraction <= t["tri_max_fraction"]:
+                continue
+            fit = _triangle_fit(comp, t)
+            if fit and fit[0] >= t["tri_min_fit_r2"] and fit[1] >= t["tri_min_taper"]:
+                found += 1
+        counts[name] = found
+    total = counts["teal"] + counts["brown"]
+    per_mp = total/(h*w)*1e6
+    return {"triangles": total, "teal": counts["teal"], "brown": counts["brown"],
+            "per_megapixel": per_mp, "saturated": saturated,
+            "detected": total >= t["tri_min_count"] and per_mp >= t["tri_flag_per_megapixel"]}
+
+
+# --- FLAT_WHITE_PLATE -----------------------------------------------------------
+def _hull_area(points):
+    """Convex hull area of integer (x, y) points (monotone chain)."""
+    pts = sorted(set(points))
+    if len(pts) < 3:
+        return 0.0
+
+    def cross(o, a, b):
+        return (a[0] - o[0])*(b[1] - o[1]) - (a[1] - o[1])*(b[0] - o[0])
+
+    lower, upper = [], []
+    for p in pts:
+        while len(lower) >= 2 and cross(lower[-2], lower[-1], p) <= 0:
+            lower.pop()
+        lower.append(p)
+    for p in reversed(pts):
+        while len(upper) >= 2 and cross(upper[-2], upper[-1], p) <= 0:
+            upper.pop()
+        upper.append(p)
+    hull = lower[:-1] + upper[:-1]
+    area = 0.0
+    for (x0, y0), (x1, y1) in zip(hull, hull[1:] + hull[:1]):
+        area += x0*y1 - x1*y0
+    return abs(area)/2.0
+
+
+def flat_white_plate(prep):
+    """A large, convex, uniformly shaded neutral-white polygon below the sky band:
+    an opaque foam card (#2543 "hard-edged white waterfall rectangle and plunge
+    pool trapezoid"). Real foam and snow are ragged and shaded; pale sky is
+    greener, sits high in the frame or touches the top edge; the horizon glow
+    is a thin strip."""
+    import numpy as np
+
+    t = THRESHOLDS
+    rgb, luma = prep.rgb, prep.luma
+    h, w = luma.shape
+    lo, hi = rgb.min(axis=2), rgb.max(axis=2)
+    white = (lo >= t["plate_min_channel"]) & (hi - lo <= t["plate_max_spread"])
+    # Erode by ~1/180 of the height so a thin bright bridge does not merge two regions.
+    k = max(1, round(h/180))
+    sums, counts = box_sum(_integral(white.astype(np.float64)), h, w, k)
+    core = white & (sums >= counts - 0.5)
+    comps, saturated = components(core, False)
+    plates = []
+    for comp in comps:
+        fraction = comp["pixels"]/(h*w)
+        if (fraction < t["plate_min_fraction"] or comp["y0"] == 0
+                or comp["y1"] - comp["y0"] + 1 < t["plate_min_height"]*h):
+            continue
+        points = []
+        for row, c0, c1 in zip(comp["rows"], comp["c0"], comp["c1"]):
+            row, c0, c1 = int(row), int(c0), int(c1)
+            points += [(c0, row), (c1, row), (c0, row + 1), (c1, row + 1)]
+        solidity = comp["pixels"]/max(_hull_area(points), 1.0)
+        inside = _component_mask(comp, h, w)
+        spread = float(luma[inside].std())
+        centroid = float((comp["rows"]*(comp["c1"] - comp["c0"])).sum())/comp["pixels"]/h
+        if (solidity >= t["plate_min_solidity"] and spread <= t["plate_max_luma_std"]
+                and centroid >= t["plate_min_centroid"]):
+            f = prep.factor
+            plates.append({"fraction": fraction, "solidity": solidity, "luma_std": spread,
+                           "bbox": [comp["x0"]*f, comp["y0"]*f, (comp["x1"] + 1)*f - 1,
+                                    (comp["y1"] + 1)*f - 1]})
+    plates.sort(key=lambda p: -p["fraction"])
+    return {"plates": plates, "plate_fraction": sum(p["fraction"] for p in plates),
+            "saturated": saturated, "detected": bool(plates)}
+
+
+# --- GRASS_SPECULAR_BLOTCH -----------------------------------------------------
+def grass_specular_blotch(prep):
+    """Bright, near-neutral blobs whose surroundings are mostly green vegetation:
+    a glossy specular highlight on grass (#2543 "shiny grass"). Sand is too
+    saturated, foam/snow/sky are bluer than they are red, and a lone glint is
+    below the count."""
+    import numpy as np
+
+    t = THRESHOLDS
+    rgb, luma = prep.rgb, prep.luma
+    h, w = luma.shape
+    r, g, b = rgb[..., 0], rgb[..., 1], rgb[..., 2]
+    spread = rgb.max(axis=2) - rgb.min(axis=2)
+    lead_r, lead_b = t["veg_min_green_lead"]
+    vegetation = ((g > r + lead_r) & (g > b + lead_b) & (spread > t["veg_min_spread"])
+                  & (luma < t["veg_max_luma"]))
+    bright = ((luma > t["blotch_min_luma"]) & (spread < t["blotch_max_spread"])
+              & (b <= r + t["blotch_max_blue_lead"]))
+    radius = max(3, round(h*t["blotch_neighbourhood"]))
+    sums, counts = box_sum(_integral(vegetation.astype(np.float64)), h, w, radius)
+    share = sums/counts
+    comps, saturated = components(bright, True, t["blotch_min_pixels"])
+    blotches = []
+    for comp in comps:
+        inside = _component_mask(comp, h, w)
+        surround = float(share[inside].mean())
+        green_lead = float((g[inside] - r[inside]).mean())
+        if surround >= t["blotch_min_vegetation"] and green_lead <= t["blotch_max_green_lead"]:
+            f = prep.factor
+            blotches.append({"pixels": comp["pixels"], "vegetation": surround,
+                             "bbox": [comp["x0"]*f, comp["y0"]*f, (comp["x1"] + 1)*f - 1,
+                                      (comp["y1"] + 1)*f - 1]})
+    blotches.sort(key=lambda c: -c["pixels"])
+    pixels = sum(c["pixels"] for c in blotches)
+    fraction = pixels/max(1.0, float(vegetation.sum()) + pixels)
+    return {"blotches": len(blotches), "fraction": fraction, "largest": blotches[:5],
+            "vegetation_fraction": float(vegetation.mean()), "saturated": saturated,
+            "detected": (len(blotches) >= t["blotch_min_count"]
+                         and fraction >= t["blotch_flag_fraction"])}
+
+
+# --- WATER_BED_GAP --------------------------------------------------------------
+def water_bed_gap(prep):
+    """Red-brown patches whose surroundings are mostly water tint: the bare bed
+    showing through a hole or band in the water sheet (#2543). A dry bank beside
+    the water has land, not water, around most of it."""
+    import numpy as np
+
+    t = THRESHOLDS
+    rgb, luma = prep.rgb, prep.luma
+    h, w = luma.shape
+    r, g, b = rgb[..., 0], rgb[..., 1], rgb[..., 2]
+    lead_g, lead_b = t["bed_min_red_lead"]
+    lo, hi = t["bed_luma"]
+    bed = (r > g + lead_g) & (r > b + lead_b) & (luma > lo) & (luma < hi)
+    lead = t["bed_water_lead"]
+    wlo, whi = t["bed_water_luma"]
+    water = (g > r + lead) & (b > r + lead) & (luma > wlo) & (luma < whi)
+    water_fraction = float(water.mean())
+    water_sum = _integral(water.astype(np.float64))
+    comps, saturated = components(bed, True, t["bed_min_pixels"])
+    k = max(1, round(t["bed_ring"]/prep.factor))
+    gaps = []
+    for comp in comps:
+        y0, y1 = max(0, comp["y0"] - k), min(h, comp["y1"] + k + 1)
+        x0, x1 = max(0, comp["x0"] - k), min(w, comp["x1"] + k + 1)
+        area = (y1 - y0)*(x1 - x0) - comp["pixels"]
+        if area <= 0:
+            continue
+        inside = (water_sum[y1, x1] - water_sum[y0, x1] - water_sum[y1, x0]
+                  + water_sum[y0, x0])
+        share = float(inside)/area
+        if share >= t["bed_min_ring_water"]:
+            f = prep.factor
+            gaps.append({"pixels": comp["pixels"], "ring_water": share,
+                         "bbox": [comp["x0"]*f, comp["y0"]*f, (comp["x1"] + 1)*f - 1,
+                                  (comp["y1"] + 1)*f - 1]})
+    gaps.sort(key=lambda c: -c["pixels"])
+    pixels = sum(c["pixels"] for c in gaps)
+    fraction = pixels/max(1.0, float(water.sum()) + pixels)
+    return {"gaps": len(gaps), "fraction": fraction, "largest": gaps[:5],
+            "water_fraction": water_fraction, "saturated": saturated,
+            "detected": (water_fraction >= t["bed_min_water_fraction"]
+                         and len(gaps) >= t["bed_min_count"]
+                         and fraction >= t["bed_flag_fraction"])}
+
+
 # --- orchestration -------------------------------------------------------------
 def analyze_frame_defects(a, *, weather=None, dry=None, sun_elevation=None):
     """Run every applicable detector on one RGB frame.
@@ -475,6 +743,22 @@ def analyze_frame_defects(a, *, weather=None, dry=None, sun_elevation=None):
         metrics["snow_streaks"] = streaks
         if streaks["detected"]:
             flags.append("SNOW_RAIN_STREAKS")
+    triangles = water_triangle_checker(prep)
+    metrics["water_triangles"] = triangles
+    if triangles["detected"]:
+        flags.append("WATER_TRIANGLE_CHECKER")
+    plate = flat_white_plate(prep)
+    metrics["flat_white_plate"] = plate
+    if plate["detected"]:
+        flags.append("FLAT_WHITE_PLATE")
+    blotch = grass_specular_blotch(prep)
+    metrics["grass_specular_blotch"] = blotch
+    if blotch["detected"]:
+        flags.append("GRASS_SPECULAR_BLOTCH")
+    gap = water_bed_gap(prep)
+    metrics["water_bed_gap"] = gap
+    if gap["detected"]:
+        flags.append("WATER_BED_GAP")
     if sun_elevation is not None:
         if t["wedge_min_sun_elevation"] <= sun_elevation <= t["wedge_max_sun_elevation"]:
             fog = dusk_fog_wedge(prep)

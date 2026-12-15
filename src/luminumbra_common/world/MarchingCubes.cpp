@@ -521,6 +521,14 @@ bool HasCompleteWaterGrid(const Chunk& chunk, int resolution) {
 constexpr std::int32_t kMinRenderableWaterDepthMm = 50; // 5 cm, shared by sampling and culling
 // Every blended corner stays within this band of each contributing surface.
 constexpr float kMaxWaterCornerBandM = 0.5f;
+// Wet cells up to this far apart still share one corner height, so a river
+// stepping down a slope stays one watertight sheet. Unshared steps leave open
+// risers between flat treads, and the bed shows through them as a sawtooth.
+// A corner then sits at most half this step from its own cell's surface, so
+// on the finest grid (1 m cells) every triangle keeps a normal Y of at least
+// 1/sqrt(1 + 2 * 3^2), above the 0.2 near-vertical water audit bound. Taller
+// steps (real falls) stay hard steps and are drawn by the waterfall pass.
+constexpr float kMaxWaterWeldStepM = 3.0f;
 
 // The captured ring of cells around a chunk's water grid (see WaterRingIndex).
 // A ring of the wrong size is ignored.
@@ -607,13 +615,13 @@ float SampleChunkWaterLevel(const Chunk& chunk,
     }
 
     // Cluster by footprint alone so all quads touching a corner within a
-    // cluster share its height. Cells farther apart than two bands stay hard
-    // steps; comparing to the lowest member prevents transitive blending.
+    // cluster share its height. Cells farther apart than the weld step stay
+    // hard steps; comparing to the lowest member prevents transitive blending.
     for (std::size_t begin = 0; begin < contributor_count;) {
         std::size_t end = begin + 1;
         const float cluster_min = contributors[begin].level;
         while (end < contributor_count &&
-               contributors[end].level - cluster_min <= 2.0f * kMaxWaterCornerBandM) {
+               contributors[end].level - cluster_min <= kMaxWaterWeldStepM) {
             ++end;
         }
         if (reference_index >= begin && reference_index < end) {
@@ -629,8 +637,9 @@ float SampleChunkWaterLevel(const Chunk& chunk,
             const float height = surface_sum / weight_sum;
             const float lower = contributors[end - 1].level - kMaxWaterCornerBandM;
             const float upper = cluster_min + kMaxWaterCornerBandM;
-            // Rounding can invert the interval; its midpoint keeps the shared
-            // boundary within rounding tolerance of every contributor's band.
+            // Within two bands the clamp keeps every contributor's band. A
+            // wider (welded) cluster, or rounding, inverts the interval; its
+            // midpoint is the one height every member's quad can share.
             return lower <= upper ? std::clamp(height, lower, upper) : 0.5f * (lower + upper);
         }
         begin = end;
