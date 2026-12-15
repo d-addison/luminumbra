@@ -4489,8 +4489,8 @@ struct LuminancePrewarmScene {
 
     LuminancePrewarmScene() {
         ctx.registry = &registry;
-        ctx.lit_scene_color = Luminumbra::Rendering::Rhi::Gl::Resources::legacy_texture(
-            registry, "lit_scene_color", texture);
+        ctx.fullscreen.scene.color = Luminumbra::Rendering::Rhi::Gl::Resources::import_texture(
+            registry, "lighting_color", texture);
     }
     ~LuminancePrewarmScene() {
         glDeleteTextures(1, &texture);

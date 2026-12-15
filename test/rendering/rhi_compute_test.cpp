@@ -42,7 +42,8 @@ TEST_F(RhiCompute, LuminanceGeometricMean) {
     RenderResourceRegistry registry;
     RenderContext ctx;
     ctx.registry = &registry;
-    ctx.lit_scene_color = Rhi::Gl::Resources::legacy_texture(registry, "lit_scene_color", scene);
+    ctx.fullscreen.scene.color =
+        Rhi::Gl::Resources::import_texture(registry, "lighting_color", scene);
     LuminanceMeterPass meter;
     DispatchTrace trace;
     ASSERT_TRUE(meter.execute(ctx, LUMINUMBRA_SOURCE_ROOT));

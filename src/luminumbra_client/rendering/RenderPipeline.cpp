@@ -1579,8 +1579,7 @@ RenderContext RenderPipeline::make_luminance_meter_context() {
     RenderContext ctx;
     ctx.frozen_replay = m_far_world_paired;
     ctx.registry = &m_render_registry;
-    ctx.lit_scene_color =
-        adopt_texture(GlResources::texture_name(m_render_registry, "lighting_color"));
+    ctx.fullscreen.scene = m_render_registry.lit_scene();
     return ctx;
 }
 
