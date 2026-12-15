@@ -80,9 +80,9 @@ def strip_fenced_code(body: str) -> str:
     return COMMENT_RE.sub("", "\n".join(kept))
 
 
-def parse_links(body: str) -> tuple[list[int], list[int]]:
+def parse_links(body: str | None) -> tuple[list[int], list[int]]:
     """Return (blockers, parents) as sorted unique issue numbers."""
-    text = strip_fenced_code(body)
+    text = strip_fenced_code(body or "")
     blockers = {int(n) for found in BLOCK_RE.finditer(text) for n in REF_RE.findall(found.group(1))}
     parents = {int(n) for found in PARENT_RE.finditer(text) for n in REF_RE.findall(found.group(1))}
     return sorted(blockers), sorted(parents)
