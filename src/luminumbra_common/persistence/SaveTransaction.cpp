@@ -1666,12 +1666,15 @@ ReceiptRemoval ReceiptRemovalFor(const fs::path& save_dir,
 // carrier flush can qualify every earlier removal on that same NTFS volume.
 // Vectors are bounded by the existing journal byte and member limits.
 detail::NamespaceRetirementOutcome
-CompleteReceipts(const fs::path& save_dir,
-                 JournalDocument& document,
-                 const std::vector<ReceiptRemoval>& removals,
-                 ArtifactIdentity& control,
-                 std::vector<std::string>* errors,
-                 const RemovalJournalVerification* verification = nullptr) {
+CompleteReceiptsImpl(const fs::path& save_dir,
+                     JournalDocument& document,
+                     const std::vector<ReceiptRemoval>& removals,
+                     ArtifactIdentity& control,
+                     std::vector<std::string>* errors,
+                     const RemovalJournalVerification* verification) {
+    // Test observation only. Without an installed probe none of this runs.
+    detail::RecoveryBarrierProbe* const probe = detail::ActiveRecoveryBarrierProbe();
+    std::vector<detail::NamespaceReceiptPhase> entry_phases;
     const auto fail = [&] {
         AddError(errors, "cannot complete recorded snapshot namespaces");
         return detail::NamespaceRetirementOutcome::Failed;
@@ -1718,6 +1721,9 @@ CompleteReceipts(const fs::path& save_dir,
     // Explicit invalidation must be durable before a resurrected entry is removed.
     if (!RecordReceipts(save_dir, document, resets, 0, control, errors, nullptr, true))
         return fail();
+    if (probe)
+        for (const auto& removal : removals)
+            entry_phases.push_back(removal.receipt->completion.phase);
     std::vector<RetirementReceipt*> namespace_done;
     for (std::size_t i = 0; i < removals.size(); ++i) {
         const auto& removal = removals[i];
@@ -1733,10 +1739,15 @@ CompleteReceipts(const fs::path& save_dir,
             return fail();
 #if !defined(_WIN32)
         // Keep each directory barrier before advancing to its parent's removal.
-        if (!WorldSaveService::durable_flush_directory(
-                NearestExistingDirectory((save_dir / receipt.path).parent_path()), errors) ||
-            !WorldSaveService::durable_flush_directory(
-                NearestExistingDirectory(removal.stage.directory), errors))
+        const auto parent_sync = [&](std::uint8_t slot, const fs::path& directory) {
+            return detail::ObserveRecoveryBarrier(
+                detail::RecoveryBarrier::ReceiptParentSync,
+                slot,
+                [&] { return WorldSaveService::durable_flush_directory(directory, errors); },
+                static_cast<std::uint8_t>(i));
+        };
+        if (!parent_sync(0, NearestExistingDirectory((save_dir / receipt.path).parent_path())) ||
+            !parent_sync(1, NearestExistingDirectory(removal.stage.directory)))
             return fail();
 #endif
         if (receipt.completion.phase == detail::NamespaceReceiptPhase::Prepared)
@@ -1747,8 +1758,8 @@ CompleteReceipts(const fs::path& save_dir,
         return fail();
     std::vector<RetirementReceipt*> flush_observed;
     bool all_retired = true;
-    for (const auto& removal : removals) {
-        auto& receipt = *removal.receipt;
+    for (std::size_t i = 0; i < removals.size(); ++i) {
+        auto& receipt = *removals[i].receipt;
         if (receipt.completion.phase != detail::NamespaceReceiptPhase::NamespaceDone)
             continue;
         report_snapshot_step("crash-before-namespace-completion", save_dir / receipt.path);
@@ -1758,6 +1769,17 @@ CompleteReceipts(const fs::path& save_dir,
             latest_flush = FlushReceiptCarrier(RecoveryControl(save_dir, document), control);
         if (!latest_flush.succeeded)
             return fail();
+        if (probe) {
+            detail::RecoveryBarrierEvent decision;
+            decision.barrier = detail::RecoveryBarrier::ReceiptNamespaceFlush;
+            decision.role = detail::CurrentRecoveryMemberRole();
+            decision.item = static_cast<std::uint8_t>(i);
+            decision.succeeded =
+                detail::QualifiesNamespaceFlush(receipt.completion.stable_volume, latest_flush);
+            decision.flush = latest_flush;
+            decision.stable_volume = receipt.completion.stable_volume;
+            probe->record(decision);
+        }
         if (!detail::QualifiesNamespaceFlush(receipt.completion.stable_volume, latest_flush)) {
             all_retired = false;
             continue;
@@ -1787,8 +1809,39 @@ CompleteReceipts(const fs::path& save_dir,
     // A completed receipt that appends nothing still needs this call's check.
     if (verification && !verification->verify(errors))
         return fail();
+    if (probe) {
+        for (std::size_t i = 0; i < removals.size(); ++i) {
+            const auto& receipt = *removals[i].receipt;
+            detail::RecoveryBarrierEvent phase;
+            phase.barrier = detail::RecoveryBarrier::ReceiptPhase;
+            phase.role = detail::CurrentRecoveryMemberRole();
+            phase.item = static_cast<std::uint8_t>(i);
+            // Only a receipt this call retired claims a qualifying barrier.
+            phase.retired = std::find(retired.begin(), retired.end(), &receipt) != retired.end();
+            phase.succeeded = receipt.retired;
+            phase.entry_phase = entry_phases[i];
+            phase.phase = receipt.completion.phase;
+            phase.stable_volume = receipt.completion.stable_volume;
+            probe->record(phase);
+        }
+    }
     return all_retired ? detail::NamespaceRetirementOutcome::Retired
                        : detail::NamespaceRetirementOutcome::Retained;
+}
+
+detail::NamespaceRetirementOutcome
+CompleteReceipts(const fs::path& save_dir,
+                 JournalDocument& document,
+                 const std::vector<ReceiptRemoval>& removals,
+                 ArtifactIdentity& control,
+                 std::vector<std::string>* errors,
+                 const RemovalJournalVerification* verification = nullptr) {
+    detail::RecoveryBarrierScope batch(detail::RecoveryBarrier::ReceiptsComplete);
+    const auto outcome =
+        CompleteReceiptsImpl(save_dir, document, removals, control, errors, verification);
+    batch.set_outcome(static_cast<std::uint8_t>(outcome),
+                      outcome == detail::NamespaceRetirementOutcome::Retired);
+    return outcome;
 }
 
 detail::NamespaceRetirementOutcome
@@ -1815,7 +1868,28 @@ bool CompleteRemoval(const fs::path& save_dir,
                      std::vector<std::string>* errors,
                      bool directory = false,
                      const BoundPublicationStage* stage = nullptr,
-                     const RemovalJournalVerification* verification = nullptr) {
+                     const RemovalJournalVerification* verification = nullptr);
+
+// Test observation only: volume evidence for a completed barrier. Callers use it
+// only while a probe is installed, so production paths never pay for the lookup.
+detail::StableVolumeIdentity StableVolumeOf(const fs::path& path) {
+    ArtifactIdentity identity{};
+    bool missing = false;
+    detail::StableVolumeIdentity volume{};
+    if (!WorldSaveService::artifact_identity(path, identity, missing, false, 1, &volume))
+        return {};
+    return volume;
+}
+
+bool CompleteRemovalImpl(const fs::path& save_dir,
+                         JournalDocument& document,
+                         const fs::path& path,
+                         const ArtifactIdentity& identity,
+                         ArtifactIdentity& control,
+                         std::vector<std::string>* errors,
+                         bool directory,
+                         const BoundPublicationStage* stage,
+                         const RemovalJournalVerification* verification) {
 #if !defined(_WIN32)
     const auto recorded_slot = stage ? stage->directory / stage->name : fs::path{};
     if (document.current_schema &&
@@ -2106,6 +2180,23 @@ bool RetirePublicationAliases(const fs::path& save_dir,
 
 // Undo is replayable: the identity of a restoration is itself journaled before publication.
 // Never overwrite an occupant merely because its bytes differ from the old commit.
+bool CompleteRemoval(const fs::path& save_dir,
+                     JournalDocument& document,
+                     const fs::path& path,
+                     const ArtifactIdentity& identity,
+                     ArtifactIdentity& control,
+                     std::vector<std::string>* errors,
+                     bool directory,
+                     const BoundPublicationStage* stage,
+                     const RemovalJournalVerification* verification) {
+    detail::RecoveryBarrierScope removal(detail::RecoveryBarrier::RemovalComplete);
+    if (!CompleteRemovalImpl(
+            save_dir, document, path, identity, control, errors, directory, stage, verification))
+        return false;
+    removal.succeed();
+    return true;
+}
+
 bool RollbackEntries(const fs::path& save_dir,
                      JournalDocument& document,
                      ArtifactIdentity& control,
@@ -2146,6 +2237,12 @@ bool RollbackEntries(const fs::path& save_dir,
     }
     for (auto* entry : order) {
         const auto destination = save_dir / entry->path;
+        // Test observation only: attribute every completed barrier in this
+        // restoration to the member it serves.
+        detail::ScopedRecoveryMember member(entry->path == kSnapshotIndexRelativePath
+                                                ? detail::RecoveryMemberRole::Index
+                                                : detail::RecoveryMemberRole::Payload);
+        detail::RecoveryBarrierScope entry_barrier(detail::RecoveryBarrier::RollbackEntry);
         ArtifactIdentity current{};
         bool missing = false;
         bool previous_bytes = false;
@@ -2294,6 +2391,9 @@ bool RollbackEntries(const fs::path& save_dir,
         if (!WorldSaveService::durable_flush_directory(
                 NearestExistingDirectory(destination.parent_path()), errors))
             return false;
+        if (entry_barrier.observing())
+            entry_barrier.set_volume(StableVolumeOf(destination.parent_path()));
+        entry_barrier.succeed();
     }
     return true;
 }
@@ -2653,10 +2753,10 @@ bool IsolateRetainedJournal(const fs::path& save_dir,
     return true;
 }
 
-bool FinishJournal(const fs::path& save_dir,
-                   JournalDocument& document,
-                   ArtifactIdentity control,
-                   std::vector<std::string>* errors) {
+bool FinishJournalImpl(const fs::path& save_dir,
+                       JournalDocument& document,
+                       ArtifactIdentity control,
+                       std::vector<std::string>* errors) {
     if (!document.current_schema)
         return FinishLegacyJournal(save_dir, document, control, errors);
     const auto journal = journal_directory(save_dir);
@@ -2815,6 +2915,18 @@ bool FinishJournal(const fs::path& save_dir,
         false,
         &carrier_slot,
         &ReceiptFor(document, "journal").completion.stable_volume);
+}
+
+bool FinishJournal(const fs::path& save_dir,
+                   JournalDocument& document,
+                   ArtifactIdentity control,
+                   std::vector<std::string>* errors) {
+    detail::ScopedRecoveryMember member(detail::RecoveryMemberRole::Journal);
+    detail::RecoveryBarrierScope finish(detail::RecoveryBarrier::JournalFinish);
+    if (!FinishJournalImpl(save_dir, document, control, errors))
+        return false;
+    finish.succeed();
+    return true;
 }
 
 // Receipt names are a closed, bounded inventory in the save root. They remain

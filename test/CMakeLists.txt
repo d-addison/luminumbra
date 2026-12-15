@@ -2014,6 +2014,8 @@ add_executable(frontier_gates_test
     persistence/save_load_corruption_corpus_test.cpp
     persistence/SaveTransaction_test.cpp
     persistence/recovery_durability_test.cpp
+    persistence/native_recovery_fixture.cpp
+    persistence/native_recovery_fixture_test.cpp
 )
 
 # The save service and world-open refusal regressions also exceed the default COFF
@@ -3844,6 +3846,18 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT LUMINUMBRA_ENABLE_ASAN)
             "${CMAKE_SOURCE_DIR}/test/persistence/test_recovery_qualification_worker.py"
             "$<TARGET_FILE:recovery_qualification_worker>")
     set_tests_properties(RecoveryQualificationWorker.Run PROPERTIES LABELS "persistence" TIMEOUT 60)
+endif()
+
+# Lab guest for native recovery qualification. It performs one fixture phase per run and can
+# hold at its cut for an external interruption, so it is built only on request and is never
+# registered with CTest. The safe fixture tests live in frontier_gates_test.
+option(LUMINUMBRA_RECOVERY_LAB "Build the native recovery guest for lab qualification" OFF)
+if(LUMINUMBRA_RECOVERY_LAB)
+    add_executable(native_recovery_guest
+        persistence/native_recovery_guest.cpp
+        persistence/native_recovery_fixture.cpp)
+    target_link_libraries(native_recovery_guest PRIVATE luminumbra_common)
+    luminumbra_configure_first_party_target(native_recovery_guest)
 endif()
 
 
