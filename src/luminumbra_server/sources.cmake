@@ -11,6 +11,7 @@ set(SERVER_APP_SOURCES
     "${CMAKE_CURRENT_LIST_DIR}/modes/Heavy.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/modes/Lockstep.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/modes/ModeHelpers.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/modes/MovingResidency.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/modes/NetRuntime.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/modes/NetSoak.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/modes/NetTcp.cpp"

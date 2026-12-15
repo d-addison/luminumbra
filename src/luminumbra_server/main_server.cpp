@@ -21,6 +21,7 @@
 #include <future>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -124,8 +125,14 @@ ServerCliOptions ParseOptions(int argc, char* argv[]) {
         return argv[++i];
     };
 
+    bool fixed_route_inputs = true;
     for (int i = 1; i < argc; ++i) {
         const char* arg = argv[i];
+        // A route must never silently ignore a conflicting workload or override.
+        const std::string_view flag(arg);
+        if (flag != "--residency-route" && flag != "--root" && flag != "--artifact" &&
+            flag != "--crash-dir" && flag != "--no-audio")
+            fixed_route_inputs = false;
         if (std::strcmp(arg, "--wind-bench") == 0) {
             options.wind_bench = true;
         } else if (std::strcmp(arg, "--weather-bench") == 0) {
@@ -136,6 +143,12 @@ ServerCliOptions ParseOptions(int argc, char* argv[]) {
             options.smoke = true;
         } else if (std::strcmp(arg, "--populated-continuation") == 0) {
             options.populated_continuation = true;
+        } else if (std::strcmp(arg, "--residency-route") == 0) {
+            if (const char* v = next_value(i)) {
+                if (!options.residency_route.empty() || !*v)
+                    options.parse_error = true;
+                options.residency_route = v;
+            }
         } else if (std::strcmp(arg, "--heavy") == 0) {
             options.heavy = true;
         } else if (std::strcmp(arg, "--heavy-resim") == 0) {
@@ -319,6 +332,10 @@ ServerCliOptions ParseOptions(int argc, char* argv[]) {
             options.parse_error = true;
         }
     }
+    if (!options.residency_route.empty() && !fixed_route_inputs) {
+        LUMINUMBRA_CORE_ERROR("The residency route requires standalone fixed inputs");
+        options.parse_error = true;
+    }
     if (!options.regional_cadence_workload.Valid()) {
         LUMINUMBRA_CORE_ERROR("--regional-cadence-anchors requires --regional-cadence-workload");
         options.parse_error = true;
@@ -387,6 +404,7 @@ int main(int argc, char* argv[]) {
     if (options.parse_error) {
         LUMINUMBRA_CORE_ERROR(
             "Usage: luminumbra_server_app [--smoke] [--populated-continuation] [--water-smoke] "
+            "[--residency-route <full|slice|full-control|slice-control>] "
             "[--sim-budget] [--no-audio] "
             "[--sim-budget-profile <path>] [--regional-cadence-workload "
             "[--regional-cadence-anchors <1|8|32|64>]] "
@@ -451,6 +469,9 @@ int main(int argc, char* argv[]) {
         options.preset_json_override = std::move(json_text);
     }
 
+    if (!options.residency_route.empty()) {
+        return RunMovingResidency(options);
+    }
     if (options.populated_continuation) {
         if (!options.SupportsRegionalCadenceWorkload() || options.regional_cadence_workload ||
             options.sim_budget || options.smoke)
