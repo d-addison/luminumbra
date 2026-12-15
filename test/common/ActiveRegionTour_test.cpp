@@ -284,6 +284,7 @@ TEST(ActiveRegionTour, OptionsAcceptAllWorkersAndRefuseMalformedInputs) {
 TEST(ActiveRegionTour, WorkersMatchAndSaveReopenIsExact) {
     HeadlessRoot root;
     Json reference;
+    std::string reference_index;
     for (const unsigned workers : {1u, 2u, 4u}) {
         SCOPED_TRACE(workers);
         ActiveRegionTour driver(workers);
@@ -291,9 +292,17 @@ TEST(ActiveRegionTour, WorkersMatchAndSaveReopenIsExact) {
         const auto packet = driver.Capture(save);
         ASSERT_NO_FATAL_FAILURE(PacketInvariants(packet));
         EXPECT_TRUE(std::filesystem::exists(save / "chunks/region/active-regions.arl"));
+        // The index includes the metadata checksum. Catch a wall-clock input even
+        // when all three workers happen to create their worlds in the same second.
+        const auto metadata = Json::parse(ReadClockTestFile(save / "world_info.json"));
+        EXPECT_EQ(metadata.at("creationTime"), 0);
+        const auto index = ReadClockTestFile(save / "chunks/region/snapshot.json");
+        ASSERT_FALSE(index.empty());
         if (workers == 1) {
             reference = packet;
+            reference_index = index;
         } else {
+            EXPECT_EQ(index, reference_index);
             EXPECT_EQ(packet.at("frames"), reference.at("frames"));
             EXPECT_EQ(packet.at("save"), reference.at("save"));
             EXPECT_EQ(packet.at("ledger_dump"), reference.at("ledger_dump"));

@@ -20,6 +20,13 @@ if(DEFINED LUMINUMBRA_WORLD_OPEN_TESTS)
     unset(_lum_heavy_variant)
 endif()
 
+foreach(_lum_case IN LISTS common_tests_TESTS)
+    if(_lum_case MATCHES "^FarWorldDrift[.]")
+        set_tests_properties("${_lum_case}" PROPERTIES LABELS "streaming")
+    endif()
+endforeach()
+unset(_lum_case)
+
 # These long cases remain light. Add only COST, preserving all other properties.
 foreach(_lum_cost_case IN ITEMS
     "far_lod_worker_test_TESTS;FarLodWorker.CameraRegionCoveragePreservesLiveTerrainAndWaterOwnership;180"

@@ -41,11 +41,13 @@ auto ParsePaths(std::vector<std::string> arguments) {
 }
 
 template<class Parser>
-auto ParseNumericOption(std::vector<std::string> arguments, const Parser& parser) {
+auto ParseNumericOption(std::vector<std::string> arguments,
+                        const Parser& parser,
+                        const std::string& flag = "--value") {
     std::vector<char*> argv;
     for (auto& argument : arguments)
         argv.push_back(argument.data());
-    return parser(static_cast<int>(argv.size()), argv.data(), "--value");
+    return parser(static_cast<int>(argv.size()), argv.data(), flag);
 }
 
 template<class Parser>
@@ -192,6 +194,30 @@ TEST(RuntimeSurfaceOptionsTest, SoftwareRendererRefusesOnlyTimingModesUnlessExpl
         Parse({"client", "--scenario", "foliage_visual_smoke", "--allow-software-renderer"});
     EXPECT_TRUE(diagnostic.software_renderer_refusal({}).empty());
     EXPECT_TRUE(diagnostic.software_renderer_refusal({.render_benchmark = true}).empty());
+}
+
+TEST(RuntimeSurfaceOptionsTest, TerrainCullingIsOptOutForCaptures) {
+    EXPECT_TRUE(Parse({"client"}).terrain_culling);
+    const auto config = Parse({"client",
+                               "--timelapse-frames",
+                               "2",
+                               "--no-terrain-culling",
+                               "--isolation-layers=terrain,skybox"});
+    EXPECT_FALSE(config.terrain_culling);
+    EXPECT_EQ(config.isolation_layers, "terrain,skybox");
+    EXPECT_TRUE(Parse({"client", "--no-terrain-culling=false"}).terrain_culling);
+}
+
+TEST(RuntimeSurfaceOptionsTest, DuskIsATimelapseStartTimeOnly) {
+    const auto parse = Luminumbra::Client::ScenarioHarness::ParseCommandLineFloatOption;
+    const std::string tod = "--timelapse-tod";
+    EXPECT_EQ(ParseNumericOption({"client", tod, "dusk"}, parse, tod), 0.25f);
+    EXPECT_EQ(ParseNumericOption({"client", "--timelapse-tod=dusk"}, parse, tod),
+              ParseNumericOption({"client", tod, "0.25"}, parse, tod));
+    EXPECT_THROW(ParseNumericOption({"client", tod, "dusky"}, parse, tod), std::invalid_argument);
+    EXPECT_THROW(
+        ParseNumericOption({"client", "--timelapse-daystep=dusk"}, parse, "--timelapse-daystep"),
+        std::invalid_argument);
 }
 
 TEST(RuntimeSurfaceOptionsTest, StrictFloatOperandsDistinguishAbsentValidAndInvalid) {

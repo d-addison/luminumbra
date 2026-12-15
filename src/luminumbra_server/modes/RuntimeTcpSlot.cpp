@@ -1,6 +1,7 @@
 #include "ModeHelpers.h"
 #include "core/Log.h"
 #include "core/Profiler.h"
+#include "luminumbra_common/ai/DistantPolicy.h"
 #include "net/LockstepSession.h"
 
 #include <chrono>
@@ -35,9 +36,11 @@ bool PollRuntimeTcpHello(RuntimeTcpClientSlot& slot,
     slot.awaiting_hello = false;
     if (!Luminumbra::Net::DecodeHello(frame, hello) ||
         !Luminumbra::Net::HelloMatches(expected, hello) || hello.client_id != slot.client_id) {
-        LUMINUMBRA_CORE_ERROR("net-host: incompatible session identity (including resolved "
-                              "preset content hash) for client {}",
-                              slot.client_id);
+        const auto* reason = expected.preset_content_hash != hello.preset_content_hash
+                                 ? luminumbra::ai::ContentMismatch(expected.preset_content_hash,
+                                                                   hello.preset_content_hash)
+                                 : "incompatible session identity";
+        LUMINUMBRA_CORE_ERROR("net-host: {} for client {}", reason, slot.client_id);
         slot.transport->Close();
         slot.transport.reset();
         return false;

@@ -74,7 +74,8 @@ ActiveRegionLedger::ActiveRegionLedger(const ActiveRegionLedger& other)
     , m_localAnchor(other.m_localAnchor)
     , m_tick(other.m_tick)
     , m_headerTick(other.m_headerTick)
-    , m_nextPersistentId(other.m_nextPersistentId) {}
+    , m_nextPersistentId(other.m_nextPersistentId)
+    , m_creatureContent(other.m_creatureContent) {}
 
 ActiveRegionLedger& ActiveRegionLedger::operator=(const ActiveRegionLedger& other) {
     if (this != &other) {
@@ -110,6 +111,7 @@ void ActiveRegionLedger::swap(ActiveRegionLedger& other) noexcept {
     swap(m_tick, other.m_tick);
     swap(m_headerTick, other.m_headerTick);
     swap(m_nextPersistentId, other.m_nextPersistentId);
+    swap(m_creatureContent, other.m_creatureContent);
 }
 bool ActiveRegionLedger::valid_anchor(const Vec3& p) noexcept {
     return std::isfinite(p.x) && std::isfinite(p.y) && std::isfinite(p.z) && p.x >= -16777216.0f &&
@@ -300,7 +302,7 @@ bool ActiveRegionLedger::prepare_water_patch(std::span<const WaterPatch> patches
         return owners == 0 ? std::size_t{0} : 10u + 16u * owners;
     };
     const auto bytes = kHeaderBytes + m_records.size() * kRecordBytes + 8u + 4u + 7u +
-                       (m_nextPersistentId == 1 ? 0u : 14u) +
+                       (m_nextPersistentId == 1 ? 0u : 14u) + creature_extension_bytes() +
                        extension_bytes(energy_ages().size()) + extension_bytes(count) +
                        extension_bytes(completed_work().size());
     if (count > kMaxRegions || bytes > kMaxFileBytes) {
@@ -470,6 +472,24 @@ void ActiveRegionLedger::restore_clock(const WorldClock& clock) {
 void ActiveRegionLedger::acknowledge_world_clock(const WorldClock& clock) noexcept {
     m_headerTick = std::max(m_headerTick, clock.tick());
 }
+bool ActiveRegionLedger::allocate_creature_id(RegionKey key,
+                                              std::string_view content,
+                                              std::uint64_t& id) {
+    if (m_nextPersistentId >= kPersistentIdLimit || !can_activate(key))
+        return false;
+    const bool unbound = m_creatureContent.empty();
+    if (!bind_creature_content(content))
+        return false;
+    const auto count = m_records.size() + (m_records.contains(key) ? 0u : 1u);
+    if (!encodable_with_counts(
+            m_energyAges.size(), m_waterDebts.size(), std::nullopt, true, count)) {
+        if (unbound)
+            m_creatureContent.clear();
+        return false;
+    }
+    return allocate_persistent_id(id);
+}
+
 bool ActiveRegionLedger::allocate_persistent_id(std::uint64_t& id) {
     if (m_nextPersistentId >= kPersistentIdLimit)
         return false;
@@ -986,10 +1006,25 @@ std::string ActiveRegionLedger::payload(bool observational) const {
     }
     return bytes;
 }
+bool ActiveRegionLedger::bind_creature_content(std::string_view content) {
+    if (!m_creatureContent.empty())
+        return content == m_creatureContent;
+    if (content.size() != kCreatureContentBytes ||
+        content.find_first_not_of("0123456789abcdef") != std::string_view::npos)
+        return false;
+    m_creatureContent = content;
+    if (encodable_with_counts(m_energyAges.size(), m_waterDebts.size()))
+        return true;
+    m_creatureContent.clear();
+    return false;
+}
+
 std::string ActiveRegionLedger::canonical_bytes() const {
-    if (m_records.empty() && m_nextPersistentId == 1)
+    if (m_records.empty() && m_nextPersistentId == 1 && m_creatureContent.empty())
         return {};
     std::string bytes = "active_regions:v1:" + payload(false);
+    if (!m_creatureContent.empty())
+        bytes += "|distant-v1:" + m_creatureContent;
     if (m_nextPersistentId != 1)
         bytes += "|next_id:" + std::to_string(m_nextPersistentId);
     if (!m_completedWork.empty()) {
@@ -1042,7 +1077,7 @@ bool ActiveRegionLedger::encodable_with_counts(std::size_t owners,
     const std::size_t allocator = (allocator_advanced || m_nextPersistentId != 1) ? 14u : 0u;
     const std::size_t base =
         kHeaderBytes + record_count.value_or(m_records.size()) * kRecordBytes + 8;
-    const std::size_t extension_payload = completed + allocator +
+    const std::size_t extension_payload = completed + allocator + creature_extension_bytes() +
                                           (owners == 0 ? 0u : 10u + 16u * owners) +
                                           (debts == 0 ? 0u : 10u + 16u * debts);
     if (base + 4u + 7u + extension_payload <= kMaxFileBytes)
@@ -1068,11 +1103,16 @@ std::string ActiveRegionLedger::encode() const {
     const bool allocator_advanced = m_nextPersistentId != 1;
     const bool extended_contract = allocator_advanced || !m_energyAges.empty() ||
                                    !m_waterDebts.empty() || !m_completedWork.empty();
-    const bool extension = declare_projection || extended_contract;
+    const bool extension = declare_projection || extended_contract || !m_creatureContent.empty();
     if (!encodable_with_counts(m_energyAges.size(), m_waterDebts.size()))
         throw std::length_error("Active-region ledger file capacity reached");
     std::string bytes = "ARL1";
-    Append(bytes, extended_contract ? 3 : declare_projection ? 2 : 1, 2);
+    Append(bytes,
+           !m_creatureContent.empty() ? kCreatureContentVersion
+           : extended_contract        ? 3
+           : declare_projection       ? 2
+                                      : 1,
+           2);
     Append(bytes, 0, 2);
     bytes += payload(true);
     if (extension) {
@@ -1087,6 +1127,11 @@ std::string ActiveRegionLedger::encode() const {
             Append(tlvs, 2, 2);
             Append(tlvs, 1, 4);
             Append(tlvs, kDigestProjection, 1);
+        }
+        if (!m_creatureContent.empty()) {
+            Append(tlvs, 3, 2);
+            Append(tlvs, kCreatureContentBytes, 4);
+            tlvs += m_creatureContent;
         }
         if (!m_energyAges.empty()) {
             Append(tlvs, 4, 2);
@@ -1132,11 +1177,11 @@ bool ActiveRegionLedger::decode(std::string_view bytes,
         return false;
     Reader version_reader(bytes.substr(4));
     const auto version = version_reader.read(2);
-    if (version > 3) {
+    if (version > kCreatureContentVersion) {
         error = kFutureMessage;
         return false;
     }
-    // Versions 2 and 3 share the extension layout and the original file cap.
+    // Versions 2 through 4 share the extension layout and the original file cap.
     const std::size_t extension_prefix = version >= 2 ? 4 : 0;
     if (version == 0 || bytes.size() < kHeaderBytes + extension_prefix + 8 ||
         bytes.size() > kMaxFileBytes)
@@ -1249,8 +1294,7 @@ bool ActiveRegionLedger::decode(std::string_view bytes,
                 const auto value = extension.substr(at, length);
                 at += length;
                 // Strictly ascending types refuse duplicates; unsupported types refuse.
-                if ((have_previous && type <= previous_type) ||
-                    (type != 1 && type != 2 && type != 4 && type != 5 && type != 6))
+                if ((have_previous && type <= previous_type) || (type < 1 || type > 6))
                     return false;
                 have_previous = true;
                 previous_type = type;
@@ -1263,6 +1307,11 @@ bool ActiveRegionLedger::decode(std::string_view bytes,
                     if (next < 2 || next > kPersistentIdLimit)
                         return false;
                     result.m_nextPersistentId = next;
+                    continue;
+                }
+                if (type == 3) {
+                    if (version != kCreatureContentVersion || !result.bind_creature_content(value))
+                        return false;
                     continue;
                 }
                 if (type == 6) {

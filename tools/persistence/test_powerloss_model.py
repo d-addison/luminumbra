@@ -47,7 +47,26 @@ class ModelTests(unittest.TestCase):
                   {"seq": 4, "event": "create", "dev": 1, "ino": 2},
                   directory_event(5, [("new", 2)])]
         self.assertEqual(model.durable_image(events), {"new": b""})
-        self.assertEqual(model.durable_image(events[:4]), {"old": b""})
+        identities = {}
+        self.assertEqual(model.durable_image(events, upto=4, identities=identities), {"old": b""})
+        self.assertEqual(identities, {"": (1, 1), "old": None})
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "requires Linux descriptor traversal")
+    def test_native_identity_includes_root_and_empty_directories(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root_dir = Path(temporary)
+            nested = root_dir / "empty"
+            nested.mkdir()
+            actual = {}
+            self.assertEqual(model.read_tree(root_dir, identities=actual), {})
+            info = root_dir.stat()
+            events = [{"seq": 1, "event": "root", "dev": info.st_dev, "ino": info.st_ino},
+                      {"seq": 2, "event": "fsync_dir", "dev": info.st_dev, "ino": info.st_ino,
+                       "entries": [{"name": "empty", "ino": nested.stat().st_ino, "type": "dir"}]}]
+            expected = {}
+            self.assertEqual(model.durable_image(events, identities=expected), {})
+            self.assertEqual(set(expected), {"", "empty"})
+            self.assertEqual(actual, expected)
 
     def test_empty_directory_dag_has_a_traversal_budget(self):
         events = [root()]
@@ -135,6 +154,26 @@ class ShimTests(unittest.TestCase):
             return
         events = self.observe("import os; f=os.open('member',os.O_CREAT|os.O_RDWR,0o600); os.write(f,b'data'); os.fsync(f); os.close(f)")
         self.assertEqual(model.durable_image(events), {})
+
+    def test_cut_before_first_flush_still_binds_root(self):
+        if self.library is None:
+            self.skipTest(self.reason)
+        events = self.observe("import os,signal; os.kill(os.getpid(),signal.SIGKILL)", killed=True)
+        self.assertEqual([event["event"] for event in events], ["root"])
+
+    def test_one_directory_failure_preserves_file_flush_and_retry(self):
+        if self.library is None:
+            self.skipTest(self.reason)
+        events = self.observe(
+            "import ctypes,errno,os; f=os.open('member',os.O_CREAT|os.O_WRONLY,0o600); "
+            "d=os.open('.',os.O_RDONLY|os.O_DIRECTORY); "
+            "ctypes.CDLL(None).lum_pl_fail_next_directory_sync(); "
+            "os.write(f,b'payload'); os.fsync(f); os.close(f)\n"
+            "try: os.fsync(d)\nexcept OSError as e: assert e.errno==errno.EIO\n"
+            "else: raise AssertionError('directory failure missed')\n"
+            "os.fsync(d); os.close(d)")
+        self.assertEqual(sum(e["event"] == "fsync_dir" for e in events), 1)
+        self.assertEqual(model.durable_image(events), {"member": b"payload"})
 
     def test_silent_when_unset_and_errors_preserved(self):
         if self.library is None:

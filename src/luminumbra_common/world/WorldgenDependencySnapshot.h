@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -69,5 +70,16 @@ struct WorldgenDependencySnapshot {
     // optional exact-byte hash, then absence/acceptance/rejection/fallback markers.
     std::vector<std::vector<std::string>> manifest;
 };
+
+// One captured creature species as the engine sees it: the stable name and the
+// 16-bit key derived from it. Engine consumers read this view instead of the
+// game-owned registry type. Rows keep the registry order; absent when the
+// snapshot carries no species table.
+struct CapturedSpeciesRow {
+    std::string name;
+    std::uint16_t species_id = 0;
+};
+[[nodiscard]] std::optional<std::vector<CapturedSpeciesRow>>
+CapturedSpeciesRows(const WorldgenDependencySnapshot& snapshot);
 
 } // namespace Luminumbra::World

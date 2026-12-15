@@ -2803,6 +2803,7 @@ int main(int argc, char* argv[]) {
     // + (next slice) scenario spawn-suppression.
     renderPipeline.set_isolation_config(Luminumbra::Client::ScenarioHarness::ParseIsolationConfig(
         scenario_config.isolation_layers, scenario_config.isolation_backdrop));
+    renderPipeline.set_terrain_culling(scenario_config.terrain_culling);
     // far-LOD tile builds ride the JobSystem Normal lane.
     renderPipeline.attach_farlod_job_system(&jobSystem);
     renderPipeline.set_far_world_cave_policy(Luminumbra::Rendering::ResolveFarWorldCaveField(

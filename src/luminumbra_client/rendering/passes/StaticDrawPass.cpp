@@ -367,6 +367,7 @@ StaticDrawStats StaticDrawPass::Render(const RenderView& view,
                                        const GBuffer& target,
                                        bool temporal_enabled,
                                        const CallerState* caller) {
+    PassGl::ScopedDebugGroup group("authored_mesh");
     Require(!temporal_enabled,
             "Static inspection draws have no temporal history; TAAU must be disabled");
     Require(snapshot && snapshot->draws.size() <= 65536,
