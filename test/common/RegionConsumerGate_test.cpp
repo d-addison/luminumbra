@@ -653,20 +653,6 @@ using Luminumbra::world::RegionKey;
 namespace W = Luminumbra::world;
 namespace P = Luminumbra::Persistence;
 
-#ifdef LUMINUMBRA_LEGACY_PLANT_STORAGE
-entt::entity Plant(entt::registry& registry, float x) {
-    const auto entity = registry.create();
-    registry.emplace<C::PlantTag>(entity);
-    registry.emplace<C::TransformComponent>(entity).position = {x, 0.0f, 0.0f};
-    registry.emplace<C::PlantGenomeComponent>(entity).genes.fill(0.4f);
-    registry.emplace<C::PlantGrowthComponent>(entity).stage =
-        static_cast<std::uint8_t>(C::PlantStage::Fruiting);
-    registry.emplace<C::PollinationTag>(entity);
-    registry.emplace<C::PollinationComponent>(entity);
-    registry.emplace<C::PlantHealthComponent>(entity);
-    return entity;
-}
-#else
 entt::entity Plant(entt::registry& registry, float x, std::uint64_t supplied = 0) {
     const auto entity = registry.create();
     if (supplied)
@@ -690,15 +676,10 @@ entt::entity Plant(entt::registry& registry, float x, std::uint64_t supplied = 0
     registry.emplace<C::PlantHealthComponent>(entity);
     return entity;
 }
-#endif
 
 std::string PlantBytes(const entt::registry& registry) {
     return Luminumbra::Ecs::SerializeEntityRegistrySnapshotJson(
-#ifdef LUMINUMBRA_LEGACY_PLANT_STORAGE
-        F::BuildPlantEntitySnapshot(registry, true));
-#else
         F::BuildPlantEntitySnapshot(registry));
-#endif
 }
 
 void AddCounters(entt::registry& registry, entt::entity entity) {
@@ -1258,9 +1239,7 @@ TEST(RegionConsumerGate, MembershipIsLazyAndReusesCallerScratch) {
 void Identify(entt::registry& registry, entt::entity entity, std::uint64_t id) {
     const auto owner =
         W::ActiveRegionLedger::region_at(registry.get<C::TransformComponent>(entity).position);
-#ifndef LUMINUMBRA_LEGACY_PLANT_STORAGE
     registry.emplace_or_replace<C::SimulationIdentityComponent>(entity, id);
-#endif
     registry.emplace<C::PlantRegionComponent>(entity, id, owner.x, owner.z, std::uint64_t{0});
 }
 
@@ -1287,11 +1266,6 @@ bool OpenLedger(W::GameSession& session,
     nlohmann::json metadata{{"container_version", P::WorldSaveService::kContainerVersion},
                             {"terrainGenerationRevision", 1}};
     W::WorldClock{}.write_metadata(metadata);
-#ifdef LUMINUMBRA_LEGACY_PLANT_STORAGE
-    return P::WorldSaveService::save_metadata_and_active_regions(
-               metadata.dump(), ledger, directory) &&
-           session.LoadWorldStateFrom(directory);
-#else
     {
         P::WorldSaveService::SaveFactsScope facts(directory);
         P::SaveTransaction transaction(
@@ -1304,7 +1278,6 @@ bool OpenLedger(W::GameSession& session,
             return false;
     }
     return session.LoadWorldStateFrom(directory);
-#endif
 }
 
 TEST(RegionConsumerGate, IdentifiedAnnualAndPerennialReseedPassPersistentSnapshotAdmission) {
@@ -1322,21 +1295,13 @@ TEST(RegionConsumerGate, IdentifiedAnnualAndPerennialReseedPassPersistentSnapsho
         W::GameSession session;
         ASSERT_TRUE(OpenLedger(session, jobs, directory / "input", ledger));
         auto& registry = session.GetRegistry();
-#ifdef LUMINUMBRA_LEGACY_PLANT_STORAGE
-        const auto parent = Plant(registry, 100.0f);
-#else
         const auto parent = Plant(registry, 100.0f, parent_id);
-#endif
         registry.get<C::TransformComponent>(parent).position.z = 100.0f;
         Identify(registry, parent, parent_id);
         Ripen(registry, parent, perennial);
         ASSERT_EQ(session.TickSimulation(session.GetSimulationClock().fixed_dt()), 1u);
         ASSERT_FALSE(session.GetRegionSchedulerFault().has_value());
-#ifdef LUMINUMBRA_LEGACY_PLANT_STORAGE
-        const auto snapshot = F::BuildPlantEntitySnapshot(registry, true);
-#else
         const auto snapshot = F::BuildPlantEntitySnapshot(registry);
-#endif
         std::string error;
         ASSERT_TRUE(
             F::ValidatePlantEntitySnapshot(snapshot, session.GetActiveRegionLedger(), {}, error))
@@ -1359,11 +1324,7 @@ TEST(RegionConsumerGate, IdentifiedAnnualAndPerennialReseedPassPersistentSnapsho
             }
         }
         EXPECT_TRUE(found_child);
-#ifdef LUMINUMBRA_LEGACY_PLANT_STORAGE
-        EXPECT_TRUE(F::HasPersistentPlantIdentity(registry));
-#else
         EXPECT_EQ(registry.view<C::SimulationIdentityComponent>().size(), snapshot.entities.size());
-#endif
     }
 }
 
@@ -1377,11 +1338,7 @@ TEST(RegionConsumerGate, PersistedRosterIgnoresHandleHistoryForCrossesAndBirths)
         Identify(source, entity, id);
         Ripen(source, entity, true);
     }
-#ifdef LUMINUMBRA_LEGACY_PLANT_STORAGE
-    auto snapshot = F::BuildPlantEntitySnapshot(source, true);
-#else
     auto snapshot = F::BuildPlantEntitySnapshot(source, 31);
-#endif
     W::GameSession first, second;
     ASSERT_TRUE(F::ApplyPlantEntitySnapshot(first.GetRegistry(), snapshot));
     auto& other = second.GetRegistry();
@@ -1416,25 +1373,6 @@ TEST(RegionConsumerGate, PersistedRosterIgnoresHandleHistoryForCrossesAndBirths)
     }
     EXPECT_EQ(PlantBytes(first.GetRegistry()), PlantBytes(other));
     for (auto* registry : {&first.GetRegistry(), &other}) {
-#ifdef LUMINUMBRA_LEGACY_PLANT_STORAGE
-        W::ActiveRegionLedger ledger;
-        std::uint64_t id = 0;
-        for (std::uint64_t reserved = 0; reserved < 30; ++reserved) {
-            ASSERT_TRUE(ledger.allocate_persistent_id(id));
-        }
-        const auto allocate = [&ledger](std::uint64_t& child_id) {
-            return ledger.allocate_persistent_id(child_id);
-        };
-        const std::array<RegionKey, 1> due{{{0, 0}}};
-        EXPECT_EQ(F::RunCropLifecycleOnTick(*registry,
-                                            std::uint64_t{1},
-                                            std::uint64_t{0},
-                                            RegionConsumerGate(*registry, due),
-                                            allocate)
-                      .reseeded,
-                  3);
-        EXPECT_TRUE(F::ValidatePlantEntitySnapshot(F::BuildPlantEntitySnapshot(*registry, true)));
-#else
         std::vector<std::uint64_t> scratch;
         auto& ledger = *registry->ctx().get<F::PlantIdentitySource>().ledger;
         const std::array<RegionKey, 1> due{{{0, 0}}};
@@ -1448,7 +1386,6 @@ TEST(RegionConsumerGate, PersistedRosterIgnoresHandleHistoryForCrossesAndBirths)
                       .reseeded,
                   3);
         EXPECT_TRUE(F::ValidatePlantEntitySnapshot(F::BuildPlantEntitySnapshot(*registry)));
-#endif
     }
     EXPECT_EQ(PlantBytes(first.GetRegistry()), PlantBytes(other));
     EXPECT_EQ(first.ComputePlantSubHash(), second.ComputePlantSubHash());
@@ -1555,11 +1492,7 @@ TEST(RegionConsumerGate, SessionLatchesExhaustedSharedAllocatorWithoutReseeding)
         W::GameSession session;
         ASSERT_TRUE(OpenLedger(session, jobs, temporary.Path().parent_path(), ledger));
         auto& registry = session.GetRegistry();
-#ifdef LUMINUMBRA_LEGACY_PLANT_STORAGE
-        const auto parent = Plant(registry, 100.0f);
-#else
         const auto parent = Plant(registry, 100.0f, id);
-#endif
         registry.get<C::TransformComponent>(parent).position.z = 100.0f;
         Identify(registry, parent, id);
         Ripen(registry, parent, perennial);

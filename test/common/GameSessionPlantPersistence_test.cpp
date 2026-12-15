@@ -35,12 +35,8 @@ using Luminumbra::TestSupport::ReadClockTestFile;
 using Luminumbra::world::GameSession;
 namespace P = Luminumbra::Persistence;
 
-#ifdef LUMINUMBRA_LEGACY_PLANT_STORAGE
-TEST(GameSessionHeadlessWorldTest, PlantDeletionFailureFailsLegacySaveWithoutDirtyChunks) {
-#else
 TEST(GameSessionHeadlessWorldTest,
      EmptyPlantPublicationFailureLeavesTheCommittedRosterWithoutDirtyChunks) {
-#endif
     const HeadlessRoot root;
     JobSystem jobs;
     jobs.startup(1);
@@ -53,27 +49,16 @@ TEST(GameSessionHeadlessWorldTest,
         ASSERT_TRUE(session.CreateWorld("Plant deletion failure", "1337", "default"));
         const auto save = session.GetWorldSaveDir();
         const auto path = Luminumbra::Persistence::WorldSaveService::plant_entities_path(save);
-#ifdef LUMINUMBRA_LEGACY_PLANT_STORAGE
-        Luminumbra::Ecs::EntityRegistrySnapshot plants;
-        plants.entities.push_back(Luminumbra::Ecs::EntitySnapshotRecord{
-            .entity_id = 1, .name = "stale plant", .components = {}});
-        ASSERT_TRUE(Luminumbra::Persistence::WorldSaveService::save_plant_entities(plants, save));
-#else
         auto& registry = session.GetRegistry();
         const auto plant = ClockTestPlant(registry, {1, 0, 1});
         const auto plants = luminumbra::foliage::BuildPlantEntitySnapshot(registry);
         ASSERT_TRUE(session.SaveWorldStateTo(save));
         registry.destroy(plant);
-#endif
         for (const auto& chunk : session.GetWorldSystem()->snapshot_streamed_chunks())
             ASSERT_FALSE(chunk->is_voxel_data_dirty());
         Luminumbra::Persistence::detail::set_file_publication_hook_for_testing(
             [](const fs::path& destination, bool removing) {
-#ifdef LUMINUMBRA_LEGACY_PLANT_STORAGE
-                return !(removing && destination.filename() == "plant-entities.json");
-#else
                 return !(!removing && destination.filename() == "plant-entities.json");
-#endif
             });
         Luminumbra::world::WorldStateSaveReport report;
         EXPECT_FALSE(session.SaveWorldStateTo(save, &report));
@@ -85,14 +70,10 @@ TEST(GameSessionHeadlessWorldTest,
                   Luminumbra::Ecs::SerializeEntityRegistrySnapshotJson(plants));
         Luminumbra::Persistence::detail::set_file_publication_hook_for_testing(nullptr);
         EXPECT_TRUE(session.SaveWorldStateTo(save));
-#ifdef LUMINUMBRA_LEGACY_PLANT_STORAGE
-        EXPECT_FALSE(fs::exists(path));
-#else
         EXPECT_TRUE(fs::exists(path));
         ASSERT_TRUE(P::WorldSaveService::load_plant_entities(retained, save));
         EXPECT_TRUE(retained.entities.empty());
         EXPECT_EQ(retained.next_id, plants.next_id);
-#endif
     }
     jobs.shutdown();
 }
@@ -148,21 +129,10 @@ TEST(GameSessionHeadlessWorldTest, DisabledRegionsMatchDevelWorldHashAndExactSav
         if (!entry.is_regular_file())
             continue;
         ++files;
-#ifdef LUMINUMBRA_LEGACY_PLANT_STORAGE
-        EXPECT_EQ(
-            ReadClockTestFile(entry.path()),
-            Luminumbra::TestSupport::ExpectedRegionMember(
-                entry.path().filename(), ReadClockTestFile(fixture / entry.path().filename())));
-#else
         EXPECT_EQ(ReadClockTestFile(entry.path()),
                   Luminumbra::TestSupport::ExpectedRegionMember(fixture, entry.path().filename()));
-#endif
     }
-#ifdef LUMINUMBRA_LEGACY_PLANT_STORAGE
-    EXPECT_EQ(files, 2u);
-#else
     EXPECT_EQ(files, 4u);
-#endif
     EXPECT_FALSE(fs::exists(P::WorldSaveService::active_regions_path(save)));
 }
 
@@ -229,31 +199,15 @@ TEST(GameSessionHeadlessWorldTest,
         if (!entry.is_regular_file())
             continue;
         ++files;
-#ifdef LUMINUMBRA_LEGACY_PLANT_STORAGE
-        EXPECT_EQ(
-            ReadClockTestFile(entry.path()),
-            Luminumbra::TestSupport::ExpectedRegionMember(
-                entry.path().filename(), ReadClockTestFile(fixture / entry.path().filename())));
-#else
         EXPECT_EQ(ReadClockTestFile(entry.path()),
                   Luminumbra::TestSupport::ExpectedRegionMember(fixture, entry.path().filename()));
-#endif
     }
-#ifdef LUMINUMBRA_LEGACY_PLANT_STORAGE
-    EXPECT_EQ(files, 3u); // plant roster, dirty region and manifest; no clean region
-}
-
-std::string CadencePlantBytes(GameSession& session) {
-    return Luminumbra::Ecs::SerializeEntityRegistrySnapshotJson(
-        luminumbra::foliage::BuildPlantEntitySnapshot(session.GetRegistry(), true));
-#else
     EXPECT_EQ(files, 4u); // Indexed roster, dirty region and manifest.
 }
 
 std::string CadencePlantBytes(GameSession& session) {
     return Luminumbra::Ecs::SerializeEntityRegistrySnapshotJson(
         luminumbra::foliage::BuildPlantEntitySnapshot(session.GetRegistry()));
-#endif
 }
 
 void ExpectPendingCadencePersistenceUnchanged(GameSession& session,
@@ -309,13 +263,6 @@ TEST(GameSessionHeadlessWorldTest, RegionalCadencePendingReplayRefusesSaveThenRe
     ASSERT_TRUE(fields.set_soil({owner.x * 512 + 8, owner.z * 512 + 8}, 0));
     entt::registry plants;
     const auto plant = ClockTestPlant(
-#ifdef LUMINUMBRA_LEGACY_PLANT_STORAGE
-        plants, {static_cast<float>(owner.x * 512 + 8), 0, static_cast<float>(owner.z * 512 + 8)});
-    auto& growth = plants.get<C::PlantGrowthComponent>(plant);
-    growth.planted_tick = growth.last_tick = clock.tick();
-    plants.emplace<C::PlantRegionComponent>(plant, plant_id, owner.x, owner.z, clock.tick());
-    const auto plant_snapshot = luminumbra::foliage::BuildPlantEntitySnapshot(plants, true);
-#else
         plants,
         {static_cast<float>(owner.x * 512 + 8), 0, static_cast<float>(owner.z * 512 + 8)},
         plant_id);
@@ -324,7 +271,6 @@ TEST(GameSessionHeadlessWorldTest, RegionalCadencePendingReplayRefusesSaveThenRe
     plants.emplace<C::PlantRegionComponent>(plant, plant_id, owner.x, owner.z, clock.tick());
     const auto plant_snapshot =
         luminumbra::foliage::BuildPlantEntitySnapshot(plants, seed.next_persistent_id());
-#endif
     std::string plant_error;
     ASSERT_TRUE(luminumbra::foliage::ValidatePlantEntitySnapshot(
         plant_snapshot, seed, W::GroundObjectStore{}, plant_error))
@@ -375,11 +321,7 @@ TEST(GameSessionHeadlessWorldTest, RegionalCadencePendingReplayRefusesSaveThenRe
     const std::array members{P::WorldSaveService::active_regions_path(save),
                              P::WorldSaveService::field_pages_path(save),
                              P::WorldSaveService::plant_entities_path(save),
-#ifdef LUMINUMBRA_LEGACY_PLANT_STORAGE
-                             P::WorldSaveService::plant_identities_path(save),
-#else
                              P::snapshot_index_path(save),
-#endif
                              save / "world_info.json",
                              P::WorldSaveService::world_manifest_path(save)};
     std::array<std::string, members.size()> disk;
