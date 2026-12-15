@@ -398,8 +398,10 @@ updating CMake and regenerating the database using the CI configuration.
 Tidy runs the repository `.clang-tidy`, whose `WarningsAsErrors` is empty.
 `--also-ci-gate` additionally reproduces the curated blocking configuration
 from `scripts/tidy.sh` used by `.github/workflows/ci.yml`, including its
-thresholds, header filter, fatal diagnostics, and existing per-TU global-state
-exceptions. The helper reads the literal configuration without executing the
+thresholds and fatal diagnostics. All gated translation units share the same
+global-state checks. The header filter covers checkout paths under `src/`,
+`include/`, `test/` and `tools/` and excludes build and dependency trees.
+The helper reads the literal configuration without executing the
 script, and fails if that format is unsupported. The additional gate reads the
 script's file filter too: only TUs under `src/`, `test/`, and `tools/`, excluding
 the GL3 backend. Other selected TUs still receive the repository configuration.

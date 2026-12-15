@@ -1264,6 +1264,9 @@ class RunTests(unittest.TestCase):
         (self.root / ".clang-tidy").touch()
         (self.root / "scripts").mkdir()
         (self.root / "scripts/tidy.sh").touch()
+        helper = self.root / "tools/ci/check_tidy_suppressions.py"
+        helper.parent.mkdir(parents=True, exist_ok=True)
+        helper.touch()
         log = io.StringIO()
         with contextlib.ExitStack() as stack, contextlib.redirect_stderr(log), contextlib.redirect_stdout(log), \
                 mock.patch.object(sr.CT.subprocess, "check_output", return_value=b""), \

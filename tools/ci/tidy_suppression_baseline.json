@@ -531,7 +531,5 @@
       "target": "static int g_only_primitive = - 1 ;"
     }
   ],
-  "tracked_global_tus": [
-    "src/luminumbra_client/core/RuntimeScenarioConfig.cpp"
-  ]
+  "tracked_global_tus": []
 }
