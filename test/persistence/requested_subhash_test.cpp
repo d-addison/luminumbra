@@ -634,9 +634,16 @@ TEST(RequestedSubHashes, ReusingRegionalDigestsCannotReuseTheWaterCursor) {
         P::AuthorityRegionDigests{{{0, 0}, 42}}};
     const auto first = P::CaptureAuthorityHashes(state, 65, projection);
     const auto next = P::CaptureAuthorityHashes(state, 66, projection);
-    ASSERT_TRUE(first.capture && next.capture);
-    const auto& before = first.capture.value();
-    const auto& after = next.capture.value();
+    const auto first_capture = first.capture;
+    const auto next_capture = next.capture;
+    if (!first_capture.has_value()) {
+        FAIL() << "first capture was refused";
+    }
+    if (!next_capture.has_value()) {
+        FAIL() << "next capture was refused";
+    }
+    const auto& before = first_capture.value();
+    const auto& after = next_capture.value();
     EXPECT_EQ(P::SerializeWorldStreamingStateSnapshotJson(state), arrays);
     EXPECT_EQ(before.sub.terrain, after.sub.terrain);
     EXPECT_EQ(before.sub.water.substr(0, 16), after.sub.water.substr(0, 16));
@@ -648,9 +655,12 @@ TEST(RequestedSubHashes, ReusingRegionalDigestsCannotReuseTheWaterCursor) {
     EXPECT_EQ(after.chunk, P::StableChecksum("authoritative_chunks:v2:66:0,0:42;"));
     const auto separate = P::CaptureAuthorityHashes(
         state, 66, projection, {}, {}, P::AuthorityCaptureParts::Composite, Mask::None);
-    ASSERT_TRUE(separate.capture.has_value());
-    EXPECT_EQ(separate.capture.value().composite, after.composite);
-    EXPECT_TRUE(separate.capture.value().sub.water.empty());
+    const auto separate_capture = separate.capture;
+    if (!separate_capture.has_value()) {
+        FAIL() << "separate composite capture was refused";
+    }
+    EXPECT_EQ(separate_capture.value().composite, after.composite);
+    EXPECT_TRUE(separate_capture.value().sub.water.empty());
 }
 
 TEST(RequestedSubHashes, MissingWaterOwnerCannotMasqueradeAsCursorZero) {
@@ -660,7 +670,10 @@ TEST(RequestedSubHashes, MissingWaterOwnerCannotMasqueradeAsCursorZero) {
     auto* world = session.GetWorldSystem();
     world->SetWaterSimWindowCursor(65);
     const auto before = session.CaptureAuthorityHashes();
-    ASSERT_TRUE(before.capture.has_value());
+    const auto before_capture = before.capture;
+    if (!before_capture.has_value()) {
+        FAIL() << "baseline capture was refused";
+    }
     const auto save = session.GetWorldSaveDir();
     ASSERT_TRUE(session.SaveWorldStateTo(save, nullptr, true));
     world->SetWaterSystem(nullptr);
@@ -680,8 +693,11 @@ TEST(RequestedSubHashes, MissingWaterOwnerCannotMasqueradeAsCursorZero) {
     ASSERT_TRUE(session.LoadWorldStateFrom(save));
     EXPECT_EQ(world->GetWaterSimWindowCursor(), 65u);
     const auto restored = session.CaptureAuthorityHashes();
-    ASSERT_TRUE(restored.capture.has_value());
-    EXPECT_EQ(restored.capture.value().composite, before.capture.value().composite);
-    EXPECT_EQ(restored.capture.value().sub.water, before.capture.value().sub.water);
+    const auto restored_capture = restored.capture;
+    if (!restored_capture.has_value()) {
+        FAIL() << "restored capture was refused";
+    }
+    EXPECT_EQ(restored_capture.value().composite, before_capture.value().composite);
+    EXPECT_EQ(restored_capture.value().sub.water, before_capture.value().sub.water);
 }
 } // namespace

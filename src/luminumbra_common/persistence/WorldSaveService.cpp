@@ -4897,6 +4897,30 @@ bool ReadPendingMember(const std::filesystem::path& directory,
     return true;
 }
 
+// Reads the simulation-pending member for a load. Returns an empty string when the member is
+// absent or admitted, otherwise the refusal message.
+std::string AdmitPendingMember(const std::filesystem::path& save_dir,
+                               const SnapshotIndex& snapshot_index,
+                               bool indexed,
+                               bool requested,
+                               SimulationPendingState& staged_pending,
+                               MemberDigest& pending_digest,
+                               const std::stop_token& stop) {
+    // Legacy saves without a ledger may contain an unrelated unindexed file.
+    // An enabled session explicitly requests pending authority even before
+    // the first region has been scheduled.
+    if (!requested && SavedInputFile(WorldSaveService::active_regions_path(save_dir)).missing() &&
+        !std::ranges::any_of(snapshot_index.members, [](const SnapshotMember& member) {
+            return member.path == SimulationPendingState::kMember && member.present;
+        }))
+        return {};
+    std::string error;
+    if (!ReadPendingMember(save_dir, staged_pending, pending_digest, error, stop) ||
+        (pending_digest.present && !indexed))
+        return "Saved-input admission refused: simulation-pending.spn " + error;
+    return {};
+}
+
 // Compares every index member with the directory. Returns the offending relative path, or an
 // empty string when the directory matches the index exactly. Region digests come from the records
 // load_world already read; singleton members are hashed as raw bytes.
@@ -10542,18 +10566,15 @@ bool WorldSaveService::load_world_impl(WorldStreamingState& state,
         auto& region_files = inventory.region_files;
         SimulationPendingState staged_pending;
         MemberDigest pending_digest;
-        // Legacy saves without a ledger may contain an unrelated unindexed file.
-        // An enabled session explicitly requests pending authority even before
-        // the first region has been scheduled.
-        if (pending || !SavedInputFile(active_regions_path(save_dir)).missing() ||
-            std::ranges::any_of(snapshot_index.members, [](const SnapshotMember& member) {
-                return member.path == SimulationPendingState::kMember && member.present;
-            })) {
-            std::string error;
-            if (!ReadPendingMember(save_dir, staged_pending, pending_digest, error, stop) ||
-                (pending_digest.present && !indexed))
-                return reject("Saved-input admission refused: simulation-pending.spn " + error);
-        }
+        if (const auto refused = AdmitPendingMember(save_dir,
+                                                    snapshot_index,
+                                                    indexed,
+                                                    pending != nullptr,
+                                                    staged_pending,
+                                                    pending_digest,
+                                                    stop);
+            !refused.empty())
+            return reject(refused);
         if (!inventory.present) {
             // An index-only region directory is still an indexed snapshot: verify it before
             // reporting a clean miss, or tampered metadata/energy would go unnoticed.

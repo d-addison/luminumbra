@@ -628,6 +628,55 @@ struct GameSession::LoadedWorldState {
 };
 
 namespace {
+// Queues the saved pending energy deposits. Refuses incompatible channels or an invalid deposit.
+bool QueuePendingDeposits(const Persistence::SimulationPendingState& pending,
+                          std::optional<luminumbra::fields::EnergyFieldState>& energy,
+                          std::string& error) {
+    if (pending.deposits.empty())
+        return true;
+    if (!energy || energy->channels() != pending.channels) {
+        error = "Incompatible pending energy channels.";
+        return false;
+    }
+    for (const auto& deposit : pending.deposits) {
+        if (!energy->QueueRegionalDeposit(deposit.emitter_id,
+                                          deposit.cx,
+                                          deposit.cz,
+                                          deposit.channel,
+                                          static_cast<std::uint32_t>(deposit.amount))) {
+            error = "Invalid pending energy deposit.";
+            return false;
+        }
+    }
+    return true;
+}
+
+// Adopts the frozen authority projection into a loaded ledger that still needs it.
+template<class State>
+bool AdoptFrozenProjection(State& state,
+                           const fs::path& save_dir,
+                           const std::stop_token& stop,
+                           std::string& error) {
+    if (!state.ledger || !state.ledger->needs_frozen_projection_adoption())
+        return true;
+    try {
+        FrozenAuthority::Adopt(*state.ledger,
+                               state.ground_objects,
+                               state.field_pages,
+                               state.energy ? &*state.energy : nullptr,
+                               state.creatures,
+                               save_dir,
+                               state.requires_index,
+                               state.chunks,
+                               state.durable_inventory,
+                               stop);
+    } catch (const std::exception& failure) {
+        error = std::string("Cannot adopt frozen authority: ") + failure.what();
+        return false;
+    }
+    return true;
+}
+
 bool AdmitSessionCreatures(const luminumbra::ai::CreatureSnapshot& roster,
                            const luminumbra::ai::DistantPolicy* policy,
                            ActiveRegionLedger* ledger,
@@ -6528,6 +6577,47 @@ bool PublishCreatureMember(const fs::path& save_dir,
         save_dir, luminumbra::ai::kCreaturePath, bytes, errors);
 }
 
+// Captures the simulation-pending member for a save. Sets exactly one of the outputs when the
+// member must be written or removed. Returns false when capture refuses.
+bool CapturePendingMember(const fs::path& save_dir,
+                          const luminumbra::simulation::OrderedEventBus& bus,
+                          const luminumbra::fields::EnergyFieldState* energy,
+                          std::string& pending_bytes,
+                          bool& remove_pending) {
+    try {
+        const auto pending = Persistence::SimulationPendingState::capture(bus, energy);
+        // Ground-only queues already have a complete durable representation.
+        // Keep an exhausted or otherwise advanced cursor even with no deliveries.
+        if (!pending.events.empty() || !pending.deposits.empty() ||
+            (pending.next_sequence != 0 && bus.pending_count() == 0))
+            pending_bytes = pending.encode();
+        else
+            remove_pending = !Persistence::SavedInputFile(
+                                  save_dir / Persistence::SimulationPendingState::kMember)
+                                  .missing();
+    } catch (const std::exception& failure) {
+        LUMINUMBRA_CORE_ERROR("Pending simulation save refused: {}", failure.what());
+        return false;
+    }
+    return true;
+}
+
+// Guards, then removes or rewrites, the simulation-pending member when this save changes it.
+bool PublishPendingMember(const fs::path& save_dir,
+                          bool remove,
+                          const std::string& bytes,
+                          std::vector<std::string>* errors) {
+    if (!remove && bytes.empty())
+        return true;
+    auto* transaction = Persistence::SaveTransaction::active_for(save_dir);
+    constexpr auto member = Persistence::SimulationPendingState::kMember;
+    if (!transaction || !transaction->protect({member}, errors))
+        return false;
+    return remove
+               ? Persistence::WorldSaveService::remove_member(save_dir, member, errors)
+               : Persistence::WorldSaveService::write_member_bytes(save_dir, member, bytes, errors);
+}
+
 } // namespace
 
 bool GameSession::SaveWorldState(WorldStateSaveReport* report) {
@@ -6829,24 +6919,12 @@ bool GameSession::SaveWorldStateToImpl(const std::filesystem::path& save_dir,
             return false;
         std::string pending_bytes;
         bool remove_pending = false;
-        if (m_activeRegionsEnabled) {
-            try {
-                const auto pending = Persistence::SimulationPendingState::capture(
-                    m_simulationEventBus, m_energyFieldState.get());
-                // Ground-only queues already have a complete durable representation.
-                // Keep an exhausted or otherwise advanced cursor even with no deliveries.
-                if (!pending.events.empty() || !pending.deposits.empty() ||
-                    (pending.next_sequence != 0 && m_simulationEventBus.pending_count() == 0))
-                    pending_bytes = pending.encode();
-                else
-                    remove_pending = !Persistence::SavedInputFile(
-                                          save_dir / Persistence::SimulationPendingState::kMember)
-                                          .missing();
-            } catch (const std::exception& failure) {
-                LUMINUMBRA_CORE_ERROR("Pending simulation save refused: {}", failure.what());
-                return false;
-            }
-        }
+        if (m_activeRegionsEnabled && !CapturePendingMember(save_dir,
+                                                            m_simulationEventBus,
+                                                            m_energyFieldState.get(),
+                                                            pending_bytes,
+                                                            remove_pending))
+            return false;
         std::unique_ptr<OuterSaveTransaction> outer;
         // Refuse unavailable removals before creating a journal or publishing siblings.
         // A Windows CRT reader without FILE_SHARE_DELETE must leave the save untouched.
@@ -6890,17 +6968,8 @@ bool GameSession::SaveWorldStateToImpl(const std::filesystem::path& save_dir,
         }
         if (!ProtectCreatureMember(save_dir, remove_creatures, creature_bytes, &errors))
             return false;
-        if (remove_pending || !pending_bytes.empty()) {
-            auto* transaction = Persistence::SaveTransaction::active_for(save_dir);
-            constexpr auto member = Persistence::SimulationPendingState::kMember;
-            if (!transaction || !transaction->protect({member}, &errors))
-                return false;
-            if (remove_pending
-                    ? !Persistence::WorldSaveService::remove_member(save_dir, member, &errors)
-                    : !Persistence::WorldSaveService::write_member_bytes(
-                          save_dir, member, pending_bytes, &errors))
-                return false;
-        }
+        if (!PublishPendingMember(save_dir, remove_pending, pending_bytes, &errors))
+            return false;
         bool ok = true;
         if (write_chunks)
             ok = prepared_chunks.publish(&errors);
@@ -7500,23 +7569,9 @@ bool GameSession::ReadPreparedWorldState(
         }
     }
 
-    if (!pending.deposits.empty()) {
-        if (!state.energy || state.energy->channels() != pending.channels) {
-            state.input_refused = true;
-            error = "Incompatible pending energy channels.";
-            return false;
-        }
-        for (const auto& deposit : pending.deposits) {
-            if (!state.energy->QueueRegionalDeposit(deposit.emitter_id,
-                                                    deposit.cx,
-                                                    deposit.cz,
-                                                    deposit.channel,
-                                                    static_cast<std::uint32_t>(deposit.amount))) {
-                state.input_refused = true;
-                error = "Invalid pending energy deposit.";
-                return false;
-            }
-        }
+    if (!QueuePendingDeposits(pending, state.energy, error)) {
+        state.input_refused = true;
+        return false;
     }
 
     // Validate every chunk before adopting any state. A malformed lattice must
@@ -7617,23 +7672,9 @@ bool GameSession::ReadPreparedWorldState(
         }
         state.owner_physics = std::move(physics);
     }
-    if (state.ledger && state.ledger->needs_frozen_projection_adoption()) {
-        try {
-            FrozenAuthority::Adopt(*state.ledger,
-                                   state.ground_objects,
-                                   state.field_pages,
-                                   state.energy ? &*state.energy : nullptr,
-                                   state.creatures,
-                                   save_dir,
-                                   state.requires_index,
-                                   state.chunks,
-                                   state.durable_inventory,
-                                   stop);
-        } catch (const std::exception& failure) {
-            state.input_refused = true;
-            error = std::string("Cannot adopt frozen authority: ") + failure.what();
-            return false;
-        }
+    if (!AdoptFrozenProjection(state, save_dir, stop, error)) {
+        state.input_refused = true;
+        return false;
     }
     return !cancelled();
 }
