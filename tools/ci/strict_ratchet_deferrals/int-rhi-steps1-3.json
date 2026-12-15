@@ -1,1 +1,5 @@
-{"schema": 1, "selection": "1d309601cf1e55d44e4309c2ab92e0345c2b7a0253f403123840967d11369ed3", "reason": "Integration batch of reviewed RHI steps 1-3 merged with current devel; each member PR passed the strict ratchet on its own diff, and the selection is the union of those member diffs plus the devel merge"}
+{
+  "schema": 1,
+  "selection": "5ead933e69b0c4d02d6985ebf0b0f9fb1cc70cc35c952e8b3ae6741904e02131",
+  "reason": "Integration batch of reviewed RHI steps 1-3 merged with current devel; each member PR passed the strict ratchet on its own diff, and the selection is the union of those member diffs plus the devel merge"
+}
