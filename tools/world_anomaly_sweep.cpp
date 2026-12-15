@@ -2,6 +2,7 @@
 #include "../src/startup/CommonLibraryIsa.h"
 #include "HydroDomain.h"
 #include "StationDiscoveryArguments.h"
+#include "WorldAnomalyChecks.h"
 
 #include <charconv>
 #include <cstddef>
@@ -15,6 +16,7 @@
 #include <stdexcept>
 #include <string>
 #include <system_error>
+#include <utility>
 #include <vector>
 
 #ifdef _WIN32
@@ -96,7 +98,7 @@ DressingProps(const Systems::SHIELD_WorldSystem& world, double anchor_x, double 
 
 namespace {
 struct CliOptions {
-    SweepOptions sweep;
+    SweepOptions sweep{.thin_roof_threshold_m = 2};
     std::filesystem::path preset, output;
     bool fail_on_findings = false;
 };
@@ -125,7 +127,7 @@ CliOptions Parse(int argc, ArgumentChar** argv) {
             continue;
         }
         if (key != "--preset" && key != "--seed" && key != "--samples-per-class" &&
-            key != "--extent-m" && key != "--out") {
+            key != "--extent-m" && key != "--out" && key != "--thin-roof-voxels") {
             throw UsageError("unknown argument");
         }
         if (++index == argc) {
@@ -140,6 +142,12 @@ CliOptions Parse(int argc, ArgumentChar** argv) {
             }
         } else if (key == "--seed") {
             options.sweep.seed = Number<int>(argv[index]);
+        } else if (key == "--thin-roof-voxels") {
+            const auto voxels = Number<int>(argv[index]);
+            if (voxels < 1 || voxels > 8) {
+                throw UsageError("roof threshold must be 1 to 8 voxels");
+            }
+            options.sweep.thin_roof_threshold_m = voxels;
         } else if (key == "--samples-per-class") {
             options.sweep.samples_per_class = Number<std::size_t>(argv[index]);
         } else {
@@ -218,10 +226,22 @@ int RunCli(int argc, ArgumentChar** argv) {
         CheckTerrainQueryParameters(loaded.params);
         const Systems::SHIELD_WorldSystem world(
             nullptr, nullptr, loaded.params, options.sweep.seed);
-        const auto report = RunSweep(world, options.sweep, [&world](double x, double z) {
+        const auto scope = world.acquire_worldgen_sample_scope();
+        auto source = MakeSweepSource(world);
+        source.props = [&world](double x, double z) {
             return DressingProps(world, x, z);
+        };
+        // Restrict wet/dry bisection to river and lake water above the sea plane.
+        source.water_level = [&world](double x, double z) {
+            const auto wx = static_cast<float>(x);
+            const auto wz = static_cast<float>(z);
+            const float level = world.WaterLevelAt(wx, wz);
+            return level == SEA_LEVEL ? world.GetTerrainHeightAt(wx, wz) : level;
+        };
+        const auto report = RunVoxelSweep(std::move(source), options.sweep, [&world](Chunk& chunk) {
+            world.GenerateChunkData(chunk);
         });
-        const auto document = ToJson(report);
+        const auto document = VoxelSweepJson(report, loaded.preset_content_hash);
         const auto summary = ToSummary(report);
         WriteDocument(options.output, document);
         std::cerr << summary;
@@ -232,7 +252,8 @@ int RunCli(int argc, ArgumentChar** argv) {
         return options.fail_on_findings && !report.findings.empty() ? 1 : 0;
     } catch (const UsageError& error) {
         std::cerr << "usage: world_anomaly_sweep --preset <path> --seed <int> "
-                     "[--samples-per-class N] [--extent-m M] [--out <file>] [--fail-on-findings]\n"
+                     "[--samples-per-class N] [--extent-m M] [--thin-roof-voxels N] "
+                     "[--out <file>] [--fail-on-findings]\n"
                   << error.what() << '\n';
         return 2;
     } catch (const std::exception& error) {

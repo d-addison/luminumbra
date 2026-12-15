@@ -61,6 +61,21 @@ void ExpectCullMatchesOracle(const std::vector<IVec3>& chunks,
 
 } // namespace
 
+TEST(TerrainCulling, DiagnosticBypassSubmitsEveryLoadedChunkOutsideTheFrustum) {
+    using namespace Luminumbra;
+    const auto chunks = FixtureGrid();
+    // The first plane excludes the entire hierarchy. The second pose cuts through leaves.
+    for (const float offset : {-1000.0f, 0.0f}) {
+        glm::vec4 planes[6]{};
+        planes[0] = glm::vec4(1.0f, 0.0f, 0.0f, offset);
+        EXPECT_LT(Rendering::TerrainCullingTestPeer::Cull(chunks, planes).size(), chunks.size());
+        const auto all = Rendering::TerrainCullingTestPeer::Cull(chunks, planes, false);
+        ASSERT_EQ(all.size(), chunks.size());
+        for (const auto& coords : chunks)
+            EXPECT_TRUE(all.contains(Chunk::calculate_id(coords)));
+    }
+}
+
 TEST(TerrainCulling, MatchesWholeChunkBoundsWhenCameraStraddlesPartitionPlanes) {
     const auto chunks = FixtureGrid();
 

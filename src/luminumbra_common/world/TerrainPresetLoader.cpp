@@ -14,6 +14,7 @@
 #include <initializer_list>
 #include <map>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -997,3 +998,16 @@ bool LoadTerrainPresetOverride(const std::filesystem::path& preset_path,
 }
 
 } // namespace Luminumbra::world
+
+namespace Luminumbra::World {
+std::optional<std::vector<CapturedSpeciesRow>>
+CapturedSpeciesRows(const WorldgenDependencySnapshot& snapshot) {
+    if (!snapshot.species_table)
+        return std::nullopt;
+    std::vector<CapturedSpeciesRow> rows;
+    rows.reserve(snapshot.species_table->size());
+    for (const auto& species : snapshot.species_table->all())
+        rows.push_back({species.id, species.species_id()});
+    return rows;
+}
+} // namespace Luminumbra::World

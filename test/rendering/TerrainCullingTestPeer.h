@@ -86,7 +86,8 @@ struct TerrainCullingTestPeer {
     }
 
     static std::set<ChunkID> Cull(const std::vector<IVec3>& coordinates,
-                                  const glm::vec4 (&planes)[6]) {
+                                  const glm::vec4 (&planes)[6],
+                                  bool terrain_culling = true) {
         std::vector<RenderPipeline::ChunkMeshSnapshot> snapshots;
         for (const auto& coords : coordinates) {
             RenderPipeline::ChunkMeshSnapshot snapshot;
@@ -97,6 +98,7 @@ struct TerrainCullingTestPeer {
             snapshots.push_back(snapshot);
         }
         RenderPipeline::HierarchicalCuller culler;
+        culler.enabled = terrain_culling;
         culler.BuildHierarchy(snapshots);
         std::vector<const RenderPipeline::ChunkCullEntry*> visible;
         culler.CullHierarchical(planes, visible);

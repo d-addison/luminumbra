@@ -1534,6 +1534,13 @@ class RecordTests(unittest.TestCase):
         report["frame_records"][-1]["cloud_coverage"] = .6
         self.assert_frame_mismatch(report, 0)
 
+    def test_original_underexposed_moon_matches_native_verdict(self):
+        fixture = json.loads((ROOT / "test/rendering/fixtures/underexposed_moon.json")
+                             .read_text(encoding="utf-8"))
+        moon = gate.recompute_moon_night(fixture["frame_records"])
+        self.assertEqual(moon["status"], "fail")
+        self.assertEqual(moon, fixture["expected"])
+
     def test_moon_night_qualifiers_minimum_and_boundaries(self):
         frame = verdict()["frame_records"][2]
         for field, value, qualifies in (
