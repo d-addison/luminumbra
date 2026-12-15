@@ -21,7 +21,7 @@ fallback, including when obsolete artifacts coexist with current region files.
 | Region container | `chunks/region/r.<rx>.<rz>.lmr`: `LMR1` magic, little-endian `u16` container version `2`, `u16` record count, record headers and LZ4 payloads |
 | World manifest | `chunks/region/world-manifest.json`: unindexed schema `luminumbra.persistence.world_manifest.v1`, indexed schema `luminumbra.persistence.world_manifest.v2`; both use `container: "LMR1"`, `container_version: 2` |
 | Far-LOD record payload | `FSD2` magic, payload version `3` inside the LMR1 container |
-| Terrain preset | New presets use integer `schema_rev: 9` with sampling revision `3`. Revision `6` and omitted revisions retain historical missing-field semantics |
+| Terrain preset | New presets use integer `schema_rev: 9` with sampling revision `3` or `4`. Revision `6` and omitted revisions retain historical missing-field semantics |
 
 Manifest schemas v1 and v2 are distinct from LMR1 container v2, FSD2 payload
 v3, and project version 0.3.0. Lod-0 records retain the canonical
@@ -1129,7 +1129,9 @@ defaults. Explicit switches take precedence.
 
 ### Compatibility
 
-Schema 9 gates sampling revision 3. Creation selects 3 for an omitted selector.
+Schema 9 gates sampling revisions 3 and 4. Creation selects 3 for an omitted selector.
+Atlas default explicitly selects 4 to preserve two metres of rock between the
+carved opening and cave noise. Saved revision 3 retains its original cave field.
 Saved historical omission still means 1 with canonical schema 7. Explicit 2 keeps
 schema 8, complete activation and material sampling, and the historical erosion
 substrate. Both earlier algorithms keep their old noise, material thresholds,
@@ -1214,7 +1216,7 @@ Non-finite samples fail.
 | `erosion` | Real | 0…1 | Erosion | Up |
 | `climate` | Real | 0…1 | Climate | Distribution |
 | `feature_density` | Real | 0…1 | Sites | Up |
-| `terrain.surface_sampling_revision` | Integer | 1…3 | Revision | Distribution |
+| `terrain.surface_sampling_revision` | Integer | 1…4 | Revision | Distribution |
 | `terrain.base_frequency` | Real | 0.0001…0.05 | Height | Distribution |
 | `terrain.base_amplitude` | Real | 0…200 | Spread | Up |
 | `terrain.octaves` | Integer | 1…8 | Detail | Up |

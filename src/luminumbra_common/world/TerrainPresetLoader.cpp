@@ -14,6 +14,7 @@
 #include <initializer_list>
 #include <map>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -549,7 +550,9 @@ nlohmann::json ResolveEffectivePreset(const nlohmann::json& preset, TerrainPrese
         terrain["surface_sampling_revision"] = Systems::kClimateTerrainRevision;
     const auto revision = terrain.find("surface_sampling_revision");
     // Invalid selectors are left for the loader to diagnose without typed reads.
-    if (revision != terrain.end() && revision->is_number_integer() && *revision == 3)
+    if (revision != terrain.end() && revision->is_number_integer() &&
+        (*revision == Systems::kClimateTerrainRevision ||
+         *revision == Systems::kCaveRoofTerrainRevision))
         resolved["schema_rev"] = kTerrainPresetSchemaRevision;
     else if (revision != terrain.end() && revision->is_number_integer() && *revision == 2)
         resolved["schema_rev"] = 8;
@@ -737,9 +740,9 @@ LoadTerrainPresetFromJson(const nlohmann::json& source,
     if (const auto revision = terrain.find("surface_sampling_revision");
         revision != terrain.end()) {
         if (!revision->is_number_integer() || *revision < 1 ||
-            *revision > Systems::kClimateTerrainRevision) {
+            *revision > Systems::kCaveRoofTerrainRevision) {
             result.errors.push_back("surface_sampling_revision must be an integer in 1.." +
-                                    std::to_string(Systems::kClimateTerrainRevision) + ": " +
+                                    std::to_string(Systems::kCaveRoofTerrainRevision) + ": " +
                                     provenance);
             return result;
         }
@@ -751,10 +754,11 @@ LoadTerrainPresetFromJson(const nlohmann::json& source,
                                 provenance);
         return result;
     }
-    if (params.surface_sampling_revision == Systems::kClimateTerrainRevision &&
+    if (params.surface_sampling_revision >= Systems::kClimateTerrainRevision &&
         schema_revision < 9) {
-        result.errors.push_back("surface_sampling_revision 3 requires preset schema revision 9: " +
-                                provenance);
+        result.errors.push_back("surface_sampling_revision " +
+                                std::to_string(params.surface_sampling_revision) +
+                                " requires preset schema revision 9: " + provenance);
         return result;
     }
     // Missing optional blocks retain historical off semantics in revision 6.
@@ -997,3 +1001,16 @@ bool LoadTerrainPresetOverride(const std::filesystem::path& preset_path,
 }
 
 } // namespace Luminumbra::world
+
+namespace Luminumbra::World {
+std::optional<std::vector<CapturedSpeciesRow>>
+CapturedSpeciesRows(const WorldgenDependencySnapshot& snapshot) {
+    if (!snapshot.species_table)
+        return std::nullopt;
+    std::vector<CapturedSpeciesRow> rows;
+    rows.reserve(snapshot.species_table->size());
+    for (const auto& species : snapshot.species_table->all())
+        rows.push_back({species.id, species.species_id()});
+    return rows;
+}
+} // namespace Luminumbra::World

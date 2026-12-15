@@ -60,7 +60,8 @@ THRESHOLDS = {
     "streak_min_length": 8.0,           # px at the analysis scale; flakes are <= ~5 px
     "streak_min_aspect": 3.5,           # principal axis ratio
     "streak_max_area": 600,
-    "streak_flag_per_megapixel": 60.0,  # ~120 streaks in a 1080p frame
+    "streak_max_tilt_degrees": 35.0,   # from vertical, allowing for wind
+    "streak_flag_per_megapixel": 60.0,  # falling streaks per analysis megapixel
     # --- DUSK_FOG_WEDGE (provisional) ---
     "wedge_max_sun_elevation": 12.0,    # degrees; low-sun frames only
     "wedge_min_sun_elevation": -6.0,    # below this nothing is lit enough to compare
@@ -70,6 +71,7 @@ THRESHOLDS = {
     "wedge_min_width_fraction": 0.06,   # widest row of the wedge, fraction of frame width
     "wedge_min_height_fraction": 0.12,  # wedge height, fraction of frame height
     "wedge_min_area_fraction": 0.012,
+    "wedge_min_taper": 0.50,           # fitted width change / widest row
     "wedge_min_fit_r2": 0.90,           # width(row) is a straight line: triangle, not a blob
     "wedge_min_edge_step": 0.12,        # luma [0,1] across the boundary within 3px: hard edge
     # --- CANOPY_SHADOW_ORANGE (provisional) ---
@@ -179,7 +181,7 @@ def ring_stats(luma, inner, outer):
     return mean, std, samples > 0
 
 
-def components(mask, diagonal):
+def components(mask, diagonal, min_pixels=1):
     """Connected components of a boolean mask via row runs + union-find.
 
     Work is bounded by the run count, not the pixel count. Returns
@@ -222,12 +224,18 @@ def components(mask, diagonal):
             a, b = find(i), find(j)
             if a != b:
                 parent[max(a, b)] = min(a, b)
-    roots = np.array([find(i) for i in range(len(rows))])
+    # Group runs once in scan order. Rescanning every run for every component
+    # is quadratic on textured terrain with many isolated dark or bright spots.
+    groups = {}
+    for i in range(len(rows)):
+        groups.setdefault(find(i), []).append(i)
     out = []
-    for root in np.unique(roots):
-        sel = np.nonzero(roots == root)[0]
+    for sel in groups.values():
         r, c0, c1 = rows[sel], starts[sel], ends[sel]
-        out.append({"pixels": int((c1 - c0).sum()),
+        pixels = int((c1 - c0).sum())
+        if pixels < min_pixels:
+            continue
+        out.append({"pixels": pixels,
                     "x0": int(c0.min()), "x1": int(c1.max()) - 1,
                     "y0": int(r.min()), "y1": int(r.max()),
                     "rows": r, "c0": c0, "c1": c1})
@@ -319,10 +327,11 @@ def snow_rain_streaks(prep):
     t = THRESHOLDS
     mean, std, ok = prep.ring()
     mask = ok & (luma - mean >= t["streak_min_contrast"]) & (std <= t["streak_max_background_std"])
-    comps, saturated = components(mask, diagonal=True)
+    comps, saturated = components(mask, diagonal=True, min_pixels=4)
+    vertical_limit = math.cos(math.radians(t["streak_max_tilt_degrees"]))
     streaks, vertical = 0, 0
     for comp in comps:
-        if comp["pixels"] < 4 or comp["pixels"] > t["streak_max_area"]:
+        if comp["pixels"] > t["streak_max_area"]:
             continue
         ys = np.repeat(comp["rows"], comp["c1"] - comp["c0"]).astype(np.float64)
         xs = np.concatenate([np.arange(a, b) for a, b in zip(comp["c0"], comp["c1"])]).astype(np.float64)
@@ -332,81 +341,72 @@ def snow_rain_streaks(prep):
         aspect = math.sqrt(evals[1]/evals[0])
         if length >= t["streak_min_length"] and aspect >= t["streak_min_aspect"]:
             streaks += 1
-            if abs(evecs[1, 1]) >= math.cos(math.radians(35)):  # principal axis near vertical
+            if abs(evecs[1, 1]) >= vertical_limit:
                 vertical += 1
-    per_mp = streaks * 1e6 / luma.size
+    per_mp = vertical * 1e6 / luma.size
     return {"streaks": streaks, "near_vertical": vertical, "per_megapixel": per_mp,
             "saturated": saturated, "detected": per_mp >= t["streak_flag_per_megapixel"]}
 
 
 # --- DUSK_FOG_WEDGE ------------------------------------------------------------
 def dusk_fog_wedge(prep):
-    """Hard-edged triangular dark region in the lit lower frame.
+    """Fit the width of each connected shadow independently, largest first.
 
-    Per row below the horizon band, the dark pixels (luma < dark_ratio * row median)
-    form one run; a wedge is a run whose width grows or shrinks linearly with the
-    row (least-squares R^2), spans a minimum height and width and has a hard edge.
-    Soft vignettes, round blobs and uniformly dark frames do not satisfy all of
-    these (negatives pinned in the tests)."""
+    An edge-clipped wedge can have just one visible boundary. Measure the
+    median luma step across all available boundaries, in either direction.
+    """
     import numpy as np
 
-    luma = prep.coarse()[1]
+    _, luma, coarse_factor = prep.coarse()
+    scale = prep.factor * coarse_factor
     t = THRESHOLDS
     h, w = luma.shape
     top = int(h*t["wedge_band_start"])
     band = luma[top:]
     result = {"detected": False, "height_fraction": 0.0, "width_fraction": 0.0,
               "area_fraction": 0.0, "fit_r2": 0.0, "edge_step": 0.0, "bbox": None}
-    if band.shape[0] < 4:
+    if len(band) < 4 or w < 6:
         return result
-    median = np.median(band, axis=1)
-    lit = median >= t["wedge_min_row_luma"]
-    dark = band < (t["wedge_dark_ratio"]*median)[:, None]
-    dark &= lit[:, None]
-    # Longest dark run per row (vectorised run-length via diff of the padded mask).
-    widths = np.zeros(len(band))
-    left = np.zeros(len(band), dtype=int)
-    for r in np.nonzero(dark.any(axis=1))[0]:
-        padded = np.concatenate(([0], dark[r].astype(np.int8), [0]))
-        d = np.diff(padded)
-        s, e = np.nonzero(d == 1)[0], np.nonzero(d == -1)[0]
-        k = int(np.argmax(e - s))
-        widths[r], left[r] = e[k] - s[k], s[k]
-    rows = np.nonzero(widths > 0)[0]
-    if len(rows) == 0:
-        return result
-    # Largest vertically contiguous stretch of rows with a dark run.
-    breaks = np.nonzero(np.diff(rows) > 2)[0]
-    groups = np.split(rows, breaks + 1)
-    group = max(groups, key=len)
-    height_fraction = (group[-1] - group[0] + 1) / h
-    width_fraction = float(widths[group].max()) / w
-    area_fraction = float(widths[group].sum()) / (h*w)
-    result.update(height_fraction=height_fraction, width_fraction=width_fraction,
-                  area_fraction=area_fraction)
-    if (height_fraction < t["wedge_min_height_fraction"] or width_fraction < t["wedge_min_width_fraction"]
-            or area_fraction < t["wedge_min_area_fraction"] or len(group) < 4):
-        return result
-    x = group.astype(np.float64)
-    y = widths[group]
-    slope, intercept = np.polyfit(x, y, 1)
-    resid = y - (slope*x + intercept)
-    total = float(((y - y.mean())**2).sum())
-    r2 = 1.0 - float((resid**2).sum())/total if total > 0 else 0.0
-    # Width must really change (a straight-sided stripe is a road or river, not a wedge).
-    changes = abs(slope)*len(group) >= 0.5*float(y.max())
-    # Hard edge: luma step across the left boundary (3px outside vs 3px inside), median over rows.
-    steps = []
-    for r in group:
-        c = int(left[r])
-        if c >= 3 and c + 3 < w:
-            steps.append(float(band[r, c - 3:c].mean() - band[r, c:c + 3].mean()))
-    edge_step = float(np.median(steps)) if steps else 0.0
-    result.update(fit_r2=r2, edge_step=edge_step)
-    if changes and r2 >= t["wedge_min_fit_r2"] and edge_step >= t["wedge_min_edge_step"]:
-        x_left = int(left[group].min())
-        x_right = int((left[group] + widths[group]).max()) - 1
-        result.update(detected=True, bbox=[x_left, int(group[0] + top), x_right, int(group[-1] + top)])
+    median = np.median(band, axis=1)[:, None]
+    dark = (median >= t["wedge_min_row_luma"]) & (band < t["wedge_dark_ratio"]*median)
+    shadows, saturated = components(dark, diagonal=True, min_pixels=t["wedge_min_area_fraction"]*h*w)
+    result["saturated"] = saturated
+    for shadow in sorted(shadows, key=lambda c: -c["pixels"]):
+        height = shadow["y1"] - shadow["y0"] + 1
+        if height < max(4, h*t["wedge_min_height_fraction"]):
+            continue
+        # Runs are ordered by row then column. Count only actual dark pixels
+        # in the fit, and sample the outermost edges on each row.
+        rows, first = np.unique(shadow["rows"], return_index=True)
+        widths = np.add.reduceat(shadow["c1"] - shadow["c0"], first)
+        widest = int(widths.max())
+        if widest < w*t["wedge_min_width_fraction"]:
+            continue
+        slope, intercept = np.polyfit(rows, widths, 1)
+        residual = widths - (slope*rows + intercept)
+        total = float(((widths - widths.mean())**2).sum())
+        r2 = 1.0 - float((residual**2).sum())/total if total else 0.0
+        left = shadow["c0"][first]
+        right = shadow["c1"][np.append(first[1:], len(shadow["c1"])) - 1]
+        steps = []
+        for row, lo, hi in zip(rows, left, right):
+            if hi - lo < 3:
+                continue
+            if lo >= 3:
+                steps.append(band[row, lo-3:lo].mean() - band[row, lo:lo+3].mean())
+            if hi + 3 <= w:
+                steps.append(band[row, hi:hi+3].mean() - band[row, hi-3:hi].mean())
+        step = float(np.median(steps)) if steps else 0.0
+        detected = (abs(slope)*(height-1) >= t["wedge_min_taper"]*widest
+                    and r2 >= t["wedge_min_fit_r2"] and step >= t["wedge_min_edge_step"])
+        if detected or not result["area_fraction"]:
+            result.update(height_fraction=height/h, width_fraction=widest/w,
+                          area_fraction=shadow["pixels"]/(h*w), fit_r2=r2, edge_step=step)
+        if detected:
+            result.update(detected=True, bbox=[
+                shadow["x0"]*scale, (top + shadow["y0"])*scale,
+                (shadow["x1"] + 1)*scale - 1, (top + shadow["y1"] + 1)*scale - 1])
+            break
     return result
 
 
@@ -427,16 +427,18 @@ def canopy_shadow_orange(prep):
     sums, counts = box_sum(integral, h, w, radius)
     mean = (sums - luma) / np.maximum(counts - 1, 1)
     shadow = (luma < t["canopy_shadow_ratio"]*mean) & (luma >= t["canopy_min_luma"])
+    lit = (~shadow).astype(np.float64)
     thick_sum, thick_count = box_sum(_integral(shadow.astype(np.float64)), h, w, thick)
     shadow &= thick_sum >= thick_count - 0.5   # erosion: every pixel of the window is shade
-    r, b = rgb[..., 0], rgb[..., 2]
+    r, g, b = rgb[..., 0], rgb[..., 1], rgb[..., 2]
     warmth = (r - b) / np.maximum(r + b, 1.0)
-    lit = (~shadow).astype(np.float64)
     lit_sum, _ = box_sum(_integral(warmth*lit), h, w, radius)
     lit_count, _ = box_sum(_integral(lit), h, w, radius)
     neighbourhood = np.where(lit_count > 0, lit_sum/np.maximum(lit_count, 1.0), warmth)
     shift = warmth - neighbourhood
-    warm = shadow & (shift >= t["canopy_min_shift"])
+    # Orange-brown requires R > G > B. A high red/blue ratio alone also
+    # describes olive vegetation, especially beside a patch of bright sky.
+    warm = shadow & (r > g) & (g > b) & (shift >= t["canopy_min_shift"])
     n_shadow, n_warm = int(shadow.sum()), int(warm.sum())
     share = n_warm / n_shadow if n_shadow else 0.0
     fraction = n_warm / (h*w)
