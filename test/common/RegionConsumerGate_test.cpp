@@ -1,4 +1,5 @@
 #include "../fixtures/TerrainFixtureParams.h"
+#include "../support/IndexedSaveFixture.h"
 #include "../support/UniqueTempPath.h"
 #include "luminumbra_common/ai/CircadianSystem.h"
 #include "luminumbra_common/ai/CreatureBrainSystem.h"
@@ -1071,7 +1072,8 @@ TEST(RegionConsumerGate, FrozenRegionDigestIncludesExactWaterDebtAndEmptyDebtKee
             (void)ledger.schedule(clock, std::nullopt, pressure);
         }
         ASSERT_EQ(ledger.records().at(owner).state, W::RegionState::Reduced);
-        nlohmann::json metadata{{"container_version", P::WorldSaveService::kContainerVersion},
+        nlohmann::json metadata{{"container_version", P::WorldSaveService::kIndexedMetadataVersion},
+                                {"snapshotFormat", 1},
                                 {"terrainGenerationRevision", 1}};
         clock.write_metadata(metadata);
         ASSERT_TRUE(P::WorldSaveService::save_metadata_and_active_regions(
@@ -1547,7 +1549,7 @@ TEST(RegionConsumerGate, GrowthAdmissionPreservesDeniedStateAndSkipsSampling) {
             entt::registry registry;
             const auto admitted = Plant(registry, 100.0f);
             const auto denied = Plant(registry, 513.0f);
-            registry.emplace<C::PlantTag>(registry.create());
+            const auto incomplete = registry.create();
             for (int index = 0; index < 10; ++index) {
                 (void)registry.create();
             }
@@ -1559,6 +1561,9 @@ TEST(RegionConsumerGate, GrowthAdmissionPreservesDeniedStateAndSkipsSampling) {
             }
             registry.get<C::PlantGrowthComponent>(denied).tended = 20;
             const auto before = PlantBytes(registry);
+            // The incomplete participant belongs in the growth query only.
+            // Persistence rejects a tag without an identity and components.
+            registry.emplace<C::PlantTag>(incomplete);
             std::uint32_t samples = 0;
             const auto sample = [&samples](const auto&) {
                 ++samples;
@@ -1582,8 +1587,12 @@ TEST(RegionConsumerGate, GrowthAdmissionPreservesDeniedStateAndSkipsSampling) {
             if (persistent) {
                 EXPECT_EQ(registry.get<C::PlantRegionComponent>(denied).region_stamp, 0u);
             }
+            ASSERT_TRUE(registry.all_of<C::PlantTag>(incomplete));
+            EXPECT_FALSE(registry.any_of<C::PlantGrowthComponent>(incomplete));
             if (empty_due) {
+                registry.remove<C::PlantTag>(incomplete);
                 EXPECT_EQ(PlantBytes(registry), before);
+                registry.emplace<C::PlantTag>(incomplete);
             }
             EXPECT_EQ(F::RunPlantGrowthSystemOnTick(registry, std::uint64_t{6}, sample).updated, 2);
         }
@@ -4440,17 +4449,10 @@ std::map<std::string, std::string> RetirementSaveBytes(const std::filesystem::pa
             EXPECT_TRUE(
                 input.read(payload, Luminumbra::Persistence::SavedInputLimits::kPlantFileBytes));
             const auto relative = entry.path().lexically_relative(root).generic_string();
-            if (relative == "world_info.json") {
-                // Each session stamps its own wall-clock creation second; sessions
-                // created across a second boundary must still compare equal.
-                auto info = nlohmann::json::parse(payload);
-                EXPECT_TRUE(info.contains("creationTime"));
-                info.erase("creationTime");
-                payload = info.dump(4);
-            }
             bytes.emplace(relative, std::move(payload));
         }
     }
+    EXPECT_TRUE(Luminumbra::Test::MaskIndexedCreationTime(bytes));
     return bytes;
 }
 

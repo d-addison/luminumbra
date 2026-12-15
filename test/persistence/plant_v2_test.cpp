@@ -1,10 +1,12 @@
 #include "../support/GameSessionTestWorld.h"
 
+#include "../support/IndexedSaveFixture.h"
 #include "luminumbra_common/components/GrazeableComponent.h"
 #include "luminumbra_common/components/SimulationIdentityComponent.h"
 #include "luminumbra_common/core/JobSystem.h"
 #include "luminumbra_common/persistence/PlantPersistence.h"
 #include "luminumbra_common/persistence/SaveTransaction.h"
+#include "luminumbra_common/persistence/SavedWorldCatalog.h"
 #include "luminumbra_common/persistence/WorldSaveService.h"
 
 #include <gtest/gtest.h>
@@ -323,6 +325,73 @@ TEST(PlantV2, CodecRefusesMalformedAuthorityEvenWithoutAnIndex) {
     EXPECT_EQ(snapshot.next_id, std::uint64_t{1} << 63);
 }
 
+TEST(PlantV2, EmptyIndexedRosterMakesNonRegionalEditsIncremental) {
+    T::HeadlessRoot root;
+    Luminumbra::JobSystem jobs;
+    jobs.startup(1);
+    Session session;
+    session.SetRootPath(root.root_string());
+    session.SetJobSystem(&jobs);
+    session.SetActiveRegionsEnabled(false);
+    ASSERT_TRUE(session.CreateWorld("Initial snapshot", "1337", "default"));
+    const auto save = session.GetWorldSaveDir();
+    ASSERT_TRUE(Service::has_world_save(save));
+    ASSERT_FALSE(Service::has_chunk_snapshot(save));
+    // Even an empty roster establishes a save. Only x=0 is dirty.
+    ASSERT_NO_FATAL_FAILURE(T::AdoptRegionGoldenChunk(session, 0));
+    ASSERT_NO_FATAL_FAILURE(T::AdoptRegionGoldenChunk(session, 32));
+    Luminumbra::world::WorldStateSaveReport report;
+    ASSERT_TRUE(session.SaveWorldState(&report));
+    ASSERT_EQ(report.chunks_total, 2u);
+    ASSERT_EQ(report.chunks_dirty, 1u);
+    const auto dirty = Service::read_chunk(save, {0, 0, 0}, true);
+    ASSERT_EQ(dirty.status, Service::ChunkReadStatus::Found) << dirty.error;
+    ASSERT_NE(dirty.chunk, nullptr);
+    ASSERT_FALSE(dirty.chunk->heightmap_data.empty());
+    EXPECT_EQ(dirty.chunk->heightmap_data.front(), 8.0f);
+    EXPECT_EQ(Service::read_chunk(save, {32, 0, 0}, true).status, Service::ChunkReadStatus::Absent);
+    EXPECT_NE(session.GetWorldSystem()->find_streamed_chunk({32, 0, 0}), nullptr);
+    jobs.shutdown();
+}
+
+TEST(PlantV2, ManifestRevisionRefusalPrecedesMissingPlantMember) {
+    T::HeadlessRoot root;
+    Luminumbra::JobSystem jobs;
+    jobs.startup(1);
+    Session session;
+    session.SetRootPath(root.root_string());
+    session.SetJobSystem(&jobs);
+    ASSERT_TRUE(session.CreateWorld("Manifest admission", "1337", "default"));
+    ASSERT_NO_FATAL_FAILURE(T::AdoptRegionGoldenChunk(session, 0));
+    ASSERT_TRUE(session.SaveWorldState());
+    const auto save = session.GetWorldSaveDir();
+    const auto id = session.GetMetadata().worldId;
+    const auto path = Service::world_manifest_path(save);
+    auto manifest = nlohmann::json::parse(T::ReadClockTestFile(path));
+    ASSERT_EQ(manifest.erase("terrainGenerationRevision"), 1u);
+    ASSERT_TRUE(Luminumbra::Test::WriteIndexedSingleton(
+        save, "chunks/region/world-manifest.json", manifest.dump()));
+    const auto reads = Service::region_read_count_for_testing();
+    const auto revision = session.WorldRevision();
+    // An intact, correctly indexed roster cannot bypass manifest admission.
+    Snapshot retained;
+    retained.next_id = 42;
+    std::vector<std::string> errors;
+    EXPECT_FALSE(Service::load_plant_entities(retained, save, &errors));
+    EXPECT_EQ(errors, std::vector<std::string>{Service::kObsoleteTerrainMessage});
+    EXPECT_EQ(retained.next_id, 42u);
+    ASSERT_TRUE(std::filesystem::remove(Service::plant_entities_path(save)));
+    const auto inspected = P::InspectSavedWorld(root.path(), id);
+    ASSERT_EQ(inspected.error, Service::kObsoleteTerrainMessage);
+    EXPECT_FALSE(session.LoadWorld(id));
+    EXPECT_EQ(session.GetWorldOpenError(), inspected.error);
+    EXPECT_EQ(session.WorldRevision(), revision);
+    EXPECT_EQ(Service::region_read_count_for_testing(), reads);
+    EXPECT_FALSE(std::filesystem::exists(Service::plant_entities_path(save)));
+    EXPECT_EQ(T::ReadClockTestFile(path), manifest.dump());
+    jobs.shutdown();
+}
+
 TEST(PlantV2, RefusePreV2WorldWithoutChangingLiveStateOrDisk) {
     T::HeadlessRoot root;
     Luminumbra::JobSystem jobs;
@@ -339,12 +408,7 @@ TEST(PlantV2, RefusePreV2WorldWithoutChangingLiveStateOrDisk) {
     const auto revision = session.WorldRevision();
     const auto save = session.GetWorldSaveDir();
     const auto path = Service::plant_entities_path(save);
-    auto metadata = nlohmann::json::parse(T::ReadClockTestFile(save / "world_info.json"));
-    metadata.erase("snapshotFormat");
-    metadata["container_version"] = Service::kContainerVersion;
-    std::ofstream(save / "world_info.json", std::ios::binary) << metadata.dump();
-    ASSERT_TRUE(std::filesystem::remove(P::snapshot_index_path(save)));
-    ASSERT_TRUE(std::filesystem::remove(path));
+    ASSERT_TRUE(Luminumbra::Test::MakePreIndexFixture(save));
     // A real world with zero plants used to have no plant member at all.
     for (const bool with_roster : {false, true}) {
         SCOPED_TRACE(with_roster);

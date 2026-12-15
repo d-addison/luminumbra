@@ -6702,8 +6702,8 @@ bool GameSession::SaveWorldStateToImpl(const std::filesystem::path& save_dir,
             (retarget && std::ranges::any_of(state.snapshot_chunks(), [](const auto& chunk) {
                  return chunk && chunk->needs_authority();
              }));
-        // A first chunk snapshot includes all selected residents. Later incremental saves
-        // replace only dirty regions, even when unrelated residents exceed writer caps.
+        // Regional saves distinguish chunk snapshots from ledger-only saves. With
+        // regions disabled even a plant-only save makes the next edit incremental.
         const bool has_snapshot =
             !write_chunks || full_snapshot
                 ? false
@@ -7039,9 +7039,13 @@ bool GameSession::ReadPreparedWorldState(
     if (!Persistence::WorldSaveService::load_plant_entities(
             state.plants, save_dir, &errors, stop) ||
         !luminumbra::foliage::ValidatePlantEntitySnapshot(state.plants)) {
-        state.input_refused = true;
         error = errors.empty() ? "Saved-input admission refused: invalid plant snapshot."
                                : errors.front();
+        // Plant admission can also return the world's control-file refusal.
+        // Preserve the same damaged-snapshot handling as load_world below.
+        state.input_refused = options.owner_continuation ||
+                              error.starts_with("Saved-input admission refused:") ||
+                              error.starts_with("Corrupt plant authority:");
         return false;
     }
     {
@@ -7118,6 +7122,7 @@ bool GameSession::ReadPreparedWorldState(
         state.input_refused = state.continuation ||
                               error.find("Saved-input admission refused:") == 0 ||
                               error.find("Corrupt regional energy record:") == 0 ||
+                              error.starts_with("inconsistent snapshot: aether_state.efs") ||
                               error.find("Corrupt creature authority:") == 0 ||
                               error.find(luminumbra::ai::kCreaturePath) != std::string::npos ||
                               error.find("Corrupt plant authority:") == 0;

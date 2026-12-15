@@ -1,5 +1,6 @@
 #include "../fixtures/TerrainFixtureParams.h"
 #include "../support/GameSessionTestWorld.h"
+#include "../support/IndexedSaveFixture.h"
 #include "../support/UniqueTempPath.h"
 #include "luminumbra/core/Types.h"
 #include "luminumbra_common/components/CoreComponents.h"
@@ -5518,7 +5519,6 @@ TEST(WaterSeedInputs, FlagOffPreparedAndDirectLoadsPreserveIndependentLegacyWate
     JobSystem jobs;
     jobs.startup(1);
     WorldStreamingState original;
-    const Persistence::WorldSaveService service;
     std::vector<std::string> errors;
     for (const bool prepared : {false, true}) {
         SCOPED_TRACE(prepared);
@@ -5532,13 +5532,18 @@ TEST(WaterSeedInputs, FlagOffPreparedAndDirectLoadsPreserveIndependentLegacyWate
             const auto chunk = original.get_or_create_chunk({0, y, 0});
             session.GetWaterSystem()->InitializeGeneratedWater(*chunk,
                                                                std::vector<float>(64, 100.0f));
+            // Indexed layers outside the spawn footprint are restored on demand.
+            // A non-surface layer needs terrain as well as owned water.
+            chunk->heightmap_data.assign((CHUNK_SIZE_X + 1) * (CHUNK_SIZE_Z + 1), 100.0f);
+            chunk->set_water_authority();
             chunk->water_depth_mm[0] = y;
             // Legacy per-chunk admission accepts absent render mirrors. They
             // must not trigger the stricter regional migration admission.
             if (y == 1)
                 chunk->water_flow_data.clear();
         }
-        ASSERT_TRUE(service.save_world(original, storage.Path(), &errors));
+        ASSERT_TRUE(Luminumbra::Test::SaveIndexedWorld(original, storage.Path(), &errors))
+            << (errors.empty() ? "" : errors.front());
         // Session entry repairs absent derived mirrors at the saved resolution.
         // Integer water and the independent layer identities must stay unchanged.
         const auto repaired = original.find_chunk({0, 1, 0});
@@ -5553,6 +5558,8 @@ TEST(WaterSeedInputs, FlagOffPreparedAndDirectLoadsPreserveIndependentLegacyWate
             ASSERT_TRUE(session.LoadWorldStateFrom(storage.Path())) << session.GetWorldOpenError();
         }
         for (const int y : {1, 3}) {
+            ASSERT_TRUE(session.GetWorldSystem()->restore_authoritative_chunk({0, y, 0}));
+            ASSERT_FALSE(session.GetWorldSystem()->durable_read_failed());
             const auto chunk = session.GetWorldSystem()->find_authoritative_chunk({0, y, 0});
             ASSERT_NE(chunk, nullptr);
             EXPECT_TRUE(chunk->same_water_state(*original.find_chunk({0, y, 0})));
@@ -5577,9 +5584,9 @@ TEST(WaterSeedInputs, PreparedWaterProfileMismatchRefusesBeforeLiveWorldChanges)
         WorldStreamingState original;
         const auto source = original.get_or_create_chunk({0, 1, 0});
         session.GetWaterSystem()->InitializeGeneratedWater(*source, std::vector<float>(64, 100.0f));
-        const Persistence::WorldSaveService service;
         std::vector<std::string> errors;
-        ASSERT_TRUE(service.save_world(original, storage.Path(), &errors));
+        ASSERT_TRUE(Luminumbra::Test::SaveIndexedWorld(original, storage.Path(), &errors))
+            << (errors.empty() ? "" : errors.front());
         auto options = session.CaptureWorldPreparationOptions();
         options.regional_water = !regional_water;
         const auto candidate = world::GameSession::PrepareWorldState(options, storage.Path());
@@ -5623,15 +5630,18 @@ TEST(WaterSeedInputs, RefusedLegacyWaterMigrationPreservesLiveWorldAndLegacyOpen
         legacy.GetWaterSystem()->InitializeGeneratedWater(*chunk, std::vector<float>(64, 100.0f));
         chunk->water_depth_mm[0] = y;
         if (y == 3) {
-            // Conflicting layers now migrate; a malformed layer still refuses.
-            chunk->water_edge_flux.pop_back();
+            // Per-chunk admission permits an absent flow mirror. Regional
+            // migration must refuse the incomplete layer before adoption.
+            chunk->water_flow_data.clear();
+            ASSERT_FALSE(Persistence::HasValidWaterColumnState(*chunk));
         }
     }
-    const Persistence::WorldSaveService service;
     std::vector<std::string> errors;
-    ASSERT_TRUE(service.save_world(original, storage.Path(), &errors));
+    ASSERT_TRUE(Luminumbra::Test::SaveIndexedWorld(original, storage.Path(), &errors))
+        << (errors.empty() ? "" : errors.front());
     EXPECT_FALSE(regional.LoadWorldStateFrom(storage.Path()));
-    EXPECT_TRUE(regional.GetWorldOpenError().starts_with("Saved-input admission refused:"));
+    EXPECT_EQ(regional.GetWorldOpenError(),
+              "Saved-input admission refused: incomplete legacy water record.");
     EXPECT_EQ(regional.ComputeChunkStateHash(), live_hash);
     EXPECT_EQ(regional.GetWorldSystem()->find_authoritative_chunk({0, 0, 0}), live);
     EXPECT_EQ(Persistence::SerializeChunkAuthoritySnapshotJson(*live), live_bytes);
@@ -5641,6 +5651,16 @@ TEST(WaterSeedInputs, RefusedLegacyWaterMigrationPreservesLiveWorldAndLegacyOpen
         ASSERT_NE(restored, nullptr);
         EXPECT_EQ(restored->water_depth_mm[0], y);
     }
+    // A truncated flux pair cannot even be published in an indexed world.
+    // A failed replacement must leave the previously admitted layers readable.
+    const auto malformed = original.find_chunk({0, 3, 0});
+    ASSERT_NE(malformed, nullptr);
+    ASSERT_FALSE(malformed->water_edge_flux.empty());
+    malformed->water_edge_flux.pop_back();
+    ASSERT_FALSE(Persistence::HasValidWaterPersistenceState(*malformed));
+    EXPECT_FALSE(Luminumbra::Test::SaveIndexedWorld(original, storage.Path(), &errors));
+    EXPECT_FALSE(errors.empty());
+    EXPECT_TRUE(legacy.LoadWorldStateFrom(storage.Path())) << legacy.GetWorldOpenError();
 }
 
 TEST(WaterSeedInputs, WaterOnlyLegacyRetirementsStayDirtyUntilCanonicalCommit) {

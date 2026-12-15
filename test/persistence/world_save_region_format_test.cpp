@@ -2,6 +2,7 @@
 // (world-hash equality is the migration gate),.bak retention, and
 // O(edited regions) incremental saves. Container spec:
 // design decisions, section 3.
+#include "../support/IndexedSaveFixture.h"
 #include "gtest/gtest.h"
 
 #include "../support/PersistenceFileOps.h"
@@ -1692,7 +1693,7 @@ TEST(WorldSaveRegionFormat, JoinedIncrementalSaveAcknowledgesOnlyCommittedUnchan
     chunk->sdf_data.assign(17 * 17 * 17, 1.0f);
     chunk->mark_voxel_data_dirty();
     chunk->mark_water_state_dirty();
-    ASSERT_TRUE(WorldSaveService{}.save_world(state, save.path));
+    ASSERT_TRUE(Luminumbra::Test::SaveIndexedWorld(state, save.path));
     for (const int mode : {0, 1, 2}) {
         SCOPED_TRACE(mode);
         chunk->mark_voxel_data_dirty();

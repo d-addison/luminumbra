@@ -982,7 +982,8 @@ TEST_F(WorldEntryFilesystem, CreatesWorldWithActiveRegionsAndFullArtifactJournal
             << session.GetWorldOpenError();
         save = root / "worlds/saves" / session.GetMetadata().worldId;
         const auto bytes = DiskBytes(save);
-        EXPECT_EQ(bytes.size(), 7u);
+        EXPECT_EQ(bytes.size(), 8u);
+        EXPECT_TRUE(bytes.contains("chunks/region/plant-entities.json"));
         EXPECT_TRUE(bytes.contains("preset.json"));
         EXPECT_TRUE(bytes.contains("world_info.json"));
         EXPECT_TRUE(bytes.contains("chunks"));
@@ -1014,7 +1015,8 @@ TEST_F(WorldEntryFilesystem, UnicodeSaveRootCreatesAndReloadsTheExactPresetAndSa
         const auto preset = session.PresetContentHash();
         const auto save = save_root / "worlds/saves" / id;
         const auto before = DiskBytes(save);
-        ASSERT_EQ(before.size(), 7u);
+        ASSERT_EQ(before.size(), 8u);
+        ASSERT_TRUE(before.contains("chunks/region/plant-entities.json"));
         ASSERT_TRUE(before.contains("chunks/region/snapshot.json"));
         ASSERT_TRUE(before.contains("chunks/region/world-manifest.json"));
         ASSERT_FALSE(preset.empty());
@@ -1489,6 +1491,10 @@ TEST_F(WorldEntryFilesystem, ManifestAllowancePreservesOriginalArtifactExhaustio
     EXPECT_FALSE(std::filesystem::exists(save / "overflow"));
     ASSERT_TRUE(WorldSaveService::write_file_durably(
         WorldSaveService::world_manifest_path(save), "manifest", nullptr, &artifacts));
+    ASSERT_TRUE(WorldSaveService::write_file_durably(
+        WorldSaveService::plant_entities_path(save), "roster", nullptr, &artifacts));
+    EXPECT_THROW(artifacts.reserve_file(save / "plant-entities.json.tmp.extra"),
+                 std::runtime_error);
     EXPECT_THROW(artifacts.reserve_file(save / "world-manifest.json.tmp.extra"),
                  std::runtime_error);
     EXPECT_TRUE(artifacts.rollback().empty());

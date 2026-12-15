@@ -4784,6 +4784,9 @@ public:
     [[nodiscard]] bool owns_transaction() const {
         return static_cast<bool>(m_transaction);
     }
+    [[nodiscard]] bool owns_indexed_baseline() const {
+        return m_transaction && m_transaction->was_indexed();
+    }
     // Owned scopes commit here; joined and inert scopes succeed trivially.
     bool commit(std::vector<std::string>* errors) {
         if (!m_transaction)
@@ -5177,9 +5180,12 @@ bool WorldSaveService::read_save_format(const std::filesystem::path& save_dir,
             return false;
         }
     }
-    if (metadata_missing && manifest_missing) {
+    if (manifest_missing) {
         try {
-            ReadWorldPersistenceInventory(save_dir, stop, false);
+            if (metadata_missing)
+                ReadWorldPersistenceInventory(save_dir, stop, false);
+            else
+                RefuseObsoleteWorldArtifacts(save_dir);
         } catch (const std::exception& error) {
             AddError(errors, error.what());
             return false;
@@ -5442,7 +5448,22 @@ bool WorldSaveService::save_metadata_active_regions_and_ground_objects(
                            errors,
                            true,
                            artifacts);
-    if (!scope.ok() || !save_ground_objects(store, save_dir, errors, notifications))
+    if (!scope.ok())
+        return false;
+    // A standalone ground save may issue persistent IDs without changing any
+    // plants. Keep the committed roster and advance its shared cursor atomically.
+    // A full save stages its own roster, and a new world initializes it at commit.
+    if (scope.owns_indexed_baseline()) {
+        Ecs::EntityRegistrySnapshot plants;
+        if (!load_plant_entities(plants, save_dir, errors))
+            return false;
+        if (plants.next_id < ledger.next_persistent_id()) {
+            plants.next_id = ledger.next_persistent_id();
+            if (!save_plant_entities(plants, save_dir, errors))
+                return false;
+        }
+    }
+    if (!save_ground_objects(store, save_dir, errors, notifications))
         return false;
     auto saved_ledger = ledger;
     return save_metadata_and_active_regions(bytes, saved_ledger, save_dir, errors, artifacts) &&
@@ -5762,11 +5783,18 @@ bool ReadPlantMember(Ecs::EntityRegistrySnapshot& out,
     };
     if (stop.stop_requested())
         return refuse({});
+    // A committed roster belongs to the admitted world. Preserve control-file
+    // refusals even if its plant member is also missing or corrupt. Staged bytes
+    // are checked against the new generation by validate_plant_commit instead.
+    SnapshotIndex index;
+    WorldSaveService::SaveFormat format;
+    if (committed && !WorldSaveService::read_save_format(save_dir, format, errors, stop, &index))
+        return false;
     const SavedInputFile input(WorldSaveService::plant_entities_path(save_dir));
     if (!SavedInputFile(WorldSaveService::plant_identities_path(save_dir)).missing())
         return refuse("unsupported plant identity sidecar.");
     if (input.missing()) {
-        if (!committed || snapshot_index_exists(save_dir) ||
+        if (!committed || format.indexed ||
             !SavedInputFile(save_dir / "world_info.json").missing() ||
             !SavedInputFile(WorldSaveService::world_manifest_path(save_dir)).missing() ||
             !SavedInputFile(WorldSaveService::active_regions_path(save_dir)).missing() ||
@@ -5784,9 +5812,6 @@ bool ReadPlantMember(Ecs::EntityRegistrySnapshot& out,
         return false;
     }
     if (committed) {
-        SnapshotIndex index;
-        if (!read_snapshot_index(save_dir, index, errors, stop))
-            return false;
         bool matched = false;
         for (const auto& member : index.members) {
             if (member.path == WorldSaveService::kRetiredPlantPath)

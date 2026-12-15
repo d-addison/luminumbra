@@ -1,3 +1,6 @@
+#include "../support/IndexedSaveFixture.h"
+#include "luminumbra_common/ecs/EntitySnapshot.h"
+
 #include <gtest/gtest.h>
 
 #include "luminumbra_common/persistence/SavedInputLimits.h"
@@ -115,6 +118,33 @@ TEST_F(SyntheticSaveFixture, CoordinatesAreUniqueAtHistoricalCount) {
     for (const auto& c : coords)
         unique.insert(std::make_tuple(c.x, c.y, c.z));
     EXPECT_EQ(unique.size(), 5433u);
+}
+
+TEST_F(SyntheticSaveFixture, WorldFixturesPublishAnIndexedEmptyPlantRoster) {
+    const auto root = NewRoot("plants");
+    const auto synthetic = WriteSyntheticSave(Spec("synthetic", 1), root);
+    ASSERT_TRUE(synthetic.ok) << synthetic.error;
+    const auto check = [](const fs::path& save) {
+        SCOPED_TRACE(save);
+        const auto path = WorldSaveService::plant_entities_path(save);
+        ASSERT_TRUE(fs::is_regular_file(path));
+        EXPECT_EQ(nlohmann::json::parse(Read(path)).at("schema"), "luminumbra.plants.v2");
+        // The committed reader also checks presence, size and digest in the index.
+        Luminumbra::Ecs::EntityRegistrySnapshot roster;
+        ASSERT_TRUE(WorldSaveService::load_plant_entities(roster, save));
+        EXPECT_TRUE(roster.entities.empty());
+        EXPECT_EQ(roster.next_id, 1u);
+    };
+    check(synthetic.save_dir);
+    WorldStreamingState state;
+    ASSERT_NE(state.get_or_create_chunk({0, 0, 0}), nullptr);
+    const auto populated = root / "with-chunks";
+    ASSERT_TRUE(Luminumbra::Test::SaveIndexedWorld(state, populated));
+    ASSERT_TRUE(WorldSaveService::has_chunk_snapshot(populated));
+    check(populated);
+    const auto empty = root / "no-chunks";
+    ASSERT_TRUE(Luminumbra::Test::PublishIndexedSave(empty, [] { return true; }));
+    check(empty);
 }
 
 TEST_F(SyntheticSaveFixture, WritesCatalogValidWorld) {
