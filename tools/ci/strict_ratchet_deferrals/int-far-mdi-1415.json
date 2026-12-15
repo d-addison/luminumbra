@@ -1,0 +1,1 @@
+{"schema": 1, "selection": "3f6eae677a7151ce3af2e3ec451e08508f0f32f97b9815d1a9b9d3e0c09ed819", "reason": "Integration batch of the reviewed far draw-batching stack; each member PR passed the strict ratchet on its own diff, and the selection is the union of those member diffs"}

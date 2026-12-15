@@ -233,6 +233,7 @@ bool SkyboxPass::execute_dome(const RenderContext& ctx,
                               const Camera& camera,
                               const CallerState& caller,
                               GLuint target) {
+    LUMIN_PROFILE_ZONE_N("GL SkyboxPass.execute_dome");
     if (!target || !m_skybox_shader || !m_skybox_shader->IsValid() ||
         !PerformanceLevers().Enabled(PerfLever::CloudReuse) || ctx.frozen_replay) {
         invalidate_dome();
