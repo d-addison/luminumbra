@@ -2781,8 +2781,8 @@
     {
       "id": "ar.fixtures.017",
       "source": "docs/active-regions.md#verification-fixtures",
-      "quote": "For both fixtures, the test inserts only the required `terrainGenerationRevision` field into the expected manifest bytes.",
-      "text": "For both fixtures, the test inserts only the required `terrainGenerationRevision` field into the expected manifest bytes."
+      "quote": "For both fixtures, the test inserts only the required `terrainGenerationRevision` and `authorityRulesRevision` fields into the expected manifest bytes.",
+      "text": "For both fixtures, the test inserts only the required `terrainGenerationRevision` and `authorityRulesRevision` fields into the expected manifest bytes."
     },
     {
       "id": "ar.fixtures.018",
@@ -3561,8 +3561,8 @@
     {
       "id": "ar.file.121",
       "source": "docs/active-regions.md#file-and-compatibility",
-      "quote": "Both indexed and unindexed saves require [terrain generation revision 1](@ref terrain-generation-compatibility).",
-      "text": "Both indexed and unindexed saves require [terrain generation revision 1](@ref terrain-generation-compatibility)."
+      "quote": "Both indexed and unindexed saves require [terrain generation revision 1](@ref terrain-generation-compatibility) and [authority rules revision 18](@ref simulation-authority-compatibility).",
+      "text": "Both indexed and unindexed saves require [terrain generation revision 1](@ref terrain-generation-compatibility) and [authority rules revision 18](@ref simulation-authority-compatibility)."
     },
     {
       "id": "dw.calendar.024",
@@ -5283,8 +5283,8 @@
     {
       "id": "ar.snapshot-peer.006",
       "source": "docs/active-regions.md#snapshot-decoding-and-peer-admission",
-      "quote": "The current authority rules revision remains 8, and existing captures already bind the persisted raw water-scheduler cursor in both active-region modes without introducing another hash envelope.",
-      "text": "The current authority rules revision remains 8, and existing captures already bind the persisted raw water-scheduler cursor in both active-region modes without introducing another hash envelope."
+      "quote": "Authority rules revision 18 rejects older peers and replays in both region modes and preserves the raw water-scheduler cursor binding.",
+      "text": "Authority rules revision 18 rejects older peers and replays in both region modes and preserves the raw water-scheduler cursor binding."
     },
     {
       "id": "ar.snapshot-peer.007",
@@ -5301,8 +5301,8 @@
     {
       "id": "ar.continuation.002",
       "source": "docs/active-regions.md#regional-continuation-compatibility",
-      "quote": "Fixed-tick regional water remains behind the test-only authority profile, which the active-region switch alone does not select.",
-      "text": "Fixed-tick regional water remains behind the test-only authority profile, which the active-region switch alone does not select."
+      "quote": "Enabled active regions select fixed-tick regional water in clients, servers and replays.",
+      "text": "Enabled active regions select fixed-tick regional water in clients, servers and replays."
     },
     {
       "id": "ar.continuation.003",
@@ -5313,8 +5313,8 @@
     {
       "id": "ar.continuation.004",
       "source": "docs/active-regions.md#regional-continuation-compatibility",
-      "quote": "This integration preserves authority revision 8, existing hash bindings and all save, replay, checkpoint, Hello and configuration layouts.",
-      "text": "This integration preserves authority revision 8, existing hash bindings and all save, replay, checkpoint, Hello and configuration layouts."
+      "quote": "Revision 18 requires an authority marker in save metadata and manifests and retains existing hash bindings, payloads, replay, checkpoint, Hello and configuration layouts.",
+      "text": "Revision 18 requires an authority marker in save metadata and manifests and retains existing hash bindings, payloads, replay, checkpoint, Hello and configuration layouts."
     },
     {
       "id": "ar.history.100",
@@ -5361,8 +5361,8 @@
     {
       "id": "indexed.persistence.028",
       "source": "docs/active-regions.md#file-and-compatibility",
-      "quote": "With this marker, metadata v2 and manifest v1 saves, including clock/ledger pairs, load read-only and upgrade on their first indexed save.",
-      "text": "With this marker, metadata v2 and manifest v1 saves, including clock/ledger pairs, load read-only and upgrade on their first indexed save."
+      "quote": "With both markers, metadata v2 and manifest v1 saves, including clock/ledger pairs, load read-only and upgrade on their first indexed save.",
+      "text": "With both markers, metadata v2 and manifest v1 saves, including clock/ledger pairs, load read-only and upgrade on their first indexed save."
     },
     {
       "id": "ar.field-evidence.001",

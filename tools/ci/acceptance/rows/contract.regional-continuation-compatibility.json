@@ -1,7 +1,7 @@
 {
   "id": "contract.regional-continuation-compatibility",
   "source": "docs/active-regions.md#regional-continuation-compatibility",
-  "statement": "The current regional continuation implementations retain foliage integer pages, persistent plant ownership, bounded growth resume and conserving irrigation seams. Fixed-tick water remains behind its test-only profile. Authority revision 8, hash bindings and serialized layouts are unchanged; production activation and native qualification remain pending.",
+  "statement": "The current regional continuation implementations retain foliage integer pages, persistent plant ownership, bounded growth resume and conserving irrigation seams. Enabled active regions select fixed-tick regional water in clients, servers and replays. Revision 18 requires an authority marker in save metadata and manifests and retains existing hash bindings, payloads, replay, checkpoint, Hello and configuration layouts.",
   "status": "partial",
   "requirements": [
     "ar.continuation.001",
@@ -10,6 +10,22 @@
     "ar.continuation.004"
   ],
   "evidence": [
+    {
+      "kind": "ctest",
+      "ref": "GameSessionHeadlessWorldTest.BoundaryWaterAndFreezeIgnoreCameraFramesAndRestore"
+    },
+    {
+      "kind": "ctest",
+      "ref": "ReplayStreamTest.RegionalWaterRunsOncePerSimulationTick"
+    },
+    {
+      "kind": "ctest",
+      "ref": "WorldOpenRefusal.PreRevision18AuthorityRefusedBeforeAnyChunkReadOrReplacement"
+    },
+    {
+      "kind": "ctest",
+      "ref": "WorldOpenRefusal.IndexedAuthorityRevisionCheckedBeforeSnapshotFingerprint"
+    },
     {
       "kind": "ctest",
       "ref": "RegionalWaterCadence.GlobalCapIncludesPreparationAndBothSeamEndpoints"
@@ -33,7 +49,7 @@
     {
       "kind": "doc",
       "ref": "docs/regional-water-continuation.md",
-      "planned": "Qualify native continuation and obtain a separate owner decision before production activation or additional byte bindings; owner: ds"
+      "planned": "Qualify native continuation across platforms and profile representative worlds under issue #610; owner: ds"
     }
   ]
 }
