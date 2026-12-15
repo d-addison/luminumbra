@@ -119,8 +119,8 @@ struct ReplayHeader {
     std::uint32_t collision_radius = 2;
     std::string engine_version; // luminumbra::core::GetEngineVersionString()
     std::string system_config_identity;
-    // Canonical resolved preset plus sorted data_root-relative dependency paths
-    // and exact-byte file hashes (TerrainPresetLoadResult::preset_content_hash).
+    // Same opaque content identity as Hello. Preserve the complete captured
+    // value, including any simulation binding after the resolved preset hash.
     std::string preset_content_hash;
     // Required only for versions 5/6; absent in every other version.
     std::optional<world::AuthorityBootDescriptor> authority_boot = std::nullopt;
@@ -163,18 +163,30 @@ private:
 
 // Playback admission, required in addition to start/checkpoint hashes.
 // Descriptor versions additionally require an exact effective boot comparison by the consumer.
+enum class ConfigurationRefusal {
+    None,
+    IncompatibleConfiguration,
+    SimulationContentIdentityMismatch
+};
+
 [[nodiscard]] inline bool ConfigurationMatches(const ReplayHeader& header,
                                                const std::string& live_identity,
-                                               const std::string& live_preset_hash) {
-    return PlaybackVersion(header.version) &&
-           ((header.version == kLrec1BootVersion || header.version == kLrec1BootElidedVersion) ==
-            header.authority_boot.has_value()) &&
-           (!header.authority_boot.has_value() ||
-            header.authority_boot->system_config_identity == live_identity) &&
-           WeatherVersion(header.version) == !header.weather_schedule.empty() &&
-           !live_identity.empty() && !header.system_config_identity.empty() &&
-           header.system_config_identity == live_identity && !live_preset_hash.empty() &&
-           !header.preset_content_hash.empty() && header.preset_content_hash == live_preset_hash;
+                                               const std::string& live_preset_hash,
+                                               ConfigurationRefusal* refusal = nullptr) {
+    auto reason = ConfigurationRefusal::None;
+    if (!PlaybackVersion(header.version) ||
+        ((header.version == kLrec1BootVersion || header.version == kLrec1BootElidedVersion) !=
+         header.authority_boot.has_value()) ||
+        (header.authority_boot && header.authority_boot->system_config_identity != live_identity) ||
+        WeatherVersion(header.version) != !header.weather_schedule.empty() ||
+        live_identity.empty() || header.system_config_identity != live_identity) {
+        reason = ConfigurationRefusal::IncompatibleConfiguration;
+    } else if (live_preset_hash.empty() || header.preset_content_hash != live_preset_hash) {
+        reason = ConfigurationRefusal::SimulationContentIdentityMismatch;
+    }
+    if (refusal)
+        *refusal = reason;
+    return reason == ConfigurationRefusal::None;
 }
 
 // One per-tick input record. The headless smoke has no player inputs today, so

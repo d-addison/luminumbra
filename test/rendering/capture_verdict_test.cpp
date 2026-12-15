@@ -1035,11 +1035,37 @@ TEST(CaptureVerdict, TwilightFailureWinsOverOtherIneligiblePassages) {
 }
 
 TEST(CaptureVerdict, ClearFullMoonNightBars) {
-    for (const double luma : {21.0, 35.0, 40.0}) {
+    for (const double luma : {0.0, 21.0, 35.0, 40.0}) {
         CaptureVerdict verdict;
         ASSERT_TRUE(verdict.append(Frame(0, -19, luma)));
         EXPECT_EQ(FindCheck(verdict, "clear_moon_night_underexposed").at("status"),
                   luma < 35 ? "fail" : "pass");
+    }
+}
+
+TEST(CaptureVerdict, OriginalClearMoonCaptureStillFailsOnFrameLuma) {
+    const auto path = std::filesystem::path(LUMINUMBRA_SOURCE_ROOT) /
+                      "test/rendering/fixtures/underexposed_moon.json";
+    std::ifstream input(path, std::ios::binary);
+    ASSERT_TRUE(input.is_open());
+    const auto fixture = Json::parse(input);
+    CaptureVerdict verdict;
+    for (const auto& record : fixture.at("frame_records")) {
+        auto frame = Frame(record.at("simulation_tick").get<std::uint64_t>(),
+                           record.at("sun_elevation_degrees").get<double>(),
+                           record.at("mean_display_luma").get<double>());
+        frame.moon_illumination = record.at("moon_illumination").get<double>();
+        frame.cloud_coverage = record.at("cloud_coverage").get<double>();
+        frame.storm_intensity = record.at("storm_intensity").get<double>();
+        frame.rain_intensity = record.at("rain_intensity").get<double>();
+        frame.sky_band_luma = record.at("sky_band_luma").get<double>();
+        frame.ground_band_luma = record.at("ground_band_luma").get<double>();
+        ASSERT_TRUE(verdict.append(frame));
+    }
+    const auto moon = FindCheck(verdict, "clear_moon_night_underexposed");
+    EXPECT_EQ(moon.at("status"), "fail");
+    for (const auto& [key, value] : fixture.at("expected").items()) {
+        EXPECT_EQ(moon.at(key), value) << key;
     }
 }
 

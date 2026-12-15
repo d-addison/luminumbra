@@ -167,6 +167,11 @@ jobs:
           allow-prereleases: false
           freethreaded: false
           update-environment: true
+      - name: Stage pinned CMake dependencies
+        uses: ./tools/ci/sources
+        with:
+          profile: core
+          python: ${{ steps.python.outputs.python-path }}
       - name: Build qualified client
         shell: pwsh
         env:
@@ -194,7 +199,7 @@ jobs:
           # Use a separate build tree and the real GPU driver on this runner; do not stage Mesa.
           python -I -B tools/ci/rmlui_source.py init --root build/release-records
           if ($LASTEXITCODE -ne 0) { throw 'RmlUi workspace initialization failed' }
-          cmake --preset release -B build/release-records -DCMAKE_C_COMPILER=cl -DCMAKE_CXX_COMPILER=cl `
+          cmake --preset release -B build/release-records -DCMAKE_C_COMPILER=cl -DCMAKE_CXX_COMPILER=cl -C scratch/offline-init.cmake `
             "-DPython3_EXECUTABLE=$pythonExecutable" -DCMAKE_C_FLAGS=/Z7 '-DCMAKE_CXX_FLAGS=/Z7 /EHsc' `
             -DCMAKE_DISABLE_PRECOMPILE_HEADERS=ON -DGENERATE_DEBUG_SYMBOLS=OFF -DBUILD_TESTING=OFF `
             '-DCMAKE_EXE_LINKER_FLAGS=/DEBUG /OPT:REF /OPT:ICF'

@@ -22,7 +22,8 @@ def canonical_bytes(document, *, finite_hydrology=True, rain_scale_mm=25,
                     region_reduced_shift=1, authority_rules_revision=None, calendar=None,
                     regional_cadence=True):
     if authority_rules_revision is None:
-        authority_rules_revision = 17
+        active = document.get("sim", {}).get("active_regions", {}).get("enabled", True)
+        authority_rules_revision = 18 if active else 17
     result = bytearray(b"system-config:v3:" if authority_rules_revision == 3 else b"system-config:v4:")
     for key_id, key in enumerate(SCHEMA["keys"]):
         if key["section"] != "sim" and key["enum"] != "RenderCircadian":
@@ -115,7 +116,7 @@ class SystemConfigIdentityTest(unittest.TestCase):
                     document.setdefault("sim", {}).setdefault("active_regions", {})[
                         "enabled"] = regions
                     expected.extend(identity(document, authority_rules_revision=revision)
-                                    for revision in (3, 17))
+                                    for revision in (3, 18 if regions else 17))
                 self.assertEqual(re.findall(r'"([0-9a-f]{16})"', literals), expected)
 
     def test_cpp_frozen_session_vectors_match_independent_encoding(self):
@@ -129,7 +130,7 @@ class SystemConfigIdentityTest(unittest.TestCase):
                             {"region_work_limit": (1 << 64) - 2},
                             {"region_hold_ticks": 31}, {"region_reduced_shift": 2}):
                 expected.extend(identity(document, authority_rules_revision=revision, **options)
-                                for revision in (3, 17))
+                                for revision in (3, 18 if regions else 17))
         self.assertEqual(re.findall(r'"([0-9a-f]{16})"', table), expected)
 
     def test_literal_ctest_names_are_unique_in_each_registration_directory(self):
@@ -223,11 +224,11 @@ class SystemConfigIdentityTest(unittest.TestCase):
 
     def test_authority_rules_revision_is_bound(self):
         self.assertEqual(len(canonical_bytes(SHIPPED, authority_rules_revision=3)), 297)
-        self.assertEqual(canonical_bytes(SHIPPED)[297:301], struct.pack("<I", 17))
+        self.assertEqual(canonical_bytes(SHIPPED)[297:301], struct.pack("<I", 18))
         self.assertNotEqual(identity(SHIPPED), identity(SHIPPED, authority_rules_revision=1))
         self.assertNotEqual(identity(SHIPPED), identity(SHIPPED, authority_rules_revision=2))
         header = (ROOT / "src/luminumbra_common/core/SystemConfig.h").read_text(encoding="utf-8")
-        self.assertIn("kAuthorityRulesRevision = 17;", header)
+        self.assertIn("kAuthorityRulesRevision = 18;", header)
         self.assertIn("kWaterScheduleEnvelopeAuthorityRulesRevision = 13;", header)
         self.assertEqual(identity(SHIPPED, authority_rules_revision=12), "8f3c209a22e1ba6c")
         disabled = {"sim": {"active_regions": {"enabled": False}}}
@@ -292,7 +293,8 @@ class SystemConfigIdentityTest(unittest.TestCase):
         self.assertRegex(source, r'if \(revision >= kRegionalActivationAuthorityRulesRevision &&\s*'
                          r'enabled\[static_cast<std::size_t>\(SysKey::SimActiveRegions\)\]\) \{')
         self.assertIn('std::string("regional-cadence:v1:")', source)
-        self.assertEqual(identity(SHIPPED), "76ed4b4f10779f45")
+        self.assertEqual(identity(SHIPPED, authority_rules_revision=17), "76ed4b4f10779f45")
+        self.assertEqual(identity(SHIPPED), "c77b015c7d1db61a")
         disabled = {"sim": {"active_regions": {"enabled": False}}}
         self.assertEqual(len(canonical_bytes(disabled)), 339)
         self.assertEqual(identity(disabled), "55226f4e073e8f0c")

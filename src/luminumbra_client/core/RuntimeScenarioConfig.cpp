@@ -81,6 +81,8 @@ std::optional<float> ParseCommandLineFloatOption(int argc, char* argv[], const s
     if (!HasCommandLineOption(argc, argv, flag))
         return std::nullopt;
     const std::string value = GetCommandLineOption(argc, argv, flag, {});
+    if (flag == "--timelapse-tod" && value == "dusk")
+        return 0.25f;
     float parsed = 0.0f;
     if (!Core::ParseNumber(value, parsed))
         throw std::invalid_argument("Invalid numeric operand for " + flag);
@@ -451,6 +453,7 @@ ParseRuntimeScenarioConfig(int argc, char* argv[], const std::filesystem::path& 
 
     config.isolation_layers = GetCommandLineOption(argc, argv, "--isolation-layers", "");
     config.isolation_backdrop = GetCommandLineOption(argc, argv, "--isolation-backdrop", "");
+    config.terrain_culling = !HasCommandLineFlag(argc, argv, "--no-terrain-culling");
     {
         // #1b-lush: render-only foliage density multiplier (showcase/photo scenes).
         const std::string s = GetCommandLineOption(argc, argv, "--foliage-density-scale", "1.0");

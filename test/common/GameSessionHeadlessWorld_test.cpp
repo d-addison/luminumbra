@@ -5964,7 +5964,7 @@ TEST(GameSessionHeadlessWorldTest, LedgerFileAbsenceCorruptionFutureAndDisabledR
     for (const bool future : {false, true}) {
         auto bytes = good;
         if (future)
-            bytes[4] = 4;
+            bytes[4] = 5;
         else
             bytes[8] ^= 1;
         std::ofstream(path, std::ios::binary) << bytes;
