@@ -3058,10 +3058,11 @@ bool member_path_allowed(std::string_view relative_path) {
 
 std::string encode_snapshot_index(const SnapshotIndex& index) {
     nlohmann::json root = nlohmann::json::object();
-    const bool far = std::ranges::any_of(index.members, [](const SnapshotMember& member) {
-        return member.path.starts_with("far/");
-    });
-    root["schema"] = far ? kFarSnapshotIndexSchema : kSnapshotIndexSchema;
+    const bool has_far_members =
+        std::ranges::any_of(index.members, [](const SnapshotMember& member) {
+            return member.path.starts_with("far/");
+        });
+    root["schema"] = has_far_members ? kFarSnapshotIndexSchema : kSnapshotIndexSchema;
     root["generation"] = index.generation;
     root["tick"] = index.tick;
     root["txn_id"] = index.txn_id;
@@ -3105,8 +3106,8 @@ bool decode_snapshot_index(std::string_view bytes, SnapshotIndex& out, std::stri
         return false;
     }
     const nlohmann::json* schema = Field(root, "schema");
-    const bool far = schema && *schema == kFarSnapshotIndexSchema;
-    if (!schema || !schema->is_string() || (!far && *schema != kSnapshotIndexSchema)) {
+    const bool far_schema = schema && *schema == kFarSnapshotIndexSchema;
+    if (!schema || !schema->is_string() || (!far_schema && *schema != kSnapshotIndexSchema)) {
         error = "unsupported snapshot schema";
         return false;
     }
@@ -3199,7 +3200,7 @@ bool decode_snapshot_index(std::string_view bytes, SnapshotIndex& out, std::stri
         member.bytes = member_bytes->get<std::uint64_t>();
         member.generation = member_generation->get<std::uint64_t>();
         if (member.path.starts_with("far/") &&
-            (!far || member.cls != MemberClass::Derived || !member.generation ||
+            (!far_schema || member.cls != MemberClass::Derived || !member.generation ||
              member.generation > index.generation || member.bytes > World::kFsv1MaxFileBytes)) {
             error = "invalid far overlay member";
             return false;
