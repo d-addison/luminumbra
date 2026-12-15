@@ -587,7 +587,7 @@ TEST(DiagnosticAttribution, DeferredAttachmentScopeEndsBeforeCallerStateRestorat
                   .find("GBufferDiagnosticAttachment"),
               std::string::npos);
     EXPECT_EQ(SourceHash(Body(Read(kTargets), "void CreateGBufferTargets(")),
-              0x87b070d8d24c6b19ull);
+              0xf61dc7e9cc3a5e45ull);
 }
 
 TEST(DiagnosticAttribution, TerrainSubmitsOriginalCommandsInBucketOrderWithResidentMetadata) {

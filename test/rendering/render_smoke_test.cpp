@@ -7648,7 +7648,8 @@ TEST(RenderSmokeTest, RenderFrameworkContractsEmitArtifacts) {
         EXPECT_NE(gbuffer_frag.find("triplanar_normal"), std::string::npos);
     }
     EXPECT_NE(shader_header.find("Diagnostic"), std::string::npos);
-    EXPECT_NE(shader_source.find("m_valid = true"), std::string::npos);
+    // Validity follows the registered program owner since the GL backend move.
+    EXPECT_NE(shader_header.find("return static_cast<bool>(m_program);"), std::string::npos);
     EXPECT_NE(capture_header.find("RenderDoc"), std::string::npos);
     EXPECT_NE(capture_header.find("PIX"), std::string::npos);
     EXPECT_NE(capture_header.find("Nsight"), std::string::npos);
