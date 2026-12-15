@@ -1,7 +1,8 @@
 # Atlas parts library
 
-Luminumbra owns the Blender producer's output. Kits cross the boundary now.
-Generator sources follow in #2371. The [content plan](plans/world-content-layers.md)
+Luminumbra owns the Blender producer's output. Kits cross the boundary as
+exported manifests and GLBs only; the generator stays with the private producer.
+Published kits use the repository's MIT licence. The [content plan](plans/world-content-layers.md)
 defines the Atlas join and exporter qualification. Admission is a build and
 test operation with no startup, simulation or save dependency.
 
@@ -48,10 +49,11 @@ any clips produced by `asset_processor`. No Blender installation is required.
 ## Publish a production version
 
 1. Qualify the producer profile under #2246. Review the Atlas surface and
-   scatter joins, sound IDs, LOD paths and individual byte hashes. Keep the
-   per-part licence status `pending operator decision` in the producer records
-   while unresolved. Local admission can proceed. Publication waits for the
-   owner's licence decision. Keep licence fields outside the closed v1 schema.
+   scatter joins, sound IDs, LOD paths and individual byte hashes. Published
+   parts use the repository's MIT licence (owner decision, 2026-12-15). Each
+   part's producer record must name MIT and list any third-party input; a part
+   with an input that MIT cannot cover is not published. Keep licence fields
+   outside the closed v1 schema.
 2. Stage exactly `manifest.json` and the GLBs in `build/producer/`. Use a new
    key for each delivery. From the repository root, package the bytes and
    copy the reviewed manifest.

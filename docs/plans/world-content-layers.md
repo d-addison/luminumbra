@@ -31,7 +31,7 @@ Everything the Blender producer lane makes becomes part of Luminumbra's
 [parts library](../parts-library.md) (#2370). The producer owns geometry,
 sockets, material and sound bindings, LOD exports, profile validation and
 review sheets. **Only immutable manifests and GLBs cross the boundary today.**
-The generator sources move into Lum later under #2371. Keep review images and
+The generator sources stay with the private producer. Keep review images and
 tool installations in their respective evidence stores. Lum needs no live
 Blender dependency or shared source checkout. It compiles approved assets
 through `tools/asset_processor.cpp`, uses its own runtime formats and keeps
