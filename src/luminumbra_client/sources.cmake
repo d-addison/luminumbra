@@ -89,6 +89,7 @@ set(CLIENT_INTERNAL_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/rendering/CaptureVerdict.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/FrameHealth.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/GlDebugOutput.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/Canopy.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/ImpostorBake.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/PixelIo.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/SceneSurvey.cpp

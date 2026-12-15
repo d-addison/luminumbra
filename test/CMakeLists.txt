@@ -608,7 +608,24 @@ add_custom_command(
     DEPENDS "${kit_fixture_script}" "${CMAKE_SOURCE_DIR}/tools/blender/fixtures/make_fixtures.py"
             "${CMAKE_SOURCE_DIR}/tools/blender/validate_glb.py"
     VERBATIM)
+set(canopy_files "${kit_fixture_dir}/canopy/views.alpha")
+foreach(role stem wood crown)
+    foreach(level RANGE 0 2)
+        list(APPEND canopy_files "${kit_fixture_dir}/canopy/${role}_${level}.lmesh")
+    endforeach()
+endforeach()
+set(canopy_script "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/world_content/make_canopy.py")
+add_custom_command(OUTPUT ${canopy_files}
+    COMMAND "${Python3_EXECUTABLE}" -B "${canopy_script}" "${kit_fixture_dir}/canopy" "$<TARGET_FILE:asset_processor>"
+    DEPENDS asset_processor "${canopy_script}" "${CMAKE_SOURCE_DIR}/tools/blender/fixtures/make_fixtures.py"
+            "${CMAKE_SOURCE_DIR}/tools/blender/validate_glb.py"
+    VERBATIM)
+add_custom_target(canopy_fixture DEPENDS ${canopy_files})
+
 add_executable(world_content_kit_test
+    rendering/canopy_test.cpp
+    ../src/luminumbra_client/rendering/Canopy.cpp
+    ../src/luminumbra_client/rendering/Mesh.cpp
     client/world_content_kit_test.cpp
     ../src/luminumbra_client/app/WorldContentKit.cpp
     audio/part_audio_test.cpp
@@ -617,12 +634,13 @@ add_executable(world_content_kit_test
     ../src/luminumbra_client/audio/AudioSpatialCluster.cpp)
 add_custom_target(world_content_fixture DEPENDS
     "${kit_fixture_dir}/near.glb" "${kit_fixture_dir}/far.glb" "${kit_fixture_dir}/readback.glb")
-add_dependencies(world_content_kit_test world_content_fixture)
+add_dependencies(canopy_fixture world_content_fixture)
+add_dependencies(world_content_kit_test canopy_fixture)
 target_compile_definitions(world_content_kit_test PRIVATE
     LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}" KIT_FIXTURE_DIR="${kit_fixture_dir}")
 target_include_directories(world_content_kit_test PRIVATE ../src ../src/luminumbra_client)
 target_include_directories(world_content_kit_test SYSTEM PRIVATE ../vendor/cgltf)
-target_link_libraries(world_content_kit_test PRIVATE gtest nlohmann_json luminumbra_common
+target_link_libraries(world_content_kit_test PRIVATE gtest nlohmann_json luminumbra_common glad
     miniaudio glm spdlog::spdlog)
 luminumbra_configure_first_party_target(world_content_kit_test)
 add_test(NAME WorldContentKit COMMAND world_content_kit_test)

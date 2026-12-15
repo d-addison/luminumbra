@@ -1625,6 +1625,20 @@
       "source": "Luminumbra test fixtures"
     },
     {
+      "bytes": 1085,
+      "license": "MIT",
+      "path": "test/fixtures/world_content/canopy.json",
+      "sha256": "a448afd8f6b196eb9d0c8b3ff7977bd23d60682258774188aab662d791e7e01d",
+      "source": "Luminumbra test fixtures"
+    },
+    {
+      "bytes": 4656,
+      "license": "MIT",
+      "path": "test/fixtures/world_content/make_canopy.py",
+      "sha256": "660f4505b2aeb19e92bc91a7406b40b8432bd38d9f9be2dec5ce584b68d6bcd8",
+      "source": "Luminumbra test fixtures"
+    },
+    {
       "bytes": 1593,
       "license": "MIT",
       "path": "test/fixtures/world_content/make_glbs.py",
