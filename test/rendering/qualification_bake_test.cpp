@@ -55,7 +55,8 @@ TEST_P(QualificationBake, MeasuredEditCommitsAndBakesEveryTier) {
         }
     }
     const auto edit_frame = 399u + static_cast<unsigned>(script.actions.back().tick);
-    const auto frame = 399u + static_cast<unsigned>(*script.commit_and_bake);
+    ASSERT_TRUE(script.commit_and_bake.has_value());
+    const auto frame = 399u + static_cast<unsigned>(script.commit_and_bake.value());
     const auto result = Measurement::qualification_checkpoint(
         session, script, edit_frame, frame, World::FarCaveMode::BandLimited);
     EXPECT_EQ(result.at("committed"), true);
