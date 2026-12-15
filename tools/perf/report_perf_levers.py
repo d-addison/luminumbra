@@ -1,4 +1,9 @@
-"""Validate a perf_lever_timing sweep and report paired off-minus-on pass costs."""
+"""Validate a perf_lever_timing sweep and report paired off-minus-on pass costs.
+
+The regressions object maps each lever to the clocks with a wholly negative
+band. Exit 1 indicates a regression or refused attribution, and exit 2
+indicates invalid input. Exit 1 still includes every attributed delta.
+"""
 
 import argparse
 import json
@@ -112,17 +117,23 @@ def summarize(report):
     pairs = paired_runs(report)
     result = {"schema": "luminumbra.perf_lever_deltas.v1", "rounds": len(pairs),
               "method": "off minus on, median and range of paired path means (ms/frame)",
-              "levers": {}, "refused": {}}
+              "levers": {}, "refused": {}, "regressions": {}}
     for lever, name in PASSES.items():
         try:
             for arms in pairs:
                 prove(name, arms[""], arms[lever])
             entry = {"pass": name}
+            regressions = []
             for clock in ("cpu_ms", "gpu_ms"):
                 deltas = [mean_ms(arms[lever], name, clock) - mean_ms(arms[""], name, clock)
                           for arms in pairs]
-                entry[clock] = {"delta": median(deltas), "band": [min(deltas), max(deltas)]}
+                upper = max(deltas)
+                entry[clock] = {"delta": median(deltas), "band": [min(deltas), upper]}
+                if upper < 0:
+                    regressions.append(clock)
             result["levers"][lever] = entry
+            if regressions:
+                result["regressions"][lever] = regressions
         except ValueError as error:
             result["refused"][lever] = str(error)
     return result
@@ -306,7 +317,7 @@ def main(argv=None):
         print(f"Invalid timing report: {error}", file=sys.stderr)
         return 2
     print(json.dumps(result, indent=2, allow_nan=False))
-    return int(bool(result["refused"]))
+    return int(bool(result["refused"] or result["regressions"]))
 
 
 if __name__ == "__main__":

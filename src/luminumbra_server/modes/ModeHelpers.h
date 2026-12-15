@@ -60,7 +60,8 @@ std::string ScheduledWorkloadRefusal(const ServerCliOptions& options,
 // Refuses invalid or unmatched identities before playback can create a world.
 std::optional<Luminumbra::Server::ServerWorldRunnerConfig>
 ReplayRunnerConfigFrom(const ServerCliOptions& options,
-                       const Luminumbra::Replay::ReplayHeader& header);
+                       const Luminumbra::Replay::ReplayHeader& header,
+                       Luminumbra::Replay::ConfigurationRefusal* refusal = nullptr);
 std::uint32_t ExpectedNetworkClients(const ServerCliOptions& options);
 std::uint32_t LocalNetworkPlayerId(const ServerCliOptions& options);
 bool ResolveNetworkClientPort(std::uint16_t base_port,

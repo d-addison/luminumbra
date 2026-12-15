@@ -64,6 +64,8 @@ struct ReadbackDriver {
     PFNGLCOPYBUFFERSUBDATAPROC copy = nullptr;
     unsigned int copies = 0;
     GLsizeiptr bytes = 0;
+    PFNGLTEXSUBIMAGE2DPROC upload = nullptr;
+    unsigned int uploads = 0;
 };
 
 ReadbackDriver& Driver() {
@@ -91,6 +93,23 @@ void APIENTRY CopyReadback(GLenum source,
         return;
     }
     copy_buffer(source, destination, source_offset, destination_offset, bytes);
+}
+
+void APIENTRY RecordSkyUpload(GLenum target,
+                              GLint level,
+                              GLint x,
+                              GLint y,
+                              GLsizei width,
+                              GLsizei height,
+                              GLenum format,
+                              GLenum type,
+                              const void* pixels) {
+    ++Driver().uploads;
+    GLint unpack_buffer = 0;
+    glGetIntegerv(GL_PIXEL_UNPACK_BUFFER_BINDING, &unpack_buffer);
+    EXPECT_NE(unpack_buffer, 0);
+    EXPECT_EQ(pixels, nullptr);
+    Driver().upload(target, level, x, y, width, height, format, type, pixels);
 }
 
 GLsync APIENTRY RejectFence(GLenum, GLbitfield) {
@@ -371,8 +390,10 @@ TEST_F(SkyAtmosphereLutGl, DeferredReadbackPublishesIdenticalBytesOnlyOnSignal) 
     }
     lut.set_gpu_skyview_enabled(true);
     Driver().copy = glad_glCopyBufferSubData;
+    Driver().upload = glad_glTexSubImage2D;
     const ScopedGlEntry<PFNGLCOPYBUFFERSUBDATAPROC> copy(glad_glCopyBufferSubData, CopyReadback);
     const ScopedGlEntry<PFNGLCLIENTWAITSYNCPROC> poll(glad_glClientWaitSync, PollReadback);
+    const ScopedGlEntry<PFNGLTEXSUBIMAGE2DPROC> upload(glad_glTexSubImage2D, RecordSkyUpload);
     constexpr auto deferred = SkyAtmosphereLut::Publication::Deferred;
     double refresh_cost = -1.0;
     EXPECT_FALSE(lut.refresh_sky_view(dusk, &refresh_cost, deferred));
@@ -391,6 +412,7 @@ TEST_F(SkyAtmosphereLutGl, DeferredReadbackPublishesIdenticalBytesOnlyOnSignal) 
     }
     EXPECT_EQ(Driver().checks, 4u);
     EXPECT_EQ(Driver().copies, 1u);
+    EXPECT_EQ(Driver().uploads, 0u);
     // Complete the real copy outside the call under test. The fake driver then
     // exposes its signal without waiting inside the refresh.
     glFinish();
@@ -400,6 +422,10 @@ TEST_F(SkyAtmosphereLutGl, DeferredReadbackPublishesIdenticalBytesOnlyOnSignal) 
     EXPECT_NE(refresh_cost, -1.0);
     EXPECT_EQ(Driver().checks, 5u);
     EXPECT_EQ(Driver().copies, 1u);
+    EXPECT_EQ(Driver().uploads, 1u);
+    GLint unpack_buffer = -1;
+    glGetIntegerv(GL_PIXEL_UNPACK_BUFFER_BINDING, &unpack_buffer);
+    EXPECT_EQ(unpack_buffer, 0);
     EXPECT_EQ(lut.sky_view_sun_dir(), reference.sky_view_sun_dir());
     EXPECT_EQ(lut.sky_ambient(), reference.sky_ambient());
     EXPECT_EQ(Pixels(lut), Pixels(reference));
@@ -412,6 +438,7 @@ TEST_F(SkyAtmosphereLutGl, DeferredReadbackPublishesIdenticalBytesOnlyOnSignal) 
     Driver().status = GL_ALREADY_SIGNALED;
     ASSERT_TRUE(lut.refresh_sky_view(noon, nullptr, deferred));
     EXPECT_EQ(lut.sky_view_sun_dir(), noon);
+    EXPECT_EQ(Driver().uploads, 2u);
 }
 
 TEST_F(SkyAtmosphereLutGl, DeferredWaitFailureFallsBackForSubmittedInput) {

@@ -66,6 +66,11 @@ endif()
 luminumbra_baseline_startup("${CMAKE_CURRENT_SOURCE_DIR}/station_discovery.cpp")
 
 # CPU-only geometric diagnostics; placement computation has no graphics dependencies.
+add_library(world_anomaly_checks STATIC WorldAnomalyChecks.cpp)
+target_link_libraries(world_anomaly_checks PUBLIC luminumbra_common)
+luminumbra_configure_first_party_target(world_anomaly_checks)
+luminumbra_pin_fp_determinism(world_anomaly_checks)
+
 add_executable(luminumbra_world_anomaly_sweep
     world_anomaly_sweep.cpp
     HydroDomain.cpp
@@ -73,7 +78,7 @@ add_executable(luminumbra_world_anomaly_sweep
 )
 target_include_directories(luminumbra_world_anomaly_sweep PRIVATE
     ../src ../src/luminumbra_client)
-target_link_libraries(luminumbra_world_anomaly_sweep PRIVATE luminumbra_common)
+target_link_libraries(luminumbra_world_anomaly_sweep PRIVATE world_anomaly_checks)
 luminumbra_configure_first_party_target(luminumbra_world_anomaly_sweep)
 luminumbra_pin_fp_determinism(luminumbra_world_anomaly_sweep)
 if(MINGW)

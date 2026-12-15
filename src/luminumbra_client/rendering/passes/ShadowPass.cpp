@@ -261,6 +261,7 @@ void ShadowPass::CallerState::Restore() const {
 std::array<TerrainSubmitStats, ShadowMap::CASCADE_COUNT>
 ShadowPass::execute_external(const RenderContext& ctx, const ShadowPassInput& input) {
     LUMIN_PROFILE_ZONE_N("GL ShadowPass.execute_external");
+    PassGl::ScopedDebugMarker group("shadow");
     return execute(ctx, input, CallerState::QueryExternal());
 }
 
