@@ -45,7 +45,8 @@ TEST(FarHorizonStations, ManifestAppendsAbsolutePosesAfterFixedViews) {
     EXPECT_EQ(extra.name, "cave-1");
     EXPECT_EQ(extra.kind, "deep-interior");
     ASSERT_TRUE(extra.position);
-    EXPECT_EQ(extra.position.value(), (std::array<double, 3>{4, -48, -8}));
+    EXPECT_EQ(extra.position.value_or(std::array<double, 3>{}),
+              (std::array<double, 3>{4, -48, -8}));
     EXPECT_EQ(extra.yaw_degrees, -90);
 }
 
