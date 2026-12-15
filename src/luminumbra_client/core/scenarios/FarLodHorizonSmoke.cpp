@@ -21,6 +21,7 @@
 #include "luminumbra_common/systems/SHIELD_WorldSystem.h"
 #include "luminumbra_common/systems/WeatherSystem.h"
 #include "luminumbra_common/systems/WindFieldSystem.h"
+#include "luminumbra_common/world/FarTierTable.h"
 #include "luminumbra_common/world/FarWantedSet.h"
 #include "luminumbra_common/world/GameSession.h"
 #include "luminumbra_common/world/WorldStreamingState.h"
@@ -157,33 +158,26 @@ bool ProjectWorldPointToScreenRow(const Luminumbra::Rendering::Camera& camera,
 
 } // namespace
 
-std::vector<FarLodHorizonStation> BuildFarLodHorizonStations() {
-    // Four eye-level yaw stations spanning the boundary ring in every
-    // direction, plus an elevated station looking down across the boundary
-    // (the band ROI is widest there).
-    return {
-        {"eye_yaw_000", 0.0f, 0.0f, 1.8f},
-        {"eye_yaw_090", 90.0f, 0.0f, 1.8f},
-        {"eye_yaw_180", 180.0f, 0.0f, 1.8f},
-        {"eye_yaw_270", 270.0f, 0.0f, 1.8f},
-        {"elevated", 45.0f, -20.0f, 80.0f},
-    };
-}
-
 void ApplyFarLodHorizonCamera(Luminumbra::world::GameSession* game_session,
                               Luminumbra::Rendering::Camera* camera,
                               const FarLodHorizonStation& station) {
     if (!camera || !game_session || !game_session->GetWorldSystem()) {
         return;
     }
-    const Luminumbra::Vec3 spawn = game_session->GetMetadata().spawnPoint;
-    const float terrain_height =
-        game_session->GetWorldSystem()->GetTerrainHeightAt(spawn.x, spawn.z);
-    camera->Position =
-        Luminumbra::Vec3(spawn.x, terrain_height + station.eye_height_meters, spawn.z);
+    if (station.position) {
+        const auto& xyz = station.position.value();
+        camera->Position = Luminumbra::Vec3(
+            static_cast<float>(xyz[0]), static_cast<float>(xyz[1]), static_cast<float>(xyz[2]));
+    } else {
+        const Luminumbra::Vec3 spawn = game_session->GetMetadata().spawnPoint;
+        const float terrain_height =
+            game_session->GetWorldSystem()->GetTerrainHeightAt(spawn.x, spawn.z);
+        camera->Position =
+            Luminumbra::Vec3(spawn.x, terrain_height + station.eye_height_meters, spawn.z);
+    }
     camera->Zoom = 60.0f;
-    camera->Yaw = station.yaw_degrees;
-    camera->Pitch = station.pitch_degrees;
+    camera->Yaw = static_cast<float>(station.yaw_degrees);
+    camera->Pitch = static_cast<float>(station.pitch_degrees);
     camera->updateCameraVectors();
 }
 
@@ -707,8 +701,7 @@ WriteLegacyFarLodHorizonAnalysis(const std::filesystem::path& artifact_dir,
                  {"evictions_total", capture.evictions_total},
                  {"pending_depth", capture.pending_depth},
              }},
-            //  resolved eye WORLD position at capture (confirms all stations share
-            // one XZ so the wanted ring is identical; only yaw/pitch/height differ).
+            // Resolved eye position at capture.
             {"camera",
              {
                  {"world_x", capture.camera_world_x},
@@ -920,7 +913,8 @@ void WriteFarLodHorizonAnalysis(const std::filesystem::path& artifact_dir,
                                 double baseline_gbuffer_gpu_ms,
                                 double far_gbuffer_gpu_ms,
                                 bool gpu_timers_supported,
-                                bool enforce_sky_ratio) {
+                                bool enforce_sky_ratio,
+                                std::uint32_t world_seed) {
     const auto mode = captures.empty() ? Luminumbra::Rendering::FarWorldMode::Legacy
                                        : captures.back().far_world.selection.effective;
     // V1 is exclusively historical Legacy evidence, including refused requests.
@@ -971,6 +965,7 @@ void WriteFarLodHorizonAnalysis(const std::filesystem::path& artifact_dir,
         }
         nlohmann::json row = {
             {"name", capture.station.name},
+            {"kind", capture.station.kind},
             {"camera",
              {{"world_x", capture.camera_world_x},
               {"world_y", capture.camera_world_y},
@@ -988,6 +983,26 @@ void WriteFarLodHorizonAnalysis(const std::filesystem::path& artifact_dir,
               {"expected_by_tier", counts},
               {"resident_tiles", resident_tiles},
               {"stale_tiles", stale}}}};
+        if (capture.station.position) {
+            const auto& xyz = capture.station.position.value();
+            row["requested_pose"] = {{"x", xyz[0]},
+                                     {"y", xyz[1]},
+                                     {"z", xyz[2]},
+                                     {"yaw", capture.station.yaw_degrees},
+                                     {"pitch", capture.station.pitch_degrees}};
+        }
+        if (capture.station.kind == "horizon-16km") {
+            row["horizon_control"] = {
+                {"radius_m", Luminumbra::World::kFarOuterRadiusMeters},
+                {"below_horizon_pixels", capture.sky.below_horizon_pixels},
+                {"below_horizon_sky_pixels", capture.sky.below_horizon_sky_pixels},
+                {"void_cluster_count", capture.sky.void_cluster_count},
+                {"band_resolved", capture.boundary.band_resolved},
+                {"band_pixels", capture.boundary.band_pixels},
+                {"band_sky_pixels", capture.boundary.band_sky_pixels},
+                {"band_void_cluster_count", capture.boundary.void_cluster_count},
+                {"far_attributable_sliver_px", capture.far_attributable_sliver_px}};
+        }
         if (fw.selection.effective == Luminumbra::Rendering::FarWorldMode::Legacy)
             row["legacy"] = {{"regions_wanted", capture.regions_wanted},
                              {"regions_resident", capture.regions_resident},
@@ -1000,6 +1015,7 @@ void WriteFarLodHorizonAnalysis(const std::filesystem::path& artifact_dir,
     nlohmann::json oracle = {
         {"schema", "luminumbra.farlod_horizon.v2"},
         {"world_preset", world_preset},
+        {"world_seed", world_seed},
         {"mode", Luminumbra::Rendering::FarWorldModeName(mode)},
         {"ladder_checked", mode == Luminumbra::Rendering::FarWorldMode::Ladder},
         {"expected_stations", expected_station_count},
