@@ -1066,8 +1066,18 @@ class PixelDefectTests(unittest.TestCase):
         self.assertGreaterEqual(self.flags([dots], 30)['frames'][0]['bright_speck_per_megapixel'], 80)
         self.assertNotIn('BRIGHT_SPECKS', self.flags([dots], 30, rain_intensity=0.5)['flags'])
         self.assertNotIn('BRIGHT_SPECKS', self.flags([dots], 30, weather_intensity=0.4)['flags'])
+        # Weather can clear while the last precipitation particles are still visible.
+        clearing = self.flags([dots], 30, precipitation_particles=12)
+        self.assertNotIn('BRIGHT_SPECKS', clearing['flags'])
+        self.assertIsNone(clearing['frames'][0]['bright_speck_per_megapixel'])
+        self.assertIn('BRIGHT_SPECKS', self.flags([dots], 30, precipitation_particles=0)['flags'])
         self.assertNotIn('BRIGHT_SPECKS', self.flags([tfd.clean_scene()], 30)['flags'])
         self.assertIn('BRIGHT_SPECKS', tc.HARD_FLAGS)
+
+    def test_invalid_particle_count_cannot_silence_speck_check(self):
+        for value in (-1, 0.5, True, None, "0"):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "precipitation_particles"):
+                self.flags([image(120)], 30, precipitation_particles=value)
 
     def test_snow_streaks_need_snow_weather_without_rain(self):
         streaks = tfd.with_streaks(tfd.clean_scene())
@@ -1084,14 +1094,18 @@ class PixelDefectTests(unittest.TestCase):
 
     def test_dusk_fog_wedge_needs_low_sun(self):
         wedge = tfd.with_fog_wedge(tfd.fog_scene())
-        self.assertIn('DUSK_FOG_WEDGE', self.flags([wedge], 3)['flags'])
+        report = self.flags([wedge], 3)
+        self.assertIn('DUSK_FOG_WEDGE', report['flags'])
+        self.assertIsNotNone(report['frames'][0]['dusk_fog_wedge']['bbox'])
         self.assertNotIn('DUSK_FOG_WEDGE', self.flags([wedge], 40)['flags'])
         self.assertNotIn('DUSK_FOG_WEDGE', self.flags([tfd.fog_scene()], 3)['flags'])
         self.assertIn('DUSK_FOG_WEDGE', tc.HARD_FLAGS)
 
     def test_orange_canopy_shadow_needs_high_sun(self):
         shaded = tfd.shaded_scene((72, 44, 20))
-        self.assertIn('CANOPY_SHADOW_ORANGE', self.flags([shaded], 45)['flags'])
+        report = self.flags([shaded], 45)
+        self.assertIn('CANOPY_SHADOW_ORANGE', report['flags'])
+        self.assertTrue(report['frames'][0]['canopy_shadow']['detected'])
         self.assertNotIn('CANOPY_SHADOW_ORANGE', self.flags([shaded], 4)['flags'])
         self.assertNotIn('CANOPY_SHADOW_ORANGE', self.flags([tfd.shaded_scene((46, 58, 66))], 45)['flags'])
         self.assertIn('CANOPY_SHADOW_ORANGE', tc.HARD_FLAGS)

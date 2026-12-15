@@ -223,10 +223,11 @@ deadlines. Missing, stale, fallback and unevaluated cells cannot pass.
   coverage in `tools/ci/acceptance/rows/em.clock-ledger-pages.json`,
   `tools/ci/acceptance/rows/em.edits-far-authority.json` and
   `tools/ci/acceptance/rows/em.snapshot-commit.json`.
-  Retain the 90-tick `Test-MovingResidency` smoke in the same frontier script.
-  [#2228](https://github.com/d-addison/luminumbra/issues/2228) requires a 20 km
-  route with eviction, re-entry, equal final authority hashes and an altered-state
-  control. Also require N-save-load-K versus N+K with negative controls,
+  The [headless 20 km route](@ref far-world-drift) covers eviction, re-entry,
+  paired authority hashes and an altered-state control for
+  [#2228](https://github.com/d-addison/luminumbra/issues/2228).
+  Retain the 90-tick `Test-MovingResidency` smoke in the frontier script.
+  Also require N-save-load-K versus N+K with negative controls,
   replay and lockstep checkpoint equality, and feature-off compatibility.
 - **Simulation budgets and diagnostics.** The 600-tick work limits for
   default, mountains and archipelago remain pinned in

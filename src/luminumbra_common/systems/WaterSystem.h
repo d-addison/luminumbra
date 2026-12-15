@@ -429,9 +429,7 @@ private:
     void inject_water_sources(entt::registry& registry, bool deterministic_authority);
 
     std::vector<std::shared_ptr<HighWaterSeedInputs>>
-    prepare_high_water_seed_inputs(std::span<Chunk* const> to_init,
-                                   bool defer_fallback,
-                                   std::span<const std::vector<float>> terrain);
+    prepare_high_water_seed_inputs(std::span<Chunk* const> to_init);
     void initialize_water_chunks(std::span<Chunk* const> to_init, bool deterministic_authority);
     void seed_chunk_water(Chunk* chunk,
                           std::span<const float> terrain,

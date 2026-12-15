@@ -151,9 +151,12 @@ std::string ScheduledWorkloadRefusal(const ServerCliOptions& options,
 
 std::optional<Luminumbra::Server::ServerWorldRunnerConfig>
 ReplayRunnerConfigFrom(const ServerCliOptions& options,
-                       const Luminumbra::Replay::ReplayHeader& header) {
+                       const Luminumbra::Replay::ReplayHeader& header,
+                       Luminumbra::Replay::ConfigurationRefusal* refusal) {
     namespace fs = std::filesystem;
     using Luminumbra::world::TerrainPresetUse;
+    if (refusal)
+        *refusal = Luminumbra::Replay::ConfigurationRefusal::IncompatibleConfiguration;
     if (!ScheduledWorkloadRefusal(options, header).empty())
         return std::nullopt;
     // Keep the new-world 4 KiB seed bound before hashing or replacing the input.
@@ -265,7 +268,8 @@ ReplayRunnerConfigFrom(const ServerCliOptions& options,
                 Luminumbra::Replay::ConfigurationMatches(
                     header,
                     identity_session.SystemConfigIdentity(Luminumbra::world::WorldCalendar{}),
-                    preset.preset_content_hash)) {
+                    preset.preset_content_hash,
+                    refusal)) {
                 config.preset_json_override = resolved.dump();
                 config.required_preset_content_hash = header.preset_content_hash;
                 return config;

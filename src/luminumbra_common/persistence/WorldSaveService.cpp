@@ -3,6 +3,7 @@
 #include "PublicationFilesystem.h"
 #include "RecoveryDurability.h"
 #include "RegionFileWriteGuard.h"
+#include "RegionWriteWatch.h"
 #include "ReplacementOutputFile.h"
 #include "WorldSaveEncoding.h"
 #include "ai/CreaturePersistence.h"
@@ -1982,6 +1983,14 @@ bool PublishProtectedMember(const std::filesystem::path& temp,
            WorldSaveService::durable_flush_directory(source_stage->directory, errors);
 }
 
+struct WrittenRegionDigest {
+    MemberDigest digest;
+    SavedInputFile::Version version{};
+    std::shared_ptr<detail::RegionWriteWatch> watch;
+    std::int64_t validation_started = 0;
+    std::uint64_t observation_revision = 0;
+};
+
 #if defined(_WIN32)
 
 std::string WindowsErrorMessage(DWORD error) {
@@ -1994,9 +2003,7 @@ bool WriteDurableRegionTemp(const std::filesystem::path& destination,
                             std::vector<std::string>* errors,
                             CreatedWorldArtifacts* artifacts = nullptr,
                             WorldSaveService::ArtifactIdentity* identity = nullptr,
-                            SavedInputFile::Version* written_version = nullptr) {
-    if (written_version)
-        *written_version = {};
+                            WrittenRegionDigest* written_region = nullptr) {
     LUMIN_PROFILE_ZONE_N("File save write");
     // At most one probe per path component, plus 128 occupied temporary names.
     auto staging = destination;
@@ -2081,7 +2088,7 @@ bool WriteDurableRegionTemp(const std::filesystem::path& destination,
     }
 
     bool stable_write_time = false;
-    if (written_version) {
+    if (written_region) {
         // Win32 can defer automatic last-write updates until the write handle
         // closes. Set the completed write time while the staging file is still
         // exclusive so that its version can be verified again after close.
@@ -2099,8 +2106,10 @@ bool WriteDurableRegionTemp(const std::filesystem::path& destination,
                      WindowsErrorMessage(error));
         return false;
     }
-    if (stable_write_time && !SavedInputFile::native_version(file, *written_version))
-        *written_version = {};
+    if (stable_write_time && SavedInputFile::native_version(file, written_region->version)) {
+        if (!written_region->watch->arm(file))
+            written_region->watch.reset();
+    }
     if (identity) {
         BY_HANDLE_FILE_INFORMATION info{};
         if (!::GetFileInformationByHandle(file, &info) ||
@@ -2229,9 +2238,7 @@ bool WriteDurableRegionTemp(const std::filesystem::path& destination,
                             std::vector<std::string>* errors,
                             CreatedWorldArtifacts* artifacts = nullptr,
                             WorldSaveService::ArtifactIdentity* identity = nullptr,
-                            SavedInputFile::Version* written_version = nullptr) {
-    if (written_version)
-        *written_version = {};
+                            WrittenRegionDigest* written_region = nullptr) {
     LUMIN_PROFILE_ZONE_N("File save write");
     // At most one probe per path component, plus 128 occupied temporary names.
     auto staging = destination;
@@ -2245,6 +2252,8 @@ bool WriteDurableRegionTemp(const std::filesystem::path& destination,
             try {
                 if (artifacts)
                     artifacts->file_created(out_temp, file);
+                if (written_region && !written_region->watch->arm(file))
+                    written_region->watch.reset();
                 report_snapshot_step("crash-staging-created", out_temp);
             } catch (...) {
                 ::close(file);
@@ -2298,9 +2307,9 @@ bool WriteDurableRegionTemp(const std::filesystem::path& destination,
             return false;
         }
         offset += static_cast<std::size_t>(written);
-        if (written_version && offset == bytes.size() &&
-            !SavedInputFile::native_version(file, *written_version))
-            *written_version = {};
+        if (written_region && offset == bytes.size() &&
+            !SavedInputFile::native_version(file, written_region->version))
+            written_region->version = {};
         try {
             report_snapshot_step("crash-staging-written", out_temp);
         } catch (...) {
@@ -2505,13 +2514,6 @@ WorldSaveService::SaveFactsScope*& ActiveFacts() {
     return active;
 }
 
-struct WrittenRegionDigest {
-    MemberDigest digest;
-    SavedInputFile::Version version{};
-    std::int64_t validation_started = 0;
-    std::uint64_t observation_revision = 0;
-};
-
 class MemberPublicationBatch {
 public:
     explicit MemberPublicationBatch(bool enabled = true)
@@ -2627,7 +2629,8 @@ bool ReplaceMember(const std::filesystem::path& temp,
                                                      written->digest,
                                                      version,
                                                      written->validation_started,
-                                                     written->observation_revision);
+                                                     written->observation_revision,
+                                                     written->watch);
         }
     }
     report_snapshot_step("after-replace", destination);
@@ -3454,6 +3457,8 @@ bool WriteRegionFile(const std::filesystem::path& path,
     }
     const bool admitted =
         active && DigestRegionRecords(path, records, written.digest, admission_error);
+    if (admitted)
+        written.watch = std::make_shared<detail::RegionWriteWatch>();
     std::filesystem::path temp_path;
     const auto staging = WorldSaveService::region_staging_path(path);
     if (reclaim_staging) {
@@ -3462,13 +3467,8 @@ bool WriteRegionFile(const std::filesystem::path& path,
         else
             ReclaimAbandonedStaging(staging);
     }
-    if (!WriteDurableRegionTemp(staging,
-                                bytes,
-                                temp_path,
-                                errors,
-                                nullptr,
-                                nullptr,
-                                admitted ? &written.version : nullptr)) {
+    if (!WriteDurableRegionTemp(
+            staging, bytes, temp_path, errors, nullptr, nullptr, admitted ? &written : nullptr)) {
         return false;
     }
 

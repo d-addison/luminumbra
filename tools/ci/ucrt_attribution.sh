@@ -18,6 +18,7 @@ readonly PREFIX="${MSYSTEM_PREFIX:-/ucrt64}"
 readonly PERF_FILTER="InitialWorldLoadingPerfTest.MeasuresSurfaceHorizonPrep"
 readonly CACHE_DIR="build/pkg-cache"
 readonly BASELINE_DIR="$CACHE_DIR/baseline"
+readonly MODE="${1:-}"
 readonly DIAG_DIR="diag"
 readonly ROWS_FILE="$DIAG_DIR/rows.md"
 readonly SUMMARY_FILE="$DIAG_DIR/summary.md"
@@ -335,8 +336,13 @@ ensure_no_build_descendants() {
 # status unchanged, so a timeout (124/137) stays visible to the caller.
 fetch_url() {
     local url="$1" dest="$2" rc=0
+    if [[ "$MODE" == --cached ]]; then
+        [[ -s "$dest" ]] || { echo "missing cached cohort file: $dest" >&2; return 1; }
+        return 0
+    fi
     bounded curl -fsSL --retry 3 -o "$dest.part" "$url" || rc=$?
     if (( rc != 0 )); then
+        echo "error: failed retrieving file $url" >&2
         rm -f "$dest.part"
         return "$rc"
     fi
@@ -690,7 +696,11 @@ run_cell() {
         bounded python -I -B tools/ci/rmlui_source.py init --root "$bdir" > "$dir/configure.log" 2>&1 || rc=$?
     fi
     if (( rc == 0 )); then
-        bounded cmake --preset release "-DPython3_EXECUTABLE=$(python -I -B -c 'import sys; print(sys.executable)')" -B "$bdir" >> "$dir/configure.log" 2>&1 || rc=$?
+        local -a init=()
+        if [[ "$MODE" == --cached ]]; then
+            init=(-C scratch/offline-init.cmake)
+        fi
+        bounded cmake --preset release "-DPython3_EXECUTABLE=$(python -I -B -c 'import sys; print(sys.executable)')" "${init[@]}" -B "$bdir" >> "$dir/configure.log" 2>&1 || rc=$?
     fi
     if (( rc != 0 )); then
         finish_cell "$dir" "$(op_failure_status "$rc" BUILD_FAILED)" || return 1
@@ -856,6 +866,19 @@ main() {
             exit 2
         fi
     done
+    # Populate the cache without changing the installed toolchain. The normal
+    # run records its own baseline and pacman still verifies each transaction.
+    if [[ "$MODE" == --stage-packages ]]; then
+        local name
+        record_baseline
+        stage_baseline
+        for name in "${CRT_NAMES[@]}" "${GCC_NAMES[@]}"; do
+            if [[ -n "${BASELINE_VERSION[$name]:-}" ]]; then
+                package_path downgrade "$name" "${CRT_DOWNGRADE[$name]:-${GCC_DOWNGRADE[$name]}}" >/dev/null
+            fi
+        done
+        return 0
+    fi
     trap finalize EXIT
     trap 'exit 143' TERM
     trap 'exit 130' INT

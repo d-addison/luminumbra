@@ -880,5 +880,214 @@ class FarBudgetReceiptContract(unittest.TestCase):
                 tool.load_receipt(path)
 
 
+class ExpandedReceiptContract(unittest.TestCase):
+    revision = "1" * 40
+
+    def setUp(self):
+        storage = tempfile.TemporaryDirectory()
+        self.addCleanup(storage.cleanup)
+        self.root = Path(storage.name)
+        self.budget = tool._budget_tools()
+        gates = str(Path(tool.__file__).resolve().parents[1] / "gates")
+        path = mock.patch.object(sys, "path", [gates, *sys.path])
+        path.start()
+        self.addCleanup(path.stop)
+        from test_far_budget import receipt_evidence, synthetic_receipt_measurements
+        from test_run_qualification import (
+            MATRIX_PATH, confirmed_matrix, matrix_lib, passing_results, placeholder_bindings, rq,
+        )
+
+        render_matrix = confirmed_matrix(matrix_lib.load_matrix(MATRIX_PATH))
+        for context in (placeholder_bindings(),
+                        mock.patch.object(matrix_lib, "load_matrix", return_value=render_matrix)):
+            context.__enter__()
+            self.addCleanup(context.__exit__, None, None, None)
+        matrix, self.approval, section, _, checked = receipt_evidence(self.root)
+        measurements = synthetic_receipt_measurements(matrix, checked)
+        measurements.__enter__()
+        self.addCleanup(measurements.__exit__, None, None, None)
+        self.legacy = valid_receipt()
+        for item in self.legacy["sections"].values():
+            self.write(item["evidence"], {})
+        self.receipt = copy.deepcopy(self.legacy)
+        self.receipt.update(schema="luminumbra.v03_acceptance.v3", release="v0.3.4",
+                            revision=self.revision)
+        self.receipt["sections"].update(
+            far_budget=section,
+            far_coverage={"status": "pass", "evidence": "coverage.json"},
+            simulation_budget={"status": "pass", "evidence": "sim-check.json",
+                               "capture": "simulation/capture.json"},
+        )
+        results = passing_results(render_matrix)
+        for record in results:
+            record["verdict"]["floor"].update(limit_ms=rq.render_budget.FLOOR_MS, p99_ms=12.0)
+            record["distribution"] = {"frame_wall_ms": {"p99": 12.0}}
+            record["client"].update(build_revision=self.revision,
+                                    build_manifest_sha256=self.approval["build_manifest_sha256"],
+                                    systems_config_sha256=self.approval["systems_config_sha256"])
+        self.render = rq.aggregate(render_matrix, results, partial=False,
+                                   declared_refresh={"3440x1440": 60})
+        self.assertTrue(self.render["render_floor_qualified"])
+        self.write_render()
+        self.coverage = {
+            "schema": "luminumbra.far_ladder_coverage.v1", "revision": self.revision,
+            **{key: self.approval[key] for key in
+               ("client_sha256", "build_manifest_sha256", "systems_config_sha256")},
+            "worlds": {},
+        }
+        for preset in ("default", "mountains", "archipelago", "cave_dense"):
+            self.write_coverage(preset)
+        self.write_simulation()
+
+    def write(self, name, document):
+        path = self.root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        payload = self.budget.canonical(document)
+        path.write_bytes(payload)
+        return {"path": name, "sha256": self.budget.digest(payload)}
+
+    def write_render(self):
+        self.write(self.receipt["sections"]["render_qualification"]["evidence"], self.render)
+
+    def write_coverage(self, preset, *, legacy=False):
+        from test_far_ladder_oracle import required_station_fixture, SessionValidatorTests
+        artifact = required_station_fixture("legacy" if legacy else "ladder")
+        if not legacy:
+            snapshot = SessionValidatorTests.session()["stations"][0]["snapshot"]
+            for row in artifact["stations"]:
+                row["snapshot"] = dict(copy.deepcopy(snapshot),
+                                       camera=list(row["snapshot"]["camera"]),
+                                       frame_id=row["snapshot"]["frame_id"])
+        artifact["world_preset"] = preset
+        self.coverage["worlds"][preset] = self.write(f"horizon/{preset}.json", artifact)
+        self.write("coverage.json", self.coverage)
+
+    def write_simulation(self):
+        import check_sim_budgets as checker
+        import sim_budget_io
+        from resolved_fixture import resolved_fixture_hash
+        from test_sim_budget_gate import artifact_for
+
+        root = Path(tool.__file__).resolve().parents[2]
+        baseline = checker.load_budgets(root / "tools/perf/baselines/sim-budgets.json")
+        ticks = baseline["identity"]["ticks"]
+        self.sim_manifest = {
+            "schema": "luminumbra.sim_budget_capture.v1", "revision": self.revision,
+            "source_dirty": False, "binary_sha256": "e" * 64,
+            "fixture_hash": resolved_fixture_hash(root), "seed": "1337", "ticks": ticks,
+            "surface_radius": 1, "collision_radius": 1, "runs": [],
+        }
+        for preset, budget in baseline["presets"].items():
+            data = artifact_for(preset, ticks, 0)
+            for stage in data["sim_budget"]["stages"]:
+                name = stage["name"]
+                if budget["stages"][name]["expect_inactive"]:
+                    stage.update(samples=0, work_total=0, work_trace=[], duration_ms=None)
+                elif name in ("wind_weather", "creatures", "plants", "scent"):
+                    stage.update(samples=ticks, work_total=ticks,
+                                 work_trace=[{"tick": tick, "work": 1}
+                                             for tick in range(1, ticks + 1)],
+                                 duration_ms={"p50": 0, "p95": 0, "p99": 0, "maximum": 0})
+            self.write(f"simulation/{preset}.json", data)
+            self.sim_manifest["runs"].append({"preset": preset, "artifact": f"{preset}.json"})
+        self.write("simulation/capture.json", self.sim_manifest)
+        capture = sim_budget_io.load_capture(self.root / "simulation")
+        report, code = checker.build_report(capture, baseline, require_complete=True)
+        self.assertEqual(code, 0, report)
+        self.write("sim-check.json", report)
+
+    def evaluate(self):
+        return tool.evaluate(self.receipt, self.root, budget_approval=self.approval,
+                             expected_revision=self.revision, require_version="v0.3.4")
+
+    def assert_refused(self, check_id, reason):
+        verdict = self.evaluate()
+        self.assertEqual(verdict["verdict"], "fail")
+        self.assertFalse(verdict["expanded_qualified"])
+        check = _check(verdict, check_id)
+        self.assertEqual(check["verdict"], "fail")
+        self.assertIn(reason, check["detail"])
+
+    def test_complete_expanded_receipt_passes(self):
+        self.write("receipt.json", self.receipt)
+        self.write("approval.json", self.approval)
+        code, out, err = _run([
+            str(self.root / "receipt.json"), "--require-version", "v0.3.4",
+            "--expected-revision", self.revision, "--budget-approval", str(self.root / "approval.json"),
+            "--verdict-out", str(self.root / "verdict.json"),
+        ])
+        self.assertEqual(code, tool.EXIT_PASS, out + err)
+        verdict = json.loads((self.root / "verdict.json").read_bytes())
+        self.assertEqual(verdict["verdict"], "pass", verdict)
+        self.assertTrue(verdict["expanded_qualified"])
+
+    def test_missing_ladder_coverage_refuses(self):
+        del self.coverage["worlds"]["cave_dense"]
+        self.write("coverage.json", self.coverage)
+        self.assert_refused("far_coverage", "missing_ladder_coverage")
+
+    def test_legacy_fallback_refuses(self):
+        self.write_coverage("default", legacy=True)
+        self.assert_refused("far_coverage", "legacy_far_mode_fallback")
+
+    def test_legacy_station_under_ladder_header_refuses(self):
+        path = self.coverage["worlds"]["default"]["path"]
+        artifact = json.loads((self.root / path).read_bytes())
+        artifact["stations"][-1]["snapshot"]["effective_mode"] = "legacy"
+        self.coverage["worlds"]["default"] = self.write(path, artifact)
+        self.write("coverage.json", self.coverage)
+        self.assert_refused("far_coverage", "legacy_far_mode_fallback")
+
+    def test_stale_revision_refuses(self):
+        self.sim_manifest["revision"] = "2" * 40
+        self.write("simulation/capture.json", self.sim_manifest)
+        self.assert_refused("simulation_budget", "stale_revision")
+
+    def test_unapproved_far_budget_limits_refuse(self):
+        limits_path = self.root / self.receipt["sections"]["far_budget"]["limits"]
+        limits = json.loads(limits_path.read_bytes())
+        limits["global_caps"]["resident_bytes"] += 1
+        limits_path.write_bytes(self.budget.canonical(limits))
+        self.assert_refused("far_budget", "unapproved_far_budget_limits")
+
+    def test_stale_ladder_manifest_refuses(self):
+        self.coverage["revision"] = "2" * 40
+        self.write("coverage.json", self.coverage)
+        self.assert_refused("far_coverage", "stale_revision")
+
+    def test_stale_render_cell_refuses(self):
+        self.render["cells"][-1]["client"]["build_revision"] = "2" * 40
+        self.write_render()
+        self.assert_refused("render_qualification", "stale_revision")
+
+    def test_unevaluated_render_cell_reported_as_pass_refuses(self):
+        self.render["cells"][-1]["state"] = "unevaluated"
+        self.write_render()
+        self.assert_refused("render_qualification", "unevaluated_render_cell")
+
+    def test_simulation_budget_rechecks_work_instead_of_reported_pass(self):
+        path = "simulation/default.json"
+        data = json.loads((self.root / path).read_bytes())
+        stage = next(stage for stage in data["sim_budget"]["stages"] if stage["name"] == "creatures")
+        stage["work_trace"][0]["work"] += 1000000
+        stage["work_total"] += 1000000
+        self.write(path, data)
+        self.assert_refused("simulation_budget", "production_simulation_budget_failed")
+
+    def test_historical_verdict_is_identical(self):
+        self.assertEqual(tool.evaluate(self.legacy, self.root), {
+            "schema": tool.VERDICT_SCHEMA, "verdict": "pass", "checks": [
+                {"id": name, "verdict": "pass", "detail": f"evidence: {section['evidence']}"}
+                for name, section in self.legacy["sections"].items()
+            ],
+        })
+
+    def test_expanded_gate_refuses_both_historical_schemas(self):
+        v2 = dict(self.receipt, schema="luminumbra.v03_acceptance.v2", release="v0.3.2")
+        for receipt in (self.legacy, v2):
+            with self.subTest(schema=receipt["schema"]), self.assertRaisesRegex(tool.InputError, "version 3"):
+                tool.evaluate(receipt, self.root, require_version="v0.3.4")
+
+
 if __name__ == "__main__":
     unittest.main()
