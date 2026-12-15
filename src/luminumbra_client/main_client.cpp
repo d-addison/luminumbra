@@ -129,7 +129,6 @@ __declspec(dllexport) extern const int AmdPowerXpressRequestHighPerformance = 1;
 #include "rendering/FoliageSurface.h" // Rendering::FoliageScatterContext / FoliageSurfaceQuery
 #include "rendering/FrameHealth.h" // auto frame-health anomaly verdict (black/unlit/blown), render-only
 #include "rendering/FrameScan.h" // framescan: deterministic what's-in-frame scan tool (render-only)
-#include "rendering/GlDebugOutput.h" // KHR_debug annotations; callback opt-in via LUMIN_GL_DEBUG
 #include "rendering/ImpostorBake.h"  //  far-field tree impostor atlas bake (render-only)
 #include "rendering/LightningBolt.h" // Deterministic bolt geometry.
 #include "rendering/LiveStrikeComposer.h"
@@ -151,6 +150,7 @@ __declspec(dllexport) extern const int AmdPowerXpressRequestHighPerformance = 1;
 #include "rendering/passes/PassGlHelpers.h"
 #include "rendering/passes/PlantProcgenPass.h" //  render-only procedural plant bake (flag-gated)
 #include "rendering/passes/WaterPass.h"
+#include "rendering/rhi/DebugOutput.h" // KHR_debug annotations; callback opt-in via LUMIN_GL_DEBUG
 #include "ui/GraphicsSettingsState.h"
 #include "ui/Rml_UIManager.h"
 #include "ui/core/UIDataStream.h"
@@ -2626,7 +2626,7 @@ int main(int argc, char* argv[]) {
     // KHR_debug driver-error/warning callback -> engine log, for finding GL issues. Env-gated
     // (LUMIN_GL_DEBUG=1) + default-OFF (synchronous debug output is slow); supersedes the old
     // LUMINUMBRA_DEBUG block. Also enables readable RenderDoc captures via debug groups/labels.
-    Luminumbra::Rendering::GlDebug::InstallGlDebugCallback();
+    Luminumbra::Rendering::Rhi::install_debug_output();
 
     int framebufferWidth, framebufferHeight;
     glfwGetFramebufferSize(window, &framebufferWidth, &framebufferHeight);

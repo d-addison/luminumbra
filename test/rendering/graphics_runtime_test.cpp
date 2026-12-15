@@ -61,7 +61,7 @@ protected:
         EXPECT_EQ(runtime.errors, expected.errors);
         EXPECT_EQ(runtime.warnings, expected.warnings);
         EXPECT_EQ(runtime.notifications, expected.notifications);
-        const auto rendering = GlDebug::GetGlDebugCounters();
+        const auto rendering = Rhi::debug_counters();
         EXPECT_EQ(rendering.total, runtime.messages);
         EXPECT_EQ(rendering.errors, runtime.errors);
         EXPECT_EQ(rendering.warnings, runtime.warnings);

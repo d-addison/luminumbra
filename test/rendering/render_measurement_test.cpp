@@ -61,6 +61,7 @@ struct FakeQueryState {
     std::map<std::uint32_t, std::uint64_t> timestamps;
 };
 struct FakeQueries {
+    using Query = std::uint32_t;
     std::shared_ptr<FakeQueryState> state;
     bool supported() const {
         return state->supported;
@@ -94,19 +95,21 @@ void gpu_queries() {
         queries.end_pass(1);
         queries.end_frame();
     }
-    // Eight late frames fill the ring. The ninth must drain the oldest before reuse.
-    require(state->reads == 8);
-    require(samples.at(400).gpu == 3.0 && samples.at(401).passSum == 1.0);
+    // Eight late frames fill the ring. Reuse cannot force a read of either late frame.
+    require(state->reads == 0);
+    require(!samples.at(400).gpu && !samples.at(401).passSum);
+    require(samples.at(400).issued[1] && !samples.at(400).passes[1]);
+    state->ready = true;
     require(!samples.at(402).gpu);
     queries.drain();
-    require(state->reads == 40);
-    for (std::uint64_t frame = 400; frame < 410; ++frame) {
+    require(state->reads == 32);
+    for (std::uint64_t frame = 402; frame < 410; ++frame) {
         require(samples.at(frame).frame == frame);
         require(samples.at(frame).gpu == 3.0 && samples.at(frame).passSum == 1.0);
         require(!samples.at(frame).issued[0] && !samples.at(frame).passes[0]);
     }
     queries.shutdown();
-    require(state->reads == 40); // already drained; never read a frame twice
+    require(state->reads == 32); // already drained; never read a frame twice
 
     SampleRing incomplete(1);
     GpuQueryRing<FakeQueries> missingEnd(incomplete, FakeQueries{state});
@@ -916,6 +919,7 @@ struct FakeTimestampState {
 };
 
 struct FakeTimestamps {
+    using Query = std::uint32_t;
     std::shared_ptr<FakeTimestampState> state;
     bool supported() const {
         ++state->calls;
@@ -1078,6 +1082,7 @@ struct WrapQueryState {
     std::map<std::uint32_t, std::uint64_t> timestamps;
 };
 struct WrapQueriesBase {
+    using Query = std::uint32_t;
     std::shared_ptr<WrapQueryState> state;
     bool supported() const {
         return true;
@@ -1132,6 +1137,61 @@ run_query_ring_frame(unsigned bits, std::uint64_t start_clock, bool raw_results 
 
 // These TESTs run through the existing RenderReloadInterval CTest entry, whose
 // reload selector invokes RUN_ALL_TESTS without a suite filter.
+TEST(GpuQueryRingAvailability, NeverReadsLateEndpointsAtCheckpointWrapOrShutdown) {
+    for (const bool supported : {true, false}) {
+        auto state = std::make_shared<FakeTimestampState>();
+        state->supported = supported;
+        state->ready = false;
+        SampleRing samples(9);
+        GpuQueryRing<FakeTimestamps> ring(samples, FakeTimestamps{state});
+        ring.initialize();
+        for (std::uint64_t frame = 0; frame < 9; ++frame) {
+            samples.append(frame);
+            ring.begin_frame(frame);
+            ring.begin_pass(1);
+            ring.end_pass(1);
+            if (frame == 1)
+                ring.checkpoint_passes();
+            ring.end_frame();
+        }
+        ring.shutdown();
+        EXPECT_EQ(state->reads, 0);
+        EXPECT_EQ(state->invalid_reads, 0);
+        if (!supported) {
+            EXPECT_EQ(state->stamps, 0);
+        }
+        for (std::uint64_t frame = 0; frame < 9; ++frame) {
+            const auto& sample = samples.at(frame);
+            EXPECT_FALSE(sample.gpu);
+            EXPECT_FALSE(sample.passSum);
+            EXPECT_TRUE(sample.issued[1]);
+            EXPECT_FALSE(sample.passes[1]);
+            EXPECT_STREQ(sample.gpu_unavailable, "unsupported_or_unresolved");
+            EXPECT_STREQ(sample.pass_unavailable[1], "unsupported_or_unresolved");
+        }
+    }
+}
+
+TEST(GpuQueryRingAvailability, ReadyFrameDoesNotAuthorizeMissingPassEndpoint) {
+    auto state = std::make_shared<FakeTimestampState>();
+    SampleRing samples(1);
+    GpuQueryRing<FakeTimestamps> ring(samples, FakeTimestamps{state});
+    ring.initialize();
+    state->unavailable.at(3) = true; // First pass begin, with a ready frame end.
+    samples.append(0);
+    ring.begin_frame(0);
+    ring.begin_pass(0);
+    ring.end_pass(0);
+    ring.end_frame();
+    ring.drain();
+    EXPECT_EQ(state->invalid_reads, 0);
+    EXPECT_TRUE(samples.at(0).gpu);
+    EXPECT_FALSE(samples.at(0).passes[0]);
+    EXPECT_FALSE(samples.at(0).passSum);
+    EXPECT_STREQ(samples.at(0).pass_unavailable[0], "unsupported_or_unresolved");
+    ring.shutdown();
+}
+
 TEST(GpuPassTiming, CachedPresentationHasOneNotRunRow) {
     auto state = std::make_shared<FakeTimestampState>();
     GpuPassTimingRing<FakeTimestamps> ring(FakeTimestamps{state});

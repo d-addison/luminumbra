@@ -5,7 +5,7 @@
 #include "luminumbra_common/core/CaptureContentPaths.h"
 #include "luminumbra_common/core/IntegerPrimitives.h"
 #include "rendering/AttributedGl.h"
-#include "rendering/BenchmarkGpuQueries.h"
+#include "rendering/rhi/gl/FrameBuffers.h"
 
 #include "GBufferPass.h"
 #include "LightingPass.h"
@@ -61,8 +61,8 @@ void GpuPassTimer::begin() const {
     if (benchmark) {
         benchmark->begin_pass(pass);
     }
-    if (begin_query != 0) {
-        glQueryCounter(begin_query, GL_TIMESTAMP);
+    if (begin_query) {
+        Rhi::Timestamps::stamp(begin_query);
     }
 }
 
@@ -70,8 +70,8 @@ void GpuPassTimer::end() const {
     if (benchmark) {
         benchmark->end_pass(pass);
     }
-    if (end_query != 0) {
-        glQueryCounter(end_query, GL_TIMESTAMP);
+    if (end_query) {
+        Rhi::Timestamps::stamp(end_query);
         *issued = true;
     }
 }
@@ -1885,11 +1885,16 @@ void FoliagePass::dispatch_scatter() {
 void FoliagePass::submit_foliage_readback() {
     constexpr std::size_t kSlotBytes = kReadbackCountBytes + kMaxInstances * sizeof(InstanceRecord);
     if (m_readback_ring.ensure(kSlotBytes, 3) && m_readback_ring.begin()) {
-        m_readback_ring.copy_region(m_count_ssbo, sizeof(GLuint) * 2, 0, kReadbackCountBytes);
-        m_readback_ring.copy_region(m_blade_ssbo,
-                                    0,
-                                    static_cast<std::ptrdiff_t>(kReadbackCountBytes),
-                                    kMaxInstances * sizeof(InstanceRecord));
+        m_readback_ring.copy_region(
+            Rhi::Gl::BorrowedBuffer(m_count_ssbo, 5 * sizeof(GLuint)).handle(),
+            sizeof(GLuint) * 2,
+            0,
+            kReadbackCountBytes);
+        m_readback_ring.copy_region(
+            Rhi::Gl::BorrowedBuffer(m_blade_ssbo, kMaxInstances * sizeof(InstanceRecord)).handle(),
+            0,
+            static_cast<std::ptrdiff_t>(kReadbackCountBytes),
+            kMaxInstances * sizeof(InstanceRecord));
         m_readback_ring.submit(m_build_generation);
         m_readback_submitted_generation = m_build_generation;
     }
@@ -2308,7 +2313,11 @@ bool FoliagePass::capture_vertices(const glm::mat4& view_projection) {
     glBindTransformFeedback(GL_TRANSFORM_FEEDBACK, static_cast<GLuint>(previous_feedback));
     glBindBuffer(GL_TRANSFORM_FEEDBACK_BUFFER, static_cast<GLuint>(previous_buffer));
     glMemoryBarrier(GL_TRANSFORM_FEEDBACK_BARRIER_BIT | GL_BUFFER_UPDATE_BARRIER_BIT);
-    m_vertex_readback.copy_region(m_vertex_feedback_buffer, 0, 0, vertex_bytes);
+    m_vertex_readback.copy_region(
+        Rhi::Gl::BorrowedBuffer(m_vertex_feedback_buffer, vertex_bytes).handle(),
+        0,
+        0,
+        vertex_bytes);
     m_vertex_readback.submit(m_evidence_frame);
     auto& result = m_qualification.vertices[m_evidence_phase - 1];
     result.source_frame = m_evidence_frame;

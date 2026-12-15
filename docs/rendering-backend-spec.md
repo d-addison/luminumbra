@@ -2,7 +2,7 @@
 
 **Owner decision.** Diligent over Vulkan is the first production backend
 planned behind Luminumbra's thin RHI. The owner approved continuing the GL-only
-migration for #93. Steps 1–3 are complete. OpenGL 4.5 core remains the
+migration for #93. Steps 1–4 are complete. OpenGL 4.5 core remains the
 shipping path. This plan covers the rendering work in #72 and the profiling
 requirements in #1414.
 
@@ -294,6 +294,25 @@ bindings can still borrow names through `Shader::Id()` and use compute
 parameter locations. These are temporary until the corresponding pass moves
 to the encoder. Shader compilation still uses the existing runtime sources.
 
+Step 4 moves uploads, asynchronous readbacks, timestamps, driver diagnostics
+and pass markers behind the RHI. The GL adapter owns mappings, fences and
+query objects. Arena allocations carry checked buffer handles. Legacy passes
+lend a buffer and its byte extent for each copy. The ring rejects retired
+handles and invalid ranges, and never publishes a partial submission.
+Both storage paths poll fences with zero timeout. A missing fence cannot
+authorize reuse. A busy arena can use bounded overflow storage, while a busy
+readback ring skips the submission. The same-frame sky LUT caller still
+has its own bounded polling deadline for capture and replay. Its publication
+policy is independent of the ring.
+
+`BenchmarkGpuQueries` and pass timing use checked timestamp handles. Each
+endpoint must be ready before the adapter caches its value. A late benchmark
+sample stays unavailable at checkpoint, wrap or shutdown. Presentation
+timing retains the existing dropped and unsupported statuses. Scoped markers
+keep the same names and timing callbacks even without driver debug support.
+Direct GL passes and UI code still use a temporary native label bridge.
+The standalone static preview links the same marker and label implementation.
+
 1. **Device and queues.** Create on the window/render thread. Return either a
    live device and immutable capability snapshot or a classified failure. Expose
    one graphics queue supporting compute and copies first. Optional dedicated
@@ -502,13 +521,15 @@ only check the shipped ceiling. Review indirection and third-party adapters
 separately. The two fullscreen passes removed 43 sites in step 1, leaving
 **3,607**. Moving the 41 registry storage calls into `rhi/gl/` in step 2
 left **3,566** across 58 files. Step 3 removes 142 more sites from the
-census, leaving **3,424** across 56 files.
+census, leaving **3,424** across 56 files. Integration removed 6 hot query
+sites, leaving **3,418**. Step 4 removes another 89 sites, leaving **3,329**
+across 51 files.
 
 Each row below includes the preceding GL checks while GL is changing. Rows with
 multiple passes or subsystems are repeated **once per named pass or subsystem**,
 each with a separate diff and active fixture. Paths are relative to client
 rendering unless qualified. Dependencies denote prerequisites, independent
-repetitions can land separately. Rows 1–3 are implemented.
+repetitions can land separately. Rows 1–4 are implemented.
 
 | Step | Needs | Owner backend choice first | Files and work | Additional detector and acceptance |
 |---|---|---|---|---|

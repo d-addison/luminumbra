@@ -58,9 +58,10 @@ set(CLIENT_INTERNAL_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/player/PlayerController.cpp
 
     # Rendering
-    ${CMAKE_CURRENT_LIST_DIR}/rendering/GpuFrameArena.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/rendering/GpuFrameArena.h
-    ${CMAKE_CURRENT_LIST_DIR}/rendering/AsyncReadbackRing.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/GpuFrameArena.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/Timestamps.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/GpuFrameArena.h
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/AsyncReadbackRing.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/CaptureHooks.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/DiagnosticCapture.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/CaptureManifest.cpp
@@ -88,7 +89,8 @@ set(CLIENT_INTERNAL_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/rendering/FrameScan.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/CaptureVerdict.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/FrameHealth.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/rendering/GlDebugOutput.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/DebugOutput.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/DebugGroups.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/ImpostorBake.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/PixelIo.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/SceneSurvey.cpp

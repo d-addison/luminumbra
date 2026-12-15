@@ -322,7 +322,7 @@ private:
     }
     struct Slot {
         // End sentinel, pass endpoints, then the independent frame-begin query.
-        std::array<std::uint32_t, 2 + 2 * kAttributedPassCount> queries{};
+        std::array<typename Backend::Query, 2 + 2 * kAttributedPassCount> queries{};
         GpuPassTimingFrame frame;
         std::array<typename Clock::time_point, kAttributedPassCount> start{};
         std::array<bool, kAttributedPassCount> begun{}, ended{}, repeated{};

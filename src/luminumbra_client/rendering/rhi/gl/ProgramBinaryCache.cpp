@@ -1,5 +1,5 @@
 #include "ProgramBinaryCache.h"
-#include "../../passes/PassGlHelpers.h"
+#include "LegacyLabels.h"
 #include "core/Log.h"
 
 #include <algorithm>
@@ -107,7 +107,7 @@ AttributedGl::Program LoadProgramBinary(const BinaryCacheContext& cache) noexcep
                 BinaryCache::DecodeStatus::Ok) {
             program = AttributedGl::CreateProgram(glCreateProgram);
             if (program != 0) {
-                PassGl::label_gl_object(GL_PROGRAM, program, "shader.cached");
+                Rhi::Gl::label_gl_object(GL_PROGRAM, program, "shader.cached");
                 glProgramBinary(program,
                                 entry.binary_format,
                                 entry.payload.data(),

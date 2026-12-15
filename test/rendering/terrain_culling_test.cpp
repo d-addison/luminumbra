@@ -1,4 +1,5 @@
 #include "TerrainCullingTestPeer.h"
+#include "luminumbra_client/rendering/passes/PassGlHelpers.h"
 
 #include <glm/gtc/matrix_transform.hpp>
 #include <gtest/gtest.h>

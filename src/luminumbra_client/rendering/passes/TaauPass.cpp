@@ -9,6 +9,7 @@
 #include "PassGlHelpers.h"
 #include "rendering/Shader.h"
 
+#include <glad/glad.h>
 #include <limits>
 
 namespace Luminumbra::Rendering {

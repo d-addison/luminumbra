@@ -14,7 +14,9 @@ enum class ResourceKind : u8 {
     Target,
     DepthAttachment,
     Geometry,
-    Program
+    Program,
+    Buffer,
+    Timestamp
 };
 
 template<ResourceKind Kind>
@@ -41,6 +43,8 @@ using TextureHandle = Handle<ResourceKind::Texture>;
 using TargetHandle = Handle<ResourceKind::Target>;
 using DepthHandle = Handle<ResourceKind::DepthAttachment>;
 using GeometryHandle = Handle<ResourceKind::Geometry>;
+using BufferHandle = Handle<ResourceKind::Buffer>;
+using TimestampHandle = Handle<ResourceKind::Timestamp>;
 using ProgramHandle = Handle<ResourceKind::Program>;
 
 struct LitScene {

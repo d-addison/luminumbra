@@ -1,6 +1,7 @@
 #pragma once
 
 #include "../AsyncReadbackRing.h"
+#include "../BenchmarkGpuQueries.h"
 #include "../FoliageCountObservation.h"
 #include "../FoliageEvidence.h"
 #include "../FoliageGroundWork.h"
@@ -28,14 +29,13 @@ class JobSystem;
 
 namespace Luminumbra::Rendering {
 
-struct GlBenchmarkTimestamps;
 // Borrowed query ids and issued flag belong to the pipeline's current ring slot.
 // The benchmark ring retains its own originating-frame bookkeeping.
 struct GpuPassTimer {
-    std::uint32_t begin_query = 0;
-    std::uint32_t end_query = 0;
+    Rhi::TimestampHandle begin_query;
+    Rhi::TimestampHandle end_query;
     bool* issued = nullptr;
-    Client::Measurement::GpuQueryRing<GlBenchmarkTimestamps>* benchmark = nullptr;
+    BenchmarkGpuQueries* benchmark = nullptr;
     std::size_t pass = 0;
 
     void begin() const;

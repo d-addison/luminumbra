@@ -2,6 +2,7 @@
 #include "app/FrameAttribution.h"
 #include "rendering/AttributedGl.h"
 #include "rendering/Shader.h"
+#include "rendering/rhi/gl/FrameBuffers.h"
 
 #include "passes/PassGlHelpers.h"
 
@@ -771,7 +772,8 @@ bool SkyAtmosphereLut::build_sky_view_gpu(const glm::vec3& sun_dir_world) {
     m_skyview_cpu.assign(static_cast<std::size_t>(kSkyViewWidth) * kSkyViewHeight, glm::vec3(0.0f));
     bool readback_ok = false;
     if (m_skyview_readback.ensure(skyview_bytes) && m_skyview_readback.begin()) {
-        m_skyview_readback.copy_region(m_skyview_ssbo, 0, 0, skyview_bytes);
+        m_skyview_readback.copy_region(
+            Rhi::Gl::BorrowedBuffer(m_skyview_ssbo, skyview_bytes).handle(), 0, 0, skyview_bytes);
         // A request that timed out earlier leaves its slot in flight; the ring can deliver that
         // older payload later. Tag this submission and accept only a result carrying the tag.
         const std::uint64_t request_tag = ++m_skyview_request_tag;

@@ -36,7 +36,6 @@
 #include "luminumbra_common/core/CaptureContentPaths.h"
 #include "luminumbra_common/core/DeterministicMath.h"
 #include "luminumbra_common/core/Environment.h"
-#include "luminumbra_common/core/GraphicsPresetClassifier.h"
 #include "luminumbra_common/core/GraphicsPresets.h"
 #include "luminumbra_common/persistence/CreatedWorldArtifacts.h"
 #include "luminumbra_common/systems/SHIELD_WorldSystem.h"
@@ -155,40 +154,7 @@ void delete_water_slot(WaterRenderData& data, RenderResourceRegistry& registry) 
     data = {};
 }
 
-bool is_valid_gl_object_name(GLenum identifier, GLuint name) {
-    switch (identifier) {
-        case GL_BUFFER:
-            return glIsBuffer(name) == GL_TRUE;
-        case GL_FRAMEBUFFER:
-            return glIsFramebuffer(name) == GL_TRUE;
-        case GL_PROGRAM:
-            return glIsProgram(name) == GL_TRUE;
-        case GL_QUERY:
-            return glIsQuery(name) == GL_TRUE;
-        case GL_RENDERBUFFER:
-            return glIsRenderbuffer(name) == GL_TRUE;
-        case GL_TEXTURE:
-            return glIsTexture(name) == GL_TRUE;
-        case GL_VERTEX_ARRAY:
-            return glIsVertexArray(name) == GL_TRUE;
-        default:
-            return true;
-    }
-}
-
-void label_gl_object(GLenum identifier, GLuint name, const std::string& label) {
-    if (name == 0) {
-        return;
-    }
-#ifdef GL_VERSION_4_3
-    if (glObjectLabel && is_valid_gl_object_name(identifier, name)) {
-        glObjectLabel(identifier, name, -1, label.c_str());
-    }
-#else
-    (void)identifier;
-    (void)label;
-#endif
-}
+using PassGl::label_gl_object;
 
 std::vector<unsigned char> make_terrain_fallback_texture(int width, int height, int layer) {
     std::vector<unsigned char> pixels(static_cast<size_t>(width) * static_cast<size_t>(height) *
@@ -207,24 +173,6 @@ std::vector<unsigned char> make_terrain_fallback_texture(int width, int height, 
         }
     }
     return pixels;
-}
-
-bool gl_extension_present(const char* extension_name) {
-    if (glGetStringi != nullptr) {
-        GLint extension_count = 0;
-        glGetIntegerv(GL_NUM_EXTENSIONS, &extension_count);
-        for (GLint i = 0; i < extension_count; ++i) {
-            const char* name =
-                reinterpret_cast<const char*>(glGetStringi(GL_EXTENSIONS, static_cast<GLuint>(i)));
-            if (name != nullptr && std::strcmp(name, extension_name) == 0) {
-                return true;
-            }
-        }
-        return false;
-    }
-    // Legacy (pre-3.0) contexts expose the extension list as a single string.
-    const char* extensions = reinterpret_cast<const char*>(glGetString(GL_EXTENSIONS));
-    return extensions != nullptr && std::strstr(extensions, extension_name) != nullptr;
 }
 
 constexpr const char* kGpuTimerPassNames[] = {
@@ -2824,42 +2772,24 @@ void RenderPipeline::init_gpu_pass_timers() {
     m_gpu_timers = {};
     m_gpu_stage_queries_created = false;
 
-    // Capability gate: GL_TIMESTAMP queries require GL 3.3+ or
-    // GL_ARB_timer_query, non-null entry points and a positive timestamp counter width.
-    const bool loader_ok = glGenQueries != nullptr && glDeleteQueries != nullptr &&
-                           glQueryCounter != nullptr && glGetQueryObjectiv != nullptr &&
-                           glGetQueryObjectui64v != nullptr;
-    const bool capability_ok =
-        GLAD_GL_VERSION_3_3 != 0 || gl_extension_present("GL_ARB_timer_query");
-    if (!capability_ok || !loader_ok || !GlBenchmarkTimestamps::supported()) {
-        LUMINUMBRA_CORE_WARN(
-            "Per-pass GPU timers disabled: GL_TIMESTAMP queries are unsupported on this context.");
+    if (!Rhi::Timestamps::supported()) {
+        LUMINUMBRA_CORE_WARN("Per-pass GPU timers unavailable on this device.");
         return;
     }
 
     static_assert(kGpuTimerPassCount == Client::Measurement::kPassCount);
     for (GpuTimerFrameSlot& slot : m_gpu_timers.slots) {
-        glGenQueries(static_cast<GLsizei>(Client::Measurement::kLegacyPassCount),
-                     slot.begin_queries.data());
-        glGenQueries(static_cast<GLsizei>(Client::Measurement::kLegacyPassCount),
-                     slot.end_queries.data());
+        Rhi::Timestamps::create(slot.begin_queries.data(), Client::Measurement::kLegacyPassCount);
+        Rhi::Timestamps::create(slot.end_queries.data(), Client::Measurement::kLegacyPassCount);
     }
     m_gpu_timers.supported = true;
-    m_gpu_timers.counter_bits = GlBenchmarkTimestamps::counter_bits();
+    m_gpu_timers.counter_bits = Rhi::Timestamps::counter_bits();
 }
 
 void RenderPipeline::destroy_gpu_pass_timers() {
-    if (glDeleteQueries != nullptr) {
-        for (GpuTimerFrameSlot& slot : m_gpu_timers.slots) {
-            for (size_t pass = 0; pass < kGpuTimerPassCount; ++pass) {
-                if (slot.begin_queries[pass] != 0u) {
-                    glDeleteQueries(1, &slot.begin_queries[pass]);
-                }
-                if (slot.end_queries[pass] != 0u) {
-                    glDeleteQueries(1, &slot.end_queries[pass]);
-                }
-            }
-        }
+    for (GpuTimerFrameSlot& slot : m_gpu_timers.slots) {
+        Rhi::Timestamps::destroy(slot.begin_queries.data(), kGpuTimerPassCount);
+        Rhi::Timestamps::destroy(slot.end_queries.data(), kGpuTimerPassCount);
     }
     finish_gpu_pass_timing();
     if (m_pass_timing) {
@@ -2879,10 +2809,10 @@ void RenderPipeline::set_gpu_stage_attribution(bool enabled) {
     m_gpu_stage_attribution = enabled;
     if (enabled && m_gpu_timers.supported && !m_gpu_stage_queries_created) {
         constexpr auto first = Client::Measurement::kLegacyPassCount;
-        constexpr auto count = static_cast<GLsizei>(kGpuTimerPassCount - first);
+        constexpr auto count = kGpuTimerPassCount - first;
         for (GpuTimerFrameSlot& slot : m_gpu_timers.slots) {
-            glGenQueries(count, slot.begin_queries.data() + first);
-            glGenQueries(count, slot.end_queries.data() + first);
+            Rhi::Timestamps::create(slot.begin_queries.data() + first, count);
+            Rhi::Timestamps::create(slot.end_queries.data() + first, count);
         }
         m_gpu_stage_queries_created = true;
     }
@@ -2901,16 +2831,8 @@ void RenderPipeline::set_gpu_pass_timing(bool enabled, std::string_view renderer
     }
     if (m_pass_timing)
         return;
-    m_pass_timing =
-        std::make_unique<Client::Measurement::GpuPassTimingRing<GlBenchmarkTimestamps>>();
-    // Software drivers may expose functioning timestamps for CPU rasterization.
-    const auto identity = [](GLenum field) -> std::string_view {
-        const auto* value = glGetString ? glGetString(field) : nullptr;
-        return value ? reinterpret_cast<const char*>(value) : "";
-    };
-    const bool software =
-        luminumbra::core::IsSoftwareGlRenderer(identity(GL_VENDOR), identity(GL_RENDERER));
-    m_pass_timing->initialize(true, !software);
+    m_pass_timing = std::make_unique<Client::Measurement::GpuPassTimingRing<Rhi::Timestamps>>();
+    m_pass_timing->initialize(true);
     m_pass_timing_recorder =
         std::make_unique<Client::Measurement::GpuPassTimingRecorder>(true, "logs", renderer_report);
     m_pass_timing_csv_failed = false;
@@ -3023,7 +2945,7 @@ void RenderPipeline::begin_gpu_pass_timer(GpuTimerPass pass) {
         return;
     }
     GpuTimerFrameSlot& slot = m_gpu_timers.slots[m_gpu_timers.frame_index % kGpuTimerFrameRing];
-    glQueryCounter(slot.begin_queries[static_cast<size_t>(pass)], GL_TIMESTAMP);
+    Rhi::Timestamps::stamp(slot.begin_queries[index]);
 }
 
 void RenderPipeline::end_gpu_pass_timer(GpuTimerPass pass) {
@@ -3042,7 +2964,7 @@ void RenderPipeline::end_gpu_pass_timer(GpuTimerPass pass) {
         return;
     }
     GpuTimerFrameSlot& slot = m_gpu_timers.slots[m_gpu_timers.frame_index % kGpuTimerFrameRing];
-    glQueryCounter(slot.end_queries[static_cast<size_t>(pass)], GL_TIMESTAMP);
+    Rhi::Timestamps::stamp(slot.end_queries[index]);
     slot.issued[static_cast<size_t>(pass)] = true;
 }
 
@@ -3063,20 +2985,12 @@ void RenderPipeline::collect_gpu_pass_timers() {
                 }
                 continue;
             }
-            GLint begin_available = GL_FALSE;
-            GLint end_available = GL_FALSE;
-            glGetQueryObjectiv(
-                read_slot.begin_queries[pass], GL_QUERY_RESULT_AVAILABLE, &begin_available);
-            glGetQueryObjectiv(
-                read_slot.end_queries[pass], GL_QUERY_RESULT_AVAILABLE, &end_available);
-            if (begin_available != GL_TRUE || end_available != GL_TRUE) {
-                // Not resolved yet: keep the previous sample instead of stalling.
+            if (!Rhi::Timestamps::available(read_slot.begin_queries[pass]) ||
+                !Rhi::Timestamps::available(read_slot.end_queries[pass])) {
                 continue;
             }
-            GLuint64 begin_ns = 0;
-            GLuint64 end_ns = 0;
-            glGetQueryObjectui64v(read_slot.begin_queries[pass], GL_QUERY_RESULT, &begin_ns);
-            glGetQueryObjectui64v(read_slot.end_queries[pass], GL_QUERY_RESULT, &end_ns);
+            const auto begin_ns = Rhi::Timestamps::result(read_slot.begin_queries[pass]);
+            const auto end_ns = Rhi::Timestamps::result(read_slot.end_queries[pass]);
             read_slot.issued[pass] = false;
             const auto duration = Client::Measurement::gpu_timestamp_pair_ms(
                 begin_ns, end_ns, m_gpu_timers.counter_bits);
@@ -3179,17 +3093,15 @@ void RenderPipeline::finish_gpu_pass_timer_frame() {
     if (!m_gpu_timers.supported) {
         return;
     }
-    // GL query objects only become valid label targets after first use
-    // (glGenQueries reserves names without creating the objects), so debug
-    // labels are applied once every ring slot has issued its timestamps.
+    // Preserve the capture labels and the point at which they are applied.
     if (!m_gpu_timers.labeled && m_gpu_timers.frame_index + 1u >= kGpuTimerFrameRing) {
         for (size_t slot_index = 0; slot_index < kGpuTimerFrameRing; ++slot_index) {
             const GpuTimerFrameSlot& slot = m_gpu_timers.slots[slot_index];
             for (size_t pass = 0; pass < Client::Measurement::kLegacyPassCount; ++pass) {
                 const std::string base = "gpu_timer." + std::string(kGpuTimerPassNames[pass]) +
                                          "." + std::to_string(slot_index);
-                label_gl_object(GL_QUERY, slot.begin_queries[pass], base + ".begin");
-                label_gl_object(GL_QUERY, slot.end_queries[pass], base + ".end");
+                Rhi::Timestamps::label(slot.begin_queries[pass], base + ".begin");
+                Rhi::Timestamps::label(slot.end_queries[pass], base + ".end");
             }
         }
         m_gpu_timers.labeled = true;

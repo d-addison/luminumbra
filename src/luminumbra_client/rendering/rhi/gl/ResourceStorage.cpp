@@ -1,7 +1,7 @@
 // GL storage for the registry. Descriptors preserve the original allocation,
 // filtering, attachment and labeling sequence on the context thread.
 #include "../../RenderResourceRegistry.h"
-#include "../../passes/PassGlHelpers.h"
+#include "LegacyLabels.h"
 #include "ResourceTable.h"
 #include "core/Log.h"
 
@@ -96,7 +96,7 @@ Rhi::TextureHandle RenderResourceRegistry::create_texture(std::string_view name,
         glDeleteTextures(1, &owned.gl_id);
         return Rhi::TextureHandle{};
     }
-    PassGl::label_gl_object(
+    Rhi::Gl::label_gl_object(
         GL_TEXTURE, owned.gl_id, desc.debug_label ? desc.debug_label : ("resource." + key));
     owned.allocation_bytes = texture_allocation_bytes(owned.desc);
     owned.handle = m_table->insert<Rhi::ResourceKind::Texture>(
@@ -139,7 +139,7 @@ Rhi::DepthHandle RenderResourceRegistry::create_renderbuffer(std::string_view na
         glDeleteRenderbuffers(1, &owned.gl_id);
         return Rhi::DepthHandle{};
     }
-    PassGl::label_gl_object(
+    Rhi::Gl::label_gl_object(
         GL_RENDERBUFFER, owned.gl_id, desc.debug_label ? desc.debug_label : ("resource." + key));
     owned.handle = m_table->insert<Rhi::ResourceKind::DepthAttachment>(owned.gl_id);
     m_owned_renderbuffers.emplace(key, owned);
@@ -211,7 +211,7 @@ Rhi::TargetHandle RenderResourceRegistry::create_fbo(std::string_view name, cons
         glDeleteFramebuffers(1, &owned.gl_id);
         return Rhi::TargetHandle{};
     }
-    PassGl::label_gl_object(
+    Rhi::Gl::label_gl_object(
         GL_FRAMEBUFFER, owned.gl_id, desc.debug_label ? desc.debug_label : ("resource." + key));
     owned.handle = m_table->insert<Rhi::ResourceKind::Target>(owned.gl_id);
     return m_owned_fbos.emplace(key, std::move(owned)).first->second.handle;

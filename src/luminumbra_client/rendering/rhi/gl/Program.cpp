@@ -1,7 +1,7 @@
 #include "../Program.h"
 #include "../../FarWorldReplay.h"
 #include "../../Shader.h"
-#include "../../passes/PassGlHelpers.h"
+#include "LegacyLabels.h"
 #include "LegacyResources.h"
 #include "ProgramBinaryCache.h"
 #include "ResourceTable.h"
@@ -182,7 +182,7 @@ void Program::use_for_replay() const {
 
 void Program::label(const std::string& name) const {
     if (const auto* linked = registry().find(m_handle))
-        PassGl::label_gl_object(GL_PROGRAM, linked->native, name);
+        Rhi::Gl::label_gl_object(GL_PROGRAM, linked->native, name);
 }
 
 int Program::parameter_location(const char* name) const {
@@ -204,7 +204,7 @@ Program Program::graphics(const GraphicsProgramDesc& desc, std::string& diagnost
     if (cache) {
         const auto cached_program = LoadProgramBinary(*cache);
         if (cached_program != 0) {
-            PassGl::label_gl_object(GL_PROGRAM, cached_program, label);
+            Rhi::Gl::label_gl_object(GL_PROGRAM, cached_program, label);
             entry->native = cached_program;
             return registry().adopt(std::move(entry));
         }
@@ -283,7 +283,7 @@ Program Program::graphics(const GraphicsProgramDesc& desc, std::string& diagnost
     if (cache) {
         StoreProgramBinary(*cache, program);
     }
-    PassGl::label_gl_object(GL_PROGRAM, program, label);
+    Rhi::Gl::label_gl_object(GL_PROGRAM, program, label);
     return registry().adopt(std::move(entry));
 }
 
@@ -386,7 +386,7 @@ ComputeProgramResult CreateCachedComputeProgram(std::string_view compute_source)
     if (cache) {
         entry->native = LoadProgramBinary(*cache);
         if (entry->native != 0) {
-            PassGl::label_gl_object(GL_PROGRAM, entry->native, "shader.compute");
+            Rhi::Gl::label_gl_object(GL_PROGRAM, entry->native, "shader.compute");
             result.program = Rhi::registry().adopt(std::move(entry));
             return result;
         }
@@ -440,7 +440,7 @@ ComputeProgramResult CreateCachedComputeProgram(std::string_view compute_source)
     if (cache) {
         StoreProgramBinary(*cache, program);
     }
-    PassGl::label_gl_object(GL_PROGRAM, program, "shader.compute");
+    Rhi::Gl::label_gl_object(GL_PROGRAM, program, "shader.compute");
     result.program = Rhi::registry().adopt(std::move(entry));
     return result;
 }

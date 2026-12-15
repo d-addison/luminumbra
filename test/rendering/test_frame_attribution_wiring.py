@@ -634,8 +634,12 @@ class NamedPassWiring(unittest.TestCase):
         self.assertLess(boundary, main.index('++attribution_frame;'))
         pipeline = read(CLIENT / 'rendering/RenderPipeline.cpp')
         setup = block(pipeline, 'void RenderPipeline::set_gpu_pass_timing(')
-        self.assertIn('IsSoftwareGlRenderer(identity(GL_VENDOR), identity(GL_RENDERER))', compact(setup))
-        self.assertIn('m_pass_timing->initialize(true, !software)', setup)
+        backend = read(CLIENT / 'rendering/rhi/gl/Timestamps.cpp')
+        support = block(backend, 'bool Timestamps::supported()')
+        self.assertIn('!luminumbra::core::IsSoftwareGlRenderer(identity(GL_VENDOR), identity(GL_RENDERER))',
+                      compact(support))
+        self.assertIn('GpuPassTimingRing<Rhi::Timestamps>', setup)
+        self.assertIn('m_pass_timing->initialize(true)', setup)
 
     def test_scoped_passes_reach_the_paired_report_only_during_a_presentation(self):
         header = read(CLIENT / 'app/GpuPassTiming.h')
@@ -646,7 +650,7 @@ class NamedPassWiring(unittest.TestCase):
         scopes = {name for path in CLIENT.rglob('*.cpp')
                   for name in re.findall(r'PassGl::ScopedDebugGroup\s+\w+\("([^"]+)"\)', read(path))}
         self.assertSetEqual(scopes, expected)
-        helper = block(read(CLIENT / 'rendering/passes/PassGlHelpers.h'), 'struct ScopedDebugGroup')
+        helper = block(read(CLIENT / 'rendering/rhi/DebugGroups.h'), 'struct ScopedDebugGroup')
         self.assertIn('if (timing.owner) pass_ = timing.begin(timing.owner, label)', compact(helper))
         self.assertIn('if (timing.owner) timing.end(timing.owner, pass_)', compact(helper))
         pipeline = read(CLIENT / 'rendering/RenderPipeline.cpp')
@@ -738,27 +742,23 @@ class NamedPassWiring(unittest.TestCase):
                       'plant_procgen: close the nested group before finishing GBuffer')
 
     def test_group_helpers_balance_and_labels_guard_missing_entry_points(self):
-        source = read(CLIENT / 'rendering/passes/PassGlHelpers.h')
-        push = block(source, 'inline void push_debug_group(')
-        pop = block(source, 'inline void pop_debug_group(')
+        source = read(CLIENT / 'rendering/rhi/gl/DebugGroups.cpp')
+        push = block(source, 'bool push_debug_group(')
+        pop = block(source, 'void pop_debug_group(')
         self.assertIn('if (glPushDebugGroup && glPopDebugGroup)', push)
-        self.assertIn('++debug_group_depth()', push)
-        self.assertIn('glPopDebugGroup && debug_group_depth() > 0', pop)
-        self.assertIn('--debug_group_depth()', pop)
-        scope = block(source, 'struct ScopedDebugGroup')
-        self.assertIn('push_debug_group(label)', scope)
-        self.assertIn('pop_debug_group()', scope)
-        legacy = read(CLIENT / 'rendering/GlDebugOutput.cpp')
-        self.assertIn('if (glPushDebugGroup && glPopDebugGroup)',
-                      block(legacy, 'GlDebugGroup::GlDebugGroup('))
-        self.assertIn('if (m_pushed && glPopDebugGroup)',
-                      block(legacy, 'GlDebugGroup::~GlDebugGroup()'))
-        for helper in (source, read(CLIENT / 'rendering/RenderPipeline.cpp'),
-                       read(CLIENT / 'rendering/passes/ChunkGeometryPool.cpp')):
+        self.assertIn('++depth', push)
+        self.assertIn('glPopDebugGroup && depth > 0', pop)
+        self.assertIn('--depth', pop)
+        scope = block(read(CLIENT / 'rendering/rhi/DebugGroups.h'), 'struct ScopedDebugGroup')
+        self.assertIn('pushed_(push_debug_group(label))', scope)
+        self.assertIn('if (pushed_) pop_debug_group()', compact(scope))
+        self.assertIn('using Rhi::ScopedDebugGroup;', read(CLIENT / 'rendering/passes/PassGlHelpers.h'))
+        self.assertIn('using PassGl::label_gl_object;', read(CLIENT / 'rendering/RenderPipeline.cpp'))
+        for helper in (source, read(CLIENT / 'rendering/passes/ChunkGeometryPool.cpp')):
             label = compact(block(helper, 'void label_gl_object('))
             self.assertTrue(label.startswith('if (name == 0) { return; }'))
             self.assertIn('if (glObjectLabel && is_valid_gl_object_name(identifier, name))', label)
-        label = compact(block(legacy, 'void LabelGlObject('))
+        label = compact(block(source, 'void LabelGlObject('))
         self.assertTrue(label.startswith('if (name == 0) { return; }'))
         self.assertIn('if (glObjectLabel)', label)
 
@@ -787,16 +787,8 @@ class NamedPassWiring(unittest.TestCase):
         # Reserved names are not GL objects until first use. These owner paths
         # label after materialization, sometimes in a different member function.
         deferred = {
-            ('rendering/BenchmarkGpuQueries.h', 'Queries', 'ids'):
+            ('rendering/rhi/gl/Timestamps.cpp', 'Queries', 'ids'):
                 ('label_gl_object(GL_QUERY, ids[i], "gpu.timestamp")', 'create labels every materialised query'),
-            ('rendering/RenderPipeline.cpp', 'Queries', 'slot.begin_queries.data()'):
-                ('slot.begin_queries[pass], base + ".begin"', 'collect labels issued legacy queries'),
-            ('rendering/RenderPipeline.cpp', 'Queries', 'slot.end_queries.data()'):
-                ('slot.end_queries[pass], base + ".end"', 'collect labels issued legacy queries'),
-            ('rendering/RenderPipeline.cpp', 'Queries', 'slot.begin_queries.data() + first'):
-                ('slot.begin_queries[pass], base + ".begin"', 'collect labels issued extended queries'),
-            ('rendering/RenderPipeline.cpp', 'Queries', 'slot.end_queries.data() + first'):
-                ('slot.end_queries[pass], base + ".end"', 'collect labels issued extended queries'),
             ('rendering/FarVolumeGlBackend.cpp', 'VertexArrays', 'name'):
                 ('label_gl_object(GL_VERTEX_ARRAY, static_cast<GLuint>(binding), "far_volume.tile.vao")',
                  'driver labels during initial layout setup'),
@@ -1129,7 +1121,12 @@ class GpuStageAttributionWiring(unittest.TestCase):
                     self.assertEqual(cpp_expression(guard, **{
                         'enabled': enabled, 'm_gpu_timers.supported': supported,
                         'm_gpu_stage_queries_created': created}), enabled and supported and not created)
-        self.assertIn('glGenQueries', block(enable, 'if (enabled'))
+        for endpoint in ('begin', 'end'):
+            self.assertIn(f'Rhi::Timestamps::create(slot.{endpoint}_queries.data() + first, count)',
+                          block(enable, 'if (enabled'))
+            finish = block(self.pipeline, 'void RenderPipeline::finish_gpu_pass_timer_frame()')
+            self.assertIn(f'Rhi::Timestamps::label(slot.{endpoint}_queries[pass], base + ".{endpoint}")',
+                          finish)
         self.assertIn('frame_attribution_enabled || !g_app.capture.render_benchmark_path.empty()', compact(self.main))
         handle = block(self.pipeline, 'GpuPassTimer RenderPipeline::gpu_pass_timer(')
         self.assertIn('m_gpu_timers_suppressed', handle)
@@ -1138,30 +1135,39 @@ class GpuStageAttributionWiring(unittest.TestCase):
         foliage = read(CLIENT / 'rendering/passes/FoliagePass.cpp')
         timer = (block(foliage, 'void GpuPassTimer::begin()') +
                  block(foliage, 'void GpuPassTimer::end()'))
-        self.assertIn('glQueryCounter(begin_query, GL_TIMESTAMP)', block(timer, 'if (begin_query != 0)'))
-        self.assertIn('glQueryCounter(end_query, GL_TIMESTAMP)', block(timer, 'if (end_query != 0)'))
+        self.assertIn('Rhi::Timestamps::stamp(begin_query)', block(timer, 'if (begin_query)'))
+        self.assertIn('Rhi::Timestamps::stamp(end_query)', block(timer, 'if (end_query)'))
         self.assertIn('benchmark->begin_pass(pass)', timer)
         self.assertIn('benchmark->end_pass(pass)', timer)
         collect = block(self.pipeline, 'void RenderPipeline::collect_gpu_pass_timers()')
         self.assertIn('(m_gpu_timers.frame_index + 1u) % kGpuTimerFrameRing', collect)
-        self.assertLess(collect.index('GL_QUERY_RESULT_AVAILABLE'), collect.index('glGetQueryObjectui64v'))
-        self.assertIn('continue;', block(collect, 'if (begin_available != GL_TRUE'))
-        for source in (enable, handle, timer, collect):
+        for endpoint in ('begin', 'end'):
+            self.assertLess(collect.index(f'!Rhi::Timestamps::available(read_slot.{endpoint}_queries[pass])'),
+                            collect.index('Rhi::Timestamps::result('))
+        self.assertIn('continue;', block(collect, 'if (!Rhi::Timestamps::available('))
+        backend = read(CLIENT / 'rendering/rhi/gl/Timestamps.cpp')
+        poll = block(backend, 'bool Timestamps::available(')
+        self.assertLess(poll.index('GL_QUERY_RESULT_AVAILABLE'), poll.index('if (ready != GL_TRUE)'))
+        self.assertLess(poll.index('if (ready != GL_TRUE)'), poll.index('glGetQueryObjectui64v'))
+        self.assertIn('GL_QUERY_RESULT_NO_WAIT', poll)
+        self.assertNotRegex(backend, r'\bGL_QUERY_RESULT\b')
+        for source in (enable, handle, timer, collect, backend):
             self.assertNotIn('glFinish', source)
             self.assertNotIn('glClientWaitSync', source)
 
 
     def test_gpu_pass_timers_reject_non_advancing_timestamps(self):
         init = block(self.pipeline, 'void RenderPipeline::init_gpu_pass_timers()')
-        self.assertIn('!GlBenchmarkTimestamps::supported()', init)
-        backend = read(CLIENT / 'rendering/BenchmarkGpuQueries.h')
-        supported = block(backend, 'static bool supported()')
-        self.assertIn('glGetQueryiv && glQueryCounter && glGetQueryObjectui64v', supported)
-        self.assertIn('glGetQueryiv(GL_TIMESTAMP, GL_QUERY_COUNTER_BITS, &bits)', supported)
-        self.assertIn('bits > 0', supported)
-        counter_bits = block(backend, 'static unsigned counter_bits()')
+        self.assertIn('!Rhi::Timestamps::supported()', init)
+        backend = read(CLIENT / 'rendering/rhi/gl/Timestamps.cpp')
+        supported = block(backend, 'bool Timestamps::supported()')
+        for required in ('glQueryCounter', 'glGetQueryObjectui64v', 'glGetQueryObjectiv',
+                         'glGenQueries', 'glDeleteQueries', 'counter_bits()'):
+            self.assertIn('!' + required, supported)
+        counter_bits = block(backend, 'unsigned Timestamps::counter_bits()')
         self.assertIn('glGetQueryiv(GL_TIMESTAMP, GL_QUERY_COUNTER_BITS, &bits)', counter_bits)
-        self.assertIn('m_gpu_timers.counter_bits = GlBenchmarkTimestamps::counter_bits();', init)
+        self.assertIn('bits > 0 && bits <= 64', counter_bits)
+        self.assertIn('m_gpu_timers.counter_bits = Rhi::Timestamps::counter_bits();', init)
         collect = block(self.pipeline, 'void RenderPipeline::collect_gpu_pass_timers()')
         self.assertIn('gpu_timestamp_pair_ms(', collect)
         self.assertIn('begin_ns, end_ns, m_gpu_timers.counter_bits', collect)
@@ -1190,7 +1196,7 @@ class GpuStageAttributionWiring(unittest.TestCase):
 
     def test_benchmark_query_ring_uses_the_shared_width_aware_pair(self):
         measurement = read(CLIENT / 'app/RenderMeasurement.h')
-        resolve = block(measurement, 'void resolve(Slot& slot, bool wait)')
+        resolve = block(measurement, 'void resolve(Slot& slot, bool final_poll)')
         self.assertIn('gpu_timestamp_backend_pair_ms<Backend>(frame_begin, frame_end, counter_bits_)', resolve)
         self.assertIn('slot.equal_pair[pass] && !sample.gpu', resolve)
         accumulate = block(measurement, 'void accumulate_passes(Slot& slot)')
@@ -1200,7 +1206,7 @@ class GpuStageAttributionWiring(unittest.TestCase):
         self.assertIn('counter_bits_ = gpu_timestamp_backend_counter_bits(backend_);', initialize)
         self.assertLess(initialize.index('backend_.supported()'),
                         initialize.index('gpu_timestamp_backend_counter_bits'))
-        backend = block(read(CLIENT / 'rendering/BenchmarkGpuQueries.h'), 'struct GlBenchmarkTimestamps')
+        backend = block(read(CLIENT / 'rendering/rhi/Timestamps.h'), 'struct Timestamps')
         self.assertIn('static unsigned counter_bits()', backend)
 
     def test_no_raw_timestamp_subtraction_outside_the_pair_helpers(self):

@@ -1025,6 +1025,7 @@ add_executable(registry_ownership_test
     rendering/registry_ownership_test.cpp
 ../src/luminumbra_client/rendering/RenderResourceRegistry.cpp
 ../src/luminumbra_client/rendering/rhi/gl/ResourceStorage.cpp
+../src/luminumbra_client/rendering/rhi/gl/DebugGroups.cpp
 )
 
 target_compile_definitions(registry_ownership_test PRIVATE
@@ -1115,7 +1116,8 @@ endif()
 # test below).
 add_executable(async_readback_ring_test
     rendering/async_readback_ring_test.cpp
-../src/luminumbra_client/rendering/AsyncReadbackRing.cpp
+../src/luminumbra_client/rendering/rhi/gl/AsyncReadbackRing.cpp
+../src/luminumbra_client/rendering/rhi/gl/DebugGroups.cpp
 )
 
 target_compile_definitions(async_readback_ring_test PRIVATE
@@ -1124,11 +1126,14 @@ target_compile_definitions(async_readback_ring_test PRIVATE
 )
 
 target_include_directories(async_readback_ring_test PRIVATE
+../include
 ../src
 ../src/luminumbra_client
 )
 
 target_link_libraries(async_readback_ring_test PRIVATE
+    glm::glm
+    entt
     gtest_main
     glfw
     glad

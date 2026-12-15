@@ -1,0 +1,85 @@
+#include "../DebugGroups.h"
+#include "LegacyLabels.h"
+
+#include <glad/glad.h>
+
+namespace Luminumbra::Rendering::Rhi {
+namespace {
+thread_local int depth = 0;
+}
+
+int debug_group_depth() {
+    return depth;
+}
+
+bool push_debug_group(const char* label) {
+    if (glPushDebugGroup && glPopDebugGroup) {
+        glPushDebugGroup(GL_DEBUG_SOURCE_APPLICATION, 0u, -1, label);
+        ++depth;
+        return true;
+    }
+    return false;
+}
+
+void pop_debug_group() {
+    if (glPopDebugGroup && depth > 0) {
+        glPopDebugGroup();
+        --depth;
+    }
+}
+
+namespace Gl {
+static bool is_valid_gl_object_name(GLenum identifier, GLuint name) {
+    switch (identifier) {
+        case GL_BUFFER:
+            return glIsBuffer(name) == GL_TRUE;
+        case GL_FRAMEBUFFER:
+            return glIsFramebuffer(name) == GL_TRUE;
+        case GL_PROGRAM:
+            return glIsProgram(name) == GL_TRUE;
+        case GL_QUERY:
+            return glIsQuery(name) == GL_TRUE;
+        case GL_RENDERBUFFER:
+            return glIsRenderbuffer(name) == GL_TRUE;
+        case GL_TEXTURE:
+            return glIsTexture(name) == GL_TRUE;
+        case GL_VERTEX_ARRAY:
+            return glIsVertexArray(name) == GL_TRUE;
+        default:
+            return true;
+    }
+}
+
+void label_gl_object(GLenum identifier, GLuint name, const std::string& label) {
+    if (name == 0) {
+        return;
+    }
+#ifdef GL_VERSION_4_3
+    if (glObjectLabel && is_valid_gl_object_name(identifier, name)) {
+        glObjectLabel(identifier, name, -1, label.c_str());
+    }
+#else
+    (void)identifier;
+    (void)label;
+#endif
+}
+
+} // namespace Gl
+} // namespace Luminumbra::Rendering::Rhi
+
+namespace Luminumbra::Rendering::GlDebug {
+void LabelGlObject(GLenum identifier, GLuint name, const std::string& label) {
+    if (name == 0) {
+        return;
+    }
+#ifdef GL_VERSION_4_3
+    if (glObjectLabel) {
+        glObjectLabel(identifier, name, -1, label.c_str());
+    }
+#else
+    (void)identifier;
+    (void)label;
+#endif
+}
+
+} // namespace Luminumbra::Rendering::GlDebug

@@ -11,7 +11,8 @@ bool operator==(SamplerType type, u32 legacy_type);
 
 namespace Rhi::Gl {
 u32 program_name(ProgramHandle program);
-}
+u32 query_name(TimestampHandle query);
+} // namespace Rhi::Gl
 
 struct TextureHandle {
     u32 id = 0;

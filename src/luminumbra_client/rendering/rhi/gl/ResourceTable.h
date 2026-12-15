@@ -20,7 +20,15 @@ public:
         ViewDimension dimension;
         u32 generation;
         std::string import_name; // Empty for registry storage.
+        std::size_t buffer_bytes = 0;
     };
+
+    BufferHandle insert_buffer(u32 object, std::size_t bytes) {
+        auto handle = insert<ResourceKind::Buffer>(object);
+        if (handle)
+            m_slots[handle.m_slot].buffer_bytes = bytes;
+        return handle;
+    }
 
     template<ResourceKind K>
     const Slot* find(Handle<K> handle) const {

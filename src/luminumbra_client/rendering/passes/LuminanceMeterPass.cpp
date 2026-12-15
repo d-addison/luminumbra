@@ -3,6 +3,7 @@
 #include "core/Profiler.h"
 #include "luminumbra_common/core/CaptureContentPaths.h"
 #include "rendering/AttributedGl.h"
+#include "rendering/rhi/gl/FrameBuffers.h"
 
 #include "PassGlHelpers.h"
 #include "core/Log.h"
@@ -87,7 +88,8 @@ bool LuminanceMeterPass::execute(const RenderContext& ctx, const std::filesystem
     glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 1, 0);
     Luminumbra::Rendering::AttributedGl::UseProgram(glUseProgram, 0);
     if (m_readback.ensure(sizeof(float), 3) && m_readback.begin()) {
-        m_readback.copy_region(m_reduce_ssbo, 0, 0, sizeof(float));
+        m_readback.copy_region(
+            Rhi::Gl::BorrowedBuffer(m_reduce_ssbo, sizeof(float)).handle(), 0, 0, sizeof(float));
         m_readback.submit();
     }
     return true;
