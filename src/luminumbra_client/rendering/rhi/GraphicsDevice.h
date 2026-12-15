@@ -18,17 +18,20 @@ struct Capabilities {
     bool sampled_volume;
 };
 
-// Slots are dense, in the order declared by the pipeline layout.
+// Layout order, with an explicit binding for sparse or reordered sets.
 struct SampledTexture {
     std::string_view name;
     TextureHandle texture;
     ViewDimension dimension = ViewDimension::Image2D;
     bool allow_unbound = false;
+    int binding = -1;
 };
+
+void set_uniform(ProgramHandle, std::string_view, std::span<const Vec3>);
 
 struct Parameter {
     std::string_view name;
-    std::variant<int, float, Vec2, Vec3, Mat4> value;
+    std::variant<int, float, Vec2, Vec3, Mat4, std::span<const Vec3>> value;
 };
 
 enum class Blend {
@@ -39,26 +42,102 @@ enum class BindingExit {
     Keep,
     Unbind
 };
+struct Extent {
+    u32 width, height;
+};
 
-// Handles select a specific generation. Both spans are consumed synchronously.
-struct FullscreenDraw {
+// A window is always explicit. An empty or retired offscreen target must
+// never redirect a rejected operation to the window.
+struct Presentation {
+    bool window;
+};
+struct ClearColor {
+    bool set_viewport;
+    Extent restore_viewport{};
+    unsigned exit_binding = 0;
+};
+struct Resolve {
+    TextureHandle output;
+    TargetHandle copy_to;
+    Extent copy_extent;
+};
+struct Deferred {
+    bool depth_enabled;
+    TargetHandle copy_depth_from{};
+    TextureHandle second_color{};
+    ProgramHandle second_output_program{};
+    TextureHandle retained_array{};
+};
+struct Dome {
+    bool cull_enabled;
+    bool inherited_target;
+    bool reduced;
+};
+struct Composite {};
+struct Overlay {
+    // When present, first copy the destination color for sampling.
+    TextureHandle snapshot{};
+    TextureHandle retained_position{};
+};
+using DrawState =
+    std::variant<Blend, ClearColor, Resolve, Deferred, Dome, Composite, Overlay, Presentation>;
+
+// Large indexed parameter sets use the same immediate Shader setters as the
+// small spans. Invoke only after validation and binding the selected program.
+// The encoder never retains the callable or allocates a closure.
+class ParameterWriter {
+public:
+    ParameterWriter() = default;
+    template<class F>
+    explicit ParameterWriter(const F& write)
+        : data_(&write)
+        , write_([](const void* data, ProgramHandle program) {
+            (*static_cast<const F*>(data))(program);
+        }) {}
+    void operator()(ProgramHandle program) const {
+        if (write_)
+            write_(data_, program);
+    }
+
+private:
+    const void* data_ = nullptr;
+    void (*write_)(const void*, ProgramHandle) = nullptr;
+};
+
+// Handles select a specific generation. All spans are consumed synchronously.
+struct Draw {
     ProgramHandle program;
     const RenderResourceRegistry& resources;
     TargetHandle target;
     u32 width;
     u32 height;
-    GeometryHandle quad;
-    Blend blend;
+    GeometryHandle geometry;
+    DrawState state;
     BindingExit binding_exit;
     std::span<const SampledTexture> textures;
-    std::span<const Parameter> parameters;
+    std::span<const Parameter> parameters{};
+    ParameterWriter write{};
+};
+
+struct Blit {
+    const RenderResourceRegistry& resources;
+    TargetHandle source, destination;
+    Extent from, to;
+    bool window = false;
 };
 
 class CommandEncoder {
 public:
     virtual ~CommandEncoder() = default;
-    // A rejected draw must leave the current command stream and state untouched.
-    [[nodiscard]] virtual bool draw_fullscreen(const FullscreenDraw& draw) = 0;
+    // Rejection leaves the current command stream and state untouched.
+    [[nodiscard]] virtual bool draw(const Draw& draw) = 0;
+    [[nodiscard]] bool draw_fullscreen(const Draw& command) {
+        return draw(command);
+    }
+    [[nodiscard]] virtual bool present(const Blit& blit) = 0;
+    [[nodiscard]] virtual bool copy_depth(const Blit& blit, bool already_copied) = 0;
+    [[nodiscard]] virtual bool
+    copy_color(const RenderResourceRegistry&, TargetHandle, TextureHandle, Extent) = 0;
 };
 
 class Device {

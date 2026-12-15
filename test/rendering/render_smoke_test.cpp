@@ -12754,6 +12754,8 @@ TEST(RenderSmokeTest, RemainingPassLayoutsControlDrawSubmission) {
                 check_execute(pass);
                 pass.destroy_buffers();
             } else if (entry->layout_name == "taau_resolve") {
+                // The shader mutation is the only invalid input in this fixture.
+                targets.ctx.motion_vectors = targets.ctx.opaque_scene;
                 TaauPass pass;
                 pass.init_shader(root);
                 pass.init(targets.registry, 2, 2);

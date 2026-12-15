@@ -159,6 +159,7 @@ const std::vector<PassShaderLayout>& AllPassShaderLayouts() {
                      {"u_sceneDepth", SamplerType::Sampler2D, -1},
                      {"u_authoredSurface", SamplerType::Sampler2D, -1},
                      {"u_shadowCascades", SamplerType::Sampler2DArray, -1},
+                     {"u_shadowTintCascades", SamplerType::Sampler2DArray, -1},
                  };
                  return e;
              }()});
@@ -201,6 +202,14 @@ const std::vector<PassShaderLayout>& AllPassShaderLayouts() {
                          };
                          return e;
                      }()});
+        v.push_back(
+            {"cloud_composite", "res/shaders/ssao.vert", "res/shaders/cloud_composite.frag", [] {
+                 ExpectedLayout e;
+                 e.pass_name = "cloud_composite";
+                 e.samplers = {{"u_cloudColor", SamplerType::Sampler2D, -1},
+                               {"u_sceneDepth", SamplerType::Sampler2D, -1}};
+                 return e;
+             }()});
         // The weather overlay reuses ssao.vert. NB: gPosition is declared + bound at
         // unit 2 but never sampled in weather_system.frag -> stripped -> excluded.
         v.push_back(

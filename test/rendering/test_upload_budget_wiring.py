@@ -4109,10 +4109,13 @@ class UniformCacheWiring(unittest.TestCase):
         # generation: no per-element names, no per-frame name strings.
         self.assertNotIn("std::to_string(", ssao)
         self.assertNotIn("m_sample_names", ssao)
-        self.assertIn("ResolvePassUniformLocations( m_sample_location, *m_ssao.ssaoShader,", compact(ssao))
-        self.assertIn("m_sample_location.Reset();", body(ssao, "void SsaoPass::init_shaders("))
-        self.assertIn("m_sample_location.Reset();", body(ssao, "void SsaoPass::reset_shaders("))
-        self.assertEqual(ssao.count("glUniform3fv("), 1)
+        self.assertEqual(ssao.count('"u_samples[0]"'), 1)
+        self.assertIn("std::span<const Vec3>", ssao)
+        uniforms = read(RENDERING / "rhi/gl/Program.cpp")
+        upload = body(uniforms, "std::span<const Vec3> values)")
+        self.assertIn("registry().find(program)", upload)
+        self.assertIn("linked->getUniformLocation(name)", upload)
+        self.assertEqual(upload.count("glUniform3fv("), 1)
 
 
 class AerialIlluminationTests(unittest.TestCase):
