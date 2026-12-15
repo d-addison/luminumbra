@@ -54,11 +54,14 @@ struct FullscreenDraw {
     std::span<const Parameter> parameters;
 };
 
+struct ComputeDispatch;
+
 class CommandEncoder {
 public:
     virtual ~CommandEncoder() = default;
     // A rejected draw must leave the current command stream and state untouched.
     [[nodiscard]] virtual bool draw_fullscreen(const FullscreenDraw& draw) = 0;
+    [[nodiscard]] virtual bool dispatch(const ComputeDispatch& command) = 0;
 };
 
 class Device {
