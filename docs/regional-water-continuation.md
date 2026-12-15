@@ -153,6 +153,12 @@ Revision 17 covers persistent creature ownership, regional travel and promotion,
 and the full persistent ecology projection. Peer and replay admission reject
 revision-16 identities (`2f9b14f07886cb10` enabled, `5fd11664db9fcaad` off).
 
+Revision 18 requires the checked capture to encode the global water cursor
+once per projection, even with reused region digests. Checkpoints compare the
+water field independently of the composite. Revision-17 identities
+(`76ed4b4f10779f45` enabled, `55226f4e073e8f0c` off) fail admission.
+The cursor metadata and the byte encodings of valid world hashes stay unchanged.
+
 Revision 11 (issue #1514) replaces the regional weather producer with slow,
 spatially coherent lattice noise and gates Snow on the cold season; page bytes keep their
 format. Revision 10 (issue #1331) applies in both region modes. Crop births

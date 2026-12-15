@@ -59,7 +59,7 @@ The final 20 bytes are ASCII `regional-cadence:v1:`, appended after the calendar
 only for enabled configurations at revision 9 or later. This distinguishes the earlier enabled
 revision-9 profile (**339 bytes → `bf48b15682a969bd`**) before elapsed consumers
 and fixed-tick regional water were activated.
-The off profile uses revision 17 and **339 bytes → `55226f4e073e8f0c`**.
+The off profile uses revision 18 and **339 bytes → `da1805258fa4487b`**.
 The explicit legacy revision-3 encoder still yields **297 bytes → `60ab3c242d54ce89`**. The independent stdlib computation in
 `test/tools/test_system_config_identity.py` resolves JSON inputs through binary32 as
 SystemConfig does, applies effective fallback/clamping/count conversion, encodes with
@@ -153,7 +153,7 @@ the window around each simulation anchor widens from 3x3 to 5x5 columns, and det
 waterfall crest columns are admitted alongside explicit flowing-water sources, so crest
 chunks hold a live water grid. The page file format is unchanged. Revision-11 enabled recordings (`b371f110a92c82ef`) and off
 identities (`24b22697cd1d73c2`) are refused by admission.
-Revision 13 binds the water scheduling envelope in checked replay capture.
+Revision 13 reserves the water scheduling envelope identity for checked replay capture.
 Revision 14 makes MSVC Windows AVX2 Simplex unskew and fractal accumulation match
 GCC/Linux arithmetic. GCC/Linux terrain output and the existing mesh goldens are
 unchanged. Revision-13 peers and replays are refused in both region modes before
@@ -217,7 +217,7 @@ revision-3 identity `60ab3c242d54ce89`, earlier authority identity
 Existing matching codec literals are fixtures, not a live admission fallback.
 Hello version and wire layout are unchanged.
 
-The current historical-defaults-off configuration has identity `0bb22949f8386508`.
+The current historical-defaults-off configuration has identity `2303f96c1b10a5c7`.
 Its explicit revision-3 identity remains `74f285c5fa387d66`. Newly created worlds
 record the current render calendar even when active regions are disabled, so the
 live identity continues to follow that marker.
@@ -483,6 +483,29 @@ chunk captures also include the raw cursor in their established regional
 projection. Zero retains the existing bytes. Frozen region digests and per-chunk
 content projections do not acquire another cursor envelope. Both load entries
 restore the saved cursor before subsequent captures or water updates.
+Missing cursor metadata in legacy saves still means zero. An absent or replaced
+live scheduler refuses capture, save and state adoption.
+
+Callers supply ordered region keys and digests. Capture alone constructs
+`authoritative_chunks:v2:` using the same raw cursor as the streamed and named
+water hashes, before any reduction by the number of awake chunks. An empty
+regional list still carries the cursor. A cursor-only mismatch between valid
+water fields reports `water/cursor`. Unknown shapes report `water`.
+
+### Persisted scheduler audit
+
+- The active-region ecology projection includes the world clock, regional ledger,
+  field pages and pending ground notifications. The ledger binds cadence, holds,
+  completed work, energy ages, water debt and each region's separate water cursor.
+  Its empty, initial-allocator projection omits the local anchor until a record
+  exists or the allocator advances. That anchor can affect the next proximity pass.
+- Scheduled weather hashes the schedule, tick and horizontal anchor. Legacy
+  weather hashes its tick, storms and lightning schedule. The water resize
+  cursor is transient and deterministic authority starts resize work at zero.
+- Opt-in owner continuation persists `stream_tick` for moving anchors. The heavy
+  continuation comparison checks this field separately. Ordinary world and
+  checkpoint hashes have no independent contribution from that counter.
+  Revision 18 keeps both the owner comparison and empty-ledger conventions intact.
 
 A mismatched Hello is terminal before simulation, input admission, checkpoint
 comparison or replay publication. Pending connected handshakes and transient send

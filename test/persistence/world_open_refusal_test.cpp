@@ -3039,11 +3039,12 @@ TEST(AuthorityHashCapture, PreparationKeepsLegacyPrecedenceAndRegionalFolds) {
     EXPECT_EQ(Persistence::HashPreparedRegionDigest(prepared), expected_digest);
 }
 
-void ExpectSelectedCaptureParts(const WorldStreamingState& state,
-                                std::uint64_t cursor,
-                                const std::optional<std::string>& projection,
-                                const Persistence::AuthorityRuntimeHashes& runtime,
-                                const Persistence::AuthorityHashCapture& capture) {
+void ExpectSelectedCaptureParts(
+    const WorldStreamingState& state,
+    std::uint64_t cursor,
+    const std::optional<Persistence::AuthorityRegionDigests>& projection,
+    const Persistence::AuthorityRuntimeHashes& runtime,
+    const Persistence::AuthorityHashCapture& capture) {
     namespace P = Persistence;
     for (const auto part : {P::AuthorityCaptureParts::Chunk,
                             P::AuthorityCaptureParts::Composite,
@@ -3104,10 +3105,8 @@ TEST(AuthorityHashCapture, PinsEveryLegacyOutputSlotAtZeroAndNonzeroCursor) {
         for (const bool regions : {false, true}) {
             SCOPED_TRACE(regions);
             SCOPED_TRACE(golden.cursor);
-            const std::optional<std::string> projection =
-                regions ? std::optional("authoritative_chunks:v2:" + std::to_string(golden.cursor) +
-                                        ":")
-                        : std::nullopt;
+            const auto projection =
+                regions ? std::optional{P::AuthorityRegionDigests{}} : std::nullopt;
             const auto result =
                 P::CaptureAuthorityHashes(state, golden.cursor, projection, "entities", runtime);
             ASSERT_EQ(result.status, P::AuthorityCaptureStatus::Ready);
@@ -3122,7 +3121,8 @@ TEST(AuthorityHashCapture, PinsEveryLegacyOutputSlotAtZeroAndNonzeroCursor) {
             EXPECT_EQ(capture.chunk, regions ? golden.regional : golden.streamed);
             EXPECT_EQ(capture.composite, regions ? golden.composite_on : golden.composite_off);
             EXPECT_EQ(capture.chunk,
-                      regions ? P::StableChecksum(projection.value_or(""))
+                      regions ? P::StableChecksum("authoritative_chunks:v2:" +
+                                                  std::to_string(golden.cursor) + ":")
                               : P::ComputeWorldStreamingStateHash(state, golden.cursor));
             EXPECT_EQ(capture.composite,
                       P::ComposeWorldHash(capture.chunk,
@@ -3185,8 +3185,7 @@ TEST(AuthorityHashCapture, RuntimeEntityCursorAndRegionalInputsSelectTheirLegacy
                              &P::AuthorityRuntimeHashes::aether_state};
     for (const bool regions : {false, true}) {
         SCOPED_TRACE(regions);
-        const std::optional<std::string> projection =
-            regions ? std::optional<std::string>{"authoritative_chunks:v2:0:"} : std::nullopt;
+        const auto projection = regions ? std::optional{P::AuthorityRegionDigests{}} : std::nullopt;
         const auto baseline = P::CaptureAuthorityHashes(state, 0, projection, "entities", runtime);
         ASSERT_TRUE(baseline.capture.has_value());
         if (!baseline.capture) {
@@ -3233,9 +3232,7 @@ TEST(AuthorityHashCapture, RuntimeEntityCursorAndRegionalInputsSelectTheirLegacy
             ExpectCaptureSubHashes(result.capture->sub, expected);
             EXPECT_NE(result.capture->sub.entities, before.sub.entities);
         }
-        const auto next_projection =
-            regions ? std::optional<std::string>{"authoritative_chunks:v2:1:"} : std::nullopt;
-        const auto next = P::CaptureAuthorityHashes(state, 1, next_projection, "entities", runtime);
+        const auto next = P::CaptureAuthorityHashes(state, 1, projection, "entities", runtime);
         ASSERT_TRUE(next.capture.has_value());
         if (!next.capture) {
             return;
@@ -3787,6 +3784,13 @@ TEST(AuthorityHashCapture, InvalidRegionalOrderKeysAndPartsRefuseWithoutCapture)
         const auto result = P::CaptureAuthorityHashes(state, 0, regional);
         EXPECT_EQ(result.status, P::AuthorityCaptureStatus::PreparationRefused);
         EXPECT_FALSE(result.capture.has_value());
+        P::AuthorityRegionDigests digests;
+        for (const auto& region : regional.regions) {
+            digests.push_back({region.key, 0});
+        }
+        const auto settled = P::CaptureAuthorityHashes(state, 0, digests);
+        EXPECT_EQ(settled.status, P::AuthorityCaptureStatus::PreparationRefused);
+        EXPECT_FALSE(settled.capture.has_value());
     }
     P::AuthorityRegionalInputs ordered{
         .save_dir = {},

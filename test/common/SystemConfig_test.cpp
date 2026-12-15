@@ -273,9 +273,9 @@ TEST(SystemConfig, RegionalCadenceAuthorityIdentity) {
     EXPECT_NE(session.SystemConfigIdentity(), "bf48b15682a969bd");
     EXPECT_TRUE(session.SimulationHostIntegrationEnabled());
     session.SetActiveRegionsEnabled(false);
-    EXPECT_EQ(session.EffectiveIdentityValues().EffectiveAuthorityRulesRevision(), 17u);
+    EXPECT_EQ(session.EffectiveIdentityValues().EffectiveAuthorityRulesRevision(), 18u);
     EXPECT_NE(session.SystemConfigIdentity(), "bafe22eabc5fc385");
-    EXPECT_EQ(session.SystemConfigIdentity(), "55226f4e073e8f0c");
+    EXPECT_EQ(session.SystemConfigIdentity(), "da1805258fa4487b");
     EXPECT_FALSE(session.SimulationHostIntegrationEnabled());
     session.SetActiveRegionsEnabled(true);
     EXPECT_EQ(session.SystemConfigIdentity(), "817f21186553d7c7");

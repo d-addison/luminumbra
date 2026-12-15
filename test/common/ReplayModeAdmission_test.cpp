@@ -411,7 +411,7 @@ TEST_F(SimulationContentAdmission, DisabledRegionsPreserveHelloAndReplayIdentity
     ASSERT_EQ(RunRecord(options), 0) << logs.str();
     // Two consecutive little-endian length-prefixed identities, with the new-world
     // calendar and the original preset/species hash, even with an authored policy.
-    const std::string pinned = std::string("\x10\0\0\0", 4) + "00ada289355652b6" +
+    const std::string pinned = std::string("\x10\0\0\0", 4) + "7b722d49f1a418bd" +
                                std::string("\x10\0\0\0", 4) + "a6863d1779c2f6b9";
     EXPECT_NE(std::string(hello.begin(), hello.end()).find(pinned), std::string::npos);
     EXPECT_NE(ReadReplayModeFile(options.record_path).find(pinned), std::string::npos);
@@ -2306,6 +2306,29 @@ TEST_P(ReplayModeTerminal, MissingTerminalIsExplicitlyRefusedBeforeConfiguration
     contents->checkpoints.pop_back();
     Rewrite(*contents);
     ExpectAdmissionRefused("missing authenticated terminal checkpoint");
+}
+
+TEST_F(ReplayModeAdmission, MatchingWorldHashCannotHideChangedWaterCursor) {
+    options.ticks = 1;
+    ASSERT_EQ(RunRecord(options), 0) << logs.str();
+    auto recording = replay::ReadReplay(options.record_path);
+    ASSERT_TRUE(recording.has_value());
+    ASSERT_EQ(recording.value().checkpoints.size(), 1u);
+    auto& terminal = recording.value().checkpoints.front();
+    // Retain the recorded grid checksum and every other field, including the composite.
+    ASSERT_GE(terminal.water.size(), 16u);
+    const auto grids = terminal.water.substr(0, 16);
+    for (const bool malformed : {false, true}) {
+        SCOPED_TRACE(malformed);
+        const auto suffix = malformed ? "0123456789abcdeg" : "0123456789abcdef";
+        terminal.water = grids + "|waterSimCursor:v1:" + suffix;
+        ASSERT_NO_FATAL_FAILURE(Rewrite(recording.value()));
+        ASSERT_EQ(RunReplay(options), 1) << logs.str();
+        const auto artifact = Artifact();
+        EXPECT_EQ(artifact.at("divergence_tick"), 1u);
+        EXPECT_EQ(artifact.at("expected_world_hash"), artifact.at("actual_world_hash"));
+        EXPECT_EQ(artifact.at("divergence_section"), malformed ? "water" : "water/cursor");
+    }
 }
 
 TEST_P(ReplayModeTerminal, EveryTerminalHashIsVerifiedAndLocalized) {
