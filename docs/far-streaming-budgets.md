@@ -1,9 +1,63 @@
 # Far streaming budget measurements
 
-Version v0.3.2 is in preparation. The issue #133 harness measures, proposes
-limits and checks evidence against an independently approved file. No production
-limits ship with the harness. Native measurements, owner review, runtime limits
-and release qualification remain pending.
+For v0.3.3, issue #133 gates deterministic far-tier counts in CI. Native
+timing belongs to the v0.8.0 profiling tracker #2367. The separate production
+qualification workflow still requires native captures and independent approval.
+
+## Headless count gate {#far-headless-counts}
+
+`tools/perf/qualification/far-counts.json` records one measurement per world
+for each counter and the reviewed inclusive limits. The profile is specific
+to the headless test. It cannot serve as a production approval or prove edit
+persistence under #132.
+
+`BudgetWorlds/FarBudgetCounts.HeadlessMatrix` runs in the same auto-discovered
+`common_tests` CTest suite as `FarBudgetWorldSpec`. Each case creates an isolated
+saved world from the matrix preset and seed 424242, checks the terrain identity
+and uses the session Ladder policy. The CPU path has no display or graphics
+profile input, so each world supplies one sample for both profiles and displays.
+
+* `wanted_records` is the maximum number of keys in each tier of the full
+  wanted set at the settled pose and every traversal tick, including tick zero.
+* To bound build work, each case replays the ordered terrain actions before
+  requesting one complete tile at (0, 0) in each of V1–V5. These tiles include
+  the cave opening and the edited pit and ridge. The test uses the matrix
+  warmup bound, a fixed clock and one worker drained between frames.
+  This samples cold fill and submission at the edit site. Only the wanted
+  set is measured across the whole traversal.
+* Dense geometry exceeds the development mesh ceilings of 300,000 vertices
+  and 1,000,000 indices. For example, mountains V1 submits 2,161,590 indices.
+  The test allows 524,288 vertices and 4,194,304 indices per mesh so it can
+  observe uploads and draws. Session pools, frame allowances and production
+  code are unchanged.
+* `refresh` counts source assembly operations, planning operations, admission
+  operations and copied live records across the five tiles. The refresh shares
+  one source, so these counts stay together.
+* `reservation_operations` counts nonzero reservation attempts in each tier's
+  pool. `resident_bytes` is its peak combined CPU and logical GPU charge through
+  the completed build and upload, including scratch. V5 also owns shared
+  session controls and source storage.
+* `builds`, `uploads` and `upload_bytes` sum attempts and attempted geometry
+  bytes through cold fill. The renderer submits the settled tiles once through
+  the headless driver. `draws` counts logical tile draws and `indices` includes
+  terrain and water. Refused, incomplete or missing coverage fails the test.
+
+Each limit is `peak + peak // 10`, where `peak` is the largest of the four
+observations for that tier and counter. Rounding down allows modest growth
+in work and storage while a second build, upload or draw for a single tile
+still fails. The same rule applies to shared refresh counters. The existing
+`FarBudgetWorldSpecsPython` test checks the canonical matrix digest, world
+coverage and arithmetic. CI never updates the baseline from a candidate.
+
+To review a change, run the following twice in a configured release build.
+Compare the `far-counts` JSON rows by world, excluding test runner output.
+Review any differences, retain the new rows in `measurements` and recompute
+`limits` only for an intentional change.
+
+```sh
+cmake --build build/release --target common_tests --parallel 2
+ctest --test-dir build/release --parallel 2 --no-tests=error -V -R 'FarBudget'
+```
 
 ## Matrix and dependencies
 
@@ -66,8 +120,9 @@ python3 -B -I tools/perf/run_far_budget.py \
   --build-manifest "$EVIDENCE/performance-build.json" --out-dir "$EVIDENCE/far-production"
 ```
 
-Calibration requests session authority with `--far-ladder-diagnostics` and
-declares `"cli:--far-ladder-diagnostics":"true"`. Production omits both.
+Calibration marks the session with `--far-ladder-diagnostics` and
+declares `"cli:--far-ladder-diagnostics":"true"`. Production omits both and records the saved-world binding in
+`far_world.session_binding`.
 The v2 evidence index and each cell carry `run_kind` set to `calibration`
 or `production`. Only production evidence can enter the acceptance receipt
 or serve as its approved baseline. A complete calibration measures the

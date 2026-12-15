@@ -41,6 +41,10 @@ APPROVAL_HASHES = ('matrix_sha256', 'baseline_sha256', 'limits_sha256',
                    'client_sha256', 'build_manifest_sha256', 'systems_config_sha256')
 
 
+class LimitsApprovalError(ValueError):
+    """The selected limits are outside the owner-reviewed release policy."""
+
+
 def validate_approval(approval, revision):
     """The operator supplies owner-reviewed authority separately from the receipt.
 
@@ -68,18 +72,18 @@ def reviewed_limits(payload, approval, revision, matrix):
     """Only an independently pinned, reviewed production file may supply ceilings."""
     validate_approval(approval, revision)
     if approval['limits_sha256'] != digest(payload):
-        raise ValueError('reviewed limits identity mismatch')
+        raise LimitsApprovalError('reviewed limits identity mismatch')
     limits = decode(payload)
     exact(limits, ('schema', 'status', 'run_kind', 'profile_id', 'baseline_sha256',
                    'matrix_sha256', 'tiers', 'global_caps'), 'far budget limits')
     if (limits['schema'] != LIMITS_SCHEMA or limits['status'] != 'reviewed' or
             limits['run_kind'] != 'production'):
-        raise ValueError('enforcement requires reviewed production limits')
+        raise LimitsApprovalError('enforcement requires reviewed production limits')
     for key in ('profile_id', 'baseline_sha256', 'matrix_sha256'):
         if limits[key] != approval[key]:
-            raise ValueError('reviewed limits differ from approval: ' + key)
+            raise LimitsApprovalError('reviewed limits differ from approval: ' + key)
     if limits['matrix_sha256'] != digest(canonical(matrix)):
-        raise ValueError('reviewed limits require the approved matrix')
+        raise LimitsApprovalError('reviewed limits require the approved matrix')
     tiers = limits['tiers']
     if not isinstance(tiers, list) or len(tiers) != 5:
         raise ValueError('limits require V1 through V5')
@@ -524,6 +528,7 @@ def eviction_order(rows):
 def measurements(data, *, settled_start=None):
     if not isinstance(data.get('far_budget'), dict):
         raise ValueError('far budget evidence is missing')
+    perf.require_hardware_gl_renderer(data)
     render_contract.validate_far_budget(data)
     rows = data['far_budget']['frames']
     grouped = {'cold_or_settling': [], 'measured': []}
@@ -571,18 +576,23 @@ def validate_authority(data, *, calibration):
     elif DIAGNOSTICS_OVERRIDE in active or binding['enabled'] or binding['epoch']:
         raise ValueError('diagnostic evidence cannot qualify as a production run')
 
+    session = binding if calibration else far.get('session_binding')
+    if session is not None and (not session['attached'] or not session['epoch'] or
+                                session['refused'] or session['refusal'] != 'None' or session['error']):
+        raise ValueError('session authority requires an attached far ladder binding')
     for row in far['frames']:
         if (row['requested_mode'] != 'ladder' or row['effective_mode'] != 'ladder' or
                 row['refusal'] != 'None' or row['submission_refusal'] != 'None' or row['suppressed']):
             raise ValueError('Legacy fallback or refused far submission cannot qualify')
-        if calibration:
-            if row.get('authority_kind') != 'session' or row['world_epoch'] != binding['epoch']:
-                raise ValueError('calibration requires session authority at the attached epoch')
+        if session is not None:
+            if row.get('authority_kind') != 'session' or row['world_epoch'] != session['epoch']:
+                raise ValueError('expected session authority at the attached epoch')
             # A traversal can include streaming work. Require fresh authority without
             # applying the settled view's empty-queue rule to a moving camera.
             perf._validate_far_authority(row, ladder_baseline=True)
-        elif int(row['content_identity']) == 0:
-            raise ValueError('production requires a nonzero far fixture identity')
+        elif row.get('authority_kind') == 'session' or int(row['content_identity']) == 0:
+            raise ValueError('production requires a bound session or a nonzero far fixture identity')
+    return session
 
 
 def validate_edits(data, matrix, cell, world):
@@ -643,7 +653,7 @@ def evaluate(data, matrix, cell, world, traversal=None, *, calibration=False):
             tod=0.04, fov=qualification.EXPECTED_FOV, qualified_renderer=matrix['renderer'],
             traversal=None, require_geometry=True, require_settled=True, require_camera_chunk=True,
             require_controller=False, require_distinct_controller=False, ladder_baseline=True))
-    validate_authority(data, calibration=calibration)
+    session = validate_authority(data, calibration=calibration)
     settled_start = None
     if world['id'] == 'edited':
         if not isinstance(data.get('far_budget'), dict):
@@ -659,8 +669,8 @@ def evaluate(data, matrix, cell, world, traversal=None, *, calibration=False):
     if metrics['phases']['measured'] is None:
         raise ValueError('measured phase is missing')
     for row in data['far_budget']['frames']:
-        if calibration and row['accepted'] and (
-                row['world_epoch'] != data['far_world']['diagnostics_binding']['epoch'] or
+        if session is not None and row['accepted'] and (
+                row['world_epoch'] != session['epoch'] or
                 not row['target_serial']):
             raise ValueError('accepted budget cohort lacks the attached session epoch or target')
         for tier in row['tiers']:

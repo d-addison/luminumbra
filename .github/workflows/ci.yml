@@ -133,7 +133,9 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install standalone Python test dependencies
         if: ${{ needs.changes.outputs.needs_cpp == 'false' || needs.changes.outputs.needs_python != 'false' }}
-        run: tools/ci/apt_install.sh python3-numpy python3-pil python3-jsonschema
+        uses: ./tools/ci/packages
+        with:
+          list: apt/python.txt
       - name: Run standalone Python contracts (including CTest-registered suites)
         if: ${{ needs.changes.outputs.needs_cpp == 'false' || needs.changes.outputs.needs_python != 'false' }}
         run: python3 -B tools/ci/ci_paths.py python-tests
@@ -158,7 +160,10 @@ jobs:
         with:
           python-version: ${{ steps.floor.outputs.version }}
       - name: Install standalone Python test dependencies
-        run: python3 -m pip install numpy Pillow jsonschema
+        uses: ./tools/ci/packages
+        with:
+          list: pip/floor.txt
+          python: python3
       - name: Run standalone Python contracts at the floor
         run: python3 -B tools/ci/ci_paths.py python-tests
 
@@ -282,12 +287,9 @@ jobs:
         run: python tools/ci/qualification_capture.py preflight --lane linux-gcc --expected-sha "$QUALIFICATION_EXPECTED_SHA"
       - name: Install build and test dependencies
         if: ${{ needs.changes.outputs.needs_cpp != 'false' }}
-        run: |
-          tools/ci/apt_install.sh \
-            build-essential ccache cmake extra-cmake-modules libfreetype6-dev \
-            libgl1-mesa-dev libglu1-mesa-dev libwayland-dev libxkbcommon-dev \
-            ninja-build pkg-config python3-numpy python3-pil wayland-protocols \
-            xauth xorg-dev xvfb
+        uses: ./tools/ci/packages
+        with:
+          list: apt/build.txt
       - name: Disable compiler cache for qualification captures
         if: ${{ needs.changes.outputs.needs_cpp != 'false' && (github.event_name == 'workflow_dispatch' && inputs.qualification_capture) }}
         run: echo "CCACHE_DISABLE=1" >> "$GITHUB_ENV"
@@ -312,6 +314,11 @@ jobs:
         run: |
           tar -xf "$RUNNER_TEMP/gcc-checkpoint/build.tar"
           rm "$RUNNER_TEMP/gcc-checkpoint/build.tar"
+      - name: Stage pinned CMake dependencies
+        if: ${{ needs.changes.outputs.needs_cpp != 'false' }}
+        uses: ./tools/ci/sources
+        with:
+          profile: core
       - name: Prepare fresh RmlUi build root
         if: ${{ needs.changes.outputs.needs_cpp != 'false' && (github.event_name != 'workflow_dispatch' || inputs.qualification_capture != true) }}
         run: python3 -I -B tools/ci/rmlui_source.py init --root build/release
@@ -322,7 +329,7 @@ jobs:
           if [ "$CI_QUALIFICATION" = true ]; then
             test -f build/release/CMakeCache.txt
           else
-            cmake --preset release "-DPython3_EXECUTABLE=$(python3 -I -B -c 'import sys; print(sys.executable)')" -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            cmake --preset release "-DPython3_EXECUTABLE=$(python3 -I -B -c 'import sys; print(sys.executable)')" -DCMAKE_CXX_COMPILER_LAUNCHER=ccache -C scratch/offline-init.cmake \
               -DLUMINUMBRA_ENABLE_PREFAB_RUNTIME=ON
           fi
       - name: Reset compiler cache statistics
@@ -415,18 +422,18 @@ jobs:
         if: ${{ needs.changes.outputs.needs_cpp != 'false' && (github.ref_name == 'main' || github.base_ref == 'main') && ((github.event_name != 'workflow_dispatch' || inputs.qualification_capture != true) || matrix.shard == 1) }}
         run: |
           python3 -I -B tools/ci/rmlui_source.py init --root build/package-off
-          cmake -S . -B build/package-off "-DPython3_EXECUTABLE=$(python3 -I -B -c 'import sys; print(sys.executable)')" -G Ninja -DBUILD_TESTING=OFF -DENABLE_BINARY_RELEASES=OFF
+          cmake -S . -B build/package-off "-DPython3_EXECUTABLE=$(python3 -I -B -c 'import sys; print(sys.executable)')" -G Ninja -DBUILD_TESTING=OFF -DENABLE_BINARY_RELEASES=OFF -C scratch/offline-init.cmake
           test ! -e build/package-off/CPackConfig.cmake
           python3 -I -B tools/assets/acquire.py
           if [ "$CI_QUALIFICATION" = true ]; then
             # Reuse the completed target partitions; another cold package build
             # would consume the test job's headroom. Match the packaging options.
-            cmake -S . -B build/release "-DPython3_EXECUTABLE=$(python3 -I -B -c 'import sys; print(sys.executable)')" \
+            cmake -S . -B build/release "-DPython3_EXECUTABLE=$(python3 -I -B -c 'import sys; print(sys.executable)')" -C scratch/offline-init.cmake \
               -DBUILD_TESTING=OFF -DENABLE_BINARY_RELEASES=ON -DLUMINUMBRA_ENABLE_PREFAB_RUNTIME=OFF
             cmake --build build/release --target package --parallel 4
           else
             python3 -I -B tools/ci/rmlui_source.py init --root build/package-linux
-            cmake -S . -B build/package-linux "-DPython3_EXECUTABLE=$(python3 -I -B -c 'import sys; print(sys.executable)')" -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            cmake -S . -B build/package-linux "-DPython3_EXECUTABLE=$(python3 -I -B -c 'import sys; print(sys.executable)')" -G Ninja -DCMAKE_BUILD_TYPE=Release -C scratch/offline-init.cmake \
               -DBUILD_TESTING=OFF -DENABLE_BINARY_RELEASES=ON -DLUMINUMBRA_WARNINGS_AS_ERRORS=ON
             cmake --build build/package-linux --target package --parallel 4
           fi
@@ -463,16 +470,17 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install configure and GNS dependencies
-        run: |
-          tools/ci/apt_install.sh \
-            build-essential cmake extra-cmake-modules libabsl-dev \
-            libfreetype6-dev libgl1-mesa-dev libglu1-mesa-dev libprotobuf-dev \
-            libssl-dev libwayland-dev libxkbcommon-dev ninja-build pkg-config \
-            protobuf-compiler python3-numpy python3-pil wayland-protocols xorg-dev
+        uses: ./tools/ci/packages
+        with:
+          list: apt/gns.txt
+      - name: Stage pinned CMake dependencies
+        uses: ./tools/ci/sources
+        with:
+          profile: gns
       - name: Configure GNS and Tracy profile compile check
         run: |
           python3 -I -B tools/ci/rmlui_source.py init --root build/gns-probe
-          cmake --preset profile -B build/gns-probe "-DPython3_EXECUTABLE=$(python3 -I -B -c 'import sys; print(sys.executable)')" \
+          cmake --preset profile -B build/gns-probe "-DPython3_EXECUTABLE=$(python3 -I -B -c 'import sys; print(sys.executable)')" -C scratch/offline-init.cmake \
             -DBUILD_TESTING=ON -DLUMINUMBRA_ENABLE_GNS=ON
       - name: Build production applications against GNS and pinned Tracy
         run: |
@@ -512,18 +520,9 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install build and test dependencies
-        run: |
-          # mesa-vulkan-drivers supplies lavapipe, Mesa's software Vulkan driver.
-          # A hosted runner has no GPU and ships no Vulkan ICD at all, so without
-          # it vkCreateInstance fails outright and the Vulkan half of this lane
-          # can only ever report a null device. Discovery finds the ICD on its
-          # own; the file name carries an architecture suffix on some Mesa
-          # releases and not others, so do not pin a path to it.
-          tools/ci/apt_install.sh \
-            build-essential ccache cmake extra-cmake-modules libfreetype6-dev \
-            libgl1-mesa-dev libglu1-mesa-dev libwayland-dev libxkbcommon-dev \
-            mesa-vulkan-drivers ninja-build pkg-config python3-numpy \
-            python3-pil wayland-protocols xauth xorg-dev xvfb
+        uses: ./tools/ci/packages
+        with:
+          list: apt/diligent.txt
       - name: Disable compiler cache for qualification captures
         if: github.event_name == 'workflow_dispatch' && inputs.qualification_capture
         run: echo "CCACHE_DISABLE=1" >> "$GITHUB_ENV"
@@ -537,10 +536,14 @@ jobs:
           restore-keys: |
             diligent-rhi-linux-x64-gcc-ccache-${{ hashFiles('CMakeLists.txt', 'CMakePresets.json', 'cmake/**/*.cmake', 'src/**/*.cmake', 'test/CMakeLists.txt', 'tools/CMakeLists.txt', 'vendor/CMakeLists.txt') }}-
             diligent-rhi-linux-x64-gcc-ccache-
+      - name: Stage pinned CMake dependencies
+        uses: ./tools/ci/sources
+        with:
+          profile: diligent
       - name: Configure with Diligent RHI
         run: |
           python3 -I -B tools/ci/rmlui_source.py init --root build/release
-          cmake --preset release "-DPython3_EXECUTABLE=$(python3 -I -B -c 'import sys; print(sys.executable)')" -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+          cmake --preset release "-DPython3_EXECUTABLE=$(python3 -I -B -c 'import sys; print(sys.executable)')" -DCMAKE_CXX_COMPILER_LAUNCHER=ccache -C scratch/offline-init.cmake \
             -DLUMINUMBRA_ENABLE_DILIGENT=ON
       - name: Reset compiler cache statistics
         if: ${{ always() && !(github.event_name == 'workflow_dispatch' && inputs.qualification_capture) }}
@@ -732,7 +735,9 @@ jobs:
         with:
           fetch-depth: 0
       - name: Install formatting tool
-        run: tools/ci/apt_install.sh clang-format
+        uses: ./tools/ci/packages
+        with:
+          list: apt/format.txt
       - name: Check formatting
         run: scripts/lint.sh --format-only
 
@@ -793,38 +798,36 @@ jobs:
       - name: Validate shader scene contracts
         run: python3 -I -B tools/gates/test_shader_scenes.py
       - name: Install offline shader compiler
-        # The helper reuses this index refresh for the optional dependencies below.
-        run: tools/ci/apt_install.sh glslang-tools
+        uses: ./tools/ci/packages
+        with:
+          list: apt/shader.txt
       - name: Validate shader compiler contracts and all shader permutations
         run: |
           python3 -I -B tools/ci/test_compile_shaders.py --validator glslangValidator
           python3 -I -B tools/ci/compile_shaders.py
       - name: Install fast validation dependencies
         if: (steps.route.outputs.native != 'false' || steps.shader-scenes.outputs.needs_shader_scenes == 'true')
-        run: |
-          tools/ci/apt_install.sh \
-            build-essential ccache clang-18 clang-tidy-18 cmake extra-cmake-modules \
-            libfreetype6-dev libgl1-mesa-dev libglu1-mesa-dev libwayland-dev \
-            libxkbcommon-dev ninja-build pkg-config python3-numpy python3-pil \
-            wayland-protocols xorg-dev xvfb libgl1-mesa-dri
+        uses: ./tools/ci/packages
+        with:
+          list: apt/fast.txt
       - name: Restore fast dependency sources
         id: fast-deps
         if: (steps.route.outputs.native != 'false' || steps.shader-scenes.outputs.needs_shader_scenes == 'true')
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: scratch/fast-deps
-          key: fast-deps-v1-${{ runner.os }}-${{ hashFiles('CMakeLists.txt', 'vendor/CMakeLists.txt', 'tools/ci/deps-lock.json', 'tools/ci/offline_deps.py', 'tools/ci/path_safety.py', 'tools/ci/jolt_startup.py', 'cmake/jolt_startup.cmake', 'cmake/patches/jolt-startup.*') }}
+          key: sources-v1-${{ runner.os }}-core-${{ hashFiles('CMakeLists.txt', 'vendor/CMakeLists.txt', 'tools/ci/deps-lock.json', 'tools/ci/offline_deps.py', 'tools/ci/path_safety.py', 'tools/ci/jolt_startup.py', 'cmake/jolt_startup.cmake', 'cmake/patches/jolt-startup.*', 'vendor/rmlui/rmlui-6.1-source.json') }}
       - name: Populate missing fast dependency sources
         if: (steps.route.outputs.native != 'false' || steps.shader-scenes.outputs.needs_shader_scenes == 'true') && steps.fast-deps.outputs.cache-hit != 'true'
         run: >-
-          python3 -I -B tools/ci/offline_deps.py snapshot
+          python3 -I -B tools/ci/offline_deps.py snapshot --profile core
           --cache scratch/fast-deps/sources --lock scratch/fast-deps/lock.json
       - name: Verify and stage isolated fast dependency sources
         id: stage-deps
         if: (steps.route.outputs.native != 'false' || steps.shader-scenes.outputs.needs_shader_scenes == 'true')
         run: |
           for compiler in gcc clang; do
-            python3 -I -B tools/ci/offline_deps.py stage --build-local \
+            python3 -I -B tools/ci/offline_deps.py stage --build-local --profile core \
               --cache scratch/fast-deps/sources --lock scratch/fast-deps/lock.json \
               --dest "scratch/fast-$compiler-deps" --init "scratch/fast-$compiler-init.cmake"
           done
@@ -930,33 +933,35 @@ jobs:
             --job-started-epoch "$CI_JOB_STARTED_EPOCH" --summary-file "$GITHUB_STEP_SUMMARY"
 
   tidy-shard:
-    name: Static analysis / clang-tidy shard ${{ matrix.shard }}/3
+    name: Static analysis / clang-tidy shard ${{ matrix.shard }}/5
     needs: changes
     if: ${{ !cancelled() && needs.changes.outputs.needs_cpp != 'false' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) }}
     runs-on: ubuntu-24.04
-    # The gate analyses 458 translation units across src/, test/ and tools/ plus
-    # their first-party headers. Three standard hosted runners partition that
+    # The gate analyses every first-party translation unit across src/, test/
+    # and tools/ plus their headers. Five standard hosted runners partition that
     # full scope by path hash so every merged tip gets complete analysis within
     # the unchanged 60-minute timeout; pushes still never skip cached units.
+    # tools/ci/test_tidy_shard.py caps units per shard; add a shard, never time.
     timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3]
+        shard: [1, 2, 3, 4, 5]
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install analysis dependencies
-        run: |
-          tools/ci/apt_install.sh \
-            build-essential clang clang-tidy cmake extra-cmake-modules \
-            libfreetype6-dev libgl1-mesa-dev libglu1-mesa-dev libwayland-dev \
-            libxkbcommon-dev ninja-build pkg-config python3-numpy python3-pil \
-            wayland-protocols xorg-dev
+        uses: ./tools/ci/packages
+        with:
+          list: apt/tidy.txt
+      - name: Stage pinned CMake dependencies
+        uses: ./tools/ci/sources
+        with:
+          profile: core
       - name: Configure compile database
         run: |
           python3 -I -B tools/ci/rmlui_source.py init --root build/tidy
-          cmake -S . -B build/tidy "-DPython3_EXECUTABLE=$(python3 -I -B -c 'import sys; print(sys.executable)')" -G Ninja -DCMAKE_BUILD_TYPE=Release \
+          cmake -S . -B build/tidy "-DPython3_EXECUTABLE=$(python3 -I -B -c 'import sys; print(sys.executable)')" -G Ninja -DCMAKE_BUILD_TYPE=Release -C scratch/offline-init.cmake \
             -DCMAKE_EXPORT_COMPILE_COMMANDS=ON -DLUMINUMBRA_ENABLE_DILIGENT=OFF \
             -DLUMINUMBRA_WARNINGS_AS_ERRORS=OFF \
             -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++
@@ -974,19 +979,19 @@ jobs:
         if: github.event_name == 'pull_request'
         with:
           path: .tidy-cache
-          key: tidy-cache-${{ runner.os }}-shard${{ matrix.shard }}of3-${{ github.sha }}
-          restore-keys: tidy-cache-${{ runner.os }}-shard${{ matrix.shard }}of3-
+          key: tidy-cache-${{ runner.os }}-shard${{ matrix.shard }}of5-${{ github.sha }}
+          restore-keys: tidy-cache-${{ runner.os }}-shard${{ matrix.shard }}of5-
       - name: Run blocking clang-tidy gate
         env:
           TIDY_CACHE_MODE: ${{ github.event_name == 'pull_request' && 'readwrite' || 'writeonly' }}
-        run: scripts/tidy.sh --build-dir build/tidy --jobs 4 --shard ${{ matrix.shard }}/3 --cache-dir .tidy-cache --cache-mode "$TIDY_CACHE_MODE"
+        run: scripts/tidy.sh --build-dir build/tidy --jobs 4 --shard ${{ matrix.shard }}/5 --cache-dir .tidy-cache --cache-mode "$TIDY_CACHE_MODE"
       - name: Save clang-tidy result cache
         if: ${{ !cancelled() && github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/devel') && steps.tidy-cache.outputs.cache-hit != 'true' }}
         continue-on-error: true
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .tidy-cache
-          key: tidy-cache-${{ runner.os }}-shard${{ matrix.shard }}of3-${{ github.sha }}
+          key: tidy-cache-${{ runner.os }}-shard${{ matrix.shard }}of5-${{ github.sha }}
 
   tidy:
     # Report the required result on uncancelled ready runs, including routed skips.

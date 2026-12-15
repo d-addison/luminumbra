@@ -4,46 +4,23 @@
         <link type="text/css" href="base.rcss" />
         <link type="text/css" href="game_theme.rcss" />
     </head>
-    <body id="main_menu" class="fade-in">
-        <!-- Main title with quantum effect -->
-        <div class="container">
+    <body id="main_menu">
+        <img class="grain" src="film-grain"/>
+        <img class="motes" src="film-motes"/>
+        <div class="frame"></div>
+        <div class="folio">
+            <div class="imprint"><img class="seal" src="glyph-aperture"/><div class="rule"></div></div>
             <h1>luminumbra</h1>
             <p class="subtitle">a novel in photographs</p>
-            <div class="title-divider"></div>
-
-            <!-- Main navigation -->
             <div id="nav">
-                <button id="new_world_btn" data-screen="world_creation.rml" class="btn">
-                    New World
-                </button>
-                <button id="load_world_btn" data-screen="world_selection.rml" class="btn">
-                    Continue
-                </button>
-                <button id="gallery_btn" data-screen="gallery.rml" class="btn">
-                    Gallery
-                </button>
-                <button id="settings_btn" data-screen="settings.rml" class="btn">
-                    Settings
-                </button>
-                <button id="quit_btn" class="btn">
-                    Quit
-                </button>
-            </div>
-
-            <!-- Version info -->
-            <div class="version-info">
-                <p class="text-sm text-center">v0.3.0</p>
+                <button id="new_world_btn" data-screen="world_creation.rml" class="btn primary"><img class="icon" src="glyph-new"/>New World<img class="advance" src="glyph-arrow"/></button>
+                <button id="load_world_btn" data-screen="world_selection.rml" class="btn"><img class="icon" src="glyph-continue"/>Continue<img class="advance" src="glyph-arrow"/></button>
+                <button id="gallery_btn" data-screen="gallery.rml" class="btn"><img class="icon" src="glyph-gallery"/>Gallery<img class="advance" src="glyph-arrow"/></button>
+                <button id="settings_btn" data-screen="settings.rml" class="btn"><img class="icon" src="glyph-settings"/>Settings<img class="advance" src="glyph-arrow"/></button>
+                <button id="quit_btn" class="btn"><img class="icon" src="glyph-quit"/>Quit<img class="advance" src="glyph-arrow"/></button>
             </div>
         </div>
-
-        <!-- Background particles (CSS animation) -->
-        <div class="quantum-background">
-            <div class="particle"></div>
-            <div class="particle"></div>
-            <div class="particle"></div>
-        </div>
-
-        <!-- Notification area -->
+        <div class="version-info">v<span id="version_label"></span></div>
         <div id="notification" class="notification hidden">
             <span id="notification_text"></span>
         </div>

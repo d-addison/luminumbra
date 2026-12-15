@@ -295,6 +295,10 @@ public:
     void wake_frozen(RegionKey key) noexcept;
     void pin(RegionKey key, bool pinned, const WorldClock& clock);
     void set_populated(RegionKey key, bool populated);
+    // Sorted, unique owner keys. Admit new regions without refreshing proximity
+    // or waking existing frozen records. Only the last departure clears a bit.
+    void replace_population(std::span<const RegionKey> previous,
+                            std::span<const RegionKey> current);
     void set_water_cursor(RegionKey key, std::uint64_t cursor);
     void mark_saved(const WorldClock& clock);
     // Completed consumer work produced at tick(), consumed once by schedule(tick()+1).

@@ -88,12 +88,25 @@ def package_names(packages):
     return names
 
 
+def user_scheme_needed():
+    # Hosted runners' system Python has read-only site-packages. Plain pip
+    # falls back to the user scheme there; --ignore-installed does not.
+    if sys.prefix != sys.base_prefix:
+        return False
+    target = Path(sysconfig.get_paths()["purelib"])
+    while not target.exists() and target != target.parent:
+        target = target.parent
+    return not os.access(target, os.W_OK)
+
+
 def pip(packages, cache, hit):
     command = [sys.executable, "-I", "-B", "-m", "pip", "--disable-pip-version-check", "--no-cache-dir"]
     options = ["--only-binary=:all:", "--require-hashes", "-r", str(packages)]
     if not hit:
         run([*command, "download", "--dest", str(cache), *options])
-    run([*command, "install", "--no-index", "--find-links", str(cache), *options])
+    # Shadow distro-owned packages (no RECORD file) instead of uninstalling them.
+    scheme = ["--user"] if user_scheme_needed() else []
+    run([*command, "install", "--no-index", "--ignore-installed", *scheme, "--find-links", str(cache), *options])
 
 
 def pacman(packages, cache, hit):

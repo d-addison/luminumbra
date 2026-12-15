@@ -86,10 +86,14 @@ payload = {'schema': 'luminumbra.render_benchmark.v3',
            'profile': {'name': value('--perf-profile')},
            'width': width, 'height': height,
            'warmup_frames': int(value('--render-benchmark-warmup')),
-           'adapter': {'vendor': 'NVIDIA Corporation',
-                       'renderer': ('Mesa llvmpipe' if mode == 'wrongadapter'
-                                    else 'NVIDIA GeForce RTX 5070 Ti'),
+           'adapter': {'vendor': 'NVIDIA Corporation', 'renderer': 'NVIDIA GeForce RTX 5070 Ti',
                        'version': '4.6'}}
+if mode == 'software':
+    payload['adapter'].update(vendor='Mesa', renderer='llvmpipe')
+elif mode == 'wrongadapter':
+    payload['adapter'].update(vendor='Intel', renderer='Intel Xe')
+if mode != 'missingrenderer':
+    payload['gl_renderer'] = dict(payload['adapter'], software=mode == 'software')
 if value('--render-benchmark-frames') is not None:
     payload['frames'] = int(value('--render-benchmark-frames'))
 if mode != 'nop99':
@@ -142,6 +146,7 @@ document = {
     'workload_kind': 'fixed_view' if frames is not None else 'traversal',
     'profile': data['profile']['name'],
     'adapter': dict(data['adapter']),
+    'gl_renderer': data.get('gl_renderer'),
     'frames': frames,
     'floor': {'limit_ms': 16.67, 'p99_ms': p99,
               'verdict': 'pass' if p99 <= 16.67 else 'fail'},
@@ -177,13 +182,14 @@ def adapter(renderer=RENDERER):
 
 
 def verdict(value='pass'):
-    return {'schema': VERDICT_SCHEMA, 'floor': {'verdict': value}}
+    return {'schema': VERDICT_SCHEMA, 'floor': {'verdict': value},
+            'gl_renderer': dict(adapter(), software=False)}
 
 
 def verdict_for(workload_kind, p99=12.0):
     """A complete checker verdict for a quality traversal capture with the given kind."""
     return {'schema': VERDICT_SCHEMA, 'workload_kind': workload_kind, 'profile': 'quality',
-                'adapter': adapter(), 'frames': None,
+                'adapter': adapter(), 'gl_renderer': dict(adapter(), software=False), 'frames': None,
                 'floor': {'limit_ms': rq.render_budget.FLOOR_MS, 'p99_ms': p99, 'verdict': 'pass'},
                 'target': {'limit_ms': 8.33}}
 
@@ -997,7 +1003,7 @@ class ProcessFailureTests(RunnerTestBase):
         document = self.load_qualification()
         cell = self.cell_of(document, SURFACE_CELL)
         self.assertEqual(cell['state'], 'pass')
-        self.assertEqual(cell['adapter']['renderer'], 'Mesa llvmpipe')
+        self.assertEqual(cell['adapter']['renderer'], 'Intel Xe')
         self.assertFalse(document['adapter_matches_qualified'])
         self.assertFalse(document['render_floor_qualified'])
 
@@ -1281,6 +1287,15 @@ class VerdictReconciliationTests(RunnerTestBase):
                        'workload': {'kind': 'fixed_view'}}
         reason = rq.verdict_reason(verdict_document, capture, {'kind': 'traversal'})
         self.assertEqual(reason, 'verdict-does-not-match-capture: workload_kind')
+
+    def test_custom_checker_cannot_admit_invalid_renderer_evidence(self):
+        for mode, message in (('software', 'software'), ('missingrenderer', 'missing gl_renderer')):
+            with self.subTest(mode=mode):
+                code, _, _ = self.run_main(self.argv('--only', SURFACE_CELL), {'FAKE_CLIENT_MODE': mode})
+                self.assertEqual(code, 1)
+                cell = self.cell_of(self.load_qualification(), SURFACE_CELL)
+                self.assertEqual(cell['state'], 'invalid')
+                self.assertIn(message, cell['reason'])
 
     def test_reconciled_verdict_passes(self):
         code, _, _ = self.run_main(self.argv('--only', SURFACE_CELL))
@@ -2211,6 +2226,7 @@ class RealCheckerTests(RunnerTestBase):
             base_preset='high', preset_revision=4, saved_overrides={},
             session_overrides={'render_scale': 1.0})
         data['adapter']['renderer'] = RENDERER
+        data['gl_renderer']['renderer'] = RENDERER
         display = next(item for item in matrix['displays'] if item['id'] == '3840x1600')
         data.update(width=display['width'], height=display['height'],
                     internal_width=display['width'], internal_height=display['height'])
@@ -2328,6 +2344,7 @@ class BuildManifestTests(RealCheckerTests):
         valid = rq.read_json_object(path)
         defects = [dict(valid, schema='wrong'), dict(valid, client={'sha256': 'xyz'}),
                    dict(valid, compiler={}), dict(valid, configuration={}),
+                   dict(valid, revision='ab12'),
                    dict(valid, system={}), {key: value for key, value in valid.items()
                                            if key != 'client'}]
         for document in defects:
@@ -2412,7 +2429,8 @@ class BuildManifestTests(RealCheckerTests):
 
     def native_control(self, manifest_mode='match', mutate=False, capture_mode='private',
                        receipt_defect=None, mutate_checked_capture=False, debug_mode='pass',
-                       capture_bytes=None, debug_capture_bytes=None, real_checkers=False):
+                       capture_bytes=None, debug_capture_bytes=None, real_checkers=False,
+                       revision=None):
         client = self.native_image
         if mutate:
             client = self.tmp / self.native_image.name
@@ -2423,9 +2441,12 @@ class BuildManifestTests(RealCheckerTests):
             runtime_root = self.tmp / 'changed-runtime'
             self.make_runtime(runtime_root)
         path = self.write_build_manifest(client)
-        if manifest_mode == 'mismatch':
+        if manifest_mode == 'mismatch' or revision is not None:
             document = rq.read_json_object(path)
-            document['client']['sha256'] = '0' * 64
+            if manifest_mode == 'mismatch':
+                document['client']['sha256'] = '0' * 64
+            if revision is not None:
+                document['revision'] = revision
             path.write_text(json.dumps(document), encoding='utf-8')
         fixture, cell_id = self.positive_control()
         original = rq.runner.run_process
@@ -2556,6 +2577,14 @@ class BuildManifestTests(RealCheckerTests):
         document = self.load_qualification()
         receipt = rq.read_json_object(self.out / 'cells' / f'{cell_id}.process.json')
         return code, document['cells'][0], receipt
+
+    def test_render_cell_retains_candidate_build_and_config_identity(self):
+        revision = '1' * 40
+        code, cell, receipt = self.native_control(revision=revision)
+        self.assertEqual(code, 0)
+        self.assertEqual(cell['client']['build_revision'], revision)
+        self.assertEqual(cell['client']['systems_config_sha256'], receipt['systems_config']['sha256'])
+        self.assertTrue(receipt['systems_config']['sha256_verified'])
 
     @mock.patch.object(rq, 'MAX_FILE_BYTES', 16384)
     def test_measured_and_debug_captures_over_host_cap_are_accepted(self):
@@ -2858,6 +2887,17 @@ class AggregateTests(unittest.TestCase):
             document = self.aggregate(results)
         self.assertFalse(document['adapter_identical'])
         self.assertFalse(document['render_floor_qualified'])
+
+    def test_timing_verdict_requires_hardware_evidence(self):
+        for missing in (False, True):
+            with self.subTest(missing=missing), placeholder_bindings():
+                results = self.baseline()
+                evidence = results[4]['verdict']
+                if missing:
+                    del evidence['gl_renderer']
+                else:
+                    evidence['gl_renderer']['software'] = True
+                self.assertFalse(self.aggregate(results)['render_floor_qualified'])
 
     def test_one_cell_verdict_none_breaks_qualification(self):
         with placeholder_bindings():

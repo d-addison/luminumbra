@@ -78,6 +78,10 @@ struct SettingsBridge {
     std::function<void()> SaveGraphics;
     std::function<void(bool)> GraphicsCheckpoint;
     std::function<void(bool)> ControlsCheckpoint;
+    std::function<std::string()> GetThemeId;
+    std::function<void(const std::string&)> SetThemeId;
+    std::function<bool()> GetReducedMotion;
+    std::function<void(bool)> SetReducedMotion;
     std::function<float()> GetTextScale;
     std::function<void(float)> SetTextScale;
     std::function<bool()> GetContrast;
@@ -158,6 +162,10 @@ public:
     bool Back();
     void PollController(bool enabled);
     void ApplyTheme();
+    bool SetThemeId(const std::string& id);
+    const UI::Theme& CurrentTheme() const {
+        return m_fileInterface.theme;
+    }
     Debug::DeveloperWidgetRegistry& Screens() {
         return m_screens;
     }
@@ -240,6 +248,9 @@ public:
     void ShowMessage(const std::string& message);
     void SetSettingsBridge(SettingsBridge bridge) {
         m_settingsBridge = std::move(bridge);
+        if (m_context && m_settingsBridge.GetThemeId)
+            SetThemeId(m_settingsBridge.GetThemeId());
+        ApplyTheme();
     }
     void SetPauseActionCallback(PauseActionCallback cb) {
         m_pauseActionCallback = std::move(cb);
@@ -317,7 +328,12 @@ private:
     // shadows, and the live blurred backdrop actually render. Built in this ctor, so GL/glad
     // must already be initialised when the manager is constructed (main_client: glad at the
     // GLFW context, manager constructed right after).
-    RenderInterface_GL3 m_renderInterface;
+    class GameRenderer final : public RenderInterface_GL3 {
+    public:
+        Rml::TextureHandle LoadTexture(Rml::Vector2i& dimensions,
+                                       const Rml::String& source) override;
+    };
+    GameRenderer m_renderInterface;
     BackdropBlurQuality m_backdropBlur;
 
     Rml::Context* m_context = nullptr;
@@ -337,6 +353,8 @@ private:
     WorldPresetRenamer m_worldPresetRenamer;
     LoadWorldCallback m_loadWorldCallback;
     SettingsBridge m_settingsBridge;
+    float m_density = 0;
+    double m_notificationUntil = 0;
     bool m_populatingGraphics = false;
     bool m_settingsSaveFailed = false;
     bool m_developerDebuggerVisible = false;

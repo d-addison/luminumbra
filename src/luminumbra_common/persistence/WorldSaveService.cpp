@@ -3,8 +3,10 @@
 #include "PublicationFilesystem.h"
 #include "RecoveryDurability.h"
 #include "RegionFileWriteGuard.h"
+#include "RegionWriteWatch.h"
 #include "ReplacementOutputFile.h"
 #include "WorldSaveEncoding.h"
+#include "ai/CreaturePersistence.h"
 #include "core/Profiler.h"
 #include "systems/WeatherSystem.h"
 #include "world/FarVolumeMemory.h"
@@ -1981,6 +1983,14 @@ bool PublishProtectedMember(const std::filesystem::path& temp,
            WorldSaveService::durable_flush_directory(source_stage->directory, errors);
 }
 
+struct WrittenRegionDigest {
+    MemberDigest digest;
+    SavedInputFile::Version version{};
+    std::shared_ptr<detail::RegionWriteWatch> watch;
+    std::int64_t validation_started = 0;
+    std::uint64_t observation_revision = 0;
+};
+
 #if defined(_WIN32)
 
 std::string WindowsErrorMessage(DWORD error) {
@@ -1993,9 +2003,7 @@ bool WriteDurableRegionTemp(const std::filesystem::path& destination,
                             std::vector<std::string>* errors,
                             CreatedWorldArtifacts* artifacts = nullptr,
                             WorldSaveService::ArtifactIdentity* identity = nullptr,
-                            SavedInputFile::Version* written_version = nullptr) {
-    if (written_version)
-        *written_version = {};
+                            WrittenRegionDigest* written_region = nullptr) {
     LUMIN_PROFILE_ZONE_N("File save write");
     // At most one probe per path component, plus 128 occupied temporary names.
     auto staging = destination;
@@ -2080,7 +2088,7 @@ bool WriteDurableRegionTemp(const std::filesystem::path& destination,
     }
 
     bool stable_write_time = false;
-    if (written_version) {
+    if (written_region) {
         // Win32 can defer automatic last-write updates until the write handle
         // closes. Set the completed write time while the staging file is still
         // exclusive so that its version can be verified again after close.
@@ -2098,8 +2106,10 @@ bool WriteDurableRegionTemp(const std::filesystem::path& destination,
                      WindowsErrorMessage(error));
         return false;
     }
-    if (stable_write_time && !SavedInputFile::native_version(file, *written_version))
-        *written_version = {};
+    if (stable_write_time && SavedInputFile::native_version(file, written_region->version)) {
+        if (!written_region->watch->arm(file))
+            written_region->watch.reset();
+    }
     if (identity) {
         BY_HANDLE_FILE_INFORMATION info{};
         if (!::GetFileInformationByHandle(file, &info) ||
@@ -2228,9 +2238,7 @@ bool WriteDurableRegionTemp(const std::filesystem::path& destination,
                             std::vector<std::string>* errors,
                             CreatedWorldArtifacts* artifacts = nullptr,
                             WorldSaveService::ArtifactIdentity* identity = nullptr,
-                            SavedInputFile::Version* written_version = nullptr) {
-    if (written_version)
-        *written_version = {};
+                            WrittenRegionDigest* written_region = nullptr) {
     LUMIN_PROFILE_ZONE_N("File save write");
     // At most one probe per path component, plus 128 occupied temporary names.
     auto staging = destination;
@@ -2244,6 +2252,8 @@ bool WriteDurableRegionTemp(const std::filesystem::path& destination,
             try {
                 if (artifacts)
                     artifacts->file_created(out_temp, file);
+                if (written_region && !written_region->watch->arm(file))
+                    written_region->watch.reset();
                 report_snapshot_step("crash-staging-created", out_temp);
             } catch (...) {
                 ::close(file);
@@ -2297,9 +2307,9 @@ bool WriteDurableRegionTemp(const std::filesystem::path& destination,
             return false;
         }
         offset += static_cast<std::size_t>(written);
-        if (written_version && offset == bytes.size() &&
-            !SavedInputFile::native_version(file, *written_version))
-            *written_version = {};
+        if (written_region && offset == bytes.size() &&
+            !SavedInputFile::native_version(file, written_region->version))
+            written_region->version = {};
         try {
             report_snapshot_step("crash-staging-written", out_temp);
         } catch (...) {
@@ -2504,13 +2514,6 @@ WorldSaveService::SaveFactsScope*& ActiveFacts() {
     return active;
 }
 
-struct WrittenRegionDigest {
-    MemberDigest digest;
-    SavedInputFile::Version version{};
-    std::int64_t validation_started = 0;
-    std::uint64_t observation_revision = 0;
-};
-
 class MemberPublicationBatch {
 public:
     explicit MemberPublicationBatch(bool enabled = true)
@@ -2626,7 +2629,8 @@ bool ReplaceMember(const std::filesystem::path& temp,
                                                      written->digest,
                                                      version,
                                                      written->validation_started,
-                                                     written->observation_revision);
+                                                     written->observation_revision,
+                                                     written->watch);
         }
     }
     report_snapshot_step("after-replace", destination);
@@ -3453,6 +3457,8 @@ bool WriteRegionFile(const std::filesystem::path& path,
     }
     const bool admitted =
         active && DigestRegionRecords(path, records, written.digest, admission_error);
+    if (admitted)
+        written.watch = std::make_shared<detail::RegionWriteWatch>();
     std::filesystem::path temp_path;
     const auto staging = WorldSaveService::region_staging_path(path);
     if (reclaim_staging) {
@@ -3461,13 +3467,8 @@ bool WriteRegionFile(const std::filesystem::path& path,
         else
             ReclaimAbandonedStaging(staging);
     }
-    if (!WriteDurableRegionTemp(staging,
-                                bytes,
-                                temp_path,
-                                errors,
-                                nullptr,
-                                nullptr,
-                                admitted ? &written.version : nullptr)) {
+    if (!WriteDurableRegionTemp(
+            staging, bytes, temp_path, errors, nullptr, nullptr, admitted ? &written : nullptr)) {
         return false;
     }
 
@@ -4210,6 +4211,7 @@ WorldPersistenceInventory ReadWorldPersistenceInventory(const std::filesystem::p
         if (entry_path == WorldSaveService::world_manifest_path(save_dir) ||
             entry_path == WorldSaveService::plant_entities_path(save_dir) ||
             entry_path == WorldSaveService::plant_identities_path(save_dir) ||
+            entry_path == save_dir / luminumbra::ai::kCreaturePath ||
             entry_path == WorldSaveService::ground_objects_path(save_dir) ||
             entry_path == WorldSaveService::field_pages_path(save_dir) ||
             entry_path == WorldSaveService::active_regions_path(save_dir)) {
@@ -4822,6 +4824,7 @@ std::string VerifySnapshotIndex(const std::filesystem::path& save_dir,
                                               "chunks/region/plant-entities.json",
                                               "chunks/region/plant-identities.json",
                                               "chunks/region/ground-objects.json",
+                                              luminumbra::ai::kCreaturePath,
                                               "chunks/region/field-pages.fpg",
                                               "chunks/region/active-regions.arl"};
     std::set<std::string> listed;
@@ -8420,6 +8423,8 @@ bool WorldSaveService::member_digest_cancellable(const std::filesystem::path& sa
         if (relative == "chunks/region/plant-entities.json" ||
             relative == "chunks/region/plant-identities.json")
             maximum = SavedInputLimits::kPlantFileBytes;
+        else if (relative == luminumbra::ai::kCreaturePath)
+            maximum = luminumbra::ai::kMaxStampedCreatureBytes;
         else if (relative == "chunks/region/ground-objects.json")
             maximum = world::GroundObjectStore::kMaxFileBytes;
         else if (relative == world::FieldPageState::kRelativePath)
@@ -8493,6 +8498,14 @@ bool WorldSaveService::member_digest_cancellable(const std::filesystem::path& sa
                 plants.persistent_identity ||
                 !MergePlantIdentities(member_bytes, payload, plants, &diagnostics)) {
                 error = first_error("Corrupt plant authority: invalid identity map.");
+                return false;
+            }
+        } else if (relative == luminumbra::ai::kCreaturePath) {
+            luminumbra::ai::CreatureSnapshot snapshot;
+            if (!luminumbra::ai::LoadCreatureSnapshot(member_bytes, snapshot, error))
+                return false;
+            if (snapshot.entities.empty()) {
+                error = "Corrupt creature authority: empty creature member.";
                 return false;
             }
         } else if (relative == "chunks/region/ground-objects.json") {
@@ -10277,6 +10290,31 @@ WorldSaveService::chunk_save_acknowledgement(const std::vector<std::shared_ptr<C
     };
 }
 
+namespace {
+// Reads and validates the saved creature roster against the loaded region,
+// ground and plant authority. Returns the refusal, or an empty string when valid.
+std::string LoadSavedCreatureRoster(const SavedInputFile& input,
+                                    const world::ActiveRegionLedger& ledger,
+                                    const world::GroundObjectStore& ground,
+                                    const Ecs::EntityRegistrySnapshot& plants,
+                                    const std::stop_token& stop,
+                                    luminumbra::ai::CreatureSnapshot& roster) {
+    std::string bytes, error;
+    if (!input.read(bytes, luminumbra::ai::kMaxStampedCreatureBytes, stop) ||
+        !luminumbra::ai::LoadCreatureSnapshot(bytes, roster, error) || roster.entities.empty() ||
+        !luminumbra::ai::ValidateCreatureSnapshot(roster, ledger, ground, plants, error))
+        return error.empty() ? "Corrupt creature authority: missing or invalid roster." : error;
+    for (const auto& entity : roster.entities) {
+        const auto& region = entity.components.at("Region").at("data");
+        if (!ledger.records()
+                 .at({region.at("owner_x").get<int>(), region.at("owner_z").get<int>()})
+                 .populated)
+            return "Corrupt creature authority: unpopulated owner.";
+    }
+    return {};
+}
+} // namespace
+
 bool WorldSaveService::load_world_impl(WorldStreamingState& state,
                                        const std::filesystem::path& save_dir,
                                        std::vector<std::string>& errors,
@@ -10286,7 +10324,9 @@ bool WorldSaveService::load_world_impl(WorldStreamingState& state,
                                        std::vector<IVec3>* authoritative_inventory,
                                        std::size_t* decoded_chunk_count,
                                        bool catalog_only,
-                                       bool* payloads_verified) const {
+                                       bool* payloads_verified,
+                                       luminumbra::ai::CreatureSnapshot* creatures) const {
+    luminumbra::ai::CreatureSnapshot roster;
     const detail::SnapshotReadOwnership ownership;
     const SavedJsonReadScope json_reads;
     DecodeCounter().fetch_add(1, std::memory_order_acq_rel);
@@ -10589,7 +10629,10 @@ bool WorldSaveService::load_world_impl(WorldStreamingState& state,
             Ecs::EntityRegistrySnapshot plants;
             if (!load_plant_entities(plants, save_dir, &errors, stop))
                 return reject("");
-            if (plants.persistent_identity) {
+            const SavedInputFile creature_input(save_dir / luminumbra::ai::kCreaturePath);
+            if (plants.persistent_identity || !creature_input.missing()) {
+                if (!indexed && !creature_input.missing())
+                    return reject("Corrupt creature authority: missing snapshot index.");
                 if (!indexed)
                     return reject(
                         "Corrupt plant authority: identity map requires a snapshot index.");
@@ -10598,9 +10641,15 @@ bool WorldSaveService::load_world_impl(WorldStreamingState& state,
                         ground, save_dir, ledger.next_persistent_id(), &errors, stop))
                     return reject("");
                 std::string plant_error;
-                if (!luminumbra::foliage::ValidatePlantEntitySnapshot(
-                        plants, ledger, ground, plant_error))
+                if (plants.persistent_identity && !luminumbra::foliage::ValidatePlantEntitySnapshot(
+                                                      plants, ledger, ground, plant_error))
                     return reject(plant_error);
+                if (!creature_input.missing()) {
+                    const std::string creature_error = LoadSavedCreatureRoster(
+                        creature_input, ledger, ground, plants, stop, roster);
+                    if (!creature_error.empty())
+                        return reject(creature_error);
+                }
             }
         }
         if (stop.stop_requested())
@@ -10629,6 +10678,8 @@ bool WorldSaveService::load_world_impl(WorldStreamingState& state,
                 return reject("Saved-world validation cancelled.");
             }
         }
+        if (creatures)
+            *creatures = std::move(roster);
         if (payloads_verified)
             *payloads_verified = !indexed;
         return true;
@@ -10646,7 +10697,8 @@ bool WorldSaveService::load_world(WorldStreamingState& state,
                                   const std::unordered_set<ChunkID>* retain_chunks,
                                   std::vector<IVec3>* authoritative_inventory,
                                   std::size_t* decoded_chunk_count,
-                                  bool regional_water) const {
+                                  bool regional_water,
+                                  luminumbra::ai::CreatureSnapshot* creatures) const {
     return load_world_impl(state,
                            save_dir,
                            errors,
@@ -10655,7 +10707,9 @@ bool WorldSaveService::load_world(WorldStreamingState& state,
                            regional_water,
                            authoritative_inventory,
                            decoded_chunk_count,
-                           false);
+                           false,
+                           nullptr,
+                           creatures);
 }
 
 std::string WorldSaveService::world_hash(const WorldStreamingState& state,

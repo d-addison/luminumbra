@@ -211,6 +211,17 @@ class RenderRunnerVisibilityTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'hidden-window'):
                     runner.contract.validate(data, data['adapter']['renderer'])
 
+    def test_software_fixture_checks_contract_and_preserves_refusal(self):
+        case = runner.RenderRunnerTests('test_traversal_twice')
+        data = self.hidden_capture(runner.contract.SCHEMA)
+        data['adapter'].update(vendor='Mesa', renderer='llvmpipe')
+        data['gl_renderer'] = dict(data['adapter'], software=True)
+        original = copy.deepcopy(data)
+        self.assertEqual(case.validate_contract_fixture(data)['verdict'], 'PASS')
+        self.assertEqual(data, original)
+        with self.assertRaisesRegex(ValueError, 'software GL renderer'):
+            runner.contract.validate(data, data['adapter']['renderer'])
+
     def test_invalid_visibility_is_not_repaired(self):
         case = runner.RenderRunnerTests('test_traversal_twice')
         for mode, visible in (('headless', False), ('unknown', False), ('windowed', True),
@@ -318,6 +329,7 @@ class RenderRunnerEvidenceTests(unittest.TestCase):
     def run_child(self, command, **kwargs):
         self.calls.append((command, kwargs.copy()))
         self.assertIn('--hidden-window', command)
+        self.assertIn('--allow-software-renderer', command)
         self.assertEqual(command[command.index('--window-mode') + 1], 'windowed')
         self.assertEqual(kwargs['timeout'], 180)
         self.assertFalse(kwargs['check'])
@@ -1066,7 +1078,7 @@ add_executable(luminumbra_client_app IMPORTED)
 set_target_properties(luminumbra_client_app PROPERTIES
     IMPORTED_LOCATION [=[{Path(sys.executable).as_posix()}]=])
 function(gtest_discover_tests target)
-    cmake_parse_arguments(discovery "NO_PRETTY_VALUES" "DISCOVERY_TIMEOUT;TEST_LIST" "PROPERTIES" ${{ARGN}})
+    cmake_parse_arguments(discovery "NO_PRETTY_VALUES" "DISCOVERY_TIMEOUT;TEST_LIST;TEST_FILTER" "PROPERTIES" ${{ARGN}})
     if(NOT discovery_DISCOVERY_TIMEOUT EQUAL 120 OR discovery_UNPARSED_ARGUMENTS)
         message(FATAL_ERROR "Unexpected discovery arguments")
     endif()

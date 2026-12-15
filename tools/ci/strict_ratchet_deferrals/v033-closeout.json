@@ -1,0 +1,1 @@
+{"schema": 1, "selection": "be083d851db07ad0fc37ad9c8357b427607205af9a2c183daa6b474e1fb60a96", "reason": "The v0.3.3 closeout adds test registrations in CMake, which selects every client unit; the changed sources are covered by the per-file ratchet and clang-tidy jobs."}

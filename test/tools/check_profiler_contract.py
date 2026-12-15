@@ -1,6 +1,7 @@
 """Offline source contracts for the optional profile build (issue #395)."""
 
 import ast
+from collections import Counter
 import hashlib
 import json
 from pathlib import Path
@@ -270,10 +271,14 @@ def check_enabled_compile():
             "Profile qualification must fail open when path classification fails")
     commands = []
     for step in re.split(r"(?=^      - name: )", job, flags=re.MULTILINE)[1:]:
-        if "        run:" not in step:
+        if "uses: ./tools/ci/packages" in step and "list: apt/gns.txt" in step:
+            commands.append("install gns packages")
+        elif "        run:" not in step:
             continue
         require(not re.search(r"^        (?:if|continue-on-error):", step, re.MULTILINE),
                 "Profile qualification steps must neither skip nor ignore failure")
+        if "        run:" not in step:
+            continue
         # Compare executable commands only, allowing YAML indentation and shell continuations.
         script = step.split("        run:", 1)[1]
         script = re.sub(r"(?m)^\s*#.*$", "", script).replace("\\\n", " ")
@@ -282,15 +287,16 @@ def check_enabled_compile():
         "python3 -I -B tools/ci/rmlui_source.py init --root build/gns-probe "
         "cmake --preset profile -B build/gns-probe "
         "\"-DPython3_EXECUTABLE=$(python3 -I -B -c 'import sys; print(sys.executable)')\" "
-        "-DBUILD_TESTING=ON -DLUMINUMBRA_ENABLE_GNS=ON")
+        "-C scratch/offline-init.cmake -DBUILD_TESTING=ON -DLUMINUMBRA_ENABLE_GNS=ON")
     require(configure in commands,
             "CI must configure the enabled profile preset with both compile fixtures available")
     configure_index = commands.index(configure)
     bootstrap = commands[:configure_index]
+    require("install gns packages" in bootstrap,
+            "Profile dependencies must be installed before configure")
+    packages = read("tools/ci/packages/apt/gns.txt").split()
     for package in ("python3-numpy", "python3-pil"):
-        require(any(command.startswith("tools/ci/apt_install.sh ") and package in command.split()[1:]
-                    for command in bootstrap),
-                f"Profile BUILD_TESTING configuration requires {package} before configure")
+        require(package in packages, f"Profile BUILD_TESTING configuration requires {package} before configure")
     require(any(command.startswith(
         "cmake --build build/gns-probe --parallel 4 --target "
         "luminumbra_common luminumbra_server_app luminumbra_client_app luminumbra_client_qa_app "
@@ -467,6 +473,142 @@ def check_dependency():
             "Profile licence link must work from the generated documentation root")
 
 
+def grouped_stage_entries(pipeline, header, scopes):
+    # The frame graph owns most groups. Follow the actual receiver and method
+    # inside each executor so an unrelated group elsewhere cannot cover a pass.
+    receivers = {member: cls for cls, member in re.findall(
+        r"unique_ptr<(\w+Pass)>\s+(m_\w+_pass);", header)}
+    timers = re.findall(r"\b(\w+)\s*(?:=\s*0)?\s*,", function_body(header, "enum class GpuTimerPass"))
+    labels = re.findall(r'"(\w+)"', function_body(pipeline, "kGpuTimerPassNames[] ="))
+    require(timers and timers[-1] == "Count" and len(labels) + 1 == len(timers)
+            and len(set(labels)) == len(labels),
+            "Every GPU timer needs a distinct capture label")
+    timer_by_label = dict(zip(labels, timers[:-1]))
+    # Nested cloud timers also open groups. Foliage dispatches instead use
+    # independent scopes so they are visible even without a timer callback.
+    opened = Counter(re.findall(r"begin_gpu_pass_timer\(GpuTimerPass::(\w+)\);", pipeline))
+    closed = Counter(re.findall(r"end_gpu_pass_timer\(GpuTimerPass::(\w+)\);", pipeline))
+    require(opened == closed, "Unbalanced GPU timer groups")
+    for label, timer in timer_by_label.items():
+        require(timer in opened or label in scopes, f"Missing GPU pass group: {label}")
+    begin = function_body(pipeline, "void RenderPipeline::begin_gpu_pass_timer(")
+    end = function_body(pipeline, "void RenderPipeline::end_gpu_pass_timer(")
+    require(begin.lstrip().startswith(
+        "PassGl::push_debug_group(kGpuTimerPassNames[static_cast<size_t>(pass)]);")
+        and end.lstrip().startswith("PassGl::pop_debug_group();"),
+        "GPU timer groups must remain active with timestamp queries disabled")
+    stages = re.findall(r'\{"(\w+)",\s*&RenderPipeline::(execute_stage_\w+)\}',
+                        function_body(pipeline, "RenderPipeline::stage_executor_table()"))
+    executors = set(re.findall(r"void RenderPipeline::(execute_stage_\w+)\(", pipeline))
+    require(stages and {executor for _, executor in stages} == executors,
+            "Frame graph and stage executor inventory differ")
+    grouped = set()
+    for label, executor in stages:
+        body = function_body(pipeline, f"void RenderPipeline::{executor}(").strip()
+        if label in timer_by_label:
+            timer = timer_by_label[label]
+            opening = f"begin_gpu_pass_timer(GpuTimerPass::{timer});"
+            closing = f"end_gpu_pass_timer(GpuTimerPass::{timer});"
+            # GBuffer stays open through plant_procgen.
+            if timer == "GBuffer":
+                body += function_body(pipeline, "void RenderPipeline::finish_gbuffer_stage(")
+            start, stop = body.find(opening), body.find(closing)
+            require(0 <= start < stop, f"Missing timer group: {executor}")
+        else:
+            # The nested plant group must close before the GBuffer timer.
+            start = 1 if body.startswith("{") else 0
+            interval = function_body(body, "{") if start else body
+            stop = start + len(interval)
+            require(re.match(r'\s*PassGl::ScopedDebugGroup \w+\("' + label + r'"\);', interval),
+                    f"Missing named group: {executor}")
+        for call in re.finditer(r"\b(m_\w+_pass)->(execute\w*)\(", body):
+            require(start <= call.start() < stop, f"Ungrouped {call[0]} in {executor}")
+            grouped.add((receivers[call[1]], call[2]))
+    return grouped
+
+
+def check_pass_groups():
+    rendering = ROOT / "src/luminumbra_client/rendering"
+    pipeline = cpp_without_comments(read(rendering / "RenderPipeline.cpp"))
+    header = cpp_without_comments(read(rendering / "RenderPipeline.h"))
+    # Include attributed substeps outside the pass classes (far LOD, UI, etc.).
+    timing = cpp_without_comments(read(rendering.parent / "app/GpuPassTiming.h"))
+    expected = set(re.findall(r'"(\w+)"', function_body(timing, "constexpr auto groups =")))
+    scopes = {label for source in rendering.parent.rglob("*.cpp")
+              for label in re.findall(r'PassGl::ScopedDebugGroup\s+\w+\("(\w+)"\);',
+                                      cpp_without_comments(read(source)))}
+    require(expected and expected <= scopes, f"Missing capture groups: {sorted(expected - scopes)}")
+    # These labels have more than one owner, so check each use separately.
+    for path, signature, label in (
+            ("passes/FoliagePass.cpp", "void FoliagePass::dispatch_scatter(", "foliage"),
+            ("ImpostorBake.cpp", "ImpostorBakeResult BakeTreeImpostorAtlas(", "impostor_bake"),
+            ("ImpostorBake.cpp", "ImpostorAtlasTextures BakeTreeImpostorAtlasToTextures(", "impostor_bake")):
+        body = function_body(cpp_without_comments(read(rendering / path)), signature)
+        require(re.match(r'\s*PassGl::ScopedDebugGroup \w+\("' + label + r'"\);', body),
+                f"Missing {label} group in {signature}")
+    grouped = grouped_stage_entries(pipeline, header, scopes)
+    helpers = cpp_without_comments(read(rendering / "passes/PassGlHelpers.h"))
+    require("glPushDebugGroup(GL_DEBUG_SOURCE_APPLICATION, 0u, -1, label);" in
+            function_body(helpers, "inline void push_debug_group(")
+            and "glPopDebugGroup();" in function_body(helpers, "inline void pop_debug_group("),
+            "Missing GL debug group dispatch")
+
+    # Standalone calls bypass the graph. Hi-Z opens after input checks.
+    entries = set()
+    for source in sorted((rendering / "passes").glob("*.cpp")):
+        code = cpp_without_comments(read(source))
+        for entry in re.finditer(r"\b(\w+Pass)::(execute\w*|Render)\([^;{}]*\)(?: const)?\s*\{", code):
+            cls, method = entry.groups()
+            entries.add((cls, method))
+            body = function_body(code[entry.end() - 1:], "{").strip()
+            if method.startswith("execute"):
+                zone = f'LUMIN_PROFILE_ZONE_N("GL {cls}.{method}");'
+                require(body.startswith(zone), f"Unprofiled pass: {cls}.{method}")
+                body = body[len(zone):].lstrip()
+            if (cls, method) == ("HizPyramidPass", "execute"):
+                require('PassGl::ScopedDebugGroup group("hiz_pyramid");' in body
+                        and body.index("ScopedDebugGroup") < body.index("timer->begin()"),
+                        "Missing Hi-Z group before GPU work")
+            elif (cls, method) not in grouped or cls == "FoliagePass":
+                require(re.match(r'PassGl::ScopedDebug(?:Group|Marker) \w+\("[a-z]\w*"\);', body),
+                        f"Missing named group: {cls}.{method}")
+
+    # Inline overloads forward to the marked external entry without issuing GL work.
+    for source in sorted((rendering / "passes").glob("*Pass.h")):
+        code = cpp_without_comments(read(source))
+        for entry in re.finditer(r"\b(execute\w*|Render)\([^;{}]*\)(?: const)?\s*\{", code):
+            body = function_body(code[entry.end() - 1:], "{").strip()
+            if (source.stem, entry[1]) == ("FinalBlitPass", "execute"):
+                require(body.startswith('LUMIN_PROFILE_ZONE_N("GL FinalBlitPass.execute");'),
+                        "Missing final blit zone")
+            else:
+                require((source.stem, "execute_external") in entries
+                        and re.fullmatch(r"return execute_external\([\w, ]+\);", body),
+                        f"Ungrouped inline pass: {source.stem}.{entry[1]}")
+
+    skybox = cpp_without_comments(read(rendering / "passes/SkyboxPass.cpp"))
+    require(re.search(r'PassGl::ScopedDebugMarker \w+\("weather_overlay"\);\s*'
+                      r'execute_weather_overlay\(', function_body(skybox, "SkyboxPass::execute(")),
+            "Missing standalone skybox weather group")
+    # Inline post-processing either has its own label or delegates to the
+    # final blit inside the stage's final_blit group.
+    post = function_body(pipeline, "void execute(const RenderContext& ctx, u32 scene_color")
+    require(("PostPass", "execute") in grouped and "FinalBlitPass{}.execute(ctx);" in post
+            and re.search(r'LUMIN_PROFILE_ZONE_N\("GL PostPass.execute"\);\s*'
+                          r'PassGl::ScopedDebugMarker \w+\("post"\);', post),
+            "Missing post or final blit group")
+    require(grouped - {("PostPass", "execute")} <= entries, "Unrecognized pass definition")
+    capture = function_body(pipeline, "bool RenderPipeline::capture_ssao_parity(")
+    for method, label in (("execute_ssao", "ssao"), ("execute_blur", "ssao_blur")):
+        require(re.search(r'PassGl::ScopedDebugMarker \w+\("' + label + r'"\);\s*'
+                          r'm_ssao_pass->' + method + r'\(', capture),
+                f"Missing standalone SSAO group: {label}")
+    for scope in ("ScopedDebugGroup", "ScopedDebugMarker"):
+        body = function_body(helpers, "struct " + scope)
+        require("push_debug_group(label);" in body and "pop_debug_group();" in body,
+                f"Unbalanced {scope}")
+
+
 def check_zones():
     client = read("src/luminumbra_client/main_client.cpp")
     require('LUMIN_PROFILE_ZONE_N("Client frame")' in client
@@ -505,8 +647,7 @@ def check_zones():
             "Disposable TCP attempts must retain their job zone")
     for wait in ("TCP accept future poll", "TCP accept future get", "TCP accept future wait"):
         require(f'LUMIN_PROFILE_WAIT("{wait}"' in tcp, f"Missing wait zone: {wait}")
-    # Enumerate sibling shader implementations and pass entry points so additions
-    # cannot silently introduce an unprofiled backend.
+    # Enumerate sibling shaders so additions cannot silently skip profiling.
     for source in (ROOT / "src").rglob("*.cpp"):
         text = source.read_text(encoding="utf-8")
         for operation, name in (("CompileShader", "compile"), ("LinkProgram", "link")):
@@ -514,12 +655,6 @@ def check_zones():
                 require(re.search(r'LUMIN_PROFILE_ZONE_N\("Shader ' + name
                                   + r'"\);\s*$', text[:call.start()]),
                         f"Unprofiled shader {name}: {source.relative_to(ROOT)}")
-    for source in (ROOT / "src/luminumbra_client/rendering/passes").glob("*.cpp"):
-        text = source.read_text(encoding="utf-8")
-        for entry in re.finditer(r"\b(\w+Pass)::(execute\w*)\([^;{}]*\)(?: const)?\s*\{", text):
-            require(text[entry.end():].lstrip().startswith(
-                f'LUMIN_PROFILE_ZONE_N("GL {entry[1]}.{entry[2]}");'),
-                f"Unprofiled pass: {entry[1]}.{entry[2]}")
     saves = read("src/luminumbra_common/persistence/WorldSaveService.cpp")
     for name in ("File save write", "File save replace"):
         require(saves.count('LUMIN_PROFILE_ZONE_N("' + name + '")') == 2,
@@ -546,5 +681,6 @@ if __name__ == "__main__":
     check_disabled_gate()
     check_sampling_zones()
     check_zones()
+    check_pass_groups()
     check_dependency()
     print("Profiler source contracts passed")

@@ -44,6 +44,7 @@ inline constexpr std::size_t CreatureNodeLimit(std::size_t count, std::size_t co
 }
 // A u32 rate shifted by 32 or more is zero: ring 31 is the last useful ring.
 inline constexpr int kMaxCreatureEmitterRadius = 31;
+inline constexpr const char* kCreaturePath = "chunks/region/creature-entities.json";
 inline constexpr const char* kCreatureSchema = "luminumbra.creature_entities.v1";
 
 struct CreatureRecord {

@@ -478,10 +478,10 @@ class IdentityTest(unittest.TestCase):
         self.build(benchmarks={name: missing for name in checker.RUNS})
         self.assertEqual(self.cli()[0], 1)
 
-    def test_software_exact_matches_never_qualify_as_native(self):
+    def test_non_native_exact_matches_never_qualify_as_native(self):
         for renderer in ('Mesa LLVMPIPE', 'softpipe', 'Google SwiftShader',
                          'Microsoft Basic Render Driver', 'Vulkan lavapipe',
-                         'GDI Generic', 'gDi GeNeRiC'):
+                         'D3D12 (NVIDIA GeForce RTX 5070 Ti)', 'GDI Generic', 'gDi GeNeRiC'):
             with self.subTest(renderer=renderer):
                 self.build(benchmarks={name: benchmark(adapter=dict(ADAPTER, renderer=renderer))
                                        for name in checker.RUNS})

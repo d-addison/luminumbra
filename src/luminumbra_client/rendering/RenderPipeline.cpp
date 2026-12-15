@@ -296,6 +296,7 @@ public:
             return;
         }
         LUMIN_PROFILE_ZONE_N("GL PostPass.execute");
+        PassGl::ScopedDebugMarker group("post");
         const GLboolean depth_enabled = glIsEnabled(GL_DEPTH_TEST);
         const GLboolean blend_enabled = glIsEnabled(GL_BLEND);
         const GLboolean cull_enabled = glIsEnabled(GL_CULL_FACE);
@@ -338,10 +339,9 @@ private:
 
 // --- CONSTRUCTOR / DESTRUCTOR ---
 
-// Exists only under the command-line diagnostics opt-in. Fixed renderer limits
-// bound wanted sets to 512 keys; the two scratch vectors reserve that bound once.
-struct RenderPipeline::FarSessionDiagnostics {
-    FarSessionDiagnostics(JobSystem& workers, const FarSessionHost& callbacks)
+// A Ladder session reserves both bounded wanted sets once.
+struct RenderPipeline::FarSessionState {
+    FarSessionState(JobSystem& workers, const FarSessionHost& callbacks)
         : jobs(workers)
         , host(callbacks) {
         wanted.reserve(512);
@@ -352,6 +352,7 @@ struct RenderPipeline::FarSessionDiagnostics {
     std::unique_ptr<FarWorldSessionController> controller;
     std::vector<World::FarTileKey> wanted, previous;
     bool attempted = false, paused = false;
+    bool pumped_while_settling = false;
 };
 
 RenderPipeline::RenderPipeline()
@@ -1725,15 +1726,23 @@ bool RenderPipeline::capture_ssao_parity(const std::filesystem::path& out_dir,
         glReadPixels(0, 0, w, h, GL_RED, GL_FLOAT, buf.data());
     };
 
+    const auto render_ssao = [&]() {
+        {
+            PassGl::ScopedDebugMarker group("ssao");
+            m_ssao_pass->execute_ssao(ctx);
+        }
+        {
+            PassGl::ScopedDebugMarker group("ssao_blur");
+            m_ssao_pass->execute_blur(ctx);
+        }
+    };
     bool determinism_ok = true;
     std::vector<float> b1, b2;
     for (int q = 0; q <= 3; ++q) {
         ctx.ssao_quality = q;
-        m_ssao_pass->execute_ssao(ctx);
-        m_ssao_pass->execute_blur(ctx);
+        render_ssao();
         readback_blur(b1);
-        m_ssao_pass->execute_ssao(ctx);
-        m_ssao_pass->execute_blur(ctx);
+        render_ssao();
         readback_blur(b2);
         if (b1 != b2) {
             determinism_ok = false;
@@ -1753,29 +1762,29 @@ bool RenderPipeline::capture_ssao_parity(const std::filesystem::path& out_dir,
     return report_written && ok;
 }
 
-void RenderPipeline::enable_far_ladder_diagnostics(JobSystem& jobs, const FarSessionHost& host) {
-    if (!m_far_session_diagnostics && host.context && host.ready && host.attach && host.prepare &&
-        host.fence) {
-        m_far_session_diagnostics = std::make_unique<FarSessionDiagnostics>(jobs, host);
+void RenderPipeline::enable_far_world_session(JobSystem& jobs, const FarSessionHost& host) {
+    if (!m_far_session && host.context && host.ready && host.attach && host.prepare && host.fence) {
+        m_far_session = std::make_unique<FarSessionState>(jobs, host);
         m_far_ladder_binding.enabled = true;
     }
 }
 
 void RenderPipeline::resume_far_world_readers() {
-    if (m_far_session_diagnostics && m_far_session_diagnostics->controller) {
-        const auto& host = m_far_session_diagnostics->host;
+    if (m_far_session && m_far_session->controller) {
+        const auto& host = m_far_session->host;
         host.fence(host.context, false);
-        m_far_session_diagnostics->paused = false;
+        m_far_session->paused = false;
     }
 }
 
-void RenderPipeline::prepare_far_session_diagnostics(Systems::SHIELD_WorldSystem& world_system,
-                                                     const Camera& camera) {
-    if (!m_far_session_diagnostics || m_far_world_preview || m_offscreen_target_active ||
-        m_far_world_paired || !m_far_world_submission ||
+void RenderPipeline::prepare_far_world_session(Systems::SHIELD_WorldSystem& world_system,
+                                               const Camera& camera,
+                                               UploadPresentation presentation) {
+    if (!m_far_session || m_far_world_preview || m_offscreen_target_active || m_far_world_paired ||
+        !m_far_world_submission ||
         m_far_world->Selection(FarWorldPurpose::World).requested != FarWorldMode::Ladder)
         return;
-    auto& state = *m_far_session_diagnostics;
+    auto& state = *m_far_session;
     if (state.paused || !state.host.ready(state.host.context, world_system))
         return;
     if (!state.controller) {
@@ -1799,7 +1808,7 @@ void RenderPipeline::prepare_far_session_diagnostics(Systems::SHIELD_WorldSystem
             *caves,
             World::FarVolumeNumericProfile::RawFloat,
             world_system.debug_water_sim_resolution()};
-        const auto limits = FarWorldDiagnosticsSessionLimits([](const void*) noexcept {
+        const auto limits = FarWorldSessionLimits([](const void*) noexcept {
             return static_cast<std::uint64_t>(
                 std::chrono::duration_cast<std::chrono::milliseconds>(
                     std::chrono::steady_clock::now().time_since_epoch())
@@ -1819,21 +1828,26 @@ void RenderPipeline::prepare_far_session_diagnostics(Systems::SHIELD_WorldSystem
             if (refusal == FarWorldRefusal::HostAttachFailed && error.empty())
                 error = "Host could not provide the authority source.";
             m_far_ladder_binding.Refuse(refusal, error);
-            LUMINUMBRA_CORE_WARN("Far ladder diagnostics binding refused: {} {}",
-                                 FarWorldRefusalName(refusal),
-                                 error);
+            LUMINUMBRA_CORE_WARN(
+                "Far ladder binding refused: {} {}", FarWorldRefusalName(refusal), error);
             return;
         }
         const auto attached = controller->Attach(producer, world);
         if (attached != FarWorldRefusal::None) {
             m_far_ladder_binding.Refuse(attached, "Configured source attachment refused.");
-            LUMINUMBRA_CORE_WARN("Far ladder diagnostics binding refused: {}",
-                                 FarWorldRefusalName(attached));
+            LUMINUMBRA_CORE_WARN("Far ladder binding refused: {}", FarWorldRefusalName(attached));
             return;
         }
         state.controller = std::move(controller);
         m_far_ladder_binding.attached = true;
     }
+    // Bind at the first safe boundary, but wait for the world camera before
+    // starting a capture. Upload retries share one pump with the frame they
+    // hold, even though each render call has a distinct diagnostic frame ID.
+    if (presentation == UploadPresentation::Loading ||
+        (presentation == UploadPresentation::Settled && state.pumped_while_settling))
+        return;
+
     // Preparation runs even while effective selection is still Legacy. Refresh
     // saved authority through the session, but delegate every capture pump to the
     // controller. Workers finish before any new source image copies live data.
@@ -1847,7 +1861,9 @@ void RenderPipeline::prepare_far_session_diagnostics(Systems::SHIELD_WorldSystem
         if (state.controller->Request(state.wanted))
             state.previous = state.wanted;
     }
-    state.controller->Pump(m_far_world_frame + 1);
+    const bool warmup = state.host.benchmark_warmup && state.host.benchmark_warmup();
+    state.controller->Pump(m_far_world_frame + 1, warmup);
+    state.pumped_while_settling = presentation == UploadPresentation::Settled;
 }
 
 void RenderPipeline::attach_farlod_job_system(JobSystem* job_system) {
@@ -1881,9 +1897,9 @@ void RenderPipeline::wait_for_accepted_far_tile_writes() {
 
 void RenderPipeline::wait_for_world_readers() {
     // Pause only; a failed open resumes the same retained capture and target.
-    if (m_far_session_diagnostics && m_far_session_diagnostics->controller) {
-        m_far_session_diagnostics->paused = true;
-        const auto& host = m_far_session_diagnostics->host;
+    if (m_far_session && m_far_session->controller) {
+        m_far_session->paused = true;
+        const auto& host = m_far_session->host;
         host.fence(host.context, true);
     }
     // Volume renderers own immutable authority; legacy builds/writers borrow the live world.
@@ -1893,13 +1909,14 @@ void RenderPipeline::wait_for_world_readers() {
 }
 
 void RenderPipeline::prepare_world_swap() {
-    if (m_far_session_diagnostics) {
-        m_far_session_diagnostics->controller.reset();
-        m_far_session_diagnostics->previous.clear();
-        m_far_session_diagnostics->attempted = false;
+    if (m_far_session) {
+        m_far_session->controller.reset();
+        m_far_session->previous.clear();
+        m_far_session->attempted = false;
+        m_far_session->pumped_while_settling = false;
         m_far_ladder_binding = {};
         m_far_ladder_binding.enabled = true;
-        m_far_session_diagnostics->paused = false;
+        m_far_session->paused = false;
     }
     m_far_world->PrepareWorldSwap();
     m_waterfall_pass->destroy_geometry();
@@ -2876,7 +2893,7 @@ void RenderPipeline::set_gpu_stage_attribution(bool enabled) {
     refresh_scatter_gpu_timers();
 }
 
-void RenderPipeline::set_gpu_pass_timing(bool enabled) {
+void RenderPipeline::set_gpu_pass_timing(bool enabled, std::string_view renderer_report) {
     if (!enabled) {
         finish_gpu_pass_timing();
         m_pass_timing_recorder.reset();
@@ -2899,10 +2916,11 @@ void RenderPipeline::set_gpu_pass_timing(bool enabled) {
         luminumbra::core::IsSoftwareGlRenderer(identity(GL_VENDOR), identity(GL_RENDERER));
     m_pass_timing->initialize(true, !software);
     m_pass_timing_recorder =
-        std::make_unique<Client::Measurement::GpuPassTimingRecorder>(true, "logs");
+        std::make_unique<Client::Measurement::GpuPassTimingRecorder>(true, "logs", renderer_report);
     m_pass_timing_csv_failed = false;
     if (!m_pass_timing_recorder->active())
-        LUMINUMBRA_CORE_ERROR("Cannot open GPU timing or paired attribution CSV in logs");
+        LUMINUMBRA_CORE_ERROR(
+            "Cannot open GPU pass timing or paired attribution artifacts in logs/");
     if (!m_pass_timing->supported())
         LUMINUMBRA_CORE_WARN(
             "Per-pass GPU timing unavailable on this software or unsupported GL context");
@@ -3331,8 +3349,8 @@ void RenderPipeline::render_frame(entt::registry& registry,
     const auto purpose = m_offscreen_target_active ? FarWorldPurpose::OffscreenPreview
                          : m_far_world_preview     ? FarWorldPurpose::Preview
                                                    : FarWorldPurpose::World;
-    if (m_far_session_diagnostics && purpose == FarWorldPurpose::World)
-        prepare_far_session_diagnostics(world_system, camera);
+    if (m_far_session && purpose == FarWorldPurpose::World)
+        prepare_far_world_session(world_system, camera, presentation);
     select_frame_far_world(
         FarWorldSubmissionOverride(
             ApplyLegacyFarWorldEnable(m_far_world->Selection(purpose), m_legacy_far_enabled),
@@ -3344,6 +3362,8 @@ void RenderPipeline::render_frame(entt::registry& registry,
         registry, world_system, camera, deltaTime, wireframe, presentation, sky_publication);
     if (!m_frame_prepared.valid)
         return;
+    if (m_far_session && purpose == FarWorldPurpose::World)
+        m_far_session->pumped_while_settling = false;
     // Retain the exact ON temporal inputs before the frame epilogue updates them.
     m_far_world_pair_prev_view_proj = m_prev_view_proj;
     m_far_world_pair_prev_time = m_prev_time;
@@ -3553,7 +3573,8 @@ bool RenderPipeline::render_far_world_off_pair(const Camera& camera) {
 }
 
 void RenderPipeline::select_frame_far_world(FarWorldSelection selection, const Camera& camera) {
-    m_frame_far_selection = m_gbuffer_pass->SelectFarWorldRenderer(selection);
+    m_frame_far_selection =
+        m_gbuffer_pass->SelectFarWorldRenderer(m_far_ladder_binding.Resolve(selection));
     const auto plane = FarWorldPlane(m_frame_far_selection.effective);
     if (camera.GetFarPlane() != plane) {
         m_taau_pass->invalidate_history();
@@ -5497,7 +5518,7 @@ void RenderPipeline::cleanup_gpu_resources() {
     m_post_pass->destroy(m_render_registry);
     // Release allocations while the captured context is current, including
     // startup failure. Repeated shutdown/destruction sees an empty owner.
-    m_far_session_diagnostics.reset();
+    m_far_session.reset();
     m_far_ladder_binding = {};
     m_far_world->Shutdown();
     if (m_farlod) {

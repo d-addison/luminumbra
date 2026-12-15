@@ -38,6 +38,8 @@ class TransactionOwnership;
 struct BoundPublicationStage;
 
 namespace detail {
+class RegionWriteWatch;
+
 // Reuse only completed flushes of strict save-root ancestors while writer
 // ownership is held. Entries within the save root can change at every phase.
 class AncestorFlushBatch {
@@ -135,8 +137,9 @@ std::filesystem::path journal_directory(const std::filesystem::path& save_dir);
 
 // Allow-list for relative member paths: world_info.json, aether_state.efs and
 // chunks/region/{world-manifest.json, plant-entities.json, plant-identities.json,
-// ground-objects.json, field-pages.fpg, active-regions.arl, r.<int>.<int>.lmr}. Rejects empty,
-// absolute, drive/UNC, backslash and any ".." component. snapshot.json itself is not a member.
+// ground-objects.json, creature-entities.json, field-pages.fpg, active-regions.arl,
+// r.<int>.<int>.lmr}. Rejects empty, absolute, drive/UNC, backslash and any ".." component.
+// snapshot.json itself is not a member.
 bool member_path_allowed(std::string_view relative_path);
 
 // Canonical deterministic JSON encoding / strict decoding. decode enforces the schema, sorted
@@ -252,16 +255,16 @@ public:
                                   std::vector<std::string>* errors);
     // A writer may supply a digest of its admitted output, bound to the installed native
     // version. Commit reuses it only for the standard member validator and an unchanged file.
-    // Capture `validation_started` before validating or writing the bytes. A version whose
-    // timestamps are not safely older than the earlier of that sample and transaction
-    // construction is never remembered; commit re-reads and re-hashes it. A supplied
-    // observation revision only narrows reuse to the publication that produced the digest.
+    // Capture `validation_started` before validating or writing the bytes. Fresh output
+    // additionally requires a watch on the writer's file through publication and commit.
+    // The observation revision alone cannot detect an external same-tick overwrite.
     static std::int64_t written_digest_validation_start();
     void remember_written_digest(const std::filesystem::path& destination,
                                  const MemberDigest& digest,
                                  const std::array<std::uint64_t, 8>& version,
                                  std::int64_t validation_started,
-                                 std::optional<std::uint64_t> publication_revision = std::nullopt);
+                                 std::optional<std::uint64_t> publication_revision = std::nullopt,
+                                 std::shared_ptr<const detail::RegionWriteWatch> watch = {});
     // Commits: validates every protected member, publishes the new
     // index (durable commit point), then deletes the journal. Failure before the commit point rolls
     // back.
@@ -362,6 +365,7 @@ private:
         MemberDigest digest;
         std::array<std::uint64_t, 8> version;
         std::optional<std::uint64_t> publication_revision;
+        std::shared_ptr<const detail::RegionWriteWatch> watch;
     };
     std::unordered_map<std::string, WrittenDigest> m_written_digests;
     std::vector<std::function<void()>> m_committed_actions;

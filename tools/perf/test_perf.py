@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import io
 import json
 import platform
 import subprocess
@@ -66,7 +67,12 @@ def run_document(samples: list[float], key: str = "same") -> dict:
     return document
 
 
-def far_capture():
+def hardware_renderer():
+    return dict(vendor="NVIDIA Corporation", renderer="NVIDIA GeForce RTX 5070 Ti/PCIe/SSE2",
+                version="4.6.0 NVIDIA 580.0", software=False)
+
+
+def far_capture(count=4, warmup=2):
     rows = [dict(frame=frame, requested_mode="ladder", effective_mode="ladder", refusal="None",
                  submission_refusal="None", suppressed=False, coverage_settled=True,
                  content_identity="18446744073709551615",
@@ -74,9 +80,9 @@ def far_capture():
                                 generation_outstanding=False, meshing_outstanding=False),
                  settings=dict(gns_compiled=True, active_regions=True,
                                water_cells_per_side=16, grass_density_scale=1.6))
-            for frame in range(2, 6)]
-    data = dict(schema="luminumbra.render_benchmark.v3", frames=4, warmup_frames=2,
-                far_world=dict(frames=rows))
+            for frame in range(warmup, warmup + count)]
+    data = dict(schema="luminumbra.render_benchmark.v3", frames=count, warmup_frames=warmup,
+                gl_renderer=hardware_renderer(), far_world=dict(frames=rows))
     update_far_summary(data)
     return data
 
@@ -122,7 +128,101 @@ def default_binding():
                 refusal='None', error='', epoch=0)
 
 
+class GlRendererValidationTest(unittest.TestCase):
+    def test_native_clients_require_renderer_even_with_default_backend(self):
+        for binary in ("luminumbra_client_app", "luminumbra_client_qa_app.exe"):
+            document = run_document([1.0, 2.0])
+            document["enforcement"] = "observation"
+            document["workload"].update(layer="end-to-end", evidence_contract="process-exit")
+            document["build"]["binary"] = binary
+            document["comparability_key"] = perf.stable_hash(perf.canonical_identity(document))
+            with self.subTest(binary=binary):
+                self.assertIn("missing gl_renderer", " ".join(perf.validate_run(document)))
+                document["gl_renderer"] = hardware_renderer()
+                document["comparability_key"] = perf.stable_hash(perf.canonical_identity(document))
+                self.assertEqual(perf.validate_run(document), [])
+
+    def test_validate_requires_hardware_for_opengl_and_ladder_timings(self):
+        translated = dict(vendor="Microsoft Corporation", renderer="D3D12 (NVIDIA GeForce RTX 5070 Ti)",
+                          version="4.6 (Core Profile) Mesa 24.0", software=False)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "timing.json"
+            for ladder in (False, True):
+                for renderer, refusal in (
+                    (None, "missing gl_renderer"),
+                    (dict(hardware_renderer(), renderer="llvmpipe", software=True), "software"),
+                    (translated, "Mesa D3D12 translation layer"),
+                    (dict(translated, software=True), "Mesa D3D12 translation layer"),
+                    (dict(translated, vendor="Mesa", renderer="D3D12 (AMD Radeon RX 6800 XT)"),
+                     "Mesa D3D12 translation layer"),
+                    (dict(hardware_renderer(), software=0), "boolean"),
+                    (dict(hardware_renderer(), version=""), "version"),
+                    (hardware_renderer(), ""),
+                    (dict(hardware_renderer(), vendor="Microsoft Corporation"), ""),
+                    (dict(translated, vendor="AMD",
+                          renderer="AMD Radeon RX 6800 XT (radeonsi, LLVM 18.1.8)"), ""),
+                    (dict(translated, vendor="Mesa", renderer="AMD Radeon RX 6800 XT D3D12 (metadata)"), ""),
+                ):
+                    document = far_capture() if ladder else run_document([1.0, 2.0])
+                    if renderer is None:
+                        document.pop("gl_renderer", None)
+                    else:
+                        document["gl_renderer"] = renderer
+                    if not ladder:
+                        document["build"]["renderer"] = "opengl"
+                        document["comparability_key"] = perf.stable_hash(perf.canonical_identity(document))
+                    path.write_text(json.dumps(document), encoding="utf-8")
+                    args = ["validate", str(path)] + (["--ladder-baseline"] if ladder else [])
+                    with self.subTest(ladder=ladder, renderer=renderer), mock.patch(
+                            "sys.stderr", new_callable=io.StringIO) as errors:
+                        self.assertEqual(perf.main(args), int(bool(refusal)), errors.getvalue())
+                        self.assertIn(refusal, errors.getvalue())
+
+    def test_opengl_runner_propagates_the_observed_device(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "run.json"
+            evidence = Path(directory) / "capture.json"
+            manifest = Path(directory) / "build.json"
+            write_build_manifest(manifest)
+            for software in (True, False):
+                device = dict(hardware_renderer(), software=software)
+                payload = json.dumps({"gl_renderer": device})
+                with self.subTest(software=software):
+                    status = perf.main([
+                        "run", "--workload", "fixture", "--layer", "rendering-cpu",
+                        "--renderer", "opengl", "--evidence", str(evidence),
+                        "--build-manifest", str(manifest), "--commit", "a" * 40,
+                        "--samples", "1", "--warmup", "0", "--output", str(output),
+                        "--", sys.executable, "-B", "-c",
+                        "import pathlib,sys; pathlib.Path(sys.argv[1]).write_text(sys.argv[2])",
+                        str(evidence), payload,
+                    ])
+                    self.assertEqual(status, int(software))
+                    if not software:
+                        self.assertEqual(perf.load_run(output)["gl_renderer"], device)
+
+
 class FarModeReportingTest(unittest.TestCase):
+    def test_far_modes_and_mismatch_reason_required_for_all_captures(self):
+        for schema in ("v2", "v3", "v4"):
+            for missing in ("far_world", "requested_mode", "effective_mode", "refusal", "None"):
+                data = far_capture()
+                data["schema"] = "luminumbra.render_benchmark." + schema
+                row = data["far_world"]["frames"][1]
+                row["effective_mode"] = "legacy"
+                row["refusal"] = "ImmutableAuthorityUnavailable"
+                update_far_summary(data)
+                perf.validate_far_world_reporting(data)
+                if missing == "far_world":
+                    del data[missing]
+                elif missing == "None":
+                    row["refusal"] = "None"
+                    update_far_summary(data)
+                else:
+                    del row[missing]
+                with self.subTest(schema=schema, missing=missing), self.assertRaises(ValueError):
+                    perf.validate_far_world_reporting(data)
+
     def test_requested_diagnostics_never_ladder_names_binding_refusal(self):
         data = refused_diagnostics_capture()
         with self.assertRaisesRegex(ValueError, 'Source capture membership exceeds its limit') as raised:
@@ -278,7 +378,8 @@ class FarModeReportingTest(unittest.TestCase):
         controls = [dict(streaming=dict(generation_pending=1, meshing_pending=0, terrain_uploads_pending=0)),
                     dict(streaming=dict(generation_pending=0, meshing_pending=1, terrain_uploads_pending=0)),
                     dict(streaming=dict(generation_pending=0, meshing_pending=0, terrain_uploads_pending=1)),
-                    dict(effective_mode='legacy'), dict(requested_mode='legacy'),
+                    dict(effective_mode='legacy', refusal='HostAttachFailed'),
+                    dict(requested_mode='legacy', effective_mode='legacy'),
                     dict(refusal='ImmutableAuthorityUnavailable'), dict(suppressed=True),
                     dict(suppressed=True, submission_refusal='LiveOwnershipIncomplete'),
                     dict(suppressed=True, submission_refusal='LogicalStoreAdmission'),
@@ -333,7 +434,8 @@ class FarModeReportingTest(unittest.TestCase):
             mutation(data)
             with self.subTest(mutation=mutation), self.assertRaises(ValueError):
                 perf.validate_far_world_reporting(data, ladder_baseline=True)
-        perf.validate_far_world_reporting({'frames': 4})
+        with self.assertRaisesRegex(ValueError, 'requires far-world frame evidence'):
+            perf.validate_far_world_reporting({'frames': 4})
 
     def test_perf_ladder_cli_rejection_and_repair(self):
         with tempfile.TemporaryDirectory() as directory:

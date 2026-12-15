@@ -1,6 +1,6 @@
 # Coordinated delivery roadmap
 
-Updated December 13, 2026. Engine, game and art-pack versions can differ.
+Updated December 14, 2026. Engine, game and art-pack versions can differ.
 Milestones describe objectives. Release records identify what was published
 and which checks applied.
 
@@ -25,13 +25,12 @@ pairs each capability with source and regression evidence.
   foliage and water state. See `GameSession::RunRegionScheduler` and
   `SaveWorldStateToImpl` in `src/luminumbra_common/world/GameSession.cpp` and
   `SessionSavesAndReloadsParkedEditedChunk` in `test/common/WorldDurableResidency_test.cpp`.
-- **Diagnostics-only binding.** Ladder is requested by default. `main` in
-  `src/luminumbra_client/main_client.cpp` attaches the session host only with
-  `--far-ladder-diagnostics` and Ladder enabled. Without immutable authority,
-  the renderer reports refusal and uses Legacy. See
-  `test_default_path_has_no_session_authority_attachment` in
-  `test/rendering/test_upload_budget_wiring.py`. Production activation and
-  durable edit propagation remain v0.3.3 work.
+- **Saved-world Ladder binding.** The default Ladder request activates the
+  session host in `src/luminumbra_client/main_client.cpp`. Legacy stays effective
+  until immutable authority is admitted. See
+  `test_reference_ladder_request_installs_session_authority_without_diagnostics`
+  in `test/rendering/test_upload_budget_wiring.py`. Native qualification and
+  durable edit propagation remain open.
 - **Outstanding creature implementation.** `BuildCreatureSnapshot` and
   `ApplyCreatureSnapshot` in `src/luminumbra_common/ai/CreaturePersistence.cpp`
   support codec round trips (`EveryComponentAndEveryFieldRoundTripsBitExactly`
@@ -104,6 +103,16 @@ two-established-peer lockstep reconnect, discovery/directory/browser, physical
 generated avatars, ordinary-protocol AI clients and runnable previews after
 completed slices. Public discovery does not itself provide NAT traversal or
 imply host migration, matchmaking or private Steam relay availability.
+
+### Body controller milestones
+
+The [body controller design](plans/body-controller.md) and
+[implementation lanes](plans/body-controller-tasks.md) are under review.
+Implementation follows owner review and publication of v0.3.3. Milestone 16
+(A) covers the shared intent core, biped movement, handling and prediction.
+Milestone 17 (B) extends it to creature bodies, possession, mounts and active
+ragdoll. Both gate correctness and native visuals. Timing and comparative
+A/B evidence belong to milestone 7 (v0.8.0).
 
 ## Limits and acceptance still tracked
 

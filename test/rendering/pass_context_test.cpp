@@ -10,6 +10,8 @@
 //     (proves gbuffer_position + the scent path run);
 //   * each pass is a true no-op when OFF (mode None / inactive mirror) -> target stays
 //     as cleared.
+#include "../fixtures/TerrainFixtureParams.h"
+#include "../support/UniqueTempPath.h"
 #include "luminumbra_client/core/IsolationConfig.h"
 #include "luminumbra_client/core/PresentationClock.h"
 #include "luminumbra_client/rendering/Camera.h"
@@ -38,7 +40,10 @@
 #include "luminumbra_client/rendering/passes/TaauPass.h"
 #include "luminumbra_common/components/CoreComponents.h"
 #include "luminumbra_common/core/GraphicsPresets.h"
+#include "luminumbra_common/core/JobSystem.h"
+#include "luminumbra_common/persistence/WorldSaveService.h"
 #include "luminumbra_common/systems/SHIELD_WorldSystem.h"
+#include "luminumbra_common/systems/WaterSystem.h"
 #include <glm/gtc/matrix_transform.hpp>
 #include <glm/gtc/quaternion.hpp>
 #include <glm/gtc/type_ptr.hpp>
@@ -3265,6 +3270,94 @@ TEST(PassContext, CloudScrollIsDownwindAndContinuousAcrossWindChanges) {
     EXPECT_EQ(glGetError(), GL_NO_ERROR);
 }
 
+void AdoptTerrainUploads(Luminumbra::Systems::SHIELD_WorldSystem& world, int chunks) {
+    using namespace Luminumbra;
+    for (int x = 0; x < chunks; ++x) {
+        auto chunk = std::make_shared<Chunk>(IVec3{x, 0, 0});
+        chunk->mesh_vertices = {
+            {{0, 0, 0}, {0, 1, 0}, 1}, {{0, 0, 1}, {0, 1, 0}, 1}, {{1, 0, 0}, {0, 1, 0}, 1}};
+        chunk->mesh_indices = {0, 1, 2};
+        chunk->mesh_version.store(1);
+        chunk->set_state(ChunkState::Ready);
+        ASSERT_TRUE(world.adopt_streamed_chunk(chunk));
+    }
+}
+
+TEST(PassContext, HeldWarmupFramePumpsFarSessionOnlyOnce) {
+    HiddenGlContext gl;
+    ASSERT_TRUE(gl.ready()) << gl.error();
+    using namespace Luminumbra;
+    using namespace Luminumbra::Rendering;
+    using Producer = World::FarWorldAuthorityProducer;
+    TestSupport::ScopedTempFile saved("far_warmup_", "");
+    ASSERT_TRUE(Persistence::WorldSaveService{}.save_world(WorldStreamingState{}, saved.Path()));
+    const auto params = Luminumbra::Test::SyntheticTerrainParams();
+    Systems::WaterSystem water(nullptr, nullptr);
+    struct Host {
+        std::shared_ptr<Systems::SHIELD_WorldSystem> world;
+        std::filesystem::path root;
+    } host{std::make_shared<Systems::SHIELD_WorldSystem>(nullptr, &water, params, 1337),
+           saved.Path()};
+    JobSystem jobs;
+    jobs.startup(1);
+    bool warmup = true;
+    int pumps = 0;
+    RenderPipeline pipeline;
+    ASSERT_TRUE(pipeline.startup(64, 48, LUMINUMBRA_SOURCE_ROOT));
+    pipeline.set_far_lod_enabled(false);
+    pipeline.set_far_world_mode(FarWorldMode::Ladder);
+    pipeline.enable_far_world_session(
+        jobs,
+        {.context = &host,
+         .ready = [](void*, const Systems::SHIELD_WorldSystem&) { return true; },
+         .attach =
+             [](void* context,
+                const World::FarWorldAuthorityConfig& config,
+                std::string& error,
+                std::shared_ptr<Producer>& producer,
+                std::shared_ptr<const Systems::SHIELD_WorldSystem>& world) {
+                 const auto& source = *static_cast<Host*>(context);
+                 world = source.world;
+                 producer = std::allocate_shared<Producer>(
+                     World::FarVolumePoolAllocator<Producer>(config.source.memory), config.source);
+                 return producer->admit_saved_source(source.root, config.capture.read, error);
+             },
+         .prepare = [](void*) { return true; },
+         .fence = [](void*, bool) {},
+         .benchmark_warmup =
+             [&] {
+                 ++pumps;
+                 return warmup;
+             }});
+    entt::registry registry;
+    Camera camera({8, 80, 8}, {0, 1, 0}, -90, 0);
+    // Hidden entry can bind the saved world before the benchmark pose is selected.
+    pipeline.render_frame(registry, *host.world, camera, 0, false, UploadPresentation::Loading);
+    ASSERT_TRUE(pipeline.far_ladder_binding_report().attached)
+        << pipeline.far_ladder_binding_report().error;
+    EXPECT_EQ(pumps, 0);
+    EXPECT_FALSE(pipeline.far_world_diagnostic().refresh_work);
+
+    // The count ceiling guarantees a backlog even on the first measured frame.
+    ASSERT_NO_FATAL_FAILURE(AdoptTerrainUploads(*host.world, 3 * kTerrainUploadLimits.count + 1));
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        pipeline.render_frame(registry, *host.world, camera, 0, false, UploadPresentation::Settled);
+        ASSERT_FALSE(pipeline.render_uploads_settled());
+        EXPECT_EQ(pumps, 1);
+    }
+    warmup = false;
+    pipeline.render_frame(registry, *host.world, camera, 1.0f / 30.0f);
+    EXPECT_FALSE(pipeline.render_uploads_settled());
+    EXPECT_EQ(pumps, 2);
+    const auto& diagnostic = pipeline.far_world_diagnostic();
+    const auto* refresh_work = diagnostic.refresh_work ? &*diagnostic.refresh_work : nullptr;
+    ASSERT_NE(refresh_work, nullptr);
+    EXPECT_TRUE(diagnostic.source_failure.ok());
+    // The held frame captured the source. Only the measured slice may sample it.
+    EXPECT_GT(refresh_work->capture_work, 0u);
+    EXPECT_LE(refresh_work->capture_work, FarWorldSessionLimits(nullptr).operations_per_pump);
+}
+
 TEST(PassContext, QualificationUploadsDrainBeforeDispatchAndTemporalHistory) {
     HiddenGlContext gl;
     ASSERT_TRUE(gl.ready()) << gl.error();
@@ -3293,15 +3386,7 @@ TEST(PassContext, QualificationUploadsDrainBeforeDispatchAndTemporalHistory) {
     // Nine tiny public streaming adoptees exceed the eight-attempt ceiling,
     // independent of machine speed. No generation, workers or physics are needed.
     constexpr int chunks = 9;
-    for (int x = 0; x < chunks; ++x) {
-        auto chunk = std::make_shared<Chunk>(IVec3{x, 0, 0});
-        chunk->mesh_vertices = {
-            {{0, 0, 0}, {0, 1, 0}, 1}, {{0, 0, 1}, {0, 1, 0}, 1}, {{1, 0, 0}, {0, 1, 0}, 1}};
-        chunk->mesh_indices = {0, 1, 2};
-        chunk->mesh_version.store(1);
-        chunk->set_state(ChunkState::Ready);
-        ASSERT_TRUE(world.adopt_streamed_chunk(chunk));
-    }
+    ASSERT_NO_FATAL_FAILURE(AdoptTerrainUploads(world, chunks));
     pipeline.render_frame(registry, world, camera, 0.0f, false, UploadPresentation::Settled);
     ASSERT_FALSE(pipeline.render_uploads_settled());
     EXPECT_TRUE(pipeline.frame_stage_trace().empty());
