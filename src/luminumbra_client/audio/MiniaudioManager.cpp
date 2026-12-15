@@ -757,11 +757,11 @@ bool MiniaudioManager::StartVoice(const AudioEventID& eventID,
         ma_sound_set_pitch(sound.get(), 1.0f + pitch(m_rng));
     }
     if (!def->is_2d) {
-        const float near = bed ? radius * 0.3f : def->min_distance;
-        const float far = bed ? radius : def->max_distance;
+        const float near_distance = bed ? radius * 0.3f : def->min_distance;
+        const float far_distance = bed ? radius : def->max_distance;
         ma_sound_set_position(sound.get(), position.x, position.y, position.z);
-        ma_sound_set_min_distance(sound.get(), near);
-        ma_sound_set_max_distance(sound.get(), far);
+        ma_sound_set_min_distance(sound.get(), near_distance);
+        ma_sound_set_max_distance(sound.get(), far_distance);
         ma_sound_set_rolloff(sound.get(), def->rolloff_factor);
         ma_sound_set_doppler_factor(sound.get(), def->doppler_factor);
         if (def->attenuation_model == "linear")
