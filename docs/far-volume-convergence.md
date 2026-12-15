@@ -31,13 +31,88 @@ world origins, explicit aligned spans, finite float samples and double local
 vertices. The pristine float-world facade retains the original exact-coordinate
 and surface/span guards; it does not expand the qualified rendering domain.
 
-The original cave alternatives are preserved as alternatives. Both retain the
-live density operation sequence at 4 and 8 m. Coarser sampling uses the original
-finite eight-midpoint box quadrature with double accumulation in Z/Y/X order.
-Band-limited mode retains filtered noise at 16 m and analytic openings beyond;
-box-filtered mode retains noise at every coarse tier. The sampler implementation
-still owns these choices. This slice does not declare either mode visually or
-natively accepted, nor invent a new spectral filter or thin-roof guarantee.
+## Coarse cave field review {#far-cave-measurement}
+
+**Keep `BandLimited` (code 0).** Both modes use the live router at 4 and 8 m
+and the same eight-midpoint noise filter at 16 m. Above 16 m, `BandLimited`
+keeps the analytic openings and drops noise. `BoxFiltered` continues to
+sample noise at eight points per density evaluation. The two V3 rows agree,
+as expected.
+
+| Tier | Mode | Silhouette | Open columns | Mouth centres | False openings | Interior air | Phase flips |
+|---|---|---:|---:|---:|---:|---:|---:|
+| V3 | BandLimited | 99.89% | 211/253 | 9/12 | 5 | 377,679 | 20,068 |
+| V3 | BoxFiltered | 99.89% | 211/253 | 9/12 | 5 | 377,679 | 20,068 |
+| V4 | BandLimited | 99.69% | 98/253 | 4/12 | 146 | 1 | 304 |
+| V4 | BoxFiltered | 85.72% | 164/253 | 6/12 | 9,340 | 288,766 | 64,154 |
+| V5 | BandLimited | 97.29% | 24/253 | 0/12 | 1,279 | 0 | 1,610 |
+| V5 | BoxFiltered | 11.74% | 213/253 | 10/12 | 57,669 | 278,235 | 192,064 |
+
+The V2 reference supplies 65,417 surface tops, 65,283 blocked columns,
+392,206 interior air samples and 629,828 phase probes.
+
+| Tier | Mode | Generation samples | Mesh samples | Mixed bricks | Triangles |
+|---|---|---:|---:|---:|---:|
+| V3 | BandLimited | 384,000 | 155,262 | 2,048 | 107,186 |
+| V3 | BoxFiltered | 384,000 | 155,262 | 2,048 | 107,186 |
+| V4 | BandLimited | 256,000 | 103,738 | 1,077 | 36,490 |
+| V4 | BoxFiltered | 256,000 | 159,468 | 2,048 | 119,502 |
+| V5 | BandLimited | 256,000 | 106,161 | 1,101 | 33,244 |
+| V5 | BoxFiltered | 256,000 | 164,065 | 2,048 | 126,554 |
+
+`BoxFiltered` retains more interior air and more mouth centres. Its V5
+opening rate for blocked columns (88.34%) exceeds its retention of real
+openings (84.19%). At V4 it produces 9,340 false openings for a gain of
+66 retained columns over `BandLimited`. `BandLimited` preserves the surface profile
+with far fewer phase flips and less than a third of the triangles at both
+outer tiers. The cost is substantial loss of interior air and, at V5, every
+tested mouth centre. Keeping analytic features in the field does not ensure
+a coarse lattice captures them. The decision leaves distant-mouth and
+interior sightline acceptance open. No far content identity or revision changes.
+
+### Comparison
+
+The headless tool loads the shipping `worlds/atlas/presets/cave_dense.json`
+(schema 9, sampling revision 3, loader hash `6a26ccf02310a876` including dependencies)
+with seed 1337. Every score uses the same four V2 footprints, X in
+`[−8192, −6144)` and Z in `[8192, 10240)` metres. The live router supplies the
+reference signs on the 8 m lattice from Y = −64 through 128 m. The tool
+samples the two production coarse fields at their own lattice nodes and
+uses integer trilinear weights on signed16 densities to reconstruct signs
+at the V2 points. Zero is air.
+
+- **Silhouette** counts columns whose highest solid sample is within one
+  V2 step of the reference top. A missing top fails where V2 has one.
+- **Openings** count reference columns open to the sky from the first
+  lattice point at least 8 m below the uncarved surface. The coarse column
+  must be open from that same point. **Mouths** apply the same test only at
+  the nearest V2 column to each surface break centre, giving small openings
+  the same weight as large ones. **False openings** count newly open columns
+  among those blocked in V2.
+- **Interior air** counts the V2 air samples at least 32 m
+  underground that stay air. This count cannot establish connectivity.
+- **Phase flips** count sign disagreements at fixed V2 points at least
+  8 m underground after moving the coarse lattice half a step in X. This
+  tests sensitivity to sampling phase without moving the query point.
+
+Work counts cover one full horizontal tile at each tier with the same
+minimum X and Z. The explicit brick-aligned Y spans are `[−64, 128]`,
+`[−128, 128]` and `[−256, 256]` m respectively. Compare work **within a tier**.
+`BuildFarVolumeTile` counts repeated borders and retains mixed bricks.
+`MeshFarVolumeTile` counts its own sampler calls including the normal halo
+and emits indexed triangles. The fixture also counts unique density samples
+across both passes. The tool uses a constant material for this geometry test.
+Reference and phase probes are excluded from build counts.
+
+### Reproduction
+
+Build `luminumbra_far_cave_measurement` with testing enabled. Run the tool
+with an optional output file to inspect the JSON. Each fraction is stored
+as `[hits, total]`. Running `ctest -R '^FarCaveRegression\.' --output-on-failure`
+in the build directory also runs `FarCaveMeasurement.CaveDense` to regenerate
+the report. All counts, denominators and input identities must match
+`test/fixtures/far_volume/cave-dense.json` exactly. Review any difference
+before replacing the fixture.
 
 ## Explicit numeric profiles and integrity
 

@@ -183,13 +183,19 @@ void ExpectSharedVerticalBrickFace(const FarVolumeTile& tile,
 }
 } // namespace
 
-TEST(FarWorldCaveSelection, DefaultAndExactCodesReuseCanonicalEnum) {
+TEST(FarWorldCaveSelection, ReviewedCaveDenseDefault) {
     using luminumbra::core::SysParam;
     using luminumbra::core::SystemConfig;
+    SCOPED_TRACE("FarCaveRegression.ReviewedCounts in test/fixtures/far_volume/cave-dense.json "
+                 "pins the V4/V5 silhouette, false openings and phase flips behind this choice");
+    EXPECT_EQ(kDefaultFarWorldCaveFieldCode, 0.0f);
     EXPECT_EQ(kDefaultFarWorldCavePolicy, FarCaveMode::BandLimited);
     EXPECT_EQ(ResolveFarWorldCaveField(SystemConfig::Defaults().param(
                   SysParam::FarWorldCaveField, kDefaultFarWorldCaveFieldCode)),
               FarCaveMode::BandLimited);
+}
+
+TEST(FarWorldCaveSelection, DefaultAndExactCodesReuseCanonicalEnum) {
     EXPECT_EQ(ResolveFarWorldCaveField(0), FarCaveMode::BandLimited);
     EXPECT_EQ(ResolveFarWorldCaveField(-0.0), FarCaveMode::BandLimited);
     EXPECT_EQ(ResolveFarWorldCaveField(1), FarCaveMode::BoxFiltered);

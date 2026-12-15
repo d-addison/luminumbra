@@ -48,6 +48,7 @@ DressingProps(const Systems::SHIELD_WorldSystem& world, double anchor_x, double 
     Client::WorldDressingParams params;
     params.anchor_x = static_cast<float>(anchor_x);
     params.anchor_z = static_cast<float>(anchor_z);
+    params.prop_radius_m = static_cast<float>(kSweepPropRadiusM);
     params.tree_palette_count = 1;
     params.rock_palette_count = 1;
     params.bush_palette_count = 1;
@@ -66,6 +67,9 @@ DressingProps(const Systems::SHIELD_WorldSystem& world, double anchor_x, double 
         }
         ++density_queries;
         return world.get_density_at({x, y, z});
+    };
+    callbacks.structure_in_cell = [&world](int x, int z) {
+        return world.StructureOccupiesSurfaceCell(x, z);
     };
     callbacks.vegetation_density = [&world](float x, float z) {
         return world.biomes_enabled()
@@ -98,6 +102,7 @@ DressingProps(const Systems::SHIELD_WorldSystem& world, double anchor_x, double 
 
 namespace {
 struct CliOptions {
+    std::optional<int> sampling_seed;
     SweepOptions sweep{.thin_roof_threshold_m = 2};
     std::filesystem::path preset, output;
     bool fail_on_findings = false;
@@ -126,8 +131,9 @@ CliOptions Parse(int argc, ArgumentChar** argv) {
             options.fail_on_findings = true;
             continue;
         }
-        if (key != "--preset" && key != "--seed" && key != "--samples-per-class" &&
-            key != "--extent-m" && key != "--out" && key != "--thin-roof-voxels") {
+        if (key != "--preset" && key != "--sampling-seed" && key != "--seed" &&
+            key != "--samples-per-class" && key != "--extent-m" && key != "--out" &&
+            key != "--thin-roof-voxels") {
             throw UsageError("unknown argument");
         }
         if (++index == argc) {
@@ -140,6 +146,8 @@ CliOptions Parse(int argc, ArgumentChar** argv) {
             if (options.output.empty()) {
                 throw UsageError("empty output path");
             }
+        } else if (key == "--sampling-seed") {
+            options.sampling_seed = Number<int>(argv[index]);
         } else if (key == "--seed") {
             options.sweep.seed = Number<int>(argv[index]);
         } else if (key == "--thin-roof-voxels") {
@@ -159,6 +167,11 @@ CliOptions Parse(int argc, ArgumentChar** argv) {
     }
     try {
         ValidateSweepOptions(options.sweep);
+        if (options.sampling_seed) {
+            auto selection = options.sweep;
+            selection.seed = *options.sampling_seed;
+            ValidateSweepOptions(selection);
+        }
     } catch (const std::invalid_argument& error) {
         throw UsageError(error.what());
     }
@@ -238,9 +251,11 @@ int RunCli(int argc, ArgumentChar** argv) {
             const float level = world.WaterLevelAt(wx, wz);
             return level == SEA_LEVEL ? world.GetTerrainHeightAt(wx, wz) : level;
         };
-        const auto report = RunVoxelSweep(std::move(source), options.sweep, [&world](Chunk& chunk) {
-            world.GenerateChunkData(chunk);
-        });
+        const auto report = RunVoxelSweep(
+            std::move(source),
+            options.sweep,
+            [&world](Chunk& chunk) { world.GenerateChunkData(chunk); },
+            options.sampling_seed);
         const auto document = VoxelSweepJson(report, loaded.preset_content_hash);
         const auto summary = ToSummary(report);
         WriteDocument(options.output, document);
@@ -251,10 +266,11 @@ int RunCli(int argc, ArgumentChar** argv) {
         }
         return options.fail_on_findings && !report.findings.empty() ? 1 : 0;
     } catch (const UsageError& error) {
-        std::cerr << "usage: world_anomaly_sweep --preset <path> --seed <int> "
-                     "[--samples-per-class N] [--extent-m M] [--thin-roof-voxels N] "
-                     "[--out <file>] [--fail-on-findings]\n"
-                  << error.what() << '\n';
+        std::cerr
+            << "usage: world_anomaly_sweep --preset <path> --seed <int> "
+               "[--sampling-seed N] [--samples-per-class N] [--extent-m M] [--thin-roof-voxels N] "
+               "[--out <file>] [--fail-on-findings]\n"
+            << error.what() << '\n';
         return 2;
     } catch (const std::exception& error) {
         std::cerr << "world anomaly sweep failed: " << error.what() << '\n';
