@@ -1081,6 +1081,7 @@ add_executable(pass_context_test
     rendering/pass_context_test.cpp
     rendering/rhi_fullscreen_test.cpp
     rendering/rhi_compute_test.cpp
+    rendering/rhi_draw_test.cpp
     rendering/diagnostic_inspector_test.cpp
     rendering/diagnostic_contributions_test.cpp
     # Evidence reuse, stable surface slots and column-local invalidation on both backends.

@@ -2,7 +2,7 @@
 
 **Owner decision.** Diligent over Vulkan is the first production backend
 planned behind Luminumbra's thin RHI. The owner approved continuing the GL-only
-migration for #93. Steps 1–4 are complete. OpenGL 4.5 core remains the
+migration for #93. Steps 1–6 are complete. OpenGL 4.5 core remains the
 shipping path. This plan covers the rendering work in #72 and the profiling
 requirements in #1414.
 
@@ -257,7 +257,7 @@ register its factory and run the same fixtures against the unchanged passes.
 
 `rhi/GraphicsDevice.h` exposes the first subset. On the context thread,
 `current_device().graphics().draw_fullscreen(...)` consumes both spans before
-returning. Four fragment texture slots describe the encoder's current limit.
+returning. The GL encoder supports 16 fragment texture slots.
 The GL implementation checks the ordered sampler names, dimensions, units and
 required handles against the bound shader's declared layout before changing
 state. Loose uniform values still use the existing shader setters. The pass
@@ -312,6 +312,32 @@ timing retains the existing dropped and unsupported statuses. Scoped markers
 keep the same names and timing callbacks even without driver debug support.
 Direct GL passes and UI code still use a temporary native label bridge.
 The standalone static preview links the same marker and label implementation.
+
+Step 5 adds checked draws for the sky cube and fullscreen geometry, including
+the reduced-resolution cloud composite. The pass supplies the target, extent,
+geometry, program, ordered textures and state. The encoder consumes all
+parameters in the call, including indexed lighting values. It validates sparse
+texture units, view dimensions and handle generations before binding or
+clearing. The window is an explicit presentation destination. A retired
+preview target cannot redirect a blit or a graded draw to the window.
+
+The deferred draw can copy reversed-Z depth and write a second diagnostic
+attachment. TAAU resolves at output size, then copies to the internal lighting
+extent with nearest filtering. Only an accepted live resolve advances history.
+The final blit retains linear scaling. The post draw samples the same scene and
+3D look LUT. SSAO noise, the environment BRDF and the look LUT use registry
+storage. Sky scattering LUT generation stays on the existing compute path.
+Pass timers still bracket the same work in the pipeline.
+
+Step 6 adds a checked compute dispatch to the encoder, with a GL adapter for
+luminance metering, Hi-Z reduction, froxel injection and integration, and
+the foliage count, prefix and emit queries. A dispatch declares its samplers,
+storage images, buffers and constants in a layout that must cover each linked
+input exactly once. It names the next use of every written resource. A
+rejected dispatch leaves bindings, counters and the command stream untouched.
+Storage images and buffers are owned by the adapter. A fullscreen draw can
+sample a compute-owned image when the registry has no entry for it, which is how
+the froxel volumes reach aerial rendering and capture.
 
 1. **Device and queues.** Create on the window/render thread. Return either a
    live device and immutable capability snapshot or a classified failure. Expose
@@ -500,6 +526,22 @@ compare the renderer and the full RGBA8 readback properties (`disabled`,
 The first comparison uses the active fixture with the original pass objects
 as the reference. Run `RawGlCallBudget` and `RawGlCallBudgetFixtures` via CTest.
 
+For step 5 use `--gtest_filter='RhiFullscreen.*:RhiDraw.*'` with the same
+fixture on each revision. Run
+`python3 -B test/rendering/compare_rhi_draws.py reference.xml candidate.xml`
+to check the renderer and all named attachments. Each new value records
+dimensions, format, component type and the full byte string. Cover all four AO qualities and
+blurs, accumulation and reset at unequal internal and output sizes, copied
+depth, lighting, analytic and LUT sky, weather, lightning, reduced clouds,
+window presentation, scaled preview and both identity and graded look LUTs.
+Retire and reimport the same native object to check that old handles refuse
+submission before changing bindings, counters or history.
+
+For step 6 run `rhi_compute_test` and `hiz_pyramid_test` under the same Xvfb
+settings. They cover luminance readback, odd mip extents, froxel injection and
+integration, the foliage prefix command and blade order, layouts that miss or
+repeat a linked input, and invalid bindings that must leave state untouched.
+
 Match pass IDs, order, scope counts, frame joins, ring availability and dropped
 sample semantics with `RenderMeasurementGpuQueries` and attribution tests.
 Repeat fixed native runs with timing off/on, report distributions and overhead
@@ -523,13 +565,15 @@ separately. The two fullscreen passes removed 43 sites in step 1, leaving
 left **3,566** across 58 files. Step 3 removes 142 more sites from the
 census, leaving **3,424** across 56 files. Integration removed 6 hot query
 sites, leaving **3,418**. Step 4 removes another 89 sites, leaving **3,329**
-across 51 files.
+across 51 files. Step 5 removes 321 more sites, leaving **3,008** across
+46 files. Step 6 removes 77 sites from the step 4 tree, leaving **3,252**.
+The integration of steps 5 and 6 leaves **2,932** across 43 files.
 
 Each row below includes the preceding GL checks while GL is changing. Rows with
 multiple passes or subsystems are repeated **once per named pass or subsystem**,
 each with a separate diff and active fixture. Paths are relative to client
 rendering unless qualified. Dependencies denote prerequisites, independent
-repetitions can land separately. Rows 1–4 are implemented.
+repetitions can land separately. Rows 1–6 are implemented.
 
 | Step | Needs | Owner backend choice first | Files and work | Additional detector and acceptance |
 |---|---|---|---|---|

@@ -462,7 +462,9 @@ TEST(ReflectionCoverage, EverySamplerBindingPassRegistersAndValidatesALayout) {
     ASSERT_TRUE(fs::exists(passes_dir)) << "passes dir not found: " << passes_dir.string();
 
     for (const auto& de : fs::directory_iterator(passes_dir)) {
-        if (!de.is_regular_file() || de.path().extension() != ".cpp")
+        // Some passes, including the post look LUT, submit inline.
+        const auto extension = de.path().extension();
+        if (!de.is_regular_file() || (extension != ".cpp" && extension != ".h"))
             continue;
         const std::string name = de.path().filename().string();
         std::string src, ioerr;

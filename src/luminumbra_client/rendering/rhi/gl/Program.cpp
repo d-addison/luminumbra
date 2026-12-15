@@ -1,6 +1,7 @@
 #include "../Program.h"
 #include "../../FarWorldReplay.h"
 #include "../../Shader.h"
+#include "../GraphicsDevice.h"
 #include "Compute.h"
 #include "LegacyLabels.h"
 #include "LegacyResources.h"
@@ -354,6 +355,13 @@ Program Program::graphics(const GraphicsProgramDesc& desc, std::string& diagnost
     }
     Rhi::Gl::label_gl_object(GL_PROGRAM, program, label);
     return registry().adopt(std::move(entry));
+}
+
+void set_uniform(ProgramHandle program, std::string_view name, std::span<const Vec3> values) {
+    if (auto* linked = registry().find(program); linked && !values.empty())
+        glUniform3fv(linked->getUniformLocation(name),
+                     static_cast<GLsizei>(values.size()),
+                     &values.front().x);
 }
 
 void set_uniform(ProgramHandle program, std::string_view name, bool value) {

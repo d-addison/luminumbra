@@ -85,16 +85,16 @@ TEST(RhiFullscreen, RejectsInvalidBindingsBeforeMutatingState) {
     GLuint target = 0;
     glCreateFramebuffers(1, &target);
     Rhi::SampledTexture inputs[] = {{"u_scene", texture}, {"u_sceneDepth", texture}};
-    Rhi::FullscreenDraw draw{rays.shader()->handle(),
-                             registry,
-                             Resources::import_target(registry, "target", target),
-                             width,
-                             height,
-                             Resources::import_geometry(registry, "quad", quad),
-                             Rhi::Blend::Additive,
-                             Rhi::BindingExit::Unbind,
-                             inputs,
-                             {}};
+    Rhi::Draw draw{rays.shader()->handle(),
+                   registry,
+                   Resources::import_target(registry, "target", target),
+                   width,
+                   height,
+                   Resources::import_geometry(registry, "quad", quad),
+                   Rhi::Blend::Additive,
+                   Rhi::BindingExit::Unbind,
+                   inputs,
+                   {}};
     auto& encoder = Rhi::current_device().graphics();
     glViewport(1, 2, 3, 4);
     // Even a live name with the right layout cannot authorize another device.
@@ -143,7 +143,7 @@ TEST(RhiFullscreen, RejectsInvalidBindingsBeforeMutatingState) {
     ASSERT_TRUE(registry.release(draw.target));
     EXPECT_FALSE(encoder.draw_fullscreen(draw));
     draw.target = Resources::import_target(registry, "target", target);
-    ASSERT_TRUE(registry.release(draw.quad));
+    ASSERT_TRUE(registry.release(draw.geometry));
     EXPECT_FALSE(encoder.draw_fullscreen(draw));
     GLint program = -1;
     glGetIntegerv(GL_CURRENT_PROGRAM, &program);

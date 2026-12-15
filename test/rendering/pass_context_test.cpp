@@ -325,7 +325,7 @@ TEST(PassContext, LightingAndSkyboxKnownAndExternalEntriesAreEquivalent) {
                             glDisable(GL_CULL_FACE);
                         // No depth attachment reproduces the reduced-resolution dome target.
                         glDisable(GL_DEPTH_TEST);
-                        const SkyboxPass::CallerState caller{.cull_enabled = enabled};
+                        const SkyboxPass::CallerState caller{.cull_enabled = enabled != GL_FALSE};
                         const auto before = sky_draws;
                         if (external)
                             skybox.execute_external(ctx, camera, replay);
@@ -336,7 +336,8 @@ TEST(PassContext, LightingAndSkyboxKnownAndExternalEntriesAreEquivalent) {
                     } else {
                         if (!enabled)
                             glDisable(GL_DEPTH_TEST);
-                        const LightingPass::CallerState caller{.depth_test_enabled = enabled};
+                        const LightingPass::CallerState caller{.depth_test_enabled =
+                                                                   enabled != GL_FALSE};
                         if (external)
                             lighting.execute_external(ctx);
                         else
