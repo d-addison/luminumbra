@@ -1032,8 +1032,9 @@ void FarWorldSessionController::DrainBudgetBuilds(std::span<const FarTileKey> wa
         if (pass == 0) {
             ASSERT_TRUE(observation.accepted);
             EXPECT_LE(frame, warmup);
-            if (full)
+            if (full) {
                 ASSERT_NO_FATAL_FAILURE(RecordColdAcceptance(observation, start));
+            }
         }
         const auto work = observation.tiers[1].work;
         totals.dispatched += work.dispatched;
