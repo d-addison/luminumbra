@@ -1,0 +1,355 @@
+#include "DistantPolicy.h"
+
+#include "CreaturePersistence.h"
+#include "CreatureSpeciesRegistry.h"
+#include "core/CaptureContentPaths.h"
+#include "persistence/SavedInputLimits.h"
+#include "persistence/WorldPersistenceRoundtrip.h"
+#include "world/TerrainPresetLoader.h"
+#include "world/WorldgenDependencySnapshot.h"
+
+#include <algorithm>
+#include <cmath>
+#include <limits>
+#include <set>
+#include <stdexcept>
+#include <vector>
+
+namespace luminumbra::ai {
+namespace {
+namespace fs = std::filesystem;
+namespace World = Luminumbra::World;
+namespace Persistence = Luminumbra::Persistence;
+using Json = nlohmann::json;
+using Snapshot = World::WorldgenDependencySnapshot;
+constexpr std::string_view kTag = ":distant-v1:";
+constexpr std::size_t kDigest = 16;
+constexpr std::size_t kMaxInventoryBytes = 16 * DistantPolicy::kMaxDocumentBytes;
+
+void Require(bool valid, const char* reason) {
+    if (!valid)
+        throw std::invalid_argument(reason);
+}
+
+Json StrictDocument(std::string_view bytes) {
+    Require(bytes.size() <= DistantPolicy::kMaxDocumentBytes &&
+                bytes.find('\0') == std::string_view::npos &&
+                Persistence::SavedInputLimits::JsonDepthAllowed(bytes),
+            "Invalid simulation document bytes or depth");
+    std::vector<std::set<std::string>> keys;
+    return Json::parse(bytes, [&](int, Json::parse_event_t event, Json& value) {
+        using Event = Json::parse_event_t;
+        if (event == Event::object_start)
+            keys.emplace_back();
+        else if (event == Event::object_end)
+            keys.pop_back();
+        else if (event == Event::key || (event == Event::value && value.is_string())) {
+            const auto& text = value.get_ref<const std::string&>();
+            Require(text.find('\0') == std::string::npos, "NUL in simulation content");
+            if (event == Event::key)
+                Require(keys.back().insert(text).second, "Duplicate simulation content key");
+        }
+        return true;
+    });
+}
+
+void Keys(const Json& value, std::initializer_list<std::string_view> allowed) {
+    Require(value.is_object(), "Expected a simulation content object");
+    for (const auto& item : value.items())
+        Require(std::find(allowed.begin(), allowed.end(), item.key()) != allowed.end(),
+                "Unknown simulation content key");
+}
+
+double Number(const Json& value, double lower, double upper) {
+    Require(value.is_number(), "Expected a numeric species value");
+    const auto number = value.get<double>();
+    Require(std::isfinite(number) && number >= lower && number <= upper,
+            "Species value out of range");
+    return number;
+}
+
+// The general registry also serves legacy presentation callers. Validate before
+// passing the same bytes to its permissive parser so no defaults mask bad data.
+void ValidateSpecies(const Json& value) {
+    Keys(value,
+         {"schema",
+          "id",
+          "display_name",
+          "predator",
+          "nocturnal",
+          "rarity",
+          "base_color",
+          "biomes",
+          "brain",
+          "genome_ranges"});
+    Require(!value.contains("schema") || value.at("schema") == "luminumbra.creature.species.v1",
+            "Unknown creature species schema");
+    const auto name = [](const Json& text) {
+        Require(text.is_string() && !text.get_ref<const std::string&>().empty() &&
+                    text.get_ref<const std::string&>().size() <= kMaxCreatureString,
+                "Invalid species name");
+    };
+    name(value.at("id"));
+    if (value.contains("display_name"))
+        name(value.at("display_name"));
+    for (const auto* key : {"predator", "nocturnal"})
+        Require(!value.contains(key) || value.at(key).is_boolean(), "Invalid species flag");
+    if (value.contains("rarity"))
+        Number(value.at("rarity"), 0, 1);
+    if (value.contains("base_color")) {
+        const auto& color = value.at("base_color");
+        Require(color.is_array() && color.size() == 3, "Invalid species color");
+        for (const auto& channel : color)
+            Number(channel, 0, 1);
+    }
+    if (value.contains("biomes")) {
+        const auto& biomes = value.at("biomes");
+        Require(biomes.is_array() && biomes.size() <= kMaxCreatureVector, "Invalid species biomes");
+        std::set<std::string> seen;
+        for (const auto& biome : biomes) {
+            name(biome);
+            Require(seen.insert(biome.get<std::string>()).second, "Duplicate species biome");
+        }
+    }
+    constexpr double limit = std::numeric_limits<float>::max();
+    if (value.contains("brain")) {
+        const auto& brain = value.at("brain");
+        Keys(brain,
+             {"wander_weight",
+              "rest_weight",
+              "sleep_weight",
+              "hunt_weight",
+              "flee_weight",
+              "graze_weight",
+              "flee_logistic_m",
+              "flee_logistic_c"});
+        for (const auto& weight : brain)
+            Number(weight, -limit, limit);
+    }
+    if (value.contains("genome_ranges")) {
+        const auto& genes = value.at("genome_ranges");
+        Keys(genes,
+             {"move_speed",
+              "vigilance",
+              "hunger_threshold",
+              "size_scale",
+              "vision_cos_half_fov",
+              "vision_range",
+              "hearing_range"});
+        for (const auto& range : genes) {
+            Require(range.is_array() && range.size() == 2, "Invalid species gene range");
+            Require(Number(range[0], -limit, limit) <= Number(range[1], -limit, limit),
+                    "Inverted species gene range");
+        }
+    }
+}
+
+std::uint32_t Integer(const Json& value, std::uint32_t maximum, std::uint32_t minimum = 0) {
+    Require(value.is_number_unsigned(), "Expected unsigned distant policy integer");
+    const auto number = value.get<std::uint64_t>();
+    Require(number >= minimum && number <= maximum, "Distant policy integer out of range");
+    return static_cast<std::uint32_t>(number);
+}
+
+DistantCreatureRules Rules(const Json& row) {
+    Keys(row,
+         {"coarse_need_rate_ppm",
+          "coarse_travel_m_per_cadence",
+          "promote_distance_m",
+          "lifespan_cadences",
+          "reproduce_cadences"});
+    constexpr auto maximum = std::numeric_limits<std::uint32_t>::max();
+    return {Integer(row.at("coarse_need_rate_ppm"), 1000000),
+            Integer(row.at("coarse_travel_m_per_cadence"), 512),
+            static_cast<std::uint16_t>(Integer(row.at("promote_distance_m"), 65535)),
+            Integer(row.at("lifespan_cadences"), maximum),
+            Integer(row.at("reproduce_cadences"), maximum)};
+}
+} // namespace
+
+const DistantCreatureRules* DistantPolicy::Find(std::uint16_t species) const {
+    const auto entry = m_entries.find(species);
+    return entry == m_entries.end() ? nullptr : &entry->second.rules;
+}
+
+bool DistantPolicy::TryAdd(DistantPopulation& counts,
+                           std::uint16_t species,
+                           std::int32_t x,
+                           std::int32_t z) const {
+    const auto key = std::pair{x, z};
+    if (!Find(species) || counts.total >= m_limits.max_creatures ||
+        (counts.species.contains(species) &&
+         counts.species.at(species) >= m_limits.max_per_species) ||
+        (counts.regions.contains(key) && counts.regions.at(key) >= m_limits.max_per_region))
+        return false;
+    ++counts.total;
+    ++counts.species[species];
+    ++counts.regions[key];
+    return true;
+}
+
+Json DistantPolicy::Document() const {
+    Json rows = Json::object();
+    for (const auto& [id, entry] : m_entries) {
+        (void)id;
+        const auto& rules = entry.rules;
+        rows[entry.name] = {{"coarse_need_rate_ppm", rules.coarse_need_rate_ppm},
+                            {"coarse_travel_m_per_cadence", rules.coarse_travel_m_per_cadence},
+                            {"promote_distance_m", rules.promote_distance_m},
+                            {"lifespan_cadences", rules.lifespan_cadences},
+                            {"reproduce_cadences", rules.reproduce_cadences}};
+    }
+    return {{"schema", kSchema},
+            {"creature_species", std::move(rows)},
+            {"population",
+             {{"max_creatures", m_limits.max_creatures},
+              {"max_per_species", m_limits.max_per_species},
+              {"max_per_region", m_limits.max_per_region}}}};
+}
+
+std::string DistantPolicy::CanonicalBytes() const {
+    return Document().dump();
+}
+
+DistantPolicy DistantPolicy::Resolve(const Json* document, const Snapshot& inventory) {
+    DistantPolicy candidate;
+    Require(inventory.species_table && inventory.species_table->size() <= kMaxSpecies,
+            "Missing or oversized species inventory");
+    const auto& table = *inventory.species_table;
+    std::set<std::uint16_t> ids;
+    for (const auto& species : table.all()) {
+        Require(ids.insert(species.species_id()).second,
+                "Duplicate creature species or colliding species ID");
+        if (!document)
+            candidate.m_entries.emplace(species.species_id(), Entry{species.id, {}});
+    }
+    candidate.m_limits = {kMaxCreatures, kMaxCreatures, kMaxCreatures};
+    if (document) {
+        Keys(*document, {"schema", "creature_species", "population"});
+        Require(document->at("schema") == kSchema, "Unknown distant policy schema");
+        const auto& rows = document->at("creature_species");
+        Require(rows.is_object() && rows.size() <= kMaxSpecies, "Invalid creature policy table");
+        for (const auto& item : rows.items()) {
+            const auto* species = table.FindByName(item.key());
+            Require(species != nullptr, "Unknown distant creature species");
+            candidate.m_entries.emplace(species->species_id(),
+                                        Entry{item.key(), Rules(item.value())});
+        }
+        const auto& limits = document->at("population");
+        Keys(limits, {"max_creatures", "max_per_species", "max_per_region"});
+        const auto total = Integer(limits.at("max_creatures"), kMaxCreatures, 1);
+        candidate.m_limits = {total,
+                              Integer(limits.at("max_per_species"), total, 1),
+                              Integer(limits.at("max_per_region"), total, 1)};
+        candidate.m_authored = true;
+    }
+    Json manifest = Json::array();
+    for (const auto& row : inventory.manifest)
+        if (!row.empty() && (row.front() == "common/creatures/species" ||
+                             row.front().starts_with("common/creatures/species/")))
+            manifest.push_back(row);
+    auto canonical = candidate.Document();
+    const auto population = canonical.at("population").dump();
+    canonical.erase("population");
+    candidate.m_identity = Persistence::StableChecksum(canonical.dump()) +
+                           Persistence::StableChecksum("creature-species:v1:" + manifest.dump()) +
+                           Persistence::StableChecksum("creature-population:v1:" + population);
+    return candidate;
+}
+
+bool DistantPolicy::Parse(std::string_view bytes,
+                          const Snapshot& inventory,
+                          DistantPolicy& out,
+                          std::string& error) {
+    try {
+        const auto document = StrictDocument(bytes);
+        out = Resolve(&document, inventory);
+        error.clear();
+        return true;
+    } catch (const std::exception& failure) {
+        error = std::string("Invalid distant policy: ") + failure.what();
+        return false;
+    }
+}
+
+Luminumbra::world::TerrainPresetLoadResult
+DistantPolicy::LoadSessionPreset(const Json& source,
+                                 const fs::path& data_root,
+                                 bool active_regions,
+                                 std::shared_ptr<const DistantPolicy>& policy,
+                                 const std::stop_token& stop) {
+    using namespace Luminumbra;
+    if (!active_regions) {
+        policy.reset();
+        return world::LoadTerrainPresetFromJson(source,
+                                                data_root,
+                                                "<memory>",
+                                                World::ReadWorldgenSymlinkStatus,
+                                                World::ReadWorldgenFile,
+                                                stop);
+    }
+
+    const auto common = data_root / "common";
+    const auto species_dir = common / "creatures/species";
+    const auto& inputs = Filesystem::capture_content_paths();
+    std::size_t remaining = kMaxInventoryBytes;
+    std::size_t count = 0;
+    const auto read = [&](const fs::path& path, std::string& bytes) {
+        if (path.parent_path() != species_dir)
+            return World::ReadWorldgenFile(path, bytes);
+        if (++count > kMaxSpecies ||
+            !inputs.read_file(path, bytes, std::min(remaining, kMaxDocumentBytes)))
+            return false;
+        remaining -= bytes.size();
+        ValidateSpecies(StrictDocument(bytes));
+        return true;
+    };
+    auto preset = world::LoadTerrainPresetFromJson(
+        source, data_root, "<memory>", World::ReadWorldgenSymlinkStatus, read, stop);
+    if (!preset.ok)
+        return preset;
+    try {
+        const auto& inventory = *preset.params.worldgen_dependencies;
+        const auto path = common / "sim/distant_policy.json";
+        auto candidate = std::make_shared<DistantPolicy>();
+        const auto parent = fs::symlink_status(path.parent_path());
+        Require(!fs::exists(parent) || fs::is_directory(parent), "Invalid simulation directory");
+        const auto status = fs::symlink_status(path);
+        if (fs::exists(status)) {
+            Require(fs::is_regular_file(status), "Invalid distant policy file");
+            std::string bytes;
+            Require(inputs.read_file(path, bytes, kMaxDocumentBytes), "Unreadable distant policy");
+            const auto document = StrictDocument(bytes);
+            *candidate = Resolve(&document, inventory);
+            preset.preset_content_hash += kTag;
+            preset.preset_content_hash += candidate->Identity();
+        } else {
+            *candidate = Resolve(nullptr, inventory);
+        }
+        policy = std::move(candidate);
+    } catch (const std::exception& failure) {
+        preset = {};
+        preset.errors.emplace_back(std::string("Invalid distant policy: ") + failure.what());
+    }
+    return preset;
+}
+
+const char* ContentMismatch(std::string_view local, std::string_view peer) {
+    const auto bound = [](std::string_view value) {
+        return value.size() == 4 * kDigest + kTag.size() && value.substr(kDigest).starts_with(kTag);
+    };
+    if (bound(local) != bound(peer))
+        return "distant policy identity missing";
+    if (bound(local)) {
+        const auto a = local.substr(kDigest + kTag.size());
+        const auto b = peer.substr(kDigest + kTag.size());
+        if (a.substr(kDigest, kDigest) != b.substr(kDigest, kDigest))
+            return "creature species identity mismatch";
+        if (a.substr(0, kDigest) != b.substr(0, kDigest))
+            return "distant policy identity mismatch";
+        if (a.substr(2 * kDigest) != b.substr(2 * kDigest))
+            return "creature population identity mismatch";
+    }
+    return "preset content hash mismatch";
+}
+} // namespace luminumbra::ai

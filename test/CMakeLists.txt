@@ -307,7 +307,9 @@ add_test(NAME PopulatedContinuationContract
     COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/tools/gates/test_populated_continuation.py"
             "$<TARGET_FILE:luminumbra_server_app>")
 
-add_executable(creature_continuation_test common/CreatureContinuation_test.cpp)
+add_executable(creature_continuation_test common/CreatureContinuation_test.cpp
+    common/DistantAdmission_test.cpp
+    common/DistantPolicy_test.cpp)
 target_include_directories(creature_continuation_test PRIVATE ../src)
 target_compile_definitions(creature_continuation_test PRIVATE LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
 target_link_libraries(creature_continuation_test PRIVATE gtest_main luminumbra_common)

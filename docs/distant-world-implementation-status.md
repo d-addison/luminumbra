@@ -14,8 +14,9 @@ The current milestone is [v0.3.3 — Distant creatures and far-world binding](ht
   simulation with indexed saves.
 - **Diagnostics-only binding** can connect Ladder to a running session.
   Ordinary supported sessions still need production binding in v0.3.3.
-- **Outstanding creature implementation** in v0.3.3 includes session persistence,
-  ownership and coarse travel with deterministic promotion and demotion.
+- **Creature persistence and admission** now cover the regional transaction,
+  retention and policy identity. Population activation, coarse simulation and
+  deterministic promotion and demotion remain in v0.3.3.
 - **Deferred native qualification** belongs to v0.3.4. The tests below identify
   what can be checked in isolation. They confer no native or visual approval.
 
@@ -181,32 +182,22 @@ Stable IDs already drive some in-session behavior. See `RunMatingResolveOnTick`
 in `src/luminumbra_common/ai/CreatureReproductionSystem.h` and
 `SimultaneousBirthsAllocateSharedIdsInMotherOrder` in `test/ai/creature_identity_test.cpp`.
 
+The regional save transaction writes and restores `creature-entities.json`
+with persistent IDs and references. `GameSession` tracks creature ownership
+through idle eviction and reload. `test/common/CreatureContinuation_test.cpp`
+checks rollback, the last departure and continuation. The persistent ecology
+projection in `src/luminumbra_common/ai/EcologyHash.h` uses persistent IDs.
+`src/luminumbra_common/ai/DistantPolicy.cpp` validates species and population
+limits and binds the captured policy to session, peer and replay admission.
+
 **Remaining work for v0.3.3.** [#137](https://github.com/d-addison/luminumbra/issues/137)
 and [#251](https://github.com/d-addison/luminumbra/issues/251) track the distant
 simulation work (DS S8).
 
-- Connect the codec to `GameSession::SaveWorldStateToImpl` and
-  `ReadPreparedWorldState` in `src/luminumbra_common/world/GameSession.cpp`.
-  The session does not yet write or restore `creature-entities.json`. Preserve
-  IDs and references, reconstruct controllers and include creature ownership
-  in `RunRegionScheduler`. `ActiveRegionLedger::schedule` already protects
-  populated and owned regions (`RetentionKeepsPinnedEditedPopulatedWaterAndOwnedRecords`
-  in `test/common/ActiveRegionLedger_test.cpp`). A creature-only region must
-  survive idle eviction and reload without duplication, then become eligible
-  after the final owner leaves (#2223).
-- Integrate strict distant policy and population, bounded coarse needs, ageing,
-  reproduction and travel into `GameSession::TickSimulation`. The tier and
-  transition fields of `CreatureCoarseComponent` in
-  `src/luminumbra_common/components/CreatureComponents.h` describe state.
-  Travel must wait at frozen borders and promotion and demotion must preserve
-  identity deterministically.
-- Complete the ecology hash and continuation oracle (#2224).
-  `ComputeEcologySubHash` in `src/luminumbra_common/ai/EcologyHash.h` orders
-  `ecology:v2` by runtime entity handle and projects selected fields. See
-  `CompleteProjectionDetectsFieldsMissingFromLegacyEcologyHash` in
-  `test/persistence/creature_persistence_test.cpp`. `Test-PopulatedWorldReplay`
-  in `tools/gates/validate-engine-frontier.ps1` compares two 90-tick runs and
-  checks roster changes. Still required are populated replay and a 30-minute
+- Integrate bounded coarse needs, ageing, reproduction and travel with the AI
+  gates. Complete session tiers, controller and physics reconstruction, frozen
+  border traversal and deterministic promotion and demotion.
+- Activate population and exercise populated replay and a 30-minute
   headless comparison of uninterrupted and save/load runs with matching
   persistent IDs, references and hashes, recorded travel and promotion, and
   failing controls for missing transitions, empty rosters and altered state.

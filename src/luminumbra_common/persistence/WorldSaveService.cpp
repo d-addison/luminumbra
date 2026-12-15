@@ -6514,8 +6514,8 @@ bool WorldSaveService::save_active_regions(world::ActiveRegionLedger& ledger,
         AddError(errors, world::ActiveRegionLedger::kCorruptMessage);
         return false;
     }
-    bool has_ledger =
-        !ledger.records().empty() || ledger.local_anchor() || ledger.next_persistent_id() != 1;
+    bool has_ledger = !ledger.records().empty() || ledger.local_anchor() ||
+                      ledger.next_persistent_id() != 1 || !ledger.creature_content().empty();
     {
         // Close the admitted reader before transaction publication takes its lock.
         const SavedInputFile input(active_regions_path(save_dir));
