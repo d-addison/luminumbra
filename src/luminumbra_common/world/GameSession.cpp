@@ -6549,6 +6549,50 @@ bool GameSession::PrepareCreatureSave(const std::filesystem::path& save_dir,
     return true;
 }
 
+namespace {
+// A state save may record the current mesher revision only when every destination
+// record carries it. Otherwise it keeps the destination's legacy stamp (none when
+// that stamp already equals this build's revision).
+bool StateSaveTerrainRevision(const fs::path& save_dir,
+                              std::uint32_t destination_revision,
+                              std::uint32_t& saved_revision,
+                              std::vector<std::string>* errors) {
+    bool all_current = false;
+    if (!Persistence::WorldSaveService::terrain_meshes_current(
+            save_dir, destination_revision, all_current, errors))
+        return false;
+    constexpr auto current = World::MarchingCubes::kTerrainMesherRevision;
+    if (all_current)
+        saved_revision = current;
+    else
+        saved_revision = destination_revision == current ? 0u : destination_revision;
+    return true;
+}
+
+// Saved chunks whose terrain mesh was rebuilt at this build's revision; their stamp
+// is raised only after the save commits.
+std::vector<std::shared_ptr<Chunk>> ChunksWithRebuiltTerrainMesh(const WorldStreamingState& state,
+                                                                 const std::vector<ChunkID>& ids) {
+    std::vector<std::shared_ptr<Chunk>> rebuilt;
+    for (const auto id : ids) {
+        const auto chunk = state.find_chunk(id);
+        if (chunk && chunk->rebuilt_terrain_mesh(World::MarchingCubes::kTerrainMesherRevision))
+            rebuilt.push_back(chunk);
+    }
+    return rebuilt;
+}
+
+// Invalidate derived far authority for every saved chunk whose voxels changed.
+void NotifyFarAuthorityDurable(Systems::SHIELD_WorldSystem& world,
+                               const WorldStreamingState& state,
+                               const std::vector<ChunkID>& ids) {
+    for (const ChunkID id : ids) {
+        if (const auto chunk = state.find_chunk(id); chunk && chunk->is_voxel_data_dirty())
+            world.notify_far_lod_authority_durable(chunk->get_coords());
+    }
+}
+} // namespace
+
 bool GameSession::SaveWorldStateToImpl(const std::filesystem::path& save_dir,
                                        WorldStateSaveReport* report,
                                        bool full_snapshot,
@@ -6853,12 +6897,8 @@ bool GameSession::SaveWorldStateToImpl(const std::filesystem::path& save_dir,
         // A region replacement can succeed before a later writer fails. Invalidate
         // derived authority after every chunk attempt, including partial failures,
         // so an older worker result cannot integrate against newly persisted chunks.
-        if (write_chunks) {
-            for (const ChunkID id : dirty_ids) {
-                if (const auto chunk = state.find_chunk(id); chunk && chunk->is_voxel_data_dirty())
-                    m_worldSystem->notify_far_lod_authority_durable(chunk->get_coords());
-            }
-        }
+        if (write_chunks)
+            NotifyFarAuthorityDurable(*m_worldSystem, state, dirty_ids);
         if (ok)
             ok = prepared_plants.publish(save_dir, &errors);
         if (ok)
@@ -6921,13 +6961,9 @@ bool GameSession::SaveWorldStateToImpl(const std::filesystem::path& save_dir,
         // Publish complete-save metadata and reconcile presentation calendars only
         // after every payload succeeds, before acknowledging any dirty chunks.
         write_metadata = write_metadata && !m_transientWorld;
-        bool all_current = false;
+        std::uint32_t saved_revision = 0;
         if (ok)
-            ok = Persistence::WorldSaveService::terrain_meshes_current(
-                save_dir, destination_revision, all_current, &errors);
-        constexpr auto current = World::MarchingCubes::kTerrainMesherRevision;
-        const auto saved_revision =
-            all_current ? current : (destination_revision == current ? 0u : destination_revision);
+            ok = StateSaveTerrainRevision(save_dir, destination_revision, saved_revision, &errors);
         if (ok)
             ok = write_metadata
                      ? SaveWorldMetadataTo(save_dir, nullptr, owner_record, saved_revision)
@@ -6938,12 +6974,7 @@ bool GameSession::SaveWorldStateToImpl(const std::filesystem::path& save_dir,
             return false;
 
         if (m_transientWorld || canonical_save) {
-            std::vector<std::shared_ptr<Chunk>> rebuilt_chunks;
-            for (const auto id : dirty_ids) {
-                const auto chunk = state.find_chunk(id);
-                if (chunk && chunk->rebuilt_terrain_mesh(current))
-                    rebuilt_chunks.push_back(chunk);
-            }
+            auto rebuilt_chunks = ChunksWithRebuiltTerrainMesh(state, dirty_ids);
             const auto acknowledge_saved = [acknowledge,
                                             rebuilt_chunks = std::move(rebuilt_chunks)] {
                 acknowledge();
