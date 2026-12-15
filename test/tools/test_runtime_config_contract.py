@@ -88,7 +88,10 @@ class StormReloadScenarioContract(unittest.TestCase):
         header = self.read("src/luminumbra_client/core/scenarios/StormReloadEvidence.h")
         source = compact_cpp(self.read("src/luminumbra_client/core/scenarios/StormReloadEvidence.cpp"))
         validator = self.read("tools/perf/storm_reload_evidence.py")
-        self.assertIn("SaveWorldStateTo(session_dir,&report,true)", source)
+        self.assertIn("SaveFullSnapshotTo(session_dir)", source)
+        # The save call itself lives behind the neutral access GameSession.cpp defines.
+        session = compact_cpp(self.read("src/luminumbra_common/world/GameSession.cpp"))
+        self.assertIn("SaveWorldStateTo(save_dir,&report,true)", session)
         self.assertIn('"at_save"', source)
         self.assertIn('"after_continuation"', source)
         self.assertIn('"at_load"', source)

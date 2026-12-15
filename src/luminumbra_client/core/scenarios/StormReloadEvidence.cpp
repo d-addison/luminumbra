@@ -6,7 +6,7 @@
 #include "luminumbra_common/systems/WeatherSystem.h"
 #include "luminumbra_common/systems/WindFieldSystem.h"
 #include "luminumbra_common/world/ActiveRegionLedger.h"
-#include "luminumbra_common/world/GameSession.h"
+#include "luminumbra_common/world/StormReloadAccess.h"
 #include "luminumbra_common/world/WorldClock.h"
 
 #include <array>
@@ -23,8 +23,8 @@ namespace Luminumbra::Client::ScenarioHarness::StormReload {
 namespace {
 
 using Luminumbra::world::FieldPageState;
-using Luminumbra::world::GameSession;
 using Luminumbra::world::RegionKey;
+using Luminumbra::world::StormReloadAccess;
 
 // Binary32 field with its exact bit pattern. The validator compares bits exactly and
 // tolerates only decoded drift, so both views are recorded.
@@ -40,22 +40,20 @@ nlohmann::json Vec2Json(const Luminumbra::Vec2& value) {
     return nlohmann::json::array({static_cast<double>(value.x), static_cast<double>(value.y)});
 }
 
-nlohmann::json ProbeJson(const GameSession& session, float x, float z) {
+nlohmann::json ProbeJson(const StormReloadAccess& session, float x, float z) {
     const Luminumbra::Vec3 position(x, kProbeHeight, z);
-    const auto weather = session.SampleRegionalWeather(position);
-    return {
-        {"position",
-         nlohmann::json::array({static_cast<double>(position.x),
-                                static_cast<double>(position.y),
-                                static_cast<double>(position.z)})},
-        {"wind",
-         Vec2Json(session.SampleRegionalWind(position, Luminumbra::Systems::WindLayer::Ground))},
-        {"weather",
-         {{"category", static_cast<unsigned>(weather.category)},
-          {"precip_intensity", static_cast<double>(weather.precip_intensity)},
-          {"storm_intensity", static_cast<double>(weather.storm_intensity)},
-          {"wind", Vec2Json(weather.wind)}}},
-        {"aether", static_cast<double>(session.SampleRegionalAether(position))}};
+    const auto weather = session.SampleWeather(position);
+    return {{"position",
+             nlohmann::json::array({static_cast<double>(position.x),
+                                    static_cast<double>(position.y),
+                                    static_cast<double>(position.z)})},
+            {"wind", Vec2Json(session.SampleGroundWind(position))},
+            {"weather",
+             {{"category", static_cast<unsigned>(weather.category)},
+              {"precip_intensity", static_cast<double>(weather.precip_intensity)},
+              {"storm_intensity", static_cast<double>(weather.storm_intensity)},
+              {"wind", Vec2Json(weather.wind)}}},
+            {"aether", static_cast<double>(session.SampleAether(position))}};
 }
 
 // Owners whose stored bytes can differ across a reload: the owner of every corner cell
@@ -118,8 +116,8 @@ bool TickMany(const TickFn& tick, std::uint32_t count) {
     return true;
 }
 
-bool EveryStormActive(const GameSession& session, std::uint32_t minimum_age) {
-    const auto& storms = session.GetFieldPages().storms();
+bool EveryStormActive(const StormReloadAccess& session, std::uint32_t minimum_age) {
+    const auto& storms = session.Fields().storms();
     if (storms.empty()) {
         return false;
     }
@@ -143,32 +141,32 @@ nlohmann::json Tolerances() {
             {"aether", 1e-6}};
 }
 
-std::pair<std::int32_t, std::int32_t> AnchorOwner(const GameSession& session) {
-    const auto& anchor = session.GetAmbientFieldAnchor();
+// The capture and phase drivers below work on the neutral session view; the public
+// GameSession entry points at the end of this file wrap a session in it.
+namespace {
+
+std::pair<std::int32_t, std::int32_t> AnchorOwnerOf(const StormReloadAccess& session) {
+    const auto& anchor = session.AmbientAnchor();
     return {static_cast<std::int32_t>(std::floor(static_cast<double>(anchor.x) / 512.0)),
             static_cast<std::int32_t>(std::floor(static_cast<double>(anchor.z) / 512.0))};
 }
 
-bool PrimeStormEpoch(GameSession& session,
-                     std::int32_t owner_x,
-                     std::int32_t owner_z,
-                     std::uint64_t epoch) {
+bool PrimeStormEpochOf(StormReloadAccess& session,
+                       std::int32_t owner_x,
+                       std::int32_t owner_z,
+                       std::uint64_t epoch) {
     constexpr auto period = FieldPageState::kStormSpawnEpochTicks;
     if (epoch == 0 || epoch > (Luminumbra::world::WorldClock::kTickLimit - 1) / period) {
         return false;
     }
-    // The session deliberately exposes no storm clock mutator. The headless session
-    // tests prime the same way: the field state is a non-const member of this
-    // non-const session, and only this scenario/test code writes it.
-    return const_cast<FieldPageState&>(session.GetFieldPages())
-        .set_weather_age(RegionKey{owner_x, owner_z}, epoch * period - 1);
+    return session.SetWeatherAge(RegionKey{owner_x, owner_z}, epoch * period - 1);
 }
 
-nlohmann::json CaptureSnapshot(const GameSession& session) {
-    const auto& fields = session.GetFieldPages();
-    const auto& metadata = session.GetMetadata();
-    const auto& anchor = session.GetAmbientFieldAnchor();
-    const auto [owner_x, owner_z] = AnchorOwner(session);
+nlohmann::json CaptureSnapshotOf(const StormReloadAccess& session) {
+    const auto& fields = session.Fields();
+    const auto& metadata = session.Metadata();
+    const auto& anchor = session.AmbientAnchor();
+    const auto [owner_x, owner_z] = AnchorOwnerOf(session);
 
     nlohmann::json storms = nlohmann::json::array();
     for (const auto& storm : fields.storms()) {
@@ -213,8 +211,7 @@ nlohmann::json CaptureSnapshot(const GameSession& session) {
         probes.push_back(ProbeJson(session, anchor.x + dx, anchor.z + dz));
     }
 
-    const auto* weather_system = session.GetWeatherSystem();
-    return {{"simulation_tick", session.GetSimulationTickCount()},
+    return {{"simulation_tick", session.SimulationTickCount()},
             {"world_seed", metadata.seed},
             {"world_type", metadata.worldType},
             {"world_id", metadata.worldId},
@@ -235,35 +232,34 @@ nlohmann::json CaptureSnapshot(const GameSession& session) {
             {"fields_digest", Luminumbra::Persistence::StableChecksum(fields.serialize())},
             {"owner_digests", std::move(owner_digests)},
             {"subhashes",
-             {{"regional_wind", session.ComputeRegionalWindSubHash()},
-              {"regional_weather", session.ComputeRegionalWeatherSubHash()},
-              {"regional_aether", session.ComputeRegionalAetherSubHash()},
-              {"aether_state", session.ComputeAetherStateSubHash()},
-              {"weather_system",
-               weather_system ? weather_system->ComputeWeatherSubHash() : std::string()}}},
+             {{"regional_wind", session.RegionalWindSubHash()},
+              {"regional_weather", session.RegionalWeatherSubHash()},
+              {"regional_aether", session.RegionalAetherSubHash()},
+              {"aether_state", session.AetherStateSubHash()},
+              {"weather_system", session.WeatherSystemSubHash()}}},
             {"probes", std::move(probes)}};
 }
 
-PhaseResult RunSavePhase(GameSession& session,
-                         const std::filesystem::path& session_dir,
-                         const TickFn& tick,
-                         const std::string& timestamp_utc) {
+PhaseResult RunSavePhaseOf(StormReloadAccess& session,
+                           const std::filesystem::path& session_dir,
+                           const TickFn& tick,
+                           const std::string& timestamp_utc) {
     PhaseResult result;
     result.artifact = Artifact("save", session_dir, timestamp_utc);
     if (session_dir.empty()) {
         return Fail(result, "session_dir_missing");
     }
-    if (!session.GetWorldOpenError().empty()) {
-        return Fail(result, session.GetWorldOpenError());
+    if (!session.WorldOpenError().empty()) {
+        return Fail(result, session.WorldOpenError());
     }
 
     // Enter a storm: try successive spawn epochs until a deterministic draw succeeds.
-    const auto [owner_x, owner_z] = AnchorOwner(session);
+    const auto [owner_x, owner_z] = AnchorOwnerOf(session);
     std::uint32_t ticks_spent = 0;
     for (std::uint64_t epoch = kFirstStormEpoch;
-         epoch <= kLastStormEpoch && session.GetFieldPages().storms().empty();
+         epoch <= kLastStormEpoch && session.Fields().storms().empty();
          ++epoch) {
-        if (!PrimeStormEpoch(session, owner_x, owner_z, epoch)) {
+        if (!PrimeStormEpochOf(session, owner_x, owner_z, epoch)) {
             return Fail(result, "storm_epoch_prime_refused");
         }
         if (!tick()) {
@@ -271,7 +267,7 @@ PhaseResult RunSavePhase(GameSession& session,
         }
         ++ticks_spent;
     }
-    if (session.GetFieldPages().storms().empty()) {
+    if (session.Fields().storms().empty()) {
         return Fail(result, "storm_not_born");
     }
     while (!EveryStormActive(session, kSaveActiveAge)) {
@@ -284,45 +280,78 @@ PhaseResult RunSavePhase(GameSession& session,
         ++ticks_spent;
     }
 
-    result.artifact["captures"]["at_save"] = CaptureSnapshot(session);
+    result.artifact["captures"]["at_save"] = CaptureSnapshotOf(session);
 
-    Luminumbra::world::WorldStateSaveReport report;
     // Synchronous on the host thread, like the quit save.
-    if (!session.SaveWorldStateTo(session_dir, &report, /*full_snapshot=*/true) || !report.saved) {
+    if (!session.SaveFullSnapshotTo(session_dir)) {
         return Fail(result, "world_state_save_failed");
     }
 
     if (!TickMany(tick, kResumeTicks)) {
         return Fail(result, "tick_refused");
     }
-    result.artifact["captures"]["after_continuation"] = CaptureSnapshot(session);
+    result.artifact["captures"]["after_continuation"] = CaptureSnapshotOf(session);
     result.artifact["passed"] = true;
     result.passed = true;
     return result;
 }
 
-PhaseResult RunLoadPhase(GameSession& session,
-                         const std::filesystem::path& session_dir,
-                         const TickFn& tick,
-                         const std::string& timestamp_utc) {
+PhaseResult RunLoadPhaseOf(StormReloadAccess& session,
+                           const std::filesystem::path& session_dir,
+                           const TickFn& tick,
+                           const std::string& timestamp_utc) {
     PhaseResult result;
     result.artifact = Artifact("load", session_dir, timestamp_utc);
     if (session_dir.empty()) {
         return Fail(result, "session_dir_missing");
     }
-    if (!session.GetWorldOpenError().empty()) {
-        return Fail(result, session.GetWorldOpenError());
+    if (!session.WorldOpenError().empty()) {
+        return Fail(result, session.WorldOpenError());
     }
 
     // Capture before anything advances the restored simulation.
-    result.artifact["captures"]["at_load"] = CaptureSnapshot(session);
+    result.artifact["captures"]["at_load"] = CaptureSnapshotOf(session);
     if (!TickMany(tick, kResumeTicks)) {
         return Fail(result, "tick_refused");
     }
-    result.artifact["captures"]["after_resume"] = CaptureSnapshot(session);
+    result.artifact["captures"]["after_resume"] = CaptureSnapshotOf(session);
     result.artifact["passed"] = true;
     result.passed = true;
     return result;
+}
+
+} // namespace
+
+nlohmann::json CaptureSnapshot(const Luminumbra::world::GameSession& session) {
+    return CaptureSnapshotOf(*Luminumbra::world::MakeStormReloadAccess(session));
+}
+
+bool PrimeStormEpoch(Luminumbra::world::GameSession& session,
+                     std::int32_t owner_x,
+                     std::int32_t owner_z,
+                     std::uint64_t epoch) {
+    return PrimeStormEpochOf(
+        *Luminumbra::world::MakeStormReloadAccess(session), owner_x, owner_z, epoch);
+}
+
+std::pair<std::int32_t, std::int32_t> AnchorOwner(const Luminumbra::world::GameSession& session) {
+    return AnchorOwnerOf(*Luminumbra::world::MakeStormReloadAccess(session));
+}
+
+PhaseResult RunSavePhase(Luminumbra::world::GameSession& session,
+                         const std::filesystem::path& session_dir,
+                         const TickFn& tick,
+                         const std::string& timestamp_utc) {
+    return RunSavePhaseOf(
+        *Luminumbra::world::MakeStormReloadAccess(session), session_dir, tick, timestamp_utc);
+}
+
+PhaseResult RunLoadPhase(Luminumbra::world::GameSession& session,
+                         const std::filesystem::path& session_dir,
+                         const TickFn& tick,
+                         const std::string& timestamp_utc) {
+    return RunLoadPhaseOf(
+        *Luminumbra::world::MakeStormReloadAccess(session), session_dir, tick, timestamp_utc);
 }
 
 bool WriteArtifact(const std::filesystem::path& artifact_dir,
