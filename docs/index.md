@@ -54,6 +54,9 @@ See [world format compatibility](engine-guide.md).
   per-system distant policy, format additions and the performance contract.
 - [Far authority overlay](far-authority-overlay.md) documents the FSV1 byte
   layout, limits and refusal table for edit-baked far bricks.
+- [Generated roadmap](roadmap-generated.md) maps issue dependencies across
+  milestones, with the critical path and dependency problems
+  (`tools/roadmap/generate_roadmap.py`).
 - [Known limitations](known-limitations.md) is an honest inventory of the
   engine's current boundaries.
 
