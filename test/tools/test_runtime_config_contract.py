@@ -46,6 +46,66 @@ class ScenarioNameSourceContract(unittest.TestCase):
             self.assertLess(main.index(admission), main.index(output))
 
 
+class StormReloadScenarioContract(unittest.TestCase):
+    def read(self, relative):
+        return (ROOT / relative).read_text(encoding="utf-8")
+
+    def test_scenario_is_registered_and_enters_the_world_automatically(self):
+        header = compact_cpp(self.read("src/luminumbra_client/core/RuntimeScenarioConfig.h"))
+        config = compact_cpp(self.read("src/luminumbra_client/core/RuntimeScenarioConfig.cpp"))
+        self.assertIn("X(storm_reload_smoke)", header)
+        self.assertIn("config.storm_reload_smoke()", config)
+
+    def test_session_directory_restore_covers_both_roundtrip_scenarios(self):
+        header = compact_cpp(self.read("src/luminumbra_client/core/RuntimeScenarioConfig.h"))
+        accessor = cpp_block(header, "boolrestores_session_directory()const")
+        self.assertIn("persistence_roundtrip_smoke()", accessor)
+        self.assertIn("storm_reload_smoke()", accessor)
+        self.assertIn('persistence_phase=="load"', accessor)
+        self.assertIn("!persistence_session_dir.empty()", accessor)
+        main = compact_cpp(self.read("src/luminumbra_client/main_client.cpp"))
+        self.assertIn("scenario_config.restores_session_directory()", main)
+        self.assertNotIn("scenario_config.persistence_roundtrip_smoke()&&scenario_config"
+                         ".persistence_phase==\"load\"", main)
+
+    def test_driver_runs_once_on_the_first_ready_frame_and_writes_the_artifact(self):
+        runner = compact_cpp(self.read("src/luminumbra_client/core/ScenarioRunnerDrive.cpp"))
+        drive = cpp_block(runner, "boolScenarioRunnerImpl::driveStormReload()")
+        self.assertIn("scenario_config.storm_reload_smoke()", drive)
+        self.assertIn("scenario_ready", drive)
+        self.assertIn("storm_reload_phase_attempted=true", drive)
+        self.assertIn("StormReload::RunLoadPhase(", drive)
+        self.assertIn("StormReload::RunSavePhase(", drive)
+        self.assertIn("scenario_config.artifact_dir", drive)
+        self.assertIn('"storm_reload_phase_"+phase_result.failure_reason', drive)
+        self.assertIn("glfwSetWindowShouldClose(window,true)", drive)
+        chain = cpp_block(runner, "ScenarioRunner::InGameDriveScenarioRunnerImpl::onGameStateInGame(")
+        self.assertIn("driveStormReload()", chain)
+        self.assertIn("storm_reload_phase_attempted",
+                      compact_cpp(self.read("src/luminumbra_client/core/ScenarioRunnerImpl.h")))
+
+    def test_capture_saves_a_full_snapshot_and_names_the_validator_artifacts(self):
+        header = self.read("src/luminumbra_client/core/scenarios/StormReloadEvidence.h")
+        source = compact_cpp(self.read("src/luminumbra_client/core/scenarios/StormReloadEvidence.cpp"))
+        validator = self.read("tools/perf/storm_reload_evidence.py")
+        self.assertIn("SaveWorldStateTo(session_dir,&report,true)", source)
+        self.assertIn('"at_save"', source)
+        self.assertIn('"after_continuation"', source)
+        self.assertIn('"at_load"', source)
+        self.assertIn('"after_resume"', source)
+        schema = re.search(r'kSchema = "([^"]+)"', header)[1]
+        self.assertIn(schema, validator)
+        for name in ("storm-reload-phase-save.json", "storm-reload-phase-load.json"):
+            self.assertIn(name, header)
+
+    def test_capture_module_is_built_into_the_qa_sources_and_the_headless_test(self):
+        sources = self.read("src/luminumbra_client/sources.cmake")
+        cmake = self.read("test/CMakeLists.txt")
+        self.assertIn("core/scenarios/StormReloadEvidence.cpp", sources)
+        self.assertIn("common/storm_reload_evidence_test.cpp", cmake)
+        self.assertIn("storm_reload_evidence_test", cmake.split("LUMINUMBRA_GTEST_TARGETS", 1)[1])
+
+
 def compact_cpp(source):
     source = source.replace("\r\n", "\n").replace("\r", "\n")
     tokens = re.compile(r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|//[^\n]*|/\*.*?\*/',

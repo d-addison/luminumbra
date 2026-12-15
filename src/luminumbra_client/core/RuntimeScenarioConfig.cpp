@@ -538,10 +538,10 @@ ParseRuntimeScenarioConfig(int argc, char* argv[], const std::filesystem::path& 
         config.weather_visual_smoke() || config.particle_emitter_determinism_smoke() ||
         config.timeofday_sweep_smoke() || config.lod_boundary_oscillation_smoke() ||
         config.lod_seam_arrival_smoke() || config.persistence_roundtrip_smoke() ||
-        config.player_view_smoke() || config.farlod_horizon_smoke() ||
-        config.skinned_mesh_visual_smoke() || config.creature_slice_smoke() ||
-        config.window_mode_stress_smoke() || config.world_visual_sweep() ||
-        config.perf_lever_timing() || config.temporal_audit) {
+        config.storm_reload_smoke() || config.player_view_smoke() ||
+        config.farlod_horizon_smoke() || config.skinned_mesh_visual_smoke() ||
+        config.creature_slice_smoke() || config.window_mode_stress_smoke() ||
+        config.world_visual_sweep() || config.perf_lever_timing() || config.temporal_audit) {
         config.auto_create_world = true;
         config.auto_enter_world = true;
     }
