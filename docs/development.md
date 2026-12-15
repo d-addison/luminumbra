@@ -20,8 +20,8 @@ CMake versions for these builds; builds with both backends disabled still suppor
 CMake 3.20.
 
 Linux builds require OpenGL, X11/Wayland development headers, FreeType, and the
-usual compiler and package-configuration tools. The exact Ubuntu package set is in
-`.github/workflows/ci.yml`. [Daily Windows](windows-daily-runner.md) validates
+usual compiler and package-configuration tools. The Ubuntu build packages are in
+`tools/ci/packages/apt/build.txt`. [Daily Windows](windows-daily-runner.md) validates
 both Visual C++ and MSYS2 UCRT64 through `.github/workflows/windows-build.yml`.
 
 ## C++ style
@@ -92,6 +92,68 @@ ctest --preset release -L manual \
   -R '^WorldLoadBounded\.' --no-tests=error --output-on-failure
 ```
 
+## Dependency caches and offline builds
+
+CI restores exact keys. An intact hit skips the upstream request. A miss
+downloads the closure, installs or verifies it locally, then saves it on
+eligible runs. A failed download or invalid cache fails the step. For a failed
+log, `python3 -B tools/ci/dependency_outage.py job.log` identifies common
+mirror and DNS errors and always exits unsuccessfully.
+
+- `packages-v1` hashes the selected package list in `tools/ci/packages/`.
+  Apt also keys on the Ubuntu source list and runner `ImageOS` and `ImageVersion`.
+  Only signed Ubuntu Noble repositories participate. A cold update must
+  succeed, while a hit installs local debs with `--no-download`.
+- Python keys include the platform and interpreter tag. The wheelhouse uses
+  exact versions and SHA-256 hashes for direct and transitive requirements.
+  Both cold and warm installs use `--no-index --find-links`.
+- UCRT64 keys include the pinned MSYS2 base action. Its
+  [built-in cache](https://github.com/msys2/setup-msys2/blob/3c51bf698df1e37b2261f53cb67797b97761185c/index.js)
+  still refreshes databases during upgrades. The helper restores package
+  archives and sync databases together and uses only local servers on hits.
+  The attribution job also keys on its experiment script and caches both
+  compiler cohorts, their signatures and the archives needed for rollback.
+- `sources-v1` includes the OS, source profile, dependency lock template,
+  vendor declarations, RmlUi manifest and verification inputs. The resolved
+  lock travels with the snapshot. Each build gets private source copies.
+
+To refresh, edit the relevant list and hashes or update the source declarations
+and lock template together. For unchanged inputs, delete the matching entry in
+**Actions → Caches** and rerun a trusted writer with network access. PRs only
+read dependency caches. Daily Windows uses separate keys.
+
+For an offline Linux build, first install the build packages above, Git and
+Python. While connected, populate fresh source and asset caches from the
+repository root. Use a separate asset root so an existing install cannot skip
+archive acquisition.
+
+```sh
+python3 -I -B tools/ci/offline_deps.py snapshot --profile core \
+  --cache scratch/seed/sources --lock scratch/seed/lock.json
+python3 -I -B tools/assets/acquire.py --cache .asset-cache --root scratch/seed/assets
+```
+
+Keep the lock with its source directory. After disconnecting, stage once in
+a fresh checkout of the same revision with those caches available.
+
+```sh
+python3 -I -B tools/ci/offline_deps.py stage --profile core --build-local \
+  --cache scratch/seed/sources --lock scratch/seed/lock.json
+python3 -I -B tools/assets/acquire.py --offline --cache .asset-cache
+if [ ! -e build/release ]; then
+  python3 -I -B tools/ci/rmlui_source.py init --root build/release || exit
+fi
+python3 -I -B tools/ci/rmlui_source.py preflight --root build/release || exit
+cmake --preset release -C scratch/offline-init.cmake "-DPython3_EXECUTABLE=$(python3 -I -B -c 'import sys; print(sys.executable)')"
+cmake --build build/release --target luminumbra_common -j4
+```
+
+Reuse the build directory for incremental builds. Choose the same profile at
+snapshot and stage time. Use `gns` for GameNetworkingSockets and Tracy,
+`diligent` for DiligentCore, or `all` for both. Install the corresponding
+system prerequisites before going offline. The staged CMake file supplies
+RmlUi's pack to its normal ownership and patch checks.
+
 ## Continuous integration
 
 The Linux/GCC and ASan lanes use bounded ccache at 400M and 1200M respectively.
@@ -121,16 +183,12 @@ Those two source generations add at most 1 GB to the 4.7 GB compiler-cache total
 leaving 3.8 GB within the unchanged 9.5 GB cleanup budget for other caches and
 protected generations. See [fast hosted validation](ci/local-checks.md).
 
-All Actions caches, including performance, clang-tidy results, and MSYS2 packages,
-are saved only on `push` events to `refs/heads/main` or `refs/heads/devel`; PRs,
-scheduled runs, and manual dispatches never save caches. `cache-cleanup.yml` runs
-only after CI, AddressSanitizer or Performance observations completes for a push
-to main/devel. CI saves the Linux and Diligent compiler caches, fast dependency sources and
-clang-tidy shards; AddressSanitizer saves its compiler cache;
-Performance observations saves preview and paired compiler caches (its candidate
-cache save is also covered, though qualification capture currently runs manually).
-Documentation, game-assets, Blender authoring, release and UCRT attribution do not
-save Actions caches. The completion trigger must be installed on the default
+Package caches can be saved on main, devel and release tags outside pull
+requests. Source snapshots are saved on main/devel pushes and schedules.
+`cache-cleanup.yml` sweeps repository storage after CI, AddressSanitizer or
+Performance observations completes for a push to main/devel. Package archives
+and optional source profiles share the remaining budget.
+The completion trigger must be installed on the default
 branch (main) to activate retention. There is no direct push trigger, so completion
 runs cannot cancel pending push cleanup runs and freeze devel. All cleanup runs
 share one concurrency group and never cancel an active cleanup.
