@@ -37,6 +37,8 @@ See [world format compatibility](engine-guide.md).
   labels, RenderDoc and Nsight Graphics evidence, and separate CPU-side PIX timing.
 - [Visual regression](visual-regression.md) explains maintained captures and
   visual evidence.
+- [Headless world anomaly sweep](development/world-anomaly-sweep.md) lists
+  the commands and default-seed findings for prop, roof and terrain seam checks.
 - [Installed static prefab preview](static-preview.md) describes the neutral
   production renderer, supported materials, camera and capture evidence.
 - [Persistent viewport host](persistent-viewport.md) describes authenticated

@@ -1,7 +1,7 @@
 {
   "id": "iss.141",
   "source": "issue #141",
-  "statement": "The expanded v0.3 contract requires native qualification and production simulation and residency budget enforcement. Performance CI already enforces complete pinned integer stage and total work limits for the 600-tick shipping workload with --require-complete. Representative-world capture and equality qualification remains PENDING; residency classes without engine samples remain unevaluated. The aggregate v0.3 driver does not evaluate simulation or residency budgets; separate budget qualification remains required.",
+  "statement": "The expanded v0.3 contract requires native qualification and production simulation and residency budget enforcement. The v0.3.4 receipt checker requires matching candidate render, native Ladder, approved far-budget and complete production simulation evidence. Performance CI enforces complete pinned integer stage and total work limits for the 600-tick shipping workload with --require-complete. Representative-world capture and equality qualification remains PENDING. Residency classes without engine samples remain unevaluated.",
   "status": "needs-native-run",
   "evidence": [
     {
@@ -26,6 +26,14 @@
     {
       "kind": "script",
       "ref": "tools/perf/check_sim_budgets.py"
+    },
+    {
+      "kind": "script",
+      "ref": "tools/ci/check_v03_receipt.py"
+    },
+    {
+      "kind": "ctest",
+      "ref": "FarBudgetReceiptPython"
     },
     {
       "kind": "ctest",

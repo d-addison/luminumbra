@@ -815,7 +815,7 @@ add_executable(world_anomaly_sweep_test
 )
 target_include_directories(world_anomaly_sweep_test PRIVATE ../src ../src/luminumbra_client)
 target_link_libraries(world_anomaly_sweep_test PRIVATE
-    gtest_main luminumbra_common world_dressing_test_support)
+    gtest_main world_anomaly_checks world_dressing_test_support)
 target_compile_definitions(world_anomaly_sweep_test PRIVATE
     LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}"
     LUMINUMBRA_WORLD_ANOMALY_SWEEP_NO_MAIN)
