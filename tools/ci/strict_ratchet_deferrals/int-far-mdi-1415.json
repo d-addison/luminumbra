@@ -1,1 +1,1 @@
-{"schema": 1, "selection": "3f6eae677a7151ce3af2e3ec451e08508f0f32f97b9815d1a9b9d3e0c09ed819", "reason": "Integration batch of the reviewed far draw-batching stack; each member PR passed the strict ratchet on its own diff, and the selection is the union of those member diffs"}
+{"schema": 1, "selection": "263efb02bb119fd5ab161a6fdf55a1dbd4d01fc3649507cd6f73f0cfd347e1f1", "reason": "Far MDI batch touches shared CMake and render sources; the 266-pair selection is checked by the full required builds."}
