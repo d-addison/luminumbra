@@ -11,6 +11,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import shlex
 import shutil
 import signal
@@ -71,8 +72,10 @@ def child(command, *, cwd, env, timeout, output):
             "timed_out": timed_out, "duration_seconds": round(time.monotonic() - started, 6)}
 
 
-def bwrap_command(cell, command, readonly):
+def bwrap_command(cell, command, readonly, *, preload=None):
     result = ["bwrap", "--unshare-all", "--die-with-parent", "--new-session"]
+    if preload:
+        result += ["--setenv", "LD_PRELOAD", preload]
     for directory in SYSTEM_DIRS:
         if Path(directory).exists():
             result += ["--ro-bind", directory, directory]
@@ -201,6 +204,31 @@ def worker_command(value):
     return command, "", {"executable_sha256": executable_hash, "command_sha256": command_hash}
 
 
+def install_native_image(save, image, durable_ids):
+    """Preserve the stopped cell's inodes. Never copy or rebind a journal."""
+    live_ids = {}
+    live = model.read_tree(save, identities=live_ids)
+    # At before-replace, the staged index file may be flushed without its
+    # directory entry. Preserve that volatile name outside the replay root.
+    extra = sorted(live_ids.keys() - durable_ids.keys())
+    if extra:
+        name = extra[0]
+        if len(extra) != 1 or name not in live or not re.fullmatch(r"snapshot\.json\.tmp\.[0-9]+\.[0-9]+", name):
+            raise CellUnevaluated("identity-preserving replay cannot discard unexpected live names")
+        del live[name]
+        del live_ids[name]
+    if live != image or live_ids != durable_ids:
+        raise CellUnevaluated("identity-preserving replay requires matching durable bytes and device/inode identities")
+    if extra:
+        volatile = save.parent / "powerloss" / "volatile"
+        volatile.mkdir()
+        (save / extra[0]).rename(volatile / extra[0])
+        installed = {}
+        if model.read_tree(save, identities=installed) != image or installed != durable_ids:
+            raise CellFailure("native image changed during installation")
+    return extra
+
+
 def run_cell(cell, definition, mechanism, command, library, sandbox, readonly, timeout):
     cell_started = time.monotonic()
     cell.mkdir(parents=True)
@@ -237,10 +265,13 @@ def run_cell(cell, definition, mechanism, command, library, sandbox, readonly, t
                    LUM_RQ_RESULT=str(result_path), LUM_PL_LOG=str(log),
                    LUM_PL_BLOBS=str(cell / "blobs"), LD_PRELOAD=str(library), TMPDIR=str(cell / "temp"))
         invocation = raw if raw is not None else command
+        launch_env = env
         if sandbox == "bwrap":
-            invocation = bwrap_command(cell, invocation, readonly)
+            # Only the worker should initialize the observer's event sequence.
+            launch_env = env.copy()
+            invocation = bwrap_command(cell, invocation, readonly, preload=launch_env.pop("LD_PRELOAD"))
         start_count = len(events()) if logs else 0
-        result = child(invocation, cwd=cell, env=env, timeout=timeout, output=cell / f"{base}.output.log")
+        result = child(invocation, cwd=cell, env=launch_env, timeout=timeout, output=cell / f"{base}.output.log")
         result.update(name=name, mode=mode, kill_step=kill, fault_step=fault,
                       environment={key: value for key, value in env.items()
                                    if key.startswith(("LUM_RQ_", "LUM_PL_")) or key in ("LD_PRELOAD", "TMPDIR")})
@@ -269,22 +300,25 @@ def run_cell(cell, definition, mechanism, command, library, sandbox, readonly, t
             raise CellFailure(f"{name}: missing worker result after exit {result['returncode']}")
         if not log.exists():
             raise CellFailure(f"{name}: missing durability log")
-        document = json.loads(model.read_regular(result_path))
+        document = validator.worker_result(model.read_regular(result_path))
         result["worker_result"] = document
-        if document.get("mode") != mode:
+        if document["mode"] != mode:
             raise CellFailure(f"{name}: wrong worker result mode")
+        if "recovery_identity" in report and document["recovery_identity"] != report["recovery_identity"]:
+            raise CellFailure(f"{name}: worker changed recovery identity")
         if fault:
-            if not document.get("fault_armed") or document.get("success") or result["returncode"] == 0:
+            if (not document["fault_armed"] or fault not in document["steps"] or document["success"]
+                    or not document["errors"] or result["returncode"] <= 0):
                 raise CellFailure(f"{name}: fault seam {fault} did not fail and retain recovery")
-            if not document.get("journal_present"):
+            if not document["journal_present"]:
                 raise CellFailure(f"{name}: failed fault operation lost its recovery evidence")
-        elif result["returncode"] != 0 or document.get("success") is not True:
-            raise CellFailure(f"{name}: worker failed: {document.get('errors', [])}")
+        elif result["returncode"] != 0 or not document["success"] or document["fault_armed"] or document["errors"]:
+            raise CellFailure(f"{name}: worker failed: {document['errors']}")
         return document
 
     try:
         protocol = phase("protocol", "inspect")
-        report["recovery_identity"] = protocol.get("recovery_identity", "unspecified")
+        report["recovery_identity"] = protocol["recovery_identity"]
         if definition["seed"]:
             phase("seed", "seed")
         before = tree("before")
@@ -318,15 +352,17 @@ def run_cell(cell, definition, mechanism, command, library, sandbox, readonly, t
         expected = validator.receipt(expected_image)
         write_json(cell / "images" / "expected.tree.json", expected)
         if mechanism == "abrupt_vm_reset":
-            image = model.durable_image(events())
+            durable_ids = {}
+            image = model.durable_image(events(), identities=durable_ids)
             tree("powerloss", image)
-            save = cell / "powerloss" / "save"
-            model.materialize(image, save)
+            copy = cell / "powerloss" / "save"
+            model.materialize(image, copy)
+            validator.ledger_check(image)
             if report["recovery_identity"] == "native-device-inode":
-                raise CellUnevaluated(
-                    "missing identity-preserving durable-image installation seam: native recovery binds device/inode identities; a directory copy cannot preserve them")
-            # Install the disk image as the baseline of a fresh sandbox using
-            # real fsyncs, recorded separately from recovery. Never forge events.
+                report["volatile_names"] = install_native_image(save, image, durable_ids)
+            else:
+                save = copy
+            # Record real installation fsyncs separately from recovery.
             install = ("import os; from pathlib import Path; p=Path(os.environ['LUM_RQ_DIR']); "
                        "files=sorted(p.rglob('*')); "
                        "[os.close(fd) for f in files if f.is_file() for fd in [os.open(f,os.O_RDONLY)] if os.fsync(fd) is None]; "

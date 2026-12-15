@@ -3813,6 +3813,19 @@ add_test(NAME RecoveryQualificationRunnerContract
         "${CMAKE_SOURCE_DIR}/tools/persistence/test_recovery_qualification_runner.py")
 set_tests_properties(RecoveryQualificationRunnerContract PROPERTIES LABELS "persistence;tools" TIMEOUT 60)
 
+# The worker requires an isolated cell and its LD_PRELOAD observer. Register
+# through the runner so an unconfigured gtest cannot report a vacuous pass.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT LUMINUMBRA_ENABLE_ASAN)
+    add_executable(recovery_qualification_worker persistence/recovery_qualification_worker.cpp)
+    target_link_libraries(recovery_qualification_worker PRIVATE gtest_main luminumbra_common)
+    luminumbra_configure_first_party_target(recovery_qualification_worker)
+    add_test(NAME RecoveryQualificationWorker.Run
+        COMMAND "${Python3_EXECUTABLE}" -I -B
+            "${CMAKE_SOURCE_DIR}/test/persistence/test_recovery_qualification_worker.py"
+            "$<TARGET_FILE:recovery_qualification_worker>")
+    set_tests_properties(RecoveryQualificationWorker.Run PROPERTIES LABELS "persistence" TIMEOUT 60)
+endif()
+
 
 # GPU tracer micro-profile. Manual/GPU — needs a real GL context and a
 # hardware GPU (skips gracefully headless; writes the artifact but skips the perf
