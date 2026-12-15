@@ -4,6 +4,7 @@
 
 #include "../../../include/luminumbra/core/Types.h"
 #include "../ai/CreatureBrainSystem.h"        // ai::EcologyTuning (data-driven brain tuning, )
+#include "../ai/CreatureCoarse.h"
 #include "../ai/CreatureReproductionSystem.h" // ai::ReproductionTuning
 #include "../ai/ForagingSystem.h"             // ai::ForagingParams
 #include "../ai/ScavengingSystem.h"           // ai::ScavengingTuning
@@ -988,6 +989,17 @@ private:
         if (persistent)
             AdvanceCreatureRegions();
         return persistent;
+    }
+    void AdvanceCoarseCreatures(luminumbra::ai::CreatureTickAdmission& admission) {
+        luminumbra::ai::StepCoarseCreatures(m_registry,
+                                            admission,
+                                            *m_distantPolicy,
+                                            *m_speciesTable,
+                                            m_reproductionTuning,
+                                            m_activeRegionLedger,
+                                            m_numericSeed,
+                                            m_jobSystem,
+                                            m_regionCompletedWork);
     }
     ActiveRegionLedger* CreatureRegionLedger(bool persistent) {
         return persistent ? &m_activeRegionLedger : nullptr;

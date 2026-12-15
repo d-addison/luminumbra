@@ -2444,13 +2444,16 @@ namespace {
 
 // Captures this tick's creature admission before any movement, reusing the cache in the
 // registry context. Returns null when active regions are off, so every creature runs.
-luminumbra::ai::CreatureTickAdmission* CaptureCreatureTickAdmission(
-    entt::registry& registry, bool active_regions_enabled, const RegionConsumerGate& gate) {
+luminumbra::ai::CreatureTickAdmission*
+CaptureCreatureTickAdmission(entt::registry& registry,
+                             bool active_regions_enabled,
+                             const RegionConsumerGate& gate,
+                             const ActiveRegionLedger* ledger) {
     if (!active_regions_enabled) {
         return nullptr;
     }
     auto& admission = registry.ctx().emplace<luminumbra::ai::CreatureTickAdmission>();
-    admission.Capture(registry, gate);
+    admission.Capture(registry, gate, ledger);
     return &admission;
 }
 
@@ -2594,7 +2597,13 @@ std::uint32_t GameSession::TickSimulation(double frame_dt, bool defer_water_auth
             }
             const auto creature_gate = FoliageStep::Gate(*this, m_registry, nullptr);
             luminumbra::ai::CreatureTickAdmission* const creature_admission =
-                CaptureCreatureTickAdmission(m_registry, m_activeRegionsEnabled, creature_gate);
+                CaptureCreatureTickAdmission(m_registry,
+                                             m_activeRegionsEnabled,
+                                             creature_gate,
+                                             CreatureRegionLedger(persistent_creatures));
+            if (persistent_creatures) {
+                AdvanceCoarseCreatures(*creature_admission);
+            }
             auto scheduled_fields = PrepareScheduledFieldPages(current_tick);
             auto* field_candidate = scheduled_fields ? &*scheduled_fields : nullptr;
             m_regionalFieldView = field_candidate;
@@ -2797,7 +2806,8 @@ std::uint32_t GameSession::TickSimulation(double frame_dt, bool defer_water_auth
                         m_reproductionTuning,
                         m_speciesTable.get(),
                         creature_admission,
-                        CreatureRegionLedger(persistent_creatures));
+                        CreatureRegionLedger(persistent_creatures),
+                        persistent_creatures ? m_distantPolicy.get() : nullptr);
                     if (repro.born > 0) {
                         LUMINUMBRA_CORE_INFO(
                             ": {} offspring born (sexual) at tick {}", repro.born, current_tick);

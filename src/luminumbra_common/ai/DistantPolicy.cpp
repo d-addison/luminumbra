@@ -1,12 +1,12 @@
 #include "DistantPolicy.h"
 
-#include "CreaturePersistence.h"
-#include "CreatureSpeciesRegistry.h"
+#include "DistantLimits.h"
 #include "core/CaptureContentPaths.h"
 #include "persistence/SavedInputLimits.h"
 #include "persistence/WorldPersistenceRoundtrip.h"
 #include "world/TerrainPresetLoader.h"
 #include "world/WorldgenDependencySnapshot.h"
+#include <nlohmann/json.hpp>
 
 #include <algorithm>
 #include <cmath>
@@ -213,16 +213,10 @@ std::string DistantPolicy::CanonicalBytes() const {
 
 DistantPolicy DistantPolicy::Resolve(const Json* document, const Snapshot& inventory) {
     DistantPolicy candidate;
-    Require(inventory.species_table && inventory.species_table->size() <= kMaxSpecies,
-            "Missing or oversized species inventory");
-    const auto& table = *inventory.species_table;
-    std::set<std::uint16_t> ids;
-    for (const auto& species : table.all()) {
-        Require(ids.insert(species.species_id()).second,
-                "Duplicate creature species or colliding species ID");
-        if (!document)
-            candidate.m_entries.emplace(species.species_id(), Entry{species.id, {}});
-    }
+    const auto species = SpeciesIndex(inventory);
+    if (!document)
+        for (const auto& [name, id] : species)
+            candidate.m_entries.emplace(id, Entry{name, {}});
     candidate.m_limits = {kMaxCreatures, kMaxCreatures, kMaxCreatures};
     if (document) {
         Keys(*document, {"schema", "creature_species", "population"});
@@ -230,10 +224,9 @@ DistantPolicy DistantPolicy::Resolve(const Json* document, const Snapshot& inven
         const auto& rows = document->at("creature_species");
         Require(rows.is_object() && rows.size() <= kMaxSpecies, "Invalid creature policy table");
         for (const auto& item : rows.items()) {
-            const auto* species = table.FindByName(item.key());
-            Require(species != nullptr, "Unknown distant creature species");
-            candidate.m_entries.emplace(species->species_id(),
-                                        Entry{item.key(), Rules(item.value())});
+            const auto found = species.find(item.key());
+            Require(found != species.end(), "Unknown distant creature species");
+            candidate.m_entries.emplace(found->second, Entry{item.key(), Rules(item.value())});
         }
         const auto& limits = document->at("population");
         Keys(limits, {"max_creatures", "max_per_species", "max_per_region"});
