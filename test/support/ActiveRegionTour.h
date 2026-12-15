@@ -100,6 +100,9 @@ public:
         }
         world::GameSession source, loaded;
         fixture_.Configure(source);
+        // The snapshot index hashes world_info.json. Give this fixture a fixed
+        // creation time before the real save so independent worker runs match.
+        const_cast<world::WorldMetadata&>(source.GetMetadata()).creationTime = 0;
         nlohmann::json regions = nlohmann::json::array(), stops = nlohmann::json::array();
         for (unsigned index = 0; index < kRoles.size(); ++index) {
             const auto key = Key(index);
