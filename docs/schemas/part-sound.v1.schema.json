@@ -1,0 +1,30 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Luminumbra kit sound bindings",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "kit_id", "material_version", "acoustic_version", "bindings"],
+  "properties": {
+    "schema": {"const": "luminumbra.part_sound.v1"},
+    "kit_id": {"$ref": "#/$defs/id"},
+    "material_version": {"const": 1},
+    "acoustic_version": {"const": 1},
+    "bindings": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["sound_id", "acoustic_class", "event"],
+        "properties": {
+          "sound_id": {"$ref": "#/$defs/id"},
+          "acoustic_class": {"enum": ["contact", "rustle"]},
+          "event": {"$ref": "#/$defs/id"}
+        }
+      }
+    }
+  },
+  "$defs": {
+    "id": {"type": "string", "pattern": "^[a-z][a-z0-9_]{0,63}$"}
+  }
+}

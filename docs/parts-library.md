@@ -13,6 +13,7 @@ uses `kit_id` of `atlas` to match `data/common/atlas_content.json`.
 | Path | Reviewed contents |
 | --- | --- |
 | `parts-library/manifests/<key>.json` | Exact LF bytes of the closed `luminumbra.asset_kit.v1` manifest |
+| `parts-library/manifests/<key>.sound.json` | Optional producer bindings with a separate `part_sound` byte size and SHA-256 in `parts-library/pins.json` |
 | `parts-library/bundles.json` | Per-key release URL ending in `/releases/download/parts-<key>/<key>.zip`, byte size and SHA-256 |
 | `parts-library/pins.json` | Independent `world_content_sha256` and a `members` map of relative names to byte sizes and SHA-256 values |
 
@@ -21,6 +22,29 @@ paths. Omit directory entries. Both the ZIP and the sum of member sizes must
 fit the existing 512 MiB asset limit. Keep payloads out of Git and Git LFS.
 The unpublished `atlas-fixture-v1` uses the same URL convention. Its local
 source is generated from `test/fixtures/world_content/` without network access.
+
+## Part sounds
+
+Keep the sound file beside the reviewed manifest, outside the ZIP and the
+world content digest. A key without sound metadata omits both the file and
+its pin. The `luminumbra.part_sound.v1` schema in
+`docs/schemas/part-sound.v1.schema.json` uses the kit's `kit_id` and integer
+material and acoustic versions. Both versions are currently 1. Supply one
+binding per kit `sound_id`, shared across the part's visual levels. Surfaces
+use `contact` and scatter uses `rustle`. The `event` must name a spatial event
+with recording metadata in `data/audio/sfx_main.bank.json`. Several sound IDs
+can share one event. The fixture uses existing footsteps and forest ambience
+as stand-ins. Missing optional recordings leave the site silent.
+
+After admission, callers pass the resolved binding, a stable site ID, visual
+level, position and dynamic wetness to `IAudioManager::PlayPart`. A live site
+keeps its handle and playback cursor across levels. Wetness damps gain
+independently of optical roughness. Rustles loop on the ambient bus and
+receive the current biome and weather response. Stop the handle when the
+site leaves. Spatial playback admits up to 1,024 logical sources and connects
+up to 64 to the stereo mix. Contacts, footsteps, warnings and events take
+priority, then lower site IDs win ties. Other spatial calls use their handle
+as the ID. A displaced loop can resume when capacity returns.
 
 ## Fetch and test
 
@@ -44,6 +68,12 @@ CTest runs the bundle controls and admits every kit. It validates each distinct
 GLB with `tools/blender/validate_glb.py`, calls `LoadWorldContentKit` with the
 shipping Atlas table, bindings and reviewed pin, then reads back the mesh and
 any clips produced by `asset_processor`. No Blender installation is required.
+For each pinned sound file, the checker joins the candidate to the shipping
+bank and runs `PartAudio.*` against those bindings. The suite uses temporary
+mono PCM and the null device at 48 kHz with 480 frames per callback. It
+checks both ears on the first mix, LOD continuity, wetness, biome response,
+overload in both submission orders, complete allocation-free callbacks,
+missing clips and replay hashes with playback disabled.
 
 ## Publish a production version
 
@@ -66,7 +96,9 @@ any clips produced by `asset_processor`. No Blender installation is required.
 3. Follow the fixture entries. In `bundles.json` substitute the key in both
    URL positions and record the ZIP size and SHA-256 printed by `pack`.
    In `pins.json` transcribe the independently reviewed member measurements
-   and world content digest. The latter covers compact key-sorted UTF-8 JSON
+   and world content digest. For sound deliveries, also copy the producer
+   sound file and record its independently reviewed `part_sound` pin.
+   The world content digest covers compact key-sorted UTF-8 JSON
    of `[atlas.schema, ordered_rows, bindings, approved_manifest]` with rows
    `[id, name, surface, vegetation.scatter]` in file order. Never take expected
    pins from the incoming manifest, failure output or CI. Admit the exact ZIP
@@ -81,7 +113,7 @@ any clips produced by `asset_processor`. No Blender installation is required.
 4. Once licensed, the orchestrator sets `revision` to the approved remote
    commit SHA and puts the licence and attribution in `build/release-notes.md`.
    Publish the tested bytes, check the public download with an empty cache,
-   then land the three reviewed metadata changes together.
+   then land all reviewed metadata changes together.
 
    ```sh
    gh release create "parts-$key" "build/$key.zip" --target "$revision" \

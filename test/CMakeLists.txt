@@ -611,13 +611,17 @@ add_custom_command(
 add_executable(world_content_kit_test
     client/world_content_kit_test.cpp
     ../src/luminumbra_client/app/WorldContentKit.cpp
-    ../src/luminumbra_common/authoring/PrefabDigest.cpp
+    audio/part_audio_test.cpp
+    support/AllocationScope.cpp
+    ../src/luminumbra_client/audio/MiniaudioManager.cpp
+    ../src/luminumbra_client/audio/AudioSpatialCluster.cpp
     "${kit_fixture_dir}/near.glb" "${kit_fixture_dir}/far.glb" "${kit_fixture_dir}/readback.glb")
 target_compile_definitions(world_content_kit_test PRIVATE
     LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}" KIT_FIXTURE_DIR="${kit_fixture_dir}")
-target_include_directories(world_content_kit_test PRIVATE ../src)
+target_include_directories(world_content_kit_test PRIVATE ../src ../src/luminumbra_client)
 target_include_directories(world_content_kit_test SYSTEM PRIVATE ../vendor/cgltf)
-target_link_libraries(world_content_kit_test PRIVATE gtest nlohmann_json)
+target_link_libraries(world_content_kit_test PRIVATE gtest nlohmann_json luminumbra_common
+    miniaudio glm spdlog::spdlog)
 luminumbra_configure_first_party_target(world_content_kit_test)
 add_test(NAME WorldContentKit COMMAND world_content_kit_test)
 add_test(NAME BlenderExportParityPython COMMAND "${Python3_EXECUTABLE}" -B
@@ -1962,7 +1966,8 @@ add_executable(regional_scent_allocation_test common/regional_scent_allocation_t
 target_include_directories(regional_scent_allocation_test PRIVATE ../src)
 target_link_libraries(regional_scent_allocation_test PRIVATE gtest_main luminumbra_common)
 
-add_executable(replication_delta_allocation_test common/replication_delta_allocation_test.cpp)
+add_executable(replication_delta_allocation_test common/replication_delta_allocation_test.cpp
+    support/AllocationScope.cpp)
 target_link_libraries(replication_delta_allocation_test PRIVATE gtest_main luminumbra_common)
 
 # Keep throwing allocation replacement isolated from every other test executable.

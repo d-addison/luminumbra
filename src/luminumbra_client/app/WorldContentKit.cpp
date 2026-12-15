@@ -94,16 +94,20 @@ std::string Id(const Json& object, const char* field) {
     return id;
 }
 
+void CheckVersions(const Json& document) {
+    const auto& material = document.at("material_version");
+    const auto& acoustic = document.at("acoustic_version");
+    Require(material.is_number_unsigned() && material == WorldContentKit::materialVersion,
+            "unsupported material version");
+    Require(acoustic.is_number_unsigned() && acoustic == WorldContentKit::acousticVersion,
+            "unsupported acoustic version");
+}
+
 void LoadParts(WorldContentKit& kit, const Json& manifest, const KitGlbs& glbs) {
     Fields(manifest, {"schema", "kit_id", "material_version", "acoustic_version", "glbs", "parts"});
     Require(manifest.at("schema") == "luminumbra.asset_kit.v1", "unsupported kit schema");
     kit.kitId = Id(manifest, "kit_id");
-    const auto& material = manifest.at("material_version");
-    const auto& acoustic = manifest.at("acoustic_version");
-    Require(material.is_number_unsigned() && material == kit.materialVersion,
-            "unsupported material version");
-    Require(acoustic.is_number_unsigned() && acoustic == kit.acousticVersion,
-            "unsupported acoustic version");
+    CheckVersions(manifest);
 
     const auto& files = manifest.at("glbs");
     Require(files.is_object() && !files.empty() && files.size() == glbs.size(),
@@ -127,6 +131,7 @@ void LoadParts(WorldContentKit& kit, const Json& manifest, const KitGlbs& glbs) 
         const auto& lods = part.at("lods");
         Require(lods.is_array() && !lods.empty() && lods.size() <= 4, "invalid LOD count " + id);
         for (const auto& lod : lods) {
+            Require(!lod.contains("sound_id"), "per-LOD sound change " + id);
             Fields(lod, {"level", "glb"});
             const auto& level = lod.at("level");
             Require(level.is_number_unsigned() && level == entry.lodGlbs.size(),
@@ -214,6 +219,59 @@ WorldContentKit LoadWorldContentKit(std::string_view atlas,
         Sha256({reinterpret_cast<const std::uint8_t*>(canonical.data()), canonical.size()});
     Require(digest == expectedSha256, "world content digest mismatch " + digest);
     return kit;
+} catch (const Json::exception& e) {
+    throw std::invalid_argument(e.what());
+}
+
+PartSounds
+LoadPartSounds(const WorldContentKit& kit, std::string_view sidecar, std::string_view bank) try {
+    const auto document = Parse(sidecar);
+    Fields(document, {"schema", "kit_id", "material_version", "acoustic_version", "bindings"});
+    Require(document.at("schema") == "luminumbra.part_sound.v1", "unsupported part sound schema");
+    Require(document.at("kit_id") == kit.kitId, "sound kit_id mismatch");
+    CheckVersions(document);
+
+    const auto metadata = Parse(bank);
+    const auto& events = metadata.at("events");
+    Require(metadata.at("bank_id") == "sfx_main" && events.is_object(), "invalid SFX bank");
+    const auto& rows = document.at("bindings");
+    Require(rows.is_array(), "expected sound bindings");
+    std::map<std::string, std::string> partIds;
+    for (const auto& [id, part] : kit.parts)
+        partIds.emplace(part.soundId, id);
+
+    PartSounds result;
+    for (const auto& row : rows) {
+        Fields(row, {"sound_id", "acoustic_class", "event"});
+        const auto sound = Id(row, "sound_id");
+        const auto found = partIds.find(sound);
+        Require(found != partIds.end(), "orphan sound_id " + sound);
+        const auto& id = found->second;
+        const auto& part = kit.parts.at(id);
+        const auto kind = Id(row, "acoustic_class");
+        const bool contact = part.kind == "surface";
+        Require(kind == (contact ? "contact" : "rustle"), "invalid acoustic class " + id);
+        const auto key = Id(row, "event");
+        Require(events.contains(key), "orphan event " + key);
+        const auto& event = events.at(key);
+        Require(event.is_object() && event.value("is_3d", false) && !event.value("is_2d", false),
+                "non-spatial event " + key);
+        const auto& files = event.at("files");
+        Require(files.is_array() && !files.empty() &&
+                    std::all_of(files.begin(),
+                                files.end(),
+                                [](const Json& file) {
+                                    return file.is_string() &&
+                                           !file.get_ref<const std::string&>().empty();
+                                }),
+                "invalid recording metadata " + key);
+        const auto cls = contact ? AcousticClass::Contact : AcousticClass::Rustle;
+        Require(result.emplace(id, PartSound{sound, key, cls, part.lodGlbs.size()}).second,
+                "duplicate sound binding " + sound);
+    }
+    for (const auto& [id, part] : kit.parts)
+        Require(result.contains(id), "missing sound binding " + part.soundId);
+    return result;
 } catch (const Json::exception& e) {
     throw std::invalid_argument(e.what());
 }

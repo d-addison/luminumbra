@@ -1,6 +1,10 @@
 {
   "atlas-fixture-v1": {
     "world_content_sha256": "c7f79e0a84ea88d24f9db2980492fa20715744bec93fcfda2514d55e2be03b34",
+    "part_sound": {
+      "size": 1369,
+      "sha256": "2c513e40c250c78a895cb59f0aa927f2c9f5590d2c04be270ecc186710a05e54"
+    },
     "members": {
       "manifest.json": {
         "size": 2141,

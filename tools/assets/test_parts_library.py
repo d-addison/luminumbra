@@ -129,6 +129,22 @@ class PartsLibraryTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "committed manifest pin mismatch"):
             parts.catalog(library)
 
+    def test_optional_sound_sidecar_has_an_independent_pin(self):
+        library = self.base / "library"
+        shutil.copytree(parts.LIBRARY, library)
+        sidecar = library / "manifests" / (parts.FIXTURE + ".sound.json")
+        sidecar.write_bytes(sidecar.read_bytes().replace(b"footstep_soil", b"footstep_sand"))
+        with self.assertRaisesRegex(ValueError, "part sound pin mismatch"):
+            parts.catalog(library)
+        path = library / "pins.json"
+        pins = json.loads(path.read_bytes())
+        del pins[parts.FIXTURE]["part_sound"]
+        path.write_text(json.dumps(pins), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "extra .*sound.json"):
+            parts.catalog(library)
+        sidecar.unlink()
+        self.assertIsNone(parts.catalog(library)[parts.FIXTURE].part_sound)
+
     def test_library_contains_only_reviewed_metadata(self):
         library = self.base / "library"
         shutil.copytree(parts.LIBRARY, library)
@@ -221,7 +237,8 @@ class PartsLibraryTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "compiled readback failed.*truncated"):
                 parts.admit(self.kit, self.source, "checker", "processor")
             self.assertEqual(run.call_args_list[0].args[0],
-                             ["checker", "--admit", self.source, self.kit.world_content_sha256])
+                             ["checker", "--admit", self.source, self.kit.world_content_sha256,
+                              *self.kit.part_sound])
 
     def test_unlisted_directory_in_zip(self):
         self.repack(add="unexpected/")
