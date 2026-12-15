@@ -4313,11 +4313,18 @@ set_tests_properties(RenderCrashCapturePython PROPERTIES TIMEOUT 30)
 if(WIN32)
     # Exercise real debug events and bounded minidump I/O with tiny child
     # processes. Keep these out of the device-free Python path classifier.
+    if(MSVC)
+        target_compile_options(render_measurement_test PRIVATE "$<$<CONFIG:Release>:/Z7>")
+        target_link_options(render_measurement_test PRIVATE "$<$<CONFIG:Release>:/DEBUG>")
+    elseif(MINGW)
+        target_compile_options(render_measurement_test PRIVATE "$<$<CONFIG:Release>:-g1>")
+    endif()
     foreach(smoke_case IN ITEMS test_success_and_expected_refusal test_unhandled_access_violation)
         add_test(NAME RenderCrashCaptureWindows.${smoke_case}
             COMMAND "${Python3_EXECUTABLE}" -I -B
             ${CMAKE_SOURCE_DIR}/tools/perf/test_render_crash_capture.py
             --native-windows-smoke
+            --crash-helper $<TARGET_FILE:render_measurement_test>
             --smoke-artifacts ${CMAKE_BINARY_DIR}/test-artifacts/render-debugger
             WindowsSmokeTests.${smoke_case})
         set_tests_properties(RenderCrashCaptureWindows.${smoke_case} PROPERTIES TIMEOUT 30)
