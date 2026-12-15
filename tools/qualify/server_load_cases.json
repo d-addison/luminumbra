@@ -1,0 +1,49 @@
+{
+  "description": "Historical server-load qualification roster: ten literal fixture tests and ninety parameter instances of the persistence entry-point suite, each started in its own process, twenty times each.",
+  "focal": "WorldOpenRefusal.CurrentServerBootKeepsLoadedAuthorityAndSkipsWaterSettle",
+  "historical": {
+    "fixture_class": "WorldOpenRefusal",
+    "fixture_world_seed": 1337,
+    "focal_boot": {
+      "clock": "legacy",
+      "collision_radius": 0,
+      "surface_radius": 0,
+      "water_grid": "8x8"
+    },
+    "revision": "2871c72ab5b662a9ef328e517bb1ab0b0ddc65da",
+    "source_file": "test/persistence/world_open_refusal_test.cpp"
+  },
+  "history": {
+    "isolated_runs": 150,
+    "process_starts": 2000,
+    "role": "history only; none of it is current qualification",
+    "same_debuggee_iterations": 50
+  },
+  "literal_methods": [
+    "CurrentMetadataOnlyWorldLoadsBeforeFirstChunkSave",
+    "CurrentClientLoadPreservesAuthoritativeChunkAndFreshMissSucceeds",
+    "CurrentServerBootKeepsLoadedAuthorityAndSkipsWaterSettle",
+    "CatalogSeparatesEmptyUnavailableAndRealMetadataWithoutWriting",
+    "CancelledValidationNeverReportsAValidSaveOrLeavesPartialAuthority",
+    "InvalidMetadataAndMissingWorldRefuseWithoutExceptionsOrWrites",
+    "EmbeddedPresetLoadsWithoutTheOriginalNamedPreset",
+    "CreateEditSaveRestartAndSwitchPreserveAuthority",
+    "InterruptedMetadataSaveKeepsPreviousBytesAndCanRetry",
+    "MenuWorldCreatesNoSaveAndClearsPreviousWorldState"
+  ],
+  "literal_suite": "WorldOpenRefusal",
+  "parameterised": {
+    "derivation": "entry_point = index // 30, damage_kind = index % 30 (the last generator varies fastest)",
+    "first_index": 0,
+    "last_index": 89,
+    "suite": "PersistenceEntryPoints/WorldOpenRefusal",
+    "test": "RefusesBeforeGenerationAndPreservesAllDiskBytes"
+  },
+  "per_start_guard_seconds": 120,
+  "process_starts": 2000,
+  "repetitions": 20,
+  "roster_count": 100,
+  "roster_digest_rule": "sha256 of the names sorted by UTF-8 bytes, each followed by a newline",
+  "roster_sha256": "b735e23ad503aa1c92bfdcfa180b34e21c6a3cce02d6e5c023eca5b852a07537",
+  "schema": "luminumbra.server_load_cases.v1"
+}
