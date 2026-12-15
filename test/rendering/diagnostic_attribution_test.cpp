@@ -705,10 +705,13 @@ TEST(DiagnosticAttribution, TerrainSnapshotsLodInsideVersionValidationAndCommits
     Before(upload,
            "if (new_handle == ChunkRenderData::kInvalidPoolHandle)",
            "render_data.diagnostic_lod = payload.diagnostic_lod");
-    Contains(upload,
-             "render_data.mesh_version = payload.mesh_version;\n"
-             "    render_data.refinement = payload.refinement;\n"
-             "    render_data.diagnostic_lod = payload.diagnostic_lod;");
+    // The shadow terrain revision bump may sit between these commits; only their order matters.
+    Before(upload,
+           "render_data.mesh_version = payload.mesh_version;",
+           "render_data.refinement = payload.refinement;");
+    Before(upload,
+           "render_data.refinement = payload.refinement;",
+           "render_data.diagnostic_lod = payload.diagnostic_lod;");
 }
 
 TEST(DiagnosticAttribution, TerrainRefusesUnknownAndOutOfRangeResidentLodBeforeSubmission) {
