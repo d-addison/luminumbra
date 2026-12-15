@@ -270,10 +270,14 @@ def check_enabled_compile():
             "Profile qualification must fail open when path classification fails")
     commands = []
     for step in re.split(r"(?=^      - name: )", job, flags=re.MULTILINE)[1:]:
-        if "        run:" not in step:
+        if "uses: ./tools/ci/packages" in step and "list: apt/gns.txt" in step:
+            commands.append("install gns packages")
+        elif "        run:" not in step:
             continue
         require(not re.search(r"^        (?:if|continue-on-error):", step, re.MULTILINE),
                 "Profile qualification steps must neither skip nor ignore failure")
+        if "        run:" not in step:
+            continue
         # Compare executable commands only, allowing YAML indentation and shell continuations.
         script = step.split("        run:", 1)[1]
         script = re.sub(r"(?m)^\s*#.*$", "", script).replace("\\\n", " ")
@@ -282,15 +286,16 @@ def check_enabled_compile():
         "python3 -I -B tools/ci/rmlui_source.py init --root build/gns-probe "
         "cmake --preset profile -B build/gns-probe "
         "\"-DPython3_EXECUTABLE=$(python3 -I -B -c 'import sys; print(sys.executable)')\" "
-        "-DBUILD_TESTING=ON -DLUMINUMBRA_ENABLE_GNS=ON")
+        "-C scratch/offline-init.cmake -DBUILD_TESTING=ON -DLUMINUMBRA_ENABLE_GNS=ON")
     require(configure in commands,
             "CI must configure the enabled profile preset with both compile fixtures available")
     configure_index = commands.index(configure)
     bootstrap = commands[:configure_index]
+    require("install gns packages" in bootstrap,
+            "Profile dependencies must be installed before configure")
+    packages = read("tools/ci/packages/apt/gns.txt").split()
     for package in ("python3-numpy", "python3-pil"):
-        require(any(command.startswith("tools/ci/apt_install.sh ") and package in command.split()[1:]
-                    for command in bootstrap),
-                f"Profile BUILD_TESTING configuration requires {package} before configure")
+        require(package in packages, f"Profile BUILD_TESTING configuration requires {package} before configure")
     require(any(command.startswith(
         "cmake --build build/gns-probe --parallel 4 --target "
         "luminumbra_common luminumbra_server_app luminumbra_client_app luminumbra_client_qa_app "
