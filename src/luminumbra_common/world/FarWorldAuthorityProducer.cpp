@@ -1379,6 +1379,9 @@ struct FarWorldAuthorityProducer::FrozenContext {
     }
     std::size_t ColumnIndex(std::int64_t x, std::int64_t z) const {
         const auto tier = FarTierAt(request.key.tier);
+        // Admission rejects unknown tiers before columns exist.
+        if (!tier)
+            return 0;
         const auto edge = std::int64_t(tier->tile_edge_meters);
         const auto step = std::int64_t(tier->sample_spacing_meters);
         const auto ix = (x - request.key.x * edge) / step + 1;
