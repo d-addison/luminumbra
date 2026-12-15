@@ -92,6 +92,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -619,6 +620,9 @@ TEST(RenderSmokeTest, SourceReaderNormalizesOnlyCrLf) {
     EXPECT_TRUE(ReadSourceFile(path).empty());
 }
 
+// Mirrors Shader.cpp's LoadShaderSourceRecursive byte for byte (binary read, final line
+// without a newline kept as is, CRLF preserved around an include) so the smoke inventory and
+// the offline compiler's expand_source describe the same source text the client links.
 bool ReadShaderSourceRecursive(const fs::path& path,
                                std::unordered_set<std::string>& include_stack,
                                std::string& source,
@@ -631,7 +635,7 @@ bool ReadShaderSourceRecursive(const fs::path& path,
         return false;
     }
 
-    std::ifstream input(normalized);
+    std::ifstream input(normalized, std::ios::binary);
     if (!input) {
         diagnostic = "cannot open shader source: " + key;
         include_stack.erase(key);
@@ -640,16 +644,24 @@ bool ReadShaderSourceRecursive(const fs::path& path,
 
     std::string line;
     while (std::getline(input, line)) {
+        const bool has_newline = !input.eof();
+        std::string_view directive(line);
+        if (has_newline && directive.ends_with('\r')) {
+            directive.remove_suffix(1);
+        }
         constexpr std::string_view prefix = "#include \"";
-        const std::size_t begin = line.find(prefix);
+        const std::size_t begin = directive.find(prefix);
         if (begin == std::string::npos) {
-            source.append(line).push_back('\n');
+            source.append(line);
+            if (has_newline) {
+                source.push_back('\n');
+            }
             continue;
         }
 
         const std::size_t name_begin = begin + prefix.size();
-        const std::size_t name_end = line.find('"', name_begin);
-        if (begin != 0 || name_end == std::string::npos || name_end + 1 != line.size()) {
+        const std::size_t name_end = directive.find('"', name_begin);
+        if (begin != 0 || name_end == std::string::npos || name_end + 1 != directive.size()) {
             diagnostic = "malformed shader include in " + key + ": " + line;
             include_stack.erase(key);
             return false;
@@ -660,6 +672,9 @@ bool ReadShaderSourceRecursive(const fs::path& path,
         if (!ReadShaderSourceRecursive(included, include_stack, source, diagnostic)) {
             include_stack.erase(key);
             return false;
+        }
+        if (has_newline && !source.ends_with('\n')) {
+            source += line.ends_with('\r') ? "\r\n" : "\n";
         }
     }
 
@@ -917,6 +932,86 @@ std::vector<ShaderProgramSpec> PipelineProgramSpecs() {
         // The live particle path omits geometry; retain both registered pipelines.
         {"magical_particles_billboards", "magical_particles.vert", "magical_particles.frag"},
     };
+}
+
+// The offline linker's program manifest (tools/ci/compile_shaders.py reads the same file).
+// Every helper below mirrors the runtime path named beside it.
+nlohmann::json LoadShaderProgramManifest() {
+    std::ifstream stream(SourceRoot() / "tools/ci/shader_programs.json", std::ios::binary);
+    return nlohmann::json::parse(stream);
+}
+
+// Shader::buildProgram: a variant's defines go to every stage in list order through
+// InjectShaderDefines; the zero-ID wrapper adds a fragment-only define and a fixed tail.
+// The fixture-only placement mirrors shader_scene_render_test.cpp's compute prefix insertion.
+bool ApplyManifestVariant(const nlohmann::json& manifest,
+                          const std::string& variant,
+                          const std::string& stage,
+                          std::string& source,
+                          std::string& diagnostic) {
+    if (variant.empty()) {
+        return true;
+    }
+    const nlohmann::json& entry = manifest.at("variants").at(variant);
+    std::vector<std::string> defines = entry.at("defines").get<std::vector<std::string>>();
+    if (stage == "frag" && entry.contains("fragment_defines")) {
+        for (const std::string& define :
+             entry.at("fragment_defines").get<std::vector<std::string>>()) {
+            defines.push_back(define);
+        }
+    }
+    if (entry.value("placement", std::string("after_version")) == "after_first_line") {
+        std::string block;
+        for (const std::string& define : defines) {
+            block += "#define " + define + "\n";
+        }
+        source.insert(source.find('\n') + 1, block);
+    } else if (!Luminumbra::Rendering::InjectShaderDefines(source, defines, diagnostic)) {
+        return false;
+    }
+    if (stage == "frag" && entry.value("wrapper", false)) {
+        source += manifest.at("wrapper_tail").get<std::string>();
+    }
+    return true;
+}
+
+std::string ManifestStage(const nlohmann::json& manifest, const std::string& file) {
+    for (const auto& [stage, files] : manifest.at("stage_files").items()) {
+        for (const nlohmann::json& name : files) {
+            if (name.get<std::string>() == file) {
+                return stage;
+            }
+        }
+    }
+    return {};
+}
+
+// The manifest's variant tuples, loaded the way the client loads them: includes expanded for
+// graphics stages, compute stages raw, then the variant applied. Returns false and a
+// diagnostic when any stage fails to load.
+bool BuildManifestStage(const nlohmann::json& manifest,
+                        const std::string& file,
+                        const std::string& variant,
+                        std::string& source,
+                        std::string& diagnostic) {
+    const std::string stage = ManifestStage(manifest, file);
+    const fs::path path = SourceRoot() / "res/shaders" / file;
+    source.clear();
+    if (stage == "comp") {
+        source = ReadTextFile(path);
+        if (source.empty()) {
+            diagnostic = "cannot read compute source: " + file;
+            return false;
+        }
+    } else if (!ReadShaderSource(path, source, diagnostic)) {
+        return false;
+    }
+    return ApplyManifestVariant(manifest, variant, stage, source, diagnostic);
+}
+
+std::size_t CountSourceLines(const std::string& text) {
+    return static_cast<std::size_t>(std::count(text.begin(), text.end(), '\n')) +
+           (text.empty() || text.back() == '\n' ? 0u : 1u);
 }
 
 void WriteShaderInventoryArtifact(const fs::path& path,
@@ -1762,6 +1857,247 @@ TEST(RenderSmokeTest, PipelineShaderProgramsLink) {
 
     EXPECT_TRUE(all_programs_ok);
     EXPECT_TRUE(gl_errors.empty());
+}
+
+// CPU-only: the offline program manifest, this registry and the pass layout table must
+// describe the same programs. tools/ci/test_compile_shaders.py checks the same file from the
+// other side, so a program added to one place alone fails in both gates.
+TEST(RenderSmokeTest, ShaderProgramManifestMatchesRegistry) {
+    nlohmann::json manifest;
+    ASSERT_NO_THROW(manifest = LoadShaderProgramManifest());
+    ASSERT_EQ(manifest.at("schema").get<std::string>(), "luminumbra.shader_programs.v1");
+
+    std::map<std::string, std::vector<std::string>> manifest_registered;
+    std::set<std::string> manifest_names;
+    std::map<std::string, std::pair<std::string, std::string>> manifest_layouts;
+    for (const nlohmann::json& program : manifest.at("programs")) {
+        const std::string name = program.at("name").get<std::string>();
+        EXPECT_TRUE(manifest_names.insert(name).second) << "duplicate manifest program " << name;
+        const std::vector<std::string> stages =
+            program.at("stages").get<std::vector<std::string>>();
+        for (const std::string& stage : stages) {
+            EXPECT_FALSE(ManifestStage(manifest, stage).empty())
+                << name << " names unknown " << stage;
+        }
+        for (const nlohmann::json& variant : program.at("variants")) {
+            EXPECT_TRUE(manifest.at("variants").contains(variant.get<std::string>()))
+                << name << " uses unknown variant " << variant;
+        }
+        if (program.at("registered").get<bool>()) {
+            manifest_registered[name] = stages;
+        }
+        for (const nlohmann::json& layout : program.at("layouts")) {
+            EXPECT_TRUE(
+                manifest_layouts
+                    .emplace(layout.get<std::string>(), std::make_pair(stages[0], stages[1]))
+                    .second)
+                << "duplicate manifest layout " << layout;
+        }
+    }
+
+    std::map<std::string, std::vector<std::string>> registry;
+    for (const ShaderProgramSpec& spec : PipelineProgramSpecs()) {
+        std::vector<std::string> stages{spec.vertex, spec.fragment};
+        if (spec.geometry) {
+            stages.emplace_back(spec.geometry);
+        }
+        EXPECT_TRUE(registry.emplace(spec.name, std::move(stages)).second)
+            << "duplicate registry program " << spec.name;
+    }
+    EXPECT_EQ(registry, manifest_registered);
+
+    std::map<std::string, std::pair<std::string, std::string>> layouts;
+    constexpr std::string_view root = "res/shaders/";
+    for (const auto& layout : Luminumbra::Rendering::AllPassShaderLayouts()) {
+        ASSERT_TRUE(std::string_view(layout.vert).starts_with(root)) << layout.layout_name;
+        ASSERT_TRUE(std::string_view(layout.frag).starts_with(root)) << layout.layout_name;
+        layouts[layout.layout_name] = {layout.vert.substr(root.size()),
+                                       layout.frag.substr(root.size())};
+    }
+    EXPECT_EQ(layouts, manifest_layouts);
+
+    // Inventory: every stage file, include and exception exists; nothing else is on disk.
+    std::set<std::string> expected;
+    for (const auto& [stage, files] : manifest.at("stage_files").items()) {
+        for (const nlohmann::json& file : files) {
+            expected.insert(file.get<std::string>());
+            EXPECT_EQ(fs::path(file.get<std::string>()).extension().string(), "." + stage) << file;
+        }
+    }
+    for (const nlohmann::json& file : manifest.at("includes")) {
+        expected.insert(file.get<std::string>());
+    }
+    for (const nlohmann::json& exception : manifest.at("exceptions")) {
+        EXPECT_FALSE(exception.at("reason").get<std::string>().empty());
+        expected.insert(exception.at("file").get<std::string>());
+    }
+    std::set<std::string> found;
+    const fs::path shader_root = SourceRoot() / "res/shaders";
+    for (const fs::directory_entry& entry : fs::recursive_directory_iterator(shader_root)) {
+        if (entry.is_regular_file()) {
+            found.insert(Luminumbra::Filesystem::GenericPathString(
+                entry.path().lexically_relative(shader_root)));
+        }
+    }
+    EXPECT_EQ(found, expected);
+
+    // Include edges, read from the real files with the client's include grammar.
+    for (const auto& [file, targets] : manifest.at("include_edges").items()) {
+        std::string text = ReadTextFile(shader_root / file);
+        std::set<std::string> actual;
+        for (std::size_t at = text.find("#include \""); at != std::string::npos;
+             at = text.find("#include \"", at + 1)) {
+            const std::size_t begin = at + 10;
+            actual.insert(text.substr(begin, text.find('"', begin) - begin));
+        }
+        EXPECT_EQ(actual, targets.get<std::set<std::string>>()) << file;
+    }
+}
+
+// CPU-only: the manifest's byte fixtures replayed through this file's loader and the
+// production InjectShaderDefines (the same bytes compile_shaders.py's expand_source and
+// apply_variant produce), then the variant matrix on the real sources: every tuple the
+// offline gate links must also load here with a version header and its defines in order.
+TEST(RenderSmokeTest, ShaderProgramManifestFixturesMatchRuntimeBytes) {
+    nlohmann::json manifest;
+    ASSERT_NO_THROW(manifest = LoadShaderProgramManifest());
+    const fs::path root =
+        Luminumbra::TestSupport::CreateUniqueTempDirectory("shader-manifest-fixtures-");
+    ASSERT_FALSE(root.empty());
+    ASSERT_FALSE(manifest.at("fixtures").empty());
+    for (const nlohmann::json& fixture : manifest.at("fixtures")) {
+        const std::string name = fixture.at("name").get<std::string>();
+        SCOPED_TRACE(name);
+        const fs::path directory = root / name;
+        for (const auto& [file, text] : fixture.at("files").items()) {
+            fs::create_directories((directory / file).parent_path());
+            std::ofstream output(directory / file, std::ios::binary);
+            output << text.get<std::string>();
+            output.close();
+            ASSERT_TRUE(output.good());
+        }
+        const std::string stage = fixture.at("stage").get<std::string>();
+        const fs::path entry = directory / fixture.at("entry").get<std::string>();
+        std::string source;
+        std::string diagnostic;
+        if (stage == "comp") {
+            source = ReadTextFile(entry);
+        } else {
+            ASSERT_TRUE(ReadShaderSource(entry, source, diagnostic)) << diagnostic;
+        }
+        EXPECT_EQ(source, fixture.at("pre").get<std::string>());
+        ASSERT_TRUE(ApplyManifestVariant(
+            manifest, fixture.at("variant").get<std::string>(), stage, source, diagnostic))
+            << diagnostic;
+        EXPECT_EQ(source, fixture.at("final").get<std::string>());
+        EXPECT_EQ(CountSourceLines(source), fixture.at("lines").get<std::size_t>());
+    }
+    std::error_code ignored;
+    fs::remove_all(root, ignored);
+
+    for (const nlohmann::json& program : manifest.at("programs")) {
+        std::vector<std::string> variants{""};
+        for (const nlohmann::json& variant : program.at("variants")) {
+            variants.push_back(variant.get<std::string>());
+        }
+        for (const std::string& variant : variants) {
+            for (const nlohmann::json& file : program.at("stages")) {
+                SCOPED_TRACE(program.at("name").get<std::string>() + " [" + variant + "] " +
+                             file.get<std::string>());
+                std::string source;
+                std::string diagnostic;
+                ASSERT_TRUE(BuildManifestStage(
+                    manifest, file.get<std::string>(), variant, source, diagnostic))
+                    << diagnostic;
+                ASSERT_FALSE(source.empty());
+                if (variant.empty() || ManifestStage(manifest, file.get<std::string>()) == "geom") {
+                    continue;
+                }
+                const nlohmann::json& entry = manifest.at("variants").at(variant);
+                std::string expected;
+                for (const nlohmann::json& define : entry.at("defines")) {
+                    expected += "#define " + define.get<std::string>() + "\n";
+                }
+                if (ManifestStage(manifest, file.get<std::string>()) == "frag" &&
+                    entry.contains("fragment_defines")) {
+                    for (const nlohmann::json& define : entry.at("fragment_defines")) {
+                        expected += "#define " + define.get<std::string>() + "\n";
+                    }
+                }
+                EXPECT_NE(source.find(expected), std::string::npos) << expected;
+            }
+        }
+    }
+}
+
+// Every manifest tuple on a real context: all stages compile and every graphics program
+// links, with each variant's defines on every stage (not only the fragment).
+TEST(RenderSmokeTest, ShaderProgramManifestVariantsLink) {
+    HiddenGlContext context;
+    if (!context.ready()) {
+        GTEST_SKIP() << context.error();
+    }
+    nlohmann::json manifest;
+    ASSERT_NO_THROW(manifest = LoadShaderProgramManifest());
+
+    std::size_t linked = 0;
+    for (const nlohmann::json& program : manifest.at("programs")) {
+        std::vector<std::string> variants{""};
+        for (const nlohmann::json& variant : program.at("variants")) {
+            variants.push_back(variant.get<std::string>());
+        }
+        for (const std::string& variant : variants) {
+            const std::string label = program.at("name").get<std::string>() + " [" + variant + "]";
+            SCOPED_TRACE(label);
+            const GLuint gl_program = glCreateProgram();
+            std::vector<GLuint> stages;
+            bool built = true;
+            for (const nlohmann::json& file : program.at("stages")) {
+                const std::string stage = ManifestStage(manifest, file.get<std::string>());
+                std::string source;
+                std::string diagnostic;
+                if (!BuildManifestStage(
+                        manifest, file.get<std::string>(), variant, source, diagnostic)) {
+                    ADD_FAILURE() << label << ": " << diagnostic;
+                    built = false;
+                    break;
+                }
+                const GLenum type = stage == "vert"   ? GL_VERTEX_SHADER
+                                    : stage == "frag" ? GL_FRAGMENT_SHADER
+                                    : stage == "geom" ? GL_GEOMETRY_SHADER
+                                                      : GL_COMPUTE_SHADER;
+                const char* pointer = source.c_str();
+                const GLuint shader = glCreateShader(type);
+                glShaderSource(shader, 1, &pointer, nullptr);
+                glCompileShader(shader);
+                GLint ok = GL_FALSE;
+                glGetShaderiv(shader, GL_COMPILE_STATUS, &ok);
+                if (ok != GL_TRUE) {
+                    ADD_FAILURE() << label << " " << file << " failed to compile\n"
+                                  << GetShaderInfoLog(shader);
+                    built = false;
+                }
+                glAttachShader(gl_program, shader);
+                stages.push_back(shader);
+                if (!built) {
+                    break;
+                }
+            }
+            if (built) {
+                glLinkProgram(gl_program);
+                GLint ok = GL_FALSE;
+                glGetProgramiv(gl_program, GL_LINK_STATUS, &ok);
+                EXPECT_EQ(ok, GL_TRUE) << label << "\n" << GetProgramInfoLog(gl_program);
+                linked += ok == GL_TRUE ? 1u : 0u;
+            }
+            for (const GLuint shader : stages) {
+                glDeleteShader(shader);
+            }
+            glDeleteProgram(gl_program);
+        }
+    }
+    EXPECT_EQ(linked, 71u);
+    EXPECT_TRUE(DrainGlErrors().empty());
 }
 
 TEST(RenderSmokeTest, RenderHealthGateEmitsAnalysisArtifact) {
