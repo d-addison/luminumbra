@@ -1,0 +1,97 @@
+{
+  "schema": "luminumbra.world_content_routes.v1",
+  "purpose": "correctness_and_visual_review",
+  "machine": {
+    "source": "docs/assets/visual-baselines/20260908/receipts.json",
+    "os": "Windows 11 Education 10.0.26200",
+    "cpu": "AMD Ryzen 7 9800X3D (8 cores, 16 logical processors)",
+    "gpu": "NVIDIA GeForce RTX 5070 Ti",
+    "driver": "595.97",
+    "renderer_backend": "OpenGL",
+    "compiler": "GNU UCRT64 15.1.0",
+    "build_type": "Release"
+  },
+  "settings": {
+    "context": "OpenGL 4.5 core",
+    "graphics": {"base_preset": "high", "preset_revision": 4, "overrides": {}},
+    "render_scale": 1.0,
+    "framebuffer": [1920, 1080],
+    "isolation_layers": null,
+    "wireframe": false,
+    "audio": false,
+    "ui": false
+  },
+  "recipe": {
+    "matrix": "tools/rendering/acceptance/scene_matrix.json",
+    "seed": 424242,
+    "fresh_world_per_endpoint": true,
+    "runs": 2,
+    "arguments": [
+      "--auto-create-world", "--auto-enter-world", "--world-preset", "{preset}",
+      "--window-mode", "windowed", "--resolution", "1920x1080", "--hidden-window",
+      "--no-audio", "--no-ui", "--no-menu-backdrop", "--scene-config", "{scene}"
+    ],
+    "settle_frames": 55,
+    "wait_for_uploads": true,
+    "files": ["scene.json", "original.ppm", "original.manifest.json"],
+    "manifest_status": "complete"
+  },
+  "poses": {
+    "ground": {"pos": [8, 19.1, 8], "yaw": 35, "pitch": -6, "fov": 110},
+    "elevated": {"pos": [8, 56, 8], "yaw": 35, "pitch": -6, "fov": 110},
+    "high": {"pos": [8, 112, 8], "yaw": 35, "pitch": -6, "fov": 110},
+    "cave_air": {"pos": [8.469266, -46.070644, 11.695518], "yaw": 0, "pitch": 0, "fov": 110},
+    "waterfall_0": {
+      "source": "src/luminumbra_client/rendering/SceneSurvey.cpp",
+      "survey_label": "waterfall_0",
+      "selector": "SelectSurveyWaterfalls",
+      "rank": 0,
+      "target": "crest_foot_midpoint",
+      "downstream_m": {"base": 16, "per_drop_m": 1.1},
+      "up_m": {"base": 4, "per_drop_m": 0.45, "minimum_ground_clearance": 2.5},
+      "fov": 55
+    }
+  },
+  "weather": {
+    "clear": {"type": "none", "intensity": 0.0},
+    "rain": {"type": "rain", "intensity": 1.0}
+  },
+  "routes": {
+    "forest": {
+      "preset": "default",
+      "time_of_day": 0.04,
+      "endpoints": [
+        {"pose": "ground", "weather": "clear"},
+        {"pose": "elevated", "weather": "clear", "overdraw": "RenderDoc Quad Overdraw (Draw)"},
+        {"pose": "ground", "weather": "clear"}
+      ]
+    },
+    "coast": {
+      "preset": "archipelago",
+      "time_of_day": 0.04,
+      "endpoints": [
+        {"pose": "elevated", "weather": "clear"},
+        {"pose": "high", "weather": "clear"},
+        {"pose": "elevated", "weather": "clear"}
+      ]
+    },
+    "falls": {
+      "preset": "mountains",
+      "time_of_day": 0.14,
+      "endpoints": [
+        {"pose": "waterfall_0", "weather": "clear"},
+        {"pose": "waterfall_0", "weather": "rain"},
+        {"pose": "waterfall_0", "weather": "clear"}
+      ]
+    },
+    "cave": {
+      "preset": "default",
+      "time_of_day": 0.5,
+      "endpoints": [
+        {"pose": "ground", "weather": "clear"},
+        {"pose": "cave_air", "weather": "clear"},
+        {"pose": "ground", "weather": "clear"}
+      ]
+    }
+  }
+}

@@ -1,6 +1,7 @@
 #include "GameSession.h"
 
 #include "ai/CreaturePersistence.h"
+#include "ai/DistantPolicy.h"
 #include "components/SimulationIdentityComponent.h"
 
 #include <algorithm>
@@ -63,7 +64,7 @@ bool GameSession::AdmitCreature(entt::entity entity) {
         m_registry.any_of<C::CreatureRegionComponent,
                           C::SimulationIdentityComponent,
                           C::CreaturePhysicsComponent>(entity) ||
-        m_registry.view<C::CreatureRegionComponent>().size() >= luminumbra::ai::kMaxCreatures)
+        !m_distantPolicy)
         return false;
     const auto& position = m_registry.get<C::TransformComponent>(entity).position;
     const auto* controller = m_registry.try_get<C::CreatureControllerComponent>(entity);
@@ -71,12 +72,25 @@ bool GameSession::AdmitCreature(entt::entity entity) {
         return false;
     const auto species = m_registry.get<C::CreatureComponent>(entity).species_id;
     if (!ActiveRegionLedger::valid_anchor(position) || position.y < -1048576 ||
-        position.y >= 1048576 || species == 0 ||
-        (m_speciesTable && m_speciesTable->size() && !m_speciesTable->Find(species)))
+        position.y >= 1048576)
         return false;
     const auto key = ActiveRegionLedger::region_at(position);
+    luminumbra::ai::DistantPopulation counts;
+    for (const auto current : m_registry.view<C::CreatureRegionComponent>()) {
+        if (!m_registry.all_of<C::TransformComponent, C::CreatureComponent>(current))
+            return false;
+        const auto& at = m_registry.get<C::TransformComponent>(current).position;
+        if (!ActiveRegionLedger::valid_anchor(at))
+            return false;
+        const auto owner = ActiveRegionLedger::region_at(at);
+        if (!m_distantPolicy->TryAdd(
+                counts, m_registry.get<C::CreatureComponent>(current).species_id, owner.x, owner.z))
+            return false;
+    }
+    if (!m_distantPolicy->TryAdd(counts, species, key.x, key.z))
+        return false;
     std::uint64_t id = 0;
-    if (!m_activeRegionLedger.can_activate(key) || !m_activeRegionLedger.allocate_persistent_id(id))
+    if (!m_activeRegionLedger.allocate_creature_id(key, m_distantPolicy->Identity(), id))
         return false;
     m_activeRegionLedger.activate_owned(key, m_worldClock);
     m_registry.emplace<C::SimulationIdentityComponent>(entity, id);
@@ -90,6 +104,7 @@ void GameSession::SyncCreatureRegions() {
     // Rebuild from live membership, never from proximity or a saved spawn list.
     // Multiple occupants collapse to one key; departure of the last clears it.
     m_nextCreatureOwners.clear();
+    luminumbra::ai::DistantPopulation counts;
     // Mating assigns IDs in mother order. Attach owners only after the birth pass
     // has finished so newborns never consume a pre-birth region window.
     if (!m_creatureOwners.empty()) {
@@ -113,6 +128,11 @@ void GameSession::SyncCreatureRegions() {
             position.y >= 1048576)
             throw std::invalid_argument("Invalid creature position");
         const auto key = ActiveRegionLedger::region_at(position);
+        if (!m_distantPolicy ||
+            !m_distantPolicy->TryAdd(
+                counts, m_registry.get<C::CreatureComponent>(entity).species_id, key.x, key.z))
+            throw std::invalid_argument(
+                "Distant policy refused creature species or population limit");
         const auto id = owner.persistent_id;
         if (!id || id >= m_activeRegionLedger.next_persistent_id() ||
             m_registry.get_or_emplace<C::SimulationIdentityComponent>(entity, id).id != id)
@@ -128,6 +148,8 @@ void GameSession::SyncCreatureRegions() {
         }
         m_nextCreatureOwners.push_back(key);
     }
+    if (counts.total && !m_activeRegionLedger.bind_creature_content(m_distantPolicy->Identity()))
+        throw std::invalid_argument("Cannot bind distant creature policy");
     std::sort(m_nextCreatureOwners.begin(), m_nextCreatureOwners.end());
     m_nextCreatureOwners.erase(
         std::unique(m_nextCreatureOwners.begin(), m_nextCreatureOwners.end()),

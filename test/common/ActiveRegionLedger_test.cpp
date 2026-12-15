@@ -582,7 +582,7 @@ TEST(ActiveRegionLedgerTest, CorruptTruncatedAndFuturePayloadsRefuseTransactiona
         EXPECT_EQ(error, ActiveRegionLedger::kCorruptMessage);
     }
     auto future = good;
-    future[4] = 4;
+    future[4] = 5;
     EXPECT_FALSE(ActiveRegionLedger::decode(future, destination, error));
     EXPECT_EQ(error, ActiveRegionLedger::kFutureMessage);
     EXPECT_EQ(destination.encode(), before);
@@ -833,7 +833,7 @@ TEST(ActiveRegionLedgerTest, V2RefusalMatrix) {
     ExpectRefused(edited(ext + 6, 2), ActiveRegionLedger::kCorruptMessage);
     ExpectRefused(edited(ext + 10, 1), ActiveRegionLedger::kCorruptMessage);
     ExpectRefused(edited(ext + 10, 3), ActiveRegionLedger::kProjectionMessage);
-    ExpectRefused(edited(4, 4), ActiveRegionLedger::kFutureMessage);
+    ExpectRefused(edited(4, 5), ActiveRegionLedger::kFutureMessage);
     {
         // Duplicate type 2 with ext_len 14.
         auto bytes = good.substr(0, ext) + std::string("\x0e\0\0\0", 4) + good.substr(ext + 4, 7) +
@@ -1726,6 +1726,56 @@ TEST(ActiveRegionLedgerTest, V3ExtensionsAndHistoricalV2RoundTripEveryCombinatio
     }
 }
 
+TEST(ActiveRegionLedgerTest, V4RequiresOneImmutableCanonicalCreatureBinding) {
+    const std::string identity(48, 'b');
+    auto ledger = Distant();
+    const auto unbound = ledger.canonical_bytes();
+    EXPECT_FALSE(ledger.bind_creature_content(""));
+    EXPECT_FALSE(ledger.bind_creature_content(std::string(48, 'X')));
+    EXPECT_EQ(ledger.canonical_bytes(), unbound);
+    ASSERT_TRUE(ledger.bind_creature_content(identity));
+    EXPECT_TRUE(ledger.bind_creature_content(identity));
+    EXPECT_FALSE(ledger.bind_creature_content(std::string(48, 'c')));
+    EXPECT_NE(ledger.canonical_bytes(), unbound);
+    const auto envelope = [](const std::string& tlvs) {
+        auto bytes = Version3With(tlvs);
+        bytes[4] = 4;
+        Seal(bytes);
+        return bytes;
+    };
+    const auto binding = Tlv(3, identity);
+    EXPECT_EQ(ledger.encode(), envelope(binding));
+    EXPECT_EQ(Reload(ledger).creature_content(), identity);
+    ExpectRefused(Version3With(binding), ActiveRegionLedger::kCorruptMessage);
+    for (const auto& tlvs : {std::string{},
+                             binding + binding,
+                             Tlv(3, identity.substr(1)),
+                             Tlv(3, std::string(48, 'g')),
+                             binding + Tlv(1, LittleEndian(2, 8))})
+        ExpectRefused(envelope(tlvs), ActiveRegionLedger::kCorruptMessage);
+    auto combined = FrozenLedger();
+    ASSERT_TRUE(combined.bind_creature_content(identity));
+    ASSERT_TRUE(combined.reserve_persistent_ids(2));
+    ASSERT_TRUE(combined.set_energy_age(kFar, 0));
+    const auto restored = Reload(combined);
+    EXPECT_EQ(restored.canonical_bytes(), combined.canonical_bytes());
+    EXPECT_EQ(restored.encode(), combined.encode());
+}
+
+TEST(ActiveRegionLedgerTest, V4CreatureLedgerCarriesFoliageCompletions) {
+    const std::string identity(48, 'b');
+    auto ledger = PendingResumeLedger(7, 7);
+    ASSERT_TRUE(ledger.bind_creature_content(identity));
+    ledger.prepare_foliage_completions(std::array{kStampOwner}, WorldClock(9));
+    ledger.commit_foliage_completions();
+    const auto bytes = ledger.encode();
+    EXPECT_EQ(static_cast<std::uint8_t>(bytes[4]), ActiveRegionLedger::kCreatureContentVersion);
+    const auto restored = Reload(ledger);
+    EXPECT_EQ(restored.creature_content(), identity);
+    EXPECT_EQ(restored.foliage_completion(kStampOwner), 9u);
+    EXPECT_EQ(restored.encode(), bytes);
+}
+
 TEST(ActiveRegionLedgerTest, V3RefusalMatrixLeavesDestinationUnchanged) {
     const auto allocator = Tlv(1, LittleEndian(2, 8));
     const auto projection = Tlv(2, std::string(1, '\x02'));
@@ -1768,12 +1818,12 @@ TEST(ActiveRegionLedgerTest, V3RefusalMatrixLeavesDestinationUnchanged) {
     redundant[4] = 3;
     Seal(redundant);
     ExpectRefused(redundant, ActiveRegionLedger::kCorruptMessage);
-    for (const unsigned version : {0u, 4u}) {
+    for (const unsigned version : {0u, 4u, 5u}) {
         auto unknown = Version3With(allocator);
         unknown[4] = static_cast<char>(version);
         Seal(unknown);
         ExpectRefused(unknown,
-                      version == 4 ? ActiveRegionLedger::kFutureMessage
+                      version == 5 ? ActiveRegionLedger::kFutureMessage
                                    : ActiveRegionLedger::kCorruptMessage);
     }
     const auto good = Version3With(allocator + ages + debt + completed);

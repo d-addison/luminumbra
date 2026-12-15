@@ -126,6 +126,8 @@ using BoundedRegionResumeHook = std::function<void(const RegionResumeWindow&)>;
 
 class ActiveRegionLedger {
 public:
+    static constexpr std::uint16_t kCreatureContentVersion = 4;
+    static constexpr std::size_t kCreatureContentBytes = 48;
     static constexpr std::uint32_t kMaxRegions = 1u << 20;
     static constexpr std::size_t kRecordBytes = 104;
     // Magic, version, reserved, canonical tick, validation ceiling, config,
@@ -186,6 +188,9 @@ public:
     // Returns false and changes nothing once next_persistent_id() reaches kPersistentIdLimit.
     // Throws std::length_error without mutation when the allocator TLV exceeds the file cap.
     bool allocate_persistent_id(std::uint64_t& id);
+    // Reserve the record, policy and allocator space together before consuming an ID.
+    [[nodiscard]] bool
+    allocate_creature_id(RegionKey key, std::string_view content, std::uint64_t& id);
     // Detached preparation only: reserve [next_persistent_id(), next_id) or restore a
     // saved cursor in O(1). Accepts [current, kPersistentIdLimit], including exhaustion.
     // Invalid/backward cursors or insufficient envelope capacity refuse without mutation.
@@ -359,6 +364,12 @@ public:
     // Const diagnostic: cumulative comparisons maintaining runtime priority order.
     // An unchanged rank/proximity/membership adds zero; never persisted or hashed.
     [[nodiscard]] std::uint64_t priority_comparisons() const noexcept;
+    // V4 adds type 3 between projection and owner extensions. A bound
+    // identity survives extinction and cannot be replaced by another policy.
+    [[nodiscard]] bool bind_creature_content(std::string_view content);
+    [[nodiscard]] const std::string& creature_content() const {
+        return m_creatureContent;
+    }
     [[nodiscard]] std::string canonical_bytes() const;
     // Throws std::length_error if the envelope would exceed kMaxFileBytes.
     [[nodiscard]] std::string encode() const;
@@ -402,6 +413,10 @@ private:
     std::uint64_t m_tick = 0;
     std::uint64_t m_headerTick = 0;
     std::uint64_t m_nextPersistentId = 1;
+    std::string m_creatureContent;
+    [[nodiscard]] std::size_t creature_extension_bytes() const {
+        return m_creatureContent.empty() ? 0u : 6u + kCreatureContentBytes;
+    }
 };
 
 } // namespace Luminumbra::world
