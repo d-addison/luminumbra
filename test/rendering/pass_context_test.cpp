@@ -38,8 +38,11 @@
 #include "luminumbra_client/rendering/passes/SsaoPass.h"
 #include "luminumbra_client/rendering/passes/StaticDrawPass.h"
 #include "luminumbra_client/rendering/passes/TaauPass.h"
+#include "luminumbra_client/rendering/rhi/Timestamps.h"
+#include "luminumbra_client/rendering/rhi/gl/Compute.h"
 #include "luminumbra_client/rendering/rhi/gl/Resources.h"
 #include "luminumbra_common/components/CoreComponents.h"
+#include "luminumbra_common/core/GraphicsPresetClassifier.h"
 #include "luminumbra_common/core/GraphicsPresets.h"
 #include "luminumbra_common/core/JobSystem.h"
 #include "luminumbra_common/persistence/WorldSaveService.h"
@@ -2879,7 +2882,7 @@ TEST(PassContext, FoliageActualDrawFeedbackSurvivesReloadAndPreservesFrameIdenti
             if (phase == 1)
                 phase = 2;
         }
-        glFinish();
+        glFlush();
         if (frame == 4) {
             ASSERT_TRUE(pass.begin_qualification());
         }
@@ -2892,8 +2895,17 @@ TEST(PassContext, FoliageActualDrawFeedbackSurvivesReloadAndPreservesFrameIdenti
     ASSERT_EQ(proof.vertices[1].vertices.size(), 768u);
     ASSERT_EQ(proof.gpu.size(), 64u);
     EXPECT_LT(proof.vertices[0].source_frame, proof.vertices[1].source_frame);
+    // Software rendering preserves query identity but cannot supply GPU times.
+    const bool software = luminumbra::core::IsSoftwareGlRenderer(
+        reinterpret_cast<const char*>(glGetString(GL_VENDOR)),
+        reinterpret_cast<const char*>(glGetString(GL_RENDERER)));
+    EXPECT_EQ(Rhi::Timestamps::supported(), !software);
     for (std::size_t i = 0; i < proof.gpu.size(); ++i) {
-        EXPECT_GT(proof.gpu[i].milliseconds, 0);
+        if (software) {
+            EXPECT_EQ(proof.gpu[i].milliseconds, -1.0);
+        } else {
+            EXPECT_GT(proof.gpu[i].milliseconds, 0);
+        }
         EXPECT_EQ(proof.gpu[i].query_id, i + 1);
         EXPECT_NE(proof.gpu[i].source_frame, proof.vertices[0].source_frame);
         EXPECT_NE(proof.gpu[i].source_frame, proof.vertices[1].source_frame);
@@ -4164,7 +4176,7 @@ TEST(PassContext, FroxelInitializationFailureCleansUpAndRequiresExplicitRetry) {
         } else {
             EXPECT_FALSE(pass.execute_inject(ctx, failure == 7 ? root / "res" : root));
         }
-        EXPECT_EQ(pass.integrated_texture(), 0u);
+        EXPECT_FALSE(pass.integrated_texture());
         EXPECT_EQ(calls.live_programs, 0);
         EXPECT_EQ(calls.live_textures, 0);
         EXPECT_EQ(calls.dispatches, 0);
@@ -4187,9 +4199,12 @@ TEST(PassContext, FroxelInitializationFailureCleansUpAndRequiresExplicitRetry) {
         EXPECT_EQ(calls.texture_calls, textures + 2);
         EXPECT_EQ(calls.live_programs, 2);
         EXPECT_EQ(calls.live_textures, 2);
-        ASSERT_NE(pass.integrated_texture(), 0u);
+        ASSERT_TRUE(pass.integrated_texture());
         GLint immutable = GL_FALSE;
-        glGetTextureParameteriv(pass.integrated_texture(), GL_TEXTURE_IMMUTABLE_FORMAT, &immutable);
+        glGetTextureParameteriv(
+            Luminumbra::Rendering::Rhi::Gl::image_name(pass.integrated_texture()),
+            GL_TEXTURE_IMMUTABLE_FORMAT,
+            &immutable);
         EXPECT_EQ(immutable, GL_TRUE);
         pass.execute_integrate(ctx);
         EXPECT_EQ(calls.dispatches, 2);
@@ -4262,10 +4277,10 @@ TEST(PassContext, FroxelPrewarmIsIdempotentAndFirstInjectionCreatesNoNewProgram)
     EXPECT_EQ(calls.live_textures, 2);
     EXPECT_EQ(calls.uniform_lookups, 18);
     EXPECT_EQ(calls.dispatches, 0);
-    EXPECT_NE(pass.integrated_texture(), 0u);
+    EXPECT_TRUE(pass.integrated_texture());
 
     // A second prewarm is a no-op: no compile, no allocation, no new lookup.
-    const GLuint integrated = pass.integrated_texture();
+    const auto integrated = pass.integrated_texture();
     ASSERT_TRUE(pass.prewarm(ctx, LUMINUMBRA_SOURCE_ROOT));
     EXPECT_EQ(calls.shader_checks, 2);
     EXPECT_EQ(calls.texture_calls, 2);
@@ -4317,7 +4332,7 @@ TEST(PassContext, FroxelPrewarmKeepsQualityFrozenReplayAndLatchedFailureGates) {
     EXPECT_EQ(calls.shader_checks, 0);
     EXPECT_EQ(calls.texture_calls, 0);
     EXPECT_EQ(calls.live_programs, 0);
-    EXPECT_EQ(pass.integrated_texture(), 0u);
+    EXPECT_FALSE(pass.integrated_texture());
 
     // A failed prewarm latches: fixing the input does not retry it, the first
     // injection reports the same failure, and only destroy() permits a new attempt.
@@ -4478,8 +4493,8 @@ struct LuminancePrewarmScene {
 
     LuminancePrewarmScene() {
         ctx.registry = &registry;
-        ctx.lit_scene_color = Luminumbra::Rendering::Rhi::Gl::Resources::legacy_texture(
-            registry, "lit_scene_color", texture);
+        ctx.fullscreen.scene.color = Luminumbra::Rendering::Rhi::Gl::Resources::import_texture(
+            registry, "lighting_color", texture);
     }
     ~LuminancePrewarmScene() {
         glDeleteTextures(1, &texture);

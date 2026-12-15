@@ -1,6 +1,7 @@
 #include "../Program.h"
 #include "../../FarWorldReplay.h"
 #include "../../Shader.h"
+#include "Compute.h"
 #include "LegacyLabels.h"
 #include "LegacyResources.h"
 #include "ProgramBinaryCache.h"
@@ -11,6 +12,7 @@
 #include "core/Profiler.h"
 
 #include <algorithm>
+#include <array>
 #include <memory>
 #include <optional>
 #include <unordered_map>
@@ -33,6 +35,7 @@ struct UniformNameHash {
 struct LinkedProgram {
     AttributedGl::Program native{};
     bool graphics = false;
+    std::unique_ptr<Gl::ComputeBindings> compute;
     std::optional<ReflectedLayout> reflection;
     std::optional<ExpectedLayout> expected;
     std::unordered_map<std::string, GLint, UniformNameHash, std::equal_to<>> m_uniformLocationCache;
@@ -170,6 +173,72 @@ void bind_program(ProgramHandle program, bool preserve_for_replay) {
             PreserveReplayObject(ReplayObjectKind::Program, linked->native);
         AttributedGl::UseProgram(glUseProgram, linked->native);
     }
+}
+
+bool prepare_compute(ProgramHandle program, ComputeLayout layout) {
+    auto* linked = registry().find(program);
+    if (!linked || linked->graphics || linked->compute || layout.samples.size() > 2 ||
+        layout.images.size() > 2 || layout.buffers.size() > 8)
+        return false;
+    std::array<bool, 8> used{};
+    for (const auto& slot : layout.buffers) {
+        if (slot.binding >= used.size() || used[slot.binding] || !slot.min_bytes)
+            return false;
+        used[slot.binding] = true;
+    }
+    // An undeclared active binding could read or overwrite a previous pass's
+    // resources. A compiler may strip unused blocks from a shared layout.
+    if (!linked->reflection)
+        linked->reflection = Gl::ReflectProgramLayout(linked->native);
+    for (const auto& block : linked->reflection->storage_blocks) {
+        const auto binding = static_cast<std::size_t>(block.binding);
+        if (binding >= used.size() || !used[binding])
+            return false;
+        used[binding] = false;
+    }
+    if (linked->reflection->samplers.size() != layout.samples.size())
+        return false;
+    if (!layout.samples.empty()) {
+        ExpectedLayout expected;
+        expected.pass_name = layout.name;
+        for (const auto& slot : layout.samples) {
+            if (!linked->reflection->find_sampler(slot.name) ||
+                std::ranges::count(layout.samples, slot.name, &SampleSlot::name) != 1)
+                return false;
+            const auto type = slot.dimension == ViewDimension::Array2D ? SamplerType::Sampler2DArray
+                              : slot.dimension == ViewDimension::Volume3D ? SamplerType::Sampler3D
+                                                                          : SamplerType::Sampler2D;
+            expected.samplers.push_back({slot.name, type, -1});
+        }
+        const auto result = ValidateReflectedLayout(*linked->reflection, expected);
+        if (!result.ok) {
+            LUMINUMBRA_CORE_ERROR(
+                "[shader-reflect] {} -- {}", expected.pass_name, result.diagnostic);
+            return false;
+        }
+        if (result.had_warning)
+            LUMINUMBRA_CORE_WARN(
+                "[shader-reflect] {} -- {}", expected.pass_name, result.diagnostic);
+    }
+    auto bindings = std::make_unique<Gl::ComputeBindings>();
+    for (const auto& slot : layout.samples) {
+        bindings->sampler_locations.push_back(linked->getUniformLocation(slot.name));
+        bindings->level_locations.push_back(
+            slot.level_parameter.empty() ? -1 : linked->getUniformLocation(slot.level_parameter));
+    }
+    for (const auto& slot : layout.constants) {
+        if (slot.name.empty())
+            return false;
+        bindings->constant_locations.push_back(linked->getUniformLocation(slot.name));
+    }
+    bindings->layout = std::move(layout);
+    linked->compute = std::move(bindings);
+    return true;
+}
+
+const Gl::ComputeBindings* Gl::compute_bindings(ProgramHandle program) {
+    const auto* linked = registry().find(program);
+    return linked ? linked->compute.get() : nullptr;
 }
 
 void Program::use() const {

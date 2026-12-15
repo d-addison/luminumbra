@@ -2,6 +2,7 @@
 #include "../../AttributedGl.h"
 #include "../../RenderContext.h"
 #include "../Program.h"
+#include "Compute.h"
 #include "Resources.h"
 
 #include <array>
@@ -56,6 +57,8 @@ bool resolve(const FullscreenDraw& draw, ResolvedDraw& resolved) {
             resolved.textures[slot] =
                 Gl::Resources::sampled_name(draw.resources, input.texture, input.dimension);
             if (!resolved.textures[slot])
+                resolved.textures[slot] = Gl::sampled_image_name(input.texture, input.dimension);
+            if (!resolved.textures[slot])
                 return false;
         }
         const auto type = input.dimension == ViewDimension::Volume3D ? SamplerType::Sampler3D
@@ -79,6 +82,10 @@ public:
     }
 
 private:
+    bool dispatch(const ComputeDispatch& command) override {
+        return Gl::dispatch(command);
+    }
+
     bool draw_fullscreen(const FullscreenDraw& draw) override {
         ResolvedDraw resolved;
         if (!resolve(draw, resolved))

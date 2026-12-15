@@ -2,10 +2,10 @@
 
 #include "../AsyncReadbackRing.h"
 #include "../RenderContext.h"
+#include "../rhi/Compute.h"
 #include "../rhi/Program.h"
 
 #include <filesystem>
-#include <glad/glad.h>
 
 namespace Luminumbra::Rendering {
 
@@ -26,9 +26,9 @@ public:
     bool prewarm(const RenderContext& ctx, const std::filesystem::path& root_path);
     // Read-only diagnostic independent of the lazy readback ring's readiness.
     bool program_ready() const {
-        return m_reduce_program && m_reduce_ssbo != 0;
+        return m_reduce_program && m_reduce_ssbo.handle();
     }
-    // Returns false only when program initialization fails and metering must be
+    // Returns false when initialization or submission fails and metering must be
     // disabled to preserve the existing fallback behavior.
     bool execute(const RenderContext& ctx, const std::filesystem::path& root_path);
     bool initialized() const {
@@ -43,7 +43,7 @@ private:
     bool ensure_reduce_program(const std::filesystem::path& root_path);
 
     Rhi::Program m_reduce_program{};
-    u32 m_reduce_ssbo = 0;
+    Rhi::StorageBuffer m_reduce_ssbo;
     AsyncReadbackRing m_readback;
 };
 

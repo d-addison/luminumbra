@@ -1,11 +1,11 @@
 #pragma once
 
 #include "../HizPyramidReference.h"
+#include "../rhi/Compute.h"
 #include "../rhi/Program.h"
 
 #include <cstdint>
 #include <filesystem>
-#include <glad/glad.h>
 
 namespace Luminumbra::Rendering {
 
@@ -29,9 +29,10 @@ public:
     };
 
     struct Input {
-        GLuint depth_texture = 0; // Sampleable 2D depth, reversed-Z, level 0 only.
+        Rhi::TextureHandle depth_texture; // Sampleable 2D depth, reversed-Z, level 0 only.
         std::uint32_t width = 0;
         std::uint32_t height = 0;
+        const RenderResourceRegistry* resources = nullptr;
     };
 
     HizPyramidPass() = default;
@@ -61,8 +62,8 @@ public:
                    const std::filesystem::path& root_path,
                    const GpuPassTimer* timer = nullptr);
 
-    GLuint pyramid_texture() const {
-        return m_pyramid;
+    Rhi::TextureHandle pyramid_texture() const {
+        return m_pyramid.handle();
     }
     std::uint32_t level_count() const {
         return m_level_count;
@@ -75,20 +76,12 @@ public:
     void destroy();
 
 private:
-    struct UniformLocations {
-        GLint src_level = -1;
-        GLint src_size = -1;
-        GLint dst_size = -1;
-        GLint copy = -1;
-    };
-
     bool ensure_program(const std::filesystem::path& root_path);
     bool ensure_pyramid(std::uint32_t width, std::uint32_t height);
 
     bool m_enabled = false;
     Rhi::Program m_program{};
-    UniformLocations m_uniforms{};
-    GLuint m_pyramid = 0;
+    Rhi::StorageImage m_pyramid;
     std::uint32_t m_width = 0;
     std::uint32_t m_height = 0;
     std::uint32_t m_level_count = 0;
