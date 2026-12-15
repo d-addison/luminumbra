@@ -1029,7 +1029,7 @@ TEST_F(ReplayModeAdmission, RegionalCadenceRejectsIncompatibleAuthority) {
         return;
     EXPECT_EQ(replay::kLrec1BootVersion, 5u);
     EXPECT_EQ(recorded->header.version, replay::kLrec1BootVersion);
-    EXPECT_EQ(recorded->header.authority_boot->authority_rules_revision, 17u);
+    EXPECT_EQ(recorded->header.authority_boot->authority_rules_revision, 18u);
     EXPECT_TRUE(ReplayRunnerConfigFrom(options, recorded->header).has_value());
     ASSERT_EQ(RunReplay(options), 0) << logs.str();
     // All historical enabled identities are readable, but cannot select the
