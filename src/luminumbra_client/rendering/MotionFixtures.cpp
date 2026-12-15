@@ -93,7 +93,9 @@ void Populate(FrameScript& frame, Fixture fixture, int t) {
             frame.layers.push_back({{10, 4}, {18, 16}, 0, 96, Material::Glass});
             break;
         case Scene::Reset:
-            ResetScene(frame, fixture.reset.value(), t);
+            if (fixture.reset) {
+                ResetScene(frame, *fixture.reset, t);
+            }
             break;
     }
 }
