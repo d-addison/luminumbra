@@ -1,11 +1,13 @@
 #include "luminumbra_client/app/WorldContentKit.h"
 
+#include <cmath>
 #include <filesystem>
 #include <fstream>
 #include <gtest/gtest.h>
 #include <iterator>
 #include <memory>
 #include <nlohmann/json.hpp>
+#include <set>
 #include <stdexcept>
 
 #define CGLTF_IMPLEMENTATION
@@ -233,5 +235,481 @@ TEST_F(WorldContentKitTest, PinsContentAndOrderedJoinsButIgnoresFormatting) {
     std::swap(reordered.at("biomes").at(0), reordered.at("biomes").at(1));
     atlas = reordered.dump();
     Refuses("digest mismatch");
+}
+
+// --- asset_kit.v2 prop parts ---------------------------------------------------------------
+
+std::set<std::string> ShippedMaterialIds() {
+    std::set<std::string> ids;
+    const Json registry = Json::parse(Read(root / "data/common/physical_materials.json"));
+    for (const auto& material : registry.at("materials"))
+        ids.insert(material.at("id").get<std::string>());
+    return ids;
+}
+
+class PropKitTest : public testing::Test {
+protected:
+    std::string manifest = Read(root / "test/fixtures/world_content/prop_kit.json");
+    std::string nearMesh = Read(fs::path(KIT_FIXTURE_DIR) / "near.glb");
+    std::string farMesh = Read(fs::path(KIT_FIXTURE_DIR) / "far.glb");
+    std::string readback = Read(fs::path(KIT_FIXTURE_DIR) / "readback.glb");
+    KitGlbs glbs{{"near.glb", Bytes(nearMesh)},
+                 {"far.glb", Bytes(farMesh)},
+                 {"readback.glb", Bytes(readback)}};
+    std::set<std::string> materials = ShippedMaterialIds();
+    KitLoadOptions options{[this](std::string_view id) {
+        return materials.contains(std::string(id));
+    }};
+
+    WorldContentKit Load() const {
+        return LoadAssetKit(manifest, glbs, AssetKitDigest(manifest), options);
+    }
+
+    void Refuses(std::string_view reason) const {
+        try {
+            (void)Load();
+            FAIL() << "accepted broken prop kit, expected " << reason;
+        } catch (const std::invalid_argument& error) {
+            EXPECT_NE(std::string_view(error.what()).find(reason), std::string_view::npos)
+                << error.what() << " expected " << reason;
+        }
+    }
+
+    // Replaces one value, expects the refusal, then restores the document.
+    void Change(const char* path, const Json& value, std::string_view reason) {
+        SCOPED_TRACE(path);
+        const auto original = manifest;
+        auto broken = Json::parse(manifest);
+        broken[Json::json_pointer(path)] = value;
+        manifest = broken.dump();
+        Refuses(reason);
+        manifest = original;
+    }
+
+    void Remove(const char* path, std::string_view reason) {
+        SCOPED_TRACE(path);
+        const auto original = manifest;
+        auto broken = Json::parse(manifest);
+        const Json::json_pointer pointer(path);
+        broken.at(pointer.parent_pointer()).erase(pointer.back());
+        manifest = broken.dump();
+        Refuses(reason);
+        manifest = original;
+    }
+};
+
+constexpr const char* kProp = "/parts/0/prop";
+
+TEST_F(PropKitTest, LoadsThePropFixtureEndToEnd) {
+    const auto kit = Load();
+    EXPECT_EQ(kit.schemaVersion, 2);
+    EXPECT_EQ(kit.kitId, "salvage_props");
+    EXPECT_EQ(kit.bundle.count, 1u);
+    ASSERT_EQ(kit.parts.size(), 1u);
+    const auto& part = kit.parts.at("tin_cup");
+    EXPECT_EQ(part.kind, "prop");
+    EXPECT_TRUE(part.soundId.empty());
+    EXPECT_EQ(part.lodGlbs, (std::vector<std::string>{"near.glb", "far.glb"}));
+    ASSERT_TRUE(part.prop.has_value());
+    const auto& prop = *part.prop;
+    EXPECT_EQ(prop.massGrams, 90u);
+    EXPECT_EQ(prop.materialId, "steel");
+    EXPECT_EQ(prop.materialSlots.at("handle"), "wood_dry");
+    EXPECT_EQ(prop.footprint.size(), 4u);
+    EXPECT_DOUBLE_EQ(prop.supportNormal[1], 1.0);
+    ASSERT_EQ(prop.proxies.size(), 3u);
+    EXPECT_EQ(prop.proxies[0].shape, KitProxy::Shape::Box);
+    EXPECT_EQ(prop.proxies[1].shape, KitProxy::Shape::Capsule);
+    EXPECT_EQ(prop.proxies[2].shape, KitProxy::Shape::Hull);
+    EXPECT_EQ(prop.proxies[2].points.size(), 6u);
+    ASSERT_EQ(prop.sockets.size(), 1u);
+    EXPECT_EQ(prop.sockets[0].name, "grip");
+    EXPECT_EQ(prop.fractureGlb, "readback.glb");
+    EXPECT_EQ(prop.containerJson, R"({"reserved":true})");
+    EXPECT_EQ(kit.glbDigests.size(), 3u);
+}
+
+TEST_F(PropKitTest, DigestPinsTheManifestButIgnoresFormatting) {
+    const auto digest = AssetKitDigest(manifest);
+    EXPECT_EQ(digest.size(), 64u);
+    EXPECT_EQ(AssetKitDigest(Json::parse(manifest).dump(4)), digest);
+    EXPECT_NO_THROW((void)LoadAssetKit(manifest, glbs, digest, options));
+    EXPECT_THROW((void)LoadAssetKit(manifest, glbs, std::string(64, '0'), options),
+                 std::invalid_argument);
+    auto changed = Json::parse(manifest);
+    changed.at("parts").at(0).at("prop")["mass_g"] = 91;
+    EXPECT_THROW((void)LoadAssetKit(changed.dump(), glbs, digest, options), std::invalid_argument);
+}
+
+TEST_F(PropKitTest, ShippedMaterialsCoverTheFixture) {
+    for (const auto* id : {"steel", "wood_dry"})
+        EXPECT_TRUE(materials.contains(id)) << id;
+}
+
+TEST_F(PropKitTest, RefusesMaterialsItCannotResolve) {
+    options.hasPhysicalMaterial = nullptr;
+    Refuses("prop parts need a physical material registry");
+    options.hasPhysicalMaterial = [](std::string_view) {
+        return false;
+    };
+    Refuses("unknown physical material steel");
+    options.hasPhysicalMaterial = [this](std::string_view id) {
+        return materials.contains(std::string(id));
+    };
+    Change("/parts/0/prop/material_id", "no_such_material", "unknown physical material");
+    Change("/parts/0/prop/material_id", "Steel", "invalid material_id");
+    Change("/parts/0/prop/material_id", 7, "material_id must be a string");
+    Change("/parts/0/prop/material_slots/handle", "no_such_material", "unknown physical material");
+    Change("/parts/0/prop/material_slots", Json::object(), "material_slots needs 1 to 16");
+    Change("/parts/0/prop/material_slots", Json{{"bad slot", "steel"}}, "invalid material slot");
+    Json many = Json::object();
+    for (int i = 0; i < 17; ++i)
+        many["slot" + std::to_string(i)] = "steel";
+    Change("/parts/0/prop/material_slots", many, "material_slots needs 1 to 16");
+}
+
+TEST_F(PropKitTest, RefusesBadBenchFrames) {
+    Change("/parts/0/prop/bench_frame/axes/0", Json::array({2, 0, 0}), "out of range");
+    Change("/parts/0/prop/bench_frame/axes/0", Json::array({0.5, 0, 0}), "not unit length");
+    Change("/parts/0/prop/bench_frame/axes/0", Json::array({0, 1, 0}), "not orthogonal");
+    Change("/parts/0/prop/bench_frame/axes/2", Json::array({0, 0, -1}), "not right-handed");
+    Change("/parts/0/prop/bench_frame/axes", Json::array({Json::array({1, 0, 0})}), "needs 3 axes");
+    Change("/parts/0/prop/bench_frame/origin", Json::array({0, 0, 1000}), "out of range");
+    Change("/parts/0/prop/bench_frame/origin", Json::array({0, 0}), "must have 3 numbers");
+    Change("/parts/0/prop/bench_frame/origin", Json::array({0, "a", 0}), "must be a number");
+    Change("/parts/0/prop/bench_frame", Json{{"origin", {0, 0, 0}}}, "unexpected kit fields");
+    Change("/parts/0/prop/item_origin", Json::array({0, 0, 101}), "out of range");
+    Change("/parts/0/prop/support_normal", Json::array({0, 2, 0}), "out of range");
+    Change("/parts/0/prop/support_normal", Json::array({0, 0.5, 0}), "not unit length");
+}
+
+TEST_F(PropKitTest, RefusesBadFootprints) {
+    Change("/parts/0/prop/footprint",
+           Json::array({Json::array({0, 0}), Json::array({1, 0})}),
+           "3 to 32 vertices");
+    Change("/parts/0/prop/footprint",
+           Json::array({Json::array({-0.04, -0.04}),
+                        Json::array({-0.04, 0.04}),
+                        Json::array({0.04, 0.04}),
+                        Json::array({0.04, -0.04})}),
+           "positive area");
+    Change("/parts/0/prop/footprint",
+           Json::array({Json::array({0, 0}),
+                        Json::array({0.1, -0.1}),
+                        Json::array({0.2, 0.1}),
+                        Json::array({0.2, 0})}),
+           "self-intersects");
+    Change("/parts/0/prop/footprint",
+           Json::array({Json::array({0, 0}),
+                        Json::array({0.0001, 0}),
+                        Json::array({0.0001, 0.1}),
+                        Json::array({0, 0.1})}),
+           "edge too short");
+    Change("/parts/0/prop/footprint",
+           Json::array({Json::array({0, 0}),
+                        Json::array({0.1, 0}),
+                        Json::array({0.05, 0}),
+                        Json::array({0.05, 0.1})}),
+           "self-intersects");
+    Change("/parts/0/prop/footprint",
+           Json::array({Json::array({0, 0, 0}), Json::array({1, 0}), Json::array({1, 1})}),
+           "2 numbers");
+    Json circle = Json::array();
+    for (int i = 0; i < 33; ++i)
+        circle.push_back(Json::array({0.05 * std::cos(i * 0.19), 0.05 * std::sin(i * 0.19)}));
+    Change("/parts/0/prop/footprint", circle, "3 to 32 vertices");
+    Change("/parts/0/prop/contact_centroid", Json::array({0.5, 0}), "outside the footprint hull");
+    Change("/parts/0/prop/contact_centroid", Json::array({0}), "needs 2 numbers");
+}
+
+TEST_F(PropKitTest, AcceptsAnLShapedFootprintWhoseCentroidIsInItsHull) {
+    // Concave footprints are legal; the centroid test uses the convex hull of the contact area.
+    auto document = Json::parse(manifest);
+    document.at(Json::json_pointer(std::string(kProp) + "/footprint")) =
+        Json::array({Json::array({0, 0}),
+                     Json::array({0.2, 0}),
+                     Json::array({0.2, 0.05}),
+                     Json::array({0.05, 0.05}),
+                     Json::array({0.05, 0.2}),
+                     Json::array({0, 0.2})});
+    document.at(Json::json_pointer(std::string(kProp) + "/contact_centroid")) =
+        Json::array({0.08, 0.08});
+    manifest = document.dump();
+    EXPECT_NO_THROW((void)Load());
+}
+
+TEST_F(PropKitTest, RefusesBadMassesAndKeys) {
+    Change("/parts/0/prop/mass_g", 0, "mass_g out of range");
+    Change("/parts/0/prop/mass_g", 10'000'001, "mass_g out of range");
+    Change("/parts/0/prop/mass_g", -5, "mass_g out of range");
+    Change("/parts/0/prop/mass_g", 1.5, "mass_g out of range");
+    Change("/parts/0/prop/mass_g", "90", "mass_g out of range");
+    Change("/parts/0/prop/extra", 1, "unexpected kit fields");
+    Remove("/parts/0/prop/mass_g", "missing field mass_g");
+    Remove("/parts/0/prop/sockets", "missing field sockets");
+    Remove("/parts/0/prop/proxies", "missing field proxies");
+    Change("/parts/0/sound_id", "sound_cup", "unexpected kit fields");
+    Remove("/parts/0/prop", "unexpected kit fields");
+}
+
+TEST_F(PropKitTest, ProxyCapsAndShapes) {
+    const Json box = {
+        {"shape", "box"}, {"center", {0, 0.05, 0}}, {"half_extents", {0.04, 0.05, 0.04}}};
+    Json eight = Json::array();
+    for (int i = 0; i < 8; ++i)
+        eight.push_back(box);
+    auto document = Json::parse(manifest);
+    document.at(Json::json_pointer(std::string(kProp) + "/proxies")) = eight;
+    manifest = document.dump();
+    EXPECT_NO_THROW((void)Load()) << "eight proxies is the structural budget";
+    eight.push_back(box);
+    Change("/parts/0/prop/proxies", eight, "proxies needs 1 to 8 shapes");
+    Change("/parts/0/prop/proxies", Json::array(), "proxies needs 1 to 8 shapes");
+    Change("/parts/0/prop/proxies", Json::array({Json{{"shape", "cone"}}}), "unknown proxy shape");
+    Change(
+        "/parts/0/prop/proxies", Json::array({Json{{"center", {0, 0, 0}}}}), "proxy needs a shape");
+    Change("/parts/0/prop/proxies/0/half_extents", Json::array({0, 0.05, 0.04}), "out of range");
+    Change(
+        "/parts/0/prop/proxies/0/half_extents", Json::array({0.04, 0.05}), "must have 3 numbers");
+    Change("/parts/0/prop/proxies/0/rotation", Json::array({0, 0, 0}), "unexpected kit fields");
+    document = Json::parse(manifest);
+    document.at("parts").at(0).at("prop").at("proxies").at(1) = Json{
+        {"shape", "capsule"}, {"center", {0.05, 0.05, 0}}, {"radius", 0.01}, {"half_height", 0.03}};
+    manifest = document.dump();
+    EXPECT_NO_THROW((void)Load());
+    Change("/parts/0/prop/proxies/1/radius", -0.01, "out of range");
+    Change("/parts/0/prop/proxies/1/half_height", 0, "out of range");
+    document = Json::parse(manifest);
+    document.at("parts").at(0).at("prop").at("proxies").at(1) =
+        Json{{"shape", "sphere"}, {"center", {0, 0, 0}}, {"radius", 0.02}};
+    manifest = document.dump();
+    EXPECT_NO_THROW((void)Load());
+    document.at("parts").at(0).at("prop").at("proxies").at(1)["spin"] = 1;
+    manifest = document.dump();
+    Refuses("unexpected kit fields");
+}
+
+TEST_F(PropKitTest, HullCapsAndDegeneracy) {
+    const auto points = [](int count) {
+        Json out = Json::array();
+        for (int i = 0; i < count; ++i)
+            out.push_back(Json::array({0.01 * std::cos(i), 0.01 * std::sin(i), 0.002 * i}));
+        return out;
+    };
+    Change("/parts/0/prop/proxies/2/points", points(33), "hull needs 4 to 32 points");
+    Change("/parts/0/prop/proxies/2/points", points(3), "hull needs 4 to 32 points");
+    Change("/parts/0/prop/proxies/2/points",
+           Json::array({Json::array({0, 0, 0}),
+                        Json::array({1, 0, 0}),
+                        Json::array({0, 1, 0}),
+                        Json::array({1, 1, 0})}),
+           "hull is degenerate");
+    Change("/parts/0/prop/proxies/2/points",
+           Json::array({Json::array({0, 0, 0}),
+                        Json::array({0, 0, 0}),
+                        Json::array({0, 1, 0}),
+                        Json::array({0, 0, 1})}),
+           "duplicate points");
+    auto document = Json::parse(manifest);
+    document.at(Json::json_pointer("/parts/0/prop/proxies/2/points")) = points(32);
+    manifest = document.dump();
+    EXPECT_NO_THROW((void)Load()) << "32 hull points is the cap";
+}
+
+TEST_F(PropKitTest, SocketsFractureAndContainer) {
+    Change("/parts/0/prop/sockets/0/name", "Grip", "invalid name");
+    Change("/parts/0/prop/sockets/0/axes/1", Json::array({0, 0, 1}), "not orthogonal");
+    Json sockets = Json::array();
+    for (int i = 0; i < 17; ++i)
+        sockets.push_back(Json{{"name", "s" + std::to_string(i)},
+                               {"origin", {0, 0, 0}},
+                               {"axes", {{1, 0, 0}, {0, 1, 0}, {0, 0, 1}}}});
+    Change("/parts/0/prop/sockets", sockets, "too many sockets");
+    auto duplicated =
+        Json::array({Json::parse(manifest).at("parts").at(0).at("prop").at("sockets").at(0)});
+    duplicated.push_back(duplicated.at(0));
+    Change("/parts/0/prop/sockets", duplicated, "duplicate socket grip");
+    Change("/parts/0/prop/fracture", "missing.glb", "unresolved fracture GLB");
+    Change("/parts/0/prop/fracture", "near.glb", "fracture GLB is also a LOD");
+    Remove("/parts/0/prop/fracture", "unused GLB");
+    Change("/parts/0/prop/container", Json::array({1}), "container must be an object");
+    Change("/parts/0/prop/morph", 1, "morph must be a boolean");
+    Change(
+        "/parts/0/prop/container", Json{{"blob", std::string(17000, 'x')}}, "container too large");
+    auto document = Json::parse(manifest);
+    document.at("parts").at(0).at("prop").erase("container");
+    manifest = document.dump();
+    EXPECT_TRUE(Load().parts.at("tin_cup").prop->containerJson.empty()) << "container is optional";
+    EXPECT_FALSE(Load().parts.at("tin_cup").prop->morph) << "morph defaults to false";
+    document.at("parts").at(0).at("prop")["morph"] = true;
+    manifest = document.dump();
+    EXPECT_TRUE(Load().parts.at("tin_cup").prop->morph);
+}
+
+TEST_F(PropKitTest, SharedFractureFileIsRefused) {
+    auto document = Json::parse(manifest);
+    auto second = document.at("parts").at(0);
+    second["id"] = "tin_cup_b";
+    document.at("parts").push_back(second);
+    manifest = document.dump();
+    Refuses("fracture GLB shared by two parts");
+}
+
+TEST_F(PropKitTest, VersionOneStaysClosedToProps) {
+    auto document = Json::parse(manifest);
+    document["schema"] = "luminumbra.asset_kit.v1";
+    manifest = document.dump();
+    EXPECT_THROW((void)LoadAssetKit(manifest, glbs, AssetKitDigest(manifest), options),
+                 std::invalid_argument)
+        << "the v2-only entry point refuses v1";
+    try {
+        (void)LoadWorldContentKit("{}", "{}", manifest, glbs, "", options);
+        FAIL() << "accepted a v1 manifest with a prop part";
+    } catch (const std::invalid_argument& error) {
+        EXPECT_NE(std::string_view(error.what()).find("missing field sound_id"),
+                  std::string_view::npos)
+            << error.what();
+    }
+    document.at("parts").at(0)["sound_id"] = "sound_cup";
+    document.at("parts").at(0).erase("prop");
+    document.at("parts").at(0)["kind"] = "prop";
+    manifest = document.dump();
+    try {
+        (void)LoadWorldContentKit("{}", "{}", manifest, glbs, "", options);
+        FAIL() << "accepted kind prop in a v1 manifest";
+    } catch (const std::invalid_argument& error) {
+        EXPECT_NE(std::string_view(error.what()).find("unknown part kind"), std::string_view::npos)
+            << error.what();
+    }
+}
+
+TEST_F(PropKitTest, BundleRecordIsValidated) {
+    Change("/bundle", Json{{"index", 0}, {"count", 0}}, "invalid bundle record");
+    auto document = Json::parse(manifest);
+    document["bundle"] = Json{{"index", 2}, {"count", 2}};
+    manifest = document.dump();
+    Refuses("invalid bundle record");
+    document["bundle"] = Json{{"index", 0}, {"count", 17}};
+    manifest = document.dump();
+    Refuses("invalid bundle record");
+    document["bundle"] = Json{{"index", 1}, {"count", 2}};
+    manifest = document.dump();
+    const auto kit = Load();
+    EXPECT_EQ(kit.bundle.index, 1u);
+    EXPECT_EQ(kit.bundle.count, 2u);
+}
+
+class SplitKitTest : public PropKitTest {
+protected:
+    WorldContentKit LoadBundle(std::uint32_t index,
+                               std::uint32_t count,
+                               const char* partId,
+                               const char* kitId = "salvage_props") {
+        auto document = Json::parse(manifest);
+        document["bundle"] = Json{{"index", index}, {"count", count}};
+        document["kit_id"] = kitId;
+        document.at("parts").at(0)["id"] = partId;
+        const auto text = document.dump();
+        return LoadAssetKit(text, glbs, AssetKitDigest(text), options);
+    }
+
+    void MergeRefuses(std::vector<WorldContentKit> bundles, std::string_view reason) {
+        try {
+            (void)MergeKitBundles(bundles);
+            FAIL() << "merged broken bundles, expected " << reason;
+        } catch (const std::invalid_argument& error) {
+            EXPECT_NE(std::string_view(error.what()).find(reason), std::string_view::npos)
+                << error.what();
+        }
+    }
+};
+
+TEST_F(SplitKitTest, MergesEveryBundleOfOneKit) {
+    // Shared GLBs are allowed across bundles when their digests agree.
+    const std::vector<WorldContentKit> bundles{LoadBundle(1, 2, "tin_cup_b"),
+                                               LoadBundle(0, 2, "tin_cup_a")};
+    const auto merged = MergeKitBundles(bundles);
+    EXPECT_EQ(merged.parts.size(), 2u);
+    EXPECT_TRUE(merged.parts.contains("tin_cup_a"));
+    EXPECT_TRUE(merged.parts.contains("tin_cup_b"));
+    EXPECT_EQ(merged.bundle.count, 1u);
+    EXPECT_EQ(merged.glbDigests.size(), 3u);
+}
+
+TEST_F(SplitKitTest, RefusesIncompleteOrConflictingBundles) {
+    MergeRefuses({}, "no bundles to merge");
+    MergeRefuses({LoadBundle(0, 2, "tin_cup_a")}, "bundle count mismatch");
+    MergeRefuses({LoadBundle(0, 2, "tin_cup_a"), LoadBundle(0, 2, "tin_cup_b")},
+                 "duplicate bundle index");
+    MergeRefuses({LoadBundle(0, 2, "tin_cup"), LoadBundle(1, 2, "tin_cup")},
+                 "duplicate part tin_cup");
+    MergeRefuses({LoadBundle(0, 2, "tin_cup_a"), LoadBundle(1, 2, "tin_cup_b", "other_kit")},
+                 "bundle kit_id mismatch");
+    MergeRefuses({LoadBundle(0, 2, "tin_cup_a"), LoadBundle(1, 3, "tin_cup_b")},
+                 "bundle count mismatch");
+    auto conflicting = LoadBundle(1, 2, "tin_cup_b");
+    conflicting.glbDigests["near.glb"] = std::string(64, 'a');
+    MergeRefuses({LoadBundle(0, 2, "tin_cup_a"), conflicting},
+                 "bundle GLB digest conflict near.glb");
+    auto v1 = LoadBundle(0, 1, "tin_cup_a");
+    v1.schemaVersion = 1;
+    MergeRefuses({v1}, "only v2 kits can be split");
+}
+
+TEST_F(SplitKitTest, BiomeBindingRefusesAnUnmergedBundle) {
+    auto document = Json::parse(Read(root / "test/fixtures/world_content/atlas_kit.json"));
+    document["schema"] = "luminumbra.asset_kit.v2";
+    document["bundle"] = Json{{"index", 0}, {"count", 2}};
+    const auto text = document.dump();
+    const auto atlas = Read(root / "data/common/atlas_biomes.json");
+    const auto bindings = Read(root / "data/common/atlas_content.json");
+    const auto near = Read(fs::path(KIT_FIXTURE_DIR) / "near.glb");
+    const auto far = Read(fs::path(KIT_FIXTURE_DIR) / "far.glb");
+    const KitGlbs files{{"near.glb", Bytes(near)}, {"far.glb", Bytes(far)}};
+    try {
+        (void)LoadWorldContentKit(atlas, bindings, text, files, "");
+        FAIL() << "bound biomes against one bundle of a split kit";
+    } catch (const std::invalid_argument& error) {
+        EXPECT_NE(std::string_view(error.what()).find("must be merged before biome binding"),
+                  std::string_view::npos)
+            << error.what();
+    }
+}
+
+TEST_F(SplitKitTest, PropsAreExemptFromBiomeBindingAndCannotBeBound) {
+    // Same atlas kit as version 2 plus the prop part. Resolution runs before the pin check, so
+    // reaching the digest mismatch proves every join passed without an "unused kit part".
+    auto document = Json::parse(Read(root / "test/fixtures/world_content/atlas_kit.json"));
+    document["schema"] = "luminumbra.asset_kit.v2";
+    const auto prop = Json::parse(manifest).at("parts").at(0);
+    document.at("glbs")["readback.glb"] = Json::parse(manifest).at("glbs").at("readback.glb");
+    document.at("parts").push_back(prop);
+    const auto text = document.dump();
+    const auto atlas = Read(root / "data/common/atlas_biomes.json");
+    auto bindings = Read(root / "data/common/atlas_content.json");
+    const KitGlbs files{{"near.glb", Bytes(nearMesh)},
+                        {"far.glb", Bytes(farMesh)},
+                        {"readback.glb", Bytes(readback)}};
+    std::string digest;
+    try {
+        (void)LoadWorldContentKit(atlas, bindings, text, files, "", options);
+        FAIL() << "pin mismatch expected";
+    } catch (const std::invalid_argument& error) {
+        const std::string_view message = error.what();
+        ASSERT_NE(message.find("world content digest mismatch "), std::string_view::npos)
+            << message;
+        digest = std::string(message.substr(message.rfind(' ') + 1));
+    }
+    const auto kit = LoadWorldContentKit(atlas, bindings, text, files, digest, options);
+    EXPECT_EQ(kit.parts.size(), 15u);
+    EXPECT_EQ(kit.parts.at("tin_cup").kind, "prop");
+    EXPECT_EQ(kit.biomes.size(), 9u);
+
+    // Binding a surface slot to the prop part is an unresolved reference, not a free pass.
+    auto broken = Json::parse(bindings);
+    broken.at("surface").begin().value() = "tin_cup";
+    bindings = broken.dump();
+    EXPECT_THROW((void)LoadWorldContentKit(atlas, bindings, text, files, digest, options),
+                 std::invalid_argument);
 }
 } // namespace

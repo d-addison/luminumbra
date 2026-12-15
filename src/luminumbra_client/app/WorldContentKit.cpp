@@ -3,6 +3,7 @@
 #include "luminumbra_common/authoring/PrefabDigest.h"
 
 #include <algorithm>
+#include <cmath>
 #include <initializer_list>
 #include <nlohmann/json.hpp>
 #include <set>
@@ -44,6 +45,23 @@ void Fields(const Json& object, std::initializer_list<const char*> keys) {
     Require(object.is_object() && object.size() == keys.size(), "unexpected kit fields");
     for (const auto* key : keys)
         Require(object.contains(key), std::string("missing field ") + key);
+}
+
+// Exact field check with optional keys: every required key present, nothing else allowed.
+void FieldsOptional(const Json& object,
+                    std::initializer_list<const char*> required,
+                    std::initializer_list<const char*> optional) {
+    Require(object.is_object(), "unexpected kit fields");
+    for (const auto* key : required)
+        Require(object.contains(key), std::string("missing field ") + key);
+    for (const auto& [key, value] : object.items()) {
+        const auto known = [&](const char* name) {
+            return key == name;
+        };
+        Require(std::any_of(required.begin(), required.end(), known) ||
+                    std::any_of(optional.begin(), optional.end(), known),
+                "unexpected kit fields");
+    }
 }
 
 bool Identifier(std::string_view id, bool surface = false) {
@@ -94,9 +112,314 @@ std::string Id(const Json& object, const char* field) {
     return id;
 }
 
-void LoadParts(WorldContentKit& kit, const Json& manifest, const KitGlbs& glbs) {
-    Fields(manifest, {"schema", "kit_id", "material_version", "acoustic_version", "glbs", "parts"});
-    Require(manifest.at("schema") == "luminumbra.asset_kit.v1", "unsupported kit schema");
+// --- Prop admission (asset_kit.v2) -------------------------------------------------------
+// Every constant here is mirrored by tools/assets/asset_kit.py; the shared fixture tests keep
+// the two validators in agreement.
+constexpr double kCoordinateLimit = 100.0; // Metres from the bench origin.
+constexpr double kFrameTolerance = 1e-4;   // Orthonormality and unit-length slack.
+constexpr double kMinLength = 1e-3;        // Smallest edge, radius or half extent, in metres.
+constexpr double kMinFootprintArea = 1e-6; // Square metres.
+constexpr double kMinHullVolume = 1e-9;    // Cubic metres, non-degenerate hull.
+constexpr double kPointEpsilon = 1e-9;
+constexpr std::size_t kMaxBundles = 16;
+
+double Number(const Json& value, double lo, double hi, const char* what) {
+    Require(value.is_number(), std::string(what) + " must be a number");
+    const auto number = value.get<double>();
+    Require(std::isfinite(number) && number >= lo && number <= hi,
+            std::string(what) + " out of range");
+    return number;
+}
+
+KitVec3 Vec3(const Json& value, double lo, double hi, const char* what) {
+    Require(value.is_array() && value.size() == 3, std::string(what) + " must have 3 numbers");
+    return {Number(value[0], lo, hi, what),
+            Number(value[1], lo, hi, what),
+            Number(value[2], lo, hi, what)};
+}
+
+double Dot(const KitVec3& a, const KitVec3& b) {
+    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+}
+
+KitVec3 Cross(const KitVec3& a, const KitVec3& b) {
+    return {a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]};
+}
+
+KitVec3 Sub(const KitVec3& a, const KitVec3& b) {
+    return {a[0] - b[0], a[1] - b[1], a[2] - b[2]};
+}
+
+KitFrame Frame(const Json& object, const char* what) {
+    KitFrame frame;
+    frame.origin = Vec3(object.at("origin"), -kCoordinateLimit, kCoordinateLimit, what);
+    const auto& axes = object.at("axes");
+    Require(axes.is_array() && axes.size() == 3, std::string(what) + " needs 3 axes");
+    for (std::size_t i = 0; i < 3; ++i)
+        frame.axes[i] = Vec3(axes[i], -1.0, 1.0, what);
+    for (std::size_t i = 0; i < 3; ++i) {
+        Require(std::abs(Dot(frame.axes[i], frame.axes[i]) - 1.0) <= kFrameTolerance,
+                std::string(what) + " axis is not unit length");
+        for (std::size_t j = i + 1; j < 3; ++j)
+            Require(std::abs(Dot(frame.axes[i], frame.axes[j])) <= kFrameTolerance,
+                    std::string(what) + " axes are not orthogonal");
+    }
+    const auto z = Cross(frame.axes[0], frame.axes[1]);
+    Require(Dot(z, frame.axes[2]) >= 1.0 - kFrameTolerance,
+            std::string(what) + " is not right-handed");
+    return frame;
+}
+
+using Point2 = std::array<double, 2>;
+
+double Turn(const Point2& a, const Point2& b, const Point2& c) {
+    return (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+}
+
+bool Between(const Point2& a, const Point2& b, const Point2& p) {
+    return std::min(a[0], b[0]) <= p[0] && p[0] <= std::max(a[0], b[0]) &&
+           std::min(a[1], b[1]) <= p[1] && p[1] <= std::max(a[1], b[1]);
+}
+
+// Closed segments, so touching and collinear overlap both count as intersecting.
+bool SegmentsMeet(const Point2& a, const Point2& b, const Point2& c, const Point2& d) {
+    const auto d1 = Turn(a, b, c), d2 = Turn(a, b, d), d3 = Turn(c, d, a), d4 = Turn(c, d, b);
+    if (((d1 > 0 && d2 < 0) || (d1 < 0 && d2 > 0)) && ((d3 > 0 && d4 < 0) || (d3 < 0 && d4 > 0)))
+        return true;
+    return (d1 == 0 && Between(a, b, c)) || (d2 == 0 && Between(a, b, d)) ||
+           (d3 == 0 && Between(c, d, a)) || (d4 == 0 && Between(c, d, b));
+}
+
+std::vector<Point2> ConvexHull2(std::vector<Point2> points) {
+    std::sort(points.begin(), points.end());
+    std::vector<Point2> hull;
+    for (int pass = 0; pass < 2; ++pass) {
+        const auto start = hull.size();
+        for (const auto& point : points) {
+            while (hull.size() >= start + 2 && Turn(hull[hull.size() - 2], hull.back(), point) <= 0)
+                hull.pop_back();
+            hull.push_back(point);
+        }
+        hull.pop_back();
+        std::reverse(points.begin(), points.end());
+    }
+    return hull;
+}
+
+void CheckFootprint(KitProp& prop, const Json& footprint, const Json& centroid) {
+    Require(footprint.is_array() && footprint.size() >= 3 &&
+                footprint.size() <= KitProp::maxFootprintVertices,
+            "footprint needs 3 to 32 vertices");
+    for (const auto& vertex : footprint) {
+        Require(vertex.is_array() && vertex.size() == 2, "footprint vertex must have 2 numbers");
+        prop.footprint.push_back(
+            {Number(vertex[0], -kCoordinateLimit, kCoordinateLimit, "footprint"),
+             Number(vertex[1], -kCoordinateLimit, kCoordinateLimit, "footprint")});
+    }
+    const auto& poly = prop.footprint;
+    const auto n = poly.size();
+    double area2 = 0;
+    for (std::size_t i = 0; i < n; ++i) {
+        const auto& a = poly[i];
+        const auto& b = poly[(i + 1) % n];
+        Require(std::hypot(b[0] - a[0], b[1] - a[1]) >= kMinLength, "footprint edge too short");
+        area2 += a[0] * b[1] - b[0] * a[1];
+    }
+    Require(area2 * 0.5 >= kMinFootprintArea, "footprint must have positive area (x,z shoelace)");
+    for (std::size_t i = 0; i < n; ++i)
+        for (std::size_t j = i + 1; j < n; ++j) {
+            if (j == i + 1 || (i == 0 && j == n - 1))
+                continue; // Adjacent edges share a vertex.
+            Require(!SegmentsMeet(poly[i], poly[(i + 1) % n], poly[j], poly[(j + 1) % n]),
+                    "footprint polygon self-intersects");
+        }
+    Require(centroid.is_array() && centroid.size() == 2, "contact_centroid needs 2 numbers");
+    prop.contactCentroid = {
+        Number(centroid[0], -kCoordinateLimit, kCoordinateLimit, "contact_centroid"),
+        Number(centroid[1], -kCoordinateLimit, kCoordinateLimit, "contact_centroid")};
+    const auto hull = ConvexHull2(poly);
+    for (std::size_t i = 0; i < hull.size(); ++i)
+        Require(Turn(hull[i], hull[(i + 1) % hull.size()], prop.contactCentroid) >= -kPointEpsilon,
+                "contact_centroid lies outside the footprint hull");
+}
+
+KitProxy Proxy(const Json& value) {
+    Require(value.is_object() && value.contains("shape") && value.at("shape").is_string(),
+            "proxy needs a shape");
+    const auto shape = value.at("shape").get<std::string>();
+    KitProxy proxy;
+    const auto center = [&] {
+        return Vec3(value.at("center"), -kCoordinateLimit, kCoordinateLimit, "proxy center");
+    };
+    const auto size = [&](const char* key) {
+        return Number(value.at(key), kMinLength, kCoordinateLimit / 2, key);
+    };
+    if (shape == "box") {
+        Fields(value, {"shape", "center", "half_extents"});
+        proxy.shape = KitProxy::Shape::Box;
+        proxy.center = center();
+        proxy.halfExtents =
+            Vec3(value.at("half_extents"), kMinLength, kCoordinateLimit / 2, "half_extents");
+    } else if (shape == "sphere") {
+        Fields(value, {"shape", "center", "radius"});
+        proxy.shape = KitProxy::Shape::Sphere;
+        proxy.center = center();
+        proxy.radius = size("radius");
+    } else if (shape == "capsule") {
+        Fields(value, {"shape", "center", "radius", "half_height"});
+        proxy.shape = KitProxy::Shape::Capsule;
+        proxy.center = center();
+        proxy.radius = size("radius");
+        proxy.halfHeight = size("half_height");
+    } else if (shape == "hull") {
+        Fields(value, {"shape", "points"});
+        proxy.shape = KitProxy::Shape::Hull;
+        const auto& points = value.at("points");
+        Require(points.is_array() && points.size() >= 4 && points.size() <= KitProp::maxHullPoints,
+                "hull needs 4 to 32 points");
+        for (const auto& point : points)
+            proxy.points.push_back(Vec3(point, -kCoordinateLimit, kCoordinateLimit, "hull point"));
+        for (std::size_t i = 0; i < proxy.points.size(); ++i)
+            for (std::size_t j = i + 1; j < proxy.points.size(); ++j) {
+                const auto d = Sub(proxy.points[i], proxy.points[j]);
+                Require(Dot(d, d) > 1e-12, "hull has duplicate points");
+            }
+        // A hull needs volume: farthest point, farthest from that line, then the best tetrahedron.
+        const auto& p0 = proxy.points[0];
+        const auto farthest = [&](auto metric) {
+            std::size_t best = 0;
+            for (std::size_t i = 1; i < proxy.points.size(); ++i)
+                if (metric(proxy.points[i]) > metric(proxy.points[best]))
+                    best = i;
+            return best;
+        };
+        const auto& p1 = proxy.points[farthest([&](const KitVec3& p) {
+            const auto d = Sub(p, p0);
+            return Dot(d, d);
+        })];
+        const auto edge = Sub(p1, p0);
+        const auto& p2 = proxy.points[farthest([&](const KitVec3& p) {
+            const auto c = Cross(edge, Sub(p, p0));
+            return Dot(c, c);
+        })];
+        const auto normal = Cross(edge, Sub(p2, p0));
+        double volume = 0;
+        for (const auto& p : proxy.points)
+            volume = std::max(volume, std::abs(Dot(normal, Sub(p, p0))) / 6.0);
+        Require(volume >= kMinHullVolume, "hull is degenerate");
+    } else {
+        Require(false, "unknown proxy shape " + shape);
+    }
+    return proxy;
+}
+
+bool SlotName(std::string_view name) {
+    return !name.empty() && name.size() <= 64 && std::all_of(name.begin(), name.end(), [](char c) {
+        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+               c == '_' || c == '.' || c == '-';
+    });
+}
+
+std::string KnownMaterial(const Json& value, const KitLoadOptions& options, const char* what) {
+    Require(value.is_string(), std::string(what) + " must be a string");
+    auto id = value.get<std::string>();
+    Require(Identifier(id), std::string("invalid ") + what);
+    Require(static_cast<bool>(options.hasPhysicalMaterial),
+            "prop parts need a physical material registry");
+    Require(options.hasPhysicalMaterial(id), "unknown physical material " + id);
+    return id;
+}
+
+KitProp LoadProp(const Json& value, const KitLoadOptions& options, const Names& files) {
+    FieldsOptional(value,
+                   {"bench_frame",
+                    "item_origin",
+                    "footprint",
+                    "contact_centroid",
+                    "support_normal",
+                    "mass_g",
+                    "material_id",
+                    "proxies",
+                    "sockets"},
+                   {"material_slots", "fracture", "container", "morph"});
+    KitProp prop;
+    const auto& bench = value.at("bench_frame");
+    Fields(bench, {"origin", "axes"});
+    prop.bench = Frame(bench, "bench_frame");
+    prop.itemOrigin =
+        Vec3(value.at("item_origin"), -kCoordinateLimit, kCoordinateLimit, "item_origin");
+    CheckFootprint(prop, value.at("footprint"), value.at("contact_centroid"));
+    prop.supportNormal = Vec3(value.at("support_normal"), -1.0, 1.0, "support_normal");
+    Require(std::abs(Dot(prop.supportNormal, prop.supportNormal) - 1.0) <= kFrameTolerance,
+            "support_normal is not unit length");
+    const auto& mass = value.at("mass_g");
+    Require(mass.is_number_unsigned() && mass.get<std::uint64_t>() >= 1 &&
+                mass.get<std::uint64_t>() <= KitProp::maxMassGrams,
+            "mass_g out of range");
+    prop.massGrams = mass.get<std::uint32_t>();
+    prop.materialId = KnownMaterial(value.at("material_id"), options, "material_id");
+    if (value.contains("material_slots")) {
+        const auto& slots = value.at("material_slots");
+        Require(slots.is_object() && !slots.empty() && slots.size() <= KitProp::maxMaterialSlots,
+                "material_slots needs 1 to 16 entries");
+        for (const auto& [slot, id] : slots.items()) {
+            Require(SlotName(slot), "invalid material slot " + slot);
+            prop.materialSlots.emplace(slot, KnownMaterial(id, options, "material slot"));
+        }
+    }
+    const auto& proxies = value.at("proxies");
+    Require(proxies.is_array() && !proxies.empty() && proxies.size() <= KitProp::maxProxies,
+            "proxies needs 1 to 8 shapes");
+    for (const auto& proxy : proxies)
+        prop.proxies.push_back(Proxy(proxy));
+    const auto& sockets = value.at("sockets");
+    Require(sockets.is_array() && sockets.size() <= KitProp::maxSockets, "too many sockets");
+    Names socketNames;
+    for (const auto& socket : sockets) {
+        Fields(socket, {"name", "origin", "axes"});
+        KitSocket entry{Id(socket, "name"), Frame(socket, "socket")};
+        Require(socketNames.insert(entry.name).second, "duplicate socket " + entry.name);
+        prop.sockets.push_back(std::move(entry));
+    }
+    if (value.contains("fracture")) {
+        const auto& fracture = value.at("fracture");
+        Require(fracture.is_string() && files.contains(fracture.get<std::string>()),
+                "unresolved fracture GLB");
+        prop.fractureGlb = fracture.get<std::string>();
+    }
+    if (value.contains("container")) {
+        const auto& container = value.at("container");
+        Require(container.is_object(), "container must be an object");
+        prop.containerJson = container.dump();
+        Require(prop.containerJson.size() <= KitProp::maxContainerBytes, "container too large");
+    }
+    if (value.contains("morph")) {
+        Require(value.at("morph").is_boolean(), "morph must be a boolean");
+        prop.morph = value.at("morph").get<bool>();
+    }
+    return prop;
+}
+
+constexpr std::string_view kSchemaV1 = "luminumbra.asset_kit.v1";
+constexpr std::string_view kSchemaV2 = "luminumbra.asset_kit.v2";
+
+void LoadParts(WorldContentKit& kit,
+               const Json& manifest,
+               const KitGlbs& glbs,
+               const KitLoadOptions& options) {
+    // Version 2 only adds the prop kind and the optional bundle record. Version 1 stays closed.
+    const bool v2 =
+        manifest.is_object() && manifest.contains("schema") && manifest.at("schema") == kSchemaV2;
+    if (v2)
+        FieldsOptional(
+            manifest,
+            {"schema", "kit_id", "material_version", "acoustic_version", "glbs", "parts"},
+            {"bundle"});
+    else
+        Fields(manifest,
+               {"schema", "kit_id", "material_version", "acoustic_version", "glbs", "parts"});
+    Require(v2 || manifest.at("schema") == kSchemaV1, "unsupported kit schema");
+    kit.schemaVersion = v2 ? 2 : 1;
     kit.kitId = Id(manifest, "kit_id");
     const auto& material = manifest.at("material_version");
     const auto& acoustic = manifest.at("acoustic_version");
@@ -104,26 +427,47 @@ void LoadParts(WorldContentKit& kit, const Json& manifest, const KitGlbs& glbs) 
             "unsupported material version");
     Require(acoustic.is_number_unsigned() && acoustic == kit.acousticVersion,
             "unsupported acoustic version");
+    if (manifest.contains("bundle")) {
+        const auto& bundle = manifest.at("bundle");
+        Fields(bundle, {"index", "count"});
+        const auto& index = bundle.at("index");
+        const auto& count = bundle.at("count");
+        Require(index.is_number_unsigned() && count.is_number_unsigned() &&
+                    count.get<std::uint64_t>() >= 1 && count.get<std::uint64_t>() <= kMaxBundles &&
+                    index.get<std::uint64_t>() < count.get<std::uint64_t>(),
+                "invalid bundle record");
+        kit.bundle = {index.get<std::uint32_t>(), count.get<std::uint32_t>()};
+    }
 
     const auto& files = manifest.at("glbs");
     Require(files.is_object() && !files.empty() && files.size() == glbs.size(),
             "GLB inventory mismatch");
+    Names fileNames;
     for (const auto& [name, digest] : files.items()) {
         Require(GlbPath(name), "invalid GLB name " + name);
         const auto it = glbs.find(name);
         Require(it != glbs.end() && !it->second.empty() && digest == Sha256(it->second),
                 "GLB digest mismatch " + name);
+        fileNames.insert(name);
+        kit.glbDigests.emplace(name, digest.get<std::string>());
     }
 
     const auto& parts = manifest.at("parts");
     Require(parts.is_array() && !parts.empty(), "expected kit parts");
-    Names sounds, usedFiles;
+    Names sounds, usedFiles, lodFiles, fractureFiles;
     for (const auto& part : parts) {
-        Fields(part, {"id", "kind", "sound_id", "lods"});
+        const bool prop =
+            v2 && part.is_object() && part.contains("kind") && part.at("kind") == "prop";
+        if (prop)
+            Fields(part, {"id", "kind", "lods", "prop"});
+        else
+            Fields(part, {"id", "kind", "sound_id", "lods"});
         const auto id = Id(part, "id");
-        KitPart entry{Id(part, "kind"), Id(part, "sound_id"), {}};
-        Require(entry.kind == "surface" || entry.kind == "scatter", "unknown part kind " + id);
-        Require(sounds.insert(entry.soundId).second, "duplicate sound_id " + entry.soundId);
+        KitPart entry{Id(part, "kind"), prop ? std::string() : Id(part, "sound_id"), {}, {}};
+        Require(prop || entry.kind == "surface" || entry.kind == "scatter",
+                "unknown part kind " + id);
+        if (!prop)
+            Require(sounds.insert(entry.soundId).second, "duplicate sound_id " + entry.soundId);
         const auto& lods = part.at("lods");
         Require(lods.is_array() && !lods.empty() && lods.size() <= 4, "invalid LOD count " + id);
         for (const auto& lod : lods) {
@@ -138,9 +482,21 @@ void LoadParts(WorldContentKit& kit, const Json& manifest, const KitGlbs& glbs) 
                     "repeated LOD file " + id);
             entry.lodGlbs.push_back(name);
             usedFiles.insert(name);
+            lodFiles.insert(name);
+        }
+        if (prop) {
+            entry.prop = LoadProp(part.at("prop"), options, fileNames);
+            if (!entry.prop->fractureGlb.empty()) {
+                // A fragment GLB belongs to exactly one prop and is never a render LOD.
+                Require(fractureFiles.insert(entry.prop->fractureGlb).second,
+                        "fracture GLB shared by two parts " + entry.prop->fractureGlb);
+                usedFiles.insert(entry.prop->fractureGlb);
+            }
         }
         Require(kit.parts.emplace(id, std::move(entry)).second, "duplicate part " + id);
     }
+    for (const auto& name : fractureFiles)
+        Require(!lodFiles.contains(name), "fracture GLB is also a LOD " + name);
     Require(usedFiles.size() == files.size(), "unused GLB");
 }
 
@@ -193,7 +549,12 @@ Json ResolveBiomes(WorldContentKit& kit, const Json& atlas, const Json& bindings
     Require(materials.size() == bindings.at("surface").size() &&
                 scatterKeys.size() == bindings.at("scatter").size(),
             "unused biome binding");
-    Require(usedParts.size() == kit.parts.size(), "unused kit part");
+    // Props are placed by content, not by biome tables, so no binding may reach them.
+    const auto bindable = static_cast<std::size_t>(
+        std::count_if(kit.parts.begin(), kit.parts.end(), [](const auto& part) {
+            return part.second.kind != "prop";
+        }));
+    Require(usedParts.size() == bindable, "unused kit part");
     return projection;
 }
 } // namespace
@@ -202,12 +563,15 @@ WorldContentKit LoadWorldContentKit(std::string_view atlas,
                                     std::string_view bindings,
                                     std::string_view manifest,
                                     const KitGlbs& glbs,
-                                    std::string_view expectedSha256) try {
+                                    std::string_view expectedSha256,
+                                    const KitLoadOptions& options) try {
     WorldContentKit kit;
     const auto source = Parse(atlas);
     const auto mapping = Parse(bindings);
     const auto assets = Parse(manifest);
-    LoadParts(kit, assets, glbs);
+    LoadParts(kit, assets, glbs, options);
+    // Bindings resolve against one whole kit; a bundle of a split kit cannot stand alone here.
+    Require(kit.bundle.count == 1, "split kit bundles must be merged before biome binding");
     const auto projection = ResolveBiomes(kit, source, mapping);
     const auto canonical = Json::array({source.at("schema"), projection, mapping, assets}).dump();
     const auto digest =
@@ -216,5 +580,58 @@ WorldContentKit LoadWorldContentKit(std::string_view atlas,
     return kit;
 } catch (const Json::exception& e) {
     throw std::invalid_argument(e.what());
+}
+
+std::string AssetKitDigest(std::string_view manifest) try {
+    const auto canonical = Parse(manifest).dump();
+    return Sha256({reinterpret_cast<const std::uint8_t*>(canonical.data()), canonical.size()});
+} catch (const Json::exception& e) {
+    throw std::invalid_argument(e.what());
+}
+
+WorldContentKit LoadAssetKit(std::string_view manifest,
+                             const KitGlbs& glbs,
+                             std::string_view expectedSha256,
+                             const KitLoadOptions& options) try {
+    WorldContentKit kit;
+    const auto assets = Parse(manifest);
+    Require(assets.is_object() && assets.contains("schema") && assets.at("schema") == kSchemaV2,
+            "asset kit entry point needs the v2 schema");
+    LoadParts(kit, assets, glbs, options);
+    const auto digest = AssetKitDigest(manifest);
+    Require(digest == expectedSha256, "asset kit digest mismatch " + digest);
+    return kit;
+} catch (const Json::exception& e) {
+    throw std::invalid_argument(e.what());
+}
+
+WorldContentKit MergeKitBundles(std::span<const WorldContentKit> bundles) {
+    Require(!bundles.empty(), "no bundles to merge");
+    const auto& first = bundles.front();
+    Require(first.schemaVersion == 2, "only v2 kits can be split");
+    Require(bundles.size() == first.bundle.count, "bundle count mismatch");
+    std::set<std::uint32_t> indices;
+    WorldContentKit merged;
+    merged.schemaVersion = 2;
+    merged.kitId = first.kitId;
+    Names sounds;
+    for (const auto& bundle : bundles) {
+        Require(bundle.kitId == first.kitId, "bundle kit_id mismatch");
+        Require(bundle.schemaVersion == 2 && bundle.bundle.count == first.bundle.count,
+                "bundle count mismatch");
+        Require(indices.insert(bundle.bundle.index).second, "duplicate bundle index");
+        for (const auto& [name, digest] : bundle.glbDigests) {
+            const auto [it, inserted] = merged.glbDigests.emplace(name, digest);
+            Require(inserted || it->second == digest, "bundle GLB digest conflict " + name);
+        }
+        for (const auto& [id, part] : bundle.parts) {
+            Require(merged.parts.emplace(id, part).second, "duplicate part " + id);
+            if (!part.soundId.empty())
+                Require(sounds.insert(part.soundId).second, "duplicate sound_id " + part.soundId);
+        }
+    }
+    Require(indices.size() == first.bundle.count && *indices.rbegin() + 1 == first.bundle.count,
+            "missing bundle index");
+    return merged;
 }
 } // namespace Luminumbra::Client::App
