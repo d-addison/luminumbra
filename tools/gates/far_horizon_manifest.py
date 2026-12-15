@@ -13,6 +13,12 @@ from far_ladder_oracle import MANIFEST_SCHEMA, validate_manifest
 ROOT = HERE.parents[1]
 PRESETS = ("default", "mountains", "archipelago", "cave_dense")
 SEED = 424242
+# Search window centre (metres, X then Z) for the default preset's mouth station.
+# Surface sampling revision 4 seals each shaft under two metres of rock, so the
+# thin-roof shaft cavities that revision 3 reported as mouths no longer exist.
+# A portal still exists here on the revision 4 world; the same constant is
+# pinned by StationDiscovery.DefaultPresetHasTheManifestMouth.
+DEFAULT_MOUTH_ORIGIN_M = (672, -8756)
 
 
 def queries(preset):
@@ -25,7 +31,7 @@ def queries(preset):
     yield query("horizon-16km", 1, 16384)
     yield query("deep-interior", 128, 256)
     if preset == "default":
-        yield query("mouth", 128, 8, 1000, 2000)
+        yield query("mouth", 128, 8, *DEFAULT_MOUTH_ORIGIN_M)
     if preset == "cave_dense":
         yield query("mouth", 256, 12)
         yield query("arch", 128, 8, -5600, 1200)
