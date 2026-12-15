@@ -107,15 +107,17 @@ TEST_F(DistantAdmission, PeerAndReplayRequireCapturedPolicySpeciesAndPopulationB
         net::LockstepSession lockstep(identity, local.get(), {});
         EXPECT_EQ(lockstep.Handshake(), match);
         EXPECT_EQ(lockstep.AgreedTick(), 0u);
-        if (!match)
+        if (!match) {
             EXPECT_NE(lockstep.Status().handshake_error.find(change), std::string::npos);
+        }
         net::ReplicationAdmissionState admission(
             net::ReplicationAdmissionRole::Host, expected, client.local_client_id);
         admission.Begin(0);
         admission.OnFrame(frame, net::FrameDelivery::Reliable);
         EXPECT_EQ(admission.failed(), !match);
-        if (!match)
+        if (!match) {
             EXPECT_NE(admission.reason().find(change), std::string::npos) << admission.reason();
+        }
         EXPECT_EQ(host.GetSimulationTickCount(), 0u);
         EXPECT_EQ(TestSupport::SessionWorldHash(host), authority);
     }
