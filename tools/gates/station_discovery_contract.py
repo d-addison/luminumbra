@@ -16,7 +16,8 @@ CELL_BUDGET = 262144
 SAMPLE_BUDGET = 16777216
 LATTICE_VISIT_BUDGET = 16777216
 POSE_KEYS = {"x", "y", "z", "yaw", "pitch"}
-KINDS = ("mouth", "arch", "horizon", "coverage")
+CONTROLS = ("horizon", "coverage", "horizon-16km")
+KINDS = ("mouth", "arch", "deep-interior", *CONTROLS)
 
 
 def object_schema(properties):
@@ -169,14 +170,20 @@ def validate(document, *, expected_engine_revision=None, expected_inputs_sha256=
     lo, hi = query["y_range_m"]
     require(-2147483648 <= lo <= hi <= 2147483647 and hi - lo <= 512,
             "vertical span outside bounds")
-    feature = query["kind"] in ("mouth", "arch")
-    reach = (query["radius_m"] + (query["view_distance_m"] + 8 if feature else 0)) * 1000 + 500
+    kind = query["kind"]
+    displacement = query["view_distance_m"]
+    if kind == "deep-interior":
+        require(displacement >= 32, "interior sightline shorter than 32 metres")
+    if kind == "horizon-16km":
+        require(displacement == 16384, "wrong horizon radius")
+    footprint = 0 if kind in CONTROLS else displacement + (0 if kind == "deep-interior" else 8)
+    reach = (query["radius_m"] + footprint) * 1000 + 500
     require(all(-HORIZONTAL_MM + reach <= c <= HORIZONTAL_MM - reach
                 for c in query["origin_mm"]), "horizontal search or pose footprint outside bounds")
     require(len(document["candidates"]) <= query["limit"], "candidate count exceeds limit")
     seen, previous = set(), None
     control_anchor_y = None
-    pattern = re.compile(r"(mouth|arch|horizon-control|coverage-control)-z-([np])(0|[1-9][0-9]*)"
+    pattern = re.compile(r"(mouth|arch|deep-interior|horizon-control|horizon-16km-control|coverage-control)-z-([np])(0|[1-9][0-9]*)"
                          r"-x-([np])(0|[1-9][0-9]*)-i-(0|[1-9][0-9]*)")
     for candidate in document["candidates"]:
         token = candidate["id"]
@@ -185,7 +192,7 @@ def validate(document, *, expected_engine_revision=None, expected_inputs_sha256=
         match = pattern.fullmatch(token)
         require(match is not None, "invalid candidate identity")
         prefix, sz, z, sx, x, index = match.groups()
-        expected_prefix = query["kind"] + ("-control" if query["kind"] in ("horizon", "coverage") else "")
+        expected_prefix = query["kind"] + ("-control" if kind in CONTROLS else "")
         require(prefix == expected_prefix, "control and discovery kinds must remain distinct")
         require(not (sz == "n" and z == "0") and not (sx == "n" and x == "0"),
                 "negative zero cell identity refused")
@@ -208,19 +215,27 @@ def validate(document, *, expected_engine_revision=None, expected_inputs_sha256=
         require(abs(pose["x"]) * 1000 + 500 <= HORIZONTAL_MM and
                 abs(pose["z"]) * 1000 + 500 <= HORIZONTAL_MM, "pose outside horizontal domain")
         require(lo + 0.5 <= pose["y"] <= hi - 0.5, "eye clearance outside vertical span")
-        if query["kind"] in ("horizon", "coverage"):
+        if kind == "deep-interior":
+            require(ax == cell_x * 4000 and az == cell_z * 4000 and
+                    ay == (lo // 4 + index) * 4000, "interior lattice identity mismatch")
+            require([pose[c] for c in "xyz"] == [ax / 1000, ay / 1000, az / 1000],
+                    "interior eye must be at its anchor")
+            require(ay + 12000 <= hi * 1000, "interior roof outside vertical span")
+            require(pose["yaw"] in (0, 90, -180, -90) and pose["pitch"] == 0,
+                    "interior sightline must be level and cardinal")
+        elif kind in CONTROLS:
             if control_anchor_y is None:
                 control_anchor_y = ay
             require(ay == control_anchor_y, "controls must share one terrain anchor height")
             i = index
-            require(cell_z == cell_x == 0 and i < (4 if query["kind"] == "horizon" else 5),
+            require(cell_z == cell_x == 0 and i < {"horizon": 4, "coverage": 5, "horizon-16km": 1}[kind],
                     "invalid control identity")
             require([ax, az] == query["origin_mm"] and
                     pose["x"] == ax / 1000 and pose["z"] == az / 1000,
                     "control must stay at query origin")
             require(pose["yaw"] == (0, 90, -180, -90, 45)[i] and
                     pose["pitch"] == (-20 if i == 4 else 0), "control direction mismatch")
-            require(pose["y"] == ay / 1000 + (80 if i == 4 else 1.8),
+            require(pose["y"] == ay / 1000 + (80 if i == 4 or kind == "horizon-16km" else 1.8),
                     "control height offset mismatch")
         else:
             require(ax % 4000 == ay % 4000 == az % 4000 == 0, "feature anchor off 4 metre lattice")
