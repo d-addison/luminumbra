@@ -420,6 +420,7 @@ jobs:
           path: |
             build/release/ctest.junit.xml
             build/release/qualification-capture.json
+            build/release/qualification-git-status.trace
           if-no-files-found: error
           retention-days: 30
       - name: Upload test evidence
@@ -807,6 +808,7 @@ jobs:
           path: |
             build/release/ctest.junit.xml
             build/release/qualification-capture.json
+            build/release/qualification-git-status.trace
           if-no-files-found: error
           retention-days: 30
       - name: Upload test evidence

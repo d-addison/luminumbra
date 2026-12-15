@@ -2386,9 +2386,9 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
             "changes": "80fdf93700540ec94229a6e410156b2ab3239132308031d6282d69e116a4ba14",
             # The ccache report runs its setup-python call as its own single-command step, and the
             # standalone Python contracts always run in the required companion job.
-            "windows-msvc": "5c0a83988e8a4e3d43e8669fe7c74894aebb8d1acaf9813ea1edb08519308477",
+            "windows-msvc": "45ce3d8c18869e11940eb8eca8b1165f77813558f1fee782b0000da7ca553dcc",
             "windows-msvc-python-contracts": "510b04629ba8e05be91adc842eddac9ad81bc1d9294cdc34fd1050fd3a85082b",
-            "windows-ucrt64": "c0973b94a899822837391298d018a26353e82a12a2455b6d8026df0324967669",
+            "windows-ucrt64": "d38360ebd7fce267440a354a8762301476b949fd6a5604274591238cdc94bc45",
             "windows-msvc-result": "a2ead7b5f6a4970b6b7363feec2897f4e8d5623854471df24bb52737887bbc60",
             "windows-ucrt64-result": "04e353e2a30c70db417b88c84f22fcb2aeec0c3c2b4ea5b958dd645c68bd94cb",
         }
@@ -2396,6 +2396,18 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
         self.assertEqual(set(actual), set(expected))
         for name, digest in expected.items():
             self.assertEqual(hashlib.sha256(actual[name].encode()).hexdigest(), digest, name)
+
+    def test_windows_qualification_upload_retains_the_git_status_trace_on_refusal(self):
+        windows = jobs(self.workflows["windows-build.yml"])
+        for lane in ("windows-msvc", "windows-ucrt64"):
+            with self.subTest(lane=lane):
+                blocks = steps(windows[lane])
+                bind = next(step for step in blocks if step.startswith("      - name: Bind manual qualification evidence\n"))
+                upload = next(step for step in blocks if step.startswith("      - name: Upload manual qualification evidence\n"))
+                self.assertLess(blocks.index(bind), blocks.index(upload))
+                self.assertIn("always()", value(upload, "if", 8))
+                self.assertEqual(value(upload, "if", 8), value(bind, "if", 8))
+                self.assertIn("build/release/qualification-git-status.trace", value(upload, "path", 10).splitlines())
 
     def test_bash_uses_git_installation_and_falls_back_when_unavailable(self):
         with patch.object(shutil, "which", return_value=None):
@@ -7619,7 +7631,10 @@ def windows_python_boundary_violations(workflow):
                 if assigned and assigned[1] != SELECTED_PYTHON_VARIABLE:
                     normalized.add(assigned[1])
                     continue
-                if re.match(rf"(?:export\s+)?{SELECTED_PYTHON_VARIABLE}=", line):
+                assignment = re.match(r"(?:export\s+)?(\w+)=", line)
+                if assignment:
+                    normalized.discard(assignment[1])
+                if assignment and assignment[1] == SELECTED_PYTHON_VARIABLE:
                     found.append(f"{where}: rebinds {SELECTED_PYTHON_VARIABLE}, which CMake must keep as the native path")
                 elif re.search(r"cygpath\b", line) and re.search(r"(?i)python", line):
                     found.append(f"{where}: interpreter conversion must be NAME=\"$(cygpath -u \"$CI_PYTHON_EXECUTABLE\")\"")
@@ -7630,7 +7645,11 @@ def windows_python_boundary_violations(workflow):
                         found.append(f"{where}: unquoted interpreter variable {name}")
                 if NORMALIZED_PYTHON_COMMAND.match(line):
                     continue
-                for name, quoted in selected_python_command_variables(line):
+                commands = list(selected_python_command_variables(line))
+                if binding and re.search(r"\s+tools/ci/\w+\.py(?:\s|$)", line) and (
+                        not commands or commands[0][0] not in normalized):
+                    found.append(f"{where}: CI script does not use the normalized selected interpreter")
+                for name, quoted in commands:
                     if not re.search(r"(?i)python", name):
                         continue
                     if name == SELECTED_PYTHON_VARIABLE:
@@ -7811,6 +7830,13 @@ class WorkflowWindowsPythonBoundaryPolicyTests(unittest.TestCase):
                                     "unquoted interpreter variable CI_PYTHON_BASH"),
             "different variable": (self.windows.replace(invoke, '"$OTHER_PYTHON" -I -B tools/ci/check_ctest_junit.py', 1),
                                    "not the normalized"),
+            "PATH interpreter": (self.windows.replace(invoke, 'python -I -B tools/ci/check_ctest_junit.py', 1),
+                                 "does not use the normalized"),
+            "fixed interpreter path": (self.windows.replace(invoke, '"/somewhere/python.exe" -I -B tools/ci/check_ctest_junit.py', 1),
+                                       "does not use the normalized"),
+            "normalized variable rebound": (self.windows.replace(normalize, normalize +
+                                              '          CI_PYTHON_BASH="/somewhere/python.exe"\n', 1),
+                                           "not the normalized"),
             "different conversion": (self.windows.replace('cygpath -u "$CI_PYTHON_EXECUTABLE"', 'cygpath -u "$OTHER_PYTHON"', 1),
                                      "interpreter conversion"),
         }
@@ -7896,8 +7922,20 @@ class WorkflowWindowsPythonBoundaryPolicyTests(unittest.TestCase):
         work = root / "work dir"
         (work / "build/local-check-contracts").mkdir(parents=True, exist_ok=True)
         (root / "runner temp").mkdir(exist_ok=True)
-        prelude = "cygpath() { printf '%s\\n' \"$2\"; }\ncmake() { :; }\nctest() { :; }\n"
-        values = dict(os.environ, CI_PYTHON_EXECUTABLE=interpreter.as_posix(),
+        prelude = r"""cygpath() {
+  if [[ "$#" != 2 ]]; then return 1; fi
+  if [[ "$2" == "$CI_PYTHON_EXECUTABLE" ]]; then
+    if [[ "$1" != -u ]]; then return 1; fi
+    printf '%s\n' "$BASH_TEST_PYTHON"
+  else
+    printf '%s\n' "$2"
+  fi
+}
+cmake() { :; }
+ctest() { :; }
+"""
+        values = dict(os.environ, CI_PYTHON_EXECUTABLE=r"C:\Program Files\Python 3.14.8 x64\python.exe",
+                      BASH_TEST_PYTHON=interpreter.as_posix(),
                       PYTHON_LOG=(root / "python calls.log").as_posix(),
                       RUNNER_TEMP=(root / "runner temp").as_posix(),
                       GITHUB_PATH=(root / "github path").as_posix(),
