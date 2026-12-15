@@ -420,6 +420,26 @@ supports for this quadruped gait and a grip for item use. Reject a required
 missing binding at validation. Omit unrelated optional capabilities. Derived
 virtual roles do not consume extra LMS2 joint indices.
 
+**Socket frames (proposed).** Every socket is a right-handed frame in metres
+with no scale. +Z points along the socket's working direction and +Y is its
+up side, matching glTF's +Z front and Y-up asset basis. A held item's matching
+socket uses the same convention, so attaching aligns the two frames exactly.
+
+| Socket | Origin | +Z | +Y |
+| --- | --- | --- | --- |
+| Grip | Centre of the primary hand's grip contact on the handle | Toward the muzzle, blade tip or working end | Toward the top of the item (thumb side) |
+| Support hand | Centre of the support hand's contact | Same as grip | Same as grip |
+| Sight | Eye point at the intended eye relief | Line of sight | Up in the sight picture |
+| Item origin | Item pivot used for holstering, dropping and storage | Item front | Item up |
+| Shield | Centre of the forearm strap | Away from the bearer, out of the face | Toward the top edge |
+| Carry | Contact point on the carrier, such as a back, hip or shoulder | Carrier forward | Carrier up |
+| Seat | Hip point on the seat surface | Seat forward | Seat up |
+| Stirrup | Centre of the foot tread | Mount forward | Up |
+| Attachment | Centre of the mounting interface | Out of the mounting face | Toward the host's up side |
+
+Lock these with `luminumbra.body_rig.v1`. Validation refuses non-orthonormal
+or scaled socket frames.
+
 Compile **authority geometry** as quantized rest chains, limits, sockets,
 motion envelopes, collision and gait data with a separately pinned digest.
 A headless host can evaluate this compact pose without a mesh. Keep the
@@ -993,13 +1013,12 @@ Do not regenerate expected results in CI.
 | An active ragdoll disagrees with the visible contact | Match proxy landmarks and drive masks, limit visual divergence and show authoritative overlays in review captures. |
 | Producer clearance or a preferred clip is unavailable | Keep all four body plans usable with generated fixtures. Qualify optional content independently after licence approval. |
 
-## Open owner decisions {#body-owner-choices}
+## Owner decisions {#body-owner-choices}
 
-Only the following product policies remain open. Recommendations define
-review fixtures pending the owner's selection. They do not authorize
-implementation or asset distribution.
+The owner selected every recommendation below on December 14, 2026. They set
+the default fixtures. They do not authorize asset distribution.
 
-| Decision | Options | Recommendation and consequence |
+| Decision | Options | Selected and consequence |
 | --- | --- | --- |
 | Default feel for an unconfigured composed game | Balanced, Agile or Milsim | **Balanced.** Preserve immediate response while leaving room for stricter and faster servers. Keep all three CI oracles. |
 | Default scheme when Melee is enabled without a mode choice | Directional, five-way or light/heavy | **Directional.** Exercise the full steering and interrupt model on the main fixture. Expose the other two as equally supported server choices. |
