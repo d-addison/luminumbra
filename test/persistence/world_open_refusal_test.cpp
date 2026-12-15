@@ -1643,6 +1643,35 @@ TEST_F(WorldOpenRefusal, CurrentServerBootKeepsLoadedAuthorityAndSkipsWaterSettl
     EXPECT_EQ(DiskBytes(save), expected);
 }
 
+TEST_F(WorldOpenRefusal, RefusedServerBootReleasesItsSessionAndAllowsAFreshBoot) {
+    // Every refused boot tears down the session it built, as the world-open refusals
+    // already do; a refused runner never exposes a half-built session to its caller.
+    Write(root / "data/common/systems.json",
+          R"({"sim":{"active_regions":{"enabled":false},"water_high_res":{"enabled":false}}})");
+    Server::ServerWorldRunnerConfig config;
+    config.root_path = RootString();
+    config.world_id = "fixture";
+    config.surface_radius = 0;
+    config.collision_radius = 0;
+    const auto before = DiskBytes(root);
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        SCOPED_TRACE(attempt);
+        auto refused_config = config;
+        refused_config.weather_schedule = std::make_shared<const Systems::WeatherSchedule>();
+        Server::ServerWorldRunner refused(refused_config);
+        EXPECT_FALSE(refused.Boot());
+        EXPECT_EQ(refused.GetBootError(), "Invalid weather schedule");
+        EXPECT_EQ(refused.Session(), nullptr);
+        EXPECT_EQ(DiskBytes(root), before);
+    }
+    Server::ServerWorldRunner runner(config);
+    ASSERT_TRUE(runner.Boot()) << runner.GetBootError();
+    ASSERT_NE(runner.Session(), nullptr);
+    EXPECT_EQ(runner.Session()->GetLastLoadedChunkCount(), 1u);
+    runner.Shutdown();
+    EXPECT_EQ(runner.Session(), nullptr);
+}
+
 TEST_F(WorldOpenRefusal, ServerWaterCursorBindsEveryHashCaptureAndSurvivesReload) {
     Write(root / "data/common/systems.json",
           R"({"sim":{"active_regions":{"enabled":false},"water_high_res":{"enabled":false}}})");

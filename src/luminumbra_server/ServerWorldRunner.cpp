@@ -263,9 +263,8 @@ bool ServerWorldRunner::Boot() {
     // optional worker-count override (LUMINUMBRA_JOB_WORKERS). The
     // streamed-chunk world_hash is INVARIANT to worker count (hashes are computed
     // after a full streaming quiesce), so this is a pure scheduling knob: the
-    // replay gates set it to 1 to minimize the headless server's known
-    // intermittent shutdown/streaming race (documented in ) without
-    // touching the hash. Unset => one worker per hardware thread (production).
+    // replay gates set it to 1 to keep their runs serial without touching the
+    // hash. Unset => one worker per hardware thread (production).
     if (const auto workers = Core::ReadEnvironment("LUMINUMBRA_JOB_WORKERS")) {
         m_jobSystem.startup(static_cast<std::size_t>(std::strtoul(workers->c_str(), nullptr, 10)));
     } else {
@@ -279,6 +278,19 @@ bool ServerWorldRunner::Boot() {
         m_jobSystem.shutdown();
         return false;
     }
+    // Every refusal from here on releases the partially built session before the
+    // worker pool, so a refused runner never exposes a half-built session or keeps
+    // workers alive; only a completed boot disarms it.
+    struct BootRollback {
+        ServerWorldRunner& runner;
+        bool armed = true;
+        ~BootRollback() {
+            if (armed) {
+                runner.m_session.reset();
+                runner.m_jobSystem.shutdown();
+            }
+        }
+    } boot_rollback{*this};
     m_session = std::make_unique<world::GameSession>(m_continuationOptions);
     if (m_continuationOptions.owner_continuation) {
         m_session->ConfigureOwnerContinuation(m_avatars,
@@ -649,6 +661,7 @@ bool ServerWorldRunner::Boot() {
             return false;
         }
     }
+    boot_rollback.armed = false;
     m_booted = true;
     return true;
 }
