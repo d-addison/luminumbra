@@ -552,6 +552,28 @@ void PrintMeasurement(int run,
     std::cout << "WaterfallSiteSheetGl " << output.dump() << std::endl;
 }
 
+// Per-site checks on a finished measurement; split out to keep RunScenario readable.
+void ExpectHealthySheet(const SiteMeasurement& data) {
+    EXPECT_GE(data.ticks_advanced, static_cast<std::uint64_t>(kTickCount));
+    EXPECT_GT(data.ticked_diagnostic.sheet_draws, 0U);
+    EXPECT_GT(data.sheet_pixel_coverage, 0U);
+    EXPECT_GT(data.pool_pixel_coverage, 0U);
+    for (const auto& sample : data.ticked_depths)
+        EXPECT_TRUE(sample.water_grid);
+    // The lip and channel on both sides carry renderable water. A thin
+    // landing can be shallower than the water mesher's five centimetres.
+    for (const auto sample : {0u, 1u, 3u})
+        EXPECT_GT(data.ticked_depths[sample].depth, 0.05f);
+    const auto& landing = data.ticked_depths[2];
+    EXPECT_NEAR(
+        data.ticked_diagnostic.foot_y, std::max(landing.terrain_y, landing.surface_y), 0.15f);
+    const auto& crest = data.ticked_depths[0];
+    const float supported_y =
+        crest.water_grid ? std::max(crest.terrain_y, crest.surface_y) : crest.terrain_y;
+    EXPECT_NEAR(data.ticked_diagnostic.top_y, supported_y, 0.15f);
+    EXPECT_EQ(data.flags, WATERFALL_SHEET_HEALTHY);
+}
+
 void RunScenario(int run, std::array<SiteMeasurement, 2>& results, SiteCensus& census) {
     TestSupport::ScopedTempFile temporary("waterfall-sheet-", ".root");
     const auto root = temporary.Path().parent_path();
@@ -693,24 +715,7 @@ void RunScenario(int run, std::array<SiteMeasurement, 2>& results, SiteCensus& c
         EXPECT_EQ(data.crest_depth_by_tick.size(), kDepthTicks.size());
         EXPECT_TRUE(data.artifacts_written) << "Could not write waterfall coverage artifacts";
         EXPECT_FALSE(session.GetRegionSchedulerFault().has_value());
-        EXPECT_GE(data.ticks_advanced, static_cast<std::uint64_t>(kTickCount));
-        EXPECT_GT(data.ticked_diagnostic.sheet_draws, 0U);
-        EXPECT_GT(data.sheet_pixel_coverage, 0U);
-        EXPECT_GT(data.pool_pixel_coverage, 0U);
-        for (const auto& sample : data.ticked_depths)
-            EXPECT_TRUE(sample.water_grid);
-        // The lip and channel on both sides carry renderable water. A thin
-        // landing can be shallower than the water mesher's five centimetres.
-        for (const auto sample : {0u, 1u, 3u})
-            EXPECT_GT(data.ticked_depths[sample].depth, 0.05f);
-        const auto& landing = data.ticked_depths[2];
-        EXPECT_NEAR(
-            data.ticked_diagnostic.foot_y, std::max(landing.terrain_y, landing.surface_y), 0.15f);
-        const auto& crest = data.ticked_depths[0];
-        const float supported_y =
-            crest.water_grid ? std::max(crest.terrain_y, crest.surface_y) : crest.terrain_y;
-        EXPECT_NEAR(data.ticked_diagnostic.top_y, supported_y, 0.15f);
-        EXPECT_EQ(data.flags, WATERFALL_SHEET_HEALTHY);
+        ExpectHealthySheet(data);
         EXPECT_EQ(glGetError(), GL_NO_ERROR);
     }
     world_system->wait_for_streaming_jobs();
