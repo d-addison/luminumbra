@@ -1,4 +1,5 @@
 #include "ModeHelpers.h"
+#include "luminumbra_common/ai/DistantPolicy.h"
 
 #include <cstdint>
 #include <cstdlib>
@@ -81,10 +82,13 @@ Luminumbra::Net::HelloMsg RuntimeHelloFrom(const ServerCliOptions& options) {
         if (!ReadPresetInput(
                 options, root / "worlds/atlas/presets" / (options.preset + ".json"), source))
             return hello;
-        const auto preset = Luminumbra::world::LoadTerrainPresetFromJson(
+        std::shared_ptr<const luminumbra::ai::DistantPolicy> policy;
+        const auto preset = luminumbra::ai::DistantPolicy::LoadSessionPreset(
             Luminumbra::world::ResolveEffectivePreset(
                 source, Luminumbra::world::TerrainPresetUse::NewWorld),
-            root / "data");
+            root / "data",
+            session.ActiveRegionsEnabled(),
+            policy);
         hello.preset_content_hash = preset.preset_content_hash;
     } catch (const nlohmann::json::exception&) {
         // Join and soak clients have no prior world validation. Keep the empty
@@ -257,8 +261,9 @@ ReplayRunnerConfigFrom(const ServerCliOptions& options,
         // an arbitrary hash or rewrite an explicit selector to obtain a match.
         for (const auto use : {TerrainPresetUse::Historical, TerrainPresetUse::NewWorld}) {
             const auto resolved = Luminumbra::world::ResolveEffectivePreset(source, use);
-            const auto preset =
-                Luminumbra::world::LoadTerrainPresetFromJson(resolved, root / "data");
+            std::shared_ptr<const luminumbra::ai::DistantPolicy> policy;
+            const auto preset = luminumbra::ai::DistantPolicy::LoadSessionPreset(
+                resolved, root / "data", identity_session.ActiveRegionsEnabled(), policy);
             if (preset.ok &&
                 Luminumbra::Replay::ConfigurationMatches(
                     header,

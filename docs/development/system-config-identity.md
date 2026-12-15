@@ -33,9 +33,9 @@ parameter emits its `SysParam` id as u8, then a scalar type tag and little-endia
 After the registry slots, v4 appends these fixed-width little-endian values without
 padding: finite hydrology (u8, 0 or 1), rain scale (i32, modulo-2^32 representation), region
 work limit (u64), hold ticks (u32), reduced cadence shift (u8) and authority-rules
-revision (u32, 17 in both region modes). All six values are included even when their
+revision (u32, 18 with active regions, 17 otherwise). All six values are included even when their
 associated feature is disabled. No float conversion loses adjacent integer values.
-The enabled defaults append `0119000000ffffffffffffffff1e0000000111000000`.
+The enabled defaults append `0119000000ffffffffffffffff1e0000000112000000`.
 The explicit historical revision-3 encoder starts with `system-config:v3:` and ends with
 `0119000000ffffffffffffffff1e00000001`, without an appended revision integer.
 Next comes ASCII `calendar-epoch:v1:`, followed by five little-endian u32 values:
@@ -54,7 +54,7 @@ and reproduction integers would lose adjacent values if converted to binary32. S
 zeros remain distinct. FNV-1a uses offset
 14695981039346656037 and prime 1099511628211, with unsigned 64-bit wraparound. The result
 is 16 lowercase hex digits emitted without locale formatting. Shipped defaults serialize
-to **359 bytes → `76ed4b4f10779f45`** for revision 17 with active regions enabled.
+to **359 bytes → `c77b015c7d1db61a`** for revision 18 with active regions enabled.
 The final 20 bytes are ASCII `regional-cadence:v1:`, appended after the calendar
 only for enabled configurations at revision 9 or later. This distinguishes the earlier enabled
 revision-9 profile (**339 bytes → `bf48b15682a969bd`**) before elapsed consumers
@@ -79,7 +79,7 @@ Wildlife recreated from runtime spawn requests still represents new incarnations
 
 The planned plant field inventory and ecology projection inventory in
 `docs/distant-world.md` describe the broader activation. Admitted creatures use
-the canonical snapshot for `ecology:v3` under `kAuthorityRulesRevision` 17.
+the canonical snapshot for `ecology:v3` since revision 17.
 See `docs/creature-entities.md` for the implemented scope. The planned
 `plant:v2` envelope remains unselected.
 
@@ -97,7 +97,7 @@ still requires a boot contract supplying its stable IDs and cursor.
 Regional foliage pages, plant ownership and water continuation use the existing
 identity slots. Enabled active regions select fixed-tick regional water in production.
 These consumers add no configuration field or mutable-state hash binding.
-Revisions 10 through 17 change the rules identity as described below.
+Revisions 10 through 18 change the rules identity as described below.
 Persistence resource limits and autosave intervals remain outside the simulation identity.
 
 `GameSession` supplies the current finite-hydrology boolean, signed rain scale, all
@@ -128,8 +128,8 @@ Deliberate exclusions from the setter audit:
   locate content, and required-client-asset lists validate client files; neither is a
   simulation rule value. Worldgen content is bound separately by the preset identity below.
 
-The current encoder selects authority-rules revision 17 in both region modes so admission can distinguish
-compiled authority rules as well as configured values. It retains the resolved
+The encoder selects authority-rules revision 18 with active regions and 17
+otherwise. Admission distinguishes compiled rules and configured values. It retains the resolved
 calendar that the admission identity already folds in. The shipping identity
 changed from `49f694fd70645bcc` to the revision-4 value `2f2a9405252345a8` when the revision
 field was added, and revision 5 (regional scent eligibility, advancement and persistence rules)
@@ -177,17 +177,18 @@ Revision 17 covers persistent creature ownership, regional travel and promotion,
 and the full persistent ecology projection. Admission rejects revision-16 peers
 and replays (`2f9b14f07886cb10` enabled, `5fd11664db9fcaad` off).
 
+`kAuthorityRulesRevision` 18 adds strict distant species and population admission for active
+regions. Enabled sessions reject revision-17 peers and recordings
+(`76ed4b4f10779f45`). Disabled sessions retain revision 17.
+
 Current enabled configurations retain the regional cadence suffix and identify as
-`76ed4b4f10779f45`. Off configurations identify as `55226f4e073e8f0c`.
+`c77b015c7d1db61a`. Off configurations identify as `55226f4e073e8f0c`.
 Replay boot capture uses the same effective revision selector. Earlier enabled
 identities, including revision-9 cadence identity `c1cfd4e42aa58f8d`, and off
 revision-8 identity `bafe22eabc5fc385` refuse peer and replay admission before
-advancement. Historical replay parsing remains available for inspection. Existing
-save readers retain their validation and resume admitted saves under current rules;
-no historical simulation lane or save converter is introduced. World-state,
-water, save-format and replay checkpoint encodings remain unchanged. Existing
-MSVC Windows saves can therefore resume with corrected generation for new chunks;
-the authority revision does not add a save migration or a save rejection path.
+advancement. Historical replay parsing remains available for inspection. Older regional saves
+without a creature binding validate the roster against the resolved policy
+before adoption. Bound ledgers also require matching content on reload.
 
 The current vectors in `SystemConfig_test.cpp` cover the complete encoding
 (339 bytes off, 359 bytes enabled): the 297-byte registry/session prefix with the
@@ -306,8 +307,9 @@ additional files; `brain` and `genome_ranges` are inline blocks.
 
 The species loader parses the bytes supplied by the manifest reader. Its immutable
 registry is retained in `WorldgenDependencySnapshot` and adopted by GameSession
-on both create and load, without reopening the files. Invalid JSON warns and skips
-that entry, preserving compiled fallback behavior while still binding its bytes.
+on both create and load, without reopening the files. The general registry warns and
+skips malformed entries. Active-region sessions validate species strictly
+during the same read and refuse malformed or duplicate species.
 A present unreadable species input, non-directory species path or enumeration
 failure refuses resolution without publishing an identity. The runtime world is
 not replaced on this refusal. The registry reports directory-open, entry-status and
@@ -316,6 +318,13 @@ no files and leaves existing entries unchanged. Loader exceptions are contained
 within the registry, including for client metadata callers. Registry order uses
 the same generic UTF-8 filename order, including when native UTF-16 path order
 would differ.
+
+An authored `data/common/sim/distant_policy.json` in an active-region
+session extends the 16-digit preset hash with `:distant-v1:` and three
+16-digit checksums for the canonical policy, captured species manifest and
+population limits. See [Distant policy](@ref distant-creature-policy)
+for the schema and ledger binding. Without that document the authority
+revision fixes the compiled defaults and the preset manifest binds species.
 
 The same string continues through protocol-v4 Hello, replay-header-v3 (or v4 for
 elided diagnostic suffixes), server modes and NetworkedSessionDriver. Hello v4
@@ -407,9 +416,9 @@ are refused before playback when the runtime resolves species records, just like
 the earlier expansion from JSON-only to biome/structure dependencies. This is
 symmetric: older engines also refuse the expanded hash. Versions 1/2 remain
 unsupported. A dependency-free installation with no species directory has no
-additional records and retains its former identity. Existing v0.3.0-format saves
-adopt the loading installation's species definitions, as they already adopt
-current biome/structure dependencies; they do not store this session content hash.
+additional records and retains its former identity. Unbound v0.3.0-format saves
+adopt the loading installation's species definitions after roster validation.
+Bound saves retain the separate creature identity in the regional ledger.
 The optional historical `presetIdentity` metadata check remains a distinct frozen
 preset JSON check and is unchanged. No save migration or container-version change
 is introduced; pre-v0.3.0 format refusals remain unchanged.
@@ -461,7 +470,7 @@ Capturing shipping-default absolute hashes still requires native runs.
 
 ## Water scheduling and peer refusal
 
-Authority rules revision 17 retains the current configuration identity encoding and
+Authority rules revision 18 retains the current configuration identity encoding and
 its existing raw global water-scheduler cursor binding. Nonzero cursors contribute
 the existing water-cursor suffix to streamed world and water hashes; regional
 chunk captures also include the raw cursor in their established regional

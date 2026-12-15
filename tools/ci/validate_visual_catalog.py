@@ -53,7 +53,7 @@ PERFORMANCE_REQUIREMENTS = {
         {"id": "small_asset_refresh_seconds", "statistic": "profile", "operator": "<", "target": 5}]},
 }
 # Runtime selectors that produce no visual output and therefore have no catalog row.
-NON_VISUAL_SELECTORS = frozenset({"forced_crash", "perf_lever_timing"})
+NON_VISUAL_SELECTORS = frozenset({"forced_crash", "perf_lever_timing", "storm_reload_smoke"})
 REPORT_ONLY = {"scope": "report_only", "profile_count": 0, "metrics": []}
 STATISTICS = {"mean", "median", "p95", "p99", "min", "max"}
 
