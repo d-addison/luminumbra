@@ -1527,6 +1527,13 @@
       "source": "Luminumbra test fixtures"
     },
     {
+      "bytes": 5355,
+      "license": "MIT",
+      "path": "test/fixtures/fracture/make_fracture_fixture.py",
+      "sha256": "a969855f382fc597e506564a260d83366e7ccae0dda2832e5c40d64072f91266",
+      "source": "Luminumbra test fixtures"
+    },
+    {
       "bytes": 3340,
       "license": "MIT",
       "path": "test/fixtures/historical-defaults-off.json",
