@@ -53,9 +53,25 @@ struct FrameAudioState {
         rustleSite = rustleHandle ? site : 0;
     }
 
+    AudioEventHandle canopyHandle{};
+    std::uint64_t canopySite = 0;
+    void UpdateCanopy(IAudioManager& audio,
+                      const PartSound* sound,
+                      std::uint64_t site,
+                      std::size_t level,
+                      const glm::vec3& position,
+                      float wetness) {
+        if (canopyHandle && (!sound || site != canopySite))
+            audio.StopEvent(canopyHandle);
+        canopyHandle = sound ? audio.PlayPart(*sound, site, level, position, wetness) : 0;
+        canopySite = canopyHandle ? site : 0;
+    }
+
     // Stop owned loops before forgetting their flags. Null audio needs only the state reset.
     void Reset(Luminumbra::Client::IAudioManager* audioManager = nullptr) {
         if (audioManager) {
+            if (canopyHandle)
+                audioManager->StopEvent(canopyHandle);
             if (rustleHandle)
                 audioManager->StopEvent(rustleHandle);
             if (rainOn)

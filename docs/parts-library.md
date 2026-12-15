@@ -75,6 +75,54 @@ checks both ears on the first mix, LOD continuity, wetness, biome response,
 overload in both submission orders, complete allocation-free callbacks,
 missing clips and replay hashes with playback disabled.
 
+## Canopy qualification {#parts-canopy}
+
+A tree uses a separate `luminumbra.canopy.v1` document and a reviewed SHA-256
+of its exact bytes. The example is `test/fixtures/world_content/canopy.json`.
+Keep this extension outside the closed kit ZIP. The content owner supplies
+the pin, the admitted Atlas kit and its sound table to `Canopy::Compile`,
+then passes the result to `RenderPipeline::set_canopy` before startup.
+A binding covers one species and replaces geometry under the existing trunk,
+branches and leaves placement and material keys. The default tree pack stays
+active until a replacement is supplied.
+
+For each delivery the producer supplies the following inputs.
+
+- Provide leaf-preserving GLBs for each role at levels 0 through 2 with
+  common coordinates, root at local Y zero, compatible UVs, opacity and
+  materials, and the corresponding proxy geometry. Validate the GLBs under
+  the static profile and process each into `<role stem>_<level>.lmesh`.
+  Record full-tree triangle counts and maximum deviation in metres.
+  The mesh digest covers each role's vertex bytes followed by its 32-bit
+  indices in trunk, branches, leaves order. Lum measures the indices again.
+  The caps are 12,000, 6,000 and 2,000 triangles, followed by a single quad.
+- Supply switch distances in metres, wind strength and a displacement
+  bound. At 1080 rows and a 60° vertical field of view, multiply deviation
+  by 540 times the square root of three and divide by switch distance.
+  Allow at most two pixels, including the wind bound at the static quad.
+- Supply `views.alpha` and its digest. Pack one unsigned byte per texel,
+  lower-left row first, at the specified square grid and tile resolution.
+  Use the full-sphere directions in `OctaImpostor.h`, a common orthographic
+  square of side twice the given radius, and the declared centre. Each
+  mesh bake must match every corresponding reference silhouette at IoU
+  0.90 or higher. Lum also checks adjacent masks in both directions for
+  overlap and projected displacement. Only the level 0 bake is retained.
+- Supply a tree rustle recording, its bank event and the matching pinned
+  part sound binding. One site keeps the same loop through all four levels.
+
+The pinned Atlas kit supplies a fern rustle binding and two generic test
+meshes. The canopy fixture borrows the binding, synthesizes PCM and builds
+an asymmetric tree and independent ray-cast masks locally. Its switches at
+28, 48 and 80 metres apply only to the fixture. Lum submits the nearer
+mesh levels first, then one cropped quad per far tree. Position and UV
+use the same crop, with a texel of filter margin. Run
+`world_content_kit_test` for admission and playback and `canopy_render_test`
+on software GL for bake, wind, history and submission checks. The latter
+renders 16,000 trees from ground, aerial and oblique poses at 256 × 256.
+It compares fragment shader invocations with the existing selector on the
+same assets where pipeline statistics are available. Repeat qualification
+with production inputs before enabling a replacement.
+
 ## Publish a production version
 
 1. Qualify the producer profile under #2246. Review the Atlas surface and

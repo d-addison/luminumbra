@@ -1,5 +1,7 @@
+#include "../rendering/canopy_fixture.h"
 #include "../support/ActiveRegionAcceptanceWorld.h"
 #include "../support/AllocationScope.h"
+#include "app/FrameAudioState.h"
 #include "app/WorldContentKit.h"
 #include "audio/MiniaudioManager.h"
 #include "audio/NullAudioManager.h"
@@ -186,6 +188,28 @@ TEST_F(PartAudio, FirstMixPositionsBothEars) {
         EXPECT_LT(Onset(output, nearEar), Onset(output, farEar));
         ASSERT_TRUE(manager.StopEvent(handle));
     }
+}
+
+TEST_F(PartAudio, CanopyKeepsOneLoopThroughBothSwitchDirections) {
+    const auto tree = CanopyTest::Load();
+    App::FrameAudioState audio;
+    for (float distance : {27.f, 28.f, 48.f, 80.f, 79.f, 47.f, 27.f}) {
+        const auto source = tree.source(siteBase, {0, 0, -1}, distance, true);
+        const auto previous = audio.canopyHandle;
+        const auto cursor = previous ? manager.VoiceFrames(previous) : 0;
+        audio.UpdateCanopy(manager, source.sound, source.site, source.level, source.position, 0);
+        ASSERT_NE(audio.canopyHandle, 0u);
+        if (previous) {
+            ASSERT_EQ(audio.canopyHandle, previous);
+            EXPECT_EQ(manager.VoiceFrames(previous), cursor);
+        }
+        const auto samples = Mix();
+        EXPECT_GT(Energy(samples, 0), 0);
+        EXPECT_GT(manager.VoiceFrames(audio.canopyHandle), cursor);
+        EXPECT_EQ(manager.SpatialSources().logical, 1u);
+    }
+    audio.Reset(&manager);
+    EXPECT_EQ(manager.SpatialSources().logical, 0u);
 }
 
 TEST_F(PartAudio, LodSwapKeepsHandleAndCursor) {

@@ -1095,6 +1095,13 @@ else()
     target_link_libraries(registry_ownership_test PRIVATE OpenGL::GL)
 endif()
 
+add_executable(canopy_render_test rendering/canopy_render_test.cpp)
+add_dependencies(canopy_render_test canopy_fixture)
+target_compile_definitions(canopy_render_test PRIVATE
+    KIT_FIXTURE_DIR="${kit_fixture_dir}" LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
+target_include_directories(canopy_render_test PRIVATE ../src ../src/luminumbra_client ../src/luminumbra_common)
+target_link_libraries(canopy_render_test PRIVATE gtest_main luminumbra_client ${OPENGL_LIBRARIES})
+
 # Finite reversed-Z precision and frustum coverage on a hidden GL 4.5 target.
 add_executable(reversed_z_depth_test rendering/reversed_z_depth_test.cpp)
 target_link_libraries(reversed_z_depth_test PRIVATE gtest_main luminumbra_client)
@@ -2895,6 +2902,7 @@ set(LUMINUMBRA_GTEST_TARGETS
     registry_ownership_test
     environment_brdf_test
     pass_context_test
+    canopy_render_test
     reversed_z_depth_test
     shader_reflection_test
     rhi_backend_test
@@ -2960,6 +2968,7 @@ set(LUMINUMBRA_GL_GTEST_TARGETS
     registry_ownership_test
     environment_brdf_test
     pass_context_test
+    canopy_render_test
     reversed_z_depth_test
     shader_reflection_test
     waterfall_visual_test

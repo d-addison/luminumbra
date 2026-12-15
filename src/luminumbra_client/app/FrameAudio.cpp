@@ -15,6 +15,7 @@
 #include "luminumbra_common/systems/WeatherSystem.h"
 #include "luminumbra_common/world/GameSession.h"
 #include "rendering/Camera.h"
+#include "rendering/Canopy.h"
 #include "rendering/RenderPipeline.h"
 #include "rendering/passes/FoliagePass.h"
 
@@ -139,6 +140,11 @@ void UpdateLivingWorldAudio(ClientAppContext& app,
                                            rustle.position.x, rustle.position.y, rustle.position.z))
                                      : 0.0f;
             audio.UpdateRustle(*audioManager, rustle.sound, rustle.site, rustle.position, wetness);
+            const auto tree = renderPipeline.canopy_source(pc);
+            const float treeWetness =
+                rain && tree.sound ? rain->PrecipitationAt(tree.position) : 0.f;
+            audio.UpdateCanopy(
+                *audioManager, tree.sound, tree.site, tree.level, tree.position, treeWetness);
             // Rain: tie ambient_rain to the live weather precipitation at the player
             // (hysteresis so it doesn't flutter at a storm-cell edge). Same field the foliage
             // growth reads.
