@@ -1625,10 +1625,10 @@
       "source": "Luminumbra test fixtures"
     },
     {
-      "bytes": 1160,
+      "bytes": 1593,
       "license": "MIT",
       "path": "test/fixtures/world_content/make_glbs.py",
-      "sha256": "a8e9f08f15d6637abee4fe5ab37378ea5921dff5b0b25410d61691744cf45a77",
+      "sha256": "a3ae1a3b26a25aafbcbc7d4ace0ebdafc132a5c7de71e31e8f81fab3f2c0b1ad",
       "source": "Luminumbra test fixtures"
     },
     {

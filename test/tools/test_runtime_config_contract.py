@@ -87,6 +87,32 @@ class CppExtractionTests(unittest.TestCase):
 
 
 class RuntimeConfigSourceContract(unittest.TestCase):
+    def test_capture_terrain_culling_switch_reaches_the_shared_culler(self):
+        client = ROOT / "src/luminumbra_client"
+
+        def source(path):
+            return compact_cpp((client / path).read_text(encoding="utf-8"))
+
+        config = cpp_block(source("core/RuntimeScenarioConfig.cpp"),
+                           "RuntimeScenarioConfigParseRuntimeScenarioConfig(")
+        self.assertIn('config.terrain_culling=!HasCommandLineFlag(argc,argv,"--no-terrain-culling");',
+                      config)
+        self.assertIn("renderPipeline.set_terrain_culling(scenario_config.terrain_culling);",
+                      self.client)
+        setter = cpp_block(source("rendering/RenderPipeline.h"), "voidset_terrain_culling(")
+        self.assertIn("m_hierarchicalCuller.enabled=enabled;", setter)
+        pipeline = source("rendering/RenderPipeline.cpp")
+        for submit in ("RenderPipeline::execute_stage_gbuffer(", "RenderPipeline::make_terrain_submitter("):
+            with self.subTest(submit=submit):
+                self.assertIn("m_hierarchicalCuller.CullHierarchical(", cpp_block(pipeline, submit))
+
+    def test_capture_manifest_records_live_detector_inputs(self):
+        manifest = compact_cpp((ROOT / "src/luminumbra_client/rendering/CaptureManifestLive.cpp")
+                               .read_text(encoding="utf-8"))
+        self.assertIn('{"terrain_culling",pipeline.terrain_culling_enabled()}', manifest)
+        self.assertIn('{"precipitation_particles",std::uint64_t(pipeline.live_precipitation_particle_count())}',
+                      manifest)
+
     def test_clock_authority_uses_registered_legacy_adapter(self):
         service = compact_cpp((ROOT / "src/luminumbra_common/persistence/WorldSaveService.cpp")
                               .read_text(encoding="utf-8"))
@@ -740,9 +766,10 @@ class RuntimeConfigSourceContract(unittest.TestCase):
         self.assertNotIn("ValidateWorldConfig(", preparation)
         self.assertIn("ValidateWorldConfigInputs(options.root_path,worldType,"
                       "options.required_assets)", preparation)
-        self.assertEqual(preparation.count("LoadTerrainPresetFromJson("), 1)
+        # The distant policy loader wraps the preset load so both share one parse.
+        self.assertEqual(preparation.count("DistantPolicy::LoadSessionPreset("), 1)
         self.assertLess(preparation.index("ResolveEffectivePreset(resolved,presetUse)"),
-                        preparation.index("LoadTerrainPresetFromJson(resolved,"))
+                        preparation.index("LoadSessionPreset(resolved,"))
         self.assertLess(preparation.index("if(!preset.ok)"),
                         preparation.index("prepared->ready=true"))
         self.assertNotIn("create_director", preparation)
