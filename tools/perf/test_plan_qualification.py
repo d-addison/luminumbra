@@ -1288,6 +1288,17 @@ class PlannerCliTests(MatrixTestBase):
         result = subprocess.run(command, capture_output=True, text=True, check=False)
         return result, out_dir / 'qualification-plan.json'
 
+    def test_recording_candidates_do_not_confirm_a_view(self):
+        candidates = json.loads((MATRIX_PATH.parent / 'recording-poses.json').read_text(encoding='utf-8'))
+        cells = [cell for cell in qm.cells(committed())
+                 if cell['kind'] == 'fixed_view' and cell['pose'] is None]
+        self.assertEqual(set(candidates), {cell['workload'] for cell in cells})
+        for cell in cells:
+            cell['pose'] = candidates[cell['workload']]
+            command = qm.build_command(cell, client='client', artifact='capture', root=ROOT, recording=True)
+            self.assertIn('--cam-pos', command)
+            self.assertEqual(qm.readiness(cell, ROOT)[0], 'unevaluated')
+
     def test_dry_run_writes_plan(self):
         result, path = self.run_planner()
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -1305,17 +1316,19 @@ class PlannerCliTests(MatrixTestBase):
                             for cell in unevaluated))
 
     def test_preset_fixture_plans_cover_every_cell_with_recipe_or_specific_blocker(self):
-        # Simulate acquisition of all pending inputs in a private matrix. Reusing a
-        # traversal here exercises command generation only and cannot qualify it.
         matrix = committed()
-        surface = next(w for w in matrix['workloads'] if w['id'] == 'surface-flight')
+        # Exercise v4 requests before canonical production scripts are bound.
+        scripts = ROOT / 'tools/perf/fixtures'
+        edit = self.write_text((scripts / 'edit.traversal').read_text(encoding='utf-8')
+                               + 'commit_and_bake 360\n', 'edit.traversal')
+        paths = {'cave-walk': scripts / 'far-cave-dense.traversal', 'edited-world-tour': edit}
         for workload in matrix['workloads']:
             if workload['kind'] == 'fixed_view':
                 workload.update(pose=workload['pose'] or POSE,
                                 pose_provenance='native-confirmed: synthetic fixture')
             elif workload['script'] is None:
-                workload.update(script=surface['script'], script_sha256=surface['script_sha256'],
-                                blocked_by=None)
+                path = paths[workload['id']]
+                workload.update(script=str(path), script_sha256=runner.file_sha256(path), blocked_by=None)
         fixture = self.write_text(json.dumps(matrix))
         expected_ids = {cell['id'] for cell in qm.cells(committed())}
         for preset, fps, limit in (('high', 120, 8.33), ('ultra', 120, 8.33), ('low', 60, 16.67)):
@@ -1350,9 +1363,11 @@ class PlannerCliTests(MatrixTestBase):
                         self.assertEqual((cell['state'], cell['reason']), ('ready', None))
                         self.assertEqual(command[command.index('--perf-profile') + 1], cell['profile'])
                         self.assertEqual(command[command.index('--capture-size') + 1], cell['display'])
-                        self.assertEqual(command[command.index('--render-benchmark-schema') + 1], 'v3')
+                        scripted = qm.scripted_kind(cell)
+                        self.assertEqual(command[command.index('--render-benchmark-schema') + 1],
+                                         'v4' if scripted else 'v3')
                         self.assertEqual(checker[checker.index('--graphics-preset') + 1], preset)
-                        self.assertIn('--enforce-floor', checker)
+                        self.assertIn('--require-checkpoint' if scripted else '--enforce-floor', checker)
                         self.assertIn(cell['artifact'], command)
                         self.assertIn(cell['artifact'], checker)
 

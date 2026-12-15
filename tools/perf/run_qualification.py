@@ -872,6 +872,7 @@ def run_cell(cell, matrix, *, client, out_dir, root, python, checker, timeout_se
                     traversal_evidence = {'sha256': digest, 'verified': False}
                 if problem:
                     return record('invalid', problem, artifact)
+                payload_text = payload.decode('utf-8')
                 traversal_path = work / 'workload.traversal'
                 runner.atomic_write(traversal_path, payload)
                 command[command.index('--traversal') + 1] = str(traversal_path)
@@ -950,6 +951,19 @@ def run_cell(cell, matrix, *, client, out_dir, root, python, checker, timeout_se
         unchanged = False
     if not unchanged:
         return record('invalid', 'capture evidence: checked hash mismatch', artifact)
+    if checked.returncode == 0 and matrix_lib.scripted_kind(cell):
+        # A hidden v4 observation is evidence for the fixture only. It must
+        # never produce a performance verdict or qualify the render floor.
+        try:
+            manifest = render_contract.traversal_manifest(payload_text)
+            if data['workload']['script'] != payload_text:
+                raise ValueError('capture script differs from snapshot')
+            checkpoint = data['workload']['checkpoint']
+            render_contract.validate_checkpoint(checkpoint, manifest, cell['warmup_frames'])
+        except (ValueError, KeyError, TypeError) as error:
+            return record('invalid', f'invalid checkpoint: {error}', artifact)
+        traversal_evidence['checkpoint'] = checkpoint
+        return record('unevaluated', 'fixture verified, hidden v4 timing unqualified', artifact)
     verdict = read_json_object(verdict_path)
     if checked.returncode in (0, FLOOR_FAILURE_EXIT):
         failed = checked.returncode == FLOOR_FAILURE_EXIT

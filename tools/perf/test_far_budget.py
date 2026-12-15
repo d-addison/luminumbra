@@ -584,7 +584,9 @@ class FarBudgetTests(unittest.TestCase):
             data.update(width=3840, height=1600, internal_width=3840, internal_height=1600)
             data['profile'].update(width=3840, height=1600)
             data['settings']['effective_render'].update(
-                width=3840, height=1600, window_mode='headless', window_visible=False)
+                width=3840, height=1600, window_mode='headless', window_visible=False,
+                graphics=dict(base_preset='high', preset_revision=4, saved_overrides={},
+                              session_overrides=dict(render_scale=1.0)))
             data['render_identity'] = render_contract.render_identity(data['settings'])
             template = far_capture()['far_world']['frames'][0]
             data['far_world'] = dict(diagnostics_binding=default_binding(), frames=[
@@ -595,6 +597,14 @@ class FarBudgetTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'headless'):
                 budget.render_budget.evaluate(data)
             cell = next(c for c in cells if c['world'] == world['id'] and c['workload'] == 'traversal')
+            if kind == 'cave':
+                # The rendering matrix checker must admit hidden checkpoint captures
+                # with the requested profile and preset, without granting a floor.
+                budget.validate_render_capture.validate(data, budget.Namespace(
+                    profile='quality', width=3840, height=1600, warmup_frames=2,
+                    workload_kind=kind, traversal=script, graphics_preset='high',
+                    qualified_renderer=matrix['renderer'], position=None, yaw=None, pitch=None,
+                    tod=None, fov=None, require_checkpoint=True))
             result = budget.evaluate(data, matrix, cell, world, script)
             self.assertEqual(result['state'], 'complete')
             self.assertEqual(result['verdict']['schema'], budget.HEADLESS_TIMING)
