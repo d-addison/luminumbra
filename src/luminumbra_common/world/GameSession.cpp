@@ -1,6 +1,7 @@
 #include "GameSession.h"
 #include "../ai/CreatureBrain.h"
 #include "../ai/CreaturePersistence.h"
+#include "../ai/DistantPolicy.h"
 #include "../components/CreatureComponents.h"
 #include "../components/CropLifecycleComponents.h"
 #include "../components/ForagingComponents.h"
@@ -16,6 +17,7 @@
 #include "Chunk.h"
 #include "FarWorldAuthorityProducer.h"
 #include "MarchingCubes.h"
+#include "StormReloadAccess.h"
 #include "SurfaceWorkBudget.h"
 #include "TerrainCollision.h"
 #include "TerrainSpawn.h"
@@ -625,13 +627,26 @@ struct GameSession::LoadedWorldState {
 
 namespace {
 bool AdmitSessionCreatures(const luminumbra::ai::CreatureSnapshot& roster,
-                           const luminumbra::ai::CreatureSpeciesRegistry* species,
+                           const luminumbra::ai::DistantPolicy* policy,
+                           ActiveRegionLedger* ledger,
                            std::string& error) {
+    if (ledger &&
+        (!ledger->creature_content().empty() || !roster.entities.empty() ||
+         (policy && policy->Authored())) &&
+        (!policy || !ledger->bind_creature_content(policy->Identity()))) {
+        error = "Saved distant policy, species or population identity mismatch.";
+        return false;
+    }
+    luminumbra::ai::DistantPopulation counts;
     for (const auto& record : roster.entities) {
         const auto& components = record.components;
         const auto id = components.at("Creature").at("data").at("species_id").get<std::uint16_t>();
-        if (species && species->size() && !species->Find(id)) {
-            error = "Corrupt creature authority: unknown species.";
+        const auto& owner = components.at("Region").at("data");
+        if (!policy || !policy->TryAdd(counts,
+                                       id,
+                                       owner.at("owner_x").get<std::int32_t>(),
+                                       owner.at("owner_z").get<std::int32_t>())) {
+            error = "Distant policy refused creature species or population limit.";
             return false;
         }
         if (components.at("Controller").at("data").at("physics_controlled").get<bool>()) {
@@ -1883,6 +1898,7 @@ struct GameSession::WorldPreparation {
     std::string error;
     WorldMetadata metadata;
     TerrainPresetLoadResult preset;
+    std::shared_ptr<const luminumbra::ai::DistantPolicy> policy;
     std::string preset_json;
     fs::path state_directory;
     LoadedWorldState loaded;
@@ -1916,7 +1932,7 @@ GameSession::WorldPreparationOptions GameSession::CaptureWorldPreparationOptions
             .transient_creation = false,
             .owner_continuation = m_continuationOptions.owner_continuation,
             .owner_world_seed = m_numericSeed,
-            .owner_preset_identity = m_presetContentHash,
+            .owner_preset_identity = m_presetContentHash.substr(0, 16),
             .owner_roster_count = m_ownerRosterCount,
             .owner_moving_anchor = m_ownerMovingAnchor,
             .owner_water_smoke = m_ownerWaterSmoke};
@@ -1967,11 +1983,13 @@ bool GameSession::AdoptPreparedWorld(const std::shared_ptr<WorldPreparation>& pr
         m_worldOpenError = "World preparation no longer matches session configuration.";
         return false;
     }
-    if (!prepared->create && !prepared->loaded.creatures.entities.empty()) {
-        const auto& species = prepared->state_only
-                                  ? m_speciesTable
-                                  : prepared->preset.params.worldgen_dependencies->species_table;
-        if (!AdmitSessionCreatures(prepared->loaded.creatures, species.get(), m_worldOpenError))
+    if (!prepared->create && options.active_regions) {
+        const auto& policy = prepared->state_only ? m_distantPolicy : prepared->policy;
+        auto& loaded = prepared->loaded;
+        if (!AdmitSessionCreatures(loaded.creatures,
+                                   policy.get(),
+                                   loaded.ledger ? &*loaded.ledger : nullptr,
+                                   m_worldOpenError))
             return false;
     }
     // Install before any durable creation writes or publication of replacement state.
@@ -3486,12 +3504,11 @@ GameSession::PrepareWorldCreation(const WorldPreparationOptions& options,
     // Both persisted and transient worlds adopt the parameters and identity of
     // these same resolved bytes. Explicit revision 1 remains authoritative.
     TerrainPresetLoadResult preset =
-        LoadTerrainPresetFromJson(resolved,
-                                  RuntimeRoot(options.root_path) / "data",
-                                  "<memory>",
-                                  World::ReadWorldgenSymlinkStatus,
-                                  World::ReadWorldgenFile,
-                                  stop);
+        luminumbra::ai::DistantPolicy::LoadSessionPreset(resolved,
+                                                         RuntimeRoot(options.root_path) / "data",
+                                                         options.active_regions,
+                                                         prepared->policy,
+                                                         stop);
     if (!preset.ok) {
         prepared->error = preset.errors.empty() ? "Invalid world preset." : preset.errors.front();
         for (const std::string& error : preset.errors) {
@@ -3656,6 +3673,12 @@ bool GameSession::AdoptCreatedWorld(WorldPreparation& prepared,
 
     // Adopt the registry parsed from the bytes bound into the session identity.
     m_speciesTable = preset.params.worldgen_dependencies->species_table;
+    m_distantPolicy = prepared.policy;
+    if (m_distantPolicy && m_distantPolicy->Authored() &&
+        !m_activeRegionLedger.bind_creature_content(m_distantPolicy->Identity())) {
+        m_worldOpenError = "Cannot bind distant policy to region ledger.";
+        return false;
+    }
 
     // wire weather-driven rain into the water solver when the
     // owner opted in (sim.hydrology_weather via SetWeatherRainEnabled). Explicit OFF =
@@ -3766,12 +3789,11 @@ GameSession::PrepareWorldLoad(const WorldPreparationOptions& options,
     const fs::path worldPath = options.save_root / "worlds/saves" / worldId;
     // Generate from the same canonical bytes whose saved identity was verified.
     TerrainPresetLoadResult preset =
-        LoadTerrainPresetFromJson(nlohmann::json::parse(saved.preset_json),
-                                  RuntimeRoot(options.root_path) / "data",
-                                  "<memory>",
-                                  World::ReadWorldgenSymlinkStatus,
-                                  World::ReadWorldgenFile,
-                                  stop);
+        luminumbra::ai::DistantPolicy::LoadSessionPreset(nlohmann::json::parse(saved.preset_json),
+                                                         RuntimeRoot(options.root_path) / "data",
+                                                         options.active_regions,
+                                                         prepared->policy,
+                                                         stop);
     if (!preset.ok) {
         prepared->error = preset.errors.empty() ? "Invalid world preset." : preset.errors.front();
         for (const std::string& error : preset.errors) {
@@ -3786,7 +3808,7 @@ GameSession::PrepareWorldLoad(const WorldPreparationOptions& options,
                                                 : saved.metadata.resolvedSeed);
     auto state_options = options;
     state_options.owner_world_seed = static_cast<std::uint32_t>(prepared->world_seed);
-    state_options.owner_preset_identity = preset.preset_content_hash;
+    state_options.owner_preset_identity = preset.preset_content_hash.substr(0, 16);
     if (options.active_regions) {
         TerrainGenParams params = preset.params;
         ClampTerrainParams(params);
@@ -3894,6 +3916,7 @@ bool GameSession::AdoptLoadedWorld(WorldPreparation& prepared) {
 
     // Saved worlds adopt the same captured session content as new worlds.
     m_speciesTable = preset.params.worldgen_dependencies->species_table;
+    m_distantPolicy = prepared.policy;
 
     // same weather-rain wiring as CreateWorld (explicit OFF = no-op).
     ApplyWeatherRainWiring();
@@ -6506,7 +6529,8 @@ bool GameSession::PrepareCreatureSave(const std::filesystem::path& save_dir,
         if (m_activeRegionsEnabled && !m_creatureOwners.empty()) {
             const auto snapshot = luminumbra::ai::BuildCreatureSnapshot(m_registry);
             std::string error;
-            if (!AdmitSessionCreatures(snapshot, m_speciesTable.get(), error) ||
+            if (!AdmitSessionCreatures(
+                    snapshot, m_distantPolicy.get(), &m_activeRegionLedger, error) ||
                 !luminumbra::ai::ValidateCreatureSnapshot(
                     snapshot, m_activeRegionLedger, m_groundObjects, plants, error)) {
                 LUMINUMBRA_CORE_ERROR("World save refused: {}", error);
@@ -6986,7 +7010,10 @@ bool GameSession::LoadWorldStateFrom(const std::filesystem::path& save_dir) {
         }
         return false;
     }
-    if (!AdmitSessionCreatures(state.creatures, m_speciesTable.get(), m_worldOpenError))
+    if (!AdmitSessionCreatures(state.creatures,
+                               m_distantPolicy.get(),
+                               state.ledger ? &*state.ledger : nullptr,
+                               m_worldOpenError))
         return false;
     if (state.continuation &&
         !m_registry.view<Luminumbra::Components::CreaturePhysicsComponent>().empty()) {
@@ -8322,7 +8349,9 @@ bool GameSession::CaptureOwnerContinuation(std::string& bytes) const {
         }
     }
     record.world_seed = m_numericSeed;
-    record.preset_identity = m_presetContentHash;
+    // Owner v1 stores the original 16-byte preset hash. The ledger carries
+    // the independently checked creature content identity.
+    record.preset_identity = m_presetContentHash.substr(0, 16);
     record.simulation_tick = GetSimulationTickCount();
     record.stream_tick = m_ownerStreamTick;
     record.origin = m_ownerAnchorSet ? m_ownerOrigin : m_metadata.spawnPoint;
@@ -8395,6 +8424,98 @@ bool GameSession::CaptureOwnerContinuation(std::string& bytes) const {
             {.chunk_id = chunk_id, .body_id = body.GetIndexAndSequenceNumber()});
     }
     return Persistence::EncodeOwnerContinuation(record, bytes);
+}
+
+namespace {
+
+// Forwards the storm quit/reload evidence capture's reads (and its two scenario/test
+// writes) to one session. Built from a const session, the mutators refuse.
+class GameSessionStormReloadAccess final : public StormReloadAccess {
+public:
+    explicit GameSessionStormReloadAccess(const GameSession& session)
+        : m_session(session) {}
+    explicit GameSessionStormReloadAccess(GameSession& session)
+        : m_session(session)
+        , m_mutable(&session) {}
+
+    const std::string& WorldOpenError() const override {
+        return m_session.GetWorldOpenError();
+    }
+    const FieldPageState& Fields() const override {
+        return m_session.GetFieldPages();
+    }
+    const WorldMetadata& Metadata() const override {
+        return m_session.GetMetadata();
+    }
+    const Vec3& AmbientAnchor() const override {
+        return m_session.GetAmbientFieldAnchor();
+    }
+    std::uint64_t SimulationTickCount() const override {
+        return m_session.GetSimulationTickCount();
+    }
+    const std::string& PresetContentHash() const override {
+        return m_session.PresetContentHash();
+    }
+    std::string SystemConfigIdentity() const override {
+        return m_session.SystemConfigIdentity();
+    }
+
+    Vec2 SampleGroundWind(const Vec3& position) const override {
+        return m_session.SampleRegionalWind(position, Systems::WindLayer::Ground);
+    }
+    Systems::WeatherSample SampleWeather(const Vec3& position) const override {
+        return m_session.SampleRegionalWeather(position);
+    }
+    float SampleAether(const Vec3& position) const override {
+        return m_session.SampleRegionalAether(position);
+    }
+
+    std::string RegionalWindSubHash() const override {
+        return m_session.ComputeRegionalWindSubHash();
+    }
+    std::string RegionalWeatherSubHash() const override {
+        return m_session.ComputeRegionalWeatherSubHash();
+    }
+    std::string RegionalAetherSubHash() const override {
+        return m_session.ComputeRegionalAetherSubHash();
+    }
+    std::string AetherStateSubHash() const override {
+        return m_session.ComputeAetherStateSubHash();
+    }
+    std::string WeatherSystemSubHash() const override {
+        const auto* weather_system = m_session.GetWeatherSystem();
+        return weather_system ? weather_system->ComputeWeatherSubHash() : std::string();
+    }
+
+    bool SetWeatherAge(RegionKey owner, std::uint64_t active_age) override {
+        if (m_mutable == nullptr) {
+            return false;
+        }
+        return const_cast<FieldPageState&>(m_mutable->GetFieldPages())
+            .set_weather_age(owner, active_age);
+    }
+    bool SaveFullSnapshotTo(const std::filesystem::path& save_dir) override {
+        if (m_mutable == nullptr) {
+            return false;
+        }
+        WorldStateSaveReport report;
+        return m_mutable->SaveWorldStateTo(save_dir, &report, /*full_snapshot=*/true) &&
+               report.saved;
+    }
+
+private:
+    const GameSession& m_session;
+    GameSession* m_mutable = nullptr;
+};
+
+} // namespace
+
+std::unique_ptr<StormReloadAccess> MakeStormReloadAccess(const GameSession& session) {
+    return std::make_unique<GameSessionStormReloadAccess>(session);
+}
+
+std::unique_ptr<StormReloadAccess> MakeStormReloadAccess(GameSession& session) {
+    return std::make_unique<GameSessionStormReloadAccess>(session);
 }
 
 } // namespace Luminumbra::world

@@ -586,7 +586,9 @@ def _scene_main(args, strict):
     parser.add_argument("image")
     parser.add_argument("--config")
     parser.add_argument("--weather")
-    parser.add_argument("--time-of-day", type=float)
+    parser.add_argument("--time-of-day",
+                        type=lambda value: frame_defects.SWEEP_TIME_OF_DAY["dusk"] if value == "dusk" else float(value),
+                        help="Solar time as a day fraction, or dusk (0.25)")
     parser.add_argument("--json")
     opts = parser.parse_args(args)
     try:

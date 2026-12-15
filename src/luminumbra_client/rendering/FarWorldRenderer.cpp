@@ -2,6 +2,7 @@
 #include "FarWorldHandoffRenderer.h"
 #include "core/JobSystem.h"
 #include "core/Log.h"
+#include "luminumbra_client/rendering/FarTileVertex.h"
 #include "luminumbra_client/rendering/FarVolumeBuildQueue.h"
 #include "luminumbra_client/rendering/FarVolumeGpuBackend.h"
 #include "luminumbra_client/rendering/FarVolumeResidency.h"
@@ -13,6 +14,7 @@
 #include "world/FarTierTable.h"
 #include "world/FarVolume.h"
 #include "world/FarVolumeMemory.h"
+#include "world/FarVolumeMesher.h"
 #include "world/FarVolumeRuntime.h"
 #include "world/FarVolumeTierMemory.h"
 #include "world/FarVolumeTile.h"
@@ -178,17 +180,34 @@ bool FarWorldExperimentalLimits::Complete() const noexcept {
 }
 
 FarWorldExperimentalLimits FarWorldDevelopmentLimits() noexcept {
+    // Combined terrain and water peaks at (0, 0) in the four budget worlds.
+    // Keep the existing floors and the count budget's 10% margin per tier.
+    // See docs/far-volume-meshing.md and the FarMeshCapacity detector.
+    constexpr auto mesh_limits = [](std::size_t vertices, std::size_t indices) {
+        return FarVolumeMeshLimits{1'048'576,
+                                   3'000'000,
+                                   std::max<std::size_t>(300'000, vertices + vertices / 10),
+                                   std::max<std::size_t>(1'000'000, indices + indices / 10)};
+    };
+    constexpr std::array meshes{mesh_limits(369'912, 2'161'590),
+                                mesh_limits(319'139, 1'834'884),
+                                mesh_limits(199'997, 1'048'278),
+                                mesh_limits(36'291, 139'098),
+                                mesh_limits(40'899, 148'254)};
+    constexpr std::uint64_t upload_bytes = 16ULL * 1024 * 1024;
+    static_assert(meshes.size() == kFarTierCount);
+    static_assert(std::all_of(meshes.begin(), meshes.end(), [](const auto& mesh) {
+        return mesh.max_vertices * sizeof(FarTileVertex) +
+                   mesh.max_indices * sizeof(std::uint32_t) <=
+               upload_bytes;
+    }));
     FarWorldExperimentalLimits limits;
     limits.budgets.bytes.fill(256ull * 1024 * 1024);
     limits.residency.entry_slots.fill(64);
-    for (auto& queue : limits.residency.queues)
-        queue = {64,
-                 2,
-                 {{131ULL * 131, 20'000'000},
-                  {131'072, 16'384},
-                  {1'048'576, 3'000'000, 300'000, 1'000'000}},
-                 16ULL * 1024 * 1024};
-    limits.frame = {2, 2, 16ULL * 1024 * 1024};
+    for (std::size_t i = 0; i < meshes.size(); ++i)
+        limits.residency.queues[i] = {
+            64, 2, {{131ULL * 131, 20'000'000}, {131'072, 16'384}, meshes[i]}, upload_bytes};
+    limits.frame = {2, 2, upload_bytes};
     limits.spans = {-8192, 8192, 2048};
     limits.max_fixture_bytes = 8ULL * 1024 * 1024;
     limits.build_headroom_bytes = 64ULL * 1024 * 1024;

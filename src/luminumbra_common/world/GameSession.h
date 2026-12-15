@@ -66,6 +66,7 @@ class LuaState;
 
 namespace luminumbra::ai {
 class ScentField;
+class DistantPolicy;
 class CreatureSpeciesRegistry; // per-world species definition table
 } // namespace luminumbra::ai
 
@@ -547,7 +548,7 @@ public:
     [[nodiscard]] std::string LegacyRevision3SystemConfigIdentity() const;
     // Pre-world admission can supply the calendar selected for the intended world.
     [[nodiscard]] std::string SystemConfigIdentity(const WorldCalendar& calendar) const;
-    // Resolved preset, biome/structure dependencies and captured species bytes.
+    // Resolved preset and dependencies plus the captured distant content binding.
     // Shared by TCP Hello, lockstep and replay; never re-reads content.
     [[nodiscard]] const std::string& PresetContentHash() const {
         return m_presetContentHash;
@@ -676,6 +677,11 @@ public:
     // null before either (callers must null-check).
     [[nodiscard]] const luminumbra::ai::CreatureSpeciesRegistry* GetSpeciesTable() const {
         return m_speciesTable.get();
+    }
+
+    // Immutable admission, rates and limits for all regional creature consumers.
+    [[nodiscard]] const luminumbra::ai::DistantPolicy* GetDistantPolicy() const {
+        return m_distantPolicy.get();
     }
 
     // Set before creating/opening a world, like the other sim feature keys.
@@ -1096,6 +1102,7 @@ private:
     // Immutable species definitions shared with the captured dependency snapshot.
     // Only the forward declaration is needed for the header-only parsing registry.
     std::shared_ptr<const luminumbra::ai::CreatureSpeciesRegistry> m_speciesTable;
+    std::shared_ptr<const luminumbra::ai::DistantPolicy> m_distantPolicy;
     // Living-world substrate fields (lazily created when a participant first opts in, so a world
     // with none stays byte-identical). Anchored at the spawn point with a fixed grid extent.
     std::unique_ptr<luminumbra::foliage::SoilGrid> m_soilGrid;

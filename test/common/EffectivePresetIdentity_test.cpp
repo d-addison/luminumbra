@@ -305,6 +305,41 @@ TEST_F(EffectivePresetIdentity, ReplayBootRetainsHistoricalAndCurrentPresetIdent
     }
 }
 
+TEST_F(EffectivePresetIdentity, JoinAndReplayResolveTheSameDistantPolicyAsTheHost) {
+    const auto sim = root / "data/common/sim";
+    fs::create_directories(sim);
+    const auto file = sim / "distant_policy.json";
+    const auto write = [&](int limit) {
+        std::ofstream(file) << R"({"schema":"luminumbra.distant_policy.v1","creature_species":{},
+            "population":{"max_creatures":4,"max_per_species":4,"max_per_region":)"
+                            << limit << "}}";
+    };
+    write(3);
+    GameSession host;
+    Configure(host);
+    ASSERT_TRUE(host.CreateWorld("Host", options.seed, options.preset)) << host.GetWorldOpenError();
+    const auto hello = RuntimeHelloFrom(options);
+    ASSERT_EQ(hello.preset_content_hash, host.PresetContentHash());
+    Luminumbra::Replay::ReplayHeader header;
+    header.seed_string = options.seed;
+    header.preset = options.preset;
+    header.surface_radius = 0;
+    header.collision_radius = 0;
+    header.system_config_identity = host.SystemConfigIdentity();
+    header.preset_content_hash = host.PresetContentHash();
+    ASSERT_TRUE(ReplayRunnerConfigFrom(options, header));
+    for (const int limit : {2, 0}) {
+        write(limit);
+        const auto client = RuntimeHelloFrom(options);
+        EXPECT_EQ(client.preset_content_hash.empty(), limit == 0);
+        EXPECT_FALSE(Luminumbra::Net::HelloMatches(hello, client));
+        EXPECT_FALSE(ReplayRunnerConfigFrom(options, header));
+        EXPECT_EQ(host.PresetContentHash(), hello.preset_content_hash);
+    }
+    fs::remove(file);
+    EXPECT_FALSE(Luminumbra::Net::HelloMatches(hello, RuntimeHelloFrom(options)));
+}
+
 TEST_F(EffectivePresetIdentity, ReplayAdmissionUsesTheCreatedCalendarWithActiveRegionsOnAndOff) {
     auto source = shipping;
     source["generation_params"]["terrain"]["hydro"]["enabled"] = false;
