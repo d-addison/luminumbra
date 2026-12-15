@@ -83,7 +83,8 @@ TEST_F(RhiCompute, FroxelInjectionAndIntegration) {
     glGetIntegeri_v(GL_IMAGE_BINDING_NAME, 1, &integrated);
     ASSERT_NE(scatter, 0);
     ASSERT_NE(integrated, 0);
-    EXPECT_EQ(static_cast<GLuint>(integrated), pass.integrated_texture());
+    EXPECT_EQ(static_cast<GLuint>(integrated),
+              Luminumbra::Rendering::Rhi::Gl::image_name(pass.integrated_texture()));
     constexpr auto plane = Froxel::kGridX * Froxel::kGridY;
     using Half4 = std::array<std::uint16_t, 4>;
     std::vector<Half4> media(plane * Froxel::kGridZ), sum(media.size());
@@ -117,6 +118,7 @@ TEST_F(RhiCompute, FroxelInjectionAndIntegration) {
     }
     // Replay the warmed kernels with a real depth array and a red-only
     // transmission filter. The projection samples the middle of each layer.
+    RenderResourceRegistry registry;
     GLuint arrays[2]{};
     glCreateTextures(GL_TEXTURE_2D_ARRAY, 2, arrays);
     const std::array<float, 4> white{1, 1, 1, 1}, red{1, 0, 0, 1};
@@ -125,8 +127,11 @@ TEST_F(RhiCompute, FroxelInjectionAndIntegration) {
         glClearTexImage(
             texture, 0, GL_RGBA, GL_FLOAT, texture == arrays[0] ? white.data() : red.data());
     }
-    ctx.shadow_depth_array = {arrays[0]};
-    ctx.shadow_tint_array = {arrays[1]};
+    ctx.registry = &registry;
+    Rhi::Gl::Resources::import_texture(
+        registry, "shadow_depth_cascades", arrays[0], Rhi::ViewDimension::Array2D);
+    Rhi::Gl::Resources::import_texture(
+        registry, "shadow_tint_cascades", arrays[1], Rhi::ViewDimension::Array2D);
     ctx.frozen_replay = true;
     ctx.sun.color = glm::vec3(1);
     ctx.sky_ambient_color = glm::vec3(0);

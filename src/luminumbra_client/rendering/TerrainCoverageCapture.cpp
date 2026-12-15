@@ -1,5 +1,6 @@
 #include "RenderPipeline.h"
 #include "passes/PassGlHelpers.h"
+#include "rhi/gl/Compute.h"
 
 #include "AttributedGl.h"
 #include "Camera.h"
@@ -812,6 +813,8 @@ bool RenderPipeline::capture_terrain_coverage(const std::filesystem::path& out_d
         context.sky_view_lut = adopt_texture(m_sky_lut.sky_view_texture());
         context.transmittance_lut = adopt_texture(m_sky_lut.transmittance_texture());
         Json sources = Json::object();
+        const auto integrated =
+            m_froxel_pass ? Rhi::Gl::image_name(m_froxel_pass->integrated_texture()) : 0;
         // Froxel integration writes with imageStore. Texture fetch visibility
         // alone does not cover the texture readbacks of either volume plane.
         glMemoryBarrier(GL_TEXTURE_UPDATE_BARRIER_BIT);
@@ -829,18 +832,8 @@ bool RenderPipeline::capture_terrain_coverage(const std::filesystem::path& out_d
                             sources) ||
             !CaptureTexture(
                 out_dir, "shadow-tint", context.shadow_tint_array.id, GL_RGB, 3, sources) ||
-            !CaptureTexture(out_dir,
-                            "fog-inscatter",
-                            m_froxel_pass ? m_froxel_pass->integrated_texture() : 0,
-                            GL_RGB,
-                            3,
-                            sources) ||
-            !CaptureTexture(out_dir,
-                            "fog-transmittance",
-                            m_froxel_pass ? m_froxel_pass->integrated_texture() : 0,
-                            GL_RGBA,
-                            4,
-                            sources)) {
+            !CaptureTexture(out_dir, "fog-inscatter", integrated, GL_RGB, 3, sources) ||
+            !CaptureTexture(out_dir, "fog-transmittance", integrated, GL_RGBA, 4, sources)) {
             return false;
         }
         const bool aerial_available =
@@ -848,11 +841,7 @@ bool RenderPipeline::capture_terrain_coverage(const std::filesystem::path& out_d
             m_isolation_config.renders(Client::ScenarioHarness::IsolationLayer::Aerial);
         if (aerial_available) {
             if (!m_sky_lut.ready() ||
-                !CaptureFog(out_dir,
-                            *m_aerial_pass->shader(),
-                            context,
-                            m_froxel_pass ? m_froxel_pass->integrated_texture() : 0,
-                            sources)) {
+                !CaptureFog(out_dir, *m_aerial_pass->shader(), context, integrated, sources)) {
                 return false;
             }
         } else {

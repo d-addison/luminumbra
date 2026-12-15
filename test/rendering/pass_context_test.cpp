@@ -39,6 +39,7 @@
 #include "luminumbra_client/rendering/passes/StaticDrawPass.h"
 #include "luminumbra_client/rendering/passes/TaauPass.h"
 #include "luminumbra_client/rendering/rhi/Timestamps.h"
+#include "luminumbra_client/rendering/rhi/gl/Compute.h"
 #include "luminumbra_client/rendering/rhi/gl/Resources.h"
 #include "luminumbra_common/components/CoreComponents.h"
 #include "luminumbra_common/core/GraphicsPresetClassifier.h"
@@ -4175,7 +4176,7 @@ TEST(PassContext, FroxelInitializationFailureCleansUpAndRequiresExplicitRetry) {
         } else {
             EXPECT_FALSE(pass.execute_inject(ctx, failure == 7 ? root / "res" : root));
         }
-        EXPECT_EQ(pass.integrated_texture(), 0u);
+        EXPECT_FALSE(pass.integrated_texture());
         EXPECT_EQ(calls.live_programs, 0);
         EXPECT_EQ(calls.live_textures, 0);
         EXPECT_EQ(calls.dispatches, 0);
@@ -4198,9 +4199,12 @@ TEST(PassContext, FroxelInitializationFailureCleansUpAndRequiresExplicitRetry) {
         EXPECT_EQ(calls.texture_calls, textures + 2);
         EXPECT_EQ(calls.live_programs, 2);
         EXPECT_EQ(calls.live_textures, 2);
-        ASSERT_NE(pass.integrated_texture(), 0u);
+        ASSERT_TRUE(pass.integrated_texture());
         GLint immutable = GL_FALSE;
-        glGetTextureParameteriv(pass.integrated_texture(), GL_TEXTURE_IMMUTABLE_FORMAT, &immutable);
+        glGetTextureParameteriv(
+            Luminumbra::Rendering::Rhi::Gl::image_name(pass.integrated_texture()),
+            GL_TEXTURE_IMMUTABLE_FORMAT,
+            &immutable);
         EXPECT_EQ(immutable, GL_TRUE);
         pass.execute_integrate(ctx);
         EXPECT_EQ(calls.dispatches, 2);
@@ -4273,10 +4277,10 @@ TEST(PassContext, FroxelPrewarmIsIdempotentAndFirstInjectionCreatesNoNewProgram)
     EXPECT_EQ(calls.live_textures, 2);
     EXPECT_EQ(calls.uniform_lookups, 18);
     EXPECT_EQ(calls.dispatches, 0);
-    EXPECT_NE(pass.integrated_texture(), 0u);
+    EXPECT_TRUE(pass.integrated_texture());
 
     // A second prewarm is a no-op: no compile, no allocation, no new lookup.
-    const GLuint integrated = pass.integrated_texture();
+    const auto integrated = pass.integrated_texture();
     ASSERT_TRUE(pass.prewarm(ctx, LUMINUMBRA_SOURCE_ROOT));
     EXPECT_EQ(calls.shader_checks, 2);
     EXPECT_EQ(calls.texture_calls, 2);
@@ -4328,7 +4332,7 @@ TEST(PassContext, FroxelPrewarmKeepsQualityFrozenReplayAndLatchedFailureGates) {
     EXPECT_EQ(calls.shader_checks, 0);
     EXPECT_EQ(calls.texture_calls, 0);
     EXPECT_EQ(calls.live_programs, 0);
-    EXPECT_EQ(pass.integrated_texture(), 0u);
+    EXPECT_FALSE(pass.integrated_texture());
 
     // A failed prewarm latches: fixing the input does not retry it, the first
     // injection reports the same failure, and only destroy() permits a new attempt.

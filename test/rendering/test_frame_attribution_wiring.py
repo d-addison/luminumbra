@@ -3256,29 +3256,35 @@ class FrameAttributionWiring(unittest.TestCase):
         self.assertIn("return false;", block(attempt, volume_guard))
         self.assertLess(attempt.index(shader_guard), attempt.index(volume_guard))
         self.assertIn('!make_volume(pending.integrated, "froxel.integrated")', attempt)
-        self.assertIn("if (!ValidateLayout(pending.inject, inject_layout))", attempt)
-        self.assertLess(attempt.index("if (!ValidateLayout("), attempt.index(volume_guard))
-        members = (("m_inject_program", "inject", None),
-                   ("m_integrate_program", "integrate", None),
-                   ("m_scatter_tex", "scatter", "0"), ("m_integrated_tex", "integrated", "0"))
+        for program in ("inject", "integrate"):
+            self.assertRegex(attempt[:attempt.index(volume_guard)],
+                             rf"!Rhi::prepare_compute\(\s*pending\.{program}\.handle\(\)")
+        prepare = block(read(CLIENT / "rendering/rhi/gl/Program.cpp"), "bool prepare_compute(")
+        self.assertLess(prepare.index("ValidateReflectedLayout("), prepare.index("linked->compute ="))
+        self.assertIn("return false;", block(prepare, "if (!result.ok)"))
+        members = (("m_inject_program", "inject"), ("m_integrate_program", "integrate"),
+                   ("m_scatter_tex", "scatter"), ("m_integrated_tex", "integrated"))
         ready = attempt.index("m_initialization_state = InitializationState::Ready;")
-        for member, pending, empty in members:
-            assignment = (f"{member} = std::exchange(pending.{pending}, {empty});" if empty
-                          else f"{member} = std::move(pending.{pending});")
+        for member, pending in members:
+            assignment = f"{member} = std::move(pending.{pending});"
             self.assertEqual(inject.count(member + " ="), 1)
             self.assertLess(attempt.index(volume_guard), attempt.index(assignment))
             self.assertLess(attempt.index(assignment), ready)
-        cleanup = compact(block(source, "~PendingFroxelResources()"))
+        owners = block(source, "struct PendingFroxelResources")
         for member in ("inject", "integrate"):
-            self.assertIn(f"Rhi::Program {member}{{}};", block(source, "struct PendingFroxelResources"))
+            self.assertIn(f"Rhi::Program {member}{{}};", owners)
             self.assertIn("reset();", block(read(CLIENT / "rendering/rhi/Program.h"), "~Program()"))
         for member in ("scatter", "integrated"):
-            self.assertIn(f"if ({member}) glDeleteTextures(1, &{member});", cleanup)
-        make_volume = compact(block(attempt, "auto make_volume ="))
-        self.assertIn("[](GLuint& t, const char* label) -> bool", attempt)
-        self.assertIn("if (t == 0) return false;", make_volume)
+            self.assertIn(f"Rhi::StorageImage {member};", owners)
+        self.assertIn("reset();", block(read(CLIENT / "rendering/rhi/Compute.h"), "~StorageImage()"))
+        self.assertIn("image.allocate(", block(attempt, "auto make_volume ="))
+        backend = read(CLIENT / "rendering/rhi/gl/Compute.cpp")
+        make_volume = compact(block(backend, "bool StorageImage::allocate("))
+        self.assertIn("if (!name) return false;", make_volume)
         self.assertIn("glGetTexParameteriv(GL_TEXTURE_3D, GL_TEXTURE_IMMUTABLE_FORMAT, &immutable);", make_volume)
-        self.assertTrue(make_volume.endswith("return immutable == GL_TRUE;"))
+        self.assertLess(make_volume.index("if (immutable != GL_TRUE) return false;"),
+                        make_volume.index("*this = std::move(pending);"))
+        self.assertIn("glDeleteTextures(", block(backend, "void StorageImage::reset()"))
         self.assertIn("if (file.bad() || source.fail()) return {};", compact(attempt))
 
     def test_froxel_failure_is_latched_until_explicit_destroy_and_retry_is_registered(self):
@@ -3327,7 +3333,8 @@ class FrameAttributionWiring(unittest.TestCase):
         gate = "if (ctx.volumetric_quality <= 0) { return true; }"
         shared = "if (!ensure_initialized(ctx, root_path)) { return false; }"
         self.assertLess(inject.index(gate), inject.index(shared))
-        self.assertLess(inject.index(shared), inject.index("m_inject_program.use_for_replay();"))
+        self.assertLess(inject.index(shared), inject.index(".dispatch("))
+        self.assertIn(".preserve_for_replay = true", inject)
         self.assertNotIn("PendingFroxelResources", inject)
         # The pipeline entry point forwards the frozen-replay and quality inputs unchanged.
         pipeline = compact(block(read(CLIENT / "rendering/RenderPipeline.cpp"),
@@ -6487,7 +6494,7 @@ class FroxelShadowFetchBudget(unittest.TestCase):
                        "bool FroxelPass::execute_inject(")
         disabled = "if (ctx.volumetric_quality <= 0)"
         self.assertEqual(compact(block(inject, disabled)), "return true;")
-        self.assertLess(inject.index(disabled), inject.index("glDispatchCompute"))
+        self.assertLess(inject.index(disabled), inject.index(".dispatch("))
         # The disabled profile returns before initialization or any GL work.
         self.assertLess(inject.index(disabled), inject.index("ensure_initialized"))
         self.assertNotRegex(inject[:inject.index(disabled)], r"\bgl[A-Z]\w*\s*\(")
@@ -7010,9 +7017,11 @@ class TerrainCaptureResourceWiring(unittest.TestCase):
     def test_volume_readbacks_follow_texture_update_barrier_after_image_store(self):
         froxel = read(CLIENT / "rendering/passes/FroxelPass.cpp")
         integrate = block(froxel, "void FroxelPass::execute_integrate(")
-        self.assertIn("GL_WRITE_ONLY, GL_RGBA16F", integrate)
-        self.assertIn("glDispatchCompute", integrate)
-        self.assertIn("glMemoryBarrier(GL_TEXTURE_FETCH_BARRIER_BIT)", integrate)
+        self.assertIn("m_integrated_tex.handle(), 0, Rhi::NextUse::Sample", integrate)
+        self.assertIn(".dispatch(", integrate)
+        self.assertIn(".preserve_for_replay = true", integrate)
+        adapter = compact(read(CLIENT / "rendering/rhi/gl/Compute.cpp"))
+        self.assertIn("if (uses(view.after, NextUse::Sample)) out.barriers |= GL_TEXTURE_FETCH_BARRIER_BIT;", adapter)
         barrier = self.capture.index("glMemoryBarrier(GL_TEXTURE_UPDATE_BARRIER_BIT)")
         for name in ("fog-inscatter", "fog-transmittance"):
             self.assertLess(barrier, self.capture.index(f'"{name}"'))

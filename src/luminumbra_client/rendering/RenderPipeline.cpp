@@ -1538,10 +1538,6 @@ RenderContext RenderPipeline::make_froxel_context(const Camera& camera) {
     ctx.sun = m_sun;
     ctx.sky_ambient_color = m_skyAmbientColor;
     const ShadowMap& shadow_map = m_shadow_pass->shadow_map();
-    ctx.shadow_depth_array = GlResources::legacy_texture(
-        m_render_registry, "shadow_depth_array", shadow_map.depth_texture_array);
-    ctx.shadow_tint_array = GlResources::legacy_texture(
-        m_render_registry, "shadow_tint_cascades", m_shadow_pass->tint_texture_array());
     if (shadow_map.cascade_splits.size() >= 5) {
         ctx.cascade_splits = glm::vec4(shadow_map.cascade_splits[1],
                                        shadow_map.cascade_splits[2],
@@ -4584,12 +4580,8 @@ void RenderPipeline::execute_stage_aerial(const Camera& camera) {
     if (m_isolation_config.renders(Client::ScenarioHarness::IsolationLayer::Aerial)) {
         RenderContext aerial_ctx = make_aerial_context(camera);
         if (!m_far_world_paired)
-            m_aerial_pass->set_froxel_input(
-                m_volumetric_quality,
-                GlResources::import_texture(m_render_registry,
-                                            "froxel_integrated",
-                                            m_froxel_pass->integrated_texture(),
-                                            Rhi::ViewDimension::Volume3D));
+            m_aerial_pass->set_froxel_input(m_volumetric_quality,
+                                            m_froxel_pass->integrated_texture());
         begin_gpu_pass_timer(GpuTimerPass::Aerial);
         m_aerial_pass->execute(aerial_ctx);
         end_gpu_pass_timer(GpuTimerPass::Aerial);

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "../RenderContext.h"
+#include "../rhi/Compute.h"
 #include "../rhi/Program.h"
 
 #include <array>
@@ -34,8 +35,8 @@ public:
     void execute_integrate(const RenderContext& ctx);
     void destroy(); // Also clears a latched initialization failure for retry.
 
-    u32 integrated_texture() const {
-        return m_integrated_tex;
+    Rhi::TextureHandle integrated_texture() const {
+        return m_integrated_tex.handle();
     }
 
 private:
@@ -46,30 +47,11 @@ private:
         Ready,
         Failed
     };
-    struct InjectUniforms {
-        void Cache(const Rhi::Program& program) noexcept;
-        int shadow_cascades = -1;
-        int shadow_tint_cascades = -1;
-        int shadow_tint_enabled = -1;
-        int cascade_splits = -1;
-        int inverse_view = -1;
-        int camera_pos = -1;
-        int tan_half_fov_y = -1;
-        int aspect = -1;
-        int sun_direction = -1;
-        int sun_color = -1;
-        int ambient_color = -1;
-        int base_density = -1;
-        int base_height = -1;
-        int density_falloff = -1;
-        // The injection shader accepts exactly four cascades.
-        std::array<int, 4> light_space_matrices{-1, -1, -1, -1};
-    } m_inject_uniforms;
     InitializationState m_initialization_state = InitializationState::Uninitialized;
     Rhi::Program m_inject_program{};
     Rhi::Program m_integrate_program{};
-    u32 m_scatter_tex = 0;    // rgba16f 160x90x64: rgb in-scatter, a sigma
-    u32 m_integrated_tex = 0; // rgba16f 160x90x64: rgb accumulated L, a T
+    Rhi::StorageImage m_scatter_tex;    // rgba16f 160x90x64: rgb in-scatter, a sigma
+    Rhi::StorageImage m_integrated_tex; // rgba16f 160x90x64: rgb accumulated L, a T
 };
 
 } // namespace Luminumbra::Rendering
