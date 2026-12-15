@@ -27,6 +27,7 @@
 #include <unistd.h>
 #endif
 
+#include "ai/DistantPolicy.h"
 #include "net/LockstepSession.h"
 #include "persistence/WorldSaveService.h"
 
@@ -1258,9 +1259,10 @@ bool LockstepSession::Handshake() {
 
     if (mine.preset_content_hash.empty() || peer.preset_content_hash.empty() ||
         mine.preset_content_hash != peer.preset_content_hash) {
+        m_status.handshake_error =
+            luminumbra::ai::ContentMismatch(mine.preset_content_hash, peer.preset_content_hash);
         LUMINUMBRA_CORE_ERROR(
-            "lockstep[{}]: resolved preset/species content hash mismatch or missing identity",
-            m_config.local_client_id);
+            "lockstep[{}]: {}", m_config.local_client_id, m_status.handshake_error);
         return refuse();
     }
     if (!HelloMatches(mine, peer)) {
