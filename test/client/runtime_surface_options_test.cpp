@@ -387,10 +387,14 @@ TEST(StrictNumericParsing, RefusesMalformedAndOutOfRangeNumbersWithoutAssignment
     EXPECT_EQ(integer, 7);
     EXPECT_EQ(wide, 7.0);
     uint64_t count = 7;
+    EXPECT_FALSE(ParseNumber(std::string("12\0abc", 6), count));
+    EXPECT_EQ(count, 7);
     for (const std::string text : {"-1", "18446744073709551616", "12abc", " 12", ""}) {
         EXPECT_FALSE(ParseNumber(text, count)) << text;
         EXPECT_EQ(count, 7);
     }
+    ASSERT_TRUE(ParseNumber("18446744073709551615", count));
+    EXPECT_EQ(count, std::numeric_limits<uint64_t>::max());
 }
 
 TEST(StrictNumericParsing, ValidNumbersMatchPreviousConversionsIncludingSignsAndHexFloats) {
@@ -597,6 +601,19 @@ TEST(RuntimeSurfaceOptionsTest, StrictResolutionFailureKeepsBothDimensions) {
         EXPECT_EQ(config.windowed_width, 1600);
         EXPECT_EQ(config.windowed_height, 900);
     }
+}
+
+TEST(StrictNumericParsing, WindowPresetsRoundTripWithoutPartialUpdates) {
+    int width = 0;
+    int height = 0;
+    for (const std::string preset :
+         {"1280x720", "1920x1080", "2560x1440", "3440x1440", "3840x1600", "3840x2160"}) {
+        ASSERT_TRUE(Luminumbra::Core::ParseResolution(preset, width, height));
+        EXPECT_EQ(std::to_string(width) + "x" + std::to_string(height), preset);
+    }
+    EXPECT_FALSE(Luminumbra::Core::ParseResolution("800x600junk", width, height));
+    EXPECT_EQ(width, 3840);
+    EXPECT_EQ(height, 2160);
 }
 
 TEST(StrictNumericParsing, TimelapsePanRefusesPrefixesAndKeepsItsClamp) {

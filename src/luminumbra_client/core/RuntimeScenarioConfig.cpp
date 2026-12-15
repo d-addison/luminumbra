@@ -222,24 +222,6 @@ void RefuseIncompatibleSweepProfile(std::string_view scenario,
     }
 }
 
-// Parses "WxH" (e.g. "1600x900") into width/height. Returns false (leaving the
-// outputs untouched) on any malformed/non-positive value.
-bool ParseResolution(const std::string& value, int& out_width, int& out_height) {
-    const auto x_pos = value.find_first_of("xX");
-    if (x_pos == std::string::npos || x_pos == 0 || x_pos + 1 >= value.size()) {
-        return false;
-    }
-    const std::string_view dimensions(value);
-    int width = 0;
-    int height = 0;
-    if (!Core::ParseNumber(dimensions.substr(0, x_pos), width) ||
-        !Core::ParseNumber(dimensions.substr(x_pos + 1), height) || width <= 0 || height <= 0)
-        return false;
-    out_width = width;
-    out_height = height;
-    return true;
-}
-
 void ParseSurfaceRadiusOptions(int argc,
                                char* argv[],
                                int& surface_radius,
@@ -445,9 +427,9 @@ ParseRuntimeScenarioConfig(int argc, char* argv[], const std::filesystem::path& 
     if (config.window_mode == WindowMode::Headless) {
         config.hidden_window = true;
     }
-    ParseResolution(GetCommandLineOption(argc, argv, "--resolution", ""),
-                    config.windowed_width,
-                    config.windowed_height);
+    Core::ParseResolution(GetCommandLineOption(argc, argv, "--resolution", ""),
+                          config.windowed_width,
+                          config.windowed_height);
 
     config.isolation_layers = GetCommandLineOption(argc, argv, "--isolation-layers", "");
     config.isolation_backdrop = GetCommandLineOption(argc, argv, "--isolation-backdrop", "");

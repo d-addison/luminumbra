@@ -129,10 +129,18 @@ class RuntimeConfigSourceContract(unittest.TestCase):
             "core/RuntimeScenarioConfig.cpp": (
                 "Core::ParseNumber(value,parsed)",
                 "Core::ParseNumber(remaining.substr(0,comma),parsed[index])",
-                "Core::ParseNumber(dimensions.substr(0,x_pos),width)",
-                "Core::ParseNumber(dimensions.substr(x_pos+1),height)",
+                'Core::ParseResolution(GetCommandLineOption(argc,argv,"--resolution",""),',
                 "Core::ParseNumber(s,v)",
                 'Core::ParseNumber(GetCommandLineOption(argc,argv,"--hang-watchdog-seconds","0"),watchdog_seconds)',
+            ),
+            "core/StrictNumeric.h": (
+                "ParseNumber(dimensions.substr(0,x_pos),width)",
+                "ParseNumber(dimensions.substr(x_pos+1),height)",
+            ),
+            "app/DebugOverlays.cpp": ("Core::ParseResolution(resos[rcur],width,height)",),
+            "core/scenarios/PersistenceRoundtrip.cpp": (
+                "!id_json.is_string()||!Core::ParseNumber(id_json.get_ref<conststd::string&>(),id)",
+                'result.failure_reason="save_phase_chunk_ids_invalid";returnresult;',
             ),
             "core/TimelapseVista.h": ("Core::ParseNumber(text,parsed)",),
             "ui/components/common/Input.cpp": ("Core::ParseNumber(value,parsed)",),
