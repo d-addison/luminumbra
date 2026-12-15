@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import copy
+import io
 import json
 from pathlib import Path
 import random
@@ -44,6 +45,18 @@ def sidecar(values: list[float], name: str = "chunk_geometry_quarantine",
         name: {"kind": kind, "samples": [[index / 30, value] for index, value in enumerate(values)]}}}
 
 
+def smoke() -> dict:
+    _, script, ticks = checker.fixture(checker.profile("smoke"))
+    return {"schema": checker.SMOKE_SCHEMA, "script": script,
+            "frame_samples": [{"frame": tick, "heap_allocated_bytes": 100 * MIB,
+                               "gpu_memory_bytes": 32 * MIB, "chunk_geometry_quarantine": 1,
+                               "frame_wall_ms": 1} for tick in range(1, ticks + 1)],
+            "far_budget": {"frames": [
+                {"phase": "measured", "timing_frame": tick, "elapsed_ms": tick * 1000 / 30,
+                 "tiers": [{"tier": tier, "wanted": 20, "covering": 20} for tier in range(1, 6)]}
+                for tick in range(1, ticks + 1)]}}
+
+
 class SoakDriftTest(unittest.TestCase):
     def setUp(self) -> None:
         self.temporary = tempfile.TemporaryDirectory()
@@ -51,7 +64,7 @@ class SoakDriftTest(unittest.TestCase):
         self.directory = Path(self.temporary.name)
 
     def report(self, data: dict, samples: dict | None = None, **overrides: float) -> dict:
-        limits = dict(checker.APPROVED_DEFAULTS, **overrides)
+        limits = dict(checker.tolerances([]), **overrides)
         return checker.make_report(data, samples, limits, False)
 
     def row(self, report: dict, name: str) -> dict:
@@ -63,13 +76,134 @@ class SoakDriftTest(unittest.TestCase):
         return subprocess.run([sys.executable, "-I", "-B", str(SCRIPT), str(path), *options],
                               cwd=self.directory, text=True, capture_output=True, check=False)
 
-    def test_proposed_defaults_are_deliberate(self) -> None:
-        self.assertEqual(checker.APPROVED_DEFAULTS, {
-            "frame_p50_pct": 5, "frame_p99_pct": 10, "memory_pct": 5, "heap_pct": 5,
-            "quarantine_abs": 8, "residency_pct": 10, "monotonic_fraction": 0.8,
-            "settle_fraction": 0.10, "buckets": 10})
-        self.assertEqual(checker.ABS_FLOORS, {"frame": 0.25, "memory": 16 * MIB,
-                                            "heap": 64 * MIB, "residency": 8})
+    def test_route_and_policy_match_far_default(self) -> None:
+        for name, status, ticks, drift in (("full", "proposed", 18000, 47442.6),
+                                           ("smoke", "enforce", 1800, 2240.8)):
+            spec = checker.profile(name)
+            self.assertEqual((spec["status"], spec["drift_m"]), (status, drift))
+            _, script, count = checker.fixture(spec)
+            self.assertEqual(count, ticks)
+            route = checker.render_contract.traversal_manifest(script)
+            points = route["path"]
+            # Both lobes close at the crossing before the final straight.
+            middle = (len(points) - 2) // 2
+            self.assertEqual(points[0][:3], points[middle][:3])
+            self.assertEqual(points[0][:3], points[-2][:3])
+            self.assertTrue(all(p[2] > 0 for p in points[1:middle]))
+            self.assertTrue(all(p[2] < 0 for p in points[middle + 1:-2]))
+            with self.assertRaises(checker.InvalidInput):
+                checker.fixture(dict(spec, drift_m=drift + 1))
+        self.assertEqual(checker.tolerances([]), {
+            "memory_pct": 5, "memory_abs": 16 * MIB, "heap_pct": 5, "heap_abs": 64 * MIB,
+            "quarantine_abs": 8, "residency_pct": 10, "residency_abs": 8,
+            "monotonic_fraction": 0.8, "settle_fraction": 0.10, "buckets": 10})
+
+    def test_smoke_exit_for_slow_leaks_and_steps(self) -> None:
+        output = self.directory / "report.json"
+        for metric in ("heap_allocated_bytes", "gpu_memory_bytes", "chunk_geometry_quarantine",
+                       "far.tier4.covering"):
+            with self.subTest(metric=metric):
+                data = smoke()
+                for index, row in enumerate(data["frame_samples"]):
+                    if metric.startswith("far."):
+                        data["far_budget"]["frames"][index]["tiers"][3]["covering"] += (
+                            40 if index >= 900 else 0)
+                    elif metric == "chunk_geometry_quarantine":
+                        row[metric] += 80 if index >= 900 else 0
+                    else:
+                        row[metric] += 32 * index  # below both smoke floors
+                result = self.cli(data, "--json-out", str(output))
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                report = checker.load_json(output)
+                self.assertEqual(report["mode"], "enforce")
+                self.assertIn(metric, report["findings"])
+                row = self.row(report, metric)
+                self.assertEqual(row["monotonic"], metric.endswith("_bytes"))
+                self.assertEqual(row["drift"], not metric.endswith("_bytes"))
+
+    def test_smoke_flat_and_bounded_noise_with_rising_times(self) -> None:
+        output = self.directory / "report.json"
+        data = smoke()
+        for row in data["frame_samples"]:
+            row["chunk_geometry_quarantine"] = 0
+        self.assertEqual(self.cli(data).returncode, 0)
+        for index, row in enumerate(data["frame_samples"]):
+            row["heap_allocated_bytes"] += index % 7
+            row["gpu_memory_bytes"] += index % 3
+            row["chunk_geometry_quarantine"] = index % 4
+            data["far_budget"]["frames"][index]["tiers"][1]["covering"] += index % 3
+            row["frame_wall_ms"] = 10 + index
+            row["gpu_frame_ms"] = 8 + index
+        result = self.cli(data, "--json-out", str(output))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        report = checker.load_json(output)
+        self.assertEqual(report["findings"], [])
+        self.assertIsNone(report["gl_renderer"])
+        for metric in ("frame_wall_ms", "gpu_frame_ms"):
+            for percentile in (50, 95, 99):
+                row = self.row(report, f"{metric}.p{percentile}")
+                self.assertEqual(row["verdict"], "report-only")
+                self.assertGreater(row["absolute_growth"], 0)
+                self.assertEqual(len(row["buckets"]), 10)
+        self.assertEqual(self.row(report, "heap_allocated_peak_bytes")["end_value"], 100 * MIB + 6)
+        self.assertEqual(self.row(report, "gpu_memory_peak_bytes")["end_value"], 32 * MIB + 2)
+
+    def test_smoke_cannot_skip_observations_or_disable_enforcement(self) -> None:
+        data = smoke()
+        for mutate in (lambda d: d.update(script=d["script"] + " "),
+                       lambda d: d["frame_samples"].pop(),
+                       lambda d: d["frame_samples"][0].update(frame=2),
+                       lambda d: d["far_budget"]["frames"][0].update(timing_frame=2),
+                       lambda d: d["far_budget"]["frames"][0]["tiers"].pop(),
+                       lambda d: d["far_budget"]["frames"][0].update(phase="cold"),
+                       *(lambda d, key=key: d["frame_samples"][0].pop(key)
+                         for key in checker.RESOURCE_FIELDS)):
+            invalid = copy.deepcopy(data)
+            mutate(invalid)
+            self.assertEqual(self.cli(invalid).returncode, 2)
+        self.assertEqual(self.cli(data, "--tolerance", "buckets=2").returncode, 2)
+        self.assertEqual(self.cli(data, "--full").returncode, 2)
+        self.assertEqual(self.cli(data, "--enforce").returncode, 0)
+        for frame in data["frame_samples"]:
+            frame["gpu_memory_bytes"] = 0
+        self.assertEqual(self.cli(data).returncode, 2)
+
+    def test_full_proposal_requires_complete_evidence_but_never_enforces_growth(self) -> None:
+        spec = checker.profile("full")
+        _, script, ticks = checker.fixture(spec)
+        route = checker.render_contract.traversal_manifest(script)
+        data = capture([20] * ticks)
+        data["workload"] = dict(route, kind="traversal", script=script, actual_ticks=ticks)
+        data["far_budget"]["storage_complete"] = True
+        data["far_world"] = {"frames": [{"effective_mode": "ladder"}] * ticks}
+        for tick, frame in enumerate(data["frame_samples"], 1):
+            frame.update(gpu_memory_bytes=100 * MIB, chunk_geometry_quarantine=tick)
+            if tick % route["tick_rate"] == 0:
+                frame["heap_allocated_bytes"] = 200 * MIB
+        # Exercise all 18,000 frames in memory without writing two large captures.
+        report = checker.make_report(data, None, spec["limits"], False, full=True)
+        self.assertEqual(report["mode"], "report-only")
+        self.assertEqual(report["traversal"]["status"], "proposed")
+        self.assertEqual(report["findings"], ["chunk_geometry_quarantine"])
+        self.assertEqual(self.row(report, "heap_allocated_peak_bytes")["sample_count"], 600)
+        data["frame_samples"][-1].pop("heap_allocated_bytes")
+        with self.assertRaisesRegex(checker.InvalidInput, "heap sample"):
+            checker.make_report(data, None, spec["limits"], False, full=True)
+
+    def test_native_frame_resources_and_sparse_heap_high_water(self) -> None:
+        data = capture()
+        for index, frame in enumerate(data["frame_samples"]):
+            if index % 10 == 0:
+                frame["heap_allocated_bytes"] = 100 * MIB + index * 1024
+            frame["gpu_memory_bytes"] = 50 * MIB + index * 1024
+            frame["chunk_geometry_quarantine"] = 1 if index < 500 else 20
+        report = self.report(data)
+        for name in (*checker.RESOURCE_FIELDS, "heap_allocated_peak_bytes", "gpu_memory_peak_bytes"):
+            self.assertIn(name, report["findings"])
+        self.assertEqual(self.row(report, "heap_allocated_peak_bytes")["sample_count"], 100)
+        with self.assertRaisesRegex(checker.InvalidInput, "cannot replace"):
+            self.report(data, sidecar([0]))
+        self.assertEqual(self.cli(data, "--full").returncode, 2)
 
     def test_monotonic_growth_and_far_metric_coverage(self) -> None:
         report = self.report(capture([1000 + index for index in range(1000)]),
@@ -89,10 +223,10 @@ class SoakDriftTest(unittest.TestCase):
         report = self.report(data, sidecar(values))
         self.assertEqual(report["findings"], [])
         self.assertTrue(all(row["verdict"] == "ok" for row in report["series"]
-                            if row["sample_count"]))
+                            if row["sample_count"] and row["kind"] != "frame"))
 
-    def test_step_is_not_growth_but_staircase_is(self) -> None:
-        for values, expected in [([0] * 500 + [100] * 500, "ok"),
+    def test_step_and_staircase_are_growth(self) -> None:
+        for values, expected in [([0] * 500 + [100] * 500, "finding"),
                                  ([index // 100 * 10 for index in range(1000)], "finding")]:
             with self.subTest(expected=expected):
                 report = self.report(capture(), sidecar(values))
@@ -112,9 +246,10 @@ class SoakDriftTest(unittest.TestCase):
         for index, row in enumerate(data["frame_samples"]):
             row["frame_wall_ms"] = 10 + index // 90 if index % 10 == 0 else 10
         report = self.report(data)
-        self.assertIn("frame_wall_ms.p99", report["findings"])
-        self.assertNotIn("frame_wall_ms.p50", report["findings"])
-        self.assertNotIn("gpu_frame_ms.p99", report["findings"])
+        self.assertEqual(report["findings"], [])
+        self.assertGreater(self.row(report, "frame_wall_ms.p99")["relative_growth"], 0)
+        self.assertEqual(self.row(report, "frame_wall_ms.p50")["relative_growth"], 0)
+        self.assertEqual(self.row(report, "gpu_frame_ms.p99")["relative_growth"], 0)
         self.assertEqual(self.report(capture())["findings"], [])
         for row in data["frame_samples"]:
             row["frame_wall_ms"] = None
@@ -125,12 +260,13 @@ class SoakDriftTest(unittest.TestCase):
         for index, row in enumerate(data["frame_samples"]):
             row["frame_wall_ms"] = 10 + index / 100
         report = self.report(data)
-        self.assertIn("frame_wall_ms.p50", report["findings"])
-        self.assertIn("frame_wall_ms.p99", report["findings"])
+        self.assertEqual(report["findings"], [])
+        self.assertGreater(self.row(report, "frame_wall_ms.p50")["relative_growth"], 0)
+        self.assertGreater(self.row(report, "frame_wall_ms.p99")["relative_growth"], 0)
 
     def test_nearest_rank_and_equal_count_buckets(self) -> None:
         entry = {"kind": "frame", "samples": list(enumerate(range(101)))}
-        limits = dict(checker.APPROVED_DEFAULTS, settle_fraction=0, buckets=2)
+        limits = dict(checker.tolerances([]), settle_fraction=0, buckets=2)
         row = checker.evaluate("frame_wall_ms.p99", entry, limits, 99)
         self.assertEqual((row["first_bucket_value"], row["last_bucket_value"]), (49, 100))
         self.assertEqual(row["usable_samples"], 101)
@@ -171,27 +307,30 @@ class SoakDriftTest(unittest.TestCase):
         self.assertTrue(all(row["verdict"] == "unavailable" for row in report["series"]))
         self.assertTrue(all(row["first_bucket_value"] is None for row in report["series"]))
         self.assertIn("heap", report["unavailable_groups"])
-        self.assertIn("GPU memory total", report["unavailable_groups"])
+        self.assertIn("GPU memory", report["unavailable_groups"])
         self.assertIn("ChunkGeometryPool quarantine", report["unavailable_groups"])
         self.assertEqual(self.row(self.report(capture([10] * 54)), "far.tier1.wanted")["verdict"],
                          "insufficient")
         self.assertEqual(self.row(self.report(capture([10] * 55)), "far.tier1.wanted")["verdict"],
                          "ok")
         self.assertEqual(self.cli({"schema": "luminumbra.render_benchmark.v3", "gl_renderer": HARDWARE},
-                                  "--enforce").returncode, 0)
+                                  "--enforce").returncode, 2)
 
     def test_floors_relative_tolerance_and_strict_rising_steps(self) -> None:
-        limits = dict(checker.APPROVED_DEFAULTS, settle_fraction=0)
+        limits = dict(checker.tolerances([]), settle_fraction=0)
         for values, name, expected in [
                 (list(range(100)), "far.tier1.wanted", "finding"),
-                ([index / 20 for index in range(100)], "far.tier1.wanted", "ok"),
-                ([10000 + index for index in range(100)], "far.tier1.wanted", "ok"),
-                ([0] * 10 + [9] * 90, "chunk_geometry_quarantine", "ok"),
+                ([index / 20 for index in range(100)], "far.tier1.wanted", "finding"),
+                ([10000 + index for index in range(100)], "far.tier1.wanted", "finding"),
+                ([0] * 10 + [8] * 90, "chunk_geometry_quarantine", "ok"),
+                ([0] * 10 + [9] * 90, "chunk_geometry_quarantine", "finding"),
+                ([100] * 50 + [110] * 50, "far.tier1.wanted", "ok"),
+                ([100] * 50 + [111] * 50, "far.tier1.wanted", "finding"),
                 ([0] * 20 + [index // 10 for index in range(80)], "chunk_geometry_quarantine", "ok")]:
             entry = {"kind": "level", "samples": list(enumerate(values))}
             self.assertEqual(checker.evaluate(name, entry, limits)["verdict"], expected)
         self.assertEqual(checker.tolerances(["quarantine_abs=0"])["quarantine_abs"], 0)
-        entry = {"kind": "level", "samples": list(enumerate(range(100)))}
+        entry = {"kind": "level", "samples": list(enumerate([0] * 50 + [100] * 50))}
         self.assertEqual(checker.evaluate("chunk_geometry_quarantine", entry,
                          dict(limits, quarantine_abs=200))["verdict"], "ok")
 
@@ -203,43 +342,44 @@ class SoakDriftTest(unittest.TestCase):
         result = self.cli(capture(), "--samples", str(samples), "--json-out", str(output))
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("report-only", result.stdout)
-        self.assertIn("tolerances are approved defaults", result.stdout)
         self.assertIn("Findings: chunk_geometry_quarantine", result.stdout)
         report = json.loads(output.read_text(encoding="utf-8"))
         self.assertEqual(report["schema"], "luminumbra.soak_drift_report.v1")
         self.assertEqual(report["mode"], "report-only")
-        self.assertTrue(report["tolerances_approved"])
-        self.assertEqual(self.cli(capture(), "--samples", str(samples), "--enforce").returncode, 1)
-        clean = self.cli(capture(), "--enforce")
-        self.assertEqual(clean.returncode, 0, clean.stderr)
-        self.assertIn("Soak drift: enforce", clean.stdout)
+        self.assertFalse(report["tolerances_approved"])
+        for options in ([], ["--samples", str(samples)]):
+            refused = self.cli(capture(), *options, "--enforce")
+            self.assertEqual(refused.returncode, 2)
+            self.assertIn("owner approval", refused.stderr)
         self.assertEqual(list(self.directory.glob("*.tmp")), [])
         zero_override = self.cli(capture(), "--tolerance", "memory_pct=0")
         self.assertEqual(zero_override.returncode, 0, zero_override.stderr)
-        self.assertIn("overridden, not the approved defaults", zero_override.stdout)
+        self.assertIn('"memory_pct": 0', zero_override.stdout)
 
     def test_invalid_inputs_in_both_modes_preserve_output(self) -> None:
         output = self.directory / "report.json"
         output.write_text("unchanged", encoding="utf-8")
+        # Exercise the rejection matrix in process. The growth controls above
+        # test the isolated executable and its real exit codes.
+        path = self.directory / "input.json"
+        valid = json.dumps(capture([10]))
         for mode in ([], ["--enforce"]):
             for data, options in [
                     ("{", []), ('{"schema": 1, "schema": 2}', []),
                     ('{"x": NaN}', []), ('{"x": Infinity}', []), ("[]", []),
-                    (capture(), ["--tolerance", "unknown=1"]),
-                    (capture(), ["--tolerance", "buckets=1e38"]),
-                    (capture(), ["--tolerance", "buckets=0"]),
-                    (capture(), ["--tolerance", "buckets=2.5"]),
-                    (capture(), ["--tolerance", "settle_fraction=1"]),
-                    (capture(), ["--tolerance", "monotonic_fraction=-1"]),
-                    (capture(), ["--tolerance", "memory_pct=nan"]),
-                    (capture(), ["--samples", str(self.directory / "missing")]),
-                    ({"schema": "wrong"}, []),
-                    ({"schema": "luminumbra.render_benchmark.v3", "frame_samples": [{}, 1]}, []),
-                    ({"schema": "luminumbra.render_benchmark.v3", "far_budget": []}, [])]:
-                with self.subTest(mode=mode, data=str(data)[:50], options=options):
-                    result = self.cli(data, *mode, *options, "--json-out", str(output))
-                    self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
-                    self.assertNotIn("Traceback", result.stderr)
+                    *((valid, ["--tolerance", value]) for value in (
+                        "unknown=1", "frame_p99_pct=1", "buckets=1e38", "buckets=0", "buckets=2.5",
+                        "settle_fraction=1", "monotonic_fraction=-1", "memory_pct=nan")),
+                    (valid, ["--samples", str(self.directory / "missing")]),
+                    ('{"schema": "wrong"}', []),
+                    (json.dumps(dict(capture([]), frame_samples=[{}, 1])), []),
+                    (json.dumps(dict(capture([]), far_budget=[])), [])]:
+                with self.subTest(mode=mode, data=data[:50], options=options):
+                    path.write_text(data, encoding="utf-8")
+                    with patch("sys.stderr", new_callable=io.StringIO) as error:
+                        code = checker.main([str(path), *mode, *options, "--json-out", str(output)])
+                    self.assertEqual(code, 2, error.getvalue())
+                    self.assertIn("check_soak_drift:", error.getvalue())
                     self.assertEqual(output.read_text(encoding="utf-8"), "unchanged")
 
     def test_sidecar_unknown_series_and_invalid_cases(self) -> None:
@@ -306,7 +446,7 @@ class SoakDriftTest(unittest.TestCase):
         source = ("luminumbra.traversal.v1\nseed 424242\npreset_identity abc\n"
                   "content_identity 123\n")
         script.write_text(source, encoding="utf-8")
-        data = capture()
+        data = capture([10])
         data["workload"] = {"kind": "traversal", "seed": 424242,
                             "preset_identity": "abc", "content_identity": "123"}
         self.assertEqual(self.cli(data, "--traversal", str(script)).returncode, 0)

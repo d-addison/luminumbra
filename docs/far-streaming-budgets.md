@@ -203,117 +203,136 @@ without a verdict. This offline check does not install runtime settings.
 Hidden v4 cave and edit measurements still need p99 at or below 16.67 ms.
 Their timing verdict remains `unqualified` for native render acceptance.
 
-## Long-traversal soak (issue #1422)
+## Long-traversal soak (issue #1422) {#far-traversal-soak}
 
-The soak checks slow memory, residency and frame-time growth during high-speed
-travel. `tools/perf/fixtures/soak.traversal` consumes about 60 km at 100 m/s:
-a figure-eight with two tangent 1000 m radius lobes, then a roughly 48 km
-straight drift. Its 600 seconds of simulation are 18000 ticks at 30 Hz, the
-existing measured-frame cap. A longer soak requires a separate engine change.
-`tools/perf/fixtures/soak-smoke.traversal` uses the same shape for 60 seconds
-(1800 ticks), with 300 m radius lobes. Wall-clock run duration depends on achieved
-frame rate; one measured frame advances one simulation tick.
+Both `luminumbra.traversal.v1` scripts follow a figure-eight and then fly
+straight at 100 m/s. Each measured frame advances one 30 Hz simulation tick.
+The checker compares the seed (424242), preset, revision and identities with
+the default world in `tools/perf/qualification/far-budgets.json`. Straight
+distance is the distance actually flown after the second crossing. The final
+waypoint extends beyond the last tick.
 
-On the RTX 5070 Ti qualification host, use an evidence directory outside the
-checkout and the runtime configuration required for Ladder far-tier observations:
+`tools/perf/qualification/traversal-soak.json` defines two policies. CI
+enforces the short smoke limits. **The full run is a proposal awaiting owner
+approval.** Its findings are informational even when growth exceeds a limit.
+Timing evidence belongs to v0.8.0. This checker never gates on frame time.
+
+| Setting | Headless smoke, enforced | Native full run, proposed |
+| --- | --- | --- |
+| Script under `tools/perf/fixtures/` | `soak-smoke.traversal` | `soak.traversal` |
+| Simulation duration and frames | 60 s, 1,800 | 600 s, 18,000 (frame cap) |
+| Lobe radius / total travel / straight drift | 300 m / 6 km / 2,240.8 m | 1,000 m / 60 km / 47,442.6 m |
+| Heap drift | 20% and 1 MiB | 5% and 64 MiB |
+| GPU and far-tier memory drift | 20% and 8 MiB | 5% and 16 MiB |
+| Quarantine drift | 16 entries | 8 entries |
+| Far residency drift per tier | 25% and 12 records | 10% and 8 records |
+| Minimum fraction of rising steps | 100% | 80% |
+| Initial samples discarded / buckets | 10% / 10 | 10% / 10 |
+
+### Headless CI smoke
+
+In a configured release build, run the fixture checks, the short traversal
+and the synthetic detector tests together.
 
 ```sh
-mkdir -p /evidence/soak-YYYY-MM-DD
-/runtime/luminumbra_client_app --no-audio --hidden-window \
-  --render-benchmark /evidence/soak-YYYY-MM-DD/capture.json \
-  --render-benchmark-schema v3 \
-  --traversal tools/perf/fixtures/soak.traversal \
-  --capture-size 3440x1440 --perf-profile performance \
-  --render-benchmark-warmup 400
-python3 -I -B tools/perf/validate_render_capture.py \
-  /evidence/soak-YYYY-MM-DD/capture.json \
-  --traversal tools/perf/fixtures/soak.traversal \
-  --qualified-renderer 'NVIDIA GeForce RTX 5070 Ti'
-python3 -I -B tools/perf/check_soak_drift.py \
-  /evidence/soak-YYYY-MM-DD/capture.json \
-  --traversal tools/perf/fixtures/soak.traversal \
-  --json-out /evidence/soak-YYYY-MM-DD/soak-report.json
+cmake --build build/release --target render_measurement_test traversal_soak_test --parallel 2
+ctest --test-dir build/release --no-tests=error --output-on-failure \
+  -R '^(RenderSoakTraversalFixtures|RenderTraversalSoakSmoke|SoakDriftCheckerPython)$'
 ```
 
-Replace `YYYY-MM-DD` with the run date before running the commands. These v1
-traversals require schema v3; schema v4 requires a scripted v2 workload. The
-traversal owns the measured frame count, so do not pass a separate frame count.
-Retain the runtime/build identity, configuration, command, process log, capture,
-validation result and report together under `/evidence/soak-YYYY-MM-DD/`. The first
-native RTX 5070 Ti run and its evidence remain pending; this slice records no
-native performance claim. CI runs only the fixture-parse smoke and Python unit
-tests, never a native soak.
+`RenderTraversalSoakSmoke` drives the production camera sampler, far wanted
+set, build selection and eviction policy at every tick. Builds complete
+synchronously. The test records wanted and uploaded resident counts for V1–V5
+and the heap capacity in bytes of the wanted and resident vectors. A headless
+driver signals fences on polling. Each tick submits and retires a terrain
+slice through the real `ChunkGeometryPool` and records its backing storage
+and quarantined count. These are deterministic resource charges. The smoke
+requires no client, graphics context or display and makes no native GPU claim.
 
-The checker reads existing exports and never launches a client. Its default is
-**report-only**, printing findings and exiting 0. `--enforce` explicitly opts into
-exit 1 when findings exist (0 otherwise). Invalid or unreadable input returns 2
-in either mode. Unavailable and insufficient series never affect the exit code.
-The project owner approved the duration, drift distance and tolerances below.
-The soak stays a native-host report, not a required CI check, and the checker
-stays report-only by default until the first native soak report is reviewed:
+The checker recognizes `luminumbra.traversal_soak_smoke.v1` separately from
+hardware captures. It verifies the exact script, continuous frame IDs and
+complete resource series. It rejects smoke overrides and sidecars. Exit 0
+means the smoke passed, 1 means a growth finding, and 2 means invalid input
+or incomplete observations. To retain the report, run
+`python3 -B -I tools/perf/check_soak_drift.py --smoke-driver "$PROBE" --json-out "$REPORT"`
+with `PROBE` set to the built `traversal_soak_test` executable.
 
-| Setting | Value |
-| --- | --- |
-| Full duration / consumed distance / straight drift | 600 s / about 60 km / roughly 48 km |
-| Smoke duration | 60 s |
-| Frame p50 / p99 relative growth | 5% / 10%, both with 0.25 ms absolute floor |
-| Far-tier and GPU memory relative growth | 5%, with 16 MiB absolute floor |
-| Heap / process memory relative growth | 5%, with 64 MiB absolute floor |
-| Quarantine growth | More than 8 entries, absolute only |
-| Far residency relative growth | 10%, with 8-count absolute floor |
-| Strictly increasing bucket-step fraction | At least 0.8 |
-| Settling fraction / consecutive equal-count buckets | 0.10 / 10 |
+### Native RTX 5070 Ti run
 
-Repeat `--tolerance NAME=VALUE` to override a setting; the report then marks
-the tolerances as not approved. Names are
-`frame_p50_pct`, `frame_p99_pct`, `memory_pct`, `heap_pct`, `quarantine_abs`,
-`residency_pct`, `monotonic_fraction`, `settle_fraction` and `buckets`.
-Unknown names are invalid input. The checker drops the first settling fraction
-of each series and requires at least five usable samples per bucket. Level
-series compare first/last bucket medians and require relative growth, absolute
-growth and the rising-step fraction together; flat steps do not rise. Frame
-series use bucket p50 and p99, with nearest-rank percentiles
-(sorted sample at `ceil(p * count) - 1`, zero-based). High-water series instead
-compare the end against the sample at the two-thirds index of the post-settling
-series, requiring relative and absolute growth in that last third. The report
-retains bucket endpoints and separately labels that high-water baseline and end.
-Only measured `far_budget.frames` rows are used; `far_world.frames` is out of scope.
+The first native run is pending. From the checkout root, use a clean release
+runtime with Ladder enabled and a fresh settings profile.
+Set `CLIENT`, `RUNTIME` and `EVIDENCE` to absolute paths for the executable,
+runtime root and an existing evidence directory outside the checkout.
+The v1 script owns the measured frame count and requires benchmark schema v3.
 
-Engine gaps:
+```sh
+set -eu
+RUN="$EVIDENCE/soak-$(date +%F)-$(git rev-parse --short HEAD)"
+mkdir "$RUN"
+mkdir "$RUN/saves"
+git rev-parse HEAD > "$RUN/revision.txt"
+cp tools/perf/fixtures/soak.traversal tools/perf/qualification/traversal-soak.json "$RUN/"
+"$CLIENT" --no-audio --no-menu-backdrop --hidden-window \
+  --runtime-root "$RUNTIME" --save-root "$RUN/saves" \
+  --render-benchmark "$RUN/capture.json" --render-benchmark-schema v3 \
+  --traversal tools/perf/fixtures/soak.traversal --capture-size 3440x1440 \
+  --perf-profile performance --render-benchmark-warmup 400 > "$RUN/client.log" 2>&1
+python3 -B -I tools/perf/validate_render_capture.py "$RUN/capture.json" \
+  --traversal tools/perf/fixtures/soak.traversal \
+  --qualified-renderer 'NVIDIA GeForce RTX 5070 Ti' --profile performance \
+  --width 3440 --height 1440 --warmup-frames 400 --frames 18000 > "$RUN/validation.json"
+python3 -B -I tools/perf/check_soak_drift.py "$RUN/capture.json" \
+  --full --json-out "$RUN/soak-report.json"
+```
 
-- `ChunkGeometryPool::retired_count()` exposes quarantine size and `storage_bytes()`
-  exposes pool storage, but no artifact exports either as a time series.
-- Process memory `working_set_bytes`, `peak_working_set_bytes` and `private_bytes`
-  exist only in `luminumbra.memory_watermark.v1`, a single snapshot from
-  `RuntimeStateRecorder::write_memory_watermark` when `--memory-watermark-mb` is
-  exceeded. There is no per-frame heap series.
-- GPU memory over time is available per far tier in
-  `far_budget.frames[].tiers[].memory`, with no whole-process or terrain-pool figure.
-- Per-frame benchmark rows carry frame times; the far budget block carries tier
-  residency counts and tier memory.
+Retain the build manifest, runtime settings, driver version and exact command
+with the capture, process log, validation and report in
+`$EVIDENCE/soak-YYYY-MM-DD-<revision>/`. The validator checks the native
+renderer, camera path and capture contract. The checker verifies the full
+script, tick count, Ladder mode and resource coverage. Missing evidence
+returns 2. A complete native report returns 0 even with findings.
+`--enforce` is refused for native captures.
 
-Until the engine exports heap, process-memory and quarantine series, supply a
-host-side sampler's sidecar with
-`--samples /evidence/soak-YYYY-MM-DD/samples.json` on the drift-checker command. A
-whole-process GPU sampler can also fill the missing GPU total. This slice does
-not implement a sampler. Sidecar format:
+### What the report measures
+
+Native v1 traversal frames record allocated heap bytes once per simulation
+second using the Windows default process heap or glibc `mallinfo2` where
+available. Each measured render records the render resource registry's
+estimated GPU bytes and `ChunkGeometryPool::retired_count()`. GPU bytes
+cover tracked storage, including the terrain pool. Driver allocations
+outside the registry are unobserved. The checker derives running maxima
+from heap and GPU samples. It also reads measured `far_budget.frames`
+for V1–V5 wanted, covering, settled, pending, building and ready counts,
+plus CPU, GPU, total and peak bytes. Missing counters stay unavailable.
+
+After settling, the checker splits each series into consecutive equal-count
+buckets (at least five samples each). **Either** of two conditions produces
+a resource finding.
+
+- Bucket medians never decrease and the fraction of strictly rising steps
+  reaches the configured minimum. This catches slow leaks below the floors.
+- Growth exceeds both the absolute and relative limits, or just the absolute
+  limit for quarantine. Levels compare first and last bucket medians.
+  High-water series compare the sample two-thirds through the retained
+  observations with the final sample, allowing an early plateau.
+
+The JSON report (`luminumbra.soak_drift_report.v1`) includes bucket values,
+sample counts, growth and findings. Frame wall and available GPU times use
+nearest-rank p50, p95 and p99 in each bucket and are always descriptive.
+Smoke wall times cover CPU work only.
+
+For offline inspection of partial or older v3/v4 captures, omit `--full`.
+`--traversal` checks identity pins only. `--tolerance NAME=VALUE` overrides
+a proposed resource setting for analysis. An optional `--samples` sidecar
+can supplement missing series without replacing embedded data. Use
+nondecreasing elapsed seconds and nonnegative finite values.
 
 ```json
 {"schema":"luminumbra.soak_samples.v1","series":{
   "heap_private_bytes":{"kind":"level","samples":[[0,100000000],[1,100000000]]},
-  "chunk_geometry_quarantine":{"kind":"level","samples":[[0,0],[1,0]]}
+  "heap_peak_working_set_bytes":{"kind":"high_water","samples":[[0,120000000],[1,120000000]]}
 }}
 ```
-
-Sample pairs are nondecreasing elapsed seconds and nonnegative finite values.
-Recognised metrics are `heap_private_bytes`, `heap_working_set_bytes`,
-`heap_peak_working_set_bytes`, `gpu_memory_bytes` and
-`chunk_geometry_quarantine`. Use `high_water` for `heap_peak_working_set_bytes`;
-other metrics accept `level` or `high_water` according to sampler semantics. Unknown sidecar names are
-retained as extra series using memory proposals in their supplied units; they
-cannot replace capture series. Missing instrumentation is listed as unavailable,
-never as measured zero. JSON reports use `luminumbra.soak_drift_report.v1` and are
-published by atomic replacement after validation.
 
 ## Review evidence
 
@@ -355,8 +374,8 @@ failures and final-index publication ordering. Both suites run without an engine
 The acceptance evidence inventory is
 `tools/ci/acceptance/rows/render.far-budget-harness.json`.
 
-`RenderSoakTraversalFixtures` covers both soak scripts' parse, frame cap, bounded
-positions, drift and speed. `SoakDriftCheckerPython` covers synthetic growth,
-noise, plateaus, high-water and timing drift, missing data, input refusals,
-provenance, report-only/enforcing exits and atomic report publication. The Python
-suite is registered in both CTest and the shared standalone Python inventory.
+`RenderSoakTraversalFixtures` checks both scripts. `RenderTraversalSoakSmoke`
+runs the short route through the enforced resource checks. `SoakDriftCheckerPython`
+covers slow leaks, steps, bounded noise, high-water plateaus, informational
+timing, incomplete data, provenance, exit codes and atomic report publication.
+It runs in CTest and the standalone Python suite.
