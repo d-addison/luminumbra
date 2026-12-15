@@ -39,9 +39,25 @@ struct FrameAudioState {
     int sunUp = -1; // -1 uninitialized, 0 below horizon, 1 above
     std::unordered_map<std::uint32_t, std::pair<glm::vec2, float>> stride;
 
+    AudioEventHandle rustleHandle{};
+    std::uint64_t rustleSite = 0;
+
+    void UpdateRustle(IAudioManager& audio,
+                      const PartSound* sound,
+                      std::uint64_t site,
+                      const glm::vec3& position,
+                      float wetness) {
+        if (rustleHandle && (!sound || site != rustleSite))
+            audio.StopEvent(rustleHandle);
+        rustleHandle = sound ? audio.PlayPart(*sound, site, 0, position, wetness) : 0;
+        rustleSite = rustleHandle ? site : 0;
+    }
+
     // Stop owned loops before forgetting their flags. Null audio needs only the state reset.
     void Reset(Luminumbra::Client::IAudioManager* audioManager = nullptr) {
         if (audioManager) {
+            if (rustleHandle)
+                audioManager->StopEvent(rustleHandle);
             if (rainOn)
                 audioManager->StopAmbientLoop("ambient_rain");
             if (waterOn)

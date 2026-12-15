@@ -1404,7 +1404,9 @@ void ShaderScene::GrassPrefixParity() {
     constexpr std::size_t BladeWords = static_cast<std::size_t>(Cap) * 9;
     std::array<std::uint32_t, 512 * 9> metadata{};
     for (std::size_t chunk = 0; chunk < 512; ++chunk) {
-        metadata[chunk * 8 + 3] = std::bit_cast<std::uint32_t>(1.f);
+        metadata[chunk * 8] = static_cast<std::uint32_t>(chunk); // hash basis, low word
+        metadata[chunk * 8 + 2] = 8192;                          // candidate count
+        metadata[chunk * 8 + 3] = 8192;                          // local quota
         metadata[chunk * 8 + 4] = std::bit_cast<std::uint32_t>(static_cast<float>(chunk));
         metadata[chunk * 8 + 7] = std::bit_cast<std::uint32_t>(1.f);
     }
@@ -1447,13 +1449,14 @@ void ShaderScene::GrassPrefixParity() {
     for (unsigned pattern = 0; pattern < 3; ++pattern) {
         SCOPED_TRACE(pattern);
         std::array<float, 8192 * 4> surface{};
+        unsigned ordinal = 0;
         for (std::size_t candidate = 0; candidate < 8192; ++candidate) {
             surface[candidate * 4] = 1.f;
             surface[candidate * 4 + 1] = 1.f;
-            surface[candidate * 4 + 3] = pattern == 0                             ? 0.f
-                                         : pattern == 1                           ? 1.f
-                                         : candidate % 64 < (candidate / 64) % 65 ? 1.f
-                                                                                  : 0.f;
+            if (pattern == 1 || (pattern == 2 && candidate % 64 < (candidate / 64) % 65)) {
+                // One-based code for card zero, in accepted candidate order.
+                surface[candidate * 4 + 3] = static_cast<float>(1u + 256u * ordinal++);
+            }
         }
         glBindBuffer(GL_SHADER_STORAGE_BUFFER, storage[7]);
         glBufferData(GL_SHADER_STORAGE_BUFFER, sizeof(surface), surface.data(), GL_STATIC_COPY);
@@ -1543,7 +1546,7 @@ TEST_F(ShaderScene, GrassHasSeparatedBladesAndClutterHasCutoutCorners) {
     glGenVertexArrays(1, &vao);
     glBindVertexArray(vao);
     // A real crossed-card instance; the second card is edge-on to the view.
-    // The visible card spans NDC [-.8,.8] in both axes above its buried root.
+    // The visible card spans NDC [-.8,.8] in both axes with the root on its lower edge.
     glVertexAttrib3f(0, 0, -.8f, 0);
     glVertexAttrib2f(1, .8f, 1.6f);
     glVertexAttrib2f(3, 0, 0);
