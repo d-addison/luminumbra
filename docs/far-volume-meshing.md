@@ -46,6 +46,47 @@ accepted 32 km rendering qualification extent. A renderer must separately select
 its coordinate conversion. Double local coordinates also have finite precision;
 arbitrarily large vertical spans do not imply arbitrarily precise geometry.
 
+## Compact ladder render meshes
+
+The client converts the mesh to `FarTileVertex` after meshing. The 12-byte
+record contains three unsigned 16-bit local coordinates, two signed normalised
+bytes for an octahedral normal with Y as the pole, and the 32-bit material.
+The vertex attributes and the fragment shader's three-word buffer reads use
+the same layout. The source mesh, live chunks, legacy F1/F2 meshes, simulation,
+save data and authority hashes retain their existing representations.
+
+For sample spacing S, X and Z use steps of S/256 and Y uses S/64. Rounding
+the source double to the nearest step gives these maximum **per-axis**
+errors in metres, before the camera transform.
+
+| Tier | X or Z (S/512) | Y (S/128) |
+|---|---:|---:|
+| V1 | 1/128 | 1/32 |
+| V2 | 1/64 | 1/16 |
+| V3 | 1/32 | 1/8 |
+| V4 | 1/16 | 1/4 |
+| V5 | 1/8 | 1/2 |
+
+An edge is exactly 32,768 horizontal steps. The vertical origin is a whole
+brick and may differ between neighbours. Every origin shift adds an integer
+number of steps, and half-step ties round toward the higher coordinate.
+The mesher uses the same ordered density samples on either side. Spans
+exceeding 65,535 vertical steps are refused. The draw and its CPU coverage
+check use a common camera grid so the shader's float addition reconstructs
+shared vertices bit-identically within each tier. This adds at most 1/1024 m
+per horizontal axis and 1/256 m vertically. Tier transitions retain the
+existing overlap and ownership rules.
+
+Each wet cell references four sample points, sharing them with adjacent
+cells. Terrain and water use `meshopt_optimizeVertexCache` on separate
+triangle ranges to preserve winding and the terrain/water split. Temporary
+storage is charged to the builder's pool. Each retained or uploaded mesh
+costs 12 bytes per vertex and 4 bytes per index for its geometry buffers.
+The five-tier fixture in `test/rendering/FarVolumeUpload_test.cpp` builds
+one terrain plane and one fully wet sheet per tier. Sharing water corners
+reduces both retained geometry and upload bytes from 8,862,780 to 5,929,080
+for those five tiles at the same 12-byte stride.
+
 ## Authority and border normals
 
 The caller supplies the immutable field identity and the same bounded, pure

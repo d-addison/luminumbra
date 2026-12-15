@@ -1,5 +1,6 @@
 #include "luminumbra_client/rendering/FarVolumeUpload.h"
 
+#include <array>
 #include <chrono>
 #include <gtest/gtest.h>
 #include <limits>
@@ -101,7 +102,7 @@ TEST(FarVolumeUpload, CombinedWetAllocationByteDebitAndWaterFailurePreserveOldPa
         EXPECT_GT(result->mesh().terrain_indices, 0u);
         EXPECT_EQ(result->mesh().indices.size(),
                   result->mesh().terrain_indices + result->mesh().water_indices);
-        EXPECT_GT(bytes, 65536u * sizeof(FarTileVertex) + 98304u * sizeof(std::uint32_t));
+        EXPECT_EQ(bytes, 2u * (16641u * 12u + 98304u * 4u));
         FarVolumeUploadedTile output;
         std::size_t calls = 0;
         const auto backend = [&calls](const FarVolumeRenderMesh& mesh) {
@@ -149,6 +150,53 @@ TEST(FarVolumeUpload, CombinedWetAllocationByteDebitAndWaterFailurePreserveOldPa
             EXPECT_EQ(calls, 1u);
         }
     }
+    jobs.shutdown();
+}
+
+TEST(FarVolumeUpload, AllTierWetPlaneTraversalChargesOnlySharedCompactVertices) {
+    JobSystem jobs;
+    jobs.startup(1);
+    FarTierBudgets budgets;
+    budgets.bytes.fill(64 * 1024 * 1024);
+    FarVolumeTierMemory memory(budgets);
+    std::array<FarVolumeUploadedTile, kFarTierCount> resident;
+    std::uint64_t uploaded = 0, retained = 0;
+    // One 128 x 128 terrain plane and one fully wet sheet per tier.
+    constexpr auto points = 129u * 129, cells = 128u * 128;
+    constexpr auto bytes = 2u * (points * 12 + cells * 6 * 4);
+    constexpr auto unshared_water_bytes = (points + 4 * cells) * 12 + 2 * cells * 6 * 4;
+    for (std::size_t level = 1; level <= kFarTierCount; ++level) {
+        SCOPED_TRACE(level);
+        FarVolumeBuildQueue queue(jobs, *memory.Pool(level), UploadLimits());
+        auto request = UploadRequest();
+        request.identity.key = {static_cast<std::uint8_t>(level), -1, 0};
+        request.intent.key = {level, -1, 0};
+        request.water = std::make_shared<const FarWorldConstantWaterObservation>(42, true, 0.0f);
+        request.water_bound = FarWorldWaterBound{false, 0, 0};
+        const auto result = Build(queue, request);
+        ASSERT_TRUE(result);
+        ASSERT_EQ(result->status(), FarVolumeBuildStatus::Ready);
+        EXPECT_EQ(FarVolumeRenderRetainedBytes(result->mesh()), bytes);
+        const auto backend = [&](const FarVolumeRenderMesh& mesh) {
+            uploaded += Bytes(mesh);
+            return std::make_unique<FakeGpu>(Bytes(mesh));
+        };
+        ASSERT_TRUE(UploadFarVolume(*result,
+                                    request.identity,
+                                    request.intent,
+                                    memory,
+                                    Bytes(result->mesh()),
+                                    backend,
+                                    resident[level - 1]));
+        const auto gpu_bytes = Observe(memory, level).bytes_gpu;
+        EXPECT_EQ(gpu_bytes, bytes);
+        retained += gpu_bytes;
+    }
+    EXPECT_EQ(uploaded, kFarTierCount * bytes);
+    EXPECT_LT(uploaded, kFarTierCount * unshared_water_bytes);
+    EXPECT_EQ(retained, uploaded);
+    RecordProperty("upload_bytes", uploaded);
+    RecordProperty("resident_bytes", retained);
     jobs.shutdown();
 }
 
