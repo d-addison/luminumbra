@@ -1422,6 +1422,27 @@
       "source": "Luminumbra test fixtures"
     },
     {
+      "bytes": 525,
+      "license": "MIT",
+      "path": "test/fixtures/active-regions/devel-off-plant-edit/v2/plant-entities.json",
+      "sha256": "75bcfbd6b3ad7e92d457aac118cfbe24e41777f73a5795b6ad4ab7a169378634",
+      "source": "Luminumbra test fixtures"
+    },
+    {
+      "bytes": 509,
+      "license": "MIT",
+      "path": "test/fixtures/active-regions/devel-off-plant-edit/v2/snapshot.json",
+      "sha256": "6132285ec91be7ebb237cfb59bd209e32e1ef69a81032d1a995c4fa6d330e648",
+      "source": "Luminumbra test fixtures"
+    },
+    {
+      "bytes": 150,
+      "license": "MIT",
+      "path": "test/fixtures/active-regions/devel-off-plant-edit/v2/world-manifest.json",
+      "sha256": "12b629acc2282474cb32e18795358806545f1b8de3ee3139fe7b55ea4f0b76d8",
+      "source": "Luminumbra test fixtures"
+    },
+    {
       "bytes": 114,
       "license": "MIT",
       "path": "test/fixtures/active-regions/devel-off-plant-edit/world-manifest.json",
@@ -1433,6 +1454,27 @@
       "license": "MIT",
       "path": "test/fixtures/active-regions/devel-off/r.0.0.lmr",
       "sha256": "be83faddcb10be2dad186de415d074db0b6ff0352fdc5b95b81e92c904f3d65e",
+      "source": "Luminumbra test fixtures"
+    },
+    {
+      "bytes": 188,
+      "license": "MIT",
+      "path": "test/fixtures/active-regions/devel-off/v2/plant-entities.json",
+      "sha256": "c2d6717fa47a109fa067b1928c4b27617d718ef5e44bee560e47f3b911ad5595",
+      "source": "Luminumbra test fixtures"
+    },
+    {
+      "bytes": 509,
+      "license": "MIT",
+      "path": "test/fixtures/active-regions/devel-off/v2/snapshot.json",
+      "sha256": "2663ef3fc336bf5f2642e399647cb21452bce7f7cdd4e576a70535a83b6ede3e",
+      "source": "Luminumbra test fixtures"
+    },
+    {
+      "bytes": 150,
+      "license": "MIT",
+      "path": "test/fixtures/active-regions/devel-off/v2/world-manifest.json",
+      "sha256": "12b629acc2282474cb32e18795358806545f1b8de3ee3139fe7b55ea4f0b76d8",
       "source": "Luminumbra test fixtures"
     },
     {

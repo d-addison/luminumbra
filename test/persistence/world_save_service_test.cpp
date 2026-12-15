@@ -5244,10 +5244,11 @@ TEST_F(PersistentPlantSessionTest, UnindexedLegacyOrMissingRosterCannotReplaceLi
     for (const bool missing : {false, true}) {
         const auto candidate = root.path() / (missing ? "missing" : "legacy");
         ASSERT_TRUE(WorldSaveService::write_file_durably(candidate / "world_info.json", "{}"));
-        if (!missing)
+        if (!missing) {
             ASSERT_TRUE(WorldSaveService::write_file_durably(
                 WorldSaveService::plant_entities_path(candidate),
                 Luminumbra::Ecs::SerializeEntityRegistrySnapshotJson(WorldPlantSnapshot(false))));
+        }
         EXPECT_FALSE(session.LoadWorldStateFrom(candidate));
         EXPECT_TRUE(registry.valid(old));
         EXPECT_EQ(session.ComputePlantSubHash(), before);
