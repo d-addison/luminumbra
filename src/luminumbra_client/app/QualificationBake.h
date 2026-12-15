@@ -6,7 +6,6 @@
 #include "luminumbra_common/persistence/WorldSaveService.h"
 #include "luminumbra_common/systems/SHIELD_WorldSystem.h"
 #include "luminumbra_common/world/FarFrozenObservation.h"
-#include "luminumbra_common/world/GameSession.h"
 
 #include <map>
 #include <tuple>
@@ -27,11 +26,14 @@ struct QualificationImage final : World::FarEditedSourceView {
     }
 };
 
-inline nlohmann::json qualification_checkpoint(world::GameSession& session,
-                                               const Traversal& script,
-                                               std::uint64_t edit_frame,
-                                               std::uint64_t frame,
-                                               World::FarCaveMode caves) {
+// Session is the game session (world::GameSession in the client). It stays a template
+// parameter so this engine header takes no include edge on the game layer.
+template<class Session>
+nlohmann::json qualification_checkpoint(Session& session,
+                                        const Traversal& script,
+                                        std::uint64_t edit_frame,
+                                        std::uint64_t frame,
+                                        World::FarCaveMode caves) {
     using Save = Persistence::WorldSaveService;
     const auto& edit = script.actions.back();
     const auto directory = session.GetWorldSaveDir();
