@@ -2439,6 +2439,13 @@ target_link_libraries(audio_disabled_test PRIVATE
     glm
 )
 
+# Exercise the smoke's manifest reader without linking a renderer or creating a window.
+add_executable(far_horizon_stations_test client/FarHorizonStations_test.cpp
+    ../src/luminumbra_client/core/scenarios/FarHorizonStations.cpp)
+target_include_directories(far_horizon_stations_test PRIVATE ../src/luminumbra_client)
+target_link_libraries(far_horizon_stations_test PRIVATE gtest_main nlohmann_json)
+luminumbra_configure_first_party_target(far_horizon_stations_test)
+
 # Capture pinning and size admission are pure policies without a GL dependency.
 add_executable(capture_size_policy_test rendering/capture_size_policy_test.cpp)
 target_include_directories(capture_size_policy_test PRIVATE ../src/luminumbra_client)
@@ -2476,6 +2483,17 @@ add_executable(skinned_test_assets_test
 )
 target_include_directories(skinned_test_assets_test PRIVATE ../src)
 target_link_libraries(skinned_test_assets_test PRIVATE gtest_main luminumbra_common)
+
+# Headless storm quit/reload continuity: drives the client scenario's real capture module
+# against two GameSession instances that share one saved-world directory (issue #1870).
+add_executable(storm_reload_evidence_test
+    common/storm_reload_evidence_test.cpp
+    ../src/luminumbra_client/core/scenarios/StormReloadEvidence.cpp
+)
+target_include_directories(storm_reload_evidence_test PRIVATE ../src ../src/luminumbra_common)
+target_compile_definitions(storm_reload_evidence_test PRIVATE
+    LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
+target_link_libraries(storm_reload_evidence_test PRIVATE gtest_main luminumbra_common)
 
 # Standalone main gate programs registered directly with CTest.
 add_executable(eventbus_order_gate_test
@@ -2821,6 +2839,7 @@ set(LUMINUMBRA_GTEST_TARGETS
     filesystem_path_test
     unique_temp_path_test
     skinned_test_assets_test
+    storm_reload_evidence_test
     tree_lod_test
     rendering_defaults_test
     sky_deck_metrics_test
@@ -2907,6 +2926,7 @@ set(LUMINUMBRA_GTEST_TARGETS
     audio_disabled_test
     capture_scale_test
     capture_size_policy_test
+    far_horizon_stations_test
     isolation_config_test
 )
 
