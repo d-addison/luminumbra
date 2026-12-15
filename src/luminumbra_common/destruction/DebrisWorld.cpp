@@ -83,7 +83,7 @@ struct DebrisWorld::Impl {
     BroadPhaseLayers broad_phase;
     ObjectVsBroadPhase object_vs_broad_phase;
     ObjectPair object_pair;
-    JPH::TempAllocatorImpl temp{4u * 1024u * 1024u};
+    JPH::TempAllocatorImpl temp{32u * 1024u * 1024u};
     JPH::JobSystemSingleThreaded jobs{JPH::cMaxPhysicsJobs};
     JPH::PhysicsSystem physics;
     std::uint32_t bodies = 0;
@@ -94,7 +94,7 @@ struct DebrisWorld::Impl {
         physics.Init(kDebrisMaxBodies,
                      0,
                      2u * kDebrisMaxBodies,
-                     kDebrisMaxBodies,
+                     3u * kDebrisMaxBodies,
                      broad_phase,
                      object_vs_broad_phase,
                      object_pair);

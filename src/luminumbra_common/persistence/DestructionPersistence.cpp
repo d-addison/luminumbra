@@ -302,7 +302,7 @@ bool decode_destructible(const Json& r,
         f.state = static_cast<std::uint8_t>(state);
         const auto fs = static_cast<Comp::FragmentState>(state);
         const bool posed = fs != Comp::FragmentState::Attached && fs != Comp::FragmentState::Culled;
-        if (rec.size() != (posed ? 17u : 1u)) {
+        if (rec.size() != (posed ? 15u : 1u)) {
             fail(error, "destruction.fragments");
             return false;
         }

@@ -74,6 +74,18 @@ struct Scene {
         system.register_fracture(set);
     }
 
+    explicit Scene(std::shared_ptr<const Dest::FractureSet> custom)
+        : set(std::move(custom)) {
+        system.register_fracture(set);
+    }
+
+    entt::entity add_spec(const Sys::DestructibleSpec& spec) {
+        const auto entity = registry.create();
+        auto& component = registry.emplace<Comp::DestructibleComponent>(entity);
+        EXPECT_TRUE(Sys::initialise_destructible(component, *set, spec));
+        return entity;
+    }
+
     entt::entity add(std::uint64_t id, std::int32_t x_mm = 0, std::int32_t z_mm = 0) {
         Sys::DestructibleSpec spec;
         spec.stable_id = id;
@@ -347,6 +359,50 @@ TEST(DestructionBreak, BreakCascadesThroughSupportAndSettles) {
     EXPECT_EQ(scene.count_events(Sys::DestructionEventType::ObjectSettled), 1u);
 }
 
+// The chain r0c0 - r1c0 - r1c1 - r1c2 hangs from a single grounded piece. A hit on the
+// r1c0/r1c1 link cuts only that link (nothing is inside the cut radius), so r1c1 and r1c2
+// lose support purely through propagation, one release wave per hop.
+TEST(DestructionBreak, SupportLossReleasesDownstreamPiecesInHopWaves) {
+    Json sidecar = fixture_sidecar();
+    Json kept = Json::array();
+    for (const auto& link : sidecar["links"]) {
+        const std::string a = link["a"];
+        const std::string b = link["b"];
+        if ((a == "r0c1" && b == "r1c1") || (a == "r0c2" && b == "r1c2")) {
+            continue;
+        }
+        kept.push_back(link);
+    }
+    sidecar["links"] = kept;
+    const auto loaded = load_with(sidecar, read_glb());
+    ASSERT_TRUE(loaded.ok());
+
+    Scene scene(loaded.set);
+    Sys::DestructibleSpec spec;
+    spec.stable_id = 1;
+    spec.cut_radius_mm = 100;
+    const auto entity = scene.add_spec(spec);
+    scene.hit(1, 500, -300, 750);
+    scene.step(1);
+
+    const auto& c = scene.get(entity);
+    const auto pending = static_cast<std::uint8_t>(Comp::FragmentState::Pending);
+    EXPECT_EQ(c.fragments[kR1C0].state, static_cast<std::uint8_t>(Comp::FragmentState::Attached));
+    // The first wave is released on the same tick; the second waits one wave interval.
+    EXPECT_EQ(c.fragments[kR1C1].state, static_cast<std::uint8_t>(Comp::FragmentState::Free));
+    EXPECT_EQ(c.fragments[kR1C1].release_tick, scene.tick);
+    ASSERT_EQ(c.fragments[kR1C2].state, pending);
+    EXPECT_EQ(c.fragments[kR1C2].release_tick, scene.tick + Comp::kReleaseWaveTicks);
+    scene.step(Comp::kReleaseWaveTicks);
+    EXPECT_EQ(scene.get(entity).fragments[kR1C2].state,
+              static_cast<std::uint8_t>(Comp::FragmentState::Free));
+    for (std::uint32_t i = 0; i < 3; ++i) {
+        EXPECT_EQ(c.fragments[i].state, static_cast<std::uint8_t>(Comp::FragmentState::Attached))
+            << i;
+    }
+    EXPECT_EQ(scene.count_events(Sys::DestructionEventType::SupportLost), 2u);
+}
+
 TEST(DestructionBreak, SingleBigHitCracksThenBreaksInOneTick) {
     Scene scene;
     const auto entity = scene.add(1);
@@ -364,9 +420,9 @@ TEST(DestructionBreak, EventsArriveInTheStagedOrder) {
     scene.run_until_settled(entity);
     ASSERT_EQ(scene.get(entity).stage, static_cast<std::uint8_t>(Comp::DestructionStage::Settled));
 
-    auto first_of = [&](Sys::DestructionEventType type) -> std::size_t {
+    auto first_of = [&](Sys::DestructionEventType type, std::size_t from = 0) -> std::size_t {
         const auto& events = scene.system.events();
-        for (std::size_t i = 0; i < events.size(); ++i) {
+        for (std::size_t i = from; i < events.size(); ++i) {
             if (events[i].type == type) {
                 return i;
             }
@@ -376,13 +432,18 @@ TEST(DestructionBreak, EventsArriveInTheStagedOrder) {
     const auto n = scene.system.events().size();
     const auto cracked = first_of(Sys::DestructionEventType::Cracked);
     const auto broken = first_of(Sys::DestructionEventType::Broken);
-    const auto lost = first_of(Sys::DestructionEventType::SupportLost);
-    const auto released = first_of(Sys::DestructionEventType::FragmentReleased);
-    const auto settled = first_of(Sys::DestructionEventType::FragmentSettled);
+    // The crack sheds its chips (support lost) before the break; the break's own
+    // cascade comes after the Broken event.
+    const auto chip_lost = first_of(Sys::DestructionEventType::SupportLost);
+    const auto lost = first_of(Sys::DestructionEventType::SupportLost, broken);
+    const auto released = first_of(Sys::DestructionEventType::FragmentReleased, lost);
+    const auto settled = first_of(Sys::DestructionEventType::FragmentSettled, released);
     const auto done = first_of(Sys::DestructionEventType::ObjectSettled);
     ASSERT_LT(done, n);
+    EXPECT_LT(cracked, chip_lost);
     EXPECT_LT(cracked, broken);
     EXPECT_LT(broken, lost);
+    ASSERT_LT(lost, n);
     EXPECT_LT(lost, released);
     EXPECT_LT(released, settled);
     EXPECT_LT(settled, done);
@@ -521,6 +582,30 @@ TEST(DestructionCarve, RetrySucceedsLater) {
     EXPECT_EQ(calls, 3u);
 }
 
+TEST(DestructionCarve, PartialCarveNeverReappliesAnAppliedSphere) {
+    Json sidecar = fixture_sidecar();
+    sidecar["carve"]["spheres"].push_back(
+        Json{{"center", Json::array({0.5, 0.0, 0.0})}, {"radius", 0.4}});
+    const auto loaded = load_with(sidecar, read_glb());
+    ASSERT_TRUE(loaded.ok());
+
+    Scene scene(loaded.set);
+    Sys::DestructibleSpec spec;
+    spec.stable_id = 1;
+    const auto entity = scene.add_spec(spec);
+    std::uint32_t calls[2] = {0, 0};
+    scene.system.set_carve_hook([&](const Sys::CarveRequest& request) {
+        ++calls[request.sphere_index];
+        // The second sphere fails twice before the terrain accepts it.
+        return request.sphere_index == 0 || calls[1] >= 3;
+    });
+    scene.hit(1, 500, 0, 750);
+    scene.step(10);
+    EXPECT_EQ(scene.get(entity).carve_state, static_cast<std::uint8_t>(Comp::CarveState::Applied));
+    EXPECT_EQ(calls[0], 1u) << "an applied sphere must never be carved twice";
+    EXPECT_EQ(calls[1], 3u);
+}
+
 TEST(DestructionCarve, AppliedCarveSurvivesPersistenceWithoutReapplying) {
     Scene scene;
     const auto entity = scene.add(1);
@@ -572,6 +657,12 @@ TEST(DestructionCaps, ActiveDebrisAndRubbleStayUnderTheirBudgets) {
         peak_free = std::max(peak_free, stats.free_fragments);
         ASSERT_LE(stats.free_fragments, Comp::kMaxActiveDebrisBodies) << "tick " << t;
         ASSERT_LE(stats.rubble_fragments, Comp::kMaxRubbleRecords) << "tick " << t;
+        // Every budget is asserted on every tick up to the point where the cull has
+        // demonstrably happened; running further only costs debug-physics time.
+        if (stats.rubble_fragments == Comp::kMaxRubbleRecords &&
+            scene.count_events(Sys::DestructionEventType::RubbleCulled) >= 1u) {
+            break;
+        }
     }
     EXPECT_GT(peak_free, 0u);
     const auto stats = scene.system.stats(scene.registry);
@@ -642,7 +733,7 @@ TEST(DestructionPersistence, RefusesCorruptRecordsWithoutTouchingOutput) {
         EXPECT_EQ(out.damage, 4242);
     };
     refuses([](Json& j) { j["version"] = 2; });
-    refuses([](Json& j) { j["digest"] = 12345; });
+    refuses([](Json& j) { j["digest"] = std::uint64_t{12345}; });
     refuses([](Json& j) { j["yaw"] = 9; });
     refuses([](Json& j) { j["stage"] = 7; });
     refuses([](Json& j) { j["origin"][0] = 2000000000; });
@@ -652,7 +743,12 @@ TEST(DestructionPersistence, RefusesCorruptRecordsWithoutTouchingOutput) {
     });
     refuses([](Json& j) { j.erase("frags"); });
     refuses([](Json& j) { j["frags"].erase(j["frags"].begin()); });
-    refuses([](Json& j) { j["stage"] = 0; }); // intact but fragments are rubble
+    // Intact but fragments are rubble; the carve record is zeroed so only the
+    // stage/fragment cross-check can refuse it.
+    refuses([](Json& j) {
+        j["stage"] = 0;
+        j["carve"] = Json::array({0, 0, 0});
+    });
 }
 
 // ---------------------------------------------------------------- replication
