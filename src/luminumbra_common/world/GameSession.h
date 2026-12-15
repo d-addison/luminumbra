@@ -989,6 +989,8 @@ private:
     using CreatureCounts = std::map<RegionKey, std::size_t>;
     bool MoveCreature(entt::entity entity, const Vec3& proposed, CreatureCounts& counts);
     void StepCreatureControllers(std::span<const entt::entity> controllers, CreatureCounts& counts);
+    // Death test shared with the decomposition stage; defined where the game-owned header lives.
+    bool CreatureIsDead(entt::entity entity);
     // Advances persistent creature regions when any are owned; returns whether they are.
     bool AdvancePersistentCreatureRegions() {
         const bool persistent = m_activeRegionsEnabled && !m_creatureOwners.empty();

@@ -947,6 +947,10 @@ private:
 };
 } // namespace
 
+bool GameSession::CreatureIsDead(entt::entity entity) {
+    return luminumbra::ai::DecompIsDead(m_registry, entity);
+}
+
 struct GameSession::FoliageStep {
     explicit FoliageStep(entt::registry& original, bool elapsed)
         : participants(original, elapsed) {}

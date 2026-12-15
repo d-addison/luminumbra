@@ -1,7 +1,6 @@
 #include "GameSession.h"
 
 #include "ai/CreaturePersistence.h"
-#include "ai/DecompositionSystem.h"
 #include "ai/DistantPolicy.h"
 #include "components/InstinctComponents.h"
 #include "components/SimulationIdentityComponent.h"
@@ -282,8 +281,7 @@ GameSession::PrepareCreatureControllers(const luminumbra::ai::CreatureTickAdmiss
             ++work[{owner.owner_x, owner.owner_z}];
             owner.region_stamp = m_worldClock.tick();
             const auto* controller = m_registry.try_get<C::CreatureControllerComponent>(entity);
-            if (controller && controller->physics_controlled &&
-                !luminumbra::ai::DecompIsDead(m_registry, entity)) {
+            if (controller && controller->physics_controlled && !CreatureIsDead(entity)) {
                 controllers.push_back(entity);
                 continue;
             }
@@ -389,7 +387,7 @@ bool GameSession::MoveCreature(entt::entity entity, const Vec3& proposed, Creatu
 void GameSession::StepCreatureControllers(std::span<const entt::entity> controllers,
                                           CreatureCounts& counts) {
     for (const auto entity : controllers) {
-        if (luminumbra::ai::DecompIsDead(m_registry, entity)) {
+        if (CreatureIsDead(entity)) {
             m_registry.remove<C::CreaturePhysicsComponent>(entity);
             continue;
         }

@@ -2,7 +2,7 @@
 
 #include "DistantContentLimits.h"
 #include "core/CaptureContentPaths.h"
-#include "foliage/SpeciesRegistry.h"
+#include "foliage/SpeciesId.h"
 #include "persistence/SavedInputLimits.h"
 #include "persistence/WorldPersistenceRoundtrip.h"
 #include "world/TerrainPresetLoader.h"
