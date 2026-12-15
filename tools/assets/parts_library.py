@@ -130,9 +130,16 @@ def fixture_archive(directory):
     sys.path.insert(0, str(ROOT / "test/fixtures/world_content"))
     import make_glbs
 
+    # The generator also writes importer-only snapshots. Pack just the reviewed
+    # kit members, which the manifest names.
+    generated = directory / "generated"
+    make_glbs.main(generated)
+    manifest = ROOT / "test/fixtures/world_content/atlas_kit.json"
     source = directory / "fixture"
-    make_glbs.main(source)
-    shutil.copyfile(ROOT / "test/fixtures/world_content/atlas_kit.json", source / MANIFEST)
+    source.mkdir()
+    shutil.copyfile(manifest, source / MANIFEST)
+    for name in parse_json(manifest.read_bytes())["glbs"]:
+        shutil.copyfile(generated / name, source / name)
     output = directory / (FIXTURE + ".zip")
     pack(source, output)
     return output
