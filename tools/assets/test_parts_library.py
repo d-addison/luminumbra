@@ -129,6 +129,16 @@ class PartsLibraryTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "committed manifest pin mismatch"):
             parts.catalog(library)
 
+    def test_production_bundles_are_game_releases(self):
+        self.assertTrue(parts.release_url("atlas-v1.0.0").startswith(parts.GAME_RELEASES + "/"))
+        self.assertTrue(parts.release_url(parts.FIXTURE).startswith(parts.ENGINE_RELEASES + "/"))
+        library = self.base / "library"
+        shutil.copytree(parts.LIBRARY, library)
+        path = library / "bundles.json"
+        path.write_bytes(path.read_bytes().replace(b"/luminumbra/releases/", b"/luminumbra-game/releases/"))
+        with self.assertRaisesRegex(ValueError, "expected versioned GitHub release URL"):
+            parts.catalog(library)
+
     def test_library_contains_only_reviewed_metadata(self):
         library = self.base / "library"
         shutil.copytree(parts.LIBRARY, library)

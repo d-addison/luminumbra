@@ -26,11 +26,21 @@ from luminumbra_author.formats import clip_info, mesh_info
 from validate_glb import report_for_path
 
 LIBRARY = ROOT / "parts-library"
+# Production kits are game content and ship as luminumbra-game releases. Only
+# the synthetic admission fixture is an engine release.
+ENGINE_RELEASES = "https://github.com/d-addison/luminumbra/releases/download"
+GAME_RELEASES = "https://github.com/d-addison/luminumbra-game/releases/download"
 FIXTURE = "atlas-fixture-v1"
 MANIFEST = "manifest.json"
 GLB = re.compile(r"(?:[a-z0-9][a-z0-9_.-]{0,63}/){0,7}[a-z][a-z0-9_]{0,63}\.glb")
 # ZIP member streams are binary-only. Their modes are "r" and "w".
 open_zip_member = zipfile.ZipFile.open
+
+
+def release_url(name):
+    """Return the only accepted download URL for a reviewed bundle key."""
+    host = ENGINE_RELEASES if name == FIXTURE else GAME_RELEASES
+    return f"{host}/parts-{name}/{name}.zip"
 
 
 @dataclass(frozen=True)
@@ -72,8 +82,7 @@ def catalog(library=LIBRARY):
             raise ValueError(f"invalid versioned bundle name {name!r}")
         archive = bundles[name]
         check_identity(f"bundle {name}", archive)
-        url = f"https://github.com/d-addison/luminumbra/releases/download/parts-{name}/{name}.zip"
-        if archive.get("url") != url:
+        if archive.get("url") != release_url(name):
             raise ValueError(f"{name}: expected versioned GitHub release URL")
         if (not isinstance(pin, dict) or not isinstance(pin.get("world_content_sha256"), str)
                 or not re.fullmatch("[0-9a-f]{64}", pin["world_content_sha256"])):

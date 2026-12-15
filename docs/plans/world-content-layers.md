@@ -149,7 +149,10 @@ changing a pin. Never derive the expected value from the incoming manifest.
 `validate_glb.py` to generate and validate a card and triangle locally.
 The fixture proves interchange, cache replay and compiled mesh readback.
 Commit only kit manifests, the bundle index and reviewed SHA-256 pins under
-`parts-library/`. Versioned GitHub release assets carry the production ZIPs.
+`parts-library/`. Production kits are game content: versioned
+[luminumbra-game](https://github.com/d-addison/luminumbra-game) release assets
+carry their ZIPs, and lore and authored content stay in that repository. Only
+the synthetic fixture is an engine release.
 Keep GLB bytes out of Git and Git LFS. Admission verifies the complete ZIP and
 each member before validating GLBs, resolving Atlas and reading compiled meshes.
 Require a separate production pin and the exporter qualification in #2246.

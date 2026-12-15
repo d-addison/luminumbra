@@ -1,8 +1,13 @@
 # Atlas parts library
 
-Luminumbra owns the Blender producer's output. Kits cross the boundary as
-exported manifests and GLBs only; the generator stays with the private producer.
-Published kits use the repository's MIT licence. The [content plan](plans/world-content-layers.md)
+The Blender producer's kits, part libraries and lore are game content. They
+belong to [luminumbra-game](https://github.com/d-addison/luminumbra-game), a
+prop kit that covers every game asset, and ship as its versioned releases. The
+engine keeps only this admission, fetch and verification tooling, the synthetic
+`atlas-fixture-v1` kit and the reviewed pins, so it builds and runs with game
+content absent ([boundary](engine-game-boundary.md)). Kits cross as exported
+manifests and GLBs only; the generator stays with the private producer.
+Published kits use the MIT licence. The [content plan](plans/world-content-layers.md)
 defines the Atlas join and exporter qualification. Admission is a build and
 test operation with no startup, simulation or save dependency.
 
@@ -14,14 +19,16 @@ uses `kit_id` of `atlas` to match `data/common/atlas_content.json`.
 | Path | Reviewed contents |
 | --- | --- |
 | `parts-library/manifests/<key>.json` | Exact LF bytes of the closed `luminumbra.asset_kit.v1` manifest |
-| `parts-library/bundles.json` | Per-key release URL ending in `/releases/download/parts-<key>/<key>.zip`, byte size and SHA-256 |
+| `parts-library/bundles.json` | Per-key luminumbra-game release URL ending in `/releases/download/parts-<key>/<key>.zip`, byte size and SHA-256 |
 | `parts-library/pins.json` | Independent `world_content_sha256` and a `members` map of relative names to byte sizes and SHA-256 values |
 
 A ZIP contains only `manifest.json` and its GLBs, including nested producer
 paths. Omit directory entries. Both the ZIP and the sum of member sizes must
 fit the existing 512 MiB asset limit. Keep payloads out of Git and Git LFS.
-The unpublished `atlas-fixture-v1` uses the same URL convention. Its local
-source is generated from `test/fixtures/world_content/` without network access.
+The unpublished `atlas-fixture-v1` uses the same URL convention on the
+engine repository; `parts_library.py` refuses any other host for either kind.
+Its local source is generated from `test/fixtures/world_content/` without
+network access.
 
 ## Fetch and test
 
@@ -80,13 +87,15 @@ any clips produced by `asset_processor`. No Blender installation is required.
      --processor build/release/bin/asset_processor
    ```
 
-4. Once licensed, the orchestrator sets `revision` to the approved remote
-   commit SHA and puts the licence and attribution in `build/release-notes.md`.
-   Publish the tested bytes, check the public download with an empty cache,
-   then land the three reviewed metadata changes together.
+4. The orchestrator sets `revision` to the approved luminumbra-game commit
+   SHA and puts the licence and attribution in `build/release-notes.md`.
+   Publish the tested bytes as a luminumbra-game release, check the public
+   download with an empty cache, then land the three reviewed metadata changes
+   in this repository together.
 
    ```sh
-   gh release create "parts-$key" "build/$key.zip" --target "$revision" \
+   gh release create "parts-$key" "build/$key.zip" -R d-addison/luminumbra-game \
+     --target "$revision" \
      --latest=false --title "$key" --notes-file build/release-notes.md
    check=$(mktemp -d build/check.XXXXXX)
    LUMINUMBRA_DEPS_CACHE= python3 -B "$tool" fetch "$key" --cache "$check" --root "$check/tree"
