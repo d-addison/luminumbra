@@ -2,7 +2,7 @@
 
 Enabled `sim.active_regions` configurations select elapsed foliage consumers,
 fixed-tick regional water and shared simulation-host integration in production.
-Clients, servers and replays use the same profile under authority revision 17.
+Clients, servers and replays use the same profile under authority revision 18.
 Native qualification remains pending for v0.3.2 (in preparation).
 
 ## Planning and execution
@@ -145,6 +145,11 @@ Revision 17 covers persistent creature ownership, regional travel and promotion,
 and the full persistent ecology projection. Peer and replay admission reject
 revision-16 identities (`2f9b14f07886cb10` enabled, `5fd11664db9fcaad` off).
 
+Revision 18 (issue #1582) covers the large-coordinate storm drift dither: game-hour
+storms whose per-tick step is below the float spacing at their centre now advance by
+a deterministic, unbiased dithered step. Peer and replay admission reject revision-17
+identities (`76ed4b4f10779f45` enabled, `55226f4e073e8f0c` off).
+
 Revision 11 (issue #1514) replaces the regional weather producer with slow,
 spatially coherent lattice noise and gates Snow on the cold season; page bytes keep their
 format. Revision 10 (issue #1331) applies in both region modes. Crop births
@@ -190,7 +195,7 @@ sampled inputs and subsequent commands; they do not establish equivalence for
 unsaved runtime-only participants or historical environmental replay.
 
 Save encodings and disabled-water byte checks remain unchanged. Revision-pinned
-identity and replay expectations require native qualification under revision 17. Broader
+identity and replay expectations require native qualification under revision 18. Broader
 native correctness and representative-world telemetry remain separate evidence
 requirements for issue #138.
 
