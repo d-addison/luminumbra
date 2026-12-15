@@ -624,7 +624,17 @@ bool ValidateFarOverlayDirectory(const std::filesystem::path& save_dir,
         return a.file_name < b.file_name;
     });
 
+    // Cancellation ends the whole validation. It is not a per-file failure, so no
+    // later overlay is opened and the caller reports the cancellation itself.
+    const auto cancelled = [&] {
+        if (!stop.stop_requested())
+            return false;
+        Report(errors, "Saved-world validation cancelled.");
+        return true;
+    };
     for (const Candidate& candidate : candidates) {
+        if (cancelled())
+            return false;
         if (!candidate.regular) {
             Report(errors, "far overlay " + candidate.file_name + ": not a regular file");
             failed = true;
@@ -644,6 +654,8 @@ bool ValidateFarOverlayDirectory(const std::filesystem::path& save_dir,
         }
         const auto decoded = ReadFarOverlay(save_dir, candidate.key, expected, stop);
         if (decoded.error != FarOverlayError::None) {
+            if (cancelled())
+                return false;
             Report(errors,
                    "far overlay " + candidate.file_name + ": " +
                        FarOverlayErrorName(decoded.error));

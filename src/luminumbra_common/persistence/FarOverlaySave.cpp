@@ -1,6 +1,7 @@
 #include "FarOverlaySave.h"
 
 #include "CreatedWorldArtifacts.h"
+#include "SaveTransaction.h"
 #include "SavedInputFile.h"
 #include "WorldSaveService.h"
 #include "core/FilesystemPath.h"
@@ -14,6 +15,8 @@
 #include <exception>
 #include <map>
 #include <optional>
+#include <set>
+#include <tuple>
 #include <utility>
 
 namespace Luminumbra::Persistence {
@@ -85,20 +88,27 @@ bool FarEditInventory::publish(const std::filesystem::path& root,
 
     Image image;
     image.identity = {transaction->new_generation(), FarEditedImageState::Prepared};
-    std::map<std::string, std::uint64_t> regions;
+    struct Edit {
+        ChunkID id;
+        std::string path;
+        std::uint64_t generation;
+        std::vector<FarTileKey> tiles;
+    };
+    std::vector<Edit> inventory;
+    inventory.reserve(edits_.size());
     std::map<FarTileKey, std::optional<std::uint64_t>> generations;
     std::vector<FarEditedFootprint> changed;
+    std::set<FarTileKey> targets;
     for (const auto id : edits_) {
         const auto coords = Chunk::decode_id(id);
         int rx = 0, rz = 0;
         WorldSaveService::region_coords_for_chunk(coords, rx, rz);
-        const auto path =
+        auto path =
             Filesystem::GenericUtf8PathString(WorldSaveService::region_file_path({}, rx, rz));
         const auto* member = FindMember(previous, path);
         const auto generation = !member || transaction->member_is_protected(path)
                                     ? image.identity.generation
                                     : member->generation;
-        regions.emplace(path, generation);
         const auto footprint = Footprint(coords);
         FarEditedAffectedSet affected;
         const auto status = ComputeFarEditedAffectedSet({&footprint, 1}, limits, affected);
@@ -115,22 +125,20 @@ bool FarEditInventory::publish(const std::filesystem::path& root,
             }
             due = due || FarBakeDue(it->second, generation);
         }
-        if (due)
+        if (due) {
             changed.push_back(footprint);
+            targets.insert(affected.tiles.begin(), affected.tiles.end());
+        }
+        inventory.push_back({id, std::move(path), generation, std::move(affected.tiles)});
     }
     if (changed.empty())
         return true;
 
-    // Read back the exact merged members under transaction ownership. This
+    // A tile's bricks depend only on the lattices whose affected tiles include it,
+    // so the work follows the tiles being rebuilt and not the saved edit history.
+    // The exact merged members are read back under transaction ownership. This
     // includes parked and disk-only contributors in otherwise untouched regions.
-    for (const auto& [path, generation] : regions) {
-        const auto first = image.chunks.size();
-        if (!ReadFarEditRegion(root / path,
-                               transaction->member_is_protected(path) ? nullptr : &previous,
-                               edits_,
-                               image.chunks,
-                               errors))
-            return false;
+    const auto add_lattices = [&image](std::size_t first, std::uint64_t generation) {
         for (auto i = first; i < image.chunks.size(); ++i) {
             const auto& chunk = *image.chunks[i];
             image.lattices.push_back({Footprint(chunk.get_coords()).min,
@@ -140,8 +148,46 @@ bool FarEditInventory::publish(const std::filesystem::path& root,
                                       chunk.material_data,
                                       generation});
         }
+    };
+    std::size_t needed = 0;
+    std::map<std::string, std::pair<std::uint64_t, std::set<ChunkID>>> unread;
+    for (const auto& edit : inventory) {
+        if (!std::ranges::any_of(edit.tiles,
+                                 [&](const FarTileKey& key) { return targets.contains(key); }))
+            continue;
+        ++needed;
+        const auto resident = resident_.find(edit.id);
+        if (resident == resident_.end()) {
+            auto& region = unread[edit.path];
+            region.first = edit.generation;
+            region.second.insert(edit.id);
+            continue;
+        }
+        // The save verified this chunk against its stored record. Copy only the
+        // lattices the bake reads, so later edits cannot change the view.
+        const auto first = image.chunks.size();
+        auto copy = std::make_shared<Chunk>(resident->second->get_coords());
+        copy->sdf_data = resident->second->sdf_data;
+        copy->material_data = resident->second->material_data;
+        image.chunks.push_back(std::move(copy));
+        add_lattices(first, edit.generation);
     }
-    if (image.lattices.size() != edits_.size()) {
+    for (const auto& [path, region] : unread) {
+        const auto first = image.chunks.size();
+        if (!ReadFarEditRegion(root / path,
+                               transaction->member_is_protected(path) ? nullptr : &previous,
+                               region.second,
+                               image.chunks,
+                               errors))
+            return false;
+        add_lattices(first, region.first);
+    }
+    // Residency decides where a lattice came from, never its position in the image.
+    std::ranges::sort(image.lattices, [](const FarEditedLattice& a, const FarEditedLattice& b) {
+        return std::tie(a.origin.z, a.origin.y, a.origin.x) <
+               std::tie(b.origin.z, b.origin.y, b.origin.x);
+    });
+    if (image.lattices.size() != needed) {
         errors.emplace_back("Incomplete saved far terrain inventory");
         return false;
     }
@@ -192,13 +238,16 @@ bool FarEditInventory::publish(const std::filesystem::path& root,
         directory->create_directory(root / "far");
         transaction->defer_until_commit([directory] { directory->release(); });
     }
+    // The group is already journaled and the tiles do not depend on each other, so
+    // one barrier after the last replacement flushes each directory once.
+    detail::DirectoryFlushBatch directories;
     for (const auto& tile : result.tiles) {
         if (FarBakeDue(generations.at(tile.overlay.key), tile.max_member_generation) &&
             !WorldSaveService::write_member_bytes(
                 root, RelativeTile(tile.overlay.key), tile.bytes, &errors))
             return false;
     }
-    return true;
+    return directories.flush(&errors);
 } catch (const std::exception& error) {
     errors.emplace_back(std::string("Failed to publish far overlays: ") + error.what());
     return false;

@@ -10897,6 +10897,9 @@ struct WorldSaveService::PreparedWorldWrite::Data {
     std::map<std::filesystem::path, std::vector<RegionRecord>> regions;
     bool write_manifest = false;
     std::vector<std::filesystem::path> unchanged_regions;
+    // Live chunks whose canonical state equals the record this write leaves in their
+    // region, changed or not. A far bake reads their lattices without a record decode.
+    std::map<ChunkID, std::shared_ptr<Chunk>> resident;
 };
 
 WorldSaveService::PreparedWorldWrite::PreparedWorldWrite() = default;
@@ -10937,6 +10940,8 @@ bool WorldSaveService::PreparedWorldWrite::prepare(const WorldStreamingState& st
             region_coords_for_chunk(chunk->get_coords(), rx, rz);
             if (!dirty_only || dirty_regions.contains({rx, rz}))
                 regions[{rx, rz}].push_back(chunk);
+            else if (chunk->has_terrain_authority() && !chunk->sdf_data.empty())
+                candidate->resident[chunk->get_id()] = chunk; // clean region: record is current
         }
 
         for (auto& [region_coords, region_chunks] : regions) {
@@ -10963,6 +10968,7 @@ bool WorldSaveService::PreparedWorldWrite::prepare(const WorldStreamingState& st
                 std::string inputs;
             };
             std::vector<EncodedChunk> encoded;
+            std::vector<std::shared_ptr<Chunk>> verified;
             bool changed = !std::is_sorted(records.begin(),
                                            records.end(),
                                            [](const RegionRecord& lhs, const RegionRecord& rhs) {
@@ -10987,8 +10993,10 @@ bool WorldSaveService::PreparedWorldWrite::prepare(const WorldStreamingState& st
                 if (existing != record_index.end() && record.flags == previous_flags &&
                     AdmittedChunkRecordCache().matches_serialized(
                         ChunkRecordKeyOf(records[existing->second]),
-                        ChunkSnapshotInputBytes(*chunk)))
+                        ChunkSnapshotInputBytes(*chunk))) {
+                    verified.push_back(chunk);
                     continue;
+                }
                 const bool water_authority = chunk->has_water_authority();
                 work.push_back({chunk, std::move(record), std::string{}, water_authority});
             }
@@ -11028,6 +11036,7 @@ bool WorldSaveService::PreparedWorldWrite::prepare(const WorldStreamingState& st
                                  (chunk->has_terrain_authority() ||
                                   (!water_authority && (record.flags & kRecordFlagEdited) != 0u))},
                          std::move(cached)});
+                    verified.push_back(chunk);
                 }
                 std::string().swap(inputs);
 
@@ -11047,6 +11056,10 @@ bool WorldSaveService::PreparedWorldWrite::prepare(const WorldStreamingState& st
             for (const auto& entry : encoded)
                 AdmittedChunkRecordCache().remember(
                     ChunkRecordKeyOf(records[entry.offset]), entry.facts, entry.inputs);
+            for (auto& chunk : verified) {
+                if (chunk->has_terrain_authority() && !chunk->sdf_data.empty())
+                    candidate->resident[chunk->get_id()] = std::move(chunk);
+            }
             if (changed)
                 candidate->regions.emplace(path, std::move(records));
             else
@@ -11116,6 +11129,11 @@ bool WorldSaveService::PreparedWorldWrite::publish(std::vector<std::string>* err
                     facts->m_far_edits.observe(record.id, admitted.terrain_lattice);
                 }
             }
+        }
+        // Retain after every observation, so a record seen again drops its old lattice.
+        if (facts) {
+            for (const auto& [id, chunk] : prepared->resident)
+                facts->m_far_edits.retain_resident(id, chunk);
         }
         if (!WriteWorldManifest(world_manifest_path(prepared->save_dir), errors) ||
             !publications.publish(errors))
