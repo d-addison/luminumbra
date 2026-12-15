@@ -91,6 +91,41 @@ Missing inputs or dependencies produce incomplete cells. The runner refuses
 malformed inputs, paths that escape the root and identity mismatches. Missing
 measurements never appear as measured zeros.
 
+## Headless 20 km drift {#far-world-drift}
+
+Build `common_tests` and select `ctest -L streaming -R '^FarWorldDrift[.]'`
+in the build tree. The two tests in `test/rendering/FarWorldDrift_test.cpp`
+qualify wanted-set drift for [#131](https://github.com/d-addison/luminumbra/issues/131)
+and moving residency for [#2228](https://github.com/d-addison/luminumbra/issues/2228).
+The short server smoke remains separate.
+
+Each run visits 41 stations. From XZ (−8104, −5304) metres, travel 4 km
+along +X, then 11 km in (+300, +400) metre strides, then retrace 5 km.
+The test sums the 40 stride lengths. At 10 km it switches from seed 1337 to
+7331 in the default preset and edits terrain at (−504, −504). The edited
+chunk must be parked by the turn and live again at the finish. The streamed
+chunk and the far producer's parked and live copies must agree on the edit.
+Its V1 tile must leave residency and regain coverage through a fresh build.
+
+At every station an independent integer scan compares all V1–V5 keys using
+the tile edges, radii and one-brick overlap for V1–V4 in
+`src/luminumbra_common/world/FarTierTable.h`. Moving only the oracle camera
+one V5 tile must fail the comparison even with equal counts.
+
+Production streaming uses a one-chunk radius cap. The far producer captures
+every requested window. Six batches of one job per tier use a dry test field
+to exercise the build queue and CPU residency without a GPU. A span change
+invalidates completed work before collection, and the world swap invalidates
+queued work. Neither batch may supply coverage. FIFO and seeded job ordering
+(`LUMINUMBRA_JOB_THROTTLE=42`) must service the same jobs in different orders
+and produce byte-identical chunk and composite authority hashes before the
+swap and at the finish. Transient availability may differ. Increasing the
+edit radius from 2 m to 3 m in a third run must change both final hashes
+while preserving both pre-swap hashes.
+
+This count-based check stays inside the 32 km extent. Native visual quality,
+timing and floating-origin support beyond that extent remain separate work.
+
 ## Running the harness {#running-the-harness}
 
 Set `EVIDENCE` to a directory outside the checkout. Run the planner without

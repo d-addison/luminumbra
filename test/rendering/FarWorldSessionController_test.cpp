@@ -9,6 +9,7 @@
 #include "core/SystemConfig.h"
 #include "luminumbra_client/app/FarBudgetMeasurement.h"
 #include "luminumbra_client/app/RenderBenchmarkReport.h"
+#include "luminumbra_client/app/RenderMeasurement.h"
 #include "luminumbra_client/rendering/FarWorldHandoffDiagnostics.h"
 #include "luminumbra_client/rendering/FarWorldSessionController.h"
 #include "luminumbra_common/persistence/SaveTransaction.h"
@@ -30,6 +31,7 @@
 #include <latch>
 #include <limits>
 #include <mutex>
+#include <ostream>
 #include <span>
 #include <string>
 #include <string_view>
@@ -2456,4 +2458,114 @@ TEST_F(FarWorldSessionController, SynchronousSourceCostAndRetiredBindingFailureA
     EXPECT_EQ(controller.Pump(++frame), Controller::Phase::Refused);
     EXPECT_EQ(controller.failure().source, Producer::Error::AuthorityUnavailable);
 }
+
+struct DenseBudgetWorld {
+    const char* id;
+    std::array<std::size_t, kFarTierCount> vertices, indices;
+};
+
+void PrintTo(const DenseBudgetWorld& spec, std::ostream* out) {
+    *out << spec.id;
+}
+
+// Complete terrain + water at (0, 0), V1 through V5, from the headless count
+// measurements with 524,288 vertices and 4,194,304 indices available. Each
+// vertex accounts for 12 upload bytes after subtracting four per drawn index.
+// Pin both counts independently of the runtime limits so a short draw fails too.
+constexpr DenseBudgetWorld kDenseBudgetWorlds[] = {
+    {"default",
+     {353'267, 310'165, 195'290, 36'291, 40'899},
+     {2'044'758, 1'771'806, 998'808, 139'098, 148'254}},
+    {"mountains",
+     {369'912, 319'139, 199'997, 30'112, 32'560},
+     {2'161'590, 1'834'884, 1'048'278, 126'042, 122'928}},
+    {"cave-dense",
+     {277'347, 226'692, 132'147, 30'670, 32'898},
+     {1'588'512, 1'234'536, 665'388, 127'638, 123'726}},
+    {"edited",
+     {353'713, 310'255, 195'292, 36'291, 40'899},
+     {2'047'398, 1'772'319, 998'808, 139'098, 148'254}},
+};
+
+class FarMeshCapacity : public FarWorldSessionController,
+                        public testing::WithParamInterface<DenseBudgetWorld> {};
+
+TEST_P(FarMeshCapacity, ProductionLimitsPreserveDenseGeometry) {
+    const auto& expected = GetParam();
+    const auto source = std::filesystem::path(LUMINUMBRA_SOURCE_ROOT);
+    std::ifstream stream(source / "tools/perf/qualification/far-budgets.json");
+    const auto matrix = nlohmann::json::parse(stream);
+    const auto& worlds = matrix.at("worlds");
+    const auto found = std::find_if(worlds.begin(), worlds.end(), [&](const auto& entry) {
+        return entry.at("id") == expected.id;
+    });
+    ASSERT_NE(found, worlds.end());
+    const auto& spec = *found;
+    std::ifstream script(source / spec.at("script").get<std::string>());
+    const auto traversal = Client::Measurement::Traversal::read(script);
+    ASSERT_EQ(traversal.contentIdentity, spec.at("content_identity").get<std::string>());
+
+    TestSupport::HeadlessRoot saved;
+    Luminumbra::world::GameSession session;
+    limits = FarWorldSessionLimits(limits.capture.clock.now, this);
+    ASSERT_NO_FATAL_FAILURE(BindBudgetWorld(saved, session, spec));
+    auto& system = *session.GetWorldSystem();
+    for (const auto& action : traversal.actions) {
+        const Vec3 point(action.position[0], action.position[1], action.position[2]);
+        const auto radius = static_cast<float>(action.radius);
+        ASSERT_TRUE(system.PrepareTerrainVoxelEdit(point, radius));
+        const auto modified =
+            system.EditTerrainVoxel(point, radius, action.name == "fill", nullptr);
+        // Tick-zero cave setup can dig through existing air.
+        ASSERT_TRUE(action.tick == 0 || modified > 0) << action.tick;
+    }
+
+    std::array<FarTileKey, kFarTierCount> tiles{};
+    for (std::size_t i = 0; i < tiles.size(); ++i)
+        tiles[i] = {static_cast<std::uint8_t>(i + 1), 0, 0};
+    const auto warmup = matrix.at("warmup_frames").get<unsigned>();
+    ASSERT_NO_FATAL_FAILURE(AdmitBudgetTiles(session, tiles, warmup));
+    const auto& pose = spec.at("pose");
+    const std::array<double, 3> camera{pose.at("x"), pose.at("y"), pose.at("z")};
+    std::array<std::uint64_t, kFarTierCount> uploaded{};
+    while (frame < warmup && controller.phase() == Controller::Phase::Waiting) {
+        ASSERT_TRUE(renderer.PrepareFrame(++frame, camera));
+        const auto& result = renderer.LastFrame();
+        if (result.dispatched) {
+            // Drain the single worker before the next frame consumes its results.
+            jobs.shutdown();
+            jobs.startup(1);
+        }
+        for (std::size_t i = 0; i < tiles.size(); ++i) {
+            EXPECT_EQ(result.tiers[i].rejected, 0u) << expected.id << " V" << i + 1;
+            uploaded[i] += result.tiers[i].successful_upload_bytes;
+        }
+        controller.Pump(frame);
+        if (HasFailure() && !result.dispatched)
+            break;
+    }
+    ASSERT_EQ(controller.phase(), Controller::Phase::Complete);
+    renderer.BeginLiveOwnership(frame);
+    ASSERT_TRUE(renderer.FinishLiveOwnership());
+    std::array<std::size_t, kFarTierCount> drawn{};
+    const auto submitted = renderer.Submit(camera, [&](const FarWorldDrawCommand& command) {
+        const auto& key = command.diagnostic_identity.key;
+        if (!key.tier || key.tier > tiles.size() || key != tiles[key.tier - 1])
+            return false;
+        drawn[key.tier - 1] = static_cast<std::size_t>(command.index_count);
+        return true;
+    });
+    ASSERT_EQ(submitted.refused, 0u);
+    ASSERT_EQ(submitted.draws, tiles.size());
+    for (std::size_t i = 0; i < tiles.size(); ++i) {
+        SCOPED_TRACE("V" + std::to_string(i + 1));
+        EXPECT_EQ(drawn[i], expected.indices[i]);
+        EXPECT_EQ(uploaded[i],
+                  expected.vertices[i] * sizeof(FarTileVertex) +
+                      expected.indices[i] * sizeof(std::uint32_t));
+    }
+    controller.Cancel();
+}
+
+INSTANTIATE_TEST_SUITE_P(BudgetWorlds, FarMeshCapacity, testing::ValuesIn(kDenseBudgetWorlds));
 } // namespace

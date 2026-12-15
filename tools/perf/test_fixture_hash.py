@@ -1082,6 +1082,22 @@ class FixtureHashTests(unittest.TestCase):
         write(self.root, "literal\\table.json", '{"literal":3}')
         self.assertNotEqual(before, module.fixture_hash(self.root))
 
+    def test_preset_referencing_sim_readme_hashes_marker_as_input(self):
+        presets = self.root / "worlds/atlas/presets"
+        data = self.root / "data"
+        name = "common/sim/README.md"
+        write(presets, "default.json", json.dumps({
+            "generation_params": {"biomes": {"table": name}},
+        }))
+        dependencies = {}
+        write(data, name, '{"biomes":["before"]}')
+        before = module.fixture_hash(presets, reference_root=data, dependencies=dependencies)
+        self.assertEqual(dependencies, {name: data / name})
+        write(data, name, '{"biomes":["after"]}')
+        self.assertNotEqual(before, module.fixture_hash(presets, reference_root=data))
+        (data / name).unlink()
+        self.assertNotEqual(before, module.fixture_hash(presets, reference_root=data))
+
     def test_dependencies_outside_tree_are_hashed_with_stable_framing(self):
         common = self.root / "common"
         for name, reference in (("Z", "extra/z.json"), ("a", "extra/a.json"),

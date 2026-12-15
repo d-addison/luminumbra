@@ -426,6 +426,7 @@ jobs:
           path: |
             build/release/ctest.junit.xml
             build/release/qualification-capture.json
+            build/release/qualification-git-status.trace
           if-no-files-found: error
           retention-days: 30
       - name: Upload test evidence
@@ -452,6 +453,8 @@ jobs:
         shell: pwsh
         env:
           CI_PYTHON_EXECUTABLE: ${{ steps.python.outputs.python-path }}
+          # GLAD reads its packaged gl.xml with the locale encoding; force UTF-8.
+          PYTHONUTF8: "1"
         run: |
           $pythonExecutable = $env:CI_PYTHON_EXECUTABLE
           $ErrorActionPreference = 'Stop'
@@ -815,6 +818,7 @@ jobs:
           path: |
             build/release/ctest.junit.xml
             build/release/qualification-capture.json
+            build/release/qualification-git-status.trace
           if-no-files-found: error
           retention-days: 30
       - name: Upload test evidence

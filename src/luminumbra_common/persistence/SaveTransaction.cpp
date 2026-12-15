@@ -5,6 +5,7 @@
 
 #include "CreatedWorldArtifacts.h"
 #include "RecoveryDurability.h"
+#include "RegionWriteWatch.h"
 #include "SavedInputFile.h"
 #include "SavedInputLimits.h"
 #include "SavedJsonAdmission.h"
@@ -157,9 +158,8 @@ constexpr bool kNeedsFileReceipts = false;
 // identical change times. A digest recorded for a file whose stamp is not older than this
 // window before validation started (or lies in the future) cannot be bound to the file by
 // its version: a later same-size write with a restored mtime could keep the version unchanged.
-// Such digests are never kept, even for writer-owned output: an external same-size overwrite
-// inside the same tick is invisible to the publication bookkeeping. Commit re-reads the file
-// instead. The window is wider than any supported timestamp granularity.
+// Only a continuous observation of the writer's file can qualify such a digest for reuse.
+// The window is wider than any supported timestamp granularity.
 constexpr std::int64_t kWrittenDigestRacyWindowNs = 2'000'000'000;
 
 std::atomic<std::int64_t>& WrittenDigestClockOffsetNs() {
@@ -3590,6 +3590,7 @@ SaveTransaction::~SaveTransaction() {
 }
 
 void SaveTransaction::release_registration() noexcept {
+    m_written_digests.clear();
     if (m_registered && ActiveTransaction() == this)
         ActiveTransaction() = nullptr;
     m_registered = false;
@@ -4518,11 +4519,13 @@ std::int64_t SaveTransaction::written_digest_validation_start() {
     return WrittenDigestNowNs();
 }
 
-void SaveTransaction::remember_written_digest(const fs::path& destination,
-                                              const MemberDigest& digest,
-                                              const std::array<std::uint64_t, 8>& version,
-                                              std::int64_t validation_started,
-                                              std::optional<std::uint64_t> publication_revision) {
+void SaveTransaction::remember_written_digest(
+    const fs::path& destination,
+    const MemberDigest& digest,
+    const std::array<std::uint64_t, 8>& version,
+    std::int64_t validation_started,
+    std::optional<std::uint64_t> publication_revision,
+    std::shared_ptr<const detail::RegionWriteWatch> watch) {
     if (m_state != State::Open || m_digest_fn != &WorldSaveService::member_digest)
         return;
     std::string relative;
@@ -4536,12 +4539,12 @@ void SaveTransaction::remember_written_digest(const fs::path& destination,
     // clock sample may only tighten admission.
     const auto validation_started_at =
         std::min({m_digest_validation_started_at_ns, validation_started, WrittenDigestNowNs()});
-    if (WrittenDigestIsRacy(version, validation_started_at)) {
+    if (WrittenDigestIsRacy(version, validation_started_at) && (!watch || !publication_revision)) {
         m_written_digests.erase(relative);
         return;
     }
-    m_written_digests.insert_or_assign(relative,
-                                       WrittenDigest{digest, version, publication_revision});
+    m_written_digests.insert_or_assign(
+        relative, WrittenDigest{digest, version, publication_revision, std::move(watch)});
 }
 
 bool SaveTransaction::commit(std::vector<std::string>* errors) {
@@ -4558,13 +4561,17 @@ bool SaveTransaction::commit(std::vector<std::string>* errors) {
 
         auto digest_member = [this, errors](const std::string& rel, MemberDigest& digest) {
             const auto written = m_written_digests.find(rel);
-            if (written != m_written_digests.end() &&
-                (!written->second.publication_revision ||
-                 written->second.publication_revision == snapshot_observation_revision())) {
-                const SavedInputFile input(m_save_dir / rel);
+            if (written != m_written_digests.end()) {
+                const auto& cached = written->second;
                 SavedInputFile::Version version{};
-                if (input.version(version) && version == written->second.version) {
-                    digest = written->second.digest;
+                // Finish the metadata-only read before inspecting the watch and
+                // revision, including any callbacks that ran on reader close.
+                const bool inspected = SavedInputFile(m_save_dir / rel).version(version);
+                if (inspected && version == cached.version &&
+                    (!cached.publication_revision ||
+                     cached.publication_revision == snapshot_observation_revision()) &&
+                    (!cached.watch || cached.watch->unchanged())) {
+                    digest = cached.digest;
                     return true;
                 }
             }

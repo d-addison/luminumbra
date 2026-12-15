@@ -296,6 +296,7 @@ public:
             return;
         }
         LUMIN_PROFILE_ZONE_N("GL PostPass.execute");
+        PassGl::ScopedDebugMarker group("post");
         const GLboolean depth_enabled = glIsEnabled(GL_DEPTH_TEST);
         const GLboolean blend_enabled = glIsEnabled(GL_BLEND);
         const GLboolean cull_enabled = glIsEnabled(GL_CULL_FACE);
@@ -1725,15 +1726,23 @@ bool RenderPipeline::capture_ssao_parity(const std::filesystem::path& out_dir,
         glReadPixels(0, 0, w, h, GL_RED, GL_FLOAT, buf.data());
     };
 
+    const auto render_ssao = [&]() {
+        {
+            PassGl::ScopedDebugMarker group("ssao");
+            m_ssao_pass->execute_ssao(ctx);
+        }
+        {
+            PassGl::ScopedDebugMarker group("ssao_blur");
+            m_ssao_pass->execute_blur(ctx);
+        }
+    };
     bool determinism_ok = true;
     std::vector<float> b1, b2;
     for (int q = 0; q <= 3; ++q) {
         ctx.ssao_quality = q;
-        m_ssao_pass->execute_ssao(ctx);
-        m_ssao_pass->execute_blur(ctx);
+        render_ssao();
         readback_blur(b1);
-        m_ssao_pass->execute_ssao(ctx);
-        m_ssao_pass->execute_blur(ctx);
+        render_ssao();
         readback_blur(b2);
         if (b1 != b2) {
             determinism_ok = false;

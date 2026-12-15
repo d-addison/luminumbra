@@ -838,9 +838,7 @@ static_assert(!WindowsDirectoryRecordFits(1024, 68, 2, maximum, 8));
         restoration = stages.split("case WorldEntryStage::RestoreState:", 1)[1].split(
             "case WorldEntryStage::PrepareWaterfalls:", 1)[0]
         self.assertIn("if (!request.create)", restoration)
-        self.assertIn("scenario_config.persistence_roundtrip_smoke() &&", restoration)
-        self.assertIn('scenario_config.persistence_phase == "load" &&', restoration)
-        self.assertIn("!scenario_config.persistence_session_dir.empty()", restoration)
+        self.assertIn("scenario_config.restores_session_directory()", restoration)
         self.assertIn("? scenario_config.persistence_session_dir", restoration)
         self.assertIn(": gameSession->GetWorldSaveDir()", restoration)
         self.assertIn("options = gameSession->CaptureWorldPreparationOptions()", restoration)

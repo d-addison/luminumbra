@@ -147,6 +147,81 @@ void ExpectSameStations(const std::vector<StationCandidate>& actual,
     }
 }
 
+TEST(StationDiscovery, InteriorNeedsRealCoverAndClearSightlineThroughEndpoint) {
+    auto query = Query(StationKind::DeepInterior);
+    query.radius_m = 1;
+    query.y_range_m = {-4, 24};
+    query.view_distance_m = 32;
+    StationDiscoverySource source;
+    source.height = [](float, float) {
+        return 24.0f;
+    };
+    // Narrow +Z tunnel with its eye at (-4, 0, -4). No surface-break catalogue.
+    const auto tunnel = [](const Vec3& p) {
+        return std::abs(p.x + 4) <= 1 && p.z >= -5 && p.z <= 28 && std::abs(p.y) <= 1 ? 1.0f
+                                                                                      : -1.0f;
+    };
+    source.density = tunnel;
+    const auto result = DiscoverStations(source, query);
+    ASSERT_TRUE(result.ok) << result.error;
+    ASSERT_EQ(result.candidates.size(), 1u);
+    const auto& candidate = result.candidates.front();
+    EXPECT_EQ(candidate.id, "deep-interior-z-n1-x-n1-i-1");
+    EXPECT_EQ(candidate.pose.x, -4);
+    EXPECT_EQ(candidate.pose.y, 0);
+    EXPECT_EQ(candidate.pose.z, -4);
+    EXPECT_EQ(candidate.pose.yaw, 90);
+    EXPECT_EQ(candidate.pose.pitch, 0);
+    for (const float blockage : {-3.5f, 9.0f, 28.0f}) {
+        source.density = [=](const Vec3& p) {
+            return p.z == blockage ? -1.0f : tunnel(p);
+        };
+        const auto blocked = DiscoverStations(source, query);
+        ASSERT_TRUE(blocked.ok);
+        EXPECT_TRUE(blocked.candidates.empty());
+    }
+    source.density = [=](const Vec3& p) {
+        return p.y >= 12 ? 1.0f : tunnel(p);
+    };
+    EXPECT_TRUE(DiscoverStations(source, query).candidates.empty());
+    source.density = tunnel;
+    source.height = [](float, float) {
+        return 23.0f;
+    };
+    EXPECT_TRUE(DiscoverStations(source, query).candidates.empty());
+    query.view_distance_m = 31;
+    EXPECT_FALSE(DiscoverStations(source, query).ok);
+    query.view_distance_m = 32;
+    query.origin_mm[0] = kStationHorizontalBoundMm - 33000;
+    EXPECT_FALSE(DiscoverStations(source, query).ok);
+    query.origin_mm[0] = 0;
+    query.radius_m = 16384;
+    const auto refused = DiscoverStations(source, query);
+    EXPECT_FALSE(refused.ok);
+    EXPECT_EQ(refused.enumerated_cells, kStationCellBudget);
+    EXPECT_TRUE(refused.candidates.empty());
+}
+
+TEST(StationDiscovery, Horizon16KmIsAnElevatedLevelControl) {
+    auto query = Query(StationKind::Horizon16Km);
+    query.y_range_m = {-4, 100};
+    auto source = Portal();
+    EXPECT_FALSE(DiscoverStations(source, query).ok);
+    query.view_distance_m = 16384;
+    const auto result = DiscoverStations(source, query);
+    ASSERT_TRUE(result.ok) << result.error;
+    ASSERT_EQ(result.candidates.size(), 1u);
+    const auto& candidate = result.candidates.front();
+    EXPECT_EQ(candidate.id, "horizon-16km-control-z-p0-x-p0-i-0");
+    EXPECT_EQ(candidate.pose.y, 80);
+    EXPECT_EQ(candidate.pose.yaw, 0);
+    EXPECT_EQ(candidate.pose.pitch, 0);
+    source.density = [](const Vec3&) {
+        return -1.0f;
+    };
+    EXPECT_TRUE(DiscoverStations(source, query).candidates.empty());
+}
+
 TEST(StationDiscovery, SampledMouthAndArchPositiveControls) {
     for (auto kind : {StationKind::Mouth, StationKind::Arch}) {
         const auto result = DiscoverStations(Portal(), Query(kind));
