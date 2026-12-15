@@ -4262,7 +4262,8 @@ nlohmann::json WorldManifest(bool indexed) {
     return {{"schema", indexed ? kIndexedWorldManifestSchema : kWorldManifestSchema},
             {"container", "LMR1"},
             {"container_version", kRegionVersion},
-            {"terrainGenerationRevision", WorldSaveService::kTerrainGenerationRevision}};
+            {"terrainGenerationRevision", WorldSaveService::kTerrainGenerationRevision},
+            {"authorityRulesRevision", 18}};
 }
 
 bool WriteWorldManifest(const std::filesystem::path& manifest_path,
@@ -4365,6 +4366,28 @@ std::string CheckTerrainGenerationRevision(const nlohmann::json& document) {
     return {};
 }
 
+// Either control can be the only one present. Check before fingerprinting
+// or decoding any payload, including on writes to an existing destination.
+std::string CheckSaveRevisions(const nlohmann::json& document) {
+    if (const auto error = CheckTerrainGenerationRevision(document); !error.empty())
+        return error;
+    // Save controls first carry an authority marker at revision 18.
+    constexpr std::uint32_t current = 18;
+    const auto revision = document.find("authorityRulesRevision");
+    if (revision != document.end()) {
+        if (!revision->is_number_integer() || (!revision->is_number_unsigned() && *revision < 0))
+            return "Saved-input admission refused: corrupt authority rules revision.";
+        const auto value = revision->get<std::uint64_t>();
+        if (value == current)
+            return {};
+        if (value > current)
+            return "Saved-input admission refused: unsupported future authority rules revision " +
+                   revision->dump() + ".";
+    }
+    return "Saved-input admission refused: this world predates authority rules revision " +
+           std::to_string(current) + ". Create a new world. Migration is not supported.";
+}
+
 // Metadata gate shared by load_world and member_digest. Returns an empty string when the file is
 // absent or valid, else the rejection message. Malformed JSON throws like before.
 std::string CheckMetadataValue(const nlohmann::json& metadata,
@@ -4387,7 +4410,7 @@ std::string CheckMetadataValue(const nlohmann::json& metadata,
             return "unsupported future world metadata container version " + version.dump();
         return "corrupt world metadata container version";
     }
-    if (const auto error = CheckTerrainGenerationRevision(metadata); !error.empty())
+    if (const auto error = CheckSaveRevisions(metadata); !error.empty())
         return error;
     const bool scheduled = version == kScheduledWeatherMetadataVersion;
     if (metadata.contains("weatherSchedule") != scheduled ||
@@ -4450,7 +4473,7 @@ std::string CheckMetadataVersionInput(const nlohmann::json& metadata) {
          metadata.at("container_version") != WorldSaveService::kIndexedMetadataVersion))
         return CheckMetadataValue(metadata);
     if (metadata.contains("container_version") && metadata.at("container_version") != 1) {
-        if (const auto error = CheckTerrainGenerationRevision(metadata); !error.empty())
+        if (const auto error = CheckSaveRevisions(metadata); !error.empty())
             return error;
     }
     if (auto seed_error = world::ValidateWorldSeedMetadata(metadata); !seed_error.empty())
@@ -4504,7 +4527,7 @@ std::string CheckManifestValue(const nlohmann::json& manifest) {
             return "unsupported future world manifest container version " + version.dump();
         return "corrupt world manifest container version";
     }
-    return CheckTerrainGenerationRevision(manifest);
+    return CheckSaveRevisions(manifest);
 }
 
 // Fingerprint of a region file's lod-0 record stream: records by ascending id, each as
@@ -5515,6 +5538,7 @@ bool ReadWeatherSchedule(const std::filesystem::path& save_dir,
         if (!error.empty()) {
             AddError(errors,
                      error != WorldSaveService::kObsoleteTerrainMessage &&
+                             !error.starts_with("Saved-input admission refused:") &&
                              (metadata.contains("weatherSchedule") ||
                               metadata.contains("weatherScheduleTick") ||
                               metadata.contains("weatherScheduleAnchor"))

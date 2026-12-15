@@ -217,6 +217,7 @@ SyntheticSaveReport WriteSyntheticSave(const SyntheticSaveSpec& spec, const fs::
         const Json metadata = {
             {"container_version", WorldSaveService::kContainerVersion},
             {"terrainGenerationRevision", WorldSaveService::kTerrainGenerationRevision},
+            {"authorityRulesRevision", 18},
             {"presetFormat", kSavedPresetFormat},
             {"presetIdentity", preset_identity},
             {"name", spec.world_name},
