@@ -1,0 +1,330 @@
+#!/usr/bin/env python3
+"""Kit and morph profile tests for the standalone luminumbra GLB validator.
+
+Every refusal is paired with the accepted form, so a rule that stops firing and a rule that
+fires too widely both turn a test red.
+"""
+
+from __future__ import annotations
+
+import copy
+import json
+import runpy
+import struct
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from typing import Any
+
+
+HERE = Path(__file__).resolve().parent
+VALIDATOR = HERE / "validate_glb.py"
+FIXTURES = runpy.run_path(str(HERE / "fixtures" / "make_fixtures.py"))
+VALIDATE = runpy.run_path(str(VALIDATOR))
+Validator = VALIDATE["Validator"]
+
+
+def base_document() -> tuple[dict[str, Any], bytes]:
+    return FIXTURES["make_document"](skinned=False)
+
+
+def with_material(material: dict[str, Any], **extra: Any) -> tuple[dict[str, Any], bytes]:
+    document, binary = base_document()
+    document["materials"] = [material]
+    document["meshes"][0]["primitives"][0]["material"] = 0
+    document.update(extra)
+    return document, binary
+
+
+def add_accessor(document: dict[str, Any], binary: bytes, values: list[float], kind: str,
+                 component: int, count: int, fmt: str = "f") -> tuple[int, bytes]:
+    binary = bytes(binary) + b"\0" * ((-len(binary)) % 4)
+    packed = struct.pack(f"<{len(values)}{fmt}", *values)
+    document["bufferViews"].append(
+        {"buffer": 0, "byteOffset": len(binary), "byteLength": len(packed)})
+    document["accessors"].append({
+        "bufferView": len(document["bufferViews"]) - 1,
+        "componentType": component, "count": count, "type": kind})
+    return len(document["accessors"]) - 1, binary + packed
+
+
+def with_targets(count: int, attributes: tuple[str, ...] = ("POSITION", "NORMAL")
+                 ) -> tuple[dict[str, Any], bytes]:
+    document, binary = base_document()
+    targets = []
+    for index in range(min(count, 4)):
+        target = {}
+        for name in attributes:
+            accessor, binary = add_accessor(
+                document, binary, [0.01 * (index + 1)] * 9, "VEC3", 5126, 3)
+            target[name] = accessor
+        targets.append(target)
+    while len(targets) < count:
+        targets.append(copy.deepcopy(targets[len(targets) % 4]))
+    document["meshes"][0]["primitives"][0]["targets"] = targets
+    return document, binary
+
+
+def rules(document: dict[str, Any], binary: bytes, profile: str) -> set[str]:
+    validator = Validator(Path("fixture.glb"), document, binary, profile)
+    validator.validate()
+    return {finding["rule_id"] for finding in validator.findings}
+
+
+GLASS = {
+    "name": "glass_bottle",
+    "alphaMode": "BLEND",
+    "pbrMetallicRoughness": {"baseColorFactor": [0.8, 0.9, 1.0, 0.3]},
+}
+
+
+class GlassTests(unittest.TestCase):
+    def check(self, material: dict[str, Any], expected: set[str], profile: str = "kit") -> None:
+        self.assertEqual(rules(*with_material(material), profile), expected, material)
+
+    def test_blended_glass_is_admitted(self) -> None:
+        self.check(GLASS, set())
+        self.check({**GLASS, "name": "glass"}, set())
+        self.check({**GLASS, "doubleSided": False}, set())
+
+    def test_glass_with_a_coverage_texture_may_use_a_unit_alpha_factor(self) -> None:
+        document, binary = with_material({
+            **GLASS, "pbrMetallicRoughness": {"baseColorFactor": [1, 1, 1, 1],
+                                              "baseColorTexture": {"index": 0}}},
+            textures=[{}])
+        self.assertEqual(rules(document, binary, "kit"), set())
+
+    def test_blend_is_refused_for_anything_that_is_not_glass(self) -> None:
+        self.check({"name": "banner", "alphaMode": "BLEND"}, {"material.blend_not_glass"})
+        self.check({**GLASS, "name": "Glass_Bottle"},
+                   {"material.blend_not_glass"})
+        self.check({**GLASS, "name": "stained_glass"}, {"material.blend_not_glass"})
+
+    def test_glass_must_really_blend(self) -> None:
+        self.check({**GLASS, "alphaMode": "OPAQUE"}, {"material.glass_not_blend"})
+        self.check({**GLASS, "alphaMode": "MASK"}, {"material.glass_not_blend"})
+        material = dict(GLASS)
+        del material["alphaMode"]
+        self.check(material, {"material.glass_not_blend"})
+
+    def test_glass_is_single_sided(self) -> None:
+        self.check({**GLASS, "doubleSided": True}, {"material.glass_double_sided"})
+
+    def test_glass_needs_real_translucency(self) -> None:
+        for factor in ([1, 1, 1, 1], [1, 1, 1, 0], [1, 1, 1, -0.5], [1, 1, 1]):
+            with self.subTest(factor=factor):
+                self.check({**GLASS, "pbrMetallicRoughness": {"baseColorFactor": factor}},
+                           {"material.glass_alpha"})
+        self.check({**GLASS, "pbrMetallicRoughness": {}}, {"material.glass_alpha"})
+
+    def test_unknown_alpha_mode_is_refused(self) -> None:
+        self.check({"name": "x", "alphaMode": "TRANSLUCENT"}, {"material.alpha_mode"})
+
+    def test_transmission_stays_refused_as_an_extension(self) -> None:
+        document, binary = with_material({
+            **GLASS, "alphaMode": "OPAQUE",
+            "extensions": {"KHR_materials_transmission": {"transmissionFactor": 0.9}}})
+        document["extensionsUsed"] = ["KHR_materials_transmission"]
+        self.assertIn("extension.unsupported", rules(document, binary, "kit"))
+
+    def test_the_ordinary_profile_keeps_its_old_behaviour(self) -> None:
+        self.check({"name": "banner", "alphaMode": "BLEND"}, set(), "ordinary")
+        self.check({**GLASS, "doubleSided": True}, set(), "ordinary")
+
+
+class EmissionTests(unittest.TestCase):
+    def check(self, material: dict[str, Any], expected: set[str], **extra: Any) -> None:
+        self.assertEqual(rules(*with_material(material, **extra), "kit"), expected, material)
+
+    def test_core_emission_is_admitted(self) -> None:
+        self.check({"name": "lamp", "emissiveFactor": [1.0, 0.6, 0.1]}, set())
+        self.check({"name": "lamp", "emissiveTexture": {"index": 0}}, set(), textures=[{}])
+
+    def test_the_sidecar_carries_intensity_above_one(self) -> None:
+        for intensity in (0, 0.5, 1, 3, 8):
+            with self.subTest(intensity=intensity):
+                self.check({"name": "lamp", "emissiveFactor": [1, 1, 1],
+                            "extras": {"luminumbra_emission": {"intensity": intensity}}}, set())
+
+    def test_the_sidecar_is_bounded_and_strict(self) -> None:
+        lamp = {"name": "lamp", "emissiveFactor": [1, 1, 1]}
+        for sidecar in ({"intensity": 8.5}, {"intensity": 9}, {"intensity": -1},
+                        {"intensity": float("inf")}, {"intensity": True}, {"intensity": "3"},
+                        {}, {"intensity": 2, "radius": 3}, 3):
+            with self.subTest(sidecar=sidecar):
+                self.check({**lamp, "extras": {"luminumbra_emission": sidecar}},
+                           {"material.emission_sidecar"})
+
+    def test_intensity_needs_something_to_scale(self) -> None:
+        self.check({"name": "soil", "extras": {"luminumbra_emission": {"intensity": 3}}},
+                   {"material.emission_without_emissive"})
+        self.check({"name": "soil", "emissiveFactor": [0, 0, 0],
+                    "extras": {"luminumbra_emission": {"intensity": 3}}},
+                   {"material.emission_without_emissive"})
+        self.check({"name": "soil", "extras": {"luminumbra_emission": {"intensity": 0}}}, set())
+
+    def test_emissive_factor_follows_the_core_range(self) -> None:
+        for factor in ([2, 0, 0], [-0.1, 0, 0], [1, 1], "red", [float("nan"), 0, 0]):
+            with self.subTest(factor=factor):
+                self.check({"name": "lamp", "emissiveFactor": factor}, {"material.emissive_factor"})
+
+    def test_emissive_texture_must_exist(self) -> None:
+        self.check({"name": "lamp", "emissiveTexture": {"index": 3}}, {"material.emissive_texture"},
+                   textures=[{}])
+        self.check({"name": "lamp", "emissiveTexture": {"index": 0}}, {"material.emissive_texture"})
+        self.check({"name": "lamp", "emissiveTexture": {}}, {"material.emissive_texture"},
+                   textures=[{}])
+
+    def test_unknown_sidecar_fields_are_refused_but_foreign_extras_are_not(self) -> None:
+        self.check({"name": "lamp", "extras": {"luminumbra_glow": {}}}, {"material.extras_unknown"})
+        self.check({"name": "lamp", "extras": {"blender": {"anything": 1}}}, set())
+
+    def test_emissive_strength_extension_stays_refused(self) -> None:
+        document, binary = with_material({
+            "name": "lamp", "emissiveFactor": [1, 1, 1],
+            "extensions": {"KHR_materials_emissive_strength": {"emissiveStrength": 5}}})
+        self.assertIn("extension.unsupported", rules(document, binary, "kit"))
+
+
+class MorphTests(unittest.TestCase):
+    def test_a_morph_primitive_is_admitted_in_the_morph_profile_only(self) -> None:
+        document, binary = with_targets(2)
+        self.assertEqual(rules(document, binary, "morph"), set())
+        self.assertEqual(rules(document, binary, "ordinary"), {"primitive.morph_targets"})
+        self.assertEqual(rules(document, binary, "kit"), {"primitive.morph_targets"})
+
+    def test_position_only_and_normal_only_targets_are_admitted(self) -> None:
+        for attributes in (("POSITION",), ("NORMAL",)):
+            with self.subTest(attributes=attributes):
+                self.assertEqual(rules(*with_targets(1, attributes), "morph"), set())
+
+    def test_the_target_count_is_one_to_sixty_four(self) -> None:
+        self.assertEqual(rules(*with_targets(1), "morph"), set())
+        self.assertEqual(rules(*with_targets(64), "morph"), set())
+        self.assertEqual(rules(*with_targets(65), "morph"), {"morph.target_count"})
+        self.assertEqual(rules(*base_document(), "morph"), {"morph.target_count"})
+        document, binary = with_targets(1)
+        document["meshes"][0]["primitives"][0]["targets"] = []
+        self.assertEqual(rules(document, binary, "morph"), {"morph.target_count"})
+
+    def test_only_position_and_normal_deltas_are_admitted(self) -> None:
+        for name in ("TANGENT", "COLOR_0", "TEXCOORD_0"):
+            with self.subTest(name=name):
+                document, binary = with_targets(1)
+                accessor, binary = add_accessor(
+                    document, binary, [0.0] * 9, "VEC3", 5126, 3)
+                document["meshes"][0]["primitives"][0]["targets"][0][name] = accessor
+                self.assertEqual(rules(document, binary, "morph"), {"morph.target_attribute"})
+
+    def test_an_empty_target_is_refused(self) -> None:
+        document, binary = with_targets(1)
+        document["meshes"][0]["primitives"][0]["targets"] = [{}]
+        self.assertEqual(rules(document, binary, "morph"), {"morph.target_empty"})
+
+    def test_base_tangents_colours_and_extra_uv_sets_are_refused(self) -> None:
+        for name, kind in (("TANGENT", "VEC4"), ("COLOR_0", "VEC4"), ("TEXCOORD_1", "VEC2")):
+            with self.subTest(name=name):
+                document, binary = with_targets(1)
+                width = 4 if kind == "VEC4" else 2
+                accessor, binary = add_accessor(
+                    document, binary, [0.0] * (3 * width), kind, 5126, 3)
+                document["meshes"][0]["primitives"][0]["attributes"][name] = accessor
+                self.assertEqual(rules(document, binary, "morph"), {"morph.base_attribute"})
+
+    def test_delta_accessors_must_be_dense_float_vec3_of_the_base_count(self) -> None:
+        document, binary = with_targets(1)
+        target = document["meshes"][0]["primitives"][0]["targets"][0]
+        short, binary = add_accessor(document, binary, [0.0] * 6, "VEC3", 5126, 2)
+        target["POSITION"] = short
+        self.assertEqual(rules(document, binary, "morph"), {"morph.target_vertex_count"})
+
+        document, binary = with_targets(1)
+        document["meshes"][0]["primitives"][0]["targets"][0]["POSITION"] = (
+            document["meshes"][0]["primitives"][0]["attributes"]["TEXCOORD_0"])
+        self.assertEqual(rules(document, binary, "morph"), {"accessor.format"})
+
+        document, binary = with_targets(1)
+        wrong, binary = add_accessor(document, binary, [0, 0, 0] * 3, "VEC3", 5123, 3, "H")
+        document["meshes"][0]["primitives"][0]["targets"][0]["NORMAL"] = wrong
+        self.assertEqual(rules(document, binary, "morph"), {"accessor.format"})
+
+    def test_sparse_deltas_are_refused(self) -> None:
+        document, binary = with_targets(1)
+        accessor = document["meshes"][0]["primitives"][0]["targets"][0]["POSITION"]
+        document["accessors"][accessor]["sparse"] = {"count": 1}
+        self.assertIn("accessor.sparse", rules(document, binary, "morph"))
+
+    def test_non_finite_deltas_are_refused(self) -> None:
+        document, binary = with_targets(1)
+        accessor, binary = add_accessor(
+            document, binary, [float("nan")] + [0.0] * 8, "VEC3", 5126, 3)
+        document["meshes"][0]["primitives"][0]["targets"][0]["POSITION"] = accessor
+        self.assertEqual(rules(document, binary, "morph"), {"accessor.non_finite"})
+
+    def test_skins_and_animations_are_refused(self) -> None:
+        document, binary = FIXTURES["make_document"](skinned=True)
+        accessor, binary = add_accessor(document, binary, [0.0] * 9, "VEC3", 5126, 3)
+        document["meshes"][0]["primitives"][0]["targets"] = [{"POSITION": accessor}]
+        self.assertIn("morph.skinned", rules(document, binary, "morph"))
+
+        document, binary = with_targets(1)
+        document["animations"] = [{"channels": [], "samplers": []}]
+        self.assertIn("morph.animation", rules(document, binary, "morph"))
+
+    def test_mesh_weights_match_the_target_count(self) -> None:
+        document, binary = with_targets(2)
+        document["meshes"][0]["weights"] = [0.0, 0.5]
+        self.assertEqual(rules(document, binary, "morph"), set())
+        document["meshes"][0]["weights"] = [0.0]
+        self.assertEqual(rules(document, binary, "morph"), {"morph.weights"})
+
+    def test_one_primitive_only(self) -> None:
+        document, binary = with_targets(1)
+        document["meshes"][0]["primitives"].append(
+            copy.deepcopy(document["meshes"][0]["primitives"][0]))
+        self.assertIn("morph.single_primitive", rules(document, binary, "morph"))
+
+    def test_extensions_stay_refused_in_the_morph_profile(self) -> None:
+        document, binary = with_targets(1)
+        document["extensionsUsed"] = ["KHR_mesh_quantization"]
+        self.assertIn("extension.unsupported", rules(document, binary, "morph"))
+
+    def test_the_morph_profile_also_applies_the_kit_material_rules(self) -> None:
+        document, binary = with_targets(1)
+        document["materials"] = [{"name": "banner", "alphaMode": "BLEND"}]
+        document["meshes"][0]["primitives"][0]["material"] = 0
+        self.assertEqual(rules(document, binary, "morph"), {"material.blend_not_glass"})
+
+
+class CommandLineTests(unittest.TestCase):
+    def run_cli(self, *args: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run([sys.executable, "-B", str(VALIDATOR), *args], check=False,
+                              capture_output=True, text=True, encoding="utf-8")
+
+    def test_profile_selection_end_to_end(self) -> None:
+        document, binary = with_targets(2)
+        with tempfile.TemporaryDirectory(prefix="luminumbra_glb_kit_") as directory:
+            path = Path(directory) / "morph.glb"
+            FIXTURES["write_glb"](path, document, binary)
+            ordinary = self.run_cli(str(path))
+            self.assertEqual(ordinary.returncode, 1, ordinary.stdout)
+            report = json.loads(ordinary.stdout)
+            self.assertEqual(report["validation_profile"], "ordinary")
+            self.assertIn("primitive.morph_targets", {f["rule_id"] for f in report["findings"]})
+            morph = self.run_cli("--profile", "morph", str(path))
+            self.assertEqual(morph.returncode, 0, morph.stdout)
+            report = json.loads(morph.stdout)
+            self.assertEqual((report["valid"], report["validation_profile"]), (True, "morph"))
+
+    def test_bad_profile_is_a_usage_error(self) -> None:
+        for args in (["--profile", "fancy", "x.glb"], ["--profile"], ["x.glb", "--profile"]):
+            with self.subTest(args=args):
+                result = self.run_cli(*args)
+                self.assertEqual(result.returncode, 2)
+                self.assertEqual(json.loads(result.stderr)["error"], "usage")
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

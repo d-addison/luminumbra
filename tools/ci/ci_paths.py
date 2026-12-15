@@ -313,10 +313,16 @@ PYTHON_SELF_CHECKS = {
     "tools/gates/test_visual_sweep_montages.py": ("tools/gates/test_visual_sweep_montages.py",),
     "tools/blender/geonodes_bake_core.py": ("tools/blender/test_geonodes_bake.py",),
     "tools/blender/test_geonodes_bake.py": ("tools/blender/test_geonodes_bake.py",),
-    "tools/blender/validate_glb.py": ("tools/blender/test_validate_glb.py",),
+    "tools/blender/validate_glb.py": (
+        "tools/blender/test_validate_glb.py",
+        "tools/blender/test_validate_glb_kit.py",
+    ),
     "tools/blender/test_validate_glb.py": ("tools/blender/test_validate_glb.py",),
+    "tools/blender/test_validate_glb_kit.py": ("tools/blender/test_validate_glb_kit.py",),
     "tools/assets/physical_materials.py": ("tools/assets/test_physical_materials.py",),
     "tools/assets/test_physical_materials.py": ("tools/assets/test_physical_materials.py",),
+    "tools/assets/asset_kit.py": ("tools/assets/test_asset_kit.py",),
+    "tools/assets/test_asset_kit.py": ("tools/assets/test_asset_kit.py",),
 }
 
 

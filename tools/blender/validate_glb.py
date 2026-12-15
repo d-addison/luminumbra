@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import re
 import struct
 import sys
 from pathlib import Path
@@ -18,6 +19,18 @@ JSON_CHUNK = 0x4E4F534A
 BIN_CHUNK = 0x004E4942
 MAX_JOINTS_PER_SKELETON = 128
 WEIGHT_SUM_TOLERANCE = 1.0e-4
+
+# Validation profiles. "ordinary" is the asset processor's mesh profile and stays unchanged.
+# "kit" adds the prop-kit material rules (glass blending, emission). "morph" is "kit" plus the
+# bounded static morph target subset documented in docs/static-morph-assets.md.
+PROFILES = ("ordinary", "kit", "morph")
+MAX_MORPH_TARGETS = 64
+MORPH_TARGET_ATTRIBUTES = ("POSITION", "NORMAL")
+MORPH_BASE_ATTRIBUTES = ("POSITION", "NORMAL", "TEXCOORD_0")
+GLASS_MATERIAL_NAME = re.compile(r"glass(_[a-z0-9]+)*")
+ALPHA_MODES = ("OPAQUE", "MASK", "BLEND")
+EMISSION_SIDECAR_KEY = "luminumbra_emission"
+MAX_EMISSION_INTENSITY = 8.0
 
 COMPONENTS = {
     5120: ("b", 1),
@@ -55,7 +68,16 @@ def empty_location() -> dict[str, Any]:
 
 
 class Validator:
-    def __init__(self, source: Path, document: dict[str, Any], binary: bytes):
+    def __init__(
+        self,
+        source: Path,
+        document: dict[str, Any],
+        binary: bytes,
+        profile: str = "ordinary",
+    ):
+        if profile not in PROFILES:
+            raise ValueError(f"unknown validation profile {profile!r}")
+        self.profile = profile
         self.source = source
         self.document = document
         self.binary = binary
@@ -115,6 +137,10 @@ class Validator:
         if skinned:
             self._validate_skin_profile(skins)
         self._validate_animations(skinned, skins)
+        if self.profile in ("kit", "morph"):
+            self._validate_materials()
+        if self.profile == "morph":
+            self._validate_morph_document(skinned)
         return "skinned" if skinned else "static"
 
     def _validate_extensions(self) -> None:
@@ -193,7 +219,7 @@ class Validator:
                 "only triangle-list primitives are supported",
                 **context,
             )
-        if "targets" in primitive:
+        if "targets" in primitive and self.profile != "morph":
             self.add(
                 "primitive.morph_targets",
                 "morph targets are not converted by the asset processor",
@@ -204,6 +230,8 @@ class Validator:
         if not isinstance(attributes, dict):
             self.add("primitive.attributes", "primitive attributes must be an object", **context)
             return
+        if self.profile == "morph":
+            self._validate_morph_primitive(primitive, attributes, mesh_index, primitive_index)
 
         position = self._required_attribute(attributes, "POSITION", mesh_index, primitive_index)
         normal = self._required_attribute(attributes, "NORMAL", mesh_index, primitive_index)
@@ -282,6 +310,216 @@ class Validator:
                 attributes, "WEIGHTS_0", mesh_index, primitive_index, required=False
             )
             self._validate_influences(joints, weights, position_count, **context)
+
+    # ----- kit material rules ("kit" and "morph" profiles) -------------------------------------
+
+    def _validate_materials(self) -> None:
+        materials = self.document.get("materials", [])
+        if not isinstance(materials, list):
+            self.add("material.invalid", "materials must be an array")
+            return
+        texture_count = len(self.document.get("textures", []) or [])
+        for index, material in enumerate(materials):
+            if not isinstance(material, dict):
+                self.add("material.invalid", f"material {index} must be an object")
+                continue
+            name = material.get("name")
+            label = f"material {index}" + (f" {name!r}" if isinstance(name, str) else "")
+            glass = isinstance(name, str) and GLASS_MATERIAL_NAME.fullmatch(name) is not None
+            mode = material.get("alphaMode", "OPAQUE")
+            if mode not in ALPHA_MODES:
+                self.add("material.alpha_mode", f"{label}: alphaMode must be one of {ALPHA_MODES}")
+            if mode == "BLEND" and not glass:
+                self.add(
+                    "material.blend_not_glass",
+                    f"{label}: alphaMode BLEND is admitted only for glass materials named "
+                    "'glass' or 'glass_<suffix>' (lowercase); use MASK for cutouts",
+                )
+            if glass:
+                self._validate_glass(label, material, mode)
+            self._validate_emission(label, material, texture_count)
+
+    def _validate_glass(self, label: str, material: dict[str, Any], mode: Any) -> None:
+        # Glass is real alpha blending, never an opaque or masked stand-in. The renderer blends
+        # it order-independently, so there is no sort key to author and glass never writes depth.
+        if mode != "BLEND":
+            self.add(
+                "material.glass_not_blend",
+                f"{label}: glass must use alphaMode BLEND; an opaque or masked glass would fake "
+                "transparency",
+            )
+        if material.get("doubleSided", False) is not False:
+            self.add(
+                "material.glass_double_sided",
+                f"{label}: glass must be single sided (doubleSided false); model a closed shell "
+                "with real thickness instead of a two-sided pane",
+            )
+        pbr = material.get("pbrMetallicRoughness", {})
+        pbr = pbr if isinstance(pbr, dict) else {}
+        factor = pbr.get("baseColorFactor", [1.0, 1.0, 1.0, 1.0])
+        alpha = factor[3] if isinstance(factor, list) and len(factor) == 4 else None
+        textured = isinstance(pbr.get("baseColorTexture"), dict)
+        valid_alpha = (
+            isinstance(alpha, (int, float))
+            and not isinstance(alpha, bool)
+            and math.isfinite(alpha)
+            and 0.0 < alpha <= 1.0
+        )
+        if not valid_alpha or (not textured and alpha >= 1.0):
+            self.add(
+                "material.glass_alpha",
+                f"{label}: glass baseColorFactor alpha must be in (0, 1); with a base colour "
+                "texture the alpha channel may carry the coverage instead and the factor may be 1",
+            )
+
+    def _validate_emission(self, label: str, material: dict[str, Any], texture_count: int) -> None:
+        factor = material.get("emissiveFactor")
+        emissive = False
+        if factor is not None:
+            ok = (
+                isinstance(factor, list)
+                and len(factor) == 3
+                and all(
+                    isinstance(v, (int, float))
+                    and not isinstance(v, bool)
+                    and math.isfinite(v)
+                    and 0.0 <= v <= 1.0
+                    for v in factor
+                )
+            )
+            if not ok:
+                self.add(
+                    "material.emissive_factor",
+                    f"{label}: emissiveFactor must be three finite numbers in [0, 1]",
+                )
+            else:
+                emissive = any(v > 0.0 for v in factor)
+        texture = material.get("emissiveTexture")
+        if texture is not None:
+            index = texture.get("index") if isinstance(texture, dict) else None
+            if not isinstance(index, int) or isinstance(index, bool) or not 0 <= index < texture_count:
+                self.add(
+                    "material.emissive_texture",
+                    f"{label}: emissiveTexture must reference an existing texture",
+                )
+            else:
+                emissive = True
+        extras = material.get("extras")
+        if not isinstance(extras, dict):
+            return
+        for key in sorted(extras):
+            if key.startswith("luminumbra_") and key != EMISSION_SIDECAR_KEY:
+                self.add("material.extras_unknown", f"{label}: unknown sidecar field {key!r}")
+        if EMISSION_SIDECAR_KEY not in extras:
+            return
+        sidecar = extras[EMISSION_SIDECAR_KEY]
+        intensity = sidecar.get("intensity") if isinstance(sidecar, dict) else None
+        valid = (
+            isinstance(sidecar, dict)
+            and set(sidecar) == {"intensity"}
+            and isinstance(intensity, (int, float))
+            and not isinstance(intensity, bool)
+            and math.isfinite(intensity)
+            and 0.0 <= intensity <= MAX_EMISSION_INTENSITY
+        )
+        if not valid:
+            self.add(
+                "material.emission_sidecar",
+                f"{label}: extras.{EMISSION_SIDECAR_KEY} must be exactly "
+                f'{{"intensity": n}} with a finite n in [0, {MAX_EMISSION_INTENSITY:g}]',
+            )
+        elif intensity > 0.0 and not emissive:
+            self.add(
+                "material.emission_without_emissive",
+                f"{label}: an emission intensity needs a non-zero emissiveFactor or an "
+                "emissiveTexture to scale",
+            )
+
+    # ----- static morph subset ("morph" profile) -----------------------------------------------
+
+    def _validate_morph_document(self, skinned: bool) -> None:
+        if skinned:
+            self.add("morph.skinned", "the morph profile refuses skins and skinning attributes")
+        if self.document.get("animations"):
+            self.add("morph.animation", "the morph profile refuses animations")
+        if len(self.mesh_primitives) != 1:
+            self.add(
+                "morph.single_primitive",
+                "the morph profile needs exactly one mesh with one triangle primitive",
+            )
+        meshes = self.document.get("meshes", [])
+        for mesh_index, mesh in enumerate(meshes if isinstance(meshes, list) else []):
+            if not isinstance(mesh, dict) or "weights" not in mesh:
+                continue
+            weights = mesh["weights"]
+            targets = [
+                len(p.get("targets", []))
+                for p in mesh.get("primitives", [])
+                if isinstance(p, dict) and isinstance(p.get("targets"), list)
+            ]
+            if not isinstance(weights, list) or any(len(weights) != count for count in targets):
+                self.add(
+                    "morph.weights",
+                    "mesh weights must have exactly one entry per morph target",
+                    mesh=mesh_index,
+                )
+
+    def _validate_morph_primitive(
+        self, primitive: dict[str, Any], attributes: dict[str, Any], mesh: int, prim: int
+    ) -> None:
+        context = {"mesh": mesh, "primitive": prim}
+        for name in sorted(attributes):
+            if name in MORPH_BASE_ATTRIBUTES or name.startswith(("JOINTS_", "WEIGHTS_")):
+                continue
+            self.add(
+                "morph.base_attribute",
+                f"{name} is outside the morph profile (POSITION, NORMAL and TEXCOORD_0 only)",
+                attribute=name,
+                **context,
+            )
+        targets = primitive.get("targets")
+        count = len(targets) if isinstance(targets, list) else 0
+        if not isinstance(targets, list) or not 1 <= count <= MAX_MORPH_TARGETS:
+            self.add(
+                "morph.target_count",
+                f"the morph profile needs 1 to {MAX_MORPH_TARGETS} targets, found {count}",
+                **context,
+            )
+            return
+        position = attributes.get("POSITION")
+        accessors = self.document.get("accessors", [])
+        position_count = None
+        if isinstance(position, int) and isinstance(accessors, list) and 0 <= position < len(accessors):
+            position_count = self._count((position, accessors[position])) if isinstance(accessors[position], dict) else None
+        for target_index, target in enumerate(targets):
+            if not isinstance(target, dict) or not target:
+                self.add(
+                    "morph.target_empty",
+                    f"target {target_index} must carry POSITION and/or NORMAL deltas",
+                    **context,
+                )
+                continue
+            for name in sorted(target):
+                label = f"targets[{target_index}].{name}"
+                if name not in MORPH_TARGET_ATTRIBUTES:
+                    self.add(
+                        "morph.target_attribute",
+                        f"{label} is outside the morph profile (POSITION and NORMAL deltas only)",
+                        attribute=label,
+                        **context,
+                    )
+                    continue
+                ref = self._accessor_for_attribute(target, name, mesh, prim)
+                self._check_accessor_shape(ref, "VEC3", {5126}, label, **context)
+                if ref is not None and position_count is not None and self._count(ref) != position_count:
+                    self.add(
+                        "morph.target_vertex_count",
+                        f"{label} must have exactly the base vertex count",
+                        accessor=ref[0],
+                        attribute=label,
+                        **context,
+                    )
+                self._check_finite(ref, label, **context)
 
     def _required_attribute(
         self, attributes: dict[str, Any], name: str, mesh: int, primitive: int
@@ -821,7 +1059,7 @@ def parse_glb_bytes(
     return document, binary_chunks[0][:byte_length]
 
 
-def report_for_path(path: Path) -> tuple[dict[str, Any], int]:
+def report_for_path(path: Path, profile: str = "ordinary") -> tuple[dict[str, Any], int]:
     try:
         document, binary = parse_glb(path)
     except (OSError, GlbError) as error:
@@ -835,17 +1073,22 @@ def report_for_path(path: Path) -> tuple[dict[str, Any], int]:
             "path": os.fspath(path),
             "valid": False,
             "profile": None,
+            "validation_profile": profile,
             "findings": [finding],
         }, 1
-    validator = Validator(path, document, binary)
-    profile = validator.validate()
+    validator = Validator(path, document, binary, profile)
+    detected = validator.validate()
     report = {
         "path": os.fspath(path),
         "valid": not validator.findings,
-        "profile": profile,
+        "profile": detected,
+        "validation_profile": profile,
         "findings": validator.findings,
     }
     return report, 0 if report["valid"] else 1
+
+
+USAGE = "validate_glb.py [--json] [--pretty] [--profile ordinary|kit|morph] FILE.glb"
 
 
 def _usage_error(message: str) -> int:
@@ -853,7 +1096,7 @@ def _usage_error(message: str) -> int:
         {
             "error": "usage",
             "message": message,
-            "usage": "validate_glb.py [--json] [--pretty] FILE.glb",
+            "usage": USAGE,
         },
         sys.stderr,
         sort_keys=True,
@@ -865,10 +1108,17 @@ def _usage_error(message: str) -> int:
 def main(argv: Iterable[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
     if args in (["-h"], ["--help"]):
-        print("usage: validate_glb.py [--json] [--pretty] FILE.glb")
+        print(f"usage: {USAGE}")
         return 0
     pretty = "--pretty" in args
     args = [arg for arg in args if arg not in ("--json", "--pretty")]
+    profile = "ordinary"
+    if "--profile" in args:
+        position = args.index("--profile")
+        if position + 1 >= len(args) or args[position + 1] not in PROFILES:
+            return _usage_error(f"--profile must be one of {', '.join(PROFILES)}")
+        profile = args[position + 1]
+        del args[position : position + 2]
     if len(args) != 1:
         return _usage_error("exactly one GLB path is required")
     path = Path(args[0])
@@ -876,7 +1126,7 @@ def main(argv: Iterable[str] | None = None) -> int:
         return _usage_error("input path must end in .glb")
     if not path.is_file():
         return _usage_error(f"input file does not exist: {path}")
-    report, exit_code = report_for_path(path)
+    report, exit_code = report_for_path(path, profile)
     json.dump(report, sys.stdout, indent=2 if pretty else None, sort_keys=True)
     sys.stdout.write("\n")
     return exit_code
