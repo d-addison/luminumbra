@@ -57,6 +57,16 @@ class ContractTests(unittest.TestCase):
             with self.subTest(change=change), self.assertRaises(ValueError):
                 horizon.build_manifest(preset, [docs[0], docs[1] | change])
 
+    def test_default_mouth_window_is_pinned_by_the_native_unit_test(self):
+        # The manifest window and common_tests must name the same portal window,
+        # so a preset change fails the cheap gtest before the CLI smoke.
+        source = (HERE.parents[1] / "test/common/StationDiscovery_test.cpp").read_text(encoding="utf-8")
+        x, z = horizon.DEFAULT_MOUTH_ORIGIN_M
+        self.assertIn("query.origin_mm = {%d * 1000, %d * 1000};" % (x, z), source)
+        window = [q for q in horizon.queries("default") if q["kind"] == "mouth"]
+        self.assertEqual([(q["radius_m"], q["view_distance_m"], q["y_range_m"], q["origin_mm"])
+                          for q in window], [(128, 8, [-128, 128], [x * 1000, z * 1000])])
+
     def test_diagnostic_hydro_validation_precedes_world_construction(self):
         for filename in ("station_discovery.cpp", "world_anomaly_sweep.cpp"):
             with self.subTest(filename=filename):
