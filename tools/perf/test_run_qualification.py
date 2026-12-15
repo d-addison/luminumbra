@@ -2344,6 +2344,7 @@ class BuildManifestTests(RealCheckerTests):
         valid = rq.read_json_object(path)
         defects = [dict(valid, schema='wrong'), dict(valid, client={'sha256': 'xyz'}),
                    dict(valid, compiler={}), dict(valid, configuration={}),
+                   dict(valid, revision='ab12'),
                    dict(valid, system={}), {key: value for key, value in valid.items()
                                            if key != 'client'}]
         for document in defects:
@@ -2428,7 +2429,8 @@ class BuildManifestTests(RealCheckerTests):
 
     def native_control(self, manifest_mode='match', mutate=False, capture_mode='private',
                        receipt_defect=None, mutate_checked_capture=False, debug_mode='pass',
-                       capture_bytes=None, debug_capture_bytes=None, real_checkers=False):
+                       capture_bytes=None, debug_capture_bytes=None, real_checkers=False,
+                       revision=None):
         client = self.native_image
         if mutate:
             client = self.tmp / self.native_image.name
@@ -2439,9 +2441,12 @@ class BuildManifestTests(RealCheckerTests):
             runtime_root = self.tmp / 'changed-runtime'
             self.make_runtime(runtime_root)
         path = self.write_build_manifest(client)
-        if manifest_mode == 'mismatch':
+        if manifest_mode == 'mismatch' or revision is not None:
             document = rq.read_json_object(path)
-            document['client']['sha256'] = '0' * 64
+            if manifest_mode == 'mismatch':
+                document['client']['sha256'] = '0' * 64
+            if revision is not None:
+                document['revision'] = revision
             path.write_text(json.dumps(document), encoding='utf-8')
         fixture, cell_id = self.positive_control()
         original = rq.runner.run_process
@@ -2572,6 +2577,14 @@ class BuildManifestTests(RealCheckerTests):
         document = self.load_qualification()
         receipt = rq.read_json_object(self.out / 'cells' / f'{cell_id}.process.json')
         return code, document['cells'][0], receipt
+
+    def test_render_cell_retains_candidate_build_and_config_identity(self):
+        revision = '1' * 40
+        code, cell, receipt = self.native_control(revision=revision)
+        self.assertEqual(code, 0)
+        self.assertEqual(cell['client']['build_revision'], revision)
+        self.assertEqual(cell['client']['systems_config_sha256'], receipt['systems_config']['sha256'])
+        self.assertTrue(receipt['systems_config']['sha256_verified'])
 
     @mock.patch.object(rq, 'MAX_FILE_BYTES', 16384)
     def test_measured_and_debug_captures_over_host_cap_are_accepted(self):
