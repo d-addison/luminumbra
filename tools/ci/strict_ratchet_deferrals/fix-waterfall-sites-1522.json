@@ -1,0 +1,1 @@
+{"schema":1,"selection":"e482c79b13d044b417b16a427965bbdf02beceffa0782546b809f4fbb8369a39","reason":"CMake test registration changes select every unit; the remaining pairs are covered by the full strict ratchet on devel."}
