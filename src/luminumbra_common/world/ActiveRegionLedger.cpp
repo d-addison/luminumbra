@@ -196,6 +196,19 @@ void ActiveRegionLedger::pin(RegionKey key, bool pinned, const WorldClock& clock
 void ActiveRegionLedger::set_populated(RegionKey key, bool populated) {
     m_records.at(key).populated = populated;
 }
+void ActiveRegionLedger::replace_population(std::span<const RegionKey> previous,
+                                            std::span<const RegionKey> current) {
+    if (!prepare_owner_adoption(current))
+        throw std::length_error("Creature population exceeds region capacity");
+    commit_owner_adoption();
+    for (const auto key : previous) {
+        if (auto found = m_records.find(key); found != m_records.end())
+            found->second.populated = false;
+    }
+    for (const auto key : current)
+        set_populated(key, true);
+}
+
 void ActiveRegionLedger::set_water_cursor(RegionKey key, std::uint64_t cursor) {
     m_records.at(key).water_cursor = cursor;
 }

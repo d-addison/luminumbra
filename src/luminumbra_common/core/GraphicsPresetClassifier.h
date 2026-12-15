@@ -55,7 +55,10 @@ struct GraphicsPresetRecommendation {
     bool operator==(const GraphicsPresetRecommendation&) const = default;
 };
 
-// A generic or unlisted GPU may still be hardware. Match only software device markers.
+[[nodiscard]] bool IsMesaD3D12GlRenderer(std::string_view renderer);
+
+// The timing reports' software flag also excludes Mesa D3D12 translation.
+// A generic or unlisted GPU may still provide native timings.
 [[nodiscard]] bool IsSoftwareGlRenderer(std::string_view vendor, std::string_view renderer);
 
 // Pure, locale-independent classification. All three identity fields are required.

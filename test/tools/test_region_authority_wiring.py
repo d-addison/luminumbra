@@ -679,7 +679,7 @@ class RegionAuthorityWiring(unittest.TestCase):
         self.assertIn("options.regional_water != m_authorityProfile.regional_water", adopt)
         read = function(session, "bool GameSession::ReadPreparedWorldState(")
         self.assertIn("options.active_regions ? &state.durable_inventory : nullptr", read)
-        self.assertIn("nullptr, options.active_regions && options.regional_water)", read)
+        self.assertIn("nullptr, options.active_regions && options.regional_water, &state.creatures)", read)
         service = (ROOT / "src/luminumbra_common/persistence/WorldSaveService.cpp").read_text(
             encoding="utf-8")
         load = function(service, "bool WorldSaveService::load_world_impl(")

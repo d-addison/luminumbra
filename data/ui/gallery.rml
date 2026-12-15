@@ -6,12 +6,16 @@
         <link type="text/css" href="pages.rcss" />
     </head>
     <body id="gallery">
-        <a id="back_btn" class="gallery-back">‹</a>
+        <img class="grain" src="film-grain"/>
+        <img class="motes" src="film-motes"/>
+        <div class="frame"></div>
 
         <div class="container gallery-container">
-            <h1 class="gallery-heading">gallery</h1>
-            <div class="gallery-ornament"></div>
-            <p class="subtitle gallery-subtitle">moments you kept</p>
+            <div class="gallery-heading">
+                <button id="back_btn" class="gallery-back"><img class="icon" src="glyph-arrow"/>Back</button>
+                <div class="eyebrow">Photographs</div>
+                <h1>Gallery</h1>
+            </div>
 
             <!-- Tight 4-up photo wall — populated at runtime from the player's real captures
                  (PopulateGallery). The static cards below are a fallback for the fixture/preview. -->
@@ -24,7 +28,7 @@
                 </div>
                 <div class="photo-card">
                     <img class="photo-thumb" src="thumbs/thumb_2.tga"/>
-                    <span class="photo-fav">★</span>
+                    <img class="photo-fav" src="glyph-star"/>
                 </div>
                 <div class="photo-card">
                     <img class="photo-thumb" src="thumbs/thumb_3.tga"/>
@@ -43,13 +47,7 @@
                 </div>
             </div>
 
-            <div class="gallery-pager">
-                <span class="pager-arrow">‹</span>
-                <span class="pager-dot pager-dot-active"></span>
-                <span class="pager-dot"></span>
-                <span class="pager-dot"></span>
-                <span class="pager-arrow">›</span>
-            </div>
+            <div class="gallery-pager"><span class="pager-dot"></span></div>
         </div>
     </body>
 </rml>

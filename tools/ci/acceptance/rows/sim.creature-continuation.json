@@ -1,0 +1,35 @@
+{
+  "id": "sim.creature-continuation",
+  "source": "docs/active-regions.md#planned-shared-simulation-identity",
+  "statement": "Authority revision 16 introduced continuation for admitted kinematic creatures in regional worlds. Reload restores their persistent IDs, supported components and references. Runtime-only spawns remain session-scoped and receive new incarnations.",
+  "status": "covered",
+  "requirements": [
+    "sim.identity.102",
+    "sim.identity.103",
+    "sim.identity.104",
+    "sim.identity.105",
+    "sim.identity.106"
+  ],
+  "evidence": [
+    {
+      "kind": "ctest",
+      "ref": "CreatureRegionTest.FreshLoadRestoresRosterBeforeFirstTick"
+    },
+    {
+      "kind": "ctest",
+      "ref": "CreatureRegionTest.RefusedDanglingTargetLeavesLastCheckpointIntact"
+    },
+    {
+      "kind": "ctest",
+      "ref": "CreatureRegionTest.UnadmittedLiveCreaturesStillProtectTheirLocation"
+    },
+    {
+      "kind": "ctest",
+      "ref": "CreaturePersistence.EveryComponentAndEveryFieldRoundTripsBitExactly"
+    },
+    {
+      "kind": "doc",
+      "ref": "docs/creature-entities.md"
+    }
+  ]
+}

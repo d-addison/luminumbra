@@ -6,6 +6,8 @@
 
 #pragma once
 
+#include "luminumbra_common/core/GraphicsPresetClassifier.h"
+
 #define GLFW_INCLUDE_NONE
 #include <GLFW/glfw3.h>
 #include <glad/glad.h>
@@ -71,6 +73,8 @@ inline std::string GlString(GLenum name) {
 }
 
 inline bool IsSoftwareRenderer(const std::string& renderer) {
+    if (luminumbra::core::IsMesaD3D12GlRenderer(renderer))
+        return true;
     std::string r = renderer;
     std::transform(r.begin(), r.end(), r.begin(), [](unsigned char c) {
         return static_cast<char>(std::tolower(c));

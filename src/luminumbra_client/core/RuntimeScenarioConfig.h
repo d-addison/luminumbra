@@ -46,6 +46,7 @@ namespace ScenarioName {
     X(networked_session_smoke)                                                                     \
     X(world_visual_sweep)                                                                          \
     X(forced_crash)                                                                                \
+    X(perf_lever_timing)                                                                           \
     X(temporal_audit)
 
 #define LUMINUMBRA_DECLARE_SCENARIO_NAME(name) inline constexpr std::string_view name = #name;
@@ -260,6 +261,9 @@ struct RuntimeScenarioConfig {
 
     bool active() const {
         return !scenario.empty();
+    }
+    bool perf_lever_timing() const {
+        return scenario == ScenarioName::perf_lever_timing;
     }
     bool auto_world_smoke() const {
         return scenario == ScenarioName::auto_world_smoke;

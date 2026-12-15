@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any, Sequence
 
 from fixture_paths import read_text
+from gl_renderer import require_hardware_gl_renderer
 
 
 SCHEMA = "luminumbra.perf_run.v2"
@@ -238,6 +239,7 @@ def canonical_identity(document: dict[str, Any]) -> dict[str, Any]:
         "compiler": build["compiler"],
         "configuration": build["configuration"],
         "renderer": build["renderer"],
+        **({"gl_renderer": document["gl_renderer"]} if "gl_renderer" in document else {}),
         "platform": document["platform"],
         "sample_policy": document["sample_policy"],
         "metric_schema": document["metric_schema"],
@@ -355,6 +357,8 @@ def validate_far_world_reporting(document: Any, ladder_baseline: bool = False) -
     """Validate measured-frame evidence; a Ladder label never waives missing coverage."""
     if not isinstance(document, dict):
         raise ValueError("far-world capture must be an object")
+    if ladder_baseline:
+        require_hardware_gl_renderer(document)
     overrides = document.get("debug_overrides")
     active = overrides.get("active") if isinstance(overrides, dict) else None
     block = document.get("far_world")
@@ -372,12 +376,12 @@ def validate_far_world_reporting(document: Any, ladder_baseline: bool = False) -
             f"far-ladder diagnostics requested but no Ladder effective mode in "
             f"{document.get('frames')} measured frames; effective_mode={{}}, refusal={{}}; "
             "binding outcome not recorded (far_world absent)")
-    if block is None and not ladder_baseline:
-        return  # Older diagnostic captures have no far-world evidence.
     if not isinstance(block, dict):
-        raise ValueError("Ladder baseline requires far-world frame evidence")
-    binding = block.get("diagnostics_binding")
-    if "diagnostics_binding" in block:
+        raise ValueError("render benchmark requires far-world frame evidence")
+    for name in ("diagnostics_binding", "session_binding"):
+        if name not in block:
+            continue
+        binding = block[name]
         keys = {"enabled", "attempted", "attached", "refused", "refusal", "error", "epoch"}
         if (not isinstance(binding, dict) or set(binding) != keys
                 or any(type(binding[key]) is not bool
@@ -389,7 +393,10 @@ def validate_far_world_reporting(document: Any, ladder_baseline: bool = False) -
                 # only an attempted binding attaches or refuses.
                 or (binding["attempted"] and not binding["enabled"])
                 or ((binding["attached"] or binding["refused"]) and not binding["attempted"])):
-            raise ValueError("invalid far-world diagnostics binding outcome")
+            raise ValueError(f"invalid far-world {name.replace('_', ' ')} outcome")
+    if diagnostics and "session_binding" in block:
+        raise ValueError("diagnostics and production session bindings are mutually exclusive")
+    binding = recorded
     count, warmup = document.get("frames"), document.get("warmup_frames")
     if type(count) is not int or not 1 <= count <= 18000 or type(warmup) is not int or warmup < 0:
         raise ValueError("invalid far-world measured window")
@@ -402,7 +409,8 @@ def validate_far_world_reporting(document: Any, ladder_baseline: bool = False) -
     reasons = {"None", "ImmutableAuthorityUnavailable", "MissingLimits", "BackendUnavailable",
                "AdmissionFailed", "InvalidRequests", "SpanRejected", "PreviewOverride",
                "OffscreenSuppressed", "SpanHistoryExhausted", "ShaderProgramUnavailable",
-               "InvalidCavePolicy", "CavePolicyMismatch", "WaterUnavailable", "WaterSpanRefused"}
+               "InvalidCavePolicy", "CavePolicyMismatch", "WaterUnavailable", "WaterSpanRefused",
+               "HostAttachFailed"}
     submission_reasons = {"None", "LiveOwnershipIncomplete", "LogicalStoreAdmission",
                           "BackendUnavailable", "DrawRejected", "IsolationSuppressed"}
     for index, row in enumerate(rows):
@@ -415,6 +423,8 @@ def validate_far_world_reporting(document: Any, ladder_baseline: bool = False) -
             if not isinstance(value, str) or value not in allowed:
                 raise ValueError(f"invalid far-world {key}")
             summary[key][value] = summary[key].get(value, 0) + 1
+        if row["requested_mode"] != row["effective_mode"] and row["refusal"] == "None":
+            raise ValueError(f"far-world mode mismatch requires a refusal at frame {row['frame']}")
         if type(row.get("suppressed")) is not bool or type(row.get("coverage_settled")) is not bool:
             raise ValueError("invalid far-world suppression/coverage evidence")
         if row["submission_refusal"] != "None" and not row["suppressed"]:
@@ -477,6 +487,17 @@ def validate_workload_evidence(
         validate_server_smoke_evidence(path, parameters)
         return
     raise ValueError(f"unsupported or missing workload evidence contract: {contract}")
+
+
+def needs_gl_renderer(layer: str, build: dict[str, Any]) -> bool:
+    # End-to-end runs can leave --renderer at its default even for the GL client.
+    binary = str(build.get("binary", "")).lower().removesuffix(".exe")
+    if binary in ("luminumbra_client_app", "luminumbra_client_qa_app"):
+        return True
+    renderer = build.get("renderer")
+    return renderer in ("opengl", "software-opengl") or (
+        renderer == "none" and layer in ("rendering-cpu", "rendering-gpu")
+    )
 
 
 def run_command(args: argparse.Namespace) -> int:
@@ -560,6 +581,12 @@ def run_command(args: argparse.Namespace) -> int:
         write_json(args.output, result)
         return UNEVALUATED
 
+    gl_timing = needs_gl_renderer(args.layer, result["build"])
+    if args.renderer == "software-opengl":
+        raise ValueError("software GL renderer cannot provide hardware timings")
+    if gl_timing and args.evidence is None:
+        raise ValueError("native GL timings require --evidence with gl_renderer")
+
     samples: list[float] = []
     evidence_samples: dict[str, list[float]] = {name: [] for name in evidence_metrics}
     for iteration in range(args.warmup + args.samples):
@@ -585,6 +612,17 @@ def run_command(args: argparse.Namespace) -> int:
             ]
             write_json(args.output, result)
             return 1
+        if gl_timing:
+            try:
+                evidence = json.loads(read_text(args.evidence.parent, args.evidence))
+                device = require_hardware_gl_renderer(evidence)
+                if result.setdefault("gl_renderer", device) != device:
+                    raise ValueError("gl_renderer changed between timing samples")
+                result["comparability_key"] = stable_hash(canonical_identity(result))
+            except (OSError, ValueError) as exc:
+                result["reasons"] = [str(exc)]
+                write_json(args.output, result)
+                return 1
         if args.evidence_contract:
             try:
                 validate_workload_evidence(args.evidence_contract, args.evidence, parameters)
@@ -641,6 +679,14 @@ def validate_run(document: Any) -> list[str]:
         or not workload.get("fixture_hash")
     ):
         errors.append("workload identity is missing")
+    if isinstance(build, dict) and isinstance(workload, dict):
+        if build.get("renderer") == "software-opengl":
+            errors.append("software GL renderer cannot provide hardware timings")
+        elif "gl_renderer" in document or needs_gl_renderer(workload.get("layer"), build):
+            try:
+                require_hardware_gl_renderer(document)
+            except ValueError as exc:
+                errors.append(str(exc))
     compiler = build.get("compiler") if isinstance(build, dict) else None
     configuration = build.get("configuration") if isinstance(build, dict) else None
     if (
@@ -1090,7 +1136,8 @@ def validate_command(args: argparse.Namespace) -> int:
         if args.ladder_baseline:
             document = json.loads(args.run.read_text(encoding="utf-8-sig"))
             if not isinstance(document, dict) or document.get("schema") not in (
-                    "luminumbra.render_benchmark.v2", "luminumbra.render_benchmark.v3"):
+                    "luminumbra.render_benchmark.v2", "luminumbra.render_benchmark.v3",
+                    "luminumbra.render_benchmark.v4"):
                 raise ValueError("Ladder baseline requires a render benchmark capture")
             validate_far_world_reporting(document, ladder_baseline=True)
         else:

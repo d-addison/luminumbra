@@ -23,7 +23,11 @@ public:
         for (const auto entity :
              registry.view<const ::Luminumbra::Components::CreatureComponent>()) {
             const auto admission = gate.AdmissionFor(entity);
-            m_entries.emplace(entity, admission.allowed, admission.elapsed_ticks);
+            const auto* tier =
+                registry.try_get<const ::Luminumbra::Components::CreatureCoarseComponent>(entity);
+            const bool full = !tier || tier->tier == ::Luminumbra::Components::CreatureTier::Full;
+            m_entries.emplace(
+                entity, full && admission.allowed, full ? admission.elapsed_ticks : 0u);
         }
     }
 

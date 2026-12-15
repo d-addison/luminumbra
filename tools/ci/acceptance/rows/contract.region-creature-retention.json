@@ -1,0 +1,38 @@
+{
+  "id": "contract.region-creature-retention",
+  "source": "docs/active-regions.md#activation-and-ordering",
+  "statement": "Admitted creature owners synchronize the populated flag at scheduling, after movement and births, and across save and load. The last departure clears the flag. Other eviction conditions still apply, including ambient pages and completed work. The ownership probe retains regions with live runtime-only creatures.",
+  "status": "covered",
+  "requirements": [
+    "ar.activation.068",
+    "ar.activation.069",
+    "ar.activation.070",
+    "ar.activation.071"
+  ],
+  "evidence": [
+    {
+      "kind": "ctest",
+      "ref": "CreatureRegionTest.LastOwnerReleasesOtherwiseIdleRegionAfterReload"
+    },
+    {
+      "kind": "ctest",
+      "ref": "CreatureRegionTest.MovementTransfersPopulationOnlyAfterTheLastDeparture"
+    },
+    {
+      "kind": "ctest",
+      "ref": "CreatureRegionTest.UnadmittedLiveCreaturesStillProtectTheirLocation"
+    },
+    {
+      "kind": "ctest",
+      "ref": "GameSessionHeadlessWorldTest.IdleRetentionMatchesWorkAndAllResidentOwnership"
+    },
+    {
+      "kind": "ctest",
+      "ref": "ActiveRegionLedgerTest.CompletedWorkIsDurableConsumedOnceAndEmptyReplacesIt"
+    },
+    {
+      "kind": "doc",
+      "ref": "docs/creature-entities.md"
+    }
+  ]
+}

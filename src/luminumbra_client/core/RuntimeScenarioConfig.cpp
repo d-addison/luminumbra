@@ -188,7 +188,31 @@ std::string ResolveRuntimeScenario(int argc, char* argv[]) {
 namespace {
 // Both startup paths must reject the matrix before creating a save root or world.
 void RefuseIncompatibleSweepProfile(std::string_view scenario,
-                                    RuntimeScenarioConfig::FeatureProfile profile) {
+                                    RuntimeScenarioConfig::FeatureProfile profile,
+                                    int argc,
+                                    char* argv[]) {
+    if (scenario == ScenarioName::perf_lever_timing) {
+        // The sweep owns world creation, camera, timing and termination.
+        for (const auto* option : {"--load-world",
+                                   "--world-preset",
+                                   "--preset-json",
+                                   "--systems-config",
+                                   "--timed-run",
+                                   "--isolation-layers",
+                                   "--debug-glass-pane",
+                                   "--frame-scan",
+                                   "--render-benchmark",
+                                   "--scene-config",
+                                   "--survey",
+                                   "--timelapse",
+                                   "--timelapse-frames",
+                                   "--runtime-boot-metrics",
+                                   "--gpu-pass-timing",
+                                   "--capture-feature-profile"}) {
+            if (HasCommandLineOption(argc, argv, option))
+                throw std::invalid_argument(std::string("perf_lever_timing refuses ") + option);
+        }
+    }
     if (scenario == ScenarioName::world_visual_sweep) {
         const auto reason = Rendering::WorldSweepMatrixRefusal(
             profile == RuntimeScenarioConfig::FeatureProfile::AllFeatures);
@@ -253,7 +277,7 @@ void ParseSurfaceRadiusOptions(int argc,
 
 RuntimePathOptions ParseRuntimePathOptions(int argc, char* argv[]) {
     const auto scenario = ResolveRuntimeScenario(argc, argv);
-    RefuseIncompatibleSweepProfile(scenario, ParseCaptureFeatureProfile(argc, argv));
+    RefuseIncompatibleSweepProfile(scenario, ParseCaptureFeatureProfile(argc, argv), argc, argv);
     const auto temporal_audit = ParseTemporalAuditRuntimeOptions(argc, argv);
     // Admission precedes --save-root directory creation.
     const auto diagnostic_environment = Core::ReadEnvironment("LUMIN_CAPTURE_DIAGNOSTICS");
@@ -394,7 +418,7 @@ ParseRuntimeScenarioConfig(int argc, char* argv[], const std::filesystem::path& 
     RuntimeScenarioConfig config;
     config.scenario = ResolveRuntimeScenario(argc, argv);
     config.capture_feature_profile = ParseCaptureFeatureProfile(argc, argv);
-    RefuseIncompatibleSweepProfile(config.scenario, config.capture_feature_profile);
+    RefuseIncompatibleSweepProfile(config.scenario, config.capture_feature_profile, argc, argv);
     config.temporal_audit = ParseTemporalAuditRuntimeOptions(argc, argv);
     if (config.temporal_audit) {
         config.temporal_audit_plan = config.temporal_audit->plan;
@@ -454,6 +478,10 @@ ParseRuntimeScenarioConfig(int argc, char* argv[], const std::filesystem::path& 
     config.persistence_session_dir =
         GetCommandLineOption(argc, argv, "--persistence-session-dir", "");
     config.world_preset = GetCommandLineOption(argc, argv, "--world-preset", "");
+    if (config.perf_lever_timing()) {
+        config.world_preset = "flat_lands";
+        config.no_ui = true;
+    }
     config.creature_archetype = GetCommandLineOption(argc, argv, "--creature-archetype", "");
 
     // resolve the skinned-mesh UV texture set data-drivenly.
@@ -512,7 +540,8 @@ ParseRuntimeScenarioConfig(int argc, char* argv[], const std::filesystem::path& 
         config.lod_seam_arrival_smoke() || config.persistence_roundtrip_smoke() ||
         config.player_view_smoke() || config.farlod_horizon_smoke() ||
         config.skinned_mesh_visual_smoke() || config.creature_slice_smoke() ||
-        config.window_mode_stress_smoke() || config.world_visual_sweep() || config.temporal_audit) {
+        config.window_mode_stress_smoke() || config.world_visual_sweep() ||
+        config.perf_lever_timing() || config.temporal_audit) {
         config.auto_create_world = true;
         config.auto_enter_world = true;
     }

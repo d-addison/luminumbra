@@ -15,9 +15,17 @@ const char* FarWorldRefusalName(FarWorldRefusal refusal) noexcept;
 // One binding attempt per world epoch; independent of per-frame selection refusal.
 struct FarLadderBindingReport {
     bool enabled = false, attempted = false, attached = false, refused = false;
-    const char* refusal = FarWorldRefusalName(FarWorldRefusal::None);
+    FarWorldRefusal refusal = FarWorldRefusal::None;
     std::string error;
     std::uint64_t epoch = 0;
+    // Keep preview and shader overrides intact. After a failed attach the renderer
+    // has no target, but the host has a more precise reason for that absence.
+    FarWorldSelection Resolve(FarWorldSelection selection) const noexcept {
+        if (refused && selection.requested == FarWorldMode::Ladder &&
+            selection.refusal == FarWorldRefusal::ImmutableAuthorityUnavailable)
+            selection.refusal = refusal;
+        return selection;
+    }
     // A refused binding always names a real reason. None is not a refusal, so a
     // caller that reaches here without one is reported as a host attach failure
     // instead of the inconsistent `refused: true` with `refusal: None`.
@@ -26,7 +34,7 @@ struct FarLadderBindingReport {
             reason = FarWorldRefusal::HostAttachFailed;
         attached = false;
         refused = true;
-        refusal = FarWorldRefusalName(reason);
+        refusal = reason;
         // Host errors are retained once, bounded to 255 bytes.
         auto length = std::min(message.size(), std::size_t{255});
         // Preserve a complete UTF-8 code point when truncating host text for JSON.

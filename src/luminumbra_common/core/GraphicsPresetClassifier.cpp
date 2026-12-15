@@ -353,6 +353,11 @@ std::optional<ModelRule> MatchModels(std::string_view renderer) {
 
 } // namespace
 
+bool IsMesaD3D12GlRenderer(std::string_view renderer) {
+    // Match the wrapper before normalization discards the opening parenthesis.
+    return renderer.starts_with("D3D12 (");
+}
+
 bool IsSoftwareGlRenderer(std::string_view vendor, std::string_view renderer) {
     // Check the full renderer so a translation layer such as Zink cannot hide its device.
     const auto software = [](std::string_view identity) {
@@ -369,7 +374,7 @@ bool IsSoftwareGlRenderer(std::string_view vendor, std::string_view renderer) {
             return HasTokens(normalized, marker);
         });
     };
-    return software(vendor) || software(renderer);
+    return IsMesaD3D12GlRenderer(renderer) || software(vendor) || software(renderer);
 }
 
 GraphicsPresetRecommendation ClassifyGraphicsPreset(const GraphicsHardwareInputs& inputs) {
@@ -384,7 +389,8 @@ GraphicsPresetRecommendation ClassifyGraphicsPreset(const GraphicsHardwareInputs
     } else {
         const auto identity = ParseRendererIdentity(inputs.renderer);
         const auto normalizedIdentity = NormalizeIdentity(identity.text);
-        if (IsSoftwareOrGeneric(result.normalizedVendor) ||
+        if (IsMesaD3D12GlRenderer(inputs.renderer) ||
+            IsSoftwareOrGeneric(result.normalizedVendor) ||
             IsSoftwareOrGeneric(normalizedIdentity)) {
             reason.identityRule = GraphicsIdentityRule::SoftwareOrGeneric;
         } else {
