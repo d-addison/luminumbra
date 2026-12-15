@@ -10868,6 +10868,65 @@ void CheckSessionFieldOwnershipRetention() {
 
 } // namespace
 
+TEST(GameSessionHeadlessWorldTest, GameHourStormKeepsDriftingAtLargeCoordinates) {
+    // A game-hour storm moves roughly 1e-4 m per tick, far below the float32 spacing at
+    // large world coordinates. The centre must still travel (issue 1582).
+    const HeadlessRoot root;
+    JobSystem jobs;
+    jobs.startup(1);
+    constexpr std::uint32_t kGameHourTicks = 432000;
+    constexpr int kTicks = 480;
+    for (const std::int32_t owner_index : {32, 128}) {
+        SCOPED_TRACE(owner_index);
+        GameSession session;
+        const RegionKey owner{owner_index, owner_index};
+        const float center = static_cast<float>(owner_index) * 512.0f + 256.0f;
+        FieldPageState fields;
+        ASSERT_TRUE(fields.activate_region(owner, 1337, 0));
+        const std::uint32_t active_age = 100;
+        ASSERT_TRUE(fields.replace_weather({{owner,
+                                             std::bit_cast<std::uint32_t>(center),
+                                             std::bit_cast<std::uint32_t>(center),
+                                             std::bit_cast<std::uint32_t>(1.0f / 1800.0f),
+                                             std::bit_cast<std::uint32_t>(1.0f / 1800.0f),
+                                             0,
+                                             1000,
+                                             kGameHourTicks,
+                                             23,
+                                             active_age}},
+                                           {},
+                                           {{owner, active_age}}));
+        const auto ledger = ScheduledFieldLedger(1114, {{owner, RegionState::Active}});
+        ASSERT_NO_FATAL_FAILURE(LoadScheduledFieldFixture(session, root, jobs, ledger, fields));
+        for (int tick = 0; tick < kTicks; ++tick) {
+            ASSERT_EQ(session.TickSimulation(session.GetSimulationClock().fixed_dt()), 1u);
+            ASSERT_FALSE(session.GetRegionSchedulerFault());
+        }
+        const auto& storms = session.GetFieldPages().storms();
+        ASSERT_EQ(storms.size(), 1u);
+        const auto& storm = storms.front();
+        ASSERT_GT(storm.active_age, active_age);
+        const float vx = std::bit_cast<float>(storm.velocity_x);
+        const float vz = std::bit_cast<float>(storm.velocity_z);
+        ASSERT_TRUE(vx != 0.0f || vz != 0.0f) << "precondition: the storm must sample wind";
+        const float x = std::bit_cast<float>(storm.center_x);
+        const float z = std::bit_cast<float>(storm.center_z);
+        EXPECT_TRUE(x != center || z != center) << "storm centre stalled";
+        // Travel tracks velocity * elapsed active age. Single-step dither is a Bernoulli draw
+        // per tick, so allow a wide band around the expected mean, but demand the right sign.
+        const double elapsed = static_cast<double>(storm.active_age - active_age);
+        const double ulp = static_cast<double>(std::nextafter(center, 1.0e30f)) - center;
+        const auto within_band = [ulp](double moved, double velocity, double ticks) {
+            const double expected = velocity * ticks / 30.0;
+            EXPECT_GE(moved * expected, 0.0) << "storm moved against its velocity";
+            EXPECT_LE(std::abs(moved), 2.5 * std::abs(expected) + 6.0 * ulp);
+            EXPECT_GE(std::abs(moved), 0.4 * std::abs(expected) - 6.0 * ulp);
+        };
+        within_band(static_cast<double>(x) - center, vx, elapsed);
+        within_band(static_cast<double>(z) - center, vz, elapsed);
+    }
+}
+
 TEST(GameSessionHeadlessWorldTest, FreshDueRegionCreatesAmbientAuthority) {
     const HeadlessRoot root;
     JobSystem jobs;
