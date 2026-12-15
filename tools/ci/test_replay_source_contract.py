@@ -1040,6 +1040,9 @@ class ReplaySourceContract(unittest.TestCase):
         capture = "../src/luminumbra_client/rendering/DiagnosticCapture.cpp"
         temporal = "../src/luminumbra_client/rendering/TemporalAudit.cpp"
         graph = TEST_SOURCES["test_targets"](ROOT, cmake)
+        owners = TEST_SOURCES["source_owners"](graph)
+        for source in (runtime, capture, temporal):
+            self.assertEqual(owners.get(source[3:]), {"capture_launch_test_support"}, source)
         closures = {name: TEST_SOURCES["source_closure"](graph, name) for name in targets}
         consumers = {name for name, sources in closures.items() if Path(runtime[3:]) in sources}
         self.assertEqual(consumers, {"capture_manifest_test", "capture_feature_profile_test",
@@ -1121,9 +1124,11 @@ class ReplaySourceContract(unittest.TestCase):
     def test_diagnostic_bundle_build_graph_rejects_missing_dependencies_and_duplicate_owner(self):
         cmake = read_source("test/CMakeLists.txt")
         for target, token in (
-            ("diagnostic_bundle_test", "../src/luminumbra_client/rendering/TemporalAudit.cpp"),
-            ("capture_profile_test_support", "../src/luminumbra_client/rendering/DiagnosticCapture.cpp"),
-            ("capture_profile_test_support", "../src/luminumbra_client/rendering/TemporalAudit.cpp"),
+            ("diagnostic_bundle_test", "capture_launch_test_support"),
+            ("capture_manifest_test", "capture_launch_test_support"),
+            ("capture_profile_test_support", "capture_launch_test_support"),
+            ("capture_launch_test_support", "../src/luminumbra_client/rendering/DiagnosticCapture.cpp"),
+            ("capture_launch_test_support", "../src/luminumbra_client/rendering/TemporalAudit.cpp"),
             ("capture_profile_test_support", "../src/luminumbra_client/rendering/CaptureFeatureProfile.cpp"),
             ("capture_launch_test_support", "../src/luminumbra_client/core/RuntimeScenarioConfig.cpp"),
             ("capture_manifest_test", "rendering/temporal_audit_test.cpp"),
