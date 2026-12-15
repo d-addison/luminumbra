@@ -15,7 +15,7 @@ The current milestone is [v0.3.3 — Distant creatures and far-world binding](ht
 - **Diagnostics-only binding** can connect Ladder to a running session.
   Ordinary supported sessions still need production binding in v0.3.3.
 - **Creature simulation** covers the regional transaction, retention,
-  policy identity, coarse steps and AI admission. Population activation and
+  policy identity, coarse steps, session tiers and controller continuation. Population activation and
   deterministic promotion and demotion remain in v0.3.3.
 - **Deferred native qualification** belongs to v0.3.4. The tests below identify
   what can be checked in isolation. They confer no native or visual approval.
@@ -194,14 +194,16 @@ The [coarse kernel](@ref creature-coarse) in
 creatures. `test/common/CreatureCoarse_test.cpp` checks the ecology hash
 across worker counts and reload. `test/ai/creature_region_gates_test.cpp`
 checks the captured tier for actors and neighbors.
+`test/common/GameSessionCreatures_test.cpp` covers session tier selection,
+controller reconstruction across reload, sealed corners in both movement
+lanes and the plant cadence, resume and uptake overrides.
 
 **Remaining work for v0.3.3.** [#137](https://github.com/d-addison/luminumbra/issues/137)
 and [#251](https://github.com/d-addison/luminumbra/issues/251) track the distant
 simulation work (DS S8).
 
-- Complete session tiers, controller and physics reconstruction, frozen
-  border traversal and deterministic promotion and demotion.
-- Activate population and exercise populated replay and a 30-minute
+- Activate population and exercise deterministic promotion and demotion.
+- Exercise populated replay and a 30-minute
   headless comparison of uninterrupted and save/load runs with matching
   persistent IDs, references and hashes, recorded travel and promotion, and
   failing controls for missing transitions, empty rosters and altered state.

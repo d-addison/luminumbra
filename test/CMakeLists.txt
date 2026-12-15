@@ -308,6 +308,7 @@ add_test(NAME PopulatedContinuationContract
             "$<TARGET_FILE:luminumbra_server_app>")
 
 add_executable(creature_continuation_test common/CreatureContinuation_test.cpp
+    common/GameSessionCreatures_test.cpp
     common/CreatureCoarse_test.cpp
     common/RegionRng_test.cpp
     ai/creature_region_gates_test.cpp

@@ -2,6 +2,7 @@
 
 #include "DistantLimits.h"
 #include "core/CaptureContentPaths.h"
+#include "foliage/SpeciesRegistry.h"
 #include "persistence/SavedInputLimits.h"
 #include "persistence/WorldPersistenceRoundtrip.h"
 #include "world/TerrainPresetLoader.h"
@@ -172,6 +173,11 @@ const DistantCreatureRules* DistantPolicy::Find(std::uint16_t species) const {
     return entry == m_entries.end() ? nullptr : &entry->second.rules;
 }
 
+const DistantPlantRules* DistantPolicy::FindPlant(std::uint16_t species) const {
+    const auto entry = m_plants.find(species);
+    return entry == m_plants.end() ? nullptr : &entry->second.second;
+}
+
 bool DistantPolicy::TryAdd(DistantPopulation& counts,
                            std::uint16_t species,
                            std::int32_t x,
@@ -199,12 +205,20 @@ Json DistantPolicy::Document() const {
                             {"lifespan_cadences", rules.lifespan_cadences},
                             {"reproduce_cadences", rules.reproduce_cadences}};
     }
-    return {{"schema", kSchema},
-            {"creature_species", std::move(rows)},
-            {"population",
-             {{"max_creatures", m_limits.max_creatures},
-              {"max_per_species", m_limits.max_per_species},
-              {"max_per_region", m_limits.max_per_region}}}};
+    Json document{{"schema", kSchema},
+                  {"creature_species", std::move(rows)},
+                  {"population",
+                   {{"max_creatures", m_limits.max_creatures},
+                    {"max_per_species", m_limits.max_per_species},
+                    {"max_per_region", m_limits.max_per_region}}}};
+    // Preserve the canonical bytes of policies without plant overrides.
+    for (const auto& [id, entry] : m_plants) {
+        (void)id;
+        const auto& [name, rules] = entry;
+        document["plant_species"][name] = {{"max_cadence_shift", rules.max_cadence_shift},
+                                           {"resume_cap_ticks", rules.resume_cap_ticks}};
+    }
+    return document;
 }
 
 std::string DistantPolicy::CanonicalBytes() const {
@@ -219,7 +233,7 @@ DistantPolicy DistantPolicy::Resolve(const Json* document, const Snapshot& inven
             candidate.m_entries.emplace(id, Entry{name, {}});
     candidate.m_limits = {kMaxCreatures, kMaxCreatures, kMaxCreatures};
     if (document) {
-        Keys(*document, {"schema", "creature_species", "population"});
+        Keys(*document, {"schema", "creature_species", "population", "plant_species"});
         Require(document->at("schema") == kSchema, "Unknown distant policy schema");
         const auto& rows = document->at("creature_species");
         Require(rows.is_object() && rows.size() <= kMaxSpecies, "Invalid creature policy table");
@@ -227,6 +241,21 @@ DistantPolicy DistantPolicy::Resolve(const Json* document, const Snapshot& inven
             const auto found = species.find(item.key());
             Require(found != species.end(), "Unknown distant creature species");
             candidate.m_entries.emplace(found->second, Entry{item.key(), Rules(item.value())});
+        }
+        if (document->contains("plant_species")) {
+            const auto& plants = document->at("plant_species");
+            Require(plants.is_object() && plants.size() <= kMaxSpecies,
+                    "Invalid plant policy table");
+            for (const auto& [name, row] : plants.items()) {
+                Require(!name.empty() && name.size() <= kMaxCreatureString, "Invalid plant name");
+                Keys(row, {"max_cadence_shift", "resume_cap_ticks"});
+                const DistantPlantRules rules{
+                    static_cast<std::uint8_t>(Integer(row.at("max_cadence_shift"), 8, 1)),
+                    Integer(row.at("resume_cap_ticks"), 36000)};
+                Require(
+                    candidate.m_plants.try_emplace(foliage::SpeciesId16(name), name, rules).second,
+                    "Colliding plant policy IDs");
+            }
         }
         const auto& limits = document->at("population");
         Keys(limits, {"max_creatures", "max_per_species", "max_per_region"});

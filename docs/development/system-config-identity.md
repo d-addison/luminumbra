@@ -177,8 +177,11 @@ Revision 17 covers persistent creature ownership, regional travel and promotion,
 and the full persistent ecology projection. Admission rejects revision-16 peers
 and replays (`2f9b14f07886cb10` enabled, `5fd11664db9fcaad` off).
 
-`kAuthorityRulesRevision` 18 adds strict distant species and population admission for active
-regions. Enabled sessions reject revision-17 peers and recordings
+`kAuthorityRulesRevision` 18 covers the v0.3.3 active-region rules for distant
+species and population admission, tier selection, coarse steps and controller
+continuation. The full set ships together. Intermediate builds of this series
+share the revision and must use matching binaries for lockstep and replay.
+Enabled sessions reject revision-17 peers and recordings
 (`76ed4b4f10779f45`). Disabled sessions retain revision 17.
 
 Current enabled configurations retain the regional cadence suffix and identify as
