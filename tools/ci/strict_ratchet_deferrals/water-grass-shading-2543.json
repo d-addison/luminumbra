@@ -1,0 +1,1 @@
+{"schema": 1, "selection": "4fec047539d0677235fb2ed2ca9cdbe7ee1af9b808188b49e31b7c7023f35c10", "reason": "The water and grass shading fix adds test registrations in CMake, which selects every client unit; the changed sources are covered by the per-file ratchet and clang-tidy jobs."}
