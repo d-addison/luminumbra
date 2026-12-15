@@ -1,4 +1,5 @@
 #include "cgltf.h"
+#include "kit/MorphImport.h"
 #include "luminumbra_common/animation/MorphMesh.h"
 
 #include <algorithm>
@@ -245,17 +246,10 @@ bool Import(const cgltf_data& data, MorphMeshData& out) {
 }
 } // namespace
 
-bool process_morph_gltf_checked(const std::string& input_path, const std::string& output_path) {
+bool CompileStaticMorph(std::span<const std::uint8_t> bytes, std::vector<std::uint8_t>& encoded) {
     using namespace luminumbra::animation;
-    std::ifstream input(input_path, std::ios::binary | std::ios::ate);
-    const auto size = input.tellg();
-    if (!input || size < 20 || static_cast<std::uint64_t>(size) > kMorphMaxBytes)
-        return Refuse("Supply a self-contained GLB of at most 256MiB");
-    std::vector<std::uint8_t> bytes(static_cast<std::size_t>(size));
-    input.seekg(0);
-    input.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
-    if (!input || input.peek() != std::char_traits<char>::eof())
-        return Refuse("GLB changed or could not be read completely");
+    if (bytes.size() < 20 || bytes.size() > kMorphMaxBytes)
+        return Refuse("Invalid morph source size");
     const std::uint32_t declared_size = std::uint32_t(bytes[8]) | (std::uint32_t(bytes[9]) << 8) |
                                         (std::uint32_t(bytes[10]) << 16) |
                                         (std::uint32_t(bytes[11]) << 24);
@@ -299,9 +293,23 @@ bool process_morph_gltf_checked(const std::string& input_path, const std::string
         std::cerr << "morph.defaults: " << error << '\n';
         return false;
     }
+    return EncodeMorphMeshAsset(*asset, encoded) || Refuse("Morph encoding failed");
+}
+
+bool process_morph_gltf_checked(const std::string& input_path, const std::string& output_path) {
+    using namespace luminumbra::animation;
+    std::ifstream input(input_path, std::ios::binary | std::ios::ate);
+    const auto size = input.tellg();
+    if (!input || size < 20 || static_cast<std::uint64_t>(size) > kMorphMaxBytes)
+        return Refuse("Supply a self-contained GLB of at most 256MiB");
+    std::vector<std::uint8_t> bytes(static_cast<std::size_t>(size));
+    input.seekg(0);
+    input.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+    if (!input || input.peek() != std::char_traits<char>::eof())
+        return Refuse("GLB changed or could not be read completely");
     std::vector<std::uint8_t> encoded;
-    if (!EncodeMorphMeshAsset(*asset, encoded))
-        return Refuse("Morph encoding failed");
+    if (!CompileStaticMorph(bytes, encoded))
+        return false;
     // Validate the complete candidate before opening/replacing any output. This
     // asset write is not a world-save transaction or a power-loss durability claim.
     std::ofstream output(output_path, std::ios::binary);
@@ -310,7 +318,6 @@ bool process_morph_gltf_checked(const std::string& input_path, const std::string
     output.close();
     if (!output)
         return Refuse("Could not finish morph output");
-    std::cout << "Compiled static morph asset (LMORv1): " << asset->Data().vertices.size()
-              << " vertices, " << asset->Data().targets.size() << " targets\n";
+    std::cout << "Compiled static morph asset (LMORv1): " << encoded.size() << " bytes\n";
     return true;
 }
