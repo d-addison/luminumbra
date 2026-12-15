@@ -1,4 +1,5 @@
 #pragma once
+#include "FarOverlaySave.h"
 #include "SaveWorkCounts.h"
 
 #include "SaveTransaction.h"
@@ -32,6 +33,10 @@ struct CreatureSnapshot;
 
 namespace Luminumbra::Ecs {
 struct EntityRegistrySnapshot;
+}
+
+namespace Luminumbra::World {
+struct FarOverlayTile;
 }
 
 namespace Luminumbra::Persistence {
@@ -467,7 +472,9 @@ public:
                                                  std::vector<std::string>* errors = nullptr,
                                                  const SnapshotIndex* admitted_index = nullptr);
     // All limits are required and nonzero. Container bytes include controls and derived
-    // records; decoded bytes include validation outside the requested window.
+    // records. Decoded bytes and headers bound validation of every container
+    // record. The records allowance covers edited, water-owned and derived
+    // records. Regenerable LOD-0 records only spend parser and byte budgets.
     struct AuthorityReadLimits {
         std::uint64_t members = 0;
         std::uint64_t records = 0;
@@ -504,6 +511,7 @@ public:
         // Owns admitted parser/output storage through the last result alias.
         // Declared first so containers are destroyed before their charge.
         std::shared_ptr<const void> storage;
+        std::shared_ptr<const std::vector<World::FarOverlayTile>> overlays;
         AuthorityMembership membership = AuthorityMembership::Unavailable;
         std::uint64_t generation = 0;
         std::uint64_t source_identity = 0;
@@ -860,6 +868,7 @@ public:
     // Thread-local per-save facts. While live for a directory, validate_save / has_world_save /
     // has_chunk_snapshot reuse the first load_world result instead of decoding the world again, and
     // post-commit actions (dirty-flag clearing) are deferred until the owning transaction commits.
+    class PreparedWorldWrite;
     class SaveFactsScope {
     public:
         explicit SaveFactsScope(const std::filesystem::path& save_dir);
@@ -869,6 +878,9 @@ public:
         static SaveFactsScope* active_for(const std::filesystem::path& save_dir);
         // First call decodes the world once; later calls return the cached verdict.
         bool validate(std::vector<std::string>* errors);
+        const FarEditInventory& far_edits() const {
+            return m_far_edits;
+        }
         void defer_until_commit(std::function<void()> action);
         // Runs and clears the deferred actions (after a successful commit).
         void run_deferred();
@@ -888,6 +900,9 @@ public:
 
     private:
         std::filesystem::path m_save_dir;
+        friend class WorldSaveService;
+        friend class PreparedWorldWrite;
+        FarEditInventory m_far_edits;
         SaveFactsScope* m_previous = nullptr;
         bool m_validated = false;
         bool m_validated_ok = false;
@@ -980,7 +995,8 @@ private:
                          std::size_t* decoded_chunk_count,
                          bool catalog_only,
                          bool* payloads_verified = nullptr,
-                         luminumbra::ai::CreatureSnapshot* creatures = nullptr) const;
+                         luminumbra::ai::CreatureSnapshot* creatures = nullptr,
+                         FarEditInventory* far_edits = nullptr) const;
 };
 
 } // namespace Luminumbra::Persistence

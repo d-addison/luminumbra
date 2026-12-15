@@ -6813,6 +6813,12 @@ bool GameSession::SaveWorldStateToImpl(const std::filesystem::path& save_dir,
         bool ok = true;
         if (write_chunks)
             ok = prepared_chunks.publish(&errors);
+        if (ok && Persistence::SaveTransaction::active_for(save_dir)) {
+            // Only indexed saves can bind a tile to a committed generation.
+            // The outer scope includes disk-only edits brought across by a save-as.
+            const auto* facts = Persistence::WorldSaveService::SaveFactsScope::active_for(save_dir);
+            ok = facts && facts->far_edits().publish(save_dir, *m_worldSystem, errors);
+        }
         // A region replacement can succeed before a later writer fails. Invalidate
         // derived authority after every chunk attempt, including partial failures,
         // so an older worker result cannot integrate against newly persisted chunks.
@@ -7148,6 +7154,7 @@ bool GameSession::ReadPreparedWorldState(
         state.input_refused = state.continuation ||
                               error.find("Saved-input admission refused:") == 0 ||
                               error.find("Corrupt regional energy record:") == 0 ||
+                              error.find("far overlay") != std::string::npos ||
                               error.find("Corrupt creature authority:") == 0 ||
                               error.find(luminumbra::ai::kCreaturePath) != std::string::npos ||
                               error.find("Corrupt plant authority:") == 0;

@@ -795,6 +795,7 @@ FarWorldAuthorityProducer::Error FarWorldAuthorityProducer::Impl::Assemble() {
             }
             result.source_identity = read.source_identity;
             result.generation = read.generation;
+            result.overlays = read.overlays;
             pending.read = std::move(read);
             pending.cursor = 0;
             pending.phase = Phase::Members;
@@ -1508,6 +1509,7 @@ struct FarWorldAuthorityProducer::FrozenComposition {
                     input->source.use = c.frozen.use;
                     input->source.session_water_resolution = c.frozen.session_water_resolution;
                     input->source.committed = std::cref(c.frozen.committed);
+                    input->source.overlays = c.source->committed.overlays;
                     input->source.parked = std::cref(c.frozen.parked);
                     input->source.live = std::cref(c.frozen.live);
                     input->source.water = std::cref(c.frozen.water);

@@ -95,6 +95,8 @@ struct FarFrozenCaptureSource {
     // Required explicit committed water truth, even for dry worlds.
     std::function<std::optional<FarFrozenWaterSample>(std::int64_t, std::int64_t)> water;
     FarFrozenWaterOverride parked_water, live_water;
+    // Codec-validated tiles pinned to the same snapshot as committed.
+    std::shared_ptr<const std::vector<FarOverlayTile>> overlays;
 };
 
 // Closed, spacing-aligned finite support. Capture adds one sample on every axis

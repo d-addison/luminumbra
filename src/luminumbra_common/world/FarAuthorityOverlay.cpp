@@ -1,4 +1,6 @@
 #include "FarAuthorityOverlay.h"
+#include "core/FilesystemPath.h"
+#include "persistence/PublicationFilesystem.h"
 #include "persistence/SavedInputFile.h"
 
 #include "FarTierTable.h"
@@ -238,6 +240,8 @@ const char* FarOverlayErrorName(FarOverlayError error) {
             return "LimitExceeded";
         case FarOverlayError::SizeMismatch:
             return "SizeMismatch";
+        case FarOverlayError::SnapshotMismatch:
+            return "SnapshotMismatch";
         case FarOverlayError::TrailingBytes:
             return "TrailingBytes";
     }
@@ -384,6 +388,10 @@ FarOverlayDecodeResult DecodeFarOverlay(std::string_view bytes, const FarTileKey
         return fail(FarOverlayError::CrcMismatch);
     }
 
+    // Even a tombstone needs a complete header. Never reserve storage for
+    // more records than the verified body can contain.
+    if (brick_count > body_size / kFsv1BodyHeaderBytes)
+        return fail(FarOverlayError::SizeMismatch);
     FarOverlayTile tile;
     tile.key = expected_key;
     tile.generation = generation;
@@ -512,7 +520,9 @@ bool WriteFarOverlay(const std::filesystem::path& save_dir,
 }
 
 FarOverlayDecodeResult ReadFarOverlay(const std::filesystem::path& save_dir,
-                                      const FarTileKey& key) {
+                                      const FarTileKey& key,
+                                      const Persistence::SnapshotMember* expected,
+                                      const std::stop_token& stop) {
     FarOverlayDecodeResult result;
     const std::filesystem::path path = FarOverlayPath(save_dir, key);
 
@@ -526,32 +536,40 @@ FarOverlayDecodeResult ReadFarOverlay(const std::filesystem::path& save_dir,
         result.error = FarOverlayError::IoError;
         return result;
     }
+    if (expected && file_size != expected->bytes) {
+        result.error = FarOverlayError::SnapshotMismatch;
+        return result;
+    }
     if (file_size > kFsv1MaxFileBytes) {
         result.error = FarOverlayError::LimitExceeded;
         return result;
     }
     std::string bytes;
-    if (!input.read(bytes, kFsv1MaxFileBytes)) {
+    if (!input.read(bytes, file_size, stop)) {
         result.error = FarOverlayError::IoError;
         return result;
     }
 
-    return DecodeFarOverlay(bytes, key);
+    result = DecodeFarOverlay(bytes, key);
+    if (expected && result.error == FarOverlayError::None &&
+        (expected->generation != result.tile.generation ||
+         expected->fnv64 != Persistence::fnv1a64_bytes(bytes.data(), bytes.size()))) {
+        return {FarOverlayError::SnapshotMismatch, {}};
+    }
+    return result;
 }
 
 bool ValidateFarOverlayDirectory(const std::filesystem::path& save_dir,
-                                 std::vector<std::string>* errors) {
+                                 std::vector<std::string>* errors,
+                                 const Persistence::SnapshotIndex* index,
+                                 const std::stop_token& stop) {
     const std::filesystem::path dir = save_dir / "far";
     std::error_code ec;
-    const bool exists = std::filesystem::exists(dir, ec);
-    if (ec) {
-        Report(errors, "far overlay directory: IoError");
-        return false;
-    }
-    if (!exists) {
+    namespace FS = Persistence::PublicationFilesystem;
+    const auto status = FS::symlink_status(dir, ec);
+    if (ec == std::errc::no_such_file_or_directory || (!ec && !std::filesystem::exists(status)))
         return true;
-    }
-    const bool is_directory = std::filesystem::is_directory(dir, ec);
+    const bool is_directory = std::filesystem::is_directory(status);
     if (ec) {
         Report(errors, "far overlay directory: IoError");
         return false;
@@ -569,23 +587,31 @@ bool ValidateFarOverlayDirectory(const std::filesystem::path& save_dir,
     std::vector<Candidate> candidates;
     bool failed = false;
 
-    std::filesystem::directory_iterator iterator(dir, ec);
+    auto iterator = FS::DirectoryEntries(dir, ec);
     if (ec) {
         Report(errors, "far overlay directory: IoError");
         return false;
     }
-    const std::filesystem::directory_iterator end;
+    const FS::DirectoryIterator end;
+    std::size_t inspected = 0;
     while (iterator != end) {
-        const std::filesystem::directory_entry& entry = *iterator;
+        if (stop.stop_requested() || ++inspected > Persistence::kMaxSnapshotMembers) {
+            Report(errors, "far overlay inventory cancelled or too large");
+            return false;
+        }
+        const auto& entry = *iterator;
         std::error_code entry_ec;
         const bool regular = entry.is_regular_file(entry_ec);
         if (entry_ec) {
             Report(errors, "far overlay directory: IoError");
             return false;
         }
-        const std::string file_name = entry.path().filename().string();
+        const auto file_name = Filesystem::GenericUtf8PathString(entry.path().filename());
         if (const auto key = ParseFarOverlayFileName(file_name)) {
-            candidates.push_back(Candidate{file_name, *key, regular});
+            candidates.push_back(Candidate{file_name, *key, regular && !entry.is_symlink()});
+        } else if (index && file_name.starts_with("v") && file_name.ends_with(".lmr")) {
+            Report(errors, "invalid far overlay name");
+            return false;
         }
         iterator.increment(ec);
         if (ec) {
@@ -604,7 +630,19 @@ bool ValidateFarOverlayDirectory(const std::filesystem::path& save_dir,
             failed = true;
             continue;
         }
-        const FarOverlayDecodeResult decoded = ReadFarOverlay(save_dir, candidate.key);
+        const Persistence::SnapshotMember* expected = nullptr;
+        if (index) {
+            const auto path = "far/" + candidate.file_name;
+            const auto it = std::ranges::lower_bound(
+                index->members, path, {}, &Persistence::SnapshotMember::path);
+            if (it == index->members.end() || it->path != path || !it->present ||
+                it->cls != Persistence::MemberClass::Derived) {
+                Report(errors, "unindexed far overlay " + candidate.file_name);
+                return false;
+            }
+            expected = &*it;
+        }
+        const auto decoded = ReadFarOverlay(save_dir, candidate.key, expected, stop);
         if (decoded.error != FarOverlayError::None) {
             Report(errors,
                    "far overlay " + candidate.file_name + ": " +
