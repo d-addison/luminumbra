@@ -1,0 +1,25 @@
+{
+  "id": "sim.populated-world-replay",
+  "source": "docs/distant-world.md#planned-stable-simulation-identity",
+  "statement": "The PopulatedWorldReplay gate validates full creature projections, persistent references, travel and promotion events across two 54,000-tick runs at 30 Hz, with a midpoint reload in one run. CTest exercises the same producer at 16 ticks and checks evidence refusals. The full gate requires a native run.",
+  "status": "needs-native-run",
+  "requirements": [
+    "sim.identity.107"
+  ],
+  "evidence": [
+    {
+      "kind": "ctest",
+      "ref": "PopulatedContinuationContract"
+    },
+    {
+      "kind": "script",
+      "ref": "tools/gates/validate_populated_continuation.py"
+    },
+    {
+      "kind": "native",
+      "ref": "tools/gates/validate-engine-frontier.ps1",
+      "command": "pwsh tools/gates/validate-engine-frontier.ps1 -BuildPreset debug -Mode PopulatedWorldReplay",
+      "receipt_schema": "luminumbra.populated_continuation.v1"
+    }
+  ]
+}

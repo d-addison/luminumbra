@@ -1554,10 +1554,10 @@ int main(int argc, char* argv[]) {
         return 0;
     }
     // After --version (which runs nothing), a --verdict-out run replaces any stale verdict
-    // before ANY admission or option check,
-    // so every later refusal (temporal, path, benchmark, camera, scene or capture options)
-    // leaves a complete, unmeasured verdict rather than a previous run's pass. Only a
-    // missing path refuses first. The logger is not initialized yet, so report on stderr.
+    // before ANY admission or option check, so every later refusal (scenario, temporal,
+    // path, benchmark, camera or capture options) leaves a complete, unmeasured verdict
+    // rather than a previous run's pass. Only a missing path refuses first. The logger is
+    // not initialized yet, so report on stderr.
     const std::string verdict_out_arg = GetCommandLineOption(argc, argv, "--verdict-out", "");
     const std::filesystem::path verdict_out = Luminumbra::Filesystem::PathFromUtf8(verdict_out_arg);
     const bool verdict_requested = HasCommandLineOption(argc, argv, "--verdict-out");
@@ -1577,6 +1577,14 @@ int main(int argc, char* argv[]) {
                          Luminumbra::Filesystem::GenericUtf8PathString(verdict_out).c_str());
             return 2;
         }
+    }
+    // The client and QA app share this entry point. Refuse unknown scenarios before
+    // the path parser or logger can create any other output.
+    try {
+        (void)ResolveRuntimeScenario(argc, argv);
+    } catch (const std::invalid_argument& error) {
+        std::fprintf(stderr, "%s\n", error.what());
+        return 2;
     }
     const auto benchmark_process_start = std::chrono::steady_clock::now();
     ClientRuntimeState runtime;
@@ -2555,6 +2563,30 @@ int main(int argc, char* argv[]) {
                          gl_renderer.renderer,
                          gl_renderer.version,
                          gl_renderer.software);
+    const bool gpu_pass_timing_enabled = HasCommandLineFlag(argc, argv, "--gpu-pass-timing");
+    const bool frame_attribution_enabled =
+        frame_csv_enabled || HasCommandLineFlag(argc, argv, "--frame-attribution");
+    if (gl_renderer.software) {
+        const auto mode = scenario_config.software_renderer_refusal(
+            {.render_benchmark = !g_app.capture.render_benchmark_path.empty(),
+             .runtime_boot = runtime_boot_recorder.enabled(),
+             .gpu_pass_timing = gpu_pass_timing_enabled,
+             .profile_fly = g_app.capture.profile_fly_seconds > 0.0,
+             .frame_csv = frame_csv_enabled,
+             .frame_attribution = frame_attribution_enabled});
+        if (!mode.empty()) {
+            const auto* reason = luminumbra::core::IsMesaD3D12GlRenderer(gl_renderer.renderer)
+                                     ? "Mesa D3D12 translation layer"
+                                     : "software GL renderer";
+            LUMINUMBRA_CORE_ERROR(
+                "SoftwareGlRendererRefused: {} cannot use the {} for native GPU timing. "
+                "Use a native GPU driver or --allow-software-renderer for diagnostics only.",
+                mode,
+                reason);
+            teardown_client(ignore_shutdown, [] {});
+            return 2;
+        }
+    }
     if (runtime_boot_recorder.enabled())
         runtime_boot_recorder.set_gl_renderer(gl_renderer.report());
 
@@ -2585,7 +2617,7 @@ int main(int argc, char* argv[]) {
         IMGUI_CHECKVERSION();
         ImGui::CreateContext();
         ImGui::GetIO().IniFilename = nullptr; // Layouts persist only through user.developer.
-        Luminumbra::Client::Debug::ApplyDeveloperTheme();
+        Luminumbra::Client::Debug::ApplyDeveloperTheme({}, root_path_str);
         ImGui_ImplGlfw_InitForOpenGL(window, false);
         ImGui_ImplOpenGL3_Init("#version 450");
         imgui_started = true;
@@ -2779,10 +2811,10 @@ int main(int argc, char* argv[]) {
     // systems.json defaults to Ladder; enabled:false explicitly requests Legacy.
     renderPipeline.set_far_world_mode(Luminumbra::Rendering::RequestedFarWorldMode(
         g_systemConfig.enabled(luminumbra::core::SysKey::RenderFarWorldLadder)));
-    // Diagnostics-only measurement opt-in; reuses the existing command-line
-    // flag parser and never adds a persisted setting or changes the default.
-    if (HasCommandLineFlag(argc, argv, "--far-ladder-diagnostics") &&
-        g_systemConfig.enabled(luminumbra::core::SysKey::RenderFarWorldLadder)) {
+    // All Ladder worlds need immutable session authority. The flag marks calibration
+    // evidence, independently of the request and of successful attachment.
+    const bool far_ladder_diagnostics = HasCommandLineFlag(argc, argv, "--far-ladder-diagnostics");
+    if (g_systemConfig.enabled(luminumbra::core::SysKey::RenderFarWorldLadder)) {
         const Luminumbra::Rendering::RenderPipeline::FarSessionHost far_session_host{
             .context = gameSession.get(),
             .ready =
@@ -2815,12 +2847,14 @@ int main(int argc, char* argv[]) {
                 [](void* context, bool paused) {
                     static_cast<Luminumbra::world::GameSession*>(context)
                         ->FenceFarWorldAuthorityReads(paused);
+                },
+            .benchmark_warmup =
+                [&g_app] {
+                    return !g_app.capture.render_benchmark_path.empty() &&
+                           g_app.benchmark.warmupFrames < g_app.capture.render_benchmark_warmup;
                 }};
-        renderPipeline.enable_far_ladder_diagnostics(jobSystem, far_session_host);
+        renderPipeline.enable_far_world_session(jobSystem, far_session_host);
     }
-    const bool far_ladder_diagnostics_suppressed =
-        HasCommandLineFlag(argc, argv, "--far-ladder-diagnostics") &&
-        !g_systemConfig.enabled(luminumbra::core::SysKey::RenderFarWorldLadder);
     std::optional<Luminumbra::Rendering::FarWorldReportingState> previous_far_report;
     const auto report_far_transition = [&] {
         using namespace Luminumbra::Rendering;
@@ -2986,7 +3020,11 @@ int main(int argc, char* argv[]) {
                    ? 2
                    : -1;
     }
-    renderPipeline.set_gpu_pass_timing(HasCommandLineFlag(argc, argv, "--gpu-pass-timing"));
+    if (gpu_pass_timing_enabled) {
+        const nlohmann::json report = {{"schema", "luminumbra.gpu_pass_timing.v1"},
+                                       {"gl_renderer", gl_renderer.report()}};
+        renderPipeline.set_gpu_pass_timing(true, report.dump());
+    }
     // Startup re-reads LUMIN_RENDER_SCALE after the pinned override above, so restore native scale
     // before any capture frame renders.
     if (pin_native_render_scale && renderPipeline.render_scale() != 1.0f) {
@@ -3758,6 +3796,18 @@ int main(int argc, char* argv[]) {
             if (g_playerController)
                 g_playerController->ApplyKeyBindings(g_systemConfig);
             developerConsole.Bindings().Validate();
+        };
+        sb.GetThemeId = [&] {
+            return g_systemConfig.user().theme_id;
+        };
+        sb.SetThemeId = [&](const std::string& id) {
+            g_systemConfig.user().theme_id = id;
+        };
+        sb.GetReducedMotion = [&] {
+            return g_systemConfig.user().reduced_motion;
+        };
+        sb.SetReducedMotion = [&](bool value) {
+            g_systemConfig.user().reduced_motion = value;
         };
         sb.GetTextScale = [&] {
             return g_systemConfig.user().text_scale;
@@ -5107,8 +5157,6 @@ int main(int argc, char* argv[]) {
         }
         return WorldEntryResult::Complete;
     };
-    const bool frame_attribution_enabled =
-        frame_csv_enabled || HasCommandLineFlag(argc, argv, "--frame-attribution");
     renderPipeline.set_gpu_stage_attribution(frame_attribution_enabled ||
                                              !g_app.capture.render_benchmark_path.empty());
     Attribution::FrameRecorder frame_recorder(frame_csv_enabled, "logs");
@@ -8089,7 +8137,7 @@ int main(int argc, char* argv[]) {
             }
             if (benchmark_v4 && measuring_v3) {
                 traversal_ticks = static_cast<std::uint64_t>(traversal_target_tick);
-                const auto selection = renderPipeline.far_world_selection();
+                const auto selection = renderPipeline.far_world_reporting_state().selection;
                 const auto cave = renderPipeline.far_world_renderer().CavePolicy(selection);
                 const auto* world = gameSession->GetWorldSystem();
                 const auto& uploads = renderPipeline.get_last_mesh_upload_stats();
@@ -8163,6 +8211,7 @@ int main(int argc, char* argv[]) {
                      .transitions_end = workload_transition_records.size(),
                      .far_requested = Luminumbra::Rendering::FarWorldModeName(selection.requested),
                      .far_effective = Luminumbra::Rendering::FarWorldModeName(selection.effective),
+                     .far_refusal = Luminumbra::Rendering::FarWorldRefusalName(selection.refusal),
                      .cave_requested = cave.requested
                                            ? std::optional<int>(static_cast<int>(*cave.requested))
                                            : std::nullopt,
@@ -8616,10 +8665,10 @@ int main(int argc, char* argv[]) {
                 j["bound"] = (cpu > gpu_sum * 1.1) ? "cpu" : "gpu_or_present";
                 Measurement::add_far_world_reporting(j, *measured_samples);
                 auto binding_report = renderPipeline.far_ladder_binding_report();
-                if (far_ladder_diagnostics_suppressed) {
+                if (far_ladder_diagnostics && !binding_report.enabled) {
                     binding_report.error = "systems.json render.far_world_ladder.enabled is false.";
                 }
-                Measurement::add_far_ladder_binding(j, binding_report);
+                Measurement::add_far_ladder_binding(j, binding_report, far_ladder_diagnostics);
                 Measurement::add_far_budget_reporting(
                     j, *budget_measurement, budget_storage_complete);
                 if (const auto* world = gameSession->GetWorldSystem())
@@ -8722,6 +8771,7 @@ int main(int argc, char* argv[]) {
                     j["settings"]["far_mode"] = {
                         {"requested", last_observation["far_requested"]},
                         {"effective", last_observation["far_effective"]},
+                        {"refusal", last_observation["far_refusal"]},
                         {"cave_requested", last_observation["cave_requested"]},
                         {"cave_effective", last_observation["cave_effective"]}};
                     j["settings"]["effective_render"].update(

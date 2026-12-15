@@ -4,6 +4,7 @@
 #include "passes/PassGlHelpers.h"
 #include "rendering/AttributedGl.h"
 #include <GLFW/glfw3.h>
+#include <algorithm>
 #include <cmath>
 #include <filesystem>
 #include <glm/gtc/matrix_transform.hpp>
@@ -210,24 +211,24 @@ bool DrawLoadingOverlay(const std::string& status_text,
         return false;
     }
 
-    // 4. Render overlay UI using ImGui
-    ImGui::SetNextWindowPos(
-        ImVec2(ImGui::GetIO().DisplaySize.x * 0.5f, ImGui::GetIO().DisplaySize.y * 0.85f),
-        ImGuiCond_Always,
-        ImVec2(0.5f, 0.5f));
-    ImGui::SetNextWindowBgAlpha(0.35f);
+    const auto size = ImGui::GetIO().DisplaySize;
+    const float width = std::min(size.x * 0.84f, 34.0f * ImGui::GetFontSize());
+    ImGui::SetNextWindowPos({size.x * 0.5f, size.y * 0.85f}, ImGuiCond_Always, {0.5f, 0.5f});
+    ImGui::SetNextWindowSize({width, 0.0f});
     ImGui::Begin("Loading",
                  nullptr,
                  ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize |
                      ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing |
                      ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoMove);
-
-    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(10, 10));
-    ImGui::Text("%s", status_text.c_str());
-    ImGui::ProgressBar(progress, ImVec2(500.0f, 20.0f));
-    ImGui::Text("%d / %zu %s", dispatched_chunks, total_chunks, progress_unit);
-    ImGui::PopStyleVar();
-
+    ImGui::TextColored(ImGui::GetStyleColorVec4(ImGuiCol_PlotLinesHovered), "World entry");
+    const auto percent =
+        std::to_string(static_cast<int>(std::clamp(progress, 0.0f, 1.0f) * 100.0f)) + "%";
+    ImGui::SameLine(width - ImGui::GetStyle().WindowPadding.x -
+                    ImGui::CalcTextSize(percent.c_str()).x);
+    ImGui::TextColored(ImGui::GetStyleColorVec4(ImGuiCol_PlotLines), "%s", percent.c_str());
+    ImGui::ProgressBar(progress, {-1, 8}, "");
+    ImGui::TextWrapped("%s", status_text.c_str());
+    ImGui::TextDisabled("%d / %zu %s", dispatched_chunks, total_chunks, progress_unit);
     ImGui::End();
 
     return true;

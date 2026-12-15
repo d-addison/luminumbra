@@ -19,6 +19,9 @@ public:
     void Begin() noexcept;
     void UseInstanceOrigin(bool enabled) noexcept;
     bool Prepare(const FarWorldDrawCommand& command) noexcept;
+    bool SupportsRecords() const noexcept {
+        return program_ && records_ >= 0;
+    }
 
 private:
     void Refresh() noexcept;
@@ -29,7 +32,8 @@ private:
     GLint ladder_ = -1, bias_ = -1, near_ = -1, far_ = -1, instance_ = -1;
     GLint outer_ = -1, edge_ = -1, arrival_ = -1, finer_outer_ = -1, children_ = -1;
     GLint chunk_ = -1, remainder_ = -1, count_ = -1, relative_ = -1, world_ = -1;
-    bool first_ = true;
+    GLint records_ = -1;
+    bool first_ = true, using_records_ = false;
     float tier_edge_ = 0;
 };
 

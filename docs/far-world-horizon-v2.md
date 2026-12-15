@@ -14,33 +14,74 @@ so it cannot override this render flag. Use `--systems-config <path>` to load
 a systems document containing the render flag. There is no dedicated far-mode
 CLI flag or environment override. Restart the client after changing the setting.
 
-Requested mode and effective mode remain separate. Unsupported backends, invalid
-or mismatched cave policy, and missing immutable authority still refuse Ladder
-and select effective Legacy. Requested/effective mode and refusal reasons remain
-visible in the debug HUD and diagnostic snapshots. Normal presets still lack
-the injected immutable fixture, so the default request does not establish native
-Ladder activation or qualification.
+## Selection and fallback
+
+A Ladder request installs the saved-world host. At a simulation boundary with
+settled streaming and no pending publication, the controller attaches the
+committed source and copies published live and parked changes. The renderer
+keeps Legacy until it has admitted an immutable target for the camera's wanted
+tiles. A world swap retires that binding. Coverage and submission are separate
+checks, so selecting Ladder alone cannot qualify a baseline.
+
+The log, GPU profiler and measured `far_world.frames` report requested mode,
+effective mode and the selection refusal. Check transitions after startup.
+A Ladder request can select Legacy for any of these reasons.
+
+| Selection refusal | Cause |
+| --- | --- |
+| `ImmutableAuthorityUnavailable` | Waiting for a saved session, publication boundary or first immutable target, or a missing, retired, stale or invalid source. Preview, paused, paired and submission-disabled passes do not drive capture. |
+| `HostAttachFailed` | The session could not enable the producer or return a current binding. See the binding error for detail. |
+| `MissingLimits`, `AdmissionFailed` | Incomplete finite limits, exhausted memory, work, source or deadline allowance, or a refused capture or handoff. |
+| `InvalidRequests`, `SpanRejected`, `SpanHistoryExhausted` | Invalid epoch, numeric profile, tile or coverage request, unsupported vertical extent or no remaining span history. |
+| `InvalidCavePolicy`, `CavePolicyMismatch` | Absent or unsupported cave field, or one different from the bound authority. |
+| `WaterUnavailable`, `WaterSpanRefused` | Missing water authority or a water extent outside the permitted span. |
+| `BackendUnavailable`, `ShaderProgramUnavailable` | Missing backend or current context, or an unlinked Ladder geometry, instanced static mesh or skinned mesh G-buffer program. |
+| `PreviewOverride`, `OffscreenSuppressed` | Preview forces Legacy. Offscreen preview also disables advance and submission. |
+
+A preparation refusal can switch to Legacy in the same frame. A suppressed
+draw or `submission_refusal` alone leaves the selected mode intact.
+
+## Reference admission test
+
+`DefaultPresetAdmitsLadderWithinQualificationWarmup` reads the default preset,
+seed, camera position and warmup from the far-budget matrix. The standard test
+checks full-set capacity and admits a real outer tile from the saved world.
+Run the extended release test to capture all 116 wanted tiles without a client.
+
+```sh
+cmake --build --preset release --target common_tests -j4
+LUMINUMBRA_TEST_FULL_FAR_CAPTURE=1 ctest --preset release --no-tests=error -V \
+  -R '^FarWorldSessionController.DefaultPresetAdmitsLadderWithinQualificationWarmup$'
+```
+
+The reference took one source frame, four planning frames and 222 admission
+frames. The frozen set retained approximately 502, 278, 175, 124 and 112 MiB
+in tiers V1 through V5. The session limits allow serving and target sets to
+coexist during a refresh and reserve space for tile builds. These figures
+describe a headless CPU capture. Native GPU coverage and performance still
+require separate measurement.
 
 ## Native diagnostics measurement
 
-`--far-ladder-diagnostics` opts into session authority binding for measurement.
-It is honored only while systems.json `render.far_world_ladder.enabled` is not
-false. Its finite chunk-index ceiling derives from the streaming resident budget
-and default parked-byte budget; tile/window limits remain separate. It changes
-no shipping defaults or authority rules revision.
+`--far-ladder-diagnostics` labels a calibration run. Production and calibration
+share the same authority path. An explicit Legacy request skips attachment in
+both cases. Only benchmark warmup gets a larger bounded slice of planning and
+admission work. Synchronous read limits, deadlines and the per-frame work
+allowance during play and measurement stay unchanged.
 
-Benchmark JSON records `far_world.diagnostics_binding` separately from frame
-selection refusals: `enabled`, `attempted`, `attached`, `refused` are booleans;
-`refusal` is the binding refusal name, `error` retains at most 255 bytes of host
-error text, and `epoch` is the uint64 world epoch passed to configuration.
-`enabled:false` means the diagnostics object does not exist; when systems.json
+Benchmark JSON records the normal Ladder binding in `far_world.session_binding`
+and leaves `far_world.diagnostics_binding` inactive. Calibration uses
+`diagnostics_binding` alone. Both records use the same fields. The booleans
+`enabled`, `attempted`, `attached` and `refused` describe the binding lifecycle.
+`refusal` names the reason, `error` retains at most 255 bytes of host error text,
+and `epoch` is the uint64 world epoch passed to configuration.
+`enabled:false` means that binding is inactive. When systems.json
 suppresses the flag, `error` names the disabled setting. A failed host
 attachment records `HostAttachFailed`. Older captures can report `refusal:"None"`
 after a failed attachment, so inspect `refused`, `attached` and `error` together.
 Missing cave policy records `InvalidCavePolicy`.
-The validator refuses a binding that contradicts this lifecycle: `attempted`
-needs `enabled`, `attached` or `refused` needs `attempted`, and `attached` and
-`refused` are never both true.
+The validator requires an enabled binding for an attempt. Both attachment
+and refusal require an attempt and are mutually exclusive.
 
 The capture validator treats a capture as a diagnostics request when
 `cli:--far-ladder-diagnostics` is in `debug_overrides.active` (v3 and later) or
@@ -88,8 +129,10 @@ identity at `"0"` and identify authority through the manifest, serials and
 committed generation.
 
 Capture production evidence in a fresh directory without `--calibration`.
-Production requires the default inactive binding and a nonzero far fixture
-identity. Both runs reject any measured Legacy fallback, selection or
+Production requires inactive diagnostics. For a saved world, the attached
+session epoch, manifest fingerprint and current serving target must validate
+just as in calibration. Explicit fixture captures still require a nonzero far
+fixture identity. Both runs reject any measured Legacy fallback, selection or
 submission refusal, or suppressed submission. A diagnostic run cannot
 qualify production even if it passes every timing check. If the normal
 preset falls back to Legacy, production qualification stays blocked.
@@ -225,10 +268,8 @@ pwsh tools/gates/validate-engine-frontier.ps1 -Mode FarLodHorizon
 ```
 
 The gate allows at least 680 seconds for the existing phase-A baseline plus five
-90-second station deadlines and capture slack. The default Ladder gate refuses
-before launch because normal presets lack the injected immutable authority needed
-for ladder activation. A Legacy fallback cannot qualify Ladder. Synthetic fixtures
-can exercise the complete Ladder validator without graphics; they do not establish
+90-second station deadlines and capture slack. A Legacy fallback cannot qualify
+Ladder. Synthetic fixtures can exercise the complete Ladder validator without graphics; they do not establish
 native acceptance or calibrated budgets.
 
 S8 saved/edited authority and S9–S13 cave selection, fog/reconstruction, retirement,

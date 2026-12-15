@@ -71,6 +71,8 @@ timing disabled. Exit normally so the summaries are written.
   foliage columns are available in the paired report as `foliage_count`,
   `foliage_prefix` and `foliage_emit`. Validate the compatibility export
   with `python3 -B tools/perf/check_gpu_pass_timing.py logs/gpu-pass-timing-summary.csv`.
+  Keep `logs/gpu-pass-timing.json` with both CSVs so the checker can verify
+  the renderer.
   The checker rejects all-zero measurements and calls an empty run unevaluated.
   Review the additional paired columns separately.
 

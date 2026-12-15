@@ -6,6 +6,7 @@ namespace Luminumbra::world {
 struct OwnerContinuationOptions;
 }
 
+int RunPopulatedContinuation(const ServerCliOptions& options);
 int RunSmoke(const ServerCliOptions& options);
 int RunWindBench(const ServerCliOptions& options);
 int RunAetherBench(const ServerCliOptions& options);

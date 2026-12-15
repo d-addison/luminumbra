@@ -75,6 +75,8 @@ def fixture(root):
             gpu.append({'query_id':i*32+j+1,'source_frame':available+j,'phase':i+1,'generation':gen,
                         'instance_generation':gen,'instance_count':count,'shader_time_seconds':1,'milliseconds':.2})
     return {'schema':'luminumbra.foliage_instancing.v3','profile':'luminumbra.foliage_control.v2',
+        'gl_renderer':dict(vendor='synthetic fixture',renderer='synthetic fixture',
+                           version='synthetic fixture',software=False),
         'passed':True,'functional_control':{'passed':True},'gl_debug':{'errors':0},
         'qualification':{'visual_approved':False,'status':'complete','missing':[]},'phases':phases,
         'profile_settings':{'requested_density_multiplier':1},
@@ -133,6 +135,12 @@ class EvidenceTests(unittest.TestCase):
             with self.assertRaisesRegex(Refusal, 'escaped artifact'):
                 local(root, 'screenshots/calm.ppm', 1024)
             lstat.assert_not_called()
+
+    def test_gl_renderer_is_required_for_qualification(self):
+        with self.assertRaisesRegex(Refusal, 'software'):
+            self.check(lambda r: r['gl_renderer'].update(software=True))
+        with self.assertRaisesRegex(Refusal, 'missing gl_renderer'):
+            self.check(lambda r: r.pop('gl_renderer'))
 
     def test_old_schema_refuses(self):
         with self.assertRaises(Refusal): self.check(lambda r:r.update(schema='luminumbra.foliage_instancing.v2'))

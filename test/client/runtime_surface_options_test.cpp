@@ -3,6 +3,7 @@
 #include "core/RuntimeScenarioConfig.h"
 #include "core/StrictNumeric.h"
 #include "core/TimelapseVista.h"
+#include "core/scenarios/PerfLeverTiming.h"
 
 #include <gtest/gtest.h>
 
@@ -11,6 +12,7 @@
 #include <filesystem>
 #include <limits>
 #include <optional>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <system_error>
@@ -62,6 +64,110 @@ void ExpectInvalidNumericOption(const std::vector<std::string>& arguments, const
     EXPECT_FALSE(result.has_value()) << "no partial result may escape a failed parse";
 }
 
+struct LeverTimestamps {
+    static inline std::array<std::uint64_t, 10> stamps;
+    static inline std::uint64_t time;
+    static bool supported() {
+        return true;
+    }
+    static unsigned counter_bits() {
+        return 64;
+    }
+    static void create(std::uint32_t* ids, std::size_t count) {
+        ASSERT_EQ(count, stamps.size());
+        for (std::size_t i = 0; i < count; ++i)
+            ids[i] = static_cast<std::uint32_t>(i);
+    }
+    static void stamp(std::uint32_t id) {
+        time += (1 + id) * 1000000;
+        stamps.at(id) = time;
+    }
+    static std::uint64_t result(std::uint32_t id) {
+        return stamps.at(id);
+    }
+    static void destroy(const std::uint32_t*, std::size_t) {}
+};
+
+TEST(PerfLeverTiming, ReplaysIdenticalPathAndResolvesEachPassInItsOwnArm) {
+    using namespace Luminumbra::Client::ScenarioHarness;
+    using namespace Luminumbra::Rendering;
+    const auto* original = &PerformanceLevers();
+    const auto ids = PerfLeverSwitches::Ids();
+    std::vector<std::string> observed;
+    const auto rounds = MeasurePerfLevers<LeverTimestamps>([&](PerfLeverPose pose) {
+        const auto expected = kPerfLeverPath[observed.size() % kPerfLeverPath.size()];
+        EXPECT_EQ(pose.yaw, expected.yaw);
+        EXPECT_EQ(pose.solar_time, expected.solar_time);
+        std::string off;
+        for (std::size_t i = 0; i < ids.size(); ++i)
+            if (!PerformanceLevers().Enabled(static_cast<PerfLever>(i)))
+                off += ids[i];
+        observed.push_back(off);
+        auto& probe = *PerfLeverProbe::current;
+        probe.opaque_copies = off == "opaque_copy_prune" ? 1u : 0u;
+        for (const auto pass : {PerfLeverProbe::Pass::SkyView,
+                                PerfLeverProbe::Pass::GBuffer,
+                                PerfLeverProbe::Pass::OpaqueSnapshot,
+                                PerfLeverProbe::Pass::Water}) {
+            const PerfLeverProbe::Interval interval(pass);
+            EXPECT_EQ(probe.active, pass);
+        }
+    });
+    EXPECT_EQ(&PerformanceLevers(), original);
+    ASSERT_EQ(rounds.size(), 8u);
+    std::size_t index = 5 * kPerfLeverPath.size(); // discarded warmup
+    ASSERT_EQ(observed.size(), 9 * index);
+    for (const auto& runs : rounds) {
+        ASSERT_EQ(runs.size(), 5u);
+        EXPECT_EQ(runs[0]["off"], "");
+        std::set<std::string> seen;
+        for (const auto& run : runs) {
+            const auto off = run["off"].get<std::string>();
+            EXPECT_TRUE(seen.insert(off).second);
+            ASSERT_EQ(run["frames"].size(), kPerfLeverPath.size());
+            for (const auto& frame : run["frames"]) {
+                EXPECT_EQ(observed.at(index++), off);
+                EXPECT_EQ(frame["opaque_snapshot"]["copies"], off == "opaque_copy_prune" ? 1 : 0);
+                EXPECT_EQ(frame["gbuffer"]["gpu_ms"], 4);
+                EXPECT_EQ(frame["water"]["gpu_ms"], 6);
+                EXPECT_EQ(frame["opaque_snapshot"]["gpu_ms"], 8);
+                EXPECT_EQ(frame["sky_view_refresh"]["gpu_ms"], 10);
+                EXPECT_GE(frame["gbuffer"]["cpu_ms"].get<double>(), 0);
+            }
+        }
+    }
+}
+
+TEST(PerfLeverTiming, MissingPassCannotReusePriorQueriesAndRestoresSwitches) {
+    using namespace Luminumbra::Client::ScenarioHarness;
+    using namespace Luminumbra::Rendering;
+    const auto* original = &PerformanceLevers();
+    PerfLeverTimers<LeverTimestamps> timers;
+    EXPECT_THROW(timers.frame(PerfLeverSwitches::Parse("static_prop_spatial"), [] {}),
+                 std::runtime_error);
+    EXPECT_EQ(&PerformanceLevers(), original);
+    EXPECT_EQ(PerfLeverProbe::current, nullptr);
+}
+
+TEST(PerfLeverTiming, StartsOneFreshWorldAndRefusesCompetingDrivers) {
+    const auto config = Parse({"client", "--scenario", "perf_lever_timing"});
+    EXPECT_TRUE(config.auto_create_world);
+    EXPECT_TRUE(config.auto_enter_world);
+    EXPECT_TRUE(config.no_ui);
+    EXPECT_EQ(config.world_preset, "flat_lands");
+    for (const auto option : {"--load-world=existing",
+                              "--world-preset=archipelago",
+                              "--preset-json=custom.json",
+                              "--render-benchmark=out.json",
+                              "--runtime-boot-metrics",
+                              "--isolation-layers=water",
+                              "--frame-scan=scan"}) {
+        EXPECT_THROW(Parse({"client", "--scenario=perf_lever_timing", option}),
+                     std::invalid_argument)
+            << option;
+    }
+}
+
 TEST(RuntimeSurfaceOptionsTest, SoftwareRendererRefusesOnlyTimingModesUnlessExplicitlyAllowed) {
     const auto play = Parse({"client"});
     EXPECT_TRUE(play.software_renderer_refusal({}).empty());
@@ -73,14 +179,19 @@ TEST(RuntimeSurfaceOptionsTest, SoftwareRendererRefusesOnlyTimingModesUnlessExpl
     EXPECT_EQ(play.software_renderer_refusal({.frame_attribution = true}), "--frame-attribution");
     const auto visual = Parse({"client", "--scenario", "water_visual_smoke", "--timed-run", "30"});
     EXPECT_TRUE(visual.software_renderer_refusal({}).empty());
-    for (const auto* scenario : {"perf_lever_timing", "foliage_visual_smoke"}) {
-        const auto timing = Parse({"client", "--scenario", scenario});
-        EXPECT_EQ(timing.software_renderer_refusal({}), scenario);
-        const auto diagnostic =
-            Parse({"client", "--scenario", scenario, "--allow-software-renderer"});
-        EXPECT_TRUE(diagnostic.software_renderer_refusal({}).empty());
-        EXPECT_TRUE(diagnostic.software_renderer_refusal({.render_benchmark = true}).empty());
-    }
+    auto performance = play;
+    performance.scenario = "perf_example";
+    EXPECT_EQ(performance.software_renderer_refusal({}), performance.scenario);
+    performance.allow_software_renderer = true;
+    EXPECT_TRUE(performance.software_renderer_refusal({}).empty());
+    EXPECT_TRUE(performance.software_renderer_refusal({.render_benchmark = true}).empty());
+
+    const auto foliage = Parse({"client", "--scenario", "foliage_visual_smoke"});
+    EXPECT_EQ(foliage.software_renderer_refusal({}), foliage.scenario);
+    const auto diagnostic =
+        Parse({"client", "--scenario", "foliage_visual_smoke", "--allow-software-renderer"});
+    EXPECT_TRUE(diagnostic.software_renderer_refusal({}).empty());
+    EXPECT_TRUE(diagnostic.software_renderer_refusal({.render_benchmark = true}).empty());
 }
 
 TEST(RuntimeSurfaceOptionsTest, StrictFloatOperandsDistinguishAbsentValidAndInvalid) {
@@ -191,6 +302,44 @@ public:
     }
     fs::path path;
 };
+
+TEST(RuntimeSurfaceOptionsTest, RefusesUnknownScenarioByNameBeforeCreatingOutputs) {
+    const TemporaryDirectory temp;
+    const auto save_root = temp.path / "saves";
+    const auto artifact_dir = temp.path / "artifacts";
+    const std::string unknown = "world_visual_swep";
+    for (const std::vector<std::string>& arguments :
+         {std::vector<std::string>{"client", "--scenario", unknown},
+          std::vector<std::string>{"client", "--scenario=" + unknown}}) {
+        auto options = arguments;
+        options.insert(
+            options.end(),
+            {"--save-root", save_root.string(), "--runtime-artifact-dir", artifact_dir.string()});
+        EXPECT_THROW(
+            {
+                try {
+                    (void)ParsePaths(options);
+                } catch (const std::invalid_argument& error) {
+                    EXPECT_NE(std::string(error.what()).find(unknown), std::string::npos);
+                    throw;
+                }
+            },
+            std::invalid_argument);
+        EXPECT_FALSE(fs::exists(save_root));
+        EXPECT_FALSE(fs::exists(artifact_dir));
+    }
+}
+
+TEST(RuntimeSurfaceOptionsTest, StartupAdmitsEveryRegisteredScenarioName) {
+    namespace Harness = Luminumbra::Client::ScenarioHarness;
+    for (const auto scenario : Harness::ScenarioName::kKnownNames) {
+        SCOPED_TRACE(scenario);
+        std::array<std::string, 3> arguments{"client", "--scenario", std::string(scenario)};
+        std::array argv{arguments[0].data(), arguments[1].data(), arguments[2].data()};
+        EXPECT_EQ(Harness::ResolveRuntimeScenario(static_cast<int>(argv.size()), argv.data()),
+                  scenario);
+    }
+}
 
 TEST(StrictNumericParsing, RefusesMalformedAndOutOfRangeNumbersWithoutAssignment) {
     for (const std::string text : {"12abc",

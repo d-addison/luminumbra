@@ -545,6 +545,12 @@ PLANNED creature scope is session-only until issue #137: creatures keep their ID
 Saving preserves the cursor consumed by creatures and other sources even with no surviving plants; wildlife recreated after reopening is a new incarnation with new IDs, without inferred old identities.
 Issue #137 must persist existing creature IDs, complete evolution-relevant state, references and promotion/coarse state, restoring IDs before components and resolving references after record admission; plant continuation comparisons hold external wildlife inputs equivalent until then.
 
+Revision 16 implements [creature continuation](creature-entities.md) for
+admitted kinematic creatures in regional worlds. The session-only plan above
+still describes runtime spawns outside that roster. The `PopulatedWorldReplay`
+gate compares full projections, persistent references and travel and promotion
+events across an uninterrupted run and a midpoint reload at 30 Hz for 30 minutes.
+
 ### Planned independent plant field inventory
 
 PLANNED: this inventory is the independent completeness oracle for the later v2 codec and `plant:v2` projection, with a separate mutation regression for every field and component presence; the envelope's cursor/count and every ascending stable ID also enter the projection, including after extinction.

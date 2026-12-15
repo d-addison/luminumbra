@@ -1368,7 +1368,11 @@ TEST_F(DiagnosticAttributionGl, LadderFarDrawsDoNotInheritTheLastLiveTerrainIden
             command.diagnostic_identity.key = {.tier = 1, .tx = tile, .tz = 0};
             command.diagnostic_span = {-32, 64};
             if (prepare(command)) {
-                EXPECT_TRUE(FarWorldDiagnosticDraw::Write(command.index_count));
+                {
+                    PassStateProbe probe;
+                    EXPECT_TRUE(FarWorldDiagnosticDraw::Write(command.index_count));
+                    EXPECT_EQ(probe.integer_queries, 0u);
+                }
                 ladder_ids.push_back(current_identity());
                 ++stats.draws;
             }
@@ -3015,7 +3019,8 @@ TEST(DiagnosticAttribution, LadderConsumesExactPreparedMetadataAtTheBackendDraw)
     Contains(handoff, "record, c.camera, allocation->index_count(), command)");
     const auto pass = Read(kPass);
     const auto chunks = Body(pass, "void GBufferPass::geometry_pass_chunks(");
-    Contains(chunks, "FarWorldDiagnosticDraw diagnostic_draw(capture)");
+    Contains(chunks, "FarWorldDiagnosticDraw diagnostic_draw(capture, shader)");
+    Before(chunks, "shader->use();", "FarWorldDiagnosticDraw diagnostic_draw(");
     Contains(chunks, "diagnostic_draw.prepare(command)");
     EXPECT_LT(chunks.find("if (!uniforms.Prepare(command))"),
               chunks.find("diagnostic_draw.prepare(command)"));
@@ -3057,7 +3062,7 @@ TEST(DiagnosticAttribution, LadderConsumesExactPreparedMetadataAtTheBackendDraw)
     EXPECT_LT(draw.find("GBufferDiagnosticCapture::Current()"),
               draw.find("FarWorldDiagnosticDraw::Write("));
     EXPECT_LT(draw.find("FarWorldDiagnosticDraw::Write("), draw.find("glDrawElements,"));
-    EXPECT_LT(draw.find("glDrawElements,"), draw.find("if (saved[i].buffer"));
+    EXPECT_LT(draw.find("glDrawElements,"), draw.find("bindings.Restore();"));
     EXPECT_EQ(Count(draw, "glDrawElements,"), 1u);
 }
 
@@ -3072,8 +3077,7 @@ TEST(DiagnosticAttribution, LadderBackendFailuresInvalidateCaptureOnEveryReturn)
     Contains(draw, "return diagnostic.submitted");
     EXPECT_LT(draw.find("diagnostic{GBufferDiagnosticCapture::Current()}"),
               draw.find("if (index_count <= 0"));
-    EXPECT_LT(draw.find("glBindBuffer(GL_SHADER_STORAGE_BUFFER, static_cast<GLuint>(generic))"),
-              draw.find("diagnostic.submitted ="));
+    EXPECT_LT(draw.find("bindings.Restore();"), draw.find("diagnostic.submitted ="));
 }
 
 TEST(DiagnosticAttribution, OwnedLadderDrawPreservesCaptureWithoutQueries) {
@@ -3107,20 +3111,7 @@ TEST(DiagnosticAttribution, OwnedLadderDrawPreservesCaptureWithoutQueries) {
     Contains(draw, "nullptr);");
     EXPECT_EQ(draw.find("glGet"), std::string::npos);
     EXPECT_EQ(draw.find("glIsEnabled"), std::string::npos);
-    // The only error read refuses a tile whose prepare or bindings failed. It counts toward
-    // pass invalidation only after a draw; other draw-time errors belong to the drain.
-    EXPECT_EQ(Count(draw, "HasError()"), 1u);
-    Contains(draw, "const bool after_draw = std::exchange(draw_since_error_read_, false);");
-    Contains(draw,
-             "if (HasError()) {\n        if (after_draw) {\n            ++drained_errors_;\n"
-             "        }\n        return false;\n    }");
-    EXPECT_LT(draw.find("glDrawElements,"), draw.find("draw_since_error_read_ = true;"));
-    EXPECT_LT(draw.find("glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 6, ebo)"),
-              draw.find("if (HasError())"));
-    EXPECT_LT(draw.find("if (HasError())"),
-              draw.find("FarWorldDiagnosticDraw::Write(index_count)"));
-    EXPECT_LT(draw.find("if (HasError())"), draw.find("glDrawElements,"));
-    EXPECT_EQ(draw.find("success = !HasError();"), std::string::npos);
+    EXPECT_EQ(Count(draw, "HasError()"), 0u);
     EXPECT_LT(draw.find("glDrawElements,"), draw.find("diagnostic.submitted = success"));
 }
 
@@ -3160,6 +3151,7 @@ TEST(DiagnosticAttribution, OwnedLadderSubmissionRestoresIndexedRangesAndVaoOnce
     EXPECT_LT(unbind.find("glBindVertexArray("), unbind.find("HasError()"));
     Contains(unbind, "drained < kMaxDrainedGlErrors && HasError(); ++drained");
     Contains(unbind, "++drained_errors_");
+    Before(unbind, "++drained_errors_", "capture->abort()");
     const auto header = Read("src/luminumbra_client/rendering/FarVolumeGlBackend.h");
     Contains(header, "std::uint32_t drained_errors_ = 0;");
     Contains(header, "std::uint32_t TakeDrainedErrorCount() noexcept override;");
@@ -3181,8 +3173,9 @@ TEST(DiagnosticAttribution, OwnedLadderSubmissionRestoresIndexedRangesAndVaoOnce
         Contains(finish, "stats.water_indices = 0");
         Contains(finish, "terrain_coverage_.Clear()");
         Contains(finish, "LUMINUMBRA_CORE_WARN(");
-        EXPECT_LT(submit.find("Visit"), submit.rfind("finish_submission(false)"));
-        EXPECT_LT(submit.rfind("finish_submission(false)"), submit.rfind("return stats"));
+        Before(submit, "Visit", "finish_submission(!context.batch.Finish())");
+        EXPECT_LT(submit.find("finish_submission(!context.batch.Finish())"),
+                  submit.rfind("return stats"));
         Contains(submit, "finish_submission(true)");
     }
 }
@@ -4197,7 +4190,7 @@ TEST(DiagnosticAttribution, DetachedForwardFallbackChecksLabelAndIdentityBoundsW
     }
 }
 
-TEST(DiagnosticAttribution, OwnedPooledDrawPreservesCaptureWithOneErrorReadAndNoQueries) {
+TEST(DiagnosticAttribution, OwnedPooledDrawPreservesCaptureWithoutQueries) {
     const auto draw = Body(Read("src/luminumbra_client/rendering/FarVolumeGlBackend.cpp"),
                            "bool FarVolumeGlDriver::DrawOwnedPooledTile(");
     Contains(draw, "~DiagnosticDrawResult()");
@@ -4214,16 +4207,13 @@ TEST(DiagnosticAttribution, OwnedPooledDrawPreservesCaptureWithOneErrorReadAndNo
     Before(packed,
            "glBindBufferRange(GL_SHADER_STORAGE_BUFFER,5,",
            "glBindBufferRange(GL_SHADER_STORAGE_BUFFER,6,");
-    Before(packed, "glBindBufferRange(GL_SHADER_STORAGE_BUFFER,6,", "if(HasError())");
-    EXPECT_LT(draw.find("if (HasError())"),
-              draw.find("FarWorldDiagnosticDraw::Write(index_count)"));
+    Before(
+        packed, "glBindBufferRange(GL_SHADER_STORAGE_BUFFER,6,", "FarWorldDiagnosticDraw::Write(");
     EXPECT_LT(draw.find("FarWorldDiagnosticDraw::Write(index_count)"),
               draw.find("glDrawElementsBaseVertex,"));
-    EXPECT_LT(draw.find("if (HasError())"), draw.find("glDrawElementsBaseVertex,"));
-    EXPECT_EQ(draw.find("success = !HasError();"), std::string::npos);
     EXPECT_LT(draw.find("glDrawElementsBaseVertex,"), draw.find("diagnostic.submitted = success"));
     EXPECT_EQ(Count(draw, "glDrawElementsBaseVertex,"), 1u);
-    EXPECT_EQ(Count(draw, "HasError()"), 1u);
+    EXPECT_EQ(Count(draw, "HasError()"), 0u);
     EXPECT_EQ(draw.find("glGet"), std::string::npos);
     EXPECT_EQ(draw.find("glIsEnabled"), std::string::npos);
 }
@@ -4241,9 +4231,8 @@ TEST(DiagnosticAttribution, LegacyPooledDrawRestoresStateBeforeCompletingCapture
     EXPECT_LT(draw.find("FarWorldDiagnosticDraw::Write(index_count)"),
               draw.find("glDrawElementsBaseVertex,"));
     EXPECT_EQ(Count(draw, "glDrawElementsBaseVertex,"), 1u);
-    EXPECT_LT(draw.find("glDrawElementsBaseVertex,"), draw.find("if (saved[i].buffer"));
-    EXPECT_LT(draw.find("glBindBuffer(GL_SHADER_STORAGE_BUFFER, static_cast<GLuint>(generic))"),
-              draw.find("diagnostic.submitted ="));
+    EXPECT_LT(draw.find("glDrawElementsBaseVertex,"), draw.find("bindings.Restore();"));
+    EXPECT_LT(draw.find("bindings.Restore();"), draw.find("diagnostic.submitted ="));
     EXPECT_LT(draw.find("glBindVertexArray(static_cast<GLuint>(saved_vao))"),
               draw.find("diagnostic.submitted ="));
 }
@@ -4261,7 +4250,7 @@ TEST(DiagnosticAttribution, PooledAdapterRoutesBeforeLegacyErrorReads) {
     EXPECT_LT(draw.find("driver.DrawPooledTile("), draw.find("if (driver.HasError())"));
 }
 
-TEST(DiagnosticAttribution, RecordDrawUsesAttributionAndOneErrorReadWithoutQueries) {
+TEST(DiagnosticAttribution, RecordDrawUsesAttributionWithoutQueries) {
     const auto source = Read("src/luminumbra_client/rendering/FarVolumeGlBackend.cpp");
     const auto draw = Body(source, "bool FarVolumeGlDriver::DrawOwnedPooledTileRecord(");
     Contains(draw, "GBufferDiagnosticCapture::Current()");
@@ -4271,21 +4260,16 @@ TEST(DiagnosticAttribution, RecordDrawUsesAttributionAndOneErrorReadWithoutQueri
     Contains(draw, "GLsizei{1}");
     Contains(draw, "static_cast<GLuint>(record_index)");
     Before(draw, "GBufferDiagnosticCapture::Current()", "AttributedGl::Submit(");
-    Before(draw, "if (HasError())", "AttributedGl::Submit(");
-    EXPECT_EQ(Count(draw, "HasError()"), 1u);
-    Contains(draw, "const bool after_draw = std::exchange(draw_since_error_read_, false);");
-    Contains(draw,
-             "if (HasError()) {\n        if (after_draw) {\n            ++drained_errors_;\n"
-             "        }\n        return false;\n    }");
-    Before(draw, "static_cast<GLuint>(record_index));", "draw_since_error_read_ = true;");
-    Before(draw, "draw_since_error_read_ = true;", "return true;");
+    EXPECT_EQ(Count(draw, "HasError()"), 0u);
     EXPECT_EQ(Count(draw, "glDrawElementsInstancedBaseVertexBaseInstance,"), 1u);
     EXPECT_EQ(draw.find("glGet"), std::string::npos);
     EXPECT_EQ(draw.find("glBind"), std::string::npos);
     const auto create = Body(source, "void FarVolumeGlDriver::CreateFarDrawRecords(");
     for (const auto* entry : {"!glDrawElementsInstancedBaseVertexBaseInstance",
-                              "!glVertexAttribIPointer",
-                              "!glVertexAttribDivisor",
+                              "!glVertexArrayBindingDivisor",
+                              "!glMultiDrawElementsIndirect",
+                              "GLAD_GL_VERSION_4_3",
+                              "GL_ARB_multi_draw_indirect",
                               "!glBindBufferBase"}) {
         Contains(create, entry);
     }

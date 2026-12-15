@@ -344,7 +344,7 @@ class RenderRunnerTests(unittest.TestCase):
         artifact = self.root / (name + '.json')
         log = self.log_path(name)
         command = [str(OPTIONS.client), *([] if audio else ['--no-audio']), '--no-menu-backdrop',
-                   '--hidden-window', '--window-mode', 'windowed',
+                   '--hidden-window', '--window-mode', 'windowed', '--allow-software-renderer',
                    '--render-benchmark', str(artifact), '--render-benchmark-schema', schema,
                    '--capture-size', '160x90', '--perf-profile', 'quality',
                    '--render-benchmark-warmup', '2', *extra]
@@ -383,6 +383,14 @@ class RenderRunnerTests(unittest.TestCase):
             # Verify the captured identity before deriving the fixture identity.
             contract.validate_render_identity(data)
         fixture = copy.deepcopy(data)
+        # CI runs these structural checks on llvmpipe. Only the in-memory
+        # fixture gets a synthetic adapter. The retained report must fail.
+        if data['gl_renderer']['software'] is True:
+            self.assertEqual(data['gl_renderer'], dict(data['adapter'], software=True))
+            with self.assertRaisesRegex(ValueError, 'software GL renderer'):
+                contract.validate(data, data['adapter']['renderer'])
+            fixture['adapter'] = dict(vendor='Fixture', renderer='Synthetic GPU', version='4.5')
+            fixture['gl_renderer'] = dict(fixture['adapter'], software=False)
         fixture['settings']['effective_render']['window_visible'] = True
         if fixture['schema'] == contract.WORKLOAD_SCHEMA:
             fixture['render_identity'] = contract.render_identity(fixture['settings'])
@@ -430,7 +438,23 @@ class RenderRunnerTests(unittest.TestCase):
         self.validate_save_load_capture(audio=True)
 
     def assert_shipping_scenario_refusal(self):
-        for scenario in ('world_visual_sweep', 'unknown_scenario'):
+        # Unknown names are refused in every binary before its capability check.
+        for option in (['--scenario', 'unknown_scenario'], ['--scenario=unknown_scenario']):
+            with self.subTest(option=option):
+                log = self.log_path('scenario-unknown')
+                artifact = self.root / 'scenario-result.json'
+                result, errors = _run_process(
+                    [str(OPTIONS.client), '--no-audio', *option], cwd=self.root,
+                    environment=self.environment, log=log, artifact=artifact,
+                    retained=log.with_suffix('.json'),
+                    receipt_path=log.with_suffix('.process.json'), expected_exit=2)
+                output = log.read_text(encoding='utf-8', errors='replace')
+                self.assertEqual(result.returncode, 2, output)
+                self.assertIn("Unknown --scenario name 'unknown_scenario'", output)
+                self.assertNotIn('requested but this binary was built without', output)
+                self.assertFalse(artifact.exists())
+                _require_evidence(errors)
+        for scenario in ('world_visual_sweep',):
             for option in (['--scenario', scenario], ['--scenario=' + scenario]):
                 with self.subTest(option=option):
                     log = self.log_path('scenario-refused')

@@ -347,7 +347,7 @@ class FarWorldProfilerCaptureWiring(unittest.TestCase):
             with self.subTest(captured=captured, advanced=advanced, ladder=ladder):
                 work = cpp_expression(condition, **{
                     "fw.advanced": advanced, "fw.selection.effective": int(ladder),
-                    "FarWorldMode::Ladder": 1})
+                    "selection.effective": int(ladder), "FarWorldMode::Ladder": 1})
                 actual = "unavailable" if not captured else "work" if work else "no advancement"
                 expected = ("unavailable" if not captured else
                             "work" if advanced and ladder else "no advancement")
@@ -947,6 +947,21 @@ class GpuStageAttributionWiring(unittest.TestCase):
         self.measurement = read(CLIENT / "app/RenderMeasurement.h")
         self.main = read(CLIENT / "main_client.cpp")
 
+    def test_software_renderer_refused_before_pipeline_startup(self):
+        log = "GL_VENDOR='{}' GL_RENDERER='{}' GL_VERSION='{}'"
+        self.assertEqual(self.main.count(log), 1)
+        steps = ["gladLoadGLLoader(", "DetectHardwareInfo(window)", log,
+                 "if (gl_renderer.software)", "renderPipeline.startup("]
+        positions = [self.main.index(step) for step in steps]
+        self.assertEqual(positions, sorted(positions))
+        guard = block(self.main, "if (gl_renderer.software)")
+        self.assertIn("scenario_config.software_renderer_refusal(", guard)
+        self.assertIn("SoftwareGlRendererRefused", guard)
+        self.assertIn("Mesa D3D12 translation layer", guard)
+        self.assertIn("return 2;", guard)
+        self.assertIn('j["gl_renderer"] = gl_renderer.report()', self.main)
+        self.assertIn('runtime_boot_recorder.set_gl_renderer(gl_renderer.report())', self.main)
+
     def assert_bracket(self, body, stage, operation):
         begin = body.index(f"begin_gpu_pass_timer(GpuTimerPass::{stage})")
         end = body.index(f"end_gpu_pass_timer(GpuTimerPass::{stage})")
@@ -1209,8 +1224,12 @@ class GpuStageAttributionWiring(unittest.TestCase):
         self.assertGreaterEqual(checked, 3)
 
     def test_continuous_gpu_pass_timing_is_opt_in_and_nonblocking(self):
-        self.assertIn('set_gpu_pass_timing(HasCommandLineFlag(argc, argv, "--gpu-pass-timing"))', self.main)
-        self.assertLess(self.main.index('set_gpu_pass_timing(HasCommandLineFlag('),
+        self.assertIn('gpu_pass_timing_enabled = HasCommandLineFlag(argc, argv, "--gpu-pass-timing")',
+                      compact(self.main))
+        timing = block(self.main, 'if (gpu_pass_timing_enabled)')
+        self.assertIn('"gl_renderer", gl_renderer.report()', timing)
+        self.assertIn('set_gpu_pass_timing(true, report.dump())', timing)
+        self.assertLess(self.main.index('set_gpu_pass_timing(true,'),
                         self.main.index('glfwSwapBuffers(window)'))
         drain = block(self.pipeline, 'void RenderPipeline::drain_gpu_pass_timing()')
         self.assertIn('while (m_pass_timing->pop(frame))', drain)
@@ -4804,7 +4823,7 @@ class TemporalSweepRuntimeWiring(unittest.TestCase):
             body = block(self.config, parser)
             self.assertIn("ParseTemporalAuditRuntimeOptions(argc, argv)", body)
         admission = block(self.config, "ParseTemporalAuditRuntimeOptions(int argc")
-        self.assertIn('scenario != "temporal_audit"', admission)
+        self.assertIn("scenario != ScenarioName::temporal_audit", admission)
         for condition in ("request.start_tick != 0", "request.ticks_per_second != 30",
                           "request.ticks_per_day != 162000", "request.dawn_tick != 27000",
                           "request.dusk_tick != 135000", "!diagnostics.enabled"):
@@ -7363,14 +7382,14 @@ class DiagnosticScenarioCaptureWiring(unittest.TestCase):
         config = block(read(CLIENT / "core/RuntimeScenarioConfig.cpp"),
                        "RuntimePathOptions ParseRuntimePathOptions(")
         admission = block(config, "if (diagnostics.enabled && !temporal_audit)")
-        supported = set(re.findall(r'scenario == "([^"]+)"', admission))
+        supported = set(re.findall(r"scenario == ScenarioName::(\w+)", admission))
         self.assertEqual(supported, {"world_visual_sweep",
                                      "lod_seam_arrival_smoke", "lod_ground_smoke", "skybox_visual_smoke",
                                      "cloud_shadow_smoke", "timeofday_sweep_smoke", "player_view_smoke",
                                      "skinned_mesh_visual_smoke", "creature_slice_smoke"})
-        unsupported = admission[admission.index("for (const auto* unsupported :"):]
+        unsupported = admission[admission.index("for (const auto unsupported :"):]
         unsupported = unsupported[:unsupported.index("})")]
-        self.assertEqual(set(re.findall(r'"([^"]+)"', unsupported)),
+        self.assertEqual(set(re.findall(r"ScenarioName::(\w+)", unsupported)),
                          {"window_mode_stress_smoke", "material_visual_smoke", "farlod_horizon_smoke", "water_visual_smoke",
                           "weather_visual_smoke", "particle_emitter_determinism_smoke",
                           "foliage_visual_smoke", "precipitation_smoke"})

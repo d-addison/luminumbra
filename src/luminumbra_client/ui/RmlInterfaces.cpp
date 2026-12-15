@@ -8,6 +8,7 @@
 #include <GLFW/glfw3.h> // For glfwGetTime
 #include <SOIL2/SOIL2.h>
 #include <cstdio> // For FILE operations
+#include <fstream>
 #include <limits>
 #include <sstream>
 
@@ -48,67 +49,59 @@ RmlFileInterface::RmlFileInterface(const std::string& root_path)
     : m_root(root_path) {}
 
 Rml::FileHandle RmlFileInterface::Open(const Rml::String& path) {
-    std::string full_path = m_root + path;
+    const auto full_path = m_root + path;
+    const bool stylesheet = path.ends_with(".rcss");
+    std::string bytes;
+    std::unique_ptr<std::istream> input;
     if (Filesystem::capture_content_paths().active()) {
-        std::string bytes;
         if (!Filesystem::capture_content_paths().read_file(
                 full_path,
                 bytes,
                 static_cast<std::size_t>(std::numeric_limits<std::streamsize>::max()),
                 Filesystem::MissingContent::Optional))
             return 0;
-        // RmlUi owns this memory stream until Close; it never reopens the source.
-        auto input = std::make_unique<std::istringstream>(std::move(bytes), std::ios::binary);
-        return reinterpret_cast<Rml::FileHandle>(input.release());
+    } else {
+        auto file = std::make_unique<std::ifstream>(full_path, std::ios::binary);
+        if (!*file)
+            return 0;
+        if (!stylesheet)
+            input = std::move(file);
+        else
+            bytes.assign(std::istreambuf_iterator<char>(*file), {});
     }
-    FILE* fp = fopen(full_path.c_str(), "rb");
-    if (!fp) {
-        LUMINUMBRA_CORE_ERROR("[RmlUi] Failed to open file: {}", full_path);
-    }
-    return (Rml::FileHandle)fp;
+    if (stylesheet)
+        theme.Expand(bytes);
+    if (!input)
+        input = std::make_unique<std::istringstream>(std::move(bytes), std::ios::binary);
+    return reinterpret_cast<Rml::FileHandle>(input.release());
 }
 
 void RmlFileInterface::Close(Rml::FileHandle file) {
-    if (Filesystem::capture_content_paths().active()) {
-        delete reinterpret_cast<std::istringstream*>(file);
-    } else if (file) {
-        fclose((FILE*)file);
-    }
+    delete reinterpret_cast<std::istream*>(file);
 }
 
 size_t RmlFileInterface::Read(void* buffer, size_t size, Rml::FileHandle file) {
-    if (Filesystem::capture_content_paths().active()) {
-        if (size > static_cast<std::size_t>(std::numeric_limits<std::streamsize>::max()))
-            return 0;
-        auto& input = *reinterpret_cast<std::istringstream*>(file);
-        input.read(static_cast<char*>(buffer), static_cast<std::streamsize>(size));
-        return static_cast<std::size_t>(input.gcount());
-    }
-    return fread(buffer, 1, size, (FILE*)file);
+    if (size > static_cast<std::size_t>(std::numeric_limits<std::streamsize>::max()))
+        return 0;
+    auto& input = *reinterpret_cast<std::istream*>(file);
+    input.read(static_cast<char*>(buffer), static_cast<std::streamsize>(size));
+    return static_cast<std::size_t>(input.gcount());
 }
 
 bool RmlFileInterface::Seek(Rml::FileHandle file, long offset, int origin) {
-    if (Filesystem::capture_content_paths().active()) {
-        auto& input = *reinterpret_cast<std::istringstream*>(file);
-        input.clear();
-        if (origin != SEEK_SET && origin != SEEK_CUR && origin != SEEK_END)
-            return false;
-        input.seekg(offset,
-                    origin == SEEK_SET   ? std::ios::beg
-                    : origin == SEEK_CUR ? std::ios::cur
-                                         : std::ios::end);
-        return static_cast<bool>(input);
-    }
-    return fseek((FILE*)file, offset, origin) == 0;
+    if (origin != SEEK_SET && origin != SEEK_CUR && origin != SEEK_END)
+        return false;
+    auto& input = *reinterpret_cast<std::istream*>(file);
+    input.clear();
+    input.seekg(offset,
+                origin == SEEK_SET   ? std::ios::beg
+                : origin == SEEK_CUR ? std::ios::cur
+                                     : std::ios::end);
+    return static_cast<bool>(input);
 }
 
 size_t RmlFileInterface::Tell(Rml::FileHandle file) {
-    if (Filesystem::capture_content_paths().active()) {
-        auto& input = *reinterpret_cast<std::istringstream*>(file);
-        input.clear();
-        return static_cast<std::size_t>(input.tellg());
-    }
-    return static_cast<std::size_t>(ftell((FILE*)file));
+    return static_cast<std::size_t>(reinterpret_cast<std::istream*>(file)->tellg());
 }
 
 // --- RmlRenderer Implementation ---

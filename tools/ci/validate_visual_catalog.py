@@ -52,6 +52,8 @@ PERFORMANCE_REQUIREMENTS = {
         {"id": "warm_material_refresh_seconds", "statistic": "profile", "operator": "<", "target": 2},
         {"id": "small_asset_refresh_seconds", "statistic": "profile", "operator": "<", "target": 5}]},
 }
+# Runtime selectors that produce no visual output and therefore have no catalog row.
+NON_VISUAL_SELECTORS = frozenset({"forced_crash", "perf_lever_timing"})
 REPORT_ONLY = {"scope": "report_only", "profile_count": 0, "metrics": []}
 STATISTICS = {"mean", "median", "p95", "p99", "min", "max"}
 
@@ -370,7 +372,10 @@ def validate(catalog: dict, root: Path) -> list[str]:
         require(frame_targets["p99_max_ms"] == 16.67 and frame_targets["reported_target_ms"] == 8.33
                 and frame_targets["foliage_draw_target_ms"] == 0.6, "accepted target values changed")
         source = local_file(root, "src/luminumbra_client/core/RuntimeScenarioConfig.h").read_text(encoding="utf-8")
-        selectors = set(re.findall(r'return scenario == "([^"]+)"', source)) - {"forced_crash"}
+        discovered = set(re.findall(r'return scenario == ScenarioName::(\w+);', source))
+        require(NON_VISUAL_SELECTORS <= discovered,
+                "non-visual selector exemption names a selector the client no longer defines")
+        selectors = discovered - NON_VISUAL_SELECTORS
         require({r.get("runtime_selector") for r in rows if r.get("runtime_selector")} == selectors,
                 "runtime selector discovery does not reconcile to catalog")
         ui_paths = {p.relative_to(root).as_posix() for p in (root / "data/ui").glob("*.rml")}

@@ -8,6 +8,44 @@ import unittest
 ROOT = Path(__file__).resolve().parents[2]
 
 
+class ScenarioNameSourceContract(unittest.TestCase):
+    def test_dispatch_uses_registered_scenario_names(self):
+        client = ROOT / "src/luminumbra_client"
+        core = client / "core"
+        sources = [client / "main_client.cpp", ROOT / "src/startup/RuntimeEntry.cpp"]
+        sources.extend(core.glob("RuntimeScenario*.cpp"))
+        sources.extend(core.glob("RuntimeScenario*.h"))
+        sources.extend(core.glob("ScenarioRunner*.cpp"))
+        sources.extend(core.glob("ScenarioRunner*.h"))
+        sources.extend(path for path in (core / "scenarios").rglob("*")
+                       if path.suffix in {".cpp", ".h", ".hpp", ".inl"})
+        scenario = (r"\b(?:(?:\w+(?:\.|->))*scenario(?:_name)?\b"
+                    r"|ResolveRuntimeScenario\([^()]*\))")
+        comparison = r"\s*[!=]=\s*"
+        literal = r'"[^"\n]+"(?:sv|s)?'
+        raw_match = re.compile(rf'{scenario}{comparison}{literal}|{literal}{comparison}{scenario}'
+                               rf'|{scenario}\.compare\(\s*{literal}')
+        for path in sorted(sources):
+            with self.subTest(path=path.relative_to(ROOT)):
+                source = re.sub(r'"(?:\\.|[^"\\])*"|//[^\n]*|/\*.*?\*/',
+                                lambda match: " " if match[0].startswith(("//", "/*")) else match[0],
+                                path.read_text(encoding="utf-8"), flags=re.DOTALL)
+                matches = raw_match.findall(source)
+                if matches:
+                    self.fail(f"Use registered scenario names in {matches}")
+
+    def test_shared_client_checks_scenario_name_before_creating_artifacts(self):
+        source = (ROOT / "src/luminumbra_client/main_client.cpp").read_text(encoding="utf-8")
+        main = cpp_block(compact_cpp(source), "intmain(")
+        admission = "ResolveRuntimeScenario(argc,argv)"
+        self.assertIn(admission, main)
+        # The --verdict-out placeholder is written first so a refusal leaves an
+        # unmeasured verdict; every other output comes after the name check.
+        self.assertLess(main.index("CaptureVerdict::WriteJson("), main.index(admission))
+        for output in ("Log::Init()", "ParseRuntimePathOptions(argc,argv)"):
+            self.assertLess(main.index(admission), main.index(output))
+
+
 def compact_cpp(source):
     source = source.replace("\r\n", "\n").replace("\r", "\n")
     tokens = re.compile(r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|//[^\n]*|/\*.*?\*/',
@@ -510,7 +548,10 @@ class RuntimeConfigSourceContract(unittest.TestCase):
                                  .read_text(encoding="utf-8"))
         gl3_source = compact_cpp((ROOT / "src/luminumbra_client/ui/gl3/RmlUi_Renderer_GL3.cpp")
                                  .read_text(encoding="utf-8"))
-        self.assertIn("RenderInterface_GL3m_renderInterface;", ui_header)
+        # The UI manager owns a final GL3 subclass (theme texture loading); the GL3
+        # destructor below still runs when the manager releases it.
+        self.assertIn("classGameRendererfinal:publicRenderInterface_GL3{", ui_header)
+        self.assertIn("GameRendererm_renderInterface;", ui_header)
         self.assertIn("RenderLayerStackrender_layers;", gl3_header)
         gl3_destructor = cpp_block(gl3_source, "RenderInterface_GL3::~RenderInterface_GL3()")
         self.assertIn("Gfx::DestroyShaders(*program_data);", gl3_destructor)
@@ -577,7 +618,7 @@ class RuntimeConfigSourceContract(unittest.TestCase):
         self.assertIn("hang_watchdog->stop();", normal)
         self.assertEqual(self.client.count("glfwDestroyWindow(window);"), 1)
         self.assertEqual(self.client.count("glfwTerminate();"), 1)
-        self.assertEqual(self.client.count("teardown_client("), 8)
+        self.assertEqual(self.client.count("teardown_client("), 9)
 
     def test_client_loads_runtime_defaults_before_explicit_override(self):
         load = ("g_systemConfig=luminumbra::core::SystemConfig::LoadFromRuntimeRoot("

@@ -13,9 +13,13 @@
 #include <RmlUi/Core/Elements/ElementFormControl.h>
 
 #include "app/AuthoringTools.h"
+#include "core/PresentationClock.h"
 #include "core/SystemConfig.h"
 #include "debug/widgets/DeveloperWidgetUi.h"
+#include <RmlUi/Core/FontEngineInterface.h>
+#include <RmlUi/Core/FontMetrics.h>
 #include <algorithm>
+#include <array>
 #include <backends/imgui_impl_opengl3.h>
 #include <chrono>
 #include <cmath>
@@ -57,6 +61,8 @@
 #include "luminumbra_common/world/KnobLayer.h"
 #include "luminumbra_common/world/TerrainPresetLoader.h"
 #include "rendering/Camera.h"
+#include "rendering/WorldLoadingVisualizer.h"
+#include "ui/PhotographicArt.h"
 #include "ui/Rml_UIManager.h"
 #include "ui/UiLayout.h"
 #include "ui/components/common/Button.h"
@@ -729,11 +735,13 @@ TEST(UiLayoutCollection, NullContextsAndInvalidFramebufferNeedNoGl) {
         std::length_error);
 }
 
-TEST(UiSmokeTest, CapturesDeveloperContainerWithTiledModules) {
+void CaptureDeveloper(HiddenGlContext& gl,
+                      const fs::path& root,
+                      const Luminumbra::Client::UI::Theme& theme,
+                      const std::function<void()>& backdrop,
+                      float scale = 1.0f,
+                      bool loading = false) {
     using namespace Luminumbra::Client;
-    HiddenGlContext gl(1280, 800);
-    if (!gl.ready())
-        GTEST_SKIP() << gl.error();
     int width = 0, height = 0;
     glfwGetFramebufferSize(gl.window(), &width, &height);
     ScopedLayoutImGuiContext context(true);
@@ -741,7 +749,9 @@ TEST(UiSmokeTest, CapturesDeveloperContainerWithTiledModules) {
     io.DisplaySize = {static_cast<float>(width), static_cast<float>(height)};
     io.DisplayFramebufferScale = {1, 1};
     ASSERT_TRUE(ImGui_ImplOpenGL3_Init("#version 330"));
-    Debug::ApplyDeveloperTheme();
+    Debug::ApplyDeveloperTheme(theme, SourceRoot().string() + "/");
+    ImGui::GetStyle().FontScaleMain = scale;
+    const std::string view = loading ? "loading" : "developer";
     App::AuthoringTools host(SourceRoot(), luminumbra::core::SystemConfig::Defaults());
     App::DeveloperWidgetServices services;
     services["system.config"] = host.Systems();
@@ -768,14 +778,19 @@ TEST(UiSmokeTest, CapturesDeveloperContainerWithTiledModules) {
     frame.draw = [&](const auto& def, const auto& contents) {
         Debug::DrawDeveloperWidget(console.Widgets(), frame, def, contents);
     };
-    for (int i = 0; i < 2; ++i) {
+    float frameHeight = 0;
+    for (int i = 0; i < 3; ++i) {
         ImGui_ImplOpenGL3_NewFrame();
         ImGui::NewFrame();
-        console.Draw(frame);
+        frameHeight = ImGui::GetFrameHeight();
+        if (loading)
+            DrawLoadingOverlay("Preparing terrain", 0.625f, 5, 8, "Stages complete");
+        else
+            console.Draw(frame);
         ImGui::Render();
     }
     const auto layout =
-        UI::CollectUiLayout(nullptr, ImGui::GetCurrentContext(), "developer", width, height);
+        UI::CollectUiLayout(nullptr, ImGui::GetCurrentContext(), view, width, height);
     std::vector<double> offsets;
     for (const auto& window : layout.imgui_windows) {
         if (window.title.find("###system.config") != std::string::npos ||
@@ -785,20 +800,511 @@ TEST(UiSmokeTest, CapturesDeveloperContainerWithTiledModules) {
             offsets.push_back(window.rect.y);
         }
     }
-    EXPECT_EQ(offsets.size(), 2u);
+    EXPECT_EQ(offsets.size(), loading ? 0u : 2u);
     if (offsets.size() == 2) {
         EXPECT_NEAR(std::abs(offsets[0] - offsets[1]), io.DisplaySize.y * 0.5f, 1);
     }
-    const auto output = ArtifactRoot() / "screenshots" / "developer.png";
+    const auto output = root / (view + ".png");
     EXPECT_TRUE(CaptureUiPng(
-        [] { ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData()); }, gl.window(), output));
+        [&] {
+            backdrop();
+            ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
+        },
+        gl.window(),
+        output));
     auto sidecar = output;
     sidecar.replace_extension(".layout.json");
-    EXPECT_TRUE(Luminumbra::Rendering::WriteCaptureText(sidecar, UI::SerializeUiLayout(layout)));
+    auto data = nlohmann::json::parse(UI::SerializeUiLayout(layout));
+    const auto& style = ImGui::GetStyle();
+    ImGuiStyle stock;
+    ImGui::StyleColorsDark(&stock);
+    data["text_scale"] = scale;
+    data["imgui_frame_height"] = frameHeight;
+    const auto role = [&](ImGuiCol slot) {
+        const auto c = style.Colors[slot];
+        return std::array<float, 4>{c.x * 255, c.y * 255, c.z * 255, c.w * 255};
+    };
+    data["imgui_text"] = role(ImGuiCol_Text);
+    data["imgui_muted"] = role(ImGuiCol_TextDisabled);
+    data["imgui_panel"] = role(ImGuiCol_WindowBg);
+    data["imgui_hover"] = role(ImGuiCol_ButtonHovered);
+    data["imgui_active"] = role(ImGuiCol_ButtonActive);
+    ASSERT_NE(io.FontDefault, nullptr);
+    data["imgui_font_size"] = io.FontDefault->LegacySize * scale;
+    bool themed = std::string(io.FontDefault->GetDebugName()).find("Lora") != std::string::npos;
+    for (int i = 0; i < ImGuiCol_COUNT; ++i)
+        themed = themed && ImGui::ColorConvertFloat4ToU32(style.Colors[i]) !=
+                               ImGui::ColorConvertFloat4ToU32(stock.Colors[i]);
+    EXPECT_TRUE(themed);
+    if (themed)
+        data["imgui_skin"] = theme.id;
+    EXPECT_TRUE(Luminumbra::Rendering::WriteCaptureText(sidecar, data.dump()));
     console.Shutdown();
     ImGui_ImplOpenGL3_Shutdown();
     std::error_code error;
     fs::remove_all(dir, error);
+}
+
+TEST(UiSmokeTest, CapturesDeveloperContainerWithTiledModules) {
+    HiddenGlContext gl(1280, 800);
+    if (!gl.ready())
+        GTEST_SKIP() << gl.error();
+    CaptureDeveloper(gl, ArtifactRoot() / "screenshots", {}, [] {});
+}
+
+// Keep review metrics local to these sidecars. The public layout schema and
+// production capture limits remain unchanged. Mirror the collector's DOM order.
+void MeasureMockup(Rml::Element& element,
+                   nlohmann::json& nodes,
+                   std::size_t& index,
+                   const Luminumbra::Client::UI::Theme& theme,
+                   bool scrolling = false) {
+    if (!element.IsVisible())
+        return;
+    auto& node = nodes.at(index++);
+    ASSERT_EQ(node.at("tag"), element.GetTagName());
+    const auto& style = element.GetComputedValues();
+    const auto& tag = element.GetTagName();
+    node["scroll_y"] = scrolling;
+    const auto rgba = [](Rml::Colourb c) {
+        return std::array<unsigned, 4>{c.red, c.green, c.blue, c.alpha};
+    };
+    node["bg"] = rgba(style.background_color());
+    node["fg"] = rgba(style.color());
+    node["classes"] = element.GetClassNames();
+    if (tag == "#text" && element.GetFontFaceHandle()) {
+        const auto& metrics =
+            Rml::GetFontEngineInterface()->GetFontMetrics(element.GetFontFaceHandle());
+        const auto text = node.at("text").get<std::string>();
+        node["advance"] = Rml::ElementUtilities::GetStringWidth(&element, text);
+        // Reflow with RmlUi's own line breaker. A paragraph's unwrapped
+        // advance can extend past the viewport even when every line fits.
+        auto* parent = element.GetParentNode();
+        auto* run = dynamic_cast<Rml::ElementText*>(&element);
+        if (run && parent && parent->GetBox().GetSize(Rml::BoxArea::Content).x > 0) {
+            const float width = parent->GetBox().GetSize(Rml::BoxArea::Content).x;
+            for (int offset = 0; offset < static_cast<int>(text.size());) {
+                Rml::String line;
+                int count = 0;
+                float advance = 0;
+                const bool last =
+                    run->GenerateLine(line, count, advance, offset, width, 0, true, true, false);
+                node["lines"].push_back(advance);
+                if (last || count <= 0)
+                    break;
+                offset += count;
+            }
+        }
+        node["line_height"] = element.GetLineHeight();
+        node["ascent"] = metrics.ascent;
+        node["descent"] = metrics.descent;
+    }
+    if (style.tab_index() == Rml::Style::TabIndex::Auto || tag == "button" || tag == "select" ||
+        tag == "input" || tag == "a" || tag == "textarea") {
+        node["interactive"] = true;
+        node["disabled"] = element.HasAttribute("disabled");
+        node["content_width"] = element.GetClientWidth();
+        node["scroll_width"] = element.GetScrollWidth();
+        const auto themed = [&](Rml::Colourb color) {
+            char rgb[8]{};
+            std::snprintf(rgb,
+                          sizeof(rgb),
+                          "#%02x%02x%02x",
+                          static_cast<unsigned>(color.red),
+                          static_cast<unsigned>(color.green),
+                          static_cast<unsigned>(color.blue));
+            return color.alpha && std::any_of(theme.colors.begin(),
+                                              theme.colors.end(),
+                                              [&](const auto& pair) { return pair.second == rgb; });
+        };
+        bool skin = themed(style.background_color()) ||
+                    (style.border_bottom_width() > 0.f && themed(style.border_bottom_color()));
+        const auto part = [&](const char* part_name) {
+            const auto* parent = &element;
+            if (std::string_view(part_name) == "sliderprogress") {
+                // RmlUi places the filled segment inside the rail.
+                for (int i = 0; i < element.GetNumChildren(true); ++i)
+                    if (element.GetChild(i)->GetTagName() == "slidertrack")
+                        parent = element.GetChild(i);
+            }
+            for (int i = 0; i < parent->GetNumChildren(true); ++i) {
+                const auto* child = parent->GetChild(i);
+                if (child->GetTagName() == part_name) {
+                    const auto& values = child->GetComputedValues();
+                    return themed(values.background_color()) ||
+                           (values.border_bottom_width() > 0.f &&
+                            themed(values.border_bottom_color()));
+                }
+            }
+            return false;
+        };
+        if (element.GetAttribute<Rml::String>("type", "") == "range")
+            skin = part("sliderbar") && part("slidertrack") && part("sliderprogress");
+        if (tag == "select")
+            skin = skin && part("selectarrow") && part("selectbox");
+        if (skin && themed(style.color()))
+            node["skin"] = theme.id;
+    }
+    scrolling = scrolling || ((style.overflow_y() == Rml::Style::Overflow::Auto ||
+                               style.overflow_y() == Rml::Style::Overflow::Scroll) &&
+                              element.GetScrollHeight() > element.GetClientHeight());
+    for (int i = 0; i < element.GetNumChildren(true); ++i)
+        MeasureMockup(*element.GetChild(i), nodes, index, theme, scrolling);
+}
+
+void CaptureTheme(const std::string& theme, int width, int height, float scale = 0) {
+    using namespace Luminumbra::Client;
+    HiddenGlContext gl(width, height);
+    ASSERT_TRUE(gl.ready()) << gl.error();
+    const bool matrix = scale > 0;
+    const auto size = std::to_string(width) + "x" + std::to_string(height);
+    const auto root = matrix ? ArtifactRoot() / "theme-c" / (scale > 1 ? "large" : "default") / size
+                             : ArtifactRoot() / "mockups" / theme;
+    if (!matrix)
+        scale = 1;
+    int w = 0, h = 0;
+    auto* pixels = SOIL_load_image(
+        (ArtifactRoot() / "preview.png").string().c_str(), &w, &h, nullptr, SOIL_LOAD_RGBA);
+    ASSERT_NE(pixels, nullptr) << "Run WorldgenPreviewTest.DISABLED_MenuPlate first";
+    GLuint texture = 0, fbo = 0;
+    glGenTextures(1, &texture);
+    glBindTexture(GL_TEXTURE_2D, texture);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+    SOIL_free_image_data(pixels);
+    glGenFramebuffers(1, &fbo);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, fbo);
+    glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, texture, 0);
+    ASSERT_EQ(glCheckFramebufferStatus(GL_READ_FRAMEBUFFER), GL_FRAMEBUFFER_COMPLETE);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
+    const auto backdrop = [&] {
+        const int crop = std::max(0, (w - h * width / height) / 2);
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, fbo);
+        glBlitFramebuffer(
+            crop, h, w - crop, 0, 0, 0, width, height, GL_COLOR_BUFFER_BIT, GL_LINEAR);
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
+    };
+    Rml_UIManager ui(SourceRoot().string() + "/");
+    SettingsBridge bridge;
+    ui.SetGalleryCaptureSource(SourceRoot() / "data/ui/fixtures/captures", "fixtures/captures/");
+    bridge.GetTextScale = [scale] {
+        return scale;
+    };
+    bridge.GetThemeId = [theme] {
+        return theme;
+    };
+    bridge.GetGraphics = [] {
+        return BuildGraphicsSettingsDisplay({}, {}, "");
+    };
+    ui.SetSettingsBridge(std::move(bridge));
+    ui.SetSavedWorldList([] {
+        Luminumbra::Persistence::SavedWorldCatalog catalog;
+        for (const auto& [name, type, seed] :
+             {std::tuple{"After the rain", "Temperate forest", "4242"},
+              std::tuple{"The outer isles", "Archipelago", "0891"},
+              std::tuple{"A winter crossing", "Mountains", "1197"}}) {
+            Luminumbra::Persistence::SavedWorld world;
+            world.metadata.worldId = seed;
+            world.metadata.name = name;
+            world.metadata.worldType = type;
+            world.metadata.seed = seed;
+            world.metadata.creationTime = 1763200800;
+            world.payloads_verified = true;
+            catalog.worlds.push_back(world);
+        }
+        return catalog;
+    });
+    ui.Init(gl.window(), nullptr);
+    const ScopedUiShutdown shutdown(ui);
+    ASSERT_NE(ui.GetContext(), nullptr);
+    ASSERT_EQ(ui.CurrentTheme().id, theme);
+    const bool full = width == 1280;
+    std::uint64_t tick = 0;
+    std::vector<std::string> views{"main_menu",
+                                   "world_selection",
+                                   "world_creation",
+                                   "settings_graphics",
+                                   "settings_accessibility",
+                                   "settings_display",
+                                   "settings_audio",
+                                   "settings_controls",
+                                   "pause",
+                                   "hud"};
+    if (matrix)
+        views.insert(views.end(),
+                     {"gallery",
+                      "photo_mode",
+                      "verdict",
+                      "codex",
+                      "preview",
+                      "progress",
+                      "overwrite",
+                      "delete",
+                      "toast",
+                      "error"});
+    for (const auto& view : views) {
+        SCOPED_TRACE(view);
+        auto page = view.starts_with("settings_") ? "settings" : view;
+        if (view == "verdict")
+            page = "photo_mode";
+        if (view == "preview" || view == "progress" || view == "overwrite" || view == "delete")
+            page = "world_creation";
+        if (view == "toast")
+            page = "settings";
+        if (view == "error")
+            page = "main_menu";
+        presentation_clock().set_capture_tick(tick, 60);
+        auto* doc = LoadDocumentAndFind(ui, (page + ".rml").c_str(), page.c_str());
+        ASSERT_NE(doc, nullptr);
+        if (view == "hud" && matrix)
+            doc->GetElementById("farming_panel")->SetClass("hidden", false);
+        if (view == "verdict")
+            doc->GetElementById("verdict-panel")->SetClass("hidden", false);
+        if (view == "codex") {
+            doc->GetElementById("codex_completion")->SetInnerRML("3 / 12 discovered · 25%");
+            std::string rows;
+            for (const std::string name : {"Red fox", "Marsh hare", "Wood mouse"})
+                rows += "<div class='codex-row codex-found'><span class='codex-name'>" + name +
+                        "</span><span class='codex-stars'>" + UiTexture::PhotoRating(3) +
+                        "</span></div>";
+            auto* list = doc->GetElementById("codex_list");
+            for (int i = 0; i < 9; ++i)
+                rows += list->GetInnerRML();
+            list->SetInnerRML(rows);
+        }
+        if (view == "preview") {
+            ClickAndUpdate(ui, doc->GetElementById("pw_rain"));
+            ClickAndUpdate(ui, doc->GetElementById("customize_toggle"));
+            doc->QuerySelector(".form-container")->SetScrollTop(440.0f);
+        }
+        if (view == "progress") {
+            ClickAndUpdate(ui, doc->GetElementById("customize_toggle"));
+            doc->QuerySelector(".form-container")->SetScrollTop(0);
+            doc->GetElementById("creation_progress")->SetClass("hidden", false);
+            doc->GetElementById("progress_bar")->SetProperty("width", "62%");
+        }
+        if (view == "overwrite" || view == "delete") {
+            doc->GetElementById("creation_progress")->SetClass("hidden", true);
+            doc->GetElementById("preset_overwrite_modal")->SetClass("hidden", view != "overwrite");
+            doc->GetElementById("preset_delete_modal")->SetClass("hidden", view != "delete");
+            doc->GetElementById("preset_" + view + "_name")->SetInnerRML("Northern valleys");
+        }
+        if (view == "toast")
+            ui.ShowMessage("Settings saved.");
+        if (view == "error")
+            ui.ShowMessage("Could not save this world. Check available disk space and try again.");
+        if (view.starts_with("settings_")) {
+            auto* tab = doc->GetElementById("tab_" + view.substr(9));
+            ASSERT_NE(tab, nullptr);
+            tab->Focus();
+            ClickAndUpdate(ui, tab);
+        }
+        if (page == "world_selection") {
+            auto* item = FirstWorldListItem(doc);
+            ASSERT_NE(item, nullptr);
+            item->Focus();
+            ClickAndUpdate(ui, item);
+        }
+        tick += 90;
+        presentation_clock().set_capture_tick(tick, 60);
+        ui.Update();
+        ui.Update();
+        const auto name = view + (matrix || full ? "" : "-" + size);
+        if (matrix || full || view == "main_menu") {
+            ASSERT_TRUE(CaptureUiPng(
+                [&] {
+                    backdrop();
+                    ui.Render();
+                },
+                gl.window(),
+                root / (name + ".png")));
+        } else {
+            // RmlUi places the selected option text during Render.
+            ui.Render();
+        }
+        auto data = nlohmann::json::parse(UI::SerializeUiLayout(
+            UI::CollectUiLayout(ui.GetContext(), nullptr, view, width, height)));
+        data["text_scale"] = scale;
+        auto& nodes = data.at("rml_elements");
+        std::size_t index = 0;
+        for (int i = 0; i < ui.GetContext()->GetNumDocuments(); ++i)
+            MeasureMockup(*ui.GetContext()->GetDocument(i), nodes, index, ui.CurrentTheme());
+        ASSERT_EQ(index, nodes.size());
+        ASSERT_TRUE(
+            Luminumbra::Rendering::WriteCaptureText(root / (name + ".layout.json"), data.dump()));
+    }
+    if (full || matrix)
+        CaptureDeveloper(gl, root, ui.CurrentTheme(), backdrop, scale);
+    if (matrix)
+        CaptureDeveloper(gl, root, ui.CurrentTheme(), backdrop, scale, true);
+    glDeleteFramebuffers(1, &fbo);
+    glDeleteTextures(1, &texture);
+}
+
+TEST(UiSmokeTest, ThemeSwitchPreservesDocumentAndChangesComputedPalette) {
+    using namespace Luminumbra::Client;
+    HiddenGlContext gl;
+    if (!gl.ready())
+        GTEST_SKIP() << gl.error();
+    Rml_UIManager ui(SourceRoot().string() + "/");
+    ui.Init(gl.window(), nullptr);
+    const ScopedUiShutdown shutdown(ui);
+    auto* doc = LoadDocumentAndFind(ui, "main_menu.rml", "main_menu");
+    ASSERT_NE(doc, nullptr);
+    auto* button = doc->GetElementById("new_world_btn");
+    ASSERT_NE(button, nullptr);
+    const auto version = ReadTextFile(SourceRoot() / "VERSION");
+    EXPECT_EQ(doc->GetElementById("version_label")->GetInnerRML(),
+              version.substr(0, version.find_first_of("\r\n")));
+    EXPECT_EQ(ui.CurrentTheme().id, "C");
+    std::set<int> colors;
+    for (const std::string id : {"B", "C", "A"}) {
+        ASSERT_TRUE(ui.SetThemeId(id));
+        ui.Update();
+        EXPECT_EQ(ui.GetContext()->GetDocument("main_menu"), doc);
+        EXPECT_TRUE(ui.GetContext()->IsThemeActive(id));
+        colors.insert(doc->GetComputedValues().color().green);
+        auto* title = doc->QuerySelector("h1");
+        ASSERT_NE(title, nullptr);
+        EXPECT_LT(Rml::ElementUtilities::GetStringWidth(title, "luminumbra"), 730);
+    }
+    EXPECT_EQ(colors.size(), 3u);
+    EXPECT_FALSE(ui.SetThemeId("unknown"));
+    EXPECT_EQ(ui.CurrentTheme().id, "A");
+    button->Click();
+    ui.Update();
+    EXPECT_TRUE(ui.GetContext()->GetDocument("world_creation")->IsClassSet("screen-enter"));
+    ASSERT_TRUE(ui.Back());
+    ui.Update();
+    EXPECT_TRUE(ui.GetContext()->GetDocument("main_menu")->IsClassSet("screen-return"));
+}
+
+TEST(UiSmokeTest, AccessibilityThemeMotionCheckpointAndToastLifetime) {
+    using namespace Luminumbra::Client;
+    HiddenGlContext gl;
+    if (!gl.ready())
+        GTEST_SKIP() << gl.error();
+    Rml_UIManager ui(SourceRoot().string() + "/");
+    auto config = luminumbra::core::SystemConfig::Defaults();
+    auto& user = config.user();
+    user.theme_id = "A";
+    SettingsBridge bridge;
+    bridge.GetThemeId = [&] {
+        return user.theme_id;
+    };
+    bridge.SetThemeId = [&](const auto& id) {
+        user.theme_id = id;
+    };
+    bridge.GetReducedMotion = [&] {
+        return user.reduced_motion;
+    };
+    bridge.SetReducedMotion = [&](bool value) {
+        user.reduced_motion = value;
+    };
+    bridge.Save = [] {
+        return true;
+    };
+    ui.SetSettingsBridge(std::move(bridge));
+    ui.Init(gl.window(), nullptr);
+    const ScopedUiShutdown shutdown(ui);
+    auto* menu = LoadDocumentAndFind(ui, "main_menu.rml", "main_menu");
+    ASSERT_NE(menu, nullptr);
+    EXPECT_EQ(ui.CurrentTheme().id, "A");
+    ClickAndUpdate(ui, menu->GetElementById("settings_btn"));
+    auto* doc = ui.GetContext()->GetDocument("settings");
+    ASSERT_NE(doc, nullptr);
+    ClickAndUpdate(ui, doc->GetElementById("tab_accessibility"));
+    const auto change = [&](const char* id, const char* value) {
+        SetControlValue(doc, id, value);
+        auto* element = doc->GetElementById(id);
+        ASSERT_NE(element, nullptr);
+        element->DispatchEvent(Rml::EventId::Change, {});
+        ui.Update();
+    };
+    change("setting_theme_id", "B");
+    EXPECT_EQ(ui.CurrentTheme().id, "B");
+    EXPECT_EQ(user.theme_id, "B");
+    change("setting_reduced_motion", "on");
+    EXPECT_TRUE(user.reduced_motion);
+    EXPECT_TRUE(doc->IsClassSet("reduced-motion"));
+    EXPECT_FALSE(doc->QuerySelector(".motes")->IsVisible());
+    ClickAndUpdate(ui, doc->GetElementById("apply_settings_btn"));
+    ClickAndUpdate(ui, doc->GetElementById("settings_defaults"));
+    EXPECT_EQ(user.theme_id, "C");
+    EXPECT_FALSE(user.reduced_motion);
+    ClickAndUpdate(ui, doc->GetElementById("settings_revert"));
+    EXPECT_EQ(user.theme_id, "B");
+    EXPECT_TRUE(user.reduced_motion);
+    ASSERT_TRUE(ui.Back());
+    ui.Update();
+    menu = ui.GetContext()->GetDocument("main_menu");
+    ASSERT_NE(menu, nullptr);
+    EXPECT_FALSE(menu->IsClassSet("screen-return"));
+    presentation_clock().set_capture_tick(0, 60);
+    ui.ShowMessage("Settings saved");
+    ui.Update();
+    EXPECT_TRUE(menu->GetElementById("notification")->IsVisible());
+    presentation_clock().set_capture_tick(480, 60);
+    ui.Update();
+    EXPECT_FALSE(menu->GetElementById("notification")->IsVisible());
+    presentation_clock().use_wall_clock();
+}
+
+TEST(UiSmokeTest, LargePhotoReadoutsFitLiveLensRange) {
+    using namespace Luminumbra::Client;
+    HiddenGlContext gl(800, 600);
+    if (!gl.ready())
+        GTEST_SKIP() << gl.error();
+    Rml_UIManager ui(SourceRoot().string() + "/");
+    SettingsBridge bridge;
+    bridge.GetTextScale = [] {
+        return 1.5f;
+    };
+    ui.SetSettingsBridge(std::move(bridge));
+    ui.Init(gl.window(), nullptr);
+    const ScopedUiShutdown shutdown(ui);
+    auto* doc = LoadDocumentAndFind(ui, "photo_mode.rml", "photo_mode");
+    ASSERT_NE(doc, nullptr);
+    // Exercise the longest live values, including the under/overexposure note.
+    const auto fits = [&](const char* id, const Rml::String& value) {
+        auto* field = doc->GetElementById(id);
+        ASSERT_NE(field, nullptr);
+        field->SetInnerRML(value);
+        ui.Update();
+        EXPECT_LE(Rml::ElementUtilities::GetStringWidth(field, value), field->GetClientWidth())
+            << id << " " << value;
+    };
+    fits("ro_aperture", "f/32.0");
+    fits("ro_shutter", "1/4000");
+    fits("ro_iso", "ISO 25600");
+    fits("ro_ev", "-22.8 EV bright");
+    fits("ro_tod", "midday");
+    fits("ro_weather", "storm");
+}
+
+class ThemeCReview : public testing::TestWithParam<std::pair<int, int>> {};
+TEST_P(ThemeCReview, DISABLED_Capture) {
+    const auto [w, h] = GetParam();
+    for (float scale : {1.0f, 1.5f}) {
+        SCOPED_TRACE(scale);
+        CaptureTheme("C", w, h, scale);
+    }
+    Luminumbra::Client::presentation_clock().use_wall_clock();
+}
+INSTANTIATE_TEST_SUITE_P(Ui,
+                         ThemeCReview,
+                         testing::Values(std::pair{800, 600},
+                                         std::pair{1280, 720},
+                                         std::pair{1920, 1080},
+                                         std::pair{2560, 1440}));
+
+TEST(UiSmokeTest, DISABLED_ThemeMockups) {
+    for (const std::string theme : {"A", "B", "C"}) {
+        SCOPED_TRACE(theme);
+        CaptureTheme(theme, 1280, 720);
+        CaptureTheme(theme, 800, 600);
+        CaptureTheme(theme, 2560, 1440);
+    }
+    Luminumbra::Client::presentation_clock().use_wall_clock();
 }
 
 TEST(UiLayoutCollection, ImGuiWindowsUseDisplayOrderAndFramebufferScaleWithoutGl) {
@@ -2907,11 +3413,26 @@ TEST(WorldgenOverrideTest, MenuImageSourcesResolveToExistingTga) {
     const fs::path root = SourceRoot();
     const std::regex img_regex(R"(<img[^>]*src\s*=\s*\"([^\"]+)\")", std::regex::icase);
     int checked = 0;
-    for (const char* doc : {"world_selection.rml", "gallery.rml"}) {
+    for (const char* doc : {"codex.rml",
+                            "photo_mode.rml",
+                            "world_selection.rml",
+                            "gallery.rml",
+                            "world_creation.rml",
+                            "main_menu.rml",
+                            "pause.rml",
+                            "settings.rml",
+                            "hud.rml"}) {
         const std::string rml = ReadTextFile(root / "data/ui" / doc);
         ASSERT_FALSE(rml.empty()) << doc;
         for (std::sregex_iterator it(rml.begin(), rml.end(), img_regex), end; it != end; ++it) {
             const std::string src = (*it)[1].str();
+            if (src.starts_with("glyph-") || src.starts_with("film-")) {
+                using namespace Luminumbra::Client::UiTexture;
+                const auto image = Mask(src);
+                EXPECT_FALSE(image.pixels.empty()) << src;
+                EXPECT_EQ(image.pixels.size(), RgbaByteCount(image.width, image.height));
+                continue;
+            }
             const fs::path resolved = root / "data/ui" / src;
             EXPECT_TRUE(fs::exists(resolved)) << doc << " <img src> does not resolve: " << src;
             EXPECT_EQ(fs::path(src).extension(), ".tga") << "RmlUi images must be TGA: " << src;
