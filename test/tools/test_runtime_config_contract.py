@@ -1570,7 +1570,7 @@ class RuntimeConfigSourceContract(unittest.TestCase):
         # The worker callback keeps ownership across all phases and early returns.
         self.assertEqual(sequence[:ownership].count("{") - sequence[:ownership].count("}"), 2)
         for capture in ("quiesce_streaming_jobs_for_save();", "BuildPlantEntitySnapshot(m_registry)",
-                        "state.dirty_chunk_ids()"):
+                        "state.dirty_chunk_ids("):
             self.assertLess(sequence.index(capture), ownership)
         for operation in ("ClockConfigurationCompatible(save_dir)",
                           "validate_save(save_dir)",
