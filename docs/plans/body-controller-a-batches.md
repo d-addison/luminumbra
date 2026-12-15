@@ -795,6 +795,11 @@ immediate safe AI takeover on mounted disconnect. The issue plan's request
 to resolve these is stale. Keep them fixed. The following are proposals
 for gaps in the contracts, pending owner review.
 
+**Owner decisions, 2026-12-15.** The owner accepted all eight proposed
+rulings below (Q1–Q8) as written. Wave 1 (A1.1, A2.1, A3.1) starts now,
+ahead of v0.3.3. Session integration, the revision bump and the cutover
+keep their existing gates.
+
 | Question | Proposed ruling and affected work |
 | --- | --- |
 | Q1. How are edge payloads, command capacity and rollover encoded? | A1.1/A7.1 use explicit u8 namespace and verb/sector tags, i16 axes excluding −32768, i16 look deltas clamped to ±30° per tick and bounded optional target/seat fields. Encode tick, command and edge identity separately. Reject excess by byte **or** edge cap with explicit disposition. Renew epoch before sequence reuse. Apply 256 bytes per logical command, bound the three-record envelope separately. |
