@@ -232,10 +232,10 @@ landing. Never reserve a future revision number in advance.
 ### S1 • Transfer catalogue items and container contents
 
 - **Depends on** P1, D1, M1.
-- **Scope** Bind item types to parts, transfer ground identities into hands, slots and sockets, check lock and lid, stack compatibility, volume, weight and nesting, and update mass on consumption and spill.
+- **Scope** Bind item types to parts, transfer ground identities into hands, slots and sockets, check lock and lid, stack compatibility, volume, weight and nesting, and update mass on consumption and spill. Let AI scavengers claim long-untouched loose salvage, through the same custody transactions, into their inventories or settlement stock, so it resurfaces later as trade, loot or crafted goods. Never scavenge owned, occupied or supporting items.
 - **Areas** `common/game/ItemCatalogue.*` adapter, `common/world/GroundObjectStore.*`, component inventory, transaction and server command tests.
 - **Detector** `SingleCustodian` reconciles per-item ownership, conservation, parent cycles and expected revisions.
-- **Red** Race two looters, replay a successful transfer, create a nested cycle, lose a partial portion or overflow a spill target.
+- **Red** Race two looters, race a scavenger against a player, replay a successful transfer, create a nested cycle, lose a partial portion or overflow a spill target.
 - **Green** Exactly one actor obtains the item. Reject stale commands, preserve portion and total mass, and restore every retained item after reopening a broken container.
 - **Revision** Save for inventories and custody, Rules for transfers. Preserve legacy drop bytes unless separately versioned.
 
