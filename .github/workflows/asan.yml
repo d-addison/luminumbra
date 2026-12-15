@@ -162,11 +162,9 @@ jobs:
         if: github.event_name == 'workflow_dispatch' && inputs.qualification_capture
         run: python tools/ci/qualification_capture.py preflight --lane asan --expected-sha "$QUALIFICATION_EXPECTED_SHA"
       - name: Install build and test dependencies
-        run: |
-          tools/ci/apt_install.sh \
-            build-essential ccache cmake extra-cmake-modules libfreetype6-dev libgl1-mesa-dev \
-            libglu1-mesa-dev libwayland-dev libxkbcommon-dev ninja-build pkg-config \
-            python3-numpy python3-pil wayland-protocols xauth xorg-dev xvfb
+        uses: ./tools/ci/packages
+        with:
+          list: apt/build.txt
       - name: Disable compiler cache for qualification captures
         if: github.event_name == 'workflow_dispatch' && inputs.qualification_capture
         run: echo "CCACHE_DISABLE=1" >> "$GITHUB_ENV"
@@ -180,12 +178,16 @@ jobs:
           restore-keys: |
             linux-x64-gcc-asan-ccache-${{ hashFiles('CMakeLists.txt', 'CMakePresets.json', 'cmake/**/*.cmake', 'src/**/*.cmake', 'test/CMakeLists.txt', 'tools/CMakeLists.txt', 'vendor/CMakeLists.txt') }}-
             linux-x64-gcc-asan-ccache-
+      - name: Stage pinned CMake dependencies
+        uses: ./tools/ci/sources
+        with:
+          profile: core
       - name: Prepare fresh RmlUi build root
         run: python3 -I -B tools/ci/rmlui_source.py init --root build/debug-asan
       - name: Configure
         id: configure
         run: >-
-          cmake --preset debug-asan "-DPython3_EXECUTABLE=$(python3 -I -B -c 'import sys; print(sys.executable)')" -DCMAKE_C_COMPILER_LAUNCHER=ccache
+          cmake --preset debug-asan "-DPython3_EXECUTABLE=$(python3 -I -B -c 'import sys; print(sys.executable)')" -DCMAKE_C_COMPILER_LAUNCHER=ccache -C scratch/offline-init.cmake
           -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
       - name: Reset compiler cache statistics
         if: ${{ always() && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) && (github.event_name != 'workflow_dispatch' || inputs.qualification_capture != true) }}

@@ -46,13 +46,15 @@ def safe_path(value):
     return value
 
 
-def read_tree(root):
-    """Read at most 4096 entries; POSIX traversal uses pinned directory handles."""
+def read_tree(root, *, identities=None):
+    """Read at most 4096 entries, optionally collecting pinned POSIX identities."""
     files = {}
     total = 0
     visited = 0
     flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
     descriptor_walk = os.scandir in os.supports_fd and os.open in os.supports_dir_fd
+    if identities is not None and not descriptor_walk:
+        raise ValueError("native identities require descriptor traversal")
 
     def walk(directory, prefix, depth):
         nonlocal total, visited
@@ -68,6 +70,8 @@ def read_tree(root):
                     descriptor = os.open(entry.name, flags, dir_fd=directory)
                     try:
                         info = os.fstat(descriptor)
+                        if identities is not None:
+                            identities[name] = (info.st_dev, info.st_ino)
                         if stat.S_ISDIR(info.st_mode):
                             walk(descriptor, name + "/", depth + 1)
                             continue
@@ -93,6 +97,9 @@ def read_tree(root):
     if descriptor_walk:
         descriptor = os.open(root, flags | os.O_DIRECTORY)
         try:
+            if identities is not None:
+                info = os.fstat(descriptor)
+                identities[""] = (info.st_dev, info.st_ino)
             walk(descriptor, "", 0)
         finally:
             os.close(descriptor)
@@ -149,11 +156,16 @@ def _images(events, upto=None):
         pair = (int(event["dev"]), int(event["ino"]))
         return (*pair, generations.get(pair, 0))
 
-    def image():
+    def image(identities=None):
         output = {}
         total = 0
         visited = set()
         walked = 0
+
+        def remember(name, key):
+            if identities is not None:
+                # A reused inode cannot stand in for the earlier durable object.
+                identities[name] = key[:2] if key[2] == generations.get(key[:2], 0) else None
 
         def walk(key, prefix, depth):
             nonlocal total, walked
@@ -165,6 +177,7 @@ def _images(events, upto=None):
                 if walked > 4096:
                     raise ValueError("durable traversal exceeds 4096 entries")
                 path = safe_path(prefix + name)
+                remember(path, child)
                 if kind == "dir":
                     walk(child, path + "/", depth + 1)
                 elif kind == "file":
@@ -177,6 +190,7 @@ def _images(events, upto=None):
                     raise ValueError("durable image limit")
             visited.remove(key)
         if root is not None:
+            remember("", root)
             walk(root, "", 0)
         return output
 
@@ -218,13 +232,13 @@ def _images(events, upto=None):
         yield event["seq"], image
 
 
-def durable_image(events, upto=None):
-    """Return the regular-file tree durable at the inclusive event prefix."""
+def durable_image(events, upto=None, *, identities=None):
+    """Return durable bytes and optionally bind each name, including empty directories."""
     result = {}
     for _, current in _images(events, upto):
         # Only the tail needs to be walked for this API.
         result = current
-    return result() if callable(result) else result
+    return result(identities) if callable(result) else result
 
 
 def first_durable_sequence(events, member_path, final_bytes, after=0):

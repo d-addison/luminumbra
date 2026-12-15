@@ -44,7 +44,7 @@ FLOOR_FAILURE_EXIT = 4
 QUALIFICATION_NAME = 'qualification.json'
 LOCK_NAME = '.qualification.lock'
 BUILD_SCHEMA = 'luminumbra.performance_build.v1'
-EXPANDED_REASON = 'requires far_coverage evidence from the far-world runtime workstream'
+EXPANDED_REASON = 'requires a verified v0.3.4 acceptance receipt'
 REFRESH_TEXT = re.compile(r'[0-9]{1,4}')
 RUNTIME_SENTINELS = ('res/shaders/g_buffer.vert', 'data/audio/music.bank.json',
                      'worlds/atlas/presets/default.json')
@@ -487,7 +487,13 @@ def load_build_manifest(path):
             raise ValueError('client must contain a lowercase SHA-256 in client.sha256')
         if runner.file_sha256(path) != before:
             raise ValueError('manifest changed while being read')
-        return {'sha256': before, 'client_sha256': client['sha256']}
+        identity = {'sha256': before, 'client_sha256': client['sha256']}
+        if 'revision' in document:
+            revision = document['revision']
+            if not isinstance(revision, str) or re.fullmatch(r'[0-9a-f]{40}', revision) is None:
+                raise ValueError('revision must be a full lowercase commit SHA')
+            identity['revision'] = revision
+        return identity
     except (OSError, ValueError, UnicodeError) as error:
         raise UsageError(f'--build-manifest: {error}') from error
 
@@ -612,6 +618,8 @@ def run_client_process(command, *, client, build_manifest, systems_config,
                     build_manifest['client_sha256'],
                     'build_manifest_sha256': None if build_manifest is None else
                     build_manifest['sha256']}
+    if build_manifest is not None and 'revision' in build_manifest:
+        identity.update(build_revision=build_manifest['revision'], systems_config_sha256=config_sha256)
     errors = []
 
     def finalize_receipt():
@@ -1098,6 +1106,45 @@ def parse_declarations(values, matrix):
             raise UsageError(f'--declare-refresh {value!r}: hz must be an integer 1..1000')
         declared[display_id] = int(hz_text)
     return declared
+
+
+def verify_render_results(document, revision, approval):
+    """Reconcile retained runner cells with the canonical render floor."""
+    if (not isinstance(document, dict) or document.get('schema') != SCHEMA
+            or document.get('partial') is not False or document.get('render_floor_qualified') is not True):
+        raise ValueError('render_floor_unqualified')
+    results = document.get('cells')
+    expected = canonical_cell_ids()
+    if (not isinstance(results, list) or len(results) != len(expected)
+            or {cell['id'] for cell in results} != expected):
+        raise ValueError('incomplete_render_matrix')
+    for cell in results:
+        if cell['state'] == 'unevaluated':
+            raise ValueError(f"unevaluated_render_cell: {cell['id']}")
+        if cell['state'] != 'pass' or cell.get('reason') is not None:
+            raise ValueError(f"unqualified_render_cell: {cell['id']}")
+        verdict = cell['verdict']
+        floor = verdict['floor']
+        p99 = floor.get('p99_ms')
+        if (floor.get('limit_ms') != render_budget.FLOOR_MS or not finite(p99)
+                or not 0 <= p99 <= render_budget.FLOOR_MS
+                or p99 != cell['distribution']['frame_wall_ms']['p99']):
+            raise ValueError(f"render_floor_mismatch: {cell['id']}")
+        client = cell.get('client') or {}
+        if client.get('build_revision') != revision:
+            raise ValueError(f"stale_revision: render cell {cell['id']}")
+        if any(client.get(key) != approval[approved] for key, approved in (
+                ('sha256', 'client_sha256'), ('build_manifest_sha256', 'build_manifest_sha256'),
+                ('systems_config_sha256', 'systems_config_sha256'))):
+            raise ValueError(f"render_build_identity_mismatch: {cell['id']}")
+    matrix = matrix_lib.load_matrix(planner.DEFAULT_MATRIX)
+    declarations = parse_declarations(
+        [f'{display}={hz}' for display, hz in document['declared_refresh'].items()], matrix)
+    checked = aggregate(matrix, results, partial=False, declared_refresh=declarations,
+                        preset=document['graphics_preset'])
+    if not checked['render_floor_qualified'] or any(document.get(key) != checked[key] for key in (
+            'matrix', 'matrix_schema', 'qualified_renderer', 'summary', 'displays')):
+        raise ValueError('render_results_mismatch')
 
 
 def exit_code(summary):

@@ -9,7 +9,7 @@ import os
 import struct
 import sys
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Callable, Iterable
 
 
 GLB_MAGIC = b"glTF"
@@ -674,6 +674,15 @@ class Validator:
                         joint=node if isinstance(node, int) else None,
                     )
 
+    def read_accessor(self, index: int) -> list[tuple[float | int, ...]]:
+        """Return decoded lanes for profile readback, sharing the validation cache."""
+        if type(index) is not int or not 0 <= index < len(self.document["accessors"]):
+            raise GlbError(f"invalid accessor index {index}")
+        values = self._decode_accessor(index, None, None, "readback")
+        if values is None:
+            raise GlbError(f"cannot decode accessor {index}")
+        return values
+
     def _decode_accessor(
         self, index: int, mesh: int | None, primitive: int | None, attribute: str
     ) -> list[tuple[float | int, ...]] | None:
@@ -756,7 +765,13 @@ class Validator:
 
 
 def parse_glb(path: Path) -> tuple[dict[str, Any], bytes]:
-    data = path.read_bytes()
+    return parse_glb_bytes(path.read_bytes())
+
+
+def parse_glb_bytes(
+    data: bytes, *, json_loader: Callable[[str], Any] = json.loads
+) -> tuple[dict[str, Any], bytes]:
+    """Parse the same immutable bytes used for a file digest."""
     if len(data) < 12:
         raise GlbError("file is shorter than the GLB header")
     magic, version, declared_length = struct.unpack_from("<4sII", data, 0)
@@ -784,7 +799,7 @@ def parse_glb(path: Path) -> tuple[dict[str, Any], bytes]:
     if sum(1 for chunk_type, _ in chunks if chunk_type == JSON_CHUNK) != 1:
         raise GlbError("GLB must contain exactly one JSON chunk")
     try:
-        document = json.loads(chunks[0][1].decode("utf-8").rstrip(" \t\r\n\0"))
+        document = json_loader(chunks[0][1].decode("utf-8").rstrip(" \t\r\n\0"))
     except (UnicodeDecodeError, json.JSONDecodeError) as error:
         raise GlbError(f"invalid GLB JSON chunk: {error}") from error
     if not isinstance(document, dict):

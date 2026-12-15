@@ -50,6 +50,23 @@ def _json(data):
                       parse_constant=lambda value: (_ for _ in ()).throw(ValueError(value)))
 
 
+def worker_result(data):
+    """Reject incomplete or ambiguous phase records before interpreting a fault."""
+    record = _json(data)
+    if (not isinstance(record, dict)
+            or record.get("mode") not in ("inspect", "seed", "mutate", "recover")
+            or record.get("recovery_identity") not in ("path", "native-device-inode")
+            or record.get("RecoveryOutcome") not in (
+                "NothingToDo", "DiscardedStale", "RolledBack", "Failed", "RetainedIncomplete")
+            or any(type(record.get(key)) is not bool
+                   for key in ("success", "fault_armed", "journal_present"))
+            or any(not isinstance(record.get(key), list)
+                   or not all(isinstance(value, str) for value in record[key])
+                   for key in ("errors", "steps"))):
+        raise ValueError("malformed worker result")
+    return record
+
+
 def index_check(image):
     if INDEX not in image:
         return

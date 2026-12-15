@@ -3,7 +3,7 @@
 #include "world/StreamingBounds.h"
 
 #include "../../../include/luminumbra/core/Types.h"
-#include "../ai/CreatureBrainSystem.h"        // ai::EcologyTuning (data-driven brain tuning, )
+#include "../ai/CreatureBrainSystem.h" // ai::EcologyTuning (data-driven brain tuning, )
 #include "../ai/CreatureCoarse.h"
 #include "../ai/CreatureReproductionSystem.h" // ai::ReproductionTuning
 #include "../ai/ForagingSystem.h"             // ai::ForagingParams
@@ -1008,6 +1008,21 @@ private:
                                             m_numericSeed,
                                             m_jobSystem,
                                             m_regionCompletedWork);
+    }
+    // Collects controller continuations only while persistent regions are owned.
+    std::vector<entt::entity>
+    PrepareCreatureControllersWhen(bool persistent,
+                                   const luminumbra::ai::CreatureTickAdmission* admission) {
+        return persistent ? PrepareCreatureControllers(*admission) : std::vector<entt::entity>{};
+    }
+    // Steps coarse creatures only while persistent regions are owned; a no-op otherwise.
+    void AdvanceCoarseCreaturesWhen(bool persistent,
+                                    luminumbra::ai::CreatureTickAdmission* admission) {
+        if (persistent)
+            AdvanceCoarseCreatures(*admission);
+    }
+    const luminumbra::ai::DistantPolicy* CreatureDistantPolicy(bool persistent) const {
+        return persistent ? m_distantPolicy.get() : nullptr;
     }
     ActiveRegionLedger* CreatureRegionLedger(bool persistent) {
         return persistent ? &m_activeRegionLedger : nullptr;

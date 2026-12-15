@@ -333,12 +333,15 @@ The same string continues through protocol-v4 Hello, replay-header-v3 (or v4 for
 elided diagnostic suffixes), server modes and NetworkedSessionDriver. Hello v4
 appends negotiated lockstep admission limits; the configuration identity encoding
 and complete replay layout are unchanged. Earlier JSON-only identities will
-mismatch the expanded identity and refuse admission/verification. The existing
-content-mismatch diagnostics apply; lockstep and replay explicitly identify
-`preset/species` content. Binding species introduces no additional identity field
-or wire version.
-The older numeric replay `preset_hash` remains name
-provenance only; admission and verification require `preset_content_hash` as well.
+mismatch the expanded identity and refuse admission/verification.
+
+Lockstep, replication and replay compare the full `preset_content_hash` captured
+by the session. The numeric replay `preset_hash` identifies the preset name only.
+If the configuration matches but neither supported preset resolution matches the
+recorded content, replay refuses before creating the world with
+`ConfigurationRefusal::SimulationContentIdentityMismatch` and logs
+`simulation content identity mismatch`. The boot check also requires the
+recorded identity so a dependency edit after preflight cannot enter playback.
 
 The GNS and Steam transports are optional and disabled by default. Both use the
 unconditionally compiled `Luminumbra::Net` replication admission gate from issue #278.

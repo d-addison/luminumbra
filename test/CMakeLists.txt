@@ -359,6 +359,7 @@ add_executable(common_tests
     rendering/FarVolumeUpload_test.cpp
     rendering/FarVolumeGpuBackend_test.cpp
     rendering/FarVolumeResidency_test.cpp
+    rendering/FarWorldDrift_test.cpp
     rendering/FarWorldReplay_test.cpp
     rendering/FarWorldDiagnostics_test.cpp
     rendering/FarWorldSessionController_test.cpp
@@ -606,7 +607,7 @@ target_link_libraries(game_assets_test PRIVATE gtest_main nlohmann_json)
 set(kit_fixture_dir "${CMAKE_CURRENT_BINARY_DIR}/world-content")
 set(kit_fixture_script "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/world_content/make_glbs.py")
 add_custom_command(
-    OUTPUT "${kit_fixture_dir}/near.glb" "${kit_fixture_dir}/far.glb"
+    OUTPUT "${kit_fixture_dir}/near.glb" "${kit_fixture_dir}/far.glb" "${kit_fixture_dir}/readback.glb"
     COMMAND "${Python3_EXECUTABLE}" -B "${kit_fixture_script}" "${kit_fixture_dir}"
     DEPENDS "${kit_fixture_script}" "${CMAKE_SOURCE_DIR}/tools/blender/fixtures/make_fixtures.py"
             "${CMAKE_SOURCE_DIR}/tools/blender/validate_glb.py"
@@ -615,13 +616,16 @@ add_executable(world_content_kit_test
     client/world_content_kit_test.cpp
     ../src/luminumbra_client/app/WorldContentKit.cpp
     ../src/luminumbra_common/authoring/PrefabDigest.cpp
-    "${kit_fixture_dir}/near.glb" "${kit_fixture_dir}/far.glb")
+    "${kit_fixture_dir}/near.glb" "${kit_fixture_dir}/far.glb" "${kit_fixture_dir}/readback.glb")
 target_compile_definitions(world_content_kit_test PRIVATE
     LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}" KIT_FIXTURE_DIR="${kit_fixture_dir}")
 target_include_directories(world_content_kit_test PRIVATE ../src)
+target_include_directories(world_content_kit_test SYSTEM PRIVATE ../vendor/cgltf)
 target_link_libraries(world_content_kit_test PRIVATE gtest_main nlohmann_json)
 luminumbra_configure_first_party_target(world_content_kit_test)
 add_test(NAME WorldContentKit COMMAND world_content_kit_test)
+add_test(NAME BlenderExportParityPython COMMAND "${Python3_EXECUTABLE}" -B
+    ${CMAKE_SOURCE_DIR}/tools/blender/test_check_export_parity.py)
 
 # Tree LOD selection remains independent of content acquisition.
 # under test (src/luminumbra_client/rendering/TreeLod.h) is OpenGL-free pure logic,
@@ -821,7 +825,7 @@ add_executable(world_anomaly_sweep_test
 )
 target_include_directories(world_anomaly_sweep_test PRIVATE ../src ../src/luminumbra_client)
 target_link_libraries(world_anomaly_sweep_test PRIVATE
-    gtest_main luminumbra_common world_dressing_test_support)
+    gtest_main world_anomaly_checks world_dressing_test_support)
 target_compile_definitions(world_anomaly_sweep_test PRIVATE
     LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}"
     LUMINUMBRA_WORLD_ANOMALY_SWEEP_NO_MAIN)
@@ -3812,6 +3816,19 @@ add_test(NAME RecoveryQualificationRunnerContract
     COMMAND "${Python3_EXECUTABLE}" -I -B
         "${CMAKE_SOURCE_DIR}/tools/persistence/test_recovery_qualification_runner.py")
 set_tests_properties(RecoveryQualificationRunnerContract PROPERTIES LABELS "persistence;tools" TIMEOUT 60)
+
+# The worker requires an isolated cell and its LD_PRELOAD observer. Register
+# through the runner so an unconfigured gtest cannot report a vacuous pass.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT LUMINUMBRA_ENABLE_ASAN)
+    add_executable(recovery_qualification_worker persistence/recovery_qualification_worker.cpp)
+    target_link_libraries(recovery_qualification_worker PRIVATE gtest_main luminumbra_common)
+    luminumbra_configure_first_party_target(recovery_qualification_worker)
+    add_test(NAME RecoveryQualificationWorker.Run
+        COMMAND "${Python3_EXECUTABLE}" -I -B
+            "${CMAKE_SOURCE_DIR}/test/persistence/test_recovery_qualification_worker.py"
+            "$<TARGET_FILE:recovery_qualification_worker>")
+    set_tests_properties(RecoveryQualificationWorker.Run PROPERTIES LABELS "persistence" TIMEOUT 60)
+endif()
 
 
 # GPU tracer micro-profile. Manual/GPU — needs a real GL context and a
