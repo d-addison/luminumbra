@@ -105,14 +105,16 @@ TEST_F(WaterfallWorld, EveryDetectedLipAndLandingMeetsTheMesh) {
         const auto pool = (vertex(6) + vertex(8)) * 0.5f;
         const auto top = MeshHeight(w, site.crest);
         const auto bottom = MeshHeight(w, site.foot);
-        ASSERT_TRUE(top);
-        ASSERT_TRUE(bottom);
+        ASSERT_TRUE(top.has_value());
+        ASSERT_TRUE(bottom.has_value());
+        const float top_y = top.value_or(0.0f);
+        const float bottom_y = bottom.value_or(0.0f);
         EXPECT_NEAR(crest.x, site.crest.x, 0.001f);
         EXPECT_NEAR(crest.z, site.crest.z, 0.001f);
         EXPECT_NEAR(foot.x, site.foot.x, 0.001f);
         EXPECT_NEAR(foot.z, site.foot.z, 0.001f);
-        EXPECT_NEAR(crest.y, *top, 0.15f);
-        EXPECT_NEAR(foot.y, *bottom, 0.15f);
+        EXPECT_NEAR(crest.y, top_y, 0.15f);
+        EXPECT_NEAR(foot.y, bottom_y, 0.15f);
         EXPECT_NEAR(glm::length(pool - foot - Vec3(0, 0.10f, 0)), 0.0f, 0.001f);
 
         ASSERT_TRUE(AdvanceSurveyWater(session, site.crest));
@@ -123,9 +125,9 @@ TEST_F(WaterfallWorld, EveryDetectedLipAndLandingMeetsTheMesh) {
             {"site", i},
             {"surveyed", surveyed},
             {"crest", {crest.x, crest.y, crest.z}},
-            {"crest_mesh_y", *top},
+            {"crest_mesh_y", top_y},
             {"foot", {foot.x, foot.y, foot.z}},
-            {"foot_mesh_y", *bottom},
+            {"foot_mesh_y", bottom_y},
             {"generated_depth_m", site.crest.y - w.GetTerrainHeightAt(crest.x, crest.z)},
             {"river_influence", w.RiverInfluenceAt(crest.x, crest.z)},
             {"lake_outlet", site.lake_outlet},
@@ -171,12 +173,13 @@ TEST_F(WaterfallWorld, LakeHasLiveWaterAfterSurvey) {
     ASSERT_TRUE(AdvanceSurveyWater(session, lake));
     w.wait_for_streaming_jobs();
     ASSERT_EQ(session.GetSimulationTickCount() - before, static_cast<unsigned>(kSurveyWaterTicks));
-    const auto cell = LiveWaterCellAt(w, lake);
-    ASSERT_TRUE(cell);
-    EXPECT_GT(cell->depth_mm, 0);
-    EXPECT_EQ(Column(w, lake).at("depth_mm"), cell->depth_mm);
+    const auto live = LiveWaterCellAt(w, lake);
+    ASSERT_TRUE(live.has_value());
+    const auto cell = live.value_or(decltype(live)::value_type{});
+    EXPECT_GT(cell.depth_mm, 0);
+    EXPECT_EQ(Column(w, lake).at("depth_mm"), cell.depth_mm);
     std::cout << "Survey lake (" << lake.x << ", " << lake.y << ", " << lake.z
               << ") generated_m=" << depth << " grid_before=" << unticked.has_value()
-              << " live_mm=" << cell->depth_mm << '\n';
+              << " live_mm=" << cell.depth_mm << '\n';
 }
 } // namespace
