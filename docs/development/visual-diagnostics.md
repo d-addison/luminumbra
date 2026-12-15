@@ -1354,26 +1354,109 @@ the frame JSON). Every flag blocks under `--strict`.
 | Flag | Defect | Runs when | Threshold state |
 | --- | --- | --- | --- |
 | `EDGE_BLACK_WEDGE` | near-black region touching the frame edge | always | native constants copied from the frame-health check |
-| `BRIGHT_SPECKS` | isolated bright dots | dry weather only | native constants; red on two committed real capture crops |
-| `SNOW_RAIN_STREAKS` | elongated thin streaks under snow | weather snow, no rain | provisional |
+| `BRIGHT_SPECKS` | isolated bright dots | dry weather only | native constants, one flagged and one clean native sky crop |
+| `SNOW_RAIN_STREAKS` | thin falling streaks under snow | snow without rain or storm | provisional |
 | `DUSK_FOG_WEDGE` | large hard-edged triangular dark region in lit ground or fog | sun elevation -6 to 12 degrees | provisional |
 | `CANOPY_SHADOW_ORANGE` | shadows markedly warmer than the lit ground | sun elevation at least 20 degrees, not storm | provisional |
 
-Provisional thresholds sit with headroom between synthetic defect fixtures and
-synthetic clean and hard-negative fixtures (soft vignette, round blob, thin
-trunks, cool or neutral shade, snowflakes). They have no native recapture yet.
-The first native recapture of each defect is the calibration step: retune
-`THRESHOLDS` only together with a fixture in `tools/test_frame_defects.py`. Known
-limits: dark soil under a canopy can mimic orange shade, and the fog wedge
-detector assumes a lit ground band in the lower frame. Sun elevation comes from
-the sweep label or the capture's solar time (0 is noon, 0.25 is dusk, 0.5 is
-midnight); a frame with no known sun elevation skips the sun-gated detectors.
+The detectors use display luma in [0, 1]. Box averaging reduces the image by
+`max(1, floor((height + 400) / 800))` along each axis. Densities use megapixels
+at that scale. The two shadow checks halve both dimensions again if the
+result is at least 600 pixels tall. Boxes use inclusive source pixel coordinates.
+
+- **Floating dots** require at least 8 isolated components per megapixel.
+  Each contains at most 36 eight-connected pixels with luma at least 0.60
+  and contrast at least 0.25 above the surrounding 3–5 pixel square ring.
+  Ring standard deviation must be at most 0.05. Time-lapses require zero
+  weather, rain and storm intensities and zero live precipitation particles.
+  Older manifests lack the particle count and use intensities alone.
+- **Snow streaks** require at least 60 falling streaks per megapixel. Each
+  has 4–600 eight-connected pixels at least 0.06 above the ring mean,
+  ring standard deviation at most 0.08, principal length at least 8 pixels,
+  aspect ratio at least 3.5 and tilt within 35 degrees of vertical.
+- **Dusk fog wedges** are connected shadows in the lower 60% of the frame.
+  Luma must be below 55% of a lit row median of at least 0.08. The shadow
+  must cover 1.2% of the frame and span at least 12% of its height and
+  6% of its width. The fitted width must change by at least half the widest
+  row with R² at least 0.90. The median luma step across visible edges
+  must reach 0.12 using three pixels on each side.
+- **Canopy shadows** require luma at least 0.04 and below 60% of the local
+  mean within 18% of frame height. Shade must fill a square of radius 1.1%
+  of frame height. Orange-brown pixels have red above green above blue and
+  a warmth score `(R-B)/(R+B)` at least 0.10 above the nearby lit average.
+  They must cover at least 0.5% of the frame and half the qualifying shade.
+
+`tools/test_frame_defects.py` generates the synthetic fixtures and checks both
+native crops in `tools/testdata/frame_defects/`. Retune provisional thresholds
+with native recaptures and a matching fixture. Dark soil can mimic orange
+shade. A capture must show lit fog or canopy shade to test those defects.
+Unknown sun elevation skips both shadow checks. Solar time 0 is noon,
+0.25 is dusk and 0.5 is midnight. The client accepts `--timelapse-tod dusk`
+and the scene critique accepts `--time-of-day dusk`. Use numeric
+`"time_of_day": 0.25` in client scene JSON.
 
 `frame_defects.py compare A.json B.json` reports the edge-wedge bounding-box
 overlap per frame between two time-lapse analyses, so a wedge that keeps the same
 shape in a depth or normal debug view can be told apart from a shading-only one.
 `visual_critique.py scene <image> --config scene.json --strict` checks one
 scene capture with the weather and solar time from its config.
+
+#### Native recapture for pixel defects
+
+Use a fresh output directory on a native graphics host. The paired runs
+change only live terrain frustum culling for camera and shadow submissions.
+`--no-terrain-culling` preserves mesh residency, far terrain selection and
+GPU face culling. Verify `render_settings.terrain_culling` in each manifest.
+The time-lapse records the native verdict separately from the offline checks.
+Run the critique for both captures even if a verdict flags a defect.
+
+```bash
+client=build/release/bin/luminumbra_client_app
+out=$(mktemp -d)
+common=(--hidden-window --no-audio --no-ui --auto-create-world --auto-enter-world --world-preset default)
+for mode in normal uncull; do
+  extra=()
+  if [ "$mode" = uncull ]; then extra=(--no-terrain-culling); fi
+  "$client" "${common[@]}" "${extra[@]}" --save-root "$out/$mode-saves" \
+    --timelapse-frames 97 --timelapse-tod dusk --timelapse-daystep 0.0104166667 \
+    --timelapse-ticks 60 --timelapse-weather clear --timelapse-dir "$out/$mode" \
+    --verdict-out "$out/$mode-verdict.json"
+  python3 -B tools/timelapse_critique.py analyze "$out/$mode" --strict \
+    --verdict "$out/$mode-verdict.json" --json "$out/$mode.json"
+done
+python3 -B tools/frame_defects.py compare "$out/normal.json" "$out/uncull.json"
+```
+
+The comparison reports the separate black screen-edge wedge. Inspect
+`dusk_fog_wedge` and `canopy_shadow` in the per-frame JSON for fog and shade.
+The `--timelapse-weather` option accepts only `clear`. For stills, use the
+matrix's dry and snow scenes and derive two identical fog views at dusk.
+Check that the ground view includes canopy shade and the elevated view
+shows lit fog. Adjust the camera in both fog recipes together if needed.
+
+```bash
+python3 -B tools/rendering/acceptance/scene_matrix.py --out "$out/scenes"
+python3 -B - "$out/scenes" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+root = Path(sys.argv[1])
+config = json.loads((root / "elevated.clear.scene.json").read_text(encoding="utf-8"))
+config.update(time_of_day=0.25, weather={"type": "fog", "intensity": 0.8})
+for mode in ("normal", "uncull"):
+    config["screenshot"] = str(root / f"fog.{mode}.ppm")
+    (root / f"fog.{mode}.scene.json").write_text(json.dumps(config), encoding="utf-8")
+PY
+for scene in fog.normal fog.uncull ground.clear elevated.clear ground.snow; do
+  base="$out/scenes/$scene"
+  extra=()
+  if [ "$scene" = fog.uncull ]; then extra=(--no-terrain-culling); fi
+  "$client" "${common[@]}" "${extra[@]}" --save-root "$out/$scene-saves" --scene-config "$base.scene.json"
+  python3 -B tools/visual_critique.py scene "$base.ppm" --config "$base.scene.json" \
+    --strict --json "$base.critique.json"
+done
+```
 
 ### E2: temporal metrics and qualification
 
