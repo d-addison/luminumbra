@@ -307,7 +307,9 @@ add_test(NAME PopulatedContinuationContract
     COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/tools/gates/test_populated_continuation.py"
             "$<TARGET_FILE:luminumbra_server_app>")
 
-add_executable(creature_continuation_test common/CreatureContinuation_test.cpp)
+add_executable(creature_continuation_test common/CreatureContinuation_test.cpp
+    common/DistantAdmission_test.cpp
+    common/DistantPolicy_test.cpp)
 target_include_directories(creature_continuation_test PRIVATE ../src)
 target_compile_definitions(creature_continuation_test PRIVATE LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
 target_link_libraries(creature_continuation_test PRIVATE gtest_main luminumbra_common)
@@ -353,6 +355,7 @@ add_executable(common_tests
     rendering/FarVolumeUpload_test.cpp
     rendering/FarVolumeGpuBackend_test.cpp
     rendering/FarVolumeResidency_test.cpp
+    rendering/FarWorldDrift_test.cpp
     rendering/FarWorldReplay_test.cpp
     rendering/FarWorldDiagnostics_test.cpp
     rendering/FarWorldSessionController_test.cpp
@@ -2433,6 +2436,13 @@ target_link_libraries(audio_disabled_test PRIVATE
     glm
 )
 
+# Exercise the smoke's manifest reader without linking a renderer or creating a window.
+add_executable(far_horizon_stations_test client/FarHorizonStations_test.cpp
+    ../src/luminumbra_client/core/scenarios/FarHorizonStations.cpp)
+target_include_directories(far_horizon_stations_test PRIVATE ../src/luminumbra_client)
+target_link_libraries(far_horizon_stations_test PRIVATE gtest_main nlohmann_json)
+luminumbra_configure_first_party_target(far_horizon_stations_test)
+
 # Capture pinning and size admission are pure policies without a GL dependency.
 add_executable(capture_size_policy_test rendering/capture_size_policy_test.cpp)
 target_include_directories(capture_size_policy_test PRIVATE ../src/luminumbra_client)
@@ -2470,6 +2480,17 @@ add_executable(skinned_test_assets_test
 )
 target_include_directories(skinned_test_assets_test PRIVATE ../src)
 target_link_libraries(skinned_test_assets_test PRIVATE gtest_main luminumbra_common)
+
+# Headless storm quit/reload continuity: drives the client scenario's real capture module
+# against two GameSession instances that share one saved-world directory (issue #1870).
+add_executable(storm_reload_evidence_test
+    common/storm_reload_evidence_test.cpp
+    ../src/luminumbra_client/core/scenarios/StormReloadEvidence.cpp
+)
+target_include_directories(storm_reload_evidence_test PRIVATE ../src ../src/luminumbra_common)
+target_compile_definitions(storm_reload_evidence_test PRIVATE
+    LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
+target_link_libraries(storm_reload_evidence_test PRIVATE gtest_main luminumbra_common)
 
 # Standalone main gate programs registered directly with CTest.
 add_executable(eventbus_order_gate_test
@@ -2815,6 +2836,7 @@ set(LUMINUMBRA_GTEST_TARGETS
     filesystem_path_test
     unique_temp_path_test
     skinned_test_assets_test
+    storm_reload_evidence_test
     tree_lod_test
     rendering_defaults_test
     sky_deck_metrics_test
@@ -2901,6 +2923,7 @@ set(LUMINUMBRA_GTEST_TARGETS
     audio_disabled_test
     capture_scale_test
     capture_size_policy_test
+    far_horizon_stations_test
     isolation_config_test
 )
 
@@ -3809,6 +3832,19 @@ add_test(NAME RecoveryQualificationRunnerContract
     COMMAND "${Python3_EXECUTABLE}" -I -B
         "${CMAKE_SOURCE_DIR}/tools/persistence/test_recovery_qualification_runner.py")
 set_tests_properties(RecoveryQualificationRunnerContract PROPERTIES LABELS "persistence;tools" TIMEOUT 60)
+
+# The worker requires an isolated cell and its LD_PRELOAD observer. Register
+# through the runner so an unconfigured gtest cannot report a vacuous pass.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT LUMINUMBRA_ENABLE_ASAN)
+    add_executable(recovery_qualification_worker persistence/recovery_qualification_worker.cpp)
+    target_link_libraries(recovery_qualification_worker PRIVATE gtest_main luminumbra_common)
+    luminumbra_configure_first_party_target(recovery_qualification_worker)
+    add_test(NAME RecoveryQualificationWorker.Run
+        COMMAND "${Python3_EXECUTABLE}" -I -B
+            "${CMAKE_SOURCE_DIR}/test/persistence/test_recovery_qualification_worker.py"
+            "$<TARGET_FILE:recovery_qualification_worker>")
+    set_tests_properties(RecoveryQualificationWorker.Run PROPERTIES LABELS "persistence" TIMEOUT 60)
+endif()
 
 
 # GPU tracer micro-profile. Manual/GPU — needs a real GL context and a

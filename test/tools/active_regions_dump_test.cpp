@@ -189,10 +189,12 @@ TEST(ActiveRegionDump, OrderedOutputPreservesFrozenAndExtensionRegisters) {
 TEST(ActiveRegionDump, ExistingVersionsKeepHistoricalFrozenDigests) {
     Luminumbra::TestSupport::ScopedTempFile source("ledger-dump-", ".arl");
     auto ledger = FrozenFixture();
-    for (const unsigned version : {1u, 2u, 3u}) {
+    for (const unsigned version : {1u, 2u, 3u, 4u}) {
         SCOPED_TRACE(version);
         if (version == 3) {
             ASSERT_TRUE(ledger.set_energy_age(kFrozen, 0));
+        } else if (version == 4) {
+            ASSERT_TRUE(ledger.bind_creature_content(std::string(48, 'a')));
         }
         auto bytes = ledger.encode();
         if (version == 1) {
@@ -288,7 +290,7 @@ TEST(ActiveRegionDump, AbsentCorruptAndFutureInputsRemainDistinct) {
     Write(source.Path(), unknown_projection);
     expect_refusal(ActiveRegionDumpStatus::Corrupt);
     EXPECT_EQ(DumpActiveRegions(source.Path()).error, ActiveRegionLedger::kProjectionMessage);
-    bytes[4] = 4;
+    bytes[4] = 5;
     Write(source.Path(), bytes);
     expect_refusal(ActiveRegionDumpStatus::FutureVersion);
     Write(source.Path(), std::string_view(bytes).substr(0, 6));
@@ -331,7 +333,7 @@ TEST(ActiveRegionDump, ReadingLeavesSourceTreeByteIdentical) {
         EXPECT_EQ(fs::status(ledger_path).permissions(), permissions);
     }
     // Refusal must also leave corrupt/future source bytes and neighbours intact.
-    for (const auto& invalid : {std::string("ARL1"), std::string("ARL1\x04\x00", 6)}) {
+    for (const auto& invalid : {std::string("ARL1"), std::string("ARL1\x05\x00", 6)}) {
         Write(ledger_path, invalid);
         const auto invalid_tree = TreeBytes(root);
         EXPECT_TRUE(DumpActiveRegions(ledger_path).document.empty());
@@ -370,7 +372,7 @@ TEST(ActiveRegionDump, EmptyLedgerAndOutputFailure) {
 
 TEST(ActiveRegionDump, OversizedInputsPreserveFutureStatus) {
     Luminumbra::TestSupport::ScopedTempFile source("ledger-dump-", ".arl");
-    Write(source.Path(), std::string_view("ARL1\x04\x00", 6));
+    Write(source.Path(), std::string_view("ARL1\x05\x00", 6));
     fs::resize_file(source.Path(), ActiveRegionLedger::kMaxFileBytes + 1);
     const auto future = DumpActiveRegions(source.Path());
     EXPECT_EQ(future.status, ActiveRegionDumpStatus::FutureVersion);

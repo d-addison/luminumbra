@@ -10,7 +10,6 @@
 #include <nlohmann/json.hpp>
 
 #include "core/EngineVersion.h"
-#include "core/IntegerPrimitives.h"
 #include "world/SimulationTerrain.h"
 #include "world/TerrainCollision.h"
 
@@ -29,8 +28,9 @@ constexpr double kChunkToleranceM = 0.25;
 // Vary only the diagnostic pool. Terrain, the catalogue and the dressing
 // producer retain the caller's world seed.
 int SamplingSeed(int seed) {
-    constexpr auto build = luminumbra::core::kEngineVersionString;
-    constexpr auto salt = Core::Fnv1a32(build.data(), build.size(), Core::kFnv1a32StandardBasis);
+    // Preserve the original published sweep pool across build IDs. The build
+    // is still recorded as provenance. Other pools are replayable by seed.
+    constexpr std::uint64_t salt = 1057169204;
     // Rotate the inclusive [0, 2147483615] range from ValidateSweepOptions.
     constexpr std::uint64_t seed_count = 2147483616;
     return static_cast<int>((static_cast<std::uint64_t>(seed) + salt) % seed_count);

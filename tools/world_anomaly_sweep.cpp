@@ -48,6 +48,7 @@ DressingProps(const Systems::SHIELD_WorldSystem& world, double anchor_x, double 
     Client::WorldDressingParams params;
     params.anchor_x = static_cast<float>(anchor_x);
     params.anchor_z = static_cast<float>(anchor_z);
+    params.prop_radius_m = static_cast<float>(kSweepPropRadiusM);
     params.tree_palette_count = 1;
     params.rock_palette_count = 1;
     params.bush_palette_count = 1;
@@ -66,6 +67,9 @@ DressingProps(const Systems::SHIELD_WorldSystem& world, double anchor_x, double 
         }
         ++density_queries;
         return world.get_density_at({x, y, z});
+    };
+    callbacks.structure_in_cell = [&world](int x, int z) {
+        return world.StructureOccupiesSurfaceCell(x, z);
     };
     callbacks.vegetation_density = [&world](float x, float z) {
         return world.biomes_enabled()

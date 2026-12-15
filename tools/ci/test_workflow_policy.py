@@ -2526,7 +2526,7 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
             "changes": "80fdf93700540ec94229a6e410156b2ab3239132308031d6282d69e116a4ba14",
             # The ccache report runs its setup-python call as its own single-command step, and the
             # standalone Python contracts always run in the required companion job.
-            "windows-msvc": "1631f18bc1eebfb85e3149939c5b59746be011ec00de1b3a195dddbffce7490d",
+            "windows-msvc": "9316d06d8e761048fd95496fe65c4b530edb9bddf4be333eabca0270c4925d61",
             "windows-msvc-python-contracts": "d58fa18ecb57c3af3fa368ba79907c2b75bf053c11977a2c609e4633af9dd2b8",
             "windows-ucrt64": "b9676e7c4e3ab85adedd48ccdd3a44939613b949f778320177df20e2fa36249b",
             "windows-msvc-result": "a2ead7b5f6a4970b6b7363feec2897f4e8d5623854471df24bb52737887bbc60",

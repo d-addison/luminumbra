@@ -660,6 +660,7 @@ class ReplaySourceContract(unittest.TestCase):
             # A session that has not created a world still has legacy presentation
             # defaults when active regions are off; admission needs creation values.
             self.assertRegex(body, r'SystemConfigIdentity\(Luminumbra::world::WorldCalendar\{\}\)')
+            self.assertIn("DistantPolicy::LoadSessionPreset(", body)
         creation = read_source("src/luminumbra_common/world/GameSession.cpp").split(
             "GameSession::PrepareWorldCreation(", 1)[1].split(
                 "bool GameSession::LoadWorld(", 1)[0]
@@ -670,11 +671,12 @@ class ReplaySourceContract(unittest.TestCase):
                         creation.index("Persistence::PublicationFilesystem::create_directories(worldPath.parent_path())"))
         self.assertLess(creation.index("requiredPresetContentHash"),
                         creation.index("Persistence::PublicationFilesystem::create_directories(worldPath.parent_path())"))
-        self.assertLess(creation.index("LoadTerrainPresetFromJson(resolved"),
+        self.assertLess(creation.index("DistantPolicy::LoadSessionPreset(resolved"),
                         creation.index("ResetWorldSystems();"))
         self.assertIn("m_savedPresetJson = std::move(saved_preset_json);", creation)
         native = read_source("test/common/EffectivePresetIdentity_test.cpp")
-        for name in ("ReplayAdmissionUsesTheCreatedCalendarWithActiveRegionsOnAndOff",
+        for name in ("JoinAndReplayResolveTheSameDistantPolicyAsTheHost",
+                     "ReplayAdmissionUsesTheCreatedCalendarWithActiveRegionsOnAndOff",
                      "TransientSnapshotsRetainTheEffectivePresetAndRenderCalendar"):
             self.assertIn(f"TEST_F(EffectivePresetIdentity, {name})", native)
 
