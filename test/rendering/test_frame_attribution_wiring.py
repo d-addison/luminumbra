@@ -682,7 +682,7 @@ class NamedPassWiring(unittest.TestCase):
                                  f"{name}: keep its capture name in enum order")
                 if name in ('FoliageCount', 'FoliagePrefix', 'FoliageEmit'):
                     scatter = block(read(CLIENT / 'rendering/passes/FoliagePass.cpp'),
-                                    'void FoliagePass::dispatch_scatter()')
+                                    'bool FoliagePass::dispatch_scatter()')
                     self.assertIn(f'PassGl::ScopedDebugGroup group("{names[index]}")', scatter,
                                   f"{name}: bracket the scatter sub-step independently of timers")
                     label_at = scatter.index(f'PassGl::ScopedDebugGroup group("{names[index]}")')
@@ -992,14 +992,17 @@ class GpuStageAttributionWiring(unittest.TestCase):
 
     def test_scatter_dispatches_and_barriers_are_inside_separate_intervals(self):
         scatter = block(read(CLIENT / "rendering/passes/FoliagePass.cpp"),
-                        "void FoliagePass::dispatch_scatter()")
+                        "bool FoliagePass::dispatch_scatter()")
         spans = []
         for stage in range(3):
             begin = scatter.index(f"m_scatter_gpu_timers[{stage}].begin()")
             end = scatter.index(f"m_scatter_gpu_timers[{stage}].end()")
             commands = scatter[begin:end]
-            self.assertEqual(commands.count("glDispatchCompute"), 1)
-            self.assertEqual(commands.count("glMemoryBarrier"), 1)
+            self.assertEqual(commands.count("encoder.dispatch("), 1)
+            self.assertIn(("scatter_constants", "prefix", "NextUse::Indirect")[stage], commands)
+            backend = block(read(CLIENT / "rendering/rhi/gl/Compute.cpp"), "bool Gl::dispatch(")
+            self.assertLess(backend.index("AttributedGl::Submit(glDispatchCompute"),
+                            backend.index("glMemoryBarrier(resolved.barriers)"))
             self.assertNotIn("return", commands)
             spans.append((begin, end))
         self.assertLess(spans[0][1], spans[1][0])
@@ -2212,7 +2215,7 @@ class FrameAttributionWiring(unittest.TestCase):
         self.assertIn("m_rebuild_attribution.reasons = Attribution::Initial;", qualification)
         self.assertIn("m_rebuild_attribution.path = Attribution::FoliagePath::FrozenGpu;", frozen)
         timer_position = frozen.index("Attribution::FoliageStageTimer timer(")
-        for operation in ("glClearBufferData(", "dispatch_scatter();", "submit_foliage_readback();"):
+        for operation in ("m_blade_ssbo.clear()", "m_count_ssbo.clear()", "dispatch_scatter()", "submit_foliage_readback();"):
             self.assertGreater(frozen.index(operation), timer_position)
         self.assertNotIn("timer.stop()", frozen)
 
@@ -2220,29 +2223,29 @@ class FrameAttributionWiring(unittest.TestCase):
         init = block(self.foliage, "void FoliagePass::init_compute(")
         destroy = block(self.foliage, "void FoliagePass::destroy_compute()")
         upload = block(self.foliage, "bool FoliagePass::rebuild_instances_gpu(")
-        dispatch = block(self.foliage, "void FoliagePass::dispatch_scatter()")
+        dispatch = block(self.foliage, "bool FoliagePass::dispatch_scatter()")
         for program in ("m_compute_prog", "m_prefix_prog"):
             self.assertIn(f"Rhi::Program {program}{{}};", self.pass_header)
             self.assertIn(f"{program}.reset();", destroy)
-        for cache, fields in (
-            ("m_scatter_uniforms", ("chunk_count", "archetype_count", "total_weight",
-                                     "max_candidates", "max_instances", "density_scale",
-                                     "camera_xz", "fade_end_m", "wind_xz", "emit")),
-            ("m_prefix_uniforms", ("group_count", "max_instances", "pass")),
-        ):
-            self.assertIn(f"{cache} = {{", init)
-            self.assertIn(f"{cache} = {{}};", destroy)
-            for field in fields:
-                program = "m_compute_prog" if cache == "m_scatter_uniforms" else "m_prefix_prog"
-                self.assertIn(f".{field} = {program}.parameter_location(", init)
-                self.assertIn(f"{cache}.{field}", upload + dispatch)
+            self.assertRegex(init, rf"Rhi::prepare_compute\(\s*{program}\.handle\(\)")
+        for field in ("chunk_count", "archetype_count", "total_weight", "max_candidates",
+                      "max_instances", "density_scale", "camera_xz", "fade_end_m", "wind_xz",
+                      "emit", "group_count", "pass"):
+            self.assertIn(f'"u_{field}"', init)
         self.assertNotIn("glGetUniformLocation(", upload + dispatch)
         self.assertNotIn(".parameter_location(", upload + dispatch)
-        self.assertEqual(dispatch.count("m_compute_prog.use();"), 2)
-        self.assertEqual(dispatch.count("m_prefix_prog.use();"), 1)
-        self.assertEqual(dispatch.count("AttributedGl::UseProgram(glUseProgram, 0)"), 1)
-        self.assertEqual(dispatch.count("AttributedGl::Submit("), 3)
+        self.assertEqual(dispatch.count("m_compute_prog.handle()"), 2)
+        self.assertEqual(dispatch.count("m_prefix_prog.handle()"), 1)
+        self.assertEqual(dispatch.count("encoder.dispatch("), 3)
         self.assertNotRegex(dispatch, r"\bgl(?:UseProgram|DispatchCompute)\s*\(")
+        program = read(CLIENT / "rendering/rhi/gl/Program.cpp")
+        prepare = block(program, "bool prepare_compute(")
+        self.assertIn("linked->getUniformLocation(slot.name)", prepare)
+        self.assertIn("linked->compute = std::move(bindings)", prepare)
+        backend = block(read(CLIENT / "rendering/rhi/gl/Compute.cpp"), "bool Gl::dispatch(")
+        self.assertIn("bind_program(cmd.program, cmd.preserve_for_replay)", backend)
+        self.assertIn("AttributedGl::UseProgram(glUseProgram, 0)", backend)
+        self.assertNotIn("glGetUniformLocation(", backend)
         self.assertIn("m_uploaded_input_hash.reset();", destroy)
         self.assertIn("m_uploaded_chunk_count = 0;", destroy)
         self.assertIn("m_group_storage_bytes = 0;", destroy)
@@ -3536,8 +3539,7 @@ class FrameAttributionWiring(unittest.TestCase):
         gpu = block(self.foliage, "bool FoliagePass::rebuild_instances_gpu(")
         self.assertIn("const bool initialize_command = !m_metadata_valid;", gpu)
         reset = compact(block(gpu, "if (initialize_command || !metadata_changed)"))
-        for operation in ("glBindBuffer(GL_SHADER_STORAGE_BUFFER, m_count_ssbo);",
-                          "glBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, sizeof(draw_command), draw_command);",
+        for operation in ("m_count_ssbo.update(0, sizeof(draw_command), draw_command)",
                           "m_rebuild_attribution.uploaded_bytes += sizeof(draw_command);",
                           "++m_rebuild_attribution.uploads;"):
             self.assertIn(operation, reset)
@@ -3553,12 +3555,13 @@ class FrameAttributionWiring(unittest.TestCase):
                            "instance_count = min(total, u_max_instances);",
                            "first_vertex = 0u;", "base_instance = 0u;"):
             self.assertIn(assignment, prefix)
-        dispatch = compact(block(self.foliage, "void FoliagePass::dispatch_scatter()"))
-        self.assertIn("glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 7, m_chunk_ssbo); "
-                      'm_scatter_gpu_timers[1].end(); } { PassGl::ScopedDebugGroup group("foliage_emit"); '
-                      "m_scatter_gpu_timers[2].begin(); "
-                      "m_compute_prog.use(); "
-                      "glUniform1i(m_scatter_uniforms.emit, GL_TRUE);", dispatch)
+        dispatch = compact(block(self.foliage, "bool FoliagePass::dispatch_scatter()"))
+        self.assertIn("m_block_scan_ssbo.handle(), NextUse::Storage", dispatch)
+        self.assertIn("m_group_offsets_ssbo.handle()}, {m_chunk_ssbo.handle()}", dispatch)
+        emit = dispatch.split('group("foliage_emit");', 1)[1]
+        self.assertLess(emit.index("scatter_constants[9] = 1;"), emit.index("encoder.dispatch("))
+        self.assertIn(".buffers = scatter", emit)
+        self.assertIn("NextUse::Indirect", emit)
 
     def test_csv_schema_preserves_existing_indices_and_appends_dirty_columns(self):
         header = block(self.collector, "void write_csv_header(")

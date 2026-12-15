@@ -2,7 +2,8 @@
 
 **Owner decision.** Diligent over Vulkan is the first production backend
 planned behind Luminumbra's thin RHI. The owner approved continuing the GL-only
-migration for #93. Steps 1–4 are complete. OpenGL 4.5 core remains the
+migration for #93. Steps 1–4 and 6 are implemented on this branch. Step 5 has
+a separate PR on the same step 4 base. OpenGL 4.5 core remains the
 shipping path. This plan covers the rendering work in #72 and the profiling
 requirements in #1414.
 
@@ -313,6 +314,22 @@ keep the same names and timing callbacks even without driver debug support.
 Direct GL passes and UI code still use a temporary native label bridge.
 The standalone static preview links the same marker and label implementation.
 
+Step 6 adds `CommandEncoder::dispatch` on the graphics queue. Each linked
+compute generation owns its layout and cached parameter locations. Commands
+supply typed values, sampled views, storage mips, buffer handles and the next
+uses of each resource. The GL adapter checks the entire command before binding
+anything and combines the requested visibility bits after each dispatch.
+Replacing storage retires the previous handle. The Aerial draw consumes the
+integrated volume handle directly.
+
+Luminance copies the reduction into the asynchronous ring. Hi-Z exposes each
+written mip to the next reduction, including odd edge texels. It stays off
+by default. Froxel injection makes the scatter volume visible to integration,
+which makes its output visible to sampling. Foliage counts groups, scans
+three times and emits blades in order. The final barrier covers vertex fetch,
+indirect arguments, storage and copies. Benchmark windows snapshot their own
+command counts asynchronously and reject an unavailable result at reporting.
+
 1. **Device and queues.** Create on the window/render thread. Return either a
    live device and immutable capability snapshot or a classified failure. Expose
    one graphics queue supporting compute and copies first. Optional dedicated
@@ -523,13 +540,15 @@ separately. The two fullscreen passes removed 43 sites in step 1, leaving
 left **3,566** across 58 files. Step 3 removes 142 more sites from the
 census, leaving **3,424** across 56 files. Integration removed 6 hot query
 sites, leaving **3,418**. Step 4 removes another 89 sites, leaving **3,329**
-across 51 files.
+across 51 files. Relative to that integration point, step 6 removes 153 sites
+and leaves **3,176** across 48 files. Luminance removes 13, Hi-Z 21,
+froxel 43 and foliage 76. Recount after integrating step 5.
 
 Each row below includes the preceding GL checks while GL is changing. Rows with
 multiple passes or subsystems are repeated **once per named pass or subsystem**,
 each with a separate diff and active fixture. Paths are relative to client
 rendering unless qualified. Dependencies denote prerequisites, independent
-repetitions can land separately. Rows 1–4 are implemented.
+repetitions can land separately. Rows 1–4 and 6 are implemented here.
 
 | Step | Needs | Owner backend choice first | Files and work | Additional detector and acceptance |
 |---|---|---|---|---|
@@ -538,7 +557,7 @@ repetitions can land separately. Rows 1–4 are implemented.
 | 3 | 2 | No | `Shader`, `ShaderReflection`, `PassShaderLayouts`, `ProgramBinaryCache` move GL implementations and adopt programs | Per-layout mutation, reload and cold/warm cache tests keep last good program. |
 | 4 | 3 | No | `GpuFrameArena`, `AsyncReadbackRing`, `BenchmarkGpuQueries`, `GlDebugOutput`, `PassGlHelpers` one service at a time | Wrap, reuse, unavailable query and marker balance tests. No blocking reads. |
 | 5 | 3, 4 | No | `FinalBlitPass`, SSAO, TAAU, lighting, sky, post and LUT draws | Scale, history reset, depth, LUT and presentation captures match. |
-| 6 | 4 | No | Luminance, Hi-Z, froxel and foliage compute in dependency order | Readback, odd mip extents, storage-to-sample and indirect draw reference checks. |
+| 6 | 4 | No | `rhi/Compute.h`, GL adapter, luminance, Hi-Z, froxel and foliage compute | Compare asynchronous readbacks, odd mip edges, storage-to-sample barriers, blade order and all indirect command words. |
 | 7 | 5, 6 | No | `Mesh`, pools, shadows, G-buffer, static, foliage, impostor, plant, decal, particle, water, waterfall and glass passes | Per-pass indexed/indirect, skinning, reversed depth, blend and occlusion fixtures. Coordinate with active pass lanes. |
 | 8 | 7 | No | Far upload, far draws, replay, `DebugViewPass`, terrain coverage, readback and diagnostics | Ladder coverage, ownership, replay rollback and inspector outputs match. |
 | 9 | 3, 4, 5 | No | RmlUi geometry, textures, clipping, layers, filters, then ImGui and previews | UI smoke captures, resize, nested clip, filter and viewport tests. |

@@ -4564,15 +4564,27 @@ int main(int argc, char* argv[]) {
     if (benchmark_v4)
         workload_warmup_wall.reserve(
             static_cast<std::size_t>(g_app.capture.render_benchmark_warmup));
-    const auto observe_workload_window = [&]() {
-        const auto* foliage = renderPipeline.foliage();
-        const auto counts = foliage ? foliage->observe_counts()
-                                    : Luminumbra::Rendering::FoliagePass::CountObservation{};
-        return nlohmann::json{{"instances", counts.instances},
-                              {"candidates", counts.candidates},
-                              {"candidate_slots", counts.candidate_slots},
-                              {"backend", counts.gpu ? "gpu" : "cpu"},
-                              {"observation", "window_end"}};
+    std::unordered_map<std::string, Luminumbra::Rendering::FoliagePass::CountReadback>
+        foliage_windows;
+    const auto observe_workload_window = [&](const char* name) {
+        auto& snapshot = foliage_windows[name];
+        if (const auto* foliage = renderPipeline.foliage())
+            foliage->observe_counts(snapshot);
+    };
+    const auto resolve_workload_windows = [&]() {
+        for (auto& [name, snapshot] : foliage_windows) {
+            const auto counts = snapshot.consume();
+            if (!counts) {
+                LUMINUMBRA_CORE_ERROR("Benchmark foliage count unavailable for {}", name);
+                return false;
+            }
+            workload_windows[name]["foliage"] = {{"instances", counts->instances},
+                                                 {"candidates", counts->candidates},
+                                                 {"candidate_slots", counts->candidate_slots},
+                                                 {"backend", counts->gpu ? "gpu" : "cpu"},
+                                                 {"observation", "window_end"}};
+        }
+        return true;
     };
     auto active_overrides =
         benchmark_v3 ? Measurement::render_overrides(argc, argv) : nlohmann::json::object();
@@ -5530,8 +5542,8 @@ int main(int argc, char* argv[]) {
                     {"elapsed_ms",
                      std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() -
                                                                benchmark_process_start)
-                         .count()},
-                    {"foliage", observe_workload_window()}};
+                         .count()}};
+                observe_workload_window("startup");
                 g_rb_frame_start = std::chrono::steady_clock::now();
                 g_app.benchmark.previousFrameEnd = g_rb_frame_start;
             }
@@ -8326,7 +8338,7 @@ int main(int argc, char* argv[]) {
                         workload_warmup_wall.push_back(wall_ms > 0 ? wall_ms
                                                                    : cpu_submit_ms + present_ms);
                         if (rb_warm == g_app.capture.render_benchmark_warmup) {
-                            workload_windows["warmup"]["foliage"] = observe_workload_window();
+                            observe_workload_window("warmup");
                             rb_prev_end = std::chrono::steady_clock::now();
                         }
                     }
@@ -8433,7 +8445,7 @@ int main(int argc, char* argv[]) {
                     if (traversal_ticks == static_cast<std::uint64_t>(traversal->expectedTicks)) {
                         g_app.capture.render_benchmark_frames = rb_count;
                         if (benchmark_v4)
-                            workload_windows["measured"]["foliage"] = observe_workload_window();
+                            observe_workload_window("measured");
                     } else if (rb_count == static_cast<int>(Measurement::kMaxFrames)) {
                         LUMINUMBRA_CORE_ERROR("Traversal exhausted its 18000-frame measurement "
                                               "ring before completion");
@@ -8799,6 +8811,10 @@ int main(int argc, char* argv[]) {
                         warm["distribution"][names[index]] = warm_stats[index];
                     workload_windows["measured"]["distribution"] =
                         j["distribution"]["frame_wall_ms"];
+                    if (!resolve_workload_windows()) {
+                        exit_code = 2;
+                        break;
+                    }
                     j["windows"] = workload_windows;
                     auto& actions = j["workload"]["actions"] = nlohmann::json::array();
                     for (std::size_t index = 0; index < workload_action_records.size(); ++index) {
@@ -8948,6 +8964,7 @@ int main(int argc, char* argv[]) {
     };
 
     trace_shutdown("query_cleanup_started");
+    foliage_windows.clear();
     if (benchmark_queries) {
         renderPipeline.set_benchmark_gpu_queries(nullptr);
         benchmark_queries->shutdown();
