@@ -398,7 +398,7 @@ CodecResult DecodeIntent(std::span<const std::uint8_t> bytes, BodyIntentV1& out)
         if (const auto read = ReadEdge(r, edge); !read.ok()) {
             return read;
         }
-        intent.edges.push_back(std::move(edge));
+        intent.edges.push_back(edge);
     }
     if (r.remaining() != 0) {
         return Fail(CodecStatus::TrailingBytes, "command");
@@ -678,7 +678,7 @@ CodecResult DecodeState(std::span<const std::uint8_t> bytes, BodyState& out) {
             return Fail(CodecStatus::BadEdge, "ledger.queue.flags");
         }
         q.tap = (flags & kQueueFlagTap) != 0;
-        l.queue.push_back(std::move(q));
+        l.queue.push_back(q);
     }
     const std::uint8_t module_count = r.U8();
     if (r.failed()) {
