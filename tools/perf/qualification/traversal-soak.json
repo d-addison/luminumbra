@@ -1,7 +1,8 @@
 {
   "schema": "luminumbra.traversal_soak.v1",
   "full": {
-    "status": "proposed",
+    "status": "approved",
+    "approved": "owner 2026-12-15",
     "fixture": "soak.traversal",
     "duration_seconds": 600,
     "speed_mps": 100,

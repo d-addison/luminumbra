@@ -1,8 +1,14 @@
 #!/usr/bin/env python3
-"""Report native traversal drift or gate a short headless traversal.
+"""Report native traversal drift or gate a traversal against its soak policy.
 
-Only headless smoke evidence is enforced. Timing percentiles are descriptive.
-Exit 1 indicates smoke growth, 2 indicates invalid input or an incomplete traversal.
+Headless smoke evidence is always enforced. A native full-run capture is
+enforced with `--full --enforce` once its policy status in
+`qualification/traversal-soak.json` is `approved` (owner approval recorded);
+a `proposed` policy is refused for enforcement and stays report-only. Enforced
+full runs use the configured limits and embedded observations only. Timing
+percentiles are descriptive and never gate.
+Exit 1 indicates resource growth in an enforced run, 2 indicates invalid input,
+an unapproved enforcement request or an incomplete traversal.
 """
 
 from __future__ import annotations
@@ -100,9 +106,12 @@ def array_value(value: object) -> list:
 def profile(name: str) -> dict:
     config = load_json(ROOT / "qualification/traversal-soak.json")
     spec = object_value(config.get(name))
-    status = "enforce" if name == "smoke" else "proposed"
-    if config.get("schema") != "luminumbra.traversal_soak.v1" or spec.get("status") != status:
+    allowed = ("enforce",) if name == "smoke" else ("proposed", "approved")
+    if config.get("schema") != "luminumbra.traversal_soak.v1" or spec.get("status") not in allowed:
         raise InvalidInput(f"unexpected {name} soak policy")
+    if spec["status"] == "approved" and not (
+            isinstance(spec.get("approved"), str) and spec["approved"].strip()):
+        raise InvalidInput(f"approved {name} soak policy lacks an approval record")
     if not isinstance(spec.get("fixture"), str):
         raise InvalidInput("missing traversal fixture")
     for key in ("duration_seconds", "speed_mps", "drift_m"):
@@ -324,16 +333,27 @@ def check_full(capture: dict, entries: dict, spec: dict) -> None:
 def make_report(capture: dict, sidecar: dict | None, limits: dict, enforce: bool,
                 *, full: bool = False) -> dict:
     entries = extract(capture, sidecar)
-    variant = "smoke" if enforce else "full"
+    smoke = capture.get("schema") == SMOKE_SCHEMA
+    variant = "smoke" if smoke else "full"
     spec = profile(variant)
-    if enforce:
+    if smoke and not enforce:
+        raise InvalidInput("smoke evidence is always enforced")
+    if enforce and spec["status"] not in ("enforce", "approved"):
+        raise InvalidInput(f"the {variant} soak tolerances are {spec['status']}; "
+                           "only approved tolerances can be enforced")
+    if smoke:
         if sidecar is not None or limits != tolerances([], "smoke"):
             raise InvalidInput("smoke requires recorded observations and configured limits")
         check_smoke(capture, entries, spec)
-    elif full:
-        if sidecar is not None:
-            raise InvalidInput("full traversal requires embedded observations")
-        check_full(capture, entries, spec)
+    else:
+        if enforce and not full:
+            raise InvalidInput("enforcing the full soak requires --full")
+        if enforce and limits != tolerances([], "full"):
+            raise InvalidInput("enforced full soak requires the configured limits")
+        if full:
+            if sidecar is not None:
+                raise InvalidInput("full traversal requires embedded observations")
+            check_full(capture, entries, spec)
     rows = []
     for name in sorted(entries):
         entry = entries[name]
@@ -343,7 +363,7 @@ def make_report(capture: dict, sidecar: dict | None, limits: dict, enforce: bool
         else:
             rows.append(evaluate(name, entry, limits))
     if enforce and any(row["verdict"] == "insufficient" and row["kind"] != "frame" for row in rows):
-        raise InvalidInput("insufficient smoke observations")
+        raise InvalidInput("insufficient soak observations")
     groups = {"heap": [name for name in SIDECAR_KINDS if name.startswith("heap_")],
               "GPU memory": ["gpu_memory_bytes"],
               "ChunkGeometryPool quarantine": ["chunk_geometry_quarantine"],
@@ -352,7 +372,7 @@ def make_report(capture: dict, sidecar: dict | None, limits: dict, enforce: bool
     return {"schema": "luminumbra.soak_drift_report.v1",
             "gl_renderer": capture.get("gl_renderer"),
             "mode": "enforce" if enforce else "report-only",
-            "profile": variant, "tolerances_approved": False,
+            "profile": variant, "tolerances_approved": spec["status"] == "approved",
             "traversal": {k: v for k, v in spec.items() if k != "limits"} if enforce or full else None,
             "tolerances": limits, "series": rows,
             "findings": [row["name"] for row in rows if row["verdict"] == "finding"],
@@ -426,13 +446,12 @@ def main(argv: list[str] | None = None) -> int:
         smoke = capture.get("schema") == SMOKE_SCHEMA
         if smoke and (args.samples or args.traversal or args.full):
             raise InvalidInput("smoke requires a self-contained headless capture")
-        if args.enforce and not smoke:
-            raise InvalidInput("full soak enforcement requires owner approval")
+        enforce = smoke or args.enforce
         limits = tolerances(args.tolerance, "smoke" if smoke else "full")
         if args.traversal:
             check_provenance(capture, args.traversal)
         report = make_report(capture, load_json(args.samples) if args.samples else None,
-                             limits, smoke, full=args.full)
+                             limits, enforce, full=args.full)
         if args.json_out:
             write_atomic(args.json_out, report)
     except (OSError, ValueError, OverflowError, RecursionError, subprocess.SubprocessError) as exc:
@@ -450,7 +469,7 @@ def main(argv: list[str] | None = None) -> int:
             print(f"  Last-third baseline: {row['late_baseline_value']}; end: {row['end_value']}")
     print("Findings: " + (", ".join(report["findings"]) or "none"))
     print("Unavailable metric groups: " + (", ".join(report["unavailable_groups"]) or "none"))
-    return int(smoke and bool(report["findings"]))
+    return int(enforce and bool(report["findings"]))
 
 
 if __name__ == "__main__":

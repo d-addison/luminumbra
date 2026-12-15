@@ -77,7 +77,7 @@ class SoakDriftTest(unittest.TestCase):
                               cwd=self.directory, text=True, capture_output=True, check=False)
 
     def test_route_and_policy_match_far_default(self) -> None:
-        for name, status, ticks, drift in (("full", "proposed", 18000, 47442.6),
+        for name, status, ticks, drift in (("full", "approved", 18000, 47442.6),
                                            ("smoke", "enforce", 1800, 2240.8)):
             spec = checker.profile(name)
             self.assertEqual((spec["status"], spec["drift_m"]), (status, drift))
@@ -168,7 +168,7 @@ class SoakDriftTest(unittest.TestCase):
             frame["gpu_memory_bytes"] = 0
         self.assertEqual(self.cli(data).returncode, 2)
 
-    def test_full_proposal_requires_complete_evidence_but_never_enforces_growth(self) -> None:
+    def full_capture(self, leak_per_second: int = 0, quarantine: bool = True) -> tuple[dict, dict]:
         spec = checker.profile("full")
         _, script, ticks = checker.fixture(spec)
         route = checker.render_contract.traversal_manifest(script)
@@ -177,18 +177,108 @@ class SoakDriftTest(unittest.TestCase):
         data["far_budget"]["storage_complete"] = True
         data["far_world"] = {"frames": [{"effective_mode": "ladder"}] * ticks}
         for tick, frame in enumerate(data["frame_samples"], 1):
-            frame.update(gpu_memory_bytes=100 * MIB, chunk_geometry_quarantine=tick)
+            frame.update(gpu_memory_bytes=100 * MIB,
+                         chunk_geometry_quarantine=tick if quarantine else 1)
             if tick % route["tick_rate"] == 0:
-                frame["heap_allocated_bytes"] = 200 * MIB
+                frame["heap_allocated_bytes"] = 200 * MIB + leak_per_second * (tick // route["tick_rate"])
+        return spec, data
+
+    def test_full_policy_reports_findings_without_enforcement_unless_asked(self) -> None:
+        spec, data = self.full_capture()
         # Exercise all 18,000 frames in memory without writing two large captures.
         report = checker.make_report(data, None, spec["limits"], False, full=True)
         self.assertEqual(report["mode"], "report-only")
-        self.assertEqual(report["traversal"]["status"], "proposed")
+        self.assertEqual(report["traversal"]["status"], "approved")
+        self.assertTrue(report["tolerances_approved"])
         self.assertEqual(report["findings"], ["chunk_geometry_quarantine"])
         self.assertEqual(self.row(report, "heap_allocated_peak_bytes")["sample_count"], 600)
         data["frame_samples"][-1].pop("heap_allocated_bytes")
         with self.assertRaisesRegex(checker.InvalidInput, "heap sample"):
             checker.make_report(data, None, spec["limits"], False, full=True)
+
+    def run_main(self, data: dict, *options: str) -> tuple[int, str]:
+        original = checker.load_json
+        path = self.directory / "full-capture.json"
+
+        def load(requested: Path) -> dict:
+            return data if requested == path else original(requested)
+
+        with patch.object(checker, "load_json", side_effect=load), \
+                patch("sys.stderr", new_callable=io.StringIO) as error, \
+                patch("sys.stdout", new_callable=io.StringIO):
+            return checker.main([str(path), *options]), error.getvalue()
+
+    def test_full_enforcement_passes_flat_and_fails_slow_leaks(self) -> None:
+        spec, flat = self.full_capture(quarantine=False)
+        report = checker.make_report(flat, None, spec["limits"], True, full=True)
+        self.assertEqual((report["mode"], report["findings"], report["tolerances_approved"]),
+                         ("enforce", [], True))
+        self.assertEqual(self.run_main(flat, "--full", "--enforce")[0], 0)
+        # 16 KiB per second is far below the 64 MiB heap floor but rises every second.
+        _, leaking = self.full_capture(leak_per_second=16 * 1024, quarantine=False)
+        report = checker.make_report(leaking, None, spec["limits"], True, full=True)
+        self.assertIn("heap_allocated_bytes", report["findings"])
+        self.assertTrue(self.row(report, "heap_allocated_bytes")["monotonic"])
+        self.assertEqual(self.run_main(leaking, "--full", "--enforce")[0], 1)
+        # The same leak is only informational without --enforce.
+        self.assertEqual(self.run_main(leaking, "--full")[0], 0)
+        _, growing = self.full_capture()
+        self.assertEqual(self.run_main(growing, "--full", "--enforce")[0], 1)
+
+    def test_full_enforcement_needs_complete_evidence_and_configured_limits(self) -> None:
+        spec, data = self.full_capture(quarantine=False)
+        for options in (["--enforce"], ["--full", "--enforce", "--tolerance", "heap_abs=1e12"],
+                        ["--full", "--enforce", "--samples", str(self.directory / "none.json")]):
+            code, message = self.run_main(data, *options)
+            self.assertEqual(code, 2, options)
+            self.assertIn("check_soak_drift:", message)
+        with self.assertRaisesRegex(checker.InvalidInput, "configured limits"):
+            checker.make_report(data, None, dict(spec["limits"], heap_pct=500), True, full=True)
+
+    def test_proposed_policy_is_never_enforced(self) -> None:
+        spec, data = self.full_capture(leak_per_second=16 * 1024, quarantine=False)
+        original = checker.profile
+
+        def proposed(name: str) -> dict:
+            result = original(name)
+            if name == "full":
+                result = {k: v for k, v in result.items() if k != "approved"}
+                result["status"] = "proposed"
+            return result
+
+        with patch.object(checker, "profile", side_effect=proposed):
+            with self.assertRaisesRegex(checker.InvalidInput, "proposed"):
+                checker.make_report(data, None, spec["limits"], True, full=True)
+            code, message = self.run_main(data, "--full", "--enforce")
+            self.assertEqual(code, 2)
+            self.assertIn("proposed", message)
+            report = checker.make_report(data, None, spec["limits"], False, full=True)
+            self.assertEqual((report["mode"], report["tolerances_approved"]), ("report-only", False))
+            self.assertEqual(self.run_main(data, "--full")[0], 0)
+        # Smoke stays enforced; an approval claim needs a record.
+        self.assertEqual(checker.profile("smoke")["status"], "enforce")
+        spec = dict(original("full"))
+        spec.pop("approved")
+        with patch.object(checker, "load_json", return_value={
+                "schema": "luminumbra.traversal_soak.v1", "full": spec}):
+            with self.assertRaisesRegex(checker.InvalidInput, "approval"):
+                checker.profile("full")
+
+    def test_approved_full_limits_cannot_change_silently(self) -> None:
+        spec = checker.profile("full")
+        self.assertEqual(spec["status"], "approved")
+        self.assertEqual(spec["approved"], "owner 2026-12-15")
+        self.assertEqual({k: v for k, v in spec.items() if k != "limits"}, {
+            "status": "approved", "approved": "owner 2026-12-15", "fixture": "soak.traversal",
+            "duration_seconds": 600, "speed_mps": 100, "drift_m": 47442.6})
+        self.assertEqual(spec["limits"], {
+            "settle_fraction": 0.10, "buckets": 10, "monotonic_fraction": 0.8,
+            "heap_pct": 5, "heap_abs": 64 * MIB, "memory_pct": 5, "memory_abs": 16 * MIB,
+            "quarantine_abs": 8, "residency_pct": 10, "residency_abs": 8})
+        self.assertEqual(checker.profile("smoke")["limits"], {
+            "settle_fraction": 0.10, "buckets": 10, "monotonic_fraction": 1.0,
+            "heap_pct": 20, "heap_abs": MIB, "memory_pct": 20, "memory_abs": 8 * MIB,
+            "quarantine_abs": 16, "residency_pct": 25, "residency_abs": 12})
 
     def test_native_frame_resources_and_sparse_heap_high_water(self) -> None:
         data = capture()
@@ -346,11 +436,11 @@ class SoakDriftTest(unittest.TestCase):
         report = json.loads(output.read_text(encoding="utf-8"))
         self.assertEqual(report["schema"], "luminumbra.soak_drift_report.v1")
         self.assertEqual(report["mode"], "report-only")
-        self.assertFalse(report["tolerances_approved"])
+        self.assertTrue(report["tolerances_approved"])
         for options in ([], ["--samples", str(samples)]):
             refused = self.cli(capture(), *options, "--enforce")
             self.assertEqual(refused.returncode, 2)
-            self.assertIn("owner approval", refused.stderr)
+            self.assertIn("requires --full", refused.stderr)
         self.assertEqual(list(self.directory.glob("*.tmp")), [])
         zero_override = self.cli(capture(), "--tolerance", "memory_pct=0")
         self.assertEqual(zero_override.returncode, 0, zero_override.stderr)

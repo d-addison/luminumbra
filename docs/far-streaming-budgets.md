@@ -213,11 +213,15 @@ distance is the distance actually flown after the second crossing. The final
 waypoint extends beyond the last tick.
 
 `tools/perf/qualification/traversal-soak.json` defines two policies. CI
-enforces the short smoke limits. **The full run is a proposal awaiting owner
-approval.** Its findings are informational even when growth exceeds a limit.
-Timing evidence belongs to v0.8.0. This checker never gates on frame time.
+enforces the short smoke limits. **The full-run values below were approved by
+the owner on 2026-12-15 and are enforced** (the policy records `"status":
+"approved"` and `"approved": "owner 2026-12-15"`). A full capture checked with
+`--full --enforce` exits 1 when a resource series exceeds a limit; without
+`--enforce` its findings stay informational. A policy still marked `proposed`
+is refused for enforcement. Timing evidence belongs to v0.8.0. This checker
+never gates on frame time.
 
-| Setting | Headless smoke, enforced | Native full run, proposed |
+| Setting | Headless smoke, enforced | Native full run, approved and enforced |
 | --- | --- | --- |
 | Script under `tools/perf/fixtures/` | `soak-smoke.traversal` | `soak.traversal` |
 | Simulation duration and frames | 60 s, 1,800 | 600 s, 18,000 (frame cap) |
@@ -282,7 +286,7 @@ python3 -B -I tools/perf/validate_render_capture.py "$RUN/capture.json" \
   --qualified-renderer 'NVIDIA GeForce RTX 5070 Ti' --profile performance \
   --width 3440 --height 1440 --warmup-frames 400 --frames 18000 > "$RUN/validation.json"
 python3 -B -I tools/perf/check_soak_drift.py "$RUN/capture.json" \
-  --full --json-out "$RUN/soak-report.json"
+  --full --enforce --json-out "$RUN/soak-report.json"
 ```
 
 Retain the build manifest, runtime settings, driver version and exact command
@@ -290,8 +294,11 @@ with the capture, process log, validation and report in
 `$EVIDENCE/soak-YYYY-MM-DD-<revision>/`. The validator checks the native
 renderer, camera path and capture contract. The checker verifies the full
 script, tick count, Ladder mode and resource coverage. Missing evidence
-returns 2. A complete native report returns 0 even with findings.
-`--enforce` is refused for native captures.
+returns 2. With `--full --enforce`, a complete native report returns 1 when
+any resource series has a finding and 0 otherwise. Enforcement uses the
+approved limits and embedded observations only: it refuses `--tolerance`
+overrides, `--samples`, a missing `--full`, and any policy whose status is
+`proposed`. Without `--enforce` a complete report returns 0 even with findings.
 
 ### What the report measures
 
@@ -323,8 +330,9 @@ Smoke wall times cover CPU work only.
 
 For offline inspection of partial or older v3/v4 captures, omit `--full`.
 `--traversal` checks identity pins only. `--tolerance NAME=VALUE` overrides
-a proposed resource setting for analysis. An optional `--samples` sidecar
-can supplement missing series without replacing embedded data. Use
+an approved resource setting for analysis; enforced runs refuse overrides.
+An optional `--samples` sidecar can supplement missing series without
+replacing embedded data. Use
 nondecreasing elapsed seconds and nonnegative finite values.
 
 ```json
