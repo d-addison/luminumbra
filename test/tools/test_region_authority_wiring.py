@@ -457,14 +457,13 @@ class RegionAuthorityWiring(unittest.TestCase):
                 ("void GameSession::AdoptWorldStateFrom(", "clear_world")):
             with self.subTest(name=name):
                 body = function(session, name)
-                self.assertIn("m_activeRegionsEnabled && m_authorityProfile.regional_water", body)
+                self.assertIn("RegionalWaterEnabled()", body)
                 self.assertIn(operation, body)
         resolution = function(session, "void GameSession::ApplyWaterResolutionWiring(")
-        self.assertIn("SetRegionalScheduling(m_activeRegionsEnabled && "
-                      "m_authorityProfile.regional_water);", resolution)
+        self.assertIn("SetRegionalScheduling(RegionalWaterEnabled());", resolution)
         tick = function(session, "std::uint32_t GameSession::TickSimulation(")
         helper = function(session, "void GameSession::UpdateRegionalWaterFromSimulation(")
-        gate = "if (m_activeRegionsEnabled && m_authorityProfile.regional_water && m_waterSystem)"
+        gate = "if (RegionalWaterEnabled() && m_waterSystem)"
         water = function(helper, gate)
         self.assertTrue(helper.startswith(gate))
         self.assertIn("UpdateRegionalFromSimulation( m_registry, anchors, m_activeRegionLedger, "
@@ -478,7 +477,7 @@ class RegionAuthorityWiring(unittest.TestCase):
         for name in ("void GameSession::RestoreWorldClock(",
                      "void GameSession::AdoptWorldStateFrom("):
             guarded = function(function(session, name),
-                               "if (m_activeRegionsEnabled && m_authorityProfile.regional_water")
+                               "if (RegionalWaterEnabled()")
             self.assertIn("ResetRegionalTimeline" if "Clock" in name else "clear_world", guarded)
 
     def test_regional_water_follows_foliage_and_callbacks_before_final_work_publication(self):
@@ -508,7 +507,7 @@ class RegionAuthorityWiring(unittest.TestCase):
                       "UpdateRegionalWaterFromSimulation();", tail)
         self.assertEqual(tail.count("PublishRegionCompletedWork("), 1)
         consumers = function(session, "void GameSession::PublishRegionConsumers(")
-        legacy = function(consumers, "if (!m_authorityProfile.regional_water)")
+        legacy = function(consumers, "if (!RegionalWaterEnabled())")
         self.assertEqual(legacy, "SettleWaterAuthority(defer_water_authority);")
         self.assertIn("foliage->PreparePublication(*this);", consumers)
         self.assertNotIn("adopt_scheduled_pages(", consumers)
@@ -520,7 +519,7 @@ class RegionAuthorityWiring(unittest.TestCase):
         self.assertNotIn("m_regionCompletedWork.clear();", consumers)
         publish = function(session, "void GameSession::PublishRegionCompletedWork(")
         self.assertEqual(function(publish, "if (!m_activeRegionsEnabled)"), "return;")
-        self.assertEqual(function(publish, "if (m_authorityProfile.regional_water)"),
+        self.assertEqual(function(publish, "if (RegionalWaterEnabled())"),
                          "SettleWaterAuthority(defer_water_authority);")
         self.assertEqual(publish.count("SettleWaterAuthority(defer_water_authority);"), 1)
         self.assertLess(publish.index("if (m_regionFault)"),
@@ -672,9 +671,9 @@ class RegionAuthorityWiring(unittest.TestCase):
         session = (ROOT / "src/luminumbra_common/world/GameSession.cpp").read_text(
             encoding="utf-8")
         capture = function(session, "GameSession::CaptureWorldPreparationOptions() const")
-        self.assertIn(".regional_water = m_authorityProfile.regional_water,", capture)
+        self.assertIn(".regional_water = RegionalWaterEnabled(),", capture)
         adopt = function(session, "bool GameSession::AdoptPreparedWorld(")
-        self.assertIn("options.regional_water != m_authorityProfile.regional_water", adopt)
+        self.assertIn("options.regional_water != RegionalWaterEnabled()", adopt)
         read = function(session, "bool GameSession::ReadPreparedWorldState(")
         self.assertIn("options.active_regions ? &state.durable_inventory : nullptr", read)
         self.assertIn("nullptr, options.active_regions && options.regional_water, &state.creatures)", read)
@@ -819,7 +818,7 @@ class RegionAuthorityWiring(unittest.TestCase):
         self.assertLess(tick.index("foliage_step->Commit(*this);"),
                         tick.index("deliver_events();", tick.index("foliage_step->Commit(*this);")))
 
-    def test_default_eviction_has_no_independent_shipping_switch(self):
+    def test_default_eviction_and_water_have_no_independent_shipping_switch(self):
         session = (ROOT / "src/luminumbra_common/world/GameSession.cpp").read_text(
             encoding="utf-8")
         header = (ROOT / "src/luminumbra_common/world/GameSession.h").read_text(
@@ -827,6 +826,8 @@ class RegionAuthorityWiring(unittest.TestCase):
         self.assertNotIn("residency_free_eviction", header + session)
         self.assertIn("const AuthorityProfileOptions m_authorityProfile;", header)
         self.assertIn(": m_authorityProfile(authority_profile)", session)
+        self.assertEqual(function(header, "bool RegionalWaterEnabled() const"),
+                         "return m_activeRegionsEnabled && m_authorityProfile.regional_water;")
         native = (ROOT / "test/common/GameSessionHeadlessWorld_test.cpp").read_text(
             encoding="utf-8")
         default = function(native, "TEST(GameSessionHeadlessWorldTest, "

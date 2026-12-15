@@ -5380,6 +5380,7 @@ TEST(GameSessionHeadlessWorldTest, DisabledRegionsKeepLegacyScheduling) {
         current->SetRootPath(root.root_string());
         current->SetJobSystem(&jobs);
         current->SetActiveRegionsEnabled(false);
+        EXPECT_FALSE(current->CaptureWorldPreparationOptions().regional_water);
         ASSERT_TRUE(current->CreateTransientWorld("Disabled regions", "1337", "default"));
     }
     EXPECT_EQ(SessionWorldHash(session), SessionWorldHash(candidate));
@@ -21212,9 +21213,9 @@ TEST(GameSessionHeadlessWorldTest, BoundaryWaterAndFreezeIgnoreCameraFramesAndRe
     const HeadlessRoot root;
     JobSystem jobs;
     jobs.startup(1);
-    GameSession resident(kHostAuthorityProfile, GameSession::AuthorityProfileTestOnly{});
-    GameSession moving(kHostAuthorityProfile, GameSession::AuthorityProfileTestOnly{});
-    GameSession reloaded(kHostAuthorityProfile, GameSession::AuthorityProfileTestOnly{});
+    GameSession resident;
+    GameSession moving;
+    GameSession reloaded;
     for (auto* session : {&resident, &moving, &reloaded}) {
         ConfigureHostAuthoritySession(*session, root, jobs);
     }

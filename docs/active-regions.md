@@ -6,15 +6,17 @@ The host ledger implements the persistent-active scheduling foundation in
 v0.3.0. Explicitly disabling it retains the legacy simulation periods and hash
 behavior. Budgets remain unlimited in shipped configuration. Landed consumers
 include ground objects, regional fields/weather/scent/energy and regional
-foliage/water; consumer-specific activation and qualification remain separate
-from the ledger switch.
+foliage/water; the active-region gate selects fixed-tick water and scheduling based on
+simulation ownership.
 
 Indexed authority durability and rehydration are implemented, with native qualification pending.
 Durable completed work and ground-object continuation, durable regional fields/weather/scent/energy
 and regional foliage/water continuation (issue #242) are implemented for v0.3.2
-(in preparation), with native qualification pending. Regional continuation performance/default enablement is planned for v0.4.0
-as [issue #320](https://github.com/d-addison/luminumbra/issues/320). These consumers
-retain their individual activation gates. The dedicated server autosaves
+(in preparation), with native qualification pending.
+In v0.3.3, active regions select idle eviction independent of streamed
+chunks and fixed-tick regional water by default, with profiling deferred to
+v0.8.0 under [issue #610](https://github.com/d-addison/luminumbra/issues/610).
+Disabling active regions also disables regional water. The dedicated server autosaves
 every five minutes; this does not qualify those continuation consumers.
 
 ## Planned shared simulation identity

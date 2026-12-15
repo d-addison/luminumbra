@@ -377,7 +377,7 @@ bool GameSession::SettleInitialSimulation(const std::vector<Vec3>& anchors,
     const auto* continuation = RestoredOwnerContinuation();
     const bool water_loaded_from_save =
         continuation || RestoredWorldSnapshot() || GetLastLoadedChunkCount() > 0;
-    const bool regional_boot = m_activeRegionsEnabled && m_authorityProfile.regional_water;
+    const bool regional_boot = RegionalWaterEnabled();
     // Regional boot uses the shipping selector and cell budget, on a transient
     // uncounted timeline. Only canonical columns participate; render layers
     // continue to query those columns without acquiring their own water payloads.
@@ -1910,7 +1910,7 @@ GameSession::WorldPreparationOptions GameSession::CaptureWorldPreparationOptions
             .simulation_tick = GetSimulationTickCount(),
             .world_revision = WorldRevision(),
             .active_regions = m_activeRegionsEnabled,
-            .regional_water = m_authorityProfile.regional_water,
+            .regional_water = RegionalWaterEnabled(),
             .aether_state = m_aetherStateEnabled,
             .job_system_available = m_jobSystem != nullptr,
             .transient_creation = false,
@@ -1953,7 +1953,7 @@ bool GameSession::AdoptPreparedWorld(const std::shared_ptr<WorldPreparation>& pr
     if (options.root_path != m_rootPath || options.configured_save_root != GetSaveRootPath() ||
         options.required_assets != m_requiredClientAssets ||
         options.active_regions != m_activeRegionsEnabled ||
-        options.regional_water != m_authorityProfile.regional_water ||
+        options.regional_water != RegionalWaterEnabled() ||
         options.aether_state != m_aetherStateEnabled ||
         options.ledger_config != m_activeRegionLedger.config() ||
         options.scheduler_override != m_regionSchedulerOverride ||
@@ -2415,8 +2415,7 @@ void GameSession::ApplyWaterResolutionWiring() {
     if (!m_worldSystem) {
         return;
     }
-    m_waterSystem->SetRegionalScheduling(m_activeRegionsEnabled &&
-                                         m_authorityProfile.regional_water);
+    m_waterSystem->SetRegionalScheduling(RegionalWaterEnabled());
     m_worldSystem->SetWaterSimResolution(static_cast<int>(m_waterHighResEnabled
                                                               ? Systems::WaterDetailLevel::High
                                                               : Systems::WaterDetailLevel::Medium));
@@ -2471,7 +2470,7 @@ void BlendCreatureSurvivalWishes(entt::registry& registry,
 
 // Regional water runs after the tick's events and before its completed work is published.
 void GameSession::UpdateRegionalWaterFromSimulation() {
-    if (m_activeRegionsEnabled && m_authorityProfile.regional_water && m_waterSystem) {
+    if (RegionalWaterEnabled() && m_waterSystem) {
         const auto anchors = RegionalWaterAnchors(m_replicatedSimulationAnchors,
                                                   m_activeRegionLedger.local_anchor());
         m_waterSystem->UpdateRegionalFromSimulation(
@@ -3247,7 +3246,7 @@ std::uint32_t GameSession::TickSimulation(double frame_dt, bool defer_water_auth
                 // same-tick births/deaths and their writes cannot be overwritten.
                 // Foliage IDs reach the shared allocator before callback allocations.
                 deliver_events();
-                if (!m_authorityProfile.regional_water) {
+                if (!RegionalWaterEnabled()) {
                     SettleWaterAuthority(defer_water_authority);
                 }
             } else if (m_activeRegionsEnabled) {
@@ -4298,7 +4297,7 @@ void GameSession::PublishRegionConsumers(FieldPageState* fields,
     static_assert(std::is_nothrow_move_assignable_v<FieldPageState>);
     m_regionalFieldView = fields;
     // Preserve legacy observer ordering. Regional water settles after foliage and events.
-    if (!m_authorityProfile.regional_water) {
+    if (!RegionalWaterEnabled()) {
         SettleWaterAuthority(defer_water_authority);
     }
     if (m_regionFault) {
@@ -4364,7 +4363,7 @@ void GameSession::PublishRegionCompletedWork(RegionalEnergyStep* energy,
     }
     // Consumers already published scent, foliage, energy ages and foliage IDs before callbacks.
     // Publish the combined totals exactly once, including this tick's water.
-    if (m_authorityProfile.regional_water) {
+    if (RegionalWaterEnabled()) {
         SettleWaterAuthority(defer_water_authority);
     }
     if (m_regionFault) {
@@ -5676,7 +5675,7 @@ GroundNotifications GameSession::CaptureGroundNotifications() const {
 void GameSession::RestoreWorldClock(const WorldClock& clock) {
     m_worldClock = clock;
     m_simulationClock.reset(clock.tick());
-    if (m_activeRegionsEnabled && m_authorityProfile.regional_water && m_waterSystem) {
+    if (RegionalWaterEnabled() && m_waterSystem) {
         m_waterSystem->ResetRegionalTimeline();
     }
     if (m_energyFieldState)
@@ -7469,8 +7468,7 @@ void GameSession::AdoptWorldStateFrom(const fs::path& save_dir, LoadedWorldState
     m_restoredWorldSnapshot = false;
     // Owner physics was restored above after clearing the previous world. A
     // second clear would destroy its admitted collision horizon and BodyIDs.
-    if (m_activeRegionsEnabled && m_authorityProfile.regional_water &&
-        !m_restoredOwnerContinuation) {
+    if (RegionalWaterEnabled() && !m_restoredOwnerContinuation) {
         m_worldSystem->clear_world(m_physicsSystem.get());
     }
     m_fieldPages = std::move(saved.field_pages);

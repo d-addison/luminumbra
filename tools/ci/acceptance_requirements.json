@@ -1629,8 +1629,8 @@
     {
       "id": "ar.scope.006",
       "source": "docs/active-regions.md#active-region-ledger-and-scheduler",
-      "quote": "consumer-specific activation and qualification remain separate from the ledger switch.",
-      "text": "consumer-specific activation and qualification remain separate from the ledger switch."
+      "quote": "the active-region gate selects fixed-tick water and scheduling based on simulation ownership.",
+      "text": "the active-region gate selects fixed-tick water and scheduling based on simulation ownership."
     },
     {
       "id": "ar.activation.001",
@@ -3525,14 +3525,14 @@
     {
       "id": "ar.scope.008",
       "source": "docs/active-regions.md#active-region-ledger-and-scheduler",
-      "quote": "Regional continuation performance/default enablement is planned for v0.4.0 as [issue #320](https://github.com/d-addison/luminumbra/issues/320).",
-      "text": "Regional continuation performance/default enablement is planned for v0.4.0 as [issue #320](https://github.com/d-addison/luminumbra/issues/320)."
+      "quote": "In v0.3.3, active regions select idle eviction independent of streamed chunks and fixed-tick regional water by default, with profiling deferred to v0.8.0 under [issue #610](https://github.com/d-addison/luminumbra/issues/610).",
+      "text": "In v0.3.3, active regions select idle eviction independent of streamed chunks and fixed-tick regional water by default, with profiling deferred to v0.8.0 under [issue #610](https://github.com/d-addison/luminumbra/issues/610)."
     },
     {
       "id": "ar.scope.009",
       "source": "docs/active-regions.md#active-region-ledger-and-scheduler",
-      "quote": "These consumers retain their individual activation gates.",
-      "text": "These consumers retain their individual activation gates."
+      "quote": "Disabling active regions also disables regional water.",
+      "text": "Disabling active regions also disables regional water."
     },
     {
       "id": "ar.scope.010",
