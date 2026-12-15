@@ -38,6 +38,7 @@ namespace ScenarioName {
     X(lod_boundary_oscillation_smoke)                                                              \
     X(lod_seam_arrival_smoke)                                                                      \
     X(persistence_roundtrip_smoke)                                                                 \
+    X(storm_reload_smoke)                                                                          \
     X(player_view_smoke)                                                                           \
     X(farlod_horizon_smoke)                                                                        \
     X(skinned_mesh_visual_smoke)                                                                   \
@@ -325,6 +326,17 @@ struct RuntimeScenarioConfig {
     }
     bool persistence_roundtrip_smoke() const {
         return scenario == ScenarioName::persistence_roundtrip_smoke;
+    }
+    // Active storm quit/reload: the save phase enters a storm, saves and continues; the
+    // load phase restores the same session directory and continues.
+    bool storm_reload_smoke() const {
+        return scenario == ScenarioName::storm_reload_smoke;
+    }
+    // The two-process persistence scenarios restore the shared session directory at world
+    // entry in their load phase instead of the world's own save directory.
+    bool restores_session_directory() const {
+        return (persistence_roundtrip_smoke() || storm_reload_smoke()) &&
+               persistence_phase == "load" && !persistence_session_dir.empty();
     }
     bool player_view_smoke() const {
         return scenario == ScenarioName::player_view_smoke;

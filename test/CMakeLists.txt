@@ -2474,6 +2474,17 @@ add_executable(skinned_test_assets_test
 target_include_directories(skinned_test_assets_test PRIVATE ../src)
 target_link_libraries(skinned_test_assets_test PRIVATE gtest_main luminumbra_common)
 
+# Headless storm quit/reload continuity: drives the client scenario's real capture module
+# against two GameSession instances that share one saved-world directory (issue #1870).
+add_executable(storm_reload_evidence_test
+    common/storm_reload_evidence_test.cpp
+    ../src/luminumbra_client/core/scenarios/StormReloadEvidence.cpp
+)
+target_include_directories(storm_reload_evidence_test PRIVATE ../src ../src/luminumbra_common)
+target_compile_definitions(storm_reload_evidence_test PRIVATE
+    LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
+target_link_libraries(storm_reload_evidence_test PRIVATE gtest_main luminumbra_common)
+
 # Standalone main gate programs registered directly with CTest.
 add_executable(eventbus_order_gate_test
     simulation/eventbus_order_gate_test.cpp
@@ -2818,6 +2829,7 @@ set(LUMINUMBRA_GTEST_TARGETS
     filesystem_path_test
     unique_temp_path_test
     skinned_test_assets_test
+    storm_reload_evidence_test
     tree_lod_test
     rendering_defaults_test
     sky_deck_metrics_test

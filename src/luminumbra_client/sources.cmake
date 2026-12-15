@@ -188,6 +188,7 @@ set(CLIENT_QA_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/core/scenarios/SkinnedMeshTestAssets.cpp
     ${CMAKE_CURRENT_LIST_DIR}/core/scenarios/SkinnedMeshVisualSmoke.cpp
     ${CMAKE_CURRENT_LIST_DIR}/core/scenarios/SkyboxVisual.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/core/scenarios/StormReloadEvidence.cpp
     ${CMAKE_CURRENT_LIST_DIR}/core/scenarios/StreamingLodBoundary.cpp
     ${CMAKE_CURRENT_LIST_DIR}/core/scenarios/TimeOfDaySeasonSweep.cpp
     ${CMAKE_CURRENT_LIST_DIR}/core/scenarios/WaterfallVisual.cpp

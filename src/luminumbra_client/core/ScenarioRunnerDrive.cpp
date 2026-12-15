@@ -11,6 +11,7 @@
 #include "core/Log.h"
 #include "core/PresentationClock.h"
 #include "core/scenarios/ScenarioCommon.h"
+#include "core/scenarios/StormReloadEvidence.h"
 #include "luminumbra_common/components/CoreComponents.h"
 #include "luminumbra_common/systems/PhysicsSystem.h"
 #include "luminumbra_common/systems/SHIELD_WorldSystem.h"
@@ -91,7 +92,7 @@ ScenarioRunner::InGameDrive ScenarioRunnerImpl::onGameStateInGame(float deltaTim
     // picked the first matching scenario driver. Each drive* method carries
     // its original guard and body; the first that fires wins, exactly like
     // the else-if chain did.
-    if (drivePersistenceRoundtrip()) {
+    if (drivePersistenceRoundtrip() || driveStormReload()) {
         return InGameDrive::kBreakCase;
     }
     if (driveTemporalAudit() || driveLodGround() || driveWaterVisual() || driveMaterialVisual() ||
@@ -136,6 +137,75 @@ bool ScenarioRunnerImpl::drivePersistenceRoundtrip() {
         return true;
     }
     return false;
+}
+
+bool ScenarioRunnerImpl::driveStormReload() {
+    // Storm quit/reload phases run once on the first ready frame and exit
+    // cleanly. The runner owns every tick here (main_client advances none of
+    // its own before this frame's driver), so the captures see exactly the
+    // restored or entered world plus the ticks the phase asks for.
+    if (!scenario_config.storm_reload_smoke() || !scenario_ready || storm_reload_phase_attempted) {
+        return false;
+    }
+    storm_reload_phase_attempted = true;
+    namespace StormReload = Luminumbra::Client::ScenarioHarness::StormReload;
+    auto& session = *gameSession;
+    StormReload::PhaseResult phase_result;
+    if (!session.GetWorldSystem() || !session.GetPhysicsSystem()) {
+        phase_result.failure_reason = "world_system_missing";
+    } else {
+        const Luminumbra::Vec3 spawn = session.GetMetadata().spawnPoint;
+        const glm::vec3 anchor(spawn.x, spawn.y + 1.8f, spawn.z);
+        // Same ordering as the temporal sweep: collisions, player anchor,
+        // physics, simulation, then streaming and water authority.
+        const StormReload::TickFn tick = [&session, anchor]() {
+            const auto next = session.GetSimulationTickCount() + 1;
+            if (session.GetRegionSchedulerFault() ||
+                !session.GetPhysicsSystem()->prepare_simulation_collisions({}, next)) {
+                return false;
+            }
+            const auto delta = session.GetSimulationClock().fixed_dt();
+            session.SetLocalPlayerSimulationPosition(anchor, false);
+            session.GetPhysicsSystem()->update(static_cast<float>(delta));
+            if (session.TickSimulation(delta, true) != 1 || session.GetRegionSchedulerFault()) {
+                return false;
+            }
+            session.GetWorldSystem()->update(
+                session.GetRegistry(), anchor, session.GetPhysicsSystem());
+            session.GetWorldSystem()->sync_water_authority();
+            return true;
+        };
+        const std::string timestamp = TimestampUtc();
+        if (scenario_config.persistence_phase == "load") {
+            phase_result = StormReload::RunLoadPhase(
+                session, scenario_config.persistence_session_dir, tick, timestamp);
+        } else {
+            renderPipeline.prepare_world_swap();
+            phase_result = StormReload::RunSavePhase(
+                session, scenario_config.persistence_session_dir, tick, timestamp);
+        }
+        const char* artifact_name = scenario_config.persistence_phase == "load"
+                                        ? StormReload::kLoadArtifactName
+                                        : StormReload::kSaveArtifactName;
+        if (!StormReload::WriteArtifact(
+                scenario_config.artifact_dir, artifact_name, phase_result.artifact) &&
+            phase_result.passed) {
+            phase_result.passed = false;
+            phase_result.failure_reason = "artifact_write_failed";
+        }
+    }
+    if (!phase_result.passed) {
+        scenario_failed = true;
+        scenario_failure_reason = "storm_reload_phase_" + phase_result.failure_reason;
+        runtime_state_recorder.capture(scenario_failure_reason,
+                                       &jobSystem,
+                                       gameSession.get(),
+                                       &renderPipeline,
+                                       scenario_frame_count,
+                                       last_readiness_report);
+    }
+    glfwSetWindowShouldClose(window, true);
+    return true;
 }
 
 bool ScenarioRunnerImpl::driveLodGround() {
