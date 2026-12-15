@@ -5532,7 +5532,10 @@ GameSession::CaptureAuthorityHashes(const std::string& entity_snapshot_json,
         // water ownership. Both belong to the host's simulation boundary: publishing here
         // would change chunk lifecycle state and make later captures depend on read order.
         m_worldSystem->quiesce_streaming_jobs_for_save();
-        const auto cursor = m_worldSystem->GetWaterSimWindowCursor();
+        const auto cursor = m_worldSystem->CheckedWaterSimWindowCursor(m_waterSystem.get());
+        if (!cursor) {
+            return {AuthorityCaptureStatus::MissingCursor, std::nullopt};
+        }
         WorldStreamingState state;
         for (const auto& chunk : m_worldSystem->snapshot_streamed_chunks()) {
             if (chunk && chunk->has_simulation_authority() &&
@@ -5541,28 +5544,23 @@ GameSession::CaptureAuthorityHashes(const std::string& entity_snapshot_json,
             }
             state.insert_chunk(chunk);
         }
-        std::optional<std::string> projection;
+        std::optional<Persistence::AuthorityRegionDigests> projection;
         // Streamed/sub-hash captures never read regional owners or the save index.
         if (m_activeRegionsEnabled && want_chunk) {
             const auto keys = m_worldSystem->authority_region_keys();
             const auto directory =
                 m_regionDurableDirectory.empty() ? GetWorldSaveDir() : m_regionDurableDirectory;
-            std::string regional = "authoritative_chunks:v2:" + std::to_string(cursor) + ":";
             std::optional<Persistence::RegionDigestOperation> operation;
             RunWorkerBoundary(m_jobSystem, "authority-digest-open", [&] {
                 operation.emplace(directory, m_regionRequiresIndex);
             });
-            struct RegionInput {
-                RegionKey key;
-                std::uint64_t digest;
-            };
             // One entry per participating authority region, only at explicit hash capture.
-            std::vector<RegionInput> regions;
+            auto& regions = projection.emplace();
             regions.reserve(keys.size());
             for (const auto& [rx, rz] : keys) {
                 const RegionKey key{rx, rz};
                 const auto record = m_activeRegionLedger.records().find(key);
-                RegionInput input{key, 0};
+                Persistence::AuthorityRegionDigest input{key, 0};
                 if (record != m_activeRegionLedger.records().end() &&
                     record->second.state == RegionState::Frozen && !record->second.wake_pending) {
                     input.digest = record->second.frozen_digest;
@@ -5589,12 +5587,6 @@ GameSession::CaptureAuthorityHashes(const std::string& entity_snapshot_json,
                 }
                 regions.push_back(input);
             }
-            // All refusals from regional reads precede the first authority hash fold.
-            for (const auto& input : regions) {
-                regional += std::to_string(input.key.x) + "," + std::to_string(input.key.z) + ":" +
-                            std::to_string(input.digest) + ";";
-            }
-            projection = std::move(regional);
         }
         Persistence::AuthorityRuntimeHashes runtime;
         const auto record_runtime = [&] {
@@ -6131,6 +6123,12 @@ bool GameSession::PrepareWorldMetadataTo(const fs::path& save_dir,
                                          bool full_metadata,
                                          std::string& bytes,
                                          const std::string* owner_bytes) const {
+    const auto cursor = m_worldSystem
+                            ? m_worldSystem->CheckedWaterSimWindowCursor(m_waterSystem.get())
+                            : std::nullopt;
+    if (!cursor) {
+        return false;
+    }
     nlohmann::json owner_metadata;
     bool owner_metadata_missing = true;
     if (owner_bytes) {
@@ -6188,8 +6186,7 @@ bool GameSession::PrepareWorldMetadataTo(const fs::path& save_dir,
                    (!missing && (!metadata.is_object() || !Persistence::AdmitMetadata(metadata)))) {
             return false;
         }
-        const auto cursor = m_worldSystem->GetWaterSimWindowCursor();
-        if (missing && cursor == 0 && !owner_bytes) {
+        if (missing && cursor.value() == 0 && !owner_bytes) {
             bytes.clear();
             return true;
         }
@@ -6213,7 +6210,7 @@ bool GameSession::PrepareWorldMetadataTo(const fs::path& save_dir,
                     ? Persistence::WorldSaveService::kIndexedMetadataVersion
                     : Persistence::WorldSaveService::kContainerVersion;
         }
-        metadata["waterSimCursor"] = cursor;
+        metadata["waterSimCursor"] = cursor.value();
         // A partial save never raises what the destination already records.
         if (const auto revision = std::min(SavedTerrainMesherRevision(m_metadata),
                                            ReadTerrainMesherRevision(metadata));
@@ -6259,8 +6256,7 @@ bool GameSession::PrepareWorldMetadataTo(const fs::path& save_dir,
         // chunks are awake than the per-tick cap). Persist it so a loaded session
         // resimulates the exact windows the original would. Saves that predate this
         // field load as 0 (the fresh-boot value).
-        {"waterSimCursor",
-         m_worldSystem ? m_worldSystem->GetWaterSimWindowCursor() : std::size_t{0}}};
+        {"waterSimCursor", cursor.value()}};
 
     if (m_metadata.seedConversionVersion != 0) {
         metadata_json["seedConversionVersion"] = m_metadata.seedConversionVersion;
@@ -6525,7 +6521,8 @@ bool GameSession::SaveWorldStateToImpl(const std::filesystem::path& save_dir,
                                        bool full_snapshot,
                                        bool write_metadata) {
     ResetSaveWork(report);
-    if (!m_worldUsable || FoliageStep::PersistencePending(*this)) {
+    if (!m_worldUsable || FoliageStep::PersistencePending(*this) || !m_worldSystem ||
+        !m_worldSystem->CheckedWaterSimWindowCursor(m_waterSystem.get())) {
         return false;
     }
     if (const char* error = Persistence::PublicationFilesystem::SaveVolumeError(save_dir)) {
@@ -6962,7 +6959,8 @@ bool GameSession::LoadWorldState() {
 bool GameSession::LoadWorldStateFrom(const std::filesystem::path& save_dir) {
     if (FoliageStep::LoadPending(*this) || !IsSimulationTickBoundary())
         return false;
-    if (!m_worldUsable || !m_worldSystem || save_dir.empty()) {
+    if (!m_worldUsable || !m_worldSystem || save_dir.empty() ||
+        !m_worldSystem->CheckedWaterSimWindowCursor(m_waterSystem.get())) {
         return false;
     }
 

@@ -6637,6 +6637,25 @@ bool NeedsRegionalAuthority(AuthorityCaptureParts parts) {
            parts == AuthorityCaptureParts::Chunk;
 }
 
+void CheckNextRegionKey(std::optional<world::RegionKey>& previous, world::RegionKey key) {
+    ValidateRegionDigestKey(key);
+    if (previous && !(*previous < key)) {
+        throw std::invalid_argument("Unordered or duplicate authority region");
+    }
+    previous = key;
+}
+
+std::string HashAuthorityRegions(const AuthorityRegionDigests& regions, std::uint64_t cursor) {
+    std::string projection = "authoritative_chunks:v2:" + std::to_string(cursor) + ":";
+    std::optional<world::RegionKey> previous;
+    for (const auto& [key, digest] : regions) {
+        CheckNextRegionKey(previous, key);
+        projection += std::to_string(key.x) + "," + std::to_string(key.z) + ":" +
+                      std::to_string(digest) + ";";
+    }
+    return StableChecksum(projection);
+}
+
 PreparedRegionDigest PrepareRegionDigest(const std::filesystem::path& save_dir,
                                          world::RegionKey key,
                                          const RegionDigestInputs& inputs,
@@ -6646,14 +6665,15 @@ std::uint64_t HashRegionDigestChunks(const std::vector<std::shared_ptr<Chunk>>& 
                                      const std::string& field_page_bytes);
 } // namespace
 
-AuthorityCaptureResult CaptureAuthorityHashes(const WorldStreamingState& state,
-                                              std::optional<std::uint64_t> water_sim_cursor,
-                                              const std::optional<std::string>& regional_projection,
-                                              const std::string& entity_snapshot_json,
-                                              const AuthorityRuntimeHashes& runtime,
-                                              AuthorityCaptureParts parts,
-                                              AuthoritySubHashMask requested,
-                                              AuthorityHashWork* work) try {
+AuthorityCaptureResult
+CaptureAuthorityHashes(const WorldStreamingState& state,
+                       std::optional<std::uint64_t> water_sim_cursor,
+                       const std::optional<AuthorityRegionDigests>& regional_digests,
+                       const std::string& entity_snapshot_json,
+                       const AuthorityRuntimeHashes& runtime,
+                       AuthorityCaptureParts parts,
+                       AuthoritySubHashMask requested,
+                       AuthorityHashWork* work) try {
     if (!IsValidSubHashMask(requested)) {
         return {AuthorityCaptureStatus::PreparationRefused, std::nullopt};
     }
@@ -6677,7 +6697,7 @@ AuthorityCaptureResult CaptureAuthorityHashes(const WorldStreamingState& state,
     const std::string streamed =
         want_streamed ? ComputeWorldStreamingStateHash(state, cursor, work) : std::string();
     const std::string chunk =
-        want_chunk ? (regional_projection ? StableChecksum(*regional_projection) : streamed)
+        want_chunk ? (regional_digests ? HashAuthorityRegions(*regional_digests, cursor) : streamed)
                    : std::string();
     WorldStreamingStateSubHashes sub;
     if (want_sub) {
@@ -6746,12 +6766,7 @@ AuthorityCaptureResult CaptureAuthorityHashes(const WorldStreamingState& state,
     // Work is bounded by the caller's participating regions and their grouped owner inputs;
     // there is no world inventory scan. Durable decode retains at most one prepared region.
     for (const auto& region : regional.regions) {
-        ValidateRegionDigestKey(region.key);
-        if (previous && !(previous->x < region.key.x ||
-                          (previous->x == region.key.x && previous->z < region.key.z))) {
-            return {AuthorityCaptureStatus::PreparationRefused, std::nullopt};
-        }
-        previous = region.key;
+        CheckNextRegionKey(previous, region.key);
         if (!region.frozen_digest && (HasIncompleteAuthority(region.inputs.live) ||
                                       HasIncompleteAuthority(region.inputs.parked))) {
             return {AuthorityCaptureStatus::IncompleteOwner, std::nullopt};
@@ -6761,8 +6776,8 @@ AuthorityCaptureResult CaptureAuthorityHashes(const WorldStreamingState& state,
     // publish between regions, so the projection folds a single publication generation.
     const detail::SnapshotReadOwnership capture_ownership;
     RegionDigestOperation operation(regional.save_dir, regional.require_index);
-    std::string projection =
-        "authoritative_chunks:v2:" + std::to_string(water_sim_cursor.value()) + ":";
+    AuthorityRegionDigests projection;
+    projection.reserve(regional.regions.size());
     for (const auto& region : regional.regions) {
         std::uint64_t digest = 0;
         if (region.frozen_digest.has_value()) {
@@ -6783,8 +6798,7 @@ AuthorityCaptureResult CaptureAuthorityHashes(const WorldStreamingState& state,
             digest = HashPreparedRegionDigest(*prepared);
         }
         // The checked local prepared value has been released before the next owner read.
-        projection += std::to_string(region.key.x) + "," + std::to_string(region.key.z) + ":" +
-                      std::to_string(digest) + ";";
+        projection.push_back({region.key, digest});
     }
     return CaptureAuthorityHashes(state,
                                   water_sim_cursor,

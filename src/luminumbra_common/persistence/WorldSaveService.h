@@ -135,12 +135,20 @@ struct AuthorityCaptureResult {
     std::optional<AuthorityHashCapture> capture;
 };
 
+// Settled region digests contain no global scheduling state. Only capture encodes
+// the cursor, so reusing the same owners cannot reuse a previous window.
+struct AuthorityRegionDigest {
+    world::RegionKey key;
+    std::uint64_t digest;
+};
+using AuthorityRegionDigests = std::vector<AuthorityRegionDigest>;
+
 // Owner-thread, settled inputs only. Refusal never returns a partially filled capture.
-// An absent regional projection selects the legacy streamed chunk slot.
+// Absent digests select the legacy streamed slot. An empty list is a regional world.
 [[nodiscard]] AuthorityCaptureResult
 CaptureAuthorityHashes(const WorldStreamingState& state,
                        std::optional<std::uint64_t> water_sim_cursor,
-                       const std::optional<std::string>& regional_projection = std::nullopt,
+                       const std::optional<AuthorityRegionDigests>& regional_digests = std::nullopt,
                        const std::string& entity_snapshot_json = {},
                        const AuthorityRuntimeHashes& runtime = {},
                        AuthorityCaptureParts parts = AuthorityCaptureParts::All,

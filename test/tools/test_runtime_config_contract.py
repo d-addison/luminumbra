@@ -344,7 +344,7 @@ class RuntimeConfigSourceContract(unittest.TestCase):
         prefix = ("AuthorityCaptureResultCaptureAuthorityHashes(constWorldStreamingState&state,"
                   "std::optional<std::uint64_t>water_sim_cursor,")
         return (service,
-                cpp_block(service, prefix + "conststd::optional<std::string>&regional_projection"),
+                cpp_block(service, prefix + "conststd::optional<AuthorityRegionDigests>&regional_digests"),
                 cpp_block(service, prefix + "constAuthorityRegionalInputs&regional"))
 
     def test_authority_capture_slots_keep_legacy_domains(self):
@@ -355,13 +355,17 @@ class RuntimeConfigSourceContract(unittest.TestCase):
                          "parts==AuthorityCaptureParts::Chunk;}")
         for expression in (
                 "want_streamed?ComputeWorldStreamingStateHash(state,cursor,work):std::string()",
-                "want_chunk?(regional_projection?StableChecksum(*regional_projection):streamed):std::string()",
+                "want_chunk?(regional_digests?HashAuthorityRegions(*regional_digests,cursor):streamed):std::string()",
                 "sub=ComputeWorldStreamingStateSubHashes(state,cursor,requested,work);",
                 "sub.entities=StableChecksum(entity_snapshot_json);",
                 "ComposeWorldHash(chunk,runtime.wind,runtime.weather,runtime.aether,"
                 "runtime.scent,runtime.ecology,runtime.plant)"):
             self.assertIn(expression, capture)
         self.assertIn("parts==AuthorityCaptureParts::StreamedAndSubHashes", capture)
+        fold = cpp_block(service, "std::stringHashAuthorityRegions(")
+        self.assertEqual(service.count('"authoritative_chunks:v2:"'), 1)
+        self.assertIn('"authoritative_chunks:v2:"+std::to_string(cursor)+":"', fold)
+        self.assertIn("returnStableChecksum(projection);", fold)
         for field in ("wind", "weather", "aether", "aether_state"):
             self.assertIn("sub." + field + "=runtime." + field + ";", capture)
         header = compact_cpp((ROOT / "src/luminumbra_common/persistence/WorldSaveService.h")
@@ -418,7 +422,7 @@ class RuntimeConfigSourceContract(unittest.TestCase):
         self.assertLess(regional.index(guard), regional.index(loop))
         self.assertNotIn("prepared", loop.replace(local, ""))
         self.assertNotIn("PreparedRegionDigest", regional.replace(local, ""))
-        self.assertLess(loop.index(local), loop.index("projection+="))
+        self.assertLess(loop.index(local), loop.index("projection.push_back({region.key,digest})"))
         for container in ("vector<PreparedRegionDigest", "vector<std::optional<PreparedRegionDigest"):
             self.assertNotIn(container, service)
         prepare = cpp_block(service, "PreparedRegionDigestRegionDigestOperation::prepare(")
@@ -452,6 +456,8 @@ class RuntimeConfigSourceContract(unittest.TestCase):
         self.assertIn("CaptureAuthorityHashes({},Persistence::AuthorityCaptureParts::Chunk)", chunk)
         self.assertIn("returnresult.capture?result.capture->chunk:std::string();", chunk)
         capture = cpp_block(session, "GameSession::CaptureAuthorityHashes(")
+        self.assertNotIn("authoritative_chunks:v2:", session)
+        self.assertIn("CheckedWaterSimWindowCursor(m_waterSystem.get())", capture)
         self.assertIn("constboolwant_chunk=parts==AuthorityCaptureParts::All||"
                       "parts==AuthorityCaptureParts::Composite||parts==AuthorityCaptureParts::Chunk;",
                       capture)
@@ -1650,6 +1656,13 @@ class RuntimeConfigSourceContract(unittest.TestCase):
         scenario = compact_cpp((ROOT / "src/luminumbra_client/core/scenarios/PersistenceRoundtrip.cpp")
                                .read_text(encoding="utf-8"))
         self.assertIn("SaveWorldStateTo(config.persistence_session_dir,&save_report,true)", scenario)
+        self.assertIn("CaptureEditedChunks(restricted,world_system->"
+                      "CheckedWaterSimWindowCursor(game_session->GetWaterSystem()))", scenario)
+        self.assertIn("CaptureEditedChunks(restricted,saved_water_cursor)", scenario)
+        self.assertIn("CaptureAuthorityHashes(restricted,cursor,std::nullopt,{},{},"
+                      "Persistence::AuthorityCaptureParts::Chunk)", scenario)
+        self.assertEqual(scenario.count("hashes.capture->streamed"), 2)
+        self.assertNotIn("save_service.world_hash(", scenario)
 
     def test_client_complete_saves_include_metadata(self):
         exit_save = compact_cpp((ROOT / "src/luminumbra_client/app/SessionExit.h")
