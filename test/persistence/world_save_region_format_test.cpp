@@ -1116,6 +1116,10 @@ TEST(WorldSaveRegionFormat, ExactIndexedReadDistinguishesAbsentFromLostOrCorrupt
         ASSERT_TRUE(WorldSaveService{}.save_world(state, save.path));
         ASSERT_TRUE(transaction.commit(nullptr));
     }
+    Luminumbra::Ecs::EntityRegistrySnapshot empty;
+    ASSERT_TRUE(WorldSaveService::load_plant_entities(empty, save.path));
+    EXPECT_TRUE(empty.entities.empty());
+    EXPECT_EQ(empty.next_id, 1u);
     const auto found = WorldSaveService::read_chunk(save.path, {40, 0, -40}, true);
     ASSERT_EQ(found.status, WorldSaveService::ChunkReadStatus::Found);
     ASSERT_NE(found.chunk, nullptr);
@@ -1884,8 +1888,7 @@ TEST(WorldSaveRegionFormat, CancellationAtEachSavedPayloadOpenDiscardsStagedAuth
     using namespace Luminumbra::Persistence;
     TempSaveDir directory("cancel_payload_open");
     WorldStreamingState state;
-    AddFixtureChunk(state, IVec3(0, 0, 0), 1);
-    ASSERT_TRUE(WorldSaveService{}.save_world(state, directory.path));
+    state.get_or_create_chunk({0, 0, 0})->sdf_data.assign(17 * 17 * 17, -2.0f);
     world::WorldClock clock(100);
     world::ActiveRegionLedger ledger({}, clock);
     // Empty anchorless ledgers intentionally have no file. Persist authority so
@@ -1894,12 +1897,14 @@ TEST(WorldSaveRegionFormat, CancellationAtEachSavedPayloadOpenDiscardsStagedAuth
     nlohmann::json metadata = {{"container_version", WorldSaveService::kContainerVersion},
                                {"terrainGenerationRevision", 1}};
     clock.write_metadata(metadata);
+    std::vector<std::string> save_errors;
+    metadata["container_version"] = WorldSaveService::kIndexedMetadataVersion;
+    metadata["snapshotFormat"] = 1;
     ASSERT_TRUE(WorldSaveService::save_metadata_and_active_regions(
-        metadata.dump(), ledger, directory.path));
-    Ecs::EntityRegistrySnapshot plants;
-    plants.entities.push_back(
-        Ecs::EntitySnapshotRecord{.entity_id = 1, .name = "plant", .components = {}});
-    ASSERT_TRUE(WorldSaveService::save_plant_entities(plants, directory.path));
+        metadata.dump(), ledger, directory.path, &save_errors))
+        << ::testing::PrintToString(save_errors);
+    ASSERT_TRUE(WorldSaveService{}.save_world(state, directory.path, &save_errors))
+        << ::testing::PrintToString(save_errors);
     for (const auto& path : {directory.path / "world_info.json",
                              WorldSaveService::world_manifest_path(directory.path),
                              WorldSaveService::region_file_path(directory.path, 0, 0),

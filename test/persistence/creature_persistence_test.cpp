@@ -61,6 +61,7 @@ entt::entity Creature(entt::registry& r, std::uint64_t id) {
 void Plant(entt::registry& r, std::uint64_t id) {
     const auto e = r.create();
     r.emplace<C::TransformComponent>(e);
+    r.emplace<C::SimulationIdentityComponent>(e, id);
     r.emplace<C::PlantTag>(e);
     r.emplace<C::PlantGenomeComponent>(e);
     r.emplace<C::PlantGrowthComponent>(e);
@@ -963,7 +964,7 @@ TEST(CreaturePersistence, DurablePlantReferencesResolveAndUnsupportedOrWrongKind
     const auto plant = *r.view<C::PlantTag>().begin();
     r.emplace<C::SensesComponent>(e).nearest_food_source = plant;
     auto snapshot = A::BuildCreatureSnapshot(r);
-    const auto plants = F::BuildPlantEntitySnapshot(r, true);
+    const auto plants = F::BuildPlantEntitySnapshot(r, 3);
     std::string error;
     EXPECT_TRUE(A::ValidateCreatureSnapshot(snapshot, Ledger(2), {}, plants, error)) << error;
     entt::registry restored;
@@ -977,6 +978,9 @@ TEST(CreaturePersistence, DurablePlantReferencesResolveAndUnsupportedOrWrongKind
     EXPECT_TRUE(restored.all_of<C::PlantTag>(remapped));
     EXPECT_EQ(restored.get<C::PlantRegionComponent>(remapped).persistent_id,
               r.get<C::PlantRegionComponent>(plant).persistent_id);
+    r.remove<C::PlantRegionComponent>(plant);
+    EXPECT_EQ(A::SerializeCreatureSnapshot(A::BuildCreatureSnapshot(r)),
+              A::SerializeCreatureSnapshot(snapshot));
     EXPECT_FALSE(A::ValidateCreatureSnapshot(snapshot, Ledger(2), {}, {}, error));
     snapshot.entities[0].components["Senses"]["data"]["nearest_food_source"]["kind"] = "creature";
     A::CreatureSnapshot loaded;
@@ -1029,7 +1033,7 @@ TEST(CreaturePersistence, SharedAllocatorRefusesGroundAndPlantCollisionsAndUnall
     entt::registry p;
     Plant(p, 1);
     EXPECT_FALSE(A::ValidateCreatureSnapshot(
-        snapshot, Ledger(1), {}, F::BuildPlantEntitySnapshot(p, true), error));
+        snapshot, Ledger(1), {}, F::BuildPlantEntitySnapshot(p, 2), error));
     EXPECT_FALSE(A::ValidateCreatureSnapshot(snapshot, Ledger(0), {}, {}, error));
     snapshot.entities[0].components["Region"]["data"]["region_stamp"] = 11;
     EXPECT_FALSE(A::ValidateCreatureSnapshot(snapshot, Ledger(1), {}, {}, error));
@@ -1315,6 +1319,7 @@ TEST(CreaturePersistence, ExistingIdentitiesRequireMatchingKindsAndValidIdDomain
                       {"threat_distance_bits", 0}}}};
                 const auto target = destination.create();
                 if (plant) {
+                    destination.emplace<C::SimulationIdentityComponent>(target, id);
                     destination.emplace<C::PlantRegionComponent>(target).persistent_id = id;
                     if (correct_kind)
                         destination.emplace<C::PlantTag>(target);

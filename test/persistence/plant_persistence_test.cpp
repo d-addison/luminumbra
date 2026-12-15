@@ -1,6 +1,4 @@
-//  plant persistence projection — a planted field serializes to the engine's
-// deterministic EntityRegistrySnapshot and reloads byte-exact (genome + growth/soil/disease/
-// pollination/lifecycle sim truth). Empty roster -> empty snapshot (no-plant save byte-identical).
+// Plant v2 projection and persistence admission, including empty rosters.
 #include <gtest/gtest.h>
 
 #include <algorithm>
@@ -45,7 +43,11 @@ namespace E = ::Luminumbra::Ecs;
 
 // A plant with just the required components (tag + genome + growth + transform).
 entt::entity barePlant(entt::registry& r, float x, std::uint8_t stage, std::uint32_t growth) {
+    auto& ledger = r.ctx().emplace<Luminumbra::world::ActiveRegionLedger>();
+    r.ctx().emplace<F::PlantIdentitySource>(&ledger);
     auto e = r.create();
+    r.emplace<C::SimulationIdentityComponent>(
+        e, *Luminumbra::simulation::AllocateSimulationIdentity(ledger));
     r.emplace<C::PlantTag>(e);
     r.emplace<C::TransformComponent>(e).position = Luminumbra::Vec3(x, 1.5f, -x);
     auto& gn = r.emplace<C::PlantGenomeComponent>(e);
@@ -64,7 +66,7 @@ entt::entity barePlant(entt::registry& r, float x, std::uint8_t stage, std::uint
 }
 
 #if !defined(_WIN32)
-TEST(PlantPersistence, EmptyRosterRemovalFlushesParentEvenAfterFailedFlush) {
+TEST(PlantPersistence, EmptyRosterFlushFailureKeepsTheCommittedRoster) {
     namespace SS = ::Luminumbra::Persistence;
     const auto directory = Luminumbra::TestSupport::CreateUniqueTempDirectory("plant-unlink-");
     struct Cleanup {
@@ -80,15 +82,18 @@ TEST(PlantPersistence, EmptyRosterRemovalFlushesParentEvenAfterFailedFlush) {
     barePlant(plants, 1.0f, 0, 5);
     ASSERT_TRUE(
         SS::WorldSaveService::save_plant_entities(F::BuildPlantEntitySnapshot(plants), directory));
-    const Luminumbra::Ecs::EntityRegistrySnapshot empty;
+    E::EntityRegistrySnapshot empty;
+    empty.next_id = 2;
     for (int attempt = 0; attempt < 2; ++attempt) {
         SS::WorldSaveService::set_directory_flush_failure_for_testing(0);
         std::vector<std::string> errors;
         EXPECT_FALSE(SS::WorldSaveService::save_plant_entities(empty, directory, &errors));
-        EXPECT_FALSE(std::filesystem::exists(path));
-        ASSERT_EQ(errors.size(), 1u);
-        EXPECT_EQ(errors.front(),
-                  "directory flush failed (test seam): " + path.parent_path().string());
+        EXPECT_TRUE(std::filesystem::exists(path));
+        EXPECT_FALSE(errors.empty());
+        SS::WorldSaveService::set_directory_flush_failure_for_testing(-1);
+        E::EntityRegistrySnapshot retained;
+        ASSERT_TRUE(SS::WorldSaveService::load_plant_entities(retained, directory));
+        ASSERT_EQ(retained.entities.size(), 1u);
     }
     EXPECT_TRUE(SS::WorldSaveService::save_plant_entities(empty, directory));
 }
@@ -192,11 +197,6 @@ TEST(PlantPersistence, NumericRangeChecksPrecedeEveryProjection) {
                     : std::vector<nlohmann::json>{
                           -1, 1e38, std::numeric_limits<std::uint64_t>::max()};
             for (const auto& value : invalid) {
-                // uint64 max is a valid boundary for the tick fields, checked separately.
-                if (value.is_number_unsigned() &&
-                    (field.key() == "planted_tick" || field.key() == "last_tick" ||
-                     field.key() == "last_pollen_tick"))
-                    continue;
                 SCOPED_TRACE(component.type + "." + field.key());
                 auto snapshot = original;
                 snapshot.entities.front().components[i].data[field.key()] = value;
@@ -331,7 +331,7 @@ TEST(PlantPersistence, EveryPlantRequiresAllCoreComponentsBeforeRegistryMutation
     }
 }
 
-TEST(PlantPersistence, GenericPartialPlantRecordsRoundTripButCannotBeAdopted) {
+TEST(PlantPersistence, PartialPlantRecordsAreRefusedBeforePublicationOrAdoption) {
     namespace SS = ::Luminumbra::Persistence;
     const auto directory =
         Luminumbra::TestSupport::CreateUniqueTempDirectory("partial-plant-records-");
@@ -354,19 +354,16 @@ TEST(PlantPersistence, GenericPartialPlantRecordsRoundTripButCannotBeAdopted) {
                    (component.type == "PlantGrowth" && (mask & 4u) == 0);
         });
         std::vector<std::string> errors;
-        ASSERT_TRUE(SS::WorldSaveService::save_plant_entities(snapshot, directory, &errors));
-        E::EntityRegistrySnapshot loaded;
-        ASSERT_TRUE(SS::WorldSaveService::load_plant_entities(loaded, directory, &errors));
-        EXPECT_EQ(E::SerializeEntityRegistrySnapshotJson(loaded),
-                  E::SerializeEntityRegistrySnapshotJson(snapshot));
-        EXPECT_TRUE(errors.empty());
+        EXPECT_FALSE(SS::WorldSaveService::save_plant_entities(snapshot, directory, &errors));
+        EXPECT_FALSE(errors.empty());
+        EXPECT_FALSE(std::filesystem::exists(SS::WorldSaveService::plant_entities_path(directory)));
         entt::registry target;
-        EXPECT_FALSE(F::ApplyPlantEntitySnapshot(target, loaded));
+        EXPECT_FALSE(F::ApplyPlantEntitySnapshot(target, snapshot));
         EXPECT_TRUE(target.view<C::PlantTag>().empty());
     }
 }
 
-TEST(PlantPersistence, RepresentableMaximaAndHistoricalPartialGenomesStillLoad) {
+TEST(PlantPersistence, RepresentableMaximaLoadButPartialGenomesAreRefused) {
     entt::registry source;
     const auto plant = barePlant(source, 1.0f, 3, 500);
     source.emplace<C::SoilFeederComponent>(plant);
@@ -375,32 +372,36 @@ TEST(PlantPersistence, RepresentableMaximaAndHistoricalPartialGenomesStillLoad) 
     source.emplace<C::CropLifecycleComponent>(plant);
     auto snapshot = F::BuildPlantEntitySnapshot(source);
     for (auto& component : snapshot.entities.front().components) {
-        if (component.type == "Transform")
-            component.data["x"] = std::numeric_limits<float>::max();
-        if (component.type == "PlantGenome")
+        if (component.type == "PlantGenome") {
+            const auto complete = component.data["genes"];
             component.data["genes"] = nlohmann::json::array({0.25f});
+            EXPECT_FALSE(F::ValidatePlantEntitySnapshot(snapshot));
+            component.data["genes"] = complete;
+            component.data["genes"][0] = 0.25f;
+            component.data["genes"][1] = 0.0f;
+        }
         if (component.type == "PlantGrowth") {
             component.data["stage"] = C::kPlantStageCount - 1u;
             component.data["quality"] = 100;
             component.data["species_id"] = std::numeric_limits<std::uint16_t>::max();
             component.data["growth_points"] = std::numeric_limits<std::uint32_t>::max();
-            component.data["last_tick"] = std::numeric_limits<std::uint64_t>::max();
+            component.data["last_tick"] = Luminumbra::world::WorldClock::kTickLimit - 1;
         }
         if (component.type == "PlantHealth") {
             component.data["infection"] = C::kDiseaseUnitScale;
             component.data["resistance"] = C::kDiseaseUnitScale;
             component.data["state"] = C::kPlantDiseaseStateCount - 1u;
         }
-        if (component.type == "Pollination")
-            component.data["next_genome"] = nlohmann::json::array({0.0, 1.0});
+        if (component.type == "Pollination") {
+            component.data["next_genome"][0] = 0.0f;
+            component.data["next_genome"][1] = 1.0f;
+        }
     }
-    snapshot.entities.front().components.push_back({"FuturePlantExtension", {{"opaque", true}}});
-    snapshot.entities.front().components.push_back({"FuturePlantExtension", nullptr});
     entt::registry target;
     ASSERT_TRUE(F::ApplyPlantEntitySnapshot(target, snapshot));
     const auto restored = *target.view<C::PlantTag>().begin();
     EXPECT_EQ(target.get<C::PlantGrowthComponent>(restored).last_tick,
-              std::numeric_limits<std::uint64_t>::max());
+              Luminumbra::world::WorldClock::kTickLimit - 1);
     EXPECT_EQ(target.get<C::PlantGenomeComponent>(restored).genes[0], 0.25f);
     EXPECT_EQ(target.get<C::PlantGenomeComponent>(restored).genes[1], 0.0f);
     EXPECT_EQ(target.get<C::PlantGrowthComponent>(restored).stage, C::kPlantStageCount - 1u);
@@ -445,16 +446,17 @@ TEST(PlantPersistence, RoundtripPreservesAllPlantState) {
     lc2.species_id = 2;
 
     // Build -> serialize -> load -> apply into a FRESH registry -> re-serialize must be byte-exact.
-    const std::string json = E::SerializeEntityRegistrySnapshotJson(F::BuildPlantEntitySnapshot(a));
+    std::string json, error;
+    ASSERT_TRUE(F::EncodePlantSnapshot(F::BuildPlantEntitySnapshot(a), json, error)) << error;
     E::EntityRegistrySnapshot loaded;
-    std::vector<std::string> errs;
-    ASSERT_TRUE(E::LoadEntityRegistrySnapshotJson(json, loaded, errs))
-        << (errs.empty() ? "" : errs.front());
+    ASSERT_TRUE(F::DecodePlantSnapshot(json, loaded, error)) << error;
 
     entt::registry b;
-    F::ApplyPlantEntitySnapshot(b, loaded);
-    EXPECT_EQ(E::SerializeEntityRegistrySnapshotJson(F::BuildPlantEntitySnapshot(b)), json)
-        << "planted field must reload byte-exact";
+    ASSERT_TRUE(F::ApplyPlantEntitySnapshot(b, loaded));
+    std::string restored;
+    ASSERT_TRUE(
+        F::EncodePlantSnapshot(F::BuildPlantEntitySnapshot(b, loaded.next_id), restored, error));
+    EXPECT_EQ(restored, json);
 
     // Spot-check that reconstructed component values match (not just the serialized bytes).
     EXPECT_EQ(b.view<C::PlantTag>().size(), 3u);
@@ -487,10 +489,10 @@ TEST(PlantPersistence, GenesSurviveFullPrecision) {
                 0.999999940f};
     const auto saved = gn.genes;
 
-    const std::string json = E::SerializeEntityRegistrySnapshotJson(F::BuildPlantEntitySnapshot(a));
+    std::string json, error;
+    ASSERT_TRUE(F::EncodePlantSnapshot(F::BuildPlantEntitySnapshot(a), json, error)) << error;
     E::EntityRegistrySnapshot loaded;
-    std::vector<std::string> errs;
-    ASSERT_TRUE(E::LoadEntityRegistrySnapshotJson(json, loaded, errs));
+    ASSERT_TRUE(F::DecodePlantSnapshot(json, loaded, error)) << error;
     entt::registry b;
     F::ApplyPlantEntitySnapshot(b, loaded);
     ASSERT_EQ(b.view<C::PlantTag>().size(), 1u);
@@ -520,20 +522,20 @@ TEST(PlantPersistence, DiskSaveLoadByteExact) {
     fs::remove_all(dir);
 }
 
-// A no-plant save writes NO file and loads as a clean (empty) miss -> byte-identical no-plant save.
-TEST(PlantPersistence, EmptyRosterWritesNoFile) {
+TEST(PlantPersistence, EmptyRosterWritesTheConsumedCursor) {
     namespace fs = std::filesystem;
     namespace SS = ::Luminumbra::Persistence;
     const fs::path dir = fs::temp_directory_path() / "lumin_plant_persist_empty";
     fs::remove_all(dir);
     std::vector<std::string> errs;
     E::EntityRegistrySnapshot empty;
+    empty.next_id = 83;
     ASSERT_TRUE(SS::WorldSaveService::save_plant_entities(empty, dir, &errs));
-    EXPECT_FALSE(fs::exists(SS::WorldSaveService::plant_entities_path(dir)))
-        << "no-plant save writes no plant-entities.json";
+    EXPECT_TRUE(fs::exists(SS::WorldSaveService::plant_entities_path(dir)));
     E::EntityRegistrySnapshot loaded;
-    ASSERT_TRUE(SS::WorldSaveService::load_plant_entities(loaded, dir, &errs)); // clean miss
+    ASSERT_TRUE(SS::WorldSaveService::load_plant_entities(loaded, dir, &errs));
     EXPECT_TRUE(loaded.entities.empty());
+    EXPECT_EQ(loaded.next_id, 83u);
     fs::remove_all(dir);
 }
 
@@ -566,7 +568,8 @@ TEST_F(PlantSaveRecovery, AbandonedStagingDoesNotBlockLoadsAndIsReclaimedOnEvery
     entt::registry plants;
     barePlant(plants, 1.0f, 0, 5);
     const auto snapshot = F::BuildPlantEntitySnapshot(plants);
-    const E::EntityRegistrySnapshot empty;
+    E::EntityRegistrySnapshot empty;
+    empty.next_id = snapshot.next_id;
     const auto abandoned = Directory() / "plant-entities.json.tmp.abandoned";
     const auto unrelated = Directory() / "unrelated.tmp.abandoned";
     for (const bool existing_roster : {false, true}) {
@@ -737,67 +740,24 @@ TEST_F(PlantSaveRecovery, FifoWithValidPayloadIsRefusedBeforeOpeningAStream) {
 }
 #endif
 
-TEST(PlantPersistence, EmptyRosterRemovalErrorIsReportedAndCanRetry) {
+TEST_F(PlantSaveRecovery, EmptyRosterPublicationCanRetryButCannotRewindIds) {
     namespace SS = ::Luminumbra::Persistence;
-    namespace fs = std::filesystem;
-    const auto dir = Luminumbra::TestSupport::CreateUniqueTempDirectory("plant_remove_error_");
-    const auto path = SS::WorldSaveService::plant_entities_path(dir);
     entt::registry plants;
     barePlant(plants, 1.0f, 0, 5);
-    const auto snapshot = F::BuildPlantEntitySnapshot(plants);
-    ASSERT_TRUE(SS::WorldSaveService::save_plant_entities(snapshot, dir));
-    ASSERT_TRUE(fs::is_regular_file(path));
-#ifdef _WIN32
-    // MSVC remove can delete read-only files. A CRT reader denies delete sharing
-    // while allowing the validation reader to inspect the existing valid roster.
-    std::ifstream held_roster(path, std::ios::binary);
-    ASSERT_TRUE(held_roster);
-#else
-    const auto file_permissions = fs::status(path).permissions();
-    const auto parent_permissions = fs::status(path.parent_path()).permissions();
-    // POSIX checks the parent, while validation can still read the valid roster.
-    fs::permissions(path, fs::perms::owner_read | fs::perms::group_read | fs::perms::others_read);
-    fs::permissions(path.parent_path(),
-                    fs::perms::owner_read | fs::perms::owner_exec | fs::perms::group_read |
-                        fs::perms::group_exec | fs::perms::others_read | fs::perms::others_exec);
-#endif
-    const E::EntityRegistrySnapshot empty;
-    std::vector<std::string> errors;
-    const bool removed = SS::WorldSaveService::save_plant_entities(empty, dir, &errors);
-#ifdef _WIN32
-    held_roster.close();
-    EXPECT_FALSE(held_roster.fail());
-#else
-    fs::permissions(path.parent_path(), parent_permissions);
-    if (fs::exists(path))
-        fs::permissions(path, file_permissions);
-#endif
-    EXPECT_FALSE(removed);
-    ASSERT_FALSE(errors.empty());
-    EXPECT_NE(errors.front().find("failed to remove plant entities file"), std::string::npos);
-    EXPECT_TRUE(fs::exists(path));
+    auto snapshot = F::BuildPlantEntitySnapshot(plants);
+    ASSERT_TRUE(SS::WorldSaveService::save_plant_entities(snapshot, Directory()));
+    EXPECT_FALSE(SS::WorldSaveService::save_plant_entities({}, Directory()));
+    snapshot.entities.clear();
+    SS::WorldSaveService::set_interrupt_before_region_replace_for_testing(true);
+    EXPECT_FALSE(SS::WorldSaveService::save_plant_entities(snapshot, Directory()));
+    SS::WorldSaveService::set_interrupt_before_region_replace_for_testing(false);
     E::EntityRegistrySnapshot retained;
-    ASSERT_TRUE(SS::WorldSaveService::load_plant_entities(retained, dir));
-    EXPECT_EQ(E::SerializeEntityRegistrySnapshotJson(retained),
-              E::SerializeEntityRegistrySnapshotJson(snapshot));
-    errors.clear();
-    ASSERT_TRUE(SS::WorldSaveService::save_plant_entities(empty, dir, &errors));
-    EXPECT_FALSE(fs::exists(path));
-    // Invalid occupied directories must also fail without deleting their contents.
-    fs::create_directories(path);
-    {
-        std::ofstream keep(path / "keep");
-        keep << "occupied";
-    }
-    EXPECT_FALSE(SS::WorldSaveService::save_plant_entities(empty, dir, &errors));
-    ASSERT_FALSE(errors.empty());
-    EXPECT_TRUE(fs::exists(path / "keep"));
-    fs::remove_all(path);
-    errors.clear();
-    EXPECT_TRUE(SS::WorldSaveService::save_plant_entities(empty, dir, &errors));
-    EXPECT_TRUE(errors.empty());
-    EXPECT_FALSE(fs::exists(path));
-    fs::remove_all(dir);
+    ASSERT_TRUE(SS::WorldSaveService::load_plant_entities(retained, Directory()));
+    EXPECT_EQ(retained.entities.size(), 1u);
+    ASSERT_TRUE(SS::WorldSaveService::save_plant_entities(snapshot, Directory()));
+    ASSERT_TRUE(SS::WorldSaveService::load_plant_entities(retained, Directory()));
+    EXPECT_TRUE(retained.entities.empty());
+    EXPECT_EQ(retained.next_id, snapshot.next_id);
 }
 
 TEST_F(PlantSaveRecovery, ComponentDepthBoundaryRefusesBeforeCopyingAndPreservesOutput) {
@@ -809,30 +769,16 @@ TEST_F(PlantSaveRecovery, ComponentDepthBoundaryRefusesBeforeCopyingAndPreserves
     // Five envelope containers precede the component's value.
     for (std::size_t depth = 0; depth < SS::SavedInputLimits::kJsonNestingDepth - 5; ++depth)
         data = nlohmann::json::array({std::move(data)});
-    ASSERT_TRUE(SS::WorldSaveService::save_plant_entities(snapshot, Directory()));
-    const auto path = SS::WorldSaveService::plant_entities_path(Directory());
-    const auto read = [&path]() {
-        std::ifstream input(path, std::ios::binary);
-        return std::string(std::istreambuf_iterator<char>(input), {});
-    };
-    const auto accepted = read();
-    E::EntityRegistrySnapshot loaded;
-    ASSERT_TRUE(SS::WorldSaveService::load_plant_entities(loaded, Directory()));
-    EXPECT_EQ(E::SerializeEntityRegistrySnapshotJson(loaded), accepted);
-    data = nlohmann::json::array({std::move(data)});
+    // The byte guard still admits the boundary. An unknown component is
+    // never a legal plant, even when it fits that budget.
+    const auto accepted = E::SerializeEntityRegistrySnapshotJson(snapshot);
+    EXPECT_TRUE(SS::AdmitPlantComponentBytes(accepted));
     EXPECT_FALSE(SS::WorldSaveService::save_plant_entities(snapshot, Directory()));
-    EXPECT_EQ(read(), accepted);
+    data = nlohmann::json::array({std::move(data)});
     const auto excessive = E::SerializeEntityRegistrySnapshotJson(snapshot);
-    ASSERT_TRUE(SS::WorldSaveService::write_file_durably(path, excessive));
-    std::vector<std::string> errors;
-    EXPECT_FALSE(SS::WorldSaveService::load_plant_entities(loaded, Directory(), &errors));
-    EXPECT_FALSE(errors.empty());
-    EXPECT_EQ(E::SerializeEntityRegistrySnapshotJson(loaded), accepted);
-    errors.clear();
-    EXPECT_FALSE(E::LoadEntityRegistrySnapshotJson(excessive, loaded, errors));
-    EXPECT_FALSE(errors.empty());
-    EXPECT_EQ(E::SerializeEntityRegistrySnapshotJson(loaded), accepted);
-    EXPECT_EQ(read(), excessive);
+    EXPECT_FALSE(SS::AdmitPlantComponentBytes(excessive));
+    EXPECT_FALSE(SS::WorldSaveService::save_plant_entities(snapshot, Directory()));
+    EXPECT_FALSE(std::filesystem::exists(SS::WorldSaveService::plant_entities_path(Directory())));
 }
 
 TEST_F(PlantSaveRecovery, BinaryComponentDepthBoundaryMatchesTheEncodedJson) {
@@ -845,30 +791,16 @@ TEST_F(PlantSaveRecovery, BinaryComponentDepthBoundaryMatchesTheEncodedJson) {
     // Five envelope containers and two binary-encoding containers leave 57 arrays.
     for (std::size_t depth = 0; depth < SS::SavedInputLimits::kJsonNestingDepth - 7; ++depth)
         data = nlohmann::json::array({std::move(data)});
-    ASSERT_TRUE(SS::WorldSaveService::save_plant_entities(snapshot, Directory()));
-    const auto path = SS::WorldSaveService::plant_entities_path(Directory());
-    const auto read = [&path]() {
-        std::ifstream input(path, std::ios::binary);
-        return std::string(std::istreambuf_iterator<char>(input), {});
-    };
-    const auto accepted = read();
-    E::EntityRegistrySnapshot loaded;
-    ASSERT_TRUE(SS::WorldSaveService::load_plant_entities(loaded, Directory()));
-    EXPECT_EQ(nlohmann::json::parse(E::SerializeEntityRegistrySnapshotJson(loaded)),
-              nlohmann::json::parse(accepted));
+    // The byte guard still admits the boundary. An unknown component is
+    // never a legal plant, even when it fits that budget.
+    const auto accepted = E::SerializeEntityRegistrySnapshotJson(snapshot);
+    EXPECT_TRUE(SS::AdmitPlantComponentBytes(accepted));
+    EXPECT_FALSE(SS::WorldSaveService::save_plant_entities(snapshot, Directory()));
     data = nlohmann::json::array({std::move(data)});
-    EXPECT_FALSE(SS::WorldSaveService::save_plant_entities(snapshot, Directory()));
-    EXPECT_EQ(read(), accepted);
     const auto excessive = E::SerializeEntityRegistrySnapshotJson(snapshot);
-    ASSERT_TRUE(SS::WorldSaveService::write_file_durably(path, excessive));
-    EXPECT_FALSE(SS::WorldSaveService::load_plant_entities(loaded, Directory()));
-    EXPECT_EQ(nlohmann::json::parse(E::SerializeEntityRegistrySnapshotJson(loaded)),
-              nlohmann::json::parse(accepted));
-    EXPECT_EQ(read(), excessive);
-    ASSERT_TRUE(SS::WorldSaveService::write_file_durably(path, accepted));
-    data = nlohmann::json(nlohmann::json::value_t::discarded);
+    EXPECT_FALSE(SS::AdmitPlantComponentBytes(excessive));
     EXPECT_FALSE(SS::WorldSaveService::save_plant_entities(snapshot, Directory()));
-    EXPECT_EQ(read(), accepted);
+    EXPECT_FALSE(std::filesystem::exists(SS::WorldSaveService::plant_entities_path(Directory())));
 }
 
 TEST_F(PlantSaveRecovery, ComponentJsonAcceptsExactLimitAndRefusesOneMoreWithoutWriting) {
@@ -879,25 +811,17 @@ TEST_F(PlantSaveRecovery, ComponentJsonAcceptsExactLimitAndRefusesOneMoreWithout
          .name = "extension",
          .components = {
              {"Future", std::string(SS::SavedInputLimits::kPlantComponentBytes - 2, 'x')}}});
-    ASSERT_TRUE(SS::WorldSaveService::save_plant_entities(snapshot, Directory()));
-    const auto path = SS::WorldSaveService::plant_entities_path(Directory());
-    const auto read = [&path]() {
-        std::ifstream input(path, std::ios::binary);
-        return std::string(std::istreambuf_iterator<char>(input), {});
-    };
-    const auto accepted = read();
-    E::EntityRegistrySnapshot loaded;
-    ASSERT_TRUE(SS::WorldSaveService::load_plant_entities(loaded, Directory()));
-    EXPECT_EQ(E::SerializeEntityRegistrySnapshotJson(loaded), accepted);
+    // The byte guard still admits the boundary. An unknown component is
+    // never a legal plant, even when it fits that budget.
+    const auto accepted = E::SerializeEntityRegistrySnapshotJson(snapshot);
+    EXPECT_TRUE(SS::AdmitPlantComponentBytes(accepted));
+    EXPECT_FALSE(SS::WorldSaveService::save_plant_entities(snapshot, Directory()));
     snapshot.entities.front().components.front().data =
         std::string(SS::SavedInputLimits::kPlantComponentBytes - 1, 'x');
-    EXPECT_FALSE(SS::WorldSaveService::save_plant_entities(snapshot, Directory()));
-    EXPECT_EQ(read(), accepted);
     const auto excessive = E::SerializeEntityRegistrySnapshotJson(snapshot);
-    ASSERT_TRUE(SS::WorldSaveService::write_file_durably(path, excessive));
-    EXPECT_FALSE(SS::WorldSaveService::load_plant_entities(loaded, Directory()));
-    EXPECT_EQ(E::SerializeEntityRegistrySnapshotJson(loaded), accepted);
-    EXPECT_EQ(read(), excessive);
+    EXPECT_FALSE(SS::AdmitPlantComponentBytes(excessive));
+    EXPECT_FALSE(SS::WorldSaveService::save_plant_entities(snapshot, Directory()));
+    EXPECT_FALSE(std::filesystem::exists(SS::WorldSaveService::plant_entities_path(Directory())));
 }
 
 TEST_F(PlantSaveRecovery, ComponentAggregateAcceptsExactLimitAndRefusesOneMoreByte) {
@@ -911,17 +835,10 @@ TEST_F(PlantSaveRecovery, ComponentAggregateAcceptsExactLimitAndRefusesOneMoreBy
             {"Future" + std::to_string(index),
              std::string(SS::SavedInputLimits::kPlantComponentBytes - 2, 'x')});
     snapshot.entities.push_back(std::move(entity));
-    std::string bytes;
-    ASSERT_TRUE(SS::WorldSaveService::prepare_plant_entities(snapshot, bytes));
+    auto bytes = E::SerializeEntityRegistrySnapshotJson(snapshot);
     EXPECT_TRUE(SS::AdmitPlantComponentBytes(bytes));
     const auto path = SS::WorldSaveService::plant_entities_path(Directory());
     ASSERT_TRUE(SS::WorldSaveService::write_file_durably(path, bytes));
-    {
-        E::EntityRegistrySnapshot accepted;
-        ASSERT_TRUE(SS::WorldSaveService::load_plant_entities(accepted, Directory()));
-        ASSERT_EQ(accepted.entities.size(), 1u);
-        EXPECT_EQ(accepted.entities.front().components.size(), count);
-    }
     // No second large roster copy is needed to test writer refusal on aggregate+1.
     snapshot.entities.front().components.push_back({"Last", 0});
     EXPECT_FALSE(SS::WorldSaveService::save_plant_entities(snapshot, Directory()));
@@ -947,44 +864,27 @@ TEST_F(PlantSaveRecovery, ComponentAggregateAcceptsExactLimitAndRefusesOneMoreBy
 TEST_F(PlantSaveRecovery, PlantFileAcceptsExact256MiBAndRefusesOneMoreBeforeParsing) {
     namespace SS = Luminumbra::Persistence;
     E::EntityRegistrySnapshot snapshot;
-    // Names and envelope bytes are covered even when there are no components.
-    snapshot.entities.push_back({.entity_id = 1, .name = "extension", .components = {}});
-    auto bytes = E::SerializeEntityRegistrySnapshotJson(snapshot);
+    snapshot.next_id = 19;
+    std::string bytes, error;
+    ASSERT_TRUE(F::EncodePlantSnapshot(snapshot, bytes, error));
     bytes.resize(SS::SavedInputLimits::kPlantFileBytes, ' ');
+    E::EntityRegistrySnapshot loaded;
+    ASSERT_TRUE(F::DecodePlantSnapshot(bytes, loaded, error)) << error;
+    EXPECT_EQ(loaded.next_id, 19u);
+    bytes += ' ';
+    EXPECT_FALSE(F::DecodePlantSnapshot(bytes, loaded, error));
+    EXPECT_EQ(loaded.next_id, 19u);
     const auto path = SS::WorldSaveService::plant_entities_path(Directory());
     ASSERT_TRUE(SS::WorldSaveService::write_file_durably(path, bytes));
-    E::EntityRegistrySnapshot loaded;
-    ASSERT_TRUE(SS::WorldSaveService::load_plant_entities(loaded, Directory()));
-    EXPECT_EQ(E::SerializeEntityRegistrySnapshotJson(loaded),
-              E::SerializeEntityRegistrySnapshotJson(snapshot));
-    bytes += ' ';
-    ASSERT_TRUE(SS::WorldSaveService::write_file_durably(path, bytes));
     EXPECT_FALSE(SS::WorldSaveService::load_plant_entities(loaded, Directory()));
-    EXPECT_EQ(E::SerializeEntityRegistrySnapshotJson(loaded),
-              E::SerializeEntityRegistrySnapshotJson(snapshot));
-    // Names and envelope bytes exercise the writer's whole-file limit independently
-    // of component admission. Release the large padded fixture before serializing.
-    std::string().swap(bytes);
-    const auto original = E::SerializeEntityRegistrySnapshotJson(snapshot);
-    const auto name_bytes = SS::SavedInputLimits::kPlantFileBytes -
-                            (original.size() - snapshot.entities.front().name.size());
-    auto& name = snapshot.entities.front().name;
-    name.reserve(name_bytes + 1);
-    name.assign(name_bytes, 'x');
-    std::string exact;
-    ASSERT_TRUE(SS::WorldSaveService::prepare_plant_entities(snapshot, exact));
-    EXPECT_EQ(exact.size(), SS::SavedInputLimits::kPlantFileBytes);
-    std::string().swap(exact);
-    name += 'x';
-    EXPECT_FALSE(SS::WorldSaveService::save_plant_entities(snapshot, Directory()));
-    EXPECT_EQ(std::filesystem::file_size(path), SS::SavedInputLimits::kPlantFileBytes + 1);
+    EXPECT_EQ(loaded.next_id, 19u);
 }
 
 TEST_F(PlantSaveRecovery, PreparedPlantWriteOwnsBytesAndFailedReprepareCannotPublish) {
     namespace SS = ::Luminumbra::Persistence;
-    E::EntityRegistrySnapshot snapshot;
-    snapshot.entities.push_back(
-        {.entity_id = 1, .name = "prepared", .components = {{"Future", 7}}});
+    entt::registry plants;
+    barePlant(plants, 1.0f, 0, 5);
+    auto snapshot = F::BuildPlantEntitySnapshot(plants);
     std::string expected;
     ASSERT_TRUE(SS::WorldSaveService::prepare_plant_entities(snapshot, expected));
     const auto path = SS::WorldSaveService::plant_entities_path(Directory());
@@ -1007,7 +907,7 @@ TEST_F(PlantSaveRecovery, PreparedPlantWriteOwnsBytesAndFailedReprepareCannotPub
     snapshot.entities.clear();
     ASSERT_TRUE(prepared.prepare(snapshot));
     ASSERT_TRUE(prepared.publish(Directory()));
-    EXPECT_FALSE(std::filesystem::exists(path));
+    EXPECT_TRUE(std::filesystem::exists(path));
     ASSERT_TRUE(prepared.publish(Directory()));
 }
 
@@ -1022,13 +922,18 @@ E::EntityRegistrySnapshot IdentityPlants() {
     plants.emplace<C::MortalComponent>(first, C::MortalComponent{42, 9000, 0});
     plants.emplace<C::GrazeableComponent>(first, C::GrazeableComponent{0.25f, 21});
     plants.emplace<C::WaterSourceComponent>(first, C::WaterSourceComponent{123});
+    plants.emplace<C::FlowingWaterSourceComponent>(first, 0.5f);
+    plants.emplace<C::DecayComponent>(first);
+    plants.emplace<C::FieldEmitterComponent>(first, 1, 15u, 2);
     plants.emplace<C::IgnitionSourceComponent>(first, C::IgnitionSourceComponent{4.0f, 0.5f});
     plants.emplace<C::SoilFeederComponent>(first);
     plants.emplace<C::PlantHealthComponent>(first);
     plants.emplace<C::CropLifecycleComponent>(first);
     plants.emplace<C::PollinationComponent>(first);
     plants.emplace<C::PollinationTag>(second);
-    return F::BuildPlantEntitySnapshot(plants, true);
+    plants.get<C::SimulationIdentityComponent>(first).id = 17;
+    plants.get<C::SimulationIdentityComponent>(second).id = 18;
+    return F::BuildPlantEntitySnapshot(plants, 19);
 }
 
 nlohmann::json& IdentityData(E::EntityRegistrySnapshot& snapshot, std::string_view type) {
@@ -1039,7 +944,7 @@ nlohmann::json& IdentityData(E::EntityRegistrySnapshot& snapshot, std::string_vi
 }
 
 void ExpectIdentityRefused(const E::EntityRegistrySnapshot& snapshot) {
-    EXPECT_FALSE(F::ValidatePlantEntitySnapshot(snapshot, false));
+    EXPECT_FALSE(F::ValidatePlantEntitySnapshot(snapshot));
     entt::registry target;
     const auto existing = barePlant(target, 3.0f, 3, 100);
     const auto before = E::SerializeEntityRegistrySnapshotJson(F::BuildPlantEntitySnapshot(target));
@@ -1070,18 +975,19 @@ void ExpectEnabledFieldRefused(const E::EntityRegistrySnapshot& original,
 void CheckIdentityRoundtrip() {
     const auto original = IdentityPlants();
     ASSERT_TRUE(F::ValidatePlantEntitySnapshot(original));
-    const auto bytes = E::SerializeEntityRegistrySnapshotJson(original);
+    std::string bytes, error;
+    ASSERT_TRUE(F::EncodePlantSnapshot(original, bytes, error));
     E::EntityRegistrySnapshot loaded;
-    std::vector<std::string> errors;
-    ASSERT_TRUE(E::LoadEntityRegistrySnapshotJson(bytes, loaded, errors));
+    ASSERT_TRUE(F::DecodePlantSnapshot(bytes, loaded, error));
     EXPECT_TRUE(loaded.persistent_identity);
     entt::registry target;
     static_cast<void>(target.create()); // Runtime entity handles need not equal persistent IDs.
     ASSERT_TRUE(F::ApplyPlantEntitySnapshot(target, loaded));
-    std::string error;
-    E::EntityRegistrySnapshot projected;
-    ASSERT_TRUE(F::BuildPlantEntitySnapshot(target, projected, error)) << error;
-    EXPECT_EQ(E::SerializeEntityRegistrySnapshotJson(projected), bytes);
+    std::string projected;
+    ASSERT_TRUE(F::EncodePlantSnapshot(
+        F::BuildPlantEntitySnapshot(target, loaded.next_id), projected, error))
+        << error;
+    EXPECT_EQ(projected, bytes);
     for (const auto entity : target.view<C::PlantRegionComponent>()) {
         const auto& owner = target.get<C::PlantRegionComponent>(entity);
         EXPECT_NE(owner.persistent_id, entt::to_integral(entity));
@@ -1099,8 +1005,9 @@ void CheckIdentityRoundtrip() {
         }
     }
     EXPECT_FALSE(F::ApplyPlantEntitySnapshot(target, loaded)); // Refuse live ID collisions too.
-    EXPECT_EQ(E::SerializeEntityRegistrySnapshotJson(F::BuildPlantEntitySnapshot(target, true)),
-              bytes);
+    EXPECT_TRUE(F::EncodePlantSnapshot(
+        F::BuildPlantEntitySnapshot(target, loaded.next_id), projected, error));
+    EXPECT_EQ(projected, bytes);
 }
 
 void CheckIdentityStructureRefusals() {
@@ -1126,7 +1033,7 @@ void CheckIdentityStructureRefusals() {
             ExpectEnabledFieldRefused(original, index, field.key(), true);
         }
     }
-    for (const auto* type : {"Transform", "PlantGrowth", "PlantGenome", "PlantRegion"}) {
+    for (const auto* type : {"Transform", "PlantGrowth", "PlantGenome"}) {
         auto changed = original;
         std::erase_if(changed.entities.front().components,
                       [&](const auto& c) { return c.type == type; });
@@ -1136,7 +1043,7 @@ void CheckIdentityStructureRefusals() {
     changed.entities.back().components.push_back({"Future", nlohmann::json::object()});
     ExpectIdentityRefused(changed);
     changed = original;
-    changed.persistent_identity = false;
+    changed.next_id = 18;
     ExpectIdentityRefused(changed);
     changed = original;
     changed.entities.back().name = "extension";
@@ -1179,6 +1086,12 @@ void CheckIdentityRanges() {
         {"Grazeable", "biomass", 0.1},
         {"Grazeable", "last_grazed_tick", 1e38},
         {"WaterSource", "output", 65536},
+        {"FlowingWaterSource", "flow_rate", -1.0f},
+        {"Decay", "decay_ticks", 901u},
+        {"Decay", "fully_decomposed", 1u},
+        {"FieldEmitter", "rate_raw_per_tick", -1},
+        {"FieldEmitter", "radius_cells", 32},
+        {"FieldEmitter", "channel", -1},
         {"IgnitionSource", "radius", 1e38},
         {"IgnitionSource", "intensity", -1},
         {"PlantGenome", "genes", nlohmann::json::array({0.5})},
@@ -1212,41 +1125,32 @@ void CheckIdentityParserRefusals() {
     EXPECT_EQ(E::SerializeEntityRegistrySnapshotJson(loaded), before);
 }
 
-void CheckLegacyIdentityOptOut() {
+void CheckRequiredIdentity() {
     entt::registry plants;
     const auto entity = barePlant(plants, 1.0f, 3, 500);
-    const auto before = E::SerializeEntityRegistrySnapshotJson(F::BuildPlantEntitySnapshot(plants));
-    plants.emplace<C::PlantRegionComponent>(entity, C::PlantRegionComponent{17, 0, -1, 600});
-    plants.emplace<C::MortalComponent>(entity);
-    const auto legacy = F::BuildPlantEntitySnapshot(plants);
-    std::string bytes;
-    ASSERT_TRUE(Luminumbra::Persistence::WorldSaveService::prepare_plant_entities(legacy, bytes));
-    EXPECT_EQ(bytes, before);
-    EXPECT_EQ(bytes.find("identity_mode"), std::string::npos);
     E::EntityRegistrySnapshot loaded;
-    std::vector<std::string> errors;
-    ASSERT_TRUE(E::LoadEntityRegistrySnapshotJson(bytes, loaded, errors));
-    EXPECT_FALSE(loaded.persistent_identity);
-    EXPECT_EQ(E::SerializeEntityRegistrySnapshotJson(loaded), before);
-    plants.remove<C::PlantRegionComponent>(entity);
     std::string error;
+    ASSERT_TRUE(F::BuildPlantEntitySnapshot(plants, loaded, error));
+    const auto before = E::SerializeEntityRegistrySnapshotJson(loaded);
+    plants.emplace<C::PlantRegionComponent>(entity, C::PlantRegionComponent{17, 0, -1, 600});
     EXPECT_FALSE(F::BuildPlantEntitySnapshot(plants, loaded, error));
     EXPECT_FALSE(error.empty());
-    EXPECT_EQ(E::SerializeEntityRegistrySnapshotJson(loaded), before);
-    ExpectIdentityRefused(F::BuildPlantEntitySnapshot(plants, true));
-    plants.emplace<C::PlantRegionComponent>(entity, C::PlantRegionComponent{0, 0, -1, 600});
+    plants.remove<C::PlantRegionComponent>(entity);
+    plants.remove<C::SimulationIdentityComponent>(entity);
     EXPECT_FALSE(F::BuildPlantEntitySnapshot(plants, loaded, error));
     EXPECT_EQ(E::SerializeEntityRegistrySnapshotJson(loaded), before);
 }
 
 void CheckIdentityBoundaryAndEmptyRoster() {
     auto snapshot = IdentityPlants();
+    snapshot.next_id = Luminumbra::world::ActiveRegionLedger::kPersistentIdLimit;
     snapshot.entities.front().entity_id =
         Luminumbra::world::ActiveRegionLedger::kPersistentIdLimit - 1;
     ASSERT_TRUE(F::ValidatePlantEntitySnapshot(snapshot));
     entt::registry target;
     ASSERT_TRUE(F::ApplyPlantEntitySnapshot(target, snapshot));
-    EXPECT_EQ(E::SerializeEntityRegistrySnapshotJson(F::BuildPlantEntitySnapshot(target, true)),
+    EXPECT_EQ(E::SerializeEntityRegistrySnapshotJson(
+                  F::BuildPlantEntitySnapshot(target, snapshot.next_id)),
               E::SerializeEntityRegistrySnapshotJson(snapshot));
     entt::registry empty;
     std::string error;
@@ -1266,61 +1170,40 @@ TEST(PlantPersistence, PersistentIdentityRefusalsAreAtomic) {
     CheckIdentityRanges();
     CheckIdentityParserRefusals();
 }
-TEST(PlantPersistence, PersistentIgnitionIntensityIsUnitBoundedWithoutChangingLegacyAdmission) {
+TEST(PlantPersistence, IgnitionIntensityIsUnitBoundedWithoutRegionalOwnership) {
     for (const float intensity :
          {0.0f, 1.0f, 1.5f, -0.5f, std::numeric_limits<float>::quiet_NaN()}) {
         auto snapshot = IdentityPlants();
         IdentityData(snapshot, "IgnitionSource")["intensity"] = intensity;
         EXPECT_EQ(F::ValidatePlantEntitySnapshot(snapshot), intensity >= 0.0f && intensity <= 1.0f);
-        snapshot.persistent_identity = false;
         for (auto& record : snapshot.entities) {
             std::erase_if(record.components, [](const auto& c) { return c.type == "PlantRegion"; });
         }
-        EXPECT_TRUE(F::ValidatePlantEntitySnapshot(snapshot));
+        EXPECT_EQ(F::ValidatePlantEntitySnapshot(snapshot), intensity >= 0.0f && intensity <= 1.0f);
     }
 }
-TEST(PlantPersistence, LegacyProjectionBytesStayUnchangedAndEnabledProjectionReturnsErrors) {
-    CheckLegacyIdentityOptOut();
+TEST(PlantPersistence, GameplayProjectionRequiresConsistentSimulationIdentity) {
+    CheckRequiredIdentity();
 }
 
-TEST(PlantPersistence, GameplayProjectionKeepsAuthorityAndRefusesMixedRosters) {
+TEST(PlantPersistence, MixedRegionalOwnershipHasOneCanonicalEncoding) {
+    auto original = IdentityPlants();
+    std::erase_if(original.entities.back().components,
+                  [](const auto& component) { return component.type == "PlantRegion"; });
+    std::string bytes, error;
+    ASSERT_TRUE(F::EncodePlantSnapshot(original, bytes, error));
+    std::reverse(original.entities.begin(), original.entities.end());
+    std::reverse(original.entities.back().components.begin(),
+                 original.entities.back().components.end());
+    std::string reordered;
+    ASSERT_TRUE(F::EncodePlantSnapshot(original, reordered, error));
+    EXPECT_EQ(bytes, reordered);
+    E::EntityRegistrySnapshot loaded;
+    ASSERT_TRUE(F::DecodePlantSnapshot(bytes, loaded, error));
     entt::registry plants;
-    EXPECT_FALSE(F::HasPersistentPlantIdentity(plants));
-    ASSERT_TRUE(F::ApplyPlantEntitySnapshot(plants, IdentityPlants()));
-    ASSERT_TRUE(F::HasPersistentPlantIdentity(plants));
-    E::EntityRegistrySnapshot snapshot;
-    std::string error;
-    ASSERT_TRUE(F::BuildPlantEntitySnapshot(plants, snapshot, error));
-    const auto before = E::SerializeEntityRegistrySnapshotJson(snapshot);
-    barePlant(plants, 3.0f, 1, 100);
-    EXPECT_FALSE(F::BuildPlantEntitySnapshot(plants, snapshot, error));
-    EXPECT_NE(error.find("Corrupt plant authority:"), std::string::npos);
-    EXPECT_EQ(E::SerializeEntityRegistrySnapshotJson(snapshot), before);
-}
-
-TEST(PlantPersistence, IdentityMapUsesPayloadOrderAndExactLegacyProjection) {
-    entt::registry plants;
-    ASSERT_TRUE(F::ApplyPlantEntitySnapshot(plants, IdentityPlants()));
-    for (const auto entity : plants.view<C::PlantRegionComponent>()) {
-        auto& owner = plants.get<C::PlantRegionComponent>(entity);
-        owner.persistent_id = 35u - owner.persistent_id;
-    }
-    const auto legacy = F::BuildPlantEntitySnapshot(plants, false);
-    std::string payload;
-    std::string identity;
-    ASSERT_TRUE(Luminumbra::Persistence::WorldSaveService::prepare_plant_entities(
-        F::BuildPlantEntitySnapshot(plants, true), payload, nullptr, &identity));
-    EXPECT_EQ(payload, E::SerializeEntityRegistrySnapshotJson(legacy));
-    EXPECT_EQ(payload.find("identity_mode"), std::string::npos);
-    EXPECT_EQ(payload.find("PlantRegion"), std::string::npos);
-    E::EntityRegistrySnapshot parent;
-    std::vector<std::string> errors;
-    ASSERT_TRUE(E::LoadEntityRegistrySnapshotJson(payload, parent, errors));
-    EXPECT_FALSE(parent.persistent_identity);
-    EXPECT_EQ(parent.entities.size(), 2u);
-    const auto map = nlohmann::json::parse(identity);
-    EXPECT_EQ(map.at("plants")[0].at("persistent_id"), 18u);
-    EXPECT_EQ(map.at("plants")[1].at("persistent_id"), 17u);
+    ASSERT_TRUE(F::ApplyPlantEntitySnapshot(plants, loaded));
+    EXPECT_EQ(plants.view<C::PlantRegionComponent>().size(), 1u);
+    EXPECT_EQ(plants.view<C::SimulationIdentityComponent>().size(), 2u);
 }
 
 namespace {
@@ -1332,7 +1215,6 @@ void ExpectSnapshotRecordsEqual(const E::EntityRegistrySnapshot& actual,
         const auto& actual_entity = actual.entities[i];
         const auto& expected_entity = expected.entities[i];
         EXPECT_EQ(actual_entity.entity_id, expected_entity.entity_id);
-        EXPECT_EQ(actual_entity.legacy_entity_id, expected_entity.legacy_entity_id);
         EXPECT_EQ(actual_entity.name, expected_entity.name);
         ASSERT_EQ(actual_entity.components.size(), expected_entity.components.size());
         for (std::size_t j = 0; j < expected_entity.components.size(); ++j) {
@@ -1358,8 +1240,6 @@ void ExpectSnapshotNumberRefused(const nlohmann::json& original,
     bytes.replace(position, marker.size(), token);
     for (const bool sort_entities : {false, true}) {
         auto retained = IdentityPlants();
-        retained.entities.front().legacy_entity_id = 101u;
-        retained.entities.back().legacy_entity_id = 202u;
         auto loaded = retained;
         std::vector<std::string> errors;
         EXPECT_FALSE(E::LoadEntityRegistrySnapshotJson(bytes, loaded, errors, sort_entities));
@@ -1443,7 +1323,9 @@ TEST(PlantPersistence, SnapshotParserPreservesLegacyAndSharedAllocatorRecordsAnd
     entt::registry plants;
     barePlant(plants, 1.0f, 0, 5);
     barePlant(plants, 2.0f, 1, 10);
-    for (auto snapshot : {F::BuildPlantEntitySnapshot(plants), IdentityPlants()}) {
+    auto generic = F::BuildPlantEntitySnapshot(plants);
+    generic.persistent_identity = false;
+    for (auto snapshot : {generic, IdentityPlants()}) {
         for (const bool empty : {false, true}) {
             if (empty)
                 snapshot.entities.clear();
@@ -1456,8 +1338,6 @@ TEST(PlantPersistence, SnapshotParserPreservesLegacyAndSharedAllocatorRecordsAnd
                 EXPECT_TRUE(errors.empty());
                 auto expected = snapshot;
                 E::SortEntityRegistrySnapshot(expected);
-                for (auto& entity : expected.entities)
-                    entity.legacy_entity_id = entity.entity_id;
                 ExpectSnapshotRecordsEqual(loaded, expected);
                 EXPECT_EQ(E::SerializeEntityRegistrySnapshotJson(loaded), bytes);
             }
@@ -1472,8 +1352,7 @@ TEST(PlantPersistence, SnapshotParserPreservesFullUnsignedIdRange) {
         for (const auto id : {std::uint64_t{0},
                               std::uint64_t{1} << 32,
                               std::numeric_limits<std::uint64_t>::max()}) {
-            snapshot.entities.push_back(
-                {.entity_id = id, .name = "extension", .components = {}, .legacy_entity_id = id});
+            snapshot.entities.push_back({.entity_id = id, .name = "extension", .components = {}});
         }
         const auto bytes = E::SerializeEntityRegistrySnapshotJson(snapshot);
         E::EntityRegistrySnapshot loaded;
@@ -1485,14 +1364,14 @@ TEST(PlantPersistence, SnapshotParserPreservesFullUnsignedIdRange) {
     }
 }
 
-TEST(PlantPersistence, PhysicalAndIrrigationSourcesKeepExistingProjectionBytes) {
+TEST(PlantPersistence, PhysicalAndIrrigationSourcesBothRoundTrip) {
     entt::registry original;
     const auto entity = barePlant(original, 0, 0, 0);
     const auto legacy =
         E::SerializeEntityRegistrySnapshotJson(F::BuildPlantEntitySnapshot(original));
     original.emplace<C::WaterSourceComponent>(entity).output = 65535;
     original.emplace<C::FlowingWaterSourceComponent>(entity).flow_rate = .375f;
-    EXPECT_EQ(E::SerializeEntityRegistrySnapshotJson(F::BuildPlantEntitySnapshot(original)),
+    EXPECT_NE(E::SerializeEntityRegistrySnapshotJson(F::BuildPlantEntitySnapshot(original)),
               legacy);
     Luminumbra::world::ActiveRegionLedger ledger;
     ledger.mark_edited({0, 0}, Luminumbra::world::WorldClock{});
@@ -1501,23 +1380,24 @@ TEST(PlantPersistence, PhysicalAndIrrigationSourcesKeepExistingProjectionBytes) 
     original.emplace<C::PlantRegionComponent>(entity).persistent_id = id;
     original.get<C::PlantGrowthComponent>(entity).last_tick = 0;
     original.get<C::PlantGrowthComponent>(entity).planted_tick = 0;
-    auto snapshot = F::BuildPlantEntitySnapshot(original, true);
+    auto snapshot = F::BuildPlantEntitySnapshot(original);
     std::string error;
     ASSERT_TRUE(F::ValidatePlantEntitySnapshot(snapshot, ledger, {}, error)) << error;
     const auto bytes = E::SerializeEntityRegistrySnapshotJson(snapshot);
     original.get<C::FlowingWaterSourceComponent>(entity).flow_rate = .75f;
-    EXPECT_EQ(E::SerializeEntityRegistrySnapshotJson(F::BuildPlantEntitySnapshot(original, true)),
-              bytes);
+    EXPECT_NE(E::SerializeEntityRegistrySnapshotJson(F::BuildPlantEntitySnapshot(original)), bytes);
     E::EntityRegistrySnapshot loaded;
-    std::vector<std::string> errors;
-    ASSERT_TRUE(E::LoadEntityRegistrySnapshotJson(bytes, loaded, errors));
+    std::string payload;
+    ASSERT_TRUE(F::EncodePlantSnapshot(snapshot, payload, error));
+    ASSERT_TRUE(F::DecodePlantSnapshot(payload, loaded, error));
     entt::registry restored;
     F::ApplyPlantEntitySnapshot(restored, loaded);
-    EXPECT_EQ(E::SerializeEntityRegistrySnapshotJson(F::BuildPlantEntitySnapshot(restored, true)),
+    EXPECT_EQ(E::SerializeEntityRegistrySnapshotJson(
+                  F::BuildPlantEntitySnapshot(restored, loaded.next_id)),
               bytes);
     for (const auto plant : restored.view<C::PlantTag>()) {
         EXPECT_EQ(restored.get<C::WaterSourceComponent>(plant).output, 65535);
-        EXPECT_FALSE(restored.all_of<C::FlowingWaterSourceComponent>(plant));
+        EXPECT_EQ(restored.get<C::FlowingWaterSourceComponent>(plant).flow_rate, .375f);
     }
     for (const std::uint64_t bits : {0x3ec00000ull, 0x7fc00000ull, 0xbf800000ull, 0x100000000ull}) {
         auto extended = snapshot;

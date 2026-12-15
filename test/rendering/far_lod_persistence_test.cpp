@@ -8,6 +8,7 @@
 #include "luminumbra_client/rendering/FarLodSystem.h"
 #include "luminumbra_common/core/JobSystem.h"
 #include "luminumbra_common/ecs/EntitySnapshot.h"
+#include "luminumbra_common/persistence/PlantPersistence.h"
 #include "luminumbra_common/persistence/RegionFileWriteGuard.h"
 #include "luminumbra_common/persistence/WorldSaveService.h"
 #include "luminumbra_common/systems/SHIELD_WorldSystem.h"
@@ -182,10 +183,17 @@ bool TryEnqueue(AsyncFarLodStore& writer, const std::filesystem::path& path, Far
 }
 
 Ecs::EntityRegistrySnapshot Plants(const std::string& name) {
-    Ecs::EntityRegistrySnapshot plants;
-    plants.entities.push_back(
-        Ecs::EntitySnapshotRecord{.entity_id = 1, .name = name, .components = {}});
-    return plants;
+    entt::registry registry;
+    if (!name.empty()) {
+        const auto plant = registry.create();
+        registry.emplace<Components::SimulationIdentityComponent>(plant, 1u);
+        registry.emplace<Components::PlantTag>(plant);
+        registry.emplace<Components::TransformComponent>(plant);
+        registry.emplace<Components::PlantGenomeComponent>(plant);
+        registry.emplace<Components::PlantGrowthComponent>(plant).quality =
+            static_cast<std::uint8_t>(name.size() % 100);
+    }
+    return luminumbra::foliage::BuildPlantEntitySnapshot(registry, 2);
 }
 
 void ExpectSiblingOverlap(SiblingSave operation) {
@@ -199,6 +207,7 @@ void ExpectSiblingOverlap(SiblingSave operation) {
     clock.write_metadata(metadata);
     world::ActiveRegionLedger ledger({}, clock);
     ledger.set_local_anchor(Vec3(1, 2, 3));
+    ASSERT_TRUE(ledger.reserve_persistent_ids(2));
     ASSERT_TRUE(
         WorldSaveService::save_metadata_and_active_regions(metadata.dump(), ledger, world.path()));
     ASSERT_TRUE(WorldSaveService::save_plant_entities(Plants("before"), world.path()));
@@ -243,12 +252,14 @@ void ExpectSiblingOverlap(SiblingSave operation) {
                     Plants("after"), world.path(), &save_errors);
                 break;
             case SiblingSave::DeletePlants:
-                saved = WorldSaveService::save_plant_entities({}, world.path(), &save_errors);
+                saved =
+                    WorldSaveService::save_plant_entities(Plants(""), world.path(), &save_errors);
                 break;
             case SiblingSave::RewindClock: {
                 const world::WorldClock rewound(50);
                 world::ActiveRegionLedger restored({}, rewound);
                 restored.set_local_anchor(Vec3(4, 5, 6));
+                EXPECT_TRUE(restored.reserve_persistent_ids(2));
                 rewound.write_metadata(metadata);
                 saved = WorldSaveService::save_metadata_and_active_regions(
                     metadata.dump(), restored, world.path(), &save_errors);
@@ -257,12 +268,12 @@ void ExpectSiblingOverlap(SiblingSave operation) {
         }
         writer_done.store(true);
     });
-    // Release only after a failed try_lock proves actual reader/writer overlap,
-    // or after an unprotected publication attempt exposes the sharing violation.
-    while (Persistence::detail::waiting_file_publishers_for_testing(target) == 0 &&
-           overlap.publications.load() == 0 && !writer_done.load())
+    // An indexed save must acquire snapshot ownership before replacing any
+    // member. Observe that contention while validation still holds the reader.
+    while (WorldSaveService::waiting_save_writers() == 0 && overlap.publications.load() == 0 &&
+           !writer_done.load())
         std::this_thread::yield();
-    EXPECT_GT(Persistence::detail::waiting_file_publishers_for_testing(target), 0u);
+    EXPECT_EQ(WorldSaveService::waiting_save_writers(), 1u);
     EXPECT_EQ(overlap.publications.load(), 0u);
     overlap.release.count_down();
     validator.join();
@@ -275,7 +286,7 @@ void ExpectSiblingOverlap(SiblingSave operation) {
     EXPECT_EQ(overlap.publications.load(), 1u);
     EXPECT_EQ(overlap.readers.load(), 0u);
     if (operation == SiblingSave::DeletePlants) {
-        EXPECT_FALSE(std::filesystem::exists(target));
+        EXPECT_TRUE(nlohmann::json::parse(Bytes(target)).at("entities").empty());
     } else {
         EXPECT_NE(Bytes(target), before);
     }
@@ -328,19 +339,18 @@ TEST(FarLodPersistence, PlantDeletionFailureReportsFailureAndRetainsAuthority) {
     {
         FileOverlap overlap{.path = path, .blocking_path = path};
         const FileOverlapGuard observing(overlap);
-        overlap.refuse_removal = true;
+        overlap.refuse_replacement = true;
         std::vector<std::string> errors;
-        EXPECT_FALSE(WorldSaveService::save_plant_entities({}, world.path(), &errors));
+        EXPECT_FALSE(WorldSaveService::save_plant_entities(Plants(""), world.path(), &errors));
         ASSERT_FALSE(errors.empty());
-        EXPECT_NE(errors.back().find("failed to remove plant entities file"), std::string::npos);
         EXPECT_EQ(overlap.publications.load(), 1u);
         EXPECT_EQ(Bytes(path), before);
     }
     Ecs::EntityRegistrySnapshot loaded;
     ASSERT_TRUE(WorldSaveService::load_plant_entities(loaded, world.path()));
-    EXPECT_EQ(Ecs::SerializeEntityRegistrySnapshotJson(loaded), before);
-    ASSERT_TRUE(WorldSaveService::save_plant_entities({}, world.path()));
-    EXPECT_FALSE(std::filesystem::exists(path));
+    EXPECT_EQ(loaded.entities.size(), 1u);
+    ASSERT_TRUE(WorldSaveService::save_plant_entities(Plants(""), world.path()));
+    EXPECT_TRUE(nlohmann::json::parse(Bytes(path)).at("entities").empty());
     ExpectNoTemps(world.path());
 }
 

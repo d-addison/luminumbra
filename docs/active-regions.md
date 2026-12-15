@@ -17,17 +17,17 @@ as [issue #320](https://github.com/d-addison/luminumbra/issues/320). These consu
 retain their individual activation gates. The dedicated server autosaves
 every five minutes; this does not qualify those continuation consumers.
 
-## Planned shared simulation identity
+## Shared simulation identity
 
-PLANNED for v0.3.3 (in preparation), issue #629: the ledger will own one shared allocator for plants, creatures, ground objects and other authoritative participants even when `sim.active_regions` is disabled; no shipping behavior changes in this contract-only preparation.
-PLANNED IDs occupy `[1, 2^63)` with next cursor `[1, 2^63]`, zero invalid and `2^63` exhausted; allocation/reservation stays O(1) and extinction never resets the cursor.
-PLANNED: a mandatory `luminumbra.plants.v2` envelope persists that cursor even for zero plants, replaces the v1 payload and sidecar entirely, and refuses pre-v2 saves rather than converting them; a truly absent world bootstraps normally.
-PLANNED: the envelope cursor and saved ledger allocator TLV must agree, while in-session adoption retains the greater live/saved cursor and checks incoming IDs against preserved authoritative residents before mutation.
+The ledger owns a shared allocator for plants, creatures and ground objects under issue #629. Plants use it even when `sim.active_regions` is disabled.
+IDs occupy `[1, 2^63)` with next cursor `[1, 2^63]`, zero invalid and `2^63` exhausted. Allocation and reservation take O(1) work and extinction never resets the cursor.
+A mandatory `luminumbra.plants.v2` envelope persists that cursor even for zero plants and replaces the v1 payload and sidecar. Pre-v2 saves are refused while an absent world bootstraps normally.
+The envelope cursor and saved ledger allocator TLV must agree, while in-session adoption retains the greater live/saved cursor and checks incoming IDs against preserved authoritative residents before mutation.
 For issue #137, authority revision 16 persists admitted kinematic creatures
 and their references across reloads. Runtime-only spawns still receive new
 incarnations. See [Creature entities](creature-entities.md) for the supported roster.
-The independent plant field inventory and the ecology projection inventory in [the distant-world guide](distant-world.md) define later codec/projection completeness; the earlier region-gated identity/hash plan is superseded only at activation in both region modes.
-PLANNED activation changes seeds, ordering, hashes and session persistence together with a then-current authority revision increment; this preparation changes no saved bytes, hash/fixture pins, `kAuthorityRulesRevision` or configuration identity.
+The plant field inventory in [the distant-world guide](distant-world.md) defines the codec and hash inputs. The same inventory applies in both region modes.
+Plant seeds, ordering, hashes and session persistence change together under `kAuthorityRulesRevision` 18. Replay admission checks the resulting configuration identity before advancement.
 
 ## Activation and ordering
 
@@ -360,20 +360,20 @@ f2895388cd14fda8591ed571f87c0ffe026db15d. The fixture is a default-off seed-1337
 session after seven ticks, with one adopted idle chunk at (0,0,0), height samples
 8, 8.5 and 9, and a dirty voxel flag. The test compares its composed world hash
 against an independently assembled session in the same build, without the disabled
-region calls or the save operation under test. The metadata byte-layout oracle remains
-`DefaultOffKeepsLegacyMetadataBytesAndTickZeroLoad`; creation timestamps are
-observations rather than pinned fixture inputs. Missing or changed fixture bytes
+region calls or the save operation under test. The metadata byte-layout oracle is
+`ExplicitlyDisabledKeepsLegacyMetadataBytesAndTickZeroLoad`. Creation timestamps
+come from the session under test. Missing or changed fixture bytes
 fail the exact-byte test; these fixtures are never installed as runtime data.
-For both fixtures, the test inserts only the required
-`terrainGenerationRevision` field into the expected manifest bytes. The
-historical files remain unchanged. See [world format compatibility](engine-guide.md).
+Each indexed manifest includes the terrain generation revision and uses the v2 manifest schema.
+The historical files remain unchanged and each fixture stores its new plant, manifest and index bytes in the `v2/` subdirectory.
+See [world format compatibility](engine-guide.md).
 
 `test/fixtures/active-regions/devel-off-plant-edit/` is a second exact-byte
 oracle captured from the same origin/devel commit in this worktree. A seed-1337
 session first saves only a plant roster, then retains idle chunks at (0,0,0)
 and (32,0,0), dirties only the former, and saves again without advancing a tick.
 `DisabledPlantRosterThenMultiRegionEditMatchesDevelHashAndExactSaveBytes` checks
-every output file against the fixture: plant roster, `r.0.0.lmr`, and manifest,
+the plant roster, `r.0.0.lmr`, manifest and snapshot index against the fixture,
 with no `r.1.0.lmr`. Independent expected sessions contain the plant roster and
 respectively two live chunks or just the dirty saved chunk, without executing the
 save/load sequence under test. Their hashes are computed in the same build.

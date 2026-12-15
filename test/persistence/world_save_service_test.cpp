@@ -3416,23 +3416,39 @@ TEST(WorldSaveService, FreshPlantSaveCompletesAbsentRegionMembers) {
         if (directory_depth == 2) {
             ASSERT_TRUE(std::filesystem::create_directory(region));
         }
+        WorldSaveService::SaveFactsScope facts(save.path());
         SaveTransaction transaction(save.path(), 1, {}, &WorldSaveService::member_digest);
         std::vector<std::string> errors;
         ASSERT_TRUE(transaction.begin(&errors)) << ::testing::PrintToString(errors);
-        const Luminumbra::Ecs::EntityRegistrySnapshot empty_plants;
-        // No plant file has been installed. Saving and retrying its absence
-        // must complete without requiring payload directories to be created.
+        ASSERT_TRUE(transaction.protect({WorldSaveService::kRetiredPlantPath}, &errors))
+            << ::testing::PrintToString(errors);
+        // Removing a missing optional member must still leave absent parents alone.
         for (unsigned attempt = 0; attempt < 2; ++attempt) {
-            ASSERT_TRUE(WorldSaveService::save_plant_entities(empty_plants, save.path(), &errors))
+            ASSERT_TRUE(WorldSaveService::remove_member(
+                save.path(), WorldSaveService::kRetiredPlantPath, &errors))
                 << ::testing::PrintToString(errors);
             EXPECT_EQ(std::filesystem::exists(chunks), directory_depth != 0);
             EXPECT_EQ(std::filesystem::exists(region), directory_depth == 2);
         }
+        // The mandatory empty roster does create its parents. Abort restores
+        // the file inventory, leaving only empty payload directories.
+        const Luminumbra::Ecs::EntityRegistrySnapshot empty_plants;
+        for (unsigned attempt = 0; attempt < 2; ++attempt) {
+            ASSERT_TRUE(WorldSaveService::save_plant_entities(empty_plants, save.path(), &errors))
+                << ::testing::PrintToString(errors);
+            EXPECT_TRUE(std::filesystem::is_regular_file(
+                WorldSaveService::plant_entities_path(save.path())));
+            EXPECT_TRUE(nlohmann::json::parse(
+                            ReadFileBytes(WorldSaveService::plant_entities_path(save.path())))
+                            .at("entities")
+                            .empty());
+        }
         transaction.abort(&errors);
         EXPECT_TRUE(errors.empty()) << ::testing::PrintToString(errors);
         EXPECT_FALSE(journal_pending(save.path()));
-        EXPECT_EQ(std::filesystem::exists(chunks), directory_depth != 0);
-        EXPECT_EQ(std::filesystem::exists(region), directory_depth == 2);
+        EXPECT_FALSE(std::filesystem::exists(WorldSaveService::plant_entities_path(save.path())));
+        EXPECT_FALSE(snapshot_index_exists(save.path()));
+        EXPECT_TRUE(std::filesystem::is_empty(region));
     }
 }
 
@@ -4109,6 +4125,8 @@ TEST(WorldSaveService, GroundObjectsSaveLoadRoundTripAndEmptyStoreRemovesFile) {
             << JoinErrors(errors);
         ASSERT_TRUE(WorldSaveService::save_ground_objects(store, save_dir.path(), &errors))
             << JoinErrors(errors);
+        ASSERT_TRUE(WorldSaveService::finalize_indexed_envelope(save_dir.path(), &errors))
+            << JoinErrors(errors);
         ASSERT_TRUE(transaction.commit(&errors)) << JoinErrors(errors);
     }
     EXPECT_TRUE(fs::exists(WorldSaveService::ground_objects_path(save_dir.path())));
@@ -4238,11 +4256,31 @@ TEST(WorldSaveService, GroundObjectsJoinedEmptySaveRemovesFileAndRetainsAbsentMe
     EXPECT_FALSE(WorldSaveService::validate_save(save_dir.path(), &errors));
 }
 
+namespace {
+void SaveGroundOwner(const std::filesystem::path& path,
+                     const Luminumbra::world::GroundObject& object) {
+    using namespace Luminumbra::world;
+    const WorldClock clock(object.spawn_tick);
+    ActiveRegionLedger ledger({}, clock);
+    ledger.mark_edited(GroundObjectStore::region_of(object), clock);
+    ASSERT_TRUE(ledger.reserve_persistent_ids(object.id + 1));
+    nlohmann::json metadata = {{"container_version", WorldSaveService::kIndexedMetadataVersion},
+                               {"snapshotFormat", 1},
+                               {"terrainGenerationRevision", 1}};
+    clock.write_metadata(metadata);
+    std::vector<std::string> errors;
+    ASSERT_TRUE(
+        WorldSaveService::save_metadata_and_active_regions(metadata.dump(), ledger, path, &errors))
+        << JoinErrors(errors);
+}
+} // namespace
+
 TEST(WorldSaveService, GroundNotificationGrowthBudgetRefusesBeforePublishing) {
     using Luminumbra::world::GroundObjectStore;
     TempSaveDir save_dir("ground_notification_capacity");
     GroundObjectStore store;
     ASSERT_TRUE(store.insert(MakeGroundObject(1, 100, 0)));
+    ASSERT_NO_FATAL_FAILURE(SaveGroundOwner(save_dir.path(), *store.find(1)));
     std::vector<std::string> errors;
     ASSERT_TRUE(WorldSaveService::save_ground_objects(store, save_dir.path(), &errors));
     const auto path = WorldSaveService::ground_objects_path(save_dir.path());
@@ -4262,6 +4300,7 @@ TEST(WorldSaveService, GroundObjectIdAtOrAboveNextIdIsRefused) {
     TempSaveDir save_dir("ground_next_id");
     GroundObjectStore store;
     ASSERT_TRUE(store.insert(MakeGroundObject(5, 100, 0)));
+    ASSERT_NO_FATAL_FAILURE(SaveGroundOwner(save_dir.path(), *store.find(5)));
     std::vector<std::string> errors;
     ASSERT_TRUE(WorldSaveService::save_ground_objects(store, save_dir.path(), &errors));
 
@@ -4305,8 +4344,11 @@ TEST(WorldSaveService, GroundObjectWithoutLedgerIsRefusedByLoadWorld) {
 
     Luminumbra::world::GroundObjectStore store;
     ASSERT_TRUE(store.insert(MakeGroundObject(1, 100, 0)));
-    ASSERT_TRUE(WorldSaveService::save_ground_objects(store, save_dir.path(), &save_errors))
-        << JoinErrors(save_errors);
+    EXPECT_FALSE(WorldSaveService::save_ground_objects(store, save_dir.path(), &save_errors));
+    const auto path = WorldSaveService::ground_objects_path(save_dir.path());
+    EXPECT_FALSE(std::filesystem::exists(path));
+    // Produce the invalid input directly because the indexed writer now refuses it.
+    ASSERT_TRUE(WorldSaveService::write_file_durably(path, store.serialize()));
 
     WorldStreamingState restored;
     std::vector<std::string> load_errors;
@@ -4960,10 +5002,11 @@ enum class PlantAdmissionCase {
 };
 
 Luminumbra::Ecs::EntityRegistrySnapshot
-WorldPlantSnapshot(bool persistent, PlantAdmissionCase admission = PlantAdmissionCase::Valid) {
+WorldPlantSnapshot(bool owned, PlantAdmissionCase admission = PlantAdmissionCase::Valid) {
     namespace C = Luminumbra::Components;
     entt::registry plants;
     const auto plant = plants.create();
+    plants.emplace<C::SimulationIdentityComponent>(plant, 1u);
     plants.emplace<C::PlantTag>(plant);
     plants.emplace<C::TransformComponent>(plant).position = Vec3{1, 2, -1};
     plants.emplace<C::PlantGenomeComponent>(plant);
@@ -4972,17 +5015,18 @@ WorldPlantSnapshot(bool persistent, PlantAdmissionCase admission = PlantAdmissio
                 admission == PlantAdmissionCase::FutureGrowth
             ? 32
             : 31;
-    plants.emplace<C::PlantRegionComponent>(
-        plant,
-        C::PlantRegionComponent{
-            1, 0, -1, admission == PlantAdmissionCase::FutureStamp ? 32u : 31u});
+    if (owned)
+        plants.emplace<C::PlantRegionComponent>(
+            plant,
+            C::PlantRegionComponent{
+                1, 0, -1, admission == PlantAdmissionCase::FutureStamp ? 32u : 31u});
     plants.emplace<C::CombustibleComponent>(plant);
     plants.emplace<C::MortalComponent>(plant);
     plants.emplace<C::GrazeableComponent>(plant);
     plants.emplace<C::WaterSourceComponent>(plant);
     plants.emplace<C::IgnitionSourceComponent>(plant);
     plants.emplace<C::PollinationTag>(plant);
-    return luminumbra::foliage::BuildPlantEntitySnapshot(plants, persistent);
+    return luminumbra::foliage::BuildPlantEntitySnapshot(plants, 2);
 }
 
 TEST(WorldSaveService, TerrainGenerationRevisionProtectsFirstPlantOnlySnapshot) {
@@ -5004,6 +5048,10 @@ TEST(WorldSaveService, TerrainGenerationRevisionProtectsFirstPlantOnlySnapshot) 
 // Keep the eviction control away from spawn weather and water owners.
 constexpr Luminumbra::world::RegionKey kIdlePlantControl{100, 100};
 
+bool RawPlantFixtureDigest(const std::filesystem::path&,
+                           std::string_view,
+                           Luminumbra::Persistence::MemberDigest&,
+                           std::string&);
 void WriteIndexedPlants(const std::filesystem::path& directory,
                         const Luminumbra::Ecs::EntityRegistrySnapshot& plants,
                         PlantAdmissionCase admission,
@@ -5032,7 +5080,14 @@ void WriteIndexedPlants(const std::filesystem::path& directory,
                                {"terrainGenerationRevision", 1}};
     clock.write_metadata(metadata);
     WorldSaveService::SaveFactsScope facts(directory);
-    P::SaveTransaction transaction(directory, tick, {}, &WorldSaveService::member_digest);
+    // Bypass the production cross-member guard only when constructing a corrupt fixture.
+    const bool invalid =
+        admission != PlantAdmissionCase::Valid &&
+        (admission != PlantAdmissionCase::MissingLedger ||
+         (!plants.entities.empty() &&
+          luminumbra::foliage::pp_detail::ComponentData(plants.entities.front(), "PlantRegion")));
+    P::SaveTransaction transaction(
+        directory, tick, {}, invalid ? &RawPlantFixtureDigest : &WorldSaveService::member_digest);
     std::vector<std::string> errors;
     ASSERT_TRUE(transaction.begin(&errors)) << JoinErrors(errors);
     if (admission == PlantAdmissionCase::MissingLedger) {
@@ -5053,7 +5108,10 @@ void WriteIndexedPlants(const std::filesystem::path& directory,
         ASSERT_TRUE(WorldSaveService::save_ground_objects(ground, directory, &errors))
             << JoinErrors(errors);
     }
-    ASSERT_TRUE(WorldSaveService::save_plant_entities(plants, directory, &errors))
+    auto roster = plants;
+    if (roster.entities.empty())
+        roster.next_id = ledger.next_persistent_id();
+    ASSERT_TRUE(WorldSaveService::save_plant_entities(roster, directory, &errors))
         << JoinErrors(errors);
     ASSERT_TRUE(WorldSaveService::finalize_indexed_envelope(directory, &errors))
         << JoinErrors(errors);
@@ -5066,25 +5124,18 @@ void CheckWorldPlantAdmission(PlantAdmissionCase admission, bool persistent = tr
     ASSERT_NO_FATAL_FAILURE(WriteIndexedPlants(save.path(), original, admission));
     const auto path = WorldSaveService::plant_entities_path(save.path());
     const auto before = ReadFileBytes(path);
-    std::string legacy_bytes;
-    ASSERT_TRUE(WorldSaveService::prepare_plant_entities(original, legacy_bytes));
-    EXPECT_EQ(before, legacy_bytes);
-    if (admission != PlantAdmissionCase::FutureStamp &&
-        admission != PlantAdmissionCase::FutureGrowth) {
-        EXPECT_EQ(before,
-                  Luminumbra::Ecs::SerializeEntityRegistrySnapshotJson(WorldPlantSnapshot(false)));
-    }
-    EXPECT_EQ(std::filesystem::exists(WorldSaveService::plant_identities_path(save.path())),
-              persistent);
+    std::string expected;
+    ASSERT_TRUE(WorldSaveService::prepare_plant_entities(original, expected));
+    EXPECT_EQ(before, expected);
+    EXPECT_FALSE(std::filesystem::exists(WorldSaveService::plant_identities_path(save.path())));
     Luminumbra::Persistence::SnapshotIndex index;
     ASSERT_TRUE(Luminumbra::Persistence::read_snapshot_index(save.path(), index, nullptr));
-    EXPECT_EQ(std::any_of(index.members.begin(),
-                          index.members.end(),
-                          [](const auto& member) {
-                              return member.path == "chunks/region/plant-identities.json" &&
-                                     member.present;
-                          }),
-              persistent);
+    EXPECT_TRUE(std::any_of(index.members.begin(), index.members.end(), [](const auto& member) {
+        return member.path == WorldSaveService::kPlantPath && member.present;
+    }));
+    EXPECT_FALSE(std::any_of(index.members.begin(), index.members.end(), [](const auto& member) {
+        return member.path == WorldSaveService::kRetiredPlantPath;
+    }));
     const bool valid = !persistent || admission == PlantAdmissionCase::Valid;
     std::vector<std::string> errors;
     WorldStreamingState chunks;
@@ -5101,7 +5152,8 @@ void CheckWorldPlantAdmission(PlantAdmissionCase admission, bool persistent = tr
         entt::registry registry;
         static_cast<void>(registry.create());
         ASSERT_TRUE(luminumbra::foliage::ApplyPlantEntitySnapshot(registry, restored));
-        const auto projected = luminumbra::foliage::BuildPlantEntitySnapshot(registry, persistent);
+        const auto projected =
+            luminumbra::foliage::BuildPlantEntitySnapshot(registry, restored.next_id);
         if (persistent) {
             EXPECT_EQ(Luminumbra::Ecs::SerializeEntityRegistrySnapshotJson(projected),
                       Luminumbra::Ecs::SerializeEntityRegistrySnapshotJson(original));
@@ -5128,7 +5180,7 @@ TEST(WorldSaveService, PersistentPlantsRequireAllocatedUniqueIdsAndLedgerOwners)
 TEST(WorldSaveService, PersistentPlantGrowthCannotBeAheadOfLedgerTick) {
     CheckWorldPlantAdmission(PlantAdmissionCase::FutureGrowth);
 }
-TEST(WorldSaveService, LegacyPlantsRemainByteIdenticalWithoutIdentityOrLedger) {
+TEST(WorldSaveService, UnownedPlantsRetainTheirIdentityWithoutRegionalScheduling) {
     CheckWorldPlantAdmission(PlantAdmissionCase::MissingLedger, false);
 }
 
@@ -5160,7 +5212,7 @@ protected:
 };
 } // namespace
 
-TEST_F(PersistentPlantSessionTest, LegacyAndMissingRostersReplacePersistentPlants) {
+TEST_F(PersistentPlantSessionTest, UnownedAndEmptyRostersReplaceOwnedPlants) {
     namespace C = Luminumbra::Components;
     for (const bool empty : {false, true}) {
         SCOPED_TRACE(empty);
@@ -5172,12 +5224,11 @@ TEST_F(PersistentPlantSessionTest, LegacyAndMissingRostersReplacePersistentPlant
                                                    empty ? Luminumbra::Ecs::EntityRegistrySnapshot{}
                                                          : WorldPlantSnapshot(false),
                                                    PlantAdmissionCase::Valid));
-        EXPECT_EQ(std::filesystem::exists(WorldSaveService::plant_entities_path(candidate)),
-                  !empty);
+        EXPECT_TRUE(std::filesystem::exists(WorldSaveService::plant_entities_path(candidate)));
         ASSERT_TRUE(session.LoadWorldStateFrom(candidate)) << session.GetWorldOpenError();
         EXPECT_FALSE(registry.valid(old));
         EXPECT_EQ(registry.view<C::PlantTag>().size(), empty ? 0u : 1u);
-        EXPECT_FALSE(luminumbra::foliage::HasPersistentPlantIdentity(registry));
+        EXPECT_TRUE(registry.view<C::PlantRegionComponent>().empty());
         EXPECT_EQ(session.GetActiveRegionLedger().next_persistent_id(), 2u);
         const auto output = root.path() / "replacement-save";
         ASSERT_TRUE(session.SaveWorldStateTo(output));
@@ -5185,26 +5236,21 @@ TEST_F(PersistentPlantSessionTest, LegacyAndMissingRostersReplacePersistentPlant
     }
 }
 
-TEST_F(PersistentPlantSessionTest, LegacyRostersStillAppendAndMissingRosterPreservesLegacyPlants) {
+TEST_F(PersistentPlantSessionTest, UnindexedLegacyOrMissingRosterCannotReplaceLivePlants) {
     namespace C = Luminumbra::Components;
-    for (const bool enabled : {false, true}) {
-        SCOPED_TRACE(enabled);
-        session.SetActiveRegionsEnabled(enabled);
-        ASSERT_TRUE(session.CreateWorld("Legacy plants", "1337", "default"));
-        auto& registry = session.GetRegistry();
-        ASSERT_TRUE(
-            luminumbra::foliage::ApplyPlantEntitySnapshot(registry, WorldPlantSnapshot(false)));
-        const auto old = *registry.view<C::PlantTag>().begin();
-        for (const bool empty : {false, true}) {
-            const auto candidate = root.path() / (empty ? "empty" : "legacy");
-            ASSERT_TRUE(WorldSaveService::save_plant_entities(
-                empty ? Luminumbra::Ecs::EntityRegistrySnapshot{} : WorldPlantSnapshot(false),
-                candidate));
-            ASSERT_TRUE(session.LoadWorldStateFrom(candidate)) << session.GetWorldOpenError();
-            EXPECT_TRUE(registry.valid(old));
-            EXPECT_EQ(registry.view<C::PlantTag>().size(), 2u);
-            EXPECT_FALSE(luminumbra::foliage::HasPersistentPlantIdentity(registry));
-        }
+    const auto& registry = session.GetRegistry();
+    const auto old = *registry.view<const C::PlantTag>().begin();
+    const auto before = session.ComputePlantSubHash();
+    for (const bool missing : {false, true}) {
+        const auto candidate = root.path() / (missing ? "missing" : "legacy");
+        ASSERT_TRUE(WorldSaveService::write_file_durably(candidate / "world_info.json", "{}"));
+        if (!missing)
+            ASSERT_TRUE(WorldSaveService::write_file_durably(
+                WorldSaveService::plant_entities_path(candidate),
+                Luminumbra::Ecs::SerializeEntityRegistrySnapshotJson(WorldPlantSnapshot(false))));
+        EXPECT_FALSE(session.LoadWorldStateFrom(candidate));
+        EXPECT_TRUE(registry.valid(old));
+        EXPECT_EQ(session.ComputePlantSubHash(), before);
     }
 }
 
@@ -5243,7 +5289,7 @@ TEST_F(PersistentPlantSessionTest, IdlePlantOnlyOwnerSurvivesSchedulingAndRoundT
     EXPECT_EQ(session.ComputePlantSubHash(), plants);
     EXPECT_TRUE(session.GetActiveRegionLedger().records().contains(owner));
     EXPECT_EQ(session.GetRegistry().view<C::PlantTag>().size(), 1u);
-    EXPECT_TRUE(luminumbra::foliage::HasPersistentPlantIdentity(session.GetRegistry()));
+    EXPECT_EQ(session.GetRegistry().view<C::SimulationIdentityComponent>().size(), 1u);
 }
 
 TEST_F(PersistentPlantSessionTest, PlantSubHashOrdersIdentifiedPlantsByPersistentIdNotHandle) {
@@ -5252,8 +5298,16 @@ TEST_F(PersistentPlantSessionTest, PlantSubHashOrdersIdentifiedPlantsByPersisten
     const auto stale_view = registry.view<C::PlantTag>();
     const std::vector<entt::entity> stale(stale_view.begin(), stale_view.end());
     registry.destroy(stale.begin(), stale.end());
+    for (unsigned i = 0; i < 8; ++i) {
+        const auto plant = registry.create();
+        registry.emplace<C::PlantTag>(plant);
+        registry.destroy(plant);
+    }
     const auto spawn = [&registry](std::uint64_t id, std::uint16_t species) {
         const auto plant = registry.create();
+        registry.emplace<C::SimulationIdentityComponent>(plant, id);
+        registry.emplace<C::PlantGenomeComponent>(plant);
+        registry.emplace<C::TransformComponent>(plant);
         registry.emplace<C::PlantTag>(plant);
         C::PlantGrowthComponent growth;
         growth.species_id = species;
@@ -5373,6 +5427,8 @@ void PublishPlantFixture(const std::filesystem::path& directory,
     ASSERT_TRUE(transaction.begin(&errors)) << JoinErrors(errors);
     for (const auto& member : {std::pair{"chunks/region/plant-entities.json", &payload},
                                std::pair{"chunks/region/plant-identities.json", &identity}}) {
+        if (member.second->empty() && !std::filesystem::exists(directory / member.first))
+            continue;
         ASSERT_TRUE(transaction.protect({member.first}, &errors)) << JoinErrors(errors);
         if (member.second->empty()) {
             ASSERT_TRUE(WorldSaveService::remove_member(directory, member.first, &errors))
@@ -5386,107 +5442,46 @@ void PublishPlantFixture(const std::filesystem::path& directory,
     ASSERT_TRUE(transaction.commit(&errors)) << JoinErrors(errors);
 }
 
-void CheckPlantMapRefusal(const std::string& kind) {
-    namespace E = Luminumbra::Ecs;
-    const TempSaveDir save("plant_map_refusal");
-    const auto original = WorldPlantSnapshot(true);
-    ASSERT_NO_FATAL_FAILURE(WriteIndexedPlants(save.path(), original, PlantAdmissionCase::Valid));
-    auto payload = ReadFileBytes(WorldSaveService::plant_entities_path(save.path()));
-    auto map =
-        nlohmann::json::parse(ReadFileBytes(WorldSaveService::plant_identities_path(save.path())));
-    if (kind == "digest") {
-        payload += " ";
-    }
-    if (kind == "same_length_digest") {
-        std::swap(payload[0], payload[1]);
-    }
-    if (kind == "unknown_metadata") {
-        map["unknown"] = 0u;
-    }
-    if (kind == "unknown_component") {
-        map["plants"][0]["components"][0]["type"] = "Future";
-    }
-    if (kind == "count") {
-        map["plants"] = nlohmann::json::array();
-    }
-    if (kind == "version") {
-        map["version"] = 2u;
-    }
-    if (kind == "orphan") {
-        payload.clear();
-    }
-    if (kind == "empty") {
-        payload = E::SerializeEntityRegistrySnapshotJson({});
-        map["plants"] = nlohmann::json::array();
-    }
-    if (kind == "duplicate" || kind == "duplicate_payload") {
-        auto parsed = nlohmann::json::parse(payload);
-        parsed["entities"].push_back(parsed["entities"][0]);
-        parsed["entities"][1]["entity_id"] = 2u;
-        parsed["entity_count"] = 2u;
-        parsed["component_count"] = 2u * parsed["component_count"].get<unsigned>();
-        payload = E::StableEntitySnapshotDump(parsed);
-        map["plants"].push_back(map["plants"][0]);
-        if (kind == "duplicate_payload") {
-            parsed["entities"][1]["entity_id"] = parsed["entities"][0]["entity_id"];
-            payload = E::StableEntitySnapshotDump(parsed);
-            map["plants"][1]["persistent_id"] = 2u;
-        }
-    }
-    if (kind == "unallocated") {
-        map["plants"][0]["persistent_id"] = 2u;
-    }
-    if (kind == "negative") {
-        map["plants"][0]["persistent_id"] = -1;
-    }
-    if (kind == "missing") {
-        map["plants"][0].erase("owner_x");
-    }
-    if (kind == "component") {
-        map["plants"][0]["components"][0]["data"] = nullptr;
-    }
-    if (kind != "digest" && kind != "same_length_digest" && kind != "orphan") {
-        map["payload_bytes"] = payload.size();
-        map["payload_fnv64"] =
-            Luminumbra::Persistence::fnv1a64_bytes(payload.data(), payload.size());
-    }
-    const auto identity = kind == "partial" ? std::string("{") : map.dump();
-    ASSERT_NO_FATAL_FAILURE(PublishPlantFixture(save.path(), payload, identity));
-    auto loaded = original;
-    std::vector<std::string> errors;
-    if (kind != "unallocated") {
-        EXPECT_FALSE(WorldSaveService::load_plant_entities(loaded, save.path(), &errors));
-        EXPECT_EQ(E::SerializeEntityRegistrySnapshotJson(loaded),
-                  E::SerializeEntityRegistrySnapshotJson(original));
-    }
-    WorldStreamingState chunks;
-    errors.clear();
-    EXPECT_FALSE(WorldSaveService{}.load_world(chunks, save.path(), errors));
-    EXPECT_TRUE(chunks.empty());
-    EXPECT_NE(JoinErrors(errors).find("Corrupt plant authority:"), std::string::npos)
-        << JoinErrors(errors);
-    EXPECT_FALSE(WorldSaveService::validate_save(save.path()));
-}
 } // namespace
 
 TEST(WorldSaveService, MalformedPersistentPlantReadLeavesTheOutputUnchanged) {
-    for (const auto* kind : {"digest",
-                             "version",
-                             "orphan",
-                             "empty",
-                             "duplicate",
-                             "unallocated",
-                             "negative",
-                             "missing",
-                             "component",
-                             "partial",
-                             "same_length_digest",
-                             "unknown_metadata",
-                             "unknown_component",
-                             "count",
-                             "duplicate_payload"}) {
+    namespace E = Luminumbra::Ecs;
+    const auto original = WorldPlantSnapshot(true);
+    std::string bytes;
+    ASSERT_TRUE(WorldSaveService::prepare_plant_entities(original, bytes));
+    for (const auto& kind : {"legacy", "version", "missing", "sidecar", "duplicate", "truncated"}) {
         SCOPED_TRACE(kind);
-        ASSERT_NO_FATAL_FAILURE(CheckPlantMapRefusal(kind));
+        const TempSaveDir save("plant_member_refusal");
+        ASSERT_NO_FATAL_FAILURE(
+            WriteIndexedPlants(save.path(), original, PlantAdmissionCase::Valid));
+        auto document = nlohmann::json::parse(bytes);
+        std::string payload = bytes, identity;
+        const std::string_view problem = kind;
+        if (problem == "sidecar")
+            identity = "{}";
+        if (problem == "missing")
+            payload.clear();
+        if (problem == "legacy")
+            payload = E::SerializeEntityRegistrySnapshotJson(original);
+        if (problem == "truncated")
+            payload.resize(payload.size() / 2);
+        if (problem == "version") {
+            document["schema"] = "luminumbra.plants.v3";
+            payload = document.dump();
+        }
+        if (problem == "duplicate") {
+            auto record = document["entities"][0];
+            document["entities"].push_back(record);
+            document["entity_count"] = 2;
+            document["component_count"] = 2 * record["components"].size();
+            payload = document.dump();
+        }
+        ASSERT_NO_FATAL_FAILURE(PublishPlantFixture(save.path(), payload, identity));
+        auto loaded = WorldPlantSnapshot(false);
+        const auto before = E::SerializeEntityRegistrySnapshotJson(loaded);
+        EXPECT_FALSE(WorldSaveService::load_plant_entities(loaded, save.path()));
+        EXPECT_EQ(E::SerializeEntityRegistrySnapshotJson(loaded), before);
+        EXPECT_FALSE(WorldSaveService::validate_save(save.path()));
     }
 }
 
@@ -5497,7 +5492,7 @@ TEST(WorldSaveService, PersistentGameplayPlantsSurviveGrowthAndHandleHistory) {
     const TempSaveDir save("plant_growth_identity");
     auto original = WorldPlantSnapshot(true);
     auto second = original.entities.front();
-    second.legacy_entity_id = 1u;
+    original.next_id = 3;
     original.entities.front().entity_id = 2u;
     original.entities.push_back(second);
     ASSERT_NO_FATAL_FAILURE(WriteIndexedPlants(save.path(), original, PlantAdmissionCase::Valid));
@@ -5511,13 +5506,12 @@ TEST(WorldSaveService, PersistentGameplayPlantsSurviveGrowthAndHandleHistory) {
             registry.destroy(dummy);
         }
         ASSERT_TRUE(F::ApplyPlantEntitySnapshot(registry, loaded));
-        ASSERT_TRUE(F::HasPersistentPlantIdentity(registry));
+        ASSERT_EQ(registry.view<C::SimulationIdentityComponent>().size(), 2u);
         for (const auto entity : registry.view<C::PlantGrowthComponent>()) {
             ++registry.get<C::PlantGrowthComponent>(entity).last_tick;
         }
-        E::EntityRegistrySnapshot gameplay;
-        std::string error;
-        ASSERT_TRUE(F::BuildPlantEntitySnapshot(registry, gameplay, error)) << error;
+        const auto gameplay = F::BuildPlantEntitySnapshot(registry, loaded.next_id);
+        ASSERT_TRUE(F::ValidatePlantEntitySnapshot(gameplay));
         if (history == 0) {
             continuation = E::SerializeEntityRegistrySnapshotJson(gameplay);
         } else {
@@ -5525,7 +5519,7 @@ TEST(WorldSaveService, PersistentGameplayPlantsSurviveGrowthAndHandleHistory) {
         }
         ASSERT_NO_FATAL_FAILURE(
             WriteIndexedPlants(save.path(), gameplay, PlantAdmissionCase::Valid, 32));
-        ASSERT_TRUE(std::filesystem::exists(WorldSaveService::plant_identities_path(save.path())));
+        ASSERT_FALSE(std::filesystem::exists(WorldSaveService::plant_identities_path(save.path())));
         E::EntityRegistrySnapshot reopened;
         ASSERT_TRUE(WorldSaveService::load_plant_entities(reopened, save.path()));
         EXPECT_EQ(E::SerializeEntityRegistrySnapshotJson(reopened), continuation);
@@ -5533,7 +5527,7 @@ TEST(WorldSaveService, PersistentGameplayPlantsSurviveGrowthAndHandleHistory) {
     }
 }
 
-TEST(WorldSaveService, PlantMapRetiresForLegacyAndEmptyRosters) {
+TEST(WorldSaveService, UnownedAndEmptyRostersNeverCreateSidecars) {
     for (const bool empty : {false, true}) {
         const TempSaveDir save("plant_map_retirement");
         ASSERT_NO_FATAL_FAILURE(
@@ -5547,26 +5541,26 @@ TEST(WorldSaveService, PlantMapRetiresForLegacyAndEmptyRosters) {
     }
 }
 
-TEST(WorldSaveService, PlantIdentityMapMustBeListedInTheCommitIndex) {
+TEST(WorldSaveService, PlantRosterMustBeListedInTheCommitIndex) {
     namespace P = Luminumbra::Persistence;
     const TempSaveDir save("plant_map_index");
     ASSERT_NO_FATAL_FAILURE(
         WriteIndexedPlants(save.path(), WorldPlantSnapshot(true), PlantAdmissionCase::Valid));
     P::SnapshotIndex index;
     ASSERT_TRUE(P::read_snapshot_index(save.path(), index, nullptr));
-    std::erase_if(index.members, [](const auto& member) {
-        return member.path == "chunks/region/plant-identities.json";
-    });
+    std::erase_if(index.members,
+                  [](const auto& member) { return member.path == WorldSaveService::kPlantPath; });
     // Deliberately corrupt the commit index after publishing the indexed fixture.
     ASSERT_TRUE(WorldSaveService::write_file_durably(P::snapshot_index_path(save.path()),
                                                      P::encode_snapshot_index(index)));
     std::vector<std::string> errors;
     EXPECT_FALSE(WorldSaveService::validate_save(save.path(), &errors));
-    EXPECT_NE(JoinErrors(errors).find("inconsistent snapshot:"), std::string::npos)
+    EXPECT_NE(JoinErrors(errors).find("missing or inconsistent indexed plant member"),
+              std::string::npos)
         << JoinErrors(errors);
 }
 
-TEST(WorldSaveService, AbandonedPlantPublicationRestoresBothMembers) {
+TEST(WorldSaveService, AbandonedPlantPublicationRestoresRosterAndIndex) {
     namespace P = Luminumbra::Persistence;
     const TempSaveDir save("plant_map_rollback");
     auto plants = WorldPlantSnapshot(true);
@@ -5574,7 +5568,7 @@ TEST(WorldSaveService, AbandonedPlantPublicationRestoresBothMembers) {
     const auto payload_path = WorldSaveService::plant_entities_path(save.path());
     const auto map_path = WorldSaveService::plant_identities_path(save.path());
     const auto payload = ReadFileBytes(payload_path);
-    const auto identity = ReadFileBytes(map_path);
+    ASSERT_FALSE(std::filesystem::exists(map_path));
     const auto index = ReadFileBytes(P::snapshot_index_path(save.path()));
     for (auto& component : plants.entities.front().components) {
         if (component.type == "PlantGrowth") {
@@ -5589,10 +5583,10 @@ TEST(WorldSaveService, AbandonedPlantPublicationRestoresBothMembers) {
         ASSERT_TRUE(transaction.begin(nullptr));
         ASSERT_TRUE(WorldSaveService::save_plant_entities(plants, save.path()));
         EXPECT_NE(ReadFileBytes(payload_path), payload);
-        EXPECT_NE(ReadFileBytes(map_path), identity);
+        EXPECT_FALSE(std::filesystem::exists(map_path));
     }
     EXPECT_EQ(ReadFileBytes(payload_path), payload);
-    EXPECT_EQ(ReadFileBytes(map_path), identity);
+    EXPECT_FALSE(std::filesystem::exists(map_path));
     EXPECT_EQ(ReadFileBytes(P::snapshot_index_path(save.path())), index);
     EXPECT_TRUE(WorldSaveService::validate_save(save.path()));
 }

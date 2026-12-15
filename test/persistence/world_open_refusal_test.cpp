@@ -4542,7 +4542,7 @@ public:
         Persistence::detail::set_file_publication_hook_for_testing(&Publish);
     }
 
-    void ArmPlantRemoval(const fs::path& destination, const fs::path& displaced) {
+    void ArmEmptyPlantReplacement(const fs::path& destination, const fs::path& displaced) {
         Target() = WorldSaveService::plant_entities_path(destination);
         Displaced() = displaced;
         Reached() = false;
@@ -4580,7 +4580,7 @@ private:
         return true;
     }
     static bool SubstitutePlant(const fs::path& path, bool removing) {
-        if (removing && path == Target() && !Reached()) {
+        if (!removing && path == Target() && !Reached()) {
             fs::rename(path, Displaced());
             Write(path, "foreign plant occupant");
             Reached() = true;
@@ -4962,7 +4962,16 @@ TEST_F(WorldOpenRefusal, OwnerContinuationDefaultOffRetainsLegacyBytesAndAuthori
     EXPECT_EQ(expected.world, source.ComputeWorldHash());
     ExpectSameServerWaterHashes(ReadServerWaterHashes(disabled), expected);
     ASSERT_GT(legacy.SaveFullSnapshot(), 0u);
-    const auto bytes = DiskBytes(directory);
+    auto bytes = DiskBytes(directory);
+    // Each indexed publication advances the transaction header. The members,
+    // including their individual generations, must remain byte-identical.
+    Persistence::SnapshotIndex index;
+    ASSERT_TRUE(Persistence::read_snapshot_index(directory, index, nullptr));
+    ++index.generation;
+    ++index.txn_id;
+    bytes.at(Persistence::snapshot_index_path(directory)
+                 .lexically_relative(directory)
+                 .generic_string()) = Persistence::encode_snapshot_index(index);
     ASSERT_GT(disabled.SaveFullSnapshot(), 0u);
     const auto actual = ReadServerWaterHashes(disabled);
     EXPECT_EQ(actual.world, expected.world);
@@ -6278,13 +6287,15 @@ TEST_F(WorldOpenRefusal, IndexedFlagOffFinalMetadataFailureRollsBackEnergyAndEmp
         EXPECT_TRUE(WorldSaveService::validate_save(destination));
         ASSERT_TRUE(session->SaveWorld());
         EXPECT_FALSE(chunk->is_voxel_data_dirty());
-        EXPECT_FALSE(fs::exists(WorldSaveService::plant_entities_path(destination)));
+        EXPECT_TRUE(nlohmann::json::parse(Read(WorldSaveService::plant_entities_path(destination)))
+                        .at("entities")
+                        .empty());
         EXPECT_EQ(fs::exists(destination / "aether_state.efs"), !remove_energy);
         runner.Shutdown();
     }
 }
 
-TEST_F(WorldOpenRefusal, IndexedEmptyPlantRemovalPreservesSubstitutedOccupantAndJournal) {
+TEST_F(WorldOpenRefusal, IndexedEmptyPlantReplacementPreservesSubstitutedOccupantAndJournal) {
     for (const bool regions : {false, true}) {
         SCOPED_TRACE(regions);
         const auto config = SnapshotRunnerConfig(RootString(), regions);
@@ -6305,9 +6316,11 @@ TEST_F(WorldOpenRefusal, IndexedEmptyPlantRemovalPreservesSubstitutedOccupantAnd
         const auto displaced = root / (std::string("owned-plant-") + suffix);
         const auto foreign = root / (std::string("foreign-plant-") + suffix);
         SiblingWriteFailure substitution;
-        substitution.ArmPlantRemoval(destination, displaced);
+        substitution.ArmEmptyPlantReplacement(destination, displaced);
         std::vector<std::string> errors;
-        EXPECT_FALSE(WorldSaveService::save_plant_entities({}, destination, &errors));
+        Luminumbra::Ecs::EntityRegistrySnapshot empty;
+        empty.next_id = session->GetActiveRegionLedger().next_persistent_id();
+        EXPECT_FALSE(WorldSaveService::save_plant_entities(empty, destination, &errors));
         EXPECT_TRUE(substitution.reached());
         substitution.Reset();
         EXPECT_FALSE(errors.empty());

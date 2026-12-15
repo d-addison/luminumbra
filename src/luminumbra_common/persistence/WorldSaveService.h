@@ -255,19 +255,23 @@ public:
     region_file_path(const std::filesystem::path& save_dir, int rx, int rz);
     static std::filesystem::path world_manifest_path(const std::filesystem::path& save_dir);
 
-    //  plant entity snapshot persisted as a SIBLING to the chunk container
-    // (region/plant-entities.json). Generic over the engine's EntityRegistrySnapshot; the plant
-    // projection lives in foliage/PlantPersistence.h. An EMPTY snapshot writes NO file (and removes
-    // a stale one) so a no-plant save is byte-identical. The chunk LMR1 path is UNTOUCHED.
-    // Persistent identities use a versioned plant-identities.json bound to the legacy payload
-    // bytes.
+    // Mandatory indexed v2 member. The retired sidecar path is recognized only
+    // for refusal and interrupted-transaction recovery.
+    static constexpr const char* kPlantPath = "chunks/region/plant-entities.json";
+    static constexpr const char* kRetiredPlantPath = "chunks/region/plant-identities.json";
+    static bool validate_plant_commit(const std::filesystem::path& save_dir,
+                                      std::uint64_t minimum_id,
+                                      std::vector<std::string>* errors);
+    static bool read_plant_cursor(const std::filesystem::path& save_dir,
+                                  std::uint64_t& next_id,
+                                  std::vector<std::string>* errors);
     static std::filesystem::path plant_entities_path(const std::filesystem::path& save_dir);
     static std::filesystem::path plant_identities_path(const std::filesystem::path& save_dir);
     static bool save_plant_entities(const Luminumbra::Ecs::EntityRegistrySnapshot& snapshot,
                                     const std::filesystem::path& save_dir,
                                     std::vector<std::string>* errors = nullptr);
     // Own the admitted encoding so a compound save serializes plants once,
-    // before any payload writes. Empty snapshots retain stale-file retirement.
+    // before any payload writes. Empty rosters retain the allocator.
     class PreparedPlantWrite {
     public:
         PreparedPlantWrite() = default;
@@ -281,11 +285,9 @@ public:
     private:
         // Bounded by SavedInputLimits::kPlantFileBytes during preparation.
         std::string m_bytes;
-        std::string m_identity_bytes;
         bool m_prepared = false;
-        bool m_empty = true;
     };
-    // A missing file is a clean miss: out is emptied, returns true.
+    // Only a genuinely absent save is a clean miss.
     static bool load_plant_entities(Luminumbra::Ecs::EntityRegistrySnapshot& out,
                                     const std::filesystem::path& save_dir,
                                     std::vector<std::string>* errors = nullptr,
@@ -922,8 +924,7 @@ public:
                                      std::vector<std::string>* errors = nullptr);
     static bool prepare_plant_entities(const Ecs::EntityRegistrySnapshot& snapshot,
                                        std::string& bytes,
-                                       std::vector<std::string>* errors = nullptr,
-                                       std::string* identity_bytes = nullptr);
+                                       std::vector<std::string>* errors = nullptr);
 
     // Serializes the full streaming state into the save directory, creating
     // intermediate directories as needed. Returns false (with diagnostics in
@@ -970,6 +971,11 @@ public:
                                            bool acknowledge_dirty = true) const;
 
 private:
+    friend class SaveTransaction;
+    static bool initialize_plant_member(SaveTransaction& transaction,
+                                        const std::filesystem::path& save_dir,
+                                        std::vector<std::string>* errors,
+                                        CreatedWorldArtifacts* artifacts);
     bool load_world_impl(WorldStreamingState& state,
                          const std::filesystem::path& save_dir,
                          std::vector<std::string>& errors,

@@ -1029,12 +1029,12 @@ TEST_F(ReplayModeAdmission, RegionalCadenceRejectsIncompatibleAuthority) {
         return;
     EXPECT_EQ(replay::kLrec1BootVersion, 5u);
     EXPECT_EQ(recorded->header.version, replay::kLrec1BootVersion);
-    EXPECT_EQ(recorded->header.authority_boot->authority_rules_revision, 17u);
+    EXPECT_EQ(recorded->header.authority_boot->authority_rules_revision, 18u);
     EXPECT_TRUE(ReplayRunnerConfigFrom(options, recorded->header).has_value());
     ASSERT_EQ(RunReplay(options), 0) << logs.str();
     // All historical enabled identities are readable, but cannot select the
     // current authority. A mismatched descriptor alone must also refuse.
-    for (unsigned mutation = 0; mutation < 12; ++mutation) {
+    for (unsigned mutation = 0; mutation < 13; ++mutation) {
         SCOPED_TRACE(mutation);
         auto changed = *recorded;
         if (!changed.header.authority_boot) {
@@ -1083,11 +1083,16 @@ TEST_F(ReplayModeAdmission, RegionalCadenceRejectsIncompatibleAuthority) {
             changed.header.system_config_identity = "342142f30fc7d753";
             boot.system_config_identity = changed.header.system_config_identity;
             boot.authority_rules_revision = 15;
-        } else {
+        } else if (mutation == 11) {
             // Revision 16 predates persistent regional creature ownership.
             changed.header.system_config_identity = "2f9b14f07886cb10";
             boot.system_config_identity = changed.header.system_config_identity;
             boot.authority_rules_revision = 16;
+        } else {
+            // Revision 17 has creature continuation but predates stable plant IDs.
+            changed.header.system_config_identity = "76ed4b4f10779f45";
+            boot.system_config_identity = changed.header.system_config_identity;
+            boot.authority_rules_revision = 17;
         }
         EXPECT_FALSE(ReplayRunnerConfigFrom(options, changed.header).has_value());
         if (mutation == 4) {
