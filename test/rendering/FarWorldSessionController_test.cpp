@@ -215,6 +215,17 @@ protected:
     void AdmitBudgetTiles(Luminumbra::world::GameSession& session,
                           std::span<const FarTileKey> wanted,
                           unsigned warmup);
+    struct BuildTotals {
+        std::size_t dispatched = 0, completed = 0, rejected = 0, uploaded = 0;
+    };
+    void CheckWarmupCapacity(std::size_t wanted_tiles, unsigned warmup);
+    void RecordColdAcceptance(const Luminumbra::Client::Measurement::FarBudgetObservation& first,
+                              std::chrono::steady_clock::time_point start);
+    void DrainBudgetBuilds(std::span<const FarTileKey> wanted,
+                           unsigned warmup,
+                           bool full,
+                           std::chrono::steady_clock::time_point start,
+                           BuildTotals& totals);
     void Admit() {
         Admit(keys);
     }
@@ -319,6 +330,10 @@ protected:
     // individual samplers. The I/O worker never reads this owner clock.
     static constexpr std::uint64_t probes_per_ms = 128;
     Context* uploads = nullptr;
+    // A missing recording yields zeros, which every caller rejects as a hash.
+    std::array<std::uint64_t, 2> UploadHashes() const {
+        return uploads->upload_hashes.value_or(std::array<std::uint64_t, 2>{});
+    }
     void SetUp() override {
         ASSERT_NO_FATAL_FAILURE(FarWorldSessionController::SetUp());
         limits = FarWorldSessionLimits(
@@ -463,7 +478,7 @@ TEST_F(LiveLadderWater, SignificantChangePacesSourcePlanningAndAdmission) {
     ASSERT_TRUE(FarWorldReportState(renderer.Diagnostic()).coverage_settled);
     const auto tile = renderer.Diagnostic().tiles[0];
     const auto manifest = renderer.Diagnostic().manifest_fingerprint;
-    const auto hashes = *uploads->upload_hashes;
+    const auto hashes = UploadHashes();
     ASSERT_NE(manifest, 0u);
     ASSERT_NE(hashes[0], 0u);
     ASSERT_NE(hashes[1], 0u);
@@ -478,7 +493,7 @@ TEST_F(LiveLadderWater, SignificantChangePacesSourcePlanningAndAdmission) {
     EXPECT_EQ(renderer.Diagnostic().tiles[0].desired, tile.desired);
     EXPECT_EQ(renderer.Diagnostic().tiles[0].request, tile.request);
     EXPECT_EQ(renderer.Diagnostic().manifest_fingerprint, manifest);
-    EXPECT_EQ(*uploads->upload_hashes, hashes);
+    EXPECT_EQ(UploadHashes(), hashes);
 }
 
 TEST_F(LiveLadderWater, ExplicitCaptureIncludesMinorDriftAndRefusedReadPreservesServing) {
@@ -959,6 +974,102 @@ void FarWorldSessionController::AdmitBudgetTiles(Luminumbra::world::GameSession&
     ASSERT_EQ(controller.phase(), Controller::Phase::Waiting);
 }
 
+void FarWorldSessionController::CheckWarmupCapacity(std::size_t wanted_tiles, unsigned warmup) {
+    // Check full-window capacity even in the short test. These operation
+    // counts come from the reference capture, independent of host speed.
+    ASSERT_LE(wanted_tiles, limits.tiles);
+    constexpr std::uint64_t planning = 3'934'954, admission = 230'942'037;
+    const auto slice = limits.warmup_operations_per_pump;
+    ASSERT_NE(slice, 0u);
+    const auto pumps = 1 + (planning + slice - 1) / slice + (admission + slice - 1) / slice;
+    ASSERT_LT(pumps, warmup);
+    constexpr std::array<std::uint64_t, kFarTierCount> retained{
+        526'767'088, 291'730'032, 182'997'936, 130'279'344, 117'128'728};
+    for (std::size_t tier = 0; tier < retained.size(); ++tier)
+        EXPECT_GT(limits.rendering.budgets.bytes[tier],
+                  2 * retained[tier] + limits.rendering.build_headroom_bytes);
+}
+
+void FarWorldSessionController::RecordColdAcceptance(
+    const Luminumbra::Client::Measurement::FarBudgetObservation& first_observation,
+    std::chrono::steady_clock::time_point start) {
+    // Include source, planning and admission in the same cold window.
+    // A generation change on first acceptance starts a separate edit bake.
+    const double elapsed =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+    RecordProperty("first_accepted_ms", std::to_string(elapsed));
+    RecordProperty("first_accepted_frame", std::to_string(frame));
+    Client::Measurement::FarBudgetMeasurement cold(1);
+    auto first = first_observation;
+    first.render_frame = 1;
+    ASSERT_TRUE(cold.record(first, elapsed, elapsed));
+    EXPECT_FALSE(cold.frames().front().timed_out) << elapsed << " ms";
+}
+
+void FarWorldSessionController::DrainBudgetBuilds(std::span<const FarTileKey> wanted,
+                                                  unsigned warmup,
+                                                  bool full,
+                                                  std::chrono::steady_clock::time_point start,
+                                                  BuildTotals& totals) {
+    // Drain the real builds, including every tier in the full preset run.
+    const auto pool = renderer.SessionMemoryPool(2);
+    ASSERT_TRUE(pool);
+    for (std::size_t pass = 0; pass <= wanted.size(); ++pass) {
+        // Model the last two V2 workers sharing scratch after 22 uploads.
+        // The isolated retry must still fit alongside all 23 native uploads.
+        FarVolumeMemoryLease overlap(*pool);
+        if (!full && pass >= 2) {
+            constexpr auto source_and_controls = 288'435'632u;
+            const auto available = pool->limit() - source_and_controls;
+            const auto scratch =
+                pass == 2 ? (available - 235'168'836u) / 2 : available - 245'802'336u;
+            ASSERT_GE(pool->limit() - pool->used(), scratch);
+            ASSERT_TRUE(overlap.TryCharge(pool->limit() - pool->used() - scratch));
+        }
+        ASSERT_NO_FATAL_FAILURE(AdvanceAndCapture());
+        const auto& snapshot = renderer.Diagnostic();
+        const auto observation = Client::Measurement::ProjectFarBudget(snapshot);
+        if (pass == 0) {
+            ASSERT_TRUE(observation.accepted);
+            EXPECT_LE(frame, warmup);
+            if (full)
+                ASSERT_NO_FATAL_FAILURE(RecordColdAcceptance(observation, start));
+        }
+        const auto work = observation.tiers[1].work;
+        totals.dispatched += work.dispatched;
+        totals.completed += work.completed;
+        totals.rejected += work.rejected;
+        totals.uploaded += work.uploaded;
+        for (std::size_t tier = 0; tier < snapshot.tiers.size(); ++tier)
+            EXPECT_EQ(snapshot.tiers[tier].resident.request_rejected, 0u) << "T" << tier + 1;
+        if (controller.Pump(frame, /*benchmark_warmup=*/true) == Controller::Phase::Complete)
+            break;
+        if (!Client::Measurement::LadderBuildsPending(snapshot))
+            break;
+        jobs.shutdown();
+        jobs.startup(2);
+    }
+}
+
+// The short test keeps the near cave tile, the T2 tile that exhausted the
+// native pool under overlap, and one tile per tier. The full run keeps all.
+void ReduceToNearBudgetTiles(std::vector<FarTileKey>& wanted) {
+    std::erase_if(wanted, [](const auto& key) {
+        if (key == FarTileKey{2, -3, -1})
+            return false;
+        return key.tier == kFarTierCount ? key.tx != -2 || key.tz != -2
+                                         : key.tx != -1 || key.tz != -3;
+    });
+}
+
+void CheckReceiptSamples(const std::string& line, std::string_view field, std::uint64_t bound) {
+    const auto offset = line.find(field);
+    ASSERT_NE(offset, std::string::npos);
+    const auto samples = std::stoull(line.substr(offset + field.size()));
+    EXPECT_GT(samples, 0u);
+    EXPECT_LE(samples, bound) << line;
+}
+
 TEST_F(FarWorldSessionController, DefaultPresetAdmitsLadderWithinQualificationWarmup) {
     const auto source = std::filesystem::path(LUMINUMBRA_SOURCE_ROOT);
     std::ifstream stream(source / "tools/perf/qualification/far-budgets.json");
@@ -978,92 +1089,26 @@ TEST_F(FarWorldSessionController, DefaultPresetAdmitsLadderWithinQualificationWa
     const auto& pose = reference.at("pose");
     ASSERT_EQ(ComputeFarWantedSet(pose.at("x"), pose.at("z"), wanted), FarWantedError::None);
     const auto warmup = matrix.at("warmup_frames").get<unsigned>();
-    // Check full-window capacity even in the short test. These operation
-    // counts come from the reference capture, independent of host speed.
-    ASSERT_LE(wanted.size(), limits.tiles);
-    constexpr std::uint64_t planning = 3'934'954, admission = 230'942'037;
-    const auto slice = limits.warmup_operations_per_pump;
-    ASSERT_NE(slice, 0u);
-    const auto pumps = 1 + (planning + slice - 1) / slice + (admission + slice - 1) / slice;
-    ASSERT_LT(pumps, warmup);
-    constexpr std::array<std::uint64_t, kFarTierCount> retained{
-        526'767'088, 291'730'032, 182'997'936, 130'279'344, 117'128'728};
-    for (std::size_t tier = 0; tier < retained.size(); ++tier)
-        EXPECT_GT(limits.rendering.budgets.bytes[tier],
-                  2 * retained[tier] + limits.rendering.build_headroom_bytes);
+    ASSERT_NO_FATAL_FAILURE(CheckWarmupCapacity(wanted.size(), warmup));
     // The near tiles at (-1, -3) exercise dense cave geometry and the
     // combined terrain/water index bound. Include the T2 tile that exhausted
     // the native pool under overlap, and the entire reference set on demand.
     const bool full = Core::ReadEnvironment("LUMINUMBRA_TEST_FULL_FAR_CAPTURE") == "1";
     if (!full) {
-        std::erase_if(wanted, [](const auto& key) {
-            if (key == FarTileKey{2, -3, -1})
-                return false;
-            return key.tier == kFarTierCount ? key.tx != -2 || key.tz != -2
-                                             : key.tx != -1 || key.tz != -3;
-        });
+        ReduceToNearBudgetTiles(wanted);
         ASSERT_EQ(wanted.size(), kFarTierCount + 1);
     }
     ReceiptCapture receipt;
     const auto start = std::chrono::steady_clock::now();
     ASSERT_NO_FATAL_FAILURE(AdmitBudgetTiles(session, wanted, warmup));
     ASSERT_EQ(renderer.Selection(FarWorldPurpose::World).refusal, FarWorldRefusal::None);
-    // Drain the real builds, including every tier in the full preset run.
-    const auto pool = renderer.SessionMemoryPool(2);
-    ASSERT_TRUE(pool);
-    std::size_t dispatched = 0, completed = 0, rejected = 0, uploaded = 0;
-    for (std::size_t pass = 0; pass <= wanted.size(); ++pass) {
-        // Model the last two V2 workers sharing scratch after 22 uploads.
-        // The isolated retry must still fit alongside all 23 native uploads.
-        FarVolumeMemoryLease overlap(*pool);
-        if (!full && pass >= 2) {
-            constexpr auto source_and_controls = 288'435'632u;
-            const auto available = pool->limit() - source_and_controls;
-            const auto scratch =
-                pass == 2 ? (available - 235'168'836u) / 2 : available - 245'802'336u;
-            ASSERT_GE(pool->limit() - pool->used(), scratch);
-            ASSERT_TRUE(overlap.TryCharge(pool->limit() - pool->used() - scratch));
-        }
-        ASSERT_NO_FATAL_FAILURE(AdvanceAndCapture());
-        const auto& snapshot = renderer.Diagnostic();
-        const auto observation = Client::Measurement::ProjectFarBudget(snapshot);
-        if (pass == 0) {
-            ASSERT_TRUE(observation.accepted);
-            EXPECT_LE(frame, warmup);
-            if (full) {
-                // Include source, planning and admission in the same cold window.
-                // A generation change on first acceptance starts a separate edit bake.
-                const double elapsed = std::chrono::duration<double, std::milli>(
-                                           std::chrono::steady_clock::now() - start)
-                                           .count();
-                RecordProperty("first_accepted_ms", std::to_string(elapsed));
-                RecordProperty("first_accepted_frame", std::to_string(frame));
-                Client::Measurement::FarBudgetMeasurement cold(1);
-                auto first = observation;
-                first.render_frame = 1;
-                ASSERT_TRUE(cold.record(first, elapsed, elapsed));
-                EXPECT_FALSE(cold.frames().front().timed_out) << elapsed << " ms";
-            }
-        }
-        const auto work = observation.tiers[1].work;
-        dispatched += work.dispatched;
-        completed += work.completed;
-        rejected += work.rejected;
-        uploaded += work.uploaded;
-        for (std::size_t tier = 0; tier < snapshot.tiers.size(); ++tier)
-            EXPECT_EQ(snapshot.tiers[tier].resident.request_rejected, 0u) << "T" << tier + 1;
-        if (controller.Pump(frame, /*benchmark_warmup=*/true) == Controller::Phase::Complete)
-            break;
-        if (!Client::Measurement::LadderBuildsPending(snapshot))
-            break;
-        jobs.shutdown();
-        jobs.startup(2);
-    }
+    BuildTotals totals;
+    ASSERT_NO_FATAL_FAILURE(DrainBudgetBuilds(wanted, warmup, full, start, totals));
     if (!full) {
-        EXPECT_EQ(rejected, 1u);
-        EXPECT_EQ(dispatched, 3u);
-        EXPECT_EQ(completed, 3u);
-        EXPECT_EQ(uploaded, 2u);
+        EXPECT_EQ(totals.rejected, 1u);
+        EXPECT_EQ(totals.dispatched, 3u);
+        EXPECT_EQ(totals.completed, 3u);
+        EXPECT_EQ(totals.uploaded, 2u);
     }
     EXPECT_EQ(controller.phase(), Controller::Phase::Complete);
     EXPECT_TRUE(Client::Measurement::ProjectFarBudget(renderer.Diagnostic()).current_coverage);
@@ -1074,16 +1119,12 @@ TEST_F(FarWorldSessionController, DefaultPresetAdmitsLadderWithinQualificationWa
     const auto& line = receipt.sink->line;
     // The same saved source is discovered and admitted exactly once. A
     // pristine node needs one density evaluation and no override probes.
-    const auto check_samples = [&](std::string_view field, std::uint64_t bound) {
-        const auto offset = line.find(field);
-        ASSERT_NE(offset, std::string::npos);
-        const auto samples = std::stoull(line.substr(offset + field.size()));
-        EXPECT_GT(samples, 0u);
-        EXPECT_LE(samples, bound) << line;
-    };
-    check_samples("density_samples=", full ? 76'000'000u : 4'500'000u);
-    check_samples("height_samples=", wanted.size() * (3 * 131 * 131 + 129 * 129));
-    check_samples("water_samples=", wanted.size() * 5 * 131 * 131);
+    ASSERT_NO_FATAL_FAILURE(
+        CheckReceiptSamples(line, "density_samples=", full ? 76'000'000u : 4'500'000u));
+    ASSERT_NO_FATAL_FAILURE(
+        CheckReceiptSamples(line, "height_samples=", wanted.size() * (3 * 131 * 131 + 129 * 129)));
+    ASSERT_NO_FATAL_FAILURE(
+        CheckReceiptSamples(line, "water_samples=", wanted.size() * 5 * 131 * 131));
     controller.Cancel();
 }
 
