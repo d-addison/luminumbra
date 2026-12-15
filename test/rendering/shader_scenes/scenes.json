@@ -153,8 +153,8 @@
     "res/shaders/static_asset.frag": "38945ff338541c021f1b4d736648794cc556ce09183d520d76a28e7843e08d2c",
     "res/shaders/static_asset.vert": "3c6ca3b3154e0f28bbecd1c5fa2048b09e6623a1a58823b64d6a01e5f78e475d",
     "res/shaders/taau_resolve.frag": "c549bb470d85835c64cf1d6f70f1f3c540afe0df6ba2b9701a92e5bf937a92d2",
-    "res/shaders/tree_impostor.frag": "25391749ee76bcbf3804cbacd7746426bf97926e7e1b0dc07ca8b90306e74764",
-    "res/shaders/tree_impostor.vert": "6e69ff1391d2d6dd6ef93d7c72c3c387cc4009b3bccf317e5c050018f2e1d796",
+    "res/shaders/tree_impostor.frag": "a706932d49c134649931395c699d3e9b664560fd763d01de5c695aef5b95fca6",
+    "res/shaders/tree_impostor.vert": "3448e60f012fc24a727f40b5dbb7b5dc2c544bf45366db714624a991e50f0591",
     "src/luminumbra_client/rendering/Camera.h": "eccf0f45502d6a41b96833328a5c45258cf19599eb6a23aafd76dccf1009546c",
     "src/luminumbra_client/rendering/SkyAtmosphereLut.ipp": "9acc72b6cc866b347198fa1d2cd981dda7387ac07605fab1e83c982c9ec0a785",
     "test/rendering/shader_scene_render_test.cpp": "691d37efcc7f59050bc80e17ddf749944262abe45cf024be69bdb4fd9dd16d79"

@@ -6,6 +6,7 @@
 #include "passes/PassGlHelpers.h"
 #include "rendering/AttributedGl.h"
 
+#include "Canopy.h"
 #include "Mesh.h"
 #include "RenderPipeline.h"
 
@@ -19,16 +20,17 @@
 
 namespace Luminumbra::Rendering {
 
-namespace {
+TreeBakeMaterials TreeMaterials(const RenderPipeline& rp) {
+    TreeBakeMaterials result{rp.static_model_texture_array(),
+                             rp.static_model_normal_array(),
+                             rp.static_model_surface_array()};
+    for (std::size_t i = 0; i < result.parts.size(); ++i)
+        if (const auto* texture = rp.static_model_tex(Canopy::Key(i)))
+            result.parts[i] = *texture;
+    return result;
+}
 
-struct BakePart {
-    const char* path;
-};
-const BakePart kParts[] = {
-    {"game-assets/tree-small-02/1.0.0/data/models/trees/tree_small_02_trunk.lmesh"},
-    {"game-assets/tree-small-02/1.0.0/data/models/trees/tree_small_02_branches.lmesh"},
-    {"game-assets/tree-small-02/1.0.0/data/models/trees/tree_small_02_leaves.lmesh"},
-};
+namespace {
 constexpr std::array<unsigned char, 3> kPreviewBackground{255, 0, 255}; // Diagnostic export only.
 
 // Bake/readback is startup or explicitly requested work, never a frame operation.
@@ -269,8 +271,11 @@ struct RenderedAtlas {
     ImpostorCoverage alpha_coverage;
     std::vector<unsigned char> rgba;
 };
-RenderedAtlas
-RenderAtlas(const std::string& rootDir, const RenderPipeline& rp, const OctaImpostorGrid& grid) {
+RenderedAtlas RenderAtlas(const std::string& rootDir,
+                          const TreeBakeMaterials& materials,
+                          const OctaImpostorGrid& grid,
+                          const Canopy* tree = nullptr,
+                          std::size_t level = 0) {
     RenderedAtlas out;
     const int n = grid.gridResolution;
     const int tile = grid.tileResolution;
@@ -296,9 +301,10 @@ RenderAtlas(const std::string& rootDir, const RenderPipeline& rp, const OctaImpo
     glm::vec3 unionC(0.0f);
     float unionR = 0.0f;
     bool first = true;
-    for (const BakePart& p : kParts) {
-        const std::string full = rootDir.empty() ? std::string(p.path) : (rootDir + "/" + p.path);
-        std::unique_ptr<Mesh> m = MeshLoader::Load(full);
+    for (std::size_t role = 0; role < Canopy::roles.size(); ++role) {
+        const auto key = Canopy::Key(role);
+        const auto full = rootDir.empty() ? key : rootDir + "/" + key;
+        auto m = tree ? MeshLoader::Adopt(tree->meshes[level][role]) : MeshLoader::Load(full);
         if (!m || m->indexCount == 0) {
             out.err = std::string("failed to load tree part: ") + full;
             return out;
@@ -314,9 +320,9 @@ RenderAtlas(const std::string& rootDir, const RenderPipeline& rp, const OctaImpo
             unionR = glm::max(glm::length(mid - unionC) + unionR, glm::length(mid - c) + r);
             unionC = mid;
         }
-        const RenderPipeline::StaticModelTex* tex = rp.static_model_tex(p.path);
-        if (!tex || tex->albedoLayer < 0 || tex->normalLayer < 0) {
-            out.err = std::string("required tree material is unavailable: ") + p.path;
+        const auto* tex = &materials.parts[role];
+        if (tex->albedoLayer < 0 || tex->normalLayer < 0) {
+            out.err = std::string("required tree material is unavailable: ") + key;
             return out;
         }
         LoadedPart lp;
@@ -324,9 +330,13 @@ RenderAtlas(const std::string& rootDir, const RenderPipeline& rp, const OctaImpo
         lp.layer = tex->albedoLayer;
         lp.normalLayer = tex->normalLayer;
         lp.doubleSided = tex->doubleSided;
-        lp.alphaTest = (tex && tex->alphaTest) ? 1 : 0;
+        lp.alphaTest = tex->alphaTest ? 1 : 0;
 
         parts.push_back(std::move(lp));
+    }
+    if (tree) {
+        unionR = tree->radius;
+        unionC = tree->center;
     }
     if (unionR <= 0.0f)
         unionR = 1.0f;
@@ -384,13 +394,13 @@ RenderAtlas(const std::string& rootDir, const RenderPipeline& rp, const OctaImpo
     const GLint locDoubleSided = glGetUniformLocation(prog, "uDoubleSided");
     glUniform1i(glGetUniformLocation(prog, "uSurface"), 2);
     glActiveTexture(GL_TEXTURE2);
-    glBindTexture(GL_TEXTURE_2D_ARRAY, rp.static_model_surface_array());
+    glBindTexture(GL_TEXTURE_2D_ARRAY, materials.surface);
     glUniform1i(glGetUniformLocation(prog, "uTex"), 0);
     glUniform1i(glGetUniformLocation(prog, "uNormals"), 1);
     glActiveTexture(GL_TEXTURE1);
-    glBindTexture(GL_TEXTURE_2D_ARRAY, rp.static_model_normal_array());
+    glBindTexture(GL_TEXTURE_2D_ARRAY, materials.normal);
     glActiveTexture(GL_TEXTURE0);
-    glBindTexture(GL_TEXTURE_2D_ARRAY, rp.static_model_texture_array());
+    glBindTexture(GL_TEXTURE_2D_ARRAY, materials.albedo);
     glClipControl(GL_LOWER_LEFT, GL_ZERO_TO_ONE);
     glClearDepth(0.0);
     glDepthFunc(GL_GREATER);
@@ -471,7 +481,7 @@ ImpostorBakeResult BakeTreeImpostorAtlas(const std::string& outPpmPath,
                                          const OctaImpostorGrid& grid) {
     PassGl::ScopedDebugGroup group("impostor_bake");
     ImpostorBakeResult out;
-    RenderedAtlas ra = RenderAtlas(rootDir, rp, grid);
+    RenderedAtlas ra = RenderAtlas(rootDir, TreeMaterials(rp), grid);
     out.atlas_size = ra.size;
     if (!ra.ok) {
         out.error = ra.err;
@@ -532,7 +542,7 @@ ImpostorAtlasTextures BakeTreeImpostorAtlasToTextures(const std::string& rootDir
                                                       const OctaImpostorGrid& grid) {
     PassGl::ScopedDebugGroup group("impostor_bake");
     ImpostorAtlasTextures out;
-    RenderedAtlas ra = RenderAtlas(rootDir, rp, grid);
+    RenderedAtlas ra = RenderAtlas(rootDir, TreeMaterials(rp), grid);
     out.alpha_coverage = ra.alpha_coverage;
     if (!ra.ok) {
         out.error = ra.err;
@@ -544,6 +554,56 @@ ImpostorAtlasTextures BakeTreeImpostorAtlasToTextures(const std::string& rootDir
     out.grid = std::max(1, grid.gridResolution);
     out.center = {ra.center.x, ra.center.y, ra.center.z};
     out.radius = ra.radius;
+    return out;
+}
+
+ImpostorAtlasTextures BakeCanopyAtlas(const Canopy& tree, const TreeBakeMaterials& materials) {
+    ImpostorAtlasTextures out;
+    if (!materials.albedo || !materials.normal || !materials.surface) {
+        out.error = "missing canopy materials";
+        return out;
+    }
+    // Check coarser meshes first. Keep only the full-detail bake, which is
+    // also the exact alpha sampled by the two-triangle impostor.
+    double worst = 1;
+    std::array<std::vector<std::uint8_t>, 3> masks;
+    for (std::size_t level : {2u, 1u, 0u}) {
+        auto atlas = RenderAtlas({}, materials, tree.grid, &tree, level);
+        out.alpha_coverage = atlas.alpha_coverage;
+        if (!atlas.ok) {
+            out.error = atlas.err;
+            return out;
+        }
+        try {
+            worst = std::min(worst, tree.CheckViews(atlas.rgba, level));
+            auto& mask = masks[level];
+            mask.resize(atlas.rgba.size() / 4);
+            for (std::size_t i = 0; i < mask.size(); ++i)
+                mask[i] = atlas.rgba[i * 4 + 3];
+            if (level < 2)
+                out.max_switch_pixels = std::max(
+                    out.max_switch_pixels, tree.CheckSwitch(mask, masks[level + 1], level + 1));
+            if (level == 0)
+                out.max_switch_pixels =
+                    std::max(out.max_switch_pixels, tree.CheckSwitch(masks[2], mask, 3));
+        } catch (const std::invalid_argument& e) {
+            out.error = e.what();
+        }
+        if (level != 0 || !out.error.empty()) {
+            glDeleteTextures(1, &atlas.albedo);
+            glDeleteTextures(1, &atlas.normal);
+            if (!out.error.empty())
+                return out;
+            continue;
+        }
+        out.ok = true;
+        out.min_iou = worst;
+        out.albedoTex = atlas.albedo;
+        out.normalTex = atlas.normal;
+        out.grid = tree.grid.gridResolution;
+        out.center = {tree.center.x, tree.center.y, tree.center.z};
+        out.radius = tree.radius;
+    }
     return out;
 }
 

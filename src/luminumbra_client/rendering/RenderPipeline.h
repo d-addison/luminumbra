@@ -70,6 +70,8 @@ class SHIELD_WorldSystem;
 struct TerrainGenParams;
 } // namespace Luminumbra::Systems
 namespace Luminumbra::Rendering {
+struct Canopy;
+struct CanopySource;
 struct StaticDrawSnapshot;
 class DiagnosticFrameCapture;
 
@@ -2016,6 +2018,9 @@ public:
     // Far-field tree impostors (default ON; LUMIN_TREE_IMPOSTORS=0 disables). The atlas is
     // baked once at init (BakeTreeImpostorAtlasToTextures) and the GBuffer LOD3 path draws one
     // camera-facing quad per far tree sampling it. Read-only accessors for GBufferPass.
+    // Optional authored replacement, supplied by the content owner before startup.
+    void set_canopy(Canopy tree);
+    CanopySource canopy_source(const glm::vec3& camera) const;
     bool tree_impostor_enabled() const {
         return m_treeImpostorsEnabled && m_treeImpostorCoverage.usable();
     }
@@ -2040,6 +2045,7 @@ public:
     }
 
 private:
+    std::shared_ptr<const Canopy> m_canopy;
     bool m_treeImpostorsEnabled = false;
     ImpostorCoverage m_treeImpostorCoverage;
     u32 m_treeImpostorAlbedo = 0;
