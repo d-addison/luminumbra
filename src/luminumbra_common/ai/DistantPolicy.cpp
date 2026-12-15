@@ -1,6 +1,6 @@
 #include "DistantPolicy.h"
 
-#include "DistantLimits.h"
+#include "DistantContentLimits.h"
 #include "core/CaptureContentPaths.h"
 #include "persistence/SavedInputLimits.h"
 #include "persistence/WorldPersistenceRoundtrip.h"

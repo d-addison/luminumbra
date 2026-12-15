@@ -9,7 +9,7 @@
 #include <entt/entt.hpp>
 #include <nlohmann/json.hpp>
 
-#include "DistantLimits.h"
+#include "DistantContentLimits.h"
 #include "world/ActiveRegionLedger.h"
 #include "world/GroundObjectStore.h"
 
