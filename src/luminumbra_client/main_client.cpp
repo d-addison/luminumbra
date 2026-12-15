@@ -1162,7 +1162,12 @@ static void UpdateFoliageScatter(ClientAppContext& g_app,
         if (fol_ws != nullptr && g_camera) {
             if (!g_app.foliage.loaded) {
                 const bool grass_enabled = foliage->enabled();
-                foliage->load_scatter_set(root_dir / "data/common/foliage/scatter_set.json");
+                foliage->load_scatter_set(root_dir / "data/common/foliage/scatter_set.json",
+                                          fol_ws->biomes_enabled() ? &fol_ws->biome_table()
+                                                                   : nullptr,
+                                          fol_ws->get_seed(),
+                                          glm::vec2(gameSession->GetMetadata().spawnPoint.x,
+                                                    gameSession->GetMetadata().spawnPoint.z));
                 foliage->set_enabled(grass_enabled);
                 g_app.foliage.loaded = true;
             }
@@ -3219,6 +3224,7 @@ int main(int argc, char* argv[]) {
         g_app.audio.Reset(audioManager.get());
         renderPipeline.set_lightning_state({});
         g_app.interactions = {};
+        g_app.foliage.loaded = false;
         g_app.foliage.cachedScatter.clear();
         g_app.foliage.scatterByChunk.clear();
         g_app.foliage.cachedScatterSig = ~0ull;
