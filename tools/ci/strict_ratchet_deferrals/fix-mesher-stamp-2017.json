@@ -1,0 +1,1 @@
+{"schema": 1, "selection": "38abe3269c8ccf30f512a8a1e2e2e55cc4436326d016a0962387067b0c05c662", "reason": "Chunk.h and WorldSaveService.h are widely included, so the selection spans 312 compiler-unit pairs; the GCC and clang-tidy fast-compile and full static-analysis shards still judge every unit"}
