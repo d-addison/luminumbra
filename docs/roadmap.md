@@ -1,6 +1,6 @@
 # Coordinated delivery roadmap
 
-Updated December 13, 2026. Engine, game and art-pack versions can differ.
+Updated December 14, 2026. Engine, game and art-pack versions can differ.
 Milestones describe objectives. Release records identify what was published
 and which checks applied.
 
@@ -103,6 +103,16 @@ two-established-peer lockstep reconnect, discovery/directory/browser, physical
 generated avatars, ordinary-protocol AI clients and runnable previews after
 completed slices. Public discovery does not itself provide NAT traversal or
 imply host migration, matchmaking or private Steam relay availability.
+
+### Body controller milestones
+
+The [body controller design](plans/body-controller.md) and
+[implementation lanes](plans/body-controller-tasks.md) are under review.
+Implementation follows owner review and publication of v0.3.3. Milestone 16
+(A) covers the shared intent core, biped movement, handling and prediction.
+Milestone 17 (B) extends it to creature bodies, possession, mounts and active
+ragdoll. Both gate correctness and native visuals. Timing and comparative
+A/B evidence belong to milestone 7 (v0.8.0).
 
 ## Limits and acceptance still tracked
 
