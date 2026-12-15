@@ -102,7 +102,7 @@ SimulationPendingState SimulationPendingState::capture_energy(const Energy* ener
 SimulationPendingState SimulationPendingState::capture(const Bus& bus, const Energy* energy) {
     auto state = capture_energy(energy);
     state.next_sequence = bus.next_sequence();
-    state.events = bus.pending_events();
+    state.events = bus.undelivered_events();
     std::erase_if(state.events, [](const auto& event) {
         return luminumbra::simulation::IsGroundNotification(event.topic);
     });

@@ -2036,7 +2036,7 @@ TEST_P(SavedWorldPresetTest, UnmarkedLegacySaveUsesFrozenPresetAndEmbedsItOnResa
     WriteSavedPresetTestJson(save / "world_info.json",
                              {{"container_version", 2},
                               {"terrainGenerationRevision", 1},
-                              {"authorityRulesRevision", 18},
+                              {"authorityRulesRevision", 19},
                               {"worldType", "default"}});
     const auto before = SavedPresetTestDiskBytes(Root().path());
     const auto inspected = P::InspectSavedWorld(Root().path(), "legacy");
@@ -4293,7 +4293,7 @@ TEST(GameSessionHeadlessWorldTest, ExplicitlyDisabledKeepsLegacyMetadataBytesAnd
     const nlohmann::json legacy = {
         {"container_version", 2},
         {"terrainGenerationRevision", 1},
-        {"authorityRulesRevision", 18},
+        {"authorityRulesRevision", 19},
         {"presetFormat", 1},
         {"presetIdentity",
          P::StableChecksum(
@@ -5731,10 +5731,13 @@ TEST(GameSessionHeadlessWorldTest, IdleRetentionUsesWorkRegardlessOfStreamedResi
         ASSERT_EQ(current->GetActiveRegionLedger().records().size(), keys.size());
         current->SetReplicatedSimulationAnchors({});
         current->GetWorldSystem()->debug_set_waterfall_crest_columns({});
-        // A dormant runtime plant owns its region even without pending growth work.
+        // A dormant runtime plant owns its region even without pending growth work. It is a
+        // complete persistent plant so the plant authority hash can project it.
         auto& registry = current->GetRegistry();
-        const auto plant = registry.create();
-        registry.emplace<Luminumbra::Components::PlantTag>(plant);
+        const auto plant = ClockTestPlant(registry,
+                                          Luminumbra::Vec3{(plant_owner.x + 0.5f) * 512.0f,
+                                                           64.0f,
+                                                           (plant_owner.z + 0.5f) * 512.0f});
         registry.emplace<Luminumbra::Components::PlantRegionComponent>(
             plant,
             Luminumbra::Components::PlantRegionComponent{
@@ -10183,7 +10186,7 @@ void WriteSessionFieldInput(const GameSession& session,
     ledger.mark_edited(kFieldOwner, session.GetWorldClock());
     nlohmann::json metadata = {{"container_version", P::WorldSaveService::kContainerVersion},
                                {"terrainGenerationRevision", 1},
-                               {"authorityRulesRevision", 18}};
+                               {"authorityRulesRevision", 19}};
     session.GetWorldClock().write_metadata(metadata);
     // Field pages are indexed-envelope members, so the fixture is committed through a transaction.
     P::WorldSaveService::SaveFactsScope facts(directory);
@@ -10582,7 +10585,7 @@ void LoadScheduledFieldFixture(GameSession& session,
     fs::create_directories(input);
     nlohmann::json metadata = {{"container_version", P::WorldSaveService::kContainerVersion},
                                {"terrainGenerationRevision", 1},
-                               {"authorityRulesRevision", 18}};
+                               {"authorityRulesRevision", 19}};
     WorldClock(ledger.tick()).write_metadata(metadata);
     {
         P::WorldSaveService::SaveFactsScope facts(input);
@@ -14755,7 +14758,7 @@ void CheckLegacyEnergyCapacityAdmission(bool oversized) {
     fs::create_directories(input);
     nlohmann::json metadata = {{"container_version", P::WorldSaveService::kContainerVersion},
                                {"terrainGenerationRevision", 1},
-                               {"authorityRulesRevision", 18}};
+                               {"authorityRulesRevision", 19}};
     WorldClock(31).write_metadata(metadata);
     ASSERT_TRUE(
         P::WorldSaveService::write_file_durably(input / "world_info.json", metadata.dump()));
@@ -19376,7 +19379,7 @@ void CheckPlantOnlyHistoryLoad(
     fs::create_directories(input);
     nlohmann::json metadata = {{"container_version", P::WorldSaveService::kContainerVersion},
                                {"terrainGenerationRevision", 1},
-                               {"authorityRulesRevision", 18}};
+                               {"authorityRulesRevision", 19}};
     clock.write_metadata(metadata);
     auto snapshot = Foliage::BuildPlantEntitySnapshot(plants, persistent);
     if (!persistent) {

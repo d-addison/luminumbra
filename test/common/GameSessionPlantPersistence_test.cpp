@@ -281,7 +281,7 @@ TEST(GameSessionHeadlessWorldTest, RegionalCadencePendingReplayRefusesSaveThenRe
         ASSERT_TRUE(transaction.begin(&errors));
         nlohmann::json metadata = {{"container_version", P::WorldSaveService::kContainerVersion},
                                    {"terrainGenerationRevision", 1},
-                                   {"authorityRulesRevision", 18}};
+                                   {"authorityRulesRevision", 19}};
         clock.write_metadata(metadata);
         ASSERT_TRUE(P::WorldSaveService::save_field_pages(fields, input, &errors));
         ASSERT_TRUE(P::WorldSaveService::save_plant_entities(plant_snapshot, input, &errors));

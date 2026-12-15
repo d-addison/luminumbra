@@ -257,10 +257,18 @@ class SystemConfigIdentityTest(unittest.TestCase):
                                    (disabled, "55226f4e073e8f0c")):
             with self.subTest(previous=previous):
                 self.assertEqual(identity(document, authority_rules_revision=17), previous)
-                self.assertNotEqual(identity(document), previous)
-                # Both profiles retain their complete encodings outside the revision field.
+                # Only the enabled profile moves to revision 19; the off profile keeps
+                # revision 17 and every byte of its encoding.
                 old = canonical_bytes(document, authority_rules_revision=17)
-                self.assertEqual(canonical_bytes(document), old[:297] + struct.pack("<I", 18) + old[301:])
+                if document is SHIPPED:
+                    self.assertNotEqual(identity(document), previous)
+                    self.assertEqual(canonical_bytes(document),
+                                     old[:297] + struct.pack("<I", 19) + old[301:])
+                    self.assertEqual(canonical_bytes(document, authority_rules_revision=18),
+                                     old[:297] + struct.pack("<I", 18) + old[301:])
+                else:
+                    self.assertEqual(identity(document), previous)
+                    self.assertEqual(canonical_bytes(document), old)
         self.assertNotEqual(identity(SHIPPED), identity(SHIPPED, authority_rules_revision=5))
         self.assertNotEqual(identity(SHIPPED), identity(SHIPPED, authority_rules_revision=6))
         self.assertNotEqual(identity(SHIPPED), identity(SHIPPED, authority_rules_revision=7))
@@ -282,7 +290,7 @@ class SystemConfigIdentityTest(unittest.TestCase):
         self.assertEqual(identity(disabled, calendar=calendar, authority_rules_revision=17),
                          "00ada289355652b6")
         current = identity(disabled, calendar=calendar)
-        self.assertEqual(current, "7b722d49f1a418bd")
+        self.assertEqual(current, "00ada289355652b6")
         source = (ROOT / "test/common/ReplayModeAdmission_test.cpp").read_text(encoding="utf-8")
         self.assertIn('"' + current + '"', source.split(
             "DisabledRegionsPreserveHelloAndReplayIdentityBytes)", 1)[1].split("\n}", 1)[0])
@@ -305,7 +313,7 @@ class SystemConfigIdentityTest(unittest.TestCase):
                                     canonical_bytes(config, authority_rules_revision=8))
         disabled = {"sim": {"active_regions": {"enabled": False}}}
         self.assertNotEqual(identity(disabled), "bafe22eabc5fc385")
-        self.assertEqual(canonical_bytes(disabled)[297:301], struct.pack("<I", 18))
+        self.assertEqual(canonical_bytes(disabled)[297:301], struct.pack("<I", 17))
 
     def test_regional_cadence_authority_identity(self):
         source = (ROOT / "src/luminumbra_common/core/SystemConfig.cpp").read_text(encoding="utf-8")
@@ -317,7 +325,7 @@ class SystemConfigIdentityTest(unittest.TestCase):
         self.assertEqual(identity(SHIPPED), "817f21186553d7c7")
         disabled = {"sim": {"active_regions": {"enabled": False}}}
         self.assertEqual(len(canonical_bytes(disabled)), 339)
-        self.assertEqual(identity(disabled), "da1805258fa4487b")
+        self.assertEqual(identity(disabled), "55226f4e073e8f0c")
         for name, config in applied_setting_variants():
             with self.subTest(setting=name):
                 for regions in (False, True):
@@ -335,7 +343,7 @@ class SystemConfigIdentityTest(unittest.TestCase):
         self.assertEqual(identity(historical, authority_rules_revision=3), '74f285c5fa387d66')
         self.assertEqual(identity(historical, authority_rules_revision=5), "a73bf062e167d55c")
         self.assertEqual(identity(historical, authority_rules_revision=17), "0bb22949f8386508")
-        self.assertEqual(identity(historical), "2303f96c1b10a5c7")
+        self.assertEqual(identity(historical), "0bb22949f8386508")
         self.assertEqual(canonical_bytes(SHIPPED, authority_rules_revision=3)[17:],
                          canonical_bytes(SHIPPED, authority_rules_revision=5)[17:297])
         source = (ROOT / "src/luminumbra_common/core/SystemConfig.cpp").read_text(encoding="utf-8")

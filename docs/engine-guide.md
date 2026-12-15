@@ -17,7 +17,7 @@ fallback, including when obsolete artifacts coexist with current region files.
 | World metadata | `world_info.json` declares `container_version: 2` for ordinary unindexed saves, or `container_version: 3` with `snapshotFormat: 1` for indexed saves; missing versions are obsolete |
 | Seed conversion | New worlds store `seedConversionVersion: 1` and uint32 `resolvedSeed`; both absent retains legacy conversion |
 | Terrain generation | `terrainGenerationRevision` must be the integer `1` in each world metadata file and region manifest |
-| Simulation authority | `authorityRulesRevision` must be the integer `18` in each world metadata file and region manifest |
+| Simulation authority | `authorityRulesRevision` must be the integer `19` in each world metadata file and region manifest |
 | Terrain mesher revision | New worlds store uint32 `terrainMesherRevision` (current: `kTerrainMesherRevision` in `MarchingCubes.h`); absent reads as 0 and means saved terrain meshes may predate the current mesher |
 | Region container | `chunks/region/r.<rx>.<rz>.lmr`: `LMR1` magic, little-endian `u16` container version `2`, `u16` record count, record headers and LZ4 payloads |
 | World manifest | `chunks/region/world-manifest.json`: unindexed schema `luminumbra.persistence.world_manifest.v1`, indexed schema `luminumbra.persistence.world_manifest.v2`; both use `container: "LMR1"`, `container_version: 2` |
@@ -54,11 +54,12 @@ controls whether saved meshes can be reused.
 
 In v0.3.3, idle scheduling history depends on simulation ownership independently
 of which chunks the renderer has streamed. Fixed-tick regional water and this
-eviction policy follow `sim.active_regions` in production. Both region modes use
-`SimulationIdentityValues::kAuthorityRulesRevision` for saves, peers and replays.
+eviction policy follow `sim.active_regions` in production. Saves in both region modes use
+`SimulationIdentityValues::kAuthorityRulesRevision`. Peers and replays use revision 19 with
+active regions and `kNonRegionalAuthorityRulesRevision` 17 otherwise.
 
 Every present metadata file and region manifest must carry
-`authorityRulesRevision` 18. Missing and older markers require a new world.
+`authorityRulesRevision` 19. Missing and older markers require a new world.
 Malformed and future values also fail admission before chunk decoding or
 replacement. No migration is available. The snapshot index, LMR1 payloads,
 water debt and scheduler cursor encodings stay unchanged.
@@ -154,7 +155,7 @@ atomic replacement primitive as region containers. Its ARL1
 byte layout, allocation limits, checksum, absent/corrupt/future refusal rules,
 activation inputs, scheduler ordering, ecology projection and replay companion
 are specified in [Active-region ledger and scheduler](active-regions.md).
-Under [authority rules revision 18](@ref simulation-authority-compatibility),
+Under [authority rules revision 19](@ref simulation-authority-compatibility),
 the default scheduler retains edited regions through streaming eviction and
 runs regional water once per simulation tick. Profiling is deferred to
 v0.8.0 (issue #610).

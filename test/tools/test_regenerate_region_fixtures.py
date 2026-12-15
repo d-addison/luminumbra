@@ -26,7 +26,7 @@ SPEC.loader.exec_module(REGEN)
 def capture(indexed=False):
     region = b"LMR1" + bytes(20)
     manifest = {"container": "LMR1", "container_version": 2,
-                "authorityRulesRevision": 18, "terrainGenerationRevision": 1,
+                "authorityRulesRevision": 19, "terrainGenerationRevision": 1,
                 "schema": "luminumbra.persistence.world_manifest.v1"}
     scenarios = {}
     for scenario in REGEN.SCENARIOS:
@@ -96,7 +96,7 @@ class RegionFixtureRegeneratorTests(unittest.TestCase):
             value["scenarios"]["devel-off"]["members"][REGEN.INDEX]["hex"]))
 
     def test_current_save_revisions_are_required(self):
-        for field, current in (("terrainGenerationRevision", 1), ("authorityRulesRevision", 18)):
+        for field, current in (("terrainGenerationRevision", 1), ("authorityRulesRevision", 19)):
             for revision in (None, current - 1, True, float(current), current + 1):
                 with self.subTest(field=field, revision=revision):
                     value = capture()

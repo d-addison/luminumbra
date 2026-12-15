@@ -59,7 +59,7 @@ The final 20 bytes are ASCII `regional-cadence:v1:`, appended after the calendar
 only for enabled configurations at revision 9 or later. This distinguishes the earlier enabled
 revision-9 profile (**339 bytes → `bf48b15682a969bd`**) before elapsed consumers
 and fixed-tick regional water were activated.
-The off profile uses revision 18 and **339 bytes → `da1805258fa4487b`**.
+The off profile uses revision 17 and **339 bytes → `55226f4e073e8f0c`**.
 The explicit legacy revision-3 encoder still yields **297 bytes → `60ab3c242d54ce89`**. The independent stdlib computation in
 `test/tools/test_system_config_identity.py` resolves JSON inputs through binary32 as
 SystemConfig does, applies effective fallback/clamping/count conversion, encodes with
@@ -179,13 +179,29 @@ and replays (`2f9b14f07886cb10` enabled, `5fd11664db9fcaad` off).
 
 `kAuthorityRulesRevision` 18 adds strict distant species and population admission for active
 regions. Enabled sessions reject revision-17 peers and recordings
-(`76ed4b4f10779f45`). Disabled sessions retain revision 17.
+(`76ed4b4f10779f45`).
 
-`kAuthorityRulesRevision` 19 keeps game-hour storms drifting far from the origin: the regional
-weather scheduler advances each storm centre in binary64 and resolves a sub-spacing step
-with a deterministic per-tick dither instead of rounding it away in binary32. The change
-applies only to the active-region weather scheduler, so disabled sessions retain revision 17.
-Enabled sessions reject revision-18 peers and recordings (`c77b015c7d1db61a`).
+`kAuthorityRulesRevision` 19 (`kNonRegionalAuthorityRulesRevision` 17) is one bump covering
+these rule changes:
+
+- One checked water cursor for the streamed, regional and diagnostic projections.
+  Replay and lockstep compare every captured checkpoint field.
+- Idle ledger retention without streamed chunk residency. The shipping active-region
+  gate selects this eviction policy and fixed-tick regional water.
+- Pending event delivery order and payloads and retained regional energy deposits
+  bound to enabled world hashes. Legacy Frozen digests without
+  a declared projection are rebuilt on load. The optional indexed member
+  `chunks/region/simulation-pending.spn` uses SPN1 version 1. Ground notifications
+  remain in the ground member and share the sequence cursor.
+- Game-hour storms keep drifting far from the origin: the regional weather scheduler
+  advances each storm centre in binary64 and resolves a sub-spacing step with a
+  deterministic per-tick dither instead of rounding it away in binary32.
+
+Disabled sessions retain revision 17: every rule above is gated on active regions,
+and the checkpoint water comparison only verifies sections that both revisions
+already compute identically. Enabled peers and recordings from revision 18
+(`c77b015c7d1db61a`) and revision 17 (`76ed4b4f10779f45`) fail admission before
+advancement.
 
 Current enabled configurations retain the regional cadence suffix and identify as
 `817f21186553d7c7`. Off configurations identify as `55226f4e073e8f0c`.
@@ -194,9 +210,8 @@ identities, including revision-9 cadence identity `c1cfd4e42aa58f8d`, and off
 revision-8 identity `bafe22eabc5fc385` refuse peer and replay admission before
 advancement. Historical replay parsing remains available for inspection. Older regional saves
 without a creature binding validate the roster against the resolved policy
-before adoption. Bound ledgers also require matching content on reload.
-advancement. Historical replay parsing remains available for inspection. Save
-metadata and region manifests require [authority rules revision 18](@ref simulation-authority-compatibility).
+before adoption. Bound ledgers also require matching content on reload. Save
+metadata and region manifests require [authority rules revision 19](@ref simulation-authority-compatibility).
 World-state, water and replay checkpoint encodings remain unchanged.
 
 The current vectors in `SystemConfig_test.cpp` cover the complete encoding
@@ -220,7 +235,7 @@ revision-3 identity `60ab3c242d54ce89`, earlier authority identity
 Existing matching codec literals are fixtures, not a live admission fallback.
 Hello version and wire layout are unchanged.
 
-The current historical-defaults-off configuration has identity `2303f96c1b10a5c7`.
+The current historical-defaults-off configuration has identity `0bb22949f8386508`.
 Its explicit revision-3 identity remains `74f285c5fa387d66`. Newly created worlds
 record the current render calendar even when active regions are disabled, so the
 live identity continues to follow that marker.
@@ -479,7 +494,7 @@ Capturing shipping-default absolute hashes still requires native runs.
 
 ## Water scheduling and peer refusal
 
-Authority rules revision 18 retains the current configuration identity encoding and
+Authority rules revision 19 retains the current configuration identity encoding and
 its existing raw global water-scheduler cursor binding. Nonzero cursors contribute
 the existing water-cursor suffix to streamed world and water hashes; regional
 chunk captures also include the raw cursor in their established regional
@@ -508,7 +523,7 @@ water fields reports `water/cursor`. Unknown shapes report `water`.
 - Opt-in owner continuation persists `stream_tick` for moving anchors. The heavy
   continuation comparison checks this field separately. Ordinary world and
   checkpoint hashes have no independent contribution from that counter.
-  Revision 18 keeps both the owner comparison and empty-ledger conventions intact.
+  Revision 19 keeps both the owner comparison and empty-ledger conventions intact.
 
 A mismatched Hello is terminal before simulation, input admission, checkpoint
 comparison or replay publication. Pending connected handshakes and transient send

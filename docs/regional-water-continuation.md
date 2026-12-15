@@ -141,27 +141,21 @@ publication and rollback. The page file format is unchanged. Revision-14 enabled
 Revision 16 (issue #1592) changes the fresh legacy river boot budget above.
 Peer and replay admission reject revision-15 identities in both modes.
 
-Revision 18 adds distant creature admission for active regions and leaves water
-scheduling unchanged. The disabled profile retains revision 17.
-
-Revision 19 changes only the active-region weather scheduler: storm centres advance in
-binary64 with a deterministic dither, so slow game-hour storms keep drifting at large world
-coordinates. Water scheduling is unchanged and the disabled profile retains revision 17.
-Revision-18 enabled recordings (`c77b015c7d1db61a`) are refused by admission.
-
 Revision 17 covers persistent creature ownership, regional travel and promotion,
 and the full persistent ecology projection. Peer and replay admission reject
 revision-16 identities (`2f9b14f07886cb10` enabled, `5fd11664db9fcaad` off).
 
-Revision 18 requires the checked capture to encode the global water cursor
-once per projection, even with reused region digests. Checkpoints compare the
-water field independently of the composite. Revision-17 identities
-(`76ed4b4f10779f45` enabled, `55226f4e073e8f0c` off) fail admission.
-The cursor metadata and the byte encodings of valid world hashes stay unchanged.
+Revision 18 adds distant creature admission for active regions and leaves water
+scheduling unchanged.
 
-Revision 18 (issue #471) removes streamed residency from idle ledger retention.
-Peer and replay admission reject revision-17 identities (`76ed4b4f10779f45`
-enabled, `55226f4e073e8f0c` off).
+Revision 19 (17 without active regions) requires the checked capture to encode
+the global water cursor once per projection, even with reused region digests.
+Checkpoints compare the water field independently of the composite. The cursor metadata and the byte encodings of valid world hashes stay unchanged.
+The same revision removes streamed residency from idle ledger retention for active
+regions. Storm centres in the active-region weather
+scheduler advance in binary64 with a deterministic dither, so slow game-hour storms keep
+drifting at large world coordinates. Revision-18 enabled recordings (`c77b015c7d1db61a`)
+and revision-17 enabled identities (`76ed4b4f10779f45`) fail admission.
 
 Revision 11 (issue #1514) replaces the regional weather producer with slow,
 spatially coherent lattice noise and gates Snow on the cold season; page bytes keep their
@@ -179,7 +173,7 @@ identify as `55226f4e073e8f0c`. Earlier enabled identities `342142f30fc7d753`,
 replay envelopes, checkpoints and Hello fields carry the changed identities
 without a codec change. World, water, foliage and field state projections are unchanged.
 
-Save metadata and manifests require [authority rules revision 18](@ref simulation-authority-compatibility).
+Save metadata and manifests require [authority rules revision 19](@ref simulation-authority-compatibility).
 Admitted saves resume from existing owner stamps, field sections, water grids,
 Q32 debt and cursors. Invalid continuation still
 refuses before adoption. Water resumes at the restored clock without catch-up.

@@ -123,6 +123,9 @@ public:
     void clear();
     [[nodiscard]] std::size_t pending_count() const noexcept;
     [[nodiscard]] std::vector<SimulationEvent> pending_events() const;
+    // Queued events still owed to a handler, in sequence order. An interrupted batch keeps
+    // an event whose handlers were all invoked until the batch finishes; it is complete here.
+    [[nodiscard]] std::vector<SimulationEvent> undelivered_events() const;
     // Canonical JSON event bytes plus one array separator per queued event of this topic.
     [[nodiscard]] std::size_t pending_bytes(std::string_view topic) const;
     [[nodiscard]] std::uint64_t next_sequence() const noexcept {

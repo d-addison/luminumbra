@@ -185,6 +185,18 @@ std::vector<SimulationEvent> OrderedEventBus::pending_events() const {
     return events;
 }
 
+std::vector<SimulationEvent> OrderedEventBus::undelivered_events() const {
+    std::vector<SimulationEvent> events;
+    for (const auto& pending : pending_events_) {
+        if (!pending.handler_count || pending.next_handler < *pending.handler_count)
+            events.push_back(pending.event);
+    }
+    std::sort(events.begin(), events.end(), [](const auto& a, const auto& b) {
+        return a.sequence < b.sequence;
+    });
+    return events;
+}
+
 OrderedEventBus::PreparedBatch OrderedEventBus::prepare_pending(std::vector<SimulationEvent> events,
                                                                 std::uint64_t next_sequence,
                                                                 bool durable) {

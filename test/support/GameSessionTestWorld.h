@@ -122,7 +122,7 @@ inline entt::entity ClockTestPlant(entt::registry& registry, const Luminumbra::V
 // compatibility markers are added to the expected manifest.
 inline std::string ExpectedRegionMember(const fs::path& name, std::string bytes) {
     if (name == "world-manifest.json" && bytes.starts_with("{\n") && bytes.ends_with("\n}\n")) {
-        bytes.insert(2, "    \"authorityRulesRevision\": 18,\n");
+        bytes.insert(2, "    \"authorityRulesRevision\": 19,\n");
         bytes.insert(bytes.size() - 3, ",\n    \"terrainGenerationRevision\": 1");
     }
     return bytes;
