@@ -636,10 +636,13 @@ class NamedPassWiring(unittest.TestCase):
         setup = block(pipeline, 'void RenderPipeline::set_gpu_pass_timing(')
         backend = read(CLIENT / 'rendering/rhi/gl/Timestamps.cpp')
         support = block(backend, 'bool Timestamps::supported()')
-        self.assertIn('!luminumbra::core::IsSoftwareGlRenderer(identity(GL_VENDOR), identity(GL_RENDERER))',
-                      compact(support))
+        # Per-frame benchmark timers must stay available on software GL (the
+        # preview-frame perf job measures through llvmpipe). Only the paired
+        # pass-timing ring refuses software timestamps.
+        self.assertNotIn('IsSoftwareGlRenderer', support)
+        self.assertIn('IsSoftwareGlRenderer(identity(GL_VENDOR), identity(GL_RENDERER))', compact(setup))
         self.assertIn('GpuPassTimingRing<Rhi::Timestamps>', setup)
-        self.assertIn('m_pass_timing->initialize(true)', setup)
+        self.assertIn('m_pass_timing->initialize(true, !software)', setup)
 
     def test_scoped_passes_reach_the_paired_report_only_during_a_presentation(self):
         header = read(CLIENT / 'app/GpuPassTiming.h')

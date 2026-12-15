@@ -2,7 +2,6 @@
 #include "LegacyLabels.h"
 #include "LegacyResources.h"
 #include "ResourceTable.h"
-#include "luminumbra_common/core/GraphicsPresetClassifier.h"
 
 #include <glad/glad.h>
 #include <optional>
@@ -38,11 +37,8 @@ bool Timestamps::supported() {
     if (!GLAD_GL_VERSION_4_4 || !glQueryCounter || !glGetQueryObjectui64v || !glGetQueryObjectiv ||
         !glGenQueries || !glDeleteQueries || !counter_bits())
         return false;
-    const auto identity = [](GLenum field) -> std::string_view {
-        const auto* value = glGetString ? glGetString(field) : nullptr;
-        return value ? reinterpret_cast<const char*>(value) : "";
-    };
-    return !luminumbra::core::IsSoftwareGlRenderer(identity(GL_VENDOR), identity(GL_RENDERER));
+    // Software drivers keep per-frame timers. Paired pass timing refuses them at its own setup.
+    return true;
 }
 
 void Timestamps::create(Query* queries, std::size_t count) {
