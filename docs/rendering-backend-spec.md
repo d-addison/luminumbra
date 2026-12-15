@@ -480,7 +480,14 @@ and timing. Cover menu/HUD, clipping, DPI, filters and transparent compositing.
 Migrate the separate ImGui debug adapter and preview hosts before any backend
 switch.
 
-## Verification and landing order
+## Verification and landing order {#rhi-verification-and-landing}
+
+Use the [implementation batches for steps 7, 8, 10 and 11](@ref rhi-steps-7-11-tasks)
+for the parallel tooling work, per-pass evidence and step 12 handoff.
+The owner has signed off on steps 12–16. The technical prerequisites remain,
+including the #79 boundary review for step 12 and #96 for step 16.
+Native correctness and visual checks remain in scope. Native timing,
+profiling and performance comparisons move to v0.8.0.
 
 For every GL restructuring change build parent and candidate with the same
 compiler, flags, assets and Mesa version. Under Xvfb with `-noreset` and
