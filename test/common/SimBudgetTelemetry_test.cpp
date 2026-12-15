@@ -817,6 +817,9 @@ TEST(SimBudgetTelemetry, RegionalPassSerializationMatchesPairedSmokeFields) {
     EXPECT_NE(changed_json.at("sim_budget").at("work_items"),
               passes[0].at("sim_budget").at("work_items"));
     changed = first;
+    if (!changed.ticks.regional_cadence.has_value()) {
+        FAIL() << "regional cadence trace missing from the copied run";
+    }
     changed.ticks.regional_cadence->owners[1].water_interior_windows = 3;
     ASSERT_TRUE(
         Luminumbra::Server::BuildRegionalCadencePassArtifact(pass_options, changed, changed_json));
