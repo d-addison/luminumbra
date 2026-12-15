@@ -400,8 +400,8 @@ speed_mps 8
 seed 424242
 preset default
 preset_revision 9
-preset_identity 94470a731111cfd6
-content_identity 16529643185356425388
+preset_identity f204372e7e97450d
+content_identity 6842380690415991833
 expected_ticks 1800
 cold_cache true
 points 3
@@ -1127,7 +1127,7 @@ wall timing has no cap wait because measurement always runs uncapped.
 Spatial parity, upscale seam and terrain AOV captures
 explicitly disable TAAU and record zero jitter; normal-default captures retain the
 temporal path. Validators accept preset revisions 6 through 9. The shipping hills traversal
-now declares revision 9 and sampling revision 3. Its preset identity comes from
+now declares revision 9 and sampling revision 4. Its preset identity comes from
 the checksum oracle and its terrain content identity from the native headless report.
 See the provenance beside `surface-flight.traversal`.
 
