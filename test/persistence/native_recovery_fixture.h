@@ -139,6 +139,12 @@ private:
 // One phase of one case. Each phase re-reads whatever earlier phases persisted.
 bool RunPhase(Case id, Phase phase, Interrupt interrupt, const FixturePaths& paths, Errors& errors);
 
+// Test seam for Interrupt::Hold. When set, a hold reports its cut step here instead of
+// blocking, and the process is then treated as interrupted (every later step fails), as if
+// the external controller had killed it at that cut. Null restores the blocking hold.
+using HoldObserver = void (*)(std::string_view step);
+void SetHoldObserverForTesting(HoldObserver observer);
+
 // Checks used by Inspect and Retry; public so a detector can feed them forged inputs.
 // Each returns an empty string when satisfied, otherwise a stable reason code.
 //  - oracle-not-independent: the oracle is the volume, lies inside it, or holds a pending

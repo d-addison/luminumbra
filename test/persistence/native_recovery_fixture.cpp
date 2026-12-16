@@ -187,6 +187,11 @@ bool Publish(const fs::path& root,
 // transaction object's own automatic rollback cannot change the interrupted state.
 // ---------------------------------------------------------------------------------------
 
+HoldObserver& ActiveHoldObserver() {
+    static HoldObserver observer = nullptr;
+    return observer;
+}
+
 struct Cut {
     fs::path root;
     std::string_view step;
@@ -214,7 +219,10 @@ struct Cut {
         Errors ignored;
         if (trace)
             trace->append("cut_reached", name, ignored);
-        if (mode == Interrupt::Hold) {
+        if (mode == Interrupt::Hold && ActiveHoldObserver() != nullptr) {
+            // Test seam: report the hold, then behave as the killed process.
+            ActiveHoldObserver()(name);
+        } else if (mode == Interrupt::Hold) {
             // Lab guest only. An external controller kills or resets the machine here.
             for (;;) {
 #if defined(_WIN32)
@@ -355,11 +363,11 @@ bool ArmPhase(Case id, Interrupt interrupt, const FixturePaths& paths, Errors& e
     if (!trace.append("arming", CaseName(id), errors))
         return false;
 
-    const auto stop = [&](std::string_view step, bool recover) {
+    const auto stop = [&](std::string_view step, bool recover, Interrupt mode) {
         Cut cut;
         cut.root = paths.volume;
         cut.step = step;
-        cut.mode = interrupt;
+        cut.mode = mode;
         cut.trace = &trace;
         {
             const ScopedCut scoped(cut);
@@ -385,9 +393,12 @@ bool ArmPhase(Case id, Interrupt interrupt, const FixturePaths& paths, Errors& e
         return true;
     };
     if (definition.cut_during_recovery) {
-        if (!stop("before-replace", false) || !stop(definition.cut_step, true))
+        // The first stop only leaves the journal that recovery then replays. It is always an
+        // in-process fault, so a lab hold lands on the recovery-time cut and nowhere else.
+        if (!stop("before-replace", false, Interrupt::Fault) ||
+            !stop(definition.cut_step, true, interrupt))
             return false;
-    } else if (!stop(definition.cut_step, false)) {
+    } else if (!stop(definition.cut_step, false, interrupt)) {
         return false;
     }
     return trace.append("armed", definition.cut_step, errors);
@@ -694,6 +705,10 @@ std::vector<std::string> ExternalTrace::events() const {
             out.push_back(parsed["event"].get<std::string>());
     }
     return out;
+}
+
+void SetHoldObserverForTesting(HoldObserver observer) {
+    ActiveHoldObserver() = observer;
 }
 
 bool RunPhase(
