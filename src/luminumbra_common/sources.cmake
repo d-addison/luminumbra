@@ -31,6 +31,8 @@ set(COMMON_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/animation/BodyRootPath.cpp
     ${CMAKE_CURRENT_LIST_DIR}/animation/MorphMesh.cpp
     ${CMAKE_CURRENT_LIST_DIR}/animation/RigCompanion.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/animation/BodyPose.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/animation/BodyConstraints.cpp
 
     # Core
     ${CMAKE_CURRENT_LIST_DIR}/core/CommandRegistry.cpp
