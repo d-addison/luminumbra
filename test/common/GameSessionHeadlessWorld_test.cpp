@@ -19601,20 +19601,20 @@ void CheckStampedHistoryLoad(StampEvidence evidence) {
     }
     ASSERT_EQ(ledger.foliage_completion(owner).has_value(), evidence == StampEvidence::kPersisted);
     entt::registry plants;
-    const auto plant = ClockTestPlant(plants, position);
-    plants.get<C::PlantGrowthComponent>(plant).last_tick =
-        evidence == StampEvidence::kPersisted ? clock.tick() : prior_tick;
     std::uint64_t id = 0;
     ASSERT_TRUE(ledger.allocate_persistent_id(id));
+    const auto plant = ClockTestPlant(plants, position, id);
+    plants.get<C::PlantGrowthComponent>(plant).last_tick =
+        evidence == StampEvidence::kPersisted ? clock.tick() : prior_tick;
     plants.emplace<C::PlantRegionComponent>(plant, id, owner.x, owner.z, prior_tick);
     const auto input = root.path() / "stamped-history";
     fs::create_directories(input);
     // Saves without the terrain generation marker are refused as obsolete.
     nlohmann::json metadata = {{"container_version", P::WorldSaveService::kContainerVersion},
                                {"terrainGenerationRevision", 1},
-                               {"authorityRulesRevision", 19}};
+                               {"authorityRulesRevision", 20}};
     clock.write_metadata(metadata);
-    const auto snapshot = Foliage::BuildPlantEntitySnapshot(plants, true);
+    const auto snapshot = Foliage::BuildPlantEntitySnapshot(plants, ledger.next_persistent_id());
     {
         P::WorldSaveService::SaveFactsScope facts(input);
         P::SaveTransaction transaction(

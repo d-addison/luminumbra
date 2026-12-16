@@ -300,7 +300,8 @@ TEST(PlantV2, CodecRefusesMalformedAuthorityEvenWithoutAnIndex) {
         invalid[field] = 0;
         refuse(invalid.dump());
     }
-    for (auto id : std::vector<nlohmann::json>{0, -1, 1, 2.0, true, 3, std::uint64_t{1} << 63}) {
+    for (const auto& id :
+         std::vector<nlohmann::json>{0, -1, 1, 2.0, true, 3, std::uint64_t{1} << 63}) {
         auto invalid = doc;
         invalid["entities"][1]["id"] = id;
         refuse(invalid.dump());
