@@ -2543,7 +2543,7 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
             "diligent-rhi": "2ba89e875e28d6a821ed465ee93304c7f0a84004d2d8ed16a492d24481c82521",
             "linux-result": "54406ca920e7abcac46da370da16433f9ae942b2f14bacad5c906058871ed632",
             "lint": "3650ef9db8a0b1f296fa4f85cf09dd4dc268244caf704c6cca85fc031065a14e",
-            "tidy-shard": "fc5449c5e0c3d2f774aedba59a6e57aa7185d02caf5007bb33e7787673c95ad2",
+            "tidy-shard": "eae1dd3e43413c2356ec2441a21a173454d39fcdfaa64b36e44ce7daa46b88c4",
             "tidy": "9c7e37ba07488aefd7232a216a927229f1a0a7b83820f4439187f1972f057ad8",
             # Includes the literal array check against the integration base.
             "public-tree": "ad108c0acd8a7ddfaab03e718755c28a2b46777ad8ddf564878708411198f2e4",
