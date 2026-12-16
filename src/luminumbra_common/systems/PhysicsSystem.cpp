@@ -1067,6 +1067,14 @@ private:
     bool m_owned = false;
 };
 
+void JoltRuntimeLeaseDeleter::operator()(JoltRuntimeLease* lease) const noexcept {
+    delete lease;
+}
+
+JoltRuntimeLeaseHandle acquire_jolt_runtime_lease() {
+    return JoltRuntimeLeaseHandle(new JoltRuntimeLease());
+}
+
 namespace {
 struct PendingPhysicsResources {
     // Reverse destruction joins/releases jobs before their dependencies and

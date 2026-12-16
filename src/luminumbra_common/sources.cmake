@@ -10,6 +10,12 @@ set(COMMON_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/ai/CreaturePersistence.cpp
     ${CMAKE_CURRENT_LIST_DIR}/ai/DistantPolicy.cpp
 
+    # Destruction
+    ${CMAKE_CURRENT_LIST_DIR}/destruction/FractureSet.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/destruction/DebrisWorld.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/systems/DestructionSystem.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/persistence/DestructionPersistence.cpp
+
     # Game items
     ${CMAKE_CURRENT_LIST_DIR}/game/ItemCatalogue.cpp
 
@@ -87,6 +93,7 @@ set(COMMON_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/persistence/AuthorityContributor.cpp
     ${CMAKE_CURRENT_LIST_DIR}/persistence/WorldPersistenceRoundtrip.cpp
     ${CMAKE_CURRENT_LIST_DIR}/persistence/SaveTransaction.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/persistence/SimulationPendingState.cpp
     ${CMAKE_CURRENT_LIST_DIR}/persistence/WorldSaveService.cpp
     ${CMAKE_CURRENT_LIST_DIR}/persistence/SavedWorldCatalog.cpp
     ${CMAKE_CURRENT_LIST_DIR}/persistence/AsyncSavedWorldCatalog.cpp
@@ -149,6 +156,7 @@ set(COMMON_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/replay/RegionScheduleTrace.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/WorldClock.cpp
     ${CMAKE_CURRENT_LIST_DIR}/game/WorldClockAuthorityAdapter.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/world/AuthorityHashState.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/GameSession.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/CreatureRegions.cpp
     #  semantic-knob -> generation_params response table + persisted layer.

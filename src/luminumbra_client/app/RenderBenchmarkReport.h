@@ -354,7 +354,10 @@ inline nlohmann::json workload_observation_json(const WorkloadObservation& recor
 
 // Flush explicitly so buffered/partial output failures are visible to all three schemas.
 inline bool write_render_benchmark(std::ostream& output, const nlohmann::json& report) {
-    output << report.dump(2);
+    // Pretty-printing 18,000 five-tier rows can exceed the bounded capture reader.
+    const bool long_traversal =
+        report.contains("frame_samples") && report.at("frame_samples").size() == kMaxFrames;
+    output << report.dump(long_traversal ? -1 : 2);
     output.flush();
     return static_cast<bool>(output);
 }

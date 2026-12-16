@@ -1,0 +1,1 @@
+{"schema": 1, "selection": "6d8a34ff5a851026028f8a16b181cb32320a0ae4b552cc0e8738711bc20e043a", "reason": "The dust blend-state change touches a shared render header that fans out to 70 scenario compiler-unit pairs. The first 40 passed strict checks in the fast lane. The full required builds compile every unit."}
