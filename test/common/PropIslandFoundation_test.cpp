@@ -4,6 +4,8 @@
 #include <algorithm>
 #include <cmath>
 #include <gtest/gtest.h>
+#include <stdexcept>
+#include <string>
 
 namespace {
 using namespace Luminumbra::Systems;
@@ -47,6 +49,14 @@ PropScene Stack() {
     return s;
 }
 
+// A missing body fails the calling test instead of reading an empty optional.
+PropMotion MotionOf(const PropIsland& island, std::uint64_t body) {
+    const auto motion = island.Motion(body);
+    if (!motion.has_value())
+        throw std::out_of_range("no body " + std::to_string(body));
+    return *motion;
+}
+
 TEST(PropIslandContinuation, OrderedContactsWarmStartAndConstrainedThrow) {
     const auto scene = Stack();
     PropIsland one, many, restored;
@@ -74,18 +84,18 @@ TEST(PropIslandContinuation, OrderedContactsWarmStartAndConstrainedThrow) {
         trace += Digest(snapshot);
         if (t == 4) {
             ASSERT_FALSE(a.contacts.empty());
-            EXPECT_GT(std::abs(one.Motion(3)->velocity[1]), 0.1f);
+            EXPECT_GT(std::abs(MotionOf(one, 3).velocity[1]), 0.1f);
             ASSERT_TRUE(restored.Restore(reversed, Material, snapshot, 2));
         } else if (t > 4) {
             ASSERT_TRUE(restored.Step(t, inputs, {}, c)) << t;
             ASSERT_EQ(a.contacts, c.contacts) << t;
             ASSERT_EQ(snapshot, restored.Capture()) << t;
         }
-        ASSERT_GT(one.Motion(5)->position[1], -0.05f);
+        ASSERT_GT(MotionOf(one, 5).position[1], -0.05f);
     }
     EXPECT_GT(witnesses, 30u);
-    EXPECT_GT(one.Motion(2)->position[0], 0.1f);
-    EXPECT_NEAR(one.Motion(2)->position[1], 0.05f, 0.01f);
+    EXPECT_GT(MotionOf(one, 2).position[0], 0.1f);
+    EXPECT_NEAR(MotionOf(one, 2).position[1], 0.05f, 0.01f);
     RecordProperty("trace_sha256", Digest(trace));
     RecordProperty("contacts", static_cast<int>(witnesses));
 }
@@ -114,19 +124,19 @@ TEST(PropIslandContinuation, SupportedSleepThenOneWakeAndNoDrift) {
     }
     ASSERT_EQ(result.settled.size(), 1u);
     EXPECT_GE(t, 30u);
-    const auto pose = *island.Motion(2);
+    const auto pose = MotionOf(island, 2);
     ASSERT_FALSE(pose.active);
     for (int i = 0; i < 60; ++i) {
         ASSERT_TRUE(island.Step(++t, {}, {}, result));
         EXPECT_TRUE(result.settled.empty());
         EXPECT_TRUE(result.contacts.empty());
-        EXPECT_EQ(island.Motion(2)->position, pose.position);
-        EXPECT_EQ(island.Motion(2)->rotation, pose.rotation);
+        EXPECT_EQ(MotionOf(island, 2).position, pose.position);
+        EXPECT_EQ(MotionOf(island, 2).rotation, pose.rotation);
     }
     const PropInput support{1, 0, 1, PropWake::Support};
     ASSERT_TRUE(island.Step(++t, {&support, 1}, {}, result));
     EXPECT_EQ(result.woke, std::vector<std::uint64_t>{1});
-    EXPECT_TRUE(island.Motion(2)->active);
+    EXPECT_TRUE(MotionOf(island, 2).active);
 }
 
 TEST(PropIslandContinuation, CompleteHorizonAndRefusalDoNotSpendTick) {
@@ -150,17 +160,17 @@ TEST(PropIslandContinuation, CompleteHorizonAndRefusalDoNotSpendTick) {
     const PropInput event{3, 0, 1, PropWake::Drive};
     ASSERT_TRUE(island.Step(1, {&event, 1}, h, result));
     EXPECT_EQ(result.suspended, 5u);
-    EXPECT_EQ(island.Motion(3)->pending, PropWake::Drive);
-    EXPECT_TRUE(island.Motion(4)->suspended);
-    EXPECT_FLOAT_EQ(island.Motion(5)->velocity[1], -100);
-    EXPECT_FLOAT_EQ(island.Motion(5)->position[1], 2);
+    EXPECT_EQ(MotionOf(island, 3).pending, PropWake::Drive);
+    EXPECT_TRUE(MotionOf(island, 4).suspended);
+    EXPECT_FLOAT_EQ(MotionOf(island, 5).velocity[1], -100);
+    EXPECT_FLOAT_EQ(MotionOf(island, 5).position[1], 2);
     ASSERT_TRUE(copy.Restore(scene, Material, island.Capture()));
     EXPECT_FALSE(island.Step(1, {}, {}, result));
     ASSERT_TRUE(island.Step(2, {}, {}, result));
     ASSERT_TRUE(copy.Step(2, {}, {}, result));
     EXPECT_EQ(copy.Capture(), island.Capture());
-    EXPECT_LT(island.Motion(5)->position[1], 1);
-    EXPECT_FALSE(island.Motion(4)->suspended);
+    EXPECT_LT(MotionOf(island, 5).position[1], 1);
+    EXPECT_FALSE(MotionOf(island, 4).suspended);
 }
 
 TEST(PropIslandContinuation, ChangedRecipeAndDamagedCacheRefuseAtomically) {
@@ -234,8 +244,8 @@ TEST(PropIslandContinuation, EqualImpulseShowsMassOnFirstTick) {
                                 {2, 1, 2, PropWake::Impulse, {1, 0, 0}, {}}};
     PropStep result;
     ASSERT_TRUE(island.Step(1, inputs, {}, result));
-    EXPECT_GT(island.Motion(1)->position[0], 0);
-    EXPECT_NEAR(island.Motion(1)->velocity[0] / island.Motion(2)->velocity[0], 4, 0.08);
+    EXPECT_GT(MotionOf(island, 1).position[0], 0);
+    EXPECT_NEAR(MotionOf(island, 1).velocity[0] / MotionOf(island, 2).velocity[0], 4, 0.08);
 }
 
 TEST(PropIslandContinuation, SharedTerrainColumnWidthAndRotatingReach) {
@@ -257,10 +267,10 @@ TEST(PropIslandContinuation, SharedTerrainColumnWidthAndRotatingReach) {
     PropStep result;
     ASSERT_TRUE(island.Step(1, {}, h, result));
     EXPECT_EQ(result.suspended, 1u);
-    EXPECT_EQ(island.Motion(1)->spin, b.spin);
-    EXPECT_EQ(island.Motion(1)->position, b.position);
+    EXPECT_EQ(MotionOf(island, 1).spin, b.spin);
+    EXPECT_EQ(MotionOf(island, 1).position, b.position);
     ASSERT_TRUE(island.Step(2, {}, {}, result));
-    EXPECT_NE(island.Motion(1)->rotation, b.rotation);
+    EXPECT_NE(MotionOf(island, 1).rotation, b.rotation);
 }
 
 TEST(PropIslandContinuation, PossibleContactReservesTheWholeSleepingGroup) {
@@ -280,9 +290,9 @@ TEST(PropIslandContinuation, PossibleContactReservesTheWholeSleepingGroup) {
     ASSERT_TRUE(island.Step(1, {}, h, result));
     EXPECT_EQ(result.paused, std::vector<std::uint64_t>{2});
     EXPECT_EQ(result.suspended, 2u);
-    EXPECT_TRUE(island.Motion(2)->suspended);
-    EXPECT_TRUE(island.Motion(3)->suspended);
-    EXPECT_EQ(island.Motion(2)->position, scene.bodies[1].position);
+    EXPECT_TRUE(MotionOf(island, 2).suspended);
+    EXPECT_TRUE(MotionOf(island, 3).suspended);
+    EXPECT_EQ(MotionOf(island, 2).position, scene.bodies[1].position);
     EXPECT_FALSE(result.contacts.empty());
     ASSERT_TRUE(island.Step(2, {}, {}, result));
     EXPECT_EQ(result.resumed, std::vector<std::uint64_t>{2});
