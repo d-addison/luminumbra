@@ -13,7 +13,6 @@
 
 #include <luminumbra/core/Types.h>
 
-#include "../body/BodySweep.h"
 #include "../body/CollisionView.h"
 #include "../world/PlayerAvatar.h"
 #include "AmbientContinuation.h"
@@ -186,14 +185,6 @@ public:
     void remove_collision_solid(const body::SolidKey& key);
     std::size_t collision_solid_count() const;
     const body::ViewTotals& collision_view_totals() const;
-    // Sweep candidates for one body from the frozen view: terrain faces and
-    // every explicit solid that can enter `box` this tick, as an analytic box
-    // moving by its descriptor. The solids stay engine values; nothing here
-    // creates a Jolt body. A stale lease or an unfrozen view is UnknownGeometry.
-    body::SweepFault gather_sweep_candidates(const body::CollisionLease& lease,
-                                             const body::GatherBox& box,
-                                             body::CandidateSet& out,
-                                             body::WorkBudget& budget) const;
 
     // ---  : dynamic rigid bodies (projectiles e.g. an arrow) ---
     // Spawns a small dynamic sphere with an initial velocity: it falls under the

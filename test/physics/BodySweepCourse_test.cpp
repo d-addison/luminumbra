@@ -22,6 +22,7 @@
 #include "luminumbra_common/body/BodyState.h"
 #include "luminumbra_common/body/BodySweep.h"
 #include "luminumbra_common/body/CollisionView.h"
+#include "luminumbra_common/systems/PhysicsSweepGather.h"
 #include "luminumbra_common/systems/PhysicsSystem.h"
 #include "luminumbra_common/systems/SHIELD_WorldSystem.h"
 #include "luminumbra_common/world/Chunk.h"
@@ -506,15 +507,18 @@ TEST(BodySweepCourse, RelativeCast) {
         const body::GatherBox box{{9.0f, 7.0f, 9.0f}, {11.0f, 10.0f, 11.0f}};
         body::CandidateSet early;
         body::WorkBudget budget;
-        EXPECT_EQ(first.physics.gather_sweep_candidates(lease_a.lease, box, early, budget),
+        EXPECT_EQ(Luminumbra::Systems::gather_sweep_candidates(
+                      first.physics, lease_a.lease, box, early, budget),
                   body::SweepFault::UnknownGeometry);
         ASSERT_EQ(first.physics.freeze_collision_view(lease_a.lease), body::Refusal::None);
         ASSERT_EQ(second.physics.freeze_collision_view(lease_b.lease), body::Refusal::None);
         body::CandidateSet set_a;
         body::CandidateSet set_b;
-        ASSERT_EQ(first.physics.gather_sweep_candidates(lease_a.lease, box, set_a, budget),
+        ASSERT_EQ(Luminumbra::Systems::gather_sweep_candidates(
+                      first.physics, lease_a.lease, box, set_a, budget),
                   body::SweepFault::None);
-        ASSERT_EQ(second.physics.gather_sweep_candidates(lease_b.lease, box, set_b, budget),
+        ASSERT_EQ(Luminumbra::Systems::gather_sweep_candidates(
+                      second.physics, lease_b.lease, box, set_b, budget),
                   body::SweepFault::None);
         ASSERT_EQ(set_a.count, set_b.count);
         for (std::size_t i = 0; i < set_a.count; ++i) {
@@ -539,7 +543,8 @@ TEST(BodySweepCourse, RelativeCast) {
         // A stale lease blocks.
         ASSERT_TRUE(first.physics.prepare_collision_view(owners, {}, 4).ok());
         body::CandidateSet stale;
-        EXPECT_EQ(first.physics.gather_sweep_candidates(lease_a.lease, box, stale, budget),
+        EXPECT_EQ(Luminumbra::Systems::gather_sweep_candidates(
+                      first.physics, lease_a.lease, box, stale, budget),
                   body::SweepFault::UnknownGeometry);
     }
 
