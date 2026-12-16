@@ -599,7 +599,8 @@ reopening the pull request.
 The required `Linux / GCC` aggregate waits for both GCC shards and the separate
 `Linux / Python contracts` job. The Python job runs on Ubuntu 24.04 with a
 20-minute timeout and the same draft rejection as the GCC producer. It installs
-numpy, Pillow and jsonschema and runs `ci_paths.py python-tests` when
+numpy, Pillow and jsonschema and runs `ci_paths.py python-tests --jobs 2`, which runs
+two test files at a time and keeps the job well inside its limit, when
 `needs_cpp=false` or `needs_python` is true or missing. This retains standalone
 coverage for documentation-only, mixed Python/native and full push/manual runs.
 The GCC shards retain their 60-minute timeouts and run no standalone Python plan.
