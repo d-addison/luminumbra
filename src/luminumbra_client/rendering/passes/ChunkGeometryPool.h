@@ -5,6 +5,7 @@
 #include "luminumbra_common/world/Chunk.h"
 #include <cstddef>
 #include <deque>
+#include <glad/glad.h>
 #include <utility>
 #include <vector>
 

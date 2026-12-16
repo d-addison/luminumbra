@@ -3,6 +3,7 @@
 #include "../../FarWorldReplay.h"
 #include "../../RenderContext.h"
 #include "../Program.h"
+#include "../SceneDraw.h"
 #include "Compute.h"
 #include "Resources.h"
 
@@ -153,37 +154,25 @@ void viewport(Extent e) {
     glViewport(0, 0, size(e.width), size(e.height));
 }
 
-struct Binding {
-    GLuint image = 0;
-    GLenum target = 0;
-    unsigned unit = 0;
-};
+using Bindings = std::array<Gl::TextureBinding, kCapabilities.fragment_texture_slots>;
 struct ResolvedDraw {
     GLuint target, geometry;
-    std::array<Binding, kCapabilities.fragment_texture_slots> textures{};
+    Bindings textures{};
     GLuint output = 0, copy_to = 0, depth_source = 0, second_color = 0, snapshot = 0, retained = 0;
 };
 
-bool resolve(const Draw& draw, ResolvedDraw& r) {
+bool resolve_textures(const RenderResourceRegistry& registry,
+                      const ExpectedLayout* layout,
+                      std::span<const SampledTexture> textures,
+                      Bindings& bindings) {
     using Gl::Resources;
-    const auto& registry = draw.resources;
-    const auto* present = std::get_if<Presentation>(&draw.state);
-    const auto* dome = std::get_if<Dome>(&draw.state);
-    const bool implicit = (present && present->window) || (dome && dome->inherited_target);
-    r.target = Resources::name(registry, draw.target);
-    r.geometry = Resources::name(registry, draw.geometry);
-    if ((implicit ? static_cast<bool>(draw.target) : !r.target) || !r.geometry ||
-        !valid_extent({draw.width, draw.height}) || draw.textures.size() > r.textures.size())
-        return false;
-
-    const auto* layout = declared_layout(draw.program);
-    if (!layout || layout->samplers.size() != draw.textures.size())
+    if (!layout || textures.size() > bindings.size() || layout->samplers.size() != textures.size())
         return false;
     unsigned used = 0;
-    for (std::size_t i = 0; i < draw.textures.size(); ++i) {
-        const auto& input = draw.textures[i];
+    for (std::size_t i = 0; i < textures.size(); ++i) {
+        const auto& input = textures[i];
         const auto& expected = layout->samplers[i];
-        auto& b = r.textures[i];
+        auto& b = bindings[i];
         const int unit = input.binding == -1 ? static_cast<int>(i) : input.binding;
         if (unit < 0 || static_cast<unsigned>(unit) >= kCapabilities.fragment_texture_slots ||
             (used & (1u << unit)) || (expected.unit >= 0 && unit != expected.unit))
@@ -218,6 +207,24 @@ bool resolve(const Draw& draw, ResolvedDraw& r) {
         } else if (!input.allow_unbound)
             return false;
     }
+    return true;
+}
+
+bool resolve(const Draw& draw, ResolvedDraw& r) {
+    using Gl::Resources;
+    const auto& registry = draw.resources;
+    const auto* present = std::get_if<Presentation>(&draw.state);
+    const auto* dome = std::get_if<Dome>(&draw.state);
+    const bool implicit = (present && present->window) || (dome && dome->inherited_target);
+    r.target = Resources::name(registry, draw.target);
+    r.geometry = Resources::name(registry, draw.geometry);
+    if ((implicit ? static_cast<bool>(draw.target) : !r.target) || !r.geometry ||
+        !valid_extent({draw.width, draw.height}))
+        return false;
+
+    const auto* layout = declared_layout(draw.program);
+    if (!resolve_textures(registry, layout, draw.textures, r.textures))
+        return false;
     if (const auto* state = std::get_if<Resolve>(&draw.state)) {
         r.output = Resources::sampled_name(registry, state->output, ViewDimension::Image2D);
         r.copy_to = Resources::name(registry, state->copy_to);
@@ -525,6 +532,13 @@ private:
             return false;
         std::visit([&](auto state) { encode(command, resolved, state); }, command.state);
         return true;
+    }
+    bool draw_scene(const SceneDraw& command) override {
+        Bindings bindings{};
+        if (!resolve_textures(
+                command.resources, declared_layout(command.program), command.textures, bindings))
+            return false;
+        return Gl::draw_scene(command, std::span(bindings).first(command.textures.size()));
     }
     bool draw_ui(const UiDraw& d) override {
         using Gl::Resources;

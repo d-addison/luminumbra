@@ -1,7 +1,7 @@
 #pragma once
+#include "rhi/SceneDraw.h"
 #include <cstddef>
 #include <cstdint>
-#include <glad/glad.h>
 #include <glm/glm.hpp>
 #include <memory>
 #include <string>
@@ -15,6 +15,8 @@ struct Vertex {
     glm::vec2 uv;
 };
 
+static_assert(sizeof(Vertex) == 32, "LMSH vertex layout is 32 bytes");
+
 //.lmesh v2 (LMS2) vertex layout for skinned meshes. Guarded as a separate
 // struct so the v1 (LMSH) load path above stays untouched: v1 files keep the
 // 32-byte Vertex layout, LMS2 files carry u8x4 joints + u8x4 weights.
@@ -27,24 +29,32 @@ struct SkinnedVertex {
 };
 static_assert(sizeof(SkinnedVertex) == 40, "LMS2 vertex layout is 40 bytes");
 
+namespace Rhi::Gl {
+struct MeshNames;
+}
+
 struct Mesh {
-    GLuint vao = 0;
-    GLuint vbo = 0;
-    GLuint ebo = 0;
+private:
+    Mesh(Rhi::SceneGeometry&& geometry, Rhi::Gl::MeshNames names);
+    Rhi::SceneGeometry geometry_;
+
+public:
+    Mesh() = default;
+    explicit Mesh(Rhi::SceneGeometry geometry);
+    ~Mesh() = default;
+    Rhi::GeometryHandle geometry() const {
+        return geometry_.handle();
+    }
+
+    // Borrowed by the remaining direct passes. Only geometry_ owns them.
+    const uint32_t vao = 0;
+    const uint32_t vbo = 0;
+    const uint32_t ebo = 0;
     uint32_t indexCount = 0;
     // Non-zero only for skinned (LMS2) meshes: the joint palette uploaded to
     // the skinning SSBO must carry exactly this many mat4s.
     uint32_t jointCount = 0;
     glm::vec4 boundingSphere; // x, y, z, radius
-
-    ~Mesh() {
-        if (vao)
-            glDeleteVertexArrays(1, &vao);
-        if (vbo)
-            glDeleteBuffers(1, &vbo);
-        if (ebo)
-            glDeleteBuffers(1, &ebo);
-    }
 };
 
 // CPU-only ownership: safe to prepare and destroy on a JobSystem worker.
