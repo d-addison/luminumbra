@@ -1,8 +1,5 @@
 #include "ShaderReflection.h"
 
-#include <array>
-#include <cstdio>
-
 namespace Luminumbra::Rendering {
 
 namespace {
@@ -35,238 +32,95 @@ const ReflectedBlock* ReflectedLayout::find_storage_block(std::string_view name)
     return find_block_impl(storage_blocks, name);
 }
 
-bool IsSamplerType(GLenum type) {
+namespace {
+std::string SamplerName(SamplerType type) {
     switch (type) {
-        case GL_SAMPLER_1D:
-        case GL_SAMPLER_2D:
-        case GL_SAMPLER_3D:
-        case GL_SAMPLER_CUBE:
-        case GL_SAMPLER_1D_SHADOW:
-        case GL_SAMPLER_2D_SHADOW:
-        case GL_SAMPLER_1D_ARRAY:
-        case GL_SAMPLER_2D_ARRAY:
-        case GL_SAMPLER_1D_ARRAY_SHADOW:
-        case GL_SAMPLER_2D_ARRAY_SHADOW:
-        case GL_SAMPLER_2D_MULTISAMPLE:
-        case GL_SAMPLER_2D_MULTISAMPLE_ARRAY:
-        case GL_SAMPLER_CUBE_SHADOW:
-        case GL_SAMPLER_BUFFER:
-        case GL_SAMPLER_2D_RECT:
-        case GL_SAMPLER_2D_RECT_SHADOW:
-        case GL_SAMPLER_CUBE_MAP_ARRAY:
-        case GL_SAMPLER_CUBE_MAP_ARRAY_SHADOW:
-        case GL_INT_SAMPLER_1D:
-        case GL_INT_SAMPLER_2D:
-        case GL_INT_SAMPLER_3D:
-        case GL_INT_SAMPLER_CUBE:
-        case GL_INT_SAMPLER_1D_ARRAY:
-        case GL_INT_SAMPLER_2D_ARRAY:
-        case GL_INT_SAMPLER_2D_MULTISAMPLE:
-        case GL_INT_SAMPLER_2D_MULTISAMPLE_ARRAY:
-        case GL_INT_SAMPLER_BUFFER:
-        case GL_INT_SAMPLER_2D_RECT:
-        case GL_INT_SAMPLER_CUBE_MAP_ARRAY:
-        case GL_UNSIGNED_INT_SAMPLER_1D:
-        case GL_UNSIGNED_INT_SAMPLER_2D:
-        case GL_UNSIGNED_INT_SAMPLER_3D:
-        case GL_UNSIGNED_INT_SAMPLER_CUBE:
-        case GL_UNSIGNED_INT_SAMPLER_1D_ARRAY:
-        case GL_UNSIGNED_INT_SAMPLER_2D_ARRAY:
-        case GL_UNSIGNED_INT_SAMPLER_2D_MULTISAMPLE:
-        case GL_UNSIGNED_INT_SAMPLER_2D_MULTISAMPLE_ARRAY:
-        case GL_UNSIGNED_INT_SAMPLER_BUFFER:
-        case GL_UNSIGNED_INT_SAMPLER_2D_RECT:
-        case GL_UNSIGNED_INT_SAMPLER_CUBE_MAP_ARRAY:
-            return true;
-        default:
-            return false;
-    }
-}
-
-std::string GlTypeName(GLenum type) {
-    switch (type) {
-        case GL_SAMPLER_2D:
-            return "sampler2D";
-        case GL_SAMPLER_3D:
-            return "sampler3D";
-        case GL_SAMPLER_CUBE:
-            return "samplerCube";
-        case GL_SAMPLER_2D_ARRAY:
-            return "sampler2DArray";
-        case GL_SAMPLER_2D_SHADOW:
-            return "sampler2DShadow";
-        case GL_SAMPLER_2D_ARRAY_SHADOW:
-            return "sampler2DArrayShadow";
-        case GL_SAMPLER_CUBE_MAP_ARRAY:
-            return "samplerCubeArray";
-        case GL_SAMPLER_1D:
+        case SamplerType::Sampler1D:
             return "sampler1D";
-        case GL_INT_SAMPLER_2D:
+        case SamplerType::Sampler2D:
+            return "sampler2D";
+        case SamplerType::Sampler3D:
+            return "sampler3D";
+        case SamplerType::SamplerCube:
+            return "samplerCube";
+        case SamplerType::Sampler1DShadow:
+            return "sampler1DShadow";
+        case SamplerType::Sampler2DShadow:
+            return "sampler2DShadow";
+        case SamplerType::Sampler1DArray:
+            return "sampler1DArray";
+        case SamplerType::Sampler2DArray:
+            return "sampler2DArray";
+        case SamplerType::Sampler1DArrayShadow:
+            return "sampler1DArrayShadow";
+        case SamplerType::Sampler2DArrayShadow:
+            return "sampler2DArrayShadow";
+        case SamplerType::Sampler2DMultisample:
+            return "sampler2DMS";
+        case SamplerType::Sampler2DMultisampleArray:
+            return "sampler2DMSArray";
+        case SamplerType::SamplerCubeShadow:
+            return "samplerCubeShadow";
+        case SamplerType::SamplerBuffer:
+            return "samplerBuffer";
+        case SamplerType::Sampler2DRect:
+            return "sampler2DRect";
+        case SamplerType::Sampler2DRectShadow:
+            return "sampler2DRectShadow";
+        case SamplerType::SamplerCubeArray:
+            return "samplerCubeArray";
+        case SamplerType::SamplerCubeArrayShadow:
+            return "samplerCubeArrayShadow";
+        case SamplerType::ISampler1D:
+            return "isampler1D";
+        case SamplerType::ISampler2D:
             return "isampler2D";
-        case GL_UNSIGNED_INT_SAMPLER_2D:
-            return "usampler2D";
-        case GL_INT_SAMPLER_2D_ARRAY:
+        case SamplerType::ISampler3D:
+            return "isampler3D";
+        case SamplerType::ISamplerCube:
+            return "isamplerCube";
+        case SamplerType::ISampler1DArray:
+            return "isampler1DArray";
+        case SamplerType::ISampler2DArray:
             return "isampler2DArray";
-        case GL_UNSIGNED_INT_SAMPLER_2D_ARRAY:
+        case SamplerType::ISampler2DMultisample:
+            return "isampler2DMS";
+        case SamplerType::ISampler2DMultisampleArray:
+            return "isampler2DMSArray";
+        case SamplerType::ISamplerBuffer:
+            return "isamplerBuffer";
+        case SamplerType::ISampler2DRect:
+            return "isampler2DRect";
+        case SamplerType::ISamplerCubeArray:
+            return "isamplerCubeArray";
+        case SamplerType::USampler1D:
+            return "usampler1D";
+        case SamplerType::USampler2D:
+            return "usampler2D";
+        case SamplerType::USampler3D:
+            return "usampler3D";
+        case SamplerType::USamplerCube:
+            return "usamplerCube";
+        case SamplerType::USampler1DArray:
+            return "usampler1DArray";
+        case SamplerType::USampler2DArray:
             return "usampler2DArray";
-        case GL_IMAGE_2D:
-            return "image2D";
-        case GL_IMAGE_2D_ARRAY:
-            return "image2DArray";
-        case GL_FLOAT:
-            return "float";
-        case GL_FLOAT_VEC2:
-            return "vec2";
-        case GL_FLOAT_VEC3:
-            return "vec3";
-        case GL_FLOAT_VEC4:
-            return "vec4";
-        case GL_INT:
-            return "int";
-        case GL_FLOAT_MAT4:
-            return "mat4";
-        default: {
-            char buf[24];
-            std::snprintf(buf, sizeof(buf), "0x%04X", static_cast<unsigned>(type));
-            return std::string(buf);
-        }
+        case SamplerType::USampler2DMultisample:
+            return "usampler2DMS";
+        case SamplerType::USampler2DMultisampleArray:
+            return "usampler2DMSArray";
+        case SamplerType::USamplerBuffer:
+            return "usamplerBuffer";
+        case SamplerType::USampler2DRect:
+            return "usampler2DRect";
+        case SamplerType::USamplerCubeArray:
+            return "usamplerCubeArray";
+        case SamplerType::Unknown:
+            return "unknown";
     }
+    return "unknown";
 }
-
-ReflectedLayout ReflectProgramLayout(GLuint program) {
-    ReflectedLayout layout;
-    if (program == 0)
-        return layout;
-
-    // --- Active uniforms: keep only the sampler-typed ones. The default-block
-    // scalar/vector uniforms are validated by the uniform setters elsewhere; the
-    // resource-binding contract is the samplers + blocks. ----------------------
-    GLint num_uniforms = 0;
-    glGetProgramInterfaceiv(program, GL_UNIFORM, GL_ACTIVE_RESOURCES, &num_uniforms);
-    const std::array<GLenum, 3> uni_props = {GL_TYPE, GL_LOCATION, GL_NAME_LENGTH};
-    for (GLint i = 0; i < num_uniforms; ++i) {
-        std::array<GLint, 3> vals{};
-        glGetProgramResourceiv(program,
-                               GL_UNIFORM,
-                               static_cast<GLuint>(i),
-                               static_cast<GLsizei>(uni_props.size()),
-                               uni_props.data(),
-                               static_cast<GLsizei>(vals.size()),
-                               nullptr,
-                               vals.data());
-        const GLenum type = static_cast<GLenum>(vals[0]);
-        if (!IsSamplerType(type))
-            continue;
-        const GLint location = vals[1];
-        const GLint name_len = vals[2];
-        if (name_len <= 0)
-            continue;
-        std::string name(static_cast<size_t>(name_len), '\0');
-        glGetProgramResourceName(
-            program, GL_UNIFORM, static_cast<GLuint>(i), name_len, nullptr, name.data());
-        if (!name.empty() && name.back() == '\0')
-            name.pop_back();
-        // Array samplers introspect as "name[0]"; normalise to the base name so a
-        // pass declares the plain identifier it wrote in the shader.
-        const auto bracket = name.find('[');
-        if (bracket != std::string::npos)
-            name.erase(bracket);
-
-        ReflectedSampler s;
-        s.name = name;
-        s.type = type;
-        s.location = location;
-        s.unit = 0;
-        if (location >= 0) {
-            // Post-link the sampler holds its layout(binding=) default, else 0.
-            glGetUniformiv(program, location, &s.unit);
-        }
-        layout.samplers.push_back(std::move(s));
-    }
-
-    // --- Uniform blocks (UBOs). ------------------------------------------------
-    GLint num_ubo = 0;
-    glGetProgramInterfaceiv(program, GL_UNIFORM_BLOCK, GL_ACTIVE_RESOURCES, &num_ubo);
-    const std::array<GLenum, 2> blk_props = {GL_BUFFER_BINDING, GL_NAME_LENGTH};
-    for (GLint i = 0; i < num_ubo; ++i) {
-        std::array<GLint, 2> vals{};
-        glGetProgramResourceiv(program,
-                               GL_UNIFORM_BLOCK,
-                               static_cast<GLuint>(i),
-                               static_cast<GLsizei>(blk_props.size()),
-                               blk_props.data(),
-                               static_cast<GLsizei>(vals.size()),
-                               nullptr,
-                               vals.data());
-        const GLint binding = vals[0];
-        const GLint name_len = vals[1];
-        if (name_len <= 0)
-            continue;
-        std::string name(static_cast<size_t>(name_len), '\0');
-        glGetProgramResourceName(
-            program, GL_UNIFORM_BLOCK, static_cast<GLuint>(i), name_len, nullptr, name.data());
-        if (!name.empty() && name.back() == '\0')
-            name.pop_back();
-        layout.uniform_blocks.push_back(ReflectedBlock{std::move(name), binding});
-    }
-
-    // --- Shader-storage blocks (SSBOs). ---------------------------------------
-    GLint num_ssbo = 0;
-    glGetProgramInterfaceiv(program, GL_SHADER_STORAGE_BLOCK, GL_ACTIVE_RESOURCES, &num_ssbo);
-    for (GLint i = 0; i < num_ssbo; ++i) {
-        std::array<GLint, 2> vals{};
-        glGetProgramResourceiv(program,
-                               GL_SHADER_STORAGE_BLOCK,
-                               static_cast<GLuint>(i),
-                               static_cast<GLsizei>(blk_props.size()),
-                               blk_props.data(),
-                               static_cast<GLsizei>(vals.size()),
-                               nullptr,
-                               vals.data());
-        const GLint binding = vals[0];
-        const GLint name_len = vals[1];
-        if (name_len <= 0)
-            continue;
-        std::string name(static_cast<size_t>(name_len), '\0');
-        glGetProgramResourceName(program,
-                                 GL_SHADER_STORAGE_BLOCK,
-                                 static_cast<GLuint>(i),
-                                 name_len,
-                                 nullptr,
-                                 name.data());
-        if (!name.empty() && name.back() == '\0')
-            name.pop_back();
-        layout.storage_blocks.push_back(ReflectedBlock{std::move(name), binding});
-    }
-
-    // --- Fragment outputs (draw-buffer / attachment slots). -------------------
-    GLint num_out = 0;
-    glGetProgramInterfaceiv(program, GL_PROGRAM_OUTPUT, GL_ACTIVE_RESOURCES, &num_out);
-    const std::array<GLenum, 2> out_props = {GL_LOCATION, GL_NAME_LENGTH};
-    for (GLint i = 0; i < num_out; ++i) {
-        std::array<GLint, 2> vals{};
-        glGetProgramResourceiv(program,
-                               GL_PROGRAM_OUTPUT,
-                               static_cast<GLuint>(i),
-                               static_cast<GLsizei>(out_props.size()),
-                               out_props.data(),
-                               static_cast<GLsizei>(vals.size()),
-                               nullptr,
-                               vals.data());
-        const GLint location = vals[0];
-        const GLint name_len = vals[1];
-        if (name_len <= 0)
-            continue;
-        std::string name(static_cast<size_t>(name_len), '\0');
-        glGetProgramResourceName(
-            program, GL_PROGRAM_OUTPUT, static_cast<GLuint>(i), name_len, nullptr, name.data());
-        if (!name.empty() && name.back() == '\0')
-            name.pop_back();
-        layout.outputs.push_back(ReflectedOutput{std::move(name), location});
-    }
-
-    return layout;
-}
+} // namespace
 
 ValidationResult ValidateReflectedLayout(const ReflectedLayout& reflected,
                                          const ExpectedLayout& expected) {
@@ -278,13 +132,13 @@ ValidationResult ValidateReflectedLayout(const ReflectedLayout& reflected,
         const ReflectedSampler* rs = reflected.find_sampler(es.name);
         if (!rs) {
             // The linker strips declared-but-unused uniforms -> not a hard fail.
-            warns += "  sampler '" + es.name + "' (" + GlTypeName(es.type) +
+            warns += "  sampler '" + es.name + "' (" + SamplerName(es.type) +
                      ") not active in the linked program (stripped-unused?)\n";
             continue;
         }
-        if (es.type != 0 && rs->type != es.type) {
+        if (es.type != SamplerType::Unknown && rs->type != es.type) {
             errs += "  sampler '" + es.name + "' TYPE mismatch: shader declares " +
-                    GlTypeName(rs->type) + ", pass adopts it as " + GlTypeName(es.type) + "\n";
+                    SamplerName(rs->type) + ", pass adopts it as " + SamplerName(es.type) + "\n";
         }
         if (es.unit >= 0 && rs->unit != es.unit) {
             errs += "  sampler '" + es.name +

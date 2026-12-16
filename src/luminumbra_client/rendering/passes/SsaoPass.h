@@ -1,7 +1,6 @@
 #pragma once
 
 #include "../RenderContext.h"
-#include "PassUniformLocations.h"
 #include "SsaoData.h"
 
 #include <filesystem>
@@ -25,11 +24,7 @@ public:
     ~SsaoPass();
 
     void init_shaders(const std::filesystem::path& root_path);
-    // the AO RENDER TARGETS (raw/blur full-res + half-res GTAO
-    // FBOs and their color textures) are REGISTRY-OWNED. The 4x4 noise texture is
-    // NOT — it carries uploaded pixel data (a static input, not a render target),
-    // so it stays pass-owned. The SSAOData struct caches the owned ids so every
-    // reader is unchanged.
+    // The registry owns the targets and the uploaded 4x4 noise image.
     void init_ssao(RenderResourceRegistry& registry, u32 width, u32 height);
     void destroy_ssao(RenderResourceRegistry& registry);
     void reset_shaders();
@@ -50,9 +45,8 @@ public:
     }
 
 private:
-    // Location of u_samples[0] in the legacy SSAO program. The kernel is uploaded as one
-    // array, so the per-frame path does no uniform name lookups.
-    PassUniformLocations<1> m_sample_location;
+    RenderResourceRegistry* m_registry = nullptr;
+    Rhi::TextureHandle m_noise{};
     SSAOData m_ssao;
 };
 

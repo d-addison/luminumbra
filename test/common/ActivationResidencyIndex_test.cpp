@@ -1207,6 +1207,38 @@ TEST(ActivationResidencyIndex, GeneratedCliffHeightmapsPreserveFullScanActivatio
     }
 }
 
+TEST(ActivationResidencyIndex, StackedAnchorsScanOneSurfaceDiscAndKeepCavePriority) {
+    auto params = Luminumbra::Test::SyntheticTerrainParams();
+    params.caves_enabled = false;
+    params.base_amplitude = 0.0f;
+    params.height_offset = 5.0f;
+    JobSystem jobs;
+    jobs.startup(1);
+    SHIELD_WorldSystem world(&jobs, nullptr, params, 12345);
+    world.debug_set_streaming_radius_cap(2);
+    entt::registry registry;
+    const std::vector<Vec3> anchors{{0.25f, 7, -1}, {1, 9, -2}, {2, -80, -3}, {3, 11, -4}};
+    const auto expected = FullScan(world, anchors, 2);
+    for (int frame = 0; frame < 4; ++frame) {
+        world.begin_tick(0);
+        world.update(registry, anchors, nullptr, false);
+        world.quiesce_streaming_jobs_for_save();
+    }
+    // A radius-two disc has 13 columns. Eviction can also visit each
+    // resident column in the five-by-five cave footprint once.
+    EXPECT_LE(world.activation_index_counters().columns_scanned, 13u + 25u);
+    const auto& stats = world.get_last_streaming_budget_stats();
+    EXPECT_EQ(stats.target_surface_columns, 13u * anchors.size());
+    EXPECT_EQ(stats.generation_candidates, expected.size());
+    const auto actual = world.generation_queue_prefix(1024);
+    ASSERT_FALSE(actual.empty());
+    ASSERT_EQ(actual.size(), stats.scheduled_generation);
+    ASSERT_LE(actual.size(), expected.size());
+    for (std::size_t index = 0; index < actual.size(); ++index)
+        EXPECT_EQ(actual[index], expected[index].coords);
+    world.wait_for_streaming_jobs();
+}
+
 TEST(ActivationResidencyIndex, UnchangedWorldScansStayBoundedWhileBacklogDrains) {
     auto params = Luminumbra::Test::SyntheticTerrainParams();
     params.caves_enabled = false;

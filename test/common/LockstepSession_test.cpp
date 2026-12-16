@@ -106,7 +106,7 @@ bool SendPeerHello(net::ILockstepTransport& peer, const net::LockstepConfig& con
     return peer.SendFrame(net::EncodeHello(net::MakeLockstepHello(remote)));
 }
 
-TEST(LockstepSessionTest, CursorOnlyDifferenceReportsWaterCursor) {
+void ExpectCursorDesync(bool reuse_world_hash) {
     namespace P = Luminumbra::Persistence;
     Luminumbra::WorldStreamingState state;
     for (const std::uint64_t peer_cursor : {std::uint64_t{0}, std::uint64_t{66}}) {
@@ -135,8 +135,8 @@ TEST(LockstepSessionTest, CursorOnlyDifferenceReportsWaterCursor) {
         ASSERT_EQ(session.PumpTick(2).outcome, net::TickOutcome::Advanced);
         const auto sub = P::ComputeWorldStreamingStateSubHashes(state, peer_cursor);
         const net::HashMsg mismatch{.tick = 1,
-                                    .world_hash =
-                                        P::ComputeWorldStreamingStateHash(state, peer_cursor),
+                                    .world_hash = P::ComputeWorldStreamingStateHash(
+                                        state, reuse_world_hash ? 65 : peer_cursor),
                                     .terrain = sub.terrain,
                                     .water = sub.water,
                                     .entities = sub.entities};
@@ -145,6 +145,15 @@ TEST(LockstepSessionTest, CursorOnlyDifferenceReportsWaterCursor) {
         EXPECT_EQ(session.Status().desync_section, "water/cursor");
         EXPECT_EQ(session.Status().desync_tick, 1u);
     }
+}
+
+TEST(LockstepSessionTest, CursorOnlyDifferenceReportsWaterCursor) {
+    ExpectCursorDesync(false);
+}
+
+TEST(LockstepSessionTest, MatchingWorldHashCannotHideChangedWaterCursor) {
+    // A stale composite must not mask a discrepant water checkpoint on the wire.
+    ExpectCursorDesync(true);
 }
 
 // Reject a selected message and report a disconnected peer. Buffered receive frames

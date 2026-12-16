@@ -10,6 +10,7 @@
 #include "luminumbra_client/rendering/SceneRenderScale.h"
 #include "luminumbra_client/rendering/passes/FoliagePass.h"
 #include "luminumbra_client/rendering/passes/ShadowPass.h"
+#include "luminumbra_client/rendering/rhi/gl/Resources.h"
 #include "luminumbra_client/ui/BackdropBlurQuality.h"
 #include "luminumbra_common/core/GraphicsPresets.h"
 #include "luminumbra_common/core/SystemConfig.h"
@@ -60,7 +61,7 @@ protected:
         EXPECT_EQ(runtime.errors, expected.errors);
         EXPECT_EQ(runtime.warnings, expected.warnings);
         EXPECT_EQ(runtime.notifications, expected.notifications);
-        const auto rendering = GlDebug::GetGlDebugCounters();
+        const auto rendering = Rhi::debug_counters();
         EXPECT_EQ(rendering.total, runtime.messages);
         EXPECT_EQ(rendering.errors, runtime.errors);
         EXPECT_EQ(rendering.warnings, runtime.warnings);
@@ -694,14 +695,17 @@ TEST_F(GraphicsRuntime, SceneAndShadowReplacementRollBackTogetherOnIncompleteFra
     scene_color.internal_format = GL_RGBA16F;
     scene_color.format = GL_RGBA;
     scene_color.type = GL_FLOAT;
-    const auto scene = registry.create_texture("scene", scene_color).id;
+    const auto scene =
+        Rhi::Gl::Resources::name(registry, registry.create_texture("scene", scene_color));
     auto depth = scene_color;
     depth.internal_format = GL_DEPTH_COMPONENT32F;
     depth.format = GL_DEPTH_COMPONENT;
-    const auto scene_depth = registry.create_texture("scene_depth", depth).id;
+    const auto scene_depth =
+        Rhi::Gl::Resources::name(registry, registry.create_texture("scene_depth", depth));
     FboDesc fbo;
     fbo.attachments = {{GL_COLOR_ATTACHMENT0, "scene"}, {GL_DEPTH_ATTACHMENT, "scene_depth"}};
-    const auto scene_fbo = registry.create_fbo("scene_fbo", fbo).id;
+    const auto scene_fbo =
+        Rhi::Gl::Resources::name(registry, registry.create_fbo("scene_fbo", fbo));
     ASSERT_NE(scene_fbo, 0u);
     const auto shadow_depth = shadow.shadow_map().depth_texture_array;
     const auto shadow_tint = shadow.tint_texture_array();
@@ -712,11 +716,11 @@ TEST_F(GraphicsRuntime, SceneAndShadowReplacementRollBackTogetherOnIncompleteFra
         RenderResourceRegistry::TargetExtent{"shadow_tint_cascades", 1024, 1024}};
     state().fail_check = state().checks + 3; // Fail the last of the three new FBOs.
     EXPECT_FALSE(registry.replace_targets(extents));
-    EXPECT_EQ(registry.texture("scene").id, scene);
-    EXPECT_EQ(registry.texture("scene_depth").id, scene_depth);
-    EXPECT_EQ(registry.fbo("scene_fbo").id, scene_fbo);
-    EXPECT_EQ(registry.texture("shadow_depth_cascades").id, shadow_depth);
-    EXPECT_EQ(registry.texture("shadow_tint_cascades").id, shadow_tint);
+    EXPECT_EQ(Rhi::Gl::Resources::texture_name(registry, "scene"), scene);
+    EXPECT_EQ(Rhi::Gl::Resources::texture_name(registry, "scene_depth"), scene_depth);
+    EXPECT_EQ(Rhi::Gl::Resources::target_name(registry, "scene_fbo"), scene_fbo);
+    EXPECT_EQ(Rhi::Gl::Resources::texture_name(registry, "shadow_depth_cascades"), shadow_depth);
+    EXPECT_EQ(Rhi::Gl::Resources::texture_name(registry, "shadow_tint_cascades"), shadow_tint);
     EXPECT_EQ(state().textures.size(), 4u);
     EXPECT_EQ(state().framebuffers.size(), 3u);
     state().fail_check = 0;
@@ -725,7 +729,7 @@ TEST_F(GraphicsRuntime, SceneAndShadowReplacementRollBackTogetherOnIncompleteFra
     ASSERT_TRUE(shadow.set_resolution(registry, 1024)); // Refresh, without another allocation.
     EXPECT_EQ(state().allocations, allocations);
     EXPECT_EQ(shadow.shadow_map().depth_texture_array,
-              registry.texture("shadow_depth_cascades").id);
+              Rhi::Gl::Resources::texture_name(registry, "shadow_depth_cascades"));
     EXPECT_FALSE(state().textures.contains(scene));
     EXPECT_FALSE(state().textures.contains(scene_depth));
     EXPECT_FALSE(state().textures.contains(shadow_depth));
@@ -742,10 +746,11 @@ TEST_F(GraphicsRuntime, LiveScaleResetsHistoryOnceAfterCompleteTargetsAndRetains
     desc.internal_format = GL_RGBA16F;
     desc.format = GL_RGBA;
     desc.type = GL_FLOAT;
-    const auto original = owner.registry().create_texture("scene", desc).id;
+    const auto original =
+        Rhi::Gl::Resources::name(owner.registry(), owner.registry().create_texture("scene", desc));
     FboDesc fbo;
     fbo.attachments = {{GL_COLOR_ATTACHMENT0, "scene"}};
-    ASSERT_NE(owner.registry().create_fbo("scene_fbo", fbo).id, 0u);
+    ASSERT_TRUE(owner.registry().create_fbo("scene_fbo", fbo));
     float scale = 1.0f;
     bool history_valid = true;
     int resets = 0;

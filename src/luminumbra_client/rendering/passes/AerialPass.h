@@ -20,7 +20,7 @@ public:
 
     void init_shader(const std::filesystem::path& root_path);
     void reset_shader();
-    void set_froxel_input(int volumetric_quality, u32 integrated_texture);
+    void set_froxel_input(int volumetric_quality, Rhi::TextureHandle integrated_texture);
     void execute(const RenderContext& ctx);
 
     const std::unique_ptr<Shader>& shader() const {
@@ -30,7 +30,7 @@ public:
 private:
     std::unique_ptr<Shader> m_shader;
     int m_volumetric_quality = 0;
-    u32 m_froxel_integrated_texture = 0;
+    Rhi::TextureHandle m_froxel_integrated_texture;
 };
 
 } // namespace Luminumbra::Rendering

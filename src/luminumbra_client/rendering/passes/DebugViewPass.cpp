@@ -796,8 +796,8 @@ std::shared_ptr<DebugViewPass::Frame> DebugViewPass::begin_frame(const RenderCon
         }
         if (const ExpectedLayout* layout = FindPassExpectedLayout("debug_view")) {
             auto expected = *layout;
-            expected.samplers.push_back({"gIdentity", GL_UNSIGNED_INT_SAMPLER_2D, 4});
-            expected.samplers.push_back({"gDrawMetadata", GL_UNSIGNED_INT_SAMPLER_BUFFER, 5});
+            expected.samplers.push_back({"gIdentity", SamplerType::USampler2D, 4});
+            expected.samplers.push_back({"gDrawMetadata", SamplerType::USamplerBuffer, 5});
             expected.storage_blocks.push_back({"InspectorResult", 7});
             if (!m_snapshot->shader->ValidateLayout(expected)) {
                 control.status = "Identity shader layout unavailable";
