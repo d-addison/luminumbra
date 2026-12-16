@@ -96,6 +96,7 @@ PYTHON_TESTS = (
     "tools/ci/test_msvc_environment_reads.py",
     "tools/ci/test_engine_version_scan.py",
     "test/tools/test_region_fixture_capture_contract.py",
+    "test/tools/test_foliage_completion_publication.py",
 
     "tools/ci/test_terrain_shader_contract.py",
     "tools/ci/test_terrain_winding_contract.py",
