@@ -68,6 +68,9 @@ ImpostorAtlasTextures BakeTreeImpostorAtlasToTextures(const std::string& rootDir
                                                       const RenderPipeline& rp,
                                                       const OctaImpostorGrid& grid);
 
+// Releases both atlas textures in one call. Requires a current GL context.
+void DeleteImpostorTextures(unsigned int albedo, unsigned int normal);
+
 struct Canopy;
 struct TreeBakeMaterials {
     unsigned int albedo = 0, normal = 0, surface = 0;

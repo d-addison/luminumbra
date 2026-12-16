@@ -691,7 +691,8 @@ LoadPartSounds(const WorldContentKit& kit, std::string_view sidecar, std::string
                 "duplicate sound binding " + sound);
     }
     for (const auto& [id, part] : kit.parts)
-        Require(part.kind == "prop" || result.contains(id), "missing sound binding " + part.soundId);
+        Require(part.kind == "prop" || result.contains(id),
+                "missing sound binding " + part.soundId);
     return result;
 } catch (const Json::exception& e) {
     throw std::invalid_argument(e.what());

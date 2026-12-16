@@ -650,6 +650,23 @@ add_custom_command(OUTPUT ${canopy_files}
     VERBATIM)
 add_custom_target(canopy_fixture DEPENDS ${canopy_files})
 
+# The audio manager and its spatial cluster compile once for every test that needs
+# a device-free manager (constructor only; Init() never opens a device).
+add_library(audio_manager_test_support STATIC
+    ../src/luminumbra_client/audio/MiniaudioManager.cpp
+    ../src/luminumbra_client/audio/AudioSpatialCluster.cpp)
+target_include_directories(audio_manager_test_support PUBLIC
+    ../src
+    ../src/luminumbra_client
+    ../src/luminumbra_common
+    ../include)
+target_link_libraries(audio_manager_test_support PUBLIC
+    luminumbra_common
+    miniaudio
+    nlohmann_json
+    glm
+    spdlog::spdlog)
+
 add_executable(world_content_kit_test
     rendering/canopy_test.cpp
     ../src/luminumbra_client/rendering/Canopy.cpp
@@ -657,9 +674,7 @@ add_executable(world_content_kit_test
     client/world_content_kit_test.cpp
     ../src/luminumbra_client/app/WorldContentKit.cpp
     audio/part_audio_test.cpp
-    support/AllocationScope.cpp
-    ../src/luminumbra_client/audio/MiniaudioManager.cpp
-    ../src/luminumbra_client/audio/AudioSpatialCluster.cpp)
+    support/AllocationScope.cpp)
 add_custom_target(world_content_fixture DEPENDS
     "${kit_fixture_dir}/near.glb" "${kit_fixture_dir}/far.glb" "${kit_fixture_dir}/readback.glb")
 add_dependencies(canopy_fixture world_content_fixture)
@@ -669,7 +684,7 @@ target_compile_definitions(world_content_kit_test PRIVATE
 target_include_directories(world_content_kit_test PRIVATE ../src ../src/luminumbra_client)
 target_include_directories(world_content_kit_test SYSTEM PRIVATE ../vendor/cgltf)
 target_link_libraries(world_content_kit_test PRIVATE gtest nlohmann_json luminumbra_common glad
-    miniaudio glm spdlog::spdlog)
+    gl_debug_groups_test_support audio_manager_test_support miniaudio glm spdlog::spdlog)
 luminumbra_configure_first_party_target(world_content_kit_test)
 add_test(NAME WorldContentKit COMMAND world_content_kit_test)
 
@@ -2405,13 +2420,10 @@ target_link_libraries(input_capture_one_shot_test PRIVATE
     luminumbra_client
 )
 
-# edge-triggered physics binding log. Compiles MiniaudioManager.cpp
-# and AudioSpatialCluster.cpp directly (constructor only; Init() never opens a device);
-# needs miniaudio + nlohmann_json for the manager's link interface.
+# edge-triggered physics binding log. Links the shared device-free audio manager
+# (constructor only; Init() never opens a device).
 add_executable(audio_physics_binding_test
     audio/audio_physics_binding_test.cpp
-../src/luminumbra_client/audio/MiniaudioManager.cpp
-../src/luminumbra_client/audio/AudioSpatialCluster.cpp
 )
 target_include_directories(audio_physics_binding_test PRIVATE
 ../src
@@ -2421,6 +2433,7 @@ target_include_directories(audio_physics_binding_test PRIVATE
 )
 target_link_libraries(audio_physics_binding_test PRIVATE
     gtest_main
+    audio_manager_test_support
     luminumbra_common
     miniaudio
     nlohmann_json

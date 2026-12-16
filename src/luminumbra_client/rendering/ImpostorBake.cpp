@@ -475,6 +475,11 @@ RenderedAtlas RenderAtlas(const std::string& rootDir,
 
 } // namespace
 
+void DeleteImpostorTextures(unsigned int albedo, unsigned int normal) {
+    const GLuint textures[] = {albedo, normal};
+    glDeleteTextures(2, textures);
+}
+
 ImpostorBakeResult BakeTreeImpostorAtlas(const std::string& outPpmPath,
                                          const std::string& rootDir,
                                          const RenderPipeline& rp,
@@ -590,8 +595,7 @@ ImpostorAtlasTextures BakeCanopyAtlas(const Canopy& tree, const TreeBakeMaterial
             out.error = e.what();
         }
         if (level != 0 || !out.error.empty()) {
-            glDeleteTextures(1, &atlas.albedo);
-            glDeleteTextures(1, &atlas.normal);
+            DeleteImpostorTextures(atlas.albedo, atlas.normal);
             if (!out.error.empty())
                 return out;
             continue;

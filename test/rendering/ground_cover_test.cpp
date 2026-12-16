@@ -7,11 +7,14 @@
 #include "rendering/Shader.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <fstream>
 #include <nlohmann/json.hpp>
+#include <optional>
 #include <set>
 #include <string>
+#include <thread>
 
 namespace FoliageTest {
 namespace {
@@ -31,6 +34,21 @@ protected:
         ASSERT_TRUE(pass.load_scatter_set(palette, &atlas, 424242, glm::vec2(8, 8)));
         pass.use_rendered_ground();
         pass.set_wind({6.0f, -1.0f});
+    }
+
+    // The count readback completes asynchronously on the GPU path, so poll the
+    // snapshot until it is published; never accept a stand-in value.
+    static FoliagePass::CountObservation Observe(const FoliagePass& pass) {
+        FoliagePass::CountReadback snapshot;
+        pass.observe_counts(snapshot);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        auto counts = snapshot.consume();
+        while (!counts && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::yield();
+            counts = snapshot.consume();
+        }
+        EXPECT_TRUE(counts.has_value());
+        return counts.value_or(FoliagePass::CountObservation{});
     }
 
     static Column Tile(int x, int z, std::uint8_t biome, float density) {
@@ -339,7 +357,7 @@ TEST_F(GroundCoverTest, SaturatedRingRespectsHardBudgetsAndDoesNotBackfillEvicti
         auto full = tiles;
         full.push_back(tiles.front());
         Rebuild(pass, full, 1, kCamera, FoliagePass::Preparation::Complete);
-        const auto counts = pass.observe_counts();
+        const auto counts = Observe(pass);
         EXPECT_EQ(counts.gpu, gpu);
         EXPECT_EQ(counts.candidate_slots, tiles.size() * 8192u);
         EXPECT_LE(counts.candidates, tiles.size() * 8192u);
@@ -371,7 +389,7 @@ TEST_F(GroundCoverTest, SaturatedRingRespectsHardBudgetsAndDoesNotBackfillEvicti
         }
         Flat(pass, Tile(1, 1, 4, 0.3f));
         Rebuild(pass, plains, 3, kCamera, FoliagePass::Preparation::Complete);
-        const auto count = pass.observe_counts().instances;
+        const auto count = Observe(pass).instances;
         RecordProperty(gpu ? "gpu_plains" : "cpu_plains", std::to_string(count));
         EXPECT_GE(count, 100000u);
         EXPECT_LE(count, 262144u);

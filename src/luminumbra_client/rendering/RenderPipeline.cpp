@@ -444,8 +444,7 @@ bool RenderPipeline::startup(u32 screen_width,
             if (m_canopy && !ia.drawable())
                 throw std::runtime_error("canopy refused: " + ia.error);
             if (!requested) {
-                glDeleteTextures(1, &ia.albedoTex);
-                glDeleteTextures(1, &ia.normalTex);
+                DeleteImpostorTextures(ia.albedoTex, ia.normalTex);
             } else if (ia.drawable()) {
                 m_treeImpostorAlbedo = ia.albedoTex;
                 m_treeImpostorNormal = ia.normalTex;
@@ -871,8 +870,8 @@ bool RenderPipeline::capture_frame_parity(const Camera& camera,
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
     glDeleteFramebuffers(1, &fboA);
     glDeleteFramebuffers(1, &fboB);
-    glDeleteTextures(1, &texA);
-    glDeleteTextures(1, &texB);
+    const GLuint parityTextures[] = {texA, texB};
+    glDeleteTextures(2, parityTextures);
 
     if (flip.score != 0.0) {
         LUMINUMBRA_CORE_ERROR(
@@ -1052,9 +1051,8 @@ bool RenderPipeline::capture_upscale_seam_parity(const Camera& camera,
     glDeleteFramebuffers(1, &fbo_reference);
     glDeleteFramebuffers(1, &fbo_scale1);
     glDeleteFramebuffers(1, &fbo_scale067);
-    glDeleteTextures(1, &tex_reference);
-    glDeleteTextures(1, &tex_scale1);
-    glDeleteTextures(1, &tex_scale067);
+    const GLuint legTextures[] = {tex_reference, tex_scale1, tex_scale067};
+    glDeleteTextures(3, legTextures);
 
     if (!leg1_passed) {
         LUMINUMBRA_CORE_ERROR(
@@ -3331,8 +3329,8 @@ void RenderPipeline::render_frame(entt::registry& registry,
         sample->gpu_bytes = m_render_registry.allocated_bytes();
         sample->retired = m_chunk_geometry_pool.retired_count();
     }
-    m_foliage_pass->begin_ground_frame();
     m_plant_procgen_pass->begin_plant_frame();
+    m_foliage_pass->begin_ground_frame();
 }
 
 FarReplayCamera RenderPipeline::replay_camera(const Camera& camera) const {
