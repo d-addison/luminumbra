@@ -8,6 +8,7 @@
 #include <array>
 #include <cmath>
 #include <numeric>
+#include <utility>
 
 namespace {
 using namespace Luminumbra::Client::PropAudio;
@@ -25,7 +26,7 @@ PartSound Fixture(std::string id, float hz) {
     sound.part_id = "part";
     sound.surface_id = "surface";
     sound.sound_id = "sound";
-    sound.material_id = id;
+    sound.material_id = std::move(id);
     sound.revision = 8;
     for (Layer layer : required) {
         sound.layers.emplace(layer, Recipe{480, 128, 0.5f, 1, 0.25f, hz, "missing", false});
@@ -262,7 +263,8 @@ TEST(MaterialContactMix, DrivePhaseJamCoastAndQuietRest) {
     for (Layer layer : {Layer::Wind, Layer::Drip, Layer::Field, Layer::Fire}) {
         EXPECT_FALSE(Bed(sound, base, {}, 0, layer, 0));
         const auto bed = Bed(sound, base, {}, 0, layer, 1);
-        ASSERT_TRUE(bed);
+        if (!bed.has_value())
+            FAIL() << "no bed for layer " << static_cast<int>(layer);
         EXPECT_GT(Energy(*bed), 0);
         std::array<float, 482> stem{};
         MixDry({&*bed, 1}, 0, stem);
