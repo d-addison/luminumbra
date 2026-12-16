@@ -4401,6 +4401,10 @@ add_test(NAME RawGlCallBudget COMMAND "${Python3_EXECUTABLE}" -I -B
     ${CMAKE_SOURCE_DIR}/tools/ci/check_raw_gl.py)
 add_test(NAME RawGlCallBudgetFixtures COMMAND "${Python3_EXECUTABLE}" -I -B
     ${CMAKE_SOURCE_DIR}/tools/ci/test_check_raw_gl.py)
+add_test(NAME LiteralArraySizes COMMAND "${Python3_EXECUTABLE}" -I -B
+    ${CMAKE_SOURCE_DIR}/tools/ci/check_literal_arrays.py)
+add_test(NAME LiteralArraySizeFixtures COMMAND "${Python3_EXECUTABLE}" -I -B
+    ${CMAKE_SOURCE_DIR}/tools/ci/test_check_literal_arrays.py)
 add_test(NAME ShaderCompilePython COMMAND "${Python3_EXECUTABLE}" -I -B
     ${CMAKE_SOURCE_DIR}/tools/ci/test_compile_shaders.py)
 add_test(NAME GladReproducibleContract COMMAND "${Python3_EXECUTABLE}" -I -B
