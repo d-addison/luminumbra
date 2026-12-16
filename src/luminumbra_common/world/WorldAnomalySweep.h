@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -37,6 +38,8 @@ struct SweepOptions {
     double buried_tolerance_m = 0.75;
     double thin_roof_threshold_m = 1.0;
     double lod_seam_tolerance_m = 0.25;
+    // Keep a regression pool fixed across builds without changing the world's seed.
+    std::optional<int> sampling_seed = std::nullopt;
 };
 
 struct SweepProp {
@@ -88,6 +91,7 @@ struct SweepSample {
     double x = 0, z = 0;
     double radius_m = 0;
     double depth_m = 0;
+    double camera_ground_m = 0; // terrain at a LOD camera, independent of the probed seam
 };
 
 struct SweepClassResult {
@@ -116,7 +120,6 @@ struct SweepSkip {
 
 struct SweepReport {
     SweepOptions options;
-    int sampling_seed = 0;
     std::vector<SweepClassResult> classes;
     std::vector<SweepFinding> findings;
     std::vector<SweepSkip> skipped_classes;

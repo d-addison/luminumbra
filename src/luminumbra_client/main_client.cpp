@@ -2017,6 +2017,8 @@ int main(int argc, char* argv[]) {
             return 2;
         }
     }
+    std::string scene_world_seed = traversal ? std::to_string(traversal->seed) : "424242";
+    std::string scene_preset_hash;
     // --scene-config <json>: compose a full scene to match a reference, then capture.
     if (const std::string sc = GetCommandLineOption(argc, argv, "--scene-config", "");
         !sc.empty()) {
@@ -2024,6 +2026,22 @@ int main(int argc, char* argv[]) {
             std::ifstream f(sc);
             nlohmann::json j;
             f >> j;
+            // Sweep captures replay the measured world. Leave scenario and benchmark
+            // identities under their existing owners.
+            if (j.contains("world_seed")) {
+                const auto& seed = j.at("world_seed");
+                if (!seed.is_number_unsigned() || seed.get<std::uint64_t>() > 2147483615 ||
+                    !j.contains("preset_content_hash") ||
+                    !j.at("preset_content_hash").is_string() || j.at("preset_content_hash") == "" ||
+                    !scenario_config.auto_create_world || scenario_config.active() ||
+                    !g_app.capture.render_benchmark_path.empty() ||
+                    HasCommandLineOption(argc, argv, "--load-world")) {
+                    LUMINUMBRA_CORE_ERROR("Invalid world identity or conflicting scene mode");
+                    return 2;
+                }
+                scene_world_seed = std::to_string(seed.get<int>());
+                scene_preset_hash = j.at("preset_content_hash").get<std::string>();
+            }
             g_app.capture.scene_active = true;
             if (j.contains("camera")) {
                 const auto& c = j["camera"];
@@ -2084,6 +2102,8 @@ int main(int argc, char* argv[]) {
                 g_app.capture.timelapse_dir.string());
         } catch (const std::exception& e) {
             LUMINUMBRA_CORE_ERROR("Scene-config parse failed: {}", e.what());
+            if (!scene_preset_hash.empty())
+                return 2;
         }
     }
 
@@ -3381,7 +3401,14 @@ int main(int argc, char* argv[]) {
             return;
         }
         wait_for_world_entry_readers();
-        const bool created = gameSession->CreateWorld(name, seed, worldType, customPtr);
+        const bool created = gameSession->CreateWorld(
+            name,
+            seed,
+            worldType,
+            customPtr,
+            scene_preset_hash.empty() ? Luminumbra::world::TerrainPresetUse::NewWorld
+                                      : Luminumbra::world::TerrainPresetUse::Historical,
+            scene_preset_hash);
         finish_world_replacement();
         if (!created) {
             refuse_world_entry("Could not create this world. Check the save location and preset.");
@@ -4356,10 +4383,7 @@ int main(int argc, char* argv[]) {
     } else if (scenario_config.auto_create_world ||
                HasCommandLineFlag(argc, argv, "--auto-create-world") ||
                runtime_boot_recorder.enabled()) {
-        start_world_creation("Automated Test World",
-                             traversal ? std::to_string(traversal->seed) : "424242",
-                             scenario_world_type,
-                             {});
+        start_world_creation("Automated Test World", scene_world_seed, scenario_world_type, {});
     }
 
     if (DeveloperUiAllowed(g_app) && worldgenGraphAtBoot)

@@ -1063,7 +1063,9 @@ def aggregate_invalid_expression(producer):
     expression = ("needs.changes.result != 'success' || "
                   f"(needs.{producer}.result != 'success' && needs.{producer}.result != 'skipped')")
     if producer == "linux":
-        expression += " || needs.python-contracts.result != 'success'"
+        expression += (" || needs.python-contracts.result != 'success' || "
+                       "(needs.anomaly-sweep.result != 'success' && "
+                       "(needs.anomaly-sweep.result != 'skipped' || needs.changes.outputs.needs_cpp != 'false'))")
     if producer == "windows-msvc":
         expression += " || (needs.windows-msvc-python-contracts.result != 'success' && needs.windows-msvc-python-contracts.result != 'skipped')"
     if producer == "asan-shard":
@@ -1088,6 +1090,7 @@ def evaluate_condition(expression, dependencies, *, cancelled=False, failed=None
                                lambda match: repr(status[match[1]]), expression)
     expression = re.sub(r"needs\.([\w-]+)\.result",
                         lambda match: repr(dependencies[match[1]]), expression)
+    expression = expression.replace("needs.changes.outputs.needs_cpp", repr("true"))
     expression = expression.replace("github.event_name", repr("pull_request"))
     expression = re.sub(r"!(?!=)", "not ", expression)
     expression = expression.replace("== false", "== False").replace("&&", " and ").replace("||", " or ")
@@ -2498,10 +2501,11 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
             "linux-gcc-build-2": "29771dacf7c588431c3023b5e4d9e49daefbd90c9d9d6700544b0015603daf0f",
             "linux-gcc-build-3": "a6e79b3e08322a833c24b4aef92d05ebabef308fc5d174c743e2803e5d7c0c0f",
             "linux-gcc-build-4": "a26c04d89602aa989f405ad25882264780f16c120f79c2bce6d3aa83ceef2d50",
-            "linux": "03a1a51ad503571fa69ca1d5f2e82239529ab07e9b90715670504d89d8a28a76",
+            "linux": "d54cc95915dcc8988a9d9d36517af0fa8cc2b08673fc5c827235827d5952c34d",
+            "anomaly-sweep": "16867a2130cf5cecb95c76398e2190beb058d2747691e48e2090f4c6eda1968b",
             "gns-compile-probe": "575722fb974bf4b37654b7a243ede0ce6bf87d056aa8c1f43fa96498a407190e",
             "diligent-rhi": "2ba89e875e28d6a821ed465ee93304c7f0a84004d2d8ed16a492d24481c82521",
-            "linux-result": "bad9fdbe391c7f330f54191aa4e6d6771852d66ffcb0ea1f885ba4f9352aaa7d",
+            "linux-result": "63445e284b87ea7ae3a7a8d09a55c6044ec995755b56d1e470a1068f725ba39a",
             "lint": "3650ef9db8a0b1f296fa4f85cf09dd4dc268244caf704c6cca85fc031065a14e",
             "tidy-shard": "fc5449c5e0c3d2f774aedba59a6e57aa7185d02caf5007bb33e7787673c95ad2",
             "tidy": "9c7e37ba07488aefd7232a216a927229f1a0a7b83820f4439187f1972f057ad8",
@@ -2647,7 +2651,7 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
                 self.assertEqual(value(job, "needs", 4),
                                  "[changes, fast-lane, asan-shard]" if job_id == "asan" else
                                  "[changes, fast-lane]" if job_id == "asan-shard" else
-                                 "[changes, linux, python-contracts]" if job_id == "linux-result" else
+                                 "[changes, linux, python-contracts, anomaly-sweep]" if job_id == "linux-result" else
                                  "[changes, linux-gcc-build-4]" if job_id == "linux" else
                                  f"[changes, {job_id.removesuffix('-result')}]" if job_id.endswith("-result") else "changes")
                 condition = ("!cancelled() || " + aggregate_invalid_expression(
@@ -2979,6 +2983,28 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
                     "github.event_name": event, "github.base_ref": base, "matrix.shard": shard})
                 self.assertEqual(actual, 120 if event == "pull_request" and base == "main" else 60)
 
+    def test_world_anomaly_shards_compare_raw_reports_and_gate_every_seed(self):
+        ci = jobs(self.workflows["ci.yml"])
+        self.assertIn("anomaly-sweep", ci)
+        sweep = ci["anomaly-sweep"]
+        self.assertEqual(value(sweep, "needs", 4), "[changes, linux]")
+        self.assertEqual(value(sweep, "fail-fast", 6), "false")
+        self.assertEqual(value(sweep, "seed", 8), "[66, 145, 153]")
+        self.assertIn('--seed "$SEED" --sampling-seed "$SEED" --samples-per-class 1', sweep)
+        self.assertNotIn("continue-on-error", sweep)
+        binary = "world-anomaly-tool-${{ github.sha }}-${{ github.run_id }}"
+        self.assertIn("name: " + binary, ci["linux"])
+        self.assertIn("name: " + binary, sweep)
+        self.assertIn('cmp "$report" "$repeat"', sweep)
+        self.assertIn("tools/world_anomaly_report.py", sweep)
+        self.assertIn("--fail-on-findings", sweep)
+        upload = steps(sweep)[-1]
+        self.assertIn("always()", value(upload, "if", 8))
+        self.assertIn("actions/upload-artifact@", upload)
+        self.assertIn("${{ matrix.seed }}", value(upload, "name", 10))
+        self.assertEqual(value(upload, "if-no-files-found", 10), "error")
+        self.assertIn("anomaly-sweep", value(ci["linux-result"], "needs", 4))
+
     def test_linux_gcc_qualification_uses_staged_build_targets_and_two_test_shards(self):
         ci = jobs(self.workflows["ci.yml"])
         linux, aggregate = ci["linux"], ci["linux-result"]
@@ -3103,7 +3129,7 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
                 self.assertEqual(windows_condition(value(aggregate, "if", 4)),
                                  "${{ (!cancelled() || " + aggregate_invalid_expression(job_id) + ") }}" if job_id.startswith("windows-") else
                                  ci_event_condition("!cancelled() || " + aggregate_invalid_expression(job_id)))
-                self.assertEqual(value(aggregate, "needs", 4), "[changes, linux, python-contracts]" if job_id == "linux" else
+                self.assertEqual(value(aggregate, "needs", 4), "[changes, linux, python-contracts, anomaly-sweep]" if job_id == "linux" else
                                  "[changes, windows-msvc, windows-msvc-python-contracts]" if job_id == "windows-msvc" else f"[changes, {job_id}]")
                 self.assertEqual(value(aggregate, "timeout-minutes", 4), "5")
                 self.assertEqual(self.workflows["windows-build.yml" if job_id.startswith("windows-") else "ci.yml"].count("    name: " + title + "\n"), 1)
@@ -3860,6 +3886,7 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
                     dependencies = {"changes": classification, producer: result}
                     if producer == "linux":
                         dependencies["python-contracts"] = "success"
+                        dependencies["anomaly-sweep"] = "success"
                     if producer == "windows-msvc":
                         dependencies["windows-msvc-python-contracts"] = "success"
                     if producer == "asan-shard":
@@ -3887,6 +3914,7 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
                 dependencies = {"changes": "success", producer: result}
                 if producer == "linux":
                     dependencies["python-contracts"] = "success"
+                    dependencies["anomaly-sweep"] = "success"
                 if producer == "windows-msvc":
                     dependencies["windows-msvc-python-contracts"] = "success"
                 if producer == "asan-shard":
@@ -4140,7 +4168,7 @@ class WorkflowRequiredAggregatePolicyTests(WorkflowPolicyFixture, unittest.TestC
             aggregate = jobs(self.workflows[filename])[job_id]
             self.assertEqual(value(aggregate, "needs", 4),
                              "[changes, fast-lane, asan-shard]" if shard_id == "asan-shard"
-                             else "[changes, linux, python-contracts]" if shard_id == "linux"
+                             else "[changes, linux, python-contracts, anomaly-sweep]" if shard_id == "linux"
                              else "[changes, windows-msvc, windows-msvc-python-contracts]" if shard_id == "windows-msvc"
                              else f"[changes, {shard_id}]")
             self.assertIsNone(value(aggregate, "continue-on-error", 4))
@@ -4184,6 +4212,7 @@ class WorkflowRequiredAggregatePolicyTests(WorkflowPolicyFixture, unittest.TestC
         for key, item in (("needs.changes.result", changes), (f"needs.{shard_id}.result", shard),
                           ("needs.fast-lane.result", "success"),
                           ("needs.python-contracts.result", "success"),
+                          ("needs.anomaly-sweep.result", "success"), ("needs.changes.outputs.needs_cpp", "true"),
                           ("needs.windows-msvc-python-contracts.result", "success"),
                           ("github.event_name", event), ("github.event.pull_request.draft", False)):
             rendered = rendered.replace(key, repr(item))
@@ -4618,7 +4647,7 @@ class WorkflowBaseEditPolicyTests(unittest.TestCase):
             "needs.changes.outputs.needs_cpp": cpp,
             "needs.changes.outputs.needs_python": "false",
             **{f"needs.{job}.result": result for job in (
-                "changes", "linux", "python-contracts", "windows-msvc", "windows-ucrt64", "tidy-shard")},
+                "changes", "linux", "python-contracts", "anomaly-sweep", "windows-msvc", "windows-ucrt64", "tidy-shard")},
         }
 
     @staticmethod
