@@ -78,8 +78,8 @@ def benchmark_observation_frames(warmup, measured, runtime_boot=0, reloads=0):
 
 
 def admit_cell(cell):
-    # These builders emit schema v3, whose v1 traversal reserves all 18000
-    # measured frames and cannot reload. Scripted v2 workloads require v4.
+    # Conservatively reserve the full traversal window. Neither canonical
+    # scripted workload reloads.
     return benchmark_observation_frames(cell['warmup_frames'],
                                         cell['measured_frames']
                                         if cell['kind'] == 'fixed_view' else MAX_BENCHMARK_FRAMES)
@@ -447,8 +447,12 @@ def cell_metadata(cell):
         'target_ms', 'profile', 'resolution_scale', 'display', 'width', 'height', 'refresh_hz')}
 
 
+def scripted_kind(cell):
+    return {'cave-walk': 'cave', 'edited-world-tour': 'edit'}.get(cell['workload'])
+
+
 def traversal_snapshot(cell, root):
-    """Check the exact bytes that would be staged for the v3 client and checker."""
+    """Check the exact bytes that would be staged for the client and checker."""
     with (Path(root) / cell['script']).open('rb') as source:
         payload = source.read(TRAVERSAL_MAX_BYTES + 1)
     if len(payload) > TRAVERSAL_MAX_BYTES:
@@ -460,8 +464,11 @@ def traversal_snapshot(cell, root):
         manifest = render_contract.traversal_manifest(payload.decode('utf-8'))
     except ValueError as error:
         return None, digest, f'invalid traversal: {error}'
-    if 'point_ticks' in manifest:
-        return None, digest, 'scripted traversal requires v4'
+    kind = scripted_kind(cell)
+    if kind != manifest.get('kind'):
+        return None, digest, 'traversal kind mismatch (scripted traversal requires v4)'
+    if kind and 'commit_and_bake' not in manifest:
+        return None, digest, 'missing measured commit and bake checkpoint'
     return payload, digest, None
 
 
@@ -495,12 +502,18 @@ def _require_ready(cell, root):
         raise MatrixError(f"cell {cell['id']!r} is not ready: {reason}")
 
 
-def build_command(cell, *, client, artifact, root):
+def build_command(cell, *, client, artifact, root, recording=False):
     """Return the exact render-benchmark client argv for a ready cell."""
     admit_cell(cell)
-    _require_ready(cell, root)
+    if recording and cell['kind'] == 'fixed_view':
+        _validate_pose(cell['pose'], cell['workload'])
+        if cell.get('pose_source') is not None:
+            _validate_pose_source(cell['pose_source'], cell['pose'], cell['workload'], root)
+    else:
+        _require_ready(cell, root)
     command = [str(client), '--no-audio', '--no-menu-backdrop', HIDDEN_WINDOW_FLAG,
-               '--render-benchmark', str(artifact), '--render-benchmark-schema', 'v3',
+               '--render-benchmark', str(artifact), '--render-benchmark-schema',
+               'v4' if scripted_kind(cell) else 'v3',
                '--capture-size', f"{cell['width']}x{cell['height']}",
                '--perf-profile', cell['profile'],
                '--render-benchmark-warmup', str(cell['warmup_frames'])]
@@ -524,7 +537,7 @@ def checker_command(cell, *, artifact, verdict, qualified_renderer, root, python
                '--profile', cell['profile'],
                f"--width={cell['width']}", f"--height={cell['height']}",
                f"--warmup-frames={cell['warmup_frames']}",
-               '--workload-kind', cell['kind']]
+               '--workload-kind', scripted_kind(cell) or cell['kind']]
     if cell['kind'] == 'fixed_view':
         pose = cell['pose']
         # nargs=3 cannot use --position=value. Expand exponents to decimals so
@@ -537,4 +550,6 @@ def checker_command(cell, *, artifact, verdict, qualified_renderer, root, python
                     '--require-geometry', '--require-settled']
     else:
         command += ['--traversal', str(Path(root) / cell['script'])]
+    if scripted_kind(cell):
+        return command + ['--require-checkpoint']
     return command + ['--enforce-floor', '--verdict-out', str(verdict)]

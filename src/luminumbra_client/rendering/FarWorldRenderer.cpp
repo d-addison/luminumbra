@@ -38,6 +38,21 @@
 namespace Luminumbra::Rendering {
 using namespace World;
 
+namespace {
+// Round the camera once on a common binary grid. Rounding each (origin - eye)
+// independently can give neighbouring tiles different low bits at the same
+// border after the shader adds the local position. Binary32 holds 24 bits:
+// X/Z reach 32768 m (outer radius plus a tile fits), Y reaches 131072 m
+// (including the largest encodable vertical span). All decoded steps are
+// multiples of these units. Only rasterisation and its CPU coverage mirror
+// use this camera, with errors <= 1/1024 m horizontally and 1/256 m vertically.
+std::array<double, 3> FarDrawCamera(const std::array<double, 3>& eye) noexcept {
+    return {std::round(eye[0] * 512) / 512,
+            std::round(eye[1] * 128) / 128,
+            std::round(eye[2] * 512) / 512};
+}
+} // namespace
+
 void FarWorldTerrainCoverage::Clear() noexcept {
     for (auto& tier : entries_)
         for (auto& entry : tier)
@@ -46,7 +61,7 @@ void FarWorldTerrainCoverage::Clear() noexcept {
 
 void FarWorldTerrainCoverage::Begin(const std::array<double, 3>& camera) noexcept {
     Clear();
-    camera_ = camera;
+    camera_ = FarDrawCamera(camera);
 }
 
 void FarWorldTerrainCoverage::RecordSubmitted(const FarVolumeDrawRecord& record) noexcept {
@@ -824,12 +839,13 @@ bool MakeFarWorldDrawCommand(const FarVolumeDrawRecord& record,
     candidate.diagnostic_identity = record.identity;
     candidate.diagnostic_span = {record.request.span.min_y, record.request.span.max_y};
     candidate.diagnostic_water_indices = record.water_indices;
+    const auto draw_camera = FarDrawCamera(camera);
     for (std::size_t i = 0; i < origin.size(); ++i) {
         if (!std::isfinite(camera[i]) ||
             std::abs(origin[i]) > kFarVolumeExactCoordinateLimitMeters ||
             std::abs(camera[i]) > kFarWantedCameraLimitMeters)
             return false;
-        candidate.relative_origin[i] = static_cast<float>(origin[i] - camera[i]);
+        candidate.relative_origin[i] = static_cast<float>(origin[i] - draw_camera[i]);
         candidate.world_origin[i] = static_cast<float>(origin[i]);
     }
     FarWorldCellOrigin cell_origin;

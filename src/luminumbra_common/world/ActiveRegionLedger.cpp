@@ -1019,6 +1019,18 @@ bool ActiveRegionLedger::bind_creature_content(std::string_view content) {
     return false;
 }
 
+void ActiveRegionLedger::adopt_frozen_projection(const DurableDigest& digest) {
+    if (m_legacyFrozenDigests.empty())
+        return;
+    auto candidate = *this;
+    for (const auto key : m_legacyFrozenDigests)
+        candidate.m_records.at(key).frozen_digest = digest(key);
+    candidate.m_legacyFrozenDigests.clear();
+    // The declaration must still fit within the existing ledger envelope.
+    (void)candidate.encode();
+    *this = std::move(candidate);
+}
+
 std::string ActiveRegionLedger::canonical_bytes() const {
     if (m_records.empty() && m_nextPersistentId == 1 && m_creatureContent.empty())
         return {};
@@ -1401,7 +1413,7 @@ bool ActiveRegionLedger::decode(std::string_view bytes,
         }
         // An envelope without a projection TLV preserves historical digests verbatim, even
         // when allocator, completed work, energy ages or water debt require version 3. Do not
-        // label them projection 2 until each has been recomputed at a later freeze or evicted.
+        // label them projection 2 until cold adoption or a later freeze has rebuilt them.
         // Also refuses alternate encodings (negative zero, reserved bytes).
         auto canonical = result.encode();
         if (version == 2 && canonical[4] == 3) {
