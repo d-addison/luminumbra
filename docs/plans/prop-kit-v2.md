@@ -39,8 +39,8 @@ Native timing and measurement evidence belong to v0.8.0.
   for roughly 13 kits including ten culture sets of about 22 objects each,
   food, medical and shared sets, plus fauna, about 280 objects in total.
   Counts below are starting engineering limits except where identified as
-  owner requirements. The [remaining choices](@ref prop-open) concern game
-  policy and rollout. They do not block the producer contract.
+  owner requirements. The [owner decisions](@ref prop-open) on game
+  policy and rollout do not change the producer contract.
 
 ## Engineering evidence {#prop-evidence}
 
@@ -1314,13 +1314,13 @@ catalogue proof. Track native performance separately at v0.8.0.
 | A mod changes physics through a cosmetic field | Compare authority projections, require tier and capability matches and refuse any undeclared dependency. |
 | Passing isolated budgets hides aggregate overflow | Charge shared limits once and rerun the continuous route with all consumers active before increasing variety. |
 
-## Open owner decisions {#prop-open}
+## Owner decisions {#prop-open}
 
-The following game policies are independent of the fixed producer answers.
-Use the recommendations in provisional test fixtures only.
+The owner has decided these game policies, which are independent of the
+fixed producer answers.
 
-| Decision | Options | Recommendation |
-| --- | --- | --- |
-| Who can authorize a terrain cut on a shared build? | Builder only, build-group permission, or any permitted destroyer. | Build-group permission. Keep the explicit cut grant separate so ordinary break permission cannot silently alter a shared foundation. |
-| How long should ordinary loose salvage remain claimable? | Until collected, expire after a game-defined number of active ticks, or reclaim at a settlement depot. | Until collected for the first village. Measure persistent counts before enabling cleanup. Never expire owned, occupied or supporting items. |
-| How should an existing supported prop-free world opt in? | New worlds only, explicit import into a copied save, or approved placement in unexplored regions only. | New worlds only for the first slice. Preserve the original reader. Qualify a copy-and-verify migration separately if requested. |
+| Decision | Ruling |
+| --- | --- |
+| Who can authorize a terrain cut on a shared build? | Build-group permission. The explicit cut grant stays separate from ordinary break permission, so breaking things cannot silently alter a shared foundation. |
+| How long does ordinary loose salvage remain claimable? | Until collected. Salvage that is left untouched for a long time becomes a target for AI scavengers, and the flow is conserved. Scavengers carry items into their inventories or settlement stock, and those items resurface later as trade, loot or crafted goods. Nothing is created from nothing, so every item stays traceable and deterministic. Owned, occupied or supporting items are never scavenged. Measure persistent counts before tuning the age threshold. |
+| How does an existing prop-free world opt in? | New worlds only for the first slice. Preserve the original reader. Qualify a copy-and-verify migration separately if it is requested later. |

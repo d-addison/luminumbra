@@ -264,7 +264,10 @@ public:
     // Site identity travels with the emitter through spray compaction. Unbound
     // standalone emitters retain their authored intensity; missing bound sites
     // stop spawning. Existing particles retain their remaining lifetime.
-    void set_waterfall_live_factors(std::span<const float> live_factors);
+    // The landing displacement moves future spray only. Descriptors retain
+    // their deterministic generated origin.
+    void set_waterfall_live_factors(std::span<const float> live_factors,
+                                    std::span<const float> landing_offsets = {});
 
     // per-frame WIND velocity (world-space; horizontal XZ carried in
     // x/z, y usually 0) sampled by the client from the  wind field / replicated
@@ -292,6 +295,11 @@ public:
     // the determinism gate can assert the derivation independently.
     static uint64_t
     derive_emitter_seed(uint64_t world_seed, uint64_t world_tick, uint32_t emitter_id);
+
+    // The one blend state shared by every emitter in the instanced draw. The
+    // fragment stage writes premultiplied colour and selects coverage through
+    // u_alphaBlendBatch; ambient dust scales the float lit target behind it.
+    static void apply_blend_state();
 
     // Advances  particle motion by dt and refills the persistent
     // mapping for this frame. Spawn counts use the deterministic per-emitter
@@ -322,6 +330,7 @@ private:
         double spawn_accumulator = 0.0; // fractional particles carried frame to frame
         uint64_t rng_state = 0;         // xorshift state, render-only
         float spawn_scale = 1.0f;       // live presentation intensity, not authored data
+        float landing_offset_y = 0.0f;
         bool precip_may_have_particles = false;
         bool waterfall_spray = false;
         std::size_t waterfall_site = kInvalidEmitter;

@@ -3,8 +3,6 @@
 #include "../FrameBufferObject.h"
 #include "../RenderContext.h"
 
-#include <glad/glad.h>
-
 #include <filesystem>
 #include <memory>
 #include <string>
@@ -26,7 +24,7 @@ class RenderResourceRegistry;
 class LightingPass {
 public:
     struct CallerState {
-        GLboolean depth_test_enabled = GL_FALSE;
+        bool depth_test_enabled = false;
         static CallerState QueryExternal();
     };
     LightingPass();
@@ -43,7 +41,7 @@ public:
     std::filesystem::path m_root_path;
     // the lighting FBO (HDR color attachment + depth
     // renderbuffer) and the standalone opaque-color copy are REGISTRY-OWNED. The
-    // lightning scene-copy scratch (m_lightning_scene_copy) stays pass-owned - it
+    // lightning scene-copy scratch (m_lightning_scene_copy) uses the same registry. It
     // is a lazily-sized strike-only scratch, not created here. The
     // FrameBufferObject struct caches the owned ids so every reader is unchanged.
     void init_lighting_fbo(RenderResourceRegistry& registry, u32 width, u32 height);
@@ -109,10 +107,13 @@ private:
     std::unique_ptr<UniformNames> m_uniform_names;
     FrameBufferObject m_lighting_fbo;
     bool m_depth_copied_from_gbuffer = false;
+    Rhi::TextureHandle m_brdf{};
     u32 m_environment_brdf = 0; // registry-owned; independent of framebuffer size
     std::unique_ptr<Shader> m_lighting_shader;
     std::unique_ptr<Shader> m_contribution_shader;
-    unsigned int m_contribution_source_program = 0;
+    RenderResourceRegistry* m_registry = nullptr;
+    Rhi::ProgramHandle m_contribution_source_program{};
+    Rhi::TextureHandle m_contribution{};
     unsigned int m_contribution_texture = 0;
     unsigned int m_contribution_width = 0;
     unsigned int m_contribution_height = 0;
@@ -128,7 +129,7 @@ private:
     void build_lightning_overlay_shader();
     // Scratch texture holding a copy of the composited scene the overlay reads
     // (additive over the current lighting FBO color). Sized to the framebuffer.
-    unsigned int m_lightning_scene_copy = 0;
+    Rhi::TextureHandle m_lightning_scene_copy{};
     int m_lightning_copy_w = 0;
     int m_lightning_copy_h = 0;
 };

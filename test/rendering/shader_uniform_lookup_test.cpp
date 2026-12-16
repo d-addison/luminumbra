@@ -1,5 +1,6 @@
 #include "rendering/Shader.h"
 
+#include <glad/glad.h>
 #include <gtest/gtest.h>
 
 #include <algorithm>

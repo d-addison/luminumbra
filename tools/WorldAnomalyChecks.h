@@ -1,7 +1,6 @@
 #pragma once
 
 #include "world/WorldAnomalySweep.h"
-#include <optional>
 
 namespace Luminumbra {
 class Chunk;
@@ -13,8 +12,7 @@ namespace WorldAnomalySweepTool {
 using GenerateChunk = std::function<void(Chunk&)>;
 world::SweepReport RunVoxelSweep(world::SweepSource source,
                                  const world::SweepOptions& options,
-                                 const GenerateChunk& generate,
-                                 std::optional<int> sampling_seed = std::nullopt);
+                                 const GenerateChunk& generate);
 std::string VoxelSweepJson(const world::SweepReport& report, const std::string& preset_hash);
 
 } // namespace WorldAnomalySweepTool

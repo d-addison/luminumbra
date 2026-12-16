@@ -70,6 +70,7 @@ ALLOWLIST = {
     "src/luminumbra_client/debug/DeveloperWidgetRegistry.cpp": _DEVELOPER_VARIANTS,
     "src/luminumbra_client/rendering/PassShaderLayouts.cpp": _REFLECTION_VARIANTS,
     "src/luminumbra_client/rendering/ShaderReflection.cpp": _REFLECTION_VARIANTS,
+    "src/luminumbra_client/rendering/rhi/gl/ShaderReflection.cpp": _REFLECTION_VARIANTS,
     "src/luminumbra_client/rendering/CaptureHooks.cpp": (
         frozenset({"capture_sdk_trigger_test", "render_capture_test"}),
         "Render capture adds LUMINUMBRA_SOURCE_ROOT, first-party policy and GL "

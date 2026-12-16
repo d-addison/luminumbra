@@ -1,12 +1,13 @@
 #pragma once
 
 #include "../AsyncReadbackRing.h"
-#include "../AttributedGl.h"
+#include "../BenchmarkGpuQueries.h"
 #include "../FoliageCountObservation.h"
 #include "../FoliageEvidence.h"
 #include "../FoliageGroundWork.h"
 #include "../FoliageSurfaceSlots.h"
 #include "../RenderContext.h"
+#include "../rhi/Program.h"
 #include "app/FrameAttribution.h"
 #include "app/RenderMeasurement.h"
 
@@ -28,14 +29,13 @@ class JobSystem;
 
 namespace Luminumbra::Rendering {
 
-struct GlBenchmarkTimestamps;
 // Borrowed query ids and issued flag belong to the pipeline's current ring slot.
 // The benchmark ring retains its own originating-frame bookkeeping.
 struct GpuPassTimer {
-    std::uint32_t begin_query = 0;
-    std::uint32_t end_query = 0;
+    Rhi::TimestampHandle begin_query;
+    Rhi::TimestampHandle end_query;
     bool* issued = nullptr;
-    Client::Measurement::GpuQueryRing<GlBenchmarkTimestamps>* benchmark = nullptr;
+    BenchmarkGpuQueries* benchmark = nullptr;
     std::size_t pass = 0;
 
     void begin() const;
@@ -593,8 +593,8 @@ private:
     std::unique_ptr<EvidenceQueries> m_evidence_queries;
     std::array<std::size_t, 2> m_phase_query_counts{};
     std::size_t m_last_draw_calls = 0;
-    AttributedGl::Program m_compute_prog{};
-    AttributedGl::Program m_prefix_prog{};
+    Rhi::Program m_compute_prog{};
+    Rhi::Program m_prefix_prog{};
     struct ScatterUniforms {
         int chunk_count = -1;
         int archetype_count = -1;

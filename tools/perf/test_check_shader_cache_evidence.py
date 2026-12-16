@@ -367,10 +367,11 @@ class ShaderCacheEvidenceTest(unittest.TestCase):
                          + re.escape(DONE) + r'"\);\s+return exit_code;\n}\s*$')
         self.assertEqual(client.count('teardown_client(mark_shutdown,'), 1)
         shader = (ROOT / 'src/luminumbra_client/rendering/Shader.cpp').read_text(encoding='utf-8')
+        shader += (ROOT / 'src/luminumbra_client/rendering/rhi/gl/ProgramBinaryCache.cpp').read_text(encoding='utf-8')
         for token in ('ClassifyUnavailable(', 'NoteSessionAvailable(count)',
                       'NoteSessionUnavailable(reason, last_count)', 'logged.test_and_set(',
                       'LUMINUMBRA_CORE_WARN("[shader-cache] unavailable',
-                      'LUMINUMBRA_CORE_INFO("{}", BinaryCache::FormatSummaryLine('):
+                      'LUMINUMBRA_CORE_INFO("{}", ProgramBinaryCache::FormatSummaryLine('):
             self.assertIn(re.sub(r'\s+', '', token), re.sub(r'\s+', '', shader))
         for reason in ('ZeroLength', 'TooLarge', 'ShortWrite', 'UnlistedFormat', 'WriteFailed', 'Exception'):
             self.assertIn('RecordStoreSkip(BinaryCache::StoreSkipReason::' + reason + ')', shader)

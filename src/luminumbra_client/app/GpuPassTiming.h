@@ -322,7 +322,7 @@ private:
     }
     struct Slot {
         // End sentinel, pass endpoints, then the independent frame-begin query.
-        std::array<std::uint32_t, 2 + 2 * kAttributedPassCount> queries{};
+        std::array<typename Backend::Query, 2 + 2 * kAttributedPassCount> queries{};
         GpuPassTimingFrame frame;
         std::array<typename Clock::time_point, kAttributedPassCount> start{};
         std::array<bool, kAttributedPassCount> begun{}, ended{}, repeated{};
@@ -379,9 +379,8 @@ inline void write_gpu_pass_timing_csv_row(std::ostream& output, const GpuPassTim
             output << "not_instrumented";
         else if (frame.status != GpuPassTimingStatus::Ok)
             output << "unavailable";
-        else if (frame.ms[pass].has_value() && std::isfinite(*frame.ms[pass]) &&
-                 *frame.ms[pass] >= 0)
-            write_gpu_pass_timing_number(output, *frame.ms[pass]);
+        else if (const auto& ms = frame.ms[pass]; ms && std::isfinite(*ms) && *ms >= 0)
+            write_gpu_pass_timing_number(output, *ms);
         else
             output << (frame.issued[pass] ? "unavailable" : "not_run");
     }
@@ -397,13 +396,13 @@ inline void write_pass_attribution(std::ostream& out, const GpuPassTimingFrame& 
             out << frame.attribution_frame;
         out << ',' << gpu_pass_timing_status_name(frame.status) << ',' << kAttributedPassNames[pass]
             << ',';
-        if (frame.cpu_ms[pass])
-            write_gpu_pass_timing_number(out, *frame.cpu_ms[pass]);
+        if (const auto& cpu = frame.cpu_ms[pass])
+            write_gpu_pass_timing_number(out, *cpu);
         else
             out << "unavailable";
         out << ',';
-        if (frame.status == GpuPassTimingStatus::Ok && frame.ms[pass])
-            write_gpu_pass_timing_number(out, *frame.ms[pass]);
+        if (const auto& gpu = frame.ms[pass]; frame.status == GpuPassTimingStatus::Ok && gpu)
+            write_gpu_pass_timing_number(out, *gpu);
         else
             out << "unavailable";
         out << '\n';
@@ -415,11 +414,12 @@ public:
     void add(const GpuPassTimingFrame& frame) {
         for (std::size_t pass = 0; pass < kAttributedPassCount; ++pass) {
             auto& stats = passes_[pass];
-            if (frame.cpu_ms[pass])
-                cpu_[pass].add(*frame.cpu_ms[pass], pass);
-            if (frame.status == GpuPassTimingStatus::Ok && frame.ms[pass].has_value() &&
-                std::isfinite(*frame.ms[pass]) && *frame.ms[pass] >= 0) {
-                stats.add(*frame.ms[pass], pass);
+            if (const auto& cpu = frame.cpu_ms[pass])
+                cpu_[pass].add(*cpu, pass);
+            const auto& gpu = frame.ms[pass];
+            if (frame.status == GpuPassTimingStatus::Ok && gpu && std::isfinite(*gpu) &&
+                *gpu >= 0) {
+                stats.add(*gpu, pass);
                 if (gpu_pass_timing_covered(pass) && stats.with_value > kSampleLimit)
                     ++samples_not_stored_;
             } else if (frame.issued[pass]) {

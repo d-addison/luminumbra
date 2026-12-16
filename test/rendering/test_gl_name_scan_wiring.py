@@ -13,7 +13,7 @@ import re
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
-READBACK_RING_HEADER = ROOT / "src/luminumbra_client/rendering/AsyncReadbackRing.h"
+READBACK_RING_HEADER = ROOT / "src/luminumbra_client/rendering/rhi/AsyncReadbackRing.h"
 RENDERING_TESTS = ROOT / "test/rendering"
 SMOKE_TEST = RENDERING_TESTS / "render_smoke_test.cpp"
 
@@ -158,7 +158,7 @@ class ReadbackRingPublicApi(unittest.TestCase):
             backend_buffer_exposure(source, "AsyncReadbackRing"), [],
             "the ring owns its GL buffers; tests reach them through AsyncReadbackRingTestPeer",
         )
-        self.assertIn("friend struct AsyncReadbackRingTestPeer;", mask_cpp(source))
+        self.assertIn("friend struct Rendering::AsyncReadbackRingTestPeer;", mask_cpp(source))
 
 
 if __name__ == "__main__":

@@ -60,9 +60,10 @@ set(CLIENT_INTERNAL_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/player/PlayerController.cpp
 
     # Rendering
-    ${CMAKE_CURRENT_LIST_DIR}/rendering/GpuFrameArena.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/rendering/GpuFrameArena.h
-    ${CMAKE_CURRENT_LIST_DIR}/rendering/AsyncReadbackRing.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/GpuFrameArena.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/Timestamps.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/GpuFrameArena.h
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/AsyncReadbackRing.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/CaptureHooks.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/DiagnosticCapture.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/CaptureManifest.cpp
@@ -90,7 +91,8 @@ set(CLIENT_INTERNAL_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/rendering/FrameScan.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/CaptureVerdict.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/FrameHealth.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/rendering/GlDebugOutput.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/DebugOutput.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/DebugGroups.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/ImpostorBake.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/PixelIo.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/SceneSurvey.cpp
@@ -99,14 +101,21 @@ set(CLIENT_INTERNAL_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/rendering/TerrainCoverageCapture.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/RenderPipeline.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/RenderResourceRegistry.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/ResourceStorage.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/GraphicsDevice.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/Compute.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/DrawResources.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/WaterfallDetect.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/RenderSystem.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/Shader.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/Program.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/ProgramBinaryCache.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/ProgramBinaryCache.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/ShaderSource.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/GBufferTargets.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/static_preview/RenderView.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/ShaderReflection.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/ShaderReflection.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/PassShaderLayouts.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/WorldLoadingVisualizer.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/passes/AerialPass.cpp

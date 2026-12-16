@@ -7,7 +7,11 @@ the owner has approved the specification**. Resolve the
 These are scheduling dependencies, without a new release allocation.
 Neither milestone depends on release of producer assets.
 
-## How to use the plan
+## How to use the plan {#body-plan-use}
+
+For milestone A, assign one coder per [Opus batch](@ref body-a-batches).
+Start with the [three contract briefs](@ref body-a-contracts) and use the
+[owner questions](@ref body-a-rulings) to resolve gaps before activation.
 
 The dependency waves below give the earliest start for each issue. Each
 lane owns one subject across waves. Read the numbered issue dependencies

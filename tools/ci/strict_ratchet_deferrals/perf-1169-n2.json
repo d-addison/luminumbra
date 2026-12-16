@@ -1,0 +1,1 @@
+{"schema": 1, "selection": "89fadc1a71039fe7b77e661e096afc375792b248154ee7f3027a1926d5189016", "reason": "Existing clang-tidy findings in files touched by the shared terrain scans and combined upload visits change; tracked by the strict ratchet and cleared in a follow-up."}
