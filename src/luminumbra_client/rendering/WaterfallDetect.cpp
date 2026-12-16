@@ -1,5 +1,6 @@
 #include "WaterfallDetect.h"
 #include "TerrainAnchor.h"
+#include "WaterfallWater.h"
 #include "luminumbra_common/core/IntegerPrimitives.h"
 #include "luminumbra_common/world/FarLodStore.h"
 
@@ -158,12 +159,15 @@ float LiveWaterFactorAt(const Luminumbra::Systems::SHIELD_WorldSystem& world,
     }
     // "Unknown" (no streamed grid at the crest) must read NEUTRAL, not
     // extinguished — distant sites keep their authored sheets.
-    if (!world.debug_water_grid_at(site.crest.x, site.crest.z)) {
+    const auto cell = LiveWaterCellAt(world, site.crest);
+    if (!cell) {
         return 1.0f;
     }
-    const float surface = world.live_water_surface_at(site.crest.x, site.crest.z);
     const float terrain = world.GetTerrainHeightAt(site.crest.x, site.crest.z);
-    const float depth = surface - terrain;
+    // The water must reach the lip, and a higher neighbouring bed must not
+    // masquerade as water. Excavating the bed still starves the old lip.
+    const float depth =
+        std::min(cell->surface_y - terrain, static_cast<float>(cell->depth_mm) * 0.001f);
     if (full_depth <= 1e-4f)
         return depth > 0.0f ? 1.0f : 0.0f;
     return std::clamp(depth / full_depth, 0.0f, 1.0f);

@@ -4,7 +4,7 @@
 //   (1) DETERMINISM: waterfall SITE DETECTION is a pure function of the
 //       generated world. We build the shipped mountains world (rivers enabled)
 //       at the fixed atlas seed, run DetectWaterfalls TWICE, and assert the
-//       site vectors are byte-identical and the order-preserving site hash is
+//       site fields are byte-identical and the order-preserving site hash is
 //       equal. The per-world cache must return the same set. Two worlds built
 //       from the same seed produce the same key + the same sites. Render-only:
 //       nothing here touches world_hash (it stays d950a6afc12a5cdc).
@@ -25,6 +25,7 @@
 #include <glad/glad.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstring>
 #include <filesystem>
@@ -282,12 +283,41 @@ TEST(WaterfallVisualTest, SiteDetectionDeterministicAndDressed) {
     const std::uint64_t hash_a2 = HashWaterfallSites(sites_a2);
     const std::uint64_t hash_b1 = HashWaterfallSites(sites_b1);
 
-    // Byte-identical across repeated calls on the same world.
+    // Compare every field bit for bit, excluding indeterminate alignment
+    // padding after lake_outlet. The quantized hash omits the terrain anchors.
+    const auto same_site = [](const WaterfallSite& a, const WaterfallSite& b) {
+        const auto floats = [](const WaterfallSite& site) {
+            const auto& upper = site.terrain_anchors[0];
+            const auto& lower = site.terrain_anchors[1];
+            return std::array{site.crest.x,
+                              site.crest.y,
+                              site.crest.z,
+                              site.foot.x,
+                              site.foot.y,
+                              site.foot.z,
+                              site.drop_height,
+                              site.run_length,
+                              site.width,
+                              site.flow_dir.x,
+                              site.flow_dir.y,
+                              site.steepness,
+                              upper.x,
+                              upper.y,
+                              upper.z,
+                              lower.x,
+                              lower.y,
+                              lower.z};
+        };
+        const auto left = floats(a);
+        const auto right = floats(b);
+        return a.lake_outlet == b.lake_outlet &&
+               a.terrain_anchors_known == b.terrain_anchors_known &&
+               std::memcmp(left.data(), right.data(), left.size() * sizeof(float)) == 0;
+    };
     ASSERT_EQ(sites_a1.size(), sites_a2.size());
-    const bool bytes_equal_run =
-        sites_a1.size() == sites_a2.size() &&
-        std::memcmp(sites_a1.data(), sites_a2.data(), sites_a1.size() * sizeof(WaterfallSite)) == 0;
-    EXPECT_TRUE(bytes_equal_run) << "same world -> sites must be byte-identical";
+    const bool bytes_equal_run = std::ranges::equal(sites_a1, sites_a2, same_site) &&
+                                 std::ranges::equal(sites_a1, sites_b1, same_site);
+    EXPECT_TRUE(bytes_equal_run) << "same seed must produce byte-identical site fields";
     EXPECT_EQ(hash_a1, hash_a2);
     // Same seed, separate world -> same sites (the  contract).
     EXPECT_EQ(hash_a1, hash_b1) << "same seed must yield the same sites for every replay";
