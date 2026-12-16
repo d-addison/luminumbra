@@ -10,6 +10,13 @@ namespace Luminumbra::Rendering::Rhi::Gl {
 // Imports are borrowed. Release them before the external owner recycles a name.
 class Resources {
 public:
+    // A UI owner can retain many simultaneous, unnamed instances of the
+    // same resource. Each borrow has its own lifetime, including on resize.
+    template<ResourceKind K>
+    static Handle<K> track(RenderResourceRegistry& registry, u32 object) {
+        return registry.m_imports->insert<K>(object);
+    }
+
     static TextureHandle import_texture(RenderResourceRegistry& registry,
                                         std::string_view name,
                                         u32 object,

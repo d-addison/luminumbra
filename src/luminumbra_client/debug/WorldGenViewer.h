@@ -2,8 +2,8 @@
 
 #include "debug/AuthoringParameters.h"
 #include "luminumbra_common/systems/SHIELD_WorldSystem.h"
+#include "rendering/rhi/PreviewImage.h"
 #include <array>
-#include <glad/glad.h>
 #include <memory>
 #include <string>
 #include <vector>
@@ -89,8 +89,8 @@ private:
     float m_offsetX = 0.0f;
     float m_offsetZ = 0.0f;
     int m_layer = 0;
-    // OpenGL texture for display
-    GLuint m_textureID = 0;
+    // Retained terrain slice for the debug window.
+    Rendering::Rhi::PreviewImage m_image{Rendering::Rhi::PreviewUse::TerrainSlice};
     const int m_textureSize = 192;
     std::vector<unsigned char> m_pixelBuffer;
 };
