@@ -6,6 +6,7 @@
 #include "luminumbra_common/components/SimulationIdentityComponent.h"
 #include "luminumbra_common/containers/ContainerPersistence.h"
 #include "luminumbra_common/core/JobSystem.h"
+#include "luminumbra_common/persistence/WorldSaveService.h"
 
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
@@ -232,6 +233,44 @@ TEST(GameSessionContainerPersistenceTest, SaveRefusesContainerStateThatViolatesI
     const auto save = root.path() / "invalid-save";
     EXPECT_FALSE(session.SaveWorldStateTo(save, nullptr, true));
     EXPECT_FALSE(fs::exists(MemberPath(save)));
+}
+
+TEST(GameSessionContainerPersistenceTest, ContainerStateFeedsTheCompositeWorldHashOnly) {
+    const HeadlessRoot root;
+    JobSystem jobs;
+    jobs.startup(1);
+    const auto tables = MakeTables();
+    GameSession session;
+    ConfigureLegacy(session, root, jobs);
+    session.SetContainerTables(tables);
+    ASSERT_TRUE(session.CreateWorld("Container hash", "1337", "default"));
+
+    const auto capture = [&session]() {
+        auto result = session.CaptureAuthorityHashes();
+        EXPECT_TRUE(result.capture.has_value());
+        return result.capture.value_or(Luminumbra::Persistence::AuthorityHashCapture{});
+    };
+    const auto empty = capture();
+    ASSERT_FALSE(empty.composite.empty());
+
+    AddContainers(session, *tables);
+    const auto filled = capture();
+    EXPECT_NE(filled.composite, empty.composite);
+    EXPECT_EQ(filled.chunk, empty.chunk);
+    EXPECT_EQ(filled.streamed, empty.streamed);
+
+    auto& registry = session.GetRegistry();
+    for (const auto entity : registry.view<C::ContainerComponent>()) {
+        registry.get<C::ContainerComponent>(entity).store.slots[0] = C::ItemStack{"test_pebble", 9};
+        break;
+    }
+    const auto changed = capture();
+    EXPECT_NE(changed.composite, filled.composite);
+
+    for (const auto entity : registry.view<C::ContainerComponent>()) {
+        registry.destroy(entity);
+    }
+    EXPECT_EQ(capture().composite, empty.composite);
 }
 
 } // namespace

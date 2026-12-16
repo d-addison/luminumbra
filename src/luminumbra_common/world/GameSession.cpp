@@ -5658,6 +5658,7 @@ GameSession::CaptureAuthorityHashes(const std::string& entity_snapshot_json,
             runtime.ecology =
                 FoldClockIntoEcologyHash(luminumbra::ai::ComputeEcologySubHash(m_registry));
             runtime.plant = ComputePlantSubHash();
+            runtime.containers = Containers::CanonicalContainerState(m_registry);
         }
         return Persistence::CaptureAuthorityHashes(
             state, cursor, projection, entity_snapshot_json, runtime, parts, requested, work);

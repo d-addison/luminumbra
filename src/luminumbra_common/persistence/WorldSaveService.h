@@ -88,6 +88,9 @@ struct AuthorityRuntimeHashes {
     std::string ecology;
     std::string plant;
     std::string aether_state;
+    // Canonical container state bytes; empty when the world holds no containers, in which
+    // case the composite hash keeps its legacy bytes.
+    std::string containers;
 };
 
 // Each legacy consumer selects its own quantity from the same immutable observation.

@@ -3182,7 +3182,8 @@ TEST(AuthorityHashCapture, RuntimeEntityCursorAndRegionalInputsSelectTheirLegacy
                              &P::AuthorityRuntimeHashes::scent,
                              &P::AuthorityRuntimeHashes::ecology,
                              &P::AuthorityRuntimeHashes::plant,
-                             &P::AuthorityRuntimeHashes::aether_state};
+                             &P::AuthorityRuntimeHashes::aether_state,
+                             &P::AuthorityRuntimeHashes::containers};
     for (const bool regions : {false, true}) {
         SCOPED_TRACE(regions);
         const std::optional<std::string> projection =
