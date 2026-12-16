@@ -6222,6 +6222,12 @@ class DeferredRasterDiagnosticWiring(unittest.TestCase):
         self.assertLess(dispatch.index("DebugViewPass::geometry_requested() ||"),
                         dispatch.index("m_debug_view_pass->begin_frame("))
         mdi = block(pipeline, "void RenderPipeline::draw_chunks_mdi(")
+        adapter = block(read(CLIENT / "rendering/rhi/gl/TerrainPool.cpp"),
+                        "void TerrainStream::submit(")
+        self.assertIn(".replay = diagnostic_replay || m_gpu_timers_suppressed", mdi)
+        self.assertIn(".frozen = m_far_world_paired", mdi)
+        self.assertLess(adapter.index("PreserveReplayObject(ReplayObjectKind::VertexArray, arrays[b])"),
+                        adapter.index("glBindVertexBuffer(1, frame.origin_buffer"))
         self.assertIn("ReplayRollback restore_cursor", mdi)
         self.assertIn("m_mdi_stream.restore_cursor(saved_cursor);", block(mdi, "if (diagnostic_replay)"))
 
@@ -7652,7 +7658,10 @@ class PassCallerStateContract(unittest.TestCase):
             execute = block(pipeline, f"void RenderPipeline::execute_stage_{stage}(")
             self.assertNotIn("glDisable(GL_CULL_FACE)", execute)
         terrain = block(pipeline, "void RenderPipeline::draw_chunks_mdi(")
-        self.assertNotIn("GL_CULL_FACE", terrain)
+        self.assertIn("m_mdi_stream.submit(", terrain)
+        adapter = read(CLIENT / "rendering/rhi/gl/TerrainPool.cpp")
+        self.assertNotIn("GL_CULL_FACE", terrain + block(adapter, "void TerrainStream::submit(")
+                         + block(adapter, "void SubmitDiagnosticTerrainBucket("))
         for filename in ("FarLodSystem.cpp", "FarVolumeGlBackend.cpp"):
             source = read(CLIENT / f"rendering/{filename}")
             self.assertNotRegex(source, r"gl(?:Enable|Disable)\s*\(GL_CULL_FACE\)")
@@ -7672,7 +7681,11 @@ class PassCallerStateContract(unittest.TestCase):
                  block(shadow, "void ShadowPass::CallerState::Restore()"),
                  block(depth, "void Restore()"),
                  block(pipeline, "SubmitTerrainChunksFn RenderPipeline::make_terrain_submitter("),
-                 block(pipeline, "void RenderPipeline::draw_chunks_mdi("))
+                 block(pipeline, "void RenderPipeline::draw_chunks_mdi("),
+                 block(read(CLIENT / "rendering/rhi/gl/TerrainPool.cpp"),
+                       "void TerrainStream::submit("),
+                 block(read(CLIENT / "rendering/rhi/gl/TerrainPool.cpp"),
+                       "void TerrainStream::Storage::ensure_mdi_capacity("))
         for path in paths:
             self.assertNotRegex(path, r"\bgl(?:Get(?:Integer\w*|Boolean\w*|Float\w*|Double\w*)|IsEnabled\w*)\s*\(")
             self.assertNotIn("QueryExternal(", path)

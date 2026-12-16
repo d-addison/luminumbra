@@ -143,27 +143,6 @@ struct ChunkRenderData {
     }
 };
 
-class GBufferDiagnosticCapture;
-
-struct DiagnosticTerrainDraw {
-    std::array<std::int32_t, 3> chunk{};
-    int lod = -1;
-    std::uint32_t mesh_version = 0;
-    std::uint64_t geometry_generation = 0;
-};
-
-// Capture-only submission of one pool bucket, including its unattributed tail.
-// The caller binds the bucket VAO, origin buffer and original indirect buffer.
-// draws is in command order, bounded by 65,536 records; first is its buffer index.
-// A refusal clears the current identity and disables attribution in later buckets.
-void SubmitDiagnosticTerrainBucket(GBufferDiagnosticCapture*& capture,
-                                   std::span<const DiagnosticTerrainDraw> draws,
-                                   std::size_t first,
-                                   std::size_t command_stride,
-                                   bool ladder,
-                                   ChunkGeometryPool& pool,
-                                   u32 bucket);
-
 struct WaterRenderData {
     u32 vao_id = 0;
     u32 vbo_id = 0;
@@ -1838,37 +1817,16 @@ private:
     // The G-buffer and shadow passes both submit live terrain through draw_chunks_mdi.
     ChunkGeometryPool m_chunk_geometry_pool;
 
-    struct DrawElementsIndirectCommand {
-        GLuint count;         // index count
-        GLuint instanceCount; // 1
-        GLuint firstIndex;    // index_offset
-        GLuint baseVertex;    // vertex_offset
-        GLuint baseInstance;  // gl_DrawID fallback / origin index
-    };
-
-    struct MdiFrameBuffers {
-        GLuint indirect_buffer = 0; // GL_DRAW_INDIRECT_BUFFER
-        // Per-draw chunk origin (vec4), consumed as an instanced vertex
-        // attribute (binding 1, divisor 1) indexed by each command's
-        // baseInstance. A plain array buffer, not an SSBO -- this makes
-        // per-draw origin selection work without GLSL 4.6 gl_BaseInstance.
-        GLuint origin_buffer = 0;
-        std::size_t command_capacity = 0; // commands the buffers can hold
-        GLsync completion = nullptr;      // last consumer; null requires orphaning after first use
-    };
-    std::array<MdiFrameBuffers, TerrainStreamRing::kSlotCount> m_mdi_frames;
-    TerrainStreamRing m_mdi_stream;
+    Rhi::TerrainStream m_mdi_stream;
+    using DrawElementsIndirectCommand = Rhi::TerrainStream::Command;
+    using TerrainResident = ChunkGeometryPool::AllocationHandle;
     // Reusable CPU scratch so the per-frame submit allocates nothing steady-state.
     ScratchVector<DrawElementsIndirectCommand> m_mdi_command_scratch{
         RenderScratchAllocator<DrawElementsIndirectCommand>(m_preparation_scratch_allocations)};
     ScratchVector<glm::vec4> m_mdi_origin_scratch{
         RenderScratchAllocator<glm::vec4>(m_preparation_scratch_allocations)};
-
-    void init_mdi_buffers();
-    void destroy_mdi_buffers();
-    void ensure_mdi_capacity(MdiFrameBuffers& frame, std::size_t commands, bool orphan);
-    // draw_chunks_mdi is declared after ChunkCullEntry (it takes a vector of
-    // those), further down in this class.
+    ScratchVector<TerrainResident> m_mdi_resident_scratch{
+        RenderScratchAllocator<TerrainResident>(m_preparation_scratch_allocations)};
 
     MeshUploadFrameStats m_last_mesh_upload_stats;
     RenderPassFrameStats m_last_render_pass_stats;
@@ -2249,8 +2207,6 @@ private:
     // vertex shader through the instanced aOrigin attribute (binding 1) indexed
     // by each command's baseInstance; the caller's shader must declare that
     // attribute and set u_useInstanceOrigin = 1. Returns draw + index totals.
-    // Declared here (not with the other MDI helpers above) because it takes a
-    // vector of ChunkCullEntry, which is defined just above.
     void draw_chunks_mdi(const std::vector<const ChunkCullEntry*>& visible_chunks,
                          std::size_t& out_draws,
                          std::size_t& out_indices);

@@ -601,6 +601,8 @@ TEST(DiagnosticAttribution, DeferredAttachmentScopeEndsBeforeCallerStateRestorat
               0xf61dc7e9cc3a5e45ull);
 }
 
+constexpr auto kTerrainAdapter = "src/luminumbra_client/rendering/rhi/gl/TerrainPool.cpp";
+
 TEST(DiagnosticAttribution, TerrainSubmitsOriginalCommandsInBucketOrderWithResidentMetadata) {
     const auto draw = Body(Read("src/luminumbra_client/rendering/RenderPipeline.cpp"),
                            "void RenderPipeline::draw_chunks_mdi(");
@@ -612,40 +614,44 @@ TEST(DiagnosticAttribution, TerrainSubmitsOriginalCommandsInBucketOrderWithResid
     Contains(draw, "cmd.instanceCount = 1u");
     Contains(draw, "cmd.firstIndex = a.index_offset");
     Contains(draw, "cmd.baseVertex = a.vertex_offset");
-    Contains(draw, "cmd.baseInstance = static_cast<GLuint>(dst)");
-    const auto attributed = Body(Read("src/luminumbra_client/rendering/RenderPipeline.cpp"),
-                                 "void SubmitDiagnosticTerrainBucket(");
+    Contains(draw, "cmd.baseInstance = static_cast<u32>(dst)");
+    const auto attributed = Body(Read(kTerrainAdapter), "void SubmitDiagnosticTerrainBucket(");
+    const auto identity = Body(Read("src/luminumbra_client/rendering/RenderPipeline.cpp"),
+                               "void WriteTerrainIdentity(");
     Contains(attributed, "const auto& resident = draws[draw - first]");
-    Contains(attributed, "std::to_string(resident.chunk[0])");
-    Contains(attributed, "std::to_string(resident.chunk[1])");
-    Contains(attributed, "std::to_string(resident.chunk[2])");
-    Contains(attributed, "std::to_string(resident.mesh_version)");
-    Contains(attributed, "resident.geometry_generation)");
-    Contains(attributed, ".mesh_path = {}");
-    Contains(attributed, "ladder ? \"terrain_mdi_ladder\" : \"terrain_mdi\"");
-    Contains(attributed, ".chunk = {resident.chunk[0], resident.chunk[1], resident.chunk[2]}");
-    Contains(attributed, ".lod = static_cast<std::uint32_t>(resident.lod)");
-    Contains(attributed, ".ownership = DiagnosticOwnership::Live");
-    Contains(attributed, ".pass = DiagnosticPass::GBuffer");
-    Contains(attributed, ".provenance = DiagnosticProvenance::Unknown");
-    Contains(attributed, ".generated_mesh = mesh_key");
-    Before(attributed, "capture->write_current(", "glDrawElementsIndirect,");
-    Before(attributed, "capture->clear_current_identity();", "capture = nullptr;");
+    Contains(identity, "number(resident.chunk[0])");
+    Contains(identity, "number(resident.chunk[1])");
+    Contains(identity, "number(resident.chunk[2])");
+    Contains(identity, "number(resident.mesh_version)");
+    Contains(identity, "resident.geometry_generation)");
+    Contains(identity, ".mesh_path = {}");
+    Contains(identity, "ladder ? \"terrain_mdi_ladder\" : \"terrain_mdi\"");
+    Contains(identity, ".chunk = {resident.chunk[0], resident.chunk[1], resident.chunk[2]}");
+    Contains(identity, ".lod = static_cast<std::uint32_t>(resident.lod)");
+    Contains(identity, ".ownership = DiagnosticOwnership::Live");
+    Contains(identity, ".pass = DiagnosticPass::GBuffer");
+    Contains(identity, ".provenance = DiagnosticProvenance::Unknown");
+    Contains(identity, ".generated_mesh = mesh_key");
+    Before(identity, "capture->write_current(", "capture->refused()");
+    Before(attributed, "write_identity(capture, resident, ladder)", "glDrawElementsIndirect,");
+    Before(identity, "capture->clear_current_identity();", "capture = nullptr;");
     Contains(attributed, "draw * command_stride");
     EXPECT_EQ(Count(attributed, "glDrawElementsIndirect,"), 1u);
     EXPECT_EQ(Count(attributed, "AttributedGl::Submit("), 2u);
     // A full identity table stops per-command draws before the refused command.
-    Before(attributed, "capture->refused()", "glDrawElementsIndirect,");
-    ASSERT_NE(attributed.find("capture->refused()"), std::string::npos);
-    const auto refusal = attributed.substr(attributed.find("capture->refused()"));
-    Before(refusal, "capture->clear_current_identity();", "break;");
-    Before(refusal, "break;", "glDrawElementsIndirect,");
+    const auto refusal = Body(identity, "if (capture->refused())");
+    Before(refusal, "capture->clear_current_identity();", "capture = nullptr;");
+    Before(attributed, "write_identity(capture, resident, ladder)", "if (!capture)");
+    Before(attributed, "if (!capture)", "break;");
+    Before(attributed, "break;", "glDrawElementsIndirect,");
     // One guarded retirement per bucket covers both the per-command and batched draws.
     Before(attributed, "pool.mark_submitted(bucket)", "glDrawElementsIndirect,");
     EXPECT_EQ(Count(attributed, "mark_submitted("), 1u);
     EXPECT_EQ(Count(attributed, "retirement.submitted = true;"), 2u);
     Before(attributed, "glDrawElementsIndirect,", "retirement.submitted = true;");
-    Contains(draw, "SubmitDiagnosticTerrainBucket(");
+    Contains(draw, ".write_identity = WriteTerrainIdentity");
+    Contains(Body(Read(kTerrainAdapter), "void TerrainStream::submit("),
+             "SubmitDiagnosticTerrainBucket(");
     const auto chunks = Body(Read(kPass), "void GBufferPass::geometry_pass_chunks(");
     Contains(chunks, "input.submit_terrain_chunks(frustum_planes)");
     EXPECT_EQ(chunks.find("live_terrain_mdi_unsupported"), std::string::npos);
@@ -677,22 +683,25 @@ TEST(DiagnosticAttribution, TerrainCaptureStagesOnlyAttachedDeferredDrawsAndBoun
     EXPECT_EQ(Count(draw, "std::make_unique<DiagnosticTerrainDraw[]>(running)"), 1u);
     Contains(draw, "if (diagnostic_capture) {\n            diagnostic_chunks[dst] =");
     // Only the diagnostic branch expands a bucket into individual commands.
-    Contains(draw, "if (diagnostic_chunks) {\n            SubmitDiagnosticTerrainBucket(");
-    // Undiagnosed draws, including the rest of a bucket after a refusal, share one multi-draw.
-    Contains(draw,
-             "if (mdi_first < first + count) {\n            "
-             "Luminumbra::Rendering::AttributedGl::Submit(\n"
+    const auto submit = Body(Read(kTerrainAdapter), "void TerrainStream::submit(");
+    const auto staged = Body(submit, "if (!diagnostic_chunks.empty())");
+    Contains(staged, "SubmitDiagnosticTerrainBucket(");
+    Contains(staged, "diagnostic_chunks.subspan(first, count)");
+    Contains(draw, ".diagnostics = {diagnostic_chunks.get(), diagnostic_chunks ? running : 0}");
+    Contains(submit,
+             "} else {\n            Luminumbra::Rendering::AttributedGl::Submit(\n"
              "                glMultiDrawElementsIndirect,");
-    Contains(draw, "mdi_first * sizeof(DrawElementsIndirectCommand)");
-    Contains(draw, "static_cast<GLsizei>(first + count - mdi_first)");
-    Contains(Body(Read("src/luminumbra_client/rendering/RenderPipeline.cpp"),
-                  "void SubmitDiagnosticTerrainBucket("),
-             "++draw, mdi_first = draw)");
-    Contains(draw, "static_cast<GLsizei>(sizeof(DrawElementsIndirectCommand))");
-    EXPECT_EQ(Count(draw, "glMultiDrawElementsIndirect,"), 1u);
-    EXPECT_EQ(Count(draw, "write_current("), 0u);
-    EXPECT_EQ(draw.find("glGet"), std::string::npos);
-    EXPECT_EQ(draw.find("glProgramUniform"), std::string::npos);
+    Contains(submit, "first * sizeof(Command)");
+    Contains(submit, "static_cast<GLsizei>(count)");
+    const auto attributed = Body(Read(kTerrainAdapter), "void SubmitDiagnosticTerrainBucket(");
+    Contains(attributed, "++draw, mdi_first = draw)");
+    Contains(attributed, "mdi_first * command_stride");
+    Contains(attributed, "static_cast<GLsizei>(first + count - mdi_first)");
+    Contains(submit, "static_cast<GLsizei>(sizeof(Command))");
+    EXPECT_EQ(Count(submit, "glMultiDrawElementsIndirect,"), 1u);
+    EXPECT_EQ(Count(draw + submit, "write_current("), 0u);
+    EXPECT_EQ((draw + submit).find("glGet"), std::string::npos);
+    EXPECT_EQ((draw + submit).find("glProgramUniform"), std::string::npos);
 }
 
 TEST(DiagnosticAttribution, TerrainSnapshotsLodInsideVersionValidationAndCommitsAfterUpload) {
@@ -728,7 +737,7 @@ TEST(DiagnosticAttribution, TerrainSnapshotsLodInsideVersionValidationAndCommits
 TEST(DiagnosticAttribution, TerrainRefusesUnknownAndOutOfRangeResidentLodBeforeSubmission) {
     const auto source = Read("src/luminumbra_client/rendering/RenderPipeline.cpp");
     const auto draw = Body(source, "void RenderPipeline::draw_chunks_mdi(");
-    const auto submit = Body(source, "void SubmitDiagnosticTerrainBucket(");
+    const auto submit = Body(source, "void WriteTerrainIdentity(");
     // The resident LOD is staged with each command; the bucket submitter checks it.
     Contains(draw, ".lod = rd.diagnostic_lod");
     const auto invalid = Body(submit, "if (resident.lod < 0 || resident.lod > 255)");
@@ -738,12 +747,12 @@ TEST(DiagnosticAttribution, TerrainRefusesUnknownAndOutOfRangeResidentLodBeforeS
            "unsupported(\"terrain_resident_lod_unavailable\")",
            "capture->clear_current_identity();");
     Before(invalid, "capture->clear_current_identity();", "capture = nullptr;");
-    Before(invalid, "capture = nullptr;", "break;");
+    Before(invalid, "capture = nullptr;", "return;");
     EXPECT_EQ(invalid.find("throw"), std::string::npos);
     Before(submit,
            "if (resident.lod < 0 || resident.lod > 255)",
            "static_cast<std::uint32_t>(resident.lod)");
-    Before(submit, "if (resident.lod < 0 || resident.lod > 255)", "glDrawElementsIndirect,");
+    Before(submit, "if (resident.lod < 0 || resident.lod > 255)", "capture->write_current(");
     // An unavailable resident LOD must never be replaced with the live chunk's newer LOD.
     EXPECT_EQ(draw.find("current_lod"), std::string::npos);
     EXPECT_EQ(submit.find("current_lod"), std::string::npos);
@@ -1180,19 +1189,21 @@ void DiagnosticAttributionGl::ExpectTerrainBuckets(int refused_lod, bool table_f
         // An empty bucket consumes no commands, records or retirement state.
         geometry.bind(0);
         const bool was_submitted = geometry.pools[0].blocks()[0].submitted;
-        SubmitDiagnosticTerrainBucket(active, {}, 1, geometry.stride, ladder, geometry.pools[0], 0);
+        Rhi::SubmitDiagnosticTerrainBucket(
+            active, {}, 1, geometry.stride, ladder, geometry.pools[0], 0, WriteTerrainIdentity);
         EXPECT_EQ(geometry.pools[0].blocks()[0].submitted, was_submitted);
         EXPECT_EQ(table_.json(), initial);
         for (std::size_t bucket = 0; bucket < 2; ++bucket) {
             geometry.bind(bucket);
-            SubmitDiagnosticTerrainBucket(
+            Rhi::SubmitDiagnosticTerrainBucket(
                 active,
                 std::span<const DiagnosticTerrainDraw>(draws).subspan(bucket * 2, 2),
                 bucket * 2 + 1,
                 geometry.stride,
                 ladder,
                 geometry.pools[bucket],
-                0);
+                0,
+                WriteTerrainIdentity);
             EXPECT_TRUE(geometry.pools[bucket].blocks()[0].submitted);
         }
         EXPECT_EQ(active == nullptr, refusal);
@@ -1317,7 +1328,8 @@ TEST_F(DiagnosticAttributionGl, TerrainGeometryIdentityTracksUploadsAcrossEvicti
                                                           .geometry_generation = generation}}};
         for (unsigned repeat = 0; repeat < 2; ++repeat) {
             geometry.bind(0);
-            SubmitDiagnosticTerrainBucket(active, draw, 1, geometry.stride, false, pool, 0);
+            Rhi::SubmitDiagnosticTerrainBucket(
+                active, draw, 1, geometry.stride, false, pool, 0, WriteTerrainIdentity);
             ASSERT_NE(active, nullptr);
         }
         const auto document = nlohmann::json::parse(table_.json());
