@@ -8,7 +8,9 @@
 
 #include "core/Log.h"
 #include "core/RuntimeScenarioConfig.h" // window-mode helpers
+#include "input/GamepadGate.h"
 #include "luminumbra_common/core/SystemConfig.h"
+#include "player/BodyCapture.h"
 #include "player/PlayerController.h"
 #include "rendering/Camera.h"
 #include "rendering/passes/DebugViewPass.h"
@@ -93,6 +95,9 @@ void RefreshInputOwnership(GLFWwindow* window) {
         if (auto* player = b.playerController->get())
             player->ClearQueuedLiveInput();
     }
+    // Same gate as the pad: a revision change or a closed gate releases body controls once.
+    if (b.bodyCapture)
+        b.bodyCapture->OnGate(Input::MakeGamepadGate(*b.router, app.hud.codexOpen));
     const int cursor = b.router->CursorCaptured() ? GLFW_CURSOR_DISABLED : GLFW_CURSOR_NORMAL;
     if (glfwGetInputMode(window, GLFW_CURSOR) != cursor) {
         glfwSetInputMode(window, GLFW_CURSOR, cursor);
@@ -146,6 +151,12 @@ void mouse_button_callback(GLFWwindow* window, int button, int action, int mods)
             return;
         }
     }
+    if (b.bodyCapture &&
+        (action == GLFW_RELEASE || !b.router || b.router->GameplayMouseAllowed())) {
+        const auto* player = b.playerController->get();
+        b.bodyCapture->SetPhotoMode(player && player->photo_mode_active());
+        b.bodyCapture->OnMouseButton(button, action);
+    }
     if (b.router && (b.router->Owner() == InputOwner::RmlUi || action == GLFW_RELEASE))
         Luminumbra::Client::Rml_UIManager::MouseButtonCallback(window, button, action, mods);
     RefreshInputOwnership(window);
@@ -155,6 +166,8 @@ void window_focus_callback(GLFWwindow* window, int focused) {
     if (b.app->overlay.imgui_enabled && ImGui::GetCurrentContext())
         ImGui_ImplGlfw_WindowFocusCallback(window, focused);
     b.window_focused = focused != 0;
+    if (b.bodyCapture)
+        b.bodyCapture->OnFocus(b.window_focused);
     RefreshInputOwnership(window);
 }
 void cursor_enter_callback(GLFWwindow* window, int entered) {
@@ -181,6 +194,9 @@ void key_callback(GLFWwindow* window, int key, int scancode, int action, int mod
         worldShortcuts ? (photo ? Debug::Photo : Debug::Gameplay) : Debug::Global;
     const auto route = DispatchDeveloperKey(console, bindings.router, key, action, mods, scope);
     if (action == GLFW_RELEASE) {
+        // Releases always reach the body sink; it ignores keys it never saw go down.
+        if (bindings.bodyCapture)
+            bindings.bodyCapture->OnKey(key, action);
         if (uiManager)
             uiManager->KeyCallback(window, key, scancode, action, mods);
         return;
@@ -268,6 +284,13 @@ void key_callback(GLFWwindow* window, int key, int scancode, int action, int mod
                 systemConfig.user().keybinds[name] = captured->key;
                 if (playerController)
                     playerController->ApplyKeyBindings(systemConfig);
+                if (bindings.bodyCapture) {
+                    Luminumbra::Client::BodyCapture::KeyMap keys{};
+                    for (const auto& def : Luminumbra::Client::kInputActionDefs)
+                        keys[static_cast<std::size_t>(def.action)] =
+                            systemConfig.keybind(def.name, def.default_key);
+                    bindings.bodyCapture->Rebind(keys);
+                }
                 if (console)
                     console->RefreshAvailability();
             }
@@ -281,6 +304,10 @@ void key_callback(GLFWwindow* window, int key, int scancode, int action, int mod
     if (key == GLFW_KEY_ESCAPE && action == GLFW_PRESS && playerController) {
         SetGamePaused(window, !app.hud.paused);
         return;
+    }
+    if (bindings.bodyCapture) {
+        bindings.bodyCapture->SetPhotoMode(photo);
+        bindings.bodyCapture->OnKey(key, action);
     }
     if (playerController)
         playerController->ProcessKeyInput(key, action);
@@ -328,6 +355,8 @@ void mouse_callback(GLFWwindow* window, double xpos, double ypos) {
     float yoffset = app.input.lastY - (float)ypos;
     app.input.lastX = (float)xpos;
     app.input.lastY = (float)ypos;
+    if (bindings.bodyCapture)
+        bindings.bodyCapture->OnLook(xoffset, yoffset);
     if (camera)
         camera->ProcessMouseMovement(xoffset, yoffset);
 }

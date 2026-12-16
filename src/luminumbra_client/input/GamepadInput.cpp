@@ -45,6 +45,7 @@ float ApplyTriggerDeadzone(float value, float deadzone) {
 
 GamepadBindings::GamepadBindings() {
     m_buttons.fill(kUnbound);
+    m_modifiers.fill(kUnbound);
 }
 
 GamepadBindings GamepadBindings::Defaults() {
@@ -58,17 +59,60 @@ GamepadBindings GamepadBindings::Defaults() {
     bindings.Bind(InputAction::TogglePhotoMode, GamepadButton::DpadUp);
     bindings.Bind(InputAction::Shutter, GamepadButton::RightTrigger);
     bindings.Bind(InputAction::ToggleCodex, GamepadButton::DpadDown);
+    // Body controls. Plain buttons first, then chords on the left bumper (which keeps its
+    // plain NoclipDown binding while no chord is engaged).
+    bindings.Bind(InputAction::Use, GamepadButton::RightTrigger);
+    bindings.Bind(InputAction::Aim, GamepadButton::LeftTrigger);
+    bindings.Bind(InputAction::Reload, GamepadButton::X);
+    bindings.Bind(InputAction::Grab, GamepadButton::Y);
+    bindings.Bind(InputAction::Melee, GamepadButton::RightStick);
+    bindings.Bind(InputAction::PaceDown, GamepadButton::DpadLeft);
+    bindings.Bind(InputAction::PaceUp, GamepadButton::DpadRight);
+    constexpr GamepadButton kChord = GamepadButton::LeftBumper;
+    bindings.Bind(InputAction::LeanLeft, GamepadButton::LeftTrigger, kChord);
+    bindings.Bind(InputAction::LeanRight, GamepadButton::RightTrigger, kChord);
+    bindings.Bind(InputAction::Traverse, GamepadButton::A, kChord);
+    bindings.Bind(InputAction::Dismount, GamepadButton::B, kChord);
+    bindings.Bind(InputAction::Throw, GamepadButton::X, kChord);
+    bindings.Bind(InputAction::Mount, GamepadButton::Y, kChord);
+    bindings.Bind(InputAction::FreeLook, GamepadButton::RightStick, kChord);
+    bindings.Bind(InputAction::Guard, GamepadButton::RightBumper, kChord);
+    bindings.Bind(InputAction::Cancel, GamepadButton::Back, kChord);
+    bindings.Bind(InputAction::StanceTrimUp, GamepadButton::DpadUp, kChord);
+    bindings.Bind(InputAction::StanceTrimDown, GamepadButton::DpadDown, kChord);
+    bindings.Bind(InputAction::BankLeft, GamepadButton::DpadLeft, kChord);
+    bindings.Bind(InputAction::BankRight, GamepadButton::DpadRight, kChord);
     return bindings;
 }
 
 void GamepadBindings::Bind(InputAction action, GamepadButton button) {
-    if (Index(action) < kInputActionCount && Index(button) < kGamepadButtonCount)
+    if (Index(action) < kInputActionCount && Index(button) < kGamepadButtonCount) {
         m_buttons[Index(action)] = static_cast<std::uint8_t>(button);
+        m_modifiers[Index(action)] = kUnbound;
+    }
+}
+
+void GamepadBindings::Bind(InputAction action, GamepadButton button, GamepadButton modifier) {
+    if (Index(action) >= kInputActionCount || Index(button) >= kGamepadButtonCount ||
+        Index(modifier) >= kGamepadButtonCount)
+        return;
+    m_buttons[Index(action)] = static_cast<std::uint8_t>(button);
+    m_modifiers[Index(action)] =
+        modifier == button ? kUnbound : static_cast<std::uint8_t>(modifier);
 }
 
 void GamepadBindings::Unbind(InputAction action) {
-    if (Index(action) < kInputActionCount)
+    if (Index(action) < kInputActionCount) {
         m_buttons[Index(action)] = kUnbound;
+        m_modifiers[Index(action)] = kUnbound;
+    }
+}
+
+std::optional<GamepadButton> GamepadBindings::Modifier(InputAction action) const {
+    if (Index(action) >= kInputActionCount || m_buttons[Index(action)] == kUnbound ||
+        m_modifiers[Index(action)] == kUnbound)
+        return std::nullopt;
+    return static_cast<GamepadButton>(m_modifiers[Index(action)]);
 }
 
 std::optional<GamepadButton> GamepadBindings::Get(InputAction action) const {
@@ -182,12 +226,57 @@ GamepadFrame GamepadInput::Poll(const GamepadGate& gate) {
     if (!m_quarantined.test(Index(GamepadButton::RightTrigger)))
         frame.right_trigger = triggers[1];
 
+    // Analog lean: each lean binding reads its trigger value (or 0/1 for a digital button)
+    // while its modifier, if any, is held and the button is not quarantined.
+    const auto analog = [&](InputAction action) {
+        const auto button = m_bindings.Get(action);
+        if (!button || m_quarantined.test(Index(*button)))
+            return 0.0f;
+        if (const auto modifier = m_bindings.Modifier(action);
+            modifier && !effective.test(Index(*modifier)))
+            return 0.0f;
+        if (*button == GamepadButton::LeftTrigger)
+            return triggers[0];
+        if (*button == GamepadButton::RightTrigger)
+            return triggers[1];
+        return effective.test(Index(*button)) ? 1.0f : 0.0f;
+    };
+    frame.lean =
+        std::clamp(analog(InputAction::LeanRight) - analog(InputAction::LeanLeft), -1.0f, 1.0f);
+    const bool lean_engaged =
+        analog(InputAction::LeanRight) > 0.0f || analog(InputAction::LeanLeft) > 0.0f;
+
+    // Buttons that complete a chord with a held modifier, and modifiers with an engaged chord.
+    GamepadButtonSet chord_buttons;
+    GamepadButtonSet engaged_modifiers;
     for (std::size_t i = 0; i < kInputActionCount; ++i) {
-        const auto button = m_bindings.Get(static_cast<InputAction>(i));
+        const auto action = static_cast<InputAction>(i);
+        const auto button = m_bindings.Get(action);
+        const auto modifier = m_bindings.Modifier(action);
+        if (!button || !modifier || !effective.test(Index(*modifier)))
+            continue;
+        chord_buttons.set(Index(*button));
+        const bool lean_action =
+            action == InputAction::LeanLeft || action == InputAction::LeanRight;
+        if (effective.test(Index(*button)) || (lean_action && lean_engaged))
+            engaged_modifiers.set(Index(*modifier));
+    }
+
+    for (std::size_t i = 0; i < kInputActionCount; ++i) {
+        const auto action = static_cast<InputAction>(i);
+        const auto button = m_bindings.Get(action);
         if (!button)
             continue;
-        frame.held.set(i, effective.test(Index(*button)));
-        frame.pressed.set(i, newly_down.test(Index(*button)));
+        const std::size_t bit = Index(*button);
+        if (const auto modifier = m_bindings.Modifier(action)) {
+            const bool modifier_held = effective.test(Index(*modifier));
+            frame.held.set(i, modifier_held && effective.test(bit));
+            frame.pressed.set(i, modifier_held && newly_down.test(bit));
+            continue;
+        }
+        const bool shadowed = chord_buttons.test(bit) || engaged_modifiers.test(bit);
+        frame.held.set(i, !shadowed && effective.test(bit));
+        frame.pressed.set(i, !shadowed && newly_down.test(bit));
     }
     return frame;
 }

@@ -58,7 +58,8 @@ luminumbra_configure_first_party_target(mod_dependency_solver_test)
 
 
 set(_native_plugin_variants good bad_major bad_minor bad_size query_failure
-    init_failure clean_init_failure null_context missing_query missing_init missing_shutdown)
+    init_failure clean_init_failure null_context missing_query missing_init missing_shutdown
+    body_feature)
 foreach(_variant IN LISTS _native_plugin_variants)
     add_library(native_plugin_${_variant} MODULE ${NATIVE_PLUGIN_FIXTURE_SOURCE})
     target_include_directories(native_plugin_${_variant} PRIVATE "${CMAKE_SOURCE_DIR}/include")
@@ -170,6 +171,9 @@ add_executable(asset_processor_round_trip_test
     tools/asset_processor_round_trip_test.cpp
     tools/alpha_cutoff_qualification_test.cpp
     tools/skeletal_asset_round_trip_test.cpp
+    authoring/BodyRootPath_test.cpp
+    rendering/BodyPalette_test.cpp
+    ../src/luminumbra_client/app/BodyKit.cpp
     "${ASSET_PROCESSOR_SOURCE}"
     "${CMAKE_CURRENT_SOURCE_DIR}/../tools/morph_asset_processor.cpp"
 )
@@ -224,6 +228,7 @@ add_executable(morph_asset_test
     tools/morph_asset_test.cpp
     "${ASSET_PROCESSOR_SOURCE}"
     "${CMAKE_CURRENT_SOURCE_DIR}/../tools/morph_asset_processor.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../src/luminumbra_common/animation/BodyRootPath.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/../src/luminumbra_common/animation/MorphMesh.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/../src/luminumbra_common/animation/RigCompanion.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/../src/luminumbra_common/core/FilesystemPath.cpp")
@@ -350,6 +355,7 @@ add_executable(common_tests
     rendering/photo_environment_test.cpp
     common/AnimationRuntime_test.cpp
     common/AnimationClipFormat_test.cpp
+    common/BodyPoseConstraints_test.cpp
     common/BiomeReverb_test.cpp
     common/DeterministicMath_test.cpp
     common/SystemConfig_test.cpp
@@ -455,6 +461,7 @@ add_executable(common_tests
     common/ServerHeadlessHygiene_test.cpp
     common/SimulationClock_test.cpp
     common/BodyIntentLedger_test.cpp
+    common/BodyFeatureAdmission_test.cpp
     common/ActiveRegionLedger_test.cpp
     tools/active_regions_dump_test.cpp
     ../tools/active_regions_dump.cpp
@@ -477,6 +484,10 @@ add_executable(common_tests
     common/SimulationTerrain_test.cpp
     # Body collision admission, stable geometry and frozen retry.
     physics/BodyCollisionAdmission_test.cpp
+    # Body sweeps and supported motion on analytic courses.
+    physics/BodySweepCourse_test.cpp
+    # One owner per tick: the shared body step pipeline.
+    common/BodyTickOwnership_test.cpp
     common/KnobLayer_test.cpp
     common/LayerGraph_test.cpp
     common/WindFieldSystem_test.cpp
@@ -492,6 +503,7 @@ add_executable(common_tests
     net/single_port_accept_test.cpp
     net/tcp_frame_bounds_test.cpp
     net/message_receive_queue_test.cpp
+    net/BodyWireRoundTrip_test.cpp
     net/single_port_host_client_integration_test.cpp
     net/runtime_tcp_hello_test.cpp
     ../src/luminumbra_server/modes/RuntimeTcpSlot.cpp
@@ -2154,6 +2166,8 @@ add_executable(world_open_refusal_test
     common/ReplayModeAdmission_test.cpp
     common/BenchArtifactMode_test.cpp
     common/SurfaceWorkBudget_test.cpp
+    # One owner per tick: the session and runner hosts.
+    simulation/BodyHosts_test.cpp
     ../src/luminumbra_client/world/WorldgenOverride.cpp
     persistence/async_saved_world_catalog_test.cpp
     persistence/saved_world_catalog_responsiveness_test.cpp
@@ -2352,6 +2366,7 @@ target_link_libraries(client_policy_test PRIVATE
 # hidden no-API window (no GL context) and the shared client library.
 add_executable(input_capture_one_shot_test
     client/input_capture_one_shot_test.cpp
+    client/BodyDeviceParity_test.cpp
 )
 target_include_directories(input_capture_one_shot_test PRIVATE
 ../src

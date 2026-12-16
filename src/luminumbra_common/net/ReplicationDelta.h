@@ -195,4 +195,178 @@ LastEntitiesById(const std::vector<ReplEntityState>& entities) {
         .value_or(SnapshotMsg{});
 }
 
+// ---------------------------------------------------------------------------
+// Body deltas. Both are lossless and verified: the receiver rebuilds the
+// exact full value from an acknowledged baseline, or reports that it cannot, in which
+// case it keeps its previous value untouched and asks for a replacement.
+// ---------------------------------------------------------------------------
+
+// Owner state: a byte-run delta of the canonical state bytes against `baseline`. The
+// result is nullopt when a delta would not be smaller than the full state, in which
+// case the caller sends the full state.
+[[nodiscard]] inline std::optional<BodyStateMsg>
+MakeBodyStateDelta(const std::vector<std::uint8_t>& baseline,
+                   std::uint32_t baseline_seq,
+                   const BodyStateMsg& full) {
+    if (baseline_seq == 0 || full.delta_from_seq != 0 || full.bytes.empty() ||
+        full.bytes.size() > kMaxBodyOwnerStateBytes)
+        return std::nullopt;
+    const auto& target = full.bytes;
+    std::vector<std::uint8_t> body;
+    const auto put16 = [&body](std::uint16_t v) {
+        body.push_back(static_cast<std::uint8_t>(v & 0xFF));
+        body.push_back(static_cast<std::uint8_t>(v >> 8));
+    };
+    put16(static_cast<std::uint16_t>(target.size()));
+    put16(0); // run count, patched below
+    std::uint16_t runs = 0;
+    constexpr std::size_t kMergeGap = 4;
+    std::size_t i = 0;
+    while (i < target.size()) {
+        const bool same = i < baseline.size() && baseline[i] == target[i];
+        if (same) {
+            ++i;
+            continue;
+        }
+        std::size_t end = i + 1;
+        std::size_t last_diff = i;
+        while (end < target.size() && end - last_diff <= kMergeGap) {
+            if (end >= baseline.size() || baseline[end] != target[end])
+                last_diff = end;
+            ++end;
+        }
+        end = last_diff + 1;
+        put16(static_cast<std::uint16_t>(i));
+        put16(static_cast<std::uint16_t>(end - i));
+        body.insert(body.end(),
+                    target.begin() + static_cast<std::ptrdiff_t>(i),
+                    target.begin() + static_cast<std::ptrdiff_t>(end));
+        ++runs;
+        i = end;
+    }
+    body[2] = static_cast<std::uint8_t>(runs & 0xFF);
+    body[3] = static_cast<std::uint8_t>(runs >> 8);
+    if (body.size() >= target.size())
+        return std::nullopt;
+    BodyStateMsg delta = full;
+    delta.delta_from_seq = baseline_seq;
+    delta.baseline_hash = BodyHash64(baseline);
+    delta.bytes = std::move(body);
+    return delta;
+}
+
+// Rebuilds the full canonical state, or nullopt when the baseline is not the one the
+// delta was made against, a run is malformed, or the rebuilt bytes do not hash to the
+// sender's value. Nothing is partially applied: the baseline is never modified.
+[[nodiscard]] inline std::optional<std::vector<std::uint8_t>>
+TryApplyBodyStateDelta(const std::vector<std::uint8_t>& baseline, const BodyStateMsg& delta) {
+    if (delta.delta_from_seq == 0 || delta.baseline_hash != BodyHash64(baseline) ||
+        delta.bytes.size() < 4)
+        return std::nullopt;
+    const auto& b = delta.bytes;
+    const auto get16 = [&b](std::size_t at) {
+        return static_cast<std::size_t>(b[at] | (b[at + 1] << 8));
+    };
+    const std::size_t total = get16(0);
+    const std::size_t runs = get16(2);
+    if (total == 0 || total > kMaxBodyOwnerStateBytes)
+        return std::nullopt;
+    std::vector<std::uint8_t> out(total, 0);
+    std::copy_n(baseline.begin(), std::min(total, baseline.size()), out.begin());
+    std::size_t at = 4;
+    std::size_t floor = 0;
+    for (std::size_t r = 0; r < runs; ++r) {
+        if (at + 4 > b.size())
+            return std::nullopt;
+        const std::size_t offset = get16(at);
+        const std::size_t length = get16(at + 2);
+        at += 4;
+        if (length == 0 || offset < floor || offset + length > total || at + length > b.size())
+            return std::nullopt;
+        std::copy_n(b.begin() + static_cast<std::ptrdiff_t>(at),
+                    length,
+                    out.begin() + static_cast<std::ptrdiff_t>(offset));
+        at += length;
+        floor = offset + length;
+    }
+    if (at != b.size() || BodyHash64(out) != delta.target_hash)
+        return std::nullopt;
+    return out;
+}
+
+// Remote snapshot delta of `current` against the acknowledged `baseline`. Nullopt means
+// "send a replacement keyframe": the interest changed, an id was reused with a new
+// generation, a current record has no parent, or the set is not well formed.
+[[nodiscard]] inline std::optional<BodySnapshotMsg>
+MakeBodySnapshotDelta(const BodySnapshotMsg& baseline, const BodySnapshotMsg& current) {
+    if (baseline.delta_from_seq != 0 || current.delta_from_seq != 0 || baseline.snapshot_seq == 0 ||
+        baseline.interest_epoch != current.interest_epoch ||
+        !BodyRecordSetValid(baseline.records) || !BodyRecordSetValid(current.records))
+        return std::nullopt;
+    BodySnapshotMsg delta;
+    delta.snapshot_seq = current.snapshot_seq;
+    delta.delta_from_seq = baseline.snapshot_seq;
+    delta.server_tick = current.server_tick;
+    delta.interest_epoch = current.interest_epoch;
+    delta.target_hash = BodyRecordSetHash(current.records);
+    std::size_t b = 0;
+    for (const auto& record : current.records) {
+        while (b < baseline.records.size() && baseline.records[b].net_id < record.net_id) {
+            delta.removed.push_back(baseline.records[b].net_id);
+            ++b;
+        }
+        if (b < baseline.records.size() && baseline.records[b].net_id == record.net_id) {
+            if (baseline.records[b].generation != record.generation)
+                return std::nullopt; // an id reused for another body needs a replacement
+            if (!(baseline.records[b] == record))
+                delta.records.push_back(record);
+            ++b;
+        } else {
+            delta.records.push_back(record);
+        }
+    }
+    for (; b < baseline.records.size(); ++b)
+        delta.removed.push_back(baseline.records[b].net_id);
+    return delta;
+}
+
+// Rebuilds the full set, or nullopt (replacement requested, nothing applied) when the
+// interest differs, the delta names an id the baseline does not hold or reuses an id
+// under a new generation, a parent is missing, or the result does not hash to the
+// sender's value. The baseline is never modified.
+[[nodiscard]] inline std::optional<std::vector<BodyRecord>>
+TryApplyBodySnapshotDelta(const std::vector<BodyRecord>& baseline,
+                          std::uint32_t baseline_interest_epoch,
+                          const BodySnapshotMsg& delta) {
+    if (delta.delta_from_seq == 0 || delta.interest_epoch != baseline_interest_epoch ||
+        !BodyRecordSetValid(baseline))
+        return std::nullopt;
+    std::vector<BodyRecord> out = baseline;
+    const auto find = [&out](std::uint32_t id) {
+        return std::lower_bound(out.begin(),
+                                out.end(),
+                                id,
+                                [](const BodyRecord& r, std::uint32_t v) { return r.net_id < v; });
+    };
+    for (const auto id : delta.removed) {
+        const auto it = find(id);
+        if (it == out.end() || it->net_id != id)
+            return std::nullopt;
+        out.erase(it);
+    }
+    for (const auto& record : delta.records) {
+        const auto it = find(record.net_id);
+        if (it != out.end() && it->net_id == record.net_id) {
+            if (it->generation != record.generation)
+                return std::nullopt;
+            *it = record;
+        } else {
+            out.insert(it, record);
+        }
+    }
+    if (!BodyRecordSetValid(out) || BodyRecordSetHash(out) != delta.target_hash)
+        return std::nullopt;
+    return out;
+}
+
 } // namespace Luminumbra::Net

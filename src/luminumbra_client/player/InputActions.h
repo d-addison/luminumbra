@@ -46,6 +46,29 @@ enum class InputAction : int {
     FarmWater,     // water the nearest plant (boost growth)
     FarmFertilize, // fertilize the nearest plant (stronger boost + stress recovery)
     FarmHarvest,   // harvest the nearest mature plant
+    // Body controls (body-controller plan, input parity). These are appended so every
+    // earlier index and user.controls name keeps its meaning. BodyBindings.h maps each one
+    // to a body axis, held bit or manual verb; the legacy controller ignores them.
+    LeanLeft,       // lean axis, negative
+    LeanRight,      // lean axis, positive
+    BankLeft,       // bank (roll) axis, negative
+    BankRight,      // bank (roll) axis, positive
+    StanceTrimUp,   // analog stance trim, raise
+    StanceTrimDown, // analog stance trim, lower
+    PaceDown,       // step the selected walk pace down
+    PaceUp,         // step the selected walk pace up
+    FreeLook,       // hold (or toggle) free look
+    Aim,            // hold (or toggle) aim
+    Use,            // handling:use (hold verb)
+    Melee,          // handling:melee, sector from motion
+    Guard,          // handling:guard (hold verb)
+    Throw,          // handling:throw
+    Reload,         // handling:reload
+    Grab,           // handling:grab (hold verb, needs a target)
+    Traverse,       // core:traverse
+    Mount,          // handling:mount (needs a target and a seat)
+    Dismount,       // core:dismount
+    Cancel,         // core:cancel, addressed to the newest pending press
     Count
 };
 
@@ -88,6 +111,28 @@ inline constexpr std::array<InputActionDef, kInputActionCount> kInputActionDefs 
     {InputAction::FarmWater, "FarmWater", GLFW_KEY_G},
     {InputAction::FarmFertilize, "FarmFertilize", GLFW_KEY_H},
     {InputAction::FarmHarvest, "FarmHarvest", GLFW_KEY_J},
+    // Body control defaults avoid the world interaction keys (R, T, V) and the reserved
+    // window/navigation keys (Tab, Backspace, Delete, arrows, Home/End, PgUp/PgDn, F11).
+    {InputAction::LeanLeft, "LeanLeft", GLFW_KEY_Q},
+    {InputAction::LeanRight, "LeanRight", GLFW_KEY_E},
+    {InputAction::BankLeft, "BankLeft", GLFW_KEY_Z},
+    {InputAction::BankRight, "BankRight", GLFW_KEY_X},
+    {InputAction::StanceTrimUp, "StanceTrimUp", GLFW_KEY_Y},
+    {InputAction::StanceTrimDown, "StanceTrimDown", GLFW_KEY_N},
+    {InputAction::PaceDown, "PaceDown", GLFW_KEY_1},
+    {InputAction::PaceUp, "PaceUp", GLFW_KEY_2},
+    {InputAction::FreeLook, "FreeLook", GLFW_KEY_LEFT_ALT},
+    {InputAction::Aim, "Aim", GLFW_KEY_I},
+    {InputAction::Use, "Use", GLFW_KEY_U},
+    {InputAction::Melee, "Melee", GLFW_KEY_O},
+    {InputAction::Guard, "Guard", GLFW_KEY_B},
+    {InputAction::Throw, "Throw", GLFW_KEY_3},
+    {InputAction::Reload, "Reload", GLFW_KEY_4},
+    {InputAction::Grab, "Grab", GLFW_KEY_5},
+    {InputAction::Traverse, "Traverse", GLFW_KEY_6},
+    {InputAction::Mount, "Mount", GLFW_KEY_M},
+    {InputAction::Dismount, "Dismount", GLFW_KEY_7},
+    {InputAction::Cancel, "Cancel", GLFW_KEY_8},
 }};
 
 } // namespace Luminumbra::Client
