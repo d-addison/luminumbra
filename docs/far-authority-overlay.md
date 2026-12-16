@@ -2,14 +2,46 @@
 
 The far authority overlay carries edit-baked signed-distance bricks for the
 volumetric far ladder described in [the distant-world contract](distant-world.md).
-One file holds the bricks of one tile. It is derived render state: it never
-enters a world hash and `validate_save` does not scan it. Older non-indexed
-readers ignore the `far/` directory; indexed readers require explicit support
-for derived far members.
+One file holds the bricks of one tile. The overlay is derived render state.
+It never enters a simulation hash.
 
-This page describes the codec in `world/FarAuthorityOverlay.{h,cpp}` and the pure
-edited bake in `world/FarEditedBake.{h,cpp}`. The world-open and transactional
-publication hooks are separate pieces; the codec accepts any brick producer.
+## Save and entry
+
+For indexed saves, `GameSession::SaveWorldStateToImpl` collects edited terrain coordinates from
+validated save records and the final merged region writes. Before notifying
+far authority, `src/luminumbra_common/persistence/FarOverlaySave.cpp` checks
+each affected tile at all five tiers. A due bake reads the saved lattices,
+including evicted contributors, under save ownership. Pristine samples for the
+brick supports and normal halos use the same scoped terrain and band-limited
+cave sampler as session capture. Pristine worlds create no far files.
+Legacy unindexed saves retain their original metadata and use the durable
+chunk lattices directly until the world is saved with an index.
+
+The transaction protects the complete set of due files before replacing any
+of them. An abort restores the old members together. A bake that exceeds its
+work or memory limits before publication leaves the chunks eligible to commit.
+Their member generations make the missing or stale tiles due again on the
+next save. The bake bounds include 1,024 edited source records, 32,768 affected
+bricks, 1,024 tiles and 32 MiB of output.
+
+The snapshot index uses `kFarSnapshotIndexSchema` (`luminumbra.snapshot.v2`)
+when it lists derived far members. Indexes without those members retain
+`kSnapshotIndexSchema` (`luminumbra.snapshot.v1`). The FSV1 file version,
+chunk format and simulation authority rules are unchanged.
+
+World entry and destination validation check the directory before adopting
+the world or writing the save. Each present tile must have a canonical name
+and a matching derived index member with the same key, size, generation and
+digest. A corrupt, foreign or unregistered overlay refuses the save and leaves
+its bytes intact. Missing tiles are recoverable.
+
+Saved-source admission takes an immutable copy of usable tiles. Frozen
+band-limited, signed-16 sampling consults them for committed terrain after
+live and parked edits. A missing tile or one overlapped by a newer region
+falls back to the durable chunk lattice. Other sampling profiles use that
+lattice directly. Initial snapshots can contain thousands of regenerable
+records. All records spend header and byte budgets, while the record limit
+applies to edits, water owners and derived records.
 
 ## File name
 
@@ -67,6 +99,7 @@ Decoding returns a typed error and never a partial tile.
 | ReservedBits | flags or a reserved byte is non-zero |
 | InvalidTier | header tier outside 1..5 |
 | KeyMismatch | header key differs from the key in the file name |
+| SnapshotMismatch | size, header generation or digest disagrees with the indexed member |
 | LimitExceeded | brick count or file size over the limits |
 | TrailingBytes | bytes beyond the declared size |
 | CrcMismatch | trailer does not match |

@@ -793,10 +793,10 @@ TEST_F(FarWorldSessionController, DiagnosticsProfileIsCompleteAndFinite) {
     EXPECT_FALSE(excessive.Complete());
     EXPECT_EQ(read.members, 512u);
     EXPECT_EQ(read.records, 512u);
-    EXPECT_EQ(read.headers, 1024u);
+    EXPECT_EQ(read.headers, 8192u);
     EXPECT_EQ(read.probes, 8192u);
-    EXPECT_EQ(read.compressed_member_bytes, 4u * 1024u * 1024u);
-    EXPECT_EQ(read.decoded_member_bytes, 4u * 1024u * 1024u);
+    EXPECT_EQ(read.compressed_member_bytes, 64u * 1024u * 1024u);
+    EXPECT_EQ(read.decoded_member_bytes, 128u * 1024u * 1024u);
     EXPECT_EQ(read.control_bytes, 128u * 1024u);
     EXPECT_EQ(profile.tiles, 512u);
     EXPECT_EQ(profile.operations_per_pump, 32'768u);

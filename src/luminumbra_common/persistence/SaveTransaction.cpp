@@ -13,6 +13,7 @@
 #include "WorkerBoundary.h"
 #include "WorldSaveService.h"
 #include "fields/EnergyFieldState.h"
+#include "world/FarAuthorityOverlay.h"
 
 #include "nlohmann/json.hpp"
 
@@ -3147,6 +3148,12 @@ bool member_path_allowed(std::string_view relative_path) {
         relative_path == "chunks/region/active-regions.arl") {
         return true;
     }
+    if (relative_path.starts_with("far/")) {
+        const auto key = World::ParseFarOverlayFileName(relative_path.substr(4));
+        return key && key->tx >= -World::kFsv1MaxAbsTileIndex &&
+               key->tx <= World::kFsv1MaxAbsTileIndex && key->tz >= -World::kFsv1MaxAbsTileIndex &&
+               key->tz <= World::kFsv1MaxAbsTileIndex;
+    }
     constexpr std::string_view kPrefix = "chunks/region/r.";
     constexpr std::string_view kSuffix = ".lmr";
     if (relative_path.size() <= kPrefix.size() + kSuffix.size() ||
@@ -3165,7 +3172,11 @@ bool member_path_allowed(std::string_view relative_path) {
 
 std::string encode_snapshot_index(const SnapshotIndex& index) {
     nlohmann::json root = nlohmann::json::object();
-    root["schema"] = kSnapshotIndexSchema;
+    const bool has_far_members =
+        std::ranges::any_of(index.members, [](const SnapshotMember& member) {
+            return member.path.starts_with("far/");
+        });
+    root["schema"] = has_far_members ? kFarSnapshotIndexSchema : kSnapshotIndexSchema;
     root["generation"] = index.generation;
     root["tick"] = index.tick;
     root["txn_id"] = index.txn_id;
@@ -3209,7 +3220,8 @@ bool decode_snapshot_index(std::string_view bytes, SnapshotIndex& out, std::stri
         return false;
     }
     const nlohmann::json* schema = Field(root, "schema");
-    if (!schema || !schema->is_string() || schema->get<std::string>() != kSnapshotIndexSchema) {
+    const bool far_schema = schema && *schema == kFarSnapshotIndexSchema;
+    if (!schema || !schema->is_string() || (!far_schema && *schema != kSnapshotIndexSchema)) {
         error = "unsupported snapshot schema";
         return false;
     }
@@ -3301,6 +3313,12 @@ bool decode_snapshot_index(std::string_view bytes, SnapshotIndex& out, std::stri
         }
         member.bytes = member_bytes->get<std::uint64_t>();
         member.generation = member_generation->get<std::uint64_t>();
+        if (member.path.starts_with("far/") &&
+            (!far_schema || member.cls != MemberClass::Derived || !member.generation ||
+             member.generation > index.generation || member.bytes > World::kFsv1MaxFileBytes)) {
+            error = "invalid far overlay member";
+            return false;
+        }
         index.members.push_back(std::move(member));
     }
     out = std::move(index);
@@ -4834,7 +4852,8 @@ bool SaveTransaction::commit(std::vector<std::string>* errors) {
             }
             SnapshotMember member;
             member.path = entry.path;
-            member.cls = MemberClass::Authoritative;
+            member.cls =
+                entry.path.starts_with("far/") ? MemberClass::Derived : MemberClass::Authoritative;
             member.present = digest.present;
             member.bytes = digest.present ? digest.bytes : 0;
             member.fnv64 = digest.present ? digest.fnv64 : 0;

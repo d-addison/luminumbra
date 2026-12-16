@@ -49,8 +49,10 @@ FarWorldSessionLimits(std::uint64_t (*now)(const void*) noexcept,
     limits.source = {
         World::FarWorldAuthorityProducer::kMaxIndexRecords, 4u * 1024u * 1024u, 300'000, {}};
     constexpr std::uint64_t aggregate_bytes = 8ull * 1024ull * 1024ull * 1024ull;
+    // The initial radius-12 snapshot alone contains at least 1,875
+    // regenerable records. Bound their validation separately from authority.
     limits.capture = {
-        {512, 512, 1024, 8192, 4194304, aggregate_bytes, 4194304, aggregate_bytes, 131072},
+        {512, 512, 8192, 8192, 64 * mib, aggregate_bytes, 128 * mib, aggregate_bytes, 131072},
         32'768,
         {now, context, 3'600'000}};
     limits.sampling = {1, 400'000, 20'000'000, 400'000, 64u * 1024u * 1024u};

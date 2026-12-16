@@ -125,6 +125,8 @@ struct SnapshotIndex {
 };
 
 inline constexpr const char* kSnapshotIndexSchema = "luminumbra.snapshot.v1";
+// Only snapshots carrying derived FSV1 members require the extended allow-list.
+inline constexpr const char* kFarSnapshotIndexSchema = "luminumbra.snapshot.v2";
 inline constexpr const char* kJournalSchema = "luminumbra.journal.v6";
 inline constexpr std::size_t kMaxSnapshotMembers = 1'048'576;
 inline constexpr std::size_t kMaxSnapshotIndexBytes = 16u * 1024u * 1024u;
@@ -138,8 +140,9 @@ std::filesystem::path journal_directory(const std::filesystem::path& save_dir);
 // Allow-list for relative member paths: world_info.json, aether_state.efs and
 // chunks/region/{world-manifest.json, plant-entities.json, plant-identities.json,
 // ground-objects.json, creature-entities.json, field-pages.fpg, active-regions.arl,
-// simulation-pending.spn, r.<int>.<int>.lmr}. Rejects empty, absolute, drive/UNC, backslash and any
-// ".." component. snapshot.json itself is not a member.
+// simulation-pending.spn, r.<int>.<int>.lmr} and canonical far/v<tier>.<tx>.<tz>.lmr overlays.
+// Rejects empty, absolute, drive/UNC, backslash and any ".." component.
+// snapshot.json itself is not a member.
 bool member_path_allowed(std::string_view relative_path);
 
 // Canonical deterministic JSON encoding / strict decoding. decode enforces the schema, sorted

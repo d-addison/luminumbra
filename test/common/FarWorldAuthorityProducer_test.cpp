@@ -1865,6 +1865,69 @@ TEST_F(FarWorldSourceCaptureTest, IndexedDerivedOnlyRegionScansReleaseScratchPer
     EXPECT_EQ(eight_region_peak, one_region_peak);
 }
 
+TEST_F(FarWorldSourceCaptureTest, AdjacentWaterRevisionsCannotCancelOneAnother) {
+    auto first = WaterOwner({0, 0, 0});
+    auto second = WaterOwner({1, 0, 0});
+    // The old commutative sum swapped the two XOR terms on a simultaneous 0 -> 1.
+    const auto legacy = [&] {
+        return (first->get_id() ^ first->water_revision()) +
+               (second->get_id() ^ second->water_revision());
+    };
+    const auto token = legacy();
+    producer.changes()->membership(first, false, true);
+    producer.changes()->membership(second, false, true);
+    Request();
+    producer.pump_capture();
+    producer.pump_capture();
+    ASSERT_TRUE(producer.capture_status().latest_ready);
+    const auto serial = producer.capture_status().serving_serial;
+    first->water_depth_mm[0] = 17;
+    second->water_depth_mm[0] = 29;
+    first->mark_water_state_dirty();
+    second->mark_water_state_dirty();
+    ASSERT_EQ(legacy(), token);
+    ASSERT_TRUE(producer.needs_capture_boundary());
+    producer.pump_capture();
+    producer.pump_capture();
+    ASSERT_TRUE(producer.capture_status().latest_ready);
+    ASSERT_GT(producer.capture_status().serving_serial, serial);
+    const auto& images = producer.capture()->published;
+    ASSERT_EQ(images.size(), 2u);
+    for (const auto& image : images) {
+        ASSERT_FALSE(image.depth.empty());
+        EXPECT_EQ(image.depth.front(), image.coords.x == 0 ? 17 : 29);
+    }
+}
+
+TEST_F(FarWorldSourceCaptureTest, UnchangedCapturePollsVisitNoResidentOrParkedRecords) {
+    std::vector<std::shared_ptr<Chunk>> owners;
+    for (int x = 0; x < 512; ++x) {
+        owners.push_back(WaterOwner({x, 0, 0}));
+        producer.changes()->membership(owners.back(), x % 2 != 0, true);
+    }
+    Request();
+    producer.pump_capture();
+    producer.pump_capture();
+    ASSERT_TRUE(producer.capture_status().latest_ready);
+    const auto before = producer.counters();
+    ASSERT_GT(before.index_visited, 0u);
+    const auto serial = producer.capture_status().serving_serial;
+    const auto decodes = Save::chunk_record_decode_count_for_testing();
+    for (int poll = 0; poll < 32; ++poll) {
+        EXPECT_FALSE(producer.needs_capture_boundary());
+        EXPECT_EQ(producer.pump_capture(64), 0u);
+    }
+    const auto after = producer.counters();
+    EXPECT_EQ(after.tick_items, before.tick_items);
+    EXPECT_EQ(after.index_visited, before.index_visited);
+    EXPECT_EQ(after.query_items, before.query_items);
+    EXPECT_EQ(after.copied_records, before.copied_records);
+    EXPECT_EQ(Save::chunk_record_decode_count_for_testing(), decodes);
+    EXPECT_EQ(producer.capture_status().serving_serial, serial);
+    owners[1]->mark_water_state_dirty();
+    EXPECT_TRUE(producer.needs_capture_boundary());
+}
+
 TEST_F(FarWorldSourceCaptureTest, CopiesAllWindowsAtOneBoundaryAndCoalescesSuccessorEdits) {
     auto first = Edited({0, 0, 0}, 1.0f);
     auto second = Edited({1, 0, 0}, 2.0f);

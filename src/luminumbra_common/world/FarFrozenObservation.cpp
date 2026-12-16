@@ -106,23 +106,42 @@ AxisIndex(std::int64_t p, std::int64_t origin, std::size_t side, std::uint32_t s
     const auto index = static_cast<std::size_t>((p - origin) / step);
     return index < side ? std::optional<std::size_t>{index} : std::nullopt;
 }
-template<class T, class Callback, class... Args>
-Error Resolve(std::initializer_list<const Callback*> layers,
+Error Resolve(const FarFrozenCaptureSource& source,
+              std::initializer_list<const FarFrozenTerrainOverride*> layers,
               FarFrozenCaptureWork& work,
-              T& value,
-              Args... args) {
+              FarVolumeSample& value,
+              std::uint8_t tier,
+              const FarVolumePosition& position) {
     for (const auto* callback : layers) {
         if (!*callback)
             continue;
         if (!work.ChargeDensity())
             return WorkError(work);
-        const auto result = (*callback)(args...);
+        const auto result = (*callback)(tier, position);
         if (!work.CheckDeadline())
             return WorkError(work);
         switch (result.presence) {
             case FarFrozenPresence::Absent:
                 break;
             case FarFrozenPresence::Present:
+                // Only the matching committed layer may use a derived sample.
+                // Live/parked edits win and missing bricks retain LOD-0 truth.
+                if (callback == &source.committed && source.overlays &&
+                    source.pristine.caves == FarCaveMode::BandLimited &&
+                    source.pristine.numeric == FarVolumeNumericProfile::LegacySigned16) {
+                    std::optional<FarVolumeSample> sample;
+                    if (SampleFarOverlay(*source.overlays,
+                                         tier,
+                                         position,
+                                         value.material,
+                                         source.overlays->size(),
+                                         sample) != FarOverlaySampleError::None)
+                        return Error::Unavailable;
+                    if (sample) {
+                        value = *sample;
+                        return Error::None;
+                    }
+                }
                 value = result.sample;
                 return Error::None;
             case FarFrozenPresence::Unavailable:
@@ -668,12 +687,13 @@ FarFrozenCaptureError FarFrozenObservation::Capture::Density(std::uint64_t remai
     image_->pristine_.push_back(*sample);
     const auto error =
         session_edits_
-            ? Resolve<FarVolumeSample>({&source_->live, &source_->parked, &source_->committed},
-                                       work,
-                                       *sample,
-                                       grid.region.tier,
-                                       p)
-            : Resolve<FarVolumeSample>({&source_->committed}, work, *sample, grid.region.tier, p);
+            ? Resolve(*source_,
+                      {&source_->live, &source_->parked, &source_->committed},
+                      work,
+                      *sample,
+                      grid.region.tier,
+                      p)
+            : Resolve(*source_, {&source_->committed}, work, *sample, grid.region.tier, p);
     if (error != Error::None)
         return error;
     if (!std::isfinite(sample->density))
