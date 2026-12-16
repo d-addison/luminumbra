@@ -1206,6 +1206,10 @@ struct PhysicsSystem::SimulationCollisions {
     bool ready = false;
     std::uint64_t tick = std::numeric_limits<std::uint64_t>::max();
     std::uint64_t edit_revision = 0;
+    // This tick's creature candidates, bounded by the owner budget. A body view
+    // reserved later in the same tick rebuilds the horizon and must keep them.
+    std::vector<Vec3> creatures;
+    std::uint64_t creature_tick = std::numeric_limits<std::uint64_t>::max();
 };
 
 bool PhysicsSystem::simulation_collisions_enabled() const {
@@ -1477,8 +1481,12 @@ PhysicsSystem::prepare_collision_view(std::span<const body::OwnerRequest> owners
                 anchors[anchor_count++] = owners[i].anchor;
             }
         }
+        std::span<const Vec3> creatures;
+        if (m_simulation_collisions && m_simulation_collisions->creature_tick == tick) {
+            creatures = m_simulation_collisions->creatures;
+        }
         if (!prepare_simulation_collisions_impl(
-                std::span<const Vec3>(anchors.data(), anchor_count), tick, false)) {
+                std::span<const Vec3>(anchors.data(), anchor_count), tick, false, creatures)) {
             view.column_count = 0;
             ++state.totals.refusals;
             return {body::Refusal::BodyPoolRefused, {}};
@@ -1677,7 +1685,16 @@ const body::ViewTotals& PhysicsSystem::collision_view_totals() const {
 bool PhysicsSystem::prepare_simulation_collisions(std::span<const Vec3> anchors,
                                                   std::uint64_t tick,
                                                   std::span<const Vec3> creatures) {
-    return prepare_simulation_collisions_impl(anchors, tick, false, creatures);
+    if (!prepare_simulation_collisions_impl(anchors, tick, false, creatures)) {
+        return false;
+    }
+    if (m_simulation_collisions) {
+        auto& state = *m_simulation_collisions;
+        const auto kept = creatures.first(std::min(creatures.size(), kSimulationOwnerBudget));
+        state.creatures.assign(kept.begin(), kept.end());
+        state.creature_tick = tick;
+    }
+    return true;
 }
 
 bool PhysicsSystem::refresh_simulation_collisions(const Vec3& edit_anchor) {
