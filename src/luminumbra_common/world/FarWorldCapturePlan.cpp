@@ -211,7 +211,7 @@ FarWorldCapturePlan::Result FarWorldCapturePlan::Pump(std::uint64_t allowance) {
         return {Error::Inactive};
     }
     Result result;
-    while (result.work < allowance) {
+    while (result.work < allowance && !impl_->sampling.ShouldYield()) {
         if (!impl_->Current()) {
             result.error = Error::SourceChanged;
             break;

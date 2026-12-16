@@ -12,6 +12,7 @@
 #include "../world/MarchingCubes.h"
 #include "../world/NearTerrainMeshSnapshot.h"
 #include "../world/WaterfallSites.h"
+#include "FarDensityRow.h"
 #include "RegionalWater.h"
 #include "WaterSystem.h"
 #include "core/Profiler.h"
@@ -882,7 +883,9 @@ bool SHIELD_WorldSystem::publish_front_generation_batch(bool force) {
             if (chunk->get_state() == Luminumbra::ChunkState::Loading) {
                 set_renderable_chunk_state(*chunk, Luminumbra::ChunkState::Idle);
             }
-            if (m_far_world_changes) {
+            // Only an owner (e.g. a water-only backfill) can enter the
+            // published far source when Loading ends.
+            if (m_far_world_changes && chunk->has_simulation_authority()) {
                 m_far_world_changes->notify(chunk->get_coords(),
                                             World::FarWorldAuthorityChange::Membership);
             }
@@ -2263,6 +2266,60 @@ float SHIELD_WorldSystem::CliffTerracedHeight(float world_x, float world_z, floa
     return height + (terraced - height) * mask;
 }
 
+namespace {
+float CombineCaveDensity(const TerrainGenParams& params,
+                         float terrain_density,
+                         float effective_cap,
+                         float feature_carve,
+                         float cheese,
+                         float sp,
+                         float w) {
+    float density = apply_cave_field(terrain_density, cheese, params, effective_cap, feature_carve);
+
+    // SPAGHETTI tunnels: |noise| small => near a tunnel centerline => air. Seed +20 keeps
+    // the tunnel field decorrelated from the cheese field (m_seed + 1).
+    const float thickness = std::max(1e-4f, params.spaghetti_thickness);
+    const float edge = thickness - std::abs(sp); // >0 inside the tunnel, peak at the centerline
+    if (edge > 0.0f) {
+        const float tunnel_density = (edge / thickness) * params.cave_carve_value;
+        // Respect the per-column surface cap exactly like the cheese field (no surface breaches).
+        const float cap_blend = cave_surface_blend(terrain_density, effective_cap);
+        const float capped = terrain_density + (tunnel_density - terrain_density) * cap_blend;
+        density = std::max(density, capped);
+    }
+
+    // WORLEY CHEESE caverns: big ROUNDED rooms at cell interiors. / (Index0Div1) is small
+    // at a cell centre -> carve an open room; ->1 at the cell wall -> stone. Low frequency =>
+    // dramatic chambers. Composed via the same surface cap + max as the cheese/spaghetti terms.
+
+    const float room = params.worley_threshold - w; // >0 inside a room (w below threshold)
+    if (room > 0.0f) {
+        const float room_density =
+            (room / std::max(1e-4f, params.worley_threshold)) * params.cave_carve_value;
+        const float cap_blend = cave_surface_blend(terrain_density, effective_cap);
+        const float capped = terrain_density + (room_density - terrain_density) * cap_blend;
+        density = std::max(density, capped);
+    }
+
+    if (params.surface_sampling_revision >= kCaveRoofTerrainRevision && feature_carve > 0) {
+        // The noise cap measures depth from the uncut heightmap. A shaft can
+        // reach through that cap. Keep two metres of solid on the rock side of
+        // the signed opening surface before allowing any noise channel to win.
+        constexpr float roof_m = 2.0f;
+        const float opening = terrain_density + feature_carve;
+        density = std::max(opening, std::min(density, -opening - roof_m));
+    }
+    return density;
+}
+
+void ValidateFarDensityPosition(const Vec3& wp, float surface_h) {
+    for (float component : {wp.x, wp.y, wp.z, surface_h})
+        if (!std::isfinite(component) ||
+            std::abs(component) >= World::kFarVolumeExactCoordinateLimitMeters - 64)
+            throw std::invalid_argument("Invalid pristine far density coordinate");
+}
+} // namespace
+
 //  shared surface-break sampler. Scans the fixed 3x3 doline-cell neighborhood
 // around world_pos, decodes each cell deterministically, and combines features with
 // order-free ops (min cap, max carve). For each feature it runs an
@@ -2295,54 +2352,25 @@ float SHIELD_WorldSystem::EvaluateCaveDensity(const Vec3& wp,
                                                              wp.y * m_params.cave_frequency,
                                                              wp.z * m_params.cave_frequency,
                                                              m_seed + 1);
-    float density =
-        apply_cave_field(terrain_density, cheese, m_params, effective_cap, feature_carve);
-
-    // SPAGHETTI tunnels: |noise| small => near a tunnel centerline => air. Seed +20 keeps
-    // the tunnel field decorrelated from the cheese field (m_seed + 1).
     const float sp = m_spaghetti_generator->GenSingle3D(wp.x * m_params.spaghetti_frequency,
                                                         wp.y * m_params.spaghetti_frequency,
                                                         wp.z * m_params.spaghetti_frequency,
                                                         m_seed + 20);
-    const float thickness = std::max(1e-4f, m_params.spaghetti_thickness);
-    const float edge = thickness - std::abs(sp); // >0 inside the tunnel, peak at the centerline
-    if (edge > 0.0f) {
-        const float tunnel_density = (edge / thickness) * m_params.cave_carve_value;
-        // Respect the per-column surface cap exactly like the cheese field (no surface breaches).
-        const float cap_blend = cave_surface_blend(terrain_density, effective_cap);
-        const float capped = terrain_density + (tunnel_density - terrain_density) * cap_blend;
-        density = std::max(density, capped);
-    }
-
-    // WORLEY CHEESE caverns: big ROUNDED rooms at cell interiors. / (Index0Div1) is small
-    // at a cell centre -> carve an open room; ->1 at the cell wall -> stone. Low frequency =>
-    // dramatic chambers. Composed via the same surface cap + max as the cheese/spaghetti terms.
-
     const float w = m_worley_generator->GenSingle3D(wp.x * m_params.worley_frequency,
                                                     wp.y * m_params.worley_frequency,
                                                     wp.z * m_params.worley_frequency,
                                                     m_seed + 21);
-    const float room = m_params.worley_threshold - w; // >0 inside a room (w below threshold)
-    if (room > 0.0f) {
-        const float room_density =
-            (room / std::max(1e-4f, m_params.worley_threshold)) * m_params.cave_carve_value;
-        const float cap_blend = cave_surface_blend(terrain_density, effective_cap);
-        const float capped = terrain_density + (room_density - terrain_density) * cap_blend;
-        density = std::max(density, capped);
-    }
-
-    if (m_params.surface_sampling_revision >= kCaveRoofTerrainRevision && feature_carve > 0) {
-        // The noise cap measures depth from the uncut heightmap. A shaft can
-        // reach through that cap. Keep two metres of solid on the rock side of
-        // the signed opening surface before allowing any noise channel to win.
-        constexpr float roof_m = 2.0f;
-        const float opening = terrain_density + feature_carve;
-        density = std::max(opening, std::min(density, -opening - roof_m));
-    }
-    return density;
+    return CombineCaveDensity(
+        m_params, terrain_density, effective_cap, feature_carve, cheese, sp, w);
 }
 
 float SHIELD_WorldSystem::AnalyticSurfaceOpeningDensity(const Vec3& wp, float surface_h) const {
+    bool inside;
+    return AnalyticOpeningAt(wp, surface_h, inside);
+}
+
+float SHIELD_WorldSystem::AnalyticOpeningAt(const Vec3& wp, float surface_h, bool& inside) const {
+    inside = false;
     for (float component : {wp.x, wp.y, wp.z, surface_h})
         if (!std::isfinite(component) ||
             std::abs(component) >= World::kFarVolumeExactCoordinateLimitMeters - 64)
@@ -2368,6 +2396,7 @@ float SHIELD_WorldSystem::AnalyticSurfaceOpeningDensity(const Vec3& wp, float su
             const float distance = std::sqrt(x * x + z * z);
             if (distance >= f.radius)
                 continue;
+            inside = true;
             const float depth = surface_h - wp.y;
             const float sd =
                 f.shaft ? sdVerticalCapsule(distance, depth, 0.0f, f.depth, f.radius * 0.45f)
@@ -2394,10 +2423,7 @@ float SHIELD_WorldSystem::SamplePristineFarDensity(const Vec3& wp,
     if ((spacing != 4 && spacing != 8 && spacing != 16 && spacing != 32 && spacing != 64) ||
         (mode != World::FarCaveMode::BandLimited && mode != World::FarCaveMode::BoxFiltered))
         throw std::invalid_argument("Invalid pristine far density sampling mode");
-    for (float component : {wp.x, wp.y, wp.z, surface_h})
-        if (!std::isfinite(component) ||
-            std::abs(component) >= World::kFarVolumeExactCoordinateLimitMeters - 64)
-            throw std::invalid_argument("Invalid pristine far density coordinate");
+    ValidateFarDensityPosition(wp, surface_h);
     if (spacing <= 8)
         return get_density_at_from_precalculated(wp, surface_h);
     const float terrain = wp.y - surface_h;
@@ -2421,6 +2447,138 @@ float SHIELD_WorldSystem::SamplePristineFarDensity(const Vec3& wp,
     });
     const float filtered = terrain + carve;
     return std::max(filtered, analytic);
+}
+
+void FarDensityRow::Sample(const World::FarVolumePosition& first,
+                           std::uint32_t spacing,
+                           World::FarCaveMode mode,
+                           std::size_t x,
+                           std::span<const float> heights,
+                           std::span<World::FarVolumeSample> output) {
+    if (output.size() > kBatch || heights.size() != output.size() ||
+        x > taps_.size() - output.size())
+        throw std::invalid_argument("Invalid far density row");
+    const auto& params = world_.get_params();
+    const bool filtered = spacing > 8;
+    const bool noise =
+        params.caves_enabled && (spacing <= 16 || mode == World::FarCaveMode::BoxFiltered);
+    const auto position = [&](std::size_t i) {
+        return Vec3(static_cast<float>(first.x + static_cast<std::int64_t>(i) * spacing),
+                    static_cast<float>(first.y),
+                    static_cast<float>(first.z));
+    };
+    for (std::size_t i = 0; i < output.size(); ++i) {
+        const auto p = position(i);
+        const auto material = p.y < heights[i] - 4.0f
+                                  ? MaterialType::Stone
+                                  : world_.SurfaceVertexMaterial(p.x, p.z, heights[i]);
+        output[i].material = static_cast<std::uint8_t>(material);
+        ValidateFarDensityPosition(p, heights[i]);
+        if (!params.caves_enabled) {
+            output[i].density = p.y - heights[i];
+        } else if (filtered) {
+            auto& column = taps_[x + i];
+            // The opening SDF varies with Y. Its finite horizontal footprint
+            // does not. Reuse only a proven miss, never a sampled density.
+            output[i].density =
+                column.z == first.z && !column.inside_footprint
+                    ? p.y - heights[i]
+                    : world_.AnalyticOpeningAt(p, heights[i], column.inside_footprint);
+            if (!noise)
+                column.z = first.z;
+        }
+    }
+    if (!noise)
+        return;
+
+    // Use the very same scaled inputs and noise nodes as EvaluateCaveDensity.
+    // FastNoise may read a full vector at the tail of a partial row.
+    constexpr auto capacity = kBatch * 8;
+    std::array<Vec3, capacity> positions;
+    std::array<float, capacity> base, cap, carve;
+    const std::size_t width = filtered ? 8 : 1;
+    const auto count = width * output.size();
+    const float offset = static_cast<float>(spacing) * 0.25f;
+    for (std::size_t i = 0; i < output.size(); ++i) {
+        const auto p = position(i);
+        auto& column = taps_[x + i];
+        if (!filtered) {
+            const auto feature =
+                column.z == first.z && !column.inside_footprint
+                    ? SHIELD_WorldSystem::SurfaceBreakSample{kCaveSurfaceCapDepth, 0.0f}
+                    : world_.sample_surface_breaks(p, heights[i]);
+            column.z = first.z;
+            column.inside_footprint = feature.inside_footprint;
+            positions[i] = p;
+            base[i] = p.y - heights[i];
+            cap[i] = feature.effective_cap;
+            carve[i] = feature.carve;
+            continue;
+        }
+        // Match BoxFilterFarVolumeCarve's Z, Y, X loop, including summation order.
+        for (std::size_t tap = 0; tap < 8; ++tap) {
+            const auto j = i * 8 + tap;
+            const auto q = p + Vec3(tap & 1 ? offset : -offset,
+                                    tap & 2 ? offset : -offset,
+                                    tap & 4 ? offset : -offset);
+            auto& sample = column.taps[(tap >> 2) * 2 + (tap & 1)];
+            if (column.z != first.z && !(tap & 2)) {
+                sample.height = world_.GetTerrainHeightAt(q.x, q.z);
+                sample.cap = world_.sample_surface_breaks(q, sample.height).effective_cap;
+            }
+            positions[j] = q;
+            base[j] = q.y - sample.height;
+            cap[j] = sample.cap;
+            carve[j] = 0.0f;
+        }
+        column.z = first.z;
+    }
+
+    using Buffer = std::array<float, capacity + kNoiseSimdWidth>;
+    Buffer xs{}, ys{}, zs{}, cheese, spaghetti, worley;
+    const auto generate = [&](const auto& node, float frequency, int seed, Buffer& values) {
+        for (std::size_t i = 0; i < count; ++i) {
+            xs[i] = positions[i].x * frequency;
+            ys[i] = positions[i].y * frequency;
+            zs[i] = positions[i].z * frequency;
+        }
+        node->GenPositionArray3D(values.data(),
+                                 static_cast<int>(count),
+                                 xs.data(),
+                                 ys.data(),
+                                 zs.data(),
+                                 0.0f,
+                                 0.0f,
+                                 0.0f,
+                                 seed);
+    };
+    generate(world_.m_cave_generator, params.cave_frequency, world_.m_seed + 1, cheese);
+    generate(
+        world_.m_spaghetti_generator, params.spaghetti_frequency, world_.m_seed + 20, spaghetti);
+    generate(world_.m_worley_generator, params.worley_frequency, world_.m_seed + 21, worley);
+    for (std::size_t i = 0; i < output.size(); ++i) {
+        double sum = 0;
+        for (std::size_t j = i * width; j < (i + 1) * width; ++j) {
+            const auto density =
+                cave_surface_blend(base[j], cap[j]) == 0.0f
+                    ? world_.EvaluateCaveDensity(positions[j], base[j], cap[j], carve[j])
+                    : CombineCaveDensity(
+                          params, base[j], cap[j], carve[j], cheese[j], spaghetti[j], worley[j]);
+            if (filtered) {
+                const float value = std::max(0.0f, density - base[j]);
+                if (!std::isfinite(value))
+                    throw std::invalid_argument("Invalid far-volume carve contribution");
+                sum += value;
+            } else {
+                output[i].density = density;
+            }
+        }
+        if (filtered) {
+            const float terrain = position(i).y - heights[i];
+            output[i].density =
+                std::max(terrain + static_cast<float>(sum * 0.125), output[i].density);
+        }
+    }
 }
 
 float SHIELD_WorldSystem::SurfaceBreakCellSize() const {
@@ -2510,6 +2668,7 @@ SHIELD_WorldSystem::SurfaceBreakSample SHIELD_WorldSystem::sample_surface_breaks
             if (dist2 >= f.radius * f.radius) {
                 continue; // outside this feature's finite support
             }
+            out.inside_footprint = true;
             const float dist = std::sqrt(dist2);
             const float t = 1.0f - (dist / f.radius); // 1 at center -> 0 at rim
 

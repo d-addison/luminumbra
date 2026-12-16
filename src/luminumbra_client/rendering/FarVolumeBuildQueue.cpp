@@ -74,6 +74,7 @@ FarVolumeQueueCompletion::operator=(FarVolumeQueueCompletion&& other) noexcept {
         identity_ = other.identity_;
         status_ = other.status_;
         compilation_failure_ = other.compilation_failure_;
+        memory_refusal_ = other.memory_refusal_;
         conversion_failure_ = other.conversion_failure_;
         water_failure_ = other.water_failure_;
     }
@@ -202,6 +203,7 @@ void FarVolumeBuildQueue::Run(Slot* slot) noexcept {
     // Enqueue has succeeded before Run can begin. Expose unused collateral
     // before compilation, just as ordinary successful eviction would do.
     slot->prepaid.Reset();
+    World::FarVolumeMemoryPool::RefusalScope const capture(*slot->pool, result.memory_refusal_);
     try {
         if (slot->cancelled.load(std::memory_order_acquire))
             result.status_ = FarVolumeBuildStatus::Cancelled;

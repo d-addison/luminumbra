@@ -291,6 +291,8 @@ struct ChunkLOD {
 class WaterSystem;
 
 class SHIELD_WorldSystem {
+    friend class FarDensityRow;
+
 public:
     struct StreamingBudgetFrameStats {
         int update_interval_frames = 0;
@@ -1835,7 +1837,10 @@ private:
     struct SurfaceBreakSample {
         float effective_cap;
         float carve;
+        bool inside_footprint = false;
     };
+    float
+    AnalyticOpeningAt(const Vec3& world_pos, float surface_height, bool& inside_footprint) const;
     SurfaceBreakSample sample_surface_breaks(const Vec3& world_pos,
                                              float surface_h,
                                              SamplingCache* cache = nullptr) const;

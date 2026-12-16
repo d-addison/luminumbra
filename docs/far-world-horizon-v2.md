@@ -41,33 +41,161 @@ A Ladder request can select Legacy for any of these reasons.
 A preparation refusal can switch to Legacy in the same frame. A suppressed
 draw or `submission_refusal` alone leaves the selected mode intact.
 
-## Reference admission test
+## Reference admission and coverage test
 
 `DefaultPresetAdmitsLadderWithinQualificationWarmup` reads the default preset,
 seed, camera position and warmup from the far-budget matrix. The standard test
-checks full-set capacity and admits a real outer tile from the saved world.
-Run the extended release test to capture all 116 wanted tiles without a client.
+checks full-set capacity and builds one tile per tier plus V2 at `(-3, -1)`
+from the saved world. A temporary pool reservation simulates the last two V2
+workers sharing scratch after 22 uploads. The test requires one rejection
+and a successful retry within the space left after 23 uploads. It drains the
+job system, uploads to a fake GPU backend and checks all-tier coverage. The
+extended release test exercises all 116 wanted tiles without a client. It
+times the first accepted target from the initial request, including source
+reads and planning, against the 90-second cold deadline. Run this test on an
+idle host. The short and extended tests also check deterministic sample counts.
 
 ```sh
-cmake --build --preset release --target common_tests -j4
+cmake --build --preset release --target common_tests --parallel 2
 LUMINUMBRA_TEST_FULL_FAR_CAPTURE=1 ctest --preset release --no-tests=error -V \
   -R '^FarWorldSessionController.DefaultPresetAdmitsLadderWithinQualificationWarmup$'
 ```
 
-The reference took one source frame, four planning frames and 222 admission
-frames. The frozen set retained approximately 502, 278, 175, 124 and 112 MiB
+At the reference pose, the V1 tile at `(-1, -3)` requires 358,959 vertices
+and 2,067,522 indices including water. The V3 tile at the same coordinates
+uses 982,296 terrain indices and 1,002,852 combined indices. Session tiers
+V1 through V3 allow up to 524,288 vertices and 2,621,440 indices per combined
+mesh, within the existing 16 MiB conversion and upload limits.
+
+The headless reference took one source frame, four planning frames and 221
+admission frames. The frozen set retained approximately 502, 278, 175, 124 and 112 MiB
 in tiers V1 through V5. The session limits allow serving and target sets to
 coexist during a refresh and reserve space for tile builds. These figures
 describe a headless CPU capture. Native GPU coverage and performance still
 require separate measurement.
+
+### Cold sampling
+
+During initial planning the producer can retain the 131 by 131 height and
+water columns, including the normal halo. Coverage still uses only the inner
+129 by 129 heights. Scratch is charged to the source pool and released as
+each tile is consumed or the transaction ends. Reuse requires a complete
+tile, the same accepted source, world, terrain generation and field identity.
+If scratch is unavailable the producer samples the columns again.
+
+After validating all terrain contributors, a tile with no terrain overrides
+needs one density sample per lattice node. The producer evaluates short rows
+under the world sampling scope and preserves both pristine and composed
+records. The box filter reuses the four horizontal tap heights and cave caps
+down each column while evaluating all eight 3D taps in the original order.
+Each node and fingerprint record still consumes a pump operation. Tiles with
+terrain authority retain the live, parked and committed point resolvers.
+
+The saved reference reports 74,341,452 density samples, 7,902,384 height
+samples and 9,953,380 water samples. These counters include resolver calls.
+Published edits can change them. The scalar comparison test covers all five
+tiers and both cave policies across partial pumps.
+
+## Rejected session requests
+
+The scheduler checks for 64 MiB of free space before dispatch. Growing a
+buffer requires room for both buffers, sibling scratch and resident data.
+In the native capture the V2 pool peaked at 797,564,692 of 805,306,368 bytes.
+The headless overlap test reproduced a 29,360,128-byte vertex allocation
+with 787,995,898 bytes in use. The capture recorded only the peak and refusal
+count, so the worker's exact figures on that run are unknown.
+
+After a pool refusal or interrupted dispatch, the scheduler returns the tile
+to `Wanted` for one retry. It drains that tier's workers and retained results,
+then runs the retry alone through upload. Frame attempt and byte limits still
+apply. Benchmark warmup stays active while the retry is outstanding.
+
+Each rejection produces one `Far ladder request rejected` warning with the
+tier, key, publication serial, requested and resolved spans, reason, limits,
+attempt number and retry decision. For `PoolAdmission`, `requested_bytes`
+and `used_bytes` come from the failing worker's reservation check. An
+invalid request, a hard limit or an exhausted retry leaves the tile in
+`RequestRejected` and ends the refresh with `AdmissionFailed`. The failed
+tile cannot qualify as covering. A new publication can retry it.
+
+The refresh receipt reports `Complete` only after all target pairs cover
+with complete water. Cancelling a session while it waits for a tile records
+`Cancelled` even if the source and preparation stages finished successfully.
+The cold fill clock starts before preparation, independently of this receipt.
+When the first accepted publication advances the bake generation from zero,
+the measurement starts an `edit_bake` event. A successful bake leaves any
+earlier cold timeout in the report.
+
+## Live refreshes
+
+The owner compares a live water publication with the integer grid in the
+current capture. A depth change below 10 mm in every cell can wait when the
+bed, resolution and wet cells are unchanged. Five successive 2 mm rises
+therefore request a refresh. A shoreline crossing requests one immediately.
+Missing or ambiguous ownership, an invalid grid and notifications from other
+threads take the ordinary dirty path. Every capture still copies exact depths,
+including smaller changes. Simulation, saves and near-water mesh invalidation
+keep their own cadence.
+
+During play, source assembly, coverage planning and admission share a 2 ms
+yield point per prepared frame. The 32,768 operation ceiling and the source
+and transaction deadlines still apply. The owner takes the bounded live
+snapshot at one publication boundary. The I/O executor reads one saved
+window at a time. A busy queue costs a retry on a later frame. The owner
+checks the result and merges it in canonical order. A slice can finish its
+current operation, including the snapshot or a short sampling batch.
+Explicit save and retirement fences drain a running read.
+
+To confirm on a native run, keep regional water ticking after all tiers
+settle. Hold the camera and committed generation fixed. First exercise
+1000 to 1002 mm with no shoreline change, then cross the threshold. Join
+`frame_samples[]` to `far_world.frames[]` on `frame`. Record `cpu_submit_ms`,
+`frame_wall_ms` and, on builds with the preparation timer,
+`cpu_far_session_ms`. Check the maximum as well as the distribution by
+stage. Use changes in `refresh_work.source_copied_bytes`, `source_read_bytes`,
+`source_decode_work`, `source_ms`, `capture_work`, `admission_work` and
+`admission_height_observations`. These counters accumulate within a refresh
+and reset when the next one starts. Source time measures owner work.
+The log receipt's `elapsed_ticks` includes waiting for I/O.
+
+Small oscillations should leave the serials and counters unchanged.
+For a completed refresh compare `world_epoch`, `committed_generation`,
+`serving_committed_generation`, `serving_serial`, `target_serial` and
+`manifest_fingerprint` with a reference at the same publication.
+Check `effective_mode`, `latest_target_ready`, `coverage_settled`,
+`tiers[].settled`, `refusal`, `source_error`, `capture_error`,
+`submission_refusal` and `suppressed`. Require the refresh receipt to finish
+with `outcome=Complete`.
 
 ## Native diagnostics measurement
 
 `--far-ladder-diagnostics` labels a calibration run. Production and calibration
 share the same authority path. An explicit Legacy request skips attachment in
 both cases. Only benchmark warmup gets a larger bounded slice of planning and
-admission work. Synchronous read limits, deadlines and the per-frame work
-allowance during play and measurement stay unchanged.
+admission work. Warmup reads saved windows synchronously under the same
+read limits and deadlines.
+
+The client logs one `Far ladder refresh request` when it starts a transaction.
+`reason` identifies `initial`, `wanted_set`, `retry` or a source change
+(`terrain`, `water`, `membership`, `saved_source`, `all_dirty`, `overflow`
+or `capture_request`). `source_frame` is the first controller pump that saw
+the pending source change, or zero for a camera-only or initial request.
+`start_frame` and `warmup` describe when the request actually started.
+These are renderer frame IDs, which include loading and extra warmup renders.
+The terminal receipt repeats `reason` and `start_frame`. A change can wait
+behind an active build until the pump after completion.
+
+Check `far_world.frames[].refresh_work` across the measured window. Its
+counters accumulate within a refresh and retain the completed values while
+idle. A new source read and reset of `capture_work` and `admission_work`
+can precede a change in the reported serials. Live water can change within
+one committed generation. The old tiles can still cover while a new target
+is in admission, when `latest_target_ready` and `coverage_settled` are false.
+This starts on the pump that finishes planning, even before the first
+admission operation. Compare per-frame `frame_samples[].cpu_far_session_ms`
+with changes in the work counters to identify costly pumps.
+For a settled fixed-view v3 run, expect unchanged counters, both flags true
+and no further refresh receipt at shutdown.
 
 Benchmark JSON records the normal Ladder binding in `far_world.session_binding`
 and leaves `far_world.diagnostics_binding` inactive. Calibration uses
@@ -111,7 +239,9 @@ add these arguments to the otherwise identical capture commands:
 declared as `"cli:--systems-config":"legacy-systems.json"` (or the Ladder path).
 The Ladder declaration also includes `"cli:--far-ladder-diagnostics":"true"`.
 Use v3 for `--declare-render-overrides`, whose object must exactly match all
-observed render overrides. The Ladder run must show effective Ladder on settled
+observed render overrides. When supplying `--runtime-artifact-dir`, declare
+`cli:--runtime-artifact-dir` with the same argument in the override file.
+The Ladder run must show effective Ladder on settled
 measured frames; use `--ladder-baseline` to require every measured frame to meet
 the full Ladder coverage and authority checks. Keep profile, capture size,
 warmup and measured frame count identical within each reference pair.
