@@ -310,4 +310,35 @@ void main() {
     EXPECT_EQ(trace.visibility.size(), 1u);
 }
 
+GLenum GLAPIENTRY Timeout(GLsync, GLbitfield, GLuint64 timeout) {
+    EXPECT_EQ(timeout, 0u);
+    return GL_TIMEOUT_EXPIRED;
+}
+
+TEST_F(RhiCompute, WindowCountsStayWithTheirSubmittedCommand) {
+    FoliageTest::ScopedPass cpu, gpu;
+    ASSERT_NO_FATAL_FAILURE(Initialize(cpu.pass(), false));
+    ASSERT_NO_FATAL_FAILURE(Initialize(gpu.pass()));
+    const auto chunks = Chunks(2);
+    Rebuild(cpu.pass(), chunks, 1);
+    Rebuild(gpu.pass(), chunks, 1);
+    FoliagePass::CountReadback snapshot;
+    gpu.pass().observe_counts(snapshot);
+    Rebuild(gpu.pass(), {}, 2);
+    const auto wait = glad_glClientWaitSync;
+    glad_glClientWaitSync = Timeout;
+    EXPECT_FALSE(snapshot.consume());
+    glad_glClientWaitSync = wait;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    auto counts = snapshot.consume();
+    while (!counts && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::yield();
+        counts = snapshot.consume();
+    }
+    ASSERT_TRUE(counts);
+    EXPECT_TRUE(counts->gpu);
+    EXPECT_EQ(counts->instances, cpu.pass().instances().size());
+    EXPECT_GT(counts->instances, 0u);
+}
+
 } // namespace
