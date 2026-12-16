@@ -1386,12 +1386,16 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
     def test_base_controlled_workflow_trust_shape(self):
         path = ROOT / ".github/workflows/workflow-trust-check.yml"
         self.assertTrue(path.is_file())
-        # Pin the complete privileged-event surface, including every command.
+        # Pin the complete trigger, permission and command surface.
         self.assertEqual(path.read_text(encoding="utf-8"), textwrap.dedent('''\
             name: Workflow trust check
 
             on:
-              pull_request_target:
+              # GitHub refuses to start pull_request_target workflows in this public repository, so that
+              # trigger never ran the check. The job only reads: it checks out the base commit's checker and
+              # treats the candidate workflows as data. A pull request can edit this file for its own run;
+              # review has to catch that.
+              pull_request:
                 types: [opened, synchronize, reopened]
                 branches: [devel, main]
 
@@ -1426,6 +1430,21 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
                       done < "$RUNNER_TEMP/pr-workflows.list"
                       python3 -I -B "$GITHUB_WORKSPACE/tools/ci/check_workflow_trusted_checkout.py" --root "$RUNNER_TEMP/pr-tree"
             '''))
+
+    def test_no_workflow_declares_pull_request_target(self):
+        # GitHub ends such a run with startup_failure in this repository, so a check behind that
+        # trigger reports nothing and looks like a check that passed.
+        declared = {}
+        for path in workflow_files(ROOT):
+            workflow = load_yaml(path.read_text(encoding="utf-8"))
+            # YAML 1.1 loaders read an unquoted `on` key as True.
+            events = workflow.get("on", workflow.get(True))
+            names = [events] if isinstance(events, str) else list(events or ())
+            self.assertTrue(names, path.name)
+            declared[path.name] = names
+        self.assertIn("pull_request", declared["workflow-trust-check.yml"])
+        self.assertEqual([], sorted(name for name, names in declared.items()
+                                    if "pull_request_target" in names))
 
     def test_base_controlled_workflow_trust_failure_paths(self):
         workflow = (ROOT / ".github/workflows/workflow-trust-check.yml").read_text(encoding="utf-8")
