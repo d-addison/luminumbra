@@ -1,6 +1,7 @@
 #include "ContainerPersistence.h"
 
 #include "../components/SimulationIdentityComponent.h"
+#include "../core/IntegerPrimitives.h"
 
 #include <algorithm>
 #include <fstream>
@@ -51,10 +52,7 @@ private:
 };
 
 std::uint64_t Fnv1a(std::string_view bytes) {
-    std::uint64_t hash = 1469598103934665603ull;
-    for (const char c : bytes)
-        hash = (hash ^ static_cast<unsigned char>(c)) * 1099511628211ull;
-    return hash;
+    return Core::Fnv1a64(bytes.data(), bytes.size(), Core::kFnv1a64StandardBasis);
 }
 
 bool ValidateRecord(const ContainerRecord& record,
