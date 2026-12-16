@@ -114,7 +114,7 @@ def traversal_manifest(text):
                 actions.append(dict(tick=tick, name=name, position=position, radius=radius))
             names = [action['name'] for action in actions]
             if result['kind'] == 'cave':
-                if not actions or any(a['tick'] != 0 or a['name'] != 'dig' for a in actions):
+                if not actions or actions[0]['tick'] != 0 or any(name != 'dig' for name in names):
                     raise ValueError('cave requires tick-zero tunnel preparation')
             elif result['kind'] == 'edit' and (not names or any(n not in ('dig', 'fill') for n in names)):
                 raise ValueError('edit requires bounded dig/fill actions')
@@ -122,11 +122,22 @@ def traversal_manifest(text):
                 raise ValueError('actions do not match workload')
             # Cave preparation shares tick zero; every other workload needs distinct
             # ticks, whichever branch above validated its action names.
-            if result['kind'] != 'cave' and any(a['tick'] >= b['tick'] for a, b in zip(actions, actions[1:])):
+            if any(b['tick'] and a['tick'] >= b['tick'] for a, b in zip(actions, actions[1:])):
                 raise ValueError('actions require distinct ticks')
             result['actions'] = actions
-        if next(tokens, None) is not None:
-            raise ValueError('unknown traversal field')
+        trailing = next(tokens, None)
+        if trailing is not None:
+            if trailing != 'commit_and_bake' or result.get('kind') not in ('cave', 'edit'):
+                raise ValueError('unknown traversal field')
+            last = actions[-1]['tick']
+            if last <= 0:
+                raise ValueError('checkpoint requires a measured edit')
+            result['commit_and_bake'] = integer(int(next(tokens)), 'checkpoint', last + 1,
+                                                result['expected_ticks'])
+            if next(tokens, None) is not None:
+                raise ValueError('unexpected field after checkpoint')
+        elif result.get('kind') == 'cave' and actions[-1]['tick']:
+            raise ValueError('measured cave edit requires checkpoint')
     except (StopIteration, OverflowError) as error:
         raise ValueError('incomplete traversal manifest') from error
     integer(result['expected_ticks'], 'expected_ticks', 1)
@@ -727,6 +738,39 @@ def distribution(block, values):
         equal_number(block[stat], expected[stat], 'window.' + stat)
 
 
+def checkpoint_plan(manifest, warmup):
+    """Both synchronous operations finish in the same measured script frame."""
+    tick = manifest['commit_and_bake']
+    edit = manifest['actions'][-1]
+    return dict(edit=edit, edit_frame=warmup + edit['tick'] - 1, tick=tick,
+                frame=warmup + tick - 1, steps=['snapshot_commit', 'all_tier_bake'],
+                tiers=list(range(1, 6)))
+
+
+def validate_checkpoint(checkpoint, manifest, warmup):
+    plan = checkpoint_plan(manifest, warmup)
+    if not isinstance(checkpoint, dict) or checkpoint.get('committed') is not True:
+        raise ValueError('missing or unsuccessful checkpoint commit')
+    for key, expected in (('edit_tick', plan['edit']['tick']), ('edit_frame', plan['edit_frame']),
+                          ('tick', plan['tick']), ('frame', plan['frame'])):
+        integer(checkpoint.get(key), 'checkpoint ' + key, expected, expected)
+    previous = integer(checkpoint.get('previous_generation'), 'previous generation', 0, 2**64 - 1)
+    generation = integer(checkpoint.get('generation'), 'committed generation', previous + 1, 2**64 - 1)
+    tiers = checkpoint.get('tiers')
+    if not isinstance(tiers, list) or len(tiers) != 5:
+        raise ValueError('checkpoint needs V1 through V5')
+    for index, row in enumerate(tiers, 1):
+        if not isinstance(row, dict):
+            raise ValueError('missing checkpoint tier')
+        integer(row.get('tier'), 'bake tier', index, index)
+        integer(row.get('generation'), 'bake generation', generation, generation)
+        integer(row.get('tiles'), 'baked tiles', 1, 128)
+        integer(row.get('bricks'), 'baked bricks', 1, 8192)
+    for digest in [checkpoint.get('snapshot_digest'), *(row.get('digest') for row in tiers)]:
+        if not isinstance(digest, str) or not re.fullmatch('fnv1a64:[a-f0-9]{16}', digest):
+            raise ValueError('invalid snapshot or bake digest')
+
+
 def validate_workload(data, manifest, *, far_observation=False):
     """V4 adds strict settings, separate windows, and observed action/state evidence."""
     observed = data['workload']
@@ -795,7 +839,14 @@ def validate_workload(data, manifest, *, far_observation=False):
         if (type(actual['tick']) is not int or actual['tick'] != expected['tick'] or
             actual['name'] != expected['name'] or actual['succeeded'] is not True):
             raise ValueError('action evidence differs from script')
-        integer(actual['modified_chunks'], 'modified chunks', 1 if kind == 'edit' else 0, 2**32 - 1)
+        changed = kind in ('edit', 'cave') and actual['tick'] > 0
+        integer(actual['modified_chunks'], 'modified chunks', 1 if changed else 0, 2**32 - 1)
+    if 'commit_and_bake' in manifest:
+        if manifest['commit_and_bake'] > count:
+            raise ValueError('checkpoint outside measured window')
+        validate_checkpoint(observed.get('checkpoint'), manifest, warmup)
+    elif 'checkpoint' in observed:
+        raise ValueError('unscripted checkpoint')
     rows = observed['observations']
     if not isinstance(rows, list) or len(rows) != count:
         raise ValueError('incomplete workload observations')

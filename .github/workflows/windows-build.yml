@@ -429,6 +429,10 @@ jobs:
             build/release/qualification-git-status.trace
           if-no-files-found: error
           retention-days: 30
+      - name: Validate retained render crash bundles
+        if: ${{ always() && needs.changes.outputs.needs_cpp != 'false' && (steps.native.outcome == 'success' || steps.native.outcome == 'failure') }}
+        shell: pwsh
+        run: '& "${{ steps.python.outputs.python-path }}" -I -B tools/perf/render_crash_bundle.py --artifacts build/release/test-artifacts'
       - name: Upload test evidence
         if: ${{ needs.changes.outputs.needs_cpp != 'false' && (always()) }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -821,6 +825,10 @@ jobs:
             build/release/qualification-git-status.trace
           if-no-files-found: error
           retention-days: 30
+      - name: Validate retained render crash bundles
+        if: ${{ always() && needs.changes.outputs.needs_cpp != 'false' && (steps.tests.outcome == 'success' || steps.tests.outcome == 'failure') }}
+        shell: pwsh
+        run: '& "${{ steps.python.outputs.python-path }}" -I -B tools/perf/render_crash_bundle.py --artifacts build/release/test-artifacts'
       - name: Upload test evidence
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

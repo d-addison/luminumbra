@@ -1585,19 +1585,22 @@ void PrintTo(const DenseBudgetWorld& spec, std::ostream* out) {
 // Complete terrain + water at (0, 0), V1 through V5, from the headless count
 // measurements with 524,288 vertices and 4,194,304 indices available. Each
 // vertex accounts for 12 upload bytes after subtracting four per drawn index.
+// Water shares one vertex per used grid corner across up to four wet cells,
+// so vertices are terrain plus distinct water corners. Indices keep six per
+// wet cell, so every terrain and water triangle still reaches the draw.
 // Pin both counts independently of the runtime limits so a short draw fails too.
 constexpr DenseBudgetWorld kDenseBudgetWorlds[] = {
     {"default",
-     {353'267, 310'165, 195'290, 36'291, 40'899},
+     {345'358, 301'261, 186'626, 25'809, 28'331},
      {2'044'758, 1'771'806, 998'808, 139'098, 148'254}},
     {"mountains",
-     {369'912, 319'139, 199'997, 30'112, 32'560},
+     {364'792, 312'032, 194'296, 22'769, 23'445},
      {2'161'590, 1'834'884, 1'048'278, 126'042, 122'928}},
     {"cave-dense",
-     {277'347, 226'692, 132'147, 30'670, 32'898},
+     {271'564, 218'613, 126'144, 23'065, 23'604},
      {1'588'512, 1'234'536, 665'388, 127'638, 123'726}},
     {"edited",
-     {353'713, 310'255, 195'292, 36'291, 40'899},
+     {345'804, 301'351, 186'628, 25'809, 28'331},
      {2'047'398, 1'772'319, 998'808, 139'098, 148'254}},
 };
 
