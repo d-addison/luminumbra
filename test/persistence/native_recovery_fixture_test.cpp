@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <filesystem>
 #include <string>
+#include <string_view>
 #include <vector>
 
 // Ordinary temporary trees and in-process fault injection only. Nothing here kills a process,
@@ -217,6 +218,50 @@ TEST(NativeRecoveryFixture, AllSixCutsHaveIndependentOracles) {
         ASSERT_GE(events.size(), 9u);
         EXPECT_TRUE(std::equal(expected_tail.begin(), expected_tail.end(), events.begin()));
         EXPECT_EQ(events.back(), "retry_complete");
+    }
+}
+
+std::vector<std::string>& HeldSteps() {
+    static std::vector<std::string> steps;
+    return steps;
+}
+
+// Stands in for the lab controller: the hold is reported instead of blocking, and the cut
+// then behaves as a dead process. No process is killed.
+struct ObservedHolds {
+    ObservedHolds() {
+        HeldSteps().clear();
+        Fixture::SetHoldObserverForTesting(
+            +[](std::string_view step) { HeldSteps().emplace_back(step); });
+    }
+    ~ObservedHolds() {
+        Fixture::SetHoldObserverForTesting(nullptr);
+    }
+    ObservedHolds(const ObservedHolds&) = delete;
+    ObservedHolds& operator=(const ObservedHolds&) = delete;
+};
+
+TEST(NativeRecoveryFixture, LabHoldLandsOnTheCaseCut) {
+    // A lab hold (process termination or VM reset) must block exactly once, at the case's
+    // cut. The recovery-time cases first leave a journal through an in-process fault at
+    // before-replace; holding there would make their recovery-time cut unreachable.
+    for (const auto id : Fixture::kAllCases) {
+        const auto& definition = Fixture::Definition(id);
+        Sandbox sandbox;
+        Fixture::Errors errors;
+        ASSERT_TRUE(RunStep(id, Fixture::Phase::Prepare, sandbox, errors)) << Join(errors);
+        const ObservedHolds observed;
+        EXPECT_TRUE(Fixture::RunPhase(
+            id, Fixture::Phase::Arm, Fixture::Interrupt::Hold, sandbox.paths, errors))
+            << Fixture::CaseName(id) << ": " << Join(errors);
+        EXPECT_EQ(HeldSteps(), std::vector<std::string>{std::string(definition.cut_step)})
+            << Fixture::CaseName(id);
+        // The trace shows every cut reached, the held one last.
+        Fixture::ExternalTrace trace(sandbox.paths.trace, sandbox.paths.volume);
+        const auto events = trace.events();
+        EXPECT_EQ(std::count(events.begin(), events.end(), "cut_reached"),
+                  definition.cut_during_recovery ? 2 : 1)
+            << Fixture::CaseName(id);
     }
 }
 
