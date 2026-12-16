@@ -103,6 +103,8 @@ set(CLIENT_INTERNAL_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/rendering/RenderResourceRegistry.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/ResourceStorage.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/GraphicsDevice.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/ImGuiBackend.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/PreviewImage.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/Compute.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/DrawResources.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/WaterfallDetect.cpp
