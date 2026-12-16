@@ -80,7 +80,7 @@ class ShardPartitionTests(unittest.TestCase):
 
 class ShardShellTests(unittest.TestCase):
     def setUp(self):
-        self.temp = tempfile.TemporaryDirectory(prefix="tidy-shard-test-")
+        self.temp = tempfile.TemporaryDirectory(prefix="tidy-shard (test)+-")
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
         (self.root / "scripts").mkdir()
@@ -88,6 +88,8 @@ class ShardShellTests(unittest.TestCase):
             shutil.copyfile(REPO_ROOT / "scripts" / name, self.root / "scripts" / name)
         (self.root / "tools/ci").mkdir(parents=True)
         shutil.copyfile(REPO_ROOT / "tools/ci/path_safety.py", self.root / "tools/ci/path_safety.py")
+        shutil.copyfile(REPO_ROOT / "tools/ci/check_tidy_suppressions.py",
+                        self.root / "tools/ci/check_tidy_suppressions.py")
         self.bin = self.root / "bin"
         self.bin.mkdir()
         stub = self.bin / "clang-tidy-18"
@@ -133,13 +135,16 @@ class ShardShellTests(unittest.TestCase):
             config = json.loads(next(arg.removeprefix("--config=") for arg in call if arg.startswith("--config=")))
             units = [str(Path(arg).relative_to(self.root)) for arg in call if arg.endswith(".cpp")]
             seen.extend(units)
-            for unit in units:
-                tracked = unit == self.files[0]
-                self.assertEqual(config["Checks"].endswith(
-                    ",-cppcoreguidelines-avoid-non-const-global-variables"), tracked)
+            self.assertIn("cppcoreguidelines-avoid-non-const-global-variables", config["Checks"].split(","))
+            self.assertNotIn("-cppcoreguidelines-avoid-non-const-global-variables", config["Checks"].split(","))
+            pattern = re.compile(config["HeaderFilterRegex"])
+            for subtree in ("src", "test", "include", "tools"):
+                self.assertRegex((self.root / subtree / "included.h").as_posix(), pattern)
+            for subtree in ("vendor/include", "build/_deps/lib/src", "other/test"):
+                self.assertNotRegex((self.root / subtree / "included.h").as_posix(), pattern)
         self.assertCountEqual(seen, expected)
 
-    def test_default_and_all_shards_keep_scope_and_tracked_global_configuration(self):
+    def test_default_and_all_shards_check_headers_and_globals_in_every_unit(self):
         result, calls = self.run_gate()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("shard 1/1, 5 translation unit(s)", result.stdout)
