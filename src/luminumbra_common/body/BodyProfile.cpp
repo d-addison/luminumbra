@@ -199,7 +199,7 @@ constexpr std::array<std::pair<std::string_view, std::uint32_t>, 4> kCameras{{
     {"fixed", kCameraFixed},
 }};
 
-constexpr std::array<std::pair<std::string_view, std::uint32_t>, 8> kWrites{{
+constexpr auto kWrites = std::to_array<std::pair<std::string_view, std::uint32_t>>({
     {"root", kWriteRoot},
     {"posture", kWritePosture},
     {"gait", kWriteGait},
@@ -208,12 +208,12 @@ constexpr std::array<std::pair<std::string_view, std::uint32_t>, 8> kWrites{{
     {"additive", kWriteAdditive},
     {"constraint", kWriteConstraint},
     {"cost", kWriteCost},
-}};
+});
 
 // Parameter names carry their unit as a suffix so a value is never read in the
 // wrong unit. Longest suffixes first.
-constexpr std::array<std::string_view, 9> kParamUnits{
-    "_mm_s2", "_mm_s", "_mm", "_g", "_ticks", "_ppm", "_mdeg", "_count", "_flag"};
+constexpr auto kParamUnits = std::to_array<std::string_view>(
+    {"_mm_s2", "_mm_s", "_mm", "_g", "_ticks", "_ppm", "_mdeg", "_count", "_flag"});
 
 bool HasUnitSuffix(std::string_view name) {
     return std::any_of(kParamUnits.begin(), kParamUnits.end(), [&](std::string_view unit) {

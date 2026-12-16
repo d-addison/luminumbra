@@ -147,7 +147,7 @@ struct PadRig {
 };
 
 // The actions bound to any of the given keys with the default keyboard layout.
-BodyActionSet KeyboardActive(std::initializer_list<int> keys) {
+BodyActionSet KeyboardActive(const std::vector<int>& keys) {
     BodyActionSet active;
     for (const auto& def : kInputActionDefs) {
         if (std::find(keys.begin(), keys.end(), def.default_key) != keys.end())
@@ -156,7 +156,7 @@ BodyActionSet KeyboardActive(std::initializer_list<int> keys) {
     return active;
 }
 
-BodyControlSample KeyboardSample(std::initializer_list<int> keys) {
+BodyControlSample KeyboardSample(const std::vector<int>& keys) {
     BodyControlSample sample;
     sample.active = KeyboardActive(keys);
     return sample;
@@ -495,22 +495,22 @@ TEST_F(BodyDeviceParity, Reach) {
     // 3. Movement: matched keyboard keys and stick positions give the same bytes, all eight
     //    sectors are distinct on both devices, and a melee press carries that sector.
     constexpr float kDiagonal = 0.70710677f;
-    const std::array<std::initializer_list<int>, 8> key_dirs = {{{GLFW_KEY_W},
-                                                                 {GLFW_KEY_W, GLFW_KEY_D},
-                                                                 {GLFW_KEY_D},
-                                                                 {GLFW_KEY_S, GLFW_KEY_D},
-                                                                 {GLFW_KEY_S},
-                                                                 {GLFW_KEY_S, GLFW_KEY_A},
-                                                                 {GLFW_KEY_A},
-                                                                 {GLFW_KEY_W, GLFW_KEY_A}}};
-    const std::array<std::array<float, 2>, 8> stick_dirs = {{{0.0f, 1.0f},
-                                                             {kDiagonal, kDiagonal},
-                                                             {1.0f, 0.0f},
-                                                             {kDiagonal, -kDiagonal},
-                                                             {0.0f, -1.0f},
-                                                             {-kDiagonal, -kDiagonal},
-                                                             {-1.0f, 0.0f},
-                                                             {-kDiagonal, kDiagonal}}};
+    const auto key_dirs = std::to_array<std::vector<int>>({{GLFW_KEY_W},
+                                                           {GLFW_KEY_W, GLFW_KEY_D},
+                                                           {GLFW_KEY_D},
+                                                           {GLFW_KEY_S, GLFW_KEY_D},
+                                                           {GLFW_KEY_S},
+                                                           {GLFW_KEY_S, GLFW_KEY_A},
+                                                           {GLFW_KEY_A},
+                                                           {GLFW_KEY_W, GLFW_KEY_A}});
+    const auto stick_dirs = std::to_array<std::array<float, 2>>({{0.0f, 1.0f},
+                                                                 {kDiagonal, kDiagonal},
+                                                                 {1.0f, 0.0f},
+                                                                 {kDiagonal, -kDiagonal},
+                                                                 {0.0f, -1.0f},
+                                                                 {-kDiagonal, -kDiagonal},
+                                                                 {-1.0f, 0.0f},
+                                                                 {-kDiagonal, kDiagonal}});
     std::set<int> key_sectors;
     std::set<int> pad_sectors;
     for (std::size_t d = 0; d < key_dirs.size(); ++d) {

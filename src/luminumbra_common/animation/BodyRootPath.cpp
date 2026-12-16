@@ -179,9 +179,11 @@ std::array<double, 4> Sample(const AnimTrack& track, double t) {
     return {q.x, q.y, q.z, q.w};
 }
 
+constexpr auto kIdentity3 = std::to_array<double>({1, 0, 0, 0, 1, 0, 0, 0, 1});
+
 // The root's ancestors at bind and the root's tracks in one clip.
 struct RootSetup {
-    std::array<double, 9> linear{1, 0, 0, 0, 1, 0, 0, 0, 1}; // model-from-parent, row major
+    std::array<double, 9> linear = kIdentity3;               // model-from-parent, row major
     Quat parent;                                             // model-from-parent rotation
     AnimTrack* translation = nullptr;
     AnimTrack* rotation = nullptr;
