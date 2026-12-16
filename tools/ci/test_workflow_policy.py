@@ -2556,16 +2556,16 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
             "linux-gcc-build-2": "29771dacf7c588431c3023b5e4d9e49daefbd90c9d9d6700544b0015603daf0f",
             "linux-gcc-build-3": "a6e79b3e08322a833c24b4aef92d05ebabef308fc5d174c743e2803e5d7c0c0f",
             "linux-gcc-build-4": "a26c04d89602aa989f405ad25882264780f16c120f79c2bce6d3aa83ceef2d50",
-            "linux": "d54cc95915dcc8988a9d9d36517af0fa8cc2b08673fc5c827235827d5952c34d",
+            "linux": "c2934c53ecd6549fabb140d19b5bb46ff58b8e04e643c4c57b2711ae854004f9",
             "anomaly-sweep": "16867a2130cf5cecb95c76398e2190beb058d2747691e48e2090f4c6eda1968b",
             "gns-compile-probe": "575722fb974bf4b37654b7a243ede0ce6bf87d056aa8c1f43fa96498a407190e",
             "diligent-rhi": "2ba89e875e28d6a821ed465ee93304c7f0a84004d2d8ed16a492d24481c82521",
-            "linux-result": "63445e284b87ea7ae3a7a8d09a55c6044ec995755b56d1e470a1068f725ba39a",
+            "linux-result": "54406ca920e7abcac46da370da16433f9ae942b2f14bacad5c906058871ed632",
             "lint": "3650ef9db8a0b1f296fa4f85cf09dd4dc268244caf704c6cca85fc031065a14e",
             "tidy-shard": "fc5449c5e0c3d2f774aedba59a6e57aa7185d02caf5007bb33e7787673c95ad2",
             "tidy": "9c7e37ba07488aefd7232a216a927229f1a0a7b83820f4439187f1972f057ad8",
-            # Includes the trusted-base text encoding check and quoted relative include check.
-            "public-tree": "455fc69cc019efb9f3bc95dd54aaf9a3e1a80b0d4d5507b2333976b42348acb2",
+            # Includes the literal array check against the integration base.
+            "public-tree": "ad108c0acd8a7ddfaab03e718755c28a2b46777ad8ddf564878708411198f2e4",
         }
         actual = jobs(self.workflows["ci.yml"])
         self.assertTrue(all(not key.startswith("windows-") for key in actual))
@@ -2584,8 +2584,8 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
             "windows-msvc": "84fc8de4ed4f42e1930241d6393ed2cbd3665ad4b148eda45d1ec4665bac39dc",
             "windows-msvc-python-contracts": "d58fa18ecb57c3af3fa368ba79907c2b75bf053c11977a2c609e4633af9dd2b8",
             "windows-ucrt64": "f7353a818cddf5c72f07980a86600da72da58bf259e69d9a9d9b899aa00faa09",
-            "windows-msvc-result": "a2ead7b5f6a4970b6b7363feec2897f4e8d5623854471df24bb52737887bbc60",
-            "windows-ucrt64-result": "04e353e2a30c70db417b88c84f22fcb2aeec0c3c2b4ea5b958dd645c68bd94cb",
+            "windows-msvc-result": "0d00ab772df204dd4dadb565d200c5f054e40c5861121b73d3f50d4c8691f454",
+            "windows-ucrt64-result": "032569c8ffb374fb7359ebf94ea61f0d7b811b681a1892b3099eed808473ca19",
         }
         actual = jobs(self.workflows["windows-build.yml"])
         self.assertEqual(set(actual), set(expected))
@@ -3038,6 +3038,26 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
                     "github.event_name": event, "github.base_ref": base, "matrix.shard": shard})
                 self.assertEqual(actual, 120 if event == "pull_request" and base == "main" else 60)
 
+    def test_gcc_matrix_name_and_planner_count_must_agree(self):
+        count = shards.SHARD_COUNTS["gcc"]
+        block = jobs(self.workflows["ci.yml"])["linux"]
+        self.assertEqual(value(block, "shard", 8), str(list(shards.shard_ids("gcc"))))
+        self.assertEqual(value(block, "name", 4), f"${{{{ format('Linux / GCC shard {{0}}/{count}', matrix.shard) }}}}")
+        # A matrix or job-name denominator that drifts from the planner must
+        # fail the contract test that pins the Linux GCC producer.
+        for old, new, test in (
+                (f"shard: {list(range(1, count + 1))}", f"shard: {list(range(1, count))}",
+                 "test_linux_gcc_qualification_uses_staged_build_targets_and_three_test_shards"),
+                (f"GCC shard {{0}}/{count}", f"GCC shard {{0}}/{count - 1}",
+                 "test_native_matrices_aggregates_limits_and_full_qualification_route")):
+            self.assertIn(old, self.workflows["ci.yml"])
+            case = type(self)(test)
+            case.workflows = {**self.workflows, "ci.yml": self.workflows["ci.yml"].replace(old, new)}
+            result = unittest.TestResult()
+            case.run(result)
+            self.assertEqual(len(result.failures), 1)
+            self.assertFalse(result.errors)
+
     def test_world_anomaly_shards_compare_raw_reports_and_gate_every_seed(self):
         ci = jobs(self.workflows["ci.yml"])
         self.assertIn("anomaly-sweep", ci)
@@ -3060,10 +3080,10 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
         self.assertEqual(value(upload, "if-no-files-found", 10), "error")
         self.assertIn("anomaly-sweep", value(ci["linux-result"], "needs", 4))
 
-    def test_linux_gcc_qualification_uses_staged_build_targets_and_two_test_shards(self):
+    def test_linux_gcc_qualification_uses_staged_build_targets_and_three_test_shards(self):
         ci = jobs(self.workflows["ci.yml"])
         linux, aggregate = ci["linux"], ci["linux-result"]
-        self.assertEqual(value(linux, "shard", 8), "[1, 2]")
+        self.assertEqual(value(linux, "shard", 8), str(list(shards.shard_ids("gcc"))))
         self.assertEqual(value(linux, "needs", 4), "[changes, linux-gcc-build-4]")
         self.assertNotIn("full qualification", value(linux, "name", 4))
         self.assertEqual(value(aggregate, "name", 4), "Linux / GCC")
@@ -3173,13 +3193,14 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
                 ("windows-ucrt64", "ucrt64", "Windows / MSYS2 UCRT64", "${{ fromJSON(inputs.runner) }}", "360", "2320")):
             with self.subTest(job=job_id):
                 producer, aggregate = ci[job_id], ci[job_id + "-result"]
-                self.assertEqual(value(producer, "shard", 8), "[1, 2]" if profile == "gcc" else matrix)
+                self.assertEqual(value(producer, "shard", 8),
+                                 str(list(shards.shard_ids("gcc"))) if profile == "gcc" else matrix)
                 self.assertEqual(value(producer, "fail-fast", 6), "false")
                 self.assertEqual(value(producer, "timeout-minutes", 4), limit)
                 self.assertEqual(value(producer, "runs-on", 4), runner)
                 if profile != "gcc":
                     self.assertIn(title + " full qualification", value(producer, "name", 4))
-                self.assertIn(title + " shard {0}/2", value(producer, "name", 4))
+                self.assertIn(title + " shard {0}/" + str(shards.SHARD_COUNTS[profile]), value(producer, "name", 4))
                 self.assertEqual(value(aggregate, "name", 4), title)
                 self.assertEqual(windows_condition(value(aggregate, "if", 4)),
                                  "${{ (!cancelled() || " + aggregate_invalid_expression(job_id) + ") }}" if job_id.startswith("windows-") else
@@ -3553,7 +3574,9 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
         self.assertIn("steps.tests.outputs.prefab == 'true'", value(prefab, "if", 8))
         self.assertIn("--ctest-report build/release/ctest.junit.xml", prefab)
         netsoak = next(step for step in steps(linux) if "name: Test over-the-wire networking\n" in step)
-        self.assertIn("matrix.shard != 2", value(netsoak, "if", 8))
+        # NetSoak runs on the networking owner, shard 1, and nowhere else.
+        self.assertIn("matrix.shard == 1", value(netsoak, "if", 8))
+        self.assertNotIn("matrix.shard !=", value(netsoak, "if", 8))
         self.assertIn("-R '^NetSoak$'", netsoak)
         self.assertIn("--parallel 1 --output-junit netsoak.junit.xml", netsoak)
         for text in ("build/package-off", "build/package-linux", "build/release/Testing/Temporary",

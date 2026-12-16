@@ -4625,7 +4625,7 @@ script.write_text('changed input', encoding='utf-8')
                 self.assertIsNotNone(condition)
                 self.assertTrue(condition[1].startswith("${{ needs.changes.outputs.needs_cpp != 'false'"))
                 if name == "Test over-the-wire networking":
-                    self.assertEqual(condition[1], "${{ needs.changes.outputs.needs_cpp != 'false' && matrix.shard != 2 }}")
+                    self.assertEqual(condition[1], "${{ needs.changes.outputs.needs_cpp != 'false' && matrix.shard == 1 }}")
                 elif name != "Upload test evidence":
                     self.assertEqual(condition[1], "${{ needs.changes.outputs.needs_cpp != 'false' }}")
         aggregate = workflow.split("\n  linux-result:\n", 1)[1].split("\n  lint:\n", 1)[0]

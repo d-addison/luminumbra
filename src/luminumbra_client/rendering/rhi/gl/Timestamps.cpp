@@ -124,6 +124,23 @@ bool Timestamps::available(Query query) {
     return true;
 }
 
+bool Timestamps::pair_available(Query earlier, Query later) {
+    if (!available(later))
+        return false;
+    const auto* slot = table().find(earlier);
+    if (!slot)
+        return false;
+    auto& state = slots()[table().index(*slot)];
+    if (!state.issued)
+        return false;
+    if (!state.value) {
+        GLuint64 value = 0;
+        glGetQueryObjectui64v(slot->object, GL_QUERY_RESULT_NO_WAIT, &value);
+        state.value = value;
+    }
+    return true;
+}
+
 u64 Timestamps::result(Query query) {
     const auto* slot = table().find(query);
     if (!slot)

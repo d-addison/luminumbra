@@ -115,6 +115,8 @@ public:
     bool Init(EngineInitializer initialize_engine);
     void Update() override;
     void Shutdown() override;
+    void PlayPropVoices(std::span<const PropVoice> voices) override;
+    void ClearPropVoices() override;
     bool IsPlaybackEnabled() const override {
         return m_engine != nullptr;
     }
@@ -302,6 +304,16 @@ private:
         BusId bus = BusId::Sfx;
     };
     std::vector<OneShotVoice> m_oneShotSounds;
+
+    struct PropSound {
+        ma_audio_buffer buffer{};
+        ma_sound sound{};
+        bool buffered = false;
+        bool initialized = false;
+        ~PropSound();
+    };
+    std::vector<std::unique_ptr<PropSound>> m_propSounds;
+    std::uint64_t m_propSample = 0, m_propFrame = 0;
 
     // the mix-bus groups. sfx hangs off the engine endpoint;
     // ambient/events/ui are CHILDREN of sfx (so user.audio_sfx scales them all).

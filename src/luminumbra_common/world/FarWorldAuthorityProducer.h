@@ -8,6 +8,7 @@
 #include <array>
 #include <bitset>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <span>
 #include <string>
@@ -184,7 +185,10 @@ public:
     // One frame, at most budget assembly units. A unit copies the bounded
     // published snapshot, performs one synchronous bounded read, inserts one
     // evidence/record, or publishes one entry. Zero performs no work or aging.
-    std::uint64_t pump_capture(std::uint64_t budget);
+    // Optional synchronous fence runs exclusively at the published-image copy.
+    // No callback is retained across assembly slices.
+    using BeforeCopy = std::function<void()>;
+    std::uint64_t pump_capture(std::uint64_t budget, const BeforeCopy& before_copy = {});
     // Cancel partial assembly, preserving the accepted source and successor.
     void cancel_capture();
     // Constant-size receipt for the current/last transaction; no source aliases.
@@ -212,7 +216,8 @@ public:
                                 std::shared_ptr<const FarFrozenObservation>& output) const;
 
 private:
-    std::uint64_t pump_capture(std::uint64_t budget, bool defer_reads);
+    std::uint64_t
+    pump_capture(std::uint64_t budget, bool defer_reads, const BeforeCopy& before_copy);
     Error copy_published(std::span<const Persistence::WorldSaveService::AuthorityWindow> windows,
                          Images& output);
     struct Impl;

@@ -225,6 +225,13 @@
       "source": "Luminumbra first-party runtime data"
     },
     {
+      "bytes": 30713,
+      "license": "MIT",
+      "path": "data/common/physical_materials.json",
+      "sha256": "65cf776853c711a257436abca7baddb58e22f179388928845a956f4b58d85f34",
+      "source": "Luminumbra first-party runtime data"
+    },
+    {
       "bytes": 506,
       "license": "MIT",
       "path": "data/common/scenario/skinned_showcase_model.json",
@@ -1643,6 +1650,13 @@
       "license": "MIT",
       "path": "test/fixtures/world_content/make_glbs.py",
       "sha256": "a3ae1a3b26a25aafbcbc7d4ace0ebdafc132a5c7de71e31e8f81fab3f2c0b1ad",
+      "source": "Luminumbra test fixtures"
+    },
+    {
+      "bytes": 1542,
+      "license": "MIT",
+      "path": "test/fixtures/world_content/prop_kit.json",
+      "sha256": "0ec0d456114a886494be8be3da2cd092217fbea3606ce3e0932784dc9229acdf",
       "source": "Luminumbra test fixtures"
     },
     {

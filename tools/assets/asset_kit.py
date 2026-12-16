@@ -1,0 +1,462 @@
+#!/usr/bin/env python3
+"""Validate a luminumbra asset kit manifest (v1 and v2) offline.
+
+Mirrors LoadParts and LoadAssetKit in src/luminumbra_client/app/WorldContentKit.cpp: the
+same closed field sets, identifier rules, limits and refusal messages, so a kit that passes
+here passes the engine loader's manifest checks. Biome binding needs the atlas and is left to
+the engine. Standard library only.
+
+Usage:
+    asset_kit.py MANIFEST.json [--glb-dir DIR] [--materials physical_materials.json]
+    asset_kit.py --merge BUNDLE1.json BUNDLE2.json ... [--materials ...]
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import math
+import re
+import sys
+from pathlib import Path
+from typing import Any
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import physical_materials  # noqa: E402
+
+SCHEMA_V1 = "luminumbra.asset_kit.v1"
+SCHEMA_V2 = "luminumbra.asset_kit.v2"
+ID_RE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
+SLOT_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
+SEGMENT_RE = re.compile(r"^[a-z0-9][a-z0-9_.-]{0,63}$")
+SHA_RE = re.compile(r"^[0-9a-f]{64}$")
+
+COORDINATE_LIMIT = 100.0
+FRAME_TOLERANCE = 1e-4
+MIN_LENGTH = 1e-3
+MIN_FOOTPRINT_AREA = 1e-6
+MIN_HULL_VOLUME = 1e-9
+POINT_EPSILON = 1e-9
+MAX_BUNDLES = 16
+MAX_FOOTPRINT_VERTICES = 32
+MAX_PROXIES = 8
+MAX_HULL_POINTS = 32
+MAX_SOCKETS = 16
+MAX_MATERIAL_SLOTS = 16
+MAX_MASS_GRAMS = 10_000_000
+MAX_CONTAINER_BYTES = 16 * 1024
+
+V1_MANIFEST_KEYS = ("schema", "kit_id", "material_version", "acoustic_version", "glbs", "parts")
+PROP_KEYS = (
+    "bench_frame", "item_origin", "footprint", "contact_centroid", "support_normal", "mass_g",
+    "material_id", "proxies", "sockets",
+)
+PROP_OPTIONAL = ("material_slots", "fracture", "container", "morph")
+
+
+class KitError(ValueError):
+    """Raised on the first violation, with the loader's wording."""
+
+
+def require(condition: bool, message: str) -> None:
+    if not condition:
+        raise KitError(message)
+
+
+def fields(obj: Any, keys: tuple[str, ...], optional: tuple[str, ...] = ()) -> None:
+    require(isinstance(obj, dict), "unexpected kit fields")
+    if not optional:
+        require(len(obj) == len(keys), "unexpected kit fields")  # The loader checks the count first.
+    for key in keys:
+        require(key in obj, f"missing field {key}")
+    require(all(key in keys or key in optional for key in obj), "unexpected kit fields")
+
+
+def is_unsigned(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
+def identifier(value: Any) -> bool:
+    return isinstance(value, str) and ID_RE.fullmatch(value) is not None
+
+
+def ident(obj: dict, field: str) -> str:
+    value = obj[field]
+    require(identifier(value), f"invalid {field}")
+    return value
+
+
+def glb_path(path: Any) -> bool:
+    if not isinstance(path, str) or len(path) > 255 or not path.endswith(".glb"):
+        return False
+    segments = path.split("/")
+    if len(segments) > 8:
+        return False
+    *directories, name = segments
+    return identifier(name[:-4]) and all(SEGMENT_RE.fullmatch(d) for d in directories)
+
+
+def number(value: Any, lo: float, hi: float, what: str) -> float:
+    require(isinstance(value, (int, float)) and not isinstance(value, bool), f"{what} must be a number")
+    require(math.isfinite(value) and lo <= value <= hi, f"{what} out of range")
+    return float(value)
+
+
+def vec3(value: Any, lo: float, hi: float, what: str) -> tuple[float, float, float]:
+    require(isinstance(value, list) and len(value) == 3, f"{what} must have 3 numbers")
+    return tuple(number(v, lo, hi, what) for v in value)  # type: ignore[return-value]
+
+
+def dot(a, b) -> float:
+    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+
+
+def cross(a, b):
+    return (a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0])
+
+
+def sub(a, b):
+    return (a[0] - b[0], a[1] - b[1], a[2] - b[2])
+
+
+def frame(obj: dict, what: str) -> None:
+    vec3(obj["origin"], -COORDINATE_LIMIT, COORDINATE_LIMIT, what)
+    axes = obj["axes"]
+    require(isinstance(axes, list) and len(axes) == 3, f"{what} needs 3 axes")
+    basis = [vec3(axis, -1.0, 1.0, what) for axis in axes]
+    for i in range(3):
+        require(abs(dot(basis[i], basis[i]) - 1.0) <= FRAME_TOLERANCE, f"{what} axis is not unit length")
+        for j in range(i + 1, 3):
+            require(abs(dot(basis[i], basis[j])) <= FRAME_TOLERANCE, f"{what} axes are not orthogonal")
+    require(dot(cross(basis[0], basis[1]), basis[2]) >= 1.0 - FRAME_TOLERANCE, f"{what} is not right-handed")
+
+
+def turn(a, b, c) -> float:
+    return (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+
+
+def between(a, b, p) -> bool:
+    return min(a[0], b[0]) <= p[0] <= max(a[0], b[0]) and min(a[1], b[1]) <= p[1] <= max(a[1], b[1])
+
+
+def segments_meet(a, b, c, d) -> bool:
+    d1, d2, d3, d4 = turn(a, b, c), turn(a, b, d), turn(c, d, a), turn(c, d, b)
+    if ((d1 > 0 and d2 < 0) or (d1 < 0 and d2 > 0)) and ((d3 > 0 and d4 < 0) or (d3 < 0 and d4 > 0)):
+        return True
+    return ((d1 == 0 and between(a, b, c)) or (d2 == 0 and between(a, b, d))
+            or (d3 == 0 and between(c, d, a)) or (d4 == 0 and between(c, d, b)))
+
+
+def convex_hull(points: list[tuple[float, float]]) -> list[tuple[float, float]]:
+    points = sorted(points)
+    hull: list[tuple[float, float]] = []
+    for _ in range(2):
+        start = len(hull)
+        for point in points:
+            while len(hull) >= start + 2 and turn(hull[-2], hull[-1], point) <= 0:
+                hull.pop()
+            hull.append(point)
+        hull.pop()
+        points.reverse()
+    return hull
+
+
+def check_footprint(footprint: Any, centroid: Any) -> None:
+    require(isinstance(footprint, list) and 3 <= len(footprint) <= MAX_FOOTPRINT_VERTICES,
+            "footprint needs 3 to 32 vertices")
+    poly = []
+    for vertex in footprint:
+        require(isinstance(vertex, list) and len(vertex) == 2, "footprint vertex must have 2 numbers")
+        poly.append((number(vertex[0], -COORDINATE_LIMIT, COORDINATE_LIMIT, "footprint"),
+                     number(vertex[1], -COORDINATE_LIMIT, COORDINATE_LIMIT, "footprint")))
+    n = len(poly)
+    area2 = 0.0
+    for i in range(n):
+        a, b = poly[i], poly[(i + 1) % n]
+        require(math.hypot(b[0] - a[0], b[1] - a[1]) >= MIN_LENGTH, "footprint edge too short")
+        area2 += a[0] * b[1] - b[0] * a[1]
+    require(area2 * 0.5 >= MIN_FOOTPRINT_AREA, "footprint must have positive area (x,z shoelace)")
+    for i in range(n):
+        for j in range(i + 1, n):
+            if j == i + 1 or (i == 0 and j == n - 1):
+                continue
+            require(not segments_meet(poly[i], poly[(i + 1) % n], poly[j], poly[(j + 1) % n]),
+                    "footprint polygon self-intersects")
+    require(isinstance(centroid, list) and len(centroid) == 2, "contact_centroid needs 2 numbers")
+    point = (number(centroid[0], -COORDINATE_LIMIT, COORDINATE_LIMIT, "contact_centroid"),
+             number(centroid[1], -COORDINATE_LIMIT, COORDINATE_LIMIT, "contact_centroid"))
+    hull = convex_hull(poly)
+    for i in range(len(hull)):
+        require(turn(hull[i], hull[(i + 1) % len(hull)], point) >= -POINT_EPSILON,
+                "contact_centroid lies outside the footprint hull")
+
+
+def check_proxy(value: Any) -> None:
+    require(isinstance(value, dict) and isinstance(value.get("shape"), str), "proxy needs a shape")
+    shape = value["shape"]
+    half = COORDINATE_LIMIT / 2
+    if shape == "box":
+        fields(value, ("shape", "center", "half_extents"))
+        vec3(value["center"], -COORDINATE_LIMIT, COORDINATE_LIMIT, "proxy center")
+        vec3(value["half_extents"], MIN_LENGTH, half, "half_extents")
+    elif shape == "sphere":
+        fields(value, ("shape", "center", "radius"))
+        vec3(value["center"], -COORDINATE_LIMIT, COORDINATE_LIMIT, "proxy center")
+        number(value["radius"], MIN_LENGTH, half, "radius")
+    elif shape == "capsule":
+        fields(value, ("shape", "center", "radius", "half_height"))
+        vec3(value["center"], -COORDINATE_LIMIT, COORDINATE_LIMIT, "proxy center")
+        number(value["radius"], MIN_LENGTH, half, "radius")
+        number(value["half_height"], MIN_LENGTH, half, "half_height")
+    elif shape == "hull":
+        fields(value, ("shape", "points"))
+        raw = value["points"]
+        require(isinstance(raw, list) and 4 <= len(raw) <= MAX_HULL_POINTS, "hull needs 4 to 32 points")
+        points = [vec3(p, -COORDINATE_LIMIT, COORDINATE_LIMIT, "hull point") for p in raw]
+        for i in range(len(points)):
+            for j in range(i + 1, len(points)):
+                delta = sub(points[i], points[j])
+                require(dot(delta, delta) > 1e-12, "hull has duplicate points")
+        p0 = points[0]
+
+        def farthest(metric) -> tuple[float, float, float]:
+            best = 0
+            for i in range(1, len(points)):
+                if metric(points[i]) > metric(points[best]):
+                    best = i
+            return points[best]
+
+        p1 = farthest(lambda p: dot(sub(p, p0), sub(p, p0)))
+        edge = sub(p1, p0)
+        p2 = farthest(lambda p: dot(cross(edge, sub(p, p0)), cross(edge, sub(p, p0))))
+        normal = cross(edge, sub(p2, p0))
+        volume = max(abs(dot(normal, sub(p, p0))) / 6.0 for p in points)
+        require(volume >= MIN_HULL_VOLUME, "hull is degenerate")
+    else:
+        raise KitError(f"unknown proxy shape {shape}")
+
+
+def known_material(value: Any, materials: set[str] | None, what: str) -> str:
+    require(isinstance(value, str), f"{what} must be a string")
+    require(identifier(value), f"invalid {what}")
+    require(materials is not None, "prop parts need a physical material registry")
+    require(value in materials, f"unknown physical material {value}")  # type: ignore[operator]
+    return value
+
+
+def check_prop(value: Any, materials: set[str] | None, files: set[str]) -> str:
+    """Validate one prop object; returns its fracture GLB key or an empty string."""
+    fields(value, PROP_KEYS, PROP_OPTIONAL)
+    bench = value["bench_frame"]
+    fields(bench, ("origin", "axes"))
+    frame(bench, "bench_frame")
+    vec3(value["item_origin"], -COORDINATE_LIMIT, COORDINATE_LIMIT, "item_origin")
+    check_footprint(value["footprint"], value["contact_centroid"])
+    normal = vec3(value["support_normal"], -1.0, 1.0, "support_normal")
+    require(abs(dot(normal, normal) - 1.0) <= FRAME_TOLERANCE, "support_normal is not unit length")
+    mass = value["mass_g"]
+    require(is_unsigned(mass) and 1 <= mass <= MAX_MASS_GRAMS, "mass_g out of range")
+    known_material(value["material_id"], materials, "material_id")
+    if "material_slots" in value:
+        slots = value["material_slots"]
+        require(isinstance(slots, dict) and 1 <= len(slots) <= MAX_MATERIAL_SLOTS,
+                "material_slots needs 1 to 16 entries")
+        for slot, material in slots.items():
+            require(SLOT_RE.fullmatch(slot) is not None, f"invalid material slot {slot}")
+            known_material(material, materials, "material slot")
+    proxies = value["proxies"]
+    require(isinstance(proxies, list) and 1 <= len(proxies) <= MAX_PROXIES, "proxies needs 1 to 8 shapes")
+    for proxy in proxies:
+        check_proxy(proxy)
+    sockets = value["sockets"]
+    require(isinstance(sockets, list) and len(sockets) <= MAX_SOCKETS, "too many sockets")
+    names: set[str] = set()
+    for socket in sockets:
+        fields(socket, ("name", "origin", "axes"))
+        name = ident(socket, "name")
+        frame(socket, "socket")
+        require(name not in names, f"duplicate socket {name}")
+        names.add(name)
+    fracture = ""
+    if "fracture" in value:
+        fracture = value["fracture"]
+        require(isinstance(fracture, str) and fracture in files, "unresolved fracture GLB")
+    if "container" in value:
+        container = value["container"]
+        require(isinstance(container, dict), "container must be an object")
+        dumped = json.dumps(container, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+        require(len(dumped.encode("utf-8")) <= MAX_CONTAINER_BYTES, "container too large")
+    if "morph" in value:
+        require(isinstance(value["morph"], bool), "morph must be a boolean")
+    return fracture
+
+
+def sha256_hex(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def load_manifest(
+    manifest: Any,
+    glbs: dict[str, bytes] | None = None,
+    materials: set[str] | None = None,
+) -> dict[str, Any]:
+    """Validate a parsed manifest. Returns a summary used by the bundle merge.
+
+    When glbs is None the file inventory is checked for shape only (digests are well formed);
+    otherwise the supplied bytes must match the manifest inventory exactly.
+    """
+    v2 = isinstance(manifest, dict) and manifest.get("schema") == SCHEMA_V2
+    if v2:
+        fields(manifest, V1_MANIFEST_KEYS, ("bundle",))
+    else:
+        fields(manifest, V1_MANIFEST_KEYS)
+    require(v2 or manifest["schema"] == SCHEMA_V1, "unsupported kit schema")
+    kit_id = ident(manifest, "kit_id")
+    for key in ("material_version", "acoustic_version"):
+        value = manifest[key]
+        require(is_unsigned(value) and value == 1,
+                "unsupported material version" if key == "material_version" else "unsupported acoustic version")
+    bundle = {"index": 0, "count": 1}
+    if "bundle" in manifest:
+        record = manifest["bundle"]
+        fields(record, ("index", "count"))
+        index, count = record["index"], record["count"]
+        require(is_unsigned(index) and is_unsigned(count) and 1 <= count <= MAX_BUNDLES and index < count,
+                "invalid bundle record")
+        bundle = {"index": index, "count": count}
+
+    files = manifest["glbs"]
+    require(isinstance(files, dict) and files, "GLB inventory mismatch")
+    if glbs is not None:
+        require(len(files) == len(glbs), "GLB inventory mismatch")
+    for name, digest in files.items():
+        require(glb_path(name), f"invalid GLB name {name}")
+        if glbs is None:
+            require(isinstance(digest, str) and SHA_RE.fullmatch(digest) is not None, f"GLB digest mismatch {name}")
+        else:
+            data = glbs.get(name)
+            require(data is not None and len(data) > 0 and digest == sha256_hex(data), f"GLB digest mismatch {name}")
+    file_names = set(files)
+
+    parts = manifest["parts"]
+    require(isinstance(parts, list) and parts, "expected kit parts")
+    sounds: set[str] = set()
+    used: set[str] = set()
+    lod_files: set[str] = set()
+    fracture_files: set[str] = set()
+    summary_parts: dict[str, str] = {}
+    for part in parts:
+        is_prop = (v2 and isinstance(part, dict) and part.get("kind") == "prop")
+        if is_prop:
+            fields(part, ("id", "kind", "lods", "prop"))
+        else:
+            fields(part, ("id", "kind", "sound_id", "lods"))
+        part_id = ident(part, "id")
+        kind = ident(part, "kind")
+        sound = "" if is_prop else ident(part, "sound_id")
+        require(is_prop or kind in ("surface", "scatter"), f"unknown part kind {part_id}")
+        if not is_prop:
+            require(sound not in sounds, f"duplicate sound_id {sound}")
+            sounds.add(sound)
+        lods = part["lods"]
+        require(isinstance(lods, list) and 1 <= len(lods) <= 4, f"invalid LOD count {part_id}")
+        seen: list[str] = []
+        for lod in lods:
+            fields(lod, ("level", "glb"))
+            require(is_unsigned(lod["level"]) and lod["level"] == len(seen), f"non-contiguous LOD {part_id}")
+            name = lod["glb"]
+            require(isinstance(name, str), "unresolved GLB")
+            require(name in file_names, f"unresolved GLB {name}")
+            require(name not in seen, f"repeated LOD file {part_id}")
+            seen.append(name)
+            used.add(name)
+            lod_files.add(name)
+        if is_prop:
+            fracture = check_prop(part["prop"], materials, file_names)
+            if fracture:
+                require(fracture not in fracture_files, f"fracture GLB shared by two parts {fracture}")
+                fracture_files.add(fracture)
+                used.add(fracture)
+        require(part_id not in summary_parts, f"duplicate part {part_id}")
+        summary_parts[part_id] = sound
+    for name in sorted(fracture_files):
+        require(name not in lod_files, f"fracture GLB is also a LOD {name}")
+    require(len(used) == len(files), "unused GLB")
+    return {"schema": 2 if v2 else 1, "kit_id": kit_id, "bundle": bundle,
+            "glbs": dict(files), "parts": summary_parts}
+
+
+def merge_bundles(summaries: list[dict[str, Any]]) -> dict[str, Any]:
+    """Merge the summaries of every bundle of one split kit (mirrors MergeKitBundles)."""
+    require(bool(summaries), "no bundles to merge")
+    first = summaries[0]
+    require(first["schema"] == 2, "only v2 kits can be split")
+    require(len(summaries) == first["bundle"]["count"], "bundle count mismatch")
+    indices: set[int] = set()
+    merged: dict[str, Any] = {"schema": 2, "kit_id": first["kit_id"], "bundle": {"index": 0, "count": 1},
+                              "glbs": {}, "parts": {}}
+    sounds: set[str] = set()
+    for bundle in summaries:
+        require(bundle["kit_id"] == first["kit_id"], "bundle kit_id mismatch")
+        require(bundle["schema"] == 2 and bundle["bundle"]["count"] == first["bundle"]["count"],
+                "bundle count mismatch")
+        require(bundle["bundle"]["index"] not in indices, "duplicate bundle index")
+        indices.add(bundle["bundle"]["index"])
+        for name, digest in bundle["glbs"].items():
+            require(merged["glbs"].setdefault(name, digest) == digest, f"bundle GLB digest conflict {name}")
+        for part_id, sound in bundle["parts"].items():
+            require(part_id not in merged["parts"], f"duplicate part {part_id}")
+            merged["parts"][part_id] = sound
+            if sound:
+                require(sound not in sounds, f"duplicate sound_id {sound}")
+                sounds.add(sound)
+    require(indices == set(range(first["bundle"]["count"])), "missing bundle index")
+    return merged
+
+
+def read_manifest(path: Path) -> Any:
+    return physical_materials.strict_loads(Path(path).read_text(encoding="utf-8"))
+
+
+def read_glbs(manifest: Any, directory: Path) -> dict[str, bytes]:
+    glbs: dict[str, bytes] = {}
+    for name in manifest.get("glbs", {}) if isinstance(manifest, dict) else {}:
+        require(glb_path(name), f"invalid GLB name {name}")
+        target = directory / name
+        require(target.is_file(), f"GLB digest mismatch {name}")
+        glbs[name] = target.read_bytes()
+    return glbs
+
+
+def material_ids(path: Path) -> set[str]:
+    return set(physical_materials.load_registry(path))
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("manifests", nargs="+", type=Path)
+    parser.add_argument("--glb-dir", type=Path, help="directory holding the kit GLBs, checked against the digests")
+    parser.add_argument("--materials", type=Path, help="physical_materials.json; required for prop parts")
+    parser.add_argument("--merge", action="store_true", help="treat the manifests as every bundle of one split kit")
+    args = parser.parse_args(argv)
+    try:
+        materials = material_ids(args.materials) if args.materials else None
+        summaries = []
+        for path in args.manifests:
+            manifest = read_manifest(path)
+            glbs = read_glbs(manifest, args.glb_dir) if args.glb_dir else None
+            summaries.append(load_manifest(manifest, glbs, materials))
+        if args.merge:
+            merge_bundles(summaries)
+        elif len(summaries) != 1:
+            raise KitError("pass --merge to validate several bundles together")
+    except (KitError, physical_materials.RegistryError, OSError) as error:
+        print(f"asset kit: {error}", file=sys.stderr)
+        return 1
+    print("valid")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

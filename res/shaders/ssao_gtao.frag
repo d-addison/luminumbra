@@ -11,6 +11,7 @@
 out float FragColor;
 
 in vec2 TexCoords;
+uniform bool u_fastFilter = false;
 
 uniform sampler2D gDepth;
 uniform sampler2D gPosition;       // view-space position (xyz)
@@ -77,6 +78,7 @@ void main() {
         vec3 projNn = projN / projNLen;
         float n = acos(clamp(dot(projNn, V), -1.0, 1.0)) * sign(dot(projN, sliceDir));
 
+        // Outside the radius the falloff is zero, so the horizon cannot rise.
         // Horizon search: closest occluder cos-angle to V on each side.
         float cH1 = -1.0; // +omega side
         float cH2 = -1.0; // -omega side
@@ -88,7 +90,7 @@ void main() {
             bool valid1 = farWorldPosition(gPosition, gDepth, TexCoords + omega * px * texel, sample1);
             vec3 d1 = valid1 ? sample1 - P : vec3(0.0);
             float len1 = length(d1);
-            if (valid1 && len1 > 1e-4 && -(d1.z + P.z) < 1e9) {
+            if (valid1 && len1 > 1e-4 && (!u_fastFilter || len1 < u_radius) && -(d1.z + P.z) < 1e9) {
                 float falloff = clamp(1.0 - len1 / u_radius, 0.0, 1.0);
                 float c = dot(d1 / len1, V);
                 cH1 = max(cH1, mix(-1.0, c, falloff));
@@ -97,7 +99,7 @@ void main() {
             bool valid2 = farWorldPosition(gPosition, gDepth, TexCoords - omega * px * texel, sample2);
             vec3 d2 = valid2 ? sample2 - P : vec3(0.0);
             float len2 = length(d2);
-            if (valid2 && len2 > 1e-4) {
+            if (valid2 && len2 > 1e-4 && (!u_fastFilter || len2 < u_radius)) {
                 float falloff = clamp(1.0 - len2 / u_radius, 0.0, 1.0);
                 float c = dot(d2 / len2, V);
                 cH2 = max(cH2, mix(-1.0, c, falloff));

@@ -18,7 +18,11 @@
 // creature-reproduction+16 are taken; FIRE CLAIMS +17 (used only if stochastic
 // ignition is enabled — the default spread path is a pure deterministic threshold).
 
+#include "../props/MaterialResolver.h"
+
+#include <cmath>
 #include <cstdint>
+#include <string>
 
 namespace Luminumbra::Components {
 
@@ -57,6 +61,65 @@ struct CombustibleComponent {
         return static_cast<float>(moisture_milli) * 0.001f;
     }
 };
+
+struct FireTransition {
+    std::uint64_t id, tick, ordinal;
+    BurnState before, after;
+};
+
+// Material projection for prop participants only. Inert materials declare zero
+// capacity and rate. All normalized quantities use integer milli-units.
+struct BurnMaterial {
+    std::uint16_t capacity_milli;
+    std::uint16_t resistance_milli;
+    std::uint16_t burn_per_tick;
+    std::uint16_t flame_heat_milli;
+    std::uint16_t char_yield_milli;
+    std::uint16_t ember_ticks;
+};
+using BurnMaterials = Props::MaterialResolver<BurnMaterial>;
+
+// Attach alongside CombustibleComponent and SimulationIdentityComponent. Keep
+// the plant and creature codecs and their existing five-field record intact.
+struct PropCombustionComponent {
+    std::string material_id;
+    bool ignition_permitted = false;
+    std::uint16_t heat_milli = 0;
+    std::uint16_t char_milli = 0;
+    std::uint16_t ember_ticks_remaining = 0;
+    std::uint64_t ignition_source = 0; // zero denotes an environmental strike
+    std::uint64_t transition = 0;
+};
+
+inline std::uint32_t BurnDuration(std::uint16_t fuel, const BurnMaterial& row) {
+    return row.burn_per_tick == 0 ? 0u : (fuel + row.burn_per_tick - 1u) / row.burn_per_tick;
+}
+
+inline bool ValidPropFire(const CombustibleComponent& fuel,
+                          const PropCombustionComponent& prop,
+                          const BurnMaterial& row) {
+    if (row.capacity_milli > 1000 || row.resistance_milli > 1000 || row.burn_per_tick > 1000 ||
+        row.flame_heat_milli > 1000 || row.char_yield_milli > 1000 ||
+        (row.capacity_milli > 0 &&
+         (row.resistance_milli == 0 || row.burn_per_tick == 0 || row.flame_heat_milli == 0)) ||
+        (row.capacity_milli == 0 && row.burn_per_tick != 0) ||
+        !std::isfinite(fuel.ignition_radius) || fuel.ignition_radius < 0 ||
+        fuel.fuel_milli > row.capacity_milli || fuel.moisture_milli > 1000 ||
+        prop.heat_milli > 1000 || prop.char_milli > row.char_yield_milli ||
+        prop.ember_ticks_remaining > row.ember_ticks || prop.ignition_source >> 63)
+        return false;
+    switch (fuel.state()) {
+        case BurnState::Unburnt:
+            return fuel.burn_ticks_remaining == 0 && prop.ember_ticks_remaining == 0;
+        case BurnState::Burning:
+            return fuel.fuel_milli != 0 && prop.ember_ticks_remaining == 0 &&
+                   fuel.burn_ticks_remaining == BurnDuration(fuel.fuel_milli, row);
+        case BurnState::Burnt:
+            return fuel.fuel_milli == 0 && fuel.burn_ticks_remaining == 0;
+        default:
+            return false;
+    }
+}
 
 // Optional explicit ignition source — lets content kick off a fire without first
 // hand-setting a CombustibleComponent to Burning. Presence on an entity that also

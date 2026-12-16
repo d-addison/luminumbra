@@ -25,6 +25,9 @@ set(COMMON_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/fields/FieldPageState.cpp
     ${CMAKE_CURRENT_LIST_DIR}/fields/FoliageFieldPages.cpp
 
+    # Physical materials (one ID per surface)
+    ${CMAKE_CURRENT_LIST_DIR}/materials/PhysicalMaterial.cpp
+
     # Animation
     ${CMAKE_CURRENT_LIST_DIR}/animation/AnimationRuntime.cpp
     ${CMAKE_CURRENT_LIST_DIR}/animation/MorphMesh.cpp
@@ -65,6 +68,7 @@ set(COMMON_SOURCES
     # Mods
     ${CMAKE_CURRENT_LIST_DIR}/mods/ModManifest.cpp
     ${CMAKE_CURRENT_LIST_DIR}/mods/ModDependencySolver.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/mods/PropMods.cpp
 
     # Net
     # delay-based lockstep transport (engine-generic; LoopbackTransport
@@ -89,6 +93,7 @@ set(COMMON_SOURCES
 
     # Persistence
     ${CMAKE_CURRENT_LIST_DIR}/persistence/AuthorityContributor.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/persistence/PropState.cpp
     ${CMAKE_CURRENT_LIST_DIR}/persistence/WorldPersistenceRoundtrip.cpp
     ${CMAKE_CURRENT_LIST_DIR}/persistence/SaveTransaction.cpp
     ${CMAKE_CURRENT_LIST_DIR}/persistence/SimulationPendingState.cpp
@@ -116,6 +121,8 @@ set(COMMON_SOURCES
 
     # Systems
     ${CMAKE_CURRENT_LIST_DIR}/systems/PhysicsSystem.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/systems/PropIsland.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/systems/PropSolverCodec.cpp
     ${CMAKE_CURRENT_LIST_DIR}/systems/SHIELD_WorldSystem.cpp
     ${CMAKE_CURRENT_LIST_DIR}/systems/WaterSystem.cpp
     ${CMAKE_CURRENT_LIST_DIR}/systems/RegionalWater.cpp

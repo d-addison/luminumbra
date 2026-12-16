@@ -1,0 +1,343 @@
+#!/usr/bin/env python3
+"""Tests for the offline asset kit validator and its parity with the engine loader."""
+
+from __future__ import annotations
+
+import copy
+import hashlib
+import json
+import math
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parents[1]
+sys.path.insert(0, str(HERE))
+sys.path.insert(0, str(ROOT / "tools" / "blender"))
+
+import asset_kit as ak  # noqa: E402
+import physical_materials as pm  # noqa: E402
+
+FIXTURES = ROOT / "test" / "fixtures" / "world_content"
+PROP_KIT = FIXTURES / "prop_kit.json"
+ATLAS_KIT = FIXTURES / "atlas_kit.json"
+CPP_TEST = ROOT / "test" / "client" / "world_content_kit_test.cpp"
+REMOVE = object()
+
+
+def prop_manifest() -> dict:
+    return json.loads(PROP_KIT.read_text(encoding="utf-8"))
+
+
+def pointer_set(document, pointer: str, value):
+    parts = pointer.lstrip("/").split("/")
+    target = document
+    for part in parts[:-1]:
+        target = target[int(part)] if isinstance(target, list) else target[part]
+    leaf = parts[-1]
+    if value is REMOVE:
+        del target[leaf]
+    elif isinstance(target, list):
+        target[int(leaf)] = value
+    else:
+        target[leaf] = value
+
+
+def circle(count: int) -> list:
+    return [[0.05 * math.cos(i * 0.19), 0.05 * math.sin(i * 0.19)] for i in range(count)]
+
+
+def hull_points(count: int) -> list:
+    return [[0.01 * math.cos(i), 0.01 * math.sin(i), 0.002 * i] for i in range(count)]
+
+
+def point_set(*pairs):
+    return [list(pair) for pair in pairs]
+
+
+def many_slots() -> dict:
+    return {f"slot{i}": "steel" for i in range(17)}
+
+
+def many_sockets() -> list:
+    identity = [[1, 0, 0], [0, 1, 0], [0, 0, 1]]
+    return [{"name": f"s{i}", "origin": [0, 0, 0], "axes": identity} for i in range(17)]
+
+
+P = "/parts/0/prop"
+# (pointer, replacement or REMOVE, expected refusal text). Every reason is also required to
+# appear in the engine loader test so the two validators cannot drift apart silently.
+REFUSALS = [
+    (f"{P}/material_id", "no_such_material", "unknown physical material"),
+    (f"{P}/material_id", "Steel", "invalid material_id"),
+    (f"{P}/material_id", 7, "material_id must be a string"),
+    (f"{P}/material_slots/handle", "no_such_material", "unknown physical material"),
+    (f"{P}/material_slots", {}, "material_slots needs 1 to 16"),
+    (f"{P}/material_slots", {"bad slot": "steel"}, "invalid material slot"),
+    (f"{P}/material_slots", many_slots(), "material_slots needs 1 to 16"),
+    (f"{P}/bench_frame/axes/0", [2, 0, 0], "out of range"),
+    (f"{P}/bench_frame/axes/0", [0.5, 0, 0], "not unit length"),
+    (f"{P}/bench_frame/axes/0", [0, 1, 0], "not orthogonal"),
+    (f"{P}/bench_frame/axes/2", [0, 0, -1], "not right-handed"),
+    (f"{P}/bench_frame/axes", [[1, 0, 0]], "needs 3 axes"),
+    (f"{P}/bench_frame/origin", [0, 0, 1000], "out of range"),
+    (f"{P}/bench_frame/origin", [0, 0], "must have 3 numbers"),
+    (f"{P}/bench_frame/origin", [0, "a", 0], "must be a number"),
+    (f"{P}/bench_frame", {"origin": [0, 0, 0]}, "unexpected kit fields"),
+    (f"{P}/item_origin", [0, 0, 101], "out of range"),
+    (f"{P}/support_normal", [0, 2, 0], "out of range"),
+    (f"{P}/support_normal", [0, 0.5, 0], "not unit length"),
+    (f"{P}/footprint", [[0, 0], [1, 0]], "3 to 32 vertices"),
+    (f"{P}/footprint", point_set((-0.04, -0.04), (-0.04, 0.04), (0.04, 0.04), (0.04, -0.04)), "positive area"),
+    (f"{P}/footprint", point_set((0, 0), (0.1, -0.1), (0.2, 0.1), (0.2, 0)), "self-intersects"),
+    (f"{P}/footprint", point_set((0, 0), (0.0001, 0), (0.0001, 0.1), (0, 0.1)), "edge too short"),
+    (f"{P}/footprint", point_set((0, 0), (0.1, 0), (0.05, 0), (0.05, 0.1)), "self-intersects"),
+    (f"{P}/footprint", [[0, 0, 0], [1, 0], [1, 1]], "2 numbers"),
+    (f"{P}/footprint", circle(33), "3 to 32 vertices"),
+    (f"{P}/contact_centroid", [0.5, 0], "outside the footprint hull"),
+    (f"{P}/contact_centroid", [0], "needs 2 numbers"),
+    (f"{P}/mass_g", 0, "mass_g out of range"),
+    (f"{P}/mass_g", 10_000_001, "mass_g out of range"),
+    (f"{P}/mass_g", -5, "mass_g out of range"),
+    (f"{P}/mass_g", 1.5, "mass_g out of range"),
+    (f"{P}/mass_g", "90", "mass_g out of range"),
+    (f"{P}/extra", 1, "unexpected kit fields"),
+    (f"{P}/mass_g", REMOVE, "missing field mass_g"),
+    (f"{P}/sockets", REMOVE, "missing field sockets"),
+    (f"{P}/proxies", REMOVE, "missing field proxies"),
+    ("/parts/0/sound_id", "sound_cup", "unexpected kit fields"),
+    ("/parts/0/prop", REMOVE, "unexpected kit fields"),
+    (f"{P}/proxies", [], "proxies needs 1 to 8 shapes"),
+    (f"{P}/proxies", [{"shape": "cone"}], "unknown proxy shape"),
+    (f"{P}/proxies", [{"center": [0, 0, 0]}], "proxy needs a shape"),
+    (f"{P}/proxies/0/half_extents", [0, 0.05, 0.04], "out of range"),
+    (f"{P}/proxies/0/half_extents", [0.04, 0.05], "must have 3 numbers"),
+    (f"{P}/proxies/0/rotation", [0, 0, 0], "unexpected kit fields"),
+    (f"{P}/proxies/1/radius", -0.01, "out of range"),
+    (f"{P}/proxies/1/half_height", 0, "out of range"),
+    (f"{P}/proxies/2/points", hull_points(33), "hull needs 4 to 32 points"),
+    (f"{P}/proxies/2/points", hull_points(3), "hull needs 4 to 32 points"),
+    (f"{P}/proxies/2/points", [[0, 0, 0], [1, 0, 0], [0, 1, 0], [1, 1, 0]], "hull is degenerate"),
+    (f"{P}/proxies/2/points", [[0, 0, 0], [0, 0, 0], [0, 1, 0], [0, 0, 1]], "duplicate points"),
+    (f"{P}/sockets/0/name", "Grip", "invalid name"),
+    (f"{P}/sockets/0/axes/1", [0, 0, 1], "not orthogonal"),
+    (f"{P}/sockets", many_sockets(), "too many sockets"),
+    (f"{P}/fracture", "missing.glb", "unresolved fracture GLB"),
+    (f"{P}/fracture", "near.glb", "fracture GLB is also a LOD"),
+    (f"{P}/fracture", REMOVE, "unused GLB"),
+    (f"{P}/container", [1], "container must be an object"),
+    (f"{P}/morph", 1, "morph must be a boolean"),
+    (f"{P}/container", {"blob": "x" * 17000}, "container too large"),
+    ("/bundle", {"index": 0, "count": 0}, "invalid bundle record"),
+    ("/bundle", {"index": 2, "count": 2}, "invalid bundle record"),
+    ("/bundle", {"index": 0, "count": 17}, "invalid bundle record"),
+]
+
+
+class ShippedFixtureTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.materials = set(pm.load_registry(ROOT / "data" / "common" / "physical_materials.json"))
+
+    def test_prop_fixture_validates(self) -> None:
+        summary = ak.load_manifest(prop_manifest(), materials=self.materials)
+        self.assertEqual(summary["schema"], 2)
+        self.assertEqual(list(summary["parts"]), ["tin_cup"])
+
+    def test_version_one_kit_validates_unchanged(self) -> None:
+        manifest = json.loads(ATLAS_KIT.read_text(encoding="utf-8"))
+        self.assertEqual(manifest["schema"], ak.SCHEMA_V1)
+        summary = ak.load_manifest(manifest)
+        self.assertEqual(summary["schema"], 1)
+        self.assertEqual(len(summary["parts"]), 14)
+
+    def test_version_one_is_closed_to_props_and_bundles(self) -> None:
+        manifest = prop_manifest()
+        manifest["schema"] = ak.SCHEMA_V1
+        with self.assertRaisesRegex(ak.KitError, "missing field sound_id"):
+            ak.load_manifest(manifest, materials=self.materials)
+        v1 = json.loads(ATLAS_KIT.read_text(encoding="utf-8"))
+        v1["bundle"] = {"index": 0, "count": 1}
+        with self.assertRaisesRegex(ak.KitError, "unexpected kit fields"):
+            ak.load_manifest(v1)
+        v1 = json.loads(ATLAS_KIT.read_text(encoding="utf-8"))
+        v1["parts"][0]["kind"] = "prop"
+        with self.assertRaisesRegex(ak.KitError, "unknown part kind"):
+            ak.load_manifest(v1)
+
+    def test_unknown_schema_is_refused(self) -> None:
+        manifest = prop_manifest()
+        manifest["schema"] = "luminumbra.asset_kit.v3"
+        with self.assertRaisesRegex(ak.KitError, "unexpected kit fields|unsupported kit schema"):
+            ak.load_manifest(manifest, materials=self.materials)
+
+    def test_props_need_a_registry(self) -> None:
+        with self.assertRaisesRegex(ak.KitError, "prop parts need a physical material registry"):
+            ak.load_manifest(prop_manifest())
+
+    def test_l_shaped_footprint_with_centroid_in_hull_is_accepted(self) -> None:
+        manifest = prop_manifest()
+        prop = manifest["parts"][0]["prop"]
+        prop["footprint"] = point_set((0, 0), (0.2, 0), (0.2, 0.05), (0.05, 0.05), (0.05, 0.2), (0, 0.2))
+        prop["contact_centroid"] = [0.08, 0.08]
+        ak.load_manifest(manifest, materials=self.materials)
+
+    def test_caps_are_inclusive(self) -> None:
+        manifest = prop_manifest()
+        prop = manifest["parts"][0]["prop"]
+        prop["proxies"] = [prop["proxies"][0]] * 8
+        ak.load_manifest(manifest, materials=self.materials)
+        manifest = prop_manifest()
+        manifest["parts"][0]["prop"]["proxies"][2]["points"] = hull_points(32)
+        ak.load_manifest(manifest, materials=self.materials)
+
+    def test_optional_fields_may_be_absent(self) -> None:
+        manifest = prop_manifest()
+        prop = manifest["parts"][0]["prop"]
+        del prop["container"], prop["material_slots"]
+        ak.load_manifest(manifest, materials=self.materials)
+        prop["morph"] = True
+        ak.load_manifest(manifest, materials=self.materials)
+
+
+class SchemaTests(unittest.TestCase):
+    """The structural schema and the validator share one set of limits."""
+
+    def setUp(self) -> None:
+        self.schema = json.loads((ROOT / "docs/schemas/asset-kit.v2.schema.json").read_text(encoding="utf-8"))
+        self.defs = self.schema["$defs"]
+
+    def test_prop_fields_match_the_validator(self) -> None:
+        prop = self.defs["prop"]
+        self.assertEqual(set(prop["required"]), set(ak.PROP_KEYS))
+        self.assertEqual(set(prop["properties"]), set(ak.PROP_KEYS) | set(ak.PROP_OPTIONAL))
+
+    def test_limits_match_the_validator(self) -> None:
+        prop = self.defs["prop"]["properties"]
+        self.assertEqual(prop["proxies"]["maxItems"], ak.MAX_PROXIES)
+        self.assertEqual(prop["sockets"]["maxItems"], ak.MAX_SOCKETS)
+        self.assertEqual(prop["footprint"]["maxItems"], ak.MAX_FOOTPRINT_VERTICES)
+        self.assertEqual(prop["mass_g"]["maximum"], ak.MAX_MASS_GRAMS)
+        self.assertEqual(prop["material_slots"]["maxProperties"], ak.MAX_MATERIAL_SLOTS)
+        hull = self.defs["proxy"]["oneOf"][3]["properties"]["points"]
+        self.assertEqual(hull["maxItems"], ak.MAX_HULL_POINTS)
+        self.assertEqual(self.schema["properties"]["bundle"]["properties"]["count"]["maximum"], ak.MAX_BUNDLES)
+
+    def test_version_one_schema_is_untouched(self) -> None:
+        v1 = json.loads((ROOT / "docs/schemas/asset-kit.v1.schema.json").read_text(encoding="utf-8"))
+        self.assertEqual(v1["properties"]["parts"]["items"]["properties"]["kind"]["enum"], ["surface", "scatter"])
+        self.assertEqual(v1["properties"]["schema"]["const"], ak.SCHEMA_V1)
+
+
+class RefusalTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.materials = set(pm.load_registry(ROOT / "data" / "common" / "physical_materials.json"))
+
+    def test_every_refusal_is_refused_with_the_loader_wording(self) -> None:
+        for pointer, value, reason in REFUSALS:
+            with self.subTest(pointer=pointer, reason=reason):
+                manifest = prop_manifest()
+                pointer_set(manifest, pointer, value if value is REMOVE else copy.deepcopy(value))
+                with self.assertRaises(ak.KitError) as caught:
+                    ak.load_manifest(manifest, materials=self.materials)
+                self.assertIn(reason, str(caught.exception))
+
+    def test_every_refusal_reason_is_also_pinned_by_the_engine_test(self) -> None:
+        source = CPP_TEST.read_text(encoding="utf-8")
+        for _, _, reason in REFUSALS:
+            self.assertIn(f'"{reason}"', source, f"engine test does not pin: {reason}")
+
+    def test_duplicate_json_keys_are_refused_before_validation(self) -> None:
+        with self.assertRaises(pm.RegistryError):
+            pm.strict_loads('{"schema": "a", "schema": "b"}')
+
+    def test_shared_fracture_file_is_refused(self) -> None:
+        manifest = prop_manifest()
+        second = copy.deepcopy(manifest["parts"][0])
+        second["id"] = "tin_cup_b"
+        manifest["parts"].append(second)
+        with self.assertRaisesRegex(ak.KitError, "fracture GLB shared by two parts"):
+            ak.load_manifest(manifest, materials=self.materials)
+
+    def test_glb_bytes_are_checked_against_the_inventory(self) -> None:
+        manifest = prop_manifest()
+        glbs = {name: name.encode() for name in manifest["glbs"]}
+        with self.assertRaisesRegex(ak.KitError, "GLB digest mismatch"):
+            ak.load_manifest(manifest, glbs, self.materials)
+        manifest["glbs"] = {name: hashlib.sha256(data).hexdigest() for name, data in glbs.items()}
+        ak.load_manifest(manifest, glbs, self.materials)
+        del glbs["far.glb"]
+        with self.assertRaisesRegex(ak.KitError, "GLB inventory mismatch"):
+            ak.load_manifest(manifest, glbs, self.materials)
+
+
+class BundleTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.materials = set(pm.load_registry(ROOT / "data" / "common" / "physical_materials.json"))
+
+    def bundle(self, index: int, count: int, part: str, kit: str = "salvage_props") -> dict:
+        manifest = prop_manifest()
+        manifest["bundle"] = {"index": index, "count": count}
+        manifest["kit_id"] = kit
+        manifest["parts"][0]["id"] = part
+        return ak.load_manifest(manifest, materials=self.materials)
+
+    def refuses(self, summaries: list, reason: str) -> None:
+        with self.assertRaisesRegex(ak.KitError, reason):
+            ak.merge_bundles(summaries)
+
+    def test_merges_every_bundle(self) -> None:
+        merged = ak.merge_bundles([self.bundle(1, 2, "tin_cup_b"), self.bundle(0, 2, "tin_cup_a")])
+        self.assertEqual(sorted(merged["parts"]), ["tin_cup_a", "tin_cup_b"])
+        self.assertEqual(len(merged["glbs"]), 3)
+
+    def test_refuses_incomplete_or_conflicting_bundles(self) -> None:
+        self.refuses([], "no bundles to merge")
+        self.refuses([self.bundle(0, 2, "tin_cup_a")], "bundle count mismatch")
+        self.refuses([self.bundle(0, 2, "tin_cup_a"), self.bundle(0, 2, "tin_cup_b")], "duplicate bundle index")
+        self.refuses([self.bundle(0, 2, "tin_cup"), self.bundle(1, 2, "tin_cup")], "duplicate part tin_cup")
+        self.refuses([self.bundle(0, 2, "tin_cup_a"), self.bundle(1, 2, "tin_cup_b", "other_kit")],
+                     "bundle kit_id mismatch")
+        self.refuses([self.bundle(0, 2, "tin_cup_a"), self.bundle(1, 3, "tin_cup_b")], "bundle count mismatch")
+        conflicting = self.bundle(1, 2, "tin_cup_b")
+        conflicting["glbs"]["near.glb"] = "a" * 64
+        self.refuses([self.bundle(0, 2, "tin_cup_a"), conflicting], "bundle GLB digest conflict near.glb")
+        v1 = self.bundle(0, 1, "tin_cup_a")
+        v1["schema"] = 1
+        self.refuses([v1], "only v2 kits can be split")
+
+
+class CommandLineTests(unittest.TestCase):
+    def run_tool(self, *args: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run([sys.executable, "-B", str(HERE / "asset_kit.py"), *args], check=False,
+                              capture_output=True, text=True, encoding="utf-8")
+
+    def test_cli_accepts_the_prop_fixture(self) -> None:
+        result = self.run_tool(str(PROP_KIT), "--materials", str(ROOT / "data/common/physical_materials.json"))
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_cli_refuses_props_without_registry(self) -> None:
+        result = self.run_tool(str(PROP_KIT))
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("physical material registry", result.stderr)
+
+    def test_cli_merge_validates_every_bundle(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            paths = []
+            for index, part in enumerate(("tin_cup_a", "tin_cup_b")):
+                manifest = prop_manifest()
+                manifest["bundle"] = {"index": index, "count": 2}
+                manifest["parts"][0]["id"] = part
+                path = Path(directory) / f"bundle{index}.json"
+                path.write_text(json.dumps(manifest), encoding="utf-8")
+                paths.append(str(path))
+            materials = str(ROOT / "data/common/physical_materials.json")
+            self.assertEqual(self.run_tool(*paths, "--merge", "--materials", materials).returncode, 0)
+            self.assertEqual(self.run_tool(paths[0], "--merge", "--materials", materials).returncode, 1)
+            self.assertEqual(self.run_tool(*paths, "--materials", materials).returncode, 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

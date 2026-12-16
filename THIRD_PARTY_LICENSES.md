@@ -7,6 +7,8 @@ Dependencies are obtained in one of two ways, noted per entry:
 
 - **vendored** — source is committed in this repository, usually under `vendor/`
 - **fetched** — downloaded at configure time by CMake `FetchContent`
+- **staged offline** — build-only host tools built from hash-pinned source archives
+  supplied in a local directory (see [Host shader tools](#host-shader-tools-build-only))
 
 ---
 
@@ -108,6 +110,28 @@ ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
 SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ```
+
+## Host shader tools (build-only)
+
+The optional `luminumbra_shader_tools` build target (`LUMINUMBRA_SHADER_TOOLS=ON`) builds shader
+validation and reflection tools for development hosts. Their sources are the four archives pinned
+by commit and SHA-256 in `vendor/shader-tools.lock.json`; `tools/ci/stage_shader_tools.py` verifies
+them from an explicit local directory and never fetches. The tools run on the build host only. They
+are not linked into the client or the server, and neither the tools nor their sources are installed
+or packaged in engine exports.
+
+| Project | Pinned version | Use | License |
+| --- | --- | --- | --- |
+| [glslang](https://github.com/KhronosGroup/glslang) | 15.1.0 | GLSL front end and `glslangValidator` | BSD-3-Clause, with BSD-2-Clause, MIT and Apache-2.0 parts (`LICENSE.txt`) |
+| [SPIRV-Tools](https://github.com/KhronosGroup/SPIRV-Tools) | commit pinned in the lock | SPIR-V validator (`spirv-val`) and optimizer | Apache-2.0 |
+| [SPIRV-Headers](https://github.com/KhronosGroup/SPIRV-Headers) | commit pinned in the lock | SPIR-V machine-readable headers for the tools above | MIT-style Khronos license |
+| [SPIRV-Cross](https://github.com/KhronosGroup/SPIRV-Cross) | vulkan-sdk-1.4.304.0 | SPIR-V reflection and cross-compilation CLI | Apache-2.0 (with MIT and CC-BY-4.0 parts under `LICENSES/`) |
+
+The staging step copies each project's retained license files (`LICENSE.txt` for glslang, `LICENSE`
+for the others, and the `LICENSES/` directory for SPIRV-Cross) into
+`<build>/shader-tools/licenses/<project>/`. Retain those files with any redistribution of a built
+tool. The glslang license file also reproduces GPL-3.0 with the special bison exception, for
+bison-generated files that upstream no longer ships; the pinned build does not use them.
 
 ---
 

@@ -21,6 +21,9 @@ struct Timestamps {
     static void label(Query query, const std::string& name);
     static void stamp(Query query);
     static bool available(Query query);
+    // Both stamps resolved. Polls only `later`: same-queue timestamps resolve
+    // in order, so `earlier` is read without its own availability poll.
+    static bool pair_available(Query earlier, Query later);
     static u64 result(Query query);
 };
 
