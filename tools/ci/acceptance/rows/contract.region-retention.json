@@ -1,8 +1,8 @@
 {
   "id": "contract.region-retention",
   "source": "docs/active-regions.md#activation-and-ordering",
-  "statement": "Idle retention must preserve scheduling history for pending work and all resident chunks, then release consumed work on the next tick.",
-  "status": "planned",
+  "statement": "Idle eviction ignores streamed residency, retains simulation ownership and edits through parking and reload, and releases consumed work on the next tick.",
+  "status": "covered",
   "requirements": [
     "ar.activation.061",
     "ar.activation.062",
@@ -11,9 +11,12 @@
   ],
   "evidence": [
     {
-      "kind": "doc",
-      "ref": "docs/active-regions.md",
-      "planned": "map discriminating regression and qualification evidence for the updated contract; owner: ac"
+      "kind": "ctest",
+      "ref": "GameSessionHeadlessWorldTest.IdleRetentionUsesWorkRegardlessOfStreamedResidency"
+    },
+    {
+      "kind": "ctest",
+      "ref": "GameSessionHeadlessWorldTest.DefaultRegionsEvictPristineHistoryAndReopenParkedVoxelEdit"
     }
   ]
 }

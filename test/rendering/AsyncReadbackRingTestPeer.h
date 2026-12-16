@@ -2,6 +2,7 @@
 
 #include "luminumbra_client/rendering/AsyncReadbackRing.h"
 
+#include "luminumbra_client/rendering/rhi/gl/FrameBuffers.h"
 #include <vector>
 
 namespace Luminumbra::Rendering {
@@ -14,9 +15,8 @@ struct AsyncReadbackRingTestPeer {
     // The GL buffer names backing the slots, in slot order.
     static std::vector<unsigned int> SlotBufferNames(const AsyncReadbackRing& ring) {
         std::vector<unsigned int> names;
-        names.reserve(ring.m_slots.size());
-        for (const auto& slot : ring.m_slots) {
-            names.push_back(slot.ssbo);
+        for (int i = 0; i < ring.depth(); ++i) {
+            names.push_back(Rhi::Gl::buffer_name(ring.slot_buffer(static_cast<std::size_t>(i))));
         }
         return names;
     }

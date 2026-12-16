@@ -4,20 +4,20 @@
 
 namespace Luminumbra::Rendering {
 
-GLenum ReflectedImageShapeToGlSampler(const std::string& shape) {
+SamplerType ReflectedImageShapeToSampler(const std::string& shape) {
     if (shape == "texture2D")
-        return GL_SAMPLER_2D;
+        return SamplerType::Sampler2D;
     if (shape == "texture2DArray")
-        return GL_SAMPLER_2D_ARRAY;
+        return SamplerType::Sampler2DArray;
     if (shape == "textureCube")
-        return GL_SAMPLER_CUBE;
+        return SamplerType::SamplerCube;
     if (shape == "textureCubeArray")
-        return GL_SAMPLER_CUBE_MAP_ARRAY;
+        return SamplerType::SamplerCubeArray;
     if (shape == "texture3D")
-        return GL_SAMPLER_3D;
+        return SamplerType::Sampler3D;
     if (shape == "texture1D")
-        return GL_SAMPLER_1D;
-    return 0;
+        return SamplerType::Sampler1D;
+    return SamplerType::Unknown;
 }
 
 ReflectedLayout ReflectSlangReflectionJson(const std::string& json_text) {
@@ -37,13 +37,13 @@ ReflectedLayout ReflectSlangReflectionJson(const std::string& json_text) {
 
         if (kind == "resource") {
             // Only sampled textures map to the GL combined-sampler set; structured/RW
-            // buffers (shape != texture*) return 0 and are skipped.
-            const GLenum gl_type =
-                ReflectedImageShapeToGlSampler(type.value("baseShape", std::string{}));
-            if (gl_type != 0) {
+            // buffers (shape != texture*) return Unknown and are skipped.
+            const SamplerType sampler =
+                ReflectedImageShapeToSampler(type.value("baseShape", std::string{}));
+            if (sampler != SamplerType::Unknown) {
                 ReflectedSampler s;
                 s.name = param.value("name", std::string{});
-                s.type = gl_type;
+                s.type = sampler;
                 if (param.contains("binding") && param["binding"].is_object()) {
                     s.unit = param["binding"].value("index", 0);
                 }

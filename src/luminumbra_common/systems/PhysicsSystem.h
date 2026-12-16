@@ -13,6 +13,7 @@
 
 #include <luminumbra/core/Types.h>
 
+#include "../body/CollisionView.h"
 #include "../world/PlayerAvatar.h"
 #include "AmbientContinuation.h"
 
@@ -42,8 +43,21 @@ class GameSession;
 
 namespace Systems {
 
+namespace body = ::luminumbra::body;
+
 class SHIELD_WorldSystem;
 class JoltRuntimeLease;
+
+// Owning handle to the shared, reference-counted Jolt runtime (factory, type
+// registration, allocators). Holding one keeps the runtime alive for a private
+// JPH::PhysicsSystem owned by another module (for example the destruction debris
+// world) without going through PhysicsSystem. Destroy every Jolt object created
+// under the lease before releasing it.
+struct JoltRuntimeLeaseDeleter {
+    void operator()(JoltRuntimeLease* lease) const noexcept;
+};
+using JoltRuntimeLeaseHandle = std::unique_ptr<JoltRuntimeLease, JoltRuntimeLeaseDeleter>;
+JoltRuntimeLeaseHandle acquire_jolt_runtime_lease();
 
 struct ChunkCollisionData {
     JPH::BodyID body_id;
@@ -143,6 +157,46 @@ public:
     // Positions visited by preparation; retired avatar slots must contribute no visits.
     std::size_t simulation_collision_owner_visit_count() const;
     std::uint64_t simulation_collision_hash() const;
+
+    // --- Body collision view ---
+    // A bounded, immutable view of terrain columns, owner coverage and explicit
+    // solids for one tick. Nothing here steps, moves or consumes anything.
+    //
+    // prepare_collision_view reserves whole owner groups (at most 64 owners and
+    // 128 columns, in request order), samples the canonical grid provider and
+    // names the result with a lease. Global refusal (invalid or duplicate owner,
+    // 65 owners, a failed sample or shape, an unreservable terrain slot, a
+    // changed owner set within a prepared tick) publishes nothing, invalidates
+    // the old lease and spends no tick. A distant or straddling owner instead
+    // waits with its blocked ring edges while covered neighbours advance.
+    // Regional hosts publish through the private terrain slots; nonregional hosts
+    // sample the same grid directly and create no Jolt body.
+    // The same tick, edit revision and owner set returns the same lease.
+    body::PrepareOutcome prepare_collision_view(std::span<const body::OwnerRequest> owners,
+                                                std::span<const body::OwnerGroupSpan> groups,
+                                                std::uint64_t tick);
+    // True while the lease names the live view: no edit, failed preparation,
+    // reset, restore or newer generation has intervened.
+    bool collision_lease_valid(const body::CollisionLease& lease) const;
+    // Null for a stale lease. The view stays valid until the next preparation.
+    const body::PreparedCollisionView* collision_view(const body::CollisionLease& lease) const;
+    // The read-point freeze, called after the rigid step: copies the explicit
+    // solids' current motion into the view. A second call for the same
+    // generation changes nothing.
+    body::Refusal freeze_collision_view(const body::CollisionLease& lease);
+    // Explicit solids supplied by the game, keyed by (provider, generation,
+    // subshape) in ascending key order, never by registration order. Registering
+    // a key again replaces it. These are engine values, not Jolt bodies, so they
+    // add no allocator history and no save content.
+    bool register_collision_solid(const body::SolidDescriptor& solid);
+    bool move_collision_solid(const body::SolidKey& key,
+                              const glm::vec3& center,
+                              float yaw,
+                              const glm::vec3& velocity,
+                              float yaw_rate);
+    void remove_collision_solid(const body::SolidKey& key);
+    std::size_t collision_solid_count() const;
+    const body::ViewTotals& collision_view_totals() const;
 
     // ---  : dynamic rigid bodies (projectiles e.g. an arrow) ---
     // Spawns a small dynamic sphere with an initial velocity: it falls under the
@@ -388,6 +442,10 @@ private:
                               std::span<const World::PhysicsOwnerState> remaining_frozen = {});
     struct SimulationCollisions;
     std::unique_ptr<SimulationCollisions> m_simulation_collisions;
+    // Body collision view state; engine values only, never Jolt bodies.
+    struct BodyViewState;
+    std::unique_ptr<BodyViewState> m_body_view;
+    void invalidate_collision_view();
     bool can_admit_simulation_owner(const glm::vec3& position, bool replacing_player) const;
     std::uint32_t non_simulation_body_count() const;
 

@@ -153,6 +153,8 @@ public:
 
     // Enabled admission: valid world cell/channel, and a deterministic bounded
     // pending buffer (32 bytes per deposit). False leaves the buffer untouched.
+    [[nodiscard]] static bool
+    ValidRegionalTarget(int cx, int cz, int channel, int channels) noexcept;
     bool QueueRegionalDeposit(
         std::uint64_t emitter_id, int cx, int cz, int channel, std::uint32_t amount_raw);
 

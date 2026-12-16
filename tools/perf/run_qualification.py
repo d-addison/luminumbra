@@ -76,12 +76,15 @@ CANONICAL_DISPLAYS = ('3840x1600', '3440x1440')
 CANONICAL_WARMUP = 400
 CANONICAL_FIXED_FRAMES = 240
 CANONICAL_SURFACE_SCRIPT = 'tools/perf/fixtures/surface-flight.traversal'
-# The traversal script each traversal workload must carry to be canonical. cave-walk and
-# edited-world-tour are deliberately absent: they stay non-canonical (never qualify) until
-# AC8 commits their scripts and binds them here.
-BOUND_TRAVERSAL_SCRIPTS = {'surface-flight': CANONICAL_SURFACE_SCRIPT}
+BOUND_TRAVERSAL_SCRIPTS = {
+    'surface-flight': CANONICAL_SURFACE_SCRIPT,
+    'cave-walk': 'tools/perf/fixtures/cave.traversal',
+    'edited-world-tour': 'tools/perf/fixtures/far-edited.traversal',
+}
 BOUND_TRAVERSAL_SHA256 = {
     'surface-flight': 'a65bd935d83b363db40c57b5cf5bb34f48538446788912c816e758c4889b81c6',
+    'cave-walk': '199ca744ae7fa53ed775120afeb956acbc7790e9f3c8f9e2882bb4ec9e86938c',
+    'edited-world-tour': 'b03f7c9ea144f7cc5d3e1ed29aae2b05f2e516486072364c61c0b2ee5c0e0151',
 }
 
 
@@ -418,10 +421,22 @@ def canonical_record(result):
         return result['measured_frames'] == CANONICAL_FIXED_FRAMES
     traversal = result.get('traversal') or {}
     expected = BOUND_TRAVERSAL_SHA256.get(result['workload'])
-    return (result['script'] is not None
-            and BOUND_TRAVERSAL_SCRIPTS.get(result['workload']) == result['script']
-            and expected is not None and traversal.get('sha256') == expected
-            and traversal.get('verified') is True)
+    if (not isinstance(traversal, dict) or result['script'] is None
+            or BOUND_TRAVERSAL_SCRIPTS.get(workload) != result['script']
+            or expected is None or traversal.get('sha256') != expected
+            or traversal.get('verified') is not True):
+        return False
+    if matrix_lib.scripted_kind(result):
+        try:
+            cell = dict(result, script_sha256=expected)
+            payload, _, problem = matrix_lib.traversal_snapshot(cell, planner.ROOT)
+            if problem:
+                return False
+            manifest = render_contract.traversal_manifest(payload.decode('utf-8'))
+            render_contract.validate_checkpoint(traversal.get('checkpoint'), manifest, CANONICAL_WARMUP)
+        except (OSError, TypeError, KeyError, ValueError):
+            return False
+    return True
 
 
 def cell_qualifies(result):
@@ -872,6 +887,7 @@ def run_cell(cell, matrix, *, client, out_dir, root, python, checker, timeout_se
                     traversal_evidence = {'sha256': digest, 'verified': False}
                 if problem:
                     return record('invalid', problem, artifact)
+                payload_text = payload.decode('utf-8')
                 traversal_path = work / 'workload.traversal'
                 runner.atomic_write(traversal_path, payload)
                 command[command.index('--traversal') + 1] = str(traversal_path)
@@ -950,6 +966,19 @@ def run_cell(cell, matrix, *, client, out_dir, root, python, checker, timeout_se
         unchanged = False
     if not unchanged:
         return record('invalid', 'capture evidence: checked hash mismatch', artifact)
+    if checked.returncode == 0 and matrix_lib.scripted_kind(cell):
+        # A hidden v4 observation is evidence for the fixture only. It must
+        # never produce a performance verdict or qualify the render floor.
+        try:
+            manifest = render_contract.traversal_manifest(payload_text)
+            if data['workload']['script'] != payload_text:
+                raise ValueError('capture script differs from snapshot')
+            checkpoint = data['workload']['checkpoint']
+            render_contract.validate_checkpoint(checkpoint, manifest, cell['warmup_frames'])
+        except (ValueError, KeyError, TypeError) as error:
+            return record('invalid', f'invalid checkpoint: {error}', artifact)
+        traversal_evidence['checkpoint'] = checkpoint
+        return record('unevaluated', 'fixture verified, hidden v4 timing unqualified', artifact)
     verdict = read_json_object(verdict_path)
     if checked.returncode in (0, FLOOR_FAILURE_EXIT):
         failed = checked.returncode == FLOOR_FAILURE_EXIT

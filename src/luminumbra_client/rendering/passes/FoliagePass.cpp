@@ -5,7 +5,7 @@
 #include "luminumbra_common/core/CaptureContentPaths.h"
 #include "luminumbra_common/core/IntegerPrimitives.h"
 #include "rendering/AttributedGl.h"
-#include "rendering/BenchmarkGpuQueries.h"
+#include "rendering/rhi/gl/FrameBuffers.h"
 
 #include "GBufferPass.h"
 #include "LightingPass.h"
@@ -61,8 +61,8 @@ void GpuPassTimer::begin() const {
     if (benchmark) {
         benchmark->begin_pass(pass);
     }
-    if (begin_query != 0) {
-        glQueryCounter(begin_query, GL_TIMESTAMP);
+    if (begin_query) {
+        Rhi::Timestamps::stamp(begin_query);
     }
 }
 
@@ -70,8 +70,8 @@ void GpuPassTimer::end() const {
     if (benchmark) {
         benchmark->end_pass(pass);
     }
-    if (end_query != 0) {
-        glQueryCounter(end_query, GL_TIMESTAMP);
+    if (end_query) {
+        Rhi::Timestamps::stamp(end_query);
         *issued = true;
     }
 }
@@ -525,14 +525,14 @@ bool FoliagePass::contributes_to_scatter(const ChunkScatter& chunk,
 namespace {
 // Compute-program helper over the shared cached factory. Returns 0
 // on any failure so the caller can fall back to the CPU scatter path.
-AttributedGl::Program compile_compute_program(const std::string& source) {
+Rhi::Program compile_compute_program(const std::string& source) {
     auto result = CreateCachedComputeProgram(source);
     if (result.failure == ComputeProgramFailure::Compile) {
         LUMINUMBRA_CORE_WARN("FoliagePass: grass_scatter.comp compile failed: {}", result.log);
     } else if (result.failure == ComputeProgramFailure::Link) {
         LUMINUMBRA_CORE_WARN("FoliagePass: grass_scatter program link failed: {}", result.log);
     }
-    return result.program;
+    return std::move(result.program);
 }
 } // namespace
 
@@ -548,40 +548,38 @@ void FoliagePass::init_compute(const std::filesystem::path& root_path) {
     std::stringstream ss;
     ss << in.rdbuf();
     m_compute_prog = compile_compute_program(ss.str());
-    if (m_compute_prog == 0) {
+    if (!m_compute_prog) {
         return; // CPU fallback
     }
     Filesystem::ContentInput prefix_in(root_path / "res/shaders/grass_compact_prefix.comp");
     std::stringstream prefix_source;
     prefix_source << prefix_in.rdbuf();
-    m_prefix_prog =
-        prefix_in ? compile_compute_program(prefix_source.str()) : AttributedGl::Program{};
+    m_prefix_prog = prefix_in ? compile_compute_program(prefix_source.str()) : Rhi::Program{};
     if (!m_prefix_prog) {
-        Luminumbra::Rendering::AttributedGl::DeleteProgram(glDeleteProgram, m_compute_prog);
-        m_compute_prog = {};
+        m_compute_prog.reset();
         return;
     }
     // Locations belong to these linked programs. Refresh after every successful
     // creation, including recreation after destroy_compute().
     m_scatter_uniforms = {
-        .chunk_count = glGetUniformLocation(m_compute_prog, "u_chunk_count"),
-        .archetype_count = glGetUniformLocation(m_compute_prog, "u_archetype_count"),
-        .total_weight = glGetUniformLocation(m_compute_prog, "u_total_weight"),
-        .max_candidates = glGetUniformLocation(m_compute_prog, "u_max_candidates"),
-        .max_instances = glGetUniformLocation(m_compute_prog, "u_max_instances"),
-        .density_scale = glGetUniformLocation(m_compute_prog, "u_density_scale"),
-        .camera_xz = glGetUniformLocation(m_compute_prog, "u_camera_xz"),
-        .fade_end_m = glGetUniformLocation(m_compute_prog, "u_fade_end_m"),
-        .wind_xz = glGetUniformLocation(m_compute_prog, "u_wind_xz"),
-        .emit = glGetUniformLocation(m_compute_prog, "u_emit"),
+        .chunk_count = m_compute_prog.parameter_location("u_chunk_count"),
+        .archetype_count = m_compute_prog.parameter_location("u_archetype_count"),
+        .total_weight = m_compute_prog.parameter_location("u_total_weight"),
+        .max_candidates = m_compute_prog.parameter_location("u_max_candidates"),
+        .max_instances = m_compute_prog.parameter_location("u_max_instances"),
+        .density_scale = m_compute_prog.parameter_location("u_density_scale"),
+        .camera_xz = m_compute_prog.parameter_location("u_camera_xz"),
+        .fade_end_m = m_compute_prog.parameter_location("u_fade_end_m"),
+        .wind_xz = m_compute_prog.parameter_location("u_wind_xz"),
+        .emit = m_compute_prog.parameter_location("u_emit"),
     };
     m_prefix_uniforms = {
-        .group_count = glGetUniformLocation(m_prefix_prog, "u_group_count"),
-        .max_instances = glGetUniformLocation(m_prefix_prog, "u_max_instances"),
-        .pass = glGetUniformLocation(m_prefix_prog, "u_pass"),
+        .group_count = m_prefix_prog.parameter_location("u_group_count"),
+        .max_instances = m_prefix_prog.parameter_location("u_max_instances"),
+        .pass = m_prefix_prog.parameter_location("u_pass"),
     };
-    PassGl::label_gl_object(GL_PROGRAM, m_compute_prog, "shader.grass_scatter");
-    PassGl::label_gl_object(GL_PROGRAM, m_prefix_prog, "shader.grass_prefix");
+    m_compute_prog.label("shader.grass_scatter");
+    m_prefix_prog.label("shader.grass_prefix");
     // glCreateBuffers materialises the objects so the labels take effect immediately.
     glCreateBuffers(1, &m_group_counts_ssbo);
     glCreateBuffers(1, &m_group_offsets_ssbo);
@@ -660,13 +658,8 @@ void FoliagePass::destroy_compute() {
     m_scatter_built = false;
     m_scatter_uniforms = {};
     m_prefix_uniforms = {};
-    if (m_compute_prog) {
-        Luminumbra::Rendering::AttributedGl::DeleteProgram(glDeleteProgram, m_compute_prog);
-        m_compute_prog = {};
-    }
-    if (m_prefix_prog)
-        Luminumbra::Rendering::AttributedGl::DeleteProgram(glDeleteProgram, m_prefix_prog);
-    m_prefix_prog = {};
+    m_compute_prog.reset();
+    m_prefix_prog.reset();
     GLuint bufs[] = {m_chunk_ssbo,
                      m_surf_ssbo,
                      m_blade_ssbo,
@@ -1336,7 +1329,7 @@ bool FoliagePass::rebuild_instances_gpu(const std::vector<ChunkScatter>& chunks,
                                         const glm::vec3& camera_pos,
                                         Preparation preparation) {
     const bool collect_attribution = Attribution::foliage_frame_active();
-    if (m_compute_prog == 0 || m_blade_ssbo == 0) {
+    if (!m_compute_prog || m_blade_ssbo == 0) {
         if (collect_attribution)
             m_rebuild_attribution.fallback = Attribution::FallbackReason::MissingResources;
         return false;
@@ -1714,7 +1707,7 @@ bool FoliagePass::rebuild_instances_gpu(const std::vector<ChunkScatter>& chunks,
     Attribution::FoliageStageTimer dispatch_timer(
         m_rebuild_attribution, m_rebuild_attribution.dispatch_ms, collect_attribution);
     // --- Dispatch. ---
-    Luminumbra::Rendering::AttributedGl::UseProgram(glUseProgram, m_compute_prog);
+    m_compute_prog.use();
     glUniform1i(m_scatter_uniforms.chunk_count, chunk_count);
     glUniform1i(m_scatter_uniforms.archetype_count, static_cast<int>(m_archetypes.size()));
     glUniform1f(m_scatter_uniforms.total_weight, total_weight);
@@ -1847,7 +1840,7 @@ void FoliagePass::dispatch_scatter() {
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 5, m_group_counts_ssbo);
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 6, m_group_offsets_ssbo);
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 7, m_chunk_ssbo);
-        Luminumbra::Rendering::AttributedGl::UseProgram(glUseProgram, m_compute_prog);
+        m_compute_prog.use();
         glUniform1i(m_scatter_uniforms.emit, GL_FALSE);
         Luminumbra::Rendering::AttributedGl::Submit(
             glDispatchCompute, groups_x, static_cast<GLuint>(m_uploaded_chunk_count), 1u);
@@ -1857,7 +1850,7 @@ void FoliagePass::dispatch_scatter() {
     {
         PassGl::ScopedDebugGroup group("foliage_prefix");
         m_scatter_gpu_timers[1].begin();
-        Luminumbra::Rendering::AttributedGl::UseProgram(glUseProgram, m_prefix_prog);
+        m_prefix_prog.use();
         const GLuint group_count = groups_x * static_cast<GLuint>(m_uploaded_chunk_count);
         constexpr GLuint scan_width = 256;
         static_assert(kMaxGpuChunks * groups_x <= scan_width * scan_width);
@@ -1877,7 +1870,7 @@ void FoliagePass::dispatch_scatter() {
     {
         PassGl::ScopedDebugGroup group("foliage_emit");
         m_scatter_gpu_timers[2].begin();
-        Luminumbra::Rendering::AttributedGl::UseProgram(glUseProgram, m_compute_prog);
+        m_compute_prog.use();
         glUniform1i(m_scatter_uniforms.emit, GL_TRUE);
         glUniform2f(m_scatter_uniforms.wind_xz, m_wind_xz.x, m_wind_xz.y);
         Luminumbra::Rendering::AttributedGl::Submit(
@@ -1892,11 +1885,16 @@ void FoliagePass::dispatch_scatter() {
 void FoliagePass::submit_foliage_readback() {
     constexpr std::size_t kSlotBytes = kReadbackCountBytes + kMaxInstances * sizeof(InstanceRecord);
     if (m_readback_ring.ensure(kSlotBytes, 3) && m_readback_ring.begin()) {
-        m_readback_ring.copy_region(m_count_ssbo, sizeof(GLuint) * 2, 0, kReadbackCountBytes);
-        m_readback_ring.copy_region(m_blade_ssbo,
-                                    0,
-                                    static_cast<std::ptrdiff_t>(kReadbackCountBytes),
-                                    kMaxInstances * sizeof(InstanceRecord));
+        m_readback_ring.copy_region(
+            Rhi::Gl::BorrowedBuffer(m_count_ssbo, 5 * sizeof(GLuint)).handle(),
+            sizeof(GLuint) * 2,
+            0,
+            kReadbackCountBytes);
+        m_readback_ring.copy_region(
+            Rhi::Gl::BorrowedBuffer(m_blade_ssbo, kMaxInstances * sizeof(InstanceRecord)).handle(),
+            0,
+            static_cast<std::ptrdiff_t>(kReadbackCountBytes),
+            kMaxInstances * sizeof(InstanceRecord));
         m_readback_ring.submit(m_build_generation);
         m_readback_submitted_generation = m_build_generation;
     }
@@ -2316,7 +2314,11 @@ bool FoliagePass::capture_vertices(const glm::mat4& view_projection) {
     glBindTransformFeedback(GL_TRANSFORM_FEEDBACK, static_cast<GLuint>(previous_feedback));
     glBindBuffer(GL_TRANSFORM_FEEDBACK_BUFFER, static_cast<GLuint>(previous_buffer));
     glMemoryBarrier(GL_TRANSFORM_FEEDBACK_BARRIER_BIT | GL_BUFFER_UPDATE_BARRIER_BIT);
-    m_vertex_readback.copy_region(m_vertex_feedback_buffer, 0, 0, vertex_bytes);
+    m_vertex_readback.copy_region(
+        Rhi::Gl::BorrowedBuffer(m_vertex_feedback_buffer, vertex_bytes).handle(),
+        0,
+        0,
+        vertex_bytes);
     m_vertex_readback.submit(m_evidence_frame);
     auto& result = m_qualification.vertices[m_evidence_phase - 1];
     result.source_frame = m_evidence_frame;

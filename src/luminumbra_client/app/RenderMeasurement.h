@@ -274,7 +274,8 @@ inline std::optional<double> gpu_timestamp_backend_pass_ms(std::uint64_t begin,
 }
 
 // Separate opt-in queries leave the legacy timer ring and v2 reporting untouched.
-// A full ring drains its oldest frame before reuse; it never replaces a pending id.
+// Poll before reuse. A late slot keeps its frame and issued flags but has no
+// duration. The same rule applies to final drain and reload checkpoints.
 template<class Backend>
 class GpuQueryRing {
 public:
@@ -291,12 +292,11 @@ public:
         }
     }
     void begin_frame(std::uint64_t frame) {
-        for (auto& slot : slots_)
-            resolve(slot, false);
         auto& slot = slots_[frame % slots_.size()];
-        resolve(slot, true);
+        for (auto& pending : slots_)
+            resolve(pending, &pending == &slot);
         slot.frame = frame;
-        slot.pending = supported_;
+        slot.pending = false;
         slot.begun = {};
         slot.ended = {};
         slot.repeated = {};
@@ -309,31 +309,38 @@ public:
             backend_.stamp(slot.queries[0]);
     }
     void begin_pass(std::size_t pass) {
-        if (supported_ && active_) {
+        if (active_) {
             active_->repeated.at(pass) =
                 active_->repeated.at(pass) || active_->begun.at(pass) || active_->ended.at(pass);
             active_->begun.at(pass) = true;
-            backend_.stamp(active_->queries.at(2 + pass * 2));
+            if (supported_)
+                backend_.stamp(active_->queries.at(2 + pass * 2));
         }
     }
     void end_pass(std::size_t pass) {
-        if (supported_ && active_) {
+        if (active_) {
             active_->repeated.at(pass) =
                 active_->repeated.at(pass) || active_->ended.at(pass) || !active_->begun.at(pass);
             active_->ended.at(pass) = true;
-            backend_.stamp(active_->queries.at(3 + pass * 2));
+            if (supported_)
+                backend_.stamp(active_->queries.at(3 + pass * 2));
         }
     }
     // A reload action can render multiple complete passes inside one measured
     // frame. Resolve each segment before reusing its fixed query ids; retain
     // every segment's duration and any failure in O(kPassCount) storage.
     void checkpoint_passes() {
-        if (supported_ && active_)
+        if (active_)
             accumulate_passes(*active_);
     }
     void end_frame() {
-        if (supported_ && active_)
+        if (!active_)
+            return;
+        if (supported_)
             backend_.stamp(active_->queries[1]);
+        active_->pending = true;
+        if (!supported_)
+            resolve(*active_, true);
         active_ = nullptr;
     }
     void drain() {
@@ -351,7 +358,7 @@ public:
 
 private:
     struct Slot {
-        std::array<std::uint32_t, 2 + 2 * kPassCount> queries{};
+        std::array<typename Backend::Query, 2 + 2 * kPassCount> queries{};
         std::array<bool, kPassCount> begun{};
         std::array<bool, kPassCount> ended{};
         std::array<bool, kPassCount> repeated{};
@@ -362,19 +369,23 @@ private:
         std::uint64_t frame = 0;
         bool pending = false;
     };
-    void resolve(Slot& slot, bool wait) {
+    void resolve(Slot& slot, bool final_poll) {
         if (!slot.pending)
             return;
-        if (!wait && !backend_.available(slot.queries[1]))
+        const bool ready = supported_ && backend_.available(slot.queries[1]) &&
+                           backend_.available(slot.queries[0]);
+        if (!ready && !final_poll)
             return;
         auto& sample = samples_.at(slot.frame);
-        const auto frame_begin = backend_.result(slot.queries[0]);
-        const auto frame_end = backend_.result(slot.queries[1]);
-        sample.gpu = gpu_timestamp_backend_pair_ms<Backend>(frame_begin, frame_end, counter_bits_);
-        sample.gpu_unavailable =
-            sample.gpu
-                ? nullptr
-                : gpu_timestamp_unavailable_reason<Backend>(frame_begin, frame_end, counter_bits_);
+        if (ready) {
+            const auto frame_begin = backend_.result(slot.queries[0]);
+            const auto frame_end = backend_.result(slot.queries[1]);
+            sample.gpu =
+                gpu_timestamp_backend_pair_ms<Backend>(frame_begin, frame_end, counter_bits_);
+            sample.gpu_unavailable = sample.gpu ? nullptr
+                                                : gpu_timestamp_unavailable_reason<Backend>(
+                                                      frame_begin, frame_end, counter_bits_);
+        }
         accumulate_passes(slot);
         double sum = 0.0;
         bool complete = sample.gpu.has_value();
@@ -402,6 +413,12 @@ private:
                 continue;
             slot.accumulated_issued[pass] = true;
             if (slot.begun[pass] && slot.ended[pass] && !slot.repeated[pass]) {
+                if (!supported_ || !backend_.available(slot.queries[2 + pass * 2]) ||
+                    !backend_.available(slot.queries[3 + pass * 2])) {
+                    if (!slot.invalid[pass])
+                        slot.invalid[pass] = "unsupported_or_unresolved";
+                    continue;
+                }
                 const auto begin = backend_.result(slot.queries[2 + pass * 2]);
                 const auto end = backend_.result(slot.queries[3 + pass * 2]);
                 // Checkpoints precede frame completion. Defer equal-pair approval until resolve.
@@ -461,6 +478,8 @@ struct Traversal {
     std::vector<CameraSample> path;
     std::vector<int> pointTicks;
     std::vector<Action> actions;
+    // Optional synchronous save and derived bake after the last measured edit.
+    std::optional<int> commit_and_bake;
     // At most 18001 poses, allocated only after the tick bound is checked.
     std::vector<CameraSample> steps;
 
@@ -581,10 +600,10 @@ struct Traversal {
             for (const auto& action : result.actions)
                 names.push_back(action.name);
             const bool valid =
-                (result.kind == "cave" && !names.empty() &&
+                (result.kind == "cave" && !names.empty() && result.actions.front().tick == 0 &&
                  std::all_of(result.actions.begin(),
                              result.actions.end(),
-                             [](const Action& a) { return a.tick == 0 && a.name == "dig"; })) ||
+                             [](const Action& a) { return a.name == "dig"; })) ||
                 (result.kind == "edit" && !names.empty() &&
                  std::all_of(
                      names.begin(),
@@ -602,12 +621,21 @@ struct Traversal {
             if (!valid)
                 throw std::invalid_argument("actions do not match workload");
             for (std::size_t i = 1; i < result.actions.size(); ++i)
-                if (result.kind != "cave" && result.actions[i].tick <= result.actions[i - 1].tick)
+                if (result.actions[i].tick != 0 &&
+                    result.actions[i].tick <= result.actions[i - 1].tick)
                     throw std::invalid_argument("actions require distinct ticks");
         }
         std::string trailing;
-        if (in >> trailing)
-            throw std::invalid_argument("unknown traversal field");
+        if (in >> trailing) {
+            int tick = 0;
+            if (trailing != "commit_and_bake" || (result.kind != "cave" && result.kind != "edit") ||
+                !(in >> tick) || result.actions.back().tick <= 0 ||
+                tick <= result.actions.back().tick || tick > result.expectedTicks || in >> trailing)
+                throw std::invalid_argument("invalid traversal checkpoint");
+            result.commit_and_bake = tick;
+        }
+        if (result.kind == "cave" && result.actions.back().tick && !result.commit_and_bake)
+            throw std::invalid_argument("measured cave edit requires checkpoint");
         double length = 0.0;
         for (std::size_t i = 1; i < result.path.size(); ++i)
             length += distance(result.path[i - 1], result.path[i]);

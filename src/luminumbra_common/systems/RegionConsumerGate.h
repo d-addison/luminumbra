@@ -111,6 +111,10 @@ public:
         return result;
     }
 
+    [[nodiscard]] Admission AdmissionForOwner(RegionKey owner) const {
+        return m_registry ? ForOwner(owner) : Admission{true, 1};
+    }
+
     [[nodiscard]] bool AllowsPosition(const Vec3& position) const {
         return AtPosition(position).allowed;
     }
