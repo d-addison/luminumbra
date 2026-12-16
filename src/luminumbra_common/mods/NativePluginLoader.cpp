@@ -124,19 +124,22 @@ body::FeatureStatus FromAbi(LumBodyStatus status) noexcept {
 struct QueryBridge {
     body::QueryGate* gate = nullptr;
 };
-thread_local const QueryBridge* t_active_bridge = nullptr;
+const QueryBridge*& ActiveBridge() noexcept {
+    static thread_local const QueryBridge* bridge = nullptr;
+    return bridge;
+}
 
 LumBodyStatus LUM_CALL CastThunk(void* gate,
                                  const LumBodyQuery* query,
                                  LumBodyHit* out_hit) noexcept {
-    if (gate == nullptr || gate != t_active_bridge || query == nullptr || out_hit == nullptr) {
+    if (gate == nullptr || gate != ActiveBridge() || query == nullptr || out_hit == nullptr) {
         return LUM_BODY_REFUSED;
     }
     body::WorldQuery request;
     std::copy_n(query->origin_mm, 3, request.origin_mm.begin());
     std::copy_n(query->direction_mm, 3, request.direction_mm.begin());
     body::WorldHit hit;
-    const auto status = t_active_bridge->gate->Cast(request, hit);
+    const auto status = ActiveBridge()->gate->Cast(request, hit);
     out_hit->hit = hit.hit ? 1U : 0U;
     out_hit->distance_mm = hit.distance_mm;
     out_hit->material = hit.material;
@@ -231,11 +234,11 @@ public:
         const QueryBridge bridge{&queries};
         const LumBodyQueries gate{const_cast<QueryBridge*>(&bridge), &CastThunk};
         LumBodyProposal out{};
-        const QueryBridge* const outer = t_active_bridge;
-        t_active_bridge = &bridge;
+        const QueryBridge* const outer = ActiveBridge();
+        ActiveBridge() = &bridge;
         const auto status =
             FromAbi(table_.propose(table_.ctx, &tick_view, &state_view, &gate, &out));
-        t_active_bridge = outer;
+        ActiveBridge() = outer;
         proposal.writes = out.writes;
         proposal.root_priority = out.root_priority;
         std::copy_n(out.root_velocity_mm_s, 3, proposal.root_velocity_mm_s.begin());
@@ -327,7 +330,10 @@ struct Registration {
     std::vector<std::uint16_t> modules;
     bool failed = false;
 };
-thread_local Registration* t_registration = nullptr;
+Registration*& ActiveRegistration() noexcept {
+    static thread_local Registration* registration = nullptr;
+    return registration;
+}
 
 bool Admissible(const Registration& registration, const LumBodyFeatureTable* table) noexcept {
     if (table == nullptr || table->struct_size < sizeof(LumBodyFeatureTable)) {
@@ -370,7 +376,7 @@ bool Admissible(const Registration& registration, const LumBodyFeatureTable* tab
 }
 
 LumStatus LUM_CALL RegisterBodyFeature(const LumBodyFeatureTable* table) noexcept {
-    Registration* const registration = t_registration;
+    Registration* const registration = ActiveRegistration();
     if (registration == nullptr) {
         return LUM_STATUS_ERROR; // only inside init
     }
@@ -577,9 +583,9 @@ NativePluginResult NativePluginLoader::load(const std::filesystem::path& path,
     registration.residency = info.residency;
     registration.caps = policy.caps;
     registration.link = candidate->link;
-    t_registration = &registration;
+    ActiveRegistration() = &registration;
     const LumStatus started = start(&candidate->host, &candidate->context);
-    t_registration = nullptr;
+    ActiveRegistration() = nullptr;
     if (started != LUM_STATUS_OK) {
         candidate->link->live.store(false, std::memory_order_release);
         if (candidate->context != nullptr) {

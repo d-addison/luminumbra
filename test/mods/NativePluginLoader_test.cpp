@@ -660,14 +660,14 @@ Session RunSession(const std::shared_ptr<const body::Feature>& feature, int tick
     return session;
 }
 
-TEST(BodyFeatureAdmission, Trust) {
+// Trust, pin and policy are all checked before init runs.
+TEST(BodyFeatureAdmission, TrustChecksRunBeforeInit) {
     Recorded() = {};
     BodyRecorded() = {};
     const auto path = Plugin("body_feature");
     ASSERT_TRUE(std::filesystem::is_regular_file(path));
     const auto pin = Pin(path);
 
-    // Trust, pin and policy are all checked before init runs.
     BodyRecorded().mode = kBodyNormal;
     {
         NativePluginLoader loader;
@@ -682,17 +682,24 @@ TEST(BodyFeatureAdmission, Trust) {
         EXPECT_EQ(Recorded().initialized, 0);
         EXPECT_TRUE(loader.body_features().empty());
     }
+}
 
-    // Registration is only possible from inside init.
+// Registration is only possible from inside init.
+TEST(BodyFeatureAdmission, TrustRegistrationOnlyInsideInit) {
     const auto register_feature = reinterpret_cast<LumBodyFeatureRegisterFn>(
         NativePluginLoader::host_proc(LUM_BODY_FEATURE_REGISTER_PROC));
     ASSERT_NE(register_feature, nullptr);
     EXPECT_EQ(register_feature(nullptr), LUM_STATUS_ERROR);
     EXPECT_EQ(NativePluginLoader::host_proc("luminumbra_body_feature_register_v2"), nullptr);
     EXPECT_EQ(NativePluginLoader::host_proc(nullptr), nullptr);
+}
 
-    // A refused table fails the whole load closed, after the plugin's shutdown,
-    // even though the fixture ignores the refusal and returns success.
+// A refused table fails the whole load closed, after the plugin's shutdown,
+// even though the fixture ignores the refusal and returns success.
+TEST(BodyFeatureAdmission, TrustRefusedTableFailsTheLoad) {
+    const auto path = Plugin("body_feature");
+    ASSERT_TRUE(std::filesystem::is_regular_file(path));
+    const auto pin = Pin(path);
     for (const auto mode : {kBodyShortTable, kBodyNullCallback, kBodyBadApi, kBodyDuplicate}) {
         Recorded() = {};
         BodyRecorded() = {};
@@ -711,20 +718,24 @@ TEST(BodyFeatureAdmission, Trust) {
             EXPECT_EQ(registered, (std::vector<std::int32_t>{LUM_STATUS_OK, LUM_STATUS_ERROR}));
         }
     }
+}
 
-    // A client plugin cannot register an authority feature.
-    {
-        Recorded() = {};
-        BodyRecorded() = {};
-        BodyRecorded().mode = kBodyNormal;
-        NativePluginLoader loader;
-        EXPECT_EQ(loader.load(Plugin(), Pin(Plugin()), true, BodyHost()), Result::FeatureRefused);
-        EXPECT_EQ(BodyRecorded().of(kReportRegister),
-                  (std::vector<std::int32_t>{LUM_STATUS_ERROR}));
-        EXPECT_EQ(Recorded().stopped, 1);
-    }
+// A client plugin cannot register an authority feature.
+TEST(BodyFeatureAdmission, TrustClientPluginCannotRegister) {
+    Recorded() = {};
+    BodyRecorded() = {};
+    BodyRecorded().mode = kBodyNormal;
+    NativePluginLoader loader;
+    EXPECT_EQ(loader.load(Plugin(), Pin(Plugin()), true, BodyHost()), Result::FeatureRefused);
+    EXPECT_EQ(BodyRecorded().of(kReportRegister), (std::vector<std::int32_t>{LUM_STATUS_ERROR}));
+    EXPECT_EQ(Recorded().stopped, 1);
+}
 
-    // The admitted native feature matches the built-in trace, outcomes and state.
+// The admitted native feature matches the built-in trace, outcomes and state.
+TEST(BodyFeatureAdmission, TrustNativeMatchesBuiltIn) {
+    const auto path = Plugin("body_feature");
+    ASSERT_TRUE(std::filesystem::is_regular_file(path));
+    const auto pin = Pin(path);
     const Session builtin = RunSession(std::make_shared<const BuiltInWalk>());
     ASSERT_TRUE(builtin.ok) << builtin.failure;
     for (const auto mode : {kBodyNormal, kBodyRetain}) {
@@ -763,8 +774,13 @@ TEST(BodyFeatureAdmission, Trust) {
             }
         }
     }
+}
 
-    // Shutdown quiesces: no table callback runs afterwards and the tick fails closed.
+// Shutdown quiesces: no table callback runs afterwards and the tick fails closed.
+TEST(BodyFeatureAdmission, TrustShutdownQuiesces) {
+    const auto path = Plugin("body_feature");
+    ASSERT_TRUE(std::filesystem::is_regular_file(path));
+    const auto pin = Pin(path);
     Recorded() = {};
     BodyRecorded() = {};
     BodyRecorded().mode = kBodyNormal;

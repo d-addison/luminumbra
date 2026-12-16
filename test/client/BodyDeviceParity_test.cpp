@@ -379,10 +379,9 @@ protected:
     std::uint64_t tick_ = 0;
 };
 
-TEST_F(BodyDeviceParity, Reach) {
+TEST_F(BodyDeviceParity, EveryBodyActionIsReachable) {
     const GamepadBindings defaults = GamepadBindings::Defaults();
-
-    // 1. The body vocabulary is complete: every pinned verb, held bit, axis sign and pace
+    // The body vocabulary is complete: every pinned verb, held bit, axis sign and pace
     //    step has exactly one action, and each has a keyboard key and a pad binding.
     std::set<int> verbs_seen;
     std::uint64_t held_seen = 0;
@@ -444,8 +443,10 @@ TEST_F(BodyDeviceParity, Reach) {
             }
         }
     }
+}
 
-    // 2. Each body action fires from its pad binding (chords included) with the same body
+TEST_F(BodyDeviceParity, PadBindingsMatchKeyboardKeys) {
+    // Each body action fires from its pad binding (chords included) with the same body
     //    contribution as its keyboard key, and never fires another verb on the way.
     for (std::size_t i = 0; i < kInputActionCount; ++i) {
         const auto action = static_cast<InputAction>(i);
@@ -491,8 +492,10 @@ TEST_F(BodyDeviceParity, Reach) {
             EXPECT_EQ(PressedEdges(frame.pressed, pad_motion), PressedEdges(keyboard, key_motion));
         }
     }
+}
 
-    // 3. Movement: matched keyboard keys and stick positions give the same bytes, all eight
+TEST_F(BodyDeviceParity, MovementSectorsMatch) {
+    // Movement: matched keyboard keys and stick positions give the same bytes, all eight
     //    sectors are distinct on both devices, and a melee press carries that sector.
     constexpr float kDiagonal = 0.70710677f;
     const auto key_dirs = std::to_array<std::vector<int>>({{GLFW_KEY_W},
@@ -554,8 +557,10 @@ TEST_F(BodyDeviceParity, Reach) {
         }
         EXPECT_EQ(edge->sector, 1) << "a standing melee strikes forward";
     }
+}
 
-    // 4. Pace: a lone stick keeps its radius as pace and the walk level applies once. A
+TEST_F(BodyDeviceParity, PaceMatches) {
+    // Pace: a lone stick keeps its radius as pace and the walk level applies once. A
     //    three-quarter stick at full level equals a key at the three-quarter level, and a
     //    full stick plus a key never exceeds full pace.
     {
@@ -581,8 +586,10 @@ TEST_F(BodyDeviceParity, Reach) {
         EXPECT_EQ(Luminumbra::Client::ComposeBodyMotion(sprint, 1).pace, 32768);
         EXPECT_EQ(Luminumbra::Client::ComposeBodyHeld(sprint.active), body::kHeldSprint);
     }
+}
 
-    // 5. Lean: keyboard E equals the left bumper plus a full right trigger, the analog lean is
+TEST_F(BodyDeviceParity, LeanMatches) {
+    // Lean: keyboard E equals the left bumper plus a full right trigger, the analog lean is
     //    the signed trigger difference, and the lean chord never fires Use (or the legacy
     //    shutter and descent bindings that share those buttons).
     {
@@ -640,8 +647,10 @@ TEST_F(BodyDeviceParity, Reach) {
         EXPECT_TRUE(frame.pressed.test(Idx(InputAction::Use)));
         EXPECT_FALSE(frame.pressed.test(Idx(InputAction::LeanRight)));
     }
+}
 
-    // 6. Look: thirty mouse pixels at the default sensitivity equal a full right stick held for
+TEST_F(BodyDeviceParity, LookMatches) {
+    // Look: thirty mouse pixels at the default sensitivity equal a full right stick held for
     //    one 1/30 s tick at the legacy pad rate (3 degrees, 768 units), deltas sum, and each is
     //    consumed once.
     {
@@ -672,8 +681,10 @@ TEST_F(BodyDeviceParity, Reach) {
         EXPECT_EQ(mouse.Take().yaw, body::kLookDeltaMax);
         EXPECT_EQ(mouse.Take().yaw, 0);
     }
+}
 
-    // 7. Hold or toggle: a toggled action latches on its press and ignores its release.
+TEST_F(BodyDeviceParity, ToggledHoldsLatch) {
+    // Hold or toggle: a toggled action latches on its press and ignores its release.
     {
         Luminumbra::Client::BodyToggleLatch latch;
         BodyActionSet toggle;

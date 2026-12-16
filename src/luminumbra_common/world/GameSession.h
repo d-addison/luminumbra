@@ -1137,6 +1137,9 @@ private:
     BodyHostTrace m_bodyTrace;
     bool PrepareLegacySimulationCollisions(std::uint64_t tick);
     bool PrepareBodyRosterView(std::uint64_t tick);
+    // Steps every creature avatar that no shared body owns. A session without
+    // physics has none.
+    void StepCreaturePhysicsAvatars(const luminumbra::ai::CreatureTickAdmission* admission);
     void StepBodyRoster(std::uint64_t tick, const luminumbra::ai::CreatureTickAdmission* admission);
     [[nodiscard]] const BodyParticipant* FindBodyParticipant(const body::BodyKey& key) const;
     RegionInputRejections m_regionInputRejections;
