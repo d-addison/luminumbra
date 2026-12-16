@@ -3084,7 +3084,7 @@ class UploadBudgetWiring(unittest.TestCase):
             r'|glGetError\(\)\s*==\s*GL_NO_ERROR\)\s*\{?\s*break;')
         infrastructure = {
             'src/luminumbra_client/core/HardwareInfo.cpp': 1,
-            'src/luminumbra_client/rendering/RenderResourceRegistry.cpp': 2,
+            'src/luminumbra_client/rendering/rhi/gl/ResourceStorage.cpp': 2,
             'src/luminumbra_client/rendering/passes/ChunkGeometryPool.cpp': 2,
             'src/luminumbra_client/ui/gl3/RmlUi_Renderer_GL3.cpp': 1,
         }
@@ -3163,7 +3163,7 @@ class UploadBudgetWiring(unittest.TestCase):
             self.assertLess(check, capture.index("std::filesystem::create_directories("))
         resize = body(self.pipeline, "bool RenderPipeline::resize_graphics_targets(")
         self.assertIn("m_render_registry.replace_targets(", resize)
-        registry = read(RENDERING / "RenderResourceRegistry.cpp")
+        registry = read(RENDERING / "rhi/gl/ResourceStorage.cpp")
         allocation = body(registry, "bool allocate_texture_storage(")
         self.assertIn("while (glGetError() != GL_NO_ERROR)", allocation)
 
@@ -4096,8 +4096,8 @@ class NightLightingSourceTests(unittest.TestCase):
 
 class UniformCacheWiring(unittest.TestCase):
     def test_location_hit_has_one_container_lookup_and_misses_remain_cached(self):
-        source = read(RENDERING / "Shader.cpp")
-        lookup = body(source, "GLint Shader::getUniformLocation(")
+        source = read(RENDERING / "rhi/gl/Program.cpp")
+        lookup = body(source, "GLint getUniformLocation(")
         # Container access is the work oracle; glGetUniformLocation alone cannot
         # distinguish the old double-probe hit from the retained-iterator hit.
         self.assertEqual(lookup.count("m_uniformLocationCache.find("), 1)
@@ -4105,7 +4105,12 @@ class UniformCacheWiring(unittest.TestCase):
         self.assertRegex(lookup, r"return\s+\w+->second\s*;")
         self.assertEqual(lookup.count("glGetUniformLocation("), 1)
         self.assertRegex(lookup, r"m_uniformLocationCache\.(?:try_)?emplace\(std::move\(owned_name\), location\)")
-        self.assertIn("m_uniformLocationCache.clear();", body(source, "bool Shader::Reload("))
+        # Each linked generation owns its cache. A failed candidate cannot clear it.
+        self.assertIn("m_uniformLocationCache", body(source, "struct LinkedProgram"))
+        self.assertIn("m_entries[index].reset()", body(source, "void release(ProgramHandle"))
+        reload = body(read(RENDERING / "Shader.cpp"), "bool Shader::Reload(")
+        self.assertLess(reload.index("ValidateReflectedLayout("),
+                        reload.index("m_program = std::move(candidate);"))
         gbuffer = read(RENDERING / "passes/GBufferPass.cpp")
         for key in ("candidatePath", "basePath", "mesh_info.meshPath"):
             self.assertNotRegex(gbuffer, r"m_(?:skinnedMeshCache|meshCache)\s*\[\s*"
@@ -4133,10 +4138,13 @@ class UniformCacheWiring(unittest.TestCase):
         # generation: no per-element names, no per-frame name strings.
         self.assertNotIn("std::to_string(", ssao)
         self.assertNotIn("m_sample_names", ssao)
-        self.assertIn("ResolvePassUniformLocations( m_sample_location, *m_ssao.ssaoShader,", compact(ssao))
-        self.assertIn("m_sample_location.Reset();", body(ssao, "void SsaoPass::init_shaders("))
-        self.assertIn("m_sample_location.Reset();", body(ssao, "void SsaoPass::reset_shaders("))
-        self.assertEqual(ssao.count("glUniform3fv("), 1)
+        self.assertEqual(ssao.count('"u_samples[0]"'), 1)
+        self.assertIn("std::span<const Vec3>", ssao)
+        uniforms = read(RENDERING / "rhi/gl/Program.cpp")
+        upload = body(uniforms, "std::span<const Vec3> values)")
+        self.assertIn("registry().find(program)", upload)
+        self.assertIn("linked->getUniformLocation(name)", upload)
+        self.assertEqual(upload.count("glUniform3fv("), 1)
 
 
 class AerialIlluminationTests(unittest.TestCase):
