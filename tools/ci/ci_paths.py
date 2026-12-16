@@ -44,6 +44,7 @@ PYTHON_TESTS = (
 
     "tools/ci/test_compile_shaders.py",
     "tools/ci/test_shader_sources.py",
+    "tools/ci/test_shader_module_cache.py",
     "tools/ci/test_ui_layout_contract.py",
     "tools/ci/test_rmlui_source.py",
     "tools/ci/test_rmlui_source_cancellation.py",
