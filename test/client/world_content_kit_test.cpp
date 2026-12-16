@@ -310,7 +310,9 @@ TEST_F(PropKitTest, LoadsThePropFixtureEndToEnd) {
     EXPECT_EQ(part.kind, "prop");
     EXPECT_TRUE(part.soundId.empty());
     EXPECT_EQ(part.lodGlbs, (std::vector<std::string>{"near.glb", "far.glb"}));
-    ASSERT_TRUE(part.prop.has_value());
+    if (!part.prop.has_value()) {
+        FAIL() << "prop part lost its prop block";
+    }
     const auto& prop = *part.prop;
     EXPECT_EQ(prop.massGrams, 90u);
     EXPECT_EQ(prop.materialId, "steel");
@@ -539,11 +541,19 @@ TEST_F(PropKitTest, SocketsFractureAndContainer) {
     auto document = Json::parse(manifest);
     document.at("parts").at(0).at("prop").erase("container");
     manifest = document.dump();
-    EXPECT_TRUE(Load().parts.at("tin_cup").prop->containerJson.empty()) << "container is optional";
-    EXPECT_FALSE(Load().parts.at("tin_cup").prop->morph) << "morph defaults to false";
+    const auto without_container = Load().parts.at("tin_cup").prop;
+    if (!without_container.has_value()) {
+        FAIL() << "prop block lost when the container was removed";
+    }
+    EXPECT_TRUE(without_container->containerJson.empty()) << "container is optional";
+    EXPECT_FALSE(without_container->morph) << "morph defaults to false";
     document.at("parts").at(0).at("prop")["morph"] = true;
     manifest = document.dump();
-    EXPECT_TRUE(Load().parts.at("tin_cup").prop->morph);
+    const auto with_morph = Load().parts.at("tin_cup").prop;
+    if (!with_morph.has_value()) {
+        FAIL() << "prop block lost when morph was set";
+    }
+    EXPECT_TRUE(with_morph->morph);
 }
 
 TEST_F(PropKitTest, SharedFractureFileIsRefused) {

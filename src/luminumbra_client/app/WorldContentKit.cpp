@@ -54,13 +54,14 @@ void FieldsOptional(const Json& object,
     Require(object.is_object(), "unexpected kit fields");
     for (const auto* key : required)
         Require(object.contains(key), std::string("missing field ") + key);
-    for (const auto& [key, value] : object.items()) {
-        const auto known = [&](const char* name) {
-            return key == name;
-        };
-        Require(std::any_of(required.begin(), required.end(), known) ||
-                    std::any_of(optional.begin(), optional.end(), known),
-                "unexpected kit fields");
+    for (const auto& item : object.items()) {
+        const std::string& key = item.key();
+        bool known = false;
+        for (const char* name : required)
+            known = known || key == name;
+        for (const char* name : optional)
+            known = known || key == name;
+        Require(known, "unexpected kit fields");
     }
 }
 
