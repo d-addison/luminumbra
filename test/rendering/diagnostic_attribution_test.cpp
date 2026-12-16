@@ -3996,9 +3996,10 @@ TEST(DiagnosticAttribution, WaterfallAttributesOnlySubmittedSheetPoolSlotsAndNon
     Contains(draw, "waterfall_shader_unavailable");
     // Re-pinned for the sheet frame uniforms (draw) and the ragged sheet edges, radial
     // plunge-pool foam and thinner veil alpha (shader); the diagnostic blocks are unchanged.
+    // The draw now sets and restores its depth state through PassDepthState.
     EXPECT_EQ(
         SourceHash(WithoutForwardSubmissionDiagnostics(WithoutRefusalOnlyCode(draw), "m_shader")),
-        0x41895e40462b657full);
+        0x3ee22af4883857d2ull);
     EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(shader, 3)), 0x29c4d82af4cc8b4dull);
 }
 

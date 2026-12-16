@@ -742,7 +742,8 @@ TEST_F(RhiUi, ImGuiViewport) {
     const auto retired = preview.texture();
     ASSERT_TRUE(preview.ensure(2, 2));
     EXPECT_FALSE(preview.resources().valid(retired));
-    constexpr std::array<unsigned char, 12> colors{255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 255};
+    constexpr auto colors =
+        std::to_array<unsigned char>({255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 255});
     ASSERT_TRUE(preview.upload_rgb(colors));
     ImGui::CreateContext();
     auto& io = ImGui::GetIO();

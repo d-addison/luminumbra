@@ -370,23 +370,7 @@ class FirstFaultRunnerTests(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        # The runner re-serialises and hashes the whole plan for every receipt, which is
-        # quadratic over a 2,000 job plan. The test memoises that hash on the plan object
-        # and leaves the runner itself unchanged.
-        cls._digest = np_.Plan.digest
-
-        def cached(plan):
-            value = plan.__dict__.get("_digest_cache")
-            if value is None:
-                value = plan.__dict__["_digest_cache"] = cls._digest.fget(plan)
-            return value
-
-        np_.Plan.digest = property(cached)
         cls.plan = build()
-
-    @classmethod
-    def tearDownClass(cls):
-        np_.Plan.digest = cls._digest
 
     def test_repeat_first_failure_survives_partial_collection(self):
         # A crash at the seventh start whose dump collection was only partial.

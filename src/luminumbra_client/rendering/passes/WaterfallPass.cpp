@@ -6,6 +6,7 @@
 #include "rendering/AttributedGl.h"
 
 #include "ParticlePass.h"
+#include "PassDepthState.h"
 #include "PassGlHelpers.h"
 #include "core/Log.h"
 #include "rendering/Camera.h"
@@ -272,9 +273,10 @@ void WaterfallPass::execute(const RenderContext& ctx) {
 
         glEnable(GL_BLEND);
         glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-        glDepthFunc(GL_GREATER);
-        glEnable(GL_DEPTH_TEST); // self-sufficient: don't rely on the water pass leaving it on
-        glDepthMask(GL_FALSE);   // translucent veil: don't occlude
+        // Self-sufficient: don't rely on the water pass leaving the test on. The veil is
+        // translucent, so it writes no depth.
+        PassDepthState{.function = GL_GREATER, .write_mask = GL_FALSE, .test_enabled = GL_TRUE}
+            .Restore();
         glDisable(GL_CULL_FACE); // double-sided sheet
         // The sheet hugs the cliff face the river carved (same surface WaterPass/terrain
         // draws), so pull it slightly toward the camera in depth to avoid z-fighting /
@@ -340,16 +342,13 @@ void WaterfallPass::execute(const RenderContext& ctx) {
         glBindVertexArray(0);
 
         // Restore GL state: depth writes on, cull/blend/depth-test/poly-offset as they were.
-        glDepthMask(GL_TRUE);
+        PassDepthState{.function = GL_GREATER, .write_mask = GL_TRUE, .test_enabled = depth_was}
+            .Restore();
         glPolygonOffset(0.0f, 0.0f);
         if (poly_off_was)
             glEnable(GL_POLYGON_OFFSET_FILL);
         else
             glDisable(GL_POLYGON_OFFSET_FILL);
-        if (depth_was)
-            glEnable(GL_DEPTH_TEST);
-        else
-            glDisable(GL_DEPTH_TEST);
         if (cull_was)
             glEnable(GL_CULL_FACE);
         else

@@ -20,7 +20,9 @@ constexpr std::array<unsigned, tags> rows{
     8, 8, 128, 7, 8, 128, 64, 1, 8, 8, 1, 1, 8, 32, 1, 8, 16, 1};
 std::uint32_t Bit(Tag tag) {
     const auto i = static_cast<unsigned>(tag);
-    Require(i >= 1 && i <= tags);
+    // A direct throw keeps the bound visible to the static analyzer at any call depth.
+    if (i < 1 || i > tags)
+        throw Invalid{};
     return 1u << (i - 1);
 }
 std::uint32_t Mask(const Components& c) {

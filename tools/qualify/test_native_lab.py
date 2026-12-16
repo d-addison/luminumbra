@@ -198,8 +198,12 @@ class RecipeTests(unittest.TestCase):
         text = (ROOT / "test" / "CMakeLists.txt").read_text("utf-8")
         names = re.findall(r"add_test\(NAME (RecoveryQualification\.\S+)\s+COMMAND (\S+)\s+"
                            r"--gtest_filter=(\S+)\)", text)
-        lab_names = [(name, command, selector) for name, command, selector in names
-                     if command == lab.TARGET]
+        # One cell is also registered outside the lab; lab builds point its runner at the controller.
+        runner = "_lum_matching_restore_runner"
+        self.assertRegex(text, r"\n    set\(_lum_recovery_lab_controller ON\)\n"
+                               rf"    set\({runner} {re.escape(lab.TARGET)}\)\nendif\(\)")
+        lab_names = [(name, lab.TARGET, selector) for name, command, selector in names
+                     if command in (lab.TARGET, f"${{{runner}}}")]
         expected = [(lab.ctest_name(case, mechanism), lab.TARGET, lab.selector(case, mechanism))
                     for case in lab.CASES for mechanism in lab.MECHANISMS]
         self.assertEqual(sorted(lab_names), sorted(expected))
@@ -211,9 +215,9 @@ class RecipeTests(unittest.TestCase):
         self.assertIn("--gtest_filter=RecoveryQualification_${_lum_case}.${_lum_mechanism}"
                       "_${_lum_phase}", text)
         self.assertIn("DEPENDS ${_lum_previous_phase}", text)
-        # The old traced selector stays registered for default builds.
-        self.assertIn(("RecoveryQualification.matching_restore.injected_fault",
-                       "frontier_gates_test",
+        # Default builds still run that cell, through the same selector, from frontier_gates_test.
+        self.assertIn(f"\nset({runner} frontier_gates_test)\n", text)
+        self.assertIn(("RecoveryQualification.matching_restore.injected_fault", f"${{{runner}}}",
                        "RecoveryQualification_matching_restore.injected_fault"), names)
 
     def test_dry_contract_holds(self):
