@@ -118,7 +118,7 @@ class Validator:
             }
         )
 
-    def validate(self) -> str:
+    def validate(self, *, static_morph: bool = False) -> str:
         self._validate_extensions()
         self._validate_accessors()
         self._collect_primitives()
@@ -130,6 +130,15 @@ class Validator:
         )
         skins = self.document.get("skins", [])
         skinned = bool(skins) or has_skin_attributes
+
+        # Only an explicit profile selects LMOR. Never strip targets or retry a
+        # failed ordinary import as a different profile.
+        if static_morph:
+            if skinned or self.document.get("animations") or len(self.mesh_primitives) != 1:
+                self.add("morph.profile", "expected one static unanimated primitive")
+            for mesh, index, primitive in self.mesh_primitives:
+                self._validate_morph(mesh, index, primitive)
+            return "static_morph"
 
         for mesh_index, primitive_index, primitive in self.mesh_primitives:
             self._validate_primitive(mesh_index, primitive_index, primitive, skinned)
@@ -143,6 +152,29 @@ class Validator:
             self._validate_morph_document(skinned)
         return "skinned" if skinned else "static"
 
+    def _validate_morph(self, mesh: int, primitive: int, row: dict[str, Any]) -> None:
+        context = {"mesh": mesh, "primitive": primitive}
+        attributes = row.get("attributes")
+        targets = row.get("targets")
+        if not isinstance(attributes, dict) or set(attributes) != {"POSITION", "NORMAL", "TEXCOORD_0"}:
+            self.add("morph.attributes", "expected only POSITION, NORMAL and TEXCOORD_0", **context)
+            return
+        if not isinstance(targets, list) or not 1 <= len(targets) <= 64:
+            self.add("morph.targets", "expected 1..64 ordered targets", **context)
+            return
+        self._validate_primitive(mesh, primitive, row, False, morph=True)
+        base = self._count(self._accessor_for_attribute(attributes, "POSITION", mesh, primitive))
+        for target in targets:
+            if not isinstance(target, dict) or not target or set(target) - {"POSITION", "NORMAL"}:
+                self.add("morph.delta", "expected position and/or normal deltas", **context)
+                return
+            for name in sorted(target):
+                ref = self._accessor_for_attribute(target, name, mesh, primitive)
+                self._check_accessor_shape(ref, "VEC3", {5126}, name, **context)
+                if ref is not None and (self._count(ref) != base or ref[1].get("normalized")):
+                    self.add("morph.delta", "expected dense deltas matching POSITION", **context)
+                self._check_finite(ref, name, **context)
+
     def _validate_extensions(self) -> None:
         names: set[str] = set()
         for field in ("extensionsUsed", "extensionsRequired"):
@@ -155,6 +187,8 @@ class Validator:
                 extensions = value.get("extensions")
                 if isinstance(extensions, dict):
                     names.update(str(name) for name in extensions)
+                elif "extensions" in value:
+                    self.add("extension.unsupported", "extensions must be an object")
                 for child in value.values():
                     visit(child)
             elif isinstance(value, list):
@@ -210,7 +244,8 @@ class Validator:
                 self.mesh_primitives.append((mesh_index, primitive_index, primitive))
 
     def _validate_primitive(
-        self, mesh_index: int, primitive_index: int, primitive: dict[str, Any], skinned: bool
+        self, mesh_index: int, primitive_index: int, primitive: dict[str, Any], skinned: bool,
+        *, morph: bool = False,
     ) -> None:
         context = {"mesh": mesh_index, "primitive": primitive_index}
         if primitive.get("mode", 4) != 4:
@@ -219,7 +254,7 @@ class Validator:
                 "only triangle-list primitives are supported",
                 **context,
             )
-        if "targets" in primitive and self.profile != "morph":
+        if "targets" in primitive and not morph and self.profile != "morph":
             self.add(
                 "primitive.morph_targets",
                 "morph targets are not converted by the asset processor",
@@ -666,6 +701,9 @@ class Validator:
         values = self._decode_accessor(accessor_ref[0], mesh, primitive, "INDICES")
         if values is None:
             return
+        if not values or len(values) % 3:
+            self.add("index.count", "expected a positive multiple of three indices",
+                     mesh=mesh, primitive=primitive, accessor=accessor_ref[0])
         for position, lanes in enumerate(values):
             if len(lanes) != 1 or int(lanes[0]) < 0 or int(lanes[0]) >= vertex_count:
                 self.add(
@@ -1023,7 +1061,7 @@ class Validator:
         if "sparse" in accessor:
             raise ValueError("sparse accessor data is unsupported")
         view_index = accessor.get("bufferView")
-        if not isinstance(view_index, int):
+        if type(view_index) is not int:
             raise ValueError("accessor has no bufferView")
         views = self.document.get("bufferViews", [])
         if not isinstance(views, list) or not 0 <= view_index < len(views):
@@ -1036,18 +1074,23 @@ class Validator:
         if component_type not in COMPONENTS or accessor_type not in TYPE_WIDTHS:
             raise ValueError("unsupported accessor format")
         count = accessor.get("count")
-        if not isinstance(count, int) or count < 0:
+        if type(count) is not int or count <= 0:
             raise ValueError("invalid accessor count")
         format_char, component_size = COMPONENTS[component_type]
         width = TYPE_WIDTHS[accessor_type]
         element_size = component_size * width
         stride = view.get("byteStride", element_size)
-        if not isinstance(stride, int) or stride < element_size:
+        if (type(stride) is not int or stride < element_size or
+                ("byteStride" in view and (stride > 252 or stride % 4))):
             raise ValueError("invalid byte stride")
-        offset = view.get("byteOffset", 0) + accessor.get("byteOffset", 0)
-        view_end = view.get("byteOffset", 0) + view.get("byteLength", 0)
-        if not isinstance(offset, int) or not isinstance(view_end, int):
+        start = view.get("byteOffset", 0)
+        relative = accessor.get("byteOffset", 0)
+        length = view.get("byteLength", 0)
+        if (any(type(x) is not int or x < 0 for x in (start, relative, length))
+                or start % component_size or relative % component_size):
             raise ValueError("invalid byte offset")
+        offset = start + relative
+        view_end = start + length
         if count and offset + (count - 1) * stride + element_size > view_end:
             raise ValueError("accessor exceeds its bufferView")
         if view_end > len(self.binary):
