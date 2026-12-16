@@ -3178,21 +3178,20 @@ endforeach()
 set_property(DIRECTORY APPEND PROPERTY TEST_INCLUDE_FILES
     "${CMAKE_CURRENT_SOURCE_DIR}/HeavyTestsCTest.cmake")
 
-# Lab builds (Linux, no ASan) replace this traced cell with the native recovery controller's
-# eighteen RecoveryQualification.<case>.<mechanism> cells, registered further down; the name
-# is never registered twice.
+# In lab builds (Linux, no ASan) the native recovery controller runs this cell, and registers
+# the other seventeen RecoveryQualification.<case>.<mechanism> cells further down.
 option(LUMINUMBRA_RECOVERY_LAB "Build the native recovery guest for lab qualification" OFF)
 set(_lum_recovery_lab_controller OFF)
+set(_lum_matching_restore_runner frontier_gates_test)
 if(LUMINUMBRA_RECOVERY_LAB AND CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT LUMINUMBRA_ENABLE_ASAN)
     set(_lum_recovery_lab_controller ON)
+    set(_lum_matching_restore_runner native_recovery_controller_test)
 endif()
-if(NOT _lum_recovery_lab_controller)
 # Recovery evidence accepts only this exact case/mechanism command. Other
 # interruption observers are not implemented and cannot qualify matrix cells.
 add_test(NAME RecoveryQualification.matching_restore.injected_fault
-    COMMAND frontier_gates_test
+    COMMAND ${_lum_matching_restore_runner}
         --gtest_filter=RecoveryQualification_matching_restore.injected_fault)
-endif()
 
 # The deterministic forest geometry harness is manual because it validates a
 # pinned 16k-tree workload rather than ordinary unit behavior. It guards the
@@ -4019,9 +4018,6 @@ if(_lum_recovery_lab_controller)
         persistence/native_recovery_fixture.cpp)
     target_link_libraries(native_recovery_controller_test PRIVATE gtest_main luminumbra_common)
     luminumbra_configure_first_party_target(native_recovery_controller_test)
-    add_test(NAME RecoveryQualification.matching_restore.injected_fault
-        COMMAND native_recovery_controller_test
-            --gtest_filter=RecoveryQualification_matching_restore.injected_fault)
     add_test(NAME RecoveryQualification.matching_restore.process_termination
         COMMAND native_recovery_controller_test
             --gtest_filter=RecoveryQualification_matching_restore.process_termination)
