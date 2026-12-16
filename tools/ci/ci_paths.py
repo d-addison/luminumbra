@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 from contextlib import contextmanager
 import fnmatch
+import json
 import os
 from pathlib import Path, PurePosixPath
 import re
@@ -557,8 +558,46 @@ def classify_shader_scenes(root: Path, event: str, base: str, head: str) -> bool
     return any(needs_shader_scenes(path) for path in paths)
 
 
+# The native evidence contract suites. Each is its own command so that a failure
+# names one suite. The roster is finite and fixed here; a suite is scheduled when
+# its file exists, and the integration job requires the whole list
+# (`native_contract_roster`). Files outside this list are never added implicitly:
+# `unrunnable_python_tests` still reports them.
+NATIVE_CONTRACT_DIRECTORY = "tools/qualify/"
+NATIVE_CONTRACT_NAMES = (
+    "plan", "process", "manifest", "lab", "recovery", "repeats", "server", "matrix",
+    "soak", "regions", "fields", "cadence", "ladder", "night", "sweep", "end_to_end",
+)
+NATIVE_CONTRACT_TESTS = tuple(f"{NATIVE_CONTRACT_DIRECTORY}test_native_{name}.py"
+                              for name in NATIVE_CONTRACT_NAMES)
+
+
+def native_contract_commands(root: Path) -> list[tuple[str, ...]]:
+    """One command per rostered native suite that exists, in roster order."""
+    return [(test,) for test in NATIVE_CONTRACT_TESTS if (root / test).is_file()]
+
+
+def native_contract_roster(root: Path, commands: list[tuple[str, ...]] | None = None) -> dict[str, list[str]]:
+    """Compare the scheduled commands with the roster.
+
+    `missing` lists rostered suites that are not scheduled, `duplicated` lists
+    suites scheduled more than once, and `unlisted` lists scheduled native suites
+    outside the roster. The integration job requires all three to be empty.
+    """
+    scheduled = [command[0] for command in (python_test_commands(root) if commands is None else commands)
+                 if len(command) == 1]
+    rostered = set(NATIVE_CONTRACT_TESTS)
+    return {
+        "missing": [test for test in NATIVE_CONTRACT_TESTS if test not in scheduled],
+        "duplicated": sorted({test for test in scheduled if scheduled.count(test) > 1} & rostered),
+        "unlisted": sorted({test for test in scheduled
+                            if re.fullmatch(r"tools/qualify/test_native_[a-z_]+\.py", test)} - rostered),
+    }
+
+
 def python_test_commands(root: Path) -> list[tuple[str, ...]]:
     commands = [(test,) for test in PYTHON_TESTS]
+    commands.extend(command for command in native_contract_commands(root) if command not in commands)
     commands.extend(sorted(python_self_check_commands() - set(commands)))
     return commands
 
@@ -1360,12 +1399,21 @@ def main() -> int:
     parser.add_argument("--output", type=Path, default=os.environ.get("GITHUB_OUTPUT"))
     parser.add_argument("--jobs", type=int, default=1,
                         help="python-tests: number of test files to run concurrently (default 1, serial)")
+    parser.add_argument("--require-native-roster", action="store_true",
+                        help="python-tests: fail unless every native contract suite is scheduled exactly once")
     args = parser.parse_args()
     root = args.root.resolve()
     if args.mode == "python-tests":
         if args.jobs < 1:
             parser.error("--jobs must be at least 1")
-        return run_python_tests(root, python_test_commands(root), args.jobs)
+        commands = python_test_commands(root)
+        if args.require_native_roster:
+            roster = native_contract_roster(root, commands)
+            if any(roster.values()):
+                print(f"python-tests: native contract roster mismatch: {json.dumps(roster, sort_keys=True)}",
+                      file=sys.stderr)
+                return 1
+        return run_python_tests(root, commands, args.jobs)
     if args.mode == "classify-shader-scenes":
         try:
             scenes = classify_shader_scenes(root, args.event, args.base, args.head)
