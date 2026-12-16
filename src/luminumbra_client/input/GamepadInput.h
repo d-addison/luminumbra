@@ -116,17 +116,30 @@ StickValue ApplyRadialDeadzone(float x, float y, float deadzone);
 float ApplyTriggerDeadzone(float value, float deadzone);
 
 // Rebindable action to button map. Several actions may share a button.
+//
+// An action may also be bound as a chord: a modifier button held while the action button
+// goes down. A chord is held while both buttons are held, and pressed only when its action
+// button goes down while the modifier is already held. While a modifier is held, a plain
+// binding on a button that also completes a chord with that modifier is shadowed, and so is
+// the modifier's own plain binding while one of its chords (or the analog lean) is engaged.
+// A shadowed binding that becomes visible again reports held without a new press, so
+// releasing a modifier never replays a press.
 class GamepadBindings {
 public:
     GamepadBindings();
     static GamepadBindings Defaults();
+    // Binds a plain button, clearing any chord modifier.
     void Bind(InputAction action, GamepadButton button);
+    // Binds a chord. A modifier equal to the button binds a plain button.
+    void Bind(InputAction action, GamepadButton button, GamepadButton modifier);
     void Unbind(InputAction action);
     std::optional<GamepadButton> Get(InputAction action) const;
+    std::optional<GamepadButton> Modifier(InputAction action) const;
 
 private:
     static constexpr std::uint8_t kUnbound = 0xff;
     std::array<std::uint8_t, kInputActionCount> m_buttons;
+    std::array<std::uint8_t, kInputActionCount> m_modifiers;
 };
 
 // Whether gameplay input is currently allowed, as decided by the keyboard ownership
@@ -152,6 +165,11 @@ struct GamepadFrame {
     float look_y = 0.0f;
     float left_trigger = 0.0f;
     float right_trigger = 0.0f;
+    // Signed analog lean in [-1, 1]: the LeanRight binding minus the LeanLeft binding, each
+    // read as its trigger value when it is a trigger and as 0 or 1 otherwise, and only while
+    // its chord modifier (if any) is held. With the default chords this is the right minus
+    // the left trigger while the left bumper is held.
+    float lean = 0.0f;
     // A fresh press of the screen toggle button or B while the gate reported an open
     // dismissible screen and gameplay was blocked. Never set while gameplay is allowed.
     bool dismiss_screen = false;

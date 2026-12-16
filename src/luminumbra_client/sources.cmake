@@ -56,6 +56,8 @@ set(CLIENT_INTERNAL_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/input/GlfwGamepadBackend.cpp
 
     # Player
+    ${CMAKE_CURRENT_LIST_DIR}/player/BodyBindings.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/player/BodyCapture.cpp
     ${CMAKE_CURRENT_LIST_DIR}/player/PlayerController.cpp
 
     # Rendering

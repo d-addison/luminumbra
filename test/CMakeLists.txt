@@ -2297,6 +2297,7 @@ target_link_libraries(client_policy_test PRIVATE
 # hidden no-API window (no GL context) and the shared client library.
 add_executable(input_capture_one_shot_test
     client/input_capture_one_shot_test.cpp
+    client/BodyDeviceParity_test.cpp
 )
 target_include_directories(input_capture_one_shot_test PRIVATE
 ../src
