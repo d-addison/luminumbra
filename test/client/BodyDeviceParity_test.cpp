@@ -4,14 +4,31 @@
 // keyboard key and a gamepad binding, and matched keyboard and gamepad input (axes, signed
 // trigger lean, mouse and integrated stick look, one pace modifier) produce the same intent
 // bytes.
+//
+// Ownership: the production GLFW callbacks feed BodyCapture in poll order. A rapid press and
+// release inside one tick keeps both edges, feedback is immediate, and focus loss, capture,
+// rebind and pad disconnect release every control exactly once without replaying anything
+// pressed or dismissed while gameplay did not own input. Photo, codex, farming and screen
+// dismissal keep their local owners.
 
 #define GLFW_INCLUDE_NONE
 #include <GLFW/glfw3.h>
 
+#include "app/ClientAppContext.h"
+#include "app/InputCallbacks.h"
+#include "app/UiInputRouter.h"
+#include "app/WindowModeControls.h"
+#include "debug/DeveloperConsole.h"
+#include "input/GamepadGate.h"
 #include "input/GamepadInput.h"
 #include "luminumbra_common/body/BodyCodec.h"
+#include "luminumbra_common/core/SystemConfig.h"
 #include "player/BodyBindings.h"
+#include "player/BodyCapture.h"
 #include "player/InputActions.h"
+#include "player/PlayerController.h"
+#include "rendering/Camera.h"
+#include "ui/Rml_UIManager.h"
 
 #include <gtest/gtest.h>
 
@@ -20,6 +37,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <initializer_list>
+#include <memory>
 #include <set>
 #include <string>
 #include <utility>
@@ -29,6 +47,9 @@ namespace {
 
 namespace body = luminumbra::body;
 using Luminumbra::Client::BodyActionSet;
+using Luminumbra::Client::BodyCapture;
+using Luminumbra::Client::BodyCaptureFeedback;
+using Luminumbra::Client::BodyCaptureFeedbackKind;
 using Luminumbra::Client::BodyControlSample;
 using Luminumbra::Client::BodyLookAccumulator;
 using Luminumbra::Client::BodyMotion;
@@ -210,7 +231,153 @@ BodyActionSet VerbActions(const BodyActionSet& set) {
     return verbs;
 }
 
-class BodyDeviceParity : public testing::Test {};
+// The feedback record a capture event is expected to report.
+BodyCaptureFeedback Fb(BodyCaptureFeedbackKind kind,
+                       InputAction action,
+                       std::uint32_t sequence,
+                       body::EdgeReason reason = body::EdgeReason::None) {
+    return {kind, action, sequence, reason};
+}
+
+// The verb, direction and sequence of an edge, for readable comparisons.
+struct EdgeId {
+    InputAction action;
+    body::EdgeDirection direction;
+    std::uint32_t sequence;
+};
+
+void ExpectEdges(const std::vector<body::BodyEdge>& edges,
+                 std::initializer_list<EdgeId> expected,
+                 const char* where) {
+    ASSERT_EQ(edges.size(), expected.size()) << where;
+    std::size_t i = 0;
+    for (const EdgeId& id : expected) {
+        const body::VerbSpec* spec = Luminumbra::Client::BodyVerbSpec(id.action);
+        if (spec == nullptr) {
+            FAIL() << where << ": " << Name(id.action) << " is not a verb";
+        }
+        const body::BodyEdge& edge = edges[i++];
+        EXPECT_EQ(edge.verb_namespace, spec->verb_namespace) << where << " edge " << i;
+        EXPECT_EQ(edge.verb, spec->verb) << where << " edge " << i << " " << Name(id.action);
+        EXPECT_EQ(edge.direction, id.direction) << where << " edge " << i;
+        EXPECT_EQ(edge.sequence, id.sequence) << where << " edge " << i;
+        EXPECT_TRUE(body::ValidateEdge(edge).ok()) << where << " edge " << i;
+    }
+}
+
+class BodyDeviceParity : public testing::Test {
+protected:
+    void TearDown() override {
+        player_.reset();
+        if (window_)
+            glfwDestroyWindow(window_);
+        if (glfw_ready_)
+            glfwTerminate();
+    }
+
+    // The production callbacks on a hidden window, with the body sink installed. Mirrors
+    // the one-shot capture fixture in this executable.
+    void OpenCallbacks() {
+        glfw_ready_ = glfwInit() == GLFW_TRUE;
+        ASSERT_TRUE(glfw_ready_) << "glfwInit failed";
+        glfwWindowHint(GLFW_CLIENT_API, GLFW_NO_API);
+        glfwWindowHint(GLFW_VISIBLE, GLFW_FALSE);
+        window_ = glfwCreateWindow(64, 64, "body_device_parity_test", nullptr, nullptr);
+        ASSERT_NE(window_, nullptr);
+
+        Luminumbra::Client::Debug::DeveloperHost host;
+        host.renderer_available = [] {
+            return Luminumbra::Client::Debug::Availability{};
+        };
+        host.execute = [](const std::string&, const Luminumbra::Client::Debug::CommandArguments&) {
+            return Luminumbra::Client::Debug::CommandResult{};
+        };
+        host.shader_names = [] {
+            return std::vector<std::string>{"all"};
+        };
+        host.save = [] {
+            return true;
+        };
+        console_.Initialize(std::move(host));
+
+        camera_ = std::make_unique<Luminumbra::Rendering::Camera>();
+        player_ =
+            std::make_unique<Luminumbra::Client::PlayerController>(window_, camera_.get(), nullptr);
+        player_->SetLiveInputGate([this](int key) { return router_.GameplayKeyAllowed(key); });
+
+        bindings_.app = &app_;
+        bindings_.router = &router_;
+        bindings_.developerConsole = &console_;
+        bindings_.in_world = true;
+        bindings_.window_focused = true;
+        bindings_.systemConfig = &config_;
+        bindings_.windowState = &windowState_;
+        bindings_.camera = &camera_;
+        bindings_.playerController = &player_;
+        bindings_.uiManager = &uiManager_;
+        bindings_.bodyCapture = &capture_;
+        glfwSetWindowUserPointer(window_, &bindings_);
+
+        Luminumbra::Client::App::RefreshInputOwnership(window_);
+        ASSERT_EQ(router_.Owner(), Luminumbra::Client::App::InputOwner::Gameplay);
+        ASSERT_TRUE(capture_.Open());
+    }
+
+    void Key(int key, int action) {
+        Luminumbra::Client::App::key_callback(window_, key, 0, action, 0);
+    }
+    void Tap(int key) {
+        Key(key, GLFW_PRESS);
+        Key(key, GLFW_RELEASE);
+    }
+    void Mouse(int button, int action) {
+        Luminumbra::Client::App::mouse_button_callback(window_, button, action, 0);
+    }
+    void Cursor(double x, double y) {
+        Luminumbra::Client::App::mouse_callback(window_, x, y);
+    }
+    void Focus(bool focused) {
+        Luminumbra::Client::App::window_focus_callback(window_, focused ? 1 : 0);
+    }
+    // The main loop refreshes ownership once after glfwPollEvents returns.
+    void EndOfBatch() {
+        Luminumbra::Client::App::RefreshInputOwnership(window_);
+    }
+    Luminumbra::Client::Input::GamepadGate Gate() const {
+        return Luminumbra::Client::Input::MakeGamepadGate(router_, app_.hud.codexOpen);
+    }
+    body::BodyIntentV1 Seal() {
+        ++tick_;
+        const Luminumbra::Client::BodyIntentHeader header{
+            1,
+            body::BodyKey{body::BodyKind::Avatar, 7, 1},
+            1,
+            tick_,
+            static_cast<std::uint32_t>(tick_)};
+        body::BodyIntentV1 intent = capture_.Seal(header);
+        std::vector<std::uint8_t> bytes;
+        const body::CodecResult result = body::EncodeIntent(intent, bytes);
+        EXPECT_TRUE(result.ok()) << "sealed intent refused field " << result.field;
+        return intent;
+    }
+    static int KeyOf(InputAction action) {
+        return kInputActionDefs[Idx(action)].default_key;
+    }
+
+    bool glfw_ready_ = false;
+    GLFWwindow* window_ = nullptr;
+    Luminumbra::Client::App::ClientAppContext app_;
+    Luminumbra::Client::App::UiInputRouter router_;
+    Luminumbra::Client::Debug::DeveloperConsole console_;
+    luminumbra::core::SystemConfig config_;
+    Luminumbra::Client::App::WindowState windowState_;
+    std::unique_ptr<Luminumbra::Rendering::Camera> camera_;
+    std::unique_ptr<Luminumbra::Client::PlayerController> player_;
+    std::unique_ptr<Luminumbra::Client::Rml_UIManager> uiManager_;
+    Luminumbra::Client::App::InputCallbackBindings bindings_;
+    BodyCapture capture_;
+    std::uint64_t tick_ = 0;
+};
 
 TEST_F(BodyDeviceParity, Reach) {
     const GamepadBindings defaults = GamepadBindings::Defaults();
@@ -526,6 +693,254 @@ TEST_F(BodyDeviceParity, Reach) {
         EXPECT_TRUE(latch.Apply(held, pressed, {}).test(Idx(InputAction::Aim)));
         EXPECT_FALSE(latch.Apply({}, {}, {}).test(Idx(InputAction::Aim)));
     }
+}
+
+TEST_F(BodyDeviceParity, Ownership) {
+    OpenCallbacks();
+    if (HasFatalFailure())
+        return;
+    using Kind = BodyCaptureFeedbackKind;
+    constexpr auto kDown = body::EdgeDirection::Down;
+    constexpr auto kUp = body::EdgeDirection::Up;
+    const int key_use = KeyOf(InputAction::Use);
+    const int key_jump = KeyOf(InputAction::Jump);
+    const int key_forward = KeyOf(InputAction::MoveForward);
+    const int key_guard = KeyOf(InputAction::Guard);
+    constexpr int kConsoleToggleKey = GLFW_KEY_F1;
+    constexpr std::size_t kForward = Axis(body::BodyAxis::Forward);
+
+    // 1. A rapid press and release inside one tick keeps both edges, in poll order, and
+    //    reports Pending the moment the press arrives.
+    Key(key_use, GLFW_PRESS);
+    EXPECT_EQ(capture_.TakeFeedback(),
+              (std::vector<BodyCaptureFeedback>{Fb(Kind::Pending, InputAction::Use, 1)}))
+        << "pending feedback must be immediate";
+    Key(key_use, GLFW_RELEASE);
+    Key(key_use, GLFW_REPEAT); // a stray repeat never becomes a press
+    Tap(key_jump);
+    EndOfBatch();
+    EXPECT_EQ(capture_.TakeFeedback(),
+              (std::vector<BodyCaptureFeedback>{Fb(Kind::Released, InputAction::Use, 2),
+                                                Fb(Kind::Pending, InputAction::Jump, 3)}));
+    {
+        const body::BodyIntentV1 intent = Seal();
+        ExpectEdges(intent.edges,
+                    {{InputAction::Use, kDown, 1},
+                     {InputAction::Use, kUp, 2},
+                     {InputAction::Jump, kDown, 3}},
+                    "rapid tap");
+        EXPECT_EQ(intent.held, 0u);
+        EXPECT_TRUE(Seal().edges.empty()) << "a sealed edge is never sent twice";
+    }
+
+    // 2. Mouse look is summed in poll order and consumed once.
+    Cursor(100.0, 100.0); // the first event after an ownership change only sets the origin
+    Cursor(110.0, 95.0);
+    Cursor(120.0, 70.0);
+    {
+        const body::BodyIntentV1 intent = Seal();
+        EXPECT_EQ(intent.look_yaw, 512) << "20 px at 0.1 degree per pixel";
+        EXPECT_EQ(intent.look_pitch, 768) << "30 px up at 0.1 degree per pixel";
+        const body::BodyIntentV1 next = Seal();
+        EXPECT_EQ(next.look_yaw, 0);
+        EXPECT_EQ(next.look_pitch, 0);
+    }
+
+    // 3. Capture opening in the same batch as a press: the unsealed press is withdrawn (it
+    //    never fires, as with the legacy one-shot queue), the sealed hold is released once,
+    //    and nothing pressed while the console owns input replays after it closes.
+    Key(key_forward, GLFW_PRESS);
+    Mouse(GLFW_MOUSE_BUTTON_LEFT, GLFW_PRESS);
+    {
+        const body::BodyIntentV1 intent = Seal();
+        ExpectEdges(intent.edges, {{InputAction::Use, kDown, 4}}, "held use");
+        EXPECT_EQ(intent.axes[kForward], body::kAxisMax);
+    }
+    (void)capture_.TakeFeedback();
+    Key(key_jump, GLFW_PRESS);
+    Key(kConsoleToggleKey, GLFW_PRESS);
+    Key(kConsoleToggleKey, GLFW_RELEASE);
+    EndOfBatch();
+    ASSERT_TRUE(console_.IsOpen());
+    EXPECT_FALSE(capture_.Open());
+    EXPECT_EQ(capture_.TakeFeedback(),
+              (std::vector<BodyCaptureFeedback>{Fb(Kind::Pending, InputAction::Jump, 5),
+                                                Fb(Kind::Withdrawn, InputAction::Jump, 5),
+                                                Fb(Kind::Released, InputAction::Use, 6)}));
+    // While the console owns input: presses are blocked, releases of released keys are inert.
+    Key(key_jump, GLFW_RELEASE);
+    Tap(key_use);
+    Key(key_guard, GLFW_PRESS);
+    Mouse(GLFW_MOUSE_BUTTON_LEFT, GLFW_RELEASE);
+    Key(key_forward, GLFW_RELEASE);
+    Cursor(400.0, 400.0);
+    EndOfBatch();
+    {
+        const body::BodyIntentV1 intent = Seal();
+        ExpectEdges(intent.edges, {{InputAction::Use, kUp, 6}}, "capture release");
+        EXPECT_EQ(intent.axes[kForward], 0);
+        EXPECT_EQ(intent.held, 0u);
+        EXPECT_EQ(intent.look_yaw, 0);
+    }
+    Key(kConsoleToggleKey, GLFW_PRESS);
+    Key(kConsoleToggleKey, GLFW_RELEASE);
+    EndOfBatch();
+    ASSERT_FALSE(console_.IsOpen());
+    EXPECT_TRUE(capture_.Open());
+    Key(key_guard, GLFW_RELEASE); // pressed during capture: its release stays inert
+    EndOfBatch();
+    {
+        const body::BodyIntentV1 intent = Seal();
+        EXPECT_TRUE(intent.edges.empty()) << "a blocked or withdrawn press must not replay";
+        EXPECT_EQ(intent.held, 0u);
+    }
+    EXPECT_TRUE(capture_.TakeFeedback().empty());
+
+    // 4. Focus loss releases once and quarantines until a fresh press.
+    Key(key_forward, GLFW_PRESS);
+    Key(key_guard, GLFW_PRESS);
+    {
+        const body::BodyIntentV1 intent = Seal();
+        ExpectEdges(intent.edges, {{InputAction::Guard, kDown, 7}}, "guard");
+        EXPECT_EQ(intent.held, body::kHeldGuard);
+    }
+    (void)capture_.TakeFeedback();
+    Focus(false);
+    EndOfBatch();
+    EXPECT_EQ(capture_.TakeFeedback(),
+              (std::vector<BodyCaptureFeedback>{Fb(Kind::Released, InputAction::Guard, 8)}))
+        << "focus loss and the ownership change it causes release exactly once";
+    Focus(true);
+    EndOfBatch();
+    Key(key_forward, GLFW_REPEAT);
+    Key(key_guard, GLFW_REPEAT);
+    {
+        const body::BodyIntentV1 intent = Seal();
+        ExpectEdges(intent.edges, {{InputAction::Guard, kUp, 8}}, "focus release");
+        EXPECT_EQ(intent.axes[kForward], 0) << "a key held across focus loss stays quarantined";
+        EXPECT_EQ(intent.held, 0u);
+    }
+    Key(key_forward, GLFW_RELEASE);
+    Key(key_guard, GLFW_RELEASE);
+    Key(key_forward, GLFW_PRESS);
+    EXPECT_EQ(Seal().axes[kForward], body::kAxisMax) << "a fresh press ends the quarantine";
+
+    // 5. Rebind releases the keyboard once; the old key is inert, the new key works.
+    Key(key_guard, GLFW_PRESS);
+    (void)Seal();
+    (void)capture_.TakeFeedback();
+    app_.hud.rebindCaptureAction = static_cast<int>(Idx(InputAction::Use));
+    EndOfBatch();
+    Key(GLFW_KEY_K, GLFW_PRESS);
+    Key(GLFW_KEY_K, GLFW_RELEASE);
+    EndOfBatch();
+    ASSERT_EQ(app_.hud.rebindCaptureAction, -1);
+    ASSERT_EQ(config_.keybind("Use", key_use), GLFW_KEY_K);
+    EXPECT_EQ(capture_.TakeFeedback(),
+              (std::vector<BodyCaptureFeedback>{Fb(Kind::Released, InputAction::Guard, 10)}));
+    Key(key_forward, GLFW_RELEASE);
+    Key(key_guard, GLFW_RELEASE);
+    Tap(key_use);
+    Tap(GLFW_KEY_K);
+    {
+        const body::BodyIntentV1 intent = Seal();
+        ExpectEdges(intent.edges,
+                    {{InputAction::Guard, kUp, 10},
+                     {InputAction::Use, kDown, 11},
+                     {InputAction::Use, kUp, 12}},
+                    "rebind");
+        EXPECT_EQ(intent.axes[kForward], 0);
+    }
+    // A direct rebind while a key is held releases it without withdrawing captured edges.
+    Key(key_guard, GLFW_PRESS);
+    capture_.Rebind(BodyCapture::DefaultKeys());
+    ExpectEdges(Seal().edges,
+                {{InputAction::Guard, kDown, 13}, {InputAction::Guard, kUp, 14}},
+                "direct rebind");
+    Key(key_guard, GLFW_RELEASE);
+    (void)capture_.TakeFeedback();
+
+    // 6. Pad disconnect releases pad-held controls once and keeps captured edges.
+    PadRig rig;
+    capture_.OnGamepadFrame(rig.pad.Poll(Gate()), 1.0 / 60.0); // adopt the router revision
+    rig.backend.Hold(GamepadButton::RightTrigger);
+    rig.backend.Stick(0.0f, 1.0f);
+    capture_.OnGamepadFrame(rig.pad.Poll(Gate()), 1.0 / 60.0);
+    EXPECT_EQ(capture_.TakeFeedback(),
+              (std::vector<BodyCaptureFeedback>{Fb(Kind::Pending, InputAction::Use, 15)}));
+    rig.backend.Disconnect();
+    capture_.OnGamepadFrame(rig.pad.Poll(Gate()), 1.0 / 60.0);
+    capture_.OnGamepadFrame(rig.pad.Poll(Gate()), 1.0 / 60.0);
+    EXPECT_EQ(capture_.TakeFeedback(),
+              (std::vector<BodyCaptureFeedback>{Fb(Kind::Released, InputAction::Use, 16)}));
+    {
+        const body::BodyIntentV1 intent = Seal();
+        ExpectEdges(intent.edges,
+                    {{InputAction::Use, kDown, 15}, {InputAction::Use, kUp, 16}},
+                    "disconnect");
+        EXPECT_EQ(intent.axes[kForward], 0);
+    }
+
+    // 7. Screen dismissal stays with the screen: the pad press that closes the codex never
+    //    becomes a body press, even while it is still held after gameplay resumes.
+    rig.backend.Connect();
+    capture_.OnGamepadFrame(rig.pad.Poll(Gate()), 1.0 / 60.0);
+    app_.hud.codexOpen = true;
+    EndOfBatch();
+    EXPECT_FALSE(capture_.Open());
+    rig.backend.Hold(GamepadButton::B);
+    const Luminumbra::Client::Input::GamepadFrame dismiss = rig.pad.Poll(Gate());
+    EXPECT_TRUE(dismiss.dismiss_screen);
+    capture_.OnGamepadFrame(dismiss, 1.0 / 60.0);
+    Luminumbra::Client::App::CloseCodexScreen(app_, nullptr);
+    EndOfBatch();
+    EXPECT_TRUE(capture_.Open());
+    capture_.OnGamepadFrame(rig.pad.Poll(Gate()), 1.0 / 60.0);
+    capture_.OnGamepadFrame(rig.pad.Poll(Gate()), 1.0 / 60.0);
+    EXPECT_TRUE(Seal().edges.empty()) << "the dismissal press must not replay as a stance step";
+    EXPECT_TRUE(capture_.TakeFeedback().empty());
+    rig.backend.Release(GamepadButton::B);
+    capture_.OnGamepadFrame(rig.pad.Poll(Gate()), 1.0 / 60.0);
+    rig.backend.Hold(GamepadButton::B);
+    capture_.OnGamepadFrame(rig.pad.Poll(Gate()), 1.0 / 60.0);
+    ExpectEdges(Seal().edges, {{InputAction::Crouch, kDown, 17}}, "fresh pad press");
+    rig.backend.Release(GamepadButton::B);
+    capture_.OnGamepadFrame(rig.pad.Poll(Gate()), 1.0 / 60.0);
+    (void)capture_.TakeFeedback();
+
+    // 8. Codex, farming and photo keep their local owners; photo mode keeps the hands local.
+    Tap(KeyOf(InputAction::ToggleCodex));
+    EXPECT_TRUE(player_->consume_codex_toggle());
+    Tap(KeyOf(InputAction::FarmPlant));
+    Tap(KeyOf(InputAction::FarmHarvest));
+    EXPECT_TRUE(capture_.TakeFeedback().empty()) << "codex and farm keys emit no body edges";
+    Tap(KeyOf(InputAction::TogglePhotoMode));
+    ASSERT_TRUE(player_->photo_mode_active());
+    Mouse(GLFW_MOUSE_BUTTON_LEFT, GLFW_PRESS);
+    Mouse(GLFW_MOUSE_BUTTON_LEFT, GLFW_RELEASE);
+    Tap(KeyOf(InputAction::Shutter));
+    EXPECT_TRUE(player_->consume_shutter_request());
+    Tap(key_jump);
+    EXPECT_EQ(capture_.TakeFeedback(),
+              (std::vector<BodyCaptureFeedback>{Fb(Kind::Pending, InputAction::Jump, 18)}))
+        << "photo mode keeps hand verbs local but not motion";
+    Tap(KeyOf(InputAction::TogglePhotoMode));
+    ASSERT_FALSE(player_->photo_mode_active());
+    (void)Seal();
+
+    // 9. Capacity excess is refused visibly; nothing queued is evicted.
+    for (int i = 0; i < 17; ++i)
+        Tap(key_jump);
+    const std::vector<BodyCaptureFeedback> burst = capture_.TakeFeedback();
+    ASSERT_EQ(burst.size(), 17u);
+    EXPECT_EQ(burst.back(), Fb(Kind::Refused, InputAction::Jump, 0, body::EdgeReason::Overflow));
+    const body::BodyIntentV1 first = Seal();
+    const body::BodyIntentV1 second = Seal();
+    ASSERT_EQ(first.edges.size(), body::kMaxNewEdgesPerCommand);
+    ASSERT_EQ(second.edges.size(), body::kMaxNewEdgesPerCommand);
+    EXPECT_EQ(first.edges.front().sequence, 19u);
+    EXPECT_EQ(second.edges.back().sequence, 34u);
+    EXPECT_TRUE(Seal().edges.empty());
 }
 
 } // namespace

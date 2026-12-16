@@ -56,6 +56,7 @@ set(CLIENT_INTERNAL_SOURCES
 
     # Player
     ${CMAKE_CURRENT_LIST_DIR}/player/BodyBindings.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/player/BodyCapture.cpp
     ${CMAKE_CURRENT_LIST_DIR}/player/PlayerController.cpp
 
     # Rendering
