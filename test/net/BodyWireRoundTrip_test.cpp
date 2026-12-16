@@ -11,6 +11,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
@@ -28,6 +29,15 @@
 
 namespace {
 using namespace Luminumbra::Net;
+
+// The id a key holds in the table; a missing key fails the test at the caller.
+BodyIdTable::Ident IdentOf(const BodyIdTable& ids, std::uint64_t key) {
+    const auto ident = ids.Find(key);
+    if (!ident.has_value()) {
+        throw std::runtime_error("no id for key " + std::to_string(key));
+    }
+    return *ident;
+}
 
 // ---------------------------------------------------------------------------
 // Fixtures
@@ -1073,7 +1083,7 @@ TEST(BodyWireRoundTrip, Baselines) {
     EXPECT_EQ(controls[0].kind, BodyControlKind::Setup);
     const auto* out = rig.server.BodyOut(1);
     ASSERT_NE(out, nullptr);
-    EXPECT_EQ(controls[0].net_id, out->ids().Find(10)->net_id);
+    EXPECT_EQ(controls[0].net_id, IdentOf(out->ids(), 10).net_id);
     EXPECT_EQ(controls[0].payload, (std::vector<std::uint8_t>{9, 9}));
 
     // First snapshot: a full set. The far body is outside the radius, its tree is not.
@@ -1101,8 +1111,8 @@ TEST(BodyWireRoundTrip, Baselines) {
 
     // The nearby tree leaves and a body enters: it takes a freed id under a new
     // generation, which a delta must not paper over (it forces a full set).
-    const auto id20 = *out->ids().Find(20);
-    const auto id21 = *out->ids().Find(21);
+    const auto id20 = IdentOf(out->ids(), 20);
+    const auto id21 = IdentOf(out->ids(), 21);
     world[3].px_mm = 800000; // 20 and 21 leave
     world[4].px_mm = 800100;
     world[5].px_mm = 2000; // 30 arrives
@@ -1111,7 +1121,7 @@ TEST(BodyWireRoundTrip, Baselines) {
     rig.Run(8);
     EXPECT_EQ(rig.client.body_replication().replacements_requested(), 0u);
     ExpectRecordsAre(rig, world, {10, 11, 12, 30});
-    const auto new_ident = *out->ids().Find(30);
+    const auto new_ident = IdentOf(out->ids(), 30);
     EXPECT_EQ(new_ident.net_id, std::min(id20.net_id, id21.net_id));
     EXPECT_EQ(new_ident.generation, 2u);
     EXPECT_EQ(out->fulls_sent(), fulls_before + 1);
@@ -1210,7 +1220,11 @@ TEST(BodyWireRoundTrip, BaselinesNeverApplyPartially) {
     BodyInterestRequest request;
     request.controlled_key = 10;
     request.radius_mm = 5000;
-    const auto chosen = *SelectBodyInterest(picked, request);
+    const auto selected = SelectBodyInterest(picked, request);
+    if (!selected.has_value()) {
+        FAIL() << "the interest set was refused";
+    }
+    const auto& chosen = *selected;
     const auto first = BuildBodyRecords(out.ids(), picked, chosen);
     BodySnapshotMsg msg;
     ASSERT_TRUE(DecodeBodySnapshot(out.MakeSnapshot(first, 1), msg));
@@ -1237,7 +1251,7 @@ TEST(BodyWireRoundTrip, BaselinesNeverApplyPartially) {
         return 0xFFFFFFFFu; // no acknowledgement at all
     };
     auto no_parent = delta;
-    no_parent.removed.push_back(out.ids().Find(20)->net_id); // 21 would be orphaned
+    no_parent.removed.push_back(IdentOf(out.ids(), 20).net_id); // 21 would be orphaned
     EXPECT_EQ(ack_seq(in.OnSnapshot(no_parent)), 0u);
     EXPECT_EQ(in.records(), held);
     EXPECT_EQ(in.replacements_requested(), 1u);
@@ -1409,8 +1423,8 @@ TEST(BodyWireRoundTrip, BaselinesReliableOrder) {
         rig.Run(1);
         for (auto& c : rig.client.TakeBodyControls())
             controls.push_back(std::move(c));
-        for (auto& r : rig.client.TakeBodyResults())
-            receipts.push_back(std::move(r));
+        for (const auto& r : rig.client.TakeBodyResults())
+            receipts.push_back(r);
     }
     ASSERT_EQ(controls.size(), 4u);
     EXPECT_EQ(controls[0].kind, BodyControlKind::Setup);

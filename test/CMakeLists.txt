@@ -540,6 +540,7 @@ add_executable(common_tests
     sim/photo_mode_test.cpp
     sim/photo_mode_perf_test.cpp
     sim/predator_pack_test.cpp
+    sim/social_identity_order_test.cpp
     sim/migration_test.cpp
     sim/thirst_test.cpp
     sim/scavenging_test.cpp
@@ -2078,13 +2079,16 @@ add_executable(frontier_gates_test
     ai/creature_identity_test.cpp
     ai/flocking_test.cpp
     ai/foraging_test.cpp
+    ai/resource_order_test.cpp
     ai/creature_divergence_test.cpp
     ai/awareness_test.cpp
     ai/perception_system_test.cpp
+    ai/perception_identity_order_test.cpp
     ai/perception_substrate_test.cpp
     ai/creature_brain_substrate_test.cpp
     ai/scent_steering_system_test.cpp
     ai/scent_deposit_system_test.cpp
+    ai/traversal_identity_permutation_test.cpp
     ai/ecology_demo_test.cpp
     ai/stimulus_channel_gate_test.cpp
     ai/aether_stimulus_test.cpp
@@ -4607,6 +4611,10 @@ add_test(NAME StrictWarningRegexContract COMMAND "${Python3_EXECUTABLE}" -I -B
 add_test(NAME NamingConventionContract COMMAND "${Python3_EXECUTABLE}" -I -B
     ${CMAKE_SOURCE_DIR}/tools/ci/test_check_naming.py)
 set_tests_properties(NamingConventionContract PROPERTIES TIMEOUT 60)
+# Two headers that define one qualified type differently crash only at run time.
+add_test(NAME DuplicateTypeContract COMMAND "${Python3_EXECUTABLE}" -I -B
+    ${CMAKE_SOURCE_DIR}/tools/ci/test_check_duplicate_types.py)
+set_tests_properties(DuplicateTypeContract PROPERTIES TIMEOUT 60)
 add_test(NAME PythonFloorContract COMMAND "${Python3_EXECUTABLE}" -I -B
     ${CMAKE_SOURCE_DIR}/tools/ci/test_check_python_floor.py)
 set_tests_properties(PythonFloorContract PROPERTIES TIMEOUT 120)

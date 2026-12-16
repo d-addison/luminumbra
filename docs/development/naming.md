@@ -79,3 +79,11 @@ keeps a count. Line numbers are not part of the key.
 
 The registered `tools/ci/test_check_naming.py` runs the live check in the Python
 test lane (`python3 -B tools/ci/ci_paths.py python-tests`).
+
+## One definition per type
+
+`tools/ci/check_duplicate_types.py` fails when two headers under `src/` define the
+same qualified type with different bodies. Each file compiles on its own, but the
+linker keeps one copy of each inline member, so an object built from one definition
+can be destroyed through the other. Rename one of the types. The check runs as the
+CTest `DuplicateTypeContract`.

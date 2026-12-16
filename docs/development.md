@@ -183,6 +183,10 @@ Those two source generations add at most 1 GB to the 4.7 GB compiler-cache total
 leaving 3.8 GB within the unchanged 9.5 GB cleanup budget for other caches and
 protected generations. See [fast hosted validation](ci/local-checks.md).
 
+Pushes to `devel` also start the [devel compile sentinel](ci/devel-compile.md),
+which compiles `luminumbra_common` and `common_tests` per commit, restores the
+Linux/GCC ccache read-only and saves no cache of its own.
+
 Package caches can be saved on main, devel and release tags outside pull
 requests. Source snapshots are saved on main/devel pushes and schedules.
 `cache-cleanup.yml` sweeps repository storage after CI, AddressSanitizer or
@@ -467,12 +471,12 @@ evidence.
 Native validation against each platform's unsharded inventory is still required
 before rollout; offline regressions do not establish platform qualification.
 
-Blocking clang-tidy analysis runs in five path-hash shards on standard Ubuntu
+Blocking clang-tidy analysis runs in six path-hash shards on standard Ubuntu
 runners, each with a 60-minute timeout. Together they analyse every configured
 first-party translation unit and its headers on every executed merged-tip run;
 pushes use `writeonly` caching and never skip analysis. PRs restore only their
 matching shard's cache. The required `Static analysis / clang-tidy` check aggregates the
-shards and requires all five to succeed whenever native analysis is needed.
+shards and requires all six to succeed whenever native analysis is needed.
 The shards use the same path gate as other heavy lanes. On ready PRs where
 classification succeeds with `needs_cpp=false`, skipped shards produce a successful
 aggregate with an explicit routed-skip summary. Missing or failed classification

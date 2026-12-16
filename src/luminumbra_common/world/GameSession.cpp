@@ -2855,21 +2855,7 @@ std::uint32_t GameSession::TickSimulation(double frame_dt, bool defer_water_auth
                     // terrain-resolved position (gravity/collision/slopes) back into the
                     // transform. Gated on a physics system + at least one physics creature, so
                     // the canonical roster (none) keeps world_hash byte-identical.
-                    if (m_physicsSystem) {
-                        std::vector<entt::entity> body_owned;
-                        for (const BodyParticipant& participant : m_bodyParticipants) {
-                            if (participant.entity != entt::null) {
-                                body_owned.push_back(participant.entity);
-                            }
-                        }
-                        if (StepCreatureAvatars(m_registry,
-                                                *m_physicsSystem,
-                                                creature_admission,
-                                                body_owned,
-                                                static_cast<float>(m_simulationClock.fixed_dt()))) {
-                            ++m_bodyTrace.creature_avatar_updates;
-                        }
-                    }
+                    StepCreaturePhysicsAvatars(creature_admission);
 
                     // The shared body step: the same dispatch the creature-free branch below
                     // runs, here after every wish is blended and before mating resolves.
@@ -5549,6 +5535,26 @@ bool GameSession::PrepareBodyRosterView(std::uint64_t tick) {
         return false;
     }
     return true;
+}
+
+void GameSession::StepCreaturePhysicsAvatars(
+    const luminumbra::ai::CreatureTickAdmission* admission) {
+    if (!m_physicsSystem) {
+        return;
+    }
+    std::vector<entt::entity> body_owned;
+    for (const BodyParticipant& participant : m_bodyParticipants) {
+        if (participant.entity != entt::null) {
+            body_owned.push_back(participant.entity);
+        }
+    }
+    if (StepCreatureAvatars(m_registry,
+                            *m_physicsSystem,
+                            admission,
+                            body_owned,
+                            static_cast<float>(m_simulationClock.fixed_dt()))) {
+        ++m_bodyTrace.creature_avatar_updates;
+    }
 }
 
 void GameSession::StepBodyRoster(std::uint64_t tick,
