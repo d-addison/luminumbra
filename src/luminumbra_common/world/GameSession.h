@@ -828,7 +828,7 @@ public:
     [[nodiscard]] std::optional<Vec3> DefaultSimulationSmokeAnchor() const;
     // Const diagnostic: count wet cell pairs at the selected X region seam.
     [[nodiscard]] int SimulationSmokeWetRegionSeamPairs(const Vec3& anchor) const;
-    // Opt a kinematic creature into regional simulation and durable identity.
+    // Opt a creature into durable simulation. Physics intent requires locomotion state.
     bool AdmitCreature(entt::entity entity);
     void NotifyGroundObjectEdit(const Vec3& position);
     void PinActiveRegion(RegionKey key, bool pinned);
@@ -1016,6 +1016,14 @@ private:
             SyncCreatureRegions();
     }
     void AdvanceCreatureRegions();
+    std::vector<Vec3> CreatureCollisionCandidates() const;
+    std::vector<entt::entity>
+    PrepareCreatureControllers(const luminumbra::ai::CreatureTickAdmission& admission);
+    using CreatureCounts = std::map<RegionKey, std::size_t>;
+    bool MoveCreature(entt::entity entity, const Vec3& proposed, CreatureCounts& counts);
+    void StepCreatureControllers(std::span<const entt::entity> controllers, CreatureCounts& counts);
+    // Death test shared with the decomposition stage; defined where the game-owned header lives.
+    bool CreatureIsDead(entt::entity entity);
     // Advances persistent creature regions when any are owned; returns whether they are.
     bool AdvancePersistentCreatureRegions() {
         const bool persistent = m_activeRegionsEnabled && !m_creatureOwners.empty();
@@ -1033,6 +1041,12 @@ private:
                                             m_numericSeed,
                                             m_jobSystem,
                                             m_regionCompletedWork);
+    }
+    // Collects controller continuations only while persistent regions are owned.
+    std::vector<entt::entity>
+    PrepareCreatureControllersWhen(bool persistent,
+                                   const luminumbra::ai::CreatureTickAdmission* admission) {
+        return persistent ? PrepareCreatureControllers(*admission) : std::vector<entt::entity>{};
     }
     // Steps coarse creatures only while persistent regions are owned; a no-op otherwise.
     void AdvanceCoarseCreaturesWhen(bool persistent,

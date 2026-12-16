@@ -1959,12 +1959,16 @@ class SimulationCollisionWiring(unittest.TestCase):
                       "JPH::EMotionType::Dynamic", "owner.suspended = true;",
                       "owner.suspended = false;"):
             self.assertIn(token, update)
-        for signature, position in (("void PhysicsSystem::update_avatars(",
-                                     "horizon.covers(get_avatar_position(i))"),
-                                    ("void PhysicsSystem::update_player(",
-                                     "horizon.covers(get_player_position())")):
+        for signature, position, step in (("void PhysicsSystem::update_avatars(",
+                                           "horizon.covers(get_avatar_position(i))",
+                                           "step_character("),
+                                          ("void PhysicsSystem::update_player(",
+                                           "horizon.covers(get_player_position())",
+                                           "++m_work_items.characters")):
             body = function(source, signature)
-            self.assertLess(body.index(position), body.index("++m_work_items.characters"))
+            self.assertLess(body.index(position), body.index(step))
+        stepper = function(source, "void PhysicsSystem::step_character(")
+        self.assertIn("++m_work_items.characters", stepper)
         active = function(source, "bool PhysicsSystem::body_is_active(")
         self.assertIn("return owner.was_active;", active)
         self.assertNotIn("for (", active)

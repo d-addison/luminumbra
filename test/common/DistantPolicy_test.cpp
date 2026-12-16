@@ -57,6 +57,42 @@ TEST(DistantPolicyTest, CanonicalRoundTripAndAtomicRosterLimits) {
     EXPECT_EQ(counts.species.size(), 2u);
 }
 
+TEST(DistantPolicyTest, PlantOverridesAreBoundedAndPartOfPolicyIdentity) {
+    SpeciesIdentityFixture fixture;
+    const auto preset = fixture.Resolve();
+    ASSERT_TRUE(preset.ok);
+    const auto& inventory = *preset.params.worldgen_dependencies;
+    auto input = Json::parse(document);
+    DistantPolicy policy;
+    std::string error;
+    ASSERT_TRUE(DistantPolicy::Parse(document, inventory, policy, error)) << error;
+    EXPECT_FALSE(policy.HasPlantRules());
+    const auto original = policy.Identity();
+    auto& plant = input["plant_species"]["wheat"];
+    plant = {{"max_cadence_shift", 1}, {"resume_cap_ticks", 0}};
+    ASSERT_TRUE(DistantPolicy::Parse(input.dump(), inventory, policy, error)) << error;
+    EXPECT_TRUE(policy.HasPlantRules());
+    EXPECT_NE(policy.Identity(), original);
+    const auto fast = policy.Identity();
+    plant["max_cadence_shift"] = 8;
+    ASSERT_TRUE(DistantPolicy::Parse(input.dump(), inventory, policy, error)) << error;
+    EXPECT_NE(policy.Identity(), fast);
+    const auto slow = policy.Identity();
+    plant["resume_cap_ticks"] = 36000;
+    ASSERT_TRUE(DistantPolicy::Parse(input.dump(), inventory, policy, error)) << error;
+    EXPECT_NE(policy.Identity(), slow);
+    const auto capped = policy.Identity();
+    for (const auto& invalid : Json::array({0, 9, -1, 1.0, true, "1"})) {
+        plant["max_cadence_shift"] = invalid;
+        EXPECT_FALSE(DistantPolicy::Parse(input.dump(), inventory, policy, error));
+        EXPECT_EQ(policy.Identity(), capped);
+    }
+    plant["max_cadence_shift"] = 1;
+    plant["resume_cap_ticks"] = 36001;
+    EXPECT_FALSE(DistantPolicy::Parse(input.dump(), inventory, policy, error));
+    EXPECT_EQ(policy.Identity(), capped);
+}
+
 TEST(DistantPolicyTest, MalformedUnknownDuplicateAndOutOfRangeRefuseWithoutReplacement) {
     SpeciesIdentityFixture fixture;
     const auto preset = fixture.Resolve();

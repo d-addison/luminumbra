@@ -54,7 +54,7 @@ and reproduction integers would lose adjacent values if converted to binary32. S
 zeros remain distinct. FNV-1a uses offset
 14695981039346656037 and prime 1099511628211, with unsigned 64-bit wraparound. The result
 is 16 lowercase hex digits emitted without locale formatting. Shipped defaults serialize
-to **359 bytes → `85ad75eb0241b724`** for revision 20 with active regions enabled.
+to **359 bytes → `150e44861315f399`** for revision 21 with active regions enabled.
 The final 20 bytes are ASCII `regional-cadence:v1:`, appended after the calendar
 only for enabled configurations at revision 9 or later. This distinguishes the earlier enabled
 revision-9 profile (**339 bytes → `bf48b15682a969bd`**) before elapsed consumers
@@ -130,7 +130,7 @@ Deliberate exclusions from the setter audit:
   locate content, and required-client-asset lists validate client files; neither is a
   simulation rule value. Worldgen content is bound separately by the preset identity below.
 
-The encoder selects authority-rules revision 20 with active regions and 18
+The encoder selects authority-rules revision 21 with active regions and 18
 otherwise. Admission distinguishes compiled rules and configured values. It retains the resolved
 calendar that the admission identity already folds in. The shipping identity
 changed from `49f694fd70645bcc` to the revision-4 value `2f2a9405252345a8` when the revision
@@ -211,8 +211,13 @@ allocator, and saves require the indexed plant envelope even after extinction. E
 and replays using revision 19 (`817f21186553d7c7`) and disabled ones using revision 17
 (`55226f4e073e8f0c`) fail admission before advancement.
 
+`kAuthorityRulesRevision` 21 covers creature tier selection, coarse steps and controller
+continuation in active regions. The full set ships together. Enabled peers and replays using
+revision 20 (`85ad75eb0241b724`) fail admission before advancement. Disabled sessions retain
+revision 18.
+
 Current enabled configurations retain the regional cadence suffix and identify as
-`85ad75eb0241b724`. Off configurations identify as `da1805258fa4487b`.
+`150e44861315f399`. Off configurations identify as `da1805258fa4487b`.
 Replay boot capture uses the same effective revision selector. Earlier enabled
 identities, including revision-9 cadence identity `c1cfd4e42aa58f8d`, and off
 revision-8 identity `bafe22eabc5fc385` refuse peer and replay admission before
