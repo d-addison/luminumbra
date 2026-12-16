@@ -134,15 +134,15 @@ std::vector<body::StageVisit> ExpectedVisits(std::vector<body::BodyKey> keys) {
         return body::CompareKeys(a, b) < 0;
     });
     std::vector<body::StageVisit> visits;
-    constexpr std::array<body::StepStage, 9> kStages = {body::StepStage::Read,
-                                                        body::StepStage::Decide,
-                                                        body::StepStage::Propose,
-                                                        body::StepStage::Sweep,
-                                                        body::StepStage::PoseBegin,
-                                                        body::StepStage::PoseEnd,
-                                                        body::StepStage::Contacts,
-                                                        body::StepStage::Settle,
-                                                        body::StepStage::Publish};
+    constexpr auto kStages = std::to_array<body::StepStage>({body::StepStage::Read,
+                                                             body::StepStage::Decide,
+                                                             body::StepStage::Propose,
+                                                             body::StepStage::Sweep,
+                                                             body::StepStage::PoseBegin,
+                                                             body::StepStage::PoseEnd,
+                                                             body::StepStage::Contacts,
+                                                             body::StepStage::Settle,
+                                                             body::StepStage::Publish});
     for (const body::StepStage stage : kStages) {
         for (const body::BodyKey& key : keys) {
             visits.push_back({stage, key});
