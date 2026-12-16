@@ -2113,6 +2113,8 @@ add_executable(world_open_refusal_test
     common/ReplayModeAdmission_test.cpp
     common/BenchArtifactMode_test.cpp
     common/SurfaceWorkBudget_test.cpp
+    # One owner per tick: the session and runner hosts.
+    simulation/BodyHosts_test.cpp
     ../src/luminumbra_client/world/WorldgenOverride.cpp
     persistence/async_saved_world_catalog_test.cpp
     persistence/saved_world_catalog_responsiveness_test.cpp

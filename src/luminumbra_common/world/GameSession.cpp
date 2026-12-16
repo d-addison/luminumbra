@@ -94,6 +94,7 @@
 #include "../systems/FireSpreadSystem.h"   // Fire propagation.
 #include "../systems/FoliageRegistryStage.h"
 #include "../systems/IrrigationSystem.h" // Soil-moisture irrigation.
+#include "../systems/PhysicsSweepGather.h"
 #include "../systems/PhysicsSystem.h"
 #include "../systems/PlantCoarse.h"
 #include "../systems/PlantDiseaseSystem.h" // Plant disease propagation.
@@ -287,21 +288,29 @@ void RemoveCreatureAvatar(Luminumbra::world::GameSession& session,
             registry.get<Luminumbra::Components::CreaturePhysicsComponent>(entity).avatar_index);
     }
 }
-void StepCreatureAvatars(entt::registry& registry,
+// `excluded` (ascending) lists creatures a body step owns: they are neither
+// released, steered nor written back here, but the avatar pool still steps once.
+bool StepCreatureAvatars(entt::registry& registry,
                          Luminumbra::Systems::PhysicsSystem& physics,
                          const luminumbra::ai::CreatureTickAdmission* admission,
+                         std::span<const entt::entity> excluded,
                          float dt) {
     namespace Comp = Luminumbra::Components;
     auto view = registry.view<Comp::CreaturePhysicsComponent,
                               Comp::CreatureComponent,
                               Comp::TransformComponent>();
     if (view.begin() == view.end()) {
-        return;
+        return false;
     }
     std::vector<entt::entity> entities(view.begin(), view.end());
     std::sort(entities.begin(), entities.end(), [](entt::entity a, entt::entity b) {
         return entt::to_integral(a) < entt::to_integral(b);
     });
+    if (!excluded.empty()) {
+        std::erase_if(entities, [excluded](entt::entity entity) {
+            return std::find(excluded.begin(), excluded.end(), entity) != excluded.end();
+        });
+    }
     // Release all resuming capsules before any new freeze can consume their
     // slots. Both passes visit only the participating physics creatures.
     for (auto entity : entities) {
@@ -333,6 +342,7 @@ void StepCreatureAvatars(entt::registry& registry,
             physics.get_avatar_position(motor.avatar_index);
         registry.patch<Comp::TransformComponent>(entity);
     }
+    return true;
 }
 } // namespace
 
@@ -2825,11 +2835,24 @@ std::uint32_t GameSession::TickSimulation(double frame_dt, bool defer_water_auth
                     // transform. Gated on a physics system + at least one physics creature, so
                     // the canonical roster (none) keeps world_hash byte-identical.
                     if (m_physicsSystem) {
-                        StepCreatureAvatars(m_registry,
-                                            *m_physicsSystem,
-                                            creature_admission,
-                                            static_cast<float>(m_simulationClock.fixed_dt()));
+                        std::vector<entt::entity> body_owned;
+                        for (const BodyParticipant& participant : m_bodyParticipants) {
+                            if (participant.entity != entt::null) {
+                                body_owned.push_back(participant.entity);
+                            }
+                        }
+                        if (StepCreatureAvatars(m_registry,
+                                                *m_physicsSystem,
+                                                creature_admission,
+                                                body_owned,
+                                                static_cast<float>(m_simulationClock.fixed_dt()))) {
+                            ++m_bodyTrace.creature_avatar_updates;
+                        }
                     }
+
+                    // The shared body step: the same dispatch the creature-free branch below
+                    // runs, here after every wish is blended and before mating resolves.
+                    StepBodyRoster(current_tick, creature_admission);
 
                     // 2e-mate: SEXUAL reproduction, phase B (after the pair has moved together via
                     // the bridge). Ready adjacent opposite-sex pairs accumulate courtship; once a
@@ -2854,6 +2877,10 @@ std::uint32_t GameSession::TickSimulation(double frame_dt, bool defer_water_auth
                         LUMINUMBRA_CORE_INFO(
                             ": {} offspring born (sexual) at tick {}", repro.born, current_tick);
                     }
+                } else if (!m_bodyRoster.empty()) {
+                    // A world with no creatures still steps its bodies: an empty creature
+                    // view must not skip the dispatch.
+                    StepBodyRoster(current_tick, creature_admission);
                 }
             }
 
@@ -5138,15 +5165,22 @@ void GameSession::StepHostPhysics() {
         // Creature avatars are stepped by their admitted consumer below.
         const auto fixed_dt = static_cast<float>(m_simulationClock.fixed_dt());
         m_physicsSystem->update(fixed_dt);
+        ++m_bodyTrace.rigid_updates;
         const auto physics_creatures = m_registry.view<Components::CreaturePhysicsComponent,
                                                        Components::CreatureComponent,
                                                        Components::TransformComponent>();
         if (physics_creatures.begin() == physics_creatures.end()) {
             m_physicsSystem->update_avatars(fixed_dt);
+            ++m_bodyTrace.avatar_updates;
         }
     }
 }
 bool GameSession::PrepareSimulationCollisions(std::uint64_t tick) {
+    // The roster's collision view is reserved here, before either host spends work;
+    // a refusal leaves the tick unconsumed exactly like a refused legacy barrier.
+    return PrepareLegacySimulationCollisions(tick) && PrepareBodyRosterView(tick);
+}
+bool GameSession::PrepareLegacySimulationCollisions(std::uint64_t tick) {
     if (!m_activeRegionsEnabled) {
         return true;
     }
@@ -5350,6 +5384,247 @@ const body::MediumView* GameSession::BodyMediumView() const {
         return nullptr;
     }
     return &m_bodyView->medium;
+}
+
+namespace {
+
+Vec3 MillimetresToMetres(const std::array<std::int64_t, 3>& mm) {
+    return Vec3(static_cast<float>(static_cast<double>(mm[0]) / 1000.0),
+                static_cast<float>(static_cast<double>(mm[1]) / 1000.0),
+                static_cast<float>(static_cast<double>(mm[2]) / 1000.0));
+}
+
+constexpr std::int64_t kBodyGatherMarginMm = 250;
+
+} // namespace
+
+const GameSession::BodyParticipant*
+GameSession::FindBodyParticipant(const body::BodyKey& key) const {
+    for (const BodyParticipant& participant : m_bodyParticipants) {
+        if (participant.key == key) {
+            return &participant;
+        }
+    }
+    return nullptr;
+}
+
+bool GameSession::AddBodyParticipant(body::BodyEntry entry, entt::entity entity) {
+    namespace Comp = Luminumbra::Components;
+    if (!m_physicsSystem) {
+        return false;
+    }
+    const body::BodyState& state = entry.ledger.state();
+    const body::BodyKey key = state.key;
+    std::uint32_t slot = entry.host_slot;
+    if (entity != entt::null) {
+        if (!m_registry.valid(entity) || !m_registry.all_of<Comp::TransformComponent>(entity)) {
+            return false;
+        }
+        if (const auto* motor = m_registry.try_get<Comp::CreaturePhysicsComponent>(entity)) {
+            slot = static_cast<std::uint32_t>(motor->avatar_index);
+        }
+    }
+    if (slot != body::kNoHostSlot && slot >= m_physicsSystem->avatar_character_slot_count()) {
+        return false;
+    }
+    for (const BodyParticipant& other : m_bodyParticipants) {
+        if (other.key == key || (entity != entt::null && other.entity == entity) ||
+            (slot != body::kNoHostSlot && other.slot == slot)) {
+            return false;
+        }
+    }
+    const Vec3 feet = MillimetresToMetres(state.position_mm);
+    entry.host_slot = slot;
+    if (!m_bodyRoster.Add(std::move(entry))) {
+        return false;
+    }
+    m_bodyParticipants.push_back({key, entity, slot});
+    if (slot != body::kNoHostSlot) {
+        // Persistent: every legacy writer skips a frozen character, in every host mode.
+        m_physicsSystem->set_avatar_frozen(slot, true, feet);
+    }
+    if (entity != entt::null &&
+        m_registry.all_of<luminumbra::animation::AnimationPlayerComponent>(entity)) {
+        m_registry.emplace_or_replace<luminumbra::animation::BodyOwnedPoseTag>(entity);
+    }
+    return true;
+}
+
+bool GameSession::RemoveBodyParticipant(const body::BodyKey& key) {
+    const auto it = std::find_if(m_bodyParticipants.begin(),
+                                 m_bodyParticipants.end(),
+                                 [&](const BodyParticipant& p) { return p.key == key; });
+    if (it == m_bodyParticipants.end()) {
+        return false;
+    }
+    const BodyParticipant participant = *it;
+    const body::BodyEntry* entry = m_bodyRoster.Find(key);
+    const Vec3 feet = entry ? MillimetresToMetres(entry->ledger.state().position_mm) : Vec3(0.0f);
+    m_bodyParticipants.erase(it);
+    m_bodyRoster.Remove(key);
+    if (participant.slot != body::kNoHostSlot && m_physicsSystem) {
+        m_physicsSystem->set_avatar_frozen(participant.slot, false, feet);
+    }
+    if (participant.entity != entt::null && m_registry.valid(participant.entity)) {
+        m_registry.remove<luminumbra::animation::BodyOwnedPoseTag>(participant.entity);
+    }
+    return true;
+}
+
+bool GameSession::QueueBodyImpulse(const body::BodyKey& key,
+                                   const std::array<std::int32_t, 3>& delta_mm_s,
+                                   std::uint64_t produced_tick) {
+    body::BodyEntry* entry = m_bodyRoster.Find(key);
+    if (entry == nullptr) {
+        return false;
+    }
+    body::BodyImpulse impulse;
+    impulse.tick = produced_tick;
+    impulse.delta_mm_s = delta_mm_s;
+    entry->pending.push_back(impulse);
+    return true;
+}
+
+std::optional<GameSession::BodyMotionSample>
+GameSession::BodyParticipantMotion(const body::BodyKey& key) const {
+    const body::BodyEntry* entry = m_bodyRoster.Find(key);
+    if (entry == nullptr) {
+        return std::nullopt;
+    }
+    const body::BodyState& state = entry->ledger.state();
+    BodyMotionSample sample;
+    sample.position = MillimetresToMetres(state.position_mm);
+    sample.velocity = Vec3(static_cast<float>(state.velocity_mm_s[0]) / 1000.0f,
+                           static_cast<float>(state.velocity_mm_s[1]) / 1000.0f,
+                           static_cast<float>(state.velocity_mm_s[2]) / 1000.0f);
+    return sample;
+}
+
+bool GameSession::PrepareBodyRosterView(std::uint64_t tick) {
+    m_bodyViewOwners.clear();
+    if (m_bodyRoster.empty()) {
+        return true;
+    }
+    const auto order = m_bodyRoster.SortedIndices();
+    std::vector<body::OwnerRequest> owners;
+    owners.reserve(order.size());
+    for (const std::size_t index : order) {
+        const body::BodyState& state = m_bodyRoster.entries()[index].ledger.state();
+        owners.push_back(
+            {static_cast<body::OwnerToken>(owners.size()), MillimetresToMetres(state.position_mm)});
+        m_bodyViewOwners.push_back(state.key);
+    }
+    if (!ReserveBodyView(tick, owners).ok()) {
+        m_bodyViewOwners.clear();
+        return false;
+    }
+    return true;
+}
+
+void GameSession::StepBodyRoster(std::uint64_t tick,
+                                 const luminumbra::ai::CreatureTickAdmission* admission) {
+    if (m_bodyRoster.empty()) {
+        return;
+    }
+    ++m_bodyTrace.dispatches;
+    const auto dt = m_simulationClock.fixed_dt();
+    // The read point: the rigid step has run, so the explicit solids freeze now.
+    const body::PreparedCollisionView* view = nullptr;
+    if (FreezeBodyView() == body::Refusal::None) {
+        view = BodyCollisionView();
+    }
+    if (view == nullptr || !view->frozen || view->tick != tick || !m_physicsSystem) {
+        ++m_bodyTrace.view_unavailable;
+        m_lastBodyStep = {};
+        return;
+    }
+    const body::CollisionLease lease = m_bodyView->lease;
+
+    body::StepHooks hooks;
+    hooks.eligible = [&](const body::BodyKey& key) {
+        const auto owner = std::find(m_bodyViewOwners.begin(), m_bodyViewOwners.end(), key);
+        if (owner == m_bodyViewOwners.end()) {
+            return false;
+        }
+        const auto index = static_cast<std::size_t>(owner - m_bodyViewOwners.begin());
+        if (index >= view->owner_count || view->owners[index].token != index ||
+            view->owners[index].state != body::OwnerState::Covered) {
+            return false;
+        }
+        const BodyParticipant* participant = FindBodyParticipant(key);
+        if (participant != nullptr && participant->entity != entt::null) {
+            return m_registry.valid(participant->entity) &&
+                   (!admission || admission->Allows(participant->entity));
+        }
+        return true;
+    };
+    hooks.candidates = [&](const body::BodyKey& key,
+                           const body::BodyState& proposed,
+                           body::CandidateSet& set,
+                           body::WorkBudget& budget) {
+        const body::BodyEntry* entry = m_bodyRoster.Find(key);
+        if (entry == nullptr) {
+            return body::SweepFault::UnknownGeometry;
+        }
+        const body::PathBox box = body::PathBoxOf(proposed, entry->shapes, kBodyGatherMarginMm);
+        body::GatherBox gather;
+        gather.min = MillimetresToMetres(box.min_mm);
+        gather.max = MillimetresToMetres(box.max_mm);
+        return Systems::gather_sweep_candidates(*m_physicsSystem, lease, gather, set, budget);
+    };
+    hooks.pose = [&](const body::BodyKey& key,
+                     const body::BodyState& state,
+                     body::PoseBoundary boundary) {
+        const BodyParticipant* participant = FindBodyParticipant(key);
+        if (participant != nullptr && participant->entity != entt::null) {
+            const std::uint64_t pose =
+                boundary == body::PoseBoundary::Begin
+                    ? luminumbra::animation::BodyOwnedPoseChecksum(m_registry, participant->entity)
+                    : luminumbra::animation::BodyOwnedPosePreview(
+                          m_registry, participant->entity, dt);
+            if (pose != 0) {
+                return pose;
+            }
+        }
+        return body::DefaultPoseDigest(key, state, boundary);
+    };
+
+    m_lastBodyStep = body::StepBodies(m_bodyRoster, tick, hooks);
+    switch (m_lastBodyStep.status) {
+        case body::StepStatus::Idle:
+            ++m_bodyTrace.idle_steps;
+            return;
+        case body::StepStatus::Refused:
+            ++m_bodyTrace.refused_steps;
+            return;
+        case body::StepStatus::Published:
+            break;
+    }
+    ++m_bodyTrace.published_steps;
+    m_bodyTrace.publication_hash =
+        (m_bodyTrace.publication_hash ^ body::HashPublications(m_lastBodyStep.published)) *
+        1099511628211ull;
+    // One settled commit, mirrored once per body in key order.
+    for (const body::BodyPublication& publication : m_lastBodyStep.published) {
+        const BodyParticipant* participant = FindBodyParticipant(publication.key);
+        if (participant == nullptr) {
+            continue;
+        }
+        const Vec3 feet = MillimetresToMetres(publication.anchor_mm);
+        if (participant->slot != body::kNoHostSlot) {
+            m_physicsSystem->set_avatar_frozen(participant->slot, true, feet);
+        }
+        if (participant->entity == entt::null || !m_registry.valid(participant->entity)) {
+            continue;
+        }
+        m_registry.get<Luminumbra::Components::TransformComponent>(participant->entity).position =
+            feet;
+        m_registry.patch<Luminumbra::Components::TransformComponent>(participant->entity);
+        if (m_registry.all_of<luminumbra::animation::BodyOwnedPoseTag>(participant->entity)) {
+            luminumbra::animation::SampleBodyOwnedPose(m_registry, participant->entity, dt);
+            ++m_bodyTrace.pose_samples;
+        }
+    }
 }
 
 std::optional<Vec3> GameSession::DefaultSimulationSmokeAnchor() const {
