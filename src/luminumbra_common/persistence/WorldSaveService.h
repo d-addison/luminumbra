@@ -34,7 +34,21 @@ namespace Luminumbra::Ecs {
 struct EntityRegistrySnapshot;
 }
 
+namespace Luminumbra::Containers {
+struct ContainerSnapshot;
+}
+
 namespace Luminumbra::Persistence {
+
+// Container identities share the regional persistent id space with ground objects, persistent
+// plants and creatures, so a regional world admits them the way it admits plant and creature
+// identities: each id must be below the ledger's next_persistent_id and unused by every other
+// shared identity. Returns the "Corrupt container authority:" refusal, or empty when admitted.
+std::string ValidateContainerIdentities(const Containers::ContainerSnapshot& containers,
+                                        const world::ActiveRegionLedger& ledger,
+                                        const world::GroundObjectStore& ground,
+                                        const Ecs::EntityRegistrySnapshot& plants,
+                                        const luminumbra::ai::CreatureSnapshot& creatures);
 
 // Admission shared by legacy migration, regional resolution and terrain-less reads.
 // Active grids must be complete; dormant grids may retain bounded integer truth.

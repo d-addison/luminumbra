@@ -1009,8 +1009,10 @@ private:
         return persistent ? &m_activeRegionLedger : nullptr;
     }
     // Serializes container state for a save; `remove` marks a stale member to delete.
-    bool
-    PrepareContainerSave(const std::filesystem::path& save_dir, std::string& bytes, bool& remove);
+    bool PrepareContainerSave(const std::filesystem::path& save_dir,
+                              const Ecs::EntityRegistrySnapshot& plants,
+                              std::string& bytes,
+                              bool& remove);
     bool PrepareCreatureSave(const std::filesystem::path& save_dir,
                              const Ecs::EntityRegistrySnapshot& plants,
                              std::string& bytes,

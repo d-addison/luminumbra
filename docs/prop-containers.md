@@ -111,6 +111,17 @@ without installed tables is refused too, rather than dropped. A successful load
 replaces the live identity-bearing containers, so containers absent from the
 save are destroyed.
 
+In an active-region world, container ids share the ledger's persistent id space
+with ground objects, persistent plants and creatures, and are admitted the same
+way: an id at or beyond the ledger's `next_persistent_id`, or one already held
+by another shared identity, refuses the open with `Corrupt container
+authority: duplicate or unallocated container ID.` and leaves the live world
+unchanged. The save service runs the check for any save that carries a regional
+ledger, and a regional session also runs it against its own ledger. A regional
+save refuses to publish such ids in the first place. Worlds without active
+regions have no allocator, so their container ids are only required to be
+unique, nonzero and ascending.
+
 A world with no containers writes no member, so existing saves and the
 zero-container world hash goldens are unchanged.
 

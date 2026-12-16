@@ -6577,6 +6577,7 @@ bool GameSession::PrepareCreatureSave(const std::filesystem::path& save_dir,
 }
 
 bool GameSession::PrepareContainerSave(const std::filesystem::path& save_dir,
+                                       const Ecs::EntityRegistrySnapshot& plants,
                                        std::string& bytes,
                                        bool& remove) {
     try {
@@ -6597,6 +6598,18 @@ bool GameSession::PrepareContainerSave(const std::filesystem::path& save_dir,
                                                    checked,
                                                    error)) {
                 LUMINUMBRA_CORE_ERROR("Container save refused: {}", error);
+                return false;
+            }
+        }
+        if (m_activeRegionsEnabled) {
+            // The save must not publish identities its own load would refuse.
+            const auto creatures = m_creatureOwners.empty()
+                                       ? luminumbra::ai::CreatureSnapshot{}
+                                       : luminumbra::ai::BuildCreatureSnapshot(m_registry);
+            const std::string refusal = Persistence::ValidateContainerIdentities(
+                snapshot, m_activeRegionLedger, m_groundObjects, plants, creatures);
+            if (!refusal.empty()) {
+                LUMINUMBRA_CORE_ERROR("Container save refused: {}", refusal);
                 return false;
             }
         }
@@ -6760,7 +6773,7 @@ bool GameSession::SaveWorldStateToImpl(const std::filesystem::path& save_dir,
             return false;
         std::string container_bytes;
         bool remove_containers = false;
-        if (!PrepareContainerSave(save_dir, container_bytes, remove_containers))
+        if (!PrepareContainerSave(save_dir, plant_snapshot, container_bytes, remove_containers))
             return false;
 
         const auto acknowledge =
@@ -7248,6 +7261,7 @@ bool GameSession::ReadPreparedWorldState(
                               error.find("Saved-input admission refused:") == 0 ||
                               error.find("Corrupt regional energy record:") == 0 ||
                               error.find("Corrupt creature authority:") == 0 ||
+                              error.find("Corrupt container authority:") == 0 ||
                               error.find(luminumbra::ai::kCreaturePath) != std::string::npos ||
                               error.find("Corrupt plant authority:") == 0;
         for (const std::string& diagnostic : errors)
@@ -7401,6 +7415,19 @@ bool GameSession::ReadPreparedWorldState(
                                                detail)) {
             error = "Saved-input admission refused: " + detail;
             return false;
+        }
+        // A regional session draws container ids from its ledger, so they are admitted against it
+        // even when the save carried no ledger of its own (the save service checked the rest).
+        if (state.ledger) {
+            auto refusal = Persistence::ValidateContainerIdentities(state.containers,
+                                                                    *state.ledger,
+                                                                    state.ground_objects,
+                                                                    state.plants,
+                                                                    state.creatures);
+            if (!refusal.empty()) {
+                error = std::move(refusal);
+                return false;
+            }
         }
         state.input_refused = false;
     }

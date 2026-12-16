@@ -54,8 +54,11 @@ struct ContainerSnapshot {
 // Framing-only check of a present save member (no definition or item tables): magic, bounds,
 // checksum, ordering, field ranges and no trailing bytes. An empty member is refused because a
 // world without containers writes none. Used by the snapshot-index digest before the session
-// validates the records against its tables.
-[[nodiscard]] bool ValidateContainerMemberFraming(std::string_view bytes, std::string& error);
+// validates the records against its tables. `decoded`, when set, receives the table-free records
+// on success so callers can admit their identities without the tables.
+[[nodiscard]] bool ValidateContainerMemberFraming(std::string_view bytes,
+                                                  std::string& error,
+                                                  ContainerSnapshot* decoded = nullptr);
 
 // The definition and item tables a session validates container state against. Immutable once
 // shared; the game (or a test fixture) fills them before the session opens a world.

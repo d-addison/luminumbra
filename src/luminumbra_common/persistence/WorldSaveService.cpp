@@ -10334,7 +10334,47 @@ WorldSaveService::chunk_save_acknowledgement(const std::vector<std::shared_ptr<C
     };
 }
 
+std::string ValidateContainerIdentities(const Containers::ContainerSnapshot& containers,
+                                        const world::ActiveRegionLedger& ledger,
+                                        const world::GroundObjectStore& ground,
+                                        const Ecs::EntityRegistrySnapshot& plants,
+                                        const luminumbra::ai::CreatureSnapshot& creatures) {
+    std::set<std::uint64_t> ids;
+    for (const auto& [id, object] : ground.objects())
+        ids.insert(id);
+    // Legacy plant entity ids are runtime handles, not shared persistent identities.
+    if (plants.persistent_identity) {
+        for (const auto& plant : plants.entities)
+            ids.insert(plant.entity_id);
+    }
+    for (const auto& creature : creatures.entities)
+        ids.insert(creature.id);
+    for (const auto& record : containers.containers) {
+        if (record.id >= ledger.next_persistent_id() || !ids.insert(record.id).second)
+            return "Corrupt container authority: duplicate or unallocated container ID.";
+    }
+    return {};
+}
+
 namespace {
+// Reads the framing of a regional world's container member and admits its identities against
+// the loaded region, ground, plant and creature authority. Returns the refusal, or an empty
+// string when valid; definition and item tables are checked when the session opens the world.
+std::string LoadSavedContainerIdentities(const SavedInputFile& input,
+                                         const world::ActiveRegionLedger& ledger,
+                                         const world::GroundObjectStore& ground,
+                                         const Ecs::EntityRegistrySnapshot& plants,
+                                         const luminumbra::ai::CreatureSnapshot& roster,
+                                         const std::stop_token& stop) {
+    std::string bytes, error;
+    Containers::ContainerSnapshot containers;
+    if (!input.read(bytes, Containers::kMaxPersistedBytes, stop))
+        return "Corrupt container authority: unreadable container state.";
+    if (!Containers::ValidateContainerMemberFraming(bytes, error, &containers))
+        return "Corrupt container authority: " + error;
+    return ValidateContainerIdentities(containers, ledger, ground, plants, roster);
+}
+
 // Reads and validates the saved creature roster against the loaded region,
 // ground and plant authority. Returns the refusal, or an empty string when valid.
 std::string LoadSavedCreatureRoster(const SavedInputFile& input,
@@ -10674,10 +10714,16 @@ bool WorldSaveService::load_world_impl(WorldStreamingState& state,
             if (!load_plant_entities(plants, save_dir, &errors, stop))
                 return reject("");
             const SavedInputFile creature_input(save_dir / luminumbra::ai::kCreaturePath);
-            if (plants.persistent_identity || !creature_input.missing()) {
+            const SavedInputFile container_input(save_dir / Containers::kContainerStatePath);
+            const bool shared_identities = plants.persistent_identity || !creature_input.missing();
+            // Only a regional world draws container ids from the ledger's allocator.
+            const bool regional_containers =
+                !container_input.missing() &&
+                PublicationFilesystem::exists(active_regions_path(save_dir));
+            if (shared_identities || regional_containers) {
                 if (!indexed && !creature_input.missing())
                     return reject("Corrupt creature authority: missing snapshot index.");
-                if (!indexed)
+                if (!indexed && shared_identities)
                     return reject(
                         "Corrupt plant authority: identity map requires a snapshot index.");
                 world::GroundObjectStore ground;
@@ -10693,6 +10739,12 @@ bool WorldSaveService::load_world_impl(WorldStreamingState& state,
                         creature_input, ledger, ground, plants, stop, roster);
                     if (!creature_error.empty())
                         return reject(creature_error);
+                }
+                if (regional_containers) {
+                    const std::string container_error = LoadSavedContainerIdentities(
+                        container_input, ledger, ground, plants, roster, stop);
+                    if (!container_error.empty())
+                        return reject(container_error);
                 }
             }
         }
