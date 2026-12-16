@@ -2037,9 +2037,11 @@ TEST_P(SavedWorldPresetTest, UnmarkedLegacySaveUsesFrozenPresetAndEmbedsItOnResa
                   historical);
     const auto save = Root().path() / "worlds/saves/legacy";
     fs::create_directories(save);
-    WriteSavedPresetTestJson(
-        save / "world_info.json",
-        {{"container_version", 2}, {"terrainGenerationRevision", 1}, {"worldType", "default"}});
+    WriteSavedPresetTestJson(save / "world_info.json",
+                             {{"container_version", 2},
+                              {"terrainGenerationRevision", 1},
+                              {"authorityRulesRevision", 20},
+                              {"worldType", "default"}});
     ASSERT_TRUE(Luminumbra::Test::PublishIndexedSave(save, [] { return true; }));
     const auto before = SavedPresetTestDiskBytes(Root().path());
     const auto inspected = P::InspectSavedWorld(Root().path(), "legacy");
@@ -4304,6 +4306,7 @@ TEST(GameSessionHeadlessWorldTest, ExplicitlyDisabledKeepsLegacyMetadataBytesAnd
         {"terrainMesherRevision", 1},
         {"renderCalendar", WorldClock(0, Luminumbra::world::WorldCalendar{}).calendar_metadata()},
         {"terrainGenerationRevision", 1},
+        {"authorityRulesRevision", 20},
         {"presetFormat", 1},
         {"presetIdentity",
          P::StableChecksum(
@@ -5403,17 +5406,17 @@ TEST(GameSessionHeadlessWorldTest, QueuedRegionWorkRefusesSaveUntilTickCompletes
     EXPECT_EQ(SessionWorldHash(loaded), SessionWorldHash(session));
 }
 
-TEST(GameSessionHeadlessWorldTest, DormantEvictionProfileDoesNotAffectDisabledRegions) {
+TEST(GameSessionHeadlessWorldTest, DisabledRegionsKeepLegacyScheduling) {
     const HeadlessRoot root;
     JobSystem jobs;
     jobs.startup(1);
     GameSession session;
-    GameSession candidate(GameSession::AuthorityProfileOptions{.residency_free_eviction = true},
-                          GameSession::AuthorityProfileTestOnly{});
+    GameSession candidate(kLegacyCadenceProfile, GameSession::AuthorityProfileTestOnly{});
     for (auto* current : {&session, &candidate}) {
         current->SetRootPath(root.root_string());
         current->SetJobSystem(&jobs);
         current->SetActiveRegionsEnabled(false);
+        EXPECT_FALSE(current->CaptureWorldPreparationOptions().regional_water);
         ASSERT_TRUE(current->CreateTransientWorld("Disabled regions", "1337", "default"));
     }
     EXPECT_EQ(SessionWorldHash(session), SessionWorldHash(candidate));
@@ -5604,136 +5607,102 @@ void AddIdleRetentionStormExpectation(const GameSession& session,
     ASSERT_TRUE(expected_fields.set_weather_age(kIdleRetentionStormOwner, 0));
 }
 
-TEST(GameSessionHeadlessWorldTest, IdleRetentionMatchesWorkAndAllResidentOwnership) {
-    using Luminumbra::world::ActiveRegionLedger;
-    using Luminumbra::world::RegionKey;
-    using Luminumbra::world::RegionWork;
-    using Luminumbra::world::WorldClock;
+TEST(GameSessionHeadlessWorldTest, DefaultRegionsEvictPristineHistoryAndReopenParkedVoxelEdit) {
     const HeadlessRoot root;
     JobSystem jobs;
     jobs.startup(1);
-    GameSession session;
-    session.SetRootPath(root.root_string());
-    session.SetJobSystem(&jobs);
-    session.SetActiveRegionsEnabled(true);
-    // This oracle pins the procedural storm at the original (8,8) anchor.
-    const auto storm_preset = ReadClockTestFile(fs::path(LUMINUMBRA_SOURCE_ROOT) /
-                                                "test/fixtures/worldgen/default-rev8.json");
-    ASSERT_TRUE(session.CreateWorld("Idle retention", "1337", "default", &storm_preset));
+    GameSession session, reopened;
+    luminumbra::core::SystemConfig config;
+    std::string error;
+    ASSERT_TRUE(luminumbra::core::SystemConfig::TryLoadFromFile(
+        fs::path(LUMINUMBRA_SOURCE_ROOT) / "data/common/systems.json", config, error))
+        << error;
+    for (auto* current : {&session, &reopened}) {
+        current->SetRootPath(root.root_string());
+        current->SetJobSystem(&jobs);
+        current->ApplySystemConfig(config);
+        const auto options = current->CaptureWorldPreparationOptions();
+        ASSERT_TRUE(options.active_regions);
+        ASSERT_TRUE(options.regional_water);
+    }
+    ASSERT_TRUE(session.CreateWorld("Default retention", "1337", "default"));
+    const auto save = session.GetWorldSaveDir();
     ASSERT_TRUE(session.SaveWorldState());
 
-    const RegionKey pending{40, -40}, duplicate{41, -40}, zero_count{42, -40};
-    const RegionKey resident{43, -40}, pristine{44, -40}, unowned{45, -40};
-    const RegionKey loading{46, -40}, pristine_loading{47, -40};
-    const std::array keys{
-        pending, duplicate, zero_count, resident, pristine, unowned, loading, pristine_loading};
+    // Stage two equally old records one tick short of retention. Only the
+    // second will receive a real terrain edit, then lose its streamed chunk.
+    const RegionKey pristine{11, -10}, edited{10, -10};
     ActiveRegionLedger staged;
     staged.set_local_anchor(session.GetMetadata().spawnPoint);
-    for (const auto key : keys) {
+    for (const auto key : {pristine, edited}) {
         staged.pin(key, true, WorldClock{});
         staged.pin(key, false, WorldClock{});
     }
-    // Stage just before retention without advancing thousands of simulation ticks.
     const WorldClock before_idle(ActiveRegionLedger::kIdleEvictionTicks - 1);
     staged.schedule(before_idle, std::span<const Luminumbra::Vec3>{});
-    const auto save = session.GetWorldSaveDir();
     auto metadata = nlohmann::json::parse(ReadClockTestFile(save / "world_info.json"));
     before_idle.write_metadata(metadata);
     ASSERT_TRUE(
         P::WorldSaveService::save_metadata_and_active_regions(metadata.dump(), staged, save));
     ASSERT_TRUE(session.LoadWorldStateFrom(save)) << session.GetWorldOpenError();
-    ASSERT_EQ(session.GetActiveRegionLedger().records().size(), keys.size());
-    session.GetWorldSystem()->debug_set_waterfall_crest_columns({});
-    session.SetReplicatedSimulationAnchors({});
+    auto* world = session.GetWorldSystem();
+    const Luminumbra::IVec3 coords(320, 0, -320);
+    const auto chunk = std::make_shared<Luminumbra::Chunk>(coords);
+    chunk->set_state(Luminumbra::ChunkState::Idle);
+    chunk->sdf_data.assign(std::size_t{17} * 17 * 17, 1.0f);
+    chunk->mark_sdf_generated_current_params();
+    ASSERT_TRUE(world->adopt_streamed_chunk(chunk));
+    ASSERT_GT(world->EditTerrainVoxel({5128, 8, -5112}, 1, true, nullptr), 0);
+    const auto sdf = chunk->sdf_data;
+    ASSERT_TRUE(session.GetActiveRegionLedger().records().at(edited).edited);
+    world->debug_set_streaming_radius_cap(1);
+    // SHIELD only considers eviction at its periodic activation boundary.
+    int frames = 0;
+    do {
+        world->update(session.GetRegistry(),
+                      session.GetMetadata().spawnPoint,
+                      session.GetPhysicsSystem(),
+                      false);
+        world->wait_for_streaming_jobs();
+    } while (++frames < world->get_last_streaming_budget_stats().update_interval_frames);
+    ASSERT_FALSE(world->find_streamed_chunk(coords));
+    ASSERT_EQ(world->find_authoritative_chunk(coords), chunk);
 
-    for (const auto key : {resident, pristine, loading, pristine_loading}) {
-        auto chunk =
-            std::make_shared<Luminumbra::Chunk>(Luminumbra::IVec3(key.x * 32, 0, key.z * 32));
-        chunk->set_state(key == loading || key == pristine_loading ? Luminumbra::ChunkState::Loading
-                                                                   : Luminumbra::ChunkState::Idle);
-        chunk->heightmap_data = {8.0f};
-        if (key == resident || key == loading)
-            chunk->mark_voxel_data_dirty();
-        ASSERT_TRUE(session.GetWorldSystem()->adopt_streamed_chunk(chunk));
-        // Adoption settles populated Loading chunks; explicitly exercise an in-flight resident.
-        if (key == loading || key == pristine_loading)
-            chunk->set_state(Luminumbra::ChunkState::Loading);
-        // Residency protects the record regardless of provenance or lifecycle state.
-        ASSERT_FALSE(session.GetActiveRegionLedger().records().at(key).edited);
-    }
-    const std::array work{RegionWork{pending, 3, 0, 0, 0},
-                          RegionWork{duplicate, 1, 0, 0, 0},
-                          RegionWork{duplicate, 2, 0, 0, 0},
-                          RegionWork{zero_count, 0, 0, 0, 0},
-                          RegionWork{zero_count, 0, 0, 0, 0}};
-    for (const auto& entry : work)
-        session.RecordActiveRegionWork(entry);
-    auto expected = session.GetActiveRegionLedger();
-    const std::array owned_keys{
-        pending, duplicate, zero_count, resident, pristine, loading, pristine_loading};
-    const auto expected_schedule = expected.schedule(
-        WorldClock(ActiveRegionLedger::kIdleEvictionTicks),
-        std::span<const Luminumbra::Vec3>{},
-        work,
-        {},
-        [&owned_keys](RegionKey key) {
-            return std::find(owned_keys.begin(), owned_keys.end(), key) != owned_keys.end();
-        });
-    FieldPageState expected_fields;
-    ASSERT_NO_FATAL_FAILURE(AddIdleRetentionStormExpectation(session, expected, expected_fields));
-    PublishExpectedAmbientWork(expected,
-                               StepExpectedQuietAmbient(expected_fields,
-                                                        expected,
-                                                        expected_schedule.due,
-                                                        ActiveRegionLedger::kIdleEvictionTicks));
+    auto cache = std::make_shared<Luminumbra::Chunk>(Luminumbra::IVec3(352, 0, -320));
+    cache->set_state(Luminumbra::ChunkState::Idle);
+    cache->mark_sdf_generated_current_params();
+    ASSERT_TRUE(world->adopt_streamed_chunk(cache));
+    // Keep the 5x5 water ring inside one owner and away from the camera's
+    // pending terrain jobs. Replay the same explicit input after reopening.
+    const std::array anchors{Luminumbra::Vec3(168, 8, 168)};
+    ASSERT_TRUE(session.SetHostSimulationAnchors(anchors));
     const auto dt = session.GetSimulationClock().fixed_dt();
-    const auto ambient_storm = session.GetWeatherSystem()->StormCells().front();
     ASSERT_EQ(session.TickSimulation(dt), 1u);
     ASSERT_FALSE(session.GetRegionSchedulerFault());
-    EXPECT_EQ(session.GetRegionSchedule(), expected_schedule);
-    EXPECT_EQ(session.GetActiveRegionLedger().canonical_bytes(), expected.canonical_bytes());
-    EXPECT_EQ(session.GetActiveRegionLedger().encode(), expected.encode());
-    ASSERT_EQ(session.GetActiveRegionLedger().records().size(), owned_keys.size() + 1);
-    ASSERT_EQ(session.GetFieldPages().storms().size(), 1u);
-    EXPECT_EQ(session.GetFieldPages().storms().front().center_x,
-              std::bit_cast<std::uint32_t>(ambient_storm.center_world.x));
-    EXPECT_EQ(session.GetFieldPages().storms().front().center_z,
-              std::bit_cast<std::uint32_t>(ambient_storm.center_world.y));
-    EXPECT_EQ(session.GetFieldPages().storms().front().active_age, 89u);
-    for (const auto key : owned_keys) {
-        EXPECT_TRUE(session.GetActiveRegionLedger().records().contains(key));
+    EXPECT_GT(session.GetWaterSystem()->regional_work().total_cells, 0u);
+    EXPECT_EQ(session.GetRegionSchedule().evicted, std::vector<RegionKey>{pristine});
+    ASSERT_TRUE(session.SaveWorldState());
+    ASSERT_TRUE(reopened.LoadWorld(session.GetMetadata().worldId)) << reopened.GetWorldOpenError();
+    ASSERT_TRUE(reopened.SetHostSimulationAnchors(anchors));
+    const auto& records = reopened.GetActiveRegionLedger().records();
+    EXPECT_FALSE(records.contains(pristine));
+    ASSERT_TRUE(records.contains(edited));
+    EXPECT_TRUE(records.at(edited).edited);
+    EXPECT_EQ(records.at(edited).last_edit, before_idle.tick());
+    const auto restored = P::WorldSaveService::read_chunk(save, coords, true);
+    ASSERT_EQ(restored.status, P::WorldSaveService::ChunkReadStatus::Found) << restored.error;
+    ASSERT_TRUE(restored.chunk);
+    EXPECT_EQ(restored.chunk->sdf_data, sdf);
+    const auto live = reopened.GetWorldSystem()->find_authoritative_chunk(coords);
+    ASSERT_TRUE(live);
+    EXPECT_EQ(live->sdf_data, sdf);
+    EXPECT_EQ(SessionWorldHash(reopened), SessionWorldHash(session));
+    for (auto* current : {&session, &reopened}) {
+        ASSERT_EQ(current->TickSimulation(dt), 1u);
+        ASSERT_FALSE(current->GetRegionSchedulerFault());
     }
-    EXPECT_FALSE(session.GetActiveRegionLedger().records().contains(unowned));
-
-    // Newly activated ambient cells now retain their due owners after external work is consumed.
-    const auto next_schedule = expected.schedule(
-        WorldClock(ActiveRegionLedger::kIdleEvictionTicks + 1),
-        std::span<const Luminumbra::Vec3>{},
-        {},
-        {},
-        [&expected_fields, resident, pristine, loading, pristine_loading](RegionKey key) {
-            return expected_fields.owns_region(key) || key == resident || key == pristine ||
-                   key == loading || key == pristine_loading;
-        });
-    auto next_work = StepExpectedQuietAmbient(
-        expected_fields, expected, next_schedule.due, ActiveRegionLedger::kIdleEvictionTicks + 1);
-    // The adopted storm advances to age 90 and emits one strike into its own
-    // region. Both operations add work beyond the ambient cells and weather clock.
-    next_work[kIdleRetentionStormOwner] += 2;
-    PublishExpectedAmbientWork(expected, next_work);
-    ASSERT_EQ(session.TickSimulation(dt), 1u);
-    ASSERT_FALSE(session.GetRegionSchedulerFault());
-    EXPECT_EQ(session.GetRegionSchedule(), next_schedule);
-    EXPECT_EQ(session.GetActiveRegionLedger().canonical_bytes(), expected.canonical_bytes());
-    EXPECT_EQ(session.GetActiveRegionLedger().encode(), expected.encode());
-    ASSERT_EQ(session.GetActiveRegionLedger().records().size(), owned_keys.size() + 1);
-    ASSERT_EQ(session.GetFieldPages().storms().size(), 1u);
-    EXPECT_EQ(session.GetFieldPages().storms().front().active_age, 90u);
-    ASSERT_EQ(session.GetFieldPages().strikes().size(), 1u);
-    EXPECT_EQ(session.GetFieldPages().strikes().front().owner, kIdleRetentionStormOwner);
-    for (const auto key : owned_keys) {
-        EXPECT_TRUE(session.GetActiveRegionLedger().records().contains(key));
-    }
+    EXPECT_EQ(session.GetRegionSchedule(), reopened.GetRegionSchedule());
+    EXPECT_EQ(SessionWorldHash(reopened), SessionWorldHash(session));
 }
 
 TEST(GameSessionHeadlessWorldTest, IdleRetentionUsesWorkRegardlessOfStreamedResidency) {
@@ -5744,9 +5713,7 @@ TEST(GameSessionHeadlessWorldTest, IdleRetentionUsesWorkRegardlessOfStreamedResi
     const HeadlessRoot root;
     JobSystem jobs;
     jobs.startup(1);
-    const GameSession::AuthorityProfileOptions profile{.residency_free_eviction = true};
-    GameSession session(profile, GameSession::AuthorityProfileTestOnly{}),
-        peer(profile, GameSession::AuthorityProfileTestOnly{});
+    GameSession session, peer;
     for (auto* current : {&session, &peer}) {
         current->SetRootPath(root.root_string());
         current->SetJobSystem(&jobs);
@@ -5794,11 +5761,15 @@ TEST(GameSessionHeadlessWorldTest, IdleRetentionUsesWorkRegardlessOfStreamedResi
     for (auto* current : {&session, &peer}) {
         ASSERT_EQ(current->GetActiveRegionLedger().records().size(), keys.size());
         current->SetReplicatedSimulationAnchors({});
-        // A dormant runtime plant owns its region even without pending growth work.
+        current->GetWorldSystem()->debug_set_waterfall_crest_columns({});
+        // A dormant runtime plant owns its region even without pending growth work. It is a
+        // complete persistent plant so the plant authority hash can project it.
         auto& registry = current->GetRegistry();
         // Issue the identity after loading so the saved empty roster and ledger agree.
-        const auto plant =
-            ClockTestPlant(registry, {plant_owner.x * 32.0f + 8, 0, plant_owner.z * 32.0f + 8});
+        const auto plant = ClockTestPlant(registry,
+                                          Luminumbra::Vec3{(plant_owner.x + 0.5f) * 512.0f,
+                                                           64.0f,
+                                                           (plant_owner.z + 0.5f) * 512.0f});
         const auto plant_id = registry.get<C::SimulationIdentityComponent>(plant).id;
         registry.emplace<Luminumbra::Components::PlantRegionComponent>(
             plant,
@@ -8993,10 +8964,11 @@ TEST(GameSessionHeadlessWorldTest, ExhaustedGroundDespawnSequenceLatchesFaultWit
     EXPECT_EQ(loaded.GetGroundObjects().serialize(), objects);
     // The spawn used the last sequence; the despawn is refused instead of wrapping the cursor.
     EXPECT_EQ(CountTopic(seen, "ground.despawned"), 0u);
-    // A latched fault retires pending notifications, so nothing is captured or persisted.
+    // A latched fault cannot release the consumed sequence or erase the spawn.
     const auto pending = loaded.CaptureGroundNotifications();
-    EXPECT_EQ(pending.next_sequence, 0u);
-    EXPECT_TRUE(pending.events.empty());
+    EXPECT_EQ(pending.next_sequence, maximum);
+    ASSERT_EQ(pending.events.size(), 1u);
+    EXPECT_EQ(pending.events.front().topic, "ground.spawned");
     ASSERT_TRUE(loaded.SaveWorld());
 }
 
@@ -9635,9 +9607,13 @@ TEST(GameSessionHeadlessWorldTest, SavingPendingEventsDoesNotInvokeConsumers) {
     EnableSnapshotSession(loaded, root, jobs);
     ASSERT_TRUE(loaded.LoadWorld(session.GetMetadata().worldId));
     const auto pending = loaded.GetSimulationEventBus().pending_events();
-    ASSERT_EQ(pending.size(), 2u);
+    ASSERT_EQ(pending.size(), 3u);
     EXPECT_EQ(pending.front().topic, "ground.spawned");
     EXPECT_EQ(pending.front().tick, 0u);
+    EXPECT_EQ(pending[1].topic, "script.trigger");
+    EXPECT_EQ(pending[1].payload, "pending");
+    EXPECT_EQ(pending[1].tick, 10u);
+    EXPECT_EQ(pending[1].sequence, 1u);
     EXPECT_EQ(pending.back().topic, "ground.despawned");
     EXPECT_EQ(pending.back().tick, 3u);
     EXPECT_EQ(pending.back().lane, -1);
@@ -9716,7 +9692,11 @@ TEST(GameSessionHeadlessWorldTest, FaultedSessionSavesWithFutureNotificationsWit
     EXPECT_EQ(session.GetSimulationEventBus().pending_count(), pending);
     EnableSnapshotSession(loaded, root, jobs);
     ASSERT_TRUE(loaded.LoadWorld(session.GetMetadata().worldId));
-    EXPECT_EQ(loaded.GetSimulationEventBus().pending_count(), 0u);
+    EXPECT_EQ(loaded.GetSimulationEventBus().pending_count(), pending);
+    EXPECT_EQ(luminumbra::simulation::describe_event_order(
+                  loaded.GetSimulationEventBus().pending_events()),
+              luminumbra::simulation::describe_event_order(
+                  session.GetSimulationEventBus().pending_events()));
     EXPECT_EQ(SessionWorldHash(loaded), SessionWorldHash(session));
 }
 
@@ -10230,7 +10210,8 @@ void WriteSessionFieldInput(const GameSession& session,
     auto ledger = session.GetActiveRegionLedger();
     ledger.mark_edited(kFieldOwner, session.GetWorldClock());
     nlohmann::json metadata = {{"container_version", P::WorldSaveService::kContainerVersion},
-                               {"terrainGenerationRevision", 1}};
+                               {"terrainGenerationRevision", 1},
+                               {"authorityRulesRevision", 20}};
     session.GetWorldClock().write_metadata(metadata);
     // Field pages are indexed-envelope members, so the fixture is committed through a transaction.
     P::WorldSaveService::SaveFactsScope facts(directory);
@@ -10629,7 +10610,8 @@ void LoadScheduledFieldFixture(GameSession& session,
     const auto input = root.path() / "scheduled-field-input";
     fs::create_directories(input);
     nlohmann::json metadata = {{"container_version", P::WorldSaveService::kContainerVersion},
-                               {"terrainGenerationRevision", 1}};
+                               {"terrainGenerationRevision", 1},
+                               {"authorityRulesRevision", 20}};
     WorldClock(ledger.tick()).write_metadata(metadata);
     {
         P::WorldSaveService::SaveFactsScope facts(input);
@@ -10893,6 +10875,65 @@ void CheckSessionFieldOwnershipRetention() {
 }
 
 } // namespace
+
+TEST(GameSessionHeadlessWorldTest, GameHourStormKeepsDriftingAtLargeCoordinates) {
+    // A game-hour storm moves roughly 1e-4 m per tick, far below the float32 spacing at
+    // large world coordinates. The centre must still travel (issue 1582).
+    const HeadlessRoot root;
+    JobSystem jobs;
+    jobs.startup(1);
+    constexpr std::uint32_t kGameHourTicks = 432000;
+    constexpr int kTicks = 480;
+    for (const std::int32_t owner_index : {32, 128}) {
+        SCOPED_TRACE(owner_index);
+        GameSession session;
+        const RegionKey owner{owner_index, owner_index};
+        const float center = static_cast<float>(owner_index) * 512.0f + 256.0f;
+        FieldPageState fields;
+        ASSERT_TRUE(fields.activate_region(owner, 1337, 0));
+        const std::uint32_t active_age = 100;
+        ASSERT_TRUE(fields.replace_weather({{owner,
+                                             std::bit_cast<std::uint32_t>(center),
+                                             std::bit_cast<std::uint32_t>(center),
+                                             std::bit_cast<std::uint32_t>(1.0f / 1800.0f),
+                                             std::bit_cast<std::uint32_t>(1.0f / 1800.0f),
+                                             0,
+                                             1000,
+                                             kGameHourTicks,
+                                             23,
+                                             active_age}},
+                                           {},
+                                           {{owner, active_age}}));
+        const auto ledger = ScheduledFieldLedger(1114, {{owner, RegionState::Active}});
+        ASSERT_NO_FATAL_FAILURE(LoadScheduledFieldFixture(session, root, jobs, ledger, fields));
+        for (int tick = 0; tick < kTicks; ++tick) {
+            ASSERT_EQ(session.TickSimulation(session.GetSimulationClock().fixed_dt()), 1u);
+            ASSERT_FALSE(session.GetRegionSchedulerFault());
+        }
+        const auto& storms = session.GetFieldPages().storms();
+        ASSERT_EQ(storms.size(), 1u);
+        const auto& storm = storms.front();
+        ASSERT_GT(storm.active_age, active_age);
+        const float vx = std::bit_cast<float>(storm.velocity_x);
+        const float vz = std::bit_cast<float>(storm.velocity_z);
+        ASSERT_TRUE(vx != 0.0f || vz != 0.0f) << "precondition: the storm must sample wind";
+        const float x = std::bit_cast<float>(storm.center_x);
+        const float z = std::bit_cast<float>(storm.center_z);
+        EXPECT_TRUE(x != center || z != center) << "storm centre stalled";
+        // Travel tracks velocity * elapsed active age. Single-step dither is a Bernoulli draw
+        // per tick, so allow a wide band around the expected mean, but demand the right sign.
+        const double elapsed = static_cast<double>(storm.active_age - active_age);
+        const double ulp = static_cast<double>(std::nextafter(center, 1.0e30f)) - center;
+        const auto within_band = [ulp](double moved, double velocity, double ticks) {
+            const double expected = velocity * ticks / 30.0;
+            EXPECT_GE(moved * expected, 0.0) << "storm moved against its velocity";
+            EXPECT_LE(std::abs(moved), 2.5 * std::abs(expected) + 6.0 * ulp);
+            EXPECT_GE(std::abs(moved), 0.4 * std::abs(expected) - 6.0 * ulp);
+        };
+        within_band(static_cast<double>(x) - center, vx, elapsed);
+        within_band(static_cast<double>(z) - center, vz, elapsed);
+    }
+}
 
 TEST(GameSessionHeadlessWorldTest, FreshDueRegionCreatesAmbientAuthority) {
     const HeadlessRoot root;
@@ -14749,7 +14790,8 @@ void CheckLegacyEnergyCapacityAdmission(bool oversized) {
     const auto input = root.path() / "legacy-energy-capacity";
     fs::create_directories(input);
     nlohmann::json metadata = {{"container_version", P::WorldSaveService::kContainerVersion},
-                               {"terrainGenerationRevision", 1}};
+                               {"terrainGenerationRevision", 1},
+                               {"authorityRulesRevision", 20}};
     WorldClock(31).write_metadata(metadata);
     ASSERT_TRUE(
         P::WorldSaveService::write_file_durably(input / "world_info.json", metadata.dump()));
@@ -16668,8 +16710,11 @@ void CheckIndependentFoliageParticipant(bool complete) {
         const auto entity = session.GetRegistry().create();
         auto& registry = session.GetRegistry();
         auto& source = registry.ctx().get<Foliage::PlantIdentitySource>();
-        registry.emplace<C::SimulationIdentityComponent>(
-            entity, Luminumbra::simulation::AllocateSimulationIdentity(*source.ledger).value());
+        const auto allocated = Luminumbra::simulation::AllocateSimulationIdentity(*source.ledger);
+        if (!allocated.has_value()) {
+            FAIL() << "plant identity allocation refused";
+        }
+        registry.emplace<C::SimulationIdentityComponent>(entity, *allocated);
         registry.emplace<Participant>(entity);
         if (complete) {
             session.GetRegistry().emplace<C::TransformComponent>(entity).position = {
@@ -19378,7 +19423,8 @@ void CheckPlantOnlyHistoryLoad(
     const auto input = root.path() / "plant-only-history";
     fs::create_directories(input);
     nlohmann::json metadata = {{"container_version", P::WorldSaveService::kContainerVersion},
-                               {"terrainGenerationRevision", 1}};
+                               {"terrainGenerationRevision", 1},
+                               {"authorityRulesRevision", 20}};
     clock.write_metadata(metadata);
     auto snapshot = Foliage::BuildPlantEntitySnapshot(plants, ledger.next_persistent_id());
     {
@@ -21200,7 +21246,7 @@ TEST(SurfaceQuery, SavedWaterOnlyCollisionSamplesRetainValidatedProceduralFallba
 
 namespace {
 constexpr GameSession::AuthorityProfileOptions kHostAuthorityProfile{
-    .residency_free_eviction = true, .regional_water = true, .simulation_host_integration = true};
+    .regional_water = true, .simulation_host_integration = true};
 
 std::shared_ptr<Luminumbra::Chunk> BoundaryFlowingChunk(const Luminumbra::IVec3& coords) {
     // Keep the basin above sea level: a bed at zero drains through the ocean
@@ -21284,9 +21330,9 @@ TEST(GameSessionHeadlessWorldTest, BoundaryWaterAndFreezeIgnoreCameraFramesAndRe
     const HeadlessRoot root;
     JobSystem jobs;
     jobs.startup(1);
-    GameSession resident(kHostAuthorityProfile, GameSession::AuthorityProfileTestOnly{});
-    GameSession moving(kHostAuthorityProfile, GameSession::AuthorityProfileTestOnly{});
-    GameSession reloaded(kHostAuthorityProfile, GameSession::AuthorityProfileTestOnly{});
+    GameSession resident;
+    GameSession moving;
+    GameSession reloaded;
     for (auto* session : {&resident, &moving, &reloaded}) {
         ConfigureHostAuthoritySession(*session, root, jobs);
     }
@@ -21691,8 +21737,7 @@ TEST(GameSessionHeadlessWorldTest, DormantHostProfileMatchesDevelWorldHashAndExa
     JobSystem jobs;
     jobs.startup(1);
     GameSession session;
-    GameSession expected(GameSession::AuthorityProfileOptions{.residency_free_eviction = true,
-                                                              .regional_water = true,
+    GameSession expected(GameSession::AuthorityProfileOptions{.regional_water = true,
                                                               .simulation_host_integration = true},
                          GameSession::AuthorityProfileTestOnly{});
     for (auto* s : {&session, &expected}) {

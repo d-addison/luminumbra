@@ -6,15 +6,17 @@ The host ledger implements the persistent-active scheduling foundation in
 v0.3.0. Explicitly disabling it retains the legacy simulation periods and hash
 behavior. Budgets remain unlimited in shipped configuration. Landed consumers
 include ground objects, regional fields/weather/scent/energy and regional
-foliage/water; consumer-specific activation and qualification remain separate
-from the ledger switch.
+foliage/water; the active-region gate selects fixed-tick water and scheduling based on
+simulation ownership.
 
 Indexed authority durability and rehydration are implemented, with native qualification pending.
 Durable completed work and ground-object continuation, durable regional fields/weather/scent/energy
 and regional foliage/water continuation (issue #242) are implemented for v0.3.2
-(in preparation), with native qualification pending. Regional continuation performance/default enablement is planned for v0.4.0
-as [issue #320](https://github.com/d-addison/luminumbra/issues/320). These consumers
-retain their individual activation gates. The dedicated server autosaves
+(in preparation), with native qualification pending.
+In v0.3.3, active regions select idle eviction independent of streamed
+chunks and fixed-tick regional water by default, with profiling deferred to
+v0.8.0 under [issue #610](https://github.com/d-addison/luminumbra/issues/610).
+Disabling active regions also disables regional water. The dedicated server autosaves
 every five minutes; this does not qualify those continuation consumers.
 
 ## Shared simulation identity
@@ -86,10 +88,10 @@ flag leaves every other eviction condition in force, including ambient pages
 and completed work. Live runtime-only creatures also protect their current
 region through the ownership probe.
 
-Idle retention probes ownership only for otherwise evictable records. On the first
-ownership probe of a tick, the host builds one set of pending work keys and all
-resident chunk region keys, including pristine and `Loading` chunks. These residents protect scheduling
-history even when they contribute no frozen content. Consumed work stops owning
+Idle retention probes ownership only for otherwise evictable records. On the first ownership probe that needs it each tick,
+the host collects region keys for pending work, plants and live creatures.
+Edits protect scheduling history through the ledger even after a chunk is parked,
+while pristine or `Loading` chunks alone cannot retain it. Consumed work stops owning
 records on the next tick.
 
 Invalid host input never throws out of the session. Non-finite or out-of-range
@@ -133,8 +135,8 @@ Ordinary unindexed flag-off saves retain their LMR1 bytes and partial-progress f
 
 Indexed metadata uses `container_version: 3` and `snapshotFormat: 1`; every indexed save includes a `luminumbra.persistence.world_manifest.v2` manifest, even without chunks or metadata.
 Either envelope witness requires the snapshot index; malformed, unreadable, oversized or future control files refuse admission.
-Both indexed and unindexed saves require [terrain generation revision 1](@ref terrain-generation-compatibility).
-With this marker, metadata v2 and manifest v1 saves, including clock/ledger pairs, load read-only and upgrade on their first indexed save.
+Both indexed and unindexed saves require [terrain generation revision 1](@ref terrain-generation-compatibility) and [authority rules revision 20](@ref simulation-authority-compatibility).
+With both markers, metadata v2 and manifest v1 saves, including clock/ledger pairs, load read-only and upgrade on their first indexed save.
 LMR1 payload version 2 and the snapshot index schema remain unchanged; older readers refuse the new envelope.
 Previously stripped draft saves cannot be distinguished retroactively from valid legacy saves, and fingerprints do not authenticate history.
 
@@ -364,7 +366,7 @@ region calls or the save operation under test. The metadata byte-layout oracle i
 `ExplicitlyDisabledKeepsLegacyMetadataBytesAndTickZeroLoad`. Creation timestamps
 come from the session under test. Missing or changed fixture bytes
 fail the exact-byte test; these fixtures are never installed as runtime data.
-Each indexed manifest includes the terrain generation revision and uses the v2 manifest schema.
+Each indexed manifest includes the terrain generation revision and the authority rules revision, and uses the v2 manifest schema.
 The historical files remain unchanged and each fixture stores its new plant, manifest and index bytes in the `v2/` subdirectory.
 See [world format compatibility](engine-guide.md).
 
@@ -492,12 +494,12 @@ Snapshot publication follows complete record validation, preserves serialized in
 A terminal Hello refusal prevents later inputs, checkpoints, replay output and simulation ticks while draining received frames under the existing receive budgets.
 A connected peer with no Hello yet or a transient send refusal can retry, and a successfully sent Hello is not transmitted twice.
 
-The current authority rules revision remains 8, and existing captures already bind the persisted raw water-scheduler cursor in both active-region modes without introducing another hash envelope.
+Authority rules revision 20 (18 without active regions) rejects older peers and replays in both region modes and preserves the raw water-scheduler cursor binding.
 Both world load entries restore that cursor, including empty and below-budget worlds whose later continuation can depend on its unnormalized value.
 
 ## Regional continuation compatibility
 
 The [regional continuation implementation](regional-water-continuation.md) retains bounded foliage pages, persistent plant identities, due growth, capped resume acknowledgement and conserving irrigation seam transfers.
-Fixed-tick regional water remains behind the test-only authority profile, which the active-region switch alone does not select.
+Enabled active regions select fixed-tick regional water in clients, servers and replays.
 The current transaction planner validates immutable inputs, funds preparation and seam reservations, and publishes only completed work without elapsed-time catch-up on restore.
-This integration preserves authority revision 8, existing hash bindings and all save, replay, checkpoint, Hello and configuration layouts.
+Revision 20 requires an authority marker in save metadata and manifests and retains existing hash bindings, payloads, replay, checkpoint, Hello and configuration layouts.

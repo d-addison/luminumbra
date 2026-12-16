@@ -120,10 +120,15 @@ enum class SysParam : std::uint8_t {
 struct SimulationIdentityValues {
     // Bump whenever compiled authority membership/advancement rules change.
     // Negotiated by every transport and recorded in replay admission identity.
-    static constexpr std::uint32_t kAuthorityRulesRevision = 19;
-    // Revision 18 distant creature admission has no effect on nonregional sessions.
-    // Revision 19 plant persistence applies in both region modes.
-    static constexpr std::uint32_t kNonRegionalAuthorityRulesRevision = 19;
+    // Revision 19 covers storm drift far from the origin, one checked water cursor
+    // per regional capture and checkpoint, pending event and retained energy hash
+    // bindings, and idle region eviction without streamed residency.
+    // Revision 20 adds indexed plant persistence, which also applies without regions.
+    static constexpr std::uint32_t kAuthorityRulesRevision = 20;
+    // Every revision 18 and 19 rule is gated on active regions; sessions without
+    // them advance and hash exactly as under revision 17, except that revision 18
+    // adds indexed plant persistence in both region modes.
+    static constexpr std::uint32_t kNonRegionalAuthorityRulesRevision = 18;
     // Frozen first revision whose checked capture binds the water scheduling envelope.
     static constexpr std::uint32_t kWaterScheduleEnvelopeAuthorityRulesRevision = 13;
     // Historical issue #136/#138 activation revision; applies only with active regions.

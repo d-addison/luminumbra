@@ -554,6 +554,279 @@ TEST(SimBudgetTelemetry, RegionalWorkloadRefusesConflictingModesBeforeBoot) {
     EXPECT_TRUE(options.SupportsRegionalCadenceWorkload());
 }
 
+void RecordBudgetRun(SimBudgetTelemetry& telemetry);
+luminumbra::simulation::SimBudgetProfile InstinctCapProfile(std::uint64_t cap);
+
+ServerCliOptions RegionalPassOptions(int pass, const std::string& artifact_path) {
+    ServerCliOptions options;
+    options.smoke = true;
+    options.sim_budget = true;
+    options.regional_cadence_workload = true;
+    options.regional_cadence_workload.anchors = 1;
+    options.regional_cadence_pass = pass;
+    options.artifact_path = artifact_path;
+    return options;
+}
+
+// Two known runs with traces, owner results and gates that differ between the runs only in
+// timing, so a pass writer that mixed up its input would be visible.
+void KnownRegionalRuns(ServerCliOptions& options,
+                       Luminumbra::Server::SmokeRunResult& first,
+                       Luminumbra::Server::SmokeRunResult& replay) {
+    FixedSmokeInputs(0, options, first, replay);
+    options.smoke = true;
+    options.sim_budget = true;
+    options.regional_cadence_workload = true;
+    options.regional_cadence_workload.anchors = 1;
+    first.effective_simulation = {{"aether_state", true}, {"water_high_res", false}};
+    RecordBudgetRun(first.sim_budget);
+    first.sim_budget.RecordWork(luminumbra::simulation::SimWork::WaterCells, 1, 3);
+    Luminumbra::Server::RegionalCadenceDiagnostics diagnostic;
+    diagnostic.owners.resize(2);
+    diagnostic.owners[0].services = 5;
+    diagnostic.owners[0].water_services = 4;
+    diagnostic.owners[1].water_interior_windows = 2;
+    diagnostic.tick = 2;
+    diagnostic.observations = 2;
+    diagnostic.water_total_cells_max = 77;
+    first.ticks.regional_cadence = diagnostic;
+    replay = first;
+    replay.world_id = "fixed world\\run-2";
+    replay.ticks.wall_seconds = 2.5;
+    replay.sub_hashes.mesh = "eeeeeeeeeeeeeeee";
+    replay.sim_budget = SimBudgetTelemetry();
+    RecordBudgetRun(replay.sim_budget);
+    replay.sim_budget.RecordWork(luminumbra::simulation::SimWork::WaterCells, 1, 3);
+}
+
+nlohmann::json WithoutTiming(nlohmann::json value) {
+    if (value.is_object()) {
+        value.erase("wall_seconds");
+        value.erase("duration_ms");
+        value.erase("main_wait_ms");
+        for (auto& item : value)
+            item = WithoutTiming(std::move(item));
+    } else if (value.is_array()) {
+        for (auto& item : value)
+            item = WithoutTiming(std::move(item));
+    }
+    return value;
+}
+
+nlohmann::json ReadJsonFile(const std::filesystem::path& path) {
+    std::ifstream file(path);
+    EXPECT_TRUE(file.is_open());
+    return nlohmann::json::parse(file);
+}
+
+TEST(SimBudgetTelemetry, RegionalPassCannotMasqueradeAsSmoke) {
+    const Luminumbra::TestSupport::ScopedTempFile file("regional_pass_", ".json");
+    const std::string path = file.Path().string();
+
+    // Negative first: every invalid selection is refused before any world or artifact exists.
+    EXPECT_STREQ(ServerCliOptions().RegionalCadencePassRefusal(), "");
+    EXPECT_STREQ(RegionalPassOptions(1, path).RegionalCadencePassRefusal(), "");
+    EXPECT_STREQ(RegionalPassOptions(2, path).RegionalCadencePassRefusal(), "");
+    for (const int pass : {-1, 3, 64}) {
+        EXPECT_STRNE(RegionalPassOptions(pass, path).RegionalCadencePassRefusal(), "");
+    }
+    {
+        ServerCliOptions options;
+        options.regional_cadence_pass = 1;
+        EXPECT_STRNE(options.RegionalCadencePassRefusal(), "") << "pass without any workload";
+    }
+    {
+        auto options = RegionalPassOptions(1, path);
+        options.regional_cadence_workload = false;
+        EXPECT_STRNE(options.RegionalCadencePassRefusal(), "");
+    }
+    {
+        auto options = RegionalPassOptions(1, path);
+        options.smoke = false;
+        EXPECT_STRNE(options.RegionalCadencePassRefusal(), "");
+    }
+    {
+        auto options = RegionalPassOptions(1, path);
+        options.sim_budget = false;
+        EXPECT_STRNE(options.RegionalCadencePassRefusal(), "");
+    }
+    {
+        auto options = RegionalPassOptions(1, "");
+        EXPECT_STRNE(options.RegionalCadencePassRefusal(), "") << "dedicated artifact required";
+    }
+    {
+        auto options = RegionalPassOptions(1, path);
+        options.sim_budget_profile = InstinctCapProfile(5);
+        EXPECT_STRNE(options.RegionalCadencePassRefusal(), "");
+        options.sim_budget_profile.reset();
+        options.sim_budget_profile_path = "profile.json";
+        EXPECT_STRNE(options.RegionalCadencePassRefusal(), "");
+    }
+    for (const auto flag : {&ServerCliOptions::availability_trace,
+                            &ServerCliOptions::water_hash_trace,
+                            &ServerCliOptions::lockstep_loopback,
+                            &ServerCliOptions::heavy,
+                            &ServerCliOptions::net_soak,
+                            &ServerCliOptions::replicate,
+                            &ServerCliOptions::ecology_roster,
+                            &ServerCliOptions::planted_roster,
+                            &ServerCliOptions::moving,
+                            &ServerCliOptions::water_smoke}) {
+        auto options = RegionalPassOptions(2, path);
+        options.*flag = true;
+        EXPECT_STRNE(options.RegionalCadencePassRefusal(), "");
+    }
+    for (const auto text : {&ServerCliOptions::replay_path,
+                            &ServerCliOptions::record_path,
+                            &ServerCliOptions::world_id}) {
+        auto options = RegionalPassOptions(1, path);
+        options.*text = "input";
+        EXPECT_STRNE(options.RegionalCadencePassRefusal(), "");
+    }
+    {
+        auto options = RegionalPassOptions(1, path);
+        options.avatars = 1;
+        EXPECT_STRNE(options.RegionalCadencePassRefusal(), "");
+    }
+
+    // A single pass is not a paired smoke: the paired writer refuses it and creates nothing.
+    ServerCliOptions options;
+    Luminumbra::Server::SmokeRunResult first, replay;
+    KnownRegionalRuns(options, first, replay);
+    options.regional_cadence_pass = 1;
+    options.artifact_path = path;
+    ASSERT_STREQ(options.RegionalCadencePassRefusal(), "");
+    std::filesystem::remove(file.Path());
+    EXPECT_NE(Luminumbra::Server::WriteSmokeArtifact(options, first, replay), 0);
+    EXPECT_FALSE(std::filesystem::exists(file.Path()));
+
+    // The pass writer refuses incomplete passes and an unselected pass, and creates nothing.
+    auto incomplete = first;
+    incomplete.ok = false;
+    EXPECT_NE(Luminumbra::Server::WriteRegionalCadencePassArtifact(options, incomplete), 0);
+    incomplete = first;
+    incomplete.ticks.regional_cadence.reset();
+    EXPECT_NE(Luminumbra::Server::WriteRegionalCadencePassArtifact(options, incomplete), 0);
+    incomplete = first;
+    incomplete.sim_budget = SimBudgetTelemetry();
+    EXPECT_NE(Luminumbra::Server::WriteRegionalCadencePassArtifact(options, incomplete), 0);
+    incomplete = first;
+    incomplete.ticks.ticks_executed = options.ticks - 1;
+    EXPECT_NE(Luminumbra::Server::WriteRegionalCadencePassArtifact(options, incomplete), 0);
+    auto unselected = options;
+    unselected.regional_cadence_pass = 0;
+    EXPECT_NE(Luminumbra::Server::WriteRegionalCadencePassArtifact(unselected, first), 0);
+    EXPECT_FALSE(std::filesystem::exists(file.Path()));
+
+    // Passing case: the artifact is its own schema and carries no paired-smoke verdict.
+    ASSERT_EQ(Luminumbra::Server::WriteRegionalCadencePassArtifact(options, first), 0);
+    const auto pass = ReadJsonFile(file.Path());
+    EXPECT_EQ(pass.at("schema"), "luminumbra.regional_cadence_pass.v1");
+    EXPECT_EQ(pass.at("pass"), 1);
+    for (const char* key : {"passed",
+                            "deterministic",
+                            "world_hash_replay",
+                            "runs",
+                            "sub_hashes_replay",
+                            "sub_hashes_match",
+                            "main_wait_ms"}) {
+        EXPECT_FALSE(pass.contains(key)) << key;
+    }
+    EXPECT_FALSE(pass.at("regional_cadence").contains("replay"));
+    EXPECT_FALSE(pass.at("regional_cadence").contains("observations_replay_match"));
+    EXPECT_FALSE(pass.at("sim_budget").contains("work_replay_match"));
+
+    // A normal smoke keeps its schema and never reports a pass number.
+    ServerCliOptions normal;
+    Luminumbra::Server::SmokeRunResult normal_first, normal_replay;
+    KnownRegionalRuns(normal, normal_first, normal_replay);
+    normal.artifact_path = path;
+    ASSERT_EQ(Luminumbra::Server::WriteSmokeArtifact(normal, normal_first, normal_replay), 0);
+    const auto smoke = ReadJsonFile(file.Path());
+    EXPECT_EQ(smoke.at("schema"), "luminumbra.server_tick.v1");
+    EXPECT_FALSE(smoke.contains("pass"));
+    EXPECT_TRUE(smoke.contains("deterministic"));
+}
+
+TEST(SimBudgetTelemetry, RegionalPassSerializationMatchesPairedSmokeFields) {
+    const Luminumbra::TestSupport::ScopedTempFile pair_file("regional_pair_", ".json");
+    const Luminumbra::TestSupport::ScopedTempFile pass_file("regional_one_", ".json");
+    ServerCliOptions options;
+    Luminumbra::Server::SmokeRunResult first, replay;
+    KnownRegionalRuns(options, first, replay);
+    options.artifact_path = pair_file.Path().string();
+    ASSERT_EQ(Luminumbra::Server::WriteSmokeArtifact(options, first, replay), 0);
+    const auto pair = ReadJsonFile(pair_file.Path());
+
+    const Luminumbra::Server::SmokeRunResult* inputs[] = {&first, &replay};
+    const char* cadence_key[] = {"run", "replay"};
+    nlohmann::json passes[2];
+    for (int index = 0; index < 2; ++index) {
+        auto pass_options = options;
+        pass_options.regional_cadence_pass = index + 1;
+        pass_options.artifact_path = pass_file.Path().string();
+        ASSERT_STREQ(pass_options.RegionalCadencePassRefusal(), "");
+        ASSERT_EQ(
+            Luminumbra::Server::WriteRegionalCadencePassArtifact(pass_options, *inputs[index]), 0);
+        passes[index] = ReadJsonFile(pass_file.Path());
+        const auto& pass = passes[index];
+        EXPECT_EQ(pass.at("pass"), index + 1);
+        // Non-timing fields of the run, the owner results and the work sequence are the same
+        // fields a paired smoke writes for the same run.
+        EXPECT_EQ(WithoutTiming(pass.at("run")), WithoutTiming(pair.at("runs")[index]));
+        EXPECT_EQ(pass.at("regional_cadence").at("run"),
+                  pair.at("regional_cadence").at(cadence_key[index]));
+        EXPECT_EQ(pass.at("regional_cadence").at("anchors"), 1);
+        EXPECT_EQ(pass.at("sim_budget").at("stages").size(),
+                  pair.at("sim_budget").at("stages").size());
+        if (index == 0) {
+            EXPECT_EQ(WithoutTiming(pass.at("sim_budget").at("stages")),
+                      WithoutTiming(pair.at("sim_budget").at("stages")));
+            EXPECT_EQ(pass.at("sim_budget").at("work_items"),
+                      pair.at("sim_budget").at("work_items"));
+        }
+        EXPECT_EQ(pass.at("gates"), pair.at("effective_simulation"));
+        const auto& descriptor = pass.at("descriptor");
+        EXPECT_EQ(descriptor.at("preset"), pair.at("preset"));
+        EXPECT_EQ(descriptor.at("seed"), pair.at("seed"));
+        EXPECT_EQ(descriptor.at("ticks_requested"), pair.at("ticks_requested"));
+        EXPECT_EQ(descriptor.at("surface_radius"), pair.at("surface_radius"));
+        EXPECT_EQ(descriptor.at("collision_radius"), pair.at("collision_radius"));
+        EXPECT_EQ(descriptor.at("tick_rate_hz"), pair.at("tick_rate_hz"));
+    }
+    // Both passes of known matching runs agree on every non-timing, non-identity field.
+    EXPECT_EQ(passes[0].at("descriptor"), passes[1].at("descriptor"));
+    EXPECT_EQ(passes[0].at("gates"), passes[1].at("gates"));
+    EXPECT_EQ(passes[0].at("regional_cadence"), passes[1].at("regional_cadence"));
+    EXPECT_EQ(passes[0].at("sim_budget").at("work_items"),
+              passes[1].at("sim_budget").at("work_items"));
+    EXPECT_EQ(passes[0].at("run").at("world_hash"), passes[1].at("run").at("world_hash"));
+    EXPECT_EQ(passes[0].at("run").at("ticks_executed"), passes[1].at("run").at("ticks_executed"));
+
+    // The comparison is not vacuous: one changed trace item or owner counter is visible.
+    auto changed = first;
+    changed.sim_budget = SimBudgetTelemetry();
+    RecordBudgetRun(changed.sim_budget);
+    changed.sim_budget.RecordWork(luminumbra::simulation::SimWork::WaterCells, 1, 4);
+    nlohmann::json changed_json;
+    auto pass_options = options;
+    pass_options.regional_cadence_pass = 1;
+    pass_options.artifact_path = pass_file.Path().string();
+    ASSERT_TRUE(
+        Luminumbra::Server::BuildRegionalCadencePassArtifact(pass_options, changed, changed_json));
+    EXPECT_NE(changed_json.at("sim_budget").at("work_items"),
+              passes[0].at("sim_budget").at("work_items"));
+    changed = first;
+    if (!changed.ticks.regional_cadence.has_value()) {
+        FAIL() << "regional cadence trace missing from the copied run";
+    }
+    changed.ticks.regional_cadence->owners[1].water_interior_windows = 3;
+    ASSERT_TRUE(
+        Luminumbra::Server::BuildRegionalCadencePassArtifact(pass_options, changed, changed_json));
+    EXPECT_NE(changed_json.at("regional_cadence").at("run"),
+              passes[0].at("regional_cadence").at("run"));
+}
+
 TEST(SimBudgetTelemetry, DisabledRegionalDiagnosticsPreserveArtifactBytes) {
     using namespace Luminumbra::Server;
     for (const bool budget_enabled : {false, true}) {

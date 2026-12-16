@@ -54,13 +54,15 @@ class RefusalFixtureContract(unittest.TestCase):
         self.engine = self.root / "engine"
         self.output = self.root / "output"
         self.save = self.source / "worlds/saves/example"
-        self.metadata = (b'{\n  "terrainGenerationRevision": 1, "name" : "Example", "container_version" : 2,\n'
+        self.metadata = (b'{\n  "authorityRulesRevision": 20, "terrainGenerationRevision": 1, '
+                         b'"name" : "Example", "container_version" : 2,\n'
                          b'  "seed": "123", "worldType": "flat", "creationTime": 0\n}\n')
         write(self.save / "world_info.json", self.metadata)
         write(self.save / "preset.json", b'{"terrain": "structural-example"}\n')
         write(self.save / fixtures.WORLD_MANIFEST, encode({
             "schema": "luminumbra.persistence.world_manifest.v1",
-            "container": "LMR1", "container_version": 2, "terrainGenerationRevision": 1,
+            "container": "LMR1", "container_version": 2,
+            "authorityRulesRevision": 20, "terrainGenerationRevision": 1,
         }))
         # Lexical selection differs from numeric coordinate ordering.
         self.first = "chunks/region/r.-1.0.lmr"
@@ -148,26 +150,28 @@ class RefusalFixtureContract(unittest.TestCase):
         manifest_bytes = (self.output / fixtures.MANIFEST).read_text(encoding="utf-8")
         self.assertNotIn(str(self.root), manifest_bytes)
 
-    def test_source_requires_current_terrain_generation(self):
+    def test_source_requires_current_revisions(self):
         for relative in ("world_info.json", fixtures.WORLD_MANIFEST):
             path = self.save / relative
             original = path.read_bytes()
-            for revision in (None, 0, True, 1.0, 2):
-                with self.subTest(relative=relative, revision=revision):
-                    document = json.loads(original)
-                    if revision is None:
-                        del document["terrainGenerationRevision"]
-                    else:
-                        document["terrainGenerationRevision"] = revision
-                    path.write_bytes(encode(document))
-                    self.rejected()
-                    path.write_bytes(original)
+            for field, current in (("terrainGenerationRevision", 1), ("authorityRulesRevision", 20)):
+                for revision in (None, current - 1, True, float(current), current + 1):
+                    with self.subTest(relative=relative, field=field, revision=revision):
+                        document = json.loads(original)
+                        if revision is None:
+                            del document[field]
+                        else:
+                            document[field] = revision
+                        path.write_bytes(encode(document))
+                        self.rejected()
+                        path.write_bytes(original)
 
     def test_source_version_disagreement(self):
         for relative, data in (
             ("world_info.json", self.metadata.replace(b'version" : 2', b'version" : 3')),
             (fixtures.WORLD_MANIFEST, encode({"schema": "luminumbra.persistence.world_manifest.v1",
                                             "container": "LMR1", "container_version": 3,
+                                            "authorityRulesRevision": 20,
                                             "terrainGenerationRevision": 1})),
             (self.first, region(version=3)),
         ):
@@ -256,7 +260,8 @@ class RefusalFixtureContract(unittest.TestCase):
 
     def test_version_token_selection_preserves_nested_and_escaped_json(self):
         metadata = (b'{"nested":{"container_version":77}, "name":"\\u00e9", '
-                    b'"terrainGenerationRevision":1, "worldType":"flat", "\\u0063ontainer_version" : 2}\n')
+                    b'"authorityRulesRevision":20,"terrainGenerationRevision":1, '
+                    b'"worldType":"flat", "\\u0063ontainer_version" : 2}\n')
         (self.save / "world_info.json").write_bytes(metadata)
         self.create()
         for identity, version in (("obsolete-metadata", 1), ("future-metadata", 3)):

@@ -5,6 +5,7 @@
 #include "SavedWorldCatalog.h"
 #include "WorldPersistenceRoundtrip.h"
 #include "WorldSaveService.h"
+#include "luminumbra_common/core/SystemConfig.h"
 
 #include <nlohmann/json.hpp>
 
@@ -218,6 +219,8 @@ SyntheticSaveReport WriteSyntheticSave(const SyntheticSaveSpec& spec, const fs::
             {"container_version", WorldSaveService::kIndexedMetadataVersion},
             {"snapshotFormat", 1},
             {"terrainGenerationRevision", WorldSaveService::kTerrainGenerationRevision},
+            {"authorityRulesRevision",
+             luminumbra::core::SimulationIdentityValues::kAuthorityRulesRevision},
             {"presetFormat", kSavedPresetFormat},
             {"presetIdentity", preset_identity},
             {"name", spec.world_name},

@@ -731,10 +731,15 @@ EnergyFieldState::RegionKey EnergyFieldState::OwnerOfCell(int cx, int cz) noexce
             static_cast<std::int32_t>(RegionalFloorDiv(std::int64_t{cz} * 24 + 12, 512))};
 }
 
+bool EnergyFieldState::ValidRegionalTarget(int cx, int cz, int channel, int channels) noexcept {
+    return channels >= 1 && channels <= 64 && channel >= 0 && channel < channels &&
+           ValidEnergyOwner(OwnerOfCell(cx, cz));
+}
+
 bool EnergyFieldState::QueueRegionalDeposit(
     std::uint64_t emitter_id, int cx, int cz, int channel, std::uint32_t amount_raw) {
-    if (m_channels < 1 || m_channels > 64 || channel < 0 || channel >= m_channels ||
-        !ValidEnergyOwner(OwnerOfCell(cx, cz)) || m_pending.size() >= kMaxRegionalDeposits)
+    if (!ValidRegionalTarget(cx, cz, channel, m_channels) ||
+        m_pending.size() >= kMaxRegionalDeposits)
         return false;
     if (amount_raw != 0) {
         if (m_regional_validation)

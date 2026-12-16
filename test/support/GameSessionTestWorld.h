@@ -25,6 +25,7 @@
 #include <fstream>
 #include <memory>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <system_error>
 
@@ -119,8 +120,11 @@ inline entt::entity ClockTestPlant(entt::registry& registry,
         registry.emplace<Components::SimulationIdentityComponent>(plant, reserved_id);
     } else if (!registry.ctx().contains<simulation::PlantIdentitySource>()) {
         auto& ledger = registry.ctx().emplace<world::ActiveRegionLedger>();
-        registry.emplace<Components::SimulationIdentityComponent>(
-            plant, simulation::AllocateSimulationIdentity(ledger).value());
+        const auto allocated = simulation::AllocateSimulationIdentity(ledger);
+        if (!allocated.has_value()) {
+            throw std::runtime_error("plant identity allocation refused");
+        }
+        registry.emplace<Components::SimulationIdentityComponent>(plant, *allocated);
     }
     registry.emplace<Luminumbra::Components::PlantTag>(plant);
     registry.emplace<Luminumbra::Components::PlantGenomeComponent>(plant).genes.fill(0.5f);

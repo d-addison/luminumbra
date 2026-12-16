@@ -662,11 +662,13 @@ entt::entity Plant(entt::registry& registry, float x, std::uint64_t supplied = 0
         auto& ledger = registry.ctx().emplace<W::ActiveRegionLedger>();
         registry.ctx().emplace<F::PlantIdentitySource>(&ledger);
     }
-    if (!supplied && registry.ctx().contains<W::ActiveRegionLedger>())
-        registry.emplace<C::SimulationIdentityComponent>(
-            entity,
-            *Luminumbra::simulation::AllocateSimulationIdentity(
-                registry.ctx().get<W::ActiveRegionLedger>()));
+    if (!supplied && registry.ctx().contains<W::ActiveRegionLedger>()) {
+        const auto allocated = Luminumbra::simulation::AllocateSimulationIdentity(
+            registry.ctx().get<W::ActiveRegionLedger>());
+        if (!allocated.has_value())
+            throw std::runtime_error("plant identity allocation refused");
+        registry.emplace<C::SimulationIdentityComponent>(entity, *allocated);
+    }
     registry.emplace<C::PlantTag>(entity);
     registry.emplace<C::TransformComponent>(entity).position = {x, 0.0f, 0.0f};
     registry.emplace<C::PlantGenomeComponent>(entity).genes.fill(0.4f);
@@ -1074,7 +1076,8 @@ TEST(RegionConsumerGate, FrozenRegionDigestIncludesExactWaterDebtAndEmptyDebtKee
         ASSERT_EQ(ledger.records().at(owner).state, W::RegionState::Reduced);
         nlohmann::json metadata{{"container_version", P::WorldSaveService::kIndexedMetadataVersion},
                                 {"snapshotFormat", 1},
-                                {"terrainGenerationRevision", 1}};
+                                {"terrainGenerationRevision", 1},
+                                {"authorityRulesRevision", 20}};
         clock.write_metadata(metadata);
         ASSERT_TRUE(P::WorldSaveService::save_metadata_and_active_regions(
             metadata.dump(), ledger, directory));
@@ -1266,7 +1269,8 @@ bool OpenLedger(W::GameSession& session,
     }
     std::filesystem::create_directories(directory);
     nlohmann::json metadata{{"container_version", P::WorldSaveService::kContainerVersion},
-                            {"terrainGenerationRevision", 1}};
+                            {"terrainGenerationRevision", 1},
+                            {"authorityRulesRevision", 20}};
     W::WorldClock{}.write_metadata(metadata);
     {
         P::WorldSaveService::SaveFactsScope facts(directory);

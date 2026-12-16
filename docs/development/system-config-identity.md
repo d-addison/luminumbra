@@ -33,9 +33,9 @@ parameter emits its `SysParam` id as u8, then a scalar type tag and little-endia
 After the registry slots, v4 appends these fixed-width little-endian values without
 padding: finite hydrology (u8, 0 or 1), rain scale (i32, modulo-2^32 representation), region
 work limit (u64), hold ticks (u32), reduced cadence shift (u8) and authority-rules
-revision (u32, 19 in both region modes). All six values are included even when their
+revision (u32, 20 with active regions, 18 otherwise). All six values are included even when their
 associated feature is disabled. No float conversion loses adjacent integer values.
-The enabled defaults append `0119000000ffffffffffffffff1e0000000113000000`.
+The enabled defaults append `0119000000ffffffffffffffff1e0000000114000000`.
 The explicit historical revision-3 encoder starts with `system-config:v3:` and ends with
 `0119000000ffffffffffffffff1e00000001`, without an appended revision integer.
 Next comes ASCII `calendar-epoch:v1:`, followed by five little-endian u32 values:
@@ -54,12 +54,12 @@ and reproduction integers would lose adjacent values if converted to binary32. S
 zeros remain distinct. FNV-1a uses offset
 14695981039346656037 and prime 1099511628211, with unsigned 64-bit wraparound. The result
 is 16 lowercase hex digits emitted without locale formatting. Shipped defaults serialize
-to **359 bytes → `817f21186553d7c7`** for revision 19 with active regions enabled.
+to **359 bytes → `85ad75eb0241b724`** for revision 20 with active regions enabled.
 The final 20 bytes are ASCII `regional-cadence:v1:`, appended after the calendar
 only for enabled configurations at revision 9 or later. This distinguishes the earlier enabled
 revision-9 profile (**339 bytes → `bf48b15682a969bd`**) before elapsed consumers
 and fixed-tick regional water were activated.
-The off profile uses revision 19 and **339 bytes → `b796dfbcb733780a`**.
+The off profile uses revision 18 and **339 bytes → `da1805258fa4487b`**.
 The explicit legacy revision-3 encoder still yields **297 bytes → `60ab3c242d54ce89`**. The independent stdlib computation in
 `test/tools/test_system_config_identity.py` resolves JSON inputs through binary32 as
 SystemConfig does, applies effective fallback/clamping/count conversion, encodes with
@@ -77,7 +77,7 @@ converter. A genuinely absent world remains a clean bootstrap. Revision 17
 preserves the IDs of admitted regional creatures across reloads (issue #137).
 Wildlife recreated from runtime spawn requests still represents new incarnations.
 
-`kAuthorityRulesRevision` 19 activates the plant field inventory in `docs/distant-world.md`.
+`kAuthorityRulesRevision` 20 activates the plant field inventory in `docs/distant-world.md`.
 The indexed `chunks/region/plant-entities.json` member stores strictly ascending
 simulation IDs and component names. The `plant:v2` checkpoint covers the shared
 cursor, stable IDs, component presence and each field in inventory order.
@@ -99,7 +99,7 @@ still requires a boot contract supplying its stable IDs and cursor.
 Regional foliage pages, plant ownership and water continuation use the existing
 identity slots. Enabled active regions select fixed-tick regional water in production.
 These consumers add no configuration field or mutable-state hash binding.
-Revisions 10 through 19 change the rules identity as described below.
+Revisions 10 through 20 change the rules identity as described below.
 Persistence resource limits and autosave intervals remain outside the simulation identity.
 
 `GameSession` supplies the current finite-hydrology boolean, signed rain scale, all
@@ -130,8 +130,8 @@ Deliberate exclusions from the setter audit:
   locate content, and required-client-asset lists validate client files; neither is a
   simulation rule value. Worldgen content is bound separately by the preset identity below.
 
-The encoder selects authority-rules revision 19 in both region modes.
-Admission distinguishes compiled rules and configured values. It retains the resolved
+The encoder selects authority-rules revision 20 with active regions and 18
+otherwise. Admission distinguishes compiled rules and configured values. It retains the resolved
 calendar that the admission identity already folds in. The shipping identity
 changed from `49f694fd70645bcc` to the revision-4 value `2f2a9405252345a8` when the revision
 field was added, and revision 5 (regional scent eligibility, advancement and persistence rules)
@@ -155,7 +155,7 @@ the window around each simulation anchor widens from 3x3 to 5x5 columns, and det
 waterfall crest columns are admitted alongside explicit flowing-water sources, so crest
 chunks hold a live water grid. The page file format is unchanged. Revision-11 enabled recordings (`b371f110a92c82ef`) and off
 identities (`24b22697cd1d73c2`) are refused by admission.
-Revision 13 binds the water scheduling envelope in checked replay capture.
+Revision 13 reserves the water scheduling envelope identity for checked replay capture.
 Revision 14 makes MSVC Windows AVX2 Simplex unskew and fractal accumulation match
 GCC/Linux arithmetic. GCC/Linux terrain output and the existing mesh goldens are
 unchanged. Revision-13 peers and replays are refused in both region modes before
@@ -181,20 +181,45 @@ and replays (`2f9b14f07886cb10` enabled, `5fd11664db9fcaad` off).
 
 `kAuthorityRulesRevision` 18 adds strict distant species and population admission for active
 regions. Enabled sessions reject revision-17 peers and recordings
-(`76ed4b4f10779f45`). Disabled sessions retained revision 17 (`55226f4e073e8f0c`).
+(`76ed4b4f10779f45`).
 
-Revision 19 covers plant persistence and checkpoint identity in both region modes.
-Enabled peers and replays using revision 18 (`c77b015c7d1db61a`) and disabled ones
-using revision 17 (`55226f4e073e8f0c`) fail admission before advancement.
+`kAuthorityRulesRevision` 19 (`kNonRegionalAuthorityRulesRevision` 17) is one bump covering
+these rule changes:
+
+- One checked water cursor for the streamed, regional and diagnostic projections.
+  Replay and lockstep compare every captured checkpoint field.
+- Idle ledger retention without streamed chunk residency. The shipping active-region
+  gate selects this eviction policy and fixed-tick regional water.
+- Pending event delivery order and payloads and retained regional energy deposits
+  bound to enabled world hashes. Legacy Frozen digests without
+  a declared projection are rebuilt on load. The optional indexed member
+  `chunks/region/simulation-pending.spn` uses SPN1 version 1. Ground notifications
+  remain in the ground member and share the sequence cursor.
+- Game-hour storms keep drifting far from the origin: the regional weather scheduler
+  advances each storm centre in binary64 and resolves a sub-spacing step with a
+  deterministic per-tick dither instead of rounding it away in binary32.
+
+Disabled sessions retain revision 17: every rule above is gated on active regions,
+and the checkpoint water comparison only verifies sections that both revisions
+already compute identically. Enabled peers and recordings from revision 18
+(`c77b015c7d1db61a`) and revision 17 (`76ed4b4f10779f45`) fail admission before
+advancement.
+
+`kAuthorityRulesRevision` 20 (`kNonRegionalAuthorityRulesRevision` 18) adds plant persistence
+and checkpoint identity in both region modes. Plant identities come from the shared ledger
+allocator, and saves require the indexed plant envelope even after extinction. Enabled peers
+and replays using revision 19 (`817f21186553d7c7`) and disabled ones using revision 17
+(`55226f4e073e8f0c`) fail admission before advancement.
 
 Current enabled configurations retain the regional cadence suffix and identify as
-`817f21186553d7c7`. Off configurations identify as `b796dfbcb733780a`.
+`85ad75eb0241b724`. Off configurations identify as `da1805258fa4487b`.
 Replay boot capture uses the same effective revision selector. Earlier enabled
 identities, including revision-9 cadence identity `c1cfd4e42aa58f8d`, and off
 revision-8 identity `bafe22eabc5fc385` refuse peer and replay admission before
-advancement. Historical replay parsing remains available for inspection. Save admission requires the revision-19 plant envelope even after extinction.
+advancement. Historical replay parsing remains available for inspection. Save admission requires the revision-20 plant envelope even after extinction.
 Older regional saves without a creature binding validate the roster against the resolved policy
-before adoption. Bound ledgers also require matching content on reload.
+before adoption. Bound ledgers also require matching content on reload. Save
+metadata and region manifests require [authority rules revision 20](@ref simulation-authority-compatibility).
 World-state, water and replay checkpoint encodings remain unchanged.
 
 The current vectors in `SystemConfig_test.cpp` cover the complete encoding
@@ -477,15 +502,38 @@ Capturing shipping-default absolute hashes still requires native runs.
 
 ## Water scheduling and peer refusal
 
-Authority rules revision 19 retains the current configuration identity encoding and
+Authority rules revision 20 retains the current configuration identity encoding and
 its existing raw global water-scheduler cursor binding. Nonzero cursors contribute
 the existing water-cursor suffix to streamed world and water hashes; regional
 chunk captures also include the raw cursor in their established regional
 projection. Zero retains the existing bytes. Frozen region digests and per-chunk
 content projections do not acquire another cursor envelope. Both load entries
 restore the saved cursor before subsequent captures or water updates.
+Missing cursor metadata in legacy saves still means zero. An absent or replaced
+live scheduler refuses capture, save and state adoption.
+
+Callers supply ordered region keys and digests. Capture alone constructs
+`authoritative_chunks:v2:` using the same raw cursor as the streamed and named
+water hashes, before any reduction by the number of awake chunks. An empty
+regional list still carries the cursor. A cursor-only mismatch between valid
+water fields reports `water/cursor`. Unknown shapes report `water`.
+
+### Persisted scheduler audit
+
+- The active-region ecology projection includes the world clock, regional ledger,
+  field pages and pending ground notifications. The ledger binds cadence, holds,
+  completed work, energy ages, water debt and each region's separate water cursor.
+  Its empty, initial-allocator projection omits the local anchor until a record
+  exists or the allocator advances. That anchor can affect the next proximity pass.
+- Scheduled weather hashes the schedule, tick and horizontal anchor. Legacy
+  weather hashes its tick, storms and lightning schedule. The water resize
+  cursor is transient and deterministic authority starts resize work at zero.
+- Opt-in owner continuation persists `stream_tick` for moving anchors. The heavy
+  continuation comparison checks this field separately. Ordinary world and
+  checkpoint hashes have no independent contribution from that counter.
+  Revision 20 keeps both the owner comparison and empty-ledger conventions intact.
 
 A mismatched Hello is terminal before simulation, input admission, checkpoint
 comparison or replay publication. Pending connected handshakes and transient send
 refusals remain retryable without duplicate Hello transmission. This changes no
-Hello, checkpoint, replay, configuration or save layout.
+Hello, checkpoint, replay or configuration layout.

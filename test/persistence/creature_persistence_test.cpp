@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 
 #include "../support/GameSessionTestWorld.h"
+#include "../support/IndexedSaveFixture.h"
 #include "ai/CreaturePersistence.h"
 #include "ai/DecompositionSystem.h"
 #include "ai/LifespanSystem.h"
@@ -1613,7 +1614,13 @@ TEST(CreaturePersistence, NearLimitLegacyWorldInspectsLoadsAndSavesStampedRoster
     auto ledger = source.GetActiveRegionLedger();
     ASSERT_TRUE(ledger.reserve_persistent_ids(A::kMaxCreatures + 1));
     ledger.activate_owned({0, 0}, WorldClock{});
-    ASSERT_TRUE(P::WorldSaveService::save_active_regions(ledger, WorldClock{}, save));
+    // The allocator cursor must be published with the same value in the plant roster.
+    const auto plants = luminumbra::foliage::BuildPlantEntitySnapshot(entt::registry{},
+                                                                      ledger.next_persistent_id());
+    ASSERT_TRUE(Luminumbra::Test::PublishIndexedSave(save, [&] {
+        return P::WorldSaveService::save_plant_entities(plants, save) &&
+               P::WorldSaveService::save_active_regions(ledger, WorldClock{}, save);
+    }));
     ASSERT_TRUE(source.LoadWorldStateFrom(save)) << source.GetWorldOpenError();
     source.GetRegistry().get<C::CreatureComponent>(Creature(source.GetRegistry(), 1)).species_id =
         species;

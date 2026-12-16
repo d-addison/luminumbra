@@ -2,7 +2,7 @@
 
 Enabled `sim.active_regions` configurations select elapsed foliage consumers,
 fixed-tick regional water and shared simulation-host integration in production.
-Clients, servers and replays use the same profile under authority revision 19.
+Clients, servers and replays use the same profile under authority revision 20 with active regions and 18 otherwise.
 Native qualification remains pending for v0.3.2 (in preparation).
 
 ## Planning and execution
@@ -141,15 +141,26 @@ publication and rollback. The page file format is unchanged. Revision-14 enabled
 Revision 16 (issue #1592) changes the fresh legacy river boot budget above.
 Peer and replay admission reject revision-15 identities in both modes.
 
-Revision 19 (issue #629) adds stable plant persistence in both region modes and leaves
-water scheduling unchanged.
-
-Revision 18 adds distant creature admission for active regions and leaves water
-scheduling unchanged. The disabled profile retained revision 17.
-
 Revision 17 covers persistent creature ownership, regional travel and promotion,
 and the full persistent ecology projection. Peer and replay admission reject
 revision-16 identities (`2f9b14f07886cb10` enabled, `5fd11664db9fcaad` off).
+
+Revision 18 adds distant creature admission for active regions and leaves water
+scheduling unchanged.
+
+Revision 19 (17 without active regions) requires the checked capture to encode
+the global water cursor once per projection, even with reused region digests.
+Checkpoints compare the water field independently of the composite. The cursor metadata and the byte encodings of valid world hashes stay unchanged.
+The same revision removes streamed residency from idle ledger retention for active
+regions. Storm centres in the active-region weather
+scheduler advance in binary64 with a deterministic dither, so slow game-hour storms keep
+drifting at large world coordinates. Revision-18 enabled recordings (`c77b015c7d1db61a`)
+and revision-17 enabled identities (`76ed4b4f10779f45`) fail admission.
+
+Revision 20 (issue #629) adds stable plant persistence in both region modes (revision 18
+without active regions) and leaves water scheduling unchanged. Revision-19 enabled
+recordings (`817f21186553d7c7`) and revision-17 off identities
+(`55226f4e073e8f0c`) fail admission.
 
 Revision 11 (issue #1514) replaces the regional weather producer with slow,
 spatially coherent lattice noise and gates Snow on the cold season; page bytes keep their
@@ -160,24 +171,22 @@ can cross the infection threshold again while retaining acquired resistance.
 Legacy one-tick and elapsed consumers share these rules. The canonical configuration
 hash retains ASCII `regional-cadence:v1:` after the calendar only for enabled
 active regions. Enabled defaults identify as `817f21186553d7c7`. Off defaults
-identify as `b796dfbcb733780a`. Earlier enabled identities `342142f30fc7d753`,
+identify as `da1805258fa4487b`. Earlier enabled identities `342142f30fc7d753`,
 `458db7209241a996`, `d927d41f80a63381`, `8f3c209a22e1ba6c`, `b371f110a92c82ef`, `a281d995a5f63702`,
 `c1cfd4e42aa58f8d`, `bf48b15682a969bd` and `45664f7615d96904`, and off revision-8 identity
 `bafe22eabc5fc385`, refuse peer and replay admission before advancement. Existing
 replay envelopes, checkpoints and Hello fields carry the changed identities
 without a codec change. World, water, foliage and field state projections are unchanged.
 
-Historical saves continue through the existing validated readers, not a historical
-simulation lane: admitted saves resume under the current enabled rules. Existing
-owner stamps, field sections, water grids, Q32 debt and cursors supply continuation;
-no new durable state or save version is introduced. Invalid continuation still
+Save metadata and manifests require [authority rules revision 19](@ref simulation-authority-compatibility).
+Admitted saves resume from existing owner stamps, field sections, water grids,
+Q32 debt and cursors. Invalid continuation still
 refuses before adoption. Water resumes at the restored clock without catch-up.
 The explicitly disabled path retains the legacy consumers and water policy.
 The parameterised 3,600-tick budget parity coverage retains its existing
 three passes per region mode; it is not duplicated in sanitizer shards.
 
-The continuation boundary is covered by the following registered regressions;
-native execution of this coverage remains pending:
+The following regressions cover the continuation boundary.
 
 | Regression | Boundary pinned |
 | --- | --- |

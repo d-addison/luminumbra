@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <iterator>
 #include <limits>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -46,8 +47,10 @@ entt::entity barePlant(entt::registry& r, float x, std::uint8_t stage, std::uint
     auto& ledger = r.ctx().emplace<Luminumbra::world::ActiveRegionLedger>();
     r.ctx().emplace<F::PlantIdentitySource>(&ledger);
     auto e = r.create();
-    r.emplace<C::SimulationIdentityComponent>(
-        e, *Luminumbra::simulation::AllocateSimulationIdentity(ledger));
+    const auto allocated = Luminumbra::simulation::AllocateSimulationIdentity(ledger);
+    if (!allocated.has_value())
+        throw std::runtime_error("plant identity allocation refused");
+    r.emplace<C::SimulationIdentityComponent>(e, *allocated);
     r.emplace<C::PlantTag>(e);
     r.emplace<C::TransformComponent>(e).position = Luminumbra::Vec3(x, 1.5f, -x);
     auto& gn = r.emplace<C::PlantGenomeComponent>(e);

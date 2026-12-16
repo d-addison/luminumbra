@@ -584,7 +584,9 @@ class FarBudgetTests(unittest.TestCase):
             data.update(width=3840, height=1600, internal_width=3840, internal_height=1600)
             data['profile'].update(width=3840, height=1600)
             data['settings']['effective_render'].update(
-                width=3840, height=1600, window_mode='headless', window_visible=False)
+                width=3840, height=1600, window_mode='headless', window_visible=False,
+                graphics=dict(base_preset='high', preset_revision=4, saved_overrides={},
+                              session_overrides=dict(render_scale=1.0)))
             data['render_identity'] = render_contract.render_identity(data['settings'])
             template = far_capture()['far_world']['frames'][0]
             data['far_world'] = dict(diagnostics_binding=default_binding(), frames=[
@@ -595,8 +597,16 @@ class FarBudgetTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'headless'):
                 budget.render_budget.evaluate(data)
             cell = next(c for c in cells if c['world'] == world['id'] and c['workload'] == 'traversal')
+            # The rendering matrix checker must admit hidden checkpoint captures
+            # with the requested profile and preset, without granting a floor.
+            budget.validate_render_capture.validate(data, budget.Namespace(
+                profile='quality', width=3840, height=1600, warmup_frames=2,
+                workload_kind=kind, traversal=script, graphics_preset='high',
+                qualified_renderer=matrix['renderer'], position=None, yaw=None, pitch=None,
+                tod=None, fov=None, require_checkpoint=True))
             result = budget.evaluate(data, matrix, cell, world, script)
             self.assertEqual(result['state'], 'complete')
+            self.assertEqual(result['metrics']['checkpoint'], data['workload']['checkpoint'])
             self.assertEqual(result['verdict']['schema'], budget.HEADLESS_TIMING)
             with self.assertRaisesRegex(ValueError, 'gl_renderer'):
                 budget.render_budget.verdict_passes(result['verdict'])
@@ -606,15 +616,15 @@ class FarBudgetTests(unittest.TestCase):
                 data['far_budget']['frames'][501]['tiers'][2]['work']['build_attempts'] = 7
                 result = budget.evaluate(data, matrix, settled, world, script)
                 self.assertEqual(result['state'], 'complete')
-                self.assertEqual(result['metrics']['edits']['scope'], 'live')
+                self.assertEqual(result['metrics']['edits']['scope'], 'committed')
                 phases = result['metrics']['phases']
                 self.assertEqual(phases['measured']['frames'], 240)
                 self.assertEqual(phases['cold_or_settling']['frames'], 1562)
                 self.assertEqual(phases['cold_or_settling']['tiers'][2]['work']['build_attempts']['max'], 7)
                 self.assertEqual(phases['measured']['tiers'][2]['work']['build_attempts']['max'], 1)
-                last_edit = matrix['warmup_frames'] + data['workload']['actions'][-1]['tick'] - 1
+                bake = data['workload']['checkpoint']['frame']
                 post_edit = [row for row in data['far_budget']['frames']
-                             if row['timing_frame'] is not None and row['timing_frame'] > last_edit]
+                             if row['timing_frame'] is not None and row['timing_frame'] > bake]
                 for row in post_edit:
                     row['current_coverage'] = False
                 with self.assertRaisesRegex(ValueError, 'no all-tier coverage'):
@@ -878,8 +888,8 @@ class FarBudgetTests(unittest.TestCase):
                 update_far_summary(broken)
                 with self.subTest(changes=changes), self.assertRaises(ValueError):
                     budget.evaluate(broken, matrix, cell, world, script)
-            self.assertTrue(any('commit' in r for r in budget.dependencies(
-                edited, dict(cell, world='edited'), require_saved=True)))
+            self.assertEqual(budget.dependencies(
+                edited, dict(cell, world='edited'), require_saved=True), [])
 
     def test_production_accepts_only_current_bound_session_authority(self):
         with tempfile.TemporaryDirectory() as directory:

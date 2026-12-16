@@ -1277,7 +1277,8 @@ TEST(WorldSaveRegionFormat, FutureMetadataRefusesBeforeReadingRegion) {
     chunk->mark_voxel_data_dirty();
     ASSERT_TRUE(WorldSaveService::save_metadata(
         nlohmann::json{{"container_version", WorldSaveService::kContainerVersion},
-                       {"terrainGenerationRevision", 1}}
+                       {"terrainGenerationRevision", 1},
+                       {"authorityRulesRevision", 20}}
             .dump(),
         save.path));
     {
@@ -1727,7 +1728,8 @@ TEST(WorldSaveRegionFormat, MetadataByteAndTextCompatibilityBoundariesPreserveEx
         output << bytes;
         return output.good();
     };
-    const std::string base = R"({"container_version":2,"terrainGenerationRevision":1})";
+    const std::string base =
+        R"({"container_version":2,"terrainGenerationRevision":1,"authorityRulesRevision":20})";
     std::string exact = base;
     exact.resize(SavedInputLimits::kMetadataBytes, ' ');
     ASSERT_TRUE(WorldSaveService::save_metadata(exact, directory.path));
@@ -1750,6 +1752,7 @@ TEST(WorldSaveRegionFormat, MetadataByteAndTextCompatibilityBoundariesPreserveEx
                                                              : SavedInputLimits::kWorldSeedBytes;
         nlohmann::json metadata = {{"container_version", 2},
                                    {"terrainGenerationRevision", 1},
+                                   {"authorityRulesRevision", 20},
                                    {key, std::string(maximum, 'x')}};
         ASSERT_TRUE(WorldSaveService::save_metadata(metadata.dump(), directory.path));
         EXPECT_TRUE(WorldSaveService::read_clock_metadata(directory.path, clock, required));
@@ -1772,7 +1775,9 @@ TEST(WorldSaveRegionFormat, NormalizedMetadataLimitIsAdmittedBeforeEitherPairedW
         TempSaveDir directory("normalized_metadata_limits");
         ActiveRegionLedger installed_ledger({}, WorldClock(100, WorldCalendar::Legacy()));
         ASSERT_TRUE(installed_ledger.try_set_local_anchor(Vec3{}));
-        nlohmann::json installed = {{"container_version", 2}, {"terrainGenerationRevision", 1}};
+        nlohmann::json installed = {{"container_version", 2},
+                                    {"terrainGenerationRevision", 1},
+                                    {"authorityRulesRevision", 20}};
         WorldClock(100, WorldCalendar::Legacy()).write_metadata(installed);
         ASSERT_TRUE(WorldSaveService::save_metadata_and_active_regions(
             installed.dump(), installed_ledger, directory.path));
@@ -1786,6 +1791,7 @@ TEST(WorldSaveRegionFormat, NormalizedMetadataLimitIsAdmittedBeforeEitherPairedW
 
         nlohmann::json candidate = {{"container_version", 2},
                                     {"terrainGenerationRevision", 1},
+                                    {"authorityRulesRevision", 20},
                                     {"calendar", installed.at("calendar")},
                                     {"extension", ""}};
         auto normalized = candidate;
@@ -1896,7 +1902,8 @@ TEST(WorldSaveRegionFormat, CancellationAtEachSavedPayloadOpenDiscardsStagedAuth
     // cancellation actually fires at this payload's open rather than a clean miss.
     ledger.set_local_anchor(Vec3(1, 2, 3));
     nlohmann::json metadata = {{"container_version", WorldSaveService::kContainerVersion},
-                               {"terrainGenerationRevision", 1}};
+                               {"terrainGenerationRevision", 1},
+                               {"authorityRulesRevision", 20}};
     clock.write_metadata(metadata);
     std::vector<std::string> save_errors;
     metadata["container_version"] = WorldSaveService::kIndexedMetadataVersion;
@@ -1941,7 +1948,8 @@ TEST(WorldSaveRegionFormat, CancellationAtEachSavedPayloadOpenDiscardsStagedAuth
 TEST(WorldSaveRegionFormat, CancellationAtMetadataCloseWithoutPayloadsIsNotACleanMiss) {
     TempSaveDir directory("metadata_close_cancellation");
     const auto path = directory.path / "world_info.json";
-    const std::string metadata = R"({"container_version":2,"terrainGenerationRevision":1})";
+    const std::string metadata =
+        R"({"container_version":2,"terrainGenerationRevision":1,"authorityRulesRevision":20})";
     ASSERT_TRUE(WorldSaveService::write_file_durably(path, metadata));
     CancelSavedRead cancellation(path, true);
     WorldStreamingState loaded;
@@ -2442,10 +2450,10 @@ TEST(WorldSaveRegionFormat, SavedJsonDepthBoundaryCoversMetadataManifestAndPrese
         const auto depth = SavedInputLimits::kJsonNestingDepth - 1 + (over ? 1u : 0u);
         const auto extension = nested(depth);
         const auto metadata =
-            R"({"container_version":2,"terrainGenerationRevision":1,"extension":)" + extension +
-            "}";
+            R"({"container_version":2,"terrainGenerationRevision":1,"authorityRulesRevision":20,"extension":)" +
+            extension + "}";
         const auto manifest =
-            R"({"schema":"luminumbra.persistence.world_manifest.v1","container":"LMR1","container_version":2,"terrainGenerationRevision":1,"extension":)" +
+            R"({"schema":"luminumbra.persistence.world_manifest.v1","container":"LMR1","container_version":2,"terrainGenerationRevision":1,"authorityRulesRevision":20,"extension":)" +
             extension + "}";
         for (const auto& name : {"world_info.json", "manifest.json", "preset.json"}) {
             const auto path = directory.path / name;
