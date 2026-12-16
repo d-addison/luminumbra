@@ -1,5 +1,5 @@
 {
   "schema": 1,
-  "full_tree_inputs": "bca95b2ff1825c32c7781f7d6a11b1090a96c0ec28fcf7aef40e9ae1ad238b4c",
+  "full_tree_inputs": "3ab3a09199ebf82697b4e2f713d9a26501008b3de2b60584c7c89a29db8ea6f0",
   "reason": "The player controller batch combines seven body controller slices; its CMake and shared header changes select the full tree. CI passed the first 24 pairs in path order; the remaining 874 pairs were not analyzed under the strict flags."
 }
