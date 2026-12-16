@@ -16,7 +16,7 @@ SCHEMA = ROOT / "docs/schemas/prop-container.v1.schema.json"
 
 
 def good():
-    return copy.deepcopy(json.loads(FIXTURE.read_text())["parts"][0]["container"])
+    return copy.deepcopy(json.loads(FIXTURE.read_text(encoding="utf-8"))["parts"][0]["container"])
 
 
 class PropContainerValidator(unittest.TestCase):
@@ -80,7 +80,7 @@ class PropContainerValidator(unittest.TestCase):
                 self.assertTrue(vpc.validate_container(bad), name)
 
     def test_kit_level_rules(self):
-        kit = json.loads(FIXTURE.read_text())
+        kit = json.loads(FIXTURE.read_text(encoding="utf-8"))
         dup = copy.deepcopy(kit)
         dup["parts"].append(copy.deepcopy(dup["parts"][0]))
         self.assertTrue(any("duplicate" in e for e in vpc.validate_kit(dup)))
@@ -92,7 +92,7 @@ class PropContainerValidator(unittest.TestCase):
     def test_duplicate_json_keys_are_refused(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "kit.json"
-            path.write_text('{"parts": [], "parts": []}')
+            path.write_text('{"parts": [], "parts": []}', encoding="utf-8")
             self.assertTrue(vpc.validate_file(path))
 
     def test_command_line_exit_status(self):
@@ -101,12 +101,12 @@ class PropContainerValidator(unittest.TestCase):
         self.assertEqual(ok.returncode, 0, ok.stderr)
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "kit.json"
-            path.write_text('{"parts": [{"id": "x", "container": {}}]}')
+            path.write_text('{"parts": [{"id": "x", "container": {}}]}', encoding="utf-8")
             bad = subprocess.run([sys.executable, "-B", str(script), str(path)], capture_output=True)
             self.assertEqual(bad.returncode, 1)
 
     def test_schema_fragment_agrees_with_the_validator_constants(self):
-        schema = json.loads(SCHEMA.read_text())
+        schema = json.loads(SCHEMA.read_text(encoding="utf-8"))
         props = schema["properties"]
         self.assertEqual(set(schema["required"]), set(vpc.REQUIRED))
         self.assertEqual(set(props), set(vpc.REQUIRED) | set(vpc.OPTIONAL))
