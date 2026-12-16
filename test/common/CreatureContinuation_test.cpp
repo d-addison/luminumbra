@@ -1,8 +1,10 @@
 #include "../support/GameSessionTestWorld.h"
+#include "../support/IndexedSaveFixture.h"
 
 #include "ai/CreaturePersistence.h"
 #include "components/InstinctComponents.h"
 #include "core/JobSystem.h"
+#include "persistence/PlantPersistence.h"
 #include "persistence/SaveTransaction.h"
 #include "persistence/WorldSaveService.h"
 
@@ -99,8 +101,15 @@ protected:
         auto metadata =
             nlohmann::json::parse(TestSupport::ReadClockTestFile(save / "world_info.json"));
         before.write_metadata(metadata);
-        ASSERT_TRUE(Persistence::WorldSaveService::save_metadata_and_active_regions(
-            metadata.dump(), ledger, save));
+        // The reserved creature identities advance the shared allocator, so the plant
+        // roster must publish the same cursor with the ledger or admission refuses it.
+        const auto plants = luminumbra::foliage::BuildPlantEntitySnapshot(
+            entt::registry{}, ledger.next_persistent_id());
+        ASSERT_TRUE(Luminumbra::Test::PublishIndexedSave(save, [&] {
+            return Persistence::WorldSaveService::save_plant_entities(plants, save) &&
+                   Persistence::WorldSaveService::save_metadata_and_active_regions(
+                       metadata.dump(), ledger, save);
+        }));
         ASSERT_TRUE(session.LoadWorldStateFrom(save)) << session.GetWorldOpenError();
         auto& registry = session.GetRegistry();
         Spawn(registry, 1, {5200, 0, -1500});

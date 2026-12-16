@@ -24,6 +24,8 @@ STARTUP_PARSERS = (
 )
 PUBLIC_HEADERS = {
     "include/luminumbra/abi/luminumbra_abi.h": "include/luminumbra/abi/luminumbra_abi.h",
+    "include/luminumbra/abi/body_feature.h": "include/luminumbra/abi/body_feature.h",
+    "include/luminumbra/body/Feature.h": "include/luminumbra/body/Feature.h",
     "include/luminumbra/modules/ModuleRegistry.h": "src/luminumbra_common/core/ModuleRegistry.h",
     "include/luminumbra/modules/PhaseScheduler.h": "src/luminumbra_common/core/PhaseScheduler.h",
 }

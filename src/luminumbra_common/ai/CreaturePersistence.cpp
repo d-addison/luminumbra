@@ -314,11 +314,13 @@ Identity DurableReference(const entt::registry& registry, entt::entity e) {
                 "wrong-kind creature reference");
         return {"creature", owner->persistent_id};
     }
-    if (const auto* owner = registry.try_get<C::PlantRegionComponent>(e)) {
-        Require(registry.all_of<C::PlantTag>(e) && owner->persistent_id > 0 &&
-                    owner->persistent_id < (1ull << 63),
+    if (registry.all_of<C::PlantTag>(e)) {
+        const auto* identity = registry.try_get<C::SimulationIdentityComponent>(e);
+        const auto* owner = registry.try_get<C::PlantRegionComponent>(e);
+        Require(identity && Luminumbra::simulation::IsValidSimulationId(identity->id) &&
+                    (!owner || owner->persistent_id == identity->id),
                 "wrong-kind plant reference");
-        return {"plant", owner->persistent_id};
+        return {"plant", identity->id};
     }
     throw std::invalid_argument("creature reference has no supported durable identity");
 }
@@ -1122,7 +1124,9 @@ IdMap ExistingIdentities(const entt::registry& registry) {
                     ids.emplace(id, e).second,
                 "duplicate shared durable identity");
     };
-    for (auto e : registry.view<const C::PlantRegionComponent>()) {
+    for (auto e : registry.view<const C::PlantRegionComponent>())
+        Require(registry.all_of<C::PlantTag>(e), "plant owner without a plant");
+    for (auto e : registry.view<const C::PlantTag>()) {
         const auto id = DurableReference(registry, e);
         Require(id.first == "plant", "wrong-kind plant identity");
         add(id, e);
@@ -1338,7 +1342,7 @@ bool LoadCreatureSnapshot(std::string_view bytes, CreatureSnapshot& out, std::st
         for (const auto id : plants) {
             auto e = scratch.create();
             scratch.emplace<C::PlantTag>(e);
-            scratch.emplace<C::PlantRegionComponent>(e).persistent_id = id;
+            scratch.emplace<C::SimulationIdentityComponent>(e, id);
         }
         ApplyCreatureSnapshot(scratch, candidate);
         // Adoption and canonical spelling must also satisfy the same writer budgets.
@@ -1410,6 +1414,8 @@ void ApplyCreatureSnapshot(entt::registry& registry, const CreatureSnapshot& sna
     };
     for (const auto source : prepared) {
         const auto destination = remap.at(source);
+        registry.emplace<C::SimulationIdentityComponent>(
+            destination, scratch.get<C::CreatureRegionComponent>(source).persistent_id);
         copy.template operator()<C::TransformComponent>(source, destination);
         copy.template operator()<C::CreatureRegionComponent>(source, destination);
         copy.template operator()<C::CreatureCoarseComponent>(source, destination);
@@ -1479,7 +1485,8 @@ bool ValidateCreatureSnapshot(const CreatureSnapshot& snapshot,
                     "invalid creature owner or stamp");
         }
         entt::registry scratch;
-        luminumbra::foliage::ApplyPlantEntitySnapshot(scratch, plants);
+        Require(luminumbra::foliage::ApplyPlantEntitySnapshot(scratch, plants),
+                "invalid plant targets");
         ApplyCreatureSnapshot(scratch, snapshot);
         Require(SerializeCreatureSnapshot(BuildCreatureSnapshot(scratch)) ==
                     SerializeCreatureSnapshot(snapshot),

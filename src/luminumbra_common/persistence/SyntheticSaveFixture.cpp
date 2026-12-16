@@ -216,7 +216,8 @@ SyntheticSaveReport WriteSyntheticSave(const SyntheticSaveSpec& spec, const fs::
             return Fail(std::move(report),
                         save_errors.empty() ? "cannot persist preset" : save_errors.front());
         const Json metadata = {
-            {"container_version", WorldSaveService::kContainerVersion},
+            {"container_version", WorldSaveService::kIndexedMetadataVersion},
+            {"snapshotFormat", 1},
             {"terrainGenerationRevision", WorldSaveService::kTerrainGenerationRevision},
             {"authorityRulesRevision",
              luminumbra::core::SimulationIdentityValues::kAuthorityRulesRevision},

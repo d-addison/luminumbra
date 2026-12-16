@@ -4810,6 +4810,9 @@ public:
     [[nodiscard]] bool owns_transaction() const {
         return static_cast<bool>(m_transaction);
     }
+    [[nodiscard]] bool owns_indexed_baseline() const {
+        return m_transaction && m_transaction->was_indexed();
+    }
     // Owned scopes commit here; joined and inert scopes succeed trivially.
     bool commit(std::vector<std::string>* errors) {
         if (!m_transaction)
@@ -5292,9 +5295,12 @@ bool WorldSaveService::read_save_format(const std::filesystem::path& save_dir,
             return false;
         }
     }
-    if (metadata_missing && manifest_missing) {
+    if (manifest_missing) {
         try {
-            ReadWorldPersistenceInventory(save_dir, stop, false);
+            if (metadata_missing)
+                ReadWorldPersistenceInventory(save_dir, stop, false);
+            else
+                RefuseObsoleteWorldArtifacts(save_dir);
         } catch (const std::exception& error) {
             AddError(errors, error.what());
             return false;
@@ -5312,6 +5318,33 @@ bool WorldSaveService::read_save_format(const std::filesystem::path& save_dir,
     }
     if (admitted_index)
         *admitted_index = std::move(index);
+    return true;
+}
+
+bool WorldSaveService::initialize_plant_member(SaveTransaction& transaction,
+                                               const std::filesystem::path& save_dir,
+                                               std::vector<std::string>* errors,
+                                               CreatedWorldArtifacts* artifacts) {
+    // A newly created world may have no gameplay projection yet. Never
+    // synthesize a replacement for a missing committed or staged member.
+    if (!transaction.was_indexed() && !transaction.member_is_protected(kPlantPath) &&
+        SavedInputFile(plant_entities_path(save_dir)).missing()) {
+        world::ActiveRegionLedger ledger;
+        if (!load_active_regions(ledger, save_dir, errors))
+            return false;
+        Ecs::EntityRegistrySnapshot empty;
+        empty.next_id = ledger.next_persistent_id();
+        std::string payload;
+        if (!prepare_plant_entities(empty, payload, errors) ||
+            !transaction.protect({kPlantPath}, errors) ||
+            !WriteFileDurably(plant_entities_path(save_dir),
+                              payload,
+                              save_dir / "plant-entities.json",
+                              errors,
+                              nullptr,
+                              artifacts))
+            return false;
+    }
     return true;
 }
 
@@ -5364,6 +5397,10 @@ bool WorldSaveService::finalize_indexed_envelope(const std::filesystem::path& sa
         for (const auto& directory : {save_dir / "chunks", destination.parent_path()})
             if (!PublicationFilesystem::exists(directory))
                 artifacts->create_directory(directory);
+    }
+    if (!initialize_plant_member(*transaction, save_dir, errors, artifacts))
+        return false;
+    if (artifacts) {
         // Initial creation reserves each destination once. A payload writer may already have
         // published this identical manifest, in which case no second replacement is needed.
         std::string existing;
@@ -5526,7 +5563,22 @@ bool WorldSaveService::save_metadata_active_regions_and_ground_objects(
                            errors,
                            true,
                            artifacts);
-    if (!scope.ok() || !save_ground_objects(store, save_dir, errors, notifications))
+    if (!scope.ok())
+        return false;
+    // A standalone ground save may issue persistent IDs without changing any
+    // plants. Keep the committed roster and advance its shared cursor atomically.
+    // A full save stages its own roster, and a new world initializes it at commit.
+    if (scope.owns_indexed_baseline()) {
+        Ecs::EntityRegistrySnapshot plants;
+        if (!load_plant_entities(plants, save_dir, errors))
+            return false;
+        if (plants.next_id < ledger.next_persistent_id()) {
+            plants.next_id = ledger.next_persistent_id();
+            if (!save_plant_entities(plants, save_dir, errors))
+                return false;
+        }
+    }
+    if (!save_ground_objects(store, save_dir, errors, notifications))
         return false;
     auto saved_ledger = ledger;
     return save_metadata_and_active_regions(bytes, saved_ledger, save_dir, errors, artifacts) &&
@@ -5776,203 +5828,14 @@ WorldSaveService::plant_identities_path(const std::filesystem::path& save_dir) {
     return region_directory(save_dir) / "plant-identities.json";
 }
 
-namespace {
-bool IdentityComponent(std::string_view type) {
-    constexpr std::array<std::string_view, 7> types = {"PlantRegion",
-                                                       "PollinationTag",
-                                                       "Combustible",
-                                                       "Mortal",
-                                                       "Grazeable",
-                                                       "WaterSource",
-                                                       "IgnitionSource"};
-    return std::find(types.begin(), types.end(), type) != types.end();
-}
-
-// Only the fixed, numerically admitted component set reaches this combined budget check.
-bool PlantComponentBudget(const Ecs::EntityRegistrySnapshot& snapshot) {
-    std::size_t aggregate = 0;
-    for (const auto& entity : snapshot.entities) {
-        for (const auto& component : entity.components) {
-            std::string encoded;
-            if (!BoundedJsonDump(component.data, SavedInputLimits::kPlantComponentBytes, encoded) ||
-                encoded.size() > SavedInputLimits::kPlantComponentAggregateBytes - aggregate)
-                return false;
-            aggregate += encoded.size();
-        }
-    }
-    return true;
-}
-
-bool MergePlantIdentities(const std::string& map_bytes,
-                          const std::string& payload,
-                          Ecs::EntityRegistrySnapshot& plants,
-                          std::vector<std::string>* errors) {
-    const auto refuse = [&](const char* message) {
-        AddError(errors, std::string("Corrupt plant authority: ") + message);
-        return false;
-    };
-    if (!AdmitPlantComponentBytes(map_bytes))
-        return refuse("identity map JSON compatibility limit.");
-    try {
-        const auto map = nlohmann::json::parse(map_bytes);
-        if (!map.is_object() || map.size() != 4)
-            return refuse("malformed identity map.");
-        if (!map.at("version").is_number_unsigned() || map.at("version") != 1u)
-            return refuse("unsupported identity map version (future format).");
-        if (!map.at("payload_bytes").is_number_unsigned() ||
-            !map.at("payload_fnv64").is_number_unsigned() ||
-            map.at("payload_bytes") != payload.size() ||
-            map.at("payload_fnv64") != fnv1a64_bytes(payload.data(), payload.size()))
-            return refuse("identity map payload digest/length mismatch.");
-        const auto& entries = map.at("plants");
-        if (!entries.is_array() || plants.entities.empty() ||
-            entries.size() != plants.entities.size())
-            return refuse("orphaned identity map or roster length mismatch.");
-        std::set<std::uint64_t> payload_ids;
-        for (std::size_t i = 0; i < entries.size(); ++i) {
-            const auto& entry = entries[i];
-            auto& plant = plants.entities[i];
-            if (!payload_ids.insert(plant.entity_id).second)
-                return refuse("duplicate payload entity ID.");
-            if (!entry.is_object() || entry.size() != 5 ||
-                !entry.at("persistent_id").is_number_unsigned() ||
-                !entry.at("components").is_array())
-                return refuse("invalid identity map entry.");
-            plant.legacy_entity_id = plant.entity_id;
-            plant.entity_id = entry.at("persistent_id").get<std::uint64_t>();
-            plant.components.push_back({"PlantRegion",
-                                        {{"owner_x", entry.at("owner_x")},
-                                         {"owner_z", entry.at("owner_z")},
-                                         {"region_stamp", entry.at("region_stamp")}}});
-            for (const auto& component : entry.at("components")) {
-                const auto type = component.at("type").get<std::string>();
-                if (type == "PlantRegion" || !IdentityComponent(type))
-                    return refuse("invalid identity map component.");
-                plant.components.push_back({type, component.at("data")});
-            }
-        }
-        plants.persistent_identity = true;
-        if (!luminumbra::foliage::ValidatePlantEntitySnapshot(plants))
-            return refuse("invalid identity or component value.");
-        if (!PlantComponentBudget(plants))
-            return refuse("combined component JSON compatibility limit.");
-        return true;
-    } catch (const nlohmann::json::exception&) {
-        return refuse("malformed identity map.");
-    }
-}
-} // namespace
-
 bool WorldSaveService::prepare_plant_entities(const Ecs::EntityRegistrySnapshot& snapshot,
                                               std::string& bytes,
-                                              std::vector<std::string>* errors,
-                                              std::string* identity_bytes) {
-    if (!luminumbra::foliage::ValidatePlantEntitySnapshot(snapshot, false)) {
-        AddError(errors,
-                 snapshot.persistent_identity
-                     ? "Corrupt plant authority: invalid identity or component value."
-                     : "Saved-input admission refused: invalid plant component value.");
-        return false;
-    }
-    std::size_t aggregate = 0;
-    for (const auto& entity : snapshot.entities) {
-        for (const auto& component : entity.components) {
-            std::string encoded;
-            // The envelope adds five object/array levels before component data.
-            if (!AdmitJsonValueDepth(component.data,
-                                     SavedInputLimits::kJsonNestingDepth - 5,
-                                     SavedInputLimits::kPlantComponentBytes) ||
-                !BoundedJsonDump(component.data, SavedInputLimits::kPlantComponentBytes, encoded) ||
-                encoded.size() > SavedInputLimits::kPlantComponentAggregateBytes - aggregate) {
-                AddError(errors,
-                         "Saved-input admission refused: plant component JSON compatibility limit "
-                         "(1 MiB each, 128 MiB aggregate).");
-                return false;
-            }
-            aggregate += encoded.size();
-        }
-    }
-    // Preserve the existing serializer's ordering and exact pretty-file bytes,
-    // with bounded output rather than an unbounded dump followed by a size check.
-    // Both arrays follow legacy runtime-handle order; identities never enter the payload.
-    std::vector<const Ecs::EntitySnapshotRecord*> ordered;
-    // The pointer ordering buffer is bounded by the existing 256 MiB file budget.
-    if (snapshot.entities.size() > SavedInputLimits::kPlantFileBytes / sizeof(ordered.front())) {
-        AddError(errors,
-                 "Saved-input admission refused: plant roster exceeds compatibility limit.");
-        return false;
-    }
-    ordered.reserve(snapshot.entities.size());
-    for (const auto& entity : snapshot.entities)
-        ordered.push_back(&entity);
-    const auto legacy_id = [&](const auto* entity) {
-        return snapshot.persistent_identity ? entity->legacy_entity_id : entity->entity_id;
-    };
-    std::sort(ordered.begin(), ordered.end(), [&](const auto* lhs, const auto* rhs) {
-        return legacy_id(lhs) < legacy_id(rhs);
-    });
-    nlohmann::json entities = nlohmann::json::array();
-    nlohmann::json identities = nlohmann::json::array();
-    std::size_t components = 0;
-    for (const auto* entity : ordered) {
-        nlohmann::json values = nlohmann::json::array();
-        nlohmann::json enabled = nlohmann::json::array();
-        for (const auto& component : entity->components) {
-            if (snapshot.persistent_identity && IdentityComponent(component.type)) {
-                if (component.type != "PlantRegion")
-                    enabled.push_back({{"type", component.type}, {"data", component.data}});
-                continue;
-            }
-            values.push_back({{"type", component.type}, {"data", component.data}});
-            ++components;
-        }
-        const auto component_order = [](const auto& lhs, const auto& rhs) {
-            return lhs.at("type") < rhs.at("type");
-        };
-        std::sort(values.begin(), values.end(), component_order);
-        std::sort(enabled.begin(), enabled.end(), component_order);
-        entities.push_back({{"entity_id", legacy_id(entity)},
-                            {"name", entity->name},
-                            {"components", std::move(values)}});
-        if (snapshot.persistent_identity) {
-            const auto* owner =
-                luminumbra::foliage::pp_detail::ComponentData(*entity, "PlantRegion");
-            if (!owner)
-                return false; // Already required by snapshot admission.
-            identities.push_back({{"persistent_id", entity->entity_id},
-                                  {"owner_x", owner->at("owner_x")},
-                                  {"owner_z", owner->at("owner_z")},
-                                  {"region_stamp", owner->at("region_stamp")},
-                                  {"components", std::move(enabled)}});
-        }
-    }
-    nlohmann::json envelope = {{"schema", Ecs::EntitySnapshotSchema()},
-                               {"order_contract", Ecs::EntitySnapshotOrderContract()},
-                               {"entity_count", snapshot.entities.size()},
-                               {"component_count", components},
-                               {"entities", std::move(entities)}};
-    std::string checked;
-    if (!BoundedJsonDump(envelope, SavedInputLimits::kPlantFileBytes, checked, 4)) {
-        AddError(errors,
-                 "Saved-input admission refused: plant file exceeds 256 MiB compatibility limit.");
-        return false;
-    }
-    std::string checked_map;
-    if (!identities.empty() &&
-        !BoundedJsonDump({{"version", 1u},
-                          {"payload_bytes", checked.size()},
-                          {"payload_fnv64", fnv1a64_bytes(checked.data(), checked.size())},
-                          {"plants", std::move(identities)}},
-                         SavedInputLimits::kPlantFileBytes,
-                         checked_map,
-                         4)) {
-        AddError(errors, "Corrupt plant authority: identity map exceeds compatibility limit.");
-        return false;
-    }
-    bytes = std::move(checked);
-    if (identity_bytes)
-        *identity_bytes = std::move(checked_map);
-    return true;
+                                              std::vector<std::string>* errors) {
+    std::string error;
+    if (luminumbra::foliage::EncodePlantSnapshot(snapshot, bytes, error))
+        return true;
+    AddError(errors, error);
+    return false;
 }
 
 bool WorldSaveService::save_plant_entities(const Luminumbra::Ecs::EntityRegistrySnapshot& snapshot,
@@ -5986,12 +5849,8 @@ bool WorldSaveService::save_plant_entities(const Luminumbra::Ecs::EntityRegistry
 bool WorldSaveService::PreparedPlantWrite::prepare(const Ecs::EntityRegistrySnapshot& snapshot,
                                                    std::vector<std::string>* errors) {
     m_prepared = false;
-    m_bytes.clear();
-    if (!prepare_plant_entities(snapshot, m_bytes, errors, &m_identity_bytes))
-        return false;
-    m_empty = snapshot.entities.empty();
-    m_prepared = true;
-    return true;
+    m_prepared = prepare_plant_entities(snapshot, m_bytes, errors);
+    return m_prepared;
 }
 
 bool WorldSaveService::PreparedPlantWrite::publish(const std::filesystem::path& save_dir,
@@ -6004,78 +5863,88 @@ bool WorldSaveService::PreparedPlantWrite::publish(const std::filesystem::path& 
     }
     if (!validate_save(save_dir, errors))
         return false;
-    TransactionScope scope(save_dir, {}, errors, !m_identity_bytes.empty());
+    const auto path = plant_entities_path(save_dir);
+    const detail::RegionFileWriteGuard transaction(path);
+    const auto staging = save_dir / path.filename();
+    // A fresh standalone transaction has no previous staging in its inventory.
+    // Reclaim the old standalone prefix before opening it. An enclosing journal
+    // may remove only its own staging.
+    if (!journal_pending(save_dir) || SaveTransaction::active_for(save_dir))
+        ReclaimAbandonedStaging(staging, true);
+    // Even an unchanged member needs a transaction entry for the file-version
+    // check. A retry after a clean save must retain the original member generation.
+    TransactionScope scope(save_dir, {kPlantPath}, errors, true);
     if (!scope.ok())
         return false;
-    if (!m_empty && !scope.engaged() && !EnsureStandaloneManifest(save_dir, errors))
-        return false;
-    const std::filesystem::path path = plant_entities_path(save_dir);
-    const detail::RegionFileWriteGuard transaction(path);
-    // Like ledger staging, abandoned plant copies must live outside the strict
-    // region scan. Reclaim them even when the new roster is empty.
-    const auto staging = save_dir / path.filename();
-    if (scope.engaged())
-        ReclaimAbandonedStaging(staging, true);
-    else
-        ReclaimAbandonedStaging(staging);
-    const auto identity_path = plant_identities_path(save_dir);
-    const detail::RegionFileWriteGuard identity_guard(identity_path);
-    ReclaimAbandonedStaging(save_dir / identity_path.filename(), true);
-    // Protect both before publishing either; the index commits their binding last.
-    if (auto* active = SaveTransaction::active_for(save_dir);
-        active &&
-        !active->protect(
-            {"chunks/region/plant-entities.json", "chunks/region/plant-identities.json"}, errors))
-        return false;
-    if (!m_empty && !m_identity_bytes.empty() && !FileBytesEqual(path, m_bytes)) {
-        MemberPublicationBatch publications;
-        return write_member_bytes(
-                   save_dir, "chunks/region/plant-identities.json", m_identity_bytes, errors) &&
-               WriteFileDurably(path, m_bytes, staging, errors) && publications.publish(errors) &&
-               scope.commit(errors);
-    }
-    if (!m_identity_bytes.empty()) {
-        if (!write_member_bytes(
-                save_dir, "chunks/region/plant-identities.json", m_identity_bytes, errors))
-            return false;
-    } else if (!durable_remove(identity_path, errors)) {
+    if (!SavedInputFile(plant_identities_path(save_dir)).missing()) {
+        AddError(errors, "Corrupt plant authority: unsupported plant identity sidecar.");
         return false;
     }
-    if (!m_empty && FileBytesEqual(path, m_bytes)) {
-        if (auto* active = SaveTransaction::active_for(save_dir);
-            active && active->member_is_protected("chunks/region/plant-entities.json") &&
-            !SaveTransaction::check_publication_target(path, errors))
-            return false;
-        return scope.commit(errors);
-    }
-    if (auto* active = SaveTransaction::active_for(save_dir);
-        active && !active->protect({"chunks/region/plant-entities.json"}, errors))
-        return false;
-    std::error_code ec;
-    if (m_empty) {
-        // No plants -> no file (a no-plant save is byte-identical). Retire any stale file.
-        if (scope.engaged())
-            return durable_remove(path, errors) && scope.commit(errors);
-        {
-            const auto publish = LockPublication(path);
-            if (!AllowPublication(path, true, errors)) {
-                AddError(errors,
-                         "failed to remove plant entities file: " +
-                             Filesystem::GenericUtf8PathString(path));
-                return false;
-            }
-            PublicationFilesystem::remove(path, ec);
-        }
-        if (ec) {
-            AddError(errors,
-                     "failed to remove plant entities file: " +
-                         Filesystem::GenericUtf8PathString(path) + ": " + ec.message());
-            return false;
-        }
-        return FlushRemovalDirectory(path, errors) && scope.commit(errors);
-    }
+    if (FileBytesEqual(path, m_bytes))
+        return SaveTransaction::check_publication_target(path, errors) && scope.commit(errors);
     return WriteFileDurably(path, m_bytes, staging, errors) && scope.commit(errors);
 }
+
+namespace {
+bool ReadPlantMember(Ecs::EntityRegistrySnapshot& out,
+                     const std::filesystem::path& save_dir,
+                     std::vector<std::string>* errors,
+                     const std::stop_token& stop,
+                     bool committed) {
+    const auto refuse = [errors, &stop](const std::string& reason) {
+        AddError(errors,
+                 stop.stop_requested() ? "Saved-world validation cancelled."
+                                       : "Corrupt plant authority: " + reason);
+        return false;
+    };
+    if (stop.stop_requested())
+        return refuse({});
+    // A committed roster belongs to the admitted world. Preserve control-file
+    // refusals even if its plant member is also missing or corrupt. Staged bytes
+    // are checked against the new generation by validate_plant_commit instead.
+    SnapshotIndex index;
+    WorldSaveService::SaveFormat format;
+    if (committed && !WorldSaveService::read_save_format(save_dir, format, errors, stop, &index))
+        return false;
+    const SavedInputFile input(WorldSaveService::plant_entities_path(save_dir));
+    if (!SavedInputFile(WorldSaveService::plant_identities_path(save_dir)).missing())
+        return refuse("unsupported plant identity sidecar.");
+    if (input.missing()) {
+        if (!committed || format.indexed ||
+            !SavedInputFile(save_dir / "world_info.json").missing() ||
+            !SavedInputFile(WorldSaveService::world_manifest_path(save_dir)).missing() ||
+            !SavedInputFile(WorldSaveService::active_regions_path(save_dir)).missing() ||
+            !SavedInputFile(save_dir / "aether_state.efs").missing())
+            return refuse("unsupported save format, missing luminumbra.plants.v2.");
+        out = {};
+        return true;
+    }
+    std::string bytes, error;
+    if (!input.read(bytes, SavedInputLimits::kPlantFileBytes, stop))
+        return refuse("unreadable or oversized plant payload.");
+    Ecs::EntityRegistrySnapshot candidate;
+    if (!luminumbra::foliage::DecodePlantSnapshot(bytes, candidate, error)) {
+        AddError(errors, error);
+        return false;
+    }
+    if (committed) {
+        bool matched = false;
+        for (const auto& member : index.members) {
+            if (member.path == WorldSaveService::kRetiredPlantPath)
+                return refuse("unsupported indexed plant identity sidecar.");
+            if (member.path == WorldSaveService::kPlantPath)
+                matched = member.present && member.bytes == bytes.size() &&
+                          member.fnv64 == fnv1a64_bytes(bytes.data(), bytes.size());
+        }
+        if (!matched)
+            return refuse("missing or inconsistent indexed plant member.");
+    }
+    if (stop.stop_requested())
+        return refuse({});
+    out = std::move(candidate);
+    return true;
+}
+} // namespace
 
 bool WorldSaveService::load_plant_entities(Luminumbra::Ecs::EntityRegistrySnapshot& out,
                                            const std::filesystem::path& save_dir,
@@ -6083,77 +5952,16 @@ bool WorldSaveService::load_plant_entities(Luminumbra::Ecs::EntityRegistrySnapsh
                                            const std::stop_token& stop) {
     const detail::SnapshotReadOwnership ownership;
     LUMIN_PROFILE_ZONE_N("File plant entities load");
-    if (stop.stop_requested()) {
-        AddError(errors, "Saved-world validation cancelled.");
+    return ReadPlantMember(out, save_dir, errors, stop, true);
+}
+
+bool WorldSaveService::read_plant_cursor(const std::filesystem::path& save_dir,
+                                         std::uint64_t& next_id,
+                                         std::vector<std::string>* errors) {
+    Ecs::EntityRegistrySnapshot plants;
+    if (!load_plant_entities(plants, save_dir, errors))
         return false;
-    }
-    const std::filesystem::path path = plant_entities_path(save_dir);
-    const SavedInputFile input(path);
-    if (stop.stop_requested()) {
-        AddError(errors, "Saved-world validation cancelled.");
-        return false;
-    }
-    const SavedInputFile identity_input(plant_identities_path(save_dir));
-    if (input.missing() && !identity_input.missing()) {
-        AddError(errors, "Corrupt plant authority: identity map without plant payload.");
-        return false;
-    }
-    if (input.missing()) {
-        out = Luminumbra::Ecs::EntityRegistrySnapshot{};
-        return true; // clean miss: a fresh / no-plant world
-    }
-    std::string bytes;
-    if (!input.read(bytes, SavedInputLimits::kPlantFileBytes, stop)) {
-        AddError(
-            errors,
-            stop.stop_requested() ? "Saved-world validation cancelled."
-            : !identity_input.missing()
-                ? "Corrupt plant authority: unreadable plant payload: " +
-                      Filesystem::GenericUtf8PathString(path)
-                : "Saved-input admission refused: unreadable, non-regular or over 256 MiB plant "
-                  "entities file: " +
-                      Filesystem::GenericUtf8PathString(path));
-        return false;
-    }
-    std::vector<std::string> load_errors;
-    Luminumbra::Ecs::EntityRegistrySnapshot candidate;
-    if (!AdmitPlantComponentBytes(bytes)) {
-        AddError(errors,
-                 "Saved-input admission refused: plant component JSON compatibility limit (1 MiB "
-                 "each, 128 MiB aggregate).");
-        return false;
-    }
-    if (!Luminumbra::Ecs::LoadEntityRegistrySnapshotJson(bytes, candidate, load_errors, false)) {
-        for (const auto& e : load_errors)
-            AddError(errors, identity_input.missing() ? e : "Corrupt plant authority: " + e);
-        return false;
-    }
-    if (candidate.persistent_identity ||
-        !luminumbra::foliage::ValidatePlantEntitySnapshot(candidate, false)) {
-        AddError(errors,
-                 (candidate.persistent_identity || !identity_input.missing())
-                     ? "Corrupt plant authority: invalid identity or component value."
-                     : "Saved-input admission refused: invalid plant component value.");
-        return false;
-    }
-    if (!identity_input.missing()) {
-        std::string identity_bytes;
-        if (!identity_input.read(identity_bytes, SavedInputLimits::kPlantFileBytes, stop)) {
-            AddError(errors,
-                     stop.stop_requested()
-                         ? "Saved-world validation cancelled."
-                         : "Corrupt plant authority: unreadable or oversized identity map.");
-            return false;
-        }
-        if (!MergePlantIdentities(identity_bytes, bytes, candidate, errors))
-            return false;
-    }
-    if (stop.stop_requested()) {
-        AddError(errors, "Saved-world validation cancelled.");
-        return false;
-    }
-    Ecs::SortEntityRegistrySnapshot(candidate);
-    out = std::move(candidate);
+    next_id = plants.next_id;
     return true;
 }
 
@@ -8617,24 +8425,11 @@ bool WorldSaveService::member_digest_cancellable(const std::filesystem::path& sa
             }
         } else if (relative == "chunks/region/plant-entities.json") {
             Ecs::EntityRegistrySnapshot plants;
-            if (!AdmitPlantComponentBytes(member_bytes) ||
-                !Ecs::LoadEntityRegistrySnapshotJson(member_bytes, plants, diagnostics) ||
-                !luminumbra::foliage::ValidatePlantEntitySnapshot(plants, false)) {
-                error = first_error("corrupt plant entities");
+            if (!luminumbra::foliage::DecodePlantSnapshot(member_bytes, plants, error))
                 return false;
-            }
-        } else if (relative == "chunks/region/plant-identities.json") {
-            std::string payload;
-            const SavedInputFile input(plant_entities_path(save_dir));
-            Ecs::EntityRegistrySnapshot plants;
-            if (!input.read(payload, SavedInputLimits::kPlantFileBytes, stop) ||
-                !AdmitPlantComponentBytes(payload) ||
-                !Ecs::LoadEntityRegistrySnapshotJson(payload, plants, diagnostics, false) ||
-                plants.persistent_identity ||
-                !MergePlantIdentities(member_bytes, payload, plants, &diagnostics)) {
-                error = first_error("Corrupt plant authority: invalid identity map.");
-                return false;
-            }
+        } else if (relative == kRetiredPlantPath) {
+            error = "Corrupt plant authority: unsupported plant identity sidecar.";
+            return false;
         } else if (relative == luminumbra::ai::kCreaturePath) {
             luminumbra::ai::CreatureSnapshot snapshot;
             if (!luminumbra::ai::LoadCreatureSnapshot(member_bytes, snapshot, error))
@@ -10462,6 +10257,43 @@ std::string LoadSavedCreatureRoster(const SavedInputFile& input,
 }
 } // namespace
 
+// Validate the staged generation against itself, before the index is installed.
+// The committed index still describes the prior bytes during this call.
+bool WorldSaveService::validate_plant_commit(const std::filesystem::path& save_dir,
+                                             std::uint64_t minimum_id,
+                                             std::vector<std::string>* errors) {
+    Ecs::EntityRegistrySnapshot plants;
+    if (!ReadPlantMember(plants, save_dir, errors, {}, false))
+        return false;
+    world::ActiveRegionLedger ledger;
+    if (!load_active_regions(ledger, save_dir, errors))
+        return false;
+    if (plants.next_id < minimum_id || (SavedInputFile(active_regions_path(save_dir)).missing() &&
+                                        !ledger.reserve_persistent_ids(plants.next_id))) {
+        AddError(errors, "Corrupt plant authority: invalid or decreased allocator cursor.");
+        return false;
+    }
+    world::GroundObjectStore ground;
+    if (!load_ground_objects(ground, save_dir, ledger.next_persistent_id(), errors) ||
+        !GroundObjectsMatchLedger(ground, ledger, ledger.header_tick(), errors))
+        return false;
+    std::string error;
+    if (!luminumbra::foliage::ValidatePlantEntitySnapshot(plants, ledger, ground, error)) {
+        AddError(errors, error);
+        return false;
+    }
+    const SavedInputFile creatures(save_dir / luminumbra::ai::kCreaturePath);
+    if (!creatures.missing()) {
+        luminumbra::ai::CreatureSnapshot roster;
+        error = LoadSavedCreatureRoster(creatures, ledger, ground, plants, {}, roster);
+        if (!error.empty()) {
+            AddError(errors, error);
+            return false;
+        }
+    }
+    return true;
+}
+
 bool WorldSaveService::load_world_impl(WorldStreamingState& state,
                                        const std::filesystem::path& save_dir,
                                        std::vector<std::string>& errors,
@@ -10785,26 +10617,28 @@ bool WorldSaveService::load_world_impl(WorldStreamingState& state,
                 !validate_field_pages(save_dir, ledger, &errors, stop) ||
                 !ValidateRegionalEnergy(save_dir, ledger, &errors, stop))
                 return reject("");
-            Ecs::EntityRegistrySnapshot plants;
-            if (!load_plant_entities(plants, save_dir, &errors, stop))
-                return reject("");
             const SavedInputFile creature_input(save_dir / luminumbra::ai::kCreaturePath);
-            if (plants.persistent_identity || !creature_input.missing()) {
-                if (!indexed && !creature_input.missing())
-                    return reject("Corrupt creature authority: missing snapshot index.");
+            if (indexed || !creature_input.missing() ||
+                !SavedInputFile(plant_entities_path(save_dir)).missing() ||
+                !SavedInputFile(plant_identities_path(save_dir)).missing()) {
+                Ecs::EntityRegistrySnapshot plants;
+                if (!load_plant_entities(plants, save_dir, &errors, stop))
+                    return reject("");
                 if (!indexed)
-                    return reject(
-                        "Corrupt plant authority: identity map requires a snapshot index.");
+                    return reject("Corrupt plant authority: missing snapshot index.");
+                if (SavedInputFile(active_regions_path(save_dir)).missing() &&
+                    !ledger.reserve_persistent_ids(plants.next_id))
+                    return reject("Corrupt plant authority: invalid allocator.");
                 world::GroundObjectStore ground;
                 if (!load_ground_objects(
                         ground, save_dir, ledger.next_persistent_id(), &errors, stop))
                     return reject("");
                 std::string plant_error;
-                if (plants.persistent_identity && !luminumbra::foliage::ValidatePlantEntitySnapshot(
-                                                      plants, ledger, ground, plant_error))
+                if (!luminumbra::foliage::ValidatePlantEntitySnapshot(
+                        plants, ledger, ground, plant_error))
                     return reject(plant_error);
                 if (!creature_input.missing()) {
-                    const std::string creature_error = LoadSavedCreatureRoster(
+                    const auto creature_error = LoadSavedCreatureRoster(
                         creature_input, ledger, ground, plants, stop, roster);
                     if (!creature_error.empty())
                         return reject(creature_error);

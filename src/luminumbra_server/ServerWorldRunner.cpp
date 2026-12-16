@@ -192,6 +192,24 @@ world::AuthorityBootDescriptor DescribeWorkload(const ServerWorldRunnerConfig& c
     return boot;
 }
 
+// A body-step participant owns its avatar's motion: read the settled position and
+// velocity from the body, never from the frozen character. Empty roster: no-op.
+void SyncBodyParticipants(const world::GameSession& session,
+                          std::vector<World::PlayerAvatar>& avatars) {
+    if (!session.BodyParticipationActive()) {
+        return;
+    }
+    for (const auto& participant : session.BodyParticipants()) {
+        if (participant.slot >= avatars.size()) {
+            continue;
+        }
+        if (const auto motion = session.BodyParticipantMotion(participant.key)) {
+            avatars[participant.slot].position = motion->position;
+            avatars[participant.slot].velocity = motion->velocity;
+        }
+    }
+}
+
 } // namespace
 
 world::AuthorityBootDescriptor
@@ -827,6 +845,7 @@ ServerTickReport ServerWorldRunner::RunFixedTicks(std::uint64_t tick_count,
                 m_avatars[i].position = physics_system->get_avatar_position(i);
                 m_avatars[i].velocity = physics_system->get_avatar_velocity(i);
             }
+            SyncBodyParticipants(*m_session, m_avatars);
         }
         budget.Record(BudgetStage::ServerPhysics,
                       budget_tick,
@@ -866,6 +885,9 @@ ServerTickReport ServerWorldRunner::RunFixedTicks(std::uint64_t tick_count,
                 m_avatars[i].velocity = physics_system->get_avatar_velocity(i);
             }
         }
+        // The dispatch settled inside the tick, so the anchors and the entity hash
+        // see the published positions in both host modes.
+        SyncBodyParticipants(*m_session, m_avatars);
         report.frames_executed += 1;
         if (m_continuationOptions.owner_continuation) {
             ++m_ownerStreamTick;
@@ -1327,9 +1349,10 @@ std::size_t ServerWorldRunner::CreatureCount() const {
         .size();
 }
 
-void ServerWorldRunner::Shutdown(world::WorldStateSaveReport* shutdown_save_report) {
+ServerShutdownResult
+ServerWorldRunner::Shutdown(world::WorldStateSaveReport* shutdown_save_report) {
     if (m_shutdown) {
-        return;
+        return m_shutdownResult;
     }
     m_shutdown = true;
 
@@ -1338,7 +1361,11 @@ void ServerWorldRunner::Shutdown(world::WorldStateSaveReport* shutdown_save_repo
         // Save on shutdown via WorldSaveService (incremental contract: a
         // never-edited world writes no chunk snapshot).
         world::WorldStateSaveReport save_report;
-        m_session->SaveWorldState(&save_report);
+        const bool owes_save = !m_session->GetWorldSaveDir().empty();
+        m_shutdownResult.save_failed = !m_session->SaveWorldState(&save_report) && owes_save;
+        if (const auto& fault = m_session->GetRegionSchedulerFault()) {
+            m_shutdownResult.fault_message = fault->message;
+        }
         if (shutdown_save_report) {
             *shutdown_save_report = save_report;
         }
@@ -1354,6 +1381,7 @@ void ServerWorldRunner::Shutdown(world::WorldStateSaveReport* shutdown_save_repo
         m_jobSystem.shutdown();
     }
     m_booted = false;
+    return m_shutdownResult;
 }
 
 } // namespace Luminumbra::Server

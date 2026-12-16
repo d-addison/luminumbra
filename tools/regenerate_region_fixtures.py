@@ -176,8 +176,19 @@ def validate_index(document: dict, members: dict) -> None:
         previous = path
         if state == "present":
             present.add(path)
-            require(path in members and record["bytes"] == members[path]["bytes"]
-                    and digest.lower() == members[path]["fnv64"],
+            require(path in members, "indexed member missing from capture")
+            size, checksum = members[path]["bytes"], members[path]["fnv64"]
+            if path == REGION:
+                # These two scenarios contain one origin chunk at LOD 0.
+                # WorldSaveService::Lod0Fingerprint omits the eight-byte
+                # container header and the LOD byte after the chunk ID.
+                raw = bytes.fromhex(members[path]["hex"])
+                require(len(raw) > 26 and raw[:17] == b"LMR1\x02\0\x01\0" + bytes(9)
+                        and int.from_bytes(raw[22:26], "little") == len(raw) - 26,
+                        "invalid indexed origin chunk")
+                logical = raw[8:16] + raw[17:]
+                size, checksum = len(logical), fnv64(logical)
+            require(record["bytes"] == size and digest.lower() == checksum,
                     "snapshot member metadata does not match captured payload")
     require(present == set(members) - {INDEX}, "incomplete snapshot member inventory")
 
@@ -199,8 +210,8 @@ def artifacts(data: bytes) -> dict[str, bytes]:
         legacy = {REGION, MANIFEST}
         if scenario == "devel-off-plant-edit":
             legacy.add(PLANTS)
-        # Admit the current writer and the later v2 writer without requiring any
-        # intervening implementation. Indexed captures always include an envelope.
+        # Historical unindexed captures remain inspectable here. The current
+        # indexed writer always emits a v2 envelope, including an empty roster.
         require(set(members) in (legacy, legacy | {PLANTS, INDEX}),
                 "unexpected or missing capture member")
         index_document = None
@@ -220,10 +231,11 @@ def artifacts(data: bytes) -> dict[str, bytes]:
             if name.endswith(".json"):
                 document = parse_json(payload)
                 if name == MANIFEST:
+                    version = 2 if INDEX in members else 1
                     require(document == {"container": "LMR1", "container_version": 2,
                                          "terrainGenerationRevision": 1,
-                                         "authorityRulesRevision": 19,
-                                         "schema": "luminumbra.persistence.world_manifest.v1"}
+                                         "authorityRulesRevision": 20,
+                                         "schema": f"luminumbra.persistence.world_manifest.v{version}"}
                             and type(document["terrainGenerationRevision"]) is int
                             and type(document["authorityRulesRevision"]) is int,
                             "invalid world manifest")

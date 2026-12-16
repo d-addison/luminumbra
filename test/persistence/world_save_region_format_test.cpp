@@ -2,6 +2,7 @@
 // (world-hash equality is the migration gate),.bak retention, and
 // O(edited regions) incremental saves. Container spec:
 // design decisions, section 3.
+#include "../support/IndexedSaveFixture.h"
 #include "gtest/gtest.h"
 
 #include "../support/PersistenceFileOps.h"
@@ -1116,6 +1117,10 @@ TEST(WorldSaveRegionFormat, ExactIndexedReadDistinguishesAbsentFromLostOrCorrupt
         ASSERT_TRUE(WorldSaveService{}.save_world(state, save.path));
         ASSERT_TRUE(transaction.commit(nullptr));
     }
+    Luminumbra::Ecs::EntityRegistrySnapshot empty;
+    ASSERT_TRUE(WorldSaveService::load_plant_entities(empty, save.path));
+    EXPECT_TRUE(empty.entities.empty());
+    EXPECT_EQ(empty.next_id, 1u);
     const auto found = WorldSaveService::read_chunk(save.path, {40, 0, -40}, true);
     ASSERT_EQ(found.status, WorldSaveService::ChunkReadStatus::Found);
     ASSERT_NE(found.chunk, nullptr);
@@ -1273,7 +1278,7 @@ TEST(WorldSaveRegionFormat, FutureMetadataRefusesBeforeReadingRegion) {
     ASSERT_TRUE(WorldSaveService::save_metadata(
         nlohmann::json{{"container_version", WorldSaveService::kContainerVersion},
                        {"terrainGenerationRevision", 1},
-                       {"authorityRulesRevision", 19}}
+                       {"authorityRulesRevision", 20}}
             .dump(),
         save.path));
     {
@@ -1689,7 +1694,7 @@ TEST(WorldSaveRegionFormat, JoinedIncrementalSaveAcknowledgesOnlyCommittedUnchan
     chunk->sdf_data.assign(17 * 17 * 17, 1.0f);
     chunk->mark_voxel_data_dirty();
     chunk->mark_water_state_dirty();
-    ASSERT_TRUE(WorldSaveService{}.save_world(state, save.path));
+    ASSERT_TRUE(Luminumbra::Test::SaveIndexedWorld(state, save.path));
     for (const int mode : {0, 1, 2}) {
         SCOPED_TRACE(mode);
         chunk->mark_voxel_data_dirty();
@@ -1724,7 +1729,7 @@ TEST(WorldSaveRegionFormat, MetadataByteAndTextCompatibilityBoundariesPreserveEx
         return output.good();
     };
     const std::string base =
-        R"({"container_version":2,"terrainGenerationRevision":1,"authorityRulesRevision":19})";
+        R"({"container_version":2,"terrainGenerationRevision":1,"authorityRulesRevision":20})";
     std::string exact = base;
     exact.resize(SavedInputLimits::kMetadataBytes, ' ');
     ASSERT_TRUE(WorldSaveService::save_metadata(exact, directory.path));
@@ -1747,7 +1752,7 @@ TEST(WorldSaveRegionFormat, MetadataByteAndTextCompatibilityBoundariesPreserveEx
                                                              : SavedInputLimits::kWorldSeedBytes;
         nlohmann::json metadata = {{"container_version", 2},
                                    {"terrainGenerationRevision", 1},
-                                   {"authorityRulesRevision", 19},
+                                   {"authorityRulesRevision", 20},
                                    {key, std::string(maximum, 'x')}};
         ASSERT_TRUE(WorldSaveService::save_metadata(metadata.dump(), directory.path));
         EXPECT_TRUE(WorldSaveService::read_clock_metadata(directory.path, clock, required));
@@ -1772,7 +1777,7 @@ TEST(WorldSaveRegionFormat, NormalizedMetadataLimitIsAdmittedBeforeEitherPairedW
         ASSERT_TRUE(installed_ledger.try_set_local_anchor(Vec3{}));
         nlohmann::json installed = {{"container_version", 2},
                                     {"terrainGenerationRevision", 1},
-                                    {"authorityRulesRevision", 19}};
+                                    {"authorityRulesRevision", 20}};
         WorldClock(100, WorldCalendar::Legacy()).write_metadata(installed);
         ASSERT_TRUE(WorldSaveService::save_metadata_and_active_regions(
             installed.dump(), installed_ledger, directory.path));
@@ -1786,7 +1791,7 @@ TEST(WorldSaveRegionFormat, NormalizedMetadataLimitIsAdmittedBeforeEitherPairedW
 
         nlohmann::json candidate = {{"container_version", 2},
                                     {"terrainGenerationRevision", 1},
-                                    {"authorityRulesRevision", 19},
+                                    {"authorityRulesRevision", 20},
                                     {"calendar", installed.at("calendar")},
                                     {"extension", ""}};
         auto normalized = candidate;
@@ -1890,8 +1895,7 @@ TEST(WorldSaveRegionFormat, CancellationAtEachSavedPayloadOpenDiscardsStagedAuth
     using namespace Luminumbra::Persistence;
     TempSaveDir directory("cancel_payload_open");
     WorldStreamingState state;
-    AddFixtureChunk(state, IVec3(0, 0, 0), 1);
-    ASSERT_TRUE(WorldSaveService{}.save_world(state, directory.path));
+    state.get_or_create_chunk({0, 0, 0})->sdf_data.assign(17 * 17 * 17, -2.0f);
     world::WorldClock clock(100);
     world::ActiveRegionLedger ledger({}, clock);
     // Empty anchorless ledgers intentionally have no file. Persist authority so
@@ -1899,14 +1903,16 @@ TEST(WorldSaveRegionFormat, CancellationAtEachSavedPayloadOpenDiscardsStagedAuth
     ledger.set_local_anchor(Vec3(1, 2, 3));
     nlohmann::json metadata = {{"container_version", WorldSaveService::kContainerVersion},
                                {"terrainGenerationRevision", 1},
-                               {"authorityRulesRevision", 19}};
+                               {"authorityRulesRevision", 20}};
     clock.write_metadata(metadata);
+    std::vector<std::string> save_errors;
+    metadata["container_version"] = WorldSaveService::kIndexedMetadataVersion;
+    metadata["snapshotFormat"] = 1;
     ASSERT_TRUE(WorldSaveService::save_metadata_and_active_regions(
-        metadata.dump(), ledger, directory.path));
-    Ecs::EntityRegistrySnapshot plants;
-    plants.entities.push_back(
-        Ecs::EntitySnapshotRecord{.entity_id = 1, .name = "plant", .components = {}});
-    ASSERT_TRUE(WorldSaveService::save_plant_entities(plants, directory.path));
+        metadata.dump(), ledger, directory.path, &save_errors))
+        << ::testing::PrintToString(save_errors);
+    ASSERT_TRUE(WorldSaveService{}.save_world(state, directory.path, &save_errors))
+        << ::testing::PrintToString(save_errors);
     for (const auto& path : {directory.path / "world_info.json",
                              WorldSaveService::world_manifest_path(directory.path),
                              WorldSaveService::region_file_path(directory.path, 0, 0),
@@ -1943,7 +1949,7 @@ TEST(WorldSaveRegionFormat, CancellationAtMetadataCloseWithoutPayloadsIsNotAClea
     TempSaveDir directory("metadata_close_cancellation");
     const auto path = directory.path / "world_info.json";
     const std::string metadata =
-        R"({"container_version":2,"terrainGenerationRevision":1,"authorityRulesRevision":19})";
+        R"({"container_version":2,"terrainGenerationRevision":1,"authorityRulesRevision":20})";
     ASSERT_TRUE(WorldSaveService::write_file_durably(path, metadata));
     CancelSavedRead cancellation(path, true);
     WorldStreamingState loaded;
@@ -2444,10 +2450,10 @@ TEST(WorldSaveRegionFormat, SavedJsonDepthBoundaryCoversMetadataManifestAndPrese
         const auto depth = SavedInputLimits::kJsonNestingDepth - 1 + (over ? 1u : 0u);
         const auto extension = nested(depth);
         const auto metadata =
-            R"({"container_version":2,"terrainGenerationRevision":1,"authorityRulesRevision":19,"extension":)" +
+            R"({"container_version":2,"terrainGenerationRevision":1,"authorityRulesRevision":20,"extension":)" +
             extension + "}";
         const auto manifest =
-            R"({"schema":"luminumbra.persistence.world_manifest.v1","container":"LMR1","container_version":2,"terrainGenerationRevision":1,"authorityRulesRevision":19,"extension":)" +
+            R"({"schema":"luminumbra.persistence.world_manifest.v1","container":"LMR1","container_version":2,"terrainGenerationRevision":1,"authorityRulesRevision":20,"extension":)" +
             extension + "}";
         for (const auto& name : {"world_info.json", "manifest.json", "preset.json"}) {
             const auto path = directory.path / name;

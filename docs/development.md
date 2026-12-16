@@ -471,12 +471,12 @@ evidence.
 Native validation against each platform's unsharded inventory is still required
 before rollout; offline regressions do not establish platform qualification.
 
-Blocking clang-tidy analysis runs in five path-hash shards on standard Ubuntu
+Blocking clang-tidy analysis runs in six path-hash shards on standard Ubuntu
 runners, each with a 60-minute timeout. Together they analyse every configured
 first-party translation unit and its headers on every executed merged-tip run;
 pushes use `writeonly` caching and never skip analysis. PRs restore only their
 matching shard's cache. The required `Static analysis / clang-tidy` check aggregates the
-shards and requires all five to succeed whenever native analysis is needed.
+shards and requires all six to succeed whenever native analysis is needed.
 The shards use the same path gate as other heavy lanes. On ready PRs where
 classification succeeds with `needs_cpp=false`, skipped shards produce a successful
 aggregate with an explicit routed-skip summary. Missing or failed classification
@@ -599,7 +599,8 @@ reopening the pull request.
 The required `Linux / GCC` aggregate waits for all three GCC shards and the separate
 `Linux / Python contracts` job. The Python job runs on Ubuntu 24.04 with a
 20-minute timeout and the same draft rejection as the GCC producer. It installs
-numpy, Pillow and jsonschema and runs `ci_paths.py python-tests` when
+numpy, Pillow and jsonschema and runs `ci_paths.py python-tests --jobs 2`, which runs
+two test files at a time and keeps the job well inside its limit, when
 `needs_cpp=false` or `needs_python` is true or missing. This retains standalone
 coverage for documentation-only, mixed Python/native and full push/manual runs.
 The GCC shards retain their 60-minute timeouts and run no standalone Python plan.

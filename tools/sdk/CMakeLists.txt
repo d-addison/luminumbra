@@ -8,8 +8,10 @@ endif()
 get_filename_component(SDK_ROOT "${CMAKE_CURRENT_LIST_DIR}/../.." ABSOLUTE)
 set(SDK_INCLUDE_DIR "${CMAKE_CURRENT_BINARY_DIR}/include")
 # Stage only the public contracts, including for build-tree users.
-configure_file("${SDK_ROOT}/include/luminumbra/abi/luminumbra_abi.h"
-    "${SDK_INCLUDE_DIR}/luminumbra/abi/luminumbra_abi.h" COPYONLY)
+foreach(header IN ITEMS abi/luminumbra_abi.h abi/body_feature.h body/Feature.h)
+    configure_file("${SDK_ROOT}/include/luminumbra/${header}"
+        "${SDK_INCLUDE_DIR}/luminumbra/${header}" COPYONLY)
+endforeach()
 foreach(header IN ITEMS ModuleRegistry.h PhaseScheduler.h)
     configure_file("${SDK_ROOT}/src/luminumbra_common/core/${header}"
         "${SDK_INCLUDE_DIR}/luminumbra/modules/${header}" COPYONLY)
@@ -34,7 +36,11 @@ install(TARGETS luminumbra_abi luminumbra_module_contracts EXPORT LuminumbraTarg
 install(EXPORT LuminumbraTargets NAMESPACE Luminumbra::
     DESTINATION lib/cmake/Luminumbra COMPONENT SDK)
 install(FILES "${SDK_INCLUDE_DIR}/luminumbra/abi/luminumbra_abi.h"
+              "${SDK_INCLUDE_DIR}/luminumbra/abi/body_feature.h"
     DESTINATION include/luminumbra/abi COMPONENT SDK)
+# Header-only plugin helper over the body feature table; it adds no ABI.
+install(FILES "${SDK_INCLUDE_DIR}/luminumbra/body/Feature.h"
+    DESTINATION include/luminumbra/body COMPONENT SDK)
 install(FILES "${SDK_INCLUDE_DIR}/luminumbra/modules/ModuleRegistry.h"
               "${SDK_INCLUDE_DIR}/luminumbra/modules/PhaseScheduler.h"
     DESTINATION include/luminumbra/modules COMPONENT SDK)
