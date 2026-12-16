@@ -1,7 +1,8 @@
 // Body profiles (luminumbra.body_profile.v1): layering, restriction, rig pin,
-// requirement resolution and canonical digests.
+// requirement resolution and canonical digests; the feature graph: binding,
+// stable order, bounded callbacks, arbitration and slice records.
 //
-// Detector: BodyFeatureAdmission.Policy.
+// Detectors: BodyFeatureAdmission.Policy, BodyFeatureAdmission.Graph.
 #include <gtest/gtest.h>
 
 #include <algorithm>
@@ -15,6 +16,7 @@
 
 #include "luminumbra_common/body/BodyIntent.h"
 #include "luminumbra_common/body/BodyProfile.h"
+#include "luminumbra_common/body/FeatureRegistry.h"
 #include "luminumbra_common/body/RigGeometry.h"
 
 namespace {
@@ -556,6 +558,461 @@ TEST(BodyFeatureAdmission, PolicyModuleBudget) {
         FAIL() << "no profile";
     }
     EXPECT_EQ(thirty_two.profile->features.size(), 32u);
+}
+
+// ---- feature graph -------------------------------------------------------------
+
+// Order in the document is shuffled; `vault` runs after `walk` and `zeta` before
+// `alpha`, both against ascending ID. `ghost` is optional and denied by the mode.
+const std::string kGraphProfile = R"({
+  "schema": "luminumbra.body_profile.v1",
+  "id": "graph",
+  "revision": 1,
+  "rig": {"plan": "biped", "authority": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+  "physical": {"mass_g": 70000},
+  "features": [
+    {"id": "stamina", "module": 3, "api": {"major": 1, "minor": 0}, "phase": "cost",
+     "state": {"schema": 2, "bytes": 4}, "writes": ["cost", "constraint"], "events": 2},
+    {"id": "alpha", "module": 6, "api": {"major": 1, "minor": 0}, "phase": "constraint",
+     "state": {"schema": 1, "bytes": 4}, "writes": ["additive"]},
+    {"id": "vault", "module": 2, "api": {"major": 1, "minor": 0}, "phase": "motion", "after": ["walk"],
+     "state": {"schema": 1, "bytes": 4}, "writes": ["root", "cost", "additive"], "queries": 2},
+    {"id": "zeta", "module": 5, "api": {"major": 1, "minor": 0}, "phase": "constraint",
+     "before": ["alpha"], "state": {"schema": 1, "bytes": 4}, "writes": ["constraint"]},
+    {"id": "walk", "module": 1, "api": {"major": 1, "minor": 0}, "phase": "motion",
+     "state": {"schema": 1, "bytes": 8}, "writes": ["root", "cost"], "queries": 3},
+    {"id": "ghost", "module": 7, "api": {"major": 1, "minor": 0}, "phase": "motion",
+     "state": {"schema": 1, "bytes": 4}, "writes": ["additive"], "queries": 4, "optional": true},
+    {"id": "trail", "module": 8, "api": {"major": 1, "minor": 0}, "phase": "intent",
+     "residency": "cosmetic", "optional": true}
+  ]
+})";
+
+const std::string kDenyGhost =
+    R"({"schema": "luminumbra.body_restriction.v1", "id": "m", "deny": ["ghost"]})";
+
+struct Calls {
+    int initialize = 0;
+    int propose = 0;
+    int settle = 0;
+    int encode = 0;
+    int restore = 0;
+    int validate = 0;
+};
+
+struct Script {
+    FeatureProposal proposal;
+    FeatureStatus propose_status = FeatureStatus::Ok;
+    FeatureStatus settle_status = FeatureStatus::Ok;
+    FeatureStatus validate_status = FeatureStatus::Ok;
+    int attempt_queries = 0;
+    bool escape = false;
+    std::uint16_t events = 0;
+    bool short_restore = false;
+};
+
+// Deterministic scripted feature: its state is a little-endian tick counter.
+class ScriptedFeature final : public Feature {
+public:
+    ScriptedFeature(FeatureDesc desc, Script script, std::shared_ptr<Calls> calls)
+        : desc_(std::move(desc))
+        , script_(script)
+        , calls_(std::move(calls)) {}
+
+    [[nodiscard]] FeatureDesc describe() const override {
+        return desc_;
+    }
+    FeatureStatus validate(const ResolvedFeature& declared, const RigGeometry& rig) const override {
+        ++calls_->validate;
+        (void)rig;
+        return declared.id == desc_.id ? script_.validate_status : FeatureStatus::Refused;
+    }
+    FeatureStatus initialize(const SpawnView& spawn, StateBuffer& state) const override {
+        ++calls_->initialize;
+        std::fill(state.data, state.data + state.capacity, static_cast<std::uint8_t>(spawn.seed));
+        state.size = state.capacity;
+        return FeatureStatus::Ok;
+    }
+    FeatureStatus propose(const TickView& tick,
+                          const StateView& state,
+                          QueryGate& queries,
+                          FeatureProposal& proposal) const override {
+        ++calls_->propose;
+        (void)tick;
+        (void)state;
+        for (int i = 0; i < script_.attempt_queries; ++i) {
+            WorldHit hit;
+            (void)queries.Cast(WorldQuery{}, hit);
+        }
+        proposal = script_.proposal;
+        return script_.propose_status;
+    }
+    FeatureStatus settle(const ResultView& result,
+                         const StateView& state,
+                         StateBuffer& next,
+                         EventBuffer& events) const override {
+        ++calls_->settle;
+        std::copy(state.data, state.data + state.size, next.data);
+        if (next.capacity >= 4) {
+            const std::uint32_t counter = (static_cast<std::uint32_t>(next.data[0]) |
+                                           (static_cast<std::uint32_t>(next.data[1]) << 8)) +
+                                          (result.accepted ? 1u : 0u);
+            next.data[0] = static_cast<std::uint8_t>(counter);
+            next.data[1] = static_cast<std::uint8_t>(counter >> 8);
+        }
+        next.size = static_cast<std::uint16_t>(next.capacity + (script_.escape ? 1 : 0));
+        for (std::uint16_t i = 0; i < script_.events && i < events.capacity; ++i) {
+            events.data[i] = {desc_.module, static_cast<std::int32_t>(result.resolved.cost)};
+        }
+        events.count = script_.events;
+        return script_.settle_status;
+    }
+    FeatureStatus encode(const StateView& state, StateBuffer& canonical) const override {
+        ++calls_->encode;
+        std::copy(state.data, state.data + state.size, canonical.data);
+        canonical.size = state.size;
+        return FeatureStatus::Ok;
+    }
+    FeatureStatus restore(const StateView& canonical,
+                          StateBuffer& scratch,
+                          std::uint16_t& consumed) const override {
+        ++calls_->restore;
+        const std::uint16_t take =
+            script_.short_restore && canonical.size > 0 ? canonical.size - 1 : canonical.size;
+        std::copy(canonical.data, canonical.data + take, scratch.data);
+        std::fill(scratch.data + take, scratch.data + scratch.capacity, 0);
+        scratch.size = scratch.capacity;
+        consumed = take;
+        return FeatureStatus::Ok;
+    }
+
+private:
+    FeatureDesc desc_;
+    Script script_;
+    std::shared_ptr<Calls> calls_;
+};
+
+class CountingWorld final : public WorldQueries {
+public:
+    WorldHit Cast(const WorldQuery& query) noexcept override {
+        (void)query;
+        ++casts;
+        return {true, casts * 100, 1};
+    }
+    std::int32_t casts = 0;
+};
+
+FeatureDesc DescOf(const BodyProfile& profile, const std::string& id) {
+    const ResolvedFeature* f = profile.find(id);
+    if (f == nullptr) {
+        // Disabled features are not in the resolved list; describe ghost by hand.
+        return {id, 7, 1, 0, 1, 4, FeatureResidency::Authority, 1, kWriteAdditive};
+    }
+    return {f->id,
+            f->module,
+            f->api_major,
+            f->api_minor,
+            f->state_schema,
+            f->state_bytes,
+            f->residency,
+            f->phase,
+            f->writes};
+}
+
+struct GraphFixture {
+    std::shared_ptr<const BodyProfile> profile;
+    std::map<std::string, Script> scripts;
+    std::map<std::string, std::shared_ptr<Calls>> calls;
+    RigGeometry rig = MakeRig();
+
+    explicit GraphFixture(const std::string& json = kGraphProfile,
+                          const std::string& mode = kDenyGhost) {
+        const Compiled c = Compile(json, {}, mode);
+        EXPECT_TRUE(c.ok) << c.error.rule << ": " << c.error.message;
+        profile = c.profile;
+        FeatureProposal walk;
+        walk.writes = kWriteRoot | kWriteCost;
+        walk.root_priority = 1;
+        walk.root_velocity_mm_s = {1500, 0, 0};
+        walk.cost = 2;
+        FeatureProposal vault;
+        vault.writes = kWriteRoot | kWriteCost | kWriteAdditive;
+        vault.root_priority = 5;
+        vault.root_velocity_mm_s = {2000, 0, 900};
+        vault.additive_mm_s2 = {0, 0, 300};
+        vault.cost = 7;
+        FeatureProposal stamina;
+        stamina.writes = kWriteCost | kWriteConstraint;
+        stamina.cost = 1;
+        stamina.speed_cap_mm_s = 2500;
+        FeatureProposal zeta;
+        zeta.writes = kWriteConstraint;
+        zeta.speed_cap_mm_s = 1800;
+        FeatureProposal alpha;
+        alpha.writes = kWriteAdditive;
+        alpha.additive_mm_s2 = {10, 20, -30};
+        scripts["walk"] = {walk};
+        scripts["walk"].attempt_queries = 5;
+        scripts["vault"] = {vault};
+        scripts["vault"].attempt_queries = 1;
+        scripts["stamina"] = {stamina};
+        scripts["stamina"].events = 2;
+        scripts["zeta"] = {zeta};
+        scripts["alpha"] = {alpha};
+        scripts["ghost"] = {alpha};
+        scripts["ghost"].attempt_queries = 4;
+        scripts["trail"] = {};
+        for (const auto& [id, script] : scripts) {
+            (void)script;
+            calls[id] = std::make_shared<Calls>();
+        }
+    }
+
+    std::shared_ptr<const Feature> Make(const std::string& id) const {
+        return std::make_shared<ScriptedFeature>(
+            DescOf(*profile, id), scripts.at(id), calls.at(id));
+    }
+
+    // Binds in the given order and compiles.
+    bool
+    Build(FeatureRegistry& registry, const std::vector<std::string>& ids, GraphError& error) const {
+        for (const std::string& id : ids) {
+            if (!registry.Bind(Make(id), error)) {
+                return false;
+            }
+        }
+        const std::array<std::string, 0> services{};
+        return registry.Compile(profile, rig, services, error);
+    }
+};
+
+const std::vector<std::string> kAllIds{
+    "alpha", "ghost", "stamina", "trail", "vault", "walk", "zeta"};
+
+TEST(BodyFeatureAdmission, Graph) {
+    GraphFixture fx;
+    if (!fx.profile) {
+        FAIL() << "no profile";
+    }
+    EXPECT_EQ(fx.profile->disabled, (std::vector<std::string>{"ghost"}));
+
+    // Stable ID order inside fixed phases, independent of binding order.
+    FeatureRegistry a;
+    FeatureRegistry b;
+    GraphError error;
+    ASSERT_TRUE(fx.Build(a, kAllIds, error)) << error.rule << ": " << error.message;
+    std::vector<std::string> reversed(kAllIds.rbegin(), kAllIds.rend());
+    ASSERT_TRUE(fx.Build(b, reversed, error)) << error.rule << ": " << error.message;
+    const std::vector<std::string> expected{"trail", "walk", "vault", "zeta", "alpha", "stamina"};
+    EXPECT_EQ(a.order(), expected);
+    EXPECT_EQ(b.order(), expected);
+    for (const auto& [id, calls] : fx.calls) {
+        EXPECT_EQ(calls->validate, id == "ghost" ? 0 : 2) << id;
+    }
+
+    std::vector<ModuleSlice> sa;
+    std::vector<ModuleSlice> sb;
+    ASSERT_TRUE(a.Initialize({0, 0}, sa, error)) << error.message;
+    ASSERT_TRUE(b.Initialize({0, 0}, sb, error)) << error.message;
+    ASSERT_EQ(sa.size(), 5u); // authority features only: walk vault stamina zeta alpha
+    EXPECT_TRUE(std::is_sorted(sa.begin(), sa.end(), [](const auto& x, const auto& y) {
+        return x.module_id < y.module_id;
+    }));
+
+    // Bounded propose/settle: one root proposal accepted, costs charged once.
+    CountingWorld world;
+    const StepResult r = a.Step({1, 0, 0}, sa, &world);
+    ASSERT_TRUE(r.published) << r.fault;
+    EXPECT_EQ(r.resolved.root_module, 2); // vault outranks walk
+    EXPECT_EQ(r.resolved.root_velocity_mm_s, (std::array<std::int32_t, 3>{2000, 0, 900}));
+    EXPECT_EQ(r.resolved.additive_mm_s2, (std::array<std::int32_t, 3>{10, 20, 270}));
+    EXPECT_EQ(r.resolved.speed_cap_mm_s, 1800);
+    EXPECT_EQ(r.resolved.cost, 8); // vault 7 + stamina 1; the losing walk is not charged
+    EXPECT_EQ(r.proposals, 5u);
+    EXPECT_EQ(r.accepted, 4u);
+    EXPECT_EQ(r.events.size(), 2u);
+    // walk tries 5 casts against its budget of 3, vault 1 of 2.
+    EXPECT_EQ(r.queries, (QueryCounters{6, 4, 2, 3}));
+    EXPECT_EQ(world.casts, 4);
+    // Zero calls and zero queries for the disabled feature; cosmetic stays out of authority.
+    EXPECT_EQ(fx.calls.at("ghost")->propose, 0);
+    EXPECT_EQ(fx.calls.at("ghost")->settle, 0);
+    EXPECT_EQ(fx.calls.at("ghost")->initialize, 0);
+    EXPECT_EQ(fx.calls.at("trail")->propose, 0);
+    EXPECT_EQ(fx.calls.at("walk")->propose, 1);
+
+    const StepResult rb = b.Step({1, 0, 0}, sb, &world);
+    ASSERT_TRUE(rb.published) << rb.fault;
+    EXPECT_EQ(rb.trace, r.trace);
+    EXPECT_EQ(sb, sa);
+
+    // Encode/restore round trip; trailing bytes and short decodes refuse into scratch.
+    std::vector<std::uint8_t> record;
+    ASSERT_TRUE(a.Encode(sa, record, error)) << error.message;
+    std::vector<ModuleSlice> restored;
+    ASSERT_TRUE(a.Restore(record, restored, error)) << error.message;
+    EXPECT_EQ(restored, sa);
+    std::vector<std::uint8_t> trailing = record;
+    trailing.push_back(0);
+    const std::vector<ModuleSlice> untouched = restored;
+    EXPECT_FALSE(a.Restore(trailing, restored, error));
+    EXPECT_EQ(error.rule, "graph.restore");
+    EXPECT_EQ(restored, untouched);
+    std::vector<std::uint8_t> truncated(record.begin(), record.end() - 1);
+    EXPECT_FALSE(a.Restore(truncated, restored, error));
+    EXPECT_EQ(restored, untouched);
+
+    // Inject a cycle.
+    {
+        GraphFixture cyc(Replace(kGraphProfile,
+                                 R"("phase": "constraint",
+     "state": {"schema": 1, "bytes": 4}, "writes": ["additive"]})",
+                                 R"("phase": "constraint", "before": ["zeta"],
+     "state": {"schema": 1, "bytes": 4}, "writes": ["additive"]})"));
+        FeatureRegistry registry;
+        EXPECT_FALSE(cyc.Build(registry, kAllIds, error));
+        EXPECT_EQ(error.rule, "graph.cycle");
+        EXPECT_FALSE(registry.running());
+        EXPECT_EQ(cyc.calls.at("walk")->validate, 0);
+    }
+    // Exclusive writers.
+    {
+        GraphFixture two(Replace(Replace(kGraphProfile,
+                                         R"("writes": ["additive"]})",
+                                         R"("writes": ["additive", "posture"]})"),
+                                 R"("writes": ["constraint"]})",
+                                 R"("writes": ["constraint", "posture"]})"));
+        two.scripts["alpha"].proposal.writes |= kWritePosture;
+        FeatureRegistry registry;
+        EXPECT_FALSE(two.Build(registry, kAllIds, error));
+        EXPECT_EQ(error.rule, "graph.writer");
+    }
+    // A 33rd module is refused at binding.
+    {
+        FeatureRegistry registry;
+        for (int i = 0; i < 32; ++i) {
+            FeatureDesc desc{"m" + std::to_string(i), static_cast<std::uint16_t>(100 + i)};
+            ASSERT_TRUE(registry.Bind(
+                std::make_shared<ScriptedFeature>(desc, Script{}, std::make_shared<Calls>()),
+                error))
+                << i;
+        }
+        FeatureDesc desc{"m32", 132};
+        EXPECT_FALSE(registry.Bind(
+            std::make_shared<ScriptedFeature>(desc, Script{}, std::make_shared<Calls>()), error));
+        EXPECT_EQ(error.rule, "graph.count");
+        EXPECT_EQ(registry.bound(), 32u);
+    }
+    // Escaped slice, failed callbacks and undeclared writes publish nothing.
+    const auto expect_unpublished =
+        [&](const std::string& id, const auto& mutate, const std::string& rule) {
+            GraphFixture bad;
+            mutate(bad.scripts[id]);
+            FeatureRegistry registry;
+            GraphError e;
+            ASSERT_TRUE(bad.Build(registry, kAllIds, e)) << e.message;
+            std::vector<ModuleSlice> slices;
+            ASSERT_TRUE(registry.Initialize({0, 3}, slices, e));
+            const std::vector<ModuleSlice> before = slices;
+            CountingWorld w;
+            const StepResult step = registry.Step({1, 0, 0}, slices, &w);
+            EXPECT_FALSE(step.published) << id;
+            EXPECT_EQ(step.fault, rule) << id;
+            EXPECT_EQ(slices, before) << id;
+            EXPECT_TRUE(step.events.empty()) << id;
+        };
+    expect_unpublished("zeta", [](Script& s) { s.escape = true; }, "graph.escaped_slice");
+    expect_unpublished(
+        "walk", [](Script& s) { s.propose_status = FeatureStatus::Fault; }, "graph.fault");
+    expect_unpublished(
+        "stamina", [](Script& s) { s.settle_status = FeatureStatus::Fault; }, "graph.fault");
+    expect_unpublished(
+        "alpha", [](Script& s) { s.proposal.writes |= kWriteCamera; }, "graph.undeclared_write");
+    expect_unpublished("stamina", [](Script& s) { s.events = 3; }, "graph.events");
+
+    // Shutdown quiesces: no callback runs afterwards.
+    const int proposes = fx.calls.at("walk")->propose;
+    a.Shutdown();
+    EXPECT_FALSE(a.running());
+    const StepResult after = a.Step({2, 0, 0}, sa, &world);
+    EXPECT_FALSE(after.published);
+    EXPECT_EQ(after.fault, "graph.state");
+    EXPECT_EQ(fx.calls.at("walk")->propose, proposes);
+}
+
+TEST(BodyFeatureAdmission, GraphBindingMatchesDeclaration) {
+    GraphError error;
+    {
+        GraphFixture fx;
+        FeatureRegistry registry;
+        std::vector<std::string> ids = kAllIds;
+        ids.erase(std::find(ids.begin(), ids.end(), "walk"));
+        EXPECT_FALSE(fx.Build(registry, ids, error));
+        EXPECT_EQ(error.rule, "graph.missing");
+    }
+    {
+        GraphFixture fx;
+        FeatureRegistry registry;
+        FeatureDesc desc = DescOf(*fx.profile, "walk");
+        desc.state_bytes = 16;
+        ASSERT_TRUE(registry.Bind(
+            std::make_shared<ScriptedFeature>(desc, Script{}, std::make_shared<Calls>()), error));
+        EXPECT_FALSE(registry.Bind(fx.Make("walk"), error));
+        EXPECT_EQ(error.rule, "graph.duplicate");
+        const std::array<std::string, 0> services{};
+        EXPECT_FALSE(registry.Compile(fx.profile, fx.rig, services, error));
+        EXPECT_EQ(error.rule, "graph.describe");
+    }
+    {
+        GraphFixture fx;
+        FeatureRegistry registry;
+        FeatureDesc desc{"stranger", 40};
+        ASSERT_TRUE(registry.Bind(
+            std::make_shared<ScriptedFeature>(desc, Script{}, std::make_shared<Calls>()), error));
+        EXPECT_FALSE(fx.Build(registry, kAllIds, error));
+        EXPECT_EQ(error.rule, "graph.unknown");
+    }
+    {
+        GraphFixture fx;
+        fx.scripts["zeta"].validate_status = FeatureStatus::Refused;
+        FeatureRegistry registry;
+        EXPECT_FALSE(fx.Build(registry, kAllIds, error));
+        EXPECT_EQ(error.rule, "graph.validate");
+        EXPECT_FALSE(registry.running());
+    }
+    {
+        // Without the mode denial ghost is enabled and runs; with it the profile differs.
+        GraphFixture fx(kGraphProfile, {});
+        FeatureRegistry registry;
+        ASSERT_TRUE(fx.Build(registry, kAllIds, error)) << error.message;
+        EXPECT_EQ(registry.order(),
+                  (std::vector<std::string>{
+                      "trail", "ghost", "walk", "vault", "zeta", "alpha", "stamina"}));
+    }
+}
+
+TEST(BodyFeatureAdmission, GraphQueryBudgetPerTick) {
+    // The profile's per-tick budget caps the sum across features.
+    GraphFixture fx(kGraphProfile,
+                    R"({"schema": "luminumbra.body_restriction.v1", "id": "m", "deny": ["ghost"],
+                        "limits": {"queries_per_tick": 5}})");
+    if (!fx.profile) {
+        FAIL() << "no profile";
+    }
+    fx.scripts["vault"].attempt_queries = 2;
+    FeatureRegistry registry;
+    GraphError error;
+    ASSERT_TRUE(fx.Build(registry, kAllIds, error)) << error.message;
+    std::vector<ModuleSlice> slices;
+    ASSERT_TRUE(registry.Initialize({0, 0}, slices, error));
+    CountingWorld world;
+    StepResult r = registry.Step({1, 0, 0}, slices, &world);
+    ASSERT_TRUE(r.published);
+    EXPECT_EQ(r.queries, (QueryCounters{7, 5, 2, 3}));
+    // Without a world every query is refused, and the tick still publishes.
+    r = registry.Step({2, 0, 0}, slices, nullptr);
+    ASSERT_TRUE(r.published);
+    EXPECT_EQ(r.queries, (QueryCounters{7, 0, 7, 0}));
 }
 
 } // namespace
