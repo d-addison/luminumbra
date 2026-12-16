@@ -493,9 +493,10 @@ def expand_text(text: str, values: Mapping[str, str]) -> str:
     return _PLACEHOLDER.sub(replace, text)
 
 
-def expand_argv(job: Job, values: Mapping[str, str]) -> list[str]:
-    """Substitute `{name}` placeholders in the planned argv template."""
-    return [expand_text(token, values) for token in job.argv]
+def expand_argv(job: Job, values: Mapping[str, str],
+                argv: Sequence[str] | None = None) -> list[str]:
+    """Substitute `{name}` placeholders in the planned argv template (or one step's)."""
+    return [expand_text(token, values) for token in (job.argv if argv is None else argv)]
 
 
 def _receipt(plan: Plan, batch: Mapping[str, Any], job: Job, shard: str, **fields: Any) -> dict:
@@ -580,10 +581,12 @@ def _run_claimed(plan, job, root, shard, bindings, executor, directory, batch, d
               "crash_dir": str(bindings.directories.get("crash", work / "crash")),
               **{name: str(bindings.resolve(name)) for name in watch}}
     values.update({f"dir_{name}": value for name, value in bindings.directories.items()})
+    steps = job.steps()
     try:
-        argv = expand_argv(job, values)
+        expanded = [expand_argv(job, values, step["argv"]) for step in steps]
         if job.role in CLIENT_EXECUTABLES:
-            check_client_argv(argv, job.role)
+            for argv in expanded:
+                check_client_argv(argv, job.role)
     except NativeBatchError as error:
         return _blocked(plan, batch, job, shard, directory, f"argv-refused:{error.reason}",
                         binary_sha256=before)
@@ -597,21 +600,36 @@ def _run_claimed(plan, job, root, shard, bindings, executor, directory, batch, d
     work.mkdir()
 
     environment = {**os.environ, **bindings.environment}
-    request = ExecRequest(argv=tuple(argv), cwd=str(directory), environment=environment,
-                          timeout_seconds=job.timeout_seconds, job_dir=directory,
-                          stdout_path=directory / "stdout.log", stderr_path=directory / "stderr.log",
-                          role=job.role)
     executor = executor or SubprocessExecutor()
     wait = bindings.lock_wait_seconds
     gpu = bindings.locks.get("gpu", str(root / "locks" / "gpu.lock"))
     dump = job.attributes.get("dump_dir")
     owns_dump = getattr(executor, "collects_dumps", False)
+    # A stepped job runs each step as its own process with its own timeout, in
+    # order, in the same job directory; the first failing or timed-out step ends
+    # the job and is named in the reason. An unstepped job is one unnamed step.
+    executed = []
+    log_names = []
+    result = None
+    failed_step = None
     try:
         with _maybe(job.role in GPU_ROLES, lambda: gpu_lock(gpu, wait)), \
                 _maybe(bool(dump) and not owns_dump,
                        lambda: dump_lock(Path(bindings.directories.get("dump_locks", root / "locks"))
                                          / (job_directory_name(job.id) + ".dump.lock"), wait)):
-            result = executor(request)
+            for step, argv in zip(steps, expanded):
+                suffix = f".{step['name']}" if step["name"] else ""
+                stdout_name, stderr_name = f"stdout{suffix}.log", f"stderr{suffix}.log"
+                log_names += [stdout_name, stderr_name]
+                request = ExecRequest(argv=tuple(argv), cwd=str(directory), environment=environment,
+                                      timeout_seconds=step["timeout_seconds"], job_dir=directory,
+                                      stdout_path=directory / stdout_name,
+                                      stderr_path=directory / stderr_name, role=job.role)
+                result = executor(request)
+                executed.append((step, argv, result))
+                if result.timed_out or result.exit_code != 0:
+                    failed_step = step["name"]
+                    break
     except LockBusy as error:
         return _blocked(plan, batch, job, shard, directory, f"lock-timeout:{error.reason}",
                         binary_sha256=before)
@@ -620,8 +638,8 @@ def _run_claimed(plan, job, root, shard, bindings, executor, directory, batch, d
     if drifted:
         quarantine(root, job.lane, "drift-during-run")
     artifacts = []
-    for role, name in (("log", "stdout.log"), ("log", "stderr.log")):
-        item = _artifact(directory, role, name)
+    for name in log_names:
+        item = _artifact(directory, "log", name)
         if item is not None:
             artifacts.append(item)
     missing_required = False
@@ -631,22 +649,25 @@ def _run_claimed(plan, job, root, shard, bindings, executor, directory, batch, d
             missing_required = missing_required or output.required
         else:
             artifacts.append(item)
+    named = f":{failed_step}" if failed_step else ""
     if result.timed_out:
-        status, reason = "timeout", "timeout"
+        status, reason = "timeout", f"timeout{named}"
     elif drifted:
         status, reason = "failed", "executable-or-configuration-changed-during-run"
     elif result.exit_code != 0:
-        status, reason = "failed", "nonzero-exit"
+        status, reason = "failed", f"nonzero-exit{named}"
     elif missing_required:
         status, reason = "failed", "missing-required-output"
     else:
         status, reason = "completed", ""
     fields = dict(artifacts=artifacts, binary_sha256=before, exit_code=result.exit_code,
                   signal=result.signal, timed_out=result.timed_out, status=status, reason=reason,
-                  commands=[{"argv": list(job.argv), "expanded_sha256": plan_module.canonical_digest(argv),
-                             "executable_name": Path(argv[0]).name}],
-                  validator={"stdout_truncated": result.stdout_truncated,
-                             "stderr_truncated": result.stderr_truncated})
+                  commands=[{"argv": list(step["argv"]),
+                             "expanded_sha256": plan_module.canonical_digest(argv),
+                             "executable_name": Path(argv[0]).name}
+                            for step, argv, _ in executed],
+                  validator={"stdout_truncated": any(item.stdout_truncated for *_, item in executed),
+                             "stderr_truncated": any(item.stderr_truncated for *_, item in executed)})
     if result.exit_code is not None and result.exit_code > 255:
         fields["validator"]["exit_code_hex"] = f"0x{result.exit_code & 0xFFFFFFFF:08X}"
     return seal(directory, _receipt(plan, batch, job, shard, **fields))

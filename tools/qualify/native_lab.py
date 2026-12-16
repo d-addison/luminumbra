@@ -8,7 +8,12 @@ external binding named by LUMINUMBRA_RECOVERY_LAB_BINDING. General CI never runs
 
 The host test writes one fresh request per cell and requires the owner-provided lab
 controller to publish five receipts in order (ready, cut acknowledged, interruption
-observed, inspection, retry). Each receipt echoes the request nonce and digest and chains
+observed, inspection, retry). The host side runs as four phases (`PHASES`), each its own
+process with its own timeout: the cut phase writes the request and waits for the cut
+acknowledgement, the interruption and inspection phases wait for their receipts (a VM reset
+and the reboot that follows each get a whole budget), and the verdict phase, the job's own
+selector, waits for the retry and writes the verdict. A phase that times out writes a
+blocked verdict naming itself (`phase-timeout:<phase>`) and the later phases leave it. Each receipt echoes the request nonce and digest and chains
 the digest of the receipt before it. This module re-validates that exchange from the job's
 outputs and agrees with the host verdict, or blocks:
 
@@ -63,7 +68,9 @@ BINDING_CLASSES = ("lab", "synthetic")
 MAX_JSON_BYTES = 64 * 1024
 MAX_FILE_BYTES = 1024 * 1024
 TIMEOUT_SECONDS = 60
-TIMEOUT_SOURCE = "test/CMakeLists.txt recovery worker guard TIMEOUT"
+TIMEOUT_SOURCE = "test/CMakeLists.txt recovery worker guard TIMEOUT, per host phase"
+# The host phases, in order; the last one is the cell's own selector and CTest.
+PHASES = ("cut", "interruption", "inspection", "verdict")
 
 _REQUEST_KEYS = ("schema", "binding_class", "plan_digest", "lane", "nonce", "case", "mechanism",
                  "cut_step", "candidate", "controller_id", "host_executable_sha256",
@@ -81,6 +88,24 @@ def selector(case: str, mechanism: str) -> str:
 
 def ctest_name(case: str, mechanism: str) -> str:
     return f"RecoveryQualification.{case}.{mechanism}"
+
+
+def phase_selector(case: str, mechanism: str, phase: str) -> str:
+    if phase == PHASES[-1]:
+        return selector(case, mechanism)
+    return f"{selector(case, mechanism)}_{phase}"
+
+
+def phase_ctest_name(case: str, mechanism: str, phase: str) -> str:
+    if phase == PHASES[-1]:
+        return ctest_name(case, mechanism)
+    return f"{ctest_name(case, mechanism)}.{phase}"
+
+
+def phase_steps(case: str, mechanism: str) -> list[dict]:
+    return [{"name": phase,
+             "argv": ["{executable}", f"--gtest_filter={phase_selector(case, mechanism, phase)}"],
+             "timeout_seconds": TIMEOUT_SECONDS} for phase in PHASES]
 
 
 def cell_directory(case: str, mechanism: str) -> str:
@@ -158,7 +183,8 @@ def recipes(inputs: Mapping[str, Any]) -> list[Recipe]:
                 blocked_reason="windows-guest-seam" if windows else "",
                 attributes={"case": case, "mechanism": mechanism, "cut_step": CUT_STEPS[case],
                             "ctest": ctest_name(case, mechanism), "target": TARGET,
-                            "binding_variable": BINDING_VARIABLE}))
+                            "binding_variable": BINDING_VARIABLE,
+                            "steps": phase_steps(case, mechanism)}))
     return [Recipe(id="lab.recovery", family=FAMILY, issues=issues, jobs=tuple(jobs),
                    description="recovery lab exchange, one cell per case and mechanism")]
 

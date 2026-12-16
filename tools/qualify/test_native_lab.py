@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import re
 import sys
@@ -158,6 +159,31 @@ class RecipeTests(unittest.TestCase):
             self.assertEqual(job.timeout_seconds, 60)
             self.assertTrue(job.required)
 
+    def test_each_host_phase_is_its_own_step_with_its_own_timeout(self):
+        # Negative input first: a step longer than the job timeout, or a last step that is
+        # not the cell selector, is refused at plan time.
+        job = plan_for("native").job(job_id("absent_create", "abrupt_vm_reset"))
+        steps = job.attributes["steps"]
+        for broken in ([dict(steps[0], timeout_seconds=61)] + list(steps[1:]),
+                       list(steps[:-1]),
+                       list(steps) + [dict(steps[0], name="again")]):
+            with self.subTest(broken=[step["name"] for step in broken]):
+                attributes = dict(job.attributes, steps=broken)
+                with self.assertRaises(np_.PlanError) as caught:
+                    dataclasses.replace(job, attributes=attributes)
+                self.assertEqual(caught.exception.reason, "bad-steps")
+        # Then the planned steps: four phases of at most sixty seconds each, the verdict
+        # phase last and identical to the job argv, so the job id and outputs stay put.
+        for job in (job for job in plan_for("native").jobs if job.family == "lab"):
+            case, mechanism = job.attributes["case"], job.attributes["mechanism"]
+            steps = job.steps()
+            self.assertEqual([step["name"] for step in steps], list(lab.PHASES))
+            self.assertEqual(lab.PHASES, ("cut", "interruption", "inspection", "verdict"))
+            self.assertTrue(all(step["timeout_seconds"] == 60 for step in steps))
+            self.assertEqual(tuple(steps[-1]["argv"]), job.argv)
+            self.assertEqual(steps[0]["argv"][1],
+                             f"--gtest_filter=RecoveryQualification_{case}.{mechanism}_cut")
+
     def test_windows_lanes_are_planned_blocked(self):
         inputs = native_inputs()
         inputs["lanes"]["windows-msvc"] = {"platform": "windows",
@@ -177,6 +203,14 @@ class RecipeTests(unittest.TestCase):
         expected = [(lab.ctest_name(case, mechanism), lab.TARGET, lab.selector(case, mechanism))
                     for case in lab.CASES for mechanism in lab.MECHANISMS]
         self.assertEqual(sorted(lab_names), sorted(expected))
+        # The phase tests run ahead of each cell, chained so a failed phase never reads as
+        # a skip: the CMake phase list is the lab phases before the verdict.
+        phases = re.search(r"foreach\(_lum_phase IN ITEMS ([a-z ]+)\)", text)
+        self.assertIsNotNone(phases)
+        self.assertEqual(tuple(phases.group(1).split()), lab.PHASES[:-1])
+        self.assertIn("--gtest_filter=RecoveryQualification_${_lum_case}.${_lum_mechanism}"
+                      "_${_lum_phase}", text)
+        self.assertIn("DEPENDS ${_lum_previous_phase}", text)
         # The old traced selector stays registered for default builds.
         self.assertIn(("RecoveryQualification.matching_restore.injected_fault",
                        "frontier_gates_test",

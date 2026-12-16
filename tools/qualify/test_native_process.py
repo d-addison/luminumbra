@@ -239,6 +239,46 @@ class ProcessContractTests(unittest.TestCase):
         self.assertEqual(log["sha256"], hashlib.sha256(b"first log line\n").hexdigest())
         self.assertTrue(world.receipt(second)["reason"].startswith("dependency-not-completed"))
 
+    def test_a_stepped_job_gives_each_step_its_own_timeout_and_names_the_one_that_expired(self):
+        def steps(*names):
+            return [{"name": name, "argv": [*GOOD_CLIENT[:-1], "--seed", str(index)],
+                     "timeout_seconds": 60} for index, name in enumerate(names[:-1])] + [
+                {"name": names[-1], "argv": list(GOOD_CLIENT), "timeout_seconds": 60}]
+
+        class StallOn(FakeExecutor):
+            def __init__(self, stalled: str):
+                super().__init__()
+                self.stalled = stalled
+
+            def __call__(self, request):
+                self.timed_out = request.stdout_path.name == f"stdout.{self.stalled}.log"
+                return super().__call__(request)
+
+        # Negative input first: a stalled middle step times out alone, is named, and the
+        # steps after it never start; the job keeps its id.
+        job = make_job("stepped", steps=steps("reset", "boot", "verdict"))
+        world = World(self, [job])
+        executor = StallOn("boot")
+        statuses = proc.run_lane(world.plan, LANE, "s01", world.root, world.bindings, executor)
+        self.assertEqual(statuses, {job.id: "timeout"})
+        receipt = world.receipt(job)
+        self.assertEqual((receipt["job"], receipt["reason"]), (job.id, "timeout:boot"))
+        self.assertEqual([request.timeout_seconds for request in executor.requests], [60, 60])
+        self.assertEqual([command["argv"][-1] for command in receipt["commands"]], ["0", "1"])
+        logs = {item["path"] for item in receipt["artifacts"] if item["role"] == "log"}
+        self.assertEqual(logs, {"stdout.reset.log", "stderr.reset.log",
+                                "stdout.boot.log", "stderr.boot.log"})
+        # Then the passing case: three steps of sixty seconds each run in order, one process
+        # each, past what one sixty-second job budget could hold.
+        job = make_job("stepped", steps=steps("reset", "boot", "verdict"))
+        world = World(self, [job])
+        executor = FakeExecutor()
+        statuses = proc.run_lane(world.plan, LANE, "s01", world.root, world.bindings, executor)
+        self.assertEqual(statuses, {job.id: "completed"})
+        self.assertEqual([request.timeout_seconds for request in executor.requests], [60, 60, 60])
+        self.assertEqual(executor.requests[-1].argv[1:], GOOD_CLIENT[1:])
+        self.assertEqual(len(world.receipt(job)["commands"]), 3)
+
     def test_abandoned_attempt_is_sealed_interrupted_and_never_rerun(self):
         job = make_job("one")
         world = World(self, [job])

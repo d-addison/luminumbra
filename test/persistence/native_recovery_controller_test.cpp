@@ -22,12 +22,26 @@
 //                       the retry receipt
 //   host-verdict.json   host: pass (lab), diagnostic (synthetic) or blocked, with reasons
 //
-// The host test stays alive for the whole exchange and never kills, resets or simulates
-// anything itself. The synthetic exchange in NativeRecoveryController.* drives the fixture in
-// this process and can only ever be diagnostic.
+// The host never kills, resets or simulates anything itself. It follows the exchange in four
+// phases, each its own process, gtest and CTest with its own deadline, so a real reset and
+// reboot never has to fit one budget:
+//
+//   cut           writes the request, then waits for the cut acknowledgement
+//   interruption  waits for the interruption receipt (for a VM reset: the reset, until the
+//                 new boot is known)
+//   inspection    waits for the inspection receipt (for a VM reset: the guest boots again and
+//                 inspects)
+//   verdict       waits for the retry receipt, checks the whole exchange and writes the verdict
+//
+// Only the cut phase mints a nonce. The later phases reload the request and refuse one that
+// this host binary, in this boot, would not have written for the cell. A phase that runs out
+// of time writes a blocked verdict naming itself (phase-timeout:<phase>), and every phase
+// after it refuses the concluded cell as blocked. The verdict phase keeps the cell's
+// selector, CTest name and job id. The synthetic exchange in NativeRecoveryController.* drives
+// the fixture in this process and can only ever be diagnostic.
 //
 // Scope: the Linux/POSIX model only. Windows guests are a named follow-up; their seams are
-// the lane check in RunLabCell and the host identity below, neither exercised here.
+// the lane check in RunLabPhase and the host identity below, neither exercised here.
 
 #include "native_recovery_fixture.h"
 
@@ -46,12 +60,16 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <initializer_list>
+#include <iostream>
 #include <iterator>
 #include <optional>
+#include <ostream>
 #include <random>
 #include <set>
 #include <span>
+#include <sstream>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -78,8 +96,10 @@ constexpr std::uintmax_t kMaxFileBytes = 1024 * 1024;
 constexpr std::uintmax_t kMaxTraceBytes = 64ull * 1024 * 1024;
 constexpr std::size_t kMaxTraceFiles = 512;
 constexpr std::size_t kMaxFieldLength = 200;
-// Inside the 60 s CTest timeout of the recovery worker guard, measured from test start.
-constexpr auto kExchangeDeadline = std::chrono::seconds(50);
+// Each phase gets its own deadline, measured from the start of that phase and inside the 60 s
+// CTest timeout of that phase's test. No budget covers the whole exchange.
+constexpr auto kPhaseDeadline = std::chrono::seconds(50);
+static_assert(kPhaseDeadline < std::chrono::seconds(60));
 constexpr auto kPollInterval = std::chrono::milliseconds(100);
 
 enum class Mechanism : std::uint8_t {
@@ -107,6 +127,26 @@ constexpr std::size_t kRetry = 4;
 
 std::string ReceiptName(std::size_t index) {
     return std::to_string(index + 1) + "-" + std::string(kStages[index]) + ".json";
+}
+
+// A host phase ends when the controller publishes its receipt, or any later one: a controller
+// that moved past a phase without its receipt is judged by the verdict, as before.
+struct HostPhase {
+    std::string_view name;
+    std::size_t receipt;
+};
+
+constexpr std::array<HostPhase, 4> kPhases{{{"cut", kCut},
+                                            {"interruption", kInterruption},
+                                            {"inspection", kInspection},
+                                            {"verdict", kRetry}}};
+
+std::optional<std::size_t> PhaseIndex(std::string_view name) {
+    for (std::size_t index = 0; index < kPhases.size(); ++index) {
+        if (kPhases[index].name == name)
+            return index;
+    }
+    return std::nullopt;
 }
 
 struct Cell {
@@ -330,6 +370,29 @@ struct Request {
     std::string sha256;
 };
 
+std::string RequestBytes(const Binding& binding,
+                         const HostIdentity& host,
+                         const Cell& cell,
+                         const std::string& nonce) {
+    const Json document{{"schema", kRequestSchema},
+                        {"binding_class", binding.binding_class},
+                        {"plan_digest", binding.plan_digest},
+                        {"lane", binding.lane},
+                        {"nonce", nonce},
+                        {"case", Fixture::CaseName(cell.id)},
+                        {"mechanism", MechanismName(cell.mechanism)},
+                        {"cut_step", Fixture::Definition(cell.id).cut_step},
+                        {"candidate", binding.candidate},
+                        {"controller_id", binding.controller_id},
+                        {"host_executable_sha256", host.executable_sha256},
+                        {"host_boot_id", host.boot_id},
+                        {"guest_executable_sha256", binding.guest_executable_sha256},
+                        {"guest_id", binding.guest_id},
+                        {"volume_id", binding.volume_id},
+                        {"storage_fingerprint", binding.storage_fingerprint}};
+    return Canonical(document);
+}
+
 // The cell directory must be new: an existing one could hold receipts of an earlier cut.
 std::optional<Request> WriteRequest(const Binding& binding,
                                     const HostIdentity& host,
@@ -348,29 +411,36 @@ std::optional<Request> WriteRequest(const Binding& binding,
     }
     Request request;
     request.nonce = FreshNonce();
-    const Json document{{"schema", kRequestSchema},
-                        {"binding_class", binding.binding_class},
-                        {"plan_digest", binding.plan_digest},
-                        {"lane", binding.lane},
-                        {"nonce", request.nonce},
-                        {"case", Fixture::CaseName(cell.id)},
-                        {"mechanism", MechanismName(cell.mechanism)},
-                        {"cut_step", Fixture::Definition(cell.id).cut_step},
-                        {"candidate", binding.candidate},
-                        {"controller_id", binding.controller_id},
-                        {"host_executable_sha256", host.executable_sha256},
-                        {"host_boot_id", host.boot_id},
-                        {"guest_executable_sha256", binding.guest_executable_sha256},
-                        {"guest_id", binding.guest_id},
-                        {"volume_id", binding.volume_id},
-                        {"storage_fingerprint", binding.storage_fingerprint}};
-    request.bytes = Canonical(document);
+    request.bytes = RequestBytes(binding, host, cell, request.nonce);
     request.sha256 = Sha256Hex(request.bytes);
     if (!AtomicWrite(directory / "request.json", request.bytes)) {
         reason = "exchange-unwritable";
         return std::nullopt;
     }
     return request;
+}
+
+// A later phase never mints a nonce: it reloads the request of the cut phase and accepts it
+// only byte for byte as this host binary, in this boot, would have written it for this cell.
+std::optional<Request> LoadRequest(const Binding& binding,
+                                   const HostIdentity& host,
+                                   const Cell& cell,
+                                   const fs::path& directory,
+                                   std::string& reason) {
+    std::error_code ec;
+    if (!fs::exists(fs::symlink_status(directory / "request.json", ec))) {
+        reason = "missing-request";
+        return std::nullopt;
+    }
+    const auto bytes = ReadBounded(directory / "request.json", kMaxJsonBytes);
+    const auto document = bytes ? ParseStrict(*bytes) : std::nullopt;
+    const auto nonce = document && document->is_object() ? Text(*document, "nonce") : std::string();
+    if (!bytes.has_value() || !IsHex(nonce, 32) ||
+        *bytes != RequestBytes(binding, host, cell, nonce)) {
+        reason = "request-mismatch";
+        return std::nullopt;
+    }
+    return Request{nonce, *bytes, Sha256Hex(*bytes)};
 }
 
 // ---------------------------------------------------------------------------------------
@@ -745,19 +815,45 @@ struct Verdict {
     Reasons reasons;
 };
 
-void AwaitFinalReceipt(const fs::path& directory, Clock::time_point deadline) {
-    const auto final_receipt = directory / "receipts" / ReceiptName(kRetry);
+// The time source of a phase. The lab uses the steady clock; the self-tests script one.
+class ExchangeClock {
+public:
+    virtual ~ExchangeClock() = default;
+    virtual Clock::time_point Now() = 0;
+    virtual void Sleep(Clock::duration duration) = 0;
+};
+
+class SteadyExchangeClock final : public ExchangeClock {
+public:
+    Clock::time_point Now() override {
+        return Clock::now();
+    }
+    void Sleep(Clock::duration duration) override {
+        std::this_thread::sleep_for(duration);
+    }
+};
+
+// True once the phase's receipt, or any later one, exists; false when the deadline passes.
+bool AwaitPhase(const fs::path& directory,
+                const HostPhase& phase,
+                Clock::time_point deadline,
+                ExchangeClock& clock) {
     for (;;) {
-        std::error_code ec;
-        if (fs::exists(fs::symlink_status(final_receipt, ec)) || Clock::now() >= deadline)
-            return;
-        std::this_thread::sleep_for(kPollInterval);
+        for (std::size_t index = phase.receipt; index < kStages.size(); ++index) {
+            std::error_code ec;
+            if (fs::exists(fs::symlink_status(directory / "receipts" / ReceiptName(index), ec)))
+                return true;
+        }
+        if (clock.Now() >= deadline)
+            return false;
+        clock.Sleep(kPollInterval);
     }
 }
 
-Verdict FinishCell(const Exchange& exchange, Clock::time_point deadline) {
-    AwaitFinalReceipt(exchange.directory, deadline);
+Verdict FinishCell(const Exchange& exchange, std::string_view expired_phase) {
     Verdict verdict;
+    if (!expired_phase.empty())
+        AddReason(verdict.reasons, "phase-timeout:" + std::string(expired_phase));
     CheckReceipts(exchange, verdict.reasons);
     CheckTrace(exchange, verdict.reasons);
     std::sort(verdict.reasons.begin(), verdict.reasons.end());
@@ -787,9 +883,39 @@ std::string Joined(const Reasons& reasons) {
     return out;
 }
 
-// One lab cell. Fails closed as blocked without an explicit lab binding.
-void RunLabCell(Fixture::Case id, Mechanism mechanism) {
-    const auto start = Clock::now();
+// The status of a phase that is not the cell's last word yet.
+constexpr std::string_view kContinue = "continue";
+
+// One host phase of one cell, with its own deadline from its own start. Returns "continue"
+// when the controller has moved on and a later phase follows; otherwise the cell's verdict,
+// written to host-verdict.json. A cell that already has a verdict is refused, not rewritten.
+Verdict RunPhase(const Exchange& exchange,
+                 std::size_t phase_index,
+                 ExchangeClock& clock,
+                 std::ostream& log) {
+    const auto& phase = kPhases[phase_index];
+    const auto label = CellName(exchange.cell) + " phase " + std::string(phase.name);
+    std::error_code ec;
+    if (fs::exists(fs::symlink_status(exchange.directory / "host-verdict.json", ec))) {
+        log << "recovery-lab: " << label << ": blocked, the cell already has a verdict\n";
+        return {"blocked", {"cell-concluded"}};
+    }
+    const auto start = clock.Now();
+    if (!AwaitPhase(exchange.directory, phase, start + kPhaseDeadline, clock)) {
+        log << "recovery-lab: " << label << ": timed out after " << kPhaseDeadline.count()
+            << " s waiting for " << ReceiptName(phase.receipt) << "\n";
+        return FinishCell(exchange, phase.name);
+    }
+    log << "recovery-lab: " << label << ": receipt after "
+        << std::chrono::duration_cast<std::chrono::milliseconds>(clock.Now() - start).count()
+        << " ms\n";
+    if (phase_index + 1 < kPhases.size())
+        return {std::string(kContinue), {}};
+    return FinishCell(exchange, {});
+}
+
+// One phase of one lab cell. Fails closed as blocked without an explicit lab binding.
+void RunLabPhase(Fixture::Case id, Mechanism mechanism, std::string_view phase_name) {
     const char* variable = std::getenv(kBindingVariable);
     if (variable == nullptr || *variable == '\0') {
         FAIL() << "blocked: no-lab-binding (" << kBindingVariable
@@ -810,15 +936,24 @@ void RunLabCell(Fixture::Case id, Mechanism mechanism) {
     if (!host.has_value()) {
         FAIL() << "blocked: " << reason;
     }
+    const auto phase = PhaseIndex(phase_name);
+    if (!phase.has_value()) {
+        FAIL() << "blocked: unknown-phase:" << phase_name;
+    }
     const Cell cell{id, mechanism};
     const auto directory = binding->exchange / CellName(cell);
-    const auto request = WriteRequest(*binding, *host, cell, directory, reason);
+    const auto request = *phase == 0 ? WriteRequest(*binding, *host, cell, directory, reason)
+                                     : LoadRequest(*binding, *host, cell, directory, reason);
     if (!request.has_value()) {
-        FAIL() << "blocked: " << reason;
+        FAIL() << "blocked: " << reason << " (phase " << phase_name << ")";
     }
     const Exchange exchange{*binding, *host, cell, *request, directory};
-    const auto verdict = FinishCell(exchange, start + kExchangeDeadline);
-    EXPECT_EQ(verdict.status, "pass") << CellName(cell) << ": " << Joined(verdict.reasons);
+    SteadyExchangeClock clock;
+    const auto verdict = RunPhase(exchange, *phase, clock, std::cerr);
+    if (verdict.status == kContinue)
+        return;
+    EXPECT_EQ(verdict.status, "pass")
+        << CellName(cell) << " phase " << phase_name << ": " << Joined(verdict.reasons);
 }
 
 // ---------------------------------------------------------------------------------------
@@ -904,7 +1039,8 @@ void PublishReceipts(const SyntheticLab& lab,
                      const Cell& cell,
                      const Request& request,
                      const fs::path& directory,
-                     Forgery forgery) {
+                     Forgery forgery,
+                     const fs::path& receipt_dir) {
     const std::string first_boot = "synthetic-guest-boot-1";
     const std::string second_boot = "synthetic-guest-boot-2";
     const auto cut_step = std::string(Fixture::Definition(cell.id).cut_step);
@@ -925,7 +1061,7 @@ void PublishReceipts(const SyntheticLab& lab,
                                    : lab.binding.volume_id;
         receipt["storage_fingerprint"] = lab.binding.storage_fingerprint;
         const auto bytes = Canonical(receipt);
-        ASSERT_TRUE(AtomicWrite(directory / "receipts" / ReceiptName(index), bytes));
+        ASSERT_TRUE(AtomicWrite(receipt_dir / ReceiptName(index), bytes));
         previous = Sha256Hex(bytes);
     };
     publish(kReady,
@@ -966,8 +1102,36 @@ void PublishReceipts(const SyntheticLab& lab,
     publish(kRetry, {{"boot_id", later_boot}, {"retry_exit", 0}});
 }
 
-std::optional<Verdict>
-RunSyntheticCell(const SyntheticLab& lab, const Cell& cell, Forgery forgery) {
+// Follows the host phases in order, as their separate CTests would: the cut phase's request
+// is the one written before the controller ran, and every later phase reloads it.
+std::optional<Verdict> FollowPhases(const SyntheticLab& lab,
+                                    const Cell& cell,
+                                    const Request& written,
+                                    ExchangeClock& clock,
+                                    std::ostream& log) {
+    const auto directory = lab.binding.exchange / CellName(cell);
+    for (std::size_t phase = 0; phase < kPhases.size(); ++phase) {
+        std::string reason;
+        auto request = phase == 0 ? std::optional<Request>(written)
+                                  : LoadRequest(lab.binding, lab.host, cell, directory, reason);
+        if (!request.has_value()) {
+            ADD_FAILURE() << CellName(cell) << " phase " << kPhases[phase].name << ": " << reason;
+            return std::nullopt;
+        }
+        const Exchange exchange{lab.binding, lab.host, cell, *request, directory};
+        auto verdict = RunPhase(exchange, phase, clock, log);
+        if (verdict.status != kContinue)
+            return verdict;
+    }
+    ADD_FAILURE() << CellName(cell) << ": the verdict phase returned no verdict";
+    return std::nullopt;
+}
+
+// Writes the request and runs the fixture, then publishes the receipts into receipt_dir.
+std::optional<Request> PrepareSyntheticCell(const SyntheticLab& lab,
+                                            const Cell& cell,
+                                            Forgery forgery,
+                                            const fs::path& receipt_dir) {
     std::string reason;
     const auto directory = lab.binding.exchange / CellName(cell);
     const auto request = WriteRequest(lab.binding, lab.host, cell, directory, reason);
@@ -982,9 +1146,80 @@ RunSyntheticCell(const SyntheticLab& lab, const Cell& cell, Forgery forgery) {
         ADD_FAILURE() << CellName(cell) << ": fixture: " << failure;
         return std::nullopt;
     }
-    PublishReceipts(lab, cell, *request, directory, forgery);
-    const Exchange exchange{lab.binding, lab.host, cell, *request, directory};
-    return FinishCell(exchange, Clock::now());
+    std::error_code ec;
+    fs::create_directories(receipt_dir, ec);
+    PublishReceipts(lab, cell, *request, directory, forgery, receipt_dir);
+    return request;
+}
+
+std::optional<Verdict>
+RunSyntheticCell(const SyntheticLab& lab, const Cell& cell, Forgery forgery) {
+    const auto directory = lab.binding.exchange / CellName(cell);
+    const auto request = PrepareSyntheticCell(lab, cell, forgery, directory / "receipts");
+    if (!request.has_value())
+        return std::nullopt;
+    SteadyExchangeClock clock;
+    std::ostringstream log;
+    return FollowPhases(lab, cell, *request, clock, log);
+}
+
+// Virtual time for the phase self-tests: Sleep advances it and fires the controller's
+// scheduled publications that have come due.
+class ScriptedClock final : public ExchangeClock {
+public:
+    void At(Clock::duration when, std::function<void()> action) {
+        events_.emplace_back(when, std::move(action));
+        std::stable_sort(events_.begin() + static_cast<std::ptrdiff_t>(next_),
+                         events_.end(),
+                         [](const auto& a, const auto& b) { return a.first < b.first; });
+    }
+    Clock::time_point Now() override {
+        return now_;
+    }
+    void Sleep(Clock::duration duration) override {
+        now_ += duration;
+        Fire();
+    }
+    void Fire() {
+        while (next_ < events_.size() && Elapsed() >= events_[next_].first)
+            events_[next_++].second();
+    }
+    Clock::duration Elapsed() const {
+        return now_ - Clock::time_point{};
+    }
+
+private:
+    Clock::time_point now_{};
+    std::vector<std::pair<Clock::duration, std::function<void()>>> events_;
+    std::size_t next_ = 0;
+};
+
+// A synthetic reset cell whose receipts are held back and published on the scripted clock.
+// A negative time never publishes that receipt.
+struct ScriptedReset {
+    Cell cell{Fixture::Case::AbortPreviousCommit, Mechanism::AbruptVmReset};
+    fs::path directory;
+    std::optional<Request> request;
+};
+
+ScriptedReset ScheduleReset(const SyntheticLab& lab,
+                            ScriptedClock& clock,
+                            const std::array<std::chrono::seconds, 5>& publish_at) {
+    ScriptedReset scripted;
+    scripted.directory = lab.binding.exchange / CellName(scripted.cell);
+    const auto held = lab.root / "held" / CellName(scripted.cell);
+    scripted.request = PrepareSyntheticCell(lab, scripted.cell, Forgery::None, held);
+    for (std::size_t index = 0; index < publish_at.size(); ++index) {
+        if (publish_at[index].count() < 0)
+            continue;
+        clock.At(publish_at[index], [held, directory = scripted.directory, index] {
+            std::error_code ec;
+            fs::rename(held / ReceiptName(index), directory / "receipts" / ReceiptName(index), ec);
+            ASSERT_FALSE(ec) << ReceiptName(index);
+        });
+    }
+    clock.Fire();
+    return scripted;
 }
 
 struct LabScope {
@@ -1070,26 +1305,146 @@ TEST(NativeRecoveryController, LabCannotReplayACutOrSubstituteAKill) {
     }
 }
 
+// Detector for the phase split. A reset that takes 45 s and a boot that takes 45 s exceed any
+// single 60 s budget for the whole exchange; with a deadline per phase the cell completes.
+TEST(NativeRecoveryController, EachPhaseHasItsOwnDeadline) {
+    const LabScope scope;
+    ScriptedClock clock;
+    using std::chrono::seconds;
+    // ready, cut acknowledged, then a 45 s reset, a 45 s boot and inspection, and the retry.
+    const auto scripted = ScheduleReset(
+        scope.lab, clock, {seconds(1), seconds(2), seconds(47), seconds(92), seconds(97)});
+    if (!scripted.request.has_value()) {
+        FAIL() << "no request";
+    }
+    std::ostringstream log;
+    const auto verdict = FollowPhases(scope.lab, scripted.cell, *scripted.request, clock, log);
+    if (!verdict.has_value()) {
+        FAIL() << "no verdict\n" << log.str();
+    }
+    EXPECT_EQ(verdict->status, "diagnostic") << Joined(verdict->reasons) << "\n" << log.str();
+    EXPECT_GT(clock.Elapsed(), seconds(60)) << "the exchange must outlast any single budget";
+    EXPECT_EQ(log.str().find("timed out"), std::string::npos) << log.str();
+}
+
+// The verdict file of a cell whose inspection phase timed out: blocked, for this nonce, and
+// naming the phase. Returns its bytes, or nothing when unreadable.
+std::optional<std::string> ExpectInspectionTimeoutVerdict(const ScriptedReset& scripted,
+                                                          const Request& request) {
+    const auto written = ReadBounded(scripted.directory / "host-verdict.json", kMaxJsonBytes);
+    const auto parsed = written ? ParseStrict(*written) : std::nullopt;
+    if (!parsed.has_value() || !parsed->contains("reasons")) {
+        ADD_FAILURE() << "host verdict unreadable";
+        return std::nullopt;
+    }
+    EXPECT_EQ(Text(*parsed, "status"), "blocked");
+    EXPECT_EQ(Text(*parsed, "nonce"), request.nonce);
+    const auto& reasons = parsed->at("reasons");
+    EXPECT_NE(std::find(reasons.begin(), reasons.end(), "phase-timeout:inspection"), reasons.end());
+    return written;
+}
+
+// A phase whose receipt never comes still times out on its own deadline, names itself in the
+// verdict and the log, and every later phase refuses the concluded cell as blocked.
+TEST(NativeRecoveryController, AStalledPhaseTimesOutAndNamesIt) {
+    const LabScope scope;
+    const auto& lab = scope.lab;
+    ScriptedClock clock;
+    using std::chrono::seconds;
+    // The guest never comes back for inspection after the reset.
+    const auto scripted =
+        ScheduleReset(lab, clock, {seconds(1), seconds(2), seconds(47), seconds(-1), seconds(-1)});
+    if (!scripted.request.has_value()) {
+        FAIL() << "no request";
+    }
+    std::ostringstream log;
+    const auto verdict = FollowPhases(lab, scripted.cell, *scripted.request, clock, log);
+    if (!verdict.has_value()) {
+        FAIL() << "no verdict\n" << log.str();
+    }
+    EXPECT_EQ(verdict->status, "blocked");
+    EXPECT_NE(
+        std::find(verdict->reasons.begin(), verdict->reasons.end(), "phase-timeout:inspection"),
+        verdict->reasons.end())
+        << Joined(verdict->reasons);
+    EXPECT_NE(log.str().find("phase inspection: timed out"), std::string::npos) << log.str();
+    // The inspection phase began when the interruption receipt arrived and had its own budget.
+    EXPECT_GE(clock.Elapsed(), seconds(47) + kPhaseDeadline);
+    EXPECT_LT(clock.Elapsed(), seconds(47) + kPhaseDeadline + seconds(1));
+    const auto written = ExpectInspectionTimeoutVerdict(scripted, *scripted.request);
+
+    // The verdict phase still runs, and refuses the concluded cell without rewriting it.
+    std::string reason;
+    const auto reloaded =
+        LoadRequest(lab.binding, lab.host, scripted.cell, scripted.directory, reason);
+    if (!reloaded.has_value()) {
+        FAIL() << reason;
+    }
+    EXPECT_EQ(reloaded->nonce, scripted.request->nonce);
+    const Exchange exchange{lab.binding, lab.host, scripted.cell, *reloaded, scripted.directory};
+    std::ostringstream later_log;
+    const auto later = RunPhase(exchange, kPhases.size() - 1, clock, later_log);
+    EXPECT_EQ(later.status, "blocked");
+    EXPECT_EQ(later.reasons, Reasons{"cell-concluded"});
+    EXPECT_EQ(ReadBounded(scripted.directory / "host-verdict.json", kMaxJsonBytes), written);
+}
+
+// Only the cut phase mints a nonce. A later phase without the cut phase's request, or with a
+// request this host would not have written for the cell, is refused.
+TEST(NativeRecoveryController, LaterPhasesNeverMintANonce) {
+    const LabScope scope;
+    const auto& lab = scope.lab;
+    const Cell cell{Fixture::Case::AbsentCreate, Mechanism::AbruptVmReset};
+    const auto directory = lab.binding.exchange / CellName(cell);
+    std::string reason;
+    EXPECT_FALSE(LoadRequest(lab.binding, lab.host, cell, directory, reason).has_value());
+    EXPECT_EQ(reason, "missing-request");
+    const auto written = WriteRequest(lab.binding, lab.host, cell, directory, reason);
+    const auto loaded = LoadRequest(lab.binding, lab.host, cell, directory, reason);
+    if (!written.has_value() || !loaded.has_value()) {
+        FAIL() << reason;
+    }
+    EXPECT_EQ(loaded->nonce, written->nonce);
+    EXPECT_EQ(loaded->sha256, written->sha256);
+    // Another host boot, or another cell, would not have written this request.
+    auto rebooted = lab.host;
+    rebooted.boot_id = "another-host-boot";
+    EXPECT_FALSE(LoadRequest(lab.binding, rebooted, cell, directory, reason).has_value());
+    EXPECT_EQ(reason, "request-mismatch");
+    const Cell other{Fixture::Case::AbsentCreate, Mechanism::ProcessTermination};
+    EXPECT_FALSE(LoadRequest(lab.binding, lab.host, other, directory, reason).has_value());
+    EXPECT_EQ(reason, "request-mismatch");
+}
+
 } // namespace
 
-// The eighteen lab cells. Each is selected by exactly one CTest; none runs without a binding.
+// The eighteen lab cells, each in four host phases. Each phase is selected by exactly one
+// CTest, in order; none runs without a binding. The verdict phase keeps the cell's selector.
 // clang-format off
-TEST(RecoveryQualification_matching_restore, injected_fault) { RunLabCell(Fixture::Case::MatchingRestore, Mechanism::InjectedFault); }
-TEST(RecoveryQualification_matching_restore, process_termination) { RunLabCell(Fixture::Case::MatchingRestore, Mechanism::ProcessTermination); }
-TEST(RecoveryQualification_matching_restore, abrupt_vm_reset) { RunLabCell(Fixture::Case::MatchingRestore, Mechanism::AbruptVmReset); }
-TEST(RecoveryQualification_absent_create, injected_fault) { RunLabCell(Fixture::Case::AbsentCreate, Mechanism::InjectedFault); }
-TEST(RecoveryQualification_absent_create, process_termination) { RunLabCell(Fixture::Case::AbsentCreate, Mechanism::ProcessTermination); }
-TEST(RecoveryQualification_absent_create, abrupt_vm_reset) { RunLabCell(Fixture::Case::AbsentCreate, Mechanism::AbruptVmReset); }
-TEST(RecoveryQualification_abort_previous_commit, injected_fault) { RunLabCell(Fixture::Case::AbortPreviousCommit, Mechanism::InjectedFault); }
-TEST(RecoveryQualification_abort_previous_commit, process_termination) { RunLabCell(Fixture::Case::AbortPreviousCommit, Mechanism::ProcessTermination); }
-TEST(RecoveryQualification_abort_previous_commit, abrupt_vm_reset) { RunLabCell(Fixture::Case::AbortPreviousCommit, Mechanism::AbruptVmReset); }
-TEST(RecoveryQualification_abort_initial_creation, injected_fault) { RunLabCell(Fixture::Case::AbortInitialCreation, Mechanism::InjectedFault); }
-TEST(RecoveryQualification_abort_initial_creation, process_termination) { RunLabCell(Fixture::Case::AbortInitialCreation, Mechanism::ProcessTermination); }
-TEST(RecoveryQualification_abort_initial_creation, abrupt_vm_reset) { RunLabCell(Fixture::Case::AbortInitialCreation, Mechanism::AbruptVmReset); }
-TEST(RecoveryQualification_cleanup_committed_journal, injected_fault) { RunLabCell(Fixture::Case::CleanupCommittedJournal, Mechanism::InjectedFault); }
-TEST(RecoveryQualification_cleanup_committed_journal, process_termination) { RunLabCell(Fixture::Case::CleanupCommittedJournal, Mechanism::ProcessTermination); }
-TEST(RecoveryQualification_cleanup_committed_journal, abrupt_vm_reset) { RunLabCell(Fixture::Case::CleanupCommittedJournal, Mechanism::AbruptVmReset); }
-TEST(RecoveryQualification_cleanup_directory_retirement, injected_fault) { RunLabCell(Fixture::Case::CleanupDirectoryRetirement, Mechanism::InjectedFault); }
-TEST(RecoveryQualification_cleanup_directory_retirement, process_termination) { RunLabCell(Fixture::Case::CleanupDirectoryRetirement, Mechanism::ProcessTermination); }
-TEST(RecoveryQualification_cleanup_directory_retirement, abrupt_vm_reset) { RunLabCell(Fixture::Case::CleanupDirectoryRetirement, Mechanism::AbruptVmReset); }
+#define LUM_RECOVERY_LAB_CELL(case_name, case_id, mechanism_name, mechanism_id) \
+    TEST(RecoveryQualification_##case_name, mechanism_name##_cut) { RunLabPhase(Fixture::Case::case_id, Mechanism::mechanism_id, "cut"); } \
+    TEST(RecoveryQualification_##case_name, mechanism_name##_interruption) { RunLabPhase(Fixture::Case::case_id, Mechanism::mechanism_id, "interruption"); } \
+    TEST(RecoveryQualification_##case_name, mechanism_name##_inspection) { RunLabPhase(Fixture::Case::case_id, Mechanism::mechanism_id, "inspection"); } \
+    TEST(RecoveryQualification_##case_name, mechanism_name) { RunLabPhase(Fixture::Case::case_id, Mechanism::mechanism_id, "verdict"); }
+
+LUM_RECOVERY_LAB_CELL(matching_restore, MatchingRestore, injected_fault, InjectedFault)
+LUM_RECOVERY_LAB_CELL(matching_restore, MatchingRestore, process_termination, ProcessTermination)
+LUM_RECOVERY_LAB_CELL(matching_restore, MatchingRestore, abrupt_vm_reset, AbruptVmReset)
+LUM_RECOVERY_LAB_CELL(absent_create, AbsentCreate, injected_fault, InjectedFault)
+LUM_RECOVERY_LAB_CELL(absent_create, AbsentCreate, process_termination, ProcessTermination)
+LUM_RECOVERY_LAB_CELL(absent_create, AbsentCreate, abrupt_vm_reset, AbruptVmReset)
+LUM_RECOVERY_LAB_CELL(abort_previous_commit, AbortPreviousCommit, injected_fault, InjectedFault)
+LUM_RECOVERY_LAB_CELL(abort_previous_commit, AbortPreviousCommit, process_termination, ProcessTermination)
+LUM_RECOVERY_LAB_CELL(abort_previous_commit, AbortPreviousCommit, abrupt_vm_reset, AbruptVmReset)
+LUM_RECOVERY_LAB_CELL(abort_initial_creation, AbortInitialCreation, injected_fault, InjectedFault)
+LUM_RECOVERY_LAB_CELL(abort_initial_creation, AbortInitialCreation, process_termination, ProcessTermination)
+LUM_RECOVERY_LAB_CELL(abort_initial_creation, AbortInitialCreation, abrupt_vm_reset, AbruptVmReset)
+LUM_RECOVERY_LAB_CELL(cleanup_committed_journal, CleanupCommittedJournal, injected_fault, InjectedFault)
+LUM_RECOVERY_LAB_CELL(cleanup_committed_journal, CleanupCommittedJournal, process_termination, ProcessTermination)
+LUM_RECOVERY_LAB_CELL(cleanup_committed_journal, CleanupCommittedJournal, abrupt_vm_reset, AbruptVmReset)
+LUM_RECOVERY_LAB_CELL(cleanup_directory_retirement, CleanupDirectoryRetirement, injected_fault, InjectedFault)
+LUM_RECOVERY_LAB_CELL(cleanup_directory_retirement, CleanupDirectoryRetirement, process_termination, ProcessTermination)
+LUM_RECOVERY_LAB_CELL(cleanup_directory_retirement, CleanupDirectoryRetirement, abrupt_vm_reset, AbruptVmReset)
 // clang-format on
+
+#undef LUM_RECOVERY_LAB_CELL

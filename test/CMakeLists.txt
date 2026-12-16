@@ -3875,6 +3875,11 @@ endif()
 # the explicit external binding in LUMINUMBRA_RECOVERY_LAB_BINDING and otherwise fails closed
 # as blocked, so lab execution stays outside general CI. The self-test runs the synthetic
 # exchange, which is strictly diagnostic.
+#
+# Each cell runs as four host phases (cut, interruption, inspection, then the verdict under the
+# cell's own name), one CTest each, ordered by DEPENDS and each under its own TIMEOUT, so no
+# single timeout covers a whole reset and reboot. A phase that fails leaves a blocked verdict;
+# the phases after it still run and refuse the cell as blocked, never skipped.
 if(_lum_recovery_lab_controller)
     add_executable(native_recovery_controller_test
         persistence/native_recovery_controller_test.cpp
@@ -3943,6 +3948,25 @@ if(_lum_recovery_lab_controller)
         foreach(_lum_mechanism IN ITEMS injected_fault process_termination abrupt_vm_reset)
             list(APPEND _lum_recovery_lab_tests
                 RecoveryQualification.${_lum_case}.${_lum_mechanism})
+        endforeach()
+    endforeach()
+    foreach(_lum_case IN ITEMS matching_restore absent_create abort_previous_commit
+            abort_initial_creation cleanup_committed_journal cleanup_directory_retirement)
+        foreach(_lum_mechanism IN ITEMS injected_fault process_termination abrupt_vm_reset)
+            set(_lum_cell RecoveryQualification.${_lum_case}.${_lum_mechanism})
+            set(_lum_previous_phase "")
+            foreach(_lum_phase IN ITEMS cut interruption inspection)
+                add_test(NAME ${_lum_cell}.${_lum_phase}
+                    COMMAND native_recovery_controller_test
+                        --gtest_filter=RecoveryQualification_${_lum_case}.${_lum_mechanism}_${_lum_phase})
+                if(_lum_previous_phase)
+                    set_tests_properties(${_lum_cell}.${_lum_phase} PROPERTIES
+                        DEPENDS ${_lum_previous_phase})
+                endif()
+                set(_lum_previous_phase ${_lum_cell}.${_lum_phase})
+                list(APPEND _lum_recovery_lab_tests ${_lum_cell}.${_lum_phase})
+            endforeach()
+            set_tests_properties(${_lum_cell} PROPERTIES DEPENDS ${_lum_previous_phase})
         endforeach()
     endforeach()
     set_tests_properties(${_lum_recovery_lab_tests} PROPERTIES
