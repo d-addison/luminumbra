@@ -402,7 +402,11 @@ enum BodyMode : std::int32_t {
     kBodyNullCallback = 3,
     kBodyRetain = 4,
     kBodyBadApi = 5,
-    kBodyDuplicate = 6
+    kBodyDuplicate = 6,
+    kBodyLargeState = 7,
+    kBodyFive = 8,
+    kBodyMany = 9,
+    kBodyLongId = 10
 };
 enum BodyReport : std::int32_t {
     kReportPropose = 1,
@@ -456,7 +460,7 @@ LumHostApi BodyHost() {
     return {sizeof(LumHostApi), LUM_ABI_MAJOR, LUM_ABI_MINOR, ResolveBody};
 }
 
-constexpr NativePluginPolicy kAuthority{7, 1};
+constexpr NativePluginPolicy kAuthority{7, 1, {}};
 
 std::uint32_t ReadCounter(const std::uint8_t* data) {
     return static_cast<std::uint32_t>(data[0]) | (static_cast<std::uint32_t>(data[1]) << 8U) |
@@ -670,9 +674,9 @@ TEST(BodyFeatureAdmission, Trust) {
         EXPECT_EQ(loader.load(path, pin, false, BodyHost(), kAuthority), Result::Untrusted);
         EXPECT_EQ(loader.load(path, Pin(Plugin()), true, BodyHost(), kAuthority),
                   Result::HashMismatch);
-        EXPECT_EQ(loader.load(path, pin, true, BodyHost(), NativePluginPolicy{6, 1}),
+        EXPECT_EQ(loader.load(path, pin, true, BodyHost(), NativePluginPolicy{6, 1, {}}),
                   Result::IncompatibleRules);
-        EXPECT_EQ(loader.load(path, pin, true, BodyHost(), NativePluginPolicy{7, 0}),
+        EXPECT_EQ(loader.load(path, pin, true, BodyHost(), NativePluginPolicy{7, 0, {}}),
                   Result::IncompatibleResidency);
         EXPECT_EQ(loader.load(path, pin, true, BodyHost()), Result::IncompatibleRules);
         EXPECT_EQ(Recorded().initialized, 0);
@@ -803,5 +807,93 @@ TEST(BodyFeatureAdmission, Trust) {
     EXPECT_EQ(revoked->initialize(body::SpawnView{}, buffer), body::FeatureStatus::Fault);
     EXPECT_EQ(buffer.size, 0);
     EXPECT_EQ(BodyRecorded().of(kReportPropose).size(), 1U);
+}
+
+// Session feature caps. Loads the body fixture in `mode` under `policy` and
+// returns the result with every registration status the fixture saw.
+struct CapsLoad {
+    Result result = Result::Loaded;
+    std::size_t admitted = 0;
+    std::vector<std::int32_t> registered;
+};
+
+CapsLoad LoadWithCaps(std::int32_t mode, const NativePluginPolicy& policy) {
+    Recorded() = {};
+    BodyRecorded() = {};
+    BodyRecorded().mode = mode;
+    const auto path = Plugin("body_feature");
+    NativePluginLoader loader;
+    CapsLoad out;
+    out.result = loader.load(path, Pin(path), true, BodyHost(), policy);
+    out.admitted = loader.body_features().size();
+    out.registered = BodyRecorded().of(kReportRegister);
+    return out;
+}
+
+NativePluginPolicy
+WithCaps(std::uint16_t plugin_features, std::uint16_t state_bytes, std::uint16_t id_length) {
+    NativePluginPolicy policy = kAuthority;
+    policy.caps.plugin_features = plugin_features;
+    policy.caps.state_bytes = state_bytes;
+    policy.caps.id_length = id_length;
+    return policy;
+}
+
+TEST(BodyFeatureAdmission, TrustSessionStateCap) {
+    // The default 1024-byte cap still refuses a 1500-byte feature.
+    EXPECT_EQ(LoadWithCaps(kBodyLargeState, kAuthority).result, Result::FeatureRefused);
+    // A session that raises the cap to 2048 admits it.
+    const CapsLoad raised = LoadWithCaps(kBodyLargeState, WithCaps(32, 2048, 64));
+    EXPECT_EQ(raised.result, Result::Loaded);
+    EXPECT_EQ(raised.admitted, 1U);
+    // A session that lowers the cap below the walk's 4 bytes refuses it.
+    EXPECT_EQ(LoadWithCaps(kBodyNormal, WithCaps(32, 3, 64)).result, Result::FeatureRefused);
+}
+
+TEST(BodyFeatureAdmission, TrustSessionPluginFeatureCap) {
+    // Four features per plugin: the fifth registration refuses the load.
+    const CapsLoad four = LoadWithCaps(kBodyFive, WithCaps(4, 1024, 64));
+    EXPECT_EQ(four.result, Result::FeatureRefused);
+    EXPECT_EQ(four.registered,
+              (std::vector<std::int32_t>{
+                  LUM_STATUS_OK, LUM_STATUS_OK, LUM_STATUS_OK, LUM_STATUS_OK, LUM_STATUS_ERROR}));
+    EXPECT_EQ(LoadWithCaps(kBodyFive, kAuthority).admitted, 5U);
+    // The default still refuses the 33rd feature; a session cap of 33 admits it.
+    const CapsLoad many = LoadWithCaps(kBodyMany, kAuthority);
+    EXPECT_EQ(many.result, Result::FeatureRefused);
+    ASSERT_EQ(many.registered.size(), 33U);
+    EXPECT_EQ(many.registered[31], LUM_STATUS_OK);
+    EXPECT_EQ(many.registered[32], LUM_STATUS_ERROR);
+    EXPECT_EQ(LoadWithCaps(kBodyMany, WithCaps(33, 1024, 64)).admitted, 33U);
+}
+
+TEST(BodyFeatureAdmission, TrustSessionIdCap) {
+    // The default 64-byte ID cap still refuses an 80-byte ID; 96 admits it.
+    EXPECT_EQ(LoadWithCaps(kBodyLongId, kAuthority).result, Result::FeatureRefused);
+    EXPECT_EQ(LoadWithCaps(kBodyLongId, WithCaps(32, 1024, 96)).result, Result::Loaded);
+    EXPECT_EQ(LoadWithCaps(kBodyLongId, WithCaps(32, 1024, 79)).result, Result::FeatureRefused);
+}
+
+TEST(BodyFeatureAdmission, TrustSessionCapsValidated) {
+    // Zero or above-ceiling caps refuse before the file is opened or init runs.
+    NativePluginPolicy events = kAuthority;
+    events.caps.events = body::kFeatureEventsCeiling + 1;
+    for (const NativePluginPolicy& policy : {WithCaps(0, 1024, 64),
+                                             WithCaps(body::kPluginFeaturesCeiling + 1, 1024, 64),
+                                             WithCaps(32, 0, 64),
+                                             WithCaps(32, body::kFeatureStateBytesCeiling + 1, 64),
+                                             WithCaps(32, 1024, 0),
+                                             WithCaps(32, 1024, body::kFeatureIdLengthCeiling + 1),
+                                             events}) {
+        const CapsLoad refused = LoadWithCaps(kBodyNormal, policy);
+        EXPECT_EQ(refused.result, Result::InvalidPolicy);
+        EXPECT_EQ(Recorded().initialized, 0);
+    }
+    // The ceilings themselves are valid.
+    const CapsLoad ceiling = LoadWithCaps(kBodyNormal,
+                                          WithCaps(body::kPluginFeaturesCeiling,
+                                                   body::kFeatureStateBytesCeiling,
+                                                   body::kFeatureIdLengthCeiling));
+    EXPECT_EQ(ceiling.result, Result::Loaded);
 }
 } // namespace

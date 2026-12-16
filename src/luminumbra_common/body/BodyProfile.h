@@ -55,12 +55,41 @@ inline constexpr std::size_t kMaxProfileFeatures = kMaxModuleSlices; // 32 activ
 inline constexpr std::size_t kMaxProfileDocumentBytes = 256 * 1024;
 inline constexpr std::size_t kMaxProfileBaseDepth = 8;
 inline constexpr std::size_t kMaxProfileCatalogue = 64;
-inline constexpr std::size_t kMaxFeatureStateBytes = 1024;
 inline constexpr std::size_t kMaxFeatureQueries = 64; // world casts per body per tick
-inline constexpr std::size_t kMaxFeatureEvents = 16;
 inline constexpr std::size_t kMaxFeatureParams = 32;
 inline constexpr std::size_t kMaxFeatureLinks = 16; // per list: after, before, requires, ...
-inline constexpr std::size_t kMaxProfileIdLength = 64;
+
+// Per-session feature caps. The session hands one FeatureCaps value to profile
+// compilation (ProfileInputs::caps) and to native plugin admission
+// (NativePluginPolicy::caps), alongside its rules revision and residency, and
+// both peers must use the same value. The defaults are the former fixed caps,
+// so a session that sets nothing behaves exactly as before. A session may raise
+// or lower each cap; zero or a value above its absolute ceiling refuses. A
+// compiled profile binds non-default caps into its authority digest, so peers
+// whose caps differ disagree on the body digest at admission.
+inline constexpr std::uint16_t kDefaultPluginFeatures = 32;      // features one plugin registers
+inline constexpr std::uint16_t kDefaultFeatureStateBytes = 1024; // declared state per feature
+inline constexpr std::uint16_t kDefaultFeatureIdLength = 64;     // bytes in any profile/feature ID
+inline constexpr std::uint16_t kDefaultFeatureEvents = 16; // events one feature settles per tick
+
+// Absolute ceilings bound memory whatever the session asks for. One feature's
+// state cannot exceed the owner state budget; IDs stay within the text bound.
+inline constexpr std::uint16_t kPluginFeaturesCeiling = 256;
+inline constexpr std::uint16_t kFeatureStateBytesCeiling =
+    static_cast<std::uint16_t>(kMaxStateBytes);
+inline constexpr std::uint16_t kFeatureIdLengthCeiling = 128;
+inline constexpr std::uint16_t kFeatureEventsCeiling = 256;
+
+struct FeatureCaps {
+    std::uint16_t plugin_features = kDefaultPluginFeatures;
+    std::uint16_t state_bytes = kDefaultFeatureStateBytes;
+    std::uint16_t id_length = kDefaultFeatureIdLength;
+    std::uint16_t events = kDefaultFeatureEvents;
+    friend bool operator==(const FeatureCaps&, const FeatureCaps&) = default;
+};
+
+// Empty when every cap is within 1..ceiling; otherwise names the first bad cap.
+[[nodiscard]] std::string FeatureCapsProblem(const FeatureCaps& caps);
 
 // Fixed feature phases, in execution order. Ties inside a phase use ascending ID.
 inline constexpr std::array<std::string_view, 5> kFeaturePhases{
@@ -193,6 +222,7 @@ struct BodyProfile {
     std::vector<ProfileDiagnostic> diagnostics;
     ProfilePolicy policy;
     ProfileLimits limits;
+    FeatureCaps caps; // the session caps it was compiled under
     ProfilePresentation presentation;
     VerbSupport verbs; // effective verb support handed to the intent ledger
 
@@ -219,6 +249,7 @@ struct ProfileInputs {
     const RigGeometry* rig = nullptr;
     std::string_view rig_authority;                  // the companion's authority digest for `rig`
     std::span<const std::string_view> host_services; // services the session host provides
+    FeatureCaps caps;                                // the session's feature caps
 };
 
 // Compiles one immutable profile. On refusal `out` is unchanged.

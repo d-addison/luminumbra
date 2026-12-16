@@ -2,7 +2,8 @@
 // requirement resolution and canonical digests; the feature graph: binding,
 // stable order, bounded callbacks, arbitration and slice records.
 //
-// Detectors: BodyFeatureAdmission.Policy, BodyFeatureAdmission.Graph.
+// Detectors: BodyFeatureAdmission.Policy, BodyFeatureAdmission.Graph,
+// BodyFeatureAdmission.PolicySession* (per-session feature caps).
 #include <gtest/gtest.h>
 
 #include <algorithm>
@@ -558,6 +559,114 @@ TEST(BodyFeatureAdmission, PolicyModuleBudget) {
         FAIL() << "no profile";
     }
     EXPECT_EQ(thirty_two.profile->features.size(), 32u);
+}
+
+// ---- session feature caps ------------------------------------------------------
+
+// kProfile plus feature `id` (module 9) with the given extra fields.
+std::string WithFeature(const std::string& id, const std::string& fields) {
+    return Replace(kProfile,
+                   R"({"id": "walk", "params": {"accel_mm_s2": 4000}})",
+                   R"({"id": "walk", "params": {"accel_mm_s2": 4000}}, {"id": ")" + id +
+                       R"(", "module": 9, "api": {"major": 1, "minor": 0}, "phase": "cost")" +
+                       (fields.empty() ? "" : ", " + fields) + "}");
+}
+
+std::string WithState(int bytes) {
+    return WithFeature("x", R"("state": {"schema": 1, "bytes": )" + std::to_string(bytes) + "}");
+}
+
+std::string WithEvents(int events) {
+    return WithFeature("x", R"("events": )" + std::to_string(events));
+}
+
+Compiled CompileCaps(const std::string& profile, const FeatureCaps& caps) {
+    const RigGeometry rig = MakeRig();
+    const std::vector<std::string_view> catalogue{kBase};
+    ProfileInputs in;
+    in.profile = profile;
+    in.catalogue = catalogue;
+    in.rig = &rig;
+    in.rig_authority = kRigPin;
+    in.caps = caps;
+    Compiled out;
+    out.ok = CompileBodyProfile(in, out.profile, out.error);
+    return out;
+}
+
+FeatureCaps Caps(std::uint16_t state_bytes, std::uint16_t id_length, std::uint16_t events) {
+    FeatureCaps caps;
+    caps.state_bytes = state_bytes;
+    caps.id_length = id_length;
+    caps.events = events;
+    return caps;
+}
+
+TEST(BodyFeatureAdmission, PolicySessionStateCap) {
+    // Defaults keep the old limit: 1024 bytes admit, 1025 and 1500 refuse.
+    EXPECT_TRUE(CompileCaps(WithState(1024), {}).ok);
+    EXPECT_EQ(CompileCaps(WithState(1025), {}).error.rule, "profile.number");
+    EXPECT_EQ(CompileCaps(WithState(1500), {}).error.rule, "profile.number");
+    // A 2048-byte session cap admits 1500; a 512-byte cap refuses 1024.
+    const Compiled raised = CompileCaps(WithState(1500), Caps(2048, 64, 16));
+    EXPECT_TRUE(raised.ok) << raised.error.rule << ": " << raised.error.message;
+    EXPECT_EQ(CompileCaps(WithState(1024), Caps(512, 64, 16)).error.rule, "profile.number");
+}
+
+TEST(BodyFeatureAdmission, PolicySessionEventCap) {
+    EXPECT_TRUE(CompileCaps(WithEvents(16), {}).ok);
+    EXPECT_EQ(CompileCaps(WithEvents(17), {}).error.rule, "profile.number");
+    EXPECT_TRUE(CompileCaps(WithEvents(20), Caps(1024, 64, 32)).ok);
+    EXPECT_EQ(CompileCaps(WithEvents(5), Caps(1024, 64, 4)).error.rule, "profile.number");
+}
+
+TEST(BodyFeatureAdmission, PolicySessionIdCap) {
+    const std::string id64(64, 'i');
+    const std::string id80(80, 'i');
+    EXPECT_TRUE(CompileCaps(WithFeature(id64, ""), {}).ok);
+    EXPECT_EQ(CompileCaps(WithFeature(id64 + "i", ""), {}).error.rule, "profile.id");
+    EXPECT_TRUE(CompileCaps(WithFeature(id80, ""), Caps(1024, 96, 16)).ok);
+    // The cap covers every identifier: "biped.player" is 12 bytes.
+    EXPECT_EQ(CompileCaps(kProfile, Caps(1024, 11, 16)).error.rule, "profile.id");
+}
+
+TEST(BodyFeatureAdmission, PolicySessionCapsBindDigest) {
+    // Explicit default caps are the implicit ones and leave the digest unchanged.
+    const Compiled implicit = Compile(kProfile, {kBase});
+    const Compiled explicit_defaults = CompileCaps(kProfile, FeatureCaps{});
+    const Compiled raised = CompileCaps(kProfile, Caps(2048, 64, 16));
+    if (!implicit.profile || !explicit_defaults.profile || !raised.profile) {
+        FAIL() << "compile refused";
+    }
+    EXPECT_EQ(explicit_defaults.profile->authority_sha256, implicit.profile->authority_sha256);
+    EXPECT_EQ(explicit_defaults.profile->authority_bytes, implicit.profile->authority_bytes);
+    // Non-default caps are bound, so peers with different caps disagree on the digest.
+    EXPECT_NE(raised.profile->authority_sha256, implicit.profile->authority_sha256);
+    EXPECT_EQ(raised.profile->caps, Caps(2048, 64, 16));
+    EXPECT_EQ(raised.profile->visual_sha256, implicit.profile->visual_sha256);
+}
+
+TEST(BodyFeatureAdmission, PolicySessionCapsValidated) {
+    std::vector<FeatureCaps> bad(7);
+    bad[0].plugin_features = 0;
+    bad[1].plugin_features = kPluginFeaturesCeiling + 1;
+    bad[2].state_bytes = 0;
+    bad[3].state_bytes = kFeatureStateBytesCeiling + 1;
+    bad[4].id_length = kFeatureIdLengthCeiling + 1;
+    bad[5].events = 0;
+    bad[6].events = kFeatureEventsCeiling + 1;
+    for (const FeatureCaps& caps : bad) {
+        const Compiled refused = CompileCaps(kProfile, caps);
+        EXPECT_FALSE(refused.ok);
+        EXPECT_EQ(refused.error.rule, "profile.caps");
+        EXPECT_NE(refused.error.message.find("session feature cap"), std::string::npos);
+    }
+    EXPECT_TRUE(FeatureCapsProblem({}).empty());
+    EXPECT_NE(FeatureCapsProblem(bad[3]).find("state_bytes"), std::string::npos);
+    EXPECT_TRUE(
+        CompileCaps(kProfile,
+                    Caps(kFeatureStateBytesCeiling, kFeatureIdLengthCeiling, kFeatureEventsCeiling))
+            .ok);
 }
 
 // ---- feature graph -------------------------------------------------------------

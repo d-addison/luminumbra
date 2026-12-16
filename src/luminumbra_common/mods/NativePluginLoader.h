@@ -2,6 +2,8 @@
 
 #include <luminumbra/abi/luminumbra_abi.h>
 
+#include "body/BodyProfile.h"
+
 #include <cstdint>
 #include <filesystem>
 #include <memory>
@@ -29,13 +31,19 @@ enum class NativePluginResult {
     IncompatibleRules,
     IncompatibleResidency,
     InitFailed,
-    FeatureRefused
+    FeatureRefused,
+    InvalidPolicy
 };
 
-// What the session admits, checked against LumPluginInfo before init.
+// What the session admits. The rules revision and residency must exactly match
+// LumPluginInfo before init. The feature caps bound every registration during
+// init; they are the same session caps the profile compile reads, so both peers
+// admit the same features. Caps outside 1..ceiling refuse the load
+// (InvalidPolicy) before the file is opened.
 struct NativePluginPolicy {
     std::uint32_t rules_revision = 0;
     std::uint8_t residency = 0; // 0: client; 1: authoritative
+    luminumbra::body::FeatureCaps caps;
 };
 
 // Explicitly opt-in, session-scoped owner; there are no default engine callers.
@@ -46,8 +54,9 @@ struct NativePluginPolicy {
 // Body features: during init the plugin may register LumBodyFeatureTable entries
 // through LUM_BODY_FEATURE_REGISTER_PROC, which the session's get_proc_address
 // resolves by forwarding to host_proc. A short table, a missing callback, an
-// unsupported feature API, a duplicate or an authority feature from a client
-// plugin refuses the whole load (FeatureRefused, after shutdown). Admitted
+// unsupported feature API, a duplicate, an authority feature from a client
+// plugin, or a feature beyond the session caps (count, ID length, state bytes)
+// refuses the whole load (FeatureRefused, after shutdown). Admitted
 // features are exposed as body::Feature adapters that pass sized POD buffers
 // only; shutdown revokes them before the plugin's shutdown runs, so no table
 // callback runs afterwards.

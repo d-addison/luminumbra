@@ -26,7 +26,11 @@
 #define LUM_BODY_FEATURE_API_MAJOR 1u
 #define LUM_BODY_FEATURE_API_MINOR 0u
 #define LUM_BODY_FEATURE_REGISTER_PROC "luminumbra_body_feature_register_v1"
-#define LUM_BODY_FEATURE_MAX_ID 64u
+/* Absolute bound on a feature ID. The session's own caps decide what it admits:
+ * by default IDs of at most 64 bytes, state of at most 1024 bytes, 16 events per
+ * settle and 32 features per plugin. A session may raise or lower each cap (up to
+ * this bound for IDs) and both peers use the same caps. */
+#define LUM_BODY_FEATURE_MAX_ID 128u
 
 #ifdef __cplusplus
 extern "C" {
@@ -59,7 +63,7 @@ typedef struct LumBodyFeatureDesc {
     uint32_t struct_size;
     uint16_t api_major;
     uint16_t api_minor;
-    const char* id; /* NUL-terminated, at most LUM_BODY_FEATURE_MAX_ID bytes */
+    const char* id; /* NUL-terminated, within the session's ID cap (64 bytes by default) */
     uint16_t module;
     uint16_t state_schema;
     uint16_t state_bytes;

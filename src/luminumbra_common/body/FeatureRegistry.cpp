@@ -447,6 +447,8 @@ FeatureRegistry::Step(const TickView& tick, std::vector<ModuleSlice>& slices, Wo
 
     // Settle into scratch; publish only if every feature settles.
     std::vector<std::vector<std::uint8_t>> next(nodes_.size());
+    // Sized for the absolute ceiling; each feature sees a cleared prefix of its declared count.
+    std::array<FeatureEvent, kFeatureEventsCeiling> event_storage{};
     for (std::size_t i = 0; i < nodes_.size(); ++i) {
         const ResolvedFeature& f = *nodes_[i].declared;
         if (f.residency != FeatureResidency::Authority) {
@@ -455,7 +457,7 @@ FeatureRegistry::Step(const TickView& tick, std::vector<ModuleSlice>& slices, Wo
         const std::size_t capacity = f.state_bytes;
         next[i].assign(capacity, 0);
         StateBuffer out{next[i].data(), static_cast<std::uint16_t>(capacity), 0};
-        std::array<FeatureEvent, kMaxFeatureEvents> event_storage{};
+        std::fill_n(event_storage.begin(), f.events, FeatureEvent{});
         EventBuffer events{event_storage.data(), f.events, 0};
         const ResultView view{tick.tick, proposed[i], accepted[i], resolved};
         FeatureStatus status = FeatureStatus::Fault;

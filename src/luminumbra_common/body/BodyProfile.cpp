@@ -21,6 +21,7 @@ constexpr std::size_t kMaxDocumentFeatures = 64;
 constexpr std::size_t kMaxMaterials = 16;
 constexpr std::size_t kMaxClips = 64;
 constexpr std::size_t kMaxTextLength = 128;
+static_assert(kFeatureIdLengthCeiling <= kMaxTextLength, "an ID must fit the text bound");
 constexpr std::int64_t kMaxCost = 1'000'000'000;
 
 struct Refusal {
@@ -112,8 +113,12 @@ bool Bool(const Json& value, const std::string& what) {
     return value.get<bool>();
 }
 
+// The session caps of the compile in progress on this thread. CompileImpl sets
+// them before parsing anything and every parser runs inside it.
+thread_local FeatureCaps t_caps;
+
 bool IsIdentifier(std::string_view s) {
-    if (s.empty() || s.size() > kMaxProfileIdLength) {
+    if (s.empty() || s.size() > t_caps.id_length) {
         return false;
     }
     return std::all_of(s.begin(), s.end(), [](unsigned char c) {
@@ -409,17 +414,17 @@ Candidate ReadFeature(const std::string& id, const Json& j) {
         f.state_bytes = U16(state.at("bytes"),
                             ctx + " state bytes",
                             0,
-                            static_cast<std::int64_t>(kMaxFeatureStateBytes));
+                            static_cast<std::int64_t>(t_caps.state_bytes));
     }
     if (j.contains("residency")) {
-        const std::string& residency = Str(j.at("residency"), ctx + " residency");
+        const std::string residency = Str(j.at("residency"), ctx + " residency");
         Require(residency == "authority" || residency == "cosmetic",
                 "feature.residency",
                 ctx + " has an unknown residency");
         f.residency =
             residency == "authority" ? FeatureResidency::Authority : FeatureResidency::Cosmetic;
     }
-    const std::string& phase = Str(j.at("phase"), ctx + " phase");
+    const std::string phase = Str(j.at("phase"), ctx + " phase");
     const auto phase_it = std::find(kFeaturePhases.begin(), kFeaturePhases.end(), phase);
     Require(phase_it != kFeaturePhases.end(), "feature.phase", ctx + " has an unknown phase");
     f.phase = static_cast<std::uint8_t>(phase_it - kFeaturePhases.begin());
@@ -496,7 +501,7 @@ Candidate ReadFeature(const std::string& id, const Json& j) {
     }
     if (j.contains("events")) {
         f.events =
-            U16(j.at("events"), ctx + " events", 0, static_cast<std::int64_t>(kMaxFeatureEvents));
+            U16(j.at("events"), ctx + " events", 0, static_cast<std::int64_t>(t_caps.events));
     }
     if (j.contains("cost")) {
         const Json& cost = j.at("cost");
@@ -734,6 +739,15 @@ std::vector<std::uint8_t> AuthorityBytes(const BodyProfile& p) {
             WriteFeature(w, f);
         }
     }
+    // Non-default session caps close the record, so default-cap digests are
+    // unchanged and peers with different caps disagree on the digest.
+    if (p.caps != FeatureCaps{}) {
+        w.U8('C');
+        w.U16(p.caps.plugin_features);
+        w.U16(p.caps.state_bytes);
+        w.U16(p.caps.id_length);
+        w.U16(p.caps.events);
+    }
     return w.Take();
 }
 
@@ -767,7 +781,25 @@ std::int32_t Millimetres(std::int32_t micrometres) {
     return static_cast<std::int32_t>((static_cast<std::int64_t>(micrometres) + 500) / 1000);
 }
 
+// Installs the session caps for one compile and restores the defaults after.
+class CapsScope {
+public:
+    explicit CapsScope(const FeatureCaps& caps) noexcept {
+        t_caps = caps;
+    }
+    ~CapsScope() {
+        t_caps = FeatureCaps{};
+    }
+    CapsScope(const CapsScope&) = delete;
+    CapsScope& operator=(const CapsScope&) = delete;
+    CapsScope(CapsScope&&) = delete;
+    CapsScope& operator=(CapsScope&&) = delete;
+};
+
 BodyProfile CompileImpl(const ProfileInputs& in) {
+    const std::string caps_problem = FeatureCapsProblem(in.caps);
+    Require(caps_problem.empty(), "profile.caps", caps_problem);
+    const CapsScope caps_scope(in.caps);
     Require(in.rig != nullptr, "profile.rig", "no rig was supplied");
     const RigGeometry& rig = *in.rig;
     Require(
@@ -814,6 +846,7 @@ BodyProfile CompileImpl(const ProfileInputs& in) {
     }
 
     BodyProfile out;
+    out.caps = in.caps;
     out.id = profile.id;
     out.revision = static_cast<std::uint32_t>(
         Int(profile.json.at("revision"), "profile revision", 1, UINT32_MAX));
@@ -824,7 +857,7 @@ BodyProfile CompileImpl(const ProfileInputs& in) {
     // Rig pin.
     Keys(state.rig, {"plan", "authority"}, {"plan", "authority"}, "rig");
     {
-        const std::string& plan = Str(state.rig.at("plan"), "rig plan");
+        const std::string plan = Str(state.rig.at("plan"), "rig plan");
         const auto it = std::find_if(
             kPlans.begin(), kPlans.end(), [&](const auto& entry) { return entry.first == plan; });
         Require(it != kPlans.end(), "profile.field", "rig plan is unknown");
@@ -1110,6 +1143,26 @@ BodyProfile CompileImpl(const ProfileInputs& in) {
 }
 
 } // namespace
+
+std::string FeatureCapsProblem(const FeatureCaps& caps) {
+    const struct {
+        const char* name;
+        std::uint16_t value;
+        std::uint16_t ceiling;
+    } checks[] = {
+        {"plugin_features", caps.plugin_features, kPluginFeaturesCeiling},
+        {"state_bytes", caps.state_bytes, kFeatureStateBytesCeiling},
+        {"id_length", caps.id_length, kFeatureIdLengthCeiling},
+        {"events", caps.events, kFeatureEventsCeiling},
+    };
+    for (const auto& check : checks) {
+        if (check.value == 0 || check.value > check.ceiling) {
+            return std::string("session feature cap ") + check.name + " is " +
+                   std::to_string(check.value) + "; it must be 1.." + std::to_string(check.ceiling);
+        }
+    }
+    return {};
+}
 
 const ResolvedFeature* BodyProfile::find(std::string_view feature_id) const noexcept {
     const auto it =

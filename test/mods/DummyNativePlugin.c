@@ -48,7 +48,11 @@ enum {
     BODY_NULL_CALLBACK = 3,
     BODY_RETAIN = 4,
     BODY_BAD_API = 5,
-    BODY_DUPLICATE = 6
+    BODY_DUPLICATE = 6,
+    BODY_LARGE_STATE = 7, /* walk declares 1500 state bytes */
+    BODY_FIVE = 8,        /* four extra features, then walk: five in all */
+    BODY_MANY = 9,        /* thirty-two extra features, then walk: thirty-three */
+    BODY_LONG_ID = 10     /* walk's ID is 80 bytes long */
 };
 enum {
     REPORT_PROPOSE = 1,
@@ -199,7 +203,24 @@ static LumBodyStatus LUM_CALL WalkRestore(void* ctx,
     return LUM_BODY_OK;
 }
 
+/* Registers `count` features that differ from walk only by ID ("fNN") and
+ * module (2..count+1), reporting each status. */
+static void RegisterExtra(const LumBodyFeatureTable* walk, int count) {
+    LumBodyFeatureTable extra = *walk;
+    char id[4] = {'f', '0', '0', '\0'};
+    int i;
+    extra.desc.id = id;
+    for (i = 0; i < count; ++i) {
+        id[1] = (char)('0' + i / 10);
+        id[2] = (char)('0' + i % 10);
+        extra.desc.module = (uint16_t)(2 + i);
+        Report(REPORT_REGISTER, Body()->register_feature(&extra));
+    }
+}
+
 static void RegisterBody(const LumHostApi* host) {
+    static const char kLongId[] =
+        "walk_with_a_deliberately_long_identifier_that_is_eighty_bytes_long_0123456789abc";
     LumProc mode = host->get_proc_address("test_body_mode");
     LumProc report = host->get_proc_address("test_body_report");
     LumProc register_proc = host->get_proc_address(LUM_BODY_FEATURE_REGISTER_PROC);
@@ -242,6 +263,18 @@ static void RegisterBody(const LumHostApi* host) {
             break;
         case BODY_DUPLICATE:
             Report(REPORT_REGISTER, Body()->register_feature(&table));
+            break;
+        case BODY_LARGE_STATE:
+            table.desc.state_bytes = 1500;
+            break;
+        case BODY_FIVE:
+            RegisterExtra(&table, 4);
+            break;
+        case BODY_MANY:
+            RegisterExtra(&table, 32);
+            break;
+        case BODY_LONG_ID:
+            table.desc.id = kLongId;
             break;
         default:
             break;

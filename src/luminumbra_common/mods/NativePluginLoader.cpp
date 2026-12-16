@@ -99,6 +99,9 @@ bool LockParents(const std::filesystem::path& path, std::vector<NativeFileOwner>
 namespace {
 namespace body = luminumbra::body;
 
+static_assert(LUM_BODY_FEATURE_MAX_ID == body::kFeatureIdLengthCeiling,
+              "the ABI ID bound is the absolute ID ceiling");
+
 // Shared between a loaded plugin and its feature adapters. `live` turns false
 // before the plugin's shutdown runs; adapters then never call the table again.
 struct FeatureLink {
@@ -261,7 +264,7 @@ public:
         result_view.resolved.cost = result.resolved.cost;
         const LumBodyView state_view = ToAbi(state);
         LumBodyBuffer out = ToAbi(next);
-        std::array<LumBodyEvent, body::kMaxFeatureEvents> buffer{};
+        std::array<LumBodyEvent, body::kFeatureEventsCeiling> buffer{};
         const auto capacity =
             static_cast<std::uint16_t>(std::min<std::size_t>(events.capacity, buffer.size()));
         LumBodyEvents out_events{buffer.data(), capacity, 0};
@@ -317,6 +320,7 @@ private:
 // Registrations collected while one plugin's init runs on this thread.
 struct Registration {
     std::uint8_t residency = 0;
+    body::FeatureCaps caps;
     std::shared_ptr<FeatureLink> link;
     std::vector<std::shared_ptr<const body::Feature>> features;
     std::vector<std::string> ids;
@@ -343,19 +347,19 @@ bool Admissible(const Registration& registration, const LumBodyFeatureTable* tab
         return false;
     }
     const std::size_t length = ::strnlen(desc.id, LUM_BODY_FEATURE_MAX_ID + 1U);
-    if (length == 0 || length > LUM_BODY_FEATURE_MAX_ID) {
+    if (length == 0 || length > registration.caps.id_length) {
         return false;
     }
     if (desc.residency > LUM_BODY_RESIDENCY_AUTHORITY ||
         desc.phase >= body::kFeaturePhases.size() ||
-        desc.state_bytes > body::kMaxFeatureStateBytes) {
+        desc.state_bytes > registration.caps.state_bytes) {
         return false;
     }
     // A client plugin cannot contribute authoritative behaviour.
     if (desc.residency == LUM_BODY_RESIDENCY_AUTHORITY && registration.residency != 1U) {
         return false;
     }
-    if (registration.features.size() >= body::kMaxProfileFeatures) {
+    if (registration.features.size() >= registration.caps.plugin_features) {
         return false;
     }
     const std::string_view id(desc.id, length);
@@ -539,6 +543,9 @@ NativePluginResult NativePluginLoader::load(const std::filesystem::path& path,
         })) {
         return NativePluginResult::InvalidPin;
     }
+    if (!body::FeatureCapsProblem(policy.caps).empty()) {
+        return NativePluginResult::InvalidPolicy;
+    }
     auto candidate = std::make_unique<State>();
     const auto result = candidate->open(path, expected_sha256);
     if (result != NativePluginResult::Loaded) {
@@ -568,6 +575,7 @@ NativePluginResult NativePluginLoader::load(const std::filesystem::path& path,
     candidate->host = host;
     Registration registration;
     registration.residency = info.residency;
+    registration.caps = policy.caps;
     registration.link = candidate->link;
     t_registration = &registration;
     const LumStatus started = start(&candidate->host, &candidate->context);
