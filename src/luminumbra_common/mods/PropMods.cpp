@@ -13,14 +13,14 @@ constexpr std::size_t source_bytes = 65536, code_limit = 16384;
 constexpr std::uint32_t call_fuel = 4096, call_queries = 16, call_draws = 8, call_commands = 8,
                         tick_calls = 32;
 constexpr std::uint32_t tick_fuel = 131072, tick_queries = 512, tick_commands = 256;
-constexpr std::array<std::string_view, 8> names{"state.get",
-                                                "rng.next",
-                                                "state.set",
-                                                "drive.request",
-                                                "verb.request",
-                                                "port.emit",
-                                                "timer.schedule",
-                                                "feedback.request"};
+constexpr auto names = std::to_array<std::string_view>({"state.get",
+                                                        "rng.next",
+                                                        "state.set",
+                                                        "drive.request",
+                                                        "verb.request",
+                                                        "port.emit",
+                                                        "timer.schedule",
+                                                        "feedback.request"});
 void Binding(Writer& w, const PropBinding& b) {
     Require(!b.owner.empty() && b.hook <= PropHook::Remove);
     w.blob(b.owner, 128);
