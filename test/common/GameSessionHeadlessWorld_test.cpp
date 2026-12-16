@@ -1495,7 +1495,7 @@ TEST(GameSessionHeadlessWorldTest, HeadlessCreateWorldSucceedsWithSimulationAsse
         const auto resolved = nlohmann::json::parse(input);
         EXPECT_EQ(resolved.at("schema_rev"), 9);
         EXPECT_EQ(resolved.at("generation_params").at("terrain").at("surface_sampling_revision"),
-                  3);
+                  4);
         EXPECT_TRUE(
             resolved.at("generation_params").at("terrain").at("island_mask_enabled").get<bool>());
 
@@ -5996,7 +5996,7 @@ TEST(GameSessionHeadlessWorldTest, LedgerFileAbsenceCorruptionFutureAndDisabledR
     for (const bool future : {false, true}) {
         auto bytes = good;
         if (future)
-            bytes[4] = 4;
+            bytes[4] = 5;
         else
             bytes[8] ^= 1;
         std::ofstream(path, std::ios::binary) << bytes;

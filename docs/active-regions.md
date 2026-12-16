@@ -27,7 +27,7 @@ For issue #137, authority revision 16 persists admitted kinematic creatures
 and their references across reloads. Runtime-only spawns still receive new
 incarnations. See [Creature entities](creature-entities.md) for the supported roster.
 The plant field inventory in [the distant-world guide](distant-world.md) defines the codec and hash inputs. The same inventory applies in both region modes.
-Plant seeds, ordering, hashes and session persistence change together under `kAuthorityRulesRevision` 18. Replay admission checks the resulting configuration identity before advancement.
+Plant seeds, ordering, hashes and session persistence change together under `kAuthorityRulesRevision` 19. Replay admission checks the resulting configuration identity before advancement.
 
 ## Activation and ordering
 

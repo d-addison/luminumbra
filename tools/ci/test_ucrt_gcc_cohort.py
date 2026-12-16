@@ -26,7 +26,10 @@ class GccCohortTests(unittest.TestCase):
         setup = workflow.index("      - name: Set up MSYS2 UCRT64")
         revisions = workflow.index("      - name: Record revisions and runner image")
         run = workflow.index("      - name: Run package cohort cells")
-        self.assertIn("            mingw-w64-ucrt-x86_64-libatomic\n", workflow[setup:revisions])
+        self.assertIn("uses: ./tools/ci/packages", workflow[setup:revisions])
+        self.assertIn("list: pacman/attribution.txt", workflow[setup:revisions])
+        packages = Path(__file__).with_name("packages") / "pacman/attribution.txt"
+        self.assertIn("mingw-w64-ucrt-x86_64-libatomic", packages.read_text(encoding="utf-8").split())
         self.assertLess(revisions, run)
 
     def cohort_baseline(self, with_atomic=True):

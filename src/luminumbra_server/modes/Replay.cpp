@@ -34,6 +34,12 @@ namespace {
 
 constexpr std::uint64_t kCheckpointIntervalTicks = 30; // one second at 30 Hz
 
+const char* ReplayRefusalMessage(Luminumbra::Replay::ConfigurationRefusal reason) {
+    if (reason == Luminumbra::Replay::ConfigurationRefusal::SimulationContentIdentityMismatch)
+        return "simulation content identity mismatch";
+    return "invalid preset or incompatible configuration identity";
+}
+
 // A failed automatic publication may retain an older complete generation.
 // Presence (including an invalid/unreadable entry) is a refusal, never a clean miss.
 bool ReplayFinalizationIncomplete(const std::string& path) {
@@ -307,25 +313,27 @@ int RunReplay(const ServerCliOptions& options) {
         LUMINUMBRA_CORE_ERROR("replay: {}", refusal);
         return 1;
     }
-    auto config = ReplayRunnerConfigFrom(options, header);
+    Luminumbra::Replay::ConfigurationRefusal refusal{};
+    auto config = ReplayRunnerConfigFrom(options, header, &refusal);
     if (!config) {
-        LUMINUMBRA_CORE_ERROR("replay: invalid preset or incompatible configuration identity");
+        LUMINUMBRA_CORE_ERROR("replay: {}", ReplayRefusalMessage(refusal));
         return 1;
     }
     Luminumbra::Server::ThrowawaySaveDirGuard save_cleanup;
     Luminumbra::Server::ServerWorldRunner runner(
         std::move(*config), {.owner_continuation = header.authority_boot.has_value()});
     if (!runner.Boot()) {
-        LUMINUMBRA_CORE_ERROR("replay: session failed to boot from header");
+        LUMINUMBRA_CORE_ERROR("replay: session failed to boot from header: {}",
+                              runner.GetBootError());
         return 1;
     }
     save_cleanup.Arm(runner.Session()->GetWorldSaveDir());
 
     if (!Luminumbra::Replay::ConfigurationMatches(header,
                                                   runner.Session()->SystemConfigIdentity(),
-                                                  runner.Session()->PresetContentHash())) {
-        LUMINUMBRA_CORE_ERROR("replay: incompatible simulation configuration or resolved "
-                              "preset/species content hash");
+                                                  runner.Session()->PresetContentHash(),
+                                                  &refusal)) {
+        LUMINUMBRA_CORE_ERROR("replay: {}", ReplayRefusalMessage(refusal));
         return 1;
     }
 

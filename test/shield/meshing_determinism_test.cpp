@@ -358,6 +358,23 @@ TEST(MeshingDeterminism, FractalOctavesUseFusedAccumulation) {
     verify(fbm, 0xbdcccccdu);
 }
 
+TEST(MeshingDeterminism, BootRiverPerlinFingerprints) {
+    const auto perlin = FastNoise::New<FastNoise::Perlin>(FastSIMD::Level_AVX2);
+    ASSERT_TRUE(UsesCanonicalWorldBackend(perlin->GetSIMDLevel()));
+
+    // BootRiverPreset uses the revision 8 default's cave body (+1) and tunnel (+20)
+    // fields. Hash binary32 samples before density thresholds can hide rounding drift.
+    const auto fingerprint = [&](float frequency, int seed_offset) {
+        constexpr int side = 16;
+        std::array<float, side * side * side> samples{};
+        perlin->GenUniformGrid3D(
+            samples.data(), -8, -8, -8, side, side, side, frequency, 1337 + seed_offset);
+        return Fnv1a64(samples.data(), samples.size() * sizeof(float));
+    };
+    EXPECT_EQ(fingerprint(0.02f, 1), 0xa20c1850463c4006ULL);
+    EXPECT_EQ(fingerprint(0.04f, 20), 0x78318eec870d8c3dULL);
+}
+
 TEST(MeshingDeterminism, CaveChunkHashesAreStable) {
     // Precise AVX reciprocal/sqrt operations preserve the reference topology.
     // CPU-specific estimates previously crossed the Worley carve threshold at

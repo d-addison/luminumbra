@@ -56,7 +56,7 @@ inline constexpr TerrainSetting terrainSettings[] = {
     {"terrain.surface_sampling_revision",
      SettingKind::Integer,
      1,
-     3,
+     4,
      TerrainMetric::Revision,
      Response::Distribution},
     {"terrain.base_frequency",

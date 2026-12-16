@@ -179,22 +179,26 @@ the span, so a camera descending a deep cave extends the spans of the tiles
 around it without any unbounded column scan, and deep interior sightlines
 beyond the requested span appear as the request grows. Pristine bricks sample the same terrain and cave density
 composition the live path uses. At spacings of 8 m or less (V1 and V2) the full
-cave router is sampled unchanged. At 16 m and beyond, the noise-carved cave
-terms alias when point-sampled, so two representations are qualified against
-each other before the ladder is fixed: a band-limited field (noise caves to
-4 km, analytic surface openings to 16 km) and a filtered field (noise caves at
-every tier at higher tile cost). The design review chooses from measured
-aliasing and cost on the cave-dense preset; the band-limited field is the
-recorded fallback. Whatever is chosen, openings, overhangs and arches remain
-silhouette features to the full radius, and the acceptance stations include
-deep interiors and distant mouths beyond the noise-cave cutoff, not only within
-it.
+cave router is sampled unchanged. Both coarse modes keep analytic openings to
+16 km and filter noise at V3, while `BoxFiltered` also filters noise at V4 and V5.
+
+The [cave-dense review](@ref far-cave-measurement) selects `BandLimited`
+for its steadier silhouette and lower geometry cost beyond the 4 km noise cutoff.
+At V5, `BandLimited` retained 97.29% of the V2 surface profile with 0.26%
+phase flips and 33,244 triangles, while `BoxFiltered` retained 11.74%
+with 30.49% flips and 126,554 triangles.
+`BandLimited` lost all 12 reference mouth centres at V5 while `BoxFiltered`
+retained 10 but opened 88.34% of the columns blocked in V2.
+Openings, overhangs and arches must still retain their silhouettes to the
+full radius, and acceptance stations must cover deep interiors and distant
+mouths beyond the noise cutoff.
 
 Qualification must pin the cave-dense revision and identity. The packaged
-`worlds/atlas/presets/cave_dense.json` now uses revision 8; the revision-6 fixture
-is frozen in `worlds/atlas/presets-rev6/cave_dense.json`. See the
-shipping preset identities under "Shipping defaults" in the [engine guide](engine-guide.md) before comparing
-captures or synchronizing the game repository's fixture and identity sidecar.
+`worlds/atlas/presets/cave_dense.json` uses schema 9 and sampling revision 3.
+The revision-6 fixture is frozen in `worlds/atlas/presets-rev6/cave_dense.json`.
+When comparing captures or syncing the game fixture and identity sidecar,
+use shipping checksum `dd8b34e77fc8ee3d` and loader hash `6a26ccf02310a876`
+including dependencies.
 
 ### Edits and the far authority overlay
 
@@ -592,7 +596,7 @@ PLANNED `ecology:v3` covers ascending stable IDs, presence/version tags and the 
 PLANNED canonical encodings use explicit widths, little-endian integers, finite binary32 float bits, counted UTF-8 strings and ordered collections, with signed-zero treatment specified consistently with simulation equality; no locale text or `std::hash` enters identity.
 Ground-object durable IDs/fields retain their regional projection with cross-kind uniqueness checked on admission; `plant:v2` carries the shared cursor in the existing plants hash slot rather than the earlier allocator-in-ecology plan.
 PLANNED: identity lookup and reservation are O(1), ordering uses fixed-pass 64-bit radix work where needed, and checkpoint projections read participants once with reused scratch, without identity repair or chunk/page scans.
-Plant activation uses the then-current authority revision plus one (18) for stable seeds, ordering, projection and persistence. Existing Hello/checkpoint/LREC layouts remain unchanged and old configuration identities refuse before advancement across TCP on Windows/POSIX, loopback, Steam, GNS and replay.
+Plant activation uses the then-current authority revision plus one (19) for stable seeds, ordering, projection and persistence. Existing Hello/checkpoint/LREC layouts remain unchanged and old configuration identities refuse before advancement across TCP on Windows/POSIX, loopback, Steam, GNS and replay.
 Fresh-boot replay uses deterministic spawn requests; replay from a resumed snapshot remains unsupported without a boot contract supplying that snapshot's IDs and cursor.
 
 ## Performance measurement contract

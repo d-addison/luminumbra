@@ -1,0 +1,1 @@
+{"schema": 1, "selection": "6abe32a5cc4e7cdd6d5ae25f4ac2632984f6a5ff285701deabd5f0b215b40074", "reason": "CMake and test target changes for the far horizon stations select 810 compiler-unit pairs; the full required builds and clang-tidy shards cover them."}

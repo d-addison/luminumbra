@@ -72,14 +72,16 @@ void ExpectPreviousAuthorityRulesRefused(const std::string& identity, const std:
 
 TEST(SimulationIdentityContract, AuthorityRulesChangeAdmissionInBothRegionModes) {
     using Values = luminumbra::core::SimulationIdentityValues;
-    EXPECT_EQ(Values::kAuthorityRulesRevision, 18u);
+    EXPECT_EQ(Values::kAuthorityRulesRevision, 19u);
+    EXPECT_EQ(Values::kNonRegionalAuthorityRulesRevision, 19u);
     EXPECT_EQ(Values::kRegionalActivationAuthorityRulesRevision, 9u);
     for (const bool regions : {false, true}) {
         Luminumbra::world::GameSession current;
         current.SetActiveRegionsEnabled(regions);
         const auto identity = current.SystemConfigIdentity();
-        ASSERT_EQ(identity, regions ? "c77b015c7d1db61a" : "da1805258fa4487b");
-        EXPECT_EQ(current.EffectiveIdentityValues().EffectiveAuthorityRulesRevision(), 18u);
+        ASSERT_EQ(identity, regions ? "817f21186553d7c7" : "b796dfbcb733780a");
+        // Revision 18 was regional-only; plant persistence is revision 19 in both modes.
+        EXPECT_EQ(current.EffectiveIdentityValues().EffectiveAuthorityRulesRevision(), 19u);
         for (const std::string previous : {"45664f7615d96904",
                                            "bf48b15682a969bd",
                                            "c1cfd4e42aa58f8d",
@@ -95,7 +97,8 @@ TEST(SimulationIdentityContract, AuthorityRulesChangeAdmissionInBothRegionModes)
                                            "2f9b14f07886cb10",
                                            "5fd11664db9fcaad",
                                            "76ed4b4f10779f45",
-                                           "55226f4e073e8f0c"}) {
+                                           "55226f4e073e8f0c",
+                                           "c77b015c7d1db61a"}) {
             SCOPED_TRACE(::testing::Message() << regions << ',' << previous);
             ASSERT_NE(identity, previous);
             ExpectPreviousAuthorityRulesRefused(identity, previous);
@@ -109,8 +112,8 @@ TEST(SimulationIdentityContract, PlantRulesChangeOffIdentityAndPreserveHistorica
     using luminumbra::core::SystemConfig;
     Luminumbra::world::GameSession session;
     session.SetActiveRegionsEnabled(false);
-    EXPECT_EQ(session.EffectiveIdentityValues().EffectiveAuthorityRulesRevision(), 18u);
-    EXPECT_EQ(session.SystemConfigIdentity(), "da1805258fa4487b");
+    EXPECT_EQ(session.EffectiveIdentityValues().EffectiveAuthorityRulesRevision(), 19u);
+    EXPECT_EQ(session.SystemConfigIdentity(), "b796dfbcb733780a");
     EXPECT_NE(session.SystemConfigIdentity(), "bafe22eabc5fc385");
     EXPECT_EQ(session.LegacyRevision3SystemConfigIdentity(), "0820e02bb23ece12");
     Luminumbra::world::GameSession configured;
@@ -118,9 +121,9 @@ TEST(SimulationIdentityContract, PlantRulesChangeOffIdentityAndPreserveHistorica
         SystemConfig::FromJsonString(R"({"sim":{"active_regions":{"enabled":false}}})"));
     EXPECT_EQ(configured.SystemConfigIdentity(), session.SystemConfigIdentity());
     session.SetActiveRegionsEnabled(true);
-    EXPECT_EQ(session.SystemConfigIdentity(), "c77b015c7d1db61a");
+    EXPECT_EQ(session.SystemConfigIdentity(), "817f21186553d7c7");
     session.SetActiveRegionsEnabled(false);
-    EXPECT_EQ(session.SystemConfigIdentity(), "da1805258fa4487b");
+    EXPECT_EQ(session.SystemConfigIdentity(), "b796dfbcb733780a");
 }
 
 std::string ReadContract(const char* relative_path) {

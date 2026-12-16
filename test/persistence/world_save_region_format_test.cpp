@@ -3482,9 +3482,41 @@ TEST(WorldSaveRegionFormat, LoadThenSaveRewritesNoUnchangedRecord) {
     EXPECT_TRUE(errors.empty());
 }
 
-// A same-tick overwrite that restores size and mtime leaves the file version equal to the one
-// recorded with the digest. Recording a wrong digest against the file's current version is that
-// state on every host, with no dependence on the timestamp granularity of the filesystem.
+TEST(WorldSaveRegionFormat, CommitDoesNotReadBackFreshlyWrittenRegions) {
+    namespace P = Luminumbra::Persistence;
+    TempSaveDir save("fresh_written_digest");
+    WorldStreamingState state;
+    const auto chunk = state.get_or_create_chunk({0, 0, 0});
+    chunk->sdf_data.assign(17 * 17 * 17, -2.125f);
+    state.get_or_create_chunk({40, 0, 0})->sdf_data.assign(17 * 17 * 17, -3.125f);
+    // Cover both the initial index inventory and replacement of an indexed region.
+    for (const std::uint64_t tick : {1u, 2u}) {
+        SCOPED_TRACE(tick);
+        chunk->sdf_data.front() -= 1.0f;
+        P::SaveTransaction transaction(save.path, tick, {}, &WorldSaveService::member_digest);
+        ASSERT_TRUE(transaction.begin(nullptr));
+        ASSERT_TRUE(WorldSaveService{}.save_world(state, save.path));
+        const auto reads = WorldSaveService::region_read_count_for_testing();
+        std::vector<std::string> errors;
+        ASSERT_TRUE(transaction.commit(&errors)) << ::testing::PrintToString(errors);
+        EXPECT_EQ(WorldSaveService::region_read_count_for_testing(), reads);
+        P::SnapshotIndex index;
+        ASSERT_TRUE(P::read_snapshot_index(save.path, index, nullptr));
+        const auto member =
+            std::find_if(index.members.begin(), index.members.end(), [](const auto& value) {
+                return value.path == "chunks/region/r.0.0.lmr";
+            });
+        ASSERT_NE(member, index.members.end());
+        EXPECT_EQ(member->generation, tick);
+        P::MemberDigest actual;
+        std::string error;
+        ASSERT_TRUE(WorldSaveService::member_digest(save.path, member->path, actual, error))
+            << error;
+        EXPECT_EQ(member->bytes, actual.bytes);
+        EXPECT_EQ(member->fnv64, actual.fnv64);
+    }
+}
+
 TEST(WorldSaveRegionFormat, RacyWrittenRegionDigestIsRehashedAfterValidationDelay) {
     namespace P = Luminumbra::Persistence;
     struct ResetClock {
@@ -3501,38 +3533,29 @@ TEST(WorldSaveRegionFormat, RacyWrittenRegionDigestIsRehashedAfterValidationDela
     ASSERT_TRUE(WorldSaveService{}.save_world(state, save.path));
     const auto region = WorldSaveService::region_file_path(save.path, 0, 0);
     const auto validation_started = P::SaveTransaction::written_digest_validation_start();
+    P::MemberDigest stale;
+    std::string error;
+    ASSERT_TRUE(WorldSaveService::member_digest(save.path, "chunks/region/r.0.0.lmr", stale, error))
+        << error;
+    ASSERT_TRUE(TamperFirstBytePreservingMtime(region));
+    // Supply the post-overwrite version to model an indistinguishable change time
+    // even on filesystems where the two writes landed in different ticks.
     P::SavedInputFile::Version version{};
     bool missing = false;
     ASSERT_TRUE(WorldSaveService::artifact_version(region, version, missing));
     ASSERT_FALSE(missing);
-    P::MemberDigest stale;
-    stale.present = true;
-    stale.bytes = 1;
-    stale.fnv64 = 0x1234;
     // The saving thread resumes after the two-second window. Its original
     // observation is still racy, even though the unchanged stamp now looks old.
     P::detail::set_written_digest_clock_offset_for_testing(3'600'000'000'000);
-    transaction.remember_written_digest(region, stale, version, validation_started);
+    transaction.remember_written_digest(
+        region, stale, version, validation_started, P::snapshot_observation_revision());
 
     const auto reads = WorldSaveService::region_read_count_for_testing();
     std::vector<std::string> errors;
-    ASSERT_TRUE(transaction.commit(&errors)) << ::testing::PrintToString(errors);
+    EXPECT_FALSE(transaction.commit(&errors));
     EXPECT_GT(WorldSaveService::region_read_count_for_testing(), reads);
-    P::MemberDigest actual;
-    std::string error;
-    ASSERT_TRUE(
-        WorldSaveService::member_digest(save.path, "chunks/region/r.0.0.lmr", actual, error))
-        << error;
-    P::SnapshotIndex index;
-    ASSERT_TRUE(P::read_snapshot_index(save.path, index, nullptr));
-    const auto member =
-        std::find_if(index.members.begin(), index.members.end(), [](const auto& value) {
-            return value.path == "chunks/region/r.0.0.lmr";
-        });
-    ASSERT_NE(member, index.members.end());
-    EXPECT_EQ(member->bytes, actual.bytes);
-    EXPECT_EQ(member->fnv64, actual.fnv64);
-    EXPECT_NE(member->fnv64, stale.fnv64);
+    EXPECT_FALSE(errors.empty());
+    EXPECT_FALSE(P::snapshot_index_exists(save.path));
 }
 
 TEST(WorldSaveRegionFormat, PausedWrittenDigestValidationCannotSettleAStaleDigest) {

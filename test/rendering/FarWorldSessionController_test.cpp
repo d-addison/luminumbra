@@ -6,8 +6,11 @@
 #include "core/Log.h"
 #include "core/LogDispatcherSink.h"
 #include "core/SystemConfig.h"
+#include "luminumbra_client/app/FarBudgetMeasurement.h"
+#include "luminumbra_client/app/RenderMeasurement.h"
 #include "luminumbra_client/rendering/FarWorldHandoffDiagnostics.h"
 #include "luminumbra_client/rendering/FarWorldSessionController.h"
+#include "world/FarLodStore.h"
 #include "world/FarWorldCapturePlan.h"
 #include "world/WorldStreamingState.h"
 #include <algorithm>
@@ -15,9 +18,12 @@
 #include <cmath>
 #include <filesystem>
 #include <fstream>
+#include <gtest/gtest-spi.h>
 #include <gtest/gtest.h>
+#include <iostream>
 #include <limits>
 #include <mutex>
+#include <ostream>
 #include <span>
 #include <string>
 #include <string_view>
@@ -76,6 +82,9 @@ public:
     }
     void SetAttribute(FarVolumeVertexAttribute, std::int32_t, std::size_t) noexcept override {}
     void EnableAttribute(FarVolumeVertexAttribute) noexcept override {}
+    bool DrawIndexed(std::int32_t count) noexcept override {
+        return count > 0;
+    }
 
 private:
     std::uint32_t next_ = 1, vao_ = 0, vertex_ = 0, index_ = 0;
@@ -158,6 +167,12 @@ protected:
         std::error_code error;
         std::filesystem::remove_all(root, error);
     }
+    void BindBudgetWorld(const TestSupport::HeadlessRoot& saved,
+                         Luminumbra::world::GameSession& session,
+                         const nlohmann::json& reference);
+    void AdmitBudgetTiles(Luminumbra::world::GameSession& session,
+                          std::span<const FarTileKey> wanted,
+                          unsigned warmup);
     void Admit() {
         Admit(keys);
     }
@@ -537,6 +552,74 @@ TEST_F(FarWorldSessionController, DiagnosticsProfileIsCompleteAndFinite) {
     EXPECT_TRUE(controller.SourceConfig().source.memory);
 }
 
+void FarWorldSessionController::BindBudgetWorld(const TestSupport::HeadlessRoot& saved,
+                                                Luminumbra::world::GameSession& session,
+                                                const nlohmann::json& reference) {
+    const auto source = std::filesystem::path(LUMINUMBRA_SOURCE_ROOT);
+    const auto config = luminumbra::core::SystemConfig::LoadFromRuntimeRoot(source);
+    const auto requested =
+        RequestedFarWorldMode(config.enabled(luminumbra::core::SysKey::RenderFarWorldLadder));
+    ASSERT_EQ(requested, FarWorldMode::Ladder);
+    const auto caves = ResolveFarWorldCaveField(
+        config.param(luminumbra::core::SysParam::FarWorldCaveField, kDefaultFarWorldCaveFieldCode));
+    ASSERT_TRUE(caves.has_value());
+    if (!caves.has_value())
+        return;
+    const auto preset = reference.at("preset").get<std::string>();
+    if (preset != "default") {
+        const auto path = std::filesystem::path("worlds/atlas/presets") / (preset + ".json");
+        std::filesystem::copy_file(source / path, saved.path() / path);
+    }
+    session.SetRootPath(saved.root_string());
+    session.SetJobSystem(&jobs);
+    ASSERT_TRUE(session.CreateWorld("Ladder", reference.at("seed").dump(), preset));
+    const auto& system = *session.GetWorldSystem();
+    ASSERT_EQ(std::to_string(ComputeTerrainParamsHash(system.get_params(), system.get_seed())),
+              reference.at("content_identity").get<std::string>());
+    const int resolution = system.debug_water_sim_resolution();
+    const auto numeric = FarVolumeNumericProfile::RawFloat;
+    policy = {
+        WorldFarVolumeIdentity(system, *caves, numeric, resolution), *caves, numeric, resolution};
+    controller.Cancel();
+    renderer.SetRequested(requested);
+    renderer.SetRequestedCavePolicy(caves);
+    ASSERT_EQ(controller.Configure(jobs, 1, policy, limits), FarWorldRefusal::None);
+    std::string error;
+    ASSERT_TRUE(session.EnableFarWorldAuthorityProducer(controller.SourceConfig(), error)) << error;
+    const auto binding = session.AcquireFarWorldCaptureBinding();
+    ASSERT_TRUE(binding.current());
+    ASSERT_EQ(controller.Attach(binding.producer, binding.world), FarWorldRefusal::None);
+}
+
+void FarWorldSessionController::AdmitBudgetTiles(Luminumbra::world::GameSession& session,
+                                                 std::span<const FarTileKey> wanted,
+                                                 unsigned warmup) {
+    ASSERT_TRUE(controller.Request(wanted));
+    bool used_warmup_slice = false;
+    for (unsigned index = 0; index < warmup; ++index) {
+        ASSERT_TRUE(session.PumpFarWorldAuthorityCapture(true));
+        const auto before = controller.work().admission_work;
+        const auto phase = controller.Pump(++frame, /*benchmark_warmup=*/true);
+        const auto work = controller.work().admission_work - before;
+        EXPECT_LE(work, limits.warmup_operations_per_pump);
+        used_warmup_slice = used_warmup_slice || work > limits.operations_per_pump;
+        ASSERT_NE(phase, Controller::Phase::Refused)
+            << "frame " << frame << " source " << int(controller.failure().source) << " capture "
+            << int(controller.failure().capture) << " refusal "
+            << FarWorldRefusalName(renderer.Selection(FarWorldPurpose::World).refusal);
+        if (phase == Controller::Phase::Waiting)
+            break;
+    }
+    EXPECT_TRUE(used_warmup_slice);
+    const auto selected = renderer.Selection(FarWorldPurpose::World);
+    EXPECT_EQ(selected.requested, FarWorldMode::Ladder);
+    EXPECT_EQ(selected.effective, FarWorldMode::Ladder)
+        << FarWorldRefusalName(selected.refusal) << " phase " << int(controller.phase())
+        << " wanted " << wanted.size() << " admission " << controller.work().admission_work;
+    EXPECT_EQ(selected.refusal, FarWorldRefusal::None);
+    ASSERT_EQ(controller.phase(), Controller::Phase::Waiting);
+}
+
 TEST_F(FarWorldSessionController, DefaultPresetAdmitsLadderWithinQualificationWarmup) {
     const auto source = std::filesystem::path(LUMINUMBRA_SOURCE_ROOT);
     std::ifstream stream(source / "tools/perf/qualification/far-budgets.json");
@@ -548,35 +631,10 @@ TEST_F(FarWorldSessionController, DefaultPresetAdmitsLadderWithinQualificationWa
     ASSERT_NE(found, worlds.end());
     const auto& reference = *found;
     ASSERT_EQ(reference.at("preset"), "default");
-    const auto config = luminumbra::core::SystemConfig::LoadFromRuntimeRoot(source);
-    const auto requested =
-        RequestedFarWorldMode(config.enabled(luminumbra::core::SysKey::RenderFarWorldLadder));
-    ASSERT_EQ(requested, FarWorldMode::Ladder);
-    const auto caves = ResolveFarWorldCaveField(
-        config.param(luminumbra::core::SysParam::FarWorldCaveField, kDefaultFarWorldCaveFieldCode));
-    ASSERT_TRUE(caves.has_value());
-    if (!caves.has_value())
-        return;
     TestSupport::HeadlessRoot saved;
     Luminumbra::world::GameSession session;
-    session.SetRootPath(saved.root_string());
-    session.SetJobSystem(&jobs);
-    ASSERT_TRUE(session.CreateWorld("Ladder", reference.at("seed").dump(), "default"));
-    const auto& system = *session.GetWorldSystem();
-    const int resolution = system.debug_water_sim_resolution();
-    const auto numeric = FarVolumeNumericProfile::RawFloat;
-    policy = {
-        WorldFarVolumeIdentity(system, *caves, numeric, resolution), *caves, numeric, resolution};
-    controller.Cancel();
-    renderer.SetRequested(requested);
-    renderer.SetRequestedCavePolicy(caves);
     limits = FarWorldSessionLimits(limits.capture.clock.now, this);
-    ASSERT_EQ(controller.Configure(jobs, 1, policy, limits), FarWorldRefusal::None);
-    std::string error;
-    ASSERT_TRUE(session.EnableFarWorldAuthorityProducer(controller.SourceConfig(), error)) << error;
-    const auto binding = session.AcquireFarWorldCaptureBinding();
-    ASSERT_TRUE(binding.current());
-    ASSERT_EQ(controller.Attach(binding.producer, binding.world), FarWorldRefusal::None);
+    ASSERT_NO_FATAL_FAILURE(BindBudgetWorld(saved, session, reference));
     std::vector<FarTileKey> wanted;
     const auto& pose = reference.at("pose");
     ASSERT_EQ(ComputeFarWantedSet(pose.at("x"), pose.at("z"), wanted), FarWantedError::None);
@@ -603,31 +661,170 @@ TEST_F(FarWorldSessionController, DefaultPresetAdmitsLadderWithinQualificationWa
         ASSERT_NE(fallback, wanted.end());
         wanted = {*fallback};
     }
-    ASSERT_TRUE(controller.Request(wanted));
-    bool used_warmup_slice = false;
-    for (unsigned index = 0; index < warmup; ++index) {
-        ASSERT_TRUE(session.PumpFarWorldAuthorityCapture(true));
-        const auto before = controller.work().admission_work;
-        const auto phase = controller.Pump(++frame, /*benchmark_warmup=*/true);
-        const auto work = controller.work().admission_work - before;
-        EXPECT_LE(work, limits.warmup_operations_per_pump);
-        used_warmup_slice = used_warmup_slice || work > limits.operations_per_pump;
-        ASSERT_NE(phase, Controller::Phase::Refused)
-            << "frame " << frame << " source " << int(controller.failure().source) << " capture "
-            << int(controller.failure().capture) << " refusal "
-            << FarWorldRefusalName(renderer.Selection(FarWorldPurpose::World).refusal);
-        if (phase == Controller::Phase::Waiting)
-            break;
-    }
-    EXPECT_TRUE(used_warmup_slice);
-    const auto selected = renderer.Selection(FarWorldPurpose::World);
-    EXPECT_EQ(selected.requested, FarWorldMode::Ladder);
-    EXPECT_EQ(selected.effective, FarWorldMode::Ladder)
-        << FarWorldRefusalName(selected.refusal) << " phase " << int(controller.phase())
-        << " wanted " << wanted.size() << " admission " << controller.work().admission_work;
-    EXPECT_EQ(selected.refusal, FarWorldRefusal::None);
+    ASSERT_NO_FATAL_FAILURE(AdmitBudgetTiles(session, wanted, warmup));
     controller.Cancel();
 }
+
+void CheckFarCounts(std::string_view world_id,
+                    const nlohmann::json& observed,
+                    const nlohmann::json& caps) {
+    ASSERT_EQ(caps.size(), observed.size());
+    for (const auto& [scope, counters] : observed.items()) {
+        const auto& row = caps.at(scope);
+        ASSERT_EQ(row.size(), counters.size()) << scope;
+        for (const auto& [counter, value] : counters.items()) {
+            ASSERT_TRUE(row.contains(counter) && row.at(counter).is_number_unsigned())
+                << scope << " " << counter;
+            const auto limit = row.at(counter).get<std::uint64_t>();
+            EXPECT_LE(value.get<std::uint64_t>(), limit)
+                << world_id << " " << scope << " " << counter << " measured=" << value
+                << " limit=" << limit;
+        }
+    }
+}
+
+TEST(FarBudgetGate, InclusiveLimitAndLoweredCounter) {
+    const nlohmann::json observed = {{"V3", {{"uploads", 1u}}}};
+    auto caps = observed;
+    CheckFarCounts("edited", observed, caps);
+    caps["V3"]["uploads"] = 0u;
+    EXPECT_NONFATAL_FAILURE(CheckFarCounts("edited", observed, caps),
+                            "edited V3 uploads measured=1 limit=0");
+}
+
+class FarBudgetCounts : public FarWorldSessionController,
+                        public testing::WithParamInterface<const char*> {};
+
+TEST_P(FarBudgetCounts, HeadlessMatrix) {
+    const auto source = std::filesystem::path(LUMINUMBRA_SOURCE_ROOT);
+    std::ifstream stream(source / "tools/perf/qualification/far-budgets.json");
+    const auto matrix = nlohmann::json::parse(stream);
+    const auto& worlds = matrix.at("worlds");
+    const auto found = std::find_if(worlds.begin(), worlds.end(), [](const auto& entry) {
+        return entry.at("id") == GetParam();
+    });
+    ASSERT_NE(found, worlds.end());
+    const auto& spec = *found;
+    std::ifstream script(source / spec.at("script").get<std::string>());
+    const auto traversal = Client::Measurement::Traversal::read(script);
+    ASSERT_EQ(traversal.contentIdentity, spec.at("content_identity").get<std::string>());
+    const auto& pose = spec.at("pose");
+    const std::array<double, 3> camera{pose.at("x"), pose.at("y"), pose.at("z")};
+
+    // Evaluate the entire wanted set, including overlap, at every matrix pose.
+    std::vector<FarTileKey> wanted;
+    std::array<std::size_t, kFarTierCount> records{};
+    for (int tick = -1; tick <= traversal.expectedTicks; ++tick) {
+        const auto position = tick < 0 ? camera : traversal.sample(tick).position;
+        ASSERT_EQ(ComputeFarWantedSet(position[0], position[2], wanted), FarWantedError::None);
+        std::array<std::size_t, kFarTierCount> counts{};
+        for (const auto& key : wanted)
+            ++counts.at(key.tier - 1);
+        for (std::size_t i = 0; i < counts.size(); ++i)
+            records[i] = std::max(records[i], counts[i]);
+    }
+
+    TestSupport::HeadlessRoot saved;
+    Luminumbra::world::GameSession session;
+    limits = FarWorldSessionLimits(limits.capture.clock.now, this);
+    // Dense tiles exceed the development mesh limits before we can count
+    // uploads and draws. Only the headless probe needs this geometry capacity.
+    for (auto& queue : limits.rendering.residency.queues) {
+        queue.compilation.mesh.max_vertices = 524'288;
+        queue.compilation.mesh.max_indices = 4'194'304;
+    }
+    ASSERT_NO_FATAL_FAILURE(BindBudgetWorld(saved, session, spec));
+    auto& system = *session.GetWorldSystem();
+    for (const auto& action : traversal.actions) {
+        const Vec3 point(action.position[0], action.position[1], action.position[2]);
+        const auto radius = static_cast<float>(action.radius);
+        ASSERT_TRUE(system.PrepareTerrainVoxelEdit(point, radius));
+        const auto modified =
+            system.EditTerrainVoxel(point, radius, action.name == "fill", nullptr);
+        // Tick-zero cave setup can dig through existing air.
+        ASSERT_TRUE(action.tick == 0 || modified > 0) << action.tick;
+    }
+
+    // One full tile per tier covers the cave opening and the pit/ridge recipe.
+    // Run one cold refresh and drain every dispatch before the next frame.
+    std::array<FarTileKey, kFarTierCount> tiles{};
+    for (std::size_t i = 0; i < tiles.size(); ++i)
+        tiles[i] = {static_cast<std::uint8_t>(i + 1), 0, 0};
+    const auto warmup = matrix.at("warmup_frames").get<unsigned>();
+    ASSERT_NO_FATAL_FAILURE(AdmitBudgetTiles(session, tiles, warmup));
+    const auto binding = session.AcquireFarWorldCaptureBinding();
+    ASSERT_TRUE(binding.current());
+    const auto copied = binding.producer->counters().copied_records;
+    ASSERT_EQ(copied > 0, !traversal.actions.empty());
+    const auto& work = controller.work();
+    nlohmann::json observed;
+    observed["refresh"] = {{"source_operations", binding.producer->capture_progress().operations},
+                           {"planning_operations", work.capture_work},
+                           {"admission_operations", work.admission_work},
+                           {"copied_records", copied}};
+    std::array<FarVolumeTierWork, kFarTierCount> totals{};
+    while (frame < warmup && controller.phase() == Controller::Phase::Waiting) {
+        ASSERT_TRUE(renderer.PrepareFrame(++frame, camera));
+        jobs.shutdown();
+        jobs.startup(1);
+        const auto& result = renderer.LastFrame();
+        ASSERT_FALSE(result.horizon_refused);
+        for (std::size_t i = 0; i < totals.size(); ++i) {
+            ASSERT_EQ(result.tiers[i].rejected, 0u) << GetParam() << " V" << i + 1;
+            totals[i].build_attempts += result.tiers[i].build_attempts;
+            totals[i].upload_attempts += result.tiers[i].upload_attempts;
+            totals[i].upload_bytes += result.tiers[i].upload_bytes;
+        }
+        controller.Pump(frame);
+    }
+    ASSERT_EQ(controller.phase(), Controller::Phase::Complete);
+    renderer.BeginLiveOwnership(frame);
+    ASSERT_TRUE(renderer.FinishLiveOwnership());
+    const auto submitted = renderer.Submit(camera, [](const auto&) { return true; });
+    ASSERT_EQ(submitted.refused, 0u);
+    renderer.CaptureDiagnostic(renderer.Selection(FarWorldPurpose::World),
+                               frame,
+                               camera,
+                               kFarPlaneMeters,
+                               true,
+                               submitted.draws,
+                               submitted.indices);
+    const auto snapshot = Client::Measurement::ProjectFarBudget(renderer.Diagnostic());
+    ASSERT_TRUE(snapshot.accepted);
+    ASSERT_TRUE(snapshot.current_coverage);
+    for (std::size_t i = 0; i < totals.size(); ++i) {
+        const auto& tier = snapshot.tiers[i].observation;
+        SCOPED_TRACE("V" + std::to_string(i + 1));
+        ASSERT_GT(records[i], 0u);
+        ASSERT_GT(tier.resident.memory.peak_total, 0u);
+        ASSERT_GT(totals[i].build_attempts, 0u);
+        ASSERT_GT(totals[i].upload_attempts, 0u);
+        ASSERT_GT(totals[i].upload_bytes, 0u);
+        ASSERT_GT(tier.draws, 0u);
+        ASSERT_GT(tier.indices, 0u);
+        observed["V" + std::to_string(i + 1)] = {
+            {"wanted_records", records[i]},
+            {"reservation_operations", renderer.SessionMemoryPool(i + 1)->attempts()},
+            {"resident_bytes", tier.resident.memory.peak_total},
+            {"builds", totals[i].build_attempts},
+            {"uploads", totals[i].upload_attempts},
+            {"upload_bytes", totals[i].upload_bytes},
+            {"draws", tier.draws},
+            {"indices", tier.indices}};
+    }
+    controller.Cancel();
+    std::cout << "far-counts " << GetParam() << " " << observed.dump() << '\n';
+    std::ifstream input(source / "tools/perf/qualification/far-counts.json");
+    ASSERT_TRUE(input) << "Missing far-counts.json";
+    const auto profile = nlohmann::json::parse(input);
+    ASSERT_EQ(profile.at("schema"), "luminumbra.far_count_budgets.v1");
+    ASSERT_EQ(profile.at("status"), "reviewed");
+    CheckFarCounts(GetParam(), observed, profile.at("limits"));
+}
+
+INSTANTIATE_TEST_SUITE_P(BudgetWorlds,
+                         FarBudgetCounts,
+                         testing::Values("default", "mountains", "cave-dense", "edited"));
 
 TEST_F(FarWorldSessionController, SavedBindingBecomesEffectiveLadder) {
     EXPECT_EQ(renderer.Selection(FarWorldPurpose::World).effective, FarWorldMode::Legacy);
@@ -1375,4 +1572,114 @@ TEST_F(FarWorldSessionController, SynchronousSourceCostAndRetiredBindingFailureA
     EXPECT_EQ(controller.Pump(++frame), Controller::Phase::Refused);
     EXPECT_EQ(controller.failure().source, Producer::Error::AuthorityUnavailable);
 }
+
+struct DenseBudgetWorld {
+    const char* id;
+    std::array<std::size_t, kFarTierCount> vertices, indices;
+};
+
+void PrintTo(const DenseBudgetWorld& spec, std::ostream* out) {
+    *out << spec.id;
+}
+
+// Complete terrain + water at (0, 0), V1 through V5, from the headless count
+// measurements with 524,288 vertices and 4,194,304 indices available. Each
+// vertex accounts for 12 upload bytes after subtracting four per drawn index.
+// Pin both counts independently of the runtime limits so a short draw fails too.
+constexpr DenseBudgetWorld kDenseBudgetWorlds[] = {
+    {"default",
+     {353'267, 310'165, 195'290, 36'291, 40'899},
+     {2'044'758, 1'771'806, 998'808, 139'098, 148'254}},
+    {"mountains",
+     {369'912, 319'139, 199'997, 30'112, 32'560},
+     {2'161'590, 1'834'884, 1'048'278, 126'042, 122'928}},
+    {"cave-dense",
+     {277'347, 226'692, 132'147, 30'670, 32'898},
+     {1'588'512, 1'234'536, 665'388, 127'638, 123'726}},
+    {"edited",
+     {353'713, 310'255, 195'292, 36'291, 40'899},
+     {2'047'398, 1'772'319, 998'808, 139'098, 148'254}},
+};
+
+class FarMeshCapacity : public FarWorldSessionController,
+                        public testing::WithParamInterface<DenseBudgetWorld> {};
+
+TEST_P(FarMeshCapacity, ProductionLimitsPreserveDenseGeometry) {
+    const auto& expected = GetParam();
+    const auto source = std::filesystem::path(LUMINUMBRA_SOURCE_ROOT);
+    std::ifstream stream(source / "tools/perf/qualification/far-budgets.json");
+    const auto matrix = nlohmann::json::parse(stream);
+    const auto& worlds = matrix.at("worlds");
+    const auto found = std::find_if(worlds.begin(), worlds.end(), [&](const auto& entry) {
+        return entry.at("id") == expected.id;
+    });
+    ASSERT_NE(found, worlds.end());
+    const auto& spec = *found;
+    std::ifstream script(source / spec.at("script").get<std::string>());
+    const auto traversal = Client::Measurement::Traversal::read(script);
+    ASSERT_EQ(traversal.contentIdentity, spec.at("content_identity").get<std::string>());
+
+    TestSupport::HeadlessRoot saved;
+    Luminumbra::world::GameSession session;
+    limits = FarWorldSessionLimits(limits.capture.clock.now, this);
+    ASSERT_NO_FATAL_FAILURE(BindBudgetWorld(saved, session, spec));
+    auto& system = *session.GetWorldSystem();
+    for (const auto& action : traversal.actions) {
+        const Vec3 point(action.position[0], action.position[1], action.position[2]);
+        const auto radius = static_cast<float>(action.radius);
+        ASSERT_TRUE(system.PrepareTerrainVoxelEdit(point, radius));
+        const auto modified =
+            system.EditTerrainVoxel(point, radius, action.name == "fill", nullptr);
+        // Tick-zero cave setup can dig through existing air.
+        ASSERT_TRUE(action.tick == 0 || modified > 0) << action.tick;
+    }
+
+    std::array<FarTileKey, kFarTierCount> tiles{};
+    for (std::size_t i = 0; i < tiles.size(); ++i)
+        tiles[i] = {static_cast<std::uint8_t>(i + 1), 0, 0};
+    const auto warmup = matrix.at("warmup_frames").get<unsigned>();
+    ASSERT_NO_FATAL_FAILURE(AdmitBudgetTiles(session, tiles, warmup));
+    const auto& pose = spec.at("pose");
+    const std::array<double, 3> camera{pose.at("x"), pose.at("y"), pose.at("z")};
+    std::array<std::uint64_t, kFarTierCount> uploaded{};
+    while (frame < warmup && controller.phase() == Controller::Phase::Waiting) {
+        ASSERT_TRUE(renderer.PrepareFrame(++frame, camera));
+        const auto& result = renderer.LastFrame();
+        if (result.dispatched) {
+            // Drain the single worker before the next frame consumes its results.
+            jobs.shutdown();
+            jobs.startup(1);
+        }
+        for (std::size_t i = 0; i < tiles.size(); ++i) {
+            EXPECT_EQ(result.tiers[i].rejected, 0u) << expected.id << " V" << i + 1;
+            uploaded[i] += result.tiers[i].successful_upload_bytes;
+        }
+        controller.Pump(frame);
+        if (HasFailure() && !result.dispatched)
+            break;
+    }
+    ASSERT_EQ(controller.phase(), Controller::Phase::Complete);
+    renderer.BeginLiveOwnership(frame);
+    ASSERT_TRUE(renderer.FinishLiveOwnership());
+    std::array<std::size_t, kFarTierCount> drawn{};
+    const auto submitted = renderer.Submit(camera, [&](const FarWorldDrawCommand& command) {
+        const auto& key = command.diagnostic_identity.key;
+        if (!key.tier || key.tier > tiles.size() || key != tiles[key.tier - 1])
+            return false;
+        drawn[key.tier - 1] = static_cast<std::size_t>(command.index_count);
+        return true;
+    });
+    ASSERT_EQ(submitted.refused, 0u);
+    ASSERT_EQ(submitted.draws, tiles.size());
+    for (std::size_t i = 0; i < tiles.size(); ++i) {
+        SCOPED_TRACE("V" + std::to_string(i + 1));
+        EXPECT_EQ(drawn[i], expected.indices[i]);
+        EXPECT_EQ(uploaded[i],
+                  expected.vertices[i] * sizeof(FarTileVertex) +
+                      expected.indices[i] * sizeof(std::uint32_t));
+    }
+    controller.Cancel();
+}
+
+INSTANTIATE_TEST_SUITE_P(BudgetWorlds, FarMeshCapacity, testing::ValuesIn(kDenseBudgetWorlds));
 } // namespace

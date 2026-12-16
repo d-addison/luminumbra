@@ -1,4 +1,5 @@
 #include "ReplicationAdmission.h"
+#include "ai/DistantPolicy.h"
 
 #include <algorithm>
 #include <iterator>
@@ -135,7 +136,8 @@ ReplicationAdmissionState::OnFrame(const std::vector<std::uint8_t>& frame, Frame
         Fail("SystemConfig identity mismatch");
     } else if (m_local.preset_content_hash.empty() || peer.preset_content_hash.empty() ||
                peer.preset_content_hash != m_local.preset_content_hash) {
-        Fail("preset content hash mismatch");
+        Fail(
+            luminumbra::ai::ContentMismatch(m_local.preset_content_hash, peer.preset_content_hash));
     } else if (!HelloMatches(m_local, peer)) {
         Fail("admission seed, preset or tick rate mismatch");
     }

@@ -90,31 +90,45 @@
   ],
   "buildPresets": [
     {
+      "name": "base",
+      "hidden": true,
+      "environment": {
+        "PYTHONUTF8": "1"
+      }
+    },
+    {
       "name": "debug",
+      "inherits": "base",
       "configurePreset": "debug"
     },
     {
       "name": "debug-simo0",
+      "inherits": "base",
       "configurePreset": "debug-simo0"
     },
     {
       "name": "debug-asan",
+      "inherits": "base",
       "configurePreset": "debug-asan"
     },
     {
       "name": "release",
+      "inherits": "base",
       "configurePreset": "release"
     },
     {
       "name": "perf",
+      "inherits": "base",
       "configurePreset": "perf"
     },
     {
       "name": "profile",
+      "inherits": "base",
       "configurePreset": "profile"
     },
     {
       "name": "coverage",
+      "inherits": "base",
       "configurePreset": "coverage"
     }
   ],

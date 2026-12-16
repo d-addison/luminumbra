@@ -2,7 +2,7 @@
 
 Enabled `sim.active_regions` configurations select elapsed foliage consumers,
 fixed-tick regional water and shared simulation-host integration in production.
-Clients, servers and replays use the same profile under authority revision 18.
+Clients, servers and replays use the same profile under authority revision 19.
 Native qualification remains pending for v0.3.2 (in preparation).
 
 ## Planning and execution
@@ -141,6 +141,12 @@ publication and rollback. The page file format is unchanged. Revision-14 enabled
 Revision 16 (issue #1592) changes the fresh legacy river boot budget above.
 Peer and replay admission reject revision-15 identities in both modes.
 
+Revision 19 (issue #629) adds stable plant persistence in both region modes and leaves
+water scheduling unchanged.
+
+Revision 18 adds distant creature admission for active regions and leaves water
+scheduling unchanged. The disabled profile retained revision 17.
+
 Revision 17 covers persistent creature ownership, regional travel and promotion,
 and the full persistent ecology projection. Peer and replay admission reject
 revision-16 identities (`2f9b14f07886cb10` enabled, `5fd11664db9fcaad` off).
@@ -153,8 +159,8 @@ parent unchanged; senescence completes only after child creation. Recovered plan
 can cross the infection threshold again while retaining acquired resistance.
 Legacy one-tick and elapsed consumers share these rules. The canonical configuration
 hash retains ASCII `regional-cadence:v1:` after the calendar only for enabled
-active regions. Enabled defaults identify as `c77b015c7d1db61a`. Off defaults
-identify as `da1805258fa4487b`. Earlier enabled identities `342142f30fc7d753`,
+active regions. Enabled defaults identify as `817f21186553d7c7`. Off defaults
+identify as `b796dfbcb733780a`. Earlier enabled identities `342142f30fc7d753`,
 `458db7209241a996`, `d927d41f80a63381`, `8f3c209a22e1ba6c`, `b371f110a92c82ef`, `a281d995a5f63702`,
 `c1cfd4e42aa58f8d`, `bf48b15682a969bd` and `45664f7615d96904`, and off revision-8 identity
 `bafe22eabc5fc385`, refuse peer and replay admission before advancement. Existing
@@ -190,7 +196,7 @@ sampled inputs and subsequent commands; they do not establish equivalence for
 unsaved runtime-only participants or historical environmental replay.
 
 Save encodings and disabled-water byte checks remain unchanged. Revision-pinned
-identity and replay expectations require native qualification under revision 18. Broader
+identity and replay expectations require native qualification under revision 19. Broader
 native correctness and representative-world telemetry remain separate evidence
 requirements for issue #138.
 

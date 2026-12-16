@@ -501,26 +501,32 @@
     {
       "id": "dw.vertical.005",
       "source": "docs/distant-world.md#vertical-coverage-and-the-cave-field",
-      "quote": "At 16 m and beyond, the noise-carved cave terms alias when point-sampled, so two representations are qualified against each other before the ladder is fixed: a band-limited field (noise caves to 4 km, analytic surface op",
-      "text": "At 16 m and beyond, the noise-carved cave terms alias when point-sampled, so two representations are qualified against each other before the ladder is fixed: a band-limited field (noise caves to 4 km, analytic surface openings to 16 km) and a filtered field (noise caves at every tier at higher tile cost)."
+      "quote": "Both coarse modes keep analytic openings to 16 km and filter noise at V3, while `BoxFiltered` also filters noise at V4 and V5.",
+      "text": "Both coarse modes keep analytic openings to 16 km and filter noise at V3, while `BoxFiltered` also filters noise at V4 and V5."
     },
     {
       "id": "dw.vertical.006",
       "source": "docs/distant-world.md#vertical-coverage-and-the-cave-field",
-      "quote": "The design review chooses from measured aliasing and cost on the cave-dense preset;",
-      "text": "The design review chooses from measured aliasing and cost on the cave-dense preset;"
+      "quote": "The [cave-dense review](@ref far-cave-measurement) selects `BandLimited` for its steadier silhouette and lower geometry cost beyond the 4 km noise cutoff.",
+      "text": "The [cave-dense review](@ref far-cave-measurement) selects `BandLimited` for its steadier silhouette and lower geometry cost beyond the 4 km noise cutoff."
     },
     {
       "id": "dw.vertical.007",
       "source": "docs/distant-world.md#vertical-coverage-and-the-cave-field",
-      "quote": "the band-limited field is the recorded fallback.",
-      "text": "the band-limited field is the recorded fallback."
+      "quote": "At V5, `BandLimited` retained 97.29% of the V2 surface profile with 0.26% phase flips and 33,244 triangles, while `BoxFiltered` retained 11.74% with 30.49% flips and 126,554 triangles.",
+      "text": "At V5, `BandLimited` retained 97.29% of the V2 surface profile with 0.26% phase flips and 33,244 triangles, while `BoxFiltered` retained 11.74% with 30.49% flips and 126,554 triangles."
+    },
+    {
+      "id": "dw.vertical.013",
+      "source": "docs/distant-world.md#vertical-coverage-and-the-cave-field",
+      "quote": "`BandLimited` lost all 12 reference mouth centres at V5 while `BoxFiltered` retained 10 but opened 88.34% of the columns blocked in V2.",
+      "text": "`BandLimited` lost all 12 reference mouth centres at V5 while `BoxFiltered` retained 10 but opened 88.34% of the columns blocked in V2."
     },
     {
       "id": "dw.vertical.008",
       "source": "docs/distant-world.md#vertical-coverage-and-the-cave-field",
-      "quote": "Whatever is chosen, openings, overhangs and arches remain silhouette features to the full radius, and the acceptance stations include deep interiors and distant mouths beyond the noise-cave cutoff, not only within it.",
-      "text": "Whatever is chosen, openings, overhangs and arches remain silhouette features to the full radius, and the acceptance stations include deep interiors and distant mouths beyond the noise-cave cutoff, not only within it."
+      "quote": "Openings, overhangs and arches must still retain their silhouettes to the full radius, and acceptance stations must cover deep interiors and distant mouths beyond the noise cutoff.",
+      "text": "Openings, overhangs and arches must still retain their silhouettes to the full radius, and acceptance stations must cover deep interiors and distant mouths beyond the noise cutoff."
     },
     {
       "id": "dw.overlay.001",
@@ -3459,20 +3465,20 @@
     {
       "id": "dw.vertical.010",
       "source": "docs/distant-world.md#vertical-coverage-and-the-cave-field",
-      "quote": "The packaged `worlds/atlas/presets/cave_dense.json` now uses revision 8;",
-      "text": "The packaged `worlds/atlas/presets/cave_dense.json` now uses revision 8;"
+      "quote": "The packaged `worlds/atlas/presets/cave_dense.json` uses schema 9 and sampling revision 3.",
+      "text": "The packaged `worlds/atlas/presets/cave_dense.json` uses schema 9 and sampling revision 3."
     },
     {
       "id": "dw.vertical.011",
       "source": "docs/distant-world.md#vertical-coverage-and-the-cave-field",
-      "quote": "the revision-6 fixture is frozen in `worlds/atlas/presets-rev6/cave_dense.json`.",
-      "text": "the revision-6 fixture is frozen in `worlds/atlas/presets-rev6/cave_dense.json`."
+      "quote": "The revision-6 fixture is frozen in `worlds/atlas/presets-rev6/cave_dense.json`.",
+      "text": "The revision-6 fixture is frozen in `worlds/atlas/presets-rev6/cave_dense.json`."
     },
     {
       "id": "dw.vertical.012",
       "source": "docs/distant-world.md#vertical-coverage-and-the-cave-field",
-      "quote": "See the shipping preset identities under \"Shipping defaults\" in the [engine guide](engine-guide.md) before comparing captures or synchronizing the game repository's fixture and identity sidecar.",
-      "text": "See the shipping preset identities under \"Shipping defaults\" in the [engine guide](engine-guide.md) before comparing captures or synchronizing the game repository's fixture and identity sidecar."
+      "quote": "When comparing captures or syncing the game fixture and identity sidecar, use shipping checksum `dd8b34e77fc8ee3d` and loader hash `6a26ccf02310a876` including dependencies.",
+      "text": "When comparing captures or syncing the game fixture and identity sidecar, use shipping checksum `dd8b34e77fc8ee3d` and loader hash `6a26ccf02310a876` including dependencies."
     },
     {
       "id": "dw.regions.029",
@@ -5127,8 +5133,8 @@
     {
       "id": "sim.identity.085",
       "source": "docs/distant-world.md#planned-ecology-projection-inventory",
-      "quote": "Plant activation uses the then-current authority revision plus one (18) for stable seeds, ordering, projection and persistence.",
-      "text": "Plant activation uses the then-current authority revision plus one (18) for stable seeds, ordering, projection and persistence."
+      "quote": "Plant activation uses the then-current authority revision plus one (19) for stable seeds, ordering, projection and persistence.",
+      "text": "Plant activation uses the then-current authority revision plus one (19) for stable seeds, ordering, projection and persistence."
     },
     {
       "id": "sim.identity.086",
@@ -5205,8 +5211,8 @@
     {
       "id": "sim.identity.100",
       "source": "docs/active-regions.md#shared-simulation-identity",
-      "quote": "Plant seeds, ordering, hashes and session persistence change together under `kAuthorityRulesRevision` 18.",
-      "text": "Plant seeds, ordering, hashes and session persistence change together under `kAuthorityRulesRevision` 18."
+      "quote": "Plant seeds, ordering, hashes and session persistence change together under `kAuthorityRulesRevision` 19.",
+      "text": "Plant seeds, ordering, hashes and session persistence change together under `kAuthorityRulesRevision` 19."
     },
     {
       "id": "sim.identity.101",
