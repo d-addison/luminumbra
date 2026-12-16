@@ -182,6 +182,7 @@ set(CLIENT_QA_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/core/scenarios/AtmosphereAudio.cpp
     ${CMAKE_CURRENT_LIST_DIR}/core/scenarios/CloudShadow.cpp
     ${CMAKE_CURRENT_LIST_DIR}/core/scenarios/CreatureSliceSmoke.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/core/scenarios/FarHorizonStations.cpp
     ${CMAKE_CURRENT_LIST_DIR}/core/scenarios/FarLodHorizonSmoke.cpp
     ${CMAKE_CURRENT_LIST_DIR}/core/scenarios/FoliageInstancing.cpp
     ${CMAKE_CURRENT_LIST_DIR}/core/scenarios/LightningStrike.cpp
@@ -197,6 +198,7 @@ set(CLIENT_QA_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/core/scenarios/SkinnedMeshTestAssets.cpp
     ${CMAKE_CURRENT_LIST_DIR}/core/scenarios/SkinnedMeshVisualSmoke.cpp
     ${CMAKE_CURRENT_LIST_DIR}/core/scenarios/SkyboxVisual.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/core/scenarios/StormReloadEvidence.cpp
     ${CMAKE_CURRENT_LIST_DIR}/core/scenarios/StreamingLodBoundary.cpp
     ${CMAKE_CURRENT_LIST_DIR}/core/scenarios/TimeOfDaySeasonSweep.cpp
     ${CMAKE_CURRENT_LIST_DIR}/core/scenarios/WaterfallVisual.cpp

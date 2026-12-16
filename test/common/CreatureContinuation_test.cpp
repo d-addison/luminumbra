@@ -75,6 +75,11 @@ protected:
 
     void SetUp() override {
         jobs.startup(1);
+        const auto species = root.path() / "data/common/creatures/species";
+        std::filesystem::create_directories(species);
+        std::filesystem::copy_file(std::filesystem::path(LUMINUMBRA_SOURCE_ROOT) /
+                                       "data/common/creatures/species/grovestrider.json",
+                                   species / "grovestrider.json");
         Configure(session);
         ASSERT_TRUE(session.CreateWorld("Creature retention", "1337", "default"));
         const auto save = session.GetWorldSaveDir();

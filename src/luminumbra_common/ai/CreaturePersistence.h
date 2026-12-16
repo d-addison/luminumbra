@@ -9,6 +9,7 @@
 #include <entt/entt.hpp>
 #include <nlohmann/json.hpp>
 
+#include "DistantContentLimits.h"
 #include "world/ActiveRegionLedger.h"
 #include "world/GroundObjectStore.h"
 
@@ -18,7 +19,6 @@ struct EntityRegistrySnapshot;
 
 namespace luminumbra::ai {
 
-inline constexpr std::size_t kMaxCreatures = 16384;
 // Preserve the legacy payload budget; only controller stamping earns extra bytes.
 inline constexpr std::size_t kMaxCreatureBytes = 64u * 1024u * 1024u;
 // The largest compact stamp uses false (one byte longer than true), plus its comma.
@@ -31,8 +31,6 @@ inline constexpr std::size_t CreatureByteLimit(std::size_t count, std::size_t co
 }
 inline constexpr std::size_t kMaxStampedCreatureBytes =
     CreatureByteLimit(kMaxCreatures, (kMaxCreatures * kCreatureControllerStampBytes));
-inline constexpr std::size_t kMaxCreatureString = 1024;
-inline constexpr std::size_t kMaxCreatureVector = 256;
 // Objects use the vector collection budget, which covers the complete component inventory.
 inline constexpr std::size_t kMaxCreatureObjectKeys = kMaxCreatureVector;
 inline constexpr std::size_t kMaxCreatureNodes = 4u * 1024u * 1024u;
