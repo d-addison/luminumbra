@@ -1,0 +1,1 @@
+{"schema": 1, "selection": "db87de8e3638866d098d624b8476945385f87f41ccfaa5569d123773144891ba", "reason": "Existing clang-tidy findings in files touched by the foliage completion change; tracked by the strict ratchet and cleared in a follow-up."}

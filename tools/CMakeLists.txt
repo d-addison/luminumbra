@@ -2567,3 +2567,29 @@ if(BUILD_TESTING)
         set_property(TEST WorkflowPolicyContractPart12 PROPERTY COST 15)
     endif()
 endif()
+
+# Headless kit compiler. Keep the producer SDK usable without the native target.
+if(LUMINUMBRA_BUILD_TOOLS OR BUILD_TESTING)
+    add_executable(kit_loader kit/main.cpp kit/KitLoader.cpp kit/Piece.cpp
+        morph_asset_processor.cpp
+        ../src/luminumbra_common/animation/MorphMesh.cpp
+        ../src/luminumbra_common/core/FilesystemPath.cpp
+        ../src/luminumbra_common/authoring/PrefabDigest.cpp)
+    target_include_directories(kit_loader PRIVATE ../src)
+    target_include_directories(kit_loader SYSTEM PRIVATE ../vendor/cgltf)
+    target_link_libraries(kit_loader PRIVATE nlohmann_json)
+    luminumbra_configure_first_party_target(kit_loader)
+    luminumbra_pin_fp_determinism(kit_loader)
+endif()
+
+set(kit_checker "${CMAKE_CURRENT_BINARY_DIR}/lum-kit-check.pyz")
+add_custom_command(OUTPUT "${kit_checker}"
+    COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/blender/kit_check.py"
+            --bundle "${kit_checker}"
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/blender/kit_check.py"
+            "${CMAKE_CURRENT_SOURCE_DIR}/blender/kit_geometry.py"
+            "${CMAKE_CURRENT_SOURCE_DIR}/blender/prop_rig.py"
+            "${CMAKE_CURRENT_SOURCE_DIR}/blender/kit_contract.py"
+            "${CMAKE_CURRENT_SOURCE_DIR}/blender/validate_glb.py" VERBATIM)
+add_custom_target(kit_sdk DEPENDS "${kit_checker}")
+install(FILES "${kit_checker}" DESTINATION bin COMPONENT KitSDK EXCLUDE_FROM_ALL)

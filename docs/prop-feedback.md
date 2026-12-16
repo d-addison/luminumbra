@@ -1,0 +1,114 @@
+# Prop fire and feedback adapters {#prop-feedback}
+
+These opt-in APIs exercise the [prop kit contracts](@ref prop-materials)
+with synthetic, in-memory rows. A host supplies immutable projections of
+one pinned registry through `Props::MaterialResolver`. Missing material IDs
+fail admission. The engine needs no production assets or recordings.
+
+## Combustion and continuation
+
+Attach `PropCombustionComponent` beside the existing combustible, transform
+and simulation identity. Initialize the available fuel from the material
+capacity or a smaller remaining amount. Call `RunFireSpreadOnTick<true>`
+with the material resolver and actions ordered by target. Pass at most one
+permission-checked action per target. The row controls burn behaviour,
+while the site and the action carry independent permissions. Use the
+elapsed template parameter for regional catch-up. Actions and strikes
+affect only the due step.
+
+The isolated adapter rejects an over-budget group before mutating it.
+A single tick charges actual source and unburnt receiver pairs against
+512 tests. An elapsed window reserves the worst case per substep because
+the source set can change. Scheduling deferred groups belongs to the host.
+
+The existing ordered snapshot supplies distance and wind attenuation.
+The material scales source heat. The receiver retains half its previous
+heat, caps total heat at 1,000 and attenuates it by the dry fraction.
+Ignition requires permission, positive fuel and the material threshold.
+The strongest contributor supplies the ignition identity, with ties going
+to the lower ID. Zero identifies an environmental strike. Burning consumes
+the row's rate per tick. Saturation or a permitted extinguish stops heat
+and preserves remaining fuel and char. Burnout starts the ember countdown.
+Use the returned transitions for presentation and for support invalidation
+on burnout. The fixed seed offset remains +17.
+
+`src/luminumbra_common/persistence/PropCombustion.h` introduces the
+little-endian component payload at `kPropCombustionVersion = 1`. It includes
+the material ID, permission, fuel, moisture, state, remaining burn ticks,
+exact radius bits, heat, char, remaining ember ticks, ignition source and
+transition ordinal. Decode into scratch and resolve against the owning
+record's pinned registry before publication. The enclosing prop page owns
+the instance ID, generation and transform. A cold restore emits no events.
+
+This component has no shipping session registration. The [activation
+boundary](@ref prop-state) owns the prop pages, save transaction, authority
+digest, replay and both rules revisions. Existing rules stay at 18 for
+regional sessions and 17 for nonregional sessions. Plant and creature
+payloads retain their existing formats.
+
+## Presentation
+
+`PartSound` is the typed projection of a `luminumbra.part_sound.v2` binding. Check
+`Covers` against the part's required layers and physical revision, then
+`ValidMarkers` per clip. The geometry producer supplies signed distances
+for each crossed landmark including wraps. Send the results of
+`ResolveMarkers`, `ContactMixer::Advance`, `Drive`, `Bed`, `FireChange` and
+`Destruction` to `FrameAudioState::props.Submit` in committed order. The
+contact mixer consumes a complete manifold set once per tick, with a unit
+normal, world inverse inertia and measured closing, slip and rim speeds.
+Keep one mixer per world. Forget removed sites. Pass no previous machine
+mode on restore and emit only current intervals.
+
+The dry reference uses 48,000 samples per second. Continuous cues cover
+one tick apiece. Frame audio drains the queue even during mute. The
+backend may substitute a recording for a transient and otherwise plays
+the prepared mono approximation. Null playback skips device work.
+`PresentFire` emits flame and smoke strengths, a light request, char
+fraction and the crackle interval independently of simulation. The
+`PropSurface` CPU reference samples linear response data and composes
+ordered marks and weather at a supplied UV and exposure zone. GPU draw
+integration, physical contact and fracture producers, shared voice
+selection and native listening review are separate integration work.
+
+Run the `prop_feedback_test` and `frame_audio_state_test` targets.
+`ContactSync`, `FeedbackCoverage`, `MaterialContactMix`, `BurnFieldTrace`,
+`SurfaceChannels` and `WearReadback` exercise the adapters without opening
+a window or an audio device.
+
+## Fixture inputs and checks
+
+The fire fixture uses no randomness. In `BurnFieldTrace.FeedbackCoverage`,
+site 7 starts with 600 units of dry fuel. Actor 42 applies 900 heat on
+ticks 101 and 104 and extinguishes on 103. At 100 fuel per burning tick,
+burnout occurs on 109. All four changes require a visible response and
+an audible transient. Ongoing crackle has its own interval identity.
+The separate budget fixture admits 512 pairs and refuses 513 with
+unchanged fuel. Thirty-two idle props spend zero tests on a single tick.
+
+Two instrumented Clang 18.1.3 Release runs gave identical SHA-256 values.
+For ticks 101 through 112 concatenate the post-step `EncodePropCombustion`
+bytes. Separately concatenate 1,600 little-endian float32 samples per
+tick from `MixDry` over the pending queue before flushing. These are
+fixture observations for this build. The audio bytes have no authority
+or cross-platform compatibility role.
+
+| Stream | Bytes | SHA-256 |
+| --- | ---: | --- |
+| Combustion | 516 | `93f864bf5963cd92c27e781ca853ebc47368b689b47554746cdf458dc6dc01e1` |
+| Mono mix | 76,800 | `c97dad8c2b85ef01f0a9006c1ce9478c60f035d64f233ba62ef46265e43ecc4a` |
+
+The 60 Hz pawl reaches its seat on frame 8 at sample 6,400. Blocking it
+for one tick moves onset to 8,000. The reference also checks reversal at
+6,800 and two wrap crossings at 400 and 1,200. Each expected onset has
+a one-sample tolerance within the contact frame. The retained negative
+controls shift a transient by two samples, remove it, duplicate a marker
+and remove an authored approximation.
+
+The [provisional policies](@ref prop-open) are fixture data for the host.
+This lane has no terrain, salvage or migration authority.
+
+| Fixture setting | Provisional value |
+| --- | --- |
+| Shared terrain cut | Build-group permission and a separate cut grant |
+| Loose salvage | Keep until collected |
+| World adoption | New worlds only |

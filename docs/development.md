@@ -183,6 +183,10 @@ Those two source generations add at most 1 GB to the 4.7 GB compiler-cache total
 leaving 3.8 GB within the unchanged 9.5 GB cleanup budget for other caches and
 protected generations. See [fast hosted validation](ci/local-checks.md).
 
+Pushes to `devel` also start the [devel compile sentinel](ci/devel-compile.md),
+which compiles `luminumbra_common` and `common_tests` per commit, restores the
+Linux/GCC ccache read-only and saves no cache of its own.
+
 Package caches can be saved on main, devel and release tags outside pull
 requests. Source snapshots are saved on main/devel pushes and schedules.
 `cache-cleanup.yml` sweeps repository storage after CI, AddressSanitizer or
@@ -592,7 +596,7 @@ on the current head rather than an old draft-event rerun. Persistent stale
 merge-ref checks require a fresh pull request event/ref, such as closing and
 reopening the pull request.
 
-The required `Linux / GCC` aggregate waits for both GCC shards and the separate
+The required `Linux / GCC` aggregate waits for all three GCC shards and the separate
 `Linux / Python contracts` job. The Python job runs on Ubuntu 24.04 with a
 20-minute timeout and the same draft rejection as the GCC producer. It installs
 numpy, Pillow and jsonschema and runs `ci_paths.py python-tests` when

@@ -1,6 +1,7 @@
 #include "LightingPass.h"
 #include "../FarWorldReplay.h"
 #include "../IndexedUniformNames.h"
+#include "../PerfLeverEnvironment.h"
 #include "../RenderingDefaults.h"
 #include "DebugViewPass.h"
 #include "PassGlHelpers.h"
@@ -255,8 +256,15 @@ void LightingPass::execute(const RenderContext& ctx,
                            DebugViewPass::supported_contribution(diagnostics.view) &&
                            !ctx.frozen_replay;
     const bool prepared = requested && prepare_contributions(ctx);
-    const bool skip_sky = skybox_follows && !ctx.far_world_ladder && !ctx.static_studio &&
-                          !requested && inputs.depth_source;
+    // The ladder reconstructs from the original float depth, including
+    // arbitrarily small positive samples. Test only against the separate
+    // D32F blit the deferred state makes. Zero is both the clear value and the
+    // shader's sky result.
+    const bool can_test_depth =
+        !ctx.far_world_ladder ||
+        (ctx.gbuffer_depth.id != 0 && PerformanceLevers().Enabled(PerfLever::LadderSkySkip));
+    const bool skip_sky =
+        skybox_follows && can_test_depth && !ctx.static_studio && !requested && inputs.depth_source;
     using enum Rhi::ViewDimension;
     // Preview hosts omit scene-only maps. Even optional maps must resolve
     // their captured generation whenever a nonempty handle is submitted.
