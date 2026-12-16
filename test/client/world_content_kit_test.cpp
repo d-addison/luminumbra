@@ -1,4 +1,5 @@
 #include "luminumbra_client/app/WorldContentKit.h"
+#include "luminumbra_common/authoring/PrefabDigest.h"
 
 #include <cmath>
 #include <deque>
@@ -14,6 +15,10 @@
 
 #define CGLTF_IMPLEMENTATION
 #include <cgltf.h>
+
+namespace Luminumbra::TestSupport {
+Client::App::PartSounds audioBindings;
+}
 
 namespace {
 namespace fs = std::filesystem;
@@ -89,6 +94,82 @@ protected:
         document = original;
     }
 };
+
+class PartSoundTest : public WorldContentKitTest {
+protected:
+    Json sounds = Json::parse(Read(root / "parts-library/manifests/atlas-fixture-v1.sound.json"));
+    std::string bank = Read(root / "data/audio/sfx_main.bank.json");
+
+    void Reject(std::string_view reason) const {
+        const auto kit = Load();
+        try {
+            (void)LoadPartSounds(kit, sounds.dump(), bank);
+            FAIL() << "accepted broken sidecar, expected " << reason;
+        } catch (const std::invalid_argument& error) {
+            EXPECT_NE(std::string_view(error.what()).find(reason), std::string_view::npos)
+                << error.what() << " expected " << reason;
+        }
+    }
+};
+
+TEST_F(PartSoundTest, RejectsUnsupportedAcousticVersion) {
+    sounds["acoustic_version"] = 2;
+    Reject("unsupported acoustic version");
+    sounds["acoustic_version"] = 1.0;
+    Reject("unsupported acoustic version");
+}
+
+TEST_F(PartSoundTest, RejectsOrphanEvent) {
+    sounds["bindings"][0]["event"] = "sound_stone";
+    Reject("orphan event sound_stone");
+}
+
+TEST_F(PartSoundTest, RefusesMismatchedOrAmbiguousBindings) {
+    const auto original = sounds;
+    sounds["schema"] = "luminumbra.part_sound.v2";
+    Reject("unsupported part sound schema");
+    sounds = original;
+    sounds["material_version"] = 2;
+    Reject("unsupported material version");
+    sounds = original;
+    sounds["kit_id"] = "another";
+    Reject("sound kit_id mismatch");
+    sounds = original;
+    sounds["bindings"][0]["sound_id"] = "other";
+    Reject("orphan sound_id other");
+    sounds = original;
+    sounds["bindings"].push_back(original.at("bindings").at(0));
+    Reject("duplicate sound binding sound_stone");
+    sounds = original;
+    sounds["bindings"].erase(0);
+    Reject("missing sound binding sound_stone");
+    sounds = original;
+    sounds["bindings"][0]["acoustic_class"] = "rustle";
+    Reject("invalid acoustic class stone");
+    sounds = original;
+    sounds["bindings"][0]["event"] = "camera_shutter";
+    Reject("non-spatial event camera_shutter");
+    sounds = original;
+    auto damaged = Json::parse(bank);
+    damaged["events"]["footstep_stone"]["files"] = Json::array();
+    bank = damaged.dump();
+    Reject("invalid recording metadata footstep_stone");
+}
+
+TEST_F(PartSoundTest, ResolvesEveryPartAndAllowsSharedEvents) {
+    const auto kit = Load();
+    const auto bindingsByPart = LoadPartSounds(kit, sounds.dump(), bank);
+    ASSERT_EQ(bindingsByPart.size(), kit.parts.size());
+    for (const auto& [id, part] : kit.parts) {
+        const auto& sound = bindingsByPart.at(id);
+        EXPECT_EQ(sound.lodCount, part.lodGlbs.size());
+        EXPECT_EQ(sound.soundId, part.soundId);
+        EXPECT_EQ(sound.acousticClass,
+                  part.kind == "surface" ? AcousticClass::Contact : AcousticClass::Rustle);
+    }
+    EXPECT_EQ(bindingsByPart.at("stone").event, "footstep_stone");
+    EXPECT_EQ(bindingsByPart.at("stone").event, bindingsByPart.at("deepslate").event);
+}
 
 TEST_F(WorldContentKitTest, ResolvesShippingAtlas) {
     const auto kit = Load();
@@ -185,9 +266,15 @@ TEST_F(WorldContentKitTest, RejectsUnsupportedOrAmbiguousData) {
     Change(manifest, "/parts/5/lods/1/level", 2, "non-contiguous LOD");
     Change(manifest, "/parts/5/lods/1/glb", "near.glb", "repeated LOD");
     Change(manifest, "/parts/5/lods/1/glb", "../far.glb", "unresolved GLB");
+}
+
+TEST_F(WorldContentKitTest, RejectsPerLodSoundChange) {
     auto bad = Json::parse(manifest);
     bad["parts"][5]["lods"][1]["sound_id"] = "different";
-    Change(manifest, "/parts/5", bad.at("parts").at(5), "unexpected kit fields");
+    Change(manifest, "/parts/5", bad.at("parts").at(5), "per-LOD sound change lichen");
+}
+
+TEST_F(WorldContentKitTest, RejectsAmbiguousJson) {
     manifest.insert(manifest.find("\"parts\""), "\"kit_id\":\"other\",");
     Refuses("duplicate JSON key");
     manifest = "{";
@@ -760,13 +847,26 @@ TEST_F(SplitKitTest, PropsAreExemptFromBiomeBindingAndCannotBeBound) {
 } // namespace
 
 int main(int argc, char** argv) {
+    using Luminumbra::TestSupport::audioBindings;
+    testing::InitGoogleTest(&argc, argv);
     if (argc > 1 && std::string_view(argv[1]) == "--admit") {
-        if (argc != 4) {
-            std::cerr << "expected --admit DIRECTORY WORLD_CONTENT_SHA256\n";
+        if (argc != 4 && argc != 6) {
+            std::cerr << "expected --admit DIRECTORY WORLD_CONTENT_SHA256 [PART_SOUND SHA256]\n";
             return 2;
         }
         try {
             const auto kit = AdmitSnapshot(argv[2], argv[3]);
+            if (argc == 6) {
+                const auto sidecar = Read(argv[4]);
+                if (Luminumbra::Authoring::Detail::Sha256(Bytes(sidecar)) != argv[5])
+                    throw std::invalid_argument("part sound digest mismatch");
+                audioBindings =
+                    LoadPartSounds(kit, sidecar, Read(root / "data/audio/sfx_main.bank.json"));
+                std::cout << "Resolved " << audioBindings.size() << " sound bindings\n";
+                testing::GTEST_FLAG(filter) = "PartAudio.*";
+                if (RUN_ALL_TESTS() != 0)
+                    return 1;
+            }
             std::cout << "Admitted " << kit.kitId << " (" << kit.parts.size() << " parts, "
                       << kit.biomes.size() << " biomes)\n";
             return 0;
@@ -775,6 +875,17 @@ int main(int argc, char** argv) {
             return 1;
         }
     }
-    testing::InitGoogleTest(&argc, argv);
+    const auto nearMesh = Read(fs::path(KIT_FIXTURE_DIR) / "near.glb");
+    const auto farMesh = Read(fs::path(KIT_FIXTURE_DIR) / "far.glb");
+    const auto kit =
+        LoadWorldContentKit(Read(root / "data/common/atlas_biomes.json"),
+                            Read(root / "data/common/atlas_content.json"),
+                            Read(root / "test/fixtures/world_content/atlas_kit.json"),
+                            {{"near.glb", Bytes(nearMesh)}, {"far.glb", Bytes(farMesh)}},
+                            pin);
+    audioBindings =
+        LoadPartSounds(kit,
+                       Read(root / "parts-library/manifests/atlas-fixture-v1.sound.json"),
+                       Read(root / "data/audio/sfx_main.bank.json"));
     return RUN_ALL_TESTS();
 }

@@ -13,7 +13,9 @@
 
 #include "ImpostorCoverage.h"
 #include "OctaImpostor.h"
+#include "StaticModelTex.h"
 
+#include <array>
 #include <string>
 
 namespace Luminumbra::Rendering {
@@ -55,6 +57,8 @@ struct ImpostorAtlasTextures {
     float radius = 0;           // tree local bounding-sphere radius (billboard half-size)
     std::string error;
     ImpostorCoverage alpha_coverage;
+    double max_switch_pixels = 0;
+    double min_iou = 0; // Zero for legacy packs without reference views.
 
     bool drawable() const {
         return ok && albedoTex != 0 && normalTex != 0 && alpha_coverage.usable();
@@ -63,5 +67,13 @@ struct ImpostorAtlasTextures {
 ImpostorAtlasTextures BakeTreeImpostorAtlasToTextures(const std::string& rootDir,
                                                       const RenderPipeline& rp,
                                                       const OctaImpostorGrid& grid);
+
+struct Canopy;
+struct TreeBakeMaterials {
+    unsigned int albedo = 0, normal = 0, surface = 0;
+    std::array<StaticModelTex, 3> parts{};
+};
+TreeBakeMaterials TreeMaterials(const RenderPipeline& rp);
+ImpostorAtlasTextures BakeCanopyAtlas(const Canopy& tree, const TreeBakeMaterials& materials);
 
 } // namespace Luminumbra::Rendering

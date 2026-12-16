@@ -49,6 +49,7 @@ class Kit:
     archive: dict
     members: dict
     world_content_sha256: str
+    part_sound: tuple[Path, str] | None = None
 
 
 def inventory(label, expected, actual):
@@ -75,7 +76,7 @@ def catalog(library=LIBRARY):
         raise ValueError("expected a nonempty parts library")
     inventory("bundle index", pins, bundles)
     manifests = library / "manifests"
-    inventory("kit manifests", [key + ".json" for key in pins], [p.name for p in manifests.iterdir()])
+    expected_manifests = {key + ".json" for key in pins}
     kits = {}
     for name, pin in pins.items():
         if not re.fullmatch(r"[a-z][a-z0-9_-]*-v[0-9]+(?:\.[0-9]+)*", name):
@@ -108,7 +109,16 @@ def catalog(library=LIBRARY):
         for path, digest in expected.items():
             if document["glbs"][path] != digest:
                 raise ValueError(f"{name}: GLB pin mismatch {path}")
-        kits[name] = Kit(name, archive, members, pin["world_content_sha256"])
+        sidecar = None
+        if "part_sound" in pin:
+            check_identity(f"{name} part sound", pin["part_sound"])
+            path = acquire.checked_path(manifests, name + ".sound.json")
+            expected_manifests.add(path.name)
+            if not acquire.matches(path, pin["part_sound"]):
+                raise ValueError(f"{name}: committed part sound pin mismatch")
+            sidecar = (path, pin["part_sound"]["sha256"])
+        kits[name] = Kit(name, archive, members, pin["world_content_sha256"], sidecar)
+    inventory("kit manifests", expected_manifests, [p.name for p in manifests.iterdir()])
     return kits
 
 
@@ -245,7 +255,10 @@ def admit(kit, directory, checker, processor):
             raise ValueError(f"{name}: {report['findings']}")
         profiles[name] = report["profile"]
 
-    subprocess.run([checker, "--admit", directory, kit.world_content_sha256], check=True)
+    command = [checker, "--admit", directory, kit.world_content_sha256]
+    if kit.part_sound is not None:
+        command.extend(kit.part_sound)
+    subprocess.run(command, check=True)
     for name, profile in profiles.items():
         # A fresh directory prevents both stale output and collisions between
         # identically named LODs in different producer subdirectories.

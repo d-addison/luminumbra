@@ -9,11 +9,13 @@ layout (location = 0) out vec3 gPosition;        // RGB16F: view-space position
 layout (location = 1) out vec4 gNormalMaterial;  // RGB10A2: octahedral normal + material id
 layout (location = 2) out vec4 gAlbedoRoughness; // RGBA8: albedo + roughness
 layout (location = 3) out vec2 gMetallicAO;      // RG16F: metallic + AO
-layout (location = 4) out vec2 gMotionVector;    // RG16F: screen motion (0 for static far trees)
+layout (location = 4) out vec2 gMotionVector;    // RG16F: camera motion in NDC
 
 in vec2 vQuadUV;
 in vec3 vViewDir;
-in vec3 vWorldPos;
+in vec4 vPrevClip;
+in vec4 vCurrClip;
+uniform vec2 u_jitter_ndc;
 in vec3 vViewPos;
 flat in mat3 vObjectToWorld;
 flat in vec3 vTint;
@@ -65,5 +67,6 @@ void main() {
     gNormalMaterial = vec4(encode_octahedral(viewN) * 0.5 + 0.5, 0.0, u_materialId);
     gAlbedoRoughness = vec4((alb.rgb / alb.a) * vTint, normalSample.b);
     gMetallicAO = vec2(0.0, normalSample.a);
-    gMotionVector = vec2(0.0);
+    vec2 current = vCurrClip.xy / vCurrClip.w - u_jitter_ndc;
+    gMotionVector = vPrevClip.w > 1e-5 ? current - vPrevClip.xy / vPrevClip.w : vec2(0.0);
 }

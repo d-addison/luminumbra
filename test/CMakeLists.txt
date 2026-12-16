@@ -636,15 +636,40 @@ add_custom_command(
     DEPENDS "${kit_fixture_script}" "${CMAKE_SOURCE_DIR}/tools/blender/fixtures/make_fixtures.py"
             "${CMAKE_SOURCE_DIR}/tools/blender/validate_glb.py"
     VERBATIM)
+set(canopy_files "${kit_fixture_dir}/canopy/views.alpha")
+foreach(role stem wood crown)
+    foreach(level RANGE 0 2)
+        list(APPEND canopy_files "${kit_fixture_dir}/canopy/${role}_${level}.lmesh")
+    endforeach()
+endforeach()
+set(canopy_script "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/world_content/make_canopy.py")
+add_custom_command(OUTPUT ${canopy_files}
+    COMMAND "${Python3_EXECUTABLE}" -B "${canopy_script}" "${kit_fixture_dir}/canopy" "$<TARGET_FILE:asset_processor>"
+    DEPENDS asset_processor "${canopy_script}" "${CMAKE_SOURCE_DIR}/tools/blender/fixtures/make_fixtures.py"
+            "${CMAKE_SOURCE_DIR}/tools/blender/validate_glb.py"
+    VERBATIM)
+add_custom_target(canopy_fixture DEPENDS ${canopy_files})
+
 add_executable(world_content_kit_test
+    rendering/canopy_test.cpp
+    ../src/luminumbra_client/rendering/Canopy.cpp
+    ../src/luminumbra_client/rendering/Mesh.cpp
     client/world_content_kit_test.cpp
     ../src/luminumbra_client/app/WorldContentKit.cpp
+    audio/part_audio_test.cpp
+    support/AllocationScope.cpp
+    ../src/luminumbra_client/audio/MiniaudioManager.cpp
+    ../src/luminumbra_client/audio/AudioSpatialCluster.cpp)
+add_custom_target(world_content_fixture DEPENDS
     "${kit_fixture_dir}/near.glb" "${kit_fixture_dir}/far.glb" "${kit_fixture_dir}/readback.glb")
+add_dependencies(canopy_fixture world_content_fixture)
+add_dependencies(world_content_kit_test canopy_fixture)
 target_compile_definitions(world_content_kit_test PRIVATE
     LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}" KIT_FIXTURE_DIR="${kit_fixture_dir}")
-target_include_directories(world_content_kit_test PRIVATE ../src)
+target_include_directories(world_content_kit_test PRIVATE ../src ../src/luminumbra_client)
 target_include_directories(world_content_kit_test SYSTEM PRIVATE ../vendor/cgltf)
-target_link_libraries(world_content_kit_test PRIVATE gtest nlohmann_json prefab_digest_test_support)
+target_link_libraries(world_content_kit_test PRIVATE gtest nlohmann_json luminumbra_common glad
+    miniaudio glm spdlog::spdlog)
 luminumbra_configure_first_party_target(world_content_kit_test)
 add_test(NAME WorldContentKit COMMAND world_content_kit_test)
 
@@ -1140,6 +1165,13 @@ else()
     target_link_libraries(registry_ownership_test PRIVATE OpenGL::GL)
 endif()
 
+add_executable(canopy_render_test rendering/canopy_render_test.cpp)
+add_dependencies(canopy_render_test canopy_fixture)
+target_compile_definitions(canopy_render_test PRIVATE
+    KIT_FIXTURE_DIR="${kit_fixture_dir}" LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
+target_include_directories(canopy_render_test PRIVATE ../src ../src/luminumbra_client ../src/luminumbra_common)
+target_link_libraries(canopy_render_test PRIVATE gtest_main luminumbra_client ${OPENGL_LIBRARIES})
+
 # Finite reversed-Z precision and frustum coverage on a hidden GL 4.5 target.
 add_executable(reversed_z_depth_test rendering/reversed_z_depth_test.cpp)
 target_link_libraries(reversed_z_depth_test PRIVATE gtest_main luminumbra_client)
@@ -1163,6 +1195,7 @@ add_executable(pass_context_test
     rendering/diagnostic_contributions_test.cpp
     # Evidence reuse, stable surface slots and column-local invalidation on both backends.
     rendering/foliage_rebuild_test.cpp
+    rendering/ground_cover_test.cpp
     # Includes deterministic CPU/compute work budgets, idle zero and stale results.
     # Fresh-pass equivalence and moving horizons on both scatter backends.
     rendering/foliage_invalidation_test.cpp
@@ -1170,7 +1203,9 @@ add_executable(pass_context_test
     rendering/hiz_pyramid_test.cpp
 )
 
+add_dependencies(pass_context_test world_content_fixture)
 target_compile_definitions(pass_context_test PRIVATE
+    KIT_FIXTURE_DIR="${kit_fixture_dir}"
     LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}"
     LUMINUMBRA_TEST_ARTIFACT_DIR="${CMAKE_BINARY_DIR}/test-artifacts"
 )
@@ -2041,7 +2076,8 @@ add_executable(regional_scent_allocation_test common/regional_scent_allocation_t
 target_include_directories(regional_scent_allocation_test PRIVATE ../src)
 target_link_libraries(regional_scent_allocation_test PRIVATE gtest_main luminumbra_common)
 
-add_executable(replication_delta_allocation_test common/replication_delta_allocation_test.cpp)
+add_executable(replication_delta_allocation_test common/replication_delta_allocation_test.cpp
+    support/AllocationScope.cpp)
 target_link_libraries(replication_delta_allocation_test PRIVATE gtest_main luminumbra_common)
 
 # Keep throwing allocation replacement isolated from every other test executable.
@@ -3018,6 +3054,7 @@ set(LUMINUMBRA_GTEST_TARGETS
     registry_ownership_test
     environment_brdf_test
     pass_context_test
+    canopy_render_test
     reversed_z_depth_test
     shader_reflection_test
     rhi_backend_test
@@ -3086,6 +3123,7 @@ set(LUMINUMBRA_GL_GTEST_TARGETS
     registry_ownership_test
     environment_brdf_test
     pass_context_test
+    canopy_render_test
     reversed_z_depth_test
     shader_reflection_test
     waterfall_visual_test

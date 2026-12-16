@@ -82,11 +82,9 @@ class Shader;
 // pool). GPU scatter uses stable bounded compaction; CPU scatter is the fallback.
 // Transform feedback is enabled only for the opt-in qualification draws.
 //
-// PLACEMENT (PINNED, documented design): a DETERMINISTIC PURE FUNCTION of
-// (chunk coords, biome id, slope, moisture, instance index) via a splitmix64
-// hash. NO global RNG, NO world-seed offset is consumed (foliage is render-only
-// and per-chunk, so no +14 seed is taken — documented design). Density is driven by the
-// biome table's vegetation/cover block, modulated by slope and moisture.
+// PLACEMENT: the active biome's ordered keys and the signed, seeded
+// column determine a palette index at each exact terrain triangle hit.
+// The CPU fallback and compute compaction consume the same candidate format.
 //
 // WIND (documented design): each instance carries a per-instance wind
 // displacement sampled CPU-side from the  WindFieldSystem (the one-way
@@ -153,21 +151,8 @@ public:
 #pragma pack(pop)
     static_assert(sizeof(InstanceRecord) == kInstanceStride, "foliage instance must be 36 bytes");
 
-    // Per-archetype scatter parameters (game content; loaded from
-    // data/common/foliage/*.json). The engine knows only this schema.
-    struct ArchetypeData {
-        std::string name;
-        glm::vec3 color{0.35f, 0.55f, 0.2f}; // albedo tint
-        float half_width = 0.12f;            // card half width (world units)
-        float height = 0.4f;                 // card height (world units)
-        bool sways = true;                   // grass/canopy true; pebbles false
-        float density_weight = 1.0f;         // share of the biome density budget
-        bool loaded = false;
-    };
+    using ArchetypeData = CoverCard;
 
-    // A loaded foliage SET: a small ordered list of archetypes the scatter picks
-    // from per instance (deterministically, by the placement hash). Loaded from
-    // data/common/foliage/scatter_set.json.
     FoliagePass();
     ~FoliagePass();
 
@@ -177,9 +162,7 @@ public:
     void use_rendered_ground() {
         if (!m_use_rendered_ground) {
             m_use_rendered_ground = true;
-            m_chunk_cache.clear();
-            m_surf_grid_cache.clear();
-            m_scatter_built = false;
+            invalidate_placement();
         }
     }
     void update_ground_mesh(ChunkID id,
@@ -227,6 +210,15 @@ public:
     }
     u32 instance_buffer(std::size_t ring) const {
         return m_instance_vbo[ring % kRingFrames];
+    }
+    // Borrowed until the next palette load. Audio owns the playing voice.
+    struct RustleSource {
+        const Client::App::PartSound* sound = nullptr;
+        std::uint64_t site = 0;
+        glm::vec3 position{0};
+    };
+    RustleSource rustle_source() const {
+        return m_enabled ? m_rustle : RustleSource{};
     }
     bool enabled() const {
         return m_enabled;
@@ -284,14 +276,17 @@ public:
         return m_foliage_build_backlog;
     }
 
-    // Loads the scatter archetype set from data/common/foliage/scatter_set.json.
+    // Compile once per world. Only callers without a biome table use the standalone palette.
     // On failure the pass stays empty (no foliage). Returns true on success.
-    bool load_scatter_set(const std::filesystem::path& json_path);
+    bool load_scatter_set(const std::filesystem::path& json_path,
+                          const World::BiomeTable* biomes = nullptr,
+                          int seed = 0,
+                          std::optional<glm::vec2> spawn = std::nullopt);
     std::size_t archetype_count() const {
-        return m_archetypes.size();
+        return m_cover ? m_cover->cards.size() : 0;
     }
     const ArchetypeData& archetype(std::size_t i) const {
-        return m_archetypes[i];
+        return m_cover->cards[i];
     }
 
     // --- Distance fade (gate: no foliage beyond the live ring). ---
@@ -319,8 +314,7 @@ public:
         const float effective = scale > 0.0f ? scale : 1.0f;
         if (m_density_scale != effective) {
             m_density_scale = effective;
-            ++m_chunk_cache_gen;
-            m_scatter_built = false;
+            invalidate_placement();
         }
     }
     float density_scale() const {
@@ -536,16 +530,6 @@ private:
     std::unordered_map<ChunkID, std::uint64_t> m_ground_columns;
     std::unordered_map<std::uint64_t, GroundColumn> m_ground_meshes;
 
-    //  implementation note (foliage streaming-burst amortization): build (or fetch the cached)
-    // CAMERA-INDEPENDENT instance records for one chunk. The records (position/size/color/phase/
-    // facing) are a pure function of chunk_xz + the static terrain surface query + density_scale +
-    // archetypes, so they are computed ONCE per chunk and reused as the camera moves. The per-frame
-    // rebuild then just copies these with the cheap camera distance-fade cull applied and a fresh
-    // wind sway — eliminating the ~660ms re-query when moving. sway is baked as 0 here and set at
-    // copy time so the output matches the uncached loop exactly..
-    const std::vector<InstanceRecord>&
-    build_or_get_chunk_records(const ChunkScatter& chunk, SurfaceQuery query, void* query_ctx);
-
     std::unique_ptr<Shader> m_shader;
     void cache_draw_uniforms();
     std::uint64_t m_draw_shader_generation = 0;
@@ -613,7 +597,8 @@ private:
     // Rebuild scratch retains its high-water capacity. GPU input scratch is
     // bounded by 512 columns, each with 8192 vec4 samples (64 MiB total).
     struct GpuChunk {
-        float origin_extent[4];
+        std::uint32_t hash_low, hash_high, count;
+        std::uint32_t quota;
         float id_density[4];
     };
     static_assert(sizeof(GpuChunk) == 8 * sizeof(float));
@@ -681,7 +666,18 @@ private:
     std::array<InstanceRecord*, kRingFrames> m_instance_ptr{};
     std::size_t m_ring_cursor = 0;
 
-    std::vector<ArchetypeData> m_archetypes;
+    std::shared_ptr<const GroundCover> m_cover;
+    RustleSource m_rustle;
+    std::uint64_t m_rustle_column = 0;
+    std::uint32_t column_quota(const ChunkScatter& chunk, const glm::vec3& camera) const;
+    void consider_rustle(std::uint64_t column, const glm::vec4& sample, const glm::vec3& camera);
+    void invalidate_placement() {
+        m_rustle = {};
+        m_ground_queue.invalidate();
+        m_surf_grid_cache.clear();
+        m_chunk_cache.clear();
+        m_scatter_built = false;
+    }
     // CPU-side mirror of the instances built this frame (gate read-back source).
     std::vector<InstanceRecord> m_instances;
     // Private indirect draw guard may hold capacity; diagnostics use the separate
@@ -713,25 +709,24 @@ private:
     // -grove shading) is the  foliage substrate.
     float m_density_scale = 1.35f; // #1b-lush: showcase density multiplier (1.0 = baseline)
 
-    //  implementation note: per-chunk CAMERA-INDEPENDENT instance cache (see
-    //  build_or_get_chunk_records).
-    // Keyed by packed chunk_xz. Each entry stores the generation it was built at; when
-    // m_chunk_cache_gen bumps (density scale / archetypes changed) the entry is stale and rebuilt
-    // on next use. Bounded by pruning chunks absent from the current renderable set once the cache
-    // grows past a soft cap.
+    // Cleared on palette/scale changes. Remeshing drops only the affected column.
     struct CachedChunkRecords {
-        std::uint64_t gen = 0;
+        glm::vec4 first_sample{0};
         std::uint64_t placement = 0;
         std::vector<InstanceRecord> records;
     };
+    const CachedChunkRecords& build_chunk_records(std::uint64_t key,
+                                                  const ChunkScatter& chunk,
+                                                  SurfaceQuery query,
+                                                  void* query_ctx);
     std::unordered_map<std::uint64_t, CachedChunkRecords> m_chunk_cache;
-    std::uint64_t m_chunk_cache_gen = 1;
     // Exact mesh hits keyed by column and candidate footprint. Support revisions
     // invalidate every footprint of an edited column without walking the cache.
     struct CachedSurfaceSamples {
         std::uint64_t support_revision = 0;
         std::uint64_t revision = 0;
         std::vector<glm::vec4> samples;
+        glm::vec4 first_sample{0};
     };
     std::unordered_map<FoliageSurfaceSlots::Key, CachedSurfaceSamples, FoliageSurfaceSlots::KeyHash>
         m_surf_grid_cache;
