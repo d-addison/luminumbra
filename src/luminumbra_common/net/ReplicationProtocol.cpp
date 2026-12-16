@@ -207,6 +207,25 @@ std::vector<std::uint8_t> EncodeAck(const AckMsg& m) {
     return p;
 }
 
+namespace {
+bool IsContainerFrameType(ReplMessageType type) {
+    return type == ReplMessageType::ContainerDelta || type == ReplMessageType::ContainerAck;
+}
+} // namespace
+
+std::vector<std::uint8_t> EncodeContainerFrame(ReplMessageType type,
+                                               const std::vector<std::uint8_t>& payload) {
+    std::vector<std::uint8_t> frame;
+    if (!IsContainerFrameType(type) || payload.empty() ||
+        payload.size() > kMaxContainerFramePayloadBytes)
+        return frame;
+    frame.reserve(5 + payload.size());
+    PutU8(frame, static_cast<std::uint8_t>(type));
+    PutU32(frame, static_cast<std::uint32_t>(payload.size()));
+    frame.insert(frame.end(), payload.begin(), payload.end());
+    return frame;
+}
+
 bool PeekReplMessageType(const std::vector<std::uint8_t>& frame, ReplMessageType& out_type) {
     if (frame.empty())
         return false;
@@ -268,6 +287,19 @@ bool DecodeAck(const std::vector<std::uint8_t>& frame, AckMsg& out) {
     if (!OpenFrame(frame, ReplMessageType::Ack, c))
         return false;
     return c.GetU32(out.snapshot_seq) && c.GetU64(out.usercmd_tick);
+}
+
+bool DecodeContainerFrame(const std::vector<std::uint8_t>& frame,
+                          ReplMessageType expected,
+                          std::vector<std::uint8_t>& payload) {
+    Cursor c(frame);
+    if (!IsContainerFrameType(expected) || !OpenFrame(frame, expected, c))
+        return false;
+    const std::size_t length = frame.size() - 5;
+    if (length == 0 || length > kMaxContainerFramePayloadBytes)
+        return false;
+    payload.assign(frame.begin() + 5, frame.end());
+    return true;
 }
 
 } // namespace Luminumbra::Net

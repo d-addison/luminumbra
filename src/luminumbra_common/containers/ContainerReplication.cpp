@@ -9,6 +9,7 @@ namespace Luminumbra::Containers {
 namespace {
 using Luminumbra::Components::SimulationIdentityComponent;
 constexpr char kMagic[4] = {'C', 'N', 'R', '1'};
+constexpr char kAckMagic[4] = {'C', 'N', 'A', '1'};
 
 void PutU(std::vector<std::uint8_t>& out, std::uint64_t value, unsigned bytes) {
     for (unsigned i = 0; i < bytes; ++i)
@@ -198,6 +199,75 @@ void ApplyContainerDelta(std::map<std::uint64_t, ContainerReplState>& mirror,
 void AckContainerDelta(AckedRevisions& acked, const ContainerDeltaMsg& msg) {
     for (const auto& state : msg.changed)
         acked[state.id] = state.revision;
+    for (const std::uint64_t id : msg.removed)
+        acked.erase(id);
+}
+
+ContainerAckMsg MakeContainerAck(const ContainerDeltaMsg& applied) {
+    ContainerAckMsg ack;
+    ack.changed.reserve(applied.changed.size());
+    for (const auto& state : applied.changed)
+        ack.changed.emplace_back(state.id, state.revision);
+    ack.removed = applied.removed;
+    return ack;
+}
+
+std::vector<std::uint8_t> EncodeContainerAck(const ContainerAckMsg& msg) {
+    std::vector<std::uint8_t> out;
+    if (msg.empty())
+        return out;
+    out.insert(out.end(), std::begin(kAckMagic), std::end(kAckMagic));
+    PutU(out, msg.changed.size(), 2);
+    PutU(out, msg.removed.size(), 2);
+    for (const auto& [id, revision] : msg.changed) {
+        PutU(out, id, 8);
+        PutU(out, revision, 4);
+    }
+    for (const std::uint64_t id : msg.removed)
+        PutU(out, id, 8);
+    return out;
+}
+
+bool DecodeContainerAck(const std::vector<std::uint8_t>& frame, ContainerAckMsg& out) {
+    if (frame.empty()) {
+        out = {};
+        return true;
+    }
+    if (frame.size() > kMaxReplBytes)
+        return false;
+    Reader in(frame);
+    std::string magic;
+    std::uint64_t changed = 0, removed = 0;
+    if (!in.Str(magic, 4) || magic != std::string(kAckMagic, 4) || !in.U(changed, 2) ||
+        !in.U(removed, 2) || changed + removed == 0 || changed + removed > kMaxReplRecords)
+        return false;
+    ContainerAckMsg msg;
+    msg.changed.reserve(static_cast<std::size_t>(changed));
+    for (std::uint64_t i = 0; i < changed; ++i) {
+        std::uint64_t id = 0, revision = 0;
+        if (!in.U(id, 8) || !in.U(revision, 4))
+            return false;
+        msg.changed.emplace_back(id, static_cast<std::uint32_t>(revision));
+    }
+    msg.removed.reserve(static_cast<std::size_t>(removed));
+    for (std::uint64_t i = 0; i < removed; ++i) {
+        std::uint64_t id = 0;
+        if (!in.U(id, 8))
+            return false;
+        msg.removed.push_back(id);
+    }
+    if (!in.done())
+        return false;
+    out = std::move(msg);
+    return true;
+}
+
+void ApplyContainerAck(AckedRevisions& acked, const ContainerAckMsg& msg) {
+    for (const auto& [id, revision] : msg.changed) {
+        if (acked.size() >= kMaxAckedContainers && !acked.contains(id))
+            continue;
+        acked[id] = revision;
+    }
     for (const std::uint64_t id : msg.removed)
         acked.erase(id);
 }

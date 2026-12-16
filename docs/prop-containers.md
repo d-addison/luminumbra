@@ -96,23 +96,30 @@ or lock state all refuse and leave the output untouched.
 file `chunks/region/container-state.ctn` (temp file plus rename, stale file
 removed when empty, absent file reads as empty).
 
-No scoped authority-rules revision bump was made in this slice. Nothing writes
-the member into world saves yet.
+### World saves {#prop-containers-save-wiring}
 
-### Integration still required {#prop-containers-save-wiring}
+`GameSession` owns the `ContainerTables` (definitions, item traits and the lock
+rules) through `SetContainerTables`. With tables installed, a world save writes
+the member beside the creature and ground-object members: prepare, protect and
+publish run inside the same save transaction, and an empty registry removes a
+stale member. The save transaction allow-lists the path, the world inventory
+scan and snapshot index know the member, and the per-member size cap is 16 MiB.
 
-Writing the member into world saves touches the regional save pipeline and is a
-separate slice, because the load-time inventory scan refuses unknown region
-files. The edits are:
+Load is strict. A member that fails its framing, checksum, ordering or kit
+checks refuses the open and leaves the live world unchanged. A member present
+without installed tables is refused too, rather than dropped. A successful load
+replaces the live identity-bearing containers, so containers absent from the
+save are destroyed.
 
-1. `SaveTransaction`: allow-list `container-state.ctn` in `member_path_allowed`.
-2. `WorldSaveService`: add it to the region inventory scan, the snapshot-index
-   singleton list and the per-member size cap.
-3. `GameSession`: prepare, protect and publish the member beside the creature
-   and ground-object members, and apply it on load.
-4. Bind a refreshed `ContainerAuthorityContributor` into `ComposeWorldHash`.
-5. Bump `kAuthorityRulesRevision` once, scoped, at that slice. The bump is
-   pre-approved for that work.
+A world with no containers writes no member, so existing saves and the
+zero-container world hash goldens are unchanged.
+
+The composite world hash binds the canonical container state through
+`ContainerAuthorityContributor`. An empty registry contributes nothing, so the
+legacy bytes are preserved. `kAuthorityRulesRevision` moved from 18 to 19 for
+active-region sessions only (the scoped bump), so peers and recordings that
+disagree about container rules are refused. Sessions without active regions
+stay at revision 17.
 
 ## Replication {#prop-containers-replication}
 
@@ -126,10 +133,27 @@ code is never sent; clients see only `locked`. A dropped message strands
 nothing, because unacknowledged revisions are re-sent. Budgets are counts and
 bytes, never milliseconds.
 
-Not yet wired into `ReplicationEndpoint` and `Replicate.cpp`. The wire path
-needs a new frame kind carrying the encoded delta, a per-client
-`AckedRevisions` map, and an acknowledgement field in the existing ack message.
-The fixed `ReplEntityState` is left unchanged.
+### Wire path {#prop-containers-wire}
+
+Two frame kinds wrap the codec payloads in the usual envelope (type byte, `u32`
+length, payload), each bounded by `kMaxContainerFramePayloadBytes`:
+
+- `ContainerDelta` (server to client) holds the encoded `CNR1` delta, which
+  carries the server tick.
+- `ContainerAck` (client to server) holds `CNA1`, the revisions the client has
+  applied.
+
+The ack is its own frame kind and not a field in `AckMsg`, so existing wire
+bytes and the replication protocol version are unchanged.
+
+`ReplicationServer::BroadcastContainerDeltas` builds one delta per client from
+that client's `AckedRevisions` map and its interest filter. A refused send is
+retried next time, because the acked map only advances on a received ack.
+`DrainClientInbound` folds acks into the per-client map with a count cap and
+refuses malformed frames. `ReplicationClient` applies a delta into
+`container_mirror()`, drops stale or reordered ticks, and sends an ack on the
+next pump. The lock code never reaches the wire. The fixed `ReplEntityState` is
+left unchanged.
 
 ## Next wave needs {#prop-containers-next}
 
