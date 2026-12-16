@@ -91,7 +91,7 @@ sample_lut_linear(const std::vector<glm::vec3>& lut, int width, int height, floa
 // L (vec3) into an std430 float[] SSBO (3 per texel) so it can be uploaded to the RGB16F sky-view
 // texture via a PIXEL_UNPACK_BUFFER (RGB16F is not image-store-able) and read back for the CPU
 // ambient reduction. The math mirrors the CPU reference line-for-line.
-const char* kSkyViewComputeSrc = R"GLSL(
+constexpr const char* kSkyViewComputeSrc = R"GLSL(
 #version 450 core
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(std430, binding = 0) writeonly buffer SkyViewOut { float vals[]; };
@@ -203,7 +203,7 @@ void main() {
 )GLSL";
 
 // GPU-compute port of build_transmittance_cpu (256x64, 40 samples, no LUT input).
-const char* kTransmittanceComputeSrc = R"GLSL(
+constexpr const char* kTransmittanceComputeSrc = R"GLSL(
 #version 450 core
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(std430, binding = 0) writeonly buffer Out { float vals[]; };
@@ -250,7 +250,7 @@ void main() {
 // GPU-compute port of build_multiscatter_cpu (32x32, 16 dirs x 20 samples; samples
 // the transmittance texture). Hillaire isotropic 1-bounce, folded as the analytic series
 // L2/(1-fms).
-const char* kMultiscatterComputeSrc = R"GLSL(
+constexpr const char* kMultiscatterComputeSrc = R"GLSL(
 #version 450 core
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(std430, binding = 0) writeonly buffer Out { float vals[]; };

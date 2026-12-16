@@ -258,6 +258,18 @@ compatible residency and rules revision on participating peers. Network
 content cannot authorize native loading. Registration is session-scoped.
 Native changes require restart. Other content selects approved modules.
 
+Feature caps are session policy, not fixed constants. One set of caps
+travels with the session's rules revision and residency into profile
+compilation and native plugin admission: features per plugin (default 32,
+ceiling 256), declared state bytes per feature (default 1,024, ceiling 4,096,
+the owner state budget), identifier length (default 64, ceiling 128) and
+events per settle (default 16, ceiling 256). A session may raise or lower
+each cap. Zero or a value above its ceiling is refused. A compiled profile
+binds non-default caps into its authority digest, so peers whose caps differ
+fail the body digest match at admission. The rules revision and residency
+still have to match exactly, and a client plugin can never register an
+authority feature.
+
 The dev tuning panel displays effective values, their source, rejected
 overrides, queued edges, phase windows, projected trajectory, contact roles
 and counters. Stage edits in scratch, validate and publish at a declared

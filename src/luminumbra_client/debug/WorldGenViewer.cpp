@@ -9,6 +9,7 @@
 #include "luminumbra_common/world/LayerGraph.h"
 #include "luminumbra_common/world/TerrainPresetLoader.h"
 #include "rendering/RenderPipeline.h"
+#include "rendering/rhi/ImGuiBackend.h"
 #include <algorithm>
 #include <cstddef>
 #include <glm/glm.hpp>
@@ -94,27 +95,10 @@ WorldGenViewer::WorldGenViewer(std::filesystem::path root)
     SelectPreset("default.json");
     m_pixelBuffer.resize(static_cast<std::size_t>(m_textureSize) *
                          static_cast<std::size_t>(m_textureSize) * 3u);
-    glGenTextures(1, &m_textureID);
-    glBindTexture(GL_TEXTURE_2D, m_textureID);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-    glTexImage2D(GL_TEXTURE_2D,
-                 0,
-                 GL_RGB,
-                 m_textureSize,
-                 m_textureSize,
-                 0,
-                 GL_RGB,
-                 GL_UNSIGNED_BYTE,
-                 nullptr);
-    glBindTexture(GL_TEXTURE_2D, 0);
+    m_image.ensure(m_textureSize, m_textureSize);
 }
 
-WorldGenViewer::~WorldGenViewer() {
-    if (m_textureID) {
-        glDeleteTextures(1, &m_textureID);
-    }
-}
+WorldGenViewer::~WorldGenViewer() = default;
 
 void WorldGenViewer::RecreateWorldSystem() {
     m_viewerWorldSystem =
@@ -144,7 +128,7 @@ void WorldGenViewer::DrawContents(Systems::SHIELD_WorldSystem* main_world_system
     // --- Preview Section ---
     ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(0, 0));
     const float side = std::min(360.0f, ImGui::GetContentRegionAvail().x);
-    ImGui::Image(static_cast<ImTextureID>(m_textureID), ImVec2(side, side));
+    ImGui::Image(Rendering::Rhi::ImGuiBackend::image(m_image), ImVec2(side, side));
     ImGui::PopStyleVar();
     if (ImGui::IsItemHovered()) {
         ImGui::SetTooltip("SDF Slice Preview\nSolid (Green), Air (Blue), Surface (White)");
@@ -342,17 +326,7 @@ void WorldGenViewer::RegenerateTexture() {
     }
 
     // Upload the new pixel data to the GPU texture
-    glBindTexture(GL_TEXTURE_2D, m_textureID);
-    glTexSubImage2D(GL_TEXTURE_2D,
-                    0,
-                    0,
-                    0,
-                    m_textureSize,
-                    m_textureSize,
-                    GL_RGB,
-                    GL_UNSIGNED_BYTE,
-                    m_pixelBuffer.data());
-    glBindTexture(GL_TEXTURE_2D, 0);
+    m_image.upload_rgb(m_pixelBuffer);
 }
 
 } // namespace Luminumbra::Client

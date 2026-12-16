@@ -1,0 +1,172 @@
+#pragma once
+
+// Ordered capture of keyboard, mouse and gamepad body intent (body-controller plan, input
+// parity).
+//
+// The GLFW callbacks and the gamepad poll feed device events here in the order they are
+// delivered, before any simulation tick exists. Each event updates the held and latched
+// actions at once, so an edge is created (and its Pending feedback reported) the moment
+// its press arrives, and a press and release that both land inside one tick still produce
+// a Down and an Up. Seal() then hands the next tick the current axes, pace, held bits, the
+// look summed since the previous seal (consumed once) and the oldest unsealed edges.
+//
+// Ownership follows the gameplay gate of the UI input router (Input::MakeGamepadGate):
+//
+//  * Presses arrive only while gameplay owns input; anything pressed while the gate is
+//    closed or the window is unfocused is dropped, never buffered, so it cannot replay.
+//  * When the gate revision changes, the gate closes or focus is lost, every control is
+//    released exactly once: held and latched actions clear, hold verbs whose Down already
+//    left in a sealed intent get one Up, and unsealed edges are withdrawn (the legacy
+//    one-shot queue is cleared on the same ownership change). Keys and buttons that are
+//    still physically down stay quarantined until a fresh press; their repeats and
+//    releases are ignored.
+//  * A rebind releases the keyboard; a pad disconnect releases the pad. Neither withdraws
+//    edges that were already captured.
+//
+// Capacity excess is refused visibly (Refused feedback, EdgeReason::Overflow); nothing is
+// evicted. Photo, codex, farming and screen dismissal stay with their local owners: those
+// actions have no body meaning, and Hands-channel verbs are not emitted in photo mode.
+//
+// Live dispatch of the sealed intent is not wired here.
+
+#include "input/GamepadInput.h"
+#include "luminumbra_common/body/BodyIntent.h"
+#include "player/BodyBindings.h"
+#include "player/InputActions.h"
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <deque>
+#include <optional>
+#include <vector>
+
+namespace Luminumbra::Client {
+
+enum class BodyCaptureFeedbackKind : std::uint8_t {
+    Pending = 1,   // an edge was captured and waits for a tick
+    Released = 2,  // a hold ended; its Up edge was captured
+    Refused = 3,   // a press could not become an edge (reason says why)
+    Withdrawn = 4, // an unsealed edge was dropped by an ownership change
+};
+
+struct BodyCaptureFeedback {
+    BodyCaptureFeedbackKind kind = BodyCaptureFeedbackKind::Pending;
+    InputAction action = InputAction::Count;
+    std::uint32_t sequence = 0; // edge sequence, 0 when refused
+    luminumbra::body::EdgeReason reason = luminumbra::body::EdgeReason::None;
+
+    friend bool operator==(const BodyCaptureFeedback&, const BodyCaptureFeedback&) = default;
+};
+
+// Identity fields a sealed intent is stamped with. Supplied by the host at seal time.
+struct BodyIntentHeader {
+    std::uint32_t session_epoch = 0;
+    luminumbra::body::BodyKey key;
+    std::uint32_t control_epoch = 0;
+    std::uint64_t tick = 0;
+    std::uint32_t command_sequence = 0;
+};
+
+class BodyCapture {
+public:
+    using KeyMap = std::array<int, kInputActionCount>;
+
+    explicit BodyCapture(BodyBindingConfig config = {});
+
+    // The compiled default keyboard keys (InputActionDef::default_key).
+    [[nodiscard]] static KeyMap DefaultKeys();
+
+    // New keyboard bindings. Releases every keyboard-held action once.
+    void Rebind(const KeyMap& keys);
+
+    // Payload the host supplies for targeted verbs.
+    void SetTarget(std::optional<luminumbra::body::BodyKey> target,
+                   std::optional<std::uint32_t> seat);
+    void SetPhotoMode(bool photo_mode);
+
+    // GLFW key and mouse button events (GLFW_PRESS, GLFW_RELEASE, GLFW_REPEAT).
+    void OnKey(int key, int action);
+    void OnMouseButton(int button, int action);
+    // Mouse motion in pixels: +dx right, +dy up.
+    void OnLook(double dx, double dy);
+    void OnFocus(bool focused);
+    void OnGate(const Input::GamepadGate& gate);
+    // One gamepad poll and the seconds it covers (for right-stick look).
+    void OnGamepadFrame(const Input::GamepadFrame& frame, double seconds);
+
+    // The intent for the next tick. Edges beyond kMaxNewEdgesPerCommand stay queued for the
+    // following seal, in order.
+    [[nodiscard]] luminumbra::body::BodyIntentV1 Seal(const BodyIntentHeader& header);
+
+    // Feedback accumulated since the last call, in capture order.
+    [[nodiscard]] std::vector<BodyCaptureFeedback> TakeFeedback();
+
+    [[nodiscard]] const BodyActionSet& Active() const {
+        return m_active;
+    }
+    [[nodiscard]] std::size_t QueuedEdges() const {
+        return m_queue.size();
+    }
+    [[nodiscard]] bool Open() const {
+        return m_focused && m_gate.gameplay_allowed;
+    }
+    [[nodiscard]] std::size_t PaceLevel() const {
+        return m_paceLevel;
+    }
+
+private:
+    enum class Scope : std::uint8_t {
+        All,
+        Keyboard,
+        Pad
+    };
+
+    struct Queued {
+        luminumbra::body::BodyEdge edge;
+        InputAction action = InputAction::Count;
+    };
+
+    [[nodiscard]] BodyActionSet KeyboardHeld() const;
+    [[nodiscard]] BodyActionSet MouseHeld() const;
+    [[nodiscard]] BodyMotion Motion(const BodyActionSet& active) const;
+    void Update(const BodyActionSet& pressed);
+    void EmitDown(InputAction action, const BodyMotion& motion);
+    void EmitUp(InputAction action, const BodyMotion& motion);
+    void Neutralize(Scope scope, bool withdraw);
+    void Feedback(BodyCaptureFeedbackKind kind,
+                  InputAction action,
+                  std::uint32_t sequence,
+                  luminumbra::body::EdgeReason reason = luminumbra::body::EdgeReason::None);
+
+    BodyBindingConfig m_config;
+    KeyMap m_keys{};
+    std::optional<luminumbra::body::BodyKey> m_target;
+    std::optional<std::uint32_t> m_seat;
+    bool m_photoMode = false;
+
+    std::vector<int> m_downKeys;    // keys pressed while open and not yet released
+    std::vector<int> m_downButtons; // mouse buttons, likewise
+    BodyActionSet m_padHeld;
+    float m_stickX = 0.0f;
+    float m_stickY = 0.0f;
+    float m_lean = 0.0f;
+
+    BodyToggleLatch m_latch;
+    BodyActionSet m_active;
+    BodyActionSet m_open; // hold verbs with a Down and no Up yet
+    std::size_t m_paceLevel = kBodyDefaultPaceLevel;
+    BodyLookAccumulator m_look;
+
+    std::deque<Queued> m_queue;
+    std::uint32_t m_nextSequence = 1;
+    std::optional<std::uint32_t> m_lastDown; // newest non-control Down, for cancel
+
+    bool m_focused = true;
+    Input::GamepadGate m_gate;
+    bool m_haveGate = false;
+
+    std::vector<BodyCaptureFeedback> m_feedback;
+};
+
+} // namespace Luminumbra::Client

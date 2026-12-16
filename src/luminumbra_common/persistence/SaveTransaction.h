@@ -353,6 +353,7 @@ private:
     CreatedWorldArtifacts* m_artifacts = nullptr;
     State m_state = State::Idle;
     SnapshotIndex m_previous;
+    std::uint64_t m_plantCursor = 1;
     std::uint64_t m_txn_id = 0;
     std::uint64_t m_new_generation = 0;
     std::vector<Entry> m_entries;

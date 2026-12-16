@@ -1,0 +1,5 @@
+{
+  "schema": 1,
+  "full_tree_inputs": "21026b752de0ce156567ebd7bdb2612a4c6ceefcd9ee4434dc2635e17467578f",
+  "reason": "Plant v2 changes test CMake and shared headers, which select the full tree. The pairs beyond CI's per-run limit are not analyzed under the strict flags. The branch was built and its affected suites passed before the last merge of devel."
+}

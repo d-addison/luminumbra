@@ -1,4 +1,5 @@
 #include "../fixtures/TerrainFixtureParams.h"
+#include "../support/IndexedSaveFixture.h"
 #include "../support/UniqueTempPath.h"
 #include "luminumbra_common/ai/CircadianSystem.h"
 #include "luminumbra_common/ai/CreatureBrainSystem.h"
@@ -22,6 +23,7 @@
 #include "luminumbra_common/components/ThirstComponents.h"
 #include "luminumbra_common/core/JobSystem.h"
 #include "luminumbra_common/persistence/PlantPersistence.h"
+#include "luminumbra_common/persistence/SaveTransaction.h"
 #include "luminumbra_common/persistence/SavedInputFile.h"
 #include "luminumbra_common/persistence/SavedInputLimits.h"
 #include "luminumbra_common/persistence/WorldSaveService.h"
@@ -652,8 +654,21 @@ using Luminumbra::world::RegionKey;
 namespace W = Luminumbra::world;
 namespace P = Luminumbra::Persistence;
 
-entt::entity Plant(entt::registry& registry, float x) {
+entt::entity Plant(entt::registry& registry, float x, std::uint64_t supplied = 0) {
     const auto entity = registry.create();
+    if (supplied)
+        registry.emplace<C::SimulationIdentityComponent>(entity, supplied);
+    else if (!registry.ctx().contains<F::PlantIdentitySource>()) {
+        auto& ledger = registry.ctx().emplace<W::ActiveRegionLedger>();
+        registry.ctx().emplace<F::PlantIdentitySource>(&ledger);
+    }
+    if (!supplied && registry.ctx().contains<W::ActiveRegionLedger>()) {
+        const auto allocated = Luminumbra::simulation::AllocateSimulationIdentity(
+            registry.ctx().get<W::ActiveRegionLedger>());
+        if (!allocated.has_value())
+            throw std::runtime_error("plant identity allocation refused");
+        registry.emplace<C::SimulationIdentityComponent>(entity, *allocated);
+    }
     registry.emplace<C::PlantTag>(entity);
     registry.emplace<C::TransformComponent>(entity).position = {x, 0.0f, 0.0f};
     registry.emplace<C::PlantGenomeComponent>(entity).genes.fill(0.4f);
@@ -667,7 +682,7 @@ entt::entity Plant(entt::registry& registry, float x) {
 
 std::string PlantBytes(const entt::registry& registry) {
     return Luminumbra::Ecs::SerializeEntityRegistrySnapshotJson(
-        F::BuildPlantEntitySnapshot(registry, true));
+        F::BuildPlantEntitySnapshot(registry));
 }
 
 void AddCounters(entt::registry& registry, entt::entity entity) {
@@ -1059,9 +1074,10 @@ TEST(RegionConsumerGate, FrozenRegionDigestIncludesExactWaterDebtAndEmptyDebtKee
             (void)ledger.schedule(clock, std::nullopt, pressure);
         }
         ASSERT_EQ(ledger.records().at(owner).state, W::RegionState::Reduced);
-        nlohmann::json metadata{{"container_version", P::WorldSaveService::kContainerVersion},
+        nlohmann::json metadata{{"container_version", P::WorldSaveService::kIndexedMetadataVersion},
+                                {"snapshotFormat", 1},
                                 {"terrainGenerationRevision", 1},
-                                {"authorityRulesRevision", 19}};
+                                {"authorityRulesRevision", 20}};
         clock.write_metadata(metadata);
         ASSERT_TRUE(P::WorldSaveService::save_metadata_and_active_regions(
             metadata.dump(), ledger, directory));
@@ -1228,6 +1244,7 @@ TEST(RegionConsumerGate, MembershipIsLazyAndReusesCallerScratch) {
 void Identify(entt::registry& registry, entt::entity entity, std::uint64_t id) {
     const auto owner =
         W::ActiveRegionLedger::region_at(registry.get<C::TransformComponent>(entity).position);
+    registry.emplace_or_replace<C::SimulationIdentityComponent>(entity, id);
     registry.emplace<C::PlantRegionComponent>(entity, id, owner.x, owner.z, std::uint64_t{0});
 }
 
@@ -1253,11 +1270,20 @@ bool OpenLedger(W::GameSession& session,
     std::filesystem::create_directories(directory);
     nlohmann::json metadata{{"container_version", P::WorldSaveService::kContainerVersion},
                             {"terrainGenerationRevision", 1},
-                            {"authorityRulesRevision", 19}};
+                            {"authorityRulesRevision", 20}};
     W::WorldClock{}.write_metadata(metadata);
-    return P::WorldSaveService::save_metadata_and_active_regions(
-               metadata.dump(), ledger, directory) &&
-           session.LoadWorldStateFrom(directory);
+    {
+        P::WorldSaveService::SaveFactsScope facts(directory);
+        P::SaveTransaction transaction(
+            directory, ledger.tick(), {}, &P::WorldSaveService::member_digest);
+        if (!transaction.begin(nullptr) ||
+            !P::WorldSaveService::save_metadata_and_active_regions(
+                metadata.dump(), ledger, directory) ||
+            !P::WorldSaveService::finalize_indexed_envelope(directory, nullptr) ||
+            !transaction.commit(nullptr))
+            return false;
+    }
+    return session.LoadWorldStateFrom(directory);
 }
 
 TEST(RegionConsumerGate, IdentifiedAnnualAndPerennialReseedPassPersistentSnapshotAdmission) {
@@ -1275,13 +1301,13 @@ TEST(RegionConsumerGate, IdentifiedAnnualAndPerennialReseedPassPersistentSnapsho
         W::GameSession session;
         ASSERT_TRUE(OpenLedger(session, jobs, directory / "input", ledger));
         auto& registry = session.GetRegistry();
-        const auto parent = Plant(registry, 100.0f);
+        const auto parent = Plant(registry, 100.0f, parent_id);
         registry.get<C::TransformComponent>(parent).position.z = 100.0f;
         Identify(registry, parent, parent_id);
         Ripen(registry, parent, perennial);
         ASSERT_EQ(session.TickSimulation(session.GetSimulationClock().fixed_dt()), 1u);
         ASSERT_FALSE(session.GetRegionSchedulerFault().has_value());
-        const auto snapshot = F::BuildPlantEntitySnapshot(registry, true);
+        const auto snapshot = F::BuildPlantEntitySnapshot(registry);
         std::string error;
         ASSERT_TRUE(
             F::ValidatePlantEntitySnapshot(snapshot, session.GetActiveRegionLedger(), {}, error))
@@ -1304,7 +1330,7 @@ TEST(RegionConsumerGate, IdentifiedAnnualAndPerennialReseedPassPersistentSnapsho
             }
         }
         EXPECT_TRUE(found_child);
-        EXPECT_TRUE(F::HasPersistentPlantIdentity(registry));
+        EXPECT_EQ(registry.view<C::SimulationIdentityComponent>().size(), snapshot.entities.size());
     }
 }
 
@@ -1318,7 +1344,7 @@ TEST(RegionConsumerGate, PersistedRosterIgnoresHandleHistoryForCrossesAndBirths)
         Identify(source, entity, id);
         Ripen(source, entity, true);
     }
-    auto snapshot = F::BuildPlantEntitySnapshot(source, true);
+    auto snapshot = F::BuildPlantEntitySnapshot(source, 31);
     W::GameSession first, second;
     ASSERT_TRUE(F::ApplyPlantEntitySnapshot(first.GetRegistry(), snapshot));
     auto& other = second.GetRegistry();
@@ -1353,23 +1379,19 @@ TEST(RegionConsumerGate, PersistedRosterIgnoresHandleHistoryForCrossesAndBirths)
     }
     EXPECT_EQ(PlantBytes(first.GetRegistry()), PlantBytes(other));
     for (auto* registry : {&first.GetRegistry(), &other}) {
-        W::ActiveRegionLedger ledger;
-        std::uint64_t id = 0;
-        for (std::uint64_t reserved = 0; reserved < 30; ++reserved) {
-            ASSERT_TRUE(ledger.allocate_persistent_id(id));
-        }
-        const auto allocate = [&ledger](std::uint64_t& child_id) {
-            return ledger.allocate_persistent_id(child_id);
-        };
+        std::vector<std::uint64_t> scratch;
+        auto& ledger = *registry->ctx().get<F::PlantIdentitySource>().ledger;
         const std::array<RegionKey, 1> due{{{0, 0}}};
-        EXPECT_EQ(F::RunCropLifecycleOnTick(*registry,
-                                            std::uint64_t{1},
-                                            std::uint64_t{0},
-                                            RegionConsumerGate(*registry, due),
-                                            allocate)
+        EXPECT_EQ(F::RunCropLifecycleOnTick(
+                      *registry,
+                      std::uint64_t{1},
+                      std::uint64_t{0},
+                      RegionConsumerGate(
+                          *registry, due, scratch, RegionConsumerGate::PlantIdentity::Simulation),
+                      ledger)
                       .reseeded,
                   3);
-        EXPECT_TRUE(F::ValidatePlantEntitySnapshot(F::BuildPlantEntitySnapshot(*registry, true)));
+        EXPECT_TRUE(F::ValidatePlantEntitySnapshot(F::BuildPlantEntitySnapshot(*registry)));
     }
     EXPECT_EQ(PlantBytes(first.GetRegistry()), PlantBytes(other));
     EXPECT_EQ(first.ComputePlantSubHash(), second.ComputePlantSubHash());
@@ -1476,7 +1498,7 @@ TEST(RegionConsumerGate, SessionLatchesExhaustedSharedAllocatorWithoutReseeding)
         W::GameSession session;
         ASSERT_TRUE(OpenLedger(session, jobs, temporary.Path().parent_path(), ledger));
         auto& registry = session.GetRegistry();
-        const auto parent = Plant(registry, 100.0f);
+        const auto parent = Plant(registry, 100.0f, id);
         registry.get<C::TransformComponent>(parent).position.z = 100.0f;
         Identify(registry, parent, id);
         Ripen(registry, parent, perennial);
@@ -1531,7 +1553,7 @@ TEST(RegionConsumerGate, GrowthAdmissionPreservesDeniedStateAndSkipsSampling) {
             entt::registry registry;
             const auto admitted = Plant(registry, 100.0f);
             const auto denied = Plant(registry, 513.0f);
-            registry.emplace<C::PlantTag>(registry.create());
+            const auto incomplete = registry.create();
             for (int index = 0; index < 10; ++index) {
                 (void)registry.create();
             }
@@ -1543,6 +1565,9 @@ TEST(RegionConsumerGate, GrowthAdmissionPreservesDeniedStateAndSkipsSampling) {
             }
             registry.get<C::PlantGrowthComponent>(denied).tended = 20;
             const auto before = PlantBytes(registry);
+            // The incomplete participant belongs in the growth query only.
+            // Persistence rejects a tag without an identity and components.
+            registry.emplace<C::PlantTag>(incomplete);
             std::uint32_t samples = 0;
             const auto sample = [&samples](const auto&) {
                 ++samples;
@@ -1566,8 +1591,12 @@ TEST(RegionConsumerGate, GrowthAdmissionPreservesDeniedStateAndSkipsSampling) {
             if (persistent) {
                 EXPECT_EQ(registry.get<C::PlantRegionComponent>(denied).region_stamp, 0u);
             }
+            ASSERT_TRUE(registry.all_of<C::PlantTag>(incomplete));
+            EXPECT_FALSE(registry.any_of<C::PlantGrowthComponent>(incomplete));
             if (empty_due) {
+                registry.remove<C::PlantTag>(incomplete);
                 EXPECT_EQ(PlantBytes(registry), before);
+                registry.emplace<C::PlantTag>(incomplete);
             }
             EXPECT_EQ(F::RunPlantGrowthSystemOnTick(registry, std::uint64_t{6}, sample).updated, 2);
         }
@@ -4424,17 +4453,10 @@ std::map<std::string, std::string> RetirementSaveBytes(const std::filesystem::pa
             EXPECT_TRUE(
                 input.read(payload, Luminumbra::Persistence::SavedInputLimits::kPlantFileBytes));
             const auto relative = entry.path().lexically_relative(root).generic_string();
-            if (relative == "world_info.json") {
-                // Each session stamps its own wall-clock creation second; sessions
-                // created across a second boundary must still compare equal.
-                auto info = nlohmann::json::parse(payload);
-                EXPECT_TRUE(info.contains("creationTime"));
-                info.erase("creationTime");
-                payload = info.dump(4);
-            }
             bytes.emplace(relative, std::move(payload));
         }
     }
+    EXPECT_TRUE(Luminumbra::Test::MaskIndexedCreationTime(bytes));
     return bytes;
 }
 

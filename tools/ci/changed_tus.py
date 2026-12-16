@@ -35,6 +35,10 @@ _SPEC.loader.exec_module(_DEPS)
 _PATH_SPEC = importlib.util.spec_from_file_location("_changed_tus_paths", ROOT / "tools/ci/ci_paths.py")
 _PATHS = importlib.util.module_from_spec(_PATH_SPEC)
 _PATH_SPEC.loader.exec_module(_PATHS)
+_TIDY_SPEC = importlib.util.spec_from_file_location("_changed_tus_tidy", ROOT / "tools/ci/check_tidy_suppressions.py")
+_TIDY = importlib.util.module_from_spec(_TIDY_SPEC)
+_TIDY_SPEC.loader.exec_module(_TIDY)
+TIDY_POLICY_FILES = (".clang-tidy", "scripts/tidy.sh", "tools/ci/check_tidy_suppressions.py")
 SOURCE_SUFFIXES = {".c", ".cc", ".cpp", ".cxx"}
 HEADER_SUFFIXES = {".h", ".hh", ".hpp", ".hxx", ".inl", ".ipp", ".inc"}
 # Total GCC + Clang variants after union/target expansion. At 60 CPU-s per
@@ -1210,29 +1214,9 @@ def profile_diagnostics(result, entry: dict, profile: str, root: Path,
     return records, errors, unknown_error or (fatal_errors and bool(errors))
 
 
-def gate_config(root: Path, source: Path) -> dict:
-    """Read the literal curated configuration; never evaluate shell code."""
-    text = (root / "scripts/tidy.sh").read_text(encoding="utf-8")
-    checks = re.findall(r'^gate_checks(?:\+)?="([^"\n]*)"$', text, re.M)
-    if not checks or checks[0] != "-*":
-        raise SelectionError("cannot read curated tidy checks")
-    tracked = re.search(r"^tracked_global_tus=\((.*?)^\)", text, re.M | re.S)
-    exception = re.search(r'^tracked_global_gate_checks="\$gate_checks([^"\n]*)"$', text, re.M)
-    if not tracked or not exception:
-        raise SelectionError("cannot read curated tidy configuration")
-    check_string = "".join(checks)
-    names = re.findall(r'^\s*"([^"\n]+)"\s*$', tracked[1], re.M)
-    is_tracked = source.relative_to(root).as_posix() in names
-    if is_tracked:
-        check_string += exception[1]
-    variable = "tracked_global_gate_config" if is_tracked else "gate_config"
-    match = re.search(r"^" + variable + r"='(.*?)'\n", text, re.M | re.S)
-    if not match:
-        raise SelectionError("cannot read curated tidy configuration")
-    placeholder = "'\"$tracked_global_gate_checks\"'" if is_tracked else "'\"$gate_checks\"'"
-    config = match[1].replace(placeholder, check_string)
+def gate_config(root: Path) -> dict:
     try:
-        return json.loads(config)
+        return _TIDY.gate_config(root)
     except ValueError as error:
         raise SelectionError("unsupported curated tidy configuration") from error
 
@@ -1320,7 +1304,7 @@ def run_checks(args, root: Path, selected: list[dict], build_dir: Path) -> list[
                              f"--config-file={config}", str(entry["file"])]]
                 if args.also_ci_gate and ci_gate_file(root, entry["file"]):
                     commands.append([tidy, "-quiet", "-p", str(directory),
-                                     "--config=" + json.dumps(gate_config(root, entry["file"])),
+                                     "--config=" + json.dumps(gate_config(root)),
                                      str(entry["file"])])
                 output = []
                 for command in commands:
@@ -1472,9 +1456,10 @@ def ci_cache_key(root: Path, entries: list[dict], tracked: list[Path]) -> str:
     for path in sorted(tracked):
         relative = path.relative_to(root)
         if (path.name in {"CMakeLists.txt", "CMakePresets.json", ".clang-tidy"}
+                or relative.as_posix() in TIDY_POLICY_FILES
                 or path.suffix == ".cmake" or relative.parts[0] in {"cmake", "deps", "vcpkg"}
                 or relative.as_posix() in {"tools/ci/changed_tus.py", "tools/ci/deps-lock.json",
-                                           "scripts/tidy.sh", "scripts/tidy_cache.py"}):
+                                           "scripts/tidy_cache.py"}):
             inputs[relative.as_posix()] = hashlib.sha256(path.read_bytes()).hexdigest()
     data = {"configuration": "Linux Release; Diligent OFF; warnings ON",
             "warning_profile": "msvc-approx; fatal for helper targets; other targets use database flags; no calibration",
@@ -1711,7 +1696,7 @@ def _ci_checks(args, root: Path) -> int:
         }
         fingerprint_data = {"commands": commands, "tidy_policy": {
             name: hashlib.sha256(checked_resolve(root / name).read_bytes()).hexdigest()
-            for name in (".clang-tidy", "scripts/tidy.sh")}}
+            for name in TIDY_POLICY_FILES}}
         report["command_fingerprint"] = hashlib.sha256(
             json.dumps(fingerprint_data, sort_keys=True).encode()).hexdigest()
         report["cache_namespace"] = ci_cache_key(root, gcc, tracked)

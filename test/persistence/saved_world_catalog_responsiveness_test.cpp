@@ -79,7 +79,6 @@ void WriteBytes(const fs::path& path, const std::string& bytes) {
 // Re-seal one single-record region from its raw lod-0 stream, deliberately bypassing
 // payload admission so a matching fingerprint cannot hide an inspection regression.
 void IndexSingleRecordRegion(const fs::path& save, int rx, int rz) {
-    namespace P = Luminumbra::Persistence;
     const auto raw = ReadBytes(WorldSaveService::region_file_path(save, rx, rz));
     ASSERT_GT(raw.size(), 26u);
     ASSERT_EQ(static_cast<unsigned char>(raw[6]), 1u);
@@ -87,26 +86,8 @@ void IndexSingleRecordRegion(const fs::path& save, int rx, int rz) {
     ASSERT_EQ(static_cast<unsigned char>(raw[16]), 0u);
     // Omit the 8-byte file header and the record's lod byte, as the index requires.
     const auto stream = raw.substr(8, 8) + raw.substr(17);
-    P::SnapshotIndex index;
-    ASSERT_TRUE(P::read_snapshot_index(save, index, nullptr));
     const auto path = "chunks/region/r." + std::to_string(rx) + "." + std::to_string(rz) + ".lmr";
-    const P::SnapshotMember replacement{.path = path,
-                                        .cls = P::MemberClass::Authoritative,
-                                        .present = true,
-                                        .bytes = static_cast<std::uint64_t>(stream.size()),
-                                        .fnv64 = P::fnv1a64_bytes(stream.data(), stream.size()),
-                                        .generation = index.generation};
-    const auto member = std::find_if(
-        index.members.begin(), index.members.end(), [&](const auto& m) { return m.path == path; });
-    if (member == index.members.end())
-        index.members.push_back(replacement);
-    else
-        *member = replacement;
-    std::sort(index.members.begin(), index.members.end(), [](const auto& lhs, const auto& rhs) {
-        return lhs.path < rhs.path;
-    });
-    ASSERT_NO_FATAL_FAILURE(
-        WriteBytes(P::snapshot_index_path(save), P::encode_snapshot_index(index)));
+    ASSERT_TRUE(Luminumbra::Test::SetFixtureDigest(save, path, stream));
 }
 
 std::map<fs::path, std::string> SavedBytes(const fs::path& directory) {
@@ -154,7 +135,7 @@ TEST_F(SavedWorldCatalogResponsiveness, IndexedCatalogNeverDecodesColdChunksOrCh
     const auto root = NewRoot("indexed");
     const auto report = WriteSyntheticSave(Spec("catalog-indexed", chunks), root);
     ASSERT_TRUE(report.ok) << report.error;
-    ASSERT_TRUE(Luminumbra::Test::PublishIndexedSave(report.save_dir, [] { return true; }));
+    ASSERT_TRUE(Luminumbra::Persistence::snapshot_index_exists(report.save_dir));
     const auto bytes = SavedBytes(report.save_dir);
 
     // Replace the exact-record cache entries at every id with different bytes. This makes
@@ -209,7 +190,7 @@ TEST_F(SavedWorldCatalogResponsiveness, IndexedCatalogRefusesMisplacedAndCrossRe
         const auto root = NewRoot("header_identity");
         const auto report = WriteSyntheticSave(Spec("fixture", 1), root);
         ASSERT_TRUE(report.ok) << report.error;
-        ASSERT_TRUE(Luminumbra::Test::PublishIndexedSave(report.save_dir, [] { return true; }));
+        ASSERT_TRUE(Luminumbra::Persistence::snapshot_index_exists(report.save_dir));
         const auto region = WorldSaveService::region_file_path(report.save_dir, 0, 0);
         auto raw = ReadBytes(region);
         ASSERT_GT(raw.size(), 26u);
@@ -248,7 +229,7 @@ TEST_F(SavedWorldCatalogResponsiveness,
     const auto root = NewRoot("unverified_payload");
     const auto report = WriteSyntheticSave(Spec("fixture", 1), root);
     ASSERT_TRUE(report.ok) << report.error;
-    ASSERT_TRUE(Luminumbra::Test::PublishIndexedSave(report.save_dir, [] { return true; }));
+    ASSERT_TRUE(Luminumbra::Persistence::snapshot_index_exists(report.save_dir));
     const auto region = WorldSaveService::region_file_path(report.save_dir, 0, 0);
     auto raw = ReadBytes(region);
     ASSERT_GT(raw.size(), 28u);
@@ -300,7 +281,7 @@ TEST_F(SavedWorldCatalogResponsiveness, CatalogKeepsCompleteLoadAndWriterRefusal
     const auto root = NewRoot("refusal_reasons");
     const auto report = WriteSyntheticSave(Spec("fixture", 1), root);
     ASSERT_TRUE(report.ok) << report.error;
-    ASSERT_TRUE(Luminumbra::Test::PublishIndexedSave(report.save_dir, [] { return true; }));
+    ASSERT_TRUE(Luminumbra::Persistence::snapshot_index_exists(report.save_dir));
     const auto region = WorldSaveService::region_file_path(report.save_dir, 0, 0);
     const auto index_path = P::snapshot_index_path(report.save_dir);
     const auto original_region = ReadBytes(region);
@@ -382,7 +363,7 @@ TEST_F(SavedWorldCatalogResponsiveness, IndexedCatalogStillValidatesUnhashedFarL
     const auto root = NewRoot("far_payload");
     const auto report = WriteSyntheticSave(Spec("fixture", 1), root);
     ASSERT_TRUE(report.ok) << report.error;
-    ASSERT_TRUE(Luminumbra::Test::PublishIndexedSave(report.save_dir, [] { return true; }));
+    ASSERT_TRUE(Luminumbra::Persistence::snapshot_index_exists(report.save_dir));
     const auto region = WorldSaveService::region_file_path(report.save_dir, 0, 0);
     const WorldSaveService::ContainerRecord far{
         .id = W::FarLodStore::tile_record_id(W::FarLodTier::F1, 0, 0),
@@ -408,6 +389,7 @@ TEST_F(SavedWorldCatalogResponsiveness, CatalogAdmissionHandlesMissingPartialAnd
     EXPECT_FALSE(payloads_verified);
     const auto report = WriteSyntheticSave(Spec("fixture", 1), root);
     ASSERT_TRUE(report.ok) << report.error;
+    ASSERT_TRUE(Luminumbra::Test::MakePreIndexFixture(report.save_dir));
     for (const bool indexed : {false, true}) {
         if (indexed) {
             ASSERT_TRUE(Luminumbra::Test::PublishIndexedSave(report.save_dir, [] { return true; }));

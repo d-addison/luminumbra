@@ -8,6 +8,7 @@
 #include "audio/IAudioManager.h"
 #include "core/Log.h"
 #include "core/RuntimeScenarioConfig.h"
+#include "core/StrictNumeric.h"
 #include "luminumbra_common/components/CoreComponents.h"
 #include "luminumbra_common/components/CreatureComponents.h"
 #include "luminumbra_common/components/PlantComponents.h"
@@ -1192,18 +1193,14 @@ void DrawSettingsContents(ClientAppContext& app,
             if (us.resolution == resos[i])
                 rcur = i;
         if (ImGui::Combo("Resolution", &rcur, resos, 6) && rcur >= 0) {
-            us.resolution = resos[rcur];
-            const std::string& r = us.resolution;
-            const auto xp = r.find('x');
-            if (xp != std::string::npos) {
-                const int rw = std::atoi(r.substr(0, xp).c_str());
-                const int rh = std::atoi(r.substr(xp + 1).c_str());
-                if (rw > 0 && rh > 0) {
-                    windowState.windowedWidth = rw;
-                    windowState.windowedHeight = rh;
-                    if (us.window_mode == "windowed" && !windowState.capture_pinned)
-                        glfwSetWindowSize(window, rw, rh);
-                }
+            int width = 0;
+            int height = 0;
+            if (Core::ParseResolution(resos[rcur], width, height)) {
+                us.resolution = resos[rcur];
+                windowState.windowedWidth = width;
+                windowState.windowedHeight = height;
+                if (us.window_mode == "windowed" && !windowState.capture_pinned)
+                    glfwSetWindowSize(window, width, height);
             }
         }
     }

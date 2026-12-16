@@ -14,6 +14,7 @@ set(CLIENT_INTERNAL_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/app/PhotoEnvironment.h
     ${CMAKE_CURRENT_LIST_DIR}/app/FrameAudio.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/GameAssets.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/app/BodyKit.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/WorldContentKit.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/UiInputService.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/UiInputRouter.cpp
@@ -57,6 +58,8 @@ set(CLIENT_INTERNAL_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/input/GlfwGamepadBackend.cpp
 
     # Player
+    ${CMAKE_CURRENT_LIST_DIR}/player/BodyBindings.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/player/BodyCapture.cpp
     ${CMAKE_CURRENT_LIST_DIR}/player/PlayerController.cpp
 
     # Rendering
@@ -104,8 +107,11 @@ set(CLIENT_INTERNAL_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/ResourceStorage.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/GraphicsDevice.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/ImGuiBackend.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/InspectorImage.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/PreviewImage.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/Compute.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/Ui.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/UiPrograms.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/DrawResources.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/WaterfallDetect.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/RenderSystem.cpp
@@ -163,18 +169,9 @@ set(CLIENT_INTERNAL_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/ui/core/UIDataStream.cpp
     ${CMAKE_CURRENT_LIST_DIR}/ui/core/UIHotReload.cpp
     ${CMAKE_CURRENT_LIST_DIR}/ui/core/UIStateManager.cpp
-    # RmlUi reference GL3 backend (vendored copy of the 6.1 renderer). It implements the
-    # layered/filter/clip-mask render API absent from the old renderer, so
-    # backdrop-filter / filter / box-shadow actually render. Compiled against the engine's
-    # own glad loader via RMLUI_GL3_CUSTOM_LOADER (set below) instead of its bundled glad.
+    # RmlUi callback glue. The GL implementation and embedded shaders live in the RHI.
     ${CMAKE_CURRENT_LIST_DIR}/ui/gl3/RmlUi_Renderer_GL3.cpp
 )
-
-# Route the vendored GL3 backend at the engine's glad (gl 4.6 core) instead of the glad 2.x
-# loader it bundles — two GL loaders in one link would collide. The custom-loader hook makes
-# RmlGL3::Initialize/Shutdown no-ops (the engine already owns the GL context + loader).
-set_source_files_properties(${CMAKE_CURRENT_LIST_DIR}/ui/gl3/RmlUi_Renderer_GL3.cpp
-    PROPERTIES COMPILE_DEFINITIONS "RMLUI_GL3_CUSTOM_LOADER=<glad/glad.h>")
 
 # QA scenario-harness sources (the luminumbra_client_qa static library).
 # ScenarioRunner{Drive,Capture}.cpp carry the scenario driving/capture hook
