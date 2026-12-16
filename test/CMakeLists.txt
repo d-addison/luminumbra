@@ -164,6 +164,9 @@ add_executable(asset_processor_round_trip_test
     tools/asset_processor_round_trip_test.cpp
     tools/alpha_cutoff_qualification_test.cpp
     tools/skeletal_asset_round_trip_test.cpp
+    authoring/BodyRootPath_test.cpp
+    rendering/BodyPalette_test.cpp
+    ../src/luminumbra_client/app/BodyKit.cpp
     "${ASSET_PROCESSOR_SOURCE}"
     "${CMAKE_CURRENT_SOURCE_DIR}/../tools/morph_asset_processor.cpp"
 )
@@ -218,6 +221,7 @@ add_executable(morph_asset_test
     tools/morph_asset_test.cpp
     "${ASSET_PROCESSOR_SOURCE}"
     "${CMAKE_CURRENT_SOURCE_DIR}/../tools/morph_asset_processor.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../src/luminumbra_common/animation/BodyRootPath.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/../src/luminumbra_common/animation/MorphMesh.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/../src/luminumbra_common/animation/RigCompanion.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/../src/luminumbra_common/core/FilesystemPath.cpp")

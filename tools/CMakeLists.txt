@@ -45,6 +45,7 @@ endif()
 add_executable(asset_processor
     asset_processor.cpp
     morph_asset_processor.cpp
+    "${CMAKE_SOURCE_DIR}/src/luminumbra_common/animation/BodyRootPath.cpp"
     "${CMAKE_SOURCE_DIR}/src/luminumbra_common/animation/MorphMesh.cpp"
     "${CMAKE_SOURCE_DIR}/src/luminumbra_common/animation/RigCompanion.cpp"
     "${CMAKE_SOURCE_DIR}/src/luminumbra_common/authoring/PrefabDigest.cpp"
