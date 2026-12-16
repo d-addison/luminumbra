@@ -1,4 +1,5 @@
 #include "SsaoPass.h"
+#include "../PerfLeverEnvironment.h"
 #include "core/Profiler.h"
 #include "rendering/rhi/DrawResources.h"
 
@@ -170,6 +171,7 @@ void SsaoPass::execute_ssao(const RenderContext& ctx) {
         {"gNormalMaterial", inputs.normal, Rhi::ViewDimension::Image2D, false, 1},
         {"u_noiseTexture", m_noise, Rhi::ViewDimension::Image2D, false, 2}};
     const auto& kernel = m_ssao.kernel;
+    const int fast_filter = PerformanceLevers().Enabled(PerfLever::SsaoFastFilter) ? 1 : 0;
     const Rhi::Parameter parameters[] = {
         {"u_farWorldLadder", ctx.far_world_ladder ? 1 : 0},
         {"u_gbufferInverseProjection", ctx.gbuffer_inverse_projection},
@@ -177,7 +179,8 @@ void SsaoPass::execute_ssao(const RenderContext& ctx) {
         {"u_screenSize", screen_size},
         {"u_sliceCount", quality == 2 ? 3 : 2},
         {"u_stepsPerSlice", quality == 2 ? 6 : 4},
-        {"u_radius", 0.8f}};
+        {"u_radius", 0.8f},
+        {"u_fastFilter", fast_filter}};
     const Rhi::Parameter legacy[] = {
         parameters[0],
         parameters[1],
@@ -214,7 +217,9 @@ void SsaoPass::execute_blur(const RenderContext& ctx) {
          m_registry->texture(upsample ? "ssao_half" : "ssao_raw")},
         {"gPosition", inputs.position},
         {"gDepth", inputs.shared.sampled_depth}};
+    // u_fastFilter leads so the box blur (1 parameter) and the upsample (all 4) share it.
     const Rhi::Parameter parameters[] = {
+        {"u_fastFilter", PerformanceLevers().Enabled(PerfLever::SsaoFastFilter) ? 1 : 0},
         {"u_farWorldLadder", ctx.far_world_ladder ? 1 : 0},
         {"u_gbufferInverseProjection", ctx.gbuffer_inverse_projection},
         {"u_halfTexel",
@@ -229,6 +234,6 @@ void SsaoPass::execute_blur(const RenderContext& ctx) {
          .state = Rhi::ClearColor{upsample, {}, upsample ? 1u : 0u},
          .binding_exit = Rhi::BindingExit::Keep,
          .textures = {textures, upsample ? 3u : 1u},
-         .parameters = {parameters, upsample ? 3u : 0u}});
+         .parameters = {parameters, upsample ? 4u : 1u}});
 }
 } // namespace Luminumbra::Rendering

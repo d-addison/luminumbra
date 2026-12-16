@@ -1,0 +1,47 @@
+{
+  "schema": 1,
+  "purpose": "Offline host shader tools. Build-only; never linked into the client, the server or any export.",
+  "archive_name": "<project>-<commit>.tar.gz",
+  "projects": [
+    {
+      "name": "glslang",
+      "version": "15.1.0",
+      "commit": "1062752a891c95b2bfeed9e356562d88f9df84ac",
+      "sha256": "46a05bba7675a3ab1912a0908183b9eee8daa06bb8047943bac54a6f0de2cfce",
+      "archive": "glslang-1062752a891c95b2bfeed9e356562d88f9df84ac.tar.gz",
+      "source_url": "https://codeload.github.com/KhronosGroup/glslang/tar.gz/1062752a891c95b2bfeed9e356562d88f9df84ac",
+      "extract_to": "glslang",
+      "retain": ["LICENSE.txt"]
+    },
+    {
+      "name": "SPIRV-Tools",
+      "version": "4d2f0b40bfe290dea6c6904dafdf7fd8328ba346",
+      "commit": "4d2f0b40bfe290dea6c6904dafdf7fd8328ba346",
+      "sha256": "41481a45441d92b2404aa06bdecbb0302f22636335be4e19023632c83fa89aa1",
+      "archive": "SPIRV-Tools-4d2f0b40bfe290dea6c6904dafdf7fd8328ba346.tar.gz",
+      "source_url": "https://codeload.github.com/KhronosGroup/SPIRV-Tools/tar.gz/4d2f0b40bfe290dea6c6904dafdf7fd8328ba346",
+      "extract_to": "glslang/External/spirv-tools",
+      "retain": ["LICENSE"]
+    },
+    {
+      "name": "SPIRV-Headers",
+      "version": "3f17b2af6784bfa2c5aa5dbb8e0e74a607dd8b3b",
+      "commit": "3f17b2af6784bfa2c5aa5dbb8e0e74a607dd8b3b",
+      "sha256": "2301e11e5c77213258d6863bf4e6c607a8c6431fa8336e98ac6a2131bd6284f8",
+      "archive": "SPIRV-Headers-3f17b2af6784bfa2c5aa5dbb8e0e74a607dd8b3b.tar.gz",
+      "source_url": "https://codeload.github.com/KhronosGroup/SPIRV-Headers/tar.gz/3f17b2af6784bfa2c5aa5dbb8e0e74a607dd8b3b",
+      "extract_to": "glslang/External/spirv-tools/external/spirv-headers",
+      "retain": ["LICENSE"]
+    },
+    {
+      "name": "SPIRV-Cross",
+      "version": "vulkan-sdk-1.4.304.0",
+      "commit": "ebe2aa0cd80f5eb5cd8a605da604cacf72205f3b",
+      "sha256": "ff848426a2eabfa0dfb5ee961440210f6cdec190883ed438ee7252ba595c9128",
+      "archive": "SPIRV-Cross-ebe2aa0cd80f5eb5cd8a605da604cacf72205f3b.tar.gz",
+      "source_url": "https://codeload.github.com/KhronosGroup/SPIRV-Cross/tar.gz/ebe2aa0cd80f5eb5cd8a605da604cacf72205f3b",
+      "extract_to": "spirv-cross",
+      "retain": ["LICENSE", "LICENSES/"]
+    }
+  ]
+}

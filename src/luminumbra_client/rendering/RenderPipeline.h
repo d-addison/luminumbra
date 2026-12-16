@@ -374,6 +374,11 @@ public:
         // CPU-submit-bound, so this localizes WHERE the CPU time goes — the GPU
         // pass-timer sum cannot. cpu_gbuffer includes chunks+props+farlod+foliage
         // geometry; cpu_static_prop is the static-mesh sub-cost within it.
+        double cpu_far_session_ms = 0.0; // before prepare_frame, including wait and pump
+        double cpu_far_wait_ms = 0.0;
+        double cpu_far_pump_ms = 0.0;
+        double cpu_far_submit_ms = 0.0; // inside G-buffer
+        std::size_t far_mdi_commands = 0, far_mdi_indices = 0;
         double cpu_prepare_ms = 0.0;     // snapshots + GPU resource mgmt + culling + farlod
         double cpu_shadow_ms = 0.0;      // shadow pass CPU submit
         double cpu_gbuffer_ms = 0.0;     // g-buffer pass CPU submit (chunks + props + geo)
@@ -1112,7 +1117,8 @@ public:
                        std::string&,
                        std::shared_ptr<World::FarWorldAuthorityProducer>&,
                        std::shared_ptr<const Systems::SHIELD_WorldSystem>&) = nullptr;
-        bool (*prepare)(void*) = nullptr;
+        // Refresh authority and report any required pre-copy worker drain.
+        bool (*prepare)(void*, bool& stream_wait_requested) = nullptr;
         void (*fence)(void*, bool) = nullptr;
         std::function<bool()> benchmark_warmup;
     };
@@ -1154,8 +1160,11 @@ public:
                                           : FarWorldSubmissionRefusal::IsolationSuppressed,
                 .coverage_settled = false};
     }
-    void set_far_world_submission(bool submit) {
+    // The horizon station validates every uploaded pair on its ON frame,
+    // before it requests the matching OFF replay.
+    void set_far_world_submission(bool submit, bool require_full_manifest = false) {
         m_far_world_submission = submit;
+        m_far_world_full_manifest = require_full_manifest;
     }
     // Same prepared frame; no frame increment, scheduler, live publication or epilogue.
     // TAAU reads frozen ON history into scratch; all entry state is restored.
@@ -1741,6 +1750,7 @@ private:
     FarWorldSelection m_frame_far_selection;
     std::uint64_t m_far_world_frame = 0;
     bool m_far_world_preview = false;
+    bool m_far_world_full_manifest = false;
     bool m_far_world_submission = true, m_far_world_advanced = false, m_far_world_paired = false;
     std::uint64_t m_far_world_epoch = 1;
     glm::mat4 m_far_world_pair_prev_view_proj{1.0f};
@@ -2229,6 +2239,7 @@ private:
     };
 
     HierarchicalCuller m_hierarchicalCuller;
+    std::uint64_t m_shadow_terrain_revision = 0;
     // Render-thread submissions are sequential; capacity follows visible residency.
     std::vector<const ChunkCullEntry*> m_visible_chunk_scratch;
 

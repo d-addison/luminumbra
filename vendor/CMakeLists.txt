@@ -122,6 +122,9 @@ FetchContent_MakeAvailable(soil2 miniaudio meshoptimizer luau spdlog imgui_src s
 # Only the linked interpreter/compiler and their dependencies enter the build.
 set_property(DIRECTORY "${luau_SOURCE_DIR}" PROPERTY EXCLUDE_FROM_ALL TRUE)
 
+# Offline host shader tools: build-only, hash-pinned inputs, off by default.
+include("${CMAKE_CURRENT_LIST_DIR}/../cmake/shader-tools.cmake")
+
 # RmlUi 6.1's bundled robin_hood header uses SIZE_MAX and fixed-width integer
 # types without including <cstdint>. Other standard-library implementations
 # expose them transitively, but UCRT64 does not.

@@ -145,14 +145,175 @@ def unique_object(items):
     return obj
 
 
+# These switches affect allocation, program link or world lifetime. Compare
+# independent v3 processes, never flip one mid-frame in the flat-lands probe.
+FLIGHT = (Path(__file__).parent / "fixtures/surface-flight.traversal").read_text(encoding="utf-8")
+LADDER_CLOCKS = ("cpu_far_session_ms", "cpu_far_wait_ms", "cpu_far_pump_ms",
+                 "cpu_far_submit_ms", "cpu_submit_ms", "present_ms", "gpu_frame_ms", "frame_wall_ms")
+LADDER_PASSES = ("gbuffer", "shadow", "lighting", "depth_blit_to_lighting", "cloud_dome",
+                 "cloud_composite", "ssao", "ssao_blur")
+MDI = "far_uniform_draws"
+MAPPED = "far_unmapped_geometry"
+REFERENCE = "far_flat_records"
+SINGLES = ("far_copy_wait", REFERENCE, "far_pool_split", "far_visibility", "shadow_reuse",
+           "ladder_sky_skip", "cloud_reuse", "ssao_fast_filter", "gpu_timer_poll", MDI, MAPPED)
+# A flat-record switch alone is a negative control under uniform submission.
+PAIRS = {name: ("", name) for name in SINGLES}
+PAIRS.update({
+    "mdi/flat": (MDI, MDI + "," + REFERENCE),
+    "mdi/pool": (MDI, MDI + ",far_pool_split"),
+    "mdi/storage": (MDI, MDI + "," + MAPPED),
+    "mdi/reference-storage": (MDI + "," + REFERENCE, MDI + "," + REFERENCE + "," + MAPPED),
+    "mdi/mapped-flat": (MDI + "," + MAPPED, MDI + "," + REFERENCE + "," + MAPPED),
+    "mdi/reference-vs-uniform": ("", MDI + "," + REFERENCE),
+})
+
+
+def ladder_order():
+    first = list(dict.fromkeys(arm for pair in PAIRS.values() for arm in pair))
+    return first + first[::-1]
+
+
+def distribution(values):
+    ordered = sorted(values)
+    return {"mean": fmean(ordered), **{
+        f"p{p}": ordered[math.ceil(len(values)*p/100)-1] for p in (50, 95, 99)}}
+
+
+def ladder_run(report, off, ticks):
+    require(report["schema"] == "luminumbra.render_benchmark.v3" and report["frames"] == ticks
+            and report["warmup_frames"] == 400, "expected full v3 flight with 400 warmup frames")
+    work = report["workload"]
+    require(work["script"] == FLIGHT and len(work["camera_samples"]) == work["actual_ticks"] == ticks,
+            "wrong traversal")
+    require((report["width"], report["height"], report["profile"]["name"]) ==
+            (3840, 1600, "quality"), "unexpected size or profile")
+    identity = [report[k] for k in ("gl_renderer", "width", "height", "profile", "settings",
+                                    "ssao_quality", "cloud_quality")] + [work["camera_samples"]]
+    expected = {"cli:--far-ladder-diagnostics": "true"}
+    if off:
+        expected["env:LUMIN_PERF_LEVERS_OFF"] = off
+    for key in ("active", "declared"):
+        require(report["debug_overrides"][key] == expected, f"expected {key} overrides {expected}")
+    samples = report["frame_samples"]
+    world = report["far_world"]["frames"]
+    measured = [f for f in report["far_budget"]["frames"] if f["timing_frame"] is not None]
+    require(len(samples) == len(world) == len(measured) == ticks, "missing flight frames")
+    clocks = {name: [] for name in LADDER_CLOCKS + LADDER_PASSES}
+    signatures = []
+    ordinary = []
+    per_tier = {}
+    target_serials = set()
+    meshing_waits = []
+    counters = dict(indices=0, draws=0, uploaded=0, unsettled=0, mdi_commands=0, mdi_indices=0)
+    for index, (row, state, budget) in enumerate(zip(samples, world, measured)):
+        require(row["frame"] == row["gpu_frame"] == state["frame"] == budget["timing_frame"]
+                == index + 400, "unpaired frame")
+        require(state["effective_mode"] == "ladder" and state["submission_refusal"] == "None"
+                and state["refusal"] == "None", "ladder refused")
+        require(not state["suppressed"] and state["source_error"] == state["capture_error"] == 0,
+                "suppressed ladder or source failure")
+        target_serials.add(state["target_serial"])
+        counters["unsettled"] += int(not state["coverage_settled"])
+        for name in LADDER_CLOCKS:
+            clocks[name].append(row[name])
+        for name in LADDER_PASSES:
+            timing = row["passes"][name]
+            require(timing["issued"] is True, f"unissued {name}")
+            clocks[name].append(timing["ms"])
+        require(all(finite(v[-1]) and v[-1] >= 0 for v in clocks.values()), "invalid timing")
+        if state["streaming"]["meshing_outstanding"]:
+            meshing_waits.append(row["cpu_far_wait_ms"])
+        if row["cpu_submit_ms"] < row["gpu_frame_ms"]:
+            ordinary.append(row["present_ms"])
+        tiers = tuple((t["tier"], t["draws"], t["indices"], t["work"]["uploaded"])
+                      for t in budget["tiers"])
+        require(tiers and all(t["draw_refusals"] == 0 for t in budget["tiers"]) and
+                all(type(x) is int and x >= 0 for tier in tiers for x in tier), "invalid tier work")
+        require(tuple(t[0] for t in tiers) == (1, 2, 3, 4, 5), "incomplete tier set")
+        signatures.append((state["target_serial"], state["serving_serial"], state["world_epoch"],
+                           state["serving_committed_generation"], state["coverage_settled"], tiers))
+        for tier, draws, indices, uploads in tiers:
+            total = per_tier.setdefault(tier, dict(draws=0, indices=0, uploaded=0))
+            total["draws"] += draws
+            total["indices"] += indices
+            total["uploaded"] += uploads
+        for column, name in enumerate(("draws", "indices", "uploaded"), 1):
+            counters[name] += sum(t[column] for t in tiers)
+        commands, indices = row["far_mdi_commands"], row["far_mdi_indices"]
+        require(type(commands) is int and type(indices) is int and commands >= 0
+                and indices >= 3 * commands and bool(commands) == bool(indices), "bad MDI counts")
+        counters["mdi_commands"] += commands
+        counters["mdi_indices"] += indices
+    require(counters["indices"] and bool(counters["mdi_commands"]) == (MDI in off.split(",")),
+            "no submitted indices or unexpected MDI participation")
+    stats = {k: distribution(v) for k, v in clocks.items()}
+    for name in ("sim_tick_ms", "streaming_ms", "render_frame_wall_ms"):
+        value = report["avg"][name]
+        require(finite(value) and value >= 0, f"invalid {name}")
+        stats[name] = {"mean": value}
+    stats.update(off=off, **counters, tiers=per_tier, target_serials=sorted(target_serials),
+                 meshing_frames=len(meshing_waits),
+                 wait_during_meshing_ms=distribution(meshing_waits) if meshing_waits else None,
+                 cpu_shorter_frames=len(ordinary),
+                 present_when_cpu_shorter_ms=distribution(ordinary) if ordinary else None)
+    return identity, stats, clocks, signatures
+
+
+def ladder_summary(reports, ticks=1800):
+    order = ladder_order()
+    runs, data = [], {}
+    identity = None
+    for i, report in enumerate(reports):
+        require(i < len(order), "extra arm")
+        off = order[i]
+        current, stats, clocks, signatures = ladder_run(report, off, ticks)
+        require(identity is None or identity == current, "different host, settings or camera path")
+        identity = current
+        runs.append(stats)
+        data.setdefault(off, []).append((clocks, signatures))
+    require(len(runs) == len(order), "incomplete mirror")
+    levers = {}
+    for name, (on, off) in PAIRS.items():
+        paired = list(zip(data[on], data[off]))
+        matches = [[i for i, (a, b) in enumerate(zip(left[1], right[1])) if a == b]
+                   for left, right in paired]
+        entry = dict(on=on, off=off, matched_frames=list(map(len, matches)))
+        for key in LADDER_CLOCKS + LADDER_PASSES:
+            deltas = [fmean(b[0][key]) - fmean(a[0][key]) for a, b in paired]
+            matched = [fmean(b[0][key][i] - a[0][key][i] for i in indices) if indices else None
+                       for (a, b), indices in zip(paired, matches)]
+            entry[key] = dict(delta=median(deltas), halves=deltas, matched=matched)
+        levers[name] = entry
+    return dict(schema="luminumbra.ladder_lever_deltas.v1", runs=runs, levers=levers,
+                method="off minus on, paired half means in ms/frame", refused={})
+
+
+def read_reports(directory):
+    for path in sorted(directory.glob("*/far-mdi.json")):
+        with path.open(encoding="utf-8") as stream:
+            yield json.load(stream, object_pairs_hook=unique_object)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("report", type=Path)
+    parser.add_argument("report", type=Path, nargs="?")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--ladder", action="store_true", help="directory of mirrored v3 arms")
+    mode.add_argument("--ladder-order", action="store_true", help="print the ordered off lists")
     args = parser.parse_args(argv)
+    if args.ladder_order:
+        print(json.dumps(ladder_order()))
+        return 0
+    if args.report is None:
+        parser.error("expected a report or ladder directory")
     try:
-        with args.report.open(encoding="utf-8") as source:
-            result = summarize(json.load(source, object_pairs_hook=unique_object))
-    except (ValueError, OSError, RecursionError) as error:
+        if args.ladder:
+            result = ladder_summary(read_reports(args.report))
+        else:
+            with args.report.open(encoding="utf-8") as source:
+                result = summarize(json.load(source, object_pairs_hook=unique_object))
+    except (ValueError, OSError, RecursionError, KeyError, TypeError) as error:
         print(f"Invalid timing report: {error}", file=sys.stderr)
         return 2
     print(json.dumps(result, indent=2, allow_nan=False))

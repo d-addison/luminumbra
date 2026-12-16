@@ -1,0 +1,38 @@
+{
+  "schema": "luminumbra.asset_kit.v2",
+  "kit_id": "salvage_props",
+  "material_version": 1,
+  "acoustic_version": 1,
+  "glbs": {
+    "near.glb": "a66396d1225fb5591a20b07809f17209d584954c2791b112deb2b4731c4f4873",
+    "far.glb": "12d00eecd66f60d22a8cad9fc3f1e3eb5b0fc343b7b671ed6a7db10d0be09cf0",
+    "readback.glb": "ba3506fc2d1efc44259f706bb06dc7c850e2e03192a6b4fd9119bb35616d29bb"
+  },
+  "parts": [
+    {
+      "id": "tin_cup",
+      "kind": "prop",
+      "lods": [{"level": 0, "glb": "near.glb"}, {"level": 1, "glb": "far.glb"}],
+      "prop": {
+        "bench_frame": {"origin": [0, 0, 0], "axes": [[1, 0, 0], [0, 1, 0], [0, 0, 1]]},
+        "item_origin": [0, 0, 0],
+        "footprint": [[-0.04, -0.04], [0.04, -0.04], [0.04, 0.04], [-0.04, 0.04]],
+        "contact_centroid": [0, 0],
+        "support_normal": [0, 1, 0],
+        "mass_g": 90,
+        "material_id": "steel",
+        "material_slots": {"handle": "wood_dry", "metal": "steel"},
+        "proxies": [
+          {"shape": "box", "center": [0, 0.05, 0], "half_extents": [0.04, 0.05, 0.04]},
+          {"shape": "capsule", "center": [0.05, 0.05, 0], "radius": 0.01, "half_height": 0.03},
+          {"shape": "hull", "points": [[0, 0.1, 0], [0.03, 0.1, 0.03], [-0.03, 0.1, 0.03], [-0.03, 0.1, -0.03], [0.03, 0.1, -0.03], [0, 0.12, 0]]}
+        ],
+        "sockets": [
+          {"name": "grip", "origin": [0.06, 0.05, 0], "axes": [[0, 0, -1], [0, 1, 0], [1, 0, 0]]}
+        ],
+        "fracture": "readback.glb",
+        "container": {"reserved": true}
+      }
+    }
+  ]
+}

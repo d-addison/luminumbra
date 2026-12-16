@@ -43,8 +43,9 @@ survive the transfer so a fresh checkout does not trigger the completed work aga
 Checkpoints are internal run artifacts with seven-day retention; the final capture
 continues to declare binaries `not-exported` to qualification-chain consumers.
 
-Both `Linux / GCC shard 1/2` and `Linux / GCC shard 2/2` consume that completed tree,
-without a cold build, and use the planner's GCC shard IDs. The required job remains
+Each of `Linux / GCC shard 1/3`, `Linux / GCC shard 2/3` and
+`Linux / GCC shard 3/3` consumes that completed tree, without a cold build, and
+uses the planner's GCC shard IDs. The required job remains
 `linux-result`, named `Linux / GCC`. It checks the exact CTest union and writes
 `qualification-linux-gcc-SHA-RUN_ID-ATTEMPT` with the unchanged root
 `qualification-capture.json` and `ctest.junit.xml` files. The manifest reuses the

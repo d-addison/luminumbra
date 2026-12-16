@@ -279,8 +279,10 @@ class RecoveryDurabilityEvidenceContract(unittest.TestCase):
         native = (source / "test/persistence/recovery_durability_test.cpp").read_text(encoding="utf-8")
         self.assertEqual(evidence.QUALIFICATION_CELLS, {("matching_restore", "injected_fault")})
         for case, mechanism in evidence.QUALIFICATION_CELLS:
+            # The runner variable defaults to the qualification binary; only lab builds change it.
+            self.assertIn(f"\nset(_lum_{case}_runner {evidence.QUALIFICATION_BINARY})\n", cmake)
             self.assertIn(f"add_test(NAME RecoveryQualification.{case}.{mechanism}\n"
-                          f"    COMMAND {evidence.QUALIFICATION_BINARY}\n"
+                          f"    COMMAND ${{_lum_{case}_runner}}\n"
                           f"        --gtest_filter=RecoveryQualification_{case}.{mechanism})", cmake)
             self.assertIn(f"TEST(RecoveryQualification_{case}, {mechanism})", native)
 

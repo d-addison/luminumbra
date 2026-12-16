@@ -77,7 +77,10 @@ private:
 template<class Backend, class Render>
 nlohmann::json MeasurePerfLevers(Render render) {
     using Rendering::PerfLeverSwitches;
-    constexpr auto ids = PerfLeverSwitches::Ids();
+    // The v1 flat-lands sweep has four arms. Ladder arms need independent
+    // launches (pool creation) and the saved-world traversal workload.
+    constexpr auto all = PerfLeverSwitches::Ids();
+    constexpr std::array ids{all[0], all[1], all[2], all[3]};
     PerfLeverTimers<Backend> timers;
     nlohmann::json rounds = nlohmann::json::array();
     // One discarded warmup sweep, then two full rotations of the four off arms.

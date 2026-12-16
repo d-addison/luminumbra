@@ -1,6 +1,7 @@
 #pragma once
 
 #include "audio/IAudioManager.h"
+#include "audio/PropAudio.h"
 
 #include <glm/glm.hpp>
 
@@ -22,6 +23,7 @@ struct PendingThunder {
 
 // App-owned history for one world presentation. Reset on replacement, clear or menu exit.
 struct FrameAudioState {
+    PropAudio::Queue props;
     std::vector<PendingThunder> pendingThunder;
     bool waterfallRoarOn = false;
     glm::vec3 waterfallRoarPosition{0.0f};
@@ -42,6 +44,7 @@ struct FrameAudioState {
     // Stop owned loops before forgetting their flags. Null audio needs only the state reset.
     void Reset(Luminumbra::Client::IAudioManager* audioManager = nullptr) {
         if (audioManager) {
+            audioManager->ClearPropVoices();
             if (rainOn)
                 audioManager->StopAmbientLoop("ambient_rain");
             if (waterOn)

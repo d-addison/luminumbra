@@ -3,6 +3,7 @@
 #include "rendering/Camera.h"
 #include "rendering/DiagnosticDrawTable.h"
 #include "rendering/GBufferTargets.h"
+#include "rendering/PerfLeverProbe.h"
 #include "rendering/RenderContext.h"
 #include "rendering/RenderResourceRegistry.h"
 #include "rendering/Shader.h"
@@ -973,7 +974,7 @@ TEST(DiagnosticContributions, CaptureOffLightingAndGBufferKeepEveryOriginalByte)
     EXPECT_EQ(Hash(CaptureOff(lighting)), 0xca0e7a67a2020815ULL);
     // Pin the production source outside additive diagnostic instrumentation.
     EXPECT_EQ(Hash(CaptureOff(Source("res/shaders/g_buffer.frag"), "#ifdef LUMIN_DIAG_SURFACE\n")),
-              0xd23b10efca96ebdfULL);
+              0xfb807e9d6d875c1bULL);
 }
 
 TEST(DiagnosticContributions, UnsupportedAndStaleInputsAreHatchedWithoutSamplingGuessedPlanes) {
@@ -2049,7 +2050,7 @@ TEST_F(DiagnosticContributionsGl, FrameSkyDepthTestPreservesLitBitsAndGlState) {
             glClearTexImage(textures[index], 0, GL_RGBA, GL_FLOAT, data[index].data());
         }
     }
-    constexpr std::array<float, 4> depths = {0, 0.5f, 0.25f, 1};
+    constexpr std::array<float, 4> depths = {0, 0.5f, 0.00001f, 1};
     glTextureStorage2D(textures[7], 1, GL_DEPTH_COMPONENT32F, 2, 2);
     glTextureParameteri(textures[7], GL_TEXTURE_MIN_FILTER, GL_NEAREST);
     glTextureParameteri(textures[7], GL_TEXTURE_MAG_FILTER, GL_NEAREST);
@@ -2211,8 +2212,18 @@ TEST_F(DiagnosticContributionsGl, FrameSkyDepthTestPreservesLitBitsAndGlState) {
         ASSERT_NE(control.contribution_texture, 0U);
         control.enabled = false;
         ctx.far_world_ladder = true;
+        ctx.gbuffer_projection = ReversedZPerspective(glm::radians(60.0f), 1, .1f, 16384);
+        ctx.gbuffer_inverse_projection = glm::inverse(ctx.gbuffer_projection);
         const auto ladder_reference = draw(false, depth_enabled, 4);
-        EXPECT_EQ(draw(true, depth_enabled, 4), ladder_reference);
+        EXPECT_EQ(draw(true, depth_enabled, 3), ladder_reference);
+        glReadPixels(0, 0, 2, 2, GL_DEPTH_COMPONENT, GL_FLOAT, copied_depth.data());
+        EXPECT_EQ(copied_depth, depths);
+        {
+            const auto off = PerfLeverSwitches::Parse("ladder_sky_skip");
+            const PerfLeverProbe::Queries ids{};
+            PerfLeverProbe probe(off, ids, [](std::uint32_t) {});
+            EXPECT_EQ(draw(true, depth_enabled, 4), ladder_reference);
+        }
         ctx.far_world_ladder = false;
         ctx.gbuffer_fbo.id = 0;
         EXPECT_EQ(draw(true, depth_enabled, 4), reference);
