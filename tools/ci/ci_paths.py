@@ -214,6 +214,7 @@ PYTHON_MODULES = {
     "tools/gates/check-diagnostic-capture.py",
 
     "tools/ci/compile_shaders.py",
+    "tools/ci/reflect_shader.py",
     "tools/ci/rmlui_source.py",
     "tools/ci/check_acceptance_matrix.py",
     "tools/ci/check_v03_receipt.py",

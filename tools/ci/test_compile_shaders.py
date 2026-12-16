@@ -15,6 +15,7 @@ import json
 import os
 from pathlib import Path
 import re
+import struct
 import subprocess
 import sys
 import tempfile
@@ -360,6 +361,7 @@ class DualShaderTests(unittest.TestCase):
             self.addCleanup(runner.stop)
         self.validated = []
         self.compute_inputs = []
+        self.cross_calls = 0
 
     def tool_result(self, command, **kwargs):
         # Hermetic path checks the command, the prepared text and each separate
@@ -370,6 +372,24 @@ class DualShaderTests(unittest.TestCase):
             if kwargs["input"][:4] == bytes(4):
                 return subprocess.CompletedProcess(command, 1, b"error: line 0: Invalid SPIR-V magic number.\n")
             return subprocess.CompletedProcess(command, 0, b"")
+        if command[0] == "spirv-cross":
+            self.cross_calls += 1
+            self.cross_path = Path(command[1])
+            self.assertEqual(command[2:], ["--reflect"])
+            self.assertEqual(self.cross_path.read_bytes(), self.validated[-1])
+            stage = self.cross_path.stem
+            doc = {"entryPoints": [{"name": "main", "mode": stage}]}
+            if stage == "comp":
+                doc["types"] = {"_7": {"name": "Values", "members": [
+                    {"name": "values", "type": "uint", "array": [0], "offset": 0, "array_stride": 4}]}}
+                doc["ssbos"] = [{"name": "Values", "type": "_7", "set": 1, "binding": 0, "block_size": 0}]
+            else:
+                shade = {"name": "shade", "type": "vec3", "location": 2}
+                if stage == "vert":
+                    doc["outputs"] = [shade]
+                else:
+                    doc.update(inputs=[shade], outputs=[{"name": "pixel", "type": "vec4", "location": 0}])
+            return subprocess.CompletedProcess(command, 0, json.dumps(doc))
         self.assertEqual(command[0], "glslangValidator")
         vulkan = "-V" in command
         if vulkan:
@@ -395,7 +415,14 @@ class DualShaderTests(unittest.TestCase):
                 return subprocess.CompletedProcess(command, 2, "ERROR: stdin:11: 'BROKEN_CONSTANT' : undeclared identifier\n")
         if vulkan:
             for stage in stages:
-                (Path(kwargs["cwd"]) / (stage + ".spv")).write_bytes(b"\x03\x02#\x07" + bytes(16))
+                payload = b"\x03\x02#\x07" + bytes(16)
+                if stage in ("vert", "frag"):
+                    # OpVariable and OpDecorate instructions for the pair's locations and Flat.
+                    payload += struct.pack("<11I", 4 << 16 | 59, 1, 2, 1 if stage == "frag" else 3,
+                                           4 << 16 | 71, 2, 30, 2, 3 << 16 | 71, 2, 14)
+                    if stage == "frag":
+                        payload += struct.pack("<8I", 4 << 16 | 59, 3, 4, 3, 4 << 16 | 71, 4, 30, 0)
+                (Path(kwargs["cwd"]) / (stage + ".spv")).write_bytes(payload)
         return subprocess.CompletedProcess(command, 0, "")
 
     def graphics(self, broken=False):
@@ -412,6 +439,55 @@ class DualShaderTests(unittest.TestCase):
             }, set())
             units.append(shaders.Unit(name, stage, (), source))
         return shaders.Program("pair", tuple(units), targets=("desktop", "vulkan"), layout_id="pair.v1")
+
+    def test_reflect_validated_module(self):
+        import reflect_shader as abi
+
+        program = shaders.dual_fixture()
+        unit = program.units[0]
+        module = shaders.compile_unit(unit, self.tools, target="vulkan", program=program)
+        layout = abi.reflect_program(program, (module,), self.tools)
+        self.assertEqual((layout["program"], layout["variant"], layout["stages"]),
+                         ("dual_compute", "dual_compute", ["comp"]))
+        self.assertEqual(layout["resources"], [
+            {"name": "Values", "kind": "storage_block", "set": 1, "binding": 0, "stages": ["comp"],
+             "count": 1, "access": "read_write", "block_size": 0,
+             "members": [{"name": "values", "type": "uint", "offset": 0, "count": 0,
+                          "array_stride": 4, "matrix_stride": 0, "major": "none"}]}])
+        expected = copy.deepcopy(layout)
+        block = expected["resources"][0]
+        block.update(gl_slot=3, default_bytes=[], required=True, reason="")
+        block["members"][0].update(required=True, reason="")
+        abi.validate_layout(layout, expected)
+        broken = dataclasses.replace(module, payload=bytes(4) + module.payload[4:])
+        with self.assertRaisesRegex(shaders.ShaderError, "word 0"):
+            abi.reflect_program(program, (broken,), self.tools)
+        with self.assertRaisesRegex(shaders.ShaderError, "artifact"):
+            abi.reflect_program(program, (dataclasses.replace(module, key=dataclasses.replace(
+                module.key, layout_id="other")),), self.tools)
+        if not SHADER_TOOLS:
+            self.assertEqual(self.cross_calls, 1)
+            self.assertFalse(self.cross_path.exists())
+
+    def test_interstage_reflection(self):
+        import reflect_shader as abi
+
+        program = self.graphics()
+        modules = shaders.link_program(program, self.tools, target="vulkan")
+        layout = abi.reflect_program(program, modules, self.tools)
+        self.assertEqual([(item["stage"], item["name"], item["location"], item["interpolation"])
+                          for item in layout["io"]],
+                         [("vert", "shade", 2, "flat"), ("frag", "shade", 2, "flat"),
+                          ("frag", "pixel", 0, "smooth")])
+        expected = copy.deepcopy(layout)
+        for item in expected["io"]:
+            item.update(required=True, reason="")
+        abi.validate_layout(layout, expected)
+        for field, value in (("type", "vec4"), ("interpolation", "smooth"), ("count", 2), ("location", 1)):
+            with self.subTest(field=field), self.assertRaisesRegex(shaders.ShaderError, "frag.*shade"):
+                bad = copy.deepcopy(layout)
+                bad["io"][1][field] = value
+                abi.check_interfaces(bad)
 
     def test_dual_targets_and_source_map(self):
         program = shaders.dual_fixture()
@@ -550,6 +626,102 @@ class DualShaderTests(unittest.TestCase):
         with patch.object(shaders.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "")):
             with self.assertRaisesRegex(shaders.ShaderError, "missing vulkan1.3 output"):
                 shaders.link_program(fixture, self.tools, target="vulkan")
+
+
+class ShaderAbiTests(unittest.TestCase):
+    def setUp(self):
+        import reflect_shader as abi
+        self.abi = abi
+        self.cross = {
+            "entryPoints": [{"name": "main", "mode": "frag"}],
+            "types": {"_9": {"name": "Data", "members": [
+                {"name": "weights", "type": "mat3", "offset": 0, "array": [2],
+                 "array_stride": 48, "matrix_stride": 16, "row_major": True},
+                {"name": "bias", "type": "float", "offset": 96}]}},
+            "ubos": [{"name": "Data", "type": "_9", "block_size": 112, "set": 1, "binding": 3}],
+            "textures": [{"name": "layers", "type": "usampler2DArray", "set": 1, "binding": 1, "array": [2]},
+                         {"name": "depth", "type": "samplerCubeShadow", "set": 2, "binding": 0}],
+            "images": [{"name": "target", "type": "iimage3D", "set": 1, "binding": 4, "writeonly": True}],
+            "outputs": [{"name": "pixel", "type": "uvec4", "location": 1}],
+        }
+        self.layout = abi.normalize_stage(self.cross, "frag", program="fixture")
+        self.expected = copy.deepcopy(self.layout)
+        for item in self.expected["io"] + self.expected["resources"]:
+            item.update(required=True, reason="")
+        for item in self.expected["resources"]:
+            item["gl_slot"] = 3 if item["name"] == "depth" else 0
+            if item["kind"] == "uniform_block":
+                item["default_bytes"] = [0] * 112
+                for member in item["members"]:
+                    member.update(required=True, reason="")
+
+    def test_cross_contract(self):
+        resources = {item["name"]: item for item in self.layout["resources"]}
+        self.assertEqual((resources["layers"]["scalar"], resources["layers"]["dimension"],
+                          resources["layers"]["count"]), ("uint", "2DArray", 2))
+        self.assertTrue(resources["depth"]["comparison"])
+        self.assertEqual((resources["target"]["access"], resources["target"]["scalar"]), ("write", "int"))
+        self.assertEqual(resources["Data"]["members"][0]["major"], "row")
+        self.abi.validate_layout(self.layout, self.expected)
+        for group, field, value, diagnostic in (
+                ("textures", "type", "usampler3D", "layers.*dimension"),
+                ("textures", "type", "isampler2DArray", "layers.*scalar"),
+                ("textures", "binding", 5, "layers.*binding"),
+                ("textures", "array", [3], "layers.*count"),
+                ("members", "matrix_stride", 32, "weights.*matrix_stride"),
+                ("outputs", "location", 0, "pixel.*location"),
+                ("ubos", "block_size", 128, "Data.*block_size"),
+                ("images", "writeonly", False, "target.*access")):
+            with self.subTest(field=diagnostic), self.assertRaisesRegex(shaders.ShaderError, "frag.*" + diagnostic):
+                bad = copy.deepcopy(self.cross)
+                rows = bad["types"]["_9"]["members"] if group == "members" else bad[group]
+                rows[0][field] = value
+                self.abi.validate_layout(self.abi.normalize_stage(bad, "frag", program="fixture"), self.expected)
+        self.cross["types"]["_9"]["members"].pop()
+        stripped = self.abi.normalize_stage(self.cross, "frag", program="fixture")
+        with self.assertRaisesRegex(shaders.ShaderError, "frag.*bias"):
+            self.abi.validate_layout(stripped, self.expected)
+        block = next(item for item in self.expected["resources"] if item["name"] == "Data")
+        block["members"][1]["required"] = False
+        with self.assertRaisesRegex(shaders.ShaderError, "frag.*bias.*reason"):
+            self.abi.validate_layout(stripped, self.expected)
+        block["members"][1]["reason"] = "Inactive in this variant"
+        self.abi.validate_layout(stripped, self.expected)
+
+    def test_corrupt_block_cannot_validate_itself(self):
+        for group, index, field, value in (("members", 1, "offset", 16), ("members", 0, "array_stride", 32),
+                                            ("members", 0, "matrix_stride", 8), ("ubos", 0, "block_size", 80)):
+            with self.subTest(field=field), self.assertRaisesRegex(shaders.ShaderError, "frag.*Data"):
+                bad = copy.deepcopy(self.cross)
+                rows = bad["types"]["_9"]["members"] if group == "members" else bad[group]
+                rows[index][field] = value
+                self.abi.normalize_stage(bad, "frag", program="fixture")
+
+    def test_invalid_declarations(self):
+        for change in ("duplicate", "overlap", "limit", "padding", "extra", "set", "binding", "unknown"):
+            with self.subTest(change=change), self.assertRaises(shaders.ShaderError):
+                expected = copy.deepcopy(self.expected)
+                resources = {item["name"]: item for item in expected["resources"]}
+                if change == "duplicate":
+                    expected["resources"].append(resources["depth"])
+                elif change == "overlap":
+                    resources["depth"]["gl_slot"] = 1
+                elif change == "limit":
+                    resources["layers"]["gl_slot"] = 15
+                elif change == "padding":
+                    resources["Data"]["default_bytes"].pop()
+                elif change == "extra":
+                    expected["resources"].pop()
+                elif change == "set":
+                    resources["target"]["set"] = 4
+                elif change == "binding":
+                    resources["target"]["binding"] = 1
+                else:
+                    expected["ignored"] = True
+                self.abi.validate_layout(self.layout, expected)
+        for key, value in (("push_constants", [{}]), ("entryPoints", []), ("textures", [{"name": "missing"}])):
+            with self.subTest(key=key), self.assertRaises(shaders.ShaderError):
+                self.abi.normalize_stage({**self.cross, key: value}, "frag", program="fixture")
 
 
 class ShaderToolIdentityTests(unittest.TestCase):
