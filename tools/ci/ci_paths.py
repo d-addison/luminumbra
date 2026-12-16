@@ -316,6 +316,9 @@ PYTHON_SELF_CHECKS = {
     "tools/blender/test_geonodes_bake.py": ("tools/blender/test_geonodes_bake.py",),
     "tools/blender/validate_glb.py": ("tools/blender/test_validate_glb.py",),
     "tools/blender/test_validate_glb.py": ("tools/blender/test_validate_glb.py",),
+    "tools/blender/validate_fracture.py": ("tools/blender/test_validate_fracture.py",),
+    "tools/blender/test_validate_fracture.py": ("tools/blender/test_validate_fracture.py",),
+    "test/fixtures/fracture/make_fracture_fixture.py": ("tools/blender/test_validate_fracture.py",),
 }
 
 
