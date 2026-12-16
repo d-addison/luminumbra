@@ -1416,7 +1416,13 @@ bool LockstepSession::ComparePeerHash(PeerCheckpoint& checkpoint) {
     const auto local = m_local_hashes.find(peer.tick);
     if (local == m_local_hashes.end())
         return true;
-    if (local->second->world_hash == peer.world_hash) {
+    // As in replay, a matching composite cannot mask a stale checkpoint field.
+    // Transport-only sessions without a capture hook have no local sections to compare.
+    const auto& expected = *local->second;
+    const bool sections_match = !m_hooks.capture_hashes ||
+                                (expected.terrain == peer.terrain && expected.water == peer.water &&
+                                 expected.entities == peer.entities);
+    if (expected.world_hash == peer.world_hash && sections_match) {
         // An out-of-order match needs only a tick marker until the missing prefix
         // arrives. Do not keep peer-controlled strings for already compared ticks.
         const auto payload_bytes = HashFrameBytes(peer) - kHashFrameOverhead;
@@ -1432,11 +1438,11 @@ bool LockstepSession::ComparePeerHash(PeerCheckpoint& checkpoint) {
     }
     // Localize via authoritative sub-hashes, then fall back to world_hash.
     std::string section = "world_hash";
-    if (local->second->terrain != peer.terrain)
+    if (expected.terrain != peer.terrain)
         section = "terrain";
-    else if (local->second->water != peer.water)
-        section = WaterHashDifferenceSection(local->second->water, peer.water);
-    else if (local->second->entities != peer.entities)
+    else if (expected.water != peer.water)
+        section = WaterHashDifferenceSection(expected.water, peer.water);
+    else if (expected.entities != peer.entities)
         section = "entities";
     EmitDesyncDump(peer.tick, section);
     return false;

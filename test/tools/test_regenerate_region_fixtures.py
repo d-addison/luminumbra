@@ -25,7 +25,8 @@ SPEC.loader.exec_module(REGEN)
 
 def capture(indexed=False):
     region = b"LMR1" + bytes(20)
-    manifest = {"container": "LMR1", "container_version": 2, "terrainGenerationRevision": 1,
+    manifest = {"container": "LMR1", "container_version": 2,
+                "authorityRulesRevision": 19, "terrainGenerationRevision": 1,
                 "schema": "luminumbra.persistence.world_manifest.v1"}
     scenarios = {}
     for scenario in REGEN.SCENARIOS:
@@ -94,19 +95,20 @@ class RegionFixtureRegeneratorTests(unittest.TestCase):
         return json.loads(bytes.fromhex(
             value["scenarios"]["devel-off"]["members"][REGEN.INDEX]["hex"]))
 
-    def test_terrain_generation_revision_is_required(self):
-        for revision in (None, 0, True, 1.0, 2):
-            with self.subTest(revision=revision):
-                value = capture()
-                member = value["scenarios"]["devel-off"]["members"][REGEN.MANIFEST]
-                manifest = json.loads(bytes.fromhex(member["hex"]))
-                if revision is None:
-                    del manifest["terrainGenerationRevision"]
-                else:
-                    manifest["terrainGenerationRevision"] = revision
-                payload = REGEN.canonical_json(manifest)
-                member.update(bytes=len(payload), hex=payload.hex(), fnv64=REGEN.fnv64(payload))
-                self.assert_refused(value)
+    def test_current_save_revisions_are_required(self):
+        for field, current in (("terrainGenerationRevision", 1), ("authorityRulesRevision", 19)):
+            for revision in (None, current - 1, True, float(current), current + 1):
+                with self.subTest(field=field, revision=revision):
+                    value = capture()
+                    member = value["scenarios"]["devel-off"]["members"][REGEN.MANIFEST]
+                    manifest = json.loads(bytes.fromhex(member["hex"]))
+                    if revision is None:
+                        del manifest[field]
+                    else:
+                        manifest[field] = revision
+                    payload = REGEN.canonical_json(manifest)
+                    member.update(bytes=len(payload), hex=payload.hex(), fnv64=REGEN.fnv64(payload))
+                    self.assert_refused(value)
 
     def test_same_path_refused_without_modification(self):
         self.write(capture())

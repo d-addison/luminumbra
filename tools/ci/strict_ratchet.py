@@ -43,6 +43,26 @@ analyzed pairs still fail.
 Use --write-reviewed-override PATH --reason TEXT with --max-pairs covering
 the full diff or with --all to write schema 2 only after a clean full run.
 
+A schema 1 record pins one of two fingerprints. "selection" is the SHA-256 of
+the sorted "compiler path" pair list. "full_tree_inputs" applies only to a
+full-tree selection: every in-scope pair is selected (in CI, apart from units the
+base branch added since the diff tip). It is the SHA-256 of the changed headers,
+header templates and CMake/configure inputs (CMakeLists.txt, CMakePresets.json,
+*.cmake, cmake/) that drive selection, each with a digest of this diff's own
+added and removed lines for that path (line numbers and context excluded). A
+devel landing that adds or renames a unit leaves it valid. Changing the diff's own
+edits to those inputs invalidates it. A full-tree selection with no such input
+has no "full_tree_inputs" fingerprint.
+
+In a committed-only run of a merge whose first parent is the diff base (the CI
+pull-request merge and a devel push of one merge), a "selection" record that no
+longer matches is still accepted, with a warning that prints the replacement,
+when it matches the selection at the second parent: the pairs of units the base
+side added are dropped and pairs of up to four units it removed may be restored.
+--refresh-deferral PATH rewrites an existing schema 1 record in place without
+compiling. It keeps the reason and pins "full_tree_inputs" for a full-tree
+selection with inputs, otherwise "selection".
+
 Committed-only release promotions whose content matches reachable devel history
 (except VERSION and release-gate records) reuse that ratchet and report
 "promotion: units already ratcheted on devel". Other events retain the pair cap.
@@ -94,6 +114,14 @@ DEFAULT_MAX_PAIRS = 40
 SAMPLE_BATCH_SECONDS = 15
 DEFERRAL_DIR = "tools/ci/strict_ratchet_deferrals"
 DEFERRAL_OVERRIDE = "tools/ci/strict_ratchet_deferral.json"  # Legacy single-file reviews.
+# Changed paths outside C++ that feed configure and so the compile databases.
+CONFIGURE_NAMES = frozenset({"CMakeLists.txt", "CMakePresets.json"})
+CONFIGURE_SUFFIX = ".cmake"
+CONFIGURE_TOP_LEVEL = "cmake"
+FULL_TREE_INPUTS_VERSION = "strict-ratchet full-tree inputs v1"
+# Pairs of units the base side removed that a stale selection record may restore.
+STALE_REMOVED_UNIT_LIMIT = 4
+SHA256 = re.compile(r"[0-9a-f]{64}")
 JOB_TIMEOUT_SECONDS = CT.CI_JOB_TIMEOUT_SECONDS
 JOB_RESERVE_SECONDS = CT.CI_JOB_RESERVE_SECONDS
 EXIT_VIOLATION, EXIT_ERROR, EXIT_BUDGET, EXIT_DEFERRED, EXIT_NO_SAMPLE = 1, 2, 3, 4, 5
@@ -519,9 +547,116 @@ def pair_line(root: Path, unit: tuple[str, dict]) -> str:
     return f"{label} {entry['file'].relative_to(root).as_posix()}"
 
 
+def lines_fingerprint(lines) -> str:
+    return hashlib.sha256("\n".join(sorted(lines)).encode("utf-8")).hexdigest()
+
+
 def selection_fingerprint(root: Path, units: list[tuple[str, dict]]) -> str:
-    lines = sorted(pair_line(root, unit) for unit in units)
+    return lines_fingerprint(pair_line(root, unit) for unit in units)
+
+
+def full_tree_input(root: Path, path: Path) -> bool:
+    """A changed path that can make the selection full: a header, a template or a configure input."""
+    relative = path.relative_to(root)
+    suffix = path.suffix.lower()
+    if suffix in CT.SOURCE_SUFFIXES:
+        return False  # A source selects only itself.
+    return (suffix in CT.HEADER_SUFFIXES or template_key(path) is not None or path.name in CONFIGURE_NAMES
+            or path.suffix == CONFIGURE_SUFFIX or relative.parts[0] == CONFIGURE_TOP_LEVEL)
+
+
+def _git(root: Path, *arguments: str) -> bytes:
+    return subprocess.run(["git", *arguments], cwd=root, capture_output=True, check=True,
+                          env={**os.environ, "GIT_OPTIONAL_LOCKS": "0"}).stdout
+
+
+def change_lines(patch: bytes) -> bytes:
+    """The added, removed and no-newline lines of a one-file -U0 patch, without headers or line numbers."""
+    lines = patch.split(b"\n")
+    start = next((index for index, line in enumerate(lines) if line.startswith(b"@@")), len(lines))
+    return b"\n".join(line for line in lines[start:] if not line.startswith(b"@@"))
+
+
+def untracked_patch(content: bytes) -> bytes:
+    """The hunk Git prints for a new file, so a local untracked input hashes like its commit."""
+    if not content:
+        return b""
+    body = content[:-1] if content.endswith(b"\n") else content
+    lines = body.split(b"\n")
+    patch = b"@@ -0,0 +1 @@\n" + b"".join(b"+" + line + b"\n" for line in lines)
+    return patch if content.endswith(b"\n") else patch + b"\\ No newline at end of file\n"
+
+
+def full_tree_inputs_fingerprint(root: Path, base_ref: str, paths: set[Path], committed_only: bool) -> str | None:
+    """Fingerprint why a full-tree selection is full, or None without a changed input.
+
+    Each input contributes its path and the SHA-256 of this diff's own changed
+    lines. Unlike content at the tip, that ignores base-branch edits elsewhere
+    in a shared file such as test/CMakeLists.txt, and it is the same for a local
+    branch and the CI merge of that branch.
+    """
+    inputs = sorted(p.relative_to(root).as_posix() for p in paths if full_tree_input(root, p))
+    if not inputs:
+        return None
+    base = _git(root, "merge-base", "--", base_ref, "HEAD").decode("ascii").strip()
+    diff = ["-c", "core.quotePath=false", "diff", "--no-color", "--no-ext-diff", "--no-textconv",
+            "--no-renames", "--text", "-U0", "--diff-algorithm=myers", "--indent-heuristic", base]
+    if committed_only:
+        diff.append("HEAD")
+    lines = [FULL_TREE_INPUTS_VERSION]
+    for relative in inputs:
+        tracked = committed_only or bool(_git(root, "--literal-pathspecs", "ls-files", "-z", "--cached", "--", relative))
+        path = root / relative
+        if tracked or not path.is_file():
+            patch = _git(root, "--literal-pathspecs", *diff, "--", relative)
+        else:
+            patch = untracked_patch(path.read_bytes())
+        lines.append(f"{relative}\t{hashlib.sha256(change_lines(patch)).hexdigest()}")
     return hashlib.sha256("\n".join(lines).encode("utf-8")).hexdigest()
+
+
+def merge_side_units(root: Path, base_ref: str) -> tuple[set[str], set[str]] | None:
+    """In-scope units the merge's first parent added and removed relative to its second.
+
+    Only a merge whose first parent is the diff base qualifies: the CI pull-request
+    merge, or a devel push of one pull-request merge. Its second parent is the tip
+    that the author's local run saw. Returns None otherwise.
+    """
+    try:
+        parents = _git(root, "rev-list", "--parents", "-n", "1", "HEAD").decode("ascii").split()[1:]
+        base = _git(root, "merge-base", "--", base_ref, "HEAD").decode("ascii").strip()
+        if len(parents) != 2 or parents[0] != base:
+            return None
+
+        def units(commit):
+            listed = _git(root, "ls-tree", "-r", "-z", "--name-only", commit, "--", *SCOPE_PREFIXES)
+            return {os.fsdecode(raw) for raw in listed.split(b"\0") if raw and in_scope(os.fsdecode(raw))}
+        merged, tip = units("HEAD"), units(parents[1])
+    except (OSError, subprocess.CalledProcessError, UnicodeDecodeError):
+        return None
+    return merged - tip, tip - merged
+
+
+def stale_selection_candidates(lines: list[str], added: set[str], removed: set[str],
+                               labels: tuple[str, ...]) -> set[str]:
+    """Selection fingerprints as at the second parent: drop units the base side added, restore removed ones."""
+    kept = [line for line in lines if line.partition(" ")[2] not in added]
+    removed = sorted(removed)
+    if len(removed) > STALE_REMOVED_UNIT_LIMIT:
+        return set()
+    # Each removed unit was in no, one or both compiler selections.
+    options = [[[]] + [[f"{label} {unit}"] for label in labels]
+               + ([[f"{label} {unit}" for label in labels]] if len(labels) > 1 else []) for unit in removed]
+    candidates = set()
+
+    def extend(index, chosen):
+        if index == len(options):
+            candidates.add(lines_fingerprint(kept + chosen))
+            return
+        for option in options[index]:
+            extend(index + 1, chosen + option)
+    extend(0, [])
+    return candidates
 
 
 def bounded_subset(units: list[tuple[str, dict]], limit: int, root: Path) -> list[tuple[str, dict]]:
@@ -568,10 +703,12 @@ def parse_override(relative: str, content: bytes) -> dict:
         raise RatchetError(f"{invalid}: expected a non-empty reason")
     data["reason"] = data["reason"].strip()
     if data["schema"] == 1:
-        if set(data) != {"schema", "selection", "reason"} or not isinstance(data["selection"], str):
-            raise RatchetError(f"{invalid}: expected schema, selection and reason")
-        if not re.fullmatch(r"[0-9a-f]{64}", data["selection"]):
-            raise RatchetError(f"{invalid}: expected a lowercase SHA-256 selection fingerprint")
+        kinds = [key for key in ("selection", "full_tree_inputs") if key in data]
+        if len(kinds) != 1 or set(data) != {"schema", kinds[0], "reason"} or not isinstance(data[kinds[0]], str):
+            raise RatchetError(f"{invalid}: expected schema, reason and exactly one of selection or "
+                               "full_tree_inputs")
+        if not SHA256.fullmatch(data[kinds[0]]):
+            raise RatchetError(f"{invalid}: expected a lowercase SHA-256 {kinds[0]} fingerprint")
         return data
     reviewed = data.get("reviewed")
     if (set(data) != {"schema", "reviewed", "reason"} or not isinstance(reviewed, list)
@@ -641,12 +778,22 @@ def load_overrides(root: Path, relative: str, changed: set[Path], budget: Budget
     return active
 
 
-def matching_override(records: dict[str, dict], fingerprint: str, selected: set[str]) -> dict | None:
+def matching_override(records: dict[str, dict], fingerprint: str, selected: set[str],
+                      inputs: str | None = None, stale=None) -> dict | None:
+    """Exact selection, then full-tree inputs, then a stale selection proven by `stale()`, then schema 2."""
     # An exact acceptance requires the original sample, never a sample reduced
     # by other reviews. Choose the first exact match in deterministic path order.
     for name, record in records.items():
         if record.get("selection") == fingerprint:
-            return {**record, "path": name}
+            return {**record, "path": name, "matched": "selection"}
+    for name, record in records.items():
+        if inputs is not None and record.get("full_tree_inputs") == inputs:
+            return {**record, "path": name, "matched": "full_tree_inputs"}
+    pinned = {name: record["selection"] for name, record in records.items() if "selection" in record}
+    candidates = stale() if pinned and stale else set()
+    for name, selection in pinned.items():
+        if selection in candidates:
+            return {**records[name], "path": name, "matched": "stale_selection"}
     reviewed = set()
     reasons = []
     for name, record in records.items():
@@ -657,6 +804,36 @@ def matching_override(records: dict[str, dict], fingerprint: str, selected: set[
     if reasons:
         return {"schema": 2, "reviewed": reviewed, "reason": " | ".join(reasons)}
     return None
+
+
+REFRESH_COMMAND = ("python3 -B tools/ci/strict_ratchet.py --gcc-build-dir build/fast-gcc "
+                   "--clang-build-dir build/fast-clang --refresh-deferral {path}")
+
+
+def warn_stale(override: dict, replacement: dict, added: set[str], removed: set[str]) -> None:
+    """Accept a selection record that only the base side's unit changes made stale, loudly."""
+    record = json.dumps({**replacement, "reason": override["reason"]})
+    message = (f"{override['path']} pins the stale selection {override['selection']}. It matches the selection "
+               f"at the merged branch tip once the {len(added)} unit(s) the base branch added and the "
+               f"{len(removed)} it removed are discounted, so it is accepted. Replace the record with {record} "
+               f"or run {REFRESH_COMMAND.format(path=override['path'])}")
+    print(f"strict ratchet warning: {message}", file=sys.stderr)
+    if os.environ.get("GITHUB_ACTIONS") == "true":
+        print(f"::warning title=Strict ratchet stale deferral::{message}", flush=True)
+
+
+def refresh_record(name: str, path: Path, current: dict, replacement: dict, selected: int, full_tree: bool) -> int:
+    """Rewrite one schema 1 record to the current fingerprint, keeping its reason."""
+    key = "full_tree_inputs" if "full_tree_inputs" in replacement else "selection"
+    old_key = "full_tree_inputs" if "full_tree_inputs" in current else "selection"
+    if current.get(key) == replacement[key]:
+        print(f"strict ratchet: {name} already pins the current {key} {replacement[key]}")
+        return 0
+    write_atomic(path, json.dumps({"schema": 1, key: replacement[key], "reason": current["reason"]}) + "\n")
+    shape = "full-tree" if full_tree else "partial"
+    print(f"strict ratchet: refreshed {name} for the {selected}-pair {shape} selection: "
+          f"{old_key} {current[old_key]} -> {key} {replacement[key]}")
+    return 0
 
 
 def run(args, root: Path) -> int:
@@ -686,7 +863,21 @@ def run(args, root: Path) -> int:
                     raise RatchetError(f"invalid deferral directory {DEFERRAL_DIR}: unexpected symlink")
         elif args.reason is not None:
             raise RatchetError("--reason requires schema 2 --write-reviewed-override")
-        ordinary_diff = not (args.all or args.tu or args.seed or args.shrink_only or writing)
+        refreshing = args.refresh_deferral is not None
+        if refreshing:
+            if writing or args.all or args.tu or args.seed or args.shrink_only:
+                raise RatchetError("--refresh-deferral needs the full diff, without --all, --tu, --seed, "
+                                   "--shrink-only or --write-reviewed-override")
+            refreshed = root / args.refresh_deferral
+            if refreshed.is_relative_to(root / DEFERRAL_DIR):
+                validate_record_path(root / DEFERRAL_DIR, refreshed)
+            if refreshed.is_symlink() or not refreshed.is_file():
+                raise RatchetError(f"--refresh-deferral {args.refresh_deferral}: expected an existing regular file")
+            current = parse_override(args.refresh_deferral, refreshed.read_bytes())
+            if current["schema"] != 1:
+                raise RatchetError(f"--refresh-deferral {args.refresh_deferral}: only schema 1 records pin a "
+                                   "fingerprint; extend a schema 2 review with --write-reviewed-override")
+        ordinary_diff = not (args.all or args.tu or args.seed or args.shrink_only or writing or refreshing)
         promotion = promotion_base(root) if args.committed_only and ordinary_diff else None
         if promotion:
             summary.update(status="passed", promotion=PROMOTION_MESSAGE, analyzed=0, devel=promotion)
@@ -728,16 +919,47 @@ def run(args, root: Path) -> int:
         templates = find_templates(root)
         override = None
         deferred = 0
+        if refreshing and selected <= args.max_pairs:
+            summary["status"] = "refresh_not_needed"
+            print(f"strict ratchet: the selection is {selected} compiler-unit pairs, within --max-pairs "
+                  f"{args.max_pairs}; {args.refresh_deferral} is not needed and was left unchanged")
+            return 0
         if selected > args.max_pairs and not (args.all or args.tu or args.shrink_only):
             if writing:
                 raise RatchetError("cannot write schema 2 override for a partial run: "
                                    f"pass --max-pairs {selected} or --all")
-            fingerprint = selection_fingerprint(root, units)
-            summary.update(selected_pairs=selected, max_pairs=args.max_pairs, selection=fingerprint[:16])
-            selection = {pair_line(root, unit) for unit in units}
-            override = matching_override(records, fingerprint, selection)
+            lines = [pair_line(root, unit) for unit in units]
+            fingerprint = lines_fingerprint(lines)
+            selection = set(lines)
+            sides = merge_side_units(root, args.base_ref) if args.committed_only else None
+            added, removed = sides or (set(), set())
+            universe = {f"{label} {entry['file'].relative_to(root).as_posix()}"
+                        for label, entries in databases.items() for entry in entries
+                        if in_scope(entry["file"].relative_to(root).as_posix())}
+            full_tree = {line for line in universe if line.partition(" ")[2] not in added} <= selection
+            inputs = None
+            if full_tree:
+                try:
+                    inputs = full_tree_inputs_fingerprint(root, args.base_ref, changed, args.committed_only)
+                except (OSError, subprocess.CalledProcessError, UnicodeDecodeError) as error:
+                    budget.log(f"cannot fingerprint the full-tree inputs ({error}); "
+                               "only exact selection records apply")
+            summary.update(selected_pairs=selected, max_pairs=args.max_pairs, selection=fingerprint[:16],
+                           full_tree=full_tree)
+            if inputs:
+                summary["full_tree_inputs"] = inputs[:16]
+            replacement = {"schema": 1, "full_tree_inputs": inputs} if inputs else \
+                {"schema": 1, "selection": fingerprint}
+            if refreshing:
+                summary["status"] = "refreshed"
+                return refresh_record(args.refresh_deferral, refreshed, current, replacement, selected, full_tree)
+            stale = (lambda: stale_selection_candidates(lines, added, removed, tuple(databases))) if sides else None
+            override = matching_override(records, fingerprint, selection, inputs, stale)
             if override:
                 summary["override_schema"] = override["schema"]
+                summary["override_match"] = override.get("matched", "reviewed")
+                if override.get("matched") == "stale_selection":
+                    warn_stale(override, replacement, added, removed)
             if override and override["schema"] == 2:
                 reviewed = override["reviewed"]
                 covered = len(reviewed & selection)
@@ -804,12 +1026,18 @@ def run(args, root: Path) -> int:
                           f"The first {len(analyzed)} pairs in path order passed; the remaining {deferred} "
                           "were NOT analyzed, so the gate fails.")
             example = f"{DEFERRAL_DIR}/<slug>.json"
+            suggestion = json.dumps({**replacement, "reason": "<why>"})
+            kind = (" This full-tree selection pins its changed headers, templates and CMake inputs, so devel "
+                    "adding or renaming units does not invalidate it." if inputs else "")
+            unmatched = [name for name, record in records.items() if record["schema"] == 1]
+            refresh = (f" No schema 1 record matched ({', '.join(unmatched)}); rewrite yours with "
+                       f"{REFRESH_COMMAND.format(path=unmatched[0])}." if unmatched else "")
             print(f"strict ratchet deferred: {detail} Choose a unique slug for this PR. For schema 2, "
                   f"rerun the full diff locally with --max-pairs {selected} "
                   f'--write-reviewed-override "{example}" --reason "<why>". '
                   "Use --all in place of --max-pairs to check the entire scope. "
                   f"To accept this exact selection with schema 1, commit {example} "
-                  f'as {{"schema": 1, "selection": "{fingerprint}", "reason": "<why>"}} for review.',
+                  f"as {suggestion} for review.{kind}{refresh}",
                   file=sys.stderr)
             return EXIT_DEFERRED
         if override:
@@ -819,8 +1047,10 @@ def run(args, root: Path) -> int:
                 print(f"strict ratchet (schema 2): accepted reviewed override: {covered} reviewed, "
                       f"{len(analyzed)} analyzed. {override['reason']}", file=sys.stderr)
             else:
+                matched = override["matched"]
+                pinned = override["full_tree_inputs" if matched == "full_tree_inputs" else "selection"]
                 print(f"strict ratchet (schema 1): deferral of {deferred} of {selected} compiler-unit pairs "
-                      f"accepted by the committed override {override['path']} (selection {fingerprint}): "
+                      f"accepted by the committed override {override['path']} ({matched} {pinned}): "
                       f"{override['reason']}", file=sys.stderr)
             print(f"strict ratchet ok with accepted deferral (schema {schema}): "
                   f"{len(analyzed)} compiler-unit pairs analyzed, "
@@ -908,6 +1138,9 @@ def main(argv=None) -> int:
     parser.add_argument("--write-reviewed-override", type=Path, metavar="PATH",
                         help="write a schema 2 override after a clean full diff or --all run")
     parser.add_argument("--reason", metavar="TEXT", help="review reason for --write-reviewed-override (schema 2)")
+    parser.add_argument("--refresh-deferral", metavar="PATH",
+                        help="rewrite this existing schema 1 record to the current fingerprint without compiling: "
+                             "full_tree_inputs for a full-tree selection with changed inputs, else selection")
     parser.add_argument("--jobs", type=int, default=2)
     parser.add_argument("--time-budget-seconds", type=positive_seconds, default=DEFAULT_BUDGET_SECONDS)
     parser.add_argument("--job-started-epoch", type=positive_seconds)
@@ -917,7 +1150,10 @@ def main(argv=None) -> int:
         parser.error("--all and --tu are exclusive")
     try:
         root = CT.checked_resolve(args.root)
-        for option, value in (("--baseline", args.baseline), ("--deferral-override", args.deferral_override)):
+        for option, value in (("--baseline", args.baseline), ("--deferral-override", args.deferral_override),
+                              ("--refresh-deferral", args.refresh_deferral)):
+            if value is None:
+                continue
             PurePosixPath(value)
             if Path(value).is_absolute() or ".." in Path(value).parts:
                 raise RatchetError(f"{option} must be a checkout-relative path")
