@@ -489,6 +489,7 @@ add_executable(common_tests
     physics/BipedFeelOracle_test.cpp
     # One owner per tick: the shared body step pipeline.
     common/BodyTickOwnership_test.cpp
+    ai/BodySourceEquivalence_test.cpp
     common/KnobLayer_test.cpp
     common/LayerGraph_test.cpp
     common/WindFieldSystem_test.cpp
