@@ -1478,7 +1478,7 @@ TEST(PassContext, ShadowReuseInvalidatesMovedCastersLightCameraAndIndividualLaye
     input.light_space_matrices.assign(ShadowMap::CASCADE_COUNT, glm::mat4(1));
     // A triangle covering the atlas, translated with the same instance
     // origin attribute used by the live chunk caster shader.
-    constexpr std::array<float, 9> triangle{-2, -2, 0, 6, -2, 0, -2, 6, 0};
+    constexpr auto triangle = std::to_array<float>({-2, -2, 0, 6, -2, 0, -2, 6, 0});
     GLuint vao = 0, vertices = 0;
     glCreateVertexArrays(1, &vao);
     glCreateBuffers(1, &vertices);
@@ -3044,8 +3044,8 @@ TEST(PassContext, SsaoFastFilterPreservesDepthEdgesAndBoxBlur) {
     pass.init_ssao(resources, w, h);
     ASSERT_TRUE(pass.ssao().gtaoShader && pass.ssao().upsampleShader && pass.ssao().blurShader);
     GLuint quad = 0, buffer = 0;
-    constexpr std::array<float, 20> vertices{-1, -1, 0, 0, 0, 1, -1, 0, 1, 0,
-                                             -1, 1,  0, 0, 1, 1, 1,  0, 1, 1};
+    constexpr auto vertices =
+        std::to_array<float>({-1, -1, 0, 0, 0, 1, -1, 0, 1, 0, -1, 1, 0, 0, 1, 1, 1, 0, 1, 1});
     glGenVertexArrays(1, &quad);
     glGenBuffers(1, &buffer);
     glBindVertexArray(quad);
