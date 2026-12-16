@@ -80,6 +80,18 @@ void ComputeJointPalette(const Skeleton& skeleton,
                          const Pose& pose,
                          std::vector<float>& outPalette);
 
+// Shared scalar primitives behind BlendPoses and ComputeJointPalette. The ordered body pose
+// evaluator (BodyPose.h) uses these exact functions, so a layered pose and a legacy blend agree
+// bit for bit on the same inputs.
+//
+// Neighborhood-corrected normalized lerp (shortest arc) of two x, y, z, w quaternions.
+void NlerpRotation(const float a[4], const float b[4], float u, float out[4]);
+// Column-major model-space matrix of every joint: global(parent) * local. Parents must precede
+// children; a joint whose parent index is not lower than its own is treated as a root.
+void ComputeGlobalMatrices(const Skeleton& skeleton,
+                           const Pose& pose,
+                           std::vector<float>& outGlobals);
+
 // FNV-1a 64-bit checksum over the exact float bit patterns. Used by the
 // pose-determinism gate (identical expectation in debug and release).
 uint64_t PoseChecksum(const Pose& pose, uint64_t seed = 14695981039346656037ull);

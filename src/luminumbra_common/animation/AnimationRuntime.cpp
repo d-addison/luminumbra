@@ -299,26 +299,39 @@ Pose BlendPoses(const Pose& a, const Pose& b, float alpha) {
     return out;
 }
 
-void ComputeJointPalette(const Skeleton& skeleton,
-                         const Pose& pose,
-                         std::vector<float>& outPalette) {
-    const size_t jointCount = skeleton.joints.size();
-    outPalette.assign(jointCount * 16, 0.0f);
+void NlerpRotation(const float a[4], const float b[4], float u, float out[4]) {
+    NlerpQuat(a, b, u, out);
+}
 
-    std::vector<float> globals(jointCount * 16);
+void ComputeGlobalMatrices(const Skeleton& skeleton,
+                           const Pose& pose,
+                           std::vector<float>& outGlobals) {
+    const size_t jointCount = skeleton.joints.size();
+    outGlobals.assign(jointCount * 16, 0.0f);
     for (size_t j = 0; j < jointCount; ++j) {
         float local[16];
         MatrixFromJointPose(pose.joints[j], local);
 
         const int32_t parent = skeleton.joints[j].parentIndex;
         if (parent >= 0 && static_cast<size_t>(parent) < j) {
-            MatrixMultiply(&globals[static_cast<size_t>(parent) * 16], local, &globals[j * 16]);
+            MatrixMultiply(
+                &outGlobals[static_cast<size_t>(parent) * 16], local, &outGlobals[j * 16]);
         } else {
-            std::memcpy(&globals[j * 16], local, sizeof(local));
+            std::memcpy(&outGlobals[j * 16], local, sizeof(local));
         }
-
-        MatrixMultiply(&globals[j * 16], skeleton.joints[j].inverseBind, &outPalette[j * 16]);
     }
+}
+
+void ComputeJointPalette(const Skeleton& skeleton,
+                         const Pose& pose,
+                         std::vector<float>& outPalette) {
+    const size_t jointCount = skeleton.joints.size();
+    outPalette.assign(jointCount * 16, 0.0f);
+
+    std::vector<float> globals;
+    ComputeGlobalMatrices(skeleton, pose, globals);
+    for (size_t j = 0; j < jointCount; ++j)
+        MatrixMultiply(&globals[j * 16], skeleton.joints[j].inverseBind, &outPalette[j * 16]);
 }
 
 uint64_t FloatSpanChecksum(const float* data, size_t count, uint64_t seed) {
