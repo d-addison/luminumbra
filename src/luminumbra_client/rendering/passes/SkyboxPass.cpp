@@ -3,6 +3,7 @@
 #include "../ExposureModel.h"
 #include "../GBufferTargets.h"
 #include "../PerfLeverEnvironment.h"
+#include "PassDepthState.h"
 #include "PassGlHelpers.h"
 #include "core/Profiler.h"
 #include "rendering/rhi/DrawResources.h"
@@ -255,7 +256,9 @@ bool SkyboxPass::execute_dome(const RenderContext& ctx,
                       cloud.plane_height,
                       cloud.shadow_strength};
     if (m_dome == key) {
-        glDepthFunc(GL_GREATER);
+        // Leave the depth state a reduced dome draw would have left.
+        PassDepthState{.function = GL_GREATER, .write_mask = GL_FALSE, .test_enabled = GL_FALSE}
+            .Restore();
         return true;
     }
     invalidate_dome();
