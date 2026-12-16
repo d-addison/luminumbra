@@ -93,18 +93,60 @@ measurements never appear as measured zeros.
 
 ## Headless 20 km drift {#far-world-drift}
 
+The server and far-world checks share a route of 41 stations.
+From XZ (−8104, −5304) metres, travel 4 km
+along +X, then 11 km in (+300, +400) metre strides, then retrace 5 km.
+At 10 km the route switches from seed 1337 to
+7331 in the default preset and edits terrain at (−504, −504). The edited
+chunk must be parked by the turn and live again at the finish.
+
+### Moving residency on the server
+
+Run the manual [#2228](https://github.com/d-addison/luminumbra/issues/2228)
+qualification from the repository root with a configured release build.
+On Windows append `.exe` to the server path.
+
+```sh
+cmake --build build/release --target luminumbra_server_app --parallel 2
+python3 -B tools/gates/qualify_moving_residency.py --server build/release/bin/luminumbra_server_app --artifact build/release/test-artifacts/server/moving-residency-20km.json
+```
+
+The driver runs three fresh server processes with one worker and a one-chunk
+streaming radius cap. Each station holds the streaming anchor at terrain
+height for four fixed ticks, one production activation interval. After
+draining streaming jobs the server must find the anchor chunk before it
+credits the waypoint. The driver verifies all coordinates, world seeds,
+tick counts and the 20,000 m sum of the measured strides.
+
+In the `luminumbra.moving_residency.v1` artifact each run records the live
+512 m regions at every station and counts transitions per seed and region.
+An eviction requires the last resident chunk to leave. Re-entry requires
+the same region to return after an observed absence. First arrivals and the
+world swap count as neither. Region (−1, −1) in seed 7331 must show both
+events. The server also follows the edited chunk itself and checks its
+terrain samples while parked and after re-entry.
+
+The FIFO run and the run with `LUMINUMBRA_JOB_THROTTLE=42` must agree on
+nonempty authoritative chunk and composite world hashes before the swap
+and at the finish. A third FIFO run enlarges the edit from 2 m to 3 m.
+It must pass the same route and residency checks, match the pre-swap
+hashes and fail both final hash comparisons. Job completion order and
+per-tick Ready sets can differ. Their availability digests are diagnostic
+only.
+
+Normal CTest runs `MovingResidencyContract` on a 3 km slice of the same
+driver, starting two strides before the edit and turning two strides after
+it. Its seven stations cannot qualify the full route. The separate
+90-tick `--smoke-moving --avail-trace` gate in
+`tools/gates/validate-engine-frontier.ps1` remains unchanged.
+
+### Far-world wanted sets
+
 Build `common_tests` and select `ctest -L streaming -R '^FarWorldDrift[.]'`
 in the build tree. The two tests in `test/rendering/FarWorldDrift_test.cpp`
-qualify wanted-set drift for [#131](https://github.com/d-addison/luminumbra/issues/131)
-and moving residency for [#2228](https://github.com/d-addison/luminumbra/issues/2228).
-The short server smoke remains separate.
-
-Each run visits 41 stations. From XZ (−8104, −5304) metres, travel 4 km
-along +X, then 11 km in (+300, +400) metre strides, then retrace 5 km.
-The test sums the 40 stride lengths. At 10 km it switches from seed 1337 to
-7331 in the default preset and edits terrain at (−504, −504). The edited
-chunk must be parked by the turn and live again at the finish. The streamed
-chunk and the far producer's parked and live copies must agree on the edit.
+qualify wanted-set drift for [#131](https://github.com/d-addison/luminumbra/issues/131).
+The streamed chunk and the far producer's parked and live copies must
+agree on the edit.
 Its V1 tile must leave residency and regain coverage through a fresh build.
 
 At every station an independent integer scan compares all V1–V5 keys using

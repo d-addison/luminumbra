@@ -85,6 +85,7 @@ inline constexpr std::array<std::string_view, 114> kEarlyScanValueOptions = {
     "--render-parity-frame",
     "--render-parity-ssao",
     "--replay",
+    "--residency-route",
     "--resolution",
     "--root",
     "--runtime-artifact-dir",

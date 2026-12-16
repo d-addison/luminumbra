@@ -307,6 +307,11 @@ add_test(NAME PopulatedContinuationContract
     COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/tools/gates/test_populated_continuation.py"
             "$<TARGET_FILE:luminumbra_server_app>")
 
+add_test(NAME MovingResidencyContract
+    COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/tools/gates/test_moving_residency.py"
+            "$<TARGET_FILE:luminumbra_server_app>" -v)
+set_tests_properties(MovingResidencyContract PROPERTIES LABELS "streaming")
+
 add_executable(creature_continuation_test common/CreatureContinuation_test.cpp
     common/DistantAdmission_test.cpp
     common/DistantPolicy_test.cpp)

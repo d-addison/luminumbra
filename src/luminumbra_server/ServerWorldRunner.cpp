@@ -678,7 +678,8 @@ void ServerWorldRunner::SetAvatarMove(std::uint32_t player_id, float move_x, flo
                                       glm::vec2(move_x, move_z) * kWalkSpeedMs);
 }
 
-ServerTickReport ServerWorldRunner::RunFixedTicks(std::uint64_t tick_count) {
+ServerTickReport ServerWorldRunner::RunFixedTicks(std::uint64_t tick_count,
+                                                  std::optional<Vec3> station) {
     ServerTickReport report;
     if (!m_booted || !m_session) {
         report.region_fault = true;
@@ -898,7 +899,7 @@ ServerTickReport ServerWorldRunner::RunFixedTicks(std::uint64_t tick_count) {
         ServerStreamingBudget streaming_budget(budget);
         streaming_budget.MeasureUpdate([&] {
             if (m_avatars.empty()) {
-                Vec3 anchor = spawn_anchor;
+                Vec3 anchor = station.value_or(spawn_anchor);
                 if (m_config.water_smoke) {
                     // water-smoke walk: +X 2 m/tick from the wet anchor, so the run keeps
                     // streaming fresh columns THROUGH/along the wet body — first-time grid

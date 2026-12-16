@@ -46,6 +46,7 @@ struct ServerCliOptions {
     // ecology sub-hash -> additive `|ecology:` suffix only).
     bool ecology_roster = false;
     bool populated_continuation = false;
+    std::string residency_route;
     //  --planted-roster spawns a deterministic 6-plant roster so the smoke
     // exercises the plant sub-hash + growth + persistence end-to-end (default off ->
     // empty/neutral).
