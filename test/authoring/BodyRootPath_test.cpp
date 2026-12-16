@@ -656,3 +656,19 @@ TEST(BodyRootPathAndLod, SeamsImportRefusesBeforePublishing) {
         EXPECT_EQ(error.rule, "root.baked");
     }
 }
+
+// Generated biped sources for the palette and kit tests, which stay clear of the generated rig
+// header: one 10 degree hips yaw clip per name, plus the authored rig source.
+namespace Luminumbra::BodyKitFixture {
+
+void WriteBipedSources(const std::filesystem::path& dir, const std::vector<std::string>& clips) {
+    const auto g = rigs::GenerateBiped();
+    std::vector<GltfClip> written;
+    written.reserve(clips.size());
+    for (const auto& name : clips)
+        written.push_back({name, {0, 1}, {}, {0, 0, 0, 1, 0, 0.0871557f, 0, 0.9961947f}});
+    WriteRig(dir / "rig.gltf", g, written);
+    WriteText(dir / "rig.body_rig_source.json", g.authored);
+}
+
+} // namespace Luminumbra::BodyKitFixture
