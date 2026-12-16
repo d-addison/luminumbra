@@ -284,14 +284,14 @@ class CaptureContract(unittest.TestCase):
 
     def test_linux_gcc_uses_same_shard_contract_and_preserves_partial_attempts(self):
         self.assertEqual(list(capture.capture_shard_ids("linux-gcc")), list(capture._SHARDS.shard_ids("gcc")))
-        args, producers, binary = self.write_asan_capture((1, 2), lane="linux-gcc")
+        args, producers, binary = self.write_asan_capture((1, 2, 1), lane="linux-gcc")
         document = capture.read_json(args.output)
         self.assertEqual(document["status"], "complete")
         self.assertEqual(document["job_name"], "Linux / GCC")
         self.assertEqual(document["producers"], producers)
         self.assertEqual(document["binary_sha256"], capture.digest(binary))
         self.assertEqual(document["files"], {"ctest.junit.xml": capture.digest(args.junit)})
-        self.assertEqual([record["run_attempt"] for record in document["shards"]], [1, 2])
+        self.assertEqual([record["run_attempt"] for record in document["shards"]], [1, 2, 1])
         records = document["shards"]
         binding = self.asan_binding("linux-gcc")
         self.assertEqual(capture.shard_producers(binding, records)["ambient"], RECEIPT)
@@ -301,13 +301,13 @@ class CaptureContract(unittest.TestCase):
                            ("fixture_hash", "0" * 64), ("source_dirty", True),
                            ("binary_sha256", "3" * 64), ("junit_sha256", ""),
                            ("producers", {**producers, "build": "failure"})):
-            changed = [{**records[0], field: bad}, records[1]]
+            changed = [{**records[0], field: bad}, *records[1:]]
             with self.subTest(field=field, bad=bad), self.assertRaises(ValueError):
                 capture.shard_producers(binding, changed)
-        for changed in ([], records[:1], records[::-1], [records[0], records[0]],
-                        [{**records[0], "shard": True}, records[1]],
-                        [{**records[0], "ambient": RECEIPT}, records[1]],
-                        [records[0], {key: value for key, value in records[1].items() if key != "ambient"}]):
+        for changed in ([], records[:1], records[:2], records[::-1], [records[0], records[0], records[2]],
+                        [{**records[0], "shard": True}, *records[1:]],
+                        [{**records[0], "ambient": RECEIPT}, *records[1:]],
+                        [records[0], {key: value for key, value in records[1].items() if key != "ambient"}, records[2]]):
             with self.subTest(changed=changed), self.assertRaises(ValueError):
                 capture.shard_producers(binding, changed)
         # Merged manifests bind the exact selected shard JUnit, even on reruns.
@@ -320,7 +320,7 @@ class CaptureContract(unittest.TestCase):
         self.assertEqual(capture.read_json(args.output)["status"], "incomplete")
 
     def test_linux_gcc_sharded_chain_refuses_mixed_binaries_before_producer_proof(self):
-        args, _, _ = self.write_asan_capture((1, 2), lane="linux-gcc")
+        args, _, _ = self.write_asan_capture((1, 2, 1), lane="linux-gcc")
         document = capture.read_json(args.output)
         document["shards"][0]["binary_sha256"] = "3" * 64
         args.output.write_text(json.dumps(document), encoding="utf-8")

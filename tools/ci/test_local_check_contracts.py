@@ -515,9 +515,9 @@ class RegistrationTests(unittest.TestCase):
         workflow = workflow_sources()
         jobs = policy.jobs(workflow)
         names = []
-        # Linux runs the same two-shard union for routine and qualification
+        # Linux runs the same three-shard union for routine and qualification
         # runs; Windows keeps its single full qualification producer.
-        for job, platform, expected in (("linux", "linux", [[1, 2]]),
+        for job, platform, expected in (("linux", "linux", [[1, 2, 3]]),
                                         ("windows-msvc", "windows", [[0], [1, 2]])):
             with self.subTest(job=job):
                 steps = {step.splitlines()[0].removeprefix("      - name: "): step
@@ -540,7 +540,7 @@ class RegistrationTests(unittest.TestCase):
                             rendered = rendered.replace("${{ " + key + " }}", value)
                         self.assertNotIn("${{", rendered)
                         names.append(rendered)
-        self.assertEqual(len(names), 5)
+        self.assertEqual(len(names), 6)
         self.assertEqual(len(set(names)), len(names))
 
     def test_local_check_junit_producer_checker_and_upload_share_an_absolute_path(self):
