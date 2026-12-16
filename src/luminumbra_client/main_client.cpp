@@ -153,6 +153,7 @@ __declspec(dllexport) extern const int AmdPowerXpressRequestHighPerformance = 1;
 #include "rendering/passes/PlantProcgenPass.h" //  render-only procedural plant bake (flag-gated)
 #include "rendering/passes/WaterPass.h"
 #include "rendering/rhi/DebugOutput.h" // KHR_debug annotations; callback opt-in via LUMIN_GL_DEBUG
+#include "rendering/rhi/ImGuiBackend.h"
 #include "ui/GraphicsSettingsState.h"
 #include "ui/Rml_UIManager.h"
 #include "ui/core/UIDataStream.h"
@@ -165,7 +166,6 @@ __declspec(dllexport) extern const int AmdPowerXpressRequestHighPerformance = 1;
 #include <array>
 #include <atomic>
 #include <backends/imgui_impl_glfw.h>
-#include <backends/imgui_impl_opengl3.h>
 #include <cctype>
 #include <chrono>
 #include <cmath>
@@ -2441,7 +2441,7 @@ int main(int argc, char* argv[]) {
             glfwSetCursorEnterCallback(window, nullptr);
         }
         if (imgui_started) {
-            ImGui_ImplOpenGL3_Shutdown();
+            Luminumbra::Rendering::Rhi::ImGuiBackend::shutdown();
             ImGui_ImplGlfw_Shutdown();
             ImGui::DestroyContext();
             imgui_started = false;
@@ -2640,8 +2640,7 @@ int main(int argc, char* argv[]) {
         ImGui::CreateContext();
         ImGui::GetIO().IniFilename = nullptr; // Layouts persist only through user.developer.
         Luminumbra::Client::Debug::ApplyDeveloperTheme({}, root_path_str);
-        ImGui_ImplGlfw_InitForOpenGL(window, false);
-        ImGui_ImplOpenGL3_Init("#version 450");
+        Luminumbra::Rendering::Rhi::ImGuiBackend::initialize(window);
         imgui_started = true;
     }
 
@@ -5948,7 +5947,7 @@ int main(int argc, char* argv[]) {
         }
 
         if (g_app.overlay.imgui_enabled) {
-            ImGui_ImplOpenGL3_NewFrame();
+            Luminumbra::Rendering::Rhi::ImGuiBackend::new_frame();
             ImGui_ImplGlfw_NewFrame();
             if (frame_presentation.imgui_delta)
                 ImGui::GetIO().DeltaTime = *frame_presentation.imgui_delta;
@@ -7816,7 +7815,7 @@ int main(int argc, char* argv[]) {
                 }
                 RefreshInputOwnership(window);
                 ImGui::Render();
-                ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
+                Luminumbra::Rendering::Rhi::ImGuiBackend::render(ImGui::GetDrawData());
             }
         }
         if (g_rb_active || frame_attribution_enabled)

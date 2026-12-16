@@ -103,31 +103,15 @@ gate_checks+=",performance-unnecessary-value-param"
 gate_checks+=",cppcoreguidelines-avoid-non-const-global-variables"
 gate_checks+=",readability-function-cognitive-complexity"
 
-# Keep every other blocking check enabled for translation units with known
-# non-const global state while enforcing the check everywhere else.
-tracked_global_tus=(
-    # Owns the four process-wide GL-debug diagnostic counters.
-    "src/luminumbra_client/core/RuntimeScenarioConfig.cpp"
-)
-tracked_global_gate_checks="$gate_checks,-cppcoreguidelines-avoid-non-const-global-variables"
+# Serialize the checkout path as a JSON string, including any regex metacharacters.
+header_filter="$(python3 -I -B "$repo_root/tools/ci/check_tidy_suppressions.py" --header-filter)"
 
 # Threshold 250 is the smallest round value that grandfathers every existing
 # function (current worst first-party function scores 243).
 gate_config='{
   "Checks": "'"$gate_checks"'",
   "WarningsAsErrors": "*",
-  "HeaderFilterRegex": "^(src|include|test)/",
-  "FormatStyle": "file",
-  "CheckOptions": [
-    {"key": "readability-function-cognitive-complexity.Threshold", "value": "250"},
-    {"key": "modernize-use-nullptr.NullMacros", "value": "NULL"}
-  ]
-}'
-
-tracked_global_gate_config='{
-  "Checks": "'"$tracked_global_gate_checks"'",
-  "WarningsAsErrors": "*",
-  "HeaderFilterRegex": "^(src|include|test)/",
+  "HeaderFilterRegex": '"$header_filter"',
   "FormatStyle": "file",
   "CheckOptions": [
     {"key": "readability-function-cognitive-complexity.Threshold", "value": "250"},
@@ -258,8 +242,7 @@ if [[ "${#tidy_files[@]}" -eq 0 && -z "$changed_from" && -z "$files0_from" ]]; t
     exit 1
 fi
 
-# Partition only after compile-database discovery and changed-file filtering,
-# before splitting the selected units by their tracked-global configuration.
+# Partition only after compile-database discovery and changed-file filtering.
 mapfile -d '' -t tidy_files < <(
     python3 "$script_dir/tidy_cache.py" shard --repo-root "$repo_root" --shard "$shard" -- "${tidy_files[@]}"
 )
@@ -271,24 +254,6 @@ if [[ "${#tidy_files[@]}" -eq 0 ]]; then
     echo "clang-tidy shard $shard has nothing to analyse."
     exit 0
 fi
-
-regular_tidy_files=()
-tracked_global_tidy_files=()
-for tidy_file in "${tidy_files[@]}"; do
-    relative_path="${tidy_file#"$repo_root/"}"
-    is_tracked_global_tu=false
-    for tracked_global_tu in "${tracked_global_tus[@]}"; do
-        if [[ "$relative_path" == "$tracked_global_tu" ]]; then
-            is_tracked_global_tu=true
-            break
-        fi
-    done
-    if [[ "$is_tracked_global_tu" == true ]]; then
-        tracked_global_tidy_files+=("$tidy_file")
-    else
-        regular_tidy_files+=("$tidy_file")
-    fi
-done
 
 run_tidy_batch() {
     local config="$1"
@@ -320,13 +285,11 @@ esac
 cache_started="$(date +%s)"
 
 set +e
-run_tidy_batch "$gate_config" "${regular_tidy_files[@]}"
+run_tidy_batch "$gate_config" "${tidy_files[@]}"
 tidy_status=$?
-run_tidy_batch "$tracked_global_gate_config" "${tracked_global_tidy_files[@]}"
-tracked_global_tidy_status=$?
 set -e
 
-if [[ "$tidy_status" -ne 0 || "$tracked_global_tidy_status" -ne 0 ]]; then
+if [[ "$tidy_status" -ne 0 ]]; then
     echo "clang-tidy gate failed (status $tidy_status). Fix the diagnostics above; the checks in scripts/tidy.sh are blocking." >&2
     exit 1
 fi

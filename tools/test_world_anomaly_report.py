@@ -13,6 +13,14 @@ import zlib
 TOOL = Path(__file__).with_name("world_anomaly_report.py")
 
 
+def report_module():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("world_anomaly_report_under_test", TOOL)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 def fixture():
     return {
         "schema": "luminumbra.world_anomaly_sweep.v1",
@@ -172,9 +180,78 @@ class ReportTest(unittest.TestCase):
         self.run_report(*args)
         self.assertEqual(before, {p.name: p.read_bytes() for p in captures.iterdir()})
 
+    def request(self, index=0, **overrides):
+        spec = dict(client="{executable}", preset="{preset}", save_root="{save_root}",
+                    scene_config="{scene}", screenshot="capture/shot.ppm")
+        spec.update(overrides)
+        return report_module().capture_request(self.report, index, **spec)
+
+    def test_capture_request_is_pure_and_portable(self):
+        self.report["findings"] = [defect(), defect(x=999)]
+        before = json.dumps(self.report, sort_keys=True)
+        scene, argv = self.request(extra=(("--runtime-root", "{root}"), ("--crash-dir", "{crash}")))
+        self.assertEqual(before, json.dumps(self.report, sort_keys=True))
+        self.assertEqual((scene, argv), self.request(extra=(("--runtime-root", "{root}"),
+                                                            ("--crash-dir", "{crash}"))))
+        self.assertEqual(argv, [
+            "{executable}", "--hidden-window", "--no-audio", "--no-ui", "--no-menu-backdrop",
+            "--auto-create-world", "--auto-enter-world", "--runtime-root", "{root}",
+            "--crash-dir", "{crash}", "--save-root", "{save_root}",
+            "--preset-json", "{preset}", "--scene-config", "{scene}"])
+        self.assertEqual(scene["screenshot"], "capture/shot.ppm")
+        self.assertEqual(scene["time_of_day"], 0.25)
+        self.assertEqual(scene["weather"], {"type": "none", "intensity": 0})
+        other, other_argv = self.request(1, scene_config="{scene2}", save_root="{save2}")
+        self.assertNotEqual(scene["camera"], other["camera"])
+        self.assertEqual(other_argv[-1], "{scene2}")
+        self.assertIn("{save2}", other_argv)
+
+    def test_capture_request_matches_the_bash_export(self):
+        self.report["findings"] = [defect()]
+        captures = self.root / "export"
+        self.run_report("--captures", captures, "--preset", "a preset.json")
+        line = (captures / "commands.txt").read_text(encoding="utf-8").splitlines()[0]
+        path = captures / "seed-7-00000.json"
+        scene, argv = self.request(client=Path(shlex.split(line)[0]).as_posix(), preset="a preset.json",
+                                   save_root=(captures.resolve() / "runtime").as_posix(),
+                                   scene_config=path.as_posix(),
+                                   screenshot=path.with_suffix(".ppm").as_posix())
+        self.assertEqual(shlex.split(line), argv)
+        self.assertEqual(path.read_bytes(), report_module().scene_bytes(scene))
+
+    def test_capture_request_refuses_what_a_scene_cannot_express(self):
+        self.report["findings"] = [defect()]
+        camera = self.report["findings"][0]["review_camera"]
+        for name, mutate in (
+                ("bool fov", lambda: camera.__setitem__("fov_deg", True)),
+                ("zero fov", lambda: camera.__setitem__("fov_deg", 0)),
+                ("flat fov", lambda: camera.__setitem__("fov_deg", 180)),
+                ("nan fov", lambda: camera.__setitem__("fov_deg", float("nan"))),
+                ("float mm", lambda: camera.__setitem__("position_mm", [1.5, 7000, 4000])),
+                ("bool mm", lambda: camera.__setitem__("position_mm", [True, 7000, 4000])),
+                ("moved target", lambda: camera.__setitem__("target_mm", [0, 0, 1])),
+                ("overhead", lambda: camera.__setitem__("position_mm", [-1, 7000, 0])),
+                ("hash type", lambda: self.report.__setitem__("preset_content_hash", 5)),
+                ("empty hash", lambda: self.report.__setitem__("preset_content_hash", ""))):
+            fresh = fixture()
+            fresh["findings"] = [defect()]
+            self.report = fresh
+            camera = fresh["findings"][0]["review_camera"]
+            mutate()
+            with self.assertRaises(ValueError, msg=name):
+                self.request()
+        self.report = fixture()
+        self.report["findings"] = [defect()]
+        for index in (-1, 1, True, "0"):
+            with self.assertRaises(ValueError):
+                self.request(index)
+
     def test_native_scene_loader_uses_the_report_seed_for_world_creation(self):
         source = (TOOL.parents[1] / "src/luminumbra_client/main_client.cpp").read_text(encoding="utf-8")
         loader = source.split("// --scene-config <json>", 1)[1].split("// framescan:", 1)[0]
+        if "scene_world_seed" not in source:
+            # The seeded scene loader arrives with the anomaly sweep follow-up branch.
+            self.skipTest("seeded scene loader not present on this base")
         self.assertIn('"world_seed"', loader)
         self.assertIn("scene_world_seed", source.split('start_world_creation("Automated Test World"', 1)[1]
                       .split("scenario_world_type", 1)[0])

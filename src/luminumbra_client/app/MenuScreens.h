@@ -10,6 +10,7 @@
 #include "app/ClientAppContext.h"
 #include "app/MenuPreviewInput.h"
 #include "app/MenuSceneSchedule.h"
+#include "rendering/rhi/PreviewImage.h"
 
 #include <chrono>
 #include <cstdint>
@@ -32,8 +33,7 @@ class GameSession;
 
 namespace Luminumbra::Client::App {
 
-// One full-size RGBA8 texture, bounded by GL_MAX_TEXTURE_SIZE. Release while
-// the window context is current; the destructor is then a no-op at shutdown.
+// One full-size RGBA8 backdrop. Release it while the window context is current.
 class MenuSceneImage {
 public:
     MenuSceneImage() = default;
@@ -45,9 +45,7 @@ public:
     void copy_scene_image(bool capture) const;
 
 private:
-    unsigned int m_scene_texture = 0;
-    unsigned int m_scene_framebuffer = 0;
-    int m_scene_width = 0, m_scene_height = 0;
+    Rendering::Rhi::PreviewImage m_image{Rendering::Rhi::PreviewUse::MenuBackdrop};
 };
 
 // Menu rendering retains the input ownership state alongside the scene cache.
