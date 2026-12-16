@@ -242,18 +242,28 @@ std::string WithoutRefusalOnlyCode(std::string source) {
     return source;
 }
 
-void ForwardSubmissionContract(const std::string& draw, const std::string& fragment) {
+void ForwardSubmissionContract(const std::string& draw,
+                               const std::string& fragment,
+                               bool encoded = false) {
     Contains(draw, "std::optional<GBufferDiagnosticAttachment> diagnostic_attachment;");
     Contains(draw, "if (auto* capture = GBufferDiagnosticCapture::Current())");
-    Contains(draw, "DiagnosticExtent{ctx.internal_w(), ctx.internal_h()}");
+    Contains(draw,
+             encoded ? "scene.target, {ctx.internal_w(), ctx.internal_h()}"
+                     : "DiagnosticExtent{ctx.internal_w(), ctx.internal_h()}");
     Contains(draw, "draw_shader = capture->variant(draw_shader, false)");
     Contains(draw, "capture->write_current({.mesh_path = {},");
     Contains(draw, ".lod = 0");
     Contains(draw, ".ownership = DiagnosticOwnership::Live");
     Contains(draw, ".pass = DiagnosticPass::Forward");
     Contains(draw, ".provenance = DiagnosticProvenance::Mesh");
-    EXPECT_LT(draw.find("diagnostic_attachment.emplace("), draw.find("draw_shader->use()"));
-    EXPECT_LT(draw.find("capture->write_current("), draw.find("AttributedGl::Submit"));
+    if (encoded) {
+        EXPECT_LT(draw.find("Rhi::attach_forward("), draw.find("capture->variant("));
+        Contains(draw, ".write = Rhi::ParameterWriter(write)");
+    } else {
+        EXPECT_LT(draw.find("diagnostic_attachment.emplace("), draw.find("draw_shader->use()"));
+    }
+    EXPECT_LT(draw.find("capture->write_current("),
+              draw.find(encoded ? "graphics().draw_fullscreen(" : "AttributedGl::Submit"));
     EXPECT_EQ(Count(draw, "capture->write_current("), 1u);
     Contains(fragment,
              "#ifdef LUMIN_DIAG_IDS\nlayout (location = 6) out uvec4 gDiagnosticIds;\n"
@@ -587,7 +597,7 @@ TEST(DiagnosticAttribution, DeferredAttachmentScopeEndsBeforeCallerStateRestorat
                   .find("GBufferDiagnosticAttachment"),
               std::string::npos);
     EXPECT_EQ(SourceHash(Body(Read(kTargets), "void CreateGBufferTargets(")),
-              0x87b070d8d24c6b19ull);
+              0xf61dc7e9cc3a5e45ull);
 }
 
 TEST(DiagnosticAttribution, TerrainSubmitsOriginalCommandsInBucketOrderWithResidentMetadata) {
@@ -3890,12 +3900,11 @@ TEST(WaterfallSurvey, BakedEndpointsAreaFacingAndDiagnosticIndicesStayTogether) 
         EXPECT_NEAR(top.x, site.crest.x, 0.001f);
         EXPECT_NEAR(top.z, site.crest.z, 0.001f);
         EXPECT_FLOAT_EQ(top.y, world.GetTerrainHeightAt(site.crest.x, site.crest.z));
-        EXPECT_NEAR(glm::length(bottom - site.foot), 0.0f, 0.001f);
-        // A fall landing in a lake or the sea ends at that water surface.
-        EXPECT_NEAR(bottom.y,
-                    std::max(world.GetTerrainHeightAt(site.foot.x, site.foot.z),
-                             world.WaterLevelAt(site.foot.x, site.foot.z)),
-                    0.001f);
+        EXPECT_NEAR(bottom.x, site.foot.x, 0.001f);
+        EXPECT_NEAR(bottom.z, site.foot.z, 0.001f);
+        // Neither end can float at the generated level before a live grid arrives.
+        EXPECT_NEAR(bottom.y, world.GetTerrainHeightAt(site.foot.x, site.foot.z), 0.001f);
+        EXPECT_NEAR(vertex(6).y, bottom.y + 0.10f, 0.001f);
         const auto triangle_normal = glm::cross(vertex(1) - vertex(0), vertex(2) - vertex(0));
         EXPECT_GT(glm::length(triangle_normal), 0.0f);
         EXPECT_GT(glm::dot(triangle_normal, glm::vec3(site.flow_dir.x, 0, site.flow_dir.y)), 0.0f);
@@ -3934,15 +3943,17 @@ TEST(WaterfallSurvey, BakedEndpointsAreaFacingAndDiagnosticIndicesStayTogether) 
 
 TEST(WaterfallSurvey, TopUpdateAndDefectDiagnosticsStayOutsideDrawSubmission) {
     const auto source = Read("src/luminumbra_client/rendering/passes/WaterfallPass.cpp");
-    Contains(Body(source, "void WaterfallPass::update_liveness("), "update_sheet_tops(world);");
-    Contains(Body(source, "void WaterfallPass::destroy_geometry()"), "m_sheet_tops.clear();");
-    const auto update = Body(source, "void WaterfallPass::update_sheet_tops(");
+    Contains(Body(source, "void WaterfallPass::update_liveness("), "update_sheet_heights(world);");
+    Contains(Body(source, "void WaterfallPass::destroy_geometry()"), "m_sheet_grids.clear();");
+    const auto update = Body(source, "void WaterfallPass::update_sheet_heights(");
     Contains(update, "std::min(std::size_t{16}, m_sheet_sites.size())");
-    Contains(update, "std::abs(top_y - state.y) > 0.05f");
-    Contains(update, "state.grid_present != grid_present");
+    Contains(update, "std::abs(height - previous) > 0.05f");
+    Contains(update, "*grid != cell.has_value()");
     Contains(update, "std::array<std::size_t, 3>{0, 3, 5}");
+    Contains(update, "std::array<std::size_t, 3>{1, 2, 4}");
+    Contains(update, "foot_y + kPoolLift");
     Contains(update, "glBufferSubData(");
-    EXPECT_EQ(Body(source, "void WaterfallPass::execute(").find("update_sheet_tops"),
+    EXPECT_EQ(Body(source, "void WaterfallPass::execute(").find("update_sheet_heights"),
               std::string::npos);
     const auto draw = Body(source, "void WaterfallPass::execute(");
     Contains(draw, "const auto uniforms = sheet_uniforms(i);");
@@ -4019,18 +4030,24 @@ TEST(DiagnosticAttribution, WeatherOverlayAttributesItsOriginalOpaqueCompositeDr
     const auto draw = Body(Read("src/luminumbra_client/rendering/passes/SkyboxPass.cpp"),
                            "const glm::mat4& projection)");
     const auto shader = Read("res/shaders/weather_system.frag");
-    ForwardSubmissionContract(draw, shader);
-    Contains(draw, "glGetNamedFramebufferAttachmentParameteriv(ctx.lit_scene.id,");
-    Contains(draw, "GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE");
-    Contains(draw, "if (attachment_type == GL_TEXTURE)");
-    Contains(draw, "GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME");
-    Contains(WithoutWhitespace(draw),
-             "diagnostic_attachment.emplace(ctx.lit_scene.id,static_cast<GLuint>(color_texture),");
+    ForwardSubmissionContract(draw, shader, true);
+    const auto attach = Body(Read("src/luminumbra_client/rendering/rhi/gl/DrawResources.cpp"),
+                             "void attach_forward(");
+    Contains(attach, "glGetNamedFramebufferAttachmentParameteriv(framebuffer,");
+    Contains(attach, "GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE");
+    Contains(attach, "if (attachment_type == GL_TEXTURE)");
+    Contains(attach, "GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME");
+    Contains(WithoutWhitespace(attach),
+             "diagnostic_attachment.emplace(framebuffer,static_cast<GLuint>(color_texture),");
     Contains(draw, ".shader_variant = \"weather_overlay\"");
     Contains(draw, ".generated_mesh = \"weather-overlay/fullscreen-quad\"");
-    EXPECT_LT(draw.find("if (!m_weather_shader"), draw.find("diagnostic_attachment.emplace("));
-    EXPECT_LT(draw.find("if (!ctx.lit_scene.id"), draw.find("diagnostic_attachment.emplace("));
-    EXPECT_EQ(Count(draw, "glDrawArrays,"), 1u);
+    EXPECT_LT(draw.find("if (!m_weather_shader"), draw.find("Rhi::attach_forward("));
+    EXPECT_LT(draw.find("if (!registry.valid(scene.target)"), draw.find("Rhi::attach_forward("));
+    EXPECT_EQ(Count(draw, "graphics().draw_fullscreen("), 1u);
+    const auto submit =
+        Body(Read("src/luminumbra_client/rendering/rhi/gl/GraphicsDevice.cpp"), "void submit(");
+    EXPECT_EQ(Count(submit, "glDrawArrays,"), 1u);
+    EXPECT_LT(submit.find("draw.write(program)"), submit.find("glDrawArrays,"));
     EXPECT_EQ(draw.find("weather_overlay_contributor_uninstrumented"), std::string::npos);
     using namespace Luminumbra::Rendering;
     DiagnosticDrawTable table;
@@ -4067,14 +4084,13 @@ TEST(DiagnosticAttribution, WeatherOverlayCaptureOffBytesAndCaptureProgramRestor
     const auto source = Read("src/luminumbra_client/rendering/passes/SkyboxPass.cpp");
     const auto draw = Body(source, "const glm::mat4& projection)");
     EXPECT_EQ(SourceHash(WithoutForwardSubmissionDiagnostics(draw, "m_weather_shader")),
-              0x522af1534eb516d0ull);
+              0x8768a7d97b8ba040ull);
     EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(Read("res/shaders/weather_system.frag"), 3)),
               0xf5c096c426706274ull);
     Contains(draw, "WeatherProgramRestore diagnostic_program;");
     Contains(draw, "diagnostic_program.shader = m_weather_shader.get();");
     const auto restore = Body(source, "~WeatherProgramRestore()");
-    Contains(restore,
-             "if (shader) {\n            AttributedGl::UseProgram(glUseProgram, shader->Id());");
+    Contains(restore, "if (shader) {\n            shader->use();");
     // Attachment destruction precedes restoring the production program, also on unwind.
     EXPECT_LT(draw.find("WeatherProgramRestore diagnostic_program;"),
               draw.find("std::optional<GBufferDiagnosticAttachment> diagnostic_attachment;"));

@@ -14,8 +14,8 @@ The current milestone is [v0.3.3 — Distant creatures and far-world binding](ht
   simulation with indexed saves.
 - **Diagnostics-only binding** can connect Ladder to a running session.
   Ordinary supported sessions still need production binding in v0.3.3.
-- **Creature persistence and admission** now cover the regional transaction,
-  retention and policy identity. Population activation, coarse simulation and
+- **Creature simulation** covers the regional transaction, retention,
+  policy identity, coarse steps and AI admission. Population activation and
   deterministic promotion and demotion remain in v0.3.3.
 - **Deferred native qualification** belongs to v0.3.4. The tests below identify
   what can be checked in isolation. They confer no native or visual approval.
@@ -189,13 +189,17 @@ checks rollback, the last departure and continuation. The persistent ecology
 projection in `src/luminumbra_common/ai/EcologyHash.h` uses persistent IDs.
 `src/luminumbra_common/ai/DistantPolicy.cpp` validates species and population
 limits and binds the captured policy to session, peer and replay admission.
+The [coarse kernel](@ref creature-coarse) in
+`src/luminumbra_common/ai/CreatureCoarse.h` advances admitted distant
+creatures. `test/common/CreatureCoarse_test.cpp` checks the ecology hash
+across worker counts and reload. `test/ai/creature_region_gates_test.cpp`
+checks the captured tier for actors and neighbors.
 
 **Remaining work for v0.3.3.** [#137](https://github.com/d-addison/luminumbra/issues/137)
 and [#251](https://github.com/d-addison/luminumbra/issues/251) track the distant
 simulation work (DS S8).
 
-- Integrate bounded coarse needs, ageing, reproduction and travel with the AI
-  gates. Complete session tiers, controller and physics reconstruction, frozen
+- Complete session tiers, controller and physics reconstruction, frozen
   border traversal and deterministic promotion and demotion.
 - Activate population and exercise populated replay and a 30-minute
   headless comparison of uninterrupted and save/load runs with matching

@@ -93,27 +93,6 @@
       "count": 2
     },
     {
-      "tu": "src/luminumbra_client/rendering/passes/TaauPass.cpp",
-      "compiler": "clang",
-      "file": "src/luminumbra_client/app/ProgramFirstUse.h",
-      "option": "sign-conversion",
-      "count": 2
-    },
-    {
-      "tu": "src/luminumbra_client/rendering/passes/TaauPass.cpp",
-      "compiler": "gcc",
-      "file": "src/luminumbra_client/app/ProgramFirstUse.h",
-      "option": "sign-conversion",
-      "count": 2
-    },
-    {
-      "tu": "src/luminumbra_client/rendering/passes/TaauPass.cpp",
-      "compiler": "gcc",
-      "file": "src/luminumbra_client/rendering/passes/TaauPass.cpp",
-      "option": "sign-conversion",
-      "count": 6
-    },
-    {
       "tu": "src/luminumbra_client/ui/components/common/Button.cpp",
       "compiler": "clang",
       "file": "src/luminumbra_client/ui/components/common/Button.cpp",

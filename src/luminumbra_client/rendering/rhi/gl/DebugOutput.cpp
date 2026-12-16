@@ -1,4 +1,5 @@
-#include "GlDebugOutput.h"
+#include "DebugOutput.h"
+#include "../DebugOutput.h"
 
 #include "core/Log.h"
 #include "core/RuntimeScenarioConfig.h"
@@ -6,7 +7,7 @@
 
 #include <atomic>
 
-namespace Luminumbra::Rendering::GlDebug {
+namespace Luminumbra::Rendering::Rhi {
 
 namespace {
 
@@ -77,13 +78,13 @@ const char* severity_str(GLenum severity) {
 
 } // namespace
 
-void GLAPIENTRY debug_message_router(GLenum source,
-                                     GLenum type,
-                                     GLuint id,
-                                     GLenum severity,
-                                     GLsizei length,
-                                     const GLchar* message,
-                                     const void* user_param) {
+void GLAPIENTRY Gl::debug_message_router(GLenum source,
+                                         GLenum type,
+                                         GLuint id,
+                                         GLenum severity,
+                                         GLsizei length,
+                                         const GLchar* message,
+                                         const void* user_param) {
     (void)length;
     (void)user_param;
 
@@ -94,8 +95,7 @@ void GLAPIENTRY debug_message_router(GLenum source,
     auto& counters = Client::ScenarioHarness::GetGLDebugRuntimeCounters();
     counters.messages.fetch_add(1, std::memory_order_relaxed);
 
-    // An ERROR type, or anything the driver flags HIGH, is a real fault: surface it
-    // as an error regardless of the message type.: we only log it.
+    // Count both API errors and high-severity messages as runtime errors.
     const bool is_error = (type == GL_DEBUG_TYPE_ERROR) || (severity == GL_DEBUG_SEVERITY_HIGH);
     if (is_error) {
         counters.errors.fetch_add(1, std::memory_order_relaxed);
@@ -131,7 +131,7 @@ void GLAPIENTRY debug_message_router(GLenum source,
     }
 }
 
-bool InstallGlDebugCallback() {
+bool install_debug_output() {
     if (InstalledState().load(std::memory_order_acquire)) {
         return true; // idempotent
     }
@@ -158,7 +158,7 @@ bool InstallGlDebugCallback() {
     // the logged location is actionable (and so a breakpoint in the router lands on
     // the culprit). This is the slow part — hence the env gate.
     glEnable(GL_DEBUG_OUTPUT_SYNCHRONOUS);
-    glDebugMessageCallback(&debug_message_router, nullptr);
+    glDebugMessageCallback(&Gl::debug_message_router, nullptr);
 
     // Default filter: enable everything, then suppress NOTIFICATION severity unless
     // running verbose. NOTIFICATION is mostly buffer-residency / redundant-state spam.
@@ -181,11 +181,11 @@ bool InstallGlDebugCallback() {
 #endif
 }
 
-bool IsGlDebugInstalled() {
+bool debug_output_installed() {
     return InstalledState().load(std::memory_order_acquire);
 }
 
-GlDebugCounters GetGlDebugCounters() {
+DebugCounters debug_counters() {
     const auto stats = Client::ScenarioHarness::CurrentGLDebugRuntimeStats();
     return {.total = stats.messages,
             .errors = stats.errors,
@@ -193,39 +193,4 @@ GlDebugCounters GetGlDebugCounters() {
             .notifications = stats.notifications};
 }
 
-void LabelGlObject(GLenum identifier, GLuint name, const std::string& label) {
-    if (name == 0) {
-        return;
-    }
-#ifdef GL_VERSION_4_3
-    if (glObjectLabel) {
-        glObjectLabel(identifier, name, -1, label.c_str());
-    }
-#else
-    (void)identifier;
-    (void)label;
-#endif
-}
-
-GlDebugGroup::GlDebugGroup(const std::string& label) {
-#ifdef GL_VERSION_4_3
-    if (glPushDebugGroup && glPopDebugGroup) {
-        // GL_DEBUG_SOURCE_APPLICATION + a fixed id keeps these out of the driver's
-        // own marker namespace. length=-1 => null-terminated string.
-        glPushDebugGroup(GL_DEBUG_SOURCE_APPLICATION, 0u, -1, label.c_str());
-        m_pushed = true;
-    }
-#else
-    (void)label;
-#endif
-}
-
-GlDebugGroup::~GlDebugGroup() {
-#ifdef GL_VERSION_4_3
-    if (m_pushed && glPopDebugGroup) {
-        glPopDebugGroup();
-    }
-#endif
-}
-
-} // namespace Luminumbra::Rendering::GlDebug
+} // namespace Luminumbra::Rendering::Rhi

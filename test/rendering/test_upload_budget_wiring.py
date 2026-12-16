@@ -67,8 +67,8 @@ class UploadBudgetWiring(unittest.TestCase):
         for field in ("crest", "foot", "sheet_draws", "frame_sheet_draws", "live_factor",
                       "session_ticked", "finite_hydrology", "crest_grid", "generated_depth_m"):
             self.assertIn('"' + field + '"', survey)
-        self.assertIn('{"session_ticked", false}', survey)
-        self.assertIn("session was not ticked", survey)
+        self.assertIn('{"session_ticked", true}', survey)
+        self.assertNotIn("session was not ticked", survey)
         self.assertIn("SceneSurveyWaterfall {}", survey)
         self.assertLess(survey.index("if (!settle_uploads("),
                         survey.index("pipeline.waterfall_sheet_diagnostic(site_index)"))
@@ -106,10 +106,16 @@ class UploadBudgetWiring(unittest.TestCase):
                           "SceneSurveyWaterfall {}", "ScanFrame("):
             self.assertLess(target.index(guard) + len(guard), target.index(operation), operation)
 
-    def test_waterfall_survey_depth_probe_labels_the_unticked_session(self):
+    def test_survey_ticks_at_the_feature_once_before_presentation_and_samples_local_cells(self):
         survey = read(RENDERING / "SceneSurvey.cpp")
-        self.assertEqual(survey.count("session was not ticked"), 1)
-        self.assertIn('{"session_ticked", false}', survey)
+        target = compact(body(survey, "for (const SurveyTarget& t : targets)"))
+        self.assertEqual(target.count("AdvanceSurveyWater("), 1)
+        self.assertIn("if (!AdvanceSurveyWater(session, ", target)
+        self.assertLess(target.index("AdvanceSurveyWater("), target.index("pipeline.render_frame("))
+        self.assertNotIn("TickSimulation(", target)
+        for field in ("depth_mm", "upstream_mm", "downstream_mm", "foot_mm", "session_ticks"):
+            self.assertIn('"' + field + '"', target)
+        self.assertNotIn("debug_max_water_depth_mm", target)
 
     def test_waterfall_submission_counters_cover_shipping_and_capture(self):
         source = read(RENDERING / "passes/WaterfallPass.cpp")
@@ -247,8 +253,8 @@ class UploadBudgetWiring(unittest.TestCase):
         self.assertIn("if (site.terrain_anchors_known == 1)", live)
         self.assertIn("for (const auto& anchor : site.terrain_anchors)", live)
         self.assertIn(guard, live)
-        self.assertLess(live.index(guard), live.index("debug_water_grid_at("))
-        self.assertNotIn("GetTerrainHeightAt(", live[:live.index("debug_water_grid_at(")])
+        self.assertLess(live.index(guard), live.index("LiveWaterCellAt("))
+        self.assertNotIn("GetTerrainHeightAt(", live[:live.index("LiveWaterCellAt(")])
         detect_source = read(ROOT / "src/luminumbra_common/world/WaterfallSites.cpp")
         detect = compact(body(detect_source, "std::vector<WaterfallSite> DetectWaterfalls("))
         self.assertIn("site.terrain_anchors = std::array{", detect)
@@ -273,7 +279,7 @@ class UploadBudgetWiring(unittest.TestCase):
         self.assertEqual(source.count("Rendering::LiveWaterFactorAt("), 1)
         self.assertIn("for (std::size_t i = 0; i < m_sheet_sites.size(); ++i)", update)
         self.assertIn("m_live_factors[i] = std::isfinite(live) ? std::clamp(live, 0.0f, 1.0f) : 0.0f;", update)
-        self.assertIn("particle_pass->set_waterfall_live_factors(m_live_factors);", update)
+        self.assertIn("particle_pass->set_waterfall_live_factors(m_live_factors, offsets);", update)
         for allocation in ("push_back", "resize", "reserve", "assign", "new "):
             self.assertNotIn(allocation, update)
         prepare = body(self.pipeline, "void RenderPipeline::prepare_frame(")
@@ -295,6 +301,8 @@ class UploadBudgetWiring(unittest.TestCase):
         self.assertNotIn("m_particles", scale)
         spawn = compact(body(particles, "void ParticlePass::spawn_from_emitter("))
         self.assertIn("emitter.data.spawn_rate * emitter.spawn_scale", spawn)
+        self.assertIn("origin.y += emitter.landing_offset_y;", spawn)
+        self.assertIn("sheet_uniforms(i).foot_y - m_sheet_sites[i].foot.y", update)
 
     def test_waterfall_roar_consumes_live_selection_gain_and_repositions_on_handoff(self):
         audio = read(ROOT / "src/luminumbra_client/app/FrameAudio.cpp")
@@ -495,14 +503,28 @@ class UploadBudgetWiring(unittest.TestCase):
                               dict(terrain_mesh_required=required, has_active_mesh=active))
                 self.assertEqual(actual, required and not active)
 
+    def test_upload_activity_and_candidates_share_one_inventory_visit_per_lane(self):
+        manage = body(self.pipeline, "void RenderPipeline::manage_mesh_gpu_resources(")
+        loop = "for (const auto& chunk : chunks)"
+        self.assertEqual(manage.count(loop), 1)
+        visit = compact(body(manage, loop))
+        self.assertEqual(visit.count("records.find(chunk.id)"), 1)
+        self.assertLess(visit.index("last_seen_frame = resource_frame"),
+                        visit.index("!chunk.water_metadata_valid"))
+        self.assertLess(visit.index("frames_since_inactive >= inactive_ttl"),
+                        visit.index("m_near_terrain_refinement.observe("))
+        self.assertIn("destination.push_back(", visit)
+        self.assertLess(manage.index("for (const auto id : expired)"),
+                        manage.index("refresh_uploads("))
+
     def test_water_only_activity_retires_terrain_allocation_and_ground_support(self):
         manage = body(self.pipeline, "void RenderPipeline::manage_mesh_gpu_resources(")
         activity = compact(body(manage, "for (const auto& chunk : chunks)"))
         self.assertEqual(activity.count("found->second.last_seen_frame = resource_frame;"), 1)
         # Evaluate the actual admission condition for both template instantiations.
         # The old unconditional insert must fail on a water-only terrain record.
-        match = re.search(r"if \((.*?)\) \{ const auto found = records.find\(chunk.id\);", activity)
-        condition = match.group(1) if match else "True"
+        self.assertIn("if (active) { found->second.last_seen_frame = resource_frame;", activity)
+        condition = re.search(r"const bool active = (.*?);", activity).group(1)
         condition = condition.replace("chunk.has_terrain_mesh()", "terrain")
         condition = condition.replace("||", " or ").replace("&&", " and ")
         for water in (False, True):
@@ -3084,7 +3106,7 @@ class UploadBudgetWiring(unittest.TestCase):
             r'|glGetError\(\)\s*==\s*GL_NO_ERROR\)\s*\{?\s*break;')
         infrastructure = {
             'src/luminumbra_client/core/HardwareInfo.cpp': 1,
-            'src/luminumbra_client/rendering/RenderResourceRegistry.cpp': 2,
+            'src/luminumbra_client/rendering/rhi/gl/ResourceStorage.cpp': 2,
             'src/luminumbra_client/rendering/passes/ChunkGeometryPool.cpp': 2,
             'src/luminumbra_client/ui/gl3/RmlUi_Renderer_GL3.cpp': 1,
         }
@@ -3163,7 +3185,7 @@ class UploadBudgetWiring(unittest.TestCase):
             self.assertLess(check, capture.index("std::filesystem::create_directories("))
         resize = body(self.pipeline, "bool RenderPipeline::resize_graphics_targets(")
         self.assertIn("m_render_registry.replace_targets(", resize)
-        registry = read(RENDERING / "RenderResourceRegistry.cpp")
+        registry = read(RENDERING / "rhi/gl/ResourceStorage.cpp")
         allocation = body(registry, "bool allocate_texture_storage(")
         self.assertIn("while (glGetError() != GL_NO_ERROR)", allocation)
 
@@ -4096,8 +4118,8 @@ class NightLightingSourceTests(unittest.TestCase):
 
 class UniformCacheWiring(unittest.TestCase):
     def test_location_hit_has_one_container_lookup_and_misses_remain_cached(self):
-        source = read(RENDERING / "Shader.cpp")
-        lookup = body(source, "GLint Shader::getUniformLocation(")
+        source = read(RENDERING / "rhi/gl/Program.cpp")
+        lookup = body(source, "GLint getUniformLocation(")
         # Container access is the work oracle; glGetUniformLocation alone cannot
         # distinguish the old double-probe hit from the retained-iterator hit.
         self.assertEqual(lookup.count("m_uniformLocationCache.find("), 1)
@@ -4105,7 +4127,12 @@ class UniformCacheWiring(unittest.TestCase):
         self.assertRegex(lookup, r"return\s+\w+->second\s*;")
         self.assertEqual(lookup.count("glGetUniformLocation("), 1)
         self.assertRegex(lookup, r"m_uniformLocationCache\.(?:try_)?emplace\(std::move\(owned_name\), location\)")
-        self.assertIn("m_uniformLocationCache.clear();", body(source, "bool Shader::Reload("))
+        # Each linked generation owns its cache. A failed candidate cannot clear it.
+        self.assertIn("m_uniformLocationCache", body(source, "struct LinkedProgram"))
+        self.assertIn("m_entries[index].reset()", body(source, "void release(ProgramHandle"))
+        reload = body(read(RENDERING / "Shader.cpp"), "bool Shader::Reload(")
+        self.assertLess(reload.index("ValidateReflectedLayout("),
+                        reload.index("m_program = std::move(candidate);"))
         gbuffer = read(RENDERING / "passes/GBufferPass.cpp")
         for key in ("candidatePath", "basePath", "mesh_info.meshPath"):
             self.assertNotRegex(gbuffer, r"m_(?:skinnedMeshCache|meshCache)\s*\[\s*"
@@ -4133,10 +4160,13 @@ class UniformCacheWiring(unittest.TestCase):
         # generation: no per-element names, no per-frame name strings.
         self.assertNotIn("std::to_string(", ssao)
         self.assertNotIn("m_sample_names", ssao)
-        self.assertIn("ResolvePassUniformLocations( m_sample_location, *m_ssao.ssaoShader,", compact(ssao))
-        self.assertIn("m_sample_location.Reset();", body(ssao, "void SsaoPass::init_shaders("))
-        self.assertIn("m_sample_location.Reset();", body(ssao, "void SsaoPass::reset_shaders("))
-        self.assertEqual(ssao.count("glUniform3fv("), 1)
+        self.assertEqual(ssao.count('"u_samples[0]"'), 1)
+        self.assertIn("std::span<const Vec3>", ssao)
+        uniforms = read(RENDERING / "rhi/gl/Program.cpp")
+        upload = body(uniforms, "std::span<const Vec3> values)")
+        self.assertIn("registry().find(program)", upload)
+        self.assertIn("linked->getUniformLocation(name)", upload)
+        self.assertEqual(upload.count("glUniform3fv("), 1)
 
 
 class AerialIlluminationTests(unittest.TestCase):

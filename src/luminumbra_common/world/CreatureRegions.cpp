@@ -6,7 +6,25 @@
 
 #include <algorithm>
 #include <cmath>
+#include <map>
+#include <set>
 #include <stdexcept>
+
+namespace luminumbra::ai {
+std::map<std::string, std::uint16_t>
+DistantPolicy::SpeciesIndex(const Luminumbra::World::WorldgenDependencySnapshot& inventory) {
+    if (!inventory.species_table || inventory.species_table->size() > kMaxSpecies)
+        throw std::invalid_argument("Missing or oversized species inventory");
+    std::map<std::string, std::uint16_t> index;
+    std::set<std::uint16_t> ids;
+    for (const auto& species : inventory.species_table->all()) {
+        const auto id = species.species_id();
+        if (!ids.insert(id).second || !index.emplace(species.id, id).second)
+            throw std::invalid_argument("Duplicate creature species or colliding species ID");
+    }
+    return index;
+}
+} // namespace luminumbra::ai
 
 namespace Luminumbra::world {
 namespace {
@@ -23,39 +41,6 @@ void Demote(C::CreatureCoarseComponent& coarse, const Vec3& position) {
     coarse.z_mm = Millimetres(position.z);
 }
 
-// A travel request targets a region, not a point within it. Follow one axis
-// at a time and stop on entry. A frozen neighbor cannot acquire a new resident.
-void StepTravel(C::CreatureCoarseComponent& coarse,
-                Vec3& position,
-                float speed,
-                RegionKey owner,
-                const ActiveRegionLedger& ledger) {
-    const RegionKey target{coarse.destination_x, coarse.destination_z};
-    if (owner == target) {
-        coarse.travel_pending = false;
-        return;
-    }
-    const bool along_x = owner.x != target.x;
-    const auto coordinate = along_x ? owner.x : owner.z;
-    const auto destination = along_x ? target.x : target.z;
-    const auto direction = destination > coordinate ? 1 : -1;
-    RegionKey next = owner;
-    (along_x ? next.x : next.z) += direction;
-    auto& mm = along_x ? coarse.x_mm : coarse.z_mm;
-    if (!std::isfinite(speed) || speed < 0)
-        throw std::invalid_argument("Invalid creature speed");
-    const auto step = Millimetres(std::min(
-        speed / static_cast<float>(luminumbra::core::SimulationClock::kCanonicalTickRateHz),
-        512.0f));
-    mm += direction * step;
-    const auto neighbor = ledger.records().find(next);
-    if (neighbor != ledger.records().end() && neighbor->second.state == RegionState::Frozen) {
-        const std::int64_t lower = static_cast<std::int64_t>(coordinate) * 512000;
-        mm = std::clamp(mm, lower, lower + 511999);
-    }
-    (along_x ? position.x : position.z) = static_cast<float>(static_cast<double>(mm) / 1000.0);
-    coarse.travel_pending = ActiveRegionLedger::region_at(position) != target;
-}
 } // namespace
 
 bool GameSession::AdmitCreature(entt::entity entity) {
@@ -172,13 +157,8 @@ void GameSession::AdvanceCreatureRegions() {
         const bool in_proximity = record.visited && record.last_proximity == m_worldClock.tick();
         if (in_proximity) {
             coarse.tier = C::CreatureTier::Full;
-        } else {
-            if (coarse.tier == C::CreatureTier::Full)
-                Demote(coarse, position);
-            ++coarse.age_cadences;
-            const auto& creature = m_registry.get<C::CreatureComponent>(entity);
-            if (coarse.travel_pending && !creature.eaten)
-                StepTravel(coarse, position, creature.move_speed, key, m_activeRegionLedger);
+        } else if (coarse.tier == C::CreatureTier::Full) {
+            Demote(coarse, position);
         }
         coarse.transition = C::CreatureTransition::None;
     }
