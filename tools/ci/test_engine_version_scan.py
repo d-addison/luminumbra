@@ -57,7 +57,7 @@ def source_files():
 
 def table_options(header_text):
     block = header_text[header_text.index("kEarlyScanValueOptions"):]
-    block = block[block.index("{"):block.index("};")]
+    block = block[block.index("({"):block.index("});")]
     return re.findall(OPTION, block)
 
 
@@ -99,9 +99,11 @@ class EarlyScanOptionTable(unittest.TestCase):
         self.assertTrue(self.table)
         self.assertFalse({"--version", "--version-json"} & self.known)
 
-    def test_array_size_matches_the_entries(self):
-        match = re.search(r"std::array<std::string_view, (\d+)> kEarlyScanValueOptions", read(HEADER))
-        self.assertEqual(int(match.group(1)), len(self.table))
+    def test_array_size_is_deduced_from_the_entries(self):
+        # A hand-written count let two flag additions merge cleanly into a short array.
+        header = read(HEADER)
+        self.assertIn("kEarlyScanValueOptions = std::to_array<std::string_view>({", header)
+        self.assertIsNone(re.search(r"std::array<std::string_view, \d+> kEarlyScanValueOptions", header))
 
     def test_every_client_value_reader_flag_is_in_the_table(self):
         readers = set()
