@@ -105,8 +105,9 @@ it is non-zero, so valid input keeps its digest.
 A scheduler exception, or an edit/pin that cannot be recorded because the ledger is full, is a
 fail-stop fault: the failed schedule never mutates the ledger, the simulation clock is rewound to
 the faulting tick (whose systems ran), pending region work is dropped, the validation ceiling is raised
-to that tick, and every later tick returns zero. The server saves and exits with status 3, the
-client saves and quits, and replay recording aborts without a schedule trace. A faulted session can
+to that tick, and every later tick returns zero. The server saves and exits with status 3, even when
+the fault comes after its last tick, or with status 1 when only that save failed, the client saves
+and quits, and replay recording aborts without a schedule trace. A faulted session can
 be saved and the save loads cleanly. A failed `load_active_regions` clears the world and restores the
 previous ambient anchor.
 
