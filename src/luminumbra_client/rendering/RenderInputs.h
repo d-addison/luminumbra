@@ -19,6 +19,7 @@
 #include <functional>  // std::function (static_model_tex lookup)
 #include <glm/glm.hpp> // glm::mat4 (WaterDrawItem model)
 #include <memory>
+#include <optional>
 #include <string> // mesh-path lookup key
 #include <vector> // WaterDrawItem list
 
@@ -55,6 +56,7 @@ struct GBufferPassInput {
     FarWorldSelection far_selection;
     FarLodSystem* legacy_far = nullptr; // effective Legacy compatibility only
     FarWorldSubmitFn submit_ladder;
+    bool session_visibility = false;
     // Render-thread owner storage, refreshed by submit_ladder before trees collect.
     const FarWorldTerrainCoverage* ladder_terrain_coverage = nullptr;
 
@@ -164,6 +166,8 @@ struct ShadowPassInput {
     glm::vec3 light_direction{0.0f, -1.0f, 0.0f};
     std::uint64_t resize_generation = 0;
     bool force_full_refresh = false;
+    // Callers without a complete caster revision cannot opt into reuse.
+    std::optional<std::uint64_t> terrain_revision;
 };
 
 } // namespace Luminumbra::Rendering

@@ -17,7 +17,7 @@ import xml.etree.ElementTree as ET
 
 PROFILES = {"asan": ("debug-asan", 2, 300), "gcc": ("release", 4, 180),
             "msvc": ("release", 4, 180), "ucrt64": ("release", 4, 360)}
-SHARD_COUNTS = {"asan": 3, "gcc": 2, "msvc": 2, "ucrt64": 2}
+SHARD_COUNTS = {"asan": 3, "gcc": 3, "msvc": 2, "ucrt64": 2}
 ASAN_SUITES = ("SimBudgetWorldParity.", "AmbientDeterminismReceipt.")
 FLOORS = {"gcc": 2340, "msvc": 2320, "ucrt64": 2320, "asan": 2320}
 HEAVY_NAMES = frozenset(
@@ -320,7 +320,7 @@ def partition(all_tests, eligible, profile="gcc", timings=None):
     groups = relationship_groups(all_tests, eligible, profile)
     names = [test["name"] for test in all_tests]
     selected = set(eligible)
-    assignments = [[], []]
+    assignments = [[] for _ in range(SHARD_COUNTS[profile])]
     if profile == "asan":
         return _partition_asan(all_tests, eligible, groups, timings)
     else:
@@ -331,16 +331,17 @@ def partition(all_tests, eligible, profile="gcc", timings=None):
         # Unknown tests get at least a minute, or the largest known observation.
         unknown_weight = max([60.0, *timings.values()])
         unique = sorted({tuple(sorted(groups[name])) for name in eligible})
-        loads = [0.0, 0.0]
+        loads = [0.0] * SHARD_COUNTS[profile]
         if timings:
             unique.sort(key=lambda group: (-sum(timings.get(name, unknown_weight) for name in group), group))
         for group in unique:
-            owner = min(range(2), key=lambda index: (loads[index], index)) if timings else int(digest(group), 16) % 2
+            owner = (min(range(SHARD_COUNTS[profile]), key=lambda index: (loads[index], index)) if timings
+                     else int(digest(group), 16) % SHARD_COUNTS[profile])
             assignments[owner].extend(group)
             loads[owner] += sum(timings.get(name, unknown_weight) for name in group)
         # Preserve registration order for index selection; COST controls scheduling.
         owners = {name: owner for owner, part in enumerate(assignments) for name in part}
-        assignments = [[name for name in eligible if owners[name] == owner] for owner in range(2)]
+        assignments = [[name for name in eligible if owners[name] == owner] for owner in range(SHARD_COUNTS[profile])]
     validate_union(eligible, assignments)
     return assignments
 
@@ -352,7 +353,7 @@ def _partition_validated(all_tests, eligible, profile="gcc", timings=None, *, _p
     groups = relationship_groups(all_tests, eligible, profile)
     names = [test["name"] for test in all_tests]
     selected = set(eligible)
-    assignments = [[], []]
+    assignments = [[] for _ in range(SHARD_COUNTS[profile])]
     if profile == "asan":
         return _partition_asan(all_tests, eligible, groups, timings)
     else:
@@ -363,16 +364,17 @@ def _partition_validated(all_tests, eligible, profile="gcc", timings=None, *, _p
         # Unknown tests get at least a minute, or the largest known observation.
         unknown_weight = max([60.0, *timings.values()])
         unique = sorted({tuple(sorted(groups[name])) for name in eligible})
-        loads = [0.0, 0.0]
+        loads = [0.0] * SHARD_COUNTS[profile]
         if timings:
             unique.sort(key=lambda group: (-sum(timings.get(name, unknown_weight) for name in group), group))
         for group in unique:
-            owner = min(range(2), key=lambda index: (loads[index], index)) if timings else int(digest(group), 16) % 2
+            owner = (min(range(SHARD_COUNTS[profile]), key=lambda index: (loads[index], index)) if timings
+                     else int(digest(group), 16) % SHARD_COUNTS[profile])
             assignments[owner].extend(group)
             loads[owner] += sum(timings.get(name, unknown_weight) for name in group)
         # Preserve registration order for index selection; COST controls scheduling.
         owners = {name: owner for owner, part in enumerate(assignments) for name in part}
-        assignments = [[name for name in eligible if owners[name] == owner] for owner in range(2)]
+        assignments = [[name for name in eligible if owners[name] == owner] for owner in range(SHARD_COUNTS[profile])]
     validate_union(eligible, assignments)
     return assignments
 
@@ -439,7 +441,7 @@ def _partition_projected(all_tests, eligible, profile="gcc", timings=None):
     # Shared grouping validates closure. Canonicalize each selected component
     # once, by its local set identity, rather than once per eligible member.
     components = {id(groups[name]): groups[name] for name in eligible}
-    assignments = [[], []]
+    assignments = [[] for _ in range(SHARD_COUNTS[profile])]
     timings = {} if timings is None else timings
     require(isinstance(timings, dict) and all(isinstance(key, str) and
             isinstance(value, (int, float)) and not isinstance(value, bool) and
@@ -449,16 +451,17 @@ def _partition_projected(all_tests, eligible, profile="gcc", timings=None):
     # Each local component is canonicalized once, including overlapping edges.
     unique = sorted(tuple(group) if len(group) == 1 else tuple(sorted(group))
                     for group in components.values())
-    loads = [0.0, 0.0]
+    loads = [0.0] * SHARD_COUNTS[profile]
     if timings:
         unique.sort(key=lambda group: (-sum(timings.get(name, unknown_weight) for name in group), group))
     for group in unique:
-        owner = min(range(2), key=lambda index: (loads[index], index)) if timings else int(digest(group), 16) % 2
+        owner = (min(range(SHARD_COUNTS[profile]), key=lambda index: (loads[index], index)) if timings
+                     else int(digest(group), 16) % SHARD_COUNTS[profile])
         assignments[owner].extend(group)
         loads[owner] += sum(timings.get(name, unknown_weight) for name in group)
     # Preserve registration order for index selection; COST controls scheduling.
     owners = {name: owner for owner, part in enumerate(assignments) for name in part}
-    assignments = [[name for name in eligible if owners[name] == owner] for owner in range(2)]
+    assignments = [[name for name in eligible if owners[name] == owner] for owner in range(SHARD_COUNTS[profile])]
     validate_union(eligible, assignments)
     return assignments
 
@@ -671,9 +674,9 @@ def merge(directory, output, profile="gcc", evidence=True, full=False, selection
     print(f"Merged {len(observed)} tests")
 
 
-def collect(directory, prefix, attempt, full=False):
+def collect(directory, prefix, attempt, full=False, profile="gcc"):
     """Select each producer's latest attempt, preserving successful older shards."""
-    expected = (0,) if full else (1, 2)
+    expected = (0,) if full else tuple(shard_ids(profile))
     entries = sorted(directory.iterdir())
     if full and entries and all(path.is_file() for path in entries):
         # download-artifact extracts a lone pattern match straight into its path, so the
@@ -688,7 +691,7 @@ def collect(directory, prefix, attempt, full=False):
             stage.rename(directory / "shard-0")
         return
     selected = {}
-    pattern = re.compile(re.escape(prefix) + r"-shard-([012])-attempt-([1-9][0-9]*)")
+    pattern = re.compile(re.escape(prefix) + r"-shard-([0-9])-attempt-([1-9][0-9]*)")
     for path in entries:
         match = pattern.fullmatch(path.name)
         require(match is not None and path.is_dir(), "unexpected shard artifact")
@@ -833,6 +836,7 @@ def main(default_profile="gcc", legacy_evidence=False):
         sub.add_argument("--prefix", required=True)
         sub.add_argument("--attempt", type=int, required=True)
         sub.add_argument("--full", action="store_true")
+        sub.add_argument("--profile", choices=PROFILES, required=True)
     sub = commands.add_parser("drift")
     if not gate_only:
         sub.add_argument("--junit", type=Path, required=True)
@@ -870,7 +874,7 @@ def main(default_profile="gcc", legacy_evidence=False):
             merge(args.directory, args.output, args.profile, evidence=not legacy_evidence, full=args.full,
                   selection=selection_policy(args.needs_heavy, args.selection), reason=args.reason)
         elif args.mode == "collect":
-            collect(args.directory, args.prefix, args.attempt, args.full)
+            collect(args.directory, args.prefix, args.attempt, args.full, args.profile)
         else:
             route = gate(args.result, args.cpp, args.cancelled, args.event, args.draft, args.qualification, args.enabled, args.classification)
             print(f"route: {route}")

@@ -3,8 +3,11 @@
 #include "luminumbra_client/rendering/passes/PassUniformLocations.h"
 
 #include <gtest/gtest.h>
+#include <nlohmann/json.hpp>
 
 #include <array>
+#include <filesystem>
+#include <fstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -316,5 +319,80 @@ TEST(PassUniformLocations, ResolveHelperQueriesEachNameOncePerProgramGeneration)
     cache.Reset();
     ResolvePassUniformLocations(cache, shader, names, query);
     EXPECT_EQ(queries.size(), 12U);
+}
+// The offline shader gate (tools/ci/compile_shaders.py) keeps byte fixtures in
+// tools/ci/shader_programs.json. Replay the post-include source of each one through the
+// production define injection with the variant's defines in runtime order, so the Python
+// model and InjectShaderDefines cannot drift apart.
+TEST(ShaderSource, ManifestFixturesMatchRuntimeInjection) {
+    std::ifstream stream(std::filesystem::path(LUMINUMBRA_SOURCE_ROOT) /
+                             "tools/ci/shader_programs.json",
+                         std::ios::binary);
+    ASSERT_TRUE(stream.good());
+    const nlohmann::json manifest = nlohmann::json::parse(stream);
+    ASSERT_FALSE(manifest.at("fixtures").empty());
+    for (const nlohmann::json& fixture : manifest.at("fixtures")) {
+        SCOPED_TRACE(fixture.at("name").get<std::string>());
+        const std::string stage = fixture.at("stage").get<std::string>();
+        const std::string variant = fixture.at("variant").get<std::string>();
+        std::string source = fixture.at("pre").get<std::string>();
+        if (!variant.empty()) {
+            const nlohmann::json& entry = manifest.at("variants").at(variant);
+            std::vector<std::string> defines = entry.at("defines").get<std::vector<std::string>>();
+            if (stage == "frag" && entry.contains("fragment_defines")) {
+                for (const std::string& define :
+                     entry.at("fragment_defines").get<std::vector<std::string>>()) {
+                    defines.push_back(define);
+                }
+            }
+            if (entry.value("placement", std::string("after_version")) == "after_first_line") {
+                std::string block;
+                for (const std::string& define : defines) {
+                    block += "#define " + define + "\n";
+                }
+                source.insert(source.find('\n') + 1, block);
+            } else {
+                std::string diagnostic;
+                ASSERT_TRUE(InjectShaderDefines(source, defines, diagnostic)) << diagnostic;
+            }
+            if (stage == "frag" && entry.value("wrapper", false)) {
+                source += manifest.at("wrapper_tail").get<std::string>();
+            }
+        }
+        EXPECT_EQ(source, fixture.at("final").get<std::string>());
+    }
+}
+
+// Runtime define lists for the combined permutations: each define lands in list order after
+// the version line and the original line numbering is restored once.
+TEST(ShaderSource, CombinedDiagnosticAndLadderDefinesKeepRuntimeOrder) {
+    const std::string base = "#version 450 core\nvoid main() {}\n";
+    const std::array<std::string, 2> ids_ladder{"LUMIN_DIAG_IDS 1",
+                                                "LUMINUMBRA_FAR_WORLD_LADDER 1"};
+    std::string source = base;
+    std::string diagnostic;
+    ASSERT_TRUE(InjectShaderDefines(source, ids_ladder, diagnostic)) << diagnostic;
+    EXPECT_EQ(source,
+              "#version 450 core\n#define LUMIN_DIAG_IDS 1\n#define LUMINUMBRA_FAR_WORLD_LADDER "
+              "1\n#line 2\nvoid main() {}\n");
+
+    const std::array<std::string, 2> surface_ladder{"LUMIN_DIAG_SURFACE 1",
+                                                    "LUMINUMBRA_FAR_WORLD_LADDER 1"};
+    source = base;
+    ASSERT_TRUE(InjectShaderDefines(source, surface_ladder, diagnostic)) << diagnostic;
+    EXPECT_EQ(
+        source,
+        "#version 450 core\n#define LUMIN_DIAG_SURFACE 1\n#define LUMINUMBRA_FAR_WORLD_LADDER "
+        "1\n#line 2\nvoid main() {}\n");
+
+    const std::array<std::string, 3> zero_ids_fragment{"LUMIN_DIAG_ZERO_IDS 1",
+                                                       "LUMINUMBRA_FAR_WORLD_LADDER 1",
+                                                       "main lumin_diagnostic_original_main"};
+    source = base;
+    ASSERT_TRUE(InjectShaderDefines(source, zero_ids_fragment, diagnostic)) << diagnostic;
+    EXPECT_EQ(source,
+              "#version 450 core\n#define LUMIN_DIAG_ZERO_IDS 1\n#define "
+              "LUMINUMBRA_FAR_WORLD_LADDER 1\n#define main lumin_diagnostic_original_main\n#line "
+              "2\nvoid main() {}\n");
 }
 } // namespace

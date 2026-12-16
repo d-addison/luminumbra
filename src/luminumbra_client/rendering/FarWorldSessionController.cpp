@@ -383,8 +383,8 @@ void FarWorldSessionController::PlanAdmission() {
     }
     phase_ = Phase::Admission;
 }
-FarWorldSessionController::Phase FarWorldSessionController::Pump(std::uint64_t frame,
-                                                                 bool benchmark_warmup) {
+FarWorldSessionController::Phase FarWorldSessionController::Pump(
+    std::uint64_t frame, bool benchmark_warmup, const Producer::BeforeCopy& before_copy) {
     CheckOwner();
     if (!impl_ || !impl_->producer)
         return phase_;
@@ -448,8 +448,8 @@ FarWorldSessionController::Phase FarWorldSessionController::Pump(std::uint64_t f
                    {Producer::Error::None, FarFrozenCaptureError::WorkLimit});
             return phase_;
         }
-        state.source_operations +=
-            state.producer->pump_capture(std::min(remaining, state.limits.operations_per_pump));
+        state.source_operations += state.producer->pump_capture(
+            std::min(remaining, state.limits.operations_per_pump), before_copy);
         const auto after = clock.now(clock.context);
         work_.source_copied_bytes += state.producer->counters().copied_bytes - copied;
         const auto progress = state.producer->capture_progress();

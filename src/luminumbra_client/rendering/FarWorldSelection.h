@@ -97,7 +97,7 @@ void AdvanceSelectedFarWorld(const FarWorldSelection& selection,
 
 // Values only. The backend consumes the allocation synchronously; a pass never
 // receives or retains a borrowed resource pointer. Origin subtraction happens
-// in double before narrowing. No CPU frustum or estimated-height culling.
+// in double before narrowing.
 struct FarWorldDrawCommand {
     World::FarBuildIdentity diagnostic_identity{};
     std::array<std::int64_t, 2> diagnostic_span{};
@@ -165,6 +165,7 @@ public:
         return prepare_(command);
     }
     bool allow_records = false;
+    const struct FarTileVisibility* visibility = nullptr;
 
 private:
     std::function<bool(const FarWorldDrawCommand&)> prepare_;
@@ -172,6 +173,7 @@ private:
 struct FarWorldSubmitStats {
     std::size_t draws = 0, indices = 0, refused = 0;
     std::uint64_t water_indices = 0;
+    std::size_t mdi_commands = 0, mdi_indices = 0;
 };
 using FarWorldSubmitFn = std::function<FarWorldSubmitStats(const FarWorldPrepareDraw&)>;
 using FarWorldLegacySubmitFn = std::function<FarWorldSubmitStats()>;

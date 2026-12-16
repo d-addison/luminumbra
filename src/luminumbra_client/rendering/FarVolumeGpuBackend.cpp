@@ -1,4 +1,5 @@
 #include "FarVolumeGpuBackend.h"
+#include "FarTileVisibility.h"
 
 #include <exception>
 #include <limits>
@@ -34,6 +35,12 @@ private:
     bool active_ = true;
 };
 } // namespace
+
+bool FarVolumeDrawBatch::Culled(const FarVolumeGlAllocation& allocation,
+                                const FarWorldDrawCommand& command) const noexcept {
+    return prepare_.visibility && allocation.UsesDriver(driver_) &&
+           prepare_.visibility->Culled(command, allocation.bounds());
+}
 
 bool CheckFarVolumeGpuSizes(std::uint64_t vertices,
                             std::uint64_t indices,
@@ -89,8 +96,8 @@ std::unique_ptr<FarVolumeGpuAllocation> UploadFarVolumeGpu(const FarVolumeRender
                                  sizes.index_bytes,
                                  slot)) {
         try {
-            auto pooled =
-                std::unique_ptr<FarVolumeGlAllocation>(new FarVolumeGlAllocation(driver, sizes));
+            auto pooled = std::unique_ptr<FarVolumeGlAllocation>(
+                new FarVolumeGlAllocation(driver, sizes, mesh.bounds));
             pooled->slot_ = slot;
             pooled->pooled_ = true;
             return pooled;
@@ -107,8 +114,8 @@ std::unique_ptr<FarVolumeGpuAllocation> UploadFarVolumeGpu(const FarVolumeRender
     if (driver.HasError())
         return nullptr;
 
-    auto allocation =
-        std::unique_ptr<FarVolumeGlAllocation>(new FarVolumeGlAllocation(driver, sizes));
+    auto allocation = std::unique_ptr<FarVolumeGlAllocation>(
+        new FarVolumeGlAllocation(driver, sizes, mesh.bounds));
     RestoreBindings restore(driver, saved_vao, saved_vbo);
     driver.CreateVertexArray(allocation->vao_);
     if (driver.HasError() || !allocation->vao_)

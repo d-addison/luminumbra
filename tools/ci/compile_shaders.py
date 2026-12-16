@@ -7,6 +7,14 @@ sources, without includes or defines. Initial load and reload use the same
 permutations. RenderSmokeTest's native inventory is not recursive and recognizes
 .compute rather than .comp; this inventory deliberately covers both suffixes.
 
+shader_programs.json is the reviewed contract: stage files, include edges,
+exceptions, the program table mirroring PipelineProgramSpecs and
+AllPassShaderLayouts, the define variants each program is built with, and byte
+fixtures for the loader and define injection. Every (file, variant) tuple the
+runtime can build is compiled here, a variant's defines reach every
+non-geometry stage of its program, and the native RenderSmokeTest and
+ShaderSource tests replay the same manifest.
+
 glslang runs in desktop GLSL validation mode, using the source #version (450
 core for the engine's OpenGL 4.5 context). Do not use -V or -G: SPIR-V generation
 imposes different binding/location rules on otherwise valid OpenGL sources.
@@ -16,6 +24,7 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import dataclass
+import json
 import os
 from pathlib import Path, PurePosixPath
 import posixpath
@@ -26,36 +35,12 @@ import sys
 import tempfile
 
 
-# Explicit inventory: additions, deletions and unknown extensions require review.
-STAGE_FILES = {
-    "vert": """basic.vert foliage.vert fullscreen_tri.vert g_buffer.vert glass_oit.vert
-        instanced_mesh.vert lighting_pass.vert lightning_overlay.vert loading_hologram.vert
-        loading_visual.vert magical_particles.vert plant_procgen.vert rml.vert shadow_map.vert
-        shadow_tint.vert skinned_mesh.vert skybox.vert ssao.vert static_asset.vert
-        tree_impostor.vert volumetric_lighting.vert water.vert""".split(),
-    "frag": """basic.frag caustics_generator.frag cloud_composite.frag debug_view.frag
-        foliage.frag g_buffer.frag glass_oit.frag glass_oit_resolve.frag
-        god_rays.frag lighting_pass.frag lightning_overlay.frag loading_hologram.frag
-        loading_visual.frag magical_particles.frag plant_procgen.frag post.frag rml.frag scent_decal.frag
-        shadow_map.frag shadow_tint.frag skybox.frag ssao.frag ssao_bilateral_upsample.frag ssao_blur.frag
-        ssao_gtao.frag static_asset.frag taau_resolve.frag tree_impostor.frag
-        volumetric_lighting.frag water.frag waterfall.frag weather_system.frag""".split(),
-    "comp": """froxel_inject.comp froxel_integrate.comp grass_compact_prefix.comp
-        grass_scatter.comp hiz_pyramid.comp luminance_reduce.comp""".split(),
-    "geom": ["magical_particles.geom"],
-}
-INCLUDES = frozenset({"config_constants.gen.glsl", "far_world_position.glsl"})
-# These are Slang reflection pilots, not OpenGL inputs. Their HLSL register and
-# entry-point conventions belong to the separate pilot reflection build/tests.
-EXCLUDED = frozenset({"pilot/debug_view.frag.hlsl", "pilot/ssao.frag.hlsl"})
-LADDER_FILES = frozenset({"g_buffer.vert", "g_buffer.frag", "instanced_mesh.vert", "skinned_mesh.vert"})
-LADDER_DEFINES = ("LUMINUMBRA_FAR_WORLD_LADDER 1",)
-DIAGNOSTIC_FILES = frozenset({
-    "g_buffer.frag", "static_asset.frag", "plant_procgen.frag",
-    "scent_decal.frag", "foliage.frag", "water.frag", "glass_oit.frag", "waterfall.frag",
-    "magical_particles.frag", "weather_system.frag",
-})
-DIAGNOSTIC_DEFINES = ("LUMIN_DIAG_IDS 1",)
+# The reviewed inventory, program table and variant matrix live in the manifest.
+# Additions, deletions and unknown extensions require a manifest review.
+MANIFEST_PATH = Path(__file__).resolve().with_name("shader_programs.json")
+MANIFEST_SCHEMA = "luminumbra.shader_programs.v1"
+STAGES = ("vert", "frag", "comp", "geom")
+PLACEMENTS = ("after_version", "after_first_line")
 # Bounds cover the whole scan and expanded output, including repeated includes.
 MAX_ENTRIES = 256
 MAX_SOURCE_BYTES = 1024 * 1024
@@ -80,12 +65,58 @@ class Unit:
     stage: str
     defines: tuple[str, ...]
     source: Source
+    variant: str = ""
 
 
 @dataclass(frozen=True)
 class Program:
     name: str
     units: tuple[Unit, ...]
+    variant: str = ""
+
+
+@dataclass(frozen=True)
+class Variant:
+    """One runtime define list: the order is the order Shader receives it."""
+    name: str
+    defines: tuple[str, ...]
+    origin: str
+    fragment_defines: tuple[str, ...] = ()
+    wrapper: bool = False
+    placement: str = "after_version"
+
+
+@dataclass(frozen=True)
+class ProgramSpec:
+    name: str
+    stages: tuple[str, ...]
+    registered: bool
+    layouts: tuple[str, ...]
+    variants: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class Fixture:
+    name: str
+    stage: str
+    variant: str
+    entry: str
+    files: dict[str, str]
+    pre: str
+    final: str
+    lines: int
+
+
+@dataclass(frozen=True)
+class Manifest:
+    stage_files: dict[str, tuple[str, ...]]
+    includes: frozenset[str]
+    edges: dict[str, tuple[str, ...]]
+    exceptions: dict[str, str]
+    variants: dict[str, Variant]
+    programs: tuple[ProgramSpec, ...]
+    wrapper_tail: str
+    fixtures: tuple[Fixture, ...]
 
 
 def read_source(path: Path) -> str:
@@ -106,9 +137,182 @@ def read_source(path: Path) -> str:
     return data.decode("utf-8")
 
 
-def inventory(root: Path) -> dict[str, str]:
+def _names(value, label: str) -> tuple[str, ...]:
+    if (not isinstance(value, list) or not all(isinstance(item, str) and item for item in value)):
+        raise ShaderError(f"manifest {label}: expected a list of non-empty strings")
+    if len(set(value)) != len(value):
+        raise ShaderError(f"manifest {label}: duplicate entries {sorted(item for item in value if value.count(item) > 1)}")
+    return tuple(value)
+
+
+def _keys(value, expected: set[str], label: str, optional: frozenset[str] = frozenset()) -> None:
+    if not isinstance(value, dict):
+        raise ShaderError(f"manifest {label}: expected an object")
+    unknown = sorted(value.keys() - expected - optional)
+    missing = sorted(expected - value.keys())
+    if unknown or missing:
+        raise ShaderError(f"manifest {label}: unknown keys={unknown}, missing keys={missing}")
+
+
+def manifest_from_dict(data) -> Manifest:
+    """Validate the program manifest; every refusal names the offending entry."""
+    _keys(data, {"schema", "stage_files", "includes", "include_edges", "exceptions", "wrapper_tail",
+                 "variants", "programs", "fixtures"}, "root")
+    if data["schema"] != MANIFEST_SCHEMA:
+        raise ShaderError(f"manifest schema must be {MANIFEST_SCHEMA}")
+    _keys(data["stage_files"], set(STAGES), "stage_files")
+    stage_files = {stage: _names(data["stage_files"][stage], f"stage_files.{stage}") for stage in STAGES}
+    owners: dict[str, str] = {}
+    for stage, names in stage_files.items():
+        for name in names:
+            if not name.endswith("." + stage):
+                raise ShaderError(f"manifest stage_files.{stage}: {name} has the wrong stage suffix")
+            if name in owners:
+                raise ShaderError(f"manifest stage_files: duplicate shader file {name}")
+            owners[name] = stage
+    includes = _names(data["includes"], "includes")
+    if set(includes) & owners.keys():
+        raise ShaderError(f"manifest includes overlap stage files: {sorted(set(includes) & owners.keys())}")
+    exceptions = {}
+    if not isinstance(data["exceptions"], list):
+        raise ShaderError("manifest exceptions: expected a list")
+    for entry in data["exceptions"]:
+        _keys(entry, {"file", "reason"}, "exceptions entry")
+        name, reason = entry["file"], entry["reason"]
+        if not isinstance(name, str) or not name or not isinstance(reason, str) or not reason.strip():
+            raise ShaderError("manifest exceptions: every exception needs a file and a reason")
+        if name in exceptions:
+            raise ShaderError(f"manifest exceptions: duplicate exception {name}")
+        if name in owners or name in includes:
+            raise ShaderError(f"manifest exceptions: stale exception {name} is a consumed shader")
+        exceptions[name] = reason
+    if not isinstance(data["include_edges"], dict):
+        raise ShaderError("manifest include_edges: expected an object")
+    edges = {}
+    for name, targets in data["include_edges"].items():
+        targets = _names(targets, f"include_edges.{name}")
+        if owners.get(name) == "comp" or (name not in owners and name not in includes):
+            raise ShaderError(f"manifest include_edges: {name} cannot hold includes")
+        if not set(targets) <= set(includes):
+            raise ShaderError(f"manifest include_edges: {name} includes unknown files "
+                              f"{sorted(set(targets) - set(includes))}")
+        edges[name] = targets
+    unreferenced = sorted(set(includes) - {target for targets in edges.values() for target in targets})
+    if unreferenced:
+        raise ShaderError(f"manifest includes: unlinked include files {unreferenced}")
+    if not isinstance(data["wrapper_tail"], str):
+        raise ShaderError("manifest wrapper_tail: expected a string")
+    if not isinstance(data["variants"], dict):
+        raise ShaderError("manifest variants: expected an object")
+    variants = {}
+    for name, entry in data["variants"].items():
+        _keys(entry, {"defines", "origin"}, f"variants.{name}",
+              frozenset({"fragment_defines", "wrapper", "placement"}))
+        defines = _names(entry["defines"], f"variants.{name}.defines")
+        extra = _names(entry.get("fragment_defines", []), f"variants.{name}.fragment_defines")
+        placement = entry.get("placement", "after_version")
+        wrapper = entry.get("wrapper", False)
+        if (not defines or placement not in PLACEMENTS or not isinstance(wrapper, bool)
+                or not isinstance(entry["origin"], str) or not entry["origin"]):
+            raise ShaderError(f"manifest variants.{name}: invalid defines, placement, wrapper or origin")
+        variants[name] = Variant(name, defines, entry["origin"], extra, wrapper, placement)
+    if "" in variants:
+        raise ShaderError("manifest variants: the empty name is the base permutation")
+    if not isinstance(data["programs"], list):
+        raise ShaderError("manifest programs: expected a list")
+    programs = []
+    layout_ids: set[str] = set()
+    for entry in data["programs"]:
+        _keys(entry, {"name", "stages", "registered", "layouts", "variants"}, "programs entry")
+        name = entry["name"]
+        if not isinstance(name, str) or not name or not isinstance(entry["registered"], bool):
+            raise ShaderError("manifest programs: invalid name or registered flag")
+        if any(program.name == name for program in programs):
+            raise ShaderError(f"manifest programs: duplicate program {name}")
+        stages = _names(entry["stages"], f"programs.{name}.stages")
+        unknown = sorted(set(stages) - owners.keys())
+        if unknown:
+            raise ShaderError(f"{name}: manifest program names unknown shader files {unknown}")
+        shape = tuple(owners[path] for path in stages)
+        if shape not in (("vert", "frag"), ("vert", "frag", "geom"), ("comp",)):
+            raise ShaderError(f"{name}: manifest program stages must be vert+frag[+geom] or one comp, got {shape}")
+        program_variants = _names(entry["variants"], f"programs.{name}.variants")
+        if set(program_variants) - variants.keys():
+            raise ShaderError(f"{name}: manifest program uses unknown variants "
+                              f"{sorted(set(program_variants) - variants.keys())}")
+        if "geom" in shape and program_variants:
+            raise ShaderError(f"{name}: geometry programs have no runtime define variants")
+        if any(variants[variant].wrapper for variant in program_variants) and "frag" not in shape:
+            raise ShaderError(f"{name}: wrapper variants need a fragment stage")
+        layouts = _names(entry["layouts"], f"programs.{name}.layouts")
+        if layout_ids & set(layouts):
+            raise ShaderError(f"manifest programs: duplicate layout id {sorted(layout_ids & set(layouts))}")
+        layout_ids |= set(layouts)
+        if layouts and shape[:2] != ("vert", "frag"):
+            raise ShaderError(f"{name}: only graphics programs have pass layouts")
+        programs.append(ProgramSpec(name, stages, entry["registered"], layouts, program_variants))
+    used_variants = {variant for program in programs for variant in program.variants}
+    if variants.keys() - used_variants:
+        raise ShaderError(f"manifest variants: stale variants with no program {sorted(variants.keys() - used_variants)}")
+    used_files = {path for program in programs for path in program.stages}
+    if owners.keys() - used_files:
+        raise ShaderError(f"manifest stage_files: unlinked shader files {sorted(owners.keys() - used_files)}")
+    fixtures = []
+    if not isinstance(data["fixtures"], list):
+        raise ShaderError("manifest fixtures: expected a list")
+    for entry in data["fixtures"]:
+        _keys(entry, {"name", "stage", "variant", "entry", "files", "pre", "final", "lines"}, "fixtures entry")
+        files = entry["files"]
+        if (not isinstance(files, dict) or not all(isinstance(key, str) and isinstance(value, str)
+                                                    for key, value in files.items())
+                or entry["entry"] not in files or entry["stage"] not in STAGES
+                or (entry["variant"] and entry["variant"] not in variants)
+                or not all(isinstance(entry[key], str) for key in ("name", "pre", "final"))
+                or not isinstance(entry["lines"], int)):
+            raise ShaderError(f"manifest fixture {entry.get('name')}: malformed")
+        if any(fixture.name == entry["name"] for fixture in fixtures):
+            raise ShaderError(f"manifest fixtures: duplicate fixture {entry['name']}")
+        fixtures.append(Fixture(entry["name"], entry["stage"], entry["variant"], entry["entry"], files,
+                                entry["pre"], entry["final"], entry["lines"]))
+    return Manifest(stage_files, frozenset(includes), edges, exceptions, variants, tuple(programs),
+                    data["wrapper_tail"], tuple(fixtures))
+
+
+def load_manifest(path: Path | None = None) -> Manifest:
+    try:
+        return manifest_from_dict(json.loads(read_source(path or MANIFEST_PATH)))
+    except json.JSONDecodeError as error:
+        raise ShaderError(f"{path or MANIFEST_PATH}: invalid JSON: {error}") from error
+
+
+def variant_keys(manifest: Manifest) -> list[tuple[str, str]]:
+    """Every (shader file, variant) pair a program needs, in stable order."""
+    order = {"": 0, **{name: number for number, name in enumerate(manifest.variants, 1)}}
+    keys = {(path, variant) for program in manifest.programs
+            for variant in ("", *program.variants) for path in program.stages}
+    stage = {path: kind for kind, names in manifest.stage_files.items() for path in names}
+    return sorted(keys, key=lambda key: (STAGES.index(stage[key[0]]), key[0], order[key[1]]))
+
+
+def variant_files(manifest: Manifest, variant: str) -> frozenset[str]:
+    return frozenset(path for program in manifest.programs if variant in program.variants
+                     for path in program.stages)
+
+
+MANIFEST = load_manifest()
+# Compatibility views of the default manifest for callers that read the tables.
+STAGE_FILES = {stage: list(names) for stage, names in MANIFEST.stage_files.items()}
+INCLUDES = MANIFEST.includes
+EXCLUDED = frozenset(MANIFEST.exceptions)
+LADDER_DEFINES = MANIFEST.variants["ladder"].defines
+DIAGNOSTIC_DEFINES = MANIFEST.variants["ids"].defines
+
+
+def inventory(root: Path, manifest: Manifest | None = None) -> dict[str, str]:
     """Snapshot the reviewed inventory; no compiler runs on partial coverage."""
-    expected = {name for names in STAGE_FILES.values() for name in names} | INCLUDES | EXCLUDED
+    manifest = manifest or MANIFEST
+    expected = ({name for names in manifest.stage_files.values() for name in names}
+                | manifest.includes | manifest.exceptions.keys())
     found = {}
     pending = [root]
     entries = 0
@@ -132,9 +336,11 @@ def inventory(root: Path) -> dict[str, str]:
                     name = Path(child.path).relative_to(root).as_posix()
                     found[name] = read_source(Path(child.path))
     unknown = sorted(found.keys() - expected)
-    missing = sorted(expected - found.keys())
-    if unknown or missing:
-        raise ShaderError(f"shader inventory mismatch: uncovered={unknown}, missing={missing}")
+    stale = sorted(manifest.exceptions.keys() - found.keys())
+    missing = sorted(expected - found.keys() - set(stale))
+    if unknown or missing or stale:
+        raise ShaderError(f"shader inventory mismatch: uncovered={unknown}, missing={missing}, "
+                          f"stale_exceptions={stale}")
     return dict(sorted(found.items()))
 
 
@@ -148,7 +354,8 @@ def raw_source(name: str, text: str) -> Source:
 
 
 def expand_source(name: str, sources: dict[str, str], used: set[str],
-                  stack: tuple[str, ...] = ()) -> Source:
+                  stack: tuple[str, ...] = (),
+                  edges: dict[str, set[str]] | None = None) -> Source:
     if name in stack:
         raise ShaderError(f"{name}: cyclic shader include")
     if len(stack) >= MAX_INCLUDE_DEPTH:
@@ -177,7 +384,9 @@ def expand_source(name: str, sources: dict[str, str], used: set[str],
             if (not operand or PurePosixPath(operand).is_absolute() or "\\" in operand
                     or ":" in operand or target == ".." or target.startswith("../")):
                 raise ShaderError(f"{name}:{number}: shader include escapes root")
-            piece = expand_source(target, sources, used, (*stack, name))
+            if edges is not None:
+                edges.setdefault(name, set()).add(target)
+            piece = expand_source(target, sources, used, (*stack, name), edges)
             if has_newline and not piece.text.endswith("\n"):
                 ending = "\r\n" if line.endswith("\r\n") else "\n"
                 piece = Source(piece.text + ending, piece.locations or ((name, number),))
@@ -257,26 +466,76 @@ def inject_defines(source: str, defines: tuple[str, ...]) -> str:
     return source[:insertion] + injected + source[insertion:]
 
 
-def compile_units(sources: dict[str, str]) -> list[Unit]:
-    used = set()
+def apply_variant(name: str, stage: str, source: Source, variant: Variant | None,
+                  wrapper_tail: str) -> tuple[tuple[str, ...], Source]:
+    """Mirror Shader::buildProgram: defines go to every stage, the zero-ID wrapper to fragments."""
+    if variant is None:
+        return (), source
+    defines = (*variant.defines, *(variant.fragment_defines if stage == "frag" else ()))
+    locations = source.locations
+    if variant.placement == "after_first_line":
+        # Fixture-only placement: no #line directive, one inserted physical line per define.
+        at = source.text.find("\n") + 1
+        text = source.text[:at] + "".join(f"#define {define}\n" for define in defines) + source.text[at:]
+        keep = 1 if at else 0
+        locations = (*locations[:keep], *((name, 1),) * len(defines), *locations[keep:])
+    else:
+        text = inject_defines(source.text, defines)
+    if variant.wrapper and stage == "frag":
+        total = len(lines(text + wrapper_tail))
+        base = len(locations)
+        text += wrapper_tail
+        locations = (*locations, *((name, base + number) for number in range(1, total - base + 1)))
+    return defines, Source(text, locations)
+
+
+def compile_units(sources: dict[str, str], manifest: Manifest | None = None) -> list[Unit]:
+    """Build exactly the manifest's (file, variant) tuples; nothing falls back to a base stage."""
+    manifest = manifest or MANIFEST
+    stage_of = {path: stage for stage, names in manifest.stage_files.items() for path in names}
+    used: set[str] = set()
+    edges: dict[str, set[str]] = {}
+    prepared: dict[str, Source] = {}
     units = []
-    for stage, names in sorted(STAGE_FILES.items()):
-        for name in sorted(names):
+    for path, variant in variant_keys(manifest):
+        stage = stage_of[path]
+        if path not in prepared:
+            if path not in sources:
+                raise ShaderError(f"{path}: cannot open shader source")
             if stage == "comp":
-                source = raw_source(name, sources[name])
-                used.add(name)
+                prepared[path] = raw_source(path, sources[path])
+                used.add(path)
             else:
-                source = expand_source(name, sources, used)
-            permutations = ((), LADDER_DEFINES) if name in LADDER_FILES else ((),)
-            if name in DIAGNOSTIC_FILES:
-                permutations += tuple((*DIAGNOSTIC_DEFINES, *defines) for defines in permutations)
-            for defines in permutations:
-                units.append(Unit(name, stage, defines,
-                                  Source(inject_defines(source.text, defines), source.locations)))
-    uncovered = sorted(sources.keys() - used - EXCLUDED)
+                prepared[path] = expand_source(path, sources, used, edges=edges)
+        defines, source = apply_variant(path, stage, prepared[path], manifest.variants.get(variant),
+                                        manifest.wrapper_tail)
+        units.append(Unit(path, stage, defines, source, variant))
+    uncovered = sorted(sources.keys() - used - manifest.exceptions.keys())
     if uncovered:
         raise ShaderError(f"shader sources have no compile consumer: {uncovered}")
+    actual = {name: sorted(targets) for name, targets in edges.items()}
+    expected = {name: sorted(targets) for name, targets in manifest.edges.items()}
+    if actual != expected:
+        wrong = sorted(f"{name}: {actual.get(name, [])} != {expected.get(name, [])}"
+                       for name in actual.keys() | expected.keys() if actual.get(name) != expected.get(name))
+        raise ShaderError(f"shader include locations differ from the manifest: {wrong}")
     return units
+
+
+def check_fixtures(manifest: Manifest) -> int:
+    """Replay the manifest's byte fixtures through this model; native tests replay the same data."""
+    for fixture in manifest.fixtures:
+        if fixture.stage == "comp":
+            source = raw_source(fixture.entry, fixture.files[fixture.entry])
+        else:
+            source = expand_source(fixture.entry, fixture.files, set())
+        if source.text != fixture.pre:
+            raise ShaderError(f"fixture {fixture.name}: expanded bytes differ from the manifest")
+        _, final = apply_variant(fixture.entry, fixture.stage, source,
+                                 manifest.variants.get(fixture.variant), manifest.wrapper_tail)
+        if final.text != fixture.final or len(lines(final.text)) != fixture.lines:
+            raise ShaderError(f"fixture {fixture.name}: final bytes or line count differ from the manifest")
+    return len(manifest.fixtures)
 
 
 def compile_unit(unit: Unit, validator: str) -> str:
@@ -336,17 +595,25 @@ def registry_entries(text: str) -> list[tuple[str, tuple[str, ...]]]:
     return entries
 
 
-def layout_pairs(layouts: str) -> set[tuple[str, str]]:
-    """Extract literal layouts and the table's copy-and-replace-vertex loop.
+def layout_entries(layouts: str) -> dict[str, tuple[str, str]]:
+    """Extract layout ids with their literal programs and the copy-and-replace-vertex loop.
 
     Refuse any shader literal outside these forms so new table construction
-    syntax requires an explicit parser update instead of losing pair coverage.
+    syntax requires an explicit parser update instead of losing layout coverage.
     """
     layouts = without_comments(layouts)
     layout_paths = list(re.finditer(r'"res/shaders/([^"\n]+)"', layouts))
-    literals = list(re.finditer(r'"res/shaders/([\w-]+\.vert)"\s*,\s*'
+    literals = list(re.finditer(r'\{\s*"([\w-]+)"\s*,\s*"res/shaders/([\w-]+\.vert)"\s*,\s*'
                                 r'"res/shaders/([\w-]+\.frag)"', layouts))
-    pairs = {(match[1], match[2]) for match in literals}
+    entries = {}
+
+    def add(layout: str, pair: tuple[str, str]) -> None:
+        if layout in entries:
+            raise ShaderError(f"duplicate pass layout id: {layout}")
+        entries[layout] = pair
+
+    for match in literals:
+        add(match[1], (match[2], match[3]))
     consumed = [(match.start(), match.end()) for match in literals]
     expansion = re.compile(
         r'const auto (\w+) = v\.back\(\);\s*'
@@ -354,49 +621,62 @@ def layout_pairs(layouts: str) -> set[tuple[str, str]]:
         r'auto (\w+) = \1;(.*?)v\.push_back\(std::move\(\4\)\);\s*\}', re.DOTALL)
     for match in expansion.finditer(layouts):
         previous = [literal for literal in literals if literal.end() < match.start()]
-        replacements = list(re.finditer(r'std::pair\{"[\w-]+",\s*"res/shaders/([\w-]+\.vert)"\}', match[3]))
+        replacements = list(re.finditer(r'std::pair\{"([\w-]+)",\s*"res/shaders/([\w-]+\.vert)"\}', match[3]))
         assignment = rf'\b{re.escape(match[4])}\.vert\s*=\s*{re.escape(match[2])}\.second;'
         if (not previous or not replacements or not re.search(assignment, match[5])
                 or re.search(r'\.frag\s*=', match[5])):
             raise ShaderError("unsupported derived pass layout")
-        pairs.update((vertex[1], previous[-1][2]) for vertex in replacements)
+        for vertex in replacements:
+            add(vertex[1], (vertex[2], previous[-1][3]))
         consumed.extend((match.start(3) + vertex.start(), match.start(3) + vertex.end())
                         for vertex in replacements)
     uncovered = sorted({path[1] for path in layout_paths
                         if not any(start <= path.start() and path.end() <= end for start, end in consumed)})
-    if not pairs or uncovered:
+    if not entries or uncovered:
         raise ShaderError(f"empty or unsupported pass layout paths: {sorted(uncovered)}")
-    return pairs
+    return entries
 
 
-def link_programs(units: list[Unit], registry: str, layouts: str) -> list[Program]:
-    entries = registry_entries(registry)
-    registered = {paths for _, paths in entries}
-    missing_pairs = layout_pairs(layouts) - registered
-    if missing_pairs:
+def layout_pairs(layouts: str) -> set[tuple[str, str]]:
+    return set(layout_entries(layouts).values())
+
+
+def link_programs(units: list[Unit], registry: str, layouts: str,
+                  manifest: Manifest | None = None) -> list[Program]:
+    """Tie registry, pass layouts, manifest and compiled units together in both directions."""
+    manifest = manifest or MANIFEST
+    registered = {name: paths for name, paths in registry_entries(registry)}
+    wanted = {program.name: program.stages for program in manifest.programs if program.registered}
+    if registered != wanted:
+        raise ShaderError("program registry differs from the manifest: "
+                          f"missing_from_manifest={sorted(registered.keys() - wanted.keys())}, "
+                          f"missing_from_registry={sorted(wanted.keys() - registered.keys())}, "
+                          f"stage_mismatch={sorted(name for name in registered.keys() & wanted.keys() if registered[name] != wanted[name])}")
+    actual_layouts = layout_entries(layouts)
+    wanted_layouts = {layout: program.stages[:2] for program in manifest.programs
+                      for layout in program.layouts}
+    if actual_layouts != wanted_layouts:
+        missing = sorted(layout for layout in actual_layouts
+                         if actual_layouts[layout] != wanted_layouts.get(layout))
         raise ShaderError("pass layout program missing from link registry: "
-                          f"pairs={sorted(missing_pairs)}")
-    by_key = {(unit.name, unit.defines): unit for unit in units}
+                          f"layouts={missing}, "
+                          f"stale_manifest_layouts={sorted(wanted_layouts.keys() - actual_layouts.keys())}")
+    by_key = {(unit.name, unit.variant): unit for unit in units}
     if len(by_key) != len(units):
         raise ShaderError("duplicate shader permutation")
-    # Compute programs are single-stage, registered by the existing stage inventory.
-    entries.extend((name, (name,)) for name in sorted({unit.name for unit in units if unit.stage == "comp"}))
     programs = []
     covered = set()
-    for name, paths in entries:
-        permutations = sorted({unit.defines for unit in units if unit.name in paths})
-        for defines in permutations:
+    for spec in manifest.programs:
+        for variant in ("", *spec.variants):
             selected = []
-            for path in paths:
-                # Non-variant stages are reused unchanged in a variant pipeline.
-                key = (path, defines) if (path, defines) in by_key else (path, ())
+            for path in spec.stages:
+                key = (path, variant)
                 if key not in by_key:
-                    raise ShaderError(f"{name}: registered stage missing from compile set: {path}")
+                    raise ShaderError(f"{spec.name}: registered stage missing from compile set: "
+                                      f"{path} [{variant or 'default'}]")
                 selected.append(by_key[key])
                 covered.add(key)
-            programs.append(Program(name, tuple(selected)))
-        if not permutations:
-            raise ShaderError(f"{name}: registered program has no compiled stages")
+            programs.append(Program(spec.name, tuple(selected), variant))
     missing = sorted(by_key.keys() - covered)
     if missing:
         raise ShaderError(f"shader permutations missing from link set: {missing}")
@@ -444,6 +724,8 @@ def main() -> int:
     parser.add_argument("--validator", default="glslangValidator")
     args = parser.parse_args()
     try:
+        manifest = MANIFEST
+        fixtures = check_fixtures(manifest)
         sources = inventory(args.root)
         units = compile_units(sources)
         programs = link_programs(
@@ -466,9 +748,14 @@ def main() -> int:
                 failures.append(str(error))
         if failures:
             raise ShaderError("\n".join(failures))
-        print(f"Compiled {len(units)} shader permutations; linked {len(programs)} program permutations; "
-              f"covered {len(sources) - len(EXCLUDED)} GLSL files; "
-              f"excluded {len(EXCLUDED)} Slang HLSL pilots.")
+        stage_counts = ", ".join(f"{stage}={sum(unit.stage == stage for unit in units)}" for stage in STAGES)
+        print(f"Compiled {len(units)} shader permutations ({stage_counts}); "
+              f"linked {len(programs)} program permutations "
+              f"({sum(program.units[0].stage != 'comp' for program in programs)} graphics, "
+              f"{sum(program.units[0].stage == 'comp' for program in programs)} compute); "
+              f"covered {len(sources) - len(manifest.exceptions)} GLSL files; "
+              f"excluded {len(manifest.exceptions)} Slang HLSL pilots; "
+              f"checked {fixtures} byte fixtures.")
         return 0
     except (OSError, UnicodeError, ShaderError, subprocess.TimeoutExpired) as error:
         print(f"shader compile failed: {error}", file=sys.stderr)

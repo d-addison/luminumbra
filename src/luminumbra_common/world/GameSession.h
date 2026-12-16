@@ -302,7 +302,10 @@ public:
     // Boundary-only mode refreshes saved authority and fences worker publication;
     // an attached render controller then exclusively owns incremental capture.
     // False means reads remain fenced by an enclosing save or paused owner.
-    bool PumpFarWorldAuthorityCapture(bool prepare_only = false);
+    // A delegated controller can take responsibility for the streaming wait.
+    // It must drain before starting a source copy, including queued successors.
+    bool PumpFarWorldAuthorityCapture(bool prepare_only = false,
+                                      bool* stream_wait_requested = nullptr);
     void FenceFarWorldAuthorityReads(bool paused);
 
     // Save current persistent state and metadata, including captured spawn changes.
