@@ -9,6 +9,7 @@
 #include "luminumbra_common/components/CoreComponents.h"
 #include "luminumbra_common/components/PlantComponents.h"
 #include "luminumbra_common/persistence/WorldPersistenceRoundtrip.h"
+#include "luminumbra_common/simulation/SimulationIdentity.h"
 #include "luminumbra_common/systems/AetherFieldSystem.h"
 #include "luminumbra_common/systems/SHIELD_WorldSystem.h"
 #include "luminumbra_common/systems/WeatherSystem.h"
@@ -24,6 +25,7 @@
 #include <fstream>
 #include <memory>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <system_error>
 
@@ -109,8 +111,21 @@ inline std::string SessionWorldHash(GameSession& session) {
                                                      hashes.at("plants"));
 }
 
-inline entt::entity ClockTestPlant(entt::registry& registry, const Luminumbra::Vec3& position) {
+inline entt::entity ClockTestPlant(entt::registry& registry,
+                                   const Luminumbra::Vec3& position,
+                                   std::uint64_t reserved_id = 0) {
     const auto plant = registry.create();
+    using namespace Luminumbra;
+    if (reserved_id) {
+        registry.emplace<Components::SimulationIdentityComponent>(plant, reserved_id);
+    } else if (!registry.ctx().contains<simulation::PlantIdentitySource>()) {
+        auto& ledger = registry.ctx().emplace<world::ActiveRegionLedger>();
+        const auto allocated = simulation::AllocateSimulationIdentity(ledger);
+        if (!allocated.has_value()) {
+            throw std::runtime_error("plant identity allocation refused");
+        }
+        registry.emplace<Components::SimulationIdentityComponent>(plant, *allocated);
+    }
     registry.emplace<Luminumbra::Components::PlantTag>(plant);
     registry.emplace<Luminumbra::Components::PlantGenomeComponent>(plant).genes.fill(0.5f);
     registry.emplace<Luminumbra::Components::PlantGrowthComponent>(plant);
@@ -118,14 +133,10 @@ inline entt::entity ClockTestPlant(entt::registry& registry, const Luminumbra::V
     return plant;
 }
 
-// Preserve historical payloads and whitespace. Only the two mandatory
-// compatibility markers are added to the expected manifest.
-inline std::string ExpectedRegionMember(const fs::path& name, std::string bytes) {
-    if (name == "world-manifest.json" && bytes.starts_with("{\n") && bytes.ends_with("\n}\n")) {
-        bytes.insert(2, "    \"authorityRulesRevision\": 19,\n");
-        bytes.insert(bytes.size() - 3, ",\n    \"terrainGenerationRevision\": 1");
-    }
-    return bytes;
+// Compare the unchanged chunk to the historical oracle and each indexed
+// singleton to its own production capture.
+inline std::string ExpectedRegionMember(const fs::path& fixture, const fs::path& name) {
+    return ReadClockTestFile(name == "r.0.0.lmr" ? fixture / name : fixture / "v2" / name);
 }
 
 inline void AdoptRegionGoldenChunk(GameSession& session, int x) {

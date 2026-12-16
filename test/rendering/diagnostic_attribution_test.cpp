@@ -335,8 +335,9 @@ TEST(GroundCoverContract, LeafCardsAreFiniteOutwardQuadsForSideAndPolarNormals) 
 
 TEST(DiagnosticAttribution, DefaultShaderTextIsUnchangedWithoutTheVariant) {
     // Record consumers and the shared flat record index extend the shader contract.
+    // Re-pinned for the matte grass and dry soil roughness floor in terrainSurface.
     EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(Read("res/shaders/g_buffer.frag"))),
-              0x73f09ae2665c389cull);
+              0x2c223955486946dull);
     EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(Read("res/shaders/foliage.frag"))),
               0x3f0fb8ee4100bc30ull);
     EXPECT_EQ(SourceHash(Read("res/shaders/instanced_mesh.vert")), 0xe283c01d1f6b9157ull);
@@ -3993,10 +3994,13 @@ TEST(DiagnosticAttribution, WaterfallAttributesOnlySubmittedSheetPoolSlotsAndNon
     EXPECT_LT(shader.find("alpha *= clamp(u_live_factor"), shader.find("discard;"));
     EXPECT_LT(shader.find("discard;"), shader.find("gDiagnosticIds ="));
     Contains(draw, "waterfall_shader_unavailable");
+    // Re-pinned for the sheet frame uniforms (draw) and the ragged sheet edges, radial
+    // plunge-pool foam and thinner veil alpha (shader); the diagnostic blocks are unchanged.
+    // The draw now sets and restores its depth state through PassDepthState.
     EXPECT_EQ(
         SourceHash(WithoutForwardSubmissionDiagnostics(WithoutRefusalOnlyCode(draw), "m_shader")),
-        0x86bf0adb30875df8ull);
-    EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(shader, 3)), 0x147d36562739dde9ull);
+        0x3ee22af4883857d2ull);
+    EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(shader, 3)), 0x29c4d82af4cc8b4dull);
 }
 
 TEST(DiagnosticAttribution, ParticleBatchAttributesAllEmitterKindsAtTheOriginalDraw) {

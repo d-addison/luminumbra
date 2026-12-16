@@ -30,8 +30,12 @@ set(COMMON_SOURCES
 
     # Animation
     ${CMAKE_CURRENT_LIST_DIR}/animation/AnimationRuntime.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/animation/BodyPalette.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/animation/BodyRootPath.cpp
     ${CMAKE_CURRENT_LIST_DIR}/animation/MorphMesh.cpp
     ${CMAKE_CURRENT_LIST_DIR}/animation/RigCompanion.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/animation/BodyPose.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/animation/BodyConstraints.cpp
 
     # Core
     ${CMAKE_CURRENT_LIST_DIR}/core/CommandRegistry.cpp
@@ -61,6 +65,11 @@ set(COMMON_SOURCES
     # Body state and intent ledger
     ${CMAKE_CURRENT_LIST_DIR}/body/BodyCodec.cpp
     ${CMAKE_CURRENT_LIST_DIR}/body/IntentLedger.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/body/BodyProfile.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/body/FeatureRegistry.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/body/BodySweep.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/body/BodyMotion.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/body/BodyStep.cpp
 
     # Read-only content overlays
     ${CMAKE_CURRENT_LIST_DIR}/vfs/ContentVfs.cpp
@@ -77,6 +86,7 @@ set(COMMON_SOURCES
     #  authoritative-server state-replication wire protocol.
     ${CMAKE_CURRENT_LIST_DIR}/net/ReplicationProtocol.cpp
     ${CMAKE_CURRENT_LIST_DIR}/net/ReplicationAdmission.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/net/BodyCommands.cpp
     #  server/client replication endpoints over ILockstepTransport.
     ${CMAKE_CURRENT_LIST_DIR}/net/ReplicationEndpoint.cpp
     # Steamworks ISteamNetworkingSockets transport (body guarded by

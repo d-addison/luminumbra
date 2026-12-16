@@ -1,0 +1,225 @@
+#!/usr/bin/env python3
+"""Tests for the active-regions native evidence family."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import stat
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+
+import native_plan as np_  # noqa: E402
+
+MODULE = np_.load_family("regions")
+
+EXPECTED = {
+    "golden-bytes-changed": "fail",
+    "golden-absent": "blocked",
+    "worker-end-hash-differs": "fail",
+    "moving-authority-differs": "fail",
+    "schedule-checksum-wrong": "fail",
+    "schedule-missing-for-enabled": "blocked",
+    "worker-count-mismatch": "fail",
+    "record-incomplete": "fail",
+    "disabled-gate-still-on": "fail",
+    "disabled-systems-extra-change": "fail",
+    "enabled-systems-modified": "fail",
+    "revision-stale": "fail",
+    "binary-revision-stale": "fail",
+    "version-probe-absent": "blocked",
+    "parity-test-failed": "fail",
+    "parity-test-not-run": "fail",
+    "parity-test-skipped": "fail",
+}
+
+
+def build():
+    fixtures = MODULE.dry_fixtures()
+    inputs = dict(fixtures["inputs"], schema=np_.INPUTS_SCHEMA, candidate=np_.ZERO_SHA)
+    plan = np_.build_plan(inputs, mode="dry", families=("regions",), required_families=())
+    good = {}
+    for job in plan.jobs:
+        good[job.id] = np_.validate_observations(MODULE.observe(job, fixtures["files"][job.id]), job.id)
+    return fixtures, plan, good
+
+
+class RegionsFamilyTests(unittest.TestCase):
+    def test_plan_shape(self):
+        _, plan, _ = build()
+        units = sorted(job.attributes["unit"] for job in plan.jobs)
+        self.assertEqual(units.count("cell"), 6)
+        self.assertEqual(units.count("golden"), 6)
+        self.assertEqual(units.count("gtest"), 2)
+        for job in plan.jobs:
+            self.assertEqual(job.issues, (136, 138))
+        cells = {job.id.rsplit("/", 1)[1]: job for job in plan.jobs if job.attributes["unit"] == "cell"}
+        self.assertEqual(sorted(cells), ["disabled.w1", "disabled.w2", "disabled.w4",
+                                         "enabled.w1", "enabled.w2", "enabled.w4"])
+        self.assertEqual(cells["enabled.w4"].attributes["expected_revision"], 19)
+        self.assertEqual(cells["disabled.w4"].attributes["expected_revision"], 17)
+
+    def test_positive_fixtures_pass(self):
+        fixtures, plan, good = build()
+        states = MODULE.reduce(plan, good)["jobs"]
+        self.assertEqual(set(states.values()), {"pass"})
+        self.assertEqual(len(states), len(plan.jobs))
+
+    def test_off_bytes_and_worker_oracles(self):
+        """Every broken fixture is red or blocked while the good fixtures stay green."""
+        fixtures, plan, good = build()
+        self.assertEqual({case["name"] for case in fixtures["broken"]}, set(EXPECTED))
+        by_id = {job.id: job for job in plan.jobs}
+        for case in fixtures["broken"]:
+            with self.subTest(case["name"]):
+                job = by_id[case["job"]]
+                document = np_.validate_observations(MODULE.observe(job, case["files"]), job.id)
+                states = MODULE.reduce(plan, dict(good, **{job.id: document}))["jobs"]
+                self.assertEqual(states[job.id], EXPECTED[case["name"]])
+                # The other cells and goldens are never blamed for one broken input, except
+                # that a cross-worker disagreement fails the whole state it breaks.
+                others = {k: v for k, v in states.items() if k != job.id}
+                if case["name"] != "worker-end-hash-differs":
+                    self.assertEqual(set(others.values()), {"pass"})
+
+    def test_cross_worker_disagreement_blames_the_state(self):
+        fixtures, plan, good = build()
+        case = next(item for item in fixtures["broken"] if item["name"] == "worker-end-hash-differs")
+        job = next(item for item in plan.jobs if item.id == case["job"])
+        document = np_.validate_observations(MODULE.observe(job, case["files"]), job.id)
+        states = MODULE.reduce(plan, dict(good, **{job.id: document}))["jobs"]
+        failed = sorted(key.rsplit("/", 1)[1] for key, value in states.items() if value == "fail")
+        self.assertEqual(failed, ["enabled.w1", "enabled.w2", "enabled.w4"])
+
+    def test_absent_jobs_stay_blocked(self):
+        _, plan, good = build()
+        cell = next(job.id for job in plan.jobs if job.id.endswith("enabled.w1"))
+        partial = {key: value for key, value in good.items() if key != cell}
+        self.assertEqual(MODULE.reduce(plan, partial)["jobs"][cell], "blocked")
+
+    def test_missing_evidence_is_never_zero(self):
+        _, plan, _ = build()
+        for job in plan.jobs:
+            document = MODULE.observe(job, {})
+            self.assertTrue(all(entry["status"] == "missing" and entry["value"] is None
+                                for entry in document["observations"]), job.id)
+
+    def test_equal_revisions_are_refused(self):
+        fixtures = MODULE.dry_fixtures()
+        inputs = json.loads(json.dumps(fixtures["inputs"]))
+        inputs["families"]["regions"]["revisions"] = {"enabled": 18, "disabled": 18}
+        inputs.update(schema=np_.INPUTS_SCHEMA, candidate=np_.ZERO_SHA)
+        with self.assertRaises(np_.PlanError) as caught:
+            np_.build_plan(inputs, mode="dry", families=("regions",), required_families=())
+        self.assertEqual(caught.exception.reason, "regions-revisions-equal")
+
+    def test_revision_follows_the_input_not_a_constant(self):
+        fixtures = MODULE.dry_fixtures()
+        inputs = json.loads(json.dumps(fixtures["inputs"]))
+        inputs["families"]["regions"]["revisions"] = {"enabled": 23, "disabled": 17}
+        inputs.update(schema=np_.INPUTS_SCHEMA, candidate=np_.ZERO_SHA)
+        plan = np_.build_plan(inputs, mode="dry", families=("regions",), required_families=())
+        job = next(item for item in plan.jobs if item.id.endswith("enabled.w1"))
+        document = MODULE.observe(job, fixtures["files"][job.id])
+        by_name = {entry["name"]: entry for entry in document["observations"]}
+        self.assertEqual(by_name["authority_revision"]["value"], 19)
+        self.assertEqual(by_name["authority_revision"]["limit"], 23)
+
+    def test_bad_golden_pin_is_refused(self):
+        fixtures = MODULE.dry_fixtures()
+        inputs = json.loads(json.dumps(fixtures["inputs"]))
+        inputs["families"]["regions"]["goldens"][0]["sha256"] = "zz"
+        inputs.update(schema=np_.INPUTS_SCHEMA, candidate=np_.ZERO_SHA)
+        with self.assertRaises(np_.PlanError):
+            np_.build_plan(inputs, mode="dry", families=("regions",), required_families=())
+
+    def test_header_parse_round_trip(self):
+        raw = MODULE.build_lrec(revision=19, preset="default", seed="1337", engine_version="9.9",
+                                start_hash="a" * 16, identity="ident")
+        header = MODULE.parse_lrec_header(raw)
+        self.assertEqual(header["authority_boot"]["authority_rules_revision"], 19)
+        self.assertEqual((header["preset"], header["seed_string"], header["engine_version"]),
+                         ("default", "1337", "9.9"))
+        with self.assertRaises(ValueError):
+            MODULE.parse_lrec_header(raw[:30])
+        with self.assertRaises(ValueError):
+            MODULE.parse_lrec_header(b"XXXXX" + raw[5:])
+
+    def test_disable_only_touches_the_regional_gate(self):
+        check = MODULE._check_module()
+        baseline = MODULE._systems_baseline()
+        modified = MODULE.disable_regions(baseline, check)
+        self.assertTrue(modified.startswith(b"\xef\xbb\xbf"))
+        delta = MODULE.systems_delta(baseline, modified, "disabled", check)["delta"]
+        self.assertEqual(delta, {"sim.active_regions.enabled": [True, False]})
+        with self.assertRaises(ValueError):
+            MODULE.disable_regions(modified, check)
+
+    def test_real_golden_pins_are_current(self):
+        root = HERE.parents[1]
+        if not (root / MODULE.GOLDEN_PATHS[0]).is_file():
+            self.skipTest("golden fixtures are not part of this checkout")
+        pins = MODULE.golden_pins(root)
+        self.assertEqual([entry["path"] for entry in pins], list(MODULE.GOLDEN_PATHS))
+        fixtures = MODULE.dry_fixtures()
+        self.assertEqual(fixtures["inputs"]["families"]["regions"]["goldens"], pins)
+
+    def test_golden_wrapper_hashes_bytes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source, out = Path(directory, "f.bin"), Path(directory, "golden.json")
+            source.write_bytes(b"abc")
+            self.assertEqual(MODULE.main(["golden", "--file", str(source), "--name", "x/f.bin",
+                                          "--out", str(out)]), 0)
+            self.assertEqual(json.loads(out.read_text("utf-8")),
+                             {"length": 3, "path": "x/f.bin",
+                              "sha256": hashlib.sha256(b"abc").hexdigest()})
+
+    @unittest.skipIf(os.name == "nt", "needs an executable stand-in server")
+    def test_cell_wrapper_scrubs_environment_and_stops_at_first_failure(self):
+        check = MODULE._check_module()
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            runtime, out, work = base / "runtime", base / "out", base / "work"
+            (runtime / "data/common").mkdir(parents=True)
+            (runtime / "data/common/systems.json").write_bytes(MODULE._systems_baseline())
+            out.mkdir()
+            work.mkdir()
+            server = base / "server"
+            server.write_text(
+                "#!%s\nimport json, os, sys\n"
+                "if '--version-json' in sys.argv:\n"
+                "    print(json.dumps({'leak': [k for k in os.environ if k.upper().startswith('LUMINUMBRA_')]}))\n"
+                "    sys.exit(0)\n"
+                "sys.exit(3)\n" % sys.executable, "utf-8")
+            server.chmod(server.stat().st_mode | stat.S_IXUSR)
+            os.environ["LUMINUMBRA_LEAK_PROBE"] = "1"
+            try:
+                code = MODULE.main(["cell", "--state", "disabled", "--workers", "2", "--server", str(server),
+                                    "--runtime", str(runtime), "--out", str(out), "--work", str(work),
+                                    "--preset", "default", "--seed", "1337", "--ticks", "90"])
+            finally:
+                del os.environ["LUMINUMBRA_LEAK_PROBE"]
+            self.assertEqual(code, 1)
+            self.assertEqual(json.loads((out / "version.json").read_text("utf-8")), {"leak": []})
+            commands = check.parse((out / "commands.json").read_bytes())
+            self.assertEqual(sorted(commands["processes"]), ["record", "version"])
+            record = commands["processes"]["record"]
+            self.assertEqual(record["returncode"], 3)
+            self.assertEqual(record["environment"],
+                             {"LUMINUMBRA_JOB_WORKERS": "2", "LUMINUMBRA_JOB_THROTTLE": "0"})
+            self.assertEqual(record["command"][record["command"].index("--systems-config") + 1],
+                             str(work / "systems.json"))
+            delta = check.parse((out / "systems-delta.json").read_bytes())
+            self.assertEqual(delta["delta"], {"sim.active_regions.enabled": [True, False]})
+            self.assertFalse((out / "replay.log").exists())
+
+
+if __name__ == "__main__":
+    unittest.main()

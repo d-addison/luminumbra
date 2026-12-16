@@ -1771,7 +1771,10 @@ constexpr int kLegacyBootSettlePassBudget = 217;
 constexpr std::size_t kLegacyBootAwakeChunkBudget = 107;
 constexpr std::uint64_t kLegacyBootCellsSteppedBudget = 4135232;
 constexpr std::size_t kLegacyBootWaterChunks = 354;
-constexpr std::uint64_t kLegacyBootSnapshotFnv1a64 = 14492896678973665768ULL;
+// The snapshot bytes include the derived water render mesh. Re-pinned when river steps up to
+// 3 m were welded into one sheet: the mesh moved, while the water and chunk authority hashes
+// below (the simulated state) are unchanged.
+constexpr std::uint64_t kLegacyBootSnapshotFnv1a64 = 13283219580618817175ULL;
 constexpr const char* kLegacyBootWaterHash = "d24fa819f050211d|waterSimCursor:v1:aef6cab640fe21d6";
 constexpr const char* kLegacyBootChunkHash = "2fea7ed022600e64";
 constexpr const char* kLegacyBootDiagnosticsJson =
@@ -1955,9 +1958,10 @@ void ExpectLegacyBootGoldensAndContinuation(
     }
     EXPECT_EQ(wet_sources, 2186u);
     EXPECT_EQ(volume_change, net_input);
+    // Includes the derived water mesh too; re-pinned with kLegacyBootSnapshotFnv1a64.
     const auto previous = Persistence::SerializeWorldStreamingStateSnapshotJson(early_state, true);
     EXPECT_EQ(Core::Fnv1a64(previous.data(), previous.size(), Core::kFnv1a64StandardBasis),
-              3645728005710254336ULL);
+              9667581343492925928ULL);
 }
 
 } // namespace

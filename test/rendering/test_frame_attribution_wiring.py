@@ -776,7 +776,7 @@ class NamedPassWiring(unittest.TestCase):
         group = main.index('PassGl::ScopedDebugGroup ui_group("UI")')
         end = main.index('if (g_rb_active || frame_attribution_enabled)', group)
         self.assertIn('g_uiManager->Render()', main[group:end])
-        self.assertIn('ImGui_ImplOpenGL3_RenderDrawData', main[group:end])
+        self.assertIn('ImGuiBackend::render', main[group:end])
 
     def test_far_world_submission_is_named_where_gl_is_available(self):
         pipeline = read(CLIENT / 'rendering/RenderPipeline.cpp')
@@ -1546,10 +1546,8 @@ class ProgramCreationCoverage(unittest.TestCase):
             ("exempt", 'Shader cache/factory internals, also used by explicit Shader::Reload.'),
         ('rendering/rhi/gl/Program.cpp', 'CreateCachedComputeProgram'):
             ("exempt", 'Compute program cache/factory internals; callers are classified separately.'),
-        ('ui/RmlInterfaces.cpp', 'RmlRenderer::RmlRenderer'):
-            ("exempt", 'UI renderer startup, not the world frame loop.'),
-        ('ui/gl3/RmlUi_Renderer_GL3.cpp', 'CreateProgram'):
-            ("exempt", 'UI renderer startup through CreateShaders, not the world frame loop.'),
+        ('rendering/rhi/gl/UiPrograms.cpp', 'CreateProgram'):
+            ("exempt", 'UI renderer startup through Programs::Data::create, outside the world frame loop.'),
     }
 
     def test_every_program_creation_has_a_live_startup_prewarm_or_exemption(self):
@@ -1653,6 +1651,8 @@ class ProgramCreationCoverage(unittest.TestCase):
 class Gl3FramebufferFailureWiring(unittest.TestCase):
     def setUp(self):
         self.source = read(CLIENT / "ui/gl3/RmlUi_Renderer_GL3.cpp")
+        self.adapter = read(CLIENT / "rendering/rhi/gl/Ui.cpp")
+        self.contract = read(CLIENT / "rendering/rhi/Ui.h")
         self.header = read(CLIENT / "ui/gl3/RmlUi_Renderer_GL3.h")
 
     def renderer(self, name):
@@ -1662,7 +1662,7 @@ class Gl3FramebufferFailureWiring(unittest.TestCase):
         return block(self.source, f"RenderInterface_GL3::RenderLayerStack::{name}(")
 
     def test_partial_allocations_share_one_cleanup_before_failure_returns(self):
-        create = block(self.source, "static bool CreateFramebuffer(")
+        create = block(self.adapter, "static bool CreateFramebuffer(")
         cleanup = block(create, "const auto cleanup =")
         partial = compact(block(cleanup, "FramebufferData partial_fb"))
         for member in ("width", "height", "framebuffer", "color_tex_buffer",
@@ -1694,34 +1694,34 @@ class Gl3FramebufferFailureWiring(unittest.TestCase):
                                 create.index(f', {name});', create.index(f"if (!{name})")))
 
     def test_shared_depth_stencil_is_deleted_only_by_its_owner(self):
-        destroy = block(self.source, "static void DestroyFramebuffer(FramebufferData& fb) {")
+        destroy = block(self.adapter, "static void DestroyFramebuffer(FramebufferData& fb) {")
         self.assertRegex(compact(destroy),
                          r"if \(fb.owns_depth_stencil_buffer && fb.depth_stencil_buffer\)\s*"
                          r"(?:\{\s*)?glDeleteRenderbuffers\(1, &fb.depth_stencil_buffer\);")
         self.assertTrue(compact(destroy).endswith("fb = {};"))
         teardown = self.stack("DestroyFramebuffers")
-        self.assertIn("Gfx::DestroyFramebuffer(fb);", teardown)
-        self.assertIn("shared_depth_stencil = 0;", teardown)
+        self.assertIn("canvas.destroy_target(fb);", teardown)
+        self.assertIn("shared_depth_stencil = {};", teardown)
         self.assertIn("layer_framebuffers.clear();", teardown)
 
     def test_layer_retries_failed_slots_and_keeps_balanced_handles(self):
         push = self.stack("PushLayer")
         append = block(push, "if (layers_size == (int)fb_layers.size())")
-        self.assertIn("fb_layers.push_back(Gfx::FramebufferData{});", append)
-        self.assertIn("layer_framebuffers.push_back(0);", append)
-        self.assertNotIn("CreateFramebuffer", append)
+        self.assertIn("fb_layers.push_back(RmlGfx::Target{});", append)
+        self.assertIn("layer_framebuffers.emplace_back();", append)
+        self.assertNotIn("create_target", append)
         retry = block(push, "if (!fb.IsValid())")
-        success = block(retry, "if (Gfx::CreateFramebuffer(")
+        success = block(retry, "if (canvas.create_target(")
         self.assertIn("shared_depth_stencil = fb.depth_stencil_buffer;", success)
-        self.assertIn("Gfx::FramebufferData& fb = fb_layers[static_cast<std::size_t>(layers_size)];", push)
-        self.assertIn("Gfx::FramebufferAttachment::DepthStencil, shared_depth_stencil)",
+        self.assertIn("RmlGfx::Target& fb = fb_layers[static_cast<std::size_t>(layers_size)];", push)
+        self.assertIn("true, shared_depth_stencil)",
                       compact(retry))
         self.assertLess(push.index("if (!fb.IsValid())"), push.index("layers_size += 1;"))
         self.assertNotIn("return", retry)
         self.assertIn("return GetTopLayerHandle();", push)
         self.assertIn("layers_size -= 1;", self.stack("PopLayer"))
-        self.assertEqual(compact(block(self.source, "bool IsValid() const")),
-                         "return framebuffer != 0;")
+        self.assertEqual(compact(block(self.contract, "bool IsValid() const")),
+                         "return static_cast<bool>(framebuffer);")
         self.assertEqual(compact(self.stack("IsLayerUsable")), "return GetLayer(layer).IsValid();")
 
     def test_fallback_bindings_are_cached_per_push_without_scanning_layers(self):
@@ -1729,7 +1729,7 @@ class Gl3FramebufferFailureWiring(unittest.TestCase):
         self.assertIn("layer_framebuffers[static_cast<std::size_t>(layers_size)] = "
                       "fb.IsValid() ? fb.framebuffer : "
                       "(layers_size > 0 ? "
-                      "layer_framebuffers[static_cast<std::size_t>(layers_size - 1)] : 0);", push)
+                      "layer_framebuffers[static_cast<std::size_t>(layers_size - 1)] : Luminumbra::Rendering::Rhi::TargetHandle{});", push)
         binding = self.stack("GetLayerFramebuffer")
         self.assertIn("return layer_framebuffers[layer];", binding)
         for body in (push, binding):
@@ -1750,17 +1750,17 @@ class Gl3FramebufferFailureWiring(unittest.TestCase):
         geometry_guard = ("if (texture != TexturePostprocess && "
                           "render_layers.HasUnusableTopLayer())")
         self.assertEqual(compact(block(geometry, geometry_guard)), "return;")
-        self.assertLess(geometry.index(geometry_guard), geometry.index("Gfx::CompiledGeometryData*"))
+        self.assertLess(geometry.index(geometry_guard), geometry.index("canvas.geometry(handle)"))
         shader = compact(self.renderer("RenderShader"))
         self.assertTrue(shader.startswith(
             "RMLUI_ASSERT(shader_handle && geometry_handle); "
             "if (render_layers.HasUnusableTopLayer()) { return; }"))
         mask = compact(self.renderer("RenderToClipMask"))
         self.assertTrue(mask.startswith("if (render_layers.HasUnusableTopLayer()) { return; }"))
-        self.assertLess(mask.index("return;"), mask.index("glClear(GL_STENCIL_BUFFER_BIT);"))
+        self.assertLess(mask.index("return;"), mask.index("canvas.begin_clip("))
 
     def test_texture_storage_errors_delete_and_unbind_before_returning_failure(self):
-        create = block(self.source, "static GLuint CreateTexture(")
+        create = block(self.adapter, "static GLuint CreateTexture(")
         drain = "for (int attempt = 0; attempt < 16 && glGetError() != GL_NO_ERROR; ++attempt)"
         self.assertIn(drain, compact(create))
         storage = create.index("glTexImage2D(")
@@ -1775,9 +1775,9 @@ class Gl3FramebufferFailureWiring(unittest.TestCase):
     def test_postprocess_retries_consume_failure_and_only_allocate_requested_targets(self):
         ensure = self.stack("EnsureFramebufferPostprocess")
         failed = block(ensure, "if (!fb.IsValid() &&")
-        self.assertIn("!Gfx::CreateFramebuffer(fb, width, height, 0,", compact(ensure))
+        self.assertIn("!canvas.create_target(fb, width, height, 0,", compact(ensure))
         self.assertEqual(compact(failed), "return fb;")
-        self.assertEqual(ensure.count("Gfx::CreateFramebuffer("), 1)
+        self.assertEqual(ensure.count("canvas.create_target("), 1)
         targets = self.stack("HasPostprocessTargets")
         self.assertIn("count >= 1 && count <= 3", targets)
         self.assertIn("for (int index = 0; index < count; ++index)", targets)
@@ -1791,27 +1791,27 @@ class Gl3FramebufferFailureWiring(unittest.TestCase):
                              ("PushLayer", "layer_handle")):
             body = self.renderer(name)
             guard = block(body, f"if (render_layers.IsLayerUsable({handle}))")
-            self.assertIn("glClear(GL_COLOR_BUFFER_BIT);", guard)
-            self.assertEqual(body.count("glClear(GL_COLOR_BUFFER_BIT);"), 1)
+            self.assertIn("canvas.clear();", guard)
+            self.assertEqual(body.count("canvas.clear();"), 1)
         end = self.renderer("EndFrame")
         guard = block(end, "if (render_layers.IsLayerUsable(render_layers.GetTopLayerHandle()) &&")
         self.assertIn("render_layers.HasPostprocessTargets(1)", compact(end))
-        for call in ("glBlitFramebuffer(", "DrawFullscreenQuad();"):
+        for call in ("canvas.resolve(", "DrawFullscreenQuad();"):
             self.assertIn(call, guard)
             self.assertEqual(end.count(call), 1)
         self.assertNotIn("render_layers.EndFrame();", guard)
-        self.assertIn("} else { glBindFramebuffer(GL_FRAMEBUFFER, 0); } "
+        self.assertIn("} else { canvas.window(); } "
                       "render_layers.EndFrame();", compact(end))
         self.assertGreater(end.index("render_layers.EndFrame();"), end.index("DrawFullscreenQuad();"))
-        self.assertGreater(end.index("// Restore GL state."), end.index("render_layers.EndFrame();"))
+        self.assertGreater(end.index("canvas.end();"), end.index("render_layers.EndFrame();"))
 
     def test_blits_and_composites_refuse_invalid_sources_and_destinations(self):
         blit = self.renderer("BlitLayerToPostprocessPrimary")
         guard = block(blit, "if (!render_layers.IsLayerUsable(layer_handle) ||")
         self.assertEqual(compact(guard), "return false;")
         self.assertIn("!render_layers.HasPostprocessTargets(1)", blit)
-        self.assertLess(blit.index("return false;"), blit.index("glBindFramebuffer("))
-        self.assertTrue(compact(blit).endswith("return true;"))
+        self.assertLess(blit.index("return false;"), blit.index("canvas.resolve("))
+        self.assertTrue(compact(blit).endswith("return canvas.resolve(source, destination);"))
         composite = self.renderer("CompositeLayers")
         guard = block(composite, "if (!render_layers.IsLayerUsable(source_handle) ||")
         for condition in ("!render_layers.IsLayerUsable(destination_handle)",
@@ -1835,7 +1835,7 @@ class Gl3FramebufferFailureWiring(unittest.TestCase):
                 self.assertEqual(compact(block(case, f"if ({requirement})")), "return false;")
                 self.assertTrue(compact(case).startswith(f"if ({requirement})"))
                 self.assertLess(case.index("return false;"), case.index("UseProgram(" if kind != "Blur"
-                                                                           else "glDisable("))
+                                                                           else "canvas.blend(false)"))
         self.assertTrue(compact(filters).endswith("return true;"))
 
     def test_save_targets_are_checked_before_texture_allocation_or_drawing(self):
@@ -1847,11 +1847,11 @@ class Gl3FramebufferFailureWiring(unittest.TestCase):
             self.assertIn("return {};", guard)
             self.assertIn("render_layers.GetLayerFramebuffer(render_layers.GetTopLayerHandle())", guard)
             self.assertLess(body.index("return {};"), body.index("DrawFullscreenQuad();") if body is mask
-                            else body.index("Gfx::CreateTexture("))
+                            else body.index("canvas.create_texture("))
         self.assertIn("!render_layers.HasBlendMask()", mask)
         self.assertIn("!BlitLayerToPostprocessPrimary(render_layers.GetTopLayerHandle())", mask)
         failure = block(texture, "if (!BlitLayerToPostprocessPrimary(")
-        self.assertLess(failure.index("glDeleteTextures(1, &render_texture);"), failure.index("return {};"))
+        self.assertLess(failure.index("canvas.release_texture(render_texture);"), failure.index("return {};"))
         self.assertIn("return {};", block(texture, "if (render_texture == 0)"))
 
     def test_all_layer_binds_use_the_fallback_helper(self):
@@ -1860,7 +1860,7 @@ class Gl3FramebufferFailureWiring(unittest.TestCase):
                      "SaveLayerAsTexture", "SaveLayerAsMaskImage"):
             with self.subTest(name=name):
                 body = self.renderer(name)
-                self.assertRegex(body, r"glBindFramebuffer\(GL_FRAMEBUFFER,\s*"
+                self.assertRegex(body, r"canvas\.bind\(\s*"
                                  r"render_layers.GetLayerFramebuffer\(")
 
 
@@ -2343,20 +2343,18 @@ class FrameAttributionWiring(unittest.TestCase):
         for method, phase in (("Update()", "UiUpdate"), ("Render()", "UiRender"),
                               ("LoadDocument(", "DocumentLoad")):
             self.assertIn(f"Phase::{phase}", block(ui, f"void RmlUiManager::{method}"))
-        for path, marker in (("ui/RmlInterfaces.cpp", "RmlRenderer::LoadTexture("),
-                             ("ui/gl3/RmlUi_Renderer_GL3.cpp", "RenderInterface_GL3::LoadTexture("),
-                             ("ui/RmlInterfaces.cpp", "RmlRenderer::GenerateTexture("),
-                             ("ui/gl3/RmlUi_Renderer_GL3.cpp", "RenderInterface_GL3::GenerateTexture(")):
-            self.assertIn("Phase::TextureLoad", block(read(CLIENT / path), marker))
+        backend = read(CLIENT / "ui/gl3/RmlUi_Renderer_GL3.cpp")
+        for marker in ("RenderInterface_GL3::LoadTexture(", "RenderInterface_GL3::GenerateTexture("):
+            self.assertIn("Phase::TextureLoad", block(backend, marker))
         preview = read(CLIENT / "world/WorldgenPreview.cpp")
         self.assertIn("Phase::PreviewAdoption", block(preview, "void WorldgenPreview::swap_pending_into_live("))
         for marker in ("bool WorldgenPreview::render(", "bool WorldgenPreview::render_to_backbuffer("):
             self.assertIn("Phase::MenuScene", block(preview, marker))
-        backend = read(CLIENT / "ui/gl3/RmlUi_Renderer_GL3.cpp")
         self.assertIn("Phase::UiFilters", block(backend, "bool RenderInterface_GL3::RenderFilters("))
-        self.assertIn("Phase::ShaderLoad", block(backend, "static bool CreateShaders("))
-        self.assertIn("AttributedGl::UseProgram(glUseProgram,",
-                      block(backend, "void RenderInterface_GL3::UseProgram("))
+        programs = read(CLIENT / "rendering/rhi/gl/UiPrograms.cpp")
+        self.assertIn("Phase::ShaderLoad", block(programs, "bool Programs::Data::create("))
+        self.assertIn("programs.select(", block(backend, "void RenderInterface_GL3::UseProgram("))
+        self.assertIn("program.use();", block(programs, "ProgramHandle Programs::select("))
         self.assertIn("Phase::ShaderLoad",
                       block(read(CLIENT / "rendering/ImpostorBake.cpp"),
                             "AttributedGl::Program CompileBakeProgram("))
@@ -2371,12 +2369,11 @@ class FrameAttributionWiring(unittest.TestCase):
             self.assertIn("CreateCachedComputeProgram(", wrapper)
             self.assertNotIn("glCreateShader(", wrapper)
             self.assertNotIn("glCompileShader(", wrapper)
-        legacy = read(CLIENT / "ui/RmlInterfaces.cpp")
-        self.assertIn("Phase::ShaderLoad", block(legacy, "RmlRenderer::RmlRenderer()"))
-        self.assertIn("AttributedGl::UseProgram(glUseProgram,",
-                      block(legacy, "void RmlRenderer::RenderGeometry("))
-        self.assertRegex(block(legacy, "void RmlRenderer::RenderGeometry("),
-                         r"AttributedGl::Submit\(\s*glDrawElements,")
+        self.assertIn("canvas.draw(", block(backend, "void RenderInterface_GL3::RenderGeometry("))
+        canvas = read(CLIENT / "rendering/rhi/gl/Ui.cpp")
+        self.assertIn("current_device().graphics().draw_ui(", block(canvas, "void Canvas::draw("))
+        device = read(CLIENT / "rendering/rhi/gl/GraphicsDevice.cpp")
+        self.assertRegex(block(device, "bool draw_ui("), r"AttributedGl::Submit\(\s*glDrawElements,")
         shader = read(CLIENT / "rendering/Shader.cpp")
         self.assertIn("Phase::ShaderLoad", block(shader, "Rhi::Program Shader::buildProgram("))
         self.assertIn("m_program.use();", block(shader, "void Shader::use()"))
@@ -2490,17 +2487,15 @@ class FrameAttributionWiring(unittest.TestCase):
             ("rendering/SkyAtmosphereLut.h", ("m_skyview_compute_prog",
                                            "m_transmittance_compute_prog",
                                            "m_multiscatter_compute_prog")),
-            ("ui/RmlInterfaces.h", ("m_program",)),
         ):
             source = read(CLIENT / path)
             for member in members:
-                kind = "AttributedGl::Program" if path.startswith("ui/") else "Rhi::Program"
-                self.assertIn(f"{kind} {member}{{}};", source, path)
+                self.assertIn(f"Rhi::Program {member}{{}};", source, path)
         storage = block(read(CLIENT / "rendering/rhi/gl/Program.cpp"), "struct LinkedProgram")
         self.assertIn("AttributedGl::Program native{};", storage)
         self.assertIn("AttributedGl::DeleteProgram(glDeleteProgram, native)", storage)
-        gl3 = read(CLIENT / "ui/gl3/RmlUi_Renderer_GL3.cpp")
-        self.assertIn("EnumArray<Luminumbra::Rendering::AttributedGl::Program, ProgramId>", gl3)
+        programs = read(CLIENT / "rendering/rhi/gl/UiPrograms.cpp")
+        self.assertIn("EnumArray<Program, ProgramId>", programs)
         self.assertIn("const Rhi::Program& prog",
                       read(CLIENT / "rendering/SkyAtmosphereLut.ipp"))
         # Helpers must not erase the retained bit by converting creation to GLuint.
@@ -3100,7 +3095,7 @@ class FrameAttributionWiring(unittest.TestCase):
         self.assertIn("filter_quad_cache.store(key, geometry)", quad)
         kernel = block(backend, "static void SetBlurWeights(")
         hit = block(kernel, "if (const auto* cached = kernels.find(key))")
-        self.assertIn("glUniform1fv", hit)
+        self.assertIn("programs.set(UniformId::Weights, *cached)", hit)
         self.assertNotIn("Exp(", hit)
         self.assertIn("kernels.store(key, weights)", kernel)
 
@@ -6419,7 +6414,7 @@ class DeferredRasterDiagnosticWiring(unittest.TestCase):
         self.assertEqual(fingerprint(without_guard(self.lighting, "LUMIN_DIAG_CONTRIBUTIONS")),
                          0xca0e7a67a2020815)
         self.assertEqual(fingerprint(without_guard(self.fragment, "LUMIN_DIAG_SURFACE")),
-                         0xfb807e9d6d875c1b)
+                         0xb3d1374bdedf535c)
 
     def test_twilight_mist_density_retains_one_day_envelope(self):
         aerial = read(ROOT / "res/shaders/volumetric_lighting.frag")

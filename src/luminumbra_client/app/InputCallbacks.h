@@ -15,6 +15,7 @@
 struct GLFWwindow;
 
 namespace Luminumbra::Client {
+class BodyCapture;
 class PlayerController;
 class RmlUiManager;
 } // namespace Luminumbra::Client
@@ -41,6 +42,10 @@ struct InputCallbackBindings {
     std::unique_ptr<Luminumbra::Rendering::Camera>* camera = nullptr;
     std::unique_ptr<Luminumbra::Client::PlayerController>* playerController = nullptr;
     std::unique_ptr<Luminumbra::Client::RmlUiManager>* uiManager = nullptr;
+    // Optional ordered body-intent sink. Receives gameplay key and mouse button presses,
+    // every release, gameplay mouse motion, focus and the gameplay gate in callback order.
+    // Null leaves the legacy paths unchanged.
+    Luminumbra::Client::BodyCapture* bodyCapture = nullptr;
 };
 
 // Closes the Codex screen: the one close path shared by the keyboard (C or Escape through the

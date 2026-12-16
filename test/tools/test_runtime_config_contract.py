@@ -222,10 +222,18 @@ class RuntimeConfigSourceContract(unittest.TestCase):
             "core/RuntimeScenarioConfig.cpp": (
                 "Core::ParseNumber(value,parsed)",
                 "Core::ParseNumber(remaining.substr(0,comma),parsed[index])",
-                "Core::ParseNumber(dimensions.substr(0,x_pos),width)",
-                "Core::ParseNumber(dimensions.substr(x_pos+1),height)",
+                'Core::ParseResolution(GetCommandLineOption(argc,argv,"--resolution",""),',
                 "Core::ParseNumber(s,v)",
                 'Core::ParseNumber(GetCommandLineOption(argc,argv,"--hang-watchdog-seconds","0"),watchdog_seconds)',
+            ),
+            "core/StrictNumeric.h": (
+                "ParseNumber(dimensions.substr(0,x_pos),width)",
+                "ParseNumber(dimensions.substr(x_pos+1),height)",
+            ),
+            "app/DebugOverlays.cpp": ("Core::ParseResolution(resos[rcur],width,height)",),
+            "core/scenarios/PersistenceRoundtrip.cpp": (
+                "!id_json.is_string()||!Core::ParseNumber(id_json.get_ref<conststd::string&>(),id)",
+                'result.failure_reason="save_phase_chunk_ids_invalid";returnresult;',
             ),
             "core/TimelapseVista.h": ("Core::ParseNumber(text,parsed)",),
             "ui/components/common/Input.cpp": ("Core::ParseNumber(value,parsed)",),
@@ -632,7 +640,7 @@ class RuntimeConfigSourceContract(unittest.TestCase):
                   "menuPreviewState.scene_image.release_scene_image();",
                   "worldgenPreview.reset();", "render_pipeline_owner->shutdown();",
                   "render_pipeline_owner.reset();", "developerConsole.Shutdown();",
-                  "worldGenViewer.reset();", "ImGui_ImplOpenGL3_Shutdown();",
+                  "worldGenViewer.reset();", "ImGuiBackend::shutdown();",
                   "ImGui_ImplGlfw_Shutdown();", "ImGui::DestroyContext();",
                   "finish_shutdown();", "glfwDestroyWindow(window);", "glfwTerminate();")
         positions = [teardown.index(stage) for stage in stages]
@@ -651,9 +659,13 @@ class RuntimeConfigSourceContract(unittest.TestCase):
         # destructor below still runs when the manager releases it.
         self.assertIn("classGameRendererfinal:publicRenderInterface_GL3{", ui_header)
         self.assertIn("GameRendererm_renderInterface;", ui_header)
-        self.assertIn("RenderLayerStackrender_layers;", gl3_header)
+        self.assertIn("RenderLayerStackrender_layers{canvas};", gl3_header)
         gl3_destructor = cpp_block(gl3_source, "RenderInterface_GL3::~RenderInterface_GL3()")
-        self.assertIn("Gfx::DestroyShaders(*program_data);", gl3_destructor)
+        self.assertIn("ReleaseGeometry(fullscreen_quad_geometry);", gl3_destructor)
+        self.assertIn("RmlGfx::Programsprograms;", gl3_header)
+        programs = compact_cpp((ROOT / "src/luminumbra_client/rendering/rhi/gl/UiPrograms.cpp")
+                               .read_text(encoding="utf-8"))
+        self.assertIn("EnumArray<Program,ProgramId>programs{};", programs)
         layer_destructor = cpp_block(gl3_source, "RenderInterface_GL3::RenderLayerStack::~RenderLayerStack()")
         self.assertIn("DestroyFramebuffers();", layer_destructor)
 
@@ -669,7 +681,7 @@ class RuntimeConfigSourceContract(unittest.TestCase):
         self.assertIn("if(window){glfwDestroyWindow(window);window=nullptr;}"
                       "glfwTerminate();glfw_initialized=false;", teardown)
         self.assertIn("GLFWwindow*window=nullptr;boolimgui_started=false;", self.client)
-        self.assertIn('ImGui_ImplOpenGL3_Init("#version450");imgui_started=true;', self.client)
+        self.assertIn('ImGuiBackend::initialize(window);imgui_started=true;', self.client)
         self.assertIn("if(window){glfwMakeContextCurrent(window);}", teardown)
         self.assertIn("if(window){glfwSetWindowCloseCallback(window,nullptr);", teardown)
         for creation in ("g_uiManager=std::make_unique<", "render_pipeline_owner=std::make_unique<"):
@@ -677,7 +689,7 @@ class RuntimeConfigSourceContract(unittest.TestCase):
                                self.client.index("if(!gladLoadGLLoader("))
         mismatch = cpp_block(self.client, "if(!capture_size.empty()&&")
         self.assertIn("teardown_client(ignore_shutdown,[]{});return2;", mismatch)
-        self.assertLess(self.client.index('ImGui_ImplOpenGL3_Init("#version450");'),
+        self.assertLess(self.client.index('ImGuiBackend::initialize(window);'),
                         self.client.index("if(!capture_size.empty()&&"))
         self.assertLess(self.client.index("if(!capture_size.empty()&&"),
                         self.client.index("g_uiManager=std::make_unique<"))
@@ -1541,8 +1553,8 @@ class RuntimeConfigSourceContract(unittest.TestCase):
         end = service.index("boolWorldSaveService::load_plant_entities(", start)
         save = service[start:end]
         self.assertIn("constautostaging=save_dir/path.filename();", save)
-        self.assertLess(save.index("ReclaimAbandonedStaging(staging);"),
-                        save.index("if(m_empty)"))
+        self.assertLess(save.index("ReclaimAbandonedStaging(staging,true);"),
+                        save.index("FileBytesEqual(path,m_bytes)"))
         self.assertIn("WriteFileDurably(path,", save)
         self.assertIn(",staging,errors)", save)
 
@@ -1669,7 +1681,7 @@ class RuntimeConfigSourceContract(unittest.TestCase):
         ownership = sequence.index(guard)
         # The worker callback keeps ownership across all phases and early returns.
         self.assertEqual(sequence[:ownership].count("{") - sequence[:ownership].count("}"), 2)
-        for capture in ("quiesce_streaming_jobs_for_save();", "BuildPlantEntitySnapshot(m_registry)",
+        for capture in ("quiesce_streaming_jobs_for_save();", "BuildPlantEntitySnapshot(m_registry,plant_snapshot,plant_error)",
                         "state.dirty_chunk_ids()"):
             self.assertLess(sequence.index(capture), ownership)
         for operation in ("ClockConfigurationCompatible(save_dir)",
@@ -1770,18 +1782,16 @@ class RuntimeConfigSourceContract(unittest.TestCase):
         self.assertLess(fixture.index("WorldSaveService{}.save_world("),
                         fixture.index("WorldSaveService::save_metadata("))
 
-    def test_empty_plant_roster_checks_removal_error(self):
+    def test_empty_plant_roster_has_the_same_indexed_publication_as_a_live_roster(self):
         service = compact_cpp((ROOT / "src/luminumbra_common/persistence/WorldSaveService.cpp")
                               .read_text(encoding="utf-8"))
-        start = service.index("if(m_empty){")
-        end = service.index("returnFlushRemovalDirectory(path,errors)&&scope.commit(errors);", start)
-        empty_roster = service[start:end]
-        self.assertIn("PublicationFilesystem::remove(path,ec);}if(ec){", empty_roster)
-        self.assertLess(empty_roster.index("LockPublication(path)"),
-                        empty_roster.index("PublicationFilesystem::remove(path,ec)"))
-        self.assertIn("if(!AllowPublication(path,true,errors)){", empty_roster)
-        self.assertIn("returnfalse;", empty_roster)
-        self.assertIn("returnFlushRemovalDirectory(path,errors)&&scope.commit(errors);", service[end:])
+        writer = cpp_block(service, "boolWorldSaveService::PreparedPlantWrite::publish(")
+        self.assertIn("TransactionScopescope(save_dir,{kPlantPath},errors,true);", writer)
+        self.assertNotIn("m_empty", writer)
+        self.assertNotIn("remove(", writer)
+        self.assertLess(writer.index("TransactionScopescope(save_dir,{kPlantPath},errors,true);"),
+                        writer.index("FileBytesEqual(path,m_bytes)"))
+        self.assertIn("WriteFileDurably(path,m_bytes,staging,errors)&&scope.commit(errors)", writer)
 
 
 class CaptureFailureSourceContract(unittest.TestCase):

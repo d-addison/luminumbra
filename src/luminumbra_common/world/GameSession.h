@@ -11,6 +11,7 @@
 #include "../ai/ScentFieldGates.h"
 #include "../ai/ThirstSystem.h"          // ai::ThirstTuning
 #include "../ai/WildlifeFoliageSystem.h" // ai::WildlifeFoliageTuning (full-control)
+#include "../body/BodyStep.h"
 #include "../body/MediumView.h"
 #include "../core/SimulationClock.h"
 #include "../core/SystemConfig.h"
@@ -25,6 +26,7 @@
 #include "WorldClock.h"
 #include "WorldMetadata.h"
 #include "entt/entity/registry.hpp"
+#include <array>
 #include <chrono>
 #include <cstdint>
 #include <ctime>
@@ -527,8 +529,7 @@ public:
     [[nodiscard]] float ScentCellToWorldX(int cell_x) const;
     [[nodiscard]] float ScentCellToWorldZ(int cell_z) const;
 
-    // True if any entity carries a PlantTag. The plant sub-hash folds the id-ordered
-    // integer growth state for run==replay verification; empty when no plants.
+    // Stable-ID ordered v2 plant state and the shared allocator cursor.
     [[nodiscard]] std::string ComputePlantSubHash() const;
 
     const entt::registry& GetRegistry() const {
@@ -824,6 +825,68 @@ public:
     // the freeze for geometry queries; both go stale on any edit or newer tick.
     [[nodiscard]] const body::PreparedCollisionView* BodyCollisionView() const;
     [[nodiscard]] const body::MediumView* BodyMediumView() const;
+
+    // ---- Body participation: one owner per tick ----------------------------
+    // A participant is a body the shared step pipeline owns end to end: it is
+    // frozen out of the legacy avatar and creature writers, its ECS transform and
+    // animation pose are written once per settled tick from the published record,
+    // and its collision view is reserved with the host's other work. With an
+    // empty roster every path below is skipped, so hashes and replays are the
+    // ones the legacy hosts produce. Bodies and legacy avatars may be mixed.
+    struct BodyParticipant {
+        body::BodyKey key;
+        entt::entity entity = entt::null;       // the ECS entity the step mirrors, if any
+        std::uint32_t slot = body::kNoHostSlot; // the legacy avatar slot it replaces
+    };
+    // Counters for the one-writer rules; they never feed a hash or a save.
+    struct BodyHostTrace {
+        std::uint64_t dispatches = 0;
+        std::uint64_t published_steps = 0;
+        std::uint64_t refused_steps = 0;
+        std::uint64_t idle_steps = 0;
+        std::uint64_t view_unavailable = 0;
+        std::uint64_t rigid_updates = 0;           // PhysicsSystem::update by this session
+        std::uint64_t avatar_updates = 0;          // update_avatars by StepHostPhysics
+        std::uint64_t creature_avatar_updates = 0; // update_avatars by the creature bridge
+        std::uint64_t pose_samples = 0;            // body-owned pose writes
+        std::uint64_t publication_hash = 0;        // rolling hash of the published records
+    };
+    struct BodyMotionSample {
+        Vec3 position{};
+        Vec3 velocity{};
+    };
+    // Adds a body at its ledger's state. The slot comes from the entry's host slot
+    // or the entity's creature motor; it is frozen out of the legacy writers for
+    // as long as the body participates. Refused (nothing changes) for a duplicate
+    // key, a duplicate entity or slot, a dead entity or a slot without a character.
+    bool AddBodyParticipant(body::BodyEntry entry, entt::entity entity = entt::null);
+    bool RemoveBodyParticipant(const body::BodyKey& key);
+    // Queues a rigid-update impulse produced during `produced_tick`; it applies at
+    // the next step, once.
+    bool QueueBodyImpulse(const body::BodyKey& key,
+                          const std::array<std::int32_t, 3>& delta_mm_s,
+                          std::uint64_t produced_tick);
+    [[nodiscard]] body::BodyRegistry& BodyRoster() {
+        return m_bodyRoster;
+    }
+    [[nodiscard]] const body::BodyRegistry& BodyRoster() const {
+        return m_bodyRoster;
+    }
+    [[nodiscard]] std::span<const BodyParticipant> BodyParticipants() const {
+        return m_bodyParticipants;
+    }
+    [[nodiscard]] bool BodyParticipationActive() const {
+        return !m_bodyRoster.empty();
+    }
+    [[nodiscard]] const body::BodyStepResult& LastBodyStep() const {
+        return m_lastBodyStep;
+    }
+    [[nodiscard]] const BodyHostTrace& BodyTrace() const {
+        return m_bodyTrace;
+    }
+    // The settled position and velocity of a participant, in metres and m/s.
+    [[nodiscard]] std::optional<BodyMotionSample>
+    BodyParticipantMotion(const body::BodyKey& key) const;
     // Select once at host boot from fixed world-space seam candidates.
     // Pure preset samplers only; absence refuses a dry workload.
     [[nodiscard]] std::optional<Vec3> DefaultSimulationSmokeAnchor() const;
@@ -1066,6 +1129,18 @@ private:
     std::optional<RegionSchedulerFault> m_regionFault;
     struct BodyViewSession;
     std::unique_ptr<BodyViewSession> m_bodyView;
+    body::BodyRegistry m_bodyRoster;
+    std::vector<BodyParticipant> m_bodyParticipants;
+    std::vector<body::BodyKey> m_bodyViewOwners; // key order of the live reservation
+    body::BodyStepResult m_lastBodyStep;
+    BodyHostTrace m_bodyTrace;
+    bool PrepareLegacySimulationCollisions(std::uint64_t tick);
+    bool PrepareBodyRosterView(std::uint64_t tick);
+    // Steps every creature avatar that no shared body owns. A session without
+    // physics has none.
+    void StepCreaturePhysicsAvatars(const luminumbra::ai::CreatureTickAdmission* admission);
+    void StepBodyRoster(std::uint64_t tick, const luminumbra::ai::CreatureTickAdmission* admission);
+    [[nodiscard]] const BodyParticipant* FindBodyParticipant(const body::BodyKey& key) const;
     RegionInputRejections m_regionInputRejections;
     void LatchRegionFault(std::uint64_t tick, const std::string& message);
     // Publishes the water ownership a completed tick established, unless the host defers it.
@@ -1202,7 +1277,8 @@ private:
     bool AdvanceNearScent(FieldPageState*& fields);
     bool HasScentBorderWork() const;
     bool HasScentParticipants(bool require_due = true) const;
-    bool HasPlantParticipants() const; //  opt-in gate
+    void AssignPlantIdentity(entt::registry& registry, entt::entity plant);
+    bool AdmitRosterReplacement(LoadedWorldState& saved);
     std::string m_rootPath;
     std::filesystem::path m_saveRootPath;
 };

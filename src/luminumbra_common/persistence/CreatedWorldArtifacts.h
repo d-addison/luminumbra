@@ -505,7 +505,12 @@ public:
     void bind_existing_root(const std::filesystem::path& path,
                             const std::array<std::uint64_t, 3>& expected_identity) {
         bind_existing_root(path);
-        const auto& bound = *m_artifacts[0].identity;
+        const auto& identity = m_artifacts[0].identity;
+        if (!identity) {
+            release();
+            throw std::runtime_error("Could not identify the bound save directory.");
+        }
+        const auto& bound = *identity;
 #if defined(_WIN32)
         const std::array<std::uint64_t, 3> actual{bound.volume, bound.file_high, bound.file_low};
 #else
@@ -1469,19 +1474,29 @@ private:
     }
 
     Artifact untracked_artifact(const std::filesystem::path& path, bool directory) const {
-        // The mandatory indexed manifest has its own destination/temporary allowance.
-        // It must not shift exhaustion of the original creation artifact budget.
-        const auto is_manifest = [](const std::filesystem::path& candidate) {
-            const auto name = Filesystem::GenericUtf8PathString(candidate.filename());
-            return name == "world-manifest.json" || name.starts_with("world-manifest.json.tmp.");
+        // Reserve a destination and a staging name for each mandatory indexed
+        // member without letting either consume the original creation budget.
+        enum class Allowance {
+            General,
+            Manifest,
+            Plants
         };
-        std::size_t manifest_entries = 0;
+        const auto category = [](const std::filesystem::path& candidate) {
+            const auto name = Filesystem::GenericUtf8PathString(candidate.filename());
+            if (name == "world-manifest.json" || name.starts_with("world-manifest.json.tmp."))
+                return Allowance::Manifest;
+            if (name == "plant-entities.json" || name.starts_with("plant-entities.json.tmp."))
+                return Allowance::Plants;
+            return Allowance::General;
+        };
+        const auto requested = category(path);
+        std::size_t used = 0;
         for (std::size_t index = 0; index < m_count; ++index)
-            if (is_manifest(m_artifacts[index].path))
-                ++manifest_entries;
+            if (category(m_artifacts[index].path) == requested)
+                ++used;
         if (m_count == 0 || m_count == m_artifacts.size() ||
-            (is_manifest(path) ? manifest_entries == kEntriesPerDurableFile
-                               : m_count - manifest_entries == kLegacyCreationArtifactCapacity))
+            used >= (requested == Allowance::General ? kLegacyCreationArtifactCapacity
+                                                     : kEntriesPerDurableFile))
             throw std::runtime_error("Invalid world artifact journal capacity.");
         const auto normalized = artifact_path(path);
         bool owned_parent = false;
@@ -1515,15 +1530,13 @@ private:
     // Bound initial creation by its full artifact set. Renamed temporary files
     // retain their journal entries until release or rollback. At most one
     // retained native handle per entry, including both publication names.
-    static constexpr std::size_t kCreationDirectories = 3; // Save root, chunks, region.
-    static constexpr std::size_t kCreationDurableFiles =
-        5; // Preset, metadata, ledger, manifest, index.
+    static constexpr std::size_t kCreationDirectories = 3;   // Save root, chunks, region.
     static constexpr std::size_t kEntriesPerDurableFile = 2; // Destination and temporary.
-    static constexpr std::size_t kCreationArtifactCapacity =
-        kCreationDirectories + kCreationDurableFiles * kEntriesPerDurableFile;
     static constexpr std::size_t kLegacyCreationArtifactCapacity =
-        kCreationArtifactCapacity - kEntriesPerDurableFile;
-    static_assert(kCreationArtifactCapacity == 13);
+        kCreationDirectories + 4 * kEntriesPerDurableFile; // Preset, metadata, ledger, index.
+    static constexpr std::size_t kCreationArtifactCapacity =
+        kLegacyCreationArtifactCapacity + 2 * kEntriesPerDurableFile; // Manifest and plants.
+    static_assert(kCreationArtifactCapacity == 15);
     std::array<Artifact, kCreationArtifactCapacity> m_artifacts{};
     bool m_borrowed_root = false;
     std::size_t m_count = 0;

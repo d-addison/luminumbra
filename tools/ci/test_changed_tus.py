@@ -2362,16 +2362,15 @@ class ChangedTranslationUnitsTests(unittest.TestCase):
         self.assertEqual(sum("-DFEATURE" in db[0]["arguments"] for db in databases), 2)
         self.assertTrue(all("original.d" not in db[0]["arguments"] for db in databases))
 
-    def test_curated_gate_matches_checks_thresholds_and_tracked_exceptions(self):
-        regular = tus.gate_config(ROOT, ROOT / "src/example.cpp")
+    def test_curated_gate_matches_checks_thresholds_and_included_headers(self):
+        regular = tus.gate_config(ROOT)
         self.assertEqual(regular["WarningsAsErrors"], "*")
         self.assertIn("bugprone-unchecked-optional-access", regular["Checks"])
         self.assertIn("clang-analyzer-core*", regular["Checks"])
         self.assertEqual(regular["CheckOptions"][0]["value"], "250")
-        tracked = tus.gate_config(ROOT, ROOT / "src/luminumbra_client/core/RuntimeScenarioConfig.cpp")
-        self.assertEqual(tracked["Checks"], regular["Checks"] + ",-cppcoreguidelines-avoid-non-const-global-variables")
-        former = tus.gate_config(ROOT, ROOT / "src/luminumbra_common/net/GnsTransport.cpp")
-        self.assertEqual(former["Checks"], regular["Checks"])
+        self.assertIn("cppcoreguidelines-avoid-non-const-global-variables", regular["Checks"].split(","))
+        self.assertRegex((ROOT / "src/lib/api.h").as_posix(), regular["HeaderFilterRegex"])
+        self.assertNotRegex((ROOT / "build/vendor/include/api.h").as_posix(), regular["HeaderFilterRegex"])
 
     def test_curated_file_filter_uses_ci_definition(self):
         text = (ROOT / "scripts/tidy.sh").read_text(encoding="utf-8")
@@ -2413,7 +2412,7 @@ class ChangedTranslationUnitsTests(unittest.TestCase):
     def test_unrecognized_gate_configuration_fails_closed(self):
         (self.root / "scripts/tidy.sh").write_text("gate_checks=dynamic\n", encoding="utf-8")
         with self.assertRaisesRegex(tus.SelectionError, "curated"):
-            tus.gate_config(self.root, self.a)
+            tus.gate_config(self.root)
 
     def test_unrecognized_gate_filter_fails_before_tidy_execution(self):
         script = self.root / "scripts/tidy.sh"
@@ -2585,6 +2584,9 @@ class ChangedTranslationUnitsTests(unittest.TestCase):
         return argparse.Namespace(**values)
 
     def run_ci(self, changed=None, missing_tools=(), tracked=None, **updates):
+        helper = self.root / "tools/ci/check_tidy_suppressions.py"
+        helper.parent.mkdir(parents=True, exist_ok=True)
+        helper.touch()
         failure = changed if isinstance(changed, Exception) else None
         paths = set([self.a] if changed is None else changed) if failure is None else set()
         with patch.object(tus, "changed_paths", return_value=paths, side_effect=failure), \
@@ -3131,7 +3133,7 @@ class ChangedTranslationUnitsTests(unittest.TestCase):
                 self.assertFalse(any("-c" in c or "-p" in c for c, _ in self.commands))
         gcc_database.write_text(original, encoding="utf-8")
         original_read = Path.read_bytes
-        for name in (".clang-tidy", "scripts/tidy.sh"):
+        for name in (".clang-tidy", "scripts/tidy.sh", "tools/ci/check_tidy_suppressions.py"):
             def unreadable(path):
                 if path == self.root / name:
                     raise PermissionError("unreadable tidy fingerprint policy")
@@ -3173,7 +3175,7 @@ class ChangedTranslationUnitsTests(unittest.TestCase):
         self.assertRegex(reports[0]["command_fingerprint"], r"^[0-9a-f]{64}$")
         self.assertNotEqual(reports[0]["command_fingerprint"], reports[1]["command_fingerprint"])
         self.assertEqual(reports[0]["cache_namespace"], reports[1]["cache_namespace"])
-        for name in (".clang-tidy", "scripts/tidy.sh"):
+        for name in (".clang-tidy", "scripts/tidy.sh", "tools/ci/check_tidy_suppressions.py"):
             policy = self.root / name
             original = policy.read_text(encoding="utf-8")
             policy.write_text(original + "\n# policy content changed\n", encoding="utf-8")
@@ -3757,10 +3759,16 @@ class ChangedTranslationUnitsTests(unittest.TestCase):
         pin.write_text("dependency revision one", encoding="utf-8")
         entries = self.entries()
         entries[0]["arguments"].append(self.cmake_policy_marker())
-        tracked = [policy, pin]
+        helper = self.root / "tools/ci/check_tidy_suppressions.py"
+        helper.parent.mkdir(parents=True, exist_ok=True)
+        helper.touch()
+        tracked = [policy, pin, helper]
         key = tus.ci_cache_key(self.root, entries, tracked)
         self.assertTrue(key.startswith("fast-compile-msvc-approx-"))
         self.assertEqual(key, tus.ci_cache_key(self.root, entries, list(reversed(tracked))))
+        helper.write_text("# updated header policy", encoding="utf-8")
+        self.assertNotEqual(key, tus.ci_cache_key(self.root, entries, tracked))
+        helper.write_text("", encoding="utf-8")
         pin.write_text("dependency revision two", encoding="utf-8")
         self.assertNotEqual(key, tus.ci_cache_key(self.root, entries, tracked))
         pin.write_text("dependency revision one", encoding="utf-8")

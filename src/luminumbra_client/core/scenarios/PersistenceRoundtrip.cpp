@@ -7,6 +7,7 @@
 #include "core/Log.h"
 #include "core/RuntimeScenarioConfig.h"
 #include "core/RuntimeScenarioHarness.h"
+#include "core/StrictNumeric.h"
 #include "luminumbra/core/Types.h"
 #include "luminumbra_common/persistence/WorldSaveService.h"
 #include "luminumbra_common/systems/PhysicsSystem.h"
@@ -384,14 +385,13 @@ RunPersistenceRoundtripLoadPhase(const RuntimeScenarioConfig& config,
     }
 
     std::vector<Luminumbra::ChunkID> edited_chunk_ids;
-    try {
-        for (const nlohmann::json& id_json : save_artifact["edited_chunk_ids"]) {
-            edited_chunk_ids.push_back(
-                static_cast<Luminumbra::ChunkID>(std::stoull(id_json.get<std::string>())));
+    for (const nlohmann::json& id_json : save_artifact["edited_chunk_ids"]) {
+        Luminumbra::ChunkID id{};
+        if (!id_json.is_string() || !Core::ParseNumber(id_json.get_ref<const std::string&>(), id)) {
+            result.failure_reason = "save_phase_chunk_ids_invalid";
+            return result;
         }
-    } catch (const std::exception&) {
-        result.failure_reason = "save_phase_chunk_ids_invalid";
-        return result;
+        edited_chunk_ids.push_back(id);
     }
 
     // Hash over a fresh WorldSaveService::load_world pass (the load path under
