@@ -1,14 +1,18 @@
 #include "InstinctLocomotionSystem.h"
+#include "BodyWish.h"
 #include "CreatureTickAdmission.h"
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <initializer_list>
 #include <limits>
 #include <map>
+#include <optional>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -225,7 +229,30 @@ InstinctLocomotionTickStats RunInstinctLocomotionOnTick(entt::registry& registry
         }
     }
     // `agents` is already id-sorted, so `neighbors` is too (deterministic scan).
-    const NeighborGrid grid(neighbors, largest_radius);
+    const NeighborGrid legacy_grid(neighbors, largest_radius);
+    // Preserve the exact legacy summation order for ordinary agents. Only
+    // body owners use the stable snapshot, including on exhaustive fallback.
+    std::vector<AgentPos> ordered;
+    std::optional<NeighborGrid> body_grid;
+    if (!registry.view<const BodyWishSource>().empty()) {
+        ordered = neighbors;
+        const auto key = [&](const AgentPos& agent) {
+            const auto id = BodyDecisionKey(registry, agent.id);
+            // Include the exact samples for neighbours without an identity.
+            // Integer keys also give non-finite samples a total order.
+            return std::tuple{id.kind,
+                              id.id,
+                              id.generation,
+                              std::bit_cast<std::uint32_t>(agent.x),
+                              std::bit_cast<std::uint32_t>(agent.z),
+                              std::bit_cast<std::uint32_t>(agent.wx),
+                              std::bit_cast<std::uint32_t>(agent.wz)};
+        };
+        std::sort(ordered.begin(), ordered.end(), [&](const auto& a, const auto& b) {
+            return key(a) < key(b);
+        });
+        body_grid.emplace(ordered, largest_radius);
+    }
     std::vector<std::size_t> candidates;
 
     for (auto entity : agents) {
@@ -323,6 +350,9 @@ InstinctLocomotionTickStats RunInstinctLocomotionOnTick(entt::registry& registry
             intent.wish_xz = Luminumbra::Vec2(dx * inv * speed, dz * inv * speed);
         }
 
+        const bool owned = registry.all_of<BodyWishSource>(entity);
+        const auto& grid = owned && body_grid.has_value() ? *body_grid : legacy_grid;
+        const auto& snapshot = owned ? ordered : neighbors;
         //  obstacle/crowd avoidance (Reynolds separation), DATA-FLAGGED.
         // When separation is enabled, push away from nearby agents so they do not
         // pile onto a shared target at scale. Deterministic: neighbors are scanned
@@ -333,7 +363,7 @@ InstinctLocomotionTickStats RunInstinctLocomotionOnTick(entt::registry& registry
             float push_x = 0.0f;
             float push_z = 0.0f;
             VisitNeighbors(grid,
-                           neighbors,
+                           snapshot,
                            tf.position.x,
                            tf.position.z,
                            sep_r,
@@ -382,7 +412,7 @@ InstinctLocomotionTickStats RunInstinctLocomotionOnTick(entt::registry& registry
             float hx = 0.0f, hz = 0.0f; // sum of neighbor headings (alignment)
             int count = 0;
             VisitNeighbors(grid,
-                           neighbors,
+                           snapshot,
                            tf.position.x,
                            tf.position.z,
                            fr,
