@@ -21,6 +21,7 @@ set(COMMON_SOURCES
 
     # Animation
     ${CMAKE_CURRENT_LIST_DIR}/animation/AnimationRuntime.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/animation/BodyRootPath.cpp
     ${CMAKE_CURRENT_LIST_DIR}/animation/MorphMesh.cpp
     ${CMAKE_CURRENT_LIST_DIR}/animation/RigCompanion.cpp
 
