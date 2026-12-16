@@ -1362,7 +1362,7 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
                          "actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0")
         self.assertEqual(value(selector, "python-version", 10), "${{ steps.floor.outputs.version }}")
         self.assertIn("check_python_floor.py --print-floor", job)
-        self.assertIn("python3 -B tools/ci/ci_paths.py python-tests", job)
+        self.assertIn("run: python3 -B tools/ci/ci_paths.py python-tests --jobs 2\n", job)
         self.assertIn("list: pip/floor.txt", job)
         self.assertIn("python: python3", job)
         for pin in ("numpy==", "Pillow==", "jsonschema=="):
@@ -1386,12 +1386,16 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
     def test_base_controlled_workflow_trust_shape(self):
         path = ROOT / ".github/workflows/workflow-trust-check.yml"
         self.assertTrue(path.is_file())
-        # Pin the complete privileged-event surface, including every command.
+        # Pin the complete trigger, permission and command surface.
         self.assertEqual(path.read_text(encoding="utf-8"), textwrap.dedent('''\
             name: Workflow trust check
 
             on:
-              pull_request_target:
+              # GitHub refuses to start pull_request_target workflows in this public repository, so that
+              # trigger never ran the check. The job only reads: it checks out the base commit's checker and
+              # treats the candidate workflows as data. A pull request can edit this file for its own run;
+              # review has to catch that.
+              pull_request:
                 types: [opened, synchronize, reopened]
                 branches: [devel, main]
 
@@ -1426,6 +1430,21 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
                       done < "$RUNNER_TEMP/pr-workflows.list"
                       python3 -I -B "$GITHUB_WORKSPACE/tools/ci/check_workflow_trusted_checkout.py" --root "$RUNNER_TEMP/pr-tree"
             '''))
+
+    def test_no_workflow_declares_pull_request_target(self):
+        # GitHub ends such a run with startup_failure in this repository, so a check behind that
+        # trigger reports nothing and looks like a check that passed.
+        declared = {}
+        for path in workflow_files(ROOT):
+            workflow = load_yaml(path.read_text(encoding="utf-8"))
+            # YAML 1.1 loaders read an unquoted `on` key as True.
+            events = workflow.get("on", workflow.get(True))
+            names = [events] if isinstance(events, str) else list(events or ())
+            self.assertTrue(names, path.name)
+            declared[path.name] = names
+        self.assertIn("pull_request", declared["workflow-trust-check.yml"])
+        self.assertEqual([], sorted(name for name, names in declared.items()
+                                    if "pull_request_target" in names))
 
     def test_base_controlled_workflow_trust_failure_paths(self):
         workflow = (ROOT / ".github/workflows/workflow-trust-check.yml").read_text(encoding="utf-8")
@@ -2530,7 +2549,7 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
     def test_every_preexisting_ci_job_definition_is_unchanged(self):
         # Pin literal check names and existing limits and gates.
         expected = {
-            "python-floor": "3961aa94287837e9772dc4a81e1b4a2c77f457ca73034be1e651055658d6c66d",
+            "python-floor": "7bbacdb9a64d0e45abd547adb151899b5a5082a3dce173f41a44df31747338fb",
             "changes": "ee44cbd3bd4de35af5c4fe902e02b3db0aaafdde796dfa739e30f22b4122e833",
             # Qualification target partitions and their required-name aggregate.
             "linux-gcc-build-1": "202328720fec33624cb1df7c270a73c5179c8d00e569df41389d7ad4754d2f3a",
@@ -2543,7 +2562,7 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
             "diligent-rhi": "2ba89e875e28d6a821ed465ee93304c7f0a84004d2d8ed16a492d24481c82521",
             "linux-result": "54406ca920e7abcac46da370da16433f9ae942b2f14bacad5c906058871ed632",
             "lint": "3650ef9db8a0b1f296fa4f85cf09dd4dc268244caf704c6cca85fc031065a14e",
-            "tidy-shard": "fc5449c5e0c3d2f774aedba59a6e57aa7185d02caf5007bb33e7787673c95ad2",
+            "tidy-shard": "eae1dd3e43413c2356ec2441a21a173454d39fcdfaa64b36e44ce7daa46b88c4",
             "tidy": "9c7e37ba07488aefd7232a216a927229f1a0a7b83820f4439187f1972f057ad8",
             # Includes the literal array check against the integration base.
             "public-tree": "ad108c0acd8a7ddfaab03e718755c28a2b46777ad8ddf564878708411198f2e4",
@@ -4594,7 +4613,7 @@ class WorkflowUcrtClassifierPolicyTests(WorkflowPolicyFixture, unittest.TestCase
         self.assertLess(script.index("Enter-VsDevShell "), script.index("Set-Alias -Name python"))
         self.assertLess(script.index("Set-Alias -Name python"), script.index("python -B tools/ci/ci_paths.py"))
         linux_step = next(step for step in steps(ci["python-contracts"]) if "name: Run standalone Python contracts" in step)
-        self.assertEqual(value(linux_step, "run", 8), "python3 -B tools/ci/ci_paths.py python-tests")
+        self.assertEqual(value(linux_step, "run", 8), "python3 -B tools/ci/ci_paths.py python-tests --jobs 2")
         aggregate = ci["windows-msvc-result"]
         self.assertEqual(value(aggregate, "name", 4), "Windows / MSVC")
         self.assertEqual(value(aggregate, "needs", 4), "[changes, windows-msvc, windows-msvc-python-contracts]")
@@ -8244,6 +8263,7 @@ POLICY_CLASS_PARTITIONS = {
     "WorkflowUcrtClassifierPolicyTests": "11",
     "WorkflowExpressionPolicyTests": "0",
     "WorkflowCacheCleanupPolicyTests": "0",
+    "WorkflowDevelCompilePolicyTests": "0",
     "WorkflowChecklistXrefPolicyTests": "0",
     "WorkflowAttributionPolicyTests": "30",
     "WorkflowReleaseRecordsPolicyTests": "31",
@@ -8296,6 +8316,122 @@ def policy_partition_suite(loader, module, partition):
     if not selected:
         raise ValueError("empty policy partition")
     return unittest.TestSuite(selected)
+
+
+DEVEL_COMPILE_WORKFLOW = ROOT / ".github/workflows/devel-compile.yml"
+DEVEL_COMPILE_TIMEOUT_CAP = 60
+
+
+def uncommented(text):
+    return "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("#"))
+
+
+def check_devel_compile(workflow):
+    """Raise AssertionError unless the devel sentinel keeps its 2604 contract."""
+    head, tail = workflow.split("\non:\n", 1)
+    triggers, rest = tail.split("\npermissions:\n", 1)
+    permissions, rest = rest.split("\nconcurrency:\n", 1)
+    concurrency, _ = rest.split("\njobs:\n", 1)
+    # Only devel pushes: no PR, manual, scheduled or workflow_run trigger, no main.
+    assert uncommented(triggers).strip() == "push:\n    branches: [devel]", triggers
+    # Read-only token everywhere; no job may widen it.
+    assert uncommented(permissions).strip() == "contents: read", permissions
+    assert "\n    permissions:" not in workflow and "write" not in uncommented(workflow), "write permission"
+    # One group per commit and no cancellation: a shared group keeps one waiting run.
+    assert value(concurrency, "group", 2) == "${{ github.workflow }}-${{ github.sha }}", concurrency
+    assert value(concurrency, "cancel-in-progress", 2) == "false", concurrency
+    job = jobs(workflow)["compile"]
+    assert set(jobs(workflow)) == {"compile"}
+    assert value(job, "needs", 4) is None
+    timeout = int(value(job, "timeout-minutes", 4))
+    assert 21 <= timeout <= DEVEL_COMPILE_TIMEOUT_CAP, timeout
+    # Restore the compiler cache and never save one; the cache budget is spent.
+    body = uncommented(workflow)
+    assert re.findall(r"uses: (actions/cache\S*)@", body) == ["actions/cache/restore"], "cache action"
+    assert "actions/cache/save" not in body and "ccache --cleanup" not in body
+    # Cover both 2604 failure modes: the generated header (luminumbra_common) and a
+    # test translation unit (common_tests).
+    builds = [step for step in steps(job) if "cmake --build" in step]
+    assert len(builds) == 1, builds
+    command = value(builds[0], "run", 8)
+    assert re.search(r"--target luminumbra_common common_tests(?: |$)", command), command
+    assert "ctest" not in body
+    # Same offline conventions as ci.yml's Linux job.
+    for token in ("uses: ./tools/ci/packages", "uses: ./tools/ci/sources",
+                  "rmlui_source.py init --root build/release", "-C scratch/offline-init.cmake",
+                  "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1",
+                  "actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0"):
+        assert token in body, token
+
+
+class WorkflowDevelCompilePolicyTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.workflow = DEVEL_COMPILE_WORKFLOW.read_text(encoding="utf-8")
+
+    def test_workflow_keeps_the_devel_sentinel_contract(self):
+        check_devel_compile(self.workflow)
+
+    def test_each_regression_of_the_contract_is_refused(self):
+        w = self.workflow
+        mutations = {
+            "pull request trigger": w.replace("  push:\n    branches: [devel]", "  push:\n    branches: [devel]\n  pull_request:", 1),
+            "main push": w.replace("branches: [devel]", "branches: [main, devel]", 1),
+            "manual trigger": w.replace("  push:\n", "  workflow_dispatch:\n  push:\n", 1),
+            "write token": w.replace("contents: read", "contents: write", 1),
+            "job write token": w.replace("    timeout-minutes", "    permissions:\n      checks: write\n    timeout-minutes", 1),
+            "cancelling": w.replace("cancel-in-progress: false", "cancel-in-progress: true", 1),
+            "shared group": w.replace("${{ github.workflow }}-${{ github.sha }}", "${{ github.workflow }}-${{ github.ref }}", 1),
+            "workflow-only group": w.replace("${{ github.workflow }}-${{ github.sha }}", "${{ github.workflow }}", 1),
+            "ccache save": w.replace("      - name: Report compiler cache statistics",
+                                     "      - name: Save\n        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0\n"
+                                     "      - name: Report compiler cache statistics", 1),
+            "combined cache action": w.replace("actions/cache/restore@", "actions/cache@", 1),
+            "no header target": w.replace("--target luminumbra_common common_tests", "--target common_tests", 1),
+            "no test target": w.replace("--target luminumbra_common common_tests", "--target luminumbra_common", 1),
+            "default build": w.replace("--target luminumbra_common common_tests -- -k 0", "", 1),
+            "longer timeout": w.replace("timeout-minutes: 60", "timeout-minutes: 90", 1),
+            "no timeout": w.replace("timeout-minutes: 60", "", 1),
+            "runs tests": w.replace("      - name: Report compiler cache statistics",
+                                    "      - name: Test\n        run: ctest --preset release\n      - name: Report compiler cache statistics", 1),
+        }
+        for label, mutated in mutations.items():
+            with self.subTest(mutation=label):
+                self.assertNotEqual(mutated, w)
+                with self.assertRaises((AssertionError, ValueError, TypeError)):
+                    check_devel_compile(mutated)
+
+    def test_built_targets_contain_both_2604_failure_modes(self):
+        # The header is compiled by luminumbra_common; the removed designated
+        # initializer lived in a source that is part of common_tests.
+        sources = (ROOT / "src/luminumbra_common/sources.cmake").read_text(encoding="utf-8")
+        self.assertIn("core/EngineVersion.cpp", sources)
+        self.assertIn('#include "core/EngineVersion.h"',
+                      (ROOT / "src/luminumbra_common/core/EngineVersion.cpp").read_text(encoding="utf-8"))
+        self.assertTrue((ROOT / "src/luminumbra_common/core/EngineVersion.h.in").is_file())
+        tests = (ROOT / "test/CMakeLists.txt").read_text(encoding="utf-8")
+        common_tests = tests.split("add_executable(common_tests", 1)[1].split("\n)\n", 1)[0]
+        self.assertIn("physics/BodyCollisionAdmission_test.cpp", common_tests)
+        self.assertTrue((ROOT / "test/physics/BodyCollisionAdmission_test.cpp").is_file())
+
+    def test_no_other_workflow_depends_on_the_sentinel(self):
+        # Advisory only: it cannot gate ci.yml aggregates or required contexts.
+        for path in sorted((ROOT / ".github/workflows").glob("*.yml")):
+            if path == DEVEL_COMPILE_WORKFLOW:
+                continue
+            text = path.read_text(encoding="utf-8")
+            self.assertNotIn("devel-compile", text, path.name)
+            self.assertNotIn("Devel compile", text, path.name)
+        for contexts in REQUIRED_CONTEXT_JOBS.values():
+            self.assertNotIn("compile", contexts)
+        self.assertNotIn("devel-compile.yml", " ".join(GUARDED))
+
+    def test_sentinel_does_not_join_the_cache_writer_roster(self):
+        # cache-cleanup.yml lists the workflows that write rolling caches. This one
+        # only restores, so it must not need to be listed there.
+        self.assertIsNone(re.search(r"^\s+(?:- )?uses: actions/cache(?:/save)?@", self.workflow, re.MULTILINE))
+        cleanup = (ROOT / ".github/workflows/cache-cleanup.yml").read_text(encoding="utf-8")
+        self.assertNotIn("Devel compile", cleanup)
 
 
 class PolicyTimingResult(unittest.TextTestResult):

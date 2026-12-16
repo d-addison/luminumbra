@@ -3778,6 +3778,18 @@ bool SaveTransaction::begin(std::vector<std::string>* errors) {
             release_registration();
             return false;
         }
+        if (m_digest_fn == &WorldSaveService::member_digest &&
+            std::any_of(m_previous.members.begin(),
+                        m_previous.members.end(),
+                        [](const SnapshotMember& member) {
+                            return member.path == WorldSaveService::kPlantPath ||
+                                   member.path == WorldSaveService::kRetiredPlantPath ||
+                                   member.path == "chunks/region/world-manifest.json";
+                        }) &&
+            !WorldSaveService::read_plant_cursor(m_save_dir, m_plantCursor, errors)) {
+            release_registration();
+            return false;
+        }
         m_new_generation = m_previous.generation + 1;
         m_txn_id = m_previous.txn_id + 1;
         // From here on, even a directory-create/flush failure needs journal cleanup.
@@ -4688,6 +4700,20 @@ bool SaveTransaction::commit(std::vector<std::string>* errors) {
         return false;
     }
     try {
+        // A chunk-only creator may publish its first manifest directly. It still
+        // needs a roster before we enumerate and digest the initial generation.
+        if (m_digest_fn == &WorldSaveService::member_digest && !was_indexed() &&
+            !member_is_protected(WorldSaveService::kPlantPath) &&
+            std::any_of(m_entries.begin(),
+                        m_entries.end(),
+                        [](const Entry& entry) {
+                            return entry.action == "create" &&
+                                   entry.path == "chunks/region/world-manifest.json";
+                        }) &&
+            !WorldSaveService::initialize_plant_member(*this, m_save_dir, errors, m_artifacts)) {
+            abort(errors);
+            return false;
+        }
         SnapshotIndex next = m_previous;
         next.generation = m_new_generation;
         next.tick = m_tick;
@@ -4770,6 +4796,7 @@ bool SaveTransaction::commit(std::vector<std::string>* errors) {
                 "chunks/region/world-manifest.json",
                 "chunks/region/plant-entities.json",
                 "chunks/region/plant-identities.json",
+                "chunks/region/creature-entities.json",
                 "chunks/region/ground-objects.json",
                 "chunks/region/field-pages.fpg",
                 "chunks/region/active-regions.arl",
@@ -4861,6 +4888,17 @@ bool SaveTransaction::commit(std::vector<std::string>* errors) {
             members[entry.path] = std::move(member);
         }
 
+        if (m_digest_fn == &WorldSaveService::member_digest &&
+            (members.contains(WorldSaveService::kPlantPath) ||
+             members.contains("chunks/region/world-manifest.json")) &&
+            (!members.contains(WorldSaveService::kPlantPath) ||
+             !members.at(WorldSaveService::kPlantPath).present ||
+             members.contains(WorldSaveService::kRetiredPlantPath) ||
+             !WorldSaveService::validate_plant_commit(m_save_dir, m_plantCursor, errors))) {
+            AddError(errors, "Corrupt plant authority: unsupported or inconsistent v2 member.");
+            abort(errors);
+            return false;
+        }
         if (members.size() > kMaxSnapshotMembers) {
             AddError(errors, "too many snapshot members");
             abort(errors);

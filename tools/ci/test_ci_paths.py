@@ -962,7 +962,7 @@ with open(os.environ['GITHUB_OUTPUT'], 'a', encoding="utf-8") as f:
         self.assertIn("list: apt/python.txt", lane)
         self.assertCountEqual((ROOT / "tools/ci/packages/apt/python.txt").read_text(encoding="utf-8").split(),
                               ["python3-numpy", "python3-pil", "python3-jsonschema"])
-        self.assertIn("run: python3 -B tools/ci/ci_paths.py python-tests\n", lane)
+        self.assertIn("run: python3 -B tools/ci/ci_paths.py python-tests --jobs 2\n", lane)
         self.assertNotIn("standalone Python", jobs["linux"])
         self.assertIn("    timeout-minutes: ${{ github.event_name == 'pull_request' && "
                       "github.base_ref == 'main' && 120 || 60 }}\n", jobs["linux"])

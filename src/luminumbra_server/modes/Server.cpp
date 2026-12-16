@@ -19,11 +19,16 @@ int RunServer(const ServerCliOptions& options) {
                          report.wall_seconds,
                          report.autosave_passes);
 
-    runner.Shutdown();
-    if (report.region_fault) {
+    const Luminumbra::Server::ServerShutdownResult shutdown = runner.Shutdown();
+    if (report.region_fault || shutdown.fault_message) {
         LUMINUMBRA_CORE_ERROR("Headless server stopped by a region scheduler fault: {}",
-                              report.region_fault_message);
+                              report.region_fault ? report.region_fault_message
+                                                  : shutdown.fault_message.value());
         return 3;
+    }
+    if (shutdown.save_failed) {
+        LUMINUMBRA_CORE_ERROR("Headless server could not save the world at shutdown");
+        return 1;
     }
     return report.ticks_executed == options.ticks ? 0 : 1;
 }

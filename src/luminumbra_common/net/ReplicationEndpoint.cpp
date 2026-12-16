@@ -416,8 +416,10 @@ void ReplicationServer::PumpInbound() {
         m_last_inbound_client = it->first;
         if (link.close_pending)
             CloseClientTransport(link, work);
-        else
+        else {
             DrainClientInbound(link, work);
+            FlushBody(link); // edge refusals found at admission, and any queued results
+        }
         ++it;
     }
 }
@@ -446,10 +448,169 @@ bool ReplicationServer::DrainClientInbound(ClientLink& link, FrameReceiveBudget&
             AckMsg ack;
             if (DecodeAck(frame, ack))
                 link.inbound.ApplyAck(ack);
+        } else if (IsBodyReplMessageType(type)) {
+            DrainBodyFrame(link, type, frame, delivery);
         }
         // Snapshot frames are server->client only; ignore if echoed back.
     }
     return false; // A quota yield is not an empty receive source.
+}
+
+void ReplicationServer::DrainBodyFrame(ClientLink& link,
+                                       ReplMessageType type,
+                                       const std::vector<std::uint8_t>& frame,
+                                       FrameDelivery delivery) {
+    // Only a registered body client, and only on the tag's own delivery class.
+    if (!link.body || BodyTagIsReliable(type) != (delivery == FrameDelivery::Reliable))
+        return;
+    if (type == ReplMessageType::BodyCommand) {
+        (void)link.body->OnCommandFrame(frame);
+    } else if (type == ReplMessageType::BodyAck) {
+        // Only state and snapshot acknowledgements come from a client.
+        BodyAckMsg ack;
+        if (DecodeBodyAck(frame, ack) && ack.kind != BodyAckKind::Consumed && link.body_out)
+            link.body_out->OnAck(ack);
+    }
+    // The rest are server->client only.
+}
+
+void ReplicationServer::FlushBody(ClientLink& link) {
+    if (!link.body || !link.transport || link.closed)
+        return;
+    for (auto& result : link.body->TakeResults())
+        link.body_reliable.push_back(std::move(result));
+    // Reliable results keep their order and stay queued until the transport takes them.
+    while (!link.body_reliable.empty()) {
+        if (!link.transport->SendFrame(link.body_reliable.front(), FrameDelivery::Reliable))
+            break;
+        link.body_reliable.pop_front();
+    }
+    // The acknowledgement is superseded by the next one, so a refused send is dropped.
+    if (const auto ack = link.body->TakeConsumptionAck())
+        (void)link.transport->SendFrame(*ack, FrameDelivery::Unreliable);
+}
+
+bool ReplicationServer::AddBodyClient(std::uint32_t client_id, const BodyInboxConfig& config) {
+    const auto it = m_clients.find(client_id);
+    if (it == m_clients.end() || it->second.body)
+        return false;
+    it->second.body = std::make_shared<BodyCommandInbox>(config);
+    it->second.body_out = std::make_shared<BodyReplicationOut>();
+    return true;
+}
+
+const BodyReplicationOut* ReplicationServer::BodyOut(std::uint32_t client_id) const {
+    const auto it = m_clients.find(client_id);
+    return it == m_clients.end() ? nullptr : it->second.body_out.get();
+}
+
+ReplicationServer::BodySend
+ReplicationServer::SendBodyControl(std::uint32_t client_id,
+                                   BodyControlKind kind,
+                                   std::uint64_t controlled_key,
+                                   const std::vector<std::uint8_t>& payload) {
+    const auto it = m_clients.find(client_id);
+    if (it == m_clients.end() || !it->second.body || !it->second.body_out || !it->second.transport)
+        return BodySend::NotBodyClient;
+    ClientLink& link = it->second;
+    if (controlled_key == 0 || payload.size() > kMaxBodyControlPayloadBytes ||
+        (kind != BodyControlKind::Setup && kind != BodyControlKind::Effect))
+        return BodySend::Refused;
+    if (kind == BodyControlKind::Effect && link.body_controlled_key == 0)
+        return BodySend::NoControl;
+    const auto epoch = link.body->ledger().state().control_epoch;
+    if (kind == BodyControlKind::Setup) {
+        link.body_controlled_key = controlled_key;
+        link.body_out->BeginControl(epoch);
+    }
+    const auto ident = link.body_out->ids().Acquire(link.body_controlled_key);
+    BodyControlMsg message;
+    message.message_sequence = link.body->ReserveReliableSequence();
+    message.control_epoch = epoch;
+    message.kind = kind;
+    message.net_id = ident.net_id;
+    message.generation = ident.generation;
+    message.payload = payload;
+    auto frame = EncodeBodyControl(message);
+    if (frame.empty())
+        return BodySend::Refused;
+    link.body_reliable.push_back(std::move(frame));
+    FlushBody(link);
+    return link.body_reliable.empty() ? BodySend::Sent : BodySend::TransportBusy;
+}
+
+ReplicationServer::BodySend
+ReplicationServer::SendBodyState(std::uint32_t client_id,
+                                 const std::vector<std::uint8_t>& canonical,
+                                 std::uint64_t server_tick) {
+    const auto it = m_clients.find(client_id);
+    if (it == m_clients.end() || !it->second.body || !it->second.body_out || !it->second.transport)
+        return BodySend::NotBodyClient;
+    ClientLink& link = it->second;
+    if (link.body_controlled_key == 0)
+        return BodySend::NoControl;
+    const auto ident = link.body_out->ids().Find(link.body_controlled_key);
+    if (!ident)
+        return BodySend::NoControl;
+    const auto frame = link.body_out->MakeState(canonical,
+                                                server_tick,
+                                                link.body->consumed_tick(),
+                                                link.body->ledger().state().control_epoch,
+                                                *ident);
+    if (frame.empty())
+        return BodySend::Refused;
+    return link.transport->SendFrame(frame, FrameDelivery::Unreliable) ? BodySend::Sent
+                                                                       : BodySend::TransportBusy;
+}
+
+ReplicationServer::BodyBroadcastStats
+ReplicationServer::BroadcastBodySnapshots(std::uint64_t server_tick,
+                                          const std::vector<BodyInterestCandidate>& candidates,
+                                          std::int64_t radius_mm) {
+    BodyBroadcastStats stats;
+    for (auto& [id, link] : m_clients) {
+        (void)id;
+        if (!link.body || !link.body_out || !link.transport || link.closed ||
+            link.body_controlled_key == 0) {
+            ++stats.skipped;
+            continue;
+        }
+        BodyInterestRequest request;
+        request.controlled_key = link.body_controlled_key;
+        request.radius_mm = radius_mm;
+        const auto chosen = SelectBodyInterest(candidates, request);
+        if (!chosen) {
+            ++stats.refused; // the controlled group does not fit a page: never truncated
+            continue;
+        }
+        const auto records = BuildBodyRecords(link.body_out->ids(), candidates, *chosen);
+        const auto frame = records.empty() ? std::vector<std::uint8_t>{}
+                                           : link.body_out->MakeSnapshot(records, server_tick);
+        if (frame.empty()) {
+            ++stats.refused;
+            continue;
+        }
+        if (link.transport->SendFrame(frame, FrameDelivery::Unreliable))
+            ++stats.sent;
+        else
+            ++stats.skipped;
+    }
+    return stats;
+}
+
+BodyCommandInbox* ReplicationServer::BodyInbox(std::uint32_t client_id) {
+    const auto it = m_clients.find(client_id);
+    return it == m_clients.end() ? nullptr : it->second.body.get();
+}
+
+bool ReplicationServer::CommitBodyTick(std::uint32_t client_id, body::ResolvedTick&& resolved) {
+    const auto it = m_clients.find(client_id);
+    if (it == m_clients.end() || !it->second.body)
+        return false;
+    if (!it->second.body->Commit(std::move(resolved)))
+        return false;
+    FlushBody(it->second);
+    return true;
 }
 
 bool ReplicationServer::CloseClientTransport(ClientLink& link, FrameReceiveBudget& work) {
@@ -545,6 +706,27 @@ std::uint32_t ReplicationServer::SnapshotAgeP95() const {
         ages.push_back(SeqAge(link.next_snapshot_seq, link.inbound.acked_snapshot_seq()));
     }
     return Percentile95U32(std::move(ages));
+}
+
+bool ReplicationClient::SendBodyCommand(const body::BodyIntentV1& sealed,
+                                        std::uint32_t last_applied_state_seq) {
+    if (!m_body || !m_transport || m_disconnected || m_disconnect_pending)
+        return false;
+    if (!m_body_sender.Push(sealed))
+        return false; // not newer than what we already hold
+    const auto frame = EncodeBodyCommand(m_body_sender.Build(last_applied_state_seq));
+    if (frame.empty() ||
+        frame.size() > std::min(kMaxFramePayloadBytes, m_transport->MaxFramePayloadBytes()))
+        return false;
+    return m_transport->SendFrame(frame, FrameDelivery::Unreliable);
+}
+
+std::vector<body::EdgeReceipt> ReplicationClient::TakeBodyResults() {
+    return std::exchange(m_body_ready, {});
+}
+
+std::vector<BodyControlMsg> ReplicationClient::TakeBodyControls() {
+    return std::exchange(m_body_controls, {});
 }
 
 void ReplicationClient::SendUsercmd(const UsercmdMsg& cmd) {
@@ -688,7 +870,49 @@ void ReplicationClient::DrainInbound(FrameReceiveBudget& work) {
                 }
             }
         }
+        if (m_body && IsBodyReplMessageType(type) &&
+            BodyTagIsReliable(type) == (delivery == FrameDelivery::Reliable)) {
+            if (type == ReplMessageType::BodyAck) {
+                BodyAckMsg ack;
+                if (DecodeBodyAck(frame, ack) && ack.kind == BodyAckKind::Consumed &&
+                    ack.control_epoch == m_body_sender.control_epoch())
+                    m_body_sender.OnConsumed(ack.tick);
+            } else if (type == ReplMessageType::BodyResult) {
+                // Every result takes its place in the sequence, whatever its epoch, so a
+                // stale one can never leave a hole that blocks the ones behind it.
+                BodyResultMsg result;
+                if (DecodeBodyResult(frame, result) && m_body_results.Receive(result))
+                    ReleaseBodyReliable();
+            } else if (type == ReplMessageType::BodyControl) {
+                BodyControlMsg control;
+                if (DecodeBodyControl(frame, control) && m_body_results.ReceiveControl(control))
+                    ReleaseBodyReliable();
+            } else if (type == ReplMessageType::BodyState) {
+                BodyStateMsg state;
+                if (DecodeBodyState(frame, state)) {
+                    if (const auto ack = m_body_in.OnState(state))
+                        (void)m_transport->SendFrame(*ack, FrameDelivery::Unreliable);
+                }
+            } else if (type == ReplMessageType::BodySnapshot) {
+                BodySnapshotMsg snapshot;
+                if (DecodeBodySnapshot(frame, snapshot)) {
+                    if (const auto ack = m_body_in.OnSnapshot(snapshot))
+                        (void)m_transport->SendFrame(*ack, FrameDelivery::Unreliable);
+                }
+            }
+        }
         // Usercmd/Ack are client->server only; ignore if echoed back.
+    }
+}
+
+void ReplicationClient::ReleaseBodyReliable() {
+    auto released = m_body_results.Take(m_body_sender.control_epoch());
+    m_body_sender.OnResults(released);
+    m_body_ready.insert(m_body_ready.end(), released.begin(), released.end());
+    for (auto& control : m_body_results.TakeControls()) {
+        if (control.kind == BodyControlKind::Setup)
+            m_body_in.BeginControl(control.control_epoch);
+        m_body_controls.push_back(std::move(control));
     }
 }
 
