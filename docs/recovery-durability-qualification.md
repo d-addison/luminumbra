@@ -174,8 +174,8 @@ Observe failures at the index completion boundary, or the cleanup completion
 boundary for cleanup cases. Include namespace publication before unsuccessful
 completion, matching-byte retry and already-absent retry in the corresponding
 native exercises. The Windows observer must record completion of the approved
-identity-bound recoverable namespace protocol with journal v4; flushing a
-published file alone does not establish durable namespace removal. POSIX
+identity-bound recoverable namespace protocol with the current journal schema (the writer emits v6; the reader
+accepts v4 and v5); flushing a published file alone does not establish durable namespace removal. POSIX
 completion includes all relevant destination, restoration and staging parents.
 Completion events below describe the full platform contract, not just a return
 from one flush call. Missing platform instrumentation or a refused native

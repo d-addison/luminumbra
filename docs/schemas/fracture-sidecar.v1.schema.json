@@ -1,0 +1,91 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Luminumbra fracture sidecar",
+  "description": "Companion of a fragment GLB. Caps here mirror tools/blender/validate_fracture.py and FractureLimits in the C++ loader; a test pins all three.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "root", "fragments", "links"],
+  "properties": {
+    "schema": {"const": "luminumbra.fracture.v1"},
+    "glb_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "root": {"type": "string", "minLength": 1, "maxLength": 64},
+    "density_kg_m3": {"type": "integer", "minimum": 50, "maximum": 20000, "default": 1800},
+    "fragments": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 64,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "stage", "grounded", "material_id", "collider"],
+        "properties": {
+          "id": {"$ref": "#/$defs/fragment_id"},
+          "stage": {"enum": ["crack", "break"]},
+          "grounded": {"type": "boolean"},
+          "material_id": {"$ref": "#/$defs/material_id"},
+          "interior_material_id": {"$ref": "#/$defs/material_id"},
+          "mass_g": {"type": "integer", "minimum": 1, "maximum": 2000000},
+          "collider": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["center", "half_extents"],
+            "properties": {
+              "center": {"$ref": "#/$defs/center"},
+              "half_extents": {
+                "type": "array",
+                "minItems": 3,
+                "maxItems": 3,
+                "items": {"type": "number", "minimum": 0.01, "maximum": 4.0}
+              }
+            }
+          }
+        }
+      }
+    },
+    "links": {
+      "type": "array",
+      "maxItems": 256,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["a", "b", "strength"],
+        "properties": {
+          "a": {"$ref": "#/$defs/fragment_id"},
+          "b": {"$ref": "#/$defs/fragment_id"},
+          "strength": {"type": "integer", "minimum": 1, "maximum": 1000}
+        }
+      }
+    },
+    "carve": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["spheres"],
+      "properties": {
+        "spheres": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 4,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["center", "radius"],
+            "properties": {
+              "center": {"$ref": "#/$defs/center"},
+              "radius": {"type": "number", "minimum": 0.1, "maximum": 2.0}
+            }
+          }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "fragment_id": {"type": "string", "pattern": "^[a-z0-9][a-z0-9_]{0,27}$"},
+    "material_id": {"type": "string", "pattern": "^[a-z][a-z0-9_]{0,63}$"},
+    "center": {
+      "type": "array",
+      "minItems": 3,
+      "maxItems": 3,
+      "items": {"type": "number", "minimum": -16.0, "maximum": 16.0}
+    }
+  }
+}

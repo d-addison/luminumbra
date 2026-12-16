@@ -1,0 +1,5 @@
+{
+  "schema": 1,
+  "selection": "d405202d1b9375e35541c2f4c29d196cdf012e29bcd1e822539a83caaba32724",
+  "reason": "Adding the default-off native recovery guest target changes test/CMakeLists.txt, which selects every client unit. The change itself touches no client source, the strict-ratchet scope covers only client and listed test directories, and none of the new or edited translation units is in that scope."
+}

@@ -370,6 +370,11 @@ public:
     [[nodiscard]] const std::string& creature_content() const {
         return m_creatureContent;
     }
+    [[nodiscard]] bool needs_frozen_projection_adoption() const noexcept {
+        return !m_legacyFrozenDigests.empty();
+    }
+    // Cold adoption only. Resolve every missing stamp before mutating any record.
+    void adopt_frozen_projection(const DurableDigest& digest);
     [[nodiscard]] std::string canonical_bytes() const;
     // Throws std::length_error if the envelope would exceed kMaxFileBytes.
     [[nodiscard]] std::string encode() const;

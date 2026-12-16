@@ -27,6 +27,8 @@ import plan_qualification as planner
 import qualification_matrix as matrix_lib
 import run_qualification as rq
 import validate_render_capture as capture_checker
+from test_render_contract import checkpoint
+from test_plan_qualification import pending_matrix
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools/ci"))
 from hang_guard import HANG_GUARD_SECONDS
@@ -39,7 +41,7 @@ VERDICT_SCHEMA = 'luminumbra.render_verdict.v1'
 POSE = {'x': 1.0, 'y': 2.0, 'z': 3.0, 'yaw': 4.0, 'pitch': 5.0}
 SURFACE_CELL = 'surface-flight.quality.3840x1600'
 FOREST_CELL = 'forest-settled.quality.3840x1600'
-CAVE_BLOCKED = 'blocked: traversal v2 events (fw #132); spec only'
+CAVE_BLOCKED = 'blocked: test producer unavailable'
 
 FAKE_CLIENT = '''#!/usr/bin/env python3
 """Fake render benchmark client; behaviour chosen by FAKE_CLIENT_MODE."""
@@ -194,22 +196,9 @@ def verdict_for(workload_kind, p99=12.0):
                 'target': {'limit_ms': 8.33}}
 
 
-def placeholder_script(workload):
-    return f'synthetic/{workload}.traversal'
-
-
-# Binding for the blocked traversals, used only by tests that need an all-pass path.
-PLACEHOLDER_BINDINGS = {workload: placeholder_script(workload)
-                        for workload in ('cave-walk', 'edited-world-tour')}
-
-
-@contextlib.contextmanager
 def placeholder_bindings():
-    """Bind the blocked traversals to placeholder scripts for the duration of the block."""
-    with mock.patch.dict(rq.BOUND_TRAVERSAL_SCRIPTS, PLACEHOLDER_BINDINGS), \
-            mock.patch.dict(rq.BOUND_TRAVERSAL_SHA256,
-                            {workload: 'b' * 64 for workload in PLACEHOLDER_BINDINGS}):
-        yield
+    """Keep receipt controls isolated while exercising the real script bindings."""
+    return mock.patch.dict(rq.BOUND_TRAVERSAL_SCRIPTS)
 
 
 def confirmed_matrix(matrix):
@@ -226,15 +215,18 @@ def confirmed_matrix(matrix):
 def passing_results(matrix, renderer=RENDERER):
     """Synthetic all-pass results with a complete adapter, artifact and verdict.
 
-    Traversal cells without a recorded script get a placeholder script, so the canonical
-    record check sees a script for every traversal workload. Every result came from the
-    canonical checker.
+    All traversal evidence uses the canonical scripts and checkpoint schedule.
     """
     results = []
     for cell in matrix_lib.cells(matrix):
-        script = None
-        if cell['kind'] == 'traversal':
-            script = cell['script'] or placeholder_script(cell['workload'])
+        script = cell['script']
+        evidence = None
+        if script:
+            evidence = dict(sha256=cell['script_sha256'], verified=True)
+            if matrix_lib.scripted_kind(cell):
+                manifest = rq.render_contract.traversal_manifest(
+                    (planner.ROOT / script).read_text(encoding='utf-8'))
+                evidence['checkpoint'] = checkpoint(manifest, cell['warmup_frames'])
         results.append({
             **matrix_lib.cell_metadata(cell),
             'warmup_frames': cell['warmup_frames'], 'measured_frames': cell['measured_frames'],
@@ -244,9 +236,7 @@ def passing_results(matrix, renderer=RENDERER):
             'gl_debug': {'verified': True, 'client_sha256': 'a' * 64,
                          'verdict': {'schema': rq.GL_DEBUG_SCHEMA, 'verdict': 'pass',
                                      'installed': True, 'error_count': 0, 'malformed_count': 0}},
-            'traversal': None if script is None else {
-                'sha256': rq.BOUND_TRAVERSAL_SHA256.get(cell['workload'], 'b' * 64),
-                'verified': True},
+            'traversal': evidence,
             'client': {'kind': 'native', 'native_build': True, 'sha256_verified': True,
                         'sha256': 'a' * 64, 'build_manifest_client_sha256': 'a' * 64,
                         'reason': None}})
@@ -420,6 +410,10 @@ class RunnerTestBase(unittest.TestCase):
     @staticmethod
     def write_matrix(root, with_poses):
         matrix = json.loads(MATRIX_PATH.read_text(encoding='utf-8'))
+        # This fake client has no v4 producer. Exercise the partial-matrix path explicitly.
+        for entry in matrix['workloads']:
+            if entry['id'] in ('cave-walk', 'edited-world-tour'):
+                entry.update(script=None, script_sha256=None, blocked_by=CAVE_BLOCKED.removeprefix('blocked: '))
         if with_poses:
             for workload in matrix['workloads']:
                 if workload['kind'] == 'fixed_view':
@@ -604,11 +598,13 @@ class FullMatrixTests(RunnerTestBase):
 
 class SelectionTests(RunnerTestBase):
     def test_unconfirmed_authored_poses_are_reported_without_launch(self):
+        pending = self.tmp / 'pending.json'
+        pending.write_text(json.dumps(pending_matrix()), encoding='utf-8')
         for workload in ('ground-settled', 'high-altitude-settled', 'cave-air-settled'):
             with self.subTest(workload=workload):
                 cell_id = f'{workload}.quality.3840x1600'
                 args = ['--client', str(self.fake_client), '--out-dir', str(self.out),
-                        '--checker', str(self.fake_checker), '--only', cell_id]
+                        '--matrix', str(pending), '--checker', str(self.fake_checker), '--only', cell_id]
                 with mock.patch.object(rq.runner, 'run_process') as launch:
                     code, _, err = self.run_main(args)
                 self.assertEqual(code, 3, err)
@@ -798,8 +794,10 @@ class SelectionTests(RunnerTestBase):
         receipt = rq.read_json_object(self.out / 'cells' / f'{SURFACE_CELL}.process.json')
         self.assertEqual(receipt['command'][1], str(self.fake_client.resolve()))
 
-    def test_default_matrix_leaves_fixed_views_unrecorded(self):
-        args = ['--client', str(self.fake_client), '--out-dir', str(self.out),
+    def test_missing_recording_leaves_fixed_views_unrecorded(self):
+        pending = self.tmp / 'pending.json'
+        pending.write_text(json.dumps(pending_matrix()), encoding='utf-8')
+        args = ['--client', str(self.fake_client), '--out-dir', str(self.out), '--matrix', str(pending),
                 '--checker', str(self.fake_checker), '--only', FOREST_CELL]
         code, _, _ = self.run_main(args)
         self.assertEqual(code, 3)
@@ -2824,10 +2822,7 @@ class AggregateTests(unittest.TestCase):
                             declared_refresh=self.declared if declared is None else declared)
 
     def baseline(self, matrix=None):
-        """Fresh unmodified all-pass results; asserts they qualify before a defect is added.
-
-        Call inside placeholder_bindings() so the traversal bindings under test are in force.
-        """
+        """Assert the positive control qualifies before introducing a defect."""
         results = passing_results(matrix or self.matrix)
         self.assertTrue(self.aggregate(results, matrix=matrix)['render_floor_qualified'])
         return results
@@ -3024,8 +3019,7 @@ class AggregateTests(unittest.TestCase):
             self.assertFalse(self.aggregate(results)['render_floor_qualified'])
 
     def test_traversals_carrying_surface_script_never_qualify(self):
-        # Baseline binds cave-walk and edited-world-tour to placeholders; the surface script
-        # then disagrees with those bindings, and that alone must block qualification.
+        # Real cave and edited digests cannot authorize a different script path.
         with placeholder_bindings():
             results = self.baseline()
             for result in results:
@@ -3035,9 +3029,14 @@ class AggregateTests(unittest.TestCase):
         self.assertEqual(document['summary']['pass'], 36)
         self.assertFalse(document['render_floor_qualified'])
 
+    def test_scripted_record_requires_checkpoint(self):
+        results = self.baseline()
+        results[index_of(results, 'cave-walk.quality.3840x1600')]['traversal'].pop('checkpoint')
+        self.assertFalse(self.aggregate(results)['render_floor_qualified'])
+
     def test_unbound_traversals_never_qualify(self):
-        # Without placeholder bindings cave-walk and edited-world-tour have no canonical script.
-        document = self.aggregate(passing_results(self.matrix))
+        with mock.patch.dict(rq.BOUND_TRAVERSAL_SCRIPTS, {'cave-walk': None}):
+            document = self.aggregate(passing_results(self.matrix))
         self.assertEqual(document['summary']['pass'], 36)
         self.assertFalse(document['render_floor_qualified'])
 

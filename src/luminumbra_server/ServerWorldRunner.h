@@ -265,7 +265,10 @@ public:
     // Runs exactly tick_count fixed 30 Hz simulation ticks (one per frame:
     // physics -> TickSimulation -> spawn-anchor streaming update -> streaming
     // quiesce). Returns the per-run report. Requires Boot to have succeeded.
-    ServerTickReport RunFixedTicks(std::uint64_t tick_count);
+    // A route station replaces the zero-avatar streaming anchor for this batch
+    // only. It never publishes a new simulation owner.
+    ServerTickReport RunFixedTicks(std::uint64_t tick_count,
+                                   std::optional<Vec3> station = std::nullopt);
 
     // Deterministic hash over the in-memory streamed-chunk snapshot and water cursor
     // (WorldSaveService::world_hash; format-independent persistence hash).
