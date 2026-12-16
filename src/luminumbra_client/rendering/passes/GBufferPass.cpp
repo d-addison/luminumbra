@@ -26,6 +26,7 @@
 #include "luminumbra_common/core/IntegerPrimitives.h"
 #include "luminumbra_common/core/JobSystem.h"
 #include "luminumbra_common/world/Chunk.h"
+#include "player/BodyView.h"
 #include "rendering/Camera.h"
 #include "rendering/Mesh.h"
 #include "rendering/Shader.h"
@@ -259,6 +260,15 @@ void GBufferPass::release_anchor_chunks() {
     m_resolvedAnchorSlots.clear();
 }
 
+void GBufferPass::select_body_view(entt::entity owner,
+                                   std::shared_ptr<const BodyViewFrame> frame,
+                                   BodyPass pass) {
+    m_bodyCaster = nullptr;
+    m_bodyFrame = std::move(frame);
+    m_bodyOwner = owner;
+    m_bodyPass = pass;
+}
+
 void GBufferPass::prepare_shadow_casters(const RenderContext& ctx,
                                          entt::registry& registry,
                                          bool impostors) {
@@ -266,6 +276,19 @@ void GBufferPass::prepare_shadow_casters(const RenderContext& ctx,
     m_shadowCasterGroups.clear();
     m_shadowCasterPositions.clear();
     m_shadowCasterPreparedVisits = 0;
+    m_bodyCaster = nullptr;
+    if (m_bodyFrame && !ctx.frozen_replay && registry.valid(m_bodyOwner) && m_jointPaletteSSBO &&
+        m_bodyShader) {
+        const auto* info = registry.try_get<Components::SkinnedMeshComponent>(m_bodyOwner);
+        const auto* mesh = info ? cached_mesh(info->meshPath, true) : nullptr;
+        if (mesh &&
+            !PlanBodyDraw(*m_bodyFrame, BodyPass::Shadow, mesh->jointCount, mesh->indexCount)
+                 .palette.empty() &&
+            m_bodyFrame->palette.size() * sizeof(float) <= m_jointPaletteSSBOCapacityBytes) {
+            if (m_bodyShader->IsValid())
+                m_bodyCaster = mesh;
+        }
+    }
     if (!ctx.camera || ctx.frozen_replay)
         return;
     const auto& camera = ctx.camera->Position;
@@ -874,7 +897,15 @@ void GBufferPass::init_instanced_static_mesh(const std::filesystem::path& root_p
     glBindBuffer(GL_ARRAY_BUFFER, 0);
 }
 
-void GBufferPass::init_skinned_mesh(const std::filesystem::path& root_path) {
+void GBufferPass::init_skinned_mesh(const std::filesystem::path& root_path, bool body_caster) {
+    m_bodyShader.reset();
+    if (body_caster) {
+        m_bodyShader = std::make_unique<Shader>(
+            (root_path / "res/shaders/shadow_map.vert").string().c_str(),
+            (root_path / "res/shaders/shadow_map.frag").string().c_str(),
+            std::vector<std::string>{},
+            std::vector<std::string>{"LUMIN_SHADOW_CASTER 1", "LUMIN_BODY_CASTER 1"});
+    }
     m_skinned_draw_locations.Reset();
     std::string skinned_vert_path = (root_path / "res/shaders/skinned_mesh.vert").string();
     std::string gbuffer_frag_path = (root_path / "res/shaders/g_buffer.frag").string();
@@ -935,6 +966,8 @@ void GBufferPass::destroy_instanced_static_mesh() {
 }
 
 void GBufferPass::destroy_skinned_mesh() {
+    m_bodyCaster = nullptr;
+    m_bodyFrame.reset();
     if (m_jointPaletteSSBO) {
         glDeleteBuffers(1, &m_jointPaletteSSBO);
         m_jointPaletteSSBO = 0;
@@ -947,6 +980,8 @@ void GBufferPass::destroy_skinned_mesh() {
 }
 
 void GBufferPass::reset_shaders() {
+    m_bodyCaster = nullptr;
+    m_bodyShader.reset();
     m_authored_pass.reset();
     // Detach the generation observers before destroying their Shader owners.
     m_geometry_far_uniforms.Cache(0);
@@ -2098,6 +2133,38 @@ void GBufferPass::geometry_pass_static_meshes(const RenderContext& ctx,
                 .count();
 }
 
+namespace {
+void SubmitSkin(BodyIndexRange range) {
+    const auto offset = static_cast<std::uintptr_t>(range.first) * sizeof(std::uint32_t);
+    AttributedGl::Submit(glDrawElements,
+                         GLenum{GL_TRIANGLES},
+                         static_cast<GLsizei>(range.count),
+                         GLenum{GL_UNSIGNED_INT},
+                         reinterpret_cast<const void*>(offset));
+}
+} // namespace
+
+void GBufferPass::draw_shadow_casters(const glm::mat4& light_space) {
+    if (!m_bodyCaster)
+        return;
+    const auto plan = PlanBodyDraw(
+        *m_bodyFrame, BodyPass::Shadow, m_bodyCaster->jointCount, m_bodyCaster->indexCount);
+    m_bodyShader->use();
+    m_bodyShader->setMat4("u_lightSpaceMatrix", light_space);
+    m_bodyShader->setMat4("u_model", m_bodyFrame->model);
+    m_bodyShader->setInt("u_alphaTest", 0);
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, m_jointPaletteSSBO);
+    glBufferSubData(GL_SHADER_STORAGE_BUFFER,
+                    0,
+                    static_cast<GLsizeiptr>(plan.palette.size_bytes()),
+                    plan.palette.data());
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, m_jointPaletteSSBO);
+    glBindVertexArray(m_bodyCaster->vao);
+    SubmitSkin(plan.ranges.front());
+    glBindVertexArray(0);
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
+}
+
 void GBufferPass::geometry_pass_skinned_meshes(const RenderContext& ctx,
                                                const GBufferPassInput& input,
                                                entt::registry& registry,
@@ -2208,15 +2275,26 @@ void GBufferPass::geometry_pass_skinned_meshes(const RenderContext& ctx,
         // The  runtime emits 16 floats per joint; a palette that does
         // not match the mesh skeleton is a wiring bug, skip the draw.
         const std::size_t expected_floats = static_cast<std::size_t>(mesh->jointCount) * 16u;
-        if (player.palette.size() != expected_floats)
+        const bool body = m_bodyFrame && entity == m_bodyOwner;
+        BodyDrawPlan plan;
+        if (body) {
+            plan = PlanBodyDraw(*m_bodyFrame, m_bodyPass, mesh->jointCount, mesh->indexCount);
+        } else {
+            plan.palette = player.palette;
+            plan.ranges.front() = {0, mesh->indexCount};
+        }
+        if (plan.palette.size() != expected_floats)
             continue;
 
         glm::mat4 model = glm::translate(glm::mat4(1.0f), transform.position);
         model *= glm::mat4_cast(transform.rotation);
         model = glm::scale(model, transform.scale);
+        if (body)
+            model = m_bodyFrame->model;
         // Bind-pose bounds share the draw's complete model transform, with
         // the existing animation-sway padding applied to the world radius.
-        if (InstanceSphereCulled(TransformInstanceSphere(model, mesh->boundingSphere, 1.5f),
+        if (!body &&
+            InstanceSphereCulled(TransformInstanceSphere(model, mesh->boundingSphere, 1.5f),
                                  frustum_planes))
             continue;
         glUniformMatrix4fv(draw_loc[kSkinnedModel], 1, GL_FALSE, &model[0][0]);
@@ -2225,7 +2303,7 @@ void GBufferPass::geometry_pass_skinned_meshes(const RenderContext& ctx,
         glUniform3f(
             draw_loc[kSkinnedAlbedoTint], mesh_info.tintR, mesh_info.tintG, mesh_info.tintB);
 
-        const std::size_t palette_bytes = player.palette.size() * sizeof(float);
+        const std::size_t palette_bytes = plan.palette.size_bytes();
         glBindBuffer(GL_SHADER_STORAGE_BUFFER, m_jointPaletteSSBO);
         if (palette_bytes > m_jointPaletteSSBOCapacityBytes) {
             if (ctx.frozen_replay)
@@ -2233,13 +2311,13 @@ void GBufferPass::geometry_pass_skinned_meshes(const RenderContext& ctx,
             m_jointPaletteSSBOCapacityBytes = palette_bytes;
             glBufferData(GL_SHADER_STORAGE_BUFFER,
                          static_cast<GLsizeiptr>(palette_bytes),
-                         player.palette.data(),
+                         plan.palette.data(),
                          GL_DYNAMIC_DRAW);
         } else {
             glBufferSubData(GL_SHADER_STORAGE_BUFFER,
                             0,
                             static_cast<GLsizeiptr>(palette_bytes),
-                            player.palette.data());
+                            plan.palette.data());
         }
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, m_jointPaletteSSBO);
 
@@ -2256,14 +2334,14 @@ void GBufferPass::geometry_pass_skinned_meshes(const RenderContext& ctx,
                             .pass = DiagnosticPass::GBuffer,
                             .provenance = DiagnosticProvenance::Mesh});
         }
-        Luminumbra::Rendering::AttributedGl::Submit(glDrawElements,
-                                                    GLenum{GL_TRIANGLES},
-                                                    static_cast<GLsizei>(mesh->indexCount),
-                                                    GLenum{GL_UNSIGNED_INT},
-                                                    nullptr);
+        for (const auto range : plan.ranges) {
+            if (!range.count)
+                continue;
+            SubmitSkin(range);
+            stats.skinned_draws++;
+            stats.skinned_indices += range.count;
+        }
         glBindVertexArray(0);
-        stats.skinned_draws++;
-        stats.skinned_indices += mesh->indexCount;
     }
     glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
 }

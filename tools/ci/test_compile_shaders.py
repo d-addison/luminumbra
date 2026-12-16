@@ -70,7 +70,7 @@ class ShaderInventoryTests(unittest.TestCase):
         sources = shaders.inventory(ROOT / "res/shaders")
         self.assertEqual(len(sources), 65)
         units = shaders.compile_units(sources)
-        self.assertEqual(len(units), 108)
+        self.assertEqual(len(units), 110)
         self.assertEqual({unit.name for unit in units}, sources.keys() - shaders.INCLUDES - shaders.EXCLUDED)
         self.assertEqual({(unit.name, unit.variant) for unit in units}, set(shaders.variant_keys(manifest)))
         self.assertEqual({unit.name for unit in units if unit.defines},
@@ -94,7 +94,7 @@ class ShaderInventoryTests(unittest.TestCase):
             else:
                 self.assertEqual(unit.defines, ())
         by_stage = {stage: sum(unit.stage == stage for unit in units) for stage in shaders.STAGES}
-        self.assertEqual(by_stage, {"vert": 50, "frag": 50, "comp": 7, "geom": 1})
+        self.assertEqual(by_stage, {"vert": 51, "frag": 51, "comp": 7, "geom": 1})
 
     def test_enumeration_is_sorted_and_refuses_growth_deletion_and_unknown_extensions(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -376,10 +376,10 @@ class ShaderLinkTests(unittest.TestCase):
         names = {program.name for program in programs}
         self.assertEqual(names, {name for name, _ in shaders.registry_entries(registry)} |
                          {unit.name[:-5] for unit in units if unit.stage == "comp"})
-        self.assertEqual(len(programs), 71)
+        self.assertEqual(len(programs), 72)
         # Ladder (3 programs), IDs, surface and their combined forms; one IDs variant for each
         # forward/material program, plus the capture-only ID, shadow, lighting and view variants.
-        self.assertEqual(sum(bool(program.variant) for program in programs), 29)
+        self.assertEqual(sum(bool(program.variant) for program in programs), 30)
         # The live particle billboard program has no geometry stage; only the legacy program does.
         geometry = [program for program in programs if any(unit.stage == "geom" for unit in program.units)]
         self.assertEqual([(program.name, program.variant) for program in geometry], [("magical_particles", "")])
@@ -632,7 +632,7 @@ class ShaderManifestTests(unittest.TestCase):
         self.assertEqual({program.name: program.stages for program in manifest.programs if program.registered},
                          dict(shaders.registry_entries(registry)))
         self.assertEqual(sorted(manifest.variants), sorted(
-            ["ladder", "ids", "ids_ladder", "surface", "surface_ladder", "zero_ids", "shadow_caster",
+            ["ladder", "ids", "ids_ladder", "surface", "surface_ladder", "zero_ids", "shadow_caster", "body_caster",
              "contributions", "views", "measure_work"]))
 
     def test_manifest_structure_refusals(self):
@@ -777,6 +777,7 @@ class ShaderManifestTests(unittest.TestCase):
         self.assertEqual(shaders.variant_files(manifest, "ladder"), shaders.variant_files(manifest, "surface"))
         self.assertEqual(shaders.variant_files(manifest, "zero_ids"), {"tree_impostor.vert", "tree_impostor.frag"})
         self.assertEqual(shaders.variant_files(manifest, "shadow_caster"), {"shadow_map.vert", "shadow_map.frag"})
+        self.assertEqual(shaders.variant_files(manifest, "body_caster"), {"shadow_map.vert", "shadow_map.frag"})
         self.assertEqual(shaders.variant_files(manifest, "contributions"), {"lighting_pass.vert", "lighting_pass.frag"})
         self.assertEqual(shaders.variant_files(manifest, "views"), {"fullscreen_tri.vert", "debug_view.frag"})
 

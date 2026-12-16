@@ -371,6 +371,30 @@ reduces speed to 65% and produces a limp. An incapacitated wing clears
 powered flight immediately. Recompute navigation capability on injury,
 healing, load change and equipment swap.
 
+### Isolated biped fixtures
+
+The A4.2 fixture selects exactly one authority feature from
+`motion.balanced`, `motion.agile` and `motion.milsim`. API major 1 uses a
+52-byte schema 1 module slice for velocity segments, turn inertia, resource
+clocks and posture. Existing state fields carry position remainders, gait,
+stamina and fatigue. The optional `stamina` and `injury` features contribute
+only when authority enables them. The fixture uses a 1.2 m stride, a 65%
+injured stride and a dead zone of 1/32 of full travel. The step hooks stage
+the slice and clearance shapes until the entire roster can publish.
+
+The V1 stance edge has no direction payload. A second press reverses a
+transition. At crouch the fixture uses positive trim to rise and otherwise
+lowers to prone. Hosts can also specify a stance target and a lean lock.
+The generated standing, crouching and prone capsules measure 1.8, 1.2 and
+0.6 m. Sweeps include upper volumes and any supplied carried volumes.
+
+The presentation fixture uses a 3 m boom, 100 mm camera clearance and a
+250 mm minimum boom length. An obstructed shorter boom returns to the eye.
+Only the local eye pass omits the mesh's declared interior triangles.
+The body caster needs explicit startup selection and a prepared body frame
+for the shadow pass. Existing clients select none of these adapters.
+These fixture choices remain subject to review before live selection.
+
 ### Manual posture and traversal
 
 Standing, crouching and prone use separate shape sets. Move one adjacent

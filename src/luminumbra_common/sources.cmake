@@ -70,6 +70,9 @@ set(COMMON_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/body/BodySweep.cpp
     ${CMAKE_CURRENT_LIST_DIR}/body/BodyMotion.cpp
     ${CMAKE_CURRENT_LIST_DIR}/body/BodyStep.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/body/BipedMotion.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/body/BodyResources.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/body/BodyPosture.cpp
 
     # Read-only content overlays
     ${CMAKE_CURRENT_LIST_DIR}/vfs/ContentVfs.cpp

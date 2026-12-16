@@ -486,6 +486,7 @@ add_executable(common_tests
     physics/BodyCollisionAdmission_test.cpp
     # Body sweeps and supported motion on analytic courses.
     physics/BodySweepCourse_test.cpp
+    physics/BipedFeelOracle_test.cpp
     # One owner per tick: the shared body step pipeline.
     common/BodyTickOwnership_test.cpp
     common/KnobLayer_test.cpp
@@ -2363,6 +2364,7 @@ target_link_libraries(client_policy_test PRIVATE
 add_executable(input_capture_one_shot_test
     client/input_capture_one_shot_test.cpp
     client/BodyDeviceParity_test.cpp
+    client/BodyView_test.cpp
 )
 target_include_directories(input_capture_one_shot_test PRIVATE
 ../src

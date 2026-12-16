@@ -1,6 +1,7 @@
 #include "ShadowPass.h"
 #include "../FarWorldReplay.h"
 #include "../PerfLeverEnvironment.h"
+#include "GBufferPass.h"
 #include "core/Profiler.h"
 #include "rendering/AttributedGl.h"
 #include "rendering/rhi/gl/Resources.h"
@@ -270,8 +271,11 @@ ShadowPass::execute_external(const RenderContext& ctx, const ShadowPassInput& in
     return execute(ctx, input, CallerState::QueryExternal());
 }
 
-std::array<TerrainSubmitStats, ShadowMap::CASCADE_COUNT> ShadowPass::execute(
-    const RenderContext& ctx, const ShadowPassInput& input, const CallerState& caller) {
+std::array<TerrainSubmitStats, ShadowMap::CASCADE_COUNT>
+ShadowPass::execute(const RenderContext& ctx,
+                    const ShadowPassInput& input,
+                    const CallerState& caller,
+                    GBufferPass* body_casters) {
     LUMIN_PROFILE_ZONE_N("GL ShadowPass.execute");
     std::array<TerrainSubmitStats, ShadowMap::CASCADE_COUNT> cascade_stats{};
     if (!m_shadow_shader || m_shadow_map.fbo_id == 0 || m_shadow_map.depth_texture_array == 0) {
@@ -293,6 +297,11 @@ std::array<TerrainSubmitStats, ShadowMap::CASCADE_COUNT> ShadowPass::execute(
 
     // Cascades the schedule skips keep their depth layer and the light-space matrix they
     // were rendered with; the lighting pass reads these matrices, so they stay paired.
+    // Animated owners invalidate even amortised layers on entry, motion and removal.
+    const bool has_body = body_casters && body_casters->has_body_caster() && !ctx.frozen_replay;
+    if (has_body || m_had_body)
+        m_schedule.invalidate();
+    m_had_body = has_body;
     const bool consecutive = m_last_frame && input.frame_index == *m_last_frame + 1;
     if (!consecutive || m_schedule.refresh_pending())
         for (auto& layer : m_layers)
@@ -307,10 +316,11 @@ std::array<TerrainSubmitStats, ShadowMap::CASCADE_COUNT> ShadowPass::execute(
     // Only reuse opaque terrain whose complete revision the caller owns.
     // Animated foliage and glass may change without a terrain upload. Preserve
     // explicit interval scheduling, capture refreshes and frozen replay.
-    const bool cacheable =
-        PerformanceLevers().Enabled(PerfLever::ShadowReuse) && input.terrain_revision &&
-        !ctx.frozen_replay && !input.force_full_refresh && !m_schedule.amortised() &&
-        (!input.glass_items || input.glass_items->empty()) && m_shadow_shader->IsValid();
+    const bool cacheable = !has_body && PerformanceLevers().Enabled(PerfLever::ShadowReuse) &&
+                           input.terrain_revision && !ctx.frozen_replay &&
+                           !input.force_full_refresh && !m_schedule.amortised() &&
+                           (!input.glass_items || input.glass_items->empty()) &&
+                           m_shadow_shader->IsValid();
     for (std::size_t layer = 0; layer < m_layers.size(); ++layer) {
         auto& saved = m_layers[layer];
         if (!cacheable || (m_tree_casters_enabled && m_has_trees && m_tree_caster_draw &&
@@ -381,6 +391,10 @@ std::array<TerrainSubmitStats, ShadowMap::CASCADE_COUNT> ShadowPass::execute(
                 glEnable(GL_CULL_FACE);
             else
                 glDisable(GL_CULL_FACE);
+            m_shadow_shader->use();
+        }
+        if (has_body) {
+            body_casters->draw_shadow_casters(light_space_matrices[static_cast<std::size_t>(i)]);
             m_shadow_shader->use();
         }
     }
