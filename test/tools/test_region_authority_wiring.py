@@ -1052,7 +1052,7 @@ class SimulationCollisionWiring(unittest.TestCase):
          "bool NetSessionApplyStep(", "physics_system->update("),
         ("src/luminumbra_client/main_client.cpp", None, "physics->update("),
         ("src/luminumbra_common/world/GameSession.cpp",
-         "std::uint32_t GameSession::TickSimulation(", "StepCreatureAvatars("),
+         "std::uint32_t GameSession::TickSimulation(", "StepCreaturePhysicsAvatars("),
     )
 
     def assert_barrier(self, source, name, step):
@@ -1069,6 +1069,8 @@ class SimulationCollisionWiring(unittest.TestCase):
             self.assertIn("break;", body[prepare:body.index(step)])
         elif "GameSession" in name:
             self.assertIn("return i;", body[prepare:body.index(step)])
+            self.assertIn("StepCreatureAvatars(m_registry,",
+                          function(source, "void GameSession::StepCreaturePhysicsAvatars("))
             self.assertLess(prepare, body.index("m_worldClock.set_tick("))
         else:
             self.assertIn("return false;", body[prepare:body.index(step)])
@@ -1357,7 +1359,10 @@ class SimulationCollisionWiring(unittest.TestCase):
                         heavy.index("original.RunFixedTicks(options.ticks)"))
         server = function((modes / "Server.cpp").read_text(encoding="utf-8"), "int RunServer(")
         self.assertIn("runner.RunFixedTicks(options.ticks)", server)
-        self.assertIn("return 3;", function(server, "if (report.region_fault)"))
+        # The shutdown save can fail, and a fault can come after the last tick report.
+        self.assertIn("return 3;",
+                      function(server, "if (report.region_fault || shutdown.fault_message)"))
+        self.assertIn("return 1;", function(server, "if (shutdown.save_failed)"))
         self.assertIn("return report.ticks_executed == options.ticks ? 0 : 1;", server)
 
     def test_mode_retry_and_completion_regressions_remain_registered(self):
@@ -2237,7 +2242,10 @@ class SimulationHostWiring(unittest.TestCase):
         self.assertIn("return {&*m_pendingLocalSimulationAnchor, 1};", anchors)
         replace = function(session, "void GameSession::ReplaceActiveRegionLedger(")
         self.assertIn("m_pendingLocalSimulationAnchor.reset();", replace)
-        prepare = function(session, "bool GameSession::PrepareSimulationCollisions(")
+        self.assertEqual(
+            " ".join(function(session, "bool GameSession::PrepareSimulationCollisions(").split()).rpartition("return ")[2],
+            "PrepareLegacySimulationCollisions(tick) && PrepareBodyRosterView(tick);")
+        prepare = function(session, "bool GameSession::PrepareLegacySimulationCollisions(")
         self.assertIn("SimulationHostIntegrationEnabled() ? SimulationAnchors() : "
                       "std::span<const Vec3>{}", prepare)
         self.assertIn("m_physicsSystem->prepare_simulation_collisions(", prepare)

@@ -80,6 +80,18 @@ void ComputeJointPalette(const Skeleton& skeleton,
                          const Pose& pose,
                          std::vector<float>& outPalette);
 
+// Shared scalar primitives behind BlendPoses and ComputeJointPalette. The ordered body pose
+// evaluator (BodyPose.h) uses these exact functions, so a layered pose and a legacy blend agree
+// bit for bit on the same inputs.
+//
+// Neighborhood-corrected normalized lerp (shortest arc) of two x, y, z, w quaternions.
+void NlerpRotation(const float a[4], const float b[4], float u, float out[4]);
+// Column-major model-space matrix of every joint: global(parent) * local. Parents must precede
+// children; a joint whose parent index is not lower than its own is treated as a root.
+void ComputeGlobalMatrices(const Skeleton& skeleton,
+                           const Pose& pose,
+                           std::vector<float>& outGlobals);
+
 // FNV-1a 64-bit checksum over the exact float bit patterns. Used by the
 // pose-determinism gate (identical expectation in debug and release).
 uint64_t PoseChecksum(const Pose& pose, uint64_t seed = 14695981039346656037ull);
@@ -97,11 +109,30 @@ struct AnimationPlayerComponent {
     std::vector<float> palette; // 16 floats per joint (output, GPU skinning)
 };
 
+// Marks an animation player whose clock and pose belong to the body step. The
+// generic tick skips it, so exactly one writer advances and samples it per tick
+// (SampleBodyOwnedPose, called from the body step's end-boundary pose).
+struct BodyOwnedPoseTag {};
+
 // First system in the deterministic tick order (the deterministic runtime contract ).
 // Advances each player's clock by fixed_dt, samples its pose and recomputes
-// its joint palette.
+// its joint palette. Players tagged BodyOwnedPoseTag are left to the body step.
 void SamplePosesOnTick(entt::registry& registry,
                        double fixed_dt,
                        const ai::CreatureTickAdmission* admission = nullptr);
+
+// The single pose writer of a body-owned player: advances its clock by
+// fixed_dt, samples the pose, recomputes the palette and returns the pose
+// checksum. Returns 0 without writing when the entity has no usable player.
+uint64_t SampleBodyOwnedPose(entt::registry& registry, entt::entity entity, double fixed_dt);
+
+// The checksum the pose will have after SampleBodyOwnedPose(fixed_dt), computed
+// without writing anything (a refused step must not advance the clock); 0 when
+// the entity has no usable player.
+uint64_t BodyOwnedPosePreview(const entt::registry& registry, entt::entity entity, double fixed_dt);
+
+// The checksum of a body-owned player's current pose without writing it; 0
+// when the entity has no usable player.
+uint64_t BodyOwnedPoseChecksum(const entt::registry& registry, entt::entity entity);
 
 } // namespace luminumbra::animation

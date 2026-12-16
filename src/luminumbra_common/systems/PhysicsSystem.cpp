@@ -4,6 +4,7 @@
 #include "../world/Chunk.h"
 #include "../world/GameSession.h"
 #include "../world/PlayerAvatar.h"
+#include "PhysicsSweepGather.h"
 #include "SHIELD_WorldSystem.h"
 #include "world/TerrainCollision.h"
 
@@ -1595,6 +1596,21 @@ body::Refusal PhysicsSystem::freeze_collision_view(const body::CollisionLease& l
     view.solid_tick = view.tick;
     view.frozen = true;
     return body::Refusal::None;
+}
+
+body::SweepFault gather_sweep_candidates(const PhysicsSystem& physics,
+                                         const body::CollisionLease& lease,
+                                         const body::GatherBox& box,
+                                         body::CandidateSet& out,
+                                         body::WorkBudget& budget) {
+    out.fault = body::SweepFault::None;
+    out.count = 0;
+    const auto* view = physics.collision_view(lease);
+    if (!view || !view->frozen) {
+        out.fault = body::SweepFault::UnknownGeometry;
+        return out.fault;
+    }
+    return body::GatherCandidates(*view, box, out, budget);
 }
 
 bool PhysicsSystem::register_collision_solid(const body::SolidDescriptor& solid) {
