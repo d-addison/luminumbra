@@ -37,6 +37,7 @@ __declspec(dllexport) extern const int AmdPowerXpressRequestHighPerformance = 1;
 #include "app/RuntimeRoot.h"
 #include "app/RuntimeStateRecorder.h"
 #include "app/SessionExit.h"
+#include "app/TraversalSoak.h"
 #include "app/WindowModeControls.h"
 #include "audio/AudioManagerFactory.h"
 #include "audio/AudioPropagationSystem.h"   // ComputeWaterfallRoar (static)
@@ -4571,6 +4572,8 @@ int main(int argc, char* argv[]) {
         benchmark_v3 ? static_cast<std::size_t>(g_app.capture.render_benchmark_frames) : 0;
     Measurement::ObservationRecords<Measurement::CameraObservation, Measurement::kMaxFrames>
         traversal_camera_records(observation_capacity);
+    Measurement::TraversalResourceRecords traversal_resources(
+        traversal && !benchmark_v4 ? observation_capacity : 0);
     std::size_t workload_action_index = 0;
     Measurement::ObservationRecords<Measurement::ActionObservation, 64> workload_action_records(
         benchmark_v4 ? 64 : 0);
@@ -5347,6 +5350,7 @@ int main(int argc, char* argv[]) {
             gameSession && upload_warmup_complete &&
             g_app.benchmark.warmupFrames >= g_app.capture.render_benchmark_warmup &&
             g_app.benchmark.measuredFrames < g_app.capture.render_benchmark_frames;
+        Measurement::TraversalResources measured_resources;
         const auto measured_frame_id = static_cast<std::uint64_t>(
             g_app.capture.render_benchmark_warmup + g_app.benchmark.measuredFrames);
         budget_timing_frame.reset();
@@ -7159,6 +7163,9 @@ int main(int argc, char* argv[]) {
                     if (timelapse_waiting) {
                         gameSession->GetWorldSystem()->sync_water_authority();
                     }
+                    std::optional<Measurement::TraversalResourceScope> resource_scope;
+                    if (measuring_v3 && traversal && !benchmark_v4)
+                        resource_scope.emplace(measured_resources);
                     using SkyLut = Luminumbra::Rendering::SkyAtmosphereLut;
                     // The QA link selects a scenario runner; shipping links none.
                     const bool sky_test_harness = scenario_runner_factory != nullptr;
@@ -7200,6 +7207,7 @@ int main(int argc, char* argv[]) {
                             : Luminumbra::Rendering::UploadPresentation::Streaming,
                         Luminumbra::Rendering::RenderPipeline::DiagnosticCapturePolicy::Complete,
                         sky_publication);
+                    resource_scope.reset();
                     finish_budget_frame(scene_budget_begin);
                     if (scenario_config.temporal_audit) {
                         // Fixed-site observation visits at most 25x25 columns;
@@ -8144,6 +8152,11 @@ int main(int argc, char* argv[]) {
                     sample.wall = wall_ms;
                 sample.cpu = cpu_submit_ms;
                 sample.present = present_ms;
+                if (traversal && !benchmark_v4) {
+                    if (traversal_target_tick % traversal->tickRate == 0)
+                        measured_resources.heap_bytes = Measurement::allocated_heap_bytes();
+                    traversal_resources.append(measured_resources);
+                }
                 if (traversal && g_camera) {
                     traversal_camera_records.append(
                         {traversal_target_tick,
@@ -8712,6 +8725,8 @@ int main(int argc, char* argv[]) {
                         Measurement::graphics_configuration(graphics_state.Settings(),
                                                             resolved_graphics);
                     Measurement::add_distributions(j, *measured_samples);
+                    for (std::size_t i = 0; i < traversal_resources.size(); ++i)
+                        traversal_resources.at(i).publish(j.at("frame_samples").at(i));
                     j["adapter"] = {{"vendor", gl_renderer.vendor},
                                     {"renderer", gl_renderer.renderer},
                                     {"version", gl_renderer.version}};

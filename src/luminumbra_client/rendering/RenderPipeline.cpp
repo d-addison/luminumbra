@@ -30,6 +30,7 @@
 #include "core/Profiler.h"
 #include "core/StrictNumeric.h"
 #include "luminumbra/core/Types.h"
+#include "luminumbra_client/app/TraversalSoak.h"
 #include "luminumbra_client/core/PresentationClock.h"
 #include "luminumbra_common/components/CoreComponents.h"
 #include "luminumbra_common/components/LightingComponents.h"
@@ -3440,6 +3441,10 @@ void RenderPipeline::render_frame(entt::registry& registry,
     // next rendered frame here, so nested sweeps/previews need no outer loop.
     m_diagnostic_capture = std::move(diagnostic_frame);
     m_diagnostic_deferred_only = deferred_only_capture;
+    if (auto* sample = Client::Measurement::TraversalResourceScope::current()) {
+        sample->gpu_bytes = m_render_registry.allocated_bytes();
+        sample->retired = m_chunk_geometry_pool.retired_count();
+    }
     m_foliage_pass->begin_ground_frame();
 }
 

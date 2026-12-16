@@ -4233,6 +4233,20 @@ luminumbra_configure_first_party_target(render_measurement_test)
 add_test(NAME RenderMeasurementStatistics COMMAND render_measurement_test statistics)
 add_test(NAME RenderTraversalDeterministic COMMAND render_measurement_test traversal)
 add_test(NAME RenderSoakTraversalFixtures COMMAND render_measurement_test soak)
+
+# CPU traversal with the production eviction policy and pool, no client or GL context.
+add_executable(traversal_soak_test
+    rendering/traversal_soak_test.cpp
+    ../src/luminumbra_common/world/FarWantedSet.cpp
+    ../src/luminumbra_client/rendering/passes/ChunkGeometryPool.cpp)
+target_include_directories(traversal_soak_test PRIVATE ../src ../src/luminumbra_common ../include)
+target_link_libraries(traversal_soak_test PRIVATE entt glm glad nlohmann_json)
+luminumbra_configure_first_party_target(traversal_soak_test)
+add_test(NAME RenderTraversalSoakSmoke COMMAND "${Python3_EXECUTABLE}" -I -B
+    "${CMAKE_SOURCE_DIR}/tools/perf/check_soak_drift.py"
+    --smoke-driver "$<TARGET_FILE:traversal_soak_test>")
+set_tests_properties(RenderTraversalSoakSmoke PROPERTIES LABELS "perf;rendering" TIMEOUT 30)
+
 add_test(NAME RenderTraversalRefusal COMMAND render_measurement_test refusal)
 add_test(NAME RenderWorkloadDefinitions COMMAND render_measurement_test workloads)
 add_test(NAME RenderWorkloadDispatch COMMAND render_measurement_test dispatch)
