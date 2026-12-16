@@ -696,7 +696,7 @@ add_executable(capture_manifest_test
     ../src/luminumbra_client/rendering/CaptureManifest.cpp
     ../src/luminumbra_client/rendering/DiagnosticCapture.cpp)
 target_include_directories(capture_manifest_test PRIVATE ../src ../src/luminumbra_client)
-target_link_libraries(capture_manifest_test PRIVATE gtest_main nlohmann_json::nlohmann_json luminumbra_common glad)
+target_link_libraries(capture_manifest_test PRIVATE gl_debug_groups_test_support gtest_main nlohmann_json::nlohmann_json luminumbra_common glad)
 luminumbra_configure_first_party_target(capture_manifest_test)
 
 # GL-free feature selection, runtime resolution and capability manifest contracts.
