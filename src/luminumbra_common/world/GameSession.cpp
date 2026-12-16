@@ -5173,6 +5173,185 @@ bool GameSession::PrepareSimulationCollisions(std::uint64_t tick) {
     }
     return m_physicsSystem->prepare_simulation_collisions({valid.data(), count}, tick);
 }
+struct GameSession::BodyViewSession {
+    body::CollisionLease lease{};
+    body::MediumView medium{};
+};
+
+namespace {
+// The session's own grid-backed provider. Absent means the provider answered
+// from its datum with no local simulation; a refused read is Unavailable, never
+// a dry column.
+class SessionMediumProvider final : public body::MediumProvider {
+public:
+    SessionMediumProvider(const GameSession& session,
+                          Systems::WaterSystem* water,
+                          const Systems::WindFieldSystem* wind)
+        : m_session(session)
+        , m_water(water)
+        , m_wind(wind) {}
+
+    [[nodiscard]] body::WaterSample Water(const glm::vec3& position) const override {
+        body::WaterSample sample;
+        if (!m_water) {
+            return sample;
+        }
+        try {
+            const float level = m_water->get_water_level_at(position.x, position.z);
+            const Vec2 flow = m_water->get_water_flow_at(position.x, position.z);
+            if (!std::isfinite(level) || !std::isfinite(flow.x) || !std::isfinite(flow.y)) {
+                return sample;
+            }
+            sample.level = level;
+            sample.flow = {flow.x, flow.y};
+            sample.status = level == SEA_LEVEL && flow.x == 0.0f && flow.y == 0.0f
+                                ? body::FieldStatus::Absent
+                                : body::FieldStatus::Present;
+        } catch (const std::exception&) {
+            sample = {};
+        }
+        return sample;
+    }
+
+    [[nodiscard]] body::WindSample Wind(const glm::vec3& position) const override {
+        body::WindSample sample;
+        try {
+            Vec2 wind{};
+            if (m_session.ActiveRegionsEnabled()) {
+                wind = m_session.SampleRegionalWind(position, Systems::WindLayer::Ground);
+            } else if (m_wind) {
+                wind = m_wind->SampleWind(position, Systems::WindLayer::Ground);
+            } else {
+                return sample;
+            }
+            if (std::isfinite(wind.x) && std::isfinite(wind.y)) {
+                sample.wind = {wind.x, wind.y};
+                sample.status = body::FieldStatus::Present;
+            }
+        } catch (const std::exception&) {
+            sample = {};
+        }
+        return sample;
+    }
+
+private:
+    const GameSession& m_session;
+    Systems::WaterSystem* m_water;
+    const Systems::WindFieldSystem* m_wind;
+};
+} // namespace
+
+body::PrepareOutcome GameSession::ReserveBodyView(std::uint64_t tick,
+                                                  std::span<const body::OwnerRequest> owners,
+                                                  std::span<const body::OwnerGroupSpan> groups) {
+    if (!m_bodyView) {
+        m_bodyView = std::make_unique<BodyViewSession>();
+    }
+    m_bodyView->medium.valid = false;
+    m_bodyView->lease = {};
+    if (!m_physicsSystem || !m_worldSystem) {
+        return {body::Refusal::MissingProvider, {}};
+    }
+    if (SimulationHostIntegrationEnabled() && m_regionFault) {
+        return {body::Refusal::NoCollisionContract, {}};
+    }
+    // Owners first, then the host anchors that no owner already covers. Fixed
+    // storage bounds the request to 64 entries; one more is refused by physics.
+    std::array<body::OwnerRequest, body::kViewOwnerBudget + 1> request{};
+    if (owners.size() > body::kViewOwnerBudget) {
+        return m_physicsSystem->prepare_collision_view(owners, groups, tick);
+    }
+    std::size_t count = 0;
+    for (const auto& owner : owners) {
+        request[count++] = owner;
+    }
+    if (SimulationHostIntegrationEnabled()) {
+        std::uint64_t index = 0;
+        for (const auto& anchor : SimulationAnchors()) {
+            const auto token = body::kHostAnchorTokenBit | index++;
+            if (!ActiveRegionLedger::valid_anchor(anchor)) {
+                continue;
+            }
+            const auto same = [&anchor](const body::OwnerRequest& other) {
+                return std::bit_cast<std::array<std::uint32_t, 3>>(other.anchor) ==
+                       std::bit_cast<std::array<std::uint32_t, 3>>(anchor);
+            };
+            if (std::any_of(
+                    request.begin(), request.begin() + static_cast<std::ptrdiff_t>(count), same)) {
+                continue;
+            }
+            if (count == request.size()) {
+                break;
+            }
+            request[count++] = {token, anchor};
+        }
+    }
+    const auto outcome = m_physicsSystem->prepare_collision_view(
+        std::span<const body::OwnerRequest>(request.data(), count), groups, tick);
+    m_bodyView->lease = outcome.lease;
+    return outcome;
+}
+
+body::Refusal GameSession::FreezeBodyView(const body::MediumProvider* provider) {
+    if (!m_bodyView || !m_physicsSystem) {
+        return body::Refusal::Stale;
+    }
+    auto& session = *m_bodyView;
+    const auto lease = session.lease;
+    if (!m_physicsSystem->collision_lease_valid(lease)) {
+        session.medium.valid = false;
+        return body::Refusal::Stale;
+    }
+    const auto refusal = m_physicsSystem->freeze_collision_view(lease);
+    if (refusal != body::Refusal::None) {
+        return refusal;
+    }
+    if (session.medium.valid && session.medium.generation == lease.generation) {
+        return body::Refusal::None; // sampled once per generation
+    }
+    const auto* view = m_physicsSystem->collision_view(lease);
+    const SessionMediumProvider fallback(*this, m_waterSystem.get(), m_windFieldSystem.get());
+    const body::MediumProvider& source = provider ? *provider : fallback;
+    auto& medium = session.medium;
+    medium = {};
+    medium.generation = lease.generation;
+    medium.tick = lease.tick;
+    medium.edit_revision = lease.edit_revision;
+    medium.count = view->owner_count;
+    for (std::size_t i = 0; i < view->owner_count; ++i) {
+        // Only the owner anchors the view covered buy a sample; a waiting owner
+        // has no local coverage and so no field answer to freeze.
+        auto& sample = medium.samples[i];
+        sample.token = view->owners[i].token;
+        sample.position = view->owners[i].anchor;
+        if (view->owners[i].state != body::OwnerState::Covered) {
+            continue;
+        }
+        sample.water = source.Water(sample.position);
+        sample.wind = source.Wind(sample.position);
+        medium.samples_taken += 2;
+        medium.unavailable += (sample.water.status == body::FieldStatus::Unavailable ? 1u : 0u) +
+                              (sample.wind.status == body::FieldStatus::Unavailable ? 1u : 0u);
+    }
+    medium.content_hash = body::HashMedium(medium);
+    medium.valid = true;
+    return body::Refusal::None;
+}
+
+const body::PreparedCollisionView* GameSession::BodyCollisionView() const {
+    return m_bodyView && m_physicsSystem ? m_physicsSystem->collision_view(m_bodyView->lease)
+                                         : nullptr;
+}
+
+const body::MediumView* GameSession::BodyMediumView() const {
+    if (!m_bodyView || !m_physicsSystem || !m_bodyView->medium.valid ||
+        !m_physicsSystem->collision_lease_valid(m_bodyView->lease) ||
+        m_bodyView->medium.generation != m_bodyView->lease.generation) {
+        return nullptr;
+    }
+    return &m_bodyView->medium;
+}
+
 std::optional<Vec3> GameSession::DefaultSimulationSmokeAnchor() const {
     if (!m_worldSystem) {
         return std::nullopt;

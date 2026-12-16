@@ -10,6 +10,7 @@
 #include "../ai/ScentFieldGates.h"
 #include "../ai/ThirstSystem.h"          // ai::ThirstTuning
 #include "../ai/WildlifeFoliageSystem.h" // ai::WildlifeFoliageTuning (full-control)
+#include "../body/MediumView.h"
 #include "../core/SimulationClock.h"
 #include "../core/SystemConfig.h"
 #include "../fields/FieldPageState.h"
@@ -128,6 +129,8 @@ struct PersistenceStatus {
     std::uint32_t failures = 0;
     bool save_requested = false;
 };
+
+namespace body = ::luminumbra::body;
 
 class GameSession {
 public:
@@ -797,6 +800,26 @@ public:
     // Called before host physics and again before session consumers; R2 reuses a
     // successful publication for the same tick. Never accepts render anchors.
     bool PrepareSimulationCollisions(std::uint64_t tick);
+    // Body collision and field views. Reserving builds one bounded
+    // collision view from the requested owners plus the host anchors that no
+    // owner already covers (appended last, in host order, with tokens carrying
+    // kHostAnchorTokenBit). It never touches the simulation clock, the RNG or any
+    // hash, and works in regional and nonregional hosts alike: the legacy
+    // PrepareSimulationCollisions success, which is a no-op when active regions or
+    // durable residency are off, supplies no view. A refusal is global, invalidates
+    // the previous view and spends nothing; an owner without local coverage waits.
+    [[nodiscard]] body::PrepareOutcome
+    ReserveBodyView(std::uint64_t tick,
+                    std::span<const body::OwnerRequest> owners,
+                    std::span<const body::OwnerGroupSpan> groups = {});
+    // The read-point freeze, after the rigid step: freezes the explicit solids and
+    // samples water and wind once per generation through `provider` (the session's
+    // own grid-backed provider when null). A repeat call changes nothing.
+    body::Refusal FreezeBodyView(const body::MediumProvider* provider = nullptr);
+    // Null unless a reservation is live. The collision view additionally requires
+    // the freeze for geometry queries; both go stale on any edit or newer tick.
+    [[nodiscard]] const body::PreparedCollisionView* BodyCollisionView() const;
+    [[nodiscard]] const body::MediumView* BodyMediumView() const;
     // Select once at host boot from fixed world-space seam candidates.
     // Pure preset samplers only; absence refuses a dry workload.
     [[nodiscard]] std::optional<Vec3> DefaultSimulationSmokeAnchor() const;
@@ -1017,6 +1040,8 @@ private:
     FieldPageState m_fieldPages;
     std::uint64_t m_groundObjectAdvanceCount = 0;
     std::optional<RegionSchedulerFault> m_regionFault;
+    struct BodyViewSession;
+    std::unique_ptr<BodyViewSession> m_bodyView;
     RegionInputRejections m_regionInputRejections;
     void LatchRegionFault(std::uint64_t tick, const std::string& message);
     // Publishes the water ownership a completed tick established, unless the host defers it.
