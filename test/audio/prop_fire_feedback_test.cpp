@@ -140,8 +140,10 @@ TEST_F(BurnFieldTrace, ExtinguishResumeBurnOutAndRoundTrip) {
     ASSERT_EQ(Fuel(e).burn_ticks_remaining, 5u);
     Tick(5);
     const auto mid = Save(e);
-    const auto restored = DecodePropCombustion(mid, rows);
-    ASSERT_TRUE(restored);
+    const auto decoded = DecodePropCombustion(mid, rows);
+    if (!decoded.has_value())
+        FAIL() << "the mid-burn row did not decode";
+    const auto restored = *decoded;
     const auto finish = [&]() {
         for (unsigned tick = 6; tick < 9; ++tick)
             EXPECT_TRUE(Tick(tick).transitions.empty());
@@ -154,8 +156,8 @@ TEST_F(BurnFieldTrace, ExtinguishResumeBurnOutAndRoundTrip) {
         return Save(e);
     };
     const auto burnt = finish();
-    Fuel(e) = restored->fuel;
-    Prop(e) = restored->prop;
+    Fuel(e) = restored.fuel;
+    Prop(e) = restored.prop;
     EXPECT_EQ(Save(e), mid);
     EXPECT_EQ(finish(), burnt);
     ASSERT_TRUE(DecodePropCombustion(burnt, rows));
@@ -250,6 +252,8 @@ TEST_F(BurnFieldTrace, FeedbackCoverage) {
         if (visible.crackle) {
             ASSERT_TRUE(frame.props.Submit(*visible.crackle));
             std::array<float, kTick> loop{};
+            if (!culled.crackle.has_value())
+                FAIL() << "the culled view lost the crackle at tick " << tick;
             MixDry({&*culled.crackle, 1}, tick * kTick, loop);
             EXPECT_TRUE(std::ranges::any_of(loop, [](float v) { return v != 0; }));
         }
