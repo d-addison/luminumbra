@@ -1,0 +1,35 @@
+{
+  "schema": "luminumbra.prop_container_snippet.v1",
+  "parts": [
+    {
+      "id": "test_chest",
+      "container": {
+        "slots": 4,
+        "max_mass_g": 5000,
+        "max_volume_ml": 6000,
+        "denied_tags": ["liquid"],
+        "access": {"frame": "access", "radius_mm": 1500},
+        "articulation": "lid_node",
+        "settle_ticks": {"open": 6, "close": 8},
+        "cues": {
+          "open": {"event": "test_chest_open", "fallback": "container_open"},
+          "close": {"event": "test_chest_close", "fallback": "container_close"}
+        },
+        "lockable": true
+      }
+    },
+    {
+      "id": "test_jar",
+      "container": {
+        "slots": 2,
+        "max_mass_g": 2000,
+        "max_volume_ml": 1000,
+        "allowed_tags": ["food", "liquid"],
+        "access": {"frame": "jar_access", "radius_mm": 800}
+      }
+    },
+    {
+      "id": "test_plain_prop"
+    }
+  ]
+}

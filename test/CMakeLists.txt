@@ -2510,6 +2510,13 @@ target_include_directories(authority_contributor_test PRIVATE ../src)
 target_link_libraries(authority_contributor_test PRIVATE gtest_main luminumbra_common)
 luminumbra_configure_first_party_target(authority_contributor_test)
 
+add_executable(container_test common/Container_test.cpp)
+target_include_directories(container_test PRIVATE ../src)
+target_link_libraries(container_test PRIVATE gtest_main luminumbra_common)
+target_compile_definitions(container_test PRIVATE
+    CONTAINER_KIT_FIXTURE="${CMAKE_SOURCE_DIR}/test/fixtures/prop_containers/container_kit.json")
+luminumbra_configure_first_party_target(container_test)
+
 add_executable(world_persistence_roundtrip_gate_test
     persistence/world_persistence_roundtrip_gate_test.cpp
 )
@@ -2813,6 +2820,7 @@ set(LUMINUMBRA_GTEST_TARGETS
     mod_dependency_solver_test
     native_plugin_loader_test
     authority_contributor_test
+    container_test
     upload_budget_test
     jolt_startup_test
     frame_attribution_test
