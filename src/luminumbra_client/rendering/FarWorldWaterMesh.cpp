@@ -45,7 +45,15 @@ bool BuildFarWorldWaterMesh(const FarVolumeRenderMesh& terrain,
                              bound.max_y > double(terrain.request.span.max_y)))
         return fail(FarWorldWaterError::SpanRefused);
     try {
-        std::pmr::vector<FarWorldWaterSample> samples(scope.resource());
+        // A sample belongs to up to four wet cells. Keep one vertex per used
+        // grid point, including dry corners of shoreline cells.
+        struct Corner {
+            float height;
+            std::uint16_t index;
+            bool wet, used;
+        };
+        static_assert(kFarWorldWaterSamples <= std::numeric_limits<std::uint16_t>::max());
+        std::pmr::vector<Corner> samples(scope.resource());
         samples.resize(kFarWorldWaterSamples);
         const auto spacing = tier->sample_spacing_meters;
         for (std::size_t z = 0; z < 129; ++z) {
@@ -61,7 +69,7 @@ bool BuildFarWorldWaterMesh(const FarVolumeRenderMesh& terrain,
                      (bound.known_dry ||
                       water.WaterCapability() == FarWorldWaterCapability::ExplicitlyDry)))
                     return fail(FarWorldWaterError::InvalidObservation);
-                samples[z * 129 + x] = *sample;
+                samples[z * 129 + x] = {sample->surface_height, 0, sample->wet, false};
             }
         }
         const auto wet_cell = [&samples](std::size_t x, std::size_t z) {
@@ -69,11 +77,22 @@ bool BuildFarWorldWaterMesh(const FarVolumeRenderMesh& terrain,
             return samples[base].wet || samples[base + 1].wet || samples[base + 129].wet ||
                    samples[base + 130].wet;
         };
-        std::size_t cells = 0;
-        for (std::size_t z = 0; z < 128; ++z)
-            for (std::size_t x = 0; x < 128; ++x)
-                cells += std::size_t(wet_cell(x, z));
-        const auto added_vertices = cells * 4, added_indices = cells * 6;
+        std::size_t cells = 0, added_vertices = 0;
+        for (std::size_t z = 0; z < 128; ++z) {
+            for (std::size_t x = 0; x < 128; ++x) {
+                if (!wet_cell(x, z))
+                    continue;
+                ++cells;
+                for (const auto offset : {0u, 1u, 129u, 130u}) {
+                    auto& corner = samples[z * 129 + x + offset];
+                    if (!corner.used) {
+                        corner.used = true;
+                        ++added_vertices;
+                    }
+                }
+            }
+        }
+        const auto added_indices = cells * 6;
         if (added_vertices > limits.vertices ||
             terrain.vertices.size() > limits.vertices - added_vertices ||
             added_indices > limits.indices ||
@@ -110,39 +129,45 @@ bool BuildFarWorldWaterMesh(const FarVolumeRenderMesh& terrain,
             candidate.vertices.end(), terrain.vertices.begin(), terrain.vertices.end());
         candidate.indices.insert(
             candidate.indices.end(), terrain.indices.begin(), terrain.indices.end());
+        for (std::size_t z = 0; z < 129; ++z) {
+            for (std::size_t x = 0; x < 129; ++x) {
+                auto& corner = samples[z * 129 + x];
+                if (!corner.used)
+                    continue;
+                corner.index =
+                    static_cast<std::uint16_t>(candidate.vertices.size() - terrain.vertices.size());
+                const World::FarVolumeVector local{double(x * spacing),
+                                                   double(corner.height) -
+                                                       double(terrain.origin_meters.y),
+                                                   double(z * spacing)};
+                FarTileVertex encoded;
+                if (!EncodeFarTileVertex(
+                        local, {0, 1, 0}, kFarWorldWaterMaterial, tier->tile_edge_meters, encoded))
+                    return fail(FarWorldWaterError::SpanRefused);
+                candidate.vertices.push_back(encoded);
+                const auto position = DecodeFarTilePosition(encoded, tier->tile_edge_meters);
+                if (auto& bounds = candidate.bounds; bounds.has_value()) {
+                    bounds->min = glm::min(bounds->min, position);
+                    bounds->max = glm::max(bounds->max, position);
+                } else
+                    candidate.bounds = FarVolumeRenderBounds{position, position};
+            }
+        }
         for (std::size_t z = 0; z < 128; ++z) {
             for (std::size_t x = 0; x < 128; ++x) {
                 if (!wet_cell(x, z))
                     continue;
-                const auto base = static_cast<std::uint32_t>(candidate.vertices.size());
-                // (0,0), (0,1), (1,0), (1,1): cross(+Z,+X) is +Y.
-                for (std::size_t corner = 0; corner < 4; ++corner) {
-                    const auto sx = x + corner / 2, sz = z + corner % 2;
-                    const World::FarVolumeVector local{
-                        double(sx * spacing),
-                        double(samples[sz * 129 + sx].surface_height) -
-                            double(terrain.origin_meters.y),
-                        double(sz * spacing)};
-                    FarTileVertex encoded;
-                    if (!EncodeFarTileVertex(local,
-                                             {0, 1, 0},
-                                             kFarWorldWaterMaterial,
-                                             tier->tile_edge_meters,
-                                             encoded))
-                        return fail(FarWorldWaterError::SpanRefused);
-                    candidate.vertices.push_back(encoded);
-                    const auto position = DecodeFarTilePosition(encoded, tier->tile_edge_meters);
-                    if (auto& bounds = candidate.bounds; bounds.has_value()) {
-                        auto& value = *bounds;
-                        value.min = glm::min(value.min, position);
-                        value.max = glm::max(value.max, position);
-                    } else
-                        candidate.bounds = FarVolumeRenderBounds{position, position};
-                }
-                for (const auto offset : {0u, 1u, 2u, 2u, 1u, 3u})
-                    candidate.indices.push_back(base + offset);
+                // Keep the original diagonal and +Y winding (cross(+Z,+X)).
+                for (const auto offset : {0u, 129u, 1u, 1u, 129u, 130u})
+                    candidate.indices.push_back(samples[z * 129 + x + offset].index);
             }
         }
+        // Keep terrain intact and bound cache scratch by water geometry alone.
+        auto water_indices = std::span(candidate.indices).last(added_indices);
+        if (!OptimizeFarTileVertexCache(water_indices, added_vertices, *memory.pool))
+            return fail(FarWorldWaterError::AllocationFailure);
+        for (auto& index : water_indices)
+            index += static_cast<std::uint32_t>(terrain.vertices.size());
         output = std::move(candidate);
         scope.Commit();
         if (error)

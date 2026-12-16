@@ -965,6 +965,14 @@ public:
     // the rotating water sim-window cursor: evolution-relevant sim state,
     // persisted with the world and restored on load. See WaterSystem::GetSimWindowCursor.
     [[nodiscard]] std::size_t GetWaterSimWindowCursor() const;
+    // Authority must distinguish a detached or replaced scheduler from the fresh cursor.
+    [[nodiscard]] std::optional<std::size_t>
+    CheckedWaterSimWindowCursor(const WaterSystem* owner) const {
+        if (!owner || owner != m_water_system) {
+            return std::nullopt;
+        }
+        return GetWaterSimWindowCursor();
+    }
     void SetWaterSimWindowCursor(std::size_t cursor);
 
     // PLAYER-FACING terraform: carve (fill=false) or fill (fill=true) a

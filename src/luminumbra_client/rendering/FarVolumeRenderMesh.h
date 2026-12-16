@@ -4,6 +4,8 @@
 #include "luminumbra_common/world/Chunk.h"
 #include "luminumbra_common/world/FarVolumeMesher.h"
 
+#include <span>
+
 namespace Luminumbra::Rendering {
 
 struct FarVolumeRenderBounds {
@@ -34,6 +36,12 @@ enum class FarVolumeRenderError {
 };
 
 std::uint64_t FarVolumeRenderRetainedBytes(const FarVolumeRenderMesh& mesh);
+
+// Reorder a single validated triangle range with zero-based local indices.
+// Charge meshoptimizer scratch to the builder's pool before allocating it.
+bool OptimizeFarTileVertexCache(std::span<std::uint32_t> indices,
+                                std::size_t vertex_count,
+                                World::FarVolumeMemoryPool& pool);
 
 // CPU conversion only: no GL upload and no default byte cap. A bound pool and
 // retained lease paired with output are mandatory. Source compilation remains

@@ -5,6 +5,7 @@
 #include <iomanip>
 #include <iterator>
 #include <limits>
+#include <set>
 #include <sstream>
 #include <stdexcept>
 
@@ -64,13 +65,40 @@ std::size_t SimulationEvent::canonical_size() const {
            std::to_string(sequence).size() + quoted_size(topic) + quoted_size(payload);
 }
 
+void PendingEventUsage::add(std::string_view topic, std::string_view payload) {
+    if (count >= kMaxEvents || topic.size() > kMaxTextBytes - text_bytes ||
+        payload.size() > kMaxTextBytes - text_bytes - topic.size())
+        throw std::length_error("Pending simulation event budget exceeded");
+    ++count;
+    text_bytes += topic.size() + payload.size();
+}
+
+void OrderedEventBus::set_durable(bool enabled) {
+    if (durable_ == enabled)
+        return;
+    PendingEventUsage usage;
+    if (enabled) {
+        for (const auto& pending : pending_events_) {
+            const auto& event = pending.event;
+            if (!IsGroundNotification(event.topic))
+                usage.add(event.topic, event.payload);
+        }
+        count_work(drain_work_.replacement_records, pending_events_.size());
+    }
+    usage_ = usage;
+    durable_ = enabled;
+}
+
 std::uint64_t OrderedEventBus::publish(std::uint64_t tick,
                                        std::string topic,
                                        std::string payload,
                                        std::int32_t lane) {
     if (next_sequence_ == std::numeric_limits<std::uint64_t>::max())
         throw std::overflow_error("Simulation event sequence exhausted");
-    const std::uint64_t sequence = next_sequence_++;
+    auto usage = usage_;
+    if (durable_ && !IsGroundNotification(topic))
+        usage.add(topic, payload);
+    const std::uint64_t sequence = next_sequence_;
     pending_events_.push_back({SimulationEvent{
                                    tick,
                                    lane,
@@ -83,6 +111,8 @@ std::uint64_t OrderedEventBus::publish(std::uint64_t tick,
     order_dirty_ = true;
     const auto& event = pending_events_.back().event;
     pending_bytes_[event.topic] += event.canonical_size() + 1;
+    usage_ = usage;
+    ++next_sequence_;
     return sequence;
 }
 
@@ -127,6 +157,7 @@ void OrderedEventBus::subscribe(Handler handler) {
 }
 
 void OrderedEventBus::clear() {
+    usage_ = {};
     order_dirty_ = false;
     pending_events_.clear();
     pending_batch_size_ = 0;
@@ -154,17 +185,51 @@ std::vector<SimulationEvent> OrderedEventBus::pending_events() const {
     return events;
 }
 
+std::vector<SimulationEvent> OrderedEventBus::undelivered_events() const {
+    std::vector<SimulationEvent> events;
+    for (const auto& pending : pending_events_) {
+        if (!pending.handler_count || pending.next_handler < *pending.handler_count)
+            events.push_back(pending.event);
+    }
+    std::sort(events.begin(), events.end(), [](const auto& a, const auto& b) {
+        return a.sequence < b.sequence;
+    });
+    return events;
+}
+
+OrderedEventBus::PreparedBatch OrderedEventBus::prepare_pending(std::vector<SimulationEvent> events,
+                                                                std::uint64_t next_sequence,
+                                                                bool durable) {
+    PreparedBatch batch;
+    batch.cursor = next_sequence;
+    std::set<std::uint64_t> sequences;
+    batch.events.reserve(events.size());
+    for (auto& event : events) {
+        if (durable) {
+            if (event.sequence >= next_sequence || !sequences.insert(event.sequence).second)
+                throw std::invalid_argument("Invalid pending simulation event sequence");
+            if (!IsGroundNotification(event.topic))
+                batch.usage.add(event.topic, event.payload);
+        }
+        batch.bytes[event.topic] += event.canonical_size() + 1;
+        batch.events.push_back({std::move(event), 0, std::nullopt});
+    }
+    return batch;
+}
+
+void OrderedEventBus::install_pending(PreparedBatch batch) noexcept {
+    count_work(drain_work_.replacement_records, batch.events.size());
+    pending_events_.swap(batch.events);
+    pending_bytes_.swap(batch.bytes);
+    next_sequence_ = batch.cursor;
+    usage_ = batch.usage;
+    order_dirty_ = true;
+    pending_batch_size_ = 0;
+}
+
 void OrderedEventBus::restore_pending(std::vector<SimulationEvent> events,
                                       std::uint64_t next_sequence) {
-    order_dirty_ = true;
-    pending_events_.clear();
-    pending_batch_size_ = 0;
-    pending_bytes_.clear();
-    for (auto& event : events) {
-        pending_bytes_[event.topic] += event.canonical_size() + 1;
-        pending_events_.push_back({std::move(event), 0, std::nullopt});
-    }
-    next_sequence_ = next_sequence;
+    install_pending(prepare_pending(std::move(events), next_sequence, durable_));
 }
 
 std::vector<SimulationEvent> make_eventbus_order_fixture() {

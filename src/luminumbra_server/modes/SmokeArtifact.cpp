@@ -12,6 +12,7 @@ namespace fs = std::filesystem;
 namespace Luminumbra::Server {
 namespace {
 constexpr const char* kServerTickArtifactSchema = "luminumbra.server_tick.v1";
+constexpr const char* kRegionalCadencePassSchema = "luminumbra.regional_cadence_pass.v1";
 
 nlohmann::json SmokeRunJson(const SmokeRunResult& run) {
     return nlohmann::json{
@@ -56,6 +57,12 @@ nlohmann::json SmokeRunJson(const SmokeRunResult& run) {
 int WriteSmokeArtifact(const ServerCliOptions& options,
                        const SmokeRunResult& first,
                        const SmokeRunResult& replay) {
+    // A single regional pass has its own writer; the paired verdict must never be derived from it.
+    if (options.regional_cadence_pass != 0) {
+        LUMINUMBRA_CORE_ERROR("Smoke artifact refused: --regional-cadence-pass writes a pass "
+                              "artifact, not a paired smoke");
+        return 1;
+    }
     // per-system sub-hashes must also match between run and replay; a
     // mismatch in any one localizes the divergence to that subsystem.
     // The MESH sub-hash is RENDER-only and intentionally NON-DETERMINISTIC: parallel chunk
@@ -342,6 +349,65 @@ int WriteSmokeArtifact(const ServerCliOptions& options,
         "Headless server smoke passed: world_hash == world_hash_replay ({}), {} ticks per run",
         first.world_hash,
         options.ticks);
+    return 0;
+}
+
+bool BuildRegionalCadencePassArtifact(const ServerCliOptions& options,
+                                      const SmokeRunResult& run,
+                                      nlohmann::json& artifact) {
+    artifact = nlohmann::json();
+    const std::string refusal = options.RegionalCadencePassRefusal();
+    if (options.regional_cadence_pass == 0 || !refusal.empty()) {
+        LUMINUMBRA_CORE_ERROR("Regional cadence pass refused: {}",
+                              refusal.empty() ? "no pass selected" : refusal);
+        return false;
+    }
+    if (!run.ok || run.ticks.ticks_executed != options.ticks || !run.ticks.regional_cadence ||
+        !run.sim_budget.Enabled()) {
+        LUMINUMBRA_CORE_ERROR("Regional cadence pass refused: the pass did not complete with "
+                              "regional diagnostics and sim budget traces");
+        return false;
+    }
+    nlohmann::json out{
+        {"schema", kRegionalCadencePassSchema},
+        {"generated_by", "luminumbra_server_app --regional-cadence-pass"},
+        {"pass", options.regional_cadence_pass},
+        {"descriptor",
+         {
+             {"preset", options.preset},
+             {"seed", options.seed},
+             {"tick_rate_hz", 30.0},
+             {"ticks_requested", options.ticks},
+             {"surface_radius", options.surface_radius},
+             {"collision_radius", options.collision_radius},
+             {"autosave_ticks", options.autosave_ticks},
+             {"regional_cadence_anchors", options.regional_cadence_workload.anchors},
+         }},
+        {"gates", run.effective_simulation},
+        {"run", SmokeRunJson(run)},
+    };
+    Luminumbra::Server::AppendRegionalCadencePassArtifact(out, *run.ticks.regional_cadence);
+    Luminumbra::Server::AppendSimBudgetPassArtifact(out, run.sim_budget);
+    artifact = std::move(out);
+    return true;
+}
+
+int WriteRegionalCadencePassArtifact(const ServerCliOptions& options, const SmokeRunResult& run) {
+    nlohmann::json artifact;
+    if (!BuildRegionalCadencePassArtifact(options, run, artifact))
+        return 1;
+    const fs::path artifact_path(options.artifact_path);
+    std::error_code ec;
+    if (artifact_path.has_parent_path()) {
+        fs::create_directories(artifact_path.parent_path(), ec);
+    }
+    std::ofstream out(artifact_path);
+    if (!Luminumbra::Server::WriteJsonArtifact(out, artifact, options.artifact_path)) {
+        return 1;
+    }
+    LUMINUMBRA_CORE_INFO("Regional cadence pass {} artifact written: {}",
+                         options.regional_cadence_pass,
+                         options.artifact_path);
     return 0;
 }
 

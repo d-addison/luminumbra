@@ -16,12 +16,12 @@ Errors also return 1 and invalid arguments return 2.
 
 The world seed selects terrain and a stable diagnostic pool. The default offset
 preserves the original review locations across builds. To replay a different
-pool, pass its recorded `options.sampling_seed` as `--sampling-seed N`.
+pool, such as a recorded `options.sampling_seed`, pass it as `--sampling-seed N`.
 The world seed still controls generation and dressing. Compare coordinates
-using the recorded `build`, `preset_content_hash` and `options`. Every finding refers to its class and
-zero-based sample index. The JSON stores coordinates, measurements and limits
-in millimetres. A seam sample is a camera position, so the measured gap may
-be well outside the camera search extent.
+using the recorded `build`, `preset_content_hash` and `options`. Every finding
+refers to its class and zero-based sample index. The JSON stores coordinates,
+measurements and limits in millimetres. A seam sample is a camera position,
+so the measured gap may be well outside the camera search extent.
 
 The defaults select up to four points per class within 4096 m of the origin
 on each horizontal axis. Use `--samples-per-class` and `--extent-m` to change
@@ -49,6 +49,81 @@ interpolation between each tier's vertically aligned nodes. A missing
 crossing fails the check. The coarse field is evaluated off its horizontal
 grid here. This measures agreement between the two fields at one column.
 Only native capture can establish what the rendered triangles cover.
+
+## Review a finding
+
+Each finding includes a `review_camera` with integer `position_mm` and
+`target_mm` vectors in X/Y/Z order, world up along +Y, and a field of view
+in degrees (`fov_deg`). Local views look down toward the reported point.
+For a buried prop, the camera rises by the measured burial depth. For an
+LOD gap, it keeps the sampled X/Z so the same regions own the seam. It
+looks toward the measured vertex from 32 m above the highest of the local
+terrain, the vertex and sea level. Occlusion and height proxies still
+need visual review.
+
+Prepare the review files from the repository root with the original preset.
+
+```sh
+python3 -B tools/world_anomaly_report.py build/world-anomaly.json --heatmap build/regions.png --captures build/review --preset worlds/atlas/presets/default.json
+```
+
+This command writes files only. In a native build with runtime assets, run
+the desired line of `build/review/commands.txt` in Bash from the same root.
+Use `--client` when generating it to select a different binary. Each line
+uses `--hidden-window --no-audio`, creates a world with the recorded seed and
+checks the resolved preset hash before entry. The native `--scene-config`
+path settles the view, writes a PPM and capture manifest, then exits.
+The zero-based index in each filename matches the finding's array index.
+Use a fresh capture directory per report. The commands set an absolute
+`--save-root` under its `runtime` subdirectory to isolate review worlds.
+Regenerate the commands if the directory moves. A clean report emits no commands.
+
+## Read the region map
+
+The PNG covers the origin, all samples and all findings, including seams
+outside the search extent. Each square covers a 512 m region. X increases
+rightward and Z increases downward. A white outline marks region (0, 0).
+Negative coordinates round down, so X = −1 mm is immediately west of zero.
+
+Dark squares have no samples or findings. Blue marks sampled regions with
+no findings. The cyan bar counts samples up to 20, one pixel each. A hot
+square shows its finding count and the worst excess over the limit. The
+five marks along the bottom identify affected sample classes, from left to
+right in report order (slope, cave, water, biome, LOD).
+
+| Colour | Worst deviation beyond the limit |
+| --- | --- |
+| Yellow | Less than 250 mm |
+| Orange | 250 to 999 mm |
+| Red | At least 1000 mm or no ground hit |
+
+Roof severity uses the thickness shortfall. Other checks use the magnitude
+of the measured displacement minus the threshold. All findings count toward
+the gate, even when millimetre rounding hides a small excess.
+
+## CI seed shards
+
+The Linux job shares one Release executable with independent jobs for
+seeds 66, 145 and 153. Each runs the shipped Flat Lands preset twice and
+compares the raw JSON bytes. These seeds have a zero-finding baseline at
+one sample per available class. They exercise slopes, biome borders and
+LOD seams. Flat Lands disables caves and inland water. The default Atlas
+review below covers those classes.
+
+Reproduce one shard from the repository root.
+
+```sh
+build/release/bin/luminumbra_world_anomaly_sweep --preset worlds/atlas/presets/flat_lands.json --seed 66 --sampling-seed 66 --samples-per-class 1 --out build/sweep-66.json
+python3 -B tools/world_anomaly_report.py build/sweep-66.json --heatmap build/sweep-66.png --fail-on-findings
+```
+
+The report utility returns 1 for any nonempty findings array with
+`--fail-on-findings` and 2 for invalid input. The original report and PNG
+are archived even when findings fail the gate. The required Linux result
+checks the shards on native routes. Seed 7 reported a 750 mm V4/V5 height
+proxy gap before the corrected volume proxy and is now clean. To exercise
+the failure path, run the default Atlas preset with seed 424242 and
+`--thin-roof-voxels 8`. That diagnostic threshold reports five roof findings.
 
 ## Original default seed review
 
@@ -203,7 +278,3 @@ whether the overlap hides it.
 | V4/V5 | 8704.000, 18.188, -96.000 | 562, 160, -88 | -0.056, -0.998 |
 | V3/V4 | 3840.000, 8.563, 2288.000 | -232, 160, 2292 | -0.056, -2.130 |
 
-## Follow-up work
-
-- Shard additional seeds in CI and archive the JSON with the build and preset identities.
-- Map findings by class and severity on an X/Z heatmap, showing sample coverage alongside the counts.

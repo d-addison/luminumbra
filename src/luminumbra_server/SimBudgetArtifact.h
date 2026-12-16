@@ -56,29 +56,39 @@ inline nlohmann::json RegionalCadenceJson(const RegionalCadenceDiagnostics& diag
             {"water_participant_visits", diagnostic.water_participant_visits}};
 }
 
+// Header shared by the paired artifact and the single-pass diagnostic.
+inline nlohmann::json RegionalCadenceHeaderJson(const RegionalCadenceDiagnostics& first) {
+    const auto anchors = first.owners.size() - 1;
+    return {{"schema",
+             anchors == 8 ? "luminumbra.regional_cadence.v1" : "luminumbra.regional_cadence.v2"},
+            {"workload", anchors == 8 ? "eight_distant_regions_v1" : "distant_regions_v2"},
+            {"anchors", anchors},
+            {"participants", first.owners.size()}};
+}
+
 inline void AppendRegionalCadenceArtifact(nlohmann::json& artifact,
                                           const std::optional<RegionalCadenceDiagnostics>& first,
                                           const std::optional<RegionalCadenceDiagnostics>& replay) {
     if (!first)
         return;
-    const auto anchors = first->owners.size() - 1;
-    artifact["regional_cadence"] = {
-        {"schema",
-         anchors == 8 ? "luminumbra.regional_cadence.v1" : "luminumbra.regional_cadence.v2"},
-        {"workload", anchors == 8 ? "eight_distant_regions_v1" : "distant_regions_v2"},
-        {"anchors", anchors},
-        {"participants", first->owners.size()},
-        {"observations_replay_match", replay && *first == *replay},
-        {"run", RegionalCadenceJson(*first)},
-        {"replay", replay ? RegionalCadenceJson(*replay) : nlohmann::json(nullptr)}};
+    auto block = RegionalCadenceHeaderJson(*first);
+    block["observations_replay_match"] = replay && *first == *replay;
+    block["run"] = RegionalCadenceJson(*first);
+    block["replay"] = replay ? RegionalCadenceJson(*replay) : nlohmann::json(nullptr);
+    artifact["regional_cadence"] = std::move(block);
 }
 
-// Additive artifact extension. Calling this with a disabled collector is byte-neutral.
-inline void AppendSimBudgetArtifact(nlohmann::json& artifact,
-                                    const luminumbra::simulation::SimBudgetTelemetry& first,
-                                    const luminumbra::simulation::SimBudgetTelemetry& replay) {
-    if (!first.Enabled())
-        return;
+// One pass only: no replay block and no match flag, so nothing here can claim determinism.
+inline void AppendRegionalCadencePassArtifact(nlohmann::json& artifact,
+                                              const RegionalCadenceDiagnostics& run) {
+    auto block = RegionalCadenceHeaderJson(run);
+    block["run"] = RegionalCadenceJson(run);
+    artifact["regional_cadence"] = std::move(block);
+}
+
+// Stage and work-item traces of one collector. The replay verdict is added only by the caller
+// that actually holds a replay.
+inline nlohmann::json SimBudgetBlockJson(const luminumbra::simulation::SimBudgetTelemetry& first) {
     using namespace luminumbra::simulation;
     nlohmann::json stages = nlohmann::json::array();
     for (std::size_t i = 0; i < kSimBudgetStageNames.size(); ++i) {
@@ -97,9 +107,8 @@ inline void AppendSimBudgetArtifact(nlohmann::json& artifact,
                                                                  {"p99", summary.p99_ms},
                                                                  {"maximum", summary.max_ms}}}});
     }
-    artifact["sim_budget"] = {
+    nlohmann::json block = {
         {"schema", "luminumbra.sim_budget.v2"},
-        {"work_replay_match", replay.Enabled() && first.WorkMatches(replay)},
         {"stages", std::move(stages)},
     };
     nlohmann::json counters = nlohmann::json::array();
@@ -109,8 +118,26 @@ inline void AppendSimBudgetArtifact(nlohmann::json& artifact,
             trace.push_back({{"tick", sample.tick}, {"work", sample.work}});
         counters.push_back({{"name", kSimWorkNames[i]}, {"work_trace", std::move(trace)}});
     }
-    artifact["sim_budget"]["work_items"] = {{"schema", "luminumbra.sim_work.v1"},
-                                            {"counters", std::move(counters)}};
+    block["work_items"] = {{"schema", "luminumbra.sim_work.v1"}, {"counters", std::move(counters)}};
+    return block;
+}
+
+// Additive artifact extension. Calling this with a disabled collector is byte-neutral.
+inline void AppendSimBudgetArtifact(nlohmann::json& artifact,
+                                    const luminumbra::simulation::SimBudgetTelemetry& first,
+                                    const luminumbra::simulation::SimBudgetTelemetry& replay) {
+    if (!first.Enabled())
+        return;
+    artifact["sim_budget"] = SimBudgetBlockJson(first);
+    artifact["sim_budget"]["work_replay_match"] = replay.Enabled() && first.WorkMatches(replay);
+}
+
+// Single-pass diagnostic block: the same traces, but never a replay verdict.
+inline void AppendSimBudgetPassArtifact(nlohmann::json& artifact,
+                                        const luminumbra::simulation::SimBudgetTelemetry& run) {
+    if (!run.Enabled())
+        return;
+    artifact["sim_budget"] = SimBudgetBlockJson(run);
 }
 
 // Evaluates a budget profile against the collector's stage ticks. The engine emits no residency

@@ -76,6 +76,8 @@ parity, without linking Diligent into shipping binaries. Current motion vectors
 cover camera reprojection and instanced foliage sway; independent rigid-object
 and skinned previous-frame history remain gaps. Tree impostors default on when
 startup atlas baking succeeds.
+See the [motion and history contract](@ref motion-history) for the
+headless render-history model and reconstruction inputs.
 
 ## Data flow
 
