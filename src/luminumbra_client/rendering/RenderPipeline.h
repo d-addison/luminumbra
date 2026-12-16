@@ -1079,6 +1079,13 @@ public:
     const Client::ScenarioHarness::IsolationConfig& isolation_config() const {
         return m_isolation_config;
     }
+    // Only live terrain uses this hierarchy, for both camera and shadow submissions.
+    void set_terrain_culling(bool enabled) {
+        m_hierarchicalCuller.enabled = enabled;
+    }
+    bool terrain_culling_enabled() const {
+        return m_hierarchicalCuller.enabled;
+    }
 
     // --- Far-LOD region rendering ---
     // Far tile and foliage ground builds use the attached JobSystem's Normal
@@ -1518,13 +1525,12 @@ private:
         Count,
     };
     static constexpr size_t kGpuTimerPassCount = static_cast<size_t>(GpuTimerPass::Count);
-    // Ring of 3 frame slots so frame N polls the queries issued at frame
-    // without ever stalling on GL_QUERY_RESULT_AVAILABLE.
+    // Frame N polls the timestamps issued at N-2 without waiting.
     static constexpr size_t kGpuTimerFrameRing = 3;
 
     struct GpuTimerFrameSlot {
-        std::array<GLuint, kGpuTimerPassCount> begin_queries{};
-        std::array<GLuint, kGpuTimerPassCount> end_queries{};
+        std::array<Rhi::TimestampHandle, kGpuTimerPassCount> begin_queries{};
+        std::array<Rhi::TimestampHandle, kGpuTimerPassCount> end_queries{};
         std::array<bool, kGpuTimerPassCount> issued{};
     };
 
@@ -1539,7 +1545,7 @@ private:
         std::array<double, kGpuTimerPassCount> last_gpu_ms{};
     };
     GpuPassTimers m_gpu_timers;
-    std::unique_ptr<Client::Measurement::GpuPassTimingRing<GlBenchmarkTimestamps>> m_pass_timing;
+    std::unique_ptr<Client::Measurement::GpuPassTimingRing<Rhi::Timestamps>> m_pass_timing;
     std::unique_ptr<Client::Measurement::GpuPassTimingRecorder> m_pass_timing_recorder;
     bool m_pass_timing_csv_failed = false;
     void drain_gpu_pass_timing();
@@ -2202,6 +2208,7 @@ private:
 
     class HierarchicalCuller {
     public:
+        bool enabled = true;
         void BuildHierarchy(const std::vector<ChunkMeshSnapshot>& chunks);
         void CullRecursive(const glm::vec4 frustum_planes[6],
                            CullingNode* node,

@@ -130,7 +130,7 @@ TEST(TerrainPresetLoaderTest, WrongTypedOptionalFieldsReturnLoadErrors) {
 TEST(TerrainPresetLoaderTest, LoadsShippedDefaultPreset) {
     const TerrainPresetLoadResult result = LoadTerrainPreset(PresetDir() / "default.json");
     ASSERT_TRUE(result.ok) << (result.errors.empty() ? "" : result.errors.front());
-    EXPECT_EQ(result.params.surface_sampling_revision, 3);
+    EXPECT_EQ(result.params.surface_sampling_revision, 4);
 
     // DELIBERATE preset bump: default.json was
     // recalibrated against real-world DEM statistics (foothills class) and
@@ -180,20 +180,22 @@ TEST(TerrainPresetLoaderTest, SurfaceSamplingRevisionPreservesSavedChoiceAndIden
                      .at("generation_params")
                      .at("terrain")
                      .contains("surface_sampling_revision"));
-    for (const int revision : {1, 2}) {
+    for (const int revision : {1, 2, 3, 4}) {
         auto saved = original;
         saved["generation_params"]["terrain"]["surface_sampling_revision"] = revision;
         const auto loaded = LoadTerrainPresetFromJson(
             Luminumbra::world::ResolveEffectivePreset(nlohmann::json::parse(saved.dump())), {});
         ASSERT_TRUE(loaded.ok);
         EXPECT_EQ(loaded.params.surface_sampling_revision, revision);
-        if (revision == 2) {
+        if (revision >= 2) {
             EXPECT_FALSE(LoadTerrainPresetFromJson(saved, {}).ok);
         }
         EXPECT_NE(loaded.preset_content_hash, legacy.preset_content_hash);
     }
     for (const auto& invalid : {nlohmann::json(0),
                                 nlohmann::json(3),
+                                nlohmann::json(4),
+                                nlohmann::json(5),
                                 nlohmann::json(-1),
                                 nlohmann::json(2.0),
                                 nlohmann::json(true),

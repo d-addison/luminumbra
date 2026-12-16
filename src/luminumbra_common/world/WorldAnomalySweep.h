@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -37,6 +38,8 @@ struct SweepOptions {
     double buried_tolerance_m = 0.75;
     double thin_roof_threshold_m = 1.0;
     double lod_seam_tolerance_m = 0.25;
+    // Keep a regression pool fixed across builds without changing the world's seed.
+    std::optional<int> sampling_seed = std::nullopt;
 };
 
 struct SweepProp {
@@ -59,6 +62,8 @@ struct SweepSource {
     std::function<double(double, double)> height;
     std::function<double(double, double, int)> coarse_height;
     std::function<double(double, double, double)> density;
+    // Band-limited volume density at (x,y,z), given exact column height and tier spacing.
+    std::function<double(double, double, double, double, int)> volume_density;
     std::function<double(double, double)> water_level;
     std::function<std::uint8_t(double, double)> biome_id;
     std::function<SweepSurfaceBreak(int, int)> surface_break;
@@ -86,6 +91,7 @@ struct SweepSample {
     double x = 0, z = 0;
     double radius_m = 0;
     double depth_m = 0;
+    double camera_ground_m = 0; // terrain at a LOD camera, independent of the probed seam
 };
 
 struct SweepClassResult {
@@ -134,7 +140,8 @@ struct SweepReport {
 // the inner clip radius, and each adjacent volumetric tier radius (see
 // PlanLegacySeamProbes). Edges between regions of the same owner are not seams and are
 // not probed. Odd fine vertices on a shared edge compare against interpolated coarse
-// endpoints. Volumetric results are height proxies; the actual volume mesh check is
+// endpoints, allowing the upper tile's skirt. Volumetric proxies compare the first
+// vertical zero crossings of both tier fields at the same X/Z. The volume mesh check is
 // explicitly skipped. Counts refer to camera anchors.
 // Roof checks scan one column per sample and two extra seeded columns inside each
 // cave footprint. Only the first sky-facing solid layer can be a thin roof.

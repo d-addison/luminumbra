@@ -14,8 +14,9 @@ The current milestone is [v0.3.3 — Distant creatures and far-world binding](ht
   simulation with indexed saves.
 - **Diagnostics-only binding** can connect Ladder to a running session.
   Ordinary supported sessions still need production binding in v0.3.3.
-- **Outstanding creature implementation** in v0.3.3 includes session persistence,
-  ownership and coarse travel with deterministic promotion and demotion.
+- **Creature simulation** covers the regional transaction, retention,
+  policy identity, coarse steps and AI admission. Population activation and
+  deterministic promotion and demotion remain in v0.3.3.
 - **Deferred native qualification** belongs to v0.3.4. The tests below identify
   what can be checked in isolation. They confer no native or visual approval.
 
@@ -26,9 +27,9 @@ The current milestone is [v0.3.3 — Distant creatures and far-world binding](ht
 The packaged `data/common/systems.json` enables `sim.active_regions`. In
 `src/luminumbra_common/world/GameSession.cpp`, `GameSession::GameSession`
 selects regional water, host integration and elapsed-time consumers.
-`TickSimulation` runs the regional schedule. The v0.4.0 performance obligation
-([#320](https://github.com/d-addison/luminumbra/issues/320)) is to demonstrate
-default continuation within the 30 Hz tick budget.
+`TickSimulation` runs the regional schedule. Idle retention ignores streamed
+residency under [authority rules revision 19](@ref simulation-authority-compatibility).
+Profiling is deferred to v0.8.0 ([#610](https://github.com/d-addison/luminumbra/issues/610)).
 
 - **Clock, cadence and hashes.** `GameSession::RunRegionScheduler` calls
   `ActiveRegionLedger::schedule` in `src/luminumbra_common/world/ActiveRegionLedger.cpp`.
@@ -181,32 +182,26 @@ Stable IDs already drive some in-session behavior. See `RunMatingResolveOnTick`
 in `src/luminumbra_common/ai/CreatureReproductionSystem.h` and
 `SimultaneousBirthsAllocateSharedIdsInMotherOrder` in `test/ai/creature_identity_test.cpp`.
 
+The regional save transaction writes and restores `creature-entities.json`
+with persistent IDs and references. `GameSession` tracks creature ownership
+through idle eviction and reload. `test/common/CreatureContinuation_test.cpp`
+checks rollback, the last departure and continuation. The persistent ecology
+projection in `src/luminumbra_common/ai/EcologyHash.h` uses persistent IDs.
+`src/luminumbra_common/ai/DistantPolicy.cpp` validates species and population
+limits and binds the captured policy to session, peer and replay admission.
+The [coarse kernel](@ref creature-coarse) in
+`src/luminumbra_common/ai/CreatureCoarse.h` advances admitted distant
+creatures. `test/common/CreatureCoarse_test.cpp` checks the ecology hash
+across worker counts and reload. `test/ai/creature_region_gates_test.cpp`
+checks the captured tier for actors and neighbors.
+
 **Remaining work for v0.3.3.** [#137](https://github.com/d-addison/luminumbra/issues/137)
 and [#251](https://github.com/d-addison/luminumbra/issues/251) track the distant
 simulation work (DS S8).
 
-- Connect the codec to `GameSession::SaveWorldStateToImpl` and
-  `ReadPreparedWorldState` in `src/luminumbra_common/world/GameSession.cpp`.
-  The session does not yet write or restore `creature-entities.json`. Preserve
-  IDs and references, reconstruct controllers and include creature ownership
-  in `RunRegionScheduler`. `ActiveRegionLedger::schedule` already protects
-  populated and owned regions (`RetentionKeepsPinnedEditedPopulatedWaterAndOwnedRecords`
-  in `test/common/ActiveRegionLedger_test.cpp`). A creature-only region must
-  survive idle eviction and reload without duplication, then become eligible
-  after the final owner leaves (#2223).
-- Integrate strict distant policy and population, bounded coarse needs, ageing,
-  reproduction and travel into `GameSession::TickSimulation`. The tier and
-  transition fields of `CreatureCoarseComponent` in
-  `src/luminumbra_common/components/CreatureComponents.h` describe state.
-  Travel must wait at frozen borders and promotion and demotion must preserve
-  identity deterministically.
-- Complete the ecology hash and continuation oracle (#2224).
-  `ComputeEcologySubHash` in `src/luminumbra_common/ai/EcologyHash.h` orders
-  `ecology:v2` by runtime entity handle and projects selected fields. See
-  `CompleteProjectionDetectsFieldsMissingFromLegacyEcologyHash` in
-  `test/persistence/creature_persistence_test.cpp`. `Test-PopulatedWorldReplay`
-  in `tools/gates/validate-engine-frontier.ps1` compares two 90-tick runs and
-  checks roster changes. Still required are populated replay and a 30-minute
+- Complete session tiers, controller and physics reconstruction, frozen
+  border traversal and deterministic promotion and demotion.
+- Activate population and exercise populated replay and a 30-minute
   headless comparison of uninterrupted and save/load runs with matching
   persistent IDs, references and hashes, recorded travel and promotion, and
   failing controls for missing transitions, empty rosters and altered state.
@@ -228,10 +223,11 @@ deadlines. Missing, stale, fallback and unevaluated cells cannot pass.
   coverage in `tools/ci/acceptance/rows/em.clock-ledger-pages.json`,
   `tools/ci/acceptance/rows/em.edits-far-authority.json` and
   `tools/ci/acceptance/rows/em.snapshot-commit.json`.
-  Retain the 90-tick `Test-MovingResidency` smoke in the same frontier script.
-  [#2228](https://github.com/d-addison/luminumbra/issues/2228) requires a 20 km
-  route with eviction, re-entry, equal final authority hashes and an altered-state
-  control. Also require N-save-load-K versus N+K with negative controls,
+  The [headless 20 km route](@ref far-world-drift) covers eviction, re-entry,
+  paired authority hashes and an altered-state control for
+  [#2228](https://github.com/d-addison/luminumbra/issues/2228).
+  Retain the 90-tick `Test-MovingResidency` smoke in the frontier script.
+  Also require N-save-load-K versus N+K with negative controls,
   replay and lockstep checkpoint equality, and feature-off compatibility.
 - **Simulation budgets and diagnostics.** The 600-tick work limits for
   default, mountains and archipelago remain pinned in
@@ -284,8 +280,9 @@ matrices serve different purposes.
 - **36 rendering cells.** `tools/perf/qualification/matrix.json` crosses six
   fixed views and three traversals with both profiles and displays. Ground,
   high altitude and cave air need native pose confirmation. Forest, shoreline
-  and mountain vista lack recorded poses. Surface flight has a pinned script.
-  Cave walk and the edited-world tour lack canonical scripts and digests.
+  and mountain vista lack recorded poses. All three traversals have pinned scripts
+  and digests. The recording plan in `tools/perf/qualification/README.md`
+  includes all 36 cells and keeps unconfirmed poses pending.
   See `run_cell` and `aggregate` in `tools/perf/run_qualification.py` and
   `test_unconfirmed_authored_poses_are_reported_without_launch` in
   `tools/perf/test_run_qualification.py`.
@@ -293,8 +290,8 @@ matrices serve different purposes.
   use `tools/perf/qualification/far-budgets.json` for settled and traversal
   workloads across default, mountains, cave-dense and edited worlds, both
   profiles and both displays. The headless world test checks preset identities,
-  traversal clearance and live terrain changes. Edited measurements still lack
-  evidence of a committed edit and all-tier bake. The [budget runner](far-streaming-budgets.md)
+  traversal clearance and live terrain changes. `QualificationBake` checks
+  committed terrain readback and V1–V5 baking for the scripted edits. The [budget runner](far-streaming-budgets.md)
   can propose limits and check reviewed caps offline. Native measurements,
   owner review and requalification with the approved configuration remain pending.
 

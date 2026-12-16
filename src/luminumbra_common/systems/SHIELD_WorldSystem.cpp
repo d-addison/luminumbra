@@ -2331,6 +2331,14 @@ float SHIELD_WorldSystem::EvaluateCaveDensity(const Vec3& wp,
         density = std::max(density, capped);
     }
 
+    if (m_params.surface_sampling_revision >= kCaveRoofTerrainRevision && feature_carve > 0) {
+        // The noise cap measures depth from the uncut heightmap. A shaft can
+        // reach through that cap. Keep two metres of solid on the rock side of
+        // the signed opening surface before allowing any noise channel to win.
+        constexpr float roof_m = 2.0f;
+        const float opening = terrain_density + feature_carve;
+        density = std::max(opening, std::min(density, -opening - roof_m));
+    }
     return density;
 }
 
@@ -6700,6 +6708,29 @@ SHIELD_WorldSystem::get_frustum_surface_coverage_stats(const Vec3& camera_positi
                                        static_cast<double>(stats.expected_chunks)
                                  : 1.0;
     return stats;
+}
+
+bool SHIELD_WorldSystem::StructureOccupiesSurfaceCell(int x, int z) const {
+    if (!m_structures_enabled)
+        return false;
+    // Scalar SDF queries precede structure stamping. Use the same padded site
+    // enumeration and sea-level exclusion as StampStructuresIntoChunk. The
+    // snapped floor only translates Y, so assembly at Y=0 gives the footprint.
+    for (const auto& pool : m_structure_pools) {
+        const int pad = std::max(0, pool.footprint_radius);
+        for (const auto& site :
+             World::SitesInArea(pool, m_seed, x - pad, z - pad, x + 2 + pad, z + 2 + pad)) {
+            if (GetTerrainHeightAt(static_cast<float>(site.origin.x),
+                                   static_cast<float>(site.origin.z)) < SEA_LEVEL)
+                continue;
+            for (const auto& voxel : World::AssembleStructure(pool, site)) {
+                if (voxel.position.x >= x && voxel.position.x <= x + 1 && voxel.position.z >= z &&
+                    voxel.position.z <= z + 1)
+                    return true;
+            }
+        }
+    }
+    return false;
 }
 
 void SHIELD_WorldSystem::StampStructuresIntoChunk(Luminumbra::Chunk& chunk,

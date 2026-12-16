@@ -588,6 +588,22 @@ Integers, booleans, strings and nulls match exactly by type. Statuses are derive
 from the exact recomputed values: every check must recompute to `pass`. A report
 whose values differ beyond that tolerance or whose statuses differ is refused.
 
+**Moonlit ground and sky.** Keep the 35-luma floor on the darkest eligible
+whole frame. In the clear-moon capture with 1.5× uniform sky gain, the
+minimum sky-band luma was 39.4, the minimum frame mean was 27.5 and the
+ground band fell to 25.4. A sky-only floor of 35 would accept that exposure.
+The original underexposed capture in
+`test/rendering/fixtures/underexposed_moon.json` must still fail at 23.09.
+
+The complementary check for overlighting is
+`FarWorldFogGl.ProductionMoonlitGroundIsDimAndKeepsMaterialChroma`.
+Under a full moon, lit soil, grass and the 12% and 30% diffuse cards must
+stay at or below half their own daylight luma at +24° sun. The directional
+key controls the brightest surfaces while ambient fill keeps shadows readable.
+Diffuse sky light fades out at the horizon to preserve the seam. In the
+97-frame clear `timelapse`, inspect frames 30–66 for this balance, including
+the high moon at frame 48.
+
 `docs/release-gates/v0.3.2.json` starts as a pending template, not a qualified record: every gate
 is `pending`, evidence is empty and `qualified_commit` is `null`, so `validate_record` refuses it.
 Release records replace it with the completed record described above. The tag may change nothing

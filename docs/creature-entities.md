@@ -1,12 +1,64 @@
 # Creature entity save format
 
-Authority rules revision 16 activates this codec for kinematic creatures
+Authority rules revision 17 activated this codec for kinematic creatures
 admitted to an active-region session through `GameSession::AdmitCreature`.
 The ledger assigns each creature a shared persistent ID. The session updates
 ownership before eviction and at tick publication, including births and the
 last departure from a region. Only current occupants set the population bit.
 Legacy runtime-only creatures still protect their live location. The persistent
 roster must cover all creatures in a participating session.
+
+## Distant policy {#distant-creature-policy}
+
+With active regions enabled, revision 18 resolves the optional
+`data/common/sim/distant_policy.json` once per world preparation.
+A minimal example admitting one species follows.
+
+```json
+{
+  "schema": "luminumbra.distant_policy.v1",
+  "creature_species": {
+    "grovestrider": {
+      "coarse_need_rate_ppm": 0,
+      "coarse_travel_m_per_cadence": 0,
+      "promote_distance_m": 512,
+      "lifespan_cadences": 0,
+      "reproduce_cadences": 0
+    }
+  },
+  "population": {
+    "max_creatures": 256,
+    "max_per_species": 128,
+    "max_per_region": 32
+  }
+}
+```
+
+Every field is required. Numeric fields are unsigned integers. The five
+species fields above have inclusive maxima of 1,000,000, 512, 65,535,
+4,294,967,295 and 4,294,967,295 respectively. Zero disables the corresponding
+rate or interval. The total cap is 1 to 16,384. Each other cap is 1 to the
+total cap. The allowlist may be empty. A missing document selects the
+example's species rules for every captured species and sets all caps to
+16,384. An empty inventory admits no species. The coarse kernel uses this
+table for admitted creatures. Loading a policy creates no creatures.
+
+The loader refuses unknown keys, unknown species, duplicate keys and
+colliding species IDs. Each document is bounded to 1 MiB. At most 256
+species definitions and 16 MiB of species bytes are admitted. Lookup and
+admission use the same immutable table in `src/luminumbra_common/ai/DistantPolicy.h`.
+An authored policy binds at creation. Compiled defaults bind when the first
+persistent creature joins. The identity survives the last departure.
+
+The regional ledger uses ARL1 envelope version 4 for a bound world. Its
+required type 3 extension holds 48 lowercase hexadecimal bytes, in order
+the checksums of canonical schema and rules, species manifest and population
+limits. This identity contributes to the authority hash and must match on
+restore. Existing unbound v1 to v3 ledgers admit a legacy roster only after
+validation. The next save carries its binding. The ledger size limit and
+the creature snapshot schema stay unchanged.
+
+## Creature snapshot
 
 Enabled sessions store complete creature authority in
 `chunks/region/creature-entities.json`. This member joins the existing snapshot
@@ -177,8 +229,8 @@ reference, so forward and cyclic creature references work. Plant targets are
 resolved against plants already restored into the registry. Validation decodes
 in scratch state, including all reference resolution, before destination entity
 allocation or component signals. Input refusal leaves destination allocation and
-generations unchanged. Session loading checks species against the loaded
-species table when available.
+generations unchanged. Session loading validates every persistent creature against the
+captured distant policy, including its regional and species counts.
 A reload replaces the durable roster before resolving its references, so
 repeated loads do not duplicate creatures.
 
@@ -196,10 +248,59 @@ empty creature projections add nothing. Creature ownership retains ledger
 records. The `ecology:v3:` checksum covers the complete canonical creature file,
 including the final newline. The legacy runtime roster retains its v2 hash.
 
-On each due tick away from anchors, a creature enters the coarse tier and
-advances an outstanding travel request in integer millimetres, X before Z.
-Travel stops on entry to the destination region and pauses at frozen neighbors.
-Proximity promotes the creature back to full AI. Frozen owners stay suspended.
+## Coarse simulation and admission {#creature-coarse}
+
+Revision 18 includes the first coarse kernel for the existing kinematic
+roster. The session selects the tier before `CreatureTickAdmission::Capture`
+seals the previous owner and tier for the tick. Full creatures participate
+in perception, instinct planning, flocking and steering as actors and
+sources. Coarse creatures run `StepCoarseCreatures` instead. Frozen and
+off-cadence owners suspend both paths. Legacy creatures keep their existing
+regional windows. Controller reconstruction and population activation remain
+separate work.
+
+Each due owner permits one step per absolute window `tick >> cadence_shift`.
+A nonzero `region_stamp` in the same window prevents a second step after a
+transfer. A thaw permits one ordinary step. Neither elapsed time nor plant
+replay multiplies creature updates. Age and reproduction counters saturate,
+cooldown decreases by one, and each pressure grows by the species rate up
+to 1,000,000 ppm. The full AI counters retain their own units. Reaching a
+nonzero lifespan suppresses movement and mating. Existing carcasses with
+decay state advance once on subsequent due steps.
+
+Workers evaluate independent projections. The session resolves births and
+then movement in persistent ID order. A surviving prey animal with a genome
+can court after 90 cadences if its prior stamina is at least 500,000 ppm,
+thirst is at most 300,000 ppm, hunger is within its genome threshold, and
+the nonzero reproduction period has elapsed with no cooldown. A female
+selects the nearest unused eligible male of her species in her previous
+region within 2,600 mm horizontally. Lower IDs win distance ties. Three
+consecutive qualifying steps permit one child at her previous position.
+Both parents receive the species cooldown on success. New coarse offspring
+first participate on a later tick.
+
+Both birth paths reserve capacity with `DistantPolicy::TryAdd` before
+allocating an ID. The census includes suspended owners and retained
+carcasses until removal. A transfer spends one destination slot and
+releases one source slot. The previous owner receives the work charge.
+
+Travel uses integer millimetres along one axis. Pending requests follow X
+before Z and finish on entry. A missing, frozen or full neighbor parks the
+traveler just inside the source until a later cadence. An authored zero rate
+leaves pending travel untouched. With no policy document, explicit kinematic
+requests retain the original speed-based step and may enter a new region.
+
+`src/luminumbra_common/world/RegionRng.h` defines indexed streams. Version 1
+starts with `DeterministicRng::mix(seed + tag)`, then XORs and remixes each of
+the version, unsigned 32-bit X and Z, absolute tick, persistent ID and draw
+index in order. Needs, travel, population and reproduction have tags 41
+through 44 respectively. Needs use the exact constant rate. Travel takes the
+low two bits of draw zero. Reproduction uses the mother's owner and ID with
+the father's ID as draw index. The resulting seed drives genome blending
+and its mixed low bit determines sex. No cursor needs saving. The existing
+`ecology:v3:` projection covers the resulting state across save and reload.
+
+## Continuation checks
 
 The `PopulatedWorldReplay` gate compares two 54,000-tick runs at 30 Hz.
 One run reopens a checkpoint with a journey in progress. It compares full

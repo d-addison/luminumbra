@@ -81,14 +81,19 @@ jobs:
           cd dist
           sha256sum "luminumbra-${GITHUB_REF_NAME#v}-source.tar.gz" \
             "luminumbra-${GITHUB_REF_NAME#v}-source.spdx.json" > SHA256SUMS
+      - name: Create isolated SBOM validator
+        run: python3 -m venv "${RUNNER_TEMP}/sbom-validator"
+      - name: Install SBOM validator dependencies
+        uses: ./tools/ci/packages
+        with:
+          list: pip/requirements-sbom.txt
+          python: ${{ runner.temp }}/sbom-validator/bin/python
       - name: Validate SPDX schema, semantics, and source archive bytes
         shell: bash
         run: |
           set -euo pipefail
-          python3 -m venv "${RUNNER_TEMP}/sbom-validator"
           # Exact tagged commit's committer time, as in the build step.
           source_date_epoch="$(git show -s --format=%ct "${GITHUB_REF_NAME}^{commit}")"
-          "${RUNNER_TEMP}/sbom-validator/bin/python" -m pip install --disable-pip-version-check -r tools/release/requirements-sbom.txt
           "${RUNNER_TEMP}/sbom-validator/bin/python" tools/release/test_sbom.py
           "${RUNNER_TEMP}/sbom-validator/bin/python" tools/release/test_sbom_schema.py
           # Run the venv's python by name so the workflow-trust checker can prove this is not git.
@@ -140,16 +145,18 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install build dependencies
-        run: |
-          tools/ci/apt_install.sh \
-            build-essential cmake extra-cmake-modules libfreetype6-dev \
-            libgl1-mesa-dev libglu1-mesa-dev libwayland-dev libxkbcommon-dev \
-            ninja-build pkg-config wayland-protocols xorg-dev
+        uses: ./tools/ci/packages
+        with:
+          list: apt/release.txt
+      - name: Stage pinned CMake dependencies
+        uses: ./tools/ci/sources
+        with:
+          profile: core
       - name: Build and validate package
         run: |
           python3 -I -B tools/assets/acquire.py
           python3 -I -B tools/ci/rmlui_source.py init --root build/package
-          cmake -S . -B build/package "-DPython3_EXECUTABLE=$(python3 -I -B -c 'import sys; print(sys.executable)')" -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF -DENABLE_BINARY_RELEASES=ON -DLUMINUMBRA_WARNINGS_AS_ERRORS=ON
+          cmake -S . -B build/package "-DPython3_EXECUTABLE=$(python3 -I -B -c 'import sys; print(sys.executable)')" -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF -DENABLE_BINARY_RELEASES=ON -DLUMINUMBRA_WARNINGS_AS_ERRORS=ON -C scratch/offline-init.cmake
           cmake --build build/package --target package --parallel 4
           cmake --install build/package --prefix build/stage
           python3 tools/release/validate_package.py build/package/luminumbra-*.tar.gz
@@ -187,8 +194,16 @@ jobs:
       attestations: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Stage pinned CMake dependencies
+        uses: ./tools/ci/sources
+        with:
+          profile: core
+          python: python
       - name: Build and validate package
         shell: pwsh
+        env:
+          # GLAD reads its packaged gl.xml with the locale encoding; force UTF-8.
+          PYTHONUTF8: "1"
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
@@ -201,7 +216,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Game asset acquisition failed' }
           python -I -B tools/ci/rmlui_source.py init --root build/package
           if ($LASTEXITCODE -ne 0) { throw 'RmlUi workspace initialization failed' }
-          cmake -S . -B build/package "-DPython3_EXECUTABLE=$(& python -I -B -c 'import sys; print(sys.executable)')" -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF -DENABLE_BINARY_RELEASES=ON -DLUMINUMBRA_WARNINGS_AS_ERRORS=ON
+          cmake -S . -B build/package "-DPython3_EXECUTABLE=$(& python -I -B -c 'import sys; print(sys.executable)')" -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF -DENABLE_BINARY_RELEASES=ON -DLUMINUMBRA_WARNINGS_AS_ERRORS=ON -C scratch/offline-init.cmake
           cmake --build build/package --target package --parallel 4
           cmake --install build/package --prefix build/stage
           $archive = Get-ChildItem build/package/luminumbra-*.zip | Select-Object -First 1

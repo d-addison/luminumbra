@@ -1,10 +1,12 @@
 #include "SaveTransaction.h"
 #include "PublicationFilesystem.h"
+#include "SimulationPendingState.h"
 #include "core/CaptureContentPaths.h"
 #include "core/FilesystemPath.h"
 
 #include "CreatedWorldArtifacts.h"
 #include "RecoveryDurability.h"
+#include "RegionWriteWatch.h"
 #include "SavedInputFile.h"
 #include "SavedInputLimits.h"
 #include "SavedJsonAdmission.h"
@@ -157,9 +159,8 @@ constexpr bool kNeedsFileReceipts = false;
 // identical change times. A digest recorded for a file whose stamp is not older than this
 // window before validation started (or lies in the future) cannot be bound to the file by
 // its version: a later same-size write with a restored mtime could keep the version unchanged.
-// Such digests are never kept, even for writer-owned output: an external same-size overwrite
-// inside the same tick is invisible to the publication bookkeeping. Commit re-reads the file
-// instead. The window is wider than any supported timestamp granularity.
+// Only a continuous observation of the writer's file can qualify such a digest for reuse.
+// The window is wider than any supported timestamp granularity.
 constexpr std::int64_t kWrittenDigestRacyWindowNs = 2'000'000'000;
 
 std::atomic<std::int64_t>& WrittenDigestClockOffsetNs() {
@@ -1666,12 +1667,15 @@ ReceiptRemoval ReceiptRemovalFor(const fs::path& save_dir,
 // carrier flush can qualify every earlier removal on that same NTFS volume.
 // Vectors are bounded by the existing journal byte and member limits.
 detail::NamespaceRetirementOutcome
-CompleteReceipts(const fs::path& save_dir,
-                 JournalDocument& document,
-                 const std::vector<ReceiptRemoval>& removals,
-                 ArtifactIdentity& control,
-                 std::vector<std::string>* errors,
-                 const RemovalJournalVerification* verification = nullptr) {
+CompleteReceiptsImpl(const fs::path& save_dir,
+                     JournalDocument& document,
+                     const std::vector<ReceiptRemoval>& removals,
+                     ArtifactIdentity& control,
+                     std::vector<std::string>* errors,
+                     const RemovalJournalVerification* verification) {
+    // Test observation only. Without an installed probe none of this runs.
+    detail::RecoveryBarrierProbe* const probe = detail::ActiveRecoveryBarrierProbe();
+    std::vector<detail::NamespaceReceiptPhase> entry_phases;
     const auto fail = [&] {
         AddError(errors, "cannot complete recorded snapshot namespaces");
         return detail::NamespaceRetirementOutcome::Failed;
@@ -1718,6 +1722,9 @@ CompleteReceipts(const fs::path& save_dir,
     // Explicit invalidation must be durable before a resurrected entry is removed.
     if (!RecordReceipts(save_dir, document, resets, 0, control, errors, nullptr, true))
         return fail();
+    if (probe)
+        for (const auto& removal : removals)
+            entry_phases.push_back(removal.receipt->completion.phase);
     std::vector<RetirementReceipt*> namespace_done;
     for (std::size_t i = 0; i < removals.size(); ++i) {
         const auto& removal = removals[i];
@@ -1733,10 +1740,15 @@ CompleteReceipts(const fs::path& save_dir,
             return fail();
 #if !defined(_WIN32)
         // Keep each directory barrier before advancing to its parent's removal.
-        if (!WorldSaveService::durable_flush_directory(
-                NearestExistingDirectory((save_dir / receipt.path).parent_path()), errors) ||
-            !WorldSaveService::durable_flush_directory(
-                NearestExistingDirectory(removal.stage.directory), errors))
+        const auto parent_sync = [&](std::uint8_t slot, const fs::path& directory) {
+            return detail::ObserveRecoveryBarrier(
+                detail::RecoveryBarrier::ReceiptParentSync,
+                slot,
+                [&] { return WorldSaveService::durable_flush_directory(directory, errors); },
+                static_cast<std::uint8_t>(i));
+        };
+        if (!parent_sync(0, NearestExistingDirectory((save_dir / receipt.path).parent_path())) ||
+            !parent_sync(1, NearestExistingDirectory(removal.stage.directory)))
             return fail();
 #endif
         if (receipt.completion.phase == detail::NamespaceReceiptPhase::Prepared)
@@ -1747,8 +1759,8 @@ CompleteReceipts(const fs::path& save_dir,
         return fail();
     std::vector<RetirementReceipt*> flush_observed;
     bool all_retired = true;
-    for (const auto& removal : removals) {
-        auto& receipt = *removal.receipt;
+    for (std::size_t i = 0; i < removals.size(); ++i) {
+        auto& receipt = *removals[i].receipt;
         if (receipt.completion.phase != detail::NamespaceReceiptPhase::NamespaceDone)
             continue;
         report_snapshot_step("crash-before-namespace-completion", save_dir / receipt.path);
@@ -1758,6 +1770,17 @@ CompleteReceipts(const fs::path& save_dir,
             latest_flush = FlushReceiptCarrier(RecoveryControl(save_dir, document), control);
         if (!latest_flush.succeeded)
             return fail();
+        if (probe) {
+            detail::RecoveryBarrierEvent decision;
+            decision.barrier = detail::RecoveryBarrier::ReceiptNamespaceFlush;
+            decision.role = detail::CurrentRecoveryMemberRole();
+            decision.item = static_cast<std::uint8_t>(i);
+            decision.succeeded =
+                detail::QualifiesNamespaceFlush(receipt.completion.stable_volume, latest_flush);
+            decision.flush = latest_flush;
+            decision.stable_volume = receipt.completion.stable_volume;
+            probe->record(decision);
+        }
         if (!detail::QualifiesNamespaceFlush(receipt.completion.stable_volume, latest_flush)) {
             all_retired = false;
             continue;
@@ -1787,8 +1810,39 @@ CompleteReceipts(const fs::path& save_dir,
     // A completed receipt that appends nothing still needs this call's check.
     if (verification && !verification->verify(errors))
         return fail();
+    if (probe) {
+        for (std::size_t i = 0; i < removals.size(); ++i) {
+            const auto& receipt = *removals[i].receipt;
+            detail::RecoveryBarrierEvent phase;
+            phase.barrier = detail::RecoveryBarrier::ReceiptPhase;
+            phase.role = detail::CurrentRecoveryMemberRole();
+            phase.item = static_cast<std::uint8_t>(i);
+            // Only a receipt this call retired claims a qualifying barrier.
+            phase.retired = std::find(retired.begin(), retired.end(), &receipt) != retired.end();
+            phase.succeeded = receipt.retired;
+            phase.entry_phase = entry_phases[i];
+            phase.phase = receipt.completion.phase;
+            phase.stable_volume = receipt.completion.stable_volume;
+            probe->record(phase);
+        }
+    }
     return all_retired ? detail::NamespaceRetirementOutcome::Retired
                        : detail::NamespaceRetirementOutcome::Retained;
+}
+
+detail::NamespaceRetirementOutcome
+CompleteReceipts(const fs::path& save_dir,
+                 JournalDocument& document,
+                 const std::vector<ReceiptRemoval>& removals,
+                 ArtifactIdentity& control,
+                 std::vector<std::string>* errors,
+                 const RemovalJournalVerification* verification = nullptr) {
+    detail::RecoveryBarrierScope batch(detail::RecoveryBarrier::ReceiptsComplete);
+    const auto outcome =
+        CompleteReceiptsImpl(save_dir, document, removals, control, errors, verification);
+    batch.set_outcome(static_cast<std::uint8_t>(outcome),
+                      outcome == detail::NamespaceRetirementOutcome::Retired);
+    return outcome;
 }
 
 detail::NamespaceRetirementOutcome
@@ -1815,7 +1869,28 @@ bool CompleteRemoval(const fs::path& save_dir,
                      std::vector<std::string>* errors,
                      bool directory = false,
                      const BoundPublicationStage* stage = nullptr,
-                     const RemovalJournalVerification* verification = nullptr) {
+                     const RemovalJournalVerification* verification = nullptr);
+
+// Test observation only: volume evidence for a completed barrier. Callers use it
+// only while a probe is installed, so production paths never pay for the lookup.
+detail::StableVolumeIdentity StableVolumeOf(const fs::path& path) {
+    ArtifactIdentity identity{};
+    bool missing = false;
+    detail::StableVolumeIdentity volume{};
+    if (!WorldSaveService::artifact_identity(path, identity, missing, false, 1, &volume))
+        return {};
+    return volume;
+}
+
+bool CompleteRemovalImpl(const fs::path& save_dir,
+                         JournalDocument& document,
+                         const fs::path& path,
+                         const ArtifactIdentity& identity,
+                         ArtifactIdentity& control,
+                         std::vector<std::string>* errors,
+                         bool directory,
+                         const BoundPublicationStage* stage,
+                         const RemovalJournalVerification* verification) {
 #if !defined(_WIN32)
     const auto recorded_slot = stage ? stage->directory / stage->name : fs::path{};
     if (document.current_schema &&
@@ -2106,6 +2181,23 @@ bool RetirePublicationAliases(const fs::path& save_dir,
 
 // Undo is replayable: the identity of a restoration is itself journaled before publication.
 // Never overwrite an occupant merely because its bytes differ from the old commit.
+bool CompleteRemoval(const fs::path& save_dir,
+                     JournalDocument& document,
+                     const fs::path& path,
+                     const ArtifactIdentity& identity,
+                     ArtifactIdentity& control,
+                     std::vector<std::string>* errors,
+                     bool directory,
+                     const BoundPublicationStage* stage,
+                     const RemovalJournalVerification* verification) {
+    detail::RecoveryBarrierScope removal(detail::RecoveryBarrier::RemovalComplete);
+    if (!CompleteRemovalImpl(
+            save_dir, document, path, identity, control, errors, directory, stage, verification))
+        return false;
+    removal.succeed();
+    return true;
+}
+
 bool RollbackEntries(const fs::path& save_dir,
                      JournalDocument& document,
                      ArtifactIdentity& control,
@@ -2146,6 +2238,12 @@ bool RollbackEntries(const fs::path& save_dir,
     }
     for (auto* entry : order) {
         const auto destination = save_dir / entry->path;
+        // Test observation only: attribute every completed barrier in this
+        // restoration to the member it serves.
+        detail::ScopedRecoveryMember member(entry->path == kSnapshotIndexRelativePath
+                                                ? detail::RecoveryMemberRole::Index
+                                                : detail::RecoveryMemberRole::Payload);
+        detail::RecoveryBarrierScope entry_barrier(detail::RecoveryBarrier::RollbackEntry);
         ArtifactIdentity current{};
         bool missing = false;
         bool previous_bytes = false;
@@ -2294,6 +2392,9 @@ bool RollbackEntries(const fs::path& save_dir,
         if (!WorldSaveService::durable_flush_directory(
                 NearestExistingDirectory(destination.parent_path()), errors))
             return false;
+        if (entry_barrier.observing())
+            entry_barrier.set_volume(StableVolumeOf(destination.parent_path()));
+        entry_barrier.succeed();
     }
     return true;
 }
@@ -2653,10 +2754,10 @@ bool IsolateRetainedJournal(const fs::path& save_dir,
     return true;
 }
 
-bool FinishJournal(const fs::path& save_dir,
-                   JournalDocument& document,
-                   ArtifactIdentity control,
-                   std::vector<std::string>* errors) {
+bool FinishJournalImpl(const fs::path& save_dir,
+                       JournalDocument& document,
+                       ArtifactIdentity control,
+                       std::vector<std::string>* errors) {
     if (!document.current_schema)
         return FinishLegacyJournal(save_dir, document, control, errors);
     const auto journal = journal_directory(save_dir);
@@ -2815,6 +2916,18 @@ bool FinishJournal(const fs::path& save_dir,
         false,
         &carrier_slot,
         &ReceiptFor(document, "journal").completion.stable_volume);
+}
+
+bool FinishJournal(const fs::path& save_dir,
+                   JournalDocument& document,
+                   ArtifactIdentity control,
+                   std::vector<std::string>* errors) {
+    detail::ScopedRecoveryMember member(detail::RecoveryMemberRole::Journal);
+    detail::RecoveryBarrierScope finish(detail::RecoveryBarrier::JournalFinish);
+    if (!FinishJournalImpl(save_dir, document, control, errors))
+        return false;
+    finish.succeed();
+    return true;
 }
 
 // Receipt names are a closed, bounded inventory in the save root. They remain
@@ -3028,6 +3141,7 @@ bool member_path_allowed(std::string_view relative_path) {
         relative_path == "chunks/region/plant-entities.json" ||
         relative_path == "chunks/region/plant-identities.json" ||
         relative_path == "chunks/region/creature-entities.json" ||
+        relative_path == SimulationPendingState::kMember ||
         relative_path == "chunks/region/ground-objects.json" ||
         relative_path == "chunks/region/field-pages.fpg" ||
         relative_path == "chunks/region/active-regions.arl") {
@@ -3590,6 +3704,7 @@ SaveTransaction::~SaveTransaction() {
 }
 
 void SaveTransaction::release_registration() noexcept {
+    m_written_digests.clear();
     if (m_registered && ActiveTransaction() == this)
         ActiveTransaction() = nullptr;
     m_registered = false;
@@ -4231,7 +4346,10 @@ bool SaveTransaction::protect(const std::vector<std::string>& relative_paths,
                 missing = input.missing();
                 if (!missing && (!input.identity(entry.previous_identity) ||
                                  !input.version(entry.previous_version) ||
-                                 !input.read(previous, kMaxUndoBytes))) {
+                                 !input.read(previous,
+                                             rel == SimulationPendingState::kMember
+                                                 ? SimulationPendingState::kMaxFileBytes
+                                                 : kMaxUndoBytes))) {
                     AddError(errors, "unreadable or oversized transaction member: " + rel);
                     return false;
                 }
@@ -4518,11 +4636,13 @@ std::int64_t SaveTransaction::written_digest_validation_start() {
     return WrittenDigestNowNs();
 }
 
-void SaveTransaction::remember_written_digest(const fs::path& destination,
-                                              const MemberDigest& digest,
-                                              const std::array<std::uint64_t, 8>& version,
-                                              std::int64_t validation_started,
-                                              std::optional<std::uint64_t> publication_revision) {
+void SaveTransaction::remember_written_digest(
+    const fs::path& destination,
+    const MemberDigest& digest,
+    const std::array<std::uint64_t, 8>& version,
+    std::int64_t validation_started,
+    std::optional<std::uint64_t> publication_revision,
+    std::shared_ptr<const detail::RegionWriteWatch> watch) {
     if (m_state != State::Open || m_digest_fn != &WorldSaveService::member_digest)
         return;
     std::string relative;
@@ -4536,12 +4656,12 @@ void SaveTransaction::remember_written_digest(const fs::path& destination,
     // clock sample may only tighten admission.
     const auto validation_started_at =
         std::min({m_digest_validation_started_at_ns, validation_started, WrittenDigestNowNs()});
-    if (WrittenDigestIsRacy(version, validation_started_at)) {
+    if (WrittenDigestIsRacy(version, validation_started_at) && (!watch || !publication_revision)) {
         m_written_digests.erase(relative);
         return;
     }
-    m_written_digests.insert_or_assign(relative,
-                                       WrittenDigest{digest, version, publication_revision});
+    m_written_digests.insert_or_assign(
+        relative, WrittenDigest{digest, version, publication_revision, std::move(watch)});
 }
 
 bool SaveTransaction::commit(std::vector<std::string>* errors) {
@@ -4558,13 +4678,17 @@ bool SaveTransaction::commit(std::vector<std::string>* errors) {
 
         auto digest_member = [this, errors](const std::string& rel, MemberDigest& digest) {
             const auto written = m_written_digests.find(rel);
-            if (written != m_written_digests.end() &&
-                (!written->second.publication_revision ||
-                 written->second.publication_revision == snapshot_observation_revision())) {
-                const SavedInputFile input(m_save_dir / rel);
+            if (written != m_written_digests.end()) {
+                const auto& cached = written->second;
                 SavedInputFile::Version version{};
-                if (input.version(version) && version == written->second.version) {
-                    digest = written->second.digest;
+                // Finish the metadata-only read before inspecting the watch and
+                // revision, including any callbacks that ran on reader close.
+                const bool inspected = SavedInputFile(m_save_dir / rel).version(version);
+                if (inspected && version == cached.version &&
+                    (!cached.publication_revision ||
+                     cached.publication_revision == snapshot_observation_revision()) &&
+                    (!cached.watch || cached.watch->unchanged())) {
+                    digest = cached.digest;
                     return true;
                 }
             }
@@ -4586,6 +4710,40 @@ bool SaveTransaction::commit(std::vector<std::string>* errors) {
         // Nothing writes between the baseline and entry passes of one commit, so an entry
         // the baseline already digested reuses that result.
         std::map<std::string, MemberDigest> baseline_digests;
+        // A first ledger can enable a member ignored by the legacy baseline.
+        // Compare original bytes with the old index and validate final bytes
+        // against the installed siblings. A retained member is read just once.
+        const std::string pending_path = SimulationPendingState::kMember;
+        const auto pending = m_entry_indices.find(pending_path);
+        const auto ledger = m_entry_indices.find("chunks/region/active-regions.arl");
+        const bool ledger_change =
+            ledger != m_entry_indices.end() &&
+            (m_entries[ledger->second].action == "replace" ||
+             !SavedInputFile(WorldSaveService::active_regions_path(m_save_dir)).missing());
+        if (m_digest_fn == &WorldSaveService::member_digest &&
+            (pending != m_entry_indices.end() || ledger_change ||
+             m_entry_indices.contains(world::GroundObjectStore::kRelativePath))) {
+            MemberDigest original;
+            if (pending != m_entry_indices.end()) {
+                const auto& entry = m_entries[pending->second];
+                original = {entry.action == "replace", entry.prev_bytes, entry.prev_fnv64};
+            } else {
+                if (!digest_member(pending_path, original)) {
+                    abort(errors);
+                    return false;
+                }
+                baseline_digests.emplace(pending_path, original);
+            }
+            const auto prior = members.find(pending_path);
+            const bool indexed = prior != members.end() && prior->second.present;
+            if (original.present != indexed ||
+                (indexed && (prior->second.bytes != original.bytes ||
+                             prior->second.fnv64 != original.fnv64))) {
+                AddError(errors, "inconsistent snapshot: " + pending_path);
+                abort(errors);
+                return false;
+            }
+        }
         if (m_previous.generation == 0) {
             // First indexing of this directory: enumerate the baseline members.
             std::vector<std::string> baseline = {
@@ -4628,6 +4786,8 @@ bool SaveTransaction::commit(std::vector<std::string>* errors) {
                 return false;
             }
             for (const std::string& rel : baseline) {
+                if (baseline_digests.contains(rel))
+                    continue;
                 MemberDigest digest;
                 if (!digest_member(rel, digest)) {
                     abort(errors);

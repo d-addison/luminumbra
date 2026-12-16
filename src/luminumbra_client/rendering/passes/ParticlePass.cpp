@@ -587,12 +587,16 @@ uint32_t ParticlePass::add_waterfall_spray(const std::filesystem::path& json_pat
     return id;
 }
 
-void ParticlePass::set_waterfall_live_factors(std::span<const float> live_factors) {
+void ParticlePass::set_waterfall_live_factors(std::span<const float> live_factors,
+                                              std::span<const float> landing_offsets) {
     // At most kMaxEmitters, with one constant-time site lookup per bound spray.
     for (auto& emitter : m_active_emitters) {
         if (!emitter.waterfall_spray || emitter.waterfall_site == kInvalidEmitter) {
             continue;
         }
+        emitter.landing_offset_y = emitter.waterfall_site < landing_offsets.size()
+                                       ? landing_offsets[emitter.waterfall_site]
+                                       : 0.0f;
         const float live = emitter.waterfall_site < live_factors.size()
                                ? live_factors[emitter.waterfall_site]
                                : 0.0f;
@@ -659,6 +663,8 @@ void ParticlePass::spawn_from_emitter(ActiveEmitter& emitter, float dt) {
     to_spawn = std::min(to_spawn, static_cast<int>(kMaxInstances));
 
     const uint32_t emitter_index = static_cast<uint32_t>(&emitter - m_active_emitters.data());
+    auto origin = emitter.world_origin;
+    origin.y += emitter.landing_offset_y;
     for (int i = 0; i < to_spawn; ++i) {
         Particle& p = m_particles[m_ring_head];
         if (!p.alive) {
@@ -670,10 +676,9 @@ void ParticlePass::spawn_from_emitter(ActiveEmitter& emitter, float dt) {
         p.age = 0.0f;
         p.lifetime = emitter.data.lifetime;
         p.emitter_index = emitter_index;
-        p.pos = emitter.world_origin +
-                glm::vec3(rng_signed(emitter.rng_state) * emitter.data.origin_extent.x,
-                          rng_signed(emitter.rng_state) * emitter.data.origin_extent.y,
-                          rng_signed(emitter.rng_state) * emitter.data.origin_extent.z);
+        p.pos = origin + glm::vec3(rng_signed(emitter.rng_state) * emitter.data.origin_extent.x,
+                                   rng_signed(emitter.rng_state) * emitter.data.origin_extent.y,
+                                   rng_signed(emitter.rng_state) * emitter.data.origin_extent.z);
         p.vel = emitter.data.base_velocity + glm::vec3(rng_signed(emitter.rng_state),
                                                        rng_signed(emitter.rng_state),
                                                        rng_signed(emitter.rng_state)) *
@@ -875,8 +880,16 @@ ParticlePass::CallerState ParticlePass::CallerState::QueryExternal() {
     return {.cull_enabled = glIsEnabled(GL_CULL_FACE)};
 }
 
+void ParticlePass::apply_blend_state() {
+    // Premultiplied source over the scene scaled by one minus source alpha. The
+    // lit target is float, so a negative dust alpha brightens without clamping.
+    // Particles leave the lit target's alpha channel unchanged.
+    glBlendFuncSeparate(GL_ONE, GL_ONE_MINUS_SRC_ALPHA, GL_ZERO, GL_ONE);
+}
+
 std::size_t ParticlePass::execute_external(const RenderContext& ctx, const Camera& camera) {
     LUMIN_PROFILE_ZONE_N("GL ParticlePass.execute_external");
+    PassGl::ScopedDebugMarker group("particles");
     return execute(ctx, camera, CallerState::QueryExternal());
 }
 
@@ -912,8 +925,9 @@ ParticlePass::execute(const RenderContext& ctx, const Camera& camera, const Call
     // translucent curtain. If ANY active emitter requests alpha blending (rain /
     // splash), use standard src-alpha transparency so the streaks composite as a
     // translucent veil; otherwise keep additive (emissive magical sparkles). The
-    // two never coexist in a scene, so a single per-draw choice is sufficient and
-    // keeps the additive fixture path byte-identical.
+    // two never coexist in a scene, so a single per-draw choice is sufficient.
+    // The fragment stage applies that choice to premultiplied colour, which also
+    // lets ambient dust scale the scene behind it instead of adding light.
     bool any_alpha = false;
     for (const auto& e : m_active_emitters) {
         if (e.data.loaded && e.data.blend == BlendMode::AlphaBlend) {
@@ -921,11 +935,7 @@ ParticlePass::execute(const RenderContext& ctx, const Camera& camera, const Call
             break;
         }
     }
-    if (any_alpha) {
-        glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-    } else {
-        glBlendFunc(GL_SRC_ALPHA, GL_ONE);
-    }
+    apply_blend_state();
     const GLboolean cull_was_enabled = caller.cull_enabled;
     if (cull_was_enabled) {
         glDisable(GL_CULL_FACE);
@@ -986,6 +996,7 @@ ParticlePass::execute(const RenderContext& ctx, const Camera& camera, const Call
     draw_shader->setVec3("u_sunColor", ctx.sun.color);
     draw_shader->setFloat("u_sunIntensity", ctx.sun.intensity);
     draw_shader->setVec3("u_ambientColor", ctx.sky_ambient_color);
+    draw_shader->setInt("u_alphaBlendBatch", any_alpha ? 1 : 0);
 
     // Fixed names use Shader's per-program cache, including capture variants.
     // Shader::Reload clears it only after a successful link; replacement owns a new cache.

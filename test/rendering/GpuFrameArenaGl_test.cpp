@@ -1,4 +1,8 @@
-#include "luminumbra_client/rendering/GpuFrameArena.h"
+#include "luminumbra_client/rendering/passes/PassGlHelpers.h"
+#include "luminumbra_client/rendering/rhi/AsyncReadbackRing.h"
+#include "luminumbra_client/rendering/rhi/GpuFrameArena.h"
+#include "luminumbra_client/rendering/rhi/Timestamps.h"
+#include "luminumbra_client/rendering/rhi/gl/FrameBuffers.h"
 
 #define GLFW_INCLUDE_NONE
 #include <GLFW/glfw3.h>
@@ -8,10 +12,12 @@
 #include <cstring>
 #include <limits>
 #include <numeric>
+#include <stdexcept>
 #include <vector>
 
 namespace {
-using Luminumbra::Rendering::GpuFrameArena;
+using Luminumbra::Rendering::Rhi::GpuFrameArena;
+using Luminumbra::Rendering::Rhi::Gl::buffer_name;
 using Use = GpuFrameArena::Use;
 
 template<typename Function>
@@ -146,7 +152,7 @@ protected:
                      static_cast<GLsizeiptr>(expected.size()),
                      nullptr,
                      GL_STREAM_READ);
-        glBindBuffer(GL_COPY_READ_BUFFER, allocation.buffer);
+        glBindBuffer(GL_COPY_READ_BUFFER, buffer_name(allocation.buffer));
         glCopyBufferSubData(GL_COPY_READ_BUFFER,
                             GL_COPY_WRITE_BUFFER,
                             static_cast<GLintptr>(allocation.offset),
@@ -243,6 +249,124 @@ TEST_F(GpuFrameArenaGl, FailedPollAlsoQuarantinesStorage) {
     FencePressure(FailedFence);
 }
 
+TEST_F(GpuFrameArenaGl, WrapSkipsBusyPrimaryThenReusesOnlyCompletedRange) {
+    GpuFrameArena arena;
+    ASSERT_TRUE(arena.initialize({.region_bytes = 128, .frame_regions = 2, .overflow_regions = 1}));
+    std::array<GpuFrameArena::Allocation, 2> original{};
+    for (auto& range : original) {
+        ASSERT_TRUE(arena.begin_frame());
+        range = arena.allocate(32, Use::Vertex);
+        ASSERT_TRUE(range);
+        ASSERT_TRUE(arena.end_frame());
+    }
+    EXPECT_EQ(original[0].buffer, original[1].buffer);
+    EXPECT_EQ(original[1].offset, arena.region_bytes());
+    {
+        const ScopedGlEntry<PFNGLCLIENTWAITSYNCPROC> busy(glad_glClientWaitSync, BusyFence);
+        ASSERT_TRUE(arena.begin_frame());
+        const auto alternate = arena.allocate(32, Use::Vertex);
+        ASSERT_TRUE(alternate);
+        EXPECT_TRUE(alternate.fallback);
+        EXPECT_NE(alternate.buffer, original[0].buffer);
+        ASSERT_TRUE(arena.end_frame());
+    }
+    const ScopedGlEntry<PFNGLCLIENTWAITSYNCPROC> ready(glad_glClientWaitSync, CompletedFence);
+    ASSERT_TRUE(arena.begin_frame());
+    const auto reused = arena.allocate(32, Use::Vertex);
+    ASSERT_TRUE(reused);
+    EXPECT_EQ(reused.buffer, original[1].buffer);
+    EXPECT_EQ(reused.offset, original[1].offset);
+    EXPECT_EQ(arena.diagnostics().fence_polls, 1u);
+    ASSERT_TRUE(arena.end_frame());
+}
+
+TEST_F(GpuFrameArenaGl, EarlyReturnBalancesNestedMarkersAndTimingWithoutDriverSupport) {
+    using namespace Luminumbra::Rendering::PassGl;
+    const auto draw = [] {
+        ScopedDebugGroup outer("god_rays");
+        ScopedDebugGroup inner("aerial");
+        return debug_group_depth();
+    };
+    ASSERT_EQ(debug_group_depth(), 0);
+    GLint before = 0;
+    glGetIntegerv(GL_DEBUG_GROUP_STACK_DEPTH, &before);
+    EXPECT_EQ(draw(), 2);
+    EXPECT_EQ(debug_group_depth(), 0);
+    GLint after = 0;
+    glGetIntegerv(GL_DEBUG_GROUP_STACK_DEPTH, &after);
+    EXPECT_EQ(after, before);
+
+    std::vector<std::string_view> events;
+    group_timing() = {.owner = &events,
+                      .begin =
+                          [](void* owner, std::string_view label) {
+                              auto& log = *static_cast<std::vector<std::string_view>*>(owner);
+                              log.push_back(label);
+                              return log.size() - 1;
+                          },
+                      .end =
+                          [](void* owner, std::size_t index) {
+                              auto& log = *static_cast<std::vector<std::string_view>*>(owner);
+                              log.push_back(log.at(index));
+                          }};
+    {
+        const ScopedGlEntry<PFNGLPOPDEBUGGROUPPROC> no_pop(glad_glPopDebugGroup, nullptr);
+        EXPECT_EQ(draw(), 0);
+    }
+    group_timing() = {};
+    EXPECT_EQ(events, (std::vector<std::string_view>{"god_rays", "aerial", "aerial", "god_rays"}));
+    glGetIntegerv(GL_DEBUG_GROUP_STACK_DEPTH, &after);
+    EXPECT_EQ(after, before);
+}
+
+void APIENTRY PendingTimestamp(GLuint, GLenum property, GLint* value) {
+    EXPECT_EQ(property, static_cast<GLenum>(GL_QUERY_RESULT_AVAILABLE));
+    *value = GL_FALSE;
+}
+
+void APIENTRY UnexpectedTimestampRead(GLuint, GLenum, GLuint64*) {
+    ADD_FAILURE() << "An unavailable or cached timestamp must not issue a result read";
+}
+
+TEST_F(GpuFrameArenaGl, TimestampCacheExpiresOnRestampAndRetirement) {
+    using Luminumbra::Rendering::Rhi::Timestamps;
+    {
+        const ScopedGlEntry<PFNGLQUERYCOUNTERPROC> missing(glad_glQueryCounter, nullptr);
+        EXPECT_FALSE(Timestamps::supported());
+    }
+    // Exercise the driver adapter even on software, where timing reports are disabled.
+    if (!Timestamps::counter_bits()) {
+        EXPECT_FALSE(Timestamps::supported());
+        return;
+    }
+    Timestamps::Query query;
+    Timestamps::create(&query, 1);
+    ASSERT_TRUE(query);
+    EXPECT_FALSE(Timestamps::available(query));
+    Timestamps::stamp(query);
+    glFlush();
+    const double deadline = glfwGetTime() + 5.0;
+    while (!Timestamps::available(query) && glfwGetTime() < deadline)
+        glfwPollEvents();
+    ASSERT_TRUE(Timestamps::available(query));
+    const auto cached = Timestamps::result(query);
+    const ScopedGlEntry<PFNGLGETQUERYOBJECTIVPROC> late(glad_glGetQueryObjectiv, PendingTimestamp);
+    const ScopedGlEntry<PFNGLGETQUERYOBJECTUI64VPROC> guard(glad_glGetQueryObjectui64v,
+                                                            UnexpectedTimestampRead);
+    EXPECT_TRUE(Timestamps::available(query));
+    EXPECT_EQ(Timestamps::result(query), cached);
+    Timestamps::stamp(query);
+    EXPECT_FALSE(Timestamps::available(query));
+    EXPECT_THROW(Timestamps::result(query), std::logic_error);
+    Timestamps::destroy(&query, 1);
+    Timestamps::Query replacement;
+    Timestamps::create(&replacement, 1);
+    EXPECT_NE(query, replacement);
+    Timestamps::destroy(&query, 1);
+    EXPECT_FALSE(Timestamps::available(query));
+    Timestamps::destroy(&replacement, 1);
+}
+
 TEST_F(GpuFrameArenaGl, CompletedFenceReusesRegionAndResetsCounters) {
     GpuFrameArena arena;
     ASSERT_TRUE(
@@ -278,7 +402,7 @@ TEST_F(GpuFrameArenaGl, CapacityFallbackIsBoundedAndMissingFencesNeverPermitReus
     EXPECT_FALSE(primary.fallback);
     EXPECT_TRUE(overflow.fallback);
     EXPECT_NE(primary.buffer, overflow.buffer);
-    for (const GLuint buffer : {primary.buffer, overflow.buffer}) {
+    for (const GLuint buffer : {buffer_name(primary.buffer), buffer_name(overflow.buffer)}) {
         glBindBuffer(GL_COPY_WRITE_BUFFER, buffer);
         GLint flags = 0;
         glGetBufferParameteriv(GL_COPY_WRITE_BUFFER, GL_BUFFER_STORAGE_FLAGS, &flags);
@@ -311,8 +435,26 @@ TEST_F(GpuFrameArenaGl, RealFenceCompletionRecyclesPrimaryAndOverflow) {
     const auto overflow = arena.allocate(arena.region_bytes(), Use::Vertex);
     ASSERT_TRUE(primary);
     ASSERT_TRUE(overflow);
+    // Use the upload handles directly. The later staging fence also proves
+    // that both arena regions have retired before the next frame starts.
+    primary.data[1] = std::byte{0x3d};
+    overflow.data[2] = std::byte{0x7a};
+    Luminumbra::Rendering::Rhi::AsyncReadbackRing ring;
+    ASSERT_TRUE(ring.ensure(2));
+    ASSERT_TRUE(ring.begin());
+    ASSERT_TRUE(ring.copy_region(primary.buffer, 1, 0, 1));
+    ASSERT_TRUE(ring.copy_region(overflow.buffer, 2, 1, 1));
     ASSERT_TRUE(arena.end_frame());
-    glFinish();
+    ring.submit();
+    const double deadline = glfwGetTime() + 5.0;
+    while (!ring.poll() && glfwGetTime() < deadline)
+        glfwPollEvents();
+    const void* data = nullptr;
+    std::size_t bytes = 0;
+    ASSERT_TRUE(ring.consume(&data, &bytes));
+    ASSERT_EQ(bytes, 2u);
+    EXPECT_EQ(static_cast<const std::byte*>(data)[0], std::byte{0x3d});
+    EXPECT_EQ(static_cast<const std::byte*>(data)[1], std::byte{0x7a});
     ASSERT_TRUE(arena.begin_frame());
     const auto reused_primary = arena.allocate(arena.region_bytes(), Use::Vertex);
     const auto reused_overflow = arena.allocate(arena.region_bytes(), Use::Vertex);
@@ -355,10 +497,13 @@ TEST_F(GpuFrameArenaGl, InvalidRequestsAndSequencingLeaveExistingBytesUsable) {
     ASSERT_TRUE(arena.end_frame());
     EXPECT_FALSE(arena.end_frame());
     EXPECT_FALSE(arena.allocate(1, Use::Vertex));
+    EXPECT_NE(buffer_name(first.buffer), 0u);
     arena.destroy();
+    EXPECT_EQ(buffer_name(first.buffer), 0u);
     arena.destroy();
     EXPECT_EQ(arena.storage_bytes(), 0u);
     ASSERT_TRUE(arena.initialize());
+    EXPECT_EQ(buffer_name(first.buffer), 0u);
 }
 
 TEST_F(GpuFrameArenaGl, ConfigurationBoundsRefuseBeforeAllocatingStorage) {

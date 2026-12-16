@@ -39,12 +39,9 @@ jobs:
       - name: Verify manual qualification identity and dependencies
         run: python3 -B tools/ci/qualification_capture.py preflight --lane linux-gcc --expected-sha "$QUALIFICATION_EXPECTED_SHA"
       - name: Install build dependencies
-        run: |
-          tools/ci/apt_install.sh \
-            build-essential ccache cmake extra-cmake-modules libfreetype6-dev \
-            libgl1-mesa-dev libglu1-mesa-dev libwayland-dev libxkbcommon-dev \
-            ninja-build pkg-config python3-numpy python3-pil wayland-protocols \
-            xauth xorg-dev xvfb
+        uses: ./tools/ci/packages
+        with:
+          list: apt/build.txt
       - name: Download preceding build targets
         if: inputs.phase != 1
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
@@ -56,11 +53,15 @@ jobs:
         run: |
           tar -xf "$RUNNER_TEMP/gcc-checkpoint/build.tar"
           rm "$RUNNER_TEMP/gcc-checkpoint/build.tar"
+      - name: Stage pinned CMake dependencies
+        uses: ./tools/ci/sources
+        with:
+          profile: core
       - name: Configure cold build
         if: inputs.phase == 1
         run: |
           python3 -I -B tools/ci/rmlui_source.py init --root build/release
-          cmake --preset release "-DPython3_EXECUTABLE=$(python3 -I -B -c 'import sys; print(sys.executable)')" \
+          cmake --preset release "-DPython3_EXECUTABLE=$(python3 -I -B -c 'import sys; print(sys.executable)')" -C scratch/offline-init.cmake \
             -DCMAKE_CXX_COMPILER_LAUNCHER=ccache -DLUMINUMBRA_ENABLE_PREFAB_RUNTIME=ON
       - name: Build target partition
         env:

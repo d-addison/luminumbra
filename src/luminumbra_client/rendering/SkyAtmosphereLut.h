@@ -31,7 +31,7 @@
 #include <vector>
 
 #include "AsyncReadbackRing.h"
-#include "AttributedGl.h"
+#include "rhi/Program.h"
 
 namespace Luminumbra::Rendering {
 
@@ -222,9 +222,9 @@ private:
     //  GPU-compute sky-view path (default OFF). Lazily-compiled compute program +
     // an SSBO (3 floats/texel) that doubles as the PBO upload source and the ambient readback.
     bool m_use_gpu_skyview = false;
-    AttributedGl::Program m_skyview_compute_prog{};
-    AttributedGl::Program m_transmittance_compute_prog{}; // Initializes LUTs once on the GPU.
-    AttributedGl::Program m_multiscatter_compute_prog{};
+    Rhi::Program m_skyview_compute_prog{};
+    Rhi::Program m_transmittance_compute_prog{}; // Initializes LUTs once on the GPU.
+    Rhi::Program m_multiscatter_compute_prog{};
     GLuint m_skyview_ssbo = 0;
     // Same-frame publication retains the bounded synchronous ring consumer.
     Luminumbra::Rendering::AsyncReadbackRing m_skyview_readback;

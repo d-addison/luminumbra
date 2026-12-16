@@ -81,6 +81,8 @@ std::optional<float> ParseCommandLineFloatOption(int argc, char* argv[], const s
     if (!HasCommandLineOption(argc, argv, flag))
         return std::nullopt;
     const std::string value = GetCommandLineOption(argc, argv, flag, {});
+    if (flag == "--timelapse-tod" && value == "dusk")
+        return 0.25f;
     float parsed = 0.0f;
     if (!Core::ParseNumber(value, parsed))
         throw std::invalid_argument("Invalid numeric operand for " + flag);
@@ -433,6 +435,7 @@ ParseRuntimeScenarioConfig(int argc, char* argv[], const std::filesystem::path& 
 
     config.isolation_layers = GetCommandLineOption(argc, argv, "--isolation-layers", "");
     config.isolation_backdrop = GetCommandLineOption(argc, argv, "--isolation-backdrop", "");
+    config.terrain_culling = !HasCommandLineFlag(argc, argv, "--no-terrain-culling");
     {
         // #1b-lush: render-only foliage density multiplier (showcase/photo scenes).
         const std::string s = GetCommandLineOption(argc, argv, "--foliage-density-scale", "1.0");
@@ -460,6 +463,13 @@ ParseRuntimeScenarioConfig(int argc, char* argv[], const std::filesystem::path& 
     config.persistence_session_dir =
         GetCommandLineOption(argc, argv, "--persistence-session-dir", "");
     config.world_preset = GetCommandLineOption(argc, argv, "--world-preset", "");
+    if (HasCommandLineOption(argc, argv, "--station-manifest")) {
+        config.station_manifest = GetCommandLineOption(argc, argv, "--station-manifest", "");
+        if (!config.farlod_horizon_smoke() || config.station_manifest.empty()) {
+            throw std::invalid_argument(
+                "--station-manifest requires farlod_horizon_smoke and a path");
+        }
+    }
     if (config.perf_lever_timing()) {
         config.world_preset = "flat_lands";
         config.no_ui = true;
@@ -520,10 +530,10 @@ ParseRuntimeScenarioConfig(int argc, char* argv[], const std::filesystem::path& 
         config.weather_visual_smoke() || config.particle_emitter_determinism_smoke() ||
         config.timeofday_sweep_smoke() || config.lod_boundary_oscillation_smoke() ||
         config.lod_seam_arrival_smoke() || config.persistence_roundtrip_smoke() ||
-        config.player_view_smoke() || config.farlod_horizon_smoke() ||
-        config.skinned_mesh_visual_smoke() || config.creature_slice_smoke() ||
-        config.window_mode_stress_smoke() || config.world_visual_sweep() ||
-        config.perf_lever_timing() || config.temporal_audit) {
+        config.storm_reload_smoke() || config.player_view_smoke() ||
+        config.farlod_horizon_smoke() || config.skinned_mesh_visual_smoke() ||
+        config.creature_slice_smoke() || config.window_mode_stress_smoke() ||
+        config.world_visual_sweep() || config.perf_lever_timing() || config.temporal_audit) {
         config.auto_create_world = true;
         config.auto_enter_world = true;
     }

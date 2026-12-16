@@ -1,0 +1,103 @@
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <filesystem>
+#include <map>
+#include <memory>
+#include <stop_token>
+#include <string>
+#include <string_view>
+#include <utility>
+
+#include <nlohmann/json_fwd.hpp>
+
+namespace Luminumbra::World {
+struct WorldgenDependencySnapshot;
+}
+namespace Luminumbra::world {
+struct TerrainPresetLoadResult;
+}
+
+namespace luminumbra::ai {
+
+struct DistantCreatureRules {
+    std::uint32_t coarse_need_rate_ppm = 0;
+    std::uint32_t coarse_travel_m_per_cadence = 0;
+    std::uint16_t promote_distance_m = 512;
+    std::uint32_t lifespan_cadences = 0;
+    std::uint32_t reproduce_cadences = 0;
+    bool operator==(const DistantCreatureRules&) const = default;
+};
+
+struct PopulationLimits {
+    std::size_t max_creatures;
+    std::size_t max_per_species;
+    std::size_t max_per_region;
+};
+
+// Counts belong to one candidate roster. Failed reservations leave it unchanged.
+struct DistantPopulation {
+    std::size_t total = 0;
+    std::map<std::uint16_t, std::size_t> species;
+    std::map<std::pair<std::int32_t, std::int32_t>, std::size_t> regions;
+};
+
+class DistantPolicy {
+public:
+    static constexpr std::string_view kSchema = "luminumbra.distant_policy.v1";
+    static constexpr std::size_t kMaxDocumentBytes = 1024 * 1024;
+    static constexpr std::size_t kMaxSpecies = 256;
+
+    // An authored table is an allowlist. Only an absent document selects the
+    // compiled defaults for every captured species. No inventory admits no IDs.
+    static bool Parse(std::string_view bytes,
+                      const Luminumbra::World::WorldgenDependencySnapshot& inventory,
+                      DistantPolicy& out,
+                      std::string& error);
+    [[nodiscard]] std::string CanonicalBytes() const;
+    [[nodiscard]] const DistantCreatureRules* Find(std::uint16_t species) const;
+    [[nodiscard]] const PopulationLimits& Limits() const {
+        return m_limits;
+    }
+    [[nodiscard]] bool
+    TryAdd(DistantPopulation& counts, std::uint16_t species, std::int32_t x, std::int32_t z) const;
+
+    // Three fixed-width hex digests in policy, species manifest, population order.
+    [[nodiscard]] const std::string& Identity() const {
+        return m_identity;
+    }
+    [[nodiscard]] bool Authored() const {
+        return m_authored;
+    }
+
+    // One read per input. Share the exact registry and dependency manifest with
+    // terrain resolution, and publish no policy or content hash on refusal.
+    static Luminumbra::world::TerrainPresetLoadResult
+    LoadSessionPreset(const nlohmann::json& source,
+                      const std::filesystem::path& data_root,
+                      bool active_regions,
+                      std::shared_ptr<const DistantPolicy>& policy,
+                      const std::stop_token& stop = {});
+
+private:
+    struct Entry {
+        std::string name;
+        DistantCreatureRules rules;
+    };
+    // The game adapter supplies only the identities from the captured table.
+    static std::map<std::string, std::uint16_t>
+    SpeciesIndex(const Luminumbra::World::WorldgenDependencySnapshot& inventory);
+    static DistantPolicy Resolve(const nlohmann::json* document,
+                                 const Luminumbra::World::WorldgenDependencySnapshot& inventory);
+    [[nodiscard]] nlohmann::json Document() const;
+    std::map<std::uint16_t, Entry> m_entries;
+    PopulationLimits m_limits{};
+    std::string m_identity;
+    bool m_authored = false;
+};
+
+// The prefix remains the resolved preset hash. An authored policy extends
+// the existing opaque peer/replay field, leaving Hello pacing fields intact.
+[[nodiscard]] const char* ContentMismatch(std::string_view local, std::string_view peer);
+} // namespace luminumbra::ai

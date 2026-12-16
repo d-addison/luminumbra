@@ -4,6 +4,7 @@
 #include "core/Profiler.h"
 #include "rendering/AttributedGl.h"
 #include "rendering/PerfLeverEnvironment.h"
+#include "rendering/rhi/gl/Resources.h"
 
 #include "../PassShaderLayouts.h" // enumerable ExpectedLayout registry
 #include "../RenderResourceRegistry.h"
@@ -119,12 +120,14 @@ void WaterPass::init_water_fallback_textures(RenderResourceRegistry& registry) {
     caustics.wrap_t = GL_MIRRORED_REPEAT;
     caustics.expected_layout = "color_attachment";
     caustics.debug_label = "water.caustics.texture";
-    m_caustics_texture = registry.create_texture("water_caustics", caustics).id;
+    m_caustics_texture =
+        Rhi::Gl::Resources::name(registry, registry.create_texture("water_caustics", caustics));
 
     FboDesc caustics_fbo;
     caustics_fbo.attachments = {{GL_COLOR_ATTACHMENT0, "water_caustics"}};
     caustics_fbo.debug_label = "water.caustics.fbo";
-    m_caustics_fbo = registry.create_fbo("water_caustics_fbo", caustics_fbo).id;
+    m_caustics_fbo =
+        Rhi::Gl::Resources::name(registry, registry.create_fbo("water_caustics_fbo", caustics_fbo));
     if (m_caustics_fbo == 0) {
         // Match the retired failure path: drop both so consumers fall back to black.
         registry.destroy_owned("water_caustics");

@@ -24,6 +24,7 @@
 #include <memory>
 #include <nlohmann/json.hpp>
 #include <nlohmann/json_fwd.hpp>
+#include <optional>
 #include <string>
 #include <vector>
 // lockstep transport seam (engine-generic; ILockstepTransport +
@@ -113,6 +114,12 @@ bool CarveSphereIntoChunk(Luminumbra::Chunk& chunk, const Luminumbra::Vec3& cent
         }
     }
     return carved;
+}
+
+Persistence::AuthorityCaptureResult CaptureEditedChunks(const WorldStreamingState& restricted,
+                                                        std::optional<std::size_t> cursor) {
+    return Persistence::CaptureAuthorityHashes(
+        restricted, cursor, std::nullopt, {}, {}, Persistence::AuthorityCaptureParts::Chunk);
 }
 
 bool WritePersistencePhaseArtifact(const std::filesystem::path& artifact_dir,
@@ -225,9 +232,13 @@ RunPersistenceRoundtripSavePhase(const RuntimeScenarioConfig& config,
     }
     std::sort(edited_chunk_ids.begin(), edited_chunk_ids.end());
 
-    const Luminumbra::Persistence::WorldSaveService save_service;
-    const std::string world_hash = save_service.world_hash(
-        restricted, game_session->GetWorldSystem()->GetWaterSimWindowCursor());
+    const auto hashes = CaptureEditedChunks(
+        restricted, world_system->CheckedWaterSimWindowCursor(game_session->GetWaterSystem()));
+    if (!hashes.capture) {
+        result.failure_reason = "authority_capture_refused";
+        return result;
+    }
+    const auto& world_hash = hashes.capture->streamed;
 
     Luminumbra::world::WorldStateSaveReport save_report;
     // This scenario runs synchronously on the client host thread, like quit saves.
@@ -364,7 +375,12 @@ RunPersistenceRoundtripLoadPhase(const RuntimeScenarioConfig& config,
         }
         restricted.insert_chunk(chunk);
     }
-    const std::string world_hash = save_service.world_hash(restricted, saved_water_cursor);
+    const auto hashes = CaptureEditedChunks(restricted, saved_water_cursor);
+    if (!hashes.capture) {
+        result.failure_reason = "authority_capture_refused";
+        return result;
+    }
+    const auto& world_hash = hashes.capture->streamed;
 
     const nlohmann::json artifact = {
         {"schema", kPersistencePhaseSchema},

@@ -41,6 +41,10 @@ APPROVAL_HASHES = ('matrix_sha256', 'baseline_sha256', 'limits_sha256',
                    'client_sha256', 'build_manifest_sha256', 'systems_config_sha256')
 
 
+class LimitsApprovalError(ValueError):
+    """The selected limits are outside the owner-reviewed release policy."""
+
+
 def validate_approval(approval, revision):
     """The operator supplies owner-reviewed authority separately from the receipt.
 
@@ -68,18 +72,18 @@ def reviewed_limits(payload, approval, revision, matrix):
     """Only an independently pinned, reviewed production file may supply ceilings."""
     validate_approval(approval, revision)
     if approval['limits_sha256'] != digest(payload):
-        raise ValueError('reviewed limits identity mismatch')
+        raise LimitsApprovalError('reviewed limits identity mismatch')
     limits = decode(payload)
     exact(limits, ('schema', 'status', 'run_kind', 'profile_id', 'baseline_sha256',
                    'matrix_sha256', 'tiers', 'global_caps'), 'far budget limits')
     if (limits['schema'] != LIMITS_SCHEMA or limits['status'] != 'reviewed' or
             limits['run_kind'] != 'production'):
-        raise ValueError('enforcement requires reviewed production limits')
+        raise LimitsApprovalError('enforcement requires reviewed production limits')
     for key in ('profile_id', 'baseline_sha256', 'matrix_sha256'):
         if limits[key] != approval[key]:
-            raise ValueError('reviewed limits differ from approval: ' + key)
+            raise LimitsApprovalError('reviewed limits differ from approval: ' + key)
     if limits['matrix_sha256'] != digest(canonical(matrix)):
-        raise ValueError('reviewed limits require the approved matrix')
+        raise LimitsApprovalError('reviewed limits require the approved matrix')
     tiers = limits['tiers']
     if not isinstance(tiers, list) or len(tiers) != 5:
         raise ValueError('limits require V1 through V5')
@@ -471,10 +475,10 @@ def dependencies(world, cell, root=ROOT, *, require_saved=False):
                 raise ValueError('traversal kind differs from world')
             if world['id'] == 'edited':
                 check_recipe(world, manifest)
-    # The current traversal reports dig/fill, not a committed authority snapshot.
-    # Do not infer an issue #132 commit from a bake-generation counter alone.
-    if require_saved and world['id'] == 'edited':
-        reasons.append('issue #132 commit/all-tier bake evidence contract unavailable')
+            if script_kind(world) in ('cave', 'edit') and 'commit_and_bake' not in manifest:
+                reasons.append('missing measured snapshot commit and all-tier bake')
+    if require_saved and world['content_identity_placeholder']:
+        reasons.append('placeholder world identity')
     return list(dict.fromkeys(reasons))
 
 
@@ -596,17 +600,17 @@ def validate_edits(data, matrix, cell, world):
     workload = data['workload']
     manifest = render_contract.traversal_manifest(workload['script'])
     check_recipe(world, manifest)
-    last_edit = workload['actions'][-1]['tick']
+    checkpoint = workload['checkpoint']
     rows = data['far_budget']['frames']
     if not any(row['timing_frame'] is not None and
-               row['timing_frame'] >= matrix['warmup_frames'] + last_edit and
+               row['timing_frame'] > checkpoint['frame'] and
                row['current_coverage'] for row in rows):
-        raise ValueError('no all-tier coverage after live edits')
+        raise ValueError('no all-tier coverage after committed edits')
     if cell['workload'] != 'settled':
         return None
     count = matrix['measured_frames']
-    if data['frames'] - last_edit < count:
-        raise ValueError('edited settled window must follow the final edit')
+    if data['frames'] - checkpoint['tick'] < count:
+        raise ValueError('edited settled window must follow the final edit and bake')
     pose = world['pose']
     first = data['frame_samples'][-count]['frame']
     for camera, observation, far in zip(workload['camera_samples'][-count:],
@@ -623,8 +627,8 @@ def validate_edits(data, matrix, cell, world):
     return first
 
 
-def evaluate(data, matrix, cell, world, traversal=None, *, calibration=False):
-    """Full render validity and floor, plus binding and far-mode checks."""
+def validate_capture(data, matrix, cell, world, traversal=None, *, calibration=False):
+    """Check fixture, authority and observations independently of performance verdicts."""
     if world['id'] != cell['world']:
         raise ValueError('capture world differs from cell')
     width, height = map(int, cell['display'].split('x'))
@@ -649,6 +653,8 @@ def evaluate(data, matrix, cell, world, traversal=None, *, calibration=False):
             tod=0.04, fov=qualification.EXPECTED_FOV, qualified_renderer=matrix['renderer'],
             traversal=None, require_geometry=True, require_settled=True, require_camera_chunk=True,
             require_controller=False, require_distinct_controller=False, ladder_baseline=True))
+    if expected['kind'] in ('cave', 'edit') and 'checkpoint' not in data['workload']:
+        raise ValueError('missing measured checkpoint')
     session = validate_authority(data, calibration=calibration)
     settled_start = None
     if world['id'] == 'edited':
@@ -656,9 +662,11 @@ def evaluate(data, matrix, cell, world, traversal=None, *, calibration=False):
             raise ValueError('far budget evidence is missing')
         settled_start = validate_edits(data, matrix, cell, world)
     metrics = measurements(data, settled_start=settled_start)
+    if expected['kind'] in ('cave', 'edit'):
+        metrics['checkpoint'] = data['workload']['checkpoint']
     if world['id'] == 'edited':
         actions = data['workload']['actions']
-        metrics['edits'] = dict(scope='live', actions=len(actions), last_tick=actions[-1]['tick'],
+        metrics['edits'] = dict(scope='committed', actions=len(actions), last_tick=actions[-1]['tick'],
                                 settled_start_frame=settled_start)
     if metrics['phases']['cold_or_settling'] is None:
         raise ValueError('cold/settling phase is missing')
@@ -674,6 +682,11 @@ def evaluate(data, matrix, cell, world, traversal=None, *, calibration=False):
             # The pool peak can lag an independently sampled allocation.
             if memory['cpu_bytes'] + memory['gpu_bytes'] != memory['total_bytes']:
                 raise ValueError('tier memory components do not reconcile')
+    return metrics, settled_start
+
+
+def evaluate(data, matrix, cell, world, traversal=None, *, calibration=False):
+    metrics, settled_start = validate_capture(data, matrix, cell, world, traversal, calibration=calibration)
     if settled_start is not None:
         samples = data['frame_samples'][-matrix['measured_frames']:]
         wall = distribution([row['frame_wall_ms'] for row in samples], 'ms')
@@ -711,7 +724,7 @@ def review(index):
         verdict = cell.get('verdict')
         p99 = None if verdict is None else verdict['floor']['p99_ms']
         lines.append(f"| {cell['id']} | {cell['state']} | {cell.get('capture_sha256') or 'unavailable'} | {p99 if p99 is not None else 'unavailable'} | {peak if peak is not None else 'unavailable'} | {first if first is not None else 'unavailable'} |")
-    lines += ['', 'Edits use live terrain. Headless v4 timing cannot qualify the native render floor.', '']
+    lines += ['', 'Scripted edits require committed terrain and a V1–V5 bake. Headless v4 timing cannot qualify the native render floor.', '']
     if index['state'] == 'complete':
         lines += ['## Observed maxima across both phases', '',
                   '| Tier | Resident bytes | Build attempts | Upload attempts | Attempted upload bytes |',

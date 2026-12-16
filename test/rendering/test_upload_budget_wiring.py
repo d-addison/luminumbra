@@ -67,8 +67,8 @@ class UploadBudgetWiring(unittest.TestCase):
         for field in ("crest", "foot", "sheet_draws", "frame_sheet_draws", "live_factor",
                       "session_ticked", "finite_hydrology", "crest_grid", "generated_depth_m"):
             self.assertIn('"' + field + '"', survey)
-        self.assertIn('{"session_ticked", false}', survey)
-        self.assertIn("session was not ticked", survey)
+        self.assertIn('{"session_ticked", true}', survey)
+        self.assertNotIn("session was not ticked", survey)
         self.assertIn("SceneSurveyWaterfall {}", survey)
         self.assertLess(survey.index("if (!settle_uploads("),
                         survey.index("pipeline.waterfall_sheet_diagnostic(site_index)"))
@@ -106,10 +106,16 @@ class UploadBudgetWiring(unittest.TestCase):
                           "SceneSurveyWaterfall {}", "ScanFrame("):
             self.assertLess(target.index(guard) + len(guard), target.index(operation), operation)
 
-    def test_waterfall_survey_depth_probe_labels_the_unticked_session(self):
+    def test_survey_ticks_at_the_feature_once_before_presentation_and_samples_local_cells(self):
         survey = read(RENDERING / "SceneSurvey.cpp")
-        self.assertEqual(survey.count("session was not ticked"), 1)
-        self.assertIn('{"session_ticked", false}', survey)
+        target = compact(body(survey, "for (const SurveyTarget& t : targets)"))
+        self.assertEqual(target.count("AdvanceSurveyWater("), 1)
+        self.assertIn("if (!AdvanceSurveyWater(session, ", target)
+        self.assertLess(target.index("AdvanceSurveyWater("), target.index("pipeline.render_frame("))
+        self.assertNotIn("TickSimulation(", target)
+        for field in ("depth_mm", "upstream_mm", "downstream_mm", "foot_mm", "session_ticks"):
+            self.assertIn('"' + field + '"', target)
+        self.assertNotIn("debug_max_water_depth_mm", target)
 
     def test_waterfall_submission_counters_cover_shipping_and_capture(self):
         source = read(RENDERING / "passes/WaterfallPass.cpp")
@@ -247,8 +253,8 @@ class UploadBudgetWiring(unittest.TestCase):
         self.assertIn("if (site.terrain_anchors_known == 1)", live)
         self.assertIn("for (const auto& anchor : site.terrain_anchors)", live)
         self.assertIn(guard, live)
-        self.assertLess(live.index(guard), live.index("debug_water_grid_at("))
-        self.assertNotIn("GetTerrainHeightAt(", live[:live.index("debug_water_grid_at(")])
+        self.assertLess(live.index(guard), live.index("LiveWaterCellAt("))
+        self.assertNotIn("GetTerrainHeightAt(", live[:live.index("LiveWaterCellAt(")])
         detect_source = read(ROOT / "src/luminumbra_common/world/WaterfallSites.cpp")
         detect = compact(body(detect_source, "std::vector<WaterfallSite> DetectWaterfalls("))
         self.assertIn("site.terrain_anchors = std::array{", detect)
@@ -273,7 +279,7 @@ class UploadBudgetWiring(unittest.TestCase):
         self.assertEqual(source.count("Rendering::LiveWaterFactorAt("), 1)
         self.assertIn("for (std::size_t i = 0; i < m_sheet_sites.size(); ++i)", update)
         self.assertIn("m_live_factors[i] = std::isfinite(live) ? std::clamp(live, 0.0f, 1.0f) : 0.0f;", update)
-        self.assertIn("particle_pass->set_waterfall_live_factors(m_live_factors);", update)
+        self.assertIn("particle_pass->set_waterfall_live_factors(m_live_factors, offsets);", update)
         for allocation in ("push_back", "resize", "reserve", "assign", "new "):
             self.assertNotIn(allocation, update)
         prepare = body(self.pipeline, "void RenderPipeline::prepare_frame(")
@@ -295,6 +301,8 @@ class UploadBudgetWiring(unittest.TestCase):
         self.assertNotIn("m_particles", scale)
         spawn = compact(body(particles, "void ParticlePass::spawn_from_emitter("))
         self.assertIn("emitter.data.spawn_rate * emitter.spawn_scale", spawn)
+        self.assertIn("origin.y += emitter.landing_offset_y;", spawn)
+        self.assertIn("sheet_uniforms(i).foot_y - m_sheet_sites[i].foot.y", update)
 
     def test_waterfall_roar_consumes_live_selection_gain_and_repositions_on_handoff(self):
         audio = read(ROOT / "src/luminumbra_client/app/FrameAudio.cpp")
@@ -3098,7 +3106,7 @@ class UploadBudgetWiring(unittest.TestCase):
             r'|glGetError\(\)\s*==\s*GL_NO_ERROR\)\s*\{?\s*break;')
         infrastructure = {
             'src/luminumbra_client/core/HardwareInfo.cpp': 1,
-            'src/luminumbra_client/rendering/RenderResourceRegistry.cpp': 2,
+            'src/luminumbra_client/rendering/rhi/gl/ResourceStorage.cpp': 2,
             'src/luminumbra_client/rendering/passes/ChunkGeometryPool.cpp': 2,
             'src/luminumbra_client/ui/gl3/RmlUi_Renderer_GL3.cpp': 1,
         }
@@ -3177,7 +3185,7 @@ class UploadBudgetWiring(unittest.TestCase):
             self.assertLess(check, capture.index("std::filesystem::create_directories("))
         resize = body(self.pipeline, "bool RenderPipeline::resize_graphics_targets(")
         self.assertIn("m_render_registry.replace_targets(", resize)
-        registry = read(RENDERING / "RenderResourceRegistry.cpp")
+        registry = read(RENDERING / "rhi/gl/ResourceStorage.cpp")
         allocation = body(registry, "bool allocate_texture_storage(")
         self.assertIn("while (glGetError() != GL_NO_ERROR)", allocation)
 
@@ -3308,14 +3316,20 @@ class SkyLutContinuity(unittest.TestCase):
             self.assertNotRegex(entry, r"\b(?:while|for)\s*\(")
             self.assertNotIn("std::this_thread", entry)
         for entry in (submit, dispatch):
-            for publication in ("glTexSubImage2D", "update_texture(",
+            for publication in ("glTexSubImage2D", "update_texture(", "upload_sky_view_from_gpu(",
                                 "reduce_sky_view_ambient(", "m_sky_ambient =",
                                 "m_skyview_sun_dir ="):
                 self.assertNotIn(publication, entry)
         timeout = adopt.index("if (status == GL_TIMEOUT_EXPIRED)")
         failure = adopt.index("if (status != GL_ALREADY_SIGNALED")
         copy = adopt.index("std::memcpy(")
-        upload = adopt.index("update_texture(")
+        gpu_upload_call = "upload_sky_view_from_gpu(m_skyview_ssbo, m_skyview_tex);"
+        self.assertIn(gpu_upload_call, adopt)
+        upload = adopt.index(gpu_upload_call)
+        gpu_upload = compact(body(self.source, "void upload_sky_view_from_gpu("))
+        self.assertIn("glBindBuffer(GL_PIXEL_UNPACK_BUFFER, ssbo);", gpu_upload)
+        self.assertIn("GL_RGB, GL_FLOAT, nullptr);", gpu_upload)
+        self.assertIn("glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);", gpu_upload)
         reduce = adopt.index("reduce_sky_view_ambient(m_deferred_sun)")
         self.assertLess(timeout, failure)
         self.assertLess(failure, copy)
@@ -3807,18 +3821,41 @@ class SkyAppearanceWiring(unittest.TestCase):
         dust = compact(body(shader, "if (isAmbientMote)"))
         self.assertIn("sceneDepthRaw > 0.0 ? 1.0 : 0.0", dust)
         self.assertIn("1.0 - smoothstep(4.0, 24.0, fs_in.distanceToCamera)", dust)
-        self.assertIn("finalColor.rgb *= clamp(lit, vec3(0.0), vec3(1.0));", dust)
-        self.assertIn("finalColor.a *= shape * softFade * skyFade * distanceFade;", dust)
+        self.assertIn("float scatter = clamp(dot(lit, vec3(0.2126, 0.7152, 0.0722)), 0.0, 1.0);",
+                      dust)
+        self.assertIn("finalColor.a *= shape * softFade * skyFade * distanceFade * scatter;", dust)
+        # Dust scales the scene behind it and never adds light of its own.
+        self.assertNotIn("finalColor.rgb", dust)
         self.assertNotIn("+=", dust)
         self.assertIn("else if (isRain || isSnow)", shader)
-        native = body(read(ROOT / "test/rendering/render_smoke_test.cpp"),
-                      "TEST(RenderSmokeTest, ReversedDepthSoftParticlesFadeAgainstGeometry)")
+        self.assertIn(compact("""
+            finalColor = isAmbientMote ? vec4(0.0, 0.0, 0.0, -finalColor.a)
+                                       : vec4(finalColor.rgb * finalColor.a,
+                                              u_alphaBlendBatch != 0 ? finalColor.a : 0.0);
+            FragColor = finalColor;
+        """), compact(shader))
+        particle_pass = read(ROOT / "src/luminumbra_client/rendering/passes/ParticlePass.cpp")
+        blend = compact(body(particle_pass, "void ParticlePass::apply_blend_state()"))
+        self.assertIn("glBlendFuncSeparate(GL_ONE, GL_ONE_MINUS_SRC_ALPHA, GL_ZERO, GL_ONE);",
+                      blend)
+        self.assertIn('draw_shader->setInt("u_alphaBlendBatch", any_alpha ? 1 : 0);', particle_pass)
+        self.assertEqual(particle_pass.count("glBlendFunc"), 1)
+        smoke = read(ROOT / "test/rendering/render_smoke_test.cpp")
+        native = body(smoke, "TEST(RenderSmokeTest, ReversedDepthSoftParticlesFadeAgainstGeometry)")
         for assertion in ("EXPECT_FLOAT_EQ(alpha(0), 0.0f)",
                           "EXPECT_FLOAT_EQ(alpha(32), 0.0f)",
-                          "EXPECT_NEAR(alpha(3000), 1.0f", "EXPECT_NEAR(alpha(32), 0.5f",
-                          "EXPECT_NEAR(probe.draw()[16].r, 0.25f",
+                          "EXPECT_NEAR(-alpha(3000), 1.0f", "EXPECT_NEAR(-alpha(32), 0.5f",
+                          "EXPECT_EQ(probe.draw()[16].r, 0.0f)",
                           "for (GLuint layer : {0u, 1u, 2u, 3u, 4u, 65535u})"):
             self.assertIn(assertion, native)
+        specks = body(smoke, "TEST(RenderSmokeTest, AmbientDustNeverFormsBrightSpecksOverGround)")
+        for assertion in ("ParticlePass::apply_blend_state();",
+                          "glVertexAttrib4f(2, 1.0f, 0.98f, 0.88f, 0.42f);",
+                          "for (const float background : {0.135f, 0.435f})",
+                          "const auto report = AnalyzeFrameHealth(kSize, kSize, rgb8);",
+                          "EXPECT_EQ(report.defects.bright_speck_count, 0u)",
+                          "EXPECT_LE(brightest, background * 1.5f)"):
+            self.assertIn(assertion, specks)
 
     def test_star_cell_hash_mixes_all_coordinates_without_lattice_repetition(self):
         shader = read(ROOT / "res/shaders/skybox.frag")
@@ -4081,8 +4118,8 @@ class NightLightingSourceTests(unittest.TestCase):
 
 class UniformCacheWiring(unittest.TestCase):
     def test_location_hit_has_one_container_lookup_and_misses_remain_cached(self):
-        source = read(RENDERING / "Shader.cpp")
-        lookup = body(source, "GLint Shader::getUniformLocation(")
+        source = read(RENDERING / "rhi/gl/Program.cpp")
+        lookup = body(source, "GLint getUniformLocation(")
         # Container access is the work oracle; glGetUniformLocation alone cannot
         # distinguish the old double-probe hit from the retained-iterator hit.
         self.assertEqual(lookup.count("m_uniformLocationCache.find("), 1)
@@ -4090,7 +4127,12 @@ class UniformCacheWiring(unittest.TestCase):
         self.assertRegex(lookup, r"return\s+\w+->second\s*;")
         self.assertEqual(lookup.count("glGetUniformLocation("), 1)
         self.assertRegex(lookup, r"m_uniformLocationCache\.(?:try_)?emplace\(std::move\(owned_name\), location\)")
-        self.assertIn("m_uniformLocationCache.clear();", body(source, "bool Shader::Reload("))
+        # Each linked generation owns its cache. A failed candidate cannot clear it.
+        self.assertIn("m_uniformLocationCache", body(source, "struct LinkedProgram"))
+        self.assertIn("m_entries[index].reset()", body(source, "void release(ProgramHandle"))
+        reload = body(read(RENDERING / "Shader.cpp"), "bool Shader::Reload(")
+        self.assertLess(reload.index("ValidateReflectedLayout("),
+                        reload.index("m_program = std::move(candidate);"))
         gbuffer = read(RENDERING / "passes/GBufferPass.cpp")
         for key in ("candidatePath", "basePath", "mesh_info.meshPath"):
             self.assertNotRegex(gbuffer, r"m_(?:skinnedMeshCache|meshCache)\s*\[\s*"
@@ -4118,10 +4160,13 @@ class UniformCacheWiring(unittest.TestCase):
         # generation: no per-element names, no per-frame name strings.
         self.assertNotIn("std::to_string(", ssao)
         self.assertNotIn("m_sample_names", ssao)
-        self.assertIn("ResolvePassUniformLocations( m_sample_location, *m_ssao.ssaoShader,", compact(ssao))
-        self.assertIn("m_sample_location.Reset();", body(ssao, "void SsaoPass::init_shaders("))
-        self.assertIn("m_sample_location.Reset();", body(ssao, "void SsaoPass::reset_shaders("))
-        self.assertEqual(ssao.count("glUniform3fv("), 1)
+        self.assertEqual(ssao.count('"u_samples[0]"'), 1)
+        self.assertIn("std::span<const Vec3>", ssao)
+        uniforms = read(RENDERING / "rhi/gl/Program.cpp")
+        upload = body(uniforms, "std::span<const Vec3> values)")
+        self.assertIn("registry().find(program)", upload)
+        self.assertIn("linked->getUniformLocation(name)", upload)
+        self.assertEqual(upload.count("glUniform3fv("), 1)
 
 
 class AerialIlluminationTests(unittest.TestCase):
