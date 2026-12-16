@@ -233,21 +233,19 @@ class HeaderSmokeTests(unittest.TestCase):
         database.write_text(json.dumps(command), encoding="utf-8")
         return root, database
 
-    def test_smoke_borrows_compile_command_and_measures_both_filters(self):
+    def test_smoke_borrows_compile_command_and_checks_the_shipped_filter(self):
         for command in ({"arguments": ["clang++", "-c", "original.cpp"]},
                         {"command": "clang++ -c original.cpp"}):
             with self.subTest(command=command), tempfile.TemporaryDirectory(prefix="tidy-budget-") as directory:
                 root, database = self.smoke_fixture(directory, [
                     {"directory": directory, "file": "original.cpp", **command}])
-                current = subprocess.CompletedProcess([], 0, "", "1 warning suppressed\n")
-                candidate = subprocess.CompletedProcess([], 1,
+                diagnostic = subprocess.CompletedProcess([], 1,
                     "use nullptr [modernize-use-nullptr,-warnings-as-errors]\n", "")
-                with patch.object(MODULE.subprocess, "run", side_effect=[current, candidate]) as run, \
+                with patch.object(MODULE.subprocess, "run", return_value=diagnostic) as run, \
                         redirect_stdout(io.StringIO()) as output:
                     MODULE.header_smoke(root, database)
-                self.assertEqual(run.call_count, 2)
-                self.assertIn("current: exit=0; modernize-use-nullptr=0", output.getvalue())
-                self.assertIn("candidate: exit=1; modernize-use-nullptr=1", output.getvalue())
+                self.assertEqual(run.call_count, 1)
+                self.assertIn("exit=1; modernize-use-nullptr=1", output.getvalue())
                 config = json.loads(next(arg[len("--config="):] for arg in run.call_args.args[0]
                                          if arg.startswith("--config=")))
                 self.assertIsNotNone(re.search(config["HeaderFilterRegex"],
@@ -261,7 +259,7 @@ class HeaderSmokeTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     MODULE.header_smoke(root, database)
         for old, new in (("gate_config='", "other_config='"),
-                         ('"HeaderFilterRegex": "^(src|include|test)/"', '"DifferentOption": ""')):
+                         ('"HeaderFilterRegex"', '"DifferentOption"')):
             with self.subTest(old=old), tempfile.TemporaryDirectory(prefix="tidy-budget-") as directory:
                 root, database = self.smoke_fixture(directory, [
                     {"directory": directory, "file": "x", "arguments": ["clang++", "x"]}])
@@ -278,9 +276,8 @@ class HeaderSmokeTests(unittest.TestCase):
                     tempfile.TemporaryDirectory(prefix="tidy-budget-") as directory:
                 root, database = self.smoke_fixture(directory, [
                     {"directory": directory, "file": "x", "arguments": ["clang++", "x"]}])
-                with patch.object(MODULE.subprocess, "run", side_effect=[
-                        subprocess.CompletedProcess([], 0, "", ""),
-                        subprocess.CompletedProcess([], code, output, "")]), \
+                with patch.object(MODULE.subprocess, "run", return_value=
+                        subprocess.CompletedProcess([], code, output, "")), \
                         redirect_stdout(io.StringIO()), self.assertRaises(ValueError):
                     MODULE.header_smoke(root, database)
 

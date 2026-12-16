@@ -65,8 +65,6 @@ GAME_PATTERNS = (
 INCLUDE_ROOTS = ("src", "src/luminumbra_client", "src/luminumbra_common", "include")
 DIRECTIVE = re.compile(r'^[^\S\n]*(?:#|%:)[^\S\n]*include\b([^\n]*)', re.MULTILINE)
 LITERAL = re.compile(r'\s*(?:"([^"\n]+)"|<([^>\n]+)>)\s*')
-# RmlUi's external custom GL loader is the sole existing computed include.
-EXTERNAL_INCLUDE = ("src/luminumbra_client/ui/gl3/RmlUi_Renderer_GL3.cpp", "RMLUI_GL3_CUSTOM_LOADER")
 
 
 def game_owned(path):
@@ -86,7 +84,7 @@ def include_names(path, source):
         literal = LITERAL.fullmatch(operand)
         if literal:
             yield literal[1] or literal[2], literal[1] is not None
-        elif (path, operand) != EXTERNAL_INCLUDE:
+        else:
             raise ValueError(f"unsupported include in {path}: {operand}")
 
 
@@ -316,7 +314,9 @@ class EngineGameBoundary(unittest.TestCase):
         for operand in ('GAME_HEADER', '"unfinished', '<unfinished', '"good.h" extra', ''):
             with self.subTest(operand=operand), self.assertRaisesRegex(ValueError, "unsupported include"):
                 list(include_names("src/Service.cpp", '#include ' + operand))
-        self.assertEqual(list(include_names(EXTERNAL_INCLUDE[0], '#include ' + EXTERNAL_INCLUDE[1])), [])
+        with self.assertRaisesRegex(ValueError, "unsupported include"):
+            list(include_names("src/luminumbra_client/ui/gl3/RmlUi_Renderer_GL3.cpp",
+                               "#include RMLUI_GL3_CUSTOM_LOADER"))
         for name in ('/absolute.h', 'C:/game/header.h', '../../../../outside.h',
                      'luminumbra_common/game/Missing.h'):
             with self.subTest(name=name), self.assertRaises(ValueError):

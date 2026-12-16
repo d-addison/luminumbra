@@ -110,6 +110,59 @@ def shaded_scene(shadow_rgb, seed=6, count=6):
     return np.clip(a, 0, 255)
 
 
+def with_water_triangles(a, count=24, leg=10, colour=(64, 150, 140)):
+    """A regular checker of grid-sized right triangles (half of every water quad drawn)."""
+    a = a.copy()
+    per_row = 8
+    for i in range(count):
+        x0 = 40 + (i % per_row)*2*leg
+        y0 = HORIZON + 30 + (i // per_row)*2*leg
+        triangle(a, [(x0, y0), (x0 + leg, y0 + leg), (x0, y0 + leg)], colour)
+    return a
+
+
+def with_white_plate(a, noise=0.0, seed=7, top=170, bottom=250):
+    """An opaque, flat-shaded white trapezoid in the ground (the plunge-pool card)."""
+    a = a.copy()
+    rng = np.random.default_rng(seed)
+    y, x = np.mgrid[:a.shape[0], :a.shape[1]]
+    grow = (y - top)/(bottom - top)
+    inside = (y >= top) & (y <= bottom) & (np.abs(x - W/2) <= 60 + 40*grow)
+    plate = np.array([233.0, 240.0, 242.0]) + rng.normal(0, noise, (H, W, 1))
+    a[inside] = np.clip(plate, 0, 255)[inside]
+    return a
+
+
+def grass_scene(seed=8):
+    """A clean frame whose ground is dark, textured grass (the waterfall-site slopes)."""
+    rng = np.random.default_rng(seed)
+    a = clean_scene(seed, sun_ground=(70, 96, 52))
+    a[HORIZON:] += rng.normal(0, 6.0, (H - HORIZON, W, 3))
+    return np.clip(a, 0, 255)
+
+
+def with_grass_blotches(a, count=12, seed=9, colour=(222, 216, 196), size=(5, 8)):
+    """Blown-out warm-white GGX highlights scattered over the grass."""
+    a = a.copy()
+    rng = np.random.default_rng(seed)
+    for _ in range(count):
+        cy = int(rng.integers(HORIZON + 20, H - 20))
+        cx = int(rng.integers(20, W - 20))
+        disc(a, cy, cx, size[0], size[1], colour)
+    return a
+
+
+def with_bed_gaps(a, count=12, colour=(150, 96, 74), water=(64, 150, 140)):
+    """A teal water sheet with red-brown bed patches showing through holes in it."""
+    a = a.copy()
+    disc(a, 205, 240, 50, 190, water)
+    for i in range(count):
+        x0 = 100 + (i % 6)*48
+        y0 = 180 + (i // 6)*30
+        triangle(a, [(x0, y0), (x0 + 16, y0 + 16), (x0, y0 + 16)], colour)
+    return a
+
+
 def flags(a, **kw):
     return fd.analyze_frame_defects(a, **kw)["flags"]
 
@@ -357,9 +410,182 @@ class CanopyShadowTests(unittest.TestCase):
         self.assertNotIn("CANOPY_SHADOW_ORANGE", flags(warm, sun_elevation=45.0, weather="storm"))
 
 
+class WaterTriangleCheckerTests(unittest.TestCase):
+    def test_red_on_a_triangle_checker(self):
+        r = fd.analyze_frame_defects(with_water_triangles(clean_scene()))
+        self.assertIn("WATER_TRIANGLE_CHECKER", r["flags"])
+        tri = r["metrics"]["water_triangles"]
+        self.assertGreaterEqual(tri["triangles"], 20)
+        self.assertGreaterEqual(tri["per_megapixel"], 2*fd.THRESHOLDS["tri_flag_per_megapixel"])
+        brown = with_water_triangles(clean_scene(), colour=(120, 85, 80))
+        self.assertIn("WATER_TRIANGLE_CHECKER", flags(brown))
+
+    def test_quiet_on_clean_frame_and_hard_negatives(self):
+        self.assertNotIn("WATER_TRIANGLE_CHECKER", flags(clean_scene()))
+        # A few triangles are geometry, not a checker.
+        self.assertNotIn("WATER_TRIANGLE_CHECKER", flags(with_water_triangles(clean_scene(), count=3)))
+        # One large lake with a curved shore is ordinary water.
+        lake = clean_scene()
+        disc(lake, 200, 240, 40, 160, (64, 150, 140))
+        self.assertNotIn("WATER_TRIANGLE_CHECKER", flags(lake))
+        # Squares are not triangles: a tiled pattern is not the half-quad defect.
+        tiles = clean_scene()
+        for i in range(24):
+            x0, y0 = 40 + (i % 8)*20, HORIZON + 30 + (i // 8)*20
+            tiles[y0:y0 + 10, x0:x0 + 10] = (64, 150, 140)
+        self.assertNotIn("WATER_TRIANGLE_CHECKER", flags(tiles))
+
+
+class FlatWhitePlateTests(unittest.TestCase):
+    def test_red_on_an_opaque_white_card(self):
+        r = fd.analyze_frame_defects(with_white_plate(clean_scene()))
+        self.assertIn("FLAT_WHITE_PLATE", r["flags"])
+        plate = r["metrics"]["flat_white_plate"]["plates"][0]
+        self.assertGreaterEqual(plate["solidity"], 0.95)
+        self.assertLessEqual(plate["luma_std"], 0.01)
+        x0, y0, x1, y1 = plate["bbox"]
+        self.assertLessEqual(abs(y0 - 171), 2)
+        self.assertLessEqual(abs(y1 - 249), 2)
+
+    def test_quiet_on_ragged_foam_sky_and_clean_frame(self):
+        self.assertNotIn("FLAT_WHITE_PLATE", flags(clean_scene()))
+        # Shaded, broken-up foam is not a card.
+        self.assertNotIn("FLAT_WHITE_PLATE", flags(with_white_plate(clean_scene(), noise=18.0)))
+        # A pale overcast band high in the frame is sky.
+        sky = clean_scene()
+        sky[10:70] = (236, 240, 242)
+        self.assertNotIn("FLAT_WHITE_PLATE", flags(sky))
+        # Pale green-white horizon haze is not neutral white.
+        haze = with_white_plate(clean_scene())
+        haze[170:251] = np.where(haze[170:251] > 200, np.array([200.0, 227.0, 203.0]), haze[170:251])
+        self.assertNotIn("FLAT_WHITE_PLATE", flags(haze))
+        # The bright horizon glow is a full-width strip, not a card.
+        glow = clean_scene()
+        glow[HORIZON - 4:HORIZON + 8] = (238, 240, 240)
+        self.assertNotIn("FLAT_WHITE_PLATE", flags(glow))
+        # Small white objects are below the area floor.
+        small = clean_scene()
+        small[200:210, 200:220] = (236, 240, 242)
+        self.assertNotIn("FLAT_WHITE_PLATE", flags(small))
+
+
+class GrassSpecularBlotchTests(unittest.TestCase):
+    def test_red_on_white_blotches_in_grass(self):
+        r = fd.analyze_frame_defects(with_grass_blotches(grass_scene()))
+        self.assertIn("GRASS_SPECULAR_BLOTCH", r["flags"])
+        m = r["metrics"]["grass_specular_blotch"]
+        self.assertGreaterEqual(m["blotches"], 10)
+        self.assertGreaterEqual(m["fraction"], 2*fd.THRESHOLDS["blotch_flag_fraction"])
+        # Headroom: a third of the blotches still flags.
+        self.assertIn("GRASS_SPECULAR_BLOTCH", flags(with_grass_blotches(grass_scene(), count=5)))
+
+    def test_quiet_on_matte_grass_and_hard_negatives(self):
+        self.assertNotIn("GRASS_SPECULAR_BLOTCH", flags(grass_scene()))
+        self.assertNotIn("GRASS_SPECULAR_BLOTCH", flags(clean_scene()))
+        # Sunlit but matte grass is green, not white.
+        lit = with_grass_blotches(grass_scene(), colour=(150, 190, 90))
+        self.assertNotIn("GRASS_SPECULAR_BLOTCH", flags(lit))
+        # Blue-white foam or snow patches beside grass are not grass highlights.
+        foam = with_grass_blotches(grass_scene(), colour=(225, 235, 245))
+        self.assertNotIn("GRASS_SPECULAR_BLOTCH", flags(foam))
+        # Yellow sand is saturated.
+        sand = with_grass_blotches(grass_scene(), colour=(225, 200, 130))
+        self.assertNotIn("GRASS_SPECULAR_BLOTCH", flags(sand))
+        # Mint foam on thin water over grass is greener than it is red.
+        mint = with_grass_blotches(grass_scene(), colour=(160, 182, 158))
+        self.assertNotIn("GRASS_SPECULAR_BLOTCH", flags(mint))
+        # Two glints are below the count.
+        self.assertNotIn("GRASS_SPECULAR_BLOTCH", flags(with_grass_blotches(grass_scene(), count=2)))
+        # White blobs on bare grey rock are not in vegetation.
+        rock = grass_scene()
+        rock[HORIZON:] = np.clip(np.array([110.0, 110.0, 108.0])
+                                 + np.random.default_rng(3).normal(0, 6.0, (H - HORIZON, W, 3)), 0, 255)
+        self.assertNotIn("GRASS_SPECULAR_BLOTCH", flags(with_grass_blotches(rock)))
+
+
+class WaterBedGapTests(unittest.TestCase):
+    def test_red_on_bed_showing_through_the_water(self):
+        r = fd.analyze_frame_defects(with_bed_gaps(clean_scene()))
+        self.assertIn("WATER_BED_GAP", r["flags"])
+        gap = r["metrics"]["water_bed_gap"]
+        self.assertGreaterEqual(gap["gaps"], 10)
+        self.assertGreaterEqual(gap["fraction"], 2*fd.THRESHOLDS["bed_flag_fraction"])
+
+    def test_quiet_on_clean_water_banks_and_sand_under_sky(self):
+        self.assertNotIn("WATER_BED_GAP", flags(clean_scene()))
+        lake = clean_scene()
+        disc(lake, 205, 240, 50, 190, (64, 150, 140))
+        self.assertNotIn("WATER_BED_GAP", flags(lake))
+        # A single hole is a rock or a log, not a broken sheet.
+        self.assertNotIn("WATER_BED_GAP", flags(with_bed_gaps(clean_scene(), count=1)))
+        # A red-brown bank beside the water has land around most of it.
+        bank = lake.copy()
+        bank[150:250, 10:40] = (150, 96, 74)
+        self.assertNotIn("WATER_BED_GAP", flags(bank))
+        # Sand dunes under a pale cyan sky: the sky is not water.
+        dunes = clean_scene(sun_ground=(190, 150, 90))
+        for cx in (80, 200, 320, 440):
+            disc(dunes, HORIZON - 4, cx, 10, 30, (190, 150, 90))
+        self.assertNotIn("WATER_BED_GAP", flags(dunes))
+
+
+class WaterfallSiteCaptureTests(unittest.TestCase):
+    """Native WaterfallSiteSheetGl frames (sites 13 and 18, 320x180, issue #2543).
+
+    The before frames carry the stepped water checker (flat per-cell treads with
+    open risers, so the red-brown bed shows through as triangles), the opaque
+    white sheet/pool cards and the glossy grass highlights; the after frames are
+    the same camera and time with the fix. The "nowater" frames hide the water layer:
+    at site 18 the grass highlights sit under the water sheet, whose thin-water
+    foam is the same brightness, so only the water-free frame shows them bare.
+    """
+
+    def test_red_on_the_before_frames(self):
+        for name in ("waterfall_site13_before.png", "waterfall_site18_before.png"):
+            with self.subTest(name=name):
+                r = fd.analyze_frame_defects(RealCaptureTests.load(name), weather="clear")
+                self.assertIn("WATER_TRIANGLE_CHECKER", r["flags"])
+                self.assertIn("FLAT_WHITE_PLATE", r["flags"])
+                self.assertIn("WATER_BED_GAP", r["flags"])
+        r = fd.analyze_frame_defects(RealCaptureTests.load("waterfall_site13_before.png"),
+                                     weather="clear")
+        self.assertIn("GRASS_SPECULAR_BLOTCH", r["flags"])
+        for name in ("waterfall_site13_nowater_before.png", "waterfall_site18_nowater_before.png"):
+            with self.subTest(name=name):
+                r = fd.analyze_frame_defects(RealCaptureTests.load(name), weather="clear")
+                self.assertIn("GRASS_SPECULAR_BLOTCH", r["flags"])
+
+    def test_quiet_on_the_after_frames(self):
+        for name in ("waterfall_site13_after.png", "waterfall_site18_after.png",
+                     "waterfall_site13_nowater_after.png", "waterfall_site18_nowater_after.png"):
+            with self.subTest(name=name):
+                r = fd.analyze_frame_defects(RealCaptureTests.load(name), weather="clear")
+                self.assertNotIn("WATER_TRIANGLE_CHECKER", r["flags"])
+                self.assertNotIn("FLAT_WHITE_PLATE", r["flags"])
+                self.assertNotIn("GRASS_SPECULAR_BLOTCH", r["flags"])
+                if "site18_after" not in name:
+                    self.assertNotIn("WATER_BED_GAP", r["flags"])
+
+    def test_site18_keeps_only_the_step_beyond_the_weld(self):
+        # The one gap left at site 18 is the river's near edge, where it stands
+        # 3.5-4 m above sea-level water on the same bed: taller than the weld
+        # step, so it stays a hard step. It must stay a thin strip at the frame
+        # bottom, under a third of the gap area the before frame showed.
+        def gap(name):
+            return fd.analyze_frame_defects(RealCaptureTests.load(name),
+                                            weather="clear")["metrics"]["water_bed_gap"]
+        before, after = gap("waterfall_site18_before.png"), gap("waterfall_site18_after.png")
+        self.assertLess(after["fraction"], before["fraction"] / 3.0)
+        for box in after["largest"]:
+            self.assertGreaterEqual(box["bbox"][1], 160)
+
+
 class PlumbingTests(unittest.TestCase):
     def test_flag_names_are_declared(self):
-        every = (with_edge_wedge(with_specks(clean_scene())),)
+        every = (with_edge_wedge(with_specks(clean_scene())),
+                 with_white_plate(with_water_triangles(clean_scene())),
+                 with_grass_blotches(grass_scene()),
+                 with_bed_gaps(clean_scene()))
         for a in every:
             for flag in flags(a, sun_elevation=3.0):
                 self.assertIn(flag, fd.FLAGS)

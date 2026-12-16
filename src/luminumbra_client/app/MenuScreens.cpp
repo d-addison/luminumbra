@@ -132,88 +132,18 @@ bool WriteUiScreenshot(const std::filesystem::path& shot,
 }
 } // namespace
 
-MenuSceneImage::~MenuSceneImage() {
-    release_scene_image();
-}
+MenuSceneImage::~MenuSceneImage() = default;
 
 void MenuSceneImage::release_scene_image() {
-    if (m_scene_framebuffer)
-        glDeleteFramebuffers(1, &m_scene_framebuffer);
-    if (m_scene_texture)
-        glDeleteTextures(1, &m_scene_texture);
-    m_scene_framebuffer = 0;
-    m_scene_texture = 0;
-    m_scene_width = 0;
-    m_scene_height = 0;
+    m_image.reset();
 }
 
 bool MenuSceneImage::ensure_scene_image(int width, int height) {
-    if (m_scene_framebuffer && width == m_scene_width && height == m_scene_height)
-        return true;
-    release_scene_image();
-    if (!menu_image_bytes(width, height))
-        return false;
-    GLint max_size = 0;
-    glGetIntegerv(GL_MAX_TEXTURE_SIZE, &max_size);
-    if (width > max_size || height > max_size)
-        return false;
-    GLint previous_texture = 0, previous_draw = 0;
-    glGetIntegerv(GL_TEXTURE_BINDING_2D, &previous_texture);
-    glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &previous_draw);
-    glGenTextures(1, &m_scene_texture);
-    if (!m_scene_texture)
-        return false;
-    glBindTexture(GL_TEXTURE_2D, m_scene_texture);
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-    glGenFramebuffers(1, &m_scene_framebuffer);
-    if (!m_scene_framebuffer) {
-        glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(previous_texture));
-        release_scene_image();
-        return false;
-    }
-    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, m_scene_framebuffer);
-    glFramebufferTexture2D(
-        GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, m_scene_texture, 0);
-    const bool complete = glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
-    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, static_cast<GLuint>(previous_draw));
-    glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(previous_texture));
-    if (!complete) {
-        release_scene_image();
-        return false;
-    }
-    m_scene_width = width;
-    m_scene_height = height;
-    return true;
+    return menu_image_bytes(width, height) && m_image.ensure(width, height);
 }
 
 void MenuSceneImage::copy_scene_image(bool capture) const {
-    GLint previous_read = 0, previous_draw = 0;
-    glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &previous_read);
-    glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &previous_draw);
-    const bool scissor = glIsEnabled(GL_SCISSOR_TEST) == GL_TRUE;
-    const bool srgb = glIsEnabled(GL_FRAMEBUFFER_SRGB) == GL_TRUE;
-    glDisable(GL_SCISSOR_TEST);
-    glDisable(GL_FRAMEBUFFER_SRGB); // copy the exact displayed bytes in both directions
-    glBindFramebuffer(GL_READ_FRAMEBUFFER, capture ? 0 : m_scene_framebuffer);
-    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, capture ? m_scene_framebuffer : 0);
-    glBlitFramebuffer(0,
-                      0,
-                      m_scene_width,
-                      m_scene_height,
-                      0,
-                      0,
-                      m_scene_width,
-                      m_scene_height,
-                      GL_COLOR_BUFFER_BIT,
-                      GL_NEAREST);
-    glBindFramebuffer(GL_READ_FRAMEBUFFER, static_cast<GLuint>(previous_read));
-    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, static_cast<GLuint>(previous_draw));
-    if (scissor)
-        glEnable(GL_SCISSOR_TEST);
-    if (srgb)
-        glEnable(GL_FRAMEBUFFER_SRGB);
+    m_image.copy_backdrop(capture);
 }
 
 namespace {

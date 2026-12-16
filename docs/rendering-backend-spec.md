@@ -2,7 +2,7 @@
 
 **Owner decision.** Diligent over Vulkan is the first production backend
 planned behind Luminumbra's thin RHI. The owner approved continuing the GL-only
-migration for #93. Steps 1–6 are complete. OpenGL 4.5 core remains the
+migration for #93. Steps 1–6 and 9 are complete. OpenGL 4.5 core remains the
 shipping path. This plan covers the rendering work in #72 and the profiling
 requirements in #1414.
 
@@ -310,7 +310,7 @@ endpoint must be ready before the adapter caches its value. A late benchmark
 sample stays unavailable at checkpoint, wrap or shutdown. Presentation
 timing retains the existing dropped and unsupported statuses. Scoped markers
 keep the same names and timing callbacks even without driver debug support.
-Direct GL passes and UI code still use a temporary native label bridge.
+Direct GL passes still use a temporary native label bridge. The UI adapter now owns its labels.
 The standalone static preview links the same marker and label implementation.
 
 Step 5 adds checked draws for the sky cube and fullscreen geometry, including
@@ -501,18 +501,30 @@ separation. For native Vulkan use the declared sets directly. Only a D3D12
 target needs the DXIL step. Keep all remaps private to the adapter and shader
 tools so one pass layout drives every path.
 
-Keep RmlUi's `RenderInterface` callbacks, input plumbing and ownership. In
-`ui/gl3/RmlUi_Renderer_GL3.cpp` preserve upstream notices while moving geometry,
-uploads and texture releases to typed registry slots. Translate the existing
-transform, viewport offset and flipped scissor once. Preserve premultiplied
-blending, stencil clip operations, nested layers, MSAA resolves, gradients,
-filter cache, blur ping-pong, masks and failure behavior. Rebuild size-dependent
-targets on resize, retire uploads after use and redraw fonts and textures after
-reset. Use equivalent shader variants for the embedded GL 330 strings. Keep the
-UI after scene reconstruction at output resolution, with the same debug group
-and timing. Cover menu/HUD, clipping, DPI, filters and transparent compositing.
-Migrate the separate ImGui debug adapter and preview hosts before any backend
-switch.
+Step 9 keeps RmlUi's `RenderInterface` callbacks and filter cache in
+`ui/gl3/RmlUi_Renderer_GL3.cpp`. Each callback token identifies geometry
+or a texture retained by an `Rhi::Ui::Canvas`. The adapter checks the buffer, geometry, program,
+target and sampled handles before indexed submission. Geometry outlives a
+frame, so it uses the frame service's buffer handles with dedicated storage.
+The release callbacks retire those handles. The embedded GL 330 stages and
+uniform locations live in `rhi/gl/UiPrograms.cpp`. The system and file
+interfaces no longer include a second renderer.
+
+The callback converts top-left scissor bounds once. Layers share stencil,
+resolve MSAA before sampling, and retain premultiplied blending, gradient
+stops, blur, color matrices, drop shadows and masks. A failed layer balances
+its push and pop without drawing into its parent. Resize releases the layer
+stack and its postprocess targets. The `rml_ui` group and UI timing stay
+after scene reconstruction at output resolution. A context reset must
+rebuild fonts and textures and redraw the menu and HUD at the current DPI.
+
+`rhi/ImGuiBackend.h` isolates the pinned ImGui renderer. The GL adapter
+borrows the diagnostic snapshot and zoom images from `DebugViewPass`
+for the current frame. `rhi/PreviewImage.h` owns the terrain slice, world
+preview and cached menu backdrop through separate registries. A successful
+world preview resize replaces color, depth and framebuffer together.
+Only the adapter resolves the legacy offscreen destination for
+`RenderPipeline`. Backdrop capture and restore are GPU copies.
 
 ## Verification and landing order {#rhi-verification-and-landing}
 
@@ -557,6 +569,17 @@ settings. They cover luminance readback, odd mip extents, froxel injection and
 integration, the foliage prefix command and blade order, layouts that miss or
 repeat a linked input, and invalid bindings that must leave state untouched.
 
+For step 9 run `ui_smoke_test` with
+`--gtest_filter='UiSmokeTest.Captures*:RhiUi.*:RmlRendererLayerFailure.*'`
+and a separate XML output per build. Use the step 5 fixtures with their
+original renderer bindings as the reference. Copy the `screenshots/` directory
+from `test-artifacts/ui/` beside each run's XML. Run
+`python3 -B test/rendering/compare_rhi_draws.py --ui ref/ui.xml new/ui.xml`
+to compare ten PNGs, ten layout sidecars and seven RGBA8 attachments byte
+for byte, including the scaled ImGui viewport.
+The clipping fixture combines scissor, set, intersection and inverse stencil.
+Also run the world preview and CPU-only developer console tests.
+
 Match pass IDs, order, scope counts, frame joins, ring availability and dropped
 sample semantics with `RenderMeasurementGpuQueries` and attribution tests.
 Repeat fixed native runs with timing off/on, report distributions and overhead
@@ -584,13 +607,15 @@ across 51 files. Step 5 removes 321 more sites, leaving **3,008** across
 46 files. Step 6 removes 77 sites from the step 4 tree, leaving **3,252**.
 The integration of steps 5 and 6 leaves **2,931** across 43 files, after routing
 the software-renderer probe through the timestamp backend. Step 6.5 then removes
-the 76 foliage sites, leaving **2,855** across 43 files.
+the 76 foliage sites, leaving **2,855** across 43 files. Step 9 removes the two RmlUi
+renderers, the terrain viewer and world preview, and menu backdrop storage and
+copies, leaving **2,456** across 39 files.
 
 Each row below includes the preceding GL checks while GL is changing. Rows with
 multiple passes or subsystems are repeated **once per named pass or subsystem**,
 each with a separate diff and active fixture. Paths are relative to client
 rendering unless qualified. Dependencies denote prerequisites, independent
-repetitions can land separately. Rows 1–6 are implemented.
+repetitions can land separately. Rows 1–6 and 9 are implemented.
 
 | Step | Needs | Owner backend choice first | Files and work | Additional detector and acceptance |
 |---|---|---|---|---|
@@ -602,7 +627,7 @@ repetitions can land separately. Rows 1–6 are implemented.
 | 6 | 4 | No | `rhi/Compute.h`, GL adapter, luminance, Hi-Z, froxel and foliage compute | Compare asynchronous readbacks, odd mip edges, storage-to-sample barriers, blade order and all indirect command words. |
 | 7 | 5, 6 | No | `Mesh`, pools, shadows, G-buffer, static, foliage, impostor, plant, decal, particle, water, waterfall and glass passes | Per-pass indexed/indirect, skinning, reversed depth, blend and occlusion fixtures. Coordinate with active pass lanes. |
 | 8 | 7 | No | Far upload, far draws, replay, `DebugViewPass`, terrain coverage, readback and diagnostics | Ladder coverage, ownership, replay rollback and inspector outputs match. |
-| 9 | 3, 4, 5 | No | RmlUi geometry, textures, clipping, layers, filters, then ImGui and previews | UI smoke captures, resize, nested clip, filter and viewport tests. |
+| 9 | 3, 4, 5 | No | RmlUi geometry, textures, clipping, layers, filters, then ImGui and previews | GL complete. UI smoke, resize, nested clip, filters, masks and viewport captures match step 5. |
 | 10 | 8, 9 | No | Remaining `RenderPipeline` stages, loading, asset, QA, startup, window and presentation adapters | Ratchet reaches zero, complete GL scene/UI, fallback seam and teardown tested. |
 | 11 | 3, 10 | No | `vendor/CMakeLists.txt`, `tools/ci/compile_shaders.py`, reflection schema, then one shader family per change | Pinned offline dual compilation and ABI parity for every variant. GL uniform migration remains byte-exact. |
 | 12 | 10, 11, decision and boundary review (#79) | **Yes** | Selected device factory and capability probe, then one queue and offscreen target in a private adapter | Optional build, unsupported-device injection and clean validation. No runtime selection yet. |

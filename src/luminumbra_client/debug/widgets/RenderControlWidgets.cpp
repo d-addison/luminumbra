@@ -1,6 +1,7 @@
 #include "debug/widgets/RenderControlWidgets.h"
 
 #include "rendering/passes/DebugViewPass.h"
+#include "rendering/rhi/ImGuiBackend.h"
 #include <imgui.h>
 
 namespace Luminumbra::Client::Debug {
@@ -10,6 +11,7 @@ void DrawDebugViewContents(DeveloperConsole& console, int mode) {
         console.Commands().Dispatch("render debug", {std::string(modes[mode])});
     if (ImGui::Button("Cycle view"))
         console.InvokeAction("render.debug-cycle");
+    namespace Backend = Rendering::Rhi::ImGuiBackend;
     using Pass = Rendering::DebugViewPass;
     auto& control = Pass::controls();
     if (ImGui::Checkbox("Identity diagnostics", &control.enabled)) {
@@ -58,13 +60,14 @@ void DrawDebugViewContents(DeveloperConsole& console, int mode) {
         control.refresh = true;
         Pass::request_inspection(control);
     }
+    const auto snapshot = Backend::inspector_image(Backend::Inspector::Snapshot);
     if (control.inspector_open && ImGui::Checkbox("Freeze frame", &control.frozen) &&
-        control.frozen && control.image_texture == 0) {
+        control.frozen && snapshot.GetTexID() == 0) {
         control.refresh = true;
     }
-    if (control.frozen && control.image_texture != 0 && control.extent.width != 0) {
+    if (control.frozen && snapshot.GetTexID() != 0 && control.extent.width != 0) {
         ImGui::TextUnformatted("Frozen deferred albedo (image, camera and draw table)");
-        ImGui::Image(static_cast<ImTextureID>(control.image_texture),
+        ImGui::Image(snapshot,
                      ImVec2(256,
                             256.0f * static_cast<float>(control.extent.height) /
                                 static_cast<float>(control.extent.width)),
@@ -77,12 +80,10 @@ void DrawDebugViewContents(DeveloperConsole& console, int mode) {
         if (ImGui::Button("Inspect selected pixel")) {
             Pass::request_inspection(control);
         }
-        if (control.zoom_texture != 0) {
+        const auto zoom = Backend::inspector_image(Backend::Inspector::Zoom);
+        if (zoom.GetTexID() != 0) {
             ImGui::TextUnformatted("9 x 9 nearest texels: linear deferred albedo (edges clamped)");
-            ImGui::Image(static_cast<ImTextureID>(control.zoom_texture),
-                         ImVec2(216, 216),
-                         ImVec2(0, 1),
-                         ImVec2(1, 0));
+            ImGui::Image(zoom, ImVec2(216, 216), ImVec2(0, 1), ImVec2(1, 0));
         }
         ImGui::BeginDisabled(control.probe_json.empty());
         if (ImGui::Button("Copy pixel JSON")) {

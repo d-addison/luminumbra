@@ -34,15 +34,15 @@ add_library(capture_launch_test_support STATIC
 )
 target_include_directories(capture_launch_test_support PRIVATE ../src ../src/luminumbra_client)
 target_link_libraries(capture_launch_test_support PRIVATE gtest_main luminumbra_common nlohmann_json glm)
+luminumbra_configure_first_party_target(capture_launch_test_support)
 
 add_library(capture_profile_test_support STATIC
     ../src/luminumbra_client/rendering/CaptureFeatureProfile.cpp
-    ../src/luminumbra_client/rendering/DiagnosticCapture.cpp
-    ../src/luminumbra_client/rendering/TemporalAudit.cpp
-    ../src/luminumbra_client/core/RuntimeScenarioConfig.cpp
 )
 target_include_directories(capture_profile_test_support PRIVATE ../src ../src/luminumbra_client)
-target_link_libraries(capture_profile_test_support PRIVATE gtest_main luminumbra_common nlohmann_json glm)
+target_link_libraries(capture_profile_test_support PRIVATE
+    capture_launch_test_support
+    gtest_main luminumbra_common nlohmann_json glm)
 luminumbra_configure_first_party_target(capture_profile_test_support)
 
 include("${CMAKE_CURRENT_LIST_DIR}/sources.cmake")
@@ -752,12 +752,12 @@ add_executable(capture_manifest_test
     rendering/diagnostic_capture_test.cpp
     rendering/temporal_audit_test.cpp
     rendering/temporal_sequence_test.cpp
-    ../src/luminumbra_client/core/RuntimeScenarioConfig.cpp
-    ../src/luminumbra_client/rendering/TemporalAudit.cpp
-    ../src/luminumbra_client/rendering/CaptureManifest.cpp
-    ../src/luminumbra_client/rendering/DiagnosticCapture.cpp)
+    ../src/luminumbra_client/rendering/CaptureManifest.cpp)
 target_include_directories(capture_manifest_test PRIVATE ../src ../src/luminumbra_client)
-target_link_libraries(capture_manifest_test PRIVATE gl_debug_groups_test_support gtest_main nlohmann_json::nlohmann_json luminumbra_common glad)
+target_link_libraries(capture_manifest_test PRIVATE
+    capture_launch_test_support
+    gl_debug_groups_test_support
+    gtest_main nlohmann_json::nlohmann_json luminumbra_common glad)
 luminumbra_configure_first_party_target(capture_manifest_test)
 
 # GL-free feature selection, runtime resolution and capability manifest contracts.
@@ -781,12 +781,11 @@ luminumbra_configure_first_party_target(temporal_sweep_test)
 
 # GL-free completed-frame bundle publication and runtime admission contracts.
 add_executable(diagnostic_bundle_test
-    rendering/diagnostic_bundle_test.cpp
-    ../src/luminumbra_client/core/RuntimeScenarioConfig.cpp
-    ../src/luminumbra_client/rendering/DiagnosticCapture.cpp
-    ../src/luminumbra_client/rendering/TemporalAudit.cpp)
+    rendering/diagnostic_bundle_test.cpp)
 target_include_directories(diagnostic_bundle_test PRIVATE ../src ../src/luminumbra_client)
-target_link_libraries(diagnostic_bundle_test PRIVATE gtest_main luminumbra_common nlohmann_json glm)
+target_link_libraries(diagnostic_bundle_test PRIVATE
+    capture_launch_test_support
+    gtest_main luminumbra_common nlohmann_json glm)
 # Bundle tests may read checked-in sources relative to the checkout.
 target_compile_definitions(diagnostic_bundle_test PRIVATE LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
 luminumbra_configure_first_party_target(diagnostic_bundle_test)
@@ -2473,6 +2472,8 @@ add_executable(developer_console_imgui_test
     ../src/luminumbra_client/debug/widgets/DeveloperWidgetUi.cpp
     ../src/luminumbra_client/debug/widgets/PassiveDeveloperWidgets.cpp
     ../src/luminumbra_client/debug/widgets/RenderControlWidgets.cpp
+    # The inspector conversion needs only the ImGui core and the borrowed view.
+    ../src/luminumbra_client/rendering/rhi/gl/InspectorImage.cpp
     "${_developer_imgui_source}/imgui.cpp"
     "${_developer_imgui_source}/imgui_draw.cpp"
     "${_developer_imgui_source}/imgui_tables.cpp"

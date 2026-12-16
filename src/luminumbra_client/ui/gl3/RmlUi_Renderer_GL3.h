@@ -30,6 +30,7 @@
 #define RMLUI_BACKENDS_RENDERER_GL3_H
 
 #include "UiFilterCache.h"
+#include "rendering/rhi/Ui.h"
 // RmlUi's robin_hood.h compares SIZE_MAX, which MinGW's libstdc++ does not
 // provide through the RmlUi headers alone.
 #include <cstdint>
@@ -38,14 +39,7 @@
 #include <RmlUi/Core/Types.h>
 #include <bitset>
 
-enum class ProgramId;
-enum class UniformId;
-class RenderLayerStack;
-namespace Gfx {
-struct ProgramData;
-struct FramebufferData;
-} // namespace Gfx
-
+namespace RmlGfx = Luminumbra::Rendering::Rhi::Ui;
 class RenderInterface_GL3 : public Rml::RenderInterface {
 public:
     RenderInterface_GL3();
@@ -53,7 +47,7 @@ public:
 
     // Returns true if the renderer was successfully constructed.
     explicit operator bool() const {
-        return static_cast<bool>(program_data);
+        return static_cast<bool>(programs);
     }
 
     // The viewport should be updated whenever the window size changes.
@@ -62,9 +56,9 @@ public:
                      int viewport_offset_x = 0,
                      int viewport_offset_y = 0);
 
-    // Sets up OpenGL states for taking rendering commands from RmlUi.
+    // Sets up the state for taking rendering commands from RmlUi.
     void BeginFrame();
-    // Draws the result to the backbuffer and restores OpenGL state.
+    // Draws the result to the backbuffer and restores inherited state.
     void EndFrame();
 
     // Optional, can be used to clear the active framebuffer.
@@ -130,8 +124,8 @@ public:
     void ResetProgram();
 
 private:
+    using ProgramId = RmlGfx::ProgramId;
     void UseProgram(ProgramId program_id);
-    int GetUniformLocation(UniformId uniform_id) const;
     void SubmitTransformUniform(Rml::Vector2f translation);
 
     bool BlitLayerToPostprocessPrimary(Rml::LayerHandle layer_handle);
@@ -143,8 +137,8 @@ private:
     void DrawFullscreenQuad(Rml::Vector2f uv_offset, Rml::Vector2f uv_scaling = Rml::Vector2f(1.f));
 
     void RenderBlur(float sigma,
-                    const Gfx::FramebufferData& source_destination,
-                    const Gfx::FramebufferData& temp,
+                    const RmlGfx::Target& source_destination,
+                    const RmlGfx::Target& temp,
                     Rml::Rectanglei window_flipped);
 
     static constexpr size_t MaxNumPrograms = 32;
@@ -166,7 +160,10 @@ private:
                                       Rml::CompiledGeometryHandle>
         filter_quad_cache;
 
-    Rml::UniquePtr<const Gfx::ProgramData> program_data;
+    RmlGfx::Programs programs;
+    RmlGfx::Canvas canvas;
+    Luminumbra::Rendering::Rhi::ProgramHandle program;
+    Luminumbra::Rendering::Rhi::TextureHandle filter_image, filter_mask;
 
     /*
         Manages render targets, including the layer stack and postprocessing framebuffers.
@@ -180,7 +177,7 @@ private:
     */
     class RenderLayerStack {
     public:
-        RenderLayerStack();
+        explicit RenderLayerStack(RmlGfx::Canvas& backend);
         ~RenderLayerStack();
 
         // Push a new layer. All references to previously retrieved layers are invalidated.
@@ -189,25 +186,25 @@ private:
         // Pop the top layer. All references to previously retrieved layers are invalidated.
         void PopLayer();
 
-        const Gfx::FramebufferData& GetLayer(Rml::LayerHandle layer) const;
-        const Gfx::FramebufferData& GetTopLayer() const;
+        const RmlGfx::Target& GetLayer(Rml::LayerHandle layer) const;
+        const RmlGfx::Target& GetTopLayer() const;
         Rml::LayerHandle GetTopLayerHandle() const;
         bool IsLayerUsable(Rml::LayerHandle layer) const;
         bool HasUnusableTopLayer() const;
-        unsigned int GetLayerFramebuffer(Rml::LayerHandle layer) const;
+        Luminumbra::Rendering::Rhi::TargetHandle GetLayerFramebuffer(Rml::LayerHandle layer) const;
         bool HasPostprocessTargets(int count);
         bool HasBlendMask();
 
-        const Gfx::FramebufferData& GetPostprocessPrimary() {
+        const RmlGfx::Target& GetPostprocessPrimary() {
             return EnsureFramebufferPostprocess(0);
         }
-        const Gfx::FramebufferData& GetPostprocessSecondary() {
+        const RmlGfx::Target& GetPostprocessSecondary() {
             return EnsureFramebufferPostprocess(1);
         }
-        const Gfx::FramebufferData& GetPostprocessTertiary() {
+        const RmlGfx::Target& GetPostprocessTertiary() {
             return EnsureFramebufferPostprocess(2);
         }
-        const Gfx::FramebufferData& GetBlendMask() {
+        const RmlGfx::Target& GetBlendMask() {
             return EnsureFramebufferPostprocess(3);
         }
 
@@ -218,7 +215,7 @@ private:
 
     private:
         void DestroyFramebuffers();
-        const Gfx::FramebufferData& EnsureFramebufferPostprocess(int index);
+        const RmlGfx::Target& EnsureFramebufferPostprocess(int index);
 
         int width = 0, height = 0;
 
@@ -226,64 +223,14 @@ private:
         // in the fb_layers stack.
         int layers_size = 0;
 
-        Rml::Vector<Gfx::FramebufferData> fb_layers;
-        Rml::Vector<unsigned int> layer_framebuffers;
-        unsigned int shared_depth_stencil = 0;
-        Rml::Vector<Gfx::FramebufferData> fb_postprocess;
+        Rml::Vector<RmlGfx::Target> fb_layers;
+        RmlGfx::Canvas& canvas;
+        Rml::Vector<Luminumbra::Rendering::Rhi::TargetHandle> layer_framebuffers;
+        Luminumbra::Rendering::Rhi::DepthHandle shared_depth_stencil;
+        Rml::Vector<RmlGfx::Target> fb_postprocess;
     };
 
-    RenderLayerStack render_layers;
-
-    struct GLStateBackup {
-        bool enable_cull_face;
-        bool enable_blend;
-        bool enable_stencil_test;
-        bool enable_scissor_test;
-        bool enable_depth_test;
-
-        int viewport[4];
-        int scissor[4];
-
-        int active_texture;
-
-        int stencil_clear_value;
-        float color_clear_value[4];
-        unsigned char color_writemask[4];
-
-        int blend_equation_rgb;
-        int blend_equation_alpha;
-        int blend_src_rgb;
-        int blend_dst_rgb;
-        int blend_src_alpha;
-        int blend_dst_alpha;
-
-        struct Stencil {
-            int func;
-            int ref;
-            int value_mask;
-            int writemask;
-            int fail;
-            int pass_depth_fail;
-            int pass_depth_pass;
-        };
-        Stencil stencil_front;
-        Stencil stencil_back;
-    };
-    GLStateBackup glstate_backup = {};
+    RenderLayerStack render_layers{canvas};
 };
-
-/**
-    Helper functions for the OpenGL 3 renderer.
- */
-namespace RmlGL3 {
-
-// Loads OpenGL functions. Optionally, the out message describes the loaded GL version or an error
-// message on failure.
-bool Initialize(Rml::String* out_message = nullptr);
-
-// Unloads OpenGL functions.
-void Shutdown();
-
-} // namespace RmlGL3
 
 #endif
