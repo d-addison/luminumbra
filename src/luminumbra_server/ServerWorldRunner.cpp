@@ -1327,9 +1327,10 @@ std::size_t ServerWorldRunner::CreatureCount() const {
         .size();
 }
 
-void ServerWorldRunner::Shutdown(world::WorldStateSaveReport* shutdown_save_report) {
+ServerShutdownResult
+ServerWorldRunner::Shutdown(world::WorldStateSaveReport* shutdown_save_report) {
     if (m_shutdown) {
-        return;
+        return m_shutdownResult;
     }
     m_shutdown = true;
 
@@ -1338,7 +1339,11 @@ void ServerWorldRunner::Shutdown(world::WorldStateSaveReport* shutdown_save_repo
         // Save on shutdown via WorldSaveService (incremental contract: a
         // never-edited world writes no chunk snapshot).
         world::WorldStateSaveReport save_report;
-        m_session->SaveWorldState(&save_report);
+        const bool owes_save = !m_session->GetWorldSaveDir().empty();
+        m_shutdownResult.save_failed = !m_session->SaveWorldState(&save_report) && owes_save;
+        if (const auto& fault = m_session->GetRegionSchedulerFault()) {
+            m_shutdownResult.fault_message = fault->message;
+        }
         if (shutdown_save_report) {
             *shutdown_save_report = save_report;
         }
@@ -1354,6 +1359,7 @@ void ServerWorldRunner::Shutdown(world::WorldStateSaveReport* shutdown_save_repo
         m_jobSystem.shutdown();
     }
     m_booted = false;
+    return m_shutdownResult;
 }
 
 } // namespace Luminumbra::Server

@@ -1959,8 +1959,8 @@
     {
       "id": "ar.activation.054",
       "source": "docs/active-regions.md#activation-and-ordering",
-      "quote": "The server saves and exits with status 3, the client saves and quits, and replay recording aborts without a schedule trace.",
-      "text": "The server saves and exits with status 3, the client saves and quits, and replay recording aborts without a schedule trace."
+      "quote": "The server saves and exits with status 3, even when the fault comes after its last tick, or with status 1 when only that save failed, the client saves and quits, and replay recording aborts without a schedule trace.",
+      "text": "The server saves and exits with status 3, even when the fault comes after its last tick, or with status 1 when only that save failed, the client saves and quits, and replay recording aborts without a schedule trace."
     },
     {
       "id": "ar.activation.055",
