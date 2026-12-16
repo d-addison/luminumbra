@@ -13,6 +13,13 @@ target_include_directories(far_volume_tile_test_support PRIVATE ../src)
 target_link_libraries(far_volume_tile_test_support PRIVATE gtest_main)
 luminumbra_configure_first_party_target(far_volume_tile_test_support)
 
+add_library(prefab_digest_test_support STATIC
+    ../src/luminumbra_common/authoring/PrefabDigest.cpp
+)
+target_include_directories(prefab_digest_test_support PRIVATE ../src)
+luminumbra_configure_first_party_target(prefab_digest_test_support)
+luminumbra_pin_fp_determinism(prefab_digest_test_support)
+
 add_library(capture_launch_test_support STATIC
     ../src/luminumbra_client/core/RuntimeScenarioConfig.cpp
     ../src/luminumbra_client/rendering/DiagnosticCapture.cpp
@@ -212,11 +219,11 @@ add_executable(morph_asset_test
     "${CMAKE_CURRENT_SOURCE_DIR}/../tools/morph_asset_processor.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/../src/luminumbra_common/animation/MorphMesh.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/../src/luminumbra_common/animation/RigCompanion.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/../src/luminumbra_common/authoring/PrefabDigest.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/../src/luminumbra_common/core/FilesystemPath.cpp")
 target_include_directories(morph_asset_test PRIVATE ../src)
 target_include_directories(morph_asset_test SYSTEM PRIVATE ../vendor/cgltf)
-target_link_libraries(morph_asset_test PRIVATE gtest_main nlohmann_json meshoptimizer stb_headers)
+target_link_libraries(morph_asset_test PRIVATE gtest_main nlohmann_json meshoptimizer stb_headers
+    prefab_digest_test_support)
 luminumbra_configure_first_party_target(morph_asset_test)
 luminumbra_pin_fp_determinism(morph_asset_test)
 
@@ -618,13 +625,12 @@ add_custom_command(
 add_executable(world_content_kit_test
     client/world_content_kit_test.cpp
     ../src/luminumbra_client/app/WorldContentKit.cpp
-    ../src/luminumbra_common/authoring/PrefabDigest.cpp
     "${kit_fixture_dir}/near.glb" "${kit_fixture_dir}/far.glb" "${kit_fixture_dir}/readback.glb")
 target_compile_definitions(world_content_kit_test PRIVATE
     LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}" KIT_FIXTURE_DIR="${kit_fixture_dir}")
 target_include_directories(world_content_kit_test PRIVATE ../src)
 target_include_directories(world_content_kit_test SYSTEM PRIVATE ../vendor/cgltf)
-target_link_libraries(world_content_kit_test PRIVATE gtest_main nlohmann_json)
+target_link_libraries(world_content_kit_test PRIVATE gtest_main nlohmann_json prefab_digest_test_support)
 luminumbra_configure_first_party_target(world_content_kit_test)
 add_test(NAME WorldContentKit COMMAND world_content_kit_test)
 add_test(NAME BlenderExportParityPython COMMAND "${Python3_EXECUTABLE}" -B
