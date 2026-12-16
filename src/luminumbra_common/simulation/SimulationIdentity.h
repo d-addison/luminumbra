@@ -12,7 +12,11 @@ namespace Luminumbra::simulation {
     return id != 0 && id < world::ActiveRegionLedger::kPersistentIdLimit;
 }
 
-// Candidate factory support; shipping factories select this in the activation change.
+// Session registries use the ledger even when regional scheduling is disabled.
+struct PlantIdentitySource {
+    world::ActiveRegionLedger* ledger;
+};
+
 // Exhaustion returns nullopt; envelope capacity throws exactly as the shared allocator.
 // Allocated IDs stay consumed even if the participant is subsequently destroyed.
 [[nodiscard]] inline std::optional<Components::SimulationIdentityComponent>

@@ -23,7 +23,11 @@ Vec3i Offset(const BipedStances& rig, Durations ticks, const BodyPosture& p) {
     return {p.lean_mm(), Height(rig, ticks, p) - rig.heights_mm[0], 0};
 }
 
+// Callers reject inputs that could exceed the budget before appending; the
+// guard keeps the write in bounds where the compiler cannot see that check.
 void Append(SweepShapeSet& set, SweepShape shape, Vec3i offset) {
+    if (set.count >= set.shapes.size())
+        return;
     shape.a = shape.a + offset;
     shape.b = shape.b + offset;
     shape.index = static_cast<std::uint8_t>(set.count);

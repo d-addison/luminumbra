@@ -52,6 +52,7 @@ struct CropLifecycleStats {
     int reseeded = 0; // senescence events (a child germinated)
     int reset = 0;    // perennials regrown
     int died = 0;     // annuals removed
+    bool identity_exhausted = false;
 };
 
 // No allocator preserves legacy births, including calls with a default region gate.
@@ -251,8 +252,12 @@ inline CropLifecycleStats RunCropLifecycle(entt::registry& reg,
         // A refused birth leaves that parent's lifecycle, growth and grazing untouched.
         const auto child = allocator ? PlantSeed(reg, b.pos, b.genome, b.species, tick, *allocator)
                                      : PlantSeed(reg, b.pos, b.genome, b.species, tick);
-        if (child == entt::null)
+        if (child == entt::null) {
+            if (allocator && allocator->next_persistent_id() ==
+                                 ::Luminumbra::world::ActiveRegionLedger::kPersistentIdLimit)
+                stats.identity_exhausted = true;
             continue;
+        }
         if (allocator && b.owned) {
             auto identity = b.identity;
             identity.persistent_id = RequirePlantSimulationId(reg, child);
@@ -284,7 +289,7 @@ inline CropLifecycleStats RunCropLifecycle(entt::registry& reg,
 
 } // namespace crop_detail
 
-// Shipping callers retain legacy ordering and allocation until identity activation.
+// Detached simulations can supply a custom callback for legacy birth tests.
 template<typename IdentityAllocator = LegacyPlantIdentityAllocator>
 inline CropLifecycleStats
 RunCropLifecycleOnTick(entt::registry& reg,
@@ -298,7 +303,7 @@ RunCropLifecycleOnTick(entt::registry& reg,
         reg, participants, tick, world_seed, gate, allocate_identity, nullptr, scratch);
 }
 
-// Dormant candidate lane, in both regional modes. Detached callers use the stage's
+// Session births in both regional modes. Staged callers use the stage's
 // identity_allocator(); publication admits its cursor before exposing any births.
 inline CropLifecycleStats
 RunCropLifecycleOnTick(entt::registry& reg,
@@ -340,6 +345,7 @@ inline CropLifecycleStats RunRegional(entt::registry& reg,
         plant_elapsed_detail::AddCount(total.reseeded, stats.reseeded);
         plant_elapsed_detail::AddCount(total.reset, stats.reset);
         plant_elapsed_detail::AddCount(total.died, stats.died);
+        total.identity_exhausted |= stats.identity_exhausted;
     });
     return total;
 }

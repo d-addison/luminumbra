@@ -2475,12 +2475,15 @@ class SessionUsabilitySourceContract(unittest.TestCase):
 
     def test_every_plant_reader_admits_and_reads_the_same_regular_file_handle(self):
         source = read_source("src/luminumbra_common/persistence/WorldSaveService.cpp")
-        reader = self.function(source, "load_plant_entities", "WorldSaveService::")
-        self.assertIn("const SavedInputFile input(path);", reader)
+        entry = self.function(source, "load_plant_entities", "WorldSaveService::")
+        self.assertIn("ReadPlantMember(out, save_dir, errors, stop, true)", entry)
+        reader = self.function(source, "ReadPlantMember", "bool ")
+        self.assertIn("const SavedInputFile input(WorldSaveService::plant_entities_path(save_dir));",
+                      reader)
         self.assertNotIn("std::filesystem::exists(", reader)
         self.assertNotIn("ifstream", reader)
         self.assertLess(reader.index("input.read(bytes, SavedInputLimits::kPlantFileBytes, stop)"),
-                        reader.index("LoadEntityRegistrySnapshotJson(bytes,"))
+                        reader.index("DecodePlantSnapshot(bytes, candidate, error)"))
         admission = (self.function(source, "SavedInputFile", "SavedInputFile::") +
                      read_source("src/luminumbra_common/persistence/SavedInputFile.h"))
         self.assertIn("O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC", admission)
@@ -2496,8 +2499,10 @@ class SessionUsabilitySourceContract(unittest.TestCase):
         self.assertIn("size - offset", admission)
         self.assertLess(admission.index("size > maximum"),
                         admission.index("std::string candidate("))
-        self.assertLess(reader.index("AdmitPlantComponentBytes(bytes)"),
-                        reader.index("LoadEntityRegistrySnapshotJson(bytes,"))
+        codec = read_source("src/luminumbra_common/game/PlantSnapshot.h")
+        decoder = self.function(codec, "DecodePlantSnapshot", "inline bool ")
+        self.assertLess(decoder.index("AdmitPlantComponentBytes(bytes)"),
+                        decoder.index("admission.Read(bytes)"))
         for name in ("read_exact", "at_end"):
             body = self.function(admission, name, "bool ")
             self.assertIn("detail::ReadSavedInputRetryingInterrupt(", body)
@@ -2770,8 +2775,14 @@ class SessionUsabilitySourceContract(unittest.TestCase):
                         loader.index("entity.components.push_back("))
         source = read_source("src/luminumbra_common/persistence/WorldSaveService.cpp")
         writer = self.function(source, "prepare_plant_entities", "WorldSaveService::")
-        self.assertLess(writer.index("AdmitJsonValueDepth(component.data,"),
-                        writer.index('values.push_back({{"type", component.type}'))
+        self.assertIn("EncodePlantSnapshot(snapshot, bytes, error)", writer)
+        codec = read_source("src/luminumbra_common/game/PlantSnapshot.h")
+        encoder = codec.split("inline bool EncodePlantSnapshot(", 1)[1]
+        self.assertLess(encoder.index("BoundedJsonDump(component.data,"),
+                        encoder.index("total += encoded.size()"))
+        dump = self.function(admission, "BoundedJsonDump", "inline bool ")
+        self.assertLess(dump.index("AdmitJsonValueDepth(value,"),
+                        dump.index("LimitedJsonBuffer buffer(maximum)"))
 
     def test_metadata_writer_and_catalog_share_one_limit_and_creation_is_session_owned(self):
         limits = read_source("src/luminumbra_common/persistence/SavedInputLimits.h")
@@ -2947,10 +2958,12 @@ class SessionUsabilitySourceContract(unittest.TestCase):
         self.assertNotIn("RestoreWorldClock(", reader)
         self.assertNotIn("m_worldUsable = true;", snapshot)
         saving = self.function(source, "SaveWorldStateToImpl")
-        self.assertLess(saving.index("ValidatePlantEntitySnapshot(plant_snapshot)"),
-                        saving.index("prepared_chunks.publish("))
-        self.assertLess(saving.index("ValidatePlantEntitySnapshot(plant_snapshot)"),
-                        saving.index("prepared_plants.publish("))
+        saving = "".join(saving.split())
+        validation = ("ValidatePlantEntitySnapshot(plant_snapshot,"
+                      "m_activeRegionLedger,m_groundObjects,plant_error)")
+        self.assertIn(validation, saving)
+        self.assertLess(saving.rindex(validation), saving.index("prepared_chunks.publish("))
+        self.assertLess(saving.rindex(validation), saving.index("prepared_plants.publish("))
         runner = read_source("src/luminumbra_server/ServerWorldRunner.cpp")
         full_snapshot = runner.split("ServerWorldRunner::SaveFullSnapshot()", 1)[1].split(
             "ServerWorldRunner::StreamedChunkCount()", 1)[0]
