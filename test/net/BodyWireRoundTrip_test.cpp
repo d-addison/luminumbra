@@ -491,6 +491,11 @@ TEST(BodyWireRoundTrip, TagsRefuseBodyTrafficBeforeTheHandshake) {
     pair.host.PumpAdmission(0);
     pair.join.PumpAdmission(0);
     ASSERT_EQ(pair.join.admission().phase(), ReplicationAdmissionPhase::AwaitBodyReply);
+    // Sending is refused until the positive reply, in the right delivery class too.
+    for (const auto type : kBodyDataTags) {
+        EXPECT_FALSE(pair.join.SendFrame(TaggedFrame(type, 8), ClassFor(type)))
+            << static_cast<int>(type);
+    }
     pair.to_join->packets.push_back(
         {TaggedFrame(ReplMessageType::BodyState, 8), FrameDelivery::Unreliable});
     pair.join.PumpAdmission(0);
