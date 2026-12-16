@@ -1,12 +1,19 @@
 // Container state through a real world save and load: transactional publication, strict refusal
-// of corrupt members, and zero-container saves that stay byte-identical to the legacy format.
+// of corrupt members, zero-container saves that stay byte-identical to the legacy format, and
+// regional identity admission against the active-region ledger.
 
 #include "../support/GameSessionTestWorld.h"
+#include "../support/IndexedSaveFixture.h"
 
+#include "luminumbra_common/ai/CreaturePersistence.h"
 #include "luminumbra_common/components/SimulationIdentityComponent.h"
 #include "luminumbra_common/containers/ContainerPersistence.h"
 #include "luminumbra_common/core/JobSystem.h"
+#include "luminumbra_common/ecs/EntitySnapshot.h"
+#include "luminumbra_common/persistence/SaveTransaction.h"
 #include "luminumbra_common/persistence/WorldSaveService.h"
+#include "luminumbra_common/world/ActiveRegionLedger.h"
+#include "luminumbra_common/world/GroundObjectStore.h"
 
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
@@ -28,12 +35,18 @@ namespace {
 namespace C = Luminumbra::Containers;
 using Luminumbra::JobSystem;
 using Luminumbra::Components::SimulationIdentityComponent;
+using Luminumbra::Persistence::WorldSaveService;
 using Luminumbra::TestSupport::HeadlessRoot;
 using Luminumbra::TestSupport::ReadClockTestFile;
 using Luminumbra::world::GameSession;
+using Luminumbra::world::RegionKey;
+using Luminumbra::world::WorldClock;
 
 constexpr std::uint64_t kChestId = 701;
 constexpr std::uint64_t kJarId = 702;
+// The regional fixtures own one region and have handed out shared ids 1 and 2.
+constexpr RegionKey kOwner{10, -3};
+constexpr std::uint64_t kRegionalNextId = 3;
 
 std::shared_ptr<const C::ContainerTables> MakeTables() {
     auto tables = std::make_shared<C::ContainerTables>();
@@ -53,11 +66,51 @@ void ConfigureLegacy(GameSession& session, const HeadlessRoot& root, JobSystem& 
     session.SetAetherStateEnabled(false);
 }
 
+void ConfigureRegional(GameSession& session, const HeadlessRoot& root, JobSystem& jobs) {
+    session.SetRootPath(root.root_string());
+    session.SetJobSystem(&jobs);
+    session.SetActiveRegionsEnabled(true);
+    session.SetRegionSchedulerConfig({.work_limit = 0, .hold_ticks = 8, .reduced_shift = 4});
+    session.SetAetherStateEnabled(false);
+    session.SetWeatherRainEnabled(false);
+    session.SetReplicatedSimulationAnchors({});
+}
+
+// Creates a regional world whose ledger owns kOwner and has allocated ids [1, kRegionalNextId).
+void CreateRegionalWorld(GameSession& session) {
+    ASSERT_TRUE(session.CreateWorld("Regional containers", "1337", "default"));
+    const auto save = session.GetWorldSaveDir();
+    auto ledger = session.GetActiveRegionLedger();
+    ASSERT_TRUE(ledger.reserve_persistent_ids(kRegionalNextId));
+    ledger.activate_owned(kOwner, WorldClock{});
+    auto metadata = nlohmann::json::parse(ReadClockTestFile(save / "world_info.json"));
+    WorldClock{}.write_metadata(metadata);
+    ASSERT_TRUE(WorldSaveService::save_metadata_and_active_regions(metadata.dump(), ledger, save));
+    ASSERT_TRUE(session.LoadWorldStateFrom(save)) << session.GetWorldOpenError();
+    ASSERT_EQ(session.GetActiveRegionLedger().next_persistent_id(), kRegionalNextId);
+}
+
+std::string CompositeHash(GameSession& session) {
+    auto result = session.CaptureAuthorityHashes();
+    EXPECT_TRUE(result.capture.has_value());
+    return result.capture ? result.capture->composite : std::string();
+}
+
+void TickOnce(GameSession& session) {
+    session.SetReplicatedSimulationAnchors({});
+    ASSERT_EQ(session.TickSimulation(session.GetSimulationClock().fixed_dt()), 1u);
+    if (const auto& fault = session.GetRegionSchedulerFault())
+        FAIL() << fault->message;
+}
+
 // A locked chest holding pebbles and a jar holding apples, each with a durable identity.
-void AddContainers(GameSession& session, const C::ContainerTables& tables) {
+void AddContainers(GameSession& session,
+                   const C::ContainerTables& tables,
+                   std::uint64_t chest_id = kChestId,
+                   std::uint64_t jar_id = kJarId) {
     auto& registry = session.GetRegistry();
     const auto chest = registry.create();
-    registry.emplace<SimulationIdentityComponent>(chest, kChestId);
+    registry.emplace<SimulationIdentityComponent>(chest, chest_id);
     auto chest_state = C::MakeContainer(*tables.definitions.Find("test_chest"));
     chest_state.store.slots[0] = C::ItemStack{"test_pebble", 7};
     chest_state.locked = true;
@@ -65,7 +118,7 @@ void AddContainers(GameSession& session, const C::ContainerTables& tables) {
     registry.emplace<C::ContainerComponent>(chest, std::move(chest_state));
 
     const auto jar = registry.create();
-    registry.emplace<SimulationIdentityComponent>(jar, kJarId);
+    registry.emplace<SimulationIdentityComponent>(jar, jar_id);
     auto jar_state = C::MakeContainer(*tables.definitions.Find("test_jar"));
     jar_state.store.slots[1] = C::ItemStack{"test_apple", 3};
     registry.emplace<C::ContainerComponent>(jar, std::move(jar_state));
@@ -271,6 +324,163 @@ TEST(GameSessionContainerPersistenceTest, ContainerStateFeedsTheCompositeWorldHa
         registry.destroy(entity);
     }
     EXPECT_EQ(capture().composite, empty.composite);
+}
+
+TEST(GameSessionContainerPersistenceTest,
+     ActiveRegionContainersKeepStateAndHashAcrossReactivation) {
+    for (const bool regions : {false, true}) {
+        SCOPED_TRACE(regions);
+        const HeadlessRoot root;
+        JobSystem jobs;
+        jobs.startup(1);
+        const auto tables = MakeTables();
+        const auto configure = [&](GameSession& game) {
+            if (regions)
+                ConfigureRegional(game, root, jobs);
+            else
+                ConfigureLegacy(game, root, jobs);
+            game.SetContainerTables(tables);
+        };
+        GameSession session;
+        configure(session);
+        if (regions)
+            ASSERT_NO_FATAL_FAILURE(CreateRegionalWorld(session));
+        else
+            ASSERT_TRUE(session.CreateWorld("Legacy containers", "1337", "default"));
+        AddContainers(session, *tables, 1, 2);
+        // A legacy save does not carry the wind, weather and Aether field state, so the
+        // legacy pass saves before its first tick; a regional world ticks its owner first.
+        if (regions) {
+            ASSERT_NO_FATAL_FAILURE(TickOnce(session));
+            ASSERT_TRUE(session.GetActiveRegionLedger().records().contains(kOwner));
+        }
+        const std::string state = C::CanonicalContainerState(session.GetRegistry());
+        const std::string hash = CompositeHash(session);
+        ASSERT_FALSE(state.empty());
+        ASSERT_FALSE(hash.empty());
+
+        const auto save = root.path() / "reactivation-save";
+        ASSERT_TRUE(session.SaveWorldStateTo(save, nullptr, true));
+        ASSERT_TRUE(fs::exists(MemberPath(save)));
+        EXPECT_EQ(fs::exists(WorldSaveService::active_regions_path(save)), regions);
+        EXPECT_TRUE(WorldSaveService::validate_save(save));
+
+        GameSession reopened;
+        configure(reopened);
+        ASSERT_TRUE(reopened.CreateWorld("Reactivation target", "1337", "default"));
+        ASSERT_TRUE(reopened.LoadWorldStateFrom(save)) << reopened.GetWorldOpenError();
+        EXPECT_EQ(C::CanonicalContainerState(reopened.GetRegistry()), state);
+        EXPECT_EQ(CompositeHash(reopened), hash);
+        if (regions) {
+            EXPECT_EQ(reopened.GetActiveRegionLedger().next_persistent_id(), kRegionalNextId);
+            EXPECT_TRUE(reopened.GetActiveRegionLedger().records().contains(kOwner));
+        }
+
+        // Re-activation: the next scheduled tick runs on both sides and must not diverge.
+        ASSERT_NO_FATAL_FAILURE(TickOnce(session));
+        ASSERT_NO_FATAL_FAILURE(TickOnce(reopened));
+        if (regions) {
+            EXPECT_TRUE(reopened.GetActiveRegionLedger().records().contains(kOwner));
+        }
+        EXPECT_EQ(C::CanonicalContainerState(reopened.GetRegistry()), state);
+        EXPECT_EQ(C::CanonicalContainerState(session.GetRegistry()), state);
+        EXPECT_EQ(CompositeHash(reopened), CompositeHash(session));
+    }
+}
+
+TEST(GameSessionContainerPersistenceTest, RegionalLoadRefusesUnallocatedContainerIds) {
+    const HeadlessRoot root;
+    JobSystem jobs;
+    jobs.startup(1);
+    const auto tables = MakeTables();
+    GameSession session;
+    ConfigureRegional(session, root, jobs);
+    session.SetContainerTables(tables);
+    ASSERT_NO_FATAL_FAILURE(CreateRegionalWorld(session));
+    AddContainers(session, *tables, 1, 2);
+    const auto save = session.GetWorldSaveDir();
+    ASSERT_TRUE(session.SaveWorldState());
+    ASSERT_TRUE(fs::exists(MemberPath(save)));
+
+    // Republish the indexed save with the jar at next_persistent_id, an id the ledger never
+    // handed out; everything else (and the index digest) stays consistent.
+    auto snapshot = C::BuildContainerSnapshot(session.GetRegistry());
+    ASSERT_EQ(snapshot.containers.size(), 2u);
+    snapshot.containers[1].id = kRegionalNextId;
+    const std::string unallocated = C::SerializeContainerSnapshot(snapshot);
+    const auto input = root.path() / "unallocated-input";
+    fs::copy(save, input, fs::copy_options::recursive);
+    (void)Luminumbra::Test::PublishIndexedSave(input, [&] {
+        auto* transaction = Luminumbra::Persistence::SaveTransaction::active_for(input);
+        return transaction && transaction->protect({C::kContainerStatePath}, nullptr) &&
+               WorldSaveService::write_member_bytes(
+                   input, C::kContainerStatePath, unallocated, nullptr);
+    });
+    ASSERT_EQ(ReadClockTestFile(MemberPath(input)), unallocated);
+
+    const std::string before = C::CanonicalContainerState(session.GetRegistry());
+    std::vector<std::string> errors;
+    EXPECT_FALSE(WorldSaveService::validate_save(input, &errors));
+    EXPECT_FALSE(session.LoadWorldStateFrom(input));
+    EXPECT_EQ(session.GetWorldOpenError(),
+              "Corrupt container authority: duplicate or unallocated container ID.");
+    // The refusal leaves the live world, its containers and its ledger untouched.
+    EXPECT_EQ(C::CanonicalContainerState(session.GetRegistry()), before);
+    EXPECT_EQ(session.GetActiveRegionLedger().next_persistent_id(), kRegionalNextId);
+    ASSERT_TRUE(session.LoadWorldStateFrom(save)) << session.GetWorldOpenError();
+}
+
+TEST(GameSessionContainerPersistenceTest, RegionalSaveRefusesUnallocatedContainerIds) {
+    const HeadlessRoot root;
+    JobSystem jobs;
+    jobs.startup(1);
+    const auto tables = MakeTables();
+    GameSession session;
+    ConfigureRegional(session, root, jobs);
+    session.SetContainerTables(tables);
+    ASSERT_NO_FATAL_FAILURE(CreateRegionalWorld(session));
+    AddContainers(session, *tables, 1, kRegionalNextId);
+    const auto save = root.path() / "unallocated-save";
+    EXPECT_FALSE(session.SaveWorldStateTo(save, nullptr, true));
+    EXPECT_FALSE(fs::exists(MemberPath(save)));
+}
+
+TEST(GameSessionContainerPersistenceTest, ContainerIdentitiesMustBeAllocatedAndUnshared) {
+    Luminumbra::world::ActiveRegionLedger ledger;
+    ASSERT_TRUE(ledger.reserve_persistent_ids(kRegionalNextId + 2));
+    const Luminumbra::world::GroundObjectStore ground;
+    C::ContainerSnapshot containers;
+    containers.containers.push_back({1, {}});
+    containers.containers.push_back({3, {}});
+    Luminumbra::Ecs::EntityRegistrySnapshot plants;
+    luminumbra::ai::CreatureSnapshot creatures;
+    const auto check = [&] {
+        return Luminumbra::Persistence::ValidateContainerIdentities(
+            containers, ledger, ground, plants, creatures);
+    };
+    EXPECT_EQ(check(), "");
+    const std::string refusal =
+        "Corrupt container authority: duplicate or unallocated container ID.";
+
+    // A persistent plant or a creature already holding the id is a duplicate.
+    plants.entities.push_back({});
+    plants.entities.back().entity_id = 3;
+    EXPECT_EQ(check(), "") << "legacy plant ids are not shared identities";
+    plants.persistent_identity = true;
+    EXPECT_EQ(check(), refusal);
+    plants.entities.back().entity_id = 2;
+    EXPECT_EQ(check(), "");
+    creatures.entities.push_back({});
+    creatures.entities.back().id = 1;
+    EXPECT_EQ(check(), refusal);
+    creatures.entities.back().id = 4;
+    EXPECT_EQ(check(), "");
+
+    // At or beyond next_persistent_id is unallocated.
+    containers.containers.push_back({kRegionalNextId + 2, {}});
+    EXPECT_EQ(check(), refusal);
+    containers.containers.back().id = kRegionalNextId + 3;
+    EXPECT_EQ(check(), refusal);
 }
 
 } // namespace

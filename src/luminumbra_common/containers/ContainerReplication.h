@@ -3,9 +3,9 @@
 // Container state replication (server -> client), delta against an acked baseline.
 //
 // Standalone wire codec: it does NOT change ReplicationProtocol's Snapshot message, its version
-// or the existing entity-state encoding. A transport that carries opaque framed blobs (the
-// ILockstepTransport seam the replication endpoints use) can carry these frames; wiring them
-// into ReplicationEndpoint is documented in docs/prop-containers.md.
+// or the existing entity-state encoding. ReplicationEndpoint carries these payloads in their own
+// frame kinds (ContainerDelta server -> client, ContainerAck client -> server); see
+// docs/prop-containers.md.
 //
 // Rules:
 //   * Only containers whose revision differs from the client's acked revision are sent, each as
@@ -24,6 +24,8 @@
 #include <cstdint>
 #include <functional>
 #include <map>
+#include <string>
+#include <utility>
 #include <vector>
 
 namespace Luminumbra::Containers {
@@ -69,6 +71,25 @@ using InterestFilter = std::function<bool(std::uint64_t)>;
 // Strict and bounded; `out` changes only on success. Empty input is an empty message.
 [[nodiscard]] bool DecodeContainerDelta(const std::vector<std::uint8_t>& frame,
                                         ContainerDeltaMsg& out);
+
+// What a client reports back after applying a delta: the revisions it now holds and the ids it
+// dropped. The server folds it into that client's AckedRevisions. Acks travel unreliably, so a
+// lost one only causes a harmless resend.
+struct ContainerAckMsg {
+    std::vector<std::pair<std::uint64_t, std::uint32_t>> changed;
+    std::vector<std::uint64_t> removed;
+    [[nodiscard]] bool empty() const {
+        return changed.empty() && removed.empty();
+    }
+};
+// The most acked revisions the server keeps per client; acks beyond it are ignored.
+inline constexpr std::size_t kMaxAckedContainers = 65'536;
+
+[[nodiscard]] ContainerAckMsg MakeContainerAck(const ContainerDeltaMsg& applied);
+[[nodiscard]] std::vector<std::uint8_t> EncodeContainerAck(const ContainerAckMsg& msg);
+// Strict and bounded; `out` changes only on success. Empty input is an empty ack.
+[[nodiscard]] bool DecodeContainerAck(const std::vector<std::uint8_t>& frame, ContainerAckMsg& out);
+void ApplyContainerAck(AckedRevisions& acked, const ContainerAckMsg& msg);
 
 // Client mirror update, and the ack a client returns after applying a message.
 void ApplyContainerDelta(std::map<std::uint64_t, ContainerReplState>& mirror,

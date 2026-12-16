@@ -32,8 +32,10 @@
 #include <functional>
 #include <map>
 #include <optional>
+#include <set>
 #include <vector>
 
+#include "../containers/ContainerReplication.h"
 #include "LockstepSession.h"  // ILockstepTransport
 #include "ReplicationDelta.h" // MakeSnapshotDelta / ApplySnapshotDelta
 #include "ReplicationProtocol.h"
@@ -149,6 +151,21 @@ public:
     // is newest-wins and Ack is monotonic. Non-blocking.
     void PumpInbound();
 
+    // Prop container replication (separate frame kinds; the entity snapshot path is untouched).
+    // For every connected client, sends the containers whose revision differs from what that
+    // client has acked, within `budgets`, restricted to what `interest_for(client_id)` admits
+    // (no filter: everything). Containers beyond the budget go out on later calls once earlier
+    // ones are acked. The lock code is never part of the payload. Frames are unreliable and
+    // best effort: a refused send is simply retried on the next call because the delta is
+    // computed against acked state. Returns the number of frames queued to transports.
+    using ContainerInterestFactory = std::function<Containers::InterestFilter(std::uint32_t)>;
+    std::size_t BroadcastContainerDeltas(std::uint64_t server_tick,
+                                         const entt::registry& registry,
+                                         const Containers::ContainerReplBudgets& budgets = {},
+                                         const ContainerInterestFactory& interest_for = {});
+    // Revisions this client has acknowledged (empty for an unknown client).
+    [[nodiscard]] const Containers::AckedRevisions* ContainerAcked(std::uint32_t client_id) const;
+
     // The newest usercmd received from a client (for the sim to apply), or null.
     [[nodiscard]] const UsercmdMsg* LatestUsercmd(std::uint32_t client_id) const;
     [[nodiscard]] std::uint32_t AckedSnapshotSeq(std::uint32_t client_id) const;
@@ -212,6 +229,8 @@ private:
         bool close_pending = false;
         bool closed = false;
         std::uint32_t next_snapshot_seq = 1;
+        // Container revisions this client has acked (bounded by kMaxAckedContainers).
+        Containers::AckedRevisions container_acked;
         //  per-client FULL (post-AOI) snapshots we have sent, keyed by seq,
         // so a delta can be computed against whichever one the client last ACKed.
         // Pruned below the acked seq (older baselines can never be referenced again).
@@ -302,12 +321,26 @@ public:
         return m_player_id;
     }
 
+    // Client-side mirror of the containers the server has replicated to us, keyed by identity
+    // id. Updated by PumpInbound; stale (older server tick) container frames are ignored.
+    [[nodiscard]] const std::map<std::uint64_t, Containers::ContainerReplState>&
+    container_mirror() const {
+        return m_container_mirror;
+    }
+
 private:
     void DrainInbound(FrameReceiveBudget& work);
+    void ApplyContainerFrame(const std::vector<std::uint8_t>& frame);
+    void SendContainerAck();
     void TransportDisconnected(FrameReceiveBudget& work);
 
     std::uint32_t m_player_id = 0;
     ILockstepTransport* m_transport = nullptr;
+    std::map<std::uint64_t, Containers::ContainerReplState> m_container_mirror;
+    std::uint64_t m_container_last_tick = 0;
+    // Applied but not yet acknowledged to the server (merged, later wins).
+    Containers::AckedRevisions m_container_ack_changed;
+    std::set<std::uint64_t> m_container_ack_removed;
     bool m_disconnected = false;
     bool m_disconnect_pending = false;
     bool m_receive_drain_pending = false;

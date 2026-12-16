@@ -7,6 +7,7 @@
 #include <fstream>
 #include <map>
 #include <stdexcept>
+#include <utility>
 
 namespace Luminumbra::Containers {
 namespace {
@@ -286,14 +287,20 @@ bool LoadContainerSnapshot(std::string_view bytes,
     return DecodeContainerSnapshot(bytes, &definitions, &items, out, error);
 }
 
-bool ValidateContainerMemberFraming(std::string_view bytes, std::string& error) {
+bool ValidateContainerMemberFraming(std::string_view bytes,
+                                    std::string& error,
+                                    ContainerSnapshot* decoded) {
     if (bytes.empty()) {
         // A present member is never empty: zero containers write no member at all.
         error = "container state: empty member";
         return false;
     }
-    ContainerSnapshot ignored;
-    return DecodeContainerSnapshot(bytes, nullptr, nullptr, ignored, error);
+    ContainerSnapshot candidate;
+    if (!DecodeContainerSnapshot(bytes, nullptr, nullptr, candidate, error))
+        return false;
+    if (decoded)
+        *decoded = std::move(candidate);
+    return true;
 }
 
 bool WriteContainerStateMember(const std::filesystem::path& save_dir,

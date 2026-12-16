@@ -39,6 +39,10 @@ enum class ReplMessageType : std::uint8_t {
     Usercmd = 0x01,  // client -> server: one tick of player input
     Snapshot = 0x02, // server -> client: authoritative entity-state set
     Ack = 0x03,      // client -> server: latest snapshot received + latest usercmd produced
+    // Prop container state, carried as opaque payloads (the CNR1 delta and CNA1 ack codecs in
+    // containers/ContainerReplication). They never change the Snapshot or Ack encodings above.
+    ContainerDelta = 0x04, // server -> client: container records changed since the client's acks
+    ContainerAck = 0x05,   // client -> server: container revisions the client now holds
 };
 
 // One tick of a player's input (the opaque blob the server applies to that
@@ -131,11 +135,23 @@ EncodeSnapshot(const SnapshotMsg& m,
                const std::function<ReplEntityState(std::size_t)>& read_entity);
 std::vector<std::uint8_t> EncodeAck(const AckMsg& m);
 
+// Wraps an opaque container payload in the replication envelope [u8 type][u32 len][payload].
+// `type` must be ContainerDelta or ContainerAck; returns an empty frame for any other type, an
+// empty payload or one over kMaxContainerFramePayloadBytes.
+inline constexpr std::size_t kMaxContainerFramePayloadBytes = 1u << 20;
+std::vector<std::uint8_t> EncodeContainerFrame(ReplMessageType type,
+                                               const std::vector<std::uint8_t>& payload);
+
 // --- Decode: false on a short/garbled frame (truncation-robust). ---
 bool PeekReplMessageType(const std::vector<std::uint8_t>& frame, ReplMessageType& out_type);
 bool DecodeUsercmd(const std::vector<std::uint8_t>& frame, UsercmdMsg& out);
 bool DecodeSnapshot(const std::vector<std::uint8_t>& frame, SnapshotMsg& out);
 bool DecodeAck(const std::vector<std::uint8_t>& frame, AckMsg& out);
+// Validates the envelope and that its type is `expected` (ContainerDelta or ContainerAck);
+// `payload` changes only on success.
+bool DecodeContainerFrame(const std::vector<std::uint8_t>& frame,
+                          ReplMessageType expected,
+                          std::vector<std::uint8_t>& payload);
 
 // --- Quantization helpers (so the server/client agree on the mapping). ---
 inline std::int32_t ReplQuantPos(float metres) {

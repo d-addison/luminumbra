@@ -2,6 +2,9 @@
 #include "luminumbra_common/containers/ContainerOps.h"
 #include "luminumbra_common/containers/ContainerPersistence.h"
 #include "luminumbra_common/containers/ContainerReplication.h"
+#include "luminumbra_common/net/LockstepSession.h"
+#include "luminumbra_common/net/ReplicationEndpoint.h"
+#include "luminumbra_common/net/ReplicationProtocol.h"
 #include "luminumbra_common/persistence/AuthorityContributor.h"
 
 #include "../support/UniqueTempPath.h"
@@ -936,6 +939,249 @@ TEST_F(ContainerTest, ReplicationDecodeRefusesEveryTruncation) {
     C::ContainerDeltaMsg out;
     EXPECT_TRUE(C::DecodeContainerDelta({}, out));
     EXPECT_TRUE(out.empty());
+}
+
+// --- Replication endpoint wiring -----------------------------------------------------------------
+
+namespace N = Luminumbra::Net;
+
+// Forwards to a transport and records every frame sent through it.
+struct RecordingTransport final : N::ILockstepTransport {
+    explicit RecordingTransport(N::ILockstepTransport& inner_transport)
+        : inner(inner_transport) {}
+    bool SendFrame(const std::vector<std::uint8_t>& frame, N::FrameDelivery delivery) override {
+        sent.push_back(frame);
+        return drop_sends ? true : inner.SendFrame(frame, delivery);
+    }
+    bool TryReceiveFrame(std::vector<std::uint8_t>& out) override {
+        return inner.TryReceiveFrame(out);
+    }
+    [[nodiscard]] bool IsPeerConnected() const override {
+        return inner.IsPeerConnected();
+    }
+    void Close() override {
+        inner.Close();
+    }
+    N::ILockstepTransport& inner;
+    std::vector<std::vector<std::uint8_t>> sent;
+    bool drop_sends = false;
+};
+
+entt::registry MakeJars(Harness& t, std::uint64_t count) {
+    entt::registry world;
+    for (std::uint64_t id = 1; id <= count; ++id) {
+        const auto e = world.create();
+        world.emplace<SimulationIdentityComponent>(e, id);
+        auto jar = C::MakeContainer(*t.defs.Find("test_jar"));
+        jar.store.slots[0] = {"test_apple", static_cast<std::uint32_t>(id)};
+        world.emplace<C::ContainerComponent>(e, std::move(jar));
+    }
+    return world;
+}
+
+TEST_F(ContainerTest, EndpointDeliversBudgetedDeltasAndFoldsClientAcks) {
+    entt::registry world = MakeJars(*this, 10);
+    auto pair = N::MakeLoopbackPair();
+    RecordingTransport server_end(*pair.first);
+    N::ReplicationServer server;
+    server.AddClient(7, &server_end);
+    N::ReplicationClient client(7, pair.second.get());
+    C::ContainerReplBudgets budgets;
+    budgets.max_records = 4;
+
+    std::size_t rounds = 0;
+    while (client.container_mirror().size() < 10) {
+        ASSERT_LT(++rounds, 8u);
+        EXPECT_EQ(server.BroadcastContainerDeltas(rounds, world, budgets), 1u);
+        client.PumpInbound();
+        server.PumpInbound();
+    }
+    // 10 records at 4 per message: three messages, never more than the budget each.
+    EXPECT_EQ(rounds, 3u);
+    ASSERT_EQ(server_end.sent.size(), 3u);
+    for (const auto& frame : server_end.sent) {
+        std::vector<std::uint8_t> payload;
+        C::ContainerDeltaMsg msg;
+        ASSERT_TRUE(N::DecodeContainerFrame(frame, N::ReplMessageType::ContainerDelta, payload));
+        ASSERT_TRUE(C::DecodeContainerDelta(payload, msg));
+        EXPECT_LE(msg.changed.size(), 4u);
+    }
+    ASSERT_NE(server.ContainerAcked(7), nullptr);
+    EXPECT_EQ(server.ContainerAcked(7)->size(), 10u);
+    // Everything is acked: nothing more is sent.
+    EXPECT_EQ(server.BroadcastContainerDeltas(99, world, budgets), 0u);
+    EXPECT_EQ(client.container_mirror().at(3).slots[0], (C::ItemStack{"test_apple", 3}));
+
+    // One change goes out alone, then the removal of a destroyed container.
+    for (const auto e : world.view<C::ContainerComponent>()) {
+        if (world.get<SimulationIdentityComponent>(e).id == 5) {
+            auto& jar = world.get<C::ContainerComponent>(e);
+            jar.store.slots[0] = {"test_apple", 1};
+            ++jar.revision;
+        }
+    }
+    EXPECT_EQ(server.BroadcastContainerDeltas(100, world, budgets), 1u);
+    client.PumpInbound();
+    server.PumpInbound();
+    EXPECT_EQ(client.container_mirror().at(5).slots[0], (C::ItemStack{"test_apple", 1}));
+    for (const auto e : world.view<SimulationIdentityComponent>()) {
+        if (world.get<SimulationIdentityComponent>(e).id == 9) {
+            world.destroy(e);
+            break;
+        }
+    }
+    EXPECT_EQ(server.BroadcastContainerDeltas(101, world, budgets), 1u);
+    client.PumpInbound();
+    server.PumpInbound();
+    EXPECT_FALSE(client.container_mirror().contains(9));
+    EXPECT_FALSE(server.ContainerAcked(7)->contains(9));
+    EXPECT_EQ(server.BroadcastContainerDeltas(102, world, budgets), 0u);
+}
+
+TEST_F(ContainerTest, EndpointResendsUntilAckedAndNeverPutsTheLockCodeOnTheWire) {
+    entt::registry world = MakeWorld(*this, false);
+    Populate(*this, world);
+    auto pair = N::MakeLoopbackPair();
+    RecordingTransport server_end(*pair.first);
+    N::ReplicationServer server;
+    server.AddClient(1, &server_end);
+    N::ReplicationClient client(1, pair.second.get());
+
+    // The client's ack is lost: the server cannot assume delivery and resends the same state.
+    EXPECT_EQ(server.BroadcastContainerDeltas(10, world), 1u);
+    client.PumpInbound();
+    std::vector<std::uint8_t> lost_ack;
+    while (pair.first->TryReceiveFrame(lost_ack)) {}
+    EXPECT_TRUE(server.ContainerAcked(1)->empty());
+    EXPECT_EQ(server.BroadcastContainerDeltas(11, world), 1u);
+    client.PumpInbound(); // Re-applies the same state and acks again, this time delivered.
+    server.PumpInbound();
+    EXPECT_EQ(server.ContainerAcked(1)->size(), 2u);
+    EXPECT_EQ(server.BroadcastContainerDeltas(12, world), 0u);
+    ASSERT_EQ(client.container_mirror().size(), 2u);
+    EXPECT_TRUE(client.container_mirror().at(kChestId).locked);
+
+    // The secret lock code (424242 = 0x67932) appears in no frame the server sent.
+    const std::vector<std::uint8_t> secret = {0x32, 0x79, 0x06, 0x00};
+    for (const auto& frame : server_end.sent)
+        EXPECT_EQ(std::search(frame.begin(), frame.end(), secret.begin(), secret.end()),
+                  frame.end());
+}
+
+TEST_F(ContainerTest, EndpointHonoursPerClientInterestAndRetriesRefusedSends) {
+    entt::registry world = MakeJars(*this, 6);
+    auto near_pair = N::MakeLoopbackPair();
+    auto far_pair = N::MakeLoopbackPair();
+    RecordingTransport near_end(*near_pair.first);
+    RecordingTransport far_end(*far_pair.first);
+    N::ReplicationServer server;
+    server.AddClient(1, &near_end);
+    server.AddClient(2, &far_end);
+    N::ReplicationClient near_client(1, near_pair.second.get());
+    N::ReplicationClient far_client(2, far_pair.second.get());
+    const auto interest_for = [](std::uint32_t client) {
+        return C::InterestFilter(
+            [client](std::uint64_t id) { return client == 1 ? id <= 3 : id > 3; });
+    };
+    EXPECT_EQ(server.BroadcastContainerDeltas(1, world, {}, interest_for), 2u);
+    near_client.PumpInbound();
+    far_client.PumpInbound();
+    server.PumpInbound();
+    EXPECT_EQ(near_client.container_mirror().size(), 3u);
+    EXPECT_EQ(far_client.container_mirror().size(), 3u);
+    EXPECT_TRUE(near_client.container_mirror().contains(1));
+    EXPECT_FALSE(near_client.container_mirror().contains(4));
+    EXPECT_TRUE(far_client.container_mirror().contains(6));
+
+    // A client whose interest narrows is told to drop what fell outside it.
+    const auto narrowed = [](std::uint32_t) {
+        return C::InterestFilter([](std::uint64_t id) { return id == 1; });
+    };
+    EXPECT_EQ(server.BroadcastContainerDeltas(2, world, {}, narrowed), 2u);
+    near_client.PumpInbound();
+    far_client.PumpInbound();
+    server.PumpInbound();
+    EXPECT_EQ(near_client.container_mirror().size(), 1u);
+    EXPECT_EQ(far_client.container_mirror().size(), 1u);
+}
+
+TEST_F(ContainerTest, ClientIgnoresStaleReorderedAndMalformedContainerFrames) {
+    entt::registry world = MakeJars(*this, 2);
+    auto pair = N::MakeLoopbackPair();
+    N::ReplicationClient client(1, pair.second.get());
+    const auto deliver = [&](std::uint64_t tick, std::uint32_t apples) {
+        entt::registry local = MakeJars(*this, 2);
+        for (const auto e : local.view<C::ContainerComponent>())
+            local.get<C::ContainerComponent>(e).store.slots[0] = {"test_apple", apples};
+        const auto delta = C::BuildContainerDelta(local, tick, {});
+        const auto frame = N::EncodeContainerFrame(N::ReplMessageType::ContainerDelta,
+                                                   C::EncodeContainerDelta(delta));
+        ASSERT_FALSE(frame.empty());
+        ASSERT_TRUE(pair.first->SendFrame(frame));
+        client.PumpInbound();
+    };
+    deliver(20, 9);
+    ASSERT_EQ(client.container_mirror().size(), 2u);
+    EXPECT_EQ(client.container_mirror().at(1).slots[0].count, 9u);
+    // An older tick arriving later must not regress the mirror.
+    deliver(10, 1);
+    EXPECT_EQ(client.container_mirror().at(1).slots[0].count, 9u);
+    deliver(21, 4);
+    EXPECT_EQ(client.container_mirror().at(1).slots[0].count, 4u);
+
+    // Garbage never reaches the mirror or crashes the pump.
+    const auto valid =
+        N::EncodeContainerFrame(N::ReplMessageType::ContainerDelta,
+                                C::EncodeContainerDelta(C::BuildContainerDelta(world, 30, {})));
+    for (std::size_t length = 1; length < valid.size(); ++length) {
+        ASSERT_TRUE(pair.first->SendFrame(
+            std::vector<std::uint8_t>(valid.begin(), valid.begin() + length)));
+        client.PumpInbound();
+    }
+    EXPECT_EQ(client.container_mirror().at(1).slots[0].count, 4u);
+    EXPECT_TRUE(N::EncodeContainerFrame(N::ReplMessageType::Snapshot, {1}).empty());
+    EXPECT_TRUE(N::EncodeContainerFrame(N::ReplMessageType::ContainerDelta, {}).empty());
+}
+
+TEST_F(ContainerTest, ServerBoundsAndRefusesMalformedContainerAcks) {
+    auto pair = N::MakeLoopbackPair();
+    N::ReplicationServer server;
+    server.AddClient(1, pair.first.get());
+    const auto send_ack = [&](const std::vector<std::uint8_t>& payload) {
+        ASSERT_TRUE(pair.second->SendFrame(
+            N::EncodeContainerFrame(N::ReplMessageType::ContainerAck, payload)));
+        server.PumpInbound();
+    };
+    C::ContainerAckMsg ack;
+    ack.changed = {{4, 2}, {5, 1}};
+    send_ack(C::EncodeContainerAck(ack));
+    ASSERT_EQ(server.ContainerAcked(1)->size(), 2u);
+    EXPECT_EQ(server.ContainerAcked(1)->at(4), 2u);
+    ack = {};
+    ack.removed = {4};
+    send_ack(C::EncodeContainerAck(ack));
+    EXPECT_FALSE(server.ContainerAcked(1)->contains(4));
+
+    // Truncated and trailing-byte payloads change nothing.
+    ack = {};
+    ack.changed = {{8, 8}};
+    const auto good = C::EncodeContainerAck(ack);
+    for (std::size_t length = 1; length < good.size(); ++length)
+        send_ack(std::vector<std::uint8_t>(good.begin(), good.begin() + length));
+    auto padded = good;
+    padded.push_back(0);
+    send_ack(padded);
+    EXPECT_EQ(server.ContainerAcked(1)->size(), 1u);
+
+    // The per-client table is bounded: acks for new ids beyond the cap are ignored.
+    C::AckedRevisions full;
+    for (std::uint64_t id = 0; id < C::kMaxAckedContainers; ++id)
+        full[id + 100] = 1;
+    C::ContainerAckMsg overflow;
+    overflow.changed = {{1, 1}};
+    C::ApplyContainerAck(full, overflow);
+    EXPECT_EQ(full.size(), C::kMaxAckedContainers);
+    EXPECT_FALSE(full.contains(1));
 }
 
 } // namespace
