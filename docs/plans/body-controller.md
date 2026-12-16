@@ -69,7 +69,7 @@ and `server/` abbreviate `src/luminumbra_client/`, `src/luminumbra_common/` and
 | `common/net/ReplicationProtocol.h`, `kReplProtocolVersion`, `kUsercmdPayloadBytes`, `UsercmdMsg`, `UsercmdReceiver`, `ReplEntityState`, `SnapshotMsg` | Version 1 carries a 19-byte command with tick, player, XZ, yaw and action bits. Newest wins. Snapshots carry baseline, acknowledgement, transform, flags, type and animation state/phase. A missed tap cannot be recovered from a later hold alone. |
 | `common/net/ReplicationAdmission.cpp`, `ReplicationAdmissionState::OnFrame` and `common/net/LockstepSession.h`, `HelloMsg`, `kLockstepProtocolVersion` | Admission shares the reliable version 4 lockstep Hello. A command with the same type byte is distinguished by the 19-byte payload length. Allocate distinct tags for new body traffic. |
 | `common/net/ReplicationEndpoint.cpp`, `ReplicationServer::BroadcastSnapshotEntities` | Snapshot generation sets the acknowledged tick from the latest inbound command, scopes interest around the client's avatar and can delta against acknowledged snapshots. Separate consumption from receipt and anchor interest to the controlled body. |
-| `common/net/ReplicationEndpoint.h`, `LocalPlayerPredictor::Reconcile` and `SnapshotInterpolator::Sample` | Prediction replays constant-speed XZ steps. Remote interpolation clamps at the ends. Replace the prediction step and preserve clamped playback. |
+| `common/net/ReplicationEndpoint.h`, `LocalPlayerPredictor::Reconcile` and `SnapshotInterpolator::Sample` | The legacy path replays constant-speed XZ steps and clamps remote interpolation at the ends. The isolated body fixture binds `BodyPrediction` and `BodySnapshotInterpolator` explicitly. |
 | `common/net/GnsTransport.cpp`, `GnsTransport::SendFrame`, `NetSocketsTransport.cpp`, `NetSocketsTransport::SendFrame`, `ReplicationEndpoint.cpp`, `ReplicationClient::SendUsercmd` and `NetworkSim.h`, `NetworkConditions`, `NetworkSim::Tick` | GNS maps delivery through the shared sockets adapter. Commands use unreliable delivery. The simulator schedules seeded delay, jitter and unreliable loss in ticks. Exercise that seam. |
 | `common/replay/ReplayStream.h`, `ReplayHeader`, `InputRecord`, `SupportedVersion`, `QueuedReplayRecorder` and `server/modes/Replay.cpp`, `RunRecord`, `RunReplay`, `CaptureCheckpoint` | LREC1 versions 3–8 carry opaque tick inputs. This server mode writes and requires empty records, checks every 30 ticks and at the end, and compares region schedules where enabled. A client frame replay alone cannot prove session replay. |
 | `common/world/AuthorityBootDescriptor.h`, `AuthorityBootDescriptor::kVersion`, `EncodeAuthorityBootDescriptor` and `common/ai/EcologyHash.h`, `ComputeEcologySubHash` | Boot version 1 has fixed gate and parameter slots. Regional ecology v3 hashes the serialized creature snapshot. Keep a distinct boot version and update the ecology domain tag when its projection changes. |
@@ -838,6 +838,17 @@ phase transitions. Do not infer a hit from a remote pose.
   relocation, death, ownership change or a different seat. The proposed
   default evaluates contacts at the current authoritative tick for everyone.
   See the [owner choices](@ref body-owner-choices).
+
+The A7.2 overload in `src/luminumbra_server/modes/Replicate.cpp` drives
+the admitted endpoints through `NetworkSim`. The CLI keeps its existing
+loopback smoke. The fixture carries the entire sorted group, including
+next-step impulses, in the existing 4 KiB owner payload. Adjacent history
+entries share a boundary and account for the oldest pre-state separately.
+An incomplete group or missing replay dependency leaves the published group
+intact and requests a full replacement with state acknowledgement sequence
+zero. The client adapter in `src/luminumbra_client/player/BodyPredictionHost.cpp`
+smooths displacements up to 100 mm only while the presentation path is clear.
+These fixture choices leave live authority and saves unchanged.
 
 ### Reproduction
 

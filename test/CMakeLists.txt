@@ -2164,6 +2164,8 @@ add_executable(world_open_refusal_test
     common/SurfaceWorkBudget_test.cpp
     # One owner per tick: the session and runner hosts.
     simulation/BodyHosts_test.cpp
+    net/BodyPredictionHistory_test.cpp
+    ../src/luminumbra_server/modes/Replicate.cpp
     ../src/luminumbra_client/world/WorldgenOverride.cpp
     persistence/async_saved_world_catalog_test.cpp
     persistence/saved_world_catalog_responsiveness_test.cpp
@@ -2363,6 +2365,7 @@ target_link_libraries(client_policy_test PRIVATE
 add_executable(input_capture_one_shot_test
     client/input_capture_one_shot_test.cpp
     client/BodyDeviceParity_test.cpp
+    client/BodyPredictionHost_test.cpp
 )
 target_include_directories(input_capture_one_shot_test PRIVATE
 ../src
