@@ -12,6 +12,7 @@
 #include <iterator>
 #include <stdexcept>
 #include <string>
+#include <system_error>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -37,6 +38,7 @@
 #define STB_IMAGE_RESIZE_IMPLEMENTATION
 #include "stb_image_resize2.h"
 
+#include "luminumbra_common/animation/BodyRootPath.h"
 #include "luminumbra_common/animation/RigCompanion.h"
 #include "luminumbra_common/animation/SkinnedMeshFormat.h"
 
@@ -513,21 +515,30 @@ bool PrepareAnimationClips(const cgltf_data* data,
     return true;
 }
 
+// LANM v2 bytes exactly as written beside the mesh.
+std::string EncodeAnimClip(const luminumbra::animation::AnimClipAsset& asset) {
+    std::string bytes;
+    const auto append = [&](const void* data, size_t size) {
+        bytes.append(static_cast<const char*>(data), size);
+    };
+    append(&asset.header, sizeof(asset.header));
+    for (const auto& track : asset.tracks) {
+        const luminumbra::animation::LanimTrackHeaderV2 header{
+            track.header, static_cast<uint32_t>(track.interpolation)};
+        append(&header, sizeof(header));
+        append(track.times.data(), track.times.size() * sizeof(float));
+        append(track.values.data(), track.values.size() * sizeof(float));
+    }
+    return bytes;
+}
+
 bool WriteAnimationClips(const std::vector<PreparedClip>& clips) {
     for (const auto& clip : clips) {
         std::ofstream output(clip.path, std::ios::binary);
         if (!output)
             return ImportError("animation.write", "Cannot open " + clip.path);
-        output.write(reinterpret_cast<const char*>(&clip.asset.header), sizeof(clip.asset.header));
-        for (const auto& track : clip.asset.tracks) {
-            const luminumbra::animation::LanimTrackHeaderV2 header{
-                track.header, static_cast<uint32_t>(track.interpolation)};
-            output.write(reinterpret_cast<const char*>(&header), sizeof(header));
-            output.write(reinterpret_cast<const char*>(track.times.data()),
-                         static_cast<std::streamsize>(track.times.size() * sizeof(float)));
-            output.write(reinterpret_cast<const char*>(track.values.data()),
-                         static_cast<std::streamsize>(track.values.size() * sizeof(float)));
-        }
+        const std::string bytes = EncodeAnimClip(clip.asset);
+        output.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
         output.close();
         if (!output)
             return ImportError("animation.write", "Cannot finish " + clip.path);
@@ -786,11 +797,98 @@ bool PrepareRigImport(const std::string& input_path,
     return true;
 }
 
+// ----------------------------------------------------------------------------
+// Root-led action paths
+//
+// A sibling "<input stem>.body_root_source.json" (it needs the rig source too) names the rig
+// action paths whose root motion the body follows, each with reviewed integer knots and, when a
+// clip carries the motion, the clip name. The knots are the authority: a named clip must follow
+// them within one millimetre and one yaw unit at every tick, its root translation and yaw are then
+// removed from the visual track, and the stripped clip must show no residual root motion. Each path
+// is baked to "<output stem>.root_path_<id>.json" bound to the stripped clip and the companion
+// authority digest, and published inside the rig generation before its manifest.
+// ----------------------------------------------------------------------------
+
+struct StagedRootPath {
+    std::string name;
+    std::string clipName; // file name of the stripped clip; empty for procedural paths
+    std::string bytes;
+};
+
+bool PrepareRootPaths(const std::string& input_path,
+                      const std::string& output_path,
+                      const RigImport& rig,
+                      const std::vector<Lms2Joint>& joints,
+                      std::vector<PreparedClip>& clips,
+                      std::vector<StagedRootPath>& baked) {
+    namespace body = luminumbra::body;
+    const std::filesystem::path source = OutputStem(input_path) + ".body_root_source.json";
+    std::error_code ec;
+    if (!std::filesystem::exists(source, ec))
+        return true;
+    if (!rig.enabled)
+        return ImportError("root.source", "A root path source needs the rig source beside it.");
+    std::string text;
+    if (std::filesystem::file_size(source, ec) > kMaxRigSourceBytes || !ReadWholeFile(source, text))
+        return ImportError("root.source", "The root path source cannot be read or exceeds 4 MiB.");
+    body::RootPathError error;
+    std::vector<body::RootPathSourceEntry> entries;
+    if (!body::ParseRootPathSource(text, rig.companion.geometry->actionPaths, entries, error))
+        return ImportError(error.rule.c_str(), error.message);
+    const auto& bindings = rig.companion.visual->bindings;
+    const auto root =
+        std::find_if(bindings.begin(), bindings.end(), [](const auto& b) { return b.role == 0; });
+    if (root == bindings.end())
+        return ImportError("root.joint", "The rig root role binds no joint.");
+    const std::string stem = std::filesystem::path(OutputStem(output_path)).filename().string();
+    for (const auto& entry : entries) {
+        body::BakedRootPath out;
+        out.authoritySha256 = rig.companion.authoritySha256;
+        if (!body::RootPathFromKnots(entry.actionPath, entry.loop, entry.knots, out.path, error))
+            return ImportError(error.rule.c_str(), error.message);
+        StagedRootPath staged;
+        staged.name = stem + ".root_path_" + std::to_string(entry.actionPath) + ".json";
+        if (!entry.clip.empty()) {
+            const std::string clipPath = OutputStem(output_path) + "." + entry.clip + ".lanim";
+            const auto clip = std::find_if(
+                clips.begin(), clips.end(), [&](const auto& c) { return c.path == clipPath; });
+            if (clip == clips.end())
+                return ImportError("root.clip",
+                                   "Root path " + std::to_string(entry.actionPath) +
+                                       " names clip '" + entry.clip + "', which is not imported.");
+            body::RootPath extracted;
+            if (!body::ExtractRootPath(
+                    clip->asset, joints, root->joint, entry.loop, extracted, error) ||
+                !body::CompareRootPaths(out.path, extracted, body::kRootParityTolerance, error) ||
+                !body::StripRootMotion(clip->asset, joints, root->joint, error))
+                return ImportError(error.rule.c_str(), entry.clip + ": " + error.message);
+            body::RootPath residual;
+            if (!body::ExtractRootPath(
+                    clip->asset, joints, root->joint, entry.loop, residual, error))
+                return ImportError(error.rule.c_str(), entry.clip + ": " + error.message);
+            if (std::any_of(residual.steps.begin(), residual.steps.end(), [](const auto& s) {
+                    return s != body::RootStep{};
+                }))
+                return ImportError("root.residual",
+                                   entry.clip +
+                                       ": root motion remains after stripping; key the root "
+                                       "rotation more densely.");
+            out.clip = entry.clip;
+            out.clipSha256 = body::Sha256Hex(EncodeAnimClip(clip->asset));
+            staged.clipName = std::filesystem::path(clipPath).filename().string();
+        }
+        staged.bytes = body::EncodeBakedRootPath(out);
+        baked.push_back(std::move(staged));
+    }
+    return true;
+}
+
 template<typename WriteMesh>
 bool PublishRigGeneration(const std::string& input_path,
                           const std::string& output_path,
                           const RigImport& rig,
                           const std::vector<PreparedClip>& clips,
+                          const std::vector<StagedRootPath>& rootPaths,
                           const WriteMesh& writeMesh) {
     namespace fs = std::filesystem;
     using luminumbra::body::RigGenerationFile;
@@ -841,6 +939,14 @@ bool PublishRigGeneration(const std::string& input_path,
             return fail("generation.write", "Cannot stage the companion.");
     }
     names.push_back(companionName);
+    for (const auto& path : rootPaths) {
+        std::ofstream out(stage / path.name, std::ios::binary);
+        out.write(path.bytes.data(), static_cast<std::streamsize>(path.bytes.size()));
+        out.close();
+        if (!out)
+            return fail("generation.write", "Cannot stage " + path.name);
+        names.push_back(path.name);
+    }
 
     RigGenerationFile meshFile;
     RigGenerationFile companionFile;
@@ -876,6 +982,24 @@ bool PublishRigGeneration(const std::string& input_path,
     luminumbra::body::RigError error;
     if (!luminumbra::body::VerifyRigGeneration(stage / manifestName, verified, error))
         return fail(error.rule.c_str(), error.message);
+    // Read every baked root path back as a runtime would: canonical, bound to this companion and
+    // to the stripped clip bytes that were staged with it.
+    for (const auto& path : rootPaths) {
+        std::string bytes;
+        luminumbra::body::BakedRootPath readback;
+        luminumbra::body::RootPathError rootError;
+        if (!ReadWholeFile(stage / path.name, bytes) ||
+            !luminumbra::body::ReadBakedRootPath(bytes, readback, rootError))
+            return fail("root.baked", path.name + ": " + rootError.message);
+        std::string clipBytes;
+        const bool clipBound =
+            path.clipName.empty()
+                ? readback.clipSha256.empty()
+                : ReadWholeFile(stage / path.clipName, clipBytes) &&
+                      readback.clipSha256 == luminumbra::body::Sha256Hex(clipBytes);
+        if (readback.authoritySha256 != verified.companion.authoritySha256 || !clipBound)
+            return fail("root.baked", path.name + " is stale against the staged generation.");
+    }
 
     struct Moved {
         fs::path dest;
@@ -1131,6 +1255,9 @@ bool process_skinned_gltf(cgltf_data* data,
     std::vector<PreparedClip> clips;
     if (!PrepareAnimationClips(data, output_path, joints, clips))
         return false;
+    std::vector<StagedRootPath> rootPaths;
+    if (!PrepareRootPaths(input_path, output_path, rig, joints, clips, rootPaths))
+        return false;
 
     const auto writeMesh = [&](const std::string& path) {
         std::ofstream outFile(path, std::ios::binary);
@@ -1151,7 +1278,7 @@ bool process_skinned_gltf(cgltf_data* data,
     };
 
     if (rig.enabled) {
-        if (!PublishRigGeneration(input_path, output_path, rig, clips, writeMesh))
+        if (!PublishRigGeneration(input_path, output_path, rig, clips, rootPaths, writeMesh))
             return false;
     } else {
         if (!writeMesh(output_path))
