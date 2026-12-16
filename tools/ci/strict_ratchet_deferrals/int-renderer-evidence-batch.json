@@ -1,0 +1,5 @@
+{
+  "schema": 1,
+  "full_tree_inputs": "34d45ce44c90343cdab77b423109c7b9d1f882cfd98db873e66977506e9d7361",
+  "reason": "The batch changes CMake and shared headers, which select the full tree. The pairs beyond CI's per-run limit are not analyzed under the strict flags. The batch was built in full before the last merge of devel."
+}
