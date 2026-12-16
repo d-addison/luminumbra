@@ -653,6 +653,25 @@ void allocate_empty_lut_texture(GLuint& tex, int width, int height, const char* 
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
     glBindTexture(GL_TEXTURE_2D, 0);
 }
+
+void upload_sky_view_from_gpu(GLuint ssbo, GLuint texture) {
+    // RGB16F is not image-store-able, so upload the SSBO into the sky-view texture through a
+    // PIXEL_UNPACK_BUFFER: 3 tightly-packed floats per texel match GL_RGB/GL_FLOAT exactly.
+    glBindBuffer(GL_PIXEL_UNPACK_BUFFER, ssbo);
+    glBindTexture(GL_TEXTURE_2D, texture);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+    glTexSubImage2D(GL_TEXTURE_2D,
+                    0,
+                    0,
+                    0,
+                    SkyAtmosphereLut::kSkyViewWidth,
+                    SkyAtmosphereLut::kSkyViewHeight,
+                    GL_RGB,
+                    GL_FLOAT,
+                    nullptr);
+    glBindTexture(GL_TEXTURE_2D, 0);
+    glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+}
 } // namespace
 
 void SkyAtmosphereLut::prewarm_gpu_compute() {
@@ -754,16 +773,7 @@ bool SkyAtmosphereLut::dispatch_sky_view_gpu(const glm::vec3& sun_dir_world) {
 bool SkyAtmosphereLut::build_sky_view_gpu(const glm::vec3& sun_dir_world) {
     if (!dispatch_sky_view_gpu(sun_dir_world))
         return false;
-
-    // RGB16F is not image-store-able, so upload the SSBO into the sky-view texture through a
-    // PIXEL_UNPACK_BUFFER: 3 tightly-packed floats per texel match GL_RGB/GL_FLOAT exactly.
-    glBindBuffer(GL_PIXEL_UNPACK_BUFFER, m_skyview_ssbo);
-    glBindTexture(GL_TEXTURE_2D, m_skyview_tex);
-    glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
-    glTexSubImage2D(
-        GL_TEXTURE_2D, 0, 0, 0, kSkyViewWidth, kSkyViewHeight, GL_RGB, GL_FLOAT, nullptr);
-    glBindTexture(GL_TEXTURE_2D, 0);
-    glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+    upload_sky_view_from_gpu(m_skyview_ssbo, m_skyview_tex);
 
     // Same-frame publication is contractual for the existing preset, replay
     // and capture consumers. Retain their bounded wait and CPU timeout fallback.
@@ -880,7 +890,9 @@ SkyAtmosphereLut::DeferredResult SkyAtmosphereLut::adopt_deferred_sky_view() {
     m_deferred_fence = nullptr;
     m_skyview_cpu.resize(kSkyViewTexels);
     std::memcpy(m_skyview_cpu.data(), m_deferred_mapped, kSkyViewBytes);
-    update_texture(m_skyview_tex, kSkyViewWidth, kSkyViewHeight, m_skyview_cpu);
+    // Pending refreshes are adopted before a newer dispatch can overwrite the SSBO.
+    // Use its output for the upload and the CPU copy for the ambient reduction.
+    upload_sky_view_from_gpu(m_skyview_ssbo, m_skyview_tex);
     reduce_sky_view_ambient(m_deferred_sun);
     return DeferredResult::Adopted;
 }

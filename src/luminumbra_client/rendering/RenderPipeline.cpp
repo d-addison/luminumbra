@@ -30,13 +30,13 @@
 #include "core/Profiler.h"
 #include "core/StrictNumeric.h"
 #include "luminumbra/core/Types.h"
+#include "luminumbra_client/app/TraversalSoak.h"
 #include "luminumbra_client/core/PresentationClock.h"
 #include "luminumbra_common/components/CoreComponents.h"
 #include "luminumbra_common/components/LightingComponents.h"
 #include "luminumbra_common/core/CaptureContentPaths.h"
 #include "luminumbra_common/core/DeterministicMath.h"
 #include "luminumbra_common/core/Environment.h"
-#include "luminumbra_common/core/GraphicsPresetClassifier.h"
 #include "luminumbra_common/core/GraphicsPresets.h"
 #include "luminumbra_common/persistence/CreatedWorldArtifacts.h"
 #include "luminumbra_common/systems/SHIELD_WorldSystem.h"
@@ -1443,10 +1443,6 @@ RenderContext RenderPipeline::make_froxel_context(const Camera& camera) {
     ctx.sun = m_sun;
     ctx.sky_ambient_color = m_skyAmbientColor;
     const ShadowMap& shadow_map = m_shadow_pass->shadow_map();
-    ctx.shadow_depth_array = GlResources::legacy_texture(
-        m_render_registry, "shadow_depth_array", shadow_map.depth_texture_array);
-    ctx.shadow_tint_array = GlResources::legacy_texture(
-        m_render_registry, "shadow_tint_cascades", m_shadow_pass->tint_texture_array());
     if (shadow_map.cascade_splits.size() >= 5) {
         ctx.cascade_splits = glm::vec4(shadow_map.cascade_splits[1],
                                        shadow_map.cascade_splits[2],
@@ -1484,8 +1480,7 @@ RenderContext RenderPipeline::make_luminance_meter_context() {
     RenderContext ctx;
     ctx.frozen_replay = m_far_world_paired;
     ctx.registry = &m_render_registry;
-    ctx.lit_scene_color =
-        adopt_texture(GlResources::texture_name(m_render_registry, "lighting_color"));
+    ctx.fullscreen.scene = m_render_registry.lit_scene();
     return ctx;
 }
 
@@ -1584,15 +1579,23 @@ bool RenderPipeline::capture_ssao_parity(const std::filesystem::path& out_dir,
         glReadPixels(0, 0, w, h, GL_RED, GL_FLOAT, buf.data());
     };
 
+    const auto render_ssao = [&]() {
+        {
+            PassGl::ScopedDebugMarker group("ssao");
+            m_ssao_pass->execute_ssao(ctx);
+        }
+        {
+            PassGl::ScopedDebugMarker group("ssao_blur");
+            m_ssao_pass->execute_blur(ctx);
+        }
+    };
     bool determinism_ok = true;
     std::vector<float> b1, b2;
     for (int q = 0; q <= 3; ++q) {
         ctx.ssao_quality = q;
-        m_ssao_pass->execute_ssao(ctx);
-        m_ssao_pass->execute_blur(ctx);
+        render_ssao();
         readback_blur(b1);
-        m_ssao_pass->execute_ssao(ctx);
-        m_ssao_pass->execute_blur(ctx);
+        render_ssao();
         readback_blur(b2);
         if (b1 != b2) {
             determinism_ok = false;
@@ -2739,12 +2742,7 @@ void RenderPipeline::set_gpu_pass_timing(bool enabled, std::string_view renderer
         return;
     m_pass_timing = std::make_unique<Client::Measurement::GpuPassTimingRing<Rhi::Timestamps>>();
     // Software drivers may expose functioning timestamps for CPU rasterization.
-    const auto identity = [](GLenum field) -> std::string_view {
-        const auto* value = glGetString ? glGetString(field) : nullptr;
-        return value ? reinterpret_cast<const char*>(value) : "";
-    };
-    const bool software =
-        luminumbra::core::IsSoftwareGlRenderer(identity(GL_VENDOR), identity(GL_RENDERER));
+    const bool software = Rhi::Timestamps::software_renderer();
     m_pass_timing->initialize(true, !software);
     m_pass_timing_recorder =
         std::make_unique<Client::Measurement::GpuPassTimingRecorder>(true, "logs", renderer_report);
@@ -3261,6 +3259,10 @@ void RenderPipeline::render_frame(entt::registry& registry,
     // next rendered frame here, so nested sweeps/previews need no outer loop.
     m_diagnostic_capture = std::move(diagnostic_frame);
     m_diagnostic_deferred_only = deferred_only_capture;
+    if (auto* sample = Client::Measurement::TraversalResourceScope::current()) {
+        sample->gpu_bytes = m_render_registry.allocated_bytes();
+        sample->retired = m_chunk_geometry_pool.retired_count();
+    }
     m_foliage_pass->begin_ground_frame();
 }
 
@@ -4451,12 +4453,8 @@ void RenderPipeline::execute_stage_aerial(const Camera& camera) {
     if (m_isolation_config.renders(Client::ScenarioHarness::IsolationLayer::Aerial)) {
         RenderContext aerial_ctx = make_aerial_context(camera);
         if (!m_far_world_paired)
-            m_aerial_pass->set_froxel_input(
-                m_volumetric_quality,
-                GlResources::import_texture(m_render_registry,
-                                            "froxel_integrated",
-                                            m_froxel_pass->integrated_texture(),
-                                            Rhi::ViewDimension::Volume3D));
+            m_aerial_pass->set_froxel_input(m_volumetric_quality,
+                                            m_froxel_pass->integrated_texture());
         begin_gpu_pass_timer(GpuTimerPass::Aerial);
         m_aerial_pass->execute(aerial_ctx);
         end_gpu_pass_timer(GpuTimerPass::Aerial);

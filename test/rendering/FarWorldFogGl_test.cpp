@@ -358,7 +358,10 @@ TEST_F(FarWorldFogGl, ProductionMoonlitGroundIsDimAndKeepsMaterialChroma) {
     auto program = Production("lighting_pass.frag");
     ASSERT_TRUE(program->IsValid());
     auto& shader = *program;
-    const std::array<glm::vec3, 2> albedos{{{.18f, .10f, .025f}, {.025f, .18f, .015f}}};
+    // Include both diffuse cards from TwilightScene. The filmic curve compresses
+    // daylight more on the lighter card, so soil and grass alone miss a bright key.
+    const std::array<glm::vec3, 4> albedos{
+        {{.18f, .10f, .025f}, {.025f, .18f, .015f}, glm::vec3(.12f), glm::vec3(.30f)}};
     const glm::vec3 weights(.2126f, .7152f, .0722f);
     Input(shader,
           "gPosition",
@@ -385,9 +388,9 @@ TEST_F(FarWorldFogGl, ProductionMoonlitGroundIsDimAndKeepsMaterialChroma) {
     const auto projection = ReversedZPerspective(glm::radians(45.0f), 1, .1f, 2000);
     shader.setMat4("u_gbufferInverseProjection", glm::inverse(projection));
     Depth(shader, "u_sceneDepth", std::vector<float>(extent * extent, DepthAt(10, 2000)));
-    // Bounded product: two saturated materials, both position backends,
-    // live/tagged distant receivers, three lunar elevations and three phases.
-    // Draw the actual shipped grade/BRDF for all 72 night stimuli.
+    // Exercise the release timelapse's midnight elevation as well as the
+    // overhead extreme on both position backends and near/distant receivers.
+    const float midnight = -ComputeSunGeometry(.5f, -kSeasonalTiltAmplitude).upFactor;
     for (const auto& albedo : albedos) {
         Input(shader,
               "gAlbedoRoughness",
@@ -416,7 +419,7 @@ TEST_F(FarWorldFogGl, ProductionMoonlitGroundIsDimAndKeepsMaterialChroma) {
                 shader.setVec3("u_sun.color", glm::vec3(0));
                 glm::vec4 moonless(0);
                 for (const float phase : {0.0f, .5f, 1.0f}) {
-                    for (const float moon_up : {-1.0f, .35f, 1.0f}) {
+                    for (const float moon_up : {-1.0f, .35f, midnight, 1.0f}) {
                         SCOPED_TRACE(::testing::Message()
                                      << albedo.r << ' ' << albedo.g << ' ' << ladder << ' '
                                      << distant << ' ' << phase << ' ' << moon_up);
@@ -426,7 +429,8 @@ TEST_F(FarWorldFogGl, ProductionMoonlitGroundIsDimAndKeepsMaterialChroma) {
                         shader.setFloat("u_moonIllum", phase);
                         shader.setVec3("u_skyAmbientColor", NightAmbientColor(phase, moon_up));
                         shader.setFloat("u_exposure",
-                                        MoonScaledAutoExposure(1.75f, -1, phase, moon_up));
+                                        MoonScaledAutoExposure(
+                                            AutoExposureForElevation(-1), -1, phase, moon_up));
                         const auto actual = Draw();
                         const float luma = 255 * glm::dot(glm::vec3(actual), weights);
                         if (phase == 0 && moon_up == -1) {

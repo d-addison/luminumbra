@@ -875,8 +875,16 @@ ParticlePass::CallerState ParticlePass::CallerState::QueryExternal() {
     return {.cull_enabled = glIsEnabled(GL_CULL_FACE)};
 }
 
+void ParticlePass::apply_blend_state() {
+    // Premultiplied source over the scene scaled by one minus source alpha. The
+    // lit target is float, so a negative dust alpha brightens without clamping.
+    // Particles leave the lit target's alpha channel unchanged.
+    glBlendFuncSeparate(GL_ONE, GL_ONE_MINUS_SRC_ALPHA, GL_ZERO, GL_ONE);
+}
+
 std::size_t ParticlePass::execute_external(const RenderContext& ctx, const Camera& camera) {
     LUMIN_PROFILE_ZONE_N("GL ParticlePass.execute_external");
+    PassGl::ScopedDebugMarker group("particles");
     return execute(ctx, camera, CallerState::QueryExternal());
 }
 
@@ -912,8 +920,9 @@ ParticlePass::execute(const RenderContext& ctx, const Camera& camera, const Call
     // translucent curtain. If ANY active emitter requests alpha blending (rain /
     // splash), use standard src-alpha transparency so the streaks composite as a
     // translucent veil; otherwise keep additive (emissive magical sparkles). The
-    // two never coexist in a scene, so a single per-draw choice is sufficient and
-    // keeps the additive fixture path byte-identical.
+    // two never coexist in a scene, so a single per-draw choice is sufficient.
+    // The fragment stage applies that choice to premultiplied colour, which also
+    // lets ambient dust scale the scene behind it instead of adding light.
     bool any_alpha = false;
     for (const auto& e : m_active_emitters) {
         if (e.data.loaded && e.data.blend == BlendMode::AlphaBlend) {
@@ -921,11 +930,7 @@ ParticlePass::execute(const RenderContext& ctx, const Camera& camera, const Call
             break;
         }
     }
-    if (any_alpha) {
-        glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-    } else {
-        glBlendFunc(GL_SRC_ALPHA, GL_ONE);
-    }
+    apply_blend_state();
     const GLboolean cull_was_enabled = caller.cull_enabled;
     if (cull_was_enabled) {
         glDisable(GL_CULL_FACE);
@@ -986,6 +991,7 @@ ParticlePass::execute(const RenderContext& ctx, const Camera& camera, const Call
     draw_shader->setVec3("u_sunColor", ctx.sun.color);
     draw_shader->setFloat("u_sunIntensity", ctx.sun.intensity);
     draw_shader->setVec3("u_ambientColor", ctx.sky_ambient_color);
+    draw_shader->setInt("u_alphaBlendBatch", any_alpha ? 1 : 0);
 
     // Fixed names use Shader's per-program cache, including capture variants.
     // Shader::Reload clears it only after a successful link; replacement owns a new cache.

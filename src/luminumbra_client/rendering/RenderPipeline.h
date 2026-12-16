@@ -1079,6 +1079,13 @@ public:
     const Client::ScenarioHarness::IsolationConfig& isolation_config() const {
         return m_isolation_config;
     }
+    // Only live terrain uses this hierarchy, for both camera and shadow submissions.
+    void set_terrain_culling(bool enabled) {
+        m_hierarchicalCuller.enabled = enabled;
+    }
+    bool terrain_culling_enabled() const {
+        return m_hierarchicalCuller.enabled;
+    }
 
     // --- Far-LOD region rendering ---
     // Far tile and foliage ground builds use the attached JobSystem's Normal
@@ -2201,6 +2208,7 @@ private:
 
     class HierarchicalCuller {
     public:
+        bool enabled = true;
         void BuildHierarchy(const std::vector<ChunkMeshSnapshot>& chunks);
         void CullRecursive(const glm::vec4 frustum_planes[6],
                            CullingNode* node,

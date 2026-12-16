@@ -3,6 +3,7 @@
 #include "../../FarWorldReplay.h"
 #include "../../RenderContext.h"
 #include "../Program.h"
+#include "Compute.h"
 #include "Resources.h"
 
 #include <array>
@@ -210,6 +211,8 @@ bool resolve(const Draw& draw, ResolvedDraw& r) {
             return false;
         if (input.texture) {
             b.image = Resources::sampled_name(registry, input.texture, input.dimension);
+            if (!b.image)
+                b.image = Gl::sampled_image_name(input.texture, input.dimension);
             if (!b.image)
                 return false;
         } else if (!input.allow_unbound)
@@ -512,6 +515,10 @@ public:
     }
 
 private:
+    bool dispatch(const ComputeDispatch& command) override {
+        return Gl::dispatch(command);
+    }
+
     bool draw(const Draw& command) override {
         ResolvedDraw resolved;
         if (!resolve(command, resolved))

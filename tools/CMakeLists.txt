@@ -22,6 +22,13 @@ if(LUMINUMBRA_BUILD_TOOLS OR BUILD_TESTING)
     if(MINGW)
         target_link_options(luminumbra_active_regions_bench PRIVATE -municode)
     endif()
+
+    add_executable(luminumbra_far_cave_measurement far_cave_measurement.cpp)
+    target_link_libraries(luminumbra_far_cave_measurement PRIVATE luminumbra_common)
+    target_compile_definitions(luminumbra_far_cave_measurement PRIVATE
+        LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
+    luminumbra_configure_first_party_target(luminumbra_far_cave_measurement)
+    luminumbra_pin_fp_determinism(luminumbra_far_cave_measurement)
 endif()
 
 if(LUMINUMBRA_BUILD_TOOLS)
@@ -39,6 +46,8 @@ add_executable(asset_processor
     asset_processor.cpp
     morph_asset_processor.cpp
     "${CMAKE_SOURCE_DIR}/src/luminumbra_common/animation/MorphMesh.cpp"
+    "${CMAKE_SOURCE_DIR}/src/luminumbra_common/animation/RigCompanion.cpp"
+    "${CMAKE_SOURCE_DIR}/src/luminumbra_common/authoring/PrefabDigest.cpp"
     "${CMAKE_SOURCE_DIR}/src/luminumbra_common/core/FilesystemPath.cpp"
 )
 
@@ -52,7 +61,7 @@ target_include_directories(asset_processor SYSTEM PRIVATE
 )
 # Vendor headers are SYSTEM includes: third-party code (stb, meshoptimizer)
 # is not held to the project's -Werror warning policy.
-target_link_libraries(asset_processor PRIVATE meshoptimizer stb_headers)
+target_link_libraries(asset_processor PRIVATE meshoptimizer stb_headers nlohmann_json::nlohmann_json)
 
 # CPU-only station discovery uses the common query surface without a server lifecycle.
 add_executable(luminumbra_station_discovery station_discovery.cpp HydroDomain.cpp)
@@ -66,6 +75,11 @@ endif()
 luminumbra_baseline_startup("${CMAKE_CURRENT_SOURCE_DIR}/station_discovery.cpp")
 
 # CPU-only geometric diagnostics; placement computation has no graphics dependencies.
+add_library(world_anomaly_checks STATIC WorldAnomalyChecks.cpp)
+target_link_libraries(world_anomaly_checks PUBLIC luminumbra_common)
+luminumbra_configure_first_party_target(world_anomaly_checks)
+luminumbra_pin_fp_determinism(world_anomaly_checks)
+
 add_executable(luminumbra_world_anomaly_sweep
     world_anomaly_sweep.cpp
     HydroDomain.cpp
@@ -73,7 +87,7 @@ add_executable(luminumbra_world_anomaly_sweep
 )
 target_include_directories(luminumbra_world_anomaly_sweep PRIVATE
     ../src ../src/luminumbra_client)
-target_link_libraries(luminumbra_world_anomaly_sweep PRIVATE luminumbra_common)
+target_link_libraries(luminumbra_world_anomaly_sweep PRIVATE world_anomaly_checks)
 luminumbra_configure_first_party_target(luminumbra_world_anomaly_sweep)
 luminumbra_pin_fp_determinism(luminumbra_world_anomaly_sweep)
 if(MINGW)
@@ -104,6 +118,19 @@ if(LUMINUMBRA_ENABLE_STATIC_PREVIEW)
 endif()
 
 if(BUILD_TESTING)
+    # Selecting the regression alone also runs the producer. A full CTest run
+    # pays for the six tile builds only once. All fixture counts are exact.
+    set(_cave_report "far-caves-$<CONFIG>.json")
+    add_test(NAME FarCaveMeasurement.CaveDense
+        COMMAND luminumbra_far_cave_measurement "${_cave_report}")
+    set_tests_properties(FarCaveMeasurement.CaveDense PROPERTIES
+        FIXTURES_SETUP far_caves LABELS "world;tools")
+    add_test(NAME FarCaveRegression.ReviewedCounts
+        COMMAND "${CMAKE_COMMAND}" -E compare_files --ignore-eol
+            "${CMAKE_SOURCE_DIR}/test/fixtures/far_volume/cave-dense.json" "${_cave_report}")
+    set_tests_properties(FarCaveRegression.ReviewedCounts PROPERTIES
+        FIXTURES_REQUIRED far_caves LABELS "world;tools")
+
     # Compile the shipping entry separately so the harness changes the FP state
     # before calling it, without a production injection switch or header seam.
     add_library(station_discovery_numeric_entry OBJECT station_discovery.cpp)

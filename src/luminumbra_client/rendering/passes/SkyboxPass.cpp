@@ -2,6 +2,7 @@
 #include "../DiagnosticDrawTable.h"
 #include "../ExposureModel.h"
 #include "../GBufferTargets.h"
+#include "PassGlHelpers.h"
 #include "core/Profiler.h"
 #include "rendering/rhi/DrawResources.h"
 
@@ -206,6 +207,7 @@ void SkyboxPass::execute_external(const RenderContext& ctx,
                                   const Camera& camera,
                                   bool draw_weather_overlay) {
     LUMIN_PROFILE_ZONE_N("GL SkyboxPass.execute_external");
+    PassGl::ScopedDebugMarker group("skybox");
     return execute(ctx, camera, draw_weather_overlay, CallerState::QueryExternal());
 }
 
@@ -360,6 +362,7 @@ void SkyboxPass::execute(const RenderContext& ctx,
 
     if (draw_weather_overlay && ctx.weather_type != WeatherType::None &&
         ctx.weather_intensity > 0.0f) {
+        PassGl::ScopedDebugMarker weather_group("weather_overlay");
         execute_weather_overlay(ctx, camera, projection);
     }
 }

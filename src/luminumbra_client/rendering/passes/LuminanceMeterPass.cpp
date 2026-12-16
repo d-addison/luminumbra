@@ -2,10 +2,8 @@
 #include "app/FrameAttribution.h"
 #include "core/Profiler.h"
 #include "luminumbra_common/core/CaptureContentPaths.h"
-#include "rendering/AttributedGl.h"
-#include "rendering/rhi/gl/FrameBuffers.h"
+#include "rendering/rhi/GraphicsDevice.h"
 
-#include "PassGlHelpers.h"
 #include "core/Log.h"
 #include "rendering/Shader.h"
 
@@ -52,15 +50,14 @@ bool LuminanceMeterPass::ensure_reduce_program(const std::filesystem::path& root
             return false;
         }
         m_reduce_program.label("shader.luminance_reduce");
-        glGenBuffers(1, &m_reduce_ssbo);
-        if (m_reduce_ssbo == 0) {
+        if (!Rhi::prepare_compute(m_reduce_program.handle(),
+                                  {.samples = {{"u_scene", Rhi::ViewDimension::Image2D}},
+                                   .buffers = {{1, Rhi::Access::Write, sizeof(float)}}}) ||
+            !m_reduce_ssbo.allocate(
+                sizeof(float), "luminance_reduce.ssbo", Rhi::BufferUsage::ReadbackSource)) {
             m_reduce_program.reset();
             return false;
         }
-        glBindBuffer(GL_SHADER_STORAGE_BUFFER, m_reduce_ssbo);
-        glBufferData(GL_SHADER_STORAGE_BUFFER, sizeof(float), nullptr, GL_DYNAMIC_COPY);
-        glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
-        PassGl::label_gl_object(GL_BUFFER, m_reduce_ssbo, "luminance_reduce.ssbo");
     }
     return true;
 }
@@ -77,19 +74,18 @@ bool LuminanceMeterPass::execute(const RenderContext& ctx, const std::filesystem
     if (!ensure_reduce_program(root_path)) {
         return false;
     }
-    m_reduce_program.use();
-    glActiveTexture(GL_TEXTURE0);
-    glBindTexture(GL_TEXTURE_2D, ctx.lit_scene_color.id);
-    glUniform1i(m_reduce_program.parameter_location("u_scene"), 0);
-    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 1, m_reduce_ssbo);
-    Luminumbra::Rendering::AttributedGl::Submit(glDispatchCompute, GLuint{1}, GLuint{1}, GLuint{1});
-    // The ring's GPU->GPU copy must observe the SSBO write.
-    glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT | GL_BUFFER_UPDATE_BARRIER_BIT);
-    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 1, 0);
-    Luminumbra::Rendering::AttributedGl::UseProgram(glUseProgram, 0);
+    const Rhi::SampleView scene[]{{ctx.fullscreen.scene.color}};
+    const Rhi::BufferView output[]{
+        {m_reduce_ssbo.handle(), Rhi::NextUse::Storage | Rhi::NextUse::CopySource}};
+    if (!Rhi::current_device().graphics().dispatch({.program = m_reduce_program.handle(),
+                                                    .x = 1,
+                                                    .resources = ctx.registry,
+                                                    .samples = scene,
+                                                    .buffers = output,
+                                                    .exit = Rhi::ComputeExit::UnbindBuffers}))
+        return false;
     if (m_readback.ensure(sizeof(float), 3) && m_readback.begin()) {
-        m_readback.copy_region(
-            Rhi::Gl::BorrowedBuffer(m_reduce_ssbo, sizeof(float)).handle(), 0, 0, sizeof(float));
+        m_readback.copy_region(m_reduce_ssbo.handle(), 0, 0, sizeof(float));
         m_readback.submit();
     }
     return true;
@@ -97,10 +93,7 @@ bool LuminanceMeterPass::execute(const RenderContext& ctx, const std::filesystem
 
 void LuminanceMeterPass::destroy() {
     m_reduce_program.reset();
-    if (m_reduce_ssbo) {
-        glDeleteBuffers(1, &m_reduce_ssbo);
-        m_reduce_ssbo = 0;
-    }
+    m_reduce_ssbo.reset();
     m_readback.shutdown();
 }
 

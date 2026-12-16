@@ -126,6 +126,8 @@ struct Blit {
     bool window = false;
 };
 
+struct ComputeDispatch;
+
 class CommandEncoder {
 public:
     virtual ~CommandEncoder() = default;
@@ -134,6 +136,7 @@ public:
     [[nodiscard]] bool draw_fullscreen(const Draw& command) {
         return draw(command);
     }
+    [[nodiscard]] virtual bool dispatch(const ComputeDispatch& command) = 0;
     [[nodiscard]] virtual bool present(const Blit& blit) = 0;
     [[nodiscard]] virtual bool copy_depth(const Blit& blit, bool already_copied) = 0;
     [[nodiscard]] virtual bool

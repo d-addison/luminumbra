@@ -1499,6 +1499,13 @@
       "source": "Luminumbra test fixtures"
     },
     {
+      "bytes": 3970,
+      "license": "MIT",
+      "path": "test/fixtures/far_volume/cave-dense.json",
+      "sha256": "0be0b3590916e15f7932cd1ec3151ccb0479338d12cbe22d72adb662fc8cc2df",
+      "source": "Luminumbra test fixtures"
+    },
+    {
       "bytes": 3750,
       "license": "MIT",
       "path": "test/fixtures/far_volume/export_foundation.cpp",
@@ -1520,6 +1527,13 @@
       "source": "Luminumbra test fixtures"
     },
     {
+      "bytes": 5355,
+      "license": "MIT",
+      "path": "test/fixtures/fracture/make_fracture_fixture.py",
+      "sha256": "a969855f382fc597e506564a260d83366e7ccae0dda2832e5c40d64072f91266",
+      "source": "Luminumbra test fixtures"
+    },
+    {
       "bytes": 3340,
       "license": "MIT",
       "path": "test/fixtures/historical-defaults-off.json",
@@ -1527,10 +1541,10 @@
       "source": "Luminumbra test fixtures"
     },
     {
-      "bytes": 270,
+      "bytes": 302,
       "license": "MIT",
       "path": "test/fixtures/saves/revision6-hills/world_info.json",
-      "sha256": "6b171b2989cd34a13672bc49e6883451aa2127f8c1a145459f0262d6ba7803e5",
+      "sha256": "311b071cbb10adc9cd0d7b7fe0c7e9ccbf1e3e104c11dea9f36fb32dc970fc1c",
       "source": "Luminumbra test fixtures"
     },
     {
@@ -1625,10 +1639,10 @@
       "source": "Luminumbra test fixtures"
     },
     {
-      "bytes": 1160,
+      "bytes": 1593,
       "license": "MIT",
       "path": "test/fixtures/world_content/make_glbs.py",
-      "sha256": "a8e9f08f15d6637abee4fe5ab37378ea5921dff5b0b25410d61691744cf45a77",
+      "sha256": "a3ae1a3b26a25aafbcbc7d4ace0ebdafc132a5c7de71e31e8f81fab3f2c0b1ad",
       "source": "Luminumbra test fixtures"
     },
     {
@@ -1803,7 +1817,7 @@
       "bytes": 2934,
       "license": "MIT",
       "path": "worlds/atlas/presets/default.json",
-      "sha256": "8f611b924b213deb0e9d5194461b095b906e68addb59d642ad6dba026d39e524",
+      "sha256": "8e54090138660b18b751445831cb1a2daba8dfc322c1abaa4552260d1b7983bd",
       "source": "Luminumbra authored worlds"
     },
     {

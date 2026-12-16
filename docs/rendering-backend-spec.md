@@ -2,7 +2,7 @@
 
 **Owner decision.** Diligent over Vulkan is the first production backend
 planned behind Luminumbra's thin RHI. The owner approved continuing the GL-only
-migration for #93. Steps 1–5 are complete. OpenGL 4.5 core remains the
+migration for #93. Steps 1–6 are complete. OpenGL 4.5 core remains the
 shipping path. This plan covers the rendering work in #72 and the profiling
 requirements in #1414.
 
@@ -329,6 +329,16 @@ The final blit retains linear scaling. The post draw samples the same scene and
 storage. Sky scattering LUT generation stays on the existing compute path.
 Pass timers still bracket the same work in the pipeline.
 
+Step 6 adds a checked compute dispatch to the encoder, with a GL adapter for
+luminance metering, Hi-Z reduction, froxel injection and integration, and
+the foliage count, prefix and emit queries. A dispatch declares its samplers,
+storage images, buffers and constants in a layout that must cover each linked
+input exactly once. It names the next use of every written resource. A
+rejected dispatch leaves bindings, counters and the command stream untouched.
+Storage images and buffers are owned by the adapter. A fullscreen draw can
+sample a compute-owned image when the registry has no entry for it, which is how
+the froxel volumes reach aerial rendering and capture.
+
 1. **Device and queues.** Create on the window/render thread. Return either a
    live device and immutable capability snapshot or a classified failure. Expose
    one graphics queue supporting compute and copies first. Optional dedicated
@@ -527,6 +537,11 @@ window presentation, scaled preview and both identity and graded look LUTs.
 Retire and reimport the same native object to check that old handles refuse
 submission before changing bindings, counters or history.
 
+For step 6 run `rhi_compute_test` and `hiz_pyramid_test` under the same Xvfb
+settings. They cover luminance readback, odd mip extents, froxel injection and
+integration, the foliage prefix command and blade order, layouts that miss or
+repeat a linked input, and invalid bindings that must leave state untouched.
+
 Match pass IDs, order, scope counts, frame joins, ring availability and dropped
 sample semantics with `RenderMeasurementGpuQueries` and attribution tests.
 Repeat fixed native runs with timing off/on, report distributions and overhead
@@ -551,13 +566,15 @@ left **3,566** across 58 files. Step 3 removes 142 more sites from the
 census, leaving **3,424** across 56 files. Integration removed 6 hot query
 sites, leaving **3,418**. Step 4 removes another 89 sites, leaving **3,329**
 across 51 files. Step 5 removes 321 more sites, leaving **3,008** across
-46 files.
+46 files. Step 6 removes 77 sites from the step 4 tree, leaving **3,252**.
+The integration of steps 5 and 6 leaves **2,931** across 43 files, after routing
+the software-renderer probe through the timestamp backend.
 
 Each row below includes the preceding GL checks while GL is changing. Rows with
 multiple passes or subsystems are repeated **once per named pass or subsystem**,
 each with a separate diff and active fixture. Paths are relative to client
 rendering unless qualified. Dependencies denote prerequisites, independent
-repetitions can land separately. Rows 1–5 are implemented.
+repetitions can land separately. Rows 1–6 are implemented.
 
 | Step | Needs | Owner backend choice first | Files and work | Additional detector and acceptance |
 |---|---|---|---|---|

@@ -112,9 +112,10 @@ inline float MoonAdaptation(float illumination, float moonUpFactor) {
     return glm::smoothstep(0.0f, 1.0f, MoonLightFactor(illumination, moonUpFactor));
 }
 
-// The key and the fill share the surface exposure cap. Keep the brightest
-// unshadowed receiver below half its daylight luma after the filmic grade.
-inline constexpr float kMoonRadianceGain = 0.75f;
+// At the full-moon exposure ceiling the 30% diffuse card reaches 0.493 of
+// its daylight luma after grading. Limit the directional key here so shaded
+// soil keeps the ambient fill it needs when the moon is low.
+inline constexpr float kMoonRadianceGain = 0.50f;
 
 inline glm::vec3 MoonKeyRadiance(const glm::vec3& base, float moonUpFactor) {
     return base * kMoonRadianceGain * MoonLightFactor(1.0f, moonUpFactor);

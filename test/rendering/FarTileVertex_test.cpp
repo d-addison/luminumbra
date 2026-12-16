@@ -1,6 +1,8 @@
 #include "luminumbra_client/rendering/FarTileVertex.h"
 #include "luminumbra_client/rendering/FarVolumeRenderMesh.h"
+#include "luminumbra_client/rendering/FarWorldRenderer.h"
 #include "luminumbra_client/rendering/FarWorldWaterMesh.h"
+#include "luminumbra_common/world/FarVolumeRuntime.h"
 
 #include <gtest/gtest.h>
 
@@ -271,6 +273,24 @@ TEST(FarTileVertexQuantisation, ErrorBoundPerLevel) {
     }
 }
 
+TEST(FarTileVertexQuantisation, FirstHalfStepRoundsOnlyAtTheMidpoint) {
+    for (const auto& tier : kFarTierTable) {
+        SCOPED_TRACE(tier.tile_edge_meters);
+        const double horizontal = tier.sample_spacing_meters / 512.0;
+        const Point half{horizontal, horizontal * 4, horizontal};
+        Point below = half;
+        for (auto& component : below)
+            component = std::nextafter(component, 0.0);
+        FarTileVertex vertex;
+        ASSERT_TRUE(EncodeFarTileVertex(below, {0, 1, 0}, 0, tier.tile_edge_meters, vertex));
+        // Subtracting in double can round an excess of half an ulp away.
+        EXPECT_EQ(DecodeFarTilePosition(vertex, tier.tile_edge_meters), glm::vec3(0));
+        ASSERT_TRUE(EncodeFarTileVertex(half, {0, 1, 0}, 0, tier.tile_edge_meters, vertex));
+        for (const auto code : vertex.position)
+            EXPECT_EQ(code, 1u);
+    }
+}
+
 TEST(FarTileVertexQuantisation, InvalidSourcesPreserveOutputAndCharge) {
     FarVolumeMemoryPool pool(1024 * 1024);
     FarVolumeMemoryLease retained(pool);
@@ -346,6 +366,71 @@ TEST(FarTileVertexCracks, AdjacentTilesDecodeIdenticalBorderPositions) {
         EXPECT_EQ(CountBorderCracks(level, ProductionQuantiser), 0u);
     }
 }
+
+TEST(FarTileVertexCracks, ShaderAdditionMatchesAcrossOriginsAndUnequalSpans) {
+    struct Allocation final : FarVolumeGpuAllocation {
+        std::uint64_t bytes() const noexcept override {
+            return 48;
+        }
+    } allocation;
+    FarVolumeMemoryPool pool(1024 * 1024);
+    const Point camera{173.123456, -10.01234, -219.98765};
+    for (std::size_t level = 1; level <= kFarTierCount; ++level) {
+        SCOPED_TRACE(level);
+        const auto& tier = kFarTierTable[level - 1];
+        const double edge = tier.tile_edge_meters;
+        for (const std::size_t axis : {0u, 2u}) {
+            SCOPED_TRACE(axis);
+            auto left = Source(level, -1, -1);
+            auto right = Source(level, axis == 0 ? 0 : -1, axis == 2 ? 0 : -1, -256);
+            // Canonical vertical edge crossings just below, on and above
+            // the first Y half-step, from binary32 density pairs.
+            for (float density :
+                 {std::nextafter(127.f, 128.f), 127.f, std::nextafter(127.f, 0.f)}) {
+                Point p{edge / 2, tier.sample_spacing_meters / (1.0 + density), edge / 2};
+                p[axis] = edge;
+                p[2 - axis] += double(left.vertices.size()) * tier.sample_spacing_meters;
+                left.vertices.push_back({p, {0, 1, 0}, 1});
+                p[axis] = 0;
+                p[1] += 256;
+                right.vertices.push_back({p, {0, 1, 0}, 1});
+            }
+            left.indices = right.indices = {0, 1, 2};
+            std::array<std::array<std::uint32_t, 3>, 3> border_bits{};
+            for (const auto* source : {&left, &right}) {
+                FarVolumeMemoryLease retained(pool);
+                const auto mesh = Build(*source, pool, retained);
+                ASSERT_EQ(mesh.indices.size(), border_bits.size());
+                FarVolumeDrawRecord record;
+                record.request = mesh.request;
+                record.origin_meters = mesh.origin_meters;
+                record.resource = &allocation;
+                ASSERT_TRUE(ToFarTileKey(mesh.request.key, record.identity.key));
+                FarWorldDrawCommand command;
+                ASSERT_TRUE(MakeFarWorldDrawCommand(record, camera, 3, command));
+                for (std::size_t i = 0; i < border_bits.size(); ++i) {
+                    const auto& v = mesh.vertices[mesh.indices[i]];
+                    const auto local = DecodeFarTilePosition(v, command.tile_edge_meters);
+                    const auto world = WorldPoint(v, mesh);
+                    EXPECT_EQ(world[1], i == 0 ? 0.0 : tier.sample_spacing_meters / 64.0);
+                    for (std::size_t j = 0; j < 3; ++j) {
+                        // g_buffer.vert uses binary32 for the actual raster position.
+                        const float relative =
+                            local[static_cast<int>(j)] + command.relative_origin[j];
+                        EXPECT_NEAR(
+                            relative, world[j] - camera[j], j == 1 ? 1.0 / 256 : 1.0 / 1024);
+                        const auto bits = std::bit_cast<std::uint32_t>(relative);
+                        if (source == &left)
+                            border_bits[i][j] = bits;
+                        else
+                            EXPECT_EQ(bits, border_bits[i][j]);
+                    }
+                }
+            }
+        }
+    }
+}
+
 TEST(FarTileVertexCracks, DetectorRejectsNaivePerTileBoundsQuantiser) {
     for (std::size_t level = 1; level <= kFarTierCount; ++level) {
         SCOPED_TRACE(level);

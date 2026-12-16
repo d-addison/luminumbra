@@ -9,7 +9,7 @@ import os
 import struct
 import sys
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Callable, Iterable
 
 
 GLB_MAGIC = b"glTF"
@@ -525,10 +525,12 @@ class Validator:
         joint_count = len(joint_nodes)
         if joint_count == 0:
             self.add("skin.joints", "skin must contain at least one joint")
-        if joint_count > MAX_JOINTS_PER_SKELETON:
+        expanded_count = max(joint_count, self._validate_expanded_skeleton(joint_nodes))
+        if expanded_count > MAX_JOINTS_PER_SKELETON:
             self.add(
                 "skin.joint_limit",
-                f"skin has {joint_count} joints; the engine limit is {MAX_JOINTS_PER_SKELETON}",
+                f"skin has {joint_count} joints and {expanded_count} with their ancestors; "
+                f"the producer limit is {MAX_JOINTS_PER_SKELETON}",
             )
 
         nodes = self.document.get("nodes", [])
@@ -580,6 +582,77 @@ class Validator:
 
         self._validate_mesh_bindings()
         self._validate_joint_ranges(joint_count)
+
+    def _validate_expanded_skeleton(self, joint_nodes: list[Any]) -> int:
+        """Return the expanded joint count: each skin joint plus its ancestors, once.
+
+        The importer keeps every transform ancestor of a skin joint up to the scene
+        root, so the producer limit applies to this union, not to the skin's own list.
+        """
+        nodes = self.document.get("nodes", [])
+        if not isinstance(nodes, list):
+            return 0
+        parents: dict[int, int] = {}
+        multiple_parents: set[int] = set()
+        for node_index, node in enumerate(nodes):
+            children = node.get("children") if isinstance(node, dict) else None
+            if not isinstance(children, list):
+                continue
+            for child in children:
+                if not isinstance(child, int) or not 0 <= child < len(nodes):
+                    continue
+                if child in parents:
+                    multiple_parents.add(child)
+                parents[child] = node_index
+
+        expanded: set[int] = set()
+        roots: set[int] = set()
+        refused = False
+        for node_index in joint_nodes:
+            if not isinstance(node_index, int) or not 0 <= node_index < len(nodes):
+                continue
+            path: list[int] = []
+            current: int | None = node_index
+            while current is not None:
+                if current in path:
+                    if not refused:
+                        self.add("skin.hierarchy", "the skin's ancestors form a cycle")
+                    refused = True
+                    break
+                path.append(current)
+                if current in multiple_parents and not refused:
+                    self.add("skin.hierarchy", f"node {current} has more than one parent")
+                    refused = True
+                parent = parents.get(current)
+                if parent is None:
+                    roots.add(current)
+                current = parent
+            expanded.update(path)
+        if len(roots) > 1 and not refused:
+            self.add("skin.hierarchy", "skin joints must share one scene root")
+
+        scenes = self.document.get("scenes")
+        if isinstance(scenes, list) and scenes:
+            selected = self.document.get("scene")
+            if not isinstance(selected, int):
+                selected = 0 if len(scenes) == 1 else None
+            if isinstance(selected, int) and 0 <= selected < len(scenes):
+                in_scene: set[int] = set()
+                pending = [
+                    index for index in scenes[selected].get("nodes", []) if isinstance(index, int)
+                ]
+                while pending:
+                    index = pending.pop()
+                    if index in in_scene or not 0 <= index < len(nodes):
+                        continue
+                    in_scene.add(index)
+                    node = nodes[index]
+                    children = node.get("children") if isinstance(node, dict) else None
+                    if isinstance(children, list):
+                        pending.extend(child for child in children if isinstance(child, int))
+                if not expanded <= in_scene:
+                    self.add("skin.scene", "all joint ancestors must belong to the selected scene")
+        return len(expanded)
 
     def _validate_mesh_bindings(self) -> None:
         nodes = self.document.get("nodes", [])
@@ -674,6 +747,15 @@ class Validator:
                         joint=node if isinstance(node, int) else None,
                     )
 
+    def read_accessor(self, index: int) -> list[tuple[float | int, ...]]:
+        """Return decoded lanes for profile readback, sharing the validation cache."""
+        if type(index) is not int or not 0 <= index < len(self.document["accessors"]):
+            raise GlbError(f"invalid accessor index {index}")
+        values = self._decode_accessor(index, None, None, "readback")
+        if values is None:
+            raise GlbError(f"cannot decode accessor {index}")
+        return values
+
     def _decode_accessor(
         self, index: int, mesh: int | None, primitive: int | None, attribute: str
     ) -> list[tuple[float | int, ...]] | None:
@@ -756,7 +838,13 @@ class Validator:
 
 
 def parse_glb(path: Path) -> tuple[dict[str, Any], bytes]:
-    data = path.read_bytes()
+    return parse_glb_bytes(path.read_bytes())
+
+
+def parse_glb_bytes(
+    data: bytes, *, json_loader: Callable[[str], Any] = json.loads
+) -> tuple[dict[str, Any], bytes]:
+    """Parse the same immutable bytes used for a file digest."""
     if len(data) < 12:
         raise GlbError("file is shorter than the GLB header")
     magic, version, declared_length = struct.unpack_from("<4sII", data, 0)
@@ -784,7 +872,7 @@ def parse_glb(path: Path) -> tuple[dict[str, Any], bytes]:
     if sum(1 for chunk_type, _ in chunks if chunk_type == JSON_CHUNK) != 1:
         raise GlbError("GLB must contain exactly one JSON chunk")
     try:
-        document = json.loads(chunks[0][1].decode("utf-8").rstrip(" \t\r\n\0"))
+        document = json_loader(chunks[0][1].decode("utf-8").rstrip(" \t\r\n\0"))
     except (UnicodeDecodeError, json.JSONDecodeError) as error:
         raise GlbError(f"invalid GLB JSON chunk: {error}") from error
     if not isinstance(document, dict):

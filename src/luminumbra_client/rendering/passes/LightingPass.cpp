@@ -3,6 +3,7 @@
 #include "../IndexedUniformNames.h"
 #include "../RenderingDefaults.h"
 #include "DebugViewPass.h"
+#include "PassGlHelpers.h"
 #include "core/Profiler.h"
 #include "core/StrictNumeric.h"
 #include "rendering/PerfLeverProbe.h"
@@ -214,6 +215,7 @@ LightingPass::CallerState LightingPass::CallerState::QueryExternal() {
 
 void LightingPass::execute_external(const RenderContext& ctx, bool skybox_follows) {
     LUMIN_PROFILE_ZONE_N("GL LightingPass.execute_external");
+    PassGl::ScopedDebugMarker group("lighting");
     return execute(ctx, CallerState::QueryExternal(), skybox_follows);
 }
 

@@ -39,6 +39,8 @@ See [world format compatibility](engine-guide.md).
   labels, RenderDoc and Nsight Graphics evidence, and separate CPU-side PIX timing.
 - [Visual regression](visual-regression.md) explains maintained captures and
   visual evidence.
+- [Headless world anomaly sweep](development/world-anomaly-sweep.md) lists
+  the commands and default-seed findings for prop, roof and terrain seam checks.
 - [Installed static prefab preview](static-preview.md) describes the neutral
   production renderer, supported materials, camera and capture evidence.
 - [Persistent viewport host](persistent-viewport.md) describes authenticated
@@ -52,6 +54,9 @@ See [world format compatibility](engine-guide.md).
   per-system distant policy, format additions and the performance contract.
 - [Far authority overlay](far-authority-overlay.md) documents the FSV1 byte
   layout, limits and refusal table for edit-baked far bricks.
+- [Generated roadmap](roadmap-generated.md) maps issue dependencies across
+  milestones, with the critical path and dependency problems
+  (`tools/roadmap/generate_roadmap.py`).
 - [Known limitations](known-limitations.md) is an honest inventory of the
   engine's current boundaries.
 
