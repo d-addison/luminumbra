@@ -19573,7 +19573,10 @@ void CheckStampedHistoryLoad(StampEvidence evidence) {
     plants.emplace<C::PlantRegionComponent>(plant, id, owner.x, owner.z, prior_tick);
     const auto input = root.path() / "stamped-history";
     fs::create_directories(input);
-    nlohmann::json metadata = {{"container_version", P::WorldSaveService::kContainerVersion}};
+    // Saves without the terrain generation marker are refused as obsolete.
+    nlohmann::json metadata = {{"container_version", P::WorldSaveService::kContainerVersion},
+                               {"terrainGenerationRevision", 1},
+                               {"authorityRulesRevision", 19}};
     clock.write_metadata(metadata);
     const auto snapshot = Foliage::BuildPlantEntitySnapshot(plants, true);
     {
