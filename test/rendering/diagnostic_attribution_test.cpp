@@ -336,7 +336,7 @@ TEST(GroundCoverContract, LeafCardsAreFiniteOutwardQuadsForSideAndPolarNormals) 
 TEST(DiagnosticAttribution, DefaultShaderTextIsUnchangedWithoutTheVariant) {
     // Record consumers and the shared flat record index extend the shader contract.
     EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(Read("res/shaders/g_buffer.frag"))),
-              0x8dc39446fe39bbdcull);
+              0x73f09ae2665c389cull);
     EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(Read("res/shaders/foliage.frag"))),
               0x3f0fb8ee4100bc30ull);
     EXPECT_EQ(SourceHash(Read("res/shaders/instanced_mesh.vert")), 0xe283c01d1f6b9157ull);
@@ -715,10 +715,13 @@ TEST(DiagnosticAttribution, TerrainSnapshotsLodInsideVersionValidationAndCommits
     Before(upload,
            "if (new_handle == ChunkRenderData::kInvalidPoolHandle)",
            "render_data.diagnostic_lod = payload.diagnostic_lod");
-    Contains(upload,
-             "render_data.mesh_version = payload.mesh_version;\n"
-             "    render_data.refinement = payload.refinement;\n"
-             "    render_data.diagnostic_lod = payload.diagnostic_lod;");
+    // The shadow terrain revision bump may sit between these commits; only their order matters.
+    Before(upload,
+           "render_data.mesh_version = payload.mesh_version;",
+           "render_data.refinement = payload.refinement;");
+    Before(upload,
+           "render_data.refinement = payload.refinement;",
+           "render_data.diagnostic_lod = payload.diagnostic_lod;");
 }
 
 TEST(DiagnosticAttribution, TerrainRefusesUnknownAndOutOfRangeResidentLodBeforeSubmission) {

@@ -6,10 +6,14 @@ while preprocessing and inventory always run on real synthetic source trees.
 """
 
 import argparse
+import copy
 from contextlib import redirect_stderr, redirect_stdout
+import dataclasses
 import io
+import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -26,6 +30,33 @@ VALID = "#version 450 core\nvoid main() {}\n"
 BROKEN = "#version 450 core\nvoid main() { this is deliberately invalid GLSL; }\n"
 
 
+def manifest_data():
+    """A fresh mutable copy of the repository manifest."""
+    return json.loads(shaders.read_source(shaders.MANIFEST_PATH))
+
+
+def fixture_data(variants=None, with_comp=False, **overrides):
+    """A one-program manifest around fixture.vert and fixture.frag."""
+    data = {
+        "schema": shaders.MANIFEST_SCHEMA,
+        "stage_files": {"vert": ["fixture.vert"], "frag": ["fixture.frag"], "comp": [], "geom": []},
+        "includes": [], "include_edges": {}, "exceptions": [], "wrapper_tail": "",
+        "variants": variants or {},
+        "programs": [{"name": "fixture", "stages": ["fixture.vert", "fixture.frag"], "registered": True,
+                      "layouts": ["fixture"], "variants": list(variants or {})}],
+        "fixtures": [],
+    }
+    data.update(overrides)
+    return data
+
+
+def fixture_manifest(variants=None, **overrides):
+    return shaders.manifest_from_dict(fixture_data(variants, **overrides))
+
+
+LADDER = {"defines": ["LUMINUMBRA_FAR_WORLD_LADDER 1"], "origin": "fixture.cpp"}
+
+
 class ShaderInventoryTests(unittest.TestCase):
     def make_inventory(self, root):
         names = {name for group in shaders.STAGE_FILES.values() for name in group}
@@ -35,37 +66,35 @@ class ShaderInventoryTests(unittest.TestCase):
             path.write_text(VALID, encoding="utf-8")
 
     def test_repository_inventory_and_every_runtime_permutation(self):
+        manifest = shaders.MANIFEST
         sources = shaders.inventory(ROOT / "res/shaders")
         self.assertEqual(len(sources), 65)
         units = shaders.compile_units(sources)
-        self.assertEqual(len(units), 76)
+        self.assertEqual(len(units), 108)
         self.assertEqual({unit.name for unit in units}, sources.keys() - shaders.INCLUDES - shaders.EXCLUDED)
+        self.assertEqual({(unit.name, unit.variant) for unit in units}, set(shaders.variant_keys(manifest)))
         self.assertEqual({unit.name for unit in units if unit.defines},
-                         shaders.LADDER_FILES | shaders.DIAGNOSTIC_FILES)
-        self.assertEqual({name for name, text in sources.items() if "#ifdef LUMIN_DIAG_IDS" in text},
-                         shaders.DIAGNOSTIC_FILES)
+                         set().union(*(shaders.variant_files(manifest, name) for name in manifest.variants)))
+        # Every fragment with a diagnostic-ID branch is built with it, and no other is.
+        self.assertEqual({name for name in shaders.variant_files(manifest, "ids") if name.endswith(".frag")},
+                         {name for name, text in sources.items() if "#ifdef LUMIN_DIAG_IDS" in text})
         for unit in units:
             self.assertEqual(unit.source.text.splitlines()[0], "#version 450 core")
-            self.assertNotIn('#include "', unit.source.text)
-            if unit.defines:
-                expected = {shaders.LADDER_DEFINES} if unit.name in shaders.LADDER_FILES else set()
-                if unit.name in shaders.DIAGNOSTIC_FILES:
-                    expected.add(shaders.DIAGNOSTIC_DEFINES)
-                    if unit.name in shaders.LADDER_FILES:
-                        expected.add((*shaders.DIAGNOSTIC_DEFINES, *shaders.LADDER_DEFINES))
-                self.assertIn(unit.defines, expected)
-                injected = "".join(f"#define {define}\n" for define in unit.defines) + "#line 2\n"
-                self.assertIn(injected, unit.source.text.replace("\r\n", "\n"))
-        for name in shaders.STAGE_FILES["frag"]:
-            permutations = {unit.defines for unit in units if unit.name == name}
-            expected = {()}
-            if name in shaders.LADDER_FILES:
-                expected.add(shaders.LADDER_DEFINES)
-            if name in shaders.DIAGNOSTIC_FILES:
-                expected |= {(*shaders.DIAGNOSTIC_DEFINES, *defines) for defines in expected}
-            self.assertEqual(permutations, expected, name)
-        self.assertEqual(sum(unit.stage == "comp" for unit in units), 6)
-        self.assertEqual(sum(unit.stage == "geom" for unit in units), 1)
+            self.assertNotIn('#include "', unit.source.text if unit.stage != "comp" else "")
+            if unit.variant:
+                variant = manifest.variants[unit.variant]
+                extra = variant.fragment_defines if unit.stage == "frag" else ()
+                self.assertEqual(unit.defines, (*variant.defines, *extra))
+                text = unit.source.text.replace("\r\n", "\n")
+                injected = "".join(f"#define {define}\n" for define in unit.defines)
+                injected += "" if variant.placement == "after_first_line" else "#line 2\n"
+                self.assertIn(injected, text)
+                self.assertEqual(text.endswith("lumin_diagnostic_zero = uvec4(0); }\n"),
+                                 variant.wrapper and unit.stage == "frag")
+            else:
+                self.assertEqual(unit.defines, ())
+        by_stage = {stage: sum(unit.stage == stage for unit in units) for stage in shaders.STAGES}
+        self.assertEqual(by_stage, {"vert": 50, "frag": 50, "comp": 7, "geom": 1})
 
     def test_enumeration_is_sorted_and_refuses_growth_deletion_and_unknown_extensions(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -142,7 +171,6 @@ class ShaderInventoryTests(unittest.TestCase):
 
     def test_orphan_include_and_raw_compute_loading(self):
         sources = shaders.inventory(ROOT / "res/shaders")
-        sources["basic.vert"] = '#version 450 core\n#include "far_world_position.glsl"\n'
         sources["grass_scatter.comp"] = '#version 450 core\n#include "not-expanded.glsl"\n'
         units = shaders.compile_units(sources)
         compute = next(unit for unit in units if unit.name == "grass_scatter.comp")
@@ -150,7 +178,6 @@ class ShaderInventoryTests(unittest.TestCase):
         for name in sources:
             if name.endswith(".frag"):
                 sources[name] = VALID
-        sources["basic.vert"] = VALID
         with self.assertRaisesRegex(shaders.ShaderError, "no compile consumer"):
             shaders.compile_units(sources)
 
@@ -328,53 +355,119 @@ class ShaderLinkTests(unittest.TestCase):
         return [shaders.Unit(name, name.rsplit('.', 1)[1], (), shaders.raw_source(name, text))
                 for name, text in texts.items()]
 
-    def layouts(self):
-        return '"res/shaders/fixture.vert", "res/shaders/fixture.frag"'
+    def layouts(self, entries='{"fixture", "res/shaders/fixture.vert", "res/shaders/fixture.frag", {}}'):
+        return f"v.push_back({entries});"
 
-    def test_every_registered_program_and_compiled_permutation_is_linked(self):
-        units = shaders.compile_units(shaders.inventory(ROOT / "res/shaders"))
+    def link(self, units, registry=None, layouts=None, manifest=None):
+        return shaders.link_programs(units, registry or self.registry(), layouts or self.layouts(),
+                                     manifest or fixture_manifest())
+
+    def repository_programs(self):
+        sources = shaders.inventory(ROOT / "res/shaders")
+        units = shaders.compile_units(sources)
         registry = shaders.read_source(ROOT / "test/rendering/render_smoke_test.cpp")
         layouts = shaders.read_source(ROOT / "src/luminumbra_client/rendering/PassShaderLayouts.cpp")
-        programs = shaders.link_programs(units, registry, layouts)
-        self.assertEqual({(unit.name, unit.defines) for program in programs for unit in program.units},
-                         {(unit.name, unit.defines) for unit in units})
+        return units, shaders.link_programs(units, registry, layouts), registry
+
+    def test_every_registered_program_and_compiled_permutation_is_linked(self):
+        units, programs, registry = self.repository_programs()
+        self.assertEqual({(unit.name, unit.variant) for program in programs for unit in program.units},
+                         {(unit.name, unit.variant) for unit in units})
         names = {program.name for program in programs}
         self.assertEqual(names, {name for name, _ in shaders.registry_entries(registry)} |
-                         {unit.name for unit in units if unit.stage == "comp"})
-        # Three Ladder programs, both diagnostic G-buffer variants of those three
-        # programs, and one diagnostic variant of each forward/material program.
-        self.assertEqual(sum(any(unit.defines for unit in program.units) for program in programs), 19)
-        # The particle billboard program and its diagnostic variant.
-        self.assertEqual(sum(any(unit.stage == "geom" for unit in program.units) for program in programs), 2)
-        self.assertEqual(sum(program.units[0].stage == "comp" for program in programs), 6)
+                         {unit.name[:-5] for unit in units if unit.stage == "comp"})
+        self.assertEqual(len(programs), 71)
+        # Ladder (3 programs), IDs, surface and their combined forms; one IDs variant for each
+        # forward/material program, plus the capture-only ID, shadow, lighting and view variants.
+        self.assertEqual(sum(bool(program.variant) for program in programs), 29)
+        # The live particle billboard program has no geometry stage; only the legacy program does.
+        geometry = [program for program in programs if any(unit.stage == "geom" for unit in program.units)]
+        self.assertEqual([(program.name, program.variant) for program in geometry], [("magical_particles", "")])
+        self.assertEqual(sum(program.units[0].stage == "comp" for program in programs), 7)
         for program in programs:
             for unit in program.units:
                 self.assertTrue(any(unit is compiled for compiled in units))
+
+    def test_combined_ladder_selects_ladder_vertex(self):
+        """GBufferDiagnosticCapture::variant builds every stage with IDs then ladder."""
+        _, programs, _ = self.repository_programs()
+        combined = (*shaders.DIAGNOSTIC_DEFINES, *shaders.LADDER_DEFINES)
+        for name, vertex in (("g_buffer", "g_buffer.vert"), ("instanced_mesh_gbuffer", "instanced_mesh.vert"),
+                             ("skinned_mesh_gbuffer", "skinned_mesh.vert")):
+            with self.subTest(program=name):
+                selected = [program for program in programs if program.name == name and
+                            any(unit.stage == "frag" and unit.defines == combined for unit in program.units)]
+                self.assertEqual(len(selected), 1)
+                stage = next(unit for unit in selected[0].units if unit.stage == "vert")
+                self.assertEqual((stage.name, stage.defines), (vertex, combined))
+                text = stage.source.text.replace("\r\n", "\n")
+                self.assertIn("#define LUMIN_DIAG_IDS 1\n#define LUMINUMBRA_FAR_WORLD_LADDER 1\n#line ", text)
+
+    def test_every_variant_reaches_every_non_geometry_stage_of_its_programs(self):
+        units, programs, _ = self.repository_programs()
+        for program in programs:
+            for unit in program.units:
+                with self.subTest(program=program.name, variant=program.variant, stage=unit.name):
+                    self.assertEqual(unit.variant, program.variant if unit.stage != "geom" else "")
+                    if program.variant and unit.stage != "geom":
+                        self.assertTrue(unit.defines)
+        # A vertex stage shared between programs is built once per variant, never reused across variants.
+        keys = [(unit.name, unit.variant) for unit in units]
+        self.assertEqual(len(keys), len(set(keys)))
 
     def test_missing_program_stage_and_variant_are_refused(self):
         units = self.units()
         for entries in ('{"other", "other.vert", "other.frag"}', ''):
             with self.subTest(entries=entries), self.assertRaises(shaders.ShaderError):
-                shaders.link_programs(units, self.registry(entries), self.layouts())
+                self.link(units, self.registry(entries))
         with self.assertRaisesRegex(shaders.ShaderError, "missing from link set.*unused.vert"):
-            shaders.link_programs([*units, shaders.Unit("unused.vert", "vert", shaders.LADDER_DEFINES,
-                                                        shaders.raw_source("unused.vert", VALID))],
-                                  self.registry(), self.layouts())
+            self.link([*units, shaders.Unit("unused.vert", "vert", shaders.LADDER_DEFINES,
+                                            shaders.raw_source("unused.vert", VALID), "ladder")])
         with self.assertRaisesRegex(shaders.ShaderError, "registered stage missing.*fixture.frag"):
-            shaders.link_programs(units[:1], self.registry(), self.layouts())
-        with self.assertRaisesRegex(shaders.ShaderError, "no compiled stages"):
-            shaders.link_programs([], self.registry(), self.layouts())
+            self.link(units[:1])
+        with self.assertRaisesRegex(shaders.ShaderError, "registered stage missing"):
+            self.link([])
         with self.assertRaisesRegex(shaders.ShaderError, "duplicate shader permutation"):
-            shaders.link_programs([*units, units[0]], self.registry(), self.layouts())
-        # A newly registered pair must be consumed even when all its stages were
+            self.link([*units, units[0]])
+        # A newly registered pair must be in the manifest even when all its stages were
         # already compiled for other programs. Stage coverage alone is insufficient.
         registry = self.registry('{"fixture", "fixture.vert", "fixture.frag"},'
                                  '{"new_program", "fixture.vert", "fixture.frag"}')
-        self.assertEqual([program.name for program in shaders.link_programs(units, registry, self.layouts())],
-                         ["fixture", "new_program"])
+        with self.assertRaisesRegex(shaders.ShaderError, "missing_from_manifest=\\['new_program'\\]"):
+            self.link(units, registry)
         with self.assertRaisesRegex(shaders.ShaderError, "pass layout program missing"):
-            shaders.link_programs(units, self.registry(), self.layouts() +
-                                  ', "res/shaders/new.vert", "res/shaders/fixture.frag"')
+            self.link(units, layouts=self.layouts() + self.layouts(
+                '{"new", "res/shaders/new.vert", "res/shaders/fixture.frag", {}}'))
+
+    def test_registry_and_manifest_must_agree_in_both_directions(self):
+        units = self.units()
+        self.assertEqual([program.name for program in self.link(units)], ["fixture"])
+        # Manifest program with no registry entry (stale manifest row).
+        with self.assertRaisesRegex(shaders.ShaderError, "missing_from_registry=\\['fixture'\\]"):
+            self.link(units, self.registry('{"other", "other.vert", "other.frag"}'))
+        # Same name but different stages (e.g. a geometry stage appeared in the registry).
+        with self.assertRaisesRegex(shaders.ShaderError, "stage_mismatch=\\['fixture'\\]"):
+            self.link(units, self.registry('{"fixture", "fixture.vert", "fixture.frag", "fixture.geom"}'))
+        # Unregistered (compute) manifest rows are exempt from the registry.
+        data = fixture_data(**{"stage_files": {"vert": ["fixture.vert"], "frag": ["fixture.frag"],
+                                              "comp": ["k.comp"], "geom": []}})
+        data["programs"].append({"name": "k", "stages": ["k.comp"], "registered": False,
+                                 "layouts": [], "variants": []})
+        compute = shaders.Unit("k.comp", "comp", (), shaders.raw_source("k.comp", VALID))
+        programs = self.link([*units, compute], manifest=shaders.manifest_from_dict(data))
+        self.assertEqual([program.name for program in programs], ["fixture", "k"])
+
+    def test_layout_ids_must_agree_in_both_directions(self):
+        units = self.units()
+        for layouts, reason in (
+                (self.layouts('{"renamed", "res/shaders/fixture.vert", "res/shaders/fixture.frag", {}}'),
+                 "layouts=\\['renamed'\\].*stale_manifest_layouts=\\['fixture'\\]"),
+                (self.layouts('{"fixture", "res/shaders/fixture.vert", "res/shaders/other.frag", {}}'),
+                 "layouts=\\['fixture'\\]")):
+            with self.subTest(layouts=layouts), self.assertRaisesRegex(shaders.ShaderError, reason):
+                self.link(units, layouts=layouts)
+        with self.assertRaisesRegex(shaders.ShaderError, "duplicate pass layout id"):
+            self.link(units, layouts=self.layouts() + self.layouts())
 
     def test_registry_refuses_unknown_partial_empty_duplicate_and_computed_entries(self):
         for registry in ("", self.registry(""), self.registry('register_program()'),
@@ -409,12 +502,17 @@ class ShaderLinkTests(unittest.TestCase):
         self.assertEqual(shaders.layout_pairs(base + '// "res/shaders/ignored.vert"\n'),
                          {("base.vert", "base.frag")})
 
-    def test_mixed_variant_reuses_only_nonvariant_stage(self):
+    def test_variant_applies_to_every_stage_of_the_program(self):
         units = self.units()
-        variant = shaders.Unit(units[0].name, "vert", shaders.LADDER_DEFINES, units[0].source)
-        programs = shaders.link_programs([*units, variant], self.registry(), self.layouts())
-        self.assertEqual([program.units for program in programs],
-                         [tuple(units), (variant, units[1])])
+        manifest = fixture_manifest({"ladder": LADDER})
+        variants = [shaders.Unit(unit.name, unit.stage, shaders.LADDER_DEFINES, unit.source, "ladder")
+                    for unit in units]
+        programs = self.link([*units, *variants], manifest=manifest)
+        self.assertEqual([(program.variant, program.units) for program in programs],
+                         [("", tuple(units)), ("ladder", tuple(variants))])
+        # The base vertex stage is never reused in a variant program (the defect this card repairs).
+        with self.assertRaisesRegex(shaders.ShaderError, "registered stage missing.*fixture.vert.*ladder"):
+            self.link([*units, variants[1]], manifest=manifest)
 
     def test_matching_and_mismatched_interfaces(self):
         units = self.units()
@@ -517,6 +615,201 @@ class ShaderLinkTests(unittest.TestCase):
             with self.assertRaises(PermissionError):
                 shaders.link_program(program, "validator")
             run.assert_not_called()
+
+
+class ShaderManifestTests(unittest.TestCase):
+    """The manifest is reviewed data: every drift direction is refused with the entry named."""
+
+    def mutated(self, change):
+        data = manifest_data()
+        change(data)
+        return shaders.manifest_from_dict(data)
+
+    def test_repository_manifest_loads_and_mirrors_the_registry(self):
+        manifest = shaders.load_manifest()
+        self.assertEqual(len(manifest.programs), 42)
+        registry = shaders.read_source(ROOT / "test/rendering/render_smoke_test.cpp")
+        self.assertEqual({program.name: program.stages for program in manifest.programs if program.registered},
+                         dict(shaders.registry_entries(registry)))
+        self.assertEqual(sorted(manifest.variants), sorted(
+            ["ladder", "ids", "ids_ladder", "surface", "surface_ladder", "zero_ids", "shadow_caster",
+             "contributions", "views", "measure_work"]))
+
+    def test_manifest_structure_refusals(self):
+        def duplicate_program(data):
+            data["programs"].append(copy.deepcopy(data["programs"][0]))
+
+        def duplicate_stage_file(data):
+            data["stage_files"]["vert"].append("basic.vert")
+
+        def duplicate_layout(data):
+            data["programs"][1]["layouts"] = copy.deepcopy(data["programs"][2]["layouts"])
+
+        def unknown_file(data):
+            data["programs"][0]["stages"][1] = "ghost.frag"
+
+        def wrong_suffix(data):
+            data["stage_files"]["frag"].append("extra.vert")
+
+        def unlinked_file(data):
+            data["stage_files"]["frag"].append("orphan.frag")
+
+        def stale_variant(data):
+            data["variants"]["unused"] = {"defines": ["UNUSED 1"], "origin": "x.cpp"}
+
+        def unknown_variant(data):
+            data["programs"][0]["variants"].append("ghost")
+
+        def geometry_variant(data):
+            next(p for p in data["programs"] if p["name"] == "magical_particles")["variants"].append("ids")
+
+        def stale_exception(data):
+            data["exceptions"].append({"file": "basic.vert", "reason": "no longer an exception"})
+
+        def duplicate_exception(data):
+            data["exceptions"].append(copy.deepcopy(data["exceptions"][0]))
+
+        def unlinked_include(data):
+            data["includes"].append("lonely.glsl")
+
+        def unknown_edge_target(data):
+            data["include_edges"]["debug_view.frag"].append("ghost.glsl")
+
+        def compute_edge(data):
+            data["include_edges"]["hiz_pyramid.comp"] = ["far_world_position.glsl"]
+
+        def unknown_key(data):
+            data["surprise"] = 1
+
+        def bad_schema(data):
+            data["schema"] = "luminumbra.shader_programs.v0"
+
+        for change, reason in (
+                (duplicate_program, "duplicate program basic"), (duplicate_stage_file, "duplicate entries.*basic.vert"),
+                (duplicate_layout, "duplicate layout id"), (unknown_file, "ghost.frag"),
+                (wrong_suffix, "wrong stage suffix"), (unlinked_file, "unlinked shader files.*orphan.frag"),
+                (stale_variant, "stale variants.*unused"), (unknown_variant, "unknown variants.*ghost"),
+                (geometry_variant, "geometry programs have no runtime define variants"),
+                (stale_exception, "stale exception basic.vert"), (duplicate_exception, "duplicate exception"),
+                (unlinked_include, "unlinked include files.*lonely.glsl"),
+                (unknown_edge_target, "unknown files.*ghost.glsl"), (compute_edge, "cannot hold includes"),
+                (unknown_key, "unknown keys=\\['surprise'\\]"), (bad_schema, "schema must be")):
+            with self.subTest(change=change.__name__), self.assertRaisesRegex(shaders.ShaderError, reason):
+                self.mutated(change)
+
+    def test_unknown_file_and_stale_exception_are_refused_by_the_inventory(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            ShaderInventoryTests.make_inventory(self, root)
+            shaders.inventory(root)
+            (root / "unreviewed.frag").write_text(VALID, encoding="utf-8")
+            with self.assertRaisesRegex(shaders.ShaderError, "uncovered=\\['unreviewed.frag'\\]"):
+                shaders.inventory(root)
+            (root / "unreviewed.frag").unlink()
+            # The pilot files are exceptions only while they exist: a deleted one is a stale exception.
+            (root / "pilot/ssao.frag.hlsl").unlink()
+            with self.assertRaisesRegex(shaders.ShaderError, "stale_exceptions=\\['pilot/ssao.frag.hlsl'\\]"):
+                shaders.inventory(root)
+            # Dropping the exception row while the pilot file survives leaves it uncovered.
+            (root / "pilot/ssao.frag.hlsl").write_text(VALID, encoding="utf-8")
+            manifest = self.mutated(lambda data: data["exceptions"].pop())
+            with self.assertRaisesRegex(shaders.ShaderError, "uncovered=\\['pilot/ssao.frag.hlsl'\\]"):
+                shaders.inventory(root, manifest)
+
+    def test_wrong_include_location_is_refused(self):
+        sources = shaders.inventory(ROOT / "res/shaders")
+        added = dict(sources)
+        added["basic.vert"] = '#version 450 core\n#include "far_world_position.glsl"\nvoid main() {}\n'
+        with self.assertRaisesRegex(shaders.ShaderError, "include locations differ.*basic.vert"):
+            shaders.compile_units(added)
+        removed = dict(sources)
+        removed["debug_view.frag"] = removed["debug_view.frag"].replace(
+            '#include "far_world_position.glsl"\n', "")
+        with self.assertRaisesRegex(shaders.ShaderError, "include locations differ.*debug_view.frag"):
+            shaders.compile_units(removed)
+
+    def test_unlinked_permutation_and_missing_unit_are_refused(self):
+        units = shaders.compile_units(shaders.inventory(ROOT / "res/shaders"))
+        registry = shaders.read_source(ROOT / "test/rendering/render_smoke_test.cpp")
+        layouts = shaders.read_source(ROOT / "src/luminumbra_client/rendering/PassShaderLayouts.cpp")
+        stray = shaders.Unit("g_buffer.vert", "vert", ("STRAY 1",), units[0].source, "stray")
+        with self.assertRaisesRegex(shaders.ShaderError, "missing from link set.*stray"):
+            shaders.link_programs([*units, stray], registry, layouts)
+        victim = next(unit for unit in units if (unit.name, unit.variant) == ("skinned_mesh.vert", "ids_ladder"))
+        with self.assertRaisesRegex(shaders.ShaderError, "registered stage missing.*skinned_mesh.vert.*ids_ladder"):
+            shaders.link_programs([unit for unit in units if unit is not victim], registry, layouts)
+        with self.assertRaisesRegex(shaders.ShaderError, "duplicate shader permutation"):
+            shaders.link_programs([*units, victim], registry, layouts)
+
+    def test_manifest_variants_match_the_runtime_define_literals(self):
+        manifest = shaders.load_manifest()
+        for variant in manifest.variants.values():
+            text = shaders.read_source(ROOT / variant.origin)
+            for define in variant.defines:
+                with self.subTest(variant=variant.name, define=define):
+                    self.assertIn(f'"{define}' if variant.placement == "after_version" else f"#define {define}", text)
+        shader_cpp = shaders.read_source(ROOT / "src/luminumbra_client/rendering/Shader.cpp")
+        for define in manifest.variants["zero_ids"].fragment_defines:
+            self.assertIn(f'emplace_back("{define}")', shader_cpp)
+        self.assertEqual(manifest.variants["measure_work"].placement, "after_first_line")
+        scene = shaders.read_source(ROOT / "test/rendering/shader_scene_render_test.cpp")
+        self.assertIn('prefix.insert(prefix.find(\'\\n\') + 1, "#define PREFIX_MEASURE_WORK\\n")', scene)
+
+    def test_manifest_define_order_matches_the_runtime(self):
+        manifest = shaders.load_manifest()
+        targets = shaders.read_source(ROOT / "src/luminumbra_client/rendering/GBufferTargets.cpp")
+        self.assertRegex(targets, r'defines\{zero_ids \? "LUMIN_DIAG_ZERO_IDS 1" : "LUMIN_DIAG_IDS 1"\};\s*'
+                                  r'if \(ladder\) \{\s*defines.emplace_back\("LUMINUMBRA_FAR_WORLD_LADDER 1"\);')
+        self.assertEqual(manifest.variants["ids_ladder"].defines, (*manifest.variants["ids"].defines,
+                                                                   *manifest.variants["ladder"].defines))
+        debug = shaders.read_source(ROOT / "src/luminumbra_client/rendering/passes/DebugViewPass.cpp")
+        self.assertRegex(debug, r'defines\{"LUMIN_DIAG_SURFACE 1"\};\s*if \(ladder\) \{\s*'
+                                r'defines.emplace_back\("LUMINUMBRA_FAR_WORLD_LADDER 1"\);')
+        self.assertEqual(manifest.variants["surface_ladder"].defines, (*manifest.variants["surface"].defines,
+                                                                       *manifest.variants["ladder"].defines))
+        # The three ladder pairs built by GBufferPass, in the order the manifest programs list them.
+        gbuffer = shaders.read_source(ROOT / "src/luminumbra_client/rendering/passes/GBufferPass.cpp")
+        for program in manifest.programs:
+            if "ladder" in program.variants:
+                self.assertIn(f'res/shaders/{program.stages[0]}"', gbuffer)
+        self.assertEqual(shaders.variant_files(manifest, "ladder"),
+                         {"g_buffer.vert", "instanced_mesh.vert", "skinned_mesh.vert", "g_buffer.frag"})
+        self.assertEqual(shaders.variant_files(manifest, "ladder"), shaders.variant_files(manifest, "surface"))
+        self.assertEqual(shaders.variant_files(manifest, "zero_ids"), {"tree_impostor.vert", "tree_impostor.frag"})
+        self.assertEqual(shaders.variant_files(manifest, "shadow_caster"), {"shadow_map.vert", "shadow_map.frag"})
+        self.assertEqual(shaders.variant_files(manifest, "contributions"), {"lighting_pass.vert", "lighting_pass.frag"})
+        self.assertEqual(shaders.variant_files(manifest, "views"), {"fullscreen_tri.vert", "debug_view.frag"})
+
+    def test_zero_id_wrapper_tail_matches_shader_cpp(self):
+        shader_cpp = shaders.read_source(ROOT / "src/luminumbra_client/rendering/Shader.cpp")
+        match = re.search(r'fragmentCode \+= ((?:"(?:[^"\\]|\\.)*"\s*)+);', shader_cpp)
+        self.assertIsNotNone(match)
+        literals = re.findall(r'"((?:[^"\\]|\\.)*)"', match[1])
+        tail = "".join(json.loads(f'"{literal}"') for literal in literals)
+        self.assertEqual(tail, shaders.MANIFEST.wrapper_tail)
+
+    def test_byte_fixtures_replay_and_refuse_drift(self):
+        manifest = shaders.load_manifest()
+        self.assertEqual(shaders.check_fixtures(manifest), 12)
+        for field, value in (("pre", "x"), ("final", "x"), ("lines", 99)):
+            fixtures = list(manifest.fixtures)
+            fixtures[0] = dataclasses.replace(fixtures[0], **{field: value})
+            drifted = dataclasses.replace(manifest, fixtures=tuple(fixtures))
+            with self.subTest(field=field), self.assertRaisesRegex(shaders.ShaderError, "fixture plain_include_lf"):
+                shaders.check_fixtures(drifted)
+        # CRLF and a missing final newline survive expansion exactly as Shader.cpp loads them.
+        crlf = next(fixture for fixture in manifest.fixtures if fixture.name == "crlf_nested_no_final_newline")
+        self.assertEqual(crlf.pre.count("\r\n"), 5)
+        self.assertFalse(crlf.pre.endswith("\n"))
+
+    def test_native_tests_replay_the_same_manifest(self):
+        smoke = shaders.read_source(ROOT / "test/rendering/render_smoke_test.cpp")
+        source = shaders.read_source(ROOT / "test/rendering/ShaderSource_test.cpp")
+        for text in (smoke, source):
+            self.assertIn("tools/ci/shader_programs.json", text)
+        self.assertIn("ShaderProgramManifestMatchesRegistry", smoke)
+        self.assertIn("ShaderProgramManifestFixturesMatchRuntimeBytes", smoke)
+        self.assertIn("ManifestFixturesMatchRuntimeInjection", source)
 
 
 if __name__ == "__main__":

@@ -1,7 +1,11 @@
 name: Workflow trust check
 
 on:
-  pull_request_target:
+  # GitHub refuses to start pull_request_target workflows in this public repository, so that
+  # trigger never ran the check. The job only reads: it checks out the base commit's checker and
+  # treats the candidate workflows as data. A pull request can edit this file for its own run;
+  # review has to catch that.
+  pull_request:
     types: [opened, synchronize, reopened]
     branches: [devel, main]
 

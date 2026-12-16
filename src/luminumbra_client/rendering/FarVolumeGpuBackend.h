@@ -262,6 +262,9 @@ public:
     std::int32_t index_count() const noexcept {
         return sizes_.index_count;
     }
+    const auto& bounds() const noexcept {
+        return bounds_;
+    }
     bool pooled() const noexcept {
         return pooled_;
     }
@@ -272,11 +275,16 @@ public:
 private:
     friend std::unique_ptr<FarVolumeGpuAllocation> UploadFarVolumeGpu(const FarVolumeRenderMesh&,
                                                                       FarVolumeGpuDriver&);
-    FarVolumeGlAllocation(FarVolumeGpuDriver& driver, FarVolumeGpuSizes sizes) noexcept
+    FarVolumeGlAllocation(FarVolumeGpuDriver& driver,
+                          FarVolumeGpuSizes sizes,
+                          const std::optional<FarVolumeRenderBounds>& bounds) noexcept
         : driver_(driver)
-        , sizes_(sizes) {}
+        , sizes_(sizes)
+        , bounds_(bounds) {}
+
     FarVolumeGpuDriver& driver_;
     FarVolumeGpuSizes sizes_;
+    std::optional<FarVolumeRenderBounds> bounds_;
     FarVolumePoolSlot slot_;
     bool pooled_ = false;
     std::uint32_t vao_ = 0, vbo_ = 0, ebo_ = 0;
@@ -307,6 +315,9 @@ public:
         , prepare_(prepare)
         , staging_(prepare.allow_records && driver.SubmissionStateOwned() &&
                    driver.BeginFarDrawRecords()) {}
+
+    bool Culled(const FarVolumeGlAllocation& allocation,
+                const FarWorldDrawCommand& command) const noexcept;
 
     bool Prepare(const FarVolumeGlAllocation& allocation, FarWorldDrawCommand& command) {
         if (failed_ || !allocation.UsesDriver(driver_))

@@ -138,7 +138,7 @@ jobs:
           list: apt/python.txt
       - name: Run standalone Python contracts (including CTest-registered suites)
         if: ${{ needs.changes.outputs.needs_cpp == 'false' || needs.changes.outputs.needs_python != 'false' }}
-        run: python3 -B tools/ci/ci_paths.py python-tests
+        run: python3 -B tools/ci/ci_paths.py python-tests --jobs 2
 
   # Advisory runtime qualification at the same minimum used by CMake.
   python-floor:
@@ -165,7 +165,7 @@ jobs:
           list: pip/floor.txt
           python: python3
       - name: Run standalone Python contracts at the floor
-        run: python3 -B tools/ci/ci_paths.py python-tests
+        run: python3 -B tools/ci/ci_paths.py python-tests --jobs 2
 
   linux-gcc-build-1:
     name: Linux / GCC qualification build 1/4
@@ -207,7 +207,7 @@ jobs:
       previous-artifact: ${{ needs.linux-gcc-build-3.outputs.artifact }}
 
   linux:
-    name: ${{ format('Linux / GCC shard {0}/2', matrix.shard) }}
+    name: ${{ format('Linux / GCC shard {0}/3', matrix.shard) }}
     # The required-name aggregate and the producer guard both reject drafts.
     needs: [changes, linux-gcc-build-4]
     if: ${{ !cancelled() }}
@@ -218,8 +218,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Routine and qualification runs use the same exact two-shard union.
-        shard: [1, 2]
+        # Routine and qualification runs use the same exact three-shard union.
+        shard: [1, 2, 3]
     env:
       CI_QUALIFICATION: ${{ github.event_name == 'workflow_dispatch' && inputs.qualification_capture }}
       CI_JOB_TIMEOUT: ${{ github.event_name == 'pull_request' && github.base_ref == 'main' && 120 || 60 }}
@@ -396,7 +396,7 @@ jobs:
             --ctest-report build/release/ctest.junit.xml \
             --output build/release/test-artifacts/prefab-runtime
       - name: Test over-the-wire networking
-        if: ${{ needs.changes.outputs.needs_cpp != 'false' && matrix.shard != 2 }}
+        if: ${{ needs.changes.outputs.needs_cpp != 'false' && matrix.shard == 1 }}
         run: |
           ctest --preset release --no-tests=error -R '^NetSoak$' \
             --parallel 1 --output-junit netsoak.junit.xml
@@ -718,7 +718,7 @@ jobs:
         env:
           CI_QUALIFICATION: ${{ github.event_name == 'workflow_dispatch' && inputs.qualification_capture }}
         run: |
-          python3 tools/ci/ctest_shards.py collect --directory build/gcc-shards \
+          python3 tools/ci/ctest_shards.py collect --profile gcc --directory build/gcc-shards \
             --prefix gcc-junit-${{ github.sha }}-${{ github.run_id }} --attempt ${{ github.run_attempt }}
           python3 tools/ci/ctest_shards.py merge --profile gcc --directory build/gcc-shards \
             --output build/release/ctest.junit.xml --needs-heavy "$CI_NEEDS_HEAVY" --reason "$CI_HEAVY_REASON"
@@ -1133,6 +1133,10 @@ jobs:
           fi
       - name: Check quoted relative includes
         run: python3 -I -B tools/ci/check_relative_includes.py --root .
+      - name: Check literal array sizes against the integration base
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: python3 -I -B tools/ci/check_literal_arrays.py --base-ref "$BASE"
       - name: Validate publishable tree
         run: |
           python3 -I -B test/persistence/test_world_entry_filesystem_wiring.py

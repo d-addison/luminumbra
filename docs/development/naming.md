@@ -19,7 +19,7 @@ enable the check. Rules marked **C** are for review only.
 | 1 | No relative or marketing qualifiers in first-party file or directory names. The banned words are Enhanced, Improved, Better, Modern, Fancy, Ultimate, Super, Proper, Misc and Stuff. | A |
 | 2 | No version markers on source file stems: a leading or trailing `new`, `old`, `tmp`, `temp`, `wip`, `bak`, `backup` or `orig`, a trailing `copy`, or a trailing `_2`, `_v2` or `V2`. Versioned data formats (`*.v2.schema.json`, `luminumbra.journal.v5`) are allowed. | A |
 | 3 | No Enhanced, Improved, Fancy, Ultimate or Modern word in C++, GLSL, Python, CMake target, CLI flag or `config/`, `data/`, `worlds/`, `res/` JSON key names. | A |
-| 4 | File casing per tree. `src/` and `include/` C++ files are `PascalCase` after the main type (`main_<target>.cpp` entry points are allowed; the C ABI header `include/luminumbra/abi/luminumbra_abi.h` is a permanent exception because it follows C naming). `test/` C++ files are `snake_case` or `PascalCase_suffix`. `res/shaders/` and Python modules are `snake_case`. Generated files keep the source stem plus `.gen`. | A |
+| 4 | File casing per tree. `src/` and `include/` C++ files are `PascalCase` after the main type (`main_<target>.cpp` entry points are allowed; the C ABI headers `include/luminumbra/abi/luminumbra_abi.h` and `include/luminumbra/abi/body_feature.h` are permanent exceptions because they follow C naming). `test/` C++ files are `snake_case` or `PascalCase_suffix`. `res/shaders/` and Python modules are `snake_case`. Generated files keep the source stem plus `.gen`. | A |
 | 5 | A C++ test file is `<unit>_test.cpp`, not `test_<unit>.cpp`, `<Unit>Test.cpp` or `<unit>_tests.cpp`. A Python test module is `test_<unit>.py`, never `<unit>_test.py`. | A |
 | 6 | A shader file is `<purpose>.<stage>` with a Khronos stage extension: `.vert`, `.tesc`, `.tese`, `.geom`, `.frag` or `.comp`. Shared includes use `.glsl`. Pilot HLSL uses `<purpose>.<stage>.hlsl`. Only `.comp` files declare `local_size_*`. | A |
 | 7 | GLSL uniforms start with `u_`, followed by lowerCamel, which is the majority form. | A (prefix), C (casing after the prefix) |
@@ -79,3 +79,11 @@ keeps a count. Line numbers are not part of the key.
 
 The registered `tools/ci/test_check_naming.py` runs the live check in the Python
 test lane (`python3 -B tools/ci/ci_paths.py python-tests`).
+
+## One definition per type
+
+`tools/ci/check_duplicate_types.py` fails when two headers under `src/` define the
+same qualified type with different bodies. Each file compiles on its own, but the
+linker keeps one copy of each inline member, so an object built from one definition
+can be destroyed through the other. Rename one of the types. The check runs as the
+CTest `DuplicateTypeContract`.

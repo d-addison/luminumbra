@@ -20,6 +20,7 @@
 #include <iostream>
 #include <iterator>
 #include <limits>
+#include <map>
 #include <source_location>
 #include <sstream>
 #include <stdexcept>
@@ -955,6 +956,26 @@ void snapshot_authority() {
 #endif
 }
 
+void far_render_observations() {
+    SampleRing ring(2);
+    ring.append(8).far_render = {5, 3, 1, 2, 3, 12};
+    ring.append(9);
+    json report;
+    add_far_world_reporting(report, ring);
+    add_distributions(report, ring);
+    const auto& rows = report.at("frame_samples");
+    for (const auto& [key, value] : std::map<std::string, double>{{"cpu_far_session_ms", 5},
+                                                                  {"cpu_far_wait_ms", 3},
+                                                                  {"cpu_far_pump_ms", 1},
+                                                                  {"cpu_far_submit_ms", 2},
+                                                                  {"far_mdi_commands", 3},
+                                                                  {"far_mdi_indices", 12}}) {
+        require(rows.at(0).at(key) == value);
+        require(rows.at(1).at(key) == 0);
+        require(report.at("avg").at(key) == value / 2);
+    }
+}
+
 void observation_records() {
     ObservationRecords<WorkloadObservation, kMaxFrames> frames(2);
     require(frames.size() == 0 && frames.remaining() == 2);
@@ -1729,6 +1750,7 @@ void content_references() {
 int main(int argc, char** argv) {
     try {
         if (argc == 2 && std::string_view(argv[1]) == "observation-records") {
+            far_render_observations();
             observation_records();
             observation_record_boundaries();
             return 0;

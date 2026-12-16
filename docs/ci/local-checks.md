@@ -16,6 +16,44 @@ history for `git merge-base` to succeed. Committed, staged, unstaged and
 untracked files are included by default. `--no-worktree` and
 `--no-include-untracked` are available for callers checking committed inputs.
 
+## Pre-landing gate for devel
+
+Before landing a change, run this from a networked environment with GitHub CLI
+authenticated for the target repository. Replace `OWNER/REPO` with its full name.
+
+```bash
+python3 -B tools/ci/devel_health.py --repo OWNER/REPO
+```
+
+Land only on exit 0. The probe checks push runs of `.github/workflows/ci.yml`
+on `devel`. It skips pending and cancelled runs. The newest remaining completed
+run must have succeeded on the branch tip or one of its two preceding first-parent
+commits. A newer failure blocks landing even if an older success is still in
+that window. Use `--branch NAME` to check another branch and `--k N` to set the
+window length, including the tip.
+
+Exit 1 means CI is red or lacks a recent result. Inspect the reported commit
+and wait for a qualifying green push run before landing. Exit 2 means the
+probe could not verify the result. Check the arguments, GitHub CLI access and
+API response, then rerun. The offline tests use recorded scenarios and need
+no GitHub access.
+
+## Literal array sizes
+
+Run `python3 -B tools/ci/check_literal_arrays.py` to check first-party C++
+sources and header templates. For a fully populated table of eight or more
+entries, use `std::to_array<T>({...})` so concurrent additions cannot leave a
+stale element count. Shorter fixed-size values such as colours and offsets,
+symbolic sizes, partial initializers and empty buffers are outside the check.
+
+`tools/ci/literal_arrays_baseline.txt` records one path and name per existing
+declaration. Repeated lines count separate declarations in the same file.
+Remove the matching line when converting a table. CI refuses new entries and
+reports stale ones. If a table still has a literal size, check for a mismatch
+before removing its entry. Two branches can add different elements and make
+the same size change, leaving the merged list longer than the declared size.
+Use `--report` to list the current declarations.
+
 ## Owner provisioning
 
 Outside the sandbox, install GCC/G++, Clang/Clang++, clang-tidy (prefer version

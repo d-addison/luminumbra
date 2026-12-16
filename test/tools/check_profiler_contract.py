@@ -540,7 +540,7 @@ def check_pass_groups():
     require(expected and expected <= scopes, f"Missing capture groups: {sorted(expected - scopes)}")
     # These labels have more than one owner, so check each use separately.
     for path, signature, label in (
-            ("passes/FoliagePass.cpp", "void FoliagePass::dispatch_scatter(", "foliage"),
+            ("passes/FoliagePass.cpp", "bool FoliagePass::dispatch_scatter(", "foliage"),
             ("ImpostorBake.cpp", "ImpostorBakeResult BakeTreeImpostorAtlas(", "impostor_bake"),
             ("ImpostorBake.cpp", "ImpostorAtlasTextures BakeTreeImpostorAtlasToTextures(", "impostor_bake")):
         body = function_body(cpp_without_comments(read(rendering / path)), signature)
