@@ -19583,7 +19583,8 @@ void CheckStampedHistoryLoad(StampEvidence evidence) {
         std::vector<std::string> errors;
         ASSERT_TRUE(transaction.begin(&errors));
         ASSERT_TRUE(P::WorldSaveService::save_metadata_and_active_regions(
-            metadata.dump(), ledger, input, &errors));
+            metadata.dump(), ledger, input, &errors))
+            << (errors.empty() ? std::string() : errors.front());
         ASSERT_TRUE(P::WorldSaveService::save_plant_entities(snapshot, input, &errors));
         ASSERT_TRUE(P::WorldSaveService::finalize_indexed_envelope(input, &errors));
         ASSERT_TRUE(transaction.commit(&errors));
