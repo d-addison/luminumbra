@@ -1,9 +1,11 @@
 #include "luminumbra_client/app/WorldContentKit.h"
 
 #include <cmath>
+#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <gtest/gtest.h>
+#include <iostream>
 #include <iterator>
 #include <memory>
 #include <nlohmann/json.hpp>
@@ -23,12 +25,34 @@ constexpr std::string_view pin = "c7f79e0a84ea88d24f9db2980492fa20715744bec93fcf
 std::string Read(const fs::path& path) {
     std::ifstream in(path, std::ios::binary);
     if (!in)
-        throw std::runtime_error("missing fixture " + path.filename().string());
+        throw std::runtime_error("cannot read " + path.string());
     return {std::istreambuf_iterator<char>(in), {}};
 }
 
 std::span<const std::uint8_t> Bytes(const std::string& data) {
     return {reinterpret_cast<const std::uint8_t*>(data.data()), data.size()};
+}
+
+// Enumerate the verified tree independently of the manifest. Keep the backing
+// strings alive until admission has checked every span, including shared LODs.
+WorldContentKit AdmitSnapshot(const fs::path& directory, std::string_view expected) {
+    std::deque<std::string> payloads;
+    KitGlbs glbs;
+    for (const auto& entry : fs::recursive_directory_iterator(directory)) {
+        const auto name = entry.path().lexically_relative(directory).generic_string();
+        if (entry.is_symlink())
+            throw std::invalid_argument("unexpected link " + name);
+        if (entry.is_directory() || name == "manifest.json")
+            continue;
+        if (!entry.is_regular_file() || entry.path().extension() != ".glb")
+            throw std::invalid_argument("unexpected kit file " + name);
+        glbs.emplace(name, Bytes(payloads.emplace_back(Read(entry.path()))));
+    }
+    return LoadWorldContentKit(Read(root / "data/common/atlas_biomes.json"),
+                               Read(root / "data/common/atlas_content.json"),
+                               Read(directory / "manifest.json"),
+                               glbs,
+                               expected);
 }
 
 class WorldContentKitTest : public testing::Test {
@@ -44,9 +68,9 @@ protected:
         return LoadWorldContentKit(atlas, bindings, manifest, glbs, pin);
     }
 
-    void Refuses(std::string_view reason) const {
+    void Refuses(std::string_view reason, std::string_view expected = pin) const {
         try {
-            (void)Load();
+            (void)LoadWorldContentKit(atlas, bindings, manifest, glbs, expected);
             FAIL() << "accepted broken snapshot, expected " << reason;
         } catch (const std::invalid_argument& error) {
             EXPECT_NE(std::string_view(error.what()).find(reason), std::string_view::npos)
@@ -222,6 +246,17 @@ TEST_F(WorldContentKitTest, ChecksTheActualSnapshotBytes) {
     Refuses("GLB digest mismatch far.glb");
     glbs.erase("far.glb");
     Refuses("GLB inventory mismatch");
+}
+
+TEST_F(WorldContentKitTest, RejectsWrongPinAndOrphanPart) {
+    Refuses("world content digest mismatch", std::string(64, '0'));
+    auto document = Json::parse(manifest);
+    auto orphan = document.at("parts").at(0);
+    orphan["id"] = "orphan";
+    orphan["sound_id"] = "sound_orphan";
+    document.at("parts").push_back(orphan);
+    manifest = document.dump();
+    Refuses("unused kit part");
 }
 
 TEST_F(WorldContentKitTest, PinsContentAndOrderedJoinsButIgnoresFormatting) {
@@ -723,3 +758,23 @@ TEST_F(SplitKitTest, PropsAreExemptFromBiomeBindingAndCannotBeBound) {
                  std::invalid_argument);
 }
 } // namespace
+
+int main(int argc, char** argv) {
+    if (argc > 1 && std::string_view(argv[1]) == "--admit") {
+        if (argc != 4) {
+            std::cerr << "expected --admit DIRECTORY WORLD_CONTENT_SHA256\n";
+            return 2;
+        }
+        try {
+            const auto kit = AdmitSnapshot(argv[2], argv[3]);
+            std::cout << "Admitted " << kit.kitId << " (" << kit.parts.size() << " parts, "
+                      << kit.biomes.size() << " biomes)\n";
+            return 0;
+        } catch (const std::exception& error) {
+            std::cerr << error.what() << '\n';
+            return 1;
+        }
+    }
+    testing::InitGoogleTest(&argc, argv);
+    return RUN_ALL_TESTS();
+}

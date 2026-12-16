@@ -3,8 +3,9 @@
 Start with a verified snapshot, then qualify the most expensive path, instanced
 vegetation, before increasing variety. Keep a playable route through the same
 world at every release. The [filed issues](world-content-issues.md) use the
-numbers below. The interchange, synthetic producer checks and capture recipe
-are available. All new limits below are **proposed acceptance criteria**, separate from
+numbers below. The interchange, synthetic producer checks, capture recipe and
+pinned bundle admission run on a small test snapshot. All new limits below are
+**proposed acceptance criteria**, separate from
 existing engine limits and measurements.
 
 ## Release sequence
@@ -26,12 +27,15 @@ by swapping visual assets.
 Paths beginning with `common/` and `client/` below abbreviate
 `src/luminumbra_common/` and `src/luminumbra_client/`. Lum owns the mappings,
 admission, simulation, render and audio consumers and all engine gates.
-The Blender lane owns production geometry, sockets, material and sound bindings,
-LOD exports, profile validation and review sheets. **Only immutable manifests
-and GLBs cross the boundary.** Keep review images and tool installations in
-their respective evidence stores. No live Blender dependency or shared source
-checkout. Lum compiles approved assets through `tools/asset_processor.cpp`,
-uses its own runtime formats and keeps optional recordings outside the tree.
+Everything the Blender producer lane makes becomes part of Luminumbra's
+[parts library](../parts-library.md) (#2370). The producer owns geometry,
+sockets, material and sound bindings, LOD exports, profile validation and
+review sheets. **Only immutable manifests and GLBs cross the boundary today.**
+The generator sources stay with the private producer. Keep review images and
+tool installations in their respective evidence stores. Lum needs no live
+Blender dependency or shared source checkout. It compiles approved assets
+through `tools/asset_processor.cpp`, uses its own runtime formats and keeps
+optional recordings outside the tree.
 
 For every change, commit a failing control first or record its failure against
 the old path. Run that exact detector again on corrected input and retain the
@@ -130,7 +134,7 @@ The existing biome loader still owns climate, density and reverb validation.
 
 | Input | Required semantics beyond JSON shape |
 | --- | --- |
-| `luminumbra.asset_kit.v1` | Same `kit_id` as the mapping. Material and acoustic versions must be integer tokens equal to 1. Unique part and sound IDs, one sound binding per part shared across all levels. One to four contiguous levels from zero, distinct GLB names per chain. Each safe basename names one exact hashed payload. Sharing files between parts is allowed. |
+| `luminumbra.asset_kit.v1` | Same `kit_id` as the mapping. Material and acoustic versions must be integer tokens equal to 1. Unique part and sound IDs, one sound binding per part shared across all levels. One to four contiguous levels from zero, distinct GLB names per chain. Each safe relative path names one exact hashed payload. Sharing files between parts is allowed. |
 | `luminumbra.biome_content.v1` | Every case-sensitive surface **value** and scatter key maps to a matching kind of part. Resolve all four slots per row and ordered, nonempty, unique scatter lists. Reject duplicate JSON keys, ambiguous biome IDs or names, unknown fields in the two contracts, orphan mappings, parts and files. |
 | `luminumbra.biome_table.v1` | Preserve the file order of `[id, name, surface, vegetation.scatter]` rows. Nine rows yield 36 slot uses across Stone, Soil, Grass, Sand and Deepslate, plus 18 uses of nine scatter keys. Never index rows by biome ID. |
 
@@ -143,14 +147,22 @@ changing a pin. Never derive the expected value from the incoming manifest.
 `test/fixtures/world_content/atlas_kit.json` deliberately shares geometry.
 `make_glbs.py` uses `tools/blender/fixtures/make_fixtures.py` and
 `validate_glb.py` to generate and validate a card and triangle locally.
-These prove interchange only. Require a separate reviewed production pin,
-GLB profile and compiled readback before use. New kinds and profiles need
-versioned sidecars or a new kit schema. Do not add fields to closed v1 objects.
+The fixture proves interchange, cache replay and compiled mesh readback.
+Commit only kit manifests, the bundle index and reviewed SHA-256 pins under
+`parts-library/`. Production kits are game content: versioned
+[luminumbra-game](https://github.com/d-addison/luminumbra-game) release assets
+carry their ZIPs, and lore and authored content stay in that repository. Only
+the synthetic fixture is an engine release.
+Keep GLB bytes out of Git and Git LFS. Admission verifies the complete ZIP and
+each member before validating GLBs, resolving Atlas and reading compiled meshes.
+Require a separate production pin and the exporter qualification in #2246.
+New kinds and profiles need versioned sidecars or a new kit schema.
+Do not add fields to closed v1 objects.
 
 **Work and proof**
 
 1. **Interchange** has no dependencies. Build `world_content_kit_test` and
-   run `ctest --preset release -R "^WorldContentKit$" --no-tests=error` in
+   run `ctest --preset release -R "^WorldContentKit" --no-tests=error` in
    a configured release tree. Renaming part `tuft` fails with
    `unresolved grass_tuft part tuft`. Restore it and require 54 resolved
    references and the reviewed pin. Test wrong kinds, versions, LOD gaps,
