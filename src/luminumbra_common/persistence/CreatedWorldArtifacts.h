@@ -1525,7 +1525,7 @@ private:
     // Bound initial creation by its full artifact set. Renamed temporary files
     // retain their journal entries until release or rollback. At most one
     // retained native handle per entry, including both publication names.
-    static constexpr std::size_t kCreationDirectories = 3; // Save root, chunks, region.
+    static constexpr std::size_t kCreationDirectories = 3;   // Save root, chunks, region.
     static constexpr std::size_t kEntriesPerDurableFile = 2; // Destination and temporary.
     static constexpr std::size_t kLegacyCreationArtifactCapacity =
         kCreationDirectories + 4 * kEntriesPerDurableFile; // Preset, metadata, ledger, index.
