@@ -38,6 +38,7 @@ namespace ScenarioName {
     X(lod_boundary_oscillation_smoke)                                                              \
     X(lod_seam_arrival_smoke)                                                                      \
     X(persistence_roundtrip_smoke)                                                                 \
+    X(storm_reload_smoke)                                                                          \
     X(player_view_smoke)                                                                           \
     X(farlod_horizon_smoke)                                                                        \
     X(skinned_mesh_visual_smoke)                                                                   \
@@ -73,7 +74,8 @@ bool HasCommandLineOption(int argc, char* argv[], const std::string& flag);
 std::string
 GetCommandLineOption(int argc, char* argv[], const std::string& flag, const std::string& fallback);
 // Absent options produce no value; present operands must be complete, finite
-// numbers without whitespace. Invalid operands throw invalid_argument naming flag.
+// numbers without whitespace. Only --timelapse-tod also accepts dusk (0.25).
+// Invalid operands throw invalid_argument naming flag.
 std::optional<float> ParseCommandLineFloatOption(int argc, char* argv[], const std::string& flag);
 std::optional<std::array<float, 3>>
 ParseCommandLineFloat3Option(int argc, char* argv[], const std::string& flag);
@@ -197,6 +199,8 @@ struct RuntimeScenarioConfig {
     // to an IsolationConfig (core/IsolationConfig.h) where consumed.
     std::string isolation_layers;
     std::string isolation_backdrop;
+    // --no-terrain-culling disables live terrain frustum rejection for diagnostic captures.
+    bool terrain_culling = true;
     //  #1b-lush: render-only foliage density multiplier for showcase/photo scenes
     // (--foliage-density-scale, default 1.0 = the biome-tracked default, gates untouched).
     float foliage_density_scale = 1.0f;
@@ -238,6 +242,7 @@ struct RuntimeScenarioConfig {
     // world from (--world-preset; empty falls back to "mountains", the
     // worst-case preset for surface-span coverage).
     std::string world_preset;
+    std::filesystem::path station_manifest;
     // creature_slice_smoke: root-relative path of the game
     // archetype JSON to spawn (--creature-archetype). The engine harness
     // carries no game nouns; the validator supplies the content path.
@@ -322,6 +327,17 @@ struct RuntimeScenarioConfig {
     }
     bool persistence_roundtrip_smoke() const {
         return scenario == ScenarioName::persistence_roundtrip_smoke;
+    }
+    // Active storm quit/reload: the save phase enters a storm, saves and continues; the
+    // load phase restores the same session directory and continues.
+    bool storm_reload_smoke() const {
+        return scenario == ScenarioName::storm_reload_smoke;
+    }
+    // The two-process persistence scenarios restore the shared session directory at world
+    // entry in their load phase instead of the world's own save directory.
+    bool restores_session_directory() const {
+        return (persistence_roundtrip_smoke() || storm_reload_smoke()) &&
+               persistence_phase == "load" && !persistence_session_dir.empty();
     }
     bool player_view_smoke() const {
         return scenario == ScenarioName::player_view_smoke;

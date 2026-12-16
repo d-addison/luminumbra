@@ -43,6 +43,92 @@ incomplete, even if another attempt passed. Keep separate attempts in separate
 bundles. Never manufacture traces from an expected sequence or turn a synthetic
 receipt into native evidence by changing its label.
 
+## Linux headless diagnostic {#recovery-qualification-worker}
+
+On Linux, use a non-ASan build with tests enabled, Python 3, a C compiler
+and a filesystem supporting directory fsync. The runner builds a small
+`LD_PRELOAD` observer and needs to control the preload order. From an
+already configured checkout, run the following with a new empty output
+directory outside every checkout.
+
+```sh
+cmake --build build/clang --target recovery_qualification_worker --parallel 2
+ctest --test-dir build/clang -R '^RecoveryQualificationWorker\.Run$' --output-on-failure
+out=$(mktemp -d)
+python3 -B tools/persistence/recovery_qualification_runner.py \
+  --worker build/clang/bin/recovery_qualification_worker --out-dir "$out"
+```
+
+CTest runs the matrix in disposable process sandboxes and checks the Linux
+counts. The last command retains evidence. It probes bubblewrap and falls
+back to process isolation if the probe cannot observe the worker's own
+`SIGKILL`. Use `--sandbox bwrap` to require bubblewrap. Only the worker
+process stops at a cut. The host and any shared VM keep running.
+
+The runner supplies `--gtest_filter=RecoveryQualificationWorker.Run` and
+starts a fresh worker for each phase in a private cell. `LUM_RQ_MODE`
+selects `inspect`, `seed`, `mutate` or `recover`. `LUM_RQ_SCENARIO` selects
+an update, initial creation or new plant member, with an `_abort` suffix
+for explicit rollback. The worker uses `SaveTransaction` and
+`WorldSaveService` in `LUM_RQ_DIR`, binding the existing empty root with
+`CreatedWorldArtifacts` for initial creation. The snapshot hashes the
+runner's small literal payloads with the engine's raw file digest. These
+fixtures exercise transaction durability without loading a playable world.
+
+`LUM_RQ_KILL_STEP` and `LUM_RQ_KILL_NTH` select a production snapshot
+hook occurrence. The worker counts `before-replace` only for
+`chunks/region/snapshot.json`. The two-stop cases interrupt recovery again
+at matching index completion or removal of `chunks/region/plant-entities.json`.
+`LUM_RQ_FAULT_STEP` selects an injected failure. At `before-rollback` and
+`commit-point` the hook raises an exception caught by the transaction.
+At the other boundaries the hook arms the shim to return `EIO` on the
+calling thread's next directory sync under the save root. The failed sync
+does not appear in the successful flush log. A failed cleanup can leave a
+committed index and a pending journal.
+
+Each returning worker writes `LUM_RQ_RESULT` with `mode`, `success`,
+`RecoveryOutcome`, `errors`, `steps`, `fault_armed`, `journal_present` and
+`recovery_identity`. A cut requires observed signal 9 and a durability log.
+The shim records actual successful flushes in `LUM_PL_LOG` with file bytes
+in `LUM_PL_BLOBS`. The runner checks recovery, a second `NothingToDo`
+recovery, and a read-only inspection. `tools/persistence/recovery_cell_validator.py`
+checks receipts, journal records, index digests, ordering and final durability.
+
+For a simulated reset the runner retains a copy of the last fsynced tree
+under `powerloss/save`. Native ownership binds device and inode identities.
+The runner replays in the stopped cell only after verifying the durable
+bytes and identities of the root and every entry, including empty directories.
+It can move one unpublished index stage to `powerloss/volatile` when that
+name is absent from the durable directory listing. It never rewrites a
+journal or substitutes copied identities. An image that cannot be installed
+this way stays unevaluated with a reason.
+
+Keep `verdict.json` and the per-cell `cell.json`, `validator.json`,
+`images/`, phase logs, results and blobs together. A missing worker leaves
+the matrix unevaluated. A malformed record fails its cell. The default exit
+code permits unevaluated cells, so inspect the counts. `--require-complete`
+also fails on any unevaluated cell, including the Windows lanes.
+
+### Diagnostic evidence
+
+The Linux headless Clang release run exercised all six cases in a process
+sandbox. The first recovery returned `RolledBack` 12 times,
+`DiscardedStale` three times and `NothingToDo` three times after receipt
+retirement. All 18 retries returned `NothingToDo` and all final inspections
+found no pending journal.
+
+| Lane | Injected fault | Process termination | Abrupt reset column |
+| --- | --- | --- | --- |
+| `posix` | 6 passed | 6 passed | 6 simulated passes |
+| `windows-msvc` | 6 unevaluated | 6 unevaluated | 6 unevaluated |
+| `windows-ucrt64` | 6 unevaluated | 6 unevaluated | 6 unevaluated |
+
+The six simulated passes cover the shim's fsync model only. No guest was
+reset. The runner keeps `native_qualified`, `vm_reset_qualified` and
+`physical_power_loss_qualified` false. Both Windows lanes still need their
+own observers and storage evidence. The separate qualification bundle
+below still requires independent native receipts.
+
 ## Registered qualification command
 
 `test/CMakeLists.txt` registers one selectable case/mechanism command:
@@ -60,7 +146,8 @@ Windows path separators and spaces; additional arguments, wildcard filters,
 another case or mechanism, and unrelated executables are refused. Retained
 discovery is declarative evidence, not executable authentication.
 
-Only `matching_restore` with `injected_fault` currently has a registered command.
+Only `matching_restore` with `injected_fault` currently has a registered command
+accepted by `tools/persistence/recovery_durability_evidence.py`.
 All other case/mechanism pairs remain unevaluated even if fabricated discovery,
 JUnit and receipts claim success. Consequently the full 54-cell verdict remains
 incomplete. The synthetic contract fixture checks that every supported cell can
@@ -87,8 +174,8 @@ Observe failures at the index completion boundary, or the cleanup completion
 boundary for cleanup cases. Include namespace publication before unsuccessful
 completion, matching-byte retry and already-absent retry in the corresponding
 native exercises. The Windows observer must record completion of the approved
-identity-bound recoverable namespace protocol with journal v4; flushing a
-published file alone does not establish durable namespace removal. POSIX
+identity-bound recoverable namespace protocol with the current journal schema (the writer emits v6; the reader
+accepts v4 and v5); flushing a published file alone does not establish durable namespace removal. POSIX
 completion includes all relevant destination, restoration and staging parents.
 Completion events below describe the full platform contract, not just a return
 from one flush call. Missing platform instrumentation or a refused native

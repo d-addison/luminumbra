@@ -482,6 +482,7 @@
   "WorldOpenRefusal.OwnerContinuationDescriptorsRefuseBeforeEveryAdoptionPath": 10,
   "WorldOpenRefusal.OwnerContinuationMovingAnchorResumesAcrossRunBoundaries": 11,
   "WorldOpenRefusal.OwnerContinuationRunnerRestoresRosterAndRejectsConflictingBoot": 12,
+  "WorldOpenRefusal.RefusedServerBootReleasesItsSessionAndAllowsAFreshBoot": 8,
   "WorldOpenRefusal.ReloadCallbackCanDisableOrClearWatchesWhileQueuedChangesDrain": 5,
   "WorldOpenRefusal.SavedWorldLifecycleFixtureSwitchesWithoutWritingAnything": 4,
   "WorldOpenRefusal.ServerAutosaveAndFullSnapshotCarryTheAbsoluteClock": 19,

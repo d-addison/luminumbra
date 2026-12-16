@@ -1,12 +1,64 @@
 # Creature entity save format
 
-Authority rules revision 16 activates this codec for kinematic creatures
+Authority rules revision 17 activated this codec for kinematic creatures
 admitted to an active-region session through `GameSession::AdmitCreature`.
 The ledger assigns each creature a shared persistent ID. The session updates
 ownership before eviction and at tick publication, including births and the
 last departure from a region. Only current occupants set the population bit.
 Legacy runtime-only creatures still protect their live location. The persistent
 roster must cover all creatures in a participating session.
+
+## Distant policy {#distant-creature-policy}
+
+With active regions enabled, revision 18 resolves the optional
+`data/common/sim/distant_policy.json` once per world preparation.
+A minimal example admitting one species follows.
+
+```json
+{
+  "schema": "luminumbra.distant_policy.v1",
+  "creature_species": {
+    "grovestrider": {
+      "coarse_need_rate_ppm": 0,
+      "coarse_travel_m_per_cadence": 0,
+      "promote_distance_m": 512,
+      "lifespan_cadences": 0,
+      "reproduce_cadences": 0
+    }
+  },
+  "population": {
+    "max_creatures": 256,
+    "max_per_species": 128,
+    "max_per_region": 32
+  }
+}
+```
+
+Every field is required. Numeric fields are unsigned integers. The five
+species fields above have inclusive maxima of 1,000,000, 512, 65,535,
+4,294,967,295 and 4,294,967,295 respectively. Zero disables the corresponding
+rate or interval. The total cap is 1 to 16,384. Each other cap is 1 to the
+total cap. The allowlist may be empty. A missing document selects the
+example's species rules for every captured species and sets all caps to
+16,384. An empty inventory admits no species. This contract supplies inputs
+for future simulation and spawning, without creating creatures on load.
+
+The loader refuses unknown keys, unknown species, duplicate keys and
+colliding species IDs. Each document is bounded to 1 MiB. At most 256
+species definitions and 16 MiB of species bytes are admitted. Lookup and
+admission use the same immutable table in `src/luminumbra_common/ai/DistantPolicy.h`.
+An authored policy binds at creation. Compiled defaults bind when the first
+persistent creature joins. The identity survives the last departure.
+
+The regional ledger uses ARL1 envelope version 4 for a bound world. Its
+required type 3 extension holds 48 lowercase hexadecimal bytes, in order
+the checksums of canonical schema and rules, species manifest and population
+limits. This identity contributes to the authority hash and must match on
+restore. Existing unbound v1 to v3 ledgers admit a legacy roster only after
+validation. The next save carries its binding. The ledger size limit and
+the creature snapshot schema stay unchanged.
+
+## Creature snapshot
 
 Enabled sessions store complete creature authority in
 `chunks/region/creature-entities.json`. This member joins the existing snapshot
@@ -177,8 +229,8 @@ reference, so forward and cyclic creature references work. Plant targets are
 resolved against plants already restored into the registry. Validation decodes
 in scratch state, including all reference resolution, before destination entity
 allocation or component signals. Input refusal leaves destination allocation and
-generations unchanged. Session loading checks species against the loaded
-species table when available.
+generations unchanged. Session loading validates every persistent creature against the
+captured distant policy, including its regional and species counts.
 A reload replaces the durable roster before resolving its references, so
 repeated loads do not duplicate creatures.
 

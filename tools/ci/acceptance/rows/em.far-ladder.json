@@ -1,14 +1,21 @@
 {
   "id": "em.far-ladder",
   "source": "docs/distant-world.md#evidence-map",
-  "statement": "The far ladder, caves and seams are covered on default, mountains, archipelago and cave-dense fixtures.",
-  "status": "planned",
+  "statement": "Headless checks discover deep interiors and 16 km controls on default, mountains, archipelago and cave_dense, mouths on default and cave_dense, and an arch on cave_dense. Native Ladder captures and seam evidence remain pending.",
+  "status": "needs-native-run",
   "evidence": [
+    {
+      "kind": "ctest",
+      "ref": "StationDiscoveryCliSmoke"
+    },
+    {
+      "kind": "ctest",
+      "ref": "FarHorizonV2ValidatorContract"
+    },
     {
       "kind": "native",
       "ref": "tools/gates/validate-engine-frontier.ps1",
-      "planned": "Ladder qualification refuses until immutable fixture authority is supported; owner: fw",
-      "command": "pwsh tools/gates/validate-engine-frontier.ps1 -Mode FarLodHorizon -FarWorldRenderer Ladder",
+      "command": "pwsh tools/gates/validate-engine-frontier.ps1 -Mode FarLodHorizon -BuildPreset release -FarWorldRenderer Ladder",
       "receipt_schema": "luminumbra.farlod_horizon.v2"
     }
   ],

@@ -10,7 +10,6 @@
 #include <nlohmann/json.hpp>
 
 #include "core/EngineVersion.h"
-#include "core/IntegerPrimitives.h"
 #include "world/SimulationTerrain.h"
 #include "world/TerrainCollision.h"
 
@@ -29,8 +28,9 @@ constexpr double kChunkToleranceM = 0.25;
 // Vary only the diagnostic pool. Terrain, the catalogue and the dressing
 // producer retain the caller's world seed.
 int SamplingSeed(int seed) {
-    constexpr auto build = luminumbra::core::kEngineVersionString;
-    constexpr auto salt = Core::Fnv1a32(build.data(), build.size(), Core::kFnv1a32StandardBasis);
+    // Preserve the original published sweep pool across build IDs. The build
+    // is still recorded as provenance. Other pools are replayable by seed.
+    constexpr std::uint64_t salt = 1057169204;
     // Rotate the inclusive [0, 2147483615] range from ValidateSweepOptions.
     constexpr std::uint64_t seed_count = 2147483616;
     return static_cast<int>((static_cast<std::uint64_t>(seed) + salt) % seed_count);
@@ -236,9 +236,8 @@ RunVoxelSweep(SweepSource source, const SweepOptions& options, const GenerateChu
     auto placements = std::exchange(source.props, {});
     ValidateSweepOptions(options);
     auto selection = options;
-    selection.seed = SamplingSeed(options.seed);
+    selection.sampling_seed = options.sampling_seed.value_or(SamplingSeed(options.seed));
     auto report = RunSweep(source, selection);
-    report.options = options;
     if (placements) {
         std::erase_if(report.skipped_classes,
                       [](const SweepSkip& skip) { return skip.class_id == "props"; });
@@ -311,7 +310,6 @@ std::string VoxelSweepJson(const SweepReport& report, const std::string& preset_
     auto document = nlohmann::ordered_json::parse(ToJson(report));
     document["build"] = std::string(luminumbra::core::kEngineVersionString);
     document["preset_content_hash"] = preset_hash;
-    document["options"]["sampling_seed"] = SamplingSeed(report.options.seed);
     auto& limits = document["limits"];
     const auto anchors = report.classes.size() * report.options.samples_per_class;
     limits["prop_anchors"] = anchors;

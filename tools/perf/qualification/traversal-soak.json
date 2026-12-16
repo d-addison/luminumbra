@@ -1,0 +1,42 @@
+{
+  "schema": "luminumbra.traversal_soak.v1",
+  "full": {
+    "status": "approved",
+    "approved": "owner 2026-12-15",
+    "fixture": "soak.traversal",
+    "duration_seconds": 600,
+    "speed_mps": 100,
+    "drift_m": 47442.6,
+    "limits": {
+      "settle_fraction": 0.10,
+      "buckets": 10,
+      "monotonic_fraction": 0.8,
+      "heap_pct": 5,
+      "heap_abs": 67108864,
+      "memory_pct": 5,
+      "memory_abs": 16777216,
+      "quarantine_abs": 8,
+      "residency_pct": 10,
+      "residency_abs": 8
+    }
+  },
+  "smoke": {
+    "status": "enforce",
+    "fixture": "soak-smoke.traversal",
+    "duration_seconds": 60,
+    "speed_mps": 100,
+    "drift_m": 2240.8,
+    "limits": {
+      "settle_fraction": 0.10,
+      "buckets": 10,
+      "monotonic_fraction": 1.0,
+      "heap_pct": 20,
+      "heap_abs": 1048576,
+      "memory_pct": 20,
+      "memory_abs": 8388608,
+      "quarantine_abs": 16,
+      "residency_pct": 25,
+      "residency_abs": 12
+    }
+  }
+}

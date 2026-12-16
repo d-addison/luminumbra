@@ -51,6 +51,7 @@ class WaterSystem;
 class WeatherSystem;                               // Weather-driven rain passthrough.
 inline constexpr int kSurfaceSamplingRevision = 2; // Complete material and activation sampling.
 inline constexpr int kClimateTerrainRevision = 3;
+inline constexpr int kCaveRoofTerrainRevision = 4;
 struct TerrainGenParams {
     // The preset load result carries its immutable inputs through parameter
     // adoption (including GameSession create/open). Null retains direct loading.
@@ -584,6 +585,8 @@ public:
     }
 
     // ---  structures ---
+    // True if a generated structure stamps any corner of this one-metre XZ cell.
+    bool StructureOccupiesSurfaceCell(int x, int z) const;
     bool structures_enabled() const {
         return m_structures_enabled;
     }
@@ -962,6 +965,14 @@ public:
     // the rotating water sim-window cursor: evolution-relevant sim state,
     // persisted with the world and restored on load. See WaterSystem::GetSimWindowCursor.
     [[nodiscard]] std::size_t GetWaterSimWindowCursor() const;
+    // Authority must distinguish a detached or replaced scheduler from the fresh cursor.
+    [[nodiscard]] std::optional<std::size_t>
+    CheckedWaterSimWindowCursor(const WaterSystem* owner) const {
+        if (!owner || owner != m_water_system) {
+            return std::nullopt;
+        }
+        return GetWaterSimWindowCursor();
+    }
     void SetWaterSimWindowCursor(std::size_t cursor);
 
     // PLAYER-FACING terraform: carve (fill=false) or fill (fill=true) a

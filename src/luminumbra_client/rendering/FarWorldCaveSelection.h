@@ -7,7 +7,7 @@
 
 namespace Luminumbra::Rendering {
 
-// Recorded fallback until native measurements and design review select a policy.
+// Reviewed against cave_dense in docs/far-volume-convergence.md.
 // Neither camera observations nor pacing/residency limits participate in selection.
 inline constexpr World::FarCaveMode kDefaultFarWorldCavePolicy = World::FarCaveMode::BandLimited;
 inline constexpr float kDefaultFarWorldCaveFieldCode = 0.0f;

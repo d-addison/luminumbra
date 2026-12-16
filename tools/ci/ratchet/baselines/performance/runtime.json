@@ -27,26 +27,10 @@
     {
       "construct": "glGetNamedFramebufferAttachmentParameteriv ( ctx . lit_scene . id , GL_COLOR_ATTACHMENT0 , GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE , & attachment_type )",
       "count": 1,
-      "file": "src/luminumbra_client/rendering/passes/SkyboxPass.cpp",
-      "key": "04780f84d1f54f81c8eb40dfa13c2e4d9afb9dfd4aab4f912ad285c84da4612a",
-      "rule": "hot-gl-query",
-      "symbol": "Luminumbra::Rendering::SkyboxPass::execute_weather_overlay( const RenderContext & ctx , const Camera & camera , const glm :: mat4 & projection )"
-    },
-    {
-      "construct": "glGetNamedFramebufferAttachmentParameteriv ( ctx . lit_scene . id , GL_COLOR_ATTACHMENT0 , GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE , & attachment_type )",
-      "count": 1,
       "file": "src/luminumbra_client/rendering/passes/WaterfallPass.cpp",
       "key": "048d2aaafb56269c99cfa27d557065a641285ae4e2ce89823da96488277c4ca7",
       "rule": "hot-gl-query",
       "symbol": "Luminumbra::Rendering::WaterfallPass::execute( const RenderContext & ctx )"
-    },
-    {
-      "construct": "glGetQueryObjectui64v ( read_slot . begin_queries [ pass ] , GL_QUERY_RESULT , & begin_ns )",
-      "count": 1,
-      "file": "src/luminumbra_client/rendering/RenderPipeline.cpp",
-      "key": "0556c461ed437306cdf63795a633e4ebc2750529c0391d9c5e2c74260387e2f6",
-      "rule": "hot-gl-query",
-      "symbol": "Luminumbra::Rendering::RenderPipeline::collect_gpu_pass_timers( )"
     },
     {
       "construct": "glGetIntegerv ( GL_STENCIL_BACK_FUNC , & glstate_backup . stencil_back . func )",
@@ -103,14 +87,6 @@
       "key": "2424fb71c2c77508c94f6fff816820a746c8a8af1fd734cbb2314b68deb349a7",
       "rule": "hot-gl-query",
       "symbol": "RenderInterface_GL3::BeginFrame( )"
-    },
-    {
-      "construct": "glIsEnabled ( GL_BLEND )",
-      "count": 1,
-      "file": "src/luminumbra_client/rendering/RenderPipeline.cpp",
-      "key": "284323554ca987edc29714ca8ab1e300dd3ec87956306e503aba5fb3688ac868",
-      "rule": "hot-gl-query",
-      "symbol": "Luminumbra::Rendering::RenderPipeline::execute_stage_skybox( const Camera & camera )"
     },
     {
       "construct": "glGetIntegerv ( GL_STENCIL_REF , & glstate_backup . stencil_front . ref )",
@@ -175,14 +151,6 @@
       "key": "50915427b9bc31781509df52fc6e7246c1b072e053ccde8d2b89cc47917102fa",
       "rule": "hot-gl-query",
       "symbol": "RenderInterface_GL3::BeginFrame( )"
-    },
-    {
-      "construct": "glGetQueryObjectiv ( read_slot . end_queries [ pass ] , GL_QUERY_RESULT_AVAILABLE , & end_available )",
-      "count": 1,
-      "file": "src/luminumbra_client/rendering/RenderPipeline.cpp",
-      "key": "513534249d21c4053328acf18b461e8fa740bb14dfb98ac02754aef401d9a4c2",
-      "rule": "hot-gl-query",
-      "symbol": "Luminumbra::Rendering::RenderPipeline::collect_gpu_pass_timers( )"
     },
     {
       "construct": "glGetIntegerv ( GL_STENCIL_BACK_FAIL , & glstate_backup . stencil_back . fail )",
@@ -289,28 +257,12 @@
       "symbol": "Luminumbra::Rendering::WaterPass::execute( const RenderContext & ctx , const WaterPassInput & input , const Camera & camera , bool capture_visibility_requested )"
     },
     {
-      "construct": "glGetQueryObjectui64v ( read_slot . end_queries [ pass ] , GL_QUERY_RESULT , & end_ns )",
-      "count": 1,
-      "file": "src/luminumbra_client/rendering/RenderPipeline.cpp",
-      "key": "a0168fb695f66a1ac1933104d8d4467bcce088b264bc31b3eb0bc4c224c089e4",
-      "rule": "hot-gl-query",
-      "symbol": "Luminumbra::Rendering::RenderPipeline::collect_gpu_pass_timers( )"
-    },
-    {
       "construct": "glGetIntegerv ( GL_STENCIL_CLEAR_VALUE , & glstate_backup . stencil_clear_value )",
       "count": 1,
       "file": "src/luminumbra_client/ui/gl3/RmlUi_Renderer_GL3.cpp",
       "key": "a40d9ff773ae63f7256222a23b44be3e974f8a9015661f5f5f59b0e5c98f409b",
       "rule": "hot-gl-query",
       "symbol": "RenderInterface_GL3::BeginFrame( )"
-    },
-    {
-      "construct": "glIsEnabled ( GL_DEPTH_TEST )",
-      "count": 1,
-      "file": "src/luminumbra_client/rendering/passes/TaauPass.cpp",
-      "key": "adccf82291a1b1cbaa041598cc6d50f58fe822b9ab2437416e23454159be5e7e",
-      "rule": "hot-gl-query",
-      "symbol": "Luminumbra::Rendering::TaauPass::execute( const RenderContext & ctx , const TaauHistoryState * frozen )"
     },
     {
       "construct": "glGetIntegerv ( GL_DRAW_FRAMEBUFFER_BINDING , & framebuffer )",
@@ -401,14 +353,6 @@
       "symbol": "RenderInterface_GL3::BeginFrame( )"
     },
     {
-      "construct": "glGetNamedFramebufferAttachmentParameteriv ( ctx . lit_scene . id , GL_COLOR_ATTACHMENT0 , GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME , & color_texture )",
-      "count": 1,
-      "file": "src/luminumbra_client/rendering/passes/SkyboxPass.cpp",
-      "key": "dea9ab9c1e07f115610d636b663e92ac4fd6e2b9cdcd2295571145bc9e2a4026",
-      "rule": "hot-gl-query",
-      "symbol": "Luminumbra::Rendering::SkyboxPass::execute_weather_overlay( const RenderContext & ctx , const Camera & camera , const glm :: mat4 & projection )"
-    },
-    {
       "construct": "glGetIntegerv ( GL_STENCIL_BACK_VALUE_MASK , & glstate_backup . stencil_back . value_mask )",
       "count": 1,
       "file": "src/luminumbra_client/ui/gl3/RmlUi_Renderer_GL3.cpp",
@@ -449,14 +393,6 @@
       "symbol": "RenderInterface_GL3::BeginFrame( )"
     },
     {
-      "construct": "glGetQueryObjectiv ( read_slot . begin_queries [ pass ] , GL_QUERY_RESULT_AVAILABLE , & begin_available )",
-      "count": 1,
-      "file": "src/luminumbra_client/rendering/RenderPipeline.cpp",
-      "key": "e779fdfb94a8d86606bfe87fe415d6c5122efa9199a5248cb80412fcc5691626",
-      "rule": "hot-gl-query",
-      "symbol": "Luminumbra::Rendering::RenderPipeline::collect_gpu_pass_timers( )"
-    },
-    {
       "construct": "glGetIntegerv ( GL_STENCIL_BACK_WRITEMASK , & glstate_backup . stencil_back . writemask )",
       "count": 1,
       "file": "src/luminumbra_client/ui/gl3/RmlUi_Renderer_GL3.cpp",
@@ -471,14 +407,6 @@
       "key": "f57e9fbbf89d4648fa01cabe78a06f760e623f910ae8044c973012e2f1e20258",
       "rule": "hot-gl-query",
       "symbol": "RenderInterface_GL3::BeginFrame( )"
-    },
-    {
-      "construct": "glIsEnabled ( GL_BLEND )",
-      "count": 1,
-      "file": "src/luminumbra_client/rendering/passes/TaauPass.cpp",
-      "key": "fef4903a8fa4fe1023ac9fd6a787ed610deb2b9109b66453454615bb820301b7",
-      "rule": "hot-gl-query",
-      "symbol": "Luminumbra::Rendering::TaauPass::execute( const RenderContext & ctx , const TaauHistoryState * frozen )"
     }
   ],
   "schema": 1

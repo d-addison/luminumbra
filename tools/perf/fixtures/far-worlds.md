@@ -14,7 +14,7 @@ contract requires.
 
 Preset identities use FNV-1a over sorted compact JSON without a trailing newline,
 matching `preset_checksum` in `tools/test_frozen_terrain_presets.py`. The oracle
-reproduces default `94470a731111cfd6`, mountains `ce1316097c816f1c` and
+reproduces default `f204372e7e97450d`, mountains `ce1316097c816f1c` and
 cave-dense `dd8b34e77fc8ee3d`. Matrix input pins instead use SHA-256 of sorted
 compact ASCII JSON with a trailing newline. Traversal SHA-256 pins use decoded
 UTF-8 with universal newline translation, including the final newline.
@@ -22,7 +22,7 @@ UTF-8 with universal newline translation, including the final newline.
 The matrix and traversal headers pin the decimal `ComputeTerrainParamsHash`
 values checked by `FarBudgetWorldSpec`. Mountains uses `8802216637839332883`,
 cave-dense uses `14769766832214642539` and default and edited share the
-pre-edit identity `16529643185356425388`. The test also checks repeatability
+pre-edit identity `6842380690415991833`. The test also checks repeatability
 and compares generated samples with a different seed.
 
 The ordered edited recipe is stored in the matrix. Four overlapping radius-5 m
@@ -35,5 +35,8 @@ The headless test requires a changed chunk at each of the 28 actions and
 checks the collision surface before and after, including the pit and ridge
 centre signs. Both edited cells replay the script in fresh storage. The
 settled cell measures its final 240 frames and keeps the preceding edits
-in the settling statistics. This measures live edits. Acceptance still needs
-the committed authority and all-tier bake evidence described in issue #132.
+in the settling statistics. Tick 1380 commits the edited snapshot and bakes
+V1–V5 from its readback. The cave path finishes the tunnel with a measured
+dig at tick 120 and commits and bakes at tick 180. The resulting encoded
+tiles are hashed in memory. Native identity confirmation is tracked separately
+in `tools/perf/qualification/native-identities.json`.

@@ -587,6 +587,8 @@ def check_pass_groups():
             if (source.stem, entry[1]) == ("FinalBlitPass", "execute"):
                 require(body.startswith('LUMIN_PROFILE_ZONE_N("GL FinalBlitPass.execute");'),
                         "Missing final blit zone")
+            elif (source.stem, entry[1]) == ("PostPass", "execute"):
+                continue  # The post entry is checked with its final blit fallback below.
             else:
                 require((source.stem, "execute_external") in entries
                         and re.fullmatch(r"return execute_external\([\w, ]+\);", body),
@@ -598,8 +600,9 @@ def check_pass_groups():
             "Missing standalone skybox weather group")
     # Inline post-processing either has its own label or delegates to the
     # final blit inside the stage's final_blit group.
-    post = function_body(pipeline, "void execute(const RenderContext& ctx, u32 scene_color")
-    require(("PostPass", "execute") in grouped and "FinalBlitPass{}.execute(ctx);" in post
+    post = function_body(cpp_without_comments(read(rendering / "passes/PostPass.h")),
+                         "void execute(const RenderContext& ctx, Rhi::TargetHandle destination")
+    require(("PostPass", "execute") in grouped and "FinalBlitPass{}.execute(ctx, destination);" in post
             and re.search(r'LUMIN_PROFILE_ZONE_N\("GL PostPass.execute"\);\s*'
                           r'PassGl::ScopedDebugMarker \w+\("post"\);', post),
             "Missing post or final blit group")

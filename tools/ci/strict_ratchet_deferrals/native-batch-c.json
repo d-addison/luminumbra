@@ -1,0 +1,1 @@
+{"schema": 1, "selection": "c0e62542ff43e4de957568144eb24b749ed0552bfb6f8ac0316bf7eb7ab9693f", "reason": "Native batch C changes a CMake-generated version header and test registrations, which selects every client unit; the changed sources are covered by the per-file ratchet and clang-tidy jobs."}

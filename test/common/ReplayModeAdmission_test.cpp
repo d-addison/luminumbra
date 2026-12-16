@@ -1132,12 +1132,12 @@ TEST_F(ReplayModeAdmission, RegionalCadenceRejectsIncompatibleAuthority) {
         return;
     EXPECT_EQ(replay::kLrec1BootVersion, 5u);
     EXPECT_EQ(recorded->header.version, replay::kLrec1BootVersion);
-    EXPECT_EQ(recorded->header.authority_boot->authority_rules_revision, 17u);
+    EXPECT_EQ(recorded->header.authority_boot->authority_rules_revision, 19u);
     EXPECT_TRUE(ReplayRunnerConfigFrom(options, recorded->header).has_value());
     ASSERT_EQ(RunReplay(options), 0) << logs.str();
     // All historical enabled identities are readable, but cannot select the
     // current authority. A mismatched descriptor alone must also refuse.
-    for (unsigned mutation = 0; mutation < 12; ++mutation) {
+    for (unsigned mutation = 0; mutation < 14; ++mutation) {
         SCOPED_TRACE(mutation);
         auto changed = *recorded;
         if (!changed.header.authority_boot) {
@@ -1186,11 +1186,20 @@ TEST_F(ReplayModeAdmission, RegionalCadenceRejectsIncompatibleAuthority) {
             changed.header.system_config_identity = "342142f30fc7d753";
             boot.system_config_identity = changed.header.system_config_identity;
             boot.authority_rules_revision = 15;
-        } else {
+        } else if (mutation == 11) {
             // Revision 16 predates persistent regional creature ownership.
             changed.header.system_config_identity = "2f9b14f07886cb10";
             boot.system_config_identity = changed.header.system_config_identity;
             boot.authority_rules_revision = 16;
+        } else if (mutation == 12) {
+            changed.header.system_config_identity = "76ed4b4f10779f45";
+            boot.system_config_identity = changed.header.system_config_identity;
+            boot.authority_rules_revision = 17;
+        } else {
+            // Revision 18 predates the large-coordinate storm drift rules.
+            changed.header.system_config_identity = "c77b015c7d1db61a";
+            boot.system_config_identity = changed.header.system_config_identity;
+            boot.authority_rules_revision = 18;
         }
         EXPECT_FALSE(ReplayRunnerConfigFrom(options, changed.header).has_value());
         if (mutation == 4) {
@@ -2297,6 +2306,31 @@ TEST_P(ReplayModeTerminal, MissingTerminalIsExplicitlyRefusedBeforeConfiguration
     contents->checkpoints.pop_back();
     Rewrite(*contents);
     ExpectAdmissionRefused("missing authenticated terminal checkpoint");
+}
+
+TEST_F(ReplayModeAdmission, MatchingWorldHashCannotHideChangedWaterCursor) {
+    options.ticks = 1;
+    ASSERT_EQ(RunRecord(options), 0) << logs.str();
+    auto recording = replay::ReadReplay(options.record_path);
+    if (!recording.has_value()) {
+        FAIL() << "recorded replay could not be read";
+    }
+    ASSERT_EQ(recording->checkpoints.size(), 1u);
+    auto& terminal = recording->checkpoints.front();
+    // Retain the recorded grid checksum and every other field, including the composite.
+    ASSERT_GE(terminal.water.size(), 16u);
+    const auto grids = terminal.water.substr(0, 16);
+    for (const bool malformed : {false, true}) {
+        SCOPED_TRACE(malformed);
+        const auto suffix = malformed ? "0123456789abcdeg" : "0123456789abcdef";
+        terminal.water = grids + "|waterSimCursor:v1:" + suffix;
+        ASSERT_NO_FATAL_FAILURE(Rewrite(*recording));
+        ASSERT_EQ(RunReplay(options), 1) << logs.str();
+        const auto artifact = Artifact();
+        EXPECT_EQ(artifact.at("divergence_tick"), 1u);
+        EXPECT_EQ(artifact.at("expected_world_hash"), artifact.at("actual_world_hash"));
+        EXPECT_EQ(artifact.at("divergence_section"), malformed ? "water" : "water/cursor");
+    }
 }
 
 TEST_P(ReplayModeTerminal, EveryTerminalHashIsVerifiedAndLocalized) {

@@ -1,11 +1,14 @@
 #include "../performance/shieldrt_gl_harness.h"
+#include "compute_readback.h"
 #include "luminumbra_client/rendering/rhi/gl/ResourceTable.h"
 #include "luminumbra_client/rendering/rhi/gl/Resources.h"
 #include "rendering/Camera.h"
 #include "rendering/Shader.h"
 #include "rendering/passes/AerialPass.h"
+#include "rendering/passes/FroxelPass.h"
 #include "rendering/passes/GodRaysPass.h"
 #include "rendering/rhi/GraphicsDevice.h"
+#include "rendering/rhi/gl/Compute.h"
 
 #include <gtest/gtest.h>
 
@@ -21,7 +24,7 @@ using Pixels = std::array<unsigned char, width * height * 4>;
 
 Pixels capture(GLuint target, const char* label) {
     Pixels result{};
-    glGetTextureImage(target, 0, GL_RGBA, GL_UNSIGNED_BYTE, sizeof(result), result.data());
+    ComputeTest::ReadTexture(target, 0, GL_RGBA, GL_UNSIGNED_BYTE, result.data(), sizeof(result));
     // Persist the entire small readback in the test XML for parent/candidate comparisons.
     constexpr char digits[] = "0123456789abcdef";
     std::string hex;
@@ -82,16 +85,16 @@ TEST(RhiFullscreen, RejectsInvalidBindingsBeforeMutatingState) {
     GLuint target = 0;
     glCreateFramebuffers(1, &target);
     Rhi::SampledTexture inputs[] = {{"u_scene", texture}, {"u_sceneDepth", texture}};
-    Rhi::FullscreenDraw draw{rays.shader()->handle(),
-                             registry,
-                             Resources::import_target(registry, "target", target),
-                             width,
-                             height,
-                             Resources::import_geometry(registry, "quad", quad),
-                             Rhi::Blend::Additive,
-                             Rhi::BindingExit::Unbind,
-                             inputs,
-                             {}};
+    Rhi::Draw draw{rays.shader()->handle(),
+                   registry,
+                   Resources::import_target(registry, "target", target),
+                   width,
+                   height,
+                   Resources::import_geometry(registry, "quad", quad),
+                   Rhi::Blend::Additive,
+                   Rhi::BindingExit::Unbind,
+                   inputs,
+                   {}};
     auto& encoder = Rhi::current_device().graphics();
     glViewport(1, 2, 3, 4);
     // Even a live name with the right layout cannot authorize another device.
@@ -140,7 +143,7 @@ TEST(RhiFullscreen, RejectsInvalidBindingsBeforeMutatingState) {
     ASSERT_TRUE(registry.release(draw.target));
     EXPECT_FALSE(encoder.draw_fullscreen(draw));
     draw.target = Resources::import_target(registry, "target", target);
-    ASSERT_TRUE(registry.release(draw.quad));
+    ASSERT_TRUE(registry.release(draw.geometry));
     EXPECT_FALSE(encoder.draw_fullscreen(draw));
     GLint program = -1;
     glGetIntegerv(GL_CURRENT_PROGRAM, &program);
@@ -265,6 +268,33 @@ TEST(RhiFullscreen, ActivePassesPreservePixelsStateAndBorrowedResources) {
     glGetIntegeri_v(GL_TEXTURE_BINDING_2D, 1, &bound);
     EXPECT_EQ(static_cast<GLuint>(bound), sky);
     EXPECT_EQ(glGetError(), GL_NO_ERROR);
+
+    // Feed the production volume directly to the next draw. Compare the
+    // checked handle with the legacy import of the very same storage.
+    FroxelPass fog;
+    ctx.volumetric_quality = 1;
+    ctx.sun.direction = glm::vec3(0, 0, 1);
+    ctx.sun.color = glm::vec3(0);
+    ctx.sky_ambient_color = glm::vec3(1, 2, 4);
+    ASSERT_TRUE(fog.execute_inject(ctx, LUMINUMBRA_SOURCE_ROOT));
+    fog.execute_integrate(ctx);
+    aerial.set_froxel_input(1, fog.integrated_texture());
+    glClearTexImage(target, 0, GL_RGBA, GL_FLOAT, nullptr);
+    aerial.execute(ctx);
+    const auto computed = capture(target, "computed");
+    EXPECT_NE(computed, Pixels{});
+    const GLuint integrated = Rhi::Gl::image_name(fog.integrated_texture());
+    glGetIntegeri_v(GL_TEXTURE_BINDING_3D, 3, &bound);
+    EXPECT_EQ(static_cast<GLuint>(bound), integrated);
+    const auto imported =
+        Resources::import_texture(registry, "comparison", integrated, Rhi::ViewDimension::Volume3D);
+    aerial.set_froxel_input(1, imported);
+    glClearTexImage(target, 0, GL_RGBA, GL_FLOAT, nullptr);
+    aerial.execute(ctx);
+    EXPECT_EQ(capture(target, "imported"), computed);
+    ASSERT_TRUE(registry.release(imported));
+    aerial.set_froxel_input(1, registry.texture("froxel_integrated"));
+    fog.destroy();
 
     glUseProgram(0);
     // A prepared pass must keep its captured generation, even if the

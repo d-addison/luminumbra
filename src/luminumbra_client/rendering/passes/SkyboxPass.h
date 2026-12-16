@@ -2,7 +2,7 @@
 
 #include "../RenderContext.h"
 
-#include <glad/glad.h>
+#include "../rhi/DrawResources.h"
 
 #include <filesystem>
 #include <memory>
@@ -28,14 +28,18 @@ class Shader;
 class SkyboxPass {
 public:
     struct CallerState {
-        GLboolean cull_enabled = GL_FALSE;
+        bool cull_enabled = false;
+        Rhi::TargetHandle target{};
+        Rhi::Extent extent{};
+        bool reduced = false;
         static CallerState QueryExternal();
     };
     SkyboxPass();
     ~SkyboxPass();
 
     void init_shader(const std::filesystem::path& root_path);
-    void init_geometry();
+    void init_geometry(RenderResourceRegistry* registry = nullptr);
+    static void composite(const RenderContext&, const Shader&, Rhi::TextureHandle);
     void destroy_geometry();
     void reset_shader();
 
@@ -59,11 +63,8 @@ public:
     const std::unique_ptr<Shader>& weather_shader() const {
         return m_weather_shader;
     }
-    u32 vao() const {
-        return m_skybox_vao;
-    }
-    u32 vbo() const {
-        return m_skybox_vbo;
+    const Rhi::PositionMesh& mesh() const {
+        return m_mesh;
     }
 
 private:
@@ -73,8 +74,10 @@ private:
 
     std::unique_ptr<Shader> m_skybox_shader;
     std::unique_ptr<Shader> m_weather_shader;
-    u32 m_skybox_vao = 0;
-    u32 m_skybox_vbo = 0;
+    // Standalone preview hosts may own only the currently bound framebuffer.
+    RenderResourceRegistry m_external;
+    RenderResourceRegistry* m_registry = &m_external;
+    Rhi::PositionMesh m_mesh{};
 };
 
 } // namespace Luminumbra::Rendering

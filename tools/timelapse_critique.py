@@ -244,6 +244,11 @@ def analyze_frame(a, manifest):
                 "storm_intensity", "rain_intensity"):
         out[key] = number(settings, key, 0, 1)
     out["weather_type"] = number(settings, "weather_type", 0)
+    # Older manifests only reported intensities. New ones can distinguish
+    # lingering rain/snow particles from floating dots after the weather clears.
+    particles = settings.get("precipitation_particles", 0)
+    if type(particles) is not int or particles < 0:
+        raise ValueError("precipitation_particles must be a nonnegative integer")
     wx = number(settings, "wind_direction_x", -1, 1)
     wz = number(settings, "wind_direction_z", -1, 1)
     if math.hypot(wx, wz) < 1e-6:
@@ -269,7 +274,7 @@ def analyze_frame(a, manifest):
         weather = "storm" if out["storm_intensity"] > 0 else "rain"
     found = frame_defects.analyze_frame_defects(
         a, weather=weather,
-        dry=out["weather_intensity"] <= 0 and not precipitation,  # native IsDry
+        dry=out["weather_intensity"] <= 0 and not precipitation and particles == 0,
         sun_elevation=out["sun_elevation"])
     out["flags"].extend(found["flags"])
     wedge = found["metrics"]["edge_black_wedge"]
@@ -278,6 +283,8 @@ def analyze_frame(a, manifest):
     out["bright_speck_per_megapixel"] = specks["per_megapixel"] if specks else None
     streaks = found["metrics"].get("snow_streaks")
     out["snow_streaks_per_megapixel"] = streaks["per_megapixel"] if streaks else None
+    out["dusk_fog_wedge"] = found["metrics"].get("dusk_fog_wedge")
+    out["canopy_shadow"] = found["metrics"].get("canopy_shadow")
     return out
 
 
