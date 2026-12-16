@@ -961,6 +961,11 @@ private:
     std::size_t m_selected = 0;
     std::uint64_t m_visits = 0;
 };
+
+// The first diagnostic a failed read reported, or the fallback when it gave none.
+std::string FirstErrorOr(const std::vector<std::string>& errors, std::string_view fallback) {
+    return errors.empty() ? std::string(fallback) : errors.front();
+}
 } // namespace
 
 struct GameSession::FoliageStep {
@@ -7749,7 +7754,7 @@ bool GameSession::ReadPreparedWorldState(
         if (Persistence::recover_pending_journal(save_dir, &errors) ==
             Persistence::RecoveryOutcome::Failed) {
             state.input_refused = true;
-            error = errors.empty() ? "Saved-world recovery failed." : errors.front();
+            error = FirstErrorOr(errors, "Saved-world recovery failed.");
             return false;
         }
     }
@@ -7759,7 +7764,7 @@ bool GameSession::ReadPreparedWorldState(
                                           &errors,
                                           stop,
                                           &state.weather_schedule_anchor)) {
-        error = errors.empty() ? "Corrupt weather schedule." : errors.front();
+        error = FirstErrorOr(errors, "Corrupt weather schedule.");
         // Preserve legacy damaged-snapshot invalidation, including an unscheduled session
         // refusing a future metadata container version. Schedule admission failures leave
         // the live session intact.
@@ -7771,8 +7776,7 @@ bool GameSession::ReadPreparedWorldState(
     if (!Persistence::WorldSaveService::load_plant_entities(
             state.plants, save_dir, &errors, stop) ||
         !luminumbra::foliage::ValidatePlantEntitySnapshot(state.plants)) {
-        error = errors.empty() ? "Saved-input admission refused: invalid plant snapshot."
-                               : errors.front();
+        error = FirstErrorOr(errors, "Saved-input admission refused: invalid plant snapshot.");
         // Plant admission can also return the world's control-file refusal.
         // Preserve the same damaged-snapshot handling as load_world below.
         state.input_refused = options.owner_continuation ||
@@ -7880,9 +7884,8 @@ bool GameSession::ReadPreparedWorldState(
                                                             stop,
                                                             &state.legacy_ambient_tick) ||
         (requires_active_regions && !options.active_regions)) {
-        error = errors.empty()
-                    ? "Incompatible configuration: this world requires sim.active_regions."
-                    : errors.front();
+        error = FirstErrorOr(errors,
+                             "Incompatible configuration: this world requires sim.active_regions.");
         state.input_refused = state.continuation ||
                               error.find("Saved-input admission refused:") == 0 ||
                               error.find("Corrupt regional energy record:") == 0 ||
@@ -7914,8 +7917,7 @@ bool GameSession::ReadPreparedWorldState(
         state.ledger.emplace(options.ledger_config);
         if (!Persistence::WorldSaveService::load_active_regions(
                 *state.ledger, save_dir, &errors, state.clock, stop)) {
-            error =
-                errors.empty() ? std::string(ActiveRegionLedger::kCorruptMessage) : errors.front();
+            error = FirstErrorOr(errors, ActiveRegionLedger::kCorruptMessage);
             return false;
         }
         if (!state.ledger->reserve_persistent_ids(state.plants.next_id)) {
@@ -7931,7 +7933,7 @@ bool GameSession::ReadPreparedWorldState(
                                                                 stop,
                                                                 &notifications)) {
             state.input_refused = true;
-            error = errors.empty() ? "Corrupt ground objects." : errors.front();
+            error = FirstErrorOr(errors, "Corrupt ground objects.");
             return false;
         }
         try {
@@ -7948,7 +7950,7 @@ bool GameSession::ReadPreparedWorldState(
         if (!Persistence::WorldSaveService::load_field_pages(
                 state.field_pages, save_dir, &errors, stop)) {
             state.input_refused = true;
-            error = errors.empty() ? "Corrupt field pages." : errors.front();
+            error = FirstErrorOr(errors, "Corrupt field pages.");
             return false;
         }
         const auto& history_records = state.ledger->records();
