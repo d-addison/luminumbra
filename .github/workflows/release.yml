@@ -201,6 +201,9 @@ jobs:
           python: python
       - name: Build and validate package
         shell: pwsh
+        env:
+          # GLAD reads its packaged gl.xml with the locale encoding; force UTF-8.
+          PYTHONUTF8: "1"
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true

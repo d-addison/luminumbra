@@ -14,8 +14,16 @@
 
 namespace Luminumbra::Rendering::Rhi {
 namespace {
-thread_local ResourceTable images;
-thread_local std::vector<ImageDesc> descriptions;
+// Context-thread compute image registry and the descriptions indexed by its slots.
+ResourceTable& images() {
+    static thread_local ResourceTable table;
+    return table;
+}
+
+std::vector<ImageDesc>& descriptions() {
+    static thread_local std::vector<ImageDesc> table;
+    return table;
+}
 
 // The frame table also holds upload arenas, staging slots and temporary
 // copy sources. Only a storage allocation authorizes a compute binding.
@@ -23,7 +31,10 @@ struct StorageAllocation {
     BufferHandle handle;
     BufferUsage usage;
 };
-thread_local std::vector<StorageAllocation> allocations;
+std::vector<StorageAllocation>& allocations() {
+    static thread_local std::vector<StorageAllocation> table;
+    return table;
+}
 
 GLenum image_format(ImageFormat format) {
     return format == ImageFormat::R32Float ? GL_R32F : GL_RGBA16F;
@@ -67,9 +78,9 @@ bool resolve(const ComputeDispatch& cmd, const ComputeLayout& layout, Resolved& 
             return false;
         if (!view.texture && slot.optional)
             continue;
-        if (const auto* image = images.find(view.texture)) {
+        if (const auto* image = images().find(view.texture)) {
             if (slot.dimension != image->dimension ||
-                view.level >= descriptions[images.index(*image)].levels)
+                view.level >= descriptions()[images().index(*image)].levels)
                 return false;
             out.samples[i] = image->object;
         } else {
@@ -84,10 +95,10 @@ bool resolve(const ComputeDispatch& cmd, const ComputeLayout& layout, Resolved& 
     for (std::size_t i = 0; i < cmd.images.size(); ++i) {
         const auto& view = cmd.images[i];
         const auto& slot = layout.images[i];
-        const auto* image = images.find(view.texture);
+        const auto* image = images().find(view.texture);
         if (!image)
             return false;
-        const auto& desc = descriptions[images.index(*image)];
+        const auto& desc = descriptions()[images().index(*image)];
         if (desc.format != slot.format || desc.dimension != slot.dimension ||
             view.level >= desc.levels ||
             !valid_next_use(slot.access, view.after, NextUse::Storage | NextUse::Sample))
@@ -112,9 +123,9 @@ bool resolve(const ComputeDispatch& cmd, const ComputeLayout& layout, Resolved& 
         if (!buffer || buffer->buffer_bytes < slot.min_bytes)
             return false;
         const auto index = Gl::frame_buffers().index(*buffer);
-        if (index >= allocations.size() || allocations[index].handle != view.buffer)
+        if (index >= allocations().size() || allocations()[index].handle != view.buffer)
             return false;
-        const auto usage = allocations[index].usage;
+        const auto usage = allocations()[index].usage;
         auto allowed = NextUse::Storage | NextUse::CopySource;
         if (usage == BufferUsage::Vertex)
             allowed = allowed | NextUse::Vertex;
@@ -223,12 +234,12 @@ bool Gl::dispatch(const ComputeDispatch& cmd) {
 }
 
 u32 Gl::sampled_image_name(TextureHandle handle, ViewDimension dim) {
-    const auto* slot = images.find(handle);
+    const auto* slot = images().find(handle);
     return slot && slot->dimension == dim ? slot->object : 0;
 }
 
 u32 Gl::image_name(TextureHandle handle) {
-    const auto* slot = images.find(handle);
+    const auto* slot = images().find(handle);
     return slot ? slot->object : 0;
 }
 
@@ -242,7 +253,7 @@ StorageImage& StorageImage::operator=(StorageImage&& other) noexcept {
 
 void StorageImage::reset() noexcept {
     if (const auto name = Gl::image_name(m_handle)) {
-        images.retire(m_handle);
+        images().retire(m_handle);
         glDeleteTextures(1, &name);
     }
     m_handle = {};
@@ -268,11 +279,11 @@ bool StorageImage::allocate(ImageDesc desc, const char* label) {
     if (!name)
         return false;
     StorageImage pending;
-    pending.m_handle = images.insert<ResourceKind::Texture>(name, dim);
-    const auto index = images.index(*images.find(pending.m_handle));
-    if (index >= descriptions.size())
-        descriptions.resize(index + 1);
-    descriptions[index] = desc;
+    pending.m_handle = images().insert<ResourceKind::Texture>(name, dim);
+    const auto index = images().index(*images().find(pending.m_handle));
+    if (index >= descriptions().size())
+        descriptions().resize(index + 1);
+    descriptions()[index] = desc;
     if (volume) {
         glBindTexture(GL_TEXTURE_3D, name);
         glTexStorage3D(GL_TEXTURE_3D,
@@ -336,9 +347,9 @@ bool StorageBuffer::allocate(std::size_t bytes,
         Gl::frame_buffers().retire(m_handle);
     m_handle = Gl::frame_buffers().insert_buffer(name, bytes);
     const auto index = Gl::frame_buffers().index(*Gl::frame_buffers().find(m_handle));
-    if (index >= allocations.size())
-        allocations.resize(index + 1);
-    allocations[index] = {m_handle, usage};
+    if (index >= allocations().size())
+        allocations().resize(index + 1);
+    allocations()[index] = {m_handle, usage};
     Gl::label_gl_object(GL_BUFFER, name, label);
     return true;
 }

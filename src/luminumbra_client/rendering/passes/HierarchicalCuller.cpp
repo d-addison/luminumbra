@@ -124,6 +124,10 @@ void RenderPipeline::HierarchicalCuller::CullRecursive(
 
 bool RenderPipeline::HierarchicalCuller::AABBFrustumCulled(const AABB& aabb,
                                                            const glm::vec4 frustum_planes[6]) {
+    // Keep the normal traversal and draw order while bypassing both subtree
+    // and individual chunk rejection for --no-terrain-culling captures.
+    if (!enabled)
+        return false;
     for (int i = 0; i < 6; ++i) {
         glm::vec3 p = glm::vec3(frustum_planes[i].x >= 0 ? aabb.max.x : aabb.min.x,
                                 frustum_planes[i].y >= 0 ? aabb.max.y : aabb.min.y,

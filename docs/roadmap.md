@@ -114,6 +114,14 @@ Milestone 17 (B) extends it to creature bodies, possession, mounts and active
 ragdoll. Both gate correctness and native visuals. Timing and comparative
 A/B evidence belong to milestone 7 (v0.8.0).
 
+### Prop kit v2
+
+Milestone 18 covers props, moving pieces, materials and acoustics. The
+[engine contracts](plans/prop-kit-v2.md) and [implementation waves](plans/prop-kit-v2-tasks.md)
+start with offline producer admission. One working village must pass the
+combined proof before the full catalogue rolls out. Native timing belongs
+to v0.8.0.
+
 ## Limits and acceptance still tracked
 
 The [distant-world contract](distant-world.md) limits qualification to within
@@ -256,9 +264,9 @@ distant-world evidence.
   [state hashes and diagnostics](https://github.com/d-addison/luminumbra/issues/140)
   and [simulation budgets](https://github.com/d-addison/luminumbra/issues/129).
   Retain paired flag-state evidence and the activation and freezing log.
-  [#2228](https://github.com/d-addison/luminumbra/issues/2228) requires a 20 km
-  moving-residency route in addition to the short `Test-MovingResidency` smoke in
-  `tools/gates/validate-engine-frontier.ps1`.
+  The [headless 20 km route](@ref far-world-drift) for
+  [#2228](https://github.com/d-addison/luminumbra/issues/2228) complements the
+  short `Test-MovingResidency` smoke in `tools/gates/validate-engine-frontier.ps1`.
 - [#141](https://github.com/d-addison/luminumbra/issues/141) and
   [#2229](https://github.com/d-addison/luminumbra/issues/2229) require
   revision-matched native results, save/load continuation, replay and

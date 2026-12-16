@@ -48,6 +48,7 @@ DressingProps(const Systems::SHIELD_WorldSystem& world, double anchor_x, double 
     Client::WorldDressingParams params;
     params.anchor_x = static_cast<float>(anchor_x);
     params.anchor_z = static_cast<float>(anchor_z);
+    params.prop_radius_m = static_cast<float>(kSweepPropRadiusM);
     params.tree_palette_count = 1;
     params.rock_palette_count = 1;
     params.bush_palette_count = 1;
@@ -66,6 +67,9 @@ DressingProps(const Systems::SHIELD_WorldSystem& world, double anchor_x, double 
         }
         ++density_queries;
         return world.get_density_at({x, y, z});
+    };
+    callbacks.structure_in_cell = [&world](int x, int z) {
+        return world.StructureOccupiesSurfaceCell(x, z);
     };
     callbacks.vegetation_density = [&world](float x, float z) {
         return world.biomes_enabled()
@@ -127,7 +131,8 @@ CliOptions Parse(int argc, ArgumentChar** argv) {
             continue;
         }
         if (key != "--preset" && key != "--seed" && key != "--samples-per-class" &&
-            key != "--extent-m" && key != "--out" && key != "--thin-roof-voxels") {
+            key != "--extent-m" && key != "--out" && key != "--thin-roof-voxels" &&
+            key != "--sampling-seed") {
             throw UsageError("unknown argument");
         }
         if (++index == argc) {
@@ -142,6 +147,8 @@ CliOptions Parse(int argc, ArgumentChar** argv) {
             }
         } else if (key == "--seed") {
             options.sweep.seed = Number<int>(argv[index]);
+        } else if (key == "--sampling-seed") {
+            options.sweep.sampling_seed = Number<int>(argv[index]);
         } else if (key == "--thin-roof-voxels") {
             const auto voxels = Number<int>(argv[index]);
             if (voxels < 1 || voxels > 8) {
@@ -251,10 +258,11 @@ int RunCli(int argc, ArgumentChar** argv) {
         }
         return options.fail_on_findings && !report.findings.empty() ? 1 : 0;
     } catch (const UsageError& error) {
-        std::cerr << "usage: world_anomaly_sweep --preset <path> --seed <int> "
-                     "[--samples-per-class N] [--extent-m M] [--thin-roof-voxels N] "
-                     "[--out <file>] [--fail-on-findings]\n"
-                  << error.what() << '\n';
+        std::cerr
+            << "usage: world_anomaly_sweep --preset <path> --seed <int> "
+               "[--sampling-seed N] [--samples-per-class N] [--extent-m M] [--thin-roof-voxels N] "
+               "[--out <file>] [--fail-on-findings]\n"
+            << error.what() << '\n';
         return 2;
     } catch (const std::exception& error) {
         std::cerr << "world anomaly sweep failed: " << error.what() << '\n';

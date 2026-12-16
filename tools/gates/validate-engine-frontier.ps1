@@ -3661,20 +3661,32 @@ function Test-FarLodHorizon {
         Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $viewDir
         New-Item -ItemType Directory -Force -Path $viewDir | Out-Null
 
-        Invoke-Checked -FilePath $exe -ArgumentList @(
+        # Legacy remains the five-view compatibility run. Ladder validates the
+        # independently generated input, never a manifest rebuilt from captures.
+        $manifest = $null
+        $stationArgs = @()
+        if ($wantLadder) {
+            $manifest = Join-Path $viewDir "stations.json"
+            $python = Get-FarOraclePython
+            & $python -B (Join-Path $ScriptDir "far_horizon_manifest.py") --discovery "build/$BuildPreset/bin/luminumbra_station_discovery.exe" --preset $preset --out $manifest
+            if ($LASTEXITCODE -ne 0) { throw "FarLodHorizon ($preset) station discovery failed" }
+            $stationArgs = @("--station-manifest", $manifest)
+        }
+        Invoke-Checked -FilePath $exe -ArgumentList (@(
             "--scenario", "farlod_horizon_smoke",
             "--auto-create-world",
             "--auto-enter-world",
             "--timed-run", "$runSeconds",
             "--world-preset", $preset,
+            "--hidden-window",
             "--no-audio",
             "--no-ui",
             "--runtime-artifact-dir", $viewDir
-        ) -TimeoutSeconds ([Math]::Max(180, $runSeconds + 120))
+        ) + $stationArgs) -TimeoutSeconds ([Math]::Max(180, $runSeconds + 120))
 
         $oracle = Read-JsonArtifact -Path (Join-Path $viewDir "farlod-horizon-ladder-oracle.json") -Schema "luminumbra.farlod_horizon.v2"
         # Runs retained #199 aggregate checks plus the strict station/pose validator.
-        $oracleResult = Assert-FarHorizonV2Artifact -Path (Join-Path $viewDir "farlod-horizon-ladder-oracle.json") -Renderer ($FarWorldRenderer.ToLowerInvariant())
+        $oracleResult = Assert-FarHorizonV2Artifact -Path (Join-Path $viewDir "farlod-horizon-ladder-oracle.json") -Renderer ($FarWorldRenderer.ToLowerInvariant()) -Manifest $manifest
         if ($oracle.world_preset -ne $preset) { throw "farlod horizon ($preset) wrong v2 preset" }
         if ($wantLadder) {
             if ($oracleResult.Mode -cne "ladder" -or $oracleResult.LadderChecked -ne $true) {

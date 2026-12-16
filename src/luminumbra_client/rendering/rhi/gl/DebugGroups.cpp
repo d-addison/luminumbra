@@ -5,14 +5,18 @@
 
 namespace Luminumbra::Rendering::Rhi {
 namespace {
-thread_local int depth = 0;
+int& group_depth() {
+    static thread_local int depth = 0;
+    return depth;
 }
+} // namespace
 
 int debug_group_depth() {
-    return depth;
+    return group_depth();
 }
 
 bool push_debug_group(const char* label) {
+    int& depth = group_depth();
     if (glPushDebugGroup && glPopDebugGroup) {
         glPushDebugGroup(GL_DEBUG_SOURCE_APPLICATION, 0u, -1, label);
         ++depth;
@@ -22,6 +26,7 @@ bool push_debug_group(const char* label) {
 }
 
 void pop_debug_group() {
+    int& depth = group_depth();
     if (glPopDebugGroup && depth > 0) {
         glPopDebugGroup();
         --depth;

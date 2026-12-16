@@ -137,6 +137,13 @@ static void leave(struct logger* s) {
     atomic_flag_clear(&s->lock);
     *inside() = 0;
 }
+/* A recovery hook may stop before the first write or barrier. Bind the real
+ * root at process start, without flushing anything in the observed tree. */
+__attribute__((constructor)) static void observe_root(void) {
+    struct logger* s = enter();
+    if (s)
+        leave(s);
+}
 static int relevant(struct logger* s, int fd) {
     char link[64], path[4096];
     snprintf(link, sizeof(link), "/proc/self/fd/%d", fd);
@@ -275,7 +282,21 @@ static void file_data(struct logger* s, int fd, const struct stat* info) {
     }
     finish(s);
 }
+/* Armed explicitly by a snapshot hook, only on the calling worker thread.
+ * A refused barrier must never enter the successful flush history. */
+static _Thread_local int fail_directory_sync;
+void lum_pl_fail_next_directory_sync(void) {
+    fail_directory_sync = 1;
+}
 static int flush_fd(int fd, long operation) {
+    if (fail_directory_sync) {
+        struct stat info;
+        if (syscall(SYS_fstat, fd, &info) == 0 && S_ISDIR(info.st_mode) && relevant(state(), fd)) {
+            fail_directory_sync = 0;
+            errno = EIO;
+            return -1;
+        }
+    }
     int result = (int)syscall(operation, fd);
     int saved = errno;
     if (result == 0) {

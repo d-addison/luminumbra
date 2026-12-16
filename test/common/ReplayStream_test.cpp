@@ -3331,7 +3331,7 @@ TEST(AuthorityBootDescriptor, MaximumSizeRoundtripAndLittleEndianLayout) {
     std::string error;
     ASSERT_TRUE(Luminumbra::world::EncodeAuthorityBootDescriptor(original, bytes, error));
     ASSERT_EQ(bytes.size(), AuthorityBoot::kMaxEncodedBytes);
-    const std::vector<std::uint8_t> prefix{'A',  'U',  'B',  'D', 1, 0, 17, 0, 0, 0, 0x98,
+    const std::vector<std::uint8_t> prefix{'A',  'U',  'B',  'D', 1, 0, 19, 0, 0, 0, 0x98,
                                            0xba, 0xdc, 0xfe, 0,   0, 0, 0,  0, 1, 0, 0};
     EXPECT_TRUE(std::equal(prefix.begin(), prefix.end(), bytes.begin()));
     const std::vector<std::uint8_t> suffix{8, 7, 6, 5, 4, 3, 2, 1, 7, 0, 0, 0, 1, 1, 1, 1};
@@ -3778,7 +3778,7 @@ TEST_F(ReplayStreamTest, PlantRulesRefusePreviousReplayBeforePlayback) {
             if (version == replay::kLrec1BootVersion) {
                 header.authority_boot =
                     replay::CaptureReplayBoot(session, 424242, session.GetRenderCalendar());
-                EXPECT_EQ(header.authority_boot->authority_rules_revision, 17u);
+                EXPECT_EQ(header.authority_boot->authority_rules_revision, regions ? 19u : 17u);
                 // Retain a valid historical descriptor: parsing is independent of admission.
                 header.authority_boot->authority_rules_revision = 8;
                 header.authority_boot->system_config_identity = previous;
@@ -3832,10 +3832,14 @@ TEST_F(ReplayStreamTest, AuthorityRulesRevisionAdmission) {
         {14, 14, "458db7209241a996", "c9bde1ac55e9be1f"},
         {15, 15, "342142f30fc7d753", "50ee4cebf51212de"},
         {16, 16, "2f9b14f07886cb10", "5fd11664db9fcaad"},
+        {17, 17, "76ed4b4f10779f45", "55226f4e073e8f0c"},
+        {18, 17, "c77b015c7d1db61a", "55226f4e073e8f0c"},
     };
     for (const bool regions : {false, true}) {
         for (const auto& profile : profiles) {
             const auto revision = regions ? profile.enabled_revision : profile.disabled_revision;
+            if (!regions && revision == 17)
+                continue; // The off profile retains revision 17.
             for (const auto version :
                  {replay::kLrec1Version, replay::kLrec1BootVersion, replay::kLrec1WeatherVersion}) {
                 SCOPED_TRACE(::testing::Message() << regions << ',' << revision << ',' << version);
@@ -3889,7 +3893,8 @@ TEST_F(ReplayStreamTest, AuthorityRulesRevisionAdmission) {
                 if (matching.authority_boot) {
                     matching.authority_boot =
                         replay::CaptureReplayBoot(session, 424242, session.GetRenderCalendar());
-                    EXPECT_EQ(matching.authority_boot->authority_rules_revision, 17u);
+                    EXPECT_EQ(matching.authority_boot->authority_rules_revision,
+                              regions ? 19u : 17u);
                 }
                 EXPECT_TRUE(replay::ConfigurationMatches(
                     matching, session.SystemConfigIdentity(), header.preset_content_hash));

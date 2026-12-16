@@ -326,7 +326,7 @@ TEST(WaterSeedInputs, HighInitializationPreservesInlineRoundingAndCellLayout) {
 // relief on, every cell must still carry GetTerrainHeightAt's exact bits, including
 // the chunks on both sides of the x = 0 hydro-region seam.
 TEST(WaterSeedInputs, BatchedFallbackTerrainMatchesScalarBitsWithHydro) {
-    for (const int resolution : {2, 4, 8}) {
+    for (const int resolution : {2, 4, 8, 16}) {
         SeedFixture fixture(6);
         auto params = SeedParams();
         params.hydro_enabled = true;
@@ -338,6 +338,10 @@ TEST(WaterSeedInputs, BatchedFallbackTerrainMatchesScalarBitsWithHydro) {
         for (const auto& [id, chunk] : fixture.chunks())
             chunk->is_water_sleeping.store(true);
         fixture.tick();
+        if (resolution == HighWaterSeedInputs::kResolution) {
+            EXPECT_EQ(fixture.water().dbg_seed_attribution().fallback_columns, 6u);
+            EXPECT_EQ(fixture.water().dbg_seed_attribution().precomputed_columns, 0u);
+        }
         const auto cells =
             static_cast<std::size_t>(resolution) * static_cast<std::size_t>(resolution);
         for (const auto& [id, chunk] : fixture.chunks()) {
@@ -3154,9 +3158,12 @@ TEST(WaterSeedInputs, AdmittedEditedHeightmapsIgnoreRendererLodAndInsertionOrder
                             const float height = -8.0f +
                                                  (static_cast<float>(x) + 0.5f) * step * 0.25f +
                                                  (static_cast<float>(z) + 0.5f) * step * 0.5f;
+                            const auto cell = static_cast<std::size_t>(z * resolution + x);
                             EXPECT_EQ(
-                                chunk.water_bed_mm[static_cast<std::size_t>(z * resolution + x)],
-                                static_cast<std::int32_t>(std::lround(height * 1000.0f)));
+                                std::bit_cast<std::uint32_t>(chunk.water_sim_terrain_height[cell]),
+                                std::bit_cast<std::uint32_t>(height));
+                            EXPECT_EQ(chunk.water_bed_mm[cell],
+                                      static_cast<std::int32_t>(std::lround(height * 1000.0f)));
                         }
                     }
                 }
