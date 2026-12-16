@@ -19,7 +19,7 @@ from compile_shaders import REPO_ROOT as ROOT, ShaderError, Source, lines, read_
 CLIENT = "src/luminumbra_client/"
 BAKE = CLIENT + "rendering/ImpostorBake.cpp"
 SKY = CLIENT + "rendering/SkyAtmosphereLut.ipp"
-RML = CLIENT + "ui/gl3/RmlUi_Renderer_GL3.cpp"
+RML = CLIENT + "rendering/rhi/gl/UiPrograms.cpp"
 IMGUI_HOST = CLIENT + "rendering/rhi/gl/ImGuiBackend.cpp"
 IMGUI = "backends/imgui_impl_opengl3.cpp"
 IMGUI_SHA256 = "103331ed68d6b92dcf667b8d37602b087528a2063045f097746c80fd5b725158"
@@ -97,8 +97,8 @@ def rml_sources(text: str) -> list[EmbeddedStage]:
         if macros.count("#define " + macro) != 1:
             raise ShaderError(f"{RML}: unexpected {macro.split()[0]} macro")
     versions = list(re.finditer(r'^#define RMLUI_SHADER_HEADER_VERSION (.+)$', text, re.M))
-    if [m[1].strip() for m in versions[1:]] != [r'"#version 330\n"'] * 2:
-        raise ShaderError(f"{RML}: expected desktop GLSL 330 headers")
+    if [m[1].strip() for m in versions] != [r'"#version 330\n"']:
+        raise ShaderError(f"{RML}: expected one desktop GLSL 330 header")
     symbols = {name for pair in RML_PAIRS for name in pair}
     matches = re.finditer(r'\b(?P<symbol>shader_(?:vert|frag)_\w+)\s*=\s*(?P<header>\w+)\s*R"\((?P<body>.*?)\)";',
                           text, re.S)
@@ -118,8 +118,8 @@ def rml_sources(text: str) -> list[EmbeddedStage]:
         if match["header"] != ("RMLUI_SHADER_BLUR_HEADER" if blur else "RMLUI_SHADER_HEADER"):
             raise ShaderError(f"{RML}: wrong header on {symbol}")
         first = _line(text, match.start("body"))
-        header = json.loads(versions[1][1]) + f"#define MAX_NUM_STOPS 16\n#line {first}\n"
-        locations = [(RML, _line(text, versions[1].start())),
+        header = json.loads(versions[0][1]) + f"#define MAX_NUM_STOPS 16\n#line {first}\n"
+        locations = [(RML, _line(text, versions[0].start())),
                      (RML, _line(text, text.index("#define MAX_NUM_STOPS"))), (RML, first)]
         body_locations = [(RML, first + i) for i, _ in enumerate(lines(match["body"]))]
         if blur:
