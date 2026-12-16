@@ -6,6 +6,16 @@
   "evidence": [
     {
       "kind": "ctest",
+      "ref": "MovingResidencyContract"
+    },
+    {
+      "kind": "native",
+      "ref": "tools/gates/qualify_moving_residency.py",
+      "command": "python3 tools/gates/qualify_moving_residency.py --server <server> --artifact <route.json>",
+      "receipt_schema": "luminumbra.moving_residency.v1"
+    },
+    {
+      "kind": "ctest",
       "ref": "WorldOpenRefusal.ServerAutosaveAndFullSnapshotCarryTheAbsoluteClock"
     },
     {

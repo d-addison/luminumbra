@@ -1,9 +1,8 @@
-// Test-only link seam for the dormant GameSession authority profile.
+// Test-only link seam for the partial GameSession authority profiles.
 //
 // GameSession.h declares the AuthorityProfileTestOnly constructor but src/ never defines
 // it. This file is its only definition and is listed only in test/CMakeLists.txt, so
-// production binaries cannot link a non-default authority profile until slice I binds
-// the option to negotiated identity.
+// production binaries cannot link a partial authority profile.
 #include "luminumbra_common/world/GameSession.h"
 
 namespace Luminumbra::world {

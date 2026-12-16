@@ -31,4 +31,5 @@ action 0 dig 24 -8 8 8
 action 0 dig 32 -8 8 8
 action 0 dig 40 -8 8 8
 action 0 dig 48 -8 8 8
-action 0 dig 56 -8 8 8
+action 120 dig 56 -8 8 8
+commit_and_bake 180

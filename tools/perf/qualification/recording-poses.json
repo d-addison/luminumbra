@@ -1,0 +1,5 @@
+{
+  "forest-settled": {"x": 24.0, "y": 32.0, "z": 64.0, "yaw": -74.0, "pitch": -16.0},
+  "shoreline-settled": {"x": 96.0, "y": 48.0, "z": 32.0, "yaw": -157.0, "pitch": -25.0},
+  "mountain-vista-settled": {"x": 64.0, "y": 120.0, "z": -48.0, "yaw": -247.0, "pitch": -15.0}
+}

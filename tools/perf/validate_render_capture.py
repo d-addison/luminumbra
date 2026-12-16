@@ -171,7 +171,7 @@ def close_camera_matrix(actual, expected, position, label, source_rotation_error
 
 
 def validate_cell(data, args):
-    """Bind a v3 capture to any expected cell parameters supplied by the caller."""
+    """Bind a v3/v4 capture to any expected cell parameters supplied by the caller."""
     for name, path in (('profile', ('profile', 'name')),
                        ('width', ('width',)), ('height', ('height',)),
                        ('warmup_frames', ('warmup_frames',)),
@@ -180,8 +180,8 @@ def validate_cell(data, args):
         if expected is None:
             continue
         option = '--' + name.replace('_', '-')
-        if data.get('schema') != render_contract.SCHEMA:
-            raise ValueError(f'{option} requires a v3 capture')
+        if data.get('schema') not in render_contract.SCHEMAS:
+            raise ValueError(f'{option} requires a v3 capture or v4 workload')
         actual = data
         for key in path:
             actual = actual[key]
@@ -189,8 +189,8 @@ def validate_cell(data, args):
             raise ValueError(f'{option} mismatch: actual={actual!r}, expected={expected!r}')
     preset = getattr(args, 'graphics_preset', None)
     if preset is not None:
-        if data.get('schema') != render_contract.SCHEMA:
-            raise ValueError('--graphics-preset requires a v3 capture')
+        if data.get('schema') not in render_contract.SCHEMAS:
+            raise ValueError('--graphics-preset requires a v3 capture or v4 workload')
         matrix_lib.validate_preset_capture(data, preset)
 
 
@@ -221,7 +221,11 @@ def validate(data, args):
         workload = json.loads(read_text(Path(manifest_path).parent, Path(manifest_path))) if manifest_path else None
         measurement = render_contract.validate(data, getattr(args, 'qualified_renderer', None),
             getattr(args, 'qualified_vendor', None), getattr(args, 'traversal', None), workload,
-            ladder_baseline=getattr(args, 'ladder_baseline', False))
+            ladder_baseline=getattr(args, 'ladder_baseline', False),
+            far_observation=getattr(args, 'require_checkpoint', False))
+        if getattr(args, 'require_checkpoint', False) and (
+                schema != render_contract.WORKLOAD_SCHEMA or 'checkpoint' not in data['workload']):
+            raise ValueError('missing v4 commit and bake checkpoint')
         if args.position is None:
             if any(value is not None for value in (args.yaw, args.pitch, args.tod, args.fov)) or any(
                     getattr(args, name, False) for name in ('require_controller', 'require_distinct_controller',
@@ -365,10 +369,12 @@ def main():
     parser.add_argument('--height', type=int, help='Expected v3 capture height')
     parser.add_argument('--warmup-frames', type=int, help='Expected v3 warmup frame count')
     parser.add_argument('--frames', type=int, help='Expected v3 measured frame count')
-    parser.add_argument('--workload-kind', choices=('fixed_view', 'traversal'),
+    parser.add_argument('--workload-kind', choices=('fixed_view', 'traversal', 'cave', 'edit'),
                         help='Expected v3 workload kind')
     parser.add_argument('--traversal', type=Path, help='Expected committed traversal script')
     parser.add_argument('--workload-manifest', type=Path, help='Expected workload fields as a JSON object')
+    parser.add_argument('--require-checkpoint', action='store_true',
+                        help='Validate the measured v4 commit and all-tier bake without a timing verdict')
     parser.add_argument('--enforce-floor', action='store_true',
                         help='v3/v4 only: exit 4 when frame_wall_ms p99 exceeds 16.67 ms')
     parser.add_argument('--verdict-out', type=Path,

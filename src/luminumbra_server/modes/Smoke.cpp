@@ -117,6 +117,16 @@ int RunSmoke(const ServerCliOptions& options) try {
         options.surface_radius,
         options.collision_radius);
 
+    if (options.regional_cadence_pass != 0) {
+        // One unchanged fresh pass. The paired verdict is not synthesized from it.
+        const SmokeRunResult pass =
+            RunSmokeOnce(options, options.regional_cadence_pass == 1 ? "pass-1" : "pass-2");
+        if (!pass.ok) {
+            return 1;
+        }
+        return Luminumbra::Server::WriteRegionalCadencePassArtifact(options, pass);
+    }
+
     const SmokeRunResult first = RunSmokeOnce(options, "run-1");
     if (!first.ok) {
         return 1;
