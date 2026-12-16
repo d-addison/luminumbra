@@ -383,6 +383,9 @@ private:
 // "retirement-quarantined", "crash-before-restoration-completion",
 // "crash-before-namespace-completion", "crash-receipt-carrier-published",
 // "crash-before-receipt-retirement").
+// The hook fires on ENTRY to a step, so it can place a cut but cannot attest that the
+// step succeeded. Completed barriers, with their actual result, member role and stable
+// volume, are observed through detail::RecoveryBarrierProbe in RecoveryDurability.h.
 using SnapshotStepHook = void (*)(const char* step, const std::filesystem::path& path);
 void set_snapshot_step_hook_for_testing(SnapshotStepHook hook);
 void report_snapshot_step(const char* step, const std::filesystem::path& path);

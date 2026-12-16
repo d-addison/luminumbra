@@ -2279,6 +2279,42 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
                 checked.append(directory)
         self.assertIn("static_preview", checked)
 
+    def test_fast_lane_configures_every_test_option_that_gates_an_executable(self):
+        # The same refusal applies to test sources. An option that test/CMakeLists.txt
+        # declares to gate its own executables (the recovery lab guest, the shader
+        # scenes) must reach both fast configures, or any change to those TUs fails.
+        fast = jobs(self.workflows["ci.yml"])["fast-compile"]
+        tests = re.sub(r"#[^\n]*", "", (ROOT / "test" / "CMakeLists.txt").read_text())
+        declared = set(re.findall(r"\boption\s*\(\s*(LUMINUMBRA_[A-Z0-9_]+)\b", tests))
+        conditions = []
+        gated = {}
+        for command in re.finditer(r"\b(if|elseif|else|endif|add_executable)\s*\(", tests):
+            depth, end = 1, command.end()
+            while depth:
+                depth += {"(": 1, ")": -1}.get(tests[end], 0)
+                end += 1
+            argument = " ".join(tests[command.end():end - 1].split())
+            word = command[1]
+            if word == "if":
+                conditions.append(argument)
+            elif word == "elseif":
+                conditions[-1] = argument
+            elif word == "else":
+                conditions[-1] = ""
+            elif word == "endif":
+                conditions.pop()
+            elif re.search(r"\.cpp\b", argument):
+                for condition in conditions:
+                    for option in set(re.findall(r"\bLUMINUMBRA_[A-Z0-9_]+\b", condition)) & declared:
+                        gated.setdefault(option, argument.split()[0])
+        self.assertFalse(conditions, "unbalanced if/endif in test/CMakeLists.txt")
+        for option, target in sorted(gated.items()):
+            with self.subTest(option=option, target=target):
+                # A step output that turns the option on for its own changes also counts.
+                enabled = max(fast.count(f"-D{option}=ON"), fast.count(f'-D{option}="${{{{ steps.'))
+                self.assertEqual(enabled, 2, f"fast configures leave {target} disabled ({option})")
+        self.assertIn("LUMINUMBRA_RECOVERY_LAB", gated)
+
     def test_fast_lane_has_bounded_caches_and_no_required_consumers(self):
         blocks = jobs(self.workflows["ci.yml"])
         fast = blocks["fast-compile"]
