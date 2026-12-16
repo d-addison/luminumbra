@@ -1,1 +1,0 @@
-{"schema": 1, "selection": "d405202d1b9375e35541c2f4c29d196cdf012e29bcd1e822539a83caaba32724", "reason": "The far Ladder stack edits test/CMakeLists.txt, which selects every unit (816 pairs); its changed sources are judged by the fast-compile clang-tidy job and the full static-analysis shards"}

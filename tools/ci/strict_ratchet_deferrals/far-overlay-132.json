@@ -1,1 +1,0 @@
-{"schema": 1, "selection": "b257a267df34103ac916926be90d58c075d091447164e7e42c09b78534c9b733", "reason": "Far terrain overlay touches shared far-tier headers consumed by 214 compiler-unit pairs; the full selection is covered by the clang-tidy shards and build matrix on this PR."}
