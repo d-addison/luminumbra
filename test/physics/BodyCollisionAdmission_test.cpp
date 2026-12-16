@@ -731,13 +731,11 @@ public:
 
 struct SessionRig {
     SessionRig(bool regional, bool host)
-        : session(
-              host ? std::make_unique<GameSession>(
-                         GameSession::AuthorityProfileOptions{.residency_free_eviction = true,
-                                                              .regional_water = true,
-                                                              .simulation_host_integration = true},
-                         GameSession::AuthorityProfileTestOnly{})
-                   : std::make_unique<GameSession>()) {
+        : session(host ? std::make_unique<GameSession>(
+                             GameSession::AuthorityProfileOptions{
+                                 .regional_water = true, .simulation_host_integration = true},
+                             GameSession::AuthorityProfileTestOnly{})
+                       : std::make_unique<GameSession>()) {
         jobs.startup(1);
         session->SetRootPath(root.root_string());
         session->SetJobSystem(&jobs);
