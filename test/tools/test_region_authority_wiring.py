@@ -2237,7 +2237,10 @@ class SimulationHostWiring(unittest.TestCase):
         self.assertIn("return {&*m_pendingLocalSimulationAnchor, 1};", anchors)
         replace = function(session, "void GameSession::ReplaceActiveRegionLedger(")
         self.assertIn("m_pendingLocalSimulationAnchor.reset();", replace)
-        prepare = function(session, "bool GameSession::PrepareSimulationCollisions(")
+        self.assertEqual(
+            " ".join(function(session, "bool GameSession::PrepareSimulationCollisions(").split()).rpartition("return ")[2],
+            "PrepareLegacySimulationCollisions(tick) && PrepareBodyRosterView(tick);")
+        prepare = function(session, "bool GameSession::PrepareLegacySimulationCollisions(")
         self.assertIn("SimulationHostIntegrationEnabled() ? SimulationAnchors() : "
                       "std::span<const Vec3>{}", prepare)
         self.assertIn("m_physicsSystem->prepare_simulation_collisions(", prepare)
