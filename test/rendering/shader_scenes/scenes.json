@@ -136,12 +136,12 @@
   ],
   "diagnostic_shader_sha256": {
     "res/shaders/debug_view.frag": "1cf6e11af393befe2df9fd2d74588616694b2782a826552025307668f100b75a",
-    "res/shaders/waterfall.frag": "7c9b2b63e40649aed2098ec093403fda0a693602be822cf2edd3b7abd10c610d"
+    "res/shaders/waterfall.frag": "5a1ff0179761195421856e35c7bfd346d9937b1326d19e5fc78c33d123458b38"
   },
   "inputs": {
     "res/shaders/foliage.frag": "20352ffadcf6bb1f49bbad0452df8b7a8a9a13d4c40f293b262e24cc0de3b300",
     "res/shaders/foliage.vert": "aba0d84c40685a71d6b332d8e3e72ff68144d2aa6b01a3a89abcd70bd6c2c20f",
-    "res/shaders/g_buffer.frag": "1a00d74acb55bd27e8f590fbf88ae35c7750f6d95d2e70dbcc494af30cf97194",
+    "res/shaders/g_buffer.frag": "e6cccf652d27ad98070e0407615d03a1e3484cefcedb135ddcc7291b17fffa62",
     "res/shaders/g_buffer.vert": "43b14a9da642b0227de16a34d5776c18f3c6ce786ce8546c1b7ea872caef0555",
     "res/shaders/grass_compact_prefix.comp": "efcb77ed4b0f514887b79883345b16e7485dbbb9317ce607db3344413b5a1203",
     "res/shaders/grass_scatter.comp": "f5d98e2bca9004977b2c44202dd6cdb996bee7fd017304b7c07459bb5d7f42db",

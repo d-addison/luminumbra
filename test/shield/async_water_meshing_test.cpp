@@ -278,19 +278,29 @@ TEST(WaterMesh, DryBedsCannotPullStandingWaterOntoBanksOrIntoExcavations) {
     }
 }
 
-TEST(WaterMesh, WetNeighboursOutsideTheSurfaceBandAreNotBlendedIntoCorners) {
+TEST(WaterMesh, WetNeighboursBeyondTheWeldStepAreNotBlendedIntoCorners) {
     auto params = Luminumbra::Test::SyntheticTerrainParams();
     params.base_amplitude = 0.0f;
     params.height_offset = 0.0f;
     SHIELD_WorldSystem world(nullptr, nullptr, params, 424242);
     WaterSystem water(nullptr, &world);
-    // Bands overlap through a one-metre step; larger steps stay discontinuous.
-    // Bounded matrix: three resolutions, nine steps, five layouts and four depth grids.
+    // Bands overlap through a one-metre step and steps up to the three-metre
+    // weld still share one height per corner; larger steps stay discontinuous.
+    // Bounded matrix: three resolutions, eleven steps, five layouts and four depth grids.
     for (const int resolution : {2, 4, 8}) {
         const auto cells = static_cast<std::size_t>(resolution * resolution);
         for (const std::size_t depth_count : {cells, std::size_t{0}, cells - 1u, cells + 1u}) {
-            for (const float step :
-                 {0.25f, 0.5f, 0.5009765625f, 0.75f, 1.0f, 1.0009765625f, 2.0f, 5.0f, 40.0f}) {
+            for (const float step : {0.25f,
+                                     0.5f,
+                                     0.5009765625f,
+                                     0.75f,
+                                     1.0f,
+                                     1.0009765625f,
+                                     2.0f,
+                                     3.0f,
+                                     3.0009765625f,
+                                     5.0f,
+                                     40.0f}) {
                 for (std::size_t layout = 0; layout < 5u; ++layout) {
                     SCOPED_TRACE(::testing::Message() << resolution << '/' << depth_count << '/'
                                                       << step << '/' << layout);
@@ -319,6 +329,7 @@ TEST(WaterMesh, WetNeighboursOutsideTheSurfaceBandAreNotBlendedIntoCorners) {
                     std::array<float, 9 * 9> corner_heights;
                     corner_heights.fill(std::numeric_limits<float>::quiet_NaN());
                     std::size_t blended_vertices = 0;
+                    const bool welded = step <= 3.0f;
                     for (std::size_t index = 0; index < cells; ++index) {
                         SCOPED_TRACE(index);
                         const float surface = chunk.water_level_data[index];
@@ -327,14 +338,16 @@ TEST(WaterMesh, WetNeighboursOutsideTheSurfaceBandAreNotBlendedIntoCorners) {
                             const float world_y =
                                 vertex.position.y +
                                 static_cast<float>(CHUNK_SIZE_Y * chunk.get_coords().y);
-                            EXPECT_GE(world_y, surface - 0.5f);
-                            EXPECT_LE(world_y, surface + 0.5f);
-                            if (step > 1.0f) {
+                            // A welded corner sits at most half the step from its own surface.
+                            const float band = std::max(0.5f, 0.5f * step);
+                            EXPECT_GE(world_y, surface - band);
+                            EXPECT_LE(world_y, surface + band);
+                            if (!welded) {
                                 EXPECT_FLOAT_EQ(world_y, surface);
                             } else if (world_y > 6.0f && world_y < 6.0f + step) {
                                 ++blended_vertices;
                             }
-                            if (step <= 1.0f) {
+                            if (welded) {
                                 const auto gx = static_cast<std::size_t>(
                                     std::lround(vertex.position.x * static_cast<float>(resolution) /
                                                 static_cast<float>(CHUNK_SIZE_X)));
@@ -352,7 +365,7 @@ TEST(WaterMesh, WetNeighboursOutsideTheSurfaceBandAreNotBlendedIntoCorners) {
                             }
                         }
                     }
-                    if (step <= 1.0f) {
+                    if (welded) {
                         EXPECT_GT(blended_vertices, 0u);
                     }
                 }
@@ -457,7 +470,9 @@ TEST(WaterMesh, MultiLevelGradientsShareOneHeightPerCorner) {
         chunk.current_water_resolution.store(2);
         chunk.has_water_sim.store(true);
         chunk.water_depth_mm.assign(4u, 2000);
-        chunk.water_level_data = {6.0f, 6.9f, 7.8f, 7.8f};
+        // 8.4 welds to 6.0 and 10.8 welds to 8.4, but 10.8 is beyond the weld
+        // step from the lowest member, so the clusters do not chain.
+        chunk.water_level_data = {6.0f, 8.4f, 10.8f, 10.8f};
         World::MarchingCubes::GenerateWaterMesh(water, world, chunk);
         ASSERT_EQ(chunk.water_mesh_vertices.size(), 16u);
         ASSERT_EQ(chunk.water_mesh_indices.size(), 24u);
@@ -468,7 +483,7 @@ TEST(WaterMesh, MultiLevelGradientsShareOneHeightPerCorner) {
         for (std::size_t index = 0; index < chunk.water_mesh_vertices.size(); ++index) {
             const auto& position = chunk.water_mesh_vertices[index].position;
             const float surface = chunk.water_level_data[index / 4u];
-            EXPECT_LE(std::abs(position.y - surface), 0.5f + 1e-5f);
+            EXPECT_LE(std::abs(position.y - surface), 1.2f + 1e-5f);
             if (position.x == static_cast<float>(CHUNK_SIZE_X) / 2.0f &&
                 position.z == static_cast<float>(CHUNK_SIZE_Z) / 2.0f) {
                 centre_heights[index / 4u] = position.y;
@@ -477,16 +492,16 @@ TEST(WaterMesh, MultiLevelGradientsShareOneHeightPerCorner) {
             // The zero-weight 6.0 cell must not split the two border contributors.
             if (position.x == static_cast<float>(CHUNK_SIZE_X) &&
                 position.z == static_cast<float>(CHUNK_SIZE_Z) / 2.0f) {
-                EXPECT_FLOAT_EQ(position.y, (6.9f + 7.8f) / 2.0f);
+                EXPECT_FLOAT_EQ(position.y, (8.4f + 10.8f) / 2.0f);
                 ++border_vertices;
             }
         }
         EXPECT_EQ(centre_vertices, 4u);
         EXPECT_EQ(border_vertices, 2u);
-        EXPECT_FLOAT_EQ(centre_heights[0], (6.0f + 6.9f) / 2.0f);
+        EXPECT_FLOAT_EQ(centre_heights[0], (6.0f + 8.4f) / 2.0f);
         EXPECT_FLOAT_EQ(centre_heights[1], centre_heights[0]);
-        EXPECT_FLOAT_EQ(centre_heights[2], 7.8f);
-        EXPECT_FLOAT_EQ(centre_heights[3], 7.8f);
+        EXPECT_FLOAT_EQ(centre_heights[2], 10.8f);
+        EXPECT_FLOAT_EQ(centre_heights[3], 10.8f);
     }
 }
 
@@ -669,7 +684,7 @@ TEST(WaterMesh, SeamBlendIgnoresDryAbsentAndMismatchedNeighbours) {
                                       1,
                                       0,
                                       scenario.neighbour_resolution,
-                                      far_apart ? 9.0f : 6.25f,
+                                      far_apart ? 10.0f : 6.25f,
                                       scenario.neighbour_depth_mm);
         }
         World::MarchingCubes::GenerateWaterMesh(water, world, *owner);
@@ -678,9 +693,79 @@ TEST(WaterMesh, SeamBlendIgnoresDryAbsentAndMismatchedNeighbours) {
         ASSERT_FALSE(heights.empty());
         EXPECT_EQ(heights.front(), owner->water_level_data[3]);
         if (std::string_view(scenario.name) == "far apart") {
-            // Beyond two bands the cells stay a hard step instead of blending.
+            // Beyond the weld step the cells stay a hard step instead of blending.
             World::MarchingCubes::GenerateWaterMesh(water, world, *neighbour);
             EXPECT_EQ(HeightsAt(*neighbour, 0.0f, 0.0f).front(), neighbour->water_level_data[0]);
+        }
+    }
+}
+
+TEST(WaterMesh, RiverSteppingDownASlopeStaysOneWatertightSheet) {
+    // Issue #2543: deep water stepping more than two bands per cell was meshed
+    // as flat treads with open risers, so the bed showed through as a sawtooth.
+    // Steps up to the weld share every corner; a taller step stays a hard step.
+    // On the finest (1 m) grid no triangle may turn near-vertical either way.
+    auto params = Luminumbra::Test::SyntheticTerrainParams();
+    params.base_amplitude = 0.0f;
+    params.height_offset = 0.0f;
+    SHIELD_WorldSystem world(nullptr, nullptr, params, 424242);
+    WaterSystem water(nullptr, &world);
+    constexpr int kResolution = 16;
+    const float cell = static_cast<float>(CHUNK_SIZE_X) / static_cast<float>(kResolution);
+    struct Slope {
+        float drop_x;
+        float drop_z;
+        bool watertight;
+    };
+    // Bounded matrix: five slopes over one 16 x 16 grid.
+    for (const Slope slope : {Slope{1.5f, 0.0f, true},
+                              Slope{3.0f, 0.0f, true},
+                              Slope{1.5f, 1.5f, true},
+                              Slope{3.0f, 3.0f, false},
+                              Slope{4.0f, 0.0f, false}}) {
+        SCOPED_TRACE(::testing::Message() << slope.drop_x << '/' << slope.drop_z);
+        Chunk chunk(IVec3(0, 0, 0));
+        chunk.current_water_resolution.store(kResolution);
+        chunk.has_water_sim.store(true);
+        chunk.water_depth_mm.assign(kResolution * kResolution, 2000);
+        chunk.water_level_data.resize(kResolution * kResolution);
+        for (int z = 0; z < kResolution; ++z) {
+            for (int x = 0; x < kResolution; ++x) {
+                chunk.water_level_data[static_cast<std::size_t>(z * kResolution + x)] =
+                    100.0f - slope.drop_x * static_cast<float>(x) -
+                    slope.drop_z * static_cast<float>(z);
+            }
+        }
+        World::MarchingCubes::GenerateWaterMesh(water, world, chunk);
+        ASSERT_EQ(chunk.water_mesh_vertices.size(), 4u * kResolution * kResolution);
+        ASSERT_EQ(chunk.water_mesh_indices.size() % 3u, 0u);
+        for (std::size_t i = 0; i < chunk.water_mesh_indices.size(); i += 3u) {
+            const auto a =
+                glm::dvec3(chunk.water_mesh_vertices[chunk.water_mesh_indices[i]].position);
+            const auto b =
+                glm::dvec3(chunk.water_mesh_vertices[chunk.water_mesh_indices[i + 1u]].position);
+            const auto c =
+                glm::dvec3(chunk.water_mesh_vertices[chunk.water_mesh_indices[i + 2u]].position);
+            const auto normal = glm::cross(b - a, c - a);
+            ASSERT_GT(glm::length(normal), 0.0);
+            EXPECT_GE(std::abs(normal.y) / glm::length(normal), 0.2) << i;
+        }
+        std::size_t stepped_corners = 0;
+        for (int gx = 0; gx <= kResolution; ++gx) {
+            for (int gz = 0; gz <= kResolution; ++gz) {
+                const auto heights =
+                    HeightsAt(chunk, static_cast<float>(gx) * cell, static_cast<float>(gz) * cell);
+                ASSERT_FALSE(heights.empty());
+                const auto [low, high] = std::minmax_element(heights.begin(), heights.end());
+                if (*high - *low > 1e-4f) {
+                    ++stepped_corners;
+                }
+            }
+        }
+        if (slope.watertight) {
+            EXPECT_EQ(stepped_corners, 0u);
+        } else {
+            EXPECT_GT(stepped_corners, 0u);
         }
     }
 }
