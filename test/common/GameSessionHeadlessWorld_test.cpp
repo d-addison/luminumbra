@@ -4352,7 +4352,7 @@ TEST(GameSessionHeadlessWorldTest, ExplicitlyDisabledKeepsLegacyMetadataBytesAnd
     ASSERT_TRUE(session.SaveWorldState());
     ASSERT_TRUE(session.SaveWorld());
     // Once the world has ticked, only the ambient tick key is added.
-    auto ticked = legacy;
+    auto ticked = expected;
     ticked["legacyAmbientTick"] = 10u;
     const auto after = ticked.dump(4) + "\n";
     EXPECT_EQ(ReadClockTestFile(path), after);
@@ -4366,7 +4366,7 @@ TEST(GameSessionHeadlessWorldTest, ExplicitlyDisabledKeepsLegacyMetadataBytesAnd
                                 nlohmann::json(true),
                                 nlohmann::json(nullptr)}) {
         SCOPED_TRACE(invalid.dump());
-        auto corrupt = legacy;
+        auto corrupt = expected;
         corrupt["legacyAmbientTick"] = invalid;
         std::ofstream(path, std::ios::binary | std::ios::trunc) << corrupt.dump(4) + "\n";
         GameSession refused;
