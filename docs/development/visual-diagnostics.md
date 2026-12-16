@@ -103,6 +103,22 @@ A sky/terrain seam needs comparison with the sky source at the same sightline.
 Retain both yaws, both weather states and the exact pose receipts before assigning
 a producer or approving a correction.
 
+The high-view live-to-distant material seam is classified as aerial haze and
+detail continuity, not a material defect. In matched native captures the
+central and outer soil means went from 138/111/107 and 150/126/123 to 123/91/87
+and 123/91/88 with aerial perspective disabled, and raw albedo matched. Live and
+distant terrain share the `g_buffer.frag` material path: the same material LUT,
+triplanar albedo, detail layer and macro variation. Distant-only code covers
+ownership discards, the depth ray bias and the signed AO tag. Lighting skips sun
+and moon cascade shadows on tagged distant surfaces, so a shadowed slope can step
+at the ownership radius. That is a residency and view-range property for the
+longer-view work, not a palette or BRDF error. Fine normal detail still falls off
+outside the live ring. With no path defect demonstrated, there is no correction or
+regression detector. Haze tuning and detail continuity remain authored work, and
+`RenderSmokeTest.AerialHazeContinuesAcrossDistantTerrainAndLeavesOnlySkyClear`
+keeps the haze term continuous across distant terrain. Individual cool pixels do
+not establish a defect.
+
 The GL-free bundle writer can publish supplied immutable completed-frame planes.
 Runtime scenario capture does not yet supply those planes or enable diagnostics.
 The capture test target uses modeled GL entry points for target lifecycle tests;

@@ -102,7 +102,6 @@ DressingProps(const Systems::SHIELD_WorldSystem& world, double anchor_x, double 
 
 namespace {
 struct CliOptions {
-    std::optional<int> sampling_seed;
     SweepOptions sweep{.thin_roof_threshold_m = 2};
     std::filesystem::path preset, output;
     bool fail_on_findings = false;
@@ -131,9 +130,9 @@ CliOptions Parse(int argc, ArgumentChar** argv) {
             options.fail_on_findings = true;
             continue;
         }
-        if (key != "--preset" && key != "--sampling-seed" && key != "--seed" &&
-            key != "--samples-per-class" && key != "--extent-m" && key != "--out" &&
-            key != "--thin-roof-voxels") {
+        if (key != "--preset" && key != "--seed" && key != "--samples-per-class" &&
+            key != "--extent-m" && key != "--out" && key != "--thin-roof-voxels" &&
+            key != "--sampling-seed") {
             throw UsageError("unknown argument");
         }
         if (++index == argc) {
@@ -146,10 +145,10 @@ CliOptions Parse(int argc, ArgumentChar** argv) {
             if (options.output.empty()) {
                 throw UsageError("empty output path");
             }
-        } else if (key == "--sampling-seed") {
-            options.sampling_seed = Number<int>(argv[index]);
         } else if (key == "--seed") {
             options.sweep.seed = Number<int>(argv[index]);
+        } else if (key == "--sampling-seed") {
+            options.sweep.sampling_seed = Number<int>(argv[index]);
         } else if (key == "--thin-roof-voxels") {
             const auto voxels = Number<int>(argv[index]);
             if (voxels < 1 || voxels > 8) {
@@ -167,11 +166,6 @@ CliOptions Parse(int argc, ArgumentChar** argv) {
     }
     try {
         ValidateSweepOptions(options.sweep);
-        if (options.sampling_seed) {
-            auto selection = options.sweep;
-            selection.seed = *options.sampling_seed;
-            ValidateSweepOptions(selection);
-        }
     } catch (const std::invalid_argument& error) {
         throw UsageError(error.what());
     }
@@ -251,11 +245,9 @@ int RunCli(int argc, ArgumentChar** argv) {
             const float level = world.WaterLevelAt(wx, wz);
             return level == SEA_LEVEL ? world.GetTerrainHeightAt(wx, wz) : level;
         };
-        const auto report = RunVoxelSweep(
-            std::move(source),
-            options.sweep,
-            [&world](Chunk& chunk) { world.GenerateChunkData(chunk); },
-            options.sampling_seed);
+        const auto report = RunVoxelSweep(std::move(source), options.sweep, [&world](Chunk& chunk) {
+            world.GenerateChunkData(chunk);
+        });
         const auto document = VoxelSweepJson(report, loaded.preset_content_hash);
         const auto summary = ToSummary(report);
         WriteDocument(options.output, document);

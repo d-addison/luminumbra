@@ -38,6 +38,7 @@ __declspec(dllexport) extern const int AmdPowerXpressRequestHighPerformance = 1;
 #include "app/RuntimeRoot.h"
 #include "app/RuntimeStateRecorder.h"
 #include "app/SessionExit.h"
+#include "app/TraversalSoak.h"
 #include "app/WindowModeControls.h"
 #include "audio/AudioManagerFactory.h"
 #include "audio/AudioPropagationSystem.h"   // ComputeWaterfallRoar (static)
@@ -2018,6 +2019,8 @@ int main(int argc, char* argv[]) {
             return 2;
         }
     }
+    std::string scene_world_seed = traversal ? std::to_string(traversal->seed) : "424242";
+    std::string scene_preset_hash;
     // --scene-config <json>: compose a full scene to match a reference, then capture.
     if (const std::string sc = GetCommandLineOption(argc, argv, "--scene-config", "");
         !sc.empty()) {
@@ -2025,6 +2028,22 @@ int main(int argc, char* argv[]) {
             std::ifstream f(sc);
             nlohmann::json j;
             f >> j;
+            // Sweep captures replay the measured world. Leave scenario and benchmark
+            // identities under their existing owners.
+            if (j.contains("world_seed")) {
+                const auto& seed = j.at("world_seed");
+                if (!seed.is_number_unsigned() || seed.get<std::uint64_t>() > 2147483615 ||
+                    !j.contains("preset_content_hash") ||
+                    !j.at("preset_content_hash").is_string() || j.at("preset_content_hash") == "" ||
+                    !scenario_config.auto_create_world || scenario_config.active() ||
+                    !g_app.capture.render_benchmark_path.empty() ||
+                    HasCommandLineOption(argc, argv, "--load-world")) {
+                    LUMINUMBRA_CORE_ERROR("Invalid world identity or conflicting scene mode");
+                    return 2;
+                }
+                scene_world_seed = std::to_string(seed.get<int>());
+                scene_preset_hash = j.at("preset_content_hash").get<std::string>();
+            }
             g_app.capture.scene_active = true;
             if (j.contains("camera")) {
                 const auto& c = j["camera"];
@@ -2085,6 +2104,8 @@ int main(int argc, char* argv[]) {
                 g_app.capture.timelapse_dir.string());
         } catch (const std::exception& e) {
             LUMINUMBRA_CORE_ERROR("Scene-config parse failed: {}", e.what());
+            if (!scene_preset_hash.empty())
+                return 2;
         }
     }
 
@@ -3382,7 +3403,14 @@ int main(int argc, char* argv[]) {
             return;
         }
         wait_for_world_entry_readers();
-        const bool created = gameSession->CreateWorld(name, seed, worldType, customPtr);
+        const bool created = gameSession->CreateWorld(
+            name,
+            seed,
+            worldType,
+            customPtr,
+            scene_preset_hash.empty() ? Luminumbra::world::TerrainPresetUse::NewWorld
+                                      : Luminumbra::world::TerrainPresetUse::Historical,
+            scene_preset_hash);
         finish_world_replacement();
         if (!created) {
             refuse_world_entry("Could not create this world. Check the save location and preset.");
@@ -4357,10 +4385,7 @@ int main(int argc, char* argv[]) {
     } else if (scenario_config.auto_create_world ||
                HasCommandLineFlag(argc, argv, "--auto-create-world") ||
                runtime_boot_recorder.enabled()) {
-        start_world_creation("Automated Test World",
-                             traversal ? std::to_string(traversal->seed) : "424242",
-                             scenario_world_type,
-                             {});
+        start_world_creation("Automated Test World", scene_world_seed, scenario_world_type, {});
     }
 
     if (DeveloperUiAllowed(g_app) && worldgenGraphAtBoot)
@@ -4548,6 +4573,8 @@ int main(int argc, char* argv[]) {
         benchmark_v3 ? static_cast<std::size_t>(g_app.capture.render_benchmark_frames) : 0;
     Measurement::ObservationRecords<Measurement::CameraObservation, Measurement::kMaxFrames>
         traversal_camera_records(observation_capacity);
+    Measurement::TraversalResourceRecords traversal_resources(
+        traversal && !benchmark_v4 ? observation_capacity : 0);
     std::size_t workload_action_index = 0;
     std::optional<std::uint64_t> last_edit_frame;
     nlohmann::json workload_checkpoint;
@@ -5326,6 +5353,7 @@ int main(int argc, char* argv[]) {
             gameSession && upload_warmup_complete &&
             g_app.benchmark.warmupFrames >= g_app.capture.render_benchmark_warmup &&
             g_app.benchmark.measuredFrames < g_app.capture.render_benchmark_frames;
+        Measurement::TraversalResources measured_resources;
         const auto measured_frame_id = static_cast<std::uint64_t>(
             g_app.capture.render_benchmark_warmup + g_app.benchmark.measuredFrames);
         budget_timing_frame.reset();
@@ -7161,6 +7189,9 @@ int main(int argc, char* argv[]) {
                     if (timelapse_waiting) {
                         gameSession->GetWorldSystem()->sync_water_authority();
                     }
+                    std::optional<Measurement::TraversalResourceScope> resource_scope;
+                    if (measuring_v3 && traversal && !benchmark_v4)
+                        resource_scope.emplace(measured_resources);
                     using SkyLut = Luminumbra::Rendering::SkyAtmosphereLut;
                     // The QA link selects a scenario runner; shipping links none.
                     const bool sky_test_harness = scenario_runner_factory != nullptr;
@@ -7202,6 +7233,7 @@ int main(int argc, char* argv[]) {
                             : Luminumbra::Rendering::UploadPresentation::Streaming,
                         Luminumbra::Rendering::RenderPipeline::DiagnosticCapturePolicy::Complete,
                         sky_publication);
+                    resource_scope.reset();
                     finish_budget_frame(scene_budget_begin);
                     if (scenario_config.temporal_audit) {
                         // Fixed-site observation visits at most 25x25 columns;
@@ -8146,6 +8178,11 @@ int main(int argc, char* argv[]) {
                     sample.wall = wall_ms;
                 sample.cpu = cpu_submit_ms;
                 sample.present = present_ms;
+                if (traversal && !benchmark_v4) {
+                    if (traversal_target_tick % traversal->tickRate == 0)
+                        measured_resources.heap_bytes = Measurement::allocated_heap_bytes();
+                    traversal_resources.append(measured_resources);
+                }
                 if (traversal && g_camera) {
                     traversal_camera_records.append(
                         {traversal_target_tick,
@@ -8714,6 +8751,8 @@ int main(int argc, char* argv[]) {
                         Measurement::graphics_configuration(graphics_state.Settings(),
                                                             resolved_graphics);
                     Measurement::add_distributions(j, *measured_samples);
+                    for (std::size_t i = 0; i < traversal_resources.size(); ++i)
+                        traversal_resources.at(i).publish(j.at("frame_samples").at(i));
                     j["adapter"] = {{"vendor", gl_renderer.vendor},
                                     {"renderer", gl_renderer.renderer},
                                     {"version", gl_renderer.version}};

@@ -27,8 +27,38 @@
 #include <utility>
 #include <vector>
 
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
 namespace {
 using namespace Luminumbra::Client::Measurement;
+
+#if defined(_WIN32)
+// Only the debugger smoke launches this mode. Keep the fault in the image
+// whose symbols the test checks, on a second thread with a real stack.
+DWORD WINAPI CrashRead(void* address) {
+    return *static_cast<const volatile unsigned char*>(address);
+}
+
+int RunCrashHelper() {
+    SetErrorMode(SEM_NOGPFAULTERRORBOX);
+    if (!LoadLibraryW(L"opengl32.dll"))
+        return 1;
+    // CI stages Mesa beside the executable. Local Windows builds can use WGL.
+    LoadLibraryW(L"libgallium_wgl.dll");
+    HANDLE thread =
+        CreateThread(nullptr, 0, CrashRead, reinterpret_cast<void*>(std::uintptr_t{1}), 0, nullptr);
+    if (thread) {
+        WaitForSingleObject(thread, 5000);
+        CloseHandle(thread);
+    }
+    return 1;
+}
+#endif
 
 void require(bool condition) {
     if (!condition)
@@ -886,6 +916,10 @@ int main(int argc, char** argv) {
     try {
         require(argc == 2);
         const std::string name = argv[1];
+#if defined(_WIN32)
+        if (name == "windows-crash-helper")
+            return RunCrashHelper();
+#endif
         if (name == "queries")
             gpu_queries();
         else if (name == "timing-overhead")
