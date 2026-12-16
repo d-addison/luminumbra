@@ -1052,7 +1052,7 @@ class SimulationCollisionWiring(unittest.TestCase):
          "bool NetSessionApplyStep(", "physics_system->update("),
         ("src/luminumbra_client/main_client.cpp", None, "physics->update("),
         ("src/luminumbra_common/world/GameSession.cpp",
-         "std::uint32_t GameSession::TickSimulation(", "StepCreatureAvatars("),
+         "std::uint32_t GameSession::TickSimulation(", "StepCreaturePhysicsAvatars("),
     )
 
     def assert_barrier(self, source, name, step):
@@ -1069,6 +1069,8 @@ class SimulationCollisionWiring(unittest.TestCase):
             self.assertIn("break;", body[prepare:body.index(step)])
         elif "GameSession" in name:
             self.assertIn("return i;", body[prepare:body.index(step)])
+            self.assertIn("StepCreatureAvatars(m_registry,",
+                          function(source, "void GameSession::StepCreaturePhysicsAvatars("))
             self.assertLess(prepare, body.index("m_worldClock.set_tick("))
         else:
             self.assertIn("return false;", body[prepare:body.index(step)])
