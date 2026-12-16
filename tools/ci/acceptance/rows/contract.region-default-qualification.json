@@ -1,16 +1,28 @@
 {
   "id": "contract.region-default-qualification",
   "source": "docs/active-regions.md#active-region-ledger-and-scheduler",
-  "statement": "Regional continuation performance and default enablement remain planned for v0.4.0 under issue #320; compiled switch defaults do not qualify those release obligations.",
-  "status": "planned",
+  "statement": "In v0.3.3, active regions select idle eviction independent of streamed chunks and fixed-tick regional water by default, with profiling deferred to v0.8.0 under [issue #610](https://github.com/d-addison/luminumbra/issues/610).",
+  "status": "partial",
   "requirements": [
     "ar.scope.008"
   ],
   "evidence": [
     {
+      "kind": "ctest",
+      "ref": "GameSessionHeadlessWorldTest.IdleRetentionUsesWorkRegardlessOfStreamedResidency"
+    },
+    {
+      "kind": "ctest",
+      "ref": "GameSessionHeadlessWorldTest.DefaultRegionsEvictPristineHistoryAndReopenParkedVoxelEdit"
+    },
+    {
+      "kind": "ctest",
+      "ref": "GameSessionHeadlessWorldTest.BoundaryWaterAndFreezeIgnoreCameraFramesAndRestore"
+    },
+    {
       "kind": "doc",
       "ref": "docs/regional-water-continuation.md",
-      "planned": "Qualify representative-world regional continuation performance and release defaults for v0.4.0; owner: ds"
+      "planned": "Profile representative worlds for issue #610 in v0.8.0; owner: ds"
     }
   ]
 }

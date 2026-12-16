@@ -195,7 +195,8 @@ void ExpectSiblingOverlap(SiblingSave operation) {
     ASSERT_TRUE(service.save_world(state, world.path()));
     const world::WorldClock clock(100);
     nlohmann::json metadata = {{"container_version", WorldSaveService::kContainerVersion},
-                               {"terrainGenerationRevision", 1}};
+                               {"terrainGenerationRevision", 1},
+                               {"authorityRulesRevision", 19}};
     clock.write_metadata(metadata);
     world::ActiveRegionLedger ledger({}, clock);
     ledger.set_local_anchor(Vec3(1, 2, 3));

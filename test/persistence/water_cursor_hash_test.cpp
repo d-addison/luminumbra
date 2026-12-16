@@ -165,8 +165,12 @@ TEST(WaterCursorHash, UnknownAndPartialCheckpointComponentsRemainWaterDifference
     const std::string base = "0123456789abcdef";
     const auto cursor = base + "|waterSimCursor:v1:0123456789abcdef";
     EXPECT_EQ(WaterHashDifferenceSection(base, base), "water");
-    for (const std::string_view invalid :
-         {"", "0", "0123456789abcdef|", "0123456789abcdef|unknown:v1:0123456789abcdef"}) {
+    for (const std::string_view invalid : {"",
+                                           "0",
+                                           "0123456789abcdef|",
+                                           "0123456789abcdef|unknown:v1:0123456789abcdef",
+                                           "0123456789abcdef|waterSimCursor:v1:0123456789abcdeg",
+                                           "0123456789abcdef|waterSimCursor:v1:0123456789abcdeF"}) {
         EXPECT_EQ(WaterHashDifferenceSection(cursor, invalid), "water");
         EXPECT_EQ(WaterHashDifferenceSection(invalid, cursor), "water");
     }
@@ -218,6 +222,7 @@ TEST(WaterCursorHash, SavedMetadataAndLoadedChunksReproduceTheSameHash) {
     ASSERT_TRUE(service.save_metadata(
         nlohmann::json{{"container_version", P::WorldSaveService::kContainerVersion},
                        {"terrainGenerationRevision", 1},
+                       {"authorityRulesRevision", 19},
                        {"waterSimCursor", cursor}}
             .dump(),
         save,
