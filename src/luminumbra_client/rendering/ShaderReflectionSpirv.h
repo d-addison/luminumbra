@@ -15,15 +15,15 @@
 // for standalone samplers, "constantBuffer" for cbuffers) and, for resources, a
 // `type.baseShape` ("texture2D", "textureCube",...). The GL-comparable sampler set
 // is the RESOURCE parameters whose shape is a sampled texture (name +
-// dimensionality-derived GL type); standalone samplerState params are the
+// dimensionality-derived sampler type); standalone samplerState params are the
 // split-binding-model artifact and are not part of the comparison.
 
 namespace Luminumbra::Rendering {
 
 // Map a Slang/SPIR-V resource shape ("texture2D", "texture2DArray", "textureCube",
-// "texture3D",...) to the GL sampler enum GL introspection reports. 0 if not a
+// "texture3D",...) to the shared sampler type. Unknown for a non-
 // sampled-texture shape (e.g. a structured/RW buffer), which the caller filters out.
-GLenum ReflectedImageShapeToGlSampler(const std::string& shape);
+SamplerType ReflectedImageShapeToSampler(const std::string& shape);
 
 // Parse a Slang `-reflection-json` document into a ReflectedLayout. Malformed JSON
 // yields an empty layout (callers assert non-vacuity). samplers <- resource params

@@ -1,16 +1,16 @@
 #pragma once
 
 #include "../AsyncReadbackRing.h"
-#include "../AttributedGl.h"
 #include "../RenderContext.h"
+#include "../rhi/Compute.h"
+#include "../rhi/Program.h"
 
 #include <filesystem>
-#include <glad/glad.h>
 
 namespace Luminumbra::Rendering {
 
 // Shared compute-program helper used by the luminance meter and froxel passes.
-AttributedGl::Program create_compute_program(const char* compute_source);
+Rhi::Program create_compute_program(const char* compute_source);
 
 // GPU auto-exposure metering pass extracted from RenderPipeline. Its compute
 // program, reduction SSBO, and asynchronous readback ring are pass-owned; the
@@ -26,9 +26,9 @@ public:
     bool prewarm(const RenderContext& ctx, const std::filesystem::path& root_path);
     // Read-only diagnostic independent of the lazy readback ring's readiness.
     bool program_ready() const {
-        return m_reduce_program != 0 && m_reduce_ssbo != 0;
+        return m_reduce_program && m_reduce_ssbo.handle();
     }
-    // Returns false only when program initialization fails and metering must be
+    // Returns false when initialization or submission fails and metering must be
     // disabled to preserve the existing fallback behavior.
     bool execute(const RenderContext& ctx, const std::filesystem::path& root_path);
     bool initialized() const {
@@ -42,8 +42,8 @@ public:
 private:
     bool ensure_reduce_program(const std::filesystem::path& root_path);
 
-    AttributedGl::Program m_reduce_program{};
-    u32 m_reduce_ssbo = 0;
+    Rhi::Program m_reduce_program{};
+    Rhi::StorageBuffer m_reduce_ssbo;
     AsyncReadbackRing m_readback;
 };
 

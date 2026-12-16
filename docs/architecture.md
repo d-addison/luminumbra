@@ -79,6 +79,9 @@ startup atlas baking succeeds.
 See the [motion and history contract](@ref motion-history) for the
 headless render-history model and reconstruction inputs.
 
+The [rendering backend proposal](@ref rendering-backend-proposal) covers the pending
+backend decision, the GL migration, and evidence required before switching.
+
 ## Data flow
 
 Authored models under `assets/` are converted by `asset_processor`. Authored runtime

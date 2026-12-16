@@ -1,10 +1,12 @@
-#include "GpuFrameArena.h"
-#include "passes/PassGlHelpers.h"
+#include "../GpuFrameArena.h"
+#include "FrameBuffers.h"
+#include "LegacyLabels.h"
 
+#include <array>
 #include <limits>
 #include <numeric>
 
-namespace Luminumbra::Rendering {
+namespace Luminumbra::Rendering::Rhi {
 namespace {
 std::size_t combine_alignment(std::size_t first, std::size_t second) {
     if (first == 0 || second == 0) {
@@ -22,23 +24,46 @@ std::size_t padding(std::size_t offset, std::size_t align) {
 }
 } // namespace
 
+struct GpuFrameArena::Storage {
+    struct Region {
+        std::size_t cursor = 0;
+        GLsync completion = nullptr;
+        bool pending = false;
+        bool touched = false;
+    };
+    std::array<BufferHandle, 2> buffers{};
+    std::array<std::byte*, 2> mappings{};
+    std::array<Region, kMaxFrameRegions + kMaxOverflowRegions> regions{};
+
+    ~Storage() {
+        for (auto& region : regions)
+            if (region.completion)
+                glDeleteSync(region.completion);
+        for (auto handle : buffers)
+            Gl::release_buffer(handle);
+    }
+};
+
+GpuFrameArena::GpuFrameArena() = default;
+
 GpuFrameArena::~GpuFrameArena() {
     destroy();
 }
 
 bool GpuFrameArena::create_buffer(std::size_t buffer_index, std::size_t bytes) {
     constexpr GLbitfield flags = GL_MAP_WRITE_BIT | GL_MAP_PERSISTENT_BIT | GL_MAP_COHERENT_BIT;
-    glGenBuffers(1, &m_buffers[buffer_index]);
-    if (m_buffers[buffer_index] == 0) {
+    GLuint buffer = 0;
+    glGenBuffers(1, &buffer);
+    if (buffer == 0) {
         return false;
     }
-    glBindBuffer(GL_COPY_WRITE_BUFFER, m_buffers[buffer_index]);
-    Luminumbra::Rendering::PassGl::label_gl_object(
-        GL_BUFFER, m_buffers[buffer_index], "gpu_frame_arena.buffer");
+    m_storage->buffers[buffer_index] = Gl::frame_buffers().insert_buffer(buffer, bytes);
+    glBindBuffer(GL_COPY_WRITE_BUFFER, buffer);
+    Gl::label_gl_object(GL_BUFFER, buffer, "gpu_frame_arena.buffer");
     glBufferStorage(GL_COPY_WRITE_BUFFER, static_cast<GLsizeiptr>(bytes), nullptr, flags);
-    m_mappings[buffer_index] = static_cast<std::byte*>(
+    m_storage->mappings[buffer_index] = static_cast<std::byte*>(
         glMapBufferRange(GL_COPY_WRITE_BUFFER, 0, static_cast<GLsizeiptr>(bytes), flags));
-    return m_mappings[buffer_index] != nullptr;
+    return m_storage->mappings[buffer_index] != nullptr;
 }
 
 bool GpuFrameArena::initialize(const Config& config) {
@@ -72,6 +97,7 @@ bool GpuFrameArena::initialize(const Config& config) {
         return false;
     }
 
+    m_storage = std::make_unique<Storage>();
     GLint previous_binding = 0;
     glGetIntegerv(GL_COPY_WRITE_BUFFER_BINDING, &previous_binding);
     const bool created = create_buffer(0, stride * config.frame_regions) &&
@@ -89,7 +115,8 @@ bool GpuFrameArena::initialize(const Config& config) {
     return true;
 }
 
-bool GpuFrameArena::reclaim(Region& region) {
+bool GpuFrameArena::reclaim(std::size_t index) {
+    auto& region = m_storage->regions[index];
     if (region.pending) {
         if (region.completion == nullptr) {
             return false;
@@ -114,7 +141,7 @@ bool GpuFrameArena::begin_frame() {
     m_diagnostics = {};
     m_overflow_attempts = 0;
     m_overflow_current = kMaxOverflowRegions;
-    m_primary_available = reclaim(m_regions[m_frame_cursor]);
+    m_primary_available = reclaim(m_frame_cursor);
     m_active = true;
     return true;
 }
@@ -134,7 +161,7 @@ std::size_t GpuFrameArena::alignment(Use use) const noexcept {
 
 GpuFrameArena::Allocation
 GpuFrameArena::reserve(std::size_t region_index, std::size_t bytes, std::size_t align) {
-    Region& region = m_regions[region_index];
+    auto& region = m_storage->regions[region_index];
     const bool overflow = region_index >= m_config.frame_regions;
     const auto local_index = overflow ? region_index - m_config.frame_regions : region_index;
     const auto base = local_index * m_config.region_bytes;
@@ -150,10 +177,10 @@ GpuFrameArena::reserve(std::size_t region_index, std::size_t bytes, std::size_t 
     ++m_diagnostics.allocations;
     m_diagnostics.fallbacks += overflow ? 1u : 0u;
     const std::size_t buffer_index = overflow ? 1u : 0u;
-    return {.buffer = m_buffers[buffer_index],
+    return {.buffer = m_storage->buffers[buffer_index],
             .offset = offset,
             .bytes = bytes,
-            .data = m_mappings[buffer_index] + offset,
+            .data = m_storage->mappings[buffer_index] + offset,
             .fallback = overflow};
 }
 
@@ -181,7 +208,7 @@ GpuFrameArena::allocate(std::size_t bytes, Use use, std::size_t extra_alignment)
         m_overflow_cursor = (m_overflow_cursor + 1u) % m_config.overflow_regions;
         ++m_overflow_attempts;
         const auto index = m_config.frame_regions + candidate;
-        if (!reclaim(m_regions[index])) {
+        if (!reclaim(index)) {
             continue;
         }
         m_overflow_current = candidate;
@@ -199,7 +226,7 @@ bool GpuFrameArena::end_frame() {
     }
     bool fenced = true;
     // At most 16 regions, independent of allocation/draw count.
-    for (auto& region : m_regions) {
+    for (auto& region : m_storage->regions) {
         if (!region.touched) {
             continue;
         }
@@ -214,21 +241,7 @@ bool GpuFrameArena::end_frame() {
 }
 
 void GpuFrameArena::destroy() {
-    // Deleting GL objects preserves queued consumers under GL lifetime rules.
-    // No wait is needed, including for missing/failed fences or an open frame.
-    for (auto& region : m_regions) {
-        if (region.completion != nullptr) {
-            glDeleteSync(region.completion);
-        }
-        region = {};
-    }
-    for (auto& buffer : m_buffers) {
-        if (buffer != 0) {
-            glDeleteBuffers(1, &buffer);
-        }
-        buffer = 0;
-    }
-    m_mappings = {};
+    m_storage.reset();
     m_uniform_alignment = 0;
     m_storage_alignment = 0;
     m_storage_bytes = 0;
@@ -242,4 +255,4 @@ void GpuFrameArena::destroy() {
     m_diagnostics = {};
 }
 
-} // namespace Luminumbra::Rendering
+} // namespace Luminumbra::Rendering::Rhi

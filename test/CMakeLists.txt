@@ -6,6 +6,13 @@ target_include_directories(frame_attribution_test_support PRIVATE ../src)
 target_link_libraries(frame_attribution_test_support PRIVATE gtest_main)
 luminumbra_configure_first_party_target(frame_attribution_test_support)
 
+add_library(gl_debug_groups_test_support STATIC
+    ../src/luminumbra_client/rendering/rhi/gl/DebugGroups.cpp
+)
+target_include_directories(gl_debug_groups_test_support PRIVATE ../src ../src/luminumbra_client)
+target_link_libraries(gl_debug_groups_test_support PRIVATE glad)
+luminumbra_configure_first_party_target(gl_debug_groups_test_support)
+
 add_library(far_volume_tile_test_support STATIC
     ../src/luminumbra_common/world/FarVolumeTile.cpp
 )
@@ -724,7 +731,7 @@ add_executable(capture_manifest_test
     ../src/luminumbra_client/rendering/CaptureManifest.cpp
     ../src/luminumbra_client/rendering/DiagnosticCapture.cpp)
 target_include_directories(capture_manifest_test PRIVATE ../src ../src/luminumbra_client)
-target_link_libraries(capture_manifest_test PRIVATE gtest_main nlohmann_json::nlohmann_json luminumbra_common glad)
+target_link_libraries(capture_manifest_test PRIVATE gl_debug_groups_test_support gtest_main nlohmann_json::nlohmann_json luminumbra_common glad)
 luminumbra_configure_first_party_target(capture_manifest_test)
 
 # GL-free feature selection, runtime resolution and capability manifest contracts.
@@ -1062,6 +1069,7 @@ target_link_libraries(capture_sdk_trigger_test PRIVATE
 add_executable(registry_ownership_test
     rendering/registry_ownership_test.cpp
 ../src/luminumbra_client/rendering/RenderResourceRegistry.cpp
+../src/luminumbra_client/rendering/rhi/gl/ResourceStorage.cpp
 )
 
 target_compile_definitions(registry_ownership_test PRIVATE
@@ -1076,6 +1084,7 @@ target_include_directories(registry_ownership_test PRIVATE
 )
 
 target_link_libraries(registry_ownership_test PRIVATE
+    gl_debug_groups_test_support
     gtest_main
     glfw
     glad
@@ -1108,6 +1117,9 @@ endif()
 # default-OFF, so a headless flip is vacuous — this is the non-vacuous proof).
 add_executable(pass_context_test
     rendering/pass_context_test.cpp
+    rendering/rhi_fullscreen_test.cpp
+    rendering/rhi_compute_test.cpp
+    rendering/rhi_draw_test.cpp
     rendering/diagnostic_inspector_test.cpp
     rendering/diagnostic_contributions_test.cpp
     # Evidence reuse, stable surface slots and column-local invalidation on both backends.
@@ -1151,7 +1163,7 @@ endif()
 # test below).
 add_executable(async_readback_ring_test
     rendering/async_readback_ring_test.cpp
-../src/luminumbra_client/rendering/AsyncReadbackRing.cpp
+../src/luminumbra_client/rendering/rhi/gl/AsyncReadbackRing.cpp
 )
 
 target_compile_definitions(async_readback_ring_test PRIVATE
@@ -1160,11 +1172,15 @@ target_compile_definitions(async_readback_ring_test PRIVATE
 )
 
 target_include_directories(async_readback_ring_test PRIVATE
+../include
 ../src
 ../src/luminumbra_client
 )
 
 target_link_libraries(async_readback_ring_test PRIVATE
+    gl_debug_groups_test_support
+    glm::glm
+    entt
     gtest_main
     glfw
     glad
@@ -1226,6 +1242,7 @@ add_executable(shader_reflection_test
     rendering/shader_reflection_test.cpp
     ../src/luminumbra_common/core/FilesystemPath.cpp
 ../src/luminumbra_client/rendering/ShaderReflection.cpp
+../src/luminumbra_client/rendering/rhi/gl/ShaderReflection.cpp
 ../src/luminumbra_client/rendering/PassShaderLayouts.cpp
 )
 
@@ -1269,6 +1286,7 @@ set(_pilot_reflect_dir "${CMAKE_BINARY_DIR}/pilot_shaders")
 add_executable(pilot_shader_reflection_test EXCLUDE_FROM_ALL
     rendering/pilot_shader_reflection_test.cpp
 ../src/luminumbra_client/rendering/ShaderReflection.cpp
+../src/luminumbra_client/rendering/rhi/gl/ShaderReflection.cpp
 ../src/luminumbra_client/rendering/ShaderReflectionSpirv.cpp
 ../src/luminumbra_client/rendering/PassShaderLayouts.cpp
 )
@@ -4375,6 +4393,10 @@ add_test(NAME ContainmentLinkClosurePython COMMAND "${Python3_EXECUTABLE}" -I -B
     ${CMAKE_SOURCE_DIR}/tools/ci/test_containment_link_closure.py)
 add_test(NAME AsanShardContractPython COMMAND "${Python3_EXECUTABLE}" -I -B
     ${CMAKE_SOURCE_DIR}/tools/ci/test_asan_shards.py)
+add_test(NAME RawGlCallBudget COMMAND "${Python3_EXECUTABLE}" -I -B
+    ${CMAKE_SOURCE_DIR}/tools/ci/check_raw_gl.py)
+add_test(NAME RawGlCallBudgetFixtures COMMAND "${Python3_EXECUTABLE}" -I -B
+    ${CMAKE_SOURCE_DIR}/tools/ci/test_check_raw_gl.py)
 add_test(NAME ShaderCompilePython COMMAND "${Python3_EXECUTABLE}" -I -B
     ${CMAKE_SOURCE_DIR}/tools/ci/test_compile_shaders.py)
 add_test(NAME GladReproducibleContract COMMAND "${Python3_EXECUTABLE}" -I -B

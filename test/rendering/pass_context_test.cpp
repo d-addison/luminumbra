@@ -38,6 +38,9 @@
 #include "luminumbra_client/rendering/passes/SsaoPass.h"
 #include "luminumbra_client/rendering/passes/StaticDrawPass.h"
 #include "luminumbra_client/rendering/passes/TaauPass.h"
+#include "luminumbra_client/rendering/rhi/Timestamps.h"
+#include "luminumbra_client/rendering/rhi/gl/Compute.h"
+#include "luminumbra_client/rendering/rhi/gl/Resources.h"
 #include "luminumbra_common/components/CoreComponents.h"
 #include "luminumbra_common/core/GraphicsPresets.h"
 #include "luminumbra_common/core/JobSystem.h"
@@ -321,7 +324,7 @@ TEST(PassContext, LightingAndSkyboxKnownAndExternalEntriesAreEquivalent) {
                             glDisable(GL_CULL_FACE);
                         // No depth attachment reproduces the reduced-resolution dome target.
                         glDisable(GL_DEPTH_TEST);
-                        const SkyboxPass::CallerState caller{.cull_enabled = enabled};
+                        const SkyboxPass::CallerState caller{.cull_enabled = enabled != GL_FALSE};
                         const auto before = sky_draws;
                         if (external)
                             skybox.execute_external(ctx, camera, replay);
@@ -332,7 +335,8 @@ TEST(PassContext, LightingAndSkyboxKnownAndExternalEntriesAreEquivalent) {
                     } else {
                         if (!enabled)
                             glDisable(GL_DEPTH_TEST);
-                        const LightingPass::CallerState caller{.depth_test_enabled = enabled};
+                        const LightingPass::CallerState caller{.depth_test_enabled =
+                                                                   enabled != GL_FALSE};
                         if (external)
                             lighting.execute_external(ctx);
                         else
@@ -2878,7 +2882,7 @@ TEST(PassContext, FoliageActualDrawFeedbackSurvivesReloadAndPreservesFrameIdenti
             if (phase == 1)
                 phase = 2;
         }
-        glFinish();
+        glFlush();
         if (frame == 4) {
             ASSERT_TRUE(pass.begin_qualification());
         }
@@ -2891,6 +2895,8 @@ TEST(PassContext, FoliageActualDrawFeedbackSurvivesReloadAndPreservesFrameIdenti
     ASSERT_EQ(proof.vertices[1].vertices.size(), 768u);
     ASSERT_EQ(proof.gpu.size(), 64u);
     EXPECT_LT(proof.vertices[0].source_frame, proof.vertices[1].source_frame);
+    // Software drivers keep per-frame timers, so every renderer supplies GPU times.
+    EXPECT_TRUE(Rhi::Timestamps::supported());
     for (std::size_t i = 0; i < proof.gpu.size(); ++i) {
         EXPECT_GT(proof.gpu[i].milliseconds, 0);
         EXPECT_EQ(proof.gpu[i].query_id, i + 1);
@@ -2979,7 +2985,7 @@ void ExpectReplayAllocationFailure(Luminumbra::Rendering::TaauPass& pass,
     } reject_storage;
     EXPECT_FALSE(pass.prepare_replay(resources));
     EXPECT_FALSE(pass.replay_available());
-    EXPECT_EQ(resources.texture("taau_replay_output").id, 0u);
+    EXPECT_FALSE(resources.texture("taau_replay_output"));
     EXPECT_EQ(pass.history_state(), original);
 }
 
@@ -3050,7 +3056,7 @@ TEST(PassContext, TaauReplayTargetBytesReturnToZeroAfterCompletionAndUnwind) {
                 [] {},
                 [&] {
                     EXPECT_TRUE(pass.prepare_replay(resources));
-                    scratch = resources.texture("taau_replay_output").id;
+                    scratch = Rhi::Gl::Resources::texture_name(resources, "taau_replay_output");
                     EXPECT_NE(scratch, 0u);
                     EXPECT_EQ(ReplayTargetBytes(resources), 7u * 3u * 8u);
                     if (interrupted) {
@@ -3095,7 +3101,7 @@ TEST(PassContext, TaauReplayStorageIsLazyReusableAndMatchesNormalResolveAfterRes
     EXPECT_FALSE(pass.prepare_replay(resources));
     pass.init(resources, 0, 6);
     EXPECT_FALSE(pass.prepare_replay(resources));
-    EXPECT_EQ(resources.texture("taau_replay_output").id, 0u);
+    EXPECT_FALSE(resources.texture("taau_replay_output"));
     pass.init_shader(LUMINUMBRA_SOURCE_ROOT);
     constexpr std::array<float, 20> vertices{-1, 1, 0, 0, 1, -1, -1, 0, 0, 0,
                                              1,  1, 0, 1, 1, 1,  -1, 0, 1, 0};
@@ -3115,7 +3121,7 @@ TEST(PassContext, TaauReplayStorageIsLazyReusableAndMatchesNormalResolveAfterRes
         SCOPED_TRACE(output_width);
         pass.init(resources, output_width, 8);
         ASSERT_FALSE(pass.replay_available());
-        ASSERT_EQ(resources.texture("taau_replay_output").id, 0u);
+        ASSERT_FALSE(resources.texture("taau_replay_output"));
         EXPECT_EQ(ReplayTargetBytes(resources), 0u);
         const unsigned input_width = output_width == 8 ? output_width : output_width / 2;
         const unsigned input_height = output_width == 8 ? 8u : 4u;
@@ -3154,17 +3160,17 @@ TEST(PassContext, TaauReplayStorageIsLazyReusableAndMatchesNormalResolveAfterRes
             glBindTexture(GL_TEXTURE_2D, frozen.textures[write_index]);
             glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA, GL_HALF_FLOAT, expected.data());
             if (!valid) {
-                ASSERT_EQ(resources.texture("taau_replay_output").id, 0u);
+                ASSERT_FALSE(resources.texture("taau_replay_output"));
                 ExpectReplayAllocationFailure(pass, resources);
             }
             ASSERT_TRUE(PrepareReplayPreservingBindings(
                 pass, resources, cleanup.inputs[2], cleanup.buffer));
-            const auto scratch = resources.texture("taau_replay_output").id;
+            const auto scratch = Rhi::Gl::Resources::texture_name(resources, "taau_replay_output");
             ASSERT_NE(scratch, 0u);
             EXPECT_NE(scratch, frozen.textures[0]);
             EXPECT_NE(scratch, frozen.textures[1]);
             ASSERT_TRUE(pass.prepare_replay(resources));
-            EXPECT_EQ(resources.texture("taau_replay_output").id, scratch);
+            EXPECT_EQ(Rhi::Gl::Resources::texture_name(resources, "taau_replay_output"), scratch);
             const auto* desc = resources.owned_texture_desc("taau_replay_output");
             ASSERT_NE(desc, nullptr);
             EXPECT_EQ(desc->width, output_width);
@@ -3190,7 +3196,7 @@ TEST(PassContext, TaauReplayStorageIsLazyReusableAndMatchesNormalResolveAfterRes
         }
         pass.destroy(resources);
         EXPECT_FALSE(pass.prepare_replay(resources));
-        EXPECT_EQ(resources.texture("taau_replay_output").id, 0u);
+        EXPECT_FALSE(resources.texture("taau_replay_output"));
         glDeleteTextures(static_cast<GLsizei>(cleanup.inputs.size()), cleanup.inputs.data());
         cleanup.inputs.fill(0);
         glDeleteFramebuffers(1, &cleanup.target.fbo);
@@ -3965,15 +3971,16 @@ struct ScopedFroxelPass {
 } // namespace
 
 TEST(RegistryOwnership, HeterogeneousAdoptedLookupsPreserveKeysAndSnapshots) {
+    using namespace Luminumbra::Rendering;
     Luminumbra::Rendering::RenderResourceRegistry registry;
     const std::string key = "case_sensitive_resource_name_beyond_small_string_storage";
     const std::string_view view(key);
     const char* text = key.c_str();
-    registry.adopt_texture(view, 123u);
-    registry.adopt_fbo(text, 456u);
+    Rhi::Gl::Resources::import_texture(registry, view, 123u);
+    Rhi::Gl::Resources::import_target(registry, text, 456u);
     const auto check = [&](const auto& name) {
-        EXPECT_EQ(registry.texture(name).id, 123u);
-        EXPECT_EQ(registry.fbo(name).id, 456u);
+        EXPECT_EQ(Rhi::Gl::Resources::texture_name(registry, name), 123u);
+        EXPECT_EQ(Rhi::Gl::Resources::target_name(registry, name), 456u);
         EXPECT_TRUE(registry.has_fbo(name));
         EXPECT_FALSE(registry.owns_texture(name));
         EXPECT_FALSE(registry.owns_fbo(name));
@@ -3992,35 +3999,25 @@ TEST(RegistryOwnership, HeterogeneousAdoptedLookupsPreserveKeysAndSnapshots) {
     }
     // Views need no terminator, and embedded nulls retain their full key length.
     const std::string decorated = key + "suffix";
-    EXPECT_EQ(registry.texture(std::string_view(decorated.data(), key.size())).id, 123u);
+    EXPECT_EQ(Rhi::Gl::Resources::name(
+                  registry, registry.texture(std::string_view(decorated.data(), key.size()))),
+              123u);
     const std::string embedded("key\0suffix", 10);
-    registry.adopt_texture(std::string_view(embedded), 789u);
-    EXPECT_EQ(registry.texture(embedded).id, 789u);
+    Rhi::Gl::Resources::import_texture(registry, std::string_view(embedded), 789u);
+    EXPECT_EQ(Rhi::Gl::Resources::texture_name(registry, embedded), 789u);
     EXPECT_FALSE(static_cast<bool>(registry.texture(embedded.c_str())));
 
-    // Public snapshots use the same heterogeneous maps; these find(view) calls
-    // fail to compile if either adopted map loses transparent lookup.
+    const auto texture = registry.texture(view);
+    const auto fbo = registry.fbo(view);
     auto state = registry.adopted_state();
-    const auto texture = state.textures.find(view);
-    const auto fbo = state.fbos.find(view);
-    ASSERT_NE(texture, state.textures.end());
-    ASSERT_NE(fbo, state.fbos.end());
-    EXPECT_EQ(texture->second.id, 123u);
-    EXPECT_EQ(fbo->second.id, 456u);
-    EXPECT_EQ(state.textures.find(std::string_view("missing")), state.textures.end());
-    EXPECT_EQ(state.fbos.find("missing"), state.fbos.end());
-    registry.adopt_texture(text, 321u);
-    registry.adopt_fbo(view, 654u);
-    EXPECT_EQ(registry.texture(view).id, 321u);
-    EXPECT_EQ(registry.fbo(text).id, 654u);
+    Rhi::Gl::Resources::import_texture(registry, text, 321u);
+    Rhi::Gl::Resources::import_target(registry, view, 654u);
+    EXPECT_EQ(Rhi::Gl::Resources::texture_name(registry, view), 321u);
+    EXPECT_EQ(Rhi::Gl::Resources::target_name(registry, text), 654u);
     registry.restore_adopted_state(state);
     check(view);
-    const auto restored_texture = state.textures.find(view);
-    const auto restored_fbo = state.fbos.find(text);
-    ASSERT_NE(restored_texture, state.textures.end());
-    ASSERT_NE(restored_fbo, state.fbos.end());
-    EXPECT_EQ(restored_texture->second.id, 321u);
-    EXPECT_EQ(restored_fbo->second.id, 654u);
+    EXPECT_FALSE(registry.valid(texture));
+    EXPECT_FALSE(registry.valid(fbo));
     registry.clear_adopted();
     EXPECT_FALSE(static_cast<bool>(registry.texture(view)));
     EXPECT_FALSE(registry.has_fbo(text));
@@ -4055,16 +4052,16 @@ TEST(RegistryOwnership, HeterogeneousOwnedLookupsWinOverAdoptedEntries) {
     fbo_desc.draw_buffers = {GL_COLOR_ATTACHMENT0};
     const auto fbo = registry.create_fbo("owned_fbo", fbo_desc);
     ASSERT_TRUE(static_cast<bool>(fbo));
-    registry.adopt_texture("owned_color", 999999u);
-    registry.adopt_fbo("owned_fbo", 999998u);
+    Rhi::Gl::Resources::import_texture(registry, "owned_color", 999999u);
+    Rhi::Gl::Resources::import_target(registry, "owned_fbo", 999998u);
     const auto check = [&]<typename T>() {
         const T color_key("owned_color");
         const T fbo_key("owned_fbo");
         const T depth_key("owned_depth");
         const T missing("missing");
-        EXPECT_EQ(registry.texture(color_key).id, texture.id);
-        EXPECT_EQ(registry.fbo(fbo_key).id, fbo.id);
-        EXPECT_EQ(registry.renderbuffer(depth_key).id, depth.id);
+        EXPECT_EQ(registry.texture(color_key), texture);
+        EXPECT_EQ(registry.fbo(fbo_key), fbo);
+        EXPECT_EQ(registry.renderbuffer(depth_key), depth);
         EXPECT_TRUE(registry.owns_texture(color_key));
         EXPECT_TRUE(registry.owns_fbo(fbo_key));
         EXPECT_TRUE(registry.owns_renderbuffer(depth_key));
@@ -4172,7 +4169,7 @@ TEST(PassContext, FroxelInitializationFailureCleansUpAndRequiresExplicitRetry) {
         } else {
             EXPECT_FALSE(pass.execute_inject(ctx, failure == 7 ? root / "res" : root));
         }
-        EXPECT_EQ(pass.integrated_texture(), 0u);
+        EXPECT_FALSE(pass.integrated_texture());
         EXPECT_EQ(calls.live_programs, 0);
         EXPECT_EQ(calls.live_textures, 0);
         EXPECT_EQ(calls.dispatches, 0);
@@ -4195,9 +4192,12 @@ TEST(PassContext, FroxelInitializationFailureCleansUpAndRequiresExplicitRetry) {
         EXPECT_EQ(calls.texture_calls, textures + 2);
         EXPECT_EQ(calls.live_programs, 2);
         EXPECT_EQ(calls.live_textures, 2);
-        ASSERT_NE(pass.integrated_texture(), 0u);
+        ASSERT_TRUE(pass.integrated_texture());
         GLint immutable = GL_FALSE;
-        glGetTextureParameteriv(pass.integrated_texture(), GL_TEXTURE_IMMUTABLE_FORMAT, &immutable);
+        glGetTextureParameteriv(
+            Luminumbra::Rendering::Rhi::Gl::image_name(pass.integrated_texture()),
+            GL_TEXTURE_IMMUTABLE_FORMAT,
+            &immutable);
         EXPECT_EQ(immutable, GL_TRUE);
         pass.execute_integrate(ctx);
         EXPECT_EQ(calls.dispatches, 2);
@@ -4270,10 +4270,10 @@ TEST(PassContext, FroxelPrewarmIsIdempotentAndFirstInjectionCreatesNoNewProgram)
     EXPECT_EQ(calls.live_textures, 2);
     EXPECT_EQ(calls.uniform_lookups, 18);
     EXPECT_EQ(calls.dispatches, 0);
-    EXPECT_NE(pass.integrated_texture(), 0u);
+    EXPECT_TRUE(pass.integrated_texture());
 
     // A second prewarm is a no-op: no compile, no allocation, no new lookup.
-    const GLuint integrated = pass.integrated_texture();
+    const auto integrated = pass.integrated_texture();
     ASSERT_TRUE(pass.prewarm(ctx, LUMINUMBRA_SOURCE_ROOT));
     EXPECT_EQ(calls.shader_checks, 2);
     EXPECT_EQ(calls.texture_calls, 2);
@@ -4325,7 +4325,7 @@ TEST(PassContext, FroxelPrewarmKeepsQualityFrozenReplayAndLatchedFailureGates) {
     EXPECT_EQ(calls.shader_checks, 0);
     EXPECT_EQ(calls.texture_calls, 0);
     EXPECT_EQ(calls.live_programs, 0);
-    EXPECT_EQ(pass.integrated_texture(), 0u);
+    EXPECT_FALSE(pass.integrated_texture());
 
     // A failed prewarm latches: fixing the input does not retry it, the first
     // injection reports the same failure, and only destroy() permits a new attempt.
@@ -4486,7 +4486,8 @@ struct LuminancePrewarmScene {
 
     LuminancePrewarmScene() {
         ctx.registry = &registry;
-        ctx.lit_scene_color = registry.adopt_texture("lit_scene_color", texture);
+        ctx.fullscreen.scene.color = Luminumbra::Rendering::Rhi::Gl::Resources::import_texture(
+            registry, "lighting_color", texture);
     }
     ~LuminancePrewarmScene() {
         glDeleteTextures(1, &texture);

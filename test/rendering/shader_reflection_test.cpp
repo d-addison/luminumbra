@@ -31,7 +31,7 @@
 #include <vector>
 
 #include "rendering/PassShaderLayouts.h" // /: the enumerable layout registry
-#include "rendering/ShaderReflection.h"
+#include "rendering/rhi/gl/ShaderReflection.h"
 
 using namespace Luminumbra::Rendering;
 
@@ -223,7 +223,7 @@ struct ReflectionFixture : public ::testing::Test {
         std::string err;
         program = LinkProgram(kVs, kFs, err);
         ASSERT_NE(program, 0u) << "test program failed to build: " << err;
-        layout = ReflectProgramLayout(program);
+        layout = Rhi::Gl::ReflectProgramLayout(program);
     }
     void TearDown() override {
         if (program)
@@ -234,12 +234,12 @@ struct ReflectionFixture : public ::testing::Test {
 TEST_F(ReflectionFixture, ReflectsSamplersWithTypeAndUnit) {
     const ReflectedSampler* color = layout.find_sampler("u_color");
     ASSERT_NE(color, nullptr);
-    EXPECT_EQ(color->type, static_cast<GLenum>(GL_SAMPLER_2D));
+    EXPECT_EQ(color->type, SamplerType::Sampler2D);
     EXPECT_EQ(color->unit, 3) << "layout(binding=3) default unit should reflect";
 
     const ReflectedSampler* layers = layout.find_sampler("u_layers");
     ASSERT_NE(layers, nullptr);
-    EXPECT_EQ(layers->type, static_cast<GLenum>(GL_SAMPLER_2D_ARRAY));
+    EXPECT_EQ(layers->type, SamplerType::Sampler2DArray);
     EXPECT_EQ(layers->unit, 0) << "no binding qualifier -> default unit 0";
 }
 
@@ -265,8 +265,8 @@ TEST_F(ReflectionFixture, CorrectExpectationValidatesClean) {
     ExpectedLayout exp;
     exp.pass_name = "test";
     exp.samplers = {
-        {"u_color", GL_SAMPLER_2D, 3}, // unit check exercised (binding=3)
-        {"u_layers", GL_SAMPLER_2D_ARRAY, -1},
+        {"u_color", SamplerType::Sampler2D, 3}, // unit check exercised (binding=3)
+        {"u_layers", SamplerType::Sampler2DArray, -1},
     };
     exp.uniform_blocks = {{"Params", 2}};
     const ValidationResult vr = ValidateReflectedLayout(layout, exp);
@@ -279,7 +279,7 @@ TEST_F(ReflectionFixture, TypeMismatchHardFails) {
     // exactly the "renders garbage" bug  catches at load.
     ExpectedLayout exp;
     exp.pass_name = "test";
-    exp.samplers = {{"u_color", GL_SAMPLER_2D_ARRAY, -1}};
+    exp.samplers = {{"u_color", SamplerType::Sampler2DArray, -1}};
     const ValidationResult vr = ValidateReflectedLayout(layout, exp);
     EXPECT_FALSE(vr.ok);
     EXPECT_NE(vr.diagnostic.find("TYPE mismatch"), std::string::npos);
@@ -288,7 +288,7 @@ TEST_F(ReflectionFixture, TypeMismatchHardFails) {
 TEST_F(ReflectionFixture, WrongUnitHardFails) {
     ExpectedLayout exp;
     exp.pass_name = "test";
-    exp.samplers = {{"u_color", GL_SAMPLER_2D, 5}}; // shader says binding=3
+    exp.samplers = {{"u_color", SamplerType::Sampler2D, 5}}; // shader says binding=3
     const ValidationResult vr = ValidateReflectedLayout(layout, exp);
     EXPECT_FALSE(vr.ok);
     EXPECT_NE(vr.diagnostic.find("UNIT mismatch"), std::string::npos);
@@ -307,7 +307,7 @@ TEST_F(ReflectionFixture, AbsentSamplerIsSoftWarningNotFailure) {
     // An expected-but-unused sampler is stripped by the linker -> warn, don't fail.
     ExpectedLayout exp;
     exp.pass_name = "test";
-    exp.samplers = {{"u_does_not_exist", GL_SAMPLER_2D, -1}};
+    exp.samplers = {{"u_does_not_exist", SamplerType::Sampler2D, -1}};
     const ValidationResult vr = ValidateReflectedLayout(layout, exp);
     EXPECT_TRUE(vr.ok) << "absence alone must not hard-fail";
     EXPECT_TRUE(vr.had_warning);
@@ -319,7 +319,7 @@ TEST_F(ReflectionFixture, AbsentSamplerIsSoftWarningNotFailure) {
 TEST_F(ReflectionFixture, RollbackPredicateRejectsBadCandidateLayout) {
     ExpectedLayout registered; // what the pass declared on first good load
     registered.pass_name = "test";
-    registered.samplers = {{"u_color", GL_SAMPLER_2D, -1}};
+    registered.samplers = {{"u_color", SamplerType::Sampler2D, -1}};
 
     // A recompiled program whose u_color became a 2D array fails the registered
     // expectation -> Reload keeps the previous program.
@@ -331,7 +331,7 @@ void main() { FragColor = texture(u_color, vec3(0.5)); }
 )";
     GLuint bad = LinkProgram(kVs, bad_fs, err);
     ASSERT_NE(bad, 0u) << err;
-    const ReflectedLayout bad_layout = ReflectProgramLayout(bad);
+    const ReflectedLayout bad_layout = Rhi::Gl::ReflectProgramLayout(bad);
     EXPECT_FALSE(ValidateReflectedLayout(bad_layout, registered).ok);
     // And the original good program still satisfies it.
     EXPECT_TRUE(ValidateReflectedLayout(layout, registered).ok);
@@ -379,7 +379,7 @@ TEST_P(PassLayoutValidation, RealShaderMatchesRegisteredLayoutNonVacuously) {
     ASSERT_NE(prog, 0u) << entry->layout_name << " (" << entry->frag
                         << ") failed to build: " << linkerr;
 
-    const ReflectedLayout reflected = ReflectProgramLayout(prog);
+    const ReflectedLayout reflected = Rhi::Gl::ReflectProgramLayout(prog);
     const ValidationResult vr = ValidateReflectedLayout(reflected, entry->expected);
 
     EXPECT_TRUE(vr.ok) << entry->layout_name << ": " << vr.diagnostic;
@@ -413,10 +413,10 @@ TEST_P(PassLayoutValidation, FarWorldDepthUniformsAndFloatDepthRemainActive) {
     ASSERT_TRUE(ReadShaderSource(root + "/" + entry->frag, fragment, error)) << error;
     const auto program = LinkProgram(vertex.c_str(), fragment.c_str(), error);
     ASSERT_NE(program, 0u) << error;
-    const auto layout = ReflectProgramLayout(program);
+    const auto layout = Rhi::Gl::ReflectProgramLayout(program);
     const auto* depth = layout.find_sampler(found->second);
     ASSERT_NE(depth, nullptr);
-    EXPECT_EQ(depth->type, static_cast<GLenum>(GL_SAMPLER_2D));
+    EXPECT_EQ(depth->type, SamplerType::Sampler2D);
     const char* inverse =
         GetParam() == "aerial_perspective" ? "u_inverseProjection" : "u_gbufferInverseProjection";
     EXPECT_GE(glGetUniformLocation(program, inverse), 0);
@@ -436,72 +436,43 @@ INSTANTIATE_TEST_SUITE_P(RegisteredPasses,
                          });
 
 // ----------------------------------------------------------------------------
-// the ReflectionCoverage gate. Source-scan every pass under
-// rendering/passes/: a pass that binds samplers (glActiveTexture) MUST also
-// register + validate a layout (Shader::ValidateLayout), unless it is explicitly
-// exempted with a reason. Fails listing the unvalidated passes. Pure source scan
-// (no GL) -- runs even headless. This is the complement of the fixtures above:
-// they prove every REGISTERED layout is real; this proves nothing BINDS samplers
-// without being registered.
-// ----------------------------------------------------------------------------
+// Source coverage complements the linked layout fixtures. A pass using both
+// binding paths must validate both layouts.
+bool SamplersCovered(std::string_view source) {
+    const bool graphics = source.find("glActiveTexture") != std::string_view::npos ||
+                          source.find("Rhi::SampledTexture") != std::string_view::npos;
+    const bool compute = source.find("Rhi::SampleView") != std::string_view::npos;
+    return (!graphics || source.find("ValidateLayout") != std::string_view::npos) &&
+           (!compute || source.find("Rhi::prepare_compute(") != std::string_view::npos);
+}
+
+TEST(ReflectionCoverage, RecognizesImmediateAndEncodedSamplerBindings) {
+    EXPECT_FALSE(SamplersCovered("glActiveTexture(GL_TEXTURE0);"));
+    EXPECT_FALSE(SamplersCovered("const Rhi::SampledTexture inputs[] = {};"));
+    EXPECT_FALSE(SamplersCovered("Rhi::SampleView sample; shader.ValidateLayout(layout);"));
+    EXPECT_FALSE(SamplersCovered("glActiveTexture(unit); Rhi::prepare_compute(p, layout);"));
+    EXPECT_TRUE(SamplersCovered("Rhi::SampleView sample; Rhi::prepare_compute(p, layout);"));
+    EXPECT_TRUE(SamplersCovered("shader.use();"));
+}
+
 TEST(ReflectionCoverage, EverySamplerBindingPassRegistersAndValidatesALayout) {
     namespace fs = std::filesystem;
     const fs::path passes_dir =
         fs::path(LUMINUMBRA_SOURCE_ROOT) / "src/luminumbra_client/rendering/passes";
     ASSERT_TRUE(fs::exists(passes_dir)) << "passes dir not found: " << passes_dir.string();
 
-    // filename -> why it cannot register a layout. An exemption is not a waiver:
-    // the staleness check below fails if an exempt pass stops binding samplers,
-    // so an entry cannot quietly outlive its reason.
-    const std::map<std::string, std::string> kExempt{
-        {"LuminanceMeterPass.cpp",
-         "drives a COMPUTE shader (res/shaders/luminance_reduce.comp) built by "
-         "CreateCachedComputeProgram, not the Shader class. Shader is "
-         "vertex+fragment only (Shader.h:14) and PassShaderLayout requires a vert/frag "
-         "pair, so there is no Shader to call ValidateLayout on and no entry this "
-         "registry can express. Covering compute programs means teaching Shader and "
-         "PassShaderLayouts about them, which is a change to the validation machinery "
-         "rather than to this pass."},
-    };
-
-    std::vector<std::string> unvalidated;  // binds samplers but never validates
-    std::vector<std::string> stale_exempt; // exempt but no longer binds samplers
-
     for (const auto& de : fs::directory_iterator(passes_dir)) {
-        if (!de.is_regular_file() || de.path().extension() != ".cpp")
+        // Some passes, including the post look LUT, submit inline.
+        const auto extension = de.path().extension();
+        if (!de.is_regular_file() || (extension != ".cpp" && extension != ".h"))
             continue;
         const std::string name = de.path().filename().string();
         std::string src, ioerr;
         ASSERT_TRUE(ReadTextFile(de.path().string(), src, ioerr)) << ioerr;
 
-        const bool binds_samplers = src.find("glActiveTexture") != std::string::npos;
-        const bool validates = src.find("ValidateLayout") != std::string::npos;
-
-        if (kExempt.count(name)) {
-            if (!binds_samplers)
-                stale_exempt.push_back(name);
-            continue;
-        }
-        if (binds_samplers && !validates)
-            unvalidated.push_back(name);
+        EXPECT_TRUE(SamplersCovered(src))
+            << name << " must validate its graphics and compute sampler layouts";
     }
-
-    std::string unvalidated_msg;
-    for (const auto& n : unvalidated)
-        unvalidated_msg += "\n  - " + n;
-    EXPECT_TRUE(unvalidated.empty())
-        << "these passes bind samplers (glActiveTexture) but never call "
-           "Shader::ValidateLayout -- declare their layout in PassShaderLayouts "
-           "and validate it in init_shader(), or add a reasoned exemption:"
-        << unvalidated_msg;
-
-    std::string stale_msg;
-    for (const auto& n : stale_exempt)
-        stale_msg += "\n  - " + n;
-    EXPECT_TRUE(stale_exempt.empty())
-        << "these passes are exempted from the layout gate but no longer bind "
-           "samplers -- drop the stale exemption:"
-        << stale_msg;
 }
 
 } // namespace
