@@ -25,6 +25,9 @@ set(COMMON_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/fields/FieldPageState.cpp
     ${CMAKE_CURRENT_LIST_DIR}/fields/FoliageFieldPages.cpp
 
+    # Physical materials (one ID per surface)
+    ${CMAKE_CURRENT_LIST_DIR}/materials/PhysicalMaterial.cpp
+
     # Animation
     ${CMAKE_CURRENT_LIST_DIR}/animation/AnimationRuntime.cpp
     ${CMAKE_CURRENT_LIST_DIR}/animation/MorphMesh.cpp

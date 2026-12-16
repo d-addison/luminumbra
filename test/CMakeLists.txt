@@ -647,6 +647,14 @@ target_include_directories(world_content_kit_test SYSTEM PRIVATE ../vendor/cgltf
 target_link_libraries(world_content_kit_test PRIVATE gtest_main nlohmann_json prefab_digest_test_support)
 luminumbra_configure_first_party_target(world_content_kit_test)
 add_test(NAME WorldContentKit COMMAND world_content_kit_test)
+
+# Physical material registry: strict data load, bank-backed audio fallbacks, burn seeds.
+add_executable(physical_material_test materials/physical_material_test.cpp)
+target_compile_definitions(physical_material_test PRIVATE LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
+target_include_directories(physical_material_test PRIVATE ../src)
+target_link_libraries(physical_material_test PRIVATE gtest_main luminumbra_common)
+luminumbra_configure_first_party_target(physical_material_test)
+add_test(NAME PhysicalMaterial COMMAND physical_material_test)
 add_test(NAME BlenderExportParityPython COMMAND "${Python3_EXECUTABLE}" -B
     ${CMAKE_SOURCE_DIR}/tools/blender/test_check_export_parity.py)
 
@@ -2175,6 +2183,15 @@ target_link_libraries(jolt_tunneling_test PRIVATE
     luminumbra_common
 )
 
+# Physical material wiring into Jolt body creation: friction, restitution and mass land on real
+# bodies, unmarked bodies keep Jolt's defaults. Real PhysicsSystem, no GL.
+add_executable(physical_material_body_test physics/physical_material_body_test.cpp)
+target_compile_definitions(physical_material_body_test PRIVATE
+    LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
+target_include_directories(physical_material_body_test PRIVATE ../src ../src/luminumbra_common ../include)
+target_link_libraries(physical_material_body_test PRIVATE gtest_main luminumbra_common)
+luminumbra_configure_first_party_target(physical_material_body_test)
+
 # Destructible props: fracture sidecar loader, staged break/support/debris/settle
 # simulation, persistence and replication codecs. The synthetic wall fixture is
 # generated at build time by the same script the Python contract tests use.
@@ -2987,6 +3004,7 @@ set(LUMINUMBRA_GTEST_TARGETS
     world_open_refusal_test
     runtime_surface_options_test
     jolt_tunneling_test
+    physical_material_body_test
     destruction_test
     surface_query_test
     audio_occlusion_test
