@@ -1,4 +1,5 @@
-// Ordered body pose layers, role retargeting and the legacy pose paths beside them.
+// Ordered body pose layers, role retargeting, plant and reach constraints, and the legacy pose
+// paths beside them.
 //
 // Expected values are computed in this file with plain double arithmetic (forward kinematics,
 // quaternion products and the documented nlerp), never by calling the evaluator under test.
@@ -12,10 +13,13 @@
 #include <cstdint>
 #include <ios>
 #include <memory>
+#include <span>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "luminumbra_common/animation/AnimationRuntime.h"
+#include "luminumbra_common/animation/BodyConstraints.h"
 #include "luminumbra_common/animation/BodyPose.h"
 #include "luminumbra_common/animation/MorphMesh.h"
 #include "luminumbra_common/animation/RigCompanion.h"
@@ -24,7 +28,17 @@
 
 namespace {
 
+using luminumbra::animation::ApplyBodyConstraints;
 using luminumbra::animation::BlendPoses;
+using luminumbra::animation::BodyChainGoal;
+using luminumbra::animation::BodyChainResult;
+using luminumbra::animation::BodyConstraintCounts;
+using luminumbra::animation::BodyConstraintKind;
+using luminumbra::animation::BodyContactLedger;
+using luminumbra::animation::BodyGait;
+using luminumbra::animation::BodyGaitConfig;
+using luminumbra::animation::BodyGaitReport;
+using luminumbra::animation::BodyGaitSample;
 using luminumbra::animation::BodyLayerCounts;
 using luminumbra::animation::BodyLayerKind;
 using luminumbra::animation::BodyMask;
@@ -33,8 +47,10 @@ using luminumbra::animation::BodyQuat;
 using luminumbra::animation::BodyRetarget;
 using luminumbra::animation::BodyRetargetSpec;
 using luminumbra::animation::BodyRoleMap;
+using luminumbra::animation::BodyStrideWarp;
 using luminumbra::animation::BodyTwistRule;
 using luminumbra::animation::BodyVec3;
+using luminumbra::animation::BuildBodyGaitConfig;
 using luminumbra::animation::JointPose;
 using luminumbra::animation::MakeBindPose;
 using luminumbra::animation::Pose;
@@ -665,6 +681,431 @@ TEST(BodyPoseConstraints, Retarget) {
     Pose wrong;
     wrong.joints.resize(3);
     EXPECT_FALSE(luminumbra::animation::RetargetBodyPose(plain, wrong, distributed, &error));
+}
+
+// ---------------------------------------------------------------------------------------------
+// Plant and reach.
+
+D3 ToD3(const BodyVec3& v) {
+    return {v[0], v[1], v[2]};
+}
+BodyVec3 ToF3(D3 v) {
+    return {static_cast<float>(v.x), static_cast<float>(v.y), static_cast<float>(v.z)};
+}
+BodyQuat ToFQ(DQ q) {
+    return {static_cast<float>(q.x),
+            static_cast<float>(q.y),
+            static_cast<float>(q.z),
+            static_cast<float>(q.w)};
+}
+D3 Cross(D3 a, D3 b) {
+    return {a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x};
+}
+
+luminumbra::body::RigGeometry MakeGaitGeometry() {
+    luminumbra::body::RigGeometry geometry = MakeGeometry();
+    const auto chain = [](const char* id, std::vector<uint16_t> chainRoles) {
+        luminumbra::body::RigChain c;
+        c.id = id;
+        c.roles = std::move(chainRoles);
+        c.effector = c.roles.back();
+        c.pole = {0, 0, luminumbra::body::kRigUnit};        // knees and elbows bend forward
+        c.planeNormal = {0, luminumbra::body::kRigUnit, 0}; // ground plane y = 0
+        return c;
+    };
+    geometry.chains.push_back(chain("arm_l", {3, 4, 5}));
+    geometry.chains.push_back(chain("leg_l", {6, 7, 8}));
+    geometry.chains.push_back(chain("leg_r", {9, 10, 11}));
+    geometry.chains[1].support = true;
+    geometry.chains[2].support = true;
+    luminumbra::body::RigGaitGroup walk;
+    walk.id = "walk";
+    walk.stride = 700'000; // 0.7 m per cycle
+    walk.supports.push_back({1, 0, 600'000});
+    walk.supports.push_back({2, 500'000, 600'000});
+    geometry.gait.push_back(walk);
+    return geometry;
+}
+
+// A synthetic walk clip authored with a 0.6 m stride: thigh swing, knee bend, arm swing and a
+// pelvis bob. The gait overrides the legs; the rest is the layered base.
+Pose WalkClipPose(const Skeleton& skeleton, int64_t phase) {
+    Pose pose = MakeBindPose(skeleton);
+    const double u = 2.0 * kPi * static_cast<double>(phase % 1'000'000) / 1'000'000.0;
+    SetRotation(pose.joints[kLThigh], AxisAngle({1, 0, 0}, -20.0 * std::sin(u)));
+    SetRotation(pose.joints[kRThigh], AxisAngle({1, 0, 0}, 20.0 * std::sin(u)));
+    SetRotation(pose.joints[kLShin], AxisAngle({1, 0, 0}, 15.0 * (1.0 - std::cos(u))));
+    SetRotation(pose.joints[kRShin], AxisAngle({1, 0, 0}, 15.0 * (1.0 + std::cos(u))));
+    SetRotation(pose.joints[kLUpperArm], AxisAngle({1, 0, 0}, 15.0 * std::sin(u)));
+    pose.joints[kPelvis].translation[1] -= static_cast<float>(0.005 * (1.0 - std::cos(2.0 * u)));
+    return pose;
+}
+
+struct DPlace {
+    DQ rotation;
+    D3 position;
+};
+D3 Apply(const DPlace& p, D3 v) {
+    return Add(p.position, Rot(p.rotation, v));
+}
+D3 Unapply(const DPlace& p, D3 v) {
+    return Rot(Conj(p.rotation), Sub(v, p.position));
+}
+
+struct StrideRun {
+    int64_t finalPhase = 0;
+    double expectedPhase = 0.0; // support-relative travel across the plane over the stride
+    uint64_t finalChecksum = 0;
+    size_t samples = 0;
+};
+
+// Walks two strides at four pose samples per 30 Hz tick on a moving, turning, tilted support.
+// Every landmark is measured here with double forward kinematics: stance soles in support-local
+// space, knee bend side and contact uniqueness.
+StrideRun RunTwoStrides(const Skeleton& skeleton,
+                        const BodyGaitConfig& config,
+                        bool withClip,
+                        const char* what) {
+    StrideRun run;
+    constexpr double kDt = 1.0 / 120.0;
+    constexpr double kSpeed = 0.7; // forward metres per second on the support: about one stride
+    const auto support = [&](double t) {
+        const DQ tilt = AxisAngle({0, 0, 1}, 6.0);
+        const DQ yaw = AxisAngle({0, 1, 0}, 25.0 * t);
+        return DPlace{Mul(yaw, tilt), {2.0 + 0.4 * t, 0.5 + 0.05 * t, -1.0 + 0.2 * t}};
+    };
+    // The body weaves and turns on the support, so a plant that is not frozen slides.
+    const auto bodyLocalAt = [&](double t) {
+        return DPlace{AxisAngle({0, 1, 0}, 8.0 * std::sin(kPi * t)),
+                      {0.03 * std::sin(kPi * t), 0.0, kSpeed * t}};
+    };
+    const auto sampleAt = [&](double t) {
+        const DPlace s = support(t);
+        const DPlace bodyLocal = bodyLocalAt(t);
+        const DPlace body{Mul(s.rotation, bodyLocal.rotation), Apply(s, bodyLocal.position)};
+        BodyGaitSample sample;
+        sample.support = {ToF3(s.position), ToFQ(s.rotation)};
+        sample.body = {ToF3(body.position), ToFQ(body.rotation)};
+        return std::make_pair(sample, body);
+    };
+
+    BodyGait gait;
+    std::string error;
+    if (!gait.Reset(config, sampleAt(0.0).first, &error)) {
+        ADD_FAILURE() << what << ": " << error;
+        return run;
+    }
+    const size_t feet = config.feet.size();
+    std::vector<std::vector<int64_t>> contacts(feet);
+    std::vector<size_t> stances(feet, 0);
+    std::vector<uint8_t> wasPlanted(feet, 0);
+    std::vector<D3> anchor(feet);
+    double worstDrift = 0.0;
+    double worstGround = 0.0;
+    double worstResidual = 0.0;
+    double leastKneeSide = 1.0;
+    double mostKneeSide = -1.0;
+    Pose pose;
+    BodyGaitReport report;
+    for (int i = 0; i <= 240; ++i) {
+        const double t = kDt * i;
+        const auto [sample, body] = sampleAt(t);
+        pose = withClip ? WalkClipPose(skeleton, gait.Phase()) : MakeBindPose(skeleton);
+        if (!gait.Evaluate(skeleton, sample, pose, report, &error)) {
+            ADD_FAILURE() << what << " sample " << i << ": " << error;
+            return run;
+        }
+        ++run.samples;
+        if (i > 0) {
+            const D3 step = Sub(bodyLocalAt(t).position, bodyLocalAt(t - kDt).position);
+            run.expectedPhase += std::sqrt(step.x * step.x + step.z * step.z) / 0.7 * 1'000'000.0;
+        }
+        for (const auto& contact : report.contacts)
+            contacts[contact.foot].push_back(contact.cycle);
+        const std::vector<DFrame> frames = ModelFrames(skeleton, pose);
+        const DPlace bodyPlace = body;
+        const DPlace supportPlace = support(t);
+        for (size_t f = 0; f < feet; ++f) {
+            const auto& joints = config.feet[f].joints;
+            const D3 hip = frames[static_cast<size_t>(joints[0])].position;
+            const D3 knee = frames[static_cast<size_t>(joints[1])].position;
+            const D3 ankle = frames[static_cast<size_t>(joints[2])].position;
+            const D3 line = Scale(Sub(ankle, hip), 1.0 / LenD(Sub(ankle, hip)));
+            const D3 bend = Sub(Sub(knee, hip), Scale(line, DotD(Sub(knee, hip), line)));
+            const double side = DotD(bend, ToD3(config.feet[f].pole));
+            leastKneeSide = std::min(leastKneeSide, side);
+            mostKneeSide = std::max(mostKneeSide, side);
+            worstResidual = std::max(worstResidual, static_cast<double>(report.chains[f].residual));
+
+            const D3 ankleLocal = Unapply(supportPlace, Apply(bodyPlace, ankle));
+            const D3 sole = Sub(ankleLocal, {0, config.feet[f].effectorHeight, 0});
+            const bool planted = report.planted[f] != 0;
+            if (planted && wasPlanted[f] == 0) {
+                ++stances[f];
+                anchor[f] = sole;
+            }
+            if (planted) {
+                worstDrift = std::max(worstDrift, LenD(Sub(sole, anchor[f])));
+                worstGround = std::max(worstGround, std::fabs(sole.y));
+            }
+            wasPlanted[f] = report.planted[f];
+        }
+    }
+    EXPECT_LE(worstDrift, 0.02) << what << ": a planted sole slid in support-local space";
+    EXPECT_LE(worstGround, 0.02) << what << ": a planted sole left the support plane";
+    EXPECT_LE(worstResidual, 0.02) << what << ": a support chain missed its goal";
+    EXPECT_GT(leastKneeSide, -0.001) << what << ": a knee bent away from its pole";
+    EXPECT_GT(mostKneeSide, 0.02) << what << ": the knees never bent toward their poles";
+    for (size_t f = 0; f < feet; ++f) {
+        EXPECT_EQ(contacts[f].size(), stances[f])
+            << what << ": foot " << f << " contacts per stance";
+        for (size_t c = 1; c < contacts[f].size(); ++c)
+            EXPECT_EQ(contacts[f][c], contacts[f][c - 1] + 1)
+                << what << ": foot " << f << " contact cycles";
+        EXPECT_GE(stances[f], 2u) << what << ": foot " << f << " stances over two strides";
+    }
+    run.finalPhase = report.phase;
+    run.finalChecksum = PoseChecksum(pose);
+    return run;
+}
+
+void ExpectReach() {
+    const Skeleton skeleton = MakeSkeleton(BipedSpecs(1.0, 1.0, 0.0));
+    const Pose bind = MakeBindPose(skeleton);
+    std::string error;
+
+    // Analytic two-link: a reachable goal ahead of and below the hip.
+    BodyChainGoal leg;
+    leg.kind = BodyConstraintKind::Support;
+    leg.joints = {kLThigh, kLShin, kLFoot};
+    leg.goal = {0.1f, 0.3f, 0.25f};
+    leg.pole = {0.0f, 0.0f, 1.0f};
+    Pose pose = bind;
+    std::vector<BodyChainResult> results;
+    ASSERT_TRUE(ApplyBodyConstraints(skeleton, std::span(&leg, 1), pose, &results, nullptr, &error))
+        << error;
+    std::vector<DFrame> frames = ModelFrames(skeleton, pose);
+    const D3 hip = frames[kLThigh].position;
+    const D3 knee = frames[kLShin].position;
+    const D3 ankle = frames[kLFoot].position;
+    EXPECT_LT(LenD(Sub(ankle, ToD3(leg.goal))), 0.001) << "two-link reach";
+    EXPECT_FALSE(results[0].clamped);
+    EXPECT_NEAR(LenD(Sub(knee, hip)), 0.45, 1e-5) << "thigh length";
+    EXPECT_NEAR(LenD(Sub(ankle, knee)), 0.45, 1e-5) << "shin length";
+    const D3 line = Scale(Sub(ankle, hip), 1.0 / LenD(Sub(ankle, hip)));
+    const D3 bend = Sub(Sub(knee, hip), Scale(line, DotD(Sub(knee, hip), line)));
+    EXPECT_GT(bend.z, 0.05) << "the knee bends toward the pole";
+    EXPECT_NEAR(bend.x, 0.0, 1e-5) << "the knee stays in the pole plane";
+    EXPECT_LT(AngleBetween(frames[kLFoot].rotation, DQ{}), 0.01)
+        << "the foot keeps its model rotation";
+
+    // Out of reach: an explicit clamp, straight toward the goal.
+    leg.goal = {0.1f, -1.5f, 0.0f};
+    pose = bind;
+    ASSERT_TRUE(ApplyBodyConstraints(skeleton, std::span(&leg, 1), pose, &results, nullptr, &error))
+        << error;
+    frames = ModelFrames(skeleton, pose);
+    EXPECT_TRUE(results[0].clamped) << "an unreachable two-link goal clamps";
+    const D3 straight =
+        Add(hip, Scale(Sub(ToD3(leg.goal), hip), 0.9 / LenD(Sub(ToD3(leg.goal), hip))));
+    EXPECT_LT(LenD(Sub(frames[kLFoot].position, straight)), 1e-4)
+        << "clamped straight toward the goal";
+
+    // A longer chain: shoulder, elbow, wrist, fingertip in at most four passes.
+    BodyChainGoal arm;
+    arm.joints = {kLUpperArm, kLForeArm, kLHand, kLFinger};
+    const D3 shoulder = ModelFrames(skeleton, bind)[kLUpperArm].position;
+    arm.goal = ToF3(Add(shoulder, {0.05, -0.3, 0.3}));
+    arm.pole = {0.0f, 0.0f, 1.0f};
+    arm.passes = 4;
+    pose = bind;
+    ASSERT_TRUE(ApplyBodyConstraints(skeleton, std::span(&arm, 1), pose, &results, nullptr, &error))
+        << error;
+    frames = ModelFrames(skeleton, pose);
+    EXPECT_LE(LenD(Sub(frames[kLFinger].position, ToD3(arm.goal))), 0.02) << "long-chain reach";
+    EXPECT_FALSE(results[0].clamped);
+    EXPECT_LE(results[0].passes, 4u);
+    EXPECT_NEAR(LenD(Sub(frames[kLForeArm].position, frames[kLUpperArm].position)), 0.3, 1e-5)
+        << "upper arm length";
+
+    arm.goal = ToF3(Add(shoulder, {0.0, -2.0, 0.0}));
+    pose = bind;
+    ASSERT_TRUE(ApplyBodyConstraints(skeleton, std::span(&arm, 1), pose, &results, nullptr, &error))
+        << error;
+    frames = ModelFrames(skeleton, pose);
+    EXPECT_TRUE(results[0].clamped) << "an unreachable long-chain goal clamps";
+    const D3 toward = Sub(frames[kLHand].position, frames[kLUpperArm].position);
+    EXPECT_LT(LenD(Cross(Scale(toward, 1.0 / LenD(toward)), {0, -1, 0})), 1e-3)
+        << "clamped chain points at the goal";
+}
+
+void ExpectLimitsAndOrder() {
+    EXPECT_EQ(luminumbra::animation::kMaxBodyPoseLayers, 4u);
+    EXPECT_EQ(luminumbra::animation::kMaxBodyIkChains, 8u);
+    EXPECT_EQ(luminumbra::animation::kMaxBodyIkPasses, 4u);
+    const Skeleton skeleton = MakeSkeleton(BipedSpecs(1.0, 1.0, 0.0));
+    const Pose bind = MakeBindPose(skeleton);
+    const D3 shoulder = ModelFrames(skeleton, bind)[kLUpperArm].position;
+    std::string error;
+
+    // Two overlapping grips: the solve order is pinned (kind, then effector joint), so storage
+    // order never changes the result and the pair equals the forearm goal solved first.
+    BodyChainGoal hand;
+    hand.joints = {kLUpperArm, kLForeArm, kLHand};
+    hand.goal = ToF3(Add(shoulder, {0.0, -0.2, 0.35}));
+    hand.pole = {0.0f, -1.0f, 0.0f};
+    BodyChainGoal elbow;
+    elbow.joints = {kSpine, kLUpperArm, kLForeArm};
+    elbow.goal = ToF3(Add(shoulder, {0.1, -0.1, 0.2}));
+    elbow.pole = {1.0f, 0.0f, 0.0f};
+    Pose forward = bind;
+    Pose backward = bind;
+    Pose manual = bind;
+    const std::vector<BodyChainGoal> ab{hand, elbow};
+    const std::vector<BodyChainGoal> ba{elbow, hand};
+    ASSERT_TRUE(ApplyBodyConstraints(skeleton, ab, forward, nullptr, nullptr, &error)) << error;
+    ASSERT_TRUE(ApplyBodyConstraints(skeleton, ba, backward, nullptr, nullptr, &error)) << error;
+    ASSERT_TRUE(
+        ApplyBodyConstraints(skeleton, std::span(&elbow, 1), manual, nullptr, nullptr, &error))
+        << error;
+    ASSERT_TRUE(
+        ApplyBodyConstraints(skeleton, std::span(&hand, 1), manual, nullptr, nullptr, &error))
+        << error;
+    EXPECT_EQ(PoseChecksum(forward), PoseChecksum(backward)) << "storage order changed the solve";
+    EXPECT_EQ(PoseChecksum(forward), PoseChecksum(manual))
+        << "solve order is not kind then effector";
+
+    // Budgets and malformed goals are refused, the pose untouched.
+    BodyConstraintCounts counts;
+    Pose sentinel = bind;
+    const uint64_t before = PoseChecksum(sentinel);
+    std::vector<BodyChainGoal> nine;
+    const std::vector<std::vector<int32_t>> chains{{kRoot, kPelvis, kSpine},
+                                                   {kPelvis, kSpine, kLUpperArm},
+                                                   {kSpine, kLUpperArm, kLForeArm},
+                                                   {kLUpperArm, kLForeArm, kLHand},
+                                                   {kLForeArm, kLHand, kLFinger},
+                                                   {kPelvis, kLThigh, kLShin},
+                                                   {kLThigh, kLShin, kLFoot},
+                                                   {kPelvis, kRThigh, kRShin},
+                                                   {kRThigh, kRShin, kRFoot}};
+    for (const auto& joints : chains) {
+        BodyChainGoal g;
+        g.joints = joints;
+        g.pole = {0.0f, 0.0f, 1.0f};
+        nine.push_back(g);
+    }
+    EXPECT_FALSE(ApplyBodyConstraints(skeleton, nine, sentinel, nullptr, &counts, &error))
+        << "nine chains";
+    EXPECT_EQ(counts.rejected, 9u);
+    EXPECT_EQ(counts.peak, 9u);
+    nine.pop_back();
+    EXPECT_TRUE(ApplyBodyConstraints(skeleton, nine, sentinel, nullptr, &counts, &error)) << error;
+    EXPECT_EQ(counts.accepted, 8u);
+    sentinel = bind;
+    BodyChainGoal longArm = hand;
+    longArm.joints = {kLUpperArm, kLForeArm, kLHand, kLFinger};
+    longArm.passes = 5;
+    EXPECT_FALSE(
+        ApplyBodyConstraints(skeleton, std::span(&longArm, 1), sentinel, nullptr, nullptr, &error))
+        << "five passes";
+    BodyChainGoal crossed = hand;
+    crossed.joints = {kLThigh, kLForeArm, kLHand};
+    EXPECT_FALSE(
+        ApplyBodyConstraints(skeleton, std::span(&crossed, 1), sentinel, nullptr, nullptr, &error))
+        << "not an ancestor chain";
+    BodyChainGoal flat = hand;
+    flat.pole = {0.0f, 0.0f, 0.0f};
+    EXPECT_FALSE(
+        ApplyBodyConstraints(skeleton, std::span(&flat, 1), sentinel, nullptr, nullptr, &error))
+        << "degenerate pole";
+    const std::vector<BodyChainGoal> twice{hand, hand};
+    EXPECT_FALSE(ApplyBodyConstraints(skeleton, twice, sentinel, nullptr, nullptr, &error))
+        << "one effector twice";
+    EXPECT_EQ(PoseChecksum(sentinel), before) << "a refused solve changed the pose";
+
+    // One contact per foot and cycle.
+    BodyContactLedger ledger;
+    ledger.Reset(2);
+    EXPECT_TRUE(ledger.Admit(0, 3));
+    EXPECT_FALSE(ledger.Admit(0, 3)) << "a duplicated contact was admitted";
+    EXPECT_FALSE(ledger.Admit(0, 2)) << "an older cycle was admitted";
+    EXPECT_TRUE(ledger.Admit(1, 3));
+    EXPECT_TRUE(ledger.Admit(0, 4));
+    EXPECT_FALSE(ledger.Admit(2, 0)) << "a missing foot was admitted";
+    EXPECT_EQ(ledger.Accepted(), 3u);
+    EXPECT_EQ(ledger.Rejected(), 3u);
+
+    // Stride warp stays within 0.8 to 1.2.
+    bool clamped = true;
+    EXPECT_NEAR(BodyStrideWarp(600'000, 700'000, &clamped), 7.0 / 6.0, 1e-6);
+    EXPECT_FALSE(clamped);
+    EXPECT_EQ(BodyStrideWarp(500'000, 700'000, &clamped), 1.2f);
+    EXPECT_TRUE(clamped);
+    EXPECT_EQ(BodyStrideWarp(1'000'000, 700'000, &clamped), 0.8f);
+    EXPECT_TRUE(clamped);
+    EXPECT_EQ(BodyStrideWarp(0, 700'000, &clamped), 1.0f) << "no clip, no warp";
+    EXPECT_FALSE(clamped);
+}
+
+TEST(BodyPoseConstraints, Plants) {
+    const Skeleton skeleton = MakeSkeleton(BipedSpecs(1.0, 1.0, 0.0));
+    const BodyRoleMap roles = MakeRoleMap();
+    BodyGaitConfig config;
+    std::string error;
+    ASSERT_TRUE(BuildBodyGaitConfig(MakeGaitGeometry(), roles, skeleton, 0, config, &error))
+        << error;
+    ASSERT_EQ(config.feet.size(), 2u);
+    EXPECT_EQ(config.strideUm, 700'000);
+    EXPECT_EQ(config.pelvis, kPelvis);
+    EXPECT_EQ(config.feet[0].joints, (std::vector<int32_t>{kLThigh, kLShin, kLFoot}));
+    EXPECT_EQ(config.feet[1].phase, 500'000);
+    EXPECT_NEAR(config.feet[0].effectorHeight, 0.05, 1e-6) << "ankle above the ground plane";
+    EXPECT_NEAR(config.feet[1].rest[0], -0.1, 1e-6);
+    EXPECT_NEAR(config.feet[1].rest[1], 0.0, 1e-6);
+    EXPECT_NEAR(config.feet[0].pole[2], 1.0, 1e-6);
+
+    ExpectReach();
+    ExpectLimitsAndOrder();
+
+    // Procedural gait from resolved travel, then the same walk over a 0.6 m clip warped by 7/6.
+    const StrideRun procedural = RunTwoStrides(skeleton, config, false, "procedural");
+    EXPECT_NEAR(static_cast<double>(procedural.finalPhase), procedural.expectedPhase, 2000.0)
+        << "phase from travel";
+    EXPECT_GT(procedural.expectedPhase, 2'000'000.0) << "at least two strides";
+    BodyGaitConfig clipped = config;
+    clipped.clipStrideUm = 600'000;
+    const StrideRun withClip = RunTwoStrides(skeleton, clipped, true, "clip");
+    EXPECT_NEAR(static_cast<double>(withClip.finalPhase), withClip.expectedPhase, 2000.0)
+        << "warped clip phase";
+
+    // Storage order of the feet does not change the pose.
+    BodyGaitConfig reversed = config;
+    std::swap(reversed.feet[0], reversed.feet[1]);
+    const StrideRun swapped = RunTwoStrides(skeleton, reversed, false, "reversed feet");
+    EXPECT_EQ(swapped.finalChecksum, procedural.finalChecksum)
+        << "foot storage order changed the pose";
+
+    // A clip too far from the rig stride clamps the warp at 1.2.
+    BodyGaitConfig far = config;
+    far.clipStrideUm = 500'000;
+    BodyGait gait;
+    const BodyGaitSample still;
+    ASSERT_TRUE(gait.Reset(far, still, &error)) << error;
+    Pose pose = MakeBindPose(skeleton);
+    BodyGaitReport report;
+    ASSERT_TRUE(gait.Evaluate(skeleton, still, pose, report, &error)) << error;
+    EXPECT_EQ(report.warp, 1.2f);
+    EXPECT_TRUE(report.warpClamped);
+    EXPECT_EQ(report.strideUm, 600'000);
+
+    // A teleport longer than one stride is refused and changes nothing.
+    BodyGaitSample jump = still;
+    jump.body.position = {0.0f, 0.0f, 0.8f};
+    const uint64_t before = PoseChecksum(pose);
+    EXPECT_FALSE(gait.Evaluate(skeleton, jump, pose, report, &error));
+    EXPECT_EQ(PoseChecksum(pose), before);
+    EXPECT_EQ(gait.Phase(), 0);
 }
 
 } // namespace
