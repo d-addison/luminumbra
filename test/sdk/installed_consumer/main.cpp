@@ -57,13 +57,17 @@ struct CountingFeature {
     }
 };
 
-LumBodyFeatureTable g_registered{};
+// The table the host kept from the last registration.
+LumBodyFeatureTable& Registered() {
+    static LumBodyFeatureTable table{};
+    return table;
+}
 
 extern "C" LumStatus LUM_CALL RegisterInConsumer(const LumBodyFeatureTable* table) {
     if (table == nullptr || table->struct_size < sizeof(LumBodyFeatureTable)) {
         return LUM_STATUS_ERROR;
     }
-    std::memcpy(&g_registered, table, sizeof(LumBodyFeatureTable));
+    std::memcpy(&Registered(), table, sizeof(LumBodyFeatureTable));
     return LUM_STATUS_OK;
 }
 
@@ -84,9 +88,10 @@ bool FeatureHelperWorks() {
     desc.writes = LUM_BODY_WRITE_COST;
     const LumBodyFeatureTable table = luminumbra::body::native::MakeFeatureTable(feature, desc);
     const LumHostApi host{sizeof(LumHostApi), LUM_ABI_MAJOR, LUM_ABI_MINOR, ResolveInConsumer};
+    const LumBodyFeatureTable& registered = Registered();
     if (luminumbra::body::native::RegisterFeature(host, table) != LUM_STATUS_OK ||
-        g_registered.ctx != &feature || g_registered.desc.module != 9 ||
-        g_registered.desc.struct_size != sizeof(LumBodyFeatureDesc)) {
+        registered.ctx != &feature || registered.desc.module != 9 ||
+        registered.desc.struct_size != sizeof(LumBodyFeatureDesc)) {
         return false;
     }
     std::uint8_t byte = 0;
@@ -96,10 +101,9 @@ bool FeatureHelperWorks() {
     LumBodyProposal proposal{};
     const LumBodyView view{&byte, 1};
     const LumBodyQueries queries{nullptr, nullptr};
-    return g_registered.initialize(g_registered.ctx, &spawn, &state) == LUM_BODY_OK && byte == 42 &&
-           g_registered.propose(g_registered.ctx, &tick, &view, &queries, &proposal) ==
-               LUM_BODY_OK &&
-           proposal.cost == 7 && g_registered.validate(g_registered.ctx, nullptr) == LUM_BODY_FAULT;
+    return registered.initialize(registered.ctx, &spawn, &state) == LUM_BODY_OK && byte == 42 &&
+           registered.propose(registered.ctx, &tick, &view, &queries, &proposal) == LUM_BODY_OK &&
+           proposal.cost == 7 && registered.validate(registered.ctx, nullptr) == LUM_BODY_FAULT;
 }
 
 } // namespace
