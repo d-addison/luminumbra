@@ -115,10 +115,13 @@ bool Bool(const Json& value, const std::string& what) {
 
 // The session caps of the compile in progress on this thread. CompileImpl sets
 // them before parsing anything and every parser runs inside it.
-thread_local FeatureCaps t_caps;
+FeatureCaps& SessionCaps() noexcept {
+    static thread_local FeatureCaps caps;
+    return caps;
+}
 
 bool IsIdentifier(std::string_view s) {
-    if (s.empty() || s.size() > t_caps.id_length) {
+    if (s.empty() || s.size() > SessionCaps().id_length) {
         return false;
     }
     return std::all_of(s.begin(), s.end(), [](unsigned char c) {
@@ -414,7 +417,7 @@ Candidate ReadFeature(const std::string& id, const Json& j) {
         f.state_bytes = U16(state.at("bytes"),
                             ctx + " state bytes",
                             0,
-                            static_cast<std::int64_t>(t_caps.state_bytes));
+                            static_cast<std::int64_t>(SessionCaps().state_bytes));
     }
     if (j.contains("residency")) {
         const std::string residency = Str(j.at("residency"), ctx + " residency");
@@ -500,8 +503,8 @@ Candidate ReadFeature(const std::string& id, const Json& j) {
             j.at("queries"), ctx + " queries", 0, static_cast<std::int64_t>(kMaxFeatureQueries));
     }
     if (j.contains("events")) {
-        f.events =
-            U16(j.at("events"), ctx + " events", 0, static_cast<std::int64_t>(t_caps.events));
+        f.events = U16(
+            j.at("events"), ctx + " events", 0, static_cast<std::int64_t>(SessionCaps().events));
     }
     if (j.contains("cost")) {
         const Json& cost = j.at("cost");
@@ -785,10 +788,10 @@ std::int32_t Millimetres(std::int32_t micrometres) {
 class CapsScope {
 public:
     explicit CapsScope(const FeatureCaps& caps) noexcept {
-        t_caps = caps;
+        SessionCaps() = caps;
     }
     ~CapsScope() {
-        t_caps = FeatureCaps{};
+        SessionCaps() = FeatureCaps{};
     }
     CapsScope(const CapsScope&) = delete;
     CapsScope& operator=(const CapsScope&) = delete;
