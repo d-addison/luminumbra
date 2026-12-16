@@ -997,6 +997,60 @@ WaterfallPass::PreparedGeometry Geometry(std::size_t sites) {
     return geometry;
 }
 
+TEST(WaterfallAdoption, DryUphillCellCannotFeedASheet) {
+    const auto params = Luminumbra::Test::SyntheticTerrainParams();
+    Luminumbra::Systems::SHIELD_WorldSystem world(nullptr, nullptr, params, 777);
+    Luminumbra::Systems::WaterSystem water(nullptr, &world);
+    const auto chunk = std::make_shared<Luminumbra::Chunk>(Luminumbra::IVec3(0));
+    water.InitializeGeneratedWater(*chunk);
+    ASSERT_TRUE(world.adopt_streamed_chunk(chunk));
+    Luminumbra::Rendering::WaterfallSite site;
+    site.crest = {0.0f, world.GetTerrainHeightAt(0, 0), 0.0f};
+    // The centre of the first cell is uphill of the surveyed lip.
+    std::fill(chunk->water_level_data.begin(), chunk->water_level_data.end(), site.crest.y + 0.4f);
+    std::fill(chunk->water_depth_mm.begin(), chunk->water_depth_mm.end(), 0);
+    EXPECT_FLOAT_EQ(Luminumbra::Rendering::LiveWaterFactorAt(world, site), 0.0f);
+    chunk->water_depth_mm.front() = 125;
+    EXPECT_FLOAT_EQ(Luminumbra::Rendering::LiveWaterFactorAt(world, site), 0.5f);
+}
+
+TEST(WaterfallAdoption, LandingAndPoolTrackGridArrivalMovementAndRemoval) {
+    UploadCapture capture;
+    WaterfallPass pass;
+    auto params = Luminumbra::Test::SyntheticTerrainParams();
+    Luminumbra::Systems::SHIELD_WorldSystem world(nullptr, nullptr, params, 777);
+    Luminumbra::Systems::WaterSystem water(nullptr, &world);
+    auto geometry = Geometry(1);
+    auto& site = geometry.sites.front();
+    const float bed = world.GetTerrainHeightAt(0.5f, 0.5f);
+    site.crest = {-3.5f, bed + 8.0f, 0.5f};
+    site.foot = {0.5f, bed + 2.0f, 0.5f};
+    site.terrain_anchors_known = 1;
+    const auto chunk = std::make_shared<Luminumbra::Chunk>(Luminumbra::IVec3(0));
+    water.InitializeGeneratedWater(*chunk);
+    ASSERT_TRUE(world.adopt_streamed_chunk(chunk));
+    pass.begin_adoption(std::move(geometry));
+    ASSERT_TRUE(pass.adopt_next(nullptr, {}));
+    const auto check = [&](float y) {
+        pass.update_liveness(world, nullptr);
+        EXPECT_FLOAT_EQ(pass.sheet_uniforms(0).foot_y, y);
+        EXPECT_FLOAT_EQ(pass.waterfall_sites()[0].foot.y, bed + 2.0f);
+        for (const auto vertex : {1u, 2u, 4u})
+            EXPECT_FLOAT_EQ(capture.received.at(vertex * 6 + 1), y);
+        for (std::size_t vertex = 6; vertex < 12; ++vertex)
+            EXPECT_FLOAT_EQ(capture.received.at(vertex * 6 + 1), y + 0.10f);
+    };
+    for (const int depth : {500, 1500, 0}) {
+        const float y = bed + static_cast<float>(depth) * 0.001f;
+        std::fill(chunk->water_depth_mm.begin(), chunk->water_depth_mm.end(), depth);
+        std::fill(chunk->water_level_data.begin(), chunk->water_level_data.end(), y);
+        check(y);
+    }
+    chunk->has_water_sim.store(false);
+    check(bed);
+    pass.destroy_geometry();
+}
+
 TEST(WaterfallAdoption, UploadIsBoundedAndRetainsEveryVertexInOrder) {
     UploadCapture capture;
     WaterfallPass pass;
@@ -1022,14 +1076,15 @@ TEST(WaterfallAdoption, UploadIsBoundedAndRetainsEveryVertexInOrder) {
     EXPECT_EQ(capture.deleted_arrays, 5u);
 }
 
-void ExpectSheetUniformsMatchUploadedTop(const WaterfallPass& pass,
-                                         std::size_t index,
-                                         float top_y) {
+void ExpectSheetUniformsMatchUpload(const WaterfallPass& pass,
+                                    std::size_t index,
+                                    float top_y,
+                                    float foot_y) {
     const auto uniforms = pass.sheet_uniforms(index);
     EXPECT_FLOAT_EQ(uniforms.crest_y, top_y);
     EXPECT_FLOAT_EQ(uniforms.crest_y, pass.sheet_diagnostic(index).top_y);
     EXPECT_NE(uniforms.crest_y, pass.waterfall_sites()[index].crest.y);
-    EXPECT_FLOAT_EQ(uniforms.foot_y, pass.waterfall_sites()[index].foot.y);
+    EXPECT_FLOAT_EQ(uniforms.foot_y, foot_y);
     EXPECT_FLOAT_EQ(uniforms.live_factor, pass.sheet_diagnostic(index).live_factor);
 }
 
@@ -1043,14 +1098,15 @@ void ExpectAdoptedSheetUniforms(const WaterfallPass& pass, const std::vector<flo
     const auto count = pass.waterfall_sites().size();
     ASSERT_EQ(vertices.size(), count * 72);
     for (std::size_t index = 0; index < count; ++index) {
-        ExpectSheetUniformsMatchUploadedTop(pass, index, vertices[index * 72 + 1]);
+        ExpectSheetUniformsMatchUpload(
+            pass, index, vertices[index * 72 + 1], vertices[index * 72 + 7]);
         EXPECT_FLOAT_EQ(pass.sheet_uniforms(index).live_factor, 0.0f);
     }
     ExpectMissingSheetUniforms(pass, count);
     ExpectMissingSheetUniforms(pass, std::numeric_limits<std::size_t>::max());
 }
 
-TEST(WaterfallAdoption, TopUpdatesBoundVisitsPreservePagesAndFollowGridTransitions) {
+TEST(WaterfallAdoption, HeightUpdatesBoundVisitsPreservePagesAndFollowGridTransitions) {
     UploadCapture capture;
     WaterfallPass pass;
     auto params = Luminumbra::Test::SyntheticTerrainParams();
@@ -1067,6 +1123,7 @@ TEST(WaterfallAdoption, TopUpdatesBoundVisitsPreservePagesAndFollowGridTransitio
     auto geometry = Geometry(kSiteCount);
     for (auto& site : geometry.sites) {
         site.crest = {0.5f, bed + 3.82f, 0.5f};
+        site.foot = site.crest;
     }
     auto expected = geometry.vertices;
     pass.begin_adoption(std::move(geometry));
@@ -1082,14 +1139,14 @@ TEST(WaterfallAdoption, TopUpdatesBoundVisitsPreservePagesAndFollowGridTransitio
         for (std::size_t frame = 0; frame < kUpdateFrames; ++frame) {
             const auto previous = capture.writes.size();
             pass.update_liveness(world, nullptr);
-            EXPECT_LE(capture.writes.size() - previous, 16u * 3u);
+            EXPECT_LE(capture.writes.size() - previous, 16u);
         }
-        EXPECT_EQ(capture.writes.size() - writes_before, kSiteCount * 3u);
+        EXPECT_EQ(capture.writes.size() - writes_before, kSiteCount);
         for (std::size_t index = 0; index < kSiteCount; ++index) {
             EXPECT_FLOAT_EQ(pass.sheet_diagnostic(index).top_y, target);
-            ExpectSheetUniformsMatchUploadedTop(pass, index, target);
-            for (const auto vertex : std::array<std::size_t, 3>{0, 3, 5}) {
-                expected[index * 72 + vertex * 6 + 1] = target;
+            ExpectSheetUniformsMatchUpload(pass, index, target, target);
+            for (std::size_t vertex = 0; vertex < 12; ++vertex) {
+                expected[index * 72 + vertex * 6 + 1] = target + (vertex >= 6 ? 0.10f : 0.0f);
             }
         }
         EXPECT_EQ(capture.received, expected); // Includes every foot, pool and normal component.
@@ -1119,7 +1176,7 @@ TEST(WaterfallAdoption, TopUpdatesBoundVisitsPreservePagesAndFollowGridTransitio
     std::fill(chunk->water_level_data.begin(), chunk->water_level_data.end(), bed - 1.0f);
     ASSERT_NO_FATAL_FAILURE(expect_updates(bed)); // Live surfaces below the bed clamp to it.
     chunk->has_water_sim.store(false);
-    ASSERT_NO_FATAL_FAILURE(expect_updates(bed)); // Losing a grid is still one state change.
+    // Losing a grid at the same height needs no new upload.
     ASSERT_NO_FATAL_FAILURE(expect_quiet());
     pass.destroy_geometry();
     EXPECT_FLOAT_EQ(pass.sheet_diagnostic(0).top_y, 0.0f);
@@ -1130,8 +1187,9 @@ TEST(WaterfallAdoption, TopUpdatesBoundVisitsPreservePagesAndFollowGridTransitio
     EXPECT_TRUE(pass.adopt_next(nullptr, {}));
     auto supported_geometry = Geometry(1);
     supported_geometry.sites[0].crest = {0.5f, bed + 3.82f, 0.5f};
-    for (const auto vertex : std::array<std::size_t, 3>{0, 3, 5}) {
-        supported_geometry.vertices[vertex * 6 + 1] = bed;
+    supported_geometry.sites[0].foot = supported_geometry.sites[0].crest;
+    for (std::size_t vertex = 0; vertex < 12; ++vertex) {
+        supported_geometry.vertices[vertex * 6 + 1] = bed + (vertex >= 6 ? 0.10f : 0.0f);
     }
     pass.begin_adoption(std::move(supported_geometry));
     ASSERT_TRUE(pass.adopt_next(nullptr, {}));
@@ -1628,6 +1686,33 @@ protected:
     UploadCapture capture;
     ParticlePass particles;
 };
+
+TEST_F(WaterfallLiveness, SprayFollowsThePoolWithoutMovingAuthoredDescriptors) {
+    WaterfallPass pass;
+    const auto params = Luminumbra::Test::SyntheticTerrainParams();
+    Luminumbra::Systems::SHIELD_WorldSystem world(nullptr, nullptr, params, 777);
+    const float bed = world.GetTerrainHeightAt(0.5f, 0.5f);
+    auto geometry = Geometry(1);
+    auto& site = geometry.sites[0];
+    site.crest = {-3.5f, bed + 12.0f, 0.5f};
+    site.foot = {0.5f, bed + 4.0f, 0.5f};
+    site.drop_height = 8.0f;
+    pass.begin_adoption(std::move(geometry));
+    ASSERT_TRUE(pass.adopt_next(&particles, std::filesystem::path(LUMINUMBRA_SOURCE_ROOT)));
+    particles.rebuild_emitter_descriptors(123, 0);
+    const auto hash = particles.emitter_descriptor_hash();
+    pass.update_liveness(world, &particles);
+    particles.update(0.05f);
+    const auto states = particles.live_particle_states();
+    ASSERT_FALSE(states.empty());
+    for (const auto& state : states) {
+        // The authored one-metre plume starts at the pool, with one step of motion.
+        EXPECT_NEAR(state.pos.y, bed + 0.5f, 1.0f);
+    }
+    particles.rebuild_emitter_descriptors(123, 0);
+    EXPECT_EQ(particles.emitter_descriptor_hash(), hash);
+    pass.destroy_geometry();
+}
 
 TEST_F(WaterfallLiveness, SprayUsesSiteFactorsAndRetiredParticlesFinishTheirLifetime) {
     ASSERT_NE(particles.add_waterfall_spray(spray, glm::vec3(0), 8, 4, 1),

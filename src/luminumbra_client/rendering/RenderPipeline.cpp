@@ -5536,44 +5536,26 @@ void RenderPipeline::manage_mesh_gpu_resources(const std::vector<ChunkMeshSnapsh
     constexpr u32 inactive_ttl = Water ? 30 : 15;
     auto& resource_frame = Water ? m_water_resource_frame : m_terrain_resource_frame;
     resource_frame = NextRenderFrameStamp(resource_frame, records);
-    for (const auto& chunk : chunks) {
-        // Water-only owners keep their water record alive, but terrain activity
-        // ends with its geometry. Retain the independent inactivity grace periods.
-        if (Water || chunk.has_terrain_mesh()) {
-            const auto found = records.find(chunk.id);
-            if (found != records.end()) {
-                found->second.last_seen_frame = resource_frame;
-            }
-        }
-    }
-    auto& expired = m_expired_scratch;
-    expired.clear();
-    for (auto& [id, data] : records) {
-        if (data.last_seen_frame == resource_frame)
-            data.frames_since_inactive = 0;
-        else {
-            if constexpr (!Water) {
-                m_near_terrain_refinement.forget(id);
-            }
-            if (++data.frames_since_inactive > inactive_ttl) {
-                expired.push_back(id);
-            }
-        }
-    }
-    for (const auto id : expired) {
-        if constexpr (Water)
-            unload_water_resources(id);
-        else
-            unload_chunk_resources(id);
-    }
-
     auto& candidates = m_upload_candidate_scratch;
     candidates.clear();
     // Metadata only: each visible chunk enters at most one of these queues.
     auto& refinement_candidates = m_refinement_candidate_scratch;
     refinement_candidates.clear();
     std::size_t invalid_payloads = 0;
+    // Stamp activity during candidate discovery. Each lane visits a snapshot
+    // once and shares its record lookup, including invalid water metadata.
     for (const auto& chunk : chunks) {
+        const auto found = records.find(chunk.id);
+        const bool active = Water || chunk.has_terrain_mesh();
+        if (found != records.end()) {
+            if (active) {
+                found->second.last_seen_frame = resource_frame;
+            } else if (found->second.frames_since_inactive >= inactive_ttl) {
+                // A water-only owner can outlive its terrain. The retirement
+                // below already owns this record, including any refinement.
+                continue;
+            }
+        }
         if constexpr (Water) {
             if (!chunk.water_metadata_valid ||
                 ((chunk.water_vertex_count == 0) != (chunk.water_index_count == 0))) {
@@ -5588,7 +5570,6 @@ void RenderPipeline::manage_mesh_gpu_resources(const std::vector<ChunkMeshSnapsh
             static_cast<float>(chunk.coords.z * CHUNK_SIZE_Z) + CHUNK_SIZE_Z * 0.5f);
         const auto delta = center - camera.Position;
         const float distance = glm::dot(delta, delta);
-        const auto found = records.find(chunk.id);
         bool refinement_requested = false;
         bool refinement_changed = false;
         if constexpr (!Water) {
@@ -5655,6 +5636,28 @@ void RenderPipeline::manage_mesh_gpu_resources(const std::vector<ChunkMeshSnapsh
              bytes,
              refinement_only});
     }
+
+    auto& expired = m_expired_scratch;
+    expired.clear();
+    for (auto& [id, data] : records) {
+        if (data.last_seen_frame == resource_frame)
+            data.frames_since_inactive = 0;
+        else {
+            if constexpr (!Water) {
+                m_near_terrain_refinement.forget(id);
+            }
+            if (++data.frames_since_inactive > inactive_ttl) {
+                expired.push_back(id);
+            }
+        }
+    }
+    for (const auto id : expired) {
+        if constexpr (Water)
+            unload_water_resources(id);
+        else
+            unload_chunk_resources(id);
+    }
+
     (Water ? stats.water_upload_candidates : stats.terrain_upload_candidates) =
         candidates.size() + refinement_candidates.size() + invalid_payloads;
     if (!candidates.empty() || !refinement_candidates.empty()) {

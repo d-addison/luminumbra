@@ -67,8 +67,8 @@ class UploadBudgetWiring(unittest.TestCase):
         for field in ("crest", "foot", "sheet_draws", "frame_sheet_draws", "live_factor",
                       "session_ticked", "finite_hydrology", "crest_grid", "generated_depth_m"):
             self.assertIn('"' + field + '"', survey)
-        self.assertIn('{"session_ticked", false}', survey)
-        self.assertIn("session was not ticked", survey)
+        self.assertIn('{"session_ticked", true}', survey)
+        self.assertNotIn("session was not ticked", survey)
         self.assertIn("SceneSurveyWaterfall {}", survey)
         self.assertLess(survey.index("if (!settle_uploads("),
                         survey.index("pipeline.waterfall_sheet_diagnostic(site_index)"))
@@ -106,10 +106,16 @@ class UploadBudgetWiring(unittest.TestCase):
                           "SceneSurveyWaterfall {}", "ScanFrame("):
             self.assertLess(target.index(guard) + len(guard), target.index(operation), operation)
 
-    def test_waterfall_survey_depth_probe_labels_the_unticked_session(self):
+    def test_survey_ticks_at_the_feature_once_before_presentation_and_samples_local_cells(self):
         survey = read(RENDERING / "SceneSurvey.cpp")
-        self.assertEqual(survey.count("session was not ticked"), 1)
-        self.assertIn('{"session_ticked", false}', survey)
+        target = compact(body(survey, "for (const SurveyTarget& t : targets)"))
+        self.assertEqual(target.count("AdvanceSurveyWater("), 1)
+        self.assertIn("if (!AdvanceSurveyWater(session, ", target)
+        self.assertLess(target.index("AdvanceSurveyWater("), target.index("pipeline.render_frame("))
+        self.assertNotIn("TickSimulation(", target)
+        for field in ("depth_mm", "upstream_mm", "downstream_mm", "foot_mm", "session_ticks"):
+            self.assertIn('"' + field + '"', target)
+        self.assertNotIn("debug_max_water_depth_mm", target)
 
     def test_waterfall_submission_counters_cover_shipping_and_capture(self):
         source = read(RENDERING / "passes/WaterfallPass.cpp")
@@ -247,8 +253,8 @@ class UploadBudgetWiring(unittest.TestCase):
         self.assertIn("if (site.terrain_anchors_known == 1)", live)
         self.assertIn("for (const auto& anchor : site.terrain_anchors)", live)
         self.assertIn(guard, live)
-        self.assertLess(live.index(guard), live.index("debug_water_grid_at("))
-        self.assertNotIn("GetTerrainHeightAt(", live[:live.index("debug_water_grid_at(")])
+        self.assertLess(live.index(guard), live.index("LiveWaterCellAt("))
+        self.assertNotIn("GetTerrainHeightAt(", live[:live.index("LiveWaterCellAt(")])
         detect_source = read(ROOT / "src/luminumbra_common/world/WaterfallSites.cpp")
         detect = compact(body(detect_source, "std::vector<WaterfallSite> DetectWaterfalls("))
         self.assertIn("site.terrain_anchors = std::array{", detect)
@@ -273,7 +279,7 @@ class UploadBudgetWiring(unittest.TestCase):
         self.assertEqual(source.count("Rendering::LiveWaterFactorAt("), 1)
         self.assertIn("for (std::size_t i = 0; i < m_sheet_sites.size(); ++i)", update)
         self.assertIn("m_live_factors[i] = std::isfinite(live) ? std::clamp(live, 0.0f, 1.0f) : 0.0f;", update)
-        self.assertIn("particle_pass->set_waterfall_live_factors(m_live_factors);", update)
+        self.assertIn("particle_pass->set_waterfall_live_factors(m_live_factors, offsets);", update)
         for allocation in ("push_back", "resize", "reserve", "assign", "new "):
             self.assertNotIn(allocation, update)
         prepare = body(self.pipeline, "void RenderPipeline::prepare_frame(")
@@ -295,6 +301,8 @@ class UploadBudgetWiring(unittest.TestCase):
         self.assertNotIn("m_particles", scale)
         spawn = compact(body(particles, "void ParticlePass::spawn_from_emitter("))
         self.assertIn("emitter.data.spawn_rate * emitter.spawn_scale", spawn)
+        self.assertIn("origin.y += emitter.landing_offset_y;", spawn)
+        self.assertIn("sheet_uniforms(i).foot_y - m_sheet_sites[i].foot.y", update)
 
     def test_waterfall_roar_consumes_live_selection_gain_and_repositions_on_handoff(self):
         audio = read(ROOT / "src/luminumbra_client/app/FrameAudio.cpp")
@@ -495,14 +503,28 @@ class UploadBudgetWiring(unittest.TestCase):
                               dict(terrain_mesh_required=required, has_active_mesh=active))
                 self.assertEqual(actual, required and not active)
 
+    def test_upload_activity_and_candidates_share_one_inventory_visit_per_lane(self):
+        manage = body(self.pipeline, "void RenderPipeline::manage_mesh_gpu_resources(")
+        loop = "for (const auto& chunk : chunks)"
+        self.assertEqual(manage.count(loop), 1)
+        visit = compact(body(manage, loop))
+        self.assertEqual(visit.count("records.find(chunk.id)"), 1)
+        self.assertLess(visit.index("last_seen_frame = resource_frame"),
+                        visit.index("!chunk.water_metadata_valid"))
+        self.assertLess(visit.index("frames_since_inactive >= inactive_ttl"),
+                        visit.index("m_near_terrain_refinement.observe("))
+        self.assertIn("destination.push_back(", visit)
+        self.assertLess(manage.index("for (const auto id : expired)"),
+                        manage.index("refresh_uploads("))
+
     def test_water_only_activity_retires_terrain_allocation_and_ground_support(self):
         manage = body(self.pipeline, "void RenderPipeline::manage_mesh_gpu_resources(")
         activity = compact(body(manage, "for (const auto& chunk : chunks)"))
         self.assertEqual(activity.count("found->second.last_seen_frame = resource_frame;"), 1)
         # Evaluate the actual admission condition for both template instantiations.
         # The old unconditional insert must fail on a water-only terrain record.
-        match = re.search(r"if \((.*?)\) \{ const auto found = records.find\(chunk.id\);", activity)
-        condition = match.group(1) if match else "True"
+        self.assertIn("if (active) { found->second.last_seen_frame = resource_frame;", activity)
+        condition = re.search(r"const bool active = (.*?);", activity).group(1)
         condition = condition.replace("chunk.has_terrain_mesh()", "terrain")
         condition = condition.replace("||", " or ").replace("&&", " and ")
         for water in (False, True):

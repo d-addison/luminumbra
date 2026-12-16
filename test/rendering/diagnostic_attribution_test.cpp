@@ -3900,12 +3900,11 @@ TEST(WaterfallSurvey, BakedEndpointsAreaFacingAndDiagnosticIndicesStayTogether) 
         EXPECT_NEAR(top.x, site.crest.x, 0.001f);
         EXPECT_NEAR(top.z, site.crest.z, 0.001f);
         EXPECT_FLOAT_EQ(top.y, world.GetTerrainHeightAt(site.crest.x, site.crest.z));
-        EXPECT_NEAR(glm::length(bottom - site.foot), 0.0f, 0.001f);
-        // A fall landing in a lake or the sea ends at that water surface.
-        EXPECT_NEAR(bottom.y,
-                    std::max(world.GetTerrainHeightAt(site.foot.x, site.foot.z),
-                             world.WaterLevelAt(site.foot.x, site.foot.z)),
-                    0.001f);
+        EXPECT_NEAR(bottom.x, site.foot.x, 0.001f);
+        EXPECT_NEAR(bottom.z, site.foot.z, 0.001f);
+        // Neither end can float at the generated level before a live grid arrives.
+        EXPECT_NEAR(bottom.y, world.GetTerrainHeightAt(site.foot.x, site.foot.z), 0.001f);
+        EXPECT_NEAR(vertex(6).y, bottom.y + 0.10f, 0.001f);
         const auto triangle_normal = glm::cross(vertex(1) - vertex(0), vertex(2) - vertex(0));
         EXPECT_GT(glm::length(triangle_normal), 0.0f);
         EXPECT_GT(glm::dot(triangle_normal, glm::vec3(site.flow_dir.x, 0, site.flow_dir.y)), 0.0f);
@@ -3944,15 +3943,17 @@ TEST(WaterfallSurvey, BakedEndpointsAreaFacingAndDiagnosticIndicesStayTogether) 
 
 TEST(WaterfallSurvey, TopUpdateAndDefectDiagnosticsStayOutsideDrawSubmission) {
     const auto source = Read("src/luminumbra_client/rendering/passes/WaterfallPass.cpp");
-    Contains(Body(source, "void WaterfallPass::update_liveness("), "update_sheet_tops(world);");
-    Contains(Body(source, "void WaterfallPass::destroy_geometry()"), "m_sheet_tops.clear();");
-    const auto update = Body(source, "void WaterfallPass::update_sheet_tops(");
+    Contains(Body(source, "void WaterfallPass::update_liveness("), "update_sheet_heights(world);");
+    Contains(Body(source, "void WaterfallPass::destroy_geometry()"), "m_sheet_grids.clear();");
+    const auto update = Body(source, "void WaterfallPass::update_sheet_heights(");
     Contains(update, "std::min(std::size_t{16}, m_sheet_sites.size())");
-    Contains(update, "std::abs(top_y - state.y) > 0.05f");
-    Contains(update, "state.grid_present != grid_present");
+    Contains(update, "std::abs(height - previous) > 0.05f");
+    Contains(update, "*grid != cell.has_value()");
     Contains(update, "std::array<std::size_t, 3>{0, 3, 5}");
+    Contains(update, "std::array<std::size_t, 3>{1, 2, 4}");
+    Contains(update, "foot_y + kPoolLift");
     Contains(update, "glBufferSubData(");
-    EXPECT_EQ(Body(source, "void WaterfallPass::execute(").find("update_sheet_tops"),
+    EXPECT_EQ(Body(source, "void WaterfallPass::execute(").find("update_sheet_heights"),
               std::string::npos);
     const auto draw = Body(source, "void WaterfallPass::execute(");
     Contains(draw, "const auto uniforms = sheet_uniforms(i);");

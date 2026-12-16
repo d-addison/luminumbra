@@ -329,6 +329,9 @@ add_test(NAME MovingResidencyContract
 set_tests_properties(MovingResidencyContract PROPERTIES LABELS "streaming")
 
 add_executable(creature_continuation_test common/CreatureContinuation_test.cpp
+    common/CreatureCoarse_test.cpp
+    common/RegionRng_test.cpp
+    ai/creature_region_gates_test.cpp
     common/DistantAdmission_test.cpp
     common/DistantPolicy_test.cpp)
 target_include_directories(creature_continuation_test PRIVATE ../src)
@@ -1437,6 +1440,7 @@ endif()
 add_executable(particle_determinism_test
     rendering/particle_determinism_test.cpp
     rendering/waterfall_adoption_test.cpp
+    rendering/WaterfallSurvey_test.cpp
 )
 
 add_executable(far_lod_worker_test
