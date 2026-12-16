@@ -35,7 +35,7 @@ struct Approach {
     TraversalTag tag;
     Vec3i grip;
     Vec3i outward;
-    Vec3i far;
+    Vec3i far_face;
     std::int64_t distance2;
     TraversalAdmission result;
 };
@@ -86,7 +86,7 @@ bool ApproachOf(const TraversalView& view,
     result.rail = face + RotateYaw(rotation, {0, 0, inset});
     result.rail.y = feet.y;
     // Vault beyond the far face. A mantle or top exit lands inside the top.
-    out.far = center + RotateYaw(rotation, {0, 0, -it->half_mm.z - inset});
+    out.far_face = center + RotateYaw(rotation, {0, 0, -it->half_mm.z - inset});
     result.landing = center + RotateYaw(rotation, {0, 0, it->half_mm.z - inset});
     result.landing.y = result.top + kTraversalGap;
     return true;
@@ -244,7 +244,7 @@ TraversalAdmission Inspect(const TraversalView& view,
     if (result.action == Traversal::None)
         result.action = Traversal::Ladder;
     if (result.action == Traversal::Vault)
-        result.landing = approach.far;
+        result.landing = approach.far_face;
     if (result.action == Traversal::Ladder && approach.distance2 > kRailApproach * kRailApproach)
         return {.reason = RouteReason::Reach};
     if (!active && Dot(feet - approach.grip, approach.outward) <= 0)
