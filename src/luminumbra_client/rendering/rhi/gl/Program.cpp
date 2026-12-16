@@ -8,6 +8,7 @@
 #include "ProgramBinaryCache.h"
 #include "ResourceTable.h"
 #include "ShaderReflection.h"
+#include "UiProgram.h"
 #include "app/FrameAttribution.h"
 #include "core/Log.h"
 #include "core/Profiler.h"
@@ -263,6 +264,13 @@ int Program::parameter_location(const char* name) const {
 u32 Gl::program_name(ProgramHandle program) {
     const auto* linked = registry().find(program);
     return linked ? linked->native.name : 0;
+}
+
+Program Gl::adopt_ui_program(AttributedGl::Program program) {
+    auto linked = std::make_unique<LinkedProgram>();
+    linked->native = program;
+    // UI programs are outside scene replay. Retain the same first-use state.
+    return registry().adopt(std::move(linked));
 }
 
 Program Program::graphics(const GraphicsProgramDesc& desc, std::string& diagnostic) {

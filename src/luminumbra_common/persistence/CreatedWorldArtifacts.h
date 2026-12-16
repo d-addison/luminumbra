@@ -505,7 +505,12 @@ public:
     void bind_existing_root(const std::filesystem::path& path,
                             const std::array<std::uint64_t, 3>& expected_identity) {
         bind_existing_root(path);
-        const auto& bound = *m_artifacts[0].identity;
+        const auto& identity = m_artifacts[0].identity;
+        if (!identity) {
+            release();
+            throw std::runtime_error("Could not identify the bound save directory.");
+        }
+        const auto& bound = *identity;
 #if defined(_WIN32)
         const std::array<std::uint64_t, 3> actual{bound.volume, bound.file_high, bound.file_low};
 #else

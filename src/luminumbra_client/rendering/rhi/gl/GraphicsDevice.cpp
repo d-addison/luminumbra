@@ -526,6 +526,30 @@ private:
         std::visit([&](auto state) { encode(command, resolved, state); }, command.state);
         return true;
     }
+    bool draw_ui(const UiDraw& d) override {
+        using Gl::Resources;
+        const auto vao = Resources::name(d.resources, d.geometry);
+        const auto target = Resources::name(d.resources, d.target);
+        const auto image = Resources::sampled_name(d.resources, d.image, ViewDimension::Image2D);
+        const auto mask = Resources::sampled_name(d.resources, d.mask, ViewDimension::Image2D);
+        if (!Gl::program_name(d.program) || !vao || d.index_count <= 0 ||
+            (d.window ? static_cast<bool>(d.target) : !target) || (d.image && !image) ||
+            (d.mask && (!mask || !image)))
+            return false;
+        if (mask) {
+            glActiveTexture(GL_TEXTURE1);
+            glBindTexture(GL_TEXTURE_2D, mask);
+            glActiveTexture(GL_TEXTURE0);
+        }
+        if (!d.keep_image)
+            glBindTexture(GL_TEXTURE_2D, image);
+        glBindVertexArray(vao);
+        AttributedGl::Submit(
+            glDrawElements, GLenum{GL_TRIANGLES}, d.index_count, GLenum{GL_UNSIGNED_INT}, nullptr);
+        glBindVertexArray(0);
+        glBindTexture(GL_TEXTURE_2D, 0);
+        return true;
+    }
     bool present(const Blit& b) override {
         if (!bind_blit(b))
             return false;

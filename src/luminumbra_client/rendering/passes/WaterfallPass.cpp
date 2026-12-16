@@ -6,6 +6,7 @@
 #include "rendering/AttributedGl.h"
 
 #include "ParticlePass.h"
+#include "PassDepthState.h"
 #include "PassGlHelpers.h"
 #include "core/Log.h"
 #include "rendering/Camera.h"
@@ -30,9 +31,12 @@ enum SheetUniform : std::size_t {
     kSheetLiveFactor,
     kSheetCrestY,
     kSheetFootY,
+    kSheetFrame,
+    kSheetExtent,
 };
-constexpr std::array<const char*, 3> kSheetUniformNames{"u_live_factor", "u_crest_y", "u_foot_y"};
-static_assert(kSheetFootY + 1 == kSheetUniformNames.size());
+constexpr std::array<const char*, 5> kSheetUniformNames{
+    "u_live_factor", "u_crest_y", "u_foot_y", "u_sheet_frame", "u_sheet_extent"};
+static_assert(kSheetExtent + 1 == kSheetUniformNames.size());
 
 // GL query handed to ResolvePassUniformLocations.
 GLint QueryUniformLocation(std::uint32_t program, const char* name) {
@@ -260,7 +264,7 @@ void WaterfallPass::execute(const RenderContext& ctx) {
         draw_shader->setVec3("u_scene_light", glm::vec3(waterfall_scene_lit));
         // Per-segment locations: cached on the pass for the shipping shader, call-local for
         // a diagnostic variant. A reload bumps the program generation and re-resolves them.
-        PassUniformLocations<3> diagnostic_sheet_locations;
+        PassUniformLocations<5> diagnostic_sheet_locations;
         const auto& sheet_loc = ResolvePassUniformLocations(
             draw_shader == m_shader.get() ? m_sheet_locations : diagnostic_sheet_locations,
             *draw_shader,
@@ -269,9 +273,10 @@ void WaterfallPass::execute(const RenderContext& ctx) {
 
         glEnable(GL_BLEND);
         glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-        glDepthFunc(GL_GREATER);
-        glEnable(GL_DEPTH_TEST); // self-sufficient: don't rely on the water pass leaving it on
-        glDepthMask(GL_FALSE);   // translucent veil: don't occlude
+        // Self-sufficient: don't rely on the water pass leaving the test on. The veil is
+        // translucent, so it writes no depth.
+        PassDepthState{.function = GL_GREATER, .write_mask = GL_FALSE, .test_enabled = GL_TRUE}
+            .Restore();
         glDisable(GL_CULL_FACE); // double-sided sheet
         // The sheet hugs the cliff face the river carved (same surface WaterPass/terrain
         // draws), so pull it slightly toward the camera in depth to avoid z-fighting /
@@ -295,6 +300,8 @@ void WaterfallPass::execute(const RenderContext& ctx) {
             glUniform1f(sheet_loc[kSheetLiveFactor], live);
             glUniform1f(sheet_loc[kSheetCrestY], uniforms.crest_y);
             glUniform1f(sheet_loc[kSheetFootY], uniforms.foot_y);
+            glUniform4fv(sheet_loc[kSheetFrame], 1, &uniforms.frame.x);
+            glUniform3fv(sheet_loc[kSheetExtent], 1, &uniforms.extent.x);
             if (auto* capture = GBufferDiagnosticCapture::Current()) {
                 // Separate the original six-vertex sheet and pool ranges in capture
                 // so pool-only coverage cannot certify a visible falling sheet.
@@ -335,16 +342,13 @@ void WaterfallPass::execute(const RenderContext& ctx) {
         glBindVertexArray(0);
 
         // Restore GL state: depth writes on, cull/blend/depth-test/poly-offset as they were.
-        glDepthMask(GL_TRUE);
+        PassDepthState{.function = GL_GREATER, .write_mask = GL_TRUE, .test_enabled = depth_was}
+            .Restore();
         glPolygonOffset(0.0f, 0.0f);
         if (poly_off_was)
             glEnable(GL_POLYGON_OFFSET_FILL);
         else
             glDisable(GL_POLYGON_OFFSET_FILL);
-        if (depth_was)
-            glEnable(GL_DEPTH_TEST);
-        else
-            glDisable(GL_DEPTH_TEST);
         if (cull_was)
             glEnable(GL_CULL_FACE);
         else
@@ -390,27 +394,18 @@ WaterfallPass::build_geometry(const Systems::SHIELD_WorldSystem& world) {
     // "connect to water" fix — the pool reads as roiling foam because the shader's fall_t≈1 there).
     verts.reserve(sites.size() * kFloatsPerSite);
 
-    constexpr float kMinWidth = 2.0f; // a sane minimum sheet width (m)
-    constexpr float kMinRun = 0.5f;   // ensure the foot is advanced downstream
     const glm::vec3 up(0.0f, 1.0f, 0.0f);
 
     for (const WaterfallSite& s : sites) {
-        // Downhill flow azimuth in XZ. Guard div-by-zero on normalize (fallback +X).
-        glm::vec2 flow2 = s.flow_dir;
-        float flow_len = std::sqrt(flow2.x * flow2.x + flow2.y * flow2.y);
-        if (flow_len > 1e-5f) {
-            flow2 /= flow_len;
-        } else {
-            flow2 = glm::vec2(1.0f, 0.0f);
-        }
-        const glm::vec3 flow_dir(flow2.x, 0.0f, flow2.y);
+        // The same frame execute hands to the shader for the edge and pool shaping.
+        const WaterfallSheetFrame frame = ComputeWaterfallSheetFrame(s);
+        const glm::vec3 flow_dir(frame.flow.x, 0.0f, frame.flow.y);
         // Cross-flow axis (the sheet's horizontal width direction): perpendicular
         // to flow in XZ. cross(up, flow_dir) is unit (both unit + orthogonal).
         const glm::vec3 cross_axis = glm::cross(up, flow_dir);
 
-        const float width = std::max(s.width, kMinWidth);
-        const float half_w = width * 0.5f;
-        const float run = std::max(s.run_length, kMinRun);
+        const float half_w = frame.half_width;
+        const float run = frame.run;
 
         // Lip (top) at the crest XZ; foot (bottom) advanced downstream by the run.
         // Both ends follow the bed until the respective live grid arrives.
@@ -453,7 +448,7 @@ WaterfallPass::build_geometry(const Systems::SHIELD_WorldSystem& world) {
         // (visually connects sheet -> pool). Centred at the foot, sized ~1.6x the sheet width,
         // facing UP; at y≈foot the shader's fall_t≈1 -> roiling plunge foam, so it reads as a pool.
         n = up; // these 6 verts face up (overrides the sheet's horizontal normal in push_vert)
-        const float pool_half = std::max(half_w * 1.6f, 2.0f);
+        const float pool_half = frame.pool_half;
         const glm::vec3 pc(bot_center.x, bot_y + kPoolLift, bot_center.z);
         const glm::vec3 pa = cross_axis * pool_half; // width axis
         const glm::vec3 pb = flow_dir * pool_half;   // downstream axis

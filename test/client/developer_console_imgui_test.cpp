@@ -3,6 +3,8 @@
 #include "debug/widgets/DeveloperWidgetUi.h"
 #include "debug/widgets/PassiveDeveloperWidgets.h"
 #include "debug/widgets/RenderControlWidgets.h"
+#include "rendering/passes/DebugViewPass.h"
+#include "rendering/rhi/ImGuiBackend.h"
 
 #include <gtest/gtest.h>
 #include <imgui.h>
@@ -445,6 +447,22 @@ TEST_F(UiFixture, PanelGeometryRestoresFromUserLayoutAndIgnoresImGuiIni) {
     std::size_t ini_size = 0;
     const std::string ini = ImGui::SaveIniSettingsToMemory(&ini_size);
     EXPECT_EQ(ini.find("render.shaders"), std::string::npos);
+}
+
+TEST(DeveloperConsoleUi, InspectorBorrowsTheCurrentSnapshotAndZoomIndependently) {
+    namespace Backend = Luminumbra::Rendering::Rhi::ImGuiBackend;
+    auto& control = Luminumbra::Rendering::DebugViewPass::controls();
+    const auto snapshot = control.image_texture;
+    const auto zoom = control.zoom_texture;
+    control.image_texture = 17;
+    control.zoom_texture = 31;
+    EXPECT_EQ(Backend::inspector_image(Backend::Inspector::Snapshot).GetTexID(), 17u);
+    EXPECT_EQ(Backend::inspector_image(Backend::Inspector::Zoom).GetTexID(), 31u);
+    control.image_texture = 0;
+    EXPECT_EQ(Backend::inspector_image(Backend::Inspector::Snapshot).GetTexID(), 0u);
+    EXPECT_EQ(Backend::inspector_image(Backend::Inspector::Zoom).GetTexID(), 31u);
+    control.image_texture = snapshot;
+    control.zoom_texture = zoom;
 }
 
 TEST(DeveloperConsoleUi, ScopedContextRestoresPreviousContext) {

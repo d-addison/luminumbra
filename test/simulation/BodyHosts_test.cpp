@@ -316,7 +316,9 @@ void ExpectOneWriterTicks(Rig& rig, SessionMode mode, std::uint64_t ticks) {
         // Each body's frozen slot carries the published anchor.
         for (const auto& publication : step.published) {
             const auto motion = session.BodyParticipantMotion(publication.key);
-            ASSERT_TRUE(motion.has_value());
+            if (!motion.has_value()) {
+                FAIL() << "the body has no frozen motion slot";
+            }
             ExpectNear(motion->position, FromMillimetres(publication.anchor_mm));
         }
         if (!creatures) {
@@ -521,7 +523,9 @@ TEST(BodyTickOwnership, HostsRunnerMirrorsPublishedBodiesIntoItsAvatars) {
     EXPECT_EQ(session.BodyTrace().refused_steps, 0u);
     for (std::uint32_t slot = 0; slot < 2; ++slot) {
         const auto motion = session.BodyParticipantMotion(Key(body::BodyKind::Avatar, slot + 1));
-        ASSERT_TRUE(motion.has_value());
+        if (!motion.has_value()) {
+            FAIL() << "the body has no frozen motion slot";
+        }
         EXPECT_EQ(Bits(runner.Avatars()[slot].position), Bits(motion->position));
         EXPECT_EQ(Bits(runner.Avatars()[slot].velocity), Bits(motion->velocity));
     }

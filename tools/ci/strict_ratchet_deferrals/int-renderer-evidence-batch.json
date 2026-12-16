@@ -1,0 +1,5 @@
+{
+  "schema": 1,
+  "selection": "3f4e8c2fbc7861037d3f99b2b2c322f861e5bef75b4c94e0b05a94fc67347c3c",
+  "reason": "The batch touches shared client headers, which select 240 compiler-unit pairs. The first 38 in path order passed the strict flags in CI. The other pairs beyond CI's per-run limit are not analyzed under those flags. The batch was built in full before the last merge of devel."
+}

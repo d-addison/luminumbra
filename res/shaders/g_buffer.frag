@@ -499,6 +499,12 @@ void terrainSurface(uint materialId, vec3 worldPos, vec3 dx, vec3 dy, vec3 surfa
     // the map array is unavailable.
     float baseRoughness = (u_terrainRoughnessValid == 1)
         ? triplanar_roughness(worldPos, weights, texLayer, scale, dx, dy): roughness;
+    // Grass and dry soil are matte. The Grass003 plate is a glossy wet-blade
+    // photo (median 0.29, three quarters of its texels under the 0.35 floor),
+    // so sunlit grass slopes rendered as white GGX blotches over the dark
+    // albedo. Their authored roughness (materials.json) is the floor; the plate
+    // only adds variation above it.
+    if (materialId == 2u || materialId == 3u) baseRoughness = max(baseRoughness, roughness);
 
     if (materialId == 4u) {
         // A finer, incommensurate scale breaks the plate's short repeat.

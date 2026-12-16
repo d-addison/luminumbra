@@ -246,11 +246,13 @@ class WaterMeshContract(unittest.TestCase):
         self.assertRegex(self.sampler, r"if \(std::isfinite\(level\) && standing\) \{ "
                          r"contributors\[contributor_count\+\+\] = \{level, 1.0f\}; \}")
         # Clustering depends only on the footprint, so every quad at a corner agrees.
-        self.assertIn("contributors[end].level - cluster_min <= 2.0f * kMaxWaterCornerBandM",
+        self.assertIn("contributors[end].level - cluster_min <= kMaxWaterWeldStepM",
                       self.sampler)
         self.assertIn("std::clamp(height, lower, upper)", self.sampler)
         self.assertIn("float reference_surface,", self.sampler)
         self.assertIn("constexpr float kMaxWaterCornerBandM = 0.5f;", self.mesh)
+        # Steps a river takes down a slope stay welded; taller falls stay hard steps.
+        self.assertIn("constexpr float kMaxWaterWeldStepM = 3.0f;", self.mesh)
         calls = re.findall(r"SampleChunkWaterLevel\(([^;]+)\);", self.producer)
         self.assertEqual(len(calls), 4)
         for call in calls:
@@ -305,7 +307,8 @@ class WaterMeshContract(unittest.TestCase):
     def test_native_and_source_regressions_are_registered(self):
         native = source("test/shield/async_water_meshing_test.cpp")
         for name in ("DryBedsCannotPullStandingWaterOntoBanksOrIntoExcavations",
-                     "WetNeighboursOutsideTheSurfaceBandAreNotBlendedIntoCorners",
+                     "WetNeighboursBeyondTheWeldStepAreNotBlendedIntoCorners",
+                     "RiverSteppingDownASlopeStaysOneWatertightSheet",
                      "NonFiniteNeighboursCannotRemoveFiniteSurfaceQuads",
                      "WetGradientsAndIncompleteDepthGridsKeepBilinearHeights",
                      "MultiLevelGradientsShareOneHeightPerCorner",

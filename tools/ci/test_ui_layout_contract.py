@@ -44,7 +44,7 @@ class UiLayoutContract(unittest.TestCase):
         client = source("src/luminumbra_client/main_client.cpp")
         stages = [client.index(token) for token in (
             "ImGui::NewFrame();", "RenderMenuScreens(g_app,", "ImGui::Render();",
-            "ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());")]
+            "ImGuiBackend::render(ImGui::GetDrawData());")]
         self.assertEqual(stages, sorted(stages))
         self.assertEqual(client.count("RenderMenuScreens(g_app,"), 1)
         self.assertNotIn("UI::CollectUiLayout(", client)

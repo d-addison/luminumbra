@@ -88,44 +88,90 @@ def heatmap(report):
             png_chunk(b"IDAT", data) + png_chunk(b"IEND", b""))
 
 
-def write_captures(report, directory, preset, client):
+def valid_seed(report):
     seed = report["options"]["seed"]
     if type(seed) is not int or not 0 <= seed <= 2147483615:
         raise ValueError("invalid sweep seed")
+    return seed
+
+
+def millimetres(value, name):
+    if (not isinstance(value, list) or len(value) != 3
+            or any(type(item) is not int for item in value)):
+        raise ValueError(f"{name} must be three integer millimetre values")
+    return value
+
+
+def scene_bytes(scene):
+    """The exact bytes written for a scene config."""
+    return (json.dumps(scene, indent=2, allow_nan=False) + "\n").encode()
+
+
+def capture_request(report, index, *, client, preset, save_root, scene_config, screenshot, extra=()):
+    """Return the scene and the client argv for one finding without touching the disk.
+
+    Every path is an opaque string chosen by the caller, so the same pure function feeds
+    the Bash export and a portable job whose paths are bound at run time. `extra` holds
+    additional (flag, value) pairs placed before the save root.
+    """
+    seed = valid_seed(report)
+    preset_hash = report["preset_content_hash"]
+    if not isinstance(preset_hash, str) or not preset_hash:
+        raise ValueError("invalid preset content hash")
+    findings = report["findings"]
+    if type(index) is not int or not 0 <= index < len(findings):
+        raise ValueError("finding index out of range")
+    finding = findings[index]
+    camera = finding["review_camera"]
+    eye = millimetres(camera["position_mm"], "camera position")
+    target = millimetres(camera["target_mm"], "camera target")
+    if target != millimetres([finding["x_mm"], finding["y_mm"], finding["z_mm"]], "finding position"):
+        raise ValueError("camera target differs from finding")
+    fov = camera["fov_deg"]
+    if (type(fov) not in (int, float) or not math.isfinite(fov) or not 0 < fov < 180):
+        raise ValueError("invalid field of view")
+    dx, dy, dz = (t - origin for t, origin in zip(target, eye, strict=True))
+    if dx == dz == 0:
+        raise ValueError("camera has no horizontal direction")
+    scene = {
+        "world_seed": seed,
+        "preset_content_hash": preset_hash,
+        "camera": {
+            "pos": [v / 1000 for v in eye],
+            "yaw": math.degrees(math.atan2(dz, dx)),
+            "pitch": math.degrees(math.atan2(dy, math.hypot(dx, dz))),
+            "fov": fov,
+        },
+        "time_of_day": 0.25,
+        "weather": {"type": "none", "intensity": 0},
+        "screenshot": screenshot,
+    }
+    argv = [
+        client, "--hidden-window", "--no-audio", "--no-ui", "--no-menu-backdrop",
+        "--auto-create-world", "--auto-enter-world",
+        *(item for pair in extra for item in pair),
+        "--save-root", save_root,
+        "--preset-json", preset,
+        "--scene-config", scene_config,
+    ]
+    return scene, argv
+
+
+def write_captures(report, directory, preset, client):
+    valid_seed(report)
     directory.mkdir(parents=True, exist_ok=True)
     # The native save root must be absolute. Keep review worlds with the captures.
     save_root = directory.resolve() / "runtime"
+    seed = report["options"]["seed"]
     commands = []
-    for index, finding in enumerate(report["findings"]):
-        camera = finding["review_camera"]
-        eye = camera["position_mm"]
-        target = camera["target_mm"]
-        if target != [finding["x_mm"], finding["y_mm"], finding["z_mm"]]:
-            raise ValueError("camera target differs from finding")
-        dx, dy, dz = (t - origin for t, origin in zip(target, eye, strict=True))
-        if dx == dz == 0:
-            raise ValueError("camera has no horizontal direction")
+    for index in range(len(report["findings"])):
         path = directory / f"seed-{seed}-{index:05d}.json"
-        scene = {
-            "world_seed": seed,
-            "preset_content_hash": report["preset_content_hash"],
-            "camera": {
-                "pos": [v / 1000 for v in eye],
-                "yaw": math.degrees(math.atan2(dz, dx)),
-                "pitch": math.degrees(math.atan2(dy, math.hypot(dx, dz))),
-                "fov": camera["fov_deg"],
-            },
-            "time_of_day": 0.25,
-            "weather": {"type": "none", "intensity": 0},
-            "screenshot": path.with_suffix(".ppm").as_posix(),
-        }
-        path.write_bytes((json.dumps(scene, indent=2, allow_nan=False) + "\n").encode())
-        commands.append(shlex.join([
-            client.as_posix(), "--hidden-window", "--no-audio", "--no-ui", "--no-menu-backdrop",
-            "--auto-create-world", "--auto-enter-world", "--save-root", save_root.as_posix(),
-            "--preset-json", preset.as_posix(),
-            "--scene-config", path.as_posix(),
-        ]) + "\n")
+        scene, argv = capture_request(
+            report, index, client=client.as_posix(), preset=preset.as_posix(),
+            save_root=save_root.as_posix(), scene_config=path.as_posix(),
+            screenshot=path.with_suffix(".ppm").as_posix())
+        path.write_bytes(scene_bytes(scene))
+        commands.append(shlex.join(argv) + "\n")
     (directory / "commands.txt").write_bytes("".join(commands).encode())
 
 

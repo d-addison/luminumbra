@@ -42,6 +42,8 @@ HANG_GUARD = 60
 # Fixture processes end themselves after this long, bounding the leak of a
 # reverted implementation far above any loaded-host scheduling delay.
 CHILD_LIFETIME = 30
+# How long a kill waits for the writer to handle a signal that was sent to it.
+FORWARD_LIMIT = 15
 
 WRITER = textwrap.dedent("""\
     import os, signal, sys, threading, time
@@ -84,7 +86,7 @@ LEADER = textwrap.dedent("""\
     """)
 
 DRIVER = textwrap.dedent("""\
-    import importlib.util, json, os, signal, sys, threading
+    import importlib.util, json, os, signal, sys, threading, time
     from pathlib import Path
     spec = importlib.util.spec_from_file_location('source_helper', sys.argv[1])
     module = importlib.util.module_from_spec(spec)
@@ -115,15 +117,29 @@ DRIVER = textwrap.dedent("""\
     for s, callback in previous.items():
         signal.signal(s, callback)
     fired = []
-    if repeat:
-        native_killpg = os.killpg
-        def killpg(pgid, sig):
-            if not fired:
-                # The same signal again, while the first is being retired.
-                fired.append(sig)
-                os.kill(os.getpid(), signum)
-            return native_killpg(pgid, sig)
-        os.killpg = killpg
+    forwarding = []
+    native_killpg = os.killpg
+    def killpg(pgid, sig):
+        if repeat and not fired:
+            # The same signal again, while the first is being retired.
+            fired.append(sig)
+            os.kill(os.getpid(), signum)
+        if sig != signal.SIGKILL:
+            native_killpg(pgid, sig)
+            forwarding.append(sig)
+            return
+        # The helper allows the group 100 ms. A loaded host may not schedule the
+        # writer in that time, so hold the kill until the writer has handled the
+        # signal that was sent. Nothing is held when no signal was sent.
+        until = time.monotonic() + @FORWARD_LIMIT@
+        late = False
+        while forwarding and not (root / 'forwarded').exists() and time.monotonic() < until:
+            late = True
+            time.sleep(0.005)
+        if late:
+            time.sleep(0.1)
+        native_killpg(pgid, sig)
+    os.killpg = killpg
     outcome = []
     try:
         if placement == 'main':
@@ -179,7 +195,8 @@ class SourceCommandCancellation(unittest.TestCase):
                                   % (shlex.quote(sys.executable), shlex.quote(str(root / "git.py"))),
                                   encoding="utf-8")
             executable.chmod(0o755)
-            (root / "driver.py").write_text(DRIVER, encoding="utf-8")
+            (root / "driver.py").write_text(
+                fixture_text(DRIVER, FORWARD_LIMIT=str(FORWARD_LIMIT)), encoding="utf-8")
             # Held for the whole scenario: its end-of-file is the group witness.
             witness = os.open(root / "witness", os.O_RDONLY | os.O_NONBLOCK)
             process = subprocess.Popen(

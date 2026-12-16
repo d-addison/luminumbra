@@ -1361,7 +1361,10 @@ class SimulationCollisionWiring(unittest.TestCase):
                         heavy.index("original.RunFixedTicks(options.ticks)"))
         server = function((modes / "Server.cpp").read_text(encoding="utf-8"), "int RunServer(")
         self.assertIn("runner.RunFixedTicks(options.ticks)", server)
-        self.assertIn("return 3;", function(server, "if (report.region_fault)"))
+        # The shutdown save can fail, and a fault can come after the last tick report.
+        self.assertIn("return 3;",
+                      function(server, "if (report.region_fault || shutdown.fault_message)"))
+        self.assertIn("return 1;", function(server, "if (shutdown.save_failed)"))
         self.assertIn("return report.ticks_executed == options.ticks ? 0 : 1;", server)
 
     def test_mode_retry_and_completion_regressions_remain_registered(self):
