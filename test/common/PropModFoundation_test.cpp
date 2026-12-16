@@ -18,7 +18,7 @@ PropPackage Data() {
     p.slots[slot].ids.fill(1);
     return p;
 }
-PropPackage Script(std::string source = "state.set(0, state.get(0))\nfeedback.request(0, 7)",
+PropPackage Script(const std::string& source = "state.set(0, state.get(0))\nfeedback.request(0, 7)",
                    std::uint32_t capabilities = operations) {
     PropPackage p;
     p.manifest.id = "fixture.script";
