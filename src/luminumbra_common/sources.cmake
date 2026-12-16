@@ -66,6 +66,7 @@ set(COMMON_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/body/FeatureRegistry.cpp
     ${CMAKE_CURRENT_LIST_DIR}/body/BodySweep.cpp
     ${CMAKE_CURRENT_LIST_DIR}/body/BodyMotion.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/body/BodyStep.cpp
 
     # Read-only content overlays
     ${CMAKE_CURRENT_LIST_DIR}/vfs/ContentVfs.cpp
