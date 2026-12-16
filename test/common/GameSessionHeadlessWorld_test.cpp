@@ -17927,7 +17927,7 @@ TEST(GameSessionHeadlessWorldTest, FoliageResumePublishesAndPersistsTheCompletio
     ASSERT_TRUE(fields.set_soil({8, 8}, 0));
     ASSERT_NO_FATAL_FAILURE(LoadScheduledFieldFixture(session, root, jobs, ledger, fields));
     session.SetReplicatedSimulationAnchors({});
-    const auto plant = ClockTestPlant(session.GetRegistry(), {8, 0, 8});
+    const auto plant = ClockTestPlant(session.GetRegistry(), {8, 0, 8}, id);
     session.GetRegistry().emplace<C::PlantRegionComponent>(plant, id, 0, 0, std::uint64_t{30});
     session.GetRegistry().get<C::PlantGrowthComponent>(plant).last_tick = 30;
     ASSERT_FALSE(session.GetActiveRegionLedger().foliage_completion(kFieldOwner));
