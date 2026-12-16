@@ -486,6 +486,8 @@ add_executable(common_tests
     physics/BodyCollisionAdmission_test.cpp
     # Body sweeps and supported motion on analytic courses.
     physics/BodySweepCourse_test.cpp
+    # One owner per tick: the shared body step pipeline.
+    common/BodyTickOwnership_test.cpp
     common/KnobLayer_test.cpp
     common/LayerGraph_test.cpp
     common/WindFieldSystem_test.cpp
@@ -2160,6 +2162,8 @@ add_executable(world_open_refusal_test
     common/ReplayModeAdmission_test.cpp
     common/BenchArtifactMode_test.cpp
     common/SurfaceWorkBudget_test.cpp
+    # One owner per tick: the session and runner hosts.
+    simulation/BodyHosts_test.cpp
     ../src/luminumbra_client/world/WorldgenOverride.cpp
     persistence/async_saved_world_catalog_test.cpp
     persistence/saved_world_catalog_responsiveness_test.cpp

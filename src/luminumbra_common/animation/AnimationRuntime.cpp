@@ -357,6 +357,26 @@ uint64_t PoseChecksum(const Pose& pose, uint64_t seed) {
     return hash;
 }
 
+namespace {
+
+double AdvancedTime(const AnimationPlayerComponent& player, double fixed_dt) {
+    double time = player.time + fixed_dt;
+    if (player.looping && player.clip->duration > 0.0f) {
+        while (time >= static_cast<double>(player.clip->duration)) {
+            time -= static_cast<double>(player.clip->duration);
+        }
+    }
+    return time;
+}
+
+void AdvanceAndSample(AnimationPlayerComponent& player, double fixed_dt) {
+    player.time = AdvancedTime(player, fixed_dt);
+    player.pose = SamplePose(*player.skeleton, *player.clip, static_cast<float>(player.time));
+    ComputeJointPalette(*player.skeleton, player.pose, player.palette);
+}
+
+} // namespace
+
 void SamplePosesOnTick(entt::registry& registry,
                        double fixed_dt,
                        const ai::CreatureTickAdmission* admission) {
@@ -365,6 +385,9 @@ void SamplePosesOnTick(entt::registry& registry,
         AnimationPlayerComponent& player = view.get<AnimationPlayerComponent>(entity);
         if (!player.skeleton || !player.clip)
             continue;
+        if (registry.all_of<BodyOwnedPoseTag>(entity)) {
+            continue; // the body step is this player's one writer
+        }
         if (admission && !admission->Allows(entity)) {
             // A frozen clock does not advance, but a rig attached while frozen
             // still needs its pose at that time: the renderer skips empty palettes.
@@ -376,16 +399,36 @@ void SamplePosesOnTick(entt::registry& registry,
             continue;
         }
 
-        player.time += fixed_dt;
-        if (player.looping && player.clip->duration > 0.0f) {
-            while (player.time >= static_cast<double>(player.clip->duration)) {
-                player.time -= static_cast<double>(player.clip->duration);
-            }
-        }
-
-        player.pose = SamplePose(*player.skeleton, *player.clip, static_cast<float>(player.time));
-        ComputeJointPalette(*player.skeleton, player.pose, player.palette);
+        AdvanceAndSample(player, fixed_dt);
     }
+}
+
+uint64_t SampleBodyOwnedPose(entt::registry& registry, entt::entity entity, double fixed_dt) {
+    auto* player = registry.try_get<AnimationPlayerComponent>(entity);
+    if (player == nullptr || !player->skeleton || !player->clip) {
+        return 0;
+    }
+    AdvanceAndSample(*player, fixed_dt);
+    return PoseChecksum(player->pose);
+}
+
+uint64_t
+BodyOwnedPosePreview(const entt::registry& registry, entt::entity entity, double fixed_dt) {
+    const auto* player = registry.try_get<AnimationPlayerComponent>(entity);
+    if (player == nullptr || !player->skeleton || !player->clip) {
+        return 0;
+    }
+    const Pose pose = SamplePose(
+        *player->skeleton, *player->clip, static_cast<float>(AdvancedTime(*player, fixed_dt)));
+    return PoseChecksum(pose);
+}
+
+uint64_t BodyOwnedPoseChecksum(const entt::registry& registry, entt::entity entity) {
+    const auto* player = registry.try_get<AnimationPlayerComponent>(entity);
+    if (player == nullptr || !player->skeleton || !player->clip) {
+        return 0;
+    }
+    return PoseChecksum(player->pose);
 }
 
 } // namespace luminumbra::animation
