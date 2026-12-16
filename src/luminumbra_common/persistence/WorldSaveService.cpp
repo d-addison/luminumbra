@@ -10583,6 +10583,15 @@ std::string LoadSavedCreatureRoster(const SavedInputFile& input,
 }
 } // namespace
 
+namespace {
+
+void ObserveFarEdit(FarEditInventory* far_edits, ChunkID chunk_id, bool terrain_lattice) {
+    if (far_edits && terrain_lattice)
+        far_edits->observe(chunk_id, true);
+}
+
+} // namespace
+
 bool WorldSaveService::load_world_impl(WorldStreamingState& state,
                                        const std::filesystem::path& save_dir,
                                        std::vector<std::string>& errors,
@@ -10819,8 +10828,7 @@ bool WorldSaveService::load_world_impl(WorldStreamingState& state,
                     if (chunk_rx != rx || chunk_rz != rz || !decoded_ids.insert(record.id).second)
                         return reject("corrupt chunk region identity or duplicate id: " +
                                       Filesystem::GenericUtf8PathString(path));
-                    if (far_edits && facts.terrain_lattice)
-                        far_edits->observe(record.id, true);
+                    ObserveFarEdit(far_edits, record.id, facts.terrain_lattice);
                     if (authoritative_inventory && facts.loaded_or_edited)
                         authoritative_inventory->push_back(facts.coords);
                     if (decoded_chunk_count)
