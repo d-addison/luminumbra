@@ -334,7 +334,7 @@ private:
         std::vector<glm::mat4> mats;
         std::vector<glm::vec3> tints;
         StaticPropStreamSelection selection;
-        bool active = false; // appeared this frame
+        bool active = false;    // appeared this frame
         float windStrength = 1; // authored material lane, shared with shadows
         int canopyLevel = 0;
     };
