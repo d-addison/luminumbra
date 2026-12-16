@@ -971,9 +971,10 @@ TEST(DiagnosticContributions, CaptureOffLightingAndGBufferKeepEveryOriginalByte)
     const auto lighting = Source("res/shaders/lighting_pass.frag");
     EXPECT_NE(lighting.find("#ifdef LUMIN_DIAG_CONTRIBUTIONS\n"), std::string::npos);
     EXPECT_EQ(Hash(CaptureOff(lighting)), 0xca0e7a67a2020815ULL);
-    // Pin the production source outside additive diagnostic instrumentation.
+    // Pin the production source outside additive diagnostic instrumentation. Re-pinned for
+    // the matte grass and dry soil roughness floor in terrainSurface.
     EXPECT_EQ(Hash(CaptureOff(Source("res/shaders/g_buffer.frag"), "#ifdef LUMIN_DIAG_SURFACE\n")),
-              0xd23b10efca96ebdfULL);
+              0x871d7e0f5ba20c70ULL);
 }
 
 TEST(DiagnosticContributions, UnsupportedAndStaleInputsAreHatchedWithoutSamplingGuessedPlanes) {
