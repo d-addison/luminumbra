@@ -3129,11 +3129,21 @@ endforeach()
 set_property(DIRECTORY APPEND PROPERTY TEST_INCLUDE_FILES
     "${CMAKE_CURRENT_SOURCE_DIR}/HeavyTestsCTest.cmake")
 
+# Lab builds (Linux, no ASan) replace this traced cell with the native recovery controller's
+# eighteen RecoveryQualification.<case>.<mechanism> cells, registered further down; the name
+# is never registered twice.
+option(LUMINUMBRA_RECOVERY_LAB "Build the native recovery guest for lab qualification" OFF)
+set(_lum_recovery_lab_controller OFF)
+if(LUMINUMBRA_RECOVERY_LAB AND CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT LUMINUMBRA_ENABLE_ASAN)
+    set(_lum_recovery_lab_controller ON)
+endif()
+if(NOT _lum_recovery_lab_controller)
 # Recovery evidence accepts only this exact case/mechanism command. Other
 # interruption observers are not implemented and cannot qualify matrix cells.
 add_test(NAME RecoveryQualification.matching_restore.injected_fault
     COMMAND frontier_gates_test
         --gtest_filter=RecoveryQualification_matching_restore.injected_fault)
+endif()
 
 # The deterministic forest geometry harness is manual because it validates a
 # pinned 16k-tree workload rather than ordinary unit behavior. It guards the
@@ -3935,13 +3945,116 @@ endif()
 # Lab guest for native recovery qualification. It performs one fixture phase per run and can
 # hold at its cut for an external interruption, so it is built only on request and is never
 # registered with CTest. The safe fixture tests live in frontier_gates_test.
-option(LUMINUMBRA_RECOVERY_LAB "Build the native recovery guest for lab qualification" OFF)
 if(LUMINUMBRA_RECOVERY_LAB)
     add_executable(native_recovery_guest
         persistence/native_recovery_guest.cpp
         persistence/native_recovery_fixture.cpp)
     target_link_libraries(native_recovery_guest PRIVATE luminumbra_common)
     luminumbra_configure_first_party_target(native_recovery_guest)
+endif()
+
+# Native recovery controller: the host side of the bounded file exchange with the
+# owner-provided lab controller. Lab builds only, under the recovery worker guard, and never
+# discovered automatically: each cell CTest selects exactly one gtest. A cell runs only against
+# the explicit external binding in LUMINUMBRA_RECOVERY_LAB_BINDING and otherwise fails closed
+# as blocked, so lab execution stays outside general CI. The self-test runs the synthetic
+# exchange, which is strictly diagnostic.
+#
+# Each cell runs as four host phases (cut, interruption, inspection, then the verdict under the
+# cell's own name), one CTest each, ordered by DEPENDS and each under its own TIMEOUT, so no
+# single timeout covers a whole reset and reboot. A phase that fails leaves a blocked verdict;
+# the phases after it still run and refuse the cell as blocked, never skipped.
+if(_lum_recovery_lab_controller)
+    add_executable(native_recovery_controller_test
+        persistence/native_recovery_controller_test.cpp
+        persistence/native_recovery_fixture.cpp)
+    target_link_libraries(native_recovery_controller_test PRIVATE gtest_main luminumbra_common)
+    luminumbra_configure_first_party_target(native_recovery_controller_test)
+    add_test(NAME RecoveryQualification.matching_restore.injected_fault
+        COMMAND native_recovery_controller_test
+            --gtest_filter=RecoveryQualification_matching_restore.injected_fault)
+    add_test(NAME RecoveryQualification.matching_restore.process_termination
+        COMMAND native_recovery_controller_test
+            --gtest_filter=RecoveryQualification_matching_restore.process_termination)
+    add_test(NAME RecoveryQualification.matching_restore.abrupt_vm_reset
+        COMMAND native_recovery_controller_test
+            --gtest_filter=RecoveryQualification_matching_restore.abrupt_vm_reset)
+    add_test(NAME RecoveryQualification.absent_create.injected_fault
+        COMMAND native_recovery_controller_test
+            --gtest_filter=RecoveryQualification_absent_create.injected_fault)
+    add_test(NAME RecoveryQualification.absent_create.process_termination
+        COMMAND native_recovery_controller_test
+            --gtest_filter=RecoveryQualification_absent_create.process_termination)
+    add_test(NAME RecoveryQualification.absent_create.abrupt_vm_reset
+        COMMAND native_recovery_controller_test
+            --gtest_filter=RecoveryQualification_absent_create.abrupt_vm_reset)
+    add_test(NAME RecoveryQualification.abort_previous_commit.injected_fault
+        COMMAND native_recovery_controller_test
+            --gtest_filter=RecoveryQualification_abort_previous_commit.injected_fault)
+    add_test(NAME RecoveryQualification.abort_previous_commit.process_termination
+        COMMAND native_recovery_controller_test
+            --gtest_filter=RecoveryQualification_abort_previous_commit.process_termination)
+    add_test(NAME RecoveryQualification.abort_previous_commit.abrupt_vm_reset
+        COMMAND native_recovery_controller_test
+            --gtest_filter=RecoveryQualification_abort_previous_commit.abrupt_vm_reset)
+    add_test(NAME RecoveryQualification.abort_initial_creation.injected_fault
+        COMMAND native_recovery_controller_test
+            --gtest_filter=RecoveryQualification_abort_initial_creation.injected_fault)
+    add_test(NAME RecoveryQualification.abort_initial_creation.process_termination
+        COMMAND native_recovery_controller_test
+            --gtest_filter=RecoveryQualification_abort_initial_creation.process_termination)
+    add_test(NAME RecoveryQualification.abort_initial_creation.abrupt_vm_reset
+        COMMAND native_recovery_controller_test
+            --gtest_filter=RecoveryQualification_abort_initial_creation.abrupt_vm_reset)
+    add_test(NAME RecoveryQualification.cleanup_committed_journal.injected_fault
+        COMMAND native_recovery_controller_test
+            --gtest_filter=RecoveryQualification_cleanup_committed_journal.injected_fault)
+    add_test(NAME RecoveryQualification.cleanup_committed_journal.process_termination
+        COMMAND native_recovery_controller_test
+            --gtest_filter=RecoveryQualification_cleanup_committed_journal.process_termination)
+    add_test(NAME RecoveryQualification.cleanup_committed_journal.abrupt_vm_reset
+        COMMAND native_recovery_controller_test
+            --gtest_filter=RecoveryQualification_cleanup_committed_journal.abrupt_vm_reset)
+    add_test(NAME RecoveryQualification.cleanup_directory_retirement.injected_fault
+        COMMAND native_recovery_controller_test
+            --gtest_filter=RecoveryQualification_cleanup_directory_retirement.injected_fault)
+    add_test(NAME RecoveryQualification.cleanup_directory_retirement.process_termination
+        COMMAND native_recovery_controller_test
+            --gtest_filter=RecoveryQualification_cleanup_directory_retirement.process_termination)
+    add_test(NAME RecoveryQualification.cleanup_directory_retirement.abrupt_vm_reset
+        COMMAND native_recovery_controller_test
+            --gtest_filter=RecoveryQualification_cleanup_directory_retirement.abrupt_vm_reset)
+    add_test(NAME NativeRecoveryController.SelfTest
+        COMMAND native_recovery_controller_test --gtest_filter=NativeRecoveryController.*)
+    set(_lum_recovery_lab_tests NativeRecoveryController.SelfTest)
+    foreach(_lum_case IN ITEMS matching_restore absent_create abort_previous_commit
+            abort_initial_creation cleanup_committed_journal cleanup_directory_retirement)
+        foreach(_lum_mechanism IN ITEMS injected_fault process_termination abrupt_vm_reset)
+            list(APPEND _lum_recovery_lab_tests
+                RecoveryQualification.${_lum_case}.${_lum_mechanism})
+        endforeach()
+    endforeach()
+    foreach(_lum_case IN ITEMS matching_restore absent_create abort_previous_commit
+            abort_initial_creation cleanup_committed_journal cleanup_directory_retirement)
+        foreach(_lum_mechanism IN ITEMS injected_fault process_termination abrupt_vm_reset)
+            set(_lum_cell RecoveryQualification.${_lum_case}.${_lum_mechanism})
+            set(_lum_previous_phase "")
+            foreach(_lum_phase IN ITEMS cut interruption inspection)
+                add_test(NAME ${_lum_cell}.${_lum_phase}
+                    COMMAND native_recovery_controller_test
+                        --gtest_filter=RecoveryQualification_${_lum_case}.${_lum_mechanism}_${_lum_phase})
+                if(_lum_previous_phase)
+                    set_tests_properties(${_lum_cell}.${_lum_phase} PROPERTIES
+                        DEPENDS ${_lum_previous_phase})
+                endif()
+                set(_lum_previous_phase ${_lum_cell}.${_lum_phase})
+                list(APPEND _lum_recovery_lab_tests ${_lum_cell}.${_lum_phase})
+            endforeach()
+            set_tests_properties(${_lum_cell} PROPERTIES DEPENDS ${_lum_previous_phase})
+        endforeach()
+    endforeach()
+    set_tests_properties(${_lum_recovery_lab_tests} PROPERTIES
+        LABELS "persistence;recovery_lab" TIMEOUT 60 RESOURCE_LOCK luminumbra_recovery_lab)
 endif()
 
 

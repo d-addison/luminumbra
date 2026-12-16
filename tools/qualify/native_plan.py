@@ -309,6 +309,32 @@ def validate_job_id(job_id: Any) -> str:
     return job_id
 
 
+def _check_steps(job: "Job") -> None:
+    """A stepped job runs each step as its own process under its own timeout, in order.
+
+    No step may exceed the job's timeout, which stays the per-process bound; the last step is
+    the job's own argv, so the job keeps its identity and outputs.
+    """
+    steps = job.attributes["steps"]
+    if not isinstance(steps, (list, tuple)) or not steps:
+        raise PlanError("bad-steps", job.id)
+    names = set()
+    for step in steps:
+        if (not isinstance(step, Mapping) or set(step) != {"name", "argv", "timeout_seconds"}
+                or not isinstance(step["name"], str) or not _SEGMENT.fullmatch(step["name"])
+                or step["name"] in names
+                or not isinstance(step["argv"], (list, tuple)) or not step["argv"]
+                or not all(isinstance(item, str) and item and "\x00" not in item
+                           for item in step["argv"])
+                or isinstance(step["timeout_seconds"], bool)
+                or not isinstance(step["timeout_seconds"], int)
+                or not 1 <= step["timeout_seconds"] <= job.timeout_seconds):
+            raise PlanError("bad-steps", job.id)
+        names.add(step["name"])
+    if list(steps[-1]["argv"]) != list(job.argv):
+        raise PlanError("bad-steps", f"{job.id}: the last step must be the job argv")
+
+
 def lane_of(job_id: str) -> str:
     return job_id.split("/", 1)[0]
 
@@ -408,10 +434,18 @@ class Job:
             if lane_of(self.group) != lane_of(self.id):
                 raise PlanError("cross-lane-group", f"{self.id} -> {self.group}")
         _check_value(dict(self.attributes))
+        if "steps" in self.attributes:
+            _check_steps(self)
 
     @property
     def lane(self) -> str:
         return lane_of(self.id)
+
+    def steps(self) -> list[dict]:
+        """The processes of the job, in order. A job without `steps` is its one argv."""
+        if "steps" in self.attributes:
+            return [dict(step) for step in self.attributes["steps"]]
+        return [{"name": "", "argv": list(self.argv), "timeout_seconds": self.timeout_seconds}]
 
     def to_json(self) -> dict:
         return {
@@ -756,7 +790,7 @@ def partition(jobs: Iterable[Job], shard_counts: Mapping[str, int] | None = None
     if len(by_id) != len(jobs):
         raise PlanError("duplicate-job-id")
     _check_acyclic(by_id)
-    weight = {job.id: job.timeout_seconds for job in jobs}
+    weight = {job.id: sum(step["timeout_seconds"] for step in job.steps()) for job in jobs}
     lanes: dict[str, dict[str, list[str]]] = {}
     for group_id, members in job_groups(jobs).items():
         lanes.setdefault(lane_of(group_id), {})[group_id] = members
