@@ -1,0 +1,96 @@
+{
+  "schema": "luminumbra.motion_reference.v1",
+  "fixtures": {
+    "quads": {
+      "fnv1a64": "da3cc2da931ec0d4",
+      "trail_px": 0,
+      "max_error": 0
+    },
+    "run_cycle": {
+      "fnv1a64": "7a34cd250b085281",
+      "trail_px": 0,
+      "max_error": 0
+    },
+    "gait": {
+      "fnv1a64": "c2b339497c6fe518",
+      "trail_px": 0,
+      "max_error": 0
+    },
+    "occluder": {
+      "fnv1a64": "70e3249cea04cf54",
+      "trail_px": 0,
+      "max_error": 8
+    },
+    "foliage": {
+      "fnv1a64": "d924f088ce9cefa4",
+      "trail_px": 0,
+      "max_error": 0
+    },
+    "water": {
+      "fnv1a64": "656951391d204724",
+      "trail_px": 0,
+      "max_error": 0
+    },
+    "particles": {
+      "fnv1a64": "b7885066cb0cbb54",
+      "trail_px": 0,
+      "max_error": 0
+    },
+    "glass": {
+      "fnv1a64": "2fc5f5c8201e6a24",
+      "trail_px": 0,
+      "max_error": 2
+    },
+    "first_visibility": {
+      "fnv1a64": "2fb76baa14d54465",
+      "trail_px": 0,
+      "max_error": 0
+    },
+    "reuse": {
+      "fnv1a64": "fc132ef1ab6ae0f6",
+      "trail_px": 0,
+      "max_error": 0
+    },
+    "mesh_change": {
+      "fnv1a64": "c6c2b27cd360fda6",
+      "trail_px": 0,
+      "max_error": 0
+    },
+    "skeleton_change": {
+      "fnv1a64": "028f1cd8239acb41",
+      "trail_px": 0,
+      "max_error": 0
+    },
+    "teleport": {
+      "fnv1a64": "6592a09fc7e67ae1",
+      "trail_px": 0,
+      "max_error": 0
+    },
+    "camera_cut": {
+      "fnv1a64": "efbf193a4fb9ca72",
+      "trail_px": 0,
+      "max_error": 0
+    },
+    "resize": {
+      "fnv1a64": "63e43aa9f3467e33",
+      "trail_px": 0,
+      "max_error": 0
+    },
+    "render_scale_change": {
+      "fnv1a64": "a62ef6ccca39b56c",
+      "trail_px": 0,
+      "max_error": 0
+    },
+    "window_mode_change": {
+      "fnv1a64": "bc97731a44f346ad",
+      "trail_px": 0,
+      "max_error": 0
+    },
+    "device_reset": {
+      "fnv1a64": "612ffb66d562a7fe",
+      "trail_px": 0,
+      "max_error": 0
+    }
+  },
+  "threshold_changes": []
+}

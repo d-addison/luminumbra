@@ -651,6 +651,21 @@ target_include_directories(rendering_defaults_test PRIVATE ../src)
 target_link_libraries(rendering_defaults_test PRIVATE gtest_main)
 luminumbra_configure_first_party_target(rendering_defaults_test)
 
+# Render-owned history and reconstruction contracts need no client or graphics device.
+add_executable(motion_history_test
+    rendering/render_history_test.cpp
+    rendering/motion_vectors_test.cpp
+    rendering/motion_fixtures_test.cpp
+    ../src/luminumbra_client/rendering/MotionFixtures.cpp
+    rendering/ghosting_metrics_test.cpp
+    ../src/luminumbra_client/rendering/GhostingMetrics.cpp)
+target_include_directories(motion_history_test PRIVATE ../src)
+target_compile_definitions(motion_history_test PRIVATE LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
+target_link_libraries(motion_history_test PRIVATE gtest_main glm::glm nlohmann_json::nlohmann_json)
+luminumbra_configure_first_party_target(motion_history_test)
+add_test(NAME MotionThresholdRatchet COMMAND "${Python3_EXECUTABLE}" -I -B
+    "${CMAKE_CURRENT_SOURCE_DIR}/rendering/test_motion_thresholds.py")
+
 # Native sweep deck scoring uses display pixels without a client or GL link.
 add_executable(sky_deck_metrics_test rendering/sky_deck_metrics_test.cpp)
 target_include_directories(sky_deck_metrics_test PRIVATE ../src)
@@ -2845,6 +2860,7 @@ set(LUMINUMBRA_GTEST_TARGETS
     storm_reload_evidence_test
     tree_lod_test
     rendering_defaults_test
+    motion_history_test
     sky_deck_metrics_test
     sky_band_metrics_test
     water_mesh_audit_test
