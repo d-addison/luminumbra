@@ -228,19 +228,16 @@ void CheckSupport(const SweepProp& prop,
 }
 } // namespace
 
-SweepReport RunVoxelSweep(SweepSource source,
-                          const SweepOptions& options,
-                          const GenerateChunk& generate,
-                          std::optional<int> sampling_seed) {
+SweepReport
+RunVoxelSweep(SweepSource source, const SweepOptions& options, const GenerateChunk& generate) {
     // Let the common sampler choose the points and inspect analytic roofs and
     // far ownership edges. Use a separate bounded voxel pass for the placements
     // so the first two anchors cannot consume all the coverage.
     auto placements = std::exchange(source.props, {});
     ValidateSweepOptions(options);
     auto selection = options;
-    selection.seed = sampling_seed.value_or(SamplingSeed(options.seed));
+    selection.sampling_seed = options.sampling_seed.value_or(SamplingSeed(options.seed));
     auto report = RunSweep(source, selection);
-    report.options = options;
     if (placements) {
         std::erase_if(report.skipped_classes,
                       [](const SweepSkip& skip) { return skip.class_id == "props"; });
@@ -313,7 +310,6 @@ std::string VoxelSweepJson(const SweepReport& report, const std::string& preset_
     auto document = nlohmann::ordered_json::parse(ToJson(report));
     document["build"] = std::string(luminumbra::core::kEngineVersionString);
     document["preset_content_hash"] = preset_hash;
-    document["options"]["sampling_seed"] = report.sampling_seed;
     auto& limits = document["limits"];
     const auto anchors = report.classes.size() * report.options.samples_per_class;
     limits["prop_anchors"] = anchors;

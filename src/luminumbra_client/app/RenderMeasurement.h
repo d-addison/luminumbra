@@ -461,6 +461,8 @@ struct Traversal {
     std::vector<CameraSample> path;
     std::vector<int> pointTicks;
     std::vector<Action> actions;
+    // Optional synchronous save and derived bake after the last measured edit.
+    std::optional<int> commit_and_bake;
     // At most 18001 poses, allocated only after the tick bound is checked.
     std::vector<CameraSample> steps;
 
@@ -581,10 +583,10 @@ struct Traversal {
             for (const auto& action : result.actions)
                 names.push_back(action.name);
             const bool valid =
-                (result.kind == "cave" && !names.empty() &&
+                (result.kind == "cave" && !names.empty() && result.actions.front().tick == 0 &&
                  std::all_of(result.actions.begin(),
                              result.actions.end(),
-                             [](const Action& a) { return a.tick == 0 && a.name == "dig"; })) ||
+                             [](const Action& a) { return a.name == "dig"; })) ||
                 (result.kind == "edit" && !names.empty() &&
                  std::all_of(
                      names.begin(),
@@ -602,12 +604,21 @@ struct Traversal {
             if (!valid)
                 throw std::invalid_argument("actions do not match workload");
             for (std::size_t i = 1; i < result.actions.size(); ++i)
-                if (result.kind != "cave" && result.actions[i].tick <= result.actions[i - 1].tick)
+                if (result.actions[i].tick != 0 &&
+                    result.actions[i].tick <= result.actions[i - 1].tick)
                     throw std::invalid_argument("actions require distinct ticks");
         }
         std::string trailing;
-        if (in >> trailing)
-            throw std::invalid_argument("unknown traversal field");
+        if (in >> trailing) {
+            int tick = 0;
+            if (trailing != "commit_and_bake" || (result.kind != "cave" && result.kind != "edit") ||
+                !(in >> tick) || result.actions.back().tick <= 0 ||
+                tick <= result.actions.back().tick || tick > result.expectedTicks || in >> trailing)
+                throw std::invalid_argument("invalid traversal checkpoint");
+            result.commit_and_bake = tick;
+        }
+        if (result.kind == "cave" && result.actions.back().tick && !result.commit_and_bake)
+            throw std::invalid_argument("measured cave edit requires checkpoint");
         double length = 0.0;
         for (std::size_t i = 1; i < result.path.size(); ++i)
             length += distance(result.path[i - 1], result.path[i]);

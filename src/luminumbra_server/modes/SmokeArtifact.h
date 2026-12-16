@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <map>
+#include <nlohmann/json_fwd.hpp>
 #include <string>
 #include <utility>
 #include <vector>
@@ -43,5 +44,15 @@ struct SmokeRunResult {
 int WriteSmokeArtifact(const ServerCliOptions& options,
                        const SmokeRunResult& first,
                        const SmokeRunResult& replay);
+
+// Diagnostic single-pass artifact (luminumbra.regional_cadence_pass.v1) for one fresh smoke
+// pass. It carries the pass number, boot descriptor, gates, hashes and traces, and deliberately
+// no replay, no determinism flag and no pass verdict. Returns false (leaving `artifact` empty)
+// when the options or the run cannot describe a complete pass.
+bool BuildRegionalCadencePassArtifact(const ServerCliOptions& options,
+                                      const SmokeRunResult& run,
+                                      nlohmann::json& artifact);
+// Builds and writes the pass artifact to options.artifact_path. Returns 0 on success.
+int WriteRegionalCadencePassArtifact(const ServerCliOptions& options, const SmokeRunResult& run);
 
 } // namespace Luminumbra::Server

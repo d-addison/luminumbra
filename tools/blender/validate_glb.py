@@ -763,10 +763,12 @@ class Validator:
         joint_count = len(joint_nodes)
         if joint_count == 0:
             self.add("skin.joints", "skin must contain at least one joint")
-        if joint_count > MAX_JOINTS_PER_SKELETON:
+        expanded_count = max(joint_count, self._validate_expanded_skeleton(joint_nodes))
+        if expanded_count > MAX_JOINTS_PER_SKELETON:
             self.add(
                 "skin.joint_limit",
-                f"skin has {joint_count} joints; the engine limit is {MAX_JOINTS_PER_SKELETON}",
+                f"skin has {joint_count} joints and {expanded_count} with their ancestors; "
+                f"the producer limit is {MAX_JOINTS_PER_SKELETON}",
             )
 
         nodes = self.document.get("nodes", [])
@@ -818,6 +820,77 @@ class Validator:
 
         self._validate_mesh_bindings()
         self._validate_joint_ranges(joint_count)
+
+    def _validate_expanded_skeleton(self, joint_nodes: list[Any]) -> int:
+        """Return the expanded joint count: each skin joint plus its ancestors, once.
+
+        The importer keeps every transform ancestor of a skin joint up to the scene
+        root, so the producer limit applies to this union, not to the skin's own list.
+        """
+        nodes = self.document.get("nodes", [])
+        if not isinstance(nodes, list):
+            return 0
+        parents: dict[int, int] = {}
+        multiple_parents: set[int] = set()
+        for node_index, node in enumerate(nodes):
+            children = node.get("children") if isinstance(node, dict) else None
+            if not isinstance(children, list):
+                continue
+            for child in children:
+                if not isinstance(child, int) or not 0 <= child < len(nodes):
+                    continue
+                if child in parents:
+                    multiple_parents.add(child)
+                parents[child] = node_index
+
+        expanded: set[int] = set()
+        roots: set[int] = set()
+        refused = False
+        for node_index in joint_nodes:
+            if not isinstance(node_index, int) or not 0 <= node_index < len(nodes):
+                continue
+            path: list[int] = []
+            current: int | None = node_index
+            while current is not None:
+                if current in path:
+                    if not refused:
+                        self.add("skin.hierarchy", "the skin's ancestors form a cycle")
+                    refused = True
+                    break
+                path.append(current)
+                if current in multiple_parents and not refused:
+                    self.add("skin.hierarchy", f"node {current} has more than one parent")
+                    refused = True
+                parent = parents.get(current)
+                if parent is None:
+                    roots.add(current)
+                current = parent
+            expanded.update(path)
+        if len(roots) > 1 and not refused:
+            self.add("skin.hierarchy", "skin joints must share one scene root")
+
+        scenes = self.document.get("scenes")
+        if isinstance(scenes, list) and scenes:
+            selected = self.document.get("scene")
+            if not isinstance(selected, int):
+                selected = 0 if len(scenes) == 1 else None
+            if isinstance(selected, int) and 0 <= selected < len(scenes):
+                in_scene: set[int] = set()
+                pending = [
+                    index for index in scenes[selected].get("nodes", []) if isinstance(index, int)
+                ]
+                while pending:
+                    index = pending.pop()
+                    if index in in_scene or not 0 <= index < len(nodes):
+                        continue
+                    in_scene.add(index)
+                    node = nodes[index]
+                    children = node.get("children") if isinstance(node, dict) else None
+                    if isinstance(children, list):
+                        pending.extend(child for child in children if isinstance(child, int))
+                if not expanded <= in_scene:
+                    self.add("skin.scene", "all joint ancestors must belong to the selected scene")
+        return len(expanded)
 
     def _validate_mesh_bindings(self) -> None:
         nodes = self.document.get("nodes", [])
