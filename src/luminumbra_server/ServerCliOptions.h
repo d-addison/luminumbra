@@ -75,6 +75,28 @@ struct ServerCliOptions {
     }
     Luminumbra::Server::RegionalCadenceSelection
         regional_cadence_workload{}; // --regional-cadence-workload implies smoke.
+    // Diagnostic only: 1 or 2 runs exactly one fresh smoke pass of the regional cadence workload
+    // in this process and writes a pass artifact. 0 (default) is the ordinary paired smoke.
+    int regional_cadence_pass = 0;
+    // Empty when the pass selection is acceptable. Checked before any world or artifact exists, so
+    // a single pass can never be mistaken for, or silently degrade into, a normal smoke.
+    [[nodiscard]] const char* RegionalCadencePassRefusal() const {
+        if (regional_cadence_pass == 0)
+            return "";
+        if (regional_cadence_pass != 1 && regional_cadence_pass != 2)
+            return "--regional-cadence-pass requires 1 or 2";
+        if (!regional_cadence_workload || !smoke || !sim_budget)
+            return "--regional-cadence-pass requires --regional-cadence-workload";
+        if (artifact_path.empty())
+            return "--regional-cadence-pass requires --artifact";
+        if (!SupportsRegionalCadenceWorkload())
+            return "--regional-cadence-pass requires fresh fixed inputs without other rosters";
+        if (!sim_budget_profile_path.empty() || sim_budget_profile)
+            return "--regional-cadence-pass cannot enforce a budget profile";
+        if (availability_trace || water_hash_trace)
+            return "--regional-cadence-pass cannot carry smoke traces";
+        return "";
+    }
     bool sim_budget = false; // Opt-in simulation stage observation; default artifact unchanged.
     // --sim-budget-profile <path>: operator-supplied budget profile (implies --sim-budget and
     // --smoke). Parsed and validated before any world creation; never affects simulation output.

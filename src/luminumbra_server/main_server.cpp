@@ -250,6 +250,16 @@ ServerCliOptions ParseOptions(int argc, char* argv[]) {
                 LUMINUMBRA_CORE_ERROR("--regional-cadence-anchors requires one of 1, 8, 32, 64");
                 options.parse_error = true;
             }
+        } else if (std::strcmp(arg, "--regional-cadence-pass") == 0) {
+            const char* value = next_value(i);
+            if (value && std::strcmp(value, "1") == 0) {
+                options.regional_cadence_pass = 1;
+            } else if (value && std::strcmp(value, "2") == 0) {
+                options.regional_cadence_pass = 2;
+            } else {
+                LUMINUMBRA_CORE_ERROR("--regional-cadence-pass requires 1 or 2");
+                options.parse_error = true;
+            }
         } else if (std::strcmp(arg, "--sim-budget") == 0) {
             options.smoke = true;
             options.sim_budget = true;
@@ -323,6 +333,10 @@ ServerCliOptions ParseOptions(int argc, char* argv[]) {
         LUMINUMBRA_CORE_ERROR("--regional-cadence-anchors requires --regional-cadence-workload");
         options.parse_error = true;
     }
+    if (const std::string refusal = options.RegionalCadencePassRefusal(); !refusal.empty()) {
+        LUMINUMBRA_CORE_ERROR("{}", refusal);
+        options.parse_error = true;
+    }
     return options;
 }
 
@@ -389,7 +403,8 @@ int main(int argc, char* argv[]) {
             "Usage: luminumbra_server_app [--smoke] [--populated-continuation] [--water-smoke] "
             "[--sim-budget] [--no-audio] "
             "[--sim-budget-profile <path>] [--regional-cadence-workload "
-            "[--regional-cadence-anchors <1|8|32|64>]] "
+            "[--regional-cadence-anchors <1|8|32|64>] [--regional-cadence-pass <1|2> "
+            "--artifact <path>]] "
             "[--heavy [--heavy-resim <n>]] "
             "[--record <path>] [--replay <path>] [--mutate-replay-fixture <path>] "
             "[--lockstep-loopback [--lockstep-delay-input <n>] [--lockstep-corrupt-tick <t>] "

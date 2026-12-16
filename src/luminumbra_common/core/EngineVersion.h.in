@@ -23,7 +23,7 @@ std::string_view GetEngineVersionString() noexcept;
 // ascending byte order. The early version scan skips each value so that an option's value is
 // never mistaken for a version flag (`--seed --version` is a seed, not a version request).
 // tools/ci/test_engine_version_scan.py keeps this table in step with both parsers.
-inline constexpr std::array<std::string_view, 113> kEarlyScanValueOptions = {
+inline constexpr std::array<std::string_view, 114> kEarlyScanValueOptions = {
     "--artifact",
     "--audio-telemetry-path",
     "--autosave-ticks",
@@ -74,6 +74,7 @@ inline constexpr std::array<std::string_view, 113> kEarlyScanValueOptions = {
     "--readiness-timeout",
     "--record",
     "--regional-cadence-anchors",
+    "--regional-cadence-pass",
     "--render-benchmark",
     "--render-benchmark-aovs",
     "--render-benchmark-frames",
