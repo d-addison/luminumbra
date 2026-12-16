@@ -54,6 +54,10 @@ set(COMMON_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/core/SystemConfig.cpp
     ${CMAKE_CURRENT_LIST_DIR}/core/GraphicsPresets.cpp
 
+    # Body state and intent ledger
+    ${CMAKE_CURRENT_LIST_DIR}/body/BodyCodec.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/body/IntentLedger.cpp
+
     # Read-only content overlays
     ${CMAKE_CURRENT_LIST_DIR}/vfs/ContentVfs.cpp
 
