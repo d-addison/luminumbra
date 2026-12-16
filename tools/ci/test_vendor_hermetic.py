@@ -56,7 +56,7 @@ def fake_archive(project: dict) -> bytes:
     """A small stand-in for a codeload archive: one top directory, the retained licence files."""
     top = f"{project['name']}-{project['commit']}"
     buffer = io.BytesIO()
-    with tarfile.open(fileobj=buffer, mode="w:gz", format=tarfile.PAX_FORMAT,
+    with tarfile.open(fileobj=buffer, mode="w:gz", encoding="utf-8", format=tarfile.PAX_FORMAT,
                       pax_headers={"comment": project["commit"]}) as archive:
         members = {"README.md": b"readme\n", "CMakeLists.txt": b"project(stand_in)\n"}
         for retained in project["retain"]:
@@ -98,7 +98,7 @@ class VendorHermeticTests(unittest.TestCase):
 
     def stage_cli(self, lock: Path, inputs: Path, stage: Path, *extra: str):
         return subprocess.run([sys.executable, "-B", str(STAGER), "--lock", str(lock), "--input-dir", str(inputs),
-                               "--stage-dir", str(stage), *extra], capture_output=True, text=True, check=False)
+                               "--stage-dir", str(stage), *extra], capture_output=True, encoding="utf-8", check=False)
 
     def test_shader_tools_disconnected(self):
         stager = load_stager()

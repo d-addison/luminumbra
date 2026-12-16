@@ -157,7 +157,7 @@ def extract_archive(project: dict, archive: Path, destination: Path) -> None:
     if destination.exists():
         raise StageError(f"{project['name']}: destination {project['extract_to']} already exists in the stage")
     total = 0
-    with tarfile.open(archive, "r:gz") as tar:
+    with tarfile.open(archive, "r:gz", encoding="utf-8") as tar:
         stamped = tar.pax_headers.get("comment")
         if stamped is not None and stamped != project["commit"]:
             raise StageError(f"{project['name']}: archive was cut from {stamped}, not {project['commit']}")
@@ -242,7 +242,7 @@ def stage(lock: dict, input_dir: Path, stage_dir: Path) -> bool:
 
 def run_tool(bin_dir: Path, suffix: str, name: str, *arguments: str) -> str:
     exe = bin_dir / f"{name}{suffix}"
-    run = subprocess.run([str(exe), *arguments], capture_output=True, text=True, check=False, timeout=60)
+    run = subprocess.run([str(exe), *arguments], capture_output=True, encoding="utf-8", check=False, timeout=60)
     if run.returncode != 0:
         raise StageError(f"{exe.name} failed with exit {run.returncode}: {(run.stdout + run.stderr).strip()[:300]}")
     return run.stdout
@@ -270,7 +270,7 @@ def report(lock: dict, bin_dir: Path, out: Path) -> None:
         exe = bin_dir / f"{name}{suffix}"
         if not exe.is_file():
             raise StageError(f"tool not built: {exe.name}")
-        run = subprocess.run([str(exe), *arguments], capture_output=True, text=True, check=False, timeout=60)
+        run = subprocess.run([str(exe), *arguments], capture_output=True, encoding="utf-8", check=False, timeout=60)
         text = (run.stdout + run.stderr).strip().splitlines()
         if run.returncode != 0 or not text:
             raise StageError(f"{exe.name} {' '.join(arguments)} failed with exit {run.returncode}")
