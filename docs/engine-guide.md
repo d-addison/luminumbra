@@ -207,6 +207,7 @@ indices, entities, ledger timestamps or weather history.
 | Field / condition | Validation |
 |---|---|
 | `simulationTick` | JSON unsigned integer in `[0, 2^62)`; absent means zero |
+| `legacyAmbientTick` | Regions-off worlds only: JSON unsigned integer, written once the world has ticked; absent means tick zero, and any other JSON type or a negative value refuses the open |
 | Version 2 calendar | Exactly `version`, `dayLengthTicks`, `daysPerYear`, `daylightNumerator`, `daylightDenominator`, `lunarCycleDays`; version is integer 2 |
 | `dayLengthTicks` | JSON integer in `[1, 2^31)` |
 | `daysPerYear` | JSON integer in `[1, 366]` |

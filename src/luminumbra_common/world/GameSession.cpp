@@ -609,6 +609,8 @@ struct GameSession::LoadedWorldState {
     std::uint64_t weather_schedule_tick = 0;
     Vec3 weather_schedule_anchor{};
     std::size_t water_sim_cursor = 0;
+    // Tick the ambient fields of a regions-off save were advanced to; 0 when absent.
+    std::uint64_t legacy_ambient_tick = 0;
     // Terrain mesher revision recorded by the loaded save; 0 when absent.
     std::uint32_t terrain_mesher_revision = 0;
     std::optional<Vec3> ambient_anchor;
@@ -6431,6 +6433,15 @@ bool GameSession::PrepareWorldMetadataTo(const fs::path& save_dir,
     if (!cursor) {
         return false;
     }
+    // Regions-off saves have no regional clock. Without a weather schedule they
+    // record the tick their wind, weather and Aether fields had reached, so a
+    // reload can re-derive them. Owner saves carry their own continuation.
+    const auto set_legacy_ambient_tick = [this](nlohmann::json& metadata, bool owner_save) {
+        metadata.erase("legacyAmbientTick");
+        const auto tick = GetSimulationTickCount();
+        if (!m_activeRegionsEnabled && !m_weatherSchedule && !owner_save && tick != 0)
+            metadata["legacyAmbientTick"] = tick;
+    };
     nlohmann::json owner_metadata;
     bool owner_metadata_missing = true;
     if (owner_bytes) {
@@ -6515,6 +6526,7 @@ bool GameSession::PrepareWorldMetadataTo(const fs::path& save_dir,
                     : Persistence::WorldSaveService::kContainerVersion;
         }
         metadata["waterSimCursor"] = cursor.value();
+        set_legacy_ambient_tick(metadata, owner_bytes != nullptr);
         // A partial save never raises what the destination already records.
         if (const auto revision = std::min(SavedTerrainMesherRevision(m_metadata),
                                            ReadTerrainMesherRevision(metadata));
@@ -6563,6 +6575,7 @@ bool GameSession::PrepareWorldMetadataTo(const fs::path& save_dir,
         // resimulates the exact windows the original would. Saves that predate this
         // field load as 0 (the fresh-boot value).
         {"waterSimCursor", cursor.value()}};
+    set_legacy_ambient_tick(metadata_json, owner_bytes != nullptr);
 
     if (m_metadata.seedConversionVersion != 0) {
         metadata_json["seedConversionVersion"] = m_metadata.seedConversionVersion;
@@ -7569,7 +7582,8 @@ bool GameSession::ReadPreparedWorldState(
                                                             &state.ambient_anchor,
                                                             &state.render_calendar,
                                                             &state.water_sim_cursor,
-                                                            stop) ||
+                                                            stop,
+                                                            &state.legacy_ambient_tick) ||
         (requires_active_regions && !options.active_regions)) {
         error = errors.empty()
                     ? "Incompatible configuration: this world requires sim.active_regions."
@@ -7705,10 +7719,12 @@ bool GameSession::ReadPreparedWorldState(
             state.continuation ? state.continuation->simulation_tick
             : options.active_regions
                 ? state.clock.tick()
-                : (state.weather_schedule
-                       ? state.weather_schedule_tick
-                       : (resetting_clock || options.weather_schedule ? std::uint64_t{0}
-                                                                      : options.simulation_tick));
+                : (state.weather_schedule ? state.weather_schedule_tick
+                                          : (state.legacy_ambient_tick != 0
+                                                 ? state.legacy_ambient_tick
+                                                 : (resetting_clock || options.weather_schedule
+                                                        ? std::uint64_t{0}
+                                                        : options.simulation_tick)));
         // Only the synchronous snapshot wrapper supplies existing energy. Worker
         // preparation passes nullptr and never reads a live session object.
         // Regional absence always denotes the default two channels.
@@ -7939,6 +7955,16 @@ void GameSession::AdoptWorldStateFrom(const fs::path& save_dir, LoadedWorldState
             m_windFieldSystem = std::make_unique<Systems::WindFieldSystem>(world_seed);
             m_aetherFieldSystem = std::make_unique<Systems::AetherFieldSystem>(world_seed);
         }
+    }
+    if (!saved.ledger && !replace_weather && !m_activeRegionsEnabled &&
+        !m_restoredOwnerContinuation && saved.legacy_ambient_tick != 0) {
+        // A regions-off save without a weather schedule records the tick its
+        // ambient fields had reached. Re-derive wind, weather and Aether at that
+        // tick through the same restoration the regional clock uses, and resume
+        // the simulation clock there, so the reloaded fields match the saved ones.
+        m_simulationClock.reset(saved.legacy_ambient_tick);
+        m_ambientFieldAnchor = m_metadata.spawnPoint;
+        RestoreAmbientFieldsAtTick(saved.legacy_ambient_tick);
     }
     if (saved.ledger && m_weatherSchedule && m_weatherSystem && m_windFieldSystem) {
         // The respawn and ambient anchors may have changed since weather's saved tick.

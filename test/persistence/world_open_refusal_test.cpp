@@ -6638,9 +6638,10 @@ TEST_F(WorldOpenRefusal, EmptyLegacyEnergySavePreservesRebasedCadence) {
     loaded.SetJobSystem(&jobs);
     loaded.ApplySystemConfig(*config.systems_config_override);
     ASSERT_TRUE(loaded.LoadWorld(session->GetMetadata().worldId));
-    EXPECT_EQ(loaded.GetSimulationTickCount(), 0u);
+    // A legacy load resumes at the saved tick; the saved cadence offset (7) rebases from it.
+    EXPECT_EQ(loaded.GetSimulationTickCount(), 1u);
     EXPECT_EQ(loaded.GetEnergyFieldState()->page_count(), 0u);
-    EXPECT_EQ(loaded.GetEnergyFieldState()->next_fire_tick(), 7u);
+    EXPECT_EQ(loaded.GetEnergyFieldState()->next_fire_tick(), 1u + 7u);
     runner.Shutdown();
 }
 
