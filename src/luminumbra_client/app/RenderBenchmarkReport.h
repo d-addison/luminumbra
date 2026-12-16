@@ -181,6 +181,16 @@ inline void add_far_budget_reporting(nlohmann::json& report,
     report["far_budget"] = std::move(block);
 }
 
+// Emit the same fields in per-frame v3/v4 rows and in all-schema averages.
+inline void add_far_render_metrics(nlohmann::json& row, const FarRenderSample& sample) {
+    row["cpu_far_session_ms"] = sample.session_ms;
+    row["cpu_far_wait_ms"] = sample.wait_ms;
+    row["cpu_far_pump_ms"] = sample.pump_ms;
+    row["cpu_far_submit_ms"] = sample.submit_ms;
+    row["far_mdi_commands"] = sample.mdi_commands;
+    row["far_mdi_indices"] = sample.mdi_indices;
+}
+
 inline void add_far_world_reporting(nlohmann::json& report, SampleRing& ring) {
     auto& block = report["far_world"];
     block["frames"] = nlohmann::json::array();
@@ -190,8 +200,15 @@ inline void add_far_world_reporting(nlohmann::json& report, SampleRing& ring) {
                               {"submission_refusal", nlohmann::json::object()},
                               {"suppressed_frames", 0},
                               {"unsettled_frames", 0}};
+    FarRenderSample totals;
     for (std::size_t i = 0; i < ring.size(); ++i) {
         const auto& sample = ring.at(ring.first() + i);
+        totals.session_ms += sample.far_render.session_ms;
+        totals.wait_ms += sample.far_render.wait_ms;
+        totals.pump_ms += sample.far_render.pump_ms;
+        totals.submit_ms += sample.far_render.submit_ms;
+        totals.mdi_commands += sample.far_render.mdi_commands;
+        totals.mdi_indices += sample.far_render.mdi_indices;
         const auto& far_state = sample.far_world;
         block["frames"].push_back(
             {{"frame", sample.frame},
@@ -240,6 +257,12 @@ inline void add_far_world_reporting(nlohmann::json& report, SampleRing& ring) {
             summary["unsettled_frames"].get<std::size_t>() + !far_frame_settled(far_state);
     }
     block["summary"] = std::move(summary);
+    if (ring.size()) {
+        nlohmann::json metrics;
+        add_far_render_metrics(metrics, totals);
+        for (const auto& [key, value] : metrics.items())
+            report["avg"][key] = value.get<double>() / static_cast<double>(ring.size());
+    }
 }
 
 inline void add_distributions(nlohmann::json& report, SampleRing& ring) {
@@ -259,6 +282,7 @@ inline void add_distributions(nlohmann::json& report, SampleRing& ring) {
             if (value)
                 metrics[metric].push_back(*value);
         }
+        add_far_render_metrics(row, sample.far_render);
         row["gpu_timer_unavailable"] = nlohmann::json::object();
         if (!sample.gpu)
             row["gpu_timer_unavailable"]["frame"] = sample.gpu_unavailable;

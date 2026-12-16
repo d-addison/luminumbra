@@ -367,6 +367,41 @@ TEST_F(GpuFrameArenaGl, TimestampCacheExpiresOnRestampAndRetirement) {
     Timestamps::destroy(&replacement, 1);
 }
 
+void APIENTRY UnexpectedAvailabilityPoll(GLuint, GLenum, GLint*) {
+    ADD_FAILURE() << "A resolved later timestamp must cover the earlier one without a poll";
+}
+
+TEST_F(GpuFrameArenaGl, TimestampPairPollsOnlyTheLaterStamp) {
+    using Luminumbra::Rendering::Rhi::Timestamps;
+    if (!Timestamps::counter_bits())
+        GTEST_SKIP() << "no timestamp counter";
+    Timestamps::Query pair[2];
+    Timestamps::create(pair, 2);
+    ASSERT_TRUE(pair[0] && pair[1]);
+    EXPECT_FALSE(Timestamps::pair_available(pair[0], pair[1]));
+    Timestamps::stamp(pair[0]);
+    Timestamps::stamp(pair[1]);
+    glFlush();
+    {
+        const ScopedGlEntry<PFNGLGETQUERYOBJECTIVPROC> late(glad_glGetQueryObjectiv,
+                                                            PendingTimestamp);
+        const ScopedGlEntry<PFNGLGETQUERYOBJECTUI64VPROC> guard(glad_glGetQueryObjectui64v,
+                                                                UnexpectedTimestampRead);
+        EXPECT_FALSE(Timestamps::pair_available(pair[0], pair[1]));
+    }
+    const double deadline = glfwGetTime() + 5.0;
+    while (!Timestamps::available(pair[1]) && glfwGetTime() < deadline)
+        glfwPollEvents();
+    ASSERT_TRUE(Timestamps::available(pair[1]));
+    {
+        const ScopedGlEntry<PFNGLGETQUERYOBJECTIVPROC> none(glad_glGetQueryObjectiv,
+                                                            UnexpectedAvailabilityPoll);
+        EXPECT_TRUE(Timestamps::pair_available(pair[0], pair[1]));
+    }
+    EXPECT_LE(Timestamps::result(pair[0]), Timestamps::result(pair[1]));
+    Timestamps::destroy(pair, 2);
+}
+
 TEST_F(GpuFrameArenaGl, CompletedFenceReusesRegionAndResetsCounters) {
     GpuFrameArena arena;
     ASSERT_TRUE(

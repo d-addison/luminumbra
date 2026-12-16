@@ -1,7 +1,10 @@
 #pragma once
 
+#include <array>
 #include <cstdint>
+#include <functional>
 #include <map>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -9,10 +12,65 @@
 
 namespace Luminumbra::Client::App {
 
+// Prop geometry is authored in metres in a right-handed bench frame: +Y is up and +Z is the
+// working direction. All prop coordinates below are expressed in that frame.
+using KitVec3 = std::array<double, 3>;
+
+struct KitFrame {
+    KitVec3 origin{};
+    std::array<KitVec3, 3> axes{}; // Orthonormal x, y, z with x cross y equal to z.
+};
+
+struct KitSocket {
+    std::string name;
+    KitFrame frame; // Expressed in the bench frame.
+};
+
+struct KitProxy {
+    enum class Shape {
+        Box,
+        Sphere,
+        Capsule,
+        Hull
+    };
+    Shape shape = Shape::Box;
+    KitVec3 center{};            // Box, sphere and capsule centre.
+    KitVec3 halfExtents{};       // Box only. Axis-aligned in the bench frame.
+    double radius = 0;           // Sphere and capsule.
+    double halfHeight = 0;       // Capsule cylinder half length along +Y.
+    std::vector<KitVec3> points; // Hull only.
+};
+
+// The placeable-object contract. Limits are shared with the offline validator in
+// tools/assets/asset_kit.py and documented in docs/schemas/asset-kit.v2.schema.json.
+struct KitProp {
+    static constexpr std::size_t maxFootprintVertices = 32;
+    static constexpr std::size_t maxProxies = 8;     // One structural body budget.
+    static constexpr std::size_t maxHullPoints = 32; // Per hull proxy.
+    static constexpr std::size_t maxSockets = 16;
+    static constexpr std::size_t maxMaterialSlots = 16;
+    static constexpr std::uint32_t maxMassGrams = 10'000'000;
+    static constexpr std::size_t maxContainerBytes = 16 * 1024;
+    KitFrame bench;
+    KitVec3 itemOrigin{};                         // Entity origin in the bench frame.
+    std::vector<std::array<double, 2>> footprint; // (x, z) with positive shoelace area.
+    std::array<double, 2> contactCentroid{};      // (x, z) area centroid of contact hull.
+    KitVec3 supportNormal{};                      // Unit vector in the bench frame.
+    std::uint32_t massGrams = 0;
+    std::string materialId;                           // Default physical material.
+    std::map<std::string, std::string> materialSlots; // GLB material name to material ID.
+    std::vector<KitProxy> proxies;
+    std::vector<KitSocket> sockets;
+    std::string fractureGlb;   // Fragment GLB key, empty if absent.
+    std::string containerJson; // Reserved free object, canonical dump.
+    bool morph = false;        // GLBs are validated with the morph profile and may carry targets.
+};
+
 struct KitPart {
     std::string kind;
-    std::string soundId;
+    std::string soundId;              // Empty for props, whose audio comes from material_id.
     std::vector<std::string> lodGlbs; // Index is the contiguous LOD level.
+    std::optional<KitProp> prop;      // Present exactly when kind is "prop".
 };
 
 struct BiomeContent {
@@ -22,10 +80,18 @@ struct BiomeContent {
     std::vector<std::string> scatterParts;           // Atlas order.
 };
 
+struct KitBundle {
+    std::uint32_t index = 0;
+    std::uint32_t count = 1;
+};
+
 struct WorldContentKit {
     static constexpr int materialVersion = 1;
     static constexpr int acousticVersion = 1;
+    int schemaVersion = 1; // 1 for asset_kit.v1, 2 for asset_kit.v2.
     std::string kitId;
+    KitBundle bundle;                              // {0,1} unless a v2 kit is split.
+    std::map<std::string, std::string> glbDigests; // GLB key to sha256, for bundle merging.
     std::map<std::string, KitPart> parts;
     std::vector<BiomeContent> biomes; // First-match order, not indexed by biome ID.
 };
@@ -34,10 +100,34 @@ struct WorldContentKit {
 // Admission verifies the exact bytes and all joins before returning any metadata.
 // Throws std::invalid_argument on malformed input or a mismatched reviewed pin.
 using KitGlbs = std::map<std::string, std::span<const std::uint8_t>>;
+struct KitLoadOptions {
+    // Resolves a physical material ID against the registry. Required when a v2 kit has props;
+    // the loader never guesses, so a missing resolver refuses every prop part.
+    std::function<bool(std::string_view)> hasPhysicalMaterial;
+};
+
 [[nodiscard]] WorldContentKit LoadWorldContentKit(std::string_view atlas,
                                                   std::string_view bindings,
                                                   std::string_view manifest,
                                                   const KitGlbs& glbs,
-                                                  std::string_view expectedSha256);
+                                                  std::string_view expectedSha256,
+                                                  const KitLoadOptions& options = {});
+
+// Loads a v2 kit manifest without a biome atlas. Prop-only kits and individual bundles of a
+// split kit use this entry point. The pin is the sha256 of the canonical manifest dump.
+// Surface and scatter parts load but stay unbound; biome resolution needs the full loader.
+// Throws std::invalid_argument when the manifest is v1 or otherwise malformed.
+[[nodiscard]] WorldContentKit LoadAssetKit(std::string_view manifest,
+                                           const KitGlbs& glbs,
+                                           std::string_view expectedSha256,
+                                           const KitLoadOptions& options = {});
+
+// Canonical manifest digest used as the pin for LoadAssetKit.
+[[nodiscard]] std::string AssetKitDigest(std::string_view manifest);
+
+// Merges every bundle of one split kit. Requires the same kit_id, schema version and
+// bundle.count, each index in [0, count) present exactly once, unique part IDs and sound IDs,
+// and identical digests for any GLB key shared between bundles. Throws std::invalid_argument.
+[[nodiscard]] WorldContentKit MergeKitBundles(std::span<const WorldContentKit> bundles);
 
 } // namespace Luminumbra::Client::App

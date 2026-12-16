@@ -737,12 +737,15 @@ bool FoliageOwnsRegion(const FoliageFieldPages& channel, RegionKey owner) {
     }
     return false;
 }
-std::uint64_t FoliageInputPriorTick(const ActiveRegionRecord& record) {
-    const auto prior = luminumbra::foliage::FoliagePriorTick(record);
+std::uint64_t FoliageInputPriorTick(const ActiveRegionRecord& record,
+                                    std::optional<std::uint64_t> completion) {
+    const auto prior = luminumbra::foliage::FoliagePriorTick(record, completion);
     return record.frozen_at == 0 ? std::max(prior, record.first_active) : prior;
 }
-bool FoliageHistoryExpired(const ActiveRegionRecord& record, std::uint64_t tick) {
-    const auto prior = FoliageInputPriorTick(record);
+bool FoliageHistoryExpired(const ActiveRegionRecord& record,
+                           std::optional<std::uint64_t> completion,
+                           std::uint64_t tick) {
+    const auto prior = FoliageInputPriorTick(record, completion);
     return record.state != RegionState::Frozen && prior <= tick &&
            tick - prior >= luminumbra::foliage::FoliageWindowReplay::kStepBudget;
 }
@@ -1060,7 +1063,9 @@ struct GameSession::FoliageStep {
             const auto& records = session.m_activeRegionLedger.records();
             const auto found = records.find(key);
             return found != records.end() &&
-                   FoliageHistoryExpired(found->second, session.m_worldClock.tick());
+                   FoliageHistoryExpired(found->second,
+                                         session.m_activeRegionLedger.foliage_completion(key),
+                                         session.m_worldClock.tick());
         };
         for (const bool soil : {true, false}) {
             const auto& channel =
@@ -1138,7 +1143,10 @@ struct GameSession::FoliageStep {
             session.m_registry, session.m_authorityProfile.elapsed_consumers);
         auto& step = *candidate;
         for (const auto& [key, record] : session.m_activeRegionLedger.records()) {
-            step.last_ticks.emplace(key, luminumbra::foliage::FoliagePriorTick(record));
+            step.last_ticks.emplace(
+                key,
+                luminumbra::foliage::FoliagePriorTick(
+                    record, session.m_activeRegionLedger.foliage_completion(key)));
             step.committed_ticks.emplace(key, record.last_ticked);
             step.IndexOwner(key, record);
             if (record.frozen_at != 0 && record.state != RegionState::Frozen) {
@@ -1191,7 +1199,9 @@ struct GameSession::FoliageStep {
         // Bootstrap runs once, bounded by the participant roster and kMaxRegions.
         for (const auto& [key, record] : session.m_activeRegionLedger.records()) {
             if ((unowned || history_owners.contains(key)) && record.state != RegionState::Frozen) {
-                step.TrackInputs(key, FoliageInputPriorTick(record));
+                step.TrackInputs(key,
+                                 FoliageInputPriorTick(
+                                     record, session.m_activeRegionLedger.foliage_completion(key)));
             }
         }
         session.m_registry.ctx().emplace<luminumbra::foliage::FarmingReplayGate>();
@@ -1288,7 +1298,9 @@ struct GameSession::FoliageStep {
                 key,
                 std::pair{found->second.state,
                           std::pair{found->second.cadence_shift, found->second.cadence_phase}});
-            step.last_ticks.try_emplace(key, luminumbra::foliage::FoliagePriorTick(found->second));
+            step.last_ticks.try_emplace(key,
+                                        luminumbra::foliage::FoliagePriorTick(
+                                            found->second, ledger.foliage_completion(key)));
             step.committed_ticks.try_emplace(key, found->second.last_ticked);
         }
         DiscoverBorders(session.m_fieldPages, ledger.records());
@@ -1850,6 +1862,8 @@ struct GameSession::FoliageStep {
     void Commit(GameSession& session) noexcept {
         registry.Commit(session.m_registry);
         session.m_fieldPages.adopt_foliage(std::move(pages));
+        // Publish completion before the acknowledgement so the stamp covers the window.
+        session.m_activeRegionLedger.commit_foliage_completions();
         for (const auto& [key, token] : windows.resumes) {
             session.m_activeRegionLedger.acknowledge_resume(key, token);
             pending.erase(key);
@@ -4400,12 +4414,9 @@ void GameSession::PublishRegionConsumers(FieldPageState* fields,
                              : std::span<const std::pair<RegionKey, std::uint64_t>>{};
     const auto next_id =
         foliage ? foliage->registry.next_id() : m_activeRegionLedger.next_persistent_id();
-    // Validate all known work before publishing foliage or energy. A consumer may have
-    // invalidated an owner; final admission also rechecks callbacks and regional water.
-    if (!m_activeRegionLedger.prepare_energy_work(ages, m_regionCompletedWork, next_id)) {
-        throw std::runtime_error("Regional registers refused");
-    }
     if (foliage) {
+        std::vector<RegionKey> resumed;
+        resumed.reserve(foliage->windows.resumes.size());
         for (const auto& [key, token] : foliage->windows.resumes) {
             const auto found = m_activeRegionLedger.records().find(key);
             if (found == m_activeRegionLedger.records().end() ||
@@ -4413,7 +4424,18 @@ void GameSession::PublishRegionConsumers(FieldPageState* fields,
                 found->second.frozen_at != token) {
                 throw std::runtime_error("Stale foliage resume token");
             }
+            resumed.push_back(key);
         }
+        // Stage the exclusive completion stamps of the windows this commit materializes.
+        // Capacity failure throws here, before any publication, into the region fault path.
+        m_activeRegionLedger.prepare_foliage_completions(resumed, m_worldClock);
+    }
+    // Validate all known work before publishing foliage or energy. A consumer may have
+    // invalidated an owner; final admission also rechecks callbacks and regional water.
+    if (!m_activeRegionLedger.prepare_energy_work(ages, m_regionCompletedWork, next_id)) {
+        throw std::runtime_error("Regional registers refused");
+    }
+    if (foliage) {
         foliage->PreparePublication(*this);
     }
     // Backend bindings and weather projections can allocate. Prepare them against
@@ -6190,7 +6212,7 @@ GameSession::FarCaptureBinding GameSession::AcquireFarWorldCaptureBinding() cons
     }
     return {m_farWorldAuthorityProducer, m_worldSystem, m_worldRevision, m_farWorldBindingEpoch};
 }
-bool GameSession::PumpFarWorldAuthorityCapture(bool prepare_only) {
+bool GameSession::PumpFarWorldAuthorityCapture(bool prepare_only, bool* stream_wait_requested) {
     if (!m_farWorldAuthorityProducer || !m_worldUsable || !IsSimulationTickBoundary()) {
         return false;
     }
@@ -6223,6 +6245,10 @@ bool GameSession::PumpFarWorldAuthorityCapture(bool prepare_only) {
             return false;
         }
         m_farWorldSourceNeedsRefresh = false;
+    }
+    if (prepare_only && stream_wait_requested) {
+        *stream_wait_requested = m_farWorldAuthorityProducer->needs_capture_boundary();
+        return true;
     }
     if (m_farWorldAuthorityProducer->needs_capture_boundary()) {
         m_worldSystem->quiesce_streaming_jobs_for_save();
@@ -7643,7 +7669,8 @@ bool GameSession::ReadPreparedWorldState(
             if (found == history_records.end() || found->second.state == RegionState::Frozen) {
                 return true;
             }
-            if (FoliageHistoryExpired(found->second, state.clock.tick())) {
+            if (FoliageHistoryExpired(
+                    found->second, state.ledger->foliage_completion(owner), state.clock.tick())) {
                 state.input_refused = true;
                 error = "Pending foliage history cannot be loaded.";
                 return false;

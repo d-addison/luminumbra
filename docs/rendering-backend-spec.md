@@ -339,6 +339,14 @@ Storage images and buffers are owned by the adapter. A fullscreen draw can
 sample a compute-owned image when the registry has no entry for it, which is how
 the froxel volumes reach aerial rendering and capture.
 
+Luminance copies the reduction into the asynchronous ring. Hi-Z exposes each
+written mip to the next reduction, including odd edge texels. It stays off
+by default. Froxel injection makes the scatter volume visible to integration,
+which makes its output visible to sampling. Foliage counts groups, scans
+three times and emits blades in order. The final barrier covers vertex fetch,
+indirect arguments, storage and copies. Benchmark windows snapshot their own
+command counts asynchronously and reject an unavailable result at reporting.
+
 1. **Device and queues.** Create on the window/render thread. Return either a
    live device and immutable capability snapshot or a classified failure. Expose
    one graphics queue supporting compute and copies first. Optional dedicated
@@ -506,7 +514,14 @@ and timing. Cover menu/HUD, clipping, DPI, filters and transparent compositing.
 Migrate the separate ImGui debug adapter and preview hosts before any backend
 switch.
 
-## Verification and landing order
+## Verification and landing order {#rhi-verification-and-landing}
+
+Use the [implementation batches for steps 7, 8, 10 and 11](@ref rhi-steps-7-11-tasks)
+for the parallel tooling work, per-pass evidence and step 12 handoff.
+The owner has signed off on steps 12–16. The technical prerequisites remain,
+including the #79 boundary review for step 12 and #96 for step 16.
+Native correctness and visual checks remain in scope. Native timing,
+profiling and performance comparisons move to v0.8.0.
 
 For every GL restructuring change build parent and candidate with the same
 compiler, flags, assets and Mesa version. Under Xvfb with `-noreset` and
@@ -568,7 +583,8 @@ sites, leaving **3,418**. Step 4 removes another 89 sites, leaving **3,329**
 across 51 files. Step 5 removes 321 more sites, leaving **3,008** across
 46 files. Step 6 removes 77 sites from the step 4 tree, leaving **3,252**.
 The integration of steps 5 and 6 leaves **2,931** across 43 files, after routing
-the software-renderer probe through the timestamp backend.
+the software-renderer probe through the timestamp backend. Step 6.5 then removes
+the 76 foliage sites, leaving **2,855** across 43 files.
 
 Each row below includes the preceding GL checks while GL is changing. Rows with
 multiple passes or subsystems are repeated **once per named pass or subsystem**,
@@ -583,7 +599,7 @@ repetitions can land separately. Rows 1–6 are implemented.
 | 3 | 2 | No | `Shader`, `ShaderReflection`, `PassShaderLayouts`, `ProgramBinaryCache` move GL implementations and adopt programs | Per-layout mutation, reload and cold/warm cache tests keep last good program. |
 | 4 | 3 | No | `GpuFrameArena`, `AsyncReadbackRing`, `BenchmarkGpuQueries`, `GlDebugOutput`, `PassGlHelpers` one service at a time | Wrap, reuse, unavailable query and marker balance tests. No blocking reads. |
 | 5 | 3, 4 | No | `FinalBlitPass`, SSAO, TAAU, lighting, sky, post and LUT draws | Scale, history reset, depth, LUT and presentation captures match. |
-| 6 | 4 | No | Luminance, Hi-Z, froxel and foliage compute in dependency order | Readback, odd mip extents, storage-to-sample and indirect draw reference checks. |
+| 6 | 4 | No | `rhi/Compute.h`, GL adapter, luminance, Hi-Z, froxel and foliage compute | Compare asynchronous readbacks, odd mip edges, storage-to-sample barriers, blade order and all indirect command words. |
 | 7 | 5, 6 | No | `Mesh`, pools, shadows, G-buffer, static, foliage, impostor, plant, decal, particle, water, waterfall and glass passes | Per-pass indexed/indirect, skinning, reversed depth, blend and occlusion fixtures. Coordinate with active pass lanes. |
 | 8 | 7 | No | Far upload, far draws, replay, `DebugViewPass`, terrain coverage, readback and diagnostics | Ladder coverage, ownership, replay rollback and inspector outputs match. |
 | 9 | 3, 4, 5 | No | RmlUi geometry, textures, clipping, layers, filters, then ImGui and previews | UI smoke captures, resize, nested clip, filter and viewport tests. |

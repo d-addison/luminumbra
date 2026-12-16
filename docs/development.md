@@ -596,7 +596,7 @@ on the current head rather than an old draft-event rerun. Persistent stale
 merge-ref checks require a fresh pull request event/ref, such as closing and
 reopening the pull request.
 
-The required `Linux / GCC` aggregate waits for both GCC shards and the separate
+The required `Linux / GCC` aggregate waits for all three GCC shards and the separate
 `Linux / Python contracts` job. The Python job runs on Ubuntu 24.04 with a
 20-minute timeout and the same draft rejection as the GCC producer. It installs
 numpy, Pillow and jsonschema and runs `ci_paths.py python-tests --jobs 2`, which runs

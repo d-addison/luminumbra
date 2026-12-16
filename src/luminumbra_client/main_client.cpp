@@ -2791,6 +2791,7 @@ int main(int argc, char* argv[]) {
     std::optional<std::chrono::steady_clock::time_point> budget_origin;
     std::optional<std::uint64_t> budget_timing_frame;
     bool budget_storage_complete = true;
+    Measurement::FarRenderSample far_render;
     const auto begin_budget_frame = [&] {
         if (!budget_measurement)
             return std::chrono::steady_clock::time_point{};
@@ -2803,6 +2804,13 @@ int main(int argc, char* argv[]) {
         if (!budget_measurement || !budget_origin)
             return;
         const auto end = std::chrono::steady_clock::now();
+        const auto& s = renderPipeline.get_last_render_pass_stats();
+        far_render.session_ms += s.cpu_far_session_ms;
+        far_render.wait_ms += s.cpu_far_wait_ms;
+        far_render.pump_ms += s.cpu_far_pump_ms;
+        far_render.submit_ms += s.cpu_far_submit_ms;
+        far_render.mdi_commands += s.far_mdi_commands;
+        far_render.mdi_indices += s.far_mdi_indices;
         auto observed =
             Measurement::ProjectFarBudget(renderPipeline.far_world_diagnostic(),
                                           !Luminumbra::Rendering::FarWorldReportSuppressed(
@@ -2861,10 +2869,10 @@ int main(int argc, char* argv[]) {
                     return binding.current();
                 },
             .prepare =
-                [](void* context) {
+                [](void* context, bool& stream_wait_requested) {
                     return static_cast<Luminumbra::world::GameSession*>(context)
                         ->PumpFarWorldAuthorityCapture(
-                            /*prepare_only=*/true);
+                            /*prepare_only=*/true, &stream_wait_requested);
                 },
             .fence =
                 [](void* context, bool paused) {
@@ -4593,15 +4601,27 @@ int main(int argc, char* argv[]) {
     if (benchmark_v4)
         workload_warmup_wall.reserve(
             static_cast<std::size_t>(g_app.capture.render_benchmark_warmup));
-    const auto observe_workload_window = [&]() {
-        const auto* foliage = renderPipeline.foliage();
-        const auto counts = foliage ? foliage->observe_counts()
-                                    : Luminumbra::Rendering::FoliagePass::CountObservation{};
-        return nlohmann::json{{"instances", counts.instances},
-                              {"candidates", counts.candidates},
-                              {"candidate_slots", counts.candidate_slots},
-                              {"backend", counts.gpu ? "gpu" : "cpu"},
-                              {"observation", "window_end"}};
+    std::unordered_map<std::string, Luminumbra::Rendering::FoliagePass::CountReadback>
+        foliage_windows;
+    const auto observe_workload_window = [&](const char* name) {
+        auto& snapshot = foliage_windows[name];
+        if (const auto* foliage = renderPipeline.foliage())
+            foliage->observe_counts(snapshot);
+    };
+    const auto resolve_workload_windows = [&]() {
+        for (auto& [name, snapshot] : foliage_windows) {
+            const auto counts = snapshot.consume();
+            if (!counts) {
+                LUMINUMBRA_CORE_ERROR("Benchmark foliage count unavailable for {}", name);
+                return false;
+            }
+            workload_windows[name]["foliage"] = {{"instances", counts->instances},
+                                                 {"candidates", counts->candidates},
+                                                 {"candidate_slots", counts->candidate_slots},
+                                                 {"backend", counts->gpu ? "gpu" : "cpu"},
+                                                 {"observation", "window_end"}};
+        }
+        return true;
     };
     auto active_overrides =
         benchmark_v3 ? Measurement::render_overrides(argc, argv) : nlohmann::json::object();
@@ -5357,6 +5377,7 @@ int main(int argc, char* argv[]) {
         const auto measured_frame_id = static_cast<std::uint64_t>(
             g_app.capture.render_benchmark_warmup + g_app.benchmark.measuredFrames);
         budget_timing_frame.reset();
+        far_render = {};
         if (!benchmark_v3 && g_rb_active && upload_warmup_complete &&
             g_app.benchmark.measuredFrames < g_app.capture.render_benchmark_frames)
             budget_timing_frame = measured_frame_id;
@@ -5580,8 +5601,8 @@ int main(int argc, char* argv[]) {
                     {"elapsed_ms",
                      std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() -
                                                                benchmark_process_start)
-                         .count()},
-                    {"foliage", observe_workload_window()}};
+                         .count()}};
+                observe_workload_window("startup");
                 g_rb_frame_start = std::chrono::steady_clock::now();
                 g_app.benchmark.previousFrameEnd = g_rb_frame_start;
             }
@@ -8388,7 +8409,7 @@ int main(int argc, char* argv[]) {
                         workload_warmup_wall.push_back(wall_ms > 0 ? wall_ms
                                                                    : cpu_submit_ms + present_ms);
                         if (rb_warm == g_app.capture.render_benchmark_warmup) {
-                            workload_windows["warmup"]["foliage"] = observe_workload_window();
+                            observe_workload_window("warmup");
                             rb_prev_end = std::chrono::steady_clock::now();
                         }
                     }
@@ -8401,6 +8422,7 @@ int main(int argc, char* argv[]) {
                 auto& frame_sample = benchmark_v3 ? measured_samples->at(frame_id)
                                                   : measured_samples->append(frame_id);
                 const auto far_state = renderPipeline.far_world_reporting_state();
+                frame_sample.far_render = far_render;
                 auto& far_sample = frame_sample.far_world;
                 far_sample.requested_mode =
                     Luminumbra::Rendering::FarWorldModeName(far_state.selection.requested);
@@ -8495,7 +8517,7 @@ int main(int argc, char* argv[]) {
                     if (traversal_ticks == static_cast<std::uint64_t>(traversal->expectedTicks)) {
                         g_app.capture.render_benchmark_frames = rb_count;
                         if (benchmark_v4)
-                            workload_windows["measured"]["foliage"] = observe_workload_window();
+                            observe_workload_window("measured");
                     } else if (rb_count == static_cast<int>(Measurement::kMaxFrames)) {
                         LUMINUMBRA_CORE_ERROR("Traversal exhausted its 18000-frame measurement "
                                               "ring before completion");
@@ -8863,6 +8885,10 @@ int main(int argc, char* argv[]) {
                         warm["distribution"][names[index]] = warm_stats[index];
                     workload_windows["measured"]["distribution"] =
                         j["distribution"]["frame_wall_ms"];
+                    if (!resolve_workload_windows()) {
+                        exit_code = 2;
+                        break;
+                    }
                     j["windows"] = workload_windows;
                     auto& actions = j["workload"]["actions"] = nlohmann::json::array();
                     for (std::size_t index = 0; index < workload_action_records.size(); ++index) {
@@ -8912,11 +8938,8 @@ int main(int argc, char* argv[]) {
                     rb_cpu_prop / n,
                     rb_cpu_post / n);
                 {
-                    // render_frame FULL wall captures every pass's CPU submit
-                    // (skybox/water/foliage/lighting/aerial had no cpu_* sub-timer);
-                    // poll is the window/input pump. Whatever remains after these +
-                    // sim/stream/foliage-rebuild/ui is the true residual (scenario harness,
-                    // etc).
+                    // The phase clocks start after session preparation. Static
+                    // props and far submission are already inside G-buffer.
                     const double _rcall = rb_render_call / n, _poll = rb_poll / n,
                                  _scatter = rb_scatter / n;
                     const double _known = _rcall + _poll + _scatter + rb_sim / n + rb_stream / n +
@@ -8932,12 +8955,15 @@ int main(int argc, char* argv[]) {
                         rb_ui / n,
                         _poll);
                     LUMINUMBRA_CORE_INFO(
-                        "  render_frame FULL wall {:.3f} ms (vs cpu_* sub-timers {:.3f}: the "
-                        "delta "
-                        "is "
-                        "skybox/water/foliage/lighting/aerial submit) | residual {:.3f} ms",
+                        "  render_frame FULL wall {:.3f} ms | far session {:.3f} "
+                        "(stream wait {:.3f}, pump {:.3f}) | prepare through post {:.3f} "
+                        "(far submit {:.3f}) | outside render residual {:.3f} ms",
                         _rcall,
+                        j["avg"]["cpu_far_session_ms"].get<double>(),
+                        j["avg"]["cpu_far_wait_ms"].get<double>(),
+                        j["avg"]["cpu_far_pump_ms"].get<double>(),
                         (rb_cpu_prep + rb_cpu_shadow + rb_cpu_gbuf + rb_cpu_post) / n,
+                        j["avg"]["cpu_far_submit_ms"].get<double>(),
                         std::max(0.0, cpu - _known));
                 }
                 glfwSetWindowShouldClose(window, GLFW_TRUE);
@@ -9014,6 +9040,7 @@ int main(int argc, char* argv[]) {
     };
 
     trace_shutdown("query_cleanup_started");
+    foliage_windows.clear();
     if (benchmark_queries) {
         renderPipeline.set_benchmark_gpu_queries(nullptr);
         benchmark_queries->shutdown();

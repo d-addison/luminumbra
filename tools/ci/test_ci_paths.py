@@ -69,6 +69,48 @@ class PathGateTests(unittest.TestCase):
         self.assertIn('"${CMAKE_SOURCE_DIR}/' + suite + '" PythonTestsRunnerTests.test_${test_method}', cmake)
         self.assertIn("set_tests_properties(CiPythonRunner_${test_method} PROPERTIES TIMEOUT 30)", cmake)
 
+    def test_native_contract_suites_scheduled_once(self):
+        roster = gate.NATIVE_CONTRACT_TESTS
+        self.assertEqual(len(roster), 16)
+        self.assertEqual(len(set(roster)), len(roster))
+        self.assertTrue(all(re.fullmatch(r"tools/qualify/test_native_[a-z_]+\.py", name) for name in roster))
+        # Every present suite is its own command, exactly once, on the one shared path.
+        commands = gate.python_test_commands(ROOT)
+        scheduled = [command[0] for command in commands]
+        for name in roster:
+            if (ROOT / name).is_file():
+                self.assertEqual(scheduled.count(name), 1, name)
+                self.assertIn((name,), commands)
+            else:
+                self.assertNotIn(name, scheduled)
+        self.assertEqual(gate.native_contract_roster(ROOT)["duplicated"], [])
+        self.assertEqual(gate.native_contract_roster(ROOT)["unlisted"], [])
+        # Both workflow lanes reach the roster only through the shared command.
+        for workflow, needle in ((".github/workflows/ci.yml", "tools/ci/ci_paths.py python-tests"),
+                                 (".github/workflows/windows-build.yml", "tools/ci/ci_paths.py python-tests")):
+            text = (ROOT / workflow).read_text(encoding="utf-8")
+            self.assertIn(needle, text, workflow)
+            self.assertNotIn("test_native_", text, workflow)
+        # An omitted, a twice-scheduled and an unlisted file are each detected.
+        full = [(name,) for name in roster]
+        self.assertEqual(gate.native_contract_roster(ROOT, full), {"missing": [], "duplicated": [], "unlisted": []})
+        omitted = [command for command in full if command != (roster[0],)]
+        self.assertEqual(gate.native_contract_roster(ROOT, omitted)["missing"], [roster[0]])
+        twice = full + [(roster[1],)]
+        self.assertEqual(gate.native_contract_roster(ROOT, twice)["duplicated"], [roster[1]])
+        stray = full + [("tools/qualify/test_native_extra.py",)]
+        self.assertEqual(gate.native_contract_roster(ROOT, stray)["unlisted"],
+                         ["tools/qualify/test_native_extra.py"])
+        # The finite list does not widen: an unknown native-looking file is still unrunnable.
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+            (root / "tools/qualify").mkdir(parents=True)
+            for name in (roster[0], "tools/qualify/test_native_unlisted.py"):
+                (root / name).write_text("pass\n", encoding="utf-8")
+            self.assertEqual(gate.unrunnable_python_tests(root), ["tools/qualify/test_native_unlisted.py"])
+            self.assertEqual(gate.native_contract_commands(root), [(roster[0],)])
+
     def test_glad_reproducible_contract_is_registered_and_routed(self):
         suite = "tools/ci/test_glad_reproducible.py"
         self.assertEqual(gate.PYTHON_TESTS.count(suite), 1)

@@ -204,6 +204,8 @@ struct RenderPipeline::FarSessionState {
     std::vector<World::FarTileKey> wanted, previous;
     bool attempted = false, paused = false;
     bool pumped_while_settling = false;
+    FarStreamWait stream_wait;
+    double wait_ms = 0, pump_ms = 0;
 };
 
 RenderPipeline::RenderPipeline()
@@ -1704,18 +1706,41 @@ void RenderPipeline::prepare_far_world_session(Systems::SHIELD_WorldSystem& worl
     // Preparation runs even while effective selection is still Legacy. Refresh
     // saved authority through the session, but delegate every capture pump to the
     // controller. Workers finish before any new source image copies live data.
-    if (!state.host.prepare(state.host.context))
+    bool stream_wait_requested = false;
+    if (!state.host.prepare(state.host.context, stream_wait_requested))
         return;
     if (World::ComputeFarWantedSet(camera.Position.x, camera.Position.z, state.wanted) !=
         World::FarWantedError::None)
         return;
-    if (state.wanted != state.previous) {
+    const bool wanted_changed = state.wanted != state.previous;
+    // The controller can queue a successor in any phase. Fence only when the
+    // producer actually starts copying published data. Keep the older eager
+    // boundary as a comparison, including its coalesced readiness requests.
+    const bool copy_only = PerformanceLevers().Enabled(PerfLever::FarCopyWait);
+    const auto drain = [&] {
+        const auto begin = std::chrono::steady_clock::now();
         world_system.quiesce_streaming_jobs_for_save();
-        if (state.controller->Request(state.wanted))
-            state.previous = state.wanted;
-    }
+        state.wait_ms =
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin)
+                .count();
+    };
+    if (!copy_only && state.stream_wait.Take(state.controller->phase(),
+                                             stream_wait_requested || wanted_changed,
+                                             PerformanceLevers().Enabled(PerfLever::FarWaitPrune)))
+        drain();
+    if (wanted_changed && state.controller->Request(state.wanted))
+        state.previous = state.wanted;
     const bool warmup = state.host.benchmark_warmup && state.host.benchmark_warmup();
-    state.controller->Pump(m_far_world_frame + 1, warmup);
+    const auto pump_begin = std::chrono::steady_clock::now();
+    state.controller->Pump(m_far_world_frame + 1, warmup, [&] {
+        if (copy_only)
+            drain();
+    });
+    // Keep the benchmark's wait and pump intervals disjoint.
+    state.pump_ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - pump_begin)
+            .count() -
+        (copy_only ? state.wait_ms : 0.0);
     state.pumped_while_settling = presentation == UploadPresentation::Settled;
 }
 
@@ -1765,6 +1790,7 @@ void RenderPipeline::prepare_world_swap() {
     if (m_far_session) {
         m_far_session->controller.reset();
         m_far_session->previous.clear();
+        m_far_session->stream_wait = {};
         m_far_session->attempted = false;
         m_far_session->pumped_while_settling = false;
         m_far_ladder_binding = {};
@@ -2856,6 +2882,7 @@ void RenderPipeline::begin_gpu_pass_timer(GpuTimerPass pass) {
         return;
     }
     GpuTimerFrameSlot& slot = m_gpu_timers.slots[m_gpu_timers.frame_index % kGpuTimerFrameRing];
+    slot.issued[index] = false;
     Rhi::Timestamps::stamp(slot.begin_queries[index]);
 }
 
@@ -2883,6 +2910,7 @@ void RenderPipeline::collect_gpu_pass_timers() {
     m_last_render_pass_stats.gpu_timers_supported = m_gpu_timers.supported;
     bool resolved_sample_this_frame = false;
     if (m_gpu_timers.supported) {
+        const bool single_poll = PerformanceLevers().Enabled(PerfLever::GpuTimerPoll);
         // Read the slot written two frames ago. The slot is not reused until
         // the next frame, so polling here never has to block the CPU.
         GpuTimerFrameSlot& read_slot =
@@ -2896,8 +2924,17 @@ void RenderPipeline::collect_gpu_pass_timers() {
                 }
                 continue;
             }
-            if (!Rhi::Timestamps::available(read_slot.begin_queries[pass]) ||
-                !Rhi::Timestamps::available(read_slot.end_queries[pass])) {
+            // GL 4.5 query objects guarantee that earlier queries of the same
+            // type are available once the later timestamp is available, so the
+            // single-poll lever polls only the end stamp.
+            if (!single_poll) {
+                if (!Rhi::Timestamps::available(read_slot.begin_queries[pass]) ||
+                    !Rhi::Timestamps::available(read_slot.end_queries[pass])) {
+                    // Not resolved yet: keep the previous sample instead of stalling.
+                    continue;
+                }
+            } else if (!Rhi::Timestamps::pair_available(read_slot.begin_queries[pass],
+                                                        read_slot.end_queries[pass])) {
                 continue;
             }
             const auto begin_ns = Rhi::Timestamps::result(read_slot.begin_queries[pass]);
@@ -3125,6 +3162,7 @@ void RenderPipeline::ensure_terrain_culling_hierarchy(
     }
 
     m_hierarchicalCuller.BuildHierarchy(renderable_chunks);
+    ++m_shadow_terrain_revision;
     m_terrainCullingCache.residency_revision = m_terrain_residency.revision();
     m_terrainCullingCache.chunk_count = m_terrain_residency.size();
     m_terrainCullingCache.valid = true;
@@ -3168,8 +3206,12 @@ void RenderPipeline::render_frame(entt::registry& registry,
     const auto purpose = m_offscreen_target_active ? FarWorldPurpose::OffscreenPreview
                          : m_far_world_preview     ? FarWorldPurpose::Preview
                                                    : FarWorldPurpose::World;
-    if (m_far_session && purpose == FarWorldPurpose::World)
+    const auto far_session_begin = std::chrono::steady_clock::now();
+    if (m_far_session && purpose == FarWorldPurpose::World) {
+        m_far_session->wait_ms = m_far_session->pump_ms = 0;
         prepare_far_world_session(world_system, camera, presentation);
+    }
+    const auto far_session_end = std::chrono::steady_clock::now();
     select_frame_far_world(
         FarWorldSubmissionOverride(
             ApplyLegacyFarWorldEnable(m_far_world->Selection(purpose), m_legacy_far_enabled),
@@ -3179,6 +3221,13 @@ void RenderPipeline::render_frame(entt::registry& registry,
     ++m_far_world_frame;
     prepare_frame(
         registry, world_system, camera, deltaTime, wireframe, presentation, sky_publication);
+    // prepare_frame resets the counters, including on a held upload frame.
+    if (m_far_session && purpose == FarWorldPurpose::World) {
+        m_last_render_pass_stats.cpu_far_session_ms =
+            std::chrono::duration<double, std::milli>(far_session_end - far_session_begin).count();
+        m_last_render_pass_stats.cpu_far_wait_ms = m_far_session->wait_ms;
+        m_last_render_pass_stats.cpu_far_pump_ms = m_far_session->pump_ms;
+    }
     if (!m_frame_prepared.valid)
         return;
     if (m_far_session && purpose == FarWorldPurpose::World)
@@ -3753,7 +3802,6 @@ void RenderPipeline::execute_stage_shadow(const Camera& camera) {
         RenderContext shadow_ctx;
         shadow_ctx.frozen_replay = m_far_world_paired;
         shadow_ctx.registry = &m_render_registry;
-        m_shadow_pass->set_tree_caster_frame(camera.Position, m_wall_clock_time);
         if (m_shadow_pass->tree_casters_enabled() && !m_far_world_paired) {
             RenderContext caster_ctx;
             caster_ctx.camera = &camera;
@@ -3761,9 +3809,12 @@ void RenderPipeline::execute_stage_shadow(const Camera& camera) {
             m_gbuffer_pass->prepare_shadow_casters(
                 caster_ctx, *m_frame_prepared.registry, tree_impostor_enabled());
         }
+        m_shadow_pass->set_tree_caster_frame(
+            camera.Position, m_wall_clock_time, !m_gbuffer_pass->shadow_caster_positions().empty());
         ShadowPassInput shadow_input;
         shadow_input.light_space_matrices = get_light_space_matrices(camera);
         shadow_input.submit_terrain = make_terrain_submitter();
+        shadow_input.terrain_revision = m_shadow_terrain_revision;
         // translucent occluders for the tint cascade.
         shadow_input.glass_items = &m_glass_pane_items;
         shadow_input.glass_vao = m_glass_quad_vao;
@@ -3875,6 +3926,10 @@ void RenderPipeline::execute_stage_gbuffer(const Camera& camera) {
             return TerrainSubmitStats{visible_chunks.size(), draws, indices};
         };
         gbuffer_input.far_selection = m_frame_far_selection;
+        // Full-manifest qualification and paired replay require every draw.
+        gbuffer_input.session_visibility =
+            m_far_session && m_far_session->controller && !m_far_world_full_manifest &&
+            !m_far_world_paired && !m_offscreen_target_active && !m_terrain_coverage_enabled;
         gbuffer_input.legacy_far = legacy_far_compatibility();
         if (m_frame_far_selection.effective == FarWorldMode::Ladder)
             gbuffer_input.ladder_terrain_coverage = &m_far_world->TerrainCoverage();
@@ -3882,8 +3937,16 @@ void RenderPipeline::execute_stage_gbuffer(const Camera& camera) {
             gbuffer_input.submit_ladder = [this, &camera](const FarWorldPrepareDraw& prepare) {
                 // The renderer is GL-free, so its debug group lives at the call site.
                 PassGl::ScopedDebugGroup group("far_world");
-                return m_far_world->Submit(
+                const auto begin = std::chrono::steady_clock::now();
+                const auto result = m_far_world->Submit(
                     {camera.Position.x, camera.Position.y, camera.Position.z}, prepare);
+                m_last_render_pass_stats.cpu_far_submit_ms =
+                    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() -
+                                                              begin)
+                        .count();
+                m_last_render_pass_stats.far_mdi_commands = result.mdi_commands;
+                m_last_render_pass_stats.far_mdi_indices = result.mdi_indices;
+                return result;
             };
         gbuffer_input.root_path = m_root_path;
         gbuffer_input.static_model_texture_array = static_model_texture_array();
@@ -4094,18 +4157,22 @@ void RenderPipeline::execute_stage_skybox(const Camera& camera) {
         begin_gpu_pass_timer(GpuTimerPass::CloudDome);
         const auto target =
             GlResources::import_target(m_render_registry, "cloud_halfres", m_halfres_cloud.fbo);
-        m_skybox_pass->execute(skybox_ctx,
-                               camera,
-                               false,
-                               {.cull_enabled = true,
-                                .target = target,
-                                .extent = {m_halfres_cloud.width, m_halfres_cloud.height},
-                                .reduced = true});
+        const bool reused =
+            m_skybox_pass->execute_dome(skybox_ctx,
+                                        camera,
+                                        {.cull_enabled = true,
+                                         .target = target,
+                                         .extent = {m_halfres_cloud.width, m_halfres_cloud.height},
+                                         .reduced = true},
+                                        m_halfres_cloud.color_texture);
         end_gpu_pass_timer(GpuTimerPass::CloudDome);
         begin_gpu_pass_timer(GpuTimerPass::CloudComposite);
         const auto clouds = GlResources::import_texture(
             m_render_registry, "cloud_halfres", m_halfres_cloud.color_texture);
         SkyboxPass::composite(skybox_ctx, *m_cloud_composite_shader, clouds);
+        // A reused dome still contributes one sky draw through the composite.
+        if (reused)
+            ++m_last_render_pass_stats.skybox_draws;
         end_gpu_pass_timer(GpuTimerPass::CloudComposite);
     } else {
         begin_gpu_pass_timer(GpuTimerPass::CloudDome);
@@ -4973,6 +5040,7 @@ void RenderPipeline::clear_all_chunk_data() {
     }
     m_free_chunk_render_slots.clear();
     m_chunk_geometry_pool.clear();
+    ++m_shadow_terrain_revision;
 
     for (auto& [id, data] : m_water_render_data) {
         (void)id;
@@ -5025,6 +5093,8 @@ void RenderPipeline::init_sky_lut() {
     const glm::vec3 toward_sun = -glm::normalize(m_sun.direction);
     double precompute_ms = 0.0;
     if (m_sky_lut.initialize(toward_sun, &precompute_ms)) {
+        if (m_skybox_pass)
+            m_skybox_pass->invalidate_dome();
         m_skyScatterAmbient = m_sky_lut.sky_ambient();
         LUMINUMBRA_CORE_INFO("Sky scattering LUTs precomputed in {:.3f} ms", precompute_ms);
     } else {
@@ -5151,6 +5221,8 @@ void RenderPipeline::set_cloud_quality(int quality) {
 }
 
 void RenderPipeline::destroy_halfres_cloud() {
+    if (m_skybox_pass)
+        m_skybox_pass->invalidate_dome();
     GlResources::import_target(m_render_registry, "cloud_halfres", 0);
     GlResources::import_texture(m_render_registry, "cloud_halfres", 0);
     if (m_halfres_cloud.color_texture) {
@@ -6118,6 +6190,7 @@ void RenderPipeline::upload_chunk_mesh(const ChunkMeshSnapshot& chunk,
     render_data.index_capacity = alloc.index_slot;
     render_data.element_count = index_count;
     render_data.mesh_version = payload.mesh_version;
+    ++m_shadow_terrain_revision;
     render_data.refinement = payload.refinement;
     render_data.diagnostic_lod = payload.diagnostic_lod;
     render_data.frames_since_inactive = 0;
@@ -6175,6 +6248,7 @@ void RenderPipeline::unload_chunk_resources(ChunkID chunk_id) {
         // recycled record must NOT carry a stale handle into the free list.
         if (data.pool_handle != ChunkRenderData::kInvalidPoolHandle) {
             m_chunk_geometry_pool.free(data.pool_handle);
+            ++m_shadow_terrain_revision;
             data.pool_handle = ChunkRenderData::kInvalidPoolHandle;
         }
         data.element_count = 0;
@@ -7149,6 +7223,8 @@ void RenderPipeline::update_time_of_day(float deltaTime,
         probe->sky_synchronous = refreshed && tag != 0 && tag != previous_tag;
     }
     if (refreshed) {
+        if (m_skybox_pass)
+            m_skybox_pass->invalidate_dome();
         m_skyScatterAmbient = m_sky_lut.sky_ambient();
     }
     if (publication == SkyAtmosphereLut::Publication::Deferred && m_sky_lut.ready() &&

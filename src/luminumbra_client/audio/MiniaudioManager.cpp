@@ -2,6 +2,7 @@
 #include "../../luminumbra_common/systems/PhysicsSystem.h"
 #include "AudioSpatialCluster.h"
 #include "audio/EnvironmentalAudioModel.h" // pure reverb-proxy param mapping
+#include "audio/PropAudio.h"
 #include "core/Log.h"
 #include "luminumbra_common/core/CaptureContentPaths.h"
 #include <algorithm>
@@ -276,6 +277,9 @@ void MiniaudioManager::Update() {
         }
     }
 
+    // A scheduled voice may not yet be playing. Reap only at the end.
+    std::erase_if(m_propSounds, [](const auto& voice) { return ma_sound_at_end(&voice->sound); });
+
     // Reap fire-and-forget one-shots (PlayOneShot / PlayOneShot2D) that have finished
     // playing. An Events-bus voice ending releases the sidechain duck (ref-counted).
     for (auto it = m_oneShotSounds.begin(); it != m_oneShotSounds.end();) {
@@ -331,7 +335,80 @@ void MiniaudioManager::Update() {
     UpdateWindEffect();
 }
 
+MiniaudioManager::PropSound::~PropSound() {
+    if (initialized)
+        ma_sound_uninit(&sound);
+    if (buffered)
+        ma_audio_buffer_uninit(&buffer);
+}
+
+void MiniaudioManager::ClearPropVoices() {
+    m_propSounds.clear();
+    m_propSample = m_propFrame = 0;
+}
+
+void MiniaudioManager::PlayPropVoices(std::span<const PropVoice> voices) {
+    if (!m_engine || voices.empty())
+        return;
+    constexpr unsigned rate = PropAudio::kRate;
+    const auto now = ma_engine_get_time_in_pcm_frames(m_engine.get());
+    const auto device_rate = ma_engine_get_sample_rate(m_engine.get());
+    const auto first = std::ranges::min_element(voices, {}, &PropVoice::sample)->sample;
+    const auto to_frames = [device_rate](std::uint64_t samples) {
+        return (samples / rate) * device_rate + ((samples % rate) * device_rate + rate / 2) / rate;
+    };
+    // Rebase after a pause or a late batch, preserving intra-batch sample spacing.
+    if (!m_propFrame || first < m_propSample ||
+        m_propFrame + to_frames(first - m_propSample) < now) {
+        m_propSample = first - first % PropAudio::kTick;
+        m_propFrame = now + to_frames(480);
+    }
+    for (const auto& voice : voices) {
+        if (m_propSounds.size() >= 64)
+            break;
+        auto node = std::make_unique<PropSound>();
+        auto* sound = &node->sound;
+        if (!voice.recording.empty()) {
+            // Optional banks may be absent in an engine-only install.
+            const auto found = m_eventDefinitions.find(voice.recording);
+            if (found != m_eventDefinitions.end() && !found->second.files.empty() &&
+                found->second.volume > 0) {
+                const auto& def = found->second;
+                const auto path = m_rootPath + def.files.front();
+                node->initialized = InitSoundFromFile(m_engine.get(),
+                                                      path.c_str(),
+                                                      MA_SOUND_FLAG_DECODE,
+                                                      GroupFor(BusId::Sfx),
+                                                      nullptr,
+                                                      sound) == MA_SUCCESS;
+                if (node->initialized) {
+                    ma_sound_set_volume(sound, voice.gain * def.volume);
+                    ma_sound_set_pitch(sound, voice.pitch);
+                }
+            }
+        }
+        if (!node->initialized) {
+            auto config = ma_audio_buffer_config_init(
+                ma_format_f32, 1, voice.fallback.size(), voice.fallback.data(), nullptr);
+            config.sampleRate = rate;
+            if (ma_audio_buffer_init_copy(&config, &node->buffer) != MA_SUCCESS)
+                continue;
+            node->buffered = true;
+            if (ma_sound_init_from_data_source(
+                    m_engine.get(), &node->buffer, 0, GroupFor(BusId::Sfx), sound) != MA_SUCCESS)
+                continue;
+            node->initialized = true;
+        }
+        ma_sound_set_position(sound, voice.point.x, voice.point.y, voice.point.z);
+        ma_sound_set_start_time_in_pcm_frames(sound,
+                                              m_propFrame + to_frames(voice.sample - m_propSample));
+        if (ma_sound_start(sound) == MA_SUCCESS)
+            m_propSounds.push_back(std::move(node));
+    }
+}
+
 void MiniaudioManager::Shutdown() {
+    ClearPropVoices();
     if (m_engine) {
         if (m_currentMusic) {
             ma_sound_uninit(m_currentMusic.get());

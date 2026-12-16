@@ -53,6 +53,73 @@ def capture():
     return report
 
 
+class LadderTest(unittest.TestCase):
+    def arm(self, off):
+        work = {"cli:--far-ladder-diagnostics": "true"}
+        if off:
+            work["env:LUMIN_PERF_LEVERS_OFF"] = off
+        mdi = "far_uniform_draws" in off
+        row = dict(frame=400, gpu_frame=400, far_mdi_commands=int(mdi),
+                   far_mdi_indices=6*int(mdi), gpu_timer_unavailable={},
+                   passes={name: dict(issued=True, ms=2 if "far_flat_records" in off else 1)
+                           for name in tool.LADDER_PASSES})
+        row.update({key: 1 for key in tool.LADDER_CLOCKS})
+        row.update(cpu_submit_ms=4, present_ms=5, frame_wall_ms=9, gpu_frame_ms=8,
+                   cpu_far_session_ms=2)
+        return dict(schema="luminumbra.render_benchmark.v3", frames=1, warmup_frames=400,
+                    gl_renderer="fixture", width=3840, height=1600, profile={"name": "quality"},
+                    avg=dict(sim_tick_ms=2, streaming_ms=1, render_frame_wall_ms=3),
+                    settings={}, ssao_quality=3, cloud_quality=2,
+                    debug_overrides=dict(active=work, declared=work.copy()),
+                    workload=dict(script=tool.FLIGHT, camera_samples=[dict(tick=1)], actual_ticks=1),
+                    frame_samples=[row],
+                    far_world=dict(frames=[dict(frame=400, effective_mode="ladder",
+                                   coverage_settled=False, target_serial=1, serving_serial=1,
+                                   suppressed=False, source_error=0, capture_error=0,
+                                   world_epoch=1, serving_committed_generation=1,
+                                   streaming={"meshing_outstanding": True},
+                                   submission_refusal="None", refusal="None")]),
+                    far_budget=dict(frames=[dict(timing_frame=400, tiers=[dict(
+                        tier=i, draws=1, indices=6, draw_refusals=0, work=dict(uploaded=0))
+                        for i in range(1, 6)])]))
+
+    def test_ladder_mirror_and_conditional_mdi_pair(self):
+        order = tool.ladder_order()
+        self.assertEqual(order, order[::-1])
+        self.assertEqual(order[0], "")
+        singles = {a for a in order if a and "," not in a}
+        self.assertEqual(singles, {"far_copy_wait", "far_pool_split", "far_flat_records",
+                                   "far_visibility", "shadow_reuse", "ladder_sky_skip",
+                                   "cloud_reuse", "ssao_fast_filter", "gpu_timer_poll",
+                                   "far_uniform_draws", "far_unmapped_geometry"})
+        result = tool.ladder_summary((self.arm(off) for off in order), ticks=1)
+        self.assertEqual(result["levers"]["mdi/flat"]["gbuffer"]["delta"], 1)
+        self.assertEqual(result["levers"]["mdi/flat"]["matched_frames"], [1, 1])
+        self.assertEqual(result["runs"][0]["present_ms"]["p95"], 5)
+        self.assertEqual(result["runs"][0]["meshing_frames"], 1)
+        self.assertEqual(result["runs"][0]["tiers"][5]["indices"], 6)
+        for failure in ("order", "missing", "timing", "camera", "declaration", "mdi", "tier"):
+            with self.subTest(failure=failure):
+                arms = [self.arm(off) for off in order]
+                if failure == "order":
+                    arms[0], arms[1] = arms[1], arms[0]
+                if failure == "tier":
+                    arms[0]["far_budget"]["frames"][0]["tiers"].pop()
+                if failure == "missing":
+                    arms.pop()
+                if failure == "timing":
+                    arms[-1]["frame_samples"][0]["passes"]["gbuffer"]["ms"] = None
+                if failure == "camera":
+                    arms[-1]["workload"]["camera_samples"][0]["tick"] += 1
+                if failure == "declaration":
+                    arms[1]["debug_overrides"]["active"].clear()
+                if failure == "mdi":
+                    arms[order.index("far_uniform_draws")]["frame_samples"][0].update(
+                        far_mdi_commands=0, far_mdi_indices=0)
+                with self.assertRaises(ValueError):
+                    tool.ladder_summary(arms, ticks=1)
+
+
 def sky_capture(cpu_deltas, gpu_deltas):
     report = capture()
     for runs, cpu, gpu in zip(report["rounds"], cpu_deltas, gpu_deltas, strict=True):
