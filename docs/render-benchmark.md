@@ -1017,15 +1017,30 @@ runs produce no dump or image copies. POSIX retains its existing launch behavior
 Failure evidence uses a fresh `native-failure-*` directory beside the process
 receipt, under `test-artifacts` for integrated tests. The `native_diagnostics`
 receipt field records exception code, instruction address, access type/address,
-registers, loaded module paths/bases, retention status and image hashes. A normal
-minidump retains exception context, thread stacks and modules; full process memory
-is excluded. Capture requires the faulting thread's stack/context and rejects
-partial or mismatched dumps. Timeout evidence explicitly reports no exception dump.
-The collector holds loaded image file handles and copies the launch executable
-only when its SHA-256 matches the launch receipt, plus relevant GL/Vulkan modules
-including Mesa. Adjacent PDB and debug files are retained as symbol candidates;
-their debugger build identity still needs validation. Missing or failed evidence
-is an explicit error and cannot make a crash or timeout pass.
+registers, loaded module identities, retention status and image hashes.
+Before fixture cleanup, the collector writes `exception.dmp` and a portable
+`manifest.json`. It checks the exception and registers against the debug event
+and requires a module list and thread stacks with contexts. Timeout evidence
+explicitly reports no exception dump.
+
+The manifest uses module basenames, load addresses, PE image identities and
+file versions or SHA-256 hashes. The collector copies the executable and loaded
+graphics modules, including Mesa, through the loader's file handles. It checks
+the executable against the launch SHA-256 and each retained image against the
+dump. The `symbols` field identifies the PDB matching the executable's CodeView
+GUID and age or the MinGW executable with embedded DWARF information and line
+tables. Additional adjacent symbol files remain candidates. Raw dumps include
+stack memory and can contain paths. Treat the diagnostic artifacts as sensitive.
+
+Both Windows jobs run `tools/perf/render_crash_bundle.py` before the test
+evidence upload, including after CTest failures. For verified crashes,
+`test-artifacts/render-crashes.json` lists each case, bundle, executable hash
+and the faulting module and relative address when the instruction maps to an
+image. To recheck a downloaded bundle,
+run `python3 -B tools/perf/render_crash_bundle.py --bundle <native-failure-directory>`.
+The validator checks file hashes and reconstructs the manifest from the dump and
+retained images. Missing or mismatched evidence fails validation. A crash or
+timeout still fails the original test.
 
 Collection caps are 512 live module handles, 32 image/symbol files, 512 MiB total
 image/symbol bytes, 1 MiB copy blocks and a 64 MiB dump enforced before each dump
@@ -1038,13 +1053,13 @@ native access violation remains unresolved until matching CI evidence locates it
 cause; these diagnostics claim no rendering fix.
 
 Windows CTest also registers `RenderCrashCaptureWindows.test_success_and_expected_refusal`
-and `RenderCrashCaptureWindows.test_unhandled_access_violation`. These use real
-debug events with eight-second child deadlines: expected exits retain no images,
-and an unhandled native-thread read fault requires a validated bounded dump,
-registers and a matching retained executable. Their logs and receipts remain in
-`test-artifacts/render-debugger` for both Windows uploads. Device-free mocks do
-not establish native debugger correctness; native smoke execution and diagnosis
-of the original render crash remain pending Windows evidence.
+and `RenderCrashCaptureWindows.test_unhandled_access_violation`. Expected exits
+retain no images. The second case launches `render_measurement_test` in a
+Windows-only helper mode that loads the graphics libraries and faults on a
+worker thread. The test checks that the faulting instruction lies inside the
+retained executable and that its symbols and the staged Mesa hashes match.
+Both uploads retain the smoke evidence in `test-artifacts/render-debugger`.
+Native verification and diagnosis of the original render crash remain pending.
 
 Terminal shutdown now emits seven timestamped `Shutdown stage:` breadcrumbs:
 `query_cleanup_started`, `query_cleanup_finished`, `world_readers_drain_started`,

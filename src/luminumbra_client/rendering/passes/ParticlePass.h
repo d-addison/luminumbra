@@ -293,6 +293,11 @@ public:
     static uint64_t
     derive_emitter_seed(uint64_t world_seed, uint64_t world_tick, uint32_t emitter_id);
 
+    // The one blend state shared by every emitter in the instanced draw. The
+    // fragment stage writes premultiplied colour and selects coverage through
+    // u_alphaBlendBatch; ambient dust scales the float lit target behind it.
+    static void apply_blend_state();
+
     // Advances  particle motion by dt and refills the persistent
     // mapping for this frame. Spawn counts use the deterministic per-emitter
     // seed so even the render-side spawn pattern is reproducible (it still never
