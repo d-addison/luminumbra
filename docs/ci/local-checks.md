@@ -761,6 +761,51 @@ precedence over schema 2 so the entire original bounded sample must pass.
 {"schema": 1, "selection": "<sha256 from the deferred message>", "reason": "<why>"}
 ```
 
+A `selection` fingerprint covers the sorted pair list, so it changes whenever
+devel adds, removes or renames a selected unit. For a **full-tree** selection,
+where every in-scope pair is selected, the deferred message instead suggests
+`full_tree_inputs`:
+
+```json
+{"schema": 1, "full_tree_inputs": "<sha256 from the deferred message>", "reason": "<why>"}
+```
+
+It fingerprints why the selection is full, not the unit list. It covers the
+diff's changed headers, header templates and CMake/configure inputs
+(`CMakeLists.txt`, `CMakePresets.json`, `*.cmake` and `cmake/`). For each one it
+records the path and a digest of the diff's own added and removed lines, without
+line numbers or context. A devel landing that adds or renames a unit, or edits
+another part of a shared file such as `test/CMakeLists.txt`, keeps the record
+valid. Changing the PR's own edits to those inputs invalidates it. In CI, a
+selection still counts as full when it misses only units devel added after the
+branch tip. A full-tree selection without such an input (only source edits)
+offers `selection` alone. A schema 1 record holds exactly one of the two keys.
+Existing `selection` records keep working unchanged.
+
+A `selection` record can still go stale: an older full-tree record, or a
+partial selection that gained or lost a devel unit. In the CI pull-request
+merge, and in a devel push of a single merge, a stale `selection` record still
+passes when it matches the selection at the branch tip, that is, after
+discounting the units devel added and restoring up to four units devel removed
+since. The log prints `strict ratchet warning:` with the replacement record and
+raises a GitHub warning annotation. Any other mismatch, including a change to
+the PR's own selection, still defers. The message names the unmatched records.
+
+To refresh or migrate a record, run the following from the branch, with no
+compile. It keeps the reason and rewrites the fingerprint in place. A full-tree
+selection with changed inputs gets `full_tree_inputs`; any other selection gets
+the current `selection`. Commit the result.
+
+```bash
+python3 -B tools/ci/strict_ratchet.py --gcc-build-dir build/fast-gcc \
+  --clang-build-dir build/fast-clang --base-ref origin/devel \
+  --refresh-deferral tools/ci/strict_ratchet_deferrals/<slug>.json
+```
+
+Pass `--committed-only` to ignore uncommitted edits, as CI does. The command
+refuses schema 2 records and leaves a record unchanged when the selection is
+within `--max-pairs`.
+
 The step summary identifies the matching schema. The log names the accepted
 records and their reasons.
 

@@ -6,27 +6,21 @@ child is killed/reaped on monitor failure or timeout, and exceptions are passed
 back to Windows after capture. POSIX keeps subprocess.run's existing semantics.
 """
 import ctypes as C
-from contextlib import contextmanager
 import hashlib
 import os
 from pathlib import Path
 import platform
 import stat
-import struct
 import sys
 import subprocess
 import tempfile
 import time
 
-# Per invocation: 512 loaded-image handles, 32 retained images/symbol candidates,
-# 512 MiB total image bytes, 64 MiB dump, 1 MiB copy blocks. No full-memory dump.
-MAX_MODULES = 512
-MAX_FILES = 32
-MAX_IMAGE_BYTES = 512 * 1024 * 1024
-MAX_DUMP_BYTES = 64 * 1024 * 1024
-BLOCK_BYTES = 1024 * 1024
-RELEVANT_DLLS = {'opengl32.dll', 'libgallium_wgl.dll', 'libglapi.dll', 'libegl.dll',
-                 'libglesv2.dll', 'vulkan-1.dll'}
+from render_crash_bundle import (
+    AMD64_REGISTERS, BLOCK_BYTES, MAX_DUMP_BYTES, MAX_FILES, MAX_IMAGE_BYTES, MAX_MODULES, RELEVANT_DLLS,
+    _metadata, open_symbol, validate_bundle, validate_dump, validate_dump_stream, write_manifest,
+)
+
 U32, U64, PTR = C.c_uint32, C.c_uint64, C.c_void_p
 
 
@@ -160,10 +154,7 @@ class WindowsDebugger:
             if not self.thread_context(thread, address):
                 raise C.WinError(C.get_last_error())
             registers = {name: U64.from_address(address + offset).value
-                         for name, offset in zip(
-                             ('rax', 'rcx', 'rdx', 'rbx', 'rsp', 'rbp', 'rsi', 'rdi',
-                              'r8', 'r9', 'r10', 'r11', 'r12', 'r13', 'r14', 'r15', 'rip'),
-                             range(120, 256, 8))}
+                         for name, offset in zip(AMD64_REGISTERS, range(120, 256, 8))}
             registers['eflags'] = U32.from_address(address + 68).value
             pointers = ExceptionPointers(C.addressof(event.data.exception.record), address)
             exception = DumpException(event.tid, C.addressof(pointers), False)
@@ -321,7 +312,7 @@ class Evidence:
             raise
         self.files_left -= 1
         self.bytes_left -= metadata.st_size
-        self.data['files'].append(dict(path=str(target), source=str(name), role=role,
+        self.data['files'].append(dict(path=str(target), name=name.name, group=self.current_group, role=role,
                                        bytes=metadata.st_size, sha256=digest.hexdigest()))
 
     def retain_images(self):
@@ -335,7 +326,7 @@ class Evidence:
         for index, (base, (name, stream)) in enumerate(sorted(self.images.items())):
             self.current_group = index
             executable = base == self.data.get('executable_base')
-            self.data['modules'].append(dict(base=base, path=str(name)))
+            self.data['modules'].append(dict(base=base, name=name.name))
             if not executable and name.name.lower() not in RELEVANT_DLLS:
                 continue
             try:
@@ -369,7 +360,7 @@ class Evidence:
         record = event.data.exception.record
         count = min(record.count, 15)
         self.data.update(status='capturing', exception_code=record.code,
-                         exception_address=record.address, thread_id=event.tid,
+                         exception_address=record.address or 0, thread_id=event.tid,
                          exception_information=list(record.information[:count]))
         if record.code in (0xC0000005, 0xC0000006) and count >= 2:
             self.data.update(access_type={0: 'read', 1: 'write', 8: 'execute'}.get(
@@ -383,7 +374,7 @@ class Evidence:
                 created_identity = (created.st_dev, created.st_ino)
                 self.data['registers'] = backend.dump(child, event, output, deadline)
                 output.flush()
-                validate_dump_stream(output, record.code, event.tid)
+                dump = validate_dump_stream(output, record.code, event.tid)
             self.data.update(dump_status='retained', dump_path=str(target))
         except OSError as error:
             if target is not None:
@@ -394,8 +385,14 @@ class Evidence:
             self.data['dump_status'] = 'failed'
             self.error(error)
         self.retain_images()
-        if self.data['status'] != 'incomplete':
-            self.data['status'] = 'retained'
+        if self.data['dump_status'] == 'retained' and self.data['executable_retained']:
+            try:
+                write_manifest(self.directory, self.data, dump, self.images,
+                               self.bytes_left, self.copy_deadline)
+                if self.data['status'] != 'incomplete':
+                    self.data['status'] = 'retained'
+            except OSError as error:
+                self.error(error)
 
     def close(self):
         for _name, stream in self.images.values():
@@ -490,104 +487,6 @@ def monitored_run(command, *, cwd, env, stdout, stderr, timeout, check, receipt,
             raise OSError('render debugger could not reap its child') from cleanup_error
 
 
-def validate_dump(path, exception_code, thread_id):
-    """Reject empty/partial dumps; require exception, module and thread streams."""
-    with open_symbol(path) as source:
-        validate_dump_stream(source, exception_code, thread_id)
-
-
-def validate_dump_stream(source, exception_code, thread_id):
-    # Read through the collector's owning handle, never a reopened output path.
-    source.seek(0)
-    size = os.fstat(source.fileno()).st_size
-    header = source.read(32)
-    if not 32 <= size <= MAX_DUMP_BYTES or len(header) != 32:
-        raise OSError('missing, partial or oversized minidump')
-    signature, version, streams, directory = struct.unpack_from('<4I', header)
-    if signature != 0x504d444d or version & 0xffff != 0xa793:
-        raise OSError('invalid minidump header')
-    if not 3 <= streams <= 512 or directory > size - streams * 12:
-        raise OSError('invalid minidump stream directory')
-    source.seek(directory)
-    entries = {}
-    for _index in range(streams):
-        entry = source.read(12)
-        if len(entry) != 12:
-            raise OSError('partial minidump directory')
-        kind, length, offset = struct.unpack('<3I', entry)
-        if kind == 0 and length == 0:
-            continue  # DbgHelp may pad the directory with UnusedStream entries.
-        if length == 0 or length > size or offset > size - length:
-            raise OSError('partial minidump stream')
-        if kind in entries:
-            raise OSError('duplicate minidump stream')
-        entries[kind] = (length, offset)
-    if not {3, 4, 6}.issubset(entries):
-        raise OSError('minidump lacks threads, modules or exception')
-    exception_length, exception_offset = entries[6]
-    if exception_length < 168:
-        raise OSError('partial minidump exception')
-    source.seek(exception_offset)
-    exception = source.read(168)
-    if len(exception) != 168:
-        raise OSError('partial minidump exception')
-    if (struct.unpack_from('<I', exception)[0] != thread_id
-            or struct.unpack_from('<I', exception, 8)[0] != exception_code):
-        raise OSError('minidump exception does not match this invocation')
-    context_size, context_offset = struct.unpack_from('<2I', exception, 160)
-    if context_size < 1232 or context_size > size or context_offset > size - context_size:
-        raise OSError('minidump exception lacks AMD64 registers')
-    threads_length, threads_offset = entries[3]
-    source.seek(threads_offset)
-    count_bytes = source.read(4)
-    if len(count_bytes) != 4:
-        raise OSError('partial minidump threads')
-    count = struct.unpack('<I', count_bytes)[0]
-    if not 1 <= count <= MAX_MODULES or threads_length < 4 + count * 48:
-        raise OSError('invalid minidump thread count')
-    stack_found = False
-    for _index in range(count):
-        thread = source.read(48)
-        if len(thread) != 48:
-            raise OSError('partial minidump thread')
-        stack_size, stack_offset = struct.unpack_from('<2I', thread, 32)
-        if struct.unpack_from('<I', thread)[0] == thread_id:
-            stack_found = (0 < stack_size <= size and stack_offset <= size - stack_size)
-    if not stack_found:
-        raise OSError('minidump lacks faulting thread stack')
-    modules_length, modules_offset = entries[4]
-    source.seek(modules_offset)
-    count_bytes = source.read(4)
-    if len(count_bytes) != 4:
-        raise OSError('partial minidump modules')
-    modules = struct.unpack('<I', count_bytes)[0]
-    if not 1 <= modules <= MAX_MODULES or modules_length < 4 + modules * 108:
-        raise OSError('invalid minidump module count')
-
-@contextmanager
-def open_symbol(path):
-    before = path.lstat()
-    if (not stat.S_ISREG(before.st_mode) or before.st_nlink != 1
-            or getattr(before, 'st_file_attributes', 0) & 0x400):
-        raise OSError('symbol candidate must be a regular file with one link')
-    flags = (os.O_RDONLY | getattr(os, 'O_NONBLOCK', 0)
-             | getattr(os, 'O_BINARY', 0) | getattr(os, 'O_NOFOLLOW', 0))
-    descriptor = os.open(path, flags)
-    try:
-        opened = os.fstat(descriptor)
-        after = path.lstat()
-        if (not stat.S_ISREG(opened.st_mode) or opened.st_nlink != 1
-                or (opened.st_dev, opened.st_ino) != (before.st_dev, before.st_ino)
-                or _metadata(before) != _metadata(after)):
-            raise OSError('symbol candidate changed during open')
-        stream = os.fdopen(descriptor, 'rb')
-    except BaseException:
-        os.close(descriptor)
-        raise
-    with stream:
-        yield stream
-
-
 def remove_owned(path, identity):
     if identity is None:
         return
@@ -597,10 +496,6 @@ def remove_owned(path, identity):
             path.unlink()
     except FileNotFoundError:
         pass
-
-
-def _metadata(value):
-    return (value.st_dev, value.st_ino, value.st_size, value.st_mtime_ns)
 
 
 def run(command, *, receipt, evidence_parent, expected_exit=0, **kwargs):

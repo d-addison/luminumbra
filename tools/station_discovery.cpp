@@ -159,10 +159,15 @@ Options ParseOptions(int argc, ArgumentChar** argv) {
         options.query.kind = StationKind::Arch;
     } else if (options.kind == "horizon") {
         options.query.kind = StationKind::Horizon;
+    } else if (options.kind == "deep-interior") {
+        options.query.kind = StationKind::DeepInterior;
+    } else if (options.kind == "horizon-16km") {
+        options.query.kind = StationKind::Horizon16Km;
     } else if (options.kind == "coverage") {
         options.query.kind = StationKind::Coverage;
     } else {
-        throw UsageError("kind must be mouth, arch, horizon or coverage");
+        throw UsageError(
+            "kind must be mouth, arch, deep-interior, horizon, horizon-16km or coverage");
     }
     // Numeric bounds are input refusals (exit 1), syntactic mistakes are exit 2.
     if (options.seed < 0 || options.seed > 2147483615) {
@@ -313,8 +318,7 @@ void CheckPresetShape(const json& preset) {
 
 void CheckHydroDomain(const Options& options, const Luminumbra::Systems::TerrainGenParams& params) {
     const auto& query = options.query;
-    const bool feature = query.kind == StationKind::Mouth || query.kind == StationKind::Arch;
-    const double reach = query.radius_m + (feature ? query.view_distance_m + 8 : 0) + 0.5;
+    const double reach = static_cast<double>(StationFootprintMm(query)) / 1000;
     Luminumbra::Tools::CheckHydroDomain(params,
                                         {static_cast<double>(query.origin_mm[0]) / 1000,
                                          static_cast<double>(query.origin_mm[1]) / 1000},

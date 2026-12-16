@@ -1,5 +1,6 @@
 #include "ModeHelpers.h"
 #include "Modes.h"
+#include "luminumbra_common/ai/DistantPolicy.h"
 
 namespace fs = std::filesystem;
 
@@ -124,6 +125,11 @@ int RunNetHost(const ServerCliOptions& options) {
             return 1;
         }
         if (!Luminumbra::Net::HelloMatches(expected_hello, hello)) {
+            if (expected_hello.preset_content_hash != hello.preset_content_hash)
+                LUMINUMBRA_CORE_ERROR(
+                    "net-host: {}",
+                    luminumbra::ai::ContentMismatch(expected_hello.preset_content_hash,
+                                                    hello.preset_content_hash));
             LUMINUMBRA_CORE_ERROR(
                 "net-host: client world mismatch (seed host {} != client {}; "
                 "preset host '{}' != client '{}'; "

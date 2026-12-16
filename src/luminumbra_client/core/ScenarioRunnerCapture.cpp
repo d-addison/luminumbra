@@ -2095,7 +2095,9 @@ void ScenarioRunnerImpl::captureFarLodHorizon(std::chrono::steady_clock::time_po
             }
         }
 
-        if (progress >= kFarLodHorizonPhaseSplit) {
+        // The split can pass between drive and capture. Only use a timed far-ON pose.
+        if (progress >= kFarLodHorizonPhaseSplit &&
+            farlod_horizon_timed_station == farlod_horizon_applied_station) {
             const std::size_t station_index = farlod_horizon_applied_station;
             const double settle_seconds =
                 std::chrono::duration<double>(std::chrono::steady_clock::now() -
@@ -2172,9 +2174,7 @@ void ScenarioRunnerImpl::captureFarLodHorizon(std::chrono::steady_clock::time_po
                     capture.far_world = fw;
                     capture.settle_seconds = settle_seconds;
                     capture.ready_within_deadline = station_ready;
-                    //  record the resolved eye world position so the
-                    // analysis can confirm all stations share one XZ (constant
-                    // ring).
+                    // Each manifest pose has its own wanted ring at the rendered eye.
                     capture.camera_world_x = g_camera->Position.x;
                     capture.camera_world_y = g_camera->Position.y;
                     capture.camera_world_z = g_camera->Position.z;
@@ -2341,7 +2341,8 @@ void ScenarioRunnerImpl::captureFarLodHorizon(std::chrono::steady_clock::time_po
                                                    median_of(farlod_baseline_gbuffer_samples),
                                                    median_of(farlod_far_gbuffer_samples),
                                                    render_pass_stats.gpu_timers_supported,
-                                                   true);
+                                                   true,
+                                                   gameSession->GetMetadata().resolvedSeed);
                     }
                 }
             }

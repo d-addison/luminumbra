@@ -25,6 +25,7 @@
 #include "luminumbra_client/rendering/FarWorldDepthBias.h"
 #include "luminumbra_client/rendering/FarWorldHandoffRenderer.h"
 #include "luminumbra_client/rendering/FarWorldRenderer.h"
+#include "luminumbra_client/rendering/FrameHealth.h"
 #include "luminumbra_client/rendering/GBufferTargets.h"
 #include "luminumbra_client/rendering/GpuFrameArena.h"
 #include "luminumbra_client/rendering/Mesh.h"
@@ -3734,6 +3735,8 @@ TEST(RenderSmokeTest, ReversedDepthSoftParticlesFadeAgainstGeometry) {
     glUniform1f(glGetUniformLocation(program, "u_nearPlane"), 0.1f);
     glUniform1f(glGetUniformLocation(program, "u_farPlane"), 3200.0f);
     glUniform1i(glGetUniformLocation(program, "u_sceneDepth"), 0);
+    // Premultiplied output: an alpha-blended batch writes its coverage as alpha.
+    glUniform1i(glGetUniformLocation(program, "u_alphaBlendBatch"), 1);
     const auto alpha = [&](float distance) {
         const auto clip = projection * glm::vec4(0, 0, -distance, 1);
         probe.texture(0, {glm::vec4(distance == 0 ? 0 : clip.z / clip.w)});
@@ -3751,17 +3754,20 @@ TEST(RenderSmokeTest, ReversedDepthSoftParticlesFadeAgainstGeometry) {
     EXPECT_FLOAT_EQ(alpha(32), 0.0f);
     glVertexAttrib3f(0, 0, 0, -3);
     glVertexAttrib1f(1, 6);
+    // Dust writes a negative alpha: the gain it applies to the scene behind it.
     glUniform3f(glGetUniformLocation(program, "u_ambientColor"), 0.25f, 0.25f, 0.25f);
-    EXPECT_NEAR(alpha(5), 1.0f, 0.001f) << "nearby dust remains visible over geometry";
-    EXPECT_NEAR(probe.draw()[16].r, 0.25f, 0.001f) << "dust has no emissive core";
-    EXPECT_NEAR(alpha(3.75f), 0.5f, 0.001f);
+    EXPECT_NEAR(-alpha(5), 0.25f, 0.001f) << "dust scatter follows the scene light";
+    glUniform3f(glGetUniformLocation(program, "u_ambientColor"), 1, 1, 1);
+    EXPECT_NEAR(-alpha(5), 1.0f, 0.001f) << "nearby dust remains visible over geometry";
+    EXPECT_EQ(probe.draw()[16].r, 0.0f) << "dust adds no light of its own";
+    EXPECT_NEAR(-alpha(3.75f), 0.5f, 0.001f);
     EXPECT_FLOAT_EQ(alpha(2), 0.0f);
     EXPECT_FLOAT_EQ(alpha(0), 0.0f);
     // Nonzero depth, however distant, still means geometry rather than sky.
-    EXPECT_NEAR(alpha(3000), 1.0f, 0.001f);
+    EXPECT_NEAR(-alpha(3000), 1.0f, 0.001f);
     glVertexAttrib3f(0, 0, 0, -14);
     glVertexAttrib1f(1, 28);
-    EXPECT_NEAR(alpha(32), 0.5f, 0.001f) << "dust fades continuously with camera distance";
+    EXPECT_NEAR(-alpha(32), 0.5f, 0.001f) << "dust fades continuously with camera distance";
     glVertexAttribI1i(6, 0);
     for (GLuint layer : {0u, 1u, 2u, 3u, 4u, 65535u}) {
         glVertexAttribI1ui(3, layer);
@@ -3781,6 +3787,140 @@ TEST(RenderSmokeTest, ReversedDepthSoftParticlesFadeAgainstGeometry) {
         EXPECT_GT(probe.draw()[16].r, 0.25f);
     }
     EXPECT_EQ(glGetError(), GL_NO_ERROR);
+    glDeleteProgram(program);
+}
+
+// Ambient dust must scale the surface behind it rather than add its own light.
+// A sunlit mote over shaded ground used to add about 0.4 HDR to about 0.14, a
+// fourfold dot that the capture speck detector reads as a floating white speck
+// once exposure adapts to the shade. Production shader and blend state, noon light.
+TEST(RenderSmokeTest, AmbientDustNeverFormsBrightSpecksOverGround) {
+    using namespace Luminumbra::Rendering;
+    HiddenGlContext context;
+    ASSERT_TRUE(context.ready()) << context.error();
+    const GLuint program =
+        LinkProgram({"particles", "magical_particles.vert", "magical_particles.frag"});
+    ASSERT_NE(program, 0u);
+    constexpr int kSize = 128;
+    GLuint target = 0, fbo = 0, depth = 0, vao = 0;
+    glGenTextures(1, &target);
+    glBindTexture(GL_TEXTURE_2D, target);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA16F, kSize, kSize, 0, GL_RGBA, GL_FLOAT, nullptr);
+    glGenFramebuffers(1, &fbo);
+    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, target, 0);
+    glDrawBuffer(GL_COLOR_ATTACHMENT0);
+    ASSERT_EQ(glCheckFramebufferStatus(GL_FRAMEBUFFER),
+              static_cast<GLenum>(GL_FRAMEBUFFER_COMPLETE));
+    glViewport(0, 0, kSize, kSize);
+    // Opaque ground 20 m away fills the reversed-Z depth: no sky or soft fade.
+    const auto projection = ReversedZPerspective(glm::radians(90.0f), 1.0f, 0.1f, 3200.0f);
+    const glm::vec4 ground = projection * glm::vec4(0, 0, -20, 1);
+    const float ground_depth = ground.z / ground.w;
+    glActiveTexture(GL_TEXTURE0);
+    glGenTextures(1, &depth);
+    glBindTexture(GL_TEXTURE_2D, depth);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_R32F, 1, 1, 0, GL_RED, GL_FLOAT, &ground_depth);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glGenVertexArrays(1, &vao);
+    glBindVertexArray(vao);
+    for (GLuint attribute = 0; attribute < 7; ++attribute)
+        glDisableVertexAttribArray(attribute);
+    glVertexAttribI1ui(3, 0);
+    glVertexAttrib1f(4, 0);
+    glVertexAttrib1f(5, 0);
+    glDisable(GL_DEPTH_TEST);
+    glDisable(GL_CULL_FACE);
+    glClipControl(GL_LOWER_LEFT, GL_ZERO_TO_ONE);
+    glUseProgram(program);
+    glUniformMatrix4fv(
+        glGetUniformLocation(program, "u_projection"), 1, GL_FALSE, &projection[0][0]);
+    SetMat4Identity(program, "u_view");
+    glUniform3f(glGetUniformLocation(program, "u_cameraRight"), 1, 0, 0);
+    glUniform3f(glGetUniformLocation(program, "u_cameraUp"), 0, 1, 0);
+    glUniform3f(glGetUniformLocation(program, "u_cameraPos"), 0, 0, 0);
+    // Sun behind the camera fully lights the camera-facing mote.
+    glUniform3f(glGetUniformLocation(program, "u_sunDirection"), 0, 0, -1);
+    glUniform3f(glGetUniformLocation(program, "u_sunColor"), 1, 1, 1);
+    glUniform1f(glGetUniformLocation(program, "u_sunIntensity"), 1);
+    glUniform3f(glGetUniformLocation(program, "u_ambientColor"), 0.45f, 0.45f, 0.45f);
+    glUniform1i(glGetUniformLocation(program, "u_pointLightCount"), 0);
+    glUniform2f(glGetUniformLocation(program, "u_screenSize"), kSize, kSize);
+    glUniform1f(glGetUniformLocation(program, "u_nearPlane"), 0.1f);
+    glUniform1f(glGetUniformLocation(program, "u_farPlane"), 3200.0f);
+    glUniform1i(glGetUniformLocation(program, "u_sceneDepth"), 0);
+    const auto composite = [&](float background, bool alpha_batch, auto&& draw) {
+        glDisable(GL_BLEND);
+        glClearColor(background, background, background, 1);
+        glClear(GL_COLOR_BUFFER_BIT);
+        glEnable(GL_BLEND);
+        ParticlePass::apply_blend_state();
+        glUniform1i(glGetUniformLocation(program, "u_alphaBlendBatch"), alpha_batch ? 1 : 0);
+        draw();
+        glDisable(GL_BLEND);
+        std::vector<float> rgba(static_cast<std::size_t>(kSize) * kSize * 4);
+        glReadPixels(0, 0, kSize, kSize, GL_RGBA, GL_FLOAT, rgba.data());
+        return rgba;
+    };
+    // A 3x3 field of the authored mote (peak alpha 0.42, 6 cm) 1.5 to 1.9 m away.
+    const auto motes = [] {
+        glVertexAttribI1i(6, -128);
+        glVertexAttrib1f(1, 0.06f);
+        glVertexAttrib4f(2, 1.0f, 0.98f, 0.88f, 0.42f);
+        for (float y : {-0.75f, 0.0f, 0.75f}) {
+            for (float x : {-0.75f, 0.0f, 0.75f}) {
+                glVertexAttrib3f(0, x, y, -1.5f);
+                glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+            }
+        }
+    };
+    // Shaded and sunlit ground (albedo 0.3 under sky ambient, then plus sun).
+    for (const float background : {0.135f, 0.435f}) {
+        for (const bool alpha_batch : {false, true}) {
+            SCOPED_TRACE(testing::Message()
+                         << "background " << background << " alpha batch " << alpha_batch);
+            const auto rgba = composite(background, alpha_batch, motes);
+            float brightest = 0;
+            for (std::size_t pixel = 0; pixel < rgba.size(); pixel += 4)
+                brightest = std::max(brightest, rgba[pixel + 1]);
+            EXPECT_GT(brightest, background * 1.05f) << "dust stays visible over ground";
+            EXPECT_LE(brightest, background * 1.5f) << "dust brightens, never outshines, ground";
+            // Exposure adapts the uniform ground to mid grey, then display sRGB.
+            std::vector<unsigned char> rgb8(static_cast<std::size_t>(kSize) * kSize * 3);
+            for (std::size_t pixel = 0; pixel < rgb8.size(); ++pixel) {
+                const float linear =
+                    std::clamp(rgba[pixel / 3 * 4 + pixel % 3] * 0.18f / background, 0.0f, 1.0f);
+                const float encoded = linear <= 0.0031308f
+                                          ? linear * 12.92f
+                                          : 1.055f * std::pow(linear, 1.0f / 2.4f) - 0.055f;
+                rgb8[pixel] = static_cast<unsigned char>(std::lround(encoded * 255.0f));
+            }
+            const auto report = AnalyzeFrameHealth(kSize, kSize, rgb8);
+            EXPECT_EQ(report.defects.bright_speck_count, 0u)
+                << "brightest speck luma " << report.defects.brightest_speck_luma;
+        }
+    }
+    // Other emitters keep their compositing: additive adds, alpha batches cover.
+    const auto sparkle = [] {
+        glVertexAttribI1i(6, 0);
+        glVertexAttrib1f(1, 10.0f);
+        glVertexAttrib4f(2, 0.5f, 0.4f, 0.3f, 0.5f);
+        glVertexAttrib3f(0, 0, 0, -10.0f);
+        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    };
+    const std::size_t centre = (static_cast<std::size_t>(kSize / 2) * kSize + kSize / 2) * 4;
+    for (const bool alpha_batch : {false, true}) {
+        const float dark = composite(0.1f, alpha_batch, sparkle)[centre];
+        const float bright = composite(0.4f, alpha_batch, sparkle)[centre];
+        EXPECT_NEAR(bright - dark, alpha_batch ? 0.15f : 0.3f, 0.003f) << alpha_batch;
+        EXPECT_GT(dark, 0.4f) << "the sparkle still emits";
+    }
+    EXPECT_EQ(glGetError(), static_cast<GLenum>(GL_NO_ERROR));
+    glDeleteVertexArrays(1, &vao);
+    glDeleteTextures(1, &depth);
+    glDeleteFramebuffers(1, &fbo);
+    glDeleteTextures(1, &target);
     glDeleteProgram(program);
 }
 

@@ -336,7 +336,13 @@ namespace FastNoise
         template<typename SIMD = FS>
          FS_INLINE static float32v InterpQuintic( float32v t )
         {
-            return t * t * t * FS_FMulAdd_f32( t, FS_FMulAdd_f32( t, float32v( 6 ), float32v( -15 )), float32v( 10 ) );
+            const float32v q = FS_FMulAdd_f32( t, FS_FMulAdd_f32( t, float32v( 6 ), float32v( -15 ) ), float32v( 10 ) );
+            if constexpr( FS::SIMD_Level == FastSIMD::Level_AVX2 )
+            {
+                // Preserve GCC 13's rounding of the Perlin fade in saved cave densities.
+                return (t * t) * (t * q);
+            }
+            return t * t * t * q;
         }
 
         template<typename SIMD = FS, typename... P>

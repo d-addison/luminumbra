@@ -934,10 +934,9 @@ Vec3 WaterSystem::get_camera_position(entt::registry& registry) const {
 }
 
 std::vector<std::shared_ptr<HighWaterSeedInputs>>
-WaterSystem::prepare_high_water_seed_inputs(std::span<Chunk* const> to_init,
-                                            bool defer_fallback,
-                                            std::span<const std::vector<float>> terrain) {
-    // At most six handles in live play; boot uses one per resident init candidate.
+WaterSystem::prepare_high_water_seed_inputs(std::span<Chunk* const> to_init) {
+    // Only take completed worker payloads. Leave misses empty so boot jobs can
+    // prepare them or live initialization can batch the entire terrain grid.
     std::vector<std::shared_ptr<HighWaterSeedInputs>> high_seed_inputs;
     if (m_sim_resolution == HighWaterSeedInputs::kResolution) {
         if (to_init.size() > high_seed_inputs.max_size()) {
@@ -963,15 +962,6 @@ WaterSystem::prepare_high_water_seed_inputs(std::span<Chunk* const> to_init,
             } else {
                 ++m_seed_attribution.fallback_columns;
                 inputs.reset();
-                if (!defer_fallback) {
-                    inputs = std::make_shared<HighWaterSeedInputs>();
-                    inputs->generation = generation;
-                    ComputeWaterSeedInputs(*inputs,
-                                           chunk.get_coords(),
-                                           m_sim_resolution,
-                                           *m_shield_system,
-                                           terrain[i]);
-                }
             }
             high_seed_inputs[i] = std::move(inputs);
         }
@@ -1032,73 +1022,34 @@ void WaterSystem::initialize_water_chunks(std::span<Chunk* const> pending,
         const auto seed_start = WaterAttribution::CurrentFrame()
                                     ? std::chrono::steady_clock::now()
                                     : std::chrono::steady_clock::time_point{};
-        // (worst-frame fix) The dominant moving cost is INIT re-sampling worldgen per cell
-        // (~16ms/frame, profiled). The terrain half (GetTerrainHeightAt) is BYTE-IDENTICAL to the
-        // heightmap the mesher already computed into heightmap_data (proven by the EXPECT_EQ parity
-        // gate), so REUSE it — a cheap array read instead of a ~125us multi-octave
-        // sample. Read it HERE on the MAIN THREAD: an active chunk's LIVE heightmap_data is only
-        // ever (re)written by the main-thread LOD publish (process_completed_meshing_jobs);
-        // off-thread meshing writes scratch/pending, never the live array. So this read cannot
-        // race, and the initializer below gets a PRIVATE copy (never touches live heightmap_data).
-        const int hm_stride = CHUNK_SIZE_X + 1; // heightmap is (CHUNK_SIZE_X+1)^2, x-fastest
-        // The heightmap-node reuse below requires each water-cell CENTRE to land on an
-        // integer heightmap node: centre = step*x + step/2 with step = CHUNK_SIZE_X /
-        // resolution, so step must divide evenly AND be even (Medium: step 2 -> node
-        // 2x+1, the historical fast path). Generated High cells (step 1) retain exact
-        // scalar samples at half-metre centres; admitted edits interpolate their heightmap.
-        const int hm_step = (m_sim_resolution > 0 && CHUNK_SIZE_X % m_sim_resolution == 0)
-                                ? CHUNK_SIZE_X / m_sim_resolution
-                                : 0;
-        const bool reuse_heightmap = hm_step > 0 && hm_step % 2 == 0;
-        std::vector<std::vector<float>> terrain_seed(
-            to_init.size()); // [i] empty => use analytic terrain samples
-        {
-            const int res = m_sim_resolution;
-            for (std::size_t i = 0; i < to_init.size(); ++i) {
-                const Chunk* cp = to_init[i];
-                const bool edited = deterministic_authority &&
-                                    cp->sdf_provenance() == ChunkSdfProvenance::LoadedOrEdited;
-                // Generated terrain reuses only exact LOD0 nodes; coarser renderer data
-                // may differ from the sampler. Admitted edits own their heightmap at every
-                // renderer LOD, including interpolated High cell centres.
-                if (!edited &&
-                    (!reuse_heightmap || cp->current_lod.load(std::memory_order_acquire) != 0))
-                    continue;
-                if (cp->heightmap_data.size() != static_cast<std::size_t>(hm_stride * hm_stride))
-                    continue;
-                terrain_seed[i].resize(static_cast<std::size_t>(res) *
-                                       static_cast<std::size_t>(res));
-                for (int z = 0; z < res; ++z) {
-                    for (int x = 0; x < res; ++x) {
-                        // Even steps hit exact heightmap nodes, including the historical
-                        // Medium path. High edits interpolate the four surrounding nodes.
-                        const int node_x = hm_step * x + hm_step / 2;
-                        const int node_z = hm_step * z + hm_step / 2;
-                        const auto node = static_cast<std::size_t>(node_x + node_z * hm_stride);
-                        float height = cp->heightmap_data[node];
-                        if (hm_step % 2 != 0) {
-                            // Edited High cells lie halfway between four heightmap nodes.
-                            const float top =
-                                height + (cp->heightmap_data[node + 1] - height) * 0.5f;
-                            const float bottom_left = cp->heightmap_data[node + hm_stride];
-                            const float bottom =
-                                bottom_left +
-                                (cp->heightmap_data[node + hm_stride + 1] - bottom_left) * 0.5f;
-                            height = top + (bottom - top) * 0.5f;
-                        }
-                        terrain_seed[i][static_cast<std::size_t>(z * res + x)] = height;
-                    }
-                }
-            }
+        // Only the owner publishes the live heightmap. Copy the cell heights
+        // here before dispatch so workers never observe a renderer LOD change.
+        const int res = m_sim_resolution;
+        const bool exact_nodes = CHUNK_SIZE_X % (2 * res) == 0 && CHUNK_SIZE_Z % (2 * res) == 0;
+        std::vector<std::vector<float>> terrain_seed(to_init.size());
+        for (std::size_t i = 0; i < to_init.size(); ++i) {
+            const Chunk* cp = to_init[i];
+            const bool edited = deterministic_authority &&
+                                cp->sdf_provenance() == ChunkSdfProvenance::LoadedOrEdited;
+            // Generated beds can reuse only exact LOD0 nodes. Admitted edits
+            // own their heightmap at any LOD, including High half-cell centres.
+            if (!edited && (!exact_nodes || cp->current_lod.load(std::memory_order_acquire) != 0))
+                continue;
+            if (cp->heightmap_data.empty())
+                continue;
+            auto& heights = terrain_seed[i];
+            heights.resize(static_cast<std::size_t>(res * res));
+            if (!SampleWaterSeedHeightmap(heights, cp->heightmap_data, res))
+                heights.clear(); // incomplete heightmap uses analytic fallback
         }
 
         // A ready payload only avoids sampling; it never affects selection, the cap,
         // publication, or cell order. Retire the request even on fallback so a late
         // worker cannot retain storage in an already initialized column.
         // At most six handles in live play; boot uses one per resident init candidate.
-        auto high_seed_inputs =
-            use_seed_inputs ? prepare_high_water_seed_inputs(to_init, parallel_boot, terrain_seed)
-                            : std::vector<std::shared_ptr<HighWaterSeedInputs>>{};
+        auto high_seed_inputs = use_seed_inputs
+                                    ? prepare_high_water_seed_inputs(to_init)
+                                    : std::vector<std::shared_ptr<HighWaterSeedInputs>>{};
         if (parallel_boot) {
             high_seed_inputs.resize(to_init.size());
             std::vector<Job> jobs;
@@ -1235,11 +1186,11 @@ void WaterSystem::seed_chunk_water(Chunk* cp,
     const bool rivers_enabled = m_shield_system->get_params().rivers_enabled;
     // Legacy session resolutions have at most 256 cells. An explicit complete
     // bed takes precedence; otherwise an edited chunk owns its heightmap.
-    std::array<float, HighWaterSeedInputs::kCells> edited_terrain{};
+    std::array<float, HighWaterSeedInputs::kCells> sampled_terrain{};
     if (rivers_enabled && edited_bed && terrain.size() != sim_size &&
         SampleWaterSeedHeightmap(
-            std::span(edited_terrain).first(sim_size), cp->heightmap_data, initial_resolution)) {
-        terrain = std::span(edited_terrain).first(sim_size);
+            std::span(sampled_terrain).first(sim_size), cp->heightmap_data, initial_resolution)) {
+        terrain = std::span(sampled_terrain).first(sim_size);
     }
     const bool have_terrain = (terrain.size() == sim_size);
     const auto cell_world_x = [&](int x) {
@@ -1255,10 +1206,10 @@ void WaterSystem::seed_chunk_water(Chunk* cp,
     // position (height_sampling_equivalence_test), but resolves each hydro region once
     // per call instead of taking the shared hydro-cache lock four times per cell. That
     // lock traffic contends with streaming workers and dominated the init tail.
-    std::vector<float> sampled_terrain;
+    static_assert(CHUNK_SIZE_X * CHUNK_SIZE_Z <= HighWaterSeedInputs::kCells);
     if (!inputs && !have_terrain) {
-        std::vector<float> xs(sim_size);
-        std::vector<float> zs(sim_size);
+        std::array<float, HighWaterSeedInputs::kCells> xs;
+        std::array<float, HighWaterSeedInputs::kCells> zs;
         for (int z = 0; z < initial_resolution; ++z) {
             for (int x = 0; x < initial_resolution; ++x) {
                 const std::size_t cell = static_cast<std::size_t>(z * initial_resolution + x);
@@ -1266,7 +1217,6 @@ void WaterSystem::seed_chunk_water(Chunk* cp,
                 zs[cell] = cell_world_z(z);
             }
         }
-        sampled_terrain.resize(sim_size);
         m_shield_system->ComputeShapedHeightsAtPositions(
             xs.data(), zs.data(), sim_size, sampled_terrain.data());
     }

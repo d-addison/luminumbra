@@ -222,7 +222,7 @@ TEST_F(EffectivePresetIdentity, TcpHostAndDefaultJoinAgreeIncludingUnstampedOver
                 LoadTerrainPresetFromJson(nlohmann::json::parse(saved.preset_json), root / "data");
             ASSERT_TRUE(catalog.ok);
             EXPECT_EQ(catalog.preset_content_hash, join.preset_content_hash);
-            EXPECT_EQ(catalog.params.surface_sampling_revision, 3);
+            EXPECT_EQ(catalog.params.surface_sampling_revision, unstamped ? 3 : 4);
             // The previous binary's enforced maximum is 8: it refuses this
             // embedded preset before accepting its identity or generating data.
             EXPECT_EQ(nlohmann::json::parse(saved.preset_json).at("schema_rev"), 9);
@@ -233,13 +233,14 @@ TEST_F(EffectivePresetIdentity, TcpHostAndDefaultJoinAgreeIncludingUnstampedOver
 
 TEST_F(EffectivePresetIdentity, ReplayBootRetainsHistoricalAndCurrentPresetIdentities) {
     // Each selector form is a distinct recorded identity. Playback must preserve
-    // omission as well as explicit 1 and 2, for both named and custom presets.
+    // omission and every explicit revision, for both named and custom presets.
     for (const auto& [schema, revision] : {std::pair{0, 0},
                                            std::pair{6, 0},
                                            std::pair{7, 0},
                                            std::pair{7, 1},
                                            std::pair{8, 2},
-                                           std::pair{9, 3}}) {
+                                           std::pair{9, 3},
+                                           std::pair{9, 4}}) {
         auto source = shipping;
         if (schema == 0)
             source.erase("schema_rev");
@@ -303,6 +304,41 @@ TEST_F(EffectivePresetIdentity, ReplayBootRetainsHistoricalAndCurrentPresetIdent
             runner.Shutdown();
         }
     }
+}
+
+TEST_F(EffectivePresetIdentity, JoinAndReplayResolveTheSameDistantPolicyAsTheHost) {
+    const auto sim = root / "data/common/sim";
+    fs::create_directories(sim);
+    const auto file = sim / "distant_policy.json";
+    const auto write = [&](int limit) {
+        std::ofstream(file) << R"({"schema":"luminumbra.distant_policy.v1","creature_species":{},
+            "population":{"max_creatures":4,"max_per_species":4,"max_per_region":)"
+                            << limit << "}}";
+    };
+    write(3);
+    GameSession host;
+    Configure(host);
+    ASSERT_TRUE(host.CreateWorld("Host", options.seed, options.preset)) << host.GetWorldOpenError();
+    const auto hello = RuntimeHelloFrom(options);
+    ASSERT_EQ(hello.preset_content_hash, host.PresetContentHash());
+    Luminumbra::Replay::ReplayHeader header;
+    header.seed_string = options.seed;
+    header.preset = options.preset;
+    header.surface_radius = 0;
+    header.collision_radius = 0;
+    header.system_config_identity = host.SystemConfigIdentity();
+    header.preset_content_hash = host.PresetContentHash();
+    ASSERT_TRUE(ReplayRunnerConfigFrom(options, header));
+    for (const int limit : {2, 0}) {
+        write(limit);
+        const auto client = RuntimeHelloFrom(options);
+        EXPECT_EQ(client.preset_content_hash.empty(), limit == 0);
+        EXPECT_FALSE(Luminumbra::Net::HelloMatches(hello, client));
+        EXPECT_FALSE(ReplayRunnerConfigFrom(options, header));
+        EXPECT_EQ(host.PresetContentHash(), hello.preset_content_hash);
+    }
+    fs::remove(file);
+    EXPECT_FALSE(Luminumbra::Net::HelloMatches(hello, RuntimeHelloFrom(options)));
 }
 
 TEST_F(EffectivePresetIdentity, ReplayAdmissionUsesTheCreatedCalendarWithActiveRegionsOnAndOff) {

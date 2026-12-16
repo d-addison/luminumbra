@@ -89,7 +89,8 @@ class FrozenTerrainPresetsTests(unittest.TestCase):
         for path in SHIPPING.glob("*.json"):
             with self.subTest(preset=path.name):
                 self.assertEqual(json.loads(path.read_text(encoding="utf-8"))["schema_rev"], 9)
-                self.assertEqual(json.loads(path.read_text(encoding="utf-8"))["generation_params"]["terrain"]["surface_sampling_revision"], 3)
+                self.assertEqual(json.loads(path.read_text(encoding="utf-8"))["generation_params"]["terrain"]["surface_sampling_revision"],
+                                 4 if path.name == "default.json" else 3)
         manifest = json.loads((FROZEN / "sha256.json").read_text(encoding="utf-8"))
         for name in manifest:
             with self.subTest(historical_preset=name):
@@ -121,7 +122,7 @@ class FrozenTerrainPresetsTests(unittest.TestCase):
         self.assertTrue(new["generation_params"]["terrain"]["island_mask_enabled"])
         # Restore the historical controls and compare every other field.
         new["schema_rev"] = 6
-        self.assertEqual(new["generation_params"]["terrain"].pop("surface_sampling_revision"), 3)
+        self.assertEqual(new["generation_params"]["terrain"].pop("surface_sampling_revision"), 4)
         new["generation_params"]["terrain"]["island_mask_enabled"] = False
         params = new["generation_params"]
         self.assertEqual(params["terrain"].pop("island_mask_frequency"), 0.008)
