@@ -18,6 +18,8 @@
 #include "../support/GameSessionTestWorld.h"
 
 #include "luminumbra/core/Types.h"
+#include "luminumbra_common/body/BodyMotion.h"
+#include "luminumbra_common/body/BodyState.h"
 #include "luminumbra_common/body/BodySweep.h"
 #include "luminumbra_common/body/CollisionView.h"
 #include "luminumbra_common/systems/PhysicsSystem.h"
@@ -33,6 +35,8 @@
 #include <compare>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
+#include <limits>
 #include <memory>
 #include <span>
 #include <vector>
@@ -160,6 +164,82 @@ BodyAt(std::uint64_t id, std::array<std::int64_t, 3> start, std::array<std::int3
     b.start = {start, 0};
     b.delta_mm = delta;
     return b;
+}
+
+// ----- supported motion -----------------------------------------------------------
+
+// A 40 m floor whose top is y = 0.
+body::SweepCandidate Floor() {
+    return Box(1, {0, -500, 0}, {20000, 500, 20000});
+}
+
+// A terrain face from `a` with edges `p` and `q`; the normal is p x q.
+body::SweepCandidate Face(std::uint16_t cell,
+                          std::uint8_t face,
+                          std::array<std::int64_t, 3> a,
+                          body::Vec3i p,
+                          body::Vec3i q) {
+    body::SweepCandidate tri;
+    tri.kind = body::CandidateKind::Triangle;
+    tri.priority = body::Obstruction::Terrain;
+    tri.target.kind = body::CandidateKind::Triangle;
+    tri.target.geometry = {.kind = body::GeometryKind::TerrainFace,
+                           .face = face,
+                           .cell = cell,
+                           .generation = 1,
+                           .subshape = 0,
+                           .primary = 7};
+    tri.origin_mm = a;
+    tri.p = p;
+    tri.q = q;
+    return tri;
+}
+
+body::CandidateSet SetOf(const std::vector<body::SweepCandidate>& items) {
+    body::CandidateSet set;
+    body::WorkBudget budget;
+    for (const auto& item : items) {
+        EXPECT_EQ(body::AddCandidate(set, item, budget), body::SweepFault::None);
+    }
+    body::FinalizeCandidates(set);
+    return set;
+}
+
+struct Ticked {
+    body::SweepFault fault = body::SweepFault::None;
+    body::MotionResult result;
+    body::WorkBudget budget;
+};
+
+Ticked Tick(body::BodyState& state,
+            const body::CandidateSet& set,
+            const body::SweepShapeSet& shapes,
+            body::MotionRequest request = {},
+            body::WorkBudget budget = {}) {
+    Ticked out;
+    out.budget = budget;
+    out.fault = body::IntegrateAndConstrain(
+        state, shapes, request, set, body::MotionProfile{}, out.budget, out.result);
+    EXPECT_EQ(out.fault, out.result.fault);
+    return out;
+}
+
+// Drops a body from just above `at` until it stands.
+body::BodyState SettledAt(const body::CandidateSet& set,
+                          const body::SweepShapeSet& shapes,
+                          std::array<std::int64_t, 3> at) {
+    body::BodyState state;
+    state.position_mm = at;
+    for (int i = 0; i < 30 && state.support.kind == body::SupportKind::None; ++i) {
+        EXPECT_EQ(Tick(state, set, shapes).fault, body::SweepFault::None);
+    }
+    EXPECT_NE(state.support.kind, body::SupportKind::None);
+    state.velocity_mm_s = {};
+    return state;
+}
+
+body::SweepPose PoseOf(const body::BodyState& state) {
+    return {state.position_mm, state.yaw};
 }
 
 } // namespace
@@ -504,5 +584,376 @@ TEST(BodySweepCourse, RelativeCast) {
         EXPECT_EQ(compiled.shapes[1].role, 1);
         rig.stances[0].shapes.assign(9, trunk);
         EXPECT_EQ(body::CompileShapeSet(rig, 0, compiled), body::SweepFault::ShapeBudget);
+    }
+}
+
+TEST(BodySweepCourse, Support) {
+    using body::SweepFault;
+    const auto standing = Standing();
+    const auto floor = SetOf({Floor()});
+    const body::CandidateSet empty;
+
+    // 1. The signed remainder: 31 mm/s for 30 ticks is exactly 31 mm either way,
+    // carried one millimetre at a time with the leftover kept per tick.
+    for (const std::int32_t speed : {31, -31}) {
+        SCOPED_TRACE(speed);
+        auto state = SettledAt(floor, standing, {0, 20, 0});
+        const auto start = state.position_mm;
+        ASSERT_EQ(state.position_residual, (std::array<std::int32_t, 3>{}));
+        for (int tick = 1; tick <= 30; ++tick) {
+            state.velocity_mm_s = {speed, 0, 0};
+            const auto t = Tick(state, floor, standing);
+            ASSERT_EQ(t.fault, SweepFault::None);
+            EXPECT_TRUE(t.result.grounded);
+            EXPECT_TRUE(t.result.contacts.empty());
+            EXPECT_EQ(state.position_residual[0], tick < 30 ? (speed > 0 ? tick : -tick) : 0);
+        }
+        EXPECT_EQ(state.position_mm[0] - start[0], speed);
+        EXPECT_EQ(state.position_mm[1], start[1]);
+        EXPECT_EQ(state.velocity_mm_s[0], speed);
+    }
+
+    // 2. Checked wide arithmetic at 30 Hz, each at its last safe point and one
+    // past it. A refused tick names its reason and changes nothing.
+    {
+        // The largest per-cast displacement, with the largest remainder.
+        constexpr auto kFastest =
+            static_cast<std::int32_t>((body::kTickDivisor * (body::kSweepLocalRangeMm / 2)) + 29);
+        body::BodyState state;
+        state.velocity_mm_s = {kFastest, 0, -kFastest};
+        ASSERT_EQ(Tick(state, empty, standing).fault, SweepFault::None);
+        EXPECT_EQ(state.position_mm[0], body::kSweepLocalRangeMm / 2);
+        EXPECT_EQ(state.position_mm[2], -body::kSweepLocalRangeMm / 2);
+        EXPECT_EQ(state.position_residual[0], 29);
+        EXPECT_EQ(state.position_residual[2], -29);
+        EXPECT_EQ(state.position_mm[1], -10); // gravity: -327 / 30
+        EXPECT_EQ(state.position_residual[1], -27);
+
+        state = {};
+        state.velocity_mm_s = {kFastest + 1, 0, 0};
+        const auto before = state;
+        EXPECT_EQ(Tick(state, empty, standing).fault, SweepFault::OutOfRange);
+        EXPECT_EQ(state.position_mm, before.position_mm);
+        EXPECT_EQ(state.position_residual, before.position_residual);
+
+        // The world range: the sum may reach it, not pass it.
+        state = {};
+        state.position_mm = {body::kSweepWorldRangeMm - 100, 0, 0};
+        state.velocity_mm_s = {3000, 0, 0};
+        ASSERT_EQ(Tick(state, empty, standing).fault, SweepFault::None);
+        EXPECT_EQ(state.position_mm[0], body::kSweepWorldRangeMm);
+
+        state = {};
+        state.position_mm = {body::kSweepWorldRangeMm - 99, 0, 0};
+        state.velocity_mm_s = {3000, 0, 0};
+        auto overflow = Tick(state, empty, standing);
+        EXPECT_EQ(overflow.fault, SweepFault::ArithmeticOverflow);
+        EXPECT_EQ(state.position_mm[0], body::kSweepWorldRangeMm - 99);
+        EXPECT_EQ(overflow.result.passes, 0);
+
+        // Gravity may take the velocity to the int32 floor (whose displacement
+        // is then beyond one cast) but not past it.
+        constexpr std::int32_t kLowest = std::numeric_limits<std::int32_t>::min();
+        state = {};
+        state.velocity_mm_s = {0, kLowest + body::kGravityPerTickMmS, 0};
+        EXPECT_EQ(Tick(state, empty, standing).fault, SweepFault::OutOfRange);
+        EXPECT_EQ(state.position_mm, (std::array<std::int64_t, 3>{}));
+        state = {};
+        state.velocity_mm_s = {0, kLowest + body::kGravityPerTickMmS - 1, 0};
+        const auto falling = state;
+        EXPECT_EQ(Tick(state, empty, standing).fault, SweepFault::ArithmeticOverflow);
+        EXPECT_EQ(state.position_mm, falling.position_mm);
+        EXPECT_EQ(state.velocity_mm_s, falling.velocity_mm_s);
+    }
+
+    // 3. Steps: 350 mm is climbed with three clear casts; 351 mm is a wall.
+    for (const std::int64_t rise : {350, 351}) {
+        SCOPED_TRACE(rise);
+        const auto course = SetOf({Floor(), Box(2, {3000, rise - 500, 0}, {2000, 500, 2000})});
+        auto state = SettledAt(course, standing, {640, 20, 0});
+        const auto ground_y = state.position_mm[1];
+        bool stepped = false;
+        bool on_top = false;
+        for (int tick = 0; tick < 20; ++tick) {
+            state.velocity_mm_s = {3000, 0, 0};
+            const auto t = Tick(state, course, standing);
+            ASSERT_EQ(t.fault, SweepFault::None) << "tick " << tick;
+            if (t.result.stepped) {
+                EXPECT_EQ(t.result.step_casts, 3) << "tick " << tick;
+                stepped = true;
+            }
+            on_top = on_top || (t.result.grounded && state.position_mm[1] >= rise &&
+                                state.position_mm[1] <= rise + 10);
+            EXPECT_GE(SeparationAt(standing, PoseOf(state), course.view(), body::kToiOne), -2)
+                << "tick " << tick;
+        }
+        if (rise == 350) {
+            EXPECT_TRUE(stepped);
+            EXPECT_TRUE(on_top);
+            EXPECT_GT(state.position_mm[0], 1300);
+        } else {
+            EXPECT_FALSE(stepped);
+            EXPECT_FALSE(on_top);
+            EXPECT_LE(state.position_mm[0], 700); // the capsule front at the face
+            EXPECT_GE(state.position_mm[0], 690);
+            EXPECT_EQ(state.position_mm[1], ground_y);
+        }
+    }
+
+    // 4. Slopes: 45 degrees is walkable (inclusive), 45.6 degrees is not and
+    // is never climbed by pushing into it.
+    for (const std::int64_t rise : {4000, 4080}) {
+        SCOPED_TRACE(rise);
+        // A ramp from x = 1000 rising along +x over a 4 m run.
+        const auto course =
+            SetOf({Floor(),
+                   Face(1, 0, {1000, 0, -2000}, {0, 0, 4000}, {4000, rise, 0}),
+                   Face(1, 1, {1000, 0, 2000}, {4000, rise, 0}, {4000, rise, -4000})});
+        EXPECT_EQ(body::Walkable(body::NormalQ15(body::Cross({0, 0, 4000}, {4000, rise, 0}))),
+                  rise == 4000);
+        auto state = SettledAt(course, standing, {0, 20, 0});
+        std::int64_t highest = state.position_mm[1];
+        for (int tick = 0; tick < 30; ++tick) {
+            state.velocity_mm_s = {3000, 0, 0};
+            const auto t = Tick(state, course, standing);
+            ASSERT_EQ(t.fault, SweepFault::None) << "tick " << tick;
+            highest = std::max(highest, state.position_mm[1]);
+            EXPECT_GE(SeparationAt(standing, PoseOf(state), course.view(), body::kToiOne), -2)
+                << "tick " << tick;
+        }
+        if (rise == 4000) {
+            EXPECT_GT(highest, 800);
+            EXPECT_EQ(state.support.kind, body::SupportKind::Terrain);
+            EXPECT_TRUE(body::Walkable(state.support.normal));
+        } else {
+            // A step onto the slope is refused at its steep landing.
+            EXPECT_LT(highest, 50);
+            EXPECT_EQ(state.support.kind, body::SupportKind::Rigid); // still on the floor
+            EXPECT_LE(state.position_mm[0], 1000);
+        }
+    }
+
+    // 5. A roof: the up cast of a step finds it, and a posture that does not
+    // fit under it is refused as a whole; without the roof both are accepted.
+    {
+        const auto step = Box(2, {3000, -150, 0}, {2000, 500, 2000});
+        const auto roof = Box(3, {0, 2500, 0}, {6000, 500, 6000}); // underside at 2000
+        const auto course = SetOf({Floor(), step, roof});
+        auto state = SettledAt(course, standing, {640, 20, 0});
+        for (int tick = 0; tick < 10; ++tick) {
+            state.velocity_mm_s = {3000, 0, 0};
+            const auto t = Tick(state, course, standing);
+            ASSERT_EQ(t.fault, SweepFault::None) << "tick " << tick;
+            EXPECT_FALSE(t.result.stepped) << "tick " << tick;
+        }
+        EXPECT_LE(state.position_mm[0], 700);
+        EXPECT_LT(state.position_mm[1], 50);
+
+        body::SweepShapeSet crouched;
+        crouched.count = 1;
+        crouched.shapes[0] = {
+            .role = 0, .index = 0, .a = {0, 300, 0}, .b = {0, 900, 0}, .radius = 300};
+        const auto low_roof =
+            SetOf({Floor(), Box(3, {0, 2000, 0}, {6000, 500, 6000})}); // underside 1500
+        auto low = SettledAt(low_roof, crouched, {0, 20, 0});
+        const auto before = low;
+        const auto refused =
+            Tick(low, low_roof, crouched, {.delta_yaw = 0, .expand_to = &standing});
+        EXPECT_EQ(refused.fault, SweepFault::None);
+        EXPECT_TRUE(refused.result.expansion_refused);
+        EXPECT_FALSE(refused.result.expanded);
+        EXPECT_EQ(low.position_mm, before.position_mm);
+        EXPECT_EQ(refused.budget.casts.accepted, 2U); // the support cast and the fit test
+
+        auto open = SettledAt(floor, crouched, {0, 20, 0});
+        const auto accepted = Tick(open, floor, crouched, {.delta_yaw = 0, .expand_to = &standing});
+        EXPECT_EQ(accepted.fault, SweepFault::None);
+        EXPECT_TRUE(accepted.result.expanded);
+        EXPECT_FALSE(accepted.result.expansion_refused);
+    }
+
+    // 6. A moving, turning platform carries the body by its anchor: no drift
+    // past 2 mm and no penetration past 2 mm over 120 ticks.
+    {
+        auto platform = SetOf({Box(4, {0, -100, 0}, {3000, 100, 3000})});
+        auto state = SettledAt(platform, standing, {1000, 20, 500});
+        ASSERT_EQ(state.support.kind, body::SupportKind::Rigid);
+        const body::Vec3i centre0{0, -100, 0};
+        const body::Vec3i local = body::UnrotateYaw(
+            body::RotationOf(0),
+            body::Vec3i{state.position_mm[0], state.position_mm[1], state.position_mm[2]} -
+                centre0);
+        const std::array<std::int32_t, 3> delta{30, 0, -10};
+        constexpr std::int32_t kTurn = 256; // one degree per tick
+        auto& deck = platform.items[0];
+        deck.delta_mm = delta;
+        deck.delta_yaw = kTurn;
+        const std::int32_t yaw0 = state.yaw;
+        for (int tick = 1; tick <= 120; ++tick) {
+            const auto t = Tick(state, platform, standing);
+            ASSERT_EQ(t.fault, SweepFault::None) << "tick " << tick;
+            EXPECT_TRUE(t.result.grounded) << "tick " << tick;
+            // The platform's pose at the end of this tick starts the next.
+            for (std::size_t axis = 0; axis < 3; ++axis) {
+                deck.origin_mm[axis] += delta[axis];
+            }
+            deck.yaw = (deck.yaw + kTurn) % body::kYawUnitsPerTurn;
+            const body::Vec3i centre{deck.origin_mm[0], deck.origin_mm[1], deck.origin_mm[2]};
+            const body::Vec3i expected =
+                centre + body::RotateYaw(body::RotationOf(deck.yaw), local);
+            EXPECT_LE(std::llabs(state.position_mm[0] - expected.x), 2) << "tick " << tick;
+            EXPECT_LE(std::llabs(state.position_mm[1] - expected.y), 2) << "tick " << tick;
+            EXPECT_LE(std::llabs(state.position_mm[2] - expected.z), 2) << "tick " << tick;
+            EXPECT_EQ(state.yaw, (yaw0 + tick * kTurn) % body::kYawUnitsPerTurn) << "tick " << tick;
+            EXPECT_GE(SeparationAt(standing, PoseOf(state), platform.view(), 0), -2)
+                << "tick " << tick;
+        }
+    }
+
+    // 7. Idle on the floor for 120 ticks: no drift, no sinking, the contact ages.
+    {
+        auto state = SettledAt(floor, standing, {0, 20, 0});
+        const auto start = state.position_mm;
+        for (int tick = 1; tick <= 120; ++tick) {
+            const auto t = Tick(state, floor, standing);
+            ASSERT_EQ(t.fault, SweepFault::None);
+            EXPECT_TRUE(t.result.grounded);
+            for (std::size_t axis = 0; axis < 3; ++axis) {
+                EXPECT_LE(std::llabs(state.position_mm[axis] - start[axis]), 2) << "tick " << tick;
+            }
+            EXPECT_GE(SeparationAt(standing, PoseOf(state), floor.view(), body::kToiOne), -2);
+        }
+        EXPECT_GE(state.support.contact_age_ticks, 120);
+    }
+
+    // 8. A wall that goes away: progress within two eligible ticks.
+    {
+        const auto walled = SetOf({Floor(), Box(5, {1250, 1500, 0}, {250, 1500, 2000})});
+        auto state = SettledAt(walled, standing, {0, 20, 0});
+        for (int tick = 0; tick < 12; ++tick) {
+            state.velocity_mm_s = {3000, 0, 0};
+            ASSERT_EQ(Tick(state, walled, standing).fault, SweepFault::None);
+        }
+        const auto pinned = state.position_mm[0];
+        EXPECT_LE(pinned, 700);
+        EXPECT_GE(pinned, 690);
+        for (int tick = 0; tick < 2; ++tick) {
+            state.velocity_mm_s = {3000, 0, 0};
+            ASSERT_EQ(Tick(state, floor, standing).fault, SweepFault::None);
+        }
+        EXPECT_GE(state.position_mm[0], pinned + 100);
+    }
+
+    // 9. Work limits per full body per tick: exactly the limit passes, one more
+    // stops the body at its last certified position with the reason.
+    {
+        const auto start = SettledAt(floor, standing, {0, 20, 0});
+        const auto moving = [&] {
+            auto s = start;
+            s.velocity_mm_s = {3000, 0, 0};
+            return s;
+        };
+        // Passes: a free move takes one.
+        body::WorkBudget budget;
+        budget.passes.accepted = body::kSweepPassBudget - 1;
+        auto state = moving();
+        EXPECT_EQ(Tick(state, floor, standing, {}, budget).fault, SweepFault::None);
+        budget.passes.accepted = body::kSweepPassBudget;
+        state = moving();
+        EXPECT_EQ(Tick(state, floor, standing, {}, budget).fault, SweepFault::PassBudget);
+        EXPECT_EQ(state.position_mm, start.position_mm);
+        EXPECT_EQ(state.support, start.support);
+
+        // Casts: the pass and the support cast.
+        budget = {};
+        budget.casts.accepted = body::kSweepCastBudget - 2;
+        state = moving();
+        EXPECT_EQ(Tick(state, floor, standing, {}, budget).fault, SweepFault::None);
+        budget.casts.accepted = body::kSweepCastBudget - 1;
+        state = moving();
+        EXPECT_EQ(Tick(state, floor, standing, {}, budget).fault, SweepFault::CastBudget);
+        EXPECT_EQ(state.position_mm[0], start.position_mm[0] + 100); // the certified pass
+        EXPECT_EQ(state.support.kind, body::SupportKind::None);
+
+        // Probes: this step takes three (its start, its landing, and the
+        // support on the edge it lands on).
+        const auto course = SetOf({Floor(), Box(2, {3000, -150, 0}, {2000, 500, 2000})});
+        const auto near = SettledAt(course, standing, {640, 20, 0});
+        state = near;
+        state.velocity_mm_s = {3000, 0, 0};
+        const auto free_step = Tick(state, course, standing);
+        ASSERT_EQ(free_step.fault, SweepFault::None);
+        ASSERT_TRUE(free_step.result.stepped);
+        EXPECT_EQ(free_step.result.step_casts, 3);
+        EXPECT_EQ(free_step.budget.probes.accepted, 3U);
+        const auto landed = state.position_mm;
+        EXPECT_GT(landed[1], 100);
+        for (const std::uint32_t used : {3U, 2U, 1U}) {
+            SCOPED_TRACE(used);
+            budget = {};
+            budget.probes.accepted = body::kSweepProbeBudget - used;
+            state = near;
+            state.velocity_mm_s = {3000, 0, 0};
+            const auto t = Tick(state, course, standing, {}, budget);
+            if (used == 3) {
+                EXPECT_EQ(t.fault, SweepFault::None);
+                EXPECT_EQ(state.position_mm, landed);
+                EXPECT_EQ(state.support.kind, body::SupportKind::Rigid);
+                continue;
+            }
+            EXPECT_EQ(t.fault, SweepFault::ProbeBudget);
+            EXPECT_EQ(state.support.kind, body::SupportKind::None);
+            if (used == 2) {
+                // The edge probe: the certified landing stands.
+                EXPECT_EQ(state.position_mm[0], landed[0]);
+                EXPECT_GT(state.position_mm[1], 100);
+            } else {
+                // The landing probe: stopped at the contact.
+                EXPECT_LE(state.position_mm[0], 700);
+                EXPECT_GT(state.position_mm[0], near.position_mm[0]);
+                EXPECT_LT(state.position_mm[1], 50);
+            }
+        }
+
+        // A pass budget hit at a wall stops at the contact.
+        const auto walled = SetOf({Floor(), Box(5, {1250, 1500, 0}, {250, 1500, 2000})});
+        const auto by_wall = SettledAt(walled, standing, {640, 20, 0});
+        budget = {};
+        budget.passes.accepted = body::kSweepPassBudget - 1;
+        state = by_wall;
+        state.velocity_mm_s = {3000, 0, 1500};
+        const auto blocked = Tick(state, walled, standing, {}, budget);
+        EXPECT_EQ(blocked.fault, SweepFault::PassBudget);
+        EXPECT_EQ(blocked.result.passes, 1);
+        ASSERT_EQ(blocked.result.contacts.size(), 1U);
+        EXPECT_EQ(blocked.result.contacts[0].target, walled.items[1].target);
+        EXPECT_LE(state.position_mm[0], 700);
+        EXPECT_GE(state.position_mm[0], 690);
+        EXPECT_EQ(state.support.kind, body::SupportKind::None);
+
+        // Candidates: 128 are accepted; the 129th refuses the set and the body
+        // does not move on a partial one.
+        body::CandidateSet crowd;
+        body::WorkBudget gather;
+        ASSERT_EQ(body::AddCandidate(crowd, Floor(), gather), SweepFault::None);
+        for (std::uint32_t i = 1; i < body::kSweepCandidateBudget; ++i) {
+            ASSERT_EQ(
+                body::AddCandidate(
+                    crowd,
+                    Box(100 + i, {0, -5000 - 10 * static_cast<std::int64_t>(i), 0}, {5, 5, 5}),
+                    gather),
+                SweepFault::None);
+        }
+        body::FinalizeCandidates(crowd);
+        state = moving();
+        EXPECT_EQ(Tick(state, crowd, standing).fault, SweepFault::None);
+        EXPECT_EQ(state.position_mm[0], start.position_mm[0] + 100);
+        EXPECT_EQ(body::AddCandidate(crowd, Box(99, {0, 5000, 0}, {5, 5, 5}), gather),
+                  SweepFault::CandidateOverflow);
+        EXPECT_EQ(crowd.fault, SweepFault::CandidateOverflow);
+        state = moving();
+        EXPECT_EQ(Tick(state, crowd, standing).fault, SweepFault::CandidateOverflow);
+        EXPECT_EQ(state.position_mm, start.position_mm);
+        EXPECT_EQ(state.support, start.support);
     }
 }
