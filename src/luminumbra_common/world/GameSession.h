@@ -529,8 +529,7 @@ public:
     [[nodiscard]] float ScentCellToWorldX(int cell_x) const;
     [[nodiscard]] float ScentCellToWorldZ(int cell_z) const;
 
-    // True if any entity carries a PlantTag. The plant sub-hash folds the id-ordered
-    // integer growth state for run==replay verification; empty when no plants.
+    // Stable-ID ordered v2 plant state and the shared allocator cursor.
     [[nodiscard]] std::string ComputePlantSubHash() const;
 
     const entt::registry& GetRegistry() const {
@@ -1278,7 +1277,8 @@ private:
     bool AdvanceNearScent(FieldPageState*& fields);
     bool HasScentBorderWork() const;
     bool HasScentParticipants(bool require_due = true) const;
-    bool HasPlantParticipants() const; //  opt-in gate
+    void AssignPlantIdentity(entt::registry& registry, entt::entity plant);
+    bool AdmitRosterReplacement(LoadedWorldState& saved);
     std::string m_rootPath;
     std::filesystem::path m_saveRootPath;
 };

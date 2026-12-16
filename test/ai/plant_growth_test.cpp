@@ -191,6 +191,7 @@ TEST(PlantGrowth, ConcreteEnvironmentMatchesErasedGrowthAndSaveBytesAcrossRegion
             growth.growth_points = 995;
             registry->emplace<C::PlantHealthComponent>(entity).infection =
                 static_cast<std::uint16_t>((index % 3) * 500);
+            registry->emplace<C::SimulationIdentityComponent>(entity, index + 1u);
             registry->emplace<C::PlantRegionComponent>(
                 entity,
                 C::PlantRegionComponent{.persistent_id = index + 1,
@@ -221,9 +222,9 @@ TEST(PlantGrowth, ConcreteEnvironmentMatchesErasedGrowthAndSaveBytesAcrossRegion
         EXPECT_EQ(actual.advanced, expected.advanced);
         EXPECT_EQ(PlantStateDigest(concrete), PlantStateDigest(erased));
         EXPECT_EQ(Luminumbra::Ecs::SerializeEntityRegistrySnapshotJson(
-                      F::BuildPlantEntitySnapshot(concrete, true)),
+                      F::BuildPlantEntitySnapshot(concrete, 17)),
                   Luminumbra::Ecs::SerializeEntityRegistrySnapshotJson(
-                      F::BuildPlantEntitySnapshot(erased, true)));
+                      F::BuildPlantEntitySnapshot(erased, 17)));
     }
 }
 

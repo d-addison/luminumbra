@@ -19,17 +19,17 @@ v0.8.0 under [issue #610](https://github.com/d-addison/luminumbra/issues/610).
 Disabling active regions also disables regional water. The dedicated server autosaves
 every five minutes; this does not qualify those continuation consumers.
 
-## Planned shared simulation identity
+## Shared simulation identity
 
-PLANNED for v0.3.3 (in preparation), issue #629: the ledger will own one shared allocator for plants, creatures, ground objects and other authoritative participants even when `sim.active_regions` is disabled; no shipping behavior changes in this contract-only preparation.
-PLANNED IDs occupy `[1, 2^63)` with next cursor `[1, 2^63]`, zero invalid and `2^63` exhausted; allocation/reservation stays O(1) and extinction never resets the cursor.
-PLANNED: a mandatory `luminumbra.plants.v2` envelope persists that cursor even for zero plants, replaces the v1 payload and sidecar entirely, and refuses pre-v2 saves rather than converting them; a truly absent world bootstraps normally.
-PLANNED: the envelope cursor and saved ledger allocator TLV must agree, while in-session adoption retains the greater live/saved cursor and checks incoming IDs against preserved authoritative residents before mutation.
+The ledger owns a shared allocator for plants, creatures and ground objects under issue #629. Plants use it even when `sim.active_regions` is disabled.
+IDs occupy `[1, 2^63)` with next cursor `[1, 2^63]`, zero invalid and `2^63` exhausted. Allocation and reservation take O(1) work and extinction never resets the cursor.
+A mandatory `luminumbra.plants.v2` envelope persists that cursor even for zero plants and replaces the v1 payload and sidecar. Pre-v2 saves are refused while an absent world bootstraps normally.
+The envelope cursor and saved ledger allocator TLV must agree, while in-session adoption retains the greater live/saved cursor and checks incoming IDs against preserved authoritative residents before mutation.
 For issue #137, authority revision 16 persists admitted kinematic creatures
 and their references across reloads. Runtime-only spawns still receive new
 incarnations. See [Creature entities](creature-entities.md) for the supported roster.
-The independent plant field inventory and the ecology projection inventory in [the distant-world guide](distant-world.md) define later codec/projection completeness; the earlier region-gated identity/hash plan is superseded only at activation in both region modes.
-PLANNED activation changes seeds, ordering, hashes and session persistence together with a then-current authority revision increment; this preparation changes no saved bytes, hash/fixture pins, `kAuthorityRulesRevision` or configuration identity.
+The plant field inventory in [the distant-world guide](distant-world.md) defines the codec and hash inputs. The same inventory applies in both region modes.
+Plant seeds, ordering, hashes and session persistence change together under `kAuthorityRulesRevision` 19. Replay admission checks the resulting configuration identity before advancement.
 
 ## Activation and ordering
 
@@ -136,7 +136,7 @@ Ordinary unindexed flag-off saves retain their LMR1 bytes and partial-progress f
 
 Indexed metadata uses `container_version: 3` and `snapshotFormat: 1`; every indexed save includes a `luminumbra.persistence.world_manifest.v2` manifest, even without chunks or metadata.
 Either envelope witness requires the snapshot index; malformed, unreadable, oversized or future control files refuse admission.
-Both indexed and unindexed saves require [terrain generation revision 1](@ref terrain-generation-compatibility) and [authority rules revision 19](@ref simulation-authority-compatibility).
+Both indexed and unindexed saves require [terrain generation revision 1](@ref terrain-generation-compatibility) and [authority rules revision 20](@ref simulation-authority-compatibility).
 With both markers, metadata v2 and manifest v1 saves, including clock/ledger pairs, load read-only and upgrade on their first indexed save.
 LMR1 payload version 2 and the snapshot index schema remain unchanged; older readers refuse the new envelope.
 Previously stripped draft saves cannot be distinguished retroactively from valid legacy saves, and fingerprints do not authenticate history.
@@ -363,19 +363,20 @@ f2895388cd14fda8591ed571f87c0ffe026db15d. The fixture is a default-off seed-1337
 session after seven ticks, with one adopted idle chunk at (0,0,0), height samples
 8, 8.5 and 9, and a dirty voxel flag. The test compares its composed world hash
 against an independently assembled session in the same build, without the disabled
-region calls or the save operation under test. The metadata byte-layout oracle remains
-`DefaultOffKeepsLegacyMetadataBytesAndTickZeroLoad`; creation timestamps are
-observations rather than pinned fixture inputs. Missing or changed fixture bytes
+region calls or the save operation under test. The metadata byte-layout oracle is
+`ExplicitlyDisabledKeepsLegacyMetadataBytesAndTickZeroLoad`. Creation timestamps
+come from the session under test. Missing or changed fixture bytes
 fail the exact-byte test; these fixtures are never installed as runtime data.
-For both fixtures, the test inserts only the required `terrainGenerationRevision` and `authorityRulesRevision` fields into the expected manifest bytes. The
-historical files remain unchanged. See [world format compatibility](engine-guide.md).
+Each indexed manifest includes the terrain generation revision and the authority rules revision, and uses the v2 manifest schema.
+The historical files remain unchanged and each fixture stores its new plant, manifest and index bytes in the `v2/` subdirectory.
+See [world format compatibility](engine-guide.md).
 
 `test/fixtures/active-regions/devel-off-plant-edit/` is a second exact-byte
 oracle captured from the same origin/devel commit in this worktree. A seed-1337
 session first saves only a plant roster, then retains idle chunks at (0,0,0)
 and (32,0,0), dirties only the former, and saves again without advancing a tick.
 `DisabledPlantRosterThenMultiRegionEditMatchesDevelHashAndExactSaveBytes` checks
-every output file against the fixture: plant roster, `r.0.0.lmr`, and manifest,
+the plant roster, `r.0.0.lmr`, manifest and snapshot index against the fixture,
 with no `r.1.0.lmr`. Independent expected sessions contain the plant roster and
 respectively two live chunks or just the dirty saved chunk, without executing the
 save/load sequence under test. Their hashes are computed in the same build.
@@ -494,7 +495,7 @@ Snapshot publication follows complete record validation, preserves serialized in
 A terminal Hello refusal prevents later inputs, checkpoints, replay output and simulation ticks while draining received frames under the existing receive budgets.
 A connected peer with no Hello yet or a transient send refusal can retry, and a successfully sent Hello is not transmitted twice.
 
-Authority rules revision 19 (17 without active regions) rejects older peers and replays in both region modes and preserves the raw water-scheduler cursor binding.
+Authority rules revision 20 (18 without active regions) rejects older peers and replays in both region modes and preserves the raw water-scheduler cursor binding.
 Both world load entries restore that cursor, including empty and below-budget worlds whose later continuation can depend on its unnormalized value.
 
 ## Regional continuation compatibility
@@ -502,4 +503,4 @@ Both world load entries restore that cursor, including empty and below-budget wo
 The [regional continuation implementation](regional-water-continuation.md) retains bounded foliage pages, persistent plant identities, due growth, capped resume acknowledgement and conserving irrigation seam transfers.
 Enabled active regions select fixed-tick regional water in clients, servers and replays.
 The current transaction planner validates immutable inputs, funds preparation and seam reservations, and publishes only completed work without elapsed-time catch-up on restore.
-Revision 19 requires an authority marker in save metadata and manifests and retains existing hash bindings, payloads, replay, checkpoint, Hello and configuration layouts.
+Revision 20 requires an authority marker in save metadata and manifests and retains existing hash bindings, payloads, replay, checkpoint, Hello and configuration layouts.

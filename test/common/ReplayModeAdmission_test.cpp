@@ -411,7 +411,8 @@ TEST_F(SimulationContentAdmission, DisabledRegionsPreserveHelloAndReplayIdentity
     ASSERT_EQ(RunRecord(options), 0) << logs.str();
     // Two consecutive little-endian length-prefixed identities, with the new-world
     // calendar and the original preset/species hash, even with an authored policy.
-    const std::string pinned = std::string("\x10\0\0\0", 4) + "00ada289355652b6" +
+    // Revision 18 plant persistence replaced the revision 17 identity 00ada289355652b6.
+    const std::string pinned = std::string("\x10\0\0\0", 4) + "7b722d49f1a418bd" +
                                std::string("\x10\0\0\0", 4) + "a6863d1779c2f6b9";
     EXPECT_NE(std::string(hello.begin(), hello.end()).find(pinned), std::string::npos);
     EXPECT_NE(ReadReplayModeFile(options.record_path).find(pinned), std::string::npos);
@@ -1132,12 +1133,12 @@ TEST_F(ReplayModeAdmission, RegionalCadenceRejectsIncompatibleAuthority) {
         return;
     EXPECT_EQ(replay::kLrec1BootVersion, 5u);
     EXPECT_EQ(recorded->header.version, replay::kLrec1BootVersion);
-    EXPECT_EQ(recorded->header.authority_boot->authority_rules_revision, 19u);
+    EXPECT_EQ(recorded->header.authority_boot->authority_rules_revision, 20u);
     EXPECT_TRUE(ReplayRunnerConfigFrom(options, recorded->header).has_value());
     ASSERT_EQ(RunReplay(options), 0) << logs.str();
     // All historical enabled identities are readable, but cannot select the
     // current authority. A mismatched descriptor alone must also refuse.
-    for (unsigned mutation = 0; mutation < 14; ++mutation) {
+    for (unsigned mutation = 0; mutation < 15; ++mutation) {
         SCOPED_TRACE(mutation);
         auto changed = *recorded;
         if (!changed.header.authority_boot) {
@@ -1192,14 +1193,20 @@ TEST_F(ReplayModeAdmission, RegionalCadenceRejectsIncompatibleAuthority) {
             boot.system_config_identity = changed.header.system_config_identity;
             boot.authority_rules_revision = 16;
         } else if (mutation == 12) {
+            // Revision 17 has creature continuation but predates stable plant IDs.
             changed.header.system_config_identity = "76ed4b4f10779f45";
             boot.system_config_identity = changed.header.system_config_identity;
             boot.authority_rules_revision = 17;
-        } else {
+        } else if (mutation == 13) {
             // Revision 18 predates the large-coordinate storm drift rules.
             changed.header.system_config_identity = "c77b015c7d1db61a";
             boot.system_config_identity = changed.header.system_config_identity;
             boot.authority_rules_revision = 18;
+        } else {
+            // Revision 19 predates stable plant persistence and checkpoint identity.
+            changed.header.system_config_identity = "817f21186553d7c7";
+            boot.system_config_identity = changed.header.system_config_identity;
+            boot.authority_rules_revision = 19;
         }
         EXPECT_FALSE(ReplayRunnerConfigFrom(options, changed.header).has_value());
         if (mutation == 4) {
