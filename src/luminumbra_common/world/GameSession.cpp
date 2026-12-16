@@ -6212,7 +6212,7 @@ GameSession::FarCaptureBinding GameSession::AcquireFarWorldCaptureBinding() cons
     }
     return {m_farWorldAuthorityProducer, m_worldSystem, m_worldRevision, m_farWorldBindingEpoch};
 }
-bool GameSession::PumpFarWorldAuthorityCapture(bool prepare_only) {
+bool GameSession::PumpFarWorldAuthorityCapture(bool prepare_only, bool* stream_wait_requested) {
     if (!m_farWorldAuthorityProducer || !m_worldUsable || !IsSimulationTickBoundary()) {
         return false;
     }
@@ -6245,6 +6245,10 @@ bool GameSession::PumpFarWorldAuthorityCapture(bool prepare_only) {
             return false;
         }
         m_farWorldSourceNeedsRefresh = false;
+    }
+    if (prepare_only && stream_wait_requested) {
+        *stream_wait_requested = m_farWorldAuthorityProducer->needs_capture_boundary();
+        return true;
     }
     if (m_farWorldAuthorityProducer->needs_capture_boundary()) {
         m_worldSystem->quiesce_streaming_jobs_for_save();

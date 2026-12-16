@@ -400,6 +400,7 @@ FarWorldSubmitStats FarWorldHandoffRenderer::Submit(const std::array<double, 3>&
         stats.draws = 0;
         stats.indices = 0;
         stats.water_indices = 0;
+        stats.mdi_commands = stats.mdi_indices = 0;
         terrain_coverage_.Clear();
         // Capture storage is bounded by kFarHandoffDiagnosticSlots (512).
         for (std::size_t i = 0; i < diagnostic_.draw_count; ++i)
@@ -437,6 +438,8 @@ FarWorldSubmitStats FarWorldHandoffRenderer::Submit(const std::array<double, 3>&
                     ++c.stats.refused;
                     return;
                 }
+                if (c.batch.Culled(*allocation, command))
+                    return;
                 command.live_cell_count =
                     static_cast<std::int32_t>(c.owner.ownership_.cells().size());
                 if (!c.batch.Prepare(*allocation, command) ||
@@ -445,12 +448,19 @@ FarWorldSubmitStats FarWorldHandoffRenderer::Submit(const std::array<double, 3>&
                     ++c.stats.refused;
                     return;
                 }
+                if (command.use_draw_record) {
+                    ++c.stats.mdi_commands;
+                    c.stats.mdi_indices += static_cast<std::size_t>(command.index_count);
+                }
                 ++c.stats.draws;
                 c.owner.terrain_coverage_.RecordSubmitted(record);
                 if (diagnostic_index < c.owner.diagnostic_.draw_count) {
                     auto& diagnostic = c.owner.diagnostic_.draws[diagnostic_index];
-                    if (diagnostic.identity == record.identity)
+                    if (diagnostic.identity == record.identity) {
                         diagnostic.submitted = true;
+                        diagnostic.indices = static_cast<std::size_t>(command.index_count);
+                        diagnostic.water_indices = record.water_indices;
+                    }
                 }
                 c.stats.indices += static_cast<std::size_t>(command.index_count);
                 c.stats.water_indices += record.water_indices;

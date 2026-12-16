@@ -62,6 +62,7 @@ void GpuPassTimer::begin() const {
         benchmark->begin_pass(pass);
     }
     if (begin_query) {
+        *issued = false;
         Rhi::Timestamps::stamp(begin_query);
     }
 }

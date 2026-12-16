@@ -933,6 +933,7 @@ FarWorldSubmitStats FarWorldRenderer::Submit(const std::array<double, 3>& camera
         stats.draws = 0;
         stats.indices = 0;
         stats.water_indices = 0;
+        stats.mdi_commands = stats.mdi_indices = 0;
         terrain_coverage_.Clear();
         submission_refusal_ = FarWorldSubmissionRefusal::DrawRejected;
         for (auto& tier : diagnostic_tiers_) {
@@ -992,6 +993,10 @@ FarWorldSubmitStats FarWorldRenderer::Submit(const std::array<double, 3>& camera
                 }
                 tier_stats.resident.submitted_water_indices += record.water_indices;
                 v.owner.terrain_coverage_.RecordSubmitted(record);
+                if (command.use_draw_record) {
+                    ++v.stats.mdi_commands;
+                    v.stats.mdi_indices += static_cast<std::size_t>(command.index_count);
+                }
                 ++v.stats.draws;
                 ++tier_stats.draws;
                 tier_stats.indices += static_cast<std::size_t>(command.index_count);

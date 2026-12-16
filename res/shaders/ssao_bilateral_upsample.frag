@@ -11,6 +11,7 @@
 out float FragColor;
 
 in vec2 TexCoords;
+uniform bool u_fastFilter = false;
 
 uniform sampler2D u_aoHalf;    // half-res AO (R16F)
 uniform sampler2D gDepth;
@@ -29,6 +30,12 @@ void main() {
         for (int x = -1; x <= 1; ++x) {
             vec2 uv = TexCoords + vec2(float(x), float(y)) * u_halfTexel;
             float a = texture(u_aoHalf, uv).r;
+            if (u_fastFilter && x == 0 && y == 0) {
+                // centerPosition was already validated. Both center weights are exactly one.
+                aoSum += a;
+                wSum += 1.0;
+                continue;
+            }
             vec3 neighborPosition = vec3(0.0);
             if (!farWorldPosition(gPosition, gDepth, uv, neighborPosition)) continue;
             float z = neighborPosition.z;

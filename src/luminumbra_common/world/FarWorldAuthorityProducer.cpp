@@ -874,12 +874,15 @@ FarWorldAuthorityProducer::Error FarWorldAuthorityProducer::Impl::Assemble() {
 void FarWorldAuthorityProducer::pump_capture() {
     // Compatibility owner: one call per prepared frame, with copy and reads on
     // separate boundaries. The controller supplies its explicit per-frame budget.
-    (void)pump_capture(std::numeric_limits<std::uint64_t>::max(), true);
+    (void)pump_capture(std::numeric_limits<std::uint64_t>::max(), true, {});
 }
-std::uint64_t FarWorldAuthorityProducer::pump_capture(std::uint64_t budget) {
-    return pump_capture(budget, false);
+std::uint64_t FarWorldAuthorityProducer::pump_capture(std::uint64_t budget,
+                                                      const BeforeCopy& before_copy) {
+    return pump_capture(budget, false, before_copy);
 }
-std::uint64_t FarWorldAuthorityProducer::pump_capture(std::uint64_t budget, bool defer_reads) {
+std::uint64_t FarWorldAuthorityProducer::pump_capture(std::uint64_t budget,
+                                                      bool defer_reads,
+                                                      const BeforeCopy& before_copy) {
     if (!impl_->requested || budget == 0) {
         return 0;
     }
@@ -944,6 +947,8 @@ std::uint64_t FarWorldAuthorityProducer::pump_capture(std::uint64_t budget, bool
                     std::max(candidate->window.max_chunk_z, window.max_chunk_z);
             }
             candidate->deadline = deadline;
+            if (before_copy)
+                before_copy();
             const auto error = copy_published({candidate->windows.data(), candidate->window_count},
                                               candidate->published);
             ++work;
