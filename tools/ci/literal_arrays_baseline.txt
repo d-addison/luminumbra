@@ -21,8 +21,6 @@ src/luminumbra_common/authoring/PrefabDigest.cpp state
 src/luminumbra_common/body/BodyIntent.h kVerbTable
 src/luminumbra_common/core/DeterministicScriptMath.cpp coefficients
 src/luminumbra_common/core/DeterministicScriptMath.cpp coefficients
-src/luminumbra_common/persistence/PlantPersistence.h fields
-src/luminumbra_common/persistence/PlantPersistence.h known
 src/luminumbra_server/HeavyComparison.h fields
 src/luminumbra_server/HeavyComparison.h kTable
 test/ai/creature_identity_test.cpp expected
