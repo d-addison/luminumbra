@@ -335,7 +335,8 @@ TEST_F(RhiCompute, WindowCountsStayWithTheirSubmittedCommand) {
         std::this_thread::yield();
         counts = snapshot.consume();
     }
-    ASSERT_TRUE(counts);
+    if (!counts.has_value())
+        FAIL() << "the count readback did not arrive";
     EXPECT_TRUE(counts->gpu);
     EXPECT_EQ(counts->instances, cpu.pass().instances().size());
     EXPECT_GT(counts->instances, 0u);
