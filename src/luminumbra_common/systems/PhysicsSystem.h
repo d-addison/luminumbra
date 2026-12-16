@@ -93,6 +93,7 @@ public:
     // --- World Geometry ---
     // Streaming admits up to 8192 chunks, with at most one terrain body each.
     // Frozen capsules must leave this many body slots free after allocation.
+    static constexpr std::uint32_t kPhysicsCapacity = 10240;
     static constexpr std::uint32_t kTerrainBodyHeadroom = 8192;
     // False on invalid authoritative samples or body-pool refusal; callers may retry.
     bool add_chunk_collision(Chunk& chunk);
@@ -424,6 +425,9 @@ public:
 
 private:
     bool capture_player_owner(World::PhysicsOwnerState& output) const;
+    friend class PropIsland;
+    void startup_with_workers(unsigned workers);
+    [[nodiscard]] bool step_solver(float delta_time);
     bool prepare_simulation_collisions_impl(std::span<const Vec3> anchors,
                                             std::uint64_t tick,
                                             bool retain_horizon);

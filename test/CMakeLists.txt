@@ -2606,6 +2606,15 @@ target_link_libraries(eventbus_order_gate_test PRIVATE
     luminumbra_common
 )
 
+add_executable(prop_foundations_test
+    common/PropIslandFoundation_test.cpp
+    common/PropStateFoundation_test.cpp
+    common/PropModFoundation_test.cpp
+)
+target_link_libraries(prop_foundations_test PRIVATE gtest_main luminumbra_common)
+luminumbra_configure_first_party_target(prop_foundations_test)
+luminumbra_pin_fp_determinism(prop_foundations_test)
+
 add_executable(authority_contributor_test common/AuthorityContributor_test.cpp)
 target_include_directories(authority_contributor_test PRIVATE ../src)
 target_link_libraries(authority_contributor_test PRIVATE gtest_main luminumbra_common)
@@ -2914,6 +2923,7 @@ set(LUMINUMBRA_GTEST_TARGETS
     mod_dependency_solver_test
     native_plugin_loader_test
     authority_contributor_test
+    prop_foundations_test
     upload_budget_test
     jolt_startup_test
     frame_attribution_test

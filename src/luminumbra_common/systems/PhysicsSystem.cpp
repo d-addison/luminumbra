@@ -71,7 +71,7 @@ constexpr std::uint32_t kFrozenBodyOwner = 1;
 constexpr std::uint32_t kSphereOwner = 3;
 constexpr std::uint32_t kMaxOwnerContacts = 256;
 constexpr std::uint32_t kMaxOwnerPairs = 64;
-constexpr std::uint32_t kPhysicsCapacity = 10240;
+constexpr std::uint32_t kPhysicsCapacity = PhysicsSystem::kPhysicsCapacity;
 struct OwnerStateRefusal {};
 
 class OwnerNativeStream final : public JPH::StateRecorder {
@@ -1964,6 +1964,11 @@ PhysicsSystem::~PhysicsSystem() {
 }
 
 void PhysicsSystem::startup() {
+    const auto hardware_threads = std::thread::hardware_concurrency();
+    startup_with_workers(hardware_threads > 1 ? hardware_threads - 1 : 1);
+}
+
+void PhysicsSystem::startup_with_workers(unsigned workers) {
     if (m_started) {
         LUMINUMBRA_CORE_WARN("PhysicsSystem startup requested while already running.");
         return;
@@ -1984,10 +1989,8 @@ void PhysicsSystem::startup() {
                           broad_phase_layer_interface,
                           object_vs_broadphase_layer_filter,
                           object_vs_object_layer_filter);
-    const uint hardware_threads = std::thread::hardware_concurrency();
-    const uint num_worker_threads = hardware_threads > 1 ? hardware_threads - 1 : 1;
-    pending.jobs = std::make_unique<JobSystemThreadPool>(
-        cMaxPhysicsJobs, cMaxPhysicsBarriers, num_worker_threads);
+    pending.jobs =
+        std::make_unique<JobSystemThreadPool>(cMaxPhysicsJobs, cMaxPhysicsBarriers, workers);
     auto* const body_interface = &pending.physics->GetBodyInterface();
     LUMINUMBRA_CORE_INFO("Jolt Physics System Initialized.");
 
@@ -2035,6 +2038,11 @@ void PhysicsSystem::shutdown() {
     m_started = false;
 }
 
+bool PhysicsSystem::step_solver(float delta_time) {
+    return m_jolt_system->Update(delta_time, 1, m_temp_allocator.get(), m_jolt_job_system.get()) ==
+           JPH::EPhysicsUpdateError::None;
+}
+
 void PhysicsSystem::update(float delta_time) {
     m_work_items = {};
     if (!m_jolt_system) {
@@ -2073,7 +2081,7 @@ void PhysicsSystem::update(float delta_time) {
             }
         }
     }
-    m_jolt_system->Update(delta_time, 1, m_temp_allocator.get(), m_jolt_job_system.get());
+    static_cast<void>(step_solver(delta_time));
 
     // Process batched physics queries each frame
     m_batched_queries.ProcessBatch(this);
