@@ -18,12 +18,19 @@ struct TimestampSlot {
     std::optional<u64> value;
 };
 
-thread_local ResourceTable table;
-thread_local std::vector<TimestampSlot> slots;
+ResourceTable& table() {
+    static thread_local ResourceTable registry;
+    return registry;
+}
+
+std::vector<TimestampSlot>& slots() {
+    static thread_local std::vector<TimestampSlot> states;
+    return states;
+}
 } // namespace
 
 u32 Gl::query_name(TimestampHandle query) {
-    const auto* slot = table.find(query);
+    const auto* slot = table().find(query);
     return slot ? slot->object : 0;
 }
 
@@ -62,34 +69,34 @@ void Timestamps::create(Query* queries, std::size_t count) {
         glGenQueries(static_cast<GLsizei>(count), ids);
     for (std::size_t i = 0; i < count; ++i) {
         Rhi::Gl::label_gl_object(GL_QUERY, ids[i], "gpu.timestamp");
-        queries[i] = table.insert<ResourceKind::Timestamp>(ids[i]);
-        if (const auto* slot = table.find(queries[i])) {
-            const auto index = table.index(*slot);
-            if (index == slots.size())
-                slots.emplace_back();
-            slots[index] = {};
+        queries[i] = table().insert<ResourceKind::Timestamp>(ids[i]);
+        if (const auto* slot = table().find(queries[i])) {
+            const auto index = table().index(*slot);
+            if (index == slots().size())
+                slots().emplace_back();
+            slots()[index] = {};
         }
     }
 }
 
 void Timestamps::destroy(const Query* queries, std::size_t count) {
     for (std::size_t i = 0; i < count; ++i) {
-        if (const auto* slot = table.find(queries[i])) {
+        if (const auto* slot = table().find(queries[i])) {
             const GLuint name = slot->object;
-            table.retire(queries[i]);
+            table().retire(queries[i]);
             glDeleteQueries(1, &name);
         }
     }
 }
 
 void Timestamps::label(Query query, const std::string& name) {
-    if (const auto* slot = table.find(query))
+    if (const auto* slot = table().find(query))
         Rhi::Gl::label_gl_object(GL_QUERY, slot->object, name);
 }
 
 void Timestamps::stamp(Query query) {
-    if (const auto* slot = table.find(query)) {
-        auto& state = slots[table.index(*slot)];
+    if (const auto* slot = table().find(query)) {
+        auto& state = slots()[table().index(*slot)];
         state.value.reset();
         glQueryCounter(slot->object, GL_TIMESTAMP);
         if (!glCreateQueries && !state.issued)
@@ -99,10 +106,10 @@ void Timestamps::stamp(Query query) {
 }
 
 bool Timestamps::available(Query query) {
-    const auto* slot = table.find(query);
+    const auto* slot = table().find(query);
     if (!slot)
         return false;
-    auto& state = slots[table.index(*slot)];
+    auto& state = slots()[table().index(*slot)];
     if (!state.issued)
         return false;
     if (!state.value) {
@@ -118,17 +125,23 @@ bool Timestamps::available(Query query) {
 }
 
 u64 Timestamps::result(Query query) {
-    const auto* slot = table.find(query);
-    if (!slot || !slots[table.index(*slot)].value)
+    const auto* slot = table().find(query);
+    if (!slot)
         throw std::logic_error("GPU timestamp unavailable");
-    return *slots[table.index(*slot)].value;
+    const auto& value = slots()[table().index(*slot)].value;
+    if (!value)
+        throw std::logic_error("GPU timestamp unavailable");
+    return *value;
 }
 
 } // namespace Rhi
 
 namespace {
-thread_local std::vector<Rhi::TimestampHandle> sweep;
+std::vector<Rhi::TimestampHandle>& sweep() {
+    static thread_local std::vector<Rhi::TimestampHandle> handles;
+    return handles;
 }
+} // namespace
 
 bool GlBenchmarkTimestamps::supported() {
     return Rhi::Timestamps::supported();
@@ -137,20 +150,20 @@ unsigned GlBenchmarkTimestamps::counter_bits() {
     return Rhi::Timestamps::counter_bits();
 }
 void GlBenchmarkTimestamps::create(std::uint32_t* ids, std::size_t count) {
-    sweep.resize(count);
-    Rhi::Timestamps::create(sweep.data(), count);
+    sweep().resize(count);
+    Rhi::Timestamps::create(sweep().data(), count);
     for (std::size_t i = 0; i < count; ++i)
         ids[i] = static_cast<std::uint32_t>(i);
 }
 void GlBenchmarkTimestamps::destroy(const std::uint32_t*, std::size_t) {
-    Rhi::Timestamps::destroy(sweep.data(), sweep.size());
-    sweep.clear();
+    Rhi::Timestamps::destroy(sweep().data(), sweep().size());
+    sweep().clear();
 }
 void GlBenchmarkTimestamps::stamp(std::uint32_t id) {
-    Rhi::Timestamps::stamp(sweep.at(id));
+    Rhi::Timestamps::stamp(sweep().at(id));
 }
 std::uint64_t GlBenchmarkTimestamps::result(std::uint32_t id) {
-    const auto query = sweep.at(id);
+    const auto query = sweep().at(id);
     if (!Rhi::Timestamps::available(query))
         throw std::runtime_error("GPU timestamp unavailable");
     return Rhi::Timestamps::result(query);

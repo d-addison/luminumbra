@@ -660,6 +660,7 @@ class ReplaySourceContract(unittest.TestCase):
             # A session that has not created a world still has legacy presentation
             # defaults when active regions are off; admission needs creation values.
             self.assertRegex(body, r'SystemConfigIdentity\(Luminumbra::world::WorldCalendar\{\}\)')
+            self.assertIn("DistantPolicy::LoadSessionPreset(", body)
         creation = read_source("src/luminumbra_common/world/GameSession.cpp").split(
             "GameSession::PrepareWorldCreation(", 1)[1].split(
                 "bool GameSession::LoadWorld(", 1)[0]
@@ -670,11 +671,12 @@ class ReplaySourceContract(unittest.TestCase):
                         creation.index("Persistence::PublicationFilesystem::create_directories(worldPath.parent_path())"))
         self.assertLess(creation.index("requiredPresetContentHash"),
                         creation.index("Persistence::PublicationFilesystem::create_directories(worldPath.parent_path())"))
-        self.assertLess(creation.index("LoadTerrainPresetFromJson(resolved"),
+        self.assertLess(creation.index("DistantPolicy::LoadSessionPreset(resolved"),
                         creation.index("ResetWorldSystems();"))
         self.assertIn("m_savedPresetJson = std::move(saved_preset_json);", creation)
         native = read_source("test/common/EffectivePresetIdentity_test.cpp")
-        for name in ("ReplayAdmissionUsesTheCreatedCalendarWithActiveRegionsOnAndOff",
+        for name in ("JoinAndReplayResolveTheSameDistantPolicyAsTheHost",
+                     "ReplayAdmissionUsesTheCreatedCalendarWithActiveRegionsOnAndOff",
                      "TransientSnapshotsRetainTheEffectivePresetAndRenderCalendar"):
             self.assertIn(f"TEST_F(EffectivePresetIdentity, {name})", native)
 
@@ -1647,13 +1649,13 @@ class SessionUsabilitySourceContract(unittest.TestCase):
                       read_source("src/luminumbra_common/persistence/SaveTransaction.h"))
 
     def assert_receipt_removal_retains_unknown_volume(self, source):
-        completion = self.function(source, "CompleteReceipts", "")
+        completion = self.function(source, "CompleteReceiptsImpl", "")
         guard = completion.index('if (!removal.receipt->completion.stable_volume.known())')
         retained = completion.index('return detail::NamespaceRetirementOutcome::Retained;', guard)
         self.assertLess(guard, retained)
         self.assertLess(retained, completion.index('WorldSaveService::artifact_identity('))
         self.assertLess(retained, completion.index('RecordReceipts('))
-        finish = self.function(source, "FinishJournal", "")
+        finish = self.function(source, "FinishJournalImpl", "")
         guard = finish.index('if (file_outcome == detail::NamespaceRetirementOutcome::Retained)')
         self.assertLess(finish.index('return IsolateRetainedJournal(save_dir, document, errors);', guard),
                         finish.index('CompleteReceipts(save_dir, document, directory_removals'))
@@ -1801,7 +1803,7 @@ class SessionUsabilitySourceContract(unittest.TestCase):
                       self.function(source, "ParseJournal", ""))
         self.assertIn('record.current_schema != out.current_schema', stream)
         self.assertIn('journal receipt transition invalid', stream)
-        completion = self.function(source, "CompleteReceipts", "")
+        completion = self.function(source, "CompleteReceiptsImpl", "")
         self.assertIn('!detail::QualifiesNamespaceFlush(receipt.completion.stable_volume, latest_flush)', completion)
         self.assertIn('if (!receipt.completion.stable_volume.known())', completion)
         self.assertIn('FlushReceiptCarrier(RecoveryControl(save_dir, document), control)', completion)
@@ -1826,7 +1828,7 @@ class SessionUsabilitySourceContract(unittest.TestCase):
         self.assertIn('serial == actual.front()', flush)
         self.assertIn('detail::VolumeIdentityFromHandle(file)', flush)
         self.assertIn('if (!::CloseHandle(file))', flush)
-        finish = self.function(source, "FinishJournal", "")
+        finish = self.function(source, "FinishJournalImpl", "")
         self.assertLess(finish.index('PrepareReceipts('), finish.index('WorldSaveService::publish_restoration('))
         self.assertLess(finish.index('document.external_control = true;'), finish.index('bool all_retired'))
         self.assertLess(finish.index('if (!all_retired)'), finish.index('"crash-before-receipt-retirement"'))
@@ -2512,7 +2514,7 @@ class SessionUsabilitySourceContract(unittest.TestCase):
         load = self.function(source, "load_world", "WorldSaveService::")
         inspect = self.function(source, "inspect_save", "WorldSaveService::")
         validate = self.function(source, "validate_save", "WorldSaveService::")
-        self.assertRegex(load, r"return load_world_impl\([\s\S]*decoded_chunk_count,\s*false,\s*nullptr,\s*creatures\);")
+        self.assertRegex(load, r"return load_world_impl\([\s\S]*decoded_chunk_count,\s*false,\s*nullptr,\s*creatures,\s*pending\);")
         self.assertRegex(inspect, r"load_world_impl\([\s\S]*nullptr,\s*nullptr,\s*true,\s*payloads_verified\);")
         self.assertIn(".load_world(", validate)
         self.assertNotIn("load_world_impl", validate)

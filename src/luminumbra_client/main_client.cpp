@@ -30,6 +30,7 @@ __declspec(dllexport) extern const int AmdPowerXpressRequestHighPerformance = 1;
 #include "app/InputCallbacks.h"
 #include "app/MenuScreens.h"
 #include "app/ProcgenPalettes.h"
+#include "app/QualificationBake.h"
 #include "app/RegisterDeveloperWidgets.h"
 #include "app/RenderBenchmarkReport.h"
 #include "app/RenderConfiguration.h"
@@ -37,6 +38,7 @@ __declspec(dllexport) extern const int AmdPowerXpressRequestHighPerformance = 1;
 #include "app/RuntimeRoot.h"
 #include "app/RuntimeStateRecorder.h"
 #include "app/SessionExit.h"
+#include "app/TraversalSoak.h"
 #include "app/WindowModeControls.h"
 #include "audio/AudioManagerFactory.h"
 #include "audio/AudioPropagationSystem.h"   // ComputeWaterfallRoar (static)
@@ -2017,6 +2019,8 @@ int main(int argc, char* argv[]) {
             return 2;
         }
     }
+    std::string scene_world_seed = traversal ? std::to_string(traversal->seed) : "424242";
+    std::string scene_preset_hash;
     // --scene-config <json>: compose a full scene to match a reference, then capture.
     if (const std::string sc = GetCommandLineOption(argc, argv, "--scene-config", "");
         !sc.empty()) {
@@ -2024,6 +2028,22 @@ int main(int argc, char* argv[]) {
             std::ifstream f(sc);
             nlohmann::json j;
             f >> j;
+            // Sweep captures replay the measured world. Leave scenario and benchmark
+            // identities under their existing owners.
+            if (j.contains("world_seed")) {
+                const auto& seed = j.at("world_seed");
+                if (!seed.is_number_unsigned() || seed.get<std::uint64_t>() > 2147483615 ||
+                    !j.contains("preset_content_hash") ||
+                    !j.at("preset_content_hash").is_string() || j.at("preset_content_hash") == "" ||
+                    !scenario_config.auto_create_world || scenario_config.active() ||
+                    !g_app.capture.render_benchmark_path.empty() ||
+                    HasCommandLineOption(argc, argv, "--load-world")) {
+                    LUMINUMBRA_CORE_ERROR("Invalid world identity or conflicting scene mode");
+                    return 2;
+                }
+                scene_world_seed = std::to_string(seed.get<int>());
+                scene_preset_hash = j.at("preset_content_hash").get<std::string>();
+            }
             g_app.capture.scene_active = true;
             if (j.contains("camera")) {
                 const auto& c = j["camera"];
@@ -2084,6 +2104,8 @@ int main(int argc, char* argv[]) {
                 g_app.capture.timelapse_dir.string());
         } catch (const std::exception& e) {
             LUMINUMBRA_CORE_ERROR("Scene-config parse failed: {}", e.what());
+            if (!scene_preset_hash.empty())
+                return 2;
         }
     }
 
@@ -2803,6 +2825,7 @@ int main(int argc, char* argv[]) {
     // + (next slice) scenario spawn-suppression.
     renderPipeline.set_isolation_config(Luminumbra::Client::ScenarioHarness::ParseIsolationConfig(
         scenario_config.isolation_layers, scenario_config.isolation_backdrop));
+    renderPipeline.set_terrain_culling(scenario_config.terrain_culling);
     // far-LOD tile builds ride the JobSystem Normal lane.
     renderPipeline.attach_farlod_job_system(&jobSystem);
     renderPipeline.set_far_world_cave_policy(Luminumbra::Rendering::ResolveFarWorldCaveField(
@@ -3380,16 +3403,21 @@ int main(int argc, char* argv[]) {
             return;
         }
         wait_for_world_entry_readers();
-        const bool created = gameSession->CreateWorld(name, seed, worldType, customPtr);
+        const bool created = gameSession->CreateWorld(
+            name,
+            seed,
+            worldType,
+            customPtr,
+            scene_preset_hash.empty() ? Luminumbra::world::TerrainPresetUse::NewWorld
+                                      : Luminumbra::world::TerrainPresetUse::Historical,
+            scene_preset_hash);
         finish_world_replacement();
         if (!created) {
             refuse_world_entry("Could not create this world. Check the save location and preset.");
             return;
         }
         const bool opened =
-            scenario_config.persistence_roundtrip_smoke() &&
-                    scenario_config.persistence_phase == "load" &&
-                    !scenario_config.persistence_session_dir.empty()
+            scenario_config.restores_session_directory()
                 ? gameSession->LoadWorldStateFrom(scenario_config.persistence_session_dir)
                 : gameSession->LoadWorldState();
         if (!opened) {
@@ -4337,7 +4365,7 @@ int main(int argc, char* argv[]) {
             : ((scenario_config.water_visual_smoke() || scenario_config.material_visual_smoke() ||
                 scenario_config.auto_world_smoke() ||
                 scenario_config.persistence_roundtrip_smoke() ||
-                scenario_config.creature_slice_smoke() ||
+                scenario_config.storm_reload_smoke() || scenario_config.creature_slice_smoke() ||
                 //  cinematic: the wildlife scene needs a real waterline for the
                 // animal to wander to, so it joins the archipelago water group.
                 (scenario_config.skinned_mesh_visual_smoke() && scenario_config.wildlife) ||
@@ -4357,10 +4385,7 @@ int main(int argc, char* argv[]) {
     } else if (scenario_config.auto_create_world ||
                HasCommandLineFlag(argc, argv, "--auto-create-world") ||
                runtime_boot_recorder.enabled()) {
-        start_world_creation("Automated Test World",
-                             traversal ? std::to_string(traversal->seed) : "424242",
-                             scenario_world_type,
-                             {});
+        start_world_creation("Automated Test World", scene_world_seed, scenario_world_type, {});
     }
 
     if (DeveloperUiAllowed(g_app) && worldgenGraphAtBoot)
@@ -4548,7 +4573,11 @@ int main(int argc, char* argv[]) {
         benchmark_v3 ? static_cast<std::size_t>(g_app.capture.render_benchmark_frames) : 0;
     Measurement::ObservationRecords<Measurement::CameraObservation, Measurement::kMaxFrames>
         traversal_camera_records(observation_capacity);
+    Measurement::TraversalResourceRecords traversal_resources(
+        traversal && !benchmark_v4 ? observation_capacity : 0);
     std::size_t workload_action_index = 0;
+    std::optional<std::uint64_t> last_edit_frame;
+    nlohmann::json workload_checkpoint;
     Measurement::ObservationRecords<Measurement::ActionObservation, 64> workload_action_records(
         benchmark_v4 ? 64 : 0);
     Measurement::ObservationRecords<Measurement::WorkloadObservation, Measurement::kMaxFrames>
@@ -5044,12 +5073,9 @@ int main(int argc, char* argv[]) {
                     break; // Loaded worlds already adopted their prepared state.
                 if (!entry_restore_started) {
                     entry_restore_started = true;
-                    const auto save_directory =
-                        scenario_config.persistence_roundtrip_smoke() &&
-                                scenario_config.persistence_phase == "load" &&
-                                !scenario_config.persistence_session_dir.empty()
-                            ? scenario_config.persistence_session_dir
-                            : gameSession->GetWorldSaveDir();
+                    const auto save_directory = scenario_config.restores_session_directory()
+                                                    ? scenario_config.persistence_session_dir
+                                                    : gameSession->GetWorldSaveDir();
                     entry_cpu_job = jobSystem.dispatch_batch(
                         {[&,
                           options = gameSession->CaptureWorldPreparationOptions(),
@@ -5339,6 +5365,7 @@ int main(int argc, char* argv[]) {
             gameSession && upload_warmup_complete &&
             g_app.benchmark.warmupFrames >= g_app.capture.render_benchmark_warmup &&
             g_app.benchmark.measuredFrames < g_app.capture.render_benchmark_frames;
+        Measurement::TraversalResources measured_resources;
         const auto measured_frame_id = static_cast<std::uint64_t>(
             g_app.capture.render_benchmark_warmup + g_app.benchmark.measuredFrames);
         budget_timing_frame.reset();
@@ -5513,6 +5540,8 @@ int main(int argc, char* argv[]) {
                     },
                     [&](const Measurement::Traversal::Action& action,
                         const Measurement::ActionResult& result) {
+                        if (measuring_v3 && result.succeeded && result.modified_chunks > 0)
+                            last_edit_frame = measured_frame_id;
                         workload_action_records.append(
                             {action.tick, action.name, result.succeeded, result.modified_chunks});
                         if (!result.succeeded)
@@ -5522,6 +5551,27 @@ int main(int argc, char* argv[]) {
                     exit_code = 2;
                     glfwSetWindowShouldClose(window, true);
                     break;
+                }
+                if (measuring_v3 && traversal->commit_and_bake == traversal_target_tick) {
+                    try {
+                        if (!session_persistence_allowed() || !last_edit_frame)
+                            throw std::runtime_error("missing measured edit or save permission");
+                        renderPipeline.wait_for_accepted_far_tile_writes();
+                        const auto selection = renderPipeline.far_world_reporting_state().selection;
+                        const auto policy =
+                            renderPipeline.far_world_renderer().CavePolicy(selection);
+                        workload_checkpoint =
+                            Measurement::qualification_checkpoint(*gameSession,
+                                                                  *traversal,
+                                                                  *last_edit_frame,
+                                                                  measured_frame_id,
+                                                                  policy.requested.value());
+                    } catch (const std::exception& error) {
+                        LUMINUMBRA_CORE_ERROR("Benchmark checkpoint failed: {}", error.what());
+                        exit_code = 2;
+                        glfwSetWindowShouldClose(window, true);
+                        break;
+                    }
                 }
             }
             const auto pose = traversal->sample(traversal_target_tick);
@@ -6604,6 +6654,9 @@ int main(int argc, char* argv[]) {
                         dcbs.density_at = [ws](float x, float y, float z) {
                             return ws->get_density_at(Luminumbra::Vec3(x, y, z));
                         };
+                        dcbs.structure_in_cell = [ws](int x, int z) {
+                            return ws->StructureOccupiesSurfaceCell(x, z);
+                        };
                         dcbs.vegetation_density = [ws](float x, float z) {
                             return ws->biomes_enabled() ? ws->biome_table()
                                                               .vegetation_for(ws->BiomeIdAt(x, z))
@@ -7148,6 +7201,9 @@ int main(int argc, char* argv[]) {
                     if (timelapse_waiting) {
                         gameSession->GetWorldSystem()->sync_water_authority();
                     }
+                    std::optional<Measurement::TraversalResourceScope> resource_scope;
+                    if (measuring_v3 && traversal && !benchmark_v4)
+                        resource_scope.emplace(measured_resources);
                     using SkyLut = Luminumbra::Rendering::SkyAtmosphereLut;
                     // The QA link selects a scenario runner; shipping links none.
                     const bool sky_test_harness = scenario_runner_factory != nullptr;
@@ -7189,6 +7245,7 @@ int main(int argc, char* argv[]) {
                             : Luminumbra::Rendering::UploadPresentation::Streaming,
                         Luminumbra::Rendering::RenderPipeline::DiagnosticCapturePolicy::Complete,
                         sky_publication);
+                    resource_scope.reset();
                     finish_budget_frame(scene_budget_begin);
                     if (scenario_config.temporal_audit) {
                         // Fixed-site observation visits at most 25x25 columns;
@@ -8133,6 +8190,11 @@ int main(int argc, char* argv[]) {
                     sample.wall = wall_ms;
                 sample.cpu = cpu_submit_ms;
                 sample.present = present_ms;
+                if (traversal && !benchmark_v4) {
+                    if (traversal_target_tick % traversal->tickRate == 0)
+                        measured_resources.heap_bytes = Measurement::allocated_heap_bytes();
+                    traversal_resources.append(measured_resources);
+                }
                 if (traversal && g_camera) {
                     traversal_camera_records.append(
                         {traversal_target_tick,
@@ -8701,6 +8763,8 @@ int main(int argc, char* argv[]) {
                         Measurement::graphics_configuration(graphics_state.Settings(),
                                                             resolved_graphics);
                     Measurement::add_distributions(j, *measured_samples);
+                    for (std::size_t i = 0; i < traversal_resources.size(); ++i)
+                        traversal_resources.at(i).publish(j.at("frame_samples").at(i));
                     j["adapter"] = {{"vendor", gl_renderer.vendor},
                                     {"renderer", gl_renderer.renderer},
                                     {"version", gl_renderer.version}};
@@ -8825,6 +8889,8 @@ int main(int argc, char* argv[]) {
                                            {"modified_chunks", record.modified_chunks}});
                     }
                     j["workload"]["observations"] = workload_observations;
+                    if (traversal->commit_and_bake)
+                        j["workload"]["checkpoint"] = workload_checkpoint;
                     auto& reload = j["workload"]["reload"] = nullptr;
                     if (const auto& result = reload_interval.result())
                         reload = {{"request_frame", result->request_frame},

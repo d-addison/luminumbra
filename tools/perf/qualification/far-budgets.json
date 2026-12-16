@@ -14,16 +14,16 @@
       "id": "default",
       "preset": "default",
       "preset_revision": 9,
-      "preset_identity": "94470a731111cfd6",
-      "content_identity": "16529643185356425388",
+      "preset_identity": "f204372e7e97450d",
+      "content_identity": "6842380690415991833",
       "content_identity_placeholder": false,
       "seed": 424242,
       "inputs": {
-        "worlds/atlas/presets/default.json": "59c1e61012c134ab2c40d02c2840b4e4ea718e276c370d9e5e43b126b94683a6",
+        "worlds/atlas/presets/default.json": "cdc913de60806030580c5df9104ba7d75e6fa4dfde240254a1265381d7696958",
         "data/common/atlas_biomes.json": "8a828ba71e8d0b725da0b2ebd128f4869549ba155889b9ac8cb2fc8b85fa9347"
       },
       "script": "tools/perf/fixtures/surface-flight.traversal",
-      "script_sha256": "ea0606eecc7905b863edee2cc6e24b42ac6ad06cd40085c209c9d27ac3bfb7af",
+      "script_sha256": "a65bd935d83b363db40c57b5cf5bb34f48538446788912c816e758c4889b81c6",
       "pose": {
         "x": 8,
         "y": 80,
@@ -71,7 +71,7 @@
         "data/common/atlas_biomes.json": "8a828ba71e8d0b725da0b2ebd128f4869549ba155889b9ac8cb2fc8b85fa9347"
       },
       "script": "tools/perf/fixtures/far-cave-dense.traversal",
-      "script_sha256": "2e42d71830c048cb5409346db9888a7dc4a9bc450fc2d2f202b87cadb90ca0ee",
+      "script_sha256": "fcdf856de9cb8f0a5f0c0b0f3abb728298e2958d9bd4d4279f029b32a6e76bac",
       "pose": {
         "x": 8,
         "y": 260,
@@ -86,16 +86,16 @@
       "id": "edited",
       "preset": "default",
       "preset_revision": 9,
-      "preset_identity": "94470a731111cfd6",
-      "content_identity": "16529643185356425388",
+      "preset_identity": "f204372e7e97450d",
+      "content_identity": "6842380690415991833",
       "content_identity_placeholder": false,
       "seed": 424242,
       "inputs": {
-        "worlds/atlas/presets/default.json": "59c1e61012c134ab2c40d02c2840b4e4ea718e276c370d9e5e43b126b94683a6",
+        "worlds/atlas/presets/default.json": "cdc913de60806030580c5df9104ba7d75e6fa4dfde240254a1265381d7696958",
         "data/common/atlas_biomes.json": "8a828ba71e8d0b725da0b2ebd128f4869549ba155889b9ac8cb2fc8b85fa9347"
       },
       "script": "tools/perf/fixtures/far-edited.traversal",
-      "script_sha256": "4643d653f74a70d591e7c4b546094f95c7a0b7854279f88560f97ccba839429b",
+      "script_sha256": "b03f7c9ea144f7cc5d3e1ed29aae2b05f2e516486072364c61c0b2ee5c0e0151",
       "pose": {
         "x": -23,
         "y": 120,

@@ -3741,6 +3741,25 @@ class FrameAttributionWiring(unittest.TestCase):
         self.assertIn("return exit_code;", self.main)
 
 
+    def test_owner_and_river_seed_paths_share_checked_heightmap_sampling(self):
+        water = read(ROOT / "src/luminumbra_common/systems/WaterSystem.cpp")
+        for function in ("initialize_water_chunks", "seed_chunk_water"):
+            with self.subTest(function=function):
+                body = compact(block(water, f"void WaterSystem::{function}("))
+                self.assertEqual(body.count("SampleWaterSeedHeightmap("), 1)
+                self.assertNotIn("cp->heightmap_data[", body)
+
+    def test_live_seed_misses_reach_one_terrain_batch_without_rebuilding_worker_payloads(self):
+        water = read(ROOT / "src/luminumbra_common/systems/WaterSystem.cpp")
+        consume = compact(block(water, "WaterSystem::prepare_high_water_seed_inputs("))
+        self.assertNotIn("ComputeWaterSeedInputs(", consume)
+        self.assertNotIn("make_shared<HighWaterSeedInputs>", consume)
+        self.assertIn("++m_seed_attribution.fallback_columns; inputs.reset();", consume)
+        seed = block(water, "void WaterSystem::seed_chunk_water(")
+        fallback = block(seed, "if (!inputs && !have_terrain)")
+        self.assertEqual(fallback.count("ComputeShapedHeightsAtPositions("), 1)
+        self.assertNotIn("GetTerrainHeightAt(", seed)
+
     def test_boot_seed_preparation_is_bounded_owned_and_owner_published(self):
         water = read(ROOT / "src/luminumbra_common/systems/WaterSystem.cpp")
         boot = compact(block(water, "void WaterSystem::initialize_water_chunks("))
@@ -3748,7 +3767,7 @@ class FrameAttributionWiring(unittest.TestCase):
         self.assertIn("m_boot_settle_mode && m_job_system", boot)
         self.assertIn("std::min(kBootSeedBatch, pending.size() - begin)", boot)
         self.assertIn("pending.subspan(begin, count)", boot)
-        self.assertIn("prepare_high_water_seed_inputs(to_init, parallel_boot, terrain_seed)", boot)
+        self.assertIn("prepare_high_water_seed_inputs(to_init)", boot)
         self.assertIn("[task = std::move(task)] { task->compute(); }", boot)
         self.assertLess(boot.index("dispatch_batch(jobs)"), boot.index("wait(handle)"))
         self.assertLess(boot.index("jobs.clear()"), boot.index("wait(handle)"))
@@ -3895,7 +3914,7 @@ class FrameAttributionWiring(unittest.TestCase):
         self.assertIn("const bool parallel_boot = use_seed_inputs && "
                       "m_boot_settle_mode && m_job_system;", boot)
         self.assertIn("auto high_seed_inputs = use_seed_inputs ? "
-                      "prepare_high_water_seed_inputs(to_init, parallel_boot, terrain_seed) : "
+                      "prepare_high_water_seed_inputs(to_init) : "
                       "std::vector<std::shared_ptr<HighWaterSeedInputs>>{};", boot)
         parallel = compact(block(water, "if (parallel_boot)"))
         self.assertIn("std::make_shared<HighWaterSeedInputs>()", parallel)
@@ -5426,7 +5445,7 @@ class ParticleContributorTests(unittest.TestCase):
                 start -= 1
             shader = shader[:start] + shader[end:]
         self.assertEqual(hashlib.sha256(shader.encode()).hexdigest(),
-                         "dcb928e1b40f30b5cfcf32796a675a12b38bee756deb9e988ddf2862c0ae3c8c")
+                         "0180d19e4796168e03edfc96855c468c98839aab3299466ad47673b6e2283bf1")
         draw = block(read(CLIENT / "rendering/passes/ParticlePass.cpp"),
                      "ParticlePass::execute(")
         branch = "if (auto* capture = GBufferDiagnosticCapture::Current())"
@@ -5441,7 +5460,7 @@ class ParticleContributorTests(unittest.TestCase):
         draw = draw.replace("draw_shader->", "m_shader->")
         original = "{" + re.sub(r"\s+", "", draw) + "}"
         self.assertEqual(hashlib.sha256(original.encode()).hexdigest(),
-                         "b582bff6bd6e2b8ff725275cdb7e7f44f939b28706eadbb76ba9c45d53bdd4c2")
+                         "19041caa28a6824e601d86d60a17c6a54c6aabe33a63f14bbb32b9353357c90f")
 
 class WeatherOverlayContributorTests(unittest.TestCase):
     @staticmethod

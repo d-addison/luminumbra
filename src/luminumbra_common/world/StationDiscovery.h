@@ -21,7 +21,9 @@ enum class StationKind {
     Mouth,
     Arch,
     Horizon,
-    Coverage
+    Coverage,
+    DeepInterior,
+    Horizon16Km
 };
 struct StationQuery {
     StationKind kind = StationKind::Mouth;
@@ -60,6 +62,8 @@ struct StationDiscoverySource {
     std::function<float(const Vec3&)> density;
 };
 
+// Includes the portal stencil or the interior sightline and the eye clearance.
+std::int64_t StationFootprintMm(const StationQuery& query);
 std::string ValidateStationQuery(const StationQuery& query);
 // Acquires one worldgen epoch for both the catalogue snapshot and all sampling.
 // Call without already holding the world's non-recursive sample scope.

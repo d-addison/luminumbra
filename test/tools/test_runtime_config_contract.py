@@ -46,6 +46,69 @@ class ScenarioNameSourceContract(unittest.TestCase):
             self.assertLess(main.index(admission), main.index(output))
 
 
+class StormReloadScenarioContract(unittest.TestCase):
+    def read(self, relative):
+        return (ROOT / relative).read_text(encoding="utf-8")
+
+    def test_scenario_is_registered_and_enters_the_world_automatically(self):
+        header = compact_cpp(self.read("src/luminumbra_client/core/RuntimeScenarioConfig.h"))
+        config = compact_cpp(self.read("src/luminumbra_client/core/RuntimeScenarioConfig.cpp"))
+        self.assertIn("X(storm_reload_smoke)", header)
+        self.assertIn("config.storm_reload_smoke()", config)
+
+    def test_session_directory_restore_covers_both_roundtrip_scenarios(self):
+        header = compact_cpp(self.read("src/luminumbra_client/core/RuntimeScenarioConfig.h"))
+        accessor = cpp_block(header, "boolrestores_session_directory()const")
+        self.assertIn("persistence_roundtrip_smoke()", accessor)
+        self.assertIn("storm_reload_smoke()", accessor)
+        self.assertIn('persistence_phase=="load"', accessor)
+        self.assertIn("!persistence_session_dir.empty()", accessor)
+        main = compact_cpp(self.read("src/luminumbra_client/main_client.cpp"))
+        self.assertIn("scenario_config.restores_session_directory()", main)
+        self.assertNotIn("scenario_config.persistence_roundtrip_smoke()&&scenario_config"
+                         ".persistence_phase==\"load\"", main)
+
+    def test_driver_runs_once_on_the_first_ready_frame_and_writes_the_artifact(self):
+        runner = compact_cpp(self.read("src/luminumbra_client/core/ScenarioRunnerDrive.cpp"))
+        drive = cpp_block(runner, "boolScenarioRunnerImpl::driveStormReload()")
+        self.assertIn("scenario_config.storm_reload_smoke()", drive)
+        self.assertIn("scenario_ready", drive)
+        self.assertIn("storm_reload_phase_attempted=true", drive)
+        self.assertIn("StormReload::RunLoadPhase(", drive)
+        self.assertIn("StormReload::RunSavePhase(", drive)
+        self.assertIn("scenario_config.artifact_dir", drive)
+        self.assertIn('"storm_reload_phase_"+phase_result.failure_reason', drive)
+        self.assertIn("glfwSetWindowShouldClose(window,true)", drive)
+        chain = cpp_block(runner, "ScenarioRunner::InGameDriveScenarioRunnerImpl::onGameStateInGame(")
+        self.assertIn("driveStormReload()", chain)
+        self.assertIn("storm_reload_phase_attempted",
+                      compact_cpp(self.read("src/luminumbra_client/core/ScenarioRunnerImpl.h")))
+
+    def test_capture_saves_a_full_snapshot_and_names_the_validator_artifacts(self):
+        header = self.read("src/luminumbra_client/core/scenarios/StormReloadEvidence.h")
+        source = compact_cpp(self.read("src/luminumbra_client/core/scenarios/StormReloadEvidence.cpp"))
+        validator = self.read("tools/perf/storm_reload_evidence.py")
+        self.assertIn("SaveFullSnapshotTo(session_dir)", source)
+        # The save call itself lives behind the neutral access GameSession.cpp defines.
+        session = compact_cpp(self.read("src/luminumbra_common/world/GameSession.cpp"))
+        self.assertIn("SaveWorldStateTo(save_dir,&report,true)", session)
+        self.assertIn('"at_save"', source)
+        self.assertIn('"after_continuation"', source)
+        self.assertIn('"at_load"', source)
+        self.assertIn('"after_resume"', source)
+        schema = re.search(r'kSchema = "([^"]+)"', header)[1]
+        self.assertIn(schema, validator)
+        for name in ("storm-reload-phase-save.json", "storm-reload-phase-load.json"):
+            self.assertIn(name, header)
+
+    def test_capture_module_is_built_into_the_qa_sources_and_the_headless_test(self):
+        sources = self.read("src/luminumbra_client/sources.cmake")
+        cmake = self.read("test/CMakeLists.txt")
+        self.assertIn("core/scenarios/StormReloadEvidence.cpp", sources)
+        self.assertIn("common/storm_reload_evidence_test.cpp", cmake)
+        self.assertIn("storm_reload_evidence_test", cmake.split("LUMINUMBRA_GTEST_TARGETS", 1)[1])
+
+
 def compact_cpp(source):
     source = source.replace("\r\n", "\n").replace("\r", "\n")
     tokens = re.compile(r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|//[^\n]*|/\*.*?\*/',
@@ -87,6 +150,32 @@ class CppExtractionTests(unittest.TestCase):
 
 
 class RuntimeConfigSourceContract(unittest.TestCase):
+    def test_capture_terrain_culling_switch_reaches_the_shared_culler(self):
+        client = ROOT / "src/luminumbra_client"
+
+        def source(path):
+            return compact_cpp((client / path).read_text(encoding="utf-8"))
+
+        config = cpp_block(source("core/RuntimeScenarioConfig.cpp"),
+                           "RuntimeScenarioConfigParseRuntimeScenarioConfig(")
+        self.assertIn('config.terrain_culling=!HasCommandLineFlag(argc,argv,"--no-terrain-culling");',
+                      config)
+        self.assertIn("renderPipeline.set_terrain_culling(scenario_config.terrain_culling);",
+                      self.client)
+        setter = cpp_block(source("rendering/RenderPipeline.h"), "voidset_terrain_culling(")
+        self.assertIn("m_hierarchicalCuller.enabled=enabled;", setter)
+        pipeline = source("rendering/RenderPipeline.cpp")
+        for submit in ("RenderPipeline::execute_stage_gbuffer(", "RenderPipeline::make_terrain_submitter("):
+            with self.subTest(submit=submit):
+                self.assertIn("m_hierarchicalCuller.CullHierarchical(", cpp_block(pipeline, submit))
+
+    def test_capture_manifest_records_live_detector_inputs(self):
+        manifest = compact_cpp((ROOT / "src/luminumbra_client/rendering/CaptureManifestLive.cpp")
+                               .read_text(encoding="utf-8"))
+        self.assertIn('{"terrain_culling",pipeline.terrain_culling_enabled()}', manifest)
+        self.assertIn('{"precipitation_particles",std::uint64_t(pipeline.live_precipitation_particle_count())}',
+                      manifest)
+
     def test_clock_authority_uses_registered_legacy_adapter(self):
         service = compact_cpp((ROOT / "src/luminumbra_common/persistence/WorldSaveService.cpp")
                               .read_text(encoding="utf-8"))
@@ -97,7 +186,10 @@ class RuntimeConfigSourceContract(unittest.TestCase):
         self.assertIn("Persistence::WorldClockAuthority::ReadMetadata(metadata,clock,error)", service)
         self.assertIn("Persistence::WorldClockAuthority::WriteMetadata(clock,metadata)", service)
         fold = cpp_block(session, "GameSession::FoldClockIntoEcologyHash(")
-        self.assertIn("Persistence::WorldClockAuthority::CanonicalBytes(m_worldClock)", fold)
+        self.assertIn("AuthorityHashState::Capture(*this).FoldEcology(ecology_hash)", fold)
+        capture = cpp_block(session, "AuthorityHashStateAuthorityHashState::Capture(")
+        self.assertIn("Persistence::WorldClockAuthority::CanonicalBytes(session.GetWorldClock())",
+                      capture)
         self.assertIn("Persistence::WorldClockAuthority::WriteMetadata(m_worldClock,metadata_json)", session)
         adapter = compact_cpp((ROOT / "src/luminumbra_common/persistence/WorldClockAuthority.h")
                               .read_text(encoding="utf-8"))
@@ -108,7 +200,8 @@ class RuntimeConfigSourceContract(unittest.TestCase):
         self.assertIn("contributors.LegacyCanonicalState(modules,kRequiredModules,kContributorId)", adapter)
 
     def test_clock_contributor_registration_stays_in_game_source(self):
-        for relative in ("persistence/WorldSaveService.cpp", "world/GameSession.cpp"):
+        for relative in ("persistence/WorldSaveService.cpp", "world/GameSession.cpp",
+                         "world/AuthorityHashState.cpp"):
             with self.subTest(source=relative):
                 source = (ROOT / "src/luminumbra_common" / relative).read_text(encoding="utf-8")
                 self.assertNotIn("WorldClockAuthorityAdapter", source)
@@ -344,7 +437,7 @@ class RuntimeConfigSourceContract(unittest.TestCase):
         prefix = ("AuthorityCaptureResultCaptureAuthorityHashes(constWorldStreamingState&state,"
                   "std::optional<std::uint64_t>water_sim_cursor,")
         return (service,
-                cpp_block(service, prefix + "conststd::optional<std::string>&regional_projection"),
+                cpp_block(service, prefix + "conststd::optional<AuthorityRegionDigests>&regional_digests"),
                 cpp_block(service, prefix + "constAuthorityRegionalInputs&regional"))
 
     def test_authority_capture_slots_keep_legacy_domains(self):
@@ -355,13 +448,17 @@ class RuntimeConfigSourceContract(unittest.TestCase):
                          "parts==AuthorityCaptureParts::Chunk;}")
         for expression in (
                 "want_streamed?ComputeWorldStreamingStateHash(state,cursor,work):std::string()",
-                "want_chunk?(regional_projection?StableChecksum(*regional_projection):streamed):std::string()",
+                "want_chunk?(regional_digests?HashAuthorityRegions(*regional_digests,cursor):streamed):std::string()",
                 "sub=ComputeWorldStreamingStateSubHashes(state,cursor,requested,work);",
                 "sub.entities=StableChecksum(entity_snapshot_json);",
                 "ComposeWorldHash(chunk,runtime.wind,runtime.weather,runtime.aether,"
                 "runtime.scent,runtime.ecology,runtime.plant)"):
             self.assertIn(expression, capture)
         self.assertIn("parts==AuthorityCaptureParts::StreamedAndSubHashes", capture)
+        fold = cpp_block(service, "std::stringHashAuthorityRegions(")
+        self.assertEqual(service.count('"authoritative_chunks:v2:"'), 1)
+        self.assertIn('"authoritative_chunks:v2:"+std::to_string(cursor)+":"', fold)
+        self.assertIn("returnStableChecksum(projection);", fold)
         for field in ("wind", "weather", "aether", "aether_state"):
             self.assertIn("sub." + field + "=runtime." + field + ";", capture)
         header = compact_cpp((ROOT / "src/luminumbra_common/persistence/WorldSaveService.h")
@@ -418,7 +515,7 @@ class RuntimeConfigSourceContract(unittest.TestCase):
         self.assertLess(regional.index(guard), regional.index(loop))
         self.assertNotIn("prepared", loop.replace(local, ""))
         self.assertNotIn("PreparedRegionDigest", regional.replace(local, ""))
-        self.assertLess(loop.index(local), loop.index("projection+="))
+        self.assertLess(loop.index(local), loop.index("projection.push_back({region.key,digest})"))
         for container in ("vector<PreparedRegionDigest", "vector<std::optional<PreparedRegionDigest"):
             self.assertNotIn(container, service)
         prepare = cpp_block(service, "PreparedRegionDigestRegionDigestOperation::prepare(")
@@ -452,6 +549,8 @@ class RuntimeConfigSourceContract(unittest.TestCase):
         self.assertIn("CaptureAuthorityHashes({},Persistence::AuthorityCaptureParts::Chunk)", chunk)
         self.assertIn("returnresult.capture?result.capture->chunk:std::string();", chunk)
         capture = cpp_block(session, "GameSession::CaptureAuthorityHashes(")
+        self.assertNotIn("authoritative_chunks:v2:", session)
+        self.assertIn("CheckedWaterSimWindowCursor(m_waterSystem.get())", capture)
         self.assertIn("constboolwant_chunk=parts==AuthorityCaptureParts::All||"
                       "parts==AuthorityCaptureParts::Composite||parts==AuthorityCaptureParts::Chunk;",
                       capture)
@@ -740,9 +839,10 @@ class RuntimeConfigSourceContract(unittest.TestCase):
         self.assertNotIn("ValidateWorldConfig(", preparation)
         self.assertIn("ValidateWorldConfigInputs(options.root_path,worldType,"
                       "options.required_assets)", preparation)
-        self.assertEqual(preparation.count("LoadTerrainPresetFromJson("), 1)
+        # The distant policy loader wraps the preset load so both share one parse.
+        self.assertEqual(preparation.count("DistantPolicy::LoadSessionPreset("), 1)
         self.assertLess(preparation.index("ResolveEffectivePreset(resolved,presetUse)"),
-                        preparation.index("LoadTerrainPresetFromJson(resolved,"))
+                        preparation.index("LoadSessionPreset(resolved,"))
         self.assertLess(preparation.index("if(!preset.ok)"),
                         preparation.index("prepared->ready=true"))
         self.assertNotIn("create_director", preparation)
@@ -1650,6 +1750,13 @@ class RuntimeConfigSourceContract(unittest.TestCase):
         scenario = compact_cpp((ROOT / "src/luminumbra_client/core/scenarios/PersistenceRoundtrip.cpp")
                                .read_text(encoding="utf-8"))
         self.assertIn("SaveWorldStateTo(config.persistence_session_dir,&save_report,true)", scenario)
+        self.assertIn("CaptureEditedChunks(restricted,world_system->"
+                      "CheckedWaterSimWindowCursor(game_session->GetWaterSystem()))", scenario)
+        self.assertIn("CaptureEditedChunks(restricted,saved_water_cursor)", scenario)
+        self.assertIn("CaptureAuthorityHashes(restricted,cursor,std::nullopt,{},{},"
+                      "Persistence::AuthorityCaptureParts::Chunk)", scenario)
+        self.assertEqual(scenario.count("hashes.capture->streamed"), 2)
+        self.assertNotIn("save_service.world_hash(", scenario)
 
     def test_client_complete_saves_include_metadata(self):
         exit_save = compact_cpp((ROOT / "src/luminumbra_client/app/SessionExit.h")

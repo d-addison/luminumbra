@@ -5,9 +5,11 @@
 #include "RegionFileWriteGuard.h"
 #include "RegionWriteWatch.h"
 #include "ReplacementOutputFile.h"
+#include "SimulationPendingState.h"
 #include "WorldSaveEncoding.h"
 #include "ai/CreaturePersistence.h"
 #include "core/Profiler.h"
+#include "core/SystemConfig.h"
 #include "systems/WeatherSystem.h"
 #include "world/FarVolumeMemory.h"
 
@@ -4212,6 +4214,7 @@ WorldPersistenceInventory ReadWorldPersistenceInventory(const std::filesystem::p
             entry_path == WorldSaveService::plant_entities_path(save_dir) ||
             entry_path == WorldSaveService::plant_identities_path(save_dir) ||
             entry_path == save_dir / luminumbra::ai::kCreaturePath ||
+            entry_path == save_dir / SimulationPendingState::kMember ||
             entry_path == WorldSaveService::ground_objects_path(save_dir) ||
             entry_path == WorldSaveService::field_pages_path(save_dir) ||
             entry_path == WorldSaveService::active_regions_path(save_dir)) {
@@ -4262,7 +4265,9 @@ nlohmann::json WorldManifest(bool indexed) {
     return {{"schema", indexed ? kIndexedWorldManifestSchema : kWorldManifestSchema},
             {"container", "LMR1"},
             {"container_version", kRegionVersion},
-            {"terrainGenerationRevision", WorldSaveService::kTerrainGenerationRevision}};
+            {"terrainGenerationRevision", WorldSaveService::kTerrainGenerationRevision},
+            {"authorityRulesRevision",
+             luminumbra::core::SimulationIdentityValues::kAuthorityRulesRevision}};
 }
 
 bool WriteWorldManifest(const std::filesystem::path& manifest_path,
@@ -4365,6 +4370,27 @@ std::string CheckTerrainGenerationRevision(const nlohmann::json& document) {
     return {};
 }
 
+// Either control can be the only one present. Check before fingerprinting
+// or decoding any payload, including on writes to an existing destination.
+std::string CheckSaveRevisions(const nlohmann::json& document) {
+    if (const auto error = CheckTerrainGenerationRevision(document); !error.empty())
+        return error;
+    constexpr auto current = luminumbra::core::SimulationIdentityValues::kAuthorityRulesRevision;
+    const auto revision = document.find("authorityRulesRevision");
+    if (revision != document.end()) {
+        if (!revision->is_number_integer() || (!revision->is_number_unsigned() && *revision < 0))
+            return "Saved-input admission refused: corrupt authority rules revision.";
+        const auto value = revision->get<std::uint64_t>();
+        if (value == current)
+            return {};
+        if (value > current)
+            return "Saved-input admission refused: unsupported future authority rules revision " +
+                   revision->dump() + ".";
+    }
+    return "Saved-input admission refused: this world predates authority rules revision " +
+           std::to_string(current) + ". Create a new world. Migration is not supported.";
+}
+
 // Metadata gate shared by load_world and member_digest. Returns an empty string when the file is
 // absent or valid, else the rejection message. Malformed JSON throws like before.
 std::string CheckMetadataValue(const nlohmann::json& metadata,
@@ -4387,7 +4413,7 @@ std::string CheckMetadataValue(const nlohmann::json& metadata,
             return "unsupported future world metadata container version " + version.dump();
         return "corrupt world metadata container version";
     }
-    if (const auto error = CheckTerrainGenerationRevision(metadata); !error.empty())
+    if (const auto error = CheckSaveRevisions(metadata); !error.empty())
         return error;
     const bool scheduled = version == kScheduledWeatherMetadataVersion;
     if (metadata.contains("weatherSchedule") != scheduled ||
@@ -4450,7 +4476,7 @@ std::string CheckMetadataVersionInput(const nlohmann::json& metadata) {
          metadata.at("container_version") != WorldSaveService::kIndexedMetadataVersion))
         return CheckMetadataValue(metadata);
     if (metadata.contains("container_version") && metadata.at("container_version") != 1) {
-        if (const auto error = CheckTerrainGenerationRevision(metadata); !error.empty())
+        if (const auto error = CheckSaveRevisions(metadata); !error.empty())
             return error;
     }
     if (auto seed_error = world::ValidateWorldSeedMetadata(metadata); !seed_error.empty())
@@ -4504,7 +4530,7 @@ std::string CheckManifestValue(const nlohmann::json& manifest) {
             return "unsupported future world manifest container version " + version.dump();
         return "corrupt world manifest container version";
     }
-    return CheckTerrainGenerationRevision(manifest);
+    return CheckSaveRevisions(manifest);
 }
 
 // Fingerprint of a region file's lod-0 record stream: records by ascending id, each as
@@ -4811,12 +4837,97 @@ std::string RelativeRegionMember(int rx, int rz) {
            kRegionFileExtension;
 }
 
+// Close the input before transaction preparation can take a publication lock.
+bool HasPendingMember(const std::filesystem::path& directory) {
+    return !SavedInputFile(directory / SimulationPendingState::kMember).missing();
+}
+
+bool RequiresPendingIndex(const std::filesystem::path& directory, std::string_view member) {
+    return member == SimulationPendingState::kMember ||
+           (member == "chunks/region/active-regions.arl" && HasPendingMember(directory));
+}
+
+// Digest the exact bounded bytes that were decoded. Commit uses the same
+// reader after all siblings have been installed, independent of baseline mode.
+bool ReadPendingMember(const std::filesystem::path& directory,
+                       SimulationPendingState& pending,
+                       MemberDigest& digest,
+                       std::string& error,
+                       const std::stop_token& stop) {
+    digest = {};
+    std::string bytes;
+    {
+        const SavedInputFile input(directory / SimulationPendingState::kMember);
+        if (input.missing())
+            return true;
+        if (!input.read(bytes, SimulationPendingState::kMaxFileBytes, stop)) {
+            error = "Unreadable or oversized pending simulation state";
+            return false;
+        }
+    }
+    if (!SimulationPendingState::decode(bytes, pending, error))
+        return false;
+    // Earlier saves store the shared cursor with ground deliveries. If both
+    // are present they must describe disjoint sequences under the same cursor.
+    const SavedInputFile ground(WorldSaveService::ground_objects_path(directory));
+    if (!ground.missing()) {
+        std::string json;
+        world::GroundObjectStore store;
+        world::GroundNotifications notifications;
+        if (!ground.read(json, world::GroundObjectStore::kMaxFileBytes, stop) ||
+            !world::GroundObjectStore::parse(
+                json, std::numeric_limits<std::uint64_t>::max(), store, error, &notifications))
+            return false;
+        if (notifications.next_sequence != 0 &&
+            notifications.next_sequence != pending.next_sequence) {
+            error = "Conflicting pending simulation sequence";
+            return false;
+        }
+        for (const auto& event : pending.events) {
+            if (std::ranges::binary_search(notifications.events,
+                                           event.sequence,
+                                           {},
+                                           &luminumbra::simulation::SimulationEvent::sequence)) {
+                error = "Duplicate pending simulation sequence";
+                return false;
+            }
+        }
+    }
+    digest = {true, bytes.size(), fnv1a64_bytes(bytes.data(), bytes.size())};
+    return true;
+}
+
+// Reads the simulation-pending member for a load. Returns an empty string when the member is
+// absent or admitted, otherwise the refusal message.
+std::string AdmitPendingMember(const std::filesystem::path& save_dir,
+                               const SnapshotIndex& snapshot_index,
+                               bool indexed,
+                               bool requested,
+                               SimulationPendingState& staged_pending,
+                               MemberDigest& pending_digest,
+                               const std::stop_token& stop) {
+    // Legacy saves without a ledger may contain an unrelated unindexed file.
+    // An enabled session explicitly requests pending authority even before
+    // the first region has been scheduled.
+    if (!requested && SavedInputFile(WorldSaveService::active_regions_path(save_dir)).missing() &&
+        !std::ranges::any_of(snapshot_index.members, [](const SnapshotMember& member) {
+            return member.path == SimulationPendingState::kMember && member.present;
+        }))
+        return {};
+    std::string error;
+    if (!ReadPendingMember(save_dir, staged_pending, pending_digest, error, stop) ||
+        (pending_digest.present && !indexed))
+        return "Saved-input admission refused: simulation-pending.spn " + error;
+    return {};
+}
+
 // Compares every index member with the directory. Returns the offending relative path, or an
 // empty string when the directory matches the index exactly. Region digests come from the records
 // load_world already read; singleton members are hashed as raw bytes.
 std::string VerifySnapshotIndex(const std::filesystem::path& save_dir,
                                 const SnapshotIndex& index,
                                 const std::map<std::string, MemberDigest>& region_digests,
+                                const MemberDigest& pending,
                                 const std::stop_token& stop) {
     static const char* const kSingletons[] = {"world_info.json",
                                               "aether_state.efs",
@@ -4835,7 +4946,9 @@ std::string VerifySnapshotIndex(const std::filesystem::path& save_dir,
         MemberDigest actual;
         const auto region = region_digests.find(member.path);
         const bool is_region = member.path.rfind("chunks/region/r.", 0) == 0;
-        if (is_region) {
+        if (member.path == SimulationPendingState::kMember) {
+            actual = pending;
+        } else if (is_region) {
             if (region != region_digests.end())
                 actual = region->second;
         } else {
@@ -4862,6 +4975,8 @@ std::string VerifySnapshotIndex(const std::filesystem::path& save_dir,
         if (member.present && (member.bytes != actual.bytes || member.fnv64 != actual.fnv64))
             return member.path;
     }
+    if (pending.present && !listed.contains(SimulationPendingState::kMember))
+        return SimulationPendingState::kMember;
     for (const auto& [path, digest] : region_digests) {
         if (digest.present && listed.count(path) == 0)
             return path;
@@ -5460,7 +5575,7 @@ bool WorldSaveService::save_metadata_and_active_regions(const std::string& bytes
                             "chunks/region/active-regions.arl",
                             world::GroundObjectStore::kRelativePath},
                            errors,
-                           metadata.contains("snapshotFormat") ||
+                           HasPendingMember(save_dir) || metadata.contains("snapshotFormat") ||
                                (metadata.contains("container_version") &&
                                 metadata.at("container_version") == kIndexedMetadataVersion),
                            artifacts);
@@ -5515,6 +5630,7 @@ bool ReadWeatherSchedule(const std::filesystem::path& save_dir,
         if (!error.empty()) {
             AddError(errors,
                      error != WorldSaveService::kObsoleteTerrainMessage &&
+                             !error.starts_with("Saved-input admission refused:") &&
                              (metadata.contains("weatherSchedule") ||
                               metadata.contains("weatherScheduleTick") ||
                               metadata.contains("weatherScheduleAnchor"))
@@ -6514,15 +6630,16 @@ bool WorldSaveService::save_active_regions(world::ActiveRegionLedger& ledger,
         AddError(errors, world::ActiveRegionLedger::kCorruptMessage);
         return false;
     }
-    bool has_ledger =
-        !ledger.records().empty() || ledger.local_anchor() || ledger.next_persistent_id() != 1;
+    bool has_ledger = !ledger.records().empty() || ledger.local_anchor() ||
+                      ledger.next_persistent_id() != 1 || !ledger.creature_content().empty();
     {
         // Close the admitted reader before transaction publication takes its lock.
         const SavedInputFile input(active_regions_path(save_dir));
         has_ledger = has_ledger || !input.missing();
     }
+    const bool has_pending = has_ledger && HasPendingMember(save_dir);
     TransactionScope scope(
-        save_dir, {"chunks/region/active-regions.arl"}, errors, false, artifacts);
+        save_dir, {"chunks/region/active-regions.arl"}, errors, has_pending, artifacts);
     if (!scope.ok() || !validate_save(save_dir, errors))
         return false;
     world::WorldClock previous_clock;
@@ -6637,6 +6754,25 @@ bool NeedsRegionalAuthority(AuthorityCaptureParts parts) {
            parts == AuthorityCaptureParts::Chunk;
 }
 
+void CheckNextRegionKey(std::optional<world::RegionKey>& previous, world::RegionKey key) {
+    ValidateRegionDigestKey(key);
+    if (previous && !(*previous < key)) {
+        throw std::invalid_argument("Unordered or duplicate authority region");
+    }
+    previous = key;
+}
+
+std::string HashAuthorityRegions(const AuthorityRegionDigests& regions, std::uint64_t cursor) {
+    std::string projection = "authoritative_chunks:v2:" + std::to_string(cursor) + ":";
+    std::optional<world::RegionKey> previous;
+    for (const auto& [key, digest] : regions) {
+        CheckNextRegionKey(previous, key);
+        projection += std::to_string(key.x) + "," + std::to_string(key.z) + ":" +
+                      std::to_string(digest) + ";";
+    }
+    return StableChecksum(projection);
+}
+
 PreparedRegionDigest PrepareRegionDigest(const std::filesystem::path& save_dir,
                                          world::RegionKey key,
                                          const RegionDigestInputs& inputs,
@@ -6646,14 +6782,15 @@ std::uint64_t HashRegionDigestChunks(const std::vector<std::shared_ptr<Chunk>>& 
                                      const std::string& field_page_bytes);
 } // namespace
 
-AuthorityCaptureResult CaptureAuthorityHashes(const WorldStreamingState& state,
-                                              std::optional<std::uint64_t> water_sim_cursor,
-                                              const std::optional<std::string>& regional_projection,
-                                              const std::string& entity_snapshot_json,
-                                              const AuthorityRuntimeHashes& runtime,
-                                              AuthorityCaptureParts parts,
-                                              AuthoritySubHashMask requested,
-                                              AuthorityHashWork* work) try {
+AuthorityCaptureResult
+CaptureAuthorityHashes(const WorldStreamingState& state,
+                       std::optional<std::uint64_t> water_sim_cursor,
+                       const std::optional<AuthorityRegionDigests>& regional_digests,
+                       const std::string& entity_snapshot_json,
+                       const AuthorityRuntimeHashes& runtime,
+                       AuthorityCaptureParts parts,
+                       AuthoritySubHashMask requested,
+                       AuthorityHashWork* work) try {
     if (!IsValidSubHashMask(requested)) {
         return {AuthorityCaptureStatus::PreparationRefused, std::nullopt};
     }
@@ -6677,7 +6814,7 @@ AuthorityCaptureResult CaptureAuthorityHashes(const WorldStreamingState& state,
     const std::string streamed =
         want_streamed ? ComputeWorldStreamingStateHash(state, cursor, work) : std::string();
     const std::string chunk =
-        want_chunk ? (regional_projection ? StableChecksum(*regional_projection) : streamed)
+        want_chunk ? (regional_digests ? HashAuthorityRegions(*regional_digests, cursor) : streamed)
                    : std::string();
     WorldStreamingStateSubHashes sub;
     if (want_sub) {
@@ -6746,12 +6883,7 @@ AuthorityCaptureResult CaptureAuthorityHashes(const WorldStreamingState& state,
     // Work is bounded by the caller's participating regions and their grouped owner inputs;
     // there is no world inventory scan. Durable decode retains at most one prepared region.
     for (const auto& region : regional.regions) {
-        ValidateRegionDigestKey(region.key);
-        if (previous && !(previous->x < region.key.x ||
-                          (previous->x == region.key.x && previous->z < region.key.z))) {
-            return {AuthorityCaptureStatus::PreparationRefused, std::nullopt};
-        }
-        previous = region.key;
+        CheckNextRegionKey(previous, region.key);
         if (!region.frozen_digest && (HasIncompleteAuthority(region.inputs.live) ||
                                       HasIncompleteAuthority(region.inputs.parked))) {
             return {AuthorityCaptureStatus::IncompleteOwner, std::nullopt};
@@ -6761,8 +6893,8 @@ AuthorityCaptureResult CaptureAuthorityHashes(const WorldStreamingState& state,
     // publish between regions, so the projection folds a single publication generation.
     const detail::SnapshotReadOwnership capture_ownership;
     RegionDigestOperation operation(regional.save_dir, regional.require_index);
-    std::string projection =
-        "authoritative_chunks:v2:" + std::to_string(water_sim_cursor.value()) + ":";
+    AuthorityRegionDigests projection;
+    projection.reserve(regional.regions.size());
     for (const auto& region : regional.regions) {
         std::uint64_t digest = 0;
         if (region.frozen_digest.has_value()) {
@@ -6783,8 +6915,7 @@ AuthorityCaptureResult CaptureAuthorityHashes(const WorldStreamingState& state,
             digest = HashPreparedRegionDigest(*prepared);
         }
         // The checked local prepared value has been released before the next owner read.
-        projection += std::to_string(region.key.x) + "," + std::to_string(region.key.z) + ":" +
-                      std::to_string(digest) + ";";
+        projection.push_back({region.key, digest});
     }
     return CaptureAuthorityHashes(state,
                                   water_sim_cursor,
@@ -8404,6 +8535,10 @@ bool WorldSaveService::member_digest_cancellable(const std::filesystem::path& sa
             return diagnostics.empty() ? std::string(fallback) : diagnostics.front();
         };
 
+        if (relative == SimulationPendingState::kMember) {
+            SimulationPendingState pending;
+            return ReadPendingMember(save_dir, pending, out, error, stop);
+        }
         if (relative.rfind("chunks/region/r.", 0) == 0) {
             int rx = 0;
             int rz = 0;
@@ -8612,7 +8747,18 @@ bool WorldSaveService::write_member_bytes(const std::filesystem::path& save_dir,
     if (SaveTransaction::active_for(save_dir) &&
         !SaveTransaction::check_publication_target(save_dir / relative, errors))
         return false;
-    TransactionScope scope(save_dir, {}, errors);
+    const bool pending = relative_path == SimulationPendingState::kMember;
+    if (pending && bytes.size() > SimulationPendingState::kMaxFileBytes) {
+        AddError(errors, "Oversized pending simulation state");
+        return false;
+    }
+    const bool indexed = RequiresPendingIndex(save_dir, relative_path);
+    // Include a byte-identical pending member in the dependency check too.
+    TransactionScope scope(save_dir,
+                           indexed ? std::vector<std::string>{relative}
+                                   : std::vector<std::string>{},
+                           errors,
+                           indexed);
     if (!scope.ok())
         return false;
     const std::filesystem::path destination = save_dir / relative;
@@ -8640,7 +8786,8 @@ bool WorldSaveService::remove_member(const std::filesystem::path& save_dir,
     if (SaveTransaction::active_for(save_dir) &&
         !SaveTransaction::check_publication_target(save_dir / relative, errors))
         return false;
-    TransactionScope scope(save_dir, {relative}, errors);
+    TransactionScope scope(
+        save_dir, {relative}, errors, RequiresPendingIndex(save_dir, relative_path));
     if (!scope.ok())
         return false;
     return durable_remove(save_dir / relative, errors) && scope.commit(errors);
@@ -10325,7 +10472,8 @@ bool WorldSaveService::load_world_impl(WorldStreamingState& state,
                                        std::size_t* decoded_chunk_count,
                                        bool catalog_only,
                                        bool* payloads_verified,
-                                       luminumbra::ai::CreatureSnapshot* creatures) const {
+                                       luminumbra::ai::CreatureSnapshot* creatures,
+                                       SimulationPendingState* pending) const {
     luminumbra::ai::CreatureSnapshot roster;
     const detail::SnapshotReadOwnership ownership;
     const SavedJsonReadScope json_reads;
@@ -10416,12 +10564,23 @@ bool WorldSaveService::load_world_impl(WorldStreamingState& state,
         if (!inventory.directories_present)
             return false;
         auto& region_files = inventory.region_files;
+        SimulationPendingState staged_pending;
+        MemberDigest pending_digest;
+        if (const auto refused = AdmitPendingMember(save_dir,
+                                                    snapshot_index,
+                                                    indexed,
+                                                    pending != nullptr,
+                                                    staged_pending,
+                                                    pending_digest,
+                                                    stop);
+            !refused.empty())
+            return reject(refused);
         if (!inventory.present) {
             // An index-only region directory is still an indexed snapshot: verify it before
             // reporting a clean miss, or tampered metadata/energy would go unnoticed.
             if (indexed) {
                 const std::string mismatch =
-                    VerifySnapshotIndex(save_dir, snapshot_index, {}, stop);
+                    VerifySnapshotIndex(save_dir, snapshot_index, {}, pending_digest, stop);
                 if (stop.stop_requested())
                     return reject("Saved-world validation cancelled.");
                 if (!mismatch.empty())
@@ -10656,7 +10815,7 @@ bool WorldSaveService::load_world_impl(WorldStreamingState& state,
             return reject("Saved-world validation cancelled.");
         if (indexed) {
             const std::string mismatch =
-                VerifySnapshotIndex(save_dir, snapshot_index, region_digests, stop);
+                VerifySnapshotIndex(save_dir, snapshot_index, region_digests, pending_digest, stop);
             if (stop.stop_requested())
                 return reject("Saved-world validation cancelled.");
             if (!mismatch.empty())
@@ -10678,6 +10837,8 @@ bool WorldSaveService::load_world_impl(WorldStreamingState& state,
                 return reject("Saved-world validation cancelled.");
             }
         }
+        if (pending)
+            *pending = std::move(staged_pending);
         if (creatures)
             *creatures = std::move(roster);
         if (payloads_verified)
@@ -10698,7 +10859,8 @@ bool WorldSaveService::load_world(WorldStreamingState& state,
                                   std::vector<IVec3>* authoritative_inventory,
                                   std::size_t* decoded_chunk_count,
                                   bool regional_water,
-                                  luminumbra::ai::CreatureSnapshot* creatures) const {
+                                  luminumbra::ai::CreatureSnapshot* creatures,
+                                  SimulationPendingState* pending) const {
     return load_world_impl(state,
                            save_dir,
                            errors,
@@ -10709,7 +10871,8 @@ bool WorldSaveService::load_world(WorldStreamingState& state,
                            decoded_chunk_count,
                            false,
                            nullptr,
-                           creatures);
+                           creatures,
+                           pending);
 }
 
 std::string WorldSaveService::world_hash(const WorldStreamingState& state,

@@ -1,0 +1,1 @@
+{"schema": 1, "selection": "9446eee73f28836486720efddcd03c9930b8b2b67e31bf82c8e326088e67ba67", "reason": "Existing clang-tidy findings in files touched by the quantised far-tile border change; tracked by the strict ratchet and cleared in a follow-up."}

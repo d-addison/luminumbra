@@ -348,6 +348,16 @@ jobs:
           else
             cmake --build --preset release --parallel 4
           fi
+      - name: Share the headless sweep with the seed shards
+        if: ${{ matrix.shard == 1 && needs.changes.outputs.needs_cpp != 'false' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          # Failed-only reruns can reuse this run's successful build.
+          name: world-anomaly-tool-${{ github.sha }}-${{ github.run_id }}
+          path: build/release/bin/luminumbra_world_anomaly_sweep
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 14
       - name: Report compiler cache statistics
         if: ${{ needs.changes.outputs.needs_cpp != 'false' && (always() && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) && (github.event_name != 'workflow_dispatch' || inputs.qualification_capture != true)) }}
         continue-on-error: true
@@ -456,6 +466,47 @@ jobs:
       - name: Check job time headroom
         if: always() && (github.event_name != 'pull_request' || github.event.pull_request.draft == false)
         run: python3 -B tools/ci/job_headroom.py --start-file "$RUNNER_TEMP/job-start" --timeout-minutes "$CI_JOB_TIMEOUT" --qualification "$CI_QUALIFICATION"
+
+  anomaly-sweep:
+    name: World anomaly sweep / seed ${{ matrix.seed }}
+    needs: [changes, linux]
+    if: ${{ !cancelled() && needs.linux.result == 'success' && needs.changes.outputs.needs_cpp != 'false' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    strategy:
+      fail-fast: false
+      matrix:
+        seed: [66, 145, 153]
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Download the headless sweep
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: world-anomaly-tool-${{ github.sha }}-${{ github.run_id }}
+          path: build/sweep
+      - name: Compare repeat bytes and require zero findings
+        env:
+          SEED: ${{ matrix.seed }}
+        run: |
+          tool=build/sweep/luminumbra_world_anomaly_sweep
+          chmod +x "$tool"
+          mkdir -p build/reports
+          report="build/reports/sweep-$SEED.json"
+          repeat="$RUNNER_TEMP/repeat-$SEED.json"
+          args=(--preset worlds/atlas/presets/flat_lands.json --seed "$SEED" --sampling-seed "$SEED" --samples-per-class 1)
+          "$tool" "${args[@]}" --out "$report"
+          "$tool" "${args[@]}" --out "$repeat"
+          cmp "$report" "$repeat"
+          python3 -B tools/world_anomaly_report.py "$report" --heatmap "build/reports/sweep-$SEED.png" --fail-on-findings
+      - name: Archive the original report and heatmap even on findings
+        if: ${{ always() && !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: world-anomaly-${{ github.sha }}-${{ github.run_id }}-seed-${{ matrix.seed }}-attempt-${{ github.run_attempt }}
+          path: build/reports/
+          if-no-files-found: error
+          retention-days: 14
 
   gns-compile-probe:
     name: GNS transport / compile probe
@@ -610,10 +661,10 @@ jobs:
 
   linux-result:
     name: Linux / GCC
-    needs: [changes, linux, python-contracts]
+    needs: [changes, linux, python-contracts, anomaly-sweep]
     # Keep invalid dependencies on the explicit failure path during cancellation.
     # Otherwise cancellation must stop the job even after its first guard.
-    if: ${{ !cancelled() || needs.changes.result != 'success' || (needs.linux.result != 'success' && needs.linux.result != 'skipped') || needs.python-contracts.result != 'success' }}
+    if: ${{ !cancelled() || needs.changes.result != 'success' || (needs.linux.result != 'success' && needs.linux.result != 'skipped') || needs.python-contracts.result != 'success' || (needs.anomaly-sweep.result != 'success' && (needs.anomaly-sweep.result != 'skipped' || needs.changes.outputs.needs_cpp != 'false')) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     env:
@@ -637,7 +688,7 @@ jobs:
       - name: Record job start
         run: date +%s > "$RUNNER_TEMP/job-start"
       - name: Reject invalid dependencies
-        if: ${{ always() && (needs.changes.result != 'success' || (needs.linux.result != 'success' && needs.linux.result != 'skipped') || needs.python-contracts.result != 'success') }}
+        if: ${{ always() && (needs.changes.result != 'success' || (needs.linux.result != 'success' && needs.linux.result != 'skipped') || needs.python-contracts.result != 'success' || (needs.anomaly-sweep.result != 'success' && (needs.anomaly-sweep.result != 'skipped' || needs.changes.outputs.needs_cpp != 'false'))) }}
         run: |
           echo "Aggregate dependencies did not pass" >&2
           exit 1
@@ -853,7 +904,7 @@ jobs:
             -DCMAKE_EXPORT_COMPILE_COMMANDS=ON -DBUILD_TESTING=ON \
             -DLUMINUMBRA_SHADER_SCENES="${{ steps.shader-scenes.outputs.needs_shader_scenes }}" \
             -DLUMINUMBRA_ENABLE_DILIGENT=OFF -DLUMINUMBRA_ENABLE_PREFAB_RUNTIME=ON -DLUMINUMBRA_BUILD_TOOLS=ON \
-            -DLUMINUMBRA_ENABLE_STATIC_PREVIEW=ON -DLUMINUMBRA_WARNINGS_AS_ERRORS=ON \
+            -DLUMINUMBRA_ENABLE_STATIC_PREVIEW=ON -DLUMINUMBRA_RECOVERY_LAB=ON -DLUMINUMBRA_WARNINGS_AS_ERRORS=ON \
             -DCMAKE_C_COMPILER=gcc -DCMAKE_CXX_COMPILER=g++
           cmake --build build/fast-gcc --target glad --parallel 2
           python3 -I -B tools/ci/rmlui_source.py init --root build/fast-clang
@@ -861,7 +912,7 @@ jobs:
             -DCMAKE_EXPORT_COMPILE_COMMANDS=ON -DBUILD_TESTING=ON \
             -DLUMINUMBRA_SHADER_SCENES="${{ steps.shader-scenes.outputs.needs_shader_scenes }}" \
             -DLUMINUMBRA_ENABLE_DILIGENT=OFF -DLUMINUMBRA_ENABLE_PREFAB_RUNTIME=ON -DLUMINUMBRA_BUILD_TOOLS=ON \
-            -DLUMINUMBRA_ENABLE_STATIC_PREVIEW=ON -DLUMINUMBRA_WARNINGS_AS_ERRORS=ON \
+            -DLUMINUMBRA_ENABLE_STATIC_PREVIEW=ON -DLUMINUMBRA_RECOVERY_LAB=ON -DLUMINUMBRA_WARNINGS_AS_ERRORS=ON \
             -DCMAKE_C_COMPILER=clang-18 -DCMAKE_CXX_COMPILER=clang++-18
           cmake --build build/fast-clang --target glad --parallel 2
       - name: Render and compare software shader scenes
