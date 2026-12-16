@@ -110,7 +110,7 @@ inline entt::entity CreateSeed(entt::registry& reg,
 
 // Creation helpers refuse with entt::null on a blocked live registry before
 // consuming RNG, allocating identity or changing entities. Replay candidates have no live gate.
-// Legacy factory remains selected by shipping callers until identity activation.
+// Detached simulations may explicitly supply their own allocator.
 inline entt::entity PlantSeed(entt::registry& reg,
                               const ::Luminumbra::Vec3& pos,
                               const Comp::PlantGenomeComponent& genome,
@@ -118,6 +118,12 @@ inline entt::entity PlantSeed(entt::registry& reg,
                               std::uint64_t tick) {
     if (!FarmingActionsAllowed(reg, pos))
         return entt::null;
+    if (const auto* source = reg.ctx().find<::Luminumbra::simulation::PlantIdentitySource>()) {
+        const auto identity = ::Luminumbra::simulation::AllocateSimulationIdentity(*source->ledger);
+        if (!identity)
+            return entt::null;
+        return farming_detail::CreateSeed(reg, pos, genome, species_id, tick, &*identity);
+    }
     return farming_detail::CreateSeed(reg, pos, genome, species_id, tick, nullptr);
 }
 
@@ -154,6 +160,10 @@ MakePlantFromSpecies(entt::registry& reg,
     if (!FarmingActionsAllowed(reg, pos))
         return entt::null;
     // Reserve before sampling: allocator refusal preserves the caller's RNG as well.
+    if (!allocator) {
+        if (const auto* source = reg.ctx().find<::Luminumbra::simulation::PlantIdentitySource>())
+            allocator = source->ledger;
+    }
     Comp::SimulationIdentityComponent identity;
     if (allocator) {
         const auto allocated = ::Luminumbra::simulation::AllocateSimulationIdentity(*allocator);

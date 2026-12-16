@@ -90,6 +90,7 @@
 namespace {
 namespace fs = std::filesystem;
 using namespace Luminumbra;
+using Luminumbra::Test::WriteIndexedSingleton;
 using Persistence::WorldSaveService;
 using TestSupport::ApplySnapshotTestEnergy;
 using world::GameSession;
@@ -284,7 +285,7 @@ protected:
         save = root / "worlds/saves/fixture";
         Write(
             save / "world_info.json",
-            R"({"container_version":2,"terrainGenerationRevision":1,"authorityRulesRevision":19,"name":"Fixture","seed":"1337","worldType":"default","creationTime":1,"spawnPoint":{"x":8,"y":18,"z":8}})");
+            R"({"container_version":2,"terrainGenerationRevision":1,"authorityRulesRevision":20,"name":"Fixture","seed":"1337","worldType":"default","creationTime":1,"spawnPoint":{"x":8,"y":18,"z":8}})");
         jobs.startup(1);
         WorldStreamingState state;
         auto chunk = state.get_or_create_chunk(IVec3(0, 0, 0));
@@ -294,7 +295,13 @@ protected:
         chunk->heightmap_data.assign(
             static_cast<std::size_t>(CHUNK_SIZE_X + 1) * (CHUNK_SIZE_Z + 1), 8.0f);
         chunk->mark_sdf_loaded_or_edited();
-        ASSERT_TRUE(WorldSaveService{}.save_world(state, save));
+        ASSERT_TRUE(Luminumbra::Test::SaveIndexedWorld(state, save));
+    }
+
+    void ResetMetadataOnly(const nlohmann::json& metadata) {
+        fs::remove_all(save);
+        ASSERT_TRUE(WorldSaveService::save_metadata(metadata.dump(), save));
+        ASSERT_FALSE(WorldSaveService::has_chunk_snapshot(save));
     }
     void TearDown() override {
         jobs.shutdown();
@@ -309,8 +316,10 @@ protected:
         const auto region = WorldSaveService::region_file_path(save, 0, 0);
         auto bytes = Read(region);
         if (kind == 0 || kind == 1) {
-            if (kind == 0)
+            if (kind == 0) {
+                ASSERT_TRUE(Luminumbra::Test::MakePreIndexFixture(save));
                 fs::remove_all(WorldSaveService::region_directory(save));
+            }
             Write(WorldSaveService::world_state_path(save), "{obsolete snapshot}");
         } else if (kind == 2) {
             Write(save / "chunks/world-state.json.bak", "obsolete backup");
@@ -325,9 +334,7 @@ protected:
                 Write(region, bytes);
         } else if (kind == 6) {
             Write(region, bytes.substr(0, bytes.size() / 2));
-        } else if (kind == 7) {
-            Write(manifest, "{");
-        } else if (kind == 8 || kind == 9 || kind == 10 || kind == 11) {
+        } else if ((kind >= 7 && kind <= 11) || kind == 18 || kind == 19 || kind == 21) {
             auto json = nlohmann::json::parse(Read(manifest));
             if (kind == 8)
                 json["container_version"] = 3;
@@ -337,33 +344,27 @@ protected:
                 json["container_version"] = "2";
             if (kind == 11)
                 json["container_version"] = 1;
-            Write(manifest, json.dump());
+            if (kind == 18)
+                json["schema"] = "unknown";
+            if (kind == 19)
+                json.erase("container_version");
+            if (kind == 21)
+                json["schema"] = "luminumbra.persistence.world_manifest.v3";
+            ASSERT_TRUE(WriteIndexedSingleton(
+                save, "chunks/region/world-manifest.json", kind == 7 ? "{" : json.dump()));
         } else if (kind == 12) {
-            fs::remove_all(WorldSaveService::region_directory(save));
+            fs::remove(region);
             Write(save / "chunks/region/unknown.bin", "unknown");
         } else if (kind == 13) {
             fs::rename(region, save / "chunks/region/r.invalid.lmr");
-        } else if (kind == 21) {
-            auto json = nlohmann::json::parse(Read(manifest));
-            json["schema"] = "luminumbra.persistence.world_manifest.v3";
-            Write(manifest, json.dump());
-        } else if (kind == 18) {
-            auto json = nlohmann::json::parse(Read(manifest));
-            json["schema"] = "unknown";
-            Write(manifest, json.dump());
-        } else if (kind == 19) {
-            auto json = nlohmann::json::parse(Read(manifest));
-            json.erase("container_version");
-            Write(manifest, json.dump());
         } else if (kind == 20) {
-            fs::remove_all(WorldSaveService::region_directory(save));
             Write(WorldSaveService::region_file_path(save, 0, 0), "");
         } else if (kind >= 22) {
             const auto metadata = save / "world_info.json";
             auto json = nlohmann::json::parse(Read(metadata));
             if (kind == 22) {
                 // A world created before its first chunk save still has durable metadata.
-                fs::remove_all(save / "chunks");
+                ASSERT_NO_FATAL_FAILURE(ResetMetadataOnly(json));
                 json.erase("container_version");
             } else if (kind == 23)
                 json.erase("container_version"); // mixed old metadata and current chunks
@@ -411,7 +412,8 @@ protected:
                     R"({"calendar":{"dayLengthTicks":36000,"daysPerYear":8,"extra":1}})"};
                 json.update(nlohmann::json::parse(invalid.at(static_cast<std::size_t>(kind - 30))));
             }
-            Write(metadata, kind == 26 ? "{" : json.dump());
+            ASSERT_TRUE(
+                WriteIndexedSingleton(save, "world_info.json", kind == 26 ? "{" : json.dump()));
         } else if (kind == 14 || kind == 15 || kind == 16 || kind == 17) {
             WorldSaveService::ContainerRecord record;
             record.id = World::FarLodStore::tile_record_id(World::FarLodTier::F2, 0, 0);
@@ -443,7 +445,7 @@ TEST_P(WorldOpenRefusal, RefusesBeforeGenerationAndPreservesAllDiskBytes) {
             ASSERT_TRUE(client->CreateWorld("Client", "1337", "default"));
         }
     }
-    Damage(kind);
+    ASSERT_NO_FATAL_FAILURE(Damage(kind));
     const auto before = DiskBytes(root);
     const auto catalog = Persistence::EnumerateSavedWorlds(root);
     ASSERT_TRUE(catalog.error.empty());
@@ -606,13 +608,13 @@ TEST(WorldSeedConversion, NativeWindowsCommandLinePreservesUtf8AndRefusesInvalid
 }
 #endif
 
-TEST_F(WorldOpenRefusal, VersionedTextSeedGoldenRoundTripsBothSaveFormats) {
-    for (const bool indexed : {false, true}) {
-        SCOPED_TRACE(indexed);
+TEST_F(WorldOpenRefusal, VersionedTextSeedGoldenRoundTripsBothRegionModes) {
+    for (const bool active_regions : {false, true}) {
+        SCOPED_TRACE(active_regions);
         GameSession created;
         created.SetRootPath(RootString());
         created.SetJobSystem(&jobs);
-        created.SetActiveRegionsEnabled(indexed);
+        created.SetActiveRegionsEnabled(active_regions);
         ASSERT_TRUE(created.CreateWorld("Text seed", "portable-\xc3\xa9", "default"));
         const auto directory = created.GetWorldSaveDir();
         const auto id = created.GetMetadata().worldId;
@@ -624,7 +626,8 @@ TEST_F(WorldOpenRefusal, VersionedTextSeedGoldenRoundTripsBothSaveFormats) {
         auto metadata = nlohmann::json::parse(Read(directory / "world_info.json"));
         EXPECT_EQ(metadata.at("seedConversionVersion"), 1);
         EXPECT_EQ(metadata.at("resolvedSeed"), UINT32_C(3978087486));
-        EXPECT_EQ(metadata.at("container_version"), indexed ? 3 : 2);
+        EXPECT_EQ(metadata.at("container_version"), WorldSaveService::kIndexedMetadataVersion);
+        EXPECT_TRUE(Persistence::snapshot_index_exists(directory));
         const auto before = DiskBytes(directory);
         const auto inspected = Persistence::InspectSavedWorld(root, id);
         ASSERT_TRUE(inspected.error.empty()) << inspected.error;
@@ -633,7 +636,7 @@ TEST_F(WorldOpenRefusal, VersionedTextSeedGoldenRoundTripsBothSaveFormats) {
         GameSession reopened;
         reopened.SetRootPath(RootString());
         reopened.SetJobSystem(&jobs);
-        reopened.SetActiveRegionsEnabled(indexed);
+        reopened.SetActiveRegionsEnabled(active_regions);
         ASSERT_TRUE(reopened.LoadWorld(id)) << reopened.GetWorldOpenError();
         EXPECT_EQ(reopened.GetMetadata().seedConversionVersion, 1u);
         EXPECT_EQ(reopened.GetMetadata().resolvedSeed, UINT32_C(3978087486));
@@ -644,7 +647,7 @@ TEST_F(WorldOpenRefusal, VersionedTextSeedGoldenRoundTripsBothSaveFormats) {
         metadata = nlohmann::json::parse(Read(directory / "world_info.json"));
         EXPECT_EQ(metadata.at("seedConversionVersion"), 1);
         EXPECT_EQ(metadata.at("resolvedSeed"), UINT32_C(3978087486));
-        const auto exported = root / (indexed ? "export-indexed" : "export-unindexed");
+        const auto exported = root / (active_regions ? "export-regional" : "export-local");
         ASSERT_TRUE(reopened.SaveWorldStateTo(exported, nullptr, true));
         metadata = nlohmann::json::parse(Read(exported / "world_info.json"));
         EXPECT_EQ(metadata.at("seedConversionVersion"), 1);
@@ -655,7 +658,7 @@ TEST_F(WorldOpenRefusal, VersionedTextSeedGoldenRoundTripsBothSaveFormats) {
 TEST_F(WorldOpenRefusal, UnmarkedTextSeedReopensAndResavesWithLegacyConversion) {
     auto metadata = nlohmann::json::parse(Read(save / "world_info.json"));
     metadata["seed"] = "portable-\xc3\xa9";
-    Write(save / "world_info.json", metadata.dump());
+    ASSERT_TRUE(WriteIndexedSingleton(save, "world_info.json", metadata.dump()));
     const auto before = DiskBytes(save);
     GameSession session;
     session.SetRootPath(RootString());
@@ -698,9 +701,9 @@ TEST_F(WorldOpenRefusal, NumericAndEmptyNewSeedsKeepTheirExistingBehavior) {
     }
 }
 
-TEST_F(WorldOpenRefusal, PreRevision19AuthorityRefusedBeforeAnyChunkReadOrReplacement) {
+TEST_F(WorldOpenRefusal, PreRevision20AuthorityRefusedBeforeAnyChunkReadOrReplacement) {
     // The unindexed fixture has no checksums to mask the admission reason.
-    // Revision 17 wrote neither marker and revision 18 is older than the current rules.
+    // Revision 17 wrote neither marker; revisions 18 and 19 are older than the current rules.
     // Check each control independently too.
     const auto metadata = save / "world_info.json";
     const auto manifest = WorldSaveService::world_manifest_path(save);
@@ -708,7 +711,7 @@ TEST_F(WorldOpenRefusal, PreRevision19AuthorityRefusedBeforeAnyChunkReadOrReplac
     for (const auto& path : {metadata, manifest}) {
         const auto bytes = Read(path);
         for (const auto& revision :
-             nlohmann::json::array({nullptr, 17, 18, 19.0, -1, true, "19", 20})) {
+             nlohmann::json::array({nullptr, 17, 18, 19, 19.0, -1, true, "20", 21})) {
             SCOPED_TRACE(path.filename().string() + " " + revision.dump());
             auto document = nlohmann::json::parse(bytes);
             if (revision.is_null())
@@ -720,9 +723,11 @@ TEST_F(WorldOpenRefusal, PreRevision19AuthorityRefusedBeforeAnyChunkReadOrReplac
             const auto reads = WorldSaveService::region_read_count_for_testing();
             const auto decodes = WorldSaveService::chunk_record_decode_count_for_testing();
             const auto inspected = Persistence::InspectSavedWorld(root, "fixture");
-            const auto reason = revision.is_null() || revision == 17 || revision == 18
-                                    ? "Create a new world"
-                                : revision == 20 ? "future"
+            const auto superseded =
+                revision.is_null() || (revision.is_number_integer() && revision.get<int>() >= 17 &&
+                                       revision.get<int>() < 20);
+            const auto reason = superseded       ? "Create a new world"
+                                : revision == 21 ? "future"
                                                  : "corrupt";
             EXPECT_NE(inspected.error.find("authority rules revision"), std::string::npos)
                 << inspected.error;
@@ -757,7 +762,7 @@ TEST_F(WorldOpenRefusal, IndexedAuthorityRevisionCheckedBeforeSnapshotFingerprin
          {directory / "world_info.json", WorldSaveService::world_manifest_path(directory)}) {
         const auto bytes = Read(path);
         auto document = nlohmann::json::parse(bytes);
-        EXPECT_EQ(document.value("authorityRulesRevision", 0), 19);
+        EXPECT_EQ(document.value("authorityRulesRevision", 0), 20);
         document.erase("authorityRulesRevision");
         Write(path, document.dump());
         const auto before = DiskBytes(directory);
@@ -775,7 +780,7 @@ TEST_F(WorldOpenRefusal, UnmarkedTerrainRefusedBeforeAnyChunkRead) {
     const auto path = save / "world_info.json";
     auto metadata = nlohmann::json::parse(Read(path));
     metadata.erase("terrainGenerationRevision");
-    Write(path, metadata.dump());
+    ASSERT_TRUE(WriteIndexedSingleton(save, "world_info.json", metadata.dump()));
     ASSERT_TRUE(fs::exists(WorldSaveService::region_file_path(save, 0, 0)));
     const auto before = DiskBytes(save);
     const auto reads = WorldSaveService::region_read_count_for_testing();
@@ -897,7 +902,6 @@ protected:
 
     // Replaces the fixture's chunk with a Ready chunk that carries persisted render buffers.
     void SaveReadyChunk(bool terrain_mesh) {
-        fs::remove_all(save / "chunks");
         WorldStreamingState state;
         auto chunk = state.get_or_create_chunk(IVec3(0, 0, 0));
         chunk->sdf_data.assign(static_cast<std::size_t>(CHUNK_SIZE_X + 1) * (CHUNK_SIZE_Y + 1) *
@@ -921,7 +925,7 @@ protected:
         } else {
             metadata["terrainMesherRevision"] = value;
         }
-        Write(save / "world_info.json", metadata.dump());
+        ASSERT_TRUE(WriteIndexedSingleton(save, "world_info.json", metadata.dump()));
     }
 
     std::shared_ptr<Chunk> LoadFixtureChunk(GameSession& session) {
@@ -1074,7 +1078,7 @@ TEST_F(TerrainMesherRevision, InvalidRevisionRefusesOpenAndWriterWithoutPublishi
         EXPECT_FALSE(errors.empty());
         EXPECT_FALSE(WorldSaveService::save_metadata(bytes, destination));
         EXPECT_EQ(DiskBytes(root), before_write);
-        Write(save / "world_info.json", bytes);
+        ASSERT_TRUE(WriteIndexedSingleton(save, "world_info.json", bytes));
         const auto before_read = DiskBytes(root);
         EXPECT_FALSE(WorldSaveService::validate_save(save));
         EXPECT_FALSE(Persistence::InspectSavedWorld(root, "fixture").error.empty());
@@ -1318,9 +1322,11 @@ TEST_P(SeedMetadataRefusal, RefusesEveryReaderAndWriterWithoutPublishing) {
     EXPECT_FALSE(WorldSaveService::save_metadata_active_regions_and_ground_objects(
         bytes, ledger, objects, {}, writer_destination));
     EXPECT_EQ(DiskBytes(root), before_write);
-    Write(save / "world_info.json", bytes);
-    if (metadata_only != 0)
-        fs::remove_all(save / "chunks");
+    if (metadata_only != 0) {
+        ASSERT_NO_FATAL_FAILURE(
+            ResetMetadataOnly(nlohmann::json::parse(Read(save / "world_info.json"))));
+    }
+    ASSERT_TRUE(WriteIndexedSingleton(save, "world_info.json", bytes));
     const auto before_read = DiskBytes(root);
     EXPECT_FALSE(WorldSaveService::validate_save(save));
     WorldSaveService::SaveFormat format;
@@ -1408,7 +1414,7 @@ TEST_F(WorldOpenRefusal, SeparateSaveRootUsesRuntimeFallbackForLegacyPresets) {
             fs::copy_file(root / "worlds/atlas/presets/default.json", preset);
         auto metadata = nlohmann::json::parse(Read(save / "world_info.json"));
         metadata["worldType"] = name;
-        Write(save / "world_info.json", metadata.dump());
+        ASSERT_TRUE(WriteIndexedSingleton(save, "world_info.json", metadata.dump()));
         const auto inspected = Persistence::InspectSavedWorld(storage, root, "fixture");
         ASSERT_TRUE(inspected.error.empty()) << inspected.error;
         EXPECT_EQ(inspected.preset_path, preset);
@@ -1442,7 +1448,7 @@ TEST_F(WorldOpenRefusal, SeparateSaveRootRetainsEmbeddedPresetRefusals) {
         metadata["presetFormat"] = Persistence::kSavedPresetFormat;
         metadata["presetIdentity"] = Persistence::StableChecksum(canonical);
         Write(save / "preset.json", canonical);
-        Write(save / "world_info.json", metadata.dump());
+        ASSERT_TRUE(WriteIndexedSingleton(save, "world_info.json", metadata.dump()));
         const auto valid = Persistence::InspectSavedWorld(storage, root, "fixture");
         ASSERT_TRUE(valid.error.empty()) << valid.error;
         EXPECT_EQ(valid.preset_path, save / "preset.json");
@@ -1460,7 +1466,7 @@ TEST_F(WorldOpenRefusal, SeparateSaveRootRetainsEmbeddedPresetRefusals) {
                 damaged["presetIdentity"] = "mismatched";
             else
                 damaged["presetFormat"] = 0;
-            Write(save / "world_info.json", damaged.dump());
+            ASSERT_TRUE(WriteIndexedSingleton(save, "world_info.json", damaged.dump()));
             const auto before = DiskBytes(root);
             const auto inspected = Persistence::InspectSavedWorld(storage, root, "fixture");
             ASSERT_FALSE(inspected.error.empty());
@@ -1563,10 +1569,10 @@ TEST_F(WorldOpenRefusal, ActiveClockSaveRefusesWithFeatureOffThroughEveryOpenPat
 }
 
 TEST_F(WorldOpenRefusal, CorruptClockMetadataOnlySaveRefusesBeforeFirstChunkSave) {
-    fs::remove_all(save / "chunks");
     auto metadata = nlohmann::json::parse(Read(save / "world_info.json"));
+    ASSERT_NO_FATAL_FAILURE(ResetMetadataOnly(metadata));
     metadata["simulationTick"] = -1;
-    Write(save / "world_info.json", metadata.dump());
+    ASSERT_TRUE(WriteIndexedSingleton(save, "world_info.json", metadata.dump()));
     const auto before = DiskBytes(root);
     GameSession session;
     session.SetRootPath(RootString());
@@ -1582,13 +1588,14 @@ TEST_F(WorldOpenRefusal, CorruptClockMetadataOnlySaveRefusesBeforeFirstChunkSave
 TEST_F(WorldOpenRefusal, CalendarAndMarkerRefusalMatrixPreservesInitializedAndMetadataOnlySaves) {
     const auto base = nlohmann::json::parse(Read(save / "world_info.json"));
     for (const bool metadata_only : {false, true}) {
-        if (metadata_only)
-            fs::remove_all(save / "chunks");
+        if (metadata_only) {
+            ASSERT_NO_FATAL_FAILURE(ResetMetadataOnly(base));
+        }
         for (const auto& patch : TestSupport::InvalidCalendarMetadata()) {
             SCOPED_TRACE(patch.dump());
             auto metadata = base;
             metadata.update(patch);
-            Write(save / "world_info.json", metadata.dump());
+            ASSERT_TRUE(WriteIndexedSingleton(save, "world_info.json", metadata.dump()));
             const auto before = DiskBytes(save);
             EXPECT_FALSE(Persistence::InspectSavedWorld(root, "fixture").error.empty());
             const auto catalog = Persistence::EnumerateSavedWorlds(root);
@@ -1613,17 +1620,16 @@ TEST_F(WorldOpenRefusal, CalendarAndMarkerRefusalMatrixPreservesInitializedAndMe
 
 TEST_F(WorldOpenRefusal, SupportedCalendarFormsAreReadOnlyAndMarkerDoesNotRequireFeature) {
     const auto base = nlohmann::json::parse(Read(save / "world_info.json"));
-    fs::remove_all(save / "chunks");
     const auto v2 = TestSupport::DefaultCalendarMetadata();
     const auto v1 = nlohmann::json{{"dayLengthTicks", 36000}, {"daysPerYear", 3}};
     for (const auto& patch : {nlohmann::json::object(),
                               nlohmann::json{{"calendar", v1}},
                               nlohmann::json{{"calendar", v2}},
                               nlohmann::json{{"renderCalendar", v2}}}) {
-        fs::remove_all(save / "chunks");
+        ASSERT_NO_FATAL_FAILURE(ResetMetadataOnly(base));
         auto metadata = base;
         metadata.update(patch);
-        Write(save / "world_info.json", metadata.dump());
+        ASSERT_TRUE(WriteIndexedSingleton(save, "world_info.json", metadata.dump()));
         const auto before = DiskBytes(save);
         const auto inspected = Persistence::InspectSavedWorld(root, "fixture");
         ASSERT_TRUE(inspected.error.empty()) << inspected.error;
@@ -1653,9 +1659,11 @@ TEST_F(WorldOpenRefusal, SupportedCalendarFormsAreReadOnlyAndMarkerDoesNotRequir
 }
 
 TEST_F(WorldOpenRefusal, CurrentMetadataOnlyWorldLoadsBeforeFirstChunkSave) {
-    fs::remove_all(save / "chunks");
+    ASSERT_NO_FATAL_FAILURE(
+        ResetMetadataOnly(nlohmann::json::parse(Read(save / "world_info.json"))));
     const auto before = DiskBytes(save);
-    EXPECT_FALSE(WorldSaveService::has_world_save(save));
+    EXPECT_TRUE(WorldSaveService::has_world_save(save));
+    EXPECT_FALSE(WorldSaveService::has_chunk_snapshot(save));
     EXPECT_TRUE(WorldSaveService::validate_save(save));
     GameSession session;
     session.SetJobSystem(&jobs);
@@ -1695,6 +1703,7 @@ TEST_F(WorldOpenRefusal, CurrentServerBootKeepsLoadedAuthorityAndSkipsWaterSettl
     // Existing metadata is reconciled even at zero; absent metadata stays absent.
     metadata["waterSimCursor"] = 0;
     expected["world_info.json"] = metadata.dump(4) + "\n";
+    ASSERT_TRUE(Luminumbra::Test::AdvanceSnapshotGeneration(expected));
     Server::ServerWorldRunner runner(config);
     ASSERT_TRUE(runner.Boot()) << runner.GetBootError();
     ASSERT_NE(runner.Session(), nullptr);
@@ -1861,8 +1870,8 @@ TEST_F(WorldOpenRefusal, RenderCalendarRefusesEveryInstalledLedgerWithoutClockMe
     ASSERT_FALSE(metadata.contains("calendar"));
     for (const auto& [name, bytes] : forms) {
         SCOPED_TRACE(name);
-        Write(save / "world_info.json", metadata.dump());
-        Write(WorldSaveService::active_regions_path(save), bytes);
+        ASSERT_TRUE(WriteIndexedSingleton(save, "world_info.json", metadata.dump()));
+        ASSERT_TRUE(WriteIndexedSingleton(save, "chunks/region/active-regions.arl", bytes));
         world::ActiveRegionLedger decoded;
         std::vector<std::string> errors;
         ASSERT_TRUE(WorldSaveService::load_active_regions(decoded, save, &errors));
@@ -1876,7 +1885,7 @@ TEST_F(WorldOpenRefusal, RenderCalendarRefusesEveryInstalledLedgerWithoutClockMe
         EXPECT_FALSE(rendering.has_value());
         auto conflicting = metadata;
         conflicting["renderCalendar"] = TestSupport::DefaultCalendarMetadata();
-        Write(save / "world_info.json", conflicting.dump());
+        ASSERT_TRUE(WriteIndexedSingleton(save, "world_info.json", conflicting.dump()));
         const auto before = DiskBytes(root);
         EXPECT_FALSE(WorldSaveService::read_clock_metadata(
             save, clock, required, &errors, nullptr, &rendering));
@@ -1900,7 +1909,7 @@ TEST_F(WorldOpenRefusal, RenderCalendarRefusesEveryInstalledLedgerWithoutClockMe
 TEST_F(WorldOpenRefusal, RenderCalendarLedgerRefusalUsesPresenceRatherThanPayloadOrStaging) {
     auto metadata = nlohmann::json::parse(Read(save / "world_info.json"));
     metadata["renderCalendar"] = TestSupport::DefaultCalendarMetadata();
-    Write(save / "world_info.json", metadata.dump());
+    ASSERT_TRUE(WriteIndexedSingleton(save, "world_info.json", metadata.dump()));
     const auto path = WorldSaveService::active_regions_path(save);
     // Staged copies are outside the strict region scan and are never loaded,
     // even if their bytes contain a valid ledger.
@@ -1999,7 +2008,7 @@ TEST_F(WorldOpenRefusal, InvalidMetadataAndMissingWorldRefuseWithoutExceptionsOr
     for (const auto& [field, value] : invalid) {
         auto damaged = metadata;
         damaged[field] = value;
-        Write(save / "world_info.json", damaged.dump());
+        ASSERT_TRUE(WriteIndexedSingleton(save, "world_info.json", damaged.dump()));
         const auto before = DiskBytes(root);
         EXPECT_FALSE(session.LoadWorld("fixture")) << field;
         EXPECT_FALSE(session.GetWorldOpenError().empty()) << field;
@@ -2049,7 +2058,7 @@ TEST_F(WorldOpenRefusal, NonEmbeddedAdditionalNamedPresetUsesOriginalFile) {
         SCOPED_TRACE(identity_metadata.dump());
         auto saved_metadata = metadata;
         saved_metadata.update(identity_metadata);
-        Write(save / "world_info.json", saved_metadata.dump());
+        ASSERT_TRUE(WriteIndexedSingleton(save, "world_info.json", saved_metadata.dump()));
         const auto before = DiskBytes(root);
 
         const auto inspected = Persistence::InspectSavedWorld(root, "fixture");
@@ -2106,7 +2115,7 @@ TEST_F(WorldOpenRefusal, EveryFrozenPresetResolvesHistoricalBytesAndChecksIdenti
             SCOPED_TRACE(identity_metadata.dump());
             auto saved_metadata = metadata;
             saved_metadata.update(identity_metadata);
-            Write(save / "world_info.json", saved_metadata.dump());
+            ASSERT_TRUE(WriteIndexedSingleton(save, "world_info.json", saved_metadata.dump()));
             const auto before = DiskBytes(root);
             const auto inspected = Persistence::InspectSavedWorld(root, "fixture");
             EXPECT_EQ(inspected.preset_path, historical);
@@ -2118,7 +2127,7 @@ TEST_F(WorldOpenRefusal, EveryFrozenPresetResolvesHistoricalBytesAndChecksIdenti
             EXPECT_EQ(DiskBytes(root), before);
         }
         // Even metadata without an identity must refuse if its frozen file is absent.
-        Write(save / "world_info.json", metadata.dump());
+        ASSERT_TRUE(WriteIndexedSingleton(save, "world_info.json", metadata.dump()));
         ASSERT_TRUE(fs::remove(historical));
         const auto before = DiskBytes(root);
         const auto inspected = Persistence::InspectSavedWorld(root, "fixture");
@@ -2129,8 +2138,10 @@ TEST_F(WorldOpenRefusal, EveryFrozenPresetResolvesHistoricalBytesAndChecksIdenti
 
 TEST_F(WorldOpenRefusal, NonEmbeddedRevisionSixHillsPreservesTerrainIdentity) {
     const fs::path source = LUMINUMBRA_SOURCE_ROOT;
-    Write(save / "world_info.json",
-          Read(source / "test/fixtures/saves/revision6-hills/world_info.json"));
+    ASSERT_TRUE(WriteIndexedSingleton(
+        save,
+        "world_info.json",
+        Read(source / "test/fixtures/saves/revision6-hills/world_info.json")));
     // SetUp provisions the runtime data once through CopyWorldgenTestData.
     ASSERT_TRUE(fs::is_regular_file(root / "data/common/biomes.json"));
     ASSERT_TRUE(fs::is_directory(root / "data/common/structures"));
@@ -2209,7 +2220,7 @@ TEST_F(WorldOpenRefusal, RecordedPresetIdentityMismatchRefusesBeforeGeneration) 
         for (const auto& identity : {nlohmann::json("wrong"), nlohmann::json(123)}) {
             auto metadata = nlohmann::json::parse(Read(save / "world_info.json"));
             metadata["presetIdentity"] = identity;
-            Write(save / "world_info.json", metadata.dump());
+            ASSERT_TRUE(WriteIndexedSingleton(save, "world_info.json", metadata.dump()));
             const auto before = DiskBytes(root);
             const auto inspected = Persistence::InspectSavedWorld(root, "fixture");
             EXPECT_NE(inspected.error.find("identity"), std::string::npos);
@@ -2288,7 +2299,7 @@ TEST_F(WorldOpenRefusal, IndexedOpenValidatesOnceWithoutCompressionAcrossRepeate
         spec.preset_source = fs::path(LUMINUMBRA_SOURCE_ROOT) / "worlds/atlas/presets/default.json";
         const auto report = Persistence::WriteSyntheticSave(spec, root);
         ASSERT_TRUE(report.ok) << report.error;
-        ASSERT_TRUE(Luminumbra::Test::PublishIndexedSave(report.save_dir, [] { return true; }));
+        ASSERT_TRUE(Persistence::snapshot_index_exists(report.save_dir));
         const auto before = DiskBytes(root);
         GameSession reopened;
         reopened.SetRootPath(RootString());
@@ -2497,7 +2508,7 @@ TEST_F(WorldOpenRefusal, PersistedSchedulerIdentityRefusesDifferentAdmissionAndR
     // Keep the calendar identical to fresh sessions so only scheduler rules differ.
     auto metadata = nlohmann::json::parse(Read(save / "world_info.json"));
     world::WorldClock{}.write_metadata(metadata);
-    Write(save / "world_info.json", metadata.dump());
+    ASSERT_TRUE(WriteIndexedSingleton(save, "world_info.json", metadata.dump()));
     // Each field changes independently while both sessions start with default member storage.
     // Identity must observe the decoded ledger rather than that original storage.
     world::RegionSchedulerConfig work_limit, hold_ticks, reduced_shift;
@@ -2515,7 +2526,8 @@ TEST_F(WorldOpenRefusal, PersistedSchedulerIdentityRefusesDifferentAdmissionAndR
         SCOPED_TRACE(static_cast<unsigned>(scheduler.reduced_shift));
         world::ActiveRegionLedger persisted(scheduler);
         persisted.set_local_anchor(Vec3(8, 18, 8));
-        Write(WorldSaveService::active_regions_path(save), persisted.encode());
+        ASSERT_TRUE(
+            WriteIndexedSingleton(save, "chunks/region/active-regions.arl", persisted.encode()));
         const auto before = DiskBytes(root);
         GameSession loaded, expected;
         loaded.SetRootPath(RootString());
@@ -2579,11 +2591,12 @@ TEST_F(WorldOpenRefusal, LoadedSchedulerSurvivesTransientCreateAndAbsentLedgerRe
     // Fresh and reloaded sessions must resolve the same calendar in this scheduler test.
     auto metadata = nlohmann::json::parse(Read(save / "world_info.json"));
     world::WorldClock{}.write_metadata(metadata);
-    Write(save / "world_info.json", metadata.dump());
+    ASSERT_TRUE(WriteIndexedSingleton(save, "world_info.json", metadata.dump()));
     const world::RegionSchedulerConfig scheduler{10, 3, 2};
     world::ActiveRegionLedger persisted(scheduler);
     persisted.set_local_anchor(Vec3(8, 18, 8));
-    Write(WorldSaveService::active_regions_path(save), persisted.encode());
+    ASSERT_TRUE(
+        WriteIndexedSingleton(save, "chunks/region/active-regions.arl", persisted.encode()));
     GameSession session, expected;
     session.SetRootPath(RootString());
     session.SetJobSystem(&jobs);
@@ -2601,7 +2614,7 @@ TEST_F(WorldOpenRefusal, LoadedSchedulerSurvivesTransientCreateAndAbsentLedgerRe
     // Exercise direct state load into an existing transient world, followed by an absent file.
     ASSERT_TRUE(session.LoadWorldStateFrom(save)) << session.GetWorldOpenError();
     expect_scheduler();
-    ASSERT_TRUE(fs::remove(WorldSaveService::active_regions_path(save)));
+    ASSERT_TRUE(WorldSaveService::remove_member(save, "chunks/region/active-regions.arl"));
     ASSERT_TRUE(session.LoadWorldStateFrom(save)) << session.GetWorldOpenError();
     expect_scheduler();
     ASSERT_TRUE(session.CreateWorld("Scheduler reset", "1337", "default"));
@@ -2613,11 +2626,12 @@ TEST_F(WorldOpenRefusal, LoadedSchedulerSurvivesTransientCreateAndAbsentLedgerRe
 TEST_F(WorldOpenRefusal, ExplicitSchedulerConflictRefusesLoadAndRunnerBootWithoutWriting) {
     auto metadata = nlohmann::json::parse(Read(save / "world_info.json"));
     world::WorldClock{}.write_metadata(metadata);
-    Write(save / "world_info.json", metadata.dump());
+    ASSERT_TRUE(WriteIndexedSingleton(save, "world_info.json", metadata.dump()));
     const world::RegionSchedulerConfig scheduler{10, 3, 2};
     world::ActiveRegionLedger persisted(scheduler);
     persisted.set_local_anchor(Vec3(8, 18, 8));
-    Write(WorldSaveService::active_regions_path(save), persisted.encode());
+    ASSERT_TRUE(
+        WriteIndexedSingleton(save, "chunks/region/active-regions.arl", persisted.encode()));
     const auto before = DiskBytes(root);
     // A matching explicit override is accepted and preserves all decoded scheduler state.
     GameSession matching;
@@ -2747,14 +2761,14 @@ public:
             ASSERT_NO_FATAL_FAILURE(Write(directory / "preset.json", other_preset.dump()));
         }
         if (std::string(changed) != "preset") {
-            ASSERT_NO_FATAL_FAILURE(Write(directory / "world_info.json", other_metadata.dump()));
+            ASSERT_TRUE(WriteIndexedSingleton(directory, "world_info.json", other_metadata.dump()));
         }
     }
 
     void Restore() const {
         SCOPED_TRACE(directory.generic_string());
         ASSERT_NO_FATAL_FAILURE(Write(directory / "preset.json", preset_bytes));
-        ASSERT_NO_FATAL_FAILURE(Write(directory / "world_info.json", metadata_bytes));
+        ASSERT_TRUE(WriteIndexedSingleton(directory, "world_info.json", metadata_bytes));
     }
 
 private:
@@ -3782,12 +3796,7 @@ TEST_F(WorldOpenRefusal, AuthorityCaptureSkipsRegionalReadsAndNeverPublishesRefu
 TEST_F(WorldOpenRefusal, AuthorityCaptureRegionalIndexOptOutGovernsEveryRegion) {
     namespace P = Persistence;
     WorldStreamingState state;
-    // A legacy save: no snapshot index until its first complete indexed save.
-    const bool had_index = P::snapshot_index_exists(save);
-    const auto index_bytes = had_index ? Read(P::snapshot_index_path(save)) : std::string();
-    if (had_index) {
-        ASSERT_TRUE(fs::remove(P::snapshot_index_path(save)));
-    }
+    ASSERT_TRUE(Luminumbra::Test::MakePreIndexFixture(save));
     const auto capture = [&](bool region_require_index) {
         P::AuthorityRegionalInputs regional{
             .save_dir = save, .require_index = false, .regions = {}};
@@ -3802,9 +3811,6 @@ TEST_F(WorldOpenRefusal, AuthorityCaptureRegionalIndexOptOutGovernsEveryRegion) 
     const auto opted_out = capture(false);
     // The per-region default (true) must not override the caller's regional opt-out.
     const auto defaulted = capture(true);
-    if (had_index) {
-        Write(P::snapshot_index_path(save), index_bytes);
-    }
     ASSERT_EQ(opted_out.status, P::AuthorityCaptureStatus::Ready);
     EXPECT_EQ(defaulted.status, P::AuthorityCaptureStatus::Ready);
     ASSERT_TRUE(opted_out.capture.has_value());
@@ -4208,8 +4214,8 @@ TEST_F(WorldOpenRefusal, RegionalPreparationDistinguishesOptionalAndRequiredDura
         SCOPED_TRACE(indexed);
         const auto directory = root / (indexed ? "indexed-digest" : "legacy-digest");
         fs::copy(save, directory, fs::copy_options::recursive);
-        if (indexed) {
-            ASSERT_TRUE(Luminumbra::Test::PublishIndexedSave(directory, [] { return true; }));
+        if (!indexed) {
+            ASSERT_TRUE(Luminumbra::Test::MakePreIndexFixture(directory));
         }
         P::RegionDigestInputs optional{.live = {},
                                        .parked = {},
@@ -4648,7 +4654,7 @@ public:
         Persistence::detail::set_file_publication_hook_for_testing(&Publish);
     }
 
-    void ArmPlantRemoval(const fs::path& destination, const fs::path& displaced) {
+    void ArmEmptyPlantReplacement(const fs::path& destination, const fs::path& displaced) {
         Target() = WorldSaveService::plant_entities_path(destination);
         Displaced() = displaced;
         Reached() = false;
@@ -4686,7 +4692,7 @@ private:
         return true;
     }
     static bool SubstitutePlant(const fs::path& path, bool removing) {
-        if (removing && path == Target() && !Reached()) {
+        if (!removing && path == Target() && !Reached()) {
             fs::rename(path, Displaced());
             Write(path, "foreign plant occupant");
             Reached() = true;
@@ -4761,7 +4767,7 @@ TEST_F(WorldOpenRefusal, OwnerContinuationDescriptorsRefuseBeforeEveryAdoptionPa
     const auto original_metadata = nlohmann::json::parse(Read(save / "world_info.json"));
     auto admitted_metadata = original_metadata;
     admitted_metadata["owner_continuation"] = encoded;
-    Write(save / "world_info.json", admitted_metadata.dump());
+    ASSERT_TRUE(WriteIndexedSingleton(save, "world_info.json", admitted_metadata.dump()));
     {
         GameSession admitted({.owner_continuation = true});
         admitted.SetRootPath(RootString());
@@ -4772,7 +4778,7 @@ TEST_F(WorldOpenRefusal, OwnerContinuationDescriptorsRefuseBeforeEveryAdoptionPa
             GameSession::PrepareWorldLoad(admitted.CaptureWorldPreparationOptions(), "fixture");
         ASSERT_TRUE(admitted.AdoptPreparedWorld(prepared)) << admitted.GetWorldOpenError();
     }
-    Write(save / "world_info.json", original_metadata.dump());
+    ASSERT_TRUE(WriteIndexedSingleton(save, "world_info.json", original_metadata.dump()));
     const auto* world = live.GetWorldSystem();
     const auto* physics = live.GetPhysicsSystem();
     const auto revision = live.WorldRevision();
@@ -4962,7 +4968,7 @@ TEST_F(WorldOpenRefusal, OwnerContinuationDescriptorsRefuseBeforeEveryAdoptionPa
         SCOPED_TRACE(name);
         auto metadata = original_metadata;
         metadata["owner_continuation"] = bytes;
-        Write(save / "world_info.json", metadata.dump());
+        ASSERT_TRUE(WriteIndexedSingleton(save, "world_info.json", metadata.dump()));
         const auto disk = DiskBytes(root);
         EXPECT_FALSE(live.LoadWorld("fixture"));
         EXPECT_FALSE(live.LoadWorldStateFrom(save));
@@ -4977,7 +4983,7 @@ TEST_F(WorldOpenRefusal, OwnerContinuationDescriptorsRefuseBeforeEveryAdoptionPa
         EXPECT_TRUE(live.GetRegistry().valid(sentinel));
         EXPECT_EQ(DiskBytes(root), disk);
     }
-    Write(save / "world_info.json", admitted_metadata.dump());
+    ASSERT_TRUE(WriteIndexedSingleton(save, "world_info.json", admitted_metadata.dump()));
     const auto dependency = root / "data/common/biomes.json";
     const auto dependency_bytes = Read(dependency);
     Write(dependency, dependency_bytes + "\n");
@@ -4997,7 +5003,7 @@ TEST_F(WorldOpenRefusal, OwnerContinuationDescriptorsRefuseBeforeEveryAdoptionPa
     EXPECT_TRUE(live.GetRegistry().valid(sentinel));
     EXPECT_EQ(DiskBytes(root), changed_disk);
     Write(dependency, dependency_bytes);
-    Write(save / "world_info.json", original_metadata.dump());
+    ASSERT_TRUE(WriteIndexedSingleton(save, "world_info.json", original_metadata.dump()));
     EXPECT_TRUE(live.SaveWorldState());
 }
 
@@ -5068,7 +5074,16 @@ TEST_F(WorldOpenRefusal, OwnerContinuationDefaultOffRetainsLegacyBytesAndAuthori
     EXPECT_EQ(expected.world, source.ComputeWorldHash());
     ExpectSameServerWaterHashes(ReadServerWaterHashes(disabled), expected);
     ASSERT_GT(legacy.SaveFullSnapshot(), 0u);
-    const auto bytes = DiskBytes(directory);
+    auto bytes = DiskBytes(directory);
+    // Each indexed publication advances the transaction header. The members,
+    // including their individual generations, must remain byte-identical.
+    Persistence::SnapshotIndex index;
+    ASSERT_TRUE(Persistence::read_snapshot_index(directory, index, nullptr));
+    ++index.generation;
+    ++index.txn_id;
+    bytes.at(Persistence::snapshot_index_path(directory)
+                 .lexically_relative(directory)
+                 .generic_string()) = Persistence::encode_snapshot_index(index);
     ASSERT_GT(disabled.SaveFullSnapshot(), 0u);
     const auto actual = ReadServerWaterHashes(disabled);
     EXPECT_EQ(actual.world, expected.world);
@@ -5732,7 +5747,7 @@ TEST_F(WorldOpenRefusal, OwnerContinuationMetadataFailureRollsBackAndKeepsOwners
 TEST_F(WorldOpenRefusal, OwnerContinuationTransientSnapshotsRetainOwnersAndMetadata) {
     auto original_metadata = nlohmann::json::parse(Read(save / "world_info.json"));
     original_metadata["extension"] = {{"unknown", {1, 2, 3}}};
-    Write(save / "world_info.json", original_metadata.dump());
+    ASSERT_TRUE(WriteIndexedSingleton(save, "world_info.json", original_metadata.dump()));
     std::vector<World::PlayerAvatar> avatars(1);
     GameSession source({.owner_continuation = true});
     source.SetJobSystem(&jobs);
@@ -5812,28 +5827,28 @@ TEST_F(WorldOpenRefusal, OwnerContinuationTransientSnapshotsRetainOwnersAndMetad
           std::string("{\"seed\":\"1337\",\"seedConversionVersion\":1,"
                       "\"resolvedSeed\":1337}"),
           std::string("{\"container_version\":2,\"terrainGenerationRevision\":1,"
-                      "\"authorityRulesRevision\":19,\"seed\":"),
+                      "\"authorityRulesRevision\":20,\"seed\":"),
           std::string("[]"),
           std::string("{\"container_version\":2,\"terrainGenerationRevision\":1,"
-                      "\"authorityRulesRevision\":19,\"seed\":\"\"}"),
+                      "\"authorityRulesRevision\":20,\"seed\":\"\"}"),
           std::string("{\"container_version\":2,\"terrainGenerationRevision\":1,"
-                      "\"authorityRulesRevision\":19,\"seed\":1337}"),
+                      "\"authorityRulesRevision\":20,\"seed\":1337}"),
           std::string("{\"container_version\":2,\"terrainGenerationRevision\":1,"
-                      "\"authorityRulesRevision\":19,\"seed\":\"1337\","
+                      "\"authorityRulesRevision\":20,\"seed\":\"1337\","
                       "\"resolvedSeed\":1337}"),
           std::string("{\"container_version\":2,\"terrainGenerationRevision\":1,"
-                      "\"authorityRulesRevision\":19,\"seed\":\"1337\","
+                      "\"authorityRulesRevision\":20,\"seed\":\"1337\","
                       "\"seedConversionVersion\":1}"),
           std::string("{\"container_version\":2,\"terrainGenerationRevision\":1,"
-                      "\"authorityRulesRevision\":19,\"seed\":\"1337\","
+                      "\"authorityRulesRevision\":20,\"seed\":\"1337\","
                       "\"seedConversionVersion\":2,"
                       "\"resolvedSeed\":1337}"),
           std::string("{\"container_version\":2,\"terrainGenerationRevision\":1,"
-                      "\"authorityRulesRevision\":19,\"seed\":\"1337\","
+                      "\"authorityRulesRevision\":20,\"seed\":\"1337\","
                       "\"seedConversionVersion\":1,"
                       "\"resolvedSeed\":1338}"),
           std::string("{\"container_version\":2,\"terrainGenerationRevision\":1,"
-                      "\"authorityRulesRevision\":19,\"seed\":\"1337\","
+                      "\"authorityRulesRevision\":20,\"seed\":\"1337\","
                       "\"seedConversionVersion\":1,"
                       "\"resolvedSeed\":4294967296}")}) {
         SCOPED_TRACE(invalid);
@@ -5853,10 +5868,10 @@ TEST_F(WorldOpenRefusal, OwnerContinuationTransientSnapshotsRetainOwnersAndMetad
     for (const auto& compatible :
          {nlohmann::json{{"container_version", WorldSaveService::kContainerVersion},
                          {"terrainGenerationRevision", 1},
-                         {"authorityRulesRevision", 19}},
+                         {"authorityRulesRevision", 20}},
           nlohmann::json{{"container_version", WorldSaveService::kContainerVersion},
                          {"terrainGenerationRevision", 1},
-                         {"authorityRulesRevision", 19},
+                         {"authorityRulesRevision", 20},
                          {"seed", "1337"},
                          {"seedConversionVersion", world::kSeedConversionVersion},
                          {"resolvedSeed", 1337u},
@@ -6261,10 +6276,8 @@ TEST_P(CompleteSaveFailure, SiblingWriterFailureKeepsMetadataAndDirtyChunksPendi
     // before its destructor attempts a shutdown save.
     SiblingWriteFailure failure;
     ASSERT_NO_FATAL_FAILURE(failure.Arm(destination, energy_failure));
-    std::unique_ptr<RollbackProgressObservation> observation;
-    if (regions != 0)
-        observation = std::make_unique<RollbackProgressObservation>(
-            destination, old_chunks, old_plants, energy_failure, chunk);
+    auto observation = std::make_unique<RollbackProgressObservation>(
+        destination, old_chunks, old_plants, energy_failure, chunk);
     world::WorldStateSaveReport report;
     ASSERT_NO_FATAL_FAILURE(
         ExpectCompleteSaveFailure(save_path, session, runner, destination, report));
@@ -6275,23 +6288,12 @@ TEST_P(CompleteSaveFailure, SiblingWriterFailureKeepsMetadataAndDirtyChunksPendi
     EXPECT_TRUE(chunk->is_voxel_data_dirty());
     EXPECT_EQ(Read(destination / "world_info.json"), old_metadata);
     EXPECT_EQ(Read(WorldSaveService::active_regions_path(destination)), old_ledger);
-    if (regions != 0) {
-        ASSERT_NE(observation, nullptr);
-        EXPECT_TRUE(observation->observed);
-        EXPECT_EQ(chunk->voxel_revision(), observation->voxel_revision);
-        EXPECT_EQ(chunk->water_revision(), observation->water_revision);
-        EXPECT_EQ(DiskBytes(destination), committed_tree);
-        EXPECT_EQ(Read(WorldSaveService::region_file_path(destination, 0, 0)), old_chunks);
-        EXPECT_EQ(Read(WorldSaveService::plant_entities_path(destination)), old_plants);
-    } else {
-        // Ordinary unindexed saves retain durable partial progress after sibling failure.
-        EXPECT_NE(Read(WorldSaveService::region_file_path(destination, 0, 0)), old_chunks);
-        if (energy_failure) {
-            EXPECT_NE(Read(WorldSaveService::plant_entities_path(destination)), old_plants);
-        } else {
-            EXPECT_EQ(Read(WorldSaveService::plant_entities_path(destination)), old_plants);
-        }
-    }
+    EXPECT_TRUE(observation->observed);
+    EXPECT_EQ(chunk->voxel_revision(), observation->voxel_revision);
+    EXPECT_EQ(chunk->water_revision(), observation->water_revision);
+    EXPECT_EQ(DiskBytes(destination), committed_tree);
+    EXPECT_EQ(Read(WorldSaveService::region_file_path(destination, 0, 0)), old_chunks);
+    EXPECT_EQ(Read(WorldSaveService::plant_entities_path(destination)), old_plants);
     EXPECT_EQ(Read(destination / "aether_state.efs"), old_energy);
     observation.reset();
     EXPECT_TRUE(WorldSaveService::validate_save(destination));
@@ -6394,13 +6396,15 @@ TEST_F(WorldOpenRefusal, IndexedFlagOffFinalMetadataFailureRollsBackEnergyAndEmp
         EXPECT_TRUE(WorldSaveService::validate_save(destination));
         ASSERT_TRUE(session->SaveWorld());
         EXPECT_FALSE(chunk->is_voxel_data_dirty());
-        EXPECT_FALSE(fs::exists(WorldSaveService::plant_entities_path(destination)));
+        EXPECT_TRUE(nlohmann::json::parse(Read(WorldSaveService::plant_entities_path(destination)))
+                        .at("entities")
+                        .empty());
         EXPECT_EQ(fs::exists(destination / "aether_state.efs"), !remove_energy);
         runner.Shutdown();
     }
 }
 
-TEST_F(WorldOpenRefusal, IndexedEmptyPlantRemovalPreservesSubstitutedOccupantAndJournal) {
+TEST_F(WorldOpenRefusal, IndexedEmptyPlantReplacementPreservesSubstitutedOccupantAndJournal) {
     for (const bool regions : {false, true}) {
         SCOPED_TRACE(regions);
         const auto config = SnapshotRunnerConfig(RootString(), regions);
@@ -6421,9 +6425,11 @@ TEST_F(WorldOpenRefusal, IndexedEmptyPlantRemovalPreservesSubstitutedOccupantAnd
         const auto displaced = root / (std::string("owned-plant-") + suffix);
         const auto foreign = root / (std::string("foreign-plant-") + suffix);
         SiblingWriteFailure substitution;
-        substitution.ArmPlantRemoval(destination, displaced);
+        substitution.ArmEmptyPlantReplacement(destination, displaced);
         std::vector<std::string> errors;
-        EXPECT_FALSE(WorldSaveService::save_plant_entities({}, destination, &errors));
+        Luminumbra::Ecs::EntityRegistrySnapshot empty;
+        empty.next_id = session->GetActiveRegionLedger().next_persistent_id();
+        EXPECT_FALSE(WorldSaveService::save_plant_entities(empty, destination, &errors));
         EXPECT_TRUE(substitution.reached());
         substitution.Reset();
         EXPECT_FALSE(errors.empty());
@@ -6740,7 +6746,7 @@ void WorldOpenRefusal::CheckLegacyFullSnapshotRefusalAndRecovery() {
     ASSERT_FALSE(fs::exists(ledger_path));
     ASSERT_FALSE(fs::exists(ledger_owner));
     const auto ledger_bytes = world::ActiveRegionLedger{}.encode();
-    ASSERT_NO_FATAL_FAILURE(Write(ledger_path, ledger_bytes));
+    ASSERT_TRUE(WriteIndexedSingleton(save, "chunks/region/active-regions.arl", ledger_bytes));
     fs::create_hard_link(ledger_path, ledger_owner);
     ASSERT_TRUE(fs::equivalent(ledger_path, ledger_owner));
     ASSERT_EQ(fs::hard_link_count(ledger_path), 2u);
@@ -6768,9 +6774,13 @@ void WorldOpenRefusal::CheckLegacyFullSnapshotRefusalAndRecovery() {
     ASSERT_TRUE(fs::remove(ledger_path));
     ASSERT_EQ(fs::hard_link_count(ledger_owner), 1u);
     ASSERT_TRUE(fs::remove(ledger_owner));
+    ASSERT_NO_FATAL_FAILURE(Write(Persistence::snapshot_index_path(save),
+                                  before_fault.at(Persistence::kSnapshotIndexRelativePath)));
     EXPECT_EQ(DiskBytes(save), before_fault);
     ASSERT_TRUE(runner.Session()->SaveWorld());
-    EXPECT_EQ(DiskBytes(save), before_fault);
+    auto expected_retry = before_fault;
+    ASSERT_TRUE(Luminumbra::Test::AdvanceSnapshotGeneration(expected_retry));
+    EXPECT_EQ(DiskBytes(save), expected_retry);
     EXPECT_EQ(runner.Session()->GetWorldSystem(), world_system);
     EXPECT_EQ(world_system->snapshot_streamed_chunks(), streamed);
     EXPECT_EQ(runner.StreamedChunkCount(), chunks);
@@ -6796,7 +6806,7 @@ TEST_F(WorldOpenRefusal, LegacyFullSnapshotCallbackSucceedsAndMetadataFailureRef
 TEST_F(WorldOpenRefusal, LegacyExplicitSessionSnapshotsKeepLargeKeylessMetadata) {
     auto metadata = nlohmann::json::parse(Read(save / "world_info.json"));
     metadata["extension"] = std::string(std::size_t{1024} * 1024, 'x');
-    Write(save / "world_info.json", metadata.dump());
+    ASSERT_TRUE(WriteIndexedSingleton(save, "world_info.json", metadata.dump()));
     GameSession session;
     session.SetRootPath(RootString());
     session.SetJobSystem(&jobs);
@@ -6812,7 +6822,7 @@ TEST_F(WorldOpenRefusal, LegacyExplicitSessionSnapshotsKeepLargeKeylessMetadata)
 TEST_F(WorldOpenRefusal, LegacyExplicitSessionSnapshotsKeepLargeExtensions) {
     auto metadata = nlohmann::json::parse(Read(save / "world_info.json"));
     metadata["extension"] = std::string(std::size_t{1024} * 1024, 'x');
-    Write(save / "world_info.json", metadata.dump());
+    ASSERT_TRUE(WriteIndexedSingleton(save, "world_info.json", metadata.dump()));
     GameSession session;
     session.SetRootPath(RootString());
     session.SetJobSystem(&jobs);
@@ -7147,7 +7157,7 @@ TEST_F(WorldOpenRefusal, AllEnergyOpenPathsRefuseWithoutAdoptingOrWriting) {
         too_many_pages += "P " + std::to_string(page) + " 0 0:1\n";
     for (const auto& invalid :
          {std::string("EFS1 17 8\n"), too_many_pages, std::string("EFS1 2 8\nP 0 0 0:1junk\n")}) {
-        Write(save / "aether_state.efs", invalid);
+        ASSERT_TRUE(WriteIndexedSingleton(save, "aether_state.efs", invalid));
         const auto before = DiskBytes(root);
         EXPECT_FALSE(session.LoadWorld("fixture"));
         pending.ExpectUnchanged(session, *chunk);
@@ -7160,7 +7170,7 @@ TEST_F(WorldOpenRefusal, AllEnergyOpenPathsRefuseWithoutAdoptingOrWriting) {
         EXPECT_EQ(session.GetLastLoadedChunkCount(), loaded_count);
         EXPECT_EQ(DiskBytes(root), before);
     }
-    Write(save / "aether_state.efs", "EFS1 16 8\nP 0 0 4095:65535\n");
+    ASSERT_TRUE(WriteIndexedSingleton(save, "aether_state.efs", "EFS1 16 8\nP 0 0 4095:65535\n"));
     EXPECT_TRUE(session.LoadWorldStateFrom(save)) << session.GetWorldOpenError();
     EXPECT_EQ(session.GetEnergyFieldState()->channels(), 16);
 }
@@ -7313,7 +7323,7 @@ TEST_F(WorldOpenRefusal, EmbeddedPresetDepthBoundaryPrecedesCatalogAndSessionPar
     auto metadata = nlohmann::json::parse(Read(destination / "world_info.json"));
     metadata["presetIdentity"] = Persistence::StableChecksum(preset.dump());
     Write(preset_path, preset.dump());
-    Write(destination / "world_info.json", metadata.dump());
+    ASSERT_TRUE(WriteIndexedSingleton(destination, "world_info.json", metadata.dump()));
     EXPECT_TRUE(Persistence::InspectSavedWorld(root, id).error.empty());
     preset["extension"] = nlohmann::json::array({std::move(extension)});
     Write(preset_path, preset.dump());
@@ -7392,7 +7402,7 @@ TEST_F(WorldOpenRefusal, ExactCompactPresetLoadsAndSavesWithoutReplacementButRef
     Write(destination / "preset.json", canonical);
     auto metadata = nlohmann::json::parse(Read(destination / "world_info.json"));
     metadata["presetIdentity"] = Persistence::StableChecksum(canonical);
-    Write(destination / "world_info.json", metadata.dump());
+    ASSERT_TRUE(WriteIndexedSingleton(destination, "world_info.json", metadata.dump()));
     ASSERT_TRUE(session.LoadWorld(id)) << session.GetWorldOpenError();
     ASSERT_TRUE(session.SaveWorldState());
     ASSERT_TRUE(session.SaveWorld());
@@ -7418,7 +7428,7 @@ TEST_F(WorldOpenRefusal, ExactCompactPresetLoadsAndSavesWithoutReplacementButRef
     ASSERT_GT(expanded_canonical.size(), Persistence::SavedInputLimits::kPresetBytes);
     Write(destination / "preset.json", encoded);
     metadata["presetIdentity"] = Persistence::StableChecksum(expanded_canonical);
-    Write(destination / "world_info.json", metadata.dump());
+    ASSERT_TRUE(WriteIndexedSingleton(destination, "world_info.json", metadata.dump()));
     ASSERT_TRUE(session.LoadWorld(id)) << session.GetWorldOpenError();
     ASSERT_TRUE(session.SaveWorld());
     EXPECT_EQ(Read(destination / "preset.json"), encoded);
@@ -7459,12 +7469,12 @@ TEST_F(WorldOpenRefusal, CatalogSharesWriterMetadataLimitAndTextLimitsAreInclusi
     ASSERT_TRUE(WorldSaveService::save_metadata(bytes, save));
     EXPECT_TRUE(Persistence::InspectSavedWorld(root, "fixture").error.empty());
     bytes += ' ';
-    Write(save / "world_info.json", bytes);
+    ASSERT_TRUE(WriteIndexedSingleton(save, "world_info.json", bytes));
     EXPECT_FALSE(Persistence::InspectSavedWorld(root, "fixture").error.empty());
     for (const auto* key : {"name", "seed"}) {
         metadata = original;
         metadata[key] = std::string(Persistence::SavedInputLimits::kWorldNameBytes + 1, 'x');
-        Write(save / "world_info.json", metadata.dump());
+        ASSERT_TRUE(WriteIndexedSingleton(save, "world_info.json", metadata.dump()));
         EXPECT_FALSE(Persistence::InspectSavedWorld(root, "fixture").error.empty());
     }
 }
@@ -7512,7 +7522,7 @@ TEST_F(WorldOpenRefusal, OwnerContinuationTransientSnapshotRetainsWeatherSchedul
     }
     auto original = nlohmann::json::parse(Read(save / "world_info.json"));
     original["extension"] = {"retained"};
-    Write(save / "world_info.json", original.dump());
+    ASSERT_TRUE(WriteIndexedSingleton(save, "world_info.json", original.dump()));
     ASSERT_TRUE(source.SaveWorldStateTo(save, nullptr, true));
     const auto written = nlohmann::json::parse(Read(save / "world_info.json"));
     EXPECT_EQ(written.at("name"), original.at("name"));
@@ -7894,7 +7904,7 @@ TEST_F(WorldOpenRefusal, ClockAmbientAnchorsRefuseOutOfDomainCoordinatesBeforeAd
     const auto input = root / "ambient-input";
     nlohmann::json metadata = {{"container_version", WorldSaveService::kContainerVersion},
                                {"terrainGenerationRevision", 1},
-                               {"authorityRulesRevision", 19},
+                               {"authorityRulesRevision", 20},
                                {"seed", "1337"}};
     world::WorldClock(4).write_metadata(metadata);
     GameSession live;
@@ -7974,7 +7984,7 @@ TEST_F(WorldOpenRefusal, ScheduledCalendarRequiresNonzeroSimulationClockAtAdmiss
     ASSERT_TRUE(WorldSaveService::admit_metadata_bytes(metadata.dump()));
     metadata.erase("simulationTick");
     ASSERT_TRUE(metadata.contains("calendar"));
-    Write(save / "world_info.json", metadata.dump());
+    ASSERT_TRUE(WriteIndexedSingleton(save, "world_info.json", metadata.dump()));
     const auto disk = DiskBytes(root);
     auto retained = std::make_shared<const WeatherScript>(ShortWeatherScript());
     const auto original = retained;
@@ -8000,7 +8010,7 @@ TEST_F(WorldOpenRefusal, ScheduleAdmissionIsAtomicAcrossReadersAndWriters) {
     const auto script = ShortWeatherScript();
     const nlohmann::json valid = {{"container_version", P::kScheduledWeatherMetadataVersion},
                                   {"terrainGenerationRevision", 1},
-                                  {"authorityRulesRevision", 19},
+                                  {"authorityRulesRevision", 20},
                                   {"weatherSchedule", script.canonical_bytes()},
                                   {"weatherScheduleTick", 4},
                                   {"weatherScheduleAnchor", {0.0f, 0.0f, 0.0f}}};
@@ -8354,12 +8364,13 @@ TEST_F(WorldOpenRefusal, ScheduleClockWithoutCalendarDoesNotRewindAnExistingLedg
     const auto script = ShortWeatherScript();
     const nlohmann::json metadata = {{"container_version", P::kScheduledWeatherMetadataVersion},
                                      {"terrainGenerationRevision", 1},
-                                     {"authorityRulesRevision", 19},
+                                     {"authorityRulesRevision", 20},
                                      {"weatherSchedule", script.canonical_bytes()},
                                      {"weatherScheduleTick", 4},
                                      {"weatherScheduleAnchor", {0.0f, 0.0f, 0.0f}}};
     Write(input / "world_info.json", metadata.dump());
     Write(WorldSaveService::active_regions_path(input), world::ActiveRegionLedger{}.encode());
+    ASSERT_TRUE(Luminumbra::Test::PublishIndexedSave(input, [] { return true; }));
     for (const bool prepared : {false, true}) {
         GameSession target;
         target.SetRootPath(RootString());
@@ -8627,7 +8638,7 @@ TEST_F(WorldOpenRefusal, ScheduledMetadataRoundTripsBothClockBackendsAndLegacyBy
         }
     }
     const std::string legacy = "{\"container_version\":2,\"terrainGenerationRevision\":1,"
-                               "\"authorityRulesRevision\":19,\"extension\":\"retained\"}\n";
+                               "\"authorityRulesRevision\":20,\"extension\":\"retained\"}\n";
     const auto output = root / "legacy-metadata";
     fs::create_directories(output);
     ASSERT_TRUE(WorldSaveService::save_metadata(legacy, output));
@@ -8640,7 +8651,7 @@ TEST_F(WorldOpenRefusal, ScheduledMetadataRoundTripsBothClockBackendsAndLegacyBy
     const nlohmann::json indexed_metadata = {
         {"container_version", WorldSaveService::kIndexedMetadataVersion},
         {"terrainGenerationRevision", 1},
-        {"authorityRulesRevision", 19},
+        {"authorityRulesRevision", 20},
         {"snapshotFormat", 1},
         {"extension", "retained"}};
     const auto indexed_bytes = indexed_metadata.dump(4) + "\n";
@@ -9045,7 +9056,7 @@ TEST_F(WorldOpenRefusal, OwnerContinuationExtensionRefusalsPreserveAllAdoptionPa
         SCOPED_TRACE(value.dump());
         auto input = metadata;
         input["owner_continuation"] = value.dump();
-        Write(save / "world_info.json", input.dump());
+        ASSERT_TRUE(WriteIndexedSingleton(save, "world_info.json", input.dump()));
         const auto disk = DiskBytes(root);
         EXPECT_FALSE(source.LoadWorld("fixture"));
         if (value.at("version") == 1u) {
@@ -9063,7 +9074,7 @@ TEST_F(WorldOpenRefusal, OwnerContinuationExtensionRefusalsPreserveAllAdoptionPa
         EXPECT_TRUE(source.GetRegistry().valid(sentinel));
         EXPECT_EQ(DiskBytes(root), disk);
     }
-    Write(save / "world_info.json", metadata.dump());
+    ASSERT_TRUE(WriteIndexedSingleton(save, "world_info.json", metadata.dump()));
 }
 
 TEST_F(WorldOpenRefusal, PartialOwnerResidentPayloadRefusesBeforeWritingAndAdoption) {
@@ -9094,16 +9105,8 @@ TEST_F(WorldOpenRefusal, PartialOwnerResidentPayloadRefusesBeforeWritingAndAdopt
                 static_cast<std::size_t>(CHUNK_SIZE_X + 1) * (CHUNK_SIZE_Z + 1), 8);
         }
         ASSERT_TRUE(source.SaveWorldStateTo(save, nullptr, true));
-        auto metadata = nlohmann::json::parse(Read(save / "world_info.json"));
         const auto damaged = root / (partial_sdf ? "partial-sdf-owner" : "partial-height-owner");
-        // Use an unindexed legacy container with the valid v2 reference. A stale
-        // index must not hide the partial-payload branch behind a checksum refusal,
-        // so drop the indexed-snapshot markers the source save wrote.
-        metadata.erase("snapshotFormat");
-        if (metadata.at("container_version") == WorldSaveService::kIndexedMetadataVersion) {
-            metadata["container_version"] = WorldSaveService::kContainerVersion;
-        }
-        Write(damaged / "world_info.json", metadata.dump());
+        fs::copy(save, damaged, fs::copy_options::recursive);
         if (partial_sdf) {
             chunk->sdf_data = {1};
         } else {
@@ -9111,9 +9114,19 @@ TEST_F(WorldOpenRefusal, PartialOwnerResidentPayloadRefusesBeforeWritingAndAdopt
         }
         WorldStreamingState partial;
         ASSERT_TRUE(partial.insert_chunk(chunk));
-        // A partial heightmap is a legacy payload; SDF admission already rejects a
-        // partial lattice in the shared decoder. Both must preserve the live session.
-        ASSERT_TRUE(WorldSaveService{}.save_world(partial, damaged));
+        // The indexed writer admits legacy heightmaps. Its SDF validation
+        // runs before digest comparison, so inject that defect after publication.
+        if (partial_sdf) {
+            const auto encoded = root / "bad-owner-sdf";
+            ASSERT_TRUE(WorldSaveService{}.save_world(partial, encoded));
+            int rx = 0, rz = 0;
+            WorldSaveService::region_coords_for_chunk(chunk->get_coords(), rx, rz);
+            fs::copy_file(WorldSaveService::region_file_path(encoded, rx, rz),
+                          WorldSaveService::region_file_path(damaged, rx, rz),
+                          fs::copy_options::overwrite_existing);
+        } else {
+            ASSERT_TRUE(WorldSaveService{}.save_world(partial, damaged));
+        }
         const auto* world = source.GetWorldSystem();
         const auto* physics = source.GetPhysicsSystem();
         const auto revision = source.WorldRevision();

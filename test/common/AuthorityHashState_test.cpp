@@ -103,8 +103,12 @@ TEST_F(AuthorityHashStateTest, RegionalPlantGenomeUsesPersistentIdentity) {
     (void)second.GetRegistry().create();
     ASSERT_NE(add(second), plant);
     ASSERT_EQ(Hash(first), Hash(second));
+    // Distinct registry handles must not change the identity-ordered plant projection.
+    ASSERT_EQ(first.ComputePlantSubHash(), second.ComputePlantSubHash());
     first.GetRegistry().get<C::PlantGenomeComponent>(plant).genes[0] = 0.25f;
-    EXPECT_EQ(first.ComputePlantSubHash(), second.ComputePlantSubHash());
+    // The indexed plant projection is a complete checkpoint, so a gene edit moves both the
+    // plant sub-hash and the composite hash.
+    EXPECT_NE(first.ComputePlantSubHash(), second.ComputePlantSubHash());
     EXPECT_NE(Hash(first), Hash(second));
 }
 

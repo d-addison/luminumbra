@@ -798,8 +798,10 @@ class RegionAuthorityWiring(unittest.TestCase):
         dispatch = function(session, "struct GameSession::EcologySchedule {")
         self.assertIn("m_ecologySchedule->RunPlantEcology(", tick)
         self.assertIn("EcologySchedule::SpreadFire(", tick)
+        crop = function(session, "static void RunCropLifecycle(GameSession& session,")
+        self.assertIn("fol::RunCropLifecycleRegional(", crop)
         self.assertLess(tick.index("m_ecologySchedule->RunPlantEcology("),
-                        tick.index("RunCropLifecycleRegional("))
+                        tick.index("FoliageStep::RunCropLifecycle("))
         self.assertLess(tick.index("EcologySchedule::SpreadFire("),
                         tick.index("RunWildlifeFoliageOnTick<true>("))
         for consumer in ("RunRegionalPlantGrowthOnTick", "RunPollinationRegional",
@@ -808,7 +810,7 @@ class RegionAuthorityWiring(unittest.TestCase):
                          "RunLifespanOnTick<true>", "RunHerdAlarmOnTick",
                          "RunDecompositionStage", "RunCircadianOnTick", "RunTerritoryOnTick",
                          "RunPredatorPackOnTick", "RunMigrationOnTick"):
-            self.assertIn(consumer, tick + dispatch)
+            self.assertIn(consumer, tick + dispatch + crop)
         for consumer in ("RunHerdAlarmOnTick", "RunDecompositionStage"):
             self.assertRegex(tick, rf"(?s){consumer}\([^;]*,\s*elapsed_consumers\);")
         for consumer in ("RunCircadianOnTick", "RunTerritoryOnTick",
@@ -2430,8 +2432,8 @@ class SimulationHostWiring(unittest.TestCase):
         for token in (".simulation_host_integration = true", "s->SetActiveRegionsEnabled(false)",
                       "expected.SetHostSimulationAnchors(ignored)",
                       "expected.PrepareSimulationCollisions(1)", "ExpectSameWorldHash(session, expected)",
-                      "expected.SaveWorldStateTo(profile_save)", "EXPECT_EQ(profile_files, 2u)",
-                      "ReadClockTestFile(fixture / entry.path().filename())"):
+                      "expected.SaveWorldStateTo(profile_save)", "EXPECT_EQ(profile_files, 4u)",
+                      "ExpectedRegionMember(fixture, entry.path().filename())"):
             self.assertIn(token, golden)
 
     def test_native_host_regressions_are_registered_and_nonvacuous(self):

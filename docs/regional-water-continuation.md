@@ -2,7 +2,7 @@
 
 Enabled `sim.active_regions` configurations select elapsed foliage consumers,
 fixed-tick regional water and shared simulation-host integration in production.
-Clients, servers and replays use the same profile under authority revision 19 with active regions and 17 otherwise.
+Clients, servers and replays use the same profile under authority revision 20 with active regions and 18 otherwise.
 Native qualification remains pending for v0.3.2 (in preparation).
 
 ## Planning and execution
@@ -157,6 +157,11 @@ scheduler advance in binary64 with a deterministic dither, so slow game-hour sto
 drifting at large world coordinates. Revision-18 enabled recordings (`c77b015c7d1db61a`)
 and revision-17 enabled identities (`76ed4b4f10779f45`) fail admission.
 
+Revision 20 (issue #629) adds stable plant persistence in both region modes (revision 18
+without active regions) and leaves water scheduling unchanged. Revision-19 enabled
+recordings (`817f21186553d7c7`) and revision-17 off identities
+(`55226f4e073e8f0c`) fail admission.
+
 Revision 11 (issue #1514) replaces the regional weather producer with slow,
 spatially coherent lattice noise and gates Snow on the cold season; page bytes keep their
 format. Revision 10 (issue #1331) applies in both region modes. Crop births
@@ -166,7 +171,7 @@ can cross the infection threshold again while retaining acquired resistance.
 Legacy one-tick and elapsed consumers share these rules. The canonical configuration
 hash retains ASCII `regional-cadence:v1:` after the calendar only for enabled
 active regions. Enabled defaults identify as `817f21186553d7c7`. Off defaults
-identify as `55226f4e073e8f0c`. Earlier enabled identities `342142f30fc7d753`,
+identify as `da1805258fa4487b`. Earlier enabled identities `342142f30fc7d753`,
 `458db7209241a996`, `d927d41f80a63381`, `8f3c209a22e1ba6c`, `b371f110a92c82ef`, `a281d995a5f63702`,
 `c1cfd4e42aa58f8d`, `bf48b15682a969bd` and `45664f7615d96904`, and off revision-8 identity
 `bafe22eabc5fc385`, refuse peer and replay admission before advancement. Existing
