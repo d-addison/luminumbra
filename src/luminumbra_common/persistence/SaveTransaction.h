@@ -137,7 +137,8 @@ std::filesystem::path journal_directory(const std::filesystem::path& save_dir);
 
 // Allow-list for relative member paths: world_info.json, aether_state.efs and
 // chunks/region/{world-manifest.json, plant-entities.json, plant-identities.json,
-// ground-objects.json, creature-entities.json, field-pages.fpg, active-regions.arl,
+// ground-objects.json, creature-entities.json, container-state.ctn, field-pages.fpg,
+// active-regions.arl,
 // r.<int>.<int>.lmr}. Rejects empty, absolute, drive/UNC, backslash and any ".." component.
 // snapshot.json itself is not a member.
 bool member_path_allowed(std::string_view relative_path);

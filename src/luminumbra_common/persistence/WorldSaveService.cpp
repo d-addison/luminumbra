@@ -7,6 +7,7 @@
 #include "ReplacementOutputFile.h"
 #include "WorldSaveEncoding.h"
 #include "ai/CreaturePersistence.h"
+#include "containers/ContainerPersistence.h"
 #include "core/Profiler.h"
 #include "systems/WeatherSystem.h"
 #include "world/FarVolumeMemory.h"
@@ -4212,6 +4213,7 @@ WorldPersistenceInventory ReadWorldPersistenceInventory(const std::filesystem::p
             entry_path == WorldSaveService::plant_entities_path(save_dir) ||
             entry_path == WorldSaveService::plant_identities_path(save_dir) ||
             entry_path == save_dir / luminumbra::ai::kCreaturePath ||
+            entry_path == save_dir / Luminumbra::Containers::kContainerStatePath ||
             entry_path == WorldSaveService::ground_objects_path(save_dir) ||
             entry_path == WorldSaveService::field_pages_path(save_dir) ||
             entry_path == WorldSaveService::active_regions_path(save_dir)) {
@@ -4825,6 +4827,7 @@ std::string VerifySnapshotIndex(const std::filesystem::path& save_dir,
                                               "chunks/region/plant-identities.json",
                                               "chunks/region/ground-objects.json",
                                               luminumbra::ai::kCreaturePath,
+                                              Luminumbra::Containers::kContainerStatePath,
                                               "chunks/region/field-pages.fpg",
                                               "chunks/region/active-regions.arl"};
     std::set<std::string> listed;
@@ -8425,6 +8428,8 @@ bool WorldSaveService::member_digest_cancellable(const std::filesystem::path& sa
             maximum = SavedInputLimits::kPlantFileBytes;
         else if (relative == luminumbra::ai::kCreaturePath)
             maximum = luminumbra::ai::kMaxStampedCreatureBytes;
+        else if (relative == Luminumbra::Containers::kContainerStatePath)
+            maximum = Luminumbra::Containers::kMaxPersistedBytes;
         else if (relative == "chunks/region/ground-objects.json")
             maximum = world::GroundObjectStore::kMaxFileBytes;
         else if (relative == world::FieldPageState::kRelativePath)
@@ -8508,6 +8513,11 @@ bool WorldSaveService::member_digest_cancellable(const std::filesystem::path& sa
                 error = "Corrupt creature authority: empty creature member.";
                 return false;
             }
+        } else if (relative == Luminumbra::Containers::kContainerStatePath) {
+            // Framing only: records are validated against the session's definition and item
+            // tables when the world is opened, which the index digest cannot see.
+            if (!Luminumbra::Containers::ValidateContainerMemberFraming(member_bytes, error))
+                return false;
         } else if (relative == "chunks/region/ground-objects.json") {
             world::GroundObjectStore objects;
             const std::uint64_t no_id_limit = std::numeric_limits<std::uint64_t>::max();

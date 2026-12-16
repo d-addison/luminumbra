@@ -182,11 +182,15 @@ std::string CanonicalContainerState(const entt::registry& registry) {
     return SerializeContainerSnapshot(BuildContainerSnapshot(registry));
 }
 
-bool LoadContainerSnapshot(std::string_view bytes,
-                           const ContainerDefinitionTable& definitions,
-                           const ItemTraitsTable& items,
-                           ContainerSnapshot& out,
-                           std::string& error) {
+namespace {
+// Shared strict decoder. With null tables only the framing is checked (magic, bounds, checksum,
+// ordering, field ranges, no trailing bytes); with both tables the records are also validated
+// against their definitions and the item table.
+bool DecodeContainerSnapshot(std::string_view bytes,
+                             const ContainerDefinitionTable* definitions,
+                             const ItemTraitsTable* items,
+                             ContainerSnapshot& out,
+                             std::string& error) {
     const auto refuse = [&](const char* what) {
         error = std::string("container state: ") + what;
         return false;
@@ -250,17 +254,19 @@ bool LoadContainerSnapshot(std::string_view bytes,
                 return refuse("slot item id and count disagree");
             stack.count = static_cast<std::uint32_t>(stack_count);
         }
-        const auto* def = definitions.Find(c.definition_id);
-        if (def) {
-            // Limits and filters come from the definition, never from the save.
-            c.store.max_mass_g = def->max_mass_g;
-            c.store.max_volume_ml = def->max_volume_ml;
-            c.store.allowed_tags = def->allowed_tags;
-            c.store.denied_tags = def->denied_tags;
-        }
-        if (!ValidateRecord(record, definitions, items, error)) {
-            error = "container state: " + error;
-            return false;
+        if (definitions && items) {
+            const auto* def = definitions->Find(c.definition_id);
+            if (def) {
+                // Limits and filters come from the definition, never from the save.
+                c.store.max_mass_g = def->max_mass_g;
+                c.store.max_volume_ml = def->max_volume_ml;
+                c.store.allowed_tags = def->allowed_tags;
+                c.store.denied_tags = def->denied_tags;
+            }
+            if (!ValidateRecord(record, *definitions, *items, error)) {
+                error = "container state: " + error;
+                return false;
+            }
         }
         candidate.containers.push_back(std::move(record));
     }
@@ -269,6 +275,25 @@ bool LoadContainerSnapshot(std::string_view bytes,
     out = std::move(candidate);
     error.clear();
     return true;
+}
+} // namespace
+
+bool LoadContainerSnapshot(std::string_view bytes,
+                           const ContainerDefinitionTable& definitions,
+                           const ItemTraitsTable& items,
+                           ContainerSnapshot& out,
+                           std::string& error) {
+    return DecodeContainerSnapshot(bytes, &definitions, &items, out, error);
+}
+
+bool ValidateContainerMemberFraming(std::string_view bytes, std::string& error) {
+    if (bytes.empty()) {
+        // A present member is never empty: zero containers write no member at all.
+        error = "container state: empty member";
+        return false;
+    }
+    ContainerSnapshot ignored;
+    return DecodeContainerSnapshot(bytes, nullptr, nullptr, ignored, error);
 }
 
 bool WriteContainerStateMember(const std::filesystem::path& save_dir,
@@ -363,9 +388,29 @@ void ApplyContainerSnapshot(entt::registry& registry, const ContainerSnapshot& s
             restored.access_x_mm = existing->access_x_mm;
             restored.access_y_mm = existing->access_y_mm;
             restored.access_z_mm = existing->access_z_mm;
+            // A reload over a live container must look changed to clients that acked it.
+            restored.revision = existing->revision + 1;
         }
         registry.emplace_or_replace<ContainerComponent>(entity, std::move(restored));
     }
+}
+
+void ReplaceContainerSnapshot(entt::registry& registry, const ContainerSnapshot& snapshot) {
+    // The records are sorted by id, so membership is a binary search.
+    const auto kept = [&snapshot](std::uint64_t id) {
+        return std::binary_search(
+            snapshot.containers.begin(),
+            snapshot.containers.end(),
+            ContainerRecord{id, {}},
+            [](const ContainerRecord& a, const ContainerRecord& b) { return a.id < b.id; });
+    };
+    std::vector<entt::entity> stale;
+    const auto view = registry.view<const ContainerComponent, const SimulationIdentityComponent>();
+    for (const auto entity : view)
+        if (!kept(view.get<const SimulationIdentityComponent>(entity).id))
+            stale.push_back(entity);
+    registry.destroy(stale.begin(), stale.end());
+    ApplyContainerSnapshot(registry, snapshot);
 }
 
 } // namespace Luminumbra::Containers

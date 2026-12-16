@@ -36,6 +36,10 @@
 #include <string>
 #include <vector>
 
+namespace Luminumbra::Containers {
+struct ContainerTables;
+}
+
 namespace Luminumbra::World {
 class FarWorldAuthorityProducer;
 struct PlayerAvatar;
@@ -247,6 +251,8 @@ public:
         std::optional<std::uint32_t> owner_roster_count;
         bool owner_moving_anchor = false;
         bool owner_water_smoke = false;
+        // Definition and item tables the container member is validated against.
+        std::shared_ptr<const Containers::ContainerTables> container_tables;
     };
     struct WorldPreparation;
     WorldPreparationOptions CaptureWorldPreparationOptions() const;
@@ -676,6 +682,16 @@ public:
         return m_speciesTable.get();
     }
 
+    // Container definition and item tables. A save that carries container state refuses to load
+    // without them, and a save validates its containers against them when set. Install before
+    // opening a world; the tables are immutable once shared.
+    void SetContainerTables(std::shared_ptr<const Containers::ContainerTables> tables) {
+        m_containerTables = std::move(tables);
+    }
+    [[nodiscard]] const Containers::ContainerTables* GetContainerTables() const {
+        return m_containerTables.get();
+    }
+
     // Immutable admission, rates and limits for all regional creature consumers.
     [[nodiscard]] const luminumbra::ai::DistantPolicy* GetDistantPolicy() const {
         return m_distantPolicy.get();
@@ -992,6 +1008,9 @@ private:
     ActiveRegionLedger* CreatureRegionLedger(bool persistent) {
         return persistent ? &m_activeRegionLedger : nullptr;
     }
+    // Serializes container state for a save; `remove` marks a stale member to delete.
+    bool
+    PrepareContainerSave(const std::filesystem::path& save_dir, std::string& bytes, bool& remove);
     bool PrepareCreatureSave(const std::filesystem::path& save_dir,
                              const Ecs::EntityRegistrySnapshot& plants,
                              std::string& bytes,
@@ -1100,6 +1119,7 @@ private:
     // Only the forward declaration is needed for the header-only parsing registry.
     std::shared_ptr<const luminumbra::ai::CreatureSpeciesRegistry> m_speciesTable;
     std::shared_ptr<const luminumbra::ai::DistantPolicy> m_distantPolicy;
+    std::shared_ptr<const Containers::ContainerTables> m_containerTables;
     // Living-world substrate fields (lazily created when a participant first opts in, so a world
     // with none stays byte-identical). Anchored at the spawn point with a fixed grid extent.
     std::unique_ptr<luminumbra::foliage::SoilGrid> m_soilGrid;
