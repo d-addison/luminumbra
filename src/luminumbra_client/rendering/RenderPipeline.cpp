@@ -3332,6 +3332,7 @@ void RenderPipeline::render_frame(entt::registry& registry,
         sample->retired = m_chunk_geometry_pool.retired_count();
     }
     m_foliage_pass->begin_ground_frame();
+    m_plant_procgen_pass->begin_plant_frame();
 }
 
 FarReplayCamera RenderPipeline::replay_camera(const Camera& camera) const {

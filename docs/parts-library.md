@@ -54,6 +54,34 @@ up to 64 to the stereo mix. Contacts, footsteps, warnings and events take
 priority, then lower site IDs win ties. Other spatial calls use their handle
 as the ID. A displaced loop can resume when capacity returns.
 
+## Living plant variants
+
+The pinned `atlas-fixture-v1` shares `near.glb` and `far.glb` across scatter
+parts. Both describe distance levels. Blender still needs to supply **18
+silhouettes**, one grazed, one recovering and one healthy variant for each
+of the six species below. Keep the root fixed across bands and preserve a
+visible harvest cue on mature plants even when fully grazed. Reuse a single
+patch rustle across bands and distance levels.
+
+| Species | Fixture tint and rustle source |
+| --- | --- |
+| `frostberry` | `heath` |
+| `maize` | `reed` |
+| `moonpetal` | `flower` |
+| `oak` | `fern` |
+| `sungourd` | `scrub` |
+| `wheat` | `tuft` |
+
+Until those variants arrive, the client uses procedural stand-ins from
+`plant_visual` in `data/common/foliage/scatter_set.json`. Each
+`luminumbra.plant_visual.v1` row names a species and a cover profile.
+Its three scale factors apply to the plant's current growth stage. Standing
+biomass below 25% selects grazed, 25% to below 75% selects recovering, and
+75% or more selects healthy. Set `plant_visual.enabled` to `false` before
+world entry to compare against the original stage alone. Plants without
+grazing state always use their original stage. The renderer reconstructs
+the band from saved biomass where persistent plant identities are enabled.
+
 ## Fetch and test
 
 From the checkout with a configured release tree, run
