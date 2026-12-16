@@ -4430,6 +4430,10 @@ add_test(NAME StrictWarningRegexContract COMMAND "${Python3_EXECUTABLE}" -I -B
 add_test(NAME NamingConventionContract COMMAND "${Python3_EXECUTABLE}" -I -B
     ${CMAKE_SOURCE_DIR}/tools/ci/test_check_naming.py)
 set_tests_properties(NamingConventionContract PROPERTIES TIMEOUT 60)
+# Two headers that define one qualified type differently crash only at run time.
+add_test(NAME DuplicateTypeContract COMMAND "${Python3_EXECUTABLE}" -I -B
+    ${CMAKE_SOURCE_DIR}/tools/ci/test_check_duplicate_types.py)
+set_tests_properties(DuplicateTypeContract PROPERTIES TIMEOUT 60)
 add_test(NAME PythonFloorContract COMMAND "${Python3_EXECUTABLE}" -I -B
     ${CMAKE_SOURCE_DIR}/tools/ci/test_check_python_floor.py)
 set_tests_properties(PythonFloorContract PROPERTIES TIMEOUT 120)
