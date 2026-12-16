@@ -499,7 +499,7 @@ TEST_F(ContainerTest, ContainerWithoutArticulationOpensAndSettlesImmediatelyInOr
 }
 
 TEST_F(ContainerTest, EveryStateChangeEmitsFeedbackAndBumpsTheRevisionOnce) {
-    const auto revision_after = [&](const char* what, std::function<C::OpResult()> op) {
+    const auto revision_after = [&](const char* what, const std::function<C::OpResult()>& op) {
         const std::uint32_t before = chest.revision;
         (void)events.Drain();
         const C::OpResult result = op();
