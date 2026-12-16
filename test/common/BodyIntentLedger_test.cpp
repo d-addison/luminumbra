@@ -954,7 +954,9 @@ void OverflowNeverEvictsAcceptedEdges() {
     EXPECT_FALSE(ledger.resync_requested());
     const ResolvedTick third = Step(ledger, wait);
     // 17 and 18 are refused with a visible range and a resync; 1..16 all remain.
-    ASSERT_TRUE(third.overflow_range.has_value());
+    if (!third.overflow_range.has_value()) {
+        FAIL() << "the third tick must report the refused overflow range";
+    }
     EXPECT_EQ(third.overflow_range->first, 17u);
     EXPECT_EQ(third.overflow_range->last, 18u);
     EXPECT_TRUE(third.resync_requested);
@@ -1135,7 +1137,9 @@ void PressReleaseAndCancel() {
 void UnsupportedAndHostRefusedEdgesAreTerminal() {
     SCOPED_TRACE("refusals");
     VerbSupport support;
-    support.core_handling_mask = ~(1ull << VerbIndex(verbs::kHandling, verbs::kReload));
+    constexpr int kReloadIndex = VerbIndex(verbs::kHandling, verbs::kReload);
+    static_assert(kReloadIndex >= 0 && kReloadIndex < 64, "reload must have a dense verb index");
+    support.core_handling_mask = ~(1ull << static_cast<unsigned>(kReloadIndex));
     BodyStepHost host(kAvatar, support);
     host.legality = [](const LegalityQuery& q) {
         return q.queued.edge.verb == verbs::kStanceStep ? LegalityVerdict::Refuse(42)
