@@ -454,6 +454,8 @@ add_executable(common_tests
     common/SimulationTerrain_test.cpp
     # Body collision admission, stable geometry and frozen retry.
     physics/BodyCollisionAdmission_test.cpp
+    # Body sweeps and supported motion on analytic courses.
+    physics/BodySweepCourse_test.cpp
     common/KnobLayer_test.cpp
     common/LayerGraph_test.cpp
     common/WindFieldSystem_test.cpp

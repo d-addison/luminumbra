@@ -52,6 +52,7 @@ set(COMMON_SOURCES
     # Body state and intent ledger
     ${CMAKE_CURRENT_LIST_DIR}/body/BodyCodec.cpp
     ${CMAKE_CURRENT_LIST_DIR}/body/IntentLedger.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/body/BodySweep.cpp
 
     # Read-only content overlays
     ${CMAKE_CURRENT_LIST_DIR}/vfs/ContentVfs.cpp
