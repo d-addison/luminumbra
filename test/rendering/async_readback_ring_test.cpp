@@ -1,6 +1,5 @@
-// the async GPU readback ring contract, exercised against a
-// REAL headless GL context (HiddenGlContext, mirroring render_smoke_test.cpp). No
-// GL mocking: the ring's fence/persistent-map path runs on real GPU commands.
+// Exercise the ring on a hidden GL context. Copies and persistent mappings
+// are real. The reuse detector also injects busy and missing fences.
 //
 // The contract under test:
 //   * submit issues the GPU copy + a fence and returns immediately (never waits).
@@ -9,6 +8,8 @@
 //   * a stale (older) result stays available until its slot is reused.
 
 #include "luminumbra_client/rendering/AsyncReadbackRing.h"
+
+#include "luminumbra_client/rendering/rhi/gl/FrameBuffers.h"
 
 #define GLFW_INCLUDE_NONE
 #include <GLFW/glfw3.h>
@@ -83,6 +84,17 @@ GLuint make_source_ssbo(const std::vector<std::uint8_t>& bytes) {
 }
 
 using Luminumbra::Rendering::AsyncReadbackRing;
+using Luminumbra::Rendering::Rhi::Gl::BorrowedBuffer;
+
+bool poll_until_ready(AsyncReadbackRing& ring) {
+    const double deadline = glfwGetTime() + 5.0;
+    do {
+        if (ring.poll())
+            return true;
+        glfwPollEvents();
+    } while (glfwGetTime() < deadline);
+    return false;
+}
 
 TEST(AsyncReadbackRing, SubmitNonBlockingThenConsumeResult) {
     HiddenGlContext ctx;
@@ -109,7 +121,7 @@ TEST(AsyncReadbackRing, SubmitNonBlockingThenConsumeResult) {
 
     // Submit a readback. submit must return immediately (no blocking wait).
     ASSERT_TRUE(ring.begin());
-    ring.copy_region(src_ssbo, 0, 0, kN);
+    ring.copy_region(BorrowedBuffer(src_ssbo, kN).handle(), 0, 0, kN);
     ring.submit();
 
     // A NON-DESTRUCTIVE poll on the submit frame is non-blocking: it may report
@@ -118,9 +130,8 @@ TEST(AsyncReadbackRing, SubmitNonBlockingThenConsumeResult) {
     // (that would race the GPU). poll leaves the result for consume below.
     (void)ring.poll();
 
-    // Force GPU completion, then the result must be available with the right bytes.
-    glFinish();
-    EXPECT_TRUE(ring.poll()) << "after completion, poll() must report ready";
+    ASSERT_TRUE(poll_until_ready(ring));
+    EXPECT_TRUE(ring.poll()) << "poll must leave the completed slot available";
     p = nullptr;
     n = 0;
     ASSERT_TRUE(ring.consume(&p, &n)) << "completed readback must be consumable";
@@ -155,18 +166,18 @@ TEST(AsyncReadbackRing, SlotRotationDeliversNewestResult) {
 
     // First readback -> 0xAA.
     ASSERT_TRUE(ring.begin());
-    ring.copy_region(sa, 0, 0, kN);
+    ring.copy_region(BorrowedBuffer(sa, kN).handle(), 0, 0, kN);
     ring.submit(41);
-    glFinish();
+    ASSERT_TRUE(poll_until_ready(ring));
     ASSERT_TRUE(ring.consume(&p, &n, &tag));
     EXPECT_EQ(tag, 41u);
     EXPECT_EQ(static_cast<const std::uint8_t*>(p)[0], 0xAA);
 
     // Second readback into the NEXT slot -> 0xBB; consume returns the newer one.
     ASSERT_TRUE(ring.begin());
-    ring.copy_region(sb, 0, 0, kN);
+    ring.copy_region(BorrowedBuffer(sb, kN).handle(), 0, 0, kN);
     ring.submit(73);
-    glFinish();
+    ASSERT_TRUE(poll_until_ready(ring));
     ASSERT_TRUE(ring.consume(&p, &n, &tag));
     EXPECT_EQ(tag, 73u);
     EXPECT_EQ(static_cast<const std::uint8_t*>(p)[0], 0xBB)
@@ -216,14 +227,17 @@ TEST(AsyncReadbackRing, FoliageStyleTwoRegionReadback) {
     ASSERT_TRUE(ring.ensure(slot_bytes, 3));
     ASSERT_TRUE(ring.begin());
     // count: read draw_instance_count at byte offset 8 -> slot+0 (matches foliage).
-    ring.copy_region(count_ssbo, sizeof(std::uint32_t) * 2, 0, kCountBytes);
+    ring.copy_region(BorrowedBuffer(count_ssbo, sizeof(count_buf)).handle(),
+                     sizeof(std::uint32_t) * 2,
+                     0,
+                     kCountBytes);
     // blades: whole array -> slot + kCountBytes (matches foliage).
-    ring.copy_region(blade_ssbo,
+    ring.copy_region(BorrowedBuffer(blade_ssbo, blades.size() * sizeof(std::uint32_t)).handle(),
                      0,
                      static_cast<std::ptrdiff_t>(kCountBytes),
                      blades.size() * sizeof(std::uint32_t));
     ring.submit();
-    glFinish();
+    ASSERT_TRUE(poll_until_ready(ring));
 
     const void* slot = nullptr;
     std::size_t n = 0;
@@ -241,10 +255,7 @@ TEST(AsyncReadbackRing, FoliageStyleTwoRegionReadback) {
     glDeleteBuffers(1, &blade_ssbo);
 }
 
-// Exercises the NON-blocking poll path WITHOUT glFinish, so the
-// GL_SYNC_FLUSH_COMMANDS_BIT flush-on-poll (the fix for offscreen renders that
-// never SwapBuffers) is actually covered -- the other cases force completion with
-// glFinish and would mask a missing flush.
+// Offscreen renders never swap buffers. Polling must flush their commands.
 TEST(AsyncReadbackRing, PollProgressesWithoutExplicitFinish) {
     HiddenGlContext ctx;
     if (!ctx.ready()) {
@@ -257,22 +268,130 @@ TEST(AsyncReadbackRing, PollProgressesWithoutExplicitFinish) {
     AsyncReadbackRing ring;
     ASSERT_TRUE(ring.ensure(kN, 3));
     ASSERT_TRUE(ring.begin());
-    ring.copy_region(ssbo, 0, 0, kN);
+    ring.copy_region(BorrowedBuffer(ssbo, kN).handle(), 0, 0, kN);
     ring.submit();
 
-    // No glFinish: poll must eventually report ready purely via its own
-    // flush-on-wait. Bounded loop so a genuinely stuck fence fails instead of hangs.
-    bool ready = false;
-    for (int i = 0; i < 10000 && !ready; ++i) {
-        ready = ring.poll();
-    }
-    ASSERT_TRUE(ready) << "poll never completed without glFinish (flush bit missing?)";
+    ASSERT_TRUE(poll_until_ready(ring));
     const void* p = nullptr;
     std::size_t n = 0;
     ASSERT_TRUE(ring.consume(&p, &n));
     EXPECT_EQ(static_cast<const std::uint8_t*>(p)[0], 0x5Au);
 
     glDeleteBuffers(1, &ssbo);
+}
+
+GLenum APIENTRY NotReady(GLsync, GLbitfield, GLuint64 timeout) {
+    EXPECT_EQ(timeout, 0u);
+    return GL_TIMEOUT_EXPIRED;
+}
+
+GLsync APIENTRY NoFence(GLenum, GLbitfield) {
+    return nullptr;
+}
+
+void APIENTRY RejectFinish() {
+    ADD_FAILURE() << "Readback must not finish GPU work";
+}
+
+void APIENTRY RejectBufferRead(GLenum, GLintptr, GLsizeiptr, void*) {
+    ADD_FAILURE() << "Readback must use the completed mapping";
+}
+
+TEST(AsyncReadbackRing, BusyOrUnfencedSlotNeverAuthorizesReuse) {
+    HiddenGlContext ctx;
+    ASSERT_TRUE(ctx.ready()) << ctx.error();
+    struct RestoreEntries {
+        PFNGLFINISHPROC finish = glad_glFinish;
+        PFNGLGETBUFFERSUBDATAPROC read = glad_glGetBufferSubData;
+        PFNGLFENCESYNCPROC fence = glad_glFenceSync;
+        PFNGLCLIENTWAITSYNCPROC poll = glad_glClientWaitSync;
+        ~RestoreEntries() {
+            glad_glFinish = finish;
+            glad_glGetBufferSubData = read;
+            glad_glFenceSync = fence;
+            glad_glClientWaitSync = poll;
+        }
+    } driver;
+    glad_glFinish = RejectFinish;
+    glad_glGetBufferSubData = RejectBufferRead;
+    const std::vector<std::uint8_t> payload{31, 41, 59, 26};
+    GLuint source = make_source_ssbo(payload);
+    for (const bool missing : {false, true}) {
+        AsyncReadbackRing ring;
+        ASSERT_TRUE(ring.ensure(payload.size(), 2));
+        for (std::uint64_t tag = 1; tag <= 2; ++tag) {
+            ASSERT_TRUE(ring.begin());
+            ring.copy_region(BorrowedBuffer(source, payload.size()).handle(), 0, 0, payload.size());
+            if (missing)
+                glad_glFenceSync = NoFence;
+            ring.submit(tag);
+            glad_glFenceSync = driver.fence;
+        }
+        glad_glClientWaitSync = NotReady;
+        EXPECT_FALSE(ring.poll());
+        EXPECT_FALSE(ring.consume(nullptr, nullptr));
+        EXPECT_FALSE(ring.begin());
+        glad_glClientWaitSync = driver.poll;
+        if (missing)
+            continue;
+        const void* data = nullptr;
+        std::size_t bytes = 0;
+        std::uint64_t tag = 0;
+        const auto consume_tag = [&](std::uint64_t expected) {
+            const double deadline = glfwGetTime() + 5.0;
+            do {
+                if (ring.consume(&data, &bytes, &tag) && tag == expected)
+                    return true;
+                glfwPollEvents();
+            } while (glfwGetTime() < deadline);
+            return false;
+        };
+        ASSERT_TRUE(consume_tag(2));
+        ASSERT_TRUE(ring.begin());
+        ring.copy_region(BorrowedBuffer(source, payload.size()).handle(), 1, 0, payload.size() - 1);
+        ring.submit(3);
+        ASSERT_TRUE(consume_tag(3));
+        ASSERT_EQ(bytes, payload.size() - 1);
+        EXPECT_EQ(std::memcmp(data, payload.data() + 1, bytes), 0);
+        EXPECT_FALSE(ring.consume(nullptr, nullptr));
+    }
+    glDeleteBuffers(1, &source);
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+}
+
+TEST(AsyncReadbackRing, RetiredImportsAndInvalidRangesCannotPublishPartialCopies) {
+    HiddenGlContext ctx;
+    ASSERT_TRUE(ctx.ready()) << ctx.error();
+    GLuint source = make_source_ssbo({1, 2, 3, 4});
+    AsyncReadbackRing ring;
+    ASSERT_TRUE(ring.ensure(4));
+    const auto stale = BorrowedBuffer(source, 4).handle();
+    {
+        const BorrowedBuffer live(source, 4);
+        ASSERT_TRUE(ring.begin());
+        EXPECT_TRUE(ring.copy_region(live.handle(), 0, 0, 2));
+        EXPECT_FALSE(ring.copy_region(stale, 2, 2, 2));
+        ring.submit();
+        ASSERT_TRUE(ring.begin());
+        EXPECT_FALSE(ring.copy_region(live.handle(), 3, 0, 2));
+        ring.submit();
+        ASSERT_TRUE(ring.begin());
+        EXPECT_FALSE(ring.copy_region(live.handle(), 0, -1, 2));
+        ring.submit();
+    }
+    // Establish that even completed submissions remain invalid.
+    const auto fence = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+    ASSERT_NE(fence, nullptr);
+    const double deadline = glfwGetTime() + 5.0;
+    GLenum status = GL_TIMEOUT_EXPIRED;
+    while (status == GL_TIMEOUT_EXPIRED && glfwGetTime() < deadline)
+        status = glClientWaitSync(fence, GL_SYNC_FLUSH_COMMANDS_BIT, 0);
+    glDeleteSync(fence);
+    ASSERT_TRUE(status == GL_ALREADY_SIGNALED || status == GL_CONDITION_SATISFIED);
+    EXPECT_FALSE(ring.poll());
+    EXPECT_TRUE(glIsBuffer(source));
+    glDeleteBuffers(1, &source);
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
 }
 
 TEST(AsyncReadbackRing, EnsureIsIdempotent) {
@@ -355,15 +474,9 @@ TEST(AsyncReadbackRing, ExposureMeterKernelReducesConstantSceneNonBlocking) {
     AsyncReadbackRing ring;
     ASSERT_TRUE(ring.ensure(sizeof(float), 3));
     ASSERT_TRUE(ring.begin());
-    ring.copy_region(ssbo, 0, 0, sizeof(float));
-    ring.submit(); // returns immediately ()
-
-    // Bounded NON-blocking poll loop (no glFinish, no client waits).
-    bool ready = false;
-    for (int i = 0; i < 10000 && !ready; ++i) {
-        ready = ring.poll();
-    }
-    ASSERT_TRUE(ready) << "the metering readback never completed non-blockingly";
+    ring.copy_region(BorrowedBuffer(ssbo, sizeof(float)).handle(), 0, 0, sizeof(float));
+    ring.submit();
+    ASSERT_TRUE(poll_until_ready(ring));
     const void* p = nullptr;
     std::size_t n = 0;
     ASSERT_TRUE(ring.consume(&p, &n));

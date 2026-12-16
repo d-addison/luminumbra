@@ -1,0 +1,1 @@
+{"schema": 1, "selection": "0bad879669c87dcdf37dd8ab04e08f4f270ecfdb622674b41210557dcdf5759c", "reason": "The RHI steps 1-6 integration adds RHI sources and test registrations in CMake, which selects every client unit; the changed sources are covered by the per-file ratchet and clang-tidy jobs."}

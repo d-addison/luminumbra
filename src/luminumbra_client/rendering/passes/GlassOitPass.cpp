@@ -73,7 +73,7 @@ void GlassOitPass::build_accum_shader(const std::filesystem::path& root_path) {
     // Shader::Reload re-validates against it instead of adopting an unchecked layout.
     ExpectedLayout layout;
     layout.pass_name = "glass_oit";
-    layout.samplers = {{"u_opaqueScene", GL_SAMPLER_2D, -1}};
+    layout.samplers = {{"u_opaqueScene", SamplerType::Sampler2D, -1}};
     m_accum_rejection.clear();
     if (!m_accum_shader->ValidateLayout(layout) && m_accum_shader->IsValid()) {
         // Keep the reason: the deleted program leaves the roster, and the reload report
@@ -89,7 +89,8 @@ void GlassOitPass::build_resolve_shader(const std::filesystem::path& root_path) 
         (root_path / "res/shaders/glass_oit_resolve.frag").string().c_str());
     ExpectedLayout layout;
     layout.pass_name = "glass_oit_resolve";
-    layout.samplers = {{"u_accum", GL_SAMPLER_2D, -1}, {"u_reveal", GL_SAMPLER_2D, -1}};
+    layout.samplers = {{"u_accum", SamplerType::Sampler2D, -1},
+                       {"u_reveal", SamplerType::Sampler2D, -1}};
     m_resolve_rejection.clear();
     if (!m_resolve_shader->ValidateLayout(layout) && m_resolve_shader->IsValid()) {
         m_resolve_rejection = LayoutRejectionReason(*m_resolve_shader, layout);

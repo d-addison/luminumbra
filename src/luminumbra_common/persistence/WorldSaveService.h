@@ -35,6 +35,7 @@ struct EntityRegistrySnapshot;
 }
 
 namespace Luminumbra::Persistence {
+struct SimulationPendingState;
 
 // Admission shared by legacy migration, regional resolution and terrain-less reads.
 // Active grids must be complete; dormant grids may retain bounded integer truth.
@@ -135,12 +136,20 @@ struct AuthorityCaptureResult {
     std::optional<AuthorityHashCapture> capture;
 };
 
+// Settled region digests contain no global scheduling state. Only capture encodes
+// the cursor, so reusing the same owners cannot reuse a previous window.
+struct AuthorityRegionDigest {
+    world::RegionKey key;
+    std::uint64_t digest;
+};
+using AuthorityRegionDigests = std::vector<AuthorityRegionDigest>;
+
 // Owner-thread, settled inputs only. Refusal never returns a partially filled capture.
-// An absent regional projection selects the legacy streamed chunk slot.
+// Absent digests select the legacy streamed slot. An empty list is a regional world.
 [[nodiscard]] AuthorityCaptureResult
 CaptureAuthorityHashes(const WorldStreamingState& state,
                        std::optional<std::uint64_t> water_sim_cursor,
-                       const std::optional<std::string>& regional_projection = std::nullopt,
+                       const std::optional<AuthorityRegionDigests>& regional_digests = std::nullopt,
                        const std::string& entity_snapshot_json = {},
                        const AuthorityRuntimeHashes& runtime = {},
                        AuthorityCaptureParts parts = AuthorityCaptureParts::All,
@@ -945,7 +954,8 @@ public:
                     std::vector<IVec3>* authoritative_inventory = nullptr,
                     std::size_t* decoded_chunk_count = nullptr,
                     bool regional_water = false,
-                    luminumbra::ai::CreatureSnapshot* creatures = nullptr) const;
+                    luminumbra::ai::CreatureSnapshot* creatures = nullptr,
+                    SimulationPendingState* pending = nullptr) const;
 
     // Deterministic hash of the streaming state, reusing the persistence hash
     // machinery (fnv1a_64 over the canonical snapshot bytes). Format
@@ -980,7 +990,8 @@ private:
                          std::size_t* decoded_chunk_count,
                          bool catalog_only,
                          bool* payloads_verified = nullptr,
-                         luminumbra::ai::CreatureSnapshot* creatures = nullptr) const;
+                         luminumbra::ai::CreatureSnapshot* creatures = nullptr,
+                         SimulationPendingState* pending = nullptr) const;
 };
 
 } // namespace Luminumbra::Persistence

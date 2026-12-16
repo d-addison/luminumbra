@@ -5,6 +5,7 @@
 #include "RenderResourceHandles.h"
 #include "RenderResourceRegistry.h"
 #include "luminumbra/core/Types.h"
+#include "rhi/gl/LegacyResources.h"
 
 #include <cstddef>
 #include <glm/glm.hpp>
@@ -24,9 +25,6 @@ class SHIELD_WorldSystem;
 // typed resource handles via the registry) instead of `RenderPipeline&`. This is
 // the engine-owned seam: passes read what they declare from the context and write
 // to handles, with no access to RenderPipeline privates and no `friend`.
-//
-// It is also the seam 's RHI backend implements BEHIND: the handles here
-// are backend-agnostic; today they wrap GL names, later a Diligent backend.
 //
 // Minimal during the FinalBlit pilot and grown additively as each
 // pass converts; fields are added, never removed, so a converting pass only ever
@@ -95,21 +93,28 @@ struct RenderContext {
     // Typed resource access.
     RenderResourceRegistry* registry = nullptr;
 
-    // The lit-scene color source produced upstream (adopted into the registry as
-    // "lit_scene"). The FinalBlit pass reads this and resolves it to the target.
+    // Migrated passes use registry storage directly. External inputs are
+    // borrowed by the context builder for the same device.
+    Rhi::FullscreenInputs fullscreen{};
+    Rhi::FullscreenInputs fullscreen_inputs() const;
+    Rhi::TextureHandle sky_view{};
+    Rhi::TextureHandle transmittance{};
+
+    // Direct GL bindings for the remaining passes. FinalBlit resolves the
+    // registry's lighting target to the presentation target.
     FboHandle lit_scene{};
 
     // ---  field-union (grown additively per converted pass) ---
     // Group A: shared fullscreen-quad VAO (plain GL name, reused by every
     // fullscreen pass: Ssao, Aerial, GodRays, Taau, Skybox-overlay, Lighting, Water).
     u32 screen_quad_vao = 0;
-    // Group B: G-buffer attachment handles (adopted by name from the live G-buffer).
+    // Group B: G-buffer attachment bindings.
     TextureHandle gbuffer_position{};
     TextureHandle gbuffer_normal{};
     // SSAO quality selector (0 legacy, 1/2 GTAO, 3 half-res GTAO) <- m_ssao_quality.
     int ssao_quality = 0;
 
-    // Group B (remaining) — G-buffer attachment handles (adopt_texture/adopt_fbo by name).
+    // Group B (remaining) — G-buffer attachment bindings.
     TextureHandle gbuffer_albedo{};   // <- gbuffer().albedo_texture
     TextureHandle gbuffer_material{}; // <- gbuffer().material_texture
     TextureHandle gbuffer_depth{};    // D32F reversed-Z: near 1, cleared sky 0
