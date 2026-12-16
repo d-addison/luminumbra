@@ -1,5 +1,5 @@
 {
   "schema": 1,
-  "full_tree_inputs": "d877ba2ebfc6dc152210b64dffccb6dcc1be7dfc92635eb4c076555ad9cc558b",
+  "full_tree_inputs": "24f3754f1a348275f3885383037ebdc593961fe750920f34012545aa64cb315c",
   "reason": "Integration batch A combines sixteen reviewed pull requests; its CMake and shared header changes select the full tree. CI passed the first pairs in path order; the remaining 862 pairs were not analyzed under the strict flags. The merged tree builds without errors."
 }
