@@ -80,10 +80,10 @@ TEST(SimulationIdentityContract, AuthorityRulesChangeAdmissionInBothRegionModes)
         current.SetActiveRegionsEnabled(regions);
         const auto identity = current.SystemConfigIdentity();
         ASSERT_EQ(identity, regions ? "150e44861315f399" : "da1805258fa4487b");
-        // Revision 19 was regional-only; plant persistence is revision 20 in both modes
-        // (18 without active regions).
+        // Plant persistence is revision 20 in both modes (18 without active regions);
+        // the creature tier rules in revision 21 are regional-only.
         EXPECT_EQ(current.EffectiveIdentityValues().EffectiveAuthorityRulesRevision(),
-                  regions ? 20u : 18u);
+                  regions ? 21u : 18u);
         if (regions)
             for (const std::string previous : {"76ed4b4f10779f45", "c77b015c7d1db61a"})
                 ExpectPreviousAuthorityRulesRefused(identity, previous);

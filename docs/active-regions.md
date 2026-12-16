@@ -135,7 +135,7 @@ Ordinary unindexed flag-off saves retain their LMR1 bytes and partial-progress f
 
 Indexed metadata uses `container_version: 3` and `snapshotFormat: 1`; every indexed save includes a `luminumbra.persistence.world_manifest.v2` manifest, even without chunks or metadata.
 Either envelope witness requires the snapshot index; malformed, unreadable, oversized or future control files refuse admission.
-Both indexed and unindexed saves require [terrain generation revision 1](@ref terrain-generation-compatibility) and [authority rules revision 20](@ref simulation-authority-compatibility).
+Both indexed and unindexed saves require [terrain generation revision 1](@ref terrain-generation-compatibility) and [authority rules revision 21](@ref simulation-authority-compatibility).
 With both markers, metadata v2 and manifest v1 saves, including clock/ledger pairs, load read-only and upgrade on their first indexed save.
 LMR1 payload version 2 and the snapshot index schema remain unchanged; older readers refuse the new envelope.
 Previously stripped draft saves cannot be distinguished retroactively from valid legacy saves, and fingerprints do not authenticate history.
@@ -494,7 +494,7 @@ Snapshot publication follows complete record validation, preserves serialized in
 A terminal Hello refusal prevents later inputs, checkpoints, replay output and simulation ticks while draining received frames under the existing receive budgets.
 A connected peer with no Hello yet or a transient send refusal can retry, and a successfully sent Hello is not transmitted twice.
 
-Authority rules revision 20 (18 without active regions) rejects older peers and replays in both region modes and preserves the raw water-scheduler cursor binding.
+Authority rules revision 21 (18 without active regions) rejects older peers and replays in both region modes and preserves the raw water-scheduler cursor binding.
 Both world load entries restore that cursor, including empty and below-budget worlds whose later continuation can depend on its unnormalized value.
 
 ## Regional continuation compatibility
@@ -502,4 +502,4 @@ Both world load entries restore that cursor, including empty and below-budget wo
 The [regional continuation implementation](regional-water-continuation.md) retains bounded foliage pages, persistent plant identities, due growth, capped resume acknowledgement and conserving irrigation seam transfers.
 Enabled active regions select fixed-tick regional water in clients, servers and replays.
 The current transaction planner validates immutable inputs, funds preparation and seam reservations, and publishes only completed work without elapsed-time catch-up on restore.
-Revision 20 requires an authority marker in save metadata and manifests and retains existing hash bindings, payloads, replay, checkpoint, Hello and configuration layouts.
+Revision 21 requires an authority marker in save metadata and manifests and retains existing hash bindings, payloads, replay, checkpoint, Hello and configuration layouts.
