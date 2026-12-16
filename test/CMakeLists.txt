@@ -44,7 +44,8 @@ luminumbra_configure_first_party_target(mod_dependency_solver_test)
 
 
 set(_native_plugin_variants good bad_major bad_minor bad_size query_failure
-    init_failure clean_init_failure null_context missing_query missing_init missing_shutdown)
+    init_failure clean_init_failure null_context missing_query missing_init missing_shutdown
+    body_feature)
 foreach(_variant IN LISTS _native_plugin_variants)
     add_library(native_plugin_${_variant} MODULE ${NATIVE_PLUGIN_FIXTURE_SOURCE})
     target_include_directories(native_plugin_${_variant} PRIVATE "${CMAKE_SOURCE_DIR}/include")
