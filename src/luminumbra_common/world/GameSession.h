@@ -3,13 +3,15 @@
 #include "world/StreamingBounds.h"
 
 #include "../../../include/luminumbra/core/Types.h"
-#include "../ai/CreatureBrainSystem.h"        // ai::EcologyTuning (data-driven brain tuning, )
+#include "../ai/CreatureBrainSystem.h" // ai::EcologyTuning (data-driven brain tuning, )
+#include "../ai/CreatureCoarse.h"
 #include "../ai/CreatureReproductionSystem.h" // ai::ReproductionTuning
 #include "../ai/ForagingSystem.h"             // ai::ForagingParams
 #include "../ai/ScavengingSystem.h"           // ai::ScavengingTuning
 #include "../ai/ScentFieldGates.h"
 #include "../ai/ThirstSystem.h"          // ai::ThirstTuning
 #include "../ai/WildlifeFoliageSystem.h" // ai::WildlifeFoliageTuning (full-control)
+#include "../body/MediumView.h"
 #include "../core/SimulationClock.h"
 #include "../core/SystemConfig.h"
 #include "../fields/FieldPageState.h"
@@ -129,13 +131,13 @@ struct PersistenceStatus {
     bool save_requested = false;
 };
 
+namespace body = ::luminumbra::body;
+
 class GameSession {
 public:
     // Test overrides for individual authority consumers. Production selects the
     // negotiated regional profile; these overrides are never shipping settings.
     struct AuthorityProfileOptions {
-        // Residency eviction remains separate from regional cadence activation.
-        bool residency_free_eviction = false;
         bool regional_water = false;
         bool simulation_host_integration = false;
         bool elapsed_consumers = false;
@@ -237,7 +239,7 @@ public:
         std::uint64_t simulation_tick = 0;
         std::uint64_t world_revision = 0;
         bool active_regions = true;
-        bool regional_water = false;
+        bool regional_water = true;
         bool aether_state = false;
         bool job_system_available = false;
         bool transient_creation = false;
@@ -529,6 +531,9 @@ public:
     // integer growth state for run==replay verification; empty when no plants.
     [[nodiscard]] std::string ComputePlantSubHash() const;
 
+    const entt::registry& GetRegistry() const {
+        return m_registry;
+    }
     entt::registry& GetRegistry() {
         return m_registry;
     }
@@ -686,6 +691,7 @@ public:
 
     // Set before creating/opening a world, like the other sim feature keys.
     void SetActiveRegionsEnabled(bool enabled) {
+        m_simulationEventBus.set_durable(enabled);
         m_activeRegionsEnabled = enabled;
     }
     [[nodiscard]] bool ActiveRegionsEnabled() const {
@@ -789,7 +795,7 @@ public:
     // Noclip and invalid inputs preserve the last valid input and committed anchor.
     void SetLocalPlayerSimulationPosition(const Vec3& feet, bool walking);
     void SetReplicatedSimulationAnchors(std::vector<Vec3> anchors);
-    // Dormant host wiring shares the ownership profile until negotiated activation.
+    // Production uses the same active-region gate for host physics and fixed-tick water.
     [[nodiscard]] bool SimulationHostIntegrationEnabled() const {
         return m_activeRegionsEnabled && m_authorityProfile.simulation_host_integration;
     }
@@ -798,6 +804,26 @@ public:
     // Called before host physics and again before session consumers; R2 reuses a
     // successful publication for the same tick. Never accepts render anchors.
     bool PrepareSimulationCollisions(std::uint64_t tick);
+    // Body collision and field views. Reserving builds one bounded
+    // collision view from the requested owners plus the host anchors that no
+    // owner already covers (appended last, in host order, with tokens carrying
+    // kHostAnchorTokenBit). It never touches the simulation clock, the RNG or any
+    // hash, and works in regional and nonregional hosts alike: the legacy
+    // PrepareSimulationCollisions success, which is a no-op when active regions or
+    // durable residency are off, supplies no view. A refusal is global, invalidates
+    // the previous view and spends nothing; an owner without local coverage waits.
+    [[nodiscard]] body::PrepareOutcome
+    ReserveBodyView(std::uint64_t tick,
+                    std::span<const body::OwnerRequest> owners,
+                    std::span<const body::OwnerGroupSpan> groups = {});
+    // The read-point freeze, after the rigid step: freezes the explicit solids and
+    // samples water and wind once per generation through `provider` (the session's
+    // own grid-backed provider when null). A repeat call changes nothing.
+    body::Refusal FreezeBodyView(const body::MediumProvider* provider = nullptr);
+    // Null unless a reservation is live. The collision view additionally requires
+    // the freeze for geometry queries; both go stale on any edit or newer tick.
+    [[nodiscard]] const body::PreparedCollisionView* BodyCollisionView() const;
+    [[nodiscard]] const body::MediumView* BodyMediumView() const;
     // Select once at host boot from fixed world-space seam candidates.
     // Pure preset samplers only; absence refuses a dry workload.
     [[nodiscard]] std::optional<Vec3> DefaultSimulationSmokeAnchor() const;
@@ -868,6 +894,9 @@ public:
     [[nodiscard]] const luminumbra::core::SimulationClock& GetSimulationClock() const noexcept {
         return m_simulationClock;
     }
+    const luminumbra::simulation::OrderedEventBus& GetSimulationEventBus() const noexcept {
+        return m_simulationEventBus;
+    }
     luminumbra::simulation::OrderedEventBus& GetSimulationEventBus() noexcept {
         return m_simulationEventBus;
     }
@@ -887,6 +916,9 @@ public:
     std::filesystem::path GetSaveRootPath() const;
 
 private:
+    [[nodiscard]] bool RegionalWaterEnabled() const {
+        return m_activeRegionsEnabled && m_authorityProfile.regional_water;
+    }
     // Advances regional water for one fixed tick; a no-op with active regions off.
     void UpdateRegionalWaterFromSimulation();
     struct AuthorityProfileTag {};
@@ -992,6 +1024,26 @@ private:
             AdvanceCreatureRegions();
         return persistent;
     }
+    void AdvanceCoarseCreatures(luminumbra::ai::CreatureTickAdmission& admission) {
+        luminumbra::ai::StepCoarseCreatures(m_registry,
+                                            admission,
+                                            *m_distantPolicy,
+                                            *m_speciesTable,
+                                            m_reproductionTuning,
+                                            m_activeRegionLedger,
+                                            m_numericSeed,
+                                            m_jobSystem,
+                                            m_regionCompletedWork);
+    }
+    // Steps coarse creatures only while persistent regions are owned; a no-op otherwise.
+    void AdvanceCoarseCreaturesWhen(bool persistent,
+                                    luminumbra::ai::CreatureTickAdmission* admission) {
+        if (persistent)
+            AdvanceCoarseCreatures(*admission);
+    }
+    const luminumbra::ai::DistantPolicy* CreatureDistantPolicy(bool persistent) const {
+        return persistent ? m_distantPolicy.get() : nullptr;
+    }
     ActiveRegionLedger* CreatureRegionLedger(bool persistent) {
         return persistent ? &m_activeRegionLedger : nullptr;
     }
@@ -1012,6 +1064,8 @@ private:
     FieldPageState m_fieldPages;
     std::uint64_t m_groundObjectAdvanceCount = 0;
     std::optional<RegionSchedulerFault> m_regionFault;
+    struct BodyViewSession;
+    std::unique_ptr<BodyViewSession> m_bodyView;
     RegionInputRejections m_regionInputRejections;
     void LatchRegionFault(std::uint64_t tick, const std::string& message);
     // Publishes the water ownership a completed tick established, unless the host defers it.

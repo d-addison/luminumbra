@@ -1534,13 +1534,12 @@ private:
         Count,
     };
     static constexpr size_t kGpuTimerPassCount = static_cast<size_t>(GpuTimerPass::Count);
-    // Ring of 3 frame slots so frame N polls the queries issued at frame
-    // without ever stalling on GL_QUERY_RESULT_AVAILABLE.
+    // Frame N polls the timestamps issued at N-2 without waiting.
     static constexpr size_t kGpuTimerFrameRing = 3;
 
     struct GpuTimerFrameSlot {
-        std::array<GLuint, kGpuTimerPassCount> begin_queries{};
-        std::array<GLuint, kGpuTimerPassCount> end_queries{};
+        std::array<Rhi::TimestampHandle, kGpuTimerPassCount> begin_queries{};
+        std::array<Rhi::TimestampHandle, kGpuTimerPassCount> end_queries{};
         std::array<bool, kGpuTimerPassCount> issued{};
     };
 
@@ -1555,7 +1554,7 @@ private:
         std::array<double, kGpuTimerPassCount> last_gpu_ms{};
     };
     GpuPassTimers m_gpu_timers;
-    std::unique_ptr<Client::Measurement::GpuPassTimingRing<GlBenchmarkTimestamps>> m_pass_timing;
+    std::unique_ptr<Client::Measurement::GpuPassTimingRing<Rhi::Timestamps>> m_pass_timing;
     std::unique_ptr<Client::Measurement::GpuPassTimingRecorder> m_pass_timing_recorder;
     bool m_pass_timing_csv_failed = false;
     void drain_gpu_pass_timing();

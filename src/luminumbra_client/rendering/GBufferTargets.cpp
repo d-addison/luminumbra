@@ -4,6 +4,7 @@
 #include "RenderResourceRegistry.h"
 #include "Shader.h"
 #include "core/Log.h"
+#include "rendering/rhi/gl/Resources.h"
 #include <glad/glad.h>
 
 #include <algorithm>
@@ -665,38 +666,33 @@ void CreateGBufferTargets(
 
     // Authored views support distances beyond binary16's finite 65504 limit.
     // Retain the existing world profile while storing authored positions in full precision.
-    gbuffer.position_texture =
-        registry
-            .create_texture(
-                "gbuffer_position",
-                color_desc(authored ? GL_RGB32F : GL_RGB16F, GL_RGB, GL_FLOAT, "gbuffer.position"))
-            .id;
+    gbuffer.position_texture = Rhi::Gl::Resources::name(
+        registry,
+        registry.create_texture(
+            "gbuffer_position",
+            color_desc(authored ? GL_RGB32F : GL_RGB16F, GL_RGB, GL_FLOAT, "gbuffer.position")));
     // Normal/Material: RGBA8 (octahedral normal + material ID).
-    gbuffer.normal_texture =
-        registry
-            .create_texture(
-                "gbuffer_normal",
-                color_desc(GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE, "gbuffer.normal_material"))
-            .id;
+    gbuffer.normal_texture = Rhi::Gl::Resources::name(
+        registry,
+        registry.create_texture(
+            "gbuffer_normal",
+            color_desc(GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE, "gbuffer.normal_material")));
     // Albedo/Roughness: RGBA8.
-    gbuffer.albedo_texture =
-        registry
-            .create_texture(
-                "gbuffer_albedo",
-                color_desc(GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE, "gbuffer.albedo_roughness"))
-            .id;
+    gbuffer.albedo_texture = Rhi::Gl::Resources::name(
+        registry,
+        registry.create_texture(
+            "gbuffer_albedo",
+            color_desc(GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE, "gbuffer.albedo_roughness")));
     // Metallic/AO: RG16F.
-    gbuffer.material_texture =
-        registry
-            .create_texture("gbuffer_material",
-                            color_desc(GL_RG16F, GL_RG, GL_FLOAT, "gbuffer.metallic_ao"))
-            .id;
+    gbuffer.material_texture = Rhi::Gl::Resources::name(
+        registry,
+        registry.create_texture("gbuffer_material",
+                                color_desc(GL_RG16F, GL_RG, GL_FLOAT, "gbuffer.metallic_ao")));
     // Motion vectors: RG16F (signed NDC delta).   TAAU foundation.
-    gbuffer.motion_vector_texture =
-        registry
-            .create_texture("gbuffer_motion",
-                            color_desc(GL_RG16F, GL_RG, GL_FLOAT, "gbuffer.motion_vectors"))
-            .id;
+    gbuffer.motion_vector_texture = Rhi::Gl::Resources::name(
+        registry,
+        registry.create_texture("gbuffer_motion",
+                                color_desc(GL_RG16F, GL_RG, GL_FLOAT, "gbuffer.motion_vectors")));
 
     // Depth: DEPTH_COMPONENT32F, reversed-Z, clamp-to-border with cleared sky depth.
     TextureDesc depth_desc =
@@ -709,7 +705,8 @@ void CreateGBufferTargets(
     depth_desc.border_color[2] = 0.0f;
     depth_desc.border_color[3] = 0.0f;
     depth_desc.expected_layout = "depth_attachment";
-    gbuffer.depth_texture = registry.create_texture("gbuffer_depth", depth_desc).id;
+    gbuffer.depth_texture =
+        Rhi::Gl::Resources::name(registry, registry.create_texture("gbuffer_depth", depth_desc));
 
     FboDesc fbo_desc;
     fbo_desc.attachments = {
@@ -726,17 +723,17 @@ void CreateGBufferTargets(
                              GL_COLOR_ATTACHMENT3,
                              GL_COLOR_ATTACHMENT4};
     if (authored) {
-        gbuffer.authored_texture =
-            registry
-                .create_texture(
-                    "gbuffer_authored",
-                    color_desc(GL_RGBA16F, GL_RGBA, GL_FLOAT, "gbuffer.authored_emission"))
-                .id;
+        gbuffer.authored_texture = Rhi::Gl::Resources::name(
+            registry,
+            registry.create_texture(
+                "gbuffer_authored",
+                color_desc(GL_RGBA16F, GL_RGBA, GL_FLOAT, "gbuffer.authored_emission")));
         fbo_desc.attachments.push_back({GL_COLOR_ATTACHMENT5, "gbuffer_authored"});
         fbo_desc.draw_buffers.push_back(GL_COLOR_ATTACHMENT5);
     }
     fbo_desc.debug_label = "gbuffer.fbo";
-    gbuffer.fbo_id = registry.create_fbo("gbuffer_fbo", fbo_desc).id;
+    gbuffer.fbo_id =
+        Rhi::Gl::Resources::name(registry, registry.create_fbo("gbuffer_fbo", fbo_desc));
     if (gbuffer.fbo_id == 0) {
         LUMINUMBRA_CORE_ERROR("G-Buffer FBO not complete!");
     }

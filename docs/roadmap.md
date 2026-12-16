@@ -114,6 +114,14 @@ Milestone 17 (B) extends it to creature bodies, possession, mounts and active
 ragdoll. Both gate correctness and native visuals. Timing and comparative
 A/B evidence belong to milestone 7 (v0.8.0).
 
+### Prop kit v2
+
+Milestone 18 covers props, moving pieces, materials and acoustics. The
+[engine contracts](plans/prop-kit-v2.md) and [implementation waves](plans/prop-kit-v2-tasks.md)
+start with offline producer admission. One working village must pass the
+combined proof before the full catalogue rolls out. Native timing belongs
+to v0.8.0.
+
 ## Limits and acceptance still tracked
 
 The [distant-world contract](distant-world.md) limits qualification to within

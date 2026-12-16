@@ -1,13 +1,6 @@
-//  /  (  — the rendering pilot-gate ownership
-// leg): the registry's OWNED-resource implementation. All GL object creation,
-// resize (delete + recreate per desc, re-attaching referencing FBOs), and
-// destruction for owned entries lives HERE and nowhere else. Descriptor
-// fidelity note: descs carry raw GL enums so migrated objects are
-// parameter-identical to the pass code they replace (see the header).
-
 #include "RenderResourceRegistry.h"
 
-#include "luminumbra/core/Types.h"
+#include "rhi/gl/ResourceTable.h"
 
 #include <algorithm>
 #include <cstddef>
@@ -16,9 +9,6 @@
 #include <span>
 #include <string>
 #include <utility>
-
-#include "core/Log.h"
-#include "passes/PassGlHelpers.h"
 
 namespace Luminumbra::Rendering {
 
@@ -68,69 +58,6 @@ std::size_t target_bytes(const RenderbufferDesc& desc) {
     texture.height = desc.height;
     texture.internal_format = desc.internal_format;
     return RenderResourceRegistry::texture_allocation_bytes(texture);
-}
-
-bool valid_texture_extent(const TextureDesc& desc) {
-    const auto maximum = static_cast<u32>(std::numeric_limits<GLsizei>::max());
-    return desc.width != 0 && desc.height != 0 && desc.layers != 0 && desc.width <= maximum &&
-           desc.height <= maximum && desc.layers <= maximum && desc.depth <= maximum &&
-           (desc.depth == 0 || desc.layers == 1) &&
-           RenderResourceRegistry::texture_allocation_bytes(desc) !=
-               std::numeric_limits<std::size_t>::max();
-}
-
-bool allocate_texture_storage(u32 gl_id, const TextureDesc& desc) {
-    if (!valid_texture_extent(desc))
-        return false;
-    // GL error state is global and sticky: drain any pre-existing flag so the
-    // post-allocation check reflects THIS allocation only (init runs right
-    // after other GL setup that may have left a flag set — otherwise the first
-    // create_texture would false-fail on a stale error).
-    while (glGetError() != GL_NO_ERROR) {}
-    const GLenum target =
-        desc.depth != 0 ? GL_TEXTURE_3D : (desc.layers > 1 ? GL_TEXTURE_2D_ARRAY : GL_TEXTURE_2D);
-    glBindTexture(target, gl_id);
-    if (desc.depth != 0 || desc.layers > 1) {
-        glTexImage3D(target,
-                     0,
-                     static_cast<GLint>(desc.internal_format),
-                     static_cast<GLsizei>(desc.width),
-                     static_cast<GLsizei>(desc.height),
-                     static_cast<GLsizei>(desc.depth != 0 ? desc.depth : desc.layers),
-                     0,
-                     static_cast<GLenum>(desc.format),
-                     static_cast<GLenum>(desc.type),
-                     nullptr);
-    } else {
-        glTexImage2D(target,
-                     0,
-                     static_cast<GLint>(desc.internal_format),
-                     static_cast<GLsizei>(desc.width),
-                     static_cast<GLsizei>(desc.height),
-                     0,
-                     static_cast<GLenum>(desc.format),
-                     static_cast<GLenum>(desc.type),
-                     nullptr);
-    }
-    if (desc.min_filter != 0)
-        glTexParameteri(target, GL_TEXTURE_MIN_FILTER, static_cast<GLint>(desc.min_filter));
-    if (desc.mag_filter != 0)
-        glTexParameteri(target, GL_TEXTURE_MAG_FILTER, static_cast<GLint>(desc.mag_filter));
-    if (desc.wrap_s != 0)
-        glTexParameteri(target, GL_TEXTURE_WRAP_S, static_cast<GLint>(desc.wrap_s));
-    if (desc.wrap_t != 0)
-        glTexParameteri(target, GL_TEXTURE_WRAP_T, static_cast<GLint>(desc.wrap_t));
-    if (desc.wrap_r != 0 && desc.depth != 0)
-        glTexParameteri(target, GL_TEXTURE_WRAP_R, static_cast<GLint>(desc.wrap_r));
-    if (desc.depth_compare) {
-        glTexParameteri(target, GL_TEXTURE_COMPARE_MODE, GL_COMPARE_REF_TO_TEXTURE);
-        glTexParameteri(target, GL_TEXTURE_COMPARE_FUNC, GL_LEQUAL);
-    }
-    if (desc.has_border_color) {
-        glTexParameterfv(target, GL_TEXTURE_BORDER_COLOR, desc.border_color);
-    }
-    glBindTexture(target, 0);
-    return glGetError() == GL_NO_ERROR;
 }
 
 } // namespace
@@ -289,31 +216,20 @@ bool RenderResourceRegistry::replace_targets(std::span<const TargetExtent> exten
                 return false;
     }
     RenderResourceRegistry replacement;
-    // Also clean partial allocations when an allocator throws.
-    class Cleanup {
-        RenderResourceRegistry& m_registry;
-
-    public:
-        explicit Cleanup(RenderResourceRegistry& registry)
-            : m_registry(registry) {}
-        ~Cleanup() {
-            m_registry.destroy_all_owned();
-        }
-    };
-    const Cleanup cleanup{replacement};
+    // The temporary registry retires partial allocations on every exit.
     for (const auto& e : extents) {
         const auto key = std::string(e.name);
         if (const auto it = m_owned_textures.find(key); it != m_owned_textures.end()) {
             auto desc = it->second.desc;
             desc.width = e.width;
             desc.height = e.height;
-            if (!replacement.create_texture(e.name, desc).id)
+            if (!replacement.create_texture(e.name, desc))
                 return false;
         } else {
             auto desc = m_owned_renderbuffers.at(key).desc;
             desc.width = e.width;
             desc.height = e.height;
-            if (!replacement.create_renderbuffer(e.name, desc).id)
+            if (!replacement.create_renderbuffer(e.name, desc))
                 return false;
         }
     }
@@ -325,219 +241,123 @@ bool RenderResourceRegistry::replace_targets(std::span<const TargetExtent> exten
         if (!std::any_of(fbo.desc.attachments.begin(), fbo.desc.attachments.end(), contained))
             continue;
         if (!std::all_of(fbo.desc.attachments.begin(), fbo.desc.attachments.end(), contained) ||
-            !replacement.create_fbo(name, fbo.desc).id)
+            !replacement.create_fbo(name, fbo.desc))
             return false;
     }
     // No allocations or draws during publication. The replacement registry now
     // owns the retired objects and deletes FBOs before their attachments.
-    for (auto& [name, value] : replacement.m_owned_textures)
-        std::swap(value, m_owned_textures.at(name));
-    for (auto& [name, value] : replacement.m_owned_renderbuffers)
-        std::swap(value, m_owned_renderbuffers.at(name));
-    for (auto& [name, value] : replacement.m_owned_fbos)
-        std::swap(value, m_owned_fbos.at(name));
+    const auto publish = [&](auto& current, auto& pending) {
+        for (auto& [name, candidate] : pending) {
+            auto& live = current.at(name);
+            // Never transfer a handle between devices. Each table keeps its
+            // slot and publishes a fresh generation for the exchanged storage.
+            m_imports->retire_aliases(live.handle, live.gl_id);
+            std::swap(live, candidate);
+            std::swap(live.handle, candidate.handle);
+            m_table->replace(live.handle, live.gl_id);
+            replacement.m_table->replace(candidate.handle, candidate.gl_id);
+        }
+    };
+    publish(m_owned_textures, replacement.m_owned_textures);
+    publish(m_owned_renderbuffers, replacement.m_owned_renderbuffers);
+    publish(m_owned_fbos, replacement.m_owned_fbos);
     return true;
 }
 
-TextureHandle RenderResourceRegistry::create_texture(std::string_view name,
-                                                     const TextureDesc& desc) {
-    const std::string key(name);
-    if (m_owned_textures.count(key) != 0) {
-        LUMINUMBRA_CORE_ERROR("RenderResourceRegistry: owned texture '{}' already exists", key);
-        return TextureHandle{};
-    }
-    if (!valid_texture_extent(desc) || desc.internal_format == 0) {
-        LUMINUMBRA_CORE_ERROR("RenderResourceRegistry: invalid desc for owned texture '{}'", key);
-        return TextureHandle{};
-    }
-    OwnedTexture owned;
-    owned.desc = desc;
-    glGenTextures(1, &owned.gl_id);
-    if (!allocate_texture_storage(owned.gl_id, owned.desc)) {
-        LUMINUMBRA_CORE_ERROR("RenderResourceRegistry: GL storage allocation failed for '{}'", key);
-        glDeleteTextures(1, &owned.gl_id);
-        return TextureHandle{};
-    }
-    PassGl::label_gl_object(
-        GL_TEXTURE, owned.gl_id, desc.debug_label ? desc.debug_label : ("resource." + key));
-    owned.allocation_bytes = texture_allocation_bytes(owned.desc);
-    const TextureHandle handle{owned.gl_id};
-    m_owned_textures.emplace(key, owned);
-    return handle;
+RenderResourceRegistry::RenderResourceRegistry()
+    : m_table(std::make_unique<Rhi::ResourceTable>())
+    , m_imports(std::make_unique<Rhi::ResourceTable>()) {}
+
+RenderResourceRegistry::~RenderResourceRegistry() {
+    destroy_all_owned();
 }
 
-RenderbufferHandle RenderResourceRegistry::create_renderbuffer(std::string_view name,
-                                                               const RenderbufferDesc& desc) {
-    const std::string key(name);
-    if (m_owned_renderbuffers.count(key) != 0) {
-        LUMINUMBRA_CORE_ERROR("RenderResourceRegistry: owned renderbuffer '{}' already exists",
-                              key);
-        return RenderbufferHandle{};
-    }
-    if (desc.width == 0 || desc.height == 0 || desc.internal_format == 0) {
-        LUMINUMBRA_CORE_ERROR("RenderResourceRegistry: invalid desc for owned renderbuffer '{}'",
-                              key);
-        return RenderbufferHandle{};
-    }
-    // Drain the sticky global GL error flag so the post-allocation check reflects
-    // THIS allocation only (see allocate_texture_storage).
-    while (glGetError() != GL_NO_ERROR) {}
-    OwnedRenderbuffer owned;
-    owned.desc = desc;
-    glGenRenderbuffers(1, &owned.gl_id);
-    glBindRenderbuffer(GL_RENDERBUFFER, owned.gl_id);
-    glRenderbufferStorage(GL_RENDERBUFFER,
-                          static_cast<GLenum>(desc.internal_format),
-                          static_cast<GLsizei>(desc.width),
-                          static_cast<GLsizei>(desc.height));
-    glBindRenderbuffer(GL_RENDERBUFFER, 0);
-    if (glGetError() != GL_NO_ERROR) {
-        LUMINUMBRA_CORE_ERROR(
-            "RenderResourceRegistry: GL storage allocation failed for renderbuffer '{}'", key);
-        glDeleteRenderbuffers(1, &owned.gl_id);
-        return RenderbufferHandle{};
-    }
-    PassGl::label_gl_object(
-        GL_RENDERBUFFER, owned.gl_id, desc.debug_label ? desc.debug_label : ("resource." + key));
-    const RenderbufferHandle handle{owned.gl_id};
-    m_owned_renderbuffers.emplace(key, owned);
-    return handle;
+void RenderResourceRegistry::reset() {
+    destroy_all_owned();
+    clear_adopted();
+    m_table->reset();
+    // Stable ledger subscriptions follow the external owners across restarts.
+    m_buffer_allocations.clear();
+    m_buffer_bytes_low = m_buffer_bytes_high = 0;
 }
 
-bool RenderResourceRegistry::attach_fbo(OwnedFbo& fbo_entry) {
-    glBindFramebuffer(GL_FRAMEBUFFER, fbo_entry.gl_id);
-    for (const FboAttachment& attachment : fbo_entry.desc.attachments) {
-        // Resolve owned textures first, then owned renderbuffers.
-        const auto tex_it = m_owned_textures.find(attachment.texture_name);
-        if (tex_it != m_owned_textures.end()) {
-            const OwnedTexture& tex = tex_it->second;
-            if (tex.desc.depth != 0 || tex.desc.layers > 1) {
-                // Layered attachment (e.g. the cascaded shadow atlas).
-                glFramebufferTexture(
-                    GL_FRAMEBUFFER, static_cast<GLenum>(attachment.attachment_point), tex.gl_id, 0);
-            } else {
-                glFramebufferTexture2D(GL_FRAMEBUFFER,
-                                       static_cast<GLenum>(attachment.attachment_point),
-                                       GL_TEXTURE_2D,
-                                       tex.gl_id,
-                                       0);
-            }
-            continue;
-        }
-        const auto rb_it = m_owned_renderbuffers.find(attachment.texture_name);
-        if (rb_it != m_owned_renderbuffers.end()) {
-            // Renderbuffer attachment (e.g. the lighting FBO depth buffer).
-            glFramebufferRenderbuffer(GL_FRAMEBUFFER,
-                                      static_cast<GLenum>(attachment.attachment_point),
-                                      GL_RENDERBUFFER,
-                                      rb_it->second.gl_id);
-            continue;
-        }
-        LUMINUMBRA_CORE_ERROR(
-            "RenderResourceRegistry: FBO attachment references unknown owned resource '{}'",
-            attachment.texture_name);
-        glBindFramebuffer(GL_FRAMEBUFFER, 0);
-        return false;
-    }
-    if (fbo_entry.desc.no_color) {
-        glDrawBuffer(GL_NONE);
-        glReadBuffer(GL_NONE);
-    } else if (!fbo_entry.desc.draw_buffers.empty()) {
-        glDrawBuffers(static_cast<GLsizei>(fbo_entry.desc.draw_buffers.size()),
-                      reinterpret_cast<const GLenum*>(fbo_entry.desc.draw_buffers.data()));
-    }
-    const GLenum status = glCheckFramebufferStatus(GL_FRAMEBUFFER);
-    glBindFramebuffer(GL_FRAMEBUFFER, 0);
-    if (status != GL_FRAMEBUFFER_COMPLETE) {
-        LUMINUMBRA_CORE_ERROR("RenderResourceRegistry: owned FBO incomplete (status 0x{:x})",
-                              static_cast<unsigned>(status));
-        return false;
-    }
-    return true;
+Rhi::TextureHandle RenderResourceRegistry::texture(std::string_view name) const {
+    const auto it = m_owned_textures.find(name);
+    return it == m_owned_textures.end() ? m_imports->imported<Rhi::ResourceKind::Texture>(name)
+                                        : it->second.handle;
 }
 
-FboHandle RenderResourceRegistry::create_fbo(std::string_view name, const FboDesc& desc) {
-    const std::string key(name);
-    if (m_owned_fbos.count(key) != 0) {
-        LUMINUMBRA_CORE_ERROR("RenderResourceRegistry: owned FBO '{}' already exists", key);
-        return FboHandle{};
-    }
-    OwnedFbo owned;
-    owned.desc = desc;
-    glGenFramebuffers(1, &owned.gl_id);
-    if (!attach_fbo(owned)) {
-        glDeleteFramebuffers(1, &owned.gl_id);
-        return FboHandle{};
-    }
-    PassGl::label_gl_object(
-        GL_FRAMEBUFFER, owned.gl_id, desc.debug_label ? desc.debug_label : ("resource." + key));
-    const FboHandle handle{owned.gl_id, true};
-    m_owned_fbos.emplace(key, std::move(owned));
-    return handle;
+Rhi::TargetHandle RenderResourceRegistry::fbo(std::string_view name) const {
+    const auto it = m_owned_fbos.find(name);
+    return it == m_owned_fbos.end() ? m_imports->imported<Rhi::ResourceKind::Target>(name)
+                                    : it->second.handle;
 }
 
-bool RenderResourceRegistry::resize_texture(std::string_view name, u32 new_width, u32 new_height) {
-    const auto it = m_owned_textures.find(std::string(name));
-    if (it == m_owned_textures.end()) {
-        return false;
+Rhi::DepthHandle RenderResourceRegistry::renderbuffer(std::string_view name) const {
+    const auto it = m_owned_renderbuffers.find(name);
+    return it == m_owned_renderbuffers.end() ? Rhi::DepthHandle{} : it->second.handle;
+}
+
+Rhi::LitScene RenderResourceRegistry::lit_scene() const {
+    return {fbo("lighting_fbo"),
+            texture("lighting_color"),
+            texture("lighting_opaque_color"),
+            renderbuffer("lighting_depth")};
+}
+
+RenderResourceRegistry::AdoptedState RenderResourceRegistry::adopted_state() const {
+    AdoptedState state;
+    state.imports = std::make_shared<Rhi::ResourceTable>(*m_imports);
+    return state;
+}
+
+void RenderResourceRegistry::restore_adopted_state(AdoptedState& state) noexcept {
+    if (state.imports)
+        m_imports->restore(*state.imports);
+}
+
+void RenderResourceRegistry::clear_adopted() {
+    m_imports->reset();
+}
+
+template<Rhi::ResourceKind K>
+bool RenderResourceRegistry::valid(Rhi::Handle<K> handle) const {
+    return m_table->find(handle) || m_imports->find(handle);
+}
+
+template<Rhi::ResourceKind K>
+bool RenderResourceRegistry::release(Rhi::Handle<K> handle) {
+    if (m_imports->find(handle)) {
+        m_imports->retire(handle);
+        return true;
     }
-    OwnedTexture& owned = it->second;
-    auto replacement_desc = owned.desc;
-    replacement_desc.width = new_width;
-    replacement_desc.height = new_height;
-    // Recreate storage in place (same GL name — attachments referencing the id
-    // still need re-attachment because glTexImage respecifies the storage, and
-    // completeness must be re-verified at the new size).
-    if (!allocate_texture_storage(owned.gl_id, replacement_desc)) {
-        LUMINUMBRA_CORE_ERROR("RenderResourceRegistry: resize storage failed for '{}'", it->first);
+    if (!m_table->find(handle))
         return false;
-    }
-    owned.desc = replacement_desc;
-    owned.allocation_bytes = texture_allocation_bytes(owned.desc);
-    bool ok = true;
-    for (auto& [fbo_name, fbo_entry] : m_owned_fbos) {
-        for (const FboAttachment& attachment : fbo_entry.desc.attachments) {
-            if (attachment.texture_name == it->first) {
-                ok = attach_fbo(fbo_entry) && ok;
-                break;
+    const auto release_owned = [&](const auto& entries) {
+        for (const auto& [key, entry] : entries) {
+            if (entry.handle == handle) {
+                destroy_owned(key, K);
+                return true;
             }
         }
-    }
-    return ok;
+        return false;
+    };
+    if constexpr (K == Rhi::ResourceKind::Texture)
+        return release_owned(m_owned_textures);
+    if constexpr (K == Rhi::ResourceKind::Target)
+        return release_owned(m_owned_fbos);
+    if constexpr (K == Rhi::ResourceKind::DepthAttachment)
+        return release_owned(m_owned_renderbuffers);
+    return false;
 }
 
-void RenderResourceRegistry::destroy_owned(std::string_view name) {
-    const std::string key(name);
-    if (const auto fbo_it = m_owned_fbos.find(key); fbo_it != m_owned_fbos.end()) {
-        glDeleteFramebuffers(1, &fbo_it->second.gl_id);
-        m_owned_fbos.erase(fbo_it);
-    }
-    if (const auto tex_it = m_owned_textures.find(key); tex_it != m_owned_textures.end()) {
-        glDeleteTextures(1, &tex_it->second.gl_id);
-        m_owned_textures.erase(tex_it);
-    }
-    if (const auto rb_it = m_owned_renderbuffers.find(key); rb_it != m_owned_renderbuffers.end()) {
-        glDeleteRenderbuffers(1, &rb_it->second.gl_id);
-        m_owned_renderbuffers.erase(rb_it);
-    }
-}
-
-void RenderResourceRegistry::destroy_all_owned() {
-    for (auto& [name, fbo_entry] : m_owned_fbos) {
-        (void)name;
-        glDeleteFramebuffers(1, &fbo_entry.gl_id);
-    }
-    m_owned_fbos.clear();
-    for (auto& [name, tex_entry] : m_owned_textures) {
-        (void)name;
-        glDeleteTextures(1, &tex_entry.gl_id);
-    }
-    m_owned_textures.clear();
-    for (auto& [name, rb_entry] : m_owned_renderbuffers) {
-        (void)name;
-        glDeleteRenderbuffers(1, &rb_entry.gl_id);
-    }
-    m_owned_renderbuffers.clear();
-}
+template bool RenderResourceRegistry::valid(Rhi::TextureHandle) const;
+template bool RenderResourceRegistry::release(Rhi::TextureHandle);
+template bool RenderResourceRegistry::valid(Rhi::TargetHandle) const;
+template bool RenderResourceRegistry::release(Rhi::TargetHandle);
+template bool RenderResourceRegistry::valid(Rhi::DepthHandle) const;
+template bool RenderResourceRegistry::release(Rhi::DepthHandle);
+template bool RenderResourceRegistry::valid(Rhi::GeometryHandle) const;
+template bool RenderResourceRegistry::release(Rhi::GeometryHandle);
 
 } // namespace Luminumbra::Rendering

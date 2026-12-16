@@ -897,6 +897,7 @@ class ChangedTranslationUnitsTests(unittest.TestCase):
         self.assertIsNotNone(registration)
         expected_sources = ["rendering/pilot_shader_reflection_test.cpp",
                             "../src/luminumbra_client/rendering/ShaderReflection.cpp",
+                            "../src/luminumbra_client/rendering/rhi/gl/ShaderReflection.cpp",
                             "../src/luminumbra_client/rendering/ShaderReflectionSpirv.cpp",
                             "../src/luminumbra_client/rendering/PassShaderLayouts.cpp"]
         commands = ("target_compile_definitions", "target_include_directories",

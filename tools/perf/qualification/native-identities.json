@@ -1,0 +1,18 @@
+{
+  "schema": "luminumbra.native_fixtures.v1",
+  "poses": {
+    "forest-settled": null,
+    "ground-settled": null,
+    "high-altitude-settled": null,
+    "cave-air-settled": null,
+    "shoreline-settled": null,
+    "mountain-vista-settled": null
+  },
+  "worlds": {
+    "default": null,
+    "mountains": null,
+    "cave-dense": null,
+    "edited": null
+  },
+  "run": null
+}

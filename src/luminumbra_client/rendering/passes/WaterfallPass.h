@@ -132,15 +132,17 @@ public:
         // Actual adopted/uploaded height, never a world-state recomputation.
         // Zero for absent sites; available during partial adoption as well.
         float top_y = 0.0f;
+        float foot_y = 0.0f;
     };
     // Most recent frame's submissions, excluding pool-only ranges. Zero after
     // preparation until execute submits, including frames that bypass the pass.
     SheetDiagnostic sheet_diagnostic(std::size_t site_index) const {
+        const auto uniforms = sheet_uniforms(site_index);
         return {.frame_sheet_draws = m_frame_sheet_draws,
                 .sheet_draws = site_index < m_sheet_draws.size() ? m_sheet_draws[site_index] : 0u,
-                .live_factor =
-                    site_index < m_live_factors.size() ? m_live_factors[site_index] : 0.0f,
-                .top_y = site_index < m_sheet_tops.size() ? m_sheet_tops[site_index].y : 0.0f};
+                .live_factor = uniforms.live_factor,
+                .top_y = uniforms.crest_y,
+                .foot_y = uniforms.foot_y};
     }
     struct SheetUniforms {
         float live_factor = 0.0f;
@@ -148,13 +150,14 @@ public:
         float foot_y = 0.0f;
     };
     // Exact per-site values submitted by execute; no world queries or GL context.
-    // Uploaded geometry owns the crest height, including during partial adoption.
-    // Missing sites return zeros, matching sheet_diagnostic.
+    // Use the same two heights as the VBO, including during partial adoption.
     SheetUniforms sheet_uniforms(std::size_t site_index) const {
-        return {
-            .live_factor = site_index < m_live_factors.size() ? m_live_factors[site_index] : 0.0f,
-            .crest_y = site_index < m_sheet_tops.size() ? m_sheet_tops[site_index].y : 0.0f,
-            .foot_y = site_index < m_sheet_sites.size() ? m_sheet_sites[site_index].foot.y : 0.0f};
+        if (site_index >= m_sheet_sites.size())
+            return {};
+        const auto base = site_index * kFloatsPerSite;
+        return {.live_factor = m_live_factors[site_index],
+                .crest_y = m_vertices[base + 1],
+                .foot_y = m_vertices[base + 7]};
     }
     WaterfallSiteCache& waterfall_cache() {
         return m_sites;
@@ -165,7 +168,7 @@ public:
 
 private:
     void reset_draw_diagnostics();
-    void update_sheet_tops(const Systems::SHIELD_WorldSystem& world);
+    void update_sheet_heights(const Systems::SHIELD_WorldSystem& world);
     WaterfallSiteCache m_sites;
     std::unique_ptr<Shader> m_shader;
     // u_live_factor, u_crest_y, u_foot_y locations for the per-segment loop; diagnostic
@@ -176,7 +179,8 @@ private:
     // packed in fixed-size pages. Render-only, never hashed.
     // One page per loading frame: at most 64 KiB of allocation AND upload.
     // Each site has 12 vertices of 6 floats; keep whole sites within a page.
-    static constexpr std::size_t kSitesPerPage = (64 * 1024) / (72 * sizeof(float));
+    static constexpr std::size_t kFloatsPerSite = 72;
+    static constexpr std::size_t kSitesPerPage = (64 * 1024) / (kFloatsPerSite * sizeof(float));
     struct GeometryPage {
         u32 vao = 0;
         u32 vbo = 0;
@@ -184,17 +188,19 @@ private:
     std::vector<GeometryPage> m_pages;
     std::vector<WaterfallSite> m_sheet_sites;
     std::vector<float> m_live_factors;
-    struct SheetTop {
-        float y = 0.0f;
-        std::optional<bool> grid_present;
+    struct SheetGrids {
+        std::optional<bool> crest;
+        std::optional<bool> foot;
     };
-    std::vector<SheetTop> m_sheet_tops;
-    std::size_t m_top_cursor = 0;
+    std::vector<SheetGrids> m_sheet_grids;
+    std::size_t m_height_cursor = 0;
     // One byte per baked site, allocated only during adoption; no frame allocation.
     std::vector<unsigned char> m_sheet_draws;
     std::size_t m_frame_sheet_draws = 0;
     bool m_geometry_built = false;
-    std::vector<float> m_pending_vertices;
+    // Retain the interleaved bake (288 bytes/site) for one contiguous in-place
+    // upload when either endpoint moves. No per-frame allocation or GPU reads.
+    std::vector<float> m_vertices;
     std::size_t m_uploaded_floats = 0;
     std::size_t m_adopted_spray = 0;
     bool m_replace_spray = false;

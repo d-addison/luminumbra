@@ -2,9 +2,8 @@
 #include "app/FrameAttribution.h"
 #include "core/Profiler.h"
 #include "luminumbra_common/core/CaptureContentPaths.h"
-#include "rendering/AttributedGl.h"
+#include "rendering/rhi/GraphicsDevice.h"
 
-#include "PassGlHelpers.h"
 #include "core/Log.h"
 #include "rendering/Shader.h"
 
@@ -18,7 +17,7 @@ namespace {
 constexpr std::size_t kLuminanceInfoLogChars = 511;
 } // namespace
 
-AttributedGl::Program create_compute_program(const char* compute_source) {
+Rhi::Program create_compute_program(const char* compute_source) {
     auto result = CreateCachedComputeProgram(compute_source);
     if (result.failure == ComputeProgramFailure::Compile) {
         LUMINUMBRA_CORE_ERROR("Compute shader compilation failed: {}",
@@ -27,14 +26,14 @@ AttributedGl::Program create_compute_program(const char* compute_source) {
         LUMINUMBRA_CORE_ERROR("Compute program linking failed: {}",
                               result.log.substr(0, kLuminanceInfoLogChars));
     }
-    return result.program;
+    return std::move(result.program);
 }
 
 LuminanceMeterPass::LuminanceMeterPass() = default;
 LuminanceMeterPass::~LuminanceMeterPass() = default;
 
 bool LuminanceMeterPass::ensure_reduce_program(const std::filesystem::path& root_path) {
-    if (m_reduce_program == 0) {
+    if (!m_reduce_program) {
         const Client::Attribution::PhaseScope shader_phase(Client::Attribution::Phase::ShaderLoad);
         // Build the reduce kernel and 1-float SSBO during world-entry prewarm, or
         // lazily on the first metered frame when prewarm did not run.
@@ -46,21 +45,19 @@ bool LuminanceMeterPass::ensure_reduce_program(const std::filesystem::path& root
         std::stringstream source;
         source << file.rdbuf();
         m_reduce_program = create_compute_program(source.str().c_str());
-        if (m_reduce_program == 0) {
+        if (!m_reduce_program) {
             LUMINUMBRA_CORE_ERROR("luminance_meter: compute compile failed; metering disabled");
             return false;
         }
-        PassGl::label_gl_object(GL_PROGRAM, m_reduce_program, "shader.luminance_reduce");
-        glGenBuffers(1, &m_reduce_ssbo);
-        if (m_reduce_ssbo == 0) {
-            Luminumbra::Rendering::AttributedGl::DeleteProgram(glDeleteProgram, m_reduce_program);
-            m_reduce_program = {};
+        m_reduce_program.label("shader.luminance_reduce");
+        if (!Rhi::prepare_compute(m_reduce_program.handle(),
+                                  {.samples = {{"u_scene", Rhi::ViewDimension::Image2D}},
+                                   .buffers = {{1, Rhi::Access::Write, sizeof(float)}}}) ||
+            !m_reduce_ssbo.allocate(
+                sizeof(float), "luminance_reduce.ssbo", Rhi::BufferUsage::ReadbackSource)) {
+            m_reduce_program.reset();
             return false;
         }
-        glBindBuffer(GL_SHADER_STORAGE_BUFFER, m_reduce_ssbo);
-        glBufferData(GL_SHADER_STORAGE_BUFFER, sizeof(float), nullptr, GL_DYNAMIC_COPY);
-        glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
-        PassGl::label_gl_object(GL_BUFFER, m_reduce_ssbo, "luminance_reduce.ssbo");
     }
     return true;
 }
@@ -77,32 +74,26 @@ bool LuminanceMeterPass::execute(const RenderContext& ctx, const std::filesystem
     if (!ensure_reduce_program(root_path)) {
         return false;
     }
-    Luminumbra::Rendering::AttributedGl::UseProgram(glUseProgram, m_reduce_program);
-    glActiveTexture(GL_TEXTURE0);
-    glBindTexture(GL_TEXTURE_2D, ctx.lit_scene_color.id);
-    glUniform1i(glGetUniformLocation(m_reduce_program, "u_scene"), 0);
-    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 1, m_reduce_ssbo);
-    Luminumbra::Rendering::AttributedGl::Submit(glDispatchCompute, GLuint{1}, GLuint{1}, GLuint{1});
-    // The ring's GPU->GPU copy must observe the SSBO write.
-    glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT | GL_BUFFER_UPDATE_BARRIER_BIT);
-    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 1, 0);
-    Luminumbra::Rendering::AttributedGl::UseProgram(glUseProgram, 0);
+    const Rhi::SampleView scene[]{{ctx.fullscreen.scene.color}};
+    const Rhi::BufferView output[]{
+        {m_reduce_ssbo.handle(), Rhi::NextUse::Storage | Rhi::NextUse::CopySource}};
+    if (!Rhi::current_device().graphics().dispatch({.program = m_reduce_program.handle(),
+                                                    .x = 1,
+                                                    .resources = ctx.registry,
+                                                    .samples = scene,
+                                                    .buffers = output,
+                                                    .exit = Rhi::ComputeExit::UnbindBuffers}))
+        return false;
     if (m_readback.ensure(sizeof(float), 3) && m_readback.begin()) {
-        m_readback.copy_region(m_reduce_ssbo, 0, 0, sizeof(float));
+        m_readback.copy_region(m_reduce_ssbo.handle(), 0, 0, sizeof(float));
         m_readback.submit();
     }
     return true;
 }
 
 void LuminanceMeterPass::destroy() {
-    if (m_reduce_program) {
-        Luminumbra::Rendering::AttributedGl::DeleteProgram(glDeleteProgram, m_reduce_program);
-        m_reduce_program = {};
-    }
-    if (m_reduce_ssbo) {
-        glDeleteBuffers(1, &m_reduce_ssbo);
-        m_reduce_ssbo = 0;
-    }
+    m_reduce_program.reset();
+    m_reduce_ssbo.reset();
     m_readback.shutdown();
 }
 

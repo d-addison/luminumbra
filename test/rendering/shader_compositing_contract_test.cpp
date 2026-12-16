@@ -941,20 +941,23 @@ TEST(GlassOitContract, DestroyedBeforeLightingDepthInEveryLifecyclePath) {
     const auto registry = ReadShader("src/luminumbra_client/rendering/RenderResourceRegistry.cpp");
     const auto replacement =
         ExtractBlock(registry, "bool RenderResourceRegistry::replace_targets(");
-    const auto cleanup = ExtractBlock(replacement, "class Cleanup");
-    ExpectContains(cleanup, "m_registry.destroy_all_owned();");
-    const auto guard = replacement.find("const Cleanup cleanup{replacement};");
+    const auto cleanup =
+        ExtractBlock(registry, "RenderResourceRegistry::~RenderResourceRegistry()");
+    ExpectContains(cleanup, "destroy_all_owned();");
+    const auto guard = replacement.find("RenderResourceRegistry replacement;");
     const auto allocate = replacement.find("replacement.create_texture(");
-    const auto publish = replacement.find("std::swap(value, m_owned_renderbuffers.at(name));");
+    const auto publish =
+        replacement.find("publish(m_owned_renderbuffers, replacement.m_owned_renderbuffers);");
     ASSERT_NE(guard, std::string::npos);
     ASSERT_NE(allocate, std::string::npos);
     ASSERT_NE(publish, std::string::npos);
     EXPECT_LT(guard, allocate); // Partial allocation and FBO failure retain the cleanup guard.
     EXPECT_LT(allocate, publish);
-    ExpectContains(replacement, "!replacement.create_fbo(name, fbo.desc).id");
+    ExpectContains(replacement, "!replacement.create_fbo(name, fbo.desc)");
     // Success retires old targets through the same guard; rollback retires only
     // candidates. In either case every framebuffer precedes depth storage.
-    const auto retire = ExtractBlock(registry, "void RenderResourceRegistry::destroy_all_owned()");
+    const auto storage = ReadShader("src/luminumbra_client/rendering/rhi/gl/ResourceStorage.cpp");
+    const auto retire = ExtractBlock(storage, "void RenderResourceRegistry::destroy_all_owned()");
     const auto delete_fbos = retire.find("glDeleteFramebuffers(");
     const auto delete_depth = retire.find("glDeleteRenderbuffers(");
     ASSERT_NE(delete_fbos, std::string::npos);

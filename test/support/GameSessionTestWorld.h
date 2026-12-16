@@ -118,11 +118,13 @@ inline entt::entity ClockTestPlant(entt::registry& registry, const Luminumbra::V
     return plant;
 }
 
-// Preserve the historical fixture bytes, including whitespace. The only change
-// to the expected region manifest is the required terrain generation marker.
+// Preserve historical payloads and whitespace. Only the two mandatory
+// compatibility markers are added to the expected manifest.
 inline std::string ExpectedRegionMember(const fs::path& name, std::string bytes) {
-    if (name == "world-manifest.json" && bytes.ends_with("\n}\n"))
+    if (name == "world-manifest.json" && bytes.starts_with("{\n") && bytes.ends_with("\n}\n")) {
+        bytes.insert(2, "    \"authorityRulesRevision\": 19,\n");
         bytes.insert(bytes.size() - 3, ",\n    \"terrainGenerationRevision\": 1");
+    }
     return bytes;
 }
 

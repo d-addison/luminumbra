@@ -96,7 +96,7 @@ duration; it does not select camera poses or end the traversal. The measured
 frame count equals the expected tick count, within the 18000-frame capacity.
 Streaming transients inside the measured window are included. The example is
 surface flight only. The scripted workloads below use traversal v2 and artifact
-v4; edited-world bake qualification remains separate.
+v4. Native fixture recording uses the schedule below.
 
 ## Far budget observations (issue #133)
 
@@ -579,7 +579,7 @@ traversal v1 retain their existing contracts. V4 requires one of these scripts:
 
 | Script in `tools/perf/fixtures` | Workload | Fixed schedule at 30 ticks/second |
 |---|---|---|
-| `cave.traversal` | `cave` | Prepare a connected shaft/tunnel with tick-zero digs, descend from Y=80 to Y=-8 by tick 600, traverse to X=56 by tick 1200, hold through 1800 |
+| `cave.traversal` | `cave` | Prepare the shaft at tick zero, finish the tunnel at tick 120, commit and bake at 180, descend from Y=80 to Y=-8 by tick 600, traverse to X=56 by tick 1200, hold through 1800 |
 | `edit.traversal` | `edit` | Dig at tick 120 and fill at tick 300, both at (8,12,8), radius 8 m; hold the camera throughout |
 | `region-crossing.traversal` | `region_crossing` | Travel from X=8 to X=2056 by tick 600, return during ticks 900–1500, hold through 1800 |
 | `save-load.traversal` | `save_load` | Save at tick 240, reload at 300, hold through 1200, resume the path through 1800 |
@@ -628,6 +628,13 @@ workload permits only the action sequence in the table; unsupported versions,
 workloads, malformed/truncated fields and trailing tokens refuse. Both parsers
 accept LF and CRLF; scripts use ASCII tokens and whitespace, within the existing
 1 MiB file bound. Files that change size during native reading refuse.
+
+A cave or edit script can end with `commit_and_bake <tick>` after its final
+positive edit tick, within the measured window. The canonical cave and edited
+scripts require this directive. The checkpoint commits a new snapshot, verifies
+the identified edit by reading the committed terrain and encodes V1–V5 tiles
+from that generation in memory. The final edited-world fill runs at tick 1360
+and the checkpoint runs at 1380.
 
 Cave preparation uses the normal terrain edit/remesh path to establish a fixed
 route, rather than searching for a different entrance at runtime. Qualification
@@ -722,7 +729,8 @@ additional required evidence is:
 | `windows.warmup` | Every warmup `frame_wall_samples_ms`, plus distribution with p50/p95/p99/max/MAD, sample and unavailable counts |
 | `windows.measured` | Full measured frame-wall distribution, identical to the top-level distribution |
 | Each window's `foliage` | Actual `instances`, density-admitted `candidates`, submitted `candidate_slots`, `backend` (CPU/GPU), `observation: "window_end"` |
-| `workload.actions` | Observed tick, action name, success and modified chunk count; dig/fill in the edit workload must change terrain |
+| `workload.actions` | Observed tick, action name, success and modified chunk count; each measured dig/fill must change terrain |
+| `workload.checkpoint` | When scripted, the final edit and commit ticks and frames, commit success, previous and committed generation, snapshot digest and V1–V5 generations, tile/brick counts and encoded tile digests |
 | `workload.observations` | Consecutive tick/frame IDs, menu/pause state and visible document, region key/transitions, far/cave policies, underground and camera-in-air flags, terrain uploads, foliage build generation, queue counters and settled flag |
 
 Startup is elapsed time for initialization, not a rendered frame distribution.
@@ -945,9 +953,10 @@ For planning alone, omit the second invocation and its exit check. The plan
 records the selected overlay, display, profile, timing target and both commands
 for each ready cell. Run through the runner so it stages the overlay, override
 declaration and traversal snapshot. A full run returns 3 when some cells remain
-unevaluated and no other failures occur. Only surface flight currently has all
-inputs. Twelve fixed-view cells need recorded poses, twelve need native pose
-confirmation and eight need canonical cave-walk or edited-world-tour scripts.
+unevaluated and no other failures occur. All three traversal scripts are pinned.
+For native pose and world identity recording, follow `tools/perf/qualification/README.md`.
+The recording plan covers all 36 rendering cells and 32 far-budget cells.
+Hidden v4 checkpoint observations carry no render floor verdict.
 
 Each measured artifact retains `frame_samples` and the validated distributions.
 The aggregate includes the distributions and `verdict.target.p99_met` for both
@@ -1185,15 +1194,30 @@ runs produce no dump or image copies. POSIX retains its existing launch behavior
 Failure evidence uses a fresh `native-failure-*` directory beside the process
 receipt, under `test-artifacts` for integrated tests. The `native_diagnostics`
 receipt field records exception code, instruction address, access type/address,
-registers, loaded module paths/bases, retention status and image hashes. A normal
-minidump retains exception context, thread stacks and modules; full process memory
-is excluded. Capture requires the faulting thread's stack/context and rejects
-partial or mismatched dumps. Timeout evidence explicitly reports no exception dump.
-The collector holds loaded image file handles and copies the launch executable
-only when its SHA-256 matches the launch receipt, plus relevant GL/Vulkan modules
-including Mesa. Adjacent PDB and debug files are retained as symbol candidates;
-their debugger build identity still needs validation. Missing or failed evidence
-is an explicit error and cannot make a crash or timeout pass.
+registers, loaded module identities, retention status and image hashes.
+Before fixture cleanup, the collector writes `exception.dmp` and a portable
+`manifest.json`. It checks the exception and registers against the debug event
+and requires a module list and thread stacks with contexts. Timeout evidence
+explicitly reports no exception dump.
+
+The manifest uses module basenames, load addresses, PE image identities and
+file versions or SHA-256 hashes. The collector copies the executable and loaded
+graphics modules, including Mesa, through the loader's file handles. It checks
+the executable against the launch SHA-256 and each retained image against the
+dump. The `symbols` field identifies the PDB matching the executable's CodeView
+GUID and age or the MinGW executable with embedded DWARF information and line
+tables. Additional adjacent symbol files remain candidates. Raw dumps include
+stack memory and can contain paths. Treat the diagnostic artifacts as sensitive.
+
+Both Windows jobs run `tools/perf/render_crash_bundle.py` before the test
+evidence upload, including after CTest failures. For verified crashes,
+`test-artifacts/render-crashes.json` lists each case, bundle, executable hash
+and the faulting module and relative address when the instruction maps to an
+image. To recheck a downloaded bundle,
+run `python3 -B tools/perf/render_crash_bundle.py --bundle <native-failure-directory>`.
+The validator checks file hashes and reconstructs the manifest from the dump and
+retained images. Missing or mismatched evidence fails validation. A crash or
+timeout still fails the original test.
 
 Collection caps are 512 live module handles, 32 image/symbol files, 512 MiB total
 image/symbol bytes, 1 MiB copy blocks and a 64 MiB dump enforced before each dump
@@ -1206,13 +1230,13 @@ native access violation remains unresolved until matching CI evidence locates it
 cause; these diagnostics claim no rendering fix.
 
 Windows CTest also registers `RenderCrashCaptureWindows.test_success_and_expected_refusal`
-and `RenderCrashCaptureWindows.test_unhandled_access_violation`. These use real
-debug events with eight-second child deadlines: expected exits retain no images,
-and an unhandled native-thread read fault requires a validated bounded dump,
-registers and a matching retained executable. Their logs and receipts remain in
-`test-artifacts/render-debugger` for both Windows uploads. Device-free mocks do
-not establish native debugger correctness; native smoke execution and diagnosis
-of the original render crash remain pending Windows evidence.
+and `RenderCrashCaptureWindows.test_unhandled_access_violation`. Expected exits
+retain no images. The second case launches `render_measurement_test` in a
+Windows-only helper mode that loads the graphics libraries and faults on a
+worker thread. The test checks that the faulting instruction lies inside the
+retained executable and that its symbols and the staged Mesa hashes match.
+Both uploads retain the smoke evidence in `test-artifacts/render-debugger`.
+Native verification and diagnosis of the original render crash remain pending.
 
 Terminal shutdown now emits seven timestamped `Shutdown stage:` breadcrumbs:
 `query_cleanup_started`, `query_cleanup_finished`, `world_readers_drain_started`,

@@ -992,20 +992,22 @@ TEST(DiagnosticContributions, UnsupportedAndStaleInputsAreHatchedWithoutSampling
     EXPECT_NE(pass.find("overlay shader unavailable: solid magenta error sentinel"),
               std::string::npos);
     const auto lighting = Source("src/luminumbra_client/rendering/passes/LightingPass.cpp");
+    const auto encoder = Source("src/luminumbra_client/rendering/rhi/gl/GraphicsDevice.cpp");
+    const auto allocation = Source("src/luminumbra_client/rendering/rhi/gl/DrawResources.cpp");
+    EXPECT_LT(allocation.find("GL_MAX_TEXTURE_SIZE"), allocation.find("glTexStorage2D"));
     for (const auto* check : {"texture == 0 || framebuffer_ == 0",
                               "occupied != GL_NONE",
-                              "GL_MAX_TEXTURE_SIZE",
                               "GL_MAX_DRAW_BUFFERS",
                               "glCheckFramebufferStatus",
                               "glDrawBuffers(count_, buffers_.data())",
                               "glColorMaski(1, mask_[0]",
                               "contribution.detach()"}) {
-        EXPECT_NE(lighting.find(check), std::string::npos) << check;
+        EXPECT_NE(encoder.find(check), std::string::npos) << check;
     }
-    EXPECT_NE(lighting.find("m_contribution_source_program != m_lighting_shader->Id()"),
+    EXPECT_NE(lighting.find("m_contribution_source_program != m_lighting_shader->handle()"),
               std::string::npos);
     EXPECT_LT(lighting.find("contribution_extent(ctx.internal_w()"),
-              lighting.find("glTexStorage2D"));
+              lighting.find("Rhi::create_attachment("));
 }
 
 template<typename Draw>
@@ -2425,7 +2427,7 @@ TEST(DiagnosticContributions, EveryFullscreenOverlayDrawIsGuardedByAFillPolygonM
     EXPECT_NE(execute.find("if (identity_view || contribution_view) {\n        // Both programs"),
               std::string::npos);
 
-    const auto lighting = Source("src/luminumbra_client/rendering/passes/LightingPass.cpp");
+    const auto lighting = Source("src/luminumbra_client/rendering/rhi/gl/GraphicsDevice.cpp");
     const auto attachment_begin = lighting.find("class ContributionAttachment {");
     const auto attachment_end = lighting.find("} // namespace", attachment_begin);
     ASSERT_NE(attachment_begin, std::string::npos);
