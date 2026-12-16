@@ -1362,7 +1362,7 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
                          "actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0")
         self.assertEqual(value(selector, "python-version", 10), "${{ steps.floor.outputs.version }}")
         self.assertIn("check_python_floor.py --print-floor", job)
-        self.assertIn("python3 -B tools/ci/ci_paths.py python-tests", job)
+        self.assertIn("run: python3 -B tools/ci/ci_paths.py python-tests --jobs 2\n", job)
         self.assertIn("list: pip/floor.txt", job)
         self.assertIn("python: python3", job)
         for pin in ("numpy==", "Pillow==", "jsonschema=="):
@@ -2549,7 +2549,7 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
     def test_every_preexisting_ci_job_definition_is_unchanged(self):
         # Pin literal check names and existing limits and gates.
         expected = {
-            "python-floor": "3961aa94287837e9772dc4a81e1b4a2c77f457ca73034be1e651055658d6c66d",
+            "python-floor": "7bbacdb9a64d0e45abd547adb151899b5a5082a3dce173f41a44df31747338fb",
             "changes": "ee44cbd3bd4de35af5c4fe902e02b3db0aaafdde796dfa739e30f22b4122e833",
             # Qualification target partitions and their required-name aggregate.
             "linux-gcc-build-1": "202328720fec33624cb1df7c270a73c5179c8d00e569df41389d7ad4754d2f3a",
@@ -4613,7 +4613,7 @@ class WorkflowUcrtClassifierPolicyTests(WorkflowPolicyFixture, unittest.TestCase
         self.assertLess(script.index("Enter-VsDevShell "), script.index("Set-Alias -Name python"))
         self.assertLess(script.index("Set-Alias -Name python"), script.index("python -B tools/ci/ci_paths.py"))
         linux_step = next(step for step in steps(ci["python-contracts"]) if "name: Run standalone Python contracts" in step)
-        self.assertEqual(value(linux_step, "run", 8), "python3 -B tools/ci/ci_paths.py python-tests")
+        self.assertEqual(value(linux_step, "run", 8), "python3 -B tools/ci/ci_paths.py python-tests --jobs 2")
         aggregate = ci["windows-msvc-result"]
         self.assertEqual(value(aggregate, "name", 4), "Windows / MSVC")
         self.assertEqual(value(aggregate, "needs", 4), "[changes, windows-msvc, windows-msvc-python-contracts]")
