@@ -13,6 +13,9 @@ import types
 import unittest
 from unittest import mock
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools/ci"))
+from fault_paths import same_path
+
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import check_gl_debug_log as checker
@@ -346,7 +349,7 @@ class ProcessReceiptSummaryTest(unittest.TestCase):
         original_lstat = Path.lstat
 
         def lstat(path, *args, **kwargs):
-            if Path(path) == link:
+            if same_path(path, link):
                 return mock.Mock(st_mode=stat.S_IFLNK | 0o777)
             return original_lstat(path, *args, **kwargs)
 
@@ -363,7 +366,7 @@ class ProcessReceiptSummaryTest(unittest.TestCase):
         original_lstat = Path.lstat
 
         def lstat(candidate, *args, **kwargs):
-            if Path(candidate) == log:
+            if same_path(candidate, log):
                 return mock.Mock(st_mode=stat.S_IFLNK | 0o777)
             return original_lstat(candidate, *args, **kwargs)
 
@@ -393,7 +396,7 @@ class ProcessReceiptSummaryTest(unittest.TestCase):
         for target in (receipt, log):
             with self.subTest(target=target.name):
                 def replace_at_open(path, root):
-                    if path == target:
+                    if same_path(path, target):
                         # Model a symlink/ancestor swap returning an outside handle;
                         # no symlink privileges or renaming open Windows files needed.
                         descriptor = os.open(outside, os.O_RDONLY | getattr(os, 'O_BINARY', 0))
@@ -441,7 +444,7 @@ class ProcessReceiptSummaryTest(unittest.TestCase):
                 descriptors = []
 
                 def replace_at_open(path, root):
-                    if path == target:
+                    if same_path(path, target):
                         # Both files are closed; this also works with Windows
                         # mandatory sharing rules and cannot reuse the old inode.
                         os.replace(replacement, target)
@@ -486,7 +489,7 @@ class ProcessReceiptSummaryTest(unittest.TestCase):
 
                     def changed_path_metadata(path, *args, **kwargs):
                         info = original_lstat(path, *args, **kwargs)
-                        if path == target and (descriptor_seen or field == 'st_ino'):
+                        if same_path(path, target) and (descriptor_seen or field == 'st_ino'):
                             values = {name: getattr(info, name) for name in (
                                 'st_mode', 'st_dev', 'st_ino', 'st_size', 'st_mtime_ns', 'st_ctime_ns')}
                             values[field] = 0 if field == 'st_ino' else values[field] + 1
@@ -516,17 +519,17 @@ class ProcessReceiptSummaryTest(unittest.TestCase):
                     descriptors = []
 
                     def open_descriptor(path, root):
-                        if path == target and not after_open:
+                        if same_path(path, target) and not after_open:
                             path.unlink()
                         descriptor = original_open(path, root)
-                        if path == target:
+                        if same_path(path, target):
                             descriptors.append(descriptor)
                         return descriptor
 
                     def lstat(path, *args, **kwargs):
                         # Simulate disappearance without unlinking an open file
                         # on Windows. Initially absent logs remain covered above.
-                        if path == target and descriptors:
+                        if same_path(path, target) and descriptors:
                             raise FileNotFoundError(str(path))
                         return original_lstat(path, *args, **kwargs)
 
@@ -666,7 +669,7 @@ class ProcessReceiptSummaryTest(unittest.TestCase):
         original = os.open
 
         def replace_at_open(path, flags, *args, **kwargs):
-            if path == receipt.name:
+            if same_path(path, receipt.name):
                 receipt.unlink()
                 receipt.symlink_to(outside)
             return original(path, flags, *args, **kwargs)
