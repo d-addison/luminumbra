@@ -134,10 +134,44 @@ bool ImportError(const char* rule, const std::string& message) {
     return false;
 }
 
+// cgltf_validate reads index data. Check storage before it forms pointers or
+// computes an end offset from the supplied count and stride.
+bool ValidateMeshStorage(const cgltf_data& data) {
+    for (size_t i = 0; i < data.buffers_count; ++i) {
+        if (!data.buffers[i].data)
+            return ImportError("mesh.buffer", "Missing data for buffer " + std::to_string(i));
+    }
+    for (size_t i = 0; i < data.buffer_views_count; ++i) {
+        const auto& view = data.buffer_views[i];
+        if (!view.buffer || view.offset > view.buffer->size ||
+            view.size > view.buffer->size - view.offset)
+            return ImportError("mesh.buffer",
+                               "Buffer view " + std::to_string(i) + " exceeds its buffer.");
+    }
+    for (size_t i = 0; i < data.accessors_count; ++i) {
+        const auto& a = data.accessors[i];
+        const auto* view = a.buffer_view;
+        if (!view)
+            continue; // Required mesh attributes must also have explicit storage below.
+        const size_t component = cgltf_component_size(a.component_type);
+        const size_t width = cgltf_calc_size(a.type, a.component_type);
+        if (!component || !width || !a.count || a.stride < width || a.stride > 252 ||
+            view->stride % 4 || view->offset % component || a.offset % component ||
+            a.offset > view->size || width > view->size - a.offset ||
+            a.count - 1 > (view->size - a.offset - width) / a.stride)
+            return ImportError("mesh.accessor",
+                               "Accessor " + std::to_string(i) +
+                                   " has invalid buffer view bounds, alignment or stride.");
+    }
+    return true;
+}
+
 bool FiniteAffine(const ImportMatrix& matrix) {
     return std::all_of(matrix.begin(), matrix.end(), [](float v) { return std::isfinite(v); }) &&
            matrix[3] == 0 && matrix[7] == 0 && matrix[11] == 0 && matrix[15] == 1;
 }
+
+bool ValidateStaticLocal(const ImportMatrix& local, size_t index);
 
 bool CollectStaticInstances(const cgltf_data* data, std::vector<StaticInstance>& instances) {
     for (size_t i = 0; i < data->extensions_required_count; ++i) {
@@ -202,9 +236,8 @@ bool CollectStaticInstances(const cgltf_data* data, std::vector<StaticInstance>&
         }
         ImportMatrix local;
         cgltf_node_transform_local(node, local.data());
-        if (!FiniteAffine(local))
-            return ImportError("scene.transform",
-                               "Expected finite affine transform on node " + std::to_string(index));
+        if (!ValidateStaticLocal(local, index))
+            return false;
         ImportMatrix world{};
         for (size_t col = 0; col < 4; ++col) {
             for (size_t row = 0; row < 4; ++row) {
@@ -290,6 +323,18 @@ public:
     }
 };
 
+bool ValidateStaticLocal(const ImportMatrix& local, size_t index) {
+    if (!FiniteAffine(local))
+        return ImportError("scene.transform",
+                           "Expected finite affine transform on node " + std::to_string(index));
+    // Rounding during composition can give a singular ancestor a nonzero
+    // world determinant, e.g. a zero scale between two rotations.
+    if (StaticTransform(local).IsSingular())
+        return ImportError("scene.singular_transform",
+                           "Remove singular transform on node " + std::to_string(index));
+    return true;
+}
+
 bool AppendStaticPrimitive(const cgltf_primitive& primitive,
                            const StaticInstance& instance,
                            size_t primitiveIndex,
@@ -333,6 +378,8 @@ bool AppendStaticPrimitive(const cgltf_primitive& primitive,
     if (position->is_sparse || normal->is_sparse || uv->is_sparse || index->is_sparse)
         return fail("mesh.sparse_accessor",
                     "Expand sparse attributes and indices before conversion.");
+    if (!position->buffer_view || !normal->buffer_view || !uv->buffer_view || !index->buffer_view)
+        return fail("mesh.accessor", "Supply buffer views for all mesh attributes and indices.");
     if (position->type != cgltf_type_vec3 || normal->type != cgltf_type_vec3 ||
         uv->type != cgltf_type_vec2 || position->count == 0 || normal->count != position->count ||
         uv->count != position->count)
@@ -1325,6 +1372,46 @@ struct LtexMip {
     std::vector<uint8_t> pixels; // width * height * channels
 };
 
+// A byte a becomes covered at scale (threshold - 0.5) / a. Walk those
+// transitions exactly: a fixed-step search can jump several at low cutoffs.
+void PreserveInlineCoverage(LtexMip& mip,
+                            uint32_t threshold,
+                            uint64_t baseCovered,
+                            uint64_t baseTexels) {
+    std::array<uint32_t, 256> histogram{};
+    for (size_t p = 3; p < mip.pixels.size(); p += 4)
+        ++histogram[mip.pixels[p]];
+
+    // Compare counts by cross multiplication, preferring more coverage on a tie.
+    // If even all nonzero texels fall short, saturate them as before.
+    const uint64_t target = baseCovered * (mip.pixels.size() / 4);
+    constexpr uint32_t steps = 256;
+    uint32_t numerator = target == 0 ? 1u : steps * steps;
+    uint32_t denominator = steps;
+    uint64_t below = 0;
+    for (uint32_t a = 255; a > 0 && below < target; --a) {
+        const uint64_t above = below + histogram[a] * baseTexels;
+        if (above >= target) {
+            const bool include = above - target <= target - below;
+            // Retain the old 1/256 scale whenever it separates the two
+            // counts. Otherwise use the exact rational transition.
+            const uint32_t edge = (2 * threshold - 1) * (steps / 2);
+            numerator = (edge + a - 1) / a - (include ? 0u : 1u);
+            const uint32_t first = include ? a : a + 1;
+            if ((first - 1) * numerator >= edge || first * numerator < edge) {
+                numerator = 2 * threshold - 1;
+                denominator = 2 * first;
+            }
+            break;
+        }
+        below = above;
+    }
+    for (size_t p = 3; p < mip.pixels.size(); p += 4) {
+        const uint32_t scaled = (mip.pixels[p] * numerator + denominator / 2) / denominator;
+        mip.pixels[p] = static_cast<uint8_t>(std::min(scaled, 255u));
+    }
+}
+
 // Box-filter downsample by 2 (floored, min 1). Averages the up-to-4 source
 // texels covering each destination texel; deterministic integer rounding.
 LtexMip BoxFilterDownsample(const LtexMip& src, uint32_t channels) {
@@ -1534,21 +1621,22 @@ bool process_material_texture_with_cutoff(const std::string& input_path,
         // Preserve the existing native texture import ABI and its byte-level fixtures.
         mips = BuildMipChain(std::move(base), channels);
     } else {
-        auto coverage = [alpha_cutoff, inline_coverage](const LtexMip& mip, float scale) {
+        // Retain the existing external-mask path's exact arithmetic.
+        auto coverage = [](const LtexMip& mip, float scale) {
             size_t covered = 0;
-            for (size_t p = 3; p < mip.pixels.size(); p += 4) {
-                if (inline_coverage) {
-                    // Measure the quantized bytes that the shader will sample.
-                    const auto alpha = std::clamp(std::lround(mip.pixels[p] * scale), 0l, 255l);
-                    covered += static_cast<float>(alpha) >= alpha_cutoff * 255.0f;
-                } else {
-                    // Retain the existing external-mask path's exact arithmetic.
-                    covered += mip.pixels[p] * scale >= 127.5f;
-                }
-            }
+            for (size_t p = 3; p < mip.pixels.size(); p += 4)
+                covered += mip.pixels[p] * scale >= 127.5f;
             return static_cast<float>(covered) / static_cast<float>(mip.width * mip.height);
         };
-        const float base_coverage = coverage(base, 1.0f);
+        const float base_coverage =
+            !inline_coverage && !alpha_mask.empty() ? coverage(base, 1.0f) : 0;
+        const uint32_t threshold =
+            alpha_cutoff > 0 ? static_cast<uint32_t>(std::ceil(alpha_cutoff * 255.0f)) : 0;
+        uint64_t baseCovered = 0;
+        if (threshold > 0) {
+            for (size_t p = 3; p < base.pixels.size(); p += 4)
+                baseCovered += base.pixels[p] >= threshold;
+        }
         mips.push_back(std::move(base));
         while (mips.back().width > 1 || mips.back().height > 1) {
             const auto& source = mips.back();
@@ -1570,8 +1658,9 @@ bool process_material_texture_with_cutoff(const std::string& input_path,
                 return false;
             if (normal_map) {
                 normalize_normals(mip);
-            } else if ((!alpha_mask.empty() && !inline_coverage) || alpha_cutoff > 0) {
-                // Preserve cutout coverage at the declared shader threshold.
+            } else if (threshold > 0) {
+                PreserveInlineCoverage(mip, threshold, baseCovered, mips.front().pixels.size() / 4);
+            } else if (!alpha_mask.empty() && !inline_coverage) {
                 float lo = 0.0f, hi = 256.0f;
                 for (int iteration = 0; iteration < 16; ++iteration) {
                     const float mid = (lo + hi) * 0.5f;
@@ -1665,7 +1754,11 @@ bool process_gltf_checked(const std::string& input_path, const std::string& outp
     }
 
     if (cgltf_load_buffers(&options, data, input_path.c_str()) != cgltf_result_success) {
-        std::cerr << "Error: Could not load glTF buffers for: " << input_path << std::endl;
+        cgltf_free(data);
+        return ImportError("mesh.buffer", "Could not load glTF buffers for: " + input_path);
+    }
+
+    if (!ValidateMeshStorage(*data)) {
         cgltf_free(data);
         return false;
     }
