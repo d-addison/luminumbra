@@ -42,7 +42,15 @@ class PrefabContracts(unittest.TestCase):
     def test_refuses_ambiguous_or_unfaithful_authored_content(self):
         def bad_uv(d):
             d["materials"][1]["normalTexture"]["extensions"]["KHR_texture_transform"]["offset"]=[.5,0]
+        def singular_world(d):
+            # Each local determinant is 1e-9. Their product fails the runtime's
+            # world-space invertibility check even though both locals pass.
+            for node in d["nodes"][:2]:
+                node["scale"] = [.001, .001, .001]
         cases = [
+            (singular_world, "prefab.transform"),
+            (lambda d: d["bufferViews"][0].update(byteOffset=1), "prefab.accessor"),
+            (lambda d: d["bufferViews"][0].update(byteStride=13, byteLength=40), "prefab.accessor"),
             (lambda d: d["nodes"][2]["extras"].update({"luminumbra.object_id":"fixture.first"}), "prefab.identity"),
             (lambda d: d["nodes"][2].update(children=[0]), "prefab.hierarchy"),
             (lambda d: d["nodes"][2].update(mesh=99), "prefab.index"),
