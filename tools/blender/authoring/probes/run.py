@@ -58,7 +58,7 @@ def main():
     parser.add_argument("--suite", choices=("all", "prop", "plant", "character", "service", "viewport"), default="all")
     parser.add_argument("--require-baseline", action="store_true", help="Require a clean source checkout at the recorded baseline")
     parser.add_argument("--require-schemas", action="store_true", help="Fail if jsonschema is unavailable")
-    parser.add_argument("--blender-root", type=Path, help="Optional Blender 5.2.4 LTS installation to identify and validate packaging; never launched")
+    parser.add_argument("--blender-root", type=Path, help="Optional Blender 5.2.5 LTS installation to identify and validate packaging; never launched")
     args = parser.parse_args()
     if args.require_baseline:
         pin = command(["git", "rev-parse", "HEAD"], SOURCE)
