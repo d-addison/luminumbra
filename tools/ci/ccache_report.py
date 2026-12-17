@@ -8,6 +8,12 @@ cache hit can be shown to reproduce the object a miss produced.
 
 The report never fails a build by default: it is a measurement. Pass
 ``--fail-above`` to turn the share threshold into a failing exit status.
+
+``cleanups`` warns when ccache evicted entries while the build ran. A lane
+whose cap is smaller than the restored cache plus one build's misses evicts
+objects it needs later in the same build, so its hit rate collapses and the
+build can exceed the job limit.
+It never fails a build either.
 """
 
 from __future__ import annotations
@@ -216,6 +222,25 @@ def command_report(args: argparse.Namespace) -> int:
     return 1 if over and args.fail_above else 0
 
 
+def cleanup_warning(label: str, counters: Mapping[str, int]) -> str | None:
+    """Return a warning annotation when ccache evicted entries since ``ccache -z``."""
+    cleanups = counters.get("cleanups_performed", 0)
+    if cleanups <= 0:
+        return None
+    size_mb = counters.get("cache_size_kibibyte", 0) * 1024 / 1_000_000
+    cap_mb = counters.get("max_cache_size_kibibyte", 0) * 1024 / 1_000_000
+    return (f"::warning::{label}: ccache ran {cleanups} cleanups during this build "
+            f"({size_mb:.0f} MB of the {cap_mb:.0f} MB cap). The cache evicts entries "
+            "this build or the next one needs; raise CCACHE_MAXSIZE to twice one full build.")
+
+
+def command_cleanups(args: argparse.Namespace) -> int:
+    message = cleanup_warning(args.label, parse_print_stats(_read_stats(args)))
+    if message:
+        print(message)
+    return 0
+
+
 def sha256_file(path: Path) -> str:
     digest = hashlib.sha256()
     with open(path, "rb") as handle:
@@ -307,6 +332,12 @@ def build_parser() -> argparse.ArgumentParser:
     report.add_argument("--max-uncacheable-percent", type=float, default=5.0)
     report.add_argument("--fail-above", action="store_true")
     report.set_defaults(handler=command_report)
+
+    cleanups = commands.add_parser("cleanups", help="warn when ccache evicted entries during the build")
+    cleanups.add_argument("--label", required=True, help="lane name shown in the warning")
+    cleanups.add_argument("--ccache", default="ccache")
+    cleanups.add_argument("--stats-file", help="read --print-stats output from a file")
+    cleanups.set_defaults(handler=command_cleanups)
 
     snapshot = commands.add_parser("snapshot", help="hash every object under a build root")
     snapshot.add_argument("--root", required=True)
