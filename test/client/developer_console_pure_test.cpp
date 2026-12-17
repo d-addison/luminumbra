@@ -51,27 +51,17 @@ struct ConsoleFixture : testing::Test {
 };
 
 TEST_F(ConsoleFixture, CompleteInventoryDefaultsBindingsAndUnavailableRows) {
-    const std::vector<std::string> ids{"perf.hud",
-                                       "perf.gpu",
-                                       "render.shaders",
-                                       "shader.reload",
-                                       "render.debug_views",
-                                       "render.wireframe",
-                                       "world.generation",
-                                       "client.settings",
-                                       "runtime.time",
-                                       "runtime.time_indicator",
-                                       "player.state",
-                                       "farm.debug",
-                                       "world.creature_labels",
-                                       "ui.data_stream",
-                                       "ui.debugger",
-                                       "console.help",
-                                       "assets.models",
-                                       "assets.animations",
-                                       "assets.materials",
-                                       "render.environment",
-                                       "system.config"};
+    const std::vector<std::string> ids{"perf.hud",           "perf.gpu",
+                                       "render.shaders",     "shader.reload",
+                                       "render.debug_views", "render.wireframe",
+                                       "world.generation",   "client.settings",
+                                       "runtime.time",       "runtime.time_indicator",
+                                       "player.state",       "farm.debug",
+                                       "world.regions",      "world.creature_labels",
+                                       "ui.data_stream",     "ui.debugger",
+                                       "console.help",       "assets.models",
+                                       "assets.animations",  "assets.materials",
+                                       "render.environment", "system.config"};
     const auto& defs = console.Widgets().List();
     ASSERT_EQ(defs.size(), ids.size());
     for (std::size_t i = 0; i < ids.size(); ++i) {
@@ -1259,7 +1249,7 @@ TEST(DeveloperWidgets, CompleteAdaptersShareRowsCommandsShortcutsAndCloseButtons
     frame.draw = [&](const WidgetDef&, const DrawFn& contents) {
         contents(frame);
     };
-    ASSERT_EQ(console.Widgets().List().size(), 21u);
+    ASSERT_EQ(console.Widgets().List().size(), 22u);
     console.Widgets().DrawVisible(frame, Presentation::PassiveOverlay);
     EXPECT_EQ(draws["perf.hud"], 1);
     EXPECT_EQ(draws["runtime.time_indicator"], 1);
@@ -1366,7 +1356,7 @@ TEST(DeveloperWidgets, MissingServicesStayListedAndResolveCurrentOwners) {
                                 }};
     DeveloperConsole console;
     console.Initialize({}, RegisterDeveloperWidgets(services));
-    EXPECT_EQ(console.Widgets().List().size(), 21u);
+    EXPECT_EQ(console.Widgets().List().size(), 22u);
     const auto* missing = console.Widgets().Find("perf.gpu");
     ASSERT_NE(missing, nullptr);
     EXPECT_FALSE(missing->available().available);
