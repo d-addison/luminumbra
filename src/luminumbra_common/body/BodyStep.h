@@ -101,6 +101,9 @@ struct Decision {
     std::int32_t pitch = 0;
     std::uint16_t stamina_cost = 0;
     std::uint32_t mass_g = 0; // zero keeps the original equal split of pair impulses
+    // Optional cleared action pose, immutable through Contacts. Posture still
+    // selects the shapes to commit for the following tick.
+    const SweepShapeSet* travel_shapes = nullptr;
 };
 
 // Strafe and Forward axes scaled by pace, turned by the post-look yaw. A

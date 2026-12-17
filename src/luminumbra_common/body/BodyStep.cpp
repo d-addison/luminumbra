@@ -73,6 +73,9 @@ struct Work {
     Decision decision;
     SweepShapeSet end_shapes;
     BodyState proposed;
+    [[nodiscard]] const SweepShapeSet& travel(const BodyEntry& entry) const {
+        return decision.travel_shapes ? *decision.travel_shapes : entry.shapes;
+    }
     std::vector<SweepHit> contacts;
     std::uint64_t pose_begin = 0;
     std::uint64_t pose_end = 0;
@@ -254,13 +257,13 @@ BodyStepResult StepBodies(BodyRegistry& registry, std::uint64_t tick, const Step
         request.delta_yaw = item.decision.delta_yaw;
         MotionResult motion;
         const SweepFault fault = IntegrateAndConstrain(
-            item.proposed, entry.shapes, request, *candidates, entry.profile, budget, motion);
+            item.proposed, item.travel(entry), request, *candidates, entry.profile, budget, motion);
         if (fault != SweepFault::None) {
             return refuse(RefusalReason::Sweep, fault, item.key);
         }
         item.contacts = std::move(motion.contacts);
         if (hooks.posture) {
-            item.end_shapes = entry.shapes;
+            item.end_shapes = item.travel(entry);
             const DecideInput input{item.key, item.begin, item.resolved};
             const auto pose_fault =
                 hooks.posture(input, item.proposed, item.end_shapes, *candidates, budget);
@@ -291,7 +294,7 @@ BodyStepResult StepBodies(BodyRegistry& registry, std::uint64_t tick, const Step
         for (const Work& item : work) {
             SweepBody body;
             body.key = item.key;
-            body.shapes = entries[item.index].shapes;
+            body.shapes = item.travel(entries[item.index]);
             body.start = {item.begin.position_mm, item.begin.yaw};
             for (std::size_t axis = 0; axis < 3; ++axis) {
                 const std::int64_t d =

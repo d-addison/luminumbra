@@ -428,6 +428,33 @@ actions before spending. Milsim disables slide, dolphin-dive, aim assist and
 third person. The server can independently forbid third person, restrict an
 action or disable slide on any preset.
 
+### Isolated ground and shore fixture
+
+`TraversalMediumTimeline` opts into `ground.actions` with the compiled biped
+profile. No live host selects this adapter. Schema 1 stores the initiating
+edge sequence, world dive direction, slide rearm, consecutive water samples
+and last impact speed in a 14-byte slice. The common state carries the
+action, phase and medium. The ledger owns buffered presses and receipts.
+Module verbs 1–3 request slide, dive and dolphin-dive. Verb 4 addresses an
+active sequence. Core cancel still addresses a pending press. The fixture
+checks sprint at the last settled gait and allows a new slide after twelve
+complete ticks out of the action.
+
+The generated fixture charges one, two and three stamina points respectively
+on entry and four for its buffered jump. A dive covers 1.92 m and a
+dolphin-dive covers 3.2 m with a 360 mm peak. The solver sweeps the
+crouching or prone set and discards blocked travel. The downed body uses
+the prone set for at least twelve ticks. It tries both adjacent expansions
+in scratch and stays down until the full rise clears.
+
+The water fixture uses the frozen surface relative to the feet and the
+standing envelope height. At 70% immersion displacement balances unloaded
+mass. Each tick removes one quarter of the velocity error relative to the
+current and swimming wish, capped at 600 mm/s per component. Leaving the
+water removes thrust and drag immediately, even while the mode awaits a
+supported exit. The shared sweep applies world gravity once. These generated curves,
+costs and recovery values need review before live selection.
+
 ## Semantic rigs, motion and camera {#body-rig}
 
 ### One map, two consumers

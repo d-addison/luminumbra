@@ -75,6 +75,10 @@ set(COMMON_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/body/BodyPosture.cpp
     ${CMAKE_CURRENT_LIST_DIR}/ai/CreatureBodyIntent.cpp
     ${CMAKE_CURRENT_LIST_DIR}/body/BodyNavigation.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/body/GroundActions.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/animation/ActionPose.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/body/Buoyancy.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/body/FallRecovery.cpp
 
     # Read-only content overlays
     ${CMAKE_CURRENT_LIST_DIR}/vfs/ContentVfs.cpp
