@@ -14,11 +14,17 @@
 
 #include "rendering/passes/FoliagePass.h"
 
+#include <optional>
+
 namespace Luminumbra::Systems {
 class SHIELD_WorldSystem;
 }
 
 namespace Luminumbra::Rendering {
+
+// The surface column is shared by gameplay, preview and both capture paths.
+std::optional<FoliageScatterInput> FoliageScatterColumn(const Systems::SHIELD_WorldSystem& world,
+                                                        const glm::ivec3& coords);
 
 // Context handed (type-erased) to FoliagePass::SurfaceQuery callbacks.
 struct FoliageScatterContext {

@@ -391,8 +391,9 @@ TEST(DiagnosticAttribution, DefaultShaderTextIsUnchangedWithoutTheVariant) {
     // Re-pinned for the matte grass and dry soil roughness floor in terrainSurface.
     EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(Read("res/shaders/g_buffer.frag"))),
               0x2c223955486946dull);
+    // Re-pinned for the elevation-driven twilight exposure and grass tint.
     EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(Read("res/shaders/foliage.frag"))),
-              0x3f0fb8ee4100bc30ull);
+              0xf32bbf0570bc103aull);
     EXPECT_EQ(SourceHash(Read("res/shaders/instanced_mesh.vert")), 0xe283c01d1f6b9157ull);
     const auto create = Body((Read(kTargets) + Read(kPass)), "void CreateGBufferTargets(");
     Contains(create, "GL_COLOR_ATTACHMENT4");

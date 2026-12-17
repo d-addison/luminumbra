@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -22,7 +23,35 @@ struct FoliageScatterInput {
     glm::vec3 origin{0.0f};
     float extent_m = 32.0f;
     u8 biome_id = 255;
+    // Uniform density, or an upper bound for candidate enumeration. Only
+    // transition columns need interpolation. The immutable corner samples
+    // travel with the worker request, without any world access on the worker.
     float density = 0.0f;
+    std::optional<glm::vec4> density_corners{};
+
+    template<class Sample>
+    void sample_density(Sample sample) {
+        const float x = origin.x + extent_m;
+        const float z = origin.z + extent_m;
+        const glm::vec4 corners{
+            sample(origin.x, origin.z), sample(x, origin.z), sample(origin.x, z), sample(x, z)};
+        density = std::max({corners.x, corners.y, corners.z, corners.w});
+        if (corners == glm::vec4(density))
+            density_corners.reset();
+        else
+            density_corners = corners;
+    }
+
+    float density_at(float x, float z) const {
+        if (!density_corners.has_value())
+            return density;
+        // Adjacent columns use the same two endpoints and the same blend
+        // along their common edge. Ease to zero slope across that edge.
+        const auto& c = *density_corners;
+        const float u = glm::smoothstep(0.f, extent_m, x - origin.x);
+        const float v = glm::smoothstep(0.f, extent_m, z - origin.z);
+        return std::lerp(std::lerp(c.x, c.y, u), std::lerp(c.z, c.w, u), v);
+    }
 };
 
 struct FoliageGroundSample {
@@ -138,8 +167,10 @@ public:
                 const float x = chunk.origin.x + foliage_hash_unit(h0) * chunk.extent_m;
                 const float z = chunk.origin.z + foliage_hash_unit(h1) * chunk.extent_m;
                 const auto sample = sample_queries(queries, x, z);
-                samples.emplace_back(
-                    sample.height, sample.moisture, sample.slope, sample.valid ? 1.0f : 0.0f);
+                samples.emplace_back(sample.height,
+                                     sample.moisture,
+                                     sample.slope,
+                                     sample.valid ? chunk.density_at(x, z) : 0.0f);
             }
         } catch (...) {
             failed = true;

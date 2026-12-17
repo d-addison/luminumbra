@@ -4248,7 +4248,7 @@ class NightLightingSourceTests(unittest.TestCase):
         source = read(RENDERING / 'RenderPipeline.cpp')
         update = body(source, 'void RenderPipeline::update_time_of_day(')
         floor = ('m_skyAmbientColor = glm::max(m_skyAmbientColor, '
-                 'Rendering::TwilightAmbientFloor(sun_up_factor));')
+                 'Rendering::TwilightAmbientFloor(sun_up_factor, nightAmbient));')
         self.assertIn(floor, compact(update))
         floor_position = compact(update).index(floor)
         self.assertLess(compact(update).index('m_skyAmbientColor *= (amb_lum / new_lum);'),
@@ -4266,7 +4266,8 @@ class NightLightingSourceTests(unittest.TestCase):
             self.assertIn('kMoonKeyScale * u_moonIllum * SUN_IRRADIANCE_SCALE', source)
             self.assertNotIn('const vec3 kMoonColor', source)
         foliage = (ROOT / 'res/shaders/foliage.frag').read_text(encoding='utf-8')
-        self.assertIn('color *= mix(1.0, u_exposure, nightFactor);', foliage)
+        self.assertIn('float nightExposure = smoothstep(0.0, 0.32, u_sunDirection.y);', foliage)
+        self.assertIn('color *= mix(1.0, u_exposure, nightExposure);', foliage)
         source = (ROOT / 'src/luminumbra_client/rendering/passes/FoliagePass.cpp').read_text(encoding='utf-8')
         for field, uniform in (('moon_radiance', 'u_moonRadiance'),
                                ('moon_illumination', 'u_moonIllum'), ('exposure', 'u_exposure')):

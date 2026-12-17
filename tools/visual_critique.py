@@ -12,6 +12,7 @@ Usage:
   python tools/visual_critique.py combine <sweep_dir> <ai.json>    # merge AI critique
   python tools/visual_critique.py scene <image> [--config scene.json] [--weather W]
          [--time-of-day T] [--json OUT] [--strict]       # one --scene-config capture
+  python tools/visual_critique.py scene frame.ppm --config frame.manifest.json --ground-y Y --strict
 
   --strict : exit non-zero if ANY objective defect flag is raised. This is the
              mode the WorldVisualSweep validator gate runs. Per the
@@ -112,6 +113,7 @@ HARD_FLAGS = {
 # Issue #1873 single-frame detectors (tools/frame_defects.py). The last three thresholds
 # are provisional until a native recapture confirms them (see that module's docstring).
 HARD_FLAGS.update(frame_defects.FLAGS)
+HARD_FLAGS.update(("CHUNK_LUMA_STEP", "CHUNK_GRASS_STEP"))
 
 # Visual-FIDELITY-FLOOR flags (owner principle: minimum realistic fidelity at the
 # Battlefield 4/ / Frostbite level — don't ship flat/low-fi visuals). Distinct
@@ -490,6 +492,77 @@ def sky_step_metrics(a):
             "sky_seam_column_ratio": float(ratios[i]),
             "sky_seam_score": float(scores[i])}
 
+def chunk_edge_metrics(a, camera, ground_y):
+    """Project nearby 16 m borders onto a known, locally flat ground plane.
+
+    Compare paired three-pixel strips on each projected edge with randomly
+    offset parallel lines in the same columns. Use the capture manifest's
+    unjittered matrices. A camera alone cannot resolve ground elevation.
+    """
+    if not isinstance(camera, dict) or camera.get("matrix_order") != "column_major":
+        raise ValueError("chunk borders require column-major capture matrices")
+    convention = "right_handed_reversed_z_zero_to_one_unjittered"
+    if camera.get("projection_convention", convention) != convention:
+        raise ValueError("unsupported capture projection")
+    try:
+        view, projection = (np.asarray(camera[key], dtype=float).reshape(4, 4).T
+                            for key in ("view", "projection"))
+        eye = np.asarray(camera["position"], dtype=float)
+    except (KeyError, TypeError, ValueError) as error:
+        raise ValueError("invalid capture camera") from error
+    vp = projection @ view
+    if not (np.isfinite(vp).all() and eye.shape == (3,) and np.isfinite(eye).all()
+            and math.isfinite(ground_y)):
+        raise ValueError("invalid capture camera or ground height")
+    height, width = a.shape[:2]
+    rng = np.random.default_rng(2643)
+    borders, controls = [], []
+    # Ten chunks across the near field, 128 paired samples per edge. Trim
+    # intersections and omit foreshortened or mostly offscreen segments.
+    i, j = np.indices((10, 10)).reshape(2, -1) - 5
+    t = np.linspace(.06, .94, 128)
+    for axis in (0, 2):
+        for trial in range(9):
+            offset = 0 if not trial else rng.uniform(.25, .75, (len(i), 1))
+            world = np.ones((len(i), len(t), 4))
+            world[..., 1] = ground_y
+            world[..., axis] = (np.floor(eye[axis]/16) + i[:, None] + offset)*16
+            world[..., 2-axis] = (np.floor(eye[2-axis]/16) + j[:, None] + t)*16
+            clip = world @ vp.T
+            w = clip[..., 3]
+            valid = (w > 0) & (clip[..., 2] >= 0) & (clip[..., 2] <= w)
+            xy = clip[..., :2] / np.where(valid, w, 1)[..., None]
+            xy = (xy * [1, -1] + 1) * [width/2, height/2]
+            valid &= ((xy >= 3) & (xy < [width-3, height-3])).all(axis=-1)
+            for line, mask in zip(xy, valid):
+                segment = line[mask]
+                if len(segment) < 32:
+                    continue
+                dx, dy = segment[-1] - segment[0]
+                length = math.hypot(dx, dy)
+                if length < 24:
+                    continue
+                normal = np.array([-dy, dx])/length
+                strips = segment[:, None, :] + np.outer([-.5, -1.5, -2.5, .5, 1.5, 2.5], normal)
+                x, y = strips.astype(int).T
+                rgb = a[y, x].astype(float)
+                r, g, b = rgb.transpose(2, 0, 1)
+                green = (g > r+8) & (g > b+8) & (g > 50)
+                steps = [abs(p[:3].mean() - p[3:].mean()) for p in (luma(rgb), green)]
+                (controls if trial else borders).append(steps)
+    metrics = dict(borders=len(borders), controls=len(controls))
+    flags = []
+    if borders and len(controls) >= 8:
+        for index, (key, margin) in enumerate((("luma", 8.), ("grass", .15))):
+            step = max(pair[index] for pair in borders)
+            background = np.percentile(np.asarray(controls)[:, index], 95)
+            bound = max(margin, 2 * background)
+            metrics[key] = dict(step=float(step), background_p95=float(background), bound=float(bound))
+            if step > bound:
+                flags.append("CHUNK_" + key.upper() + "_STEP")
+    return metrics, flags
+
+
 def analyze_cell(path, m):
     """Thin wrapper: load the PNG and run the pure-numpy core. Kept so callers
     that have a file path do not need to touch Pillow themselves; the fixture
@@ -526,6 +599,9 @@ def analyze_array(a, m):
     scene_metrics, scene_flags = showcase_metrics(a, m)
     metrics.update(scene_metrics)
     flags.extend(scene_flags)
+    if "ground_y" in m:
+        metrics["chunk_edges"], edges = chunk_edge_metrics(a, m.get("camera"), m["ground_y"])
+        flags.extend(edges)
     # Brightness-normalized micro-contrast: |Laplacian| / mean-luma is light-independent,
     # so the SAME texture scores identically at noon and dusk (the raw |Laplacian| above
     # scales with luma and spuriously fails dim-but-textured terrain). This is the metric
@@ -728,7 +804,7 @@ def combine(sweep_dir, ai_json):
                          "objective_flags": c["flags"], "ai_notes": ai_notes})
     return {"objective": obj, "ai": ai, "high_confidence": high}
 
-def analyze_scene(image_path, config=None, weather=None, time_of_day=None):
+def analyze_scene(image_path, config=None, weather=None, time_of_day=None, ground_y=None):
     """Single-frame critique of one --scene-config capture (scene.ppm/png).
 
     `config` is the scene.json the capture was made from ({"time_of_day": t,
@@ -764,11 +840,17 @@ def analyze_scene(image_path, config=None, weather=None, time_of_day=None):
         sun_elevation = math.degrees(math.asin(np.clip(-meta["sun_travel"][1], -1., 1.)))
     if sun_elevation is not None and sun_elevation < -18:
         meta["tod"] = "night"
-    a = load(image_path)
-    found = frame_defects.analyze_frame_defects(a, weather=weather, sun_elevation=sun_elevation)
-    metrics, flags = showcase_metrics(a, meta)
+    pixels = load(image_path)
+    found = frame_defects.analyze_frame_defects(pixels, weather=weather, sun_elevation=sun_elevation)
+    metrics, flags = showcase_metrics(pixels, meta)
     found["metrics"].update(metrics)
     found["flags"].extend(flags)
+    if ground_y is not None:
+        metrics, flags = chunk_edge_metrics(pixels, conf.get("camera", {}), ground_y)
+        if "luma" not in metrics:
+            raise ValueError("insufficient projected ground strips")
+        found["metrics"]["chunk_edges"] = metrics
+        found["flags"].extend(flags)
     return {"file": os.path.basename(image_path), "weather": weather,
             "time_of_day": time_of_day, "sun_elevation": sun_elevation,
             "flags": found["flags"], "metrics": found["metrics"]}
@@ -779,13 +861,14 @@ def _scene_main(args, strict):
     parser.add_argument("image")
     parser.add_argument("--config", help="Scene config or capture manifest (includes seasonal sun direction)")
     parser.add_argument("--weather")
+    parser.add_argument("--ground-y", type=float, help="world height of a flat patch, requires capture manifest")
     parser.add_argument("--time-of-day",
                         type=lambda value: frame_defects.SWEEP_TIME_OF_DAY["dusk"] if value == "dusk" else float(value),
                         help="Solar time as a day fraction, or dusk (0.25)")
     parser.add_argument("--json")
     opts = parser.parse_args(args)
     try:
-        rep = analyze_scene(opts.image, opts.config, opts.weather, opts.time_of_day)
+        rep = analyze_scene(opts.image, opts.config, opts.weather, opts.time_of_day, opts.ground_y)
     except (OSError, ValueError) as error:
         print(f"scene critique error: {error}", file=sys.stderr)
         sys.exit(2)
