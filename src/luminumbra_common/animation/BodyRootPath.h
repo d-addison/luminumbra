@@ -31,7 +31,6 @@
 namespace luminumbra::body {
 
 inline constexpr std::string_view kRootPathSchema = "luminumbra.body_root_path.v1";
-inline constexpr std::string_view kRootSourceSchema = "luminumbra.body_root_source.v1";
 inline constexpr uint32_t kRootTicksPerSecond = 30;
 inline constexpr uint32_t kMaxRootPathTicks = 900; // 30 s at the fixed tick
 inline constexpr int64_t kMaxRootPathMm = 100'000; // 100 m from the action start
@@ -149,19 +148,13 @@ std::string EncodeBakedRootPath(const BakedRootPath& baked);
 // Strict readback: canonical bytes only, every field and range checked.
 bool ReadBakedRootPath(std::string_view bytes, BakedRootPath& out, RootPathError& error);
 
-// Authored source beside a rigged asset: which clips are root-led and their reviewed knots.
+// An entry in the root_paths array of the rig document: which clips are root-led and their reviewed
+// knots.
 struct RootPathSourceEntry {
     uint16_t actionPath = 0;
     std::string clip; // empty: procedural only
     bool loop = false;
     std::vector<RootKnot> knots;
 };
-
-// Strict parse: no duplicate or unknown keys, action paths unique and declared by the rig, clip
-// names unique.
-bool ParseRootPathSource(std::string_view json,
-                         const std::vector<uint16_t>& rigActionPaths,
-                         std::vector<RootPathSourceEntry>& out,
-                         RootPathError& error);
 
 } // namespace luminumbra::body

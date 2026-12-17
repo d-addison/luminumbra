@@ -11,7 +11,7 @@ Usage:
   python tools/visual_critique.py analyze <sweep_dir> [--strict]   # objective only
   python tools/visual_critique.py combine <sweep_dir> <ai.json>    # merge AI critique
   python tools/visual_critique.py scene <image> [--config scene.json] [--weather W]
-         [--time-of-day T] [--json OUT] [--strict]       # one --scene-config capture
+         [--time-of-day T] [--plant-materials MASK.pgm] [--json OUT] [--strict]       # one --scene-config capture
   python tools/visual_critique.py scene frame.ppm --config frame.manifest.json --ground-y Y --strict
 
   --strict : exit non-zero if ANY objective defect flag is raised. This is the
@@ -29,6 +29,7 @@ they are an INDEPENDENT check on the engine counters and on the rendered look.
 import sys, os, json, math
 import numpy as np
 from PIL import Image
+from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import frame_defects  # noqa: E402  (single-frame detectors, issue #1873)
@@ -37,6 +38,7 @@ import frame_defects  # noqa: E402  (single-frame detectors, issue #1873)
 # Every threshold is pinned by a fixture in tools/test_visual_critique.py. Do
 # not retune one without updating its evidence-backed fixture.
 T = {
+    "plant_saturation_max": 0.65,  # provisional mean HSV saturation on masked bark and leaves
     "black_frac_dead": 0.92,        # >92% near-black => dead/black frame (night dome was once fully unlit)
     "near_black": 14,               # luma <= this counts as "near black"
     "blown_frac_washed": 0.35,      # >35% blown => washed out (noon sand/far-water sheet clipped to white)
@@ -99,6 +101,7 @@ T = {
 # new flag must be consciously added here to gain blocking power, and so the
 # fixture test can assert the set is complete.
 HARD_FLAGS = {
+    "PLANT_OVERSATURATED",
     "DEAD_BLACK_FRAME",
     "FLAT_DARK_NO_DETAIL",
     "WASHED_OUT",
@@ -804,7 +807,8 @@ def combine(sweep_dir, ai_json):
                          "objective_flags": c["flags"], "ai_notes": ai_notes})
     return {"objective": obj, "ai": ai, "high_confidence": high}
 
-def analyze_scene(image_path, config=None, weather=None, time_of_day=None, ground_y=None):
+def analyze_scene(image_path, config=None, weather=None, time_of_day=None, plant_materials=None,
+                  ground_y=None):
     """Single-frame critique of one --scene-config capture (scene.ppm/png).
 
     `config` is the scene.json the capture was made from ({"time_of_day": t,
@@ -845,6 +849,15 @@ def analyze_scene(image_path, config=None, weather=None, time_of_day=None, groun
     metrics, flags = showcase_metrics(pixels, meta)
     found["metrics"].update(metrics)
     found["flags"].extend(flags)
+    if plant_materials is None:
+        sides = (Path(image_path).with_suffix(ext) for ext in (".grow.pgm", ".season.pgm"))
+        plant_materials = next((p for p in sides if p.is_file()), None)
+    if plant_materials is not None:
+        with open(plant_materials, "rb") as stream:
+            metrics = frame_defects.measure_plants(stream, pixels)
+        found["metrics"].update(metrics)
+        if metrics["plant_mean_saturation"] > T["plant_saturation_max"]:
+            found["flags"].append("PLANT_OVERSATURATED")
     if ground_y is not None:
         metrics, flags = chunk_edge_metrics(pixels, conf.get("camera", {}), ground_y)
         if "luma" not in metrics:
@@ -860,6 +873,7 @@ def _scene_main(args, strict):
     parser = argparse.ArgumentParser(prog="visual_critique.py scene")
     parser.add_argument("image")
     parser.add_argument("--config", help="Scene config or capture manifest (includes seasonal sun direction)")
+    parser.add_argument("--plant-materials", help="require this frame's P5 material mask")
     parser.add_argument("--weather")
     parser.add_argument("--ground-y", type=float, help="world height of a flat patch, requires capture manifest")
     parser.add_argument("--time-of-day",
@@ -868,7 +882,8 @@ def _scene_main(args, strict):
     parser.add_argument("--json")
     opts = parser.parse_args(args)
     try:
-        rep = analyze_scene(opts.image, opts.config, opts.weather, opts.time_of_day, opts.ground_y)
+        rep = analyze_scene(opts.image, opts.config, opts.weather, opts.time_of_day,
+                            plant_materials=opts.plant_materials, ground_y=opts.ground_y)
     except (OSError, ValueError) as error:
         print(f"scene critique error: {error}", file=sys.stderr)
         sys.exit(2)
