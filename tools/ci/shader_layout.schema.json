@@ -1,0 +1,90 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Luminumbra shader layout v1",
+  "description": "One program variant. An empty variant selects the base program. Only a named declaration with required=false and a nonblank reason may be absent. GL slots are independent per binding class. Default bytes cover the whole fixed block including padding.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "program", "variant", "stages", "io", "resources"],
+  "properties": {
+    "schema": {"const": "luminumbra.shader_layout.v1"},
+    "program": {"$ref": "#/$defs/name"},
+    "variant": {"type": "string"},
+    "stages": {"$ref": "#/$defs/stages"},
+    "io": {"type": "array", "items": {"$ref": "#/$defs/io"}},
+    "resources": {"type": "array", "items": {"$ref": "#/$defs/resource"}}
+  },
+  "$defs": {
+    "name": {"type": "string", "pattern": "\\S"},
+    "stage": {"enum": ["vert", "geom", "frag", "comp"]},
+    "stages": {"type": "array", "items": {"$ref": "#/$defs/stage"}, "minItems": 1, "uniqueItems": true},
+    "index": {"type": "integer", "minimum": 0, "maximum": 2147483647},
+    "count": {"type": "integer", "minimum": 1, "maximum": 2147483647},
+    "type": {"type": "string", "pattern": "^(float|int|uint|bool|double|int64_t|uint64_t|[iubd]?vec[2-4]|[d]?mat[2-4](x[2-4])?)$"},
+    "requirement": {
+      "if": {"properties": {"required": {"const": false}}},
+      "then": {"properties": {"reason": {"$ref": "#/$defs/name"}}},
+      "else": {"properties": {"reason": {"const": ""}}}
+    },
+    "io": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "stage", "direction", "location", "type", "count", "interpolation", "required", "reason"],
+      "allOf": [{"$ref": "#/$defs/requirement"}],
+      "properties": {
+        "name": {"$ref": "#/$defs/name"},
+        "stage": {"$ref": "#/$defs/stage"},
+        "direction": {"enum": ["in", "out"]},
+        "location": {"$ref": "#/$defs/index"},
+        "type": {"$ref": "#/$defs/type"},
+        "count": {"$ref": "#/$defs/count"},
+        "interpolation": {"enum": ["smooth", "flat", "noperspective"]},
+        "required": {"type": "boolean"},
+        "reason": {"type": "string"}
+      }
+    },
+    "resource": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "kind", "set", "binding", "gl_slot", "count", "stages", "access", "required", "reason"],
+      "allOf": [{"$ref": "#/$defs/requirement"}],
+      "if": {"properties": {"kind": {"enum": ["uniform_block", "storage_block"]}}},
+      "then": {"required": ["block_size", "members", "default_bytes"]},
+      "else": {"required": ["scalar", "dimension", "comparison"]},
+      "properties": {
+        "name": {"$ref": "#/$defs/name"},
+        "kind": {"enum": ["sampled_image", "texture", "sampler", "storage_image", "uniform_block", "storage_block"]},
+        "set": {"type": "integer", "minimum": 0, "maximum": 3},
+        "binding": {"$ref": "#/$defs/index"},
+        "gl_slot": {"$ref": "#/$defs/index"},
+        "count": {"$ref": "#/$defs/count"},
+        "stages": {"$ref": "#/$defs/stages"},
+        "access": {"enum": ["read", "write", "read_write"]},
+        "scalar": {"enum": ["float", "int", "uint", "none"]},
+        "dimension": {"enum": ["1D", "2D", "3D", "Cube", "1DArray", "2DArray", "CubeArray", "2DRect", "2DMS", "2DMSArray", "Buffer", "none"]},
+        "comparison": {"type": "boolean"},
+        "block_size": {"$ref": "#/$defs/index"},
+        "members": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/member"}},
+        "default_bytes": {"type": "array", "items": {"type": "integer", "minimum": 0, "maximum": 255}},
+        "required": {"type": "boolean"},
+        "reason": {"type": "string"}
+      }
+    },
+    "member": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "type", "offset", "count", "array_stride", "matrix_stride", "major", "required", "reason"],
+      "allOf": [{"$ref": "#/$defs/requirement"}],
+      "properties": {
+        "name": {"$ref": "#/$defs/name"},
+        "type": {"$ref": "#/$defs/type"},
+        "offset": {"$ref": "#/$defs/index"},
+        "count": {"description": "Zero denotes the runtime-sized tail of a storage block.", "$ref": "#/$defs/index"},
+        "array_stride": {"$ref": "#/$defs/index"},
+        "matrix_stride": {"$ref": "#/$defs/index"},
+        "major": {"enum": ["none", "column", "row"]},
+        "required": {"type": "boolean"},
+        "reason": {"type": "string"}
+      }
+    }
+  }
+}

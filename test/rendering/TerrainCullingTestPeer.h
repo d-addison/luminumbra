@@ -5,12 +5,24 @@
 #include "luminumbra_client/rendering/passes/ShadowPass.h"
 
 #include <algorithm>
+#include <glad/glad.h>
 #include <nlohmann/json.hpp>
 #include <set>
 
 namespace Luminumbra::Rendering {
 
 struct TerrainCullingTestPeer {
+    // The persistent client mapping is write-only. Observe the actual store
+    // without changing the caller's array or copy-buffer bindings.
+    static VoxelVertex ReadPoolVertex(const ChunkGeometryPool::Block& block, u32 offset) {
+        VoxelVertex vertex{};
+        glGetNamedBufferSubData(block.vbo,
+                                static_cast<GLintptr>(offset * sizeof(VoxelVertex)),
+                                sizeof(vertex),
+                                &vertex);
+        return vertex;
+    }
+
     static void SeedRetainedLegacyInventory(RenderPipeline& pipeline,
                                             std::size_t bytes,
                                             std::size_t vertex_arrays) {

@@ -2422,8 +2422,8 @@ class UploadBudgetWiring(unittest.TestCase):
                          ": Luminumbra::Rendering::UploadPresentation::Streaming")
 
     def test_retention_uses_pool_transaction_and_water_staging(self):
-        pool = read(RENDERING / "passes/ChunkGeometryPool.cpp")
-        update = body(pool, "u32 ChunkGeometryPool::update(")
+        pool = read(RENDERING / "rhi/gl/TerrainPool.cpp")
+        update = body(pool, "u32 TerrainPool::update(")
         self.assertLess(update.index("allocate_with_reclaim("),
                         update.index("m_allocations[handle].live = false"))
         self.assertIn("capacity_refused ? reuse_completed(", compact(update))
@@ -2623,8 +2623,8 @@ class UploadBudgetWiring(unittest.TestCase):
             self.assertIn(operation, tests)
         self.assertIn("FailedPoolBlock failure", tests)
         self.assertIn("WetToDryAdoptsRemovalInBothWaterModes", tests)
-        pool = read(RENDERING / "passes/ChunkGeometryPool.cpp")
-        allocation = body(pool, "u32 ChunkGeometryPool::allocate_with_reclaim(")
+        pool = read(RENDERING / "rhi/gl/TerrainPool.cpp")
+        allocation = body(pool, "u32 TerrainPool::allocate_with_reclaim(")
         self.assertLess(allocation.index("block_index == kInvalid)\n            return kInvalid"),
                         allocation.index("std::memcpy("))
 
@@ -2677,8 +2677,27 @@ class UploadBudgetWiring(unittest.TestCase):
         regression = read(ROOT / "test/rendering/diagnostic_attribution_test.cpp")
         self.assertIn("TerrainGeometryIdentityTracksUploadsAcrossEvictionAndRedraw", regression)
 
+    def test_terrain_storage_checks_generation_before_mutating_or_publishing(self):
+        pool = read(RENDERING / "rhi/gl/TerrainPool.cpp")
+        interface = read(RENDERING / "rhi/TerrainPool.h")
+        for token in ("GLsync", "vertex_ptr", "index_ptr", "glad/"):
+            self.assertNotIn(token, interface)
+        resolve = compact(body(pool, "TerrainPool::resolve("))
+        for check in ("resident.index >= m_allocations.size()", "!alloc.live",
+                      "resident.generation != alloc.geometry_generation",
+                      "resident.geometry != m_blocks[alloc.block_index].geometry",
+                      "!m_storage->mappings.find(resident.geometry)"):
+            self.assertIn(check, resolve)
+        for name, mutation in (("update", "allocate_with_reclaim("), ("free", "alloc.live = false")):
+            method = compact(body(pool, "TerrainPool::" + name + "("))
+            self.assertLess(method.index("if (!resolve(resident))"), method.index(mutation))
+        add = compact(body(pool, "u32 TerrainPool::add_block("))
+        self.assertLess(add.index("!mapping->vertex_ptr || !mapping->index_ptr"),
+                        add.index("m_storage->mappings.insert("))
+        self.assertLess(add.index("m_storage->mappings.insert("), add.index("m_blocks.push_back("))
+
     def test_terrain_geometry_generation_covers_both_upload_paths_and_never_resets(self):
-        pool = read(RENDERING / "passes/ChunkGeometryPool.cpp")
+        pool = read(RENDERING / "rhi/gl/TerrainPool.cpp")
         self.assertIn("u64 next_geometry_generation()", pool)
         sequence = compact(body(pool, "u64 next_geometry_generation()"))
         self.assertIn("static u64 generation = 0;", sequence)
@@ -2686,8 +2705,8 @@ class UploadBudgetWiring(unittest.TestCase):
                       sequence)
         self.assertTrue(sequence.endswith("return ++generation;"), sequence)
         self.assertEqual(pool.count("next_geometry_generation();"), 2)
-        for signature in ("u32 ChunkGeometryPool::allocate_with_reclaim(",
-                          "u32 ChunkGeometryPool::reuse_completed("):
+        for signature in ("u32 TerrainPool::allocate_with_reclaim(",
+                          "u32 TerrainPool::reuse_completed("):
             upload = compact(body(pool, signature))
             self.assertIn("const u64 geometry_generation = next_geometry_generation();", upload)
             self.assertIn("if (geometry_generation == 0) { return kInvalid; }", upload)
@@ -2696,52 +2715,52 @@ class UploadBudgetWiring(unittest.TestCase):
             self.assertIn("alloc.geometry_generation = geometry_generation;", upload)
             self.assertLess(upload.rindex("std::memcpy("),
                             upload.index("alloc.geometry_generation = geometry_generation;"))
-        for signature in ("void ChunkGeometryPool::free(", "void ChunkGeometryPool::clear()",
-                          "void ChunkGeometryPool::destroy()"):
+        for signature in ("void TerrainPool::free(", "void TerrainPool::clear()",
+                          "void TerrainPool::destroy()"):
             self.assertNotIn("generation", body(pool, signature))
-        header = read(RENDERING / "passes/ChunkGeometryPool.h")
+        header = read(RENDERING / "rhi/TerrainPool.h")
         self.assertIn("u64 geometry_generation = 0;", header)
 
     def test_terrain_retirement_covers_every_submission_and_never_overwrites(self):
-        pool = read(RENDERING / "passes/ChunkGeometryPool.cpp")
-        pool_header = read(RENDERING / "passes/ChunkGeometryPool.h")
-        update = body(pool, "u32 ChunkGeometryPool::update(")
+        pool = read(RENDERING / "rhi/gl/TerrainPool.cpp")
+        pool_header = read(RENDERING / "rhi/TerrainPool.h")
+        update = body(pool, "u32 TerrainPool::update(")
         self.assertNotIn("std::memcpy", update)
         self.assertNotIn("return handle;", update)
         self.assertIn("allocate_with_reclaim(", update)
         self.assertIn("capacity_refused ? reuse_completed(", compact(update))
         self.assertLess(update.index("if (graphics_failed ||"),
                         update.index("m_allocations[handle].live = false;"))
-        release = compact(body(pool, "void ChunkGeometryPool::free("))
+        release = compact(body(pool, "void TerrainPool::free("))
         self.assertIn("alloc.live = false;", release)
         self.assertEqual(release.count("recycle(handle)"), 1)
         self.assertLess(release.index("if (!m_blocks[alloc.block_index].submitted)"),
                         release.index("recycle(handle)"))
         self.assertIn("if (!m_blocks[alloc.block_index].submitted)", release)
-        self.assertIn("m_retired.push_back({handle, glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0)})", release)
+        self.assertIn("m_storage->retired.push_back({handle, glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0)})", release)
         self.assertNotIn("free_vertex_slices", release)
         self.assertIn("reclaim(kTerrainUploadLimits.count)",
-                      body(pool, "void ChunkGeometryPool::reclaim()"))
-        reclaim = compact(body(pool, "void ChunkGeometryPool::reclaim(std::size_t limit)"))
-        self.assertIn("std::min(limit, m_retired.size())", reclaim)
+                      body(pool, "void TerrainPool::reclaim()"))
+        reclaim = compact(body(pool, "void TerrainPool::reclaim(std::size_t limit)"))
+        self.assertIn("std::min(limit, m_storage->retired.size())", reclaim)
         self.assertIn("count < visits", reclaim)
-        self.assertIn("if (!retired.completion) { m_retired.push_back(retired); continue; }", reclaim)
+        self.assertIn("if (!retired.completion) { m_storage->retired.push_back(retired); continue; }", reclaim)
         self.assertIn("glClientWaitSync(retired.completion, GL_SYNC_FLUSH_COMMANDS_BIT, 0)", reclaim)
         self.assertIn("if (status != GL_ALREADY_SIGNALED && status != GL_CONDITION_SATISFIED) "
-                      "{ m_retired.push_back(retired); continue; }", reclaim)
+                      "{ m_storage->retired.push_back(retired); continue; }", reclaim)
         self.assertLess(reclaim.index("GL_CONDITION_SATISFIED"), reclaim.index("recycle(retired.handle)"))
-        self.assertIn("m_retired.pop_front()", reclaim)
-        allocation = compact(body(pool, "u32 ChunkGeometryPool::allocate_with_reclaim("))
+        self.assertIn("m_storage->retired.pop_front()", reclaim)
+        allocation = compact(body(pool, "u32 TerrainPool::allocate_with_reclaim("))
         self.assertIn("reclaim(visits);", allocation)
         self.assertIn("m_allocations.size() >= kMaxAllocations", allocation)
-        add = compact(body(pool, "u32 ChunkGeometryPool::add_block("))
+        add = compact(body(pool, "u32 TerrainPool::add_block("))
         self.assertIn("m_blocks.size() >= kMaxBlocks", add)
         self.assertIn("checked_bytes > kMaxStorageBytes - m_storage_bytes", add)
         self.assertIn("kMaxStorageBytes = 512u * 1024u * 1024u", pool_header)
         self.assertIn("kMaxBlocks = 16", pool_header)
         self.assertIn("kMaxAllocations = 65536", pool_header)
         self.assertNotIn("glFinish(", pool)
-        destroy = body(pool, "void ChunkGeometryPool::destroy()")
+        destroy = body(pool, "void TerrainPool::destroy()")
         self.assertNotIn("glUnmapBuffer", destroy)
         self.assertIn("glDeleteSync(retired.completion)", destroy)
         self.assertIn("m_storage_bytes = 0", destroy)
@@ -2780,20 +2799,20 @@ class UploadBudgetWiring(unittest.TestCase):
         clear = body(self.pipeline, "void RenderPipeline::clear_all_chunk_data()")
         self.assertIn("m_chunk_geometry_pool.clear()", clear)
         self.assertNotIn("m_chunk_geometry_pool.destroy()", clear)
-        world_clear = compact(body(pool, "void ChunkGeometryPool::clear()"))
-        self.assertIn("free(handle)", world_clear)
+        world_clear = compact(body(pool, "void TerrainPool::clear()"))
+        self.assertIn("free(allocation_handle(handle))", world_clear)
         self.assertNotIn("m_storage_bytes =", world_clear)
-        self.assertNotIn("m_retired.clear()", world_clear)
+        self.assertNotIn("m_storage->retired.clear()", world_clear)
 
     def test_pool_retirement_visits_are_bounded_and_keep_quarantined_handles(self):
-        pool = read(RENDERING / "passes/ChunkGeometryPool.cpp")
-        reclaim = compact(body(pool, "void ChunkGeometryPool::reclaim(std::size_t limit)"))
+        pool = read(RENDERING / "rhi/gl/TerrainPool.cpp")
+        reclaim = compact(body(pool, "void TerrainPool::reclaim(std::size_t limit)"))
         self.assertEqual(reclaim.count("glClientWaitSync("), 1)
         self.assertEqual(reclaim.count("for ("), 1)
         self.assertNotIn("while (", reclaim)
         self.assertNotIn("break;", reclaim)
-        self.assertEqual(reclaim.count("m_retired.push_back(retired)"), 2)
-        self.assertLess(reclaim.index("m_retired.pop_front()"),
+        self.assertEqual(reclaim.count("m_storage->retired.push_back(retired)"), 2)
+        self.assertLess(reclaim.index("m_storage->retired.pop_front()"),
                         reclaim.index("if (!retired.completion)"))
         self.assertLess(reclaim.index("GL_CONDITION_SATISFIED"),
                         reclaim.index("glDeleteSync(retired.completion)"))
@@ -2813,9 +2832,9 @@ class UploadBudgetWiring(unittest.TestCase):
             self.assertIn(assertion, progress)
 
     def test_reclaimed_blocks_reset_only_after_all_consumers_release(self):
-        pool = read(RENDERING / "passes/ChunkGeometryPool.cpp")
-        allocation = compact(body(pool, "u32 ChunkGeometryPool::allocate_with_reclaim("))
-        recycle = compact(body(pool, "void ChunkGeometryPool::recycle("))
+        pool = read(RENDERING / "rhi/gl/TerrainPool.cpp")
+        allocation = compact(body(pool, "u32 TerrainPool::allocate_with_reclaim("))
+        recycle = compact(body(pool, "void TerrainPool::recycle("))
         self.assertIn("++block.allocation_count;", allocation)
         self.assertIn("if (--block.allocation_count == 0) { block.vertex_high_water = 0; "
                       "block.index_high_water = 0; block.free_vertex_slices.clear(); "
@@ -2824,18 +2843,22 @@ class UploadBudgetWiring(unittest.TestCase):
         self.assertEqual(recycle.count("--block.allocation_count"), 1)
         self.assertLess(recycle.index("--block.allocation_count"),
                         recycle.index("release_handle(handle)"))
-        add = compact(body(pool, "u32 ChunkGeometryPool::add_block("))
+        add = compact(body(pool, "u32 TerrainPool::add_block("))
         self.assertIn("if (candidate.allocation_count != 0) continue;", add)
         self.assertIn("checked_bytes > kMaxStorageBytes - m_storage_bytes + reclaimable_bytes", add)
-        self.assertIn("if (candidate.allocation_count == 0) release_block(candidate);", add)
-        self.assertIn("release_block(m_blocks[block_index])", add)
+        self.assertIn("if (m_blocks[index].allocation_count == 0) release_block(index);", add)
+        self.assertIn("release_block(block_index)", add)
         self.assertIn("m_blocks[block_index] = std::move(block)", add)
         self.assertNotIn("m_blocks.erase", pool)
-        release = compact(body(pool, "void ChunkGeometryPool::release_block("))
+        release = compact(body(pool, "void TerrainPool::release_block("))
         self.assertIn("m_storage_bytes -=", release)
         self.assertIn("block = Block{}", release)
-        for field in ("vao", "vbo", "ebo"):
-            self.assertIn("&block." + field, release)
+        self.assertLess(release.index("m_storage->mappings.retire(block.geometry)"),
+                        release.index("block = Block{}"))
+        destroy = compact(body(pool, "~Mapping()"))
+        for field in ("vbo", "ebo"):
+            self.assertLess(destroy.index("glDeleteVertexArrays(1, &vao)"),
+                            destroy.index("glDeleteBuffers(1, &" + field + ")"))
         native = read(ROOT / "test/rendering/FarWorldWaterGl_test.cpp")
         for name in ("FullyReclaimedFragmentedWorldAdmitsLargerMeshInSameBlock",
                      "FailedReservationLeavesReclaimedFrontiersUnchanged",
@@ -2845,8 +2868,8 @@ class UploadBudgetWiring(unittest.TestCase):
             self.assertIn("TEST_F(FarWorldWaterGl, " + name + ")", native)
 
     def test_pool_reservations_commit_both_buffers_together(self):
-        pool = read(RENDERING / "passes/ChunkGeometryPool.cpp")
-        reserve = compact(body(pool, "bool ChunkGeometryPool::reserve_in_block("))
+        pool = read(RENDERING / "rhi/gl/TerrainPool.cpp")
+        reserve = compact(body(pool, "bool TerrainPool::reserve_in_block("))
         decision = reserve.index("if (!find_slice(block.free_index_slices,")
         for mutation in ("block.free_vertex_slices.pop_back()",
                          "block.free_index_slices.pop_back()",
@@ -2856,25 +2879,25 @@ class UploadBudgetWiring(unittest.TestCase):
         self.assertNotIn("emplace_back", reserve)
 
     def test_pool_capacity_fallback_observes_final_consumer_before_both_writes(self):
-        pool = read(RENDERING / "passes/ChunkGeometryPool.cpp")
-        update = compact(body(pool, "u32 ChunkGeometryPool::update("))
+        pool = read(RENDERING / "rhi/gl/TerrainPool.cpp")
+        update = compact(body(pool, "u32 TerrainPool::update("))
         self.assertIn("label_seed, kTerrainUploadLimits.count - 1, capacity_refused)", update)
         self.assertIn("return capacity_refused ? reuse_completed(handle, vertices, vertex_count, "
                       "indices, index_count) : kInvalid;", update)
-        allocation = compact(body(pool, "u32 ChunkGeometryPool::allocate_with_reclaim("))
+        allocation = compact(body(pool, "u32 TerrainPool::allocate_with_reclaim("))
         self.assertEqual(allocation.count("pool_gl_error()"), 2)
         self.assertLess(allocation.index("pool_gl_error()"), allocation.index("reclaim(visits)"))
         self.assertLess(allocation.rindex("pool_gl_error()"), allocation.index("reserve_in_block("))
         self.assertEqual(allocation.count("if (pool_gl_error()) return kInvalid;"), 2)
-        reuse = compact(body(pool, "u32 ChunkGeometryPool::reuse_completed("))
+        reuse = compact(body(pool, "u32 TerrainPool::reuse_completed("))
         self.assertIn("new_slot == old_slot ||", reuse)
         self.assertIn("offset + old_slot == frontier && new_slot <= capacity - offset", reuse)
         for decision in ("fits(alloc.vertex_offset,", "fits(alloc.index_offset,",
-                         "!complete_for_reuse(block)"):
+                         "!complete_for_reuse(m_storage->reuse[alloc.block_index], block.submitted)"):
             self.assertIn(decision, reuse)
             self.assertLess(reuse.index(decision), reuse.index("std::memcpy("))
         self.assertIn("block.vertex_capacity) || !fits(alloc.index_offset,", reuse)
-        self.assertIn("block.index_capacity) || !complete_for_reuse(block)", reuse)
+        self.assertIn("block.index_capacity) || !complete_for_reuse(m_storage->reuse[alloc.block_index], block.submitted)", reuse)
         self.assertEqual(reuse.count("std::memcpy("), 2)
         for mutation in ("alloc.vertex_slot =", "alloc.index_slot =", "alloc.vertex_count =",
                          "alloc.index_count =", "block.vertex_high_water +=",
@@ -2886,7 +2909,7 @@ class UploadBudgetWiring(unittest.TestCase):
         self.assertIn("alloc.vertex_count = vertex_count;", commit)
         self.assertIn("alloc.index_count = index_count;", commit)
         self.assertIn("return handle;", commit)
-        completion = compact(body(pool, "bool ChunkGeometryPool::complete_for_reuse("))
+        completion = compact(body(pool, "bool TerrainPool::complete_for_reuse("))
         self.assertIn("if (block.reuse_quarantined) return false;", completion)
         self.assertIn("glClientWaitSync(block.reuse_completion, GL_SYNC_FLUSH_COMMANDS_BIT, 0)",
                       completion)
@@ -2895,21 +2918,23 @@ class UploadBudgetWiring(unittest.TestCase):
         self.assertEqual(completion.count("glClientWaitSync("), 1)
         self.assertLess(completion.index("glDeleteSync("), completion.rindex("pool_gl_error()"))
         self.assertLess(completion.rindex("pool_gl_error()"), completion.rindex("return true;"))
-        submitted = compact(body(pool, "void ChunkGeometryPool::mark_submitted("))
+        submitted = compact(body(pool, "void TerrainPool::mark_submitted("))
         self.assertIn("if (block.reuse_requested && !block.reuse_quarantined) fence_reuse(block)",
                       submitted)
-        fence = compact(body(pool, "void ChunkGeometryPool::fence_reuse("))
+        fence = compact(body(pool, "void TerrainPool::fence_reuse("))
         self.assertIn("glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0)", fence)
         self.assertIn("block.reuse_quarantined = graphics_failed || !block.reuse_completion", fence)
-        recycle = compact(body(pool, "void ChunkGeometryPool::recycle("))
+        recycle = compact(body(pool, "void TerrainPool::recycle("))
         self.assertLess(recycle.index("--block.allocation_count == 0"),
-                        recycle.index("block.reuse_quarantined = false"))
-        release = compact(body(pool, "void ChunkGeometryPool::release_block("))
-        self.assertIn("glDeleteSync(block.reuse_completion)", release)
+                        recycle.index("reset_reuse(alloc.block_index)"))
+        release = compact(body(pool, "void TerrainPool::release_block("))
+        self.assertIn("reset_reuse(index)", release)
+        reset = compact(body(pool, "void TerrainPool::reset_reuse("))
+        self.assertLess(reset.index("glDeleteSync(block.reuse_completion)"), reset.index("block = {}"))
 
     def test_pool_replacement_fence_failure_discards_only_unpublished_slice(self):
-        pool = read(RENDERING / "passes/ChunkGeometryPool.cpp")
-        update = compact(body(pool, "u32 ChunkGeometryPool::update("))
+        pool = read(RENDERING / "rhi/gl/TerrainPool.cpp")
+        update = compact(body(pool, "u32 TerrainPool::update("))
         self.assertIn("if (graphics_failed ||", update)
         failure = body(update, "if (graphics_failed ||")
         self.assertIn("m_allocations[replacement].live = false", failure)
@@ -3242,7 +3267,7 @@ class UploadBudgetWiring(unittest.TestCase):
         infrastructure = {
             'src/luminumbra_client/core/HardwareInfo.cpp': 1,
             'src/luminumbra_client/rendering/rhi/gl/ResourceStorage.cpp': 2,
-            'src/luminumbra_client/rendering/passes/ChunkGeometryPool.cpp': 2,
+            'src/luminumbra_client/rendering/rhi/gl/TerrainPool.cpp': 1,
             'src/luminumbra_client/rendering/rhi/gl/Ui.cpp': 1,
         }
         found = {}
@@ -3959,14 +3984,22 @@ class SkyAppearanceWiring(unittest.TestCase):
         self.assertIn("float scatter = clamp(dot(lit, vec3(0.2126, 0.7152, 0.0722)), 0.0, 1.0);",
                       dust)
         self.assertIn("finalColor.a *= shape * softFade * skyFade * distanceFade * scatter;", dust)
-        # Dust scales the scene behind it and never adds light of its own.
-        self.assertNotIn("finalColor.rgb", dust)
+        # The only colour term is absorption. Every channel is nonpositive,
+        # premultiplied by the same coverage that scales the destination.
+        self.assertIn("finalColor.rgb = vec3(0.0);", dust)
+        self.assertIn("finalColor.a *= dustShaft(screenUV, sceneDepthRaw, sceneViewDepth)", dust)
+        self.assertIn("clamp(textureLod(u_dustAlbedo, screenUV, 0.0).rgb, 0.0, 0.5)", dust)
+        self.assertIn("finalColor.rgb = -albedo * (1.0 - clamp(fs_in.color.rgb, 0.0, 1.0));", dust)
+        self.assertEqual(dust.count("finalColor.rgb"), 2)
         self.assertNotIn("+=", dust)
+        shaft = compact(body(shader, "float dustShaft("))
+        self.assertIn("!dustSunlit(fs_in.worldPos, fs_in.viewDepth, 0.0)", shaft)
+        self.assertIn("!dustSunlit(ground.xyz / ground.w, viewDepth, bias)", shaft)
+        self.assertIn("if (facing <= 0.0) return 0.0;", shaft)
         self.assertIn("else if (isRain || isSnow)", shader)
         self.assertIn(compact("""
-            finalColor = isAmbientMote ? vec4(0.0, 0.0, 0.0, -finalColor.a)
-                                       : vec4(finalColor.rgb * finalColor.a,
-                                              u_alphaBlendBatch != 0 ? finalColor.a : 0.0);
+            finalColor.rgb *= finalColor.a;
+            finalColor.a = isAmbientMote ? -finalColor.a : (u_alphaBlendBatch != 0 ? finalColor.a : 0.0);
             FragColor = finalColor;
         """), compact(shader))
         particle_pass = read(ROOT / "src/luminumbra_client/rendering/passes/ParticlePass.cpp")
@@ -3975,6 +4008,13 @@ class SkyAppearanceWiring(unittest.TestCase):
                       blend)
         self.assertIn('draw_shader->setInt("u_alphaBlendBatch", any_alpha ? 1 : 0);', particle_pass)
         self.assertEqual(particle_pass.count("glBlendFunc"), 1)
+        context = body(read(RENDERING / "RenderPipeline.cpp"), "RenderPipeline::make_particle_context(")
+        for name in ("shadow_depth_array", "cascade_splits", "light_space_matrices",
+                     "gbuffer_inverse_projection", "gbuffer_normal", "gbuffer_albedo"):
+            self.assertIn(f"ctx.{name} = m_frame_lighting_ctx.{name};", context)
+            self.assertIn(f"ctx.{name}", particle_pass)
+        self.assertIn("glBindTextures(1, static_cast<GLsizei>(textures.size()), textures.data());",
+                      particle_pass)
         smoke = read(ROOT / "test/rendering/render_smoke_test.cpp")
         native = body(smoke, "TEST(RenderSmokeTest, ReversedDepthSoftParticlesFadeAgainstGeometry)")
         for assertion in ("EXPECT_FLOAT_EQ(alpha(0), 0.0f)",
@@ -3991,6 +4031,11 @@ class SkyAppearanceWiring(unittest.TestCase):
                           "EXPECT_EQ(report.defects.bright_speck_count, 0u)",
                           "EXPECT_LE(brightest, background * 1.5f)"):
             self.assertIn(assertion, specks)
+        warmth = body(smoke, "TEST(RenderSmokeTest, AmbientDustWarmsOnlySunlitShafts)")
+        for assertion in ("ParticlePass::apply_blend_state();", "pixels[16] - pixels[0]",
+                          "EXPECT_GT(delta.r, delta.g + kMargin)",
+                          "EXPECT_GT(delta.g, delta.b + kMargin)"):
+            self.assertIn(assertion, warmth)
 
     def test_star_cell_hash_mixes_all_coordinates_without_lattice_repetition(self):
         shader = read(ROOT / "res/shaders/skybox.frag")

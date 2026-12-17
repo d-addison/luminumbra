@@ -1597,6 +1597,13 @@
       "source": "Luminumbra test fixtures"
     },
     {
+      "bytes": 338,
+      "license": "MIT",
+      "path": "test/fixtures/shaders/dual_compute.comp",
+      "sha256": "30a4f3370b3711c3bad3aefa8276bc93ee40bb50517cd0c6685a78787ed094f6",
+      "source": "Luminumbra test fixtures"
+    },
+    {
       "bytes": 3064,
       "license": "MIT",
       "path": "test/fixtures/smoke_artifact/FixedInputs.h",
