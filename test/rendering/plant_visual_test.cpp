@@ -3,6 +3,7 @@
 #include "foliage_rebuild_fixture.h"
 #include "luminumbra_common/ai/WildlifeFoliageSystem.h"
 #include "luminumbra_common/components/IrrigationComponents.h"
+#include "luminumbra_common/components/SimulationIdentityComponent.h"
 #include "luminumbra_common/components/SoilComponents.h"
 #include "luminumbra_common/foliage/SpeciesRegistry.h"
 #include "luminumbra_common/persistence/PlantPersistence.h"
@@ -122,6 +123,7 @@ TEST_F(PlantVisualTest, GrazeAndRestChangeTheUploadedSilhouette) {
 
 TEST_F(PlantVisualTest, ReloadReproducesUploadedVerticesDespiteDifferentHandles) {
     const auto plant = Plant(registry);
+    registry.emplace<C::SimulationIdentityComponent>(plant, std::uint64_t{17});
     registry.emplace<C::PlantRegionComponent>(plant, C::PlantRegionComponent{17, 0, 0, 0});
     for (float biomass : {0.0f, 0.5f, 1.0f}) {
         SCOPED_TRACE(biomass);
