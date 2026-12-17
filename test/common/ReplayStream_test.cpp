@@ -3892,7 +3892,7 @@ TEST_F(ReplayStreamTest, AuthorityRulesRevisionAdmission) {
                     matching.authority_boot =
                         replay::CaptureReplayBoot(session, 424242, session.GetRenderCalendar());
                     EXPECT_EQ(matching.authority_boot->authority_rules_revision,
-                              regions ? 20u : 18u);
+                              regions ? 21u : 18u);
                 }
                 EXPECT_TRUE(replay::ConfigurationMatches(
                     matching, session.SystemConfigIdentity(), header.preset_content_hash));

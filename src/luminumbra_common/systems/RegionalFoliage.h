@@ -655,7 +655,10 @@ public:
         }
     }
     void BindPlants(const PlantWindows& windows) {
-        m_replay.BindPlants(windows, m_tick.value());
+        if (!m_tick) {
+            throw std::logic_error("Plant windows need a replay tick");
+        }
+        m_replay.BindPlants(windows, *m_tick);
     }
     [[nodiscard]] std::uint32_t remaining_steps() const {
         return m_maximum - m_step;

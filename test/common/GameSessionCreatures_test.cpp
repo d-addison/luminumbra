@@ -252,6 +252,13 @@ TEST(GameSessionCreatures, CreatureStepsAndHandleRemovalAreIsolatedFromHostAvata
     EXPECT_EQ(physics.avatar_character_slot_count(), 1u);
 }
 
+// Moves both sessions' anchor to x and ticks each once.
+void TickBothAt(GameSession& game, GameSession& restored, float x) {
+    for (auto* session : {&game, &restored}) {
+        session->SetReplicatedSimulationAnchors({{x, 150, 100}});
+        ASSERT_NO_FATAL_FAILURE(Tick(*session));
+    }
+}
 void ControllerJourney(unsigned workers, std::vector<std::string>& hashes) {
     CreatureWorld world;
     ASSERT_NO_FATAL_FAILURE(world.Start(32, workers));
@@ -306,10 +313,7 @@ void ControllerJourney(unsigned workers, std::vector<std::string>& hashes) {
     ASSERT_TRUE(restored.LoadWorld(game.GetMetadata().worldId)) << restored.GetWorldOpenError();
     EXPECT_EQ(A::ComputeEcologySubHash(restored.GetRegistry()), hashes.back());
     for (float x : {60.f, 68.f, 100.f}) {
-        for (auto* session : {&game, &restored}) {
-            session->SetReplicatedSimulationAnchors({{x, 150, 100}});
-            ASSERT_NO_FATAL_FAILURE(Tick(*session));
-        }
+        ASSERT_NO_FATAL_FAILURE(TickBothAt(game, restored, x));
         hashes.push_back(A::ComputeEcologySubHash(r));
         EXPECT_EQ(A::ComputeEcologySubHash(restored.GetRegistry()), hashes.back());
         EXPECT_EQ(coarse.tier, x == 60.f ? CreatureTier::Coarse : CreatureTier::Full);
@@ -351,7 +355,7 @@ void Plant(CreatureWorld& world, unsigned cap, entt::entity& e) {
     auto& ledger = const_cast<ActiveRegionLedger&>(game.GetActiveRegionLedger());
     std::uint64_t id = 0;
     ASSERT_TRUE(ledger.allocate_persistent_id(id));
-    e = TestSupport::ClockTestPlant(r, plantPosition);
+    e = TestSupport::ClockTestPlant(r, plantPosition, id);
     r.emplace<C::PlantRegionComponent>(e, id, 0, 0, 0u);
     r.get<C::PlantGrowthComponent>(e).species_id = F::SpeciesId16("wheat");
     r.emplace<C::MortalComponent>(e).age_ticks = 10;
