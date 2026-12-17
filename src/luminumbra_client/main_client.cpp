@@ -1639,8 +1639,7 @@ int main(int argc, char* argv[]) {
     Luminumbra::Client::Debug::DeveloperLogAttachment developerLogAttachment(
         developerConsole.Log());
     UiInputRouter uiInputRouter;
-    // Gamepad seam: GLFW is the baseline backend; it is only polled in the live in-game
-    // branch below, through the same ownership gate as keyboard gameplay input.
+    // UI navigation and gameplay share one device sample and ownership revision.
     Luminumbra::Client::Input::GlfwGamepadBackend gamepadBackend;
     Luminumbra::Client::Input::GamepadInput gamepadInput(gamepadBackend);
     RuntimePathOptions path_options;
@@ -2463,6 +2462,8 @@ int main(int argc, char* argv[]) {
             glfwSetCursorPosCallback(window, nullptr);
             glfwSetScrollCallback(window, nullptr);
             glfwSetWindowFocusCallback(window, nullptr);
+            glfwSetFramebufferSizeCallback(window, nullptr);
+            glfwSetWindowContentScaleCallback(window, nullptr);
             glfwSetCursorEnterCallback(window, nullptr);
         }
         if (imgui_started) {
@@ -2663,6 +2664,9 @@ int main(int argc, char* argv[]) {
     if (g_app.overlay.imgui_enabled) {
         IMGUI_CHECKVERSION();
         ImGui::CreateContext();
+        ImGui::GetIO().ConfigFlags |= ImGuiConfigFlags_NoMouseCursorChange;
+        // Keyboard navigation follows the owner. It must not retain ownership by itself.
+        ImGui::GetIO().ConfigNavCaptureKeyboard = false;
         ImGui::GetIO().IniFilename = nullptr; // Layouts persist only through user.developer.
         Luminumbra::Client::Debug::ApplyDeveloperTheme({}, root_path_str);
         Luminumbra::Rendering::Rhi::ImGuiBackend::initialize(window);
@@ -3122,6 +3126,8 @@ int main(int argc, char* argv[]) {
     inputCallbackBindings.playerController = &g_playerController;
     inputCallbackBindings.uiManager = &g_uiManager;
     glfwSetWindowUserPointer(window, &inputCallbackBindings);
+    RefreshInputSettings(window);
+    const auto& inputSettings = uiInputRouter.Contexts().Settings();
     glfwSetFramebufferSizeCallback(window, framebuffer_size_callback);
 
     // Apply the requested interactive window mode now that the GL context and
@@ -3517,6 +3523,7 @@ int main(int argc, char* argv[]) {
     // GLFW callbacks cannot capture main's locals. These point to the entry
     // owner and last painted button bounds for this window's lifetime.
     static auto* entry_input = &world_entry;
+    static const auto* entry_router = &uiInputRouter;
     static ImVec4 entry_cancel_bounds{};
     static bool entry_cancel_visible = false;
     static double entry_cursor_x = 0.0;
@@ -3872,10 +3879,12 @@ int main(int argc, char* argv[]) {
             g_systemConfig.user().reduced_motion = value;
         };
         sb.GetTextScale = [&] {
-            return g_systemConfig.user().text_scale;
+            return inputSettings.text_scale;
         };
         sb.SetTextScale = [&](float value) {
             g_systemConfig.user().text_scale = value;
+            RefreshInputSettings(window);
+            g_systemConfig.user().text_scale = inputSettings.text_scale;
         };
         sb.GetContrast = [&] {
             return g_systemConfig.user().high_contrast;
@@ -3932,26 +3941,20 @@ int main(int argc, char* argv[]) {
                 g_camera->Zoom = v;
         };
         sb.GetMouseSensitivity = [&] {
-            return g_systemConfig.user().mouse_sensitivity;
+            return inputSettings.sensitivity;
         };
         sb.SetMouseSensitivity = [&](float v) {
             g_systemConfig.user().mouse_sensitivity = v;
-            if (g_camera)
-                g_camera->MouseSensitivity = v;
+            RefreshInputSettings(window);
+            g_systemConfig.user().mouse_sensitivity = inputSettings.sensitivity;
         };
         sb.GetUiScale = [&] {
-            return g_systemConfig.user().ui_scale;
+            return inputSettings.ui_scale;
         };
         sb.SetUiScale = [&](float v) {
-            // Clamp to the supported HUD-scale band and apply LIVE via the RmlUi context's
-            // density-independent-pixel ratio (scales all px-based HUD/UI uniformly).
-            if (v < 0.5f)
-                v = 0.5f;
-            else if (v > 2.5f)
-                v = 2.5f;
             g_systemConfig.user().ui_scale = v;
-            if (g_uiManager && g_uiManager->GetContext())
-                g_uiManager->GetContext()->SetDensityIndependentPixelRatio(v);
+            RefreshInputSettings(window);
+            g_systemConfig.user().ui_scale = inputSettings.ui_scale;
         };
         sb.GetAudioMaster = [&] {
             return g_systemConfig.user().audio_master;
@@ -3998,17 +4001,7 @@ int main(int argc, char* argv[]) {
             return developerConsole.SavePreferences();
         };
         g_uiManager->SetSettingsBridge(std::move(sb));
-        // Apply the PERSISTED UI/HUD scale to the freshly-created RmlUi context so the HUD
-        // boots at the player's chosen size (e.g. scaled up on a 4K/ultrawide display).
-        if (g_uiManager->GetContext()) {
-            float boot_ui_scale = g_systemConfig.user().ui_scale;
-            if (boot_ui_scale < 0.5f)
-                boot_ui_scale = 0.5f;
-            else if (boot_ui_scale > 2.5f)
-                boot_ui_scale = 2.5f;
-            g_uiManager->GetContext()->SetDensityIndependentPixelRatio(boot_ui_scale);
-        }
-        //  pause-menu actions route here (main_client owns game state + cursor).
+        // Pause document actions and keyboard/controller Back share the same transition.
         g_uiManager->SetPauseActionCallback([&](const std::string& act) {
             if (act == "resume") {
                 SetGamePaused(window, false);
@@ -4353,7 +4346,7 @@ int main(int argc, char* argv[]) {
     InstallInputCallbacks(window);
     glfwSetKeyCallback(
         window, [](GLFWwindow* callback_window, int key, int scancode, int action, int mods) {
-            if (key == GLFW_KEY_ESCAPE)
+            if (key == GLFW_KEY_ESCAPE && entry_router->LegacyScreenFocused())
                 entry_input->cancel_input(action == GLFW_PRESS);
             key_callback(callback_window, key, scancode, action, mods);
         });
@@ -4365,7 +4358,8 @@ int main(int argc, char* argv[]) {
     });
     glfwSetMouseButtonCallback(
         window, [](GLFWwindow* callback_window, int button, int action, int mods) {
-            if (entry_input->active() && entry_cancel_visible && button == GLFW_MOUSE_BUTTON_LEFT) {
+            if (entry_input->active() && entry_cancel_visible && button == GLFW_MOUSE_BUTTON_LEFT &&
+                entry_router->LegacyScreenFocused()) {
                 const bool inside = entry_cursor_x >= entry_cancel_bounds.x &&
                                     entry_cursor_y >= entry_cancel_bounds.y &&
                                     entry_cursor_x < entry_cancel_bounds.z &&
@@ -4717,9 +4711,8 @@ int main(int argc, char* argv[]) {
             entry_presentation_started_at = std::chrono::steady_clock::now();
             g_camera = std::make_unique<Luminumbra::Rendering::Camera>(
                 gameSession->GetMetadata().spawnPoint);
-            g_camera->MouseSensitivity =
-                g_systemConfig.user().mouse_sensitivity; // user.video.mouse_sensitivity
-            g_camera->Zoom = g_systemConfig.user().fov;  // user.video.fov
+            g_camera->MouseSensitivity = inputSettings.sensitivity;
+            g_camera->Zoom = g_systemConfig.user().fov; // user.video.fov
             if (g_app.loading.world_render_data_initialized) {
                 renderPipeline.clear_all_chunk_data();
             }
@@ -5825,11 +5818,21 @@ int main(int argc, char* argv[]) {
 
         audioManager->Update();
 
+        const auto padGate =
+            Luminumbra::Client::Input::MakeGamepadGate(uiInputRouter, g_app.hud.codexOpen);
+        Luminumbra::Client::Input::GamepadFrame gamepadFrame;
+        if (!scenario_config.active()) {
+            gamepadFrame = gamepadInput.Poll(padGate);
+            if (gamepadFrame.dismiss_screen) {
+                CloseCodexScreen(g_app, g_uiManager.get());
+                RefreshInputOwnership(window);
+            } else {
+                DispatchUiNavigation(window, gamepadInput);
+            }
+        }
         if (g_uiManager) {
-            g_uiManager->PollController(uiInputRouter.Owner() == InputOwner::RmlUi &&
-                                        !g_app.hud.codexOpen && g_app.hud.rebindCaptureAction < 0 &&
-                                        !scenario_config.active());
             g_uiManager->Update();
+            RefreshInputOwnership(window);
             if (runtime_state_recorder.audio_controls_changed()) {
                 runtime_state_recorder.capture("audio_controls_observed",
                                                &jobSystem,
@@ -5982,11 +5985,15 @@ int main(int argc, char* argv[]) {
 
         if (g_app.overlay.imgui_enabled) {
             Luminumbra::Rendering::Rhi::ImGuiBackend::new_frame();
+            auto& flags = ImGui::GetIO().ConfigFlags;
+            if (uiInputRouter.NavigationOwner() == InputOwner::Developer)
+                flags |= ImGuiConfigFlags_NavEnableKeyboard;
+            else
+                flags &= ~ImGuiConfigFlags_NavEnableKeyboard;
             ImGui_ImplGlfw_NewFrame();
             if (frame_presentation.imgui_delta)
                 ImGui::GetIO().DeltaTime = *frame_presentation.imgui_delta;
-            ImGui::GetStyle().FontScaleMain = std::clamp(
-                g_systemConfig.user().ui_scale * g_systemConfig.user().text_scale, 0.75f, 2.5f);
+            ImGui::GetStyle().FontScaleMain = inputSettings.FontScale();
             ImGui::NewFrame();
             RefreshInputOwnership(window);
         }
@@ -6147,21 +6154,20 @@ int main(int argc, char* argv[]) {
                            g_playerController && !benchmark_v4 && advance_frame_simulation) {
                     g_playerController->SetLiveInputGate(
                         [&](int key) { return uiInputRouter.GameplayKeyAllowed(key); });
-                    const auto gamepadFrame =
-                        gamepadInput.Poll(Luminumbra::Client::Input::MakeGamepadGate(
-                            uiInputRouter, g_app.hud.codexOpen));
-                    if (gamepadFrame.dismiss_screen && g_app.hud.codexOpen) {
-                        // The Codex owns input, so gameplay presses are suppressed; the pad
-                        // closes it through the same UI-owner path as the keyboard.
-                        CloseCodexScreen(g_app, g_uiManager.get());
-                        RefreshInputOwnership(window);
-                    }
+                    // A callback or a newly focused widget may have changed
+                    // ownership since the poll. Never apply that stale sample.
+                    if (padGate.revision != uiInputRouter.Revision() ||
+                        !uiInputRouter.GameplayAllowed())
+                        gamepadFrame = {};
                     if (gamepadFrame.connected_event)
                         LUMINUMBRA_CORE_INFO("Gamepad connected ({} backend)",
                                              gamepadInput.BackendName());
                     if (gamepadFrame.disconnected_event)
                         LUMINUMBRA_CORE_INFO("Gamepad disconnected");
+                    const bool wasPhoto = g_playerController->photo_mode_active();
                     g_playerController->ApplyGamepadFrame(gamepadFrame, deltaTime);
+                    if (wasPhoto != g_playerController->photo_mode_active())
+                        RefreshInputOwnership(window);
                     g_playerController->Update(deltaTime); // live input uses current ownership
                 }
                 if (g_app.capture.timelapse_moon && g_camera && gameSession) {
@@ -8916,7 +8922,7 @@ int main(int argc, char* argv[]) {
                          {"ssao_quality", renderPipeline.get_ssao_quality()},
                          {"cloud_quality", renderPipeline.get_cloud_quality()},
                          {"fov", g_camera->Zoom},
-                         {"ui_scale", g_systemConfig.user().ui_scale},
+                         {"ui_scale", inputSettings.ui_scale},
                          {"volumetric_quality", renderPipeline.volumetric_quality()},
                          {"width", renderPipeline.screen_width()},
                          {"height", renderPipeline.screen_height()},
