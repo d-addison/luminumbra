@@ -272,6 +272,19 @@ class PrefabPlan:
                                       ("emissiveTexture", source, "color")):
             if name in container:
                 material["textures"][name] = self.texture(container[name], role, effective_cutoff if name == "baseColorTexture" else None)
+        extras = source.get("extras", {})
+        if "luminumbra_emission" in extras:
+            emission = extras["luminumbra_emission"]
+            require(isinstance(emission, dict) and emission.keys() == {"intensity"},
+                    "prefab.emission", "Expected a single emission intensity.")
+            intensity = number(emission["intensity"], "material.emission.intensity", 0, 8)
+            require(not intensity or any(material["emissive"]) or "emissiveTexture" in material["textures"],
+                    "prefab.emission", "Emission needs a nonzero factor or a texture.")
+            if intensity and not any(material["emissive"]):
+                # The kit permits a texture alone as the linear emission source.
+                material["emissive"] = [1, 1, 1]
+            # The immutable material ID and generation pin both the factor and its optional mask.
+            material["emission"] = {"schema": "luminumbra.emission.v1", "intensity": intensity}
         material["normal_scale"] = number(source.get("normalTexture", {}).get("scale", 1), "normal.scale", 0)
         material["occlusion_strength"] = number(source.get("occlusionTexture", {}).get("strength", 1), "occlusion.strength", 0, 1)
         coordinates = [value["coordinates"] for value in material["textures"].values()]

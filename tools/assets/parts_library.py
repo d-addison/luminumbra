@@ -267,7 +267,7 @@ def admit(kit, directory, checker, processor):
             subprocess.run([processor, directory / name, output], check=True)
             try:
                 info = mesh_info(output.read_bytes())
-                if info["format"] != {"static": "LMSH", "skinned": "LMS2"}[profile]:
+                if info["format"] not in {"static": ("LMSH", "LMS3"), "skinned": ("LMS2",)}[profile]:
                     raise ValueError("compiled mesh profile mismatch")
                 for clip in output.parent.glob("*.lanim"):
                     clip_info(clip.read_bytes(), info["joint_ids"])

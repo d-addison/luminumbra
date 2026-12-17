@@ -186,7 +186,7 @@ def compile_lod0(root, processor, data, validator, receipt, parents, world):
         directory = Path(scratch)
         mesh = compile_mesh(directory, processor, "lod0", data)
         info = mesh_info(mesh)
-        if info["format"] != ("LMS2" if receipt["skin"] else "LMSH"):
+        if info["format"] not in (("LMS2",) if receipt["skin"] else ("LMSH", "LMS3")):
             raise ValueError("compiled mesh profile differs")
         if info["triangles"] != receipt["lods"][0]["triangles"]:
             raise ValueError(f"compiled triangle count differs: {info['triangles']}")

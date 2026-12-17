@@ -1823,6 +1823,16 @@ class Project(unittest.TestCase):
 
 
 class Formats(unittest.TestCase):
+    def test_static_kit_material_extent_and_bounds(self):
+        geometry = b"LMS3" + triangle()[4:]
+        def material(mode=2, intensity=3):
+            return struct.pack("<I9f", mode, 1, 0, 1, .5, .5, 1, .25, 0, intensity)
+
+        self.assertEqual(mesh_info(geometry + material())["format"], "LMS3")
+        for tail in (b"", material() + b"x", material(3), material(1, 9), material(0, float("nan"))):
+            with self.assertRaises(Refusal):
+                mesh_info(geometry + tail)
+
     def test_known_mesh_and_invalid_extents_indices_attributes(self):
         expected = triangle()
         self.assertEqual(mesh_info(expected)["vertices"], 3)

@@ -101,7 +101,7 @@ def texture_info(data):
 def mesh_info(data):
     reader = Reader(data)
     magic, = reader.take("4s")
-    require(magic in (b"LMSH", b"LMS2"), "output.format", "Unknown mesh format.")
+    require(magic in (b"LMSH", b"LMS2", b"LMS3"), "output.format", "Unknown mesh format.")
     skinned = magic == b"LMS2"
     if skinned:
         version, vertices, indices, joints = reader.take("4I")
@@ -113,7 +113,8 @@ def mesh_info(data):
     finite(sphere)
     require(sphere[3] >= 0 and vertices > 0 and indices > 0 and indices % 3 == 0,
             "output.mesh", "Invalid mesh counts or bounding sphere.")
-    reader.extent(vertices * (40 if skinned else 32) + indices * 4 + joints * 112)
+    material = magic == b"LMS3"
+    reader.extent(vertices * (40 if skinned else 32) + indices * 4 + joints * 112 + (40 if material else 0))
     for _ in range(vertices):
         finite(reader.take("8f"))
         if skinned:
@@ -122,6 +123,10 @@ def mesh_info(data):
                     "output.weights", "Invalid compiled influence indices/weights.")
     for _ in range(indices):
         require(reader.take("I")[0] < vertices, "output.index", "Mesh index is out of bounds.")
+    if material:
+        mode, *factors, intensity = reader.take("I9f")
+        require(mode <= 2 and all(0 <= x <= 1 for x in factors) and 0 <= intensity <= 8,
+                "output.material", "Invalid compiled alpha mode, factors or emission intensity.")
     names = set()
     for index in range(joints):
         name, parent = reader.take("Ii")
