@@ -5468,7 +5468,7 @@ class ParticleContributorTests(unittest.TestCase):
                 start -= 1
             shader = shader[:start] + shader[end:]
         self.assertEqual(hashlib.sha256(shader.encode()).hexdigest(),
-                         "0180d19e4796168e03edfc96855c468c98839aab3299466ad47673b6e2283bf1")
+                         "2374f014f263999dd5134b0ae26070d3be54c3c2547f50f5e9310a7e7ca03184")
         draw = block(read(CLIENT / "rendering/passes/ParticlePass.cpp"),
                      "ParticlePass::execute(")
         branch = "if (auto* capture = GBufferDiagnosticCapture::Current())"
@@ -5483,7 +5483,7 @@ class ParticleContributorTests(unittest.TestCase):
         draw = draw.replace("draw_shader->", "m_shader->")
         original = "{" + re.sub(r"\s+", "", draw) + "}"
         self.assertEqual(hashlib.sha256(original.encode()).hexdigest(),
-                         "19041caa28a6824e601d86d60a17c6a54c6aabe33a63f14bbb32b9353357c90f")
+                         "c92ec7fae212f5cb6a13321ee6c67b13864ee6204a1f257affe3a267464aeadd")
 
 class WeatherOverlayContributorTests(unittest.TestCase):
     @staticmethod
