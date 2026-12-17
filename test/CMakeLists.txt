@@ -681,12 +681,10 @@ target_link_libraries(audio_manager_test_support PUBLIC
     glm
     spdlog::spdlog)
 
+# Link the client library: Mesh now uploads through the RHI scene geometry.
 add_executable(world_content_kit_test
     rendering/canopy_test.cpp
-    ../src/luminumbra_client/rendering/Canopy.cpp
-    ../src/luminumbra_client/rendering/Mesh.cpp
     client/world_content_kit_test.cpp
-    ../src/luminumbra_client/app/WorldContentKit.cpp
     audio/part_audio_test.cpp
     support/AllocationScope.cpp)
 add_custom_target(world_content_fixture DEPENDS
@@ -697,8 +695,7 @@ target_compile_definitions(world_content_kit_test PRIVATE
     LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}" KIT_FIXTURE_DIR="${kit_fixture_dir}")
 target_include_directories(world_content_kit_test PRIVATE ../src ../src/luminumbra_client)
 target_include_directories(world_content_kit_test SYSTEM PRIVATE ../vendor/cgltf)
-target_link_libraries(world_content_kit_test PRIVATE gtest nlohmann_json luminumbra_common glad
-    gl_debug_groups_test_support audio_manager_test_support miniaudio glm spdlog::spdlog)
+target_link_libraries(world_content_kit_test PRIVATE gtest luminumbra_client)
 luminumbra_configure_first_party_target(world_content_kit_test)
 add_test(NAME WorldContentKit COMMAND world_content_kit_test)
 
