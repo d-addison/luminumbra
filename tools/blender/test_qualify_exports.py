@@ -160,7 +160,7 @@ class QualificationTests(unittest.TestCase):
 
     def test_repeats_report_byte_or_semantic(self):
         report = self.check()
-        self.assertEqual(report["glbs_checked"], 8 * len(self.versions))
+        self.assertEqual(report["glbs_checked"], 10 * len(self.versions))
         self.assertEqual(list(report["repeatability"].values()), ["byte-identical"] * 3 * len(self.versions))
         self.edit_prop(self.run, (0.0000009, 0, 0))
         self.sync_manifest()
@@ -354,7 +354,7 @@ class QualificationTests(unittest.TestCase):
         self.change(self.run, validate_glb={"exit_code": 1, "output": "failure"})
         for directory in (self.root / "5.2.5/rig").iterdir():
             r = load(directory / "receipt.json")
-            r["skin"]["weights_sha256"] = "0" * 64
+            r["skin"]["weights_sha256"][0] = "0" * 64
             r["clips"][0]["channels_sha256"] = "1" * 64
             r["lods"][0]["triangles"] += 1
             r["sound_ids"] = ["changed"]
@@ -363,6 +363,95 @@ class QualificationTests(unittest.TestCase):
         self.sync_manifest()
         self.check("validate_glb.exit_code", "launcher.exit_code", "weights_sha256",
                    "channels_sha256", "triangles")
+
+    def rig_runs(self):
+        return [self.root / version / "rig" / run for version in self.versions for run in ("run1", "run2")]
+
+    def edit_weights(self, edit):
+        """Rewrite the delivered weights digests, always starting from the delivered ones."""
+        good = self.__dict__.setdefault("good_weights", load(self.rig_runs()[0] / "receipt.json")["skin"]["weights_sha256"])
+        for directory in self.rig_runs():
+            r = load(directory / "receipt.json")
+            r["skin"]["weights_sha256"] = edit(list(good))
+            save(directory / "receipt.json", r)
+        self.sync_manifest()
+
+    def test_weights_digest_is_one_per_lod_in_lod_order(self):
+        # The fixture rig has two LODs with different primitives, hence different weights.
+        weights = load(self.rig_runs()[0] / "receipt.json")["skin"]["weights_sha256"]
+        self.assertEqual(len(weights), 2)
+        self.assertNotEqual(*weights)
+        self.check()
+
+    def test_scalar_weights_digest_is_refused(self):
+        self.edit_weights(lambda w: w[0])
+        self.check("skin.weights_sha256: expected one digest per LOD output")
+
+    def test_weights_digest_count_must_equal_the_output_count(self):
+        self.edit_weights(lambda w: w[:1])
+        self.check("expected one digest per output")
+        self.edit_weights(lambda w: [*w, w[0]])
+        self.check("expected one digest per output")
+        self.edit_weights(lambda w: [])
+        self.check("skin: ")
+
+    def test_weights_digests_in_the_wrong_lod_order_are_refused(self):
+        self.edit_weights(lambda w: w[::-1])
+        self.check("lod0.glb: skin.weights_sha256", "lod1.glb: skin.weights_sha256")
+
+    def test_one_swapped_or_wrong_lod_digest_is_refused(self):
+        self.edit_weights(lambda w: [w[0], w[0]])
+        self.check("lod1.glb: skin.weights_sha256")
+        self.assertNotIn("lod0.glb: skin.weights_sha256", "\n".join(self.check_errors()))
+        self.edit_weights(lambda w: ["0" * 64, w[1]])
+        self.check("lod0.glb: skin.weights_sha256")
+
+    def test_joint_count_and_influences_stay_shared_across_lods(self):
+        for directory in self.rig_runs():
+            r = load(directory / "receipt.json")
+            r["skin"]["joints"] += 1
+            save(directory / "receipt.json", r)
+        self.sync_manifest()
+        errors = self.check_errors()
+        self.assertIn("lod0.glb: skin.joints", errors)
+        self.assertIn("lod1.glb: skin.joints", errors)
+
+    def test_clip_digest_is_shared_by_every_lod(self):
+        for directory in self.rig_runs():
+            r = load(directory / "receipt.json")
+            r["clips"][0]["channels_sha256"] = "1" * 64
+            save(directory / "receipt.json", r)
+        self.sync_manifest()
+        self.check("lod0.glb: clips[0].channels_sha256", "lod1.glb: clips[0].channels_sha256")
+
+    def check_errors(self):
+        with patch.object(qualify_exports, "compile_lod0", return_value={"triangles": 1}):
+            return "\n".join(qualify_exports.check(self.root, Path("unused"), self.versions)["errors"])
+
+    def test_print_digests_matches_a_valid_receipt_and_is_read_only(self):
+        directory = self.rig_runs()[0]
+        receipt = load(directory / "receipt.json")
+        glbs = [directory / f"lod{i}.glb" for i in range(2)]
+        before = {path: path.read_bytes() for path in self.root.rglob("*") if path.is_file()}
+        result = subprocess.run([sys.executable, "-B", str(HERE / "qualify_exports.py"),
+                                 "--print-digests", *map(str, glbs)], capture_output=True, check=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        printed = json.loads(result.stdout)
+        self.assertEqual(printed["receipt"]["skin.weights_sha256"], receipt["skin"]["weights_sha256"])
+        self.assertEqual(printed["receipt"]["clips.channels_sha256"],
+                         {c["name"]: c["channels_sha256"] for c in receipt["clips"]})
+        self.assertTrue(all(printed["shared"].values()))
+        self.assertEqual({path: path.read_bytes() for path in self.root.rglob("*") if path.is_file()}, before)
+        # Entries are keyed by the path given, and a prop has no skin.
+        self.assertEqual(set(printed["glbs"]), {str(path) for path in glbs})
+        prop = self.root / self.versions[0] / "prop" / "run1" / "lod0.glb"
+        result = subprocess.run([sys.executable, "-B", str(HERE / "qualify_exports.py"),
+                                 "--print-digests", str(prop)], capture_output=True, check=False)
+        self.assertIsNone(json.loads(result.stdout)["receipt"]["skin.weights_sha256"])
+        result = subprocess.run([sys.executable, "-B", str(HERE / "qualify_exports.py"),
+                                 "--print-digests", str(self.root / "MANIFEST.json")],
+                                capture_output=True, check=False)
+        self.assertEqual(result.returncode, 2)
 
     def test_world_placement(self):
         for directory in self.root.glob("*/prop/run*"):
@@ -449,7 +538,7 @@ class QualificationTests(unittest.TestCase):
         self.assertEqual(len(report["runs"]), 6 * len(self.versions))
         for key, run in report["runs"].items():
             compiled = run["compiled"]
-            self.assertEqual(compiled["triangles"], 2 if "/plant/" in key else 1)
+            self.assertEqual(compiled["triangles"], 1 if "/prop/" in key else 2)
             self.assertEqual(compiled["format"], "LMS2" if "/rig/" in key else "LMSH")
             self.assertEqual(compiled["sockets"], 1)
         self.assertEqual(set(self.root.rglob("*")) - before,

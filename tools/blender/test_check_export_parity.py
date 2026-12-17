@@ -66,17 +66,20 @@ def make_run(directory, version, asset, *, displacement=0.0, generator=None):
         doc["animations"] = [{"name": "idle", "samplers": [{"input": first, "output": first + 1}],
                               "channels": [{"sampler": 0, "target": {"node": 1, "path": "translation"}}]}]
         weights = [[[0, 0, 0, 0], [1.0, 0.0, 0.0, 0.0]]] * 3
-        skin = {"joints": 2, "max_influences": 1, "weights_sha256": digest([weights])}
+        skin = {"joints": 2, "max_influences": 1, "weights_sha256": []}
         clips = [{"name": "idle", "fps": 2, "frames": 2,
                   "channels_sha256": digest([["tip", "translation", "LINEAR", times, keys]])}]
     outputs, lods = [], []
-    for level in range(2 if asset == "plant" else 1):
+    # The rig has two LODs with different primitive counts, so their weights digests differ.
+    for level in range(1 if asset == "prop" else 2):
         path = directory / f"lod{level}.glb"
         primitives = doc["meshes"][0]["primitives"]
-        triangles = 2 if asset == "plant" and level == 0 else 1
+        triangles = 2 if asset != "prop" and level == 0 else 1
         doc["meshes"][0]["primitives"] = [primitives[0]] * triangles
         write_glb(path, doc, binary)
         outputs.append(output(path))
+        if rig:
+            skin["weights_sha256"].append(digest([weights] * triangles))
         lods.append({"level": level, "triangles": triangles})
     i = VERSIONS.index(version)
     settings = {"export_yup": True, "export_skins": rig}
@@ -135,7 +138,7 @@ class ExportParityTests(unittest.TestCase):
     def test_matching_profiles(self):
         result = self.check()
         self.assertEqual(len(result["runs"]), 12)
-        self.assertEqual(result["glbs_checked"], 16)
+        self.assertEqual(result["glbs_checked"], 20)
         self.assertEqual(result["runs"]["5.2.4/rig/run1"]["blender"]["build_hash"], BUILDS[0])
 
     def test_exporter_and_build(self):
@@ -192,7 +195,7 @@ class ExportParityTests(unittest.TestCase):
             (("sockets", 0, "parent"), "tip"),
             (("materials", 0), "wood"),
             (("lods", 0, "triangles"), 10),
-            (("skin", "weights_sha256"), "a" * 64),
+            (("skin", "weights_sha256", 0), "a" * 64),
             (("skin", "max_influences"), 4),
             (("skin", "joints"), 3),
             (("clips", 0, "channels_sha256"), "b" * 64),

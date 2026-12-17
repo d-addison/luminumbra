@@ -17,6 +17,19 @@ def is_socket(name):
     return name.lower().startswith(SOCKET_PREFIXES)
 
 
+def lod_skin(skin, level):
+    """Narrow a receipt skin to one LOD's weights digest, the form a single GLB readback yields.
+
+    The receipt carries one weights digest per LOD output, in increasing LOD order, because
+    decimated LODs have different vertices and weights. Joint count and max influences are shared.
+    """
+    if not skin:
+        return skin
+    digests = skin["weights_sha256"]
+    one = digests[level] if type(level) is int and 0 <= level < len(digests) else None
+    return {**skin, "weights_sha256": one}
+
+
 def _index(index, rows, label):
     if type(index) is not int or not 0 <= index < len(rows):
         raise GlbError(f"invalid {label} index {index}")

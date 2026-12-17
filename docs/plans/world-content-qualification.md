@@ -162,13 +162,24 @@ the first producer sample before interpreting a refusal as an exporter defect.
   rotation. At least one socket must be exercised across the set.
 * List bound material names in glTF material order and stable sound IDs in
   producer order. Each LOD must reproduce the run's one shared set of nodes,
-  sockets, materials, skin and clips. A producer with distinct per-LOD rig
-  summaries needs a reviewed representation before that delivery can pass.
+  sockets, materials, `skin.joints`, `skin.max_influences` and clips. The
+  one reviewed exception is the skin weights. Decimated LODs have different
+  vertices and weights, so `skin.weights_sha256` is an array of SHA-256
+  digests with one entry per LOD output, in increasing LOD order. Its length
+  must equal the output count, and the scalar form is refused. The checker
+  matches entry N against `lodN.glb` alone, so a swapped, reordered, missing
+  or extra digest fails. Clip `channels_sha256` stays one digest per clip,
+  and every LOD must give the same value.
 * Static exports use null skin and null or empty clips. The rig exercises both.
   `skin.joints` counts skin 0 joints. `max_influences` counts the largest
-  number of positive lanes per vertex. Hash an array per primitive in mesh
-  order, each containing the vertex pairs `[JOINTS_0, WEIGHTS_0]` in order.
+  number of positive lanes per vertex. For each LOD GLB hash an array per
+  primitive in mesh order, each containing the vertex pairs
+  `[JOINTS_0, WEIGHTS_0]` in order, and list the digests by LOD.
   Keep all four lanes and decode normalized integer weights.
+  `python3 -B tools/blender/qualify_exports.py --print-digests lod0.glb lod1.glb ...`
+  reads the GLBs in the order given, changes nothing and prints these digests
+  and the clip channel digests as JSON. Producers copy
+  `receipt.skin.weights_sha256` and `receipt.clips.channels_sha256` from it.
 * For each animation hash the ordered array of channels, each represented by
   `[target_node_name, path, interpolation, seconds, output_vectors]`. Default
   interpolation is `LINEAR`. Include spline tangents. The sorted union of key

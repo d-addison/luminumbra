@@ -9,6 +9,7 @@ when two or more versions are qualified, and is "not applicable" otherwise.
 from __future__ import annotations
 
 import argparse
+import json
 from collections import Counter
 from decimal import Decimal
 from pathlib import Path, PurePosixPath
@@ -24,7 +25,7 @@ from authoring.service.luminumbra_author.file_io import safe_path
 from authoring.service.luminumbra_author.meshgen_registry import validate_schema
 from check_export_parity import ASSETS, differences
 from export_compiled import check_placements, compile_lod0
-from export_readback import mesh_summary
+from export_readback import lod_skin, mesh_summary, readback
 from export_receipt import load_receipt
 from validate_glb import Validator, parse_glb_bytes, report_for_validator
 
@@ -294,7 +295,11 @@ def check_glb(path, output, lod, receipt, run, processor, root, errors):
     if summary["clips"]:
         summary["clips"].sort(key=lambda row: row["name"])
     for field, value in summary.items():
-        errors.extend(differences(value, receipt[field], field, read_glb=True))
+        claim = receipt[field]
+        if field == "skin":
+            # One weights digest per LOD, matched to this LOD's GLB by level.
+            claim = lod_skin(claim, lod["level"] if lod else None)
+        errors.extend(differences(value, claim, field, read_glb=True))
     if lod and lod["level"] == 0:
         run["compiled"] = compile_lod0(root, processor, data, validator, receipt, parents, world)
 
@@ -406,17 +411,62 @@ def summary(report):
     return "\n".join(lines) + "\n"
 
 
+def canonical_pretty(value):
+    return json.dumps(value, indent=2, sort_keys=True)
+
+
+def glb_digests(paths):
+    """Read-only reference digests a producer can copy into a receipt.
+
+    Per GLB, the skin weights digest of its [JOINTS_0, WEIGHTS_0] pairs and one channel digest per
+    clip. Pass the LODs in increasing order: skin.weights_sha256 is then the list of the
+    weights digests in that order. Clip digests are shared by every LOD, so they are reported once.
+    """
+    result, skins, clips = {}, [], {}
+    for path in paths:
+        data = read_bounded(path, MAX_OUTPUT)
+        fields, _ = readback(path, data)
+        skin, rows = fields["skin"], fields["clips"] or []
+        result[str(path)] = {
+            "skin": skin and {**skin}, "clips": [{"name": c["name"], "channels_sha256": c["channels_sha256"]}
+                                                 for c in rows]}
+        if skin:
+            skins.append(skin)
+        for clip in rows:
+            clips.setdefault(clip["name"], set()).add(clip["channels_sha256"])
+    shared = {"clips_identical_across_glbs": all(len(v) == 1 for v in clips.values()),
+              "joints_identical": len({s["joints"] for s in skins}) <= 1,
+              "max_influences_identical": len({s["max_influences"] for s in skins}) <= 1}
+    receipt = {"skin.weights_sha256": [s["weights_sha256"] for s in skins] or None}
+    if all(len(v) == 1 for v in clips.values()):
+        receipt["clips.channels_sha256"] = {name: next(iter(v)) for name, v in sorted(clips.items())}
+    return {"glbs": result, "receipt": receipt, "shared": shared}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("root", type=Path, help="producer out/ directory")
+    parser.add_argument("paths", type=Path, nargs="+",
+                        help="producer out/ directory, or with --print-digests the GLBs in LOD order")
+    parser.add_argument("--print-digests", action="store_true",
+                        help="read-only: print the expected skin weights and clip channel digests "
+                             "of the given GLBs as JSON and exit")
     parser.add_argument("--processor", type=Path, default=Path("asset_processor"),
                         help="built asset_processor executable (default: on PATH)")
     parser.add_argument("--versions", nargs="+", default=list(QUALIFIED_VERSIONS), metavar="VERSION",
                         help=f"Blender versions to qualify (default: {' '.join(QUALIFIED_VERSIONS)}). "
                              "Cross-version parity applies only with two or more.")
     args = parser.parse_args()
+    if args.print_digests:
+        try:
+            print(canonical_pretty(glb_digests([safe_path(p) for p in args.paths])))
+            return 0
+        except DATA_ERRORS as error:
+            print(f"digest readback failed: {error}", file=sys.stderr)
+            return 2
+    if len(args.paths) != 1:
+        parser.error("expected exactly one out/ directory")
     try:
-        root = safe_path(args.root)
+        root = safe_path(args.paths[0])
         status = safe_path(root / "QUALIFICATION.md")
         report = check(root, args.processor, tuple(args.versions))
         text = summary(report)
