@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <array>
+#include <bitset>
 #include <cctype>
 #include <cfloat>
 #include <cmath>
@@ -66,25 +67,16 @@ using luminumbra::animation::Lms2Header;
 using luminumbra::animation::Lms2Joint;
 using luminumbra::animation::SkinnedVertexData;
 
-// Deterministic largest-remainder quantization of float weights to u8 so the
-// four quantized weights sum to exactly 255. Ties broken by lower lane index.
-void QuantizeWeights(const float weights[4], uint8_t out[4]) {
-    float total = weights[0] + weights[1] + weights[2] + weights[3];
-    if (total <= 0.0f) {
-        out[0] = 255;
-        out[1] = 0;
-        out[2] = 0;
-        out[3] = 0;
-        return;
-    }
-
+// Use a common denominator for all four remainders. Subtracting independently
+// rounded fractions would break ties (for example, weights 1, 1, 3, 4).
+void QuantizeWeights(const double weights[4], double total, uint8_t out[4]) {
     int quantized[4];
-    float remainders[4];
+    double remainders[4];
     int sum = 0;
     for (int i = 0; i < 4; ++i) {
-        const float scaled = (weights[i] / total) * 255.0f;
-        quantized[i] = static_cast<int>(scaled);
-        remainders[i] = scaled - static_cast<float>(quantized[i]);
+        const double numerator = weights[i] * 255;
+        quantized[i] = static_cast<int>(numerator / total);
+        remainders[i] = numerator - quantized[i] * total;
         sum += quantized[i];
     }
 
@@ -134,10 +126,44 @@ bool ImportError(const char* rule, const std::string& message) {
     return false;
 }
 
+// cgltf_validate reads index data. Check storage before it forms pointers or
+// computes an end offset from the supplied count and stride.
+bool ValidateMeshStorage(const cgltf_data& data) {
+    for (size_t i = 0; i < data.buffers_count; ++i) {
+        if (!data.buffers[i].data)
+            return ImportError("mesh.buffer", "Missing data for buffer " + std::to_string(i));
+    }
+    for (size_t i = 0; i < data.buffer_views_count; ++i) {
+        const auto& view = data.buffer_views[i];
+        if (!view.buffer || view.offset > view.buffer->size ||
+            view.size > view.buffer->size - view.offset)
+            return ImportError("mesh.buffer",
+                               "Buffer view " + std::to_string(i) + " exceeds its buffer.");
+    }
+    for (size_t i = 0; i < data.accessors_count; ++i) {
+        const auto& a = data.accessors[i];
+        const auto* view = a.buffer_view;
+        if (!view)
+            continue; // Required mesh attributes must also have explicit storage below.
+        const size_t component = cgltf_component_size(a.component_type);
+        const size_t width = cgltf_calc_size(a.type, a.component_type);
+        if (!component || !width || !a.count || a.stride < width || a.stride > 252 ||
+            view->stride % 4 || view->offset % component || a.offset % component ||
+            a.offset > view->size || width > view->size - a.offset ||
+            a.count - 1 > (view->size - a.offset - width) / a.stride)
+            return ImportError("mesh.accessor",
+                               "Accessor " + std::to_string(i) +
+                                   " has invalid buffer view bounds, alignment or stride.");
+    }
+    return true;
+}
+
 bool FiniteAffine(const ImportMatrix& matrix) {
     return std::all_of(matrix.begin(), matrix.end(), [](float v) { return std::isfinite(v); }) &&
            matrix[3] == 0 && matrix[7] == 0 && matrix[11] == 0 && matrix[15] == 1;
 }
+
+bool ValidateStaticLocal(const ImportMatrix& local, size_t index);
 
 bool CollectStaticInstances(const cgltf_data* data, std::vector<StaticInstance>& instances) {
     for (size_t i = 0; i < data->extensions_required_count; ++i) {
@@ -202,9 +228,8 @@ bool CollectStaticInstances(const cgltf_data* data, std::vector<StaticInstance>&
         }
         ImportMatrix local;
         cgltf_node_transform_local(node, local.data());
-        if (!FiniteAffine(local))
-            return ImportError("scene.transform",
-                               "Expected finite affine transform on node " + std::to_string(index));
+        if (!ValidateStaticLocal(local, index))
+            return false;
         ImportMatrix world{};
         for (size_t col = 0; col < 4; ++col) {
             for (size_t row = 0; row < 4; ++row) {
@@ -290,6 +315,18 @@ public:
     }
 };
 
+bool ValidateStaticLocal(const ImportMatrix& local, size_t index) {
+    if (!FiniteAffine(local))
+        return ImportError("scene.transform",
+                           "Expected finite affine transform on node " + std::to_string(index));
+    // Rounding during composition can give a singular ancestor a nonzero
+    // world determinant, e.g. a zero scale between two rotations.
+    if (StaticTransform(local).IsSingular())
+        return ImportError("scene.singular_transform",
+                           "Remove singular transform on node " + std::to_string(index));
+    return true;
+}
+
 bool AppendStaticPrimitive(const cgltf_primitive& primitive,
                            const StaticInstance& instance,
                            size_t primitiveIndex,
@@ -333,6 +370,8 @@ bool AppendStaticPrimitive(const cgltf_primitive& primitive,
     if (position->is_sparse || normal->is_sparse || uv->is_sparse || index->is_sparse)
         return fail("mesh.sparse_accessor",
                     "Expand sparse attributes and indices before conversion.");
+    if (!position->buffer_view || !normal->buffer_view || !uv->buffer_view || !index->buffer_view)
+        return fail("mesh.accessor", "Supply buffer views for all mesh attributes and indices.");
     if (position->type != cgltf_type_vec3 || normal->type != cgltf_type_vec3 ||
         uv->type != cgltf_type_vec2 || position->count == 0 || normal->count != position->count ||
         uv->count != position->count)
@@ -376,6 +415,23 @@ bool AppendStaticPrimitive(const cgltf_primitive& primitive,
         indices.insert(indices.end(), std::begin(triangle), std::end(triangle));
     }
     return true;
+}
+
+// cgltf decodes an absent view as zeroes and permits overlapping strides.
+// Require real, aligned storage before allocating tracks or reading skin data.
+bool DenseSkinAccessor(const cgltf_accessor* accessor, bool vertex = false) {
+    if (!accessor || accessor->is_sparse || !accessor->buffer_view || !accessor->count)
+        return false;
+    const auto& view = *accessor->buffer_view;
+    const size_t width = cgltf_calc_size(accessor->type, accessor->component_type);
+    const size_t alignment = cgltf_component_size(accessor->component_type);
+    if (!view.buffer || !view.buffer->data || view.offset > view.buffer->size ||
+        view.size > view.buffer->size - view.offset || accessor->offset > view.size ||
+        width > view.size - accessor->offset || !alignment || !width ||
+        accessor->offset % alignment || view.offset % alignment || accessor->stride < width ||
+        (vertex ? accessor->stride % 4 != 0 || accessor->stride > 252 : view.stride != 0))
+        return false;
+    return accessor->count - 1 <= (view.size - accessor->offset - width) / accessor->stride;
 }
 
 struct PreparedClip {
@@ -479,7 +535,7 @@ bool PrepareAnimationClips(const cgltf_data* data,
             const auto* input = channel.sampler->input;
             const auto* output = channel.sampler->output;
             const size_t factor = track.interpolation == AnimInterpolation::CubicSpline ? 3 : 1;
-            if (!input || !output || input->is_sparse || output->is_sparse || input->count == 0 ||
+            if (!DenseSkinAccessor(input) || !DenseSkinAccessor(output) ||
                 input->count > UINT32_MAX || input->type != cgltf_type_scalar ||
                 input->component_type != cgltf_component_type_r_32f || input->normalized ||
                 output->type != (header.componentCount == 4 ? cgltf_type_vec4 : cgltf_type_vec3) ||
@@ -662,9 +718,9 @@ bool ImportSkeleton(const cgltf_data* data,
     if (skin->joints_count == 0 || skin->joints_count > kMaxJointsPerSkeleton)
         return ImportError("skin.limit", "Export between 1 and 256 joints per skin.");
     const auto* inverse = skin->inverse_bind_matrices;
-    if (inverse && (inverse->type != cgltf_type_mat4 ||
-                    inverse->component_type != cgltf_component_type_r_32f || inverse->normalized ||
-                    inverse->count < skin->joints_count || inverse->is_sparse))
+    if (!DenseSkinAccessor(inverse) || inverse->type != cgltf_type_mat4 ||
+        inverse->component_type != cgltf_component_type_r_32f || inverse->normalized ||
+        inverse->count != skin->joints_count)
         return ImportError(
             "skin.inverse_bind",
             "Supply a dense, non-normalized float MAT4 inverse bind for every joint.");
@@ -680,8 +736,13 @@ bool ImportSkeleton(const cgltf_data* data,
     for (size_t j = 0; j < skin->joints_count; ++j) {
         std::vector<const cgltf_node*> chain;
         const auto* root = skin->joints[j];
-        while (root->parent)
+        bool includesSkeleton = !skin->skeleton;
+        while (root->parent) {
+            includesSkeleton |= root == skin->skeleton;
             root = root->parent;
+        }
+        if (!includesSkeleton && root != skin->skeleton)
+            return ImportError("skin.hierarchy", "The declared skeleton must contain every joint.");
         if (commonRoot && commonRoot != root)
             return ImportError("skin.hierarchy", "Skin joints must share a scene root.");
         commonRoot = root;
@@ -709,13 +770,11 @@ bool ImportSkeleton(const cgltf_data* data,
             if (!JointLocalPose(node, joint))
                 return false;
             const auto source = original.find(node);
-            if (source != original.end() && inverse) {
-                ImportMatrix matrix;
-                if (!cgltf_accessor_read_float(inverse, source->second, matrix.data(), 16) ||
-                    !FiniteAffine(matrix) || StaticTransform(matrix).IsSingular())
+            if (source != original.end()) {
+                if (!cgltf_accessor_read_float(inverse, source->second, joint.inverseBind, 16) ||
+                    !luminumbra::animation::ValidInverseBind(joint.inverseBind))
                     return ImportError("skin.inverse_bind",
                                        "Inverse binds must be finite, affine and nonsingular.");
-                std::copy(matrix.begin(), matrix.end(), joint.inverseBind);
             }
             ImportMatrix global;
             cgltf_node_transform_world(node, global.data());
@@ -1045,6 +1104,103 @@ bool PublishRigGeneration(const std::string& input_path,
     return true;
 }
 
+struct InfluenceSet {
+    const cgltf_accessor* joints = nullptr;
+    const cgltf_accessor* weights = nullptr;
+};
+
+bool CollectInfluences(const cgltf_primitive& primitive, std::vector<InfluenceSet>& sets) {
+    for (size_t a = 0; a < primitive.attributes_count; ++a) {
+        const auto& attribute = primitive.attributes[a];
+        const bool joints = attribute.type == cgltf_attribute_type_joints;
+        if (!joints && attribute.type != cgltf_attribute_type_weights)
+            continue;
+        // cgltf parses the suffix with atoi. Require a canonical semantic and
+        // bound storage by the number of attributes, never an unchecked suffix.
+        const auto index = static_cast<size_t>(attribute.index);
+        if (index >= primitive.attributes_count ||
+            (joints ? "JOINTS_" : "WEIGHTS_") + std::to_string(index) != attribute.name)
+            return ImportError("skin.influences", "Use consecutive skin sets starting at zero.");
+        if (sets.size() <= index)
+            sets.resize(index + 1);
+        auto& slot = joints ? sets[index].joints : sets[index].weights;
+        if (slot)
+            return ImportError("skin.influences", "Supply each skin attribute only once.");
+        slot = attribute.data;
+    }
+    if (sets.empty())
+        return ImportError("skin.attributes", "Supply JOINTS_0 and WEIGHTS_0.");
+    const auto unsignedLanes = [](const cgltf_accessor* accessor) {
+        return accessor->component_type == cgltf_component_type_r_8u ||
+               accessor->component_type == cgltf_component_type_r_16u;
+    };
+    for (const auto& [joints, weights] : sets) {
+        if (!DenseSkinAccessor(joints, true) || !DenseSkinAccessor(weights, true) ||
+            joints->type != cgltf_type_vec4 || weights->type != cgltf_type_vec4 ||
+            joints->normalized || !unsignedLanes(joints) ||
+            !(weights->normalized ? unsignedLanes(weights)
+                                  : weights->component_type == cgltf_component_type_r_32f))
+            return ImportError(
+                "skin.attributes",
+                "Supply paired dense VEC4 joint indices and float or normalized weights.");
+    }
+    return true;
+}
+
+bool ReadInfluences(const std::vector<InfluenceSet>& sets,
+                    size_t vertexIndex,
+                    const std::vector<uint8_t>& remap,
+                    SkinnedVertexData& vertex) {
+    std::bitset<kMaxJointsPerSkeleton> seen;
+    double kept[4]{};
+    for (const auto& [joints, weights] : sets) {
+        cgltf_uint indices[4]{};
+        float values[4]{};
+        if (!cgltf_accessor_read_uint(joints, vertexIndex, indices, 4) ||
+            !cgltf_accessor_read_float(weights, vertexIndex, values, 4))
+            return ImportError("skin.accessor", "Cannot decode the skin's vertex attributes.");
+        for (size_t lane = 0; lane < 4; ++lane) {
+            const auto index = indices[lane];
+            if (index >= remap.size() || !std::isfinite(values[lane]) || values[lane] < 0)
+                return ImportError(
+                    "skin.weights",
+                    "Weights must be finite and nonnegative with valid joint indices.");
+            if (values[lane] > 0) {
+                if (seen.test(index))
+                    return ImportError(sets.size() == 1 ? "skin.weights" : "skin.influences",
+                                       "Merge duplicate nonzero influences before export.");
+                seen.set(index);
+            }
+            // Recover exact integer ratios after cgltf's float conversion.
+            // Both UNORM8 and UNORM16 have an integral numerator over 65535.
+            const double scaled = double(values[lane]) * 65535;
+            const double weight = weights->normalized ? std::round(scaled) : scaled;
+            // Preserve the original lane layout for a single set. For multiple
+            // sets, a strict comparison keeps earlier set/lane pairs on ties.
+            size_t slot = lane;
+            if (sets.size() > 1) {
+                slot = 4;
+                while (slot > 0 && weight > kept[slot - 1]) {
+                    if (slot < 4) {
+                        kept[slot] = kept[slot - 1];
+                        vertex.joints[slot] = vertex.joints[slot - 1];
+                    }
+                    --slot;
+                }
+                if (slot == 4)
+                    continue;
+            }
+            kept[slot] = weight;
+            vertex.joints[slot] = remap[index];
+        }
+    }
+    const double total = kept[0] + kept[1] + kept[2] + kept[3];
+    if (total == 0 || total > double(FLT_MAX) * 65535)
+        return ImportError("skin.weights", "Provide a positive, representable weight sum.");
+    QuantizeWeights(kept, total, vertex.weights);
+    return true;
+}
+
 // Skinned (.lmesh v2 / LMS2) path: preserves joints/weights through the
 // meshoptimizer remap and writes the skeleton block plus sibling.lanim clips.
 bool process_skinned_gltf(cgltf_data* data,
@@ -1092,34 +1248,9 @@ bool process_skinned_gltf(cgltf_data* data,
             continue;
         for (size_t p = 0; p < node->mesh->primitives_count; ++p) {
             const auto& primitive = node->mesh->primitives[p];
-            const cgltf_accessor *jointAccessor = nullptr, *weightAccessor = nullptr;
-            for (size_t a = 0; a < primitive.attributes_count; ++a) {
-                const auto& attribute = primitive.attributes[a];
-                if (attribute.type == cgltf_attribute_type_joints ||
-                    attribute.type == cgltf_attribute_type_weights) {
-                    if (attribute.index != 0)
-                        return ImportError(
-                            "skin.influences",
-                            "Use an explicit reduction to four influences per vertex.");
-                    if (attribute.type == cgltf_attribute_type_joints)
-                        jointAccessor = attribute.data;
-                    else
-                        weightAccessor = attribute.data;
-                }
-            }
-            if (!jointAccessor || !weightAccessor || jointAccessor->is_sparse ||
-                weightAccessor->is_sparse || jointAccessor->type != cgltf_type_vec4 ||
-                weightAccessor->type != cgltf_type_vec4 || jointAccessor->normalized ||
-                (jointAccessor->component_type != cgltf_component_type_r_8u &&
-                 jointAccessor->component_type != cgltf_component_type_r_16u) ||
-                !((weightAccessor->component_type == cgltf_component_type_r_32f &&
-                   !weightAccessor->normalized) ||
-                  ((weightAccessor->component_type == cgltf_component_type_r_8u ||
-                    weightAccessor->component_type == cgltf_component_type_r_16u) &&
-                   weightAccessor->normalized)))
-                return ImportError(
-                    "skin.attributes",
-                    "Supply dense VEC4 joint indices and float or normalized weights.");
+            std::vector<InfluenceSet> influences;
+            if (!CollectInfluences(primitive, influences))
+                return false;
             std::vector<Vertex> geometry;
             std::vector<uint32_t> indices;
             // glTF skinning ignores the mesh node's transform; joint globals
@@ -1137,31 +1268,8 @@ bool process_skinned_gltf(cgltf_data* data,
                 std::copy_n(geometry[v].pos, 3, vertex.pos);
                 std::copy_n(geometry[v].norm, 3, vertex.norm);
                 std::copy_n(geometry[v].uv, 2, vertex.uv);
-                cgltf_uint indices4[4]{};
-                float weights[4]{};
-                if (!cgltf_accessor_read_uint(jointAccessor, v, indices4, 4) ||
-                    !cgltf_accessor_read_float(weightAccessor, v, weights, 4))
-                    return ImportError("skin.accessor",
-                                       "Cannot decode the skin's vertex attributes.");
-                double total = 0;
-                for (size_t lane = 0; lane < 4; ++lane) {
-                    if (indices4[lane] >= jointRemap.size() || !std::isfinite(weights[lane]) ||
-                        weights[lane] < 0)
-                        return ImportError(
-                            "skin.weights",
-                            "Weights must be finite and nonnegative with valid joint indices.");
-                    for (size_t previous = 0; previous < lane; ++previous)
-                        if (indices4[lane] == indices4[previous] && weights[lane] > 0 &&
-                            weights[previous] > 0)
-                            return ImportError("skin.weights",
-                                               "Merge duplicate nonzero influences before export.");
-                    total += weights[lane];
-                    vertex.joints[lane] = jointRemap[indices4[lane]];
-                }
-                if (total == 0 || total > FLT_MAX)
-                    return ImportError("skin.weights",
-                                       "Provide a positive, representable weight sum.");
-                QuantizeWeights(weights, vertex.weights);
+                if (!ReadInfluences(influences, v, jointRemap, vertex))
+                    return false;
                 master_raw_vertices.push_back(vertex);
             }
             for (const uint32_t index : indices)
@@ -1324,6 +1432,46 @@ struct LtexMip {
     uint32_t height = 0;
     std::vector<uint8_t> pixels; // width * height * channels
 };
+
+// A byte a becomes covered at scale (threshold - 0.5) / a. Walk those
+// transitions exactly: a fixed-step search can jump several at low cutoffs.
+void PreserveInlineCoverage(LtexMip& mip,
+                            uint32_t threshold,
+                            uint64_t baseCovered,
+                            uint64_t baseTexels) {
+    std::array<uint32_t, 256> histogram{};
+    for (size_t p = 3; p < mip.pixels.size(); p += 4)
+        ++histogram[mip.pixels[p]];
+
+    // Compare counts by cross multiplication, preferring more coverage on a tie.
+    // If even all nonzero texels fall short, saturate them as before.
+    const uint64_t target = baseCovered * (mip.pixels.size() / 4);
+    constexpr uint32_t steps = 256;
+    uint32_t numerator = target == 0 ? 1u : steps * steps;
+    uint32_t denominator = steps;
+    uint64_t below = 0;
+    for (uint32_t a = 255; a > 0 && below < target; --a) {
+        const uint64_t above = below + histogram[a] * baseTexels;
+        if (above >= target) {
+            const bool include = above - target <= target - below;
+            // Retain the old 1/256 scale whenever it separates the two
+            // counts. Otherwise use the exact rational transition.
+            const uint32_t edge = (2 * threshold - 1) * (steps / 2);
+            numerator = (edge + a - 1) / a - (include ? 0u : 1u);
+            const uint32_t first = include ? a : a + 1;
+            if ((first - 1) * numerator >= edge || first * numerator < edge) {
+                numerator = 2 * threshold - 1;
+                denominator = 2 * first;
+            }
+            break;
+        }
+        below = above;
+    }
+    for (size_t p = 3; p < mip.pixels.size(); p += 4) {
+        const uint32_t scaled = (mip.pixels[p] * numerator + denominator / 2) / denominator;
+        mip.pixels[p] = static_cast<uint8_t>(std::min(scaled, 255u));
+    }
+}
 
 // Box-filter downsample by 2 (floored, min 1). Averages the up-to-4 source
 // texels covering each destination texel; deterministic integer rounding.
@@ -1534,21 +1682,22 @@ bool process_material_texture_with_cutoff(const std::string& input_path,
         // Preserve the existing native texture import ABI and its byte-level fixtures.
         mips = BuildMipChain(std::move(base), channels);
     } else {
-        auto coverage = [alpha_cutoff, inline_coverage](const LtexMip& mip, float scale) {
+        // Retain the existing external-mask path's exact arithmetic.
+        auto coverage = [](const LtexMip& mip, float scale) {
             size_t covered = 0;
-            for (size_t p = 3; p < mip.pixels.size(); p += 4) {
-                if (inline_coverage) {
-                    // Measure the quantized bytes that the shader will sample.
-                    const auto alpha = std::clamp(std::lround(mip.pixels[p] * scale), 0l, 255l);
-                    covered += static_cast<float>(alpha) >= alpha_cutoff * 255.0f;
-                } else {
-                    // Retain the existing external-mask path's exact arithmetic.
-                    covered += mip.pixels[p] * scale >= 127.5f;
-                }
-            }
+            for (size_t p = 3; p < mip.pixels.size(); p += 4)
+                covered += mip.pixels[p] * scale >= 127.5f;
             return static_cast<float>(covered) / static_cast<float>(mip.width * mip.height);
         };
-        const float base_coverage = coverage(base, 1.0f);
+        const float base_coverage =
+            !inline_coverage && !alpha_mask.empty() ? coverage(base, 1.0f) : 0;
+        const uint32_t threshold =
+            alpha_cutoff > 0 ? static_cast<uint32_t>(std::ceil(alpha_cutoff * 255.0f)) : 0;
+        uint64_t baseCovered = 0;
+        if (threshold > 0) {
+            for (size_t p = 3; p < base.pixels.size(); p += 4)
+                baseCovered += base.pixels[p] >= threshold;
+        }
         mips.push_back(std::move(base));
         while (mips.back().width > 1 || mips.back().height > 1) {
             const auto& source = mips.back();
@@ -1570,8 +1719,9 @@ bool process_material_texture_with_cutoff(const std::string& input_path,
                 return false;
             if (normal_map) {
                 normalize_normals(mip);
-            } else if ((!alpha_mask.empty() && !inline_coverage) || alpha_cutoff > 0) {
-                // Preserve cutout coverage at the declared shader threshold.
+            } else if (threshold > 0) {
+                PreserveInlineCoverage(mip, threshold, baseCovered, mips.front().pixels.size() / 4);
+            } else if (!alpha_mask.empty() && !inline_coverage) {
                 float lo = 0.0f, hi = 256.0f;
                 for (int iteration = 0; iteration < 16; ++iteration) {
                     const float mid = (lo + hi) * 0.5f;
@@ -1665,7 +1815,11 @@ bool process_gltf_checked(const std::string& input_path, const std::string& outp
     }
 
     if (cgltf_load_buffers(&options, data, input_path.c_str()) != cgltf_result_success) {
-        std::cerr << "Error: Could not load glTF buffers for: " << input_path << std::endl;
+        cgltf_free(data);
+        return ImportError("mesh.buffer", "Could not load glTF buffers for: " + input_path);
+    }
+
+    if (!ValidateMeshStorage(*data)) {
         cgltf_free(data);
         return false;
     }
