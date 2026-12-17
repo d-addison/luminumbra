@@ -63,7 +63,7 @@ int RunNetSoak(const ServerCliOptions& options) {
         return 1;
     }
 
-    Luminumbra::Net::ReplicationServer server;
+    auto& server = runner.Replication();
     auto expected_hello = RuntimeHelloFrom(options);
     server.SetAoiChunkRadius(/*chunk_radius=*/3, /*chunk_size_mm=*/Luminumbra::CHUNK_SIZE_X * 1000);
 
@@ -105,7 +105,8 @@ int RunNetSoak(const ServerCliOptions& options) {
         for (RuntimeTcpClientSlot& slot : slots) {
             if (PollRuntimeTcpAccept(slot, expected_hello)) {
                 slot.joined_tick = executed;
-                server.AddClient(slot.client_id, slot.transport.get());
+                if (!runner.AttachClient(slot.client_id, slot.transport.get()))
+                    return 1;
                 accept_events += 1;
                 LUMINUMBRA_CORE_INFO("net-soak: client {} (re)joined on port {} at host tick {}",
                                      slot.client_id,
@@ -122,18 +123,15 @@ int RunNetSoak(const ServerCliOptions& options) {
                 continue;
             if (slot.transport->IsPeerConnected()) {
                 connected_now_count += 1;
-                if (const Luminumbra::Net::UsercmdMsg* got = server.LatestUsercmd(slot.client_id)) {
-                    runner.SetAvatarMove(got->player_id,
-                                         static_cast<float>(got->move_x) / 32767.0f,
-                                         static_cast<float>(got->move_z) / 32767.0f);
-                }
+                if (!runner.SetAvatarMove(slot.client_id))
+                    return 1;
             } else if (slot.connected) {
                 // Clean leave: stop the avatar, prune the client, and RE-ARM the accept
                 // slot so this peer can reconnect under load (the server keeps ticking).
                 slot.connected = false;
                 slot.left_tick = executed;
                 leave_events += 1;
-                runner.SetAvatarMove(slot.client_id, 0.0f, 0.0f);
+                runner.StopAvatarMove(slot.client_id);
                 server.RemoveClient(slot.client_id);
                 slot.transport.reset();
                 slot.accepted = false; // PollRuntimeTcpAccept re-arms the listen next loop
@@ -160,8 +158,13 @@ int RunNetSoak(const ServerCliOptions& options) {
             return 1;
         }
 
-        const auto states = Luminumbra::World::BuildAvatarReplStates(runner.Avatars());
-        server.BroadcastSnapshot(executed, states);
+        if (runner.BodyIdentity()) {
+            if (!runner.BroadcastBodies())
+                return 1;
+        } else {
+            const auto states = Luminumbra::World::BuildAvatarReplStates(runner.Avatars());
+            server.BroadcastSnapshot(executed, states);
+        }
 
         // Sample + hold the worst per-connection metric this tick.
         worst_queue_p95 = std::max(worst_queue_p95, server.QueueDepthP95());
@@ -314,6 +317,7 @@ int RunNetSoakClient(const ServerCliOptions& options) {
         }
         connected_cycles += 1;
         Luminumbra::Net::ReplicationClient client(player_id, &transport);
+        Luminumbra::Server::ServerMovementSender movement;
         LUMINUMBRA_CORE_INFO("net-soak-client: player {} connected (cycle {}/{}) on port {}",
                              player_id,
                              cycle + 1,
@@ -326,9 +330,12 @@ int RunNetSoakClient(const ServerCliOptions& options) {
             cmd.tick = last_seq + 1;
             cmd.player_id = player_id;
             cmd.move_x = 32767; // +1.0
-            client.SendUsercmd(cmd);
+            if (!movement.Send(client, cmd))
+                return 1;
             client.PumpInbound();
-            if (client.has_snapshot())
+            if (client.body_enabled())
+                last_seq = client.body_replication().snapshot_seq();
+            else if (client.has_snapshot())
                 last_seq = client.snapshot().snapshot_seq;
             if (!transport.IsPeerConnected() && last_seq > 0)
                 break;

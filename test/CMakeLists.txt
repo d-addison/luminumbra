@@ -2181,6 +2181,7 @@ add_executable(world_open_refusal_test
     common/SurfaceWorkBudget_test.cpp
     # One owner per tick: the session and runner hosts.
     simulation/BodyHosts_test.cpp
+    simulation/BodyServerCutover_test.cpp
     net/BodyPredictionHistory_test.cpp
     common/BodyReplayCheckpoints_test.cpp
     persistence/PlayerBodyContinuation_test.cpp
@@ -2388,6 +2389,7 @@ add_executable(input_capture_one_shot_test
     client/BodyTuning_test.cpp
     client/BodyView_test.cpp
     client/BodyAimView_test.cpp
+    client/BodyHostCutover_test.cpp
 )
 target_include_directories(input_capture_one_shot_test PRIVATE
 ../src
