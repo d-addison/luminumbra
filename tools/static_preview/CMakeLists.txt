@@ -18,6 +18,8 @@ add_library(luminumbra_render_static SHARED
     "${STATIC_PREVIEW_ROOT}/src/luminumbra_client/rendering/rhi/gl/DebugGroups.cpp"
     "${STATIC_PREVIEW_ROOT}/src/luminumbra_client/rendering/rhi/gl/GraphicsDevice.cpp"
     "${STATIC_PREVIEW_ROOT}/src/luminumbra_client/rendering/rhi/gl/SceneDraw.cpp"
+    "${STATIC_PREVIEW_ROOT}/src/luminumbra_client/rendering/rhi/gl/RasterState.cpp"
+    "${STATIC_PREVIEW_ROOT}/src/luminumbra_client/rendering/rhi/gl/ShadowDraw.cpp"
     "${STATIC_PREVIEW_ROOT}/src/luminumbra_client/rendering/rhi/gl/Compute.cpp"
     "${STATIC_PREVIEW_ROOT}/src/luminumbra_client/rendering/rhi/gl/DrawResources.cpp"
     "${STATIC_PREVIEW_ROOT}/src/luminumbra_client/rendering/rhi/gl/Program.cpp"

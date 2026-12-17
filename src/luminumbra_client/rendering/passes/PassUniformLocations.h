@@ -6,6 +6,32 @@
 
 namespace Luminumbra::Rendering {
 
+// Cache a typed set of parameters by an identity that includes generation.
+// Build the replacement first so a failed resolution preserves the live set.
+template<class Identity, class Parameters>
+class PassParameterCache {
+public:
+    template<class Resolve>
+    const Parameters& Get(Identity key, const Resolve& resolve) {
+        if (!m_ready || m_key != key) {
+            m_parameters = resolve();
+            m_key = key;
+            m_ready = true;
+        }
+        return m_parameters;
+    }
+
+    void Reset() noexcept {
+        m_ready = false;
+        m_key = {};
+    }
+
+private:
+    Parameters m_parameters{};
+    Identity m_key{};
+    bool m_ready = false;
+};
+
 // Fixed-size uniform location storage for one pass shader. A draw loop reads the
 // locations once per pass call and issues glUniform* by location, so the loop does
 // no string hashing or map lookups. Locations are resolved only when the program
@@ -25,32 +51,26 @@ public:
                          std::uint32_t program,
                          std::uint64_t generation,
                          const Resolve& resolve) {
-        if (!m_ready || m_owner != owner || m_program != program || m_generation != generation) {
+        return m_cache.Get({owner, program, generation}, [&] {
             Locations next{};
-            for (std::size_t index = 0; index < Count; ++index) {
+            for (std::size_t index = 0; index < Count; ++index)
                 next[index] = resolve(index);
-            }
-            m_locations = next;
-            m_owner = owner;
-            m_program = program;
-            m_generation = generation;
-            m_ready = true;
-        }
-        return m_locations;
+            return next;
+        });
     }
 
-    // Call when the owning Shader objects are destroyed or replaced.
     void Reset() noexcept {
-        m_ready = false;
-        m_owner = nullptr;
+        m_cache.Reset();
     }
 
 private:
-    Locations m_locations{};
-    const void* m_owner = nullptr;
-    std::uint32_t m_program = 0;
-    std::uint64_t m_generation = 0;
-    bool m_ready = false;
+    struct Identity {
+        const void* owner;
+        std::uint32_t program;
+        std::uint64_t generation;
+        bool operator==(const Identity&) const = default;
+    };
+    PassParameterCache<Identity, Locations> m_cache;
 };
 
 // Resolves `names` in the program of `shader` through `cache`. `shader` needs Id() and
