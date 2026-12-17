@@ -525,6 +525,30 @@ class RenderContractTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 contract.validate(data, QUALIFIED, far_budget=True)
 
+    def test_far_budget_work_totals_match_capture_and_measured_renders(self):
+        data = budget_artifact()
+        block = data['far_budget']
+        contract.validate_far_budget(data)  # Earlier v1 artifacts have only per-render work.
+        block['work_scope'] = 'per_render_frame'
+        rows = block['frames']
+        block['work_totals'] = []
+        for tier in rows[0]['tiers']:
+            def totals(count):
+                return {key: value * count for key, value in tier['work'].items()}
+            block['work_totals'].append(dict(tier=tier['tier'], capture=totals(len(rows)),
+                                             measured=totals(len(rows) - 2)))
+        contract.validate_far_budget(data)
+        for mutation in (lambda b: b.pop('work_scope'), lambda b: b.pop('work_totals'),
+                         lambda b: b.update(work_scope='cumulative'),
+                         lambda b: b['work_totals'].pop(),
+                         lambda b: b['work_totals'][1]['capture'].update(dispatched=0),
+                         lambda b: b['work_totals'][1]['measured'].update(uploaded=len(rows)),
+                         lambda b: b['work_totals'][0]['capture'].update(rejected=False)):
+            broken = copy.deepcopy(data)
+            mutation(broken['far_budget'])
+            with self.assertRaisesRegex(ValueError, 'far budget work'):
+                contract.validate_far_budget(broken)
+
     def test_far_budget_fill_summaries_cannot_hide_incomplete_or_timeout(self):
         for key, value in [('completed_ms', 10), ('accepted_ms', 0), ('status', 'timeout'),
                            ('tier_completed_ms', [10] * 5), ('kind', 'refill')]:

@@ -29,6 +29,7 @@
 #include "persistence/WorldClockAuthority.h"
 #include "world/ActiveRegionLedger.h"
 #include "world/Chunk.h"
+#include "world/FarAuthorityOverlay.h"
 #include "world/FarLodStore.h"
 #include "world/WorldClock.h"
 #include "world/WorldMetadata.h"
@@ -3286,8 +3287,7 @@ bool ReadRegionFile(const std::filesystem::path& path,
     if (version > kRegionVersion)
         return refuse("unsupported future LMR1 container version " + std::to_string(version));
     const auto count = ReadU16(control + 6);
-    if (budget && (!AuthorityReadBudget::Charge(count, budget->limits.records, budget->records) ||
-                   !AuthorityReadBudget::Charge(count, budget->limits.headers, budget->headers)))
+    if (budget && !AuthorityReadBudget::Charge(count, budget->limits.headers, budget->headers))
         return refuse("authority record or header limit exceeded");
     const std::size_t manifest_bytes = static_cast<std::size_t>(count) * kRecordHeaderSize;
     if (file_size < kRegionFileHeaderSize + manifest_bytes)
@@ -3314,6 +3314,9 @@ bool ReadRegionFile(const std::filesystem::path& path,
         record.id = ReadU64(entry);
         record.lod_level = entry[8];
         record.flags = entry[9];
+        if (budget && (record.lod_level != 0 || (record.flags & kRecordFlagEdited) != 0u) &&
+            !AuthorityReadBudget::Charge(1, budget->limits.records, budget->records))
+            return refuse("authority record limit exceeded");
         record.uncompressed_size = ReadU32(entry + 10);
         const auto compressed_size = ReadU32(entry + 14);
         if (record.lod_level > 2 || (record.flags & ~3u) != 0u ||
@@ -3601,6 +3604,7 @@ struct ChunkRecordFacts {
     bool loaded_or_edited = false;
     bool strict_water = false;
     bool water_owned = false;
+    bool terrain_lattice = false;
 };
 
 struct ChunkRecordKey {
@@ -3863,7 +3867,8 @@ ChunkRecordFacts DecodedChunkRecordFacts(const Chunk& chunk) {
                             SdfLatticeAdmissible(chunk),
                             chunk.has_simulation_authority(),
                             false,
-                            chunk.has_water_authority()};
+                            chunk.has_water_authority(),
+                            chunk.has_terrain_authority() && !chunk.sdf_data.empty()};
 }
 
 // Exact record bytes gate both facts and the transfer of a cold validation decode.
@@ -4966,6 +4971,10 @@ std::string VerifySnapshotIndex(const std::filesystem::path& save_dir,
     for (const SnapshotMember& member : index.members) {
         if (stop.stop_requested())
             return "Saved-world validation cancelled.";
+        // The directory check validates present derived files, including files
+        // outside the index. Missing tiles are recoverable from their LOD-0 inputs.
+        if (member.path.starts_with("far/"))
+            continue;
         listed.insert(member.path);
         MemberDigest actual;
         const auto region = region_digests.find(member.path);
@@ -5080,6 +5089,27 @@ bool ReadVerifiedRegionFile(const std::filesystem::path& region_file,
 }
 
 } // namespace
+
+bool ReadFarEditRegion(const std::filesystem::path& path,
+                       const SnapshotIndex* committed,
+                       const std::set<ChunkID>& edits,
+                       std::vector<std::shared_ptr<const Chunk>>& chunks,
+                       std::vector<std::string>& errors) {
+    std::vector<RegionRecord> records;
+    if (committed ? !ReadVerifiedRegionFile(path, records, &errors, committed, nullptr, false)
+                  : !ReadRegionFile(path, records, &errors))
+        return false;
+    for (const auto& record : records) {
+        if (record.lod_level != 0 || !edits.contains(record.id))
+            continue;
+        auto chunk = DecodeChunkRecord(record, path, &errors, nullptr, true);
+        if (!chunk || !chunk->has_terrain_authority() || chunk->sdf_data.empty())
+            return false;
+        chunk->normalize_for_park();
+        chunks.push_back(std::move(chunk));
+    }
+    return true;
+}
 
 bool SavedInputFile::is_within_save_root() const {
     const auto directory = m_path.parent_path();
@@ -7114,6 +7144,7 @@ WorldSaveService::SaveFactsScope::SaveFactsScope(const std::filesystem::path& sa
     : m_save_dir(save_dir)
     , m_previous(ActiveFacts()) {
     if (auto* previous = active_for(save_dir)) {
+        m_far_edits = previous->m_far_edits;
         m_validated = previous->m_validated;
         m_validated_ok = previous->m_validated_ok;
         m_diagnostics = previous->m_diagnostics;
@@ -7144,8 +7175,19 @@ bool WorldSaveService::SaveFactsScope::validate(std::vector<std::string>* errors
         m_chunk_snapshot_present = false;
         const std::unordered_set<ChunkID> retain_none;
         std::size_t decoded_chunks = 0;
-        m_snapshot_present = WorldSaveService{}.load_world(
-            state, m_save_dir, m_diagnostics, {}, &retain_none, nullptr, &decoded_chunks);
+        m_snapshot_present = WorldSaveService{}.load_world_impl(state,
+                                                                m_save_dir,
+                                                                m_diagnostics,
+                                                                {},
+                                                                &retain_none,
+                                                                false,
+                                                                nullptr,
+                                                                &decoded_chunks,
+                                                                false,
+                                                                nullptr,
+                                                                nullptr,
+                                                                nullptr,
+                                                                &m_far_edits);
         m_chunk_snapshot_present = m_snapshot_present && decoded_chunks != 0;
         m_validated_ok = m_diagnostics.empty();
         m_validated = true;
@@ -7547,6 +7589,7 @@ bool WorldSaveService::audit_admitted_chunk_records_for_testing(
         const ChunkRecordFacts decoded = DecodedChunkRecordFacts(*chunk);
         if (admitted->coords != decoded.coords || admitted->lattice_ok != decoded.lattice_ok ||
             admitted->loaded_or_edited != decoded.loaded_or_edited ||
+            admitted->terrain_lattice != decoded.terrain_lattice ||
             admitted->strict_water != water_valid || admitted->water_owned != decoded.water_owned)
             ++audit.mismatched;
     }
@@ -8399,8 +8442,10 @@ bool WorldSaveService::member_digest_cancellable(const std::filesystem::path& sa
         }
 
         std::uint64_t maximum = SavedInputLimits::kManifestBytes;
-        if (relative == "chunks/region/plant-entities.json" ||
-            relative == "chunks/region/plant-identities.json")
+        if (relative.starts_with("far/"))
+            maximum = World::kFsv1MaxFileBytes;
+        else if (relative == "chunks/region/plant-entities.json" ||
+                 relative == "chunks/region/plant-identities.json")
             maximum = SavedInputLimits::kPlantFileBytes;
         else if (relative == luminumbra::ai::kCreaturePath)
             maximum = luminumbra::ai::kMaxStampedCreatureBytes;
@@ -8435,7 +8480,18 @@ bool WorldSaveService::member_digest_cancellable(const std::filesystem::path& sa
                 return false;
             }
         }
-        if (relative == "world_info.json") {
+        if (relative.starts_with("far/")) {
+            const auto key = World::ParseFarOverlayFileName(relative_path.substr(4));
+            if (!key) {
+                error = "invalid far overlay name";
+                return false;
+            }
+            const auto decoded = World::DecodeFarOverlay(member_bytes, *key);
+            if (decoded.error != World::FarOverlayError::None) {
+                error = World::FarOverlayErrorName(decoded.error);
+                return false;
+            }
+        } else if (relative == "world_info.json") {
             const std::string message = CheckMetadataValue(document);
             if (!message.empty()) {
                 error = message;
@@ -9702,6 +9758,10 @@ std::shared_ptr<Chunk> DecodeAuthorityRecord(const RegionRecord& record,
         PromoteLegacyWaterRecord(*chunk, record);
     else
         RepairOwnedWaterRecordFlag(*chunk, record);
+    // Unflagged legacy water becomes known only after strict payload admission.
+    if ((record.flags & kRecordFlagEdited) == 0u && chunk->has_simulation_authority() &&
+        !AuthorityReadBudget::Charge(1, budget.limits.records, budget.records))
+        throw std::runtime_error("authority record limit exceeded");
     if (!AuthorityWaterValid(*chunk))
         throw std::runtime_error("unsupported or partial water authority");
     chunk->normalize_for_park();
@@ -9779,6 +9839,63 @@ struct WorldSaveService::AuthorityWindowReader::Impl {
     std::uint64_t generation = 0;
     std::uint64_t identity = 0;
     std::uint64_t scan_scratch_peak_bytes = 0;
+
+    std::vector<World::FarOverlayTile> overlays;
+
+    void admit_overlays(const SnapshotIndex& index, AuthorityReadBudget& budget) {
+        const auto count = static_cast<std::size_t>(std::ranges::count_if(
+            index.members, [](const auto& m) { return m.present && m.path.starts_with("far/"); }));
+        if (!count)
+            return;
+        budget.charge_storage(count, sizeof(World::FarOverlayTile));
+        overlays.reserve(count);
+        budget.retain_storage(count, sizeof(World::FarOverlayTile));
+        for (const auto& member : index.members) {
+            if (!member.present || !member.path.starts_with("far/"))
+                continue;
+            const auto key =
+                World::ParseFarOverlayFileName(std::string_view(member.path).substr(4));
+            if (!key || !AuthorityReadBudget::Charge(1, budget.limits.probes, budget.probes) ||
+                !AuthorityReadBudget::Charge(1, budget.limits.headers, budget.headers) ||
+                member.bytes > budget.limits.compressed_member_bytes ||
+                !AuthorityReadBudget::Charge(
+                    member.bytes, budget.limits.compressed_total_bytes, budget.compressed))
+                throw std::runtime_error("far overlay admission limit exceeded");
+            const AuthorityReadScratch scratch(budget);
+            budget.charge_storage(member.bytes + 1, 2);
+            // The codec bounds brick_count by body_size / 16 before reserving.
+            budget.charge_storage(std::min<std::uint64_t>(member.bytes / 16, World::kFsv1MaxBricks),
+                                  sizeof(World::FarOverlayBrick));
+            auto decoded = World::ReadFarOverlay(root, *key, &member);
+            if (decoded.error == World::FarOverlayError::NotFound)
+                continue;
+            if (decoded.error != World::FarOverlayError::None)
+                throw std::runtime_error("inconsistent far overlay");
+            // A changed region intersecting the tile or its normal halo may
+            // contain a newer edit. In that case use the committed lattices.
+            const auto edge = World::FarTileEdgeMeters(key->tier);
+            constexpr std::int64_t span = kRegionChunkSpan * CHUNK_SIZE_X;
+            const auto overlaps = [edge](std::int64_t tile, std::int64_t region) {
+                return region * span <= (tile + 1) * edge && (region + 1) * span >= tile * edge;
+            };
+            const bool stale = std::ranges::any_of(members, [&](const auto& region) {
+                return region.second.expected.generation > member.generation &&
+                       overlaps(key->tx, region.first.first) &&
+                       overlaps(key->tz, region.first.second);
+            });
+            if (stale)
+                continue;
+            const auto retained = decoded.tile.bricks.capacity();
+            if (retained * sizeof(World::FarOverlayBrick) > budget.limits.decoded_member_bytes ||
+                !AuthorityReadBudget::Charge(retained * sizeof(World::FarOverlayBrick),
+                                             budget.limits.decoded_total_bytes,
+                                             budget.decoded))
+                throw std::runtime_error("far overlay decoded limit exceeded");
+            budget.retain_storage(retained, sizeof(World::FarOverlayBrick));
+            overlays.push_back(std::move(decoded.tile));
+        }
+        std::ranges::sort(overlays, std::less<>{}, &World::FarOverlayTile::key);
+    }
 
     void verify_envelope(AuthorityReadBudget& budget) const {
         RequireCommittedAuthority(root, budget);
@@ -9947,6 +10064,7 @@ bool WorldSaveService::AuthorityWindowReader::admit(const std::filesystem::path&
                                                         version});
             }
         }
+        candidate->admit_overlays(index, budget);
         budget.scanning = false;
         candidate->verify_envelope(budget);
         candidate->identity = NextAuthoritySourceIdentity();
@@ -9997,6 +10115,8 @@ WorldSaveService::AuthorityWindowReader::read(const AuthorityWindow& window,
         budget.charge_paths(m_impl->root);
         result.storage = budget.storage;
         result.generation = m_impl->generation;
+        if (!m_impl->overlays.empty())
+            result.overlays = {m_impl, &m_impl->overlays};
         result.source_identity = m_impl->identity;
         if (window.min_chunk_x > window.max_chunk_x || window.min_chunk_z > window.max_chunk_z ||
             window.min_chunk_x == std::numeric_limits<int>::min() ||
@@ -10083,6 +10203,7 @@ WorldSaveService::AuthorityWindowReader::read(const AuthorityWindow& window,
         budget.committed_storage = true;
     } catch (const std::exception& failure) {
         result.membership = AuthorityMembership::Unavailable;
+        result.overlays.reset();
         result.chunks.clear();
         for (auto& member : result.members)
             member.membership = AuthorityMembership::Unavailable;
@@ -10293,6 +10414,15 @@ std::string LoadSavedCreatureRoster(const SavedInputFile& input,
 }
 } // namespace
 
+namespace {
+
+void ObserveFarEdit(FarEditInventory* far_edits, ChunkID chunk_id, bool terrain_lattice) {
+    if (far_edits && terrain_lattice)
+        far_edits->observe(chunk_id, true);
+}
+
+} // namespace
+
 // Validate the staged generation against itself, before the index is installed.
 // The committed index still describes the prior bytes during this call.
 bool WorldSaveService::validate_plant_commit(const std::filesystem::path& save_dir,
@@ -10341,7 +10471,8 @@ bool WorldSaveService::load_world_impl(WorldStreamingState& state,
                                        bool catalog_only,
                                        bool* payloads_verified,
                                        luminumbra::ai::CreatureSnapshot* creatures,
-                                       SimulationPendingState* pending) const {
+                                       SimulationPendingState* pending,
+                                       FarEditInventory* far_edits) const {
     luminumbra::ai::CreatureSnapshot roster;
     const detail::SnapshotReadOwnership ownership;
     const SavedJsonReadScope json_reads;
@@ -10420,6 +10551,8 @@ bool WorldSaveService::load_world_impl(WorldStreamingState& state,
         SnapshotIndex snapshot_index;
         if (!read_snapshot_index(save_dir, snapshot_index, &errors, stop))
             return reject("inconsistent snapshot: corrupt snapshot index");
+        if (!World::ValidateFarOverlayDirectory(save_dir, &errors, &snapshot_index, stop))
+            return reject("");
         const bool indexed = snapshot_index.generation != 0;
         const bool requires_index =
             (!metadata_missing && (metadata.at("container_version") == kIndexedMetadataVersion ||
@@ -10563,6 +10696,7 @@ bool WorldSaveService::load_world_impl(WorldStreamingState& state,
                     if (chunk_rx != rx || chunk_rz != rz || !decoded_ids.insert(record.id).second)
                         return reject("corrupt chunk region identity or duplicate id: " +
                                       Filesystem::GenericUtf8PathString(path));
+                    ObserveFarEdit(far_edits, record.id, facts.terrain_lattice);
                     if (authoritative_inventory && facts.loaded_or_edited)
                         authoritative_inventory->push_back(facts.coords);
                     if (decoded_chunk_count)
@@ -10805,6 +10939,9 @@ struct WorldSaveService::PreparedWorldWrite::Data {
     std::map<std::filesystem::path, std::vector<RegionRecord>> regions;
     bool write_manifest = false;
     std::vector<std::filesystem::path> unchanged_regions;
+    // Live chunks whose canonical state equals the record this write leaves in their
+    // region, changed or not. A far bake reads their lattices without a record decode.
+    std::map<ChunkID, std::shared_ptr<Chunk>> resident;
 };
 
 WorldSaveService::PreparedWorldWrite::PreparedWorldWrite() = default;
@@ -10845,6 +10982,8 @@ bool WorldSaveService::PreparedWorldWrite::prepare(const WorldStreamingState& st
             region_coords_for_chunk(chunk->get_coords(), rx, rz);
             if (!dirty_only || dirty_regions.contains({rx, rz}))
                 regions[{rx, rz}].push_back(chunk);
+            else if (chunk->has_terrain_authority() && !chunk->sdf_data.empty())
+                candidate->resident[chunk->get_id()] = chunk; // clean region: record is current
         }
 
         for (auto& [region_coords, region_chunks] : regions) {
@@ -10871,6 +11010,7 @@ bool WorldSaveService::PreparedWorldWrite::prepare(const WorldStreamingState& st
                 std::string inputs;
             };
             std::vector<EncodedChunk> encoded;
+            std::vector<std::shared_ptr<Chunk>> verified;
             bool changed = !std::is_sorted(records.begin(),
                                            records.end(),
                                            [](const RegionRecord& lhs, const RegionRecord& rhs) {
@@ -10895,8 +11035,10 @@ bool WorldSaveService::PreparedWorldWrite::prepare(const WorldStreamingState& st
                 if (existing != record_index.end() && record.flags == previous_flags &&
                     AdmittedChunkRecordCache().matches_serialized(
                         ChunkRecordKeyOf(records[existing->second]),
-                        ChunkSnapshotInputBytes(*chunk)))
+                        ChunkSnapshotInputBytes(*chunk))) {
+                    verified.push_back(chunk);
                     continue;
+                }
                 const bool water_authority = chunk->has_water_authority();
                 work.push_back({chunk, std::move(record), std::string{}, water_authority});
             }
@@ -10926,13 +11068,17 @@ bool WorldSaveService::PreparedWorldWrite::prepare(const WorldStreamingState& st
                             : std::string{};
                     encoded.push_back(
                         {existing != record_index.end() ? existing->second : records.size(),
-                         ChunkRecordFacts{chunk->get_coords(),
-                                          SdfLatticeAdmissible(*chunk),
-                                          water_authority ||
-                                              (record.flags & kRecordFlagEdited) != 0u,
-                                          item.strict_water_valid,
-                                          water_authority},
+                         ChunkRecordFacts{
+                             chunk->get_coords(),
+                             SdfLatticeAdmissible(*chunk),
+                             water_authority || (record.flags & kRecordFlagEdited) != 0u,
+                             item.strict_water_valid,
+                             water_authority,
+                             !chunk->sdf_data.empty() &&
+                                 (chunk->has_terrain_authority() ||
+                                  (!water_authority && (record.flags & kRecordFlagEdited) != 0u))},
                          std::move(cached)});
+                    verified.push_back(chunk);
                 }
                 std::string().swap(inputs);
 
@@ -10952,6 +11098,10 @@ bool WorldSaveService::PreparedWorldWrite::prepare(const WorldStreamingState& st
             for (const auto& entry : encoded)
                 AdmittedChunkRecordCache().remember(
                     ChunkRecordKeyOf(records[entry.offset]), entry.facts, entry.inputs);
+            for (auto& chunk : verified) {
+                if (chunk->has_terrain_authority() && !chunk->sdf_data.empty())
+                    candidate->resident[chunk->get_id()] = std::move(chunk);
+            }
             if (changed)
                 candidate->regions.emplace(path, std::move(records));
             else
@@ -11004,9 +11154,28 @@ bool WorldSaveService::PreparedWorldWrite::publish(std::vector<std::string>* err
             }
         }
         MemberPublicationBatch publications(scope.engaged());
+        auto* facts = scope.engaged() ? SaveFactsScope::active_for(prepared->save_dir) : nullptr;
         for (auto& [path, records] : prepared->regions) {
             if (!WriteRegionFile(path, records, errors, !scope.engaged()))
                 return false;
+            // Reuse the admissions from the staged region's digest. A rejected
+            // record still counts as staged work and the transaction rolls back.
+            if (facts) {
+                for (const auto& record : records) {
+                    if (record.lod_level != 0)
+                        continue;
+                    ChunkRecordFacts admitted;
+                    if ((record.flags & kRecordFlagEdited) != 0u &&
+                        !AdmitChunkRecord(record, path, errors, admitted, nullptr))
+                        return false;
+                    facts->m_far_edits.observe(record.id, admitted.terrain_lattice);
+                }
+            }
+        }
+        // Retain after every observation, so a record seen again drops its old lattice.
+        if (facts) {
+            for (const auto& [id, chunk] : prepared->resident)
+                facts->m_far_edits.retain_resident(id, chunk);
         }
         if (!WriteWorldManifest(world_manifest_path(prepared->save_dir), errors) ||
             !publications.publish(errors))

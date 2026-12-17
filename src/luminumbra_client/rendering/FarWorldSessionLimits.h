@@ -19,6 +19,9 @@ struct FarWorldSessionQualificationLimits {
     // Optional larger slice for initial benchmark warmup. Zero keeps the
     // ordinary per-frame allowance, including for injected test profiles.
     std::uint64_t warmup_operations_per_pump = 0;
+    // Nonzero for interactive sessions. Synchronous fixtures can drive
+    // exact operation counts and source failures with a synthetic clock.
+    std::uint64_t live_ticks_per_pump = 0;
     bool Complete() const noexcept;
 };
 // Saved worlds and calibration use the same immutable source and finite
@@ -33,12 +36,23 @@ FarWorldSessionLimits(std::uint64_t (*now)(const void*) noexcept,
     // tier. These are pool limits, not eager allocations.
     constexpr std::uint64_t mib = 1024 * 1024;
     limits.rendering.budgets.bytes = {1152 * mib, 768 * mib, 512 * mib, 448 * mib, 512 * mib};
+    // Dense cave surfaces at the reference pose need over two million
+    // indices in V1. V3 can cross one million when water is appended.
+    // Split the existing 16 MiB combined mesh allowance into 6 MiB of
+    // 12-byte vertices and 10 MiB of 32-bit indices for these tiers.
+    for (std::size_t tier = 0; tier < 3; ++tier) {
+        auto& mesh = limits.rendering.residency.queues[tier].compilation.mesh;
+        mesh.max_vertices = 512 * 1024;
+        mesh.max_indices = 2560 * 1024;
+    }
     // Index records are per resident/parked chunk, not per tile or window.
     limits.source = {
         World::FarWorldAuthorityProducer::kMaxIndexRecords, 4u * 1024u * 1024u, 300'000, {}};
     constexpr std::uint64_t aggregate_bytes = 8ull * 1024ull * 1024ull * 1024ull;
+    // The initial radius-12 snapshot alone contains at least 1,875
+    // regenerable records. Bound their validation separately from authority.
     limits.capture = {
-        {512, 512, 1024, 8192, 4194304, aggregate_bytes, 4194304, aggregate_bytes, 131072},
+        {512, 512, 8192, 8192, 64 * mib, aggregate_bytes, 128 * mib, aggregate_bytes, 131072},
         32'768,
         {now, context, 3'600'000}};
     limits.sampling = {1, 400'000, 20'000'000, 400'000, 64u * 1024u * 1024u};
@@ -52,6 +66,7 @@ FarWorldSessionLimits(std::uint64_t (*now)(const void*) noexcept,
     // Keep the smaller slice for play and every measured frame.
     limits.warmup_operations_per_pump = 1'048'576;
     limits.ticks_per_second = 1000;
+    limits.live_ticks_per_pump = 2;
     limits.refresh_ticks = 3'600'000;
     limits.refresh_frames = 65'536;
     return limits;

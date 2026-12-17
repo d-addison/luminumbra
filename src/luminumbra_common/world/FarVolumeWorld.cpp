@@ -109,6 +109,7 @@ CaptureWorldFarVolumeObservation(const Systems::SHIELD_WorldSystem& world,
         production.pristine.numeric = source.pristine.numeric;
         cursor.Bind(production);
         production.durable = source.durable;
+        production.overlays = source.overlays;
         production.content_identity = source.content_identity;
         production.use = source.use;
         production.session_water_resolution = source.session_water_resolution;

@@ -353,6 +353,47 @@ def _validate_far_authority(row: dict[str, Any], ladder_baseline: bool) -> None:
                          "far-world content identity is unavailable (zero)")
 
 
+def _check_ladder_progress(document: dict[str, Any], rows: list[dict[str, Any]]) -> None:
+    """Check the full measured interval, including builds dispatched during warmup."""
+    if not all(isinstance(row, dict) and row.get("effective_mode") == "ladder" for row in rows):
+        return
+    # Older captures have tier evidence only in far_budget. Its cold renders
+    # must never count as progress in the measured window.
+    budget = document.get("far_budget")
+    if isinstance(budget, dict) and isinstance(budget.get("frames"), list):
+        measured = [r for r in budget["frames"] if isinstance(r, dict) and r.get("phase") == "measured"]
+        if [r.get("timing_frame") for r in measured] == [r.get("frame") for r in rows]:
+            rows = measured
+    if not any("tiers" in row for row in rows):
+        return  # Historical captures without tier observations.
+    stalled = set(range(1, 6))
+    previous = {}
+    for row in rows:
+        tiers = row.get("tiers")
+        if not isinstance(tiers, list) or len(tiers) != 5:
+            raise ValueError("missing measured Ladder tier evidence")
+        for number, tier in enumerate(tiers, 1):
+            if not isinstance(tier, dict) or type(tier.get("tier")) is not int or tier["tier"] != number:
+                raise ValueError("invalid measured Ladder tier order")
+            work = tier.get("work", tier)
+            if (not isinstance(work, dict)
+                    or any(type(tier.get(k)) is not int or tier[k] < 0 for k in ("building", "settled", "covering"))
+                    or any(type(work.get(k)) is not int or work[k] < 0
+                           for k in ("completed", "uploaded", "rejected"))):
+                raise ValueError("invalid measured Ladder build evidence")
+            # Dispatch refusals return completed handles. A loop of rejected
+            # retries must not look like successful work.
+            counts = (tier["settled"], tier["covering"])
+            old = previous.get(number, counts)
+            if (not tier["building"] or work["completed"] > work["rejected"] or work["uploaded"]
+                    or counts[0] > old[0] or counts[1] > old[1]):
+                stalled.discard(number)
+            previous[number] = counts
+    if stalled:
+        names = ", ".join(f"T{tier}" for tier in sorted(stalled))
+        raise ValueError(f"Ladder {names} building with no progress across {len(rows)} measured frames")
+
+
 def validate_far_world_reporting(document: Any, ladder_baseline: bool = False) -> None:
     """Validate measured-frame evidence; a Ladder label never waives missing coverage."""
     if not isinstance(document, dict):
@@ -403,6 +444,7 @@ def validate_far_world_reporting(document: Any, ladder_baseline: bool = False) -
     rows = block.get("frames")
     if not isinstance(rows, list) or len(rows) != count:
         raise ValueError("incomplete far-world frame evidence")
+    _check_ladder_progress(document, rows)
     summary: dict[str, Any] = {key: {} for key in (
         "requested_mode", "effective_mode", "refusal", "submission_refusal")}
     summary.update(suppressed_frames=0, unsettled_frames=0)

@@ -294,6 +294,8 @@ struct ChunkLOD {
 class WaterSystem;
 
 class SHIELD_WorldSystem {
+    friend class FarDensityRow;
+
 public:
     // Explicit preparation seam; no session selects it. Pins the current resolved generation
     // dependencies and one bounded committed source. Failed/repeated attachment changes nothing.
@@ -1883,7 +1885,10 @@ private:
     struct SurfaceBreakSample {
         float effective_cap;
         float carve;
+        bool inside_footprint = false;
     };
+    float
+    AnalyticOpeningAt(const Vec3& world_pos, float surface_height, bool& inside_footprint) const;
     SurfaceBreakSample sample_surface_breaks(const Vec3& world_pos,
                                              float surface_h,
                                              SamplingCache* cache = nullptr) const;
