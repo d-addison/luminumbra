@@ -43,14 +43,12 @@ ImpostorBakeResult BakeTreeImpostorAtlas(const std::string& outPpmPath,
                                          const RenderPipeline& rp,
                                          const OctaImpostorGrid& grid);
 
-// Runtime variant: bakes the impostor atlas into two KEPT GL_TEXTURE_2D handles (albedo +
-// object-space normal) for the runtime LOD3 impostor draw to sample. The caller owns/deletes the
-// textures. Also reports the tree's local-space bounding sphere (center + radius) so the runtime
-// billboard can be sized to match the geometry it replaces. No disk output. Requires a current GL
-// context.
+// Runtime LOD3 still consumes the two texture names. On success the caller
+// owns both and releases them together via DeleteImpostorTextures. The local
+// bounding sphere sizes the billboard to match the geometry it replaces.
 struct ImpostorAtlasTextures {
     bool ok = false;
-    unsigned int albedoTex = 0; // GL_TEXTURE_2D, atlas_size^2, linear albedo (alpha zero = empty)
+    unsigned int albedoTex = 0; // linear albedo, alpha zero outside the silhouette
     unsigned int normalTex = 0; // octahedral object normal RG, roughness B, occlusion A
     int grid = 0;               // tiles per axis (== OctaImpostorGrid.gridResolution)
     Vec3f center{};             // tree local bounding-sphere center

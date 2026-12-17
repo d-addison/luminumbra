@@ -166,8 +166,7 @@ struct Stand {
         }
         glDeleteTextures(1, &lut);
         glDeleteTextures(1, &materials.albedo);
-        glDeleteTextures(1, &atlas.albedoTex);
-        glDeleteTextures(1, &atlas.normalTex);
+        DeleteImpostorTextures(atlas.albedoTex, atlas.normalTex);
     }
 };
 
@@ -187,11 +186,17 @@ TEST_F(CanopyRender, BakeChecksEveryLevelAgainstIndependentViews) {
         return rgba;
     };
     const auto retained = pixels(stand.atlas.albedoTex);
+    const auto normals = pixels(stand.atlas.normalTex);
+    EXPECT_NE(normals, retained);
     const auto repeat = BakeCanopyAtlas(*stand.tree, stand.materials);
     ASSERT_TRUE(repeat.drawable()) << repeat.error;
     EXPECT_EQ(pixels(repeat.albedoTex), retained);
-    glDeleteTextures(1, &repeat.albedoTex);
-    glDeleteTextures(1, &repeat.normalTex);
+    EXPECT_EQ(pixels(repeat.normalTex), normals);
+    DeleteImpostorTextures(repeat.albedoTex, repeat.normalTex);
+    EXPECT_FALSE(glIsTexture(repeat.albedoTex));
+    EXPECT_FALSE(glIsTexture(repeat.normalTex));
+    EXPECT_EQ(pixels(stand.atlas.albedoTex), retained);
+    EXPECT_EQ(pixels(stand.atlas.normalTex), normals);
     const auto extent = stand.tree->quadExtent;
     EXPECT_LT(extent.x, 1);
     for (std::size_t i = 0; i < width * width; ++i) {

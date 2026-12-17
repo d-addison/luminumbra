@@ -2,6 +2,7 @@
 #include "../../AttributedGl.h"
 #include "../../FarWorldReplay.h"
 #include "../../RenderContext.h"
+#include "../AtlasBake.h"
 #include "../Program.h"
 #include "../SceneDraw.h"
 #include "../ShadowDraw.h"
@@ -556,6 +557,9 @@ private:
                 command.resources, declared_layout(command.program), command.textures, bindings))
             return {};
         return Gl::draw_water(command, std::span(bindings).first(command.textures.size()));
+    }
+    BakedAtlas bake_atlas(const AtlasBake& command, std::string& error) override {
+        return Gl::bake_atlas(command, error);
     }
     bool draw_glass(const GlassAccum& command) override {
         return Gl::draw_glass(command);

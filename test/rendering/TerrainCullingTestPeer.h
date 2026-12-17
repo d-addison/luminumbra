@@ -12,6 +12,19 @@
 namespace Luminumbra::Rendering {
 
 struct TerrainCullingTestPeer {
+    // Seed the public tree bake hosts without starting the whole pipeline.
+    static void TreeMaterial(RenderPipeline& pipeline,
+                             const std::string& key,
+                             StaticModelTex texture,
+                             u32 albedo,
+                             u32 normal,
+                             u32 surface) {
+        pipeline.m_staticModelTextureArray = albedo;
+        pipeline.m_staticModelNormalArray = normal;
+        pipeline.m_staticModelSurfaceArray = surface;
+        pipeline.m_staticModelTextures[key] = texture;
+    }
+
     static ChunkGeometryPool& TerrainPool(RenderPipeline& pipeline) {
         return pipeline.m_chunk_geometry_pool;
     }

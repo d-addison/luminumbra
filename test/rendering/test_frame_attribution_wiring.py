@@ -1541,7 +1541,7 @@ class ProgramCreationCoverage(unittest.TestCase):
             ("exempt", 'Dormant authored static draws in shipped play; static preview constructs this eagerly at startup.'),
         ('rendering/static_preview/StaticRenderer.cpp', 'StaticRenderer::Impl::Impl'):
             ("exempt", 'Static preview eagerly builds its program in its renderer constructor, outside the world frame loop.'),
-        ('rendering/ImpostorBake.cpp', 'CompileBakeProgram'):
+        ('rendering/rhi/gl/AtlasBake.cpp', 'CompileBakeProgram'):
             ("exempt", 'Atlas bake helper for offline tooling and startup baking, outside the world frame loop.'),
         ('rendering/rhi/gl/ProgramBinaryCache.cpp', 'LoadProgramBinary'):
             ("exempt", 'Shader cache/factory internals, also used by explicit Shader::Reload.'),
@@ -2359,7 +2359,7 @@ class FrameAttributionWiring(unittest.TestCase):
         self.assertIn("programs.select(", block(backend, "void RenderInterface_GL3::UseProgram("))
         self.assertIn("program.use();", block(programs, "ProgramHandle Programs::select("))
         self.assertIn("Phase::ShaderLoad",
-                      block(read(CLIENT / "rendering/ImpostorBake.cpp"),
+                      block(read(CLIENT / "rendering/rhi/gl/AtlasBake.cpp"),
                             "AttributedGl::Program CompileBakeProgram("))
         # Every raw compute compile goes through one cached factory that owns the phase scope.
         compute_factory = block(read(CLIENT / "rendering/rhi/gl/Program.cpp"),
@@ -5661,15 +5661,20 @@ class TreeImpostorCoverageWiringTest(unittest.TestCase):
     def test_both_bake_consumers_validate_before_publishing(self):
         source = read(CLIENT / "rendering/ImpostorBake.cpp")
         render = block(source, "RenderAtlas(const std::string&")
-        self.assertEqual(len(re.findall(r"glGetTextureImage\(\s*out\.albedo", render)), 1)
-        self.assertEqual(len(re.findall(r"glGetTextureImage\(\s*out\.albedo", source)), 1)
+        adapter = read(CLIENT / "rendering/rhi/gl/AtlasBake.cpp")
+        bake = block(adapter, "BakedAtlas Gl::bake_atlas(")
+        self.assertEqual(len(re.findall(r"glGetTextureImage\(\s*out\.albedo", bake)), 1)
+        self.assertEqual(len(re.findall(r"glGetTextureImage\(\s*out\.albedo", adapter)), 1)
+        self.assertNotIn("glGetTextureImage", source)
+        self.assertLess(render.index("graphics().bake_atlas("), render.index("MeasureImpostorCoverage("))
         self.assertIn("MeasureImpostorCoverage(out.rgba, atlas, atlas, n)", compact(render))
         self.assertIn("out.ok = out.alpha_coverage.usable();", render)
         refusal = block(render, "if (!out.ok)")
         for required in ("LUMINUMBRA_CORE_ERROR", "kTreeImpostorAtlasName",
-                         "out.alpha_coverage.coverage", "glDeleteTextures(1, &out.albedo)",
-                         "glDeleteTextures(1, &out.normal)", "out.albedo = out.normal = 0;"):
+                         "out.alpha_coverage.coverage", "out.textures = {};"):
             self.assertIn(required, refusal)
+        self.assertIn("DeleteImpostorTextures(albedo, normal);", block(adapter, "~Colors()"))
+        self.assertIn("glDeleteTextures(2, textures);", block(adapter, "void DeleteImpostorTextures("))
         for marker in ("ImpostorBakeResult BakeTreeImpostorAtlas(",
                        "ImpostorAtlasTextures BakeTreeImpostorAtlasToTextures("):
             consumer = block(source, marker)
@@ -5751,7 +5756,8 @@ class TreeImpostorCoverageWiringTest(unittest.TestCase):
 
     def test_readback_restores_transfer_state_and_uses_bounded_dsa(self):
         source = read(CLIENT / "rendering/ImpostorBake.cpp")
-        guard = block(source, "struct BakeGlState")
+        adapter = read(CLIENT / "rendering/rhi/gl/AtlasBake.cpp")
+        guard = block(adapter, "struct BakeGlState")
         for name in ("GL_PACK_ALIGNMENT", "GL_PACK_ROW_LENGTH", "GL_PACK_SKIP_ROWS",
                      "GL_PACK_SKIP_PIXELS", "GL_PACK_IMAGE_HEIGHT", "GL_PACK_SKIP_IMAGES",
                      "GL_PACK_SWAP_BYTES", "GL_PACK_LSB_FIRST"):
@@ -5761,8 +5767,12 @@ class TreeImpostorCoverageWiringTest(unittest.TestCase):
         self.assertIn("glBindBuffer(GL_PIXEL_PACK_BUFFER, static_cast<GLuint>(pack_buffer));", guard)
         render = compact(block(source, "RenderAtlas(const std::string&"))
         self.assertLess(render.index("kImpostorMaxAtlasSide / n"), render.index("const int atlas = n * tile"))
-        self.assertIn("const BakeGlState gl_state;", render)
-        self.assertIn("static_cast<GLsizei>(bytes), out.rgba.data()", render)
+        bake = compact(block(adapter, "BakedAtlas Gl::bake_atlas("))
+        self.assertLess(bake.index("resolve(command, materials)"), bake.index("const BakeGlState gl_state;"))
+        self.assertIn("static_cast<GLsizei>(command.rgba.size()), command.rgba.data()", bake)
+        normal = compact(block(adapter, "bool BakedAtlas::read_normal_rgb("))
+        self.assertIn("const BakeGlState gl_state;", normal)
+        self.assertIn("static_cast<GLsizei>(pixels.size()), pixels.data()", normal)
 
 
 class ComparisonAtmosphereWiring(unittest.TestCase):
