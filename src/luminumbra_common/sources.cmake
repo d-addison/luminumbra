@@ -70,6 +70,11 @@ set(COMMON_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/body/BodySweep.cpp
     ${CMAKE_CURRENT_LIST_DIR}/body/BodyMotion.cpp
     ${CMAKE_CURRENT_LIST_DIR}/body/BodyStep.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/body/BipedMotion.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/body/BodyResources.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/body/BodyPosture.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/ai/CreatureBodyIntent.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/body/BodyNavigation.cpp
 
     # Read-only content overlays
     ${CMAKE_CURRENT_LIST_DIR}/vfs/ContentVfs.cpp
@@ -87,6 +92,7 @@ set(COMMON_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/net/ReplicationProtocol.cpp
     ${CMAKE_CURRENT_LIST_DIR}/net/ReplicationAdmission.cpp
     ${CMAKE_CURRENT_LIST_DIR}/net/BodyCommands.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/net/BodyPrediction.cpp
     #  server/client replication endpoints over ILockstepTransport.
     ${CMAKE_CURRENT_LIST_DIR}/net/ReplicationEndpoint.cpp
     # Steamworks ISteamNetworkingSockets transport (body guarded by

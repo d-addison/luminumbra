@@ -5,8 +5,6 @@
 #include "../components/CreatureComponents.h"
 #include "../components/CropLifecycleComponents.h"
 #include "../components/ForagingComponents.h"
-#include "../components/ScavengerComponent.h"
-#include "../components/ThirstComponents.h"
 #include "../core/ModuleRegistry.h"
 #include "../core/PhaseScheduler.h"
 #include "../core/SystemConfig.h"
@@ -288,12 +286,12 @@ void RemoveCreatureAvatar(Luminumbra::world::GameSession& session,
             registry.get<Luminumbra::Components::CreaturePhysicsComponent>(entity).avatar_index);
     }
 }
-// `excluded` (ascending) lists creatures a body step owns: they are neither
-// released, steered nor written back here, but the avatar pool still steps once.
+// Skip body-owned entities throughout the legacy bridge. The avatar pool
+// still steps once even if every physics creature belongs to the roster.
 bool StepCreatureAvatars(entt::registry& registry,
                          Luminumbra::Systems::PhysicsSystem& physics,
                          const luminumbra::ai::CreatureTickAdmission* admission,
-                         std::span<const entt::entity> excluded,
+                         std::span<const Luminumbra::world::GameSession::BodyParticipant> roster,
                          float dt) {
     namespace Comp = Luminumbra::Components;
     auto view = registry.view<Comp::CreaturePhysicsComponent,
@@ -306,9 +304,10 @@ bool StepCreatureAvatars(entt::registry& registry,
     std::sort(entities.begin(), entities.end(), [](entt::entity a, entt::entity b) {
         return entt::to_integral(a) < entt::to_integral(b);
     });
-    if (!excluded.empty()) {
-        std::erase_if(entities, [excluded](entt::entity entity) {
-            return std::find(excluded.begin(), excluded.end(), entity) != excluded.end();
+    if (!roster.empty()) {
+        std::erase_if(entities, [roster](entt::entity entity) {
+            using Participant = Luminumbra::world::GameSession::BodyParticipant;
+            return std::ranges::find(roster, entity, &Participant::entity) != roster.end();
         });
     }
     // Release all resuming capsules before any new freeze can consume their
@@ -2543,36 +2542,6 @@ CaptureCreatureTickAdmission(entt::registry& registry,
     return &admission;
 }
 
-void BlendCreatureSurvivalWishes(entt::registry& registry,
-                                 const luminumbra::ai::CreatureTickAdmission* admission) {
-    // Additive blend of the survival wishes into CreatureComponent.wish so a
-    // thirsty/scavenging creature actually steers to water/carrion. Entities
-    // without the opt-in components are untouched (try_get -> null), keeping
-    // the baseline byte-identical; the physics bridge below consumes wish_x/z.
-    auto sv = registry.view<Luminumbra::Components::CreatureComponent>();
-    for (auto e : sv) {
-        if (admission && !admission->Allows(e)) {
-            continue;
-        }
-        auto& cr = sv.get<Luminumbra::Components::CreatureComponent>(e);
-        // the thirst pull applies ONLY when the arbiter
-        // actually chose Drink — the old unconditional blend let a
-        // FLEEING creature be simultaneously steered toward water
-        // (the contract's exact defect). Thirst now competes inside
-        // DecideCreatureAction; this blend is its motor output.
-        if (cr.last_action == static_cast<int>(luminumbra::ai::CreatureAction::Drink)) {
-            if (const auto* th = registry.try_get<Luminumbra::Components::ThirstComponent>(e)) {
-                cr.wish_x += th->wish_x;
-                cr.wish_z += th->wish_z;
-            }
-        }
-        if (const auto* scv = registry.try_get<Luminumbra::Components::ScavengerComponent>(e)) {
-            cr.wish_x += scv->wish_x;
-            cr.wish_z += scv->wish_z;
-        }
-    }
-}
-
 } // namespace
 
 // Regional water runs after the tick's events and before its completed work is published.
@@ -2855,7 +2824,7 @@ std::uint32_t GameSession::TickSimulation(double frame_dt, bool defer_water_auth
                         creature_admission);
                     luminumbra::ai::RunScavengingOnTick(
                         m_registry, current_tick, m_scavengingTuning, creature_admission);
-                    BlendCreatureSurvivalWishes(m_registry, creature_admission);
+                    luminumbra::ai::BlendCreatureSurvivalWishes(m_registry, creature_admission);
 
                     // 2e-phys: TRUE-PHYSICS locomotion bridge. Creatures carrying a
                     // CreaturePhysicsComponent are driven by the deterministic Jolt avatar
@@ -5441,6 +5410,9 @@ bool GameSession::AddBodyParticipant(body::BodyEntry entry, entt::entity entity)
         if (!m_registry.valid(entity) || !m_registry.all_of<Comp::TransformComponent>(entity)) {
             return false;
         }
+        if (m_registry.all_of<luminumbra::ai::BodyWishSource>(entity)) {
+            return false;
+        }
         if (const auto* motor = m_registry.try_get<Comp::CreaturePhysicsComponent>(entity)) {
             slot = static_cast<std::uint32_t>(motor->avatar_index);
         }
@@ -5460,6 +5432,10 @@ bool GameSession::AddBodyParticipant(body::BodyEntry entry, entt::entity entity)
         return false;
     }
     m_bodyParticipants.push_back({key, entity, slot});
+    if (m_transientWorld && entity != entt::null &&
+        m_registry.all_of<Comp::CreatureComponent>(entity)) {
+        m_registry.emplace<luminumbra::ai::BodyWishSource>(entity, key);
+    }
     if (slot != body::kNoHostSlot) {
         // Persistent: every legacy writer skips a frozen character, in every host mode.
         m_physicsSystem->set_avatar_frozen(slot, true, feet);
@@ -5487,6 +5463,8 @@ bool GameSession::RemoveBodyParticipant(const body::BodyKey& key) {
         m_physicsSystem->set_avatar_frozen(participant.slot, false, feet);
     }
     if (participant.entity != entt::null && m_registry.valid(participant.entity)) {
+        if (m_transientWorld)
+            m_registry.remove<luminumbra::ai::BodyWishSource>(participant.entity);
         m_registry.remove<luminumbra::animation::BodyOwnedPoseTag>(participant.entity);
     }
     return true;
@@ -5547,16 +5525,10 @@ void GameSession::StepCreaturePhysicsAvatars(
     if (!m_physicsSystem) {
         return;
     }
-    std::vector<entt::entity> body_owned;
-    for (const BodyParticipant& participant : m_bodyParticipants) {
-        if (participant.entity != entt::null) {
-            body_owned.push_back(participant.entity);
-        }
-    }
     if (StepCreatureAvatars(m_registry,
                             *m_physicsSystem,
                             admission,
-                            body_owned,
+                            m_bodyParticipants,
                             static_cast<float>(m_simulationClock.fixed_dt()))) {
         ++m_bodyTrace.creature_avatar_updates;
     }
@@ -5582,22 +5554,31 @@ void GameSession::StepBodyRoster(std::uint64_t tick,
     const body::CollisionLease lease = m_bodyView->lease;
 
     body::StepHooks hooks;
-    hooks.eligible = [&](const body::BodyKey& key) {
-        const auto owner = std::find(m_bodyViewOwners.begin(), m_bodyViewOwners.end(), key);
-        if (owner == m_bodyViewOwners.end()) {
-            return false;
-        }
-        const auto index = static_cast<std::size_t>(owner - m_bodyViewOwners.begin());
+    // Seal each eligible NPC's final wish once before Read, in the frozen
+    // roster's key order. Prediction only needs the resulting commands.
+    std::vector<body::BodyKey> eligible;
+    for (std::size_t index = 0; index < m_bodyViewOwners.size(); ++index) {
         if (index >= view->owner_count || view->owners[index].token != index ||
             view->owners[index].state != body::OwnerState::Covered) {
-            return false;
+            continue;
         }
-        const BodyParticipant* participant = FindBodyParticipant(key);
-        if (participant != nullptr && participant->entity != entt::null) {
-            return m_registry.valid(participant->entity) &&
-                   (!admission || admission->Allows(participant->entity));
+        const auto& key = m_bodyViewOwners[index];
+        const auto* participant = FindBodyParticipant(key);
+        auto* entry = m_bodyRoster.Find(key);
+        if (!participant || !entry || entry->ledger.next_tick() != tick) {
+            continue;
         }
-        return true;
+        const auto entity = participant->entity;
+        if (entity != entt::null &&
+            (!m_registry.valid(entity) || (admission && !admission->Allows(entity)) ||
+             (m_transientWorld &&
+              !luminumbra::ai::SubmitCreatureIntent(m_registry, entity, *entry)))) {
+            continue;
+        }
+        eligible.push_back(key);
+    }
+    hooks.eligible = [&](const body::BodyKey& key) {
+        return std::find(eligible.begin(), eligible.end(), key) != eligible.end();
     };
     hooks.candidates = [&](const body::BodyKey& key,
                            const body::BodyState& proposed,
@@ -5657,6 +5638,9 @@ void GameSession::StepBodyRoster(std::uint64_t tick,
         }
         if (participant->entity == entt::null || !m_registry.valid(participant->entity)) {
             continue;
+        }
+        if (m_transientWorld) {
+            luminumbra::ai::MirrorCreatureStamina(m_registry, participant->entity, publication);
         }
         m_registry.get<Luminumbra::Components::TransformComponent>(participant->entity).position =
             feet;

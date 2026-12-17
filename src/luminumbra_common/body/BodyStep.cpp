@@ -71,6 +71,7 @@ struct Work {
     BodyState begin;
     std::array<std::int32_t, 3> impulse{};
     Decision decision;
+    SweepShapeSet end_shapes;
     BodyState proposed;
     std::vector<SweepHit> contacts;
     std::uint64_t pose_begin = 0;
@@ -213,13 +214,19 @@ BodyStepResult StepBodies(BodyRegistry& registry, std::uint64_t tick, const Step
     // ---- Decide ------------------------------------------------------------
     for (Work& item : work) {
         const DecideInput input{item.key, item.begin, item.resolved};
-        item.decision = hooks.decide ? hooks.decide(input) : DefaultDecision(input);
         visit(StepStage::Decide, item.key);
+        item.proposed = item.resolved.next;
+        if (hooks.decide_modules) {
+            const auto fault = hooks.decide_modules(input, item.proposed, item.decision);
+            if (fault != SweepFault::None)
+                return refuse(RefusalReason::Sweep, fault, item.key);
+        } else {
+            item.decision = hooks.decide ? hooks.decide(input) : DefaultDecision(input);
+        }
     }
 
     // ---- Propose -----------------------------------------------------------
     for (Work& item : work) {
-        item.proposed = item.resolved.next;
         item.proposed.pitch = item.decision.pitch;
         for (std::size_t axis = 0; axis < 3; ++axis) {
             item.proposed.velocity_mm_s[axis] = SaturateI32(
@@ -252,6 +259,14 @@ BodyStepResult StepBodies(BodyRegistry& registry, std::uint64_t tick, const Step
             return refuse(RefusalReason::Sweep, fault, item.key);
         }
         item.contacts = std::move(motion.contacts);
+        if (hooks.posture) {
+            item.end_shapes = entry.shapes;
+            const DecideInput input{item.key, item.begin, item.resolved};
+            const auto pose_fault =
+                hooks.posture(input, item.proposed, item.end_shapes, *candidates, budget);
+            if (pose_fault != SweepFault::None)
+                return refuse(RefusalReason::Sweep, pose_fault, item.key);
+        }
     }
 
     // ---- Pose at both boundaries ------------------------------------------
@@ -322,10 +337,20 @@ BodyStepResult StepBodies(BodyRegistry& registry, std::uint64_t tick, const Step
         BodyEntry& entry = entries[item.index];
         item.resolved.next = item.proposed;
         (void)entry.ledger.Commit(std::move(item.resolved));
+        if (hooks.posture)
+            entry.shapes = item.end_shapes;
         std::erase_if(entry.pending,
                       [tick](const BodyImpulse& impulse) { return impulse.tick < tick; });
     }
-    constexpr std::int64_t kQ15Half = 2LL * kQ15One;
+    const auto mass = [&](const BodyKey& key) -> std::int64_t {
+        return std::lower_bound(work.begin(),
+                                work.end(),
+                                key,
+                                [](const Work& item, const BodyKey& other) {
+                                    return CompareKeys(item.key, other) < 0;
+                                })
+            ->decision.mass_g;
+    };
     for (const PairContact& contact : pairs.contacts) {
         BodyEntry* first = registry.Find(contact.first);
         BodyEntry* second = registry.Find(contact.second);
@@ -338,15 +363,21 @@ BodyStepResult StepBodies(BodyRegistry& registry, std::uint64_t tick, const Step
         BodyImpulse onto_second;
         onto_second.tick = tick;
         onto_second.source = contact.first;
+        const auto a = mass(contact.first);
+        const auto b = mass(contact.second);
+        const auto split = [a, b](std::int64_t component, std::int64_t other) {
+            if (a == 0 || b == 0 || a == b)
+                return RoundDiv(component, 2LL * kQ15One);
+            // Resolve normal speed before weighting to keep the product in range.
+            return RoundDiv(RoundDiv(component, kQ15One) * other, a + b);
+        };
         bool any = false;
         for (std::size_t axis = 0; axis < 3; ++axis) {
-            const std::int64_t amount =
-                RoundDiv(static_cast<std::int64_t>(contact.hit.normal[axis]) *
-                             contact.hit.closing_mm * kTickDivisor,
-                         kQ15Half);
-            onto_first.delta_mm_s[axis] = SaturateI32(amount);
-            onto_second.delta_mm_s[axis] = SaturateI32(-amount);
-            any = any || amount != 0;
+            const auto component = static_cast<std::int64_t>(contact.hit.normal[axis]) *
+                                   contact.hit.closing_mm * kTickDivisor;
+            onto_first.delta_mm_s[axis] = SaturateI32(split(component, b));
+            onto_second.delta_mm_s[axis] = SaturateI32(split(-component, a));
+            any = any || onto_first.delta_mm_s[axis] != 0 || onto_second.delta_mm_s[axis] != 0;
         }
         if (any) {
             first->pending.push_back(onto_first);
