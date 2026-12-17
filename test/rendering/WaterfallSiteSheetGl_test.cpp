@@ -9,6 +9,7 @@
 #include "luminumbra_client/rendering/RenderPipeline.h"
 #include "luminumbra_client/rendering/SceneSurvey.h"
 #include "luminumbra_client/rendering/Shader.h"
+#include "luminumbra_client/rendering/WaterVisibility.h"
 #include "luminumbra_client/rendering/WaterfallWater.h"
 #include "luminumbra_common/core/FilesystemPath.h"
 #include "luminumbra_common/core/JobSystem.h"
@@ -172,6 +173,9 @@ struct SiteMeasurement {
     PixelBounds bounds{};
     std::size_t control_pixel_difference = 0;
     std::size_t cancelled_pixel_difference = 0;
+    std::size_t outlet_pixels = 0;
+    std::size_t slope_pixels = 0;
+    std::size_t draped_pixels = 0;
     std::size_t sheet_pixel_coverage = 0;
     std::size_t pool_pixel_coverage = 0;
     std::uint64_t ticks_advanced = 0;
@@ -358,6 +362,62 @@ int PixelDifference(const std::vector<unsigned char>& first,
     return difference;
 }
 
+// Compare the water pass's surviving fragments with the opaque hillside, independent
+// of water colour or foam. Positions in attachment zero are in view space. Use
+// adjacent samples on the same face, ignoring sky and silhouette jumps.
+void MeasureSlopeCoverage(const RenderPipeline& pipeline,
+                          const Camera& camera,
+                          SiteMeasurement& data) {
+    const auto& water = pipeline.water_visibility_mask();
+    ASSERT_TRUE(water.valid());
+    ASSERT_EQ(water.width, kWidth);
+    ASSERT_EQ(water.height, kHeight);
+    EXPECT_GT(water.visible_pixels_in_target(), 0u);
+    // The outlet fills the lower right of the site 18 frame. Look for actual
+    // water fragments there even when a single exposed strip evades colour
+    // classification. The visibility mask uses bottom-up rows.
+    if (data.site_index == 18) {
+        for (int y = 0; y < kHeight / 10; ++y) {
+            for (int x = 7 * kWidth / 10; x < kWidth; ++x) {
+                data.outlet_pixels +=
+                    water.pixels[static_cast<std::size_t>(y * kWidth + x)] != 0 ? 1u : 0u;
+            }
+        }
+    }
+    std::vector<glm::vec4> positions(kPixelCount);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, pipeline.gbuffer().fbo_id);
+    glReadBuffer(GL_COLOR_ATTACHMENT0);
+    glReadPixels(0, 0, kWidth, kHeight, GL_RGBA, GL_FLOAT, positions.data());
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
+    const auto view_to_world = glm::inverse(camera.GetViewMatrix());
+    const auto& site = data.site;
+    const glm::vec2 across(-site.flow_dir.y, site.flow_dir.x);
+    for (int y = 0; y < kHeight - 1; ++y) {
+        for (int x = 0; x < kWidth - 1; ++x) {
+            const auto index = static_cast<std::size_t>(y * kWidth + x);
+            const auto& p = positions[index];
+            const glm::vec3 point(view_to_world * glm::vec4(glm::vec3(p), 1.0f));
+            const glm::vec2 offset(point.x - site.crest.x, point.z - site.crest.z);
+            // Inspect elevated banks within the reach, at least one channel width
+            // off the centreline. The waterfall and its pool are legitimate water.
+            const float along = glm::dot(offset, site.flow_dir);
+            if (p.z >= 0.0f || point.y < site.foot.y + 0.25f * site.drop_height ||
+                along < -site.run_length || along > site.run_length ||
+                std::abs(glm::dot(offset, across)) < site.width || glm::length(offset) > 24.0f)
+                continue;
+            const glm::vec3 dx(positions[index + 1] - p);
+            const glm::vec3 dy(positions[index + kWidth] - p);
+            const auto normal = glm::mat3(view_to_world) * glm::cross(dx, dy);
+            // A slope of at least 30 degrees. Exclude discontinuities over one metre.
+            if (glm::length(dx) > 1.0f || glm::length(dy) > 1.0f ||
+                std::abs(normal.y) >= 0.8660254f * glm::length(normal))
+                continue;
+            ++data.slope_pixels;
+            data.draped_pixels += water.pixels[index] != 0 ? 1u : 0u;
+        }
+    }
+}
+
 void MeasureCoverage(RenderPipeline& pipeline,
                      world::GameSession& session,
                      const Camera& camera,
@@ -380,8 +440,15 @@ void MeasureCoverage(RenderPipeline& pipeline,
     };
     render();
     const auto control = ReadBackbuffer();
+    pipeline.set_water_visibility_capture_enabled(true);
     render();
     const auto with_sheet = ReadBackbuffer();
+    ASSERT_NO_FATAL_FAILURE(MeasureSlopeCoverage(pipeline, camera, data));
+    pipeline.set_water_visibility_capture_enabled(false);
+    const auto audit = pipeline.measure_water_horizon(camera.Position);
+    EXPECT_GT(audit.triangles, 0u);
+    EXPECT_EQ(audit.unaudited_chunks, 0u);
+    EXPECT_EQ(audit.near_vertical_triangles, 0u);
     data.ticked_diagnostic = pipeline.waterfall_sheet_diagnostic(data.site_index);
     const auto& crest = data.ticked_depths[0];
     data.flags = ClassifyWaterfallSheet(data.ticked_diagnostic.top_y,
@@ -537,6 +604,9 @@ void PrintMeasurement(int run,
                  {data.bounds.x_begin, data.bounds.y_begin, data.bounds.x_end, data.bounds.y_end}},
                 {"control_pixel_difference", data.control_pixel_difference},
                 {"cancelled_pixel_difference", data.cancelled_pixel_difference},
+                {"outlet_pixels", data.outlet_pixels},
+                {"slope_pixels", data.slope_pixels},
+                {"draped_pixels", data.draped_pixels},
                 {"artifacts_written", data.artifacts_written},
                 {"sheet_pixel_coverage", data.sheet_pixel_coverage},
                 {"pool_pixel_coverage", data.pool_pixel_coverage}};
@@ -572,6 +642,13 @@ void ExpectHealthySheet(const SiteMeasurement& data) {
         crest.water_grid ? std::max(crest.terrain_y, crest.surface_y) : crest.terrain_y;
     EXPECT_NEAR(data.ticked_diagnostic.top_y, supported_y, 0.15f);
     EXPECT_EQ(data.flags, WATERFALL_SHEET_HEALTHY);
+    if (data.site_index == 13) {
+        EXPECT_GT(data.slope_pixels, 1000u);
+        EXPECT_LT(data.draped_pixels * 10u, data.slope_pixels);
+    } else if (data.site_index == 18) {
+        constexpr auto outlet_area = (kHeight / 10) * (kWidth - 7 * kWidth / 10);
+        EXPECT_GT(data.outlet_pixels * 10u, outlet_area * 9u);
+    }
 }
 
 void RunScenario(int run, std::array<SiteMeasurement, 2>& results, SiteCensus& census) {
@@ -606,6 +683,7 @@ void RunScenario(int run, std::array<SiteMeasurement, 2>& results, SiteCensus& c
     pipeline.set_render_scale(1.0f);
     pipeline.set_auto_exposure_metered(false);
     pipeline.set_time_of_day(0.14f);
+    pipeline.set_water_mesh_audit(true);
     pipeline.prepare_waterfalls(*world_system);
     ASSERT_FALSE(pipeline.waterfall_sites().empty());
     ASSERT_LE(pipeline.waterfall_sites().size(), 4096U);
@@ -632,6 +710,8 @@ void RunScenario(int run, std::array<SiteMeasurement, 2>& results, SiteCensus& c
                                 world_system->GetTerrainHeightAt(site.crest.x, site.crest.z));
         });
     ASSERT_EQ(selected.count, results.size());
+    ASSERT_EQ(selected.indices[0], 13u);
+    ASSERT_EQ(selected.indices[1], 18u);
     for (std::size_t rank = 0; rank < selected.count; ++rank) {
         const auto& site = pipeline.waterfall_sites().at(selected.indices[rank]);
         EXPECT_GE(world_system->WaterLevelAt(site.crest.x, site.crest.z) -

@@ -725,15 +725,21 @@ struct SHIELD_WorldSystem::SamplingCache {
 
 struct SHIELD_WorldSystem::WaterfallCrestCache {
     std::once_flag once;
+    std::vector<World::WaterfallSite> sites;
     std::vector<ChunkID> columns;
     std::atomic<std::uint64_t> scans{0};
 };
 
 const std::vector<ChunkID>& SHIELD_WorldSystem::waterfall_crest_columns() const {
     const auto scope = acquire_worldgen_sample_scope();
+    (void)waterfall_sites_for_meshing();
+    return m_waterfall_crest_cache->columns;
+}
+
+const std::vector<World::WaterfallSite>& SHIELD_WorldSystem::waterfall_sites_for_meshing() const {
     auto& cache = *m_waterfall_crest_cache;
     std::call_once(cache.once, [this, &cache] {
-        const auto sites = World::DetectWaterfalls(*this);
+        auto sites = World::DetectWaterfalls(*this);
         // At most 2 * 385 * 385 candidates from the default lattice before clustering.
         std::vector<ChunkID> columns;
         columns.reserve(sites.size());
@@ -747,10 +753,11 @@ const std::vector<ChunkID>& SHIELD_WorldSystem::waterfall_crest_columns() const 
         }
         std::sort(columns.begin(), columns.end());
         columns.erase(std::unique(columns.begin(), columns.end()), columns.end());
+        cache.sites = std::move(sites);
         cache.columns = std::move(columns);
         cache.scans.fetch_add(1, std::memory_order_relaxed);
     });
-    return cache.columns;
+    return cache.sites;
 }
 
 std::uint64_t SHIELD_WorldSystem::waterfall_crest_scan_count() const {
