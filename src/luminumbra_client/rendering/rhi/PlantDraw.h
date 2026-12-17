@@ -33,6 +33,8 @@ public:
     u32 index_count() const {
         return count_;
     }
+    // Backend name of the vertex store (GL buffer object) for test readback; 0 when unallocated.
+    u32 native_vertex_buffer() const;
     std::optional<SceneDraw>
     prepare(const RenderContext&, ProgramHandle, std::optional<GBufferDiagnosticAttachment>&);
 

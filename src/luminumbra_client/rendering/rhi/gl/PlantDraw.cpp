@@ -91,6 +91,10 @@ void PlantDraw::init_buffers() {
     storage_ = std::move(next);
 }
 
+u32 PlantDraw::native_vertex_buffer() const {
+    return storage_ ? storage_->vertices.name : 0;
+}
+
 void PlantDraw::destroy_buffers() {
     storage_.reset();
     signature_ = 0;

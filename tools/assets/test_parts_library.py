@@ -1,0 +1,283 @@
+"""Network-free controls for the reviewed parts library."""
+
+from dataclasses import replace
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import stat
+import sys
+import tempfile
+import unittest
+from unittest import mock
+import warnings
+import zipfile
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import parts_library as parts
+
+
+def identity(path):
+    return {"size": path.stat().st_size, "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
+
+
+class PartsLibraryTest(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.base = Path(directory.name).resolve()
+        self.cache = self.base / "cache"
+        self.root = self.base / "build"
+        self.archive = parts.fixture_archive(self.base)
+        self.source = self.base / "fixture"
+        self.kit = parts.catalog()[parts.FIXTURE]
+        self.kit = replace(self.kit, name="atlas-v1", archive=dict(self.kit.archive, url=self.archive.as_uri()))
+        environment = mock.patch.dict(os.environ, {"LUMINUMBRA_DEPS_CACHE": ""})
+        environment.start()
+        self.addCleanup(environment.stop)
+
+    def fetch(self, **options):
+        return parts.fetch(self.kit, self.root, self.cache, **options)
+
+    def repack(self, *, add=None):
+        # Isolate member checks. Give the mutated ZIP a matching outer identity
+        # while leaving all reviewed member and world content pins alone.
+        with zipfile.ZipFile(self.archive, "w") as bundle:
+            for path in self.source.rglob("*"):
+                if path.is_file():
+                    bundle.write(path, path.relative_to(self.source).as_posix())
+            if add:
+                bundle.writestr(add, b"extra")
+        self.kit.archive.update(identity(self.archive))
+
+    def refuses(self, reason):
+        with self.assertRaisesRegex(ValueError, reason):
+            self.fetch()
+        self.assertFalse(list(self.root.rglob("*.glb")))
+        self.assertFalse(list(self.cache.rglob("*.zip")))
+
+    def test_corrupt_bundle(self):
+        # ZIP comments have no effect on the member CRCs.
+        with zipfile.ZipFile(self.archive, "a") as bundle:
+            bundle.comment = b"tampered"
+        self.kit.archive["size"] = self.archive.stat().st_size
+        self.refuses("bundle.*SHA-256 mismatch")
+
+    def test_wrong_size(self):
+        self.kit.archive["size"] -= 1
+        self.refuses("bundle.*exceeds its declared size")
+
+    def test_missing_member(self):
+        (self.source / "near.glb").unlink()
+        self.repack()
+        self.refuses("missing .*near.glb")
+
+    def test_extra_member(self):
+        self.repack(add="unlisted.glb")
+        self.refuses("extra .*unlisted.glb")
+
+    def test_renamed_member(self):
+        (self.source / "far.glb").rename(self.source / "renamed.glb")
+        self.repack()
+        self.refuses("missing .*far.glb.*extra .*renamed.glb")
+
+    def test_corrupt_glb(self):
+        path = self.source / "near.glb"
+        path.write_bytes(b"!" + path.read_bytes()[1:])
+        self.repack()
+        self.refuses("near.glb.*SHA-256 mismatch")
+
+    def test_incoming_manifest_cannot_change_pins(self):
+        path = self.source / "manifest.json"
+        path.write_bytes(path.read_bytes().replace(b"sound_tuft", b"other_tuft"))
+        self.repack()
+        self.refuses("manifest.json.*SHA-256 mismatch")
+
+    def test_duplicate_member(self):
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", UserWarning)
+            self.repack(add="near.glb")
+        self.refuses("duplicate.*near.glb")
+
+    def test_traversal(self):
+        self.repack(add="../outside.glb")
+        self.refuses("extra .*outside.glb")
+        self.assertFalse(list(self.base.rglob("outside.glb")))
+
+    def test_link(self):
+        (self.source / "far.glb").unlink()
+        link = zipfile.ZipInfo("far.glb")
+        link.create_system = 3
+        link.external_attr = (stat.S_IFLNK | 0o777) << 16
+        self.repack(add=link)
+        self.refuses("non-regular.*far.glb")
+
+    def test_reviewed_member_pin_mismatch(self):
+        self.kit.members["near.glb"]["sha256"] = "0" * 64
+        self.refuses("near.glb.*SHA-256 mismatch")
+
+    def test_catalog_requires_every_reviewed_kit_and_manifest(self):
+        library = self.base / "library"
+        shutil.copytree(parts.LIBRARY, library)
+        (library / "bundles.json").write_bytes(b"{}")
+        with self.assertRaisesRegex(ValueError, "bundle index.*missing.*atlas-fixture"):
+            parts.catalog(library)
+        shutil.copyfile(parts.LIBRARY / "bundles.json", library / "bundles.json")
+        manifest = library / "manifests" / (parts.FIXTURE + ".json")
+        manifest.write_bytes(manifest.read_bytes() + b" ")
+        with self.assertRaisesRegex(ValueError, "committed manifest pin mismatch"):
+            parts.catalog(library)
+
+    def test_production_bundles_are_game_releases(self):
+        self.assertTrue(parts.release_url("atlas-v1.0.0").startswith(parts.GAME_RELEASES + "/"))
+        self.assertTrue(parts.release_url(parts.FIXTURE).startswith(parts.ENGINE_RELEASES + "/"))
+        library = self.base / "library"
+        shutil.copytree(parts.LIBRARY, library)
+        path = library / "bundles.json"
+        path.write_bytes(path.read_bytes().replace(b"/luminumbra/releases/", b"/luminumbra-game/releases/"))
+        with self.assertRaisesRegex(ValueError, "expected versioned GitHub release URL"):
+            parts.catalog(library)
+    def test_optional_sound_sidecar_has_an_independent_pin(self):
+        library = self.base / "library"
+        shutil.copytree(parts.LIBRARY, library)
+        sidecar = library / "manifests" / (parts.FIXTURE + ".sound.json")
+        sidecar.write_bytes(sidecar.read_bytes().replace(b"footstep_soil", b"footstep_sand"))
+        with self.assertRaisesRegex(ValueError, "part sound pin mismatch"):
+            parts.catalog(library)
+        path = library / "pins.json"
+        pins = json.loads(path.read_bytes())
+        del pins[parts.FIXTURE]["part_sound"]
+        path.write_text(json.dumps(pins), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "extra .*sound.json"):
+            parts.catalog(library)
+        sidecar.unlink()
+        self.assertIsNone(parts.catalog(library)[parts.FIXTURE].part_sound)
+
+    def test_library_contains_only_reviewed_metadata(self):
+        library = self.base / "library"
+        shutil.copytree(parts.LIBRARY, library)
+        shutil.copyfile(self.archive, library / "unexpected.zip")
+        with self.assertRaisesRegex(ValueError, "extra .*unexpected.zip"):
+            parts.catalog(library)
+
+    def test_duplicate_reviewed_key_is_ambiguous(self):
+        library = self.base / "library"
+        shutil.copytree(parts.LIBRARY, library)
+        path = library / "pins.json"
+        duplicate = b'"world_content_sha256": "' + b"0" * 64 + b'", '
+        path.write_bytes(path.read_bytes().replace(b'"members"', duplicate + b'"members"'))
+        with self.assertRaisesRegex(ValueError, "Duplicate JSON field"):
+            parts.catalog(library)
+
+    def test_cached_archive_replays_into_clean_tree_without_source(self):
+        self.assertEqual(identity(self.archive)["sha256"], self.kit.archive["sha256"])
+        first = self.fetch()
+        self.archive.unlink()
+        with mock.patch("urllib.request.urlopen", side_effect=AssertionError("network")):
+            self.assertEqual(self.fetch(offline=True), first)
+            self.root = self.base / "second"
+            second = self.fetch(offline=True)
+            for name in self.kit.members:
+                self.assertEqual((second / name).read_bytes(), (first / name).read_bytes())
+
+    def test_corrupt_cached_archive(self):
+        self.fetch()
+        next(self.cache.glob("*.zip")).write_bytes(b"broken")
+        with self.assertRaisesRegex(ValueError, "corrupt cached bundle"):
+            self.fetch(offline=True)
+
+    def test_corrupt_extracted_tree(self):
+        installed = self.fetch()
+        (installed / "far.glb").write_bytes(b"broken")
+        with self.assertRaisesRegex(ValueError, "corrupt.*far.glb"):
+            self.fetch(offline=True)
+
+    def test_offline_miss(self):
+        with mock.patch("urllib.request.urlopen", side_effect=AssertionError("network")):
+            with self.assertRaisesRegex(ValueError, "offline.*unavailable"):
+                self.fetch(offline=True)
+
+    def test_shared_layer_is_read_only(self):
+        shared = self.base / "shared"
+        self.cache = shared / "parts-library"
+        self.fetch()
+        self.archive.unlink()
+        shared_zip = next(self.cache.glob("*.zip"))
+        before = shared_zip.stat().st_mtime_ns
+        self.cache = self.base / "empty"
+        self.root = self.base / "new-build"
+        os.environ["LUMINUMBRA_DEPS_CACHE"] = str(shared)
+        with mock.patch("urllib.request.urlopen", side_effect=AssertionError("network")):
+            installed = self.fetch(offline=True)
+        self.assertEqual(identity(installed / "near.glb"), self.kit.members["near.glb"])
+        self.assertEqual(shared_zip.stat().st_mtime_ns, before)
+
+    def test_explicit_candidate_cannot_hide_behind_warm_cache(self):
+        original = self.fetch()
+        self.archive.write_bytes(b"broken")
+        with self.assertRaisesRegex(ValueError, "bundle.*ended early"):
+            self.fetch(archive=self.archive, offline=True)
+        self.assertEqual(self.fetch(offline=True), original)
+
+    def test_pinned_glb_must_agree_with_committed_manifest(self):
+        library = self.base / "library"
+        shutil.copytree(parts.LIBRARY, library)
+        path = library / "pins.json"
+        pins = json.loads(path.read_bytes())
+        pins[parts.FIXTURE]["members"]["far.glb"]["sha256"] = "0" * 64
+        path.write_text(json.dumps(pins), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "GLB pin mismatch far.glb"):
+            parts.catalog(library)
+
+    def test_unsupported_glb_is_refused_before_native_admission(self):
+        (self.source / "near.glb").write_bytes(b"broken")
+        with mock.patch("subprocess.run") as run:
+            with self.assertRaisesRegex(ValueError, "near.glb.*glb.invalid"):
+                parts.admit(self.kit, self.source, "checker", "processor")
+            run.assert_not_called()
+
+    def test_successful_processor_must_emit_readable_mesh(self):
+        def compile_mesh(command, **kwargs):
+            if command[0] == "processor":
+                command[2].write_bytes(b"LMSH")
+
+        with mock.patch("subprocess.run", side_effect=compile_mesh) as run:
+            with self.assertRaisesRegex(ValueError, "compiled readback failed.*truncated"):
+                parts.admit(self.kit, self.source, "checker", "processor")
+            self.assertEqual(run.call_args_list[0].args[0],
+                             ["checker", "--admit", self.source, self.kit.world_content_sha256,
+                              *self.kit.part_sound])
+
+    def test_unlisted_directory_in_zip(self):
+        self.repack(add="unexpected/")
+        self.refuses("non-regular.*unexpected/")
+
+    def test_oversize_member(self):
+        (self.source / "near.glb").write_bytes(b"x" * 1024)
+        self.repack()
+        self.refuses("near.glb.*expected 932 bytes, got 1024")
+
+    def test_wrong_shape_in_index(self):
+        library = self.base / "library"
+        shutil.copytree(parts.LIBRARY, library)
+        path = library / "bundles.json"
+        path.write_text(json.dumps({parts.FIXTURE: []}), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "invalid bundle"):
+            parts.catalog(library)
+
+    def test_nested_paths(self):
+        name = "parts/tuft/1.2.0/default/lod1.glb"
+        target = self.source / name
+        target.parent.mkdir(parents=True)
+        (self.source / "far.glb").rename(target)
+        self.kit.members[name] = self.kit.members.pop("far.glb")
+        path = self.source / "manifest.json"
+        path.write_bytes(path.read_bytes().replace(b"far.glb", name.encode("ascii")))
+        self.kit.members["manifest.json"] = identity(path)
+        self.repack()
+        self.assertEqual((self.fetch() / name).read_bytes(), target.read_bytes())
+
+
+if __name__ == "__main__":
+    unittest.main()

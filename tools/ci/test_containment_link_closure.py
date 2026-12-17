@@ -764,7 +764,7 @@ class ContainmentLinkClosureTests(unittest.TestCase):
         self.assertIn('return DecodeTga(bytes);', tga)
         self.assertIn('std::make_unique<std::istringstream>(std::move(bytes)', rml)
         self.assertIn('capture_config.pResourceManagerVFS = &m_captureVfs;', audio)
-        self.assertIn('initialize_engine(capture ? &capture_config : nullptr, m_engine.get())', audio)
+        self.assertIn('initialize_engine(&capture_config, m_engine.get())', audio)
         self.assertIn('m_captureVfs = CaptureAudioCallbacks();', audio)
         callbacks = audio.split('ma_vfs_callbacks CaptureAudioCallbacks()', 1)[1].split(
             'ma_result InitSoundFromFile(', 1)[0]

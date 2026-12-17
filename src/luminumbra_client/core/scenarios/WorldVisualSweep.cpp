@@ -263,8 +263,12 @@ bool RunWorldVisualSweep(const WorldVisualSweepDeps& deps) {
     FoliagePass* foliage = pipeline->foliage();
     if (foliage != nullptr) {
         foliage->set_enabled(true);
-        foliage_ready =
-            foliage->load_scatter_set(deps.root_dir / "data/common/foliage/scatter_set.json");
+        foliage_ready = foliage->load_scatter_set(
+            deps.root_dir / "data/common/foliage/scatter_set.json",
+            world_system->biomes_enabled() ? &world_system->biome_table() : nullptr,
+            world_system->get_seed(),
+            glm::vec2(game_session->GetMetadata().spawnPoint.x,
+                      game_session->GetMetadata().spawnPoint.z));
         //  (defect 1): tighten the fade so foliage is a
         // NEAR-FIELD ground cover only. The old (60,120) ring let distant cards sit
         // out near the horizon, where a card's tip can poke ABOVE the terrain

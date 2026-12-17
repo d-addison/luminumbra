@@ -1,4 +1,5 @@
 #include "RenderPipeline.h"
+#include "Canopy.h"
 #include "CelestialBodyModel.h" //  Tier 1: the celestial-body seam
 #include "DiagnosticDrawTable.h"
 #include "DiagnosticReadback.h"
@@ -350,6 +351,16 @@ bool RenderPipeline::taau_history_valid() const {
     return m_taau_pass->history_valid();
 }
 
+void RenderPipeline::set_canopy(Canopy tree) {
+    if (m_started)
+        throw std::logic_error("canopy replacement requires startup");
+    m_canopy = std::make_shared<const Canopy>(std::move(tree));
+}
+
+CanopySource RenderPipeline::canopy_source(const glm::vec3& camera) const {
+    return m_gbuffer_pass->canopy_source(camera, tree_impostor_enabled());
+}
+
 bool RenderPipeline::startup(u32 screen_width,
                              u32 screen_height,
                              const std::filesystem::path& root_path) {
@@ -424,15 +435,18 @@ bool RenderPipeline::startup(u32 screen_width,
         //  far-field tree impostors: DEFAULT ON (set LUMIN_TREE_IMPOSTORS=0 to disable for
         // an A/B). Perf-validated win (render-benchmark forest_dense), scales with far tree count.
         // Bake the atlas now that the tree textures are loaded; the GBuffer LOD3 path samples it.
-        if (m_staticModelContentEnabled &&
-            TreeImpostorsRequested(Core::ReadEnvironment("LUMIN_TREE_IMPOSTORS"))) {
-            OctaImpostorGrid g;
-            g.gridResolution = 12;
-            g.tileResolution = 384;
-            const ImpostorAtlasTextures ia =
-                BakeTreeImpostorAtlasToTextures(m_root_path.string(), *this, g);
-            m_treeImpostorCoverage = ia.alpha_coverage;
-            if (ia.drawable()) {
+        const bool requested =
+            TreeImpostorsRequested(Core::ReadEnvironment("LUMIN_TREE_IMPOSTORS"));
+        if (m_staticModelContentEnabled && (requested || m_canopy)) {
+            const auto g = m_canopy ? m_canopy->grid : OctaImpostorGrid{12, 384};
+            const auto ia = m_canopy
+                                ? BakeCanopyAtlas(*m_canopy, TreeMaterials(*this))
+                                : BakeTreeImpostorAtlasToTextures(m_root_path.string(), *this, g);
+            if (m_canopy && !ia.drawable())
+                throw std::runtime_error("canopy refused: " + ia.error);
+            if (!requested) {
+                DeleteImpostorTextures(ia.albedoTex, ia.normalTex);
+            } else if (ia.drawable()) {
                 m_treeImpostorAlbedo = ia.albedoTex;
                 m_treeImpostorNormal = ia.normalTex;
                 m_treeImpostorGrid = ia.grid;
@@ -457,6 +471,10 @@ bool RenderPipeline::startup(u32 screen_width,
             } else if (!ia.alpha_coverage.refused()) {
                 LUMINUMBRA_CORE_WARN("Tree impostor bake failed: {}", ia.error);
             }
+            if (requested)
+                m_treeImpostorCoverage = ia.alpha_coverage;
+            if (m_canopy)
+                m_gbuffer_pass->bind_canopy(m_canopy);
         }
         init_material_lut();
         m_water_pass->init_water_fallback_textures(m_render_registry);
@@ -852,8 +870,8 @@ bool RenderPipeline::capture_frame_parity(const Camera& camera,
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
     glDeleteFramebuffers(1, &fboA);
     glDeleteFramebuffers(1, &fboB);
-    glDeleteTextures(1, &texA);
-    glDeleteTextures(1, &texB);
+    const GLuint parityTextures[] = {texA, texB};
+    glDeleteTextures(2, parityTextures);
 
     if (flip.score != 0.0) {
         LUMINUMBRA_CORE_ERROR(
@@ -1033,9 +1051,8 @@ bool RenderPipeline::capture_upscale_seam_parity(const Camera& camera,
     glDeleteFramebuffers(1, &fbo_reference);
     glDeleteFramebuffers(1, &fbo_scale1);
     glDeleteFramebuffers(1, &fbo_scale067);
-    glDeleteTextures(1, &tex_reference);
-    glDeleteTextures(1, &tex_scale1);
-    glDeleteTextures(1, &tex_scale067);
+    const GLuint legTextures[] = {tex_reference, tex_scale1, tex_scale067};
+    glDeleteTextures(3, legTextures);
 
     if (!leg1_passed) {
         LUMINUMBRA_CORE_ERROR(
@@ -3110,6 +3127,7 @@ void RenderPipeline::render_frame(entt::registry& registry,
         sample->gpu_bytes = m_render_registry.allocated_bytes();
         sample->retired = m_chunk_geometry_pool.retired_count();
     }
+    m_plant_procgen_pass->begin_plant_frame();
     m_foliage_pass->begin_ground_frame();
 }
 
