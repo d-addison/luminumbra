@@ -5304,7 +5304,7 @@ class WorldVisualSweepWiring(unittest.TestCase):
         self.assertIn("y = height / 4; y < height - height / 4", roi)
         self.assertIn("x = width / 4; x < width - width / 4", roi)
         self.assertIn("WaterVisibilityMask::FromRgba(width, height, rgba)",
-                      read(CLIENT / "rendering/passes/WaterPass.cpp"))
+                      read(CLIENT / "rendering/rhi/gl/WaterDraw.cpp"))
 
     def test_water_mask_sizes_refuse_both_invalid_axes_before_arithmetic(self):
         helper = read(CLIENT / "rendering/WaterVisibility.h")
@@ -5320,7 +5320,7 @@ class WorldVisualSweepWiring(unittest.TestCase):
                                  expected)
 
     def test_water_draw_and_visibility_replay_refuse_unrepresentable_counts(self):
-        source = read(CLIENT / "rendering/passes/WaterPass.cpp")
+        source = read(CLIENT / "rendering/rhi/gl/WaterDraw.cpp")
         guard = block(source, "GLsizei WaterElementCount(")
         condition = re.search(r"if \((.*?)\) \{", guard).group(1)
         condition = condition.replace("static_cast<u32>(std::numeric_limits<GLsizei>::max())", "limit")
@@ -5328,34 +5328,45 @@ class WorldVisualSweepWiring(unittest.TestCase):
             self.assertEqual(cpp_expression(condition, count=count, limit=2147483647),
                              count > 2147483647)
         self.assertIn("return 0;", guard)
-        # Capture admission, the original draw and visibility replay share the conversion.
-        self.assertEqual(source.count("WaterElementCount(item.element_count)"), 3)
-        self.assertIn("continue;", block(block(source, "WaterPass::execute("), "if (count == 0)"))
-        self.assertIn("continue;", block(block(source, "void WaterPass::capture_visibility("),
-                                         "if (elements == 0)"))
+        # The preflight and shared submission loop must agree. The replay must
+        # not publish a second set of contributor identities or counters.
+        self.assertEqual(source.count("WaterElementCount(item.element_count)"), 2)
+        loop = block(source, "WaterDrawStats submit(")
+        self.assertIn("continue;", block(loop, "if (count == 0)"))
+        self.assertIn("glDrawElements", loop)
+        self.assertIn("result.stats = submit(draw.items, model_location, draw.attribute)", source)
+        self.assertIn("submit(draw.items, model_location, nullptr)", block(source, "WaterVisibilityMask capture_visibility("))
 
     def test_water_visibility_replays_shipping_shader_and_exact_depth_only_when_requested(self):
         source = read(CLIENT / "rendering/passes/WaterPass.cpp")
         execute = block(source, "WaterPass::execute(")
         self.assertIn("m_visibility_mask = {};", execute)
-        self.assertIn("glEnable(GL_DEPTH_TEST)", execute)
-        self.assertIn("glDepthFunc(GL_GREATER)", execute)
-        self.assertIn("glDepthMask(GL_FALSE)", execute)
-        self.assertIn("capture_visibility(ctx, input);",
-                      block(execute, "if (capture_visibility_requested)"))
-        capture = block(source, "void WaterPass::capture_visibility(")
-        self.assertIn("ctx.frozen_replay", capture)
-        self.assertIn("ctx.lit_scene_depth.id == 0", capture)
-        self.assertIn("glFramebufferRenderbuffer( GL_FRAMEBUFFER", compact(capture))
-        self.assertIn("ctx.lit_scene_depth.id", capture)
+        self.assertIn(".capture_visibility = capture_visibility_requested && !ctx.frozen_replay", execute)
+        self.assertIn("ctx.lit_scene_depth", execute)
+        self.assertIn(".depth = scene.depth", execute)
+        self.assertIn("m_visibility_mask = std::move(result.visibility)", execute)
+        adapter = read(CLIENT / "rendering/rhi/gl/WaterDraw.cpp")
+        begin = block(adapter, "void begin_water(")
+        self.assertIn("glEnable(GL_DEPTH_TEST)", begin)
+        self.assertIn("glDepthFunc(GL_GREATER)", begin)
+        self.assertIn("glDepthMask(GL_FALSE)", begin)
+        draw = compact(block(adapter, "WaterResult Gl::draw_water("))
+        self.assertIn("Resources::name(draw.resources, draw.depth)", draw)
+        self.assertIn("if (draw.capture_visibility) result.visibility = capture_visibility(draw, depth, model_location)", draw)
+        self.assertLess(draw.index("begin_water();"), draw.index("capture_visibility("))
+        self.assertLess(draw.index("capture_visibility("), draw.index("end_water();"))
+        capture = block(adapter, "WaterVisibilityMask capture_visibility(")
+        self.assertIn("glNamedFramebufferRenderbuffer(fbo, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, depth)", compact(capture))
         self.assertNotIn("glDisable(GL_DEPTH_TEST)", capture)
         self.assertNotIn("glDepthMask(GL_TRUE)", capture)
         self.assertNotIn("glUseProgram", capture)
-        self.assertIn("for (const auto& item : input.draw_items)", capture)
-        self.assertIn("glDrawElements", capture)
-        self.assertIn("glGetError() == GL_NO_ERROR", capture)
+        self.assertIn("for (const auto& item : items)", block(adapter, "WaterDrawStats submit("))
         self.assertIn("glClearTexImage(color, 0, GL_RGBA, GL_FLOAT, zero)", capture)
-        self.assertIn("glReadPixels", capture)
+        self.assertIn("complete = read_pixels(ColorAttachment{draw.resources, target}", capture)
+        self.assertIn("PixelFormat::RGBA8", capture)
+        readback = block(read(CLIENT / "rendering/rhi/gl/ReadPixels.cpp"), "bool read_pixels(")
+        self.assertIn("glGetError() == GL_NO_ERROR", readback)
+        self.assertIn("glReadPixels", readback)
         pipeline = read(CLIENT / "rendering/RenderPipeline.cpp")
         water = block(pipeline, "void RenderPipeline::execute_stage_water(")
         self.assertIn("water_ctx, water_input, camera, m_water_visibility_capture_enabled", compact(water))
@@ -6769,23 +6780,25 @@ class LaterDiagnosticSubmissionWiring(unittest.TestCase):
             with self.subTest(producer=name):
                 source = read(CLIENT / f"rendering/passes/{name}.cpp")
                 draw = block(source, f"{name}::execute(")
-                setup = block(draw, "if (auto* capture = GBufferDiagnosticCapture::Current())")
-                self.assertIn("if (std::any_of(", setup)
-                predicate_body = block(setup, "if (std::any_of(")
-                gate = block(setup, "}))")
-                self.assertIn(f"{sequence}.begin(), {sequence}.end()", compact(setup))
-                self.assertIn("diagnostic_attachment.emplace(", gate)
-                self.assertIn("draw_shader = capture->variant(draw_shader, false)", gate)
-                self.assertEqual(setup.count("diagnostic_attachment.emplace("), 1)
+                self.assertIn(f"{sequence}.begin(), {sequence}.end()", compact(draw))
                 self.assertIn("capture->write_current(", draw)
-                predicate = re.search(r"return (.*?);", predicate_body).group(1)
                 if name == "WaterPass":
-                    conversion = block(source, "GLsizei WaterElementCount(")
+                    setup = block(draw, "if (auto* capture = GBufferDiagnosticCapture::Current(); capture && water_draws)")
+                    self.assertIn("Rhi::attach_forward(", setup)
+                    self.assertEqual(draw.count("Rhi::attach_forward("), 1)
+                    self.assertIn("draw_shader = capture->variant(draw_shader, false)", setup)
+                    selection = block(draw, "const bool water_draws =")
+                    self.assertIn("return WaterPreparationDrawConsumes(item.element_count);", selection)
+                    helper = read(CLIENT / "rendering/passes/WaterPass.h")
+                    predicate = re.search(r"return (.*?);", block(helper, "bool WaterPreparationDrawConsumes("), re.S).group(1)
+                    adapter = read(CLIENT / "rendering/rhi/gl/WaterDraw.cpp")
+                    conversion = block(adapter, "GLsizei WaterElementCount(")
                     refusal = re.search(r"if \((.*?)\) \{", conversion).group(1)
                     self.assertIn("return 0;", block(conversion, "if ("))
                     self.assertIn("return static_cast<GLsizei>(count);", conversion)
-                    self.assertIn("const GLsizei count = WaterElementCount(item.element_count);", draw)
-                    self.assertIn("continue;", block(draw, "if (count == 0)"))
+                    loop = block(adapter, "WaterDrawStats submit(")
+                    self.assertIn("const GLsizei count = WaterElementCount(item.element_count);", loop)
+                    self.assertIn("continue;", block(loop, "if (count == 0)"))
                     cases = ((), (0,), (2**32 - 1,), (0, 2**32 - 1),
                              (0, 2**32 - 1, 3), (3, 0, 2**32 - 1), (2**31 - 1,))
                     for counts in cases:
@@ -6794,11 +6807,22 @@ class LaterDiagnosticSubmissionWiring(unittest.TestCase):
                             invalid = cpp_expression(refusal, **{
                                 "count": count,
                                 "static_cast<u32>(std::numeric_limits<GLsizei>::max())": 2**31 - 1})
-                            converted = 0 if invalid else count
-                            selected.append(cpp_expression(predicate, **{
-                                "WaterElementCount(item.element_count)": converted}))
+                            admitted = cpp_expression(compact(predicate), **{
+                                "elements": count,
+                                "static_cast<std::uint32_t>(std::numeric_limits<std::int32_t>::max())": 2**31 - 1})
+                            self.assertEqual(admitted, count != 0 and not invalid)
+                            selected.append(admitted)
                         self.assertEqual(any(selected), any(0 < count <= 2**31 - 1 for count in counts))
                 else:
+                    setup = block(draw, "if (auto* capture = GBufferDiagnosticCapture::Current())")
+                    self.assertIn("if (std::any_of(", setup)
+                    predicate_body = block(setup, "if (std::any_of(")
+                    gate = block(setup, "}))")
+                    self.assertIn(f"{sequence}.begin(), {sequence}.end()", compact(setup))
+                    self.assertIn("diagnostic_attachment.emplace(", gate)
+                    self.assertIn("draw_shader = capture->variant(draw_shader, false)", gate)
+                    self.assertEqual(setup.count("diagnostic_attachment.emplace("), 1)
+                    predicate = re.search(r"return (.*?);", predicate_body).group(1)
                     skip = re.search(r"if \((live .*?)\) \{", draw).group(1)
                     self.assertIn("continue;", block(draw, "if (live < 0.02f)"))
                     for factors in ((), (0,), (0.019,), (0.02,), (0, 1), (1, 0),
@@ -7606,8 +7630,8 @@ class PassCallerStateContract(unittest.TestCase):
         lighting = block(pipeline, "void RenderPipeline::execute_stage_lighting(")
         self.assertLess(lighting.index("glEnable(GL_CULL_FACE)"),
                         lighting.index("m_lighting_pass->execute("))
-        for name in ("Water", "GlassOit"):
-            source = read(CLIENT / f"rendering/passes/{name}Pass.cpp")
+        for path in ("rhi/gl/WaterDraw.cpp", "passes/GlassOitPass.cpp"):
+            source = read(CLIENT / f"rendering/{path}")
             self.assertIn("glEnable(GL_CULL_FACE)", source)
         for name in ("Ssao", "Froxel"):
             source = read(CLIENT / f"rendering/passes/{name}Pass.cpp")
@@ -7643,18 +7667,16 @@ class PassCallerStateContract(unittest.TestCase):
         self.assertNotIn("glUniform1f(sheet_loc[kSheetCrestY], s.crest.y);", waterfall)
         self.assertIn("const GLboolean cull_was = glIsEnabled(GL_CULL_FACE)", waterfall)
         self.assertIn("if (cull_was) glEnable(GL_CULL_FACE); else glDisable(GL_CULL_FACE);", waterfall)
-        for name, entry in (("Water", "WaterDrawStats WaterPass::execute("),
-                            ("GlassOit", "void GlassOitPass::execute_accum(")):
-            execute = block(read(CLIENT / f"rendering/passes/{name}Pass.cpp"), entry)
-            if name == "Water":
-                # The first capture branch refuses an unavailable shader and restores its own
-                # state before returning; it is pinned separately below.
-                execute = execute.replace(
-                    block(execute, "if (auto* capture = GBufferDiagnosticCapture::Current())"), "", 1)
-            disabled = execute.index("glDisable(GL_CULL_FACE)")
-            restored = execute.index("glEnable(GL_CULL_FACE)", disabled)
-            active = execute[disabled:restored]
-            self.assertNotRegex(active, r"\breturn\b")
+        water = read(CLIENT / "rendering/rhi/gl/WaterDraw.cpp")
+        self.assertIn("glDisable(GL_CULL_FACE)", block(water, "void begin_water("))
+        self.assertIn("glEnable(GL_CULL_FACE)", block(water, "void end_water("))
+        for execute, disable, restore in (
+                (block(water, "WaterResult Gl::draw_water("), "begin_water();", "end_water();"),
+                (block(read(CLIENT / "rendering/passes/GlassOitPass.cpp"), "void GlassOitPass::execute_accum("),
+                 "glDisable(GL_CULL_FACE)", "glEnable(GL_CULL_FACE)")):
+            disabled = execute.index(disable)
+            restored = execute.index(restore, disabled)
+            self.assertNotRegex(execute[disabled:restored], r"\breturn\b")
         for stage in stages[stages.index("lighting"):stages.index("particles")]:
             execute = block(pipeline, f"void RenderPipeline::execute_stage_{stage}(")
             self.assertNotIn("glDisable(GL_CULL_FACE)", execute)
@@ -8109,11 +8131,15 @@ class ScenarioGeometryMaskWiringTests(unittest.TestCase):
             source = read(CLIENT / ("core/scenarios/" + filename + ".cpp"))
             self.assertIn('{"sky_classifier", "reversed_z_depth_water"}', source)
         water = read(CLIENT / "rendering/passes/WaterPass.cpp")
-        replay = block(water, "void WaterPass::capture_visibility(")
-        self.assertIn("glGetIntegerv(GL_CURRENT_PROGRAM, &visibility_program)", replay)
-        self.assertIn('glGetUniformLocation(static_cast<GLuint>(visibility_program), "u_model")', replay)
-        self.assertIn("glUniformMatrix4fv(model_location", replay)
-        self.assertNotIn('m_water_shader->setMat4("u_model"', replay)
+        execute = block(water, "WaterDrawStats WaterPass::execute(")
+        self.assertLess(execute.index("capture->variant("), execute.index(".program = draw_shader->handle()"))
+        adapter = read(CLIENT / "rendering/rhi/gl/WaterDraw.cpp")
+        draw = block(adapter, "WaterResult Gl::draw_water(")
+        self.assertIn("program_name(draw.program)", draw)
+        self.assertIn('glGetUniformLocation(program, "u_model")', block(draw, "if (previous != draw.program)"))
+        self.assertLess(draw.index("bind_program(draw.program)"), draw.index("capture_visibility(draw, depth, model_location)"))
+        self.assertIn("glUniformMatrix4fv(model_location", block(adapter, "WaterDrawStats submit("))
+        self.assertNotIn('m_water_shader->setMat4("u_model"', execute)
 
     def test_refusals_never_throw_and_every_producer_reports_missing_coverage(self):
         water = read(CLIENT / "rendering/passes/WaterPass.cpp")
@@ -8121,9 +8147,12 @@ class ScenarioGeometryMaskWiringTests(unittest.TestCase):
         self.assertNotIn("std::runtime_error", execute)
         self.assertNotIn("throw ", execute)
         refusal_branch = block(execute, "if (!draw_shader || !draw_shader->IsValid())")
-        self.assertLess(refusal_branch.index("glDepthMask(GL_TRUE);"), refusal_branch.index("return stats;"))
-        self.assertLess(refusal_branch.index("glDisable(GL_BLEND);"), refusal_branch.index("return stats;"))
-        self.assertLess(refusal_branch.index("glEnable(GL_CULL_FACE);"), refusal_branch.index("return stats;"))
+        self.assertLess(refusal_branch.index("Rhi::water_shader_unavailable();"), refusal_branch.index("return {};"))
+        adapter = read(CLIENT / "rendering/rhi/gl/WaterDraw.cpp")
+        self.assertIn("begin_water(); end_water();", compact(block(adapter, "void water_shader_unavailable(")))
+        restore = block(adapter, "void end_water(")
+        for call in ("glDepthMask(GL_TRUE);", "glDisable(GL_BLEND);", "glEnable(GL_CULL_FACE);"):
+            self.assertIn(call, restore)
         for reason in ("water_shader_unavailable", "water_submission_transform_unavailable",
                        "water_submission_chunk_unavailable"):
             self.assertIn(reason, execute)

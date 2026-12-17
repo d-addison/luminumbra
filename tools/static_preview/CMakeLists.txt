@@ -22,6 +22,8 @@ add_library(luminumbra_render_static SHARED
     "${STATIC_PREVIEW_ROOT}/src/luminumbra_client/rendering/rhi/gl/ShadowDraw.cpp"
     "${STATIC_PREVIEW_ROOT}/src/luminumbra_client/rendering/rhi/gl/Compute.cpp"
     "${STATIC_PREVIEW_ROOT}/src/luminumbra_client/rendering/rhi/gl/DrawResources.cpp"
+    "${STATIC_PREVIEW_ROOT}/src/luminumbra_client/rendering/rhi/gl/ReadPixels.cpp"
+    "${STATIC_PREVIEW_ROOT}/src/luminumbra_client/rendering/rhi/gl/WaterDraw.cpp"
     "${STATIC_PREVIEW_ROOT}/src/luminumbra_client/rendering/rhi/gl/Program.cpp"
     "${STATIC_PREVIEW_ROOT}/src/luminumbra_client/rendering/rhi/gl/ProgramBinaryCache.cpp"
     "${STATIC_PREVIEW_ROOT}/src/luminumbra_client/rendering/ProgramBinaryCache.cpp"

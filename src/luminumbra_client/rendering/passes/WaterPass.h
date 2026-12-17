@@ -3,7 +3,7 @@
 #include "../RenderContext.h"
 #include "../RenderInputs.h"
 #include "../WaterVisibility.h"
-#include "PassUniformLocations.h"
+#include "../rhi/WaterDraw.h"
 
 #include <cstdint>
 #include <filesystem>
@@ -67,10 +67,7 @@ public:
     ~WaterPass();
 
     void init_shader(const std::filesystem::path& root_path);
-    // the offscreen caustics generation target (256^2 RGBA8
-    // texture + FBO) is REGISTRY-OWNED. The four 1x1 solid-color fallback
-    // textures stay pass-owned (uploaded data, static inputs). The pass caches
-    // the owned caustics ids so every reader (black_texture accessor) is unchanged.
+    // The registry owns the target. The pass owns the four solid fallback texels.
     void init_water_fallback_textures(RenderResourceRegistry& registry);
     void destroy_water_fallback_textures(RenderResourceRegistry& registry);
     void reset_shader();
@@ -97,29 +94,29 @@ public:
         return m_water_shader;
     }
     u32 flat_normal_texture() const {
-        return m_water_flat_normal_texture;
+        return m_inventory.normal;
     }
     u32 neutral_flow_texture() const {
-        return m_water_neutral_flow_texture;
+        return m_inventory.flow;
     }
     // Shared caustics feed accessor (named for its historical fallback): the
     // Water shader binds this as u_caustics_texture. Returns the generated caustics texture when
     // the offscreen pass is available, the black fallback otherwise.
     u32 black_texture() const {
-        return m_caustics_texture != 0 ? m_caustics_texture : m_water_black_texture;
+        return m_inventory.pattern != 0 ? m_inventory.pattern : m_inventory.black;
     }
     // Raw black fallback texture (resource-registry accounting + foam slot).
     u32 black_fallback_texture() const {
-        return m_water_black_texture;
+        return m_inventory.black;
     }
     u32 underwater_texture() const {
-        return m_water_underwater_texture;
+        return m_inventory.underwater;
     }
     u32 caustics_texture() const {
-        return m_caustics_texture;
+        return m_inventory.pattern;
     }
     u32 caustics_fbo() const {
-        return m_caustics_fbo;
+        return m_inventory.generator;
     }
     // Last execute generated the current frame's pattern. Raw target accessors
     // also serve allocation accounting; their nonzero ids do not imply validity.
@@ -128,20 +125,12 @@ public:
     }
 
 private:
-    void generate_caustics(const RenderContext& ctx);
-    void capture_visibility(const RenderContext& ctx, const WaterPassInput& input);
-
     WaterVisibilityMask m_visibility_mask;
     std::unique_ptr<Shader> m_water_shader;
-    // u_model location for the per-chunk draw loop; diagnostic variants use call-local storage.
-    PassUniformLocations<1> m_model_location;
     std::unique_ptr<Shader> m_caustics_shader;
-    u32 m_water_flat_normal_texture = 0;
-    u32 m_water_neutral_flow_texture = 0;
-    u32 m_water_black_texture = 0;
-    u32 m_water_underwater_texture = 0;
-    u32 m_caustics_texture = 0;
-    u32 m_caustics_fbo = 0;
+    RenderResourceRegistry* m_registry = nullptr;
+    Rhi::WaterTextures m_textures{};
+    Rhi::WaterInventory m_inventory{};
     bool m_caustics_valid = false;
 };
 
