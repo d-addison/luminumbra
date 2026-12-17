@@ -601,6 +601,43 @@ both GNS and Steam sockets. Loopback and TCP always deliver reliably and ignore
 libraries; that compile coverage does not test a live GNS/Steam multi-client
 connection. The owner-provided Steam SDK needs separate build validation.
 
+#### Player and avatar saves {#player-controller-save}
+
+An ordinary walking save records the feet plus `1.8 × 0.95` metres on Y.
+The inverse always uses this same standing height, including after a change
+of rig or stance. Detached Noclip saves the camera anchor. The isolated
+biped host admits an anchor-only world as an idle player after checking the
+world identity, profile, bounds and standing clearance. It refuses a spawn
+save that would orphan another owner, a shared action or a held object.
+
+The [body migration](@ref body-migration) introduces **controller scalar
+version 2** for explicitly selected bipeds. Legacy Jolt controllers still
+use scalar 1. Both tag double precision at bit 16 and refuse a different
+precision. The rigid scalar remains 2. The world container stays at 2,
+indexed metadata at 3 and terrain generation at 1. The outer
+`Persistence::OwnerContinuation` stays at 2 with the same 40-byte avatar
+wrapper. Avatar ID, feet, facing and velocity must match the body projection
+bit for bit.
+
+The little-endian biped scalar starts with a 32-bit version and 32-bit
+payload length. The payload contains the controller kind, wrapper ID, typed
+body key with generation, 16 hex digits of body identity, length-prefixed
+canonical body state, committed collision shapes, pending impulses, buffered
+offline commands, equipment masses, injury flags and optional custody
+record. Counts and lengths use 32 bits.
+A 64-bit FNV-1a checksum covers the header and payload. The limits are 4096
+bytes per canonical state, 64 KiB per scalar, 1 MiB of combined owner data
+including wrappers and terrain samples, and 1536 KiB for the encoded record.
+
+A session declares its save policy at creation. Exact saves require a
+complete tick boundary and use the existing full snapshot and undo journal.
+An exact record takes precedence over the spawn anchor. The reader restores
+terrain and rigid owners in scratch, then validates the ordered body group,
+action slices, retained items, support and clearance before adoption.
+An incompatible or incomplete exact record refuses the load. Offline
+reopen keeps the input queue and future commands. A fresh network join
+uses a new session epoch and drops the old transport buffer.
+
 #### Field-page save format (FPG1)
 
 `chunks/region/field-pages.fpg` uses explicit little-endian integers, without C++

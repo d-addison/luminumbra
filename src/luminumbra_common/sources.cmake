@@ -64,6 +64,7 @@ set(COMMON_SOURCES
 
     # Body state and intent ledger
     ${CMAKE_CURRENT_LIST_DIR}/body/BodyCodec.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/body/BodyContinuation.cpp
     ${CMAKE_CURRENT_LIST_DIR}/body/IntentLedger.cpp
     ${CMAKE_CURRENT_LIST_DIR}/body/BodyProfile.cpp
     ${CMAKE_CURRENT_LIST_DIR}/body/ProfileEpoch.cpp

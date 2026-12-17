@@ -31,6 +31,8 @@
 
 namespace luminumbra::body {
 class BodyRegistry;
+struct BodyState;
+struct BodyContinuation;
 struct BodyStepResult;
 } // namespace luminumbra::body
 namespace Luminumbra::Replay {
@@ -48,10 +50,14 @@ struct PlayerAvatar {
 
 // Internal continuation values, independent of the quantized diagnostic and wire
 // projections. The payload uses little-endian scalar fields, never struct padding.
-// Version 1 is precision-specific (bit 16 denotes double-precision Jolt).
+// Controller v1 (legacy Jolt) and v2 (isolated biped) both tag precision at bit 16.
 // The physics payload is bounded to 64 KiB per owner (including contact caches).
 struct PhysicsOwnerState {
     static constexpr std::size_t kMaxBytes = 65536;
+    static constexpr std::uint32_t kLegacyControllerVersion = 1;
+    static constexpr std::uint32_t kControllerVersion = 2;
+    // Resolved in the physics translation unit with the Jolt build flags.
+    static std::uint32_t ControllerVersion(bool biped);
     std::array<std::uint8_t, kMaxBytes> bytes{};
     std::uint32_t size = 0;
 };
@@ -64,6 +70,15 @@ struct PlayerAvatarOwnerState {
 inline constexpr std::size_t kMaxAvatarOwnerBytes = PhysicsOwnerState::kMaxBytes + 40;
 // Validates all three payload kinds without creating owners.
 bool ValidatePhysicsOwner(const PhysicsOwnerState& state);
+struct ControllerDescriptor {
+    std::uint32_t kind = 0;
+    std::uint32_t frozen_body = UINT32_MAX;
+    bool biped = false;
+};
+bool DescribeController(const PhysicsOwnerState& state,
+                        ControllerDescriptor& descriptor,
+                        luminumbra::body::BodyContinuation* boundary = nullptr);
+PlayerAvatar ProjectBodyAvatar(std::uint32_t player_id, const luminumbra::body::BodyState& state);
 bool ValidateAvatarOwner(const PlayerAvatarOwnerState& state);
 // Encoding and decoding leave every output unchanged on refusal. The outer
 // version-1 header is 40 bytes, followed by exactly physics.size payload bytes.

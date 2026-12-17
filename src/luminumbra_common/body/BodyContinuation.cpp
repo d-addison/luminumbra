@@ -1,0 +1,679 @@
+#include "body/BodyContinuation.h"
+
+#include "body/BodyAim.h"
+#include "body/GroundActions.h"
+#include "body/MeleeClock.h"
+#include "body/TraversalAction.h"
+#include "props/PropCodec.h"
+
+#include <algorithm>
+#include <limits>
+#include <type_traits>
+
+namespace luminumbra::body {
+namespace {
+namespace binary = Luminumbra::Props::Codec;
+using binary::Require;
+using Luminumbra::world::GroundObjectStore;
+constexpr auto kImpulseLimit = kSweepPairBudget + kMeleeHitLimit;
+constexpr std::int64_t kAnchorLimitMm = 16'777'216'000;
+
+std::span<const std::uint8_t> Bytes(std::string_view text) {
+    return {reinterpret_cast<const std::uint8_t*>(text.data()), text.size()};
+}
+
+template<class Codec, class T>
+void Scalar(Codec& codec, T& value) {
+    if constexpr (std::is_same_v<Codec, binary::Reader>)
+        value = codec.template get<T>();
+    else
+        codec.put(value);
+}
+
+template<class Codec, class Key>
+void Address(Codec& codec, Key& key) {
+    auto kind = static_cast<std::uint8_t>(key.kind);
+    Scalar(codec, kind);
+    if constexpr (std::is_same_v<Codec, binary::Reader>)
+        key.kind = static_cast<BodyKind>(kind);
+    Scalar(codec, key.id);
+    Scalar(codec, key.generation);
+}
+
+template<class Codec, class Shape>
+void ShapeFields(Codec& codec, Shape& shape) {
+    Scalar(codec, shape.role);
+    Scalar(codec, shape.index);
+    for (auto* point : {&shape.a, &shape.b}) {
+        Scalar(codec, point->x);
+        Scalar(codec, point->y);
+        Scalar(codec, point->z);
+        for (auto v : {point->x, point->y, point->z})
+            Require(v >= -kSweepLocalRangeMm && v <= kSweepLocalRangeMm);
+    }
+    Scalar(codec, shape.radius);
+    Require(shape.radius > 0 && shape.radius <= kSweepLocalRangeMm);
+}
+
+template<class Codec, class Impulse>
+void ImpulseFields(Codec& codec, Impulse& impulse) {
+    Scalar(codec, impulse.tick);
+    Address(codec, impulse.source);
+    for (auto& v : impulse.delta_mm_s)
+        Scalar(codec, v);
+}
+
+template<class Codec, class Held>
+void HeldFields(Codec& codec, Held& held) {
+    auto& item = held.object;
+    Address(codec, item.key);
+    Address(codec, item.parent);
+    Scalar(codec, item.type);
+    Scalar(codec, item.grip.primary);
+    auto support = item.grip.support.value_or(UINT16_MAX);
+    Scalar(codec, support);
+    if constexpr (std::is_same_v<Codec, binary::Reader>) {
+        if (support != UINT16_MAX)
+            item.grip.support = support;
+        if (item.type)
+            held.retained.emplace();
+    }
+    Scalar(codec, item.grip.mass_g);
+    Scalar(codec, item.grip.moment_g_mm2);
+    for (auto& axis : item.pose.position_mm) {
+        Scalar(codec, axis);
+        Require(axis >= -kAnchorLimitMm && axis < kAnchorLimitMm);
+    }
+    Scalar(codec, item.pose.yaw);
+    for (auto& v : item.velocity_mm_s)
+        Scalar(codec, v);
+    Require(!item.in_flight && item.key.valid() && item.parent.valid() && item.key != item.parent &&
+            item.grip.mass_g && item.grip.primary < kMaxRigFrames &&
+            (!item.grip.support || *item.grip.support < kMaxRigFrames) && item.pose.yaw >= 0 &&
+            item.pose.yaw < kYawUnitsPerTurn && (item.type != 0) == held.retained.has_value());
+    if (!held.retained) {
+        Require(item.key.kind == BodyKind::Avatar);
+        return;
+    }
+    auto& ground = *held.retained;
+    Scalar(codec, ground.id);
+    Scalar(codec, ground.type);
+    Scalar(codec, ground.x_mm);
+    Scalar(codec, ground.y_mm);
+    Scalar(codec, ground.z_mm);
+    Scalar(codec, ground.spawn_tick);
+    Scalar(codec, ground.active_age);
+    Scalar(codec, ground.despawn_after);
+    Scalar(codec, ground.payload);
+    Scalar(codec, ground.flags);
+    Require(item.key.kind == BodyKind::Other && item.key.id == ground.id &&
+            item.type == ground.type && GroundObjectStore::valid(ground));
+}
+
+bool ValidRecord(const BodyContinuation& r) {
+    const auto& s = r.state;
+    if (s.key.kind != BodyKind::Avatar ||
+        (r.kind != ControllerKind::Avatar && r.kind != ControllerKind::Player) ||
+        (r.kind == ControllerKind::Player && r.player_id != 0) || r.identity.size() != 16 ||
+        r.identity.find_first_not_of("0123456789abcdef") != std::string::npos || !r.shapes.count ||
+        r.shapes.count > kSweepShapeBudget || r.pending.size() > kImpulseLimit ||
+        r.commands.size() > kMaxCommandLeadTicks || (r.held && r.held->object.parent != s.key) ||
+        s.tick > UINT64_MAX - kMaxCommandLeadTicks || s.action_start_tick > s.tick)
+        return false;
+    for (std::size_t i = 0; i < r.shapes.count; ++i)
+        if (r.shapes.shapes[i].index != i)
+            return false;
+    for (const auto& queued : s.ledger.queue) {
+        const auto& edge = queued.edge;
+        const auto* spec = FindVerbSpec(edge.verb_namespace, edge.verb);
+        if (!spec || spec->channel == VerbChannel::Control || edge.direction == EdgeDirection::Up ||
+            queued.window_ticks != spec->window_ticks || queued.receipt_tick > s.tick ||
+            s.tick - queued.receipt_tick >= queued.window_ticks ||
+            HasTerminalResult(s.ledger, edge.sequence) ||
+            edge.sequence - s.ledger.receipt_cursor > kEdgeSequenceWindow ||
+            std::count_if(s.ledger.queue.begin(), s.ledger.queue.end(), [&](const auto& other) {
+                return other.edge.sequence == edge.sequence;
+            }) != 1)
+            return false;
+    }
+    for (const auto v : s.position_mm)
+        if (v < -kAnchorLimitMm || v >= kAnchorLimitMm)
+            return false;
+    for (const auto& impulse : r.pending)
+        if (impulse.tick != s.tick || (impulse.source != BodyKey{} && !impulse.source.valid()))
+            return false;
+    if (s.support.kind == SupportKind::None ? s.support != SupportFrame{}
+                                            : !s.support.support_id || !Walkable(s.support.normal))
+        return false;
+    auto previous = s.tick;
+    IntentLedger ledger(s);
+    for (const auto& command : r.commands) {
+        if (command.tick <= previous || ledger.Admit(command).status != AdmitStatus::Accepted)
+            return false;
+        previous = command.tick;
+    }
+    return true;
+}
+
+void WriteBlock(binary::Writer& writer, std::span<const std::uint8_t> bytes, std::size_t limit) {
+    writer.blob({reinterpret_cast<const char*>(bytes.data()), bytes.size()}, limit);
+}
+
+bool ProfileMatches(const ContinuationPlan& plan, const BodyEntry& entry, const CandidateSet& set) {
+    const auto& profile = *plan.profile;
+    const auto& state = entry.ledger.state();
+    if (state.modules.size() > profile.limits.modules ||
+        state.ledger.queue.size() > profile.limits.queued_edges)
+        return false;
+    for (const auto& slice : state.modules) {
+        const auto it =
+            std::find_if(profile.features.begin(),
+                         profile.features.end(),
+                         [&](const ResolvedFeature& f) { return f.module == slice.module_id; });
+        if (it == profile.features.end() || it->state_schema != slice.version ||
+            it->state_bytes != slice.bytes.size() || !it->state_bytes)
+            return false;
+    }
+    BipedMemory motion;
+    GroundMemory ground;
+    AimState aim;
+    if ((MotionPreset(profile) && !ReadBiped(profile, state, motion)) ||
+        (profile.find("ground.actions") && !ReadGround(profile, state, ground)) ||
+        (profile.find("ads") && !ReadAim(profile, state, aim)))
+        return false;
+    if (const auto* f = profile.find("traversal")) {
+        TraversalAction action(f->module);
+        const TraversalView view{profile, set, plan.descriptors, {}};
+        if (action.Begin(view, entry) != SweepFault::None)
+            return false;
+    } else if (!profile.find("ground.actions") && state.action_id) {
+        return false;
+    }
+    return true;
+}
+
+bool ValidateLinks(const ContinuationPlan& plan,
+                   const RestoredBodies& bodies,
+                   const GroundObjectStore& ground,
+                   std::string& error) {
+    CarryGraph graph;
+    for (const auto& held : bodies.custody) {
+        const auto& item = held.object;
+        const auto* owner = bodies.roster.Find(item.parent);
+        if (!owner || graph.Find(item.key) ||
+            (held.retained && (held.retained->spawn_tick > owner->ledger.state().tick ||
+                               std::any_of(graph.objects.begin(),
+                                           graph.objects.end(),
+                                           [&](const auto& prior) {
+                                               return prior.key.kind == item.key.kind &&
+                                                      prior.key.id == item.key.id;
+                                           }))) ||
+            graph.WouldCycle(item.parent, item.key) ||
+            (held.retained ? ground.find(item.key.id) != nullptr : !bodies.roster.Find(item.key))) {
+            error = "Conflicting body custody or missing shared owner.";
+            return false;
+        }
+        graph.objects.push_back(item);
+    }
+    for (const auto index : bodies.roster.SortedIndices()) {
+        const auto& entry = bodies.roster.entries()[index];
+        const auto& state = entry.ledger.state();
+        HandState hands;
+        const auto held = std::find_if(graph.objects.begin(),
+                                       graph.objects.end(),
+                                       [&](const auto& item) { return item.parent == state.key; });
+        if ((plan.profile->find("hands") && !BodyHands::Read(*plan.profile, state, hands)) ||
+            hands.object != (held == graph.objects.end() ? BodyKey{} : held->key)) {
+            error = "Body grip has no matching shared owner.";
+            return false;
+        }
+        MeleeState melee;
+        if (plan.profile->find("melee") && !ReadMelee(*plan.profile, state, melee)) {
+            error = "Invalid melee continuation.";
+            return false;
+        }
+        for (std::size_t i = 0; i < melee.hit_count; ++i) {
+            const auto target = melee.hits[i].target;
+            if (!bodies.roster.Find(target) && !graph.Find(target)) {
+                error = "Missing body hit target.";
+                return false;
+            }
+        }
+        const auto valid_edge = [&](const BodyEdge& edge) {
+            if (edge.seat || !plan.profile->verbs.Supports(edge))
+                return false;
+            if (!edge.target)
+                return true;
+            const auto target = *edge.target;
+            return bodies.roster.Find(target) || graph.Find(target) ||
+                   (target.kind == BodyKind::Other && ground.find(target.id)) ||
+                   std::any_of(plan.descriptors.begin(),
+                               plan.descriptors.end(),
+                               [&](const auto& descriptor) {
+                                   return TraversalKey(descriptor.id) == target;
+                               });
+        };
+        error = "Unknown body command owner.";
+        for (const auto& queued : state.ledger.queue)
+            if (!valid_edge(queued.edge))
+                return false;
+        for (const auto& pair : entry.ledger.pending_commands())
+            if (!std::all_of(pair.second.edges.begin(), pair.second.edges.end(), valid_edge))
+                return false;
+        for (const auto& p : entry.pending)
+            if (p.source.valid() && !bodies.roster.Find(p.source) && !graph.Find(p.source)) {
+                error = "Missing body impulse source.";
+                return false;
+            }
+        CandidateSet scene;
+        WorkBudget work;
+        error = "Incomplete body clearance geometry.";
+        if (plan.geometry.empty() || plan.geometry.size() > kSweepCandidateBudget)
+            return false;
+        for (const auto& obstacle : plan.geometry)
+            if (obstacle.kind == CandidateKind::BodyShape ||
+                AddCandidate(scene, obstacle, work) != SweepFault::None)
+                return false;
+        FinalizeCandidates(scene);
+        if (scene.count != plan.geometry.size())
+            return false;
+        for (const auto peer_index : bodies.roster.SortedIndices()) {
+            const auto& peer = bodies.roster.entries()[peer_index];
+            const auto& other = peer.ledger.state();
+            if (other.key != state.key &&
+                BodyCandidates(
+                    other.key, peer.shapes, other.position_mm, other.yaw, {}, 0, scene, work) !=
+                    SweepFault::None)
+                return false;
+        }
+        FinalizeCandidates(scene);
+        if (!ProfileMatches(plan, entry, scene)) {
+            error = "Invalid body feature continuation.";
+            return false;
+        }
+        const SweepPose pose{state.position_mm, state.yaw};
+        bool supported = state.support.kind == SupportKind::None;
+        for (const auto& candidate : scene.view()) {
+            SweepFault fault{};
+            const auto gap = Separation(entry.shapes, pose, {&candidate, 1}, 0, fault);
+            if (fault != SweepFault::None || gap < -kDistanceSlackMm - kContactGapMm) {
+                error = "Blocked body clearance.";
+                return false;
+            }
+            if (state.support.kind != SupportKind::None &&
+                TargetDigest(candidate.target) == state.support.support_id) {
+                const auto kind = candidate.kind == CandidateKind::BodyShape ? SupportKind::Body
+                                  : candidate.priority == Obstruction::Terrain
+                                      ? SupportKind::Terrain
+                                      : SupportKind::Rigid;
+                supported = state.support.kind == kind && gap <= kPerchToleranceMm;
+            }
+        }
+        if (!supported) {
+            error = "Missing body support.";
+            return false;
+        }
+    }
+    error.clear();
+    return true;
+}
+} // namespace
+
+std::string ContinuationModuleDigest(const ContinuationPlan& plan) {
+    if (!Luminumbra::Props::IsDigest(plan.module_digest) || !plan.standing.count ||
+        plan.standing.count > kSweepShapeBudget || plan.geometry.empty() ||
+        plan.geometry.size() > kSweepCandidateBudget || plan.descriptors.size() > kViewSolidBudget)
+        return {};
+    binary::Writer writer;
+    writer.bytes = plan.module_digest;
+    writer.put(plan.motion.step_up_mm);
+    writer.put(plan.motion.snap_down_mm);
+    writer.put(plan.motion.gravity_per_tick_mm_s);
+    try {
+        writer.count(plan.standing.count, kSweepShapeBudget);
+        for (std::size_t i = 0; i < plan.standing.count; ++i)
+            ShapeFields(writer, plan.standing.shapes[i]);
+    } catch (const binary::Invalid&) {
+        return {};
+    }
+    CandidateSet sorted;
+    WorkBudget work;
+    for (const auto& obstacle : plan.geometry)
+        if (obstacle.kind == CandidateKind::BodyShape || obstacle.kind != obstacle.target.kind ||
+            AddCandidate(sorted, obstacle, work) != SweepFault::None)
+            return {};
+    FinalizeCandidates(sorted);
+    if (sorted.count != plan.geometry.size())
+        return {};
+    writer.count(sorted.count, kSweepCandidateBudget);
+    for (const auto& obstacle : sorted.view()) {
+        writer.put(TargetDigest(obstacle.target));
+        writer.put(static_cast<std::uint8_t>(obstacle.priority));
+        for (auto v : obstacle.origin_mm)
+            writer.put(v);
+        writer.put(obstacle.yaw);
+        for (const auto& point : {obstacle.p, obstacle.q, obstacle.half_mm}) {
+            writer.put(point.x);
+            writer.put(point.y);
+            writer.put(point.z);
+        }
+        for (auto v : obstacle.delta_mm)
+            writer.put(v);
+        writer.put(obstacle.delta_yaw);
+    }
+    auto descriptors = plan.descriptors;
+    std::sort(descriptors.begin(), descriptors.end(), [](const auto& a, const auto& b) {
+        return a.id < b.id;
+    });
+    for (std::size_t i = 0; i < descriptors.size(); ++i) {
+        const auto& d = descriptors[i];
+        if (i && d.id == descriptors[i - 1].id)
+            return {};
+        writer.put(TargetDigest({CandidateKind::Box, d.id}));
+        writer.put(static_cast<std::uint8_t>(d.tag));
+    }
+    return Luminumbra::Props::Digest(writer.bytes);
+}
+
+bool EncodeContinuation(const BodyContinuation& record,
+                        std::uint32_t version,
+                        std::span<std::uint8_t> output,
+                        std::uint32_t& size) {
+    try {
+        std::vector<std::uint8_t> block;
+        if (!EncodeState(record.state, block).ok() || !ValidRecord(record))
+            return false;
+        binary::Writer payload;
+        payload.put(static_cast<std::uint8_t>(record.kind));
+        payload.put(record.player_id);
+        Address(payload, record.state.key);
+        payload.bytes.append(record.identity);
+        WriteBlock(payload, block, kMaxStateBytes);
+        payload.count(record.shapes.count, kSweepShapeBudget);
+        for (std::size_t i = 0; i < record.shapes.count; ++i)
+            ShapeFields(payload, record.shapes.shapes[i]);
+        payload.count(record.pending.size(), kImpulseLimit);
+        for (const auto& p : record.pending)
+            ImpulseFields(payload, p);
+        payload.count(record.commands.size(), kMaxCommandLeadTicks);
+        for (const auto& cmd : record.commands) {
+            Require(EncodeIntent(cmd, block).ok());
+            WriteBlock(payload, block, kMaxCommandBytes);
+        }
+        payload.put(record.load.gear_g);
+        payload.put(record.load.inventory_g);
+        payload.put(record.load.supported_g);
+        payload.put<std::uint8_t>((record.load.leg_injured ? 1u : 0u) |
+                                  (record.load.wing_incapacitated ? 2u : 0u));
+        payload.put<std::uint8_t>(record.held ? 1 : 0);
+        if (record.held)
+            HeldFields(payload, *record.held);
+        binary::Writer writer;
+        writer.put(version);
+        writer.blob(payload.bytes, output.size());
+        writer.put(HashBytes(Bytes(writer.bytes)));
+        Require(writer.bytes.size() <= output.size());
+        std::copy(writer.bytes.begin(), writer.bytes.end(), output.begin());
+        size = static_cast<std::uint32_t>(writer.bytes.size());
+        return true;
+    } catch (const binary::Invalid&) {
+        return false;
+    }
+}
+
+bool DecodeContinuation(std::span<const std::uint8_t> bytes,
+                        std::uint32_t version,
+                        BodyContinuation& output) {
+    try {
+        binary::Reader reader{{reinterpret_cast<const char*>(bytes.data()), bytes.size()}};
+        Require(reader.get<std::uint32_t>() == version);
+        binary::Reader payload{reader.blob(bytes.size())};
+        const auto digest = reader.get<std::uint64_t>();
+        reader.finish();
+        Require(digest == HashBytes(bytes.first(bytes.size() - sizeof(digest))));
+        BodyContinuation r;
+        r.kind = static_cast<ControllerKind>(payload.get<std::uint8_t>());
+        r.player_id = payload.get<std::uint32_t>();
+        BodyKey key;
+        Address(payload, key);
+        r.identity = payload.take(16);
+        Require(DecodeState(Bytes(payload.blob(kMaxStateBytes)), r.state).ok() &&
+                key == r.state.key);
+        r.shapes.count = payload.count(kSweepShapeBudget);
+        for (std::size_t i = 0; i < r.shapes.count; ++i)
+            ShapeFields(payload, r.shapes.shapes[i]);
+        const auto pending = payload.count(kImpulseLimit);
+        for (std::size_t i = 0; i < pending; ++i)
+            ImpulseFields(payload, r.pending.emplace_back());
+        const auto commands = payload.count(kMaxCommandLeadTicks);
+        for (std::size_t i = 0; i < commands; ++i)
+            Require(DecodeIntent(Bytes(payload.blob(kMaxCommandBytes)), r.commands.emplace_back())
+                        .ok());
+        r.load.gear_g = payload.get<std::uint32_t>();
+        r.load.inventory_g = payload.get<std::uint32_t>();
+        r.load.supported_g = payload.get<std::uint32_t>();
+        const auto injuries = payload.get<std::uint8_t>();
+        Require(injuries <= 3);
+        r.load.leg_injured = (injuries & 1u) != 0;
+        r.load.wing_incapacitated = (injuries & 2u) != 0;
+        const auto held = payload.get<std::uint8_t>();
+        Require(held <= 1);
+        if (held)
+            HeldFields(payload, r.held.emplace());
+        payload.finish();
+        Require(ValidRecord(r));
+        output = std::move(r);
+        return true;
+    } catch (const binary::Invalid&) {
+        return false;
+    }
+}
+
+bool CaptureContinuation(const ContinuationPlan& plan,
+                         const BodyRegistry& roster,
+                         std::span<const HeldContinuation> custody,
+                         ControllerKind kind,
+                         std::uint32_t player_id,
+                         const std::string& identity,
+                         BodyContinuation& output) {
+    if (!plan.profile || (kind == ControllerKind::Avatar && player_id >= plan.avatars.size()))
+        return false;
+    const auto key = kind == ControllerKind::Player ? plan.player : plan.avatars[player_id];
+    const auto* entry = roster.Find(key);
+    if (!entry || entry->host_slot != kNoHostSlot || entry->pending.size() > kImpulseLimit ||
+        entry->profile.step_up_mm != plan.motion.step_up_mm ||
+        entry->profile.snap_down_mm != plan.motion.snap_down_mm ||
+        entry->profile.gravity_per_tick_mm_s != plan.motion.gravity_per_tick_mm_s)
+        return false;
+    const auto verbs = entry->ledger.verb_support();
+    if (verbs.core_handling_mask != plan.profile->verbs.core_handling_mask ||
+        verbs.modules != plan.profile->verbs.modules)
+        return false;
+    const auto& state = entry->ledger.state();
+    std::vector<std::uint8_t> bytes;
+    if (!EncodeState(state, bytes).ok())
+        return false;
+    BodyContinuation result;
+    result.kind = kind;
+    result.player_id = player_id;
+    result.identity = identity;
+    result.state = state;
+    result.shapes = entry->shapes;
+    result.pending = entry->pending;
+    for (const auto& pair : entry->ledger.pending_commands())
+        result.commands.push_back(pair.second);
+    for (const auto& held : custody) {
+        if (held.object.parent != key)
+            continue;
+        if (result.held)
+            return false;
+        result.held = held;
+    }
+    if (!ValidRecord(result))
+        return false;
+    output = std::move(result);
+    return true;
+}
+
+bool RestoreContinuations(const ContinuationPlan& plan,
+                          std::span<const BodyContinuation> records,
+                          std::uint64_t tick,
+                          const std::string& identity,
+                          const GroundObjectStore& ground,
+                          RestoredBodies& output,
+                          std::string& error,
+                          bool joining) {
+    if (!plan.profile || plan.profile->plan != RigPlan::Biped ||
+        records.size() != plan.avatars.size() + 1 || records.size() > kViewOwnerBudget) {
+        error = "Incomplete biped roster.";
+        return false;
+    }
+    RestoredBodies scratch;
+    for (std::size_t i = 0; i < records.size(); ++i) {
+        const auto& r = records[i];
+        if (r.identity != identity || r.state.tick != tick ||
+            r.state.key != (i ? plan.avatars[i - 1] : plan.player) ||
+            r.kind != (i ? ControllerKind::Avatar : ControllerKind::Player) ||
+            r.player_id != (i ? i - 1 : 0) || !ValidRecord(r)) {
+            error = "Incompatible body identity, generation or boundary.";
+            return false;
+        }
+        std::vector<std::uint8_t> encoded;
+        if (!EncodeState(r.state, encoded).ok() ||
+            encoded.size() > plan.profile->limits.state_bytes) {
+            error = "Invalid canonical body state.";
+            return false;
+        }
+        for (const auto& command : r.commands) {
+            if (command.edges.size() > plan.profile->limits.edges_per_command ||
+                !EncodeIntent(command, encoded).ok() ||
+                encoded.size() > plan.profile->limits.command_bytes) {
+                error = "Invalid buffered body command.";
+                return false;
+            }
+        }
+        BodyModifiers modifiers;
+        if (!ResolveResources(*plan.profile, r.load, r.state, modifiers)) {
+            error = "Invalid equipment or resource state.";
+            return false;
+        }
+        scratch.loads.push_back(r.load);
+        BodyEntry entry(r.state, r.shapes);
+        entry.profile = plan.motion;
+        entry.pending = r.pending;
+        entry.ledger = IntentLedger(r.state, plan.profile->verbs);
+        for (const auto& command : r.commands)
+            if (entry.ledger.Admit(command).status != AdmitStatus::Accepted) {
+                error = "Invalid offline body command.";
+                return false;
+            }
+        if (!scratch.roster.Add(std::move(entry))) {
+            error = "Duplicate body owner.";
+            return false;
+        }
+        if (r.held)
+            scratch.custody.push_back(*r.held);
+    }
+    if (!ValidateLinks(plan, scratch, ground, error))
+        return false;
+    // First validate the complete saved group, including every queued reference.
+    // Only then discard the old connection's input on a fresh join.
+    if (joining && plan.join_epoch) {
+        for (auto& entry : scratch.roster.entries()) {
+            auto state = entry.ledger.state();
+            if (*plan.join_epoch <= state.session_epoch) {
+                error = "Stale body join epoch.";
+                return false;
+            }
+            state.session_epoch = *plan.join_epoch;
+            state.control_epoch = 1;
+            state.ledger = {};
+            entry.ledger = IntentLedger(std::move(state), plan.profile->verbs);
+        }
+    }
+    output = std::move(scratch);
+    return true;
+}
+
+bool AdmitSpawn(const ContinuationPlan& plan,
+                glm::vec3 anchor,
+                std::uint64_t tick,
+                RestoredBodies& output,
+                std::string& error) {
+    if (!plan.profile || plan.profile->plan != RigPlan::Biped || !MotionPreset(*plan.profile) ||
+        !plan.standing.count || plan.standing.count > kSweepShapeBudget ||
+        plan.player.kind != BodyKind::Avatar || !plan.avatars.empty()) {
+        error = "Missing idle biped profile or ambiguous spawn.";
+        return false;
+    }
+    BodyState idle;
+    idle.key = plan.player;
+    idle.session_epoch = plan.join_epoch.value_or(1);
+    idle.control_epoch = 1;
+    idle.tick = tick;
+    idle.stamina = 10000;
+    anchor.y -= 1.8f * 0.95f;
+    for (int axis = 0; axis < 3; ++axis)
+        if (!MetresToMm(anchor[axis],
+                        kAnchorLimitMm - 1,
+                        idle.position_mm[static_cast<std::size_t>(axis)])) {
+            error = "Invalid body spawn anchor.";
+            return false;
+        }
+    // Empty action, aim and traversal slices have an all-zero v1 encoding.
+    // The posture, grip and melee writers own their nonzero defaults.
+    for (const auto* name : {"ground.actions", "ads", "traversal"}) {
+        if (const auto* f = plan.profile->find(name))
+            idle.modules.push_back(
+                {f->module, f->state_schema, std::vector<std::uint8_t>(f->state_bytes)});
+    }
+    std::sort(idle.modules.begin(), idle.modules.end(), [](const auto& a, const auto& b) {
+        return a.module_id < b.module_id;
+    });
+    MeleeState ready;
+    BodyState initial;
+    if (!WriteBiped(*plan.profile, {}, idle) ||
+        (plan.profile->find("hands") && !BodyHands::Write(*plan.profile, {}, idle)) ||
+        (plan.profile->find("melee") &&
+         (!ReadMelee(*plan.profile, initial, ready) || !WriteMelee(*plan.profile, ready, idle)))) {
+        error = "Invalid idle biped profile.";
+        return false;
+    }
+    RestoredBodies scratch;
+    scratch.loads.emplace_back();
+    BodyEntry entry(idle, plan.standing);
+    entry.ledger = IntentLedger(std::move(idle), plan.profile->verbs);
+    entry.profile = plan.motion;
+    std::vector<std::uint8_t> canonical;
+    if (!EncodeState(entry.ledger.state(), canonical).ok() ||
+        !scratch.roster.Add(std::move(entry)) || !ValidateLinks(plan, scratch, {}, error))
+        return false;
+    output = std::move(scratch);
+    return true;
+}
+
+bool CanSaveSpawn(const ContinuationPlan& plan, const BodyRegistry& roster) {
+    if (!plan.profile || roster.size() != 1 || !roster.Find(plan.player))
+        return false;
+    const auto& state = roster.entries().front().ledger.state();
+    HandState hands;
+    if (plan.profile->find("hands") &&
+        (!BodyHands::Read(*plan.profile, state, hands) || hands.object.valid()))
+        return false;
+    MeleeState melee;
+    if (plan.profile->find("melee") &&
+        (!ReadMelee(*plan.profile, state, melee) || melee.phase != MeleePhase::Ready ||
+         melee.guard || melee.hit_count))
+        return false;
+    for (const auto& [tick, command] : roster.entries().front().ledger.pending_commands()) {
+        for (const auto& edge : command.edges)
+            if (edge.target || edge.seat)
+                return false;
+    }
+    return plan.avatars.empty() && roster.entries().front().pending.empty() &&
+           state.support.kind != SupportKind::Body &&
+           std::none_of(state.ledger.queue.begin(), state.ledger.queue.end(), [](const auto& q) {
+               return q.edge.target || q.edge.seat;
+           });
+}
+} // namespace luminumbra::body
