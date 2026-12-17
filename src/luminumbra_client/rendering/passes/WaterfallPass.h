@@ -1,8 +1,9 @@
 #pragma once
 
 #include "../RenderContext.h"
+#include "../RenderResourceRegistry.h"
 #include "../WaterfallDetect.h"
-#include "PassUniformLocations.h"
+#include "../rhi/WaterfallDraw.h"
 
 #include <algorithm>
 #include <array>
@@ -171,15 +172,7 @@ public:
                 .top_y = uniforms.crest_y,
                 .foot_y = uniforms.foot_y};
     }
-    struct SheetUniforms {
-        float live_factor = 0.0f;
-        float crest_y = 0.0f;
-        float foot_y = 0.0f;
-        // u_sheet_frame (crest XZ, flow XZ) and u_sheet_extent (half width, run,
-        // pool half size). Zero for missing sites; the shader then skips shaping.
-        glm::vec4 frame{0.0f};
-        glm::vec3 extent{0.0f};
-    };
+    using SheetUniforms = Rhi::WaterfallUniforms;
     // Exact per-site values submitted by execute; no world queries or GL context.
     // Use the same two heights as the VBO, including during partial adoption.
     SheetUniforms sheet_uniforms(std::size_t site_index) const {
@@ -205,21 +198,13 @@ private:
     void update_sheet_heights(const Systems::SHIELD_WorldSystem& world);
     WaterfallSiteCache m_sites;
     std::unique_ptr<Shader> m_shader;
-    // u_live_factor, u_crest_y, u_foot_y, u_sheet_frame, u_sheet_extent locations for the
-    // per-segment loop; diagnostic variants use call-local storage.
-    PassUniformLocations<5> m_sheet_locations;
-    // Baked waterfall sheet geometry. One vertical world-space quad plus one
-    // plunge-pool quad (12 verts, interleaved pos+normal) per detected site,
-    // packed in fixed-size pages. Render-only, never hashed.
-    // One page per loading frame: at most 64 KiB of allocation AND upload.
-    // Each site has 12 vertices of 6 floats; keep whole sites within a page.
-    static constexpr std::size_t kFloatsPerSite = 72;
-    static constexpr std::size_t kSitesPerPage = (64 * 1024) / (kFloatsPerSite * sizeof(float));
-    struct GeometryPage {
-        u32 vao = 0;
-        u32 vbo = 0;
-    };
-    std::vector<GeometryPage> m_pages;
+    Rhi::WaterfallBindings m_sheet_locations;
+    RenderResourceRegistry m_external;
+    static constexpr std::size_t kFloatsPerSite = Rhi::WaterfallGeometry::kFloatsPerSite;
+    static constexpr std::size_t kSitesPerPage = Rhi::WaterfallGeometry::kSitesPerPage;
+    Rhi::WaterfallGeometry m_geometry;
+    // Scratch capacity is reserved at adoption. Keep baked indices in the compact live list.
+    std::vector<Rhi::WaterfallSheet> m_visible;
     std::vector<WaterfallSite> m_sheet_sites;
     std::vector<float> m_live_factors;
     struct SheetGrids {

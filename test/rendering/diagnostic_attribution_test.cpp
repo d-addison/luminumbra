@@ -184,34 +184,23 @@ std::string WithoutForwardSubmissionDiagnostics(std::string source, std::string_
     return WithoutWhitespace(source);
 }
 
-// Refusal-only additions sit outside the diagnostic branches that the pin helper erases.
-// Remove them here so the hash still pins the uninstrumented pass body.
-std::string WithoutRefusalOnlyCode(std::string source) {
-    constexpr std::string_view guard = "PaneCoverageRefusal pane_coverage;";
-    for (auto position = source.find(guard); position != std::string::npos;
-         position = source.find(guard)) {
-        source.erase(position, guard.size());
-    }
-    constexpr std::string_view fallback =
-        "else if (auto* capture = GBufferDiagnosticCapture::Current();";
-    if (const auto position = source.find(fallback); position != std::string::npos) {
-        const auto body = Body(source.substr(position), "{");
-        EXPECT_FALSE(body.empty());
-        source.erase(position, source.find(body, position) + body.size() - position);
-    }
-    return source;
-}
-
 void ForwardSubmissionContract(const std::string& draw,
                                const std::string& fragment,
                                bool encoded = false,
                                std::string_view command = "graphics().draw_fullscreen(") {
     Contains(draw, "std::optional<GBufferDiagnosticAttachment> diagnostic_attachment;");
     Contains(draw, "if (auto* capture = GBufferDiagnosticCapture::Current())");
-    Contains(draw,
-             encoded ? "scene.target, {ctx.internal_w(), ctx.internal_h()}"
-                     : "DiagnosticExtent{ctx.internal_w(), ctx.internal_h()}");
-    Contains(draw, "draw_shader = capture->variant(draw_shader, false)");
+    const bool adapter = draw.find("bind_program(program)") != std::string::npos;
+    if (adapter) {
+        Contains(draw, "DiagnosticExtent{extent.width, extent.height}");
+        Contains(draw, "program = capture->variant(draw.diagnostic_source, false)->handle()");
+        Before(draw, "diagnostic_attachment.emplace(", "bind_program(program)");
+    } else {
+        Contains(draw,
+                 encoded ? "scene.target, {ctx.internal_w(), ctx.internal_h()}"
+                         : "DiagnosticExtent{ctx.internal_w(), ctx.internal_h()}");
+        Contains(draw, "draw_shader = capture->variant(draw_shader, false)");
+    }
     Contains(draw, "capture->write_current({.mesh_path = {},");
     Contains(draw, ".lod = 0");
     Contains(draw, ".ownership = DiagnosticOwnership::Live");
@@ -220,7 +209,7 @@ void ForwardSubmissionContract(const std::string& draw,
     if (encoded) {
         EXPECT_LT(draw.find("Rhi::attach_forward("), draw.find("capture->variant("));
         Contains(draw, ".write = Rhi::ParameterWriter(write)");
-    } else {
+    } else if (!adapter) {
         EXPECT_LT(draw.find("diagnostic_attachment.emplace("), draw.find("draw_shader->use()"));
     }
     EXPECT_LT(draw.find("capture->write_current("),
@@ -3958,11 +3947,18 @@ TEST(WaterfallSurvey, TopUpdateAndDefectDiagnosticsStayOutsideDrawSubmission) {
     Contains(update, "std::array<std::size_t, 3>{0, 3, 5}");
     Contains(update, "std::array<std::size_t, 3>{1, 2, 4}");
     Contains(update, "foot_y + kPoolLift");
-    Contains(update, "glBufferSubData(");
+    Contains(update, "m_geometry.update(index,");
+    const auto adapter = Read("src/luminumbra_client/rendering/rhi/gl/WaterfallDraw.cpp");
+    const auto upload = Body(adapter, "void WaterfallGeometry::update(");
+    Contains(upload, "glBufferSubData(");
+    Contains(upload, "(site % kSitesPerPage) * vertices.size_bytes()");
+    Contains(upload, "storage->pages[site / kSitesPerPage]->vbo");
     EXPECT_EQ(Body(source, "void WaterfallPass::execute(").find("update_sheet_heights"),
               std::string::npos);
-    const auto draw = Body(source, "void WaterfallPass::execute(");
-    Contains(draw, "const auto uniforms = sheet_uniforms(i);");
+    const auto host = Body(source, "void WaterfallPass::execute(");
+    Contains(host, "const auto uniforms = sheet_uniforms(i);");
+    Contains(host, "m_visible.push_back({i, uniforms});");
+    const auto draw = Body(adapter, "bool Gl::draw_waterfalls(");
     Contains(draw, "glUniform1f(sheet_loc[kSheetCrestY], uniforms.crest_y);");
     EXPECT_EQ(draw.find("glUniform1f(sheet_loc[kSheetCrestY], s.crest.y);"), std::string::npos);
     const auto survey = Read("src/luminumbra_client/rendering/SceneSurvey.cpp");
@@ -3973,66 +3969,66 @@ TEST(WaterfallSurvey, TopUpdateAndDefectDiagnosticsStayOutsideDrawSubmission) {
 }
 
 TEST(DiagnosticAttribution, WaterfallAttributesOnlySubmittedSheetPoolSlotsAndNonzeroAlpha) {
-    const auto draw = Body(Read("src/luminumbra_client/rendering/passes/WaterfallPass.cpp"),
+    const auto host = Body(Read("src/luminumbra_client/rendering/passes/WaterfallPass.cpp"),
                            "void WaterfallPass::execute(");
+    const auto draw = Body(Read("src/luminumbra_client/rendering/rhi/gl/WaterfallDraw.cpp"),
+                           "bool Gl::draw_waterfalls(");
     const auto shader = Read("res/shaders/waterfall.frag");
     ForwardSubmissionContract(draw, shader);
-    Contains(WithoutWhitespace(draw),
-             "diagnostic_attachment.emplace(ctx.lit_scene.id,static_cast<GLuint>(color_texture),");
-    Contains(draw, "glGetNamedFramebufferAttachmentParameteriv(ctx.lit_scene.id,");
-    Contains(draw, "GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE");
-    Contains(draw, "if (attachment_type == GL_TEXTURE)");
-    Contains(draw, "GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME");
-    Contains(draw, "m_geometry_built && !m_pages.empty() && !m_sheet_sites.empty()");
-    Contains(draw, "m_pages[i / kSitesPerPage].vao");
-    Contains(draw, "\"waterfall/sheet-pool/\" + std::to_string(i)");
+    Before(draw, "color_attachment(target, 0, extent, color)", "diagnostic_attachment.emplace(");
+    Contains(WithoutWhitespace(draw), "diagnostic_attachment.emplace(target,color,");
+    Contains(host, "m_geometry_built && m_geometry.handle() && !m_sheet_sites.empty()");
+    Before(host, "if (live < 0.02f)", "m_visible.push_back({i, uniforms});");
+    Contains(Body(host, "if (live < 0.02f)"), "continue;");
+    Contains(host, ".sheets = m_visible");
+    Before(draw, "if (!draw.sheets.empty())", "diagnostic_attachment.emplace(");
+    Contains(draw, "glBindVertexArray(page->vao)");
+    Contains(draw, "prefix = \"waterfall/sheet-pool/\"");
+    Contains(draw, "std::to_chars(digits, key.data() + key.size() - suffix.size(), i)");
     Contains(draw, ".shader_variant = \"waterfall\"");
     Contains(draw, ".generated_mesh = mesh_key");
     Contains(WithoutWhitespace(draw), "static_cast<GLint>((i%kSitesPerPage)*12),12");
-    EXPECT_LT(draw.find("if (live < 0.02f)"), draw.find("capture->write_current("));
-    Contains(Body(draw, "if (live < 0.02f)"), "continue;");
+    Contains(WithoutWhitespace(draw), "static_cast<GLint>((i%kSitesPerPage)*12)+part*6,6");
     EXPECT_EQ(Count(draw, "glDrawArrays,"), 1u);
+    EXPECT_EQ(Count(draw, "submit_arrays,"), 1u);
     Contains(shader, "#ifdef LUMIN_DIAG_IDS\n    if (alpha <= 0.0) { discard; }");
     EXPECT_LT(shader.find("alpha *= clamp(u_live_factor"), shader.find("discard;"));
     EXPECT_LT(shader.find("discard;"), shader.find("gDiagnosticIds ="));
-    Contains(draw, "waterfall_shader_unavailable");
-    // Re-pinned for the sheet frame uniforms (draw) and the ragged sheet edges, radial
-    // plunge-pool foam and thinner veil alpha (shader); the diagnostic blocks are unchanged.
-    // The draw now sets and restores its depth state through PassDepthState.
-    EXPECT_EQ(
-        SourceHash(WithoutForwardSubmissionDiagnostics(WithoutRefusalOnlyCode(draw), "m_shader")),
-        0x3ee22af4883857d2ull);
+    Contains(host, "waterfall_shader_unavailable");
+    EXPECT_EQ(SourceHash(WithoutWhitespace(host + draw)), 0x866041079c84c59eull);
     EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(shader, 3)), 0x29c4d82af4cc8b4dull);
 }
 
 TEST(DiagnosticAttribution, ParticleBatchAttributesAllEmitterKindsAtTheOriginalDraw) {
-    const auto draw = Body(Read("src/luminumbra_client/rendering/passes/ParticlePass.cpp"),
+    const auto host = Body(Read("src/luminumbra_client/rendering/passes/ParticlePass.cpp"),
                            "ParticlePass::execute(");
+    const auto draw = Body(Read("src/luminumbra_client/rendering/rhi/gl/ParticleDraw.cpp"),
+                           "bool Gl::draw_particles(");
     const auto shader = Read("res/shaders/magical_particles.frag");
     ForwardSubmissionContract(draw, shader);
-    Contains(draw, "m_frame_instance_count == 0 || m_vao == 0");
-    Contains(draw, "if (!ctx.lit_scene.id)");
-    EXPECT_LT(draw.find("if (!ctx.lit_scene.id)"), draw.find("diagnostic_attachment.emplace("));
-    Contains(draw, "glGetNamedFramebufferAttachmentParameteriv(ctx.lit_scene.id,");
-    Contains(draw, "GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE");
-    Contains(draw, "if (attachment_type == GL_TEXTURE)");
-    Contains(draw, "GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME");
+    Contains(host, "m_frame_instance_count == 0 || !m_buffers.handle()");
+    Before(host, "if (!ctx.lit_scene.id)", "graphics().draw_particles(draw)");
+    Before(draw, "color_attachment(target, 0, extent, color)", "diagnostic_attachment.emplace(");
+    Contains(draw, "diagnostic_attachment.emplace(target, color,");
+    const auto attachment = Body(Read("src/luminumbra_client/rendering/rhi/gl/ReadPixels.cpp"),
+                                 "bool Gl::color_attachment(");
+    Contains(attachment, "GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE");
+    Contains(attachment, "kind == GL_TEXTURE ? name : 0");
+    Contains(attachment, "GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME");
     Contains(draw, ".shader_variant = \"magical_particles\"");
     Contains(draw, ".generated_mesh = \"particles/instanced-billboards\"");
-    Contains(draw,
-             "glBindVertexBuffer(0, m_instance_vbo[m_ring_cursor], 0, sizeof(InstanceRecord))");
+    Contains(draw, "glBindVertexBuffer(0, storage->buffers[draw.ring], 0, sizeof(InstanceRecord))");
     Contains(WithoutWhitespace(draw),
              "AttributedGl::Submit(glDrawArraysInstanced,GLenum{GL_TRIANGLE_STRIP},0,4,"
-             "static_cast<GLsizei>(m_frame_instance_count))");
+             "static_cast<GLsizei>(draw.count))");
     EXPECT_EQ(Count(draw, "glDrawArraysInstanced,"), 1u);
     Contains(shader, "if (shape <= 0.0)");
     Contains(shader, "if (finalColor.a < 0.01)");
     EXPECT_EQ(Count(shader, "discard;"), 2u);
     EXPECT_LT(shader.rfind("discard;"), shader.find("gDiagnosticIds ="));
     EXPECT_LT(shader.find("FragColor = finalColor;"), shader.find("gDiagnosticIds ="));
-    EXPECT_EQ(SourceHash(WithoutForwardSubmissionDiagnostics(draw, "m_shader")),
-              0x022a3e7fdbefed64ull);
-    EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(shader, 3)), 0x8721daffe3498790ull);
+    EXPECT_EQ(SourceHash(WithoutWhitespace(host + draw)), 0xd0d92988a596ae16ull);
+    EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(shader, 3)), 0xd605807f6f03e791ull);
 }
 
 TEST(DiagnosticAttribution, WeatherOverlayAttributesItsOriginalOpaqueCompositeDraw) {
@@ -4602,8 +4598,11 @@ TEST_F(DiagnosticAttributionGl, CombinedProducerSetFitsTheVariantBudgetWithoutFa
             Count(Read("src/luminumbra_client/rendering/passes/" + std::string(file) + ".cpp"),
                   "capture->variant(");
     }
-    call_sites +=
-        Count(Read("src/luminumbra_client/rendering/rhi/gl/GlassDraw.cpp"), "capture->variant(");
+    for (const auto* file : {"GlassDraw", "ParticleDraw", "WaterfallDraw"}) {
+        call_sites +=
+            Count(Read("src/luminumbra_client/rendering/rhi/gl/" + std::string(file) + ".cpp"),
+                  "capture->variant(");
+    }
     EXPECT_EQ(call_sites, producers.size());
     EXPECT_LE(producers.size(), GBufferDiagnosticCapture::kMaxVariants);
     for (const bool ladder : {false, true}) {
