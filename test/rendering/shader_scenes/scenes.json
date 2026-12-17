@@ -146,7 +146,7 @@
     "res/shaders/grass_compact_prefix.comp": "efcb77ed4b0f514887b79883345b16e7485dbbb9317ce607db3344413b5a1203",
     "res/shaders/grass_scatter.comp": "57933ce602c8ecf78da93c6f71d3b2021d6b2ac8091aa60f6c052481651066da",
     "res/shaders/instanced_mesh.vert": "a39199c3dd24fbd3d88645da1d0a74abfc368d3974bd231b0f8e730e4da50217",
-    "res/shaders/lighting_pass.frag": "9434942231c4ed27ba01dac1928d60cb6cb599930098087fe3717a4ceaac0baa",
+    "res/shaders/lighting_pass.frag": "a52e3249a299e6979730b5002ce9e9d807f556cf19b4cf9186907620a2489afb",
     "res/shaders/magical_particles.frag": "512f0b9879ef3ded2d3b082bebfe72571bd190c5264960f5d336f5fa9241f5a0",
     "res/shaders/skybox.frag": "3c71ca67e3103081b69b31f1366b0822abe3b804080b77ebcf8ea4660c055b0e",
     "res/shaders/ssao.vert": "f5c6db443362910b98714dd5dcfb5bc1c54e4e23e4a87f1cfc043f07ee01777c",
