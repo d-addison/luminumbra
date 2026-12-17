@@ -1,6 +1,7 @@
 #include "body/TraversalAdmission.h"
 
 #include <algorithm>
+#include <array>
 #include <cstdlib>
 #include <tuple>
 
@@ -11,8 +12,17 @@ constexpr std::int64_t kRange = kSweepLocalRangeMm / 4;
 constexpr std::int64_t kRailApproach = 400;
 constexpr std::int64_t kHandRadius = 20;
 
+constexpr int PeakTick(Traversal action) {
+    return action == Traversal::Vault ? 7 : 13;
+}
+
 Vec3i Feet(const BodyState& state) {
     return {state.position_mm[0], state.position_mm[1], state.position_mm[2]};
+}
+
+Vec3i Forward(const BodyState& state) {
+    const auto yaw = RotationOf(state.yaw);
+    return {yaw.s, 0, yaw.c};
 }
 
 bool Near(Vec3i v) {
@@ -65,10 +75,15 @@ bool ApproachOf(const TraversalView& view,
         if (axis < -kSweepWorldRangeMm || axis > kSweepWorldRangeMm)
             return false;
     center = center + Vec3i{it->delta_mm[0], it->delta_mm[1], it->delta_mm[2]};
-    const auto rotation = RotationOf(static_cast<std::int64_t>(it->yaw) + it->delta_yaw);
+    auto rotation = RotationOf(static_cast<std::int64_t>(it->yaw) + it->delta_yaw);
     const Vec3i feet = Feet(state);
     if (!Near(center - feet))
         return false;
+
+    // A ledge tags the top. Use the rim opposing the body's +Z, which
+    // stays fixed as the feet pass the centre. A ladder tags only face 4.
+    if (!ladder && Dot(Forward(state), {rotation.s, 0, rotation.c}) > 0)
+        rotation = {-rotation.c, -rotation.s};
 
     out.id = id;
     out.tag = descriptor.tag;
@@ -151,7 +166,10 @@ bool Reach(const TraversalView& view,
     SweepShapeSet sensor;
     sensor.count = 1;
     sensor.shapes[0].radius = kHandRadius;
-    return Clear(view, sensor, hand, grip + approach.outward, 0, budget, result);
+    // Approach the grip from above when crossing onto the top.
+    const auto offset_from_rim =
+        feet.y >= result.top ? Vec3i{0, kHandRadius + kTraversalGap + 2, 0} : approach.outward;
+    return Clear(view, sensor, hand, grip + offset_from_rim, 0, budget, result);
 }
 
 void Landing(const TraversalView& view,
@@ -197,17 +215,27 @@ void Landing(const TraversalView& view,
     const Vec3i above{end.x, support.y_mm + kRailExitGap, end.z};
     if (!RootLed(result.action)) {
         end = above;
-        Clear(view, shapes, Feet(state), above, state.yaw, budget, result);
+        const Vec3i across{end.x, support.y_mm + kRailCrossingGap, end.z};
+        if (Clear(view, shapes, Feet(state), across, state.yaw, budget, result))
+            Clear(view, shapes, across, above, state.yaw, budget, result);
         return;
     }
     if (active)
         return;
     const auto start = Feet(state);
-    const Vec3i high{start.x, result.top + 120, start.z};
-    const Vec3i across{end.x, high.y, end.z};
-    if (Clear(view, shapes, start, high, state.yaw, budget, result) &&
-        Clear(view, shapes, high, across, state.yaw, budget, result))
-        Clear(view, shapes, across, above, state.yaw, budget, result);
+    const auto facing = RotationOf(state.yaw);
+    const auto local = UnrotateYaw(facing, end - start);
+    const auto apex = result.top + kTraversalClearance - start.y;
+    const auto ticks = TraversalTicks(result.action);
+    auto from = start;
+    for (int i = 1; i <= ticks; ++i) {
+        auto to = start + RotateYaw(facing, TraversalPoint(result.action, local, apex, i));
+        if (i == ticks)
+            to.y = above.y;
+        if (!Clear(view, shapes, from, to, state.yaw, budget, result))
+            return;
+        from = to;
+    }
 }
 
 TraversalAdmission Inspect(const TraversalView& view,
@@ -218,6 +246,9 @@ TraversalAdmission Inspect(const TraversalView& view,
                            WorkBudget& budget) {
     auto& result = approach.result;
     const auto feet = Feet(state);
+    if (!active && (Dot(Forward(state), approach.grip - feet) <= 0 ||
+                    Dot(feet - approach.grip, approach.outward) <= 0))
+        return {.reason = RouteReason::Reach};
     if (!active && approach.tag == TraversalTag::Ledge && result.action != Traversal::Climb) {
         if (state.support.kind == SupportKind::None)
             return {.reason = RouteReason::Support};
@@ -247,18 +278,16 @@ TraversalAdmission Inspect(const TraversalView& view,
         result.landing = approach.far_face;
     if (result.action == Traversal::Ladder && approach.distance2 > kRailApproach * kRailApproach)
         return {.reason = RouteReason::Reach};
-    if (!active && Dot(feet - approach.grip, approach.outward) <= 0)
-        return {.reason = RouteReason::Reach};
     const bool starting_vault = result.action == Traversal::Vault && !active;
     if (starting_vault && state.stamina < kVaultDebit)
         return {.reason = RouteReason::Stamina};
     // Release the hands once the body has risen over the lip. The target
     // and the far support stay mandatory all the way through touchdown.
     if ((!active || !RootLed(result.action) ||
-         state.action_phase < TraversalTicks(result.action) / 3) &&
+         (state.action_phase < PeakTick(result.action) && feet.y < result.top)) &&
         !Reach(view, state, approach, budget))
         return result;
-    if (RootLed(result.action) || feet.y >= result.top + kRailExitGap)
+    if (RootLed(result.action) || feet.y >= result.top + kRailCrossingGap)
         Landing(view, state, shapes, result, active, budget);
     else if (!active && result.action == Traversal::Ladder)
         Clear(view, shapes, feet, result.rail, state.yaw, budget, result);
@@ -268,6 +297,32 @@ TraversalAdmission Inspect(const TraversalView& view,
 }
 
 } // namespace
+
+Vec3i TraversalPoint(Traversal action, Vec3i end, std::int64_t apex, int tick) {
+    if (tick <= 0)
+        return {};
+    if (tick >= TraversalTicks(action))
+        return end;
+    // Horizontal progress in ten-thousandths, sampled from the easing
+    // functions in the traversal fixture spec. The vault must clear the
+    // far rim before the steep part of the descent.
+    constexpr auto vault = std::to_array<int>(
+        {0, 34, 160, 532, 1473, 3407, 6136, 8401, 9512, 9876, 9965, 9987, 10000});
+    constexpr auto mantle =
+        std::to_array<int>({0,    25,   110,  270,  525,  890,  1379, 2000, 2747, 3600, 4525,
+                            5475, 6400, 7253, 8000, 8621, 9110, 9475, 9730, 9890, 9975, 10000});
+    static_assert(vault.size() == TraversalTicks(Traversal::Vault) + 1);
+    static_assert(mantle.size() == TraversalTicks(Traversal::Mantle) + 1);
+    const auto index = static_cast<std::size_t>(tick);
+    const auto fraction = action == Traversal::Vault ? vault[index] : mantle[index];
+    const int peak = PeakTick(action);
+    const int span = tick <= peak ? peak : TraversalTicks(action) - peak;
+    const auto drop = tick <= peak ? apex : apex - end.y;
+    const int offset = tick - peak;
+    return {RoundDiv(end.x * fraction, 10000),
+            apex - RoundDiv(drop * offset * offset, span * span),
+            RoundDiv(end.z * fraction, 10000)};
+}
 
 BodyKey TraversalKey(const GeometryId& id) {
     return {BodyKind::Other, (id.primary << 32) | id.subshape, id.generation};

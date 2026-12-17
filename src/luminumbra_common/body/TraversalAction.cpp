@@ -3,12 +3,14 @@
 #include <algorithm>
 #include <cstdlib>
 #include <type_traits>
+#include <vector>
 
 namespace luminumbra::body {
 namespace {
 
 constexpr auto kWrites = kWriteRoot | kWriteAction | kWriteCost;
 constexpr int kAlignmentTicks = 3;
+constexpr int kExitStepMm = 1500 / kTickDivisor;
 
 Vec3i Position(const BodyState& state) {
     return {state.position_mm[0], state.position_mm[1], state.position_mm[2]};
@@ -109,7 +111,7 @@ FeatureDesc TraversalAction::describe() const {
 FeatureStatus TraversalAction::validate(const ResolvedFeature& feature,
                                         const RigGeometry& rig) const {
     if (rig.plan != RigPlan::Biped || !(rig.capabilities & kCapBipedGait) || feature.cost < 0 ||
-        feature.cost > UINT16_MAX || feature.queries < 6)
+        feature.cost > UINT16_MAX || feature.queries < TraversalTicks(Traversal::Mantle) + 2)
         return FeatureStatus::Refused;
     for (const auto action : {Traversal::Vault, Traversal::Mantle}) {
         const auto path = static_cast<std::uint16_t>(action);
@@ -255,15 +257,16 @@ SweepFault TraversalAction::RootMotion(const BodyState& state) {
         return SweepFault::OutOfRange;
     const auto end = local(m.endpoint);
     const auto target = local(admission_.landing);
-    const auto n = static_cast<std::uint32_t>(TraversalTicks(m.action));
+    const auto n = TraversalTicks(m.action);
+    std::vector<RootKnot> knots;
+    knots.reserve(static_cast<std::size_t>(n + 1));
+    for (int i = 0; i <= n; ++i) {
+        const auto at = TraversalPoint(m.action, {end.x, end.y, end.z}, m.apex, i);
+        knots.push_back({static_cast<std::uint32_t>(i), {at.x, at.y, at.z, 0}});
+    }
     RootPath path;
     RootPathError error;
-    if (!RootPathFromKnots(
-            static_cast<std::uint16_t>(m.action),
-            false,
-            {{0, {}}, {n / 3, {0, m.apex, 0, 0}}, {2 * n / 3, {end.x, m.apex, end.z, 0}}, {n, end}},
-            path,
-            error))
+    if (!RootPathFromKnots(static_cast<std::uint16_t>(m.action), false, knots, path, error))
         return SweepFault::BadShape;
 
     cursor_.tick = state.action_phase;
@@ -295,15 +298,27 @@ void TraversalAction::RailMotion(const DecideInput& in, BodyState& state) {
     }
     const auto axis = in.resolved.input.axes[static_cast<std::size_t>(BodyAxis::Vertical)];
     const auto speed = RoundDiv((ladder ? 2000LL : 1500LL) * axis, kAxisMax);
-    const auto top = admission_.top + kRailExitGap;
-    if (speed > 0 && feet.y >= top) {
-        if (admission_.reason != RouteReason::None) {
+    const auto top = admission_.top + kRailCrossingGap;
+    if (feet.y >= top) {
+        if (speed == 0)
+            return;
+        if (speed > 0 && admission_.reason != RouteReason::None) {
             event_ = TraversalEvent::ExitBlocked;
             return;
         }
-        exiting_ = true;
-        proposal_.root_velocity_mm_s = Velocity(admission_.landing - feet);
-        return;
+        // Keep the intermediate steps above the support snap. Reserve a
+        // millimetre for rounding or for the final support cast. Reverse
+        // along the crossing before descending the ladder.
+        if (speed > 0 || (ladder && delta != Vec3i{})) {
+            const auto travel =
+                speed > 0 ? admission_.landing - feet : Vec3i{delta.x, top - feet.y, delta.z};
+            const auto left = 1 + Length(travel) / (kExitStepMm - 1);
+            exiting_ = speed > 0 && left == 1;
+            const auto vertical = exiting_ ? travel.y : RoundDiv(top - feet.y, left);
+            proposal_.root_velocity_mm_s =
+                Velocity({RoundDiv(travel.x, left), vertical, RoundDiv(travel.z, left)});
+            return;
+        }
     }
     const auto carry = ladder ? delta : Vec3i{};
     proposal_.root_velocity_mm_s = Velocity(carry);
@@ -332,7 +347,7 @@ SweepFault TraversalAction::Plan(const DecideInput& in, BodyState& state, Decisi
         if (admission_.fault != SweepFault::None)
             return admission_.fault;
         const bool exit = !RootLed(prior) && admission_.target == memory_.target &&
-                          state.position_mm[1] >= admission_.top + kRailExitGap &&
+                          state.position_mm[1] >= admission_.top + kRailCrossingGap &&
                           (admission_.reason == RouteReason::Clearance ||
                            admission_.reason == RouteReason::Support);
         if ((!exit && admission_.reason != RouteReason::None) ||
@@ -369,7 +384,7 @@ SweepFault TraversalAction::Plan(const DecideInput& in, BodyState& state, Decisi
         memory_.support = admission_.support;
         memory_.origin = Position(state);
         memory_.endpoint = admission_.landing;
-        memory_.apex = admission_.top + 120 - memory_.origin.y;
+        memory_.apex = admission_.top + kTraversalClearance - memory_.origin.y;
         memory_.yaw = state.yaw;
         state.position_residual = {};
     } else {
@@ -453,7 +468,16 @@ SweepFault TraversalAction::Finish(const DecideInput& in, BodyState& state, Work
             exiting_ = state.action_phase == TraversalTicks(action);
         }
         const bool landed = state.support.kind != SupportKind::None;
-        if (exiting_) {
+        // A swept shortfall invalidates the rest of a root path. Compare
+        // in world space so rounding a rotated step cannot trigger an abort.
+        const auto& p = memory_.proposed;
+        if (RootLed(action) && !exiting_ &&
+            Position(state) !=
+                memory_.origin + RotateYaw(RotationOf(memory_.yaw), {p.x, p.y, p.z})) {
+            const bool early = in.previous.action_phase < CommitTick(action);
+            Stop(state, early ? TraversalEvent::Cancelled : TraversalEvent::Falling);
+            state.velocity_mm_s = {};
+        } else if (exiting_) {
             const auto error = Position(state) - admission_.landing;
             const bool arrived = landed && state.support.support_id == admission_.support &&
                                  std::abs(error.x) <= kContactGapMm &&

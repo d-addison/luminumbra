@@ -23,8 +23,10 @@ inline constexpr std::uint16_t kTraversalBytes = 114;
 inline constexpr std::int32_t kJumpSpeedMmS = 5000;
 inline constexpr std::uint16_t kVaultDebit = 800; // hundredths of a point
 inline constexpr std::int64_t kTraversalGap = kDistanceSlackMm + kContactGapMm;
-// Cross above the contact envelope. The shared support cast settles the last millimetre.
+// Stay above the downward support cast until the final exit step.
 inline constexpr std::int64_t kRailExitGap = kTraversalGap + 1;
+inline constexpr std::int64_t kRailCrossingGap = 2 * kRailExitGap;
+inline constexpr std::int64_t kTraversalClearance = 120;
 
 [[nodiscard]] constexpr bool RootLed(Traversal action) {
     return action == Traversal::Vault || action == Traversal::Mantle;
@@ -37,6 +39,10 @@ inline constexpr std::int64_t kRailExitGap = kTraversalGap + 1;
 [[nodiscard]] constexpr int CommitTick(Traversal action) {
     return action == Traversal::Vault ? 3 : 5;
 }
+
+// Cumulative local displacement at each boundary from zero to TraversalTicks.
+// Admission and root motion sweep the same chords between these points.
+[[nodiscard]] Vec3i TraversalPoint(Traversal action, Vec3i end, std::int64_t apex, int tick);
 
 // A descriptor names a solid face. The existing V1 target field addresses
 // the solid by provider, subshape and generation. No array indices on wire.

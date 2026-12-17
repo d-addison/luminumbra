@@ -86,6 +86,7 @@ struct Course {
     BodyKey key;
     bool reversed;
     int height;
+    int direction;
     int distance = 400;
     int drift = 0;
     bool obstacle = true, ground = true, roof = false, wall = false;
@@ -100,16 +101,19 @@ struct Course {
                     BodyKind kind = BodyKind::Avatar,
                     bool reverse = false,
                     bool supported = true,
-                    int initial_y = 0)
+                    int initial_y = 0,
+                    int forward = -1)
         : key{kind, kSeed, 1}
         , reversed(reverse)
-        , height(rise) {
+        , height(rise)
+        , direction(forward) {
         GraphError error;
         BodyState initial;
         if (!graph.Bind(action, error) || !graph.Compile(profile, rig, {}, error) ||
             !graph.Initialize({0, kSeed}, initial.modules, error))
             throw std::runtime_error(error.message);
         initial.key = key;
+        initial.yaw = direction > 0 ? 0 : kYawUnitsPerTurn / 2;
         initial.stamina = 10000;
         initial.position_mm[1] = initial_y;
         if (supported)
@@ -191,7 +195,8 @@ struct Course {
         const auto x = static_cast<std::int64_t>(tick - 1) * drift;
         if (obstacle) {
             const int depth = height <= 1000 && tag != TraversalTag::Ladder ? 100 : 300;
-            auto c = Solid(2, {x, height - 1000, -distance - depth}, {500, 1000, depth});
+            auto c =
+                Solid(2, {x, height - 1000, direction * (distance + depth)}, {500, 1000, depth});
             c.target.geometry.generation = generation;
             c.delta_mm[0] = drift;
             solids.push_back(c);
@@ -199,9 +204,9 @@ struct Course {
                 {detail::SolidId({2, generation, 0}, tag == TraversalTag::Ladder ? 4 : 2), tag});
         }
         if (roof)
-            solids.push_back(Solid(3, {0, height + 900, -600}, {300, 150, 100}));
+            solids.push_back(Solid(3, {0, height + 900, direction * 650}, {300, 150, 100}));
         if (wall)
-            solids.push_back(Solid(4, {0, height + 900, -290}, {300, 150, 5}));
+            solids.push_back(Solid(4, {0, height + 900, direction * 290}, {300, 150, 5}));
         for (const auto& c : solids) {
             detail::fold(geometry, TargetDigest(c.target));
             for (const auto value : c.origin_mm)
@@ -251,6 +256,11 @@ TEST(TraversalClearanceTrace, FixtureContract) {
     Course course(800);
     auto rig = Proxy();
     const auto& feature = course.profile->features.front();
+    auto limited = feature;
+    limited.queries = 22;
+    EXPECT_EQ(course.action->validate(limited, rig), FeatureStatus::Refused);
+    limited.queries = 23;
+    EXPECT_EQ(course.action->validate(limited, rig), FeatureStatus::Ok);
     rig.actionPaths.pop_back();
     EXPECT_EQ(course.action->validate(feature, rig), FeatureStatus::Refused);
     auto bytes = course.state().modules.front().bytes;
@@ -295,15 +305,22 @@ void CheckMotion(BodyKind owner, const Pin& pin) {
         EXPECT_EQ(first.publications, replay.publications);
         EXPECT_EQ(first.debit, vault ? 800 : 0);
         const int phase = elapsed + 1;
-        const int third = duration / 3;
-        const int z = vault ? -770 : -570;
-        const int y = vault ? 8 : mm + 8;
-        const auto sample = [&](int delta, int offset) {
-            return (delta * std::clamp(phase - offset, 0, third) + third / 2) / third;
-        };
-        EXPECT_EQ(first.state().position_mm[2], -sample(-z, third));
+        // Independent distances in mm for the two course lengths. Height
+        // falls quadratically away from the apex on either side.
+        constexpr auto vault_mm =
+            std::to_array<int>({3, 12, 41, 113, 262, 472, 647, 732, 760, 767, 769, 770});
+        constexpr auto mantle_mm =
+            std::to_array<int>({1,   6,   15,  30,  51,  79,  114, 157, 205, 258, 312,
+                                365, 413, 456, 491, 519, 540, 555, 564, 569, 570});
+        const auto index = static_cast<std::size_t>(elapsed);
+        EXPECT_EQ(first.state().position_mm[2], -(vault ? vault_mm[index] : mantle_mm[index]));
+        const int peak = vault ? 7 : 13;
+        const int span = phase <= peak ? peak : duration - peak;
+        const int height = mm + 120;
+        const int drop = phase <= peak ? height : height - (vault ? 8 : mm + 8);
+        const int away = phase - peak;
         EXPECT_EQ(first.state().position_mm[1],
-                  sample(mm + 120, 0) - sample(mm + 120 - y, 2 * third));
+                  height - (drop * away * away + span * span / 2) / (span * span));
         if (phase < duration) {
             EXPECT_EQ(first.state().action_phase, phase);
             EXPECT_EQ(first.state().support.kind, SupportKind::None);
@@ -382,16 +399,110 @@ void CheckLadder(BodyKind owner) {
         ladder.Tick({}, kAxisMax);
     EXPECT_EQ(ladder.state().position_mm[1], 408);
     ladder.Tick({}, kAxisMax);
-    EXPECT_EQ(ladder.state().position_mm[1], 409);
+    EXPECT_EQ(ladder.state().position_mm[1], 418);
     ladder.roof = true;
     ladder.Tick({}, kAxisMax);
     EXPECT_EQ(ladder.action->event(), TraversalEvent::ExitBlocked);
     EXPECT_EQ(ladder.state().position_mm[2], -230);
     EXPECT_EQ(ladder.state().action_id, 2U);
     ladder.roof = false;
-    ladder.Tick({}, kAxisMax);
+    for (int i = 0; i < 7; ++i)
+        ladder.Tick({}, kAxisMax);
     EXPECT_EQ(ladder.action->event(), TraversalEvent::Landed);
     EXPECT_EQ(ladder.state().position_mm[2], -570);
+}
+
+TEST(TraversalClearanceTrace, ExitSteps) {
+    for (const auto verb : {Traversal::Ladder, Traversal::Climb}) {
+        SCOPED_TRACE(static_cast<int>(verb));
+        const bool ladder = verb == Traversal::Ladder;
+        Course course(ladder ? 400 : 1200);
+        if (ladder)
+            course.tag = TraversalTag::Ladder;
+        course.Tick({Request(verb)}, kAxisMax);
+        const int rise_ticks = ladder ? 10 : 25;
+        for (int tick = 1; tick < rise_ticks; ++tick)
+            course.Tick({}, kAxisMax);
+        ASSERT_EQ(course.state().position_mm[2], ladder ? -230 : 0);
+        const int crossing_ticks = ladder ? 7 : 12;
+        for (int i = 1; i <= crossing_ticks; ++i) {
+            SCOPED_TRACE(i);
+            const auto before = course.state().position_mm;
+            course.Restore();
+            course.Tick({}, kAxisMax, i == 2);
+            const auto& after = course.state().position_mm;
+            const Vec3i step{after[0] - before[0], after[1] - before[1], after[2] - before[2]};
+            EXPECT_LT(step.z, 0);
+            EXPECT_LE(Dot(step, step), 50 * 50);
+            EXPECT_EQ(course.action->event(),
+                      i == crossing_ticks ? TraversalEvent::Landed : TraversalEvent::Following);
+            if (!course.state().action_id)
+                break;
+        }
+        EXPECT_EQ(course.state().position_mm[2], -570);
+        EXPECT_EQ(course.state().position_mm[1], course.height + 8);
+        EXPECT_EQ(course.state().support.support_id, course.action->admission().support);
+        EXPECT_EQ(course.state().action_id, 0U);
+    }
+}
+
+TEST(TraversalClearanceTrace, MidExit) {
+    Course ladder(400);
+    ladder.tag = TraversalTag::Ladder;
+    ladder.Tick({Request(Traversal::Ladder)}, kAxisMax);
+    for (int i = 1; i < 13; ++i)
+        ladder.Tick({}, kAxisMax);
+    ASSERT_EQ(ladder.state().position_mm[2], -376);
+    ladder.roof = true;
+    ladder.Tick({}, kAxisMax);
+    EXPECT_EQ(ladder.action->event(), TraversalEvent::ExitBlocked);
+    EXPECT_EQ(ladder.state().position_mm[2], -376);
+    ladder.roof = false;
+    ladder.Tick();
+    EXPECT_EQ(ladder.state().position_mm[2], -376);
+    for (int tick = 0; tick < 3; ++tick) {
+        const auto before = ladder.state().position_mm[2];
+        ladder.Tick({}, -kAxisMax);
+        EXPECT_LE(ladder.state().position_mm[2] - before, 50);
+        EXPECT_EQ(ladder.state().position_mm[1], 418);
+    }
+    EXPECT_EQ(ladder.state().position_mm[2], -230);
+    ladder.Tick({}, -kAxisMax);
+    EXPECT_LT(ladder.state().position_mm[1], 418);
+}
+
+TEST(TraversalClearanceTrace, Arc) {
+    for (const auto verb : {Traversal::Vault, Traversal::Mantle}) {
+        const bool vault = verb == Traversal::Vault;
+        const int height = vault ? 800 : 1200;
+        const int apex = vault ? 7 : 13;
+        const int ticks = vault ? 12 : 21;
+        Course back(height);
+        Course front(height, BodyKind::Avatar, true, true, 0, 1);
+        for (int i = 1; i <= ticks; ++i) {
+            SCOPED_TRACE(i);
+            const auto prior = back.state().position_mm;
+            std::vector<BodyEdge> input;
+            if (i == 1)
+                input.push_back(Request(verb));
+            back.Tick(input);
+            front.Tick(input);
+            const auto& feet = back.state().position_mm;
+            EXPECT_EQ(front.state().position_mm[2], -feet[2]);
+            EXPECT_EQ(front.state().position_mm[1], feet[1]);
+            EXPECT_LT(feet[2], prior[2]);
+            if (i <= apex) {
+                EXPECT_GT(feet[1], prior[1]);
+            } else {
+                EXPECT_LT(feet[1], prior[1]);
+            }
+            if (i == apex) {
+                EXPECT_EQ(feet[1], height + 120);
+            }
+        }
+        EXPECT_EQ(front.action->event(), TraversalEvent::Landed);
+        EXPECT_EQ(back.action->event(), TraversalEvent::Landed);
+    }
 }
 
 TEST(TraversalClearanceTrace, Path) {
@@ -495,30 +606,28 @@ TEST(TraversalClearanceTrace, MovingAndBlocked) {
     interrupted.Tick();
     EXPECT_EQ(interrupted.action->event(), TraversalEvent::Cancelled);
     EXPECT_EQ(interrupted.state().action_id, 0U);
+}
 
-    // A 10 mm barrier enters during the first across step. Removing it
-    // cannot add the dropped travel to the next nominal step.
+TEST(TraversalClearanceTrace, BlockedVault) {
+    // A 10 mm barrier occupies the corridor only on tick five.
     Course blocked(800);
     blocked.Tick({Request(Traversal::Vault)});
     for (int i = 1; i < 4; ++i)
         blocked.Tick();
     blocked.wall = true;
-    blocked.Tick();
+    blocked.Tick({}, 0, true);
     const auto stopped = blocked.state().position_mm[2];
-    EXPECT_GT(stopped, -140);
-    EXPECT_LT(stopped, -100);
+    EXPECT_EQ(stopped, -127);
+    EXPECT_EQ(blocked.action->event(), TraversalEvent::Falling);
+    EXPECT_EQ(blocked.state().action_id, 0U);
+    EXPECT_EQ(blocked.state().velocity_mm_s, (std::array<std::int32_t, 3>{}));
     blocked.wall = false;
     blocked.Restore();
-    blocked.Tick();
-    EXPECT_EQ(blocked.state().position_mm[2] - stopped, -192);
-    blocked.Tick();
-    blocked.Tick();
-    // Compare at the end of crossing. The later descent can be deflected
-    // by the rail, independently of the dropped root motion.
-    EXPECT_EQ(blocked.state().position_mm[2], stopped - 577);
-    for (int i = 8; i < 12; ++i)
+    for (int i = 6; i <= 12; ++i) {
         blocked.Tick();
-    EXPECT_EQ(blocked.action->event(), TraversalEvent::Falling);
+        EXPECT_EQ(blocked.state().position_mm[2], stopped);
+        EXPECT_EQ(blocked.state().velocity_mm_s[1], -327 * (i - 5));
+    }
     EXPECT_EQ(blocked.state().support.kind, SupportKind::None);
     EXPECT_EQ(blocked.debit, 800);
 }

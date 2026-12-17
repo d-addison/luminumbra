@@ -20,6 +20,7 @@ struct ApproachCourse {
 
     explicit ApproachCourse(bool far = true) {
         state.key = {BodyKind::Avatar, 17, 1};
+        state.yaw = kYawUnitsPerTurn / 2;
         state.stamina = 10000;
         state.support.kind = SupportKind::Rigid;
         profile.physical = {1800, 150, 350, 80000, kMediumGround, {1}};
@@ -51,7 +52,8 @@ struct ApproachCourse {
 
     void Ledge(int height, int distance = 400, int x = 0, std::uint32_t id = 2) {
         const int depth = height > 1000 ? 300 : 100;
-        Box(id, {x, height - 200, -distance - depth}, {180, 200, depth});
+        const int center = distance < 0 ? -distance + depth : -distance - depth;
+        Box(id, {x, height - 200, center}, {180, 200, depth});
         descriptors.push_back({detail::SolidId({id, 1, 0}, 2), TraversalTag::Ledge});
     }
 
@@ -74,7 +76,8 @@ void CheckDebits() {
     cost.Select(Traversal::Vault);
     const auto funded = cost.Query();
     EXPECT_EQ(funded.debit, 800);
-    EXPECT_EQ(cost.budget.casts, (WorkCounter{5, 5, 0, 5}));
+    // One hand cast, one endpoint pose and all twelve swept chords.
+    EXPECT_EQ(cost.budget.casts, (WorkCounter{14, 14, 0, 14}));
     EXPECT_EQ(cost.budget.probes, (WorkCounter{2, 2, 0, 2}));
     cost.state.stamina = 799;
     EXPECT_EQ(cost.Query().reason, RouteReason::Stamina);
@@ -96,6 +99,58 @@ void CheckDebits() {
     EXPECT_EQ(jump.debit, 300);
     cost.view.limits.jump_enabled = false;
     EXPECT_EQ(cost.Query().reason, RouteReason::Disabled);
+}
+
+TEST(TraversalClearanceTrace, Facing) {
+    for (const int sign : {-1, 1}) {
+        for (const int box_yaw : {0, kYawUnitsPerTurn / 2}) {
+            SCOPED_TRACE(testing::Message() << "direction " << sign << " box yaw " << box_yaw);
+            ApproachCourse course;
+            course.Ledge(800, -sign * 400);
+            course.scene.items[1].yaw = box_yaw;
+            course.edge.target = TraversalKey(course.descriptors.front().id);
+            course.state.yaw = sign > 0 ? 0 : kYawUnitsPerTurn / 2;
+            const auto forward = course.Query();
+            EXPECT_EQ(forward.reason, RouteReason::None);
+            EXPECT_EQ(forward.landing, (Vec3i{0, 8, sign * 770}));
+            EXPECT_EQ(forward.debit, 800);
+
+            course.state.yaw = sign > 0 ? kYawUnitsPerTurn / 2 : 0;
+            const auto behind = course.Query();
+            EXPECT_EQ(behind.reason, RouteReason::Reach);
+            EXPECT_EQ(behind.debit, 0);
+            course.state.yaw = kYawUnitsPerTurn / 4;
+            EXPECT_EQ(course.Query().reason, RouteReason::Reach);
+        }
+    }
+    // A closer rear descriptor must not hide the legal forward choice.
+    ApproachCourse choice;
+    choice.state.yaw = 0;
+    choice.Ledge(800, 350);
+    choice.Ledge(800, -400, 0, 3);
+    EXPECT_EQ(choice.Query().target.id, 3ULL << 32);
+    std::reverse(choice.descriptors.begin(), choice.descriptors.end());
+    EXPECT_EQ(choice.Query().target.id, 3ULL << 32);
+
+    ApproachCourse east;
+    east.state.yaw = kYawUnitsPerTurn / 4;
+    east.Box(2, {500, 600, 0}, {180, 200, 100});
+    east.scene.items[1].yaw = kYawUnitsPerTurn / 4;
+    east.descriptors.push_back({detail::SolidId({2, 1, 0}, 2), TraversalTag::Ledge});
+    EXPECT_EQ(east.Query().landing, (Vec3i{770, 8, 0}));
+    east.state.yaw = 3 * kYawUnitsPerTurn / 4;
+    EXPECT_EQ(east.Query().reason, RouteReason::Reach);
+}
+
+TEST(TraversalClearanceTrace, ArcClearance) {
+    // The toe catches this shelf on the way up. Both the old vertical
+    // lift and the hand probe at 800 mm pass clear of it.
+    ApproachCourse course;
+    course.Ledge(800);
+    course.Box(3, {0, 725, -170}, {180, 20, 5});
+    const auto blocked = course.Query();
+    EXPECT_EQ(blocked.reason, RouteReason::Clearance);
+    EXPECT_EQ(blocked.debit, 0);
 }
 
 TEST(TraversalClearanceTrace, Entry) {

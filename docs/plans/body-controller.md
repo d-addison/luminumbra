@@ -429,12 +429,36 @@ vault, mantle, ladder and climb respectively. A release detaches from
 a climb or ladder. Module verb 6 addresses the starting sequence to
 cancel an active action. Core cancel still addresses queued presses.
 
-The generated paths divide ascent, crossing and descent into equal
-thirds and clear the top by 120 mm. The fixture uses the local +Z face
-of the tagged sweep box, a 20 mm hand probe and a 20 mm margin beyond
-the body radius for rail alignment and landing. A ledge supplies the
-explicit climb hold. The rail exit crosses one millimetre above the
-sweep contact gap so the shared support cast can settle the body.
+On entry the grip must lie strictly ahead of the body (+Z at zero yaw)
+and the feet must be outside the approach face. A rear or side grip
+refuses an explicit request with `Reach`. Contextual selection continues
+to the next candidate. A ledge tags the top of the box, so use the local
+Z rim facing the approach and keep the body heading through the crossing.
+A ladder still requires its tagged local +Z face. A ledge also supplies
+the explicit climb hold. The fixture uses a 20 mm hand probe and a 20 mm
+margin beyond the body radius for rail alignment and landing.
+
+Vault and mantle feet follow two parabolic segments meeting with zero
+vertical speed 120 mm above the top, at tick 7 of 12 and 13 of 21
+respectively. On each side, multiply the drop to that endpoint by the
+squared fraction of the interval measured from the apex. Round the drop
+to millimetres. For elapsed fraction `t` of the whole action, horizontal
+progress is `t² / (t² + (1-t)²)` for a mantle and
+`(t + 63 t² / (t² + 5 (1-t)⁵)) / 64` for a vault. The latter moves
+past the far rim before the steep descent. Pin these fractions to the
+nearest ten-thousandth at tick boundaries, then round cumulative local
+displacement to millimetres. Admission sweeps each segment in the frozen
+frame. Including hand and endpoint checks, one candidate needs 14 casts
+for a vault or 23 for a mantle. The feature requires a budget of at least
+23 casts within the shared 64. A clipped root step ends the action at the
+achieved pose, cancelling before commitment and falling afterwards without
+repaying lost travel.
+
+Climb and ladder exits cross 18 mm above the top to avoid early support
+snap. Recheck the remaining corridor and endpoint each tick. Limit each
+exit displacement to 50 mm, including the final descent to 9 mm and the
+last millimetre settled by the shared support cast. The fixture's 340 mm
+ladder crossing takes seven ticks and its 570 mm climb exit takes twelve.
 These fixture parameters require review before live selection.
 
 ### Manual posture and traversal
