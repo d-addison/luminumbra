@@ -8116,7 +8116,9 @@ TEST(RenderSmokeTest, RenderFrameworkContractsEmitArtifacts) {
     EXPECT_NE(source.find("u_caustics_texture"), std::string::npos);
     EXPECT_NE(source.find("u_normal_map"), std::string::npos);
     EXPECT_NE(source.find("u_flow_map"), std::string::npos);
-    EXPECT_NE(source.find("u_foam_texture"), std::string::npos);
+    // Shoreline foam is procedural (flow map B channel); the old foam texture slot
+    // must not come back.
+    EXPECT_EQ(source.find("u_foam_texture"), std::string::npos);
     EXPECT_NE(source.find("u_underwater_texture"), std::string::npos);
     // triplanar terrain albedo + normal mapping moved from the lighting
     // pass into the G-buffer pass (the textured albedo and normal-mapped normal
