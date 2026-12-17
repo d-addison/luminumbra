@@ -17,8 +17,11 @@
 #include <cgltf.h>
 
 namespace Luminumbra::TestSupport {
-Client::App::PartSounds audioBindings;
+Client::App::PartSounds& AudioBindings() {
+    static Client::App::PartSounds bindings;
+    return bindings;
 }
+} // namespace Luminumbra::TestSupport
 
 namespace {
 namespace fs = std::filesystem;
@@ -847,7 +850,7 @@ TEST_F(SplitKitTest, PropsAreExemptFromBiomeBindingAndCannotBeBound) {
 } // namespace
 
 int main(int argc, char** argv) {
-    using Luminumbra::TestSupport::audioBindings;
+    auto& audioBindings = Luminumbra::TestSupport::AudioBindings();
     testing::InitGoogleTest(&argc, argv);
     if (argc > 1 && std::string_view(argv[1]) == "--admit") {
         if (argc != 4 && argc != 6) {

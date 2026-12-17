@@ -22,13 +22,12 @@
 
 namespace Luminumbra::TestSupport {
 // Populated by the checker after joining the actual candidate snapshot.
-extern Client::App::PartSounds audioBindings;
+Client::App::PartSounds& AudioBindings();
 } // namespace Luminumbra::TestSupport
 
 namespace {
 using namespace Luminumbra;
 using namespace Luminumbra::Client;
-using TestSupport::audioBindings;
 namespace fs = std::filesystem;
 const fs::path root = LUMINUMBRA_SOURCE_ROOT;
 constexpr ma_uint32 frames = 480;
@@ -111,7 +110,7 @@ protected:
     }
 
     void SetUp() override {
-        for (const auto& [name, sound] : audioBindings) {
+        for (const auto& [name, sound] : TestSupport::AudioBindings()) {
             if (sound.acousticClass == App::AcousticClass::Contact)
                 contact = &sound;
             else if (!foliage || sound.lodCount > foliage->lodCount)
@@ -242,7 +241,8 @@ TEST_F(PartAudio, WetnessAtFixedRoughness) {
     const auto registry = nlohmann::json::parse(materials);
     std::ifstream mappings(root / "data/common/atlas_content.json");
     const auto mapping = nlohmann::json::parse(mappings);
-    const auto& stone = audioBindings.at(mapping.at("surface").at("Stone").get<std::string>());
+    const auto& stone =
+        TestSupport::AudioBindings().at(mapping.at("surface").at("Stone").get<std::string>());
     const auto& entries = registry.at("materials");
     const auto material = std::find_if(entries.begin(), entries.end(), [](const auto& entry) {
         return entry.at("name") == "Stone";
@@ -292,7 +292,7 @@ TEST_F(PartAudio, AbsentOptionalRecordingsStaySilent) {
     fs::copy_file(
         root / "data/audio/sfx_main.bank.json", bank.Path(), fs::copy_options::overwrite_existing);
     ASSERT_TRUE(manager.LoadBank(bank.Path().filename().string()));
-    for (const auto& [id, part] : audioBindings)
+    for (const auto& [id, part] : TestSupport::AudioBindings())
         EXPECT_EQ(manager.PlayPart(part, 1, 0, {}, 0), 0u) << id;
     EXPECT_EQ(manager.SpatialSources().logical, 0u);
     EXPECT_EQ(Mix(), Stereo{});
