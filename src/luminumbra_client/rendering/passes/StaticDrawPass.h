@@ -1,5 +1,6 @@
 #pragma once
 
+#include "../rhi/StaticDraw.h"
 #include "PassDepthState.h"
 
 #include <cstddef>
@@ -16,6 +17,7 @@ struct StaticDrawStats {
     std::size_t draws = 0, indices = 0;
     std::size_t uploaded_meshes = 0, uploaded_textures = 0;
     std::size_t updated_instances = 0;
+    Rhi::StaticGlass glass; // Prepared here, submitted after lighting by GlassOitPass.
 };
 
 struct StaticCallerState {

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "GraphicsDevice.h"
+#include "StaticDraw.h"
 
 #include <array>
 #include <memory>
@@ -71,6 +72,7 @@ struct GlassAccum {
     Vec3 camera;
     // Only a diagnostic capture needs the source paths for a variant.
     Shader* diagnostic_source = nullptr;
+    StaticGlass meshes{};
 };
 
 struct GlassResolve {
@@ -80,6 +82,7 @@ struct GlassResolve {
     GeometryHandle quad;
     Extent extent;
     ProgramHandle program;
+    bool preserve_alpha = false;
 };
 } // namespace Rhi
 } // namespace Luminumbra::Rendering

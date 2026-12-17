@@ -124,23 +124,22 @@ StaticDrawStats StaticDrawPass::Render(const RenderView& view,
     StaticDrawStats stats;
     if (impl.previous != snapshot)
         stats.updated_instances = impl.prepare(*snapshot);
-    auto* capture = GBufferDiagnosticCapture::Current();
-    if (capture && !capture->deferred_attached()) {
-        capture = nullptr;
-    }
-    Shader* selected_shader = &impl.shader;
-    if (capture) {
-        selected_shader = capture->variant(selected_shader, false);
-    }
-    auto& shader = *selected_shader;
-    std::string mesh_key;
-    const auto write_identity = [&](const StaticDraw& draw) {
+    // Both submissions identify the same immutable mesh. Forward draws use
+    // the diagnostic program already bound by the glass pass.
+    static const auto write_identity = [](const StaticDraw& draw,
+                                          GBufferDiagnosticCapture* capture,
+                                          Shader* shader,
+                                          std::string& mesh_key) {
         if (capture) {
             const auto& identity = draw.mesh->identity;
             constexpr std::string_view mesh_prefix = "authored/";
             // Hex encoding is injective and bounded by the 1,024-byte registry key.
             if (identity.empty() || identity.size() > (1024 - mesh_prefix.size()) / 2) {
-                capture->unsupported("authored_static_surface");
+                if (shader)
+                    capture->unsupported("authored_static_surface");
+                else
+                    capture->unsupported(
+                        "authored_glass", 0, DiagnosticOwnership::Live, DiagnosticPass::Forward);
                 capture->clear_current_identity();
             } else {
                 mesh_key.assign(mesh_prefix);
@@ -151,28 +150,53 @@ StaticDrawStats StaticDrawPass::Render(const RenderView& view,
                     mesh_key += digits[byte >> 4];
                     mesh_key += digits[byte & 15];
                 }
-                capture->write(shader,
-                               {.mesh_path = {},
-                                .shader_variant = "static_asset",
-                                .chunk = {},
-                                .lod = 0,
-                                .ownership = DiagnosticOwnership::Live,
-                                .pass = DiagnosticPass::GBuffer,
-                                .provenance = DiagnosticProvenance::Mesh,
-                                .generated_mesh = mesh_key});
+                if (shader)
+                    capture->write(*shader,
+                                   {.mesh_path = {},
+                                    .shader_variant = "static_asset",
+                                    .chunk = {},
+                                    .lod = 0,
+                                    .ownership = DiagnosticOwnership::Live,
+                                    .pass = DiagnosticPass::GBuffer,
+                                    .provenance = DiagnosticProvenance::Mesh,
+                                    .generated_mesh = mesh_key});
+                else
+                    capture->write_current({.mesh_path = {},
+                                            .shader_variant = "glass_oit",
+                                            .pass = DiagnosticPass::Forward,
+                                            .provenance = DiagnosticProvenance::Mesh,
+                                            .generated_mesh = mesh_key});
             }
         }
     };
+    auto* capture = GBufferDiagnosticCapture::Current();
+    if (capture && !capture->deferred_attached()) {
+        capture = nullptr;
+    }
+    Shader* selected_shader = &impl.shader;
+    if (capture) {
+        selected_shader = capture->variant(selected_shader, false);
+    }
+    std::string mesh_key;
+    const auto write_deferred = [&](const StaticDraw& draw) {
+        write_identity(draw, capture, selected_shader, mesh_key);
+    };
     const Rhi::StaticBatch batch{impl.resources,
-                                 shader.handle(),
+                                 selected_shader->handle(),
                                  selected_shader != &impl.shader,
                                  view,
                                  target,
                                  caller,
                                  snapshot,
-                                 Rhi::StaticIdentity(write_identity),
+                                 Rhi::StaticIdentity(write_deferred),
                                  stats};
     Require(Rhi::current_device().graphics().draw_static(batch), "Invalid static draw bindings");
+    if (stats.glass) {
+        stats.glass.write_identity = [](const StaticDraw& draw) {
+            std::string key;
+            write_identity(draw, GBufferDiagnosticCapture::Current(), nullptr, key);
+        };
+    }
     if (impl.previous != snapshot) {
         impl.previous = std::move(snapshot);
         impl.previous_keys.swap(impl.keys);
