@@ -13,8 +13,26 @@ Joint transforms determine skinned placement; glTF mesh-node transforms do not.
 The skeleton contains every joint ancestor, including non-joint armature and
 helper nodes, in parent-before-child order. Vertex influences and inverse binds
 are remapped together. Ancestors can carry animation tracks. The combined palette
-must fit 256 transforms, and vertices must fit four influences. Extra influence
-sets require an explicit reduction before import.
+must form one tree of at most 256 transforms. A declared glTF skeleton must
+contain every joint. Supply exactly one dense, unnormalized float MAT4 inverse
+bind per skin joint. The importer and LMS2 reader require finite affine matrices
+whose absolute linear determinant exceeds `1e-12` times the product of the three
+column lengths. Non-joint helpers receive identity inverse binds.
+
+Supply consecutive pairs of `JOINTS_n` and `WEIGHTS_n` starting at zero.
+Indices must be unsigned bytes or unsigned shorts in range, even in zero-weight
+lanes. Weights may be floats or normalized unsigned bytes or shorts. The importer
+rejects negative or nonfinite weights and repeated positive weights for one
+joint, including in discarded lanes. A single set keeps its lane order.
+With multiple sets, the importer keeps the four largest weights in descending
+order, breaking ties by lower set number and then lower lane. The separate
+Blender export profile in `tools/blender/validate_glb.py` still requires one set.
+
+The retained sum must be positive and fit a float. The importer divides by that
+sum and distributes 255 units by largest remainder, breaking ties by output
+lane. The stored bytes sum to exactly 255. Decoding them as fractions of 255
+gives a unit sum within `1e-6` in float arithmetic, with less than `1/255`
+absolute quantization error per retained weight.
 
 Matrix-form bind nodes are decomposed into translation, rotation and signed
 scale. Nonfinite or singular transforms, joint shear, duplicate joint identities,
@@ -72,10 +90,19 @@ their existing arithmetic. Animation sampling keeps contraction disabled.
 Times must be finite, nonnegative and strictly increasing; values must be finite.
 Version 2 rotation keys must have unit length (squared-norm tolerance `0.001`);
 legacy version 1 retains its nonzero-key requirement.
-Import currently accepts dense float accessors. Morph
-channels and tracks outside the compiled skeleton are refused. Clip names use
+Import requires densely packed float accessors backed by aligned buffer views
+for times and values. The importer refuses morph channels and tracks outside
+the compiled skeleton. Clip names use
 portable ASCII letters, digits, spaces, dots, underscores and hyphens, with no
 trailing dots/spaces or case-insensitive duplicates.
+
+The generated rig tests compare sampled local poses and skinning palettes to
+a double-precision glTF reference with absolute component tolerance `2e-4`.
+The mixed clip fixture samples five frames half a second apart, starting at
+zero. For each joint in palette order it rounds local translation, XYZW rotation
+and scale to thousandths (ties away from zero) and hashes each signed 64-bit
+integer least significant byte first with FNV-1a. This qualification checksum
+leaves the runtime's exact-bit pose checksum unchanged.
 
 The importer validates all clips before opening any mesh or clip output. The
 readers validate file sizes before allocating from counts and leave the caller's

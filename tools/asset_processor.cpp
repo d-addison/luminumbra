@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <array>
+#include <bitset>
 #include <cctype>
 #include <cfloat>
 #include <cmath>
@@ -66,25 +67,16 @@ using luminumbra::animation::Lms2Header;
 using luminumbra::animation::Lms2Joint;
 using luminumbra::animation::SkinnedVertexData;
 
-// Deterministic largest-remainder quantization of float weights to u8 so the
-// four quantized weights sum to exactly 255. Ties broken by lower lane index.
-void QuantizeWeights(const float weights[4], uint8_t out[4]) {
-    float total = weights[0] + weights[1] + weights[2] + weights[3];
-    if (total <= 0.0f) {
-        out[0] = 255;
-        out[1] = 0;
-        out[2] = 0;
-        out[3] = 0;
-        return;
-    }
-
+// Use a common denominator for all four remainders. Subtracting independently
+// rounded fractions would break ties (for example, weights 1, 1, 3, 4).
+void QuantizeWeights(const double weights[4], double total, uint8_t out[4]) {
     int quantized[4];
-    float remainders[4];
+    double remainders[4];
     int sum = 0;
     for (int i = 0; i < 4; ++i) {
-        const float scaled = (weights[i] / total) * 255.0f;
-        quantized[i] = static_cast<int>(scaled);
-        remainders[i] = scaled - static_cast<float>(quantized[i]);
+        const double numerator = weights[i] * 255;
+        quantized[i] = static_cast<int>(numerator / total);
+        remainders[i] = numerator - quantized[i] * total;
         sum += quantized[i];
     }
 
@@ -378,6 +370,23 @@ bool AppendStaticPrimitive(const cgltf_primitive& primitive,
     return true;
 }
 
+// cgltf decodes an absent view as zeroes and permits overlapping strides.
+// Require real, aligned storage before allocating tracks or reading skin data.
+bool DenseSkinAccessor(const cgltf_accessor* accessor, bool vertex = false) {
+    if (!accessor || accessor->is_sparse || !accessor->buffer_view || !accessor->count)
+        return false;
+    const auto& view = *accessor->buffer_view;
+    const size_t width = cgltf_calc_size(accessor->type, accessor->component_type);
+    const size_t alignment = cgltf_component_size(accessor->component_type);
+    if (!view.buffer || !view.buffer->data || view.offset > view.buffer->size ||
+        view.size > view.buffer->size - view.offset || accessor->offset > view.size ||
+        width > view.size - accessor->offset || !alignment || !width ||
+        accessor->offset % alignment || view.offset % alignment || accessor->stride < width ||
+        (vertex ? accessor->stride % 4 != 0 || accessor->stride > 252 : view.stride != 0))
+        return false;
+    return accessor->count - 1 <= (view.size - accessor->offset - width) / accessor->stride;
+}
+
 struct PreparedClip {
     std::string path;
     luminumbra::animation::AnimClipAsset asset;
@@ -479,7 +488,7 @@ bool PrepareAnimationClips(const cgltf_data* data,
             const auto* input = channel.sampler->input;
             const auto* output = channel.sampler->output;
             const size_t factor = track.interpolation == AnimInterpolation::CubicSpline ? 3 : 1;
-            if (!input || !output || input->is_sparse || output->is_sparse || input->count == 0 ||
+            if (!DenseSkinAccessor(input) || !DenseSkinAccessor(output) ||
                 input->count > UINT32_MAX || input->type != cgltf_type_scalar ||
                 input->component_type != cgltf_component_type_r_32f || input->normalized ||
                 output->type != (header.componentCount == 4 ? cgltf_type_vec4 : cgltf_type_vec3) ||
@@ -662,9 +671,9 @@ bool ImportSkeleton(const cgltf_data* data,
     if (skin->joints_count == 0 || skin->joints_count > kMaxJointsPerSkeleton)
         return ImportError("skin.limit", "Export between 1 and 256 joints per skin.");
     const auto* inverse = skin->inverse_bind_matrices;
-    if (inverse && (inverse->type != cgltf_type_mat4 ||
-                    inverse->component_type != cgltf_component_type_r_32f || inverse->normalized ||
-                    inverse->count < skin->joints_count || inverse->is_sparse))
+    if (!DenseSkinAccessor(inverse) || inverse->type != cgltf_type_mat4 ||
+        inverse->component_type != cgltf_component_type_r_32f || inverse->normalized ||
+        inverse->count != skin->joints_count)
         return ImportError(
             "skin.inverse_bind",
             "Supply a dense, non-normalized float MAT4 inverse bind for every joint.");
@@ -680,8 +689,13 @@ bool ImportSkeleton(const cgltf_data* data,
     for (size_t j = 0; j < skin->joints_count; ++j) {
         std::vector<const cgltf_node*> chain;
         const auto* root = skin->joints[j];
-        while (root->parent)
+        bool includesSkeleton = !skin->skeleton;
+        while (root->parent) {
+            includesSkeleton |= root == skin->skeleton;
             root = root->parent;
+        }
+        if (!includesSkeleton && root != skin->skeleton)
+            return ImportError("skin.hierarchy", "The declared skeleton must contain every joint.");
         if (commonRoot && commonRoot != root)
             return ImportError("skin.hierarchy", "Skin joints must share a scene root.");
         commonRoot = root;
@@ -709,13 +723,11 @@ bool ImportSkeleton(const cgltf_data* data,
             if (!JointLocalPose(node, joint))
                 return false;
             const auto source = original.find(node);
-            if (source != original.end() && inverse) {
-                ImportMatrix matrix;
-                if (!cgltf_accessor_read_float(inverse, source->second, matrix.data(), 16) ||
-                    !FiniteAffine(matrix) || StaticTransform(matrix).IsSingular())
+            if (source != original.end()) {
+                if (!cgltf_accessor_read_float(inverse, source->second, joint.inverseBind, 16) ||
+                    !luminumbra::animation::ValidInverseBind(joint.inverseBind))
                     return ImportError("skin.inverse_bind",
                                        "Inverse binds must be finite, affine and nonsingular.");
-                std::copy(matrix.begin(), matrix.end(), joint.inverseBind);
             }
             ImportMatrix global;
             cgltf_node_transform_world(node, global.data());
@@ -1045,6 +1057,103 @@ bool PublishRigGeneration(const std::string& input_path,
     return true;
 }
 
+struct InfluenceSet {
+    const cgltf_accessor* joints = nullptr;
+    const cgltf_accessor* weights = nullptr;
+};
+
+bool CollectInfluences(const cgltf_primitive& primitive, std::vector<InfluenceSet>& sets) {
+    for (size_t a = 0; a < primitive.attributes_count; ++a) {
+        const auto& attribute = primitive.attributes[a];
+        const bool joints = attribute.type == cgltf_attribute_type_joints;
+        if (!joints && attribute.type != cgltf_attribute_type_weights)
+            continue;
+        // cgltf parses the suffix with atoi. Require a canonical semantic and
+        // bound storage by the number of attributes, never an unchecked suffix.
+        const auto index = static_cast<size_t>(attribute.index);
+        if (index >= primitive.attributes_count ||
+            (joints ? "JOINTS_" : "WEIGHTS_") + std::to_string(index) != attribute.name)
+            return ImportError("skin.influences", "Use consecutive skin sets starting at zero.");
+        if (sets.size() <= index)
+            sets.resize(index + 1);
+        auto& slot = joints ? sets[index].joints : sets[index].weights;
+        if (slot)
+            return ImportError("skin.influences", "Supply each skin attribute only once.");
+        slot = attribute.data;
+    }
+    if (sets.empty())
+        return ImportError("skin.attributes", "Supply JOINTS_0 and WEIGHTS_0.");
+    const auto unsignedLanes = [](const cgltf_accessor* accessor) {
+        return accessor->component_type == cgltf_component_type_r_8u ||
+               accessor->component_type == cgltf_component_type_r_16u;
+    };
+    for (const auto& [joints, weights] : sets) {
+        if (!DenseSkinAccessor(joints, true) || !DenseSkinAccessor(weights, true) ||
+            joints->type != cgltf_type_vec4 || weights->type != cgltf_type_vec4 ||
+            joints->normalized || !unsignedLanes(joints) ||
+            !(weights->normalized ? unsignedLanes(weights)
+                                  : weights->component_type == cgltf_component_type_r_32f))
+            return ImportError(
+                "skin.attributes",
+                "Supply paired dense VEC4 joint indices and float or normalized weights.");
+    }
+    return true;
+}
+
+bool ReadInfluences(const std::vector<InfluenceSet>& sets,
+                    size_t vertexIndex,
+                    const std::vector<uint8_t>& remap,
+                    SkinnedVertexData& vertex) {
+    std::bitset<kMaxJointsPerSkeleton> seen;
+    double kept[4]{};
+    for (const auto& [joints, weights] : sets) {
+        cgltf_uint indices[4]{};
+        float values[4]{};
+        if (!cgltf_accessor_read_uint(joints, vertexIndex, indices, 4) ||
+            !cgltf_accessor_read_float(weights, vertexIndex, values, 4))
+            return ImportError("skin.accessor", "Cannot decode the skin's vertex attributes.");
+        for (size_t lane = 0; lane < 4; ++lane) {
+            const auto index = indices[lane];
+            if (index >= remap.size() || !std::isfinite(values[lane]) || values[lane] < 0)
+                return ImportError(
+                    "skin.weights",
+                    "Weights must be finite and nonnegative with valid joint indices.");
+            if (values[lane] > 0) {
+                if (seen.test(index))
+                    return ImportError(sets.size() == 1 ? "skin.weights" : "skin.influences",
+                                       "Merge duplicate nonzero influences before export.");
+                seen.set(index);
+            }
+            // Recover exact integer ratios after cgltf's float conversion.
+            // Both UNORM8 and UNORM16 have an integral numerator over 65535.
+            const double scaled = double(values[lane]) * 65535;
+            const double weight = weights->normalized ? std::round(scaled) : scaled;
+            // Preserve the original lane layout for a single set. For multiple
+            // sets, a strict comparison keeps earlier set/lane pairs on ties.
+            size_t slot = lane;
+            if (sets.size() > 1) {
+                slot = 4;
+                while (slot > 0 && weight > kept[slot - 1]) {
+                    if (slot < 4) {
+                        kept[slot] = kept[slot - 1];
+                        vertex.joints[slot] = vertex.joints[slot - 1];
+                    }
+                    --slot;
+                }
+                if (slot == 4)
+                    continue;
+            }
+            kept[slot] = weight;
+            vertex.joints[slot] = remap[index];
+        }
+    }
+    const double total = kept[0] + kept[1] + kept[2] + kept[3];
+    if (total == 0 || total > double(FLT_MAX) * 65535)
+        return ImportError("skin.weights", "Provide a positive, representable weight sum.");
+    QuantizeWeights(kept, total, vertex.weights);
+    return true;
+}
+
 // Skinned (.lmesh v2 / LMS2) path: preserves joints/weights through the
 // meshoptimizer remap and writes the skeleton block plus sibling.lanim clips.
 bool process_skinned_gltf(cgltf_data* data,
@@ -1092,34 +1201,9 @@ bool process_skinned_gltf(cgltf_data* data,
             continue;
         for (size_t p = 0; p < node->mesh->primitives_count; ++p) {
             const auto& primitive = node->mesh->primitives[p];
-            const cgltf_accessor *jointAccessor = nullptr, *weightAccessor = nullptr;
-            for (size_t a = 0; a < primitive.attributes_count; ++a) {
-                const auto& attribute = primitive.attributes[a];
-                if (attribute.type == cgltf_attribute_type_joints ||
-                    attribute.type == cgltf_attribute_type_weights) {
-                    if (attribute.index != 0)
-                        return ImportError(
-                            "skin.influences",
-                            "Use an explicit reduction to four influences per vertex.");
-                    if (attribute.type == cgltf_attribute_type_joints)
-                        jointAccessor = attribute.data;
-                    else
-                        weightAccessor = attribute.data;
-                }
-            }
-            if (!jointAccessor || !weightAccessor || jointAccessor->is_sparse ||
-                weightAccessor->is_sparse || jointAccessor->type != cgltf_type_vec4 ||
-                weightAccessor->type != cgltf_type_vec4 || jointAccessor->normalized ||
-                (jointAccessor->component_type != cgltf_component_type_r_8u &&
-                 jointAccessor->component_type != cgltf_component_type_r_16u) ||
-                !((weightAccessor->component_type == cgltf_component_type_r_32f &&
-                   !weightAccessor->normalized) ||
-                  ((weightAccessor->component_type == cgltf_component_type_r_8u ||
-                    weightAccessor->component_type == cgltf_component_type_r_16u) &&
-                   weightAccessor->normalized)))
-                return ImportError(
-                    "skin.attributes",
-                    "Supply dense VEC4 joint indices and float or normalized weights.");
+            std::vector<InfluenceSet> influences;
+            if (!CollectInfluences(primitive, influences))
+                return false;
             std::vector<Vertex> geometry;
             std::vector<uint32_t> indices;
             // glTF skinning ignores the mesh node's transform; joint globals
@@ -1137,31 +1221,8 @@ bool process_skinned_gltf(cgltf_data* data,
                 std::copy_n(geometry[v].pos, 3, vertex.pos);
                 std::copy_n(geometry[v].norm, 3, vertex.norm);
                 std::copy_n(geometry[v].uv, 2, vertex.uv);
-                cgltf_uint indices4[4]{};
-                float weights[4]{};
-                if (!cgltf_accessor_read_uint(jointAccessor, v, indices4, 4) ||
-                    !cgltf_accessor_read_float(weightAccessor, v, weights, 4))
-                    return ImportError("skin.accessor",
-                                       "Cannot decode the skin's vertex attributes.");
-                double total = 0;
-                for (size_t lane = 0; lane < 4; ++lane) {
-                    if (indices4[lane] >= jointRemap.size() || !std::isfinite(weights[lane]) ||
-                        weights[lane] < 0)
-                        return ImportError(
-                            "skin.weights",
-                            "Weights must be finite and nonnegative with valid joint indices.");
-                    for (size_t previous = 0; previous < lane; ++previous)
-                        if (indices4[lane] == indices4[previous] && weights[lane] > 0 &&
-                            weights[previous] > 0)
-                            return ImportError("skin.weights",
-                                               "Merge duplicate nonzero influences before export.");
-                    total += weights[lane];
-                    vertex.joints[lane] = jointRemap[indices4[lane]];
-                }
-                if (total == 0 || total > FLT_MAX)
-                    return ImportError("skin.weights",
-                                       "Provide a positive, representable weight sum.");
-                QuantizeWeights(weights, vertex.weights);
+                if (!ReadInfluences(influences, v, jointRemap, vertex))
+                    return false;
                 master_raw_vertices.push_back(vertex);
             }
             for (const uint32_t index : indices)
