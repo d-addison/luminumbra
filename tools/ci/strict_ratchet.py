@@ -28,11 +28,14 @@ restricts the diff to commits, as CI does on a clean checkout.
 A header selection that the configure provenance cannot prove falls back, in
 changed_tus.select, to every unit. The ratchet does not follow that fallback: it
 analyzes the units whose dependency scan includes a changed input, which is what
-it documents. Above --max-pairs, the ratchet samples up to --max-pairs in path
+it documents. In CI --shard-output emits an Actions matrix for oversized
+selections. Each --shard worker analyzes its entire list in one compiler's
+database. No deferral record excuses pairs in this mode. Without a matrix,
+above --max-pairs the local ratchet samples up to --max-pairs in path
 then compiler order, sized to the time left after selection. A clean sample
 still exits 4 (deferred) without an applicable override.
 
-Commit one tools/ci/strict_ratchet_deferrals/<slug>.json per review. The ratchet
+Local reviews use tools/ci/strict_ratchet_deferrals/<slug>.json. The ratchet
 validates all records, including the legacy single file, but only uses those
 added or modified in the selected diff. An exact schema 1 SHA-256 fingerprint
 accepts a deferral after the full bounded sample passes. Otherwise, for
@@ -659,6 +662,48 @@ def stale_selection_candidates(lines: list[str], added: set[str], removed: set[s
     return candidates
 
 
+def write_matrix(path: Path, root: Path, units: list[tuple[str, dict]], limit: int) -> int:
+    """Send the selected compiler-specific paths to Actions, never build commands."""
+    shards = []
+    for label in COMPILERS:
+        # Several targets can compile the same unit. Keep all its variants
+        # together because they share one diagnostic count in the baseline.
+        variants = Counter(entry["file"].relative_to(root).as_posix()
+                           for compiler, entry in units if compiler == label)
+        shard = None
+        for unit, count in variants.items():
+            if count > limit:
+                raise RatchetError(f"{label} {unit} has more than {limit} compile commands")
+            if shard is None or shard["commands"] + count > limit:
+                shard = dict(index=len(shards) + 1, compiler=label, units=[], commands=0)
+                shards.append(shard)
+            shard["units"].append(unit)
+            shard["commands"] += count
+    if len(shards) > 256:
+        raise RatchetError("selection exceeds the Actions matrix limit")
+    matrix = json.dumps({"include": shards}, separators=(",", ":"))
+    with path.open("a", encoding="utf-8") as stream:
+        stream.write(f"matrix={matrix}\nsharded=true\n")
+    return len(shards)
+
+
+def shard_paths(raw: str, databases: dict, limit: int) -> tuple[list[str], int]:
+    """Use the normal --tu lookup so a missing entry fails the worker."""
+    shard = json.loads(raw)
+    if not isinstance(shard, dict) or list(databases) != [shard.get("compiler")]:
+        raise RatchetError("expected a single compile database matching the shard compiler")
+    paths = shard.get("units")
+    if (not isinstance(paths, list) or not 1 <= len(paths) <= limit
+            or not all(isinstance(path, str) and in_scope(path)
+                       and valid_reviewed_pair(f"{shard['compiler']} {path}") for path in paths)
+            or len(set(paths)) != len(paths)):
+        raise RatchetError(f"expected 1 to {limit} unique in-scope paths in the shard")
+    commands = shard.get("commands")
+    if type(commands) is not int or not len(paths) <= commands <= limit:
+        raise RatchetError("invalid shard command count")
+    return paths, commands
+
+
 def bounded_subset(units: list[tuple[str, dict]], limit: int, root: Path) -> list[tuple[str, dict]]:
     """The first `limit` pairs in path then compiler order, so both compilers are sampled."""
     ordered = sorted(units, key=lambda unit: (unit[1]["file"].relative_to(root).as_posix(), unit[0]))
@@ -878,6 +923,11 @@ def run(args, root: Path) -> int:
                 raise RatchetError(f"--refresh-deferral {args.refresh_deferral}: only schema 1 records pin a "
                                    "fingerprint; extend a schema 2 review with --write-reviewed-override")
         ordinary_diff = not (args.all or args.tu or args.seed or args.shrink_only or writing or refreshing)
+        if args.shard is not None or args.shard_output is not None:
+            if not ordinary_diff or args.max_pairs > DEFAULT_MAX_PAIRS:
+                raise RatchetError("sharding requires a diff and cannot increase the pair limit")
+            if args.shard is not None:
+                ordinary_diff = False
         promotion = promotion_base(root) if args.committed_only and ordinary_diff else None
         if promotion:
             summary.update(status="passed", promotion=PROMOTION_MESSAGE, analyzed=0, devel=promotion)
@@ -907,6 +957,8 @@ def run(args, root: Path) -> int:
                     raise RatchetError(f"empty {label} compile database")
         if not databases:
             raise RatchetError("pass --gcc-build-dir and/or --clang-build-dir")
+        if args.shard is not None:
+            args.tu, expected_commands = shard_paths(args.shard, databases, args.max_pairs)
         changed = diff_paths(args, root)
         # Validate even a small diff so a broken record cannot land unnoticed.
         records = {}
@@ -916,6 +968,13 @@ def run(args, root: Path) -> int:
         budget.log(f"{len(units)} compiler-unit pairs: "
                    + ", ".join(f"{label} {sum(1 for l, _ in units if l == label)}" for label in databases))
         selected = len(units)
+        if args.shard is not None and selected != expected_commands:
+            raise RatchetError("shard compile command count changed since selection")
+        if args.shard_output is not None and selected > args.max_pairs:
+            count = write_matrix(args.shard_output, root, units, args.max_pairs)
+            summary.update(status="sharded", selected_pairs=selected, shards=count)
+            print(f"strict ratchet: assigned all {selected} compiler-unit pairs to {count} shards")
+            return 0
         templates = find_templates(root)
         override = None
         deferred = 0
@@ -1129,6 +1188,9 @@ def main(argv=None) -> int:
                              "untracked changes (CI runs on a clean checkout)")
     parser.add_argument("--scan-file", type=Path, help="same-job dependency scans from changed_tus.py ci")
     parser.add_argument("--scan-sha256", help="digest from the fast-checks step output (committed-only)")
+    sharding = parser.add_mutually_exclusive_group()
+    sharding.add_argument("--shard-output", type=Path, help="emit an Actions matrix instead of sampling a wide diff")
+    sharding.add_argument("--shard", help="analyze one JSON matrix entry with its matching compile database")
     parser.add_argument("--max-pairs", type=positive_count, default=DEFAULT_MAX_PAIRS,
                         help="cap diff analysis at this many compiler-unit pairs, excluding reviewed "
                              "pairs for oversized selections with a schema 2 override")

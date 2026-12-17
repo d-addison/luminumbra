@@ -823,6 +823,10 @@ jobs:
     name: Fast compile / GCC + clang-tidy
     runs-on: ubuntu-24.04
     timeout-minutes: 35
+    outputs:
+      sharded: ${{ steps.strict.outputs.sharded }}
+      matrix: ${{ steps.strict.outputs.matrix }}
+      scenes: ${{ steps.shader-scenes.outputs.needs_shader_scenes }}
     env:
       CCACHE_DIR: ${{ github.workspace }}/scratch/fast-ccache
       CCACHE_MAXSIZE: 250M
@@ -985,17 +989,10 @@ jobs:
             ccache --show-stats >> "$GITHUB_STEP_SUMMARY"
           fi
       - name: Ratchet strict diagnostics in the client libraries
-        # Changed client translation units, and every one that includes a changed
-        # header, may not gain a -Wshadow, -Wconversion or -Wunused diagnostic the
-        # committed baseline does not allow. Nothing is compiled for a change that
-        # touches no client C++. Read per-PR records and the legacy file on both
-        # PRs and devel pushes. Above the cap an exact schema 1 match needs a
-        # passing bounded sample. Otherwise apply the cap to pairs outside the
-        # union of schema 2 reviews. Reuse this job's scans only for identical
-        # inputs. Size the sample from the time left after selection. Exit 5 fails
-        # the gate if even one sample pair cannot fit. An actual timeout exits 3.
-        # Proven release promotions reuse the identical devel content and
-        # report "promotion: units already ratcheted on devel" instead.
+        # Validate the baseline and review records here. In both PR and push
+        # runs a wide selection is analyzed in full by the matrix below.
+        # Proven promotions still report "promotion: units already ratcheted on devel".
+        id: strict
         if: steps.route.outputs.native != 'false'
         env:
           CI_BASE_SHA: ${{ steps.compare-base.outputs.sha }}
@@ -1003,10 +1000,59 @@ jobs:
         run: |
           python3 -I -B tools/ci/strict_ratchet.py --base-ref "${CI_BASE_SHA:-HEAD}" \
             --target "${CI_BASE_SHA:-HEAD}" --committed-only \
-            --deferral-override tools/ci/strict_ratchet_deferrals \
+            --deferral-override tools/ci/strict_ratchet_deferrals --shard-output "$GITHUB_OUTPUT" \
             --gcc-build-dir build/fast-gcc --clang-build-dir build/fast-clang \
             --scan-file "$RUNNER_TEMP/fast-scans.json" --scan-sha256 "$CI_SCAN_SHA256" \
             --jobs 2 --time-budget-seconds 600 \
+            --job-started-epoch "$CI_JOB_STARTED_EPOCH" --summary-file "$GITHUB_STEP_SUMMARY"
+
+  strict-shard:
+    name: Strict diagnostics / ${{ matrix.compiler }} shard ${{ matrix.index }}
+    needs: fast-compile
+    if: needs.fast-compile.outputs.sharded == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.fast-compile.outputs.matrix) }}
+    steps:
+      - name: Record the job start
+        run: echo "CI_JOB_STARTED_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install fast validation dependencies
+        uses: ./tools/ci/packages
+        with:
+          list: apt/fast.txt
+      - name: Stage pinned CMake dependencies
+        uses: ./tools/ci/sources
+        with:
+          profile: core
+      - name: Configure the selected compiler and generate headers
+        env:
+          COMPILER: ${{ matrix.compiler }}
+          SCENES: ${{ needs.fast-compile.outputs.scenes }}
+        run: |
+          case "$COMPILER" in
+            gcc) cc=gcc; cxx=g++ ;;
+            clang) cc=clang-18; cxx=clang++-18 ;;
+            *) exit 1 ;;
+          esac
+          python3 -I -B tools/ci/rmlui_source.py init --root build/strict
+          cmake -C scratch/offline-init.cmake -S . -B build/strict -G Ninja "-DPython3_EXECUTABLE=$(python3 -I -B -c 'import sys; print(sys.executable)')" -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_EXPORT_COMPILE_COMMANDS=ON -DBUILD_TESTING=ON \
+            -DLUMINUMBRA_SHADER_SCENES="$SCENES" \
+            -DLUMINUMBRA_ENABLE_DILIGENT=OFF -DLUMINUMBRA_ENABLE_PREFAB_RUNTIME=ON -DLUMINUMBRA_BUILD_TOOLS=ON \
+            -DLUMINUMBRA_ENABLE_STATIC_PREVIEW=ON -DLUMINUMBRA_RECOVERY_LAB=ON -DLUMINUMBRA_WARNINGS_AS_ERRORS=ON \
+            -DCMAKE_C_COMPILER="$cc" -DCMAKE_CXX_COMPILER="$cxx"
+          cmake --build build/strict --target glad --parallel 1
+      - name: Analyze every pair in the shard
+        env:
+          COMPILER: ${{ matrix.compiler }}
+          SHARD: ${{ toJSON(matrix) }}
+        run: |
+          python3 -I -B tools/ci/strict_ratchet.py --shard "$SHARD" \
+            "--$COMPILER-build-dir" build/strict --jobs 2 --time-budget-seconds 600 \
             --job-started-epoch "$CI_JOB_STARTED_EPOCH" --summary-file "$GITHUB_STEP_SUMMARY"
 
   tidy-shard:

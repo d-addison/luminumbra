@@ -558,12 +558,12 @@ class RunTests(unittest.TestCase):
         self.assertEqual(code, sr.EXIT_VIOLATION)
         self.assertIn(f"{TU} [gcc] {TU} -Wshadow", err)
 
-    def oversized(self):
-        """Header consumed by every unit of both databases: DEFAULT_MAX_PAIRS + 1 pairs per compiler."""
+    def oversized(self, extra=sr.DEFAULT_MAX_PAIRS):
+        """Header consumed by the original unit and extra units in each database."""
         consumers = {self.tu}
         for label in sr.COMPILERS:
             compiler = "/usr/bin/" + ("g++" if label == "gcc" else "clang++")
-            for index in range(sr.DEFAULT_MAX_PAIRS):
+            for index in range(extra):
                 path = self.root / f"src/luminumbra_client/audio/Unit{index}.cpp"
                 path.write_text("// clean\n", encoding="utf-8")
                 consumers.add(path)
@@ -658,6 +658,76 @@ class RunTests(unittest.TestCase):
         self.write_reviewed(self.oversized_pairs())
         self.assertEqual(self.slow_header_run(595)[0], 0)
         self.assertEqual(self.compiled, [])
+
+    def test_wide_header_ci_matrix_covers_every_pair_and_catches_a_late_violation(self):
+        self.write_baseline(Counter())
+        output = self.root / "github-output"
+        # 196 commands. One GCC-only source has two target variants whose
+        # diagnostics count against the same baseline entry.
+        self.entries["clang"] = [entry for entry in self.entries["clang"] if entry["file"] != self.tu]
+        variant = next(e for e in self.entries["gcc"] if e["file"] == self.tu)
+        self.entries["gcc"].append(dict(variant, arguments=[*variant["arguments"], "-DSECOND_TARGET"]))
+        for event in ("pull_request", "push"):
+            with self.subTest(event=event), mock.patch.dict(os.environ, {"GITHUB_EVENT_NAME": event}):
+                patches = self.oversized(extra=97)
+                self.compiled.clear()
+                output.write_text("", encoding="utf-8")
+                code, _, err = self.run_with(patches, "--committed-only", "--shard-output", str(output))
+                self.assertEqual(code, 0, err)
+                self.assertEqual(self.compiled, [])
+                fields = dict(row.split("=", 1) for row in output.read_text(encoding="utf-8").splitlines())
+                shards = json.loads(fields["matrix"])["include"]
+                self.assertEqual(fields["sharded"], "true")
+                self.assertEqual(len(shards), 6)
+                for shard in shards:
+                    before = len(self.compiled)
+                    code, _, err = self.run_shard(shard)
+                    self.assertEqual(code, 0, err)
+                    self.assertTrue(0 < len(self.compiled) - before <= 40)
+                self.assertEqual(len(self.compiled), 196)
+                self.assertCountEqual(self.compiled, [pair.replace("gcc ", "g++:").replace("clang ", "clang++:")
+                                                      for pair in self.oversized_pairs()])
+                late = shards[-1]["units"][-1]
+                self.output[late] = gcc_line(str(self.root / late), 1, "shadow")
+                self.assertEqual(self.run_shard(shards[-1])[0], sr.EXIT_VIOLATION)
+                self.output.clear()
+
+    def run_shard(self, shard):
+        label = shard["compiler"]
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = sr.main(["--root", str(self.root), f"--{label}-build-dir", f"build/{label}",
+                            "--shard", json.dumps(shard)])
+        return code, out.getvalue(), err.getvalue()
+
+    def test_ci_matrix_analyzes_even_reviewed_pairs_and_small_diffs_stay_inline(self):
+        self.write_baseline(Counter())
+        output = self.root / "github-output"
+        self.changed = {self.tu}
+        code, _, err = self.main("--shard-output", str(output), tu=None)
+        self.assertEqual(code, 0, err)
+        self.assertFalse(output.exists())
+        self.assertEqual(len(self.compiled), 2)
+        patches = self.oversized()
+        self.write_reviewed(self.oversized_pairs())
+        code, _, err = self.run_with(patches, "--shard-output", str(output))
+        self.assertEqual(code, 0, err)
+        fields = dict(row.split("=", 1) for row in output.read_text(encoding="utf-8").splitlines())
+        shards = json.loads(fields["matrix"])["include"]
+        self.assertCountEqual([f"{shard['compiler']} {unit}" for shard in shards for unit in shard["units"]],
+                              self.oversized_pairs())
+
+    def test_shard_cannot_drop_missing_units_or_exceed_the_pair_limit(self):
+        self.write_baseline(Counter())
+        for units in ([], [TU, TU], [TU, "test/ui/Missing.cpp"],
+                      [f"test/ui/Unit{i}.cpp" for i in range(41)]):
+            with self.subTest(units=units):
+                code, _, err = self.run_shard(dict(compiler="gcc", units=units, commands=len(units)))
+                self.assertEqual(code, sr.EXIT_ERROR, err)
+                self.assertFalse(self.compiled)
+
+        self.assertEqual(self.run_shard(dict(compiler="gcc", units=[TU], commands=2))[0], sr.EXIT_ERROR)
+        self.assertFalse(self.compiled)
 
     def test_oversized_header_selection_fails_instead_of_passing_silently(self):
         self.write_baseline(Counter())
