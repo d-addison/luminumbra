@@ -1,10 +1,18 @@
+#include "luminumbra_client/core/IsolationConfig.h"
+#include "luminumbra_client/core/TimelapseVista.h"
 #include "luminumbra_client/rendering/Camera.h"
 #include "luminumbra_client/rendering/ExposureModel.h"
 #include "luminumbra_client/rendering/FarWorldDepthPosition.h"
 #include "luminumbra_client/rendering/FarWorldFog.h"
+#include "luminumbra_client/rendering/FrameHealth.h"
+#include "luminumbra_client/rendering/RenderResourceRegistry.h"
+#include "luminumbra_client/rendering/SkyBandMetrics.h"
 #include "luminumbra_client/rendering/SunLightModel.h"
 #include "luminumbra_client/rendering/TimeOfDayModel.h"
+#include "luminumbra_client/rendering/passes/LightingPass.h"
 #include "luminumbra_client/rendering/passes/PlantProcgenPass.h"
+#include "luminumbra_client/rendering/passes/SkyboxPass.h"
+#include "luminumbra_common/core/IntegerPrimitives.h"
 #include "rendering/Shader.h"
 
 #include <gtest/gtest.h>
@@ -192,6 +200,26 @@ protected:
                 static_cast<float>(-axial)};
     }
 
+    void DiffuseGround(Shader& shader) {
+        Input(shader,
+              "gPosition",
+              GL_RGB32F,
+              GL_RGB,
+              std::vector<glm::vec3>(extent * extent, {0, 0, -10}));
+        Input(shader,
+              "gNormalMaterial",
+              GL_RGBA32F,
+              GL_RGBA,
+              std::vector<glm::vec4>(extent * extent, {.5f, 1, 0, 0}));
+        Input(shader, "u_ssao", GL_R32F, GL_RED, std::vector<float>(extent * extent, 1));
+        shader.setFloat("u_saturation", 1.30f);
+        shader.setFloat("u_contrast", 1.42f);
+        shader.setVec3("u_lightWarmth", 1.06f, 1, .92f);
+        shader.setVec3("u_shadowTint", .88f, .96f, 1.14f);
+        shader.setVec3("u_highlightTint", 1.14f, 1.04f, .84f);
+        shader.setFloat("u_splitToneStrength", .55f);
+    }
+
     GLFWwindow* window = nullptr;
     bool initialized = false, loaded = false;
     GLuint vao = 0, fbo = 0;
@@ -358,30 +386,18 @@ TEST_F(FarWorldFogGl, ProductionMoonlitGroundIsDimAndKeepsMaterialChroma) {
     auto program = Production("lighting_pass.frag");
     ASSERT_TRUE(program->IsValid());
     auto& shader = *program;
-    // Include both diffuse cards from TwilightScene. The filmic curve compresses
-    // daylight more on the lighter card, so soil and grass alone miss a bright key.
-    const std::array<glm::vec3, 4> albedos{
-        {{.18f, .10f, .025f}, {.025f, .18f, .015f}, glm::vec3(.12f), glm::vec3(.30f)}};
+    // The filmic curve compresses daylight more on bright ground. Include
+    // the flat stone, grass and sand from g_buffer.frag alongside the two
+    // TwilightScene cards and the textured soil and grass samples.
+    const std::array<glm::vec3, 7> albedos{{{.18f, .10f, .025f},
+                                            {.025f, .18f, .015f},
+                                            glm::vec3(.12f),
+                                            glm::vec3(.30f),
+                                            glm::vec3(.5f),
+                                            {.2f, .6f, .15f},
+                                            {.9f, .8f, .5f}}};
     const glm::vec3 weights(.2126f, .7152f, .0722f);
-    Input(shader,
-          "gPosition",
-          GL_RGB32F,
-          GL_RGB,
-          std::vector<glm::vec3>(extent * extent, {0, 0, -10}));
-    Input(shader,
-          "gNormalMaterial",
-          GL_RGBA32F,
-          GL_RGBA,
-          std::vector<glm::vec4>(extent * extent, {.5f, 1, 0, 0}));
-    Input(shader, "u_ssao", GL_R32F, GL_RED, std::vector<float>(extent * extent, 1));
-    shader.setFloat("u_saturation", 1.30f);
-    shader.setFloat("u_contrast", 1.42f);
-    shader.setVec3("u_lightWarmth", 1.06f, 1, .92f);
-    shader.setVec3("u_shadowTint", .88f, .96f, 1.14f);
-    shader.setVec3("u_highlightTint", 1.14f, 1.04f, .84f);
-    shader.setFloat("u_splitToneStrength", .55f);
-    shader.setVec3("u_sun.direction", 0, -1, 0);
-    shader.setVec3("u_sun.color", glm::vec3(0));
+    DiffuseGround(shader);
     for (int index = 0; index < 4; ++index) {
         shader.setMat4("u_lightSpaceMatrices[" + std::to_string(index) + "]", glm::mat4(1));
     }
@@ -415,7 +431,6 @@ TEST_F(FarWorldFogGl, ProductionMoonlitGroundIsDimAndKeepsMaterialChroma) {
                 shader.setFloat("u_exposure", AutoExposureForElevation(day_up));
                 const float day_luma = 255 * glm::dot(glm::vec3(Draw()), weights);
                 ASSERT_GT(day_luma, 0);
-                shader.setVec3("u_sun.direction", 0, -1, 0);
                 shader.setVec3("u_sun.color", glm::vec3(0));
                 glm::vec4 moonless(0);
                 for (const float phase : {0.0f, .5f, 1.0f}) {
@@ -423,7 +438,9 @@ TEST_F(FarWorldFogGl, ProductionMoonlitGroundIsDimAndKeepsMaterialChroma) {
                         SCOPED_TRACE(::testing::Message()
                                      << albedo.r << ' ' << albedo.g << ' ' << ladder << ' '
                                      << distant << ' ' << phase << ' ' << moon_up);
-                        shader.setVec3("u_moonDir", std::sqrt(1 - moon_up * moon_up), -moon_up, 0);
+                        const glm::vec3 moon(std::sqrt(1 - moon_up * moon_up), -moon_up, 0);
+                        shader.setVec3("u_sun.direction", -moon);
+                        shader.setVec3("u_moonDir", moon);
                         shader.setVec3("u_moonRadiance",
                                        MoonKeyRadiance({.40f, .52f, .92f}, moon_up));
                         shader.setFloat("u_moonIllum", phase);
@@ -448,7 +465,13 @@ TEST_F(FarWorldFogGl, ProductionMoonlitGroundIsDimAndKeepsMaterialChroma) {
                         if (phase == 1 && moon_up > 0) {
                             // Limit reflected moonlight independently of the frame-mean
                             // gate. Brightening the sky cannot hide overlit ground here.
-                            EXPECT_LE(luma / day_luma, .50f)
+                            if (!ladder && !distant) {
+                                const auto sample = std::to_string(albedo.r) + "_" +
+                                                    std::to_string(albedo.g) + "_" +
+                                                    std::to_string(moon_up);
+                                RecordProperty("ratio_" + sample, std::to_string(luma / day_luma));
+                            }
+                            EXPECT_LE(luma / day_luma, .49f)
                                 << "night " << luma << " day " << day_luma;
                             if (moon_up == 1) {
                                 EXPECT_GE(luma, 28);
@@ -474,6 +497,183 @@ TEST_F(FarWorldFogGl, ProductionMoonlitGroundIsDimAndKeepsMaterialChroma) {
             }
         }
     }
+}
+
+// A clear grove view. Replace the land below the geometric horizon
+// with a diffuse card so its daylight comparison has
+// identical coverage. A dark card stresses readability, sand the upper bound.
+TEST_F(FarWorldFogGl, FullMoonGroveKeepsGroundDimAndFrameReadable) {
+    constexpr int width = 3840, height = 1600;
+    const auto grove = Luminumbra::TimelapseVista::GroveFraming(glm::vec3(0));
+    const auto forward = glm::normalize(grove.target - grove.position);
+    Camera camera;
+    camera.Yaw = glm::degrees(std::atan2(forward.z, forward.x));
+    camera.Pitch = glm::degrees(std::asin(forward.y));
+    camera.Zoom = 45;
+    camera.updateCameraVectors();
+    const double horizon =
+        HorizonRowFromTop(height, glm::radians(camera.Zoom), std::asin(forward.y));
+    ASSERT_GT(horizon, 0);
+    ASSERT_LT(horizon, height);
+
+    SkyboxPass sky;
+    sky.init_shader(LUMINUMBRA_SOURCE_ROOT);
+    ASSERT_NE(sky.shader(), nullptr);
+    ASSERT_TRUE(sky.shader()->IsValid());
+    sky.init_geometry();
+    Luminumbra::Client::ScenarioHarness::IsolationConfig isolation;
+    WeatherRenderState weather;
+    std::size_t draws = 0;
+    RenderContext ctx;
+    ctx.screen_width = width;
+    ctx.screen_height = height;
+    ctx.moon_illumination = 1;
+    ctx.cloud_state.coverage_amount = 0;
+    ctx.weather_state = &weather;
+    ctx.isolation = &isolation;
+    ctx.skybox_draw_counter = &draws;
+    glDisable(GL_DITHER);
+    const auto output = Texture(GL_TEXTURE_2D, GL_RGBA8, GL_RGBA, nullptr);
+    glBindTexture(GL_TEXTURE_2D, output);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, output, 0);
+    ASSERT_EQ(glCheckFramebufferStatus(GL_FRAMEBUFFER),
+              static_cast<GLenum>(GL_FRAMEBUFFER_COMPLETE));
+    // Match the default half-resolution sky and bilinear composite. A
+    // low-resolution, unfiltered dome aliases single stars into specks.
+    GLuint dome = 0;
+    glGenFramebuffers(1, &dome);
+    glBindFramebuffer(GL_FRAMEBUFFER, dome);
+    const auto sky_color = Texture(GL_TEXTURE_2D, GL_RGBA16F, GL_RGBA, nullptr);
+    glBindTexture(GL_TEXTURE_2D, sky_color);
+    glTexImage2D(
+        GL_TEXTURE_2D, 0, GL_RGBA16F, width / 2, height / 2, 0, GL_RGBA, GL_FLOAT, nullptr);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, sky_color, 0);
+    ASSERT_EQ(glCheckFramebufferStatus(GL_FRAMEBUFFER),
+              static_cast<GLenum>(GL_FRAMEBUFFER_COMPLETE));
+    RenderResourceRegistry registry;
+    LightingPass lighting;
+    lighting.init_environment_brdf(registry);
+    auto shader = Production("lighting_pass.frag");
+    ASSERT_TRUE(shader->IsValid());
+    DiffuseGround(*shader);
+    Bind(*shader, "u_environmentBrdf", lighting.environment_brdf_texture());
+    Input(
+        *shader, "gMetallicAO", GL_RG32F, GL_RG, std::vector<glm::vec2>(extent * extent, {0, -2}));
+    std::vector<unsigned char> pixels(width * height * 3);
+    const auto timeAt = [](float degrees) {
+        const float peak = ComputeSunGeometry(0, -kSeasonalTiltAmplitude).upFactor;
+        return std::acos(std::sin(glm::radians(degrees)) / peak) / glm::two_pi<float>();
+    };
+    const std::array<glm::vec3, 2> materials{glm::vec3(.07f), glm::vec3(.9f, .8f, .5f)};
+    std::array<double, materials.size()> day_ground{}, sunset_mean{};
+    const float day = timeAt(24), sunset = timeAt(2), dusk = timeAt(-5);
+    const auto times = std::to_array<float>(
+        {day, sunset, dusk, timeAt(-12), timeAt(-18), 30.f / 96, .5f, 66.f / 96});
+    for (const float time : times) {
+        const auto sun = ComputeSunGeometry(time, -kSeasonalTiltAmplitude);
+        const auto moon = ComputeMoonGeometry(sun.angleRad, sun.tiltZ, sun.direction);
+        ctx.sun.direction = sun.direction;
+        ctx.sun.intensity = sun.sunIntensity;
+        ctx.sky_day_factor = sun.skyDomeDayFactor;
+        ctx.moon_direction = moon.direction;
+        glBindFramebuffer(GL_FRAMEBUFFER, dome);
+        glViewport(0, 0, width / 2, height / 2);
+        glEnable(GL_SCISSOR_TEST);
+        glScissor(0, (height - static_cast<int>(horizon)) / 2 - 1, width / 2, height / 2);
+        sky.execute(ctx, camera, false);
+        glDisable(GL_SCISSOR_TEST);
+        glBlitNamedFramebuffer(dome,
+                               fbo,
+                               0,
+                               0,
+                               width / 2,
+                               height / 2,
+                               0,
+                               0,
+                               width,
+                               height,
+                               GL_COLOR_BUFFER_BIT,
+                               GL_LINEAR);
+        glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+
+        // Match the material contract's identity transmittance and fallback
+        // daylight ambient. Night uses the same floor on both sky backends.
+        glBindVertexArray(vao);
+        glViewport(0, 0, width, height - static_cast<int>(horizon));
+        shader->use();
+        shader->setVec3("u_sun.direction", sun.direction);
+        shader->setVec3("u_sun.color",
+                        SunBaseHue() * SunIrradiance(glm::vec3(1), glm::vec3(1), sun.upFactor));
+        shader->setVec3("u_moonDir", moon.lightDir);
+        shader->setVec3("u_moonRadiance", MoonKeyRadiance({.40f, .52f, .92f}, moon.upFactor));
+        shader->setFloat("u_moonIllum", ctx.moon_illumination);
+        const auto ambient = glm::mix(NightAmbientColor(1, moon.upFactor),
+                                      glm::vec3(.1f, .15f, .2f) * glm::pi<float>(),
+                                      sun.sunIntensity);
+        shader->setVec3("u_skyAmbientColor", glm::max(ambient, TwilightAmbientFloor(sun.upFactor)));
+        shader->setFloat(
+            "u_exposure",
+            MoonScaledAutoExposure(
+                AutoExposureForElevation(sun.upFactor), sun.upFactor, 1, moon.upFactor));
+        for (std::size_t i = 0; i < materials.size(); ++i) {
+            const std::string sample = (i == 0 ? "dark_" : "sand_") + std::to_string(time);
+            SCOPED_TRACE(sample);
+            Input(*shader,
+                  "gAlbedoRoughness",
+                  GL_RGBA8,
+                  GL_RGBA,
+                  std::vector<glm::vec4>(extent * extent, glm::vec4(materials[i], 1)));
+            glDrawArrays(GL_TRIANGLES, 0, 3);
+            glReadPixels(0, 0, width, height, GL_RGB, GL_UNSIGNED_BYTE, pixels.data());
+            ASSERT_EQ(glGetError(), static_cast<GLenum>(GL_NO_ERROR));
+            const auto health = AnalyzeFrameHealth(width, height, pixels);
+            ASSERT_TRUE(health.ok);
+            const double ground = 255 * health.ground_band_mean_luminance;
+            const double mean = 255 * health.mean_luminance;
+            RecordProperty(sample + "_ground", std::to_string(ground));
+            RecordProperty(sample + "_mean", std::to_string(mean));
+            if (time == day) {
+                ASSERT_GT(ground, 0);
+                day_ground[i] = ground;
+            }
+            if (time == sunset) {
+                ASSERT_GT(mean, 0);
+                sunset_mean[i] = mean;
+            }
+            if (time == dusk) {
+                EXPECT_GE(mean / sunset_mean[i], .40);
+            }
+            if (time < 30.f / 96) {
+                // Compare complete RGB8 readbacks across builds on the same driver.
+                const auto hash = Luminumbra::Core::Fnv1a64(
+                    pixels.data(), pixels.size(), Luminumbra::Core::kFnv1a64StandardBasis);
+                RecordProperty(sample + "_rgb", std::to_string(hash));
+                continue;
+            }
+            ASSERT_LT(glm::degrees(sun.elevationRad), kSkyBandNightSunElevationDegrees);
+            const auto band = MeasureHorizonRowStep(pixels, width, height, horizon);
+            const auto glow = MeasureHorizonGlow(pixels, width, height, horizon);
+            ASSERT_TRUE(band.judged && glow.judged);
+            RecordProperty(sample + "_ratio", std::to_string(ground / day_ground[i]));
+            RecordProperty(sample + "_step", std::to_string(band.worst_step_excess));
+            RecordProperty(sample + "_band", std::to_string(band.bright_band_excess));
+            RecordProperty(sample + "_glow", std::to_string(glow.excess_luma));
+            RecordProperty(sample + "_specks", std::to_string(health.defects.bright_speck_count));
+            EXPECT_FALSE(health.verdict.anomalous);
+            EXPECT_LE(ground / day_ground[i], .50);
+            EXPECT_GE(mean, 35);
+            EXPECT_LE(band.worst_step_excess, kHorizonRowStepMaxExcess);
+            EXPECT_LE(band.bright_band_excess, kHorizonBrightBandMaxExcess);
+            EXPECT_LE(glow.excess_luma, kHorizonGlowMaxExcessLuma);
+            EXPECT_LT(health.defects.bright_speck_per_megapixel,
+                      FrameHealthThresholds::speck_flag_per_megapixel);
+        }
+    }
+    EXPECT_EQ(draws, times.size());
+    glDeleteFramebuffers(1, &dome);
+    lighting.destroy_environment_brdf(registry);
+    sky.destroy_geometry();
 }
 
 TEST_F(FarWorldFogGl, ProductionAerialMatchesCompleteCppCompositionAndRawRadialFade) {

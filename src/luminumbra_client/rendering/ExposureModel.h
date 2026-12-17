@@ -112,9 +112,9 @@ inline float MoonAdaptation(float illumination, float moonUpFactor) {
     return glm::smoothstep(0.0f, 1.0f, MoonLightFactor(illumination, moonUpFactor));
 }
 
-// At the full-moon exposure ceiling the 30% diffuse card reaches 0.493 of
-// its daylight luma after grading. Limit the directional key here so shaded
-// soil keeps the ambient fill it needs when the moon is low.
+// Limit the directional key so shaded soil keeps its low-moon fill.
+// The deferred shader rolls off bright diffuse fill separately, keeping
+// high-reflectance ground below half its daylight luma after grading.
 inline constexpr float kMoonRadianceGain = 0.50f;
 
 inline glm::vec3 MoonKeyRadiance(const glm::vec3& base, float moonUpFactor) {

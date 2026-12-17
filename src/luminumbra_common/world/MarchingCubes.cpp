@@ -4,6 +4,7 @@
 #include "FarLodStore.h"
 #include "core/Crc32.h"
 #include "systems/SHIELD_WorldSystem.h"
+#include "systems/WaterCascade.h"
 #include "systems/WaterSystem.h"
 #include "world/Chunk.h"
 #include <algorithm>
@@ -19,6 +20,7 @@
 #include <memory>
 #include <new>
 #include <set>
+#include <span>
 #include <tuple>
 #include <type_traits>
 #include <unordered_map>
@@ -537,13 +539,62 @@ struct WaterCellRing {
     const std::vector<std::int32_t>* depth_mm = nullptr;
 };
 
+struct WaterGridView {
+    std::span<const float> water_level_data;
+    std::span<const std::int32_t> water_depth_mm;
+};
+
+struct CascadeGrid {
+    std::vector<float> levels;
+    std::vector<std::int32_t> depths;
+    std::vector<float> ring_levels;
+    std::vector<std::int32_t> ring_depths;
+
+    // Project each sample once, before interpolation. The same cell centre
+    // and edit-aware bed are available on either side of a column seam.
+    void project(const Systems::WaterCascade& cascade,
+                 glm::vec2 origin,
+                 glm::vec2 pitch,
+                 int resolution,
+                 WaterGridView& grid,
+                 WaterCellRing& ring) {
+        const auto cells = static_cast<std::size_t>(resolution * resolution);
+        if (grid.water_depth_mm.size() == cells) {
+            const auto local = grid.water_level_data.first(cells);
+            levels.assign(local.begin(), local.end());
+            depths.assign(grid.water_depth_mm.begin(), grid.water_depth_mm.end());
+            grid = {levels, depths};
+        }
+        if (ring.level->size() == WaterRingCellCount(resolution) &&
+            ring.depth_mm->size() == WaterRingCellCount(resolution)) {
+            ring_levels = *ring.level;
+            ring_depths = *ring.depth_mm;
+            ring = {&ring_levels, &ring_depths};
+        }
+        for (int z = -1; z <= resolution; ++z) {
+            for (int x = -1; x <= resolution; ++x) {
+                const auto slot = WaterRingIndex(resolution, x, z);
+                const auto centre = origin + (glm::vec2(x, z) + 0.5f) * pitch;
+                if (slot == kNoWaterRingCell) {
+                    if (!levels.empty()) {
+                        const auto i = static_cast<std::size_t>(z * resolution + x);
+                        cascade.project(centre, levels[i], depths[i], pitch.x);
+                    }
+                } else if (!ring_levels.empty()) {
+                    cascade.project(centre, ring_levels[slot], ring_depths[slot], pitch.x);
+                }
+            }
+        }
+    }
+};
+
 // Surface height at grid corner (corner_x, corner_z), 0..resolution on each
 // axis. The corner is shared by the four cells around it, in this fixed
 // footprint order: (-1,-1), (0,-1), (-1,0), (0,0). Cells beyond this chunk's
 // grid come from the ring. Footprint, weights and ordering depend only on
 // the cells' world positions, so the chunk across a shared edge computes the
 // identical value from the same cells.
-float SampleChunkWaterLevel(const Chunk& chunk,
+float SampleChunkWaterLevel(const WaterGridView& chunk,
                             int corner_x,
                             int corner_z,
                             int resolution,
@@ -2241,11 +2292,11 @@ void GenerateWaterMesh(const Systems::WaterSystem& water_system,
     };
     // Scratch inputs were captured on the owner thread; workers never consult
     // the mutable residency index. Direct meshing uses the same column source.
-    const auto& water_source =
+    const auto& source =
         chunk.water_mesh_inputs_captured ? chunk : world_system.column_water_mesh_source(chunk);
-    const int resolution = water_source.current_water_resolution.load(std::memory_order_acquire);
+    const int resolution = source.current_water_resolution.load(std::memory_order_acquire);
     // Supported water detail levels bound each mesh to 32*32 quads.
-    if (resolution <= 1 || resolution > 32 || !HasCompleteWaterGrid(water_source, resolution)) {
+    if (resolution <= 1 || resolution > 32 || !HasCompleteWaterGrid(source, resolution)) {
         chunk.water_mesh_vertices.clear();
         chunk.water_mesh_indices.clear();
         chunk.water_mesh_generated.store(false, std::memory_order_release);
@@ -2272,7 +2323,7 @@ void GenerateWaterMesh(const Systems::WaterSystem& water_system,
     // height) was wrongly judged "underground" and never rendered. The per-cell depth is
     // edit-aware, so dug/rain ponds show.
     const bool have_depth =
-        (water_source.water_depth_mm.size() ==
+        (source.water_depth_mm.size() ==
          static_cast<std::size_t>(resolution) * static_cast<std::size_t>(resolution));
 
     // Direct meshing reads the adjacent columns now; scratch meshing was handed the
@@ -2283,7 +2334,7 @@ void GenerateWaterMesh(const Systems::WaterSystem& water_system,
         world_system.capture_water_mesh_ring(
             chunk, resolution, direct_ring_level, direct_ring_depth_mm);
     }
-    const WaterCellRing ring =
+    WaterCellRing ring =
         chunk.water_mesh_inputs_captured
             ? WaterCellRing{&chunk.water_mesh_ring_level, &chunk.water_mesh_ring_depth_mm}
             : WaterCellRing{&direct_ring_level, &direct_ring_depth_mm};
@@ -2291,14 +2342,29 @@ void GenerateWaterMesh(const Systems::WaterSystem& water_system,
     const float cell_width_x = static_cast<float>(CHUNK_SIZE_X) / static_cast<float>(resolution);
     const float cell_width_z = static_cast<float>(CHUNK_SIZE_Z) / static_cast<float>(resolution);
 
+    WaterGridView water_source{source.water_level_data, source.water_depth_mm};
+    CascadeGrid projected;
+    if (world_system.get_params().rivers_enabled) {
+        const glm::vec2 origin(chunk_base_pos.x, chunk_base_pos.z);
+        const glm::vec2 pitch(cell_width_x, cell_width_z);
+        const Systems::WaterCascade cascade(world_system.waterfall_sites_for_meshing(),
+                                            origin - pitch,
+                                            origin + glm::vec2(CHUNK_SIZE_X, CHUNK_SIZE_Z) + pitch);
+        if (!cascade.empty()) {
+            projected.project(cascade, origin, pitch, resolution, water_source, ring);
+        }
+    }
+
     for (int z = 0; z < resolution; ++z) {
         for (int x = 0; x < resolution; ++x) {
             const auto cell_index =
                 static_cast<std::size_t>(z) * static_cast<std::size_t>(resolution) +
                 static_cast<std::size_t>(x);
+            // Retain the original column owner even where a cascade crosses a Y seam.
             const float surface = water_source.water_level_data[cell_index];
-            if (!std::isfinite(surface) || surface < chunk.water_mesh_min_y ||
-                surface >= chunk.water_mesh_max_y) {
+            if (!std::isfinite(surface) ||
+                source.water_level_data[cell_index] < chunk.water_mesh_min_y ||
+                source.water_level_data[cell_index] >= chunk.water_mesh_max_y) {
                 continue;
             }
             // Get the water surface heights at the four corners of this water grid cell
