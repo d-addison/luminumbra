@@ -11,7 +11,7 @@ def png(width, height, pixels):
             + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b""))
 
 
-def fixture():
+def fixture(*, color=None):
     binary = bytearray()
     views, accessors = [], []
     def view(payload):
@@ -27,7 +27,8 @@ def fixture():
     uv0 = accessor(struct.pack("<6f", 0,0,1,0,0,1), 5126, 3, "VEC2")
     uv1 = accessor(struct.pack("<6f", .2,.3,.8,.3,.2,.9), 5126, 3, "VEC2")
     indices = accessor(struct.pack("<3H", 0,1,2), 5123, 3, "SCALAR")
-    color = png(8, 8, b"".join(bytes((20,100,40,230 if i%8<4 else 30)) for i in range(64)))
+    if color is None:
+        color = png(8, 8, b"".join(bytes((20,100,40,230 if i%8<4 else 30)) for i in range(64)))
     normal_map = png(8, 8, bytes((128,128,255,255))*64)
     images = [{"bufferView": view(p), "mimeType": "image/png"} for p in (color, normal_map)]
     coords = {"texCoord": 1, "offset": [.125,.25], "scale": [.5,.75], "rotation": 0.0}
