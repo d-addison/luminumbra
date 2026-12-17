@@ -125,6 +125,15 @@ PathBoxOf(const BodyState& proposed, const SweepShapeSet& shapes, std::int64_t m
 [[nodiscard]] std::uint64_t
 DefaultPoseDigest(const BodyKey& key, const BodyState& state, PoseBoundary boundary);
 
+// Scratch only. Contacts can change action continuations, charge costs and
+// enqueue impulses before the common encoding and settlement gates.
+struct ContactBody {
+    const BodyState& begin;
+    BodyState& end;
+    std::uint16_t& cost;
+    std::vector<BodyImpulse>& pending;
+};
+
 struct StepHooks {
     // Frozen-view coverage. Unset: every body is eligible.
     std::function<bool(const BodyKey&)> eligible;
@@ -147,6 +156,7 @@ struct StepHooks {
     // After every body's sweep and posture, before the end pose is sampled.
     // Resolve attachment changes against the roster's settled transforms.
     std::function<SweepFault(BodyState&, SweepShapeSet&)> attachments;
+    std::function<SweepFault(std::span<ContactBody>, BodyKey&)> contacts;
 };
 
 struct BodyPublication {

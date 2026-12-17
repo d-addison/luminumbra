@@ -129,6 +129,26 @@ struct CustodyReport {
     std::vector<CustodyEvent> transfers; // published only, in typed owner order
 };
 
+// Optional handling adapter inside the same scratch transaction. A null
+// legality result leaves the edge to custody. All references expire at Publish.
+struct CarryActions {
+    std::function<std::optional<LegalityVerdict>(
+        const BodyKey&, const HandState&, const GripBinding*, const LegalityQuery&)>
+        legal;
+    std::function<SweepFault(BipedModules, const DecideInput&, BodyState&, Decision&)> decide;
+    std::function<SweepFault(BipedModules,
+                             const DecideInput&,
+                             BodyState&,
+                             SweepShapeSet&,
+                             const CandidateSet&,
+                             WorkBudget&)>
+        posture;
+    std::function<void(
+        const BodyKey&, const CarryObject*, const GripBinding&, Vec3i, CustodyTrace&)>
+        pose;
+    std::function<SweepFault(std::span<ContactBody>, BodyKey&)> contacts;
+};
+
 struct CarryInputs {
     const BodyProfile& profile;
     const RigGeometry& rig;
@@ -139,6 +159,7 @@ struct CarryInputs {
     std::span<const SweepCandidate> obstacles;
     BodyLoad load{}; // other equipment and inventory only
     std::function<bool(const BodyKey&, const BodyState&)> settle;
+    const CarryActions* actions = nullptr;
 };
 
 // The host owns the backing records. These operations only touch scratch

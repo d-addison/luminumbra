@@ -738,6 +738,39 @@ latency contract, with no claim of measured superiority.
    and recoil. Simulation, buffering and the phase clock continue. Match
    predicted effects by ID and suppress duplicates on confirmation.
 
+### Isolated melee fixture
+
+The [A6.3 fixture](@ref body-a-63) runs `game::StepMelee` inside the
+custody transaction. Its authority feature `melee` uses schema 1 and 274
+bytes. Directional is the default. Set one of `five_way_flag` and
+`simple_flag` to 1 to choose a different scheme. The V1 melee edge needs
+a sector even for a Simple light attack, where the adapter ignores it.
+Guard uses the V1 press and release. Module verbs 1 through 8 select heavy,
+feint, morph, stance, correction, cancel, chain and counter respectively.
+Address a started attack by its initiating sequence for feint, morph,
+correction, cancel and chain. The ledger owns cancellation of queued input.
+The clock refuses presses outside the scheme buffer even if their V1
+deadline is later.
+
+The generated game table charges 300 or 500 stamina units for light or
+heavy attacks. The three-link chain uses sectors 1, 3, 5. The opposing
+sectors for 1 through 5 are 4, 5, 3, 1, 2. A parry costs 100, a shield
+block 200 and a weapon block 400. The fixture permits one hit per target
+per action. The attack arc is signed by sector and the braced path follows
+the socket. Hurt boxes follow body yaw and reject tilted local frames.
+Capsules follow their compiled role frames. Each active item shares the
+cast and pair counters with movement, including the initial overlap check
+and any tangent sweep.
+
+At 10 m/s the edge, blunt and tip values are 100, 70 and 125. A braced
+tip uses 175 at or above 8 m/s. Mass and closing speed cap at 4 kg and
+20 m/s. Region 1 multiplies by 1.5 and region 2 by 0.75. Protection and
+a glancing slide each halve the result. Region 2 damage of at least 30
+affects the next movement decision. The reference severity reaches 1
+at 20 kg·m/s before location, protection and slide adjustments. These
+values are generated test data pending review before live use. Published
+impacts drive `ImpactFeedback` independently of the simulation clock.
+
 ## AI and additional bodies {#body-creatures}
 
 ### Server decisions and simulation tiers

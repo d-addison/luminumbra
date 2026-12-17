@@ -489,6 +489,9 @@ add_executable(common_tests
     physics/BodySweepCourse_test.cpp
     physics/BipedFeelOracle_test.cpp
     physics/HeldObjectCustody_test.cpp
+    common/MeleePhase_test.cpp
+    physics/MeleeContact_test.cpp
+    ../src/luminumbra_client/player/BodyFeedback.cpp
     # One owner per tick: the shared body step pipeline.
     common/BodyTickOwnership_test.cpp
     ai/BodySourceEquivalence_test.cpp

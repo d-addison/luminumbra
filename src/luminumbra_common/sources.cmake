@@ -84,6 +84,9 @@ set(COMMON_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/animation/ActionPose.cpp
     ${CMAKE_CURRENT_LIST_DIR}/body/Buoyancy.cpp
     ${CMAKE_CURRENT_LIST_DIR}/body/FallRecovery.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/body/MeleeClock.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/body/RoleContacts.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/game/BodyEffects.cpp
 
     # Read-only content overlays
     ${CMAKE_CURRENT_LIST_DIR}/vfs/ContentVfs.cpp
