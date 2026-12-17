@@ -63,8 +63,8 @@ public:
     };
     // --- Pinned capacities (documented design). ---
     static constexpr std::size_t kMaxInstances =
-        Rhi::ParticleBuffers::kMaxInstances;            // global ring pool
-    static constexpr std::size_t kMaxEmitters = 256;    // concurrent emitters
+        Rhi::ParticleBuffers::kMaxInstances;         // global ring pool
+    static constexpr std::size_t kMaxEmitters = 256; // concurrent emitters
     // Instance stride: pos(12) + size(4) + color(4) + atlasLayer(2) + rot(1) +
     // aspect(1). : the final 2-byte slot, formerly a
     // single f16 rotation, now packs an snorm8 rotation (angle/pi in [-1,1]) plus

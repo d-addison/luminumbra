@@ -8,7 +8,7 @@
 namespace Luminumbra::Rendering::Rhi {
 class SceneGeometry;
 class TerrainPool;
-}
+} // namespace Luminumbra::Rendering::Rhi
 
 namespace Luminumbra::Rendering::Rhi::Gl {
 
