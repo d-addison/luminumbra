@@ -340,6 +340,7 @@ add_test(NAME MovingResidencyContract
 set_tests_properties(MovingResidencyContract PROPERTIES LABELS "streaming")
 
 add_executable(creature_continuation_test common/CreatureContinuation_test.cpp
+    common/GameSessionCreatures_test.cpp
     common/CreatureCoarse_test.cpp
     common/RegionRng_test.cpp
     ai/creature_region_gates_test.cpp
