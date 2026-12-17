@@ -11,6 +11,7 @@
 #include <fstream>
 #include <iostream>
 #include <iterator>
+#include <nlohmann/json.hpp>
 #include <stdexcept>
 #include <string>
 #include <system_error>
@@ -42,6 +43,7 @@
 #include "luminumbra_common/animation/BodyRootPath.h"
 #include "luminumbra_common/animation/RigCompanion.h"
 #include "luminumbra_common/animation/SkinnedMeshFormat.h"
+#include "luminumbra_common/authoring/StaticMeshFormat.h"
 
 bool process_morph_gltf_checked(const std::string& input_path, const std::string& output_path);
 
@@ -49,13 +51,6 @@ struct Vertex {
     float pos[3];
     float norm[3];
     float uv[2];
-};
-
-struct LMeshHeader {
-    uint32_t magic;
-    uint32_t vertexCount;
-    uint32_t indexCount;
-    float boundingSphere[4];
 };
 
 namespace {
@@ -66,6 +61,9 @@ using luminumbra::animation::kMaxJointsPerSkeleton;
 using luminumbra::animation::Lms2Header;
 using luminumbra::animation::Lms2Joint;
 using luminumbra::animation::SkinnedVertexData;
+using Luminumbra::Authoring::LMeshAlphaMode;
+using Luminumbra::Authoring::LMeshHeader;
+using Luminumbra::Authoring::LMeshMaterial;
 
 // Use a common denominator for all four remainders. Subtracting independently
 // rounded fractions would break ties (for example, weights 1, 1, 3, 4).
@@ -325,6 +323,50 @@ bool ValidateStaticLocal(const ImportMatrix& local, size_t index) {
         return ImportError("scene.singular_transform",
                            "Remove singular transform on node " + std::to_string(index));
     return true;
+}
+
+// Ordinary geometry still uses LMSH. For a kit part keep the authored factors
+// separate so a scalar above one never gets clamped into core glTF RGB.
+bool StaticMaterialFor(const cgltf_material* source, LMeshMaterial& result) {
+    if (!source)
+        return true;
+    if (source->has_emissive_strength)
+        return ImportError("material.extension", "Use luminumbra_emission for kit intensity.");
+    if (source->alpha_mode == cgltf_alpha_mode_blend)
+        result.alpha_mode = LMeshAlphaMode::Blend;
+    else if (source->alpha_mode == cgltf_alpha_mode_mask)
+        result.alpha_mode = LMeshAlphaMode::Mask;
+
+    std::copy_n(source->emissive_factor, 3, result.emissive.begin());
+    const bool emits =
+        result.emissive != std::array<float, 3>{} || source->emissive_texture.texture;
+    result.emission_intensity = emits ? 1.f : 0.f;
+    if (source->extras.data) {
+        const auto extras = nlohmann::json::parse(source->extras.data, nullptr, false);
+        if (extras.is_discarded())
+            return ImportError("material.extras", "Invalid material extras.");
+        if (extras.contains("luminumbra_emission")) {
+            const auto& emission = extras.at("luminumbra_emission");
+            if (emission.size() != 1 || !emission.contains("intensity") ||
+                !emission.at("intensity").is_number())
+                return ImportError("material.emission", "Expected a single numeric intensity.");
+            const double intensity = emission.at("intensity").get<double>();
+            if (!(intensity >= 0 && intensity <= 8) || (intensity > 0 && !emits))
+                return ImportError("material.emission",
+                                   "Expected intensity in [0,8] and an emission source.");
+            result.emission_intensity = static_cast<float>(intensity);
+            if (intensity > 0 && result.emissive == std::array<float, 3>{})
+                result.emissive.fill(1.f); // Texture-only kit emission.
+        }
+    }
+    if (emits || result.alpha_mode != LMeshAlphaMode::Opaque) {
+        result.alpha_cutoff = source->alpha_cutoff;
+        if (source->has_pbr_metallic_roughness)
+            std::copy_n(
+                source->pbr_metallic_roughness.base_color_factor, 4, result.base_color.begin());
+    }
+    return result.valid() ||
+           ImportError("material.factor", "Expected finite material factors in [0,1].");
 }
 
 bool AppendStaticPrimitive(const cgltf_primitive& primitive,
@@ -1831,7 +1873,7 @@ bool process_gltf_checked(const std::string& input_path, const std::string& outp
     }
 
     // Skinned assets take the LMS2 path; unskinned input continues through the
-    // LMSH writer below. Identity geometry retains its existing byte layout;
+    // Static writer below. Identity geometry retains its existing byte layout;
     // scene instances and transforms are now baked into the static geometry.
     if (data->skins_count > 0) {
         std::vector<const cgltf_node*> selected;
@@ -1857,6 +1899,8 @@ bool process_gltf_checked(const std::string& input_path, const std::string& outp
     }
     std::vector<Vertex> master_raw_vertices;
     std::vector<uint32_t> master_indices;
+    LMeshMaterial material;
+    bool selected_material = false;
     // --primitive keeps identifying a source mesh primitive, independently of
     // node traversal order. Every selected instance of that primitive is baked.
     std::vector<size_t> primitiveOffsets(data->meshes_count, 0);
@@ -1868,6 +1912,18 @@ bool process_gltf_checked(const std::string& input_path, const std::string& outp
             const size_t primitiveIndex = primitiveOffsets[meshIndex] + i;
             if (g_only_primitive >= 0 && primitiveIndex != static_cast<size_t>(g_only_primitive))
                 continue;
+            LMeshMaterial part;
+            if (!StaticMaterialFor(instance.mesh->primitives[i].material, part)) {
+                cgltf_free(data);
+                return false;
+            }
+            if (selected_material && part != material) {
+                cgltf_free(data);
+                return ImportError("material.mixed",
+                                   "Use --primitive to compile distinct kit materials separately.");
+            }
+            material = part;
+            selected_material = true;
             if (!AppendStaticPrimitive(instance.mesh->primitives[i],
                                        instance,
                                        primitiveIndex,
@@ -2000,7 +2056,9 @@ bool process_gltf_checked(const std::string& input_path, const std::string& outp
     }
 
     LMeshHeader header;
-    header.magic = *reinterpret_cast<const uint32_t*>("LMSH");
+    const bool has_material = material != LMeshMaterial{};
+    header.magic = has_material ? Luminumbra::Authoring::kLMeshMagic
+                                : Luminumbra::Authoring::kLMeshLegacyMagic;
     header.vertexCount = (uint32_t)unique_vertex_count;
     header.indexCount = (uint32_t)optimized_indices.size();
     memcpy(header.boundingSphere, sphere, sizeof(sphere));
@@ -2010,6 +2068,8 @@ bool process_gltf_checked(const std::string& input_path, const std::string& outp
                   static_cast<std::streamsize>(unique_vertex_count * sizeof(Vertex)));
     outFile.write(reinterpret_cast<const char*>(optimized_indices.data()),
                   static_cast<std::streamsize>(optimized_indices.size() * sizeof(uint32_t)));
+    if (has_material)
+        outFile.write(reinterpret_cast<const char*>(&material), sizeof(material));
     outFile.close();
 
     std::cout << "Successfully processed '" << input_path << "' -> '" << output_path << "'"

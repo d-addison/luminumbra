@@ -28,8 +28,12 @@ using Detail::Require;
 constexpr std::size_t kDocumentLimit = 1024 * 1024;
 constexpr std::size_t kOutputLimit = 256 * 1024 * 1024;
 
-void Fields(const Json& value, std::initializer_list<std::string_view> names) {
-    Require(value.is_object() && value.size() == names.size(), "Unsupported prefab fields");
+void Fields(const Json& value,
+            std::initializer_list<std::string_view> names,
+            std::string_view optional = {}) {
+    const bool extra = !optional.empty() && value.contains(optional);
+    Require(value.is_object() && value.size() == names.size() + (extra ? 1u : 0u),
+            "Unsupported prefab fields");
     for (const auto name : names)
         Require(value.contains(std::string(name)), "Missing prefab field");
 }
@@ -218,7 +222,8 @@ Material(const Json& value,
             "double_sided",
             "textures",
             "normal_scale",
-            "occlusion_strength"});
+            "occlusion_strength"},
+           "emission");
     Vector(value.at("base_color"), 4, 0, 1);
     Vector(value.at("emissive"), 3, 0, 1);
     for (const auto key : {"metallic", "roughness", "alpha_cutoff", "occlusion_strength"})
@@ -229,6 +234,16 @@ Material(const Json& value,
     Require(mode == "OPAQUE" || mode == "MASK" || mode == "BLEND", "Unsupported alpha mode");
     const auto& maps = value.at("textures");
     Require(maps.is_object() && maps.size() <= 5, "Invalid material texture map");
+    if (value.contains("emission")) {
+        const auto& emission = value.at("emission");
+        Fields(emission, {"schema", "intensity"});
+        Require(emission.at("schema") == "luminumbra.emission.v1", "Unknown emission schema");
+        const auto intensity = Number(emission.at("intensity"), 0, 8);
+        const auto& rgb = value.at("emissive");
+        Require(intensity == 0 || maps.contains("emissiveTexture") ||
+                    std::any_of(rgb.begin(), rgb.end(), [](const Json& v) { return v != 0; }),
+                "Emission intensity requires an emissive factor or texture");
+    }
     auto material = std::make_shared<PrefabMaterial>();
     material->properties = value;
     Json common_coordinates;
