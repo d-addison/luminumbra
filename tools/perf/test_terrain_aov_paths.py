@@ -3,12 +3,15 @@ import importlib.util
 import os
 from pathlib import Path
 import stat
+import sys
 import tempfile
 import types
 import unittest
 from unittest import mock
 
-import sys
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools/ci"))
+from fault_paths import same_path
+
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from test_fixture_hash import directory_link, remove_directory_link, symlink_or_skip
@@ -72,7 +75,7 @@ class TerrainAovPathTests(unittest.TestCase):
         for name in names:
             for mode in (stat.S_IFIFO, stat.S_IFSOCK, stat.S_IFCHR, stat.S_IFBLK, stat.S_IFDIR):
                 def status(path, *args, **kwargs):
-                    if path == root / name:
+                    if same_path(path, root / name):
                         return os.stat_result((mode,) + (0,) * 9)
                     return original_stat(path, *args, **kwargs)
 

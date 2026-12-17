@@ -17,6 +17,9 @@ from typing import Any
 import unittest
 from unittest import mock
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools/ci"))
+from fault_paths import same_path
+
 # The registered contract also runs with Python isolated mode.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -285,12 +288,12 @@ class SimBudgetGateTests(unittest.TestCase):
         for name in ("capture.json", "default.json"):
             for mode in (stat.S_IFIFO, stat.S_IFSOCK, stat.S_IFCHR, stat.S_IFBLK, stat.S_IFDIR):
                 def status(path, *args, **kwargs):
-                    if path == directory / name:
+                    if same_path(path, directory / name):
                         return os.stat_result((mode,) + (0,) * 9)
                     return original_stat(path, *args, **kwargs)
 
                 def read(path, *args, **kwargs):
-                    if path == directory / name:
+                    if same_path(path, directory / name):
                         raise AssertionError("unchecked read")
                     return original_read(path, *args, **kwargs)
 
@@ -310,7 +313,7 @@ class SimBudgetGateTests(unittest.TestCase):
             for name in ("capture.json", "default.json"):
                 for mode in (stat.S_IFIFO, stat.S_IFSOCK, stat.S_IFCHR, stat.S_IFBLK, stat.S_IFDIR):
                     def status(path, *args, **kwargs):
-                        if path == directory / name:
+                        if same_path(path, directory / name):
                             return os.stat_result((mode,) + (0,) * 9)
                         return original_stat(path, *args, **kwargs)
 
@@ -332,7 +335,7 @@ class SimBudgetGateTests(unittest.TestCase):
             os.mkfifo(path)
 
             def read(candidate, *args, **kwargs):
-                if candidate == path:
+                if same_path(candidate, path):
                     raise AssertionError("unchecked read")
                 return original_read(candidate, *args, **kwargs)
 

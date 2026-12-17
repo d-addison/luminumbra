@@ -2,7 +2,7 @@
 """Device-free run_client controls with real and injected process timeouts."""
 import argparse
 import copy
-from contextlib import redirect_stderr
+from contextlib import contextmanager, redirect_stderr
 import hashlib
 import importlib.util
 import io
@@ -23,6 +23,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import test_render_contract as contract_fixtures
 sys.path.append(str(Path(__file__).resolve().parents[2] / "tools" / "ci"))
+from fault_paths import same_path
 from hang_guard import HANG_GUARD_SECONDS  # noqa: E402
 
 parser = argparse.ArgumentParser(add_help=False)
@@ -708,13 +709,19 @@ class RenderRunnerEvidenceTests(unittest.TestCase):
         self.assertIsNone(self.receipt()['binary_sha256'])
         self.assertIsNone(self.receipt()['elapsed_seconds'])
 
+    @contextmanager
     def write_failure(self, fail_receipt=False):
         original = runner._atomic_write
+        target = self.paths()[1 if fail_receipt else 0]
+        hits = []
         def write(path, payload):
-            if (path == self.paths()[1]) == fail_receipt:
+            if same_path(path, target):
+                hits.append(path)
                 raise OSError('fixture evidence write refused')
             original(path, payload)
-        return mock.patch.object(runner, '_atomic_write', side_effect=write)
+        with mock.patch.object(runner, '_atomic_write', side_effect=write):
+            yield
+        self.assertTrue(hits, f'evidence write fault never fired for {target}')
 
     def test_capture_write_failure_cannot_mask_timeout(self):
         with self.write_failure(), redirect_stderr(io.StringIO()):
@@ -735,7 +742,7 @@ class RenderRunnerEvidenceTests(unittest.TestCase):
     def test_capture_read_failure_cannot_mask_timeout(self):
         read_bytes = Path.read_bytes
         def read(path):
-            if path == self.runtime / 'capture.json':
+            if same_path(path, self.runtime / 'capture.json'):
                 raise OSError('fixture capture read refused')
             return read_bytes(path)
         with mock.patch.object(Path, 'read_bytes', read), redirect_stderr(io.StringIO()):

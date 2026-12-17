@@ -23,6 +23,7 @@ from test_native_smoke import FAKE, WINDOWS_PLATFORM, smoke_record, sweep_verdic
 import native_smoke
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools/ci"))
+from fault_paths import same_path
 from hang_guard import HANG_GUARD_SECONDS
 
 VERSION = "9.8.7-rc.1"
@@ -35,7 +36,7 @@ class RecordsFixture:
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
-        self.root = Path(temporary.name)
+        self.root = Path(temporary.name).resolve()
         self.inputs = self.root / "inputs"
         self.inputs.mkdir()
         self.out = self.root / "assembled"
@@ -266,7 +267,7 @@ class RecordsTests(RecordsFixture, unittest.TestCase):
             self.summary.write_bytes(b"")
             def attributes(path, *args, **kwargs):
                 info = lstat(path, *args, **kwargs)
-                if Path(path) == self.summary:
+                if same_path(path, self.summary):
                     return SimpleNamespace(st_mode=info.st_mode, st_file_attributes=0x400)
                 return info
             with mock.patch.object(records.os, "lstat", side_effect=attributes):
@@ -294,7 +295,7 @@ class RecordsTests(RecordsFixture, unittest.TestCase):
             alias.symlink_to(outside, target_is_directory=True)
         def attributes(path, *args, **kwargs):
             info = lstat(path, *args, **kwargs)
-            if os.name == "nt" and Path(path) == alias:
+            if os.name == "nt" and same_path(path, alias):
                 return SimpleNamespace(st_mode=info.st_mode, st_file_attributes=0x400)
             return info
         with mock.patch.object(records.os, "lstat", side_effect=attributes):

@@ -31,6 +31,7 @@ from test_render_contract import checkpoint
 from test_plan_qualification import pending_matrix
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools/ci"))
+from fault_paths import same_path
 from hang_guard import HANG_GUARD_SECONDS
 
 MATRIX_PATH = planner.DEFAULT_MATRIX
@@ -1701,7 +1702,7 @@ class HostEvidenceTests(RunnerTestBase):
                 self.assertEqual(payload, self.previous_host)
                 observed.append('restore')
             result = original_write(path, payload)
-            if path == host_path:
+            if same_path(path, host_path):
                 self.assertTrue((self.out / rq.LOCK_NAME).is_file())
                 self.assertEqual(host_path.read_bytes(), self.previous_host)
                 with mock.patch.object(rq, 'run_cells') as launch:
@@ -2393,7 +2394,7 @@ class BuildManifestTests(RealCheckerTests):
         def run(command, **kwargs):
             # Execute the suffixless fixture portably while identity checks and
             # receipt hashing still see the original client path.
-            if Path(command[0]) == client.resolve():
+            if same_path(Path(command[0]), client.resolve()):
                 command = [sys.executable] + command
             return original_run(command, **kwargs)
 

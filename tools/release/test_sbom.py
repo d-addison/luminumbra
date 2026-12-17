@@ -19,6 +19,9 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools/ci"))
+from fault_paths import same_path
+
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import generate_sbom as generator
@@ -319,7 +322,7 @@ class InputTests(SbomFixture):
         original_lstat = Path.lstat
 
         def link_metadata(path, *args, **kwargs):
-            if path == package:
+            if same_path(path, package):
                 return SimpleNamespace(st_mode=stat.S_IFLNK, st_file_attributes=0)
             return original_lstat(path, *args, **kwargs)
 
@@ -417,7 +420,7 @@ class InputTests(SbomFixture):
             intercepted = []
 
             def fake_lstat(path, *args, **kwargs):
-                if path == self.root / "a.txt":
+                if same_path(path, self.root / "a.txt"):
                     intercepted.append(path)
                     info = list(original(path, *args, **kwargs))
                     info[0] = mode
@@ -448,7 +451,7 @@ class InputTests(SbomFixture):
 
         def junction_lstat(path, *args, **kwargs):
             info = original(path, *args, **kwargs)
-            if path == junction:
+            if same_path(path, junction):
                 intercepted.append(path)
                 return SimpleNamespace(st_mode=info.st_mode,
                                        st_file_attributes=stat.FILE_ATTRIBUTE_REPARSE_POINT)
@@ -703,7 +706,7 @@ class GitArchiveTests(SbomFixture):
             intercepted = []
 
             def link_lstat(path, *args, **kwargs):
-                if path == target:
+                if same_path(path, target):
                     intercepted.append(path)
                     return SimpleNamespace(st_mode=mode, st_file_attributes=attributes)
                 return original(path, *args, **kwargs)
