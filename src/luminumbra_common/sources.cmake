@@ -77,6 +77,9 @@ set(COMMON_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/body/BodyNavigation.cpp
     ${CMAKE_CURRENT_LIST_DIR}/body/TraversalAdmission.cpp
     ${CMAKE_CURRENT_LIST_DIR}/body/TraversalAction.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/body/BodyHands.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/game/BodyCustody.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/body/HeldMotion.cpp
 
     # Read-only content overlays
     ${CMAKE_CURRENT_LIST_DIR}/vfs/ContentVfs.cpp

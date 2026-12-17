@@ -621,6 +621,22 @@ handling offsets and the resolved socket. Free-look never steers an item.
   configured cost and starts stagger. Drop, transfer, interruption and
   replay cannot apply a second impulse or duplicate an item.
 
+The isolated A6.1 fixture enters through `game::StepCustody`. Its `hands`
+feature keeps a 28-byte schema-1 slice with the typed object key, grab,
+charge and pending drop sequences, charge ticks and obstruction. The V1
+`handling.throw` press starts charging. Hands module verbs 1 and 2 address
+that press to release or cancel. Verb 3 addresses the grab to drop, and
+releasing grab also requests a drop. A blocked drop retries while attached.
+After a blocked throw the holder can cancel or issue another release.
+
+The fixture resolves claims in typed body order and stages catalogue
+objects in a copy of the ground store. A carried or thrown object retains
+its ground record and ID. A downed proxy keeps its actor key and has no
+independent movement writer. After all sweeps, the optional attachment
+hook checks placement against the resolved roster and other cargo before
+sampling end poses. A successful tick publishes the graph, body slices,
+ground changes and transfer events together. Live hosts leave the hook unset.
+
 ### A single melee clock
 
 `Ready → Windup → Release → Recovery → Ready` owns an action ID, elapsed

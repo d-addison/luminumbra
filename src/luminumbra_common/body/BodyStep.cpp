@@ -282,6 +282,13 @@ BodyStepResult StepBodies(BodyRegistry& registry, std::uint64_t tick, const Step
         visit(StepStage::PoseBegin, item.key);
     }
     for (Work& item : work) {
+        if (hooks.attachments) {
+            if (!hooks.posture)
+                item.end_shapes = entries[item.index].shapes;
+            const auto fault = hooks.attachments(item.proposed, item.end_shapes);
+            if (fault != SweepFault::None)
+                return refuse(RefusalReason::Sweep, fault, item.key);
+        }
         item.pose_end = pose_of(item, item.proposed, PoseBoundary::End);
         visit(StepStage::PoseEnd, item.key);
     }
@@ -340,7 +347,7 @@ BodyStepResult StepBodies(BodyRegistry& registry, std::uint64_t tick, const Step
         BodyEntry& entry = entries[item.index];
         item.resolved.next = item.proposed;
         (void)entry.ledger.Commit(std::move(item.resolved));
-        if (hooks.posture)
+        if (hooks.posture || hooks.attachments)
             entry.shapes = item.end_shapes;
         std::erase_if(entry.pending,
                       [tick](const BodyImpulse& impulse) { return impulse.tick < tick; });
