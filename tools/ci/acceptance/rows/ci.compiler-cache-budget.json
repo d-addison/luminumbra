@@ -1,7 +1,7 @@
 {
   "id": "ci.compiler-cache-budget",
   "source": "docs/development.md#continuous-integration",
-  "statement": "The UCRT64 and MSVC compiler caches use 1200M and 4G respectively on the daily runner's disk, outside the repository cache limit. The five hosted compiler lanes total 2.35 GB per branch; main/devel's newest generations total 4.7 GB, within the unchanged 9.5 GB repository cleanup budget with 4.8 GB to spare. The remaining 5.3 GB of the 10 GB repository limit accommodates other caches, grace-window generations and saves in progress. Extra protected or grace-window caches that exceed the cleanup budget cause cleanup to warn and skip deletion; the margin does not guarantee against cache churn and no extra cache spend is enabled.",
+  "statement": "The UCRT64 and MSVC compiler caches use 1200M and 4G respectively on the daily runner's disk, outside the repository cache limit. The five hosted compiler lanes total 2.45 GB per branch; main/devel's newest generations total 4.9 GB, within the unchanged 9.5 GB repository cleanup budget with 4.6 GB to spare. Only devel and main pushes save compiler caches; pull requests restore the base branch's cache read-only. Each Linux lane's cap holds at least two measured full builds, so a build never runs a ccache cleanup, and a cleanup during the build raises a warning annotation. The remaining 5.1 GB of the 10 GB repository limit accommodates other caches, grace-window generations and saves in progress. Extra protected or grace-window caches that exceed the cleanup budget cause cleanup to warn and skip deletion; the margin does not guarantee against cache churn and no extra cache spend is enabled.",
   "status": "covered",
   "evidence": [
     {

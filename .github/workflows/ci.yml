@@ -335,7 +335,9 @@ jobs:
       - name: Reset compiler cache statistics
         if: ${{ needs.changes.outputs.needs_cpp != 'false' && (always() && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) && (github.event_name != 'workflow_dispatch' || inputs.qualification_capture != true)) }}
         continue-on-error: true
-        run: ccache -z || true
+        run: |
+          ccache -z || true
+          date +%s > "$RUNNER_TEMP/ccache-build-start"
       - name: Build
         if: ${{ needs.changes.outputs.needs_cpp != 'false' }}
         id: build
@@ -361,17 +363,27 @@ jobs:
       - name: Report compiler cache statistics
         if: ${{ needs.changes.outputs.needs_cpp != 'false' && (always() && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) && (github.event_name != 'workflow_dispatch' || inputs.qualification_capture != true)) }}
         continue-on-error: true
-        run: ccache -s || true
+        run: |
+          ccache -s || true
+          python3 -I -B tools/ci/ccache_report.py cleanups --label "Linux / GCC shard ${{ matrix.shard }}/3" || true
       - name: Clean compiler cache before saving
-        if: ${{ matrix.shard == 1 && needs.changes.outputs.needs_cpp != 'false' && (always() && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) && ((github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/devel')) || github.event_name == 'pull_request') && (github.event_name != 'workflow_dispatch' || inputs.qualification_capture != true) && steps.compiler-cache.outcome == 'success' && steps.compiler-cache.outputs.cache-hit != 'true') }}
+        if: ${{ matrix.shard == 1 && needs.changes.outputs.needs_cpp != 'false' && (always() && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) && github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/devel') && steps.compiler-cache.outcome == 'success' && steps.compiler-cache.outputs.cache-hit != 'true') }}
         continue-on-error: true
-        run: ccache --cleanup || true
+        env:
+          BUILD_OUTCOME: ${{ steps.build.outcome }}
+        run: |
+          # A finished build touched every entry it uses, so evict the rest: the saved
+          # cache then holds one full build and the next build has the rest of the cap
+          # for its misses without cleanups.
+          if [ "$BUILD_OUTCOME" = success ] && [ -s "$RUNNER_TEMP/ccache-build-start" ]; then
+            ccache --evict-older-than "$(( $(date +%s) - $(cat "$RUNNER_TEMP/ccache-build-start") + 60 ))s" || true
+          fi
+          ccache --cleanup || true
       - name: Save compiler cache
-        if: ${{ matrix.shard == 1 && needs.changes.outputs.needs_cpp != 'false' && (always() && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) && ((github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/devel')) || github.event_name == 'pull_request') && (github.event_name != 'workflow_dispatch' || inputs.qualification_capture != true) && steps.compiler-cache.outcome == 'success' && steps.compiler-cache.outputs.cache-hit != 'true') }}
-        # Cache writes are best-effort, including collisions on same-SHA reruns. Non-draft
-        # pull requests save too: GitHub scopes that cache to the pull request's merge ref,
-        # so only its own reruns restore it and a cold build of a wide header change can
-        # finish warm on rerun. cache-cleanup.yml keeps pull request caches only briefly.
+        if: ${{ matrix.shard == 1 && needs.changes.outputs.needs_cpp != 'false' && (always() && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) && github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/devel') && steps.compiler-cache.outcome == 'success' && steps.compiler-cache.outputs.cache-hit != 'true') }}
+        # Cache writes are best-effort, including collisions on same-SHA reruns. Only devel
+        # and main pushes save: pull requests restore the base branch's latest cache
+        # read-only, so the Actions cache budget holds one copy per branch, not one per PR.
         continue-on-error: true
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -566,7 +578,7 @@ jobs:
     timeout-minutes: 60
     env:
       CCACHE_COMPILERCHECK: content
-      CCACHE_MAXSIZE: 250M
+      CCACHE_MAXSIZE: 350M
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -599,8 +611,11 @@ jobs:
       - name: Reset compiler cache statistics
         if: ${{ always() && !(github.event_name == 'workflow_dispatch' && inputs.qualification_capture) }}
         continue-on-error: true
-        run: ccache -z || true
+        run: |
+          ccache -z || true
+          date +%s > "$RUNNER_TEMP/ccache-build-start"
       - name: Build with Diligent RHI
+        id: build
         env:
           EVENT_NAME: ${{ github.event_name }}
         run: |
@@ -618,11 +633,22 @@ jobs:
       - name: Report compiler cache statistics
         if: ${{ always() && !(github.event_name == 'workflow_dispatch' && inputs.qualification_capture) }}
         continue-on-error: true
-        run: ccache -s || true
+        run: |
+          ccache -s || true
+          python3 -I -B tools/ci/ccache_report.py cleanups --label "Diligent RHI / software GL" || true
       - name: Clean compiler cache before saving
         if: ${{ always() && github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/devel') && !(github.event_name == 'workflow_dispatch' && inputs.qualification_capture) && steps.compiler-cache.outcome == 'success' && steps.compiler-cache.outputs.cache-hit != 'true' }}
         continue-on-error: true
-        run: ccache --cleanup || true
+        env:
+          BUILD_OUTCOME: ${{ steps.build.outcome }}
+        run: |
+          # A finished build touched every entry it uses, so evict the rest: the saved
+          # cache then holds one full build and the next build has the rest of the cap
+          # for its misses without cleanups.
+          if [ "$BUILD_OUTCOME" = success ] && [ -s "$RUNNER_TEMP/ccache-build-start" ]; then
+            ccache --evict-older-than "$(( $(date +%s) - $(cat "$RUNNER_TEMP/ccache-build-start") + 60 ))s" || true
+          fi
+          ccache --cleanup || true
       - name: Save compiler cache
         if: ${{ always() && github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/devel') && !(github.event_name == 'workflow_dispatch' && inputs.qualification_capture) && steps.compiler-cache.outcome == 'success' && steps.compiler-cache.outputs.cache-hit != 'true' }}
         continue-on-error: true
