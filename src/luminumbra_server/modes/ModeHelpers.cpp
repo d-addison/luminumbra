@@ -120,6 +120,8 @@ Luminumbra::Server::ServerWorldRunnerConfig RunnerConfigFrom(const ServerCliOpti
     config.water_hash_trace = options.water_hash_trace;
     config.water_smoke = options.water_smoke;
     config.sim_budget = options.sim_budget;
+    config.sim_residency =
+        options.sim_budget_profile && !options.sim_budget_profile->residency_max_bytes.empty();
     config.regional_cadence_workload = options.regional_cadence_workload;
     config.regional_diagnostics = options.regional_cadence_workload;
     if (options.sim_budget_profile && options.sim_budget_profile->region_scheduler)
