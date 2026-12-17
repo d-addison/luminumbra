@@ -29,6 +29,14 @@
 #include <span>
 #include <vector>
 
+namespace luminumbra::body {
+class BodyRegistry;
+struct BodyStepResult;
+} // namespace luminumbra::body
+namespace Luminumbra::Replay {
+struct BodyReplayBoot;
+}
+
 namespace Luminumbra::World {
 
 struct PlayerAvatar {
@@ -77,6 +85,13 @@ Vec3 DeterministicAvatarSpawnOffset(std::uint32_t player_id);
 // the zero-avatar headless lane, so the default world_hash/entities sub-hash is
 // unchanged when no players are connected.
 Ecs::EntityRegistrySnapshot BuildAvatarEntitySnapshot(const std::vector<PlayerAvatar>& avatars);
+
+// The entity checksum consumes this byte string directly. Empty body rosters
+// preserve the exact legacy avatar JSON, including the empty projection.
+std::string BuildSessionEntityProjection(const std::vector<PlayerAvatar>& avatars,
+                                         const luminumbra::body::BodyRegistry& roster,
+                                         const luminumbra::body::BodyStepResult& step,
+                                         const Replay::BodyReplayBoot* boot);
 
 // Project avatars into the network replication entity set the
 // authoritative server broadcasts (ReplicationServer::BroadcastSnapshot). Each

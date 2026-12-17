@@ -102,6 +102,7 @@ set(COMMON_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/net/ReplicationAdmission.cpp
     ${CMAKE_CURRENT_LIST_DIR}/net/BodyCommands.cpp
     ${CMAKE_CURRENT_LIST_DIR}/net/BodyPrediction.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/replay/BodyTickRecord.cpp
     #  server/client replication endpoints over ILockstepTransport.
     ${CMAKE_CURRENT_LIST_DIR}/net/ReplicationEndpoint.cpp
     # Steamworks ISteamNetworkingSockets transport (body guarded by

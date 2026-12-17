@@ -290,8 +290,8 @@ append three LE `u32` fields: `daylightNumerator`, `daylightDenominator`,
 `lunarCycleDays` (28 payload bytes). They encode resolved values independently
 of source JSON. Representable legacy calendars preserve their enabled-clock
 hash bytes. The calendar change leaves container v2, LMR1, ARL1 and entity/chunk
-formats unchanged. Lockstep and LREC1 use version 3 for configuration and preset
-identity binding; see the [identity contract](development/system-config-identity.md).
+formats unchanged. Lockstep Hello v4 and all supported LREC1 versions bind
+configuration and preset identity. See the [identity contract](development/system-config-identity.md).
 Save calls inside a simulation catch-up batch remain refused; successful
 snapshots observe completed tick boundaries.
 
@@ -455,9 +455,9 @@ resolved preset-content identities before admitting state or stepping ticks. The
 content identity binds canonical preset JSON and a sorted manifest of exact biome
 and structure dependency bytes; generation uses that immutable snapshot. Runtime
 and soak TCP slots release peers that fail to complete a matching Hello within
-10 seconds (issue #315). The shared networking Hello is version 4; LREC1 replay
-uses version 3 for complete streams and version 4 for diagnostic suffixes with
-an elided prefix. Readers accept both; older Hello layouts are refused. See the
+10 seconds (issue #315). The shared networking Hello is version 4. Replay readers
+distinguish complete recordings from diagnostic suffixes with an elided prefix.
+Older Hello layouts are refused. See the
 [identity contract](development/system-config-identity.md) for the effective
 SystemConfig/presentation split, refusal rules and dependency encoding.
 
@@ -582,13 +582,16 @@ simulation or hash results; a failed artifact is never reported as successful.
 On desync, the recorder finalizes LREC1 at the configured dump destination and
 populates the existing `LockstepStatus::dump_path` (the server's peer destination
 still appends `.peer`). It keeps every retained input and the local checkpoints
-through the divergence. When the prefix has rotated away, the header is version 4 and an `ElidedPrefix`
+through the divergence. When the prefix has rotated away, an `ElidedPrefix`
 record contains its last tick and a rolling FNV-1a digest of its exact encoded
 record bytes. `ReadReplay` exposes `elided_through_tick` and
 `elided_prefix_digest`; these artifacts support diagnostics, and `--replay`
-explicitly refuses to replay them from the seed. Recordings with no elided
-prefix keep the byte-identical version-3 LREC1 contents. The optional
-`LockstepHooks::record_replay_tick` remains available for additional bounded,
+explicitly refuses to replay them from the seed. LREC1 uses 3/4 for legacy complete/suffix
+recordings, 5/6 for the original authority boot and 7/8 for scheduled weather.
+The [body controller fixture](@ref body-network) uses 9/10 with a version 2
+boot descriptor. It retains only consumed ticks through the divergence and
+checks the final tick even when it falls between scheduled checkpoints.
+The optional `LockstepHooks::record_replay_tick` remains available for additional bounded,
 caller-owned recording; the buffering `ReplayWriter` must not be used as an
 unbounded full-session sink.
 
@@ -1051,8 +1054,8 @@ cache retries I/O failures at five-second intervals using the existing frame
 clock, logs only changed failure diagnostics and recovery, and caches successful
 loads (including empty directories and valid neighbours of malformed JSON).
 
-Hello v4 carries negotiated lockstep admission limits; complete LREC1 streams use
-version 3 and elided diagnostic suffixes use version 4. Binding species does not
+Hello v4 carries negotiated lockstep admission limits. Legacy LREC1 streams use
+version 3 and their elided diagnostic suffixes use version 4. Binding species does not
 change those layouts. A species mismatch refuses TCP admission, lockstep handshake
 and replay verification before simulation advances. Existing content-mismatch
 diagnostics apply; lockstep and replay name

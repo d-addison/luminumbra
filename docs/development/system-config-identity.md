@@ -258,8 +258,10 @@ Preserving an override on an absent-ledger load can change nondefault scheduling
 derived world/replay hashes compared with the previous default-substitution bug; no pins
 for that incorrect behavior are retained or introduced.
 
-Lockstep Hello is version 4. Complete LREC1 streams use version 3; diagnostic suffixes
-with an elided prefix use version 4. Replay readers accept both versions. Hello and
+Lockstep Hello is version 4. LREC1 complete and diagnostic versions come in pairs.
+The legacy layout uses 3/4, authority boot v1 uses 5/6, weather schedules use
+7/8 and the isolated body fixture uses 9/10 with authority boot v2. Only a
+complete recording supports playback from seed. Hello and
 replay headers carry length-prefixed configuration identity and `preset_content_hash`
 strings. Versions 1
 and 2 are explicitly rejected because they cannot bind resolved preset content.
@@ -423,9 +425,10 @@ with no extension path. `ReplicationClient::SendUsercmd` sends those bytes uncha
 uses these same endpoints. TCP lockstep instead encodes `InputMsg` through
 `EncodeInput`/`DecodeInput` with a separately length-prefixed opaque blob. Desync dumps
 write those merged blobs through `ReplayWriter::RecordInput`; replay streams use
-`RecordInput`/`ReadReplay`, never `DecodeUsercmd`. Headless recordings use empty input
-blobs. Replay regression fixtures generate empty or arbitrary opaque blobs with those
-replay APIs; smoke artifact fixtures contain options and result/hash metadata, not encoded
+`RecordInput`/`ReadReplay`, never `DecodeUsercmd`. Ordinary headless recordings use
+empty input blobs. The body fixture encodes each confirmed set with `EncodeBodyTick`.
+Legacy replay regression fixtures generate empty or arbitrary opaque blobs with those
+replay APIs. Smoke artifact fixtures contain options and result/hash metadata, not encoded
 replication commands. No checked-in binary replay/command stream or alternate command
 encoder was found. Thus no existing valid command stream requires trailing bytes; opaque
 lockstep/replay blobs keep their existing independent length contracts.

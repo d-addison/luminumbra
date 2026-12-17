@@ -2176,6 +2176,7 @@ add_executable(world_open_refusal_test
     # One owner per tick: the session and runner hosts.
     simulation/BodyHosts_test.cpp
     net/BodyPredictionHistory_test.cpp
+    common/BodyReplayCheckpoints_test.cpp
     ../src/luminumbra_server/modes/Replicate.cpp
     ../src/luminumbra_client/world/WorldgenOverride.cpp
     persistence/async_saved_world_catalog_test.cpp

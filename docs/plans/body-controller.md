@@ -71,9 +71,9 @@ and `server/` abbreviate `src/luminumbra_client/`, `src/luminumbra_common/` and
 | `common/net/ReplicationEndpoint.cpp`, `ReplicationServer::BroadcastSnapshotEntities` | Snapshot generation sets the acknowledged tick from the latest inbound command, scopes interest around the client's avatar and can delta against acknowledged snapshots. Separate consumption from receipt and anchor interest to the controlled body. |
 | `common/net/ReplicationEndpoint.h`, `LocalPlayerPredictor::Reconcile` and `SnapshotInterpolator::Sample` | The legacy path replays constant-speed XZ steps and clamps remote interpolation at the ends. The isolated body fixture binds `BodyPrediction` and `BodySnapshotInterpolator` explicitly. |
 | `common/net/GnsTransport.cpp`, `GnsTransport::SendFrame`, `NetSocketsTransport.cpp`, `NetSocketsTransport::SendFrame`, `ReplicationEndpoint.cpp`, `ReplicationClient::SendUsercmd` and `NetworkSim.h`, `NetworkConditions`, `NetworkSim::Tick` | GNS maps delivery through the shared sockets adapter. Commands use unreliable delivery. The simulator schedules seeded delay, jitter and unreliable loss in ticks. Exercise that seam. |
-| `common/replay/ReplayStream.h`, `ReplayHeader`, `InputRecord`, `SupportedVersion`, `QueuedReplayRecorder` and `server/modes/Replay.cpp`, `RunRecord`, `RunReplay`, `CaptureCheckpoint` | LREC1 versions 3–8 carry opaque tick inputs. This server mode writes and requires empty records, checks every 30 ticks and at the end, and compares region schedules where enabled. A client frame replay alone cannot prove session replay. |
-| `common/world/AuthorityBootDescriptor.h`, `AuthorityBootDescriptor::kVersion`, `EncodeAuthorityBootDescriptor` and `common/ai/EcologyHash.h`, `ComputeEcologySubHash` | Boot version 1 has fixed gate and parameter slots. Regional ecology v3 hashes the serialized creature snapshot. Keep a distinct boot version and update the ecology domain tag when its projection changes. |
-| `server/ServerWorldRunner.cpp`, `ComputeWorldHashAndSubHashes`, `common/world/PlayerAvatar.h`, `BuildAvatarEntitySnapshot` and `common/core/SystemConfig.h`, `SimulationIdentityValues::kAuthorityRulesRevision` | Avatar projection feeds the entities sub-hash. The current compiled authority revision is 17. Bind future body rules and full state explicitly. |
+| `common/replay/ReplayStream.h`, `ReplayHeader`, `InputRecord`, `SupportedVersion`, `QueuedReplayRecorder` and `server/modes/Replay.cpp`, `RunRecord`, `RunReplay`, `CaptureCheckpoint` | The ordinary headless modes keep empty inputs on LREC1 versions 3–8. The explicit body fixture writes consumed inputs in version 9. Version 10 retains a diagnostic suffix. Both paths compare checkpoints every 30 ticks and at the end, plus region schedules where enabled. |
+| `common/world/AuthorityBootDescriptor.h`, `AuthorityBootDescriptor::kVersion`, `EncodeAuthorityBootDescriptor` and `common/ai/EcologyHash.h`, `ComputeEcologySubHash` | Boot version 1 keeps 25 gates and 46 parameters. Version 2 appends the pinned body identity, session epoch and initial source roster. Regional ecology v3 still hashes the serialized creature snapshot. |
+| `server/ServerWorldRunner.cpp`, `ComputeWorldHashAndSubHashes`, `common/world/PlayerAvatar.h`, `BuildAvatarEntitySnapshot` and `common/core/SystemConfig.h`, `SimulationIdentityValues::kAuthorityRulesRevision` | Both server hash paths use `BuildSessionEntityProjection`. An empty body roster preserves the avatar snapshot exactly. Body fixtures use the existing effective authority revision for the selected region setting. |
 | `common/mods/NativePluginLoader.h`, `NativePluginLoader::load` and `include/luminumbra/abi/luminumbra_abi.h`, `LumHostApi`, `LumPluginInfo` | Trust and exact binary pins are explicit. The C boundary has version, residency, rules revision and procedure lookup. Supply a typed C++ wrapper and retain that boundary. |
 
 ## One body, one tick {#body-core}
@@ -957,6 +957,31 @@ smooths displacements up to 100 mm only while the presentation path is clear.
 These fixture choices leave live authority and saves unchanged.
 
 ### Reproduction
+
+The A7.3 server fixture takes a `BodyRecording` before tick one. It uses the
+compiled neutral biped and a deterministic patrol. A 24-byte module slice
+stores the source ID, policy epoch, first tick of the current control grant
+and a running digest of discrete actions. Repeated edge IDs add no action.
+It leaves default CLI recording and save authority unchanged. The fixture
+pins body, rig, item and module digests through the body Hello codec.
+Offsets use signed millimetres relative to the resolved spawn. The bounded
+roster names at most 64 owners by typed key and includes initial parent links.
+
+LREC1 version 9 uses authority boot descriptor 2. A tick has at most 128 KiB
+of body input and carries one grant per source in increasing source ID order.
+Each external source carries up to three canonical intent packets, its resolved
+gap length and its late receipts. A late press retains its original deadline
+and records any terminal decision reached on the consuming tick. A source
+transfer advances the target's control epoch and excludes commands from
+before the grant. A policy change advances the policy epoch. AI sources carry
+only the digest of the command to recompute. Playback validates the stream
+and the grants before world creation, then checks AI on each committed tick.
+Version 10 records the elided prefix boundary and digest for diagnostics.
+
+In the two-peer fixture, the lower client ID owns the first external typed
+key at boot. Peer slots stay separate until both commands are available.
+Only the settled result reaches the recorder, in source order. Client ID,
+lookahead and arrival order are absent from the consumed set.
 
 Project canonical bodies sorted by typed ID into the entities check alongside
 avatars, including authority digests, action queues, control links, motion,
