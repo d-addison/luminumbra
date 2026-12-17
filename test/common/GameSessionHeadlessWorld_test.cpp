@@ -2287,7 +2287,7 @@ TEST_P(SavedWorldPresetTest, NormalCreationRefusalsRetainDirtySessionAndExitSave
             GameSession reopened;
             Configure(reopened);
             ASSERT_TRUE(reopened.LoadWorld(id)) << reopened.GetWorldOpenError();
-            EXPECT_EQ(reopened.GetSimulationTickCount(), GetParam() ? 3u : 0u);
+            EXPECT_EQ(reopened.GetSimulationTickCount(), 3u);
             if (GetParam()) {
                 EXPECT_EQ(reopened.GetActiveRegionLedger().encode(),
                           session.GetActiveRegionLedger().encode());
@@ -4213,6 +4213,13 @@ TEST(GameSessionHeadlessWorldTest, ExplicitlyDisabledCallbacksKeepLegacySavesLoa
     ASSERT_TRUE(session.SaveWorld());
     const auto save = session.GetWorldSaveDir();
     const auto before = ReadClockTestFile(save / "world_info.json");
+    // A world that has not ticked records no ambient tick.
+    EXPECT_FALSE(nlohmann::json::parse(before).contains("legacyAmbientTick"));
+    const auto ticked = [&before](std::uint64_t tick) {
+        auto metadata = nlohmann::json::parse(before);
+        metadata["legacyAmbientTick"] = tick;
+        return metadata;
+    };
     const double dt = session.GetSimulationClock().fixed_dt();
     bool called = false;
     session.GetSimulationEventBus().subscribe([&](const auto&) {
@@ -4222,13 +4229,19 @@ TEST(GameSessionHeadlessWorldTest, ExplicitlyDisabledCallbacksKeepLegacySavesLoa
         EXPECT_TRUE(session.SaveWorldState());
         EXPECT_TRUE(session.SaveWorldStateTo(
             root.path() / "legacy-explicit", nullptr, /*full_snapshot=*/true));
-        EXPECT_EQ(ReadClockTestFile(root.path() / "legacy-explicit/world_info.json"), before);
+        // The callback runs inside tick 1, so saves made here record that tick and
+        // nothing else changes in the metadata.
+        EXPECT_EQ(nlohmann::json::parse(
+                      ReadClockTestFile(root.path() / "legacy-explicit/world_info.json")),
+                  ticked(1));
         EXPECT_TRUE(P::WorldSaveService::validate_save(root.path() / "legacy-explicit"));
         EXPECT_TRUE(session.LoadWorldState());
         EXPECT_TRUE(session.LoadWorldStateFrom(save));
+        // A legacy load resumes at the saved tick.
+        EXPECT_EQ(session.GetSimulationTickCount(), 1u);
         EXPECT_EQ(session.TickSimulation(dt), 1u);
         EXPECT_EQ(session.GetSimulationTickCount(), 2u);
-        EXPECT_EQ(ReadClockTestFile(save / "world_info.json"), before);
+        EXPECT_EQ(nlohmann::json::parse(ReadClockTestFile(save / "world_info.json")), ticked(1));
         // Failed world opens historically reached catalog validation even in a
         // callback. A successful open clears the bus, so do not mutate its handlers.
         EXPECT_FALSE(session.LoadWorld("missing-world"));
@@ -4326,15 +4339,44 @@ TEST(GameSessionHeadlessWorldTest, ExplicitlyDisabledKeepsLegacyMetadataBytesAnd
     ASSERT_EQ(ReadClockTestFile(path), before);
     ASSERT_TRUE(session.LoadWorld(m.worldId));
     EXPECT_EQ(session.GetRenderCalendar(), Luminumbra::world::WorldCalendar{});
-    for (int i = 0; i < 10; ++i)
-        session.TickSimulation(session.GetSimulationClock().fixed_dt());
-    EXPECT_EQ(session.FoldClockIntoEcologyHash("legacy-ecology"), "legacy-ecology");
+    // Saves that never ticked keep their bytes, and a save without the key loads at tick 0.
     ASSERT_TRUE(session.SaveWorldState());
     ASSERT_TRUE(session.SaveWorld());
     EXPECT_EQ(ReadClockTestFile(path), before);
     ASSERT_TRUE(loaded.LoadWorld(m.worldId));
     EXPECT_EQ(loaded.GetSimulationTickCount(), 0u);
     EXPECT_EQ(ReadClockTestFile(path), before);
+    for (int i = 0; i < 10; ++i)
+        session.TickSimulation(session.GetSimulationClock().fixed_dt());
+    EXPECT_EQ(session.FoldClockIntoEcologyHash("legacy-ecology"), "legacy-ecology");
+    ASSERT_TRUE(session.SaveWorldState());
+    ASSERT_TRUE(session.SaveWorld());
+    // Once the world has ticked, only the ambient tick key is added.
+    auto ticked = expected;
+    ticked["legacyAmbientTick"] = 10u;
+    const auto after = ticked.dump(4) + "\n";
+    EXPECT_EQ(ReadClockTestFile(path), after);
+    ASSERT_TRUE(loaded.LoadWorld(m.worldId));
+    EXPECT_EQ(loaded.GetSimulationTickCount(), 10u);
+    EXPECT_EQ(ReadClockTestFile(path), after);
+    // A malformed ambient tick is refused rather than read as zero.
+    for (const auto& invalid : {nlohmann::json(-1),
+                                nlohmann::json("10"),
+                                nlohmann::json(1.5),
+                                nlohmann::json(true),
+                                nlohmann::json(nullptr)}) {
+        SCOPED_TRACE(invalid.dump());
+        auto corrupt = expected;
+        corrupt["legacyAmbientTick"] = invalid;
+        std::ofstream(path, std::ios::binary | std::ios::trunc) << corrupt.dump(4) + "\n";
+        GameSession refused;
+        refused.SetRootPath(root.root_string());
+        refused.SetJobSystem(&jobs);
+        refused.SetActiveRegionsEnabled(false);
+        EXPECT_FALSE(refused.LoadWorld(m.worldId));
+        EXPECT_NE(refused.GetWorldOpenError().find("legacy ambient tick"), std::string::npos)
+            << refused.GetWorldOpenError();
+    }
 }
 
 TEST(GameSessionHeadlessWorldTest, RenderCalendarMarkerLifecycleAndSnapshotReplacement) {
@@ -4369,7 +4411,10 @@ TEST(GameSessionHeadlessWorldTest, RenderCalendarMarkerLifecycleAndSnapshotRepla
     ASSERT_EQ(session.TickSimulation(session.GetSimulationClock().fixed_dt()), 1u);
     EXPECT_EQ(session.FoldClockIntoEcologyHash("ecology"), "ecology");
     ASSERT_TRUE(session.SaveWorld());
-    EXPECT_EQ(ReadClockTestFile(save / "world_info.json"), before);
+    // After a tick only the ambient tick key joins the marked metadata.
+    auto ticked = metadata;
+    ticked["legacyAmbientTick"] = 1u;
+    EXPECT_EQ(nlohmann::json::parse(ReadClockTestFile(save / "world_info.json")), ticked);
     const auto snapshot = root.path() / "marked-snapshot";
     ASSERT_TRUE(session.SaveWorldStateTo(snapshot));
     EXPECT_EQ(

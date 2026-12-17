@@ -394,9 +394,13 @@ the enabled clock's canonical hash contribution. The calendar change does not
 alter replay layouts; the current configuration and preset identity contract
 is described below.
 
-With `sim.active_regions` disabled, opening a world restarts the tick counter
-at zero and biological consumers retain their legacy periods. Explicit snapshot
-loads retain the running simulation tick. New disabled worlds carry
+With `sim.active_regions` disabled, a world that has ticked records the
+completed tick in the optional `legacyAmbientTick` key of `world_info.json`, and
+opening it resumes the tick counter there so wind, weather and Aether field state
+and their hash components match the live world. A world that never ticked omits
+the key, and an older save without the key opens at tick zero. An invalid key
+value refuses the open. Biological consumers retain their legacy periods.
+Explicit snapshot loads retain the running simulation tick. New disabled worlds carry
 a presentation-only `renderCalendar` marker with the complete version 2 object;
 it neither requires active regions nor contributes to the disabled simulation
 hash. Existing unmarked disabled worlds retain symmetric 216,000-tick rendering
