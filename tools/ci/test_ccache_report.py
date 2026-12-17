@@ -361,6 +361,31 @@ class ReportTests(unittest.TestCase):
         self.assertIn("::warning::Lane", output)
         self.assertEqual(self.run_report(stats, log, "--fail-above")[0], 1)
 
+    def run_cleanups(self, stats: str) -> tuple[int, str]:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "stats.tsv"
+            path.write_text(stats, encoding="utf-8")
+            captured = io.StringIO()
+            with redirect_stdout(captured):
+                status = report.main(["cleanups", "--label", "Linux / GCC shard 2/3", "--stats-file", str(path)])
+            return status, captured.getvalue()
+
+    def test_cleanups_during_the_build_warn_without_failing(self) -> None:
+        # Devel shard 2/3 of run 49911303286 at the 400M cap: 85 cleanups, cache full.
+        stats = ("cache_miss\t440\ndirect_cache_hit\t615\npreprocessed_cache_hit\t24\n"
+                 "cleanups_performed\t85\ncache_size_kibibyte\t390300\nmax_cache_size_kibibyte\t390625\n")
+        status, output = self.run_cleanups(stats)
+        self.assertEqual(status, 0)
+        self.assertEqual(output.count("\n"), 1)
+        self.assertTrue(output.startswith("::warning::Linux / GCC shard 2/3: ccache ran 85 cleanups"), output)
+        self.assertIn("(400 MB of the 400 MB cap)", output)
+        self.assertIn("raise CCACHE_MAXSIZE", output)
+
+    def test_cleanups_are_quiet_when_the_cache_never_evicted(self) -> None:
+        for stats in ("cache_miss\t440\ncleanups_performed\t0\n", "cache_miss\t440\n", "", "cleanups_performed\tx\n"):
+            with self.subTest(stats=stats):
+                self.assertEqual(self.run_cleanups(stats), (0, ""))
+
     def test_report_is_quiet_below_the_limit(self) -> None:
         status, output, summary = self.run_report("cache_miss\t99\ncalled_for_link\t1\n", None, "--fail-above")
         self.assertEqual(status, 0)

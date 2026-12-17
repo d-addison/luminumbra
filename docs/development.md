@@ -157,7 +157,7 @@ RmlUi's pack to its normal ownership and patch checks.
 ## Continuous integration
 
 The Linux/GCC and ASan lanes use bounded ccache at 400M and 1200M respectively.
-Diligent RHI, preview-frame and paired performance use 250M each; UCRT64 uses
+Diligent RHI uses 350M; preview-frame and paired performance use 250M each; UCRT64 uses
 1200M (1.2 GB) and MSVC 4G on the daily runner's disk, outside the repository
 cache limit. Qualification captures bypass
 the cache. Hosted lanes' immutable save keys include
@@ -165,22 +165,41 @@ the commit SHA; restores prefer the matching CMake configuration prefix where
 available, then the lane prefix. Caches are trimmed with `ccache --cleanup`
 before saving, and cache-save failures cannot
 fail a job. At the five hosted lanes' configured caps, one generation per branch totals
-400 + 1200 + 250 + 250 + 250 = 2350 MB (2.35 GB), or 4.7 GB across
-main/devel, fitting within the 9.5 GB cleanup budget with 4.8 GB to spare. That
-leaves 5.3 GB of the repository's 10 GB cache limit for package and analysis
+400 + 1200 + 350 + 250 + 250 = 2450 MB (2.45 GB), or 4.9 GB across
+main/devel, fitting within the 9.5 GB cleanup budget with 4.6 GB to spare. That
+leaves 5.1 GB of the repository's 10 GB cache limit for package and analysis
 caches, grace-window generations and saves in progress. Devel receives frequent pushes; main rarely
 does. Main's newest caches remain reserved even when old, so infrequent main
 pushes do not create more headroom. The hosted lanes use standard runners and the
-existing cache actions, with zero extra cache spend and no paid cache service. The Linux/GCC lane's
-shard 1 also saves on non-draft pull requests (at most 400 MB each). GitHub scopes that cache to
-the pull request's merge ref, so only its own reruns restore it: a pull request whose header
-changes miss most of devel's cache can rerun warm instead of exceeding the job limit. Cleanup
-never reserves a pull request cache as a newest generation; it survives only the one-hour grace
-window or while a run of its SHA is queued or running.
+existing cache actions, with zero extra cache spend and no paid cache service.
+
+Only devel and main pushes save compiler caches. Pull requests restore the base
+branch's newest cache through the lane prefix and never save their own copy: a
+pull request run builds its merge ref, which already contains the latest devel,
+so devel's cache is the best match, and per-pull-request copies (about 390 MB
+each) had filled more than half of the 10 GB limit.
+`tools/ci/test_cache_retention.py` fails if any cache save can run on a pull
+request.
+
+Each Linux lane's cap holds the generation it restores plus the misses of one
+complete cold build, so a build never runs a ccache cleanup. A cleanup during the
+build evicts the least recently used entries, including restored ones that later
+translation units still need. One complete cold Linux/GCC release build caches
+at most 141 MB (1079 cacheable compilations, ccache 4.9.1 and GCC 13.3, measured on
+devel 2c2db18d67: 111 MB after the first 915); the Diligent lane's whole-tree push
+build caches about 16 MB more for DiligentCore's 389 extra compilations, at most
+157 MB. The 400M and 350M caps keep
+at least twice those sizes, and the test records both measurements. Before
+saving, a push whose build succeeded evicts every entry the build did not touch
+(`ccache --evict-older-than` the build's age), so the saved cache is one build's
+working set. The report step then runs `tools/ci/ccache_report.py cleanups`, which
+emits a warning annotation when ccache cleaned up during the build: the cap has
+become smaller than the restored cache plus this build's misses, so measure a full
+build again and raise it.
 Fast compile also saves verified FetchContent sources under an exact dependency
 key, with a 500 MB uncompressed save cap and one retained generation per branch.
-Those two source generations add at most 1 GB to the 4.7 GB compiler-cache total,
-leaving 3.8 GB within the unchanged 9.5 GB cleanup budget for other caches and
+Those two source generations add at most 1 GB to the 4.9 GB compiler-cache total,
+leaving 3.6 GB within the unchanged 9.5 GB cleanup budget for other caches and
 protected generations. See [fast hosted validation](ci/local-checks.md).
 
 Pushes to `devel` also start the [devel compile sentinel](ci/devel-compile.md),
@@ -209,9 +228,9 @@ cache whose key ends in one of their SHAs, so queued or running reruns of older
 pushes keep their caches. If that listing fails, cleanup deletes nothing. It also
 targets 9.5 GB total repository cache storage, including package and other caches,
 when reserved caches fit that budget. Both branches' newest compiler generations
-at the hosted caps total 4.7 GB, leaving cleanup room to retire obsolete generations outside
+at the hosted caps total 4.9 GB, leaving cleanup room to retire obsolete generations outside
 the grace window. Extra protected or grace-window caches can exceed the budget
-and force cleanup to skip deletion. The 5.3 GB margin below the 10 GB
+and force cleanup to skip deletion. The 5.1 GB margin below the 10 GB
 repository limit must accommodate all other caches and grace-window generations;
 GitHub's free least-recently-used eviction can still apply at that limit. Frequent
 devel saves within the one-hour grace window can retain more than one generation;

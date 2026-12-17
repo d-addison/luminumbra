@@ -8,6 +8,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import unittest
 from unittest.mock import patch
@@ -506,7 +507,7 @@ class CacheRetentionTests(unittest.TestCase):
         for workflow, job, cap in (
             ("ci", "linux", "400M"),
             ("asan", "asan-shard", "1200M"),
-            ("ci", "diligent-rhi", "250M"),
+            ("ci", "diligent-rhi", "350M"),
             ("windows-build", "windows-msvc", "4G"),
             ("windows-build", "windows-ucrt64", "1200M"),
         ):
@@ -520,15 +521,15 @@ class CacheRetentionTests(unittest.TestCase):
         sizes = {
             "linux-x64-gcc-ccache-": 400_000_000,
             "linux-x64-gcc-asan-ccache-": 1_200_000_000,
-            "diligent-rhi-linux-x64-gcc-ccache-": 250_000_000,
+            "diligent-rhi-linux-x64-gcc-ccache-": 350_000_000,
             "perf-linux-x64-gcc-ccache-": 250_000_000,
             "perf-paired-linux-x64-gcc-": 250_000_000,
         }
         self.assertEqual(self.budget, 9_500_000_000)
         generation_size = sum(sizes.values())
-        self.assertEqual(generation_size, 2_350_000_000)
-        self.assertEqual(2 * generation_size, 4_700_000_000)
-        self.assertEqual(self.budget - 2 * generation_size, 4_800_000_000)
+        self.assertEqual(generation_size, 2_450_000_000)
+        self.assertEqual(2 * generation_size, 4_900_000_000)
+        self.assertEqual(self.budget - 2 * generation_size, 4_600_000_000)
         for refs in (("refs/heads/devel",), ("refs/heads/main", "refs/heads/devel")):
             with self.subTest(refs=refs):
                 # Five lanes, at most two branches and two generations each.
@@ -617,6 +618,260 @@ class CacheRetentionTests(unittest.TestCase):
             self.cache(1, "linux-x64-gcc-asan-ccache-oldconfig-oldsha"),
             self.cache(2, "linux-x64-gcc-asan-ccache-newconfig-newsha"),
         ]), [1])
+
+
+# Compiler cache budget policy. A Linux lane must hold the generation it
+# restored plus the misses of one complete cold build without any ccache
+# cleanup: a cleanup during the build evicts restored entries that later
+# translation units still need, the hit rate collapses and the job can run
+# into its 60-minute limit (devel run 49911303286: 85 cleanups, 59% hits,
+# shard 1/3 and Diligent cancelled).
+#
+# FULL_BUILD_BYTES records an upper bound on the ccache size of one complete
+# cold build (ccache 4.9.1, GCC 13.3, CCACHE_COMPILERCHECK=content, release
+# preset, devel 2c2db18d67, measured 2026-12-16; see docs/development.md).
+# Linux: 111.3 MB after 915 of 1079 cacheable compilations; the 113 remaining
+# test compilations add about 15-20 MB, so 141 MB bounds the build. Diligent:
+# the Linux build plus 389 DiligentCore misses that cached 16.15 MB.
+FULL_BUILD_BYTES = {
+    ("ci", "linux"): 141_000_000,
+    ("ci", "diligent-rhi"): 157_200_000,
+}
+# Restored generation + one full build of misses.
+NO_CLEANUP_FACTOR = 2
+_SIZE_UNITS = {"": 1, "k": 1000, "K": 1000, "M": 1000**2, "G": 1000**3, "T": 1000**4,
+               "Ki": 1024, "Mi": 1024**2, "Gi": 1024**3, "Ti": 1024**4}
+# Conjuncts that keep a cache save off pull request events.
+_PUSH_ONLY = "github.event_name == 'push'"
+_NOT_PULL_REQUEST = {
+    _PUSH_ONLY,
+    "github.event_name != 'pull_request'",
+    "(github.event_name == 'push' || github.event_name == 'schedule')",
+}
+
+
+def ccache_size_bytes(text):
+    """Return bytes for a ccache size such as ``400M`` (decimal) or ``1Gi`` (binary)."""
+    text = text.strip()
+    number = text.rstrip("kKMGTi")
+    return int(float(number) * _SIZE_UNITS[text[len(number):]])
+
+
+def _split_top(expression, operator):
+    parts, depth, start, index = [], 0, 0, 0
+    while index < len(expression):
+        char = expression[index]
+        if char == "(":
+            depth += 1
+        elif char == ")":
+            depth -= 1
+        elif depth == 0 and expression.startswith(operator, index):
+            parts.append(expression[start:index].strip())
+            index += len(operator)
+            start = index
+            continue
+        index += 1
+    parts.append(expression[start:].strip())
+    return parts
+
+
+def _wrapped(expression):
+    if not (expression.startswith("(") and expression.endswith(")")):
+        return False
+    depth = 0
+    for index, char in enumerate(expression):
+        depth += char == "("
+        depth -= char == ")"
+        if depth == 0 and index < len(expression) - 1:
+            return False
+    return True
+
+
+def condition_conjuncts(condition):
+    """Flatten an Actions ``if:`` into the terms that must all hold."""
+    expression = condition.strip()
+    if expression.startswith("${{") and expression.endswith("}}"):
+        expression = expression[3:-2].strip()
+    parts = _split_top(expression, " && ")
+    if len(parts) > 1:
+        return [term for part in parts for term in condition_conjuncts(part)]
+    if _wrapped(expression) and len(_split_top(expression[1:-1], " || ")) == 1:
+        return condition_conjuncts(expression[1:-1])
+    return [expression]
+
+
+def workflow_steps(text):
+    """Split a workflow or composite action into step texts (6- or 4-space steps)."""
+    return re.split(r"(?m)^(?:      |    )- ", text)[1:]
+
+
+def job_text(text, job):
+    body = text.split(f"\n  {job}:\n", 1)[1]
+    return re.split(r"(?m)^  [A-Za-z0-9_-]+:\n", body, maxsplit=1)[0]
+
+
+def step_named(job, name):
+    for step in workflow_steps(job):
+        if step.startswith(f"name: {name}\n"):
+            return step
+    return None
+
+
+def _step_condition(step):
+    match = re.search(r"(?m)^\s*(?:- )?if: (.+)$", step)
+    return match.group(1) if match else None
+
+
+def job_cache_cap(text, job=None):
+    """Return the CCACHE_MAXSIZE a job (or the workflow env) sets, in bytes."""
+    scope = job_text(text, job).split("    steps:\n", 1)[0] if job else text.split("\njobs:\n", 1)[0]
+    match = re.search(r"(?m)^\s*CCACHE_MAXSIZE: (\S+)$", scope)
+    return ccache_size_bytes(match.group(1)) if match else None
+
+
+def compiler_cache_budget_violations(sources):
+    """Return every way the workflows break the compiler cache budget policy.
+
+    ``sources`` maps a repository path to its text: all workflows plus the
+    composite actions under tools/ci.
+    """
+    problems = []
+    for path, text in sorted(sources.items()):
+        for step in workflow_steps(text):
+            if "actions/cache/save@" not in step:
+                continue
+            name = step.split("\n", 1)[0]
+            condition = _step_condition(step)
+            if condition is None:
+                problems.append(f"{path}: {name}: cache save has no condition")
+                continue
+            terms = set(condition_conjuncts(condition))
+            required = {_PUSH_ONLY} if "ccache" in step else _NOT_PULL_REQUEST
+            if not terms & required:
+                problems.append(f"{path}: {name}: cache save is not gated to "
+                                f"{' or '.join(sorted(required))}")
+    ci = sources[".github/workflows/ci.yml"]
+    for (workflow, job), full_build in sorted(FULL_BUILD_BYTES.items()):
+        cap = job_cache_cap(sources[f".github/workflows/{workflow}.yml"], job)
+        if cap is None or cap < NO_CLEANUP_FACTOR * full_build:
+            problems.append(f"{workflow}/{job}: CCACHE_MAXSIZE {cap} is below {NO_CLEANUP_FACTOR} x "
+                            f"the measured {full_build}-byte full build")
+    devel_cap = job_cache_cap(sources[".github/workflows/devel-compile.yml"], "compile")
+    linux_cap = job_cache_cap(ci, "linux")
+    if devel_cap is None or linux_cap is None or devel_cap < linux_cap:
+        problems.append(f"devel-compile/compile: CCACHE_MAXSIZE {devel_cap} is below the "
+                        f"{linux_cap}-byte Linux cache it restores")
+    for job in ("linux", "diligent-rhi"):
+        body = job_text(ci, job)
+        reset = step_named(body, "Reset compiler cache statistics") or ""
+        clean = step_named(body, "Clean compiler cache before saving") or ""
+        report = step_named(body, "Report compiler cache statistics") or ""
+        if 'date +%s > "$RUNNER_TEMP/ccache-build-start"' not in reset:
+            problems.append(f"ci/{job}: the build start is not recorded before the build")
+        if ("BUILD_OUTCOME: ${{ steps.build.outcome }}" not in clean
+                or '[ "$BUILD_OUTCOME" = success ]' not in clean
+                or "ccache --evict-older-than" not in clean
+                or clean.find("ccache --evict-older-than") > clean.find("ccache --cleanup")):
+            problems.append(f"ci/{job}: entries a successful build did not use are not evicted before saving")
+        if "tools/ci/ccache_report.py cleanups --label" not in report:
+            problems.append(f"ci/{job}: ccache cleanups during the build are not reported")
+    return problems
+
+
+def repository_cache_sources(root=ROOT):
+    paths = sorted((root / ".github/workflows").glob("*.yml")) + sorted((root / "tools/ci").glob("*/action.yml"))
+    return {path.relative_to(root).as_posix(): path.read_text(encoding="utf-8") for path in paths}
+
+
+class CompilerCacheBudgetPolicyTests(unittest.TestCase):
+    def setUp(self):
+        self.sources = repository_cache_sources()
+
+    def test_repository_meets_the_compiler_cache_budget_policy(self):
+        self.assertEqual(compiler_cache_budget_violations(self.sources), [])
+
+    def test_pull_request_save_of_a_compiler_cache_is_rejected(self):
+        ci = self.sources[".github/workflows/ci.yml"]
+        gate = ("github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/devel')")
+        self.assertIn(gate, ci)
+        for widened in (f"({gate} || github.event_name == 'pull_request')",
+                        "github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/devel')",
+                        "(github.ref == 'refs/heads/main' || github.ref == 'refs/heads/devel')"):
+            with self.subTest(widened=widened):
+                sources = dict(self.sources, **{".github/workflows/ci.yml": ci.replace(gate, widened)})
+                problems = compiler_cache_budget_violations(sources)
+                self.assertTrue(any("Save compiler cache: cache save is not gated to "
+                                    "github.event_name == 'push'" in problem for problem in problems), problems)
+
+    def test_pull_request_save_of_any_other_cache_is_rejected(self):
+        action = self.sources["tools/ci/packages/action.yml"]
+        gate = "github.event_name != 'pull_request' && "
+        self.assertIn(gate, action)
+        sources = dict(self.sources, **{"tools/ci/packages/action.yml": action.replace(gate, "")})
+        self.assertEqual(compiler_cache_budget_violations(sources),
+                         ["tools/ci/packages/action.yml: uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 "
+                          "# v6.1.0: cache save is not gated to (github.event_name == 'push' || github.event_name == 'schedule')"
+                          " or github.event_name != 'pull_request' or github.event_name == 'push'"])
+
+    def test_caps_below_two_full_builds_are_rejected(self):
+        ci = self.sources[".github/workflows/ci.yml"]
+        for (workflow, job), full_build in FULL_BUILD_BYTES.items():
+            cap = job_cache_cap(ci, job)
+            self.assertGreaterEqual(cap, NO_CLEANUP_FACTOR * full_build)
+            body = job_text(ci, job)
+            line = re.search(r"(?m)^      CCACHE_MAXSIZE: \S+$", body).group(0)
+            too_small = f"      CCACHE_MAXSIZE: {(NO_CLEANUP_FACTOR * full_build - 1) // 1000}k"
+            with self.subTest(job=job):
+                sources = dict(self.sources, **{".github/workflows/ci.yml": ci.replace(body, body.replace(line, too_small))})
+                self.assertEqual([p.split(":", 1)[0] for p in compiler_cache_budget_violations(sources)],
+                                 [f"{workflow}/{job}"])
+
+    def test_devel_compile_cap_must_hold_the_linux_cache_it_restores(self):
+        devel = self.sources[".github/workflows/devel-compile.yml"]
+        line = re.search(r"(?m)^      CCACHE_MAXSIZE: \S+$", devel).group(0)
+        sources = dict(self.sources, **{".github/workflows/devel-compile.yml": devel.replace(line, "      CCACHE_MAXSIZE: 300M")})
+        self.assertEqual(compiler_cache_budget_violations(sources), [
+            "devel-compile/compile: CCACHE_MAXSIZE 300000000 is below the 400000000-byte Linux cache it restores"])
+
+    def test_saving_without_evicting_unused_entries_is_rejected(self):
+        ci = self.sources[".github/workflows/ci.yml"]
+        for broken in ('date +%s > "$RUNNER_TEMP/ccache-build-start"', "ccache --evict-older-than",
+                       "BUILD_OUTCOME: ${{ steps.build.outcome }}", "tools/ci/ccache_report.py cleanups --label"):
+            with self.subTest(broken=broken):
+                self.assertEqual(ci.count(broken), 2)
+                sources = dict(self.sources, **{".github/workflows/ci.yml": ci.replace(broken, "true")})
+                self.assertEqual([p.split(":", 1)[0] for p in compiler_cache_budget_violations(sources)],
+                                 ["ci/linux", "ci/diligent-rhi"])
+
+    def test_condition_conjuncts_only_flatten_conjunctions(self):
+        self.assertEqual(condition_conjuncts("${{ a && (b && (c || d)) && !(e && f) }}"),
+                         ["a", "b", "(c || d)", "!(e && f)"])
+        self.assertEqual(condition_conjuncts("(a || b) && (c)"), ["(a || b)", "c"])
+        self.assertEqual(condition_conjuncts("(a) || (b)"), ["(a) || (b)"])
+        self.assertEqual([ccache_size_bytes(size) for size in ("400M", "1.5G", "250k", "1Gi")],
+                         [400_000_000, 1_500_000_000, 250_000, 1024**3])
+
+    def test_old_ci_workflow_fails_the_policy(self):
+        # The workflow before this policy: non-draft pull requests saved their own
+        # Linux cache, saves kept entries the build never used and the Diligent
+        # cap was below two full builds.
+        try:
+            old = subprocess.run(["git", "-C", str(ROOT), "show", "2c2db18d67:.github/workflows/ci.yml"],
+                                 capture_output=True, text=True, check=True).stdout
+        except (OSError, subprocess.CalledProcessError):
+            self.skipTest("devel 2c2db18d67 is not in this clone")
+        problems = compiler_cache_budget_violations(dict(self.sources, **{".github/workflows/ci.yml": old}))
+        self.assertEqual(problems, [
+            ".github/workflows/ci.yml: name: Save compiler cache: cache save is not gated to github.event_name == 'push'",
+            f"ci/diligent-rhi: CCACHE_MAXSIZE 250000000 is below 2 x the measured "
+            f"{FULL_BUILD_BYTES[('ci', 'diligent-rhi')]}-byte full build",
+            "ci/linux: the build start is not recorded before the build",
+            "ci/linux: entries a successful build did not use are not evicted before saving",
+            "ci/linux: ccache cleanups during the build are not reported",
+            "ci/diligent-rhi: the build start is not recorded before the build",
+            "ci/diligent-rhi: entries a successful build did not use are not evicted before saving",
+            "ci/diligent-rhi: ccache cleanups during the build are not reported",
+        ])
 
 
 if __name__ == "__main__":
