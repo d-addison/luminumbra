@@ -187,7 +187,7 @@ TEST(PlayerBodyContinuation, Scalars) {
 
 TEST(PlayerBodyContinuation, Projection) {
     using Values = luminumbra::core::SimulationIdentityValues;
-    static_assert(Values::kAuthorityRulesRevision == 21);
+    static_assert(Values::kAuthorityRulesRevision == 22);
     Values values;
     const auto live = values.ComputeIdentity();
     const std::string a(64, 'a'), b(64, 'b');

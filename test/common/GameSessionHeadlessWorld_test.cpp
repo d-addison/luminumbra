@@ -2040,7 +2040,7 @@ TEST_P(SavedWorldPresetTest, UnmarkedLegacySaveUsesFrozenPresetAndEmbedsItOnResa
     WriteSavedPresetTestJson(save / "world_info.json",
                              {{"container_version", 2},
                               {"terrainGenerationRevision", 1},
-                              {"authorityRulesRevision", 21},
+                              {"authorityRulesRevision", 22},
                               {"worldType", "default"}});
     ASSERT_TRUE(Luminumbra::Test::PublishIndexedSave(save, [] { return true; }));
     const auto before = SavedPresetTestDiskBytes(Root().path());
@@ -4319,7 +4319,7 @@ TEST(GameSessionHeadlessWorldTest, ExplicitlyDisabledKeepsLegacyMetadataBytesAnd
         {"terrainMesherRevision", 1},
         {"renderCalendar", WorldClock(0, Luminumbra::world::WorldCalendar{}).calendar_metadata()},
         {"terrainGenerationRevision", 1},
-        {"authorityRulesRevision", 21},
+        {"authorityRulesRevision", 22},
         {"presetFormat", 1},
         {"presetIdentity",
          P::StableChecksum(
@@ -9833,7 +9833,9 @@ TEST(GameSessionHeadlessWorldTest, GroundSpawnQuantizesAndUsesProceduralHeightBe
     auto* world = session.GetWorldSystem();
     const float height = world->GetTerrainHeightAt(8, 8);
     const auto expected = std::llround(static_cast<double>(height) * 1000.0);
-    ASSERT_TRUE(world->adopt_streamed_chunk(GroundSurfaceChunk({0, 0, 0}, 4.0f)));
+    auto pristine = GroundSurfaceChunk({0, 0, 0}, 4.0f);
+    pristine->mark_sdf_generated_current_params();
+    ASSERT_TRUE(world->adopt_streamed_chunk(pristine));
     GroundEvents seen;
     CollectGroundEvents(session, seen);
     const auto id =
@@ -9970,8 +9972,7 @@ TEST(GameSessionHeadlessWorldTest, CompletedWorkFaultAfterStormEpochRestoresEver
     }
 }
 
-TEST(GameSessionHeadlessWorldTest,
-     GroundHeightIsIdenticalWithoutResidencyWithFullCoarseAndEditedTerrain) {
+TEST(GameSessionHeadlessWorldTest, GroundHeightIgnoresGeneratedLodAndUsesPublishedEdit) {
     const HeadlessRoot root;
     JobSystem jobs;
     jobs.startup(1);
@@ -9983,6 +9984,8 @@ TEST(GameSessionHeadlessWorldTest,
     const auto expected = std::llround(static_cast<double>(height) * 1000.0);
     const Luminumbra::IVec3 coords{
         20, static_cast<int>(std::floor(height / Luminumbra::CHUNK_SIZE_Y)), 20};
+    const auto edited = static_cast<float>(coords.y * Luminumbra::CHUNK_SIZE_Y) + 4.25f;
+    const auto edited_mm = std::llround(static_cast<double>(edited) * 1000.0);
     ASSERT_EQ(world->find_streamed_chunk(coords), nullptr);
     auto chunk = GroundSurfaceChunk(coords, height - 2);
     for (int state = 0; state < 4; ++state) {
@@ -9998,8 +10001,9 @@ TEST(GameSessionHeadlessWorldTest,
             chunk->mark_sdf_generated_current_params();
         } else if (state == 3) {
             chunk->current_lod.store(0);
-            chunk->sdf_data = GroundSurfaceChunk(coords, height + 2)->sdf_data;
+            chunk->sdf_data = GroundSurfaceChunk(coords, edited)->sdf_data;
             chunk->mark_voxel_data_dirty();
+            world->notify_far_lod_authority_changed(coords);
             ASSERT_TRUE(world->adopt_streamed_chunk(
                 GroundSurfaceChunk({coords.x + 1, coords.y, coords.z}, height + 4)));
         }
@@ -10008,14 +10012,14 @@ TEST(GameSessionHeadlessWorldTest,
         ASSERT_NE(id, 0u);
         const auto& object = session.GetGroundObjects().objects().at(id);
         EXPECT_TRUE(object.settled());
-        EXPECT_EQ(object.y_mm, expected);
+        EXPECT_EQ(object.y_mm, state == 3 ? edited_mm : expected);
     }
     ASSERT_NO_FATAL_FAILURE(RestoreUnsettledGroundObjects(session));
     for (int i = 0; i < 3; ++i) {
         TickOnce(session);
         for (const auto& [id, object] : session.GetGroundObjects().objects()) {
             EXPECT_TRUE(object.settled());
-            EXPECT_EQ(object.y_mm, expected);
+            EXPECT_EQ(object.y_mm, edited_mm);
             EXPECT_EQ(object.active_age, static_cast<std::uint64_t>(i + 1));
         }
     }
@@ -10190,42 +10194,123 @@ TEST(GameSessionHeadlessWorldTest,
         ground_bytes);
 }
 
-TEST(GameSessionHeadlessWorldTest, GroundSettlingNeverReadsCommittedTerrain) {
+TEST(GameSessionHeadlessWorldTest, MissingGroundEditRefusesBeforePublishingOrAging) {
+    for (const bool at_spawn : {false, true}) {
+        const HeadlessRoot root;
+        JobSystem jobs;
+        jobs.startup(1);
+        GameSession session{kLegacyCadenceProfile, GameSession::AuthorityProfileTestOnly{}};
+        CreateGroundWorld(session, root, jobs, "Unavailable ground");
+        constexpr Luminumbra::Vec3 position{5208, 47, -1528};
+        const auto id = session.SpawnGroundObject(kGroundType, position, 0, 0);
+        ASSERT_NE(id, 0u);
+        session.PinActiveRegion(Luminumbra::world::GroundObjectStore::region_of(
+                                    session.GetGroundObjects().objects().at(id)),
+                                true);
+        ASSERT_NO_FATAL_FAILURE(RestoreUnsettledGroundObjects(session));
+        auto* world = session.GetWorldSystem();
+        std::size_t reads = 0;
+        const float height = world->GetTerrainHeightAt(position.x, position.z);
+        const auto y = static_cast<int>(std::floor(height / Luminumbra::CHUNK_SIZE_Y));
+        world->remember_durable_chunks({{325, y, -96}});
+        world->set_durable_chunk_loader(
+            [&reads](const auto&) -> std::shared_ptr<Luminumbra::Chunk> {
+                ++reads;
+                throw std::runtime_error("committed terrain unavailable");
+            },
+            {});
+        const auto before = session.GetGroundObjects().serialize();
+        if (at_spawn) {
+            EXPECT_EQ(session.SpawnGroundObject(kGroundType, position, 0, 0), 0u);
+        } else {
+            TickOnce(session);
+        }
+        EXPECT_EQ(reads, 1u);
+        EXPECT_TRUE(session.GetRegionSchedulerFault().has_value());
+        EXPECT_EQ(session.GetGroundObjects().serialize(), before);
+    }
+}
+
+TEST(GameSessionHeadlessWorldTest, EditedGroundUsesFirstSurfaceAcrossLodsAndReopen) {
     const HeadlessRoot root;
     JobSystem jobs;
     jobs.startup(1);
     GameSession session{kLegacyCadenceProfile, GameSession::AuthorityProfileTestOnly{}};
-    CreateGroundWorld(session, root, jobs, "Ground without terrain reads");
+    CreateGroundWorld(session, root, jobs, "Edited ground continuation");
     auto* world = session.GetWorldSystem();
-    const float height = world->GetTerrainHeightAt(5208, -1528);
-    const Luminumbra::Vec3 position{5208, height + 8, -1528};
-    const auto id = session.SpawnGroundObject(kGroundType, position, 0, 0);
-    ASSERT_NE(id, 0u);
-    session.PinActiveRegion(Luminumbra::world::GroundObjectStore::region_of(
-                                session.GetGroundObjects().objects().at(id)),
-                            true);
-    ASSERT_NO_FATAL_FAILURE(RestoreUnsettledGroundObjects(session));
-    std::size_t reads = 0;
-    std::string fault;
-    world->remember_durable_chunks({{325, 0, -96}, {325, 1, -96}});
-    world->set_durable_chunk_loader(
-        [&reads](const auto&) -> std::shared_ptr<Luminumbra::Chunk> {
-            ++reads;
-            throw std::runtime_error("committed terrain unavailable");
-        },
-        [&fault](const auto& error) { fault = error; });
-    const auto spawned = session.SpawnGroundObject(kGroundType, position, 0, 0);
-    ASSERT_NE(spawned, 0u);
-    TickOnce(session);
-    for (const auto object_id : {id, spawned}) {
-        const auto& object = session.GetGroundObjects().objects().at(object_id);
-        EXPECT_TRUE(object.settled());
-        EXPECT_EQ(object.y_mm, std::llround(static_cast<double>(height) * 1000.0));
-        EXPECT_EQ(object.active_age, 1u);
+    constexpr Luminumbra::IVec3 coords{325, 2, -96};
+    auto edited = GroundSurfaceChunk(coords, 34.25f);
+    // Floor at 34.25 m, suspended slab from 39.5 m to 42.5 m.
+    for (std::size_t i = 0; i < edited->sdf_data.size(); ++i) {
+        const auto y = static_cast<float>((i / 17) % 17);
+        edited->sdf_data[i] = std::min(edited->sdf_data[i], std::abs(y - 9.0f) - 1.5f);
     }
-    EXPECT_EQ(reads, 0u);
-    EXPECT_TRUE(fault.empty());
-    EXPECT_FALSE(session.GetRegionSchedulerFault().has_value());
+    ASSERT_TRUE(world->adopt_streamed_chunk(edited));
+    const auto drop = [](GameSession& target, int y) {
+        return target.SpawnGroundObject(kGroundType, 5208250, y, -1527500, 0, 0);
+    };
+    const auto above = drop(session, 47000);
+    const auto inside = drop(session, 37500);
+    ASSERT_NE(above, 0u);
+    ASSERT_NE(inside, 0u);
+    EXPECT_EQ(session.GetGroundObjects().objects().at(above).y_mm, 42500);
+    EXPECT_EQ(session.GetGroundObjects().objects().at(inside).y_mm, 34250);
+    session.PinActiveRegion(Luminumbra::world::GroundObjectStore::region_of(
+                                session.GetGroundObjects().objects().at(above)),
+                            true);
+    ASSERT_TRUE(session.SaveWorldState());
+    Luminumbra::world::GroundObjectStore unsettled;
+    for (auto [id, object] : session.GetGroundObjects().objects()) {
+        object.flags = 0;
+        object.y_mm = id == above ? 47000 : 37500;
+        ASSERT_TRUE(unsettled.insert(object));
+    }
+    ASSERT_TRUE(P::WorldSaveService::save_ground_objects(
+        unsettled, session.GetWorldSaveDir(), nullptr, session.CaptureGroundNotifications()));
+    std::string reference_bytes, reference_hash;
+    for (int lod : {-1, 0, 1, 2}) {
+        SCOPED_TRACE(lod);
+        GameSession reopened{kLegacyCadenceProfile, GameSession::AuthorityProfileTestOnly{}};
+        EnableSnapshotSession(reopened, root, jobs);
+        ASSERT_TRUE(reopened.LoadWorld(session.GetMetadata().worldId))
+            << reopened.GetWorldOpenError();
+        auto* restored = reopened.GetWorldSystem();
+        restored->release_clean_parked_chunks();
+        if (lod < 0) {
+            EXPECT_EQ(restored->find_streamed_chunk(coords), nullptr);
+        } else if (lod == 2) {
+            // A generated heightmap must never shadow the saved edit.
+            auto coarse = std::make_shared<Luminumbra::Chunk>(coords);
+            coarse->current_lod.store(lod);
+            coarse->heightmap_data.assign(17 * 17, 45.0f);
+            coarse->mark_sdf_generated_current_params();
+            coarse->set_state(Luminumbra::ChunkState::Ready);
+            ASSERT_TRUE(restored->adopt_streamed_chunk(coarse));
+        } else {
+            if (!restored->find_streamed_chunk(coords)) {
+                ASSERT_TRUE(restored->restore_authoritative_chunk(coords));
+            }
+            const auto resident = restored->find_streamed_chunk(coords);
+            ASSERT_NE(resident, nullptr);
+            resident->current_lod.store(lod);
+        }
+        const auto extra = drop(reopened, 37500);
+        ASSERT_NE(extra, 0u);
+        TickOnce(reopened);
+        ASSERT_FALSE(reopened.GetRegionSchedulerFault().has_value());
+        const auto& objects = reopened.GetGroundObjects();
+        EXPECT_EQ(objects.objects().at(above).y_mm, 42500);
+        for (const auto id : {inside, extra}) {
+            EXPECT_TRUE(objects.objects().at(id).settled());
+            EXPECT_EQ(objects.objects().at(id).y_mm, 34250);
+        }
+        if (lod == -1) {
+            reference_bytes = objects.serialize();
+            reference_hash = SessionWorldHash(reopened);
+        }
+        EXPECT_EQ(objects.serialize(), reference_bytes);
+        EXPECT_EQ(SessionWorldHash(reopened), reference_hash);
+    }
 }
 
 namespace {
@@ -10250,7 +10335,7 @@ void WriteSessionFieldInput(const GameSession& session,
     ledger.mark_edited(kFieldOwner, session.GetWorldClock());
     nlohmann::json metadata = {{"container_version", P::WorldSaveService::kContainerVersion},
                                {"terrainGenerationRevision", 1},
-                               {"authorityRulesRevision", 21}};
+                               {"authorityRulesRevision", 22}};
     session.GetWorldClock().write_metadata(metadata);
     // Field pages are indexed-envelope members, so the fixture is committed through a transaction.
     P::WorldSaveService::SaveFactsScope facts(directory);
@@ -10650,7 +10735,7 @@ void LoadScheduledFieldFixture(GameSession& session,
     fs::create_directories(input);
     nlohmann::json metadata = {{"container_version", P::WorldSaveService::kContainerVersion},
                                {"terrainGenerationRevision", 1},
-                               {"authorityRulesRevision", 21}};
+                               {"authorityRulesRevision", 22}};
     WorldClock(ledger.tick()).write_metadata(metadata);
     {
         P::WorldSaveService::SaveFactsScope facts(input);
@@ -14830,7 +14915,7 @@ void CheckLegacyEnergyCapacityAdmission(bool oversized) {
     fs::create_directories(input);
     nlohmann::json metadata = {{"container_version", P::WorldSaveService::kContainerVersion},
                                {"terrainGenerationRevision", 1},
-                               {"authorityRulesRevision", 21}};
+                               {"authorityRulesRevision", 22}};
     WorldClock(31).write_metadata(metadata);
     ASSERT_TRUE(
         P::WorldSaveService::write_file_durably(input / "world_info.json", metadata.dump()));
@@ -19502,7 +19587,7 @@ void CheckPlantOnlyHistoryLoad(
     fs::create_directories(input);
     nlohmann::json metadata = {{"container_version", P::WorldSaveService::kContainerVersion},
                                {"terrainGenerationRevision", 1},
-                               {"authorityRulesRevision", 21}};
+                               {"authorityRulesRevision", 22}};
     clock.write_metadata(metadata);
     auto snapshot = Foliage::BuildPlantEntitySnapshot(plants, ledger.next_persistent_id());
     {
@@ -19651,7 +19736,7 @@ void CheckStampedHistoryLoad(StampEvidence evidence) {
     // Saves without the terrain generation marker are refused as obsolete.
     nlohmann::json metadata = {{"container_version", P::WorldSaveService::kContainerVersion},
                                {"terrainGenerationRevision", 1},
-                               {"authorityRulesRevision", 21}};
+                               {"authorityRulesRevision", 22}};
     clock.write_metadata(metadata);
     const auto snapshot = Foliage::BuildPlantEntitySnapshot(plants, ledger.next_persistent_id());
     {
