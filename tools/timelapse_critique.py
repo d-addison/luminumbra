@@ -44,6 +44,7 @@ HARD_FLAGS.update("NATIVE_" + identifier.upper() for identifier in NATIVE_CHECKS
 # detectors mirror the native checks so frames without a verdict.json are still judged;
 # the streak, fog-wedge and canopy-shadow detectors have no native twin.
 HARD_FLAGS.update(frame_defects.FLAGS)
+HARD_FLAGS.add("MOON_DISC_MISSING")
 # render_settings.weather_type values (WeatherType in RenderFrameTypes.h)
 WEATHER_NAMES = {0: "none", 1: "rain", 2: "snow", 3: "fog", 4: "storm"}
 # --strict also rejects a native check that is not a pass (unmeasured, unjudged, missing
@@ -266,6 +267,19 @@ def analyze_frame(a, manifest):
                   and out["storm_intensity"] == 0 and out["rain_intensity"] == 0)
     out["flags"] = (["CLEAR_MOON_NIGHT_UNDEREXPOSED"]
                     if clear_moon and out["mean_luma"] < T["night_luma_min"] else [])
+    if settings.get("timelapse_camera") == "moon":
+        from visual_critique import moon_disc
+
+        # As in visual_critique, native sun travel points toward the opposite
+        # moon, including seasonal tilt. This view promises a visible disc, so
+        # a projection outside the image (None) must also fail.
+        camera = manifest.get("camera", {})
+        if camera and not 0 < number(camera, "vertical_fov_degrees") < 180:
+            raise ValueError("invalid moon camera field of view")
+        pixels = moon_disc(a, camera, np.asarray(direction) / np.linalg.norm(direction))
+        out["moon_disc_pixels"] = pixels
+        if not pixels:
+            out["flags"].append("MOON_DISC_MISSING")
     # Offline twins of the native frame checks plus the streak/shadow detectors. Snow draws
     # rain-style streaks only when rain_intensity is 0, so "snow" is passed only then.
     precipitation = out["rain_intensity"] > 0 or out["storm_intensity"] > 0
