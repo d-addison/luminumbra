@@ -12,7 +12,13 @@ del SCHEMA["$schema"]
 
 def load_receipt(path: Path) -> dict:
     try:
-        receipt = validate_schema(read_json(path), SCHEMA)
+        raw = read_json(path)
+        skin = raw.get("skin") if isinstance(raw, dict) else None
+        if isinstance(skin, dict) and isinstance(skin.get("weights_sha256"), str):
+            # The old scalar form hashed all LODs together. Say so instead of a schema-shape error.
+            raise ValueError("skin.weights_sha256: expected one digest per LOD output, "
+                             "in increasing LOD order, as an array")
+        receipt = validate_schema(raw, SCHEMA)
     except Refusal as error:
         raise ValueError(f"{error.finding['field'] or 'receipt'}: {error}") from error
     for key, field in (("inputs", "path"), ("outputs", "path"), ("nodes", "name"),
@@ -23,6 +29,10 @@ def load_receipt(path: Path) -> dict:
     for key in ("materials", "sound_ids"):
         if len(set(receipt[key])) != len(receipt[key]):
             raise ValueError(f"{key}: duplicate ID")
+    skin = receipt["skin"]
+    if skin and len(skin["weights_sha256"]) != len(receipt["outputs"]):
+        raise ValueError(f"skin.weights_sha256: expected one digest per output "
+                         f"({len(receipt['outputs'])}), got {len(skin['weights_sha256'])}")
     for clip in receipt["clips"] or []:
         if clip["fps"] <= 0:
             raise ValueError("clips: expected positive fps")

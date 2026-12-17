@@ -1274,13 +1274,17 @@ def report_for_path(path: Path, profile: str = "ordinary") -> tuple[dict[str, An
             "validation_profile": profile,
             "findings": [finding],
         }, 1
-    validator = Validator(path, document, binary, profile)
+    return report_for_validator(Validator(path, document, binary, profile))
+
+
+def report_for_validator(validator: Validator) -> tuple[dict[str, Any], int]:
+    """Run the CLI profile on already decoded bytes, preserving the accessor cache."""
     detected = validator.validate()
     report = {
-        "path": os.fspath(path),
+        "path": os.fspath(validator.source),
         "valid": not validator.findings,
         "profile": detected,
-        "validation_profile": profile,
+        "validation_profile": validator.profile,
         "findings": validator.findings,
     }
     return report, 0 if report["valid"] else 1
