@@ -7998,6 +7998,84 @@ bool CompatibleControllerGroup(const GameSession::WorldPreparationOptions& optio
         return !descriptor.biped;
     return descriptor.biped && options.body_plan->avatars.size() == saved.avatars.size();
 }
+
+// Decodes the saved owner continuation from world metadata, if present, and checks that it
+// matches the requested load options. A continuation refusal never invalidates live state.
+bool AdmitSavedOwnerContinuation(const GameSession::WorldPreparationOptions& options,
+                                 const nlohmann::json& metadata,
+                                 bool weather_scheduled,
+                                 std::shared_ptr<Persistence::OwnerContinuation>& continuation,
+                                 bool& input_refused,
+                                 std::string& error) {
+    if (!metadata.contains("owner_continuation"))
+        return true;
+    continuation = std::make_shared<Persistence::OwnerContinuation>();
+    input_refused = true; // Continuation refusals never invalidate live state.
+    const auto& value = metadata.at("owner_continuation");
+    if (!options.owner_continuation || !value.is_string() ||
+        !Persistence::DecodeOwnerContinuation(value.get_ref<const std::string&>(), *continuation)) {
+        error = "Saved-input admission refused: unsupported or invalid owner continuation.";
+        return false;
+    }
+    if (continuation->version == 1) {
+        error = "Saved-input admission refused: legacy owner continuation v1 lacks exact "
+                "ambient and resident state.";
+        return false;
+    }
+    if (!CompatibleControllerGroup(options, *continuation)) {
+        error = "Saved-input admission refused: incompatible exact controller.";
+        return false;
+    }
+    if (continuation->ambient.has_value() != (!options.active_regions && !weather_scheduled) ||
+        continuation->world_seed != options.owner_world_seed ||
+        continuation->preset_identity != options.owner_preset_identity ||
+        (options.owner_roster_count &&
+         continuation->avatars.size() != *options.owner_roster_count) ||
+        continuation->moving_anchor != options.owner_moving_anchor ||
+        continuation->water_smoke != options.owner_water_smoke) {
+        error = "Saved-input admission refused: unsupported, invalid or conflicting owner "
+                "continuation.";
+        return false;
+    }
+    return true;
+}
+
+// Reads world_info.json for owner admission: the terrain mesher revision, the body spawn for
+// body loads and the saved owner continuation. Refusals set `input_refused` where the
+// caller must keep the live session intact.
+bool ReadSavedOwnerMetadata(const fs::path& save_dir,
+                            const GameSession::WorldPreparationOptions& options,
+                            bool resetting_clock,
+                            const std::stop_token& stop,
+                            bool weather_scheduled,
+                            std::uint32_t& terrain_mesher_revision,
+                            std::shared_ptr<Persistence::OwnerContinuation>& continuation,
+                            bool& input_refused,
+                            Vec3& spawn,
+                            std::string& error) {
+    nlohmann::json metadata;
+    bool missing = false;
+    if (!Persistence::ReadSavedJson(save_dir / "world_info.json",
+                                    Persistence::SavedInputLimits::kMetadataBytes,
+                                    metadata,
+                                    missing,
+                                    true,
+                                    nullptr,
+                                    stop)) {
+        input_refused = true;
+        error = "Saved-input admission refused: unreadable owner metadata.";
+        return false;
+    }
+    if (!missing)
+        terrain_mesher_revision = ReadTerrainMesherRevision(metadata);
+    if (options.body_plan) {
+        input_refused = true;
+        if (!ReadBodySpawn(options, metadata, missing, resetting_clock, spawn, error))
+            return false;
+    }
+    return missing || AdmitSavedOwnerContinuation(
+                          options, metadata, weather_scheduled, continuation, input_refused, error);
+}
 } // namespace
 
 bool GameSession::LoadedWorldState::FinishBodyAdmission(const WorldPreparationOptions& options,
@@ -8109,61 +8187,17 @@ bool GameSession::ReadPreparedWorldState(
         return false;
     }
     Vec3 spawn{};
-    {
-        nlohmann::json metadata;
-        bool missing = false;
-        if (!Persistence::ReadSavedJson(save_dir / "world_info.json",
-                                        Persistence::SavedInputLimits::kMetadataBytes,
-                                        metadata,
-                                        missing,
-                                        true,
-                                        nullptr,
-                                        stop)) {
-            state.input_refused = true;
-            error = "Saved-input admission refused: unreadable owner metadata.";
-            return false;
-        }
-        if (!missing)
-            state.terrain_mesher_revision = ReadTerrainMesherRevision(metadata);
-        if (options.body_plan) {
-            state.input_refused = true;
-            if (!ReadBodySpawn(options, metadata, missing, resetting_clock, spawn, error))
-                return false;
-        }
-        if (!missing && metadata.contains("owner_continuation")) {
-            state.continuation = std::make_shared<Persistence::OwnerContinuation>();
-            state.input_refused = true; // Continuation refusals never invalidate live state.
-            const auto& value = metadata.at("owner_continuation");
-            if (!options.owner_continuation || !value.is_string() ||
-                !Persistence::DecodeOwnerContinuation(value.get_ref<const std::string&>(),
-                                                      *state.continuation)) {
-                error = "Saved-input admission refused: unsupported or invalid owner continuation.";
-                return false;
-            }
-            if (state.continuation->version == 1) {
-                error = "Saved-input admission refused: legacy owner continuation v1 lacks exact "
-                        "ambient and resident state.";
-                return false;
-            }
-            if (!CompatibleControllerGroup(options, *state.continuation)) {
-                error = "Saved-input admission refused: incompatible exact controller.";
-                return false;
-            }
-            if (state.continuation->ambient.has_value() !=
-                    (!options.active_regions && !state.weather_schedule) ||
-                state.continuation->world_seed != options.owner_world_seed ||
-                state.continuation->preset_identity != options.owner_preset_identity ||
-                (options.owner_roster_count &&
-                 state.continuation->avatars.size() != *options.owner_roster_count) ||
-                state.continuation->moving_anchor != options.owner_moving_anchor ||
-                state.continuation->water_smoke != options.owner_water_smoke) {
-                state.input_refused = true;
-                error = "Saved-input admission refused: unsupported, invalid or conflicting owner "
-                        "continuation.";
-                return false;
-            }
-        }
-    }
+    if (!ReadSavedOwnerMetadata(save_dir,
+                                options,
+                                resetting_clock,
+                                stop,
+                                state.weather_schedule != nullptr,
+                                state.terrain_mesher_revision,
+                                state.continuation,
+                                state.input_refused,
+                                spawn,
+                                error))
+        return false;
     // Continuations retain exactly the quiesced resident set, including empty.
     // Ordinary regional loads retain the bounded 25-by-25 spawn footprint.
     std::unordered_set<ChunkID> wanted;
