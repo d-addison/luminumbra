@@ -1540,7 +1540,7 @@ class CliTests(unittest.TestCase):
         self.assertEqual(json.loads(self.decide_cli().stdout)["action"], "NOOP")
 
     def test_special_inputs_refuse_without_blocking(self):
-        if hasattr(os, "mkfifo"):
+        if os.name == "posix":  # os.mkfifo exists only on POSIX
             path = self.files["gates"]
             path.unlink()
             os.mkfifo(path)
@@ -1664,7 +1664,7 @@ class WorkflowDriftTests(unittest.TestCase):
             path.write_bytes(b"x" * (1024 * 1024 + 1))
             self.assertEqual(cut.workflow_drift(self.main, self.devel), "unreadable")
             path.unlink()
-            if hasattr(os, "mkfifo"):
+            if os.name == "posix":  # os.mkfifo exists only on POSIX
                 os.mkfifo(path)
                 self.assertEqual(cut.workflow_drift(self.main, self.devel), "unreadable")
                 path.unlink()
