@@ -158,6 +158,48 @@ def horizon_band_parity_fixture():
 
 
 class TemporalTests(unittest.TestCase):
+    def test_fixed_daystep_ground_continuity_and_civil_twilight_balance(self):
+        # Same cadence as the showcase. Only change the bottom 40% so whole-frame
+        # and +/- endpoint ratios cannot stand in for a ground continuity check.
+        def measure(ground, sky=120, skip=None):
+            pairs = []
+            for index, value in enumerate(ground):
+                if index == skip:
+                    continue
+                angle = (22 + index)*math.tau/96
+                elevation = math.degrees(math.asin(math.cos(angle)/math.sqrt(1.04)))
+                pixels = image(sky)
+                pixels[-4:] = value
+                pairs.append((pixels, manifest(elevation, index*60)))
+            return tc.analyze_frames(pairs)
+
+        step = "TWILIGHT_GROUND_STEP"
+        dark = "TWILIGHT_DARK_GROUND"
+        stepped = [85, 80, 75, 40, 35, 30, 25, 20]
+        report = measure(stepped)
+        self.assertIn(step, report["flags"])
+        self.assertNotIn(dark, report["flags"])
+        passage, = report["twilight_continuity"]
+        self.assertAlmostEqual(passage["max_step"], 35)
+        self.assertAlmostEqual(passage["median_step"], 5)
+        self.assertEqual(passage["step_frame"], 3)
+        self.assertIn("| 35.00 | 3 | 5.00 |", tc.md(report))
+        dawn, = tc.twilight_continuity(report["frames"][::-1])
+        self.assertEqual(dawn["flags"], [step])
+        self.assertEqual(dawn["step_frame"], 5)
+        dim = measure([30, 25, 20, 15, 10, 5, 0, 0])
+        self.assertIn(dark, dim["flags"])
+        self.assertNotIn(step, dim["flags"])
+        self.assertAlmostEqual(dim["twilight_continuity"][0]["min_ground_sky"], .125)
+        smooth = measure([85, 75, 65, 55, 45, 35, 25, 15])
+        self.assertFalse({step, dark}.intersection(smooth["flags"]))
+        self.assertTrue({step, dark} <= tc.HARD_FLAGS)
+        self.assertEqual(measure(stepped, skip=2)["twilight_continuity"], [])
+        report["frames"][2]["rain_intensity"] = 1
+        self.assertEqual(tc.twilight_continuity(report["frames"]), [])
+        self.assertIn(step, measure([60]*4 + [30]*4)["flags"])
+        self.assertNotIn(step, measure([60]*8)["flags"])
+
     def test_strict_requires_complete_native_frame_records(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

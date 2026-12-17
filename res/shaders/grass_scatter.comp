@@ -27,11 +27,12 @@ const float kMaxFoliageSlope = 0.70;
 
 struct GpuChunk {
     vec4 origin_extent; // xyz = world origin of the chunk footprint, w = extent_m
-    vec4 id_density;    // x = chunk_x, y = chunk_z, z = biome_id, w = biome density
+    vec4 id_density;    // x = chunk_x, y = chunk_z, z = biome_id, w = maximum density
 };
 
 layout(std430, binding = 0) readonly buffer ChunkParams { GpuChunk chunks[]; };
-// Exact (height, moisture, slope, valid) for every candidate in every chunk.
+// Exact (height, moisture, slope, local density) per candidate. Invalid hits
+// have zero density, preserving the same 16 bytes per candidate.
 layout(std430, binding = 1) readonly buffer SurfaceGrid { vec4 surf[]; };
 layout(std430, binding = 2) writeonly buffer GrassBlades { uint blades[]; };
 // Total accepted count followed by DrawArraysIndirectCommand:
@@ -115,12 +116,13 @@ bool candidate(uint cand, uint c, out uint record[9]) {
     int cx = int(ch.id_density.x);
     int cz = int(ch.id_density.y);
     uint biome = uint(ch.id_density.z);
-    float density = ch.id_density.w;
-    if (density <= 0.0) return false;
-
-    uint candidates = uint(round(density * float(u_max_candidates) * u_density_scale));
-    candidates = min(candidates, uint(u_max_candidates));
-    if (cand >= candidates) return false;
+    // Match the CPU's positive round-to-nearest slot cutoff. Reject slots
+    // beyond the column maximum before reading the per-anchor surface.
+    float slot = float(cand) + 0.5;
+    if (slot > ch.id_density.w * float(u_max_candidates) * u_density_scale) return false;
+    vec4 surface = surf[surface_slots[c] * uint(u_max_candidates) + cand];
+    float density = surface.w;
+    if (slot > density * float(u_max_candidates) * u_density_scale) return false;
 
     uint64_t h0 = placement_hash(cx, cz, biome, cand);
     uint64_t h1 = sm64(h0 ^ 0x2545F4914F6CDD1DUL);
@@ -136,8 +138,6 @@ bool candidate(uint cand, uint c, out uint record[9]) {
     float inst_dist = length(vec2(wx - u_camera_xz.x, wz - u_camera_xz.y));
     if (inst_dist > u_fade_end_m) return false;
 
-    vec4 surface = surf[surface_slots[c] * uint(u_max_candidates) + cand];
-    if (surface.w < 0.5) return false;
     float height = surface.x;
     float moisture = surface.y;
     float slope = surface.z;

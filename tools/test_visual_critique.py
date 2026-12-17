@@ -428,12 +428,39 @@ for name, cell in (("noon", noon_cell), ("dusk", dusk_cell)):
           expect_absent=sorted(tfd.fd.FLAGS))
 json.dumps(vc.analyze_array(tfd.with_fog_wedge(tfd.fog_scene()), dusk_cell)["metrics"])  # JSON-serialisable
 
+def check_chunk_edges():
+    # Downward 90-degree pinhole at y=32. Each 16 m cell projects to 64 px.
+    # The camera is over negative world coordinates, 4 m off a grid crossing.
+    view = np.array([[1, 0, 0, 12], [0, 0, -1, -16], [0, 1, 0, -32], [0, 0, 0, 1]])
+    projection = np.array([[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 0, .1], [0, 0, -1, 0]])
+    meta = {"camera": {"matrix_order": "column_major", "position": [-12, 32, -16],
+                       "view": view.T.flatten().tolist(), "projection": projection.T.flatten().tolist()},
+            "ground_y": 0}
+    light, grass = "CHUNK_LUMA_STEP", "CHUNK_GRASS_STEP"
+    clean = np.full((256, 256, 3), 80., dtype=np.float32)
+    patch = clean.copy()
+    patch[64:128, 48:112] = 115
+    result = check("chunk_luma", patch, meta, [light], [grass])
+    assert abs(result["metrics"]["chunk_edges"]["luma"]["step"] - 35) < .001
+    # Equal luminance, changed green coverage. Roll both axes off-grid as a control.
+    patch[64:128, 48:112] = (40, (80 - .2848*40)/.7152, 40)
+    result = check("chunk_grass", patch, meta, [grass], [light])
+    assert result["metrics"]["chunk_edges"]["grass"]["step"] == 1
+    check("chunk_off_grid", np.roll(patch, (23, 18), axis=(0, 1)), meta, [], [grass, light])
+    noise = np.random.default_rng(2643).normal(0, 5, clean.shape)
+    check("chunk_textured", clean + noise, meta, [], [grass, light])
+    check("chunk_no_plane", patch, {"camera": meta["camera"]}, [], [grass, light])
+
+
+check_chunk_edges()
+
 # --- the blocking-flag registry must cover every flag these fixtures raise ---
 raised = {"DEAD_BLACK_FRAME", "FLAT_DARK_NO_DETAIL", "WASHED_OUT", "GREEN_SKY_SPECKLE",
           "CLOUDS_FLAT_NO_STRUCTURE", "AURORA_AT_DUSK", "FOLIAGE_SPARSE",
           "NIGHT_STORM_TOO_BLACK", "SKY_VERTICAL_SEAM", "DUSK_DOME_NO_BLUE",
           "SKY_DECK_STREAKS_NATIVE", "SKY_DECK_FLAT_NATIVE", "HORIZON_ROW_STEP",
-          "HORIZON_BRIGHT_BAND", "AURORA_PANEL_STEPS"} | set(tfd.fd.FLAGS)
+          "HORIZON_BRIGHT_BAND", "AURORA_PANEL_STEPS",
+          "CHUNK_LUMA_STEP", "CHUNK_GRASS_STEP"} | set(tfd.fd.FLAGS)
 assert raised == vc.HARD_FLAGS
 missing = raised - vc.HARD_FLAGS
 if missing:

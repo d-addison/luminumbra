@@ -145,6 +145,8 @@ uint64_t scatter_signature(const FoliagePass::ChunkScatter& chunk) {
     mix(chunk.extent_m);
     mix(chunk.biome_id);
     mix(chunk.density);
+    if (chunk.density_corners.has_value())
+        mix(*chunk.density_corners);
     return hash;
 }
 
@@ -1154,16 +1156,14 @@ const std::vector<FoliagePass::InstanceRecord>& FoliagePass::build_or_get_chunk_
     }
 
     {
-        // Number of candidate slots scales with density (capped). Each candidate
-        // is a deterministic hash draw; slope/moisture decide the emit.
+        // Enumerate up to the maximum. Both the slot cutoff and the acceptance
+        // probability below depend on the density at the actual anchor.
         const std::size_t candidates = std::min<std::size_t>(
             kMaxCandidatesPerChunk,
             static_cast<std::size_t>(std::lround(
                 chunk.density * static_cast<float>(kMaxCandidatesPerChunk) * m_density_scale)));
 
-        if (Attribution::foliage_frame_active())
-            m_rebuild_attribution.surface_samples += candidates;
-
+        std::size_t surface_samples = 0;
         for (uint32_t idx = 0; idx < candidates; ++idx) {
             const uint64_t h0 =
                 placement_hash(chunk.chunk_xz.x, chunk.chunk_xz.y, chunk.biome_id, idx);
@@ -1176,6 +1176,12 @@ const std::vector<FoliagePass::InstanceRecord>& FoliagePass::build_or_get_chunk_
             const float fz = hash_unit(h1);
             const float wx = chunk.origin.x + fx * chunk.extent_m;
             const float wz = chunk.origin.z + fz * chunk.extent_m;
+            const float density = samples ? (*samples)[idx].w : chunk.density_at(wx, wz);
+            // idx < round(budget) for nonnegative budgets, including half ties.
+            if (static_cast<float>(idx) + .5f >
+                density * static_cast<float>(kMaxCandidatesPerChunk) * m_density_scale)
+                continue;
+            ++surface_samples;
 
             // NOTE: the per-instance distance-fade hard cull lives in the CALLER now (it depends on
             // the camera); these cached records are camera-independent. The caller skips any record
@@ -1232,10 +1238,8 @@ const std::vector<FoliagePass::InstanceRecord>& FoliagePass::build_or_get_chunk_
             // raised the multiplier so the
             // near-field ground reads as CONTINUOUS cover (no bald patches) in the
             // down-pitched cells across all times of day.
-            const float accept =
-                std::clamp(chunk.density * 2.4f * m_density_scale * slope_factor * moisture_factor,
-                           0.0f,
-                           1.0f);
+            const float accept = std::clamp(
+                density * 2.4f * m_density_scale * slope_factor * moisture_factor, 0.0f, 1.0f);
             if (hash_unit(h2) > accept) {
                 continue;
             }
@@ -1290,6 +1294,8 @@ const std::vector<FoliagePass::InstanceRecord>& FoliagePass::build_or_get_chunk_
             rec.facing = encode_f16(hash_unit(h0) * 6.2831853f);
             slot.records.push_back(rec);
         }
+        if (Attribution::foliage_frame_active())
+            m_rebuild_attribution.surface_samples += surface_samples;
     }
 
     return slot.records;
@@ -1432,7 +1438,8 @@ bool FoliagePass::rebuild_instances_gpu(const std::vector<ChunkScatter>& chunks,
                 const float wx = chunk.origin.x + hash_unit(h0) * chunk.extent_m;
                 const float wz = chunk.origin.z + hash_unit(h1) * chunk.extent_m;
                 const SurfaceSample s = sample_ground(chunk, query, query_ctx, wx, wz);
-                grid.emplace_back(s.height, s.moisture, s.slope, s.valid ? 1.0f : 0.0f);
+                grid.emplace_back(
+                    s.height, s.moisture, s.slope, s.valid ? chunk.density_at(wx, wz) : 0.0f);
             }
             auto& cached = m_surf_grid_cache[surface_key];
             cached.samples.swap(grid);

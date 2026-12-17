@@ -7342,8 +7342,9 @@ void RenderPipeline::update_time_of_day(float deltaTime,
         }
     }
 
-    // Retain cool scene illumination through twilight after all ambient hue tints.
-    m_skyAmbientColor = glm::max(m_skyAmbientColor, Rendering::TwilightAmbientFloor(sun_up_factor));
+    // Combine twilight and the rising lunar fill after all ambient hue tints.
+    m_skyAmbientColor =
+        glm::max(m_skyAmbientColor, Rendering::TwilightAmbientFloor(sun_up_factor, nightAmbient));
 
     // Deterministic time-of-day exposure fallback. GPU metering and manual
     // photo EV override it when enabled. The shared day anchor keeps toggling

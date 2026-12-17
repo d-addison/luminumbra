@@ -1211,14 +1211,8 @@ static void UpdateFoliageScatter(ClientAppContext& g_app,
             const bool scatter_rebuild = (scenario_config.active() && !g_app.capture.play_paths) ||
                                          scatter_sig != g_app.foliage.cachedScatterSig;
             if (scatter_rebuild) {
-                //  implementation note: each per-chunk ChunkScatter
-                //  (GetTerrainHeightAt +
-                // BiomeIdAt at the chunk centre) is a pure function of the chunk +
-                // the static terrain/biome, so cache it per chunk id. The full
-                // rebuild on a chunk-set change then only COMPUTES the
-                // newly-streamed chunks instead of re-sampling every renderable
-                // chunk (~130ms while moving). The y-band reject is cached too
-                // (stored as accepted=false)..
+                // Cache height admission, placement seed and shared biome
+                // corners by chunk id. Only newly streamed chunks need sampling.
                 g_app.foliage.cachedScatter.clear();
                 g_app.foliage.cachedScatter.reserve(fol_renderable.size());
                 for (const Luminumbra::Chunk* chunk : fol_renderable) {
@@ -1228,28 +1222,11 @@ static void UpdateFoliageScatter(ClientAppContext& g_app,
                     const Luminumbra::ChunkID id = chunk->get_id();
                     auto it = g_app.foliage.scatterByChunk.find(id);
                     if (it == g_app.foliage.scatterByChunk.end()) {
-                        const Luminumbra::IVec3 c = chunk->get_coords();
-                        const float origin_x = static_cast<float>(c.x * Luminumbra::CHUNK_SIZE_X);
-                        const float origin_z = static_cast<float>(c.z * Luminumbra::CHUNK_SIZE_Z);
-                        const float center_x = origin_x + Luminumbra::CHUNK_SIZE_X * 0.5f;
-                        const float center_z = origin_z + Luminumbra::CHUNK_SIZE_Z * 0.5f;
-                        const float surf_h = fol_ws->GetTerrainHeightAt(center_x, center_z);
-                        const float chunk_y0 = static_cast<float>(c.y * Luminumbra::CHUNK_SIZE_Y);
                         FoliageScatterEntry entry{};
-                        if (surf_h < chunk_y0 || surf_h >= chunk_y0 + Luminumbra::CHUNK_SIZE_Y) {
-                            entry.accepted = false;
-                        } else {
-                            const Luminumbra::u8 biome_id = fol_ws->BiomeIdAt(center_x, center_z);
-                            const float density =
-                                fol_ws->biomes_enabled()
-                                    ? fol_ws->biome_table().vegetation_for(biome_id).density
-                                    : 0.3f;
+                        if (const auto column = Luminumbra::Rendering::FoliageScatterColumn(
+                                *fol_ws, chunk->get_coords())) {
                             entry.accepted = true;
-                            entry.scatter.chunk_xz = glm::ivec2(c.x, c.z);
-                            entry.scatter.origin = glm::vec3(origin_x, 0.0f, origin_z);
-                            entry.scatter.extent_m = static_cast<float>(Luminumbra::CHUNK_SIZE_X);
-                            entry.scatter.biome_id = biome_id;
-                            entry.scatter.density = density;
+                            entry.scatter = *column;
                         }
                         it = g_app.foliage.scatterByChunk.emplace(id, entry).first;
                     }
