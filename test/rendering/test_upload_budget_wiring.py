@@ -3939,14 +3939,22 @@ class SkyAppearanceWiring(unittest.TestCase):
         self.assertIn("float scatter = clamp(dot(lit, vec3(0.2126, 0.7152, 0.0722)), 0.0, 1.0);",
                       dust)
         self.assertIn("finalColor.a *= shape * softFade * skyFade * distanceFade * scatter;", dust)
-        # Dust scales the scene behind it and never adds light of its own.
-        self.assertNotIn("finalColor.rgb", dust)
+        # The only colour term is absorption. Every channel is nonpositive,
+        # premultiplied by the same coverage that scales the destination.
+        self.assertIn("finalColor.rgb = vec3(0.0);", dust)
+        self.assertIn("finalColor.a *= dustShaft(screenUV, sceneDepthRaw, sceneViewDepth)", dust)
+        self.assertIn("clamp(textureLod(u_dustAlbedo, screenUV, 0.0).rgb, 0.0, 0.5)", dust)
+        self.assertIn("finalColor.rgb = -albedo * (1.0 - clamp(fs_in.color.rgb, 0.0, 1.0));", dust)
+        self.assertEqual(dust.count("finalColor.rgb"), 2)
         self.assertNotIn("+=", dust)
+        shaft = compact(body(shader, "float dustShaft("))
+        self.assertIn("!dustSunlit(fs_in.worldPos, fs_in.viewDepth, 0.0)", shaft)
+        self.assertIn("!dustSunlit(ground.xyz / ground.w, viewDepth, bias)", shaft)
+        self.assertIn("if (facing <= 0.0) return 0.0;", shaft)
         self.assertIn("else if (isRain || isSnow)", shader)
         self.assertIn(compact("""
-            finalColor = isAmbientMote ? vec4(0.0, 0.0, 0.0, -finalColor.a)
-                                       : vec4(finalColor.rgb * finalColor.a,
-                                              u_alphaBlendBatch != 0 ? finalColor.a : 0.0);
+            finalColor.rgb *= finalColor.a;
+            finalColor.a = isAmbientMote ? -finalColor.a : (u_alphaBlendBatch != 0 ? finalColor.a : 0.0);
             FragColor = finalColor;
         """), compact(shader))
         particle_pass = read(ROOT / "src/luminumbra_client/rendering/passes/ParticlePass.cpp")
@@ -3955,6 +3963,13 @@ class SkyAppearanceWiring(unittest.TestCase):
                       blend)
         self.assertIn('draw_shader->setInt("u_alphaBlendBatch", any_alpha ? 1 : 0);', particle_pass)
         self.assertEqual(particle_pass.count("glBlendFunc"), 1)
+        context = body(read(RENDERING / "RenderPipeline.cpp"), "RenderPipeline::make_particle_context(")
+        for name in ("shadow_depth_array", "cascade_splits", "light_space_matrices",
+                     "gbuffer_inverse_projection", "gbuffer_normal", "gbuffer_albedo"):
+            self.assertIn(f"ctx.{name} = m_frame_lighting_ctx.{name};", context)
+            self.assertIn(f"ctx.{name}", particle_pass)
+        self.assertIn("glBindTextures(1, static_cast<GLsizei>(textures.size()), textures.data());",
+                      particle_pass)
         smoke = read(ROOT / "test/rendering/render_smoke_test.cpp")
         native = body(smoke, "TEST(RenderSmokeTest, ReversedDepthSoftParticlesFadeAgainstGeometry)")
         for assertion in ("EXPECT_FLOAT_EQ(alpha(0), 0.0f)",
@@ -3971,6 +3986,11 @@ class SkyAppearanceWiring(unittest.TestCase):
                           "EXPECT_EQ(report.defects.bright_speck_count, 0u)",
                           "EXPECT_LE(brightest, background * 1.5f)"):
             self.assertIn(assertion, specks)
+        warmth = body(smoke, "TEST(RenderSmokeTest, AmbientDustWarmsOnlySunlitShafts)")
+        for assertion in ("ParticlePass::apply_blend_state();", "pixels[16] - pixels[0]",
+                          "EXPECT_GT(delta.r, delta.g + kMargin)",
+                          "EXPECT_GT(delta.g, delta.b + kMargin)"):
+            self.assertIn(assertion, warmth)
 
     def test_star_cell_hash_mixes_all_coordinates_without_lattice_repetition(self):
         shader = read(ROOT / "res/shaders/skybox.frag")

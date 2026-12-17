@@ -198,7 +198,7 @@ void ParticlePass::init_shader(const std::filesystem::path& root_path) {
     m_shader = std::make_unique<Shader>(
         (root_path / "res/shaders/magical_particles.vert").string().c_str(),
         (root_path / "res/shaders/magical_particles.frag").string().c_str());
-    // validate the soft-particle depth sampler against the registry.
+    // Validate soft-particle depth and dust lighting inputs against the registry.
     if (m_shader && m_shader->IsValid()) {
         if (const ExpectedLayout* layout = FindPassExpectedLayout("magical_particles");
             layout && !m_shader->ValidateLayout(*layout)) {
@@ -912,8 +912,7 @@ ParticlePass::execute(const RenderContext& ctx, const Camera& camera, const Call
                static_cast<GLsizei>(ctx.internal_w()),
                static_cast<GLsizei>(ctx.internal_h())); // particles into the internal scene
 
-    // Transparent particles: test against scene depth but do not write depth,
-    // and blend additively into the HDR lighting target.
+    // Transparent particles test against scene depth without writing it.
     glEnable(GL_DEPTH_TEST);
     glDepthMask(GL_FALSE);
     glDepthFunc(GL_GEQUAL);
@@ -1041,6 +1040,27 @@ ParticlePass::execute(const RenderContext& ctx, const Camera& camera, const Call
     glBindTexture(GL_TEXTURE_2D, ctx.gbuffer_depth.id);
     draw_shader->setInt("u_sceneDepth", 0);
 
+    // Each dust fragment can span two different cascades along the camera ray.
+    // Keep direct hosts without shadow maps on neutral, destination-only scatter.
+    static constexpr std::array matrix_names{"u_lightSpaceMatrices[0]",
+                                             "u_lightSpaceMatrices[1]",
+                                             "u_lightSpaceMatrices[2]",
+                                             "u_lightSpaceMatrices[3]"};
+    const bool dust_lighting = m_ambient_emitter_index != kMaxEmitters &&
+                               ctx.shadow_depth_array.id && ctx.gbuffer_normal.id &&
+                               ctx.gbuffer_albedo.id && ctx.light_space_matrices &&
+                               ctx.light_space_matrices->size() >= matrix_names.size();
+    draw_shader->setVec4("u_cascadeSplits", dust_lighting ? ctx.cascade_splits : glm::vec4(0));
+    if (dust_lighting) {
+        const std::array textures{
+            ctx.shadow_depth_array.id, ctx.gbuffer_normal.id, ctx.gbuffer_albedo.id};
+        glBindTextures(1, static_cast<GLsizei>(textures.size()), textures.data());
+        draw_shader->setMat4("u_dustClipToWorld",
+                             glm::inverse(view) * ctx.gbuffer_inverse_projection);
+        for (std::size_t i = 0; i < matrix_names.size(); ++i)
+            draw_shader->setMat4(matrix_names[i], (*ctx.light_space_matrices)[i]);
+    }
+
     // Point the VAO's binding 0 at this frame's ring slot, then instanced-draw
     // 4 verts (a quad) per particle.
     glBindVertexArray(m_vao);
@@ -1065,8 +1085,7 @@ ParticlePass::execute(const RenderContext& ctx, const Camera& camera, const Call
                                                 static_cast<GLsizei>(m_frame_instance_count));
     glBindVertexArray(0);
 
-    glActiveTexture(GL_TEXTURE0);
-    glBindTexture(GL_TEXTURE_2D, 0);
+    glBindTextures(0, dust_lighting ? 4 : 1, nullptr);
     if (cull_was_enabled) {
         glEnable(GL_CULL_FACE);
     }

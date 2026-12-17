@@ -233,6 +233,9 @@ const std::vector<PassShaderLayout>& AllPassShaderLayouts() {
                          e.pass_name = "magical_particles";
                          e.samplers = {
                              {"u_sceneDepth", SamplerType::Sampler2D, -1},
+                             {"u_shadowCascades", SamplerType::Sampler2DArray, 1},
+                             {"u_dustNormal", SamplerType::Sampler2D, 2},
+                             {"u_dustAlbedo", SamplerType::Sampler2D, 3},
                          };
                          return e;
                      }()});
