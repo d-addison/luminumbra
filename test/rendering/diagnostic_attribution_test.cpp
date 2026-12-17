@@ -3065,8 +3065,10 @@ TEST(DiagnosticAttribution, AuthoredSurfacesAttributeImmutableMeshesAtTheOrigina
     Contains(render, ".lod = 0");
     Contains(render, ".ownership = DiagnosticOwnership::Live");
     EXPECT_LT(render.find("identity.empty()"), render.find("mesh_key.reserve("));
-    Contains(render, "Rhi::StaticIdentity(write_identity)");
-    EXPECT_LT(render.find("capture->write("), render.find("Rhi::StaticIdentity(write_identity)"));
+    Contains(render, "Rhi::StaticIdentity(write_deferred)");
+    Contains(render, "stats.glass.write_identity");
+    Contains(render, ".shader_variant = \"glass_oit\"");
+    EXPECT_LT(render.find("capture->write("), render.find("Rhi::StaticIdentity(write_deferred)"));
     Contains(render, "current_device().graphics().draw_static(batch)");
     const auto adapter = Read("src/luminumbra_client/rendering/rhi/gl/StaticDraw.cpp");
     const auto submit = Body(adapter, "void submit(");

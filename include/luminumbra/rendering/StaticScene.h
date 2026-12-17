@@ -59,12 +59,14 @@ enum class StaticTextureRole : std::size_t {
 };
 enum class StaticAlphaMode {
     Opaque,
-    Mask
+    Mask,
+    Blend
 };
 struct StaticMaterial {
     std::string identity;
     std::array<double, 4> base_color{1, 1, 1, 1};
     std::array<double, 3> emissive{0, 0, 0};
+    double emission_intensity = 1; // luminumbra.emission.v1, separate from core RGB.
     double metallic = 1, roughness = 1, normal_scale = 1, occlusion_strength = 1;
     StaticAlphaMode alpha_mode = StaticAlphaMode::Opaque;
     double alpha_cutoff = .5;
@@ -73,7 +75,7 @@ struct StaticMaterial {
 };
 
 // Immutable validated generation, loaded by the real pinned PrefabAsset reader.
-// project_root is UTF-8. Initial rendering profile refuses BLEND.
+// project_root is UTF-8. BLEND draws share the glass OIT pass.
 // No file access after successful load.
 class StaticPrefab {
 public:
