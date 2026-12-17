@@ -163,19 +163,23 @@ std::shared_ptr<const StaticPrefab> StaticPrefab::Load(const std::string& projec
             if (impl->materials.contains(draw.material_id))
                 continue;
             const auto& properties = draw.material->properties;
-            Require(properties.at("alpha_mode") != "BLEND",
-                    "Static preview does not support BLEND");
             auto material = std::make_shared<StaticMaterial>();
             material->identity = manifest_sha256 + ":material:" + draw.material_id;
             material->base_color = Values<4>(properties.at("base_color"));
             material->emissive = Values<3>(properties.at("emissive"));
+            if (properties.contains("emission"))
+                material->emission_intensity =
+                    properties.at("emission").at("intensity").get<double>();
             material->metallic = properties.at("metallic").get<double>();
             material->roughness = properties.at("roughness").get<double>();
             material->normal_scale = properties.at("normal_scale").get<double>();
             material->occlusion_strength = properties.at("occlusion_strength").get<double>();
             material->alpha_cutoff = properties.at("alpha_cutoff").get<double>();
-            material->alpha_mode = properties.at("alpha_mode") == "MASK" ? StaticAlphaMode::Mask
-                                                                         : StaticAlphaMode::Opaque;
+            const auto& mode = properties.at("alpha_mode");
+            if (mode == "MASK")
+                material->alpha_mode = StaticAlphaMode::Mask;
+            else if (mode == "BLEND")
+                material->alpha_mode = StaticAlphaMode::Blend;
             material->double_sided = properties.at("double_sided").get<bool>();
             for (double value : {material->metallic,
                                  material->roughness,

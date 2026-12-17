@@ -11,6 +11,7 @@ add_library(luminumbra_render_static SHARED
     "${STATIC_PREVIEW_ROOT}/src/luminumbra_client/rendering/static_preview/StaticRenderer.cpp"
     "${STATIC_PREVIEW_ROOT}/src/luminumbra_client/rendering/passes/StaticDrawPass.cpp"
     "${STATIC_PREVIEW_ROOT}/src/luminumbra_client/rendering/passes/LightingPass.cpp"
+    "${STATIC_PREVIEW_ROOT}/src/luminumbra_client/rendering/passes/GlassOitPass.cpp"
     "${STATIC_PREVIEW_ROOT}/src/luminumbra_client/rendering/GBufferTargets.cpp"
     "${STATIC_PREVIEW_ROOT}/src/luminumbra_client/rendering/DiagnosticCapture.cpp"
     "${STATIC_PREVIEW_ROOT}/src/luminumbra_client/rendering/Shader.cpp"
@@ -80,6 +81,10 @@ install(FILES "${STATIC_PREVIEW_ROOT}/include/luminumbra/rendering/RenderView.h"
     DESTINATION include/luminumbra/rendering COMPONENT StaticPreview)
 install(FILES "${STATIC_PREVIEW_ROOT}/res/shaders/static_asset.vert"
               "${STATIC_PREVIEW_ROOT}/res/shaders/static_asset.frag"
+              "${STATIC_PREVIEW_ROOT}/res/shaders/glass_oit.vert"
+              "${STATIC_PREVIEW_ROOT}/res/shaders/glass_oit.frag"
+              "${STATIC_PREVIEW_ROOT}/res/shaders/glass_oit_resolve.frag"
+              "${STATIC_PREVIEW_ROOT}/res/shaders/volumetric_lighting.vert"
               "${STATIC_PREVIEW_ROOT}/res/shaders/lighting_pass.vert"
               "${STATIC_PREVIEW_ROOT}/res/shaders/lighting_pass.frag"
               "${STATIC_PREVIEW_ROOT}/res/shaders/config_constants.gen.glsl"
@@ -158,7 +163,8 @@ list(APPEND PREVIEW_IDENTITY_INPUTS ${PREVIEW_SOURCES} "${CMAKE_CURRENT_LIST_FIL
     "${STATIC_PREVIEW_ROOT}/include/luminumbra/core/Types.h"
     "${STATIC_PREVIEW_ROOT}/tools/prefab_runtime/CMakeLists.txt"
     "${STATIC_PREVIEW_ROOT}/tools/static_scene/CMakeLists.txt")
-foreach(shader IN ITEMS static_asset.vert static_asset.frag lighting_pass.vert lighting_pass.frag config_constants.gen.glsl)
+foreach(shader IN ITEMS static_asset.vert static_asset.frag lighting_pass.vert lighting_pass.frag
+        glass_oit.vert glass_oit.frag glass_oit_resolve.frag volumetric_lighting.vert config_constants.gen.glsl)
     list(APPEND PREVIEW_IDENTITY_INPUTS "${STATIC_PREVIEW_ROOT}/res/shaders/${shader}")
 endforeach()
 list(SORT PREVIEW_IDENTITY_INPUTS)
