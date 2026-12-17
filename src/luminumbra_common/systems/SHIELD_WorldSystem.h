@@ -40,6 +40,10 @@ namespace Luminumbra::Persistence {
 struct RegionDigestInputs;
 }
 
+namespace Luminumbra::World {
+struct WaterfallSite;
+}
+
 namespace Luminumbra::world {
 class GameSession;
 }
@@ -697,6 +701,9 @@ public:
     // not outlive an owner-thread seed/parameter reset. Chunk clearing and water
     // edits preserve this cache because neither changes generated-world queries.
     [[nodiscard]] const std::vector<ChunkID>& waterfall_crest_columns() const;
+    // Same survey, including the profiles for the standing-water surface.
+    // Called on the owner thread or under the mesh job's worldgen sample scope.
+    [[nodiscard]] const std::vector<World::WaterfallSite>& waterfall_sites_for_meshing() const;
     // Const diagnostic: completed default scans in the current generated identity.
     [[nodiscard]] std::uint64_t waterfall_crest_scan_count() const;
     // Test seam: installs a sorted, unique crest list in place of the detected one
