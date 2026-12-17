@@ -579,9 +579,10 @@ TEST(BodySweepCourse, RelativeCastTrigonometryAndRig) {
     EXPECT_EQ(compiled.shapes[0].a, (body::Vec3i{0, 300, 0}));
     EXPECT_EQ(compiled.shapes[0].b, (body::Vec3i{0, 1500, 0}));
     EXPECT_EQ(compiled.shapes[0].radius, 300);
-    EXPECT_EQ(compiled.shapes[1].a, (body::Vec3i{0, 500, 400}));
-    EXPECT_EQ(compiled.shapes[1].b, (body::Vec3i{0, 1300, 400}));
-    EXPECT_GE(compiled.shapes[1].radius, 303); // contains the box's 300 x 40 section
+    EXPECT_EQ(compiled.shapes[1].a, (body::Vec3i{0, 900, 400}));
+    EXPECT_EQ(compiled.shapes[1].b, compiled.shapes[1].a);
+    EXPECT_EQ(compiled.shapes[1].half_mm, (body::Vec3i{300, 400, 40}));
+    EXPECT_EQ(compiled.shapes[1].radius, 0);
     EXPECT_EQ(compiled.shapes[1].role, 1);
     rig.stances[0].shapes.assign(9, trunk);
     EXPECT_EQ(body::CompileShapeSet(rig, 0, compiled), body::SweepFault::ShapeBudget);
