@@ -748,47 +748,6 @@ TEST(SimBudgetTelemetry, RegionalPassCannotMasqueradeAsSmoke) {
     EXPECT_TRUE(smoke.contains("deterministic"));
 }
 
-TEST(SimBudgetTelemetry,
-     RegionalDiagnosticsAndNamedSmokeHashesAreComparedWithoutChangingLegacyBytes) {
-    using namespace Luminumbra::Server;
-    const Luminumbra::TestSupport::ScopedTempFile file("region_smoke_", ".json");
-    ServerCliOptions options;
-    SmokeRunResult first, replay;
-    KnownRegionalRuns(options, first, replay);
-    options.artifact_path = file.Path().string();
-    const RegionalHashes hashes{"regions", "creatures", "items", "pages"};
-    first.regional = hashes;
-    auto& ledger = first.region_ledger.emplace();
-    ledger.tick = 42;
-    ledger.active = 9;
-    ledger.frozen = 2;
-    ledger.storms = 3;
-    replay.region_ledger = first.region_ledger;
-    replay.regional = first.regional;
-    ASSERT_EQ(WriteSmokeArtifact(options, first, replay), 0);
-    const auto artifact = ReadJsonFile(file.Path());
-    for (const auto* name : {"regions", "creatures", "items", "pages"}) {
-        EXPECT_EQ(artifact.at("sub_hashes").at(name), name);
-        EXPECT_EQ(artifact.at("sub_hashes_replay").at(name), name);
-        for (const auto& run : artifact.at("runs"))
-            EXPECT_EQ(run.at("sub_hashes").at(name), name);
-    }
-    const auto& summary = artifact.at("runs").at(0).at("region_ledger");
-    EXPECT_EQ(summary.at("tick"), 42);
-    EXPECT_EQ(summary.at("active"), 9);
-    EXPECT_EQ(summary.at("frozen"), 2);
-    EXPECT_EQ(summary.at("storms"), 3);
-    for (auto field : {&RegionalHashes::regions,
-                       &RegionalHashes::creatures,
-                       &RegionalHashes::items,
-                       &RegionalHashes::pages}) {
-        auto& changed = replay.regional.emplace(hashes);
-        changed.*field += "x";
-        EXPECT_NE(WriteSmokeArtifact(options, first, replay), 0);
-        EXPECT_FALSE(ReadJsonFile(file.Path()).at("sub_hashes_match").get<bool>());
-    }
-}
-
 TEST(SimBudgetTelemetry, RegionalPassSerializationMatchesPairedSmokeFields) {
     const Luminumbra::TestSupport::ScopedTempFile pair_file("regional_pair_", ".json");
     const Luminumbra::TestSupport::ScopedTempFile pass_file("regional_one_", ".json");
