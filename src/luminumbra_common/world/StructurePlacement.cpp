@@ -156,10 +156,14 @@ StructureTemplatePool LoadStructureTemplatePool(const std::filesystem::path& typ
         return pool;
     }
     pool.type = type;
+    // Pool limits match the preset input contract (1 MiB per file, 8 MiB and 4096
+    // directory entries in total) so a preset that tool admits also loads here.
+    constexpr std::size_t kPoolByteLimit = 8u * 1024u * 1024u;
+    constexpr std::size_t kPoolEntryLimit = 4096;
     std::size_t pool_bytes = 0;
     const auto bounded_read = [&read_file, &pool_bytes](const auto& path, std::string& bytes) {
         if (!read_file(path, bytes) || bytes.size() > 1024u * 1024u ||
-            bytes.size() > 4u * 1024u * 1024u - pool_bytes)
+            bytes.size() > kPoolByteLimit - pool_bytes)
             return false;
         pool_bytes += bytes.size();
         return true;
@@ -227,7 +231,7 @@ StructureTemplatePool LoadStructureTemplatePool(const std::filesystem::path& typ
         std::filesystem::directory_iterator entry_it(type_dir, ec), end;
         std::size_t probes = 0;
         for (; !ec && entry_it != end; entry_it.increment(ec)) {
-            if (++probes > 256)
+            if (++probes > kPoolEntryLimit)
                 throw std::runtime_error("structure directory work limit");
             const auto& entry = *entry_it;
             if (!entry.is_regular_file()) {

@@ -1,0 +1,1 @@
+{"schema": 1, "selection": "92f3c8db12dcc8ad60492edc1fc04519597b4191aa8c325ceeec8481f2f57242", "reason": "The ground batch changes shared world and structure placement sources and their test registrations, which selects 222 compiler-unit pairs; the changed sources are covered by the per-file ratchet and clang-tidy jobs."}
