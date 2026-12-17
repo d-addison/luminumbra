@@ -618,8 +618,11 @@ class NamedPassWiring(unittest.TestCase):
         impostors = block(geometry, 'if (impostorsOn && !impostorInstances.empty())')
         self.assertTrue(impostors.strip().startswith('PassGl::ScopedDebugGroup impostor_group("tree_impostors")'))
         for label in ('static_mesh.instance_matrices', 'static_mesh.instance_tints',
-                      'tree_impostors.instances', 'tree_impostors.vao', 'skinned_mesh.joint_palette'):
+                      'tree_impostors.instances', 'tree_impostors.vao'):
             self.assertIn(f'"{label}"', geometry)
+        adapter = read(CLIENT / 'rendering/rhi/gl/GBufferDraw.cpp')
+        self.assertIn('m_palette.create()', block(geometry, 'void GBufferPass::init_skinned_mesh('))
+        self.assertIn('"skinned_mesh.joint_palette"', block(adapter, 'void JointPalette::create('))
         far = read(CLIENT / 'rendering/FarLodSystem.cpp')
         terrain = far.index('PassGl::ScopedDebugGroup group("far_lod")')
         water = far.index('PassGl::ScopedDebugGroup water_group("far_water")', terrain)
@@ -5942,8 +5945,9 @@ class DeferredDiagnosticLeaseWiring(unittest.TestCase):
         execute = block(self.passes, "GBufferDrawStats GBufferPass::execute(")
         attachment = execute.index("GBufferDiagnosticAttachment diagnostic_attachment(")
         self.assertLess(execute.index("ReplayRollback restore_gl("), attachment)
-        self.assertLess(execute.index("glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT)"),
-                        attachment)
+        self.assertLess(execute.index(".begin_gbuffer("), attachment)
+        begin = block(read(CLIENT / "rendering/rhi/gl/GBufferDraw.cpp"), "bool Gl::begin_gbuffer(")
+        self.assertIn("glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT)", begin)
         for producer in ("geometry_pass_chunks(", "geometry_pass_static_meshes(",
                          "geometry_pass_skinned_meshes("):
             self.assertLess(attachment, execute.index(producer))
@@ -5961,7 +5965,8 @@ class DeferredDiagnosticLeaseWiring(unittest.TestCase):
         for producer in ("geometry_pass_chunks(", "geometry_pass_static_meshes(",
                          "geometry_pass_skinned_meshes("):
             body = block(self.passes, "void GBufferPass::" + producer)
-            self.assertLess(body.index("capture->variant("), body.index("UseDrawProgram("))
+            check = "UseDrawProgram(" if producer == "geometry_pass_static_meshes(" else "ValidDrawProgram("
+            self.assertLess(body.index("capture->variant("), body.index(check))
         skinned = block(self.passes, "void GBufferPass::geometry_pass_skinned_meshes(")
         self.assertLess(skinned.index("capture->variant("),
                         skinned.index("if (view.begin() == view.end())"))
@@ -6095,8 +6100,10 @@ class DeferredRasterDiagnosticWiring(unittest.TestCase):
                          "glEnable(GL_DEPTH_TEST)", "glDisable(GL_DEPTH_TEST)"):
             self.assertIn(restored, state)
         gbuffer = block(self.gbuffer, "GBufferDrawStats GBufferPass::execute(")
-        self.assertIn("glClearDepth(0.0)", gbuffer)
-        self.assertIn("glDepthFunc(GL_GREATER)", gbuffer)
+        self.assertIn(".begin_gbuffer(", gbuffer)
+        begin = block(read(CLIENT / "rendering/rhi/gl/GBufferDraw.cpp"), "bool Gl::begin_gbuffer(")
+        self.assertLess(begin.index("glClearDepth(0.0)"), begin.index("glClear("))
+        self.assertLess(begin.index("glDepthFunc(GL_GREATER)"), begin.index("glClear("))
         pipeline = read(CLIENT / "rendering/RenderPipeline.cpp")
         stage = block(pipeline, "void RenderPipeline::execute_stage_lighting(")
         self.assertIn("m_lighting_pass->execute(m_frame_lighting_ctx, caller, sky_replaces_color);", stage)
@@ -7647,7 +7654,7 @@ class PassCallerStateContract(unittest.TestCase):
                 external = compact(block(source, f"{name}Pass::execute_external("))
                 self.assertIn("CallerState::QueryExternal()", external)
                 query = block(source, f"{name}Pass::CallerState::QueryExternal()")
-                if name in ("Lighting", "Skybox", "Foliage", "Particle"):
+                if name in ("Lighting", "Skybox", "GBuffer", "Foliage", "Particle"):
                     method = "depth_test_enabled" if name == "Lighting" else "culling_enabled"
                     self.assertIn("Rhi::" + method + "()", query)
                     query = block(read(CLIENT / "rendering/rhi/gl/DrawResources.cpp"), "bool " + method + "()")
@@ -7948,11 +7955,16 @@ class PassCallerStateContract(unittest.TestCase):
         self.assertIn("raster.Restore()", remainder)
         gbuffer = block(read(CLIENT / "rendering/passes/GBufferPass.cpp"),
                         "GBufferDrawStats GBufferPass::execute(")
-        self.assertIn(".draw_framebuffer = m_gbuffer.fbo_id", gbuffer)
+        backend = read(CLIENT / "rendering/rhi/gl/GBufferDraw.cpp")
+        caller = block(backend, "StaticCallerState authored_caller(")
+        self.assertIn(".draw_framebuffer = target.fbo_id", caller)
+        self.assertIn(".function = GL_GREATER", caller)
+        self.assertLess(gbuffer.index(".begin_gbuffer("), gbuffer.index("Rhi::authored_caller(m_gbuffer)"))
+        begin = block(backend, "bool Gl::begin_gbuffer(")
         self.assertIn("m_gbuffer, false, &authored_caller)", compact(gbuffer))
         for call in ("glEnable(GL_DEPTH_TEST)", "glDepthFunc(GL_GREATER)",
-                     "glDepthMask(GL_TRUE)", "glBindFramebuffer(GL_FRAMEBUFFER, m_gbuffer.fbo_id)"):
-            self.assertLess(gbuffer.index(call), gbuffer.index("StaticDrawPass::CallerState authored_caller"))
+                     "glDepthMask(GL_TRUE)", "glBindFramebuffer(GL_FRAMEBUFFER, fbo)"):
+            self.assertLess(begin.index(call), begin.index("glClear("))
 
 
 class GlassRevealTargetWiring(unittest.TestCase):

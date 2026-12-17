@@ -135,6 +135,7 @@ private:
     GBufferDiagnosticCapture* capture_;
     int exceptions_ = 0;
 };
+// Publish only a complete registry group. Notify diagnostic leases before retirement.
 void CreateGBufferTargets(GBuffer& gbuffer,
                           RenderResourceRegistry& registry,
                           u32 width,

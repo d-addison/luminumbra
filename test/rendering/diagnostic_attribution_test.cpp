@@ -222,6 +222,7 @@ void ForwardSubmissionContract(const std::string& draw,
     EXPECT_EQ(Count(fragment, "gDiagnosticIds ="), 1u);
 }
 
+const std::string kGBufferAdapter = "src/luminumbra_client/rendering/rhi/gl/GBufferDraw.cpp";
 const std::string kTargets = "src/luminumbra_client/rendering/GBufferTargets.cpp";
 const std::string kPass = "src/luminumbra_client/rendering/passes/GBufferPass.cpp";
 template<typename Submission>
@@ -291,10 +292,12 @@ TEST(DiagnosticAttribution, DefaultShaderTextIsUnchangedWithoutTheVariant) {
     EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(Read("res/shaders/foliage.frag"))),
               0x3f0fb8ee4100bc30ull);
     EXPECT_EQ(SourceHash(Read("res/shaders/instanced_mesh.vert")), 0xe283c01d1f6b9157ull);
-    const auto create = Body((Read(kTargets) + Read(kPass)), "void CreateGBufferTargets(");
-    Contains(create, "GL_COLOR_ATTACHMENT4");
-    Contains(create, "if (authored)");
-    EXPECT_EQ(create.find("GL_COLOR_ATTACHMENT6"), std::string::npos);
+    Contains(Body(Read(kTargets), "void CreateGBufferTargets("), "Rhi::create_gbuffer(");
+    const auto adapter = Read(kGBufferAdapter);
+    const auto create = Body(adapter, "void create_gbuffer(");
+    Contains(adapter, "GL_COLOR_ATTACHMENT4");
+    Contains(create, "authored ? 6 : 5");
+    EXPECT_EQ(adapter.find("GL_COLOR_ATTACHMENT6"), std::string::npos);
     EXPECT_EQ(create.find("Diagnostic"), std::string::npos);
 }
 
@@ -368,19 +371,21 @@ TEST(DiagnosticAttribution, RefusalNeverThrowsAndEveryPassExitRestoresCallerBind
     Contains(unsupported, "if (state_->refused)");
     EXPECT_EQ(unsupported.find("throw"), std::string::npos);
     const auto pass = Body(source, "GBufferDrawStats GBufferPass::execute(");
-    Contains(pass, "glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &previous_vao)");
-    Contains(pass, "glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &previous_draw_fbo)");
-    Contains(pass, "glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &previous_read_fbo)");
+    const auto adapter = Read(kGBufferAdapter);
+    const auto save = Body(adapter, "void GBufferCaller::save(");
+    Contains(save, "glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &vao_)");
+    Contains(save, "glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &draw_)");
+    Contains(save, "glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &read_)");
     Contains(pass, "ReplayRollback restore_gl([=, this]() noexcept");
-    const auto restore = Body(pass, "ReplayRollback restore_gl(");
-    Contains(restore, "glBindVertexArray(static_cast<GLuint>(previous_vao))");
-    Contains(restore, "static_cast<GLuint>(previous_draw_fbo) == previous_gbuffer_fbo");
-    Contains(restore, "static_cast<GLuint>(previous_read_fbo) == previous_gbuffer_fbo");
-    EXPECT_EQ(Count(restore, "? m_gbuffer.fbo_id"), 2u);
+    Contains(Body(pass, "ReplayRollback restore_gl("), "previous.restore(m_gbuffer)");
+    const auto restore = Body(adapter, "void GBufferCaller::restore(");
+    Contains(restore, "glBindVertexArray(static_cast<GLuint>(vao_))");
+    Contains(restore, "original_ && name == original_ ? target.fbo_id : name");
+    Contains(restore, "glBindFramebuffer(GL_DRAW_FRAMEBUFFER, current(draw_))");
+    Contains(restore, "glBindFramebuffer(GL_READ_FRAMEBUFFER, current(read_))");
     Contains(restore, "glEnable(GL_CULL_FACE)");
     Contains(restore, "glDisable(GL_CULL_FACE)");
-    EXPECT_LT(pass.find("ReplayRollback restore_gl("),
-              pass.find("glBindFramebuffer(GL_FRAMEBUFFER, m_gbuffer.fbo_id)"));
+    Before(pass, "ReplayRollback restore_gl(", ".begin_gbuffer(");
 }
 
 TEST(DiagnosticAttribution, InactivePassGuardsAllSnapshotAndRestoreWork) {
@@ -388,20 +393,25 @@ TEST(DiagnosticAttribution, InactivePassGuardsAllSnapshotAndRestoreWork) {
     Contains(pass,
              "const bool diagnostic_capture = GBufferDiagnosticCapture::Current() != nullptr;");
     const auto snapshot = Body(pass, "if (diagnostic_capture)");
-    EXPECT_EQ(Count(snapshot, "glGetIntegerv("), 3u);
-    EXPECT_EQ(Count(snapshot, "glIsEnabled("), 0u);
-    EXPECT_EQ(Count(pass, "glGetIntegerv("), 3u);
+    Contains(snapshot, "previous.save(m_gbuffer, caller.cull_enabled)");
+    EXPECT_EQ(Count(pass, "previous.save("), 1u);
+    const auto adapter = Read(kGBufferAdapter);
+    const auto save = Body(adapter, "void GBufferCaller::save(");
+    EXPECT_EQ(Count(save, "glGetIntegerv("), 3u);
+    EXPECT_EQ(Count(save, "glIsEnabled("), 0u);
+    EXPECT_EQ(Count(pass, "glGetIntegerv("), 0u);
     EXPECT_EQ(Count(pass, "glIsEnabled("), 0u);
-    Contains(pass, "const GLboolean previous_cull = caller.cull_enabled;");
     const auto query = Body(Read(kPass), "GBufferPass::CallerState::QueryExternal()");
-    EXPECT_EQ(Count(query, "glIsEnabled("), 1u);
-    Contains(query, "glIsEnabled(GL_CULL_FACE)");
+    Contains(query, "Rhi::culling_enabled()");
+    const auto culling = Body(Read("src/luminumbra_client/rendering/rhi/gl/DrawResources.cpp"),
+                              "bool culling_enabled()");
+    EXPECT_EQ(Count(culling, "glIsEnabled("), 1u);
+    Contains(culling, "glIsEnabled(GL_CULL_FACE)");
     const auto restore = Body(pass, "ReplayRollback restore_gl(");
-    Contains(restore, "if (!diagnostic_capture) {\n            return;\n        }");
-    EXPECT_LT(restore.find("return;"), restore.find("glBindVertexArray("));
-    EXPECT_LT(restore.find("return;"), restore.find("glBindFramebuffer("));
-    Contains(pass,
-             "if (!diagnostic_capture) {\n        glBindFramebuffer(GL_FRAMEBUFFER, 0);\n    }");
+    Before(restore, "if (diagnostic_capture)", "previous.restore(m_gbuffer)");
+    EXPECT_EQ(Count(pass, "previous.restore("), 1u);
+    Contains(pass, "if (!diagnostic_capture) {\n        Rhi::finish_gbuffer();\n    }");
+    Contains(Body(adapter, "void finish_gbuffer("), "glBindFramebuffer(GL_FRAMEBUFFER, 0)");
 }
 
 TEST(DiagnosticAttribution, StaticInstancesSubmitOnceEachWithTheResolvedLod) {
@@ -423,7 +433,11 @@ TEST(DiagnosticAttribution, StaticInstancesSubmitOnceEachWithTheResolvedLod) {
     EXPECT_LT(pass.find("capture->write("), pass.find("glDrawElementsInstancedBaseInstance"));
     const auto skinned = Body(Read(kPass), "void GBufferPass::geometry_pass_skinned_meshes(");
     Contains(skinned, ".mesh_path = mesh_info.meshPath");
-    EXPECT_LT(skinned.find("capture->write("), skinned.find("glDrawElements,"));
+    Before(skinned, "capture->write(", "encoder.draw_skinned(");
+    Contains(skinned, "Rhi::ParameterWriter(identity)");
+    const auto draw = Body(Read(kGBufferAdapter), "bool Gl::draw_skinned(");
+    Before(draw, "glBindVertexArray(", "draw.identity(");
+    Before(draw, "draw.identity(", "AttributedGl::Submit(glDrawElements,");
 }
 
 TEST(DiagnosticAttribution, BothLegacyFarWritersCarryTheActualTierAndOwner) {
@@ -504,8 +518,10 @@ TEST(DiagnosticAttribution, ResizeAndIncompleteAttachmentRestoreTheEntireDrawBuf
     Contains(retire, "state_->framebuffer == gbuffer.fbo_id");
     EXPECT_LT(retire.find("detach_target();"), retire.find("gbuffer_recreated_during_capture"));
     const auto destroy = Body(targets, "void DestroyGBufferTargets(");
-    EXPECT_LT(destroy.find("capture->before_destroy(gbuffer)"),
-              destroy.find("registry.destroy_owned"));
+    Before(destroy, "capture->before_destroy(gbuffer)", "Rhi::destroy_gbuffer(");
+    Before(Body(Read(kGBufferAdapter), "void destroy_gbuffer("),
+           "registry.release(gbuffer.target)",
+           "registry.release(image)");
 }
 
 TEST(DiagnosticAttribution, MissingProducerMetadataCannotClaimCompleteCoverage) {
@@ -536,9 +552,9 @@ TEST(DiagnosticAttribution, DeferredAttachmentScopeEndsBeforeCallerStateRestorat
     Before(execute,
            "ReplayRollback restore_gl(",
            "GBufferDiagnosticAttachment diagnostic_attachment(");
-    Before(execute,
-           "glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT)",
-           "GBufferDiagnosticAttachment diagnostic_attachment(");
+    Before(execute, ".begin_gbuffer(", "GBufferDiagnosticAttachment diagnostic_attachment(");
+    Contains(Body(Read(kGBufferAdapter), "bool Gl::begin_gbuffer("),
+             "glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT)");
     Before(execute, "GBufferDiagnosticAttachment diagnostic_attachment(", "geometry_pass_chunks(");
     Before(execute,
            "GBufferDiagnosticAttachment diagnostic_attachment(",
@@ -547,8 +563,9 @@ TEST(DiagnosticAttribution, DeferredAttachmentScopeEndsBeforeCallerStateRestorat
     EXPECT_EQ(Read("src/luminumbra_client/rendering/static_preview/StaticRenderer.cpp")
                   .find("GBufferDiagnosticAttachment"),
               std::string::npos);
-    EXPECT_EQ(SourceHash(Body(Read(kTargets), "void CreateGBufferTargets(")),
-              0xf61dc7e9cc3a5e45ull);
+    // Pin the allocation sequence in the adapter, ignoring formatting.
+    EXPECT_EQ(SourceHash(WithoutWhitespace(Body(Read(kGBufferAdapter), "void create_gbuffer("))),
+              0xb38950895eec0273ull);
 }
 
 constexpr auto kTerrainAdapter = "src/luminumbra_client/rendering/rhi/gl/TerrainPool.cpp";
@@ -762,7 +779,7 @@ TEST(DiagnosticAttribution, RecreationAndBothDestructorsDetachBeforeRetiringStor
     const auto source = Read(kTargets);
     Before(Body(source, "void DestroyGBufferTargets("),
            "capture->before_destroy(gbuffer)",
-           "registry.destroy_owned(");
+           "Rhi::destroy_gbuffer(");
     Before(Body(source, "void GBufferDiagnosticCapture::before_destroy("),
            "detach_target();",
            "gbuffer_recreated_during_capture");
@@ -1954,6 +1971,7 @@ TEST_F(DiagnosticAttributionGl, AuthoredUpgradeRestoresLiveCallerFramebuffers) {
                     EXPECT_EQ(pass_.execute(ctx_, entities_, input).authored_draws, 1u);
                 }
                 ASSERT_NE(pass_.gbuffer().fbo_id, old_fbo);
+                EXPECT_TRUE(resources_.valid(pass_.gbuffer().target));
                 ASSERT_NE(pass_.gbuffer().authored_texture, 0u);
             }
             const auto expected = [&](GLuint binding) {

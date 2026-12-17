@@ -2,6 +2,7 @@
 
 #include "../StaticPropSpatialIndex.h"
 #include "../UploadBudget.h"
+#include "../rhi/GBufferDraw.h"
 #include "FarWorldPassUniforms.h"
 #include "PassUniformLocations.h"
 
@@ -10,7 +11,7 @@
 #include "../RenderInputs.h"  // GBufferPassInput / GBufferDrawStats
 
 #include <entt/entity/registry.hpp> // entt::registry& execute param
-#include <glad/glad.h>              // GLuint for the owned VBO/VAO/SSBO members
+#include <glad/glad.h>              // GLuint for the remaining static buffers
 #include <glm/glm.hpp>              // glm::vec3/vec4/mat4 in the cached-prop structs
 
 #include <array>
@@ -40,9 +41,8 @@ class TreeShadowCasterIndex;
 struct Canopy;
 struct CanopySource;
 
-// Uniform counts for the per-batch (static props) and per-creature (skinned) draw loops.
+// Uniform count for the static prop batch loop.
 inline constexpr std::size_t kStaticBatchUniformCount = 11;
-inline constexpr std::size_t kSkinnedDrawUniformCount = 3;
 
 class RenderResourceRegistry;
 
@@ -167,7 +167,7 @@ public:
         return m_last_static_prop_cpu_ms;
     }
     GLuint joint_palette_ssbo() const {
-        return m_jointPaletteSSBO;
+        return m_palette.inventory_name();
     }
 
     // Register a runtime-built mesh under a synthetic key (e.g. "procgen://tree_3_leaf") so the
@@ -209,6 +209,7 @@ private:
     void request_mesh(const std::string& key, bool skinned, const std::filesystem::path& root_path);
     void geometry_pass_chunks(const RenderContext& ctx,
                               const GBufferPassInput& input,
+                              const Rhi::GBufferBegin& stage,
                               const Camera& camera,
                               const glm::vec4 (&frustum_planes)[6],
                               GBufferDrawStats& stats);
@@ -221,6 +222,7 @@ private:
                                      const CallerState& caller);
     void geometry_pass_skinned_meshes(const RenderContext& ctx,
                                       const GBufferPassInput& input,
+                                      const Rhi::GBufferBegin& stage,
                                       entt::registry& registry,
                                       const Camera& camera,
                                       const glm::vec4 (&frustum_planes)[6],
@@ -229,10 +231,9 @@ private:
     FarWorldPassUniforms m_geometry_far_uniforms, m_static_far_uniforms, m_skinned_far_uniforms;
     FarWorldPassUniforms m_geometry_ladder_uniforms, m_static_ladder_uniforms,
         m_skinned_ladder_uniforms;
-    // Per-batch / per-creature uniform locations, resolved when a shader is built or
+    // Per-batch uniform locations, resolved when a shader is built or
     // reloaded. Diagnostic variants use call-local storage, never these members.
     PassUniformLocations<kStaticBatchUniformCount> m_static_batch_locations;
-    PassUniformLocations<kSkinnedDrawUniformCount> m_skinned_draw_locations;
     GBuffer m_gbuffer;
     std::unique_ptr<StaticDrawPass> m_authored_pass;
     std::unique_ptr<Shader> m_geometry_shader;
@@ -256,8 +257,7 @@ private:
     };
     std::vector<ImpostorInstance>
         m_impostorInstances; // reused per frame (keep capacity, no realloc)
-    GLuint m_jointPaletteSSBO = 0;
-    std::size_t m_jointPaletteSSBOCapacityBytes = 0;
+    Rhi::JointPalette m_palette;
 
     // Cached static-prop instance data. Model matrix + albedo tint + base-mesh hash
     // are rebuilt on relevant component signals instead of for ALL ~84k instances every frame

@@ -5,6 +5,8 @@
 #include "../FarWorldReplay.h"
 #include "../GBufferInstanceData.h"
 #include "../GBufferTargets.h"
+#include "../rhi/DrawResources.h"
+#include "../rhi/GBufferDraw.h"
 #include "DebugViewPass.h"
 #include "ShadowPass.h"
 #include "StaticDrawPass.h"
@@ -510,12 +512,18 @@ FarWorldSelection GBufferPass::SelectFarWorldRenderer(FarWorldSelection selectio
 }
 
 namespace {
-bool UseDrawProgram(const Shader* shader, GBufferDrawStats& stats) {
+bool ValidDrawProgram(const Shader* shader, GBufferDrawStats& stats) {
     if (!shader || !shader->IsValid()) {
         stats.refusal = FarWorldRefusal::ShaderProgramUnavailable;
         ++stats.invalid_program_refusals;
         return false;
     }
+    return true;
+}
+
+bool UseDrawProgram(const Shader* shader, GBufferDrawStats& stats) {
+    if (!ValidDrawProgram(shader, stats))
+        return false;
     shader->use();
     return true;
 }
@@ -561,19 +569,6 @@ constexpr std::array<const char*, kStaticBatchUniformCount> kStaticBatchUniformN
     "u_leafSurface",
 };
 static_assert(kBatchLeafSurface + 1 == kStaticBatchUniformNames.size());
-
-// Uniforms written for every skinned creature draw. Order matches the name table.
-enum SkinnedDrawUniform : std::size_t {
-    kSkinnedModel,
-    kSkinnedMaterialId,
-    kSkinnedAlbedoTint,
-};
-constexpr std::array<const char*, kSkinnedDrawUniformCount> kSkinnedDrawUniformNames{
-    "model",
-    "u_materialId",
-    "u_albedo_tint",
-};
-static_assert(kSkinnedAlbedoTint + 1 == kSkinnedDrawUniformNames.size());
 
 // Resolves the uniform locations of the program that will draw. glGetUniformLocation
 // runs only when the Shader object, program name or program generation changes.
@@ -917,7 +912,6 @@ void GBufferPass::init_instanced_static_mesh(const std::filesystem::path& root_p
 }
 
 void GBufferPass::init_skinned_mesh(const std::filesystem::path& root_path) {
-    m_skinned_draw_locations.Reset();
     std::string skinned_vert_path = (root_path / "res/shaders/skinned_mesh.vert").string();
     std::string gbuffer_frag_path = (root_path / "res/shaders/g_buffer.frag").string();
     m_skinned_mesh_shader =
@@ -944,17 +938,7 @@ void GBufferPass::init_skinned_mesh(const std::filesystem::path& root_path) {
             m_skinned_mesh_shader.reset();
         }
     }
-    glGenBuffers(1, &m_jointPaletteSSBO);
-
-    // 256 joints (the LMS2 skeleton cap) of column-major mat4.
-    m_jointPaletteSSBOCapacityBytes = 256u * sizeof(glm::mat4);
-    glBindBuffer(GL_SHADER_STORAGE_BUFFER, m_jointPaletteSSBO);
-    PassGl::label_gl_object(GL_BUFFER, m_jointPaletteSSBO, "skinned_mesh.joint_palette");
-    glBufferData(GL_SHADER_STORAGE_BUFFER,
-                 static_cast<GLsizeiptr>(m_jointPaletteSSBOCapacityBytes),
-                 nullptr,
-                 GL_DYNAMIC_DRAW);
-    glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
+    m_palette.create();
 }
 
 void GBufferPass::init_gbuffer(RenderResourceRegistry& registry, u32 width, u32 height) {
@@ -977,11 +961,7 @@ void GBufferPass::destroy_instanced_static_mesh() {
 }
 
 void GBufferPass::destroy_skinned_mesh() {
-    if (m_jointPaletteSSBO) {
-        glDeleteBuffers(1, &m_jointPaletteSSBO);
-        m_jointPaletteSSBO = 0;
-    }
-    m_jointPaletteSSBOCapacityBytes = 0;
+    m_palette.reset();
     std::erase_if(m_mesh_preparation->pending, [](const auto& pending) { return pending.skinned; });
     m_mesh_preparation->inventory.reset();
     m_mesh_preparation->changes.reset();
@@ -998,7 +978,6 @@ void GBufferPass::reset_shaders() {
     m_static_ladder_uniforms.Cache(0);
     m_skinned_ladder_uniforms.Cache(0);
     m_static_batch_locations.Reset();
-    m_skinned_draw_locations.Reset();
     m_geometry_shader.reset();
     m_instanced_static_mesh_shader.reset();
     m_skinned_mesh_shader.reset();
@@ -1008,7 +987,7 @@ void GBufferPass::reset_shaders() {
 }
 
 GBufferPass::CallerState GBufferPass::CallerState::QueryExternal() {
-    return {.cull_enabled = glIsEnabled(GL_CULL_FACE)};
+    return {.cull_enabled = static_cast<GLboolean>(Rhi::culling_enabled())};
 }
 
 GBufferDrawStats GBufferPass::execute_external(const RenderContext& ctx,
@@ -1027,37 +1006,13 @@ GBufferDrawStats GBufferPass::execute(const RenderContext& ctx,
     // Only diagnostic captures save caller state. Ordinary frames retain the
     // normal pass bindings without capture-only driver queries or restore binds.
     const bool diagnostic_capture = GBufferDiagnosticCapture::Current() != nullptr;
-    GLint previous_vao = 0, previous_draw_fbo = 0, previous_read_fbo = 0;
-    GLuint previous_gbuffer_fbo = 0;
-    const GLboolean previous_cull = caller.cull_enabled;
+    Rhi::GBufferCaller previous;
     if (diagnostic_capture) {
-        previous_gbuffer_fbo = m_gbuffer.fbo_id;
-        glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &previous_vao);
-        glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &previous_draw_fbo);
-        glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &previous_read_fbo);
+        previous.save(m_gbuffer, caller.cull_enabled);
     }
     ReplayRollback restore_gl([=, this]() noexcept {
-        if (!diagnostic_capture) {
-            return;
-        }
-        glBindVertexArray(static_cast<GLuint>(previous_vao));
-        // Authored submissions can recreate the targets. Restore the caller's
-        // logical G-buffer binding rather than its deleted framebuffer name.
-        glBindFramebuffer(GL_DRAW_FRAMEBUFFER,
-                          previous_gbuffer_fbo != 0 &&
-                                  static_cast<GLuint>(previous_draw_fbo) == previous_gbuffer_fbo
-                              ? m_gbuffer.fbo_id
-                              : static_cast<GLuint>(previous_draw_fbo));
-        glBindFramebuffer(GL_READ_FRAMEBUFFER,
-                          previous_gbuffer_fbo != 0 &&
-                                  static_cast<GLuint>(previous_read_fbo) == previous_gbuffer_fbo
-                              ? m_gbuffer.fbo_id
-                              : static_cast<GLuint>(previous_read_fbo));
-        if (previous_cull) {
-            glEnable(GL_CULL_FACE);
-        } else {
-            glDisable(GL_CULL_FACE);
-        }
+        if (diagnostic_capture)
+            previous.restore(m_gbuffer);
     });
     // ON already populated persistent mesh caches. Keep reused per-dispatch
     // scratch exactly as ON left it, including when a later stage throws.
@@ -1077,6 +1032,18 @@ GBufferDrawStats GBufferPass::execute(const RenderContext& ctx,
         };
     ReplayRollback rollback(std::move(restore));
     GBufferDrawStats stats;
+    // Direct pass hosts need not populate ctx.registry. Never let a missing
+    // or retired offscreen target fall through to a window draw.
+    auto* resources = ctx.registry ? ctx.registry : m_gbuffer.owner;
+    const auto refuse_target = [&] {
+        stats.refusal = FarWorldRefusal::HostAttachFailed;
+        if (auto* capture = GBufferDiagnosticCapture::Current())
+            capture->abort();
+        return stats;
+    };
+    if (!resources || (m_gbuffer.owner && m_gbuffer.owner != resources) ||
+        (m_gbuffer.target && !resources->valid(m_gbuffer.target)))
+        return refuse_target();
     const bool authored = input.authored_draws && !input.authored_draws->draws.empty();
     if (authored) {
         if (!input.authored_view || input.authored_temporal_enabled ||
@@ -1088,31 +1055,22 @@ GBufferDrawStats GBufferPass::execute(const RenderContext& ctx,
         if (!m_authored_pass)
             m_authored_pass = std::make_unique<StaticDrawPass>(input.root_path);
         if (!m_gbuffer.authored_texture) {
-            DestroyGBufferTargets(m_gbuffer, *ctx.registry);
-            CreateGBufferTargets(
-                m_gbuffer, *ctx.registry, ctx.internal_w(), ctx.internal_h(), true);
+            DestroyGBufferTargets(m_gbuffer, *resources);
+            CreateGBufferTargets(m_gbuffer, *resources, ctx.internal_w(), ctx.internal_h(), true);
         }
     }
+    // An authored view can create the first target on entry.
+    if (!m_gbuffer.fbo_id)
+        return refuse_target();
     const Camera& camera = *ctx.camera;
 
-    glBindFramebuffer(GL_FRAMEBUFFER, m_gbuffer.fbo_id);
-    PreserveReplayObject(ReplayObjectKind::Framebuffer, m_gbuffer.fbo_id);
-    {
-        GLenum buffers[6] = {GL_COLOR_ATTACHMENT0,
-                             GL_COLOR_ATTACHMENT1,
-                             GL_COLOR_ATTACHMENT2,
-                             GL_COLOR_ATTACHMENT3,
-                             GL_COLOR_ATTACHMENT4,
-                             GL_COLOR_ATTACHMENT5};
-        // Plant/decal stages narrow the draw buffers; restore the full set before the clear so
-        // attachments 4 (motion) and 5 (authored surface) are cleared and written every frame.
-        glDrawBuffers(m_gbuffer.authored_texture ? 6 : 5, buffers);
-    }
-    glEnable(GL_DEPTH_TEST);
-    glDepthFunc(GL_GREATER);
-    glDepthMask(GL_TRUE);
-    glClearDepth(0.0);
-    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    const Rhi::GBufferBegin stage{*resources,
+                                  m_gbuffer.target,
+                                  {ctx.internal_w(), ctx.internal_h()},
+                                  m_gbuffer.authored_texture != 0,
+                                  ctx.gbuffer_samples(*resources)};
+    if (!Rhi::current_device().graphics().begin_gbuffer(stage))
+        return refuse_target();
 
     GBufferDiagnosticAttachment diagnostic_attachment(m_gbuffer,
                                                       {ctx.internal_w(), ctx.internal_h()});
@@ -1149,16 +1107,14 @@ GBufferDrawStats GBufferPass::execute(const RenderContext& ctx,
         if (input.session_visibility && input.tree_impostor_enabled && ctx.far_world_ladder &&
             PerformanceLevers().Enabled(PerfLever::FarVisibility))
             prepare_static_props(registry, ctx.frozen_replay);
-        geometry_pass_chunks(ctx, input, camera, fp, stats);
+        geometry_pass_chunks(ctx, input, stage, camera, fp, stats);
 
         // Pass 2: Render all instanced static meshes
         geometry_pass_static_meshes(ctx, input, registry, camera, fp, stats, caller);
         if (authored) {
             DebugViewPass::unsupported_surface();
             // Established above; mesh subpasses only change bindings/culling.
-            const StaticDrawPass::CallerState authored_caller{
-                .depth = {.function = GL_GREATER, .write_mask = GL_TRUE, .test_enabled = GL_TRUE},
-                .draw_framebuffer = m_gbuffer.fbo_id};
+            const auto authored_caller = Rhi::authored_caller(m_gbuffer);
             const auto authored_stats = m_authored_pass->Render(
                 *input.authored_view, input.authored_draws, m_gbuffer, false, &authored_caller);
             stats.authored_draws += authored_stats.draws;
@@ -1169,7 +1125,7 @@ GBufferDrawStats GBufferPass::execute(const RenderContext& ctx,
     // Pass 3: non-instanced skinned meshes (CPU-sampled joint
     // palettes from the fixed-tick animation runtime, GPU skinning).
     if (iso.renders(SH::IsolationLayer::Skinned)) {
-        geometry_pass_skinned_meshes(ctx, input, registry, camera, fp, stats);
+        geometry_pass_skinned_meshes(ctx, input, stage, registry, camera, fp, stats);
     }
 
     if (DebugViewPass::geometry_requested() &&
@@ -1185,26 +1141,27 @@ GBufferDrawStats GBufferPass::execute(const RenderContext& ctx,
         if (replay.ready()) {
             GBufferDrawStats replay_stats;
             if (iso.renders(SH::IsolationLayer::Terrain)) {
-                geometry_pass_chunks(ctx, input, camera, fp, replay_stats);
+                geometry_pass_chunks(ctx, input, stage, camera, fp, replay_stats);
                 geometry_pass_static_meshes(ctx, input, registry, camera, fp, replay_stats, caller);
                 if (authored) {
                     DebugViewPass::unsupported_surface();
                 }
             }
             if (iso.renders(SH::IsolationLayer::Skinned)) {
-                geometry_pass_skinned_meshes(ctx, input, registry, camera, fp, replay_stats);
+                geometry_pass_skinned_meshes(ctx, input, stage, registry, camera, fp, replay_stats);
             }
         }
     }
 
     if (!diagnostic_capture) {
-        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        Rhi::finish_gbuffer();
     }
     return stats;
 }
 
 void GBufferPass::geometry_pass_chunks(const RenderContext& ctx,
                                        const GBufferPassInput& input,
+                                       const Rhi::GBufferBegin& stage,
                                        const Camera& camera,
                                        const glm::vec4 (&frustum_planes)[6],
                                        GBufferDrawStats& stats) {
@@ -1230,8 +1187,15 @@ void GBufferPass::geometry_pass_chunks(const RenderContext& ctx,
                          ? m_geometry_ladder_uniforms
                          : m_geometry_far_uniforms;
 
-    if (!UseDrawProgram(shader, stats))
+    if (!ValidDrawProgram(shader, stats))
         return;
+    if (!Rhi::current_device().graphics().bind_gbuffer(
+            {stage, shader->handle(), capture || surface})) {
+        stats.refusal = FarWorldRefusal::HostAttachFailed;
+        if (capture)
+            capture->abort();
+        return;
+    }
     glm::mat4 projection = ctx.gbuffer_projection;
     glm::mat4 view = camera.GetViewMatrix();
     // Ladder writers share the exact projection inverted by the depth readers.
@@ -1275,30 +1239,8 @@ void GBufferPass::geometry_pass_chunks(const RenderContext& ctx,
     uniforms.UseInstanceOrigin(true);
     // Reset above makes the clip band inert for live chunks.
 
-    // Bind material LUT + triplanar terrain arrays for the G-Buffer pass.
-    glActiveTexture(GL_TEXTURE0);
-    glBindTexture(GL_TEXTURE_2D, ctx.material_lut.id);
-    shader->setInt("u_materialLUT", 0);
-    glActiveTexture(GL_TEXTURE1);
-    glBindTexture(GL_TEXTURE_2D_ARRAY, ctx.terrain_textures.id);
-    shader->setInt("u_terrainTextures", 1);
-    glActiveTexture(GL_TEXTURE2);
-    glBindTexture(GL_TEXTURE_2D_ARRAY, ctx.terrain_normals.id);
-    shader->setInt("u_terrainNormals", 2);
-    // u_skinnedTextures must point at a distinct unit (3) even though terrain
-    // never samples it: a sampler2DArray sharing unit 0 with the sampler2D LUT is
-    // undefined (black draws on some drivers). Bind a valid 2D array there.
-    glActiveTexture(GL_TEXTURE3);
-    glBindTexture(GL_TEXTURE_2D_ARRAY,
-                  ctx.skinned_textures.id ? ctx.skinned_textures.id : ctx.terrain_textures.id);
-    shader->setInt("u_skinnedTextures", 3);
-    shader->setInt("u_skinnedAlbedoLayer", -1); // terrain uses triplanar, not UV
+    shader->setInt("u_skinnedAlbedoLayer", -1);
     shader->setInt("u_skinnedNormalLayer", -1);
-    // terrain PBR roughness-map: per-texel terrain roughness map (unit 4).
-    glActiveTexture(GL_TEXTURE4);
-    glBindTexture(GL_TEXTURE_2D_ARRAY,
-                  ctx.terrain_roughness.id ? ctx.terrain_roughness.id : ctx.terrain_textures.id);
-    shader->setInt("u_terrainRoughness", 4);
     shader->setInt("u_terrainRoughnessValid", ctx.terrain_roughness_valid);
     shader->setInt("u_macroRockOverlay", 1); // terrain keeps the macro rock overlay
 
@@ -1365,7 +1307,7 @@ void GBufferPass::geometry_pass_chunks(const RenderContext& ctx,
     stats.far_indices += far_stats.indices;
     stats.far_water_indices += far_stats.water_indices;
 
-    glBindVertexArray(0);
+    Rhi::finish_terrain();
 }
 
 namespace {
@@ -2180,6 +2122,7 @@ void GBufferPass::geometry_pass_static_meshes(const RenderContext& ctx,
 
 void GBufferPass::geometry_pass_skinned_meshes(const RenderContext& ctx,
                                                const GBufferPassInput& input,
+                                               const Rhi::GBufferBegin& stage,
                                                entt::registry& registry,
                                                const Camera& camera,
                                                const glm::vec4 (&frustum_planes)[6],
@@ -2213,17 +2156,18 @@ void GBufferPass::geometry_pass_skinned_meshes(const RenderContext& ctx,
     if (view.begin() == view.end()) {
         return;
     }
-    if (!UseDrawProgram(shader, stats)) {
+    if (!ValidDrawProgram(shader, stats))
+        return;
+    const Rhi::GBufferProgram pipeline{
+        stage, shader->handle(), capture || surface, Rhi::GBufferProducer::Skinned};
+    auto& encoder = Rhi::current_device().graphics();
+    if (!encoder.bind_gbuffer(pipeline)) {
+        stats.refusal = FarWorldRefusal::HostAttachFailed;
+        if (capture)
+            capture->abort();
         return;
     }
     uniforms.Reset();
-    // Per-creature locations: cached on the pass for the shipping shader, call-local for
-    // diagnostic variants. A reload bumps the generation and re-resolves them.
-    PassUniformLocations<kSkinnedDrawUniformCount> diagnostic_draw_locations;
-    const auto& draw_loc = ResolveUniformLocations((capture || surface) ? diagnostic_draw_locations
-                                                                        : m_skinned_draw_locations,
-                                                   *shader,
-                                                   kSkinnedDrawUniformNames);
     const glm::mat4 skinned_view = camera.GetViewMatrix();
     const glm::vec2 skinned_taau_jit = ctx.taau_jitter_ndc; //  TAAU (0 when off)
     glm::mat4 skinned_proj = ctx.gbuffer_projection;
@@ -2246,34 +2190,10 @@ void GBufferPass::geometry_pass_skinned_meshes(const RenderContext& ctx,
                          ? std::log2((float)ctx.internal_w() / (float)ctx.screen_width)
                          : 0.0f);
     shader->setMat3("u_normalViewMatrix", glm::mat3(skinned_view));
-    // Triplanar terrain arrays + LUT.
-    glActiveTexture(GL_TEXTURE0);
-    glBindTexture(GL_TEXTURE_2D, ctx.material_lut.id);
-    shader->setInt("u_materialLUT", 0);
-    glActiveTexture(GL_TEXTURE1);
-    glBindTexture(GL_TEXTURE_2D_ARRAY, ctx.terrain_textures.id);
-    shader->setInt("u_terrainTextures", 1);
-    glActiveTexture(GL_TEXTURE2);
-    glBindTexture(GL_TEXTURE_2D_ARRAY, ctx.terrain_normals.id);
-    shader->setInt("u_terrainNormals", 2);
-    // UV-mapped skinned-mesh texture array on unit 3. Skinned creatures
-    // take the UV-sampled path (precedence over the terrain LUT triplanar path).
-    glActiveTexture(GL_TEXTURE3);
-    // Match the terrain/static paths: when no skinned texture array is loaded,
-    // bind the terrain array as a valid fallback so unit 3's sampler2DArray is
-    // never left referencing an empty unit (GL_INVALID_OPERATION "program
-    // texture usage" otherwise — fires once per skinned draw). The albedo/normal
-    // layers below resolve to -1 in that case, so the fallback is never sampled.
-    glBindTexture(GL_TEXTURE_2D_ARRAY,
-                  ctx.skinned_textures.id ? ctx.skinned_textures.id : ctx.terrain_textures.id);
-    shader->setInt("u_skinnedTextures", 3);
-    shader->setInt("u_skinnedAlbedoLayer", ctx.skinned_textures.id ? ctx.skinned_albedo_layer : -1);
-    shader->setInt("u_skinnedNormalLayer", ctx.skinned_textures.id ? ctx.skinned_normal_layer : -1);
-    // terrain PBR roughness-map: per-texel terrain roughness map (unit 4) — shared g_buffer.frag.
-    glActiveTexture(GL_TEXTURE4);
-    glBindTexture(GL_TEXTURE_2D_ARRAY,
-                  ctx.terrain_roughness.id ? ctx.terrain_roughness.id : ctx.terrain_textures.id);
-    shader->setInt("u_terrainRoughness", 4);
+    // Unit 3 falls back to terrain to keep the sampler type valid. Only
+    // a real skin array may select UV layers.
+    shader->setInt("u_skinnedAlbedoLayer", stage.samples.skin ? ctx.skinned_albedo_layer : -1);
+    shader->setInt("u_skinnedNormalLayer", stage.samples.skin ? ctx.skinned_normal_layer : -1);
     shader->setInt("u_terrainRoughnessValid", ctx.terrain_roughness_valid);
 
     for (auto entity : view) {
@@ -2285,8 +2205,7 @@ void GBufferPass::geometry_pass_skinned_meshes(const RenderContext& ctx,
         if (!mesh || mesh->jointCount == 0)
             continue;
 
-        // The  runtime emits 16 floats per joint; a palette that does
-        // not match the mesh skeleton is a wiring bug, skip the draw.
+        // Skip actors whose current pose belongs to a different skeleton.
         const std::size_t expected_floats = static_cast<std::size_t>(mesh->jointCount) * 16u;
         if (player.palette.size() != expected_floats)
             continue;
@@ -2299,53 +2218,41 @@ void GBufferPass::geometry_pass_skinned_meshes(const RenderContext& ctx,
         if (InstanceSphereCulled(TransformInstanceSphere(model, mesh->boundingSphere, 1.5f),
                                  frustum_planes))
             continue;
-        glUniformMatrix4fv(draw_loc[kSkinnedModel], 1, GL_FALSE, &model[0][0]);
-        glUniform1i(draw_loc[kSkinnedMaterialId], static_cast<int>(mesh_info.materialId));
-        //  per-creature albedo tint from the species base_color (white = no-op).
-        glUniform3f(
-            draw_loc[kSkinnedAlbedoTint], mesh_info.tintR, mesh_info.tintG, mesh_info.tintB);
-
-        const std::size_t palette_bytes = player.palette.size() * sizeof(float);
-        glBindBuffer(GL_SHADER_STORAGE_BUFFER, m_jointPaletteSSBO);
-        if (palette_bytes > m_jointPaletteSSBOCapacityBytes) {
-            if (ctx.frozen_replay)
-                throw std::logic_error("Replay cannot grow joint storage");
-            m_jointPaletteSSBOCapacityBytes = palette_bytes;
-            glBufferData(GL_SHADER_STORAGE_BUFFER,
-                         static_cast<GLsizeiptr>(palette_bytes),
-                         player.palette.data(),
-                         GL_DYNAMIC_DRAW);
-        } else {
-            glBufferSubData(GL_SHADER_STORAGE_BUFFER,
-                            0,
-                            static_cast<GLsizeiptr>(palette_bytes),
-                            player.palette.data());
+        const auto identity = [&](Rhi::ProgramHandle) {
+            if (capture) {
+                capture->write(
+                    *shader,
+                    {.mesh_path = mesh_info.meshPath,
+                     .shader_variant = input.far_selection.effective == FarWorldMode::Ladder
+                                           ? "skinned_mesh_ladder"
+                                           : "skinned_mesh",
+                     .chunk = {},
+                     .lod = 0,
+                     .ownership = DiagnosticOwnership::Live,
+                     .pass = DiagnosticPass::GBuffer,
+                     .provenance = DiagnosticProvenance::Mesh});
+            }
+        };
+        if (!encoder.draw_skinned({pipeline,
+                                   mesh->geometry(),
+                                   m_palette.handle(),
+                                   mesh->indexCount,
+                                   mesh->jointCount,
+                                   player.palette,
+                                   model,
+                                   static_cast<int>(mesh_info.materialId),
+                                   {mesh_info.tintR, mesh_info.tintG, mesh_info.tintB},
+                                   ctx.frozen_replay,
+                                   Rhi::ParameterWriter(identity)})) {
+            stats.refusal = FarWorldRefusal::HostAttachFailed;
+            if (capture)
+                capture->abort();
+            continue;
         }
-        glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, m_jointPaletteSSBO);
-
-        glBindVertexArray(mesh->vao);
-        if (capture) {
-            capture->write(*shader,
-                           {.mesh_path = mesh_info.meshPath,
-                            .shader_variant = input.far_selection.effective == FarWorldMode::Ladder
-                                                  ? "skinned_mesh_ladder"
-                                                  : "skinned_mesh",
-                            .chunk = {},
-                            .lod = 0,
-                            .ownership = DiagnosticOwnership::Live,
-                            .pass = DiagnosticPass::GBuffer,
-                            .provenance = DiagnosticProvenance::Mesh});
-        }
-        Luminumbra::Rendering::AttributedGl::Submit(glDrawElements,
-                                                    GLenum{GL_TRIANGLES},
-                                                    static_cast<GLsizei>(mesh->indexCount),
-                                                    GLenum{GL_UNSIGNED_INT},
-                                                    nullptr);
-        glBindVertexArray(0);
         stats.skinned_draws++;
         stats.skinned_indices += mesh->indexCount;
     }
-    glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
+    Rhi::finish_skinned();
 }
 
 } // namespace Luminumbra::Rendering

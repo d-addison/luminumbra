@@ -5,6 +5,7 @@
 #include "../AtlasBake.h"
 #include "../FoliageDraw.h"
 #include "../ParticleDraw.h"
+#include "../GBufferDraw.h"
 #include "../Program.h"
 #include "../SceneDraw.h"
 #include "../ShadowDraw.h"
@@ -577,6 +578,15 @@ private:
     }
     BakedAtlas bake_atlas(const AtlasBake& command, std::string& error) override {
         return Gl::bake_atlas(command, error);
+    }
+    bool begin_gbuffer(const GBufferBegin& command) override {
+        return Gl::begin_gbuffer(command);
+    }
+    bool bind_gbuffer(const GBufferProgram& command) override {
+        return Gl::bind_gbuffer(command);
+    }
+    bool draw_skinned(const SkinnedDraw& command) override {
+        return Gl::draw_skinned(command);
     }
     bool draw_glass(const GlassAccum& command) override {
         return Gl::draw_glass(command);
