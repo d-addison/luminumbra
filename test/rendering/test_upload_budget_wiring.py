@@ -613,7 +613,10 @@ class UploadBudgetWiring(unittest.TestCase):
         self.assertIn("chunk.water_mesh_inputs_captured ? chunk : "
                       "world_system.column_water_mesh_source(chunk)", mesher)
         self.assertIn("const float surface = water_source.water_level_data[cell_index];", mesher)
-        self.assertIn("HasCompleteWaterGrid(water_source, resolution)", mesher)
+        self.assertIn("HasCompleteWaterGrid(source, resolution)", mesher)
+        # Waterfall cascades mesh from a projected copy of the column source.
+        self.assertIn("WaterGridView water_source{source.water_level_data, "
+                      "source.water_depth_mm};", mesher)
         self.assertEqual(mesher.count("SampleChunkWaterLevel(water_source,"), 4)
         self.assertIn("water_source.water_depth_mm[", mesher)
         self.assertNotIn("SampleChunkWaterLevel(chunk,", mesher)
@@ -624,6 +627,14 @@ class UploadBudgetWiring(unittest.TestCase):
         predicate = re.search(r"if \((!std::isfinite\(surface\).*?)\) \{", mesher,
                               re.S).group(1)
         predicate = compact(predicate).replace("std::isfinite", "math.isfinite")
+        # Ownership stays with the column's unprojected sample. The cascade
+        # projection leaves non-finite levels untouched, so that sample is
+        # finite exactly when the projected surface is.
+        predicate = predicate.replace("source.water_level_data[cell_index]", "surface")
+        cascade = read(ROOT / "src/luminumbra_common/systems/WaterCascade.h")
+        guard = compact(body(cascade, "void project(")).split("{ return; }")[0]
+        self.assertTrue(guard.startswith("if ("), guard)
+        self.assertIn("!std::isfinite(level))", guard)
         predicate = predicate.replace("chunk.water_mesh_min_y", "lower")
         predicate = predicate.replace("chunk.water_mesh_max_y", "upper")
         predicate = predicate.replace("!", " not ").replace("||", " or ").strip()
@@ -1983,6 +1994,15 @@ class UploadBudgetWiring(unittest.TestCase):
         header = read(RENDERING / "RenderPipeline.h")
         self.assertIn("std::unique_ptr<FarSessionState> m_far_session;", header)
 
+    def test_far_session_time_resets_and_accumulates_per_measured_frame(self):
+        # Reload can render several times in one measured frame, and a menu-only frame renders
+        # nothing: it must not inherit the previous sample.
+        main = compact(self.main)
+        self.assertIn("budget_timing_frame.reset(); far_render = {};", main)
+        self.assertIn("far_render.session_ms += s.cpu_far_session_ms;", main)
+        self.assertIn("frame_sample.far_render = far_render;", main)
+        self.assertNotIn("far_refresh_ms", main)
+
     def test_diagnostics_refresh_receipts_are_terminal_and_bounded(self):
         controller = read(RENDERING / "FarWorldSessionController.cpp")
         record = body(controller, "void Record(")
@@ -2471,6 +2491,17 @@ class UploadBudgetWiring(unittest.TestCase):
         self.assertIn("water_data.SetPresentedLadderWaterUpload(", self.pipeline)
         presentation = body(self.header, "void SetPresentedLadderWaterUpload(")
         self.assertIn("SetLadderWaterUpload(upload, mesh_version, enabled)", presentation)
+
+    def test_benchmark_warmup_includes_admitted_ladder_builds(self):
+        wait = compact(body(self.main, "const auto wait_for_uploads ="))
+        self.assertIn("frame_budget == &warmup_upload_budget &&", wait)
+        self.assertIn("Measurement::LadderBuildsPending(renderPipeline.far_world_diagnostic())", wait)
+        self.assertLess(wait.index("LadderBuildsPending"), wait.index("frame_budget->observe(!waiting)"))
+
+    def test_completed_render_benchmark_updates_last_known_runtime(self):
+        capture = compact(body(self.main, "else if (wait_for_uploads(capture_upload_wait,"))
+        self.assertIn('runtime_state_recorder.capture("render_benchmark_complete", &jobSystem, '
+                      'gameSession.get(), &renderPipeline,', capture)
 
     def test_settled_capture_and_per_frame_telemetry_are_both_wired(self):
         settled = body(self.header, "bool render_uploads_settled() const")
@@ -3045,10 +3076,17 @@ class UploadBudgetWiring(unittest.TestCase):
         self.assertLess(stream.index("output.write("), stream.index("return FlushCaptureStream(output)"))
         scan_source = read(RENDERING / "FrameScan.cpp")
         scan_read = compact(body(scan_source, "FrameScanReport ScanFrame("))
-        self.assertIn("pipeline.internal_width() == static_cast<u32>(framebuffer_width)", scan_read)
-        self.assertIn("pipeline.internal_height() == static_cast<u32>(framebuffer_height)", scan_read)
-        self.assertIn("if (glGetError() != GL_NO_ERROR) return report;", scan_read)
-        self.assertIn("glGetTextureSubImage(", scan_read)
+        self.assertIn("const Rhi::Extent output{static_cast<u32>(framebuffer_width), "
+                      "static_cast<u32>(framebuffer_height)}", scan_read)
+        self.assertIn("normal && pipeline.internal_width() == output.width && "
+                      "pipeline.internal_height() == output.height", scan_read)
+        self.assertIn("const auto normal = gb.images[1];", scan_read)
+        self.assertIn("if (!gb.owner || !Rhi::read_pixels(Rhi::TextureSlice{*gb.owner, normal}, "
+                      "{0, 0, output}, Rhi::PixelFormat::RGBA8, id_rgba)) return report;", scan_read)
+        self.assertIn("Rhi::PixelFormat::RGB8, color)) return report;", scan_read)
+        adapter = body(read(RENDERING / "rhi/gl/ReadPixels.cpp"), "bool read_pixels(")
+        self.assertLess(adapter.index("glGetTextureSubImage("),
+                        adapter.index("return glGetError() == GL_NO_ERROR;"))
         report = compact(body(scan_source, "bool WriteFrameScanReport("))
         self.assertIn("!report.ok || !CapturePixelBytes(", report)
         self.assertIn("report.total_pixels != bytes / 3", report)
@@ -3345,9 +3383,17 @@ class UploadBudgetWiring(unittest.TestCase):
     def test_frame_errors_survive_every_post_render_capture(self):
         render = body(self.pipeline, 'void RenderPipeline::render_frame(')
         self.assertNotIn('glGetError()', render)
+        for file, signature, count in (('FrameScan.cpp', 'FrameScanReport ScanFrame(', 2),
+                                       ('SceneSurvey.cpp', 'bool RunSceneSurvey(', 1)):
+            capture = body(read(RENDERING / file), signature)
+            self.assertNotIn('glGetError()', capture)
+            self.assertEqual(capture.count('!Rhi::read_pixels('), count)
+            self.assertIn('Rhi::WindowBackBuffer{output}', capture)
+        adapter = body(read(RENDERING / 'rhi/gl/ReadPixels.cpp'), 'bool read_pixels(')
+        self.assertEqual(adapter.count('glGetError()'), 1)
+        self.assertLess(adapter.index('glReadPixels('), adapter.index('glGetError()'))
         scopes = [
-            (RENDERING / 'FrameScan.cpp', 'FrameScanReport ScanFrame('),
-            (RENDERING / 'SceneSurvey.cpp', 'bool RunSceneSurvey('),
+            (RENDERING / 'rhi/gl/ReadPixels.cpp', 'bool read_pixels('),
             (RENDERING / 'TerrainCoverageCapture.cpp',
              'bool RenderPipeline::capture_terrain_coverage('),
             (RENDERING / 'static_preview/StaticRenderer.cpp',
@@ -3394,6 +3440,8 @@ class UploadBudgetWiring(unittest.TestCase):
         survey = compact(body(read(RENDERING / "SceneSurvey.cpp"), "bool RunSceneSurvey("))
         self.assertIn('if (!WriteCaptureText(out_dir / "survey.json",', survey)
         self.assertIn("if (!rep.ok) return false;", survey)
+        self.assertIn("!Rhi::read_pixels(Rhi::WindowBackBuffer{output}, {0, 0, output}, "
+                      "Rhi::PixelFormat::RGB8, px) || !WritePixelBufferPpm(", survey)
         self.assertIn('!WritePixelBufferPpm(out_dir / (t.label + ".ppm"), fbw, fbh, px)', survey)
         self.assertIn('!WriteFrameScanReport(rep, out_dir / (t.label + ".json"))) return false;', survey)
         self.assertIn('if (!WriteCaptureText(out_dir / "survey.json", index.dump(2) + "\\n"))', survey)
@@ -3444,7 +3492,8 @@ class UploadBudgetWiring(unittest.TestCase):
         for source in (survey, timelapse, scene, scan):
             self.assertEqual(source.count("WithCaptureManifest("), 1)
             self.assertEqual(source.count("ObserveCaptureManifest("), 1)
-            self.assertLess(source.index("WithCaptureManifest("), source.index("glReadPixels("))
+            readback = "Rhi::read_pixels(" if source is survey else "glReadPixels("
+            self.assertLess(source.index("WithCaptureManifest("), source.index(readback))
         self.assertLess(survey.index("WithCaptureManifest("), survey.index("ScanFrame("))
         self.assertLess(scan.index("WithCaptureManifest("), scan.index("ScanFrame("))
         self.assertNotIn("set_time_of_day(", scan)

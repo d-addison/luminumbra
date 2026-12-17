@@ -2934,7 +2934,7 @@ class SessionUsabilitySourceContract(unittest.TestCase):
         self.assertLess(failure.index("return false;"),
                         failure.index("AdoptWorldStateFrom(save_dir, state);"))
         self.assertEqual(snapshot.count("m_worldSystem->clear_world("), 1)
-        self.assertIn("if (!state.input_refused)", failure)
+        self.assertIn("if (!state.input_refused", failure)
         for name in ("LoadWorld", "LoadWorldFrom"):
             candidate = self.function(source, name)
             preparation = candidate.split("ResetWorldSystems();", 1)[0]
@@ -3034,8 +3034,8 @@ class FarVolumeAdmissionSourceContract(unittest.TestCase):
                     pump = self.method(
                         path, "FarHandoffAdmissionPump FarVolumeHandoff::PumpAdmission(",
                         "bool FarVolumeHandoff::StageTarget(")
-                    self.assertIn("while (result.work < budget && pending.tile < pending.count)",
-                                  pump)
+                    self.assertIn("while (result.work < budget && pending.tile < pending.count && "
+                                  "!pending.limits.ShouldYield())", pump)
                     self.assertLess(pump.index("++result.work"),
                                     pump.index("AdmissionStep(pending)"))
                     self.assertNotIn("PrepareTarget(", pump)

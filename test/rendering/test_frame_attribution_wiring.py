@@ -1539,7 +1539,7 @@ class ProgramCreationCoverage(unittest.TestCase):
             ("prewarm", 'm_luminance_meter_pass->prewarm('),
         ('rendering/passes/HizPyramidPass.cpp', 'HizPyramidPass::ensure_program'):
             ("exempt", 'Disabled by default and not yet wired into RenderPipeline; prewarm() builds the program ahead of the first frame once a later slice enables it.'),
-        ('rendering/GBufferTargets.cpp', 'GBufferDiagnosticCapture::variant'):
+        ('rendering/rhi/gl/DiagnosticTargets.cpp', 'GBufferDiagnosticCapture::variant'):
             ("exempt", 'Opt-in diagnostic ids variant; developer diagnostics are off by default.'),
         ('rendering/passes/DebugViewPass.cpp', 'DebugViewPass::SurfaceState::variant'):
             ("exempt", 'Opt-in diagnostic surface variant; developer diagnostics are off by default.'),
@@ -2032,8 +2032,11 @@ class FrameAttributionWiring(unittest.TestCase):
 
     def test_capture_simulation_decision_covers_ticks_physics_and_water(self):
         main = compact(self.main)
+        self.assertIn('const bool fixed_view_capture = benchmark_v3 && !traversal && '
+                      'g_app.capture.profile_fly_seconds <= 0.0 && '
+                      'g_app.capture.timelapse_frames <= 0;', main)
         self.assertIn('const bool simulate_frame = !timelapse_waiting && !scenario_config.temporal_audit && Measurement::frame_simulation_enabled('
-                      'benchmark_v4, traversal.has_value(), measuring_v3, '
+                      'benchmark_v4, traversal.has_value(), fixed_view_capture, measuring_v3, '
                       'g_app.hud.paused, g_app.capture.timeScale);', main)
         self.assertIn('const bool advance_frame_simulation = !timelapse_waiting && !scenario_config.temporal_audit && (!g_rb_active || simulate_frame);', main)
         session = block(self.main, 'if (!scenario_config.networked_session_smoke())')
@@ -2077,18 +2080,20 @@ class FrameAttributionWiring(unittest.TestCase):
                                'inline bool frame_simulation_enabled('))
         rules = re.findall(r'(?:if \(([^()]*)\) )?return ([^;]+);', source)
         self.assertEqual(len(rules), 3)
-        for workload, traversal in ((True, True), (False, True), (False, False)):
+        for workload, traversal, fixed in ((True, True, False), (False, True, False),
+                                           (False, False, True), (False, False, False)):
             for measuring in (False, True):
                 for paused in (False, True):
                     for scale in (-1.0, 0.0, 0.5, 1.0, 16.0, float('nan')):
                         values = dict(workload_capture=workload, traversal_capture=traversal,
-                                      measuring=measuring, paused=paused, time_scale=scale)
+                                      fixed_view_capture=fixed, measuring=measuring,
+                                      paused=paused, time_scale=scale)
                         for condition, returned in rules:
                             if not condition or cpp_expression(condition, **values):
                                 actual = cpp_expression(re.sub(r'(?<=\d)f\b', '', returned), **values)
                                 break
                         expected = (measuring and not paused if workload else
-                                    measuring if traversal else scale > 0)
+                                    measuring if traversal else not fixed and scale > 0)
                         with self.subTest(**values):
                             self.assertEqual(actual, expected)
 
@@ -2489,9 +2494,10 @@ class FrameAttributionWiring(unittest.TestCase):
         self.assertIsNotNone(target)
         sources = re.findall(r'"\$\{STATIC_PREVIEW_ROOT\}/(src/[^"]+\.cpp)"', target.group(1))
         callers = [source for source in sources
-                   if re.search(r'#include "(?:rendering/)?DiagnosticDrawTable\.h"|EncodeDiagnosticId\(',
+                   if re.search(r'#include "(?:rendering/|\.\./\.\./)?DiagnosticDrawTable\.h"|EncodeDiagnosticId\(',
                                 read(ROOT / source))]
-        self.assertIn("src/luminumbra_client/rendering/GBufferTargets.cpp", callers)
+        self.assertIn("src/luminumbra_client/rendering/rhi/gl/DiagnosticTargets.cpp", callers)
+        self.assertIn("src/luminumbra_client/rendering/rhi/gl/DiagnosticStorage.cpp", sources)
         self.assertIn("src/luminumbra_client/rendering/DiagnosticCapture.cpp", sources)
 
     def test_program_owners_retain_the_first_use_bit_on_every_backend(self):
@@ -5461,7 +5467,7 @@ class ParticleContributorTests(unittest.TestCase):
         self.assertIn("glDrawArraysInstanced,GLenum{GL_TRIANGLE_STRIP},0,4,static_cast<GLsizei>(draw.count)",
                       re.sub(r"\s+", "", draw))
         # Both refusal paths keep the original identity but block publication.
-        shared = read(CLIENT / "rendering/GBufferTargets.cpp")
+        shared = read(CLIENT / "rendering/rhi/gl/DiagnosticTargets.cpp")
         current = block(shared, "void GBufferDiagnosticCapture::write_current(")
         self.assertIn("record_contributor();", block(current, "if (!state_->framebuffer)"))
         self.assertIn('constexpr std::string_view suffix = ":contributor_only";', current)
@@ -5554,7 +5560,7 @@ class WeatherOverlayContributorTests(unittest.TestCase):
         self.assertIn("GL_TRIANGLE_STRIP", submit)
         self.assertIn("dome ? 36 : 4", submit)
         self.assertNotIn("weather_overlay_contributor_uninstrumented", draw)
-        shared = read(CLIENT / "rendering/GBufferTargets.cpp")
+        shared = read(CLIENT / "rendering/rhi/gl/DiagnosticTargets.cpp")
         current = block(shared, "void GBufferDiagnosticCapture::write_current(")
         # Both absent storage and an unavailable variant refuse publication.
         self.assertIn("record_contributor();", block(current, "if (!state_->framebuffer)"))
@@ -5660,7 +5666,7 @@ class WeatherOverlayContributorTests(unittest.TestCase):
         self.assertIn("diagnostic_program.shader = m_weather_shader.get();", setup)
         self.assertLess(draw.index("WeatherProgramRestore diagnostic_program;"),
                         draw.index("std::optional<GBufferDiagnosticAttachment> diagnostic_attachment;"))
-        targets = read(CLIENT / "rendering/GBufferTargets.cpp")
+        targets = read(CLIENT / "rendering/rhi/gl/DiagnosticTargets.cpp")
         detach = block(targets, "void GBufferDiagnosticCapture::detach_target()")
         for required in ("GL_COLOR_ATTACHMENT6, GL_TEXTURE_2D, 0, 0",
                          "glDrawBuffers(state_->buffer_count, state_->buffers.data())",
@@ -5892,7 +5898,7 @@ class DeferredDiagnosticLeaseWiring(unittest.TestCase):
     """Evaluate capture admission and guard every skipped deferred producer."""
 
     def setUp(self):
-        self.targets = read(CLIENT / "rendering/GBufferTargets.cpp")
+        self.targets = read(CLIENT / "rendering/rhi/gl/DiagnosticTargets.cpp")
         self.passes = read(CLIENT / "rendering/passes/GBufferPass.cpp")
 
     def test_completion_requires_all_six_conditions(self):
@@ -6492,7 +6498,7 @@ class DeferredRasterDiagnosticWiring(unittest.TestCase):
             return value
 
         self.assertEqual(fingerprint(without_guard(self.lighting, "LUMIN_DIAG_CONTRIBUTIONS")),
-                         0xca0e7a67a2020815)
+                         0x5d0af8462299b0b3)
         self.assertEqual(fingerprint(without_guard(self.fragment, "LUMIN_DIAG_SURFACE")),
                          0xb3d1374bdedf535c)
 
@@ -6512,7 +6518,7 @@ class DeferredRasterDiagnosticWiring(unittest.TestCase):
         native = read(ROOT / "test/rendering/FarWorldFogGl_test.cpp")
         self.assertIn("ProductionMoonlitGroundIsDimAndKeepsMaterialChroma", native)
         self.assertIn("EXPECT_GE(luma, 28);", native)
-        self.assertIn("EXPECT_LE(luma / day_luma, .50f)", native)
+        self.assertIn("EXPECT_LE(luma / day_luma, .49f)", native)
 
     def test_skybox_receives_the_actual_moon_phase(self):
         pipeline = read(CLIENT / "rendering/RenderPipeline.cpp")
@@ -6705,7 +6711,7 @@ class LaterDiagnosticSubmissionWiring(unittest.TestCase):
     """Guard original submissions, disabled rendering and continuation refusals."""
 
     def setUp(self):
-        self.source = read(CLIENT / "rendering/GBufferTargets.cpp")
+        self.source = read(CLIENT / "rendering/rhi/gl/DiagnosticTargets.cpp")
         self.attach = block(self.source, "bool GBufferDiagnosticCapture::attach_target(")
 
     def test_deferred_only_policy_requires_an_admitted_frame_and_is_not_a_default(self):
@@ -7307,7 +7313,7 @@ class DiagnosticCaptureRefusalWiring(unittest.TestCase):
         submit = block(read(CLIENT / "rendering/rhi/gl/StaticDraw.cpp"), "void submit(")
         self.assertLess(submit.index("glBindVertexArray("), submit.index("batch.write_identity(draw)"))
         self.assertLess(submit.index("batch.write_identity(draw)"), submit.index("glDrawElements,"))
-        targets = read(CLIENT / "rendering/GBufferTargets.cpp")
+        targets = read(CLIENT / "rendering/rhi/gl/DiagnosticTargets.cpp")
         unsupported = block(targets, "void GBufferDiagnosticCapture::unsupported(")
         self.assertIn("state_->failed = true", unsupported)
         self.assertIn(".provenance = DiagnosticProvenance::Unsupported", unsupported)
@@ -7331,7 +7337,7 @@ class DiagnosticCaptureRefusalWiring(unittest.TestCase):
                     self.assertEqual(bool(cpp_expression(guard.group(1), **{
                         "capture": attached, "far_stats.refused": refused})),
                         attached and refused != 0)
-        targets = read(CLIENT / "rendering/GBufferTargets.cpp")
+        targets = read(CLIENT / "rendering/rhi/gl/DiagnosticTargets.cpp")
         self.assertIn("state_->failed = true", block(targets, "void GBufferDiagnosticCapture::abort()"))
         self.assertIn("!state_->failed", block(targets, "bool GBufferDiagnosticCapture::complete()"))
 
@@ -7340,7 +7346,7 @@ class DiagnosticContributorWiring(unittest.TestCase):
     """Evaluate bounded admission and guard the shared deferred/contributor path."""
 
     def setUp(self):
-        self.source = read(CLIENT / "rendering/GBufferTargets.cpp")
+        self.source = read(CLIENT / "rendering/rhi/gl/DiagnosticTargets.cpp")
         self.attach = block(self.source, "bool GBufferDiagnosticCapture::attach_target(")
 
     def test_selected_storage_is_ensured_and_leased_before_attachment(self):

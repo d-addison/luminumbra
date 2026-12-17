@@ -7,6 +7,7 @@
 #include "synthetic_mesh_fixture.h"
 #include <glm/gtc/quaternion.hpp>
 #include <utility>
+#include <vector>
 
 namespace {
 using namespace Luminumbra;
@@ -308,6 +309,206 @@ TEST(GBufferDraw, RefusesInvalidSkinsBeforeWritingOrJoining) {
     EXPECT_EQ(bytes, 256 * 64);
     Rhi::finish_skinned();
     Rhi::finish_gbuffer();
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+}
+// Records every element draw without submitting it: the ranged skinned paths
+// differ from the whole-mesh path only in the count and byte offset.
+struct RangeProbe {
+    static inline PFNGLDRAWELEMENTSPROC draw;
+    static inline std::vector<std::pair<GLsizei, std::uintptr_t>> submitted;
+    static void APIENTRY submit(GLenum mode, GLsizei count, GLenum type, const void* offset) {
+        EXPECT_EQ(mode, GL_TRIANGLES);
+        EXPECT_EQ(type, GL_UNSIGNED_INT);
+        submitted.emplace_back(count, reinterpret_cast<std::uintptr_t>(offset));
+        draw(mode, count, type, offset);
+    }
+    RangeProbe() {
+        submitted.clear();
+        draw = std::exchange(glad_glDrawElements, submit);
+    }
+    ~RangeProbe() {
+        glad_glDrawElements = draw;
+    }
+};
+using Submitted = std::vector<std::pair<GLsizei, std::uintptr_t>>;
+
+TEST(GBufferDraw, SubmitsSkinnedRangesAtTheirByteOffsets) {
+    luminumbra_shieldrt::HiddenGlContext context("skinned-ranges");
+    ASSERT_TRUE(context.ready()) << context.error();
+    TestSupport::MigrationCapture output(luminumbra_shieldrt::GlString(GL_RENDERER),
+                                         luminumbra_shieldrt::GlString(GL_VERSION));
+    SkinScene scene(output);
+    scene.resize(1);
+    const auto mesh = scene.pass.cached_mesh(scene.key, true);
+    if (!mesh.has_value())
+        FAIL() << "Missing skinned mesh";
+    const Rhi::GBufferBegin stage{scene.resources,
+                                  scene.pass.gbuffer().target,
+                                  {64, 32},
+                                  false,
+                                  scene.ctx.gbuffer_samples(scene.resources)};
+    const Rhi::GBufferProgram program{
+        stage, scene.pass.skinned_mesh_shader()->handle(), false, Rhi::GBufferProducer::Skinned};
+    auto& encoder = Rhi::current_device().graphics();
+    ASSERT_TRUE(encoder.begin_gbuffer(stage));
+    ASSERT_TRUE(encoder.bind_gbuffer(program));
+    Rhi::JointPalette storage;
+    storage.create();
+    const auto bones = SkinScene::pose(true);
+    const glm::mat4 model(1);
+    unsigned joins = 0;
+    const auto join = [&](Rhi::ProgramHandle) {
+        ++joins;
+    };
+    const auto draw = [&](std::span<const Rhi::IndexRange> ranges) {
+        return Rhi::SkinnedDraw{program,
+                                mesh->geometry,
+                                storage.handle(),
+                                6,
+                                2,
+                                bones,
+                                model,
+                                17,
+                                glm::vec3(1),
+                                false,
+                                Rhi::ParameterWriter(join),
+                                ranges};
+    };
+    const auto submitted = [&](std::span<const Rhi::IndexRange> ranges) {
+        RangeProbe probe;
+        EXPECT_TRUE(encoder.draw_skinned(draw(ranges)));
+        return RangeProbe::submitted;
+    };
+    constexpr std::size_t kWord = sizeof(std::uint32_t);
+    // Empty means the whole mesh. Empty runs are skipped and never submitted.
+    EXPECT_EQ(submitted({}), (Submitted{{6, 0}}));
+    const std::array split{Rhi::IndexRange{0, 3}, Rhi::IndexRange{3, 3}};
+    EXPECT_EQ(submitted(split), (Submitted{{3, 0}, {3, 3 * kWord}}));
+    const std::array gap{Rhi::IndexRange{1, 2}, Rhi::IndexRange{4, 0}, Rhi::IndexRange{4, 2}};
+    EXPECT_EQ(submitted(gap), (Submitted{{2, 1 * kWord}, {2, 4 * kWord}}));
+    const std::array none{Rhi::IndexRange{2, 0}};
+    EXPECT_TRUE(submitted(none).empty());
+    // The identity join happens once per draw, not once per range.
+    EXPECT_EQ(joins, 4u);
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+
+    // A run past the element buffer refuses before any palette write or submission.
+    joins = 0;
+    const std::array past_end{Rhi::IndexRange{0, 3}, Rhi::IndexRange{4, 3}};
+    const std::array overflow{Rhi::IndexRange{0xffff'fffeu, 4}};
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, 0);
+    for (const auto ranges :
+         {std::span<const Rhi::IndexRange>(past_end), std::span<const Rhi::IndexRange>(overflow)}) {
+        RangeProbe probe;
+        EXPECT_FALSE(encoder.draw_skinned(draw(ranges)));
+        EXPECT_TRUE(RangeProbe::submitted.empty());
+        EXPECT_EQ(joins, 0u);
+        EXPECT_EQ(DeferredScene::state(GL_VERTEX_ARRAY_BINDING), 0);
+        EXPECT_EQ(DeferredScene::state(GL_SHADER_STORAGE_BUFFER_BINDING), 0);
+    }
+    Rhi::finish_skinned();
+    Rhi::finish_gbuffer();
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+}
+
+TEST(GBufferDraw, SkinnedCasterSubmitsRangesAndNeverGrowsThePalette) {
+    luminumbra_shieldrt::HiddenGlContext context("skinned-caster");
+    ASSERT_TRUE(context.ready()) << context.error();
+    TestSupport::MigrationCapture output(luminumbra_shieldrt::GlString(GL_RENDERER),
+                                         luminumbra_shieldrt::GlString(GL_VERSION));
+    SkinScene scene(output);
+    const auto mesh = scene.pass.cached_mesh(scene.key, true);
+    if (!mesh.has_value())
+        FAIL() << "Missing skinned mesh";
+    const auto root = scene.input.root_path;
+    Shader caster((root / "res/shaders/shadow_map.vert").string().c_str(),
+                  (root / "res/shaders/shadow_map.frag").string().c_str(),
+                  std::vector<std::string>{},
+                  std::vector<std::string>{"LUMIN_SHADOW_CASTER 1", "LUMIN_BODY_CASTER 1"});
+    ASSERT_TRUE(caster.IsValid());
+    Rhi::JointPalette storage;
+    storage.create();
+    ASSERT_EQ(storage.capacity_bytes(), 256u * 64u);
+    EXPECT_EQ(Rhi::JointPalette().capacity_bytes(), 0u);
+    auto& encoder = Rhi::current_device().graphics();
+    const auto bones = SkinScene::pose(true);
+    const glm::mat4 light = glm::translate(glm::mat4(1), glm::vec3(1, 2, 3));
+    const glm::mat4 model = glm::scale(glm::mat4(1), glm::vec3(2));
+    const std::array split{Rhi::IndexRange{0, 3}, Rhi::IndexRange{3, 3}};
+    const auto draw =
+        [&](std::span<const float> matrices, u32 joints, std::span<const Rhi::IndexRange> ranges) {
+            return Rhi::SkinnedCasterDraw{caster.handle(),
+                                          mesh->geometry,
+                                          storage.handle(),
+                                          6,
+                                          joints,
+                                          matrices,
+                                          light,
+                                          model,
+                                          ranges};
+        };
+    const GLuint name = [&] {
+        GLint program = 0;
+        caster.use();
+        glGetIntegerv(GL_CURRENT_PROGRAM, &program);
+        return static_cast<GLuint>(program);
+    }();
+    // Poison the uniforms so the adapter must write them.
+    caster.setInt("u_alphaTest", 1);
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, 0);
+    {
+        RangeProbe probe;
+        ASSERT_TRUE(encoder.draw_skinned_caster(draw(bones, 2, split)));
+        EXPECT_EQ(RangeProbe::submitted, (Submitted{{3, 0}, {3, 12}}));
+    }
+    GLint alpha = -1;
+    glGetUniformiv(name, glGetUniformLocation(name, "u_alphaTest"), &alpha);
+    EXPECT_EQ(alpha, 0);
+    std::array<float, 16> matrix{};
+    glGetUniformfv(name, glGetUniformLocation(name, "u_lightSpaceMatrix"), matrix.data());
+    EXPECT_EQ(matrix[12], 1.f);
+    EXPECT_EQ(matrix[14], 3.f);
+    glGetUniformfv(name, glGetUniformLocation(name, "u_model"), matrix.data());
+    EXPECT_EQ(matrix[0], 2.f);
+    std::array<float, 32> stored{};
+    glGetNamedBufferSubData(storage.inventory_name(), 0, sizeof(stored), stored.data());
+    EXPECT_TRUE(std::ranges::equal(stored, bones));
+    EXPECT_EQ(DeferredScene::state(GL_VERTEX_ARRAY_BINDING), 0);
+    EXPECT_EQ(DeferredScene::state(GL_SHADER_STORAGE_BUFFER_BINDING), 0);
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+
+    // An empty list draws the whole mesh.
+    {
+        RangeProbe probe;
+        ASSERT_TRUE(encoder.draw_skinned_caster(draw(bones, 2, {})));
+        EXPECT_EQ(RangeProbe::submitted, (Submitted{{6, 0}}));
+    }
+
+    // Refusals leave storage, bindings and the submission count untouched.
+    const std::vector<float> oversized(257u * 16u, 3.f);
+    const std::array past_end{Rhi::IndexRange{4, 3}};
+    const auto refused = [&](const Rhi::SkinnedCasterDraw& command) {
+        RangeProbe probe;
+        EXPECT_FALSE(encoder.draw_skinned_caster(command));
+        EXPECT_TRUE(RangeProbe::submitted.empty());
+        EXPECT_EQ(storage.capacity_bytes(), 256u * 64u);
+        EXPECT_EQ(DeferredScene::state(GL_VERTEX_ARRAY_BINDING), 0);
+        EXPECT_EQ(DeferredScene::state(GL_SHADER_STORAGE_BUFFER_BINDING), 0);
+        std::array<float, 32> after{};
+        glGetNamedBufferSubData(storage.inventory_name(), 0, sizeof(after), after.data());
+        EXPECT_TRUE(std::ranges::equal(after, bones));
+    };
+    refused(draw(oversized, 257, split));
+    refused(draw(std::span(bones).first(31), 2, split));
+    refused(draw(bones, 2, past_end));
+    auto missing = draw(bones, 2, split);
+    missing.geometry = {};
+    refused(missing);
+    auto stale = draw(bones, 2, split);
+    stale.palette = {};
+    refused(stale);
+    glUseProgram(0);
+    refused(draw(bones, 2, split));
     EXPECT_EQ(glGetError(), GL_NO_ERROR);
 }
 } // namespace

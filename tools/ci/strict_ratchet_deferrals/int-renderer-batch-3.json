@@ -1,0 +1,1 @@
+{"schema": 1, "selection": "d170b0ad558099e7eb072f4bae8d3dfa31cbebd3d45217e366f0d4f2bad2f5f2", "reason": "Renderer batch 3 changes shared renderer headers and CMake source lists, which selects 384 client compiler-unit pairs; the changed renderer sources are covered by the GCC build, clang-tidy shards and the render smoke, pass-context and diagnostic attribution suites."}

@@ -1,6 +1,8 @@
 #include "ReplicationEndpoint.h"
 
+#include "BodyPrediction.h"
 #include "ReplicationDelta.h"
+#include "body/BodyCodec.h"
 
 #include <algorithm>
 #include <cmath>
@@ -708,12 +710,116 @@ std::uint32_t ReplicationServer::SnapshotAgeP95() const {
     return Percentile95U32(std::move(ages));
 }
 
+void ReplicationClient::BindBodyPrediction(std::shared_ptr<BodyPrediction> prediction) {
+    m_prediction = std::move(prediction);
+    m_remotes = m_prediction ? std::make_shared<BodySnapshotInterpolator>() : nullptr;
+    // Setup may have arrived before the new roster was available. Retain
+    // that binding, but never trust bytes previously accepted as opaque.
+    if (m_prediction && m_owner_id.net_id != 0) {
+        m_body_in = {};
+        m_body_in.BeginControl(m_owner_epoch);
+        m_prediction->Suspend(PredictionStatus::Discontinuity);
+        RequestBodyBaseline();
+    }
+}
+
+void ReplicationClient::RequestBodyBaseline() {
+    if (!m_body || !m_prediction || !m_transport || m_disconnected)
+        return;
+    const auto epoch = m_owner_id.net_id ? m_owner_epoch : m_prediction->owner().control_epoch;
+    const BodyAckMsg request{BodyAckKind::State, epoch, 0, 0};
+    (void)m_transport->SendFrame(EncodeBodyAck(request), FrameDelivery::Unreliable);
+}
+
+void ReplicationClient::ReceiveOwner(const BodyStateMsg& state) {
+    if (!m_prediction) {
+        if (const auto ack = m_body_in.OnState(state))
+            (void)m_transport->SendFrame(*ack, FrameDelivery::Unreliable);
+        return;
+    }
+    if (m_owner_id.net_id == 0 || state.net_id != m_owner_id.net_id ||
+        state.generation != m_owner_id.generation || state.control_epoch != m_owner_epoch ||
+        state.state_seq == UINT32_MAX ||
+        state.control_epoch != m_prediction->owner().control_epoch ||
+        state.consumed_tick > state.server_tick ||
+        state.consumed_tick < m_body_in.state_consumed_tick() ||
+        state.delta_from_seq >= state.state_seq)
+        return;
+    // Stage reconstruction too: invalid inner state must never become the
+    // acknowledged baseline for a later byte delta.
+    auto pending = m_body_in;
+    const auto ack = pending.OnState(state);
+    if (!ack)
+        return;
+    if (pending.state_seq() != state.state_seq) {
+        m_prediction->Suspend(PredictionStatus::MissingHistory);
+        RequestBodyBaseline();
+        return;
+    }
+    const auto correction = m_prediction->Reconcile(
+        state.server_tick, pending.state_bytes(), state.delta_from_seq == 0);
+    if (m_prediction->suspended()) {
+        RequestBodyBaseline();
+        return;
+    }
+    if (correction.status == PredictionStatus::Stale)
+        return;
+    m_body_in = std::move(pending);
+    m_body_sender.OnConsumed(state.consumed_tick);
+    (void)m_transport->SendFrame(*ack, FrameDelivery::Unreliable);
+}
+
+void ReplicationClient::ReceiveRemotes(const BodySnapshotMsg& snapshot) {
+    if (!m_remotes) {
+        if (const auto ack = m_body_in.OnSnapshot(snapshot))
+            (void)m_transport->SendFrame(*ack, FrameDelivery::Unreliable);
+        return;
+    }
+    if (m_owner_id.net_id == 0 || snapshot.delta_from_seq >= snapshot.snapshot_seq ||
+        snapshot.snapshot_seq == UINT32_MAX || m_owner_epoch != m_prediction->owner().control_epoch)
+        return;
+    auto pending = m_body_in;
+    const auto ack = pending.OnSnapshot(snapshot);
+    if (!ack)
+        return;
+    const auto& records = pending.records();
+    const bool includes_owner = std::any_of(records.begin(), records.end(), [&](const auto& r) {
+        return r.net_id == m_owner_id.net_id && r.generation == m_owner_id.generation &&
+               MatchesBodyControl(r, m_prediction->owner());
+    });
+    if (pending.snapshot_seq() != snapshot.snapshot_seq || !includes_owner ||
+        !m_remotes->Push(snapshot.server_tick, snapshot.interest_epoch, records)) {
+        const BodyAckMsg request{BodyAckKind::Snapshot, snapshot.interest_epoch, 0, 0};
+        (void)m_transport->SendFrame(EncodeBodyAck(request), FrameDelivery::Unreliable);
+        return;
+    }
+    m_body_in = std::move(pending);
+    (void)m_transport->SendFrame(*ack, FrameDelivery::Unreliable);
+}
+
 bool ReplicationClient::SendBodyCommand(const body::BodyIntentV1& sealed,
                                         std::uint32_t last_applied_state_seq) {
     if (!m_body || !m_transport || m_disconnected || m_disconnect_pending)
         return false;
+    if (m_prediction) {
+        std::vector<std::uint8_t> checked;
+        if (m_owner_id.net_id == 0 || sealed.control_epoch != m_owner_epoch ||
+            sealed.key != m_prediction->owner().key ||
+            sealed.control_epoch != m_prediction->owner().control_epoch ||
+            sealed.session_epoch != m_prediction->owner().session_epoch ||
+            sealed.command_sequence == 0 || sealed.command_sequence == UINT32_MAX ||
+            sealed.tick > UINT64_MAX - body::kMaxCommandLeadTicks ||
+            sealed.tick <= m_latest_body_input ||
+            m_body_sender.sealed_count() >= kBodyHistoryTicks ||
+            sealed.edges.size() > body::kMaxNewEdgesPerCommand ||
+            m_body_sender.outstanding().size() + sealed.edges.size() > kMaxBodyEnvelopeEdges ||
+            !body::EncodeIntent(sealed, checked).ok())
+            return false;
+    }
     if (!m_body_sender.Push(sealed))
         return false; // not newer than what we already hold
+    if (m_prediction)
+        m_latest_body_input = sealed.tick;
     const auto frame = EncodeBodyCommand(m_body_sender.Build(last_applied_state_seq));
     if (frame.empty() ||
         frame.size() > std::min(kMaxFramePayloadBytes, m_transport->MaxFramePayloadBytes()))
@@ -872,16 +978,23 @@ void ReplicationClient::DrainInbound(FrameReceiveBudget& work) {
         }
         if (m_body && IsBodyReplMessageType(type) &&
             BodyTagIsReliable(type) == (delivery == FrameDelivery::Reliable)) {
+            if (m_prediction && frame.size() > std::min(kMaxFramePayloadBytes,
+                                                        m_transport->MaxReceiveFramePayloadBytes()))
+                continue;
             if (type == ReplMessageType::BodyAck) {
                 BodyAckMsg ack;
                 if (DecodeBodyAck(frame, ack) && ack.kind == BodyAckKind::Consumed &&
-                    ack.control_epoch == m_body_sender.control_epoch())
+                    ack.control_epoch == m_body_sender.control_epoch() &&
+                    (!m_prediction || ack.tick <= m_latest_body_input))
                     m_body_sender.OnConsumed(ack.tick);
             } else if (type == ReplMessageType::BodyResult) {
                 // Every result takes its place in the sequence, whatever its epoch, so a
                 // stale one can never leave a hole that blocks the ones behind it.
-                BodyResultMsg result;
-                if (DecodeBodyResult(frame, result) && m_body_results.Receive(result))
+                BodyResultMsg body_result;
+                constexpr auto result_limit =
+                    5 + 8 + 3 + kMaxBodyResultReceipts * body::kEncodedReceiptBytes;
+                if (frame.size() <= result_limit && DecodeBodyResult(frame, body_result) &&
+                    m_body_results.Receive(body_result))
                     ReleaseBodyReliable();
             } else if (type == ReplMessageType::BodyControl) {
                 BodyControlMsg control;
@@ -889,16 +1002,12 @@ void ReplicationClient::DrainInbound(FrameReceiveBudget& work) {
                     ReleaseBodyReliable();
             } else if (type == ReplMessageType::BodyState) {
                 BodyStateMsg state;
-                if (DecodeBodyState(frame, state)) {
-                    if (const auto ack = m_body_in.OnState(state))
-                        (void)m_transport->SendFrame(*ack, FrameDelivery::Unreliable);
-                }
+                if (DecodeBodyState(frame, state))
+                    ReceiveOwner(state);
             } else if (type == ReplMessageType::BodySnapshot) {
                 BodySnapshotMsg snapshot;
-                if (DecodeBodySnapshot(frame, snapshot)) {
-                    if (const auto ack = m_body_in.OnSnapshot(snapshot))
-                        (void)m_transport->SendFrame(*ack, FrameDelivery::Unreliable);
-                }
+                if (DecodeBodySnapshot(frame, snapshot))
+                    ReceiveRemotes(snapshot);
             }
         }
         // Usercmd/Ack are client->server only; ignore if echoed back.
@@ -907,11 +1016,47 @@ void ReplicationClient::DrainInbound(FrameReceiveBudget& work) {
 
 void ReplicationClient::ReleaseBodyReliable() {
     auto released = m_body_results.Take(m_body_sender.control_epoch());
+    if (m_prediction) {
+        std::erase_if(released, [&](const auto& receipt) {
+            return !m_body_sender.outstanding().contains(receipt.sequence);
+        });
+        if (m_body_ready.size() + released.size() > kBodyResultDedupeCap) {
+            m_prediction->Suspend(PredictionStatus::StepRefused);
+            RequestBodyBaseline();
+            return;
+        }
+        m_prediction->NoteResults(released);
+    }
     m_body_sender.OnResults(released);
     m_body_ready.insert(m_body_ready.end(), released.begin(), released.end());
     for (auto& control : m_body_results.TakeControls()) {
-        if (control.kind == BodyControlKind::Setup)
+        if (m_prediction && m_body_controls.size() >= kBodyResultReorderWindow) {
+            m_prediction->Suspend(PredictionStatus::StepRefused);
+            RequestBodyBaseline();
+            return;
+        }
+        if (control.kind == BodyControlKind::Setup) {
+            if (m_prediction) {
+                if (control.net_id == 0 || control.generation == 0 ||
+                    control.control_epoch < m_prediction->owner().control_epoch ||
+                    (m_owner_id.net_id && control.control_epoch <= m_owner_epoch))
+                    continue;
+                if (m_owner_id.net_id ||
+                    control.control_epoch != m_prediction->owner().control_epoch) {
+                    m_prediction->Suspend(PredictionStatus::Discontinuity);
+                    *m_remotes = {};
+                    m_body_sender = {};
+                    m_body_ready.clear();
+                    m_latest_body_input = 0;
+                    m_body_in = {};
+                }
+            }
+            m_owner_id = {control.net_id, control.generation};
+            m_owner_epoch = control.control_epoch;
+            if (m_prediction && m_prediction->suspended())
+                RequestBodyBaseline();
             m_body_in.BeginControl(control.control_epoch);
+        }
         m_body_controls.push_back(std::move(control));
     }
 }

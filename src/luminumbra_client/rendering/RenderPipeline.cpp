@@ -4717,6 +4717,16 @@ bool RenderPipeline::resize_graphics_targets(float scale, u32 shadow_resolution)
             }
             // Publish cached handles before any pass can run. Noise/kernel and shaders
             // are independent of the extent and retain their exact previous contents.
+            gbuffer.target = m_render_registry.fbo("gbuffer_fbo");
+            gbuffer.images = {m_render_registry.texture("gbuffer_position"),
+                              m_render_registry.texture("gbuffer_normal"),
+                              m_render_registry.texture("gbuffer_albedo"),
+                              m_render_registry.texture("gbuffer_material"),
+                              m_render_registry.texture("gbuffer_motion"),
+                              m_render_registry.texture("gbuffer_depth"),
+                              gbuffer.authored_texture
+                                  ? m_render_registry.texture("gbuffer_authored")
+                                  : Rhi::TextureHandle{}};
             gbuffer.fbo_id = GlResources::target_name(m_render_registry, "gbuffer_fbo");
             gbuffer.position_texture =
                 GlResources::texture_name(m_render_registry, "gbuffer_position");

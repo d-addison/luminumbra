@@ -27,6 +27,7 @@
 #include "luminumbra_common/core/IntegerPrimitives.h"
 #include "luminumbra_common/core/JobSystem.h"
 #include "luminumbra_common/world/Chunk.h"
+#include "player/BodyView.h"
 #include "rendering/Camera.h"
 #include "rendering/Mesh.h"
 #include "rendering/Shader.h"
@@ -248,6 +249,15 @@ void GBufferPass::release_anchor_chunks() {
     m_resolvedAnchorSlots.clear();
 }
 
+void GBufferPass::select_body_view(entt::entity owner,
+                                   std::shared_ptr<const BodyViewFrame> frame,
+                                   BodyPass pass) {
+    m_bodyCaster = nullptr;
+    m_bodyFrame = std::move(frame);
+    m_bodyOwner = owner;
+    m_bodyPass = pass;
+}
+
 void GBufferPass::prepare_shadow_casters(const RenderContext& ctx,
                                          entt::registry& registry,
                                          bool impostors) {
@@ -255,6 +265,21 @@ void GBufferPass::prepare_shadow_casters(const RenderContext& ctx,
     m_shadowCasterGroups.clear();
     m_shadowCasterPositions.clear();
     m_shadowCasterPreparedVisits = 0;
+    m_bodyCaster = nullptr;
+    if (m_bodyFrame && !ctx.frozen_replay && registry.valid(m_bodyOwner) && m_palette.handle() &&
+        m_bodyShader) {
+        const auto* info = registry.try_get<Components::SkinnedMeshComponent>(m_bodyOwner);
+        const auto found =
+            info ? m_skinnedMeshCache.find(info->meshPath) : m_skinnedMeshCache.end();
+        const Mesh* mesh = found != m_skinnedMeshCache.end() ? found->second.get() : nullptr;
+        if (mesh &&
+            !PlanBodyDraw(*m_bodyFrame, BodyPass::Shadow, mesh->jointCount, mesh->indexCount)
+                 .palette.empty() &&
+            m_bodyFrame->palette.size() * sizeof(float) <= m_palette.capacity_bytes()) {
+            if (m_bodyShader->IsValid())
+                m_bodyCaster = mesh;
+        }
+    }
     if (!ctx.camera || ctx.frozen_replay)
         return;
     const auto& camera = ctx.camera->Position;
@@ -778,7 +803,15 @@ void GBufferPass::init_instanced_static_mesh(const std::filesystem::path& root_p
     m_instances.create();
 }
 
-void GBufferPass::init_skinned_mesh(const std::filesystem::path& root_path) {
+void GBufferPass::init_skinned_mesh(const std::filesystem::path& root_path, bool body_caster) {
+    m_bodyShader.reset();
+    if (body_caster) {
+        m_bodyShader = std::make_unique<Shader>(
+            (root_path / "res/shaders/shadow_map.vert").string().c_str(),
+            (root_path / "res/shaders/shadow_map.frag").string().c_str(),
+            std::vector<std::string>{},
+            std::vector<std::string>{"LUMIN_SHADOW_CASTER 1", "LUMIN_BODY_CASTER 1"});
+    }
     std::string skinned_vert_path = (root_path / "res/shaders/skinned_mesh.vert").string();
     std::string gbuffer_frag_path = (root_path / "res/shaders/g_buffer.frag").string();
     m_skinned_mesh_shader =
@@ -822,6 +855,9 @@ void GBufferPass::destroy_instanced_static_mesh() {
 
 void GBufferPass::destroy_skinned_mesh() {
     m_palette.reset();
+    m_bodyCaster = nullptr;
+    m_bodyFrame.reset();
+    m_bodyOwner = entt::null;
     std::erase_if(m_mesh_preparation->pending, [](const auto& pending) { return pending.skinned; });
     m_mesh_preparation->inventory.reset();
     m_mesh_preparation->changes.reset();
@@ -829,6 +865,8 @@ void GBufferPass::destroy_skinned_mesh() {
 }
 
 void GBufferPass::reset_shaders() {
+    m_bodyCaster = nullptr;
+    m_bodyShader.reset();
     m_authored_pass.reset();
     // Detach the generation observers before destroying their Shader owners.
     m_geometry_far_uniforms.Cache(0);
@@ -1876,6 +1914,30 @@ void GBufferPass::geometry_pass_static_meshes(const RenderContext& ctx,
                 .count();
 }
 
+void GBufferPass::draw_shadow_casters(const glm::mat4& light_space) {
+    if (!m_bodyCaster || !m_bodyShader)
+        return;
+    const auto plan = PlanBodyDraw(
+        *m_bodyFrame, BodyPass::Shadow, m_bodyCaster->jointCount, m_bodyCaster->indexCount);
+    std::array<Rhi::IndexRange, plan.ranges.size()> ranges;
+    std::ranges::transform(plan.ranges, ranges.begin(), [](const BodyIndexRange& range) {
+        return Rhi::IndexRange{range.first, range.count};
+    });
+    m_bodyShader->use();
+    // prepare_shadow_casters admitted this caster outside replay with a
+    // palette that already fits, so the shared upload never grows here.
+    const auto& model = m_bodyFrame->model;
+    (void)Rhi::current_device().graphics().draw_skinned_caster({m_bodyShader->handle(),
+                                                                m_bodyCaster->geometry(),
+                                                                m_palette.handle(),
+                                                                m_bodyCaster->indexCount,
+                                                                m_bodyCaster->jointCount,
+                                                                plan.palette,
+                                                                light_space,
+                                                                model,
+                                                                ranges});
+}
+
 void GBufferPass::geometry_pass_skinned_meshes(const RenderContext& ctx,
                                                const GBufferPassInput& input,
                                                const Rhi::GBufferBegin& stage,
@@ -1963,15 +2025,26 @@ void GBufferPass::geometry_pass_skinned_meshes(const RenderContext& ctx,
 
         // Skip actors whose current pose belongs to a different skeleton.
         const std::size_t expected_floats = static_cast<std::size_t>(mesh->jointCount) * 16u;
-        if (player.palette.size() != expected_floats)
+        const bool body = m_bodyFrame && entity == m_bodyOwner;
+        BodyDrawPlan plan;
+        if (body) {
+            plan = PlanBodyDraw(*m_bodyFrame, m_bodyPass, mesh->jointCount, mesh->indexCount);
+        } else {
+            plan.palette = player.palette;
+            plan.ranges.front() = {0, mesh->indexCount};
+        }
+        if (plan.palette.size() != expected_floats)
             continue;
 
         glm::mat4 model = glm::translate(glm::mat4(1.0f), transform.position);
         model *= glm::mat4_cast(transform.rotation);
         model = glm::scale(model, transform.scale);
+        if (body)
+            model = m_bodyFrame->model;
         // Bind-pose bounds share the draw's complete model transform, with
         // the existing animation-sway padding applied to the world radius.
-        if (InstanceSphereCulled(TransformInstanceSphere(model, mesh->boundingSphere, 1.5f),
+        if (!body &&
+            InstanceSphereCulled(TransformInstanceSphere(model, mesh->boundingSphere, 1.5f),
                                  frustum_planes))
             continue;
         const auto identity = [&](Rhi::ProgramHandle) {
@@ -1989,24 +2062,33 @@ void GBufferPass::geometry_pass_skinned_meshes(const RenderContext& ctx,
                      .provenance = DiagnosticProvenance::Mesh});
             }
         };
+        std::array<Rhi::IndexRange, plan.ranges.size()> ranges;
+        std::ranges::transform(plan.ranges, ranges.begin(), [](const BodyIndexRange& range) {
+            return Rhi::IndexRange{range.first, range.count};
+        });
         if (!encoder.draw_skinned({pipeline,
                                    mesh->geometry(),
                                    m_palette.handle(),
                                    mesh->indexCount,
                                    mesh->jointCount,
-                                   player.palette,
+                                   plan.palette,
                                    model,
                                    static_cast<int>(mesh_info.materialId),
                                    {mesh_info.tintR, mesh_info.tintG, mesh_info.tintB},
                                    ctx.frozen_replay,
-                                   Rhi::ParameterWriter(identity)})) {
+                                   Rhi::ParameterWriter(identity),
+                                   ranges})) {
             stats.refusal = FarWorldRefusal::HostAttachFailed;
             if (capture)
                 capture->abort();
             continue;
         }
-        stats.skinned_draws++;
-        stats.skinned_indices += mesh->indexCount;
+        for (const auto& range : ranges) {
+            if (!range.count)
+                continue;
+            stats.skinned_draws++;
+            stats.skinned_indices += range.count;
+        }
     }
     Rhi::finish_skinned();
 }

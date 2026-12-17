@@ -224,7 +224,12 @@ void ForwardSubmissionContract(const std::string& draw,
 }
 
 const std::string kGBufferAdapter = "src/luminumbra_client/rendering/rhi/gl/GBufferDraw.cpp";
+const std::string kDiagnosticAdapter =
+    "src/luminumbra_client/rendering/rhi/gl/DiagnosticTargets.cpp";
 const std::string kTargets = "src/luminumbra_client/rendering/GBufferTargets.cpp";
+std::string TargetSources() {
+    return Read(kTargets) + Read(kDiagnosticAdapter);
+}
 const std::string kPass = "src/luminumbra_client/rendering/passes/GBufferPass.cpp";
 template<typename Submission>
 bool SubmitGenerated(Luminumbra::Rendering::DiagnosticDrawTable& table,
@@ -252,14 +257,24 @@ TEST(GroundCoverContract, NearBushesUseFullLeafQuadsAndNeverTerrainGrassTexturin
     }
     const auto draw = Read("src/luminumbra_client/rendering/passes/GBufferPass.cpp");
     Contains(draw, "const bool leafCards = isLeaf || (isBush && !isFarLod);");
-    Contains(draw, "glUniform1i(batch_loc[kBatchAlphaTest], leafCards ? 2 : 0);");
-    Contains(draw, "two_sided = leafCards;");
-    // Near bush cards are leaves, so they keep the leaf wind strength.
-    Contains(draw, "glUniform1f(batch_loc[kBatchWindStrength], leafCards ? 0.85f : 0.0f);");
-    Contains(draw,
-             "glUniform1i(batch_loc[kBatchForceFlat], (isBush || (isLeaf && isFarLod)) ? 1 : 0);");
+    const auto batch = Body(draw, "void GBufferPass::geometry_pass_static_meshes(");
+    Contains(batch, "const bool cards = leaf || (bush && !distant);");
+    Contains(batch, "const bool two_sided = texture ? texture->doubleSided : cards;");
+    Contains(batch, "const float wind = texture ? batch.windStrength : (cards ? .85f : 0.f);");
+    Contains(batch, "const int alpha = texture ? (texture->alphaTest ? 3 : 0) : (cards ? 2 : 0);");
+    Contains(batch, ".wind = wind,");
+    Contains(batch, ".alpha_test = alpha,");
+    Contains(batch, ".cull = cull_was_enabled && !two_sided,");
     // Far closed hulls use leaf reflectance instead of the grass material albedo.
-    Contains(draw, "glUniform1i(batch_loc[kBatchLeafSurface], isBush ? 1 : 0);");
+    Contains(batch, ".flat = !texture && (bush || (leaf && distant)),");
+    Contains(batch, ".leaf_surface = !texture && bush,");
+    const auto adapter = Body(Read("src/luminumbra_client/rendering/rhi/gl/GBufferDraw.cpp"),
+                              "bool Gl::draw_instances(");
+    Contains(adapter, "glUniform1i(loc.alpha, draw.alpha_test);");
+    Contains(adapter, "glUniform1f(loc.wind, draw.wind);");
+    Contains(adapter, "glUniform1i(loc.flat, draw.flat);");
+    Contains(adapter, "glUniform1i(loc.leaf, draw.leaf_surface);");
+    Contains(adapter, "set_cull(draw.cull);");
     const auto frag = Read("res/shaders/g_buffer.frag");
     Contains(frag, "uniform int u_leafSurface = 0;");
     Contains(frag, "if (proceduralLeaf || u_leafSurface == 1) {");
@@ -293,7 +308,7 @@ TEST(DiagnosticAttribution, DefaultShaderTextIsUnchangedWithoutTheVariant) {
     EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(Read("res/shaders/foliage.frag"))),
               0x3f0fb8ee4100bc30ull);
     EXPECT_EQ(SourceHash(Read("res/shaders/instanced_mesh.vert")), 0xe283c01d1f6b9157ull);
-    Contains(Body(Read(kTargets), "void CreateGBufferTargets("), "Rhi::create_gbuffer(");
+    Contains(Body(TargetSources(), "void CreateGBufferTargets("), "Rhi::create_gbuffer(");
     const auto adapter = Read(kGBufferAdapter);
     const auto create = Body(adapter, "void create_gbuffer(");
     Contains(adapter, "GL_COLOR_ATTACHMENT4");
@@ -303,7 +318,7 @@ TEST(DiagnosticAttribution, DefaultShaderTextIsUnchangedWithoutTheVariant) {
 }
 
 TEST(DiagnosticAttribution, DisabledScopeDoesNotAllocateTargetsOrCompileVariants) {
-    const auto producers = Read(kTargets) + Read(kPass);
+    const auto producers = TargetSources() + Read(kPass);
     Contains(producers, "static thread_local GBufferDiagnosticCapture* capture = nullptr;");
     const auto constructor = Body(producers, "GBufferDiagnosticCapture::GBufferDiagnosticCapture(");
     Contains(constructor, "SetCurrent(this);");
@@ -356,7 +371,7 @@ TEST(DiagnosticAttribution, DeferredVertexSiblingsSelectVariantsAndUploadInteger
            "valid_instances(",
            "glDrawElementsInstancedBaseInstance");
     const auto write =
-        Body((Read(kTargets) + Read(kPass)), "void GBufferDiagnosticCapture::write(");
+        Body((TargetSources() + Read(kPass)), "void GBufferDiagnosticCapture::write(");
     Contains(write, "state_->table.submit(submission, id)");
     Contains(write, "glProgramUniform4uiv(shader.Id(), entry.identity, 1, id.data())");
     EXPECT_LT(write.find("state_->table.submit"), write.find("glProgramUniform4uiv"));
@@ -369,7 +384,7 @@ TEST(DiagnosticAttribution, DeferredVertexSiblingsSelectVariantsAndUploadInteger
 }
 
 TEST(DiagnosticAttribution, RefusalNeverThrowsAndEveryPassExitRestoresCallerBindings) {
-    const auto source = Read(kTargets) + Read(kPass);
+    const auto source = TargetSources() + Read(kPass);
     const auto unsupported = Body(source, "void GBufferDiagnosticCapture::unsupported(");
     Contains(unsupported, "state_->refused = true;");
     Contains(unsupported, "if (state_->refused)");
@@ -446,7 +461,9 @@ TEST(DiagnosticAttribution, StaticInstancesSubmitOnceEachWithTheResolvedLod) {
     Contains(skinned, "Rhi::ParameterWriter(identity)");
     const auto draw = Body(Read(kGBufferAdapter), "bool Gl::draw_skinned(");
     Before(draw, "glBindVertexArray(", "draw.identity(");
-    Before(draw, "draw.identity(", "AttributedGl::Submit(glDrawElements,");
+    Before(draw, "draw.identity(", "submit_ranges(draw.ranges, draw.indices);");
+    Contains(Body(Read(kGBufferAdapter), "void submit_ranges("),
+             "AttributedGl::Submit(glDrawElements,");
 }
 
 TEST(DiagnosticAttribution, BothLegacyFarWritersCarryTheActualTierAndOwner) {
@@ -475,7 +492,7 @@ TEST(DiagnosticAttribution, BothLegacyFarWritersCarryTheActualTierAndOwner) {
 }
 
 TEST(DiagnosticAttribution, CapabilityRefusalIsAnExplicitUnsupportedRecord) {
-    const auto targets = (Read(kTargets) + Read(kPass));
+    const auto targets = (TargetSources() + Read(kPass));
     const auto attach = Body(targets, "bool GBufferDiagnosticCapture::attach_target(");
     Contains(attach, "state_->framebuffer != 0 ||");
     Contains(attach, "forward ? !state_->captured : state_->forward_captured");
@@ -506,7 +523,7 @@ TEST(DiagnosticAttribution, CapabilityRefusalIsAnExplicitUnsupportedRecord) {
 }
 
 TEST(DiagnosticAttribution, ResizeAndIncompleteAttachmentRestoreTheEntireDrawBufferState) {
-    const auto targets = (Read(kTargets) + Read(kPass));
+    const auto targets = (TargetSources() + Read(kPass));
     const auto attach = Body(targets, "bool GBufferDiagnosticCapture::attach_target(");
     Contains(attach, "width <= 0 || height <= 0");
     Contains(attach, "static_cast<std::uint32_t>(width) != extent.width");
@@ -544,7 +561,7 @@ TEST(DiagnosticAttribution, MissingProducerMetadataCannotClaimCompleteCoverage) 
              "authored_static_surface");
     Contains(pass, "tree_impostor_fragment_output_unavailable\", 3");
     Contains(pass, "DiagnosticProvenance::Unsupported");
-    const auto targets = (Read(kTargets) + Read(kPass));
+    const auto targets = (TargetSources() + Read(kPass));
     Contains(targets, "Diagnostic capture scopes cannot nest");
     Contains(targets, "Diagnostic capture requires a fresh draw table");
     Contains(targets, "diagnostic_shader_variant_limit");
@@ -735,9 +752,9 @@ TEST(DiagnosticAttribution, TerrainRefusesUnknownAndOutOfRangeResidentLodBeforeS
 }
 
 TEST(DiagnosticAttribution, AttachmentStorageIsEnsuredBeforeLeaseAndLeaseBeforeAttachment) {
-    const auto header = Read("src/luminumbra_client/rendering/GBufferTargets.h");
-    Contains(header, "DiagnosticTargets::AttachmentLease attachment_lease;");
-    const auto attach = Body(Read(kTargets), "bool GBufferDiagnosticCapture::attach_target(");
+    const auto state = Body(Read(kDiagnosticAdapter), "struct GBufferDiagnosticCapture::State");
+    Contains(state, "DiagnosticTargets::AttachmentLease attachment_lease;");
+    const auto attach = Body(TargetSources(), "bool GBufferDiagnosticCapture::attach_target(");
     Before(attach,
            "targets.ensure(true, extent, 7)",
            "state_->attachment_lease = targets.acquire_attachment_lease()");
@@ -751,7 +768,7 @@ TEST(DiagnosticAttribution, AttachmentStorageIsEnsuredBeforeLeaseAndLeaseBeforeA
 }
 
 TEST(DiagnosticAttribution, LeaseProtectsAttachmentThroughRollbackAndCallerRestoration) {
-    const auto targets = Read(kTargets);
+    const auto targets = TargetSources();
     const auto attach = Body(targets, "bool GBufferDiagnosticCapture::attach_target(");
     Before(attach, "targets.ensure(true, extent, 7)", "targets.acquire_attachment_lease()");
     Before(attach, "if (!state_->attachment_lease)", "glFramebufferTexture2D(");
@@ -766,7 +783,7 @@ TEST(DiagnosticAttribution, LeaseProtectsAttachmentThroughRollbackAndCallerResto
 }
 
 TEST(DiagnosticAttribution, RetirementChecksLiveObjectAndAttachmentBeforeRestoringDrawBuffers) {
-    const auto detach = Body(Read(kTargets), "void GBufferDiagnosticCapture::detach_target()");
+    const auto detach = Body(TargetSources(), "void GBufferDiagnosticCapture::detach_target()");
     Before(detach,
            "glIsFramebuffer(state_->framebuffer)",
            "glBindFramebuffer(GL_DRAW_FRAMEBUFFER, state_->framebuffer)");
@@ -785,7 +802,7 @@ TEST(DiagnosticAttribution, RetirementChecksLiveObjectAndAttachmentBeforeRestori
 }
 
 TEST(DiagnosticAttribution, RecreationAndBothDestructorsDetachBeforeRetiringStorage) {
-    const auto source = Read(kTargets);
+    const auto source = TargetSources();
     Before(Body(source, "void DestroyGBufferTargets("),
            "capture->before_destroy(gbuffer)",
            "Rhi::destroy_gbuffer(");
@@ -1494,15 +1511,15 @@ private:
     static void APIENTRY GetProgram(GLuint program, GLenum name, GLint* value) {
         auto& probe = *Active();
         probe.previous_(program, name, value);
-        // Initialization links two geometry and two static programs before the
-        // impostor. The fixture asserts that all other required programs link.
-        if (name == GL_LINK_STATUS && ++probe.link_checks_ == 5) {
+        // Only the impostor declares this active uniform. Refuse both the
+        // cached program and any source-link retry, regardless of load order.
+        if (name == GL_LINK_STATUS && *value == GL_TRUE &&
+            glGetUniformLocation(program, "u_quadExtent") >= 0) {
             *value = GL_FALSE;
             probe.refused_ = true;
         }
     }
     decltype(glGetProgramiv) previous_ = glGetProgramiv;
-    unsigned link_checks_ = 0;
     bool refused_ = false;
 };
 
@@ -2670,7 +2687,7 @@ TEST(DiagnosticAttribution, GeneratedMeshKeysAreExactBoundedAndSeparateFromAsset
 }
 
 TEST(DiagnosticAttribution, ForwardAttachmentUsesTheSelectedLeaseAndPreservesDeferredStorage) {
-    const auto source = Read(kTargets) + Read(kPass);
+    const auto source = TargetSources() + Read(kPass);
     Contains(source, "forward_targets == &targets");
     const auto attach = Body(source, "bool GBufferDiagnosticCapture::attach_target(");
     Contains(attach, "forward ? !state_->captured : state_->forward_captured");
@@ -2700,7 +2717,7 @@ TEST(DiagnosticAttribution, ForwardAttachmentUsesTheSelectedLeaseAndPreservesDef
 }
 
 TEST(DiagnosticAttribution, CurrentWriterAndFeedbackVariantsAreGuardedAndBounded) {
-    const auto source = Read(kTargets);
+    const auto source = TargetSources();
     const auto current = Body(source, "void GBufferDiagnosticCapture::write_current(");
     Before(current, "if (!state_->framebuffer)", "glGetIntegerv(");
     Contains(current, "entry.shader->Id() == static_cast<GLuint>(program)");
@@ -3556,7 +3573,7 @@ TEST(DiagnosticAttribution, ScentDecalAttributesOnlyContributingFragmentsSeparat
 }
 
 TEST(DiagnosticAttribution, ForwardWithoutStorageRetainsEachExactContributorAndRefusesCompletion) {
-    const auto targets = Read(kTargets) + Read(kPass);
+    const auto targets = TargetSources() + Read(kPass);
     const auto attach = Body(targets, "bool GBufferDiagnosticCapture::attach_forward(");
     const auto missing = Body(attach, "if (!state_->forward_targets)");
     Contains(missing, "abort();");
@@ -3605,7 +3622,7 @@ TEST(DiagnosticAttribution, ForwardWithoutStorageRetainsEachExactContributorAndR
 }
 
 TEST(DiagnosticAttribution, LaterAttachmentsPreserveIdsBuffersAndExtentAcrossStages) {
-    const auto attach = Body(Read(kTargets), "bool GBufferDiagnosticCapture::attach_target(");
+    const auto attach = Body(TargetSources(), "bool GBufferDiagnosticCapture::attach_target(");
     Contains(attach,
              "const bool already_captured = forward ? state_->forward_captured : state_->captured");
     Contains(attach, "targets.extent().width != extent.width");
@@ -4072,6 +4089,8 @@ TEST(DiagnosticAttribution, WeatherOverlayAttributesItsOriginalOpaqueCompositeDr
     const auto attach = Body(Read("src/luminumbra_client/rendering/rhi/gl/DrawResources.cpp"),
                              "void attach_forward(");
     Contains(attach, "glGetNamedFramebufferAttachmentParameteriv(framebuffer,");
+    Contains(Body(attach, "if (!framebuffer || !glIsFramebuffer(framebuffer))"),
+             "diagnostic_attachment.emplace(0u, 0u,");
     Contains(attach, "GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE");
     Contains(attach, "if (attachment_type == GL_TEXTURE)");
     Contains(attach, "GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME");

@@ -116,8 +116,14 @@ public:
         return handle_;
     }
     u32 inventory_name() const; // Legacy RenderPipeline resource census.
+    u64 capacity_bytes() const; // Zero for an expired handle.
 private:
     BufferHandle handle_;
+};
+
+// Half-open run of indices in the mesh element buffer.
+struct IndexRange {
+    u32 first, count;
 };
 
 struct SkinnedDraw {
@@ -131,12 +137,28 @@ struct SkinnedDraw {
     Vec3 tint;
     bool frozen;
     ParameterWriter identity;
+    // Empty means the whole mesh. Empty runs are skipped; every run must lie in `indices`.
+    std::span<const IndexRange> ranges = {};
+};
+
+// Depth-only skinned caster. The palette must already fit the storage: this
+// draw never grows it. The program is the active shadow-caster program.
+struct SkinnedCasterDraw {
+    ProgramHandle program;
+    GeometryHandle geometry;
+    BufferHandle palette;
+    u32 indices, joints;
+    std::span<const float> matrices;
+    const Mat4& light_space;
+    const Mat4& model;
+    std::span<const IndexRange> ranges = {};
 };
 
 namespace Gl {
 bool begin_gbuffer(const GBufferBegin&);
 bool bind_gbuffer(const GBufferProgram&);
 bool draw_skinned(const SkinnedDraw&);
+bool draw_skinned_caster(const SkinnedCasterDraw&);
 bool draw_instances(const InstanceDraw&);
 bool draw_casters(const CasterDraw&);
 bool draw_impostors(const ImpostorDraw&);

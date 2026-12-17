@@ -317,6 +317,14 @@ public:
     // Only the session, which validates owners first, constructs it.
     class OwnerContinuation {
     public:
+        bool capture_player_owner(const luminumbra::body::BodyContinuation& body,
+                                  World::PhysicsOwnerState& output) const;
+        bool restore_player_owner(const World::PhysicsOwnerState& state,
+                                  luminumbra::body::BodyContinuation& body) const;
+        bool capture_avatar_owner(const luminumbra::body::BodyContinuation& body,
+                                  World::PhysicsOwnerState& output) const;
+        bool restore_avatar_owner(const World::PhysicsOwnerState& state,
+                                  luminumbra::body::BodyContinuation& body) const;
         bool capture_player_owner(World::PhysicsOwnerState& output) const;
         bool restore_player_owner(const World::PhysicsOwnerState& state);
         bool capture_avatar_owner(std::size_t index, World::PhysicsOwnerState& output) const;
@@ -532,6 +540,7 @@ struct ControllerOwnerContinuation {
 // Explicit saves retain at most 8192 resident IDs; check counts before allocation.
 inline constexpr std::size_t kOwnerContinuationResidentChunks = 8192;
 struct OwnerContinuation {
+    [[nodiscard]] bool FitsPayloadBudget() const;
     std::uint32_t version = 2;
     std::vector<ChunkID> resident_chunks;
     std::optional<Systems::AmbientContinuation> ambient;

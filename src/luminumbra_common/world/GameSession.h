@@ -11,6 +11,7 @@
 #include "../ai/ScentFieldGates.h"
 #include "../ai/ThirstSystem.h"          // ai::ThirstTuning
 #include "../ai/WildlifeFoliageSystem.h" // ai::WildlifeFoliageTuning (full-control)
+#include "../body/BodyContinuation.h"
 #include "../body/BodyStep.h"
 #include "../body/MediumView.h"
 #include "../core/SimulationClock.h"
@@ -104,6 +105,8 @@ namespace Luminumbra::world {
 
 struct OwnerContinuationOptions {
     bool owner_continuation = false;
+    // Explicit isolated biped selection. A null plan keeps the legacy driver.
+    std::shared_ptr<const luminumbra::body::ContinuationPlan> body_plan{};
 };
 
 struct WorldConfigValidationResult {
@@ -246,6 +249,9 @@ public:
         bool job_system_available = false;
         bool transient_creation = false;
         bool owner_continuation = false;
+        std::shared_ptr<const body::ContinuationPlan> body_plan{};
+        std::string body_identity{};
+        std::string saved_preset_checksum{};
         std::uint32_t owner_world_seed = 0;
         std::string owner_preset_identity;
         std::optional<std::uint32_t> owner_roster_count;
@@ -837,6 +843,7 @@ public:
         body::BodyKey key;
         entt::entity entity = entt::null;       // the ECS entity the step mirrors, if any
         std::uint32_t slot = body::kNoHostSlot; // the legacy avatar slot it replaces
+        body::BodyLoad load{};
     };
     // Counters for the one-writer rules; they never feed a hash or a save.
     struct BodyHostTrace {
@@ -859,13 +866,22 @@ public:
     // or the entity's creature motor; it is frozen out of the legacy writers for
     // as long as the body participates. Refused (nothing changes) for a duplicate
     // key, a duplicate entity or slot, a dead entity or a slot without a character.
-    bool AddBodyParticipant(body::BodyEntry entry, entt::entity entity = entt::null);
+    bool AddBodyParticipant(body::BodyEntry entry,
+                            entt::entity entity = entt::null,
+                            body::BodyLoad load = {});
     bool RemoveBodyParticipant(const body::BodyKey& key);
     // Queues a rigid-update impulse produced during `produced_tick`; it applies at
     // the next step, once.
     bool QueueBodyImpulse(const body::BodyKey& key,
                           const std::array<std::int32_t, 3>& delta_mm_s,
                           std::uint64_t produced_tick);
+    [[nodiscard]] std::string BodyContinuationIdentity() const;
+    [[nodiscard]] std::vector<body::HeldContinuation>& BodyCustody() {
+        return m_bodyCustody;
+    }
+    [[nodiscard]] const std::vector<body::HeldContinuation>& BodyCustody() const {
+        return m_bodyCustody;
+    }
     [[nodiscard]] body::BodyRegistry& BodyRoster() {
         return m_bodyRoster;
     }
@@ -1130,6 +1146,16 @@ private:
     struct BodyViewSession;
     std::unique_ptr<BodyViewSession> m_bodyView;
     body::BodyRegistry m_bodyRoster;
+    std::vector<body::HeldContinuation> m_bodyCustody;
+    static bool StageBodyOwners(Systems::PhysicsSystem& physics,
+                                const Persistence::OwnerContinuation& record,
+                                const body::ContinuationPlan& plan,
+                                const std::string& identity,
+                                const GroundObjectStore& ground,
+                                body::RestoredBodies& scratch,
+                                std::string& error,
+                                bool joining);
+    void ResetBodyRoster();
     std::vector<BodyParticipant> m_bodyParticipants;
     std::vector<body::BodyKey> m_bodyViewOwners; // key order of the live reservation
     body::BodyStepResult m_lastBodyStep;

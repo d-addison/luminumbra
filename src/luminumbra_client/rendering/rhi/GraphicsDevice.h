@@ -152,6 +152,7 @@ struct StaticBatch;
 struct GBufferBegin;
 struct GBufferProgram;
 struct SkinnedDraw;
+struct SkinnedCasterDraw;
 struct InstanceDraw;
 struct CasterDraw;
 struct ImpostorDraw;
@@ -187,6 +188,7 @@ public:
     [[nodiscard]] virtual bool begin_gbuffer(const GBufferBegin&) = 0;
     [[nodiscard]] virtual bool bind_gbuffer(const GBufferProgram&) = 0;
     [[nodiscard]] virtual bool draw_skinned(const SkinnedDraw&) = 0;
+    [[nodiscard]] virtual bool draw_skinned_caster(const SkinnedCasterDraw&) = 0;
     [[nodiscard]] virtual bool draw_instances(const InstanceDraw&) = 0;
     [[nodiscard]] virtual bool draw_casters(const CasterDraw&) = 0;
     [[nodiscard]] virtual bool draw_impostors(const ImpostorDraw&) = 0;

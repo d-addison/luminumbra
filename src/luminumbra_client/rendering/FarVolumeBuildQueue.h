@@ -74,6 +74,9 @@ public:
     FarWorldWaterError water_failure() const noexcept {
         return water_failure_;
     }
+    World::FarVolumeMemoryPool::Refusal memory_refusal() const noexcept {
+        return memory_refusal_;
+    }
     const World::FarVolumeMemoryPool* memory_pool() const noexcept {
         return retained_.pool();
     }
@@ -90,6 +93,7 @@ private:
     World::FarBuildIdentity identity_;
     FarVolumeBuildStatus status_ = FarVolumeBuildStatus::Failed;
     World::FarVolumeFacadeFailure compilation_failure_;
+    World::FarVolumeMemoryPool::Refusal memory_refusal_;
     FarVolumeRenderError conversion_failure_ = FarVolumeRenderError::None;
     FarWorldWaterError water_failure_ = FarWorldWaterError::None;
     // Destruction frees buffers before releasing their charge.
@@ -177,6 +181,9 @@ public:
                   const World::FarVolumeCoverageIntent& current_intent);
     void CancelAndDrain();
     FarVolumeQueueStats Stats() const;
+    const FarVolumeQueueLimits& Limits() const noexcept {
+        return limits_;
+    }
 
 private:
     struct Descriptor {

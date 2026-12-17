@@ -2,6 +2,9 @@
 #include "ModeHelpers.h"
 #include "Modes.h"
 
+#include "luminumbra_common/net/BodyPrediction.h"
+#include "luminumbra_common/net/NetworkSim.h"
+
 namespace fs = std::filesystem;
 
 // ---------------------------------------------------------------------------
@@ -37,9 +40,11 @@ int RunReplicate(const ServerCliOptions& options) {
     save_cleanup.Arm(runner.Session()->GetWorldSaveDir());
 
     auto pair = Luminumbra::Net::MakeLoopbackPair();
-    Luminumbra::Net::ReplicationServer server;
-    server.AddClient(/*client_id=*/1, pair.first.get());
+    auto& server = runner.Replication();
+    if (!runner.AttachClient(/*client_id=*/1, pair.first.get()))
+        return 1;
     Luminumbra::Net::ReplicationClient client(/*player_id=*/1, pair.second.get());
+    Luminumbra::Server::ServerMovementSender movement;
     //  polish: CHUNK-INDEX area of interest. Scope each client's snapshot to the
     // chunk neighbourhood around its own avatar (the grid the world streams on), the
     // scalable interest-management path for a 20+ player persistent server. Radius 3
@@ -100,12 +105,14 @@ int RunReplicate(const ServerCliOptions& options) {
         const float bx = npc_origin.x + 6.0f + static_cast<float>(i) * 2.0f;
         const float bz = npc_origin.z - 4.0f;
         const float by = (world_sys ? world_sys->GetTerrainHeightAt(bx, bz) : npc_origin.y) + 1.5f;
-        const std::size_t ci =
-            npc_physics ? npc_physics->create_avatar_character(Luminumbra::Vec3(bx, by, bz))
-                        : Luminumbra::Systems::PhysicsSystem::kInvalidAvatar;
-        if (ci == Luminumbra::Systems::PhysicsSystem::kInvalidAvatar) {
-            LUMINUMBRA_CORE_ERROR("replicate: NPC controller admission refused at {}", i);
-            return 1;
+        std::size_t ci = Luminumbra::Systems::PhysicsSystem::kInvalidAvatar;
+        if (!runner.BodyIdentity()) {
+            if (npc_physics)
+                ci = npc_physics->create_avatar_character(Luminumbra::Vec3(bx, by, bz));
+            if (ci == Luminumbra::Systems::PhysicsSystem::kInvalidAvatar) {
+                LUMINUMBRA_CORE_ERROR("replicate: NPC controller admission refused at {}", i);
+                return 1;
+            }
         }
         auto e = registry.create();
         auto& tf = registry.emplace<Luminumbra::Components::TransformComponent>(e);
@@ -125,6 +132,12 @@ int RunReplicate(const ServerCliOptions& options) {
         loco.move_speed = 2.0f;
         loco.arrival_radius = 1.5f;
         loco.slow_radius = 4.0f;
+        if (runner.BodyIdentity() &&
+            !runner.AttachNpc(
+                e, {luminumbra::body::BodyKind::Creature, static_cast<std::uint64_t>(i), 1})) {
+            registry.destroy(e);
+            return 1;
+        }
         npc_recs.push_back({e, ci, Luminumbra::Vec3(bx, by, bz)});
     }
 
@@ -150,21 +163,18 @@ int RunReplicate(const ServerCliOptions& options) {
         cmd.player_id = controlled;
         cmd.move_x = 32767; // normalized +1.0
         cmd.move_z = 0;
-        client.SendUsercmd(cmd);
-        server.PumpInbound(); // receive the usercmd (newest-wins)
-        if (const Luminumbra::Net::UsercmdMsg* got = server.LatestUsercmd(1)) {
-            runner.SetAvatarMove(got->player_id,
-                                 static_cast<float>(got->move_x) / 32767.0f,
-                                 static_cast<float>(got->move_z) / 32767.0f);
-        }
+        if (!movement.Send(client, cmd))
+            return 1;
+        server.PumpInbound();
+        if (!runner.SetAvatarMove(1))
+            return 1;
         //  polish: GOAP-driven NPC locomotion. The planner ran inside the
         // PREVIOUS RunFixedTicks (GameSession tick slot 2) and wrote each NPC's
         // ActionPlanComponent; the locomotion executor turns that plan into a wish
         // velocity toward the planned target (seek + arrival). One-tick coupling
         // (plan from  steers N) -- the same pattern the avatar usercmd uses --
-        // and fully deterministic (pure function of registry state). Set the wish
-        // BEFORE the step so update_avatars (in RunFixedTicks) walks the
-        // CharacterVirtual with real gravity + terrain collision.
+        // and fully deterministic (pure function of registry state). Only the
+        // legacy adapter drives a CharacterVirtual.
         if (npc_physics) {
             luminumbra::ai::RunInstinctLocomotionOnTick(registry);
             for (std::size_t i = 0; i < npc_recs.size(); ++i) {
@@ -174,7 +184,8 @@ int RunReplicate(const ServerCliOptions& options) {
                             npc_recs[i].e)) {
                     wish = intent->wish_xz;
                 }
-                npc_physics->set_avatar_wish_velocity(npc_recs[i].char_index, wish);
+                if (!runner.SetNpcMove(npc_recs[i].e, npc_recs[i].char_index, wish))
+                    return 1;
             }
         }
 
@@ -192,7 +203,7 @@ int RunReplicate(const ServerCliOptions& options) {
         }
         // mirror each NPC's Jolt CharacterVirtual position (stepped above with
         // gravity + terrain collision) into its replicated transform.
-        if (npc_physics) {
+        if (!runner.BodyIdentity() && npc_physics) {
             for (const NpcRec& n : npc_recs) {
                 if (!registry.valid(n.e))
                     continue;
@@ -246,12 +257,17 @@ int RunReplicate(const ServerCliOptions& options) {
             }
         }
 
-        // Snapshot = player avatars + registry-driven entities (NPCs + live arrow).
-        std::vector<Luminumbra::Net::ReplEntityState> states =
-            Luminumbra::World::BuildAvatarReplStates(runner.Avatars());
-        const auto entity_states = Luminumbra::World::BuildEntityReplStates(registry);
-        states.insert(states.end(), entity_states.begin(), entity_states.end());
-        server.BroadcastSnapshot(executed, states, tick_removed);
+        if (runner.BodyIdentity()) {
+            if (!runner.BroadcastBodies())
+                return 1;
+        } else {
+            // Snapshot = player avatars + registry-driven entities (NPCs + live arrow).
+            std::vector<Luminumbra::Net::ReplEntityState> states =
+                Luminumbra::World::BuildAvatarReplStates(runner.Avatars());
+            const auto entity_states = Luminumbra::World::BuildEntityReplStates(registry);
+            states.insert(states.end(), entity_states.begin(), entity_states.end());
+            server.BroadcastSnapshot(executed, states, tick_removed);
+        }
         client.PumpInbound(); // apply snapshot (most-recent-wins) + ack
         server.PumpInbound(); // drain the ack
 
@@ -336,7 +352,8 @@ int RunReplicate(const ServerCliOptions& options) {
                                                       avatars[i].position.z)));
         }
     }
-    const bool acked = server.AckedSnapshotSeq(1) > 0;
+    const auto acked_seq = server.AckedSnapshotSeq(1);
+    const bool acked = acked_seq > 0;
     // bandwidth: MEASURED per-client snapshot bytes (vs the research estimate).
     // est kbps per client = bytes * a realistic 20 Hz snapshot rate * 8 / 1000.
     const std::size_t snapshot_bytes = server.last_broadcast_max_client_bytes();
@@ -354,7 +371,7 @@ int RunReplicate(const ServerCliOptions& options) {
         {"client_has_snapshot", client.has_snapshot()},
         {"client_entity_count", client.has_snapshot() ? client.snapshot().entities.size() : 0u},
         {"final_snapshot_seq", client.has_snapshot() ? client.snapshot().snapshot_seq : 0u},
-        {"acked_snapshot_seq", server.AckedSnapshotSeq(1)},
+        {"acked_snapshot_seq", acked_seq},
         {"max_position_error_m", max_pos_err},
         {"controlled_avatar", controlled},
         {"controlled_dx_m", final_x - initial_x},
@@ -421,7 +438,7 @@ int RunReplicate(const ServerCliOptions& options) {
                          "bandwidth {} B/snapshot/client (~{:.1f} kbps @20Hz)",
                          avatars.size(),
                          client.snapshot().snapshot_seq,
-                         server.AckedSnapshotSeq(1),
+                         acked_seq,
                          max_pos_err,
                          controlled,
                          final_x - initial_x,
@@ -430,4 +447,70 @@ int RunReplicate(const ServerCliOptions& options) {
                          snapshot_bytes,
                          est_kbps_per_client);
     return 0;
+}
+
+// Explicit headless body fixture. No CLI path selects this overload. The
+// caller owns the NetworkSim and the roster so loss, retries and changes of
+// storage order do not reconstruct the connection or restart its clock.
+bool RunReplicate(Luminumbra::Net::NetworkSim& network,
+                  Luminumbra::Net::ReplicationServer& server,
+                  Luminumbra::Net::ReplicationClient& client,
+                  luminumbra::body::BodyRegistry& group,
+                  const Luminumbra::Net::BodyPredictionProxy& proxy,
+                  std::uint32_t profile_epoch,
+                  const std::vector<Luminumbra::Net::BodyInterestCandidate>& visible) {
+    namespace body = luminumbra::body;
+    namespace net = Luminumbra::Net;
+    network.Tick();
+    server.PumpInbound();
+    const auto id = client.player_id();
+    const auto* inbox = server.BodyInbox(id);
+    if (!inbox || group.empty() || group.size() > net::kMaxBodyPageRecords ||
+        proxy.candidates.size() > body::kSweepCandidateBudget)
+        return false;
+    // The A1 ledger includes a diagnostic log. This fixture only copies a
+    // bounded log, and leaves it with the inbox after extracting new results.
+    constexpr auto max_receipts =
+        net::kBodyHistoryTicks * (2 * body::kMaxNewEdgesPerCommand + body::kMaxQueuedEdges);
+    if (inbox->ledger().history().size() > max_receipts)
+        return false;
+    auto scratch = group;
+    auto* owner = scratch.Find(inbox->ledger().state().key);
+    if (!owner || owner->ledger.state().tick != inbox->consumed_tick())
+        return false;
+    // Resolve once, in the stage-major pipeline. Commit exactly its settled
+    // state and new receipts to the transport ledger only after group success.
+    owner->ledger = inbox->ledger();
+    const auto first = owner->ledger.history().size();
+    const auto tick = owner->ledger.next_tick();
+    body::StepHooks hooks;
+    hooks.candidates = [&](const body::BodyKey&,
+                           const body::BodyState& state,
+                           body::CandidateSet& set,
+                           body::WorkBudget& budget) {
+        return proxy.Gather(state, set, budget);
+    };
+    const auto step = body::StepBodies(scratch, tick, hooks);
+    if (step.status != body::StepStatus::Published || step.published.size() != group.size())
+        return false;
+    const auto bytes = net::EncodeBodyCorrection(scratch, profile_epoch, proxy.revision);
+    if (bytes.empty())
+        return false;
+    body::ResolvedTick committed;
+    committed.tick = tick;
+    committed.next = owner->ledger.state();
+    const auto& receipts = owner->ledger.history();
+    committed.receipts.assign(receipts.begin() + static_cast<std::ptrdiff_t>(first),
+                              receipts.end());
+    committed.resync_requested = owner->ledger.resync_requested();
+    if (!server.CommitBodyTick(id, std::move(committed)))
+        return false;
+    owner->ledger = body::IntentLedger(owner->ledger.state());
+    group = std::move(scratch);
+    if (server.SendBodyState(id, bytes, tick) != net::ReplicationServer::BodySend::Sent ||
+        server.BroadcastBodySnapshots(tick, visible, 48000).sent == 0)
+        return false;
+    client.PumpInbound();
+    server.PumpInbound();
+    return true;
 }
