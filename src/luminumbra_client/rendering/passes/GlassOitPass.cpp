@@ -5,6 +5,8 @@
 #include "core/Profiler.h"
 #include "rendering/Camera.h"
 #include "rendering/Shader.h"
+#include <glm/gtc/type_ptr.hpp>
+#include <luminumbra/rendering/RenderView.h>
 
 namespace Luminumbra::Rendering {
 
@@ -53,7 +55,9 @@ void GlassOitPass::build_accum_shader(const std::filesystem::path& root_path) {
     // Shader::Reload re-validates against it instead of adopting an unchecked layout.
     ExpectedLayout layout;
     layout.pass_name = "glass_oit";
-    layout.samplers = {{"u_opaqueScene", SamplerType::Sampler2D, -1}};
+    layout.samplers = {{"u_opaqueScene", SamplerType::Sampler2D, -1},
+                       {"u_baseColor", SamplerType::Sampler2D, -1},
+                       {"u_emissive", SamplerType::Sampler2D, -1}};
     m_accum_rejection.clear();
     if (!m_accum_shader->ValidateLayout(layout) && m_accum_shader->IsValid()) {
         // Keep the reason: the deleted program leaves the roster, and the reload report
@@ -138,7 +142,8 @@ void GlassOitPass::execute_accum(const RenderContext& ctx, const GlassOitPassInp
     // list = zero GL work (the trace slot still records).
     // A rejected command leaves the previous contents intact. Never resolve them.
     m_accumulated = false;
-    if (!input.glass_items || input.glass_items->empty() || input.glass_vao == 0) {
+    const bool panes = input.glass_items && !input.glass_items->empty() && input.glass_vao != 0;
+    if (!panes && !input.meshes) {
         return;
     }
     PaneCoverageRefusal pane_coverage;
@@ -148,7 +153,8 @@ void GlassOitPass::execute_accum(const RenderContext& ctx, const GlassOitPassInp
         // Lazy fallback when prewarm did not run: shaders first, then the targets below.
         build_shaders(input.root_path);
     }
-    if (!shaders_ready() || !ctx.camera || (ctx.frozen_replay && !has_targets()))
+    if (!shaders_ready() || (!ctx.camera && !ctx.render_view) ||
+        (ctx.frozen_replay && !has_targets()))
         return;
 
     auto& registry = ctx.registry ? *ctx.registry : m_external;
@@ -173,11 +179,12 @@ void GlassOitPass::execute_accum(const RenderContext& ctx, const GlassOitPassInp
         .extent = {ctx.internal_w(), ctx.internal_h()},
         .program = m_accum_shader->handle(),
         .bindings = m_pane_locations,
-        .panes = *input.glass_items,
+        .panes = panes ? std::span(*input.glass_items) : std::span<const GlassPaneItem>{},
         .view = ctx.view,
         .projection = ctx.projection,
-        .camera = ctx.camera->Position,
+        .camera = ctx.camera ? ctx.camera->Position : glm::make_vec3(ctx.render_view->eye().data()),
         .diagnostic_source = capture ? m_accum_shader.get() : nullptr,
+        .meshes = input.meshes,
     });
     if (m_accumulated)
         pane_coverage.disarm();
@@ -188,8 +195,8 @@ void GlassOitPass::execute_resolve(const RenderContext& ctx, const GlassOitPassI
     // the WBOIT resolve — the weighted-average glass
     // color composited over the lit scene with coverage = 1 - reveal. Runs
     // BEFORE the weather snapshot so god-rays/weather observe resolved glass.
-    if (!m_accumulated || !input.glass_items || input.glass_items->empty() || !m_resolve_shader ||
-        !m_resolve_shader->IsValid())
+    if (!m_accumulated || (!input.meshes && (!input.glass_items || input.glass_items->empty())) ||
+        !m_resolve_shader || !m_resolve_shader->IsValid())
         return;
     auto& registry = ctx.registry ? *ctx.registry : m_external;
     const auto& shared = Rhi::draw_inputs(ctx, registry).shared;
@@ -200,6 +207,7 @@ void GlassOitPass::execute_resolve(const RenderContext& ctx, const GlassOitPassI
         .quad = shared.quad,
         .extent = {ctx.internal_w(), ctx.internal_h()},
         .program = m_resolve_shader->handle(),
+        .preserve_alpha = ctx.static_studio,
     });
 }
 
