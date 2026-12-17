@@ -503,4 +503,4 @@ Both world load entries restore that cursor, including empty and below-budget wo
 The [regional continuation implementation](regional-water-continuation.md) retains bounded foliage pages, persistent plant identities, due growth, capped resume acknowledgement and conserving irrigation seam transfers.
 Enabled active regions select fixed-tick regional water in clients, servers and replays.
 The current transaction planner validates immutable inputs, funds preparation and seam reservations, and publishes only completed work without elapsed-time catch-up on restore.
-Revision 20 requires an authority marker in save metadata and manifests and retains existing hash bindings, payloads, replay, checkpoint, Hello and configuration layouts.
+Revision 22 requires an authority marker in save metadata and manifests and retains existing hash bindings, payloads, replay, checkpoint, Hello and configuration layouts.

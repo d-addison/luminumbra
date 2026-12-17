@@ -1138,7 +1138,7 @@ TEST_F(ReplayModeAdmission, RegionalCadenceRejectsIncompatibleAuthority) {
     ASSERT_EQ(RunReplay(options), 0) << logs.str();
     // All historical enabled identities are readable, but cannot select the
     // current authority. A mismatched descriptor alone must also refuse.
-    for (unsigned mutation = 0; mutation < 16; ++mutation) {
+    for (unsigned mutation = 0; mutation < 17; ++mutation) {
         SCOPED_TRACE(mutation);
         auto changed = *recorded;
         if (!changed.header.authority_boot) {
@@ -1207,11 +1207,16 @@ TEST_F(ReplayModeAdmission, RegionalCadenceRejectsIncompatibleAuthority) {
             changed.header.system_config_identity = "817f21186553d7c7";
             boot.system_config_identity = changed.header.system_config_identity;
             boot.authority_rules_revision = 19;
-        } else {
-            // Revision 20 predates container state in the world hash.
+        } else if (mutation == 15) {
+            // Revision 20 predates creature tier selection and coarse steps.
             changed.header.system_config_identity = "85ad75eb0241b724";
             boot.system_config_identity = changed.header.system_config_identity;
             boot.authority_rules_revision = 20;
+        } else {
+            // Revision 21 predates container state in the world hash.
+            changed.header.system_config_identity = "150e44861315f399";
+            boot.system_config_identity = changed.header.system_config_identity;
+            boot.authority_rules_revision = 21;
         }
         EXPECT_FALSE(ReplayRunnerConfigFrom(options, changed.header).has_value());
         if (mutation == 4) {

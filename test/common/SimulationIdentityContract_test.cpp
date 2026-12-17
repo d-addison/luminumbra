@@ -80,13 +80,18 @@ TEST(SimulationIdentityContract, AuthorityRulesChangeAdmissionInBothRegionModes)
         current.SetActiveRegionsEnabled(regions);
         const auto identity = current.SystemConfigIdentity();
         ASSERT_EQ(identity, regions ? "20d5aab174fec48e" : "da1805258fa4487b");
-        // Revision 19 was regional-only; plant persistence is revision 20 in both modes
-        // (18 without active regions).
+        // Plant persistence is revision 20 in both modes (18 without active regions);
+        // the creature tier rules in revision 21 and the container rules in revision 22 are
+        // regional-only.
         EXPECT_EQ(current.EffectiveIdentityValues().EffectiveAuthorityRulesRevision(),
                   regions ? 22u : 18u);
         if (regions)
             for (const std::string previous :
-                 {"76ed4b4f10779f45", "c77b015c7d1db61a", "817f21186553d7c7", "85ad75eb0241b724"})
+                 {"76ed4b4f10779f45",
+                  "c77b015c7d1db61a",
+                  "817f21186553d7c7",
+                  "85ad75eb0241b724",
+                  "150e44861315f399"})
                 ExpectPreviousAuthorityRulesRefused(identity, previous);
         for (const std::string previous : {"45664f7615d96904",
                                            "bf48b15682a969bd",
@@ -105,7 +110,9 @@ TEST(SimulationIdentityContract, AuthorityRulesChangeAdmissionInBothRegionModes)
                                            "76ed4b4f10779f45",
                                            "55226f4e073e8f0c",
                                            "c77b015c7d1db61a",
-                                           "817f21186553d7c7"}) {
+                                           "817f21186553d7c7",
+                                           "85ad75eb0241b724",
+                                           "150e44861315f399"}) {
             SCOPED_TRACE(::testing::Message() << regions << ',' << previous);
             ASSERT_NE(identity, previous);
             ExpectPreviousAuthorityRulesRefused(identity, previous);

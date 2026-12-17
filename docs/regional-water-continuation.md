@@ -162,6 +162,14 @@ without active regions) and leaves water scheduling unchanged. Revision-19 enabl
 recordings (`817f21186553d7c7`) and revision-17 off identities
 (`55226f4e073e8f0c`) fail admission.
 
+Revision 21 (18 without active regions) adds creature tier selection, coarse steps and
+controller continuation, and leaves water scheduling unchanged. Revision-20 enabled
+recordings (`85ad75eb0241b724`) fail admission.
+
+Revision 22 (18 without active regions) adds prop container state hashing and replication,
+and leaves water scheduling unchanged. Revision-21 enabled recordings
+(`150e44861315f399`) fail admission.
+
 Revision 11 (issue #1514) replaces the regional weather producer with slow,
 spatially coherent lattice noise and gates Snow on the cold season; page bytes keep their
 format. Revision 10 (issue #1331) applies in both region modes. Crop births
@@ -205,7 +213,7 @@ sampled inputs and subsequent commands; they do not establish equivalence for
 unsaved runtime-only participants or historical environmental replay.
 
 Save encodings and disabled-water byte checks remain unchanged. Revision-pinned
-identity and replay expectations require native qualification under revision 19. Broader
+identity and replay expectations require native qualification under revision 22. Broader
 native correctness and representative-world telemetry remain separate evidence
 requirements for issue #138.
 
