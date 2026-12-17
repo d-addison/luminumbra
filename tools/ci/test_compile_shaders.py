@@ -572,7 +572,7 @@ class DualShaderTests(unittest.TestCase):
                     patch.object(shaders, "link_program", return_value="") as link_one, \
                     redirect_stdout(io.StringIO()) as output:
                 self.assertEqual(shaders.main(), 0)
-                for call, desktop_count in ((compile_one, 108), (link_one, 71)):
+                for call, desktop_count in ((compile_one, 110), (link_one, 72)):
                     self.assertEqual([c.kwargs["target"] for c in call.call_args_list if "target" in c.kwargs], targets)
                     self.assertEqual(call.call_count, len(targets) + (desktop_count if target == "dual" else 0))
                 self.assertIn("dual_compute for vulkan1.3", output.getvalue())
