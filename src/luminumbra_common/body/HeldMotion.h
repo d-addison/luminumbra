@@ -139,6 +139,11 @@ struct CarryInputs {
     std::span<const SweepCandidate> obstacles;
     BodyLoad load{}; // other equipment and inventory only
     std::function<bool(const BodyKey&, const BodyState&)> settle;
+    // Optional handling constraints and end-pose response, both in scratch.
+    std::function<SweepFault(const DecideInput&, const CarryObject*, BipedModules&)> handling{};
+    std::function<SweepFault(
+        BodyState&, HandState&, const CarryObject*, const CandidateSet&, CustodyTrace&)>
+        response{};
 };
 
 // The host owns the backing records. These operations only touch scratch

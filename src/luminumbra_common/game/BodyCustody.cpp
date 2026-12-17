@@ -306,14 +306,24 @@ struct Transaction {
             c.hands.AdvanceCharge();
             c.hands.obstruction = 0;
         }
-        const auto fault = Modules(c).Decide(input, state, decision);
+        auto modules = Modules(c);
+        if (in.handling) {
+            if (auto f = in.handling(input, c.item, modules); f != SweepFault::None)
+                return f;
+        }
+        const auto fault = modules.Decide(input, state, decision);
         c.trace.mass_g = decision.mass_g;
         return fault;
     }
 
-    SweepFault Occupied(const Carrier& c, CandidateSet& set, WorkBudget& budget) const {
+    SweepFault Occupied(const Carrier& c,
+                        CandidateSet& set,
+                        WorkBudget& budget,
+                        bool include_owner = true) const {
         for (auto index : registry.SortedIndices()) {
             const auto& other = carriers[index];
+            if (!include_owner && other.trace.owner == c.trace.owner)
+                continue;
             auto volumes = other.shapes;
             // Only the transferring item disappears from this gather.
             // The carrier's own posture still occupies space.
@@ -443,6 +453,16 @@ struct Transaction {
             if (fault != SweepFault::None)
                 return fault;
             c.shapes = shapes;
+        }
+        if (in.response) {
+            auto occupied = scene;
+            if (c.item) {
+                if (auto f = Occupied(c, occupied, c.trace.budget, false); f != SweepFault::None)
+                    return f;
+            }
+            if (auto f = in.response(state, c.hands, c.item, occupied, c.trace);
+                f != SweepFault::None)
+                return f;
         }
         return BodyHands::Write(in.profile, c.hands, state) ? SweepFault::None
                                                             : SweepFault::BadShape;

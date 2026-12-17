@@ -664,6 +664,24 @@ hook checks placement against the resolved roster and other cargo before
 sampling end poses. A successful tick publishes the graph, body slices,
 ground changes and transfer events together. Live hosts leave the hook unset.
 
+The isolated A6.2 fixture selects `game::StepItemAim` around the same
+custody transaction. A catalogue item binds a grip, a sight socket and
+integer tuning to the resolved profile. The `ads` feature stores 55 bytes
+in schema 1, including the exact transition phase, eased fraction, lag,
+retained kick, last event, sight offset, constrained direction and assist
+selection and correction. The fixture uses a 2 kg reference mass and a
+synthetic impulse of 1° pitch and seeded ±0.25° yaw. The game confirms
+a newly started `handling.use` by its edge sequence on that tick. Repeated
+confirmations consume one response. A blocked grip or sight path suppresses
+the response, and refusal discards the entire tick including the RNG advance.
+
+The optional `aim_assist` feature requires server and mode permission and
+owner opt-in. Milsim and free-look disable it. The resolved
+`assist_max_ppm` scales the correction limit. Prediction and authority use
+the same integer solver and frozen target points. Both camera modes ease
+to the published sight while the action ray starts at the settled grip.
+The third-person boom and visual head pose remain presentation-only.
+
 ### A single melee clock
 
 `Ready → Windup → Release → Recovery → Ready` owns an action ID, elapsed
