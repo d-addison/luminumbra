@@ -39,6 +39,29 @@ class PrefabContracts(unittest.TestCase):
                 self.assertEqual(selector["texCoord"], 1)
                 self.assertNotIn("extensions", selector)
 
+    def test_kit_glass_emission_is_pinned_to_the_prefab_material(self):
+        document, binary = fixture()
+        glass = document["materials"][1]
+        glass.update(name="glass_blue", alphaMode="BLEND", doubleSided=False,
+                     emissiveFactor=[.25, .5, 1])
+        glass["extras"]["luminumbra_emission"] = {"intensity": 3}
+        plan = PrefabPlan(encode_glb(document, binary), "fixture.prefab")
+        material = plan.materials["fixture.leaf"]
+        self.assertEqual(material["alpha_mode"], "BLEND")
+        self.assertEqual(material["emissive"], [.25, .5, 1])
+        self.assertEqual(material["emission"], {"schema": "luminumbra.emission.v1", "intensity": 3})
+        self.assertNotIn("emission", plan.materials["fixture.paint"])
+        del glass["emissiveFactor"]
+        with self.assertRaises(Refusal):
+            PrefabPlan(encode_glb(document, binary), "fixture.prefab")
+        glass["emissiveTexture"] = glass["pbrMetallicRoughness"]["baseColorTexture"]
+        textured = PrefabPlan(encode_glb(document, binary), "fixture.prefab")
+        self.assertEqual(textured.materials["fixture.leaf"]["emissive"], [1, 1, 1])
+        for invalid in ({"intensity": 9}, {"intensity": True}, {"intensity": 3, "other": 1}, None):
+            glass["extras"]["luminumbra_emission"] = invalid
+            with self.assertRaises(Refusal):
+                PrefabPlan(encode_glb(document, binary), "fixture.prefab")
+
     def test_refuses_ambiguous_or_unfaithful_authored_content(self):
         def bad_uv(d):
             d["materials"][1]["normalTexture"]["extensions"]["KHR_texture_transform"]["offset"]=[.5,0]
