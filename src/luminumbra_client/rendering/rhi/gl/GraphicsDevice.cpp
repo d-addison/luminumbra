@@ -540,6 +540,12 @@ private:
             return false;
         return Gl::draw_scene(command, std::span(bindings).first(command.textures.size()));
     }
+    bool draw_glass(const GlassAccum& command) override {
+        return Gl::draw_glass(command);
+    }
+    bool resolve_glass(const GlassResolve& command) override {
+        return Gl::resolve_glass(command);
+    }
     bool draw_ui(const UiDraw& d) override {
         using Gl::Resources;
         const auto vao = Resources::name(d.resources, d.geometry);

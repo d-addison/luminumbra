@@ -13,6 +13,8 @@ struct TextureBinding {
     unsigned unit = 0;
 };
 bool draw_scene(const SceneDraw&, std::span<const TextureBinding>);
+bool draw_glass(const GlassAccum&);
+bool resolve_glass(const GlassResolve&);
 
 struct MeshNames {
     u32 vao, vbo, ebo;
@@ -41,6 +43,10 @@ public:
     static TargetHandle
     import_target(RenderResourceRegistry& registry, std::string_view name, u32 object) {
         return registry.m_imports->borrow<ResourceKind::Target>(name, object);
+    }
+    static DepthHandle
+    import_depth(RenderResourceRegistry& registry, std::string_view name, u32 object) {
+        return registry.m_imports->borrow<ResourceKind::DepthAttachment>(name, object);
     }
     static GeometryHandle
     import_geometry(RenderResourceRegistry& registry, std::string_view name, u32 object) {

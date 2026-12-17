@@ -3438,8 +3438,8 @@ class FrameAttributionWiring(unittest.TestCase):
         self.assertLess(accum.index("if (ctx.frozen_replay) return; "),
                         accum.index("build_shaders(input.root_path);"))
         self.assertLess(accum.index("build_shaders(input.root_path);"),
-                        accum.index("create_targets(ctx)"))
-        self.assertEqual(glass_src.count("create_targets(ctx)"), 1)  # the single first-frame use
+                        accum.index("create_targets(ctx, scene)"))
+        self.assertEqual(glass_src.count("create_targets(ctx, scene)"), 1)  # the single first-frame use
         lighting_src = read(CLIENT / "rendering/passes/LightingPass.cpp")
         self.assertEqual(lighting_src.count('"res/shaders/lightning_overlay.vert"'), 1)
         prewarm = compact(block(lighting_src, "bool LightingPass::prewarm_lightning_overlay("))
@@ -6732,7 +6732,14 @@ class LaterDiagnosticSubmissionWiring(unittest.TestCase):
         self.assertLess(pair.index(resources[1]), pair.index(resources[2]))
         self.assertLess(pair.index(resources[3]), pair.index(resources[4]))
         glass = read(CLIENT / "rendering/passes/GlassOitPass.h")
-        targets = re.search(r"return (.*?);", block(glass, "bool has_targets() const")).group(1)
+        self.assertEqual(compact(block(glass, "bool has_targets() const")),
+                         "return static_cast<bool>(m_targets.handle());")
+        adapter = read(CLIENT / "rendering/rhi/gl/GlassDraw.cpp")
+        publish = block(adapter, "bool GlassTargets::create(")
+        guard = "if (!storage->create_targets(depth, offered) || !storage->ready())"
+        self.assertIn("return false;", block(publish, guard))
+        self.assertLess(publish.index(guard), publish.index("handle_ = glass_targets().insert("))
+        targets = re.search(r"return (.*?);", block(adapter, "bool ready() const")).group(1)
         for values in itertools.product((0, 1), repeat=3):
             self.assertEqual(cpp_expression(targets, **dict(zip(
                 ("m_fbo", "m_accum_tex", "m_reveal_tex"), values))), all(values))
@@ -6806,7 +6813,7 @@ class LaterDiagnosticSubmissionWiring(unittest.TestCase):
                       "void GlassOitPass::execute_accum(")
         self.assertIn("return;", block(glass, "if (!input.glass_items || input.glass_items->empty()"))
         self.assertLess(glass.index("if (!input.glass_items || input.glass_items->empty()"),
-                        glass.index("diagnostic_attachment.emplace("))
+                        glass.index("graphics().draw_glass("))
 
     def test_plant_and_decal_keep_shipping_shaders_when_disabled(self):
         import hashlib
@@ -7599,9 +7606,9 @@ class PassCallerStateContract(unittest.TestCase):
         lighting = block(pipeline, "void RenderPipeline::execute_stage_lighting(")
         self.assertLess(lighting.index("glEnable(GL_CULL_FACE)"),
                         lighting.index("m_lighting_pass->execute("))
-        for name in ("Water", "GlassOit"):
-            source = read(CLIENT / f"rendering/passes/{name}Pass.cpp")
-            self.assertIn("glEnable(GL_CULL_FACE)", source)
+        self.assertIn("glEnable(GL_CULL_FACE)", read(CLIENT / "rendering/passes/WaterPass.cpp"))
+        glass = read(CLIENT / "rendering/rhi/gl/GlassDraw.cpp")
+        self.assertIn("glEnable(GL_CULL_FACE)", block(glass, "bool Gl::draw_glass("))
         for name in ("Ssao", "Froxel"):
             source = read(CLIENT / f"rendering/passes/{name}Pass.cpp")
             self.assertNotIn("glDisable(GL_DEPTH_TEST)", source)
@@ -7623,8 +7630,7 @@ class PassCallerStateContract(unittest.TestCase):
         skybox = read(CLIENT / "rendering/passes/SkyboxPass.cpp")
         overlays = skybox[skybox.index("void SkyboxPass::execute_weather_overlay("):]
         self.assertNotIn("GL_CULL_FACE", overlays)
-        resolve = block(read(CLIENT / "rendering/passes/GlassOitPass.cpp"),
-                        "void GlassOitPass::execute_resolve(")
+        resolve = block(glass, "bool Gl::resolve_glass(")
         self.assertNotIn("GL_CULL_FACE", resolve)
         gbuffer = read(CLIENT / "rendering/passes/GBufferPass.cpp")
         for entry in ("geometry_pass_chunks(", "geometry_pass_skinned_meshes("):
@@ -7637,8 +7643,9 @@ class PassCallerStateContract(unittest.TestCase):
         self.assertIn("const GLboolean cull_was = glIsEnabled(GL_CULL_FACE)", waterfall)
         self.assertIn("if (cull_was) glEnable(GL_CULL_FACE); else glDisable(GL_CULL_FACE);", waterfall)
         for name, entry in (("Water", "WaterDrawStats WaterPass::execute("),
-                            ("GlassOit", "void GlassOitPass::execute_accum(")):
-            execute = block(read(CLIENT / f"rendering/passes/{name}Pass.cpp"), entry)
+                            ("GlassOit", "bool Gl::draw_glass(")):
+            execute = block(glass if name == "GlassOit" else
+                            read(CLIENT / f"rendering/passes/{name}Pass.cpp"), entry)
             if name == "Water":
                 # The first capture branch refuses an unavailable shader and restores its own
                 # state before returning; it is pinned separately below.
@@ -7824,16 +7831,16 @@ class PassCallerStateContract(unittest.TestCase):
 
 class GlassRevealTargetWiring(unittest.TestCase):
     def test_donor_target_is_queried_and_validated_before_attachment(self):
-        source = read(CLIENT / "rendering/passes/GlassOitPass.cpp")
-        create = compact(block(source, "bool GlassOitPass::create_targets("))
-        self.assertIn("glGetTextureParameteriv(m_borrowed_reveal_tex, GL_TEXTURE_TARGET, &donor.target)",
+        source = read(CLIENT / "rendering/rhi/gl/GlassDraw.cpp")
+        create = compact(block(source, "bool GlassStorage::create_targets("))
+        self.assertIn("glGetTextureParameteriv(offered, GL_TEXTURE_TARGET, &donor.target)",
                       create)
-        self.assertIn("GlassRevealDonorMismatch(donor,", create)
-        self.assertLess(create.index("GlassRevealDonorMismatch(donor,"),
+        self.assertIn("GlassRevealDonorMismatch( donor,", create)
+        self.assertLess(create.index("GlassRevealDonorMismatch( donor,"),
                         create.index("glFramebufferTexture2D("))
         refusal = block(source, "if (const char* mismatch = GlassRevealDonorMismatch(")
         self.assertIn("m_reveal_borrowed = false;", refusal)
-        self.assertIn('m_reveal_tex = m_reveal_borrowed ? m_borrowed_reveal_tex : '
+        self.assertIn('m_reveal_tex = m_reveal_borrowed ? offered : '
                       'make_target(GL_R16F, "oit.reveal");', create)
         queries = block(source, "if (donor.target == GL_TEXTURE_2D)")
         for parameter in ("GL_TEXTURE_WIDTH", "GL_TEXTURE_HEIGHT", "GL_TEXTURE_INTERNAL_FORMAT",
@@ -7841,8 +7848,8 @@ class GlassRevealTargetWiring(unittest.TestCase):
             self.assertIn(parameter, queries)
 
     def test_incomplete_borrowed_attachment_retries_private_once(self):
-        source = read(CLIENT / "rendering/passes/GlassOitPass.cpp")
-        create = block(source, "bool GlassOitPass::create_targets(")
+        source = read(CLIENT / "rendering/rhi/gl/GlassDraw.cpp")
+        create = block(source, "bool GlassStorage::create_targets(")
         self.assertIn("RetryGlassRevealAttachment(m_reveal_borrowed, complete)", create)
         retry = compact(block(create, "if (RetryGlassRevealAttachment("))
         self.assertIn("m_reveal_borrowed = false;", retry)
@@ -7862,7 +7869,7 @@ class GlassRevealTargetWiring(unittest.TestCase):
         for statement in ("glBindFramebuffer(GL_FRAMEBUFFER, 0);",
                           "glDeleteFramebuffers(1, &m_fbo);", "m_fbo = 0;", "return false;"):
             self.assertIn(statement, failure)
-        destroy = block(source, "void GlassOitPass::destroy_targets(")
+        destroy = block(source, "~GlassStorage(")
         self.assertIn("if (m_reveal_tex && !m_reveal_borrowed)", destroy)
 
 
@@ -7870,17 +7877,11 @@ class GlassUniformLocationWiring(unittest.TestCase):
     def test_pane_loops_resolve_the_drawing_program_before_uploads(self):
         pane_loop = "for (const GlassPaneItem& pane : *input.glass_items)"
         for name, entry, cache, cache_argument, local_cache, shader, names, locations, indices, count, resets in (
-                ("GlassOit", "void GlassOitPass::execute_accum(", "m_pane_locations",
-                 "draw_shader == m_accum_shader.get() ? m_pane_locations : diagnostic_pane_locations",
-                 "PassUniformLocations<3> diagnostic_pane_locations;",
-                 "draw_shader", "kPaneUniformNames", "pane_loc",
-                 ("kPaneModel", "kPaneTint", "kPaneThickness"), 3,
-                 ("build_accum_shader", "destroy")),
                 ("Shadow", "ShadowPass::execute(", "m_tint_locations",
                  "m_tint_locations", None,
                  "m_tint_shader", "kTintUniformNames", "tint_loc",
                  ("kTintModel", "kTintColor", "kTintThickness"), 4,
-                 ("init_shader", "reset_shader"))):
+                 ("init_shader", "reset_shader")),):
             with self.subTest(pass_name=name):
                 source = read(CLIENT / f"rendering/passes/{name}Pass.cpp")
                 header = read(CLIENT / f"rendering/passes/{name}Pass.h")
@@ -7911,13 +7912,36 @@ class GlassUniformLocationWiring(unittest.TestCase):
                 for reset in resets:
                     self.assertIn(f"{cache}.Reset();", block(source, f"void {name}Pass::{reset}("))
 
-        glass = block(read(CLIENT / "rendering/passes/GlassOitPass.cpp"),
-                      "void GlassOitPass::execute_accum(")
-        self.assertIn("ResolvePassUniformLocations(", glass)
-        self.assertLess(glass.index("draw_shader = capture->variant(draw_shader, false)"),
-                        glass.index("ResolvePassUniformLocations("))
-        self.assertLess(glass.index("draw_shader->use();"),
-                        glass.index("ResolvePassUniformLocations("))
+    def test_glass_resolves_the_selected_generation_once_before_the_pane_loop(self):
+        adapter = read(CLIENT / "rendering/rhi/gl/GlassDraw.cpp")
+        draw = compact(block(adapter, "bool Gl::draw_glass("))
+        loop = "for (const GlassPaneItem& pane : draw.panes)"
+        self.assertLess(draw.index("capture->variant(draw.diagnostic_source, false)->handle()"),
+                        draw.index("bind_program(program);"))
+        self.assertLess(draw.index("bind_program(program);"), draw.index("pane_locations("))
+        self.assertLess(draw.index("GlassPaneBindings diagnostic_pane_locations;"),
+                        draw.index("pane_locations("))
+        self.assertIn("pane_locations( program == draw.program ? draw.bindings : "
+                      "diagnostic_pane_locations, program)", draw)
+        self.assertEqual(draw.count("pane_locations("), 1)
+        self.assertLess(draw.index("pane_locations("), draw.index(loop))
+        self.assertIn('"u_model", "u_tint", "u_thickness"', adapter)
+        cache = block(adapter, "const auto& pane_locations(")
+        refresh = block(cache, "if (cache.program != program)")
+        self.assertIn("Gl::program_name(program)", refresh)
+        self.assertIn("glGetUniformLocation(name, kPaneUniformNames[i])", refresh)
+        self.assertIn("cache.program = program;", refresh)
+        panes = block(draw, loop)
+        self.assertNotIn("set_uniform(", panes)
+        self.assertNotIn("glGetUniformLocation", panes)
+        for call in ("glUniformMatrix4fv(pane_loc[kPaneModel], 1, GL_FALSE, &pane.model[0][0]);",
+                     "glUniform3fv(pane_loc[kPaneTint], 1, &pane.tint[0]);",
+                     "glUniform1f(pane_loc[kPaneThickness], pane.thickness);"):
+            self.assertIn(call, panes)
+        source = read(CLIENT / "rendering/passes/GlassOitPass.cpp")
+        self.assertIn(".bindings = m_pane_locations", block(source, "void GlassOitPass::execute_accum("))
+        for reset in ("build_accum_shader", "destroy"):
+            self.assertIn("m_pane_locations = {};", block(source, f"void GlassOitPass::{reset}("))
 
     def test_tint_resolves_once_before_cascades_and_keeps_clear_only_frames_query_free(self):
         source = read(CLIENT / "rendering/passes/ShadowPass.cpp")
@@ -8122,6 +8146,7 @@ class ScenarioGeometryMaskWiringTests(unittest.TestCase):
         sites = 0
         for path in sorted((CLIENT / "rendering/passes").glob("*.cpp")):
             sites += read(path).count("capture->variant(")
+        sites += read(CLIENT / "rendering/rhi/gl/GlassDraw.cpp").count("capture->variant(")
         # Each call site is one distinct producer variant at most, so the combined producer set
         # always fits under the bounded budget.
         self.assertEqual(sites, 12)
