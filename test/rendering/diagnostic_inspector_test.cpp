@@ -741,7 +741,7 @@ TEST_F(DiagnosticInspectorFrameGl, UnsafeVariantAndWriterFallbacksRefusePartialS
             // The existing identity variant plus the zero-id variants below exhaust the bounded
             // budget. Every key is distinct, so none is served from the cache.
             std::vector<std::vector<std::string>> feedbacks{{}};
-            const std::vector<std::string> names{"vQuadUV", "vViewDir", "vWorldPos", "vViewPos"};
+            const std::vector<std::string> names{"vQuadUV", "vViewDir", "vPrevClip", "vViewPos"};
             for (const auto& first : names) {
                 feedbacks.push_back({first});
             }
@@ -766,7 +766,7 @@ TEST_F(DiagnosticInspectorFrameGl, UnsafeVariantAndWriterFallbacksRefusePartialS
             // A cache hit remains valid at capacity, but one more distinct program refuses.
             EXPECT_NE(capture->variant(&original, false, {}, true), &original);
             EXPECT_EQ(
-                capture->variant(&original, false, {"vWorldPos", "vViewPos", "vViewDir"}, true),
+                capture->variant(&original, false, {"vPrevClip", "vViewPos", "vViewDir"}, true),
                 &original);
         } else if (refusal == 7) {
             auto* zero = capture->variant(&original, false, {}, true);

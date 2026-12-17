@@ -12,7 +12,6 @@
 #include "luminumbra_common/components/ForagingComponents.h"
 #include "luminumbra_common/components/LightingComponents.h"
 #include "luminumbra_common/core/DeterministicRng.h"
-#include "luminumbra_common/core/IntegerPrimitives.h"
 #include "luminumbra_common/foliage/SpeciesRegistry.h"
 #include "luminumbra_common/systems/FarmingSystem.h"
 #include "luminumbra_common/systems/PlantGrowthSystem.h"
@@ -98,107 +97,6 @@ void BakeProcgenPlants(ProcgenPlantState& state,
                               1ull;
     pp->set_plants(verts, indices, sig);
     pp->set_enabled(true);
-}
-
-// Plant unification: composite the DECORATION-tier scatter (state.treeVerts cache, rebuilt by
-// BakeProcgenPlants when the scatter changes) with the SIM-tier PlantTag plants (each at its live
-// PlantGrowthComponent stage) into the single PlantProcgenPass. This is the ONE unified plant
-// RENDER; the SIM stays split — only PlantTag entities tick/persist/hash, the vast scatter is
-// render-only. So a player-planted/promoted plant ADDS to the forest rather than replacing it.
-// Sig-gated on (scatter revision + the sim roster's ids/stages) so a settled frame is a no-op. Pure
-// visual-only: reads sim truth, never writes back into the sim / world_hash.
-std::size_t RebakeAllPlants(ProcgenPlantState& state,
-                            Luminumbra::Rendering::PlantProcgenPass* pp,
-                            const entt::registry& reg,
-                            const glm::vec3& sunDir,
-                            float season) {
-    if (!pp)
-        return 0;
-    namespace C = Luminumbra::Components;
-    auto view = reg.view<const C::PlantTag,
-                         const C::PlantGenomeComponent,
-                         const C::PlantGrowthComponent,
-                         const C::TransformComponent>();
-    std::vector<entt::entity> ents(view.begin(), view.end());
-    std::sort(ents.begin(), ents.end());
-
-    // Cheap change key: scatter revision + each sim plant's (id, stage). Skip rebuild+upload when
-    // unchanged (the common settled frame).
-    std::uint64_t sig = Core::kFnv1a64HistoricalBasis ^ (state.scatterRevision * 1099511628211ull);
-    for (const entt::entity e : ents) {
-        const auto& gg = view.get<const C::PlantGrowthComponent>(e);
-        sig = (sig ^ ((static_cast<std::uint64_t>(entt::to_integral(e)) << 8) ^
-                      static_cast<std::uint64_t>(gg.stage))) *
-              1099511628211ull;
-    }
-    sig |= 1ull;
-    if (sig == state.lastCombinedPlantSig)
-        return ents.size();
-    state.lastCombinedPlantSig = sig;
-
-    const int kFruiting = static_cast<int>(C::PlantStage::Fruiting);
-    luminumbra::foliage::PlantEnvDir env;
-    env.sun_dir = sunDir;
-    env.phototropism = 0.5f;
-    using G = C::PlantGene;
-
-    // Base = the cached decoration scatter (already excludes promoted/suppressed instances).
-    std::vector<Luminumbra::Rendering::PlantProcgenPass::Vertex> verts = state.treeVerts;
-    std::vector<std::uint32_t> indices = state.treeIndices;
-    for (const entt::entity e : ents) {
-        const auto& genome = view.get<const C::PlantGenomeComponent>(e);
-        const auto& g = view.get<const C::PlantGrowthComponent>(e);
-        const auto& tf = view.get<const C::TransformComponent>(e);
-        const std::uint8_t stage =
-            static_cast<std::uint8_t>(std::clamp<int>(static_cast<int>(g.stage), 0, kFruiting));
-        const float growF =
-            0.16f + 0.84f * std::clamp(static_cast<float>(stage) / static_cast<float>(kFruiting),
-                                       0.0f,
-                                       1.0f);
-
-        const luminumbra::foliage::PlantStructure ps =
-            luminumbra::foliage::GeneratePlant(genome, stage, env);
-        const luminumbra::foliage::ProcMesh pm = luminumbra::foliage::TessellatePlant(ps);
-
-        // Deterministic per-plant yaw + scale from the entity id / genome (visual variety only).
-        const std::uint32_t eid = static_cast<std::uint32_t>(entt::to_integral(e));
-        const float yaw = (static_cast<float>((eid * 2654435761u) >> 8) / 16777216.0f) * 6.2831853f;
-        const glm::mat3 rot = glm::mat3_cast(glm::angleAxis(yaw, glm::vec3(0.0f, 1.0f, 0.0f)));
-        const float sc = (0.6f + 1.8f * genome.gene(G::MaxScale)) * growF;
-        const glm::vec3 worldPos(tf.position.x, tf.position.y, tf.position.z);
-
-        const std::size_t leafVertStart = pm.vertices.size() >= ps.leaves.size() * 4u
-                                              ? pm.vertices.size() - ps.leaves.size() * 4u
-                                              : pm.vertices.size();
-        const float hueVar = genome.gene(G::LeafDensity);
-        const float valVar = genome.gene(G::Hardiness);
-        const glm::vec3 summerLeaf(
-            0.09f + 0.10f * hueVar, 0.32f + 0.22f * valVar, 0.07f + 0.05f * hueVar);
-        const glm::vec3 autumnLeaf(0.42f + 0.10f * hueVar, 0.20f + 0.10f * valVar, 0.05f);
-        const glm::vec3 leafColor =
-            glm::mix(summerLeaf, autumnLeaf, std::clamp(season, 0.0f, 1.0f));
-        const glm::vec3 barkColor(0.16f + 0.06f * valVar, 0.10f, 0.06f);
-        const std::uint32_t baseVert = static_cast<std::uint32_t>(verts.size());
-        for (std::size_t vi = 0; vi < pm.vertices.size(); ++vi) {
-            const luminumbra::foliage::ProcVertex& src = pm.vertices[vi];
-            Luminumbra::Rendering::PlantProcgenPass::Vertex v;
-            v.pos = rot * (src.pos * sc) + worldPos;
-            v.normal = glm::normalize(rot * src.normal);
-            const bool isLeaf = vi >= leafVertStart;
-            v.uv = glm::vec2(isLeaf ? 1.0f : 0.0f, src.uv.y);
-            v.color = isLeaf ? leafColor : barkColor;
-            verts.push_back(v);
-        }
-        for (const std::uint32_t idx : pm.indices)
-            indices.push_back(baseVert + idx);
-    }
-    if (verts.empty()) {
-        pp->set_enabled(false);
-        return ents.size();
-    }
-    pp->set_plants(verts, indices, sig);
-    pp->set_enabled(true);
-    return ents.size();
 }
 
 // Plant unification — PROMOTION: turn the decoration-tier scatter plant nearest `aim` (within

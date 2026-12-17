@@ -1,0 +1,214 @@
+# Atlas parts library
+
+The Blender producer's kits, part libraries and lore are game content. They
+belong to [luminumbra-game](https://github.com/d-addison/luminumbra-game), a
+prop kit that covers every game asset, and ship as its versioned releases. The
+engine keeps only this admission, fetch and verification tooling, the synthetic
+`atlas-fixture-v1` kit and the reviewed pins, so it builds and runs with game
+content absent ([boundary](engine-game-boundary.md)). Kits cross as exported
+manifests and GLBs only; the generator stays with the private producer.
+Published kits use the MIT licence. The [content plan](plans/world-content-layers.md)
+defines the Atlas join and exporter qualification. Admission is a build and
+test operation with no startup, simulation or save dependency.
+
+## Stored inputs
+
+Each version has a distinct key such as `atlas-v1.0.0`. Its manifest still
+uses `kit_id` of `atlas` to match `data/common/atlas_content.json`.
+
+| Path | Reviewed contents |
+| --- | --- |
+| `parts-library/manifests/<key>.json` | Exact LF bytes of the closed `luminumbra.asset_kit.v1` manifest |
+| `parts-library/manifests/<key>.sound.json` | Optional producer bindings with a separate `part_sound` byte size and SHA-256 in `parts-library/pins.json` |
+| `parts-library/bundles.json` | Per-key luminumbra-game release URL ending in `/releases/download/parts-<key>/<key>.zip`, byte size and SHA-256 |
+| `parts-library/pins.json` | Independent `world_content_sha256` and a `members` map of relative names to byte sizes and SHA-256 values |
+
+A ZIP contains only `manifest.json` and its GLBs, including nested producer
+paths. Omit directory entries. Both the ZIP and the sum of member sizes must
+fit the existing 512 MiB asset limit. Keep payloads out of Git and Git LFS.
+The unpublished `atlas-fixture-v1` uses the same URL convention on the
+engine repository; `parts_library.py` refuses any other host for either kind.
+Its local source is generated from `test/fixtures/world_content/` without
+network access.
+
+## Part sounds
+
+Keep the sound file beside the reviewed manifest, outside the ZIP and the
+world content digest. A key without sound metadata omits both the file and
+its pin. The `luminumbra.part_sound.v1` schema in
+`docs/schemas/part-sound.v1.schema.json` uses the kit's `kit_id` and integer
+material and acoustic versions. Both versions are currently 1. Supply one
+binding per kit `sound_id`, shared across the part's visual levels. Surfaces
+use `contact` and scatter uses `rustle`. The `event` must name a spatial event
+with recording metadata in `data/audio/sfx_main.bank.json`. Several sound IDs
+can share one event. The fixture uses existing footsteps and forest ambience
+as stand-ins. Missing optional recordings leave the site silent.
+
+After admission, callers pass the resolved binding, a stable site ID, visual
+level, position and dynamic wetness to `IAudioManager::PlayPart`. A live site
+keeps its handle and playback cursor across levels. Wetness damps gain
+independently of optical roughness. Rustles loop on the ambient bus and
+receive the current biome and weather response. Stop the handle when the
+site leaves. Spatial playback admits up to 1,024 logical sources and connects
+up to 64 to the stereo mix. Contacts, footsteps, warnings and events take
+priority, then lower site IDs win ties. Other spatial calls use their handle
+as the ID. A displaced loop can resume when capacity returns.
+
+## Living plant variants
+
+The pinned `atlas-fixture-v1` shares `near.glb` and `far.glb` across scatter
+parts. Both describe distance levels. Blender still needs to supply **18
+silhouettes**, one grazed, one recovering and one healthy variant for each
+of the six species below. Keep the root fixed across bands and preserve a
+visible harvest cue on mature plants even when fully grazed. Reuse a single
+patch rustle across bands and distance levels.
+
+| Species | Fixture tint and rustle source |
+| --- | --- |
+| `frostberry` | `heath` |
+| `maize` | `reed` |
+| `moonpetal` | `flower` |
+| `oak` | `fern` |
+| `sungourd` | `scrub` |
+| `wheat` | `tuft` |
+
+Until those variants arrive, the client uses procedural stand-ins from
+`plant_visual` in `data/common/foliage/scatter_set.json`. Each
+`luminumbra.plant_visual.v1` row names a species and a cover profile.
+Its three scale factors apply to the plant's current growth stage. Standing
+biomass below 25% selects grazed, 25% to below 75% selects recovering, and
+75% or more selects healthy. Set `plant_visual.enabled` to `false` before
+world entry to compare against the original stage alone. Plants without
+grazing state always use their original stage. The renderer reconstructs
+the band from saved biomass where persistent plant identities are enabled.
+
+## Fetch and test
+
+From the checkout with a configured release tree, run
+
+```sh
+python3 -B tools/assets/parts_library.py fetch atlas-fixture-v1
+python3 -B tools/assets/parts_library.py fetch atlas-fixture-v1 --offline
+cmake --build --preset release --target world_content_kit_test --parallel 2
+ctest --preset release -R '^WorldContentKit' --no-tests=error --output-on-failure
+```
+
+Omit the key to fetch every pinned kit. The tool checks `--cache` (default
+`.asset-cache/`) for `<sha256>.zip`, then the read-only
+`$LUMINUMBRA_DEPS_CACHE/parts-library/` if configured. A miss with `--offline`
+fails unless an explicit `--archive` supplies the ZIP. Each hit is verified.
+Extraction stages under `--root` (default `build/parts-library/`) and publishes
+`<key>/<sha256>/` only after the exact inventory and hashes pass.
+
+CTest runs the bundle controls and admits every kit. It validates each distinct
+GLB with `tools/blender/validate_glb.py`, calls `LoadWorldContentKit` with the
+shipping Atlas table, bindings and reviewed pin, then reads back the mesh and
+any clips produced by `asset_processor`. No Blender installation is required.
+For each pinned sound file, the checker joins the candidate to the shipping
+bank and runs `PartAudio.*` against those bindings. The suite uses temporary
+mono PCM and the null device at 48 kHz with 480 frames per callback. It
+checks both ears on the first mix, LOD continuity, wetness, biome response,
+overload in both submission orders, complete allocation-free callbacks,
+missing clips and replay hashes with playback disabled.
+
+## Canopy qualification {#parts-canopy}
+
+A tree uses a separate `luminumbra.canopy.v1` document and a reviewed SHA-256
+of its exact bytes. The example is `test/fixtures/world_content/canopy.json`.
+Keep this extension outside the closed kit ZIP. The content owner supplies
+the pin, the admitted Atlas kit and its sound table to `Canopy::Compile`,
+then passes the result to `RenderPipeline::set_canopy` before startup.
+A binding covers one species and replaces geometry under the existing trunk,
+branches and leaves placement and material keys. The default tree pack stays
+active until a replacement is supplied.
+
+For each delivery the producer supplies the following inputs.
+
+- Provide leaf-preserving GLBs for each role at levels 0 through 2 with
+  common coordinates, root at local Y zero, compatible UVs, opacity and
+  materials, and the corresponding proxy geometry. Validate the GLBs under
+  the static profile and process each into `<role stem>_<level>.lmesh`.
+  Record full-tree triangle counts and maximum deviation in metres.
+  The mesh digest covers each role's vertex bytes followed by its 32-bit
+  indices in trunk, branches, leaves order. Lum measures the indices again.
+  The caps are 12,000, 6,000 and 2,000 triangles, followed by a single quad.
+- Supply switch distances in metres, wind strength and a displacement
+  bound. At 1080 rows and a 60° vertical field of view, multiply deviation
+  by 540 times the square root of three and divide by switch distance.
+  Allow at most two pixels, including the wind bound at the static quad.
+- Supply `views.alpha` and its digest. Pack one unsigned byte per texel,
+  lower-left row first, at the specified square grid and tile resolution.
+  Use the full-sphere directions in `OctaImpostor.h`, a common orthographic
+  square of side twice the given radius, and the declared centre. Each
+  mesh bake must match every corresponding reference silhouette at IoU
+  0.90 or higher. Lum also checks adjacent masks in both directions for
+  overlap and projected displacement. Only the level 0 bake is retained.
+- Supply a tree rustle recording, its bank event and the matching pinned
+  part sound binding. One site keeps the same loop through all four levels.
+
+The pinned Atlas kit supplies a fern rustle binding and two generic test
+meshes. The canopy fixture borrows the binding, synthesizes PCM and builds
+an asymmetric tree and independent ray-cast masks locally. Its switches at
+28, 48 and 80 metres apply only to the fixture. Lum submits the nearer
+mesh levels first, then one cropped quad per far tree. Position and UV
+use the same crop, with a texel of filter margin. Run
+`world_content_kit_test` for admission and playback and `canopy_render_test`
+on software GL for bake, wind, history and submission checks. The latter
+renders 16,000 trees from ground, aerial and oblique poses at 256 × 256.
+It compares fragment shader invocations with the existing selector on the
+same assets where pipeline statistics are available. Repeat qualification
+with production inputs before enabling a replacement.
+
+## Publish a production version
+
+1. Qualify the producer profile under #2246. Review the Atlas surface and
+   scatter joins, sound IDs, LOD paths and individual byte hashes. Published
+   parts use the repository's MIT licence (owner decision, 2026-12-15). Each
+   part's producer record must name MIT and list any third-party input; a part
+   with an input that MIT cannot cover is not published. Keep licence fields
+   outside the closed v1 schema.
+2. Stage exactly `manifest.json` and the GLBs in `build/producer/`. Use a new
+   key for each delivery. From the repository root, package the bytes and
+   copy the reviewed manifest.
+
+   ```sh
+   key=atlas-v1.0.0
+   tool=tools/assets/parts_library.py
+   python3 -B "$tool" pack build/producer "build/$key.zip"
+   cp build/producer/manifest.json "parts-library/manifests/$key.json"
+   ```
+
+3. Follow the fixture entries. In `bundles.json` substitute the key in both
+   URL positions and record the ZIP size and SHA-256 printed by `pack`.
+   In `pins.json` transcribe the independently reviewed member measurements
+   and world content digest. For sound deliveries, also copy the producer
+   sound file and record its independently reviewed `part_sound` pin.
+   The world content digest covers compact key-sorted UTF-8 JSON
+   of `[atlas.schema, ordered_rows, bindings, approved_manifest]` with rows
+   `[id, name, surface, vegetation.scatter]` in file order. Never take expected
+   pins from the incoming manifest, failure output or CI. Admit the exact ZIP
+   locally, even if the cache already holds a copy.
+
+   ```sh
+   python3 -B "$tool" admit "$key" --offline --archive "build/$key.zip" \
+     --checker build/release/bin/world_content_kit_test \
+     --processor build/release/bin/asset_processor
+   ```
+
+4. The orchestrator sets `revision` to the approved luminumbra-game commit
+   SHA and puts the licence and attribution in `build/release-notes.md`.
+   Publish the tested bytes as a luminumbra-game release, check the public
+   download with an empty cache, then land all reviewed metadata changes
+   in this repository together.
+
+   ```sh
+   gh release create "parts-$key" "build/$key.zip" -R d-addison/luminumbra-game \
+     --target "$revision" \
+     --latest=false --title "$key" --notes-file build/release-notes.md
+   check=$(mktemp -d build/check.XXXXXX)
+   LUMINUMBRA_DEPS_CACHE= python3 -B "$tool" fetch "$key" --cache "$check" --root "$check/tree"
+   ctest --preset release -R '^WorldContentKit' --no-tests=error --output-on-failure
+   ```
+
+Retain earlier releases and their matching metadata for rollback. Never
+overwrite a published asset or refresh pins automatically.

@@ -5673,9 +5673,17 @@ class TreeImpostorCoverageWiringTest(unittest.TestCase):
         for marker in ("ImpostorBakeResult BakeTreeImpostorAtlas(",
                        "ImpostorAtlasTextures BakeTreeImpostorAtlasToTextures("):
             consumer = block(source, marker)
-            self.assertIn("RenderAtlas(rootDir, rp, grid)", consumer)
+            # Both consumers render through the validating RenderAtlas with the
+            # pipeline's own tree materials.
+            self.assertIn("RenderAtlas(rootDir, TreeMaterials(rp), grid)", consumer)
             self.assertIn("if (!ra.ok)", consumer)
             self.assertNotIn("glGetTexImage", consumer)
+        materials = block(source, "TreeBakeMaterials TreeMaterials(const RenderPipeline& rp)")
+        self.assertIn("rp.static_model_tex(Canopy::Key(i))", materials)
+        canopy = block(source, "ImpostorAtlasTextures BakeCanopyAtlas(")
+        self.assertIn("RenderAtlas({}, materials, tree.grid, &tree, level)", canopy)
+        self.assertLess(canopy.index("if (!atlas.ok)"), canopy.index("out.ok = true;"))
+        self.assertNotIn("glGetTexImage", canopy)
         runtime = block(source, "ImpostorAtlasTextures BakeTreeImpostorAtlasToTextures(")
         self.assertLess(runtime.index("out.alpha_coverage = ra.alpha_coverage;"),
                         runtime.index("if (!ra.ok)"))
@@ -5698,7 +5706,16 @@ class TreeImpostorCoverageWiringTest(unittest.TestCase):
         self.assertIn("const bool impostorsOn = input.tree_impostor_enabled;", draw)
         self.assertIn("if (impostorsOn && authoredTree && lod == 3 && cp.impostorTree)", draw)
         self.assertIn("if (cp.impostorTree && !authoredTree) { lod = std::min(lod, 2); }", draw)
-        self.assertIn("AuthoredTreeLodConfig(impostorsOn)", draw)
+        # Authored-tree LOD selection goes through tree_level, which keeps the
+        # refusal: without a usable atlas both the legacy config and a bound
+        # canopy clamp to mesh levels.
+        self.assertIn("int lod = tree_level(cp, dist, impostorsOn);", draw)
+        level = compact(block(read(CLIENT / "rendering/passes/GBufferPass.cpp"),
+                              "int GBufferPass::tree_level("))
+        self.assertIn("return m_canopy->select(distance, prop.maxScale, atlas);", level)
+        self.assertIn("AuthoredTreeLodConfig(atlas)", level)
+        canopy = compact(block(read(CLIENT / "rendering/Canopy.h"), "int select("))
+        self.assertIn("return atlas ? level : std::min(level, 2);", canopy)
         self.assertIn("if (impostorsOn && !impostorInstances.empty())", draw)
         lod = read(CLIENT / "rendering/TreeLod.h")
         self.assertIn("impostors ? 65.0f : std::numeric_limits<float>::infinity()", lod)

@@ -97,6 +97,18 @@ void PlantDraw::destroy_buffers() {
     count_ = 0;
 }
 
+std::vector<PlantVertex> PlantDraw::read_vertex_store() const {
+    if (!storage_ || !storage_->vertices.name)
+        return {};
+    std::vector<PlantVertex> mesh(static_cast<std::size_t>(storage_->vertices.capacity) /
+                                  sizeof(PlantVertex));
+    glGetNamedBufferSubData(storage_->vertices.name,
+                            0,
+                            static_cast<GLsizeiptr>(mesh.size() * sizeof(PlantVertex)),
+                            mesh.data());
+    return mesh;
+}
+
 void PlantDraw::set_plants(std::span<const PlantVertex> vertices,
                            std::span<const u32> indices,
                            u64 signature) {

@@ -1,0 +1,22 @@
+{
+  "schema": "luminumbra.part_sound.v1",
+  "kit_id": "atlas",
+  "material_version": 1,
+  "acoustic_version": 1,
+  "bindings": [
+    {"sound_id": "sound_stone", "acoustic_class": "contact", "event": "footstep_stone"},
+    {"sound_id": "sound_soil", "acoustic_class": "contact", "event": "footstep_soil"},
+    {"sound_id": "sound_turf", "acoustic_class": "contact", "event": "footstep_grass"},
+    {"sound_id": "sound_sand", "acoustic_class": "contact", "event": "footstep_sand"},
+    {"sound_id": "sound_deepslate", "acoustic_class": "contact", "event": "footstep_stone"},
+    {"sound_id": "sound_lichen", "acoustic_class": "rustle", "event": "ambient_forest"},
+    {"sound_id": "sound_cactus", "acoustic_class": "rustle", "event": "ambient_forest"},
+    {"sound_id": "sound_scrub", "acoustic_class": "rustle", "event": "ambient_forest"},
+    {"sound_id": "sound_reed", "acoustic_class": "rustle", "event": "ambient_forest"},
+    {"sound_id": "sound_fern", "acoustic_class": "rustle", "event": "ambient_forest"},
+    {"sound_id": "sound_moss", "acoustic_class": "rustle", "event": "ambient_forest"},
+    {"sound_id": "sound_heath", "acoustic_class": "rustle", "event": "ambient_forest"},
+    {"sound_id": "sound_flower", "acoustic_class": "rustle", "event": "ambient_forest"},
+    {"sound_id": "sound_tuft", "acoustic_class": "rustle", "event": "ambient_forest"}
+  ]
+}

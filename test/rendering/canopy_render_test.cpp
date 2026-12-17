@@ -1,0 +1,408 @@
+#include "canopy_fixture.h"
+#include "core/DeterministicMath.h"
+#include "foliage_rebuild_fixture.h"
+#include "luminumbra_client/core/IsolationConfig.h"
+#include "luminumbra_common/components/CoreComponents.h"
+#include "rendering/Camera.h"
+#include "rendering/FarLodSystem.h"
+#include "rendering/ImpostorBake.h"
+#include "rendering/RenderResourceRegistry.h"
+#include "rendering/Shader.h"
+#include "rendering/passes/GBufferPass.h"
+
+#include <iostream>
+
+namespace CanopyTest {
+namespace {
+using namespace Luminumbra::Rendering;
+using CanopyRender = FoliageTest::FoliageRebuildTest;
+constexpr int side = 256;
+
+struct Counts {
+    std::size_t draws = 0, triangles = 0, parts = 0, quads = 0;
+    GLuint64 fragments = 0;
+};
+
+// Forward the real instanced calls, including any splits or duplicate submissions.
+struct Capture {
+    PFNGLDRAWELEMENTSINSTANCEDPROC elements = glDrawElementsInstanced;
+    PFNGLDRAWARRAYSINSTANCEDPROC arrays = glDrawArraysInstanced;
+    Counts counts;
+    static inline Capture* active = nullptr;
+
+    static void APIENTRY
+    Elements(GLenum mode, GLsizei n, GLenum type, const void* indices, GLsizei instances) {
+        auto& c = active->counts;
+        EXPECT_EQ(mode, GLenum{GL_TRIANGLES});
+        ++c.draws;
+        c.parts += static_cast<std::size_t>(instances);
+        c.triangles += static_cast<std::size_t>(n / 3) * static_cast<std::size_t>(instances);
+        active->elements(mode, n, type, indices, instances);
+    }
+    static void APIENTRY Arrays(GLenum mode, GLint first, GLsizei n, GLsizei instances) {
+        auto& c = active->counts;
+        EXPECT_EQ(mode, GLenum{GL_TRIANGLE_STRIP});
+        EXPECT_EQ(n, 4);
+        ++c.draws;
+        c.quads += static_cast<std::size_t>(instances);
+        c.triangles += static_cast<std::size_t>(n - 2) * static_cast<std::size_t>(instances);
+        active->arrays(mode, first, n, instances);
+    }
+    Capture() {
+        active = this;
+        glad_glDrawElementsInstanced = Elements;
+        glad_glDrawArraysInstanced = Arrays;
+    }
+    ~Capture() {
+        glad_glDrawElementsInstanced = elements;
+        glad_glDrawArraysInstanced = arrays;
+        active = nullptr;
+    }
+};
+
+struct Stand {
+    std::shared_ptr<const Canopy> tree = std::make_shared<const Canopy>(Load());
+    entt::registry entities;
+    SubmittedLiveTerrain terrain;
+    RenderResourceRegistry resources;
+    GBufferPass pass;
+    TreeBakeMaterials materials;
+    ImpostorAtlasTextures atlas;
+    GBufferPassInput input;
+    Luminumbra::Client::ScenarioHarness::IsolationConfig isolation;
+    glm::vec4 planes[6];
+    RenderContext ctx;
+    GLuint lut = 0;
+    Stand() {
+        glCreateTextures(GL_TEXTURE_2D_ARRAY, 1, &materials.albedo);
+        glTextureStorage3D(materials.albedo, 1, GL_RGBA8, 1, 1, 1);
+        const std::array<unsigned char, 4> white{255, 255, 255, 255};
+        glClearTexImage(materials.albedo, 0, GL_RGBA, GL_UNSIGNED_BYTE, white.data());
+        materials.normal = materials.surface = materials.albedo;
+        materials.parts.fill({.albedoLayer = 0,
+                              .normalLayer = 0,
+                              .surfaceLayer = 0,
+                              .alphaTest = true,
+                              .doubleSided = true});
+        atlas = BakeCanopyAtlas(*tree, materials);
+    }
+    void init(bool bound = true) {
+        pass.init_geometry_shader(root);
+        pass.init_instanced_static_mesh(root);
+        pass.init_skinned_mesh(root);
+        pass.init_gbuffer(resources, side, side);
+        glCreateTextures(GL_TEXTURE_2D, 1, &lut);
+        glTextureStorage2D(lut, 1, GL_RGBA8, 1, 1);
+        glClearTexImage(lut, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+        ctx.material_lut = TextureHandle{lut};
+        ctx.registry = &resources;
+        ctx.screen_width = ctx.screen_height = side;
+        std::fill_n(planes, 6, glm::vec4(0, 0, 0, 1));
+        ctx.frustum_planes = planes;
+        ctx.isolation = &isolation;
+        input.root_path = root;
+        input.submit_terrain_chunks = [](const glm::vec4(&)[6]) {
+            return TerrainSubmitStats{};
+        };
+        input.submit_ladder = [](const FarWorldPrepareDraw&) {
+            return FarWorldSubmitStats{};
+        };
+        input.static_model_tex = [this](const std::string&) {
+            return &materials.parts[0];
+        };
+        input.static_model_texture_array = materials.albedo;
+        input.static_model_normal_array = materials.normal;
+        input.static_model_surface_array = materials.surface;
+        input.tree_impostor_enabled = true;
+        input.tree_impostor_albedo = atlas.albedoTex;
+        input.tree_impostor_normal = atlas.normalTex;
+        input.tree_impostor_grid = atlas.grid;
+        input.tree_impostor_center = tree->center;
+        input.tree_impostor_radius = atlas.radius;
+        input.resident_live_terrain = &terrain;
+        if (bound)
+            pass.bind_canopy(tree);
+        else
+            for (std::size_t i = 0; i < 3; ++i)
+                for (std::size_t j = 0; j < 3; ++j)
+                    pass.register_cached_mesh(LodMeshPath(Canopy::Key(j), static_cast<int>(i)),
+                                              MeshLoader::Adopt(tree->meshes[i][j]));
+    }
+    void plant(glm::vec3 position, bool duplicate = false) {
+        using namespace Luminumbra::Components;
+        terrain.add_origin(position);
+        for (std::size_t role = 0; role < (duplicate ? 4u : 3u); ++role) {
+            const auto id = entities.create();
+            entities.emplace<TransformComponent>(id).position = position;
+            entities.emplace<StaticMeshComponent>(id).meshPath =
+                Canopy::Key(std::min(role, std::size_t{2}));
+        }
+    }
+    Counts draw(Camera& camera, bool query = false) {
+        ctx.camera = &camera;
+        glClipControl(GL_LOWER_LEFT, GL_ZERO_TO_ONE);
+        glViewport(0, 0, side, side);
+        Capture capture;
+        GLuint handle = 0;
+        if (query) {
+            glGenQueries(1, &handle);
+            glBeginQuery(GL_FRAGMENT_SHADER_INVOCATIONS, handle);
+        }
+        const auto stats = pass.execute_external(ctx, entities, input);
+        EXPECT_EQ(stats.invalid_program_refusals, 0u);
+        if (query) {
+            glEndQuery(GL_FRAGMENT_SHADER_INVOCATIONS);
+            glGetQueryObjectui64v(handle, GL_QUERY_RESULT, &capture.counts.fragments);
+            glDeleteQueries(1, &handle);
+        }
+        EXPECT_EQ(glGetError(), GLenum{GL_NO_ERROR});
+        return capture.counts;
+    }
+    ~Stand() {
+        if (lut) {
+            pass.destroy_gbuffer(resources);
+            pass.destroy_instanced_static_mesh();
+            pass.destroy_skinned_mesh();
+        }
+        glDeleteTextures(1, &lut);
+        glDeleteTextures(1, &materials.albedo);
+        glDeleteTextures(1, &atlas.albedoTex);
+        glDeleteTextures(1, &atlas.normalTex);
+    }
+};
+
+TEST_F(CanopyRender, BakeChecksEveryLevelAgainstIndependentViews) {
+    Stand stand;
+    ASSERT_TRUE(stand.atlas.drawable()) << stand.atlas.error;
+    EXPECT_GE(stand.atlas.min_iou, .90);
+    EXPECT_LE(stand.atlas.max_switch_pixels, 2.);
+    std::cout << "Minimum per-view IoU " << stand.atlas.min_iou << " maximum switch px "
+              << stand.atlas.max_switch_pixels << '\n';
+    const auto tile = static_cast<std::size_t>(stand.tree->grid.tileResolution);
+    const auto width = tile * static_cast<std::size_t>(stand.atlas.grid);
+    const auto pixels = [&](GLuint texture) {
+        std::vector<std::uint8_t> rgba(width * width * 4);
+        glGetTextureImage(
+            texture, 0, GL_RGBA, GL_UNSIGNED_BYTE, static_cast<GLsizei>(rgba.size()), rgba.data());
+        return rgba;
+    };
+    const auto retained = pixels(stand.atlas.albedoTex);
+    const auto repeat = BakeCanopyAtlas(*stand.tree, stand.materials);
+    ASSERT_TRUE(repeat.drawable()) << repeat.error;
+    EXPECT_EQ(pixels(repeat.albedoTex), retained);
+    glDeleteTextures(1, &repeat.albedoTex);
+    glDeleteTextures(1, &repeat.normalTex);
+    const auto extent = stand.tree->quadExtent;
+    EXPECT_LT(extent.x, 1);
+    for (std::size_t i = 0; i < width * width; ++i) {
+        if (retained[i * 4 + 3] == 0)
+            continue;
+        const auto edge = [tile](std::size_t coordinate) {
+            const float size = static_cast<float>(tile);
+            return std::abs((2.f * static_cast<float>(coordinate % tile) + 1) / size - 1) +
+                   1 / size;
+        };
+        ASSERT_LE(edge(i % width), extent.x);
+        ASSERT_LE(edge(i / width), extent.y);
+    }
+    auto damaged = *stand.tree;
+    for (auto& v : damaged.meshes[1][2].vertices)
+        v.pos.x += .45f;
+    const auto bad = BakeCanopyAtlas(damaged, stand.materials);
+    EXPECT_FALSE(bad.drawable());
+    EXPECT_NE(bad.error.find("silhouette"), std::string::npos) << bad.error;
+}
+
+TEST_F(CanopyRender, OneQuadPerTransformAndCameraHistory) {
+    Stand stand;
+    ASSERT_TRUE(stand.atlas.drawable()) << stand.atlas.error;
+    stand.init();
+    stand.plant({}, true);
+    Camera camera({0, 2, 100}, {0, 1, 0}, -90, 0);
+    const auto motion = [&] {
+        const auto counts = stand.draw(camera);
+        EXPECT_EQ(counts.parts, 0u);
+        EXPECT_EQ(counts.quads, 1u);
+        EXPECT_EQ(counts.triangles, 2u);
+        std::vector<float> values(side * side * 2);
+        glGetTextureImage(stand.pass.gbuffer().motion_vector_texture,
+                          0,
+                          GL_RG,
+                          GL_FLOAT,
+                          static_cast<GLsizei>(values.size() * sizeof(float)),
+                          values.data());
+        return *std::min_element(values.begin(), values.end());
+    };
+    stand.ctx.prev_view_proj = glm::mat4(0);
+    EXPECT_EQ(motion(), 0);
+    stand.ctx.prev_view_proj = glm::translate(glm::mat4(1), glm::vec3(.15f, 0, 0)) *
+                               camera.GetProjectionMatrix(side, side) * camera.GetViewMatrix();
+    EXPECT_NEAR(motion(), -.15f, .001f);
+}
+
+TEST_F(CanopyRender, RootAndHistoryMatchTheShadowCaster) {
+    const auto tree = Load();
+    GLuint vao = 0, buffer = 0;
+    glCreateVertexArrays(1, &vao);
+    glBindVertexArray(vao);
+    glCreateBuffers(1, &buffer);
+    std::array<float, 7> result{};
+    glNamedBufferData(buffer, sizeof(result), nullptr, GL_STREAM_READ);
+    glBindBufferBase(GL_TRANSFORM_FEEDBACK_BUFFER, 0, buffer);
+    const glm::mat4 identity(1);
+    for (int i = 0; i < 4; ++i)
+        glVertexAttrib4fv(static_cast<GLuint>(3 + i), &identity[i][0]);
+    glEnable(GL_RASTERIZER_DISCARD);
+    glm::vec3 tip{};
+    for (bool shadow : {false, true}) {
+        auto source =
+            Read(root / "res/shaders" / (shadow ? "shadow_map.vert" : "instanced_mesh.vert"));
+        if (shadow)
+            source.insert(source.find('\n') + 1, "#define LUMIN_SHADOW_CASTER 1\n");
+        const auto* text = source.c_str();
+        const auto vertex = glCreateShader(GL_VERTEX_SHADER);
+        glShaderSource(vertex, 1, &text, nullptr);
+        glCompileShader(vertex);
+        const auto program = glCreateProgram();
+        glAttachShader(program, vertex);
+        glDeleteShader(vertex);
+        const char* outputs[] = {"gl_Position", "VS_OUT.PrevWorldPos"};
+        glTransformFeedbackVaryings(program, shadow ? 1 : 2, outputs, GL_INTERLEAVED_ATTRIBS);
+        glLinkProgram(program);
+        GLint linked = GL_FALSE;
+        glGetProgramiv(program, GL_LINK_STATUS, &linked);
+        std::array<char, 512> message{};
+        glGetProgramInfoLog(program, static_cast<GLsizei>(message.size()), nullptr, message.data());
+        ASSERT_EQ(linked, GL_TRUE) << message.data();
+        glUseProgram(program);
+        for (const char* key : {"projection", "view", "u_lightSpaceMatrix"})
+            glUniformMatrix4fv(glGetUniformLocation(program, key), 1, GL_FALSE, &identity[0][0]);
+        glUniform1f(glGetUniformLocation(program, "u_windStrength"), tree.windStrength);
+        glUniform1f(glGetUniformLocation(program, "u_time"), 1);
+        glUniform1f(glGetUniformLocation(program, "u_prevTime"), 0);
+        for (float height : {0.f, 4.f}) {
+            glVertexAttrib3f(0, 0, height, 0);
+            glBeginTransformFeedback(GL_POINTS);
+            glDrawArrays(GL_POINTS, 0, 1);
+            glEndTransformFeedback();
+            glGetNamedBufferSubData(buffer, 0, sizeof(result), result.data());
+            const glm::vec3 actual(result[0], result[1], result[2]);
+            const glm::vec3 rest(0, height, 0);
+            if (!shadow) {
+                EXPECT_EQ(glm::vec3(result[4], result[5], result[6]), rest);
+            }
+            if (height == 0) {
+                EXPECT_EQ(actual, rest);
+            } else if (shadow) {
+                EXPECT_LT(glm::distance(tip, actual), 1e-6f);
+            } else {
+                tip = actual;
+                EXPECT_GT(glm::distance(tip, rest), .01f);
+                EXPECT_LE(glm::distance(tip, rest), tree.windBound);
+            }
+        }
+        glUseProgram(0);
+        glDeleteProgram(program);
+    }
+    glDisable(GL_RASTERIZER_DISCARD);
+    glDeleteBuffers(1, &buffer);
+    glDeleteVertexArrays(1, &vao);
+}
+
+TEST_F(CanopyRender, SameTreeAndSoundOnBothSidesOfEverySwitch) {
+    Stand stand;
+    ASSERT_TRUE(stand.atlas.drawable()) << stand.atlas.error;
+    stand.init();
+    stand.plant({});
+    Camera camera({0, 0, 27}, {0, 1, 0}, -90, 0);
+    Shader caster((root / "res/shaders/shadow_map.vert").string().c_str(),
+                  (root / "res/shaders/shadow_map.frag").string().c_str(),
+                  {},
+                  {"LUMIN_SHADOW_CASTER 1"});
+    ASSERT_TRUE(caster.IsValid());
+    std::uint64_t site = 0;
+    for (const float z : {27.f, 28.f, 47.f, 48.f, 79.f, 80.f, 79.f, 48.f, 47.f, 28.f, 27.f}) {
+        camera.Position.z = z;
+        const auto counts = stand.draw(camera);
+        const auto level = z < 28 ? 0u : z < 48 ? 1u : z < 80 ? 2u : 3u;
+        EXPECT_EQ(counts.triangles, stand.tree->triangles[level]);
+        EXPECT_EQ(counts.quads, level == 3 ? 1u : 0u);
+        const auto sound = stand.pass.canopy_source(camera.Position, true);
+        if (!site)
+            site = sound.site;
+        EXPECT_EQ(sound.site, site);
+        EXPECT_EQ(sound.level, level);
+        EXPECT_EQ(sound.sound, &stand.tree->sound);
+        if (z <= GBufferPass::kTreeCasterMaxDistance) {
+            stand.pass.prepare_shadow_casters(stand.ctx, stand.entities, true);
+            caster.use();
+            caster.setMat4("u_lightSpaceMatrix", glm::mat4(1));
+            glEnable(GL_RASTERIZER_DISCARD);
+            Capture capture;
+            stand.pass.draw_shadow_casters(caster,
+                                           {.camera_position = camera.Position,
+                                            .time_seconds = 1,
+                                            .cascade = 0,
+                                            .static_model_texture_array = stand.materials.albedo,
+                                            .static_model_tex = stand.input.static_model_tex});
+            glDisable(GL_RASTERIZER_DISCARD);
+            EXPECT_EQ(capture.counts.triangles, counts.triangles);
+            GLfloat wind = 0;
+            glGetUniformfv(caster.Id(), glGetUniformLocation(caster.Id(), "u_windStrength"), &wind);
+            EXPECT_FLOAT_EQ(wind, stand.tree->windStrength);
+        }
+    }
+}
+
+TEST_F(CanopyRender, SixteenThousandTreesAndPairedFill) {
+    namespace dm = Luminumbra::DeterministicMath;
+    constexpr std::size_t count = 16000;
+    const float rim = 1.6f * dm::Sqrt(static_cast<float>(count)) + 8;
+    std::array<Camera, 3> cameras{Camera({-rim, 2, 0}, {0, 1, 0}, 0, 0),
+                                  Camera({0, 240, 0}, {0, 1, 0}, 0, -89),
+                                  Camera({-rim, 92, 0}, {0, 1, 0}, 0, -24)};
+    const bool query = glfwExtensionSupported("GL_ARB_pipeline_statistics_query") == GLFW_TRUE;
+    std::array<GLuint64, 3> baseline{};
+    std::vector<glm::vec3> positions;
+    for (std::size_t i = 0; i < count; ++i) {
+        const float angle = static_cast<float>(i) * 2.39996323f;
+        const float radius = 1.6f * dm::Sqrt(static_cast<float>(i));
+        positions.emplace_back(radius * dm::Cos(angle), 0, radius * dm::Sin(angle));
+    }
+    for (bool bound : {false, true}) {
+        Stand stand;
+        ASSERT_TRUE(stand.atlas.drawable()) << stand.atlas.error;
+        stand.init(bound);
+        for (const auto& p : positions)
+            stand.plant(p);
+        for (std::size_t pose = 0; pose < cameras.size(); ++pose) {
+            const auto c = stand.draw(cameras[pose], query);
+            std::size_t quads = 0, triangles = 0;
+            const auto lod = bound ? stand.tree->lod : AuthoredTreeLodConfig(true);
+            for (const auto& p : positions) {
+                const auto level = static_cast<std::size_t>(
+                    SelectTreeLod(glm::distance(cameras[pose].Position, p), lod));
+                quads += level == 3;
+                triangles += stand.tree->triangles[level];
+            }
+            std::cout << (bound ? "Bound " : "Legacy ") << pose << " draws " << c.draws
+                      << " triangles " << c.triangles << " quads " << c.quads << " fragments "
+                      << c.fragments << '\n';
+            EXPECT_EQ(c.quads, quads);
+            EXPECT_EQ(c.parts, (count - quads) * 3);
+            EXPECT_EQ(c.triangles, triangles);
+            EXPECT_LE(c.draws, 24u);
+            EXPECT_LE(c.triangles, 60000000u);
+            if (query) {
+                EXPECT_GT(c.fragments, 0u);
+                if (bound) {
+                    EXPECT_LE(c.fragments, baseline[pose]);
+                } else {
+                    baseline[pose] = c.fragments;
+                }
+            }
+        }
+    }
+}
+} // namespace
+} // namespace CanopyTest

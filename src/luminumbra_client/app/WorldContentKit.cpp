@@ -404,6 +404,15 @@ KitProp LoadProp(const Json& value, const KitLoadOptions& options, const Names& 
 constexpr std::string_view kSchemaV1 = "luminumbra.asset_kit.v1";
 constexpr std::string_view kSchemaV2 = "luminumbra.asset_kit.v2";
 
+void CheckVersions(const Json& document) {
+    const auto& material = document.at("material_version");
+    const auto& acoustic = document.at("acoustic_version");
+    Require(material.is_number_unsigned() && material == WorldContentKit::materialVersion,
+            "unsupported material version");
+    Require(acoustic.is_number_unsigned() && acoustic == WorldContentKit::acousticVersion,
+            "unsupported acoustic version");
+}
+
 void LoadParts(WorldContentKit& kit,
                const Json& manifest,
                const KitGlbs& glbs,
@@ -422,12 +431,7 @@ void LoadParts(WorldContentKit& kit,
     Require(v2 || manifest.at("schema") == kSchemaV1, "unsupported kit schema");
     kit.schemaVersion = v2 ? 2 : 1;
     kit.kitId = Id(manifest, "kit_id");
-    const auto& material = manifest.at("material_version");
-    const auto& acoustic = manifest.at("acoustic_version");
-    Require(material.is_number_unsigned() && material == kit.materialVersion,
-            "unsupported material version");
-    Require(acoustic.is_number_unsigned() && acoustic == kit.acousticVersion,
-            "unsupported acoustic version");
+    CheckVersions(manifest);
     if (manifest.contains("bundle")) {
         const auto& bundle = manifest.at("bundle");
         Fields(bundle, {"index", "count"});
@@ -472,6 +476,7 @@ void LoadParts(WorldContentKit& kit,
         const auto& lods = part.at("lods");
         Require(lods.is_array() && !lods.empty() && lods.size() <= 4, "invalid LOD count " + id);
         for (const auto& lod : lods) {
+            Require(!lod.contains("sound_id"), "per-LOD sound change " + id);
             Fields(lod, {"level", "glb"});
             const auto& level = lod.at("level");
             Require(level.is_number_unsigned() && level == entry.lodGlbs.size(),
@@ -634,5 +639,62 @@ WorldContentKit MergeKitBundles(std::span<const WorldContentKit> bundles) {
     Require(indices.size() == first.bundle.count && *indices.rbegin() + 1 == first.bundle.count,
             "missing bundle index");
     return merged;
+}
+
+PartSounds
+LoadPartSounds(const WorldContentKit& kit, std::string_view sidecar, std::string_view bank) try {
+    const auto document = Parse(sidecar);
+    Fields(document, {"schema", "kit_id", "material_version", "acoustic_version", "bindings"});
+    Require(document.at("schema") == "luminumbra.part_sound.v1", "unsupported part sound schema");
+    Require(document.at("kit_id") == kit.kitId, "sound kit_id mismatch");
+    CheckVersions(document);
+
+    const auto metadata = Parse(bank);
+    const auto& events = metadata.at("events");
+    Require(metadata.at("bank_id") == "sfx_main" && events.is_object(), "invalid SFX bank");
+    const auto& rows = document.at("bindings");
+    Require(rows.is_array(), "expected sound bindings");
+    // Props take their audio from the physical material, so only surface and scatter parts
+    // carry a sound_id and take part in the binding join.
+    std::map<std::string, std::string> partIds;
+    for (const auto& [id, part] : kit.parts)
+        if (part.kind != "prop")
+            partIds.emplace(part.soundId, id);
+
+    PartSounds result;
+    for (const auto& row : rows) {
+        Fields(row, {"sound_id", "acoustic_class", "event"});
+        const auto sound = Id(row, "sound_id");
+        const auto found = partIds.find(sound);
+        Require(found != partIds.end(), "orphan sound_id " + sound);
+        const auto& id = found->second;
+        const auto& part = kit.parts.at(id);
+        const auto kind = Id(row, "acoustic_class");
+        const bool contact = part.kind == "surface";
+        Require(kind == (contact ? "contact" : "rustle"), "invalid acoustic class " + id);
+        const auto key = Id(row, "event");
+        Require(events.contains(key), "orphan event " + key);
+        const auto& event = events.at(key);
+        Require(event.is_object() && event.value("is_3d", false) && !event.value("is_2d", false),
+                "non-spatial event " + key);
+        const auto& files = event.at("files");
+        Require(files.is_array() && !files.empty() &&
+                    std::all_of(files.begin(),
+                                files.end(),
+                                [](const Json& file) {
+                                    return file.is_string() &&
+                                           !file.get_ref<const std::string&>().empty();
+                                }),
+                "invalid recording metadata " + key);
+        const auto cls = contact ? AcousticClass::Contact : AcousticClass::Rustle;
+        Require(result.emplace(id, PartSound{sound, key, cls, part.lodGlbs.size()}).second,
+                "duplicate sound binding " + sound);
+    }
+    for (const auto& [id, part] : kit.parts)
+        Require(part.kind == "prop" || result.contains(id),
+                "missing sound binding " + part.soundId);
+    return result;
+} catch (const Json::exception& e) {
+    throw std::invalid_argument(e.what());
 }
 } // namespace Luminumbra::Client::App

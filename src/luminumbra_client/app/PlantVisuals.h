@@ -1,0 +1,43 @@
+#pragma once
+
+#include "rendering/passes/PlantProcgenPass.h"
+
+#include <array>
+#include <cstdint>
+#include <filesystem>
+#include <map>
+#include <string>
+#include <vector>
+
+namespace Luminumbra::Client::App {
+
+enum class BiomassBand : std::uint8_t {
+    Grazed,
+    Recovering,
+    Healthy
+};
+
+// The cover profile owns the sound across all three silhouettes. Only the
+// ground-cover patch requests playback, never the individual plant or leaf.
+struct PlantProfile {
+    std::string part;
+    std::string soundId;
+    glm::vec3 tint{0.19f, 0.34f, 0.11f};
+    std::array<float, 3> scale{0.35f, 0.65f, 1.0f};
+};
+
+struct PlantVisuals {
+    bool enabled = true;
+    std::map<std::uint16_t, PlantProfile> profiles;
+    bool load(const std::filesystem::path& scatterSet);
+
+    struct Mesh {
+        std::uint64_t signature = 0;
+        std::vector<Rendering::PlantProcgenPass::Vertex> vertices;
+        std::vector<std::uint32_t> indices;
+    };
+    std::map<std::uint64_t, Mesh> applied;
+    std::uint64_t nextId = 0;
+};
+
+} // namespace Luminumbra::Client::App

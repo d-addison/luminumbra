@@ -76,6 +76,27 @@ public:
         return m_draw.index_count();
     }
 
+    bool has_buffers() const {
+        return m_draw.has_buffers();
+    }
+    // Test inspection of the whole vertex store, including any tail beyond the current upload.
+    std::vector<Vertex> read_vertex_store() const {
+        return m_draw.read_vertex_store();
+    }
+
+    // Initial composition, live updates and nested captures share one allowance
+    // until the pipeline finishes the frame, even when the batch is empty.
+    static constexpr std::size_t kMaxChangesPerFrame = 256;
+    void begin_plant_frame() {
+        m_changes = 0;
+    }
+    bool admit_plant_change() {
+        if (m_changes >= kMaxChangesPerFrame)
+            return false;
+        ++m_changes;
+        return true;
+    }
+
     // Draws the combined plant mesh into the currently-bound G-buffer FBO. The
     // caller binds the FBO + sets the viewport (same pattern as the
     // far-field injection). No-op when disabled, no shader, or no geometry.
@@ -84,6 +105,7 @@ public:
 private:
     std::unique_ptr<Shader> m_shader;
     Rhi::PlantDraw m_draw;
+    std::size_t m_changes = 0;
     bool m_enabled = false;
 };
 
