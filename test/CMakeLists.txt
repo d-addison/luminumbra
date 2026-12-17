@@ -2353,7 +2353,6 @@ target_link_libraries(engine_version_scan_test PRIVATE
 # shared LUMIN_TREE_IMPOSTORS predicate (header-only; no GL/device).
 add_executable(client_policy_test
     client/client_policy_test.cpp
-    ../src/luminumbra_common/world/WorldClock.cpp
 )
 target_include_directories(client_policy_test PRIVATE
     ../src
@@ -2362,7 +2361,7 @@ target_include_directories(client_policy_test PRIVATE
 target_link_libraries(client_policy_test PRIVATE
     gtest_main
     glm::glm
-    nlohmann_json::nlohmann_json
+    luminumbra_common
 )
 
 # Real key callback + ownership router + developer console + PlayerController: a one-shot
