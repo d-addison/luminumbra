@@ -490,7 +490,15 @@ inline RenderGraph BuildLuminumbraFrameGraph(bool authored_static = false) {
     // native stage: it exists as a node + executor entry, never in a hand script.
     g.add({"luminance_meter", {"lighting.color"}, {"exposure.meter"}, {}, true});
     // 8 / 8b: particles then lightning composite over the lit target.
-    g.add({"particles", {"lighting.depth"}, {"lighting.color"}, {}, true});
+    g.add({"particles",
+           {"lighting.depth",
+            "gbuffer.depth",
+            "gbuffer.normal_material",
+            "gbuffer.albedo",
+            "shadow.depth_array"},
+           {"lighting.color"},
+           {},
+           true});
     g.add({"lightning_overlay", {"lighting.color", "gbuffer.depth"}, {"lighting.color"}, {}, true});
     // 9: final blit of the lit color to the swapchain (or offscreen preview target).
     g.add({"final_blit", {"lighting.color"}, {"swapchain.color"}, {}, false});

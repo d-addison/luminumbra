@@ -1,15 +1,30 @@
 #pragma once
 
 #include "../../RenderResourceRegistry.h"
+#include "../GraphicsDevice.h"
 #include "LegacyResources.h"
 #include "ResourceTable.h"
 
 namespace Luminumbra::Rendering::Rhi::Gl {
 
+struct TextureBinding {
+    u32 image = 0;
+    u32 target = 0;
+    unsigned unit = 0;
+};
+bool draw_scene(const SceneDraw&, std::span<const TextureBinding>);
+
+struct MeshNames {
+    u32 vao, vbo, ebo;
+};
+
 // Native interop for context construction and remaining direct GL users.
 // Imports are borrowed. Release them before the external owner recycles a name.
 class Resources {
 public:
+    // Read-only aliases until the final G-buffer migration.
+    static MeshNames mesh_names(GeometryHandle handle);
+
     // A UI owner can retain many simultaneous, unnamed instances of the
     // same resource. Each borrow has its own lifetime, including on resize.
     template<ResourceKind K>

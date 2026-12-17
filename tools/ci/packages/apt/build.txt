@@ -7,6 +7,7 @@ libgl1-mesa-dev
 libglu1-mesa-dev
 libwayland-dev
 libxkbcommon-dev
+mold
 ninja-build
 pkg-config
 python3-numpy

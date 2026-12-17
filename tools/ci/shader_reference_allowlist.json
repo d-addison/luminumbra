@@ -1,6 +1,13 @@
 {
   "entries": [
     {
+      "file": "config/public-asset-inventory.json",
+      "names": [
+        "test/fixtures/shaders/dual_compute.comp"
+      ],
+      "reason": "The asset inventory lists every shader in the tree; this one is the offline compiler's test fixture and never ships under res/shaders/."
+    },
+    {
       "file": "docs/development/naming.md",
       "names": [
         "enhanced_skybox.frag"

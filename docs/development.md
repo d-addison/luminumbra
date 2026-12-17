@@ -54,6 +54,16 @@ cmake --build --preset release --parallel
 ctest --preset release -LE manual --no-tests=error --output-on-failure
 ```
 
+Builds link with the toolchain's default linker (GNU ld on Linux), and Release
+builds compile Jolt with link-time optimization (Jolt's own
+`INTERPROCEDURAL_OPTIMIZATION` option, default ON), so every executable that
+links Jolt runs LTO code generation for it. To relink faster with GCC, configure
+a new build directory with `-DINTERPROCEDURAL_OPTIMIZATION=OFF
+-DCMAKE_EXE_LINKER_FLAGS=-fuse-ld=mold -DCMAKE_SHARED_LINKER_FLAGS=-fuse-ld=mold`.
+Use mold only together with Jolt LTO off: with Jolt LTO on, mold relinked slower
+than GNU ld, and lld cannot read GCC LTO objects. Without mold installed,
+CMake's compiler check fails the configure.
+
 `NetworkingRuntimeContract` exercises runtime selection and staging refusals
 with CMake scripts on all platforms. On Windows with CMake 3.21+, `NetworkingRuntimeBuildIntegration`
 (labels `ci;tools;net`, timeout 90 seconds) configures and builds a small DLL
@@ -201,6 +211,17 @@ key, with a 500 MB uncompressed save cap and one retained generation per branch.
 Those two source generations add at most 1 GB to the 4.9 GB compiler-cache total,
 leaving 3.6 GB within the unchanged 9.5 GB cleanup budget for other caches and
 protected generations. See [fast hosted validation](ci/local-checks.md).
+
+The Linux/GCC and Diligent RHI lanes configure with
+`-DINTERPROCEDURAL_OPTIMIZATION=OFF -DCMAKE_EXE_LINKER_FLAGS=-fuse-ld=mold
+-DCMAKE_SHARED_LINKER_FLAGS=-fuse-ld=mold` and install `mold` from their apt
+package lists. Linking took 14.5-19.4 minutes of those 60-minute jobs. Relinking
+all 156 executables of a local Release build (GCC 13.3, `ninja -j3`, shared
+host) took 922.8 s with GNU ld and Jolt LTO, 1737.0 s with mold and Jolt LTO,
+46.6 s with GNU ld and no Jolt LTO, and 19.6 s with mold and no Jolt LTO.
+Local builds, presets, release packaging and the Linux GCC qualification
+builder keep Jolt LTO and the default linker. `tools/ci/test_workflow_fast_linker.py`
+fails if either lane drops a flag or the package.
 
 Pushes to `devel` also start the [devel compile sentinel](ci/devel-compile.md),
 which compiles `luminumbra_common` and `common_tests` per commit, restores the

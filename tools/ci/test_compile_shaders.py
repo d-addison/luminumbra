@@ -1,6 +1,7 @@
 """Shader inventory, runtime preprocessing parity and offline compiler contracts.
 
 Pass --validator glslangValidator to exercise real valid/broken GLSL in CI.
+Pass --shader-tools BUILD/shader-tools for the pinned dual-target mutation suite.
 The default suite is hermetic: subprocess results test compiler error handling,
 while preprocessing and inventory always run on real synthetic source trees.
 """
@@ -14,6 +15,7 @@ import json
 import os
 from pathlib import Path
 import re
+import struct
 import subprocess
 import sys
 import tempfile
@@ -26,6 +28,7 @@ import ci_paths
 
 ROOT = Path(__file__).resolve().parents[2]
 VALIDATOR = None
+SHADER_TOOLS = None
 VALID = "#version 450 core\nvoid main() {}\n"
 BROKEN = "#version 450 core\nvoid main() { this is deliberately invalid GLSL; }\n"
 
@@ -39,6 +42,7 @@ def fixture_data(variants=None, with_comp=False, **overrides):
     """A one-program manifest around fixture.vert and fixture.frag."""
     data = {
         "schema": shaders.MANIFEST_SCHEMA,
+        "desktop": {"targets": ["desktop"], "entry": "main"},
         "stage_files": {"vert": ["fixture.vert"], "frag": ["fixture.frag"], "comp": [], "geom": []},
         "includes": [], "include_edges": {}, "exceptions": [], "wrapper_tail": "",
         "variants": variants or {},
@@ -79,6 +83,7 @@ class ShaderInventoryTests(unittest.TestCase):
         self.assertEqual({name for name in shaders.variant_files(manifest, "ids") if name.endswith(".frag")},
                          {name for name, text in sources.items() if "#ifdef LUMIN_DIAG_IDS" in text})
         for unit in units:
+            self.assertEqual(len(unit.source.locations), len(shaders.lines(unit.source.text)), unit.name)
             self.assertEqual(unit.source.text.splitlines()[0], "#version 450 core")
             self.assertNotIn('#include "', unit.source.text if unit.stage != "comp" else "")
             if unit.variant:
@@ -292,8 +297,8 @@ class ShaderCompilerTests(unittest.TestCase):
     def test_include_diagnostics_map_to_original_file_and_line_after_define_injection(self):
         source = shaders.expand_source("main.frag", {"main.frag": '#version 450 core\n#include "a.glsl"\n',
                                                    "a.glsl": "\nbroken;\n"}, set())
-        unit = shaders.Unit("main.frag", "frag", shaders.LADDER_DEFINES,
-                            shaders.Source(shaders.inject_defines(source.text, shaders.LADDER_DEFINES), source.locations))
+        defines, source = shaders.apply_variant("main.frag", "frag", source, shaders.MANIFEST.variants["ladder"], "")
+        unit = shaders.Unit("main.frag", "frag", defines, source)
         result = subprocess.CompletedProcess([], 2, "ERROR: 0:3: bad syntax\nERROR: 0:0: unknown\n")
         with patch.object(shaders.subprocess, "run", return_value=result):
             with self.assertRaisesRegex(shaders.ShaderError, "a.glsl:2: error: bad syntax") as caught:
@@ -343,6 +348,416 @@ class ShaderCompilerTests(unittest.TestCase):
         self.assertIn("${CMAKE_SOURCE_DIR}/tools/ci/test_compile_shaders.py", cmake)
 
 
+class DualShaderTests(unittest.TestCase):
+    """The same faults run against T1 with --shader-tools, or simulated tool diagnostics offline."""
+
+    def setUp(self):
+        if SHADER_TOOLS:
+            self.tools = shaders.host_tools(SHADER_TOOLS)
+        else:
+            self.tools = shaders.HostTools("glslangValidator", "spirv-val", ("compiler", "validator", "reflector"))
+            runner = patch.object(shaders.subprocess, "run", side_effect=self.tool_result)
+            runner.start()
+            self.addCleanup(runner.stop)
+        self.validated = []
+        self.compute_inputs = []
+        self.cross_calls = 0
+
+    def tool_result(self, command, **kwargs):
+        # Hermetic path checks the command, the prepared text and each separate
+        # output. Real-tool runs do not install this stub.
+        if command[0] == "spirv-val":
+            self.assertEqual(command[1:], ["--target-env", "vulkan1.3", "-"])
+            self.validated.append(kwargs["input"])
+            if kwargs["input"][:4] == bytes(4):
+                return subprocess.CompletedProcess(command, 1, b"error: line 0: Invalid SPIR-V magic number.\n")
+            return subprocess.CompletedProcess(command, 0, b"")
+        if command[0] == "spirv-cross":
+            self.cross_calls += 1
+            self.cross_path = Path(command[1])
+            self.assertEqual(command[2:], ["--reflect"])
+            self.assertEqual(self.cross_path.read_bytes(), self.validated[-1])
+            stage = self.cross_path.stem
+            doc = {"entryPoints": [{"name": "main", "mode": stage}]}
+            if stage == "comp":
+                doc["types"] = {"_7": {"name": "Values", "members": [
+                    {"name": "values", "type": "uint", "array": [0], "offset": 0, "array_stride": 4}]}}
+                doc["ssbos"] = [{"name": "Values", "type": "_7", "set": 1, "binding": 0, "block_size": 0}]
+            else:
+                shade = {"name": "shade", "type": "vec3", "location": 2}
+                if stage == "vert":
+                    doc["outputs"] = [shade]
+                else:
+                    doc.update(inputs=[shade], outputs=[{"name": "pixel", "type": "vec4", "location": 0}])
+            return subprocess.CompletedProcess(command, 0, json.dumps(doc))
+        self.assertEqual(command[0], "glslangValidator")
+        vulkan = "-V" in command
+        if vulkan:
+            self.assertEqual(command[1:6], ["-V", "--target-env", "vulkan1.3", "-e", "main"])
+        else:
+            self.assertEqual(command[1], "-d")
+        if "-l" in command:
+            paths = [Path(name) for name in command[command.index("-l") + 1:]]
+            stages = [p.suffix[1:] for p in paths]
+            if stages == ["comp"]:
+                self.compute_inputs.append(paths[0].read_bytes())
+            if any("in vec4 shade" in p.read_text(encoding="utf-8") for p in paths):
+                return subprocess.CompletedProcess(command, 3, "ERROR: Linking vertex and fragment stages: Types must match:\n"
+                                                    '    vertex stage: " vec3 shade"\n    fragment stage: " vec4 shade"\n')
+        else:
+            stages = [command[command.index("-S") + 1]]
+            text = kwargs["input"]
+            if "#define 123" in text:
+                return subprocess.CompletedProcess(command, 2, "ERROR: 0:2: '#define' : must be followed by macro name\n")
+            if stages == ["comp"]:
+                self.compute_inputs.append(text.encode())
+            if "BROKEN_CONSTANT" in text:
+                return subprocess.CompletedProcess(command, 2, "ERROR: stdin:11: 'BROKEN_CONSTANT' : undeclared identifier\n")
+        if vulkan:
+            for stage in stages:
+                payload = b"\x03\x02#\x07" + bytes(16)
+                if stage in ("vert", "frag"):
+                    # OpVariable and OpDecorate instructions for the pair's locations and Flat.
+                    payload += struct.pack("<11I", 4 << 16 | 59, 1, 2, 1 if stage == "frag" else 3,
+                                           4 << 16 | 71, 2, 30, 2, 3 << 16 | 71, 2, 14)
+                    if stage == "frag":
+                        payload += struct.pack("<8I", 4 << 16 | 59, 3, 4, 3, 4 << 16 | 71, 4, 30, 0)
+                (Path(kwargs["cwd"]) / (stage + ".spv")).write_bytes(payload)
+        return subprocess.CompletedProcess(command, 0, "")
+
+    def graphics(self, broken=False):
+        units = []
+        for stage, declaration, body in (
+                ("vert", "flat out vec3 shade", "shade = vec3(1); gl_Position = vec4(0);"),
+                ("frag", "flat in vec4 shade" if broken else "flat in vec3 shade",
+                 "pixel = shade;" if broken else "pixel = vec4(shade, 1);")):
+            name = "pair." + stage
+            output = "layout(location=0) out vec4 pixel;\n" if stage == "frag" else ""
+            source = shaders.expand_source(name, {
+                name: '#version 450 core\n#include "included.glsl"\n' + output + "void main() { " + body + " }\n",
+                "included.glsl": "\nlayout(location=2) " + declaration + ";\n",
+            }, set())
+            units.append(shaders.Unit(name, stage, (), source))
+        return shaders.Program("pair", tuple(units), targets=("desktop", "vulkan"), layout_id="pair.v1")
+
+    def test_reflect_validated_module(self):
+        import reflect_shader as abi
+
+        program = shaders.dual_fixture()
+        unit = program.units[0]
+        module = shaders.compile_unit(unit, self.tools, target="vulkan", program=program)
+        layout = abi.reflect_program(program, (module,), self.tools)
+        self.assertEqual((layout["program"], layout["variant"], layout["stages"]),
+                         ("dual_compute", "dual_compute", ["comp"]))
+        self.assertEqual(layout["resources"], [
+            {"name": "Values", "kind": "storage_block", "set": 1, "binding": 0, "stages": ["comp"],
+             "count": 1, "access": "read_write", "block_size": 0,
+             "members": [{"name": "values", "type": "uint", "offset": 0, "count": 0,
+                          "array_stride": 4, "matrix_stride": 0, "major": "none"}]}])
+        expected = copy.deepcopy(layout)
+        block = expected["resources"][0]
+        block.update(gl_slot=3, default_bytes=[], required=True, reason="")
+        block["members"][0].update(required=True, reason="")
+        abi.validate_layout(layout, expected)
+        broken = dataclasses.replace(module, payload=bytes(4) + module.payload[4:])
+        with self.assertRaisesRegex(shaders.ShaderError, "word 0"):
+            abi.reflect_program(program, (broken,), self.tools)
+        with self.assertRaisesRegex(shaders.ShaderError, "artifact"):
+            abi.reflect_program(program, (dataclasses.replace(module, key=dataclasses.replace(
+                module.key, layout_id="other")),), self.tools)
+        if not SHADER_TOOLS:
+            self.assertEqual(self.cross_calls, 1)
+            self.assertFalse(self.cross_path.exists())
+
+    def test_interstage_reflection(self):
+        import reflect_shader as abi
+
+        program = self.graphics()
+        modules = shaders.link_program(program, self.tools, target="vulkan")
+        layout = abi.reflect_program(program, modules, self.tools)
+        self.assertEqual([(item["stage"], item["name"], item["location"], item["interpolation"])
+                          for item in layout["io"]],
+                         [("vert", "shade", 2, "flat"), ("frag", "shade", 2, "flat"),
+                          ("frag", "pixel", 0, "smooth")])
+        expected = copy.deepcopy(layout)
+        for item in expected["io"]:
+            item.update(required=True, reason="")
+        abi.validate_layout(layout, expected)
+        for field, value in (("type", "vec4"), ("interpolation", "smooth"), ("count", 2), ("location", 1)):
+            with self.subTest(field=field), self.assertRaisesRegex(shaders.ShaderError, "frag.*shade"):
+                bad = copy.deepcopy(layout)
+                bad["io"][1][field] = value
+                abi.check_interfaces(bad)
+
+    def test_dual_targets_and_source_map(self):
+        program = shaders.dual_fixture()
+        unit, = program.units
+        self.assertEqual((program.targets, unit.stage, unit.entry, program.layout_id),
+                         (("desktop", "vulkan"), "comp", "main", "dual_compute.v1"))
+        self.assertEqual(unit.defines, ("FIXTURE_SCALE 2u", "FIXTURE_BIAS 3u"))
+        text = unit.source.text.replace("\r\n", "\n")
+        self.assertIn("#define FIXTURE_SCALE 2u\n#define FIXTURE_BIAS 3u\n#line 2\n", text)
+        self.assertIn("layout(std430, set = 1, binding = 0)", text)
+        self.assertIn("layout(std430, binding = 0)", text)
+        for target in program.targets:
+            with self.subTest(target=target, case="compute"):
+                artifact = shaders.compile_unit(unit, self.tools, target=target, program=program)
+                linked = shaders.link_program(program, self.tools, target=target)
+                if target == "vulkan":
+                    self.assertEqual(artifact.payload[:4], b"\x03\x02#\x07")
+                    self.assertEqual(len(linked), 1)
+                    self.assertEqual(artifact.payload, linked[0].payload)
+                    self.assertNotEqual(artifact.key, linked[0].key)
+            with self.subTest(target=target, case="interface"):
+                good = self.graphics()
+                shaders.link_program(good, self.tools, target=target)
+                bad = self.graphics(broken=True)
+                for stage in bad.units:
+                    shaders.compile_unit(stage, self.tools, target=target, program=bad)
+                with self.assertRaisesRegex(shaders.ShaderError, "program pair.*link failed") as caught:
+                    shaders.link_program(bad, self.tools, target=target)
+                for detail in ("Types must match", "included.glsl:2: vert out flat vec3 shade at location 2",
+                               "included.glsl:2: frag in flat vec4 shade at location 2"):
+                    self.assertIn(detail, str(caught.exception))
+            with self.subTest(target=target, case="macro"):
+                fixture = dataclasses.replace(shaders.MANIFEST.dual_fixture, defines=("123 2u", unit.defines[1]))
+                bad = shaders.dual_fixture(dataclasses.replace(shaders.MANIFEST, dual_fixture=fixture))
+                message = r"shader_programs.json \[dual_compute defines\]:1: error: '#define'"
+                with self.assertRaisesRegex(shaders.ShaderError, message):
+                    shaders.compile_unit(bad.units[0], self.tools, target=target, program=bad)
+            with self.subTest(target=target, case="generated constant"):
+                constants = "config_constants.gen.glsl"
+                # Only mutate a copy. A macro expansion is diagnosed at its use.
+                generated = shaders.read_source(ROOT / "res/shaders" / constants)
+                generated = generated.replace("LUMIN_MOONLIGHT_STRENGTH 0.0", "LUMIN_MOONLIGHT_STRENGTH BROKEN_CONSTANT")
+                source = shaders.expand_source("fixture.frag", {
+                    "fixture.frag": '#version 450 core\n#include "config_constants.gen.glsl"\n'
+                                    "layout(location=0) out float color;\nvoid main(){ color = LUMIN_MOONLIGHT_STRENGTH; }\n",
+                    constants: generated}, set())
+                defines, source = shaders.apply_variant("fixture.frag", "frag", source, shaders.MANIFEST.variants["ids"], "")
+                bad = shaders.Unit("fixture.frag", "frag", defines, source, "ids")
+                variant = shaders.Program("constant", (bad,), "ids", program.targets, "constant.v1")
+                with self.assertRaisesRegex(shaders.ShaderError, "fixture.frag:4: error: .*BROKEN_CONSTANT") as caught:
+                    shaders.compile_unit(bad, self.tools, target=target, program=variant)
+                self.assertIn("config_constants.gen.glsl:5: definition of LUMIN_MOONLIGHT_STRENGTH", str(caught.exception))
+        if not SHADER_TOOLS:
+            self.assertEqual(self.compute_inputs, [unit.source.text.encode()] * 4)
+            self.assertEqual(len(self.validated), 6)  # compute twice, pair linked and two standalone stages
+        # Corrupt the actual compiler output as it is read, before validation.
+        # A successful exit from glslang must never publish an unchecked stage.
+        read = Path.read_bytes
+
+        def corrupt(path):
+            data = read(path)
+            return bytes(4) + data[4:] if path.stem in ("comp", "frag") else data
+
+        for spec, link in ((program, False), (self.graphics(), True)):
+            with self.subTest(case="module word", link=link), patch.object(Path, "read_bytes", corrupt):
+                failure = re.escape(spec.units[-1].name) + r".*spirv-val.*word 0.*Invalid SPIR-V magic"
+                with self.assertRaisesRegex(shaders.ShaderError, failure):
+                    if link:
+                        shaders.link_program(spec, self.tools, target="vulkan")
+                    else:
+                        shaders.compile_unit(unit, self.tools, target="vulkan", program=spec)
+
+    def test_cli_target_selection(self):
+        for target, targets in (("vulkan", ["vulkan"]), ("dual", ["desktop", "vulkan"])):
+            argv = ["compile_shaders.py", "--target", target]
+            with patch.object(sys, "argv", argv), redirect_stderr(io.StringIO()) as error:
+                self.assertEqual(shaders.main(), 1)
+                self.assertIn("require --shader-tools", error.getvalue())
+            with patch.object(sys, "argv", [*argv, "--shader-tools", "tools"]), \
+                    patch.object(shaders, "host_tools", return_value=self.tools), \
+                    patch.object(shaders, "compile_unit", return_value="") as compile_one, \
+                    patch.object(shaders, "link_program", return_value="") as link_one, \
+                    redirect_stdout(io.StringIO()) as output:
+                self.assertEqual(shaders.main(), 0)
+                for call, desktop_count in ((compile_one, 108), (link_one, 71)):
+                    self.assertEqual([c.kwargs["target"] for c in call.call_args_list if "target" in c.kwargs], targets)
+                    self.assertEqual(call.call_count, len(targets) + (desktop_count if target == "dual" else 0))
+                self.assertIn("dual_compute for vulkan1.3", output.getvalue())
+
+    def test_program_metadata_and_artifact_identity(self):
+        _, programs, _ = ShaderLinkTests().repository_programs()
+        foliage = [p for p in programs if p.name == "foliage"]
+        host = shaders.read_source(ROOT / "src/luminumbra_client/rendering/passes/FoliagePass.cpp")
+        for program in foliage:
+            self.assertEqual(program.feedback, ("VS_OUT.worldPos", "VS_OUT.heightT", "gl_Position"))
+            self.assertIn("{" + ", ".join(json.dumps(name) for name in program.feedback) + "}", host)
+        self.assertEqual(len(foliage), 2)
+        self.assertEqual(next(p for p in programs if p.name == "g_buffer").layout_id, "gbuffer_geometry")
+        self.assertTrue(all(p.targets == ("desktop",) for p in programs))
+        with self.assertRaisesRegex(shaders.ShaderError, "desktop"):
+            shaders.link_program(foliage[0], self.tools, target="vulkan")
+        program = self.graphics()
+        unit = program.units[0]
+        self.assertEqual(unit.stage_io[0].interpolation, "flat")
+        self.assertEqual(unit.stage_io[0].location, 2)
+
+        def key(stage=unit, spec=program, tools=self.tools, target="vulkan"):
+            return shaders.artifact_key(stage, spec, tools, target)
+
+        base = key()
+        self.assertEqual(base, key())
+        self.assertEqual(base.options, ("-V", "--target-env", "vulkan1.3", "-e", "main", "--stdin", "-S", "vert"))
+        self.assertEqual(base.validation_options, ("--target-env", "vulkan1.3"))
+        self.assertNotEqual(base.layout_sha256, key(spec=self.graphics(broken=True)).layout_sha256)
+        for other in (key(target="desktop"), key(spec=dataclasses.replace(program, feedback=("shade",))),
+                      key(spec=dataclasses.replace(program, layout_id="other")),
+                      key(stage=dataclasses.replace(unit, defines=("A", "B"))),
+                      key(stage=dataclasses.replace(unit, source=dataclasses.replace(unit.source, text=unit.source.text + "\n"))),
+                      key(tools=dataclasses.replace(self.tools, builds=("other",)))):
+            self.assertNotEqual(base, other)
+        self.assertNotEqual(key(stage=dataclasses.replace(unit, defines=("A", "B"))),
+                            key(stage=dataclasses.replace(unit, defines=("B", "A"))))
+
+    def test_target_refusals(self):
+        for field, bad in (("entry", "other"), ("stage", "frag"), ("layout_id", ""),
+                           ("targets", ["desktop"]), ("feedback", ["unexpected"])):
+            data = manifest_data()
+            data["dual_fixture"][field] = bad
+            with self.subTest(field=field), self.assertRaisesRegex(shaders.ShaderError, "dual_fixture"):
+                shaders.manifest_from_dict(data)
+        fixture = shaders.dual_fixture()
+        with self.assertRaisesRegex(shaders.ShaderError, "pinned"):
+            shaders.link_program(fixture, "glslangValidator", target="vulkan")
+        with self.assertRaisesRegex(shaders.ShaderError, "unsupported shader target"):
+            shaders.compile_unit(fixture.units[0], self.tools, target="unknown")
+        with patch.object(shaders.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "")):
+            with self.assertRaisesRegex(shaders.ShaderError, "missing vulkan1.3 output"):
+                shaders.link_program(fixture, self.tools, target="vulkan")
+
+
+class ShaderAbiTests(unittest.TestCase):
+    def setUp(self):
+        import reflect_shader as abi
+        self.abi = abi
+        self.cross = {
+            "entryPoints": [{"name": "main", "mode": "frag"}],
+            "types": {"_9": {"name": "Data", "members": [
+                {"name": "weights", "type": "mat3", "offset": 0, "array": [2],
+                 "array_stride": 48, "matrix_stride": 16, "row_major": True},
+                {"name": "bias", "type": "float", "offset": 96}]}},
+            "ubos": [{"name": "Data", "type": "_9", "block_size": 112, "set": 1, "binding": 3}],
+            "textures": [{"name": "layers", "type": "usampler2DArray", "set": 1, "binding": 1, "array": [2]},
+                         {"name": "depth", "type": "samplerCubeShadow", "set": 2, "binding": 0}],
+            "images": [{"name": "target", "type": "iimage3D", "set": 1, "binding": 4, "writeonly": True}],
+            "outputs": [{"name": "pixel", "type": "uvec4", "location": 1}],
+        }
+        self.layout = abi.normalize_stage(self.cross, "frag", program="fixture")
+        self.expected = copy.deepcopy(self.layout)
+        for item in self.expected["io"] + self.expected["resources"]:
+            item.update(required=True, reason="")
+        for item in self.expected["resources"]:
+            item["gl_slot"] = 3 if item["name"] == "depth" else 0
+            if item["kind"] == "uniform_block":
+                item["default_bytes"] = [0] * 112
+                for member in item["members"]:
+                    member.update(required=True, reason="")
+
+    def test_cross_contract(self):
+        resources = {item["name"]: item for item in self.layout["resources"]}
+        self.assertEqual((resources["layers"]["scalar"], resources["layers"]["dimension"],
+                          resources["layers"]["count"]), ("uint", "2DArray", 2))
+        self.assertTrue(resources["depth"]["comparison"])
+        self.assertEqual((resources["target"]["access"], resources["target"]["scalar"]), ("write", "int"))
+        self.assertEqual(resources["Data"]["members"][0]["major"], "row")
+        self.abi.validate_layout(self.layout, self.expected)
+        for group, field, value, diagnostic in (
+                ("textures", "type", "usampler3D", "layers.*dimension"),
+                ("textures", "type", "isampler2DArray", "layers.*scalar"),
+                ("textures", "binding", 5, "layers.*binding"),
+                ("textures", "array", [3], "layers.*count"),
+                ("members", "matrix_stride", 32, "weights.*matrix_stride"),
+                ("outputs", "location", 0, "pixel.*location"),
+                ("ubos", "block_size", 128, "Data.*block_size"),
+                ("images", "writeonly", False, "target.*access")):
+            with self.subTest(field=diagnostic), self.assertRaisesRegex(shaders.ShaderError, "frag.*" + diagnostic):
+                bad = copy.deepcopy(self.cross)
+                rows = bad["types"]["_9"]["members"] if group == "members" else bad[group]
+                rows[0][field] = value
+                self.abi.validate_layout(self.abi.normalize_stage(bad, "frag", program="fixture"), self.expected)
+        self.cross["types"]["_9"]["members"].pop()
+        stripped = self.abi.normalize_stage(self.cross, "frag", program="fixture")
+        with self.assertRaisesRegex(shaders.ShaderError, "frag.*bias"):
+            self.abi.validate_layout(stripped, self.expected)
+        block = next(item for item in self.expected["resources"] if item["name"] == "Data")
+        block["members"][1]["required"] = False
+        with self.assertRaisesRegex(shaders.ShaderError, "frag.*bias.*reason"):
+            self.abi.validate_layout(stripped, self.expected)
+        block["members"][1]["reason"] = "Inactive in this variant"
+        self.abi.validate_layout(stripped, self.expected)
+
+    def test_corrupt_block_cannot_validate_itself(self):
+        for group, index, field, value in (("members", 1, "offset", 16), ("members", 0, "array_stride", 32),
+                                            ("members", 0, "matrix_stride", 8), ("ubos", 0, "block_size", 80)):
+            with self.subTest(field=field), self.assertRaisesRegex(shaders.ShaderError, "frag.*Data"):
+                bad = copy.deepcopy(self.cross)
+                rows = bad["types"]["_9"]["members"] if group == "members" else bad[group]
+                rows[index][field] = value
+                self.abi.normalize_stage(bad, "frag", program="fixture")
+
+    def test_invalid_declarations(self):
+        for change in ("duplicate", "overlap", "limit", "padding", "extra", "set", "binding", "unknown"):
+            with self.subTest(change=change), self.assertRaises(shaders.ShaderError):
+                expected = copy.deepcopy(self.expected)
+                resources = {item["name"]: item for item in expected["resources"]}
+                if change == "duplicate":
+                    expected["resources"].append(resources["depth"])
+                elif change == "overlap":
+                    resources["depth"]["gl_slot"] = 1
+                elif change == "limit":
+                    resources["layers"]["gl_slot"] = 15
+                elif change == "padding":
+                    resources["Data"]["default_bytes"].pop()
+                elif change == "extra":
+                    expected["resources"].pop()
+                elif change == "set":
+                    resources["target"]["set"] = 4
+                elif change == "binding":
+                    resources["target"]["binding"] = 1
+                else:
+                    expected["ignored"] = True
+                self.abi.validate_layout(self.layout, expected)
+        for key, value in (("push_constants", [{}]), ("entryPoints", []), ("textures", [{"name": "missing"}])):
+            with self.subTest(key=key), self.assertRaises(shaders.ShaderError):
+                self.abi.normalize_stage({**self.cross, key: value}, "frag", program="fixture")
+
+
+class ShaderToolIdentityTests(unittest.TestCase):
+    def test_pinned_report_and_host_binaries(self):
+        import stage_shader_tools as stager
+
+        lock = stager.load_lock(ROOT / "vendor/shader-tools.lock.json")
+        pins = [{k: p[k] for k in ("name", "version", "commit", "sha256")} for p in lock["projects"]]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            report = root / "shader-tools-report.json"
+            report.write_text(json.dumps({"schema": 1, "pins": pins[:-1], "tools": []}), encoding="utf-8")
+            with patch.object(shaders.subprocess, "run") as run:
+                with self.assertRaisesRegex(shaders.ShaderError, "pinned"):
+                    shaders.host_tools(root)
+                run.assert_not_called()
+            records = []
+            (root / "host/bin").mkdir(parents=True)
+            for name, args in stager.TOOLS:
+                records.append({"tool": name, "arguments": list(args), "first_line": name})
+                (root / "host/bin" / (name + (".exe" if os.name == "nt" else ""))).write_bytes(name.encode())
+            report.write_text(json.dumps({"schema": 1, "pins": pins, "tools": records}), encoding="utf-8")
+
+            def version(command, **kwargs):
+                self.assertEqual(Path(command[0]).parent, root.resolve() / "host/bin")
+                return subprocess.CompletedProcess(command, 0, Path(command[0]).stem)
+
+            with patch.object(shaders.subprocess, "run", side_effect=version):
+                tools = shaders.host_tools(root)
+                self.assertEqual(len(tools.builds), 3)
+                self.assertIn("spirv-cross", tools.builds[-1])
+            with patch.object(shaders.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "other")):
+                with self.assertRaisesRegex(shaders.ShaderError, "glslangValidator: build differs"):
+                    shaders.host_tools(root)
+
+
 class ShaderLinkTests(unittest.TestCase):
     def registry(self, entries='{"fixture", "fixture.vert", "fixture.frag"}'):
         return 'std::vector<ShaderProgramSpec> PipelineProgramSpecs() { return {' + entries + '}; }'
@@ -387,6 +802,21 @@ class ShaderLinkTests(unittest.TestCase):
         for program in programs:
             for unit in program.units:
                 self.assertTrue(any(unit is compiled for compiled in units))
+
+    def test_native_link_smoke_expects_every_offline_program(self):
+        """RenderSmokeTest.ShaderProgramManifestVariantsLink pins the same program count.
+
+        A new manifest variant once updated this suite but not the native pin, so the
+        drift only showed in the Linux GCC shard after a full build.
+        """
+        _, programs, registry = self.repository_programs()
+        start = registry.index("TEST(RenderSmokeTest, ShaderProgramManifestVariantsLink)")
+        end = registry.find("\nTEST(", start + 1)
+        pins = re.findall(r"EXPECT_EQ\(linked,\s*(\d+)u\);", registry[start:end if end > 0 else None])
+        self.assertEqual(len(pins), 1, "expected one linked-program pin in the native smoke test")
+        self.assertEqual(int(pins[0]), len(programs),
+                         "render_smoke_test.cpp ShaderProgramManifestVariantsLink pins a different "
+                         "program count than the shader manifest links offline")
 
     def test_combined_ladder_selects_ladder_vertex(self):
         """GBufferDiagnosticCapture::variant builds every stage with IDs then ladder."""
@@ -816,6 +1246,8 @@ class ShaderManifestTests(unittest.TestCase):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(add_help=False)
     parser.add_argument("--validator")
+    parser.add_argument("--shader-tools", type=Path)
     options, remaining = parser.parse_known_args()
+    SHADER_TOOLS = options.shader_tools
     VALIDATOR = options.validator
     unittest.main(argv=[sys.argv[0], *remaining])

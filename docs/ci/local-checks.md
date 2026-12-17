@@ -60,7 +60,7 @@ Outside the sandbox, install GCC/G++, Clang/Clang++, clang-tidy (prefer version
 18), CMake, Ninja, ccache, Git, Python 3.10 or newer, and the Linux development
 packages in `tools/ci/packages/apt/build.txt`: `build-essential`,
 `extra-cmake-modules`, `libfreetype6-dev`, `libgl1-mesa-dev`, `libglu1-mesa-dev`,
-`libwayland-dev`, `libxkbcommon-dev`, `pkg-config`, `python3-numpy`,
+`libwayland-dev`, `libxkbcommon-dev`, `mold`, `pkg-config`, `python3-numpy`,
 `python3-pil`, `wayland-protocols`, `xorg-dev`, `xauth`, and `xvfb`.
 Workers cannot install missing packages.
 
