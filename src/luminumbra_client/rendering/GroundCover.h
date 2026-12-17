@@ -1,0 +1,64 @@
+#pragma once
+
+#include "../app/WorldContentKit.h"
+
+#include <glm/glm.hpp>
+#include <nlohmann/json_fwd.hpp>
+
+#include <array>
+#include <cstdint>
+#include <optional>
+#include <string>
+#include <vector>
+
+namespace Luminumbra::World {
+class BiomeTable;
+}
+
+namespace Luminumbra::Rendering {
+
+struct CoverCard {
+    std::string name;
+    glm::vec3 color{0.35f, 0.55f, 0.2f};
+    float half_width = 0.12f;
+    float height = 0.4f;
+    bool sways = true;
+    float density_weight = 1.0f;
+    bool loaded = false;
+    float tip_weight = 1.0f;
+    float max_slope = 0.7f;
+    glm::vec2 wetness{0, 1};
+    std::string part;
+    Client::App::PartSound sound{};
+};
+
+// Relative weights are local to their parent. Adding a variant never changes
+// a key's share of the biome, or the number of candidates attempted.
+struct CoverKey {
+    std::size_t first = 0;
+    std::size_t count = 0;
+    float weight = 1;
+    float variant_weight = 0;
+};
+struct CoverRow {
+    std::vector<CoverKey> keys;
+    float total = 0;
+};
+
+struct GroundCover {
+    std::vector<CoverCard> cards;
+    std::array<CoverRow, 256> rows;
+    bool keyed = false;
+    std::uint64_t seed = 0;
+    std::optional<glm::vec2> spawn;
+
+    const CoverRow& row(std::uint8_t id) const {
+        return rows[keyed ? id : 0];
+    }
+    static GroundCover Compile(const nlohmann::json& document,
+                               const World::BiomeTable* biomes,
+                               int seed,
+                               std::optional<glm::vec2> spawn);
+};
+
+} // namespace Luminumbra::Rendering

@@ -370,12 +370,14 @@ void WorldgenPreview::rebuild_foliage_if_needed(Rendering::RenderPipeline& pipel
         return;
     }
 
-    // Load the scatter archetype set once (the SAME set the live game uses). The
+    // Compile the same palette as live play once per preview world. The
     // data root is the absolute path to data/; the scatter set lives under
     // common/foliage/. If we never received a data root (pure set_params caller),
     // skip the load — the pass stays disabled and renders no foliage.
-    if (!m_foliage_loaded && !m_data_root.empty()) {
-        foliage->load_scatter_set(m_data_root / "common/foliage/scatter_set.json");
+    if (m_last_foliage_generation != m_rebuild_generation && !m_data_root.empty()) {
+        foliage->load_scatter_set(m_data_root / "common/foliage/scatter_set.json",
+                                  m_world->biomes_enabled() ? &m_world->biome_table() : nullptr,
+                                  m_world->get_seed());
         m_foliage_loaded = true; // attempt once; on failure the pass stays empty
     }
 

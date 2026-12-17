@@ -120,10 +120,10 @@
       "source": "Luminumbra first-party runtime data"
     },
     {
-      "bytes": 1577,
+      "bytes": 5498,
       "license": "MIT",
       "path": "data/common/foliage/scatter_set.json",
-      "sha256": "6d7b68bc3ea05c54f0a8df5f6f031b2fa036aeae2e35f8cac6c45c8ae19c6823",
+      "sha256": "6f7a6ad2339f7193cbdb1db32f71f684a33c88f97d20bba6a3dfe6f9e9a13980",
       "source": "Luminumbra first-party runtime data"
     },
     {
@@ -1692,6 +1692,20 @@
       "license": "MIT",
       "path": "test/fixtures/world_content/atlas_kit.json",
       "sha256": "d306d53e2d83aec67d964603f7171be6784bb1dbe5e1390c5480e6b3514358df",
+      "source": "Luminumbra test fixtures"
+    },
+    {
+      "bytes": 1085,
+      "license": "MIT",
+      "path": "test/fixtures/world_content/canopy.json",
+      "sha256": "a448afd8f6b196eb9d0c8b3ff7977bd23d60682258774188aab662d791e7e01d",
+      "source": "Luminumbra test fixtures"
+    },
+    {
+      "bytes": 4656,
+      "license": "MIT",
+      "path": "test/fixtures/world_content/make_canopy.py",
+      "sha256": "660f4505b2aeb19e92bc91a7406b40b8432bd38d9f9be2dec5ce584b68d6bcd8",
       "source": "Luminumbra test fixtures"
     },
     {

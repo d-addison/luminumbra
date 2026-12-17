@@ -123,7 +123,7 @@ inline BiomeReverbParams BiomeReverbFromSize(float size01) {
 //
 // The vendored miniaudio (0.11.22, vendor/CMakeLists.txt FetchContent pin) has
 // NO built-in reverb DSP node. The runtime therefore uses a single feedback
-// delay line (ma_delay_node — core miniaudio >= 0.11) as an HONEST PROXY: a
+// delay line with a direct path and a fixed history buffer. A
 // short slap-back with feedback reads as early reflections + tail, which is
 // convincing for outdoor/canyon/cave ambience even though it intentionally does
 // not model a diffuse convolution reverb.
@@ -134,9 +134,8 @@ inline BiomeReverbParams BiomeReverbFromSize(float size01) {
 //               seconds (0.3.. 3.0); feedback must stay < 1 or the line runs
 //               away, so decay maps through d/(d + kHalf), capped at
 //               kReverbProxyMaxFeedback. Monotone in decay, always stable.
-//   delay time is FIXED at node init (kReverbProxyDelayMs): ma_delay's buffer
-//               is allocated at init and miniaudio has no runtime delay-time
-//               setter, so only the mix/feedback are driven live.
+//   delay time is fixed at node init (kReverbProxyDelayMs). Only the
+//               mix and feedback are driven live.
 // ---------------------------------------------------------------------------
 
 inline constexpr float kReverbProxyDelayMs = 90.0f;     // fixed slap-back time
