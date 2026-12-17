@@ -1,5 +1,6 @@
 #include "player/BodyView.h"
 
+#include "luminumbra_common/body/BodyAim.h"
 #include "rendering/Camera.h"
 
 #include <glm/gtc/quaternion.hpp>
@@ -122,7 +123,7 @@ bool Gaze(const BodyViewInput& in, anim::Pose& pose, const BodyViewFrame& frame)
     const auto radians = [](int units) {
         return glm::radians(static_cast<float>(units) / 256.0f);
     };
-    int yaw = in.motion.aim_offset + in.motion.pose.look_yaw;
+    int yaw = frame.yaw - in.state.yaw;
     int pitch = frame.pitch;
     int roll = frame.roll;
     auto role = in.head_role;
@@ -168,6 +169,7 @@ bool Gaze(const BodyViewInput& in, anim::Pose& pose, const BodyViewFrame& frame)
 }
 
 bool PoseHead(const BodyViewInput& in,
+              const AimState& aim,
               const CandidateSet& cover,
               WorkBudget& budget,
               BodyViewFrame& frame) {
@@ -203,10 +205,22 @@ bool PoseHead(const BodyViewInput& in,
     Vec3i eye;
     if (!Eye(in, globals, frame.model, eye))
         return false;
+    auto goal = eye;
+    if (aim.fraction) {
+        Vec3i root;
+        if (!Point(glm::vec3(frame.model[3]), root))
+            return false;
+        const auto& offset = aim.sight_offset_mm;
+        const auto delta = root + Vec3i{offset[0], offset[1], offset[2]} - eye;
+        const auto blend = [&](std::int64_t mm) {
+            return RoundDiv(mm * aim.fraction, 65535);
+        };
+        goal = eye + Vec3i{blend(delta.x), blend(delta.y), blend(delta.z)};
+    }
     Vec3i safe;
-    if (!Sweep(anchor, eye, 100, cover, budget, safe))
+    if (!Sweep(anchor, goal, 100, cover, budget, safe))
         return false;
-    frame.retracted = center != wanted || safe != eye;
+    frame.retracted = center != wanted || safe != goal;
     if (safe != eye) {
         // Retract the actual head. All passes and both eyes share this pose.
         Translate(head, inverse, safe - eye);
@@ -246,7 +260,25 @@ BuildBodyView(const BodyViewInput& in, const CandidateSet& cover, WorkBudget& bu
     frame->yaw = state.yaw + in.motion.aim_offset + in.motion.pose.look_yaw;
     frame->pitch = std::clamp(state.pitch + in.motion.pose.look_pitch, -kPitchMax, kPitchMax);
     frame->roll = in.motion.pose.roll();
-    if (!PoseHead(in, cover, budget, *frame))
+    AimState aim;
+    if (AimFeature(in.profile)) {
+        HandState hands;
+        if (!ReadAim(in.profile, state, aim) || !BodyHands::Read(in.profile, state, hands))
+            return {};
+        if (!hands.object.valid() || hands.obstruction)
+            aim.fraction = 0;
+        const auto blend = [&](int angle) {
+            return static_cast<int>(RoundDiv(std::int64_t{angle} * aim.fraction, 65535));
+        };
+        const int delta = aim.angles.yaw - state.yaw - in.motion.aim_offset;
+        frame->yaw +=
+            blend((delta + 3 * kYawUnitsPerTurn / 2) % kYawUnitsPerTurn - kYawUnitsPerTurn / 2);
+        frame->pitch = std::clamp(state.pitch + blend(aim.angles.pitch - state.pitch) +
+                                      in.motion.pose.look_pitch,
+                                  -kPitchMax,
+                                  kPitchMax);
+    }
+    if (!PoseHead(in, aim, cover, budget, *frame))
         return {};
     frame->camera_mm = frame->eye_mm;
     if (in.third_person && in.server_allows_third && *preset != BipedPreset::Milsim &&

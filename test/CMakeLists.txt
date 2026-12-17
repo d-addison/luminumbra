@@ -488,6 +488,7 @@ add_executable(common_tests
     physics/BodySweepCourse_test.cpp
     physics/BipedFeelOracle_test.cpp
     physics/HeldObjectCustody_test.cpp
+    common/BodyAimTrace_test.cpp
     # One owner per tick: the shared body step pipeline.
     common/BodyTickOwnership_test.cpp
     ai/BodySourceEquivalence_test.cpp
@@ -2373,6 +2374,7 @@ add_executable(input_capture_one_shot_test
     client/BodyDeviceParity_test.cpp
     client/BodyPredictionHost_test.cpp
     client/BodyView_test.cpp
+    client/BodyAimView_test.cpp
 )
 target_include_directories(input_capture_one_shot_test PRIVATE
 ../src
