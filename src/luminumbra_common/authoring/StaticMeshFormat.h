@@ -1,0 +1,55 @@
+#pragma once
+
+#include <algorithm>
+#include <array>
+#include <cstdint>
+#include <istream>
+
+namespace Luminumbra::Authoring {
+
+// The fourth magic byte versions .lmesh. LMS2 is reserved for skinned geometry.
+// LMS3 keeps the LMSH geometry offsets and appends one material per compiled part.
+inline constexpr std::uint32_t kLMeshLegacyMagic = 0x48534d4c; // LMSH
+inline constexpr std::uint32_t kLMeshMagic = 0x33534d4c;       // LMS3
+struct LMeshHeader {
+    std::uint32_t magic;
+    std::uint32_t vertexCount;
+    std::uint32_t indexCount;
+    float boundingSphere[4];
+};
+static_assert(sizeof(LMeshHeader) == 28);
+
+enum class LMeshAlphaMode : std::uint32_t {
+    Opaque,
+    Mask,
+    Blend
+};
+struct LMeshMaterial {
+    LMeshAlphaMode alpha_mode = LMeshAlphaMode::Opaque;
+    std::array<float, 4> base_color{1, 1, 1, 1};
+    float alpha_cutoff = .5f;
+    // luminumbra.emission.v1: linear RGB and a separate engine-unit multiplier.
+    std::array<float, 3> emissive{};
+    float emission_intensity = 0;
+
+    bool operator==(const LMeshMaterial&) const = default;
+    bool valid() const {
+        const auto unit = [](float v) {
+            return v >= 0 && v <= 1;
+        };
+        return alpha_mode <= LMeshAlphaMode::Blend && std::ranges::all_of(base_color, unit) &&
+               unit(alpha_cutoff) && std::ranges::all_of(emissive, unit) &&
+               emission_intensity >= 0 && emission_intensity <= 8;
+    }
+};
+static_assert(sizeof(LMeshMaterial) == 40);
+
+inline bool ReadLMeshMaterial(std::istream& input, std::uint32_t magic, LMeshMaterial& material) {
+    material = {};
+    if (magic == kLMeshLegacyMagic)
+        return true;
+    return magic == kLMeshMagic &&
+           input.read(reinterpret_cast<char*>(&material), sizeof(material)) && material.valid();
+}
+
+} // namespace Luminumbra::Authoring
