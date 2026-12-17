@@ -3,6 +3,7 @@
 #include "PassDepthState.h"
 
 #include <cstddef>
+#include <cstdint>
 #include <filesystem>
 #include <memory>
 
@@ -17,15 +18,17 @@ struct StaticDrawStats {
     std::size_t updated_instances = 0;
 };
 
+struct StaticCallerState {
+    PassDepthState depth{};
+    std::uint32_t draw_framebuffer = 0;
+};
+
 // Production material-aware static geometry stage. Draws into the existing
 // deferred targets; both game composition and the installed capture host call
-// this same implementation. All owned GL objects require a live owning context.
+// this same implementation. Retire the adapter resources on the owning context.
 class StaticDrawPass {
 public:
-    struct CallerState {
-        PassDepthState depth{};
-        GLuint draw_framebuffer = 0;
-    };
+    using CallerState = StaticCallerState;
     explicit StaticDrawPass(const std::filesystem::path& resource_root);
     ~StaticDrawPass();
     StaticDrawPass(const StaticDrawPass&) = delete;

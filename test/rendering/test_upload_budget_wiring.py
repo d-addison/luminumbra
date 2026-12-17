@@ -189,6 +189,24 @@ class UploadBudgetWiring(unittest.TestCase):
         native = read(ROOT / "test/rendering/frame_attribution_test.cpp")
         self.assertIn("TEST(FrameAttribution, LoadingWorkSubtractsNestedCollectorsExactlyOnce)", native)
 
+    def test_authored_uploads_preflight_before_submitting_and_publish_last(self):
+        source = read(RENDERING / "passes/StaticDrawPass.cpp")
+        prepare = body(source, "std::size_t prepare(")
+        self.assertIn("mesh_bytes + texture_bytes <= 512ull * 1024 * 1024", prepare)
+        render = body(source, "StaticDrawStats StaticDrawPass::Render(")
+        self.assertIn("snapshot->draws.size() <= 65536", render)
+        self.assertLess(render.index("impl.prepare("), render.index(".draw_static(batch)"))
+        self.assertLess(render.index(".draw_static(batch)"), render.index("impl.previous = "))
+        adapter = read(RENDERING / "rhi/gl/StaticDraw.cpp")
+        encode = body(adapter, "bool Gl::draw_static(")
+        self.assertLess(encode.index("storage.prepare("), encode.index("GlState state("))
+        for upload in ("upload_mesh(", "upload_texture(", "upload_sampler("):
+            self.assertLess(encode.index(upload), encode.index("submit(batch,"))
+        self.assertLess(encode.index("submit(batch,"), encode.index("uploads.committed = true"))
+        self.assertIn("AttributedGl::Submit(glDrawElements,", compact(body(adapter, "void submit(")))
+        for manifest in ("src/luminumbra_client/sources.cmake", "tools/static_preview/CMakeLists.txt"):
+            self.assertEqual(read(ROOT / manifest).count("/rendering/rhi/gl/StaticDraw.cpp"), 1)
+
     def test_terrain_stream_reuse_requires_completion_or_fresh_storage(self):
         draw = body(self.pipeline, "void RenderPipeline::draw_chunks_mdi(")
         submit = body(self.terrain, "void TerrainStream::submit(")

@@ -20,6 +20,7 @@ add_library(luminumbra_render_static SHARED
     "${STATIC_PREVIEW_ROOT}/src/luminumbra_client/rendering/rhi/gl/SceneDraw.cpp"
     "${STATIC_PREVIEW_ROOT}/src/luminumbra_client/rendering/rhi/gl/RasterState.cpp"
     "${STATIC_PREVIEW_ROOT}/src/luminumbra_client/rendering/rhi/gl/ShadowDraw.cpp"
+    "${STATIC_PREVIEW_ROOT}/src/luminumbra_client/rendering/rhi/gl/StaticDraw.cpp"
     "${STATIC_PREVIEW_ROOT}/src/luminumbra_client/rendering/rhi/gl/Compute.cpp"
     "${STATIC_PREVIEW_ROOT}/src/luminumbra_client/rendering/rhi/gl/DrawResources.cpp"
     "${STATIC_PREVIEW_ROOT}/src/luminumbra_client/rendering/rhi/gl/ReadPixels.cpp"
@@ -223,7 +224,7 @@ if(BUILD_TESTING)
         set_tests_properties(StaticPreviewCaptureContract PROPERTIES LABELS "authoring;tools" TIMEOUT 90)
     endif()
     add_executable(static_preview_render_test "${STATIC_PREVIEW_ROOT}/test/rendering/static_preview_render_test.cpp")
-    target_link_libraries(static_preview_render_test PRIVATE luminumbra_render_static gtest_main glm glad entt)
+    target_link_libraries(static_preview_render_test PRIVATE luminumbra_render_static gtest_main glm glad entt nlohmann_json)
     target_include_directories(static_preview_render_test PRIVATE
         "${STATIC_PREVIEW_ROOT}/src/luminumbra_client" "${STATIC_PREVIEW_ROOT}/src/luminumbra_common")
     target_compile_definitions(static_preview_render_test PRIVATE STATIC_PREVIEW_RESOURCE_ROOT="${STATIC_PREVIEW_ROOT}")

@@ -1,5 +1,9 @@
 #pragma once
 
+namespace Luminumbra::Rendering {
+struct PassDepthState;
+}
+
 namespace Luminumbra::Rendering::Rhi {
 
 // Preserve the comparison even with testing disabled. External hosts can
@@ -46,6 +50,8 @@ struct RasterState {
     bool cull_enabled = false;
 
     static RasterState QueryExternal();
+    // The legacy G-buffer caller establishes depth but leaves culling unknown.
+    static RasterState QueryWithKnownDepth(const PassDepthState&);
     bool valid() const noexcept;
     void Restore() const noexcept;
 };

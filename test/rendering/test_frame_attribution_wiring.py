@@ -653,7 +653,7 @@ class NamedPassWiring(unittest.TestCase):
         # The scheduled foliage pass already owns the parent interval.
         expected = set(extra) | {'foliage', 'foliage_count', 'foliage_prefix', 'foliage_emit'}
         scopes = {name for path in CLIENT.rglob('*.cpp')
-                  for name in re.findall(r'PassGl::ScopedDebugGroup\s+\w+\("([^"]+)"\)', read(path))}
+                  for name in re.findall(r'(?:PassGl|Rhi)::ScopedDebugGroup\s+\w+\("([^"]+)"\)', read(path))}
         self.assertSetEqual(scopes, expected)
         helper = block(read(CLIENT / 'rendering/rhi/DebugGroups.h'), 'struct ScopedDebugGroup')
         self.assertIn('if (timing.owner) pass_ = timing.begin(timing.owner, label)', compact(helper))
@@ -7205,7 +7205,7 @@ class DiagnosticCaptureRefusalWiring(unittest.TestCase):
     def test_authored_identity_bounds_refuse_coverage_without_throwing(self):
         source = read(CLIENT / "rendering/passes/StaticDrawPass.cpp")
         render = block(source, "StaticDrawStats StaticDrawPass::Render(")
-        capture = block(render[render.index("glBindVertexArray(mesh->vao)"):], "if (capture)")
+        capture = block(render[render.index("const auto write_identity ="):], "if (capture)")
         condition = re.search(r"if \((identity.empty\(\).*?)\) \{", capture).group(1)
         refused = block(capture, "if (identity.empty()")
         self.assertIn('capture->unsupported("authored_static_surface")', refused)
@@ -7213,8 +7213,8 @@ class DiagnosticCaptureRefusalWiring(unittest.TestCase):
         self.assertNotRegex(refused, r"\b(?:throw|return|continue)\b")
         supported = block(capture, "else")
         self.assertIn('constexpr std::string_view mesh_prefix = "authored/"', capture)
-        self.assertIn("std::string mesh_key(mesh_prefix)", supported)
-        self.assertIn("mesh_key.reserve(mesh_prefix.size() + 2 * identity.size())", supported)
+        self.assertIn("mesh_key.assign(mesh_prefix)", supported)
+        self.assertIn("mesh_key.reserve(1024)", supported)
         self.assertIn("mesh_key += digits[byte >> 4]", supported)
         self.assertIn("mesh_key += digits[byte & 15]", supported)
         self.assertIn('.shader_variant = "static_asset"', supported)
@@ -7227,7 +7227,10 @@ class DiagnosticCaptureRefusalWiring(unittest.TestCase):
                     "identity.empty()": length == 0, "identity.size()": length,
                     "mesh_prefix.size()": len("authored/")})
                 self.assertEqual(actual, length == 0 or length > 507)
-        self.assertLess(render.index(capture), render.index("glDrawElements,"))
+        self.assertLess(render.index(capture), render.index("Rhi::StaticIdentity(write_identity)"))
+        submit = block(read(CLIENT / "rendering/rhi/gl/StaticDraw.cpp"), "void submit(")
+        self.assertLess(submit.index("glBindVertexArray("), submit.index("batch.write_identity(draw)"))
+        self.assertLess(submit.index("batch.write_identity(draw)"), submit.index("glDrawElements,"))
         targets = read(CLIENT / "rendering/GBufferTargets.cpp")
         unsupported = block(targets, "void GBufferDiagnosticCapture::unsupported(")
         self.assertIn("state_->failed = true", unsupported)
@@ -7849,21 +7852,32 @@ class PassCallerStateContract(unittest.TestCase):
             self.assertIn(field, stage)
 
     def test_static_draw_queries_only_unknown_bindings_on_gbuffer_path(self):
-        source = read(CLIENT / "rendering/passes/StaticDrawPass.cpp")
+        source = read(CLIENT / "rendering/rhi/gl/StaticDraw.cpp")
         state = block(source, "struct GlState")
-        initialization = block(source, "explicit Impl(")
+        initialization = block(source, "StaticResources::StaticResources(")
+        encode = block(source, "bool Gl::draw_static(")
+        self.assertIn("GlState state(batch.caller)", encode)
+        self.assertNotRegex(encode, r"glGet\w*\(GL_(?:DEPTH_|DRAW_FRAMEBUFFER)")
         self.assertIn("GlState state(nullptr)", initialization)
         known = block(state, "if (known_caller)")
-        self.assertIn("caller = *known_caller", known)
+        self.assertIn("draw_framebuffer = known_caller->draw_framebuffer", known)
+        self.assertIn("RasterState::QueryWithKnownDepth(known_caller->depth)", known)
+        raster = read(CLIENT / "rendering/rhi/gl/RasterState.cpp")
+        partial = block(raster, "RasterState RasterState::QueryWithKnownDepth(")
+        self.assertIn("state.depth = decode_depth(known)", partial)
+        self.assertNotIn("QueryExternal(", partial)
+        self.assertNotIn("GL_DEPTH_FUNC", partial)
+        self.assertNotIn("GL_DEPTH_WRITEMASK", partial)
+        self.assertNotIn("GL_DEPTH_TEST", partial)
         self.assertNotRegex(known, r"gl(?:Get\w*|IsEnabled)\s*\(")
         external = block(state, "else")
-        self.assertIn("PassDepthState::QueryExternal()", external)
+        self.assertIn("RasterState::QueryExternal()", external)
         self.assertIn("glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING", external)
         # No second depth/target query outside that explicit unknown boundary.
         remainder = state.replace(external, "")
         self.assertNotRegex(remainder, r"glGet\w*\(GL_(?:DEPTH_|DRAW_FRAMEBUFFER)")
         self.assertNotIn("glIsEnabled(GL_DEPTH_TEST)", remainder)
-        self.assertIn("caller.depth.Restore()", remainder)
+        self.assertIn("raster.Restore()", remainder)
         gbuffer = block(read(CLIENT / "rendering/passes/GBufferPass.cpp"),
                         "GBufferDrawStats GBufferPass::execute(")
         self.assertIn(".draw_framebuffer = m_gbuffer.fbo_id", gbuffer)

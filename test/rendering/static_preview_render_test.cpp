@@ -2,6 +2,7 @@
 #include "rendering/GBufferTargets.h"
 #include "rendering/RenderResourceRegistry.h"
 #include "rendering/passes/LightingPass.h"
+#include "rhi_7a_fixture.h"
 #include <algorithm>
 #include <cctype>
 #include <glad/glad.h>
@@ -121,6 +122,11 @@ class StaticPreviewRender : public ::testing::Test {
 protected:
     std::unique_ptr<StaticRenderer> renderer;
     void SetUp() override {
+        OpenPreview(renderer, true);
+    }
+
+public:
+    static void OpenPreview(std::unique_ptr<StaticRenderer>& output, bool record_profile) {
         const auto expected_vendor =
             Luminumbra::Core::ReadEnvironment("LUMINUMBRA_PREVIEW_EXPECT_NATIVE_VENDOR");
         const auto expected_renderer =
@@ -130,16 +136,18 @@ protected:
             ASSERT_TRUE(expected_vendor && !expected_vendor->empty());
             ASSERT_TRUE(expected_renderer && !expected_renderer->empty());
         }
-        renderer = std::make_unique<StaticRenderer>(STATIC_PREVIEW_RESOURCE_ROOT, !native);
+        output = std::make_unique<StaticRenderer>(STATIC_PREVIEW_RESOURCE_ROOT, !native);
         const auto* vendor = glGetString(GL_VENDOR);
         const auto* actual = glGetString(GL_RENDERER);
         ASSERT_NE(vendor, nullptr);
         ASSERT_NE(actual, nullptr);
         const std::string vendor_text(reinterpret_cast<const char*>(vendor));
         const std::string renderer_text(reinterpret_cast<const char*>(actual));
-        RecordProperty("renderer_profile", native ? "native-exact-pins" : "forced-llvmpipe");
-        RecordProperty("gpu_vendor", vendor_text);
-        RecordProperty("gpu_renderer", renderer_text);
+        if (record_profile) {
+            RecordProperty("renderer_profile", native ? "native-exact-pins" : "forced-llvmpipe");
+            RecordProperty("gpu_vendor", vendor_text);
+            RecordProperty("gpu_renderer", renderer_text);
+        }
         ASSERT_TRUE(RendererMatches(native,
                                     expected_vendor.value_or(""),
                                     expected_renderer.value_or(""),
@@ -148,6 +156,68 @@ protected:
             << "Unexpected GPU identity: " << vendor_text << " / " << renderer_text;
     }
 };
+// Keep the migration XML inventory identical to the scene harness. OpenPreview
+// still enforces the software identity or the exact native pins.
+TEST(RhiMigration, StaticAlphaAndIsolation) {
+    namespace Panels = Luminumbra::TestSupport::Authored;
+    std::unique_ptr<StaticRenderer> renderer;
+    ASSERT_NO_FATAL_FAILURE(StaticPreviewRender::OpenPreview(renderer, false));
+    const auto snapshot = Panels::panels();
+    const auto empty = std::make_shared<StaticDrawSnapshot>();
+    const auto first = renderer->Render(Panels::view(32), empty);
+    Luminumbra::TestSupport::MigrationCapture capture(first.renderer, first.version);
+    unsigned draws = 0;
+    for (unsigned height : {32u, 48u}) {
+        const auto view = Panels::view(height);
+        const auto label = std::string(height == 32 ? "preview" : "resize");
+        // Render leaves the real deferred target selected for its depth read.
+        // Attach the existing diagnostic writer to that exact generation.
+        const auto ordinary = renderer->Render(view, snapshot);
+        EXPECT_EQ(ordinary.uploaded_meshes, height == 32 ? 2u : 0u);
+        EXPECT_EQ(ordinary.uploaded_textures, height == 32 ? 2u : 0u);
+        EXPECT_EQ(ordinary.updated_instances, height == 32 ? 4u : 0u);
+        GLint bound = 0;
+        glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &bound);
+        ASSERT_NE(bound, 0);
+        GBuffer target;
+        target.fbo_id = static_cast<GLuint>(bound);
+        target.position_texture = Panels::attachment(target.fbo_id, GL_COLOR_ATTACHMENT0);
+        target.authored_texture = Panels::attachment(target.fbo_id, GL_COLOR_ATTACHMENT5);
+        DiagnosticTargets targets;
+        DiagnosticDrawTable table;
+        GBufferDiagnosticCapture diagnostic(targets, table);
+        const auto width = height * 2;
+        ASSERT_TRUE(diagnostic.attach(target, {width, height}));
+        const auto frame = renderer->Render(view, snapshot);
+        diagnostic.detach();
+        ASSERT_TRUE(diagnostic.complete());
+        EXPECT_EQ(frame.rgba8, ordinary.rgba8);
+        EXPECT_EQ(frame.depth32f, ordinary.depth32f);
+        EXPECT_EQ(frame.coverage8, ordinary.coverage8);
+        EXPECT_EQ(frame.scene_revision, snapshot->revision);
+        EXPECT_EQ(frame.sequence, ordinary.sequence + 1);
+        EXPECT_EQ(frame.updated_instances, 0u);
+        EXPECT_EQ(frame.draw_count, 4u);
+        EXPECT_EQ(frame.index_count, 24u);
+        draws += static_cast<unsigned>(frame.draw_count + ordinary.draw_count);
+        Panels::read_panels(
+            capture, label, height, target.fbo_id, targets, table, false, frame.depth32f);
+        capture.plane(label + "_lit",
+                      width,
+                      height,
+                      "RGBA8",
+                      width * 4,
+                      std::as_bytes(std::span(frame.rgba8)));
+        capture.plane(label + "_coverage",
+                      width,
+                      height,
+                      "R8",
+                      width,
+                      std::as_bytes(std::span(frame.coverage8)));
+    }
+    capture.finish(draws, 0, "ordinary/diagnostic/resize/diagnostic/read-gbuffer", glGetError());
+}
+
 TEST(StaticPreviewRendererProfile, NativeRequiresExactPinsAndRefusesSoftwareIdentities) {
     const std::string vendor = "NVIDIA Corporation", gpu = "NVIDIA GeForce RTX 5090/PCIe/SSE2";
     EXPECT_TRUE(RendererMatches(true, vendor, gpu, vendor, gpu));
@@ -433,7 +503,7 @@ TEST_F(StaticPreviewRender, RepeatedFailedUploadsReleaseResourcesAndPreserveSucc
             auto material = Material();
             material->textures[0].texture =
                 Texture("rejected-texture-" + std::to_string(attempt), {255, 0, 0, 255});
-            // Refuse after uploading the new mesh and base-color texture.
+            // A bad last binding must not publish the new mesh or base-color texture.
             material->textures[4].sampler.mag_filter = 0;
             rejected_mesh = mesh;
             rejected_texture = material->textures[0].texture;

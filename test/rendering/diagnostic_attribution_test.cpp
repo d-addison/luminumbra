@@ -2966,8 +2966,8 @@ TEST(DiagnosticAttribution, AuthoredSurfacesAttributeImmutableMeshesAtTheOrigina
     Contains(unsupported, "capture->unsupported(\"authored_static_surface\")");
     Contains(unsupported, "capture->clear_current_identity()");
     EXPECT_EQ(unsupported.find("throw"), std::string::npos);
-    Contains(render, "std::string mesh_key(mesh_prefix)");
-    Contains(render, "mesh_key.reserve(mesh_prefix.size() + 2 * identity.size())");
+    Contains(render, "mesh_key.assign(mesh_prefix)");
+    Contains(render, "mesh_key.reserve(1024)");
     Contains(render, "mesh_key += digits[byte >> 4]");
     Contains(render, "mesh_key += digits[byte & 15]");
     Contains(render, ".generated_mesh = mesh_key");
@@ -2976,8 +2976,13 @@ TEST(DiagnosticAttribution, AuthoredSurfacesAttributeImmutableMeshesAtTheOrigina
     Contains(render, ".lod = 0");
     Contains(render, ".ownership = DiagnosticOwnership::Live");
     EXPECT_LT(render.find("identity.empty()"), render.find("mesh_key.reserve("));
-    EXPECT_LT(render.find("capture->write("), render.find("glDrawElements,"));
-    EXPECT_EQ(Count(render, "glDrawElements,"), 1u);
+    Contains(render, "Rhi::StaticIdentity(write_identity)");
+    EXPECT_LT(render.find("capture->write("), render.find("Rhi::StaticIdentity(write_identity)"));
+    Contains(render, "current_device().graphics().draw_static(batch)");
+    const auto adapter = Read("src/luminumbra_client/rendering/rhi/gl/StaticDraw.cpp");
+    const auto submit = Body(adapter, "void submit(");
+    Before(submit, "batch.write_identity(draw)", "glDrawElements,");
+    EXPECT_EQ(Count(adapter, "glDrawElements,"), 1u);
     const auto fragment = Read("res/shaders/static_asset.frag");
     EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(fragment)), 0x976bbadca29ae05bull);
     Contains(fragment,
