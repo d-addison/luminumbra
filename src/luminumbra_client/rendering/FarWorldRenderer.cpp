@@ -1040,8 +1040,6 @@ void FarWorldRenderer::CaptureDiagnostic(FarWorldSelection selection,
     diagnostic_.draws = draws;
     diagnostic_.indices = indices;
     diagnostic_.submission_occurred = draws != 0;
-    if (advanced && selection.effective == FarWorldMode::Ladder)
-        diagnostic_.upload = last_frame_;
     if (session_) {
         ProjectFarWorldSessionDiagnostic(session_->Diagnostic(), session_numeric_, diagnostic_);
         diagnostic_.source_failure = refresh_work_ && !refresh_failure_.ok()
@@ -1050,6 +1048,8 @@ void FarWorldRenderer::CaptureDiagnostic(FarWorldSelection selection,
         diagnostic_.refresh_work = refresh_work_;
         return;
     }
+    if (advanced && selection.effective == FarWorldMode::Ladder)
+        diagnostic_.upload = last_frame_;
     if (fixture_) {
         if (selection.effective == FarWorldMode::Ladder) {
             diagnostic_.water_capability = fixture_->WaterCapability();

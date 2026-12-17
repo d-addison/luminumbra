@@ -10,6 +10,10 @@
 #include <span>
 #include <utility>
 
+namespace Luminumbra::Systems {
+class FarDensityRow;
+}
+
 namespace Luminumbra::World {
 
 // Constant-storage coverage accumulator. Start validates coordinates/intent;
@@ -95,6 +99,8 @@ struct FarFrozenCaptureSource {
     // Required explicit committed water truth, even for dry worlds.
     std::function<std::optional<FarFrozenWaterSample>(std::int64_t, std::int64_t)> water;
     FarFrozenWaterOverride parked_water, live_water;
+    // Codec-validated tiles pinned to the same snapshot as committed.
+    std::shared_ptr<const std::vector<FarOverlayTile>> overlays;
 };
 
 // Closed, spacing-aligned finite support. Capture adds one sample on every axis
@@ -137,6 +143,8 @@ public:
     FarFrozenCaptureWork& operator=(const FarFrozenCaptureWork&) = delete;
     bool ChargeHeight();
     bool ChargeDensity();
+    bool ChargeDensity(std::uint64_t count);
+    std::uint64_t RemainingDensity() const;
     bool ChargeWater();
     bool CheckDeadline();
     bool deadline_exceeded() const {
@@ -169,6 +177,12 @@ struct FarFrozenCaptureLimits {
     // Per-image caps still apply; immutable images retain no callbacks or counters.
     FarFrozenCaptureWork* work = nullptr;
     FarFrozenCaptureDeadline deadline{};
+    // Optional owner-held slice for resumable pumps. The controller rearms
+    // this between frames. Yielding preserves the cursor and both hard clocks.
+    const FarFrozenCaptureDeadline* frame_slice = nullptr;
+    bool ShouldYield() const {
+        return frame_slice && frame_slice->expired();
+    }
 };
 enum class FarFrozenCaptureError : std::uint8_t {
     None,
@@ -322,9 +336,13 @@ private:
                        const FarFrozenCaptureSource& source,
                        const FarFrozenCaptureLimits& limits,
                        const std::shared_ptr<FarVolumeMemoryPool>& pool);
-    FarFrozenCaptureError Step();
+    // Only the producer can prove that all terrain layers are absent after
+    // validating the complete halo. The input owner retains this scratch.
+    friend class FarWorldAuthorityProducer;
+    Systems::FarDensityRow* pristine_row_ = nullptr;
+    FarFrozenCaptureError Step(std::uint64_t remaining, std::uint64_t& units);
     FarFrozenCaptureError Column();
-    FarFrozenCaptureError Density();
+    FarFrozenCaptureError Density(std::uint64_t remaining, std::uint64_t& units);
     void HashStep();
     enum class Phase {
         Source,

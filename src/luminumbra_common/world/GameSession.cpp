@@ -7206,6 +7206,22 @@ bool GameSession::PrepareCreatureSave(const std::filesystem::path& save_dir,
     return true;
 }
 
+namespace {
+
+// Only indexed saves can bind a tile to a committed generation; others have nothing to publish.
+// The outer scope includes disk-only edits brought across by a save-as.
+bool PublishFarEdits(const std::filesystem::path& save_dir,
+                     const Systems::SHIELD_WorldSystem& world,
+                     std::vector<std::string>& errors) {
+    if (!Persistence::SaveTransaction::active_for(save_dir)) {
+        return true;
+    }
+    const auto* facts = Persistence::WorldSaveService::SaveFactsScope::active_for(save_dir);
+    return facts && facts->far_edits().publish(save_dir, world, errors);
+}
+
+} // namespace
+
 bool GameSession::SaveWorldStateToImpl(const std::filesystem::path& save_dir,
                                        WorldStateSaveReport* report,
                                        bool full_snapshot,
@@ -7500,6 +7516,7 @@ bool GameSession::SaveWorldStateToImpl(const std::filesystem::path& save_dir,
         bool ok = true;
         if (write_chunks)
             ok = prepared_chunks.publish(&errors);
+        ok = ok && PublishFarEdits(save_dir, *m_worldSystem, errors);
         // A region replacement can succeed before a later writer fails. Invalidate
         // derived authority after every chunk attempt, including partial failures,
         // so an older worker result cannot integrate against newly persisted chunks.
@@ -8005,6 +8022,7 @@ bool GameSession::ReadPreparedWorldState(
             error.find(Persistence::SimulationPendingState::kMember) != std::string::npos ||
             error.find("Saved-input admission refused:") == 0 ||
             error.find("Corrupt regional energy record:") == 0 ||
+            error.find("far overlay") != std::string::npos ||
             error.starts_with("inconsistent snapshot: aether_state.efs") ||
             error.find("Corrupt creature authority:") == 0 ||
             error.find(luminumbra::ai::kCreaturePath) != std::string::npos ||

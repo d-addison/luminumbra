@@ -1171,6 +1171,13 @@ RenderContext RenderPipeline::make_particle_context(const Camera& camera) {
     ctx.sky_ambient_color = m_skyAmbientColor;
     ctx.time_seconds = m_wall_clock_time; // Per-frame snapshot used for shader sway.
     ctx.point_lights = &m_point_lights_this_frame;
+    // Dust tests the mote and its receiver against this frame's lighting inputs.
+    ctx.shadow_depth_array = m_frame_lighting_ctx.shadow_depth_array;
+    ctx.cascade_splits = m_frame_lighting_ctx.cascade_splits;
+    ctx.light_space_matrices = m_frame_lighting_ctx.light_space_matrices;
+    ctx.gbuffer_inverse_projection = m_frame_lighting_ctx.gbuffer_inverse_projection;
+    ctx.gbuffer_normal = m_frame_lighting_ctx.gbuffer_normal;
+    ctx.gbuffer_albedo = m_frame_lighting_ctx.gbuffer_albedo;
     ctx.gbuffer_depth = GlResources::legacy_texture(
         m_render_registry, "gbuffer_depth", m_gbuffer_pass->gbuffer().depth_texture);
     ctx.lit_scene = adopt_fbo(GlResources::target_name(m_render_registry, "lighting_fbo"));

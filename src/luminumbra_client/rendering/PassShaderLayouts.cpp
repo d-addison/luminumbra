@@ -1,5 +1,7 @@
 #include "PassShaderLayouts.h"
 
+#include <set>
+#include <stdexcept>
 #include <utility>
 
 namespace Luminumbra::Rendering {
@@ -233,6 +235,9 @@ const std::vector<PassShaderLayout>& AllPassShaderLayouts() {
                          e.pass_name = "magical_particles";
                          e.samplers = {
                              {"u_sceneDepth", SamplerType::Sampler2D, -1},
+                             {"u_shadowCascades", SamplerType::Sampler2DArray, 1},
+                             {"u_dustNormal", SamplerType::Sampler2D, 2},
+                             {"u_dustAlbedo", SamplerType::Sampler2D, 3},
                          };
                          return e;
                      }()});
@@ -276,21 +281,28 @@ const std::vector<PassShaderLayout>& AllPassShaderLayouts() {
                          return expected;
                      }()});
 
+        std::set<std::pair<std::string_view, std::string_view>> identities;
+        for (const auto& entry : v) {
+            if (!identities.emplace(entry.layout_name, entry.variant()).second)
+                throw std::logic_error("Duplicate pass shader variant for " + entry.layout_name);
+        }
         return v;
     }();
     return kLayouts;
 }
 
-const PassShaderLayout* FindPassShaderLayout(std::string_view layout_name) {
+const PassShaderLayout* FindPassShaderLayout(std::string_view layout_name,
+                                             std::string_view variant) {
     for (const auto& entry : AllPassShaderLayouts()) {
-        if (entry.layout_name == layout_name)
+        if (entry.layout_name == layout_name && entry.variant() == variant)
             return &entry;
     }
     return nullptr;
 }
 
-const ExpectedLayout* FindPassExpectedLayout(std::string_view layout_name) {
-    const PassShaderLayout* entry = FindPassShaderLayout(layout_name);
+const ExpectedLayout* FindPassExpectedLayout(std::string_view layout_name,
+                                             std::string_view variant) {
+    const PassShaderLayout* entry = FindPassShaderLayout(layout_name, variant);
     return entry ? &entry->expected : nullptr;
 }
 

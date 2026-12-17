@@ -43,6 +43,8 @@ PYTHON_TESTS = (
     "tools/gates/test_diagnostic_capture.py",
 
     "tools/ci/test_compile_shaders.py",
+    "tools/ci/test_shader_sources.py",
+    "tools/ci/test_shader_module_cache.py",
     "tools/ci/test_ui_layout_contract.py",
     "tools/ci/test_rmlui_source.py",
     "tools/ci/test_rmlui_source_cancellation.py",
@@ -93,6 +95,7 @@ PYTHON_TESTS = (
     "tools/ci/test_replay_source_contract.py",
     "tools/ci/test_engine_game_boundary.py",
     "tools/ci/test_workflow_ccache_provisioning.py",
+    "tools/ci/test_workflow_fast_linker.py",
     "tools/ci/test_msvc_environment_reads.py",
     "tools/ci/test_engine_version_scan.py",
     "test/tools/test_region_fixture_capture_contract.py",
@@ -212,6 +215,7 @@ PYTHON_MODULES = {
     "tools/gates/check-diagnostic-capture.py",
 
     "tools/ci/compile_shaders.py",
+    "tools/ci/reflect_shader.py",
     "tools/ci/rmlui_source.py",
     "tools/ci/check_acceptance_matrix.py",
     "tools/ci/check_v03_receipt.py",
