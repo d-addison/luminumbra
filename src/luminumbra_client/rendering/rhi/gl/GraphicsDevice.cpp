@@ -2,11 +2,13 @@
 #include "../../AttributedGl.h"
 #include "../../FarWorldReplay.h"
 #include "../../RenderContext.h"
+#include "../ParticleDraw.h"
 #include "../Program.h"
 #include "../SceneDraw.h"
 #include "../ShadowDraw.h"
 #include "../StaticDraw.h"
 #include "../WaterDraw.h"
+#include "../WaterfallDraw.h"
 #include "Compute.h"
 #include "Resources.h"
 
@@ -548,6 +550,17 @@ private:
                 command.resources, declared_layout(command.program), command.textures, bindings))
             return false;
         return Gl::draw_scene(command, std::span(bindings).first(command.textures.size()));
+    }
+    bool draw_particles(const ParticleDraw& command) override {
+        Bindings bindings{};
+        const auto* layout = declared_layout(command.program);
+        if (!valid_extent(command.extent) || !layout || layout->pass_name != "magical_particles" ||
+            !resolve_textures(command.resources, layout, command.textures, bindings))
+            return false;
+        return Gl::draw_particles(command, std::span(bindings).first(command.textures.size()));
+    }
+    bool draw_waterfalls(const WaterfallDraw& command) override {
+        return valid_extent(command.extent) && Gl::draw_waterfalls(command);
     }
     WaterResult draw_water(const WaterDraw& command) override {
         Bindings bindings{};

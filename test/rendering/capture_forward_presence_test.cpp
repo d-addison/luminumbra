@@ -290,7 +290,7 @@ std::string WhitespaceFree(std::string source) {
 
 TEST(ForwardPresenceJoin, OriginalSubmissionAndStageReadbackRemainWired) {
     const auto targets = ReadSource("src/luminumbra_client/rendering/GBufferTargets.cpp");
-    const auto waterfall = ReadSource("src/luminumbra_client/rendering/passes/WaterfallPass.cpp");
+    const auto waterfall = ReadSource("src/luminumbra_client/rendering/rhi/gl/WaterfallDraw.cpp");
     EXPECT_NE(targets.find("state_->forward_presence->submit(submission, id)"), std::string::npos);
     EXPECT_NE(targets.find("state_->forward_presence->unavailable()"), std::string::npos);
     EXPECT_NE(targets.find("!forward_presence->fresh()"), std::string::npos);
@@ -299,7 +299,10 @@ TEST(ForwardPresenceJoin, OriginalSubmissionAndStageReadbackRemainWired) {
               std::string::npos);
     EXPECT_NE(targets.find("!state_->forward_presence->can_sample()"), std::string::npos);
     EXPECT_NE(waterfall.find("for (GLint part = 0; part < 2; ++part)"), std::string::npos);
-    EXPECT_NE(waterfall.find("mesh_key += \"/pool\""), std::string::npos);
+    EXPECT_NE(waterfall.find("suffix = \"/pool\""), std::string::npos);
+    EXPECT_NE(WhitespaceFree(waterfall).find(
+                  "if(part==1)tail=std::copy(suffix.begin(),suffix.end(),tail);"),
+              std::string::npos);
     EXPECT_NE(WhitespaceFree(waterfall).find("+part*6,6)"), std::string::npos);
     for (const auto token : {"GL_PACK_ALIGNMENT",
                              "GL_PACK_ROW_LENGTH",

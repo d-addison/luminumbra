@@ -2,11 +2,12 @@
 
 #include "../RenderContext.h"
 #include "../RenderFrameTypes.h"
+#include "../RenderResourceRegistry.h"
+#include "../rhi/ParticleDraw.h"
 
 #include <array>
 #include <cstdint>
 #include <filesystem>
-#include <glad/glad.h>
 #include <glm/glm.hpp>
 #include <memory>
 #include <span>
@@ -57,11 +58,12 @@ class Shader;
 class ParticlePass {
 public:
     struct CallerState {
-        GLboolean cull_enabled = GL_FALSE;
+        u8 cull_enabled = 0;
         static CallerState QueryExternal();
     };
     // --- Pinned capacities (documented design). ---
-    static constexpr std::size_t kMaxInstances = 65536; // global ring pool
+    static constexpr std::size_t kMaxInstances =
+        Rhi::ParticleBuffers::kMaxInstances;            // global ring pool
     static constexpr std::size_t kMaxEmitters = 256;    // concurrent emitters
     // Instance stride: pos(12) + size(4) + color(4) + atlasLayer(2) + rot(1) +
     // aspect(1). : the final 2-byte slot, formerly a
@@ -74,20 +76,11 @@ public:
     static constexpr float kMaxStreakAspect = 16.0f;
     // Double-buffer the persistent mapping so the CPU writes frame N+1 while the
     // GPU may still be reading frame N (avoids a coherent-write hazard).
-    static constexpr std::size_t kRingFrames = 2;
+    static constexpr std::size_t kRingFrames = Rhi::ParticleBuffers::kRingFrames;
 
     // Packed 24-byte instance record (matches the GL vertex-attribute layout).
     // Trivially copyable; written straight into the persistent mapping.
-#pragma pack(push, 1)
-    struct InstanceRecord {
-        float pos[3];         // world position
-        float size;           // billboard half-extent (world units)
-        uint8_t color[4];     // rgba8 (a = emissive opacity scale)
-        uint16_t atlas_layer; // array-texture layer
-        int8_t rotation;      // snorm8 rotation (angle/pi in [-1,1])
-        uint8_t streak;       // unorm8 streak aspect (aspect/kMaxStreakAspect)
-    };
-#pragma pack(pop)
+    using InstanceRecord = Rhi::ParticleInstance;
     static_assert(sizeof(InstanceRecord) == kInstanceStride,
                   "particle instance must be 24 bytes (documented design)");
 
@@ -166,10 +159,10 @@ public:
         return m_shader;
     }
     u32 vao() const {
-        return m_vao;
+        return m_buffers.vao();
     }
     u32 instance_buffer(std::size_t ring) const {
-        return m_instance_vbo[ring % kRingFrames];
+        return m_buffers.instance_buffer(ring % kRingFrames);
     }
     bool has_emitters() const {
         return !m_active_emitters.empty();
@@ -349,15 +342,13 @@ private:
     void spawn_from_emitter(ActiveEmitter& emitter, float dt);
     void retire_emitter_particles(uint32_t emitter_index);
     void retire_switched_precipitation();
-    void map_instances_for_frame();
     //  spawn a small splash burst at world_pos using the registered
     // splash template emitter (no-op when none registered). Render-only.
     void spawn_splash_burst(const glm::vec3& world_pos, int count, ActiveEmitter& splash_template);
 
     std::unique_ptr<Shader> m_shader;
-    u32 m_vao = 0;
-    std::array<u32, kRingFrames> m_instance_vbo{};
-    std::array<InstanceRecord*, kRingFrames> m_instance_ptr{};
+    Rhi::ParticleBuffers m_buffers;
+    RenderResourceRegistry m_external;
     std::size_t m_ring_cursor = 0;
 
     std::vector<ActiveEmitter> m_active_emitters;

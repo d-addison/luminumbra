@@ -79,10 +79,11 @@ class UploadBudgetWiring(unittest.TestCase):
         update = compact(body(source, "void WaterfallPass::update_liveness("))
         for stage in (draw, update):
             self.assertIn("reset_draw_diagnostics();", stage)
-        # Both shipping and diagnostic submissions record one sheet (pool is excluded).
-        self.assertEqual(draw.count("m_sheet_draws[i] = 1;"), 2)
-        self.assertEqual(draw.count("++m_frame_sheet_draws;"), 2)
-        self.assertLess(draw.index("if (live < 0.02f)"), draw.index("m_sheet_draws[i] = 1;"))
+        self.assertLess(draw.index("if (live < 0.02f)"), draw.index("m_visible.push_back({i, uniforms});"))
+        self.assertIn(".sheets = m_visible", draw)
+        self.assertIn(".submitted = m_sheet_draws", draw)
+        self.assertIn("if (Rhi::current_device().graphics().draw_waterfalls(draw)) "
+                      "m_frame_sheet_draws = m_visible.size();", draw)
         header = read(RENDERING / "passes/WaterfallPass.h")
         self.assertIn("return m_sheet_sites;", header)
         self.assertIn("return m_waterfall_pass->waterfall_sites();", self.header)
@@ -119,10 +120,16 @@ class UploadBudgetWiring(unittest.TestCase):
         self.assertNotIn("debug_max_water_depth_mm", target)
 
     def test_waterfall_submission_counters_cover_shipping_and_capture(self):
-        source = read(RENDERING / "passes/WaterfallPass.cpp")
-        draw = compact(body(source, "void WaterfallPass::execute("))
-        self.assertEqual(draw.count("m_sheet_draws[i] = 1;"), 2)
-        self.assertEqual(draw.count("++m_frame_sheet_draws;"), 2)
+        source = read(RENDERING / "rhi/gl/WaterfallDraw.cpp")
+        draw = compact(body(source, "bool Gl::draw_waterfalls("))
+        # One update per live sheet, after either the split capture or the combined draw.
+        self.assertEqual(draw.count("draw.submitted[i] = 1;"), 1)
+        self.assertEqual(draw.count("AttributedGl::Submit("), 2)
+        self.assertIn("const auto submit_arrays = glDrawArrays;", draw)
+        for entry in ("submit_arrays", "glDrawArrays"):
+            self.assertLess(draw.index("AttributedGl::Submit( " + entry + ","),
+                            draw.index("draw.submitted[i] = 1;"))
+        self.assertIn("} draw.submitted[i] = 1; } } glBindVertexArray(0);", draw)
 
     def test_waterfall_crest_foam_uses_defined_smoothstep_edges(self):
         shader = compact(read(ROOT / "res/shaders/waterfall.frag"))
@@ -298,14 +305,16 @@ class UploadBudgetWiring(unittest.TestCase):
         draw = compact(body(read(RENDERING / "passes/WaterfallPass.cpp"),
                             "void WaterfallPass::execute("))
         self.assertIn("const auto uniforms = sheet_uniforms(i);", draw)
-        self.assertIn("glUniform1f(sheet_loc[kSheetCrestY], uniforms.crest_y);", draw)
-        self.assertNotIn("glUniform1f(sheet_loc[kSheetCrestY], s.crest.y);", draw)
+        adapter = compact(body(read(RENDERING / "rhi/gl/WaterfallDraw.cpp"),
+                               "bool Gl::draw_waterfalls("))
+        self.assertIn("glUniform1f(sheet_loc[kSheetCrestY], uniforms.crest_y);", adapter)
+        self.assertNotIn("glUniform1f(sheet_loc[kSheetCrestY], s.crest.y);", adapter)
         self.assertLess(draw.index("const float live = uniforms.live_factor;"),
                         draw.index("if (live < 0.02f)"))
         update = compact(body(read(RENDERING / "passes/WaterfallPass.cpp"),
                               "void WaterfallPass::update_liveness("))
         self.assertIn("Rendering::LiveWaterFactorAt(world, m_sheet_sites[i])", update)
-        self.assertLess(draw.index("continue;"), draw.index("glDrawArrays"))
+        self.assertLess(draw.index("continue;"), draw.index("graphics().draw_waterfalls(draw)"))
 
     def test_waterfall_spray_reuses_prepared_site_liveness_before_particle_motion(self):
         source = read(RENDERING / "passes/WaterfallPass.cpp")
@@ -3972,7 +3981,9 @@ class SkyAppearanceWiring(unittest.TestCase):
         self.assertIn("rec.rotation = p.emitter_index == m_ambient_emitter_index ? "
                       "std::numeric_limits<int8_t>::min() : "
                       "static_cast<int8_t>(std::lround(angle_norm * 127.0f));", update)
-        setup = compact(body(particles, "void ParticlePass::init_buffers("))
+        adapter = read(RENDERING / "rhi/gl/ParticleDraw.cpp")
+        self.assertIn("m_buffers.init();", body(particles, "void ParticlePass::init_buffers("))
+        setup = compact(body(adapter, "void ParticleBuffers::init("))
         self.assertIn("kMaxInstances * sizeof(InstanceRecord)", setup)
         self.assertIn("glVertexAttribIFormat(6, 1, GL_BYTE, "
                       "offsetof(InstanceRecord, rotation))", setup)
@@ -4022,18 +4033,21 @@ class SkyAppearanceWiring(unittest.TestCase):
             FragColor = finalColor;
         """), compact(shader))
         particle_pass = read(ROOT / "src/luminumbra_client/rendering/passes/ParticlePass.cpp")
-        blend = compact(body(particle_pass, "void ParticlePass::apply_blend_state()"))
+        adapter = read(RENDERING / "rhi/gl/ParticleDraw.cpp")
+        self.assertIn("Rhi::apply_particle_blend();", body(particle_pass, "void ParticlePass::apply_blend_state()"))
+        self.assertIn("apply_particle_blend();", body(adapter, "bool Gl::draw_particles("))
+        blend = compact(body(adapter, "void apply_particle_blend()"))
         self.assertIn("glBlendFuncSeparate(GL_ONE, GL_ONE_MINUS_SRC_ALPHA, GL_ZERO, GL_ONE);",
                       blend)
-        self.assertIn('draw_shader->setInt("u_alphaBlendBatch", any_alpha ? 1 : 0);', particle_pass)
-        self.assertEqual(particle_pass.count("glBlendFunc"), 1)
+        self.assertIn('Rhi::set_uniform(program, "u_alphaBlendBatch", any_alpha ? 1 : 0);', particle_pass)
+        self.assertEqual(adapter.count("glBlendFunc"), 1)
         context = body(read(RENDERING / "RenderPipeline.cpp"), "RenderPipeline::make_particle_context(")
         for name in ("shadow_depth_array", "cascade_splits", "light_space_matrices",
                      "gbuffer_inverse_projection", "gbuffer_normal", "gbuffer_albedo"):
             self.assertIn(f"ctx.{name} = m_frame_lighting_ctx.{name};", context)
             self.assertIn(f"ctx.{name}", particle_pass)
         self.assertIn("glBindTextures(1, static_cast<GLsizei>(textures.size()), textures.data());",
-                      particle_pass)
+                      adapter)
         smoke = read(ROOT / "test/rendering/render_smoke_test.cpp")
         native = body(smoke, "TEST(RenderSmokeTest, ReversedDepthSoftParticlesFadeAgainstGeometry)")
         for assertion in ("EXPECT_FLOAT_EQ(alpha(0), 0.0f)",

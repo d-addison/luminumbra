@@ -143,6 +143,8 @@ struct Blit {
 struct ComputeDispatch;
 struct SceneDraw;
 struct ShadowDraw;
+struct ParticleDraw;
+struct WaterfallDraw;
 struct WaterDraw;
 struct WaterResult;
 struct StaticBatch;
@@ -166,6 +168,8 @@ public:
     [[nodiscard]] virtual bool draw_shadow(const ShadowDraw& draw) = 0;
     [[nodiscard]] virtual bool draw_static(const StaticBatch& batch) = 0;
     [[nodiscard]] virtual bool draw_scene(const SceneDraw& draw) = 0;
+    [[nodiscard]] virtual bool draw_particles(const ParticleDraw& draw) = 0;
+    [[nodiscard]] virtual bool draw_waterfalls(const WaterfallDraw& draw) = 0;
     [[nodiscard]] virtual WaterResult draw_water(const WaterDraw& draw) = 0;
     [[nodiscard]] virtual bool draw_glass(const GlassAccum& draw) = 0;
     [[nodiscard]] virtual bool resolve_glass(const GlassResolve& draw) = 0;

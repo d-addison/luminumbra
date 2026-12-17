@@ -29,7 +29,12 @@ DrawInputs draw_inputs(const RenderContext& ctx, RenderResourceRegistry& registr
         inputs.shared = ctx.fullscreen;
     } else {
         auto& shared = inputs.shared;
-        shared = Resources::fullscreen_inputs(registry, ctx.screen_quad_vao);
+        // Forward geometry hosts have no fullscreen VAO. Importing zero would
+        // retire the quad already captured by later stages in this frame.
+        if (ctx.screen_quad_vao)
+            shared = Resources::fullscreen_inputs(registry, ctx.screen_quad_vao);
+        else
+            shared.scene = registry.lit_scene();
         shared.sampled_depth = texture("gbuffer_depth", ctx.gbuffer_depth);
         if (ctx.lit_scene.id && ctx.lit_scene.id != Resources::name(registry, shared.scene.target))
             shared.scene.target =
