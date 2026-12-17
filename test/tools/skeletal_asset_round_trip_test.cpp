@@ -1638,8 +1638,9 @@ TEST(SkinImportQualification, RefusesMalformedAnimationByRuleBeforeOutput) {
                            "animation.accessor");
     ExpectRefusedWithEdits(SkinRig{}, {{R"("bufferView": 9, )", ""}}, "animation.accessor");
     ExpectRefusedWithEdits(SkinRig{},
-                           {{R"("byteLength": 24})", R"("byteLength": 24, "byteStride": 4})"},
-                            {R"("bufferView": 9)", R"("bufferView": 2)"}},
+                           // The last view holds only the translation keys. A stride that
+                           // passes storage validation still makes the key data non-dense.
+                           {{R"("byteLength": 24}],)", R"("byteLength": 24, "byteStride": 12}],)"}},
                            "animation.accessor");
     ExpectRefusedWithEdits(SkinRig{},
                            {{R"({"sampler": 1, "target": {"node": 0, "path": "translation"}})",
