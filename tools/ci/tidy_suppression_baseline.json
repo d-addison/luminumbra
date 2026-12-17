@@ -120,7 +120,7 @@
         "readability-function-cognitive-complexity"
       ],
       "scope": [],
-      "target": "static void HandlePlayerVerbs ( ClientAppContext & g_app , GLFWwindow * window , GameState currentState , const RuntimeScenarioConfig & scenario_config , const std : : filesystem : : path & root_dir , Luminumbra : : Client : : PlayerController * g_playerController , Luminumbra : : Rendering : : Camera * g_camera , Luminumbra : : Client : : IAudioManager * audioManager , Luminumbra : : world : : GameSession * gameSession , Luminumbra : : Rendering : : RenderPipeline & renderPipeline , ProcgenPlantState & g_procgen , const UiInputRouter & inputRouter , double frame_seconds ) {"
+      "target": "static void HandlePlayerVerbs ( ClientAppContext & g_app , GLFWwindow * window , GameState currentState , const RuntimeScenarioConfig & scenario_config , const std : : filesystem : : path & root_dir , Luminumbra : : Client : : PlayerController * g_playerController , Luminumbra : : Rendering : : Camera * g_camera , Luminumbra : : Client : : IAudioManager * audioManager , Luminumbra : : world : : GameSession * gameSession , ProcgenPlantState & g_procgen , const UiInputRouter & inputRouter , double frame_seconds ) {"
     },
     {
       "path": "src/luminumbra_client/main_client.cpp",
