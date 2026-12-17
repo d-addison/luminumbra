@@ -148,8 +148,12 @@ void attach_forward(std::optional<GBufferDiagnosticAttachment>& diagnostic_attac
                     TargetHandle handle,
                     Extent extent) {
     const auto framebuffer = Gl::Resources::name(registry, handle);
-    if (!framebuffer)
+    if (!framebuffer || !glIsFramebuffer(framebuffer)) {
+        // A stale target must refuse the active capture just like a missing
+        // color attachment. Silently skipping it could certify deferred IDs.
+        diagnostic_attachment.emplace(0u, 0u, DiagnosticExtent{extent.width, extent.height});
         return;
+    }
     GLint color_texture = 0;
     GLint attachment_type = 0;
     glGetNamedFramebufferAttachmentParameteriv(

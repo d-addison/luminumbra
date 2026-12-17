@@ -3,7 +3,6 @@
 #include "DiagnosticTargets.h"
 #include "GBuffer.h"
 
-#include <array>
 #include <cstddef>
 #include <memory>
 #include <string>
@@ -49,7 +48,7 @@ public:
     // Sticky submission refusal, separate from unsupported producer coverage.
     bool refused() const;
     bool deferred_attached() const;
-    // The caller keeps the forward framebuffer alive until detach (or scope exit).
+    // Adapter bridge for forward passes. The caller retains both objects until detach.
     bool attach_forward(std::uint32_t framebuffer,
                         std::uint32_t color_texture,
                         const DiagnosticExtent& extent);
@@ -76,41 +75,7 @@ public:
                      DiagnosticPass pass = DiagnosticPass::GBuffer);
 
 private:
-    struct State {
-        explicit State(DiagnosticDrawTable& draw_table);
-        ~State();
-        DiagnosticTargets* targets = nullptr;
-        DiagnosticDrawTable& table;
-        // The target owner outlives this scope. Detach before resetting the lease.
-        DiagnosticTargets::AttachmentLease attachment_lease;
-        DiagnosticTargets* forward_targets = nullptr;
-        // Optional caller-owned, frame-bound evidence; outlives the scope.
-        DiagnosticForwardPresence* forward_presence = nullptr;
-        std::uint32_t framebuffer = 0;
-        // GL guarantees at least eight draw buffers; refuse contexts above this
-        // bounded snapshot capacity rather than partially restoring their state.
-        std::array<std::uint32_t, 32> buffers{};
-        std::array<std::uint8_t, 4> color_mask{};
-        int buffer_count = 0;
-        bool failed = false;
-        bool snapshot_failed = false;
-        bool captured = false;
-        bool refused = false;
-        bool forward = false;
-        bool forward_captured = false;
-        struct Variant {
-            std::string vertex;
-            std::string fragment;
-            bool ladder;
-            bool zero_ids;
-            std::vector<std::string> feedback_varyings;
-            std::unique_ptr<Shader> shader;
-            int identity;
-        };
-        // Deferred and contributor variants share the kMaxVariants program budget.
-        std::vector<Variant> variants;
-        std::string_view failure;
-    };
+    struct State;
     static void SetCurrent(GBufferDiagnosticCapture* capture);
     bool
     attach_target(const GBuffer& gbuffer, const DiagnosticExtent& extent, bool forward = false);
