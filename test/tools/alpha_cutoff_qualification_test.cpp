@@ -318,7 +318,7 @@ TEST(AlphaCutoffQualification, FirstMipMatchesTheBestAchievableCoverageOracle) {
         ASSERT_EQ(Import({input.string(), reference.string(), "--srgb", "--alpha-cutoff", "0"}), 0);
         const Ltex unscaled = ReadLtex(reference);
         ASSERT_GE(unscaled.mips.size(), 2u);
-        for (const int percent : {10, 25, 50, 75, 90}) {
+        for (const int percent : {1, 2, 5, 10, 25, 50, 75, 90, 99}) {
             const Decimal cutoff = Percent(percent);
             SCOPED_TRACE(std::string(fixture.name) + " cutoff " + cutoff.text);
             ASSERT_EQ(
@@ -335,6 +335,25 @@ TEST(AlphaCutoffQualification, FirstMipMatchesTheBestAchievableCoverageOracle) {
                                           fixture.image.texels()));
         }
     }
+}
+
+TEST(AlphaCutoffQualification, SeparatesAdjacentCoverageStepsAtLowCutoffs) {
+    TempDirectory temp;
+    const auto input = temp.path() / "stripes.png";
+    const auto output = temp.path() / "stripes.ltex";
+    // At byte threshold one, both filtered alpha values can cross the threshold
+    // between consecutive multiples of 1/256. Half coverage is still attainable.
+    Rgba stripes{4, 2, {}};
+    for (size_t i = 0; i < stripes.texels(); ++i)
+        stripes.pixels.insert(stripes.pixels.end(),
+                              {20, 100, 40, static_cast<uint8_t>(i % 2 ? 0 : 180)});
+    ASSERT_NO_FATAL_FAILURE(WritePng(input, stripes));
+    ASSERT_EQ(Import({input.string(), output.string(), "--srgb", "--alpha-cutoff", "0.0025"}), 0);
+    const auto result = ReadLtex(output);
+    ASSERT_EQ(result.mips.size(), 3u);
+    EXPECT_EQ(result.mips[0].pixels, stripes.pixels);
+    EXPECT_EQ(CountCovered(result.mips[1].pixels, 1), 1u);
+    EXPECT_EQ(CountCovered(result.mips[2].pixels, 1), 1u);
 }
 
 // Deeper levels compound earlier scaling and symmetric texels share a scale factor, so
