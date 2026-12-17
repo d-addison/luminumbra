@@ -6,6 +6,7 @@
 #include <array>
 #include <chrono>
 #include <fstream>
+#include <glad/glad.h>
 #include <iostream>
 #include <iterator>
 #include <sstream>

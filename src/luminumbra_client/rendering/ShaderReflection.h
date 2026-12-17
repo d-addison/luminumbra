@@ -1,5 +1,8 @@
 #pragma once
 
+#include <cstdint>
+#include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -53,6 +56,8 @@ enum class SamplerType {
     USamplerCubeArray,
 };
 
+std::string SamplerName(SamplerType type);
+
 struct ReflectedSampler {
     std::string name;
     SamplerType type = SamplerType::Unknown;
@@ -69,11 +74,69 @@ struct ReflectedOutput {
     int location = -1;
 };
 
+// GL-free v1 vocabulary shared with tools/ci/shader_layout.schema.json.
+// Types use GLSL spellings. A zero member count denotes a runtime storage tail.
+// Policy and default bytes are authored by the manifest, never inferred from GL.
+struct ShaderMember {
+    std::string name;
+    std::string type;
+    int offset = 0;
+    int count = 1;
+    int array_stride = 0;
+    int matrix_stride = 0;
+    std::string major = "none";
+    bool required = true;
+    std::string reason{};
+};
+
+struct ShaderResource {
+    std::string name;
+    std::string kind;
+    std::set<std::string> stages;
+    int set = -1;
+    int binding = -1;
+    int gl_slot = -1;
+    int count = 1;
+    std::string access = "read";
+    std::string scalar{};
+    std::string dimension{};
+    bool comparison = false;
+    int block_size = 0;
+    std::vector<ShaderMember> members{};
+    std::vector<std::uint8_t> default_bytes{};
+    bool required = true;
+    std::string reason{};
+};
+
+struct ShaderStageIo {
+    std::string name;
+    std::string stage;
+    std::string direction;
+    int location = -1;
+    std::string type;
+    int count = 1;
+    std::string interpolation = "smooth";
+    bool required = true;
+    std::string reason{};
+};
+
+struct ShaderLayoutV1 {
+    std::string program;
+    std::string variant;
+    std::set<std::string> stages;
+    std::vector<ShaderStageIo> io{};
+    std::vector<ShaderResource> resources{};
+};
+
 struct ReflectedLayout {
     std::vector<ReflectedSampler> samplers;
     std::vector<ReflectedBlock> uniform_blocks;
     std::vector<ReflectedBlock> storage_blocks;
     std::vector<ReflectedOutput> outputs;
+    std::optional<ShaderLayoutV1> abi{};
+    // A linked GL program exposes endpoints and physical slots only. Compare the
+    // logical bindings, interstage IO, access and defaults on the offline path.
+    bool linked_gl = false;
 
     const ReflectedSampler* find_sampler(std::string_view name) const;
     const ReflectedBlock* find_uniform_block(std::string_view name) const;
@@ -96,15 +159,19 @@ struct ExpectedLayout {
     std::vector<ExpectedSampler> samplers;
     std::vector<ExpectedBlock> uniform_blocks;
     std::vector<ExpectedBlock> storage_blocks;
+    std::optional<ShaderLayoutV1> abi{}; // Opt in per program variant.
 };
 
 struct ValidationResult {
-    bool ok = true;           // false only on a HARD mismatch (type / binding-point)
+    bool ok = true;           // false on a hard mismatch
     bool had_warning = false; // a soft issue (an expected sampler the linker stripped)
     std::string diagnostic;   // human-readable; empty when fully clean
 };
 
 // Validate a pass's expected layout against the reflected layout.
+//
+// V1 requires exact agreement on every observable field. Only named declarations
+// marked optional with a reason may be absent. Unmigrated layouts use the rules below.
 //
 // Hard failure (ok=false): an expected sampler/block is PRESENT in the program but
 //   has the wrong type or a wrong binding/unit. This is the "renders garbage"

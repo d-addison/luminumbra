@@ -1,6 +1,7 @@
 #include "ShaderReflection.h"
 #include <cstdint>
 
+#include <algorithm>
 #include <array>
 #include <utility>
 
@@ -92,6 +93,331 @@ SamplerType sampler_type(GLenum type) {
             return SamplerType::Unknown;
     }
 }
+
+template<size_t N>
+std::array<GLint, N> query(GLuint program,
+                           GLenum interface_type,
+                           GLuint index,
+                           const std::array<GLenum, N>& properties) {
+    std::array<GLint, N> values{};
+    glGetProgramResourceiv(program,
+                           interface_type,
+                           index,
+                           static_cast<GLsizei>(N),
+                           properties.data(),
+                           static_cast<GLsizei>(N),
+                           nullptr,
+                           values.data());
+    return values;
+}
+
+GLuint resource_count(GLuint program, GLenum interface_type) {
+    GLint count = 0;
+    glGetProgramInterfaceiv(program, interface_type, GL_ACTIVE_RESOURCES, &count);
+    return static_cast<GLuint>(count);
+}
+
+std::string resource_name(GLuint program, GLenum interface_type, GLuint index, GLint length) {
+    if (length <= 0)
+        return {};
+    std::string name(static_cast<size_t>(length), '\0');
+    GLsizei written = 0;
+    glGetProgramResourceName(program, interface_type, index, length, &written, name.data());
+    name.resize(static_cast<size_t>(written));
+    return name;
+}
+
+std::string base_name(std::string name) {
+    if (name.ends_with("[0]"))
+        name.resize(name.size() - 3);
+    return name;
+}
+
+std::set<std::string> visibility(GLuint program, GLenum interface_type, GLuint index) {
+    constexpr auto props = std::to_array<GLenum>({GL_REFERENCED_BY_VERTEX_SHADER,
+                                                  GL_REFERENCED_BY_GEOMETRY_SHADER,
+                                                  GL_REFERENCED_BY_FRAGMENT_SHADER,
+                                                  GL_REFERENCED_BY_COMPUTE_SHADER});
+    constexpr auto stages = std::to_array({"vert", "geom", "frag", "comp"});
+    const auto flags = query(program, interface_type, index, props);
+    std::set<std::string> result;
+    for (size_t i = 0; i < flags.size(); ++i)
+        if (flags[i])
+            result.insert(stages[i]);
+    return result;
+}
+
+std::string value_type(GLint type) {
+    switch (type) {
+        case GL_FLOAT:
+            return "float";
+        case GL_FLOAT_VEC2:
+            return "vec2";
+        case GL_FLOAT_VEC3:
+            return "vec3";
+        case GL_FLOAT_VEC4:
+            return "vec4";
+        case GL_FLOAT_MAT2:
+            return "mat2";
+        case GL_FLOAT_MAT2x3:
+            return "mat2x3";
+        case GL_FLOAT_MAT2x4:
+            return "mat2x4";
+        case GL_FLOAT_MAT3x2:
+            return "mat3x2";
+        case GL_FLOAT_MAT3:
+            return "mat3";
+        case GL_FLOAT_MAT3x4:
+            return "mat3x4";
+        case GL_FLOAT_MAT4x2:
+            return "mat4x2";
+        case GL_FLOAT_MAT4x3:
+            return "mat4x3";
+        case GL_FLOAT_MAT4:
+            return "mat4";
+        case GL_INT:
+            return "int";
+        case GL_INT_VEC2:
+            return "ivec2";
+        case GL_INT_VEC3:
+            return "ivec3";
+        case GL_INT_VEC4:
+            return "ivec4";
+        case GL_UNSIGNED_INT:
+            return "uint";
+        case GL_UNSIGNED_INT_VEC2:
+            return "uvec2";
+        case GL_UNSIGNED_INT_VEC3:
+            return "uvec3";
+        case GL_UNSIGNED_INT_VEC4:
+            return "uvec4";
+        case GL_BOOL:
+            return "bool";
+        case GL_BOOL_VEC2:
+            return "bvec2";
+        case GL_BOOL_VEC3:
+            return "bvec3";
+        case GL_BOOL_VEC4:
+            return "bvec4";
+        case GL_DOUBLE:
+            return "double";
+        case GL_DOUBLE_VEC2:
+            return "dvec2";
+        case GL_DOUBLE_VEC3:
+            return "dvec3";
+        case GL_DOUBLE_VEC4:
+            return "dvec4";
+        case GL_DOUBLE_MAT2:
+            return "dmat2";
+        case GL_DOUBLE_MAT2x3:
+            return "dmat2x3";
+        case GL_DOUBLE_MAT2x4:
+            return "dmat2x4";
+        case GL_DOUBLE_MAT3x2:
+            return "dmat3x2";
+        case GL_DOUBLE_MAT3:
+            return "dmat3";
+        case GL_DOUBLE_MAT3x4:
+            return "dmat3x4";
+        case GL_DOUBLE_MAT4x2:
+            return "dmat4x2";
+        case GL_DOUBLE_MAT4x3:
+            return "dmat4x3";
+        case GL_DOUBLE_MAT4:
+            return "dmat4";
+#ifdef GL_INT64_ARB
+        case GL_INT64_ARB:
+            return "int64_t";
+        case GL_UNSIGNED_INT64_ARB:
+            return "uint64_t";
+#endif
+        default:
+            return "unknown";
+    }
+}
+
+void describe_uniform(ShaderResource& resource, GLenum type, SamplerType sampler) {
+    if (sampler != SamplerType::Unknown) {
+        resource.kind = "sampled_image";
+        const auto spelling = SamplerName(sampler);
+        resource.scalar = spelling.starts_with('u')   ? "uint"
+                          : spelling.starts_with('i') ? "int"
+                                                      : "float";
+        resource.dimension = spelling.substr(spelling.find("sampler") + 7);
+        resource.comparison = resource.dimension.ends_with("Shadow");
+        if (resource.comparison)
+            resource.dimension.resize(resource.dimension.size() - 6);
+        return;
+    }
+    // GL image types are three consecutive ranges in the same dimension order.
+    constexpr auto dimensions = std::to_array({"1D",
+                                               "2D",
+                                               "3D",
+                                               "2DRect",
+                                               "Cube",
+                                               "Buffer",
+                                               "1DArray",
+                                               "2DArray",
+                                               "CubeArray",
+                                               "2DMS",
+                                               "2DMSArray"});
+    static_assert(GL_IMAGE_2D_MULTISAMPLE_ARRAY - GL_IMAGE_1D + 1 == dimensions.size());
+    if (type >= GL_IMAGE_1D && type <= GL_UNSIGNED_INT_IMAGE_2D_MULTISAMPLE_ARRAY) {
+        resource.kind = "storage_image";
+        resource.scalar = type >= GL_UNSIGNED_INT_IMAGE_1D ? "uint"
+                          : type >= GL_INT_IMAGE_1D        ? "int"
+                                                           : "float";
+        resource.dimension = dimensions[(type - GL_IMAGE_1D) % dimensions.size()];
+    } else {
+        // A loose value must show up as an extra declaration on a migrated program.
+        resource.kind = "loose_uniform";
+    }
+}
+
+void reflect_uniforms(GLuint program, ReflectedLayout& layout, ShaderLayoutV1& abi) {
+    constexpr auto props = std::to_array<GLenum>(
+        {GL_TYPE, GL_LOCATION, GL_NAME_LENGTH, GL_ARRAY_SIZE, GL_BLOCK_INDEX});
+    const auto count = resource_count(program, GL_UNIFORM);
+    for (GLuint index = 0; index < count; ++index) {
+        const auto [type, location, length, extent, block] =
+            query(program, GL_UNIFORM, index, props);
+        if (block >= 0)
+            continue;
+        const auto sampler = sampler_type(static_cast<GLenum>(type));
+        auto name = resource_name(program, GL_UNIFORM, index, length);
+        if (name.empty() || name.starts_with("gl_"))
+            continue;
+        ShaderResource resource;
+        resource.name = base_name(name);
+        resource.count = extent;
+        resource.stages = visibility(program, GL_UNIFORM, index);
+        describe_uniform(resource, static_cast<GLenum>(type), sampler);
+        if (resource.kind != "loose_uniform" && location >= 0)
+            glGetUniformiv(program, location, &resource.gl_slot);
+        if (sampler != SamplerType::Unknown)
+            layout.samplers.push_back(
+                {name.substr(0, name.find('[')), sampler, location < 0 ? 0 : resource.gl_slot});
+        if (resource.kind != "loose_uniform" && location >= 0) {
+            for (int i = 1; i < extent; ++i) {
+                GLint unit = -1;
+                glGetUniformiv(program, location + i, &unit);
+                if (unit != resource.gl_slot + i) {
+                    resource.gl_slot = -1; // Noncontiguous arrays cannot satisfy a v1 remap.
+                    break;
+                }
+            }
+        }
+        abi.resources.push_back(std::move(resource));
+    }
+}
+
+ShaderMember reflect_member(GLuint program, GLenum interface_type, GLuint index) {
+    constexpr auto props = std::to_array<GLenum>({GL_NAME_LENGTH,
+                                                  GL_TYPE,
+                                                  GL_OFFSET,
+                                                  GL_ARRAY_SIZE,
+                                                  GL_ARRAY_STRIDE,
+                                                  GL_MATRIX_STRIDE,
+                                                  GL_IS_ROW_MAJOR});
+    const auto [length, type, offset, extent, stride, matrix, row] =
+        query(program, interface_type, index, props);
+    auto name = base_name(resource_name(program, interface_type, index, length));
+    const auto separator = name.find('.');
+    if (separator != std::string::npos)
+        name.erase(0, separator + 1);
+    return {name,
+            value_type(type),
+            offset,
+            extent,
+            stride,
+            matrix,
+            matrix == 0 ? "none"
+            : row       ? "row"
+                        : "column"};
+}
+
+void reflect_blocks(GLuint program,
+                    GLenum interface_type,
+                    ReflectedLayout& layout,
+                    ShaderLayoutV1& abi) {
+    constexpr auto props = std::to_array<GLenum>(
+        {GL_NAME_LENGTH, GL_BUFFER_BINDING, GL_BUFFER_DATA_SIZE, GL_NUM_ACTIVE_VARIABLES});
+    const bool uniform = interface_type == GL_UNIFORM_BLOCK;
+    auto& legacy = uniform ? layout.uniform_blocks : layout.storage_blocks;
+    const auto first = abi.resources.size();
+    const auto count = resource_count(program, interface_type);
+    for (GLuint index = 0; index < count; ++index) {
+        const auto [length, binding, size, active] = query(program, interface_type, index, props);
+        const auto name = resource_name(program, interface_type, index, length);
+        legacy.push_back({name, binding});
+        ShaderResource block;
+        block.name = base_name(name);
+        block.kind = uniform ? "uniform_block" : "storage_block";
+        block.stages = visibility(program, interface_type, index);
+        block.gl_slot = binding;
+        block.block_size = size;
+        if (active > 0) {
+            std::vector<GLint> variables(static_cast<size_t>(active));
+            constexpr GLenum property = GL_ACTIVE_VARIABLES;
+            glGetProgramResourceiv(
+                program, interface_type, index, 1, &property, active, nullptr, variables.data());
+            for (GLint variable : variables) {
+                auto member = reflect_member(program,
+                                             uniform ? GL_UNIFORM : GL_BUFFER_VARIABLE,
+                                             static_cast<GLuint>(variable));
+                // GL reports a minimum allocation for a runtime tail, Cross reports the fixed
+                // prefix.
+                if (!uniform && member.count == 0)
+                    block.block_size = member.offset;
+                block.members.push_back(std::move(member));
+            }
+        }
+        abi.resources.push_back(std::move(block));
+    }
+
+    // GL lists one block per array element in arbitrary order. Keep the legacy
+    // names and check the full consecutive remap before folding into a v1 row.
+    for (size_t i = first; i < abi.resources.size(); ++i) {
+        auto& element = abi.resources[i];
+        const auto bracket = element.name.find('[');
+        if (bracket == std::string::npos)
+            continue;
+        const auto base = element.name.substr(0, bracket);
+        const auto head = std::ranges::find(abi.resources, base, &ShaderResource::name);
+        if (head == abi.resources.end() || head->kind != element.kind)
+            continue; // An orphan element remains an extra active declaration.
+        ++head->count;
+        const auto offset = element.gl_slot - head->gl_slot;
+        if (offset <= 0 || element.name != base + "[" + std::to_string(offset) + "]")
+            head->gl_slot = -1;
+        head->stages.insert(element.stages.begin(), element.stages.end());
+        element.name.clear();
+    }
+    std::erase_if(abi.resources, [](const auto& block) { return block.name.empty(); });
+}
+
+void reflect_io(GLuint program,
+                GLenum interface_type,
+                ReflectedLayout& layout,
+                ShaderLayoutV1& abi) {
+    constexpr auto props =
+        std::to_array<GLenum>({GL_LOCATION, GL_NAME_LENGTH, GL_TYPE, GL_ARRAY_SIZE});
+    const bool input = interface_type == GL_PROGRAM_INPUT;
+    const auto count = resource_count(program, interface_type);
+    for (GLuint index = 0; index < count; ++index) {
+        const auto [location, length, type, extent] = query(program, interface_type, index, props);
+        auto name = resource_name(program, interface_type, index, length);
+        if (!input)
+            layout.outputs.push_back({name, location});
+        if (!name.starts_with("gl_"))
+            abi.io.push_back({base_name(std::move(name)),
+                              input ? "vert" : "frag",
+                              input ? "in" : "out",
+                              location,
+                              value_type(type),
+                              extent});
+    }
+}
 } // namespace
 
 bool operator==(SamplerType type, std::uint32_t legacy_type) {
@@ -104,132 +430,13 @@ ReflectedLayout ReflectProgramLayout(GLuint program) {
     if (program == 0)
         return layout;
 
-    // --- Active uniforms: keep only the sampler-typed ones. The default-block
-    // scalar/vector uniforms are validated by the uniform setters elsewhere; the
-    // resource-binding contract is the samplers + blocks. ----------------------
-    GLint num_uniforms = 0;
-    glGetProgramInterfaceiv(program, GL_UNIFORM, GL_ACTIVE_RESOURCES, &num_uniforms);
-    const std::array<GLenum, 3> uni_props = {GL_TYPE, GL_LOCATION, GL_NAME_LENGTH};
-    for (GLint i = 0; i < num_uniforms; ++i) {
-        std::array<GLint, 3> vals{};
-        glGetProgramResourceiv(program,
-                               GL_UNIFORM,
-                               static_cast<GLuint>(i),
-                               static_cast<GLsizei>(uni_props.size()),
-                               uni_props.data(),
-                               static_cast<GLsizei>(vals.size()),
-                               nullptr,
-                               vals.data());
-        const auto type = sampler_type(static_cast<GLenum>(vals[0]));
-        if (type == SamplerType::Unknown)
-            continue;
-        const GLint location = vals[1];
-        const GLint name_len = vals[2];
-        if (name_len <= 0)
-            continue;
-        std::string name(static_cast<size_t>(name_len), '\0');
-        glGetProgramResourceName(
-            program, GL_UNIFORM, static_cast<GLuint>(i), name_len, nullptr, name.data());
-        if (!name.empty() && name.back() == '\0')
-            name.pop_back();
-        // Array samplers introspect as "name[0]"; normalise to the base name so a
-        // pass declares the plain identifier it wrote in the shader.
-        const auto bracket = name.find('[');
-        if (bracket != std::string::npos)
-            name.erase(bracket);
-
-        ReflectedSampler s;
-        s.name = name;
-        s.type = type;
-        s.unit = 0;
-        if (location >= 0) {
-            // Post-link the sampler holds its layout(binding=) default, else 0.
-            glGetUniformiv(program, location, &s.unit);
-        }
-        layout.samplers.push_back(std::move(s));
-    }
-
-    // --- Uniform blocks (UBOs). ------------------------------------------------
-    GLint num_ubo = 0;
-    glGetProgramInterfaceiv(program, GL_UNIFORM_BLOCK, GL_ACTIVE_RESOURCES, &num_ubo);
-    const std::array<GLenum, 2> blk_props = {GL_BUFFER_BINDING, GL_NAME_LENGTH};
-    for (GLint i = 0; i < num_ubo; ++i) {
-        std::array<GLint, 2> vals{};
-        glGetProgramResourceiv(program,
-                               GL_UNIFORM_BLOCK,
-                               static_cast<GLuint>(i),
-                               static_cast<GLsizei>(blk_props.size()),
-                               blk_props.data(),
-                               static_cast<GLsizei>(vals.size()),
-                               nullptr,
-                               vals.data());
-        const GLint binding = vals[0];
-        const GLint name_len = vals[1];
-        if (name_len <= 0)
-            continue;
-        std::string name(static_cast<size_t>(name_len), '\0');
-        glGetProgramResourceName(
-            program, GL_UNIFORM_BLOCK, static_cast<GLuint>(i), name_len, nullptr, name.data());
-        if (!name.empty() && name.back() == '\0')
-            name.pop_back();
-        layout.uniform_blocks.push_back(ReflectedBlock{std::move(name), binding});
-    }
-
-    // --- Shader-storage blocks (SSBOs). ---------------------------------------
-    GLint num_ssbo = 0;
-    glGetProgramInterfaceiv(program, GL_SHADER_STORAGE_BLOCK, GL_ACTIVE_RESOURCES, &num_ssbo);
-    for (GLint i = 0; i < num_ssbo; ++i) {
-        std::array<GLint, 2> vals{};
-        glGetProgramResourceiv(program,
-                               GL_SHADER_STORAGE_BLOCK,
-                               static_cast<GLuint>(i),
-                               static_cast<GLsizei>(blk_props.size()),
-                               blk_props.data(),
-                               static_cast<GLsizei>(vals.size()),
-                               nullptr,
-                               vals.data());
-        const GLint binding = vals[0];
-        const GLint name_len = vals[1];
-        if (name_len <= 0)
-            continue;
-        std::string name(static_cast<size_t>(name_len), '\0');
-        glGetProgramResourceName(program,
-                                 GL_SHADER_STORAGE_BLOCK,
-                                 static_cast<GLuint>(i),
-                                 name_len,
-                                 nullptr,
-                                 name.data());
-        if (!name.empty() && name.back() == '\0')
-            name.pop_back();
-        layout.storage_blocks.push_back(ReflectedBlock{std::move(name), binding});
-    }
-
-    // --- Fragment outputs (draw-buffer / attachment slots). -------------------
-    GLint num_out = 0;
-    glGetProgramInterfaceiv(program, GL_PROGRAM_OUTPUT, GL_ACTIVE_RESOURCES, &num_out);
-    const std::array<GLenum, 2> out_props = {GL_LOCATION, GL_NAME_LENGTH};
-    for (GLint i = 0; i < num_out; ++i) {
-        std::array<GLint, 2> vals{};
-        glGetProgramResourceiv(program,
-                               GL_PROGRAM_OUTPUT,
-                               static_cast<GLuint>(i),
-                               static_cast<GLsizei>(out_props.size()),
-                               out_props.data(),
-                               static_cast<GLsizei>(vals.size()),
-                               nullptr,
-                               vals.data());
-        const GLint location = vals[0];
-        const GLint name_len = vals[1];
-        if (name_len <= 0)
-            continue;
-        std::string name(static_cast<size_t>(name_len), '\0');
-        glGetProgramResourceName(
-            program, GL_PROGRAM_OUTPUT, static_cast<GLuint>(i), name_len, nullptr, name.data());
-        if (!name.empty() && name.back() == '\0')
-            name.pop_back();
-        layout.outputs.push_back(ReflectedOutput{std::move(name), location});
-    }
-
+    layout.linked_gl = true;
+    auto& abi = layout.abi.emplace();
+    reflect_uniforms(program, layout, abi);
+    reflect_blocks(program, GL_UNIFORM_BLOCK, layout, abi);
+    reflect_blocks(program, GL_SHADER_STORAGE_BLOCK, layout, abi);
+    reflect_io(program, GL_PROGRAM_INPUT, layout, abi);
+    reflect_io(program, GL_PROGRAM_OUTPUT, layout, abi);
     return layout;
 }
 

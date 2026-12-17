@@ -14,18 +14,26 @@
 #include <string_view>
 #include <vector>
 
+#include <dlfcn.h>
 #include <fcntl.h>
 #include <unistd.h>
-
-// Supplied by the runner's LD_PRELOAD library. Its sandbox signal probe
-// intentionally runs without the observer.
-extern "C" void lum_pl_fail_next_directory_sync() __attribute__((weak));
 
 namespace {
 namespace fs = std::filesystem;
 using namespace Luminumbra::Persistence;
 using Errors = std::vector<std::string>;
 constexpr auto kPlant = "chunks/region/plant-entities.json";
+
+// Supplied by the runner's LD_PRELOAD library, whose sandbox signal probe
+// intentionally runs without the observer. It is looked up at run time because
+// linkers such as mold bind an undefined weak reference in an executable to
+// null at link time, which would hide the preloaded hook.
+using DirectorySyncFault = void (*)();
+DirectorySyncFault DirectorySyncFaultHook() {
+    static const auto hook = reinterpret_cast<DirectorySyncFault>(
+        dlsym(RTLD_DEFAULT, "lum_pl_fail_next_directory_sync"));
+    return hook;
+}
 
 std::string_view Environment(const char* key) {
     const char* value = std::getenv(key);
@@ -90,7 +98,7 @@ struct Injection {
         // Both operations catch and report exceptions at these boundaries.
         if (step == "before-rollback" || step == "commit-point")
             throw std::runtime_error("Injected failure at " + std::string(step));
-        lum_pl_fail_next_directory_sync();
+        DirectorySyncFaultHook()();
     }
 };
 
@@ -154,7 +162,7 @@ TEST(RecoveryQualificationWorker, Run) {
     const auto parsed = std::from_chars(nth.begin(), nth.end(), count);
     ASSERT_TRUE(parsed.ec == std::errc{} && parsed.ptr == nth.end() && count > 0);
     ASSERT_TRUE(kill.empty() || fault.empty());
-    ASSERT_TRUE(fault.empty() || lum_pl_fail_next_directory_sync != nullptr);
+    ASSERT_TRUE(fault.empty() || DirectorySyncFaultHook() != nullptr);
     const auto cell = fs::current_path();
     ASSERT_TRUE(root == cell / "save" || root == cell / "powerloss/save");
     ASSERT_EQ(fs::canonical(root), root);
