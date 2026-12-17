@@ -43,6 +43,8 @@ PYTHON_TESTS = (
     "tools/gates/test_diagnostic_capture.py",
 
     "tools/ci/test_compile_shaders.py",
+    "tools/ci/test_shader_sources.py",
+    "tools/ci/test_shader_module_cache.py",
     "tools/ci/test_ui_layout_contract.py",
     "tools/ci/test_rmlui_source.py",
     "tools/ci/test_rmlui_source_cancellation.py",
@@ -212,6 +214,7 @@ PYTHON_MODULES = {
     "tools/gates/check-diagnostic-capture.py",
 
     "tools/ci/compile_shaders.py",
+    "tools/ci/reflect_shader.py",
     "tools/ci/rmlui_source.py",
     "tools/ci/check_acceptance_matrix.py",
     "tools/ci/check_v03_receipt.py",

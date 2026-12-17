@@ -1162,6 +1162,8 @@ add_executable(pass_context_test
     rendering/rhi_fullscreen_test.cpp
     rendering/rhi_compute_test.cpp
     rendering/rhi_draw_test.cpp
+    rendering/rhi_7m_test.cpp
+    rendering/rhi_7c_test.cpp
     rendering/diagnostic_inspector_test.cpp
     rendering/diagnostic_contributions_test.cpp
     # Evidence reuse, stable surface slots and column-local invalidation on both backends.
@@ -4517,9 +4519,10 @@ add_test(NAME RenderSoakTraversalFixtures COMMAND render_measurement_test soak)
 add_executable(traversal_soak_test
     rendering/traversal_soak_test.cpp
     ../src/luminumbra_common/world/FarWantedSet.cpp
+    ../src/luminumbra_client/rendering/rhi/gl/TerrainPool.cpp
     ../src/luminumbra_client/rendering/passes/ChunkGeometryPool.cpp)
 target_include_directories(traversal_soak_test PRIVATE ../src ../src/luminumbra_common ../include)
-target_link_libraries(traversal_soak_test PRIVATE entt glm glad nlohmann_json)
+target_link_libraries(traversal_soak_test PRIVATE entt glm glad nlohmann_json gl_debug_groups_test_support)
 luminumbra_configure_first_party_target(traversal_soak_test)
 add_test(NAME RenderTraversalSoakSmoke COMMAND "${Python3_EXECUTABLE}" -I -B
     "${CMAKE_SOURCE_DIR}/tools/perf/check_soak_drift.py"
@@ -4575,6 +4578,8 @@ add_test(NAME ContainmentLinkClosurePython COMMAND "${Python3_EXECUTABLE}" -I -B
     ${CMAKE_SOURCE_DIR}/tools/ci/test_containment_link_closure.py)
 add_test(NAME AsanShardContractPython COMMAND "${Python3_EXECUTABLE}" -I -B
     ${CMAKE_SOURCE_DIR}/tools/ci/test_asan_shards.py)
+add_test(NAME CompareRhiMigrationPython COMMAND "${Python3_EXECUTABLE}" -I -B
+    ${CMAKE_SOURCE_DIR}/test/rendering/test_compare_rhi_migration.py)
 add_test(NAME RawGlCallBudget COMMAND "${Python3_EXECUTABLE}" -I -B
     ${CMAKE_SOURCE_DIR}/tools/ci/check_raw_gl.py)
 add_test(NAME RawGlCallBudgetFixtures COMMAND "${Python3_EXECUTABLE}" -I -B
