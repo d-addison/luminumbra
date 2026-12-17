@@ -310,6 +310,8 @@ bool StepCreatureAvatars(entt::registry& registry,
             return std::ranges::find(roster, entity, &Participant::entity) != roster.end();
         });
     }
+    if (entities.empty() && !physics.avatar_character_slot_count())
+        return false;
     // Release all resuming capsules before any new freeze can consume their
     // slots. Both passes visit only the participating physics creatures.
     for (auto entity : entities) {
@@ -2284,6 +2286,9 @@ GameSession::~GameSession() {
 void GameSession::ResetBodyRoster() {
     m_bodyView.reset();
     m_bodyViewOwners.clear();
+    m_bipeds = false;
+    m_bodyInput = {};
+    m_lastBodyInput = 0;
     m_bodyParticipants.clear();
     m_bodyRoster = {};
     m_bodyCustody.clear();
@@ -2636,6 +2641,14 @@ std::uint32_t GameSession::TickSimulation(double frame_dt, bool defer_water_auth
         const std::uint64_t current_tick = first_tick + i;
         // Standalone session hosts also step creature controllers. Reuse a host's
         // successful barrier for this tick; otherwise prepare before any tick writes.
+        if (m_bipeds && m_bodyInput && current_tick != m_lastBodyInput) {
+            if (!m_bodyInput(current_tick)) {
+                m_simulationClock.return_unconsumed_ticks(ticks_executed - i);
+                SettleWaterAuthority(defer_water_authority);
+                return i;
+            }
+            m_lastBodyInput = current_tick;
+        }
         if (!PrepareSimulationCollisions(current_tick)) {
             m_simulationClock.return_unconsumed_ticks(ticks_executed - i);
             SettleWaterAuthority(defer_water_authority);
@@ -5182,7 +5195,7 @@ bool GameSession::SetHostSimulationAnchors(std::span<const Vec3> anchors) {
     return true;
 }
 void GameSession::StepHostPhysics() {
-    if (SimulationHostIntegrationEnabled() && m_physicsSystem) {
+    if ((SimulationHostIntegrationEnabled() || m_bipeds) && m_physicsSystem) {
         // Host rigid bodies use the same fixed boundary as regional consumers.
         // Creature avatars are stepped by their admitted consumer below.
         const auto fixed_dt = static_cast<float>(m_simulationClock.fixed_dt());
@@ -5192,6 +5205,8 @@ void GameSession::StepHostPhysics() {
                                                        Components::CreatureComponent,
                                                        Components::TransformComponent>();
         if (physics_creatures.begin() == physics_creatures.end()) {
+            if (m_bipeds && !m_physicsSystem->avatar_character_slot_count())
+                return;
             m_physicsSystem->update_avatars(fixed_dt);
             ++m_bodyTrace.avatar_updates;
         }
@@ -5430,6 +5445,114 @@ GameSession::FindBodyParticipant(const body::BodyKey& key) const {
     return nullptr;
 }
 
+bool GameSession::SelectBipeds() {
+    if (!m_physicsSystem || m_physicsSystem->has_player_controller() ||
+        (!m_bipeds && !m_bodyRoster.empty()))
+        return false;
+    const auto& plan = luminumbra::game::Bipeds().spawn;
+    const auto values = EffectiveIdentityValues();
+    m_bipeds = plan.profile &&
+               values.ComputeIdentity() ==
+                   values.ComputeBodyIdentity({World::PhysicsOwnerState::ControllerVersion(true),
+                                               plan.policy_epoch,
+                                               plan.profile->authority_sha256,
+                                               plan.profile->rig_authority,
+                                               plan.item_digest,
+                                               plan.module_digest});
+    return m_bipeds;
+}
+
+bool GameSession::GatherBipedAt(body::BodyKey key,
+                                Vec3 feet,
+                                body::CandidateSet& out,
+                                body::WorkBudget& work) {
+    if (!m_bipeds || !m_physicsSystem || m_simulationBatchInProgress)
+        return false;
+    auto probe = std::make_unique<body::PreparedCollisionView>();
+    if (!m_physicsSystem->sample_clearance(feet, *probe))
+        return false;
+    const body::GatherBox box{feet - Vec3(1.0f, 65536.0f, 1.0f), feet + Vec3(1.0f, 65536.0f, 1.0f)};
+    if (body::GatherCandidates(*probe, box, out, work) != body::SweepFault::None)
+        return false;
+    for (auto index : m_bodyRoster.SortedIndices()) {
+        const auto& entry = m_bodyRoster.entries()[index];
+        const auto& state = entry.ledger.state();
+        if (state.key != key &&
+            body::BodyCandidates(
+                state.key, entry.shapes, state.position_mm, state.yaw, {}, 0, out, work) !=
+                body::SweepFault::None)
+            return false;
+    }
+    body::FinalizeCandidates(out);
+    return true;
+}
+
+bool GameSession::AdmitBiped(body::BodyKey key, Vec3 feet, entt::entity entity) {
+    if (!m_bipeds || !key.valid() || !key.generation || FindBodyParticipant(key) ||
+        m_bodyRoster.size() >= body::kViewOwnerBudget ||
+        (key.kind != body::BodyKind::Avatar &&
+         (key.kind != body::BodyKind::Creature || !m_transientWorld || entity == entt::null)))
+        return false;
+    body::CandidateSet scene;
+    body::WorkBudget work;
+    if (!GatherBipedAt(key, feet, scene, work))
+        return false;
+    auto spawn = luminumbra::game::Bipeds().spawn;
+    spawn.player = {body::BodyKind::Avatar, key.id, key.generation};
+    for (const auto& c : scene.view())
+        if (c.kind != body::CandidateKind::BodyShape)
+            spawn.geometry.push_back(c);
+    body::RestoredBodies owners;
+    std::string error;
+    feet.y += 1.8f * 0.95f;
+    if (!body::AdmitSpawn(spawn, feet, GetSimulationTickCount(), owners, error))
+        return false;
+    auto& entry = owners.roster.entries().front();
+    auto state = entry.ledger.state();
+    state.key = key;
+    body::SweepFault fault{};
+    if (body::Separation(entry.shapes, {state.position_mm, state.yaw}, scene.view(), 0, fault) <
+            -body::kPerchToleranceMm ||
+        fault != body::SweepFault::None)
+        return false;
+    entry.ledger = body::IntentLedger(state, spawn.profile->verbs);
+    if (!AddBodyParticipant(std::move(entry), entity))
+        return false;
+    if (entity != entt::null) {
+        if (auto* source = m_registry.try_get<luminumbra::ai::BodyWishSource>(entity))
+            source->profile = spawn.profile;
+    }
+    return true;
+}
+
+bool GameSession::RelocateBiped(body::BodyKey key, const body::SweepPose& pose) {
+    auto* entry = m_bodyRoster.Find(key);
+    if (!entry || key.kind != body::BodyKind::Avatar)
+        return false;
+    const auto& policy = luminumbra::game::Bipeds().spawn;
+    body::CandidateSet scene;
+    body::WorkBudget work;
+    body::SweepFault fault{};
+    if (!GatherBipedAt(key, MillimetresToMetres(pose.position_mm), scene, work) ||
+        body::Separation(policy.standing, pose, scene.view(), 0, fault) < 0 ||
+        fault != body::SweepFault::None)
+        return false;
+    auto state = entry->ledger.state();
+    if (state.action_id || entry->ledger.buffered_commands() || !state.ledger.queue.empty())
+        return false;
+    state.position_mm = pose.position_mm;
+    state.yaw = pose.yaw;
+    state.velocity_mm_s = {};
+    state.position_residual = {};
+    state.support = {};
+    state.posture = 0;
+    if (!body::WriteBiped(*policy.profile, {}, state))
+        return false;
+    entry->ledger = body::IntentLedger(state, policy.profile->verbs);
+    entry->shapes = policy.standing;
+    return true;
+}
+
 bool GameSession::AddBodyParticipant(body::BodyEntry entry,
                                      entt::entity entity,
                                      body::BodyLoad load) {
@@ -5645,13 +5768,27 @@ void GameSession::StepBodyRoster(std::uint64_t tick,
         return body::DefaultPoseDigest(key, state, boundary);
     };
 
-    m_lastBodyStep = body::StepBodies(m_bodyRoster, tick, hooks);
+    if (m_bipeds) {
+        const auto load = [&](body::BodyKey key) {
+            return FindBodyParticipant(key)->load;
+        };
+        const luminumbra::game::BipedFrame frame{
+            {*view, *BodyMediumView(), lease, m_bodyViewOwners, load},
+            m_bodyCustody,
+            m_groundObjects,
+            m_numericSeed};
+        m_lastBodyStep = luminumbra::game::StepBipeds(m_bodyRoster, tick, hooks, frame);
+    } else {
+        m_lastBodyStep = body::StepBodies(m_bodyRoster, tick, hooks);
+    }
     switch (m_lastBodyStep.status) {
         case body::StepStatus::Idle:
             ++m_bodyTrace.idle_steps;
             return;
         case body::StepStatus::Refused:
             ++m_bodyTrace.refused_steps;
+            if (m_bipeds)
+                LatchRegionFault(tick, std::string(body::SweepFaultName(m_lastBodyStep.fault)));
             return;
         case body::StepStatus::Published:
             break;
@@ -5667,6 +5804,8 @@ void GameSession::StepBodyRoster(std::uint64_t tick,
             continue;
         }
         const Vec3 feet = MillimetresToMetres(publication.anchor_mm);
+        if (m_bodyInput && publication.key == luminumbra::game::Bipeds().spawn.player)
+            SetLocalPlayerSimulationPosition(feet, true);
         if (participant->slot != body::kNoHostSlot) {
             m_physicsSystem->set_avatar_frozen(participant->slot, true, feet);
         }
@@ -7241,6 +7380,10 @@ bool GameSession::SaveWorldStateToImpl(const std::filesystem::path& save_dir,
         m_worldSystem->quiesce_streaming_jobs_for_save();
     }
     const auto& plan = m_continuationOptions.body_plan;
+    if (m_bipeds && !plan &&
+        (!m_bodyCustody.empty() ||
+         (m_bodyInput && !body::CanSaveSpawn(luminumbra::game::Bipeds().spawn, m_bodyRoster))))
+        return false;
     if (plan && !m_continuationOptions.owner_continuation &&
         (!IsSimulationTickBoundary() || !m_bodyCustody.empty() ||
          BodyContinuationIdentity().empty() || !body::CanSaveSpawn(*plan, m_bodyRoster)))
@@ -7253,7 +7396,7 @@ bool GameSession::SaveWorldStateToImpl(const std::filesystem::path& save_dir,
     }
     const auto* owner_record = m_continuationOptions.owner_continuation ? &owner_bytes : nullptr;
     full_snapshot = full_snapshot || m_continuationOptions.owner_continuation;
-    write_metadata = write_metadata || m_continuationOptions.owner_continuation || plan;
+    write_metadata = write_metadata || m_continuationOptions.owner_continuation || plan || m_bipeds;
     const auto save = [&]() {
         // Capture on the executing thread, including validation, nested writers and failures.
         // Report work independently of dirty acknowledgement or transaction success.

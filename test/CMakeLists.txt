@@ -2184,6 +2184,7 @@ add_executable(world_open_refusal_test
     # One owner per tick: the session and runner hosts.
     simulation/BodyHosts_test.cpp
     simulation/BodyServerCutover_test.cpp
+    simulation/BipedRoster_test.cpp
     net/BodyPredictionHistory_test.cpp
     common/BodyReplayCheckpoints_test.cpp
     persistence/PlayerBodyContinuation_test.cpp
@@ -2381,7 +2382,7 @@ target_link_libraries(client_policy_test PRIVATE
     glm::glm
 )
 
-# Real key callback + ownership router + developer console + PlayerController: a one-shot
+# Real key callback + ownership router + developer console + LocalBodyHost: a one-shot
 # Jump/Crouch queued before a capture opens must never replay after it closes. Uses a
 # hidden no-API window (no GL context) and the shared client library.
 add_executable(input_capture_one_shot_test
@@ -2393,6 +2394,7 @@ add_executable(input_capture_one_shot_test
     client/BodyAimView_test.cpp
     client/BodyHostCutover_test.cpp
 )
+target_compile_definitions(input_capture_one_shot_test PRIVATE LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
 target_include_directories(input_capture_one_shot_test PRIVATE
 ../src
 ../src/luminumbra_client
@@ -2472,7 +2474,7 @@ target_link_libraries(gamepad_input_test PRIVATE
     gtest_main glfw Threads::Threads spdlog::spdlog command_registry_test_support)
 luminumbra_configure_first_party_target(gamepad_input_test)
 
-# Gamepad frames through the real PlayerController (hidden no-API window, no physics).
+# Gamepad frames through the real LocalBodyHost (hidden no-API window, no physics).
 add_executable(gamepad_player_controller_test client/gamepad_player_controller_test.cpp)
 target_include_directories(gamepad_player_controller_test PRIVATE
     ../src ../src/luminumbra_client)
@@ -4649,6 +4651,9 @@ set_tests_properties(PythonFloorContract PROPERTIES TIMEOUT 120)
 add_test(NAME StaticPreviewRuntimeClosureContract COMMAND "${Python3_EXECUTABLE}" -I -B
     ${CMAKE_SOURCE_DIR}/test/static_preview/test_runtime_closure.py)
 set_tests_properties(StaticPreviewRuntimeClosureContract PROPERTIES TIMEOUT 30)
+add_test(NAME BodyHostCutover.Writers COMMAND "${Python3_EXECUTABLE}" -I -B
+    "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_body_host_cutover.py")
+set_tests_properties(BodyHostCutover.Writers PROPERTIES TIMEOUT 30)
 add_test(NAME RegionAuthorityWiringContract COMMAND "${Python3_EXECUTABLE}" -I -B
     ${CMAKE_SOURCE_DIR}/test/tools/test_region_authority_wiring.py)
 set_tests_properties(RegionAuthorityWiringContract PROPERTIES TIMEOUT 30)

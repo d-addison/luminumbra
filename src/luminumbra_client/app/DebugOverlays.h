@@ -15,7 +15,6 @@ struct GLFWwindow;
 
 namespace Luminumbra::Client {
 class IAudioManager;
-class PlayerController;
 class RmlUiManager;
 } // namespace Luminumbra::Client
 namespace Luminumbra::Rendering {
@@ -31,23 +30,21 @@ class SystemConfig;
 
 namespace Luminumbra::Client::App {
 
-// Borrowed for one overlay call. The pointer conversion keeps the legacy
-// caller building until main owns the local host.
+// Borrowed for one overlay call. Environment and HUD drain independently.
 class PlayerOverlayInput {
 public:
-    PlayerOverlayInput(PlayerController* legacy)
-        : m_legacy(legacy) {}
+    PlayerOverlayInput(PlayerCommands* commands)
+        : m_commands(commands) {}
     PlayerOverlayInput(PlayerCommands& commands)
         : m_commands(&commands) {}
     [[nodiscard]] const PlayerOverlayInput* get() const {
-        return m_commands || m_legacy ? this : nullptr;
+        return m_commands ? this : nullptr;
     }
     [[nodiscard]] bool photo_mode_active() const;
     [[nodiscard]] PlayerHudCommands TakeHud() const;
     [[nodiscard]] PhotoEnvironmentCommands TakeEnvironment() const;
 
 private:
-    PlayerController* m_legacy = nullptr;
     PlayerCommands* m_commands = nullptr;
 };
 

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "luminumbra_common/body/CollisionView.h"
 #include "player/BodyFeedback.h"
 #include "player/BodyView.h"
 #include "player/PlayerCommands.h"
@@ -60,11 +61,18 @@ public:
             const luminumbra::body::CandidateSet& cover,
             luminumbra::body::WorkBudget& budget);
 
+    // Build the presentation skeleton from the same role frames and
+    // committed capsule that the fixed step used.
+    bool PresentBiped(const luminumbra::body::BodyProfile& profile,
+                      const luminumbra::body::RigGeometry& rig,
+                      const luminumbra::body::BodyEntry& owner,
+                      const luminumbra::body::PreparedCollisionView* collision,
+                      bool apply_camera);
     [[nodiscard]] bool Detached() const {
         return m_detached;
     }
     [[nodiscard]] bool GameplayAllowed() const {
-        return !m_detached && m_capture.Open();
+        return !Detached() && m_capture.Open();
     }
     [[nodiscard]] bool ToggleNoclip();
     void UpdateNoclip(float seconds);

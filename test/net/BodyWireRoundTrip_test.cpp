@@ -5,6 +5,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <deque>
 #include <functional>
@@ -238,7 +239,8 @@ TEST(BodyWireRoundTrip, Tags) {
 
     // Strict decode: every truncation, a trailing byte and each non-canonical field fail.
     for (std::size_t n = 0; n < hello.size(); ++n) {
-        const std::vector<std::uint8_t> cut(hello.begin(), hello.begin() + n);
+        const std::vector<std::uint8_t> cut(hello.begin(),
+                                            hello.begin() + static_cast<std::ptrdiff_t>(n));
         EXPECT_FALSE(DecodeBodyHello(cut, decoded)) << n;
     }
     auto trailing = hello;
@@ -292,7 +294,8 @@ TEST(BodyWireRoundTrip, Tags) {
     rejected_with_lead.reason = BodyRejectReason::RigDigest;
     EXPECT_TRUE(EncodeBodyHelloReply(rejected_with_lead).empty());
     for (std::size_t n = 0; n < reply_frame.size(); ++n) {
-        const std::vector<std::uint8_t> cut(reply_frame.begin(), reply_frame.begin() + n);
+        const std::vector<std::uint8_t> cut(reply_frame.begin(),
+                                            reply_frame.begin() + static_cast<std::ptrdiff_t>(n));
         EXPECT_FALSE(DecodeBodyHelloReply(cut, reply_back)) << n;
     }
 
@@ -303,6 +306,40 @@ TEST(BodyWireRoundTrip, Tags) {
     HelloMsg legacy_hello;
     EXPECT_FALSE(DecodeHello(hello, legacy_hello));
     EXPECT_FALSE(DecodeBodyHello(EncodeHello(LegacyIdentity(1)), decoded));
+}
+
+TEST(BodyWireRoundTrip, OrderedStreamDelivery) {
+    auto pair = MakeLoopbackPair();
+    AdmittedReplicationTransport host(
+        *pair.first, ReplicationAdmissionRole::Host, LegacyIdentity(0), 1);
+    AdmittedReplicationTransport join(
+        *pair.second, ReplicationAdmissionRole::Joiner, LegacyIdentity(1), 0);
+    host.EnableBody(BodyIdentity());
+    join.EnableBody(BodyIdentity());
+    host.Begin(0);
+    join.Begin(0);
+    for (int i = 0; i < 2; ++i) {
+        host.PumpAdmission(0);
+        join.PumpAdmission(0);
+    }
+    ASSERT_TRUE(join.admission().body_ready());
+    for (auto type : kBodyDataTags) {
+        SCOPED_TRACE(static_cast<int>(type));
+        const auto frame = TaggedFrame(type, 8);
+        const auto channel = ClassFor(type);
+        ASSERT_TRUE(join.SendFrame(frame, channel));
+        std::vector<std::uint8_t> received;
+        FrameDelivery delivery{};
+        ASSERT_TRUE(host.TryReceiveFrameWithDelivery(received, delivery));
+        EXPECT_EQ(received, frame);
+        EXPECT_EQ(delivery, channel);
+        ASSERT_TRUE(host.SendFrame(frame, channel));
+        FrameReceiveBudget budget;
+        ASSERT_EQ(join.TryReceiveFrameWithDeliveryBounded(received, delivery, budget),
+                  FrameReceiveResult::Frame);
+        EXPECT_EQ(received, frame);
+        EXPECT_EQ(delivery, channel);
+    }
 }
 
 TEST(BodyWireRoundTrip, TagsPositiveHandshake) {
@@ -706,7 +743,8 @@ TEST(BodyWireRoundTrip, CommitCodec) {
     }
     // Strict decode: truncation, trailing bytes and every flipped length are refused.
     for (std::size_t n = 0; n < frame.size(); ++n) {
-        const std::vector<std::uint8_t> cut(frame.begin(), frame.begin() + n);
+        const std::vector<std::uint8_t> cut(frame.begin(),
+                                            frame.begin() + static_cast<std::ptrdiff_t>(n));
         EXPECT_FALSE(DecodeBodyCommand(cut, back)) << n;
     }
     auto trailing = frame;
@@ -745,7 +783,8 @@ TEST(BodyWireRoundTrip, CommitCodec) {
     ASSERT_TRUE(DecodeBodyAck(ack_frame, ack_back));
     EXPECT_EQ(ack_back, ack);
     for (std::size_t n = 0; n < ack_frame.size(); ++n) {
-        const std::vector<std::uint8_t> cut(ack_frame.begin(), ack_frame.begin() + n);
+        const std::vector<std::uint8_t> cut(ack_frame.begin(),
+                                            ack_frame.begin() + static_cast<std::ptrdiff_t>(n));
         EXPECT_FALSE(DecodeBodyAck(cut, ack_back)) << n;
     }
     BodyResultMsg result;
@@ -765,7 +804,8 @@ TEST(BodyWireRoundTrip, CommitCodec) {
     pending.receipts[0].status = body::EdgeStatus::Pending;
     EXPECT_TRUE(EncodeBodyResult(pending).empty()); // only terminal results travel
     for (std::size_t n = 0; n < result_frame.size(); ++n) {
-        const std::vector<std::uint8_t> cut(result_frame.begin(), result_frame.begin() + n);
+        const std::vector<std::uint8_t> cut(result_frame.begin(),
+                                            result_frame.begin() + static_cast<std::ptrdiff_t>(n));
         EXPECT_FALSE(DecodeBodyResult(cut, result_back)) << n;
     }
 }

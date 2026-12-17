@@ -1,5 +1,6 @@
 #pragma once
 
+#include "luminumbra_common/ai/BodyWish.h"
 #include "luminumbra_common/components/CoreComponents.h"
 #include "luminumbra_common/components/CreatureComponents.h"
 #include "luminumbra_common/systems/PhysicsSystem.h"
@@ -14,6 +15,25 @@ struct CreatureBodyAttachmentCursor {
     // entity handle or iterator: deletion may swap a new entity into this slot.
     std::size_t next = 0;
 };
+
+// Both initial dressing and newborns pass the same admission check. A
+// participant already has a motion owner, even without a proxy capsule.
+inline bool HasCreatureBody(entt::registry& reg, entt::entity entity) {
+    return reg.any_of<Components::CreaturePhysicsComponent, luminumbra::ai::BodyWishSource>(entity);
+}
+
+inline bool AttachCreatureBody(Systems::PhysicsSystem& physics,
+                               entt::registry& reg,
+                               entt::entity entity,
+                               const glm::vec3& position) {
+    if (HasCreatureBody(reg, entity))
+        return false;
+    const auto idx = physics.create_avatar_character(position);
+    if (idx == Systems::PhysicsSystem::kInvalidAvatar)
+        return false;
+    reg.emplace<Components::CreaturePhysicsComponent>(entity, idx);
+    return true;
+}
 
 // Client-only newborn attachment. Each call creates at most four bodies and
 // attempts at most sixteen admissions by default. The attempt budget also caps
@@ -46,17 +66,14 @@ inline void AttachMissingCreatureBodies(Systems::PhysicsSystem* phys,
         if (cursor.next == count) {
             cursor.next = 0;
         }
-        if (reg.all_of<Components::CreaturePhysicsComponent>(entity) ||
-            !reg.all_of<Components::TransformComponent>(entity)) {
+        if (HasCreatureBody(reg, entity) || !reg.all_of<Components::TransformComponent>(entity)) {
             continue;
         }
         const auto& transform = reg.get<Components::TransformComponent>(entity);
         ++attempted;
-        const std::size_t idx = phys->create_avatar_character(transform.position);
-        if (idx == Systems::PhysicsSystem::kInvalidAvatar) {
-            continue; // A later candidate may fit; retry this one after wrapping.
+        if (!AttachCreatureBody(*phys, reg, entity, transform.position)) {
+            continue; // A later candidate may fit. Retry this one after wrapping.
         }
-        reg.emplace<Components::CreaturePhysicsComponent>(entity, idx);
         ++made;
     }
 }

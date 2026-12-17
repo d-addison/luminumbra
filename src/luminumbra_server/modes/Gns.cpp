@@ -152,13 +152,8 @@ int RunGnsHost(const ServerCliOptions& options) {
             Luminumbra::Net::GnsLink::Shutdown();
             return 1;
         }
-        if (runner.BodyIdentity()) {
-            if (!runner.BroadcastBodies())
-                return 1;
-        } else {
-            const auto states = Luminumbra::World::BuildAvatarReplStates(runner.Avatars());
-            server.BroadcastSnapshot(executed, states);
-        }
+        if (!runner.BroadcastBodies())
+            return 1;
         std::size_t connected_count = 0;
         for (const auto& gate : admitted) {
             if (gate->IsPeerConnected()) {
@@ -244,6 +239,8 @@ int RunGnsJoin(const ServerCliOptions& options) {
         return 1;
     }
     Luminumbra::Net::ReplicationClient client(player_id, &admitted);
+    client.EnableBody();
+    client.PumpInbound();
     Luminumbra::Server::ServerMovementSender movement;
     std::uint32_t last_seq = 0;
     std::size_t max_entities = 0;

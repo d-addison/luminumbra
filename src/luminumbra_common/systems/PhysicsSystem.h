@@ -177,6 +177,8 @@ public:
                                                 std::uint64_t tick);
     // True while the lease names the live view: no edit, failed preparation,
     // reset, restore or newer generation has intervened.
+    // Isolated admission probe. Does not reserve terrain or replace the tick lease.
+    bool sample_clearance(Vec3 feet, body::PreparedCollisionView& sample) const;
     bool collision_lease_valid(const body::CollisionLease& lease) const;
     // Null for a stale lease. The view stays valid until the next preparation.
     const body::PreparedCollisionView* collision_view(const body::CollisionLease& lease) const;

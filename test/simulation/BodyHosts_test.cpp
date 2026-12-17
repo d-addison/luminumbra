@@ -485,6 +485,7 @@ TEST(BodyTickOwnership, HostsRunnerMirrorsPublishedBodiesIntoItsAvatars) {
     config.avatar_count = 3;
     config.autosave_interval_ticks = 0;
     config.finite_hydrology = false;
+    config.legacy_avatar_fixture = true;
     Luminumbra::Server::ServerWorldRunner runner(config);
     ASSERT_TRUE(runner.Boot());
     auto& session = *runner.Session();

@@ -12,7 +12,6 @@
 #pragma once
 
 #include "luminumbra_common/body/BodyIntent.h"
-#include "player/PlayerController.h"
 
 #include <glm/glm.hpp>
 
@@ -23,6 +22,19 @@
 #include <string_view>
 
 namespace Luminumbra::Client::Testing {
+
+// Value-only history. No production host or window owns these records.
+enum class MovementMode {
+    Walking,
+    Noclip
+};
+struct PlayerReplayInputFrame {
+    glm::vec3 wishDirection{0.0f};
+    bool jumpPressed = false;
+    bool crouchPressed = false;
+    bool sprintHeld = false;
+    float moveScale = 1.0f;
+};
 
 // One legacy input boundary: the replay frame plus the sampled values around it.
 struct LegacyBodyFrame {

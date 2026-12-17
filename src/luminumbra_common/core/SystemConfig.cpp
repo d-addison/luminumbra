@@ -1,4 +1,5 @@
 #include "core/SystemConfig.h"
+#include "body/ControllerVersion.h"
 
 #include <algorithm>
 #include <array>
@@ -730,7 +731,15 @@ std::uint32_t SimulationIdentityValues::EffectiveAuthorityRulesRevision() const 
 }
 
 std::string SimulationIdentityValues::ComputeIdentity() const {
-    return ComputeIdentityForRevision(EffectiveAuthorityRulesRevision());
+    // Reviewed defaults are available before world construction. Selection checks
+    // the compiled game policy against all four pins before admitting an owner.
+    return ComputeBodyIdentity(
+        {body::BipedControllerVersion(),
+         1,
+         "9fba5c419039d0fe6b6693b9626b5510f7c3704422139b0a812b4ed4a6aedf72",
+         "c2e6f644d830461ee0f7660c73e46ba9dacdf6e78eed8a10623392c90bee3a71",
+         "53b064d65bca5fd27d522ff3c4765df8e79857295eea929d5ecfa5d3cb3a4c7b",
+         "389b9287631ac92f94785c11736158f47abf8ec2506f9b1e5ca8337836c1e35e"});
 }
 
 std::string SimulationIdentityValues::ComputeLegacyRevision3Identity() const {

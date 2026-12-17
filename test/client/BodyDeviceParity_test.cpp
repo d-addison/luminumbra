@@ -26,7 +26,7 @@
 #include "player/BodyBindings.h"
 #include "player/BodyCapture.h"
 #include "player/InputActions.h"
-#include "player/PlayerController.h"
+#include "player/LocalBodyHost.h"
 #include "rendering/Camera.h"
 #include "ui/Rml_UIManager.h"
 
@@ -268,7 +268,6 @@ void ExpectEdges(const std::vector<body::BodyEdge>& edges,
 class BodyDeviceParity : public testing::Test {
 protected:
     void TearDown() override {
-        player_.reset();
         if (window_)
             glfwDestroyWindow(window_);
         if (glfw_ready_)
@@ -301,10 +300,6 @@ protected:
         console_.Initialize(std::move(host));
 
         camera_ = std::make_unique<Luminumbra::Rendering::Camera>();
-        player_ =
-            std::make_unique<Luminumbra::Client::PlayerController>(window_, camera_.get(), nullptr);
-        player_->SetLiveInputGate([this](int key) { return router_.GameplayKeyAllowed(key); });
-
         bindings_.app = &app_;
         bindings_.router = &router_;
         bindings_.developerConsole = &console_;
@@ -313,7 +308,6 @@ protected:
         bindings_.systemConfig = &config_;
         bindings_.windowState = &windowState_;
         bindings_.camera = &camera_;
-        bindings_.playerController = &player_;
         bindings_.uiManager = &uiManager_;
         bindings_.bodyCapture = &capture_;
         glfwSetWindowUserPointer(window_, &bindings_);
@@ -372,7 +366,6 @@ protected:
     luminumbra::core::SystemConfig config_;
     Luminumbra::Client::App::WindowState windowState_;
     std::unique_ptr<Luminumbra::Rendering::Camera> camera_;
-    std::unique_ptr<Luminumbra::Client::PlayerController> player_;
     std::unique_ptr<Luminumbra::Client::Rml_UIManager> uiManager_;
     Luminumbra::Client::App::InputCallbackBindings bindings_;
     BodyCapture capture_;
@@ -922,24 +915,33 @@ TEST_F(BodyDeviceParity, Ownership) {
     (void)capture_.TakeFeedback();
 
     // 8. Codex, farming and photo keep their local owners; photo mode keeps the hands local.
+    body::BodyState grant;
+    grant.key = {body::BodyKind::Avatar, 1, 1};
+    grant.control_epoch = grant.session_epoch = 1;
+    Luminumbra::Client::LocalBodyHost player(*camera_, grant);
+    bindings_.localBody = &player;
+    EndOfBatch();
     Tap(KeyOf(InputAction::ToggleCodex));
-    EXPECT_TRUE(player_->consume_codex_toggle());
+    EXPECT_TRUE(player.Commands().TakeHud().codex);
     Tap(KeyOf(InputAction::FarmPlant));
     Tap(KeyOf(InputAction::FarmHarvest));
-    EXPECT_TRUE(capture_.TakeFeedback().empty()) << "codex and farm keys emit no body edges";
+    EXPECT_TRUE(player.TakeFeedback().empty()) << "codex and farm keys emit no body edges";
     Tap(KeyOf(InputAction::TogglePhotoMode));
-    ASSERT_TRUE(player_->photo_mode_active());
+    ASSERT_TRUE(player.Commands().PhotoActive());
     Mouse(GLFW_MOUSE_BUTTON_LEFT, GLFW_PRESS);
     Mouse(GLFW_MOUSE_BUTTON_LEFT, GLFW_RELEASE);
     Tap(KeyOf(InputAction::Shutter));
-    EXPECT_TRUE(player_->consume_shutter_request());
+    EXPECT_TRUE(player.Commands().TakeHud().shutter);
     Tap(key_jump);
-    EXPECT_EQ(capture_.TakeFeedback(),
-              (std::vector<BodyCaptureFeedback>{Fb(Kind::Pending, InputAction::Jump, 18)}))
+    EXPECT_EQ(player.TakeFeedback(),
+              (std::vector<BodyCaptureFeedback>{Fb(Kind::Pending, InputAction::Jump, 1)}))
         << "photo mode keeps hand verbs local but not motion";
     Tap(KeyOf(InputAction::TogglePhotoMode));
-    ASSERT_FALSE(player_->photo_mode_active());
-    (void)Seal();
+    ASSERT_FALSE(player.Commands().PhotoActive());
+    EXPECT_TRUE(player.Dispatch(1, [](const auto& command) { return command.edges.size() == 1; }));
+    EXPECT_TRUE(capture_.TakeFeedback().empty());
+    bindings_.localBody = nullptr;
+    EndOfBatch();
 
     // 9. Capacity excess is refused visibly; nothing queued is evicted.
     for (int i = 0; i < 17; ++i)
@@ -951,8 +953,8 @@ TEST_F(BodyDeviceParity, Ownership) {
     const body::BodyIntentV1 second = Seal();
     ASSERT_EQ(first.edges.size(), body::kMaxNewEdgesPerCommand);
     ASSERT_EQ(second.edges.size(), body::kMaxNewEdgesPerCommand);
-    EXPECT_EQ(first.edges.front().sequence, 19u);
-    EXPECT_EQ(second.edges.back().sequence, 34u);
+    EXPECT_EQ(first.edges.front().sequence, 18u);
+    EXPECT_EQ(second.edges.back().sequence, 33u);
     EXPECT_TRUE(Seal().edges.empty());
 }
 

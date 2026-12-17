@@ -17,7 +17,6 @@ struct GLFWwindow;
 namespace Luminumbra::Client {
 class BodyCapture;
 class LocalBodyHost;
-class PlayerController;
 class RmlUiManager;
 } // namespace Luminumbra::Client
 namespace Luminumbra::Rendering {
@@ -41,14 +40,12 @@ struct InputCallbackBindings {
     luminumbra::core::SystemConfig* systemConfig = nullptr;
     WindowState* windowState = nullptr;
     std::unique_ptr<Luminumbra::Rendering::Camera>* camera = nullptr;
-    std::unique_ptr<Luminumbra::Client::PlayerController>* playerController = nullptr;
     std::unique_ptr<Luminumbra::Client::RmlUiManager>* uiManager = nullptr;
     // Optional ordered body-intent sink. Receives gameplay key and mouse button presses,
     // every release, gameplay mouse motion, focus and the gameplay gate in callback order.
-    // Null leaves the legacy paths unchanged.
     Luminumbra::Client::BodyCapture* bodyCapture = nullptr;
-    // Exclusive staged route. While selected, neither the legacy delegate nor
-    // the standalone comparison sink receives a second copy of an event.
+    // The owner clears this borrow before every world replacement. Local
+    // input and the standalone comparison sink are mutually exclusive.
     LocalBodyHost* localBody = nullptr;
 };
 

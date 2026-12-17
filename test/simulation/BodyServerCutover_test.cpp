@@ -190,7 +190,9 @@ void SendCommands(Runner& runner, Peer& peer, server::ServerMovementSender& move
     ASSERT_NE(inbox, nullptr);
     // Neither v1 diagnostics nor a packet addressed to a different generation
     // may move the slot selected by the peer.
-    runner.SetAvatarMove(1, -1.0f, 0.0f);
+    EXPECT_FALSE(
+        peer.join.SendFrame(net::EncodeUsercmd({.tick = 1, .player_id = 1, .move_x = -32767}),
+                            net::FrameDelivery::Unreliable));
     body::BodyIntentV1 stale;
     stale.key = kControlled;
     --stale.key.generation;
@@ -278,8 +280,8 @@ void ExerciseHost(bool mixed, bool reverse, std::vector<std::uint64_t>& hashes) 
             << "typed pending commands";
         EXPECT_EQ(inbox->consumed_tick(), tick - 1);
         if (mixed) {
-            EXPECT_TRUE(runner.SetNpcMove(npc, 0, {0.0f, 2.0f}));
-            EXPECT_TRUE(runner.SetNpcMove(npc, 0, {-2.0f, 0.0f}));
+            EXPECT_TRUE(runner.SetNpcMove(npc, {0.0f, 2.0f}));
+            EXPECT_TRUE(runner.SetNpcMove(npc, {-2.0f, 0.0f}));
             EXPECT_EQ(Ledger(runner, kNpc).buffered_commands(), 1u) << "one sealed NPC wish";
             if (tick == 2)
                 session.GetRegistry().destroy(arrow);
@@ -361,6 +363,97 @@ TEST(BodyHostCutover, ServerAdmissionRollback) {
         EXPECT_TRUE(runner.Avatars().empty());
         EXPECT_EQ(runner.SpawnedAvatarCount(), 0u);
         EXPECT_FALSE(runner.GetBootError().empty());
+    }
+}
+
+TEST(BodyHostCutover, ProductionAdmissionRollback) {
+    Luminumbra::TestSupport::HeadlessRoot root;
+    auto config = Config(root.root_string());
+    config.body_plan.reset();
+    config.world_id = "missing";
+    Runner runner(config);
+    ASSERT_FALSE(runner.Boot());
+    const auto error = runner.GetBootError();
+    ASSERT_FALSE(error.empty());
+    // A failed boot must not turn a compiled roster into an isolated fixture.
+    EXPECT_FALSE(runner.Boot());
+    EXPECT_EQ(runner.GetBootError(), error);
+    EXPECT_EQ(runner.Session(), nullptr);
+    EXPECT_TRUE(runner.Avatars().empty());
+}
+
+TEST(BodyHostCutover, Production) {
+    for (bool regions : {false, true}) {
+        SCOPED_TRACE(regions);
+        Luminumbra::TestSupport::HeadlessRoot root;
+        auto config = Config(root.root_string());
+        config.body_plan.reset();
+        config.transient_bipeds = true;
+        config.systems_config_override = luminumbra::core::SystemConfig::FromJsonString(
+            regions ? "{}" : R"({"sim":{"active_regions":{"enabled":false}}})");
+        Peer peer;
+        Runner runner(config);
+        ASSERT_TRUE(runner.Boot()) << runner.GetBootError();
+        auto& session = *runner.Session();
+        ASSERT_TRUE(session.UsesBipeds());
+        EXPECT_EQ(session.GetPhysicsSystem()->avatar_character_slot_count(), 0u);
+        Luminumbra::World::PlayerAvatarOwnerState legacy;
+        EXPECT_FALSE(runner.CaptureAvatarOwner(0, legacy));
+        EXPECT_EQ(session.ActiveRegionsEnabled(), regions);
+        ASSERT_NE(runner.BodyIdentity(), nullptr);
+        EXPECT_EQ(*runner.BodyIdentity(), Runner::BipedWireIdentity());
+        peer.Handshake(Runner::BipedWireIdentity());
+        ASSERT_TRUE(runner.AttachClient(1, &peer.host));
+        peer.client.PumpInbound();
+        auto npc = Replicated(runner, 1000, 1);
+        ASSERT_TRUE(runner.AttachNpc(npc, kNpc));
+        server::ServerMovementSender movement;
+        ASSERT_TRUE(movement.Send(peer.client, kFirst));
+        auto& server = runner.Replication();
+        server.PumpInbound();
+        ASSERT_TRUE(runner.SetAvatarMove(1));
+        ASSERT_TRUE(runner.SetNpcMove(npc, {0.0f, 2.0f}));
+        const auto report = runner.RunFixedTicks(1);
+        ASSERT_EQ(report.ticks_executed, 1u) << report.region_fault_message;
+        const auto& step = session.LastBodyStep();
+        ASSERT_EQ(step.status, body::StepStatus::Published) << body::SweepFaultName(step.fault);
+        ASSERT_EQ(step.published.size(), 3u);
+        EXPECT_EQ(session.BodyTrace().dispatches, 1u);
+        EXPECT_EQ(session.BodyTrace().avatar_updates, 0u);
+        for (const auto& publication : step.published) {
+            for (auto stage : {body::StepStage::Settle,
+                               body::StepStage::PoseBegin,
+                               body::StepStage::PoseEnd,
+                               body::StepStage::Publish})
+                EXPECT_EQ(std::ranges::count(step.visits, body::StageVisit{stage, publication.key}),
+                          1);
+            EXPECT_EQ(publication.state.stamina, 10000 - publication.stamina_cost);
+            EXPECT_EQ(publication.anchor_mm, publication.state.position_mm);
+            EXPECT_EQ(publication.state, Ledger(runner, publication.key).state());
+        }
+        ASSERT_TRUE(runner.BroadcastBodies());
+        EXPECT_FALSE(runner.BroadcastBodies());
+        peer.client.PumpInbound();
+        server.PumpInbound();
+        const auto& remote = peer.client.body_replication();
+        EXPECT_EQ(remote.snapshot_seq(), 1u);
+        EXPECT_EQ(remote.state_consumed_tick(), 1u);
+        EXPECT_EQ(server.AckedSnapshotSeq(1), 1u);
+        EXPECT_EQ(remote.records().size(), 3u);
+        const auto* inbox = server.BodyInbox(1);
+        ASSERT_NE(inbox, nullptr);
+        EXPECT_EQ(inbox->ledger().state().ledger.last_command_sequence, 1u);
+
+        // A consumption acknowledgement can precede the next visible snapshot.
+        // Two subsequent local samples must not try to seal the same body tick.
+        const auto ack = net::EncodeBodyAck(
+            {net::BodyAckKind::Consumed, inbox->ledger().state().control_epoch, 4, 0});
+        ASSERT_TRUE(peer.host.SendFrame(ack, net::FrameDelivery::Unreliable));
+        peer.client.PumpInbound();
+        ASSERT_EQ(peer.client.body_consumed_tick(), 4u);
+        ASSERT_TRUE(movement.Send(peer.client, {.tick = 2, .player_id = 1, .move_x = 32767}));
+        ASSERT_TRUE(movement.Send(peer.client, {.tick = 3, .player_id = 1, .move_x = 32767}));
+        EXPECT_EQ(peer.client.body_sender().sealed_count(), 2u);
     }
 }
 

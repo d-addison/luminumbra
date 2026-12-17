@@ -66,9 +66,15 @@ SmokeRunResult RunSmokeOnce(const ServerCliOptions& options, const char* run_lab
     if (!runner.Avatars().empty()) {
         auto* phys = runner.Session() ? runner.Session()->GetPhysicsSystem() : nullptr;
         int grounded = 0;
-        for (std::size_t i = 0; i < runner.Avatars().size(); ++i) {
-            if (phys && phys->is_avatar_grounded(i))
-                ++grounded;
+        if (runner.Session()->UsesBipeds()) {
+            for (const auto& pose : runner.Session()->LastBodyStep().published)
+                if (pose.key.kind == luminumbra::body::BodyKind::Avatar &&
+                    pose.state.support.kind != luminumbra::body::SupportKind::None)
+                    ++grounded;
+        } else {
+            for (std::size_t i = 0; i < runner.Avatars().size(); ++i)
+                if (phys && phys->is_avatar_grounded(i))
+                    ++grounded;
         }
         const auto& a0 = runner.Avatars().front();
         LUMINUMBRA_CORE_INFO("Smoke {}: avatars={} grounded={} (avatar0 y={:.2f})",

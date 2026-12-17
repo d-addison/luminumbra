@@ -3585,8 +3585,8 @@
     {
       "id": "ar.file.121",
       "source": "docs/active-regions.md#file-and-compatibility",
-      "quote": "Both indexed and unindexed saves require [terrain generation revision 1](@ref terrain-generation-compatibility) and [authority rules revision 20](@ref simulation-authority-compatibility).",
-      "text": "Both indexed and unindexed saves require [terrain generation revision 1](@ref terrain-generation-compatibility) and [authority rules revision 20](@ref simulation-authority-compatibility)."
+      "quote": "Both indexed and unindexed saves require [terrain generation revision 1](@ref terrain-generation-compatibility) and [authority rules revision 21](@ref simulation-authority-compatibility).",
+      "text": "Both indexed and unindexed saves require [terrain generation revision 1](@ref terrain-generation-compatibility) and [authority rules revision 21](@ref simulation-authority-compatibility)."
     },
     {
       "id": "dw.calendar.024",
@@ -5307,8 +5307,8 @@
     {
       "id": "ar.snapshot-peer.006",
       "source": "docs/active-regions.md#snapshot-decoding-and-peer-admission",
-      "quote": "Authority rules revision 20 (18 without active regions) rejects older peers and replays in both region modes and preserves the raw water-scheduler cursor binding.",
-      "text": "Authority rules revision 20 (18 without active regions) rejects older peers and replays in both region modes and preserves the raw water-scheduler cursor binding."
+      "quote": "Authority rules revision 21 rejects older peers and replays in both region modes and preserves the raw water-scheduler cursor binding.",
+      "text": "Authority rules revision 21 rejects older peers and replays in both region modes and preserves the raw water-scheduler cursor binding."
     },
     {
       "id": "ar.snapshot-peer.007",
@@ -5337,8 +5337,8 @@
     {
       "id": "ar.continuation.004",
       "source": "docs/active-regions.md#regional-continuation-compatibility",
-      "quote": "Revision 20 requires an authority marker in save metadata and manifests and retains existing hash bindings, payloads, replay, checkpoint, Hello and configuration layouts.",
-      "text": "Revision 20 requires an authority marker in save metadata and manifests and retains existing hash bindings, payloads, replay, checkpoint, Hello and configuration layouts."
+      "quote": "Revision 21 requires an authority marker in save metadata and manifests and binds the biped policy to peer and replay admission.",
+      "text": "Revision 21 requires an authority marker in save metadata and manifests and binds the biped policy to peer and replay admission."
     },
     {
       "id": "ar.history.100",

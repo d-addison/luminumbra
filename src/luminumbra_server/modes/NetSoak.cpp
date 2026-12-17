@@ -78,6 +78,7 @@ int RunNetSoak(const ServerCliOptions& options) {
         }
         RuntimeTcpClientSlot slot;
         slot.client_id = client_id;
+        slot.body = *runner.BodyIdentity();
         slot.port = client_port;
         if (client_id < runner.Avatars().size()) {
             slot.initial_x = runner.Avatars()[client_id].position.x;
@@ -105,7 +106,7 @@ int RunNetSoak(const ServerCliOptions& options) {
         for (RuntimeTcpClientSlot& slot : slots) {
             if (PollRuntimeTcpAccept(slot, expected_hello)) {
                 slot.joined_tick = executed;
-                if (!runner.AttachClient(slot.client_id, slot.transport.get()))
+                if (!runner.AttachClient(slot.client_id, slot.gate.get()))
                     return 1;
                 accept_events += 1;
                 LUMINUMBRA_CORE_INFO("net-soak: client {} (re)joined on port {} at host tick {}",
@@ -133,6 +134,7 @@ int RunNetSoak(const ServerCliOptions& options) {
                 leave_events += 1;
                 runner.StopAvatarMove(slot.client_id);
                 server.RemoveClient(slot.client_id);
+                slot.gate.reset();
                 slot.transport.reset();
                 slot.accepted = false; // PollRuntimeTcpAccept re-arms the listen next loop
                 LUMINUMBRA_CORE_INFO("net-soak: client {} left at host tick {}; slot re-armed",
@@ -158,13 +160,8 @@ int RunNetSoak(const ServerCliOptions& options) {
             return 1;
         }
 
-        if (runner.BodyIdentity()) {
-            if (!runner.BroadcastBodies())
-                return 1;
-        } else {
-            const auto states = Luminumbra::World::BuildAvatarReplStates(runner.Avatars());
-            server.BroadcastSnapshot(executed, states);
-        }
+        if (!runner.BroadcastBodies())
+            return 1;
 
         // Sample + hold the worst per-connection metric this tick.
         worst_queue_p95 = std::max(worst_queue_p95, server.QueueDepthP95());
@@ -311,12 +308,19 @@ int RunNetSoakClient(const ServerCliOptions& options) {
                 connect_port);
             continue;
         }
-        if (!transport.SendFrame(Luminumbra::Net::EncodeHello(RuntimeHelloFrom(options)))) {
+        Luminumbra::Net::AdmittedReplicationTransport admitted(
+            transport,
+            Luminumbra::Net::ReplicationAdmissionRole::Joiner,
+            RuntimeHelloFrom(options),
+            0);
+        if (!AwaitReplicationAdmission(admitted)) {
             transport.Close();
             continue;
         }
         connected_cycles += 1;
-        Luminumbra::Net::ReplicationClient client(player_id, &transport);
+        Luminumbra::Net::ReplicationClient client(player_id, &admitted);
+        client.EnableBody();
+        client.PumpInbound();
         Luminumbra::Server::ServerMovementSender movement;
         LUMINUMBRA_CORE_INFO("net-soak-client: player {} connected (cycle {}/{}) on port {}",
                              player_id,

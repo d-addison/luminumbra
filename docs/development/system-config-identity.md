@@ -33,9 +33,9 @@ parameter emits its `SysParam` id as u8, then a scalar type tag and little-endia
 After the registry slots, v4 appends these fixed-width little-endian values without
 padding: finite hydrology (u8, 0 or 1), rain scale (i32, modulo-2^32 representation), region
 work limit (u64), hold ticks (u32), reduced cadence shift (u8) and authority-rules
-revision (u32, 20 with active regions, 18 otherwise). All six values are included even when their
+revision (u32, 21 in both modes). All six values are included even when their
 associated feature is disabled. No float conversion loses adjacent integer values.
-The enabled defaults append `0119000000ffffffffffffffff1e0000000114000000`.
+The enabled defaults append `0119000000ffffffffffffffff1e0000000115000000`.
 The explicit historical revision-3 encoder starts with `system-config:v3:` and ends with
 `0119000000ffffffffffffffff1e00000001`, without an appended revision integer.
 Next comes ASCII `calendar-epoch:v1:`, followed by five little-endian u32 values:
@@ -54,12 +54,12 @@ and reproduction integers would lose adjacent values if converted to binary32. S
 zeros remain distinct. FNV-1a uses offset
 14695981039346656037 and prime 1099511628211, with unsigned 64-bit wraparound. The result
 is 16 lowercase hex digits emitted without locale formatting. Shipped defaults serialize
-to **359 bytes → `85ad75eb0241b724`** for revision 20 with active regions enabled.
-The final 20 bytes are ASCII `regional-cadence:v1:`, appended after the calendar
+to **639 bytes → `0c3955965e43924f`** for revision 21 with active regions enabled.
+The next 20 bytes after the calendar are ASCII `regional-cadence:v1:`, appended after the calendar
 only for enabled configurations at revision 9 or later. This distinguishes the earlier enabled
 revision-9 profile (**339 bytes → `bf48b15682a969bd`**) before elapsed consumers
 and fixed-tick regional water were activated.
-The off profile uses revision 18 and **339 bytes → `da1805258fa4487b`**.
+The off profile uses revision 21 and **619 bytes → `7d1a28a882f331fe`**.
 The explicit legacy revision-3 encoder still yields **297 bytes → `60ab3c242d54ce89`**. The independent stdlib computation in
 `test/tools/test_system_config_identity.py` resolves JSON inputs through binary32 as
 SystemConfig does, applies effective fallback/clamping/count conversion, encodes with
@@ -130,8 +130,7 @@ Deliberate exclusions from the setter audit:
   locate content, and required-client-asset lists validate client files; neither is a
   simulation rule value. Worldgen content is bound separately by the preset identity below.
 
-The encoder selects authority-rules revision 20 with active regions and 18
-otherwise. Admission distinguishes compiled rules and configured values. It retains the resolved
+The encoder selects authority-rules revision 21 in both region modes. Admission distinguishes compiled rules and configured values. It retains the resolved
 calendar that the admission identity already folds in. The shipping identity
 changed from `49f694fd70645bcc` to the revision-4 value `2f2a9405252345a8` when the revision
 field was added, and revision 5 (regional scent eligibility, advancement and persistence rules)
@@ -211,23 +210,54 @@ allocator, and saves require the indexed plant envelope even after extinction. E
 and replays using revision 19 (`817f21186553d7c7`) and disabled ones using revision 17
 (`55226f4e073e8f0c`) fail admission before advancement.
 
-Current enabled configurations retain the regional cadence suffix and identify as
-`85ad75eb0241b724`. Off configurations identify as `da1805258fa4487b`.
+Revision 21 selects the same biped policy for local, dedicated and integrated
+avatars and participating transient NPCs. `kNonRegionalAuthorityRulesRevision`
+aliases `kAuthorityRulesRevision`. Preceding identities `85ad75eb0241b724`
+(20, enabled) and `da1805258fa4487b` (18, disabled) are historical. A new
+world with regions disabled and the current calendar identifies as `62beafe3435ea24c`,
+replacing `7b722d49f1a418bd` for that calendar.
+
+The byte changes at cutover are as follows.
+
+- The configuration preimage replaces the u32 at offset 297 with 21 and adds
+  280 bytes after the calendar and any regional cadence tag. ASCII
+  `body-controller:` precedes little-endian u32 controller version 2 (precision
+  bit 16) and policy epoch 1. Four lowercase ASCII SHA-256 digests of 64 bytes
+  each follow in profile, rig, item and module order. The profile binds mass,
+  media and materials. The module pin includes the traversal policy. Host
+  selection checks the resolved pins before admission.
+- Saves replace `authorityRulesRevision` with 21 in `world_info.json` and
+  `world-manifest.json` and `authority_revision` with 21 in the indexed plant
+  envelope. Member checksums and dependent index fingerprints follow the
+  changed bytes. Ordinary saves still store a standing-eye spawn anchor.
+  Exact body continuations bind the new configuration digest and keep the
+  controller and outer owner formats. Terrain revision 1, LMR1 chunks,
+  metadata versions, creature records and rigid state layouts are unchanged.
+- Lockstep Hello and replay headers carry the new 16-digit system identity.
+  Boot descriptors carry the same identity and little-endian revision 21.
+  The body offer advertises revision 21, negotiated capabilities and the four
+  digests. Participating links use the existing body setup, sealed commands,
+  corrections, keyed pose snapshots and acknowledgements. Pose and entity
+  bytes and their hashes now derive from the settled fixed step.
+- The replay input and checkpoint layouts, lockstep version 4, legacy
+  replication version 1 and LREC1 versions 3 through 10 keep their codecs.
+  Historical decoding remains available. Disabled regional consumers retain
+  their existing payload projections.
 Replay boot capture uses the same effective revision selector. Earlier enabled
 identities, including revision-9 cadence identity `c1cfd4e42aa58f8d`, and off
 revision-8 identity `bafe22eabc5fc385` refuse peer and replay admission before
-advancement. Historical replay parsing remains available for inspection. Save admission requires the revision-20 plant envelope even after extinction.
+advancement. Historical replay parsing remains available for inspection. Save admission requires the current plant envelope even after extinction.
 Older regional saves without a creature binding validate the roster against the resolved policy
 before adoption. Bound ledgers also require matching content on reload. Save
-metadata and region manifests require [authority rules revision 20](@ref simulation-authority-compatibility).
+metadata and region manifests require [authority rules revision 21](@ref simulation-authority-compatibility).
 World-state, water and replay checkpoint encodings remain unchanged.
 
 The current vectors in `SystemConfig_test.cpp` cover the complete encoding
-(339 bytes off, 359 bytes enabled): the 297-byte registry/session prefix with the
+(619 bytes off, 639 bytes enabled): the 297-byte registry/session prefix with the
 v4 domain, four revision bytes, then the 18-byte calendar epoch tag and five u32
-calendar values, followed by the enabled-only 20-byte cadence suffix. Older
+calendar values, the enabled-only 20-byte cadence tag and the 280-byte body suffix. Older
 301-byte vectors omitted that calendar suffix. Every current per-setting and
-session-option digest includes the resolved calendar and the enabled-only suffix.
+session-option digest includes the resolved calendar, any cadence tag and the body suffix.
 With active regions off and no world marker, the calendar is
 `(216000, 8, 1, 2, 8)`; with regions on it is `(162000, 8, 2, 3, 8)`.
 The independent encoder checks every literal in both C++ vector tables, including
@@ -505,8 +535,7 @@ Capturing shipping-default absolute hashes still requires native runs.
 
 ## Water scheduling and peer refusal
 
-Authority rules revision 20 retains the current configuration identity encoding and
-its existing raw global water-scheduler cursor binding. Nonzero cursors contribute
+Authority rules revision 21 retains the raw global water-scheduler cursor binding. Nonzero cursors contribute
 the existing water-cursor suffix to streamed world and water hashes; regional
 chunk captures also include the raw cursor in their established regional
 projection. Zero retains the existing bytes. Frozen region digests and per-chunk
@@ -541,8 +570,8 @@ water fields reports `water/cursor`. Unknown shapes report `water`.
   policy epoch and the SHA-256 hex digests for profile, rig, items and
   modules in that order. The module digest includes the motion parameters,
   standing shapes and sorted frozen collision and traversal inputs of the
-  isolated host. Production identity omits this suffix. Regional
-  revision 20 and nonregional revision 18 remain unchanged.
+  isolated host. Live hosts sample geometry from the world and bind the
+  compiled module policy in this field.
 
 A mismatched Hello is terminal before simulation, input admission, checkpoint
 comparison or replay publication. Pending connected handshakes and transient send

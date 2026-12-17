@@ -14,11 +14,14 @@
 // Optional transports establish the connection separately (30 s). Admission time
 // is local 30 Hz steady-clock time, never callback, replication or simulation ticks.
 inline bool AwaitReplicationAdmission(Luminumbra::Net::AdmittedReplicationTransport& transport,
-                                      void (*run_callbacks)()) {
+                                      void (*run_callbacks)() = nullptr,
+                                      const std::vector<std::uint8_t>& first = {}) {
     const auto started = std::chrono::steady_clock::now();
-    transport.Begin(0);
+    transport.EnableBody(Luminumbra::Server::ServerWorldRunner::BipedWireIdentity());
+    transport.Begin(0, first);
     while (!transport.admission().admitted() && !transport.admission().failed()) {
-        run_callbacks();
+        if (run_callbacks)
+            run_callbacks();
         const auto elapsed = std::chrono::steady_clock::now() - started;
         const auto ticks = static_cast<std::uint64_t>(
             std::chrono::duration_cast<std::chrono::duration<std::int64_t, std::ratio<1, 30>>>(
@@ -32,7 +35,7 @@ inline bool AwaitReplicationAdmission(Luminumbra::Net::AdmittedReplicationTransp
         LUMINUMBRA_CORE_ERROR("replication admission failed: {}", transport.admission().reason());
         return false;
     }
-    return true;
+    return transport.admission().body_ready();
 }
 
 struct RuntimeTcpClientSlot {
@@ -41,6 +44,8 @@ struct RuntimeTcpClientSlot {
     std::uint32_t client_id = 0;
     std::uint16_t port = 0;
     std::unique_ptr<Luminumbra::Net::TcpTransport> transport;
+    std::optional<Luminumbra::Net::BodyWireIdentity> body;
+    std::unique_ptr<Luminumbra::Net::AdmittedReplicationTransport> gate;
     bool accepted = false;
     bool connected = false;
     std::uint64_t joined_tick = 0;

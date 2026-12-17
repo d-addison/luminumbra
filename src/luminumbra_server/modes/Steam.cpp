@@ -97,13 +97,8 @@ int RunSteamHost(const ServerCliOptions& options) {
             LUMINUMBRA_CORE_ERROR("steam-host: tick stalled");
             return 1;
         }
-        if (runner.BodyIdentity()) {
-            if (!runner.BroadcastBodies())
-                return 1;
-        } else {
-            const auto states = Luminumbra::World::BuildAvatarReplStates(runner.Avatars());
-            server.BroadcastSnapshot(executed, states);
-        }
+        if (!runner.BroadcastBodies())
+            return 1;
         if (!admitted.IsPeerConnected()) {
             LUMINUMBRA_CORE_WARN("steam-host: peer left at tick {}", executed);
             break;
@@ -159,6 +154,8 @@ int RunSteamJoin(const ServerCliOptions& options) {
         return 1;
     }
     Luminumbra::Net::ReplicationClient client(1, &admitted);
+    client.EnableBody();
+    client.PumpInbound();
     Luminumbra::Server::ServerMovementSender movement;
     std::uint32_t last_seq = 0;
     std::size_t max_entities = 0;

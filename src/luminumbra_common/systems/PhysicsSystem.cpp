@@ -1591,6 +1591,28 @@ PhysicsSystem::prepare_collision_view(std::span<const body::OwnerRequest> owners
     return {body::Refusal::SamplingFailed, {}};
 }
 
+bool PhysicsSystem::sample_clearance(Vec3 feet, body::PreparedCollisionView& sample) const {
+    SimulationHorizon horizon;
+    sample.valid = sample.frozen = false;
+    if (!m_world_system || !horizon.add(feet))
+        return false;
+    for (std::size_t i = 0; i < horizon.count; ++i) {
+        auto& column = sample.columns[i];
+        column.id = horizon.columns[i];
+        const auto coords = Chunk::decode_id(column.id);
+        column.x = coords.x;
+        column.z = coords.z;
+        if (!m_world_system->sample_simulation_collision(coords.x, coords.z, column.heights))
+            return false;
+    }
+    sample.column_count = horizon.count;
+    sample.solid_count = m_body_view ? m_body_view->registry_count : 0;
+    if (sample.solid_count)
+        std::copy_n(m_body_view->registry.begin(), sample.solid_count, sample.solids.begin());
+    sample.valid = sample.frozen = true;
+    return true;
+}
+
 bool PhysicsSystem::collision_lease_valid(const body::CollisionLease& lease) const {
     return m_body_view && m_world_system && m_body_view->view.valid && lease.named() &&
            lease == LeaseOf(m_body_view->view) &&
@@ -2649,9 +2671,9 @@ void PhysicsSystem::set_avatar_frozen(std::size_t index, bool frozen, const glm:
 }
 
 void PhysicsSystem::set_avatar_wish_velocity(std::size_t index, const glm::vec2& wish_xz) {
-    if (index < m_avatars.size() && m_avatars[index].character) {
-        m_avatars[index].wish = m_avatars[index].frozen ? glm::vec2(0.0f) : wish_xz;
-    }
+    // The frozen slot mirrors a settled participant. It has no wish writer.
+    if (index < m_avatars.size() && m_avatars[index].character && !m_avatars[index].frozen)
+        m_avatars[index].wish = wish_xz;
 }
 
 std::size_t PhysicsSystem::create_avatar_character(const glm::vec3& start_pos) {

@@ -133,7 +133,9 @@ public:
     void EnableBody(const BodyWireIdentity& identity) {
         m_state.EnableBody(identity);
     }
-    void Begin(std::uint64_t now);
+    // A shared TCP listener must inspect the declared client id before
+    // constructing its gate. Feed that reliable frame through the same state.
+    void Begin(std::uint64_t now, const std::vector<std::uint8_t>& first = {});
     void PumpAdmission(std::uint64_t now);
     [[nodiscard]] const ReplicationAdmissionState& admission() const {
         return m_state;

@@ -31,19 +31,40 @@ int RunReplicate(const ServerCliOptions& options) {
                          options.ticks,
                          config.avatar_count);
 
-    Luminumbra::Server::ThrowawaySaveDirGuard save_cleanup;
+    config.transient_bipeds = true;
     Luminumbra::Server::ServerWorldRunner runner(std::move(config));
     if (!runner.Boot()) {
         LUMINUMBRA_CORE_ERROR("replicate: session failed to boot");
         return 1;
     }
-    save_cleanup.Arm(runner.Session()->GetWorldSaveDir());
 
     auto pair = Luminumbra::Net::MakeLoopbackPair();
     auto& server = runner.Replication();
-    if (!runner.AttachClient(/*client_id=*/1, pair.first.get()))
+    namespace net = Luminumbra::Net;
+    auto hello = RuntimeHelloFrom(options);
+    hello.system_config_identity = runner.Session()->SystemConfigIdentity();
+    hello.preset_content_hash = runner.Session()->PresetContentHash();
+    hello.client_id = 0;
+    net::AdmittedReplicationTransport host(
+        *pair.first, net::ReplicationAdmissionRole::Host, hello, 1);
+    hello.client_id = 1;
+    net::AdmittedReplicationTransport join(
+        *pair.second, net::ReplicationAdmissionRole::Joiner, hello, 0);
+    host.EnableBody(*runner.BodyIdentity());
+    join.EnableBody(Luminumbra::Server::ServerWorldRunner::BipedWireIdentity());
+    host.Begin(0);
+    join.Begin(0);
+    for (int round = 0; round < 2; ++round) {
+        host.PumpAdmission(0);
+        join.PumpAdmission(0);
+    }
+    if (!join.admission().body_ready() || !runner.AttachClient(1, &host))
         return 1;
-    Luminumbra::Net::ReplicationClient client(/*player_id=*/1, pair.second.get());
+    net::ReplicationClient client(1, &join);
+    client.EnableBody();
+    client.PumpInbound();
+    net::BodySnapshotInterpolator remotes;
+    std::vector<net::BodyRemotePose> poses;
     Luminumbra::Server::ServerMovementSender movement;
     //  polish: CHUNK-INDEX area of interest. Scope each client's snapshot to the
     // chunk neighbourhood around its own avatar (the grid the world streams on), the
@@ -65,11 +86,8 @@ int RunReplicate(const ServerCliOptions& options) {
     // proving heterogeneous entities (NPCs/animals) flow through the same pipeline.
     auto& registry = runner.Session()->GetRegistry();
     auto* world_sys = runner.Session()->GetWorldSystem();
-    auto* npc_physics = runner.Session()->GetPhysicsSystem();
     const Luminumbra::Vec3 npc_origin = runner.Session()->GetMetadata().spawnPoint;
-    // each NPC is a real Jolt CharacterVirtual (the same physics body the
-    // avatars use -- gravity + terrain collision).  polish: instead of a
-    // meaningless circle-wander, each NPC is a GOAP agent that PLANS toward a water
+    // Each NPC uses the same typed roster. GOAP plans toward a water
     // opportunity and the InstinctLocomotionSystem steers it there (seek + arrival).
     //
     // The water "opportunity" is a positioned entity the planner ranks and the
@@ -97,7 +115,6 @@ int RunReplicate(const ServerCliOptions& options) {
 
     struct NpcRec {
         entt::entity e;
-        std::size_t char_index;
         Luminumbra::Vec3 start;
     };
     std::vector<NpcRec> npc_recs;
@@ -105,15 +122,6 @@ int RunReplicate(const ServerCliOptions& options) {
         const float bx = npc_origin.x + 6.0f + static_cast<float>(i) * 2.0f;
         const float bz = npc_origin.z - 4.0f;
         const float by = (world_sys ? world_sys->GetTerrainHeightAt(bx, bz) : npc_origin.y) + 1.5f;
-        std::size_t ci = Luminumbra::Systems::PhysicsSystem::kInvalidAvatar;
-        if (!runner.BodyIdentity()) {
-            if (npc_physics)
-                ci = npc_physics->create_avatar_character(Luminumbra::Vec3(bx, by, bz));
-            if (ci == Luminumbra::Systems::PhysicsSystem::kInvalidAvatar) {
-                LUMINUMBRA_CORE_ERROR("replicate: NPC controller admission refused at {}", i);
-                return 1;
-            }
-        }
         auto e = registry.create();
         auto& tf = registry.emplace<Luminumbra::Components::TransformComponent>(e);
         tf.position = Luminumbra::Vec3(bx, by, bz);
@@ -132,13 +140,12 @@ int RunReplicate(const ServerCliOptions& options) {
         loco.move_speed = 2.0f;
         loco.arrival_radius = 1.5f;
         loco.slow_radius = 4.0f;
-        if (runner.BodyIdentity() &&
-            !runner.AttachNpc(
+        if (!runner.AttachNpc(
                 e, {luminumbra::body::BodyKind::Creature, static_cast<std::uint64_t>(i), 1})) {
             registry.destroy(e);
             return 1;
         }
-        npc_recs.push_back({e, ci, Luminumbra::Vec3(bx, by, bz)});
+        npc_recs.push_back({e, Luminumbra::Vec3(bx, by, bz)});
     }
 
     //  one server-authoritative ballistic ARROW (type_id 2). Fired at tick 10,
@@ -175,7 +182,7 @@ int RunReplicate(const ServerCliOptions& options) {
         // (plan from  steers N) -- the same pattern the avatar usercmd uses --
         // and fully deterministic (pure function of registry state). Only the
         // legacy adapter drives a CharacterVirtual.
-        if (npc_physics) {
+        if (!npc_recs.empty()) {
             luminumbra::ai::RunInstinctLocomotionOnTick(registry);
             for (std::size_t i = 0; i < npc_recs.size(); ++i) {
                 glm::vec2 wish(0.0f);
@@ -184,7 +191,7 @@ int RunReplicate(const ServerCliOptions& options) {
                             npc_recs[i].e)) {
                     wish = intent->wish_xz;
                 }
-                if (!runner.SetNpcMove(npc_recs[i].e, npc_recs[i].char_index, wish))
+                if (!runner.SetNpcMove(npc_recs[i].e, wish))
                     return 1;
             }
         }
@@ -201,22 +208,10 @@ int RunReplicate(const ServerCliOptions& options) {
             LUMINUMBRA_CORE_ERROR("replicate: tick {} did not advance", executed + 1);
             return 1;
         }
-        // mirror each NPC's Jolt CharacterVirtual position (stepped above with
-        // gravity + terrain collision) into its replicated transform.
-        if (!runner.BodyIdentity() && npc_physics) {
-            for (const NpcRec& n : npc_recs) {
-                if (!registry.valid(n.e))
-                    continue;
-                registry.get<Luminumbra::Components::TransformComponent>(n.e).position =
-                    npc_physics->get_avatar_position(n.char_index);
-            }
-        }
-
         // arrow lifecycle with REAL JOLT PHYSICS. Fire once -> a dynamic
         // sphere body that arcs under gravity and COLLIDES with the terrain; its
         // body position drives the replicated transform; despawn (reliable removed_id)
         // when the body comes to rest (sleeps) or times out.
-        std::vector<std::uint32_t> tick_removed;
         if (options.arrow && !arrow_active && arrow_entity == entt::null &&
             executed == kArrowFireTick && physics) {
             const Luminumbra::Vec3 from =
@@ -253,35 +248,24 @@ int RunReplicate(const ServerCliOptions& options) {
                 registry.destroy(arrow_entity);
                 arrow_entity = entt::null;
                 arrow_active = false;
-                tick_removed.push_back(kArrowNetId); // reliable despawn this snapshot
             }
         }
 
-        if (runner.BodyIdentity()) {
-            if (!runner.BroadcastBodies())
-                return 1;
-        } else {
-            // Snapshot = player avatars + registry-driven entities (NPCs + live arrow).
-            std::vector<Luminumbra::Net::ReplEntityState> states =
-                Luminumbra::World::BuildAvatarReplStates(runner.Avatars());
-            const auto entity_states = Luminumbra::World::BuildEntityReplStates(registry);
-            states.insert(states.end(), entity_states.begin(), entity_states.end());
-            server.BroadcastSnapshot(executed, states, tick_removed);
-        }
-        client.PumpInbound(); // apply snapshot (most-recent-wins) + ack
-        server.PumpInbound(); // drain the ack
-
-        //  observe: did the client see the typed arrow + its reliable despawn?
-        if (client.has_snapshot()) {
-            for (const auto& e : client.snapshot().entities) {
-                if (e.type_id == 2u)
-                    arrow_seen_by_client = true;
-            }
-            for (std::uint32_t rid : client.snapshot().removed_ids) {
-                if (rid == kArrowNetId)
-                    arrow_despawn_signalled = true;
-            }
-        }
+        if (!runner.BroadcastBodies())
+            return 1;
+        client.PumpInbound();
+        server.PumpInbound();
+        const auto* out = server.BodyOut(1);
+        if (!out ||
+            !remotes.Push(executed, out->interest_epoch(), client.body_replication().records()))
+            return 1;
+        poses = remotes.SampleAt(executed);
+        const bool arrow =
+            std::ranges::any_of(poses, [](const auto& pose) { return pose.item == 2; });
+        if (arrow_seen_by_client && !arrow && !arrow_active &&
+            !out->ids().Find(std::uint64_t{kArrowNetId} + 1).has_value())
+            arrow_despawn_signalled = true;
+        arrow_seen_by_client |= arrow;
     }
 
     // Verify the client mirrors the server's authoritative avatars.
@@ -291,16 +275,11 @@ int RunReplicate(const ServerCliOptions& options) {
     const bool moved = (final_x - initial_x) > 0.5f;
     // Client mirrors avatars + the N replicated NPCs.
     const std::size_t expected_entities = avatars.size() + static_cast<std::size_t>(options.npcs);
-    bool size_ok = client.has_snapshot() && client.snapshot().entities.size() == expected_entities;
+    const auto& remote = client.body_replication();
+    const bool size_ok = remote.snapshot_seq() && remote.records().size() == expected_entities;
     // the NPCs replicated as typed entities (type_id 1).
-    std::size_t npc_seen = 0;
-    if (client.has_snapshot()) {
-        for (const auto& e : client.snapshot().entities) {
-            if (e.type_id == 1u)
-                ++npc_seen;
-        }
-    }
-    const bool npcs_ok = npc_seen == static_cast<std::size_t>(options.npcs);
+    const auto npc_seen = std::ranges::count(poses, 1u, &net::BodyRemotePose::item);
+    const bool npcs_ok = npc_seen == options.npcs;
     //  polish: verify the GOAP locomotion actually STEERED the NPCs -- every
     // NPC must have ended meaningfully CLOSER to the water hole it planned toward
     // (not just replicated). This is the behavioural assert for action->locomotion.
@@ -335,9 +314,17 @@ int RunReplicate(const ServerCliOptions& options) {
     bool ids_ok = size_ok;
     if (size_ok) {
         for (std::size_t i = 0; i < avatars.size(); ++i) {
-            const auto& e = client.snapshot().entities[i];
-            if (e.entity_id != avatars[i].player_id)
+            const auto address =
+                server.BodyOut(1)->ids().Find(std::uint64_t{avatars[i].player_id} + 1);
+            if (!address.has_value())
+                return 1;
+            const auto record =
+                std::ranges::find(remote.records(), address->net_id, &net::BodyRecord::net_id);
+            if (record == remote.records().end() || record->generation != address->generation) {
                 ids_ok = false;
+                continue;
+            }
+            const auto& e = *record;
             max_pos_err =
                 std::max(max_pos_err,
                          static_cast<double>(std::abs(Luminumbra::Net::ReplDequantPos(e.px_mm) -
@@ -368,9 +355,9 @@ int RunReplicate(const ServerCliOptions& options) {
         {"seed", options.seed},
         {"ticks", options.ticks},
         {"avatar_count", avatars.size()},
-        {"client_has_snapshot", client.has_snapshot()},
-        {"client_entity_count", client.has_snapshot() ? client.snapshot().entities.size() : 0u},
-        {"final_snapshot_seq", client.has_snapshot() ? client.snapshot().snapshot_seq : 0u},
+        {"client_has_snapshot", remote.snapshot_seq() != 0},
+        {"client_entity_count", remote.records().size()},
+        {"final_snapshot_seq", remote.snapshot_seq()},
         {"acked_snapshot_seq", acked_seq},
         {"max_position_error_m", max_pos_err},
         {"controlled_avatar", controlled},
@@ -437,7 +424,7 @@ int RunReplicate(const ServerCliOptions& options) {
                          "water (min {:.2f} m closer); "
                          "bandwidth {} B/snapshot/client (~{:.1f} kbps @20Hz)",
                          avatars.size(),
-                         client.snapshot().snapshot_seq,
+                         remote.snapshot_seq(),
                          acked_seq,
                          max_pos_err,
                          controlled,

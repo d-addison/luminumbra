@@ -47,21 +47,21 @@ class FrameAudioOwnershipContract(unittest.TestCase):
         self.assertRegex(source, r"auto gameSession = std::make_unique<Luminumbra::world::GameSession>\(\);"
                                 r"\s*g_app.audio.Reset\(\);")
         self.assertRegex(source, r"UpdateFrameAudio\(g_app,\s*g_app.audio,")
-        release = body(source, "auto release_player_controller =")
+        release = body(source, "auto release_local_body =")
         self.assertLess(release.index("g_app.audio.Reset(audioManager.get());"),
-                        release.index("if (g_playerController)"))
+                        release.index("if (localBodyHost)"))
         replacement = body(source, "auto finish_world_replacement =")
         self.assertIn("gameSession->WorldRevision() != entry_world_revision", replacement)
-        self.assertIn("release_player_controller();", replacement)
+        self.assertIn("release_local_body();", replacement)
         self.assertIn("g_app.audio.Reset(audioManager.get());",
                       body(source, "auto finish_world_entry ="))
         for boundary in ("auto return_entry_to_menu =", "auto drain_entry ="):
-            self.assertIn("release_player_controller();", body(source, boundary))
+            self.assertIn("release_local_body();", body(source, boundary))
         # Every clear path resets directly or releases presentation in that scope.
         for clear in re.finditer(r"\b\w+->clear_world\([^;]*;", source):
             surrounding = source[max(0, clear.start() - 250):clear.end() + 250]
             self.assertTrue("g_app.audio.Reset(" in surrounding or
-                            "release_player_controller();" in surrounding)
+                            "release_local_body();" in surrounding)
 
     def test_world_replacement_unbinds_audio_physics(self):
         # The audio spatial cluster keeps a raw PhysicsSystem*; GameSession destroys the old

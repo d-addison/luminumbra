@@ -256,10 +256,13 @@ Replay::ReplayHeader ServerWorldRunner::CaptureReplayHeader() const {
         (!m_session->GetWeatherSchedule() && !m_continuationOptions.owner_continuation)) {
         throw std::invalid_argument("Replay requires a fresh boot at tick zero");
     }
+    auto config = m_config;
+    if (m_compiledBipeds)
+        config.body_plan.reset(); // The avatar count plus authority identity specifies this plan.
     auto header = Replay::CaptureReplayHeader(*m_session,
                                               static_cast<std::uint32_t>(m_config.surface_radius),
                                               static_cast<std::uint32_t>(m_config.collision_radius),
-                                              DescribeWorkload(m_config));
+                                              DescribeWorkload(config));
     // Keep the requested seed text: an empty request records a random boot.
     header.seed_string = m_config.seed;
     return header;
@@ -326,6 +329,10 @@ bool ServerWorldRunner::Boot() {
                 if (runner.m_config.body_plan) {
                     runner.m_avatars.clear();
                     runner.m_spawnedAvatarCount = 0;
+                    if (runner.m_compiledBipeds) {
+                        runner.m_config.body_plan.reset();
+                        runner.m_compiledBipeds = false;
+                    }
                 }
                 runner.m_session.reset();
                 runner.m_jobSystem.shutdown();
@@ -378,8 +385,28 @@ bool ServerWorldRunner::Boot() {
     // validated and every voxel field uses the authoritative CPU generator.
 
     bool world_ready = false;
-    if (m_config.body_plan) {
-        if (!PrepareBodyPlan()) {
+    m_compiledBipeds = m_config.avatar_count > 0 && !m_config.body_plan &&
+                       !m_config.legacy_avatar_fixture && !m_continuationOptions.owner_continuation;
+    if (m_compiledBipeds) {
+        if (m_config.avatar_count > static_cast<int>(body::kViewOwnerBudget)) {
+            m_bootError = "Avatar collider preparation budget exceeded";
+            return false;
+        }
+        auto& plan = m_config.body_plan.emplace();
+        plan.spawn = luminumbra::game::Bipeds().spawn;
+        plan.spawn.join_epoch = 1;
+        for (std::uint32_t id = 0; id < static_cast<std::uint32_t>(m_config.avatar_count); ++id)
+            plan.owners.push_back(
+                {id, m_config.avatar_count == 1 ? 1u : id, {body::BodyKind::Avatar, id, 1}});
+        m_bodyIdentity = BipedWireIdentity();
+        if (Net::EncodeBodyHello(m_bodyIdentity).empty()) {
+            m_bootError = "Invalid compiled body identity";
+            return false;
+        }
+    }
+    const bool transient = m_config.body_plan && (!m_compiledBipeds || m_config.transient_bipeds);
+    if (transient) {
+        if (!m_compiledBipeds && !PrepareBodyPlan()) {
             m_bootError = "Invalid transient body plan or roster";
             return false;
         }
@@ -411,7 +438,7 @@ bool ServerWorldRunner::Boot() {
     // into the streaming map first, so the spawn-anchor generation below only
     // fills gaps and can never clobber authoritative saved voxel data. A
     // fresh world is a clean miss here.
-    if (!m_config.body_plan && m_config.world_id.empty() && !m_session->LoadWorldState()) {
+    if (!transient && m_config.world_id.empty() && !m_session->LoadWorldState()) {
         m_bootError = m_session->GetWorldOpenError();
         LUMINUMBRA_CORE_ERROR("ServerWorldRunner: world open refused: {}", m_bootError);
         m_session.reset();
@@ -491,6 +518,10 @@ bool ServerWorldRunner::Boot() {
         }
     } else {
         physics_system->clear_avatar_characters();
+    }
+    if (m_compiledBipeds && !m_session->SelectBipeds()) {
+        m_bootError = "Biped policy identity mismatch";
+        return false;
     }
     if (!continuation && m_config.avatar_count > 0) {
         m_avatars.reserve(std::min(static_cast<std::size_t>(m_config.avatar_count),
@@ -720,6 +751,28 @@ bool ServerWorldRunner::Boot() {
     return true;
 }
 
+namespace {
+Net::BodyWireIdentity WireIdentity(const body::ContinuationPlan& spawn) {
+    const auto& profile = *spawn.profile;
+    Net::BodyWireIdentity wire;
+    wire.rules_revision = luminumbra::core::SimulationIdentityValues::kAuthorityRulesRevision;
+    wire.body_digest = profile.authority_sha256;
+    wire.rig_digest = profile.rig_authority;
+    wire.item_digest = spawn.item_digest;
+    wire.module_digest =
+        spawn.geometry.empty() ? spawn.module_digest : body::ContinuationModuleDigest(spawn);
+    wire.plugin_features = profile.caps.plugin_features;
+    wire.state_bytes = profile.caps.state_bytes;
+    wire.id_length = profile.caps.id_length;
+    wire.events = profile.caps.events;
+    wire.core_handling_mask = profile.verbs.core_handling_mask;
+    wire.modules = profile.verbs.modules;
+    wire.policy_epoch = spawn.policy_epoch;
+    wire.max_command_lead_ticks = Net::kMaxBodyCommandLeadTicks;
+    return wire;
+}
+} // namespace
+
 bool ServerWorldRunner::PrepareBodyPlan() {
     if (!m_config.body_plan)
         return false;
@@ -743,22 +796,12 @@ bool ServerWorldRunner::PrepareBodyPlan() {
             return false;
     }
 
-    const auto& profile = *spawn.profile;
-    auto& wire = m_bodyIdentity;
-    wire.rules_revision = m_session->EffectiveIdentityValues().EffectiveAuthorityRulesRevision();
-    wire.body_digest = profile.authority_sha256;
-    wire.rig_digest = profile.rig_authority;
-    wire.item_digest = spawn.item_digest;
-    wire.module_digest = body::ContinuationModuleDigest(spawn);
-    wire.plugin_features = profile.caps.plugin_features;
-    wire.state_bytes = profile.caps.state_bytes;
-    wire.id_length = profile.caps.id_length;
-    wire.events = profile.caps.events;
-    wire.core_handling_mask = profile.verbs.core_handling_mask;
-    wire.modules = profile.verbs.modules;
-    wire.policy_epoch = spawn.policy_epoch;
-    wire.max_command_lead_ticks = Net::kMaxBodyCommandLeadTicks;
-    return !Net::EncodeBodyHello(wire).empty();
+    m_bodyIdentity = WireIdentity(spawn);
+    return !Net::EncodeBodyHello(m_bodyIdentity).empty();
+}
+
+Net::BodyWireIdentity ServerWorldRunner::BipedWireIdentity() {
+    return WireIdentity(luminumbra::game::Bipeds().spawn);
 }
 
 bool ServerWorldRunner::SpawnBody(const World::PlayerAvatar& avatar) {
@@ -767,6 +810,12 @@ bool ServerWorldRunner::SpawnBody(const World::PlayerAvatar& avatar) {
     const auto& plan = *m_config.body_plan;
     auto spawn = plan.spawn;
     spawn.player = plan.owners[avatar.player_id].key;
+    if (m_compiledBipeds) {
+        if (m_session->AdmitBiped(spawn.player, avatar.position))
+            return true;
+        m_bootError = "Body spawn refused for avatar " + std::to_string(avatar.player_id);
+        return false;
+    }
     // AdmitSpawn takes the saved standing eye. The server starts with feet.
     Vec3 eye = avatar.position;
     eye.y += 1.8f * 0.95f;
@@ -857,15 +906,21 @@ bool ServerMovementSender::Send(Net::ReplicationClient& client, const Net::Userc
         return true; // A refused host preparation retries the same sealed tick.
     auto command = *m_first;
     const auto offset = move.tick - m_start;
-    if (offset >= UINT32_MAX - command.command_sequence || offset > UINT64_MAX - command.tick)
+    // Local sample numbers and authoritative ticks diverge if a consumption
+    // acknowledgement arrives before the snapshot. A sent tick stays sealed.
+    const auto consumed =
+        std::max(client.body_consumed_tick(), client.body_replication().state_consumed_tick());
+    if (offset >= UINT32_MAX - command.command_sequence || consumed >= UINT64_MAX - 1 ||
+        command.tick == UINT64_MAX)
         return false;
-    command.tick += offset;
+    command.tick = std::max(command.tick, consumed + 1);
     command.command_sequence += static_cast<std::uint32_t>(offset);
     command.axes[static_cast<std::size_t>(body::BodyAxis::Strafe)] = move.move_x;
     command.axes[static_cast<std::size_t>(body::BodyAxis::Forward)] = move.move_z;
     command.pace = UINT16_MAX;
     if (!client.SendBodyCommand(command, client.body_replication().state_seq()))
         return false;
+    m_first->tick = command.tick + 1;
     m_sent = move.tick;
     return true;
 }
@@ -888,14 +943,6 @@ std::optional<float> ServerMovementSender::ControlledX(const Net::ReplicationCli
 bool ServerWorldRunner::SetAvatarMove(std::uint32_t client_id) {
     if (!m_booted)
         return false;
-    if (!m_config.body_plan) {
-        if (const auto* got = m_replication.LatestUsercmd(client_id)) {
-            SetAvatarMove(got->player_id,
-                          static_cast<float>(got->move_x) / 32767.0f,
-                          static_cast<float>(got->move_z) / 32767.0f);
-        }
-        return true;
-    }
     const auto* owner = ClientOwner(client_id);
     const auto* inbox = m_replication.BodyInbox(client_id);
     auto* entry = owner ? m_session->BodyRoster().Find(owner->key) : nullptr;
@@ -922,10 +969,6 @@ bool ServerWorldRunner::SetAvatarMove(std::uint32_t client_id) {
 }
 
 void ServerWorldRunner::StopAvatarMove(std::uint32_t client_id) {
-    if (!m_config.body_plan) {
-        SetAvatarMove(client_id, 0.0f, 0.0f);
-        return;
-    }
     const auto* owner = ClientOwner(client_id);
     if (!m_booted || !owner || !m_replication.BodyInbox(client_id))
         return;
@@ -950,24 +993,30 @@ bool ServerWorldRunner::AttachNpc(entt::entity entity, body::BodyKey key) {
                         InstinctBodyInput>(entity))
         return false;
     const auto& spawn = m_config.body_plan->spawn;
-    body::BodyState state;
-    state.key = key;
-    state.tick = m_session->GetSimulationTickCount();
-    state.control_epoch = 1;
-    state.session_epoch = spawn.join_epoch.value_or(0);
-    state.stamina = 10000;
     const auto feet = registry.get<Components::TransformComponent>(entity).position;
-    for (int i = 0; i < 3; ++i) {
-        if (!body::MetresToMm(feet[i], INT32_MAX, state.position_mm[static_cast<std::size_t>(i)]))
+    if (m_compiledBipeds) {
+        if (!m_session->AdmitBiped(key, feet, entity))
+            return false;
+    } else {
+        body::BodyState state;
+        state.key = key;
+        state.tick = m_session->GetSimulationTickCount();
+        state.control_epoch = 1;
+        state.session_epoch = spawn.join_epoch.value_or(0);
+        state.stamina = 10000;
+        for (int i = 0; i < 3; ++i) {
+            if (!body::MetresToMm(
+                    feet[i], INT32_MAX, state.position_mm[static_cast<std::size_t>(i)]))
+                return false;
+        }
+        if (!body::WriteBiped(*spawn.profile, {}, state))
+            return false;
+        body::BodyEntry entry(state, spawn.standing);
+        entry.ledger = body::IntentLedger(state, spawn.profile->verbs);
+        entry.profile = spawn.motion;
+        if (!m_session->AddBodyParticipant(std::move(entry), entity))
             return false;
     }
-    if (!body::WriteBiped(*spawn.profile, {}, state))
-        return false;
-    body::BodyEntry entry(state, spawn.standing);
-    entry.ledger = body::IntentLedger(state, spawn.profile->verbs);
-    entry.profile = spawn.motion;
-    if (!m_session->AddBodyParticipant(std::move(entry), entity))
-        return false;
     // Replicate's GOAP actor has no CreatureComponent. Its wish comes from
     // the previous action plan, outside the ecology producer in GameSession.
     auto& source =
@@ -977,13 +1026,9 @@ bool ServerWorldRunner::AttachNpc(entt::entity entity, body::BodyKey key) {
     return true;
 }
 
-bool ServerWorldRunner::SetNpcMove(entt::entity entity, std::size_t legacy_slot, glm::vec2 wish) {
-    if (!m_booted)
+bool ServerWorldRunner::SetNpcMove(entt::entity entity, glm::vec2 wish) {
+    if (!m_booted || !m_config.body_plan)
         return false;
-    if (!m_config.body_plan) {
-        m_session->GetPhysicsSystem()->set_avatar_wish_velocity(legacy_slot, wish);
-        return true;
-    }
     auto& registry = m_session->GetRegistry();
     auto* input = registry.try_get<InstinctBodyInput>(entity);
     auto* source = input ? &input->source : nullptr;
@@ -1063,6 +1108,8 @@ bool ServerWorldRunner::BroadcastBodies() {
         if (!std::ranges::all_of(mm, [](auto value) { return std::in_range<std::int32_t>(value); }))
             return false;
         Net::BodyRemotePose pose;
+        if (state.key.kind == body::BodyKind::Creature)
+            pose.item = 1;
         pose.session_epoch = state.session_epoch;
         pose.control_epoch = state.control_epoch;
         pose.profile_epoch = m_bodyIdentity.policy_epoch;
@@ -1122,18 +1169,6 @@ bool ServerWorldRunner::BroadcastBodies() {
     m_snapshotTick = step.tick;
     const auto stats = m_replication.BroadcastBodySnapshots(step.tick, candidates, 48000);
     return !stats.refused && stats.sent == clients;
-}
-
-void ServerWorldRunner::SetAvatarMove(std::uint32_t player_id, float move_x, float move_z) {
-    if (!m_session || m_config.body_plan)
-        return;
-    auto* physics = m_session->GetPhysicsSystem();
-    if (!physics)
-        return;
-    // Normalized input -> wish velocity. A gentle walk speed (zen game, not a sprinter).
-    constexpr float kWalkSpeedMs = 4.0f;
-    physics->set_avatar_wish_velocity(static_cast<std::size_t>(player_id),
-                                      glm::vec2(move_x, move_z) * kWalkSpeedMs);
 }
 
 ServerTickReport ServerWorldRunner::RunFixedTicks(std::uint64_t tick_count,
@@ -1272,7 +1307,7 @@ ServerTickReport ServerWorldRunner::RunFixedTicks(std::uint64_t tick_count,
             }
             break; // Return retryable partial progress when the retry budget is spent.
         }
-        if (!m_session->SimulationHostIntegrationEnabled()) {
+        if (!m_session->SimulationHostIntegrationEnabled() && !m_session->UsesBipeds()) {
             physics_system->update(static_cast<float>(fixed_dt));
         }
         //  step the server-authoritative avatar characters (gravity +

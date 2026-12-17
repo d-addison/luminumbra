@@ -717,23 +717,15 @@ function Test-PhysicsReplay {
     if (-not $analysis.passed) {
         throw "Physics replay analysis reported failure"
     }
-    if ($analysis.controller.input_api -ne "ApplyReplayInput") {
-        throw "Physics replay analysis must require PlayerController::ApplyReplayInput"
-    }
-    if ($analysis.controller.snapshot_api -ne "CaptureReplaySnapshot") {
-        throw "Physics replay analysis must require PlayerController::CaptureReplaySnapshot"
-    }
-    if ($analysis.controller.frame_counter_api -ne "ResetReplayFrameCounter") {
-        throw "Physics replay analysis must require PlayerController::ResetReplayFrameCounter"
-    }
-    if ($analysis.physics.include_bridge -ne "../systems/PhysicsSystem.h") {
-        throw "Physics replay analysis must preserve the assigned PhysicsSystem include bridge"
+    if ($analysis.controller.input_api -ne "Dispatch" -or
+        $analysis.controller.snapshot_api -ne "LastBodyStep" -or
+        $analysis.controller.frame_counter_api -ne "TickSimulation" -or
+        $analysis.physics.update_api -ne "gather_sweep_candidates" -or
+        $analysis.replay.fixed_delta_seconds -ne 0.033333333) {
+        throw "Physics replay requires the fixed 30Hz body path"
     }
     if ([int64]$analysis.replay.frame_count -lt 10) {
         throw "Physics replay must execute at least 10 deterministic frames"
-    }
-    if ($analysis.replay.fixed_delta_seconds -ne 0.016666667) {
-        throw "Physics replay must use the fixed 60Hz replay timestep"
     }
     if ([string]::IsNullOrWhiteSpace($analysis.replay.checksum)) {
         throw "Physics replay analysis is missing the replay checksum"
@@ -745,18 +737,7 @@ function Test-PhysicsReplay {
         throw "Physics replay endstate must include a 3D velocity"
     }
 
-    $requiredChecks = @(
-        "replay input frame contract declared",
-        "replay snapshot contract declared",
-        "replay frame application api declared",
-        "replay frame application api implemented",
-        "live update routes through replay api",
-        "replay snapshot captures endstate",
-        "replay frame counter reset api implemented",
-        "walking reducer avoids live sprint polling",
-        "noclip reducer avoids live sprint polling",
-        "physics include bridge remains intact"
-    )
+    $requiredChecks = @("sealed intent","dispatch","capture","snapshot","settle","clock","walking","noclip","collision")
     $checks = @($analysis.checks)
     foreach ($requiredCheck in $requiredChecks) {
         $matches = @($checks | Where-Object { $_.name -eq $requiredCheck })

@@ -40,7 +40,9 @@ def tracked_sources():
     generated = {"__pycache__", "CMakeFiles", "build", ".cache"}
     extensions = {".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".hxx",
                   ".inc", ".inl", ".ipp", ".py", ".cmake", ".sh", ".ps1"}
-    for name in sorted(paths.split(b"\0")):
+    deleted = subprocess.check_output(
+        ["git", "-C", str(ROOT), "ls-files", "--deleted", "-z", "--", "src", "test", "tools"])
+    for name in sorted(set(paths.split(b"\0")) - set(deleted.split(b"\0"))):
         if not name:
             continue
         path = Path(os.fsdecode(name))
@@ -1028,7 +1030,7 @@ class ReplaySourceContract(unittest.TestCase):
                          r'refuse_world_entry\([^;]*;\s*break;')
         self.assertIn('g_uiManager->RequestLoadDocument("main_menu.rml");', loading)
         self.assertLess(loading.index("if (!prepare_entry_horizon())"),
-                        loading.index("activate_loaded_world();"))
+                        loading.index("if (!activate_loaded_world())"))
         backdrop = main.split('CreateTransientWorld("Menu Vista"', 1)[1].split(
             "int exit_code = 0;", 1)[0]
         self.assertRegex(backdrop, r'if \(auto\* ws = gameSession->GetWorldSystem\(\);\s*'
@@ -1256,8 +1258,23 @@ class ThrowawaySaveSourceContract(unittest.TestCase):
         ("Smoke", "RunSmokeOnce(", "save_cleanup", "runner", "."),
         ("Lockstep", "intRunLockstepLoopback(", "host_cleanup", "host_runner", "->"),
         ("Lockstep", "intRunLockstepLoopback(", "peer_cleanup", "peer_runner", "->"),
-        ("Replicate", "intRunReplicate(", "save_cleanup", "runner", "."),
     )
+
+    def test_replication_never_creates_a_persistent_save(self):
+        mode = compact_capture_source(read_source(MODES + "Replicate.cpp"))
+        body = capture_body(mode, "intRunReplicate(")
+        transient = "config.transient_bipeds=true;"
+        self.assertEqual(body.count(transient), 1)
+        self.assertLess(body.index(transient), body.index("runner(std::move(config))"))
+        runner = compact_capture_source(read_source("src/luminumbra_server/ServerWorldRunner.cpp"))
+        boot = capture_body(runner, "boolServerWorldRunner::Boot(")
+        self.assertIn("constbooltransient=m_config.body_plan&&"
+                      "(!m_compiledBipeds||m_config.transient_bipeds);", boot)
+        branch = capture_body(boot, "if(transient)")
+        self.assertIn("m_config.autosave_interval_ticks=0;", branch)
+        self.assertIn("world_ready=m_session->CreateTransientWorld(", branch)
+        self.assertNotIn("m_session->CreateWorld(", branch)
+
 
     def sources(self):
         return {mode: compact_capture_source(read_source(MODES + mode + ".cpp"))

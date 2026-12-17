@@ -18,12 +18,40 @@ bool PollRuntimeTcpHello(RuntimeTcpClientSlot& slot,
     if (now >= slot.hello_deadline) {
         LUMINUMBRA_CORE_ERROR("net-host: Hello handshake deadline expired for client slot {}",
                               slot.client_id);
+        slot.gate.reset();
         slot.transport->Close();
         slot.transport.reset();
         slot.awaiting_hello = false;
         return false;
     }
 
+    if (slot.body) {
+        if (!slot.gate) {
+            auto local = expected;
+            local.client_id = 0;
+            slot.gate = std::make_unique<Luminumbra::Net::AdmittedReplicationTransport>(
+                *slot.transport,
+                Luminumbra::Net::ReplicationAdmissionRole::Host,
+                std::move(local),
+                slot.client_id);
+            slot.gate->EnableBody(*slot.body);
+            slot.gate->Begin(0);
+        }
+        // The slot's absolute transport deadline above covers the entire exchange.
+        slot.gate->PumpAdmission(0);
+        if (slot.gate->admission().failed()) {
+            slot.gate.reset();
+            slot.transport.reset();
+            slot.awaiting_hello = false;
+            return false;
+        }
+        if (!slot.gate->admission().body_ready())
+            return false;
+        slot.awaiting_hello = false;
+        slot.accepted = true;
+        slot.connected = true;
+        return true;
+    }
     std::vector<std::uint8_t> frame;
     if (!slot.transport->TryReceiveFrame(frame)) {
         if (!slot.transport->IsPeerConnected()) {
@@ -41,6 +69,7 @@ bool PollRuntimeTcpHello(RuntimeTcpClientSlot& slot,
                                                                    hello.preset_content_hash)
                                  : "incompatible session identity";
         LUMINUMBRA_CORE_ERROR("net-host: {} for client {}", reason, slot.client_id);
+        slot.gate.reset();
         slot.transport->Close();
         slot.transport.reset();
         return false;
@@ -105,6 +134,7 @@ void CloseRuntimeTcpSlot(RuntimeTcpClientSlot& slot) {
         LUMIN_PROFILE_WAIT("TCP accept future wait", slot.accept_result.wait());
     }
     if (slot.transport) {
+        slot.gate.reset();
         slot.transport->Close();
     }
 }

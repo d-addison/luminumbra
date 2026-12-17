@@ -1,6 +1,4 @@
-// Gamepad frames reach the player only through the existing PlayerController command
-// path (press handlers and PlayerReplayInputFrame), and the whole chain obeys the
-// keyboard ownership router. Uses a hidden window without a GL context and no physics.
+// Exercise the live adapter and keep the old frame projection offline.
 #include "LegacyBodyFrame.h"
 #include "app/ClientAppContext.h"
 #include "app/InputCallbacks.h"
@@ -9,7 +7,7 @@
 #include "input/GamepadInput.h"
 #include "luminumbra_common/body/BodyCodec.h"
 #include "luminumbra_common/core/Log.h"
-#include "player/PlayerController.h"
+#include "player/LocalBodyHost.h"
 #include "rendering/Camera.h"
 #include "systems/PhysicsSystem.h"
 #include "world/Chunk.h"
@@ -31,6 +29,8 @@ using Input::GamepadFrame;
 using Input::GamepadInput;
 using Input::GamepadRawState;
 using Input::IGamepadBackend;
+using Testing::MovementMode;
+using Testing::PlayerReplayInputFrame;
 
 constexpr std::size_t Idx(InputAction a) {
     return static_cast<std::size_t>(a);
@@ -55,7 +55,7 @@ public:
     GamepadRawState state;
 };
 
-class GamepadPlayerController : public testing::Test {
+class GamepadLocalBody : public testing::Test {
 protected:
     static void SetUpTestSuite() {
         Log::Init();
@@ -70,7 +70,14 @@ protected:
         window = glfwCreateWindow(32, 32, "gamepad", nullptr, nullptr);
         ASSERT_NE(window, nullptr);
         camera = std::make_unique<Rendering::Camera>(glm::vec3(0.0f, 50.0f, 0.0f));
-        player = std::make_unique<PlayerController>(window, camera.get(), nullptr);
+        luminumbra::body::BodyState state;
+        state.key = {luminumbra::body::BodyKind::Avatar, 1, 1};
+        state.control_epoch = state.session_epoch = 1;
+        NoclipAccess access;
+        access.permitted = [] {
+            return true;
+        };
+        player = std::make_unique<LocalBodyHost>(*camera, state, access);
     }
     void TearDown() override {
         player.reset();
@@ -80,8 +87,8 @@ protected:
     }
     void EnterNoclip() {
         player->ApplyGamepadFrame(Pressed(InputAction::ToggleNoclip), 0.016f);
-        ASSERT_EQ(player->GetMovementMode(), MovementMode::Noclip);
-        player->ClearQueuedLiveInput();
+        ASSERT_TRUE(player->Detached());
+        LoseFocus();
     }
     glm::vec3 Forward() const {
         glm::vec3 forward(camera->Front.x, 0.0f, camera->Front.z);
@@ -89,42 +96,61 @@ protected:
     }
     GLFWwindow* window = nullptr;
     std::unique_ptr<Rendering::Camera> camera;
-    std::unique_ptr<PlayerController> player;
+    std::unique_ptr<LocalBodyHost> player;
+    std::uint64_t tick = 0;
+    luminumbra::body::BodyIntentV1 Dispatch() {
+        luminumbra::body::BodyIntentV1 intent;
+        EXPECT_TRUE(player->Dispatch(++tick, [&](const auto& value) {
+            intent = value;
+            return true;
+        }));
+        return intent;
+    }
+    void LoseFocus() {
+        player->OnFocus(false);
+        player->OnFocus(true);
+    }
+    bool PressedVerb(std::uint8_t verb) {
+        const auto intent = Dispatch();
+        return std::ranges::any_of(intent.edges, [&](const auto& edge) {
+            return edge.verb == verb && edge.direction == luminumbra::body::EdgeDirection::Down;
+        });
+    }
 };
 
-TEST_F(GamepadPlayerController, PressedActionsUseTheKeyboardPressHandlers) {
+TEST_F(GamepadLocalBody, PressedActionsUseTheKeyboardPressHandlers) {
     player->ApplyGamepadFrame(Pressed(InputAction::Jump), 0.016f);
-    EXPECT_TRUE(player->CaptureReplaySnapshot().wantsToJump);
+    EXPECT_TRUE(PressedVerb(luminumbra::body::verbs::kJump));
     player->ApplyGamepadFrame(Pressed(InputAction::Crouch), 0.016f);
-    EXPECT_TRUE(player->CaptureReplaySnapshot().wantsToCrouch);
+    EXPECT_TRUE(PressedVerb(luminumbra::body::verbs::kStanceStep));
 
-    EXPECT_FALSE(player->photo_mode_active());
+    EXPECT_FALSE(player->Commands().PhotoActive());
     player->ApplyGamepadFrame(Pressed(InputAction::TogglePhotoMode), 0.016f);
-    EXPECT_TRUE(player->photo_mode_active());
+    EXPECT_TRUE(player->Commands().PhotoActive());
     player->ApplyGamepadFrame(Pressed(InputAction::Shutter), 0.016f);
-    EXPECT_TRUE(player->consume_shutter_request());
-    EXPECT_FALSE(player->consume_shutter_request());
+    EXPECT_TRUE(player->Commands().TakeHud().shutter);
+    EXPECT_FALSE(player->Commands().TakeHud().shutter);
     player->ApplyGamepadFrame(Pressed(InputAction::ToggleCodex), 0.016f);
-    EXPECT_TRUE(player->consume_codex_toggle());
-    EXPECT_FALSE(player->consume_codex_toggle());
+    EXPECT_TRUE(player->Commands().TakeHud().codex);
+    EXPECT_FALSE(player->Commands().TakeHud().codex);
 }
 
-TEST_F(GamepadPlayerController, AFrameWithoutPressesQueuesNoOneShots) {
+TEST_F(GamepadLocalBody, AFrameWithoutPressesQueuesNoOneShots) {
     GamepadFrame held_only;
     held_only.connected = true;
     held_only.held.set(Idx(InputAction::Jump));
     player->ApplyGamepadFrame(held_only, 0.016f);
-    EXPECT_FALSE(player->CaptureReplaySnapshot().wantsToJump);
+    EXPECT_FALSE(PressedVerb(luminumbra::body::verbs::kJump));
 }
 
-TEST_F(GamepadPlayerController, LeftStickScalesNoclipSpeedByDeflection) {
+TEST_F(GamepadLocalBody, LeftStickScalesNoclipSpeedByDeflection) {
     EnterNoclip();
     const glm::vec3 start = player->GetPosition();
     GamepadFrame half;
     half.connected = true;
     half.move_y = 0.5f;
     player->ApplyGamepadFrame(half, 0.016f);
-    player->Update(0.1f);
+    player->UpdateNoclip(0.1f);
     EXPECT_NEAR(glm::dot(player->GetPosition() - start, Forward()), 0.5f * 15.0f * 0.1f, 1e-4f);
 
     const glm::vec3 mid = player->GetPosition();
@@ -132,11 +158,11 @@ TEST_F(GamepadPlayerController, LeftStickScalesNoclipSpeedByDeflection) {
     full.connected = true;
     full.move_y = 1.0f;
     player->ApplyGamepadFrame(full, 0.016f);
-    player->Update(0.1f);
+    player->UpdateNoclip(0.1f);
     EXPECT_NEAR(glm::dot(player->GetPosition() - mid, Forward()), 15.0f * 0.1f, 1e-4f);
 }
 
-TEST_F(GamepadPlayerController, StrafeAndHeldSprintUseTheExistingMovementPath) {
+TEST_F(GamepadLocalBody, StrafeAndHeldSprintUseTheExistingMovementPath) {
     EnterNoclip();
     const glm::vec3 start = player->GetPosition();
     GamepadFrame frame;
@@ -144,20 +170,26 @@ TEST_F(GamepadPlayerController, StrafeAndHeldSprintUseTheExistingMovementPath) {
     frame.move_x = 1.0f;
     frame.held.set(Idx(InputAction::Sprint));
     player->ApplyGamepadFrame(frame, 0.016f);
-    player->Update(0.1f);
+    player->UpdateNoclip(0.1f);
     EXPECT_NEAR(glm::dot(player->GetPosition() - start, camera->Right), 30.0f * 0.1f, 1e-4f);
 }
 
-TEST_F(GamepadPlayerController, DefaultReplayFrameKeepsFullSpeed) {
+TEST_F(GamepadLocalBody, DefaultReplayFrameKeepsFullSpeed) {
     EnterNoclip();
     const glm::vec3 start = player->GetPosition();
     PlayerReplayInputFrame frame;
     frame.wishDirection = Forward() * 3.0f;
-    player->ApplyReplayInput(0.1f, frame);
+    Testing::LegacyBodyFrame historical;
+    historical.frame = frame;
+    historical.forward = Forward();
+    historical.right = camera->Right;
+    EXPECT_EQ(Testing::ProjectFrame(historical).intent.pace, 65535u);
+    player->ProfileDriveNoclip(0.1f, glm::normalize(frame.wishDirection) * frame.moveScale);
     EXPECT_NEAR(glm::length(player->GetPosition() - start), 15.0f * 0.1f, 1e-4f);
 }
 
-TEST_F(GamepadPlayerController, RightStickTurnsTheCamera) {
+TEST_F(GamepadLocalBody, RightStickTurnsTheCamera) {
+    EnterNoclip();
     const float yaw = camera->Yaw;
     const float pitch = camera->Pitch;
     GamepadFrame frame;
@@ -165,27 +197,29 @@ TEST_F(GamepadPlayerController, RightStickTurnsTheCamera) {
     frame.look_x = 1.0f;
     frame.look_y = 1.0f;
     player->ApplyGamepadFrame(frame, 0.1f);
+    player->UpdateNoclip(0.1f);
     EXPECT_GT(camera->Yaw, yaw);
     EXPECT_GT(camera->Pitch, pitch);
     const float yaw_after = camera->Yaw;
     player->ApplyGamepadFrame(frame, 0.0f);
+    player->UpdateNoclip(0.0f);
     EXPECT_EQ(camera->Yaw, yaw_after);
 }
 
-TEST_F(GamepadPlayerController, ClearQueuedLiveInputDropsGamepadState) {
+TEST_F(GamepadLocalBody, ClearQueuedLiveInputDropsGamepadState) {
     EnterNoclip();
     const glm::vec3 start = player->GetPosition();
     GamepadFrame frame;
     frame.connected = true;
     frame.move_y = 1.0f;
     player->ApplyGamepadFrame(frame, 0.016f);
-    player->ClearQueuedLiveInput();
-    player->Update(0.1f);
+    LoseFocus();
+    player->UpdateNoclip(0.1f);
     EXPECT_EQ(player->GetPosition(), start);
 }
 
 // The same chain main_client runs each frame: poll through the router gate, apply, update.
-TEST_F(GamepadPlayerController, CapturedInputNeverReachesThePlayerOrReplaysAfterClose) {
+TEST_F(GamepadLocalBody, CapturedInputNeverReachesThePlayerOrReplaysAfterClose) {
     ScriptedBackend backend;
     backend.state.connected = true;
     backend.state.device_id = 0;
@@ -195,43 +229,44 @@ TEST_F(GamepadPlayerController, CapturedInputNeverReachesThePlayerOrReplaysAfter
     world.in_world = true;
     router.SetOwnership(world);
     const auto step = [&](float dt) {
+        player->OnGate(Input::MakeGamepadGate(router));
         player->ApplyGamepadFrame(pad.Poll(Input::MakeGamepadGate(router)), dt);
-        player->Update(dt);
+        player->UpdateNoclip(dt);
     };
     step(0.016f);
     EnterNoclip();
-    ASSERT_EQ(player->GetMovementMode(), MovementMode::Noclip);
+    ASSERT_TRUE(player->Detached());
     const glm::vec3 start = player->GetPosition();
 
     App::UiInputOwnership capture = world;
     capture.binding_capture = true;
     router.SetOwnership(capture);
-    player->ClearQueuedLiveInput();
+    LoseFocus();
     backend.state.axes[static_cast<std::size_t>(GamepadAxis::LeftY)] = 1.0f;
     backend.state.buttons.set(static_cast<std::size_t>(GamepadButton::DpadUp));
     step(0.1f);
     EXPECT_EQ(player->GetPosition(), start);
-    EXPECT_FALSE(player->photo_mode_active());
+    EXPECT_FALSE(player->Commands().PhotoActive());
 
     router.SetOwnership(world);
-    player->ClearQueuedLiveInput();
+    LoseFocus();
     step(0.1f);
     step(0.1f);
     EXPECT_EQ(player->GetPosition(), start);
-    EXPECT_FALSE(player->photo_mode_active());
+    EXPECT_FALSE(player->Commands().PhotoActive());
 
     backend.state.axes[static_cast<std::size_t>(GamepadAxis::LeftY)] = 0.0f;
     backend.state.buttons.reset(static_cast<std::size_t>(GamepadButton::DpadUp));
     step(0.1f);
     backend.state.buttons.set(static_cast<std::size_t>(GamepadButton::DpadUp));
     step(0.1f);
-    EXPECT_TRUE(player->photo_mode_active());
+    EXPECT_TRUE(player->Commands().PhotoActive());
 }
 
 // The frame loop main_client runs around the Codex: the router reflects the Codex at the top
 // of each frame, the pad is polled through that gate with the Codex flag, a dismissal closes
 // it through the shared close path, and a toggle press is consumed as the Codex overlay does.
-TEST_F(GamepadPlayerController, ControllerClosesTheCodexItOpenedWhileOtherActionsStaySuppressed) {
+TEST_F(GamepadLocalBody, ControllerClosesTheCodexItOpenedWhileOtherActionsStaySuppressed) {
     ScriptedBackend backend;
     backend.state.connected = true;
     backend.state.device_id = 0;
@@ -243,13 +278,14 @@ TEST_F(GamepadPlayerController, ControllerClosesTheCodexItOpenedWhileOtherAction
         ownership.in_world = true;
         ownership.rml_interaction = app.hud.codexOpen;
         router.SetOwnership(ownership);
+        player->OnGate(Input::MakeGamepadGate(router, app.hud.codexOpen));
         const GamepadFrame frame = pad.Poll(Input::MakeGamepadGate(router, app.hud.codexOpen));
         if (frame.dismiss_screen && app.hud.codexOpen)
             App::CloseCodexScreen(app, nullptr);
         player->ApplyGamepadFrame(frame, 0.016f);
-        if (player->consume_codex_toggle())
+        if (player->Commands().TakeHud().codex)
             app.hud.codexOpen = !app.hud.codexOpen;
-        player->Update(0.016f);
+        player->UpdateNoclip(0.016f);
     };
     const auto set = [&](GamepadButton button, bool down) {
         backend.state.buttons.set(static_cast<std::size_t>(button), down);
@@ -269,8 +305,8 @@ TEST_F(GamepadPlayerController, ControllerClosesTheCodexItOpenedWhileOtherAction
     backend.state.axes[static_cast<std::size_t>(GamepadAxis::LeftY)] = 1.0f;
     frame_step();
     EXPECT_TRUE(app.hud.codexOpen);
-    EXPECT_FALSE(player->CaptureReplaySnapshot().wantsToJump);
-    EXPECT_FALSE(player->photo_mode_active());
+    EXPECT_FALSE(PressedVerb(luminumbra::body::verbs::kJump));
+    EXPECT_FALSE(player->Commands().PhotoActive());
     set(GamepadButton::A, false);
     set(GamepadButton::DpadUp, false);
     backend.state.axes[static_cast<std::size_t>(GamepadAxis::LeftY)] = 0.0f;
@@ -297,7 +333,7 @@ TEST_F(GamepadPlayerController, ControllerClosesTheCodexItOpenedWhileOtherAction
 // fields are compared at equal boundaries, an incomplete authoritative import is refused,
 // and diagnostic playback keeps the gap instead of inventing a value.
 // The detector suite shares the controller fixture; the gtest suite name is the detector name.
-using BodyIntentLedger = GamepadPlayerController;
+using BodyIntentLedger = GamepadLocalBody;
 namespace legacy = Luminumbra::Client::Testing;
 namespace body = luminumbra::body;
 
@@ -323,14 +359,14 @@ TEST_F(BodyIntentLedger, LegacyProjection) {
     half.connected = true;
     half.move_y = 0.5f;
     player->ApplyGamepadFrame(half, 0.016f);
-    player->Update(0.1f);
+    player->UpdateNoclip(0.1f);
     const float half_distance = glm::dot(player->GetPosition() - start, forward);
     const glm::vec3 mid = player->GetPosition();
     GamepadFrame full;
     full.connected = true;
     full.move_y = 1.0f;
     player->ApplyGamepadFrame(full, 0.016f);
-    player->Update(0.1f);
+    player->UpdateNoclip(0.1f);
     const float full_distance = glm::dot(player->GetPosition() - mid, forward);
     ASSERT_GT(full_distance, 0.0f);
     EXPECT_NEAR(half_distance / full_distance, 0.5f, 1e-4f);
@@ -365,11 +401,13 @@ TEST_F(BodyIntentLedger, LegacyProjectionCoversStrafeSprintAndLook) {
     EXPECT_EQ(projected.intent.look_pitch, -384);
 
     // Camera yaw increases to the right while body yaw decreases.
+    EnterNoclip();
     const float yaw = camera->Yaw;
     GamepadFrame turn;
     turn.connected = true;
     turn.look_x = 1.0f;
     player->ApplyGamepadFrame(turn, legacy::kLegacyTickSeconds);
+    player->UpdateNoclip(legacy::kLegacyTickSeconds);
     EXPECT_NEAR(camera->Yaw - yaw, -static_cast<float>(projected.intent.look_yaw) / 256.0f, 1e-3f);
 
     // The result is a valid body command on the wire.
@@ -421,64 +459,36 @@ TEST_F(BodyIntentLedger, LegacyProjectionRefusesIncompleteAuthoritativeImports) 
 }
 
 TEST_F(BodyIntentLedger, LegacyProjectionPinsSnapshotBoundaries) {
-    // Initialization and the frame counter: the replay starts at the value the caller resets it
-    // to, and one replay frame advances it by exactly one. Without a physics system the walking
-    // controller never initializes a physics player.
-    ASSERT_EQ(player->GetMovementMode(), MovementMode::Walking);
-    player->ResetReplayFrameCounter(7);
-    EXPECT_EQ(player->CaptureReplaySnapshot().frame, 7u);
-    player->ResetReplayFrameCounter(0);
-    PlayerReplaySnapshot snapshot = player->CaptureReplaySnapshot();
-    EXPECT_EQ(snapshot.frame, 0u);
-    EXPECT_EQ(snapshot.mode, MovementMode::Walking);
-    EXPECT_FALSE(snapshot.hasInitializedPhysicsPlayer);
-    EXPECT_FALSE(snapshot.isCrouching);
-    EXPECT_FALSE(snapshot.wantsToJump);
-    EXPECT_FALSE(snapshot.wantsToCrouch);
-
-    // Pending flags are set by the press and survive until an update consumes them.
+    ASSERT_FALSE(player->Detached());
+    const auto before = player->GetPosition();
     player->ApplyGamepadFrame(Pressed(InputAction::Jump), 0.016f);
     player->ApplyGamepadFrame(Pressed(InputAction::Crouch), 0.016f);
-    snapshot = player->CaptureReplaySnapshot();
-    EXPECT_TRUE(snapshot.wantsToJump);
-    EXPECT_TRUE(snapshot.wantsToCrouch);
-    player->Update(0.1f);
-    snapshot = player->CaptureReplaySnapshot();
-    EXPECT_FALSE(snapshot.wantsToJump);
-    EXPECT_FALSE(snapshot.wantsToCrouch);
-    EXPECT_EQ(snapshot.frame, 1u);
-    EXPECT_EQ(snapshot.velocity, glm::vec3(0.0f)) << "no physics system: the body does not move";
-
-    // Capture loss drops the pending one-shots; the snapshot sees them gone.
+    const auto snapshot = Dispatch();
+    EXPECT_EQ(snapshot.tick, 1u);
+    EXPECT_EQ(snapshot.command_sequence, 1u);
+    ASSERT_GE(snapshot.edges.size(), 2u);
+    EXPECT_EQ(snapshot.edges.front().verb, body::verbs::kJump);
+    EXPECT_EQ(snapshot.edges.back().verb, body::verbs::kStanceStep);
+    EXPECT_EQ(player->GetPosition(), before);
+    EXPECT_TRUE(Dispatch().edges.empty());
     player->ApplyGamepadFrame(Pressed(InputAction::Jump), 0.016f);
-    ASSERT_TRUE(player->CaptureReplaySnapshot().wantsToJump);
-    player->ClearQueuedLiveInput();
-    EXPECT_FALSE(player->CaptureReplaySnapshot().wantsToJump);
-
-    // Noclip: position, velocity and multiplier. The scroll multiplier starts at 3, the base speed
-    // is 5 m/s and a held sprint doubles it, which is the 30 m/s the replay frame reports.
+    LoseFocus();
+    EXPECT_TRUE(Dispatch().edges.empty());
     EnterNoclip();
-    player->ResetReplayFrameCounter(0);
-    snapshot = player->CaptureReplaySnapshot();
-    EXPECT_EQ(snapshot.mode, MovementMode::Noclip);
-    EXPECT_FLOAT_EQ(snapshot.noclipSpeedMultiplier, 3.0f);
-    const glm::vec3 start = snapshot.position;
-    PlayerReplayInputFrame sprint;
-    sprint.wishDirection = Forward();
-    sprint.sprintHeld = true;
-    player->ApplyReplayInput(0.1f, sprint);
-    snapshot = player->CaptureReplaySnapshot();
-    EXPECT_EQ(snapshot.frame, 1u);
-    EXPECT_NEAR(glm::length(snapshot.velocity), 5.0f * 3.0f * 2.0f, 1e-4f);
-    EXPECT_NEAR(glm::length(snapshot.position - start), 3.0f, 1e-4f);
-    // Pending one-shots are walking-only: a press in noclip queues nothing.
+    EXPECT_FLOAT_EQ(player->SpeedMultiplier(), 3.0f);
+    const auto start = player->GetPosition();
+    auto sprint = Pressed(InputAction::Sprint);
+    sprint.move_y = 1.0f;
+    player->ApplyGamepadFrame(sprint, 0.1f);
+    player->UpdateNoclip(0.1f);
+    EXPECT_NEAR(glm::length(player->GetPosition() - start), 3.0f, 1e-4f);
     player->ApplyGamepadFrame(Pressed(InputAction::Jump), 0.016f);
-    EXPECT_FALSE(player->CaptureReplaySnapshot().wantsToJump);
+    EXPECT_TRUE(Dispatch().edges.empty());
 }
 
 // Walking needs the real physics system. A flat collision floor at y = 8 inside the chunk at
 // the origin, built through the production add_chunk_collision path.
-class BodyIntentLedgerWalking : public GamepadPlayerController {
+class BodyIntentLedgerWalking : public GamepadLocalBody {
 protected:
     void SetUp() override {
         glfwWindowHint(GLFW_CLIENT_API, GLFW_NO_API);
@@ -493,7 +503,7 @@ protected:
             static_cast<std::size_t>(side) * static_cast<std::size_t>(side), kFloorY);
         physics.add_chunk_collision(*floor_chunk);
         camera = std::make_unique<Rendering::Camera>(glm::vec3(8.0f, kFloorY + 3.0f, 8.0f));
-        player = std::make_unique<PlayerController>(window, camera.get(), &physics);
+        ASSERT_TRUE(physics.create_player_controller({8.0f, kFloorY + 1.0f, 8.0f}));
     }
     void TearDown() override {
         player.reset();
@@ -503,7 +513,15 @@ protected:
             glfwDestroyWindow(window);
     }
     void Step(const PlayerReplayInputFrame& frame) {
-        player->ApplyReplayInput(kStep, frame);
+        // Replay the historical Jolt fixture directly. It has no live host.
+        if (frame.crouchPressed && (!crouched || physics.player_has_space_to_stand()) &&
+            physics.set_player_crouched(!crouched))
+            crouched = !crouched;
+        const float speed = crouched ? 4.0f : frame.sprintHeld ? 15.0f : 8.0f;
+        const auto start = physics.get_player_position();
+        physics.update_player(
+            frame.wishDirection * speed * frame.moveScale, frame.jumpPressed, 9.0f, kStep);
+        velocity = (physics.get_player_position() - start) / kStep;
         physics.update(kStep);
     }
     // Lets the body fall onto the floor and settle before a measurement.
@@ -512,18 +530,19 @@ protected:
             Step(PlayerReplayInputFrame{});
     }
     float HorizontalSpeed() const {
-        const glm::vec3 v = player->CaptureReplaySnapshot().velocity;
+        const auto v = velocity;
         return std::sqrt(v.x * v.x + v.z * v.z);
     }
     static constexpr float kFloorY = 8.0f;
     static constexpr float kStep = 1.0f / 60.0f;
+    glm::vec3 velocity{};
+    bool crouched = false;
     Systems::PhysicsSystem physics;
     std::shared_ptr<Chunk> floor_chunk;
 };
 
 TEST_F(BodyIntentLedgerWalking, LegacyProjectionPinsWalkSprintCrouchAndJumpSpeeds) {
-    ASSERT_EQ(player->GetMovementMode(), MovementMode::Walking);
-    ASSERT_TRUE(player->CaptureReplaySnapshot().hasInitializedPhysicsPlayer);
+    ASSERT_TRUE(physics.has_player_controller());
     Settle();
 
     PlayerReplayInputFrame walk;
@@ -549,7 +568,7 @@ TEST_F(BodyIntentLedgerWalking, LegacyProjectionPinsWalkSprintCrouchAndJumpSpeed
     PlayerReplayInputFrame crouch = sprint;
     crouch.crouchPressed = true;
     Step(crouch);
-    ASSERT_TRUE(player->CaptureReplaySnapshot().isCrouching);
+    ASSERT_TRUE(crouched);
     crouch.crouchPressed = false;
     for (int i = 0; i < 6; ++i)
         Step(crouch);
@@ -562,14 +581,14 @@ TEST_F(BodyIntentLedgerWalking, LegacyProjectionPinsWalkSprintCrouchAndJumpSpeed
         Step(stand);
         stand.crouchPressed = false;
     }
-    EXPECT_FALSE(player->CaptureReplaySnapshot().isCrouching);
+    EXPECT_FALSE(crouched);
 
     // A jump launches at the legacy jump speed.
     Settle();
     PlayerReplayInputFrame jump;
     jump.jumpPressed = true;
     Step(jump);
-    EXPECT_NEAR(player->CaptureReplaySnapshot().velocity.y, legacy::kLegacyJumpSpeed, 0.8f);
+    EXPECT_NEAR(velocity.y, legacy::kLegacyJumpSpeed, 0.8f);
 }
 } // namespace
 } // namespace Luminumbra::Client

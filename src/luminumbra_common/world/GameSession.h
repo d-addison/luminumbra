@@ -17,6 +17,7 @@
 #include "../core/SimulationClock.h"
 #include "../core/SystemConfig.h"
 #include "../fields/FieldPageState.h"
+#include "../game/BipedRoster.h"
 #include "../persistence/SaveWorkCounts.h"
 #include "../simulation/SimBudgetTelemetry.h"
 #include "../simulation/SimulationEventBus.h"
@@ -105,7 +106,7 @@ namespace Luminumbra::world {
 
 struct OwnerContinuationOptions {
     bool owner_continuation = false;
-    // Explicit isolated biped selection. A null plan keeps the legacy driver.
+    // Isolated continuation fixture. Ordinary hosts select the compiled bipeds at admission.
     std::shared_ptr<const luminumbra::body::ContinuationPlan> body_plan{};
 };
 
@@ -866,6 +867,19 @@ public:
     // or the entity's creature motor; it is frozen out of the legacy writers for
     // as long as the body participates. Refused (nothing changes) for a duplicate
     // key, a duplicate entity or slot, a dead entity or a slot without a character.
+    // Composition is selected before admission. A host supplying input
+    // seals exactly one command at the barrier, including on catch-up.
+    bool SelectBipeds();
+    [[nodiscard]] bool UsesBipeds() const {
+        return m_bipeds;
+    }
+    bool AdmitBiped(body::BodyKey key, Vec3 feet, entt::entity entity = entt::null);
+    bool
+    GatherBipedAt(body::BodyKey key, Vec3 feet, body::CandidateSet& out, body::WorkBudget& work);
+    bool RelocateBiped(body::BodyKey key, const body::SweepPose& pose);
+    void SetBodyInput(std::function<bool(std::uint64_t)> input) {
+        m_bodyInput = std::move(input);
+    }
     bool AddBodyParticipant(body::BodyEntry entry,
                             entt::entity entity = entt::null,
                             body::BodyLoad load = {});
@@ -1145,6 +1159,9 @@ private:
     std::optional<RegionSchedulerFault> m_regionFault;
     struct BodyViewSession;
     std::unique_ptr<BodyViewSession> m_bodyView;
+    bool m_bipeds = false;
+    std::uint64_t m_lastBodyInput = 0;
+    std::function<bool(std::uint64_t)> m_bodyInput;
     body::BodyRegistry m_bodyRoster;
     std::vector<body::HeldContinuation> m_bodyCustody;
     static bool StageBodyOwners(Systems::PhysicsSystem& physics,

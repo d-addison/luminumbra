@@ -1,10 +1,14 @@
+#include "../support/GameSessionTestWorld.h"
+#include "app/CreatureBodyAttachment.h"
 #include "app/DebugOverlays.h"
 #include "app/InputCallbacks.h"
+#include "app/SessionExit.h"
 #include "luminumbra_common/body/BodyCodec.h"
+#include "luminumbra_common/core/JobSystem.h"
 #include "luminumbra_common/core/SystemConfig.h"
+#include "luminumbra_common/game/BipedRoster.h"
 #include "luminumbra_common/net/NetworkSim.h"
 #include "player/LocalBodyHost.h"
-#include "player/PlayerController.h"
 #include "player/SaveAnchor.h"
 #include "rendering/Camera.h"
 #include "ui/Rml_UIManager.h"
@@ -43,15 +47,13 @@ protected:
         glfwWindowHint(GLFW_VISIBLE, GLFW_FALSE);
         window = glfwCreateWindow(64, 64, "local body", nullptr, nullptr);
         ASSERT_NE(window, nullptr);
-        // Keep the legacy owner and comparison sink installed as tripwires.
-        legacy = std::make_unique<client::PlayerController>(window, camera.get(), nullptr);
+        // Keep the comparison sink installed as a tripwire.
         bindings.app = &app;
         bindings.router = &router;
         bindings.in_world = true;
         bindings.systemConfig = &config;
         bindings.windowState = &windowState;
         bindings.camera = &camera;
-        bindings.playerController = &legacy;
         bindings.uiManager = &ui;
         bindings.bodyCapture = &comparison;
         bindings.localBody = &host;
@@ -61,7 +63,6 @@ protected:
     }
 
     void TearDown() override {
-        legacy.reset();
         if (window)
             glfwDestroyWindow(window);
         glfwTerminate();
@@ -100,7 +101,6 @@ protected:
         PlayerOverlayInput overlay(host.Commands());
         Tap(GLFW_KEY_P);
         ASSERT_TRUE(overlay.photo_mode_active());
-        EXPECT_FALSE(legacy->photo_mode_active());
         Tap(GLFW_KEY_ENTER);
         Tap(GLFW_KEY_L);
         app.hud.paused = true;
@@ -245,7 +245,6 @@ protected:
     WindowState windowState;
     std::unique_ptr<Camera> camera =
         std::make_unique<Camera>(client::Player::SavedSpawnAnchorForFeet({0, 0, 0}));
-    std::unique_ptr<client::PlayerController> legacy;
     std::unique_ptr<client::RmlUiManager> ui;
     InputCallbackBindings bindings;
     client::BodyCapture comparison;
@@ -336,9 +335,69 @@ TEST_F(BodyHostCutover, LocalViewAndAnchor) {
     EXPECT_EQ(host.Present(input, {}, budget), nullptr);
 }
 
-TEST_F(BodyHostCutover, LocalLegacyDelegate) {
-    bindings.localBody = nullptr;
-    PlayerOverlayInput overlay(legacy.get());
+TEST_F(BodyHostCutover, ProductionLocal) {
+    Luminumbra::TestSupport::HeadlessRoot root;
+    Luminumbra::JobSystem jobs;
+    jobs.startup(1);
+    auto session = std::make_unique<Luminumbra::world::GameSession>();
+    session->SetRootPath(root.root_string());
+    session->SetJobSystem(&jobs);
+    session->SetAetherStateEnabled(false);
+    ASSERT_TRUE(session->CreateTransientWorld("Local biped", "1337", "default"));
+    const auto& policy = luminumbra::game::Bipeds();
+    const auto key = policy.spawn.player;
+    ASSERT_TRUE(session->SelectBipeds());
+    const auto feet = client::Player::FeetFromSpawnAnchor(session->GetMetadata().spawnPoint);
+    ASSERT_TRUE(session->AdmitBiped(key, feet)) << feet.y;
+    auto& roster = session->BodyRoster();
+    client::LocalBodyHost local(*camera, roster.Find(key)->ledger.state());
+    local.ApplyKeyBindings(config);
+    bindings.localBody = &local;
+    RefreshInputOwnership(window);
+    Key(GLFW_KEY_W, GLFW_PRESS);
+    Key(GLFW_KEY_LEFT_SHIFT, GLFW_PRESS);
+    unsigned submissions = 0;
+    session->SetBodyInput([&](std::uint64_t tick) {
+        return local.Dispatch(tick, [&](const auto& command) {
+            ++submissions;
+            return roster.Find(key)->ledger.Admit(command).status == body::AdmitStatus::Accepted;
+        });
+    });
+    for (unsigned tick = 1; tick <= 3; ++tick) {
+        SCOPED_TRACE(tick);
+        const auto start = roster.Find(key)->ledger.state().stamina;
+        ASSERT_EQ(session->TickSimulation(1.0 / 30.0), 1u);
+        const auto& step = session->LastBodyStep();
+        ASSERT_EQ(step.published.size(), 1u) << body::SweepFaultName(step.fault);
+        const auto& pose = step.published.front();
+        EXPECT_EQ(pose.key, key);
+        EXPECT_EQ(pose.tick, tick);
+        EXPECT_EQ(pose.state.stamina, start - pose.stamina_cost);
+        EXPECT_EQ(submissions, tick);
+        EXPECT_EQ(session->BodyTrace().rigid_updates, tick);
+        EXPECT_EQ(session->BodyTrace().avatar_updates, 0u);
+        ASSERT_TRUE(local.PresentBiped(*policy.spawn.profile,
+                                       policy.rig,
+                                       *roster.Find(key),
+                                       session->BodyCollisionView(),
+                                       true));
+        const auto& p = pose.state.position_mm;
+        const auto committed = glm::vec3(p[0], p[1], p[2]) / 1000.0f;
+        EXPECT_LT(glm::distance(local.GetPosition(), committed), 0.001f);
+        EXPECT_GT(camera->Position.y, committed.y);
+        EXPECT_LT(glm::distance(local.SavedSpawnAnchor(),
+                                client::Player::SavedSpawnAnchorForFeet(committed)),
+                  0.001f);
+    }
+    EXPECT_GT(glm::distance(feet, local.GetPosition()), 0.001f);
+    session->SetBodyInput({});
+    bindings.localBody = &host;
+}
+
+TEST_F(BodyHostCutover, LocalOverlayOnReentry) {
+    client::LocalBodyHost replacement(*camera, Player());
+    bindings.localBody = &replacement;
+    PlayerOverlayInput overlay(replacement.Commands());
     Tap(GLFW_KEY_P);
     Tap(GLFW_KEY_ENTER);
     Tap(GLFW_KEY_EQUAL);
@@ -348,8 +407,79 @@ TEST_F(BodyHostCutover, LocalLegacyDelegate) {
     const auto commands = overlay.TakeHud();
     EXPECT_TRUE(commands.shutter);
     EXPECT_FLOAT_EQ(commands.focus, 0.25f);
-    EXPECT_FALSE(legacy->consume_shutter_request());
+    EXPECT_FALSE(overlay.TakeHud().shutter);
+    bindings.localBody = &host;
     EXPECT_FALSE(host.Commands().PhotoActive());
+}
+
+TEST_F(BodyHostCutover, Callers) {
+    struct Saves {
+        bool PersistenceSaveRequested() const {
+            return false;
+        }
+        bool PersistenceAutosaveDue() const {
+            return true;
+        }
+        bool SaveWorldState() {
+            autosave = anchor;
+            return true;
+        }
+        bool SaveWorld() {
+            exit = anchor;
+            return true;
+        }
+        glm::vec3 anchor{}, autosave{}, exit{};
+    } saves;
+    unsigned captures = 0;
+    const auto update = [&] {
+        ++captures;
+        saves.anchor = host.SavedSpawnAnchor();
+    };
+    client::Input::GamepadFrame pad;
+    pad.connected = true;
+    pad.move_y = 1.0f;
+    host.ApplyGamepadFrame(pad, 1.0 / 30.0);
+    const auto walking = Dispatch(1);
+    EXPECT_EQ(walking.pace, 65535u);
+    EXPECT_FALSE(client::SaveSessionWhenDue(&saves, false, update));
+    EXPECT_EQ(captures, 0u);
+    EXPECT_TRUE(client::SaveSessionWhenDue(&saves, true, update));
+    EXPECT_EQ(saves.autosave, client::Player::SavedSpawnAnchorForFeet(host.GetPosition()));
+    permitted = true;
+    ASSERT_TRUE(host.ToggleNoclip());
+    host.ApplyGamepadFrame(pad, 0.1);
+    host.UpdateNoclip(0.1f);
+    EXPECT_EQ(host.GetPosition(), camera->Position);
+    EXPECT_NE(host.GetPosition(), saves.autosave);
+    EXPECT_EQ(Dispatch(2).pace, 0u);
+    unsigned saved = 0;
+    client::SaveSessionOnExit(&saves, true, update, [&] { ++saved; });
+    EXPECT_EQ(captures, 2u);
+    EXPECT_EQ(saved, 1u);
+    EXPECT_EQ(saves.exit, camera->Position);
+    bindings.localBody = nullptr;
+    auto state = Player();
+    ++state.control_epoch;
+    state.position_mm = {4000, 2000, 1000};
+    client::LocalBodyHost next(*camera, state);
+    bindings.localBody = &next;
+    RefreshInputOwnership(window);
+    EXPECT_EQ(next.GetPosition(), glm::vec3(4, 2, 1));
+    EXPECT_EQ(next.SavedSpawnAnchor(), client::Player::SavedSpawnAnchorForFeet({4, 2, 1}));
+    Tap(next.key(InputAction::Jump));
+    EXPECT_TRUE(next.Dispatch(1, [&](const auto& intent) {
+        return intent.control_epoch == state.control_epoch && intent.edges.size() == 1;
+    }));
+    EXPECT_TRUE(Dispatch(3).edges.empty());
+    bindings.localBody = nullptr;
+    entt::registry registry;
+    const auto actor = registry.create();
+    EXPECT_FALSE(client::HasCreatureBody(registry, actor));
+    registry.emplace<luminumbra::ai::BodyWishSource>(actor, state.key);
+    EXPECT_TRUE(client::HasCreatureBody(registry, actor)) << "duplicate attachment";
+    registry.remove<luminumbra::ai::BodyWishSource>(actor);
+    registry.emplace<Luminumbra::Components::CreaturePhysicsComponent>(actor, 0u);
+    EXPECT_TRUE(client::HasCreatureBody(registry, actor)) << "duplicate attachment";
 }
 
 TEST_F(BodyHostCutover, LocalPrediction) {

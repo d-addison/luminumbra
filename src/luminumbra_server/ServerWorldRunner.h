@@ -78,7 +78,7 @@ struct ServerAvatarOwner {
     luminumbra::body::BodyKey key;
 };
 
-// Explicit transient hosts only. The CLI keeps the v1 path until cutover.
+// Explicit plans are isolated continuation fixtures. Live hosts resolve the compiled policy.
 struct ServerBodyPlan {
     luminumbra::body::ContinuationPlan spawn;
     std::vector<ServerAvatarOwner> owners;
@@ -196,6 +196,8 @@ struct ServerWorldRunnerConfig {
     // override; empty restores persisted settings, or defaults when no ledger exists.
     std::optional<Luminumbra::world::RegionSchedulerConfig> region_scheduler;
     std::optional<ServerBodyPlan> body_plan;
+    bool transient_bipeds = false;
+    bool legacy_avatar_fixture = false;
 };
 
 struct ServerTickReport {
@@ -422,6 +424,7 @@ public:
     Net::ReplicationServer& Replication() {
         return m_replication;
     }
+    static Net::BodyWireIdentity BipedWireIdentity();
     const Net::BodyWireIdentity* BodyIdentity() const {
         return m_booted && m_config.body_plan ? &m_bodyIdentity : nullptr;
     }
@@ -430,15 +433,10 @@ public:
     bool SetAvatarMove(std::uint32_t client_id);
     void StopAvatarMove(std::uint32_t client_id);
     bool AttachNpc(entt::entity entity, luminumbra::body::BodyKey key);
-    bool SetNpcMove(entt::entity entity, std::size_t legacy_slot, glm::vec2 wish);
+    bool SetNpcMove(entt::entity entity, glm::vec2 wish);
     // Exactly one projection of a published tick. Non-body registry entities
     // such as arrows retain membership alongside the typed owners.
     bool BroadcastBodies();
-
-    //  apply a player's network movement input (normalized world XZ in
-    // [-1,1]) to its avatar's physics for the next tick. player_id == avatar index.
-    // The caller decodes this from the replicated usercmd; persists until changed.
-    void SetAvatarMove(std::uint32_t player_id, float move_x, float move_z);
 
     // Saves world state through WorldSaveService (incremental contract: a
     // never-edited world writes nothing) and tears the session down.
@@ -452,6 +450,7 @@ private:
     const ServerAvatarOwner* ClientOwner(std::uint32_t client_id) const;
     bool CommitBodies(std::uint64_t tick);
     Net::ReplicationServer m_replication;
+    bool m_compiledBipeds = false;
     Net::BodyWireIdentity m_bodyIdentity;
     std::uint64_t m_snapshotTick = 0;
     std::string m_bootError;

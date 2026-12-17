@@ -66,7 +66,6 @@ set(CLIENT_INTERNAL_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/player/BodyFeedback.cpp
     ${CMAKE_CURRENT_LIST_DIR}/player/LocalBodyHost.cpp
     ${CMAKE_CURRENT_LIST_DIR}/player/PlayerCommands.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/player/PlayerController.cpp
 
     # Rendering
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/GpuFrameArena.cpp

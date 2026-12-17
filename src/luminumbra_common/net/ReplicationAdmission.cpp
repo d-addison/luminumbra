@@ -10,6 +10,19 @@
 namespace Luminumbra::Net {
 
 namespace {
+// Ordered streams have no channel metadata. After validating a negotiated
+// body frame, recover its logical channel from the tag. Transports with
+// independent channels retain the received delivery class for validation.
+void RestoreStreamDelivery(const ILockstepTransport& source,
+                           const std::vector<std::uint8_t>& frame,
+                           FrameDelivery& delivery) {
+    const auto tag = static_cast<ReplMessageType>(frame.front());
+    if (IsBodyReplMessageType(tag) && !BodyTagIsReliable(tag) &&
+        (dynamic_cast<const TcpTransport*>(&source) ||
+         dynamic_cast<const LoopbackTransport*>(&source)))
+        delivery = FrameDelivery::Unreliable;
+}
+
 bool DecodeAdmissionHello(const std::vector<std::uint8_t>& frame, HelloMsg& hello) {
     return DecodeHello(frame, hello) && EncodeHello(hello) == frame;
 }
@@ -334,11 +347,14 @@ void AdmittedReplicationTransport::Apply(ReplicationAdmissionAction action) {
     CloseIfFailed();
 }
 
-void AdmittedReplicationTransport::Begin(std::uint64_t now) {
+void AdmittedReplicationTransport::Begin(std::uint64_t now,
+                                         const std::vector<std::uint8_t>& first) {
     m_now = now;
     if (!m_transport.IsPeerConnected())
         m_state.Fail("admission disconnected");
     Apply(m_state.Begin(now));
+    if (!first.empty() && !m_state.failed())
+        Apply(m_state.OnFrame(first, FrameDelivery::Reliable));
 }
 
 void AdmittedReplicationTransport::PumpAdmission(std::uint64_t now) {
@@ -414,8 +430,10 @@ bool AdmittedReplicationTransport::TryReceiveFrameWithDelivery(std::vector<std::
         Apply(action);
         if (m_state.failed())
             return false;
-        if (action == ReplicationAdmissionAction::Forward)
+        if (action == ReplicationAdmissionAction::Forward) {
+            RestoreStreamDelivery(m_transport, out, delivery);
             return true;
+        }
     }
     return false;
 }
@@ -441,8 +459,10 @@ FrameReceiveResult AdmittedReplicationTransport::TryReceiveFrameWithDeliveryBoun
         Apply(action);
         if (m_state.failed())
             return FrameReceiveResult::Empty;
-        if (action == ReplicationAdmissionAction::Forward)
+        if (action == ReplicationAdmissionAction::Forward) {
+            RestoreStreamDelivery(m_transport, out, delivery);
             return FrameReceiveResult::Frame;
+        }
     }
     return FrameReceiveResult::Yield;
 }

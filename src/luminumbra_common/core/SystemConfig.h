@@ -125,11 +125,9 @@ struct SimulationIdentityValues {
     // per regional capture and checkpoint, pending event and retained energy hash
     // bindings, and idle region eviction without streamed residency.
     // Revision 20 adds indexed plant persistence, which also applies without regions.
-    static constexpr std::uint32_t kAuthorityRulesRevision = 20;
-    // Every revision 18 and 19 rule is gated on active regions; sessions without
-    // them advance and hash exactly as under revision 17, except that revision 18
-    // adds indexed plant persistence in both region modes.
-    static constexpr std::uint32_t kNonRegionalAuthorityRulesRevision = 18;
+    // Revision 21 selects the same fixed-step biped policy in both region modes.
+    static constexpr std::uint32_t kAuthorityRulesRevision = 21;
+    static constexpr std::uint32_t kNonRegionalAuthorityRulesRevision = kAuthorityRulesRevision;
     // Frozen first revision whose checked capture binds the water scheduling envelope.
     static constexpr std::uint32_t kWaterScheduleEnvelopeAuthorityRulesRevision = 13;
     // Historical issue #136/#138 activation revision; applies only with active regions.
@@ -152,8 +150,8 @@ struct SimulationIdentityValues {
     std::uint32_t daylight_denominator = 3;
     std::uint32_t lunar_cycle_days = 8;
 
-    // Only explicit body fixtures supply these pins. Historical and ordinary
-    // identities have no additional bytes.
+    // Ordinary sessions bind the compiled biped pins. Isolated fixtures can
+    // supply a different reviewed controller and content set.
     struct BodyPins {
         std::uint32_t controller_version;
         std::uint32_t policy_epoch;

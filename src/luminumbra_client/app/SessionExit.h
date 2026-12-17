@@ -25,18 +25,25 @@ void PollSessionFault(world::GameSession& session, RequestQuit request_quit) {
 }
 
 // Periodic and pressure saves share the same admission/capture refusal gate as exit saves.
+template<class Session, class UpdateSpawn>
+bool SaveSessionWhenDue(Session* session, bool persistence_allowed, UpdateSpawn update_spawn) {
+    if (!persistence_allowed || !session ||
+        !(session->PersistenceSaveRequested() || session->PersistenceAutosaveDue()))
+        return false;
+    update_spawn();
+    return session->SaveWorldState();
+}
+
 inline bool SaveSessionWhenDue(world::GameSession* session, bool persistence_allowed) {
-    return persistence_allowed && session &&
-           (session->PersistenceSaveRequested() || session->PersistenceAutosaveDue()) &&
-           session->SaveWorldState();
+    return SaveSessionWhenDue(session, persistence_allowed, [] {});
 }
 
 // The client drains world readers before calling this and clears the world
 // afterwards. Capture the spawn anchor before the complete save.
 // A refused capture must leave durable authority untouched, even if an older
 // in-memory session is still loaded after a rejected reload.
-template<typename UpdateSpawn, typename MarkSaved>
-void SaveSessionOnExit(world::GameSession* session,
+template<typename UpdateSpawn, typename MarkSaved, typename Session = world::GameSession>
+void SaveSessionOnExit(Session* session,
                        bool persistence_allowed,
                        UpdateSpawn update_spawn,
                        MarkSaved mark_saved) {

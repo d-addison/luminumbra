@@ -56,7 +56,6 @@ GAME_PATTERNS = (
     "src/luminumbra_common/world/GameSession.*",
     "src/luminumbra_common/world/PlayerAvatar.*",
     "src/luminumbra_client/WorldDressing.*",
-    "src/luminumbra_client/player/PlayerController.*",
     *("src/luminumbra_client/app/" + name + "*" for name in (
         "BushFoliage", "CaveFlourishes", "CreatureBodyAttachment", "FarmSpeciesCache",
         "GameAssets", "MenuScreens", "PhotoEnvironment", "ProcgenPalettes")),
@@ -171,7 +170,12 @@ def additions(current, baseline):
 
 
 def repository_edges(tree):
-    sources = {path: tree.read(path) for path in sorted(tree.paths)
+    # The index still lists removed files until a working-tree deletion is staged.
+    # Keep read errors fatal for every source outside Git's deletion list.
+    paths = tree.paths
+    if not tree.ref:
+        paths = paths.difference(tree.git("ls-files", "--deleted", "-z").split("\0"))
+    sources = {path: tree.read(path) for path in sorted(paths)
                if path.startswith(("src/", "include/")) and PurePosixPath(path).suffix in SOURCE_SUFFIXES}
     targets = {}
     # Reuse the existing tested CMake parser: it unions conditional branches,

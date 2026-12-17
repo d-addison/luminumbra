@@ -92,6 +92,7 @@ set(COMMON_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/body/MeleeClock.cpp
     ${CMAKE_CURRENT_LIST_DIR}/body/RoleContacts.cpp
     ${CMAKE_CURRENT_LIST_DIR}/game/BodyEffects.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/game/BipedRoster.cpp
 
     # Read-only content overlays
     ${CMAKE_CURRENT_LIST_DIR}/vfs/ContentVfs.cpp

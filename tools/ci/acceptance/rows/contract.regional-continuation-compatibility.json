@@ -1,7 +1,7 @@
 {
   "id": "contract.regional-continuation-compatibility",
   "source": "docs/active-regions.md#regional-continuation-compatibility",
-  "statement": "The current regional continuation implementations retain foliage integer pages, persistent plant ownership, bounded growth resume and conserving irrigation seams. Enabled active regions select fixed-tick regional water in clients, servers and replays. Revision 18 requires an authority marker in save metadata and manifests and retains existing hash bindings, payloads, replay, checkpoint, Hello and configuration layouts.",
+  "statement": "The current regional continuation implementations retain foliage integer pages, persistent plant ownership, bounded growth resume and conserving irrigation seams. Enabled active regions select fixed-tick regional water in clients, servers and replays. Revision 21 requires an authority marker in save metadata and manifests and binds the biped policy to peer and replay admission.",
   "status": "partial",
   "requirements": [
     "ar.continuation.001",
@@ -20,7 +20,7 @@
     },
     {
       "kind": "ctest",
-      "ref": "WorldOpenRefusal.PreRevision20AuthorityRefusedBeforeAnyChunkReadOrReplacement"
+      "ref": "WorldOpenRefusal.PreRevision21AuthorityRefusedBeforeAnyChunkReadOrReplacement"
     },
     {
       "kind": "ctest",

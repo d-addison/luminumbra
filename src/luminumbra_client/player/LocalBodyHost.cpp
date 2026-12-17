@@ -194,6 +194,53 @@ std::shared_ptr<const Rendering::BodyViewFrame> LocalBodyHost::Present(
     return frame;
 }
 
+bool LocalBodyHost::PresentBiped(const body::BodyProfile& profile,
+                                 const body::RigGeometry& rig,
+                                 const body::BodyEntry& owner,
+                                 const body::PreparedCollisionView* collision,
+                                 bool apply_camera) {
+    namespace anim = luminumbra::animation;
+    const auto& state = owner.ledger.state();
+    if (state.key != m_next.key || state.control_epoch != m_next.control_epoch ||
+        state.session_epoch != m_next.session_epoch)
+        return false;
+    Observe(state);
+    if (!apply_camera)
+        return true;
+    body::BipedMemory memory;
+    if (!collision || !owner.shapes.count || rig.eyeRoles.empty() ||
+        !body::ReadBiped(profile, state, memory))
+        return false;
+    body::CandidateSet cover;
+    body::WorkBudget work;
+    work.begin_tick();
+    const glm::vec3 extent(1.0f, 2.5f, 1.0f);
+    if (body::GatherCandidates(*collision, {m_feet - extent, m_feet + extent}, cover, work) !=
+        body::SweepFault::None)
+        return false;
+    body::FinalizeCandidates(cover);
+    anim::BodyRoleMap roles;
+    anim::Skeleton skeleton;
+    for (const auto& role : rig.roles) {
+        roles.roleJoint.push_back(static_cast<std::int32_t>(skeleton.joints.size()));
+        auto& joint = skeleton.joints.emplace_back();
+        joint.parentIndex = role.parent;
+        const auto& p = role.local.position;
+        joint.bindPose.translation[0] = static_cast<float>(p.x) * 1e-6f;
+        joint.bindPose.translation[1] = static_cast<float>(p.y) * 1e-6f;
+        joint.bindPose.translation[2] = static_cast<float>(p.z) * 1e-6f;
+    }
+    const auto head = rig.eyeRoles.front();
+    if (head >= skeleton.joints.size())
+        return false;
+    const auto& capsule = owner.shapes.shapes.front();
+    const auto height = std::max(capsule.a.y, capsule.b.y) + capsule.radius;
+    skeleton.joints[head].bindPose.translation[1] += static_cast<float>(height - 1800) * 0.001f;
+    const auto pose = anim::MakeBindPose(skeleton);
+    return Present({profile, rig, roles, skeleton, pose, state, memory, head}, cover, work) !=
+           nullptr;
+}
+
 bool LocalBodyHost::ReturnToFeet() {
     const auto& standing = m_access.standing;
     if (!m_access.relocate || !m_access.gather || !standing.count ||
@@ -243,7 +290,10 @@ bool LocalBodyHost::CanFly() const {
 }
 
 void LocalBodyHost::ProcessMouseScroll(double offset) {
-    if (CanFly() && std::isfinite(offset))
+    if (!m_capture.Open() || !std::isfinite(offset))
+        return;
+    m_camera.ProcessMouseScroll(static_cast<float>(offset));
+    if (CanFly())
         m_multiplier = static_cast<float>(std::clamp(m_multiplier + offset * 0.25, 0.1, 20.0));
 }
 

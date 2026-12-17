@@ -29,20 +29,18 @@ int RunNetHost(const ServerCliOptions& options) {
                          expected_clients,
                          options.port);
 
-    // ONE listen socket fans N client connections into distinct AddClient
-    // slots. Bind+listen BEFORE runner.Boot (world-gen is ~15s) so a client that dials in
-    // during boot lands in the listen backlog (its Hello buffered on the socket) and is accepted
-    // once the world is ready -- the client's short connect-retry must not race the slow boot.
+    Luminumbra::Server::ServerWorldRunner runner(std::move(config));
+    if (!runner.Boot()) {
+        LUMINUMBRA_CORE_ERROR("net-host: session failed to boot");
+        return 1;
+    }
+
+    // The negotiated Hello deadline starts as soon as a peer connects.
+    // Accept only when the world can answer the peer and admit its owner.
     Luminumbra::Net::TcpListener listener;
     if (!listener.Listen(options.port, /*backlog=*/static_cast<int>(expected_clients) + 1)) {
         LUMINUMBRA_CORE_ERROR("net-host: could not open the listen socket on port {}",
                               options.port);
-        return 1;
-    }
-
-    Luminumbra::Server::ServerWorldRunner runner(std::move(config));
-    if (!runner.Boot()) {
-        LUMINUMBRA_CORE_ERROR("net-host: session failed to boot");
         return 1;
     }
 
@@ -55,7 +53,9 @@ int RunNetHost(const ServerCliOptions& options) {
     // Each accepted connection's FIRST frame is its Hello, which carries the client id: it is
     // read PRE-AddClient (below) so the slot id comes from the HANDSHAKE, not the accept order.
     // The Hello's trailing usercmd frames stay buffered in the same transport for PumpInbound.
+    std::vector<std::unique_ptr<Luminumbra::Net::AdmittedReplicationTransport>> gates;
     auto expected_hello = RuntimeHelloFrom(options);
+    expected_hello.client_id = 0;
     expected_hello.system_config_identity = runner.Session()->SystemConfigIdentity();
     expected_hello.preset_content_hash = runner.Session()->PresetContentHash();
     const auto seed_num = expected_hello.seed;
@@ -160,7 +160,14 @@ int RunNetHost(const ServerCliOptions& options) {
             return 1;
         }
         const std::uint32_t client_id = hello.client_id;
-        if (!runner.AttachClient(client_id, transport.get()))
+        auto& gate =
+            gates.emplace_back(std::make_unique<Luminumbra::Net::AdmittedReplicationTransport>(
+                *transport,
+                Luminumbra::Net::ReplicationAdmissionRole::Host,
+                expected_hello,
+                client_id));
+        if (!AwaitReplicationAdmission(*gate, nullptr, frame) ||
+            !runner.AttachClient(client_id, gate.get()))
             return 1;
         client_ids.push_back(client_id);
         transports.push_back(std::move(transport));
@@ -209,13 +216,8 @@ int RunNetHost(const ServerCliOptions& options) {
             }
             return 1;
         }
-        if (runner.BodyIdentity()) {
-            if (!runner.BroadcastBodies())
-                return 1;
-        } else {
-            const auto states = Luminumbra::World::BuildAvatarReplStates(runner.Avatars());
-            server.BroadcastSnapshot(executed, states); // reliable over TCP
-        }
+        if (!runner.BroadcastBodies())
+            return 1;
         std::size_t connected_count = 0;
         for (const auto& transport : transports) {
             if (transport->IsPeerConnected()) {
@@ -264,25 +266,30 @@ int RunNetJoin(const ServerCliOptions& options) {
     LUMINUMBRA_CORE_INFO(
         "Net JOIN: player {} connecting to {}:{}...", player_id, options.host, connect_port);
     Luminumbra::Net::TcpTransport transport;
-    if (!transport.Connect(options.host, connect_port, /*timeout_ms=*/30000)) {
+    // Spend the existing connect budget across attempts while the host boots.
+    const auto connect_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+    while (!transport.IsPeerConnected()) {
+        const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
+            connect_deadline - std::chrono::steady_clock::now());
+        if (remaining.count() <= 0)
+            break;
+        if (transport.Connect(options.host, connect_port, static_cast<int>(remaining.count())))
+            break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    if (!transport.IsPeerConnected()) {
         LUMINUMBRA_CORE_ERROR("net-join: could not connect to {}:{}", options.host, connect_port);
         return 1;
     }
-    // Send our Hello FIRST (before any usercmd) so the host reads our declared id and validates
-    // the shared world (protocol/seed/preset). Same wire form as the lockstep handshake Hello;
-    // the host consumes exactly this one frame pre-AddClient, then the usercmd stream follows.
-    {
-        const auto hello = RuntimeHelloFrom(options);
-        if (!transport.SendFrame(Luminumbra::Net::EncodeHello(hello))) {
-            LUMINUMBRA_CORE_ERROR(
-                "net-join: failed to send Hello to {}:{}", options.host, connect_port);
-            transport.Close();
-            return 1;
-        }
-    }
+    Luminumbra::Net::AdmittedReplicationTransport admitted(
+        transport, Luminumbra::Net::ReplicationAdmissionRole::Joiner, RuntimeHelloFrom(options), 0);
+    if (!AwaitReplicationAdmission(admitted))
+        return 1;
     LUMINUMBRA_CORE_INFO("net-join: player {} connected over TCP.", player_id);
 
-    Luminumbra::Net::ReplicationClient client(player_id, &transport);
+    Luminumbra::Net::ReplicationClient client(player_id, &admitted);
+    client.EnableBody();
+    client.PumpInbound();
     Luminumbra::Server::ServerMovementSender movement;
 
     std::uint32_t last_seq = 0;

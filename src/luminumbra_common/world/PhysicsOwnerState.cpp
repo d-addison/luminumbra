@@ -1,5 +1,6 @@
 #include "PlayerAvatar.h"
 #include "body/BodyContinuation.h"
+#include "body/ControllerVersion.h"
 
 #include <Jolt/Jolt.h>
 #include <Jolt/Physics/Body/BodyID.h>
@@ -10,6 +11,10 @@
 #include <bit>
 #include <cmath>
 #include <limits>
+
+std::uint32_t luminumbra::body::BipedControllerVersion() {
+    return Luminumbra::World::PhysicsOwnerState::ControllerVersion(true);
+}
 
 namespace Luminumbra::World {
 namespace body = ::luminumbra::body;

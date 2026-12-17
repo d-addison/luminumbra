@@ -1052,7 +1052,7 @@ class SimulationCollisionWiring(unittest.TestCase):
          "ServerTickReport ServerWorldRunner::RunFixedTicks(", "physics_system->update("),
         ("src/luminumbra_client/core/scenarios/NetworkedSessionDriver.cpp",
          "bool NetSessionApplyStep(", "physics_system->update("),
-        ("src/luminumbra_client/main_client.cpp", None, "physics->update("),
+        ("src/luminumbra_client/main_client.cpp", None, "gameSession->TickSimulation("),
         ("src/luminumbra_common/world/GameSession.cpp",
          "std::uint32_t GameSession::TickSimulation(", "StepCreaturePhysicsAvatars("),
     )
@@ -1064,8 +1064,8 @@ class SimulationCollisionWiring(unittest.TestCase):
         prepare = body.index("PrepareSimulationCollisions(")
         self.assertLess(prepare, body.index(step))
         if name is None:
-            self.assertLess(prepare, body.index("g_playerController->Update("))
-            self.assertIn("break;", body[prepare:body.index("g_playerController->Update(")])
+            self.assertLess(prepare, body.index("localBodyHost->UpdateNoclip("))
+            self.assertIn("break;", body[prepare:body.index("localBodyHost->UpdateNoclip(")])
         elif "ServerWorldRunner" in name:
             self.assertLess(prepare, body.index("physics_system->update_avatars("))
             self.assertIn("break;", body[prepare:body.index(step)])
@@ -1236,7 +1236,7 @@ class SimulationCollisionWiring(unittest.TestCase):
         self.assertIn("std::this_thread::sleep_", retry)
         self.assertTrue(retry.endswith("continue;"))
         for forbidden in ("Close", "Shutdown", "return", "executed", "SetAvatarMove",
-                          "SendUsercmd", "BroadcastSnapshot", "PumpInbound"):
+                          "SendUsercmd", "BroadcastSnapshot", "BroadcastBodies", "PumpInbound"):
             self.assertNotIn(forbidden, retry)
         terminal_guard = "if (step.region_fault || step.ticks_executed == 0)"
         self.assertIn(terminal_guard, loop)
@@ -1245,7 +1245,7 @@ class SimulationCollisionWiring(unittest.TestCase):
         self.assertNotIn("continue;", terminal)
         self.assertEqual(loop.count("executed += step.ticks_executed;"), 1)
         ordered = ("runner.RunFixedTicks(1)", "executed += step.ticks_executed;",
-                   retry_guard, terminal_guard, "server.BroadcastSnapshot(executed,")
+                   retry_guard, terminal_guard, "runner.BroadcastBodies()")
         for before, after in zip(ordered, ordered[1:]):
             self.assertLess(loop.index(before), loop.index(after))
         if entry == "RunNetHostServerMode":
@@ -1256,7 +1256,7 @@ class SimulationCollisionWiring(unittest.TestCase):
         else:
             self.assertIn("cmd.tick = executed + 1;", loop)
             self.assertIn("std::this_thread::sleep_for(std::chrono::milliseconds(33));", retry)
-            for publication in ("get_avatar_position(", "create_dynamic_sphere(",
+            for publication in ("runner.BroadcastBodies()", "create_dynamic_sphere(",
                                 "destroy_body(", "client.PumpInbound()"):
                 self.assertLess(loop.index(terminal_guard), loop.index(publication))
 
@@ -1293,12 +1293,12 @@ class SimulationCollisionWiring(unittest.TestCase):
                 self.assertIn("std::this_thread::sleep_for(std::chrono::milliseconds(33));", retry)
                 self.assertTrue(retry.endswith("continue;"))
                 for forbidden in ("Close", "Shutdown", "return", "RecordInput", "SetAvatarMove",
-                                  "BroadcastSnapshot"):
+                                  "BroadcastSnapshot", "BroadcastBodies"):
                     self.assertNotIn(forbidden, retry)
                 terminal_guard = "if (step.region_fault || step.ticks_executed == 0)"
                 self.assertIn("return 1;", function(body, terminal_guard))
                 self.assertLess(body.index(retry_guard), body.index(terminal_guard))
-                self.assertLess(body.index(terminal_guard), body.index("server.BroadcastSnapshot("))
+                self.assertLess(body.index(terminal_guard), body.index("runner.BroadcastBodies()"))
                 self.assertLess(body.index("server.PumpInbound()"), body.index("runner.RunFixedTicks(1)"))
                 self.assertLess(body.index("runner.SetAvatarMove("), body.index("runner.RunFixedTicks(1)"))
                 if path == "NetSoak.cpp":
@@ -2003,18 +2003,30 @@ class SimulationCollisionWiring(unittest.TestCase):
         self.assertNotIn("reset(", restore)
 
     def test_creation_callers_handle_admission_refusal(self):
+        session = (ROOT / "src/luminumbra_common/world/GameSession.cpp").read_text(encoding="utf-8")
+        def check_admission(text):
+            admit = function(text, "bool GameSession::AdmitBiped(")
+            for guard in ("!GatherBipedAt(", "!body::AdmitSpawn(", "!AddBodyParticipant("):
+                self.assertIn(guard, admit)
+                self.assertIn("return false;", admit[admit.index(guard):].split(";", 1)[0] + ";")
+        check_admission(session)
+        for guard in ("!GatherBipedAt(", "!body::AdmitSpawn(", "!AddBodyParticipant("):
+            with self.assertRaises(AssertionError):
+                check_admission(session.replace(guard, guard[1:]))
         client = (ROOT / "src/luminumbra_client/main_client.cpp").read_text(encoding="utf-8")
         attachment = (ROOT / "src/luminumbra_client/app/CreatureBodyAttachment.h").read_text(
             encoding="utf-8")
-        self.assertEqual(client.count("create_avatar_character("), 2)
-        self.assertEqual(client.count("PhysicsSystem::kInvalidAvatar"), 2)
+        self.assertNotIn("create_avatar_character(", client)
+        self.assertEqual(client.count("AttachCreatureBody("), 2)
+        attach = function(attachment, "inline bool AttachCreatureBody(")
+        self.assertLess(attach.index("HasCreatureBody("), attach.index("create_avatar_character("))
+        self.assertIn("if (idx == Systems::PhysicsSystem::kInvalidAvatar) return false;", attach)
         self.assertEqual(attachment.count("create_avatar_character("), 1)
         self.assertEqual(attachment.count("PhysicsSystem::kInvalidAvatar"), 1)
-        player = (ROOT / "src/luminumbra_client/player/PlayerController.cpp").read_text(
-            encoding="utf-8")
-        self.assertEqual(player.count("create_player_controller("), 3)
-        self.assertEqual(len(re.findall(r"m_hasInitializedPhysicsPlayer\s*=\s*"
-                                       r"m_physicsSystem->create_player_controller", player)), 3)
+        self.assertFalse((ROOT / "src/luminumbra_client/player/PlayerController.cpp").exists())
+        self.assertNotIn("create_player_controller(", client)
+        self.assertIn("!gameSession->AdmitBiped(key, feet)", client)
+        self.assertIn("!gameSession->SelectBipeds()", client)
         roster = (ROOT / "src/luminumbra_server/ServerWorldRunner.cpp").read_text(encoding="utf-8")
         boot = function(roster, "bool ServerWorldRunner::Boot(")
         self.assertLess(boot.index("m_config.avatar_count > static_cast<int>(Systems::PhysicsSystem::kSimulationOwnerBudget)"),
@@ -2024,8 +2036,11 @@ class SimulationCollisionWiring(unittest.TestCase):
                       "m_jobSystem.shutdown();", "return false;"):
             self.assertIn(token, guard)
         replicate = (ROOT / "src/luminumbra_server/modes/Replicate.cpp").read_text(encoding="utf-8")
-        self.assertIn("return 1;", function(
-            replicate, "if (ci == Luminumbra::Systems::PhysicsSystem::kInvalidAvatar)"))
+        self.assertNotIn("create_avatar_character(", replicate)
+        self.assertNotIn("get_avatar_position(", replicate)
+        self.assertRegex(" ".join(replicate.split()),
+                         r"if \(!runner\.AttachNpc\(.*?\)\) \{ registry\.destroy\(e\); return 1; \}")
+        self.assertLess(replicate.index("!runner.AttachNpc("), replicate.index("npc_recs.push_back("))
         self.assertIn("return 1;", function(replicate, "if (arrow_body.IsInvalid())"))
         self.assertLess(replicate.index("if (arrow_body.IsInvalid())"),
                         replicate.index("arrow_entity = registry.create();"))
@@ -2047,16 +2062,17 @@ class SimulationCollisionWiring(unittest.TestCase):
 
     def test_creature_attachment_continues_after_refusal_with_bounded_attempts(self):
         source, attach = self.attachment_source_and_body()
-        refusal = function(attach, "if (idx == Systems::PhysicsSystem::kInvalidAvatar)")
+        refusal = function(attach, "if (!AttachCreatureBody(*phys, reg, entity, transform.position))")
         self.assertIn("continue;", refusal)
         self.assertNotIn("break;", refusal)
         self.assertIn("int maxPerFrame = 4", source)
         self.assertIn("int maxAttemptsPerFrame = 16", source)
         self.assertIn("made >= maxPerFrame", attach)
         self.assertIn("attempted >= maxAttemptsPerFrame", attach)
-        self.assertLess(attach.index("++attempted;"), attach.index("create_avatar_character("))
-        self.assertLess(attach.index("create_avatar_character("),
-                        attach.index("reg.emplace<Components::CreaturePhysicsComponent>"))
+        self.assertLess(attach.index("++attempted;"), attach.index("AttachCreatureBody("))
+        admission = function(source, "inline bool AttachCreatureBody(")
+        self.assertLess(admission.index("create_avatar_character("),
+                        admission.index("reg.emplace<Components::CreaturePhysicsComponent>"))
         case = self.attachment_regression(
             "CreatureAttachmentSkipsRefusalsWithinAnIndependentAttemptBudget")
         for token in ("AttachMissingCreatureBodies(&physics, registry, cursor, 1, 1);",
@@ -2076,12 +2092,12 @@ class SimulationCollisionWiring(unittest.TestCase):
                       "const auto count = creatures.size();", "visited < count",
                       "visited < static_cast<std::size_t>(maxAttemptsPerFrame)",
                       "const auto entity = creatures.data()[cursor.next];", "++cursor.next;",
-                      "reg.all_of<Components::CreaturePhysicsComponent>(entity)",
+                      "HasCreatureBody(reg, entity)",
                       "!reg.all_of<Components::TransformComponent>(entity)"):
             self.assertIn(token, attach)
         self.assertEqual(function(attach, "if (cursor.next == count)"), "cursor.next = 0;")
-        self.assertLess(attach.index("++cursor.next;"), attach.index("reg.all_of<"))
-        self.assertLess(attach.index("++cursor.next;"), attach.index("create_avatar_character("))
+        self.assertLess(attach.index("++cursor.next;"), attach.index("HasCreatureBody("))
+        self.assertLess(attach.index("++cursor.next;"), attach.index("AttachCreatureBody("))
         case = self.attachment_regression(
             "CreatureAttachmentEventuallyPassesMoreThanSixteenPersistentRefusals")
         for token in ("std::array<entt::entity, 33>", "call <= 2",
@@ -2261,7 +2277,7 @@ class SimulationHostWiring(unittest.TestCase):
         self.assertLess(tick.index("StepHostPhysics()"),
                         tick.index("UpdateRegionalWaterFromSimulation();"))
         fixed_step = function(session, "void GameSession::StepHostPhysics()")
-        self.assertIn("SimulationHostIntegrationEnabled() && m_physicsSystem", fixed_step)
+        self.assertIn("(SimulationHostIntegrationEnabled() || m_bipeds) && m_physicsSystem", fixed_step)
         self.assertIn("m_physicsSystem->update(fixed_dt)", fixed_step)
         publish = function(server, "ServerTickReport ServerWorldRunner::RunFixedTicks(")
         self.assertIn("anchors[count++] = avatar.position;", publish)
@@ -2281,7 +2297,8 @@ class SimulationHostWiring(unittest.TestCase):
                 (server, "ServerTickReport ServerWorldRunner::RunFixedTicks(", "m_session"),
                 (network, "bool NetSessionApplyStep(", "ctx->session")):
             body = function(source, name)
-            legacy = function(body, f"if (!{owner}->SimulationHostIntegrationEnabled())")
+            extra = " && !m_session->UsesBipeds()" if owner == "m_session" else ""
+            legacy = function(body, f"if (!{owner}->SimulationHostIntegrationEnabled(){extra})")
             self.assertIn("physics_system->update(", legacy)
         play = function(client, "int main(").split("case GameState::IN_GAME:", 1)[1].split("case GameState::", 1)[0]
         local_preflight = function(play, "if (!scenario_config.temporal_audit && "
@@ -2291,13 +2308,12 @@ class SimulationHostWiring(unittest.TestCase):
         self.assertIn("std::numeric_limits<std::uint64_t>::max()", local_preflight)
         self.assertLess(local_preflight.index("SetLocalPlayerSimulationPosition("),
                         local_preflight.index("PrepareSimulationCollisions("))
-        local_physics = function(play, "if (advance_frame_simulation)")
-        local_legacy = function(local_physics, "if (!gameSession->SimulationHostIntegrationEnabled())")
-        self.assertIn("physics->update(deltaTime * g_app.capture.timeScale)", local_legacy)
+        self.assertNotIn("physics->update(", play)
+        self.assertLess(play.index("gameSession->TickSimulation("), play.index("localBodyHost->PresentBiped("))
         self.assertRegex(play, r"if \(benchmark_v4 && g_camera && "
                               r"!gameSession->SimulationHostIntegrationEnabled\(\)\) "
                               r"gameSession->SetLocalPlayerSimulationPosition\(g_camera->Position, true\)")
-        self.assertIn("g_playerController->GetPosition()", play)
+        self.assertIn("localBodyHost->GetPosition()", play)
 
     def assert_smoke(self, session, server, native):
         diagnostic = function(session, "int GameSession::SimulationSmokeWetRegionSeamPairs(")

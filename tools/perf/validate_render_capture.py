@@ -258,7 +258,7 @@ def validate(data, args):
     close([context['time_of_day_at_report']], [args.tod], 1e-6, 'reported/requested TOD')
     close(context['last_world_streaming_position'], position, 1e-5, 'last actual world update position')
     if args.require_controller and context['controller_present'] is not True:
-        raise ValueError('ordinary-play PlayerController was not present')
+        raise ValueError('ordinary-play local body host was absent')
     if args.require_controller:
         finite_vector(context['controller_position'], 3, 'controller position')
     if args.require_distinct_controller:

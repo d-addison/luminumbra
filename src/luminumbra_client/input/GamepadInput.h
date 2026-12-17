@@ -18,8 +18,8 @@
 // GamepadFrame::dismiss_screen, which the host routes to the same UI-owner close path the
 // keyboard uses. No action, stick or trigger is released by it.
 //
-// Gamepad input reaches the simulation only through the existing PlayerController
-// command path (PlayerReplayInputFrame and the per-action press handlers).
+// LocalBodyHost routes gameplay through BodyCapture. Local commands such as
+// Codex, farming and photo controls stay with their own consumers.
 //
 // No window, renderer or simulation dependencies.
 

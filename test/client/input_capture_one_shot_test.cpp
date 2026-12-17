@@ -1,5 +1,5 @@
 // Drives the production GLFW key callback, ownership refresh, UI input router,
-// developer console and PlayerController together. A Jump or Crouch pressed in the
+// developer console and LocalBodyHost together. A Jump or Crouch pressed in the
 // same event batch that opens a capturing surface must never replay after the
 // surface closes, while the player keeps integrating with neutral input.
 
@@ -12,7 +12,7 @@
 #include "app/WindowModeControls.h"
 #include "debug/DeveloperConsole.h"
 #include "luminumbra_common/core/SystemConfig.h"
-#include "player/PlayerController.h"
+#include "player/LocalBodyHost.h"
 #include "rendering/Camera.h"
 #include "ui/Rml_UIManager.h"
 
@@ -25,12 +25,11 @@
 namespace {
 
 using Luminumbra::Client::InputAction;
-using Luminumbra::Client::PlayerController;
-using Luminumbra::Client::PlayerReplaySnapshot;
+using Luminumbra::Client::LocalBodyHost;
+namespace body = luminumbra::body;
 using namespace Luminumbra::Client::App;
 
 constexpr int kConsoleToggleKey = GLFW_KEY_F1;
-constexpr float kFrameSeconds = 1.0f / 60.0f;
 
 class InputCaptureOneShotTest : public testing::Test {
 protected:
@@ -58,8 +57,10 @@ protected:
         console_.Initialize(std::move(host));
 
         camera_ = std::make_unique<Luminumbra::Rendering::Camera>();
-        player_ = std::make_unique<PlayerController>(window_, camera_.get(), nullptr);
-        player_->SetLiveInputGate([this](int key) { return router_.GameplayKeyAllowed(key); });
+        body::BodyState initial;
+        initial.key = {body::BodyKind::Avatar, 1, 1};
+        initial.session_epoch = initial.control_epoch = 1;
+        player_ = std::make_unique<LocalBodyHost>(*camera_, initial);
 
         bindings_.app = &app_;
         bindings_.router = &router_;
@@ -69,7 +70,7 @@ protected:
         bindings_.systemConfig = &config_;
         bindings_.windowState = &windowState_;
         bindings_.camera = &camera_;
-        bindings_.playerController = &player_;
+        bindings_.localBody = player_.get();
         bindings_.uiManager = &uiManager_;
         glfwSetWindowUserPointer(window_, &bindings_);
 
@@ -94,26 +95,42 @@ protected:
     void EndOfBatch() {
         RefreshInputOwnership(window_);
     }
-    PlayerReplaySnapshot Snapshot() const {
-        return player_->CaptureReplaySnapshot();
+    body::BodyIntentV1 Read(LocalBodyHost& host) const {
+        body::BodyIntentV1 command;
+        EXPECT_TRUE(host.Dispatch(tick_, [&](const auto& intent) {
+            command = intent;
+            return true;
+        }));
+        EXPECT_EQ(command.tick, tick_);
+        return command;
     }
-    static bool Queued(const PlayerReplaySnapshot& snapshot, InputAction action) {
-        return action == InputAction::Jump ? snapshot.wantsToJump : snapshot.wantsToCrouch;
+    body::BodyIntentV1 Snapshot() const {
+        // Inspect the unsealed queue without spending the live grant's tick.
+        auto probe = *player_;
+        return Read(probe);
     }
-    static bool OtherQueued(const PlayerReplaySnapshot& snapshot, InputAction action) {
-        return action == InputAction::Jump ? snapshot.wantsToCrouch : snapshot.wantsToJump;
+    static bool Queued(const body::BodyIntentV1& snapshot, InputAction action) {
+        const auto verb =
+            action == InputAction::Jump ? body::verbs::kJump : body::verbs::kStanceStep;
+        return std::ranges::any_of(snapshot.edges, [&](const auto& edge) {
+            return edge.verb == verb && edge.direction == body::EdgeDirection::Down;
+        });
     }
-    // One player update: the state read here is what the frame's input would carry.
+    static bool OtherQueued(const body::BodyIntentV1& snapshot, InputAction action) {
+        return Queued(snapshot,
+                      action == InputAction::Jump ? InputAction::Crouch : InputAction::Jump);
+    }
     void ExpectNeutralFrame(InputAction action) {
-        const PlayerReplaySnapshot before = Snapshot();
+        const auto before = Snapshot();
         EXPECT_FALSE(Queued(before, action));
         EXPECT_FALSE(OtherQueued(before, action));
-        player_->Update(kFrameSeconds);
-        const PlayerReplaySnapshot after = Snapshot();
-        EXPECT_EQ(after.frame, before.frame + 1) << "player must keep integrating";
-        EXPECT_FALSE(Queued(after, action));
-        EXPECT_FALSE(OtherQueued(after, action));
+        const auto frame = Read(*player_);
+        EXPECT_TRUE(frame.edges.empty());
+        EXPECT_EQ(frame.held, 0u);
+        ++tick_;
+        EXPECT_EQ(Snapshot().tick, before.tick + 1);
     }
+    std::uint64_t tick_ = 1;
 
     void PressOpenReleaseClose(InputAction action) {
         const int key = player_->key(action);
@@ -192,7 +209,7 @@ protected:
     luminumbra::core::SystemConfig config_;
     WindowState windowState_;
     std::unique_ptr<Luminumbra::Rendering::Camera> camera_;
-    std::unique_ptr<PlayerController> player_;
+    std::unique_ptr<LocalBodyHost> player_;
     std::unique_ptr<Luminumbra::Client::Rml_UIManager> uiManager_;
     InputCallbackBindings bindings_;
 };
@@ -201,10 +218,11 @@ TEST_F(InputCaptureOneShotTest, UncapturedActionStaysQueuedUntilTheNextUpdate) {
     for (const InputAction action : {InputAction::Jump, InputAction::Crouch}) {
         Key(player_->key(action), GLFW_PRESS);
         EndOfBatch();
-        const PlayerReplaySnapshot queued = Snapshot();
+        const auto queued = Snapshot();
         EXPECT_TRUE(Queued(queued, action));
         EXPECT_FALSE(OtherQueued(queued, action));
-        player_->Update(kFrameSeconds);
+        EXPECT_TRUE(Queued(Read(*player_), action));
+        ++tick_;
         EXPECT_FALSE(Queued(Snapshot(), action));
         Key(player_->key(action), GLFW_RELEASE);
     }

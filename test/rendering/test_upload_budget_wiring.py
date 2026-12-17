@@ -821,12 +821,12 @@ class UploadBudgetWiring(unittest.TestCase):
         activation = staged.split("case WorldEntryStage::Activate:", 1)[1].split(
             "case WorldEntryStage::Count:", 1)[0]
         self.assertRegex(compact(activation), r"if \(wait_for_world_presentation\(\)\) \{ "
-                         r"return WorldEntryResult::Pending; \} activate_loaded_world\(\);")
+                         r"return WorldEntryResult::Pending; \} if \(!activate_loaded_world\(\)\) return WorldEntryResult::Failed;")
         loading = self.main.split("case GameState::WORLD_LOADING:", 1)[1].split(
             "case GameState::IN_GAME:", 1)[0]
         self.assertIn("const bool waiting = wait_for_world_presentation();", loading)
         self.assertRegex(compact(loading), r"if \(waiting\) \{ .*?DrawLoadingOverlay\(.*?"
-                         r"\} else \{ activate_loaded_world\(\);")
+                         r"\} else \{ if \(!activate_loaded_world\(\)\) glfwSetWindowShouldClose\(window, GLFW_TRUE\);")
         bypass = body(self.main, "if (bypass_loading_ui)")
         self.assertNotIn("GameState::IN_GAME", bypass)
         self.assertNotIn("kTimelapseSettleFrames", self.main)
@@ -2051,7 +2051,7 @@ class UploadBudgetWiring(unittest.TestCase):
         guard = "if (gameSession->WorldRevision() != entry_world_revision)"
         self.assertIn(guard, cleanup)
         self.assertEqual(compact(cleanup.split(guard, 1)[1]),
-                         "{ release_player_controller(); prepare_world_entry(); }")
+                         "{ release_local_body(); prepare_world_entry(); }")
         # Both outcomes use the same revision predicate: refusal before adoption
         # preserves state; success and a failure after adoption both retire it.
         expression = re.search(r"if \((.*)\)", cleanup).group(1)
@@ -3371,7 +3371,7 @@ class UploadBudgetWiring(unittest.TestCase):
         self.assertIn("!Luminumbra::Rendering::WriteCaptureText(", failure)
         self.assertIn("glfwSetWindowShouldClose(window, GLFW_TRUE)", failure)
         scan = compact(self.main.split("bool capture_ok = true;", 1)[1].split(
-            "HandlePlayerVerbs(", 1)[0])
+            "ApplyGameCommands(", 1)[0])
         self.assertIn('g_app.capture.render_parity_pass); capture_ok = false;', scan)
         self.assertIn("capture_ok = image_written && capture_ok", scan)
         self.assertIn("capture_ok = health_written && capture_ok", scan)
@@ -3554,7 +3554,7 @@ class SkyLutContinuity(unittest.TestCase):
                       "g_app.capture.profile_fly_seconds != 0.0", "!g_app.capture.debug_goto.empty()",
                       "!g_app.capture.render_benchmark_screenshot.empty()",
                       "path_options.diagnostics.enabled", "g_app.hud.photoMode.active",
-                      "g_playerController && g_playerController->photo_mode_active()")
+                      "localBodyHost && localBodyHost->Commands().PhotoActive()")
         assert_each_mode_guard(self, capture, capture_guards)
         photo_guard = main.split("const bool photo_capture_pinned =", 1)[1].split(";", 1)[0]
         assert_each_mode_guard(self, photo_guard,

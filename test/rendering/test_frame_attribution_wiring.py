@@ -441,17 +441,18 @@ class GameplayPhotoRelease(unittest.TestCase):
         self.driven = False
 
     def retire(self):
-        if "auto release_player_controller =" not in self.main:
+        if "auto release_local_body =" not in self.main:
             self.player = False
             return
-        owner = compact(block(self.main, "auto release_player_controller ="))
+        owner = compact(block(self.main, "auto release_local_body ="))
         # Frame-audio bookkeeping resets first; it owns no photo or renderer state.
         audio_reset = "g_app.audio.Reset(audioManager.get()); "
         self.assertTrue(owner.startswith(audio_reset), owner)
         owner = owner[len(audio_reset):]
-        self.assertEqual(owner, "if (g_playerController) { "
+        self.assertEqual(owner, "if (localBodyHost) { "
                          "ReleasePhotoModeAndHud(g_app, renderPipeline); "
-                         "g_playerController.reset(); }")
+                         "gameSession->SetBodyInput({}); "
+                         "inputCallbackBindings.localBody = nullptr; localBodyHost.reset(); }")
         if not self.player:
             return
         self.releases += 1
@@ -489,8 +490,8 @@ class GameplayPhotoRelease(unittest.TestCase):
 
     def test_quit_to_menu_releases_manual_exposure_before_preview(self):
         quit_body = block(self.main, 'else if (act == "quit")')
-        retirement = ("release_player_controller();" if "release_player_controller();" in quit_body
-                      else "g_playerController.reset();")
+        retirement = ("release_local_body();" if "release_local_body();" in quit_body
+                      else "localBodyHost.reset();")
         self.assertLess(quit_body.index(retirement), quit_body.index("GameState::MAIN_MENU"))
         self.retire()
         self.assert_released()
@@ -550,9 +551,9 @@ class GameplayPhotoRelease(unittest.TestCase):
 
     def test_save_refusals_preserve_photo_presentation(self):
         quit_body = block(self.main, 'else if (act == "quit")')
-        retirement = quit_body.index("release_player_controller();" if
-                                     "release_player_controller();" in quit_body else
-                                     "g_playerController.reset();")
+        retirement = quit_body.index("release_local_body();" if
+                                     "release_local_body();" in quit_body else
+                                     "localBodyHost.reset();")
         self.assertIn("return;", block(quit_body, "if (!gameSession->SaveWorld())"))
         self.assertLess(quit_body.index("if (!gameSession->SaveWorld())"), retirement)
         self.assertRegex(quit_body[:retirement],
@@ -562,18 +563,18 @@ class GameplayPhotoRelease(unittest.TestCase):
     def test_every_controller_retirement_uses_the_shared_release(self):
         # Includes quit, benchmark quit, immediate and staged load/create,
         # adopted-world refusal, rollback-to-menu and final shutdown.
-        self.assertEqual(self.main.count("g_playerController.reset();"), 1)
+        self.assertEqual(self.main.count("localBodyHost.reset();"), 1)
         for marker in ("auto finish_world_replacement =", "auto refuse_world_entry =",
                        "auto finish_world_entry =", 'else if (act == "quit")',
                        "auto drain_entry =", "auto return_entry_to_menu =",
                        "if (saved && main_menu)"):
             with self.subTest(site=marker):
-                self.assertIn("release_player_controller();", block(self.main, marker))
+                self.assertIn("release_local_body();", block(self.main, marker))
         replacement = block(self.main, "auto finish_world_replacement =")
-        self.assertIn("release_player_controller();", block(
+        self.assertIn("release_local_body();", block(
             replacement, "if (gameSession->WorldRevision() != entry_world_revision)"))
         shutdown = self.main[self.main.index('trace_shutdown("world_save_finished")'):]
-        self.assertIn("release_player_controller();", shutdown)
+        self.assertIn("release_local_body();", shutdown)
 
     def test_rollback_and_shutdown_cannot_release_a_retired_player_twice(self):
         self.retire()
@@ -595,7 +596,7 @@ class GameplayPhotoRelease(unittest.TestCase):
                 self.setUp()
                 changed = cpp_expression(condition, **{
                     "gameSession->WorldRevision()": revision, "entry_world_revision": 10})
-                if changed and "release_player_controller();" in replacement:
+                if changed and "release_local_body();" in replacement:
                     self.retire()
                 if releases:
                     self.assert_released()
@@ -2011,8 +2012,8 @@ class FrameAttributionWiring(unittest.TestCase):
         for call in gameplay_calls:
             self.assertEqual(compact(call),
                              "root_dir, scenario_config, g_camera.get(), gameSession.get(), "
-                             "renderPipeline, g_playerController && "
-                             "g_playerController->photo_mode_active(), " +
+                             "renderPipeline, localBodyHost && "
+                             "localBodyHost->Commands().PhotoActive(), " +
                              ("scatter_ms, foliage_ms" if "rb_scatter_ms" not in call
                               else "rb_scatter_ms, rb_foliage_ms"))
 
@@ -2025,15 +2026,20 @@ class FrameAttributionWiring(unittest.TestCase):
                       'benchmark_v4, traversal.has_value(), fixed_view_capture, measuring_v3, '
                       'g_app.hud.paused, g_app.capture.timeScale);', main)
         self.assertIn('const bool advance_frame_simulation = !timelapse_waiting && !scenario_config.temporal_audit && (!g_rb_active || simulate_frame);', main)
-        session = block(self.main, 'if (!scenario_config.networked_session_smoke())')
+        frame = self.main.split('const bool advance_frame_simulation =', 1)[1]
+        session = block(frame, 'if (!scenario_config.networked_session_smoke())')
         ticking = block(session, 'if (simulate_frame)')
         self.assertEqual(session.count('gameSession->TickSimulation('),
                          ticking.count('gameSession->TickSimulation('))
         self.assertEqual(ticking.count('gameSession->TickSimulation('), 4)
-        physics = block(self.main, 'if (advance_frame_simulation)')
-        self.assertIn('physics->update(deltaTime * g_app.capture.timeScale);', physics)
-        self.assertIn('g_playerController && !benchmark_v4 && advance_frame_simulation)', main)
-        self.assertIn('g_app.capture.profile_fly_seconds > 0.0 && g_playerController && g_camera && '
+        self.assertNotRegex(self.main, r'physics->update\s*\(')
+        common = read(ROOT / "src/luminumbra_common/world/GameSession.cpp")
+        physics = block(common, 'void GameSession::StepHostPhysics()')
+        self.assertIn('SimulationHostIntegrationEnabled() || m_bipeds', physics)
+        self.assertIn('m_simulationClock.fixed_dt()', physics)
+        self.assertEqual(physics.count('m_physicsSystem->update(fixed_dt);'), 1)
+        self.assertIn('localBodyHost && !benchmark_v4 && advance_frame_simulation)', main)
+        self.assertIn('g_app.capture.profile_fly_seconds > 0.0 && localBodyHost && g_camera && '
                       'advance_frame_simulation)', main)
         anchors = block(session, 'if (advance_frame_simulation)')
         self.assertEqual(anchors.count('SetLocalPlayerSimulationPosition('), 2)
@@ -3222,7 +3228,7 @@ class FrameAttributionWiring(unittest.TestCase):
                      "capture.render_parity_active", "capture.timelapse_frames > 0",
                      "capture.survey_active", "photo_mode_active"):
             self.assertIn(mode, preparation)
-        self.assertIn("g_playerController->photo_mode_active()", self.main)
+        self.assertIn("localBodyHost->Commands().PhotoActive()", self.main)
         self.assertIn("FoliagePass::Preparation::Complete", update)
         self.assertIn("FoliagePass::Preparation::Deferred", update)
         rebuild = compact(block(self.foliage, "void FoliagePass::rebuild_instances("))
@@ -4822,10 +4828,10 @@ class PhotoEnvironmentWiring(unittest.TestCase):
         self.assertLess(update.index(release), update.index("if (!photo_active || capture_pinned)"))
         self.assertNotIn("set_exposure_override(", update)
         self.assertNotIn("photoExposure =", update)
-        self.assertIn("const bool photo_active = playerController && "
-                      "playerController->photo_mode_active();", compact(update))
+        self.assertIn("const bool photo_active = commandsOwner && "
+                      "commandsOwner->photo_mode_active();", compact(update))
         hud = compact(block(overlays, "void UpdatePhotoModeAndHud("))
-        self.assertIn("app.hud.photoMode.active = playerController->photo_mode_active();", hud)
+        self.assertIn("app.hud.photoMode.active = commandsOwner->photo_mode_active();", hud)
         self.assertNotIn("capture_pinned", hud)
         exposure = block(read(CLIENT / "app/PhotoEnvironment.h"), "class PhotoExposureOverride")
         self.assertIn("bool applied_ = false;", exposure)
@@ -7962,13 +7968,17 @@ class SweepCameraInputWiring(unittest.TestCase):
         refresh = block(callbacks, "void RefreshInputOwnership(")
         changed = block(refresh, "if (b.router->SetOwnership(ownership))")
         self.assertIn("app.input.firstMouse = true;", changed)
-        self.assertIn("player->ClearQueuedLiveInput();", changed)
+        self.assertIn("b.localBody->OnGate(gate);", refresh)
+        gate = block(read(CLIENT / "player/LocalBodyHost.cpp"), "void LocalBodyHost::OnGate(")
+        self.assertIn("ReleaseControls();", gate)
+        self.assertIn("m_capture.OnGate(gate);", gate)
         for signature in ("void mouse_callback(", "void scroll_callback("):
             callback = compact(block(callbacks, signature))
             self.assertIn("if (bindings.router && !bindings.router->GameplayMouseAllowed()) "
                           "return;", callback)
-        self.assertIn("g_playerController->SetLiveInputGate(", loop)
-        self.assertIn("uiInputRouter.GameplayKeyAllowed(key)", loop)
+        self.assertIn("localBodyHost->ApplyGamepadFrame(", loop)
+        self.assertIn("Input::MakeGamepadGate(", loop)
+        self.assertIn("local->ProcessKeyInput(key, action);", callbacks)
 
 
 class ScenarioGeometryMaskWiringTests(unittest.TestCase):

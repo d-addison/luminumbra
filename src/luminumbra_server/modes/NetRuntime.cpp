@@ -60,6 +60,7 @@ int RunNetHostServerMode(const ServerCliOptions& options) {
         }
         RuntimeTcpClientSlot slot;
         slot.client_id = client_id;
+        slot.body = *runner.BodyIdentity();
         slot.port = client_port;
         if (client_id < runner.Avatars().size()) {
             slot.initial_x = runner.Avatars()[client_id].position.x;
@@ -82,7 +83,7 @@ int RunNetHostServerMode(const ServerCliOptions& options) {
         for (RuntimeTcpClientSlot& slot : slots) {
             if (PollRuntimeTcpAccept(slot, expected_hello)) {
                 slot.joined_tick = executed;
-                if (!runner.AttachClient(slot.client_id, slot.transport.get()))
+                if (!runner.AttachClient(slot.client_id, slot.gate.get()))
                     return 1;
                 accepted_count += 1;
                 LUMINUMBRA_CORE_INFO(
@@ -132,13 +133,8 @@ int RunNetHostServerMode(const ServerCliOptions& options) {
             return 1;
         }
 
-        if (runner.BodyIdentity()) {
-            if (!runner.BroadcastBodies())
-                return 1;
-        } else {
-            const auto states = Luminumbra::World::BuildAvatarReplStates(runner.Avatars());
-            server.BroadcastSnapshot(executed, states);
-        }
+        if (!runner.BroadcastBodies())
+            return 1;
         next_tick_time += std::chrono::milliseconds(33);
         std::this_thread::sleep_until(next_tick_time);
     }

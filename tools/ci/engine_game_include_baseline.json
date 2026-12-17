@@ -294,11 +294,6 @@
     [
       "luminumbra_client",
       "src/luminumbra_client/app/DebugOverlays.cpp",
-      "src/luminumbra_client/player/PlayerController.h"
-    ],
-    [
-      "luminumbra_client",
-      "src/luminumbra_client/app/DebugOverlays.cpp",
       "src/luminumbra_common/components/CreatureComponents.h"
     ],
     [
@@ -340,11 +335,6 @@
       "luminumbra_client",
       "src/luminumbra_client/app/GameAssets.cpp",
       "src/luminumbra_client/app/GameAssets.h"
-    ],
-    [
-      "luminumbra_client",
-      "src/luminumbra_client/app/InputCallbacks.cpp",
-      "src/luminumbra_client/player/PlayerController.h"
     ],
     [
       "luminumbra_client",
@@ -425,11 +415,6 @@
       "luminumbra_client",
       "src/luminumbra_client/audio/MiniaudioManager.cpp",
       "src/luminumbra_client/audio/EnvironmentalAudioModel.h"
-    ],
-    [
-      "luminumbra_client",
-      "src/luminumbra_client/player/PlayerController.cpp",
-      "src/luminumbra_client/player/PlayerController.h"
     ],
     [
       "luminumbra_client",
@@ -540,11 +525,6 @@
       "luminumbra_client_main",
       "src/luminumbra_client/main_client.cpp",
       "src/luminumbra_client/audio/EnvironmentalAudioSystem.h"
-    ],
-    [
-      "luminumbra_client_main",
-      "src/luminumbra_client/main_client.cpp",
-      "src/luminumbra_client/player/PlayerController.h"
     ],
     [
       "luminumbra_client_main",
