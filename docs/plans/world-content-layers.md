@@ -177,9 +177,12 @@ Do not add fields to closed v1 objects.
    Require repeatability within each profile and reviewed semantic parity
    across profiles with Lum importer readback. Decide jointly whether to
    qualify both profiles or update the pin in separate work. Freeze the
-   [visual capture routes](@ref atlas-world-content-routes) here. Use the
-   [offline qualification procedure](@ref atlas-producer-qualification) for
-   the producer delivery. No shipping runtime cost or save impact.
+   [visual capture routes](@ref atlas-world-content-routes) here. Build
+   `asset_processor`, then run
+   `python3 -B tools/blender/qualify_exports.py out --processor build/lane/bin/asset_processor`.
+   Review `out/STATUS.md` and `out/VERDICT.json` against the
+   [producer handoff contract](@ref atlas-producer-qualification).
+   No shipping runtime cost or save impact.
 3. **Sound admission** depends on 1 and 2 and applies to all later work.
    `client/app/FrameAudio.cpp` already consumes biome reverb, creature calls
    and waterfall roar. `client/audio/MiniaudioManager.cpp` has a delay-based
