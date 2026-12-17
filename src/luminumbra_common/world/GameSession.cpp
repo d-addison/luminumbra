@@ -619,6 +619,8 @@ struct GameSession::LoadedWorldState {
     std::uint64_t weather_schedule_tick = 0;
     Vec3 weather_schedule_anchor{};
     std::size_t water_sim_cursor = 0;
+    // Tick the ambient fields of a regions-off save were advanced to; 0 when absent.
+    std::uint64_t legacy_ambient_tick = 0;
     // Terrain mesher revision recorded by the loaded save; 0 when absent.
     std::uint32_t terrain_mesher_revision = 0;
     std::optional<Vec3> ambient_anchor;
@@ -959,6 +961,11 @@ private:
     std::size_t m_selected = 0;
     std::uint64_t m_visits = 0;
 };
+
+// The first diagnostic a failed read reported, or the fallback when it gave none.
+std::string FirstErrorOr(const std::vector<std::string>& errors, std::string_view fallback) {
+    return errors.empty() ? std::string(fallback) : errors.front();
+}
 } // namespace
 
 struct GameSession::FoliageStep {
@@ -6738,6 +6745,15 @@ bool GameSession::PrepareWorldMetadataTo(const fs::path& save_dir,
     if (!cursor) {
         return false;
     }
+    // Regions-off saves have no regional clock. Without a weather schedule they
+    // record the tick their wind, weather and Aether fields had reached, so a
+    // reload can re-derive them. Owner saves carry their own continuation.
+    const auto set_legacy_ambient_tick = [this](nlohmann::json& metadata, bool owner_save) {
+        metadata.erase("legacyAmbientTick");
+        const auto tick = GetSimulationTickCount();
+        if (!m_activeRegionsEnabled && !m_weatherSchedule && !owner_save && tick != 0)
+            metadata["legacyAmbientTick"] = tick;
+    };
     nlohmann::json owner_metadata;
     bool owner_metadata_missing = true;
     if (owner_bytes) {
@@ -6822,6 +6838,7 @@ bool GameSession::PrepareWorldMetadataTo(const fs::path& save_dir,
                     : Persistence::WorldSaveService::kContainerVersion;
         }
         metadata["waterSimCursor"] = cursor.value();
+        set_legacy_ambient_tick(metadata, owner_bytes != nullptr);
         // A partial save never raises what the destination already records.
         if (const auto revision = std::min(SavedTerrainMesherRevision(m_metadata),
                                            ReadTerrainMesherRevision(metadata));
@@ -6870,6 +6887,7 @@ bool GameSession::PrepareWorldMetadataTo(const fs::path& save_dir,
         // resimulates the exact windows the original would. Saves that predate this
         // field load as 0 (the fresh-boot value).
         {"waterSimCursor", cursor.value()}};
+    set_legacy_ambient_tick(metadata_json, owner_bytes != nullptr);
 
     if (m_metadata.seedConversionVersion != 0) {
         metadata_json["seedConversionVersion"] = m_metadata.seedConversionVersion;
@@ -7736,7 +7754,7 @@ bool GameSession::ReadPreparedWorldState(
         if (Persistence::recover_pending_journal(save_dir, &errors) ==
             Persistence::RecoveryOutcome::Failed) {
             state.input_refused = true;
-            error = errors.empty() ? "Saved-world recovery failed." : errors.front();
+            error = FirstErrorOr(errors, "Saved-world recovery failed.");
             return false;
         }
     }
@@ -7746,7 +7764,7 @@ bool GameSession::ReadPreparedWorldState(
                                           &errors,
                                           stop,
                                           &state.weather_schedule_anchor)) {
-        error = errors.empty() ? "Corrupt weather schedule." : errors.front();
+        error = FirstErrorOr(errors, "Corrupt weather schedule.");
         // Preserve legacy damaged-snapshot invalidation, including an unscheduled session
         // refusing a future metadata container version. Schedule admission failures leave
         // the live session intact.
@@ -7758,8 +7776,7 @@ bool GameSession::ReadPreparedWorldState(
     if (!Persistence::WorldSaveService::load_plant_entities(
             state.plants, save_dir, &errors, stop) ||
         !luminumbra::foliage::ValidatePlantEntitySnapshot(state.plants)) {
-        error = errors.empty() ? "Saved-input admission refused: invalid plant snapshot."
-                               : errors.front();
+        error = FirstErrorOr(errors, "Saved-input admission refused: invalid plant snapshot.");
         // Plant admission can also return the world's control-file refusal.
         // Preserve the same damaged-snapshot handling as load_world below.
         state.input_refused = options.owner_continuation ||
@@ -7864,11 +7881,11 @@ bool GameSession::ReadPreparedWorldState(
                                                             &state.ambient_anchor,
                                                             &state.render_calendar,
                                                             &state.water_sim_cursor,
-                                                            stop) ||
+                                                            stop,
+                                                            &state.legacy_ambient_tick) ||
         (requires_active_regions && !options.active_regions)) {
-        error = errors.empty()
-                    ? "Incompatible configuration: this world requires sim.active_regions."
-                    : errors.front();
+        error = FirstErrorOr(errors,
+                             "Incompatible configuration: this world requires sim.active_regions.");
         state.input_refused = state.continuation ||
                               error.find("Saved-input admission refused:") == 0 ||
                               error.find("Corrupt regional energy record:") == 0 ||
@@ -7900,8 +7917,7 @@ bool GameSession::ReadPreparedWorldState(
         state.ledger.emplace(options.ledger_config);
         if (!Persistence::WorldSaveService::load_active_regions(
                 *state.ledger, save_dir, &errors, state.clock, stop)) {
-            error =
-                errors.empty() ? std::string(ActiveRegionLedger::kCorruptMessage) : errors.front();
+            error = FirstErrorOr(errors, ActiveRegionLedger::kCorruptMessage);
             return false;
         }
         if (!state.ledger->reserve_persistent_ids(state.plants.next_id)) {
@@ -7917,7 +7933,7 @@ bool GameSession::ReadPreparedWorldState(
                                                                 stop,
                                                                 &notifications)) {
             state.input_refused = true;
-            error = errors.empty() ? "Corrupt ground objects." : errors.front();
+            error = FirstErrorOr(errors, "Corrupt ground objects.");
             return false;
         }
         try {
@@ -7934,7 +7950,7 @@ bool GameSession::ReadPreparedWorldState(
         if (!Persistence::WorldSaveService::load_field_pages(
                 state.field_pages, save_dir, &errors, stop)) {
             state.input_refused = true;
-            error = errors.empty() ? "Corrupt field pages." : errors.front();
+            error = FirstErrorOr(errors, "Corrupt field pages.");
             return false;
         }
         const auto& history_records = state.ledger->records();
@@ -8006,10 +8022,12 @@ bool GameSession::ReadPreparedWorldState(
             state.continuation ? state.continuation->simulation_tick
             : options.active_regions
                 ? state.clock.tick()
-                : (state.weather_schedule
-                       ? state.weather_schedule_tick
-                       : (resetting_clock || options.weather_schedule ? std::uint64_t{0}
-                                                                      : options.simulation_tick));
+                : (state.weather_schedule ? state.weather_schedule_tick
+                                          : (state.legacy_ambient_tick != 0
+                                                 ? state.legacy_ambient_tick
+                                                 : (resetting_clock || options.weather_schedule
+                                                        ? std::uint64_t{0}
+                                                        : options.simulation_tick)));
         // Only the synchronous snapshot wrapper supplies existing energy. Worker
         // preparation passes nullptr and never reads a live session object.
         // Regional absence always denotes the default two channels.
@@ -8283,6 +8301,16 @@ void GameSession::AdoptWorldStateFrom(const fs::path& save_dir, LoadedWorldState
             m_windFieldSystem = std::make_unique<Systems::WindFieldSystem>(world_seed);
             m_aetherFieldSystem = std::make_unique<Systems::AetherFieldSystem>(world_seed);
         }
+    }
+    if (!saved.ledger && !replace_weather && !m_activeRegionsEnabled &&
+        !m_restoredOwnerContinuation && saved.legacy_ambient_tick != 0) {
+        // A regions-off save without a weather schedule records the tick its
+        // ambient fields had reached. Re-derive wind, weather and Aether at that
+        // tick through the same restoration the regional clock uses, and resume
+        // the simulation clock there, so the reloaded fields match the saved ones.
+        m_simulationClock.reset(saved.legacy_ambient_tick);
+        m_ambientFieldAnchor = m_metadata.spawnPoint;
+        RestoreAmbientFieldsAtTick(saved.legacy_ambient_tick);
     }
     if (saved.ledger && m_weatherSchedule && m_weatherSystem && m_windFieldSystem) {
         // The respawn and ambient anchors may have changed since weather's saved tick.

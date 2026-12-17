@@ -432,6 +432,7 @@ public:
     // Shared read-only clock validation for catalog, explicit snapshots and writers.
     // Missing metadata is a legacy snapshot with a pinned legacy clock and zero water cursor.
     // A present cursor must be an unsigned integer representable by size_t.
+    // legacy_ambient_tick receives the optional regions-off ambient tick (0 when absent).
     static bool read_clock_metadata(const std::filesystem::path& save_dir,
                                     world::WorldClock& clock,
                                     bool& requires_active_regions,
@@ -439,7 +440,8 @@ public:
                                     std::optional<Vec3>* ambient_anchor = nullptr,
                                     std::optional<world::WorldCalendar>* render_calendar = nullptr,
                                     std::size_t* water_sim_cursor = nullptr,
-                                    const std::stop_token& stop = {});
+                                    const std::stop_token& stop = {},
+                                    std::uint64_t* legacy_ambient_tick = nullptr);
 
     // --- Raw LMR1 record access (far-LOD tiles, ) ---
     // Non-chunk payloads (lod_level 1/2 far tier records) share the chunk
