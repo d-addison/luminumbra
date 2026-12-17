@@ -4673,6 +4673,62 @@ void SetSkyProbeSun(GLuint program, float degrees) {
         Luminumbra::Rendering::NightSkyRadianceGain(Luminumbra::Rendering::SkyTwilightGlow(sun_y)));
 }
 
+TEST(RenderSmokeTest, SkyDomeClearSkyAndLitCloudContrast) {
+    HiddenGlContext context;
+    ASSERT_TRUE(context.ready()) << context.error();
+    GLuint program = 0;
+    // Six fixed elevation rings through the actual density and scattering code.
+    CompileSkyDomeRenderProbe(R"(
+void main() {
+    float az = gl_FragCoord.x * (2.0 * PI_SKY / 32.0);
+    float y = u_probe.x;
+    vec3 dir = vec3(sqrt(1.0-y*y)*cos(az), y, sqrt(1.0-y*y)*sin(az));
+    FragColor = vec4(renderClouds(dir, u_probe.yzw, u_skyDayFactor), 1.0);
+})",
+                              program);
+    ASSERT_NE(program, 0u);
+    glUseProgram(program);
+    FullscreenFloatProbe probe;
+    probe.texture(0, {glm::vec4(1)});
+    for (const float coverage : {0.f, .35f}) {
+        glUniform1f(glGetUniformLocation(program, "u_cloudCoverageAmount"), coverage);
+        for (const bool day : {true, false}) {
+            SCOPED_TRACE(::testing::Message() << "day=" << day << " coverage=" << coverage);
+            SetSkyProbeSun(program, day ? 55.f : -55.f);
+            const glm::vec3 sky = day ? glm::vec3(.80f, 1.f, 1.35f) : glm::vec3(.04f, .06f, .12f);
+            int changed = 0;
+            float deficit = 0;
+            for (int row = 1; row <= 6; ++row) {
+                glUniform4f(glGetUniformLocation(program, "u_probe"),
+                            .15f * static_cast<float>(row),
+                            sky.r,
+                            sky.g,
+                            sky.b);
+                for (const auto& pixel : probe.draw()) {
+                    const glm::vec3 delta = sky - glm::vec3(pixel);
+                    changed += glm::length(delta) > 1e-5f;
+                    deficit = std::max(deficit, SkyProbeLuma(delta) / SkyProbeLuma(sky));
+                }
+            }
+            const std::string name =
+                (coverage == 0 ? "clear" : "cloudy") + std::string(day ? "_day" : "_night");
+            RecordProperty(name + "_changed", changed);
+            RecordProperty(name + "_deficit", std::to_string(deficit));
+            if (coverage == 0) {
+                EXPECT_EQ(changed, 0) << "disabled coverage must leave every sky ray unchanged";
+            } else {
+                EXPECT_GT(changed, 10) << "the lighting check must see clouds";
+                if (day) {
+                    EXPECT_LE(deficit, .02f) << "sunlit cumulus underside against HDR sky";
+                }
+            }
+        }
+    }
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+    glUseProgram(0);
+    glDeleteProgram(program);
+}
+
 TEST(RenderSmokeTest, SkyDomeFairWeatherCloudsReceiveTwilightTint) {
     HiddenGlContext context;
     ASSERT_TRUE(context.ready()) << context.error();
@@ -5912,6 +5968,30 @@ TEST(RenderSmokeTest, DistantWaterStillUsesOpaqueTerrainDepthAndRejectsDryGround
     }
     EXPECT_GE(colored_shallows, 16)
         << "quiet shallow water must retain bed/body color between broken shoreline foam";
+
+    // Resolve the shipping straight-alpha blend over a neutral pond bed. Keep
+    // the camera overhead and remove specular so only the reflected sky changes.
+    glUniform3f(glGetUniformLocation(program, "u_sun_color"), 0, 0, 0);
+    const auto pond = [&](float depth, const glm::vec3& bottom, float sky_blue) {
+        probe.texture(0, {glm::vec4(bottom, 1)});
+        glUniform3f(glGetUniformLocation(program, "u_sky_color"), .4f, .6f, sky_blue);
+        const auto surface = bed(-depth);
+        EXPECT_GT(surface.a, 0.f);
+        return glm::mix(bottom, glm::vec3(surface), surface.a);
+    };
+    const glm::vec3 grey(.35f);
+    const auto body = pond(3.f, grey, .9f);
+    const auto dim = pond(3.f, grey, .4f);
+    RecordProperty("sky_response", std::to_string(body.b - dim.b));
+    RecordProperty("pond_blue_minus_red", std::to_string(body.b - body.r));
+    EXPECT_GT(body.b - dim.b, .012f) << "absorption must not extinguish surface reflection";
+    EXPECT_GT(body.b - body.r, .14f) << "submerged neutral bed needs a depth tint";
+    EXPECT_GT(pond(3.f, grey + .1f, .9f).g - body.g, .01f) << "bed detail must transmit";
+    // Strong red soil under cool sky light. Measure after blending so an
+    // extra copy of the unfiltered bank cannot hide in the alpha channel.
+    const auto rim = pond(.45f, {.45f, .12f, .30f}, .9f);
+    RecordProperty("bank_pink", std::to_string(std::min(rim.r, rim.b) - rim.g));
+    EXPECT_LE(std::min(rim.r, rim.b) - rim.g, .015f) << "pink bank bleeds through the shallows";
     EXPECT_EQ(glGetError(), GL_NO_ERROR);
     glDeleteProgram(program);
 }
@@ -16130,6 +16210,74 @@ AnalyzeControlledSky(const std::vector<unsigned char>& bytes, double sun_x = 0, 
 }
 
 } // namespace
+
+TEST(RenderSmokeTest, SkyClearDayBlueAndSunsetAzimuthFalloff) {
+    HiddenGlContext context;
+    ASSERT_TRUE(context.ready()) << context.error();
+    constexpr int width = ControlledSkyCapture::width;
+    constexpr int mid = ControlledSkyCapture::height / 2;
+    for (const bool gpu : {false, true}) {
+        SCOPED_TRACE(gpu);
+        ControlledSkyCapture capture;
+        capture.Init(gpu);
+        ASSERT_FALSE(HasFatalFailure());
+        capture.camera.Zoom = 45.f;
+        capture.camera.Yaw = -90.f;
+        for (const float pitch : {8.f, 65.f}) {
+            capture.camera.Pitch = pitch;
+            capture.camera.updateCameraVectors();
+            for (const float time : {0.f, .08f, .18f}) {
+                SCOPED_TRACE(::testing::Message() << "pitch=" << pitch << " tod=" << time);
+                const auto pixels = capture.Draw(time, -kSeasonalTiltAmplitude, 0);
+                ASSERT_EQ(pixels.size(), ControlledSkyCapture::channels);
+                glm::dvec3 sum(0);
+                for (int y = mid - 4; y < mid + 4; ++y) {
+                    for (int x = 0; x < width; ++x) {
+                        const auto i = static_cast<std::size_t>((y * width + x) * 3);
+                        sum += glm::dvec3(pixels[i], pixels[i + 1], pixels[i + 2]);
+                    }
+                }
+                const auto mean = sum / (8.0 * width);
+                const auto label = std::string(gpu ? "gpu" : "cpu") +
+                                   (pitch > 45 ? "_high" : "_low") +
+                                   (time == 0      ? "_noon"
+                                    : time == .08f ? "_pan"
+                                                   : "_vista");
+                RecordProperty(label + "_blue_minus_red", std::to_string(mean.b - mean.r));
+                RecordProperty(label + "_blue_minus_green", std::to_string(mean.b - mean.g));
+                EXPECT_GT(mean.b - mean.r, 12);
+                EXPECT_GT(mean.b - mean.g, 3);
+            }
+        }
+        // Cross the terminator perpendicular to the sun at the vista's frame 8.
+        // A 16-pixel window here spans about four degrees. Preserve the overall
+        // shift while limiting the fraction concentrated in any one window.
+        constexpr float sunset = .212f;
+        const auto sun = -ComputeSunGeometry(sunset, -kSeasonalTiltAmplitude).direction;
+        capture.camera.Yaw = glm::degrees(std::atan2(sun.z, sun.x)) + 90.f;
+        capture.camera.Pitch = 12.f;
+        capture.camera.updateCameraVectors();
+        const auto pixels = capture.Draw(sunset, -kSeasonalTiltAmplitude, 0);
+        ASSERT_EQ(pixels.size(), ControlledSkyCapture::channels);
+        const auto hue = [&](int x) {
+            int sum = 0;
+            for (int y = mid - 4; y < mid + 4; ++y) {
+                const auto i = static_cast<std::size_t>((y * width + x) * 3);
+                sum += pixels[i + 2] - pixels[i];
+            }
+            return sum / 8.0;
+        };
+        double peak = 0;
+        for (int x = 32; x < width - 48; ++x) {
+            peak = std::max(peak, std::abs(hue(x + 16) - hue(x)));
+        }
+        const double swing = hue(width - 32) - hue(32);
+        RecordProperty(gpu ? "gpu_swing" : "cpu_swing", std::to_string(swing));
+        RecordProperty(gpu ? "gpu_peak" : "cpu_peak", std::to_string(peak));
+        EXPECT_GT(swing, 40);
+        EXPECT_LT(peak, .25 * swing) << "sunset band, total swing " << swing;
+    }
+}
 
 TEST(RenderSmokeTest, SkyDiscSeparatesBrightDomeAcrossSeasonsAndFallback) {
     HiddenGlContext context;
