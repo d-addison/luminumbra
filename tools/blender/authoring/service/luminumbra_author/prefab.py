@@ -181,8 +181,10 @@ class PrefabPlan:
         require(type(view.get("buffer")) is int and view["buffer"] == 0
                 and all(type(v) is int for v in (stride, count, start, offset, length))
                 and count > 0 and width <= stride <= 252 and start >= 0 and offset >= 0
+                and start % sizes[component] == offset % sizes[component] == 0
+                and ("byteStride" not in view or stride % 4 == 0)
                 and start + length <= len(self.binary) and offset + (count-1)*stride + width <= length,
-                "prefab.accessor", "Attribute data exceeds its embedded buffer view.")
+                "prefab.accessor", "Check attribute alignment, stride and embedded buffer view bounds.")
         normalized = accessor.get("normalized", False)
         require(type(normalized) is bool, "prefab.accessor", "normalized must be boolean.")
         self.accessor_bytes += count * width
@@ -357,8 +359,11 @@ class PrefabPlan:
             local = transform(node)
             world = multiply(parent_world, local)
             require(all(math.isfinite(v) and abs(v) <= 1e30 for v in world), "prefab.transform", "World transform overflow.")
+            # Match the runtime's affine check before compiling any members.
+            world_det = determinant(world)
+            require(abs(world_det) > 1e-12, "prefab.transform", "World transform is singular.", key)
             record = {"id": key, "label": node.get("name", ""), "parent": parent, "local_matrix": local,
-                      "reverse_front_face": determinant(world) < 0}
+                      "reverse_front_face": world_det < 0}
             require(isinstance(record["label"], str), "prefab.label", "Node labels must be strings.")
             if "mesh" in node:
                 record["mesh"] = self.mesh(node["mesh"])

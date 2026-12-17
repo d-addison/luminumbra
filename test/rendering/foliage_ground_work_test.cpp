@@ -12,6 +12,31 @@ namespace {
 using namespace Luminumbra;
 using namespace Luminumbra::Rendering;
 
+TEST(FoliageGroundWork, DensityAgreesAtSharedWorldPositionsOnBothAxes) {
+    const float side = static_cast<float>(CHUNK_SIZE_X);
+    const auto column = [side](int x, int z) {
+        FoliageScatterInput input;
+        input.chunk_xz = {x, z};
+        input.origin = {static_cast<float>(x) * side, 0, static_cast<float>(z) * side};
+        input.extent_m = side;
+        input.sample_density([](float wx, float wz) {
+            return wx < 0 ? (wz < 0 ? .05f : .1f) : (wz < 0 ? .3f : .6f);
+        });
+        return input;
+    };
+    const auto sw = column(-1, -1);
+    const auto se = column(0, -1);
+    const auto nw = column(-1, 0);
+    const auto ne = column(0, 0);
+    for (int i = 0; i <= 16; ++i) {
+        const float p = side * (static_cast<float>(i) / 16 - 1);
+        EXPECT_FLOAT_EQ(sw.density_at(0, p), se.density_at(0, p));
+        EXPECT_FLOAT_EQ(sw.density_at(p, 0), nw.density_at(p, 0));
+    }
+    EXPECT_FLOAT_EQ(sw.density_at(0, 0), ne.density_at(0, 0));
+    EXPECT_LT(sw.density_at(-side, -side), sw.density_at(0, 0));
+}
+
 FoliageGroundRequest Request(std::uint64_t key = 1) {
     const float extent = static_cast<float>(CHUNK_SIZE_X);
     const std::vector<VoxelVertex> vertices{{{0, 4, 0}, {0, 1, 0}, 1},
@@ -65,6 +90,7 @@ TEST(FoliageGroundWork, WorkerSamplesMatchSynchronousBytesAndReuseImmutableQueri
     request.meshes.push_back(
         {2, FoliageMeshPayload::copy({-extent, 0, extent}, roof, {0, 2, 1, 0, 999, 1}), {}});
     request.chunk.extent_m += 2;
+    request.chunk.sample_density([](float x, float) { return x < 0 ? .05f : .6f; });
     const auto reference = Synchronous(request);
     // Mutating producer storage cannot affect either worker or sync snapshots.
     roof.clear();

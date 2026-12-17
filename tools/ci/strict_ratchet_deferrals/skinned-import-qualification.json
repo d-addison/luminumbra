@@ -1,0 +1,1 @@
+{"schema": 1, "selection": "e5a170777033ea703f4f2e2588544a0dd83ee7d24338ef320ab91818ab9c42eb", "reason": "SkinnedMeshFormat.h is included by animation, rendering and test units, which selects 142 compiler-unit pairs; the changed asset processor and round-trip test were built and run locally, and the remaining consumers were not analyzed by the strict ratchet."}

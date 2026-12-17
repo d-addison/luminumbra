@@ -3,9 +3,10 @@
     {
       "file": "config/public-asset-inventory.json",
       "names": [
-        "test/fixtures/shaders/dual_compute.comp"
+        "test/fixtures/shaders/dual_compute.comp",
+        "test/fixtures/shaders/shader_block.frag"
       ],
-      "reason": "The asset inventory lists every shader in the tree; this one is the offline compiler's test fixture and never ships under res/shaders/."
+      "reason": "The asset inventory lists every shader in the tree; these are test fixtures and never ship under res/shaders/."
     },
     {
       "file": "docs/development/naming.md",
@@ -74,6 +75,13 @@
         "far.vert"
       ],
       "reason": "Fake shader files the far-world RHI fixture writes into its own temporary directory."
+    },
+    {
+      "file": "test/rendering/rhi_shader_abi_test.cpp",
+      "names": [
+        "/test/fixtures/shaders/shader_block.frag"
+      ],
+      "reason": "The shader ABI test loads its generated-block fragment fixture from the test tree; it never ships under res/shaders/."
     },
     {
       "file": "tools/ci/shader_programs.json",
@@ -178,6 +186,13 @@
         "unused.vert"
       ],
       "reason": "Fixture shaders the compile tests write into temporary directories, plus deliberately absent includes."
+    },
+    {
+      "file": "tools/ci/test_shader_layouts.py",
+      "names": [
+        "test/fixtures/shaders/shader_block.frag"
+      ],
+      "reason": "The block layout generator test reads the shader ABI fragment fixture from the test tree; it never ships under res/shaders/."
     },
     {
       "file": "tools/gates/test_shader_scenes.py",
