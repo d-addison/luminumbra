@@ -251,15 +251,16 @@ TEST(GroundCoverContract, NearBushesUseFullLeafQuadsAndNeverTerrainGrassTexturin
         Contains(palette, vertex);
     }
     const auto draw = Read("src/luminumbra_client/rendering/passes/GBufferPass.cpp");
-    Contains(draw, "const bool leafCards = isLeaf || (isBush && !isFarLod);");
-    Contains(draw, "glUniform1i(batch_loc[kBatchAlphaTest], leafCards ? 2 : 0);");
-    Contains(draw, "two_sided = leafCards;");
+    Contains(draw, "const bool cards = leaf || (bush && !distant);");
+    Contains(draw, "const int alpha = texture ? (texture->alphaTest ? 3 : 0) : (cards ? 2 : 0);");
+    Contains(draw, "const bool two_sided = texture ? texture->doubleSided : cards;");
     // Near bush cards are leaves, so they keep the leaf wind strength.
-    Contains(draw, "glUniform1f(batch_loc[kBatchWindStrength], leafCards ? 0.85f : 0.0f);");
-    Contains(draw,
-             "glUniform1i(batch_loc[kBatchForceFlat], (isBush || (isLeaf && isFarLod)) ? 1 : 0);");
+    Contains(draw, "const float wind = texture ? batch.windStrength : (cards ? .85f : 0.f);");
+    Contains(draw, ".flat = !texture && (bush || (leaf && distant)),");
     // Far closed hulls use leaf reflectance instead of the grass material albedo.
-    Contains(draw, "glUniform1i(batch_loc[kBatchLeafSurface], isBush ? 1 : 0);");
+    Contains(draw, ".leaf_surface = !texture && bush,");
+    const auto adapter = Read("src/luminumbra_client/rendering/rhi/gl/GBufferDraw.cpp");
+    Contains(adapter, "glUniform1i(loc.leaf, draw.leaf_surface);");
     const auto frag = Read("res/shaders/g_buffer.frag");
     Contains(frag, "uniform int u_leafSurface = 0;");
     Contains(frag, "if (proceduralLeaf || u_leafSurface == 1) {");
