@@ -67,31 +67,41 @@ struct Reader {
 
 // Only the explicitly installed neutral biped can be reconstructed by this
 // host. Pin its actual compiled authority and geometry, never visual metadata.
+std::shared_ptr<const body::BodyProfile> CompileNeutralProfile() {
+    body::RigGeometry rig;
+    rig.envelope = {1800000, 300000, 350000};
+    rig.capabilities = body::kCapBipedGait;
+    const auto digest = body::Sha256Hex("biped.v1:capsule_mm(300,1500,300):step_mm(350)");
+    // Ordinary literals: doxygen misparses multi-line raw strings here.
+    const auto document =
+        "{\"schema\":\"luminumbra.body_profile.v1\",\"id\":\"replay.biped\",\"revision\":1,\n"
+        "        \"rig\":{\"plan\":\"biped\",\"authority\":\"" +
+        digest +
+        std::string(
+            "\"},\n"
+            "        \"physical\":{\"mass_g\":70000,\"media\":[\"ground\"],\"materials\":[1]},\n"
+            "        \"capabilities\":[\"biped_gait\"],\n"
+            "        "
+            "\"features\":[{\"id\":\"neutral\",\"module\":1,\"api\":{\"major\":1,\"minor\":0},\n"
+            "        "
+            "\"state\":{\"schema\":1,\"bytes\":24},\"phase\":\"motion\",\"writes\":[\"root\"],"
+            "\"capabilities\":[\"biped_gait\"],\n"
+            "        "
+            "\"verbs\":[\"core.jump\",\"core.traverse\",\"handling.use\",\"handling.guard\","
+            "\"handling.melee\"]}]}");
+    body::ProfileInputs in{};
+    in.profile = document;
+    in.rig = &rig;
+    in.rig_authority = digest;
+    std::shared_ptr<const body::BodyProfile> profile;
+    body::ProfileError error;
+    if (!body::CompileBodyProfile(in, profile, error))
+        throw std::logic_error(error.rule + " " + error.message);
+    return profile;
+}
+
 const std::shared_ptr<const body::BodyProfile>& Profile() {
-    static const auto compiled = [] {
-        body::RigGeometry rig;
-        rig.envelope = {1800000, 300000, 350000};
-        rig.capabilities = body::kCapBipedGait;
-        const auto digest = body::Sha256Hex("biped.v1:capsule_mm(300,1500,300):step_mm(350)");
-        const auto document =
-            R"({"schema":"luminumbra.body_profile.v1","id":"replay.biped","revision":1,
-            "rig":{"plan":"biped","authority":")" +
-            digest + R"("},
-            "physical":{"mass_g":70000,"media":["ground"],"materials":[1]},
-            "capabilities":["biped_gait"],
-            "features":[{"id":"neutral","module":1,"api":{"major":1,"minor":0},
-            "state":{"schema":1,"bytes":24},"phase":"motion","writes":["root"],"capabilities":["biped_gait"],
-            "verbs":["core.jump","core.traverse","handling.use","handling.guard","handling.melee"]}]})";
-        body::ProfileInputs in{};
-        in.profile = document;
-        in.rig = &rig;
-        in.rig_authority = digest;
-        std::shared_ptr<const body::BodyProfile> profile;
-        body::ProfileError error;
-        if (!body::CompileBodyProfile(in, profile, error))
-            throw std::logic_error(error.rule + " " + error.message);
-        return profile;
-    }();
+    static const auto compiled = CompileNeutralProfile();
     return compiled;
 }
 

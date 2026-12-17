@@ -5015,13 +5015,13 @@ TEST(BodyReplayCheckpoints, Format) {
 
     replay::QueuedReplayRecorder queue;
     ASSERT_TRUE(queue.Configure(512, 60));
-    ASSERT_TRUE(queue.Open(path, header));
+    ASSERT_TRUE(queue.Open(path, header)) << queue.OpenRefusal();
     EXPECT_FALSE(
         queue.RecordTick(2, std::make_shared<const std::vector<std::uint8_t>>(bytes), nullptr, 0))
         << "missing tick one";
     queue.Close();
 
-    ASSERT_TRUE(queue.Open(path, header));
+    ASSERT_TRUE(queue.Open(path, header)) << queue.OpenRefusal();
     auto blank = std::make_shared<replay::CheckpointRecord>(checkpoint);
     blank->water.clear();
     EXPECT_FALSE(
@@ -5033,7 +5033,7 @@ TEST(BodyReplayCheckpoints, Format) {
     // partial first checkpoint interval and an off-cadence terminal tick.
     replay::BoundedReplayRecorder recorder;
     ASSERT_TRUE(recorder.Configure(512, 60));
-    ASSERT_TRUE(recorder.Open(path, header));
+    ASSERT_TRUE(recorder.Open(path, header)) << recorder.OpenRefusal();
     const std::array<std::string_view, 4> hashes{"world", "terrain", "water", "entities"};
     constexpr auto last = 2 * replay::BoundedReplayRecorder::kSegmentTicks + 1;
     for (std::uint64_t tick = 1; tick <= last; ++tick) {
