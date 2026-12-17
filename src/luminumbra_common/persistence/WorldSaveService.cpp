@@ -4342,6 +4342,24 @@ bool ReadWaterCursor(const nlohmann::json& metadata, std::size_t& cursor, std::s
     return true;
 }
 
+// Optional legacy-save ambient tick. Regions-off saves have no regional clock, so
+// this records the simulation tick the ambient fields (wind, weather, Aether)
+// were advanced to; absent means the fresh-boot tick 0.
+bool ReadLegacyAmbientTick(const nlohmann::json& metadata,
+                           std::uint64_t& tick,
+                           std::string& error) {
+    tick = 0;
+    if (!metadata.contains("legacyAmbientTick"))
+        return true;
+    const auto& value = metadata.at("legacyAmbientTick");
+    if (!value.is_number_unsigned()) {
+        error = "Corrupt world metadata: invalid legacy ambient tick.";
+        return false;
+    }
+    tick = value.get<std::uint64_t>();
+    return true;
+}
+
 // The unreleased v4 envelope stores three finite floats within the simulation
 // anchor domain, before wind restoration converts horizontal coordinates to cells.
 bool ValidWeatherScheduleAnchor(const nlohmann::json& anchor) {
@@ -4462,6 +4480,9 @@ std::string CheckMetadataValue(const nlohmann::json& metadata,
     std::size_t cursor = 0;
     std::string cursor_error;
     if (!ReadWaterCursor(metadata, cursor, cursor_error))
+        return cursor_error;
+    std::uint64_t legacy_ambient_tick = 0;
+    if (!ReadLegacyAmbientTick(metadata, legacy_ambient_tick, cursor_error))
         return cursor_error;
     if (snapshot_format != nullptr)
         *snapshot_format = metadata.contains("snapshotFormat") ||
@@ -5238,6 +5259,11 @@ bool WorldSaveService::admit_metadata_bytes(const std::string& bytes,
         AddError(errors, cursor_error);
         return false;
     }
+    std::uint64_t legacy_ambient_tick = 0;
+    if (!ReadLegacyAmbientTick(metadata, legacy_ambient_tick, cursor_error)) {
+        AddError(errors, cursor_error);
+        return false;
+    }
     const bool has_clock = metadata.contains("simulationTick") || metadata.contains("calendar");
     const bool has_render_calendar = metadata.contains("renderCalendar");
     if (has_clock || has_render_calendar) {
@@ -5750,11 +5776,14 @@ bool WorldSaveService::read_clock_metadata(const std::filesystem::path& save_dir
                                            std::optional<Vec3>* ambient_anchor,
                                            std::optional<world::WorldCalendar>* render_calendar,
                                            std::size_t* water_sim_cursor,
-                                           const std::stop_token& stop) {
+                                           const std::stop_token& stop,
+                                           std::uint64_t* legacy_ambient_tick) {
     LUMIN_PROFILE_ZONE_N("File clock metadata load");
     clock = world::WorldClock{0, world::WorldCalendar::Legacy()};
     if (water_sim_cursor)
         *water_sim_cursor = 0;
+    if (legacy_ambient_tick)
+        *legacy_ambient_tick = 0;
     if (render_calendar)
         render_calendar->reset();
     requires_active_regions = false;
@@ -5816,8 +5845,15 @@ bool WorldSaveService::read_clock_metadata(const std::filesystem::path& save_dir
             AddError(errors, error);
             return false;
         }
+        std::uint64_t ambient_tick = 0;
+        if (!ReadLegacyAmbientTick(metadata, ambient_tick, error)) {
+            AddError(errors, error);
+            return false;
+        }
         if (water_sim_cursor)
             *water_sim_cursor = cursor;
+        if (legacy_ambient_tick)
+            *legacy_ambient_tick = ambient_tick;
         if (render_calendar)
             *render_calendar = rendering;
         requires_active_regions = requires_active_regions || metadata.contains("simulationTick") ||
