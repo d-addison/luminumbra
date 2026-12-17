@@ -524,6 +524,8 @@ TEST(PlayerBodyContinuation, Paths) {
         state.tick = 0;
         state.stamina = 10000;
         state.position_mm[1] = 0;
+        // Traversal entry respects facing; the ledges below sit on negative Z.
+        state.yaw = kYawUnitsPerTurn / 2;
         state.modules.push_back({51, 1, std::vector<std::uint8_t>(kTraversalBytes)});
         const bool ladder = path == Traversal::Ladder;
         const int height = path == Traversal::Vault || ladder ? 400 : 1200;
