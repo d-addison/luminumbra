@@ -750,7 +750,7 @@ void GBufferPass::init_geometry_shader(const std::filesystem::path& root_path) {
     if (m_geometry_ladder_shader->IsValid()) {
         if (const ExpectedLayout* layout = FindPassExpectedLayout("gbuffer_geometry");
             layout && !m_geometry_ladder_shader->ValidateLayout(*layout)) {
-            m_geometry_ladder_uniforms.Cache(0);
+            m_geometry_ladder_uniforms.Cache(nullptr);
             m_geometry_ladder_shader.reset();
         }
     }
@@ -758,7 +758,7 @@ void GBufferPass::init_geometry_shader(const std::filesystem::path& root_path) {
     if (m_geometry_shader && m_geometry_shader->IsValid()) {
         if (const ExpectedLayout* layout = FindPassExpectedLayout("gbuffer_geometry");
             layout && !m_geometry_shader->ValidateLayout(*layout)) {
-            m_geometry_far_uniforms.Cache(0);
+            m_geometry_far_uniforms.Cache(nullptr);
             m_geometry_shader.reset();
         }
     }
@@ -779,7 +779,7 @@ void GBufferPass::init_instanced_static_mesh(const std::filesystem::path& root_p
     if (m_instanced_static_mesh_ladder_shader->IsValid()) {
         if (const ExpectedLayout* layout = FindPassExpectedLayout("gbuffer_static");
             layout && !m_instanced_static_mesh_ladder_shader->ValidateLayout(*layout)) {
-            m_static_ladder_uniforms.Cache(0);
+            m_static_ladder_uniforms.Cache(nullptr);
             m_instanced_static_mesh_ladder_shader.reset();
         }
     }
@@ -787,7 +787,7 @@ void GBufferPass::init_instanced_static_mesh(const std::filesystem::path& root_p
     if (m_instanced_static_mesh_shader && m_instanced_static_mesh_shader->IsValid()) {
         if (const ExpectedLayout* layout = FindPassExpectedLayout("gbuffer_static");
             layout && !m_instanced_static_mesh_shader->ValidateLayout(*layout)) {
-            m_static_far_uniforms.Cache(0);
+            m_static_far_uniforms.Cache(nullptr);
             m_instanced_static_mesh_shader.reset();
         }
     }
@@ -826,7 +826,7 @@ void GBufferPass::init_skinned_mesh(const std::filesystem::path& root_path, bool
     if (m_skinned_mesh_ladder_shader->IsValid()) {
         if (const ExpectedLayout* layout = FindPassExpectedLayout("gbuffer_skinned");
             layout && !m_skinned_mesh_ladder_shader->ValidateLayout(*layout)) {
-            m_skinned_ladder_uniforms.Cache(0);
+            m_skinned_ladder_uniforms.Cache(nullptr);
             m_skinned_mesh_ladder_shader.reset();
         }
     }
@@ -834,7 +834,7 @@ void GBufferPass::init_skinned_mesh(const std::filesystem::path& root_path, bool
     if (m_skinned_mesh_shader && m_skinned_mesh_shader->IsValid()) {
         if (const ExpectedLayout* layout = FindPassExpectedLayout("gbuffer_skinned");
             layout && !m_skinned_mesh_shader->ValidateLayout(*layout)) {
-            m_skinned_far_uniforms.Cache(0);
+            m_skinned_far_uniforms.Cache(nullptr);
             m_skinned_mesh_shader.reset();
         }
     }
@@ -867,14 +867,15 @@ void GBufferPass::destroy_skinned_mesh() {
 void GBufferPass::reset_shaders() {
     m_bodyCaster = nullptr;
     m_bodyShader.reset();
+    m_static_glass = {};
     m_authored_pass.reset();
     // Detach the generation observers before destroying their Shader owners.
-    m_geometry_far_uniforms.Cache(0);
-    m_static_far_uniforms.Cache(0);
-    m_skinned_far_uniforms.Cache(0);
-    m_geometry_ladder_uniforms.Cache(0);
-    m_static_ladder_uniforms.Cache(0);
-    m_skinned_ladder_uniforms.Cache(0);
+    m_geometry_far_uniforms.Cache(nullptr);
+    m_static_far_uniforms.Cache(nullptr);
+    m_skinned_far_uniforms.Cache(nullptr);
+    m_geometry_ladder_uniforms.Cache(nullptr);
+    m_static_ladder_uniforms.Cache(nullptr);
+    m_skinned_ladder_uniforms.Cache(nullptr);
     m_geometry_shader.reset();
     m_instanced_static_mesh_shader.reset();
     m_tree_impostor_shader.reset();
@@ -929,6 +930,8 @@ GBufferDrawStats GBufferPass::execute(const RenderContext& ctx,
             }
         };
     ReplayRollback rollback(std::move(restore));
+    // Only publish glass for a successfully prepared, visible authored layer.
+    m_static_glass = {};
     GBufferDrawStats stats;
     // Direct pass hosts need not populate ctx.registry. Never let a missing
     // or retired offscreen target fall through to a window draw.
@@ -1015,6 +1018,7 @@ GBufferDrawStats GBufferPass::execute(const RenderContext& ctx,
             const auto authored_caller = Rhi::authored_caller(m_gbuffer);
             const auto authored_stats = m_authored_pass->Render(
                 *input.authored_view, input.authored_draws, m_gbuffer, false, &authored_caller);
+            m_static_glass = authored_stats.glass;
             stats.authored_draws += authored_stats.draws;
             stats.authored_indices += authored_stats.indices;
         }

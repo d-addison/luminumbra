@@ -361,7 +361,9 @@ class WaterPreparationContract(unittest.TestCase):
         plan = pipeline.split("Rendering::RenderGraphPlan RenderPipeline::plan_frame_passes() const {", 1)[1].split(
             "void RenderPipeline::execute_stage_opaque_snapshot(", 1)[0]
         self.assertIn("facts.water_has_draws = !m_frame_water_input.draw_items.empty();", plan)
-        self.assertIn("facts.glass_has_work = !m_glass_pane_items.empty() && m_glass_quad_vao != 0;", plan)
+        # Static kit glass meshes also schedule the OIT stages, with or without pane quads.
+        self.assertIn("facts.glass_has_work = (!m_glass_pane_items.empty() && m_glass_quad_vao != 0) || "
+                      "m_gbuffer_pass->static_glass();", plan)
         self.assertIn("facts.glass_can_resolve = m_screen_quad_vao != 0 && "
                       "!(resolve_shader && !resolve_shader->IsValid());", plan)
         self.assertIn("facts.glass_capture_active = GBufferDiagnosticCapture::Current() != nullptr;", plan)
