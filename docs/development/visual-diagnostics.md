@@ -1453,6 +1453,33 @@ before `5ac9691c3e` rejected 324 of 360 in-view points. Per-frame planes
 rejected zero. Both frame-health triangle and border tests passed. This
 measures plane errors independently of chunk bounds and the private camera.
 
+#### Midnight showcase
+
+Capture the grove, sunset vista and moon as three clear midnight stills on the
+default preset. The command creates a fresh directory for each camera's frames
+and saves, writes a critique JSON per view and assembles the GIF only if all
+three views pass their strict pixel checks.
+
+```bash
+out=$(mktemp -d)
+python3 -I -B tools/timelapse.py "$out/views" --midnight-showcase build/release/bin/luminumbra_client_app \
+  --fps 1 -o "$out/midnight.gif"
+```
+
+Use `--timelapse-moon` for the moon alone. It defaults to solar time 0.5,
+clear weather with zero cloud cover and full illumination. Set `LUMIN_MOON=1`
+to override any local phase setting. The camera follows the seasonal moon
+direction with the disc centred horizontally one third down the image.
+`--timelapse-tod` and a positive `--timelapse-daystep` can track it across
+midnight. Each tagged frame must show the disc.
+
+`tools/timelapse_critique.py analyze FRAMES_DIR --strict` checks frames tagged
+with `render_settings.timelapse_camera` set to `moon` using the recorded camera
+and sun direction. The frame report includes `moon_disc_pixels`. An absent
+or offscreen disc raises `MOON_DISC_MISSING`. Grove and vista frames have
+no disc requirement. Use the offline critique for a single still because the
+native sequence verdict also requires a twilight passage.
+
 #### Native recapture for pixel defects
 
 From the checkout on a native graphics host, use the version-stamped client,

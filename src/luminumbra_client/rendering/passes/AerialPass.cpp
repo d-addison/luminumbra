@@ -3,6 +3,7 @@
 #include "rendering/rhi/GraphicsDevice.h"
 
 #include "../PassShaderLayouts.h"
+#include "../WeatherOverlayModel.h"
 #include "rendering/Camera.h"
 #include "rendering/Shader.h"
 
@@ -51,6 +52,10 @@ void AerialPass::execute(const RenderContext& ctx) {
                                                  camera.GetNearPlane(),
                                                  camera.GetFarPlane());
     const float sun_up = glm::dot(ctx.sun.direction, glm::vec3(0.0f, -1.0f, 0.0f));
+    const auto weather =
+        ResolveWeatherOverlayState(ctx.weather_state ? *ctx.weather_state : WeatherRenderState{},
+                                   ctx.weather_type,
+                                   ctx.weather_intensity);
     const bool froxel_on = m_volumetric_quality > 0 && m_froxel_integrated_texture;
     // The projection probe runs with unbound LUTs. The volume is unbound
     // explicitly in analytic mode, even after a frame with volumetrics.
@@ -77,6 +82,7 @@ void AerialPass::execute(const RenderContext& ctx) {
         {"u_aerialMaxDistance", ctx.aerial_max_distance},
         {"u_inscatterStrength", ctx.inscatter_strength},
         {"u_atmosphereWarmth", ctx.atmosphere_warmth},
+        {"u_stormIntensity", weather.storm_intensity},
         {"u_volumetricMode", froxel_on ? 1 : 0},
     };
     (void)Rhi::current_device().graphics().draw_fullscreen({

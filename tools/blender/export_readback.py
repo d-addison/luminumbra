@@ -9,6 +9,27 @@ from authoring.service.luminumbra_author.contracts import canonical, digest, par
 from validate_glb import GlbError, Validator, parse_glb_bytes
 
 
+# Producer sockets are named socket_<name> or, in the parts library, socket/<asset>/<name>.
+SOCKET_PREFIXES = ("socket_", "socket/")
+
+
+def is_socket(name):
+    return name.lower().startswith(SOCKET_PREFIXES)
+
+
+def lod_skin(skin, level):
+    """Narrow a receipt skin to one LOD's weights digest, the form a single GLB readback yields.
+
+    The receipt carries one weights digest per LOD output, in increasing LOD order, because
+    decimated LODs have different vertices and weights. Joint count and max influences are shared.
+    """
+    if not skin:
+        return skin
+    digests = skin["weights_sha256"]
+    one = digests[level] if type(level) is int and 0 <= level < len(digests) else None
+    return {**skin, "weights_sha256": one}
+
+
 def _index(index, rows, label):
     if type(index) is not int or not 0 <= index < len(rows):
         raise GlbError(f"invalid {label} index {index}")
@@ -42,7 +63,7 @@ def _nodes(document):
 
     sockets, frames = [], []
     for i, node in enumerate(nodes):
-        if node["name"].lower().startswith("socket_"):
+        if is_socket(node["name"]):
             chain = ancestors(i)
             sockets.append({"name": node["name"], "parent": chain[0]["name"] if chain else None,
                             "translation": node["translation"], "rotation": node["rotation"]})
@@ -117,8 +138,8 @@ def readback(path: Path, data: bytes) -> tuple[dict, dict]:
         first = validator.findings[0]
         raise GlbError(f"{first['rule_id']}: {first['message']}")
     nodes, sockets, frames, parents = _nodes(document)
-    materials = document.get("materials", [])
-    bindings = {"sockets": frames, "materials": []}
+    summary, materials = mesh_summary(validator)
+    bindings = {"sockets": frames, "materials": materials}
     if document.get("skins"):
         skin = document["skins"][0]
         inverse = skin.get("inverseBindMatrices")
@@ -128,19 +149,27 @@ def readback(path: Path, data: bytes) -> tuple[dict, dict]:
             "inverse_bind_sha256": (digest(canonical(validator.read_accessor(inverse)))
                                     if inverse is not None else None),
         }
+    return {"nodes": nodes, "sockets": sockets, **summary}, bindings
+
+
+def mesh_summary(validator: Validator, *, instances=None) -> tuple[dict, list]:
+    """Decode shared receipt fields independently of the transform convention."""
+    document = validator.document
+    materials = document.get("materials", [])
+    bindings = []
     triangles = 0
-    for _, _, primitive in validator.mesh_primitives:
+    for mesh, _, primitive in validator.mesh_primitives:
         material = None
         if "material" in primitive:
             material = materials[_index(primitive["material"], materials, "material")]["name"]
-        bindings["materials"].append(material)
+        bindings.append(material)
         count = len(validator.read_accessor(primitive["indices"]))
         if count == 0 or count % 3:
             raise GlbError("expected a positive multiple of three indices")
-        triangles += count // 3
+        triangles += (count // 3) * (1 if instances is None else instances[mesh])
     names = [m["name"] for m in materials]
-    if set(names) != set(bindings["materials"]) - {None}:
+    if set(names) != set(bindings) - {None}:
         raise GlbError("materials: unbound material")
     clips = [_clip(validator, animation) for animation in document.get("animations", [])]
-    return {"nodes": nodes, "sockets": sockets, "materials": names,
-            "triangles": triangles, "skin": _skin(validator), "clips": clips or None}, bindings
+    return {"materials": names, "triangles": triangles,
+            "skin": _skin(validator), "clips": clips or None}, bindings

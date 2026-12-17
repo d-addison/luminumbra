@@ -7,6 +7,32 @@
 
 namespace Luminumbra::Rendering {
 
+std::optional<FoliageScatterInput> FoliageScatterColumn(const Systems::SHIELD_WorldSystem& world,
+                                                        const glm::ivec3& coords) {
+    static_assert(CHUNK_SIZE_X == CHUNK_SIZE_Z);
+    FoliageScatterInput column;
+    column.chunk_xz = {coords.x, coords.z};
+    column.extent_m = static_cast<float>(CHUNK_SIZE_X);
+    column.origin = {static_cast<float>(coords.x * CHUNK_SIZE_X),
+                     0,
+                     static_cast<float>(coords.z * CHUNK_SIZE_Z)};
+    const float center_x = column.origin.x + .5f * column.extent_m;
+    const float center_z = column.origin.z + .5f * column.extent_m;
+    const float height = world.GetTerrainHeightAt(center_x, center_z);
+    const float bottom = static_cast<float>(coords.y * CHUNK_SIZE_Y);
+    if (height < bottom || height >= bottom + CHUNK_SIZE_Y)
+        return std::nullopt;
+    column.biome_id = world.BiomeIdAt(center_x, center_z);
+    if (world.biomes_enabled()) {
+        column.sample_density([&](float x, float z) {
+            return world.biome_table().vegetation_for(world.BiomeIdAt(x, z)).density;
+        });
+    } else {
+        column.density = .3f;
+    }
+    return column;
+}
+
 FoliagePass::SurfaceSample FoliageSurfaceQuery(void* ctx, float world_x, float world_z) {
     FoliagePass::SurfaceSample s;
     auto* fctx = static_cast<FoliageScatterContext*>(ctx);

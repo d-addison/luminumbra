@@ -472,6 +472,12 @@ float starRandom(uint seed) {
     return float(seed >> 8u) * (1.0 / 16777216.0);
 }
 
+// Keep the twilight sky through -18 degrees. As the sun sinks to -20,
+// spread the moonlit column and compensate stars seen through it.
+float deepNightWeight() {
+    return smoothstep(0.31, 0.333, -u_sunCosZenith);
+}
+
 // A 3D field avoids projection seams and axis-aligned noise peaks. Intersecting
 // each spherical spot with the view sphere gives a round, soft stellar disc.
 vec3 renderStars(vec3 viewDir, float nightIntensity) {
@@ -488,7 +494,13 @@ vec3 renderStars(vec3 viewDir, float nightIntensity) {
     vec3 starColor = vec3(0.9, 0.9, 1.0);
     float totalStars = radial * smoothstep(0.94, 1.0, brightness) * twinkle
                        * nightIntensity * horizonFade;
-    return starColor * totalStars;
+    // Recover contrast lost against diffuse moonlight in the half-resolution
+    // dome. Taper the boost to zero at half radiance so already bright cores
+    // stay below the speck budget. Keep the same radial support and zenith.
+    float column = 1.0 - smoothstep(0.10, 0.45, viewDir.y);
+    float faint = max(0.0, 1.0 - 2.0 * totalStars);
+    float contrast = 1.0 + 2.0 * faint * faint * u_moonSkyLight * deepNightWeight() * column;
+    return starColor * totalStars * contrast;
 }
 
 // Aurora effect for magical atmosphere. : aurora is a
@@ -541,7 +553,11 @@ vec3 renderAurora(vec3 viewDir, float dayFactor) {
     // exactly seven sheets. This keeps the wrap continuous (issue 1536) with one
     // evaluation per noise term instead of cross-fading duplicate evaluations.
     float meander = fbmPeriodicX(vec2(azu * 6.0, t * 1.3), 4, 6.0) - 0.5;
-    float curtainCoord = azu * 7.0 + meander * 2.2 + t * 0.35;    // sheets per dome
+    // Bend each sheet with altitude. Three complete azimuth cycles keep the
+    // bend and its slope continuous where the dome wraps.
+    float bend = 0.12 * sin(az * 3.0 + height * 11.0 + t * 0.8);
+    float curtainCoord = azu * 7.0 + meander * 2.2 + t * 0.35
+                       + bend * smoothstep(0.5, 1.0, nightEnvelope);
 
     // RIDGE function: fract->triangular gives evenly-ish spaced sheets; sharpen
     // into narrow bright filaments (the curtain seen near edge-on). The width is
@@ -636,8 +652,13 @@ vec3 nightSkyFloor(vec3 viewDir) {
     // angles leaves the horizon floor intact, then the scattering column thins
     // toward the zenith. Keep this azimuth-independent so a low moon cannot
     // light up one side of the horizon. Twilight replaces it as the sun rises.
-    float scattering = smoothstep(0.012, 0.065, viewDir.y)
-                     * (1.0 - smoothstep(0.12, 0.45, viewDir.y));
+    float twilightColumn = smoothstep(0.012, 0.065, viewDir.y)
+                         * (1.0 - smoothstep(0.12, 0.45, viewDir.y));
+    // A wider rise meeting the falloff directly removes the flat shelf. Keep
+    // the mean radiance over the low grove view and the last sky row stable.
+    float nightColumn = smoothstep(0.005, 0.085, viewDir.y)
+                      * (1.0 - smoothstep(0.085, 0.45, viewDir.y));
+    float scattering = mix(twilightColumn, nightColumn, deepNightWeight());
     vec3 moonlight = vec3(0.048, 0.0624, 0.1104) * u_moonSkyLight;
     return base * u_nightSkyGain + moonlight * scattering * (1.0 - u_skyTwilight);
 }
