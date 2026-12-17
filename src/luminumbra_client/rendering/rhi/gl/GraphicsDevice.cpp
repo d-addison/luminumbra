@@ -2,6 +2,7 @@
 #include "../../AttributedGl.h"
 #include "../../FarWorldReplay.h"
 #include "../../RenderContext.h"
+#include "../GBufferDraw.h"
 #include "../Program.h"
 #include "../SceneDraw.h"
 #include "../ShadowDraw.h"
@@ -556,6 +557,15 @@ private:
                 command.resources, declared_layout(command.program), command.textures, bindings))
             return {};
         return Gl::draw_water(command, std::span(bindings).first(command.textures.size()));
+    }
+    bool begin_gbuffer(const GBufferBegin& command) override {
+        return Gl::begin_gbuffer(command);
+    }
+    bool bind_gbuffer(const GBufferProgram& command) override {
+        return Gl::bind_gbuffer(command);
+    }
+    bool draw_skinned(const SkinnedDraw& command) override {
+        return Gl::draw_skinned(command);
     }
     bool draw_glass(const GlassAccum& command) override {
         return Gl::draw_glass(command);

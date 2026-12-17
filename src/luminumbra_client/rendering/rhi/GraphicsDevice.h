@@ -146,6 +146,9 @@ struct ShadowDraw;
 struct WaterDraw;
 struct WaterResult;
 struct StaticBatch;
+struct GBufferBegin;
+struct GBufferProgram;
+struct SkinnedDraw;
 struct GlassAccum;
 struct GlassResolve;
 
@@ -167,6 +170,9 @@ public:
     [[nodiscard]] virtual bool draw_static(const StaticBatch& batch) = 0;
     [[nodiscard]] virtual bool draw_scene(const SceneDraw& draw) = 0;
     [[nodiscard]] virtual WaterResult draw_water(const WaterDraw& draw) = 0;
+    [[nodiscard]] virtual bool begin_gbuffer(const GBufferBegin&) = 0;
+    [[nodiscard]] virtual bool bind_gbuffer(const GBufferProgram&) = 0;
+    [[nodiscard]] virtual bool draw_skinned(const SkinnedDraw&) = 0;
     [[nodiscard]] virtual bool draw_glass(const GlassAccum& draw) = 0;
     [[nodiscard]] virtual bool resolve_glass(const GlassResolve& draw) = 0;
 };
