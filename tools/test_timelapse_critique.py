@@ -1117,8 +1117,10 @@ class MoonCameraTests(unittest.TestCase):
         self.assertEqual(tc.analyze_frame(sky, m)["flags"], [])
 
     def test_midnight_showcase_captures_and_checks_all_three_views(self):
-        def capture(command, *, env, check):
+        def capture(command, *, env, check, stdout, stderr):
             self.assertTrue(check)
+            self.assertEqual(stderr, timelapse.subprocess.STDOUT)
+            stdout.write("Far world: requested=ladder effective=ladder refusal=None\n")
             self.assertEqual(env["LUMIN_MOON"], "1")
             for flag in ("--hidden-window", "--no-audio", "--no-ui"):
                 self.assertIn(flag, command)

@@ -11,6 +11,7 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import timelapse
 import timelapse_critique as tc
 
 IDENTITY_FIELDS = ('simulation_tick', 'sun_elevation_degrees', 'mean_display_luma', 'moon_illumination')
@@ -43,6 +44,27 @@ class CaptureVerdictTests(unittest.TestCase):
                            frame_records=[record(), record(3600)], checks=[
                                dict(id=identifier, status='pass')
                                for identifier in tc.MANDATORY_CHECKS['timelapse']])
+
+    def test_showcase_refuses_a_ladder_fallback_in_any_view(self):
+        def capture(command, **options):
+            if "stdout" not in options:
+                return
+            self.assertEqual(options["stderr"], timelapse.subprocess.STDOUT)
+            log = options["stdout"]
+            log.write("Far world: requested=legacy effective=legacy refusal=None\n")
+            log.write("SLOWFRAME far_requested=ladder far_effective=pending\n")
+            if "--timelapse-vista" in command:
+                log.write(fallback + "\n")
+            log.write("Far world: requested=ladder effective=ladder refusal=None\n")
+
+        report = dict(n_frames=1, frames=[dict(moon_disc_pixels=1)], flags=[])
+        for label, fallback in (
+                ("transition", "[info] Far world: requested=ladder effective=legacy refusal=WaterUnavailable"),
+                ("slow", "SLOWFRAME far_requested=ladder far_effective=legacy far_refusal=WaterUnavailable")):
+            with self.subTest(label=label), patch.object(timelapse.subprocess, "run", side_effect=capture), \
+                    patch.object(tc, "load_pairs"), patch.object(tc, "analyze_frames", return_value=report):
+                with self.assertRaisesRegex(ValueError, "vista.*WaterUnavailable"):
+                    timelapse.capture_midnight_showcase(self.root / label, "capture-stub")
 
     def run_capture(self, native, strict=True, frames=None):
         self.verdict.write_text(json.dumps(native), encoding='utf-8')

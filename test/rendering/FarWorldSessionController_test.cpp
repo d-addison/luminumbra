@@ -12,6 +12,7 @@
 #include "luminumbra_client/app/RenderMeasurement.h"
 #include "luminumbra_client/rendering/FarWorldHandoffDiagnostics.h"
 #include "luminumbra_client/rendering/FarWorldSessionController.h"
+#include "luminumbra_client/world/WorldPresentation.h"
 #include "luminumbra_common/persistence/SaveTransaction.h"
 #include "luminumbra_common/systems/RegionalWater.h"
 #include "world/FarLodStore.h"
@@ -211,6 +212,8 @@ protected:
         ASSERT_EQ(controller.phase(), Controller::Phase::Waiting);
         ASSERT_NO_FATAL_FAILURE(FinishBuild());
     }
+    void BindSession(Luminumbra::world::GameSession& session,
+                     const luminumbra::core::SystemConfig& config);
     void BindBudgetWorld(const TestSupport::HeadlessRoot& saved,
                          Luminumbra::world::GameSession& session,
                          const nlohmann::json& reference);
@@ -913,14 +916,6 @@ void FarWorldSessionController::BindBudgetWorld(const TestSupport::HeadlessRoot&
                                                 const nlohmann::json& reference) {
     const auto source = std::filesystem::path(LUMINUMBRA_SOURCE_ROOT);
     const auto config = luminumbra::core::SystemConfig::LoadFromRuntimeRoot(source);
-    const auto requested =
-        RequestedFarWorldMode(config.enabled(luminumbra::core::SysKey::RenderFarWorldLadder));
-    ASSERT_EQ(requested, FarWorldMode::Ladder);
-    const auto caves = ResolveFarWorldCaveField(
-        config.param(luminumbra::core::SysParam::FarWorldCaveField, kDefaultFarWorldCaveFieldCode));
-    ASSERT_TRUE(caves.has_value());
-    if (!caves.has_value())
-        return;
     const auto preset = reference.at("preset").get<std::string>();
     if (preset != "default") {
         const auto path = std::filesystem::path("worlds/atlas/presets") / (preset + ".json");
@@ -932,6 +927,19 @@ void FarWorldSessionController::BindBudgetWorld(const TestSupport::HeadlessRoot&
     const auto& system = *session.GetWorldSystem();
     ASSERT_EQ(std::to_string(ComputeTerrainParamsHash(system.get_params(), system.get_seed())),
               reference.at("content_identity").get<std::string>());
+    BindSession(session, config);
+}
+
+void FarWorldSessionController::BindSession(Luminumbra::world::GameSession& session,
+                                            const luminumbra::core::SystemConfig& config) {
+    const auto requested =
+        RequestedFarWorldMode(config.enabled(luminumbra::core::SysKey::RenderFarWorldLadder));
+    ASSERT_EQ(requested, FarWorldMode::Ladder);
+    const auto caves = ResolveFarWorldCaveField(
+        config.param(luminumbra::core::SysParam::FarWorldCaveField, kDefaultFarWorldCaveFieldCode));
+    if (!caves.has_value())
+        FAIL() << "Default cave policy is missing";
+    const auto& system = *session.GetWorldSystem();
     const int resolution = system.debug_water_sim_resolution();
     const auto numeric = FarVolumeNumericProfile::RawFloat;
     policy = {
@@ -960,8 +968,10 @@ void FarWorldSessionController::AdmitBudgetTiles(Luminumbra::world::GameSession&
         EXPECT_LE(work, limits.warmup_operations_per_pump);
         used_warmup_slice = used_warmup_slice || work > limits.operations_per_pump;
         ASSERT_NE(phase, Controller::Phase::Refused)
-            << "frame " << frame << " source " << int(controller.failure().source) << " capture "
-            << int(controller.failure().capture) << " refusal "
+            << "frame " << frame << " source_error=" << int(controller.failure().source)
+            << " capture_error=" << int(controller.failure().capture) << " far_effective="
+            << FarWorldModeName(renderer.Selection(FarWorldPurpose::World).effective)
+            << " far_refusal="
             << FarWorldRefusalName(renderer.Selection(FarWorldPurpose::World).refusal);
         if (phase == Controller::Phase::Waiting)
             break;
@@ -1071,6 +1081,54 @@ void CheckReceiptSamples(const std::string& line, std::string_view field, std::u
     const auto samples = std::stoull(line.substr(offset + field.size()));
     EXPECT_GT(samples, 0u);
     EXPECT_LE(samples, bound) << line;
+}
+
+TEST_F(FarWorldSessionController, FreshDefaultWorldAdmitsLadderWithCaptureWater) {
+    TestSupport::HeadlessRoot saved;
+    Luminumbra::world::GameSession session;
+    const auto config = luminumbra::core::SystemConfig::LoadFromRuntimeRoot(LUMINUMBRA_SOURCE_ROOT);
+    session.ApplySystemConfig(config);
+    session.SetRootPath(saved.root_string());
+    session.SetJobSystem(&jobs);
+    ASSERT_TRUE(session.CreateWorld("Automated Test World", "424242", "default"));
+    ASSERT_TRUE(session.LoadWorldState());
+    auto& system = *session.GetWorldSystem();
+    const auto spawn = session.GetMetadata().spawnPoint;
+    system.debug_set_streaming_radius_cap(1);
+    ASSERT_TRUE(session.PrepareInitialSimulation(0, 0));
+    ASSERT_TRUE(system.PrepareInitialWaterPresentationNear(spawn, 0));
+
+    limits = FarWorldSessionLimits(limits.capture.clock.now, this);
+    ASSERT_NO_FATAL_FAILURE(BindSession(session, config));
+
+    // Timelapse waits with simulation held. The stacked spawn chunks share one
+    // water column and must remain unambiguous even on a repeated preparation.
+    ASSERT_TRUE(system.PrepareInitialWaterPresentationNear(
+        spawn, 0, Client::InitializeTimelapseWater(false, session.ActiveRegionsEnabled())));
+    system.sync_water_authority();
+    // Keep the real coarse fallback covering spawn. One tile exercises source,
+    // planning, admission and upload without building the entire horizon.
+    std::vector<FarTileKey> wanted;
+    ASSERT_EQ(ComputeFarWantedSet(spawn.x, spawn.z, wanted), FarWantedError::None);
+    const auto tile = std::ranges::find_if(wanted, [&](const auto& key) {
+        return key.tier == kFarTierCount && FarTileNearestDistance(key, spawn.x, spawn.z) == 0;
+    });
+    ASSERT_NE(tile, wanted.end());
+    ASSERT_NO_FATAL_FAILURE(
+        AdmitBudgetTiles(session, std::array{*tile}, Client::kWorldPresentationFrameDeadline));
+    const auto binding = session.AcquireFarWorldCaptureBinding();
+    ASSERT_TRUE(binding.current());
+    const auto* capture = binding.producer->capture();
+    ASSERT_NE(capture, nullptr);
+    ASSERT_NE(capture->committed.membership, Save::AuthorityMembership::Unavailable);
+    ASSERT_NO_FATAL_FAILURE(FinishBuild());
+    ASSERT_NO_FATAL_FAILURE(AdvanceAndCapture());
+    ASSERT_LE(frame, Client::kWorldPresentationFrameDeadline);
+    const auto& snapshot = renderer.Diagnostic();
+    EXPECT_TRUE(snapshot.ladder_water_available);
+    EXPECT_TRUE(FarWorldReportState(snapshot).coverage_settled);
+    EXPECT_EQ(snapshot.serving_committed_generation, capture->committed.generation);
+    controller.Cancel();
 }
 
 TEST_F(FarWorldSessionController, DefaultPresetAdmitsLadderWithinQualificationWarmup) {
