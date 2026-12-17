@@ -1,4 +1,5 @@
 #include "WorldPersistenceRoundtrip.h"
+#include "../body/BodyContinuation.h"
 #include "../systems/PhysicsSystem.h"
 #include "../world/WorldClock.h"
 #include "AuthorityContributor.h"
@@ -6,6 +7,7 @@
 #include "SavedInputLimits.h"
 #include "SavedJsonAdmission.h"
 #include "WorldSaveEncoding.h"
+#include <set>
 
 #include "../HashCheckpoint.h"
 #include "../core/Log.h"
@@ -83,8 +85,8 @@ std::string OwnerPayload(std::span<const std::uint8_t> bytes) {
     return Base64Encode(
         std::string_view(reinterpret_cast<const char*>(bytes.data()), bytes.size()));
 }
-bool ReadOwnerPayload(const nlohmann::json& value,
-                      std::span<std::uint8_t> output,
+bool OwnerPayloadSize(const nlohmann::json& value,
+                      std::size_t capacity,
                       std::size_t& size,
                       std::size_t& aggregate) {
     if (!value.is_string()) {
@@ -93,20 +95,32 @@ bool ReadOwnerPayload(const nlohmann::json& value,
     const auto& text = value.get_ref<const std::string&>();
     // Every payload is at most 64 KiB plus the 40-byte avatar header. Admit
     // encoded and decoded lengths before the base64 decoder allocates storage.
-    if (text.empty() || text.size() % 4 != 0 || text.size() > (output.size() + 2) / 3 * 4) {
+    if (text.empty() || text.size() % 4 != 0 || text.size() > (capacity + 2) / 3 * 4) {
         return false;
     }
     const std::size_t padding =
         (text.back() == '=' ? 1u : 0u) + (text[text.size() - 2] == '=' ? 1u : 0u);
     size = text.size() / 4 * 3 - padding;
-    if (size > output.size() || size > kOwnerContinuationPayloadBytes - aggregate) {
+    if (size > capacity || aggregate > kOwnerContinuationPayloadBytes ||
+        size > kOwnerContinuationPayloadBytes - aggregate)
         return false;
-    }
-    const auto decoded = Base64Decode(text, size);
+    aggregate += size;
+    return true;
+}
+
+constexpr auto kColumnBytes =
+    Systems::PhysicsSystem::SimulationTerrainState::Column{}.heights.size() * sizeof(float);
+
+bool ReadOwnerPayload(const nlohmann::json& value,
+                      std::span<std::uint8_t> output,
+                      std::size_t& size,
+                      std::size_t& aggregate) {
+    if (!OwnerPayloadSize(value, output.size(), size, aggregate))
+        return false;
+    const auto decoded = Base64Decode(value.get_ref<const std::string&>(), size);
     for (std::size_t i = 0; i < size; ++i) {
         output[i] = static_cast<std::uint8_t>(static_cast<unsigned char>(decoded[i]));
     }
-    aggregate += size;
     return true;
 }
 template<class State>
@@ -298,12 +312,19 @@ bool ValidOwnerContinuation(const OwnerContinuation& record) {
             return false;
         }
     }
+    if (!record.FitsPayloadBudget())
+        return false;
+    World::ControllerDescriptor player;
+    luminumbra::body::BodyContinuation local;
     if (record.player &&
         (record.player->owner_id != 0 || !ValidOwnerAnchor(record.player->anchor) ||
-         !World::ValidatePhysicsOwner(record.player->state) ||
-         OwnerWord(record.player->state, 4) != 2)) {
+         !World::DescribeController(record.player->state, player, &local) || player.kind != 2 ||
+         (player.biped &&
+          (record.version != 2 || record.avatars.size() >= luminumbra::body::kViewOwnerBudget ||
+           local.state.tick != record.simulation_tick ||
+           AnchorBits(record.player->anchor) !=
+               AnchorBits(World::ProjectBodyAvatar(0, local.state).position)))))
         return false;
-    }
     // Jolt's 10240-slot pool includes terrain, dynamic owners and frozen capsules.
     std::array<bool, 10240> occupied{};
     const auto claim = [&occupied](std::uint32_t id) {
@@ -333,13 +354,24 @@ bool ValidOwnerContinuation(const OwnerContinuation& record) {
         }
     }
     std::array<bool, 10240> frozen_claimed{};
+    std::set<std::uint64_t> body_ids;
+    if (player.biped)
+        body_ids.insert(local.state.key.id);
     for (std::size_t i = 0; i < record.avatars.size(); ++i) {
         const auto& avatar = record.avatars[i];
         if (avatar.avatar.player_id != i || !ValidOwnerAnchor(avatar.avatar.position) ||
             !World::ValidateAvatarOwner(avatar)) {
             return false;
         }
-        const auto id = OwnerWord(avatar.physics, 20);
+        World::ControllerDescriptor descriptor;
+        luminumbra::body::BodyContinuation boundary;
+        if (!World::DescribeController(avatar.physics, descriptor, &boundary) ||
+            descriptor.biped != player.biped ||
+            (descriptor.biped && (boundary.state.tick != record.simulation_tick ||
+                                  boundary.identity != local.identity ||
+                                  !body_ids.insert(boundary.state.key.id).second)))
+            return false;
+        const auto id = descriptor.frozen_body;
         if (id != JPH::BodyID::cInvalidBodyID) {
             const auto body =
                 std::find_if(record.bodies.begin(), record.bodies.end(), [id](const auto& value) {
@@ -372,6 +404,33 @@ bool ValidOwnerContinuation(const OwnerContinuation& record) {
     return true;
 }
 } // namespace
+
+bool OwnerContinuation::FitsPayloadBudget() const {
+    const auto& record = *this;
+    if (avatars.size() > Systems::PhysicsSystem::kMaxRestoredAvatars ||
+        bodies.size() > Systems::PhysicsSystem::kMaxRestoredBodies ||
+        simulation_terrain.columns.size() > Systems::PhysicsSystem::kSimulationColliderBudget)
+        return false;
+    // Charge the entire transaction, including every avatar wrapper, before
+    // constructing any encoded payload. A late player must fit as well.
+    std::size_t aggregate = record.simulation_terrain.columns.size() * kColumnBytes;
+    for (const auto& avatar : record.avatars) {
+        if (avatar.physics.size > World::PhysicsOwnerState::kMaxBytes)
+            return false;
+        aggregate += 40u + avatar.physics.size;
+    }
+    for (const auto& owner : record.bodies) {
+        if (owner.state.size > owner.state.bytes.size())
+            return false;
+        aggregate += owner.state.size;
+    }
+    if (record.player) {
+        if (record.player->state.size > World::PhysicsOwnerState::kMaxBytes)
+            return false;
+        aggregate += record.player->state.size;
+    }
+    return aggregate <= kOwnerContinuationPayloadBytes;
+}
 
 bool EncodeOwnerContinuation(const OwnerContinuation& record, std::string& bytes) {
     if (!ValidOwnerContinuation(record)) {
@@ -542,6 +601,22 @@ bool DecodeOwnerContinuation(const std::string& bytes, OwnerContinuation& record
             !columns.is_array() || columns.size() > simulation_bodies.size()) {
             return false;
         }
+        // Preflight all lengths before decoding even the first 64 KiB owner.
+        std::size_t total = columns.size() * kColumnBytes;
+        std::size_t length = 0;
+        for (const auto& item : avatars)
+            if (!OwnerPayloadSize(item.at("state"), World::kMaxAvatarOwnerBytes, length, total))
+                return false;
+        for (const auto& item : bodies)
+            if (!OwnerPayloadSize(item.at("state"),
+                                  Systems::PhysicsSystem::BodyOwnerState::kMaxBytes,
+                                  length,
+                                  total))
+                return false;
+        if (!json.at("player").is_null() &&
+            !OwnerPayloadSize(
+                json.at("player").at("state"), World::PhysicsOwnerState::kMaxBytes, length, total))
+            return false;
         candidate.slot_count = static_cast<std::uint32_t>(slot_count);
         const auto read_ids = [](const auto& values, auto& output) {
             for (const auto& value : values) {

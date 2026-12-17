@@ -15,6 +15,7 @@ set(CLIENT_INTERNAL_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/app/FrameAudio.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/GameAssets.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/BodyKit.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/app/BodyTuning.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/WorldContentKit.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/UiInputService.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/UiInputRouter.cpp
@@ -63,6 +64,9 @@ set(CLIENT_INTERNAL_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/player/BodyCapture.cpp
     ${CMAKE_CURRENT_LIST_DIR}/player/BodyPredictionHost.cpp
     ${CMAKE_CURRENT_LIST_DIR}/player/BodyView.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/player/BodyFeedback.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/player/LocalBodyHost.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/player/PlayerCommands.cpp
     ${CMAKE_CURRENT_LIST_DIR}/player/PlayerController.cpp
 
     # Rendering

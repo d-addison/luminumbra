@@ -15,6 +15,7 @@ __declspec(dllexport) extern const int AmdPowerXpressRequestHighPerformance = 1;
 
 #include "WorldDressing.h" // background world-dressing placement computation
 #include "app/AuthoringTools.h"
+#include "app/BodyTuning.h"
 #include "app/CaveFlourishes.h"
 #include "app/ClientAppContext.h"
 #include "app/CrashHandler.h"
@@ -4220,9 +4221,11 @@ int main(int argc, char* argv[]) {
                 g_app.capture.timeScale,
                 Developer::FormatKeyChord(developerConsole.Bindings().Get("time.reset")));
         }};
-    widgetServices["player.state"] = {playerAvailable, [&](Developer::DeveloperFrameAdapter&) {
-                                          g_playerController->DrawDebugContents();
-                                      }};
+    BodyTuning bodyTuning;
+    widgetServices["player.state"] =
+        bodyTuning.Widget(playerAvailable, [&](Developer::DeveloperFrameAdapter&) {
+            g_playerController->DrawDebugContents();
+        });
     widgetServices["farm.debug"] = {worldAvailable, [&](Developer::DeveloperFrameAdapter&) {
                                         DrawFarmDiagnosticsContents(g_app);
                                     }};

@@ -1,4 +1,5 @@
 #include "player/BodyBindings.h"
+#include "player/BodyCapture.h"
 #include "player/BodyView.h"
 
 #include "luminumbra_common/animation/RigCompanion.h"
@@ -78,6 +79,51 @@ struct Observer {
     }
 };
 
+// Drive real captured input through the ledger, biped and sweeps on a level floor.
+void Drive(Observer& actor, Luminumbra::Client::BodyCapture& capture, unsigned ticks) {
+    actor.profile.physical.mass_g = 80000;
+    auto& motion = actor.profile.features.front();
+    motion.module = 42;
+    motion.api_major = 1;
+    motion.state_schema = kBipedSchema;
+    motion.state_bytes = kBipedBytes;
+    motion.queries = 8;
+    motion.writes = kWriteRoot | kWritePosture | kWriteGait | kWriteCamera | kWriteCost;
+    actor.rig.viewOrigin = {0, 1650000, 90000};
+    for (const int height : {1800, 1200, 600}) {
+        RigShape capsule;
+        capsule.local.position.y = height * 500;
+        capsule.dimensions = {150000, height * 500 - 150000, 0};
+        actor.rig.stances.push_back({std::to_string(height), {capsule}});
+    }
+    BipedStances stances;
+    ASSERT_EQ(CompileStances(actor.rig, stances), SweepFault::None);
+    BipedModules modules{actor.profile, stances};
+    BodyRegistry registry;
+    actor.state.support.kind = SupportKind::Rigid;
+    ASSERT_TRUE(registry.Add(BodyEntry(actor.state, stances.sets[0])));
+    actor.Wall({0, -500, 0}, {5000, 500, 5000});
+    StepHooks hooks;
+    hooks.candidates =
+        [&](const BodyKey&, const BodyState&, CandidateSet& set, WorkBudget& budget) {
+            return AddCandidate(set, actor.cover.items[0], budget);
+        };
+    hooks.decide_modules = [&](const auto& in, auto& state, auto& decision) {
+        return modules.Decide(in, state, decision);
+    };
+    hooks.posture = [&](const auto& in, auto& state, auto& shapes, const auto& set, auto& budget) {
+        return modules.Posture(in, state, shapes, set, budget);
+    };
+    auto& ledger = registry.entries().front().ledger;
+    for (unsigned t = 1; t <= ticks; ++t) {
+        const auto command = capture.Seal({0, actor.state.key, 0, t, t});
+        ASSERT_EQ(ledger.Admit(command).status, AdmitStatus::Accepted);
+        ASSERT_EQ(StepBodies(registry, t, hooks).status, StepStatus::Published);
+    }
+    actor.state = ledger.state();
+    ASSERT_TRUE(ReadBiped(actor.profile, actor.state, actor.memory));
+}
+
 void CheckPose(const BodyViewFrame& frame) {
     const auto joint = [&](std::size_t index) {
         return glm::vec3(frame.model * glm::make_mat4(frame.palette.data() + index * 16)[3]);
@@ -112,6 +158,96 @@ void CheckPose(const BodyViewFrame& frame) {
                     ++draws;
             const bool hidden = pass == BodyPass::Local && !frame.third_person && i >= 6 && i < 9;
             ASSERT_EQ(draws, hidden ? 0u : 1u) << "index " << i;
+        }
+    }
+}
+
+void CheckHandedness(const char* preset, int yaw, bool third, int side) {
+    SCOPED_TRACE(::testing::Message()
+                 << preset << " yaw " << yaw << " third " << third << " side " << side);
+    Observer actor(preset);
+    actor.state.yaw = yaw * 256;
+    Luminumbra::Client::BodyCapture capture;
+    capture.OnKey(side > 0 ? GLFW_KEY_D : GLFW_KEY_A, GLFW_PRESS);
+    capture.OnKey(side > 0 ? GLFW_KEY_E : GLFW_KEY_Q, GLFW_PRESS);
+    ASSERT_NO_FATAL_FAILURE(Drive(actor, capture, 4));
+    const auto& p = actor.state.position_mm;
+    const Vec3i step{p[0], p[1], p[2]};
+
+    // Milsim forbids a local boom. Observe its actual step and eye through
+    // an allowed third-person camera without relaxing that policy.
+    Observer observer(third && std::string_view(preset) == "milsim" ? "balanced" : preset);
+    observer.input.third_person = observer.input.server_allows_third = third;
+    observer.state.yaw = yaw * 256;
+    const auto neutral = observer.Frame();
+    ASSERT_EQ(neutral->third_person, third);
+    Camera camera;
+    neutral->Apply(camera);
+    const auto vp = camera.GetProjectionMatrix(800, 600) * camera.GetViewMatrix();
+    // Move a point two metres in front of the neutral eye by each measured
+    // displacement. Projecting at the eye itself would divide by zero.
+    const auto project = [&](Vec3i offset) {
+        const auto point = neutral->eye_mm + offset;
+        const auto world = glm::vec3(point.x, point.y, point.z) * .001f + camera.Front * 2.0f;
+        const auto clip = vp * glm::vec4(world, 1.0f);
+        EXPECT_GT(clip.w, 0.0f);
+        return clip.x / clip.w;
+    };
+    observer.state = actor.state;
+    observer.memory = actor.memory;
+    const auto leaned = observer.Frame();
+    ASSERT_EQ(leaned->third_person, third);
+    EXPECT_EQ(leaned->eye_mm, actor.Frame()->eye_mm);
+    const auto eye = leaned->eye_mm - neutral->eye_mm - step;
+    const auto step_x = project(step);
+    const auto eye_x = project(eye);
+    const auto sign = static_cast<float>(side);
+    if (yaw == 0) {
+        const auto key =
+            std::string(preset) + (third ? "_third" : "_first") + (side > 0 ? "_right" : "_left");
+        ::testing::Test::RecordProperty(key, std::to_string(step_x) + "," + std::to_string(eye_x));
+    }
+    EXPECT_NEAR(project({}), 0.0f, .001f);
+    EXPECT_GT(sign * step_x, 0) << "step NDC x " << step_x;
+    EXPECT_GT(sign * eye_x, 0) << "lean NDC x " << eye_x;
+    EXPECT_EQ(leaned->camera_mm - neutral->camera_mm - step, eye);
+    Camera rolled;
+    leaned->Apply(rolled);
+    EXPECT_GT(sign * glm::dot(rolled.Up, camera.Right), 0);
+
+    if (yaw == 0) {
+        observer.Wall({step.x - side * 200, 1650, 0}, {5, 500, 500});
+        const auto peek = observer.Frame();
+        EXPECT_TRUE(peek->retracted);
+        const auto partial = project(peek->eye_mm - neutral->eye_mm - step);
+        EXPECT_GT(sign * partial, 0);
+        EXPECT_LT(sign * partial, sign * eye_x);
+        EXPECT_EQ(peek->camera_mm - leaned->camera_mm, peek->eye_mm - leaned->eye_mm);
+    }
+}
+
+TEST(BipedFeelOracle, ScreenHandedness) {
+    for (const auto* preset : {"balanced", "agile", "milsim"})
+        for (int yaw : {0, 90, 217})
+            for (bool third : {false, true})
+                for (int side : {1, -1})
+                    CheckHandedness(preset, yaw, third, side);
+}
+
+TEST(BipedFeelOracle, LookHandedness) {
+    for (bool free : {false, true}) {
+        for (int side : {1, -1}) {
+            Observer actor;
+            Camera before, after;
+            actor.Frame()->Apply(before);
+            Luminumbra::Client::BodyCapture capture;
+            if (free)
+                capture.OnKey(GLFW_KEY_LEFT_ALT, GLFW_PRESS);
+            capture.OnLook(side * 100, 0);
+            ASSERT_NO_FATAL_FAILURE(Drive(actor, capture, 1));
+            actor.Frame()->Apply(after);
+            EXPECT_EQ(actor.state.yaw == 0, free);
+            EXPECT_GT(static_cast<float>(side) * glm::dot(after.Front, before.Right), 0);
         }
     }
 }
@@ -290,6 +426,7 @@ TEST(BipedFeelOracle, DeviceCommands) {
                 run == Case::Rest || run == Case::Roof || (run == Case::Brake && t > 16) ? 0
                 : run == Case::Reverse && t > 16                                         ? -1
                                                                                          : 1;
+            // The common course starts with positive rig X (screen-left).
             const int lean = run != Case::Lean ? 0 : t <= 4 ? 1 : t <= 12 ? -1 : 0;
             BodyIntentV1 command;
             command.key = {BodyKind::Avatar, 17, 1};
@@ -300,13 +437,13 @@ TEST(BipedFeelOracle, DeviceCommands) {
             client::BodyControlSample keys;
             client::Input::GamepadFrame pad;
             pad.move_y = static_cast<float>(forward);
-            pad.lean = static_cast<float>(lean);
+            pad.lean = static_cast<float>(-lean);
             if (forward)
                 keys.active.set(
                     static_cast<std::size_t>(forward > 0 ? Action::MoveForward : Action::MoveBack));
             if (lean)
                 keys.active.set(
-                    static_cast<std::size_t>(lean > 0 ? Action::LeanRight : Action::LeanLeft));
+                    static_cast<std::size_t>(lean > 0 ? Action::LeanLeft : Action::LeanRight));
             if (run == Case::Sprint) {
                 keys.active.set(static_cast<std::size_t>(Action::Sprint));
                 pad.held.set(static_cast<std::size_t>(Action::Sprint));

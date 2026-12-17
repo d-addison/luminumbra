@@ -51,8 +51,88 @@
 #include "world/SurfaceWorkBudget.h"
 
 namespace Luminumbra::Replay {
+const BodyReplayBoot* BodyBootOf(const world::GameSession& session) {
+    return session.GetRegistry().ctx().find<BodyReplayBoot>();
+}
+
+bool InstallBodyReplay(world::GameSession& session,
+                       const BodyReplayBoot& boot,
+                       bool reverse_storage) {
+    if (session.GetSimulationTickCount() || session.BodyParticipationActive() ||
+        BodyBootOf(session) || session.GetWeatherSchedule() || EncodeBodyBoot(boot).empty() ||
+        boot.identity.rules_revision !=
+            session.EffectiveIdentityValues().EffectiveAuthorityRulesRevision())
+        return false;
+    const auto spawn = session.GetMetadata().spawnPoint;
+    std::array<std::int64_t, 3> origin{};
+    for (int i = 0; i < 3; ++i)
+        if (!body::MetresToMm(
+                spawn[i], body::kSweepWorldRangeMm / 2, origin[static_cast<std::size_t>(i)]))
+            return false;
+    auto members = boot.roster;
+    if (reverse_storage)
+        std::ranges::reverse(members);
+    for (const auto& member : members) {
+        auto entry = detail::SpawnBody(boot, member, origin);
+        if (!session.AddBodyParticipant(std::move(entry))) {
+            for (const auto& added : members)
+                session.RemoveBodyParticipant(added.key);
+            return false;
+        }
+    }
+    session.GetRegistry().ctx().emplace<BodyReplayBoot>(boot);
+    session.GetRegistry().ctx().emplace<BodyReplayWork>();
+    return true;
+}
+
+BodyTickStatus ConsumeBodyTick(world::GameSession& session,
+                               BodyTickRecord& record,
+                               const std::function<bool()>& step,
+                               std::string& error) {
+    const auto* boot = BodyBootOf(session);
+    auto& roster = session.BodyRoster();
+    error = "body roster or tick";
+    if (!boot || !record.tick || record.tick != session.GetSimulationTickCount() + 1)
+        return BodyTickStatus::Refused;
+    auto& work = session.GetRegistry().ctx().get<BodyReplayWork>();
+    if (!work.Begin(*boot, record.tick, record.sources.size()) ||
+        roster.size() != boot->roster.size() || record.sources.size() != roster.size() ||
+        !record.WithinLimits())
+        return BodyTickStatus::Refused;
+    auto staged = roster;
+    auto consumed = record;
+    if (!detail::StageBodyInputs(
+            *boot, session.GetMetadata().resolvedSeed, staged, consumed, work, error))
+        return BodyTickStatus::Refused;
+    std::swap(roster, staged);
+    if (!step()) {
+        std::swap(roster, staged);
+        return BodyTickStatus::Retry;
+    }
+    const auto& result = session.LastBodyStep();
+    error = "body publication";
+    if (result.status != body::StepStatus::Published || result.tick != record.tick ||
+        result.published.size() != roster.size()) {
+        std::swap(roster, staged);
+        return BodyTickStatus::Refused;
+    }
+    for (const auto& input : consumed.sources) {
+        const auto* entry = roster.Find(input.key);
+        if (!entry || entry->ledger.state().tick != record.tick ||
+            entry->ledger.state().ledger.carry.gap_run != input.gap_run) {
+            std::swap(roster, staged);
+            return BodyTickStatus::Refused;
+        }
+    }
+    record = std::move(consumed);
+    error.clear();
+    return BodyTickStatus::Consumed;
+}
+
 std::string_view UnsupportedScheduledWorkload(const world::AuthorityBootDescriptor& workload) {
     const world::AuthorityBootDescriptor defaults;
+    if (workload.bodies)
+        return "body participants";
     if (workload.avatar_count != defaults.avatar_count)
         return "avatars";
     if (workload.ecology_roster != defaults.ecology_roster)
@@ -112,7 +192,17 @@ ReplayHeader CaptureReplayHeader(const world::GameSession& session,
         throw std::invalid_argument("Replay requires a fresh boot at tick zero");
     }
     ReplayHeader header;
-    header.version = kLrec1BootVersion;
+    const auto* bodies = BodyBootOf(session);
+    if (session.BodyParticipationActive() || bodies || workload.bodies) {
+        if (!bodies || bodies->roster.size() != session.BodyRoster().size() ||
+            (workload.bodies && *workload.bodies != *bodies) ||
+            std::ranges::any_of(bodies->roster, [&](const auto& spawn) {
+                return !session.BodyRoster().Find(spawn.key);
+            }))
+            throw std::invalid_argument("Unpinned body replay roster");
+        workload.bodies = *bodies;
+    }
+    header.version = workload.bodies ? kLrec1BodyVersion : kLrec1BootVersion;
     header.seed_string = session.GetMetadata().seed;
     header.seed = kResolvedSeedTag | session.GetMetadata().resolvedSeed;
     header.preset = session.GetMetadata().worldType;
@@ -379,6 +469,12 @@ bool ValidBootDescriptor(const BootDescriptor& boot, std::string& error) {
         error = "invalid authority boot revision, seed conversion, scheduler or avatar count";
         return false;
     }
+    if (boot.bodies && (boot.bodies->identity.rules_revision != boot.authority_rules_revision ||
+                        EncodeBodyBoot(*boot.bodies).empty() ||
+                        boot.avatar_count > kBodyReplayOwners - boot.bodies->roster.size())) {
+        error = "invalid body roster, identity or owner count";
+        return false;
+    }
     if (boot.day_length_ticks == 0 || boot.day_length_ticks >= (std::uint32_t{1} << 31) ||
         boot.days_per_year == 0 || boot.days_per_year > 366 || boot.daylight_numerator == 0 ||
         boot.daylight_numerator >= boot.daylight_denominator || boot.daylight_denominator > 65535 ||
@@ -420,7 +516,7 @@ bool EncodeBootDescriptor(const BootDescriptor& boot,
     std::vector<std::uint8_t> bytes;
     bytes.reserve(BootDescriptor::kMaxEncodedBytes);
     bytes.insert(bytes.end(), kBootMagic.begin(), kBootMagic.end());
-    PutU16(bytes, BootDescriptor::kVersion);
+    PutU16(bytes, boot.bodies ? BootDescriptor::kVersion : BootDescriptor::kLegacyVersion);
     PutU32(bytes, boot.authority_rules_revision);
     PutU32(bytes, boot.resolved_world_seed);
     PutU32(bytes, boot.seed_conversion_version);
@@ -452,6 +548,10 @@ bool EncodeBootDescriptor(const BootDescriptor& boot,
     PutU8(bytes, static_cast<std::uint8_t>(boot.planted_roster));
     PutU8(bytes, static_cast<std::uint8_t>(boot.moving_anchor));
     PutU8(bytes, static_cast<std::uint8_t>(boot.water_smoke));
+    if (boot.bodies) {
+        const auto body_bytes = EncodeBodyBoot(*boot.bodies);
+        bytes.insert(bytes.end(), body_bytes.begin(), body_bytes.end());
+    }
     output.swap(bytes);
     return true;
 }
@@ -470,7 +570,10 @@ bool DecodeBootDescriptor(std::span<const std::uint8_t> bytes,
     if (!cursor.GetBytes(magic.data(), magic.size()) || !cursor.GetU16(version)) {
         return false;
     }
-    if (magic != kBootMagic || version != BootDescriptor::kVersion) {
+    if (magic != kBootMagic ||
+        (version != BootDescriptor::kLegacyVersion && version != BootDescriptor::kVersion) ||
+        (version == BootDescriptor::kLegacyVersion &&
+         bytes.size() > BootDescriptor::kLegacyMaxEncodedBytes)) {
         error = "bad authority boot magic or unsupported descriptor version";
         return false;
     }
@@ -547,6 +650,13 @@ bool DecodeBootDescriptor(std::span<const std::uint8_t> bytes,
         return false;
     }
     boot.weather_rain_scale_mm = std::bit_cast<std::int32_t>(rain_bits);
+    if (version == BootDescriptor::kVersion) {
+        if (!DecodeBodyBoot(bytes.subspan(cursor.pos), boot.bodies.emplace())) {
+            error = "invalid body boot or stale roster digest";
+            return false;
+        }
+        cursor.pos = cursor.size;
+    }
     if (cursor.pos != cursor.size) {
         error = "trailing authority boot descriptor bytes";
         return false;
@@ -559,9 +669,7 @@ bool DecodeBootDescriptor(std::span<const std::uint8_t> bytes,
     return true;
 }
 
-bool HasBootDescriptor(std::uint16_t version) {
-    return version == kLrec1BootVersion || version == kLrec1BootElidedVersion;
-}
+} // namespace
 
 bool ValidBootHeader(const ReplayHeader& header) {
     if (!HasBootDescriptor(header.version)) {
@@ -569,9 +677,15 @@ bool ValidBootHeader(const ReplayHeader& header) {
     }
     std::string error;
     return header.authority_boot.has_value() &&
+           BodyVersion(header.version) == header.authority_boot->bodies.has_value() &&
+           (!BodyVersion(header.version) ||
+            (header.tick_rate_hz == 30 &&
+             header.seed == (kResolvedSeedTag | header.authority_boot->resolved_world_seed))) &&
            header.authority_boot->system_config_identity == header.system_config_identity &&
            ValidBootDescriptor(*header.authority_boot, error);
 }
+
+namespace {
 
 bool HeaderEncodingValid(const ReplayHeader& header) {
     const bool scheduled = WeatherVersion(header.version);
@@ -593,7 +707,8 @@ std::size_t HeaderStringBudget(const ReplayHeader& header) {
     // At most 64 MiB per encoded header, independently of record storage.
     std::size_t remaining = BoundedReplayRecorder::kSegmentBytes - 66;
     if (HasBootDescriptor(header.version)) {
-        remaining -= 4 + BootDescriptor::kMaxEncodedBytes;
+        remaining -= 4 + (BodyVersion(header.version) ? BootDescriptor::kMaxEncodedBytes
+                                                      : BootDescriptor::kLegacyMaxEncodedBytes);
     }
     if (WeatherVersion(header.version)) {
         remaining -= 4;
@@ -742,7 +857,9 @@ bool ParseHeader(Reader& c, ReplayHeader& h, std::uint64_t& header_tick_count, s
         error = "truncated or oversized authority boot envelope";
         // Fixed stack scratch; check the encoded length before any allocation.
         std::array<std::uint8_t, BootDescriptor::kMaxEncodedBytes> bytes{};
-        if (!c.GetU32(length) || length > bytes.size() || !c.budget.Field(length) ||
+        const auto bound =
+            BodyVersion(h.version) ? bytes.size() : BootDescriptor::kLegacyMaxEncodedBytes;
+        if (!c.GetU32(length) || length > bound || !c.budget.Field(length) ||
             !c.GetBytes(bytes.data(), length)) {
             return false;
         }
@@ -795,12 +912,17 @@ ReplayWriter::~ReplayWriter() = default;
 bool ReplayWriter::Open(const std::string& path, const ReplayHeader& header) {
     if (!World::SurfaceRadiiSupported(header.surface_radius, header.collision_radius))
         return false;
-    if (!HeaderEncodingValid(header) || !HeaderWithinBudget(header)) {
+    if (!HeaderEncodingValid(header) || !HeaderWithinBudget(header) ||
+        header.version == kLrec1BodyElidedVersion) {
         return false;
     }
     m_replacement_guard.reset();
     m_path = path;
     m_buffer.clear();
+    m_body_cursor.reset();
+    m_body_checkpoint = 0;
+    if (const auto* bodies = header.BodyBoot())
+        m_body_cursor.emplace(*bodies);
     m_input_count = 0;
     m_checkpoint_count = 0;
     AppendHeader(m_buffer, header);
@@ -832,6 +954,11 @@ std::optional<ReplayContents> ReplayWriter::OpenForReplacement(const std::string
 void ReplayWriter::RecordInput(std::uint64_t tick, const std::vector<std::uint8_t>& inputs) {
     if (!m_open)
         return;
+    std::string error;
+    if (m_body_cursor && !m_body_cursor->Accept(tick, inputs, error)) {
+        m_open = false;
+        return;
+    }
     // Payload: just the opaque input blob (length-prefixed). An empty input set
     // is 4 bytes (a zero length) -- compact, as the contract requires.
     std::vector<std::uint8_t> payload;
@@ -843,6 +970,16 @@ void ReplayWriter::RecordInput(std::uint64_t tick, const std::vector<std::uint8_
 void ReplayWriter::RecordCheckpoint(const CheckpointRecord& checkpoint) {
     if (!m_open)
         return;
+    if (m_body_cursor) {
+        if (checkpoint.tick <= m_body_checkpoint ||
+            checkpoint.tick - m_body_checkpoint > kBodyCheckpointInterval ||
+            m_body_checkpoint % kBodyCheckpointInterval != 0 || checkpoint.world_hash.empty() ||
+            checkpoint.terrain.empty() || checkpoint.water.empty() || checkpoint.entities.empty()) {
+            m_open = false;
+            return;
+        }
+        m_body_checkpoint = checkpoint.tick;
+    }
     std::vector<std::uint8_t> payload;
     PutString(payload, checkpoint.world_hash);
     PutString(payload, checkpoint.terrain);
@@ -860,6 +997,9 @@ bool ReplayWriter::Finish(std::uint64_t tick_count, const std::string* trace_byt
     if (!m_open)
         return false;
     m_open = false;
+    if (m_body_cursor &&
+        (!tick_count || m_input_count != tick_count || m_body_checkpoint != tick_count))
+        return false;
     auto buffer = std::move(m_buffer);
     auto ownership = std::move(m_replacement_guard);
     try {
@@ -935,7 +1075,7 @@ bool BoundedReplayRecorder::Open(const std::string& destination,
                                      PathTailPrefix(m_directory),
                                      PathTailLength(m_directory),
                                      PathTail(m_directory)));
-    if (!HeaderEncodingValid(header)) {
+    if (!HeaderEncodingValid(header) || header.version == kLrec1BodyElidedVersion) {
         const char* refusal = ValidBootHeader(header)
                                   ? "unsupported: invalid version or weather schedule"
                                   : "authority-boot: missing, invalid or mismatched descriptor";
@@ -999,6 +1139,10 @@ bool BoundedReplayRecorder::Open(const std::string& destination,
         if (fs::create_directory(candidate, ec)) {
             m_directory = candidate;
             m_header = header;
+            m_body_cursor.reset();
+            m_body_checkpoint = 0;
+            if (const auto* bodies = header.BodyBoot())
+                m_body_cursor.emplace(*bodies);
             m_regions = regions;
             m_digest = Core::kFnv1a64StandardBasis;
             m_elided_tick = 0;
@@ -1100,6 +1244,16 @@ bool BoundedReplayRecorder::RecordTick(std::uint64_t tick,
                trace_bytes > m_max_tick_bytes - bytes)
             : !schedule_digest.empty())
         return false;
+    if (m_body_cursor) {
+        std::string error;
+        if ((tick % kBodyCheckpointInterval == 0 && !hashes) ||
+            (m_body_checkpoint % kBodyCheckpointInterval != 0) ||
+            (hashes && std::ranges::any_of(*hashes, [](auto hash) { return hash.empty(); })) ||
+            !m_body_cursor->Accept(tick, inputs, error))
+            return false;
+        if (hashes)
+            m_body_checkpoint = tick;
+    }
     const auto replay_bytes = bytes;
     if (m_regions)
         bytes += trace_bytes;
@@ -1176,6 +1330,12 @@ bool BoundedReplayRecorder::Finalize(const std::string& destination,
     try {
         // Trace admission matches the existing encoder/reader: at most one
         // million ticks and 96 MiB encoded. Elided dumps are diagnostic only.
+        if (m_body_cursor &&
+            (m_last_tick != tick_count || m_body_checkpoint < divergence_tick ||
+             (divergence_tick != m_body_checkpoint && divergence_tick % kBodyCheckpointInterval)))
+            return false;
+        if (m_body_cursor)
+            tick_count = divergence_tick;
         if (m_directory.empty() || divergence_tick <= m_elided_tick ||
             (m_regions && m_elided_tick == 0 && tick_count > 1000000))
             return false;
@@ -1187,7 +1347,8 @@ bool BoundedReplayRecorder::Finalize(const std::string& destination,
         Persistence::report_snapshot_step("replay-segment-close", destination);
         std::vector<std::uint8_t> header;
         if (m_elided_tick != 0) {
-            m_header.version = WeatherVersion(m_header.version)      ? kLrec1WeatherElidedVersion
+            m_header.version = BodyVersion(m_header.version)         ? kLrec1BodyElidedVersion
+                               : WeatherVersion(m_header.version)    ? kLrec1WeatherElidedVersion
                                : HasBootDescriptor(m_header.version) ? kLrec1BootElidedVersion
                                                                      : kLrec1ElidedVersion;
         }
@@ -1244,7 +1405,7 @@ bool BoundedReplayRecorder::Finalize(const std::string& destination,
                         digest_view.find_first_not_of("0123456789abcdef") != std::string_view::npos)
                         return false;
                     trace_tick = tick;
-                    if (m_elided_tick == 0) {
+                    if (m_elided_tick == 0 && (!m_body_cursor || tick <= tick_count)) {
                         if (trace.size() >= tick_count || tick != trace.size() + 1)
                             return false;
                         trace.emplace_back(tick, std::string(digest.data(), digest.size()));
@@ -1252,10 +1413,11 @@ bool BoundedReplayRecorder::Finalize(const std::string& destination,
                     remaining -= frame.size() + payload;
                     continue;
                 }
-                const bool keep = type != static_cast<std::uint8_t>(RecordType::Checkpoint) ||
-                                  tick <= divergence_tick;
+                const bool keep =
+                    tick <= divergence_tick ||
+                    (!m_body_cursor && type != static_cast<std::uint8_t>(RecordType::Checkpoint));
                 if (type == static_cast<std::uint8_t>(RecordType::Input))
-                    ++input_count;
+                    input_count += keep;
                 else if (type == static_cast<std::uint8_t>(RecordType::Checkpoint))
                     checkpoint_count += keep;
                 else
@@ -1281,7 +1443,7 @@ bool BoundedReplayRecorder::Finalize(const std::string& destination,
         PutU64(trailer, checkpoint_count);
         std::string trace_bytes;
         const bool publish_trace = m_regions && m_elided_tick == 0;
-        if (m_regions && trace_tick != tick_count)
+        if (m_regions && trace_tick != (m_body_cursor ? m_last_tick : tick_count))
             return false;
         if (publish_trace &&
             (trace.size() != tick_count || !EncodeRegionScheduleTrace(trace, trace_bytes)))
@@ -1446,6 +1608,8 @@ private:
     // the sink. Written and read only on the thread that calls Open.
     const char* open_refusal = nullptr;
     bool regions = false;
+    std::optional<BodyTickCursor> body_cursor;
+    bool terminal_checkpoint = false;
     bool open = false;
     bool stopping = false;
     bool waiting = false;
@@ -1499,6 +1663,16 @@ bool QueuedReplayRecorder::State::Open(const std::string& destination,
     state.open_refusal = nullptr;
     if (!state.sink->Open(destination, header, regions_enabled))
         return false;
+    state.body_cursor.reset();
+    state.terminal_checkpoint = false;
+    if (BodyVersion(header.version)) {
+        const auto* bodies = header.BodyBoot();
+        if (!bodies || !ValidBootHeader(header) || ElidedVersion(header.version)) {
+            state.sink->Close();
+            return false;
+        }
+        state.body_cursor.emplace(*bodies);
+    }
     state.regions = regions_enabled;
     state.stopping = false;
     state.failure = State::Failure::None;
@@ -1562,6 +1736,15 @@ bool QueuedReplayRecorder::State::RecordTick(
     const std::lock_guard lock(state.mutex);
     if (!state.open || state.stopping || state.failure != State::Failure::None)
         return false;
+    if (valid && state.body_cursor) {
+        std::string error;
+        const bool periodic = tick % kBodyCheckpointInterval == 0;
+        valid = !state.terminal_checkpoint && (!periodic || checkpoint) &&
+                (!checkpoint || (!checkpoint->world_hash.empty() && !checkpoint->terrain.empty() &&
+                                 !checkpoint->water.empty() && !checkpoint->entities.empty())) &&
+                state.body_cursor->Accept(tick, *inputs, error);
+        state.terminal_checkpoint = checkpoint && !periodic;
+    }
     if (!valid || tick <= state.last_tick || (state.regions && tick != state.last_tick + 1)) {
         state.Fail(State::Failure::InvalidTick, tick);
         return false;
@@ -1903,6 +2086,9 @@ ParseReplay(Source& source, std::uint64_t size, ReplayReadLimits limits, std::st
     }
     error = "malformed or truncated replay records/trailer";
     const bool strict = HasBootDescriptor(contents.header.version);
+    std::optional<BodyTickCursor> body_cursor;
+    if (const auto* bodies = contents.header.BodyBoot())
+        body_cursor.emplace(*bodies);
 
     // Work is bounded by the admitted field bytes plus constant framing per
     // admitted record. Opaque extension bytes are skipped, never buffered.
@@ -1945,8 +2131,19 @@ ParseReplay(Source& source, std::uint64_t size, ReplayReadLimits limits, std::st
         if (type == RecordType::Input) {
             InputRecord rec;
             rec.tick = tick;
+            if (body_cursor && payload_len > kMaxBodyTickBytes + 4) {
+                error = "body tick byte limit";
+                return std::nullopt;
+            }
             if (!payload.GetBlob(rec.inputs)) {
                 break;
+            }
+            if (body_cursor) {
+                std::string failure;
+                if (!body_cursor->Accept(tick, rec.inputs, failure, contents.elided_through_tick)) {
+                    error = std::move(failure);
+                    return std::nullopt;
+                }
             }
             contents.inputs.push_back(std::move(rec));
         } else if (type == RecordType::Checkpoint) {
@@ -1984,6 +2181,32 @@ ParseReplay(Source& source, std::uint64_t size, ReplayReadLimits limits, std::st
     }
     if (strict && (contents.truncated || contents.tick_count != header_tick_count)) {
         return std::nullopt;
+    }
+    if (body_cursor) {
+        const auto elided = contents.elided_through_tick;
+        if (ElidedVersion(contents.header.version) != (elided != 0) ||
+            contents.tick_count <= elided ||
+            contents.tick_count - elided != contents.inputs.size()) {
+            error = "body prefix or tick count";
+            return std::nullopt;
+        }
+        auto previous = elided;
+        for (const auto& checkpoint : contents.checkpoints) {
+            const auto delta =
+                std::min(kBodyCheckpointInterval - previous % kBodyCheckpointInterval,
+                         contents.tick_count - previous);
+            if (!delta || checkpoint.tick != previous + delta || checkpoint.world_hash.empty() ||
+                checkpoint.terrain.empty() || checkpoint.water.empty() ||
+                checkpoint.entities.empty()) {
+                error = "body checkpoint cadence or field";
+                return std::nullopt;
+            }
+            previous = checkpoint.tick;
+        }
+        if (previous != contents.tick_count) {
+            error = "missing terminal body checkpoint";
+            return std::nullopt;
+        }
     }
     error.clear();
     return contents;

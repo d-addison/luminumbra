@@ -1,4 +1,5 @@
 #include "PlayerAvatar.h"
+#include "body/BodyContinuation.h"
 
 #include <Jolt/Jolt.h>
 #include <Jolt/Physics/Body/BodyID.h>
@@ -11,12 +12,30 @@
 #include <limits>
 
 namespace Luminumbra::World {
-namespace {
+namespace body = ::luminumbra::body;
+std::uint32_t PhysicsOwnerState::ControllerVersion(bool biped) {
+    const auto version = biped ? kControllerVersion : kLegacyControllerVersion;
 #ifdef JPH_DOUBLE_PRECISION
-constexpr std::uint32_t kOwnerVersion = 0x00010001u;
+    return version | (1u << 16);
 #else
-constexpr std::uint32_t kOwnerVersion = 1;
+    return version;
 #endif
+}
+
+PlayerAvatar ProjectBodyAvatar(std::uint32_t player_id, const body::BodyState& state) {
+    PlayerAvatar result;
+    result.player_id = player_id;
+    for (int axis = 0; axis < 3; ++axis) {
+        const auto i = static_cast<std::size_t>(axis);
+        result.position[axis] = static_cast<float>(state.position_mm[i]) / 1000.0f;
+        result.velocity[axis] = static_cast<float>(state.velocity_mm_s[i]) / 1000.0f;
+    }
+    result.facing =
+        static_cast<float>(static_cast<double>(state.yaw) * (3.14159265358979323846 / 46080.0));
+    return result;
+}
+
+namespace {
 constexpr std::uint32_t kAvatarOwner = 1;
 constexpr std::uint32_t kPlayerOwner = 2;
 constexpr std::uint32_t kSphereOwner = 3;
@@ -149,6 +168,7 @@ private:
 
 struct OwnerRecipe {
     std::uint32_t kind = 0;
+    std::optional<body::BodyContinuation> biped;
     std::uint32_t flags = 0;
     glm::vec2 wish{0.0f};
     std::uint32_t body = JPH::BodyID::cInvalidBodyID;
@@ -310,8 +330,20 @@ void SceneSchema(OwnerReader& codec, OwnerRecipe& recipe) {
     CheckUniqueKeys(std::span(recipe.contacts).first(recipe.contact_count));
 }
 
-void OwnerSchema(OwnerReader& codec, OwnerRecipe& recipe) {
-    OwnerReader::require(codec.word() == kOwnerVersion);
+void OwnerSchema(OwnerReader& codec, OwnerRecipe& recipe, const PhysicsOwnerState& input) {
+    const auto version = codec.word();
+    if (version == PhysicsOwnerState::ControllerVersion(true)) {
+        auto& boundary = recipe.biped.emplace();
+        OwnerReader::require(
+            body::DecodeContinuation(std::span(input.bytes).first(input.size), version, boundary));
+        recipe.kind = static_cast<std::uint32_t>(boundary.kind);
+        const auto projection = ProjectBodyAvatar(boundary.player_id, boundary.state);
+        recipe.feet = projection.position;
+        recipe.velocity =
+            JPH::Vec3(projection.velocity.x, projection.velocity.y, projection.velocity.z);
+        return;
+    }
+    OwnerReader::require(version == PhysicsOwnerState::ControllerVersion(false));
     recipe.kind = codec.word();
     OwnerReader::require(recipe.kind >= kAvatarOwner && recipe.kind <= kSphereOwner);
     if (recipe.kind == kSphereOwner) {
@@ -387,7 +419,7 @@ void OwnerSchema(OwnerReader& codec, OwnerRecipe& recipe) {
 bool ParseOwner(const PhysicsOwnerState& state, OwnerRecipe& recipe) {
     try {
         OwnerReader codec(state);
-        OwnerSchema(codec, recipe);
+        OwnerSchema(codec, recipe, state);
         return true;
     } catch (const OwnerStateRefusal&) {
         return false;
@@ -399,6 +431,11 @@ bool ValidateAvatarPhysics(const PhysicsOwnerState& state, const PlayerAvatar& a
     if (!ParseOwner(state, recipe) || recipe.kind != kAvatarOwner) {
         return false;
     }
+    if (recipe.biped && (avatar.player_id != recipe.biped->player_id ||
+                         std::bit_cast<std::uint32_t>(avatar.facing) !=
+                             std::bit_cast<std::uint32_t>(
+                                 ProjectBodyAvatar(avatar.player_id, recipe.biped->state).facing)))
+        return false;
     const std::array<float, 6> captured{recipe.feet.x,
                                         recipe.feet.y,
                                         recipe.feet.z,
@@ -442,6 +479,18 @@ std::uint32_t ReadOwnerWord(std::span<const std::uint8_t> input, std::size_t& cu
 }
 
 } // namespace
+
+bool DescribeController(const PhysicsOwnerState& state,
+                        ControllerDescriptor& descriptor,
+                        body::BodyContinuation* boundary) {
+    OwnerRecipe recipe;
+    if (!ParseOwner(state, recipe) || recipe.kind == kSphereOwner)
+        return false;
+    descriptor = {recipe.kind, recipe.body, recipe.biped.has_value()};
+    if (boundary && recipe.biped)
+        *boundary = std::move(*recipe.biped);
+    return true;
+}
 
 bool ValidatePhysicsOwner(const PhysicsOwnerState& state) {
     OwnerRecipe recipe;

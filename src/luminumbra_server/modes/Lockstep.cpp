@@ -3,6 +3,7 @@
 #include "Modes.h"
 #include "luminumbra_common/persistence/WorldSaveService.h"
 
+#include <algorithm>
 #include <array>
 
 namespace fs = std::filesystem;
@@ -32,12 +33,40 @@ struct LockstepPeerContext {
     // Fault injection (peer 1 only): withhold inputs for the first `delay_input_ticks`
     // ticks, and corrupt captured hashes from `corrupt_from_tick` (0 = never).
     std::uint64_t corrupt_from_tick = 0;
+    const Luminumbra::Replay::BodyRecording* bodies = nullptr;
+    std::uint64_t final_tick = 0;
 };
 
-std::vector<std::uint8_t> LockstepCollectInput(std::uint64_t /*tick*/, void* /*user*/) {
-    // Headless: no player inputs today. The (empty) set still travels the lockstep path
-    // so it carries real inputs unchanged once gameplay inputs exist.
-    return {};
+std::vector<std::uint8_t> LockstepCollectInput(std::uint64_t tick, void* user) {
+    const auto& ctx = *static_cast<LockstepPeerContext*>(user);
+    // Lockstep may pre-schedule beyond the finite fixture workload.
+    if (!ctx.bodies || tick > ctx.final_tick)
+        return {};
+    const auto* boot = Luminumbra::Replay::BodyBootOf(*ctx.runner->Session());
+    const auto source = Luminumbra::Net::LockstepBodySource(*boot, ctx.client_id == 0);
+    auto contribution = ctx.bodies->input(tick);
+    std::erase_if(contribution.sources,
+                  [source](const auto& input) { return input.source != source; });
+    if (contribution.sources.size() != 1 || contribution.tick != tick)
+        return {};
+    auto& input = contribution.sources.front();
+    // Prediction has no authority over gap duration or late-edge outcomes.
+    input.gap_run = input.commands.empty() || input.commands.back().tick < tick ? 1 : 0;
+    return Luminumbra::Replay::EncodeBodyTick(contribution);
+}
+
+bool LockstepApplyStep(Luminumbra::Replay::BodyTickRecord& record, void* user) {
+    auto& runner = *static_cast<LockstepPeerContext*>(user)->runner;
+    std::string error;
+    const auto status = Luminumbra::Replay::ConsumeBodyTick(
+        *runner.Session(),
+        record,
+        [&] {
+            const auto step = runner.RunFixedTicks(1);
+            return step.ticks_executed == 1 && !step.region_fault;
+        },
+        error);
+    return status == Luminumbra::Replay::BodyTickStatus::Consumed;
 }
 
 const std::string* LockstepRegionScheduleDigest(void* user) {
@@ -72,7 +101,8 @@ void LockstepCaptureHashes(std::uint64_t tick, Luminumbra::Net::HashMsg& out, vo
 
 } // namespace
 
-int RunLockstepLoopback(const ServerCliOptions& options) try {
+int RunLockstepLoopback(const ServerCliOptions& options,
+                        const Luminumbra::Replay::BodyRecording* bodies) {
     LUMINUMBRA_CORE_INFO("Headless server LOCKSTEP loopback: preset={} seed={} ticks={} "
                          "delay_input={} corrupt_tick={}",
                          options.preset,
@@ -91,6 +121,22 @@ int RunLockstepLoopback(const ServerCliOptions& options) try {
             static_cast<int>(Luminumbra::world::AuthorityBootDescriptor::kMaxAvatars)) {
         LUMINUMBRA_CORE_ERROR("lockstep: avatar roster exceeds replay boot bound");
         return 1;
+    }
+
+    std::optional<Luminumbra::Replay::BodyReplayBoot> boot;
+    if (bodies) {
+        if (!bodies->input || options.weather_schedule || !options.ticks || options.seed.empty() ||
+            options.ticks > Luminumbra::Replay::ReplayReadLimits{}.records ||
+            bodies->roster.size() > Luminumbra::Replay::kBodyReplayOwners)
+            return 1;
+        const auto base =
+            Luminumbra::Server::ServerWorldRunner::DescribeReplayBoot(RunnerConfigFrom(options));
+        boot =
+            Luminumbra::Replay::MakeBodyReplayBoot(base.authority_rules_revision, bodies->roster);
+        if (Luminumbra::Replay::EncodeBodyBoot(*boot).empty() ||
+            !Luminumbra::Net::LockstepBodySource(*boot, true) ||
+            base.avatar_count > Luminumbra::Replay::kBodyReplayOwners - bodies->roster.size())
+            return 1;
     }
 
     // Two runners: host (client 0) + the one remote (client 1). Same seed/preset => the
@@ -120,14 +166,21 @@ int RunLockstepLoopback(const ServerCliOptions& options) try {
     }
     peer_cleanup.Arm(peer_runner->Session()->GetWorldSaveDir());
 
+    if (boot && (!Luminumbra::Replay::InstallBodyReplay(*host_runner->Session(), *boot) ||
+                 !Luminumbra::Replay::InstallBodyReplay(*peer_runner->Session(), *boot, true)))
+        return 1;
     const std::uint64_t seed_num = host_runner->Session()->GetMetadata().resolvedSeed;
 
-    LockstepPeerContext host_ctx{host_runner.get(), 0, 0};
-    LockstepPeerContext peer_ctx{peer_runner.get(), 1, options.lockstep_corrupt_tick};
+    LockstepPeerContext host_ctx{host_runner.get(), 0, 0, bodies, options.ticks};
+    LockstepPeerContext peer_ctx{
+        peer_runner.get(), 1, options.lockstep_corrupt_tick, bodies, options.ticks};
 
     Luminumbra::Net::LockstepHooks hooks_template;
     hooks_template.collect_local_input = &LockstepCollectInput;
-    hooks_template.apply_and_step = &LockstepApplyStep;
+    if (bodies)
+        hooks_template.apply_body_step = &LockstepApplyStep;
+    else
+        hooks_template.apply_and_step = &LockstepApplyStep;
     hooks_template.capture_hashes = &LockstepCaptureHashes;
     hooks_template.region_schedule_digest = &LockstepRegionScheduleDigest;
 
@@ -263,6 +316,11 @@ int RunLockstepLoopback(const ServerCliOptions& options) try {
         } else {
             pr = peer.PumpTick(budget);
         }
+        // If the peer detected our mismatch first, its own final hash is
+        // already in flight. Drain it so the host can publish its local dump.
+        if (bodies && pr.outcome == Luminumbra::Net::TickOutcome::Desync && !fatal(hr.outcome) &&
+            host.Status().agreed_tick == peer.Status().desync_tick)
+            hr = host.PumpTick(budget);
         if (fatal(hr.outcome) || fatal(pr.outcome)) {
             diverged = true;
             break;
@@ -391,6 +449,10 @@ int RunLockstepLoopback(const ServerCliOptions& options) try {
     }
     (void)diverged;
     return 0;
+}
+
+int RunLockstepLoopback(const ServerCliOptions& options) try {
+    return RunLockstepLoopback(options, nullptr);
 } catch (const Luminumbra::Persistence::AuthorityCaptureRefused& error) {
     LUMINUMBRA_CORE_ERROR("lockstep: authority hash capture refused (status={}); aborted",
                           static_cast<int>(error.status()));

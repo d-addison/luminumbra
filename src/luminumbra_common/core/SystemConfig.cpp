@@ -737,7 +737,12 @@ std::string SimulationIdentityValues::ComputeLegacyRevision3Identity() const {
     return ComputeIdentityForRevision(kLegacyAuthorityRulesRevision);
 }
 
-std::string SimulationIdentityValues::ComputeIdentityForRevision(std::uint32_t revision) const {
+std::string SimulationIdentityValues::ComputeBodyIdentity(const BodyPins& pins) const {
+    return ComputeIdentityForRevision(EffectiveAuthorityRulesRevision(), &pins);
+}
+
+std::string SimulationIdentityValues::ComputeIdentityForRevision(std::uint32_t revision,
+                                                                 const BodyPins* pins) const {
     static_assert(sizeof(float) == sizeof(std::uint32_t) && std::numeric_limits<float>::is_iec559);
     static_assert(sizeof(double) == sizeof(std::uint64_t) &&
                   std::numeric_limits<double>::is_iec559);
@@ -814,6 +819,19 @@ std::string SimulationIdentityValues::ComputeIdentityForRevision(std::uint32_t r
             // historical inspection projections retain their exact bytes.
             for (const char ch : std::string("regional-cadence:v1:"))
                 byte(static_cast<std::uint8_t>(static_cast<unsigned char>(ch)));
+        }
+    }
+    if (pins) {
+        for (const char ch : std::string_view("body-controller:"))
+            byte(static_cast<std::uint8_t>(ch));
+        integer(pins->controller_version, 32);
+        integer(pins->policy_epoch, 32);
+        for (auto digest : {pins->profile, pins->rig, pins->items, pins->modules}) {
+            if (digest.size() != 64 ||
+                digest.find_first_not_of("0123456789abcdef") != std::string_view::npos)
+                return {};
+            for (char ch : digest)
+                byte(static_cast<std::uint8_t>(ch));
         }
     }
     // Hex digits are emitted explicitly so even the result is independent of locale.
