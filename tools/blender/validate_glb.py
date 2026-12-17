@@ -20,7 +20,7 @@ BIN_CHUNK = 0x004E4942
 MAX_JOINTS_PER_SKELETON = 128
 WEIGHT_SUM_TOLERANCE = 1.0e-4
 
-# Validation profiles. "ordinary" is the asset processor's mesh profile and stays unchanged.
+# Validation profiles. "ordinary" is the asset processor's mesh profile.
 # "kit" adds the prop-kit material rules (glass blending, emission). "morph" is "kit" plus the
 # bounded static morph target subset documented in docs/static-morph-assets.md.
 PROFILES = ("ordinary", "kit", "morph")
@@ -145,12 +145,89 @@ class Validator:
 
         if skinned:
             self._validate_skin_profile(skins)
+        elif self.profile != "morph":
+            self._validate_static_scene()
         self._validate_animations(skinned, skins)
-        if self.profile in ("kit", "morph"):
+        if not skinned or self.profile in ("kit", "morph"):
             self._validate_materials()
         if self.profile == "morph":
             self._validate_morph_document(skinned)
         return "skinned" if skinned else "static"
+
+    def _validate_static_scene(self) -> None:
+        nodes = self.document.get("nodes", [])
+        scenes = self.document.get("scenes", [])
+        if not isinstance(nodes, list) or not isinstance(scenes, list):
+            self.add("scene.hierarchy", "nodes and scenes must be arrays")
+            return
+        if not scenes and not nodes and "scene" not in self.document:
+            return  # Native mesh-only library fallback.
+        parents = set()
+        for node in nodes:
+            if not isinstance(node, dict) or not isinstance(node.get("children", []), list):
+                self.add("scene.hierarchy", "expected a node with a child index array")
+                return
+            for child in node.get("children", []):
+                if type(child) is not int or not 0 <= child < len(nodes) or child in parents:
+                    self.add("scene.hierarchy", "invalid or multiply parented child node")
+                    return
+                parents.add(child)
+        if scenes or "scene" in self.document:
+            scene = self.document.get("scene", 0 if len(scenes) == 1 else None)
+            if type(scene) is not int or not 0 <= scene < len(scenes) or not isinstance(scenes[scene], dict):
+                self.add("scene.ambiguous", "select a valid default scene")
+                return
+            roots = scenes[scene].get("nodes", [])
+        else:
+            roots = [i for i in range(len(nodes)) if i not in parents]
+        if not isinstance(roots, list) or any(
+            type(i) is not int or not 0 <= i < len(nodes) or i in parents for i in roots
+        ):
+            self.add("scene.hierarchy", "invalid scene root")
+            return
+        pending = list(reversed(roots))
+        seen = set()
+        meshes = self.document.get("meshes", [])
+        while pending:
+            index = pending.pop()
+            if index in seen:
+                self.add("scene.hierarchy", f"repeated or cyclic node {index}")
+                return
+            seen.add(index)
+            node = nodes[index]
+            if "mesh" in node and (type(node["mesh"]) is not int or not isinstance(meshes, list)
+                                   or not 0 <= node["mesh"] < len(meshes)):
+                self.add("scene.mesh", f"node {index} has an invalid mesh index")
+                return
+            self._validate_static_transform(index, node)
+            pending.extend(reversed(node.get("children", [])))
+        if not any("mesh" in nodes[i] for i in seen):
+            self.add("scene.empty", "selected scene contains no mesh instances")
+
+    def _validate_static_transform(self, index: int, node: dict[str, Any]) -> None:
+        for name, size in (("translation", 3), ("rotation", 4), ("scale", 3), ("matrix", 16)):
+            if name not in node:
+                continue
+            values = node[name]
+            if (not isinstance(values, list) or len(values) != size or
+                    any(type(x) not in (int, float) or not abs(x) <= 3.4028234663852886e38 for x in values)):
+                self.add("scene.transform", f"node {index} needs {size} finite floats for {name}")
+                return
+        if "matrix" in node:
+            m = node["matrix"]
+            if node.keys() & {"translation", "rotation", "scale"} or m[3::4] != [0, 0, 0, 1]:
+                self.add("scene.transform", f"node {index} needs an affine matrix without TRS")
+                return
+            # Static LMSH bakes any invertible affine matrix, including shear.
+            determinant = (m[0] * (m[5]*m[10] - m[6]*m[9]) - m[4] * (m[1]*m[10] - m[2]*m[9])
+                           + m[8] * (m[1]*m[6] - m[2]*m[5]))
+            singular = determinant == 0
+        else:
+            if "rotation" in node and abs(sum(x*x for x in node["rotation"]) - 1) > 1e-4:
+                self.add("scene.rotation", f"normalize the rotation quaternion on node {index}")
+            singular = 0 in node.get("scale", [])
+        if singular:
+            self.add("scene.singular_transform", f"remove singular transform on node {index}")
 
     def _validate_morph(self, mesh: int, primitive: int, row: dict[str, Any]) -> None:
         context = {"mesh": mesh, "primitive": primitive}
@@ -346,14 +423,13 @@ class Validator:
             )
             self._validate_influences(joints, weights, position_count, **context)
 
-    # ----- kit material rules ("kit" and "morph" profiles) -------------------------------------
-
     def _validate_materials(self) -> None:
         materials = self.document.get("materials", [])
         if not isinstance(materials, list):
             self.add("material.invalid", "materials must be an array")
             return
-        texture_count = len(self.document.get("textures", []) or [])
+        textures = self.document.get("textures", [])
+        texture_count = len(textures) if isinstance(textures, list) else 0
         for index, material in enumerate(materials):
             if not isinstance(material, dict):
                 self.add("material.invalid", f"material {index} must be an object")
@@ -364,6 +440,12 @@ class Validator:
             mode = material.get("alphaMode", "OPAQUE")
             if mode not in ALPHA_MODES:
                 self.add("material.alpha_mode", f"{label}: alphaMode must be one of {ALPHA_MODES}")
+            if mode == "MASK":
+                cutoff = material.get("alphaCutoff", 0.5)
+                if type(cutoff) not in (int, float) or not 0 <= cutoff <= 1:
+                    self.add("material.alpha_cutoff", f"{label}: alphaCutoff must be a number in [0, 1]")
+            if self.profile == "ordinary":
+                continue  # Glass and emission rules belong to the kit profiles.
             if mode == "BLEND" and not glass:
                 self.add(
                     "material.blend_not_glass",
@@ -1067,7 +1149,7 @@ class Validator:
         if not isinstance(views, list) or not 0 <= view_index < len(views):
             raise ValueError("invalid bufferView reference")
         view = views[view_index]
-        if not isinstance(view, dict) or view.get("buffer", 0) != 0:
+        if not isinstance(view, dict) or type(view.get("buffer")) is not int or view["buffer"] != 0:
             raise ValueError("only the GLB binary buffer is supported")
         component_type = accessor.get("componentType")
         accessor_type = accessor.get("type")
