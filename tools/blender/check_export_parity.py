@@ -12,7 +12,7 @@ from authoring.service.luminumbra_author.contracts import (
     MAX_DOCUMENT, MAX_OUTPUT, atomic_json, canonical, digest, parse_json, read_bounded,
 )
 from export_receipt import load_receipt
-from export_readback import readback
+from export_readback import lod_skin, readback
 
 VERSIONS = ("5.2.4", "5.2.5")
 ASSETS = ("prop", "plant", "rig")
@@ -75,6 +75,7 @@ def check_outputs(directory, receipt, errors):
                 errors.extend(f"{name} readback: {diff}"
                               for diff in differences(level, lods[i], f"lods[{i}]"))
             claimed = {field: receipt[field] for field in projection}
+            claimed["skin"] = lod_skin(claimed["skin"], i)
             if claimed["clips"] == []:
                 claimed["clips"] = None
             errors.extend(f"{name} readback: {diff}"
