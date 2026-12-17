@@ -2,6 +2,7 @@
 
 #include "FoliageGroundMesh.h"
 #include "FoliageSurfaceSlots.h"
+#include "GroundCover.h"
 
 #include <algorithm>
 #include <array>
@@ -59,6 +60,17 @@ struct FoliageGroundSample {
     float slope = 0.0f;
     float moisture = 0.0f;
     bool valid = true;
+
+    // Prefer the flatter face on a shared edge, independent of mesh publication order.
+    void include(const FoliageGroundMesh::Hit& hit) {
+        if (hit.valid &&
+            (!valid || hit.height > height || (hit.height == height && hit.slope < slope))) {
+            valid = true;
+            height = hit.height;
+            slope = std::clamp(hit.slope, 0.0f, 1.0f);
+            moisture = 1.0f - slope;
+        }
+    }
 };
 
 inline std::uint64_t foliage_splitmix64(std::uint64_t value) {
@@ -68,19 +80,142 @@ inline std::uint64_t foliage_splitmix64(std::uint64_t value) {
     return value ^ (value >> 31);
 }
 
-inline std::uint64_t foliage_placement_hash(int x, int z, u8 biome, std::uint32_t candidate) {
+inline std::uint64_t foliage_column_hash(int x, int z, u8 biome, std::uint64_t seed) {
     auto hash = foliage_splitmix64(static_cast<std::uint64_t>(static_cast<std::uint32_t>(x)) ^
                                    0x51AF7C3D9E0B12A7ull);
     hash = foliage_splitmix64(
         hash ^ (static_cast<std::uint64_t>(static_cast<std::uint32_t>(z)) * 0xD1B54A32D192ED03ull));
     hash = foliage_splitmix64(hash ^ (static_cast<std::uint64_t>(biome) * 0x9E3779B97F4A7C15ull));
+    return seed == 0 ? hash
+                     : foliage_splitmix64(hash ^ foliage_splitmix64(seed ^ 0x434F564552763100ull));
+}
+
+inline std::uint64_t foliage_candidate_hash(std::uint64_t hash, std::uint32_t candidate) {
     return foliage_splitmix64(hash ^
                               (static_cast<std::uint64_t>(candidate) * 0xA24BAED4963EE407ull));
+}
+
+inline std::uint64_t foliage_placement_hash(int x, int z, u8 biome, std::uint32_t candidate) {
+    return foliage_candidate_hash(foliage_column_hash(x, z, biome, 0), candidate);
 }
 
 inline float foliage_hash_unit(std::uint64_t hash) {
     return static_cast<float>(hash >> 40) / 16777216.0f;
 }
+
+// A footprint has one immutable set of candidate coordinates and choices.
+// The fourth word is zero for rejection. Positive values encode one plus
+// (local accepted ordinal * 256 + card index). At most 21 bits, exactly
+// representable in the existing 16-byte surface slot.
+struct FoliagePlacement {
+    static constexpr std::uint32_t kCandidates = 8192;
+    std::uint64_t basis;
+    std::uint32_t count;
+    float scale;
+    const GroundCover* cover;
+    const CoverRow* row;
+
+    FoliagePlacement(const FoliageScatterInput& chunk, const GroundCover* table, float scale)
+        : basis(foliage_column_hash(
+              chunk.chunk_xz.x, chunk.chunk_xz.y, chunk.biome_id, table ? table->seed : 0))
+        , count(static_cast<std::uint32_t>(
+              std::lround(std::clamp(chunk.density * scale, 0.0f, 1.0f) * kCandidates)))
+        , scale(scale)
+        , cover(table)
+        , row(table ? &table->row(chunk.biome_id) : nullptr) {}
+
+    static std::size_t card_index(float word) {
+        return (static_cast<std::uint32_t>(word) - 1u) & 255u;
+    }
+
+    // Store the ordinal before camera culling. Moving the camera can change
+    // a column's quota without invalidating or re-uploading its surface.
+    template<typename Query>
+    glm::vec4
+    fill(std::vector<glm::vec4>& grid, const FoliageScatterInput& chunk, Query query) const {
+        grid.resize(kCandidates);
+        glm::vec4 first{0};
+        std::uint32_t accepted = 0;
+        for (std::uint32_t i = 0; i < kCandidates; ++i) {
+            auto& hit = grid[i];
+            hit = sample(chunk, i, query);
+            if (cover && hit.w > 0) {
+                if (accepted == 0)
+                    first = hit;
+                hit.w += static_cast<float>(256u * accepted++);
+            }
+        }
+        return first;
+    }
+
+    std::size_t select(std::uint64_t hash) const {
+        float pick = foliage_hash_unit(hash) * row->total;
+        const CoverKey* chosen = &row->keys.back();
+        for (const auto& key : row->keys) {
+            if (pick < key.weight) {
+                chosen = &key;
+                break;
+            }
+            pick -= key.weight;
+        }
+        auto index = chosen->first;
+        if (chosen->count > 1) {
+            float variant = foliage_hash_unit(foliage_splitmix64(hash ^ 0x56415249414E5401ull)) *
+                            chosen->variant_weight;
+            while (index + 1 < chosen->first + chosen->count &&
+                   variant >= cover->cards[index].density_weight) {
+                variant -= cover->cards[index++].density_weight;
+            }
+        }
+        return index;
+    }
+
+    template<typename Query>
+    glm::vec4 sample(const FoliageScatterInput& chunk, std::uint32_t candidate, Query query) const {
+        if (cover && cover->keyed && candidate >= count)
+            return {};
+        const auto h0 = foliage_candidate_hash(basis, candidate);
+        const auto h1 = foliage_splitmix64(h0 ^ 0x2545F4914F6CDD1Dull);
+        const float x = chunk.origin.x + foliage_hash_unit(h0) * chunk.extent_m;
+        const float z = chunk.origin.z + foliage_hash_unit(h1) * chunk.extent_m;
+        const auto hit = query(x, z);
+        // Columns on a shared biome edge blend between their corner densities.
+        // `count` is bounded by the column maximum. The slot cutoff and the
+        // acceptance probability use the density at this anchor, so both
+        // columns agree along their common edge.
+        const float local = chunk.density_at(x, z);
+        // Standalone support queries return raw terrain data without a palette.
+        if (!cover)
+            return {hit.height, hit.moisture, hit.slope, hit.valid ? 1.0f : 0.0f};
+        if (candidate >= count ||
+            static_cast<float>(candidate) + 0.5f >
+                std::clamp(local * scale, 0.0f, 1.0f) * static_cast<float>(kCandidates) ||
+            !hit.valid || !std::isfinite(hit.height) || hit.height <= 0.4f ||
+            !(hit.slope >= 0 && hit.slope < 0.70f) || !(hit.moisture >= 0 && hit.moisture <= 1) ||
+            row->keys.empty())
+            return {};
+        const auto h2 = foliage_splitmix64(h1 ^ 0x9E3779B97F4A7C15ull);
+        const float head = 1.0f - hit.slope / 0.70f;
+        const float accept = local * 2.4f * scale * (head * head) * (0.78f + 0.22f * hit.moisture);
+        if (foliage_hash_unit(h2) > accept)
+            return {};
+        const auto index = select(foliage_splitmix64(h2 ^ 0xBF58476D1CE4E5B9ull));
+        const auto& card = cover->cards[index];
+        if (cover->spawn) {
+            // Clear a 5 m square and a capsule-width exit along the default
+            // camera's -Z heading. Include room for card width and tip bend.
+            const auto d = glm::vec2{x, z} - *cover->spawn;
+            const float margin = 1.2f * (card.half_width + 0.45f * card.height);
+            if ((std::abs(d.x) <= 2.5f + margin && std::abs(d.y) <= 2.5f + margin) ||
+                (std::abs(d.x) <= 1.0f + margin && d.y >= -16 - margin && d.y <= 0))
+                return {};
+        }
+        if (hit.slope >= card.max_slope || hit.moisture < card.wetness.x ||
+            hit.moisture > card.wetness.y)
+            return {};
+        return {x, hit.height, z, static_cast<float>(index + 1)};
+    }
+};
 
 // Copied once at mesh publication. Jobs retain const owners, never Chunk/GL
 // storage. A remesh replaces the owner rather than modifying this payload.
@@ -122,21 +257,24 @@ struct FoliageGroundRequest {
     FoliageSurfaceSlots::Key key;
     FoliageGroundVersion version;
     FoliageScatterInput chunk;
-    // Mesh order preserves the synchronous highest-hit tie break.
+    // Synchronous and scheduled queries share the same highest-hit tie break.
     std::vector<FoliageQueryMesh> meshes;
+    std::shared_ptr<const GroundCover> cover{};
+    float density_scale = 1;
 };
 
 // Public executor-independent work item: run once on an executor, then consume
 // after ready(). The request is immutable; result publication is release/acquire.
 class FoliageGroundBuild {
 public:
-    static constexpr std::size_t kCandidates = 8192;
+    static constexpr std::size_t kCandidates = FoliagePlacement::kCandidates;
     explicit FoliageGroundBuild(FoliageGroundRequest request)
         : input(std::move(request)) {}
 
     const FoliageGroundRequest input;
     std::vector<FoliageQueryMesh> queries;
     std::vector<glm::vec4> samples;
+    glm::vec4 first_sample{0};
     bool failed = false; // Read only after ready().
 
     void run() noexcept {
@@ -158,20 +296,10 @@ public:
             // Exactly 8192 vec4s (128 KiB) per work item, independent of density.
             static_assert(kCandidates <=
                           std::numeric_limits<std::size_t>::max() / sizeof(glm::vec4));
-            samples.reserve(kCandidates);
-            for (std::uint32_t candidate = 0; candidate < kCandidates; ++candidate) {
-                const auto& chunk = input.chunk;
-                const auto h0 = foliage_placement_hash(
-                    chunk.chunk_xz.x, chunk.chunk_xz.y, chunk.biome_id, candidate);
-                const auto h1 = foliage_splitmix64(h0 ^ 0x2545F4914F6CDD1Dull);
-                const float x = chunk.origin.x + foliage_hash_unit(h0) * chunk.extent_m;
-                const float z = chunk.origin.z + foliage_hash_unit(h1) * chunk.extent_m;
-                const auto sample = sample_queries(queries, x, z);
-                samples.emplace_back(sample.height,
-                                     sample.moisture,
-                                     sample.slope,
-                                     sample.valid ? chunk.density_at(x, z) : 0.0f);
-            }
+            const FoliagePlacement placement(input.chunk, input.cover.get(), input.density_scale);
+            first_sample = placement.fill(samples, input.chunk, [&](float x, float z) {
+                return sample_queries(queries, x, z);
+            });
         } catch (...) {
             failed = true;
             samples.clear();
@@ -191,12 +319,7 @@ public:
         sample.valid = false;
         for (const auto& mesh : meshes) {
             const auto hit = mesh.query->sample(x, z);
-            if (hit.valid && (!sample.valid || hit.height > sample.height)) {
-                sample.valid = true;
-                sample.height = hit.height;
-                sample.slope = std::clamp(hit.slope, 0.0f, 1.0f);
-                sample.moisture = 1.0f - sample.slope;
-            }
+            sample.include(hit);
         }
         return sample;
     }

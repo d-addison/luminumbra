@@ -702,6 +702,48 @@ TEST(FarWorldAuthorityProducer, LoadingAndPendingBuffersCannotReplacePublishedAu
     EXPECT_TRUE(Copy(producer).empty());
 }
 
+TEST(FarWorldAuthorityProducer, PublicationVisitsOnlyPotentialOwnersAndPromotesFirstEdit) {
+    Producer producer(Limits());
+    const Save::AuthorityWindow window{0, 7, 0, 7};
+    auto edited = Edited({1, 0, 1});
+    edited->mark_sdf_generated_current_params();
+    auto wet = std::make_shared<Chunk>(IVec3{6, 0, 6});
+    wet->set_state(ChunkState::Idle);
+    for (int x = 0; x < 8; ++x) {
+        for (int z = 0; z < 8; ++z) {
+            for (int y = 0; y < 8; ++y) {
+                const IVec3 coords{x, y, z};
+                auto chunk = coords == edited->get_coords() ? edited
+                             : coords == wet->get_coords()  ? wet
+                                                            : std::make_shared<Chunk>(coords);
+                producer.changes()->membership(chunk, y != 0, true);
+            }
+        }
+    }
+    Producer::Images images;
+    ASSERT_EQ(producer.copy_published(window, images), Producer::Error::None);
+    EXPECT_TRUE(images.empty());
+    EXPECT_EQ(producer.counters().index_visited, 0u);
+    // No wanted windows yet. Both first edits must still reach a later snapshot.
+    edited->mark_voxel_data_dirty();
+    wet->current_water_resolution.store(4);
+    wet->water_bed_mm.assign(16, 0);
+    wet->water_depth_mm.assign(16, 12);
+    wet->publish_water_state();
+    ASSERT_EQ(producer.copy_published(window, images), Producer::Error::None);
+    ASSERT_EQ(images.size(), 2u);
+    EXPECT_EQ(producer.counters().index_visited, 2u);
+    EXPECT_EQ(images.front().coords, edited->get_coords());
+    EXPECT_TRUE(images.front().terrain_authority);
+    EXPECT_EQ(images.back().coords, wet->get_coords());
+    EXPECT_TRUE(images.back().water_authority);
+    producer.changes()->clear();
+    producer.changes()->membership(wet, true, true);
+    ASSERT_EQ(producer.copy_published(window, images), Producer::Error::None);
+    ASSERT_EQ(images.size(), 1u);
+    EXPECT_TRUE(images.front().parked);
+}
+
 TEST(FarWorldAuthorityProducer, GeneratedLiveDataNeverOverridesParkedEditsOrPristine) {
     Producer producer(Limits());
     auto live = Edited({0, 0, 0});
@@ -716,6 +758,48 @@ TEST(FarWorldAuthorityProducer, GeneratedLiveDataNeverOverridesParkedEditsOrPris
     EXPECT_TRUE(Copy(producer).empty());
 }
 
+TEST(FarWorldAuthorityProducer, PristineStreamingDoesNotInvalidatePublishedWindows) {
+    Producer producer(Limits());
+    Systems::SHIELD_WorldSystem world(
+        nullptr, nullptr, Luminumbra::Test::SyntheticTerrainParams(), 1337);
+    ASSERT_TRUE(world.set_far_world_authority_changes(producer.changes()));
+    const std::array<Save::AuthorityWindow, 1> wanted{{{0, 0, 0, 0}}};
+    ASSERT_TRUE(producer.set_wanted(wanted));
+    producer.tick();
+    // Inline generation covers insertion, SDF generation and publication,
+    // all in a wanted column. None contributes to the authority image.
+    world.dispatch_generation_jobs(std::vector<IVec3>{{0, 0, 0}});
+    ASSERT_TRUE(Copy(producer).empty());
+    const auto dirty = producer.tick();
+    EXPECT_EQ(dirty.reason, Producer::CaptureReason::None);
+    EXPECT_EQ(dirty.terrain, 0u);
+    EXPECT_EQ(dirty.visited - dirty.terrain - dirty.water, 0u);
+    EXPECT_TRUE(dirty.tiles.none());
+
+    const auto residents = world.snapshot_streamed_chunks();
+    ASSERT_EQ(residents.size(), 1u);
+    const auto& live = residents.front();
+    live->mark_sdf_generated_current_params();
+    EXPECT_TRUE(producer.tick().tiles.none());
+    // Keep the sink bound. Both acquiring and relinquishing ownership matter.
+    live->mark_voxel_data_dirty();
+    const auto edit = producer.tick();
+    EXPECT_TRUE(edit.tiles.test(0));
+    EXPECT_EQ(edit.reason, Producer::CaptureReason::Terrain);
+    ASSERT_EQ(Copy(producer).size(), 1u);
+    live->mark_sdf_generated_current_params();
+    EXPECT_TRUE(producer.tick().tiles.test(0));
+    EXPECT_TRUE(Copy(producer).empty());
+    producer.changes()->membership(live, false, false);
+    EXPECT_TRUE(producer.tick().tiles.none());
+    producer.changes()->membership(Edited({0, 0, 0}), false, true);
+    EXPECT_TRUE(producer.tick().tiles.test(0));
+    producer.changes()->membership(live, false, true);
+    const auto replacement = producer.tick();
+    EXPECT_TRUE(replacement.tiles.test(0));
+    EXPECT_EQ(replacement.reason, Producer::CaptureReason::Membership);
+}
+
 TEST(FarWorldAuthorityProducer, DirtyOverflowCoalescesAllWantedAndStaysBounded) {
     Producer producer(Limits());
     std::array<Save::AuthorityWindow, 512> wanted{};
@@ -725,6 +809,7 @@ TEST(FarWorldAuthorityProducer, DirtyOverflowCoalescesAllWantedAndStaysBounded) 
     }
     auto dirty = producer.tick();
     EXPECT_TRUE(dirty.overflow);
+    EXPECT_EQ(dirty.reason, Producer::CaptureReason::Overflow);
     EXPECT_EQ(dirty.tiles.count(), 512u);
     EXPECT_EQ(dirty.visited, 512u);
     EXPECT_EQ(producer.counters().dirty_overflows, 1u);
@@ -1780,6 +1865,69 @@ TEST_F(FarWorldSourceCaptureTest, IndexedDerivedOnlyRegionScansReleaseScratchPer
     EXPECT_EQ(eight_region_peak, one_region_peak);
 }
 
+TEST_F(FarWorldSourceCaptureTest, AdjacentWaterRevisionsCannotCancelOneAnother) {
+    auto first = WaterOwner({0, 0, 0});
+    auto second = WaterOwner({1, 0, 0});
+    // The old commutative sum swapped the two XOR terms on a simultaneous 0 -> 1.
+    const auto legacy = [&] {
+        return (first->get_id() ^ first->water_revision()) +
+               (second->get_id() ^ second->water_revision());
+    };
+    const auto token = legacy();
+    producer.changes()->membership(first, false, true);
+    producer.changes()->membership(second, false, true);
+    Request();
+    producer.pump_capture();
+    producer.pump_capture();
+    ASSERT_TRUE(producer.capture_status().latest_ready);
+    const auto serial = producer.capture_status().serving_serial;
+    first->water_depth_mm[0] = 17;
+    second->water_depth_mm[0] = 29;
+    first->mark_water_state_dirty();
+    second->mark_water_state_dirty();
+    ASSERT_EQ(legacy(), token);
+    ASSERT_TRUE(producer.needs_capture_boundary());
+    producer.pump_capture();
+    producer.pump_capture();
+    ASSERT_TRUE(producer.capture_status().latest_ready);
+    ASSERT_GT(producer.capture_status().serving_serial, serial);
+    const auto& images = producer.capture()->published;
+    ASSERT_EQ(images.size(), 2u);
+    for (const auto& image : images) {
+        ASSERT_FALSE(image.depth.empty());
+        EXPECT_EQ(image.depth.front(), image.coords.x == 0 ? 17 : 29);
+    }
+}
+
+TEST_F(FarWorldSourceCaptureTest, UnchangedCapturePollsVisitNoResidentOrParkedRecords) {
+    std::vector<std::shared_ptr<Chunk>> owners;
+    for (int x = 0; x < 512; ++x) {
+        owners.push_back(WaterOwner({x, 0, 0}));
+        producer.changes()->membership(owners.back(), x % 2 != 0, true);
+    }
+    Request();
+    producer.pump_capture();
+    producer.pump_capture();
+    ASSERT_TRUE(producer.capture_status().latest_ready);
+    const auto before = producer.counters();
+    ASSERT_GT(before.index_visited, 0u);
+    const auto serial = producer.capture_status().serving_serial;
+    const auto decodes = Save::chunk_record_decode_count_for_testing();
+    for (int poll = 0; poll < 32; ++poll) {
+        EXPECT_FALSE(producer.needs_capture_boundary());
+        EXPECT_EQ(producer.pump_capture(64), 0u);
+    }
+    const auto after = producer.counters();
+    EXPECT_EQ(after.tick_items, before.tick_items);
+    EXPECT_EQ(after.index_visited, before.index_visited);
+    EXPECT_EQ(after.query_items, before.query_items);
+    EXPECT_EQ(after.copied_records, before.copied_records);
+    EXPECT_EQ(Save::chunk_record_decode_count_for_testing(), decodes);
+    EXPECT_EQ(producer.capture_status().serving_serial, serial);
+    owners[1]->mark_water_state_dirty();
+    EXPECT_TRUE(producer.needs_capture_boundary());
+}
+
 TEST_F(FarWorldSourceCaptureTest, CopiesAllWindowsAtOneBoundaryAndCoalescesSuccessorEdits) {
     auto first = Edited({0, 0, 0}, 1.0f);
     auto second = Edited({1, 0, 0}, 2.0f);
@@ -1962,6 +2110,7 @@ TEST_F(FarWorldSourceCaptureTest, ChangedCommittedGenerationRefusesUntilFreshBou
     EXPECT_EQ(producer.capture(), accepted);
     EXPECT_EQ(producer.capture()->committed.generation, generation);
     ASSERT_TRUE(producer.refresh_saved_source(root, error)) << error;
+    EXPECT_EQ(producer.capture_boundary_reason(), Producer::CaptureReason::SavedSource);
     producer.pump_capture();
     producer.pump_capture();
     ASSERT_NE(producer.capture(), nullptr);
@@ -2227,6 +2376,119 @@ TEST_F(FarWorldFrozenComposeTest,
             }
         }
     }
+}
+
+TEST_F(FarWorldFrozenComposeTest, ColdRowsPreserveScalarTileFingerprintsAcrossPumpBoundaries) {
+    auto params = Luminumbra::Test::SyntheticTerrainParams();
+    params.caves_enabled = true;
+    params.surface_breaks_enabled = true;
+    world->set_params(params);
+    Producer session({512, 4u * 1024u * 1024u, 300'000, source_memory});
+    reads.members = 512;
+    ASSERT_TRUE(Save{}.save_world(WorldStreamingState{}, root));
+    std::string error;
+    ASSERT_TRUE(session.admit_saved_source(root, reads, error)) << error;
+    ASSERT_TRUE(session.configure_capture({reads, 4, SourceCaptureClock()}));
+    for (const auto mode : {World::FarCaveMode::BandLimited, World::FarCaveMode::BoxFiltered}) {
+        policy.caves = mode;
+        policy.pristine_identity = World::WorldFarVolumeIdentity(*world, mode, policy.numeric, 4);
+        for (const auto tier : {1u, 2u, 3u, 4u, 5u}) {
+            SCOPED_TRACE(::testing::Message() << "tier " << tier << " mode " << int(mode));
+            const auto brick = std::int64_t(World::kFarTierTable[tier - 1].brick_edge_meters);
+            const World::FarVolumeRequest request{
+                {tier, -1, 0}, {-brick, brick}, policy.pristine_identity};
+            Save::AuthorityWindow window;
+            ASSERT_TRUE(Producer::source_window(request.key, window));
+            ASSERT_TRUE(session.request_capture({&window, 1}));
+            session.pump_capture();
+            session.pump_capture();
+            ASSERT_TRUE(session.capture_status().latest_ready);
+
+            // Synchronous composition uses the original point sampler and all three
+            // terrain resolvers. The fingerprint folds every height, both complete
+            // density/material arrays, water and halo samples in canonical order.
+            std::shared_ptr<const World::FarFrozenObservation> scalar, retained;
+            ASSERT_TRUE(session.compose_frozen(*world, request, policy, limits, pool, scalar).ok());
+            auto columns = session.retain_coverage_columns(world);
+            ASSERT_TRUE(columns);
+            ASSERT_TRUE(session.start_coverage(world, {request.key, {}}, policy, limits).ok());
+            World::FarVolumeRequest discovered;
+            while (session.frozen_active())
+                ASSERT_TRUE(session.pump_coverage(257, discovered).result.ok());
+            EXPECT_EQ(discovered.key, request.key);
+            constexpr std::uint64_t nodes = 131 * 131 * 11;
+            World::FarFrozenCaptureWork work({100'000, nodes, 200'000});
+            auto bounded = limits;
+            bounded.work = &work;
+            ASSERT_TRUE(session.start_frozen(world, request, policy, bounded, pool).ok());
+            while (session.frozen_active()) {
+                const auto before = work.counts().density;
+                const auto step = session.pump_frozen(257, retained);
+                ASSERT_TRUE(step.result.ok()) << int(step.result.capture);
+                ASSERT_GT(step.work, 0u);
+                ASSERT_LE(step.work, 257u);
+                ASSERT_LE(work.counts().density - before, step.work);
+            }
+            ASSERT_TRUE(retained);
+            EXPECT_EQ(work.counts().density, nodes);
+            EXPECT_EQ(work.counts().height, 131u * 131u);
+            EXPECT_EQ(work.counts().water, 131u * 131u);
+            EXPECT_EQ(retained->content_identity(), scalar->content_identity());
+            EXPECT_EQ(retained->payload_bytes(), scalar->payload_bytes());
+        }
+    }
+}
+
+TEST_F(FarWorldFrozenComposeTest, ColdRowStopsAtSharedSampleLimit) {
+    ASSERT_NO_FATAL_FAILURE(Capture(WorldStreamingState{}));
+    std::shared_ptr<const World::FarFrozenObservation> output;
+    ASSERT_TRUE(Compose(output).ok());
+    const auto original = output;
+    const auto bytes = pool->used();
+    World::FarFrozenCaptureWork transaction({100'000, 7, 200'000});
+    limits.work = &transaction;
+    ASSERT_TRUE(producer.start_frozen(world, Request(), policy, limits, pool).ok());
+    const auto result = producer.pump_frozen(100'000, output);
+    EXPECT_EQ(result.result.capture, World::FarFrozenCaptureError::WorkLimit);
+    EXPECT_EQ(transaction.counts().density, 7u);
+    EXPECT_FALSE(producer.frozen_active());
+    EXPECT_EQ(output, original);
+    EXPECT_EQ(pool->used(), bytes);
+}
+
+TEST_F(FarWorldFrozenComposeTest, ColdColumnsCannotCrossSourcePublications) {
+    const auto water = std::make_shared<Chunk>(IVec3{0, 0, 0});
+    water->set_state(ChunkState::Idle);
+    water->set_water_authority();
+    water->current_water_resolution.store(4);
+    water->water_bed_mm.assign(16, 1000);
+    water->water_depth_mm.assign(16, 2000);
+    producer.changes()->membership(water, false, true);
+    ASSERT_NO_FATAL_FAILURE(Capture(WorldStreamingState{}));
+    auto columns = producer.retain_coverage_columns(world);
+    ASSERT_TRUE(columns);
+    ASSERT_TRUE(producer.start_coverage(world, {Request().key, {}}, policy, limits).ok());
+    World::FarVolumeRequest discovered;
+    while (producer.frozen_active())
+        ASSERT_TRUE(producer.pump_coverage(257, discovered).result.ok());
+
+    const auto serial = producer.capture()->serial;
+    water->water_depth_mm.assign(16, 7000);
+    const std::array<Save::AuthorityWindow, 1> windows{{{-34, 66, -34, 34}}};
+    ASSERT_TRUE(producer.request_capture(windows));
+    producer.pump_capture();
+    producer.pump_capture();
+    ASSERT_TRUE(producer.capture_status().latest_ready);
+    ASSERT_NE(producer.capture()->serial, serial);
+    std::shared_ptr<const World::FarFrozenObservation> expected, output;
+    ASSERT_TRUE(Compose(expected).ok());
+    ASSERT_TRUE(producer.start_frozen(world, Request(), policy, limits, pool).ok());
+    while (producer.frozen_active())
+        ASSERT_TRUE(producer.pump_frozen(257, output).result.ok());
+    ASSERT_TRUE(output);
+    EXPECT_EQ(output->WaterSample(0, 4, 4),
+              (std::optional<World::FarFrozenWaterSample>{{true, 8}}));
+    EXPECT_EQ(output->content_identity(), expected->content_identity());
 }
 
 TEST_F(FarWorldFrozenComposeTest, UncapturedGapRefusesBeforeComposition) {

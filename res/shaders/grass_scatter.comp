@@ -1,38 +1,22 @@
 #version 450 core
 #extension GL_ARB_gpu_shader_int64: require
 
-// ===========================================================================
-//  #4: GPU grass scatter (compute)..
-//
-// Ports the CPU FoliagePass::rebuild_instances scatter loop to a compute pass:
-// one thread per candidate slot, deterministic splitmix64 placement (bit-exact
-// 64-bit integer math), sea-level + slope hard gates, density*slope*moisture
-// accept, weighted archetype pick. Surviving candidates are stably compacted into
-// the GrassBlades SSBO as the SAME packed 36-byte InstanceRecord the CPU path
-// emits (9 uint words/record), so foliage.vert/.frag + the VAO format are
-// UNCHANGED -- only WHERE generation happens moves to the GPU, removing the
-// per-candidate CPU work + the per-rebuild ~9 MB memcpy into the ring VBO.
-//
-// Per-candidate surface hits use the exact deterministic candidate XZ and the
-// currently uploaded terrain triangles. They are cached per chunk and refreshed
-// on terrain mesh replacement/removal; there is no bilinear height approximation.
-// ===========================================================================
+// The immutable surface slot already carries the exact triangle anchor
+// and biome-approved card. Compute culls, shades and stably compacts this
+// same stream into the CPU fallback's 36-byte record format.
 
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 const uint  kWordsPerBlade = 9u;       // 36-byte InstanceRecord = 9 uint words
-const float kSeaLevel = 0.0;
-const float kWaterMargin = 0.4;
-const float kMaxFoliageSlope = 0.70;
-
 struct GpuChunk {
-    vec4 origin_extent; // xyz = world origin of the chunk footprint, w = extent_m
-    vec4 id_density;    // x = chunk_x, y = chunk_z, z = biome_id, w = maximum density
+    uvec2 basis;
+    uint count;
+    uint quota;
+    vec4 id_density;
 };
 
 layout(std430, binding = 0) readonly buffer ChunkParams { GpuChunk chunks[]; };
-// Exact (height, moisture, slope, local density) per candidate. Invalid hits
-// have zero density, preserving the same 16 bytes per candidate.
+// Exact XYZ and one plus (accepted ordinal * 256 + card index). Zero rejects.
 layout(std430, binding = 1) readonly buffer SurfaceGrid { vec4 surf[]; };
 layout(std430, binding = 2) writeonly buffer GrassBlades { uint blades[]; };
 // Total accepted count followed by DrawArraysIndirectCommand:
@@ -48,7 +32,7 @@ layout(std430, binding = 3) buffer BladeCount {
 };
 // Archetype palette (parallel arrays packed as vec4 for std430 cleanliness):
 //   pal0 = (color.r, color.g, color.b, density_weight)
-//   pal1 = (half_width, height, sways?1:0, 0)
+//   pal1 = (half_width, height, tip weight, 0)
 layout(std430, binding = 4) readonly buffer Archetypes { vec4 pal[]; };
 
 layout(std430, binding = 5) buffer GroupCounts { uint group_counts[]; };
@@ -64,7 +48,7 @@ shared uint accepted_prefix[64];
 uniform int   u_chunk_count;
 uniform int   u_archetype_count;
 uniform float u_total_weight;
-uniform int   u_max_candidates;   // kMaxCandidatesPerChunk (4096)
+uniform int   u_max_candidates;   // kMaxCandidatesPerChunk (8192)
 uniform uint  u_max_instances;    // global pool cap
 uniform float u_density_scale;    // #1b-lush per-preset multiplier
 uniform vec2  u_camera_xz;
@@ -83,16 +67,9 @@ float hash_unit(uint64_t h) {
     return float(uint(h >> 40)) / 16777216.0;
 }
 
-uint64_t placement_hash(int cx, int cz, uint biome, uint idx) {
-    uint64_t h = sm64(uint64_t(uint(cx)) ^ 0x51AF7C3D9E0B12A7UL);
-    h = sm64(h ^ (uint64_t(uint(cz)) * 0xD1B54A32D192ED03UL));
-    h = sm64(h ^ (uint64_t(biome) * 0x9E3779B97F4A7C15UL));
-    h = sm64(h ^ (uint64_t(idx) * 0xA24BAED4963EE407UL));
-    return h;
-}
-
 uint pack_unorm8(vec4 c) {
-    uvec4 u = uvec4(clamp(c, 0.0, 1.0) * 255.0 + 0.5);
+    precise vec4 scaled = clamp(c, 0.0, 1.0) * 255.0;
+    uvec4 u = uvec4(scaled + 0.5);
     return u.x | (u.y << 8) | (u.z << 16) | (u.w << 24);
 }
 
@@ -111,70 +88,39 @@ bool candidate(uint cand, uint c, out uint record[9]) {
     if (int(c) >= u_chunk_count) return false;
 
     GpuChunk ch = chunks[c];
-    vec3 origin = ch.origin_extent.xyz;
-    float extent = ch.origin_extent.w;
-    int cx = int(ch.id_density.x);
-    int cz = int(ch.id_density.y);
-    uint biome = uint(ch.id_density.z);
-    // Match the CPU's positive round-to-nearest slot cutoff. Reject slots
-    // beyond the column maximum before reading the per-anchor surface.
-    float slot = float(cand) + 0.5;
-    if (slot > ch.id_density.w * float(u_max_candidates) * u_density_scale) return false;
+    if (cand >= ch.count || ch.id_density.w * u_density_scale <= 0.0 || u_total_weight <= 0.0)
+        return false;
     vec4 surface = surf[surface_slots[c] * uint(u_max_candidates) + cand];
-    float density = surface.w;
-    if (slot > density * float(u_max_candidates) * u_density_scale) return false;
+    uint choice = uint(surface.w) - 1u;
+    int arch = int(choice & 255u);
+    // A rejected zero wraps to UINT_MAX and fails the quota check.
+    if ((choice >> 8u) >= ch.quota || arch >= u_archetype_count) return false;
+    precise vec2 delta = surface.xz - u_camera_xz;
+    precise float squared = delta.x * delta.x + delta.y * delta.y;
+    if (sqrt(squared) > u_fade_end_m) return false;
+    if (!u_emit) return true;
 
-    uint64_t h0 = placement_hash(cx, cz, biome, cand);
+    uint64_t h0 = sm64(packUint2x32(ch.basis) ^ (uint64_t(cand) * 0xA24BAED4963EE407UL));
     uint64_t h1 = sm64(h0 ^ 0x2545F4914F6CDD1DUL);
     uint64_t h2 = sm64(h1 ^ 0x9E3779B97F4A7C15UL);
     uint64_t h3 = sm64(h2 ^ 0xBF58476D1CE4E5B9UL);
-
-    float fx = hash_unit(h0);
-    float fz = hash_unit(h1);
-    float wx = origin.x + fx * extent;
-    float wz = origin.z + fz * extent;
-
-    // Ring cull (gate: no foliage past the fade end).
-    float inst_dist = length(vec2(wx - u_camera_xz.x, wz - u_camera_xz.y));
-    if (inst_dist > u_fade_end_m) return false;
-
-    float height = surface.x;
-    float moisture = surface.y;
-    float slope = surface.z;
-    if (height <= kSeaLevel + kWaterMargin) return false;
-    if (slope >= kMaxFoliageSlope) return false;
-
-    float slope_head = clamp(1.0 - slope / kMaxFoliageSlope, 0.0, 1.0);
-    float slope_factor = slope_head * slope_head;
-    float moisture_factor = clamp(0.78 + 0.22 * moisture, 0.0, 1.0);
-    float accept = clamp(density * 2.4 * u_density_scale * slope_factor * moisture_factor, 0.0, 1.0);
-    if (hash_unit(h2) > accept) return false;
-
-    // Weighted archetype pick (matches the CPU linear scan).
-    float pick = hash_unit(h3) * u_total_weight;
-    int arch = 0;
-    for (int a = 0; a < u_archetype_count; ++a) {
-        if (pick < pal[a * 2].w) { arch = a; break; }
-        pick -= pal[a * 2].w;
-        arch = a;
-    }
     vec3 acolor = pal[arch * 2].xyz;
     float ahw = pal[arch * 2 + 1].x;
     float aht = pal[arch * 2 + 1].y;
     float sway_scale = pal[arch * 2 + 1].z;
 
-    float size_jit = 0.8 + 0.4 * hash_unit(sm64(h3 ^ 0x123456789ABCDEFUL));
-    float val_jit = 0.72 + 0.42 * hash_unit(sm64(h2 ^ 0xC2B2AE3D27D4EB4FUL));
-    float hue_jit = (hash_unit(sm64(h1 ^ 0x165667B19E3779F9UL)) - 0.5) * 0.10;
-    float cr = acolor.r * val_jit + hue_jit;
-    float cg = acolor.g * val_jit;
-    float cb = acolor.b * val_jit - 0.4 * hue_jit;
+    precise float size_jit = 0.8 + 0.4 * hash_unit(sm64(h3 ^ 0x123456789ABCDEFUL));
+    precise float val_jit = 0.72 + 0.42 * hash_unit(sm64(h2 ^ 0xC2B2AE3D27D4EB4FUL));
+    precise float hue_jit = (hash_unit(sm64(h1 ^ 0x165667B19E3779F9UL)) - 0.5) * 0.10;
+    precise float cr = acolor.r * val_jit + hue_jit;
+    precise float cg = acolor.g * val_jit;
+    precise float cb = acolor.b * val_jit - 0.4 * hue_jit;
 
-    vec2 sway = u_wind_xz * sway_scale;
+    vec2 sway = sway_scale > 0.0 ? u_wind_xz : vec2(0.0);
 
-    record[0u] = floatBitsToUint(wx);
-    record[1u] = floatBitsToUint(height);
-    record[2u] = floatBitsToUint(wz);
+    record[0u] = floatBitsToUint(surface.x);
+    record[1u] = floatBitsToUint(surface.y);
+    record[2u] = floatBitsToUint(surface.z);
     record[3u] = floatBitsToUint(ahw * size_jit);
     record[4u] = floatBitsToUint(aht * size_jit);
     record[5u] = pack_unorm8(vec4(cr, cg, cb, sway_scale));

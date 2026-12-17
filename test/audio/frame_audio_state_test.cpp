@@ -1,4 +1,5 @@
 #include "app/FrameAudioState.h"
+#include "app/WorldContentKit.h"
 
 #include <entt/entt.hpp>
 #include <gtest/gtest.h>
@@ -54,7 +55,20 @@ public:
     void SetMusicVolume(float) override {}
     void SetSfxVolume(float) override {}
     void SetBusVolume(BusId, float) override {}
-    bool StopEvent(AudioEventHandle, bool) override {
+    std::vector<AudioEventHandle> retired;
+    float lastWetness = 0;
+    AudioEventHandle PlayPart(const Luminumbra::Client::App::PartSound& sound,
+                              std::uint64_t site,
+                              std::size_t lod,
+                              const glm::vec3&,
+                              float wetness) override {
+        EXPECT_EQ(sound.soundId, "sound_tuft");
+        EXPECT_EQ(lod, 0u);
+        lastWetness = wetness;
+        return site + 1;
+    }
+    bool StopEvent(AudioEventHandle handle, bool) override {
+        retired.push_back(handle);
         return true;
     }
     bool SetEventPosition(AudioEventHandle, const glm::vec3&) override {
@@ -102,6 +116,25 @@ TEST(FrameAudioState, PropRecordingChoicePreservesFallbackAndWorldLifetime) {
     frame.Reset(&backend);
     EXPECT_TRUE(backend.props.empty());
     EXPECT_TRUE(frame.props.Submit(cue));
+}
+
+TEST(FrameAudioState, RustleUpdatesOneSiteAndRetiresOnChangeLossAndReset) {
+    using namespace Luminumbra::Client::App;
+    const PartSound sound{"sound_tuft", "ambient_forest", AcousticClass::Rustle, 2};
+    FrameAudioState state;
+    RecordingAudio audio;
+    state.UpdateRustle(audio, &sound, 5, {}, 0);
+    state.UpdateRustle(audio, &sound, 5, {}, 0.8f);
+    EXPECT_TRUE(audio.retired.empty());
+    EXPECT_EQ(state.rustleHandle, 6u);
+    EXPECT_FLOAT_EQ(audio.lastWetness, 0.8f);
+    state.UpdateRustle(audio, &sound, 9, {}, 0);
+    state.UpdateRustle(audio, nullptr, 0, {}, 0);
+    EXPECT_EQ(state.rustleHandle, 0u);
+    state.UpdateRustle(audio, &sound, 12, {}, 0);
+    state.Reset(&audio);
+    EXPECT_EQ(audio.retired, (std::vector<AudioEventHandle>{6, 10, 13}));
+    EXPECT_EQ(state.rustleHandle, 0u);
 }
 
 void ExpectFresh(const FrameAudioState& audio) {

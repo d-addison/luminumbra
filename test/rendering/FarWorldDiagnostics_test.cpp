@@ -366,11 +366,15 @@ TEST(FarWorldDiagnostics, SessionBenchmarkPreservesPublicationMetadata) {
     EXPECT_FALSE(FarWorldReportState(*output).coverage_settled);
     SampleRing ring(2);
     capture_far_world_authority(ring.append(23).far_world, *output, false);
+    ring.at(23).far_render.session_ms = 4.5;
     output->refresh_work.reset();
     capture_far_world_authority(ring.append(24).far_world, *output, false);
     nlohmann::json report;
     add_far_world_reporting(report, ring);
+    add_distributions(report, ring);
     const auto parsed = nlohmann::json::parse(report.dump());
+    EXPECT_EQ(parsed.at("frame_samples").at(0).at("cpu_far_session_ms"), 4.5);
+    EXPECT_EQ(parsed.at("frame_samples").at(1).at("cpu_far_session_ms"), 0.0);
     const auto& row = parsed["far_world"]["frames"][0];
     EXPECT_EQ(row["authority_kind"], "session");
     EXPECT_EQ(row["content_identity"], "0");
@@ -410,6 +414,48 @@ TEST(FarWorldDiagnostics, SessionBenchmarkPreservesPublicationMetadata) {
     capture_far_world_authority(pending, *output, true);
     EXPECT_TRUE(pending.coverage_settled);
     EXPECT_EQ(pending.content_identity, 42u);
+}
+
+TEST(FarWorldDiagnostics, SessionBenchmarkProjectsSameFrameWorkAndReadiness) {
+    using namespace Luminumbra::Client::Measurement;
+    auto input = std::make_unique<FarWorldHandoffDiagnosticSnapshot>();
+    auto output = std::make_unique<FarWorldDiagnosticSnapshot>();
+    FillSessionManifest(*input);
+    input->upload.tiers.back().dispatched = 2;
+    input->upload.tiers.back().completed = 1;
+    input->upload.tiers.back().rejected = 1;
+    input->upload.horizon_refused = true;
+    input->tiles[0].observation.target_water_known_dry = false;
+    ProjectSessionManifest(*input, *output);
+    const auto observed = ProjectFarBudget(*output);
+    EXPECT_EQ(observed.tiers.back().work.dispatched, 2u);
+    EXPECT_EQ(observed.tiers.back().work.completed, 1u);
+    EXPECT_FALSE(FarWorldReportState(*output).coverage_settled);
+    SampleRing ring(1);
+    capture_far_world_authority(ring.append(input->frame).far_world, *output, false);
+    nlohmann::json report;
+    add_far_world_reporting(report, ring);
+    const auto& row = report.at("far_world").at("frames").at(0);
+    EXPECT_EQ(row.at("captured"), true);
+    EXPECT_EQ(row.at("complete"), true);
+    EXPECT_EQ(row.at("advancement_occurred"), true);
+    EXPECT_EQ(row.at("ladder_water_available"), true);
+    EXPECT_EQ(row.at("frame_upload").at("horizon_refused"), true);
+    const auto& tier = row.at("tiers").at(4);
+    EXPECT_EQ(tier.at("water_known_dry_tiles"), 1);
+    EXPECT_EQ(tier.at("water_wet_tiles"), 1);
+    EXPECT_EQ(tier.at("request_rejected"), 0);
+    EXPECT_EQ(tier.at("budget_evicted"), 0);
+    EXPECT_EQ(tier.at("dispatched"), 2);
+    EXPECT_EQ(tier.at("completed"), 1);
+    EXPECT_EQ(tier.at("rejected"), 1);
+    EXPECT_EQ(tier.at("stuck_building"), 0);
+    EXPECT_EQ(tier.at("oldest_building_age_frames"), 0);
+    ++output->frame;
+    ProjectFarWorldSessionDiagnostic(*input, output->numeric, *output);
+    EXPECT_FALSE(output->advanced);
+    EXPECT_EQ(output->upload.tiers.back().dispatched, 0u);
+    EXPECT_FALSE(output->upload.horizon_refused);
 }
 
 TEST(FarWorldDiagnostics, SessionManifestIdentityIsOrderIndependent) {
@@ -1046,6 +1092,53 @@ TEST(FarBudgetMeasurement, ColdFillIncludesWarmupAndRequiresCurrentCoverage) {
     snapshot.complete = true;
     snapshot.tile_count = snapshot.tiles.size() + 1;
     EXPECT_FALSE(ProjectFarBudget(snapshot).accepted);
+}
+
+TEST(FarBudgetMeasurement, TierWorkTotalsIncludeWarmupAndSeparateMeasuredRenders) {
+    using namespace Luminumbra::Client::Measurement;
+    FarBudgetMeasurement measurement(4);
+    FarBudgetObservation observation;
+    auto& work = observation.tiers[1].work;
+    observation.render_frame = 1;
+    work = {.dispatched = 2, .build_attempts = 2};
+    ASSERT_TRUE(measurement.record(observation, 1, 1));
+    observation.render_frame = 2;
+    work = {.dispatched = 1,
+            .completed = 2,
+            .uploaded = 1,
+            .rejected = 1,
+            .build_attempts = 1,
+            .upload_attempts = 1,
+            .upload_bytes = 100,
+            .successful_upload_bytes = 100};
+    ASSERT_TRUE(measurement.record(observation, 2, 1));
+    observation.render_frame = 3;
+    work = {.completed = 1,
+            .uploaded = 1,
+            .upload_attempts = 1,
+            .upload_bytes = 50,
+            .successful_upload_bytes = 50};
+    ASSERT_TRUE(measurement.record(observation, 3, 1, 400));
+    observation.render_frame = 4;
+    work = {};
+    ASSERT_TRUE(measurement.record(observation, 4, 1, 401));
+    nlohmann::json report;
+    add_far_budget_reporting(report, measurement, true);
+    const auto& block = report.at("far_budget");
+    EXPECT_EQ(block.at("frames").back().at("tiers").at(1).at("work").at("uploaded"), 0);
+    ASSERT_TRUE(block.contains("work_scope"));
+    EXPECT_EQ(block.at("work_scope"), "per_render_frame");
+    const auto& totals = block.at("work_totals");
+    ASSERT_EQ(totals.size(), kFarTierCount);
+    EXPECT_EQ(totals.at(0).at("capture").at("dispatched"), 0);
+    EXPECT_EQ(totals.at(1).at("tier"), 2);
+    const auto& all = totals.at(1).at("capture");
+    EXPECT_EQ(all.at("dispatched"), 3);
+    EXPECT_EQ(all.at("completed"), 3);
+    EXPECT_EQ(all.at("uploaded"), 2);
+    EXPECT_EQ(all.at("rejected"), 1);
+    EXPECT_EQ(all.at("upload_bytes"), 150);
+    EXPECT_EQ(totals.at(1).at("measured"), block.at("frames").at(2).at("tiers").at(1).at("work"));
 }
 
 TEST(FarBudgetMeasurement, EpochChangeResetsFill) {

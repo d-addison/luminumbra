@@ -1,0 +1,24 @@
+{
+  "schema": "luminumbra.canopy.v1",
+  "kit_id": "atlas",
+  "material_version": 1,
+  "acoustic_version": 1,
+  "part": "fixture_oak",
+  "sound_part": "fern",
+  "sound_id": "sound_fern",
+  "roles": {"trunk": "stem", "branches": "wood", "leaves": "crown"},
+  "wind": {"root_m": 0, "strength": 0.2, "max_displacement_m": 0.08},
+  "atlas": {
+    "grid": 4, "tile_px": 128, "center_m": [0, 2, 0], "radius_m": 2.5,
+    "views_sha256": "e7d9d5eb9264b29252f32ef50fd2f37b6e8cc06bae2ad7de02e4dcb1ece9eedc"
+  },
+  "levels": [
+    {"level": 0, "switch_m": 0, "max_deviation_m": 0, "triangles": 768,
+     "mesh_sha256": "47d01663abc7dde31e06f08fb548d5fbfe997f1a612331c2625ab65dc02bc51c"},
+    {"level": 1, "switch_m": 28, "max_deviation_m": 0.01, "triangles": 192,
+     "mesh_sha256": "57fa19f1e561081f2aec6575914f14b2339a5ecad6d59e5ae2293e9a66090e02"},
+    {"level": 2, "switch_m": 48, "max_deviation_m": 0.02, "triangles": 48,
+     "mesh_sha256": "94ab163ea077580796468b9f0ceba38ae7640782a27e6d050e171f24ca78fee9"},
+    {"level": 3, "switch_m": 80, "max_deviation_m": 0.04, "triangles": 2}
+  ]
+}

@@ -33,10 +33,14 @@ class JobSystem;
 namespace Luminumbra::Rendering {
 
 class Camera;
+enum class BodyPass;
+struct BodyViewFrame;
 class StaticDrawPass;
 class Shader;
 struct Mesh;
 class TreeShadowCasterIndex;
+struct Canopy;
+struct CanopySource;
 
 // Uniform counts for the per-batch (static props) and per-creature (skinned) draw loops.
 inline constexpr std::size_t kStaticBatchUniformCount = 11;
@@ -76,6 +80,13 @@ public:
     // Bounded cache selection and support checks; resident meshes only, independent of frustum.
     void prepare_shadow_casters(const RenderContext& ctx, entt::registry& registry, bool impostors);
     void draw_shadow_casters(Shader& caster, const ShadowCasterView& view);
+    // Explicit per-frame selection. Empty by default, including all live hosts.
+    void
+    select_body_view(entt::entity owner, std::shared_ptr<const BodyViewFrame> frame, BodyPass pass);
+    bool has_body_caster() const {
+        return m_bodyCaster != nullptr;
+    }
+    void draw_shadow_casters(const glm::mat4& light_space);
     struct ShadowCasterWork {
         std::size_t candidate_visits = 0; // BVH nodes, including internal nodes and refused leaves
         std::size_t submitted_instances = 0;
@@ -103,7 +114,7 @@ public:
     void init_instanced_static_mesh(const std::filesystem::path& root_path);
     // non-instanced skinned draw stage (skinned_mesh.vert +
     // g_buffer.frag) with a joint-palette SSBO fed by the  runtime.
-    void init_skinned_mesh(const std::filesystem::path& root_path);
+    void init_skinned_mesh(const std::filesystem::path& root_path, bool body_caster = false);
     // the G-buffer FBO + attachments are REGISTRY-OWNED
     // (allocated/resized/destroyed by the registry, the rendering pilot-gate
     // ownership leg). The GBuffer struct caches the owned GL ids so every
@@ -171,6 +182,8 @@ public:
     // Register a runtime-built mesh under a synthetic key (e.g. "procgen://tree_3_leaf") so the
     // instanced static-mesh path + tree rendering LOD can draw it -- the vast procedural-tree
     // palette.
+    void bind_canopy(std::shared_ptr<const Canopy> tree);
+    CanopySource canopy_source(const glm::vec3& camera, bool atlas) const;
     void register_cached_mesh(const std::string& key, std::unique_ptr<Mesh> mesh);
     [[nodiscard]] bool has_cached_mesh(const std::string& key) const;
     // Read-only residency diagnostic; never requests or loads an asset.
@@ -252,6 +265,11 @@ private:
     };
     std::vector<ImpostorInstance>
         m_impostorInstances; // reused per frame (keep capacity, no realloc)
+    entt::entity m_bodyOwner = entt::null;
+    std::shared_ptr<const BodyViewFrame> m_bodyFrame;
+    BodyPass m_bodyPass{};
+    const Mesh* m_bodyCaster = nullptr;
+    std::unique_ptr<Shader> m_bodyShader;
     GLuint m_jointPaletteSSBO = 0;
     std::size_t m_jointPaletteSSBOCapacityBytes = 0;
 
@@ -285,6 +303,8 @@ private:
         mutable std::uint32_t supportGeneration = 0;
         mutable bool supportRemoved = false;
     };
+    std::shared_ptr<const Canopy> m_canopy;
+    int tree_level(const CachedStaticProp& prop, float distance, bool atlas) const;
     std::vector<CachedStaticProp> m_staticPropCache;
     StaticPropSpatialIndex m_staticPropIndex;
     std::vector<std::size_t> m_staticPropAllCandidates;
@@ -328,7 +348,9 @@ private:
         std::vector<glm::mat4> mats;
         std::vector<glm::vec3> tints;
         StaticPropStreamSelection selection;
-        bool active = false; // appeared this frame
+        bool active = false;    // appeared this frame
+        float windStrength = 1; // authored material lane, shared with shadows
+        int canopyLevel = 0;
     };
     std::unordered_map<std::uint64_t, InstanceBatchCached> m_visibleGroups;
     struct ShadowCasterMaterial {

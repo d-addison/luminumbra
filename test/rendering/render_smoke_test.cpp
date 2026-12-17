@@ -2100,7 +2100,7 @@ TEST(RenderSmokeTest, ShaderProgramManifestVariantsLink) {
             glDeleteProgram(gl_program);
         }
     }
-    EXPECT_EQ(linked, 71u);
+    EXPECT_EQ(linked, 72u);
     EXPECT_TRUE(DrainGlErrors().empty());
 }
 
@@ -12358,11 +12358,11 @@ bool WritePassLayoutSources(const fs::path& root) {
                              "void main() { color = vec4(1.0); }\n");
 }
 
-template<typename Pass>
-void CheckPassLayoutAdoption(const fs::path& root,
-                             std::string_view name,
-                             void (Pass::*initialize)(const fs::path&),
-                             std::size_t rejected_programs) {
+template<typename Pass, typename Init>
+void CheckPassLayoutAdoptionWith(const fs::path& root,
+                                 std::string_view name,
+                                 Init initialize,
+                                 std::size_t rejected_programs) {
     SCOPED_TRACE(name);
     const auto* entry = FindPassShaderLayout(name);
     ASSERT_NE(entry, nullptr);
@@ -12396,7 +12396,7 @@ void CheckPassLayoutAdoption(const fs::path& root,
             }
         } cleanup{pass};
         ProgramDeletionCapture capture;
-        (pass.*initialize)(root);
+        initialize(pass, root);
         EXPECT_EQ(ProgramDeletionCapture::Current().count, rejects ? rejected_programs : 0u);
         if constexpr (requires { pass.shader(); }) {
             const Shader* shader = pass.shader().get();
@@ -12417,6 +12417,18 @@ void CheckPassLayoutAdoption(const fs::path& root,
         EXPECT_EQ(glGetError(), GL_NO_ERROR);
     }
     ASSERT_TRUE(WriteLayoutShader(fragment, compatible));
+}
+
+template<typename Pass>
+void CheckPassLayoutAdoption(const fs::path& root,
+                             std::string_view name,
+                             void (Pass::*initialize)(const fs::path&),
+                             std::size_t rejected_programs) {
+    CheckPassLayoutAdoptionWith<Pass>(
+        root,
+        name,
+        [initialize](Pass& pass, const fs::path& path) { (pass.*initialize)(path); },
+        rejected_programs);
 }
 
 // Observe real driver submissions through the public pass, restoring GL entry points.
@@ -13806,7 +13818,11 @@ TEST(RenderSmokeTest, PassesDiscardLayoutMismatchesAndKeepCompatiblePrograms) {
     ASSERT_TRUE(WritePassLayoutSources(root));
     CheckPassLayoutAdoption(root, "gbuffer_geometry", &GBufferPass::init_geometry_shader, 2);
     CheckPassLayoutAdoption(root, "gbuffer_static", &GBufferPass::init_instanced_static_mesh, 2);
-    CheckPassLayoutAdoption(root, "gbuffer_skinned", &GBufferPass::init_skinned_mesh, 2);
+    CheckPassLayoutAdoptionWith<GBufferPass>(
+        root,
+        "gbuffer_skinned",
+        [](GBufferPass& pass, const fs::path& path) { pass.init_skinned_mesh(path); },
+        2);
     CheckPassLayoutAdoption(root, "gbuffer_impostor", &GBufferPass::init_instanced_static_mesh, 1);
     for (const auto* name : {"ssao", "ssao_blur", "ssao_gtao", "ssao_bilateral_upsample"})
         CheckPassLayoutAdoption(root, name, &SsaoPass::init_shaders, 1);

@@ -7,6 +7,7 @@
 // the instanced tree/rock/bush palette builders. Everything here is
 // render-only decoration — never sim state, never hashed.
 
+#include "app/PlantVisuals.h"
 #include "luminumbra_common/components/PlantComponents.h"
 #include "rendering/passes/PlantProcgenPass.h"
 
@@ -49,6 +50,7 @@ struct ProcgenPlantState {
     // plant re-bake knows to rebuild the cached scatter geometry. The sim tier is keyed separately.
     std::uint64_t scatterRevision = 0;
     std::uint64_t lastCombinedPlantSig = 0; // cache key for the composited scatter+sim mesh upload
+    PlantVisuals live;
     // Cache of the last-baked procedural TREE mesh, so the creature timelapse can draw the
     // programmatic trees AND the moving creature markers through the single PlantProcgenPass
     // (creatures are appended to this each frame).

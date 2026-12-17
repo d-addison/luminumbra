@@ -2,6 +2,9 @@
 #include "ModeHelpers.h"
 #include "Modes.h"
 
+#include "luminumbra_common/net/BodyPrediction.h"
+#include "luminumbra_common/net/NetworkSim.h"
+
 namespace fs = std::filesystem;
 
 // ---------------------------------------------------------------------------
@@ -430,4 +433,70 @@ int RunReplicate(const ServerCliOptions& options) {
                          snapshot_bytes,
                          est_kbps_per_client);
     return 0;
+}
+
+// Explicit headless body fixture. No CLI path selects this overload. The
+// caller owns the NetworkSim and the roster so loss, retries and changes of
+// storage order do not reconstruct the connection or restart its clock.
+bool RunReplicate(Luminumbra::Net::NetworkSim& network,
+                  Luminumbra::Net::ReplicationServer& server,
+                  Luminumbra::Net::ReplicationClient& client,
+                  luminumbra::body::BodyRegistry& group,
+                  const Luminumbra::Net::BodyPredictionProxy& proxy,
+                  std::uint32_t profile_epoch,
+                  const std::vector<Luminumbra::Net::BodyInterestCandidate>& visible) {
+    namespace body = luminumbra::body;
+    namespace net = Luminumbra::Net;
+    network.Tick();
+    server.PumpInbound();
+    const auto id = client.player_id();
+    const auto* inbox = server.BodyInbox(id);
+    if (!inbox || group.empty() || group.size() > net::kMaxBodyPageRecords ||
+        proxy.candidates.size() > body::kSweepCandidateBudget)
+        return false;
+    // The A1 ledger includes a diagnostic log. This fixture only copies a
+    // bounded log, and leaves it with the inbox after extracting new results.
+    constexpr auto max_receipts =
+        net::kBodyHistoryTicks * (2 * body::kMaxNewEdgesPerCommand + body::kMaxQueuedEdges);
+    if (inbox->ledger().history().size() > max_receipts)
+        return false;
+    auto scratch = group;
+    auto* owner = scratch.Find(inbox->ledger().state().key);
+    if (!owner || owner->ledger.state().tick != inbox->consumed_tick())
+        return false;
+    // Resolve once, in the stage-major pipeline. Commit exactly its settled
+    // state and new receipts to the transport ledger only after group success.
+    owner->ledger = inbox->ledger();
+    const auto first = owner->ledger.history().size();
+    const auto tick = owner->ledger.next_tick();
+    body::StepHooks hooks;
+    hooks.candidates = [&](const body::BodyKey&,
+                           const body::BodyState& state,
+                           body::CandidateSet& set,
+                           body::WorkBudget& budget) {
+        return proxy.Gather(state, set, budget);
+    };
+    const auto step = body::StepBodies(scratch, tick, hooks);
+    if (step.status != body::StepStatus::Published || step.published.size() != group.size())
+        return false;
+    const auto bytes = net::EncodeBodyCorrection(scratch, profile_epoch, proxy.revision);
+    if (bytes.empty())
+        return false;
+    body::ResolvedTick committed;
+    committed.tick = tick;
+    committed.next = owner->ledger.state();
+    const auto& receipts = owner->ledger.history();
+    committed.receipts.assign(receipts.begin() + static_cast<std::ptrdiff_t>(first),
+                              receipts.end());
+    committed.resync_requested = owner->ledger.resync_requested();
+    if (!server.CommitBodyTick(id, std::move(committed)))
+        return false;
+    owner->ledger = body::IntentLedger(owner->ledger.state());
+    group = std::move(scratch);
+    if (server.SendBodyState(id, bytes, tick) != net::ReplicationServer::BodySend::Sent ||
+        server.BroadcastBodySnapshots(tick, visible, 48000).sent == 0)
+        return false;
+    client.PumpInbound();
+    server.PumpInbound();
+    return true;
 }

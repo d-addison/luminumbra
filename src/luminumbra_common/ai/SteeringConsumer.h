@@ -1,7 +1,5 @@
 #pragma once
 
-#include "CreatureTickAdmission.h"
-
 //  the STEERING CONSUMER — blends the  bias systems' outputs into the creature wish
 // velocity before the physics bridge applies it. This is the INTEGRATION layer between the bias
 // producers (PredatorPackSystem / MigrationSystem / TerritorySystem, which run in slot 7 and
@@ -17,6 +15,7 @@
 
 #include "../components/CoreComponents.h"
 #include "../components/CreatureComponents.h"
+#include "../components/InstinctComponents.h"
 #include "../components/MigratoryComponents.h"
 #include "../components/PackHunterComponents.h"
 #include "../components/TerritoryComponents.h"
@@ -25,6 +24,22 @@
 namespace luminumbra::ai {
 
 namespace Comp = ::Luminumbra::Components;
+
+// Select the executor's already flocked wish before mate seeking, pack,
+// migration, territory and survival modify it. A missing executor means
+// hold, even if an old intent component survives a profile change.
+inline void SelectInstinctWish(const entt::registry& registry,
+                               entt::entity e,
+                               Comp::CreatureComponent& creature) {
+    creature.wish_x = 0.0f;
+    creature.wish_z = 0.0f;
+    if (registry.all_of<Comp::ActionPlanComponent, Comp::LocomotionProfile>(e)) {
+        if (const auto* intent = registry.try_get<Comp::LocomotionIntentComponent>(e)) {
+            creature.wish_x = intent->wish_xz.x;
+            creature.wish_z = intent->wish_xz.y;
+        }
+    }
+}
 
 struct SteeringConsumerStats {
     int packed = 0;   // predators steered by a pack flank direction

@@ -14,10 +14,12 @@
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <limits>
 #include <map>
 #include <memory>
 #include <nlohmann/json.hpp>
+#include <optional>
 #include <set>
 #include <span>
 #include <sstream>
@@ -32,13 +34,17 @@
 #include "../support/WorldgenTestData.h"
 #include "luminumbra/core/Types.h"
 #include "luminumbra_client/app/SessionExit.h"
+#include "luminumbra_client/rendering/FarWorldSessionLimits.h"
 #include "luminumbra_common/core/JobSystem.h"
+#include "luminumbra_common/persistence/SaveTransaction.h"
 #include "luminumbra_common/persistence/WorldPersistenceRoundtrip.h"
 #include "luminumbra_common/persistence/WorldSaveService.h"
 #include "luminumbra_common/systems/PhysicsSystem.h"
 #include "luminumbra_common/systems/SHIELD_WorldSystem.h"
 #include "luminumbra_common/systems/WaterSystem.h"
 #include "luminumbra_common/world/Chunk.h"
+#include "luminumbra_common/world/FarAuthorityOverlay.h"
+#include "luminumbra_common/world/FarFrozenObservation.h"
 #include "luminumbra_common/world/GameSession.h"
 #include "luminumbra_common/world/StreamingBounds.h"
 
@@ -1198,6 +1204,290 @@ TEST(WorldDurableResidency, ChunkWaterRevisionMonotonic) {
     chunk.clear_water_state_dirty();
     EXPECT_EQ(chunk.water_revision(), 2u);
     EXPECT_FALSE(chunk.is_water_state_dirty());
+}
+
+namespace Far = Luminumbra::World;
+namespace Save = Luminumbra::Persistence;
+
+Luminumbra::World::FarWorldAuthorityConfig SavedCaptureConfig() {
+    auto limits = Luminumbra::Rendering::FarWorldSessionLimits(
+        [](const void*) noexcept -> std::uint64_t { return 0; });
+    limits.source.memory = std::make_shared<Far::FarVolumeMemoryPool>(256u * 1024u * 1024u);
+    return {limits.source, limits.capture};
+}
+
+void CaptureSavedWindow(GameSession& session, Save::WorldSaveService::AuthorityWindow window) {
+    std::string error;
+    ASSERT_TRUE(session.EnableFarWorldAuthorityProducer(SavedCaptureConfig(), error)) << error;
+    const auto binding = session.AcquireFarWorldCaptureBinding();
+    ASSERT_TRUE(binding.current());
+    ASSERT_TRUE(binding.producer->request_capture({&window, 1}));
+    ASSERT_TRUE(session.PumpFarWorldAuthorityCapture());
+    ASSERT_TRUE(session.PumpFarWorldAuthorityCapture());
+    ASSERT_TRUE(binding.producer->capture_status().latest_ready)
+        << binding.producer->capture_read_error();
+    ASSERT_NE(binding.producer->capture(), nullptr);
+}
+
+constexpr std::size_t kLatticeSamples = 17u * 17u * 17u;
+
+TEST(FarSavedWorld, PristineFirstSnapshotDoesNotExhaustCommittedAcquisition) {
+    DurableFixture fx(true, true);
+    ASSERT_TRUE(fx.created) << fx.error;
+    const auto initial = fx.world->GetInitialChunkLoadList(fx.spawn);
+    ASSERT_GE(initial.size(), 1875u);
+    const auto edited = initial.front();
+    for (const auto& coords : initial) {
+        auto chunk = std::make_shared<Chunk>(coords);
+        chunk->set_state(ChunkState::Idle);
+        chunk->sdf_data.assign(kLatticeSamples, 1.0f);
+        chunk->mark_sdf_generated_current_params();
+        if (coords == edited) {
+            chunk->sdf_data.front() = -3.0f;
+            chunk->mark_voxel_data_dirty();
+        }
+        ASSERT_TRUE(fx.world->adopt_streamed_chunk(chunk));
+    }
+    ASSERT_TRUE(fx.session->SaveWorldStateTo(fx.session->GetWorldSaveDir(), nullptr, true));
+    const auto id = fx.session->GetMetadata().worldId;
+    // Separate the authority record budget from the bounded header scan.
+    auto limits = SavedCaptureConfig().capture.read;
+    limits.records = 1;
+    limits.headers = 8192;
+    limits.compressed_member_bytes = 64u * 1024u * 1024u;
+    limits.decoded_member_bytes = 128u * 1024u * 1024u;
+    Save::WorldSaveService::AuthorityWindowReader reader;
+    std::string error;
+    ASSERT_TRUE(reader.admit(fx.session->GetWorldSaveDir(), limits, error)) << error;
+    const Save::WorldSaveService::AuthorityWindow window{
+        edited.x - 24, edited.x + 24, edited.z - 24, edited.z + 24};
+    const auto result = reader.read(window, limits);
+    EXPECT_EQ(result.membership, Save::WorldSaveService::AuthorityMembership::Present)
+        << result.error;
+    EXPECT_EQ(result.chunks.size(), 1u);
+    limits.headers = 1024;
+    EXPECT_EQ(reader.read(window, limits).membership,
+              Save::WorldSaveService::AuthorityMembership::Unavailable);
+    for (const bool reopen : {false, true}) {
+        SCOPED_TRACE(reopen);
+        if (reopen) {
+            ASSERT_TRUE(fx.session->LoadWorld(id));
+        }
+        ASSERT_NO_FATAL_FAILURE(CaptureSavedWindow(*fx.session, window));
+        const auto& chunks =
+            fx.session->GetFarWorldAuthorityProducer()->capture()->committed.chunks;
+        ASSERT_EQ(chunks.size(), 1u);
+        EXPECT_EQ(chunks.front()->get_coords(), edited);
+        EXPECT_EQ(chunks.front()->sdf_data.front(), -3.0f);
+    }
+}
+
+std::map<fs::path, std::string> SavedFiles(const fs::path& root) {
+    std::map<fs::path, std::string> result;
+    for (const auto& entry : fs::recursive_directory_iterator(root)) {
+        if (entry.is_regular_file()) {
+            std::ifstream input(entry.path(), std::ios::binary);
+            EXPECT_TRUE(input.good());
+            result.emplace(entry.path().lexically_relative(root),
+                           std::string(std::istreambuf_iterator<char>(input), {}));
+        }
+    }
+    return result;
+}
+
+TEST(FarSavedWorld, RefusesCorruptAndForeignOverlaysBeforeEntryOrSave) {
+    DurableFixture fx(true, true);
+    ASSERT_TRUE(fx.created) << fx.error;
+    ASSERT_TRUE(fx.session->SaveWorld());
+    const auto root = fx.session->GetWorldSaveDir();
+    ASSERT_FALSE(fs::exists(root / "far"));
+    const auto id = fx.session->GetMetadata().worldId;
+    const auto path = Far::FarOverlayPath(root, {1, 0, 0});
+    std::string foreign_key, foreign_snapshot;
+    ASSERT_EQ(Far::EncodeFarOverlay({{1, 2, 0}, 1, {}}, foreign_key), Far::FarOverlayError::None);
+    ASSERT_EQ(Far::EncodeFarOverlay({{1, 0, 0}, 1, {}}, foreign_snapshot),
+              Far::FarOverlayError::None);
+    for (const auto& bytes : {std::string("FSV1"), foreign_key, foreign_snapshot}) {
+        ASSERT_TRUE(Save::WorldSaveService::write_file_durably(path, bytes));
+        const auto before = SavedFiles(root);
+        EXPECT_FALSE(fx.session->LoadWorld(id));
+        EXPECT_EQ(SavedFiles(root), before);
+        EXPECT_FALSE(fx.session->LoadWorldStateFrom(root));
+        EXPECT_FALSE(fx.session->SaveWorld());
+        EXPECT_EQ(SavedFiles(root), before);
+    }
+    ASSERT_TRUE(fs::remove(path));
+    EXPECT_TRUE(fx.session->SaveWorld());
+}
+
+// A single closed lattice corner shared by the five sample grids, outside spawn residency.
+constexpr Far::FarVolumePosition kFarNode{1088, 576, 1088};
+constexpr float kEditedDensity = -7.123f;
+std::shared_ptr<Chunk> MakeFarEdit(int x) {
+    auto chunk = std::make_shared<Chunk>(IVec3(x, 36, 68));
+    chunk->set_state(ChunkState::Idle);
+    chunk->sdf_data.assign(kLatticeSamples, 4.0f);
+    chunk->sdf_data.front() = kEditedDensity;
+    chunk->material_data.assign(kLatticeSamples, 11);
+    chunk->mark_voxel_data_dirty();
+    return chunk;
+}
+
+Far::FarTileKey SavedTile(std::uint8_t tier) {
+    const auto edge = Far::FarTileEdgeMeters(tier);
+    return {tier, kFarNode.x / edge, kFarNode.z / edge};
+}
+
+void ExpectSavedEdits(const fs::path& root) {
+    Save::SnapshotIndex index;
+    ASSERT_TRUE(Save::read_snapshot_index(root, index, nullptr));
+    for (std::uint8_t tier = 1; tier <= 5; ++tier) {
+        SCOPED_TRACE(static_cast<unsigned>(tier));
+        const auto key = SavedTile(tier);
+        const auto decoded = Far::ReadFarOverlay(root, key);
+        ASSERT_EQ(decoded.error, Far::FarOverlayError::None);
+        const auto path = Far::FarOverlayPath({}, key).generic_string();
+        const auto member = std::ranges::find(index.members, path, &Save::SnapshotMember::path);
+        ASSERT_NE(member, index.members.end());
+        EXPECT_EQ(member->cls, Save::MemberClass::Derived);
+        EXPECT_TRUE(member->present);
+        EXPECT_EQ(decoded.tile.generation, member->generation);
+        std::optional<Far::FarVolumeSample> sample;
+        ASSERT_EQ(Far::SampleFarOverlay({&decoded.tile, 1}, tier, kFarNode, 0, 1, sample),
+                  Far::FarOverlaySampleError::None);
+        ASSERT_TRUE(sample.has_value());
+        const auto value = sample.value_or(Far::FarVolumeSample{});
+        EXPECT_EQ(value.density, Far::QuantizeFarDensity(kEditedDensity) / Far::kFsv1DensityScale);
+        EXPECT_EQ(value.material, 11);
+    }
+}
+
+TEST(FarSavedWorld, EveryTierSurvivesEvictionReopenAndAnotherEditInTheSameTile) {
+    DurableFixture fx(true, true);
+    ASSERT_TRUE(fx.created) << fx.error;
+    auto chunk = MakeFarEdit(68);
+    const auto coords = chunk->get_coords();
+    const std::weak_ptr<Chunk> old_owner = chunk;
+    ASSERT_TRUE(fx.world->adopt_streamed_chunk(chunk));
+    const auto root = fx.session->GetWorldSaveDir();
+    const auto id = fx.session->GetMetadata().worldId;
+    ASSERT_TRUE(fx.session->SaveWorldState());
+    ASSERT_NO_FATAL_FAILURE(ExpectSavedEdits(root));
+    const auto original = SavedFiles(root / "far");
+    ASSERT_TRUE(fx.session->SaveWorldState());
+    EXPECT_EQ(SavedFiles(root / "far"), original);
+    fx.world->debug_set_streaming_radius_cap(1);
+    fx.Settle(fx.SpawnAnchor(), 4);
+    ASSERT_FALSE(fx.world->find_streamed_chunk(coords));
+    chunk.reset();
+    ASSERT_TRUE(fx.session->LoadWorld(id));
+    auto* world = fx.session->GetWorldSystem();
+    ASSERT_TRUE(old_owner.expired());
+    ASSERT_FALSE(world->find_streamed_chunk(coords));
+    ASSERT_TRUE(world->snapshot_parked_chunks().empty());
+    ASSERT_NO_FATAL_FAILURE(ExpectSavedEdits(root));
+    // The next complete tile has a second contributor and only the new one is resident.
+    ASSERT_TRUE(world->adopt_streamed_chunk(MakeFarEdit(72)));
+    ASSERT_TRUE(fx.session->SaveWorldState());
+    ASSERT_NO_FATAL_FAILURE(ExpectSavedEdits(root));
+    ASSERT_TRUE(world->restore_authoritative_chunk(coords));
+    const auto restored = world->find_streamed_chunk(coords);
+    ASSERT_NE(restored, nullptr);
+    EXPECT_EQ(restored->sdf_data.front(), kEditedDensity);
+}
+
+TEST(FarSavedWorld, ReopenedSessionBindsCommittedEditToFrozenFieldWithoutResidency) {
+    DurableFixture fx(true, true);
+    ASSERT_TRUE(fx.created) << fx.error;
+    const auto chunk = MakeFarEdit(68);
+    ASSERT_TRUE(fx.world->adopt_streamed_chunk(chunk));
+    ASSERT_TRUE(fx.session->SaveWorld());
+    const auto id = fx.session->GetMetadata().worldId;
+    ASSERT_TRUE(fx.session->LoadWorld(id));
+    const auto hash = fx.session->ComputeChunkStateHash();
+    const auto key = SavedTile(1);
+    Save::WorldSaveService::AuthorityWindow window;
+    ASSERT_TRUE(Far::FarWorldAuthorityProducer::source_window({1, key.tx, key.tz}, window));
+    ASSERT_NO_FATAL_FAILURE(CaptureSavedWindow(*fx.session, window));
+    const auto binding = fx.session->AcquireFarWorldCaptureBinding();
+    ASSERT_TRUE(binding.current());
+    ASSERT_FALSE(binding.world->find_streamed_chunk(chunk->get_coords()));
+    ASSERT_TRUE(binding.world->snapshot_parked_chunks().empty());
+    ASSERT_TRUE(binding.producer->capture()->published.empty());
+    ASSERT_EQ(binding.producer->capture()->committed.chunks.size(), 1u);
+    constexpr auto caves = Far::FarCaveMode::BandLimited;
+    constexpr auto numeric = Far::FarVolumeNumericProfile::LegacySigned16;
+    const auto field = Far::WorldFarVolumeIdentity(*binding.world, caves, numeric, 4);
+    const Far::FarVolumeRequest request{{1, key.tx, key.tz}, {576, 592}, field};
+    const Far::FarFrozenCaptureLimits limits{1, 100'000, 2'000'000, 200'000, 32u * 1024u * 1024u};
+    const auto pool = std::make_shared<Far::FarVolumeMemoryPool>(64u * 1024u * 1024u);
+    std::shared_ptr<const Far::FarFrozenObservation> image;
+    const auto result = binding.producer->compose_frozen(
+        *binding.world, request, {field, caves, numeric, 4}, limits, pool, image);
+    ASSERT_TRUE(result.ok()) << static_cast<int>(result.source) << " "
+                             << static_cast<int>(result.capture);
+    ASSERT_TRUE(image);
+    EXPECT_EQ(image->durable_identity().generation,
+              binding.producer->capture()->committed.generation);
+    const auto sample = image->Sample(1, kFarNode);
+    ASSERT_TRUE(sample.has_value());
+    const auto value = sample.value_or(decltype(sample)::value_type{});
+    EXPECT_EQ(value.density, Far::QuantizeFarDensity(kEditedDensity) / Far::kFsv1DensityScale);
+    EXPECT_EQ(value.material, 11);
+    EXPECT_EQ(fx.session->ComputeChunkStateHash(), hash);
+}
+
+TEST(FarSavedWorld, RefusesReencodedMemberButRebuildsMissingTileFromDiskOnlyEdit) {
+    DurableFixture fx(true, true);
+    ASSERT_TRUE(fx.created) << fx.error;
+    ASSERT_TRUE(fx.world->adopt_streamed_chunk(MakeFarEdit(68)));
+    ASSERT_TRUE(fx.session->SaveWorld());
+    const auto root = fx.session->GetWorldSaveDir();
+    const auto id = fx.session->GetMetadata().worldId;
+    const auto key = SavedTile(1);
+    auto decoded = Far::ReadFarOverlay(root, key);
+    ASSERT_EQ(decoded.error, Far::FarOverlayError::None);
+    // Correct key, generation, length and CRC, but a foreign member digest.
+    const auto brick = std::ranges::find(
+        decoded.tile.bricks, Far::FarBrickState::Present, &Far::FarOverlayBrick::state);
+    ASSERT_NE(brick, decoded.tile.bricks.end());
+    brick->material.front() ^= 1;
+    std::string bytes;
+    ASSERT_EQ(Far::EncodeFarOverlay(decoded.tile, bytes), Far::FarOverlayError::None);
+    const auto path = Far::FarOverlayPath(root, key);
+    auto corrupt = bytes;
+    corrupt.back() ^= 1;
+    for (const auto& replacement : {corrupt, bytes}) {
+        ASSERT_TRUE(Save::WorldSaveService::write_file_durably(path, replacement));
+        const auto before = SavedFiles(root);
+        EXPECT_FALSE(fx.session->LoadWorld(id));
+        EXPECT_FALSE(fx.session->SaveWorld());
+        EXPECT_EQ(SavedFiles(root), before);
+    }
+    ASSERT_TRUE(fs::remove(path));
+    ASSERT_TRUE(fx.session->LoadWorld(id));
+    ASSERT_TRUE(fx.session->SaveWorldState());
+    ASSERT_NO_FATAL_FAILURE(ExpectSavedEdits(root));
+}
+
+TEST(FarSavedWorld, JoinedAbortRestoresOverlayAndChunkTogether) {
+    DurableFixture fx(true, true);
+    ASSERT_TRUE(fx.created) << fx.error;
+    const auto chunk = MakeFarEdit(68);
+    ASSERT_TRUE(fx.world->adopt_streamed_chunk(chunk));
+    ASSERT_TRUE(fx.session->SaveWorld());
+    const auto root = fx.session->GetWorldSaveDir();
+    const auto before = SavedFiles(root);
+    chunk->sdf_data.front() = -15.0f;
+    chunk->mark_voxel_data_dirty();
+    Save::SaveTransaction transaction(root, 0, {}, Save::WorldSaveService::member_digest);
+    ASSERT_TRUE(transaction.begin(nullptr));
+    ASSERT_TRUE(fx.session->SaveWorld());
+    EXPECT_TRUE(
+        transaction.member_is_protected(Far::FarOverlayPath({}, SavedTile(1)).generic_string()));
+    transaction.abort(nullptr);
+    EXPECT_EQ(SavedFiles(root), before);
+    EXPECT_TRUE(chunk->is_voxel_data_dirty());
 }
 
 TEST(WorldDurableResidency, SessionSavesAndReloadsParkedEditedChunk) {

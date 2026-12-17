@@ -95,13 +95,8 @@ void main() {
     vec3 cardRight = vec3(cf, 0.0, sf);
     vec3 cardUp    = vec3(0.0, 1.0, 0.0);
 
-    //  (GROUNDING): the base verts (cornerY==0) are sunk a
-    // few cm BELOW the surface anchor so the blade root is buried in the terrain
-    // -- this removes the visible hover gap (blades looked like floating dashes)
-    // and guarantees ground contact even where the rendered terrain micro-varies
-    // from the sampled surface height. The tip still extends a full aSize.y up.
-    const float kRootSink = 0.06; // metres buried below the surface
-    float vy = cornerY * aSize.y - (1.0 - cornerY) * kRootSink;
+    // The centre of each root edge is the exact terrain triangle hit.
+    float vy = cornerY * aSize.y;
     vec3 local = cardRight * (cornerX * aSize.x) + cardUp * vy;
 
     // WIND SWAY: displace only the upper part of the card (quadratic in height

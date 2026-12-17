@@ -358,6 +358,21 @@
     ],
     [
       "luminumbra_client",
+      "src/luminumbra_client/app/PlantVisuals.cpp",
+      "src/luminumbra_client/app/ProcgenPalettes.h"
+    ],
+    [
+      "luminumbra_client",
+      "src/luminumbra_client/app/PlantVisuals.cpp",
+      "src/luminumbra_common/components/GrazeableComponent.h"
+    ],
+    [
+      "luminumbra_client",
+      "src/luminumbra_client/app/PlantVisuals.cpp",
+      "src/luminumbra_common/systems/PlantProcgen.h"
+    ],
+    [
+      "luminumbra_client",
       "src/luminumbra_client/app/ProcgenPalettes.cpp",
       "src/luminumbra_client/app/BushFoliage.h"
     ],

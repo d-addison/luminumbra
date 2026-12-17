@@ -160,6 +160,19 @@ public:
             Zoom = 45.0f;
     }
 
+    // Opt-in only. The body looks along +Z at yaw zero. Rebuild the basis
+    // before applying the visual roll so it never accumulates between frames.
+    void SetBodyFrame(glm::vec3 position, float body_yaw, float pitch, float roll) {
+        Position = position;
+        WorldUp = {0.0f, 1.0f, 0.0f};
+        Yaw = 90.0f - body_yaw;
+        Pitch = pitch;
+        updateCameraVectors();
+        const float angle = glm::radians(roll);
+        Right = glm::normalize(Right * glm::cos(angle) + Up * glm::sin(angle));
+        Up = glm::normalize(glm::cross(Right, Front));
+    }
+
     void updateCameraVectors() {
         glm::vec3 front;
         front.x = static_cast<float>(cos(glm::radians(Yaw)) * cos(glm::radians(Pitch)));

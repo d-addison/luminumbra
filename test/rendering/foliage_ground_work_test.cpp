@@ -74,10 +74,8 @@ std::vector<glm::vec4> Synchronous(const FoliageGroundRequest& request) {
                 sample.valid = true;
             }
         }
-        samples.emplace_back(sample.height,
-                             sample.moisture,
-                             sample.slope,
-                             sample.valid ? chunk.density_at(x, z) : 0.0f);
+        samples.emplace_back(
+            sample.height, sample.moisture, sample.slope, sample.valid ? 1.0f : 0.0f);
     }
     return samples;
 }

@@ -1,0 +1,132 @@
+#include "GroundCover.h"
+
+#include "luminumbra_common/world/BiomeTable.h"
+
+#include <nlohmann/json.hpp>
+
+#include <cmath>
+#include <map>
+#include <set>
+#include <stdexcept>
+
+namespace Luminumbra::Rendering {
+namespace {
+using Json = nlohmann::json;
+void Require(bool ok, const std::string& error) {
+    if (!ok)
+        throw std::invalid_argument(error);
+}
+
+float Positive(const Json& value, const char* field) {
+    const float number = value.at(field).get<float>();
+    Require(std::isfinite(number) && number > 0, std::string("invalid cover ") + field);
+    return number;
+}
+
+CoverCard Card(const Json& node, const std::string& key) {
+    CoverCard card;
+    card.name = key;
+    const auto color = node.at("color").get<std::array<float, 3>>();
+    for (const auto channel : color)
+        Require(channel >= 0 && channel <= 1, "invalid color " + key);
+    card.color = {color[0], color[1], color[2]};
+    card.half_width = Positive(node, "half_width");
+    card.height = Positive(node, "height");
+    card.loaded = true;
+    return card;
+}
+} // namespace
+
+GroundCover GroundCover::Compile(const Json& document,
+                                 const World::BiomeTable* biomes,
+                                 int world_seed,
+                                 std::optional<glm::vec2> route) {
+    GroundCover table;
+    // Standalone previews without a biome table retain their explicit palette.
+    if (!biomes) {
+        const auto& nodes = document.at("archetypes");
+        Require(nodes.is_array() && !nodes.empty() && nodes.size() <= 256,
+                "invalid archetype count");
+        auto& row = table.rows.front();
+        for (const auto& node : nodes) {
+            auto card = Card(node, node.at("name").get<std::string>());
+            card.sways = node.value("sways", true);
+            card.tip_weight = card.sways ? 1.0f : 0.0f;
+            card.density_weight = Positive(node, "density_weight");
+            row.keys.push_back({table.cards.size(), 1, card.density_weight, card.density_weight});
+            row.total += card.density_weight;
+            table.cards.push_back(std::move(card));
+        }
+        return table;
+    }
+
+    const auto& cover = document.at("cover");
+    Require(biomes->ok() && !biomes->empty() && cover.at("schema") == "luminumbra.cover.v1",
+            "invalid cover or biome table");
+    table.keyed = true;
+    // Reserve zero for the unseeded, standalone palette.
+    table.seed = (1ull << 32) | static_cast<std::uint32_t>(world_seed);
+    table.spawn = route;
+    std::map<std::string, CoverKey> groups;
+    std::set<std::string> parts, sounds;
+    const auto& profiles = cover.at("profiles");
+    Require(profiles.is_object() && !profiles.empty(), "missing cover profiles");
+    for (const auto& [key, profile] : profiles.items()) {
+        const auto part = profile.at("part").get<std::string>();
+        const auto sound = profile.at("sound_id").get<std::string>();
+        const auto event = profile.at("rustle").get<std::string>();
+        const auto levels = profile.at("lod_count").get<std::size_t>();
+        Require(!part.empty() && parts.insert(part).second && !sound.empty() &&
+                    sounds.insert(sound).second && !event.empty() && levels >= 1 && levels <= 4,
+                "invalid cover binding " + key);
+        const auto& variants = profile.at("variants");
+        Require(variants.is_array() && !variants.empty() &&
+                    variants.size() <= 256 - table.cards.size(),
+                "invalid cover variants " + key);
+        CoverKey group{table.cards.size(), variants.size(), Positive(profile, "weight"), 0};
+        for (const auto& variant : variants) {
+            auto card = Card(variant, key);
+            card.part = part;
+            card.sound = {sound, event, Client::App::AcousticClass::Rustle, levels};
+            card.density_weight = Positive(variant, "weight");
+            group.variant_weight += card.density_weight;
+            card.max_slope = Positive(variant, "max_slope");
+            const auto wet = variant.at("wetness").get<std::array<float, 2>>();
+            Require(card.max_slope <= 0.7f && wet[0] >= 0 && wet[0] <= wet[1] && wet[1] <= 1 &&
+                        card.half_width <= 1 && card.height <= 2,
+                    "invalid cover bounds " + key);
+            card.wetness = {wet[0], wet[1]};
+            // The fixture is a two-row card. Both vertex rows need an explicit
+            // weight, including rigid ground cover whose tip weight is zero.
+            Require(variant.contains("wind") && variant.at("wind").is_array() &&
+                        variant.at("wind").size() == 2,
+                    "missing wind weight " + key);
+            const auto wind = variant.at("wind").get<std::array<float, 2>>();
+            Require(wind[0] == 0 && wind[1] >= 0 && wind[1] <= 1, "invalid rooted wind " + key);
+            // The vertex attribute is UNORM8. Use its representable value
+            // for both packers, including the zero-wind fast path.
+            card.tip_weight = std::round(wind[1] * 255.0f) / 255.0f;
+            card.sways = card.tip_weight > 0;
+            table.cards.push_back(std::move(card));
+        }
+        Require(std::isfinite(group.variant_weight), "variant weight overflow " + key);
+        groups.emplace(key, group);
+    }
+    for (const auto& biome : biomes->biomes()) {
+        auto& row = table.rows[biome.id];
+        const auto& approved = cover.at("biomes").at(biome.name);
+        Require(approved.is_array() && !approved.empty() &&
+                    approved.size() == biome.vegetation.scatter.size(),
+                "cover key count " + biome.name);
+        for (const auto& name : biome.vegetation.scatter) {
+            const auto& group = groups.at(name);
+            Require(approved.at(row.keys.size()) == table.cards[group.first].part,
+                    "wrong-biome plant " + name + " in " + biome.name);
+            row.keys.push_back(group);
+            row.total += group.weight;
+        }
+        Require(std::isfinite(row.total), "key weight overflow " + biome.name);
+    }
+    return table;
+}
+} // namespace Luminumbra::Rendering

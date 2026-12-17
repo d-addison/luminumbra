@@ -179,8 +179,10 @@ public:
     }
     void mark_sdf_generated_current_params() {
         invalidate_near_terrain_snapshot();
-        notify_far_world_change(World::FarWorldAuthorityChange::Terrain);
-        m_terrain_authority.store(false, std::memory_order_release);
+        // Far capture samples pristine terrain from the generator. Filling or
+        // promoting a resident SDF only changes that source if it loses an edit.
+        if (m_terrain_authority.exchange(false, std::memory_order_acq_rel))
+            notify_far_world_change(World::FarWorldAuthorityChange::Terrain);
         // Terrain ownership and provenance change on every path, so cached authority stamps are
         // stale.
         m_hash_revision.fetch_add(1u, std::memory_order_acq_rel);
