@@ -4275,7 +4275,7 @@ class NightLightingSourceTests(unittest.TestCase):
             self.assertNotIn('const vec3 kMoonColor', source)
         foliage = (ROOT / 'res/shaders/foliage.frag').read_text(encoding='utf-8')
         self.assertIn('color *= mix(1.0, u_exposure, nightFactor);', foliage)
-        source = (ROOT / 'src/luminumbra_client/rendering/passes/FoliagePass.cpp').read_text(encoding='utf-8')
+        source = read(RENDERING / 'rhi/gl/FoliageDraw.cpp')
         for field, uniform in (('moon_radiance', 'u_moonRadiance'),
                                ('moon_illumination', 'u_moonIllum'), ('exposure', 'u_exposure')):
             self.assertIn(f'.{field} = glGetUniformLocation(program, "{uniform}")', source)

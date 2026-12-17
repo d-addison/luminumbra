@@ -151,6 +151,8 @@ struct GlassAccum;
 struct GlassResolve;
 struct AtlasBake;
 class BakedAtlas;
+struct FoliageDraw;
+struct FoliageResult;
 
 class CommandEncoder {
 public:
@@ -168,6 +170,7 @@ public:
     copy_color(const RenderResourceRegistry&, TargetHandle, TextureHandle, Extent) = 0;
     [[nodiscard]] virtual bool draw_shadow(const ShadowDraw& draw) = 0;
     [[nodiscard]] virtual bool draw_static(const StaticBatch& batch) = 0;
+    [[nodiscard]] virtual FoliageResult draw_foliage(const FoliageDraw& draw) = 0;
     [[nodiscard]] virtual bool draw_scene(const SceneDraw& draw) = 0;
     [[nodiscard]] virtual WaterResult draw_water(const WaterDraw& draw) = 0;
     [[nodiscard]] virtual BakedAtlas bake_atlas(const AtlasBake&, std::string& error) = 0;
