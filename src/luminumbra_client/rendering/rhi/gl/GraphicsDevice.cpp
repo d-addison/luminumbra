@@ -4,6 +4,7 @@
 #include "../../RenderContext.h"
 #include "../Program.h"
 #include "../SceneDraw.h"
+#include "../WaterDraw.h"
 #include "Compute.h"
 #include "Resources.h"
 
@@ -539,6 +540,14 @@ private:
                 command.resources, declared_layout(command.program), command.textures, bindings))
             return false;
         return Gl::draw_scene(command, std::span(bindings).first(command.textures.size()));
+    }
+    WaterResult draw_water(const WaterDraw& command) override {
+        Bindings bindings{};
+        if (!valid_extent(command.extent) ||
+            !resolve_textures(
+                command.resources, declared_layout(command.program), command.textures, bindings))
+            return {};
+        return Gl::draw_water(command, std::span(bindings).first(command.textures.size()));
     }
     bool draw_ui(const UiDraw& d) override {
         using Gl::Resources;

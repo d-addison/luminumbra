@@ -244,7 +244,8 @@ std::string WithoutRefusalOnlyCode(std::string source) {
 
 void ForwardSubmissionContract(const std::string& draw,
                                const std::string& fragment,
-                               bool encoded = false) {
+                               bool encoded = false,
+                               std::string_view command = "graphics().draw_fullscreen(") {
     Contains(draw, "std::optional<GBufferDiagnosticAttachment> diagnostic_attachment;");
     Contains(draw, "if (auto* capture = GBufferDiagnosticCapture::Current())");
     Contains(draw,
@@ -263,7 +264,7 @@ void ForwardSubmissionContract(const std::string& draw,
         EXPECT_LT(draw.find("diagnostic_attachment.emplace("), draw.find("draw_shader->use()"));
     }
     EXPECT_LT(draw.find("capture->write_current("),
-              draw.find(encoded ? "graphics().draw_fullscreen(" : "AttributedGl::Submit"));
+              draw.find(encoded ? command : "AttributedGl::Submit"));
     EXPECT_EQ(Count(draw, "capture->write_current("), 1u);
     Contains(fragment,
              "#ifdef LUMIN_DIAG_IDS\nlayout (location = 6) out uvec4 gDiagnosticIds;\n"
@@ -3621,24 +3622,36 @@ TEST(DiagnosticAttribution, WaterAttributesOriginalChunkSubmissionsOnTheContribu
     const auto source = Read("src/luminumbra_client/rendering/passes/WaterPass.cpp");
     const auto draw = Body(source, "WaterPass::execute(");
     const auto shader = Read("res/shaders/water.frag");
-    ForwardSubmissionContract(draw, shader);
+    ForwardSubmissionContract(draw, shader, true, "graphics().draw_water(");
+    const auto adapter = Read("src/luminumbra_client/rendering/rhi/gl/WaterDraw.cpp");
+    const auto execute = Body(adapter, "WaterResult Gl::draw_water(");
+    const auto submit = Body(adapter, "WaterDrawStats submit(");
+    const auto attach = Body(Read("src/luminumbra_client/rendering/rhi/gl/DrawResources.cpp"),
+                             "void attach_forward(");
     Contains(WithoutWhitespace(draw),
-             "diagnostic_attachment.emplace(ctx.lit_scene.id,static_cast<GLuint>(color_texture),");
-    Contains(draw, "glGetNamedFramebufferAttachmentParameteriv(ctx.lit_scene.id,");
-    Contains(draw, "GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE");
-    Contains(draw, "if (attachment_type == GL_TEXTURE)");
-    Contains(draw, "GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME");
-    Contains(draw, "for (const auto& item : input.draw_items)");
-    Contains(draw, "glUniformMatrix4fv(model_loc[0], 1, GL_FALSE, &item.model[0][0]);");
+             "Rhi::attach_forward(diagnostic_attachment,*registry,scene.target,");
+    Contains(attach, "glGetNamedFramebufferAttachmentParameteriv(");
+    Contains(attach, "GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE");
+    Contains(attach, "if (attachment_type == GL_TEXTURE)");
+    Contains(attach, "GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME");
+    Contains(draw, ".attribute = GBufferDiagnosticCapture::Current() ? +attribute : nullptr");
+    Contains(execute, "result.stats = submit(draw.items, model_location, draw.attribute);");
+    Contains(Body(adapter, "WaterVisibilityMask capture_visibility("),
+             "submit(draw.items, model_location, nullptr);");
+    Contains(submit, "for (const auto& item : items)");
+    Before(submit, "glUniformMatrix4fv(model_location", "attribute(item);");
+    Before(submit, "attribute(item);", "AttributedGl::Submit(");
     Contains(draw, "item.model != translated || item.model[3].w != 1.0f");
     Contains(draw, "water_shader_unavailable");
     Contains(draw, "if (!draw_shader || !draw_shader->IsValid())");
     const auto unavailable = Body(draw, "if (!draw_shader || !draw_shader->IsValid())");
     Contains(unavailable, "capture->unsupported(");
-    Contains(unavailable, "glDepthMask(GL_TRUE);");
-    Contains(unavailable, "glDisable(GL_BLEND);");
-    Contains(unavailable, "glEnable(GL_CULL_FACE);");
-    Contains(unavailable, "return stats;");
+    Before(unavailable, "Rhi::water_shader_unavailable();", "return {};");
+    Before(Body(adapter, "void water_shader_unavailable("), "begin_water();", "end_water();");
+    const auto restore = Body(adapter, "void end_water(");
+    Contains(restore, "glDepthMask(GL_TRUE);");
+    Contains(restore, "glDisable(GL_BLEND);");
+    Contains(restore, "glEnable(GL_CULL_FACE);");
     Contains(draw, "water_submission_transform_unavailable");
     Contains(draw, "for (int axis = 0; axis < 3 && refusal.empty(); ++axis)");
     Contains(draw, "!std::isfinite(coordinate) || std::trunc(coordinate) != coordinate");
@@ -3658,13 +3671,13 @@ TEST(DiagnosticAttribution, WaterAttributesOriginalChunkSubmissionsOnTheContribu
     Contains(draw, ".chunk = chunk");
     Contains(draw, ".shader_variant = \"water\"");
     Contains(draw, ".generated_mesh = mesh_key");
-    EXPECT_EQ(Count(draw, "glDrawElements,"), 1u);
+    EXPECT_EQ(Count(adapter, "glDrawElements,"), 1u);
     EXPECT_LT(shader.rfind("discard;"), shader.find("gDiagnosticIds ="));
-    EXPECT_EQ(SourceHash(WithoutForwardSubmissionDiagnostics(draw, "m_water_shader")),
-              0x342e22db3eb19344ull);
+    EXPECT_EQ(SourceHash(WithoutWhitespace(draw)), 0x030eeac19a87770dull);
+    EXPECT_EQ(SourceHash(WithoutWhitespace(execute + submit)), 0x2ad9ede0c164588full);
     EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(shader, 3)), 0xb05d6487dadc9f3eull);
-    EXPECT_EQ(SourceHash(WithoutWhitespace(Body(source, "void WaterPass::generate_caustics("))),
-              0xc98124d9ae8f7e78ull);
+    EXPECT_EQ(SourceHash(WithoutWhitespace(Body(adapter, "void generate_caustics("))),
+              0xca6881c3f24240baull);
 }
 
 TEST(DiagnosticAttribution, GlassAttributesEachPaneBeforeOitResolveWithoutReplacingItsIds) {

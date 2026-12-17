@@ -142,6 +142,8 @@ struct Blit {
 
 struct ComputeDispatch;
 struct SceneDraw;
+struct WaterDraw;
+struct WaterResult;
 
 class CommandEncoder {
 public:
@@ -158,6 +160,7 @@ public:
     [[nodiscard]] virtual bool
     copy_color(const RenderResourceRegistry&, TargetHandle, TextureHandle, Extent) = 0;
     [[nodiscard]] virtual bool draw_scene(const SceneDraw& draw) = 0;
+    [[nodiscard]] virtual WaterResult draw_water(const WaterDraw& draw) = 0;
 };
 
 class Device {
