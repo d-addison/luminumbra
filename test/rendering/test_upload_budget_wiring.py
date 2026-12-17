@@ -56,6 +56,7 @@ class UploadBudgetWiring(unittest.TestCase):
     def setUpClass(cls):
         cls.pipeline = read(RENDERING / "RenderPipeline.cpp")
         cls.header = read(RENDERING / "RenderPipeline.h")
+        cls.terrain = read(RENDERING / "rhi/gl/TerrainPool.cpp")
         cls.main = read(ROOT / "src/luminumbra_client/main_client.cpp")
 
     def test_waterfall_survey_observes_baked_sites_and_actual_submissions(self):
@@ -188,9 +189,29 @@ class UploadBudgetWiring(unittest.TestCase):
         native = read(ROOT / "test/rendering/frame_attribution_test.cpp")
         self.assertIn("TEST(FrameAttribution, LoadingWorkSubtractsNestedCollectorsExactlyOnce)", native)
 
+    def test_authored_uploads_preflight_before_submitting_and_publish_last(self):
+        source = read(RENDERING / "passes/StaticDrawPass.cpp")
+        prepare = body(source, "std::size_t prepare(")
+        self.assertIn("mesh_bytes + texture_bytes <= 512ull * 1024 * 1024", prepare)
+        render = body(source, "StaticDrawStats StaticDrawPass::Render(")
+        self.assertIn("snapshot->draws.size() <= 65536", render)
+        self.assertLess(render.index("impl.prepare("), render.index(".draw_static(batch)"))
+        self.assertLess(render.index(".draw_static(batch)"), render.index("impl.previous = "))
+        adapter = read(RENDERING / "rhi/gl/StaticDraw.cpp")
+        encode = body(adapter, "bool Gl::draw_static(")
+        self.assertLess(encode.index("storage.prepare("), encode.index("GlState state("))
+        for upload in ("upload_mesh(", "upload_texture(", "upload_sampler("):
+            self.assertLess(encode.index(upload), encode.index("submit(batch,"))
+        self.assertLess(encode.index("submit(batch,"), encode.index("uploads.committed = true"))
+        self.assertIn("AttributedGl::Submit(glDrawElements,", compact(body(adapter, "void submit(")))
+        for manifest in ("src/luminumbra_client/sources.cmake", "tools/static_preview/CMakeLists.txt"):
+            self.assertEqual(read(ROOT / manifest).count("/rendering/rhi/gl/StaticDraw.cpp"), 1)
+
     def test_terrain_stream_reuse_requires_completion_or_fresh_storage(self):
         draw = body(self.pipeline, "void RenderPipeline::draw_chunks_mdi(")
-        self.assertIn("TerrainStreamRing::kSlotCount> m_mdi_frames", self.header)
+        submit = body(self.terrain, "void TerrainStream::submit(")
+        self.assertIn("TerrainStreamRing::kSlotCount> frames", self.terrain)
+        self.assertIn("Rhi::TerrainStream m_mdi_stream;", self.header)
         ring = read(RENDERING / "TerrainStreamRing.h")
         self.assertIn("kSubmissionsPerFrame = 5", ring)
         self.assertIn("kFramesInFlight = 3", ring)
@@ -198,34 +219,39 @@ class UploadBudgetWiring(unittest.TestCase):
         self.assertIn("m_mdi_stream.begin_frame();", body(self.pipeline, "void RenderPipeline::prepare_frame("))
         for empty in ("if (visible_chunks.empty() || block_count == 0)", "if (running == 0)"):
             self.assertIn("return;", body(draw, empty))
-            self.assertLess(draw.index(empty), draw.index("m_mdi_stream.acquire("))
-        # Only init/shutdown may clear lifetime state; replay restores a cursor.
-        self.assertEqual(self.pipeline.count("m_mdi_stream = {};"), 2)
-        self.assertEqual(draw.count("glClientWaitSync("), 1)
-        self.assertIn("glClientWaitSync(frame.completion, 0, 0)", draw)
-        self.assertIn("status == GL_ALREADY_SIGNALED || status == GL_CONDITION_SATISFIED", compact(draw))
-        self.assertIn("bool completed = false;", draw)
-        self.assertIn("m_mdi_stream.acquire( completed, diagnostic_replay || m_gpu_timers_suppressed || m_far_world_paired)", compact(draw))
-        self.assertLess(draw.index("m_mdi_stream.acquire("), draw.index("ensure_mdi_capacity("))
-        self.assertLess(draw.index("ensure_mdi_capacity(frame, running, allocation.orphan)"),
-                        draw.index("glBufferSubData("))
-        self.assertLess(draw.index("ReplayRollback retire_stream"), draw.index("const auto& blocks ="))
-        retire = body(draw, "ReplayRollback retire_stream")
+            self.assertLess(draw.index(empty), draw.index("m_mdi_stream.submit("))
+        # Only shutdown may clear lifetime state. Replay restores a cursor.
+        self.assertEqual(self.terrain.count("m_ring = {};"), 1)
+        destroy = body(self.terrain, "void TerrainStream::destroy_mdi_buffers()")
+        self.assertIn("m_ring = {};", destroy)
+        self.assertIn("m_mdi_stream.destroy_mdi_buffers();",
+                      body(self.pipeline, "void RenderPipeline::cleanup_gpu_resources()"))
+        self.assertEqual(submit.count("glClientWaitSync("), 1)
+        self.assertIn("glClientWaitSync(frame.completion, 0, 0)", submit)
+        self.assertIn("status == GL_ALREADY_SIGNALED || status == GL_CONDITION_SATISFIED", compact(submit))
+        self.assertIn("bool completed = false;", submit)
+        self.assertIn(".replay = diagnostic_replay || m_gpu_timers_suppressed", draw)
+        self.assertIn(".frozen = m_far_world_paired", draw)
+        self.assertIn("m_ring.acquire(completed, submission.replay || submission.frozen)", compact(submit))
+        self.assertLess(submit.index("m_ring.acquire("), submit.index("ensure_mdi_capacity("))
+        self.assertLess(submit.index("ensure_mdi_capacity(frame, running, allocation.orphan)"),
+                        submit.index("glBufferSubData("))
+        self.assertLess(submit.index("ReplayRollback retire_stream"), submit.index("glBindVertexArray("))
+        retire = body(submit, "ReplayRollback retire_stream")
         self.assertIn("frame.completion = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0)", retire)
-        capacity = compact(body(self.pipeline, "void RenderPipeline::ensure_mdi_capacity("))
+        capacity = compact(body(self.terrain, "void TerrainStream::Storage::ensure_mdi_capacity("))
         pair_missing = "frame.indirect_buffer == 0 || frame.origin_buffer == 0"
         self.assertIn(pair_missing, capacity)
-        self.assertIn("if (m_far_world_paired && (frame.command_capacity < running || " +
-                      pair_missing + ")) throw", compact(draw))
+        self.assertIn("if (submission.frozen && (frame.command_capacity < running || " +
+                      pair_missing + ")) throw", compact(submit))
         self.assertIn("if (!grow && !orphan) return;", capacity)
         self.assertEqual(capacity.count("glBufferData("), 2)
         self.assertNotIn("glDeleteBuffers", capacity)  # replay/VAO names remain valid
         self.assertLess(capacity.index("TerrainStreamRing::storage_bytes("), capacity.index("glGenBuffers("))
-        destroy = body(self.pipeline, "void RenderPipeline::destroy_mdi_buffers()")
         self.assertIn("glDeleteSync(frame.completion)", destroy)
         for forbidden in ("glWaitSync(", "glFinish(", "GL_SYNC_FLUSH_COMMANDS_BIT"):
-            self.assertNotIn(forbidden, draw + capacity)
-        self.assertIn('"Terrain upload"', draw)
+            self.assertNotIn(forbidden, draw + submit + capacity)
+        self.assertIn('"Terrain upload"', submit)
         self.assertIn("terrain_stream_diagnostics() const", self.header)
         regression = read(ROOT / "test/rendering/terrain_stream_ring_test.cpp")
         self.assertIn("FiveSubmissionsAcrossDelayedFramesNeverOverlapLiveStorage", regression)
@@ -239,12 +265,20 @@ class UploadBudgetWiring(unittest.TestCase):
         end = draw.index("out_draws = running;", start) + len("out_draws = running;")
         # Pin the original command/origin producer, independent of storage ownership.
         self.assertEqual(hashlib.sha256(compact(draw[start:end]).encode()).hexdigest(),
-                         "943d23c9344e6f6acb907bb60d1414c775c1fabe3d6f6469bc4c06d155faa474")
-        for target, stride, data in (("GL_DRAW_INDIRECT_BUFFER", "DrawElementsIndirectCommand", "command"),
+                         "a53ad4502578f615cc47eb0703b46aa08aab0139b7ba2882c119747212a8913c")
+        submit = compact(body(self.terrain, "void TerrainStream::submit("))
+        for target, stride, data in (("GL_DRAW_INDIRECT_BUFFER", "Command", "command"),
                                      ("GL_ARRAY_BUFFER", "glm::vec4", "origin")):
+            self.assertIn(f".{data}s = m_mdi_{data}_scratch", draw)
             self.assertIn(f"glBufferSubData({target}, 0, static_cast<GLsizeiptr>(running * sizeof({stride})), "
-                          f"m_mdi_{data}_scratch.data())", compact(draw))
-        self.assertIn("glBindVertexBuffer(1, frame.origin_buffer, 0, sizeof(glm::vec4))", compact(draw))
+                          f"submission.{data}s.data())", submit)
+        self.assertIn("glBindVertexBuffer(1, frame.origin_buffer, 0, sizeof(glm::vec4))", submit)
+        self.assertIn(".residents = m_mdi_resident_scratch", draw)
+        for guard in ("resident.geometry != block.geometry", "slice.block_index != b",
+                      "slice.geometry_generation != resident.generation",
+                      "cmd.firstIndex != slice.index_offset", "cmd.baseVertex != slice.vertex_offset",
+                      "cmd.baseInstance != i", "cmd.instanceCount != 1", "end != running"):
+            self.assertLess(submit.index(guard), submit.index("glPushDebugGroup("))
 
     def test_waterfall_sheets_retire_excavated_crest_and_landing_before_unknown_water(self):
         source = read(RENDERING / "WaterfallDetect.cpp")
@@ -2654,51 +2688,56 @@ class UploadBudgetWiring(unittest.TestCase):
                         allocation.index("std::memcpy("))
 
     def test_terrain_diagnostic_refusal_clears_before_batched_fallback(self):
-        attributed = body(self.pipeline, "void SubmitDiagnosticTerrainBucket(")
-        refusal = compact(body(attributed, "if (resident.lod < 0 || resident.lod > 255)"))
+        attributed = body(self.terrain, "void SubmitDiagnosticTerrainBucket(")
+        identity = body(self.pipeline, "void WriteTerrainIdentity(")
+        refusal = compact(body(identity, "if (resident.lod < 0 || resident.lod > 255)"))
         self.assertLess(refusal.index('unsupported("terrain_resident_lod_unavailable")'),
                         refusal.index("capture->clear_current_identity();"))
         self.assertLess(refusal.index("capture->clear_current_identity();"),
                         refusal.index("capture = nullptr;"))
         # A table-full refusal clears, drops the capture and leaves the loop the same way.
-        table_full = compact(body(attributed, "if (capture->refused())"))
+        table_full = compact(body(identity, "if (capture->refused())"))
         self.assertTrue(table_full.endswith(
-            "capture->clear_current_identity(); capture = nullptr; break;"), table_full)
-        self.assertEqual(attributed.count("break;"), 2)
+            "capture->clear_current_identity(); capture = nullptr;"), table_full)
+        self.assertIn("write_identity(capture, resident, ladder); if (!capture) break;", compact(attributed))
+        self.assertEqual(attributed.count("break;"), 1)
         draw = body(self.pipeline, "void RenderPipeline::draw_chunks_mdi(")
         excess = compact(body(draw, "if (diagnostic_capture && running > 65536)"))
         self.assertLess(excess.index("clear_current_identity();"),
                         excess.index("diagnostic_capture = nullptr;"))
-        staged = body(draw, "if (diagnostic_chunks)")
+        self.assertIn(".write_identity = WriteTerrainIdentity", draw)
+        staged = body(body(self.terrain, "void TerrainStream::submit("), "if (!diagnostic_chunks.empty())")
         self.assertIn("SubmitDiagnosticTerrainBucket(", staged)
-        self.assertIn("continue;", staged)
+        self.assertNotIn("glMultiDrawElementsIndirect", staged)
 
     def test_terrain_diagnostic_identity_precedes_each_indirect_command(self):
-        attributed = body(self.pipeline, "void SubmitDiagnosticTerrainBucket(")
+        attributed = body(self.terrain, "void SubmitDiagnosticTerrainBucket(")
         loop = compact(body(attributed, "for (std::size_t draw = first;"))
-        self.assertLess(loop.index("capture->write_current("),
+        self.assertLess(loop.index("write_identity(capture, resident, ladder)"),
                         loop.index("AttributedGl::Submit( glDrawElementsIndirect,"))
-        self.assertIn(".lod = static_cast<std::uint32_t>(resident.lod)", loop)
+        identity = compact(body(self.pipeline, "void WriteTerrainIdentity("))
+        self.assertIn("capture->write_current(", identity)
+        self.assertIn(".lod = static_cast<std::uint32_t>(resident.lod)", identity)
         self.assertIn("const auto& resident = draws[draw - first]", loop)
 
     def test_terrain_generated_mesh_key_includes_resident_geometry_generation(self):
         draw = body(self.pipeline, "void RenderPipeline::draw_chunks_mdi(")
         self.assertIn(".geometry_generation = a.geometry_generation", draw)
-        attributed = body(self.pipeline, "void SubmitDiagnosticTerrainBucket(")
-        key = compact(attributed[attributed.index("std::string mesh_key;"):
-                                 attributed.index("capture->write_current(")])
+        identity = body(self.pipeline, "void WriteTerrainIdentity(")
+        key = compact(identity[identity.index("std::array<char, 94> key{};"):
+                               identity.index("capture->write_current(")])
         self.assertEqual(key,
-                         'std::string mesh_key; mesh_key.reserve(94); mesh_key += "terrain/"; '
-                         "mesh_key += std::to_string(resident.chunk[0]); mesh_key += '/'; "
-                         "mesh_key += std::to_string(resident.chunk[1]); mesh_key += '/'; "
-                         'mesh_key += std::to_string(resident.chunk[2]); mesh_key += "/version/"; '
-                         'mesh_key += std::to_string(resident.mesh_version); '
-                         'mesh_key += "/generation/"; '
-                         'std::array<char, 20> generation{}; // uint64 has at most 20 decimal digits. '
-                         'const auto* generation_end = std::to_chars(generation.data(), '
-                         'generation.data() + generation.size(), resident.geometry_generation) .ptr; '
-                         'mesh_key.append(generation.data(), '
-                         'static_cast<std::size_t>(generation_end - generation.data()));')
+                         'std::array<char, 94> key{}; auto* end = key.data(); '
+                         'const auto number = [&](auto value) { '
+                         'end = std::to_chars(end, key.data() + key.size(), value).ptr; }; '
+                         'end = std::ranges::copy(std::string_view("terrain/"), end).out; '
+                         "number(resident.chunk[0]); *end++ = '/'; "
+                         "number(resident.chunk[1]); *end++ = '/'; number(resident.chunk[2]); "
+                         'end = std::ranges::copy(std::string_view("/version/"), end).out; '
+                         'number(resident.mesh_version); '
+                         'end = std::ranges::copy(std::string_view("/generation/"), end).out; '
+                         'number(resident.geometry_generation); '
+                         'const std::string_view mesh_key(key.data(), static_cast<std::size_t>(end - key.data()));')
         regression = read(ROOT / "test/rendering/diagnostic_attribution_test.cpp")
         self.assertIn("TerrainGeometryIdentityTracksUploadsAcrossEvictionAndRedraw", regression)
 
@@ -2790,12 +2829,12 @@ class UploadBudgetWiring(unittest.TestCase):
         self.assertIn("glDeleteSync(retired.completion)", destroy)
         self.assertIn("m_storage_bytes = 0", destroy)
         draw = body(self.pipeline, "void RenderPipeline::draw_chunks_mdi(")
-        attributed = body(self.pipeline, "void SubmitDiagnosticTerrainBucket(")
+        attributed = body(self.terrain, "void SubmitDiagnosticTerrainBucket(")
         diagnostic = compact(body(attributed, "for (std::size_t draw = first;"))
         self.assertLess(diagnostic.index("AttributedGl::Submit( glDrawElementsIndirect,"),
                         diagnostic.index("retirement.submitted = true;"))
         # A table-full refusal leaves the loop before its command is drawn individually.
-        self.assertLess(diagnostic.index("capture->refused()"),
+        self.assertLess(diagnostic.index("if (!capture) break;"),
                         diagnostic.index("AttributedGl::Submit( glDrawElementsIndirect,"))
         # Undiagnosed draws, and the rest of a bucket after a diagnostic refusal, share one multi-draw.
         batched = compact(body(attributed, "if (mdi_first < first + count)"))
@@ -2807,10 +2846,10 @@ class UploadBudgetWiring(unittest.TestCase):
         retire = compact(body(attributed, "~BucketRetirement()"))
         self.assertIn("if (submitted) { pool.mark_submitted(bucket); }", retire)
         self.assertEqual(compact(attributed).count("pool.mark_submitted("), 1)
-        self.assertEqual(compact(self.pipeline).count("AttributedGl::Submit( glMultiDrawElementsIndirect,"), 2)
-        shipping = compact(body(draw, "if (mdi_first < first + count)"))
+        self.assertEqual(compact(self.terrain).count("AttributedGl::Submit( glMultiDrawElementsIndirect,"), 2)
+        shipping = compact(body(self.terrain, "void TerrainStream::submit("))
         self.assertLess(shipping.index("glMultiDrawElementsIndirect,"),
-                        shipping.index("m_chunk_geometry_pool.mark_submitted("))
+                        shipping.index("pool.mark_submitted("))
         probe = read(ROOT / "test/rendering/render_smoke_test.cpp")
         self.assertIn("glMultiDrawElementsIndirect(GL_TRIANGLES, GL_UNSIGNED_INT, nullptr, 1, 0);\n"
                       "        pool_.mark_submitted(allocation.block_index);", probe)

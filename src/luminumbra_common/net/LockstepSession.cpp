@@ -62,7 +62,8 @@ bool HasValidHorizons(const HelloMsg& hello) {
 }
 
 bool ReplayBootMatches(const Replay::ReplayHeader& captured, const LockstepConfig& config) {
-    const bool complete_boot = captured.version == Replay::kLrec1BootVersion &&
+    const bool complete_boot = (captured.version == Replay::kLrec1BootVersion ||
+                                captured.version == Replay::kLrec1BodyVersion) &&
                                captured.authority_boot &&
                                captured.authority_boot->resolved_world_seed == config.seed;
     Systems::WeatherSchedule schedule;
@@ -1098,10 +1099,26 @@ void TcpListener::Close() {
 
 // --- LockstepSession ---------------------------------------------------------------
 
+std::uint32_t LockstepBodySource(const Replay::BodyReplayBoot& boot, bool first) {
+    const Replay::BodySpawn* selected = nullptr;
+    std::size_t count = 0;
+    for (const auto& member : boot.roster) {
+        if (member.ai)
+            continue;
+        ++count;
+        if (!selected || (luminumbra::body::CompareKeys(member.key, selected->key) < 0) == first)
+            selected = &member;
+    }
+    return count == 2 && selected ? selected->source : 0;
+}
+
 HelloMsg MakeLockstepHello(const LockstepConfig& config, std::size_t transport_frame_limit) {
     HelloMsg mine;
     mine.protocol_version = kLockstepProtocolVersion;
     mine.system_config_identity = config.system_config_identity;
+    if (const auto* bodies = config.replay_header ? config.replay_header->BodyBoot() : nullptr) {
+        mine.system_config_identity += "|body.v1|" + std::to_string(bodies->roster_digest);
+    }
     mine.preset_content_hash = config.preset_content_hash;
     mine.seed = config.seed;
     mine.preset = config.preset;
@@ -1178,6 +1195,17 @@ bool LockstepSession::Handshake() {
         m_status.handshake_error = "scheduled weather is unsupported by lockstep";
         TransportDisconnected();
         return false;
+    }
+    const auto& header = m_config.replay_header;
+    const bool body_mode = header && Replay::BodyVersion(header->version);
+    const auto* bodies = header ? header->BodyBoot() : nullptr;
+    if (body_mode != (m_hooks.apply_body_step != nullptr) || body_mode != (bodies != nullptr) ||
+        (body_mode && (!ReplayBootMatches(*header, m_config) ||
+                       m_config.hash_cadence_ticks != Replay::kBodyCheckpointInterval ||
+                       !m_hooks.capture_hashes || !m_hooks.collect_local_input ||
+                       !LockstepBodySource(*bodies, true)))) {
+        m_status.handshake_error = "invalid body replay boot or hooks";
+        return refuse();
     }
     // Send our Hello, then drain until the peer's Hello arrives (loopback: the peer's
     // Hello must already be queued by the single-process driver). A mismatched
@@ -1390,7 +1418,8 @@ bool LockstepSession::ScheduleLocalInput(std::uint64_t tick) {
     // Input frame: type + payload length + tick + client id + blob length + blob.
     constexpr std::size_t overhead = 1 + 4 + 8 + 4 + 4;
     const auto limit = std::min(m_frame_limit, m_transport->MaxFramePayloadBytes());
-    if (limit < overhead || blob.size() > limit - overhead) {
+    if (limit < overhead || blob.size() > limit - overhead ||
+        (m_hooks.apply_body_step && blob.size() > Replay::kMaxBodyTickBytes)) {
         TransportDisconnected();
         return false;
     }
@@ -1471,7 +1500,8 @@ bool LockstepSession::IsWithinPeerLookahead(std::uint64_t tick) const {
 
 bool LockstepSession::IsRetainedPeerCheckpoint(std::uint64_t tick) const {
     const auto cadence = m_config.hash_cadence_ticks;
-    if (cadence == 0 || tick == 0 || tick % cadence != 0 || tick <= m_confirmed_peer_hash_tick)
+    if (cadence == 0 || tick == 0 || (tick % cadence != 0 && tick != m_body_final_tick) ||
+        tick <= m_confirmed_peer_hash_tick)
         return false;
     // Retain only the unconfirmed checkpoint window plus both horizons of
     // remote lead. Divide before subtracting: neither tick arithmetic nor the
@@ -1556,8 +1586,12 @@ bool LockstepSession::ConfigureRetention(const HelloMsg& mine, const HelloMsg& p
     // Replacing two input frames (21 bytes each) and a hash frame (29 bytes)
     // with replay framing (46 bytes) and a private trace frame (29 bytes) still
     // fits this existing bound: 3 * frame_limit - 71 + 75 <= 3 * frame_limit + 46.
-    if (m_frame_limit > (size_max - 46) / 3 ||
-        !m_replay->Configure(3 * m_frame_limit + 46, unconfirmed_ticks)) {
+    // A consumed set can also carry derived receipts and AI digests.
+    const auto replay_limit = m_hooks.apply_body_step
+                                  ? std::max(m_frame_limit, Replay::kMaxBodyTickBytes)
+                                  : m_frame_limit;
+    if (replay_limit > (size_max - 46) / 3 ||
+        !m_replay->Configure(3 * replay_limit + 46, unconfirmed_ticks)) {
         m_status.handshake_error = "lockstep replay retention size overflows this platform";
         return false;
     }
@@ -1600,7 +1634,8 @@ void LockstepSession::PruneConfirmedPeerHashes() {
     while (cadence != 0 && !m_peer_hashes.empty()) {
         const auto it = m_peer_hashes.begin();
         if (it->first > m_agreed_tick || it->first <= m_confirmed_peer_hash_tick ||
-            it->first - m_confirmed_peer_hash_tick != cadence)
+            (it->first - m_confirmed_peer_hash_tick != cadence &&
+             (it->first != m_body_final_tick || it->first - m_confirmed_peer_hash_tick > cadence)))
             break;
         if (!ComparePeerHash(it->second))
             return;
@@ -1648,8 +1683,10 @@ bool LockstepSession::DrainPeerMessages() {
             case MessageType::Input: {
                 std::uint64_t tick = 0;
                 std::uint32_t client_id = 0;
-                if (frame.size() > m_frame_limit || !InspectInput(frame, tick, client_id) ||
-                    client_id != m_config.peer_client_id ||
+                if (frame.size() > m_frame_limit ||
+                    (m_hooks.apply_body_step &&
+                     frame.size() > kInputFrameOverhead + Replay::kMaxBodyTickBytes) ||
+                    !InspectInput(frame, tick, client_id) || client_id != m_config.peer_client_id ||
                     (m_received_bye_tick && tick > *m_received_bye_tick) || tick <= m_agreed_tick ||
                     !IsWithinPeerLookahead(tick)) {
                     ++m_status.rejected_peer_messages;
@@ -1738,6 +1775,42 @@ bool LockstepSession::DrainPeerMessages() {
     return !m_status.desynced && !m_status.peer_disconnected;
 }
 
+bool LockstepSession::ApplyBodyInputs(
+    std::uint64_t tick,
+    const std::map<std::uint32_t, std::vector<std::uint8_t>>& slots,
+    std::vector<std::uint8_t>& consumed) {
+    const auto* bodies = m_config.replay_header->BodyBoot();
+    if (!bodies)
+        return false;
+    const auto& boot = *bodies;
+    Replay::BodyTickRecord record;
+    record.tick = tick;
+    for (const auto& [client, bytes] : slots) {
+        Replay::BodyTickRecord contribution;
+        const auto source = LockstepBodySource(boot, client == slots.begin()->first);
+        if (!Replay::DecodeBodyTick(bytes, contribution) || contribution.tick != tick ||
+            contribution.sources.size() != 1 || contribution.sources.front().source != source ||
+            contribution.sources.front().ai_digest || contribution.sources.front().gap_run > 1 ||
+            !contribution.sources.front().late_receipts.empty() ||
+            (!record.sources.empty() && contribution.policy_epoch != record.policy_epoch))
+            return false;
+        record.policy_epoch = contribution.policy_epoch;
+        record.sources.push_back(std::move(contribution.sources.front()));
+    }
+    for (const auto& spawn : boot.roster) {
+        if (spawn.ai) {
+            auto& ai = record.sources.emplace_back();
+            ai.source = spawn.source;
+            ai.key = spawn.key;
+        }
+    }
+    std::ranges::sort(record.sources, {}, &Replay::BodySourceTick::source);
+    if (!record.MatchesRoster(boot) || !m_hooks.apply_body_step(record, m_hooks.user))
+        return false;
+    consumed = Replay::EncodeBodyTick(record);
+    return !consumed.empty();
+}
+
 TickResult LockstepSession::PumpTick(std::uint64_t budget_ticks) {
     m_receive_work = {};
     TickResult result;
@@ -1757,6 +1830,8 @@ TickResult LockstepSession::PumpTick(std::uint64_t budget_ticks) {
             TransportDisconnected();
         return terminal_result();
     }
+    if (m_hooks.apply_body_step)
+        m_body_final_tick = budget_ticks;
     // 1) Drain peer messages (inputs, hash compares, disconnect). A fatal state stops here.
     if (!DrainPeerMessages())
         return terminal_result();
@@ -1774,7 +1849,9 @@ TickResult LockstepSession::PumpTick(std::uint64_t budget_ticks) {
         return terminal_result();
     }
     if (m_agreed_tick >= budget_ticks) {
-        result.outcome = m_pending_outbound.empty() && !m_receive_drain_pending
+        const bool hash_pending =
+            m_hooks.apply_body_step && m_confirmed_peer_hash_tick < budget_ticks;
+        result.outcome = m_pending_outbound.empty() && !m_receive_drain_pending && !hash_pending
                              ? TickOutcome::Finished
                              : TickOutcome::WaitingForPeer;
         result.tick = m_agreed_tick;
@@ -1853,36 +1930,36 @@ TickResult LockstepSession::PumpTick(std::uint64_t budget_ticks) {
     }
     m_status.horizon = m_horizon;
 
-    // 4) Merge the agreed inputs in ascending client-id order (deterministic: std::map is
-    // ordered) and apply + step the world by exactly one tick.
-    // Both slots are frame-bounded; check their exact sum before allocating.
-    std::size_t merged_bytes = 0;
-    for (const auto& [client_id, blob] : it->second) {
-        if (blob.size() > (std::numeric_limits<std::size_t>::max)() - merged_bytes) {
-            TransportDisconnected();
+    // 4) Opaque legacy inputs concatenate in client order. Body inputs
+    // retain peer boundaries until admission and record only the committed set.
+    std::vector<std::uint8_t> merged_inputs;
+    if (m_hooks.apply_body_step) {
+        if (!ApplyBodyInputs(want, it->second, merged_inputs)) {
+            m_status.desynced = true;
+            m_status.desync_tick = want;
+            m_status.desync_section = "body_input";
             return terminal_result();
         }
-        merged_bytes += blob.size();
-    }
-    // The merged wire blob becomes immutable once assembled. Recording shares
-    // this allocation with the tick rather than copying its potentially large bytes.
-    std::vector<std::uint8_t> merged_inputs;
-    merged_inputs.reserve(merged_bytes);
-    for (const auto& [client_id, blob] : it->second) {
-        merged_inputs.insert(merged_inputs.end(), blob.begin(), blob.end());
+    } else {
+        std::size_t merged_bytes = 0;
+        for (const auto& [client_id, blob] : it->second) {
+            if (blob.size() > (std::numeric_limits<std::size_t>::max)() - merged_bytes) {
+                TransportDisconnected();
+                return terminal_result();
+            }
+            merged_bytes += blob.size();
+        }
+        merged_inputs.reserve(merged_bytes);
+        for (const auto& [client_id, blob] : it->second)
+            merged_inputs.insert(merged_inputs.end(), blob.begin(), blob.end());
     }
     const auto recorded_inputs =
         std::make_shared<const std::vector<std::uint8_t>>(std::move(merged_inputs));
     const auto& merged = *recorded_inputs;
     result.local_inputs = merged;
 
-    bool stepped = true;
-    if (m_hooks.apply_and_step) {
-        stepped = m_hooks.apply_and_step(want, merged, m_hooks.user);
-    }
-    if (!stepped) {
-        // A failed sim step is a fatal local error -- treat as a desync against ourselves
-        // so the dump is emitted and the session halts rather than silently diverging.
+    if (!m_hooks.apply_body_step && m_hooks.apply_and_step &&
+        !m_hooks.apply_and_step(want, merged, m_hooks.user)) {
         RecordReplayTick(want, recorded_inputs, nullptr);
         EmitDesyncDump(want, "apply_and_step");
         result.outcome = TickOutcome::Desync;
@@ -1906,8 +1983,8 @@ TickResult LockstepSession::PumpTick(std::uint64_t budget_ticks) {
 
     // 5) Capture the executed tick's LOCAL hash before any send can fail and drain
     // new peer hashes. Every available hash for this tick can then be compared.
-    const bool hash_due =
-        m_config.hash_cadence_ticks > 0 && (want % m_config.hash_cadence_ticks) == 0;
+    const bool hash_due = m_config.hash_cadence_ticks > 0 &&
+                          ((want % m_config.hash_cadence_ticks) == 0 || want == m_body_final_tick);
     if (hash_due) {
         HashMsg local;
         local.tick = want;
@@ -1993,7 +2070,8 @@ TickResult LockstepSession::PumpTick(std::uint64_t budget_ticks) {
         return terminal_result();
 
     result.outcome =
-        (m_agreed_tick >= budget_ticks && m_pending_outbound.empty() && !m_receive_drain_pending)
+        (m_agreed_tick >= budget_ticks && m_pending_outbound.empty() && !m_receive_drain_pending &&
+         (!m_hooks.apply_body_step || m_confirmed_peer_hash_tick >= budget_ticks))
             ? TickOutcome::Finished
             : TickOutcome::Advanced;
     return result;
@@ -2073,7 +2151,7 @@ bool LockstepSession::OpenReplayRecorder() {
 void LockstepSession::RecordReplayTick(std::uint64_t tick,
                                        std::shared_ptr<const std::vector<std::uint8_t>> merged,
                                        std::shared_ptr<const HashMsg> hash) {
-    if (!m_replay_open || m_replay_failed)
+    if (!m_replay_open || m_replay_failed || (m_hooks.apply_body_step && tick != m_agreed_tick))
         return;
     const auto confirmed = m_config.hash_cadence_ticks == 0 ? tick : m_confirmed_peer_hash_tick;
     const auto* digest =

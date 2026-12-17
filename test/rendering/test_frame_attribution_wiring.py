@@ -653,7 +653,7 @@ class NamedPassWiring(unittest.TestCase):
         # The scheduled foliage pass already owns the parent interval.
         expected = set(extra) | {'foliage', 'foliage_count', 'foliage_prefix', 'foliage_emit'}
         scopes = {name for path in CLIENT.rglob('*.cpp')
-                  for name in re.findall(r'PassGl::ScopedDebugGroup\s+\w+\("([^"]+)"\)', read(path))}
+                  for name in re.findall(r'(?:PassGl|Rhi)::ScopedDebugGroup\s+\w+\("([^"]+)"\)', read(path))}
         self.assertSetEqual(scopes, expected)
         helper = block(read(CLIENT / 'rendering/rhi/DebugGroups.h'), 'struct ScopedDebugGroup')
         self.assertIn('if (timing.owner) pass_ = timing.begin(timing.owner, label)', compact(helper))
@@ -3443,8 +3443,8 @@ class FrameAttributionWiring(unittest.TestCase):
         self.assertLess(accum.index("if (ctx.frozen_replay) return; "),
                         accum.index("build_shaders(input.root_path);"))
         self.assertLess(accum.index("build_shaders(input.root_path);"),
-                        accum.index("create_targets(ctx)"))
-        self.assertEqual(glass_src.count("create_targets(ctx)"), 1)  # the single first-frame use
+                        accum.index("create_targets(ctx, scene)"))
+        self.assertEqual(glass_src.count("create_targets(ctx, scene)"), 1)  # the single first-frame use
         lighting_src = read(CLIENT / "rendering/passes/LightingPass.cpp")
         self.assertEqual(lighting_src.count('"res/shaders/lightning_overlay.vert"'), 1)
         prewarm = compact(block(lighting_src, "bool LightingPass::prewarm_lightning_overlay("))
@@ -5309,7 +5309,7 @@ class WorldVisualSweepWiring(unittest.TestCase):
         self.assertIn("y = height / 4; y < height - height / 4", roi)
         self.assertIn("x = width / 4; x < width - width / 4", roi)
         self.assertIn("WaterVisibilityMask::FromRgba(width, height, rgba)",
-                      read(CLIENT / "rendering/passes/WaterPass.cpp"))
+                      read(CLIENT / "rendering/rhi/gl/WaterDraw.cpp"))
 
     def test_water_mask_sizes_refuse_both_invalid_axes_before_arithmetic(self):
         helper = read(CLIENT / "rendering/WaterVisibility.h")
@@ -5325,7 +5325,7 @@ class WorldVisualSweepWiring(unittest.TestCase):
                                  expected)
 
     def test_water_draw_and_visibility_replay_refuse_unrepresentable_counts(self):
-        source = read(CLIENT / "rendering/passes/WaterPass.cpp")
+        source = read(CLIENT / "rendering/rhi/gl/WaterDraw.cpp")
         guard = block(source, "GLsizei WaterElementCount(")
         condition = re.search(r"if \((.*?)\) \{", guard).group(1)
         condition = condition.replace("static_cast<u32>(std::numeric_limits<GLsizei>::max())", "limit")
@@ -5333,34 +5333,45 @@ class WorldVisualSweepWiring(unittest.TestCase):
             self.assertEqual(cpp_expression(condition, count=count, limit=2147483647),
                              count > 2147483647)
         self.assertIn("return 0;", guard)
-        # Capture admission, the original draw and visibility replay share the conversion.
-        self.assertEqual(source.count("WaterElementCount(item.element_count)"), 3)
-        self.assertIn("continue;", block(block(source, "WaterPass::execute("), "if (count == 0)"))
-        self.assertIn("continue;", block(block(source, "void WaterPass::capture_visibility("),
-                                         "if (elements == 0)"))
+        # The preflight and shared submission loop must agree. The replay must
+        # not publish a second set of contributor identities or counters.
+        self.assertEqual(source.count("WaterElementCount(item.element_count)"), 2)
+        loop = block(source, "WaterDrawStats submit(")
+        self.assertIn("continue;", block(loop, "if (count == 0)"))
+        self.assertIn("glDrawElements", loop)
+        self.assertIn("result.stats = submit(draw.items, model_location, draw.attribute)", source)
+        self.assertIn("submit(draw.items, model_location, nullptr)", block(source, "WaterVisibilityMask capture_visibility("))
 
     def test_water_visibility_replays_shipping_shader_and_exact_depth_only_when_requested(self):
         source = read(CLIENT / "rendering/passes/WaterPass.cpp")
         execute = block(source, "WaterPass::execute(")
         self.assertIn("m_visibility_mask = {};", execute)
-        self.assertIn("glEnable(GL_DEPTH_TEST)", execute)
-        self.assertIn("glDepthFunc(GL_GREATER)", execute)
-        self.assertIn("glDepthMask(GL_FALSE)", execute)
-        self.assertIn("capture_visibility(ctx, input);",
-                      block(execute, "if (capture_visibility_requested)"))
-        capture = block(source, "void WaterPass::capture_visibility(")
-        self.assertIn("ctx.frozen_replay", capture)
-        self.assertIn("ctx.lit_scene_depth.id == 0", capture)
-        self.assertIn("glFramebufferRenderbuffer( GL_FRAMEBUFFER", compact(capture))
-        self.assertIn("ctx.lit_scene_depth.id", capture)
+        self.assertIn(".capture_visibility = capture_visibility_requested && !ctx.frozen_replay", execute)
+        self.assertIn("ctx.lit_scene_depth", execute)
+        self.assertIn(".depth = scene.depth", execute)
+        self.assertIn("m_visibility_mask = std::move(result.visibility)", execute)
+        adapter = read(CLIENT / "rendering/rhi/gl/WaterDraw.cpp")
+        begin = block(adapter, "void begin_water(")
+        self.assertIn("glEnable(GL_DEPTH_TEST)", begin)
+        self.assertIn("glDepthFunc(GL_GREATER)", begin)
+        self.assertIn("glDepthMask(GL_FALSE)", begin)
+        draw = compact(block(adapter, "WaterResult Gl::draw_water("))
+        self.assertIn("Resources::name(draw.resources, draw.depth)", draw)
+        self.assertIn("if (draw.capture_visibility) result.visibility = capture_visibility(draw, depth, model_location)", draw)
+        self.assertLess(draw.index("begin_water();"), draw.index("capture_visibility("))
+        self.assertLess(draw.index("capture_visibility("), draw.index("end_water();"))
+        capture = block(adapter, "WaterVisibilityMask capture_visibility(")
+        self.assertIn("glNamedFramebufferRenderbuffer(fbo, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, depth)", compact(capture))
         self.assertNotIn("glDisable(GL_DEPTH_TEST)", capture)
         self.assertNotIn("glDepthMask(GL_TRUE)", capture)
         self.assertNotIn("glUseProgram", capture)
-        self.assertIn("for (const auto& item : input.draw_items)", capture)
-        self.assertIn("glDrawElements", capture)
-        self.assertIn("glGetError() == GL_NO_ERROR", capture)
+        self.assertIn("for (const auto& item : items)", block(adapter, "WaterDrawStats submit("))
         self.assertIn("glClearTexImage(color, 0, GL_RGBA, GL_FLOAT, zero)", capture)
-        self.assertIn("glReadPixels", capture)
+        self.assertIn("complete = read_pixels(ColorAttachment{draw.resources, target}", capture)
+        self.assertIn("PixelFormat::RGBA8", capture)
+        readback = block(read(CLIENT / "rendering/rhi/gl/ReadPixels.cpp"), "bool read_pixels(")
+        self.assertIn("glGetError() == GL_NO_ERROR", readback)
+        self.assertIn("glReadPixels", readback)
         pipeline = read(CLIENT / "rendering/RenderPipeline.cpp")
         water = block(pipeline, "void RenderPipeline::execute_stage_water(")
         self.assertIn("water_ctx, water_input, camera, m_water_visibility_capture_enabled", compact(water))
@@ -6244,6 +6255,12 @@ class DeferredRasterDiagnosticWiring(unittest.TestCase):
         self.assertLess(dispatch.index("DebugViewPass::geometry_requested() ||"),
                         dispatch.index("m_debug_view_pass->begin_frame("))
         mdi = block(pipeline, "void RenderPipeline::draw_chunks_mdi(")
+        adapter = block(read(CLIENT / "rendering/rhi/gl/TerrainPool.cpp"),
+                        "void TerrainStream::submit(")
+        self.assertIn(".replay = diagnostic_replay || m_gpu_timers_suppressed", mdi)
+        self.assertIn(".frozen = m_far_world_paired", mdi)
+        self.assertLess(adapter.index("PreserveReplayObject(ReplayObjectKind::VertexArray, arrays[b])"),
+                        adapter.index("glBindVertexBuffer(1, frame.origin_buffer"))
         self.assertIn("ReplayRollback restore_cursor", mdi)
         self.assertIn("m_mdi_stream.restore_cursor(saved_cursor);", block(mdi, "if (diagnostic_replay)"))
 
@@ -6754,7 +6771,14 @@ class LaterDiagnosticSubmissionWiring(unittest.TestCase):
         self.assertLess(pair.index(resources[1]), pair.index(resources[2]))
         self.assertLess(pair.index(resources[3]), pair.index(resources[4]))
         glass = read(CLIENT / "rendering/passes/GlassOitPass.h")
-        targets = re.search(r"return (.*?);", block(glass, "bool has_targets() const")).group(1)
+        self.assertEqual(compact(block(glass, "bool has_targets() const")),
+                         "return static_cast<bool>(m_targets.handle());")
+        adapter = read(CLIENT / "rendering/rhi/gl/GlassDraw.cpp")
+        publish = block(adapter, "bool GlassTargets::create(")
+        guard = "if (!storage->create_targets(depth, offered) || !storage->ready())"
+        self.assertIn("return false;", block(publish, guard))
+        self.assertLess(publish.index(guard), publish.index("handle_ = glass_targets().insert("))
+        targets = re.search(r"return (.*?);", block(adapter, "bool ready() const")).group(1)
         for values in itertools.product((0, 1), repeat=3):
             self.assertEqual(cpp_expression(targets, **dict(zip(
                 ("m_fbo", "m_accum_tex", "m_reveal_tex"), values))), all(values))
@@ -6785,23 +6809,25 @@ class LaterDiagnosticSubmissionWiring(unittest.TestCase):
             with self.subTest(producer=name):
                 source = read(CLIENT / f"rendering/passes/{name}.cpp")
                 draw = block(source, f"{name}::execute(")
-                setup = block(draw, "if (auto* capture = GBufferDiagnosticCapture::Current())")
-                self.assertIn("if (std::any_of(", setup)
-                predicate_body = block(setup, "if (std::any_of(")
-                gate = block(setup, "}))")
-                self.assertIn(f"{sequence}.begin(), {sequence}.end()", compact(setup))
-                self.assertIn("diagnostic_attachment.emplace(", gate)
-                self.assertIn("draw_shader = capture->variant(draw_shader, false)", gate)
-                self.assertEqual(setup.count("diagnostic_attachment.emplace("), 1)
+                self.assertIn(f"{sequence}.begin(), {sequence}.end()", compact(draw))
                 self.assertIn("capture->write_current(", draw)
-                predicate = re.search(r"return (.*?);", predicate_body).group(1)
                 if name == "WaterPass":
-                    conversion = block(source, "GLsizei WaterElementCount(")
+                    setup = block(draw, "if (auto* capture = GBufferDiagnosticCapture::Current(); capture && water_draws)")
+                    self.assertIn("Rhi::attach_forward(", setup)
+                    self.assertEqual(draw.count("Rhi::attach_forward("), 1)
+                    self.assertIn("draw_shader = capture->variant(draw_shader, false)", setup)
+                    selection = block(draw, "const bool water_draws =")
+                    self.assertIn("return WaterPreparationDrawConsumes(item.element_count);", selection)
+                    helper = read(CLIENT / "rendering/passes/WaterPass.h")
+                    predicate = re.search(r"return (.*?);", block(helper, "bool WaterPreparationDrawConsumes("), re.S).group(1)
+                    adapter = read(CLIENT / "rendering/rhi/gl/WaterDraw.cpp")
+                    conversion = block(adapter, "GLsizei WaterElementCount(")
                     refusal = re.search(r"if \((.*?)\) \{", conversion).group(1)
                     self.assertIn("return 0;", block(conversion, "if ("))
                     self.assertIn("return static_cast<GLsizei>(count);", conversion)
-                    self.assertIn("const GLsizei count = WaterElementCount(item.element_count);", draw)
-                    self.assertIn("continue;", block(draw, "if (count == 0)"))
+                    loop = block(adapter, "WaterDrawStats submit(")
+                    self.assertIn("const GLsizei count = WaterElementCount(item.element_count);", loop)
+                    self.assertIn("continue;", block(loop, "if (count == 0)"))
                     cases = ((), (0,), (2**32 - 1,), (0, 2**32 - 1),
                              (0, 2**32 - 1, 3), (3, 0, 2**32 - 1), (2**31 - 1,))
                     for counts in cases:
@@ -6810,11 +6836,22 @@ class LaterDiagnosticSubmissionWiring(unittest.TestCase):
                             invalid = cpp_expression(refusal, **{
                                 "count": count,
                                 "static_cast<u32>(std::numeric_limits<GLsizei>::max())": 2**31 - 1})
-                            converted = 0 if invalid else count
-                            selected.append(cpp_expression(predicate, **{
-                                "WaterElementCount(item.element_count)": converted}))
+                            admitted = cpp_expression(compact(predicate), **{
+                                "elements": count,
+                                "static_cast<std::uint32_t>(std::numeric_limits<std::int32_t>::max())": 2**31 - 1})
+                            self.assertEqual(admitted, count != 0 and not invalid)
+                            selected.append(admitted)
                         self.assertEqual(any(selected), any(0 < count <= 2**31 - 1 for count in counts))
                 else:
+                    setup = block(draw, "if (auto* capture = GBufferDiagnosticCapture::Current())")
+                    self.assertIn("if (std::any_of(", setup)
+                    predicate_body = block(setup, "if (std::any_of(")
+                    gate = block(setup, "}))")
+                    self.assertIn(f"{sequence}.begin(), {sequence}.end()", compact(setup))
+                    self.assertIn("diagnostic_attachment.emplace(", gate)
+                    self.assertIn("draw_shader = capture->variant(draw_shader, false)", gate)
+                    self.assertEqual(setup.count("diagnostic_attachment.emplace("), 1)
+                    predicate = re.search(r"return (.*?);", predicate_body).group(1)
                     skip = re.search(r"if \((live .*?)\) \{", draw).group(1)
                     self.assertIn("continue;", block(draw, "if (live < 0.02f)"))
                     for factors in ((), (0,), (0.019,), (0.02,), (0, 1), (1, 0),
@@ -6828,7 +6865,7 @@ class LaterDiagnosticSubmissionWiring(unittest.TestCase):
                       "void GlassOitPass::execute_accum(")
         self.assertIn("return;", block(glass, "if (!input.glass_items || input.glass_items->empty()"))
         self.assertLess(glass.index("if (!input.glass_items || input.glass_items->empty()"),
-                        glass.index("diagnostic_attachment.emplace("))
+                        glass.index("graphics().draw_glass("))
 
     def test_plant_materials_exclude_emissive_markers(self):
         source = read(ROOT / "res/shaders/plant_procgen.frag")
@@ -6854,55 +6891,58 @@ class LaterDiagnosticSubmissionWiring(unittest.TestCase):
             self.assertIn("gDiagnosticIds = u_diagnosticIds;", source)
 
     def test_disabled_submissions_preserve_original_uniforms_and_draw_arguments(self):
-        branch = "if (auto* capture = GBufferDiagnosticCapture::Current())"
-        for name, expected in (("PlantProcgenPass", 0x17bde0693dc08760),
-                               ("GroundDecalPass", 0x46646c0093fc3f8a)):
+        # Pin the entire immediate writer, including both diagnostic and ordinary paths.
+        for name, expected in (("PlantProcgenPass", 0xf2dfb2dd852d2f41),
+                               ("GroundDecalPass", 0x89f53aa5090b2348)):
             source = read(CLIENT / f"rendering/passes/{name}.cpp")
             draw = "{" + block(source, f"void {name}::execute(") + "}"
-            for stage in range(2):
-                inner = block(draw, branch)
-                begin = (draw.index("    Shader* draw_shader = m_shader.get();")
-                         if stage == 0 else draw.index("    " + branch))
-                end = draw.index(inner, draw.index(branch)) + len(inner) + (3 if stage == 0 else 2)
-                draw = draw[:begin] + draw[end:]
-            draw = re.sub(r'    if \(draw_shader != m_shader.get\(\)\) \{\n.*?\n    \}\n',
-                          '    m_shader->setMat4("projection", projection);\n', draw, flags=re.S)
-            draw = draw.replace("draw_shader->", "m_shader->")
             digest = 14695981039346656037
-            for byte in draw.encode():
+            for byte in re.sub(r"\s+", "", draw).encode():
                 digest = ((digest ^ byte) * 1099511628211) & ((1 << 64) - 1)
             self.assertEqual(digest, expected)
+            self.assertLess(draw.index("m_draw.prepare("), draw.index("capture->variant("))
+            self.assertIn("draw->program = draw_shader->handle()", draw)
+            self.assertLess(draw.index("Rhi::ParameterWriter(write)"), draw.index("draw_scene(*draw)"))
+        scene = read(CLIENT / "rendering/rhi/gl/SceneDraw.cpp")
+        encode = block(scene, "bool Gl::draw_scene(")
+        self.assertLess(encode.index("d.write(d.program)"), encode.index("issue(primitives"))
+        for kind, call in (("Indexed", "glDrawElements"), ("Array", "glDrawArrays")):
+            issue = block(scene, f"void issue(GLenum mode, {kind}Range range, bool stage)")
+            self.assertEqual(len(re.findall(r"AttributedGl::Submit\(\s*" + call + ",", issue)), 1)
 
     def test_plant_attributes_one_original_uploaded_batch(self):
         draw = block(read(CLIENT / "rendering/passes/PlantProcgenPass.cpp"),
                      "void PlantProcgenPass::execute(")
-        for early in ("if (!m_enabled || !m_has_geometry || m_index_count == 0)",
-                      "if (!m_shader || !m_shader->IsValid() || m_vao == 0)"):
+        for early in ("if (!m_enabled || index_count() == 0)",
+                      "if (!m_shader || !m_shader->IsValid())"):
             self.assertLess(draw.index(early), draw.index("GBufferDiagnosticAttachment"))
             self.assertIn("return;", block(draw, early))
-        setup = block(draw, "if (auto* capture = GBufferDiagnosticCapture::Current())")
-        for text in ("GL_DRAW_FRAMEBUFFER_BINDING", "GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME",
-                     "target.position_texture = static_cast<GLuint>(position_texture)",
-                     "diagnostic_attachment.emplace(target,", "capture->variant(draw_shader, false)"):
+        setup = block(read(CLIENT / "rendering/rhi/gl/PlantDraw.cpp"), "PlantDraw::prepare(")
+        for text in ("Gl::Resources::inherited_target(", "GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME",
+                     "buffer.position_texture = static_cast<GLuint>(position)",
+                     "diagnostic_attachment.emplace(buffer,", "IndexedRange{count_}"):
             self.assertIn(text, setup)
+        self.assertIn("capture->variant(draw_shader, false)", draw)
         identity = draw[draw.index("const std::string mesh_key"):]
-        for text in ("std::to_string(m_signature)", "std::to_string(m_index_count)",
+        for text in ("std::to_string(signature())", "std::to_string(index_count())",
                      '.shader_variant = "plant_procgen"', ".pass = DiagnosticPass::GBuffer",
                      ".generated_mesh = mesh_key"):
             self.assertIn(text, identity)
-        self.assertLess(identity.index("capture->write("), identity.index("Submit(glDrawElements,"))
-        self.assertEqual(draw.count("Submit(glDrawElements,"), 1)
+        self.assertLess(identity.index("capture->write("), identity.index("draw_scene(*draw)"))
+        self.assertEqual(draw.count("draw_scene(*draw)"), 1)
 
     def test_decal_uses_forward_storage_and_discards_noncontributors(self):
         draw = block(read(CLIENT / "rendering/passes/GroundDecalPass.cpp"),
                      "void GroundDecalPass::execute(")
-        self.assertIn("diagnostic_attachment.emplace(static_cast<GLuint>(framebuffer),", draw)
-        self.assertIn("ctx.gbuffer_position.id", draw)
+        setup = block(read(CLIENT / "rendering/rhi/gl/DecalDraw.cpp"), "DecalDraw::prepare(")
+        self.assertIn("diagnostic_attachment.emplace(Gl::Resources::name(registry, target),", setup)
+        self.assertIn("Gl::Resources::name(registry, inputs.position)", setup)
+        self.assertIn("ArrayRange{3}", setup)
         self.assertIn('capture->variant(draw_shader, false)', draw)
         self.assertIn(".pass = DiagnosticPass::Forward", draw)
         self.assertIn('.generated_mesh = "scent-decal/fullscreen-triangle"', draw)
-        self.assertLess(draw.index("capture->write_current("), draw.index("Submit(glDrawArrays,"))
-        self.assertEqual(draw.count("Submit(glDrawArrays,"), 1)
+        self.assertLess(draw.index("capture->write_current("), draw.index("draw_scene(*draw)"))
+        self.assertEqual(draw.count("draw_scene(*draw)"), 1)
         shader = read(ROOT / "res/shaders/scent_decal.frag")
         guarded = re.findall(r"#ifdef LUMIN_DIAG_IDS\n(.*?)#else\n", shader, re.S)
         self.assertEqual(len(guarded), 4)
@@ -7205,7 +7245,7 @@ class DiagnosticCaptureRefusalWiring(unittest.TestCase):
     def test_authored_identity_bounds_refuse_coverage_without_throwing(self):
         source = read(CLIENT / "rendering/passes/StaticDrawPass.cpp")
         render = block(source, "StaticDrawStats StaticDrawPass::Render(")
-        capture = block(render[render.index("glBindVertexArray(mesh->vao)"):], "if (capture)")
+        capture = block(render[render.index("const auto write_identity ="):], "if (capture)")
         condition = re.search(r"if \((identity.empty\(\).*?)\) \{", capture).group(1)
         refused = block(capture, "if (identity.empty()")
         self.assertIn('capture->unsupported("authored_static_surface")', refused)
@@ -7213,8 +7253,8 @@ class DiagnosticCaptureRefusalWiring(unittest.TestCase):
         self.assertNotRegex(refused, r"\b(?:throw|return|continue)\b")
         supported = block(capture, "else")
         self.assertIn('constexpr std::string_view mesh_prefix = "authored/"', capture)
-        self.assertIn("std::string mesh_key(mesh_prefix)", supported)
-        self.assertIn("mesh_key.reserve(mesh_prefix.size() + 2 * identity.size())", supported)
+        self.assertIn("mesh_key.assign(mesh_prefix)", supported)
+        self.assertIn("mesh_key.reserve(1024)", supported)
         self.assertIn("mesh_key += digits[byte >> 4]", supported)
         self.assertIn("mesh_key += digits[byte & 15]", supported)
         self.assertIn('.shader_variant = "static_asset"', supported)
@@ -7227,7 +7267,10 @@ class DiagnosticCaptureRefusalWiring(unittest.TestCase):
                     "identity.empty()": length == 0, "identity.size()": length,
                     "mesh_prefix.size()": len("authored/")})
                 self.assertEqual(actual, length == 0 or length > 507)
-        self.assertLess(render.index(capture), render.index("glDrawElements,"))
+        self.assertLess(render.index(capture), render.index("Rhi::StaticIdentity(write_identity)"))
+        submit = block(read(CLIENT / "rendering/rhi/gl/StaticDraw.cpp"), "void submit(")
+        self.assertLess(submit.index("glBindVertexArray("), submit.index("batch.write_identity(draw)"))
+        self.assertLess(submit.index("batch.write_identity(draw)"), submit.index("glDrawElements,"))
         targets = read(CLIENT / "rendering/GBufferTargets.cpp")
         unsupported = block(targets, "void GBufferDiagnosticCapture::unsupported(")
         self.assertIn("state_->failed = true", unsupported)
@@ -7612,10 +7655,11 @@ class PassCallerStateContract(unittest.TestCase):
         self.assertLess(dispatch.index("glEnable(GL_CULL_FACE)"),
                         dispatch.index("for (const std::string& node : kSchedule)"))
         shadow = block(pipeline, "void RenderPipeline::execute_stage_shadow(")
-        self.assertIn(".cull_enabled = GL_TRUE", shadow)
-        shadow_source = read(CLIENT / "rendering/passes/ShadowPass.cpp")
-        self.assertIn("caller.Restore()", block(shadow_source, "ShadowPass::execute("))
-        self.assertIn("if (cull_enabled)", block(shadow_source, "void ShadowPass::CallerState::Restore()"))
+        self.assertIn(".cull_enabled = true", shadow)
+        shadow_source = read(CLIENT / "rendering/rhi/gl/ShadowDraw.cpp")
+        raster = read(CLIENT / "rendering/rhi/gl/RasterState.cpp")
+        self.assertIn("draw.caller.Restore()", block(shadow_source, "bool Gl::draw_shadow("))
+        self.assertIn("if (cull_enabled)", block(raster, "void RasterState::Restore()"))
         for name, stage_name in (("GBuffer", "gbuffer"), ("Particle", "particles")):
             stage = compact(block(pipeline, f"void RenderPipeline::execute_stage_{stage_name}("))
             self.assertIn(f"const {name}Pass::CallerState caller{{.cull_enabled = GL_TRUE}}", stage)
@@ -7632,9 +7676,9 @@ class PassCallerStateContract(unittest.TestCase):
         lighting = block(pipeline, "void RenderPipeline::execute_stage_lighting(")
         self.assertLess(lighting.index("glEnable(GL_CULL_FACE)"),
                         lighting.index("m_lighting_pass->execute("))
-        for name in ("Water", "GlassOit"):
-            source = read(CLIENT / f"rendering/passes/{name}Pass.cpp")
-            self.assertIn("glEnable(GL_CULL_FACE)", source)
+        self.assertIn("glEnable(GL_CULL_FACE)", read(CLIENT / "rendering/rhi/gl/WaterDraw.cpp"))
+        glass = read(CLIENT / "rendering/rhi/gl/GlassDraw.cpp")
+        self.assertIn("glEnable(GL_CULL_FACE)", block(glass, "bool Gl::draw_glass("))
         for name in ("Ssao", "Froxel"):
             source = read(CLIENT / f"rendering/passes/{name}Pass.cpp")
             self.assertNotIn("glDisable(GL_DEPTH_TEST)", source)
@@ -7656,8 +7700,7 @@ class PassCallerStateContract(unittest.TestCase):
         skybox = read(CLIENT / "rendering/passes/SkyboxPass.cpp")
         overlays = skybox[skybox.index("void SkyboxPass::execute_weather_overlay("):]
         self.assertNotIn("GL_CULL_FACE", overlays)
-        resolve = block(read(CLIENT / "rendering/passes/GlassOitPass.cpp"),
-                        "void GlassOitPass::execute_resolve(")
+        resolve = block(glass, "bool Gl::resolve_glass(")
         self.assertNotIn("GL_CULL_FACE", resolve)
         gbuffer = read(CLIENT / "rendering/passes/GBufferPass.cpp")
         for entry in ("geometry_pass_chunks(", "geometry_pass_skinned_meshes("):
@@ -7669,23 +7712,23 @@ class PassCallerStateContract(unittest.TestCase):
         self.assertNotIn("glUniform1f(sheet_loc[kSheetCrestY], s.crest.y);", waterfall)
         self.assertIn("const GLboolean cull_was = glIsEnabled(GL_CULL_FACE)", waterfall)
         self.assertIn("if (cull_was) glEnable(GL_CULL_FACE); else glDisable(GL_CULL_FACE);", waterfall)
-        for name, entry in (("Water", "WaterDrawStats WaterPass::execute("),
-                            ("GlassOit", "void GlassOitPass::execute_accum(")):
-            execute = block(read(CLIENT / f"rendering/passes/{name}Pass.cpp"), entry)
-            if name == "Water":
-                # The first capture branch refuses an unavailable shader and restores its own
-                # state before returning; it is pinned separately below.
-                execute = execute.replace(
-                    block(execute, "if (auto* capture = GBufferDiagnosticCapture::Current())"), "", 1)
-            disabled = execute.index("glDisable(GL_CULL_FACE)")
-            restored = execute.index("glEnable(GL_CULL_FACE)", disabled)
-            active = execute[disabled:restored]
-            self.assertNotRegex(active, r"\breturn\b")
+        water = read(CLIENT / "rendering/rhi/gl/WaterDraw.cpp")
+        self.assertIn("glDisable(GL_CULL_FACE)", block(water, "void begin_water("))
+        self.assertIn("glEnable(GL_CULL_FACE)", block(water, "void end_water("))
+        for execute, disable, restore in (
+                (block(water, "WaterResult Gl::draw_water("), "begin_water();", "end_water();"),
+                (block(glass, "bool Gl::draw_glass("), "glDisable(GL_CULL_FACE)", "glEnable(GL_CULL_FACE)")):
+            disabled = execute.index(disable)
+            restored = execute.index(restore, disabled)
+            self.assertNotRegex(execute[disabled:restored], r"\breturn\b")
         for stage in stages[stages.index("lighting"):stages.index("particles")]:
             execute = block(pipeline, f"void RenderPipeline::execute_stage_{stage}(")
             self.assertNotIn("glDisable(GL_CULL_FACE)", execute)
         terrain = block(pipeline, "void RenderPipeline::draw_chunks_mdi(")
-        self.assertNotIn("GL_CULL_FACE", terrain)
+        self.assertIn("m_mdi_stream.submit(", terrain)
+        adapter = read(CLIENT / "rendering/rhi/gl/TerrainPool.cpp")
+        self.assertNotIn("GL_CULL_FACE", terrain + block(adapter, "void TerrainStream::submit(")
+                         + block(adapter, "void SubmitDiagnosticTerrainBucket("))
         for filename in ("FarLodSystem.cpp", "FarVolumeGlBackend.cpp"):
             source = read(CLIENT / f"rendering/{filename}")
             self.assertNotRegex(source, r"gl(?:Enable|Disable)\s*\(GL_CULL_FACE\)")
@@ -7695,25 +7738,35 @@ class PassCallerStateContract(unittest.TestCase):
     def test_shipping_shadow_has_zero_state_queries(self):
         pipeline = read(CLIENT / "rendering/RenderPipeline.cpp")
         shadow = read(CLIENT / "rendering/passes/ShadowPass.cpp")
-        depth = read(CLIENT / "rendering/passes/PassDepthState.h")
+        depth = read(CLIENT / "rendering/rhi/gl/RasterState.cpp")
+        adapter = read(CLIENT / "rendering/rhi/gl/ShadowDraw.cpp")
+        encode = block(adapter, "bool Gl::draw_shadow(")
         # Check the execution body first: the original four queries fail here.
         execute = block(shadow, "ShadowPass::execute(")
         self.assertEqual(re.findall(r"\bgl(?:Get\w*|IsEnabled\w*)\s*\(", execute), [])
         stage = block(pipeline, "void RenderPipeline::execute_stage_shadow(")
         self.assertRegex(stage, r"m_shadow_pass->execute\(shadow_ctx,\s*shadow_input,\s*caller\)")
-        paths = (stage, execute,
-                 block(shadow, "void ShadowPass::CallerState::Restore()"),
-                 block(depth, "void Restore()"),
+        self.assertIn("current_device().graphics().draw_shadow(draw)", execute)
+        paths = (stage, execute, encode, block(adapter, "void draw_depth("),
+                 block(adapter, "void draw_tint("), block(adapter, "bool resolve("),
+                 block(adapter, "GeometryHandle shadow_quad("),
+                 block(depth, "void RasterState::Restore()"),
+                 block(depth, "void DepthState::Restore()"),
+                 block(depth, "void PassDepthState::Restore()"),
                  block(pipeline, "SubmitTerrainChunksFn RenderPipeline::make_terrain_submitter("),
-                 block(pipeline, "void RenderPipeline::draw_chunks_mdi("))
+                 block(pipeline, "void RenderPipeline::draw_chunks_mdi("),
+                 block(read(CLIENT / "rendering/rhi/gl/TerrainPool.cpp"),
+                       "void TerrainStream::submit("),
+                 block(read(CLIENT / "rendering/rhi/gl/TerrainPool.cpp"),
+                       "void TerrainStream::Storage::ensure_mdi_capacity("))
         for path in paths:
             self.assertNotRegex(path, r"\bgl(?:Get(?:Integer\w*|Boolean\w*|Float\w*|Double\w*)|IsEnabled\w*)\s*\(")
             self.assertNotIn("QueryExternal(", path)
             self.assertNotIn("execute_external(", path)
-        self.assertIn("caller.Restore()", execute)
-        self.assertLess(execute.index("ReplayRollback restore_raster"),
-                        execute.index("glClipControl("))
-        self.assertNotIn("glPolygonOffset", execute)
+            self.assertNotIn("glPolygonOffset", path)
+        self.assertIn("draw.caller.Restore()", encode)
+        self.assertLess(encode.index("ReplayRollback restore_raster"), encode.index("glClipControl("))
+        self.assertLess(encode.index("draw_depth("), encode.index("draw_tint("))
 
     def test_tree_caster_gate_clock_and_scheduled_submission_are_wired(self):
         pipeline = read(CLIENT / "rendering/RenderPipeline.cpp")
@@ -7743,9 +7796,15 @@ class PassCallerStateContract(unittest.TestCase):
                         execute.index("input.submit_terrain(cascade_planes)"))
         self.assertLess(execute.index("input.submit_terrain(cascade_planes)"),
                         execute.index("m_tree_caster_draw(*m_caster_shader, i)"))
-        self.assertIn("m_tree_caster_draw(*m_caster_shader, i); glCullFace(GL_FRONT);", execute)
-        self.assertLess(execute.index("m_tree_caster_draw(*m_caster_shader, i)"),
-                        execute.rindex("m_shadow_shader->use()"))
+        self.assertIn("layers[index].caster = true", execute)
+        self.assertIn(".submit_caster = Rhi::ShadowSubmit(caster)", execute)
+        adapter = read(CLIENT / "rendering/rhi/gl/ShadowDraw.cpp")
+        depth = compact(block(adapter, "void draw_depth("))
+        self.assertLess(depth.index("if (!draw.layers[index].depth)"), depth.index("draw.submit_terrain(i)"))
+        self.assertLess(depth.index("draw.submit_terrain(i)"), depth.index("if (draw.layers[index].caster)"))
+        cast = block(depth, "if (draw.layers[index].caster)")
+        self.assertIn("draw.submit_caster(i); glCullFace(GL_FRONT);", cast)
+        self.assertLess(cast.index("draw.submit_caster(i)"), cast.index("bind_program(draw.terrain)"))
         header = read(CLIENT / "rendering/passes/ShadowPass.h")
         self.assertIn("kTreeCasterCascades = 2", header)
         self.assertIn("m_tree_casters_enabled = false", header)
@@ -7824,28 +7883,39 @@ class PassCallerStateContract(unittest.TestCase):
         for call in ("glEnable(GL_DEPTH_TEST)", "glDepthMask(GL_TRUE)",
                      "glEnable(GL_CULL_FACE)", "glCullFace(GL_BACK)"):
             self.assertIn(call, dispatch)
-        for field in (".function = GL_GREATER", ".write_mask = GL_TRUE",
-                      ".test_enabled = GL_TRUE", ".clip_origin = GL_LOWER_LEFT",
-                      ".clip_depth = GL_ZERO_TO_ONE", ".clear_depth = 0.0",
-                      ".cull_face = GL_BACK", ".cull_enabled = GL_TRUE"):
+        for field in (".function = Rhi::DepthCompare::Greater", ".write_mask = true",
+                      ".test_enabled = true", ".clip_origin = Rhi::ClipOrigin::LowerLeft",
+                      ".clip_depth = Rhi::ClipDepth::ZeroToOne", ".clear_depth = 0.0",
+                      ".cull_face = Rhi::CullFace::Back", ".cull_enabled = true"):
             self.assertIn(field, stage)
 
     def test_static_draw_queries_only_unknown_bindings_on_gbuffer_path(self):
-        source = read(CLIENT / "rendering/passes/StaticDrawPass.cpp")
+        source = read(CLIENT / "rendering/rhi/gl/StaticDraw.cpp")
         state = block(source, "struct GlState")
-        initialization = block(source, "explicit Impl(")
+        initialization = block(source, "StaticResources::StaticResources(")
+        encode = block(source, "bool Gl::draw_static(")
+        self.assertIn("GlState state(batch.caller)", encode)
+        self.assertNotRegex(encode, r"glGet\w*\(GL_(?:DEPTH_|DRAW_FRAMEBUFFER)")
         self.assertIn("GlState state(nullptr)", initialization)
         known = block(state, "if (known_caller)")
-        self.assertIn("caller = *known_caller", known)
+        self.assertIn("draw_framebuffer = known_caller->draw_framebuffer", known)
+        self.assertIn("RasterState::QueryWithKnownDepth(known_caller->depth)", known)
+        raster = read(CLIENT / "rendering/rhi/gl/RasterState.cpp")
+        partial = block(raster, "RasterState RasterState::QueryWithKnownDepth(")
+        self.assertIn("state.depth = decode_depth(known)", partial)
+        self.assertNotIn("QueryExternal(", partial)
+        self.assertNotIn("GL_DEPTH_FUNC", partial)
+        self.assertNotIn("GL_DEPTH_WRITEMASK", partial)
+        self.assertNotIn("GL_DEPTH_TEST", partial)
         self.assertNotRegex(known, r"gl(?:Get\w*|IsEnabled)\s*\(")
         external = block(state, "else")
-        self.assertIn("PassDepthState::QueryExternal()", external)
+        self.assertIn("RasterState::QueryExternal()", external)
         self.assertIn("glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING", external)
         # No second depth/target query outside that explicit unknown boundary.
         remainder = state.replace(external, "")
         self.assertNotRegex(remainder, r"glGet\w*\(GL_(?:DEPTH_|DRAW_FRAMEBUFFER)")
         self.assertNotIn("glIsEnabled(GL_DEPTH_TEST)", remainder)
-        self.assertIn("caller.depth.Restore()", remainder)
+        self.assertIn("raster.Restore()", remainder)
         gbuffer = block(read(CLIENT / "rendering/passes/GBufferPass.cpp"),
                         "GBufferDrawStats GBufferPass::execute(")
         self.assertIn(".draw_framebuffer = m_gbuffer.fbo_id", gbuffer)
@@ -7857,16 +7927,16 @@ class PassCallerStateContract(unittest.TestCase):
 
 class GlassRevealTargetWiring(unittest.TestCase):
     def test_donor_target_is_queried_and_validated_before_attachment(self):
-        source = read(CLIENT / "rendering/passes/GlassOitPass.cpp")
-        create = compact(block(source, "bool GlassOitPass::create_targets("))
-        self.assertIn("glGetTextureParameteriv(m_borrowed_reveal_tex, GL_TEXTURE_TARGET, &donor.target)",
+        source = read(CLIENT / "rendering/rhi/gl/GlassDraw.cpp")
+        create = compact(block(source, "bool GlassStorage::create_targets("))
+        self.assertIn("glGetTextureParameteriv(offered, GL_TEXTURE_TARGET, &donor.target)",
                       create)
-        self.assertIn("GlassRevealDonorMismatch(donor,", create)
-        self.assertLess(create.index("GlassRevealDonorMismatch(donor,"),
+        self.assertIn("GlassRevealDonorMismatch( donor,", create)
+        self.assertLess(create.index("GlassRevealDonorMismatch( donor,"),
                         create.index("glFramebufferTexture2D("))
         refusal = block(source, "if (const char* mismatch = GlassRevealDonorMismatch(")
         self.assertIn("m_reveal_borrowed = false;", refusal)
-        self.assertIn('m_reveal_tex = m_reveal_borrowed ? m_borrowed_reveal_tex : '
+        self.assertIn('m_reveal_tex = m_reveal_borrowed ? offered : '
                       'make_target(GL_R16F, "oit.reveal");', create)
         queries = block(source, "if (donor.target == GL_TEXTURE_2D)")
         for parameter in ("GL_TEXTURE_WIDTH", "GL_TEXTURE_HEIGHT", "GL_TEXTURE_INTERNAL_FORMAT",
@@ -7874,8 +7944,8 @@ class GlassRevealTargetWiring(unittest.TestCase):
             self.assertIn(parameter, queries)
 
     def test_incomplete_borrowed_attachment_retries_private_once(self):
-        source = read(CLIENT / "rendering/passes/GlassOitPass.cpp")
-        create = block(source, "bool GlassOitPass::create_targets(")
+        source = read(CLIENT / "rendering/rhi/gl/GlassDraw.cpp")
+        create = block(source, "bool GlassStorage::create_targets(")
         self.assertIn("RetryGlassRevealAttachment(m_reveal_borrowed, complete)", create)
         retry = compact(block(create, "if (RetryGlassRevealAttachment("))
         self.assertIn("m_reveal_borrowed = false;", retry)
@@ -7895,82 +7965,66 @@ class GlassRevealTargetWiring(unittest.TestCase):
         for statement in ("glBindFramebuffer(GL_FRAMEBUFFER, 0);",
                           "glDeleteFramebuffers(1, &m_fbo);", "m_fbo = 0;", "return false;"):
             self.assertIn(statement, failure)
-        destroy = block(source, "void GlassOitPass::destroy_targets(")
+        destroy = block(source, "~GlassStorage(")
         self.assertIn("if (m_reveal_tex && !m_reveal_borrowed)", destroy)
 
 
 class GlassUniformLocationWiring(unittest.TestCase):
-    def test_pane_loops_resolve_the_drawing_program_before_uploads(self):
-        pane_loop = "for (const GlassPaneItem& pane : *input.glass_items)"
-        for name, entry, cache, cache_argument, local_cache, shader, names, locations, indices, count, resets in (
-                ("GlassOit", "void GlassOitPass::execute_accum(", "m_pane_locations",
-                 "draw_shader == m_accum_shader.get() ? m_pane_locations : diagnostic_pane_locations",
-                 "PassUniformLocations<3> diagnostic_pane_locations;",
-                 "draw_shader", "kPaneUniformNames", "pane_loc",
-                 ("kPaneModel", "kPaneTint", "kPaneThickness"), 3,
-                 ("build_accum_shader", "destroy")),
-                ("Shadow", "ShadowPass::execute(", "m_tint_locations",
-                 "m_tint_locations", None,
-                 "m_tint_shader", "kTintUniformNames", "tint_loc",
-                 ("kTintModel", "kTintColor", "kTintThickness"), 4,
-                 ("init_shader", "reset_shader"))):
-            with self.subTest(pass_name=name):
-                source = read(CLIENT / f"rendering/passes/{name}Pass.cpp")
-                header = read(CLIENT / f"rendering/passes/{name}Pass.h")
-                draw = block(source, entry)
-                panes = block(draw, pane_loop)
-                resolve = (f"ResolvePassUniformLocations( {cache_argument}, *{shader}, {names}, "
-                           "QueryUniformLocation)")
-                self.assertIn(resolve, compact(draw))
-                if local_cache is not None:
-                    self.assertIn(local_cache, draw)
-                    self.assertLess(draw.index(local_cache), draw.index("ResolvePassUniformLocations("))
-                    self.assertNotIn(f"ResolvePassUniformLocations( {cache}, *{shader}", compact(draw))
-                self.assertLess(draw.index("ResolvePassUniformLocations("), draw.index(pane_loop))
-                self.assertNotIn("ResolvePassUniformLocations(", panes)
-                for setter, uniform in (("setMat4", "u_model"), ("setVec3", "u_tint"),
-                                        ("setFloat", "u_thickness")):
-                    self.assertNotIn(f'{setter}("{uniform}"', panes)
-                for call in (
-                        f"glUniformMatrix4fv({locations}[{indices[0]}], 1, GL_FALSE, &pane.model[0][0]);",
-                        f"glUniform3fv({locations}[{indices[1]}], 1, &pane.tint[0]);",
-                        f"glUniform1f({locations}[{indices[2]}], pane.thickness);"):
-                    self.assertIn(call, compact(panes))
-                self.assertIn(f"PassUniformLocations<{count}> {cache};", header)
-                self.assertIn('#include "PassUniformLocations.h"', header)
-                self.assertIn('"u_model", "u_tint", "u_thickness"', source)
-                self.assertIn("return glGetUniformLocation(program, name);",
-                              block(source, "GLint QueryUniformLocation("))
-                for reset in resets:
-                    self.assertIn(f"{cache}.Reset();", block(source, f"void {name}Pass::{reset}("))
-
-        glass = block(read(CLIENT / "rendering/passes/GlassOitPass.cpp"),
-                      "void GlassOitPass::execute_accum(")
-        self.assertIn("ResolvePassUniformLocations(", glass)
-        self.assertLess(glass.index("draw_shader = capture->variant(draw_shader, false)"),
-                        glass.index("ResolvePassUniformLocations("))
-        self.assertLess(glass.index("draw_shader->use();"),
-                        glass.index("ResolvePassUniformLocations("))
+    def test_glass_resolves_the_selected_generation_once_before_the_pane_loop(self):
+        adapter = read(CLIENT / "rendering/rhi/gl/GlassDraw.cpp")
+        draw = compact(block(adapter, "bool Gl::draw_glass("))
+        loop = "for (const GlassPaneItem& pane : draw.panes)"
+        self.assertLess(draw.index("capture->variant(draw.diagnostic_source, false)->handle()"),
+                        draw.index("bind_program(program);"))
+        self.assertLess(draw.index("bind_program(program);"), draw.index("pane_locations("))
+        self.assertLess(draw.index("GlassPaneBindings diagnostic_pane_locations;"),
+                        draw.index("pane_locations("))
+        self.assertIn("pane_locations( program == draw.program ? draw.bindings : "
+                      "diagnostic_pane_locations, program)", draw)
+        self.assertEqual(draw.count("pane_locations("), 1)
+        self.assertLess(draw.index("pane_locations("), draw.index(loop))
+        self.assertIn('"u_model", "u_tint", "u_thickness"', adapter)
+        cache = block(adapter, "const auto& pane_locations(")
+        refresh = block(cache, "if (cache.program != program)")
+        self.assertIn("Gl::program_name(program)", refresh)
+        self.assertIn("glGetUniformLocation(name, kPaneUniformNames[i])", refresh)
+        self.assertIn("cache.program = program;", refresh)
+        panes = block(draw, loop)
+        self.assertNotIn("set_uniform(", panes)
+        self.assertNotIn("glGetUniformLocation", panes)
+        for call in ("glUniformMatrix4fv(pane_loc[kPaneModel], 1, GL_FALSE, &pane.model[0][0]);",
+                     "glUniform3fv(pane_loc[kPaneTint], 1, &pane.tint[0]);",
+                     "glUniform1f(pane_loc[kPaneThickness], pane.thickness);"):
+            self.assertIn(call, panes)
+        source = read(CLIENT / "rendering/passes/GlassOitPass.cpp")
+        self.assertIn(".bindings = m_pane_locations", block(source, "void GlassOitPass::execute_accum("))
+        for reset in ("build_accum_shader", "destroy"):
+            self.assertIn("m_pane_locations = {};", block(source, f"void GlassOitPass::{reset}("))
 
     def test_tint_resolves_once_before_cascades_and_keeps_clear_only_frames_query_free(self):
-        source = read(CLIENT / "rendering/passes/ShadowPass.cpp")
-        draw = block(source, "ShadowPass::execute(")
-        tint = block(draw, "if (any_tint_layer && m_tint_fbo != 0)")
-        setup = block(tint, "if (have_glass)")
-        self.assertIn("ResolvePassUniformLocations(", setup)
-        self.assertLess(setup.index("m_tint_shader->use();"),
-                        setup.index("ResolvePassUniformLocations("))
-        self.assertEqual(tint.count("ResolvePassUniformLocations("), 1)
-        self.assertLess(tint.index("ResolvePassUniformLocations("),
-                        tint.index("for (int i = 0; i < ShadowMap::CASCADE_COUNT; ++i)"))
-        cascades = block(tint, "for (int i = 0; i < ShadowMap::CASCADE_COUNT; ++i)")
-        self.assertLess(cascades.index("if (!have_glass)"),
-                        cascades.index("glUniformMatrix4fv("))
-        self.assertIn("if (!have_glass) continue;", compact(cascades))
-        self.assertNotIn('setMat4("u_lightSpaceMatrix"', cascades)
-        self.assertIn("glUniformMatrix4fv(tint_loc[kTintLightSpaceMatrix], 1, GL_FALSE, "
-                      "&light_space_matrices[static_cast<std::size_t>(i)][0][0]);", compact(cascades))
-        self.assertIn('"u_model", "u_tint", "u_thickness", "u_lightSpaceMatrix"', compact(source))
+        source = read(CLIENT / "rendering/rhi/gl/ShadowDraw.cpp")
+        encode = block(source, "bool Gl::draw_shadow(")
+        setup = block(encode, "if (any_tint && panes)")
+        self.assertEqual(encode.count("cache.tint.Get("), 1)
+        self.assertIn("cache.tint.Get(draw.tint,", setup)
+        self.assertIn("PassParameterCache<ProgramHandle, TintParameters> tint;", source)
+        for name, kind in (("u_model", "GL_FLOAT_MAT4"), ("u_tint", "GL_FLOAT_VEC3"),
+                           ("u_thickness", "GL_FLOAT"), ("u_lightSpaceMatrix", "GL_FLOAT_MAT4")):
+            self.assertIn(f'location(tint_program, "{name}", {kind})', setup)
+        self.assertLess(encode.index("cache.tint.Get("), encode.index("draw_tint("))
+        tint = block(source, "void draw_tint(")
+        self.assertLess(tint.index("bind_program(draw.tint)"), tint.index("for (int i ="))
+        self.assertNotRegex(tint, r"location\(|glGetUniformLocation|\.Get\(|set(?:Mat4|Vec3|Float)\(")
+        cascades = compact(block(tint, "for (int i ="))
+        self.assertIn("if (!quad) continue;", cascades)
+        self.assertLess(cascades.index("if (!quad)"), cascades.index("glUniformMatrix4fv("))
+        self.assertIn("glUniformMatrix4fv(tint.matrix, 1, GL_FALSE, &draw.matrices[index][0][0]);", cascades)
+        panes = block(cascades, "for (const GlassPaneItem& pane : draw.panes)")
+        for call in ("glUniformMatrix4fv(tint.model, 1, GL_FALSE, &pane.model[0][0]);",
+                     "glUniform3fv(tint.color, 1, &pane.tint[0]);",
+                     "glUniform1f(tint.thickness, pane.thickness);",
+                     "AttributedGl::Submit(glDrawArrays,"):
+            self.assertIn(call, panes)
 
 
 class SweepCameraInputWiring(unittest.TestCase):
@@ -8116,11 +8170,15 @@ class ScenarioGeometryMaskWiringTests(unittest.TestCase):
             source = read(CLIENT / ("core/scenarios/" + filename + ".cpp"))
             self.assertIn('{"sky_classifier", "reversed_z_depth_water"}', source)
         water = read(CLIENT / "rendering/passes/WaterPass.cpp")
-        replay = block(water, "void WaterPass::capture_visibility(")
-        self.assertIn("glGetIntegerv(GL_CURRENT_PROGRAM, &visibility_program)", replay)
-        self.assertIn('glGetUniformLocation(static_cast<GLuint>(visibility_program), "u_model")', replay)
-        self.assertIn("glUniformMatrix4fv(model_location", replay)
-        self.assertNotIn('m_water_shader->setMat4("u_model"', replay)
+        execute = block(water, "WaterDrawStats WaterPass::execute(")
+        self.assertLess(execute.index("capture->variant("), execute.index(".program = draw_shader->handle()"))
+        adapter = read(CLIENT / "rendering/rhi/gl/WaterDraw.cpp")
+        draw = block(adapter, "WaterResult Gl::draw_water(")
+        self.assertIn("program_name(draw.program)", draw)
+        self.assertIn('glGetUniformLocation(program, "u_model")', block(draw, "if (previous != draw.program)"))
+        self.assertLess(draw.index("bind_program(draw.program)"), draw.index("capture_visibility(draw, depth, model_location)"))
+        self.assertIn("glUniformMatrix4fv(model_location", block(adapter, "WaterDrawStats submit("))
+        self.assertNotIn('m_water_shader->setMat4("u_model"', execute)
 
     def test_refusals_never_throw_and_every_producer_reports_missing_coverage(self):
         water = read(CLIENT / "rendering/passes/WaterPass.cpp")
@@ -8128,9 +8186,12 @@ class ScenarioGeometryMaskWiringTests(unittest.TestCase):
         self.assertNotIn("std::runtime_error", execute)
         self.assertNotIn("throw ", execute)
         refusal_branch = block(execute, "if (!draw_shader || !draw_shader->IsValid())")
-        self.assertLess(refusal_branch.index("glDepthMask(GL_TRUE);"), refusal_branch.index("return stats;"))
-        self.assertLess(refusal_branch.index("glDisable(GL_BLEND);"), refusal_branch.index("return stats;"))
-        self.assertLess(refusal_branch.index("glEnable(GL_CULL_FACE);"), refusal_branch.index("return stats;"))
+        self.assertLess(refusal_branch.index("Rhi::water_shader_unavailable();"), refusal_branch.index("return {};"))
+        adapter = read(CLIENT / "rendering/rhi/gl/WaterDraw.cpp")
+        self.assertIn("begin_water(); end_water();", compact(block(adapter, "void water_shader_unavailable(")))
+        restore = block(adapter, "void end_water(")
+        for call in ("glDepthMask(GL_TRUE);", "glDisable(GL_BLEND);", "glEnable(GL_CULL_FACE);"):
+            self.assertIn(call, restore)
         for reason in ("water_shader_unavailable", "water_submission_transform_unavailable",
                        "water_submission_chunk_unavailable"):
             self.assertIn(reason, execute)
@@ -8155,6 +8216,7 @@ class ScenarioGeometryMaskWiringTests(unittest.TestCase):
         sites = 0
         for path in sorted((CLIENT / "rendering/passes").glob("*.cpp")):
             sites += read(path).count("capture->variant(")
+        sites += read(CLIENT / "rendering/rhi/gl/GlassDraw.cpp").count("capture->variant(")
         # Each call site is one distinct producer variant at most, so the combined producer set
         # always fits under the bounded budget.
         self.assertEqual(sites, 12)
