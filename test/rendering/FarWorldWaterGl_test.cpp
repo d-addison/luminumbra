@@ -15,6 +15,7 @@
 #include "luminumbra_common/systems/SHIELD_WorldSystem.h"
 
 #include "../support/UniqueTempPath.h"
+#include "TerrainCullingTestPeer.h"
 
 #include <gtest/gtest.h>
 #define GLFW_INCLUDE_NONE
@@ -782,7 +783,8 @@ TEST_F(FarWorldWaterGl, DelayedConsumerPreventsOverwriteAndSliceReuseUntilComple
     EXPECT_NE(replacement, resident);
     EXPECT_FALSE(pool.allocation(resident).live);
     EXPECT_EQ(pool.retired_count(), 1u);
-    EXPECT_EQ(block.vertex_ptr[old.vertex_offset].position, glm::vec3(1, 2, 3));
+    EXPECT_EQ(TerrainCullingTestPeer::ReadPoolVertex(block, old.vertex_offset).position,
+              glm::vec3(1, 2, 3));
     const auto next = pool.allocate(vertices.data(), 3, indices.data(), 3, nullptr);
     ASSERT_NE(next, ChunkGeometryPool::kInvalid);
     EXPECT_NE(pool.allocation(next).vertex_offset, old.vertex_offset);
@@ -975,7 +977,9 @@ void CheckHealthyRetirementBehindBlockedFront(bool missing, GLenum status) {
     EXPECT_NE(replacement, handles.front());
     EXPECT_NE(pool.allocation(replacement).vertex_offset, blocked.vertex_offset);
     EXPECT_NE(pool.allocation(replacement).index_offset, blocked.index_offset);
-    EXPECT_EQ(pool.blocks()[blocked.block_index].vertex_ptr[blocked.vertex_offset].position,
+    EXPECT_EQ(TerrainCullingTestPeer::ReadPoolVertex(pool.blocks()[blocked.block_index],
+                                                     blocked.vertex_offset)
+                  .position,
               glm::vec3(1, 2, 3));
     const auto polls_before_singleton = completion.polls;
     pool.reclaim();
@@ -1122,7 +1126,7 @@ TEST_F(FarWorldWaterGl, PendingWorldSwapRetainsStorageAndBytesUntilCompletion) {
     EXPECT_EQ(pool.block_count(), 2u);
     EXPECT_EQ(pool.storage_bytes(), bytes * 2);
     EXPECT_EQ(pool.blocks().front().vbo, original.vbo);
-    EXPECT_EQ(original.vertex_ptr[0].position, glm::vec3(1, 2, 3));
+    EXPECT_EQ(TerrainCullingTestPeer::ReadPoolVertex(original, 0).position, glm::vec3(1, 2, 3));
     EXPECT_EQ(glIsBuffer(original.vbo), GL_TRUE);
     EXPECT_EQ(glIsBuffer(original.ebo), GL_TRUE);
     EXPECT_EQ(glIsVertexArray(original.vao), GL_TRUE);

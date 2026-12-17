@@ -17623,12 +17623,16 @@ bool WritePreparedMesh(const fs::path& path, bool skinned = false, std::uint32_t
     return output.good();
 }
 
+// Counts both the bound and the direct state access entry points, so moving
+// mesh uploads between them cannot leave these counts silently at zero.
 struct MeshAdoptionCalls {
     std::size_t buffers = 0;
     std::size_t uploads = 0;
     std::size_t bytes = 0;
     PFNGLGENBUFFERSPROC generate = nullptr;
     PFNGLBUFFERDATAPROC upload = nullptr;
+    PFNGLCREATEBUFFERSPROC create = nullptr;
+    PFNGLNAMEDBUFFERDATAPROC named_upload = nullptr;
     static MeshAdoptionCalls*& Active() {
         static MeshAdoptionCalls* active = nullptr;
         return active;
@@ -17638,22 +17642,42 @@ struct MeshAdoptionCalls {
         calls.buffers += static_cast<std::size_t>(count);
         calls.generate(count, names);
     }
+    static void APIENTRY Create(GLsizei count, GLuint* names) {
+        auto& calls = *Active();
+        calls.buffers += static_cast<std::size_t>(count);
+        calls.create(count, names);
+    }
     static void APIENTRY Upload(GLenum target, GLsizeiptr size, const void* data, GLenum usage) {
         auto& calls = *Active();
         ++calls.uploads;
         calls.bytes += static_cast<std::size_t>(size);
         calls.upload(target, size, data, usage);
     }
+    static void APIENTRY NamedUpload(GLuint buffer,
+                                     GLsizeiptr size,
+                                     const void* data,
+                                     GLenum usage) {
+        auto& calls = *Active();
+        ++calls.uploads;
+        calls.bytes += static_cast<std::size_t>(size);
+        calls.named_upload(buffer, size, data, usage);
+    }
     MeshAdoptionCalls()
         : generate(glGenBuffers)
-        , upload(glBufferData) {
+        , upload(glBufferData)
+        , create(glCreateBuffers)
+        , named_upload(glNamedBufferData) {
         Active() = this;
         glad_glGenBuffers = Generate;
         glad_glBufferData = Upload;
+        glad_glCreateBuffers = Create;
+        glad_glNamedBufferData = NamedUpload;
     }
     ~MeshAdoptionCalls() {
         glad_glGenBuffers = generate;
         glad_glBufferData = upload;
+        glad_glCreateBuffers = create;
+        glad_glNamedBufferData = named_upload;
         Active() = nullptr;
     }
 };

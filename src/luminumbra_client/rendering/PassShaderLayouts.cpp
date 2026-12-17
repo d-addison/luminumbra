@@ -1,5 +1,7 @@
 #include "PassShaderLayouts.h"
 
+#include <set>
+#include <stdexcept>
 #include <utility>
 
 namespace Luminumbra::Rendering {
@@ -276,21 +278,28 @@ const std::vector<PassShaderLayout>& AllPassShaderLayouts() {
                          return expected;
                      }()});
 
+        std::set<std::pair<std::string_view, std::string_view>> identities;
+        for (const auto& entry : v) {
+            if (!identities.emplace(entry.layout_name, entry.variant()).second)
+                throw std::logic_error("Duplicate pass shader variant for " + entry.layout_name);
+        }
         return v;
     }();
     return kLayouts;
 }
 
-const PassShaderLayout* FindPassShaderLayout(std::string_view layout_name) {
+const PassShaderLayout* FindPassShaderLayout(std::string_view layout_name,
+                                             std::string_view variant) {
     for (const auto& entry : AllPassShaderLayouts()) {
-        if (entry.layout_name == layout_name)
+        if (entry.layout_name == layout_name && entry.variant() == variant)
             return &entry;
     }
     return nullptr;
 }
 
-const ExpectedLayout* FindPassExpectedLayout(std::string_view layout_name) {
-    const PassShaderLayout* entry = FindPassShaderLayout(layout_name);
+const ExpectedLayout* FindPassExpectedLayout(std::string_view layout_name,
+                                             std::string_view variant) {
+    const PassShaderLayout* entry = FindPassShaderLayout(layout_name, variant);
     return entry ? &entry->expected : nullptr;
 }
 

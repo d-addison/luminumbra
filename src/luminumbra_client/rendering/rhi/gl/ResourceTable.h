@@ -4,6 +4,7 @@
 
 #include <atomic>
 #include <cstdlib>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -156,6 +157,45 @@ private:
     u64 m_device = next_device();
     u32 m_generation = 0;
     std::vector<Slot> m_slots;
+};
+
+// A native owner and its validation data are published and retired as one
+// generation. Keep large, kind-specific records out of every general slot.
+template<ResourceKind Kind, class Record>
+class ResourcePool {
+public:
+    Handle<Kind> insert(u32 name, std::unique_ptr<Record> record) {
+        auto handle = table_.insert<Kind>(name);
+        if (!handle)
+            return {};
+        const auto index = table_.index(*table_.find(handle));
+        try {
+            if (index == records_.size())
+                records_.emplace_back();
+        } catch (...) {
+            table_.retire(handle);
+            throw;
+        }
+        records_[index] = std::move(record);
+        return handle;
+    }
+
+    const Record* find(Handle<Kind> handle) const {
+        const auto* slot = table_.find(handle);
+        return slot ? records_[table_.index(*slot)].get() : nullptr;
+    }
+
+    void retire(Handle<Kind> handle) {
+        if (const auto* slot = table_.find(handle)) {
+            const auto index = table_.index(*slot);
+            table_.retire(handle);
+            records_[index].reset();
+        }
+    }
+
+private:
+    ResourceTable table_;
+    std::vector<std::unique_ptr<Record>> records_;
 };
 
 } // namespace Luminumbra::Rendering::Rhi

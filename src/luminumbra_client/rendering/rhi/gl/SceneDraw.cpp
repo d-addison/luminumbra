@@ -1,0 +1,471 @@
+#include "../SceneDraw.h"
+#include "../../AttributedGl.h"
+#include "../../FarWorldReplay.h"
+#include "../../Mesh.h"
+#include "../Program.h"
+#include "LegacyLabels.h"
+#include "Resources.h"
+
+#include <algorithm>
+#include <array>
+#include <glad/glad.h>
+#include <limits>
+
+namespace Luminumbra::Rendering::Rhi {
+namespace {
+
+constexpr u32 max_count = std::numeric_limits<GLsizei>::max();
+static_assert(offsetof(Vertex, pos) == 0 && offsetof(SkinnedVertex, pos) == 0);
+static_assert(offsetof(Vertex, norm) == offsetof(SkinnedVertex, norm));
+static_assert(offsetof(Vertex, uv) == offsetof(SkinnedVertex, uv));
+static_assert(sizeof(ArrayRange) == 16 && sizeof(IndexedRange) == 20);
+
+// No slot is visible until all allocations succeed. The private record also
+// owns partial construction, including a failed second buffer allocation.
+struct Buffer {
+    GLuint name = 0;
+
+    Buffer() = default;
+    Buffer(const Buffer&) = delete;
+    Buffer& operator=(const Buffer&) = delete;
+    ~Buffer() {
+        if (name)
+            glDeleteBuffers(1, &name);
+    }
+
+    bool upload(std::span<const std::byte> data, const char* label) {
+        if (data.empty() ||
+            data.size() > static_cast<std::size_t>(std::numeric_limits<GLsizeiptr>::max()))
+            return false;
+        glCreateBuffers(1, &name);
+        if (!name)
+            return false;
+        const auto bytes = static_cast<GLsizeiptr>(data.size());
+        glNamedBufferData(name, bytes, data.data(), GL_STATIC_DRAW);
+        GLint64 stored = 0;
+        glGetNamedBufferParameteri64v(name, GL_BUFFER_SIZE, &stored);
+        if (stored != bytes)
+            return false;
+        Gl::label_gl_object(GL_BUFFER, name, label);
+        return true;
+    }
+};
+
+struct Geometry {
+    GLuint vao = 0;
+    Buffer vertices, indices;
+    u32 vertex_count = 0, index_count = 0;
+    u32 min_index = 0, max_index = 0;
+
+    ~Geometry() {
+        // Delete the view before releasing either store.
+        if (vao)
+            glDeleteVertexArrays(1, &vao);
+    }
+};
+
+struct Commands {
+    Buffer buffer;
+    GeometryHandle geometry;
+    SceneIndexing indexing;
+    std::size_t bytes;
+};
+
+auto& geometries() {
+    static thread_local ResourcePool<ResourceKind::Geometry, Geometry> pool;
+    return pool;
+}
+auto& commands() {
+    static thread_local ResourcePool<ResourceKind::Buffer, Commands> pool;
+    return pool;
+}
+
+GeometryHandle create_geometry(u32 count,
+                               std::span<const std::byte> data,
+                               GLsizei stride,
+                               std::span<const u32> indices) {
+    if (!count || count > max_count || indices.size() > max_count)
+        return {};
+    auto record = std::make_unique<Geometry>();
+    record->vertex_count = count;
+    record->index_count = static_cast<u32>(indices.size());
+    if (!indices.empty()) {
+        const auto [low, high] = std::minmax_element(indices.begin(), indices.end());
+        if (*high >= count)
+            return {};
+        record->min_index = *low;
+        record->max_index = *high;
+    }
+    glCreateVertexArrays(1, &record->vao);
+    const auto vao = record->vao;
+    if (!vao)
+        return {};
+    Gl::label_gl_object(GL_VERTEX_ARRAY, record->vao, "mesh.vao");
+    if (!data.empty()) {
+        if (!record->vertices.upload(data, "mesh.vbo") ||
+            (!indices.empty() && !record->indices.upload(std::as_bytes(indices), "mesh.ebo")))
+            return {};
+        // Retain independent attribute bindings and the legacy exit state.
+        glBindVertexArray(vao);
+        glBindBuffer(GL_ARRAY_BUFFER, record->vertices.name);
+        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, record->indices.name);
+        glEnableVertexAttribArray(0);
+        glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, stride, nullptr);
+        glEnableVertexAttribArray(1);
+        glVertexAttribPointer(1,
+                              3,
+                              GL_FLOAT,
+                              GL_FALSE,
+                              stride,
+                              reinterpret_cast<const void*>(offsetof(Vertex, norm)));
+        glEnableVertexAttribArray(2);
+        glVertexAttribPointer(
+            2, 2, GL_FLOAT, GL_FALSE, stride, reinterpret_cast<const void*>(offsetof(Vertex, uv)));
+        if (stride == sizeof(SkinnedVertex)) {
+            glEnableVertexAttribArray(3);
+            glVertexAttribIPointer(3,
+                                   4,
+                                   GL_UNSIGNED_BYTE,
+                                   stride,
+                                   reinterpret_cast<const void*>(offsetof(SkinnedVertex, joints)));
+            glEnableVertexAttribArray(4);
+            glVertexAttribPointer(4,
+                                  4,
+                                  GL_UNSIGNED_BYTE,
+                                  GL_TRUE,
+                                  stride,
+                                  reinterpret_cast<const void*>(offsetof(SkinnedVertex, weights)));
+        }
+        glBindVertexArray(0);
+    }
+    return geometries().insert(vao, std::move(record));
+}
+
+bool valid_count(u32 count, u32 instances, u32 base) {
+    return count && count <= max_count && instances && instances <= max_count &&
+           instances - 1 <= std::numeric_limits<u32>::max() - base;
+}
+bool valid(const Geometry& g, ArrayRange r) {
+    return valid_count(r.count, r.instances, r.base_instance) && r.first <= g.vertex_count &&
+           r.count <= g.vertex_count - r.first;
+}
+bool valid(const Geometry& g, IndexedRange r) {
+    // Use the index bounds captured at upload, without a per-draw scan.
+    return valid_count(r.count, r.instances, r.base_instance) && r.first_index <= g.index_count &&
+           r.count <= g.index_count - r.first_index &&
+           static_cast<std::int64_t>(g.min_index) + r.base_vertex >= 0 &&
+           static_cast<std::int64_t>(g.max_index) + r.base_vertex < g.vertex_count;
+}
+
+template<class Range>
+BufferHandle
+create_commands(GeometryHandle geometry, std::span<const Range> ranges, SceneIndexing indexing) {
+    const auto* g = geometries().find(geometry);
+    if (!g || ranges.empty() || ranges.size() > max_count)
+        return {};
+    for (auto range : ranges)
+        if (!valid(*g, range))
+            return {};
+    auto record = std::make_unique<Commands>();
+    record->geometry = geometry;
+    record->indexing = indexing;
+    record->bytes = ranges.size_bytes();
+    if (!record->buffer.upload(std::as_bytes(ranges), "scene.commands"))
+        return {};
+    const auto name = record->buffer.name;
+    return commands().insert(name, std::move(record));
+}
+
+GLuint resolve_indirect(GeometryHandle geometry, IndirectRange range) {
+    const auto* record = commands().find(range.commands);
+    if (!record || record->geometry != geometry || record->indexing != range.indexing ||
+        !range.draws || range.draws > max_count)
+        return 0;
+    const auto size =
+        range.indexing == SceneIndexing::Arrays ? sizeof(ArrayRange) : sizeof(IndexedRange);
+    const auto stride = range.stride ? range.stride : size;
+    // Even a padded selection must start each draw at a validated record.
+    if (stride > max_count || stride % size || range.offset % size ||
+        range.offset > record->bytes - size ||
+        range.draws - 1 > (record->bytes - size - range.offset) / stride)
+        return 0;
+    return record->buffer.name;
+}
+
+void issue(GLenum mode, ArrayRange range) {
+    AttributedGl::Submit(glDrawArraysInstancedBaseInstance,
+                         mode,
+                         static_cast<GLint>(range.first),
+                         static_cast<GLsizei>(range.count),
+                         static_cast<GLsizei>(range.instances),
+                         range.base_instance);
+}
+void issue(GLenum mode, IndexedRange range) {
+    const auto offset = static_cast<std::uintptr_t>(range.first_index) * sizeof(u32);
+    AttributedGl::Submit(glDrawElementsInstancedBaseVertexBaseInstance,
+                         mode,
+                         static_cast<GLsizei>(range.count),
+                         GLenum{GL_UNSIGNED_INT},
+                         reinterpret_cast<const void*>(offset),
+                         static_cast<GLsizei>(range.instances),
+                         range.base_vertex,
+                         range.base_instance);
+}
+void issue(GLenum mode, IndirectRange range) {
+    const auto* offset = reinterpret_cast<const void*>(range.offset);
+    const auto count = static_cast<GLsizei>(range.draws);
+    const auto stride = static_cast<GLsizei>(range.stride);
+    if (range.indexing == SceneIndexing::Indexed)
+        AttributedGl::Submit(
+            glMultiDrawElementsIndirect, mode, GLenum{GL_UNSIGNED_INT}, offset, count, stride);
+    else
+        AttributedGl::Submit(glMultiDrawArraysIndirect, mode, offset, count, stride);
+}
+
+// Validate borrowed attachments without binding a target or changing its draw
+// buffers. Comparing native identities catches aliases imported under two keys.
+bool attachment(GLuint fbo,
+                GLenum point,
+                Extent extent,
+                std::span<const Gl::TextureBinding> inputs,
+                SceneColor output = SceneColor::Float) {
+    auto property = [&](GLenum key) {
+        GLint value = 0;
+        glGetNamedFramebufferAttachmentParameteriv(fbo, point, key, &value);
+        return value;
+    };
+    const auto type = property(GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE);
+    if (type != GL_TEXTURE && type != GL_RENDERBUFFER)
+        return false;
+    if (point != GL_DEPTH_ATTACHMENT) {
+        const auto component = property(GL_FRAMEBUFFER_ATTACHMENT_COMPONENT_TYPE);
+        const auto actual = component == GL_UNSIGNED_INT ? SceneColor::Uint
+                            : component == GL_INT        ? SceneColor::Int
+                                                         : SceneColor::Float;
+        if (actual != output)
+            return false;
+    }
+    const auto name = static_cast<GLuint>(property(GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME));
+    GLint width = 0, height = 0;
+    if (type == GL_TEXTURE) {
+        for (const auto& input : inputs)
+            if (input.image == name)
+                return false;
+        const auto level = property(GL_FRAMEBUFFER_ATTACHMENT_TEXTURE_LEVEL);
+        glGetTextureLevelParameteriv(name, level, GL_TEXTURE_WIDTH, &width);
+        glGetTextureLevelParameteriv(name, level, GL_TEXTURE_HEIGHT, &height);
+    } else {
+        glGetNamedRenderbufferParameteriv(name, GL_RENDERBUFFER_WIDTH, &width);
+        glGetNamedRenderbufferParameteriv(name, GL_RENDERBUFFER_HEIGHT, &height);
+    }
+    return width >= static_cast<GLint>(extent.width) && height >= static_cast<GLint>(extent.height);
+}
+
+constexpr u32 max_colors = 8;
+bool resolve_target(const SceneDraw& d, std::span<const Gl::TextureBinding> inputs, GLuint& fbo) {
+    const auto& target = d.target;
+    const auto extent = target.extent;
+    if (!extent.width || !extent.height || extent.width > max_count || extent.height > max_count ||
+        target.colors.size() > max_colors ||
+        (target.colors.empty() && d.raster.depth == DepthTest::Disabled) ||
+        (d.raster.blend == SceneBlend::AccumulateAndReveal && target.colors.size() != 2))
+        return false;
+    if (target.destination == SceneDestination::Window)
+        return !target.framebuffer && target.colors.size() == 1 &&
+               target.colors.front() == SceneColor::Float;
+    fbo = Gl::Resources::name(d.resources, target.framebuffer);
+    if (!fbo || !glIsFramebuffer(fbo) ||
+        glCheckNamedFramebufferStatus(fbo, GL_DRAW_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
+        return false;
+    if (target.destination == SceneDestination::Inherited) {
+        GLint current = 0;
+        std::array<GLint, 4> viewport{};
+        glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &current);
+        glGetIntegerv(GL_VIEWPORT, viewport.data());
+        if (static_cast<GLuint>(current) != fbo || viewport[0] || viewport[1] ||
+            viewport[2] != static_cast<GLint>(extent.width) ||
+            viewport[3] != static_cast<GLint>(extent.height))
+            return false;
+        GLint slots = 0;
+        glGetIntegerv(GL_MAX_DRAW_BUFFERS, &slots);
+        for (u32 i = 0; i < static_cast<u32>(slots); ++i) {
+            GLint selected = 0;
+            glGetIntegerv(GL_DRAW_BUFFER0 + i, &selected);
+            if (static_cast<GLenum>(selected) !=
+                (i < target.colors.size() ? GL_COLOR_ATTACHMENT0 + i : GL_NONE))
+                return false;
+        }
+    } else if (target.destination != SceneDestination::Offscreen)
+        return false;
+    for (u32 i = 0; i < target.colors.size(); ++i)
+        if (!attachment(fbo, GL_COLOR_ATTACHMENT0 + i, extent, inputs, target.colors[i]))
+            return false;
+    return d.raster.depth == DepthTest::Disabled ||
+           attachment(fbo, GL_DEPTH_ATTACHMENT, extent, inputs);
+}
+
+constexpr std::array<GLenum, 4> primitives{GL_TRIANGLES, GL_TRIANGLE_STRIP, GL_LINES, GL_POINTS};
+constexpr std::array<GLenum, 5> depth_functions{GL_NONE, GL_LESS, GL_GREATER, GL_GEQUAL, GL_ALWAYS};
+
+void apply_raster(const SceneRaster& state) {
+    if (state.depth == DepthTest::Disabled) {
+        glDisable(GL_DEPTH_TEST);
+    } else {
+        glEnable(GL_DEPTH_TEST);
+        glDepthFunc(depth_functions[static_cast<std::size_t>(state.depth)]);
+    }
+    glDepthMask(state.depth_write ? GL_TRUE : GL_FALSE);
+    if (state.cull == Cull::None) {
+        glDisable(GL_CULL_FACE);
+    } else {
+        glEnable(GL_CULL_FACE);
+        glCullFace(state.cull == Cull::Back ? GL_BACK : GL_FRONT);
+    }
+    if (state.blend == SceneBlend::Disabled) {
+        glDisable(GL_BLEND);
+        return;
+    }
+    glEnable(GL_BLEND);
+    glBlendEquation(GL_FUNC_ADD);
+    if (state.blend == SceneBlend::AccumulateAndReveal) {
+        glBlendFunci(0, GL_ONE, GL_ONE);
+        glBlendFunci(1, GL_ZERO, GL_ONE_MINUS_SRC_ALPHA);
+    } else {
+        glBlendFunc(state.blend == SceneBlend::Additive ? GL_ONE : GL_SRC_ALPHA,
+                    state.blend == SceneBlend::SourceAlpha ? GL_ONE_MINUS_SRC_ALPHA : GL_ONE);
+    }
+}
+
+} // namespace
+
+Gl::MeshNames Gl::Resources::mesh_names(GeometryHandle handle) {
+    const auto* g = geometries().find(handle);
+    return g ? MeshNames{g->vao, g->vertices.name, g->indices.name} : MeshNames{};
+}
+
+SceneGeometry::~SceneGeometry() {
+    if (handle_)
+        geometries().retire(handle_);
+}
+SceneGeometry& SceneGeometry::operator=(SceneGeometry&& other) noexcept {
+    if (this != &other) {
+        geometries().retire(handle_);
+        handle_ = std::exchange(other.handle_, {});
+    }
+    return *this;
+}
+SceneGeometry SceneGeometry::upload(std::span<const Vertex> vertices,
+                                    std::span<const u32> indices) {
+    if (vertices.size() > max_count)
+        return {};
+    return SceneGeometry(create_geometry(
+        static_cast<u32>(vertices.size()), std::as_bytes(vertices), sizeof(Vertex), indices));
+}
+SceneGeometry SceneGeometry::upload(std::span<const SkinnedVertex> vertices,
+                                    u32 joint_count,
+                                    std::span<const u32> indices) {
+    if (vertices.size() > max_count)
+        return {};
+    for (const auto& vertex : vertices) {
+        unsigned weight = 0;
+        for (std::size_t lane = 0; lane < 4; ++lane) {
+            if (vertex.joints[lane] >= joint_count)
+                return {};
+            weight += vertex.weights[lane];
+        }
+        if (weight != 255)
+            return {};
+    }
+    return SceneGeometry(create_geometry(static_cast<u32>(vertices.size()),
+                                         std::as_bytes(vertices),
+                                         sizeof(SkinnedVertex),
+                                         indices));
+}
+SceneGeometry SceneGeometry::generated(u32 vertices) {
+    return SceneGeometry(create_geometry(vertices, {}, 0, {}));
+}
+
+SceneCommands::~SceneCommands() {
+    if (handle_)
+        commands().retire(handle_);
+}
+SceneCommands& SceneCommands::operator=(SceneCommands&& other) noexcept {
+    if (this != &other) {
+        commands().retire(handle_);
+        handle_ = std::exchange(other.handle_, {});
+    }
+    return *this;
+}
+SceneCommands SceneCommands::upload(GeometryHandle g, std::span<const ArrayRange> ranges) {
+    return SceneCommands(create_commands(g, ranges, SceneIndexing::Arrays));
+}
+SceneCommands SceneCommands::upload(GeometryHandle g, std::span<const IndexedRange> ranges) {
+    return SceneCommands(create_commands(g, ranges, SceneIndexing::Indexed));
+}
+
+bool Gl::draw_scene(const SceneDraw& d, std::span<const TextureBinding> inputs) {
+    const auto* geometry = geometries().find(d.geometry);
+    const auto primitive = static_cast<std::size_t>(d.raster.topology);
+    if (!geometry || primitive >= primitives.size() ||
+        static_cast<std::size_t>(d.raster.depth) >= depth_functions.size() ||
+        static_cast<unsigned>(d.raster.cull) > static_cast<unsigned>(Cull::Front) ||
+        static_cast<unsigned>(d.raster.blend) >
+            static_cast<unsigned>(SceneBlend::AccumulateAndReveal) ||
+        (d.binding_exit != BindingExit::Keep && d.binding_exit != BindingExit::Unbind))
+        return false;
+    GLuint indirect = 0;
+    if (const auto* range = std::get_if<IndirectRange>(&d.range)) {
+        indirect = resolve_indirect(d.geometry, *range);
+        if (!indirect)
+            return false;
+    } else if (const auto* arrays = std::get_if<ArrayRange>(&d.range)) {
+        if (!valid(*geometry, *arrays))
+            return false;
+    } else if (!valid(*geometry, std::get<IndexedRange>(d.range)))
+        return false;
+    GLuint fbo = 0;
+    if (!resolve_target(d, inputs, fbo))
+        return false;
+
+    if (d.target.destination != SceneDestination::Inherited) {
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fbo);
+        if (fbo) {
+            std::array<GLenum, max_colors> outputs{};
+            for (u32 i = 0; i < d.target.colors.size(); ++i)
+                outputs[i] = GL_COLOR_ATTACHMENT0 + i;
+            PreserveReplayObject(ReplayObjectKind::Framebuffer, fbo);
+            glDrawBuffers(static_cast<GLsizei>(d.target.colors.size()), outputs.data());
+        }
+        glViewport(0,
+                   0,
+                   static_cast<GLsizei>(d.target.extent.width),
+                   static_cast<GLsizei>(d.target.extent.height));
+    }
+    apply_raster(d.raster);
+    bind_program(d.program, d.preserve_for_replay);
+    for (std::size_t i = 0; i < inputs.size(); ++i) {
+        const auto& b = inputs[i];
+        glActiveTexture(GL_TEXTURE0 + b.unit);
+        glBindTexture(b.target, b.image);
+        set_uniform(d.program, d.textures[i].name, static_cast<int>(b.unit));
+    }
+    for (const auto& p : d.parameters)
+        std::visit([&](const auto& v) { set_uniform(d.program, p.name, v); }, p.value);
+    d.write(d.program);
+    glBindVertexArray(geometry->vao);
+    if (indirect)
+        glBindBuffer(GL_DRAW_INDIRECT_BUFFER, indirect);
+    std::visit([&](auto range) { issue(primitives[primitive], range); }, d.range);
+    if (indirect)
+        glBindBuffer(GL_DRAW_INDIRECT_BUFFER, 0);
+    glBindVertexArray(0);
+    if (d.binding_exit == BindingExit::Unbind)
+        for (const auto& b : inputs) {
+            glActiveTexture(GL_TEXTURE0 + b.unit);
+            glBindTexture(b.target, 0);
+        }
+    glActiveTexture(GL_TEXTURE0);
+    return true;
+}
+
+} // namespace Luminumbra::Rendering::Rhi

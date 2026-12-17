@@ -759,10 +759,13 @@ class NamedPassWiring(unittest.TestCase):
         self.assertIn('if (pushed_) pop_debug_group()', compact(scope))
         self.assertIn('using Rhi::ScopedDebugGroup;', read(CLIENT / 'rendering/passes/PassGlHelpers.h'))
         self.assertIn('using PassGl::label_gl_object;', read(CLIENT / 'rendering/RenderPipeline.cpp'))
-        for helper in (source, read(CLIENT / 'rendering/passes/ChunkGeometryPool.cpp')):
-            label = compact(block(helper, 'void label_gl_object('))
-            self.assertTrue(label.startswith('if (name == 0) { return; }'))
-            self.assertIn('if (glObjectLabel && is_valid_gl_object_name(identifier, name))', label)
+        label = compact(block(source, 'void label_gl_object('))
+        self.assertTrue(label.startswith('if (name == 0) { return; }'))
+        self.assertIn('if (glObjectLabel && is_valid_gl_object_name(identifier, name))', label)
+        pool = block(read(CLIENT / 'rendering/rhi/gl/TerrainPool.cpp'), 'u32 TerrainPool::add_block(')
+        self.assertIn('std::string("terrain.pool.") + label_seed + "." + std::to_string(block_index)', pool)
+        for kind, field in (('GL_VERTEX_ARRAY', 'vao'), ('GL_BUFFER', 'vbo'), ('GL_BUFFER', 'ebo')):
+            self.assertIn(f'Gl::label_gl_object({kind}, mapping->{field}, base + ".{field}")', pool)
         label = compact(block(source, 'void LabelGlObject('))
         self.assertTrue(label.startswith('if (name == 0) { return; }'))
         self.assertIn('if (glObjectLabel)', label)
