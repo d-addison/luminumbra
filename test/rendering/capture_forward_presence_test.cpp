@@ -289,7 +289,7 @@ std::string WhitespaceFree(std::string source) {
 }
 
 TEST(ForwardPresenceJoin, OriginalSubmissionAndStageReadbackRemainWired) {
-    const auto targets = ReadSource("src/luminumbra_client/rendering/GBufferTargets.cpp");
+    const auto targets = ReadSource("src/luminumbra_client/rendering/rhi/gl/DiagnosticTargets.cpp");
     const auto waterfall = ReadSource("src/luminumbra_client/rendering/rhi/gl/WaterfallDraw.cpp");
     EXPECT_NE(targets.find("state_->forward_presence->submit(submission, id)"), std::string::npos);
     EXPECT_NE(targets.find("state_->forward_presence->unavailable()"), std::string::npos);
@@ -304,6 +304,9 @@ TEST(ForwardPresenceJoin, OriginalSubmissionAndStageReadbackRemainWired) {
                   "if(part==1)tail=std::copy(suffix.begin(),suffix.end(),tail);"),
               std::string::npos);
     EXPECT_NE(WhitespaceFree(waterfall).find("+part*6,6)"), std::string::npos);
+    EXPECT_NE(targets.find("const Rhi::Gl::ScopedPack restore;"), std::string::npos);
+    const auto pack = ReadSource("src/luminumbra_client/rendering/rhi/gl/ReadPixels.h") +
+                      ReadSource("src/luminumbra_client/rendering/rhi/gl/ReadPixels.cpp");
     for (const auto token : {"GL_PACK_ALIGNMENT",
                              "GL_PACK_ROW_LENGTH",
                              "GL_PACK_IMAGE_HEIGHT",
@@ -313,7 +316,7 @@ TEST(ForwardPresenceJoin, OriginalSubmissionAndStageReadbackRemainWired) {
                              "GL_PACK_SWAP_BYTES",
                              "GL_PACK_LSB_FIRST",
                              "GL_PIXEL_PACK_BUFFER_BINDING"}) {
-        EXPECT_NE(targets.find(token), std::string::npos);
+        EXPECT_NE(pack.find(token), std::string::npos);
     }
 }
 

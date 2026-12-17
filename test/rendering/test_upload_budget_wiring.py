@@ -3045,10 +3045,17 @@ class UploadBudgetWiring(unittest.TestCase):
         self.assertLess(stream.index("output.write("), stream.index("return FlushCaptureStream(output)"))
         scan_source = read(RENDERING / "FrameScan.cpp")
         scan_read = compact(body(scan_source, "FrameScanReport ScanFrame("))
-        self.assertIn("pipeline.internal_width() == static_cast<u32>(framebuffer_width)", scan_read)
-        self.assertIn("pipeline.internal_height() == static_cast<u32>(framebuffer_height)", scan_read)
-        self.assertIn("if (glGetError() != GL_NO_ERROR) return report;", scan_read)
-        self.assertIn("glGetTextureSubImage(", scan_read)
+        self.assertIn("const Rhi::Extent output{static_cast<u32>(framebuffer_width), "
+                      "static_cast<u32>(framebuffer_height)}", scan_read)
+        self.assertIn("normal && pipeline.internal_width() == output.width && "
+                      "pipeline.internal_height() == output.height", scan_read)
+        self.assertIn("const auto normal = gb.images[1];", scan_read)
+        self.assertIn("if (!gb.owner || !Rhi::read_pixels(Rhi::TextureSlice{*gb.owner, normal}, "
+                      "{0, 0, output}, Rhi::PixelFormat::RGBA8, id_rgba)) return report;", scan_read)
+        self.assertIn("Rhi::PixelFormat::RGB8, color)) return report;", scan_read)
+        adapter = body(read(RENDERING / "rhi/gl/ReadPixels.cpp"), "bool read_pixels(")
+        self.assertLess(adapter.index("glGetTextureSubImage("),
+                        adapter.index("return glGetError() == GL_NO_ERROR;"))
         report = compact(body(scan_source, "bool WriteFrameScanReport("))
         self.assertIn("!report.ok || !CapturePixelBytes(", report)
         self.assertIn("report.total_pixels != bytes / 3", report)
@@ -3345,9 +3352,17 @@ class UploadBudgetWiring(unittest.TestCase):
     def test_frame_errors_survive_every_post_render_capture(self):
         render = body(self.pipeline, 'void RenderPipeline::render_frame(')
         self.assertNotIn('glGetError()', render)
+        for file, signature, count in (('FrameScan.cpp', 'FrameScanReport ScanFrame(', 2),
+                                       ('SceneSurvey.cpp', 'bool RunSceneSurvey(', 1)):
+            capture = body(read(RENDERING / file), signature)
+            self.assertNotIn('glGetError()', capture)
+            self.assertEqual(capture.count('!Rhi::read_pixels('), count)
+            self.assertIn('Rhi::WindowBackBuffer{output}', capture)
+        adapter = body(read(RENDERING / 'rhi/gl/ReadPixels.cpp'), 'bool read_pixels(')
+        self.assertEqual(adapter.count('glGetError()'), 1)
+        self.assertLess(adapter.index('glReadPixels('), adapter.index('glGetError()'))
         scopes = [
-            (RENDERING / 'FrameScan.cpp', 'FrameScanReport ScanFrame('),
-            (RENDERING / 'SceneSurvey.cpp', 'bool RunSceneSurvey('),
+            (RENDERING / 'rhi/gl/ReadPixels.cpp', 'bool read_pixels('),
             (RENDERING / 'TerrainCoverageCapture.cpp',
              'bool RenderPipeline::capture_terrain_coverage('),
             (RENDERING / 'static_preview/StaticRenderer.cpp',
@@ -3394,6 +3409,8 @@ class UploadBudgetWiring(unittest.TestCase):
         survey = compact(body(read(RENDERING / "SceneSurvey.cpp"), "bool RunSceneSurvey("))
         self.assertIn('if (!WriteCaptureText(out_dir / "survey.json",', survey)
         self.assertIn("if (!rep.ok) return false;", survey)
+        self.assertIn("!Rhi::read_pixels(Rhi::WindowBackBuffer{output}, {0, 0, output}, "
+                      "Rhi::PixelFormat::RGB8, px) || !WritePixelBufferPpm(", survey)
         self.assertIn('!WritePixelBufferPpm(out_dir / (t.label + ".ppm"), fbw, fbh, px)', survey)
         self.assertIn('!WriteFrameScanReport(rep, out_dir / (t.label + ".json"))) return false;', survey)
         self.assertIn('if (!WriteCaptureText(out_dir / "survey.json", index.dump(2) + "\\n"))', survey)
@@ -3444,7 +3461,8 @@ class UploadBudgetWiring(unittest.TestCase):
         for source in (survey, timelapse, scene, scan):
             self.assertEqual(source.count("WithCaptureManifest("), 1)
             self.assertEqual(source.count("ObserveCaptureManifest("), 1)
-            self.assertLess(source.index("WithCaptureManifest("), source.index("glReadPixels("))
+            readback = "Rhi::read_pixels(" if source is survey else "glReadPixels("
+            self.assertLess(source.index("WithCaptureManifest("), source.index(readback))
         self.assertLess(survey.index("WithCaptureManifest("), survey.index("ScanFrame("))
         self.assertLess(scan.index("WithCaptureManifest("), scan.index("ScanFrame("))
         self.assertNotIn("set_time_of_day(", scan)

@@ -9,6 +9,7 @@
 
 #include <array>
 #include <exception>
+#include <glad/glad.h>
 #include <limits>
 #include <optional>
 #include <utility>

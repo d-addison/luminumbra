@@ -797,6 +797,7 @@ luminumbra_configure_first_party_target(frame_health_test)
 add_executable(capture_manifest_test
     rendering/capture_manifest_test.cpp
     rendering/diagnostic_capture_test.cpp
+    ../src/luminumbra_client/rendering/rhi/gl/DiagnosticStorage.cpp
     rendering/temporal_audit_test.cpp
     rendering/temporal_sequence_test.cpp
     ../src/luminumbra_client/rendering/CaptureManifest.cpp)
@@ -1039,6 +1040,9 @@ endif()
 add_executable(render_smoke_test
     ${GPU_FRAME_ARENA_TEST_SOURCES}
     rendering/diagnostic_attribution_test.cpp
+    rendering/rhi_8r_test.cpp
+    rendering/rhi_8d_test.cpp
+    rendering/rhi_8b_test.cpp
     rendering/RuntimeBootShaderCache_test.cpp
     rendering/RuntimeRecorderArtifactWrite_test.cpp
     rendering/render_smoke_test.cpp
