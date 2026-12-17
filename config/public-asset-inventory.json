@@ -1604,6 +1604,13 @@
       "source": "Luminumbra test fixtures"
     },
     {
+      "bytes": 705,
+      "license": "MIT",
+      "path": "test/fixtures/shaders/shader_block.frag",
+      "sha256": "4e0b160e8efae49658de6c39a0ddc7b41ee30532c396a1542a1efa551abb59f0",
+      "source": "Luminumbra test fixtures"
+    },
+    {
       "bytes": 3064,
       "license": "MIT",
       "path": "test/fixtures/smoke_artifact/FixedInputs.h",
