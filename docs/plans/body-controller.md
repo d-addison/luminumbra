@@ -395,6 +395,31 @@ The body caster needs explicit startup selection and a prepared body frame
 for the shadow pass. Existing clients select none of these adapters.
 These fixture choices remain subject to review before live selection.
 
+### Isolated traversal fixture
+
+The [A5.1 fixture](@ref body-a-51) registers the authority feature
+`traversal` with API major 1. Its 114-byte schema 1 slice retains the
+two-tick jump grace counter, solid address, landing support, original
+path anchors and cumulative proposal. The step debits stamina in
+hundredths on the accepted start. The generated profile charges 300
+for jump and 800 for vault. A refused step spends neither.
+
+Both sources use core jump and traverse. A V1 target of kind `Other`
+addresses an explicit solid by provider in the upper 32 bits, subshape
+in the lower 32 and the solid generation. Without a target the fixture
+can select the nearest legal descriptor. Module verbs 2 through 5 select
+vault, mantle, ladder and climb respectively. A release detaches from
+a climb or ladder. Module verb 6 addresses the starting sequence to
+cancel an active action. Core cancel still addresses queued presses.
+
+The generated paths divide ascent, crossing and descent into equal
+thirds and clear the top by 120 mm. The fixture uses the local +Z face
+of the tagged sweep box, a 20 mm hand probe and a 20 mm margin beyond
+the body radius for rail alignment and landing. A ledge supplies the
+explicit climb hold. The rail exit crosses one millimetre above the
+sweep contact gap so the shared support cast can settle the body.
+These fixture parameters require review before live selection.
+
 ### Manual posture and traversal
 
 Standing, crouching and prone use separate shape sets. Move one adjacent

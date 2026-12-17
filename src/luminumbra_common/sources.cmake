@@ -75,6 +75,8 @@ set(COMMON_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/body/BodyPosture.cpp
     ${CMAKE_CURRENT_LIST_DIR}/ai/CreatureBodyIntent.cpp
     ${CMAKE_CURRENT_LIST_DIR}/body/BodyNavigation.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/body/TraversalAdmission.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/body/TraversalAction.cpp
 
     # Read-only content overlays
     ${CMAKE_CURRENT_LIST_DIR}/vfs/ContentVfs.cpp

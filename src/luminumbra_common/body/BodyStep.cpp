@@ -253,8 +253,11 @@ BodyStepResult StepBodies(BodyRegistry& registry, std::uint64_t tick, const Step
         MotionRequest request;
         request.delta_yaw = item.decision.delta_yaw;
         MotionResult motion;
+        auto profile = entry.profile;
+        if (item.decision.suspend_gravity)
+            profile.gravity_per_tick_mm_s = 0;
         const SweepFault fault = IntegrateAndConstrain(
-            item.proposed, entry.shapes, request, *candidates, entry.profile, budget, motion);
+            item.proposed, entry.shapes, request, *candidates, profile, budget, motion);
         if (fault != SweepFault::None) {
             return refuse(RefusalReason::Sweep, fault, item.key);
         }

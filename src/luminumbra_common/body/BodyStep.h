@@ -100,7 +100,8 @@ struct Decision {
     std::int32_t delta_yaw = 0;
     std::int32_t pitch = 0;
     std::uint16_t stamina_cost = 0;
-    std::uint32_t mass_g = 0; // zero keeps the original equal split of pair impulses
+    std::uint32_t mass_g = 0;     // zero keeps the original equal split of pair impulses
+    bool suspend_gravity = false; // an action supplies the complete vertical proposal
 };
 
 // Strafe and Forward axes scaled by pace, turned by the post-look yaw. A
