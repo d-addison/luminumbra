@@ -111,7 +111,7 @@ struct FoliagePlacement {
     static constexpr std::uint32_t kCandidates = 8192;
     std::uint64_t basis;
     std::uint32_t count;
-    float scale;
+    float density_scale;
     const GroundCover* cover;
     const CoverRow* row;
 
@@ -120,7 +120,7 @@ struct FoliagePlacement {
               chunk.chunk_xz.x, chunk.chunk_xz.y, chunk.biome_id, table ? table->seed : 0))
         , count(static_cast<std::uint32_t>(
               std::lround(std::clamp(chunk.density * scale, 0.0f, 1.0f) * kCandidates)))
-        , scale(scale)
+        , density_scale(scale)
         , cover(table)
         , row(table ? &table->row(chunk.biome_id) : nullptr) {}
 
@@ -189,14 +189,15 @@ struct FoliagePlacement {
             return {hit.height, hit.moisture, hit.slope, hit.valid ? 1.0f : 0.0f};
         if (candidate >= count ||
             static_cast<float>(candidate) + 0.5f >
-                std::clamp(local * scale, 0.0f, 1.0f) * static_cast<float>(kCandidates) ||
+                std::clamp(local * density_scale, 0.0f, 1.0f) * static_cast<float>(kCandidates) ||
             !hit.valid || !std::isfinite(hit.height) || hit.height <= 0.4f ||
             !(hit.slope >= 0 && hit.slope < 0.70f) || !(hit.moisture >= 0 && hit.moisture <= 1) ||
             row->keys.empty())
             return {};
         const auto h2 = foliage_splitmix64(h1 ^ 0x9E3779B97F4A7C15ull);
         const float head = 1.0f - hit.slope / 0.70f;
-        const float accept = local * 2.4f * scale * (head * head) * (0.78f + 0.22f * hit.moisture);
+        const float accept =
+            local * 2.4f * density_scale * (head * head) * (0.78f + 0.22f * hit.moisture);
         if (foliage_hash_unit(h2) > accept)
             return {};
         const auto index = select(foliage_splitmix64(h2 ^ 0xBF58476D1CE4E5B9ull));
