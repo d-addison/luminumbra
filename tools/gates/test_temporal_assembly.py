@@ -17,22 +17,14 @@ import types
 import unittest
 from unittest import mock
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools/ci"))
+from fault_paths import same_path
+
 ASSEMBLER = Path(__file__).resolve().parents[1] / 'timelapse.py'
 SPEC = importlib.util.spec_from_file_location('temporal_assembly', ASSEMBLER)
 assembler = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(assembler)
 REAL_RUN = subprocess.run
-
-
-def same_path(left, right):
-    """Compare locations the way the assembler sees them.
-
-    The assembler resolves its inputs, which rewrites aliases such as Windows
-    8.3 short names, junctions and symlinks. A spelling comparison would make
-    the fault-injection seams below silently miss on such fixture roots.
-    """
-    return (os.path.normcase(Path(left).resolve())
-            == os.path.normcase(Path(right).resolve()))
 
 
 class ImageDouble:
@@ -233,7 +225,7 @@ class TemporalAssemblyTests(unittest.TestCase):
         original_resolve = Path.resolve
 
         def resolve(path, *args, **kwargs):
-            if path == locator:
+            if same_path(path, locator):
                 raise RuntimeError('Symlink loop from locator')
             return original_resolve(path, *args, **kwargs)
 

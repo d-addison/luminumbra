@@ -4,11 +4,14 @@ import json
 import math
 from pathlib import Path
 import struct
+import sys
 import tempfile
 import unittest
 from unittest import mock
 
-import sys
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools/ci"))
+from fault_paths import same_path
+
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from validate_foliage_evidence import Refusal, fnv, local, validate
@@ -129,7 +132,7 @@ class EvidenceTests(unittest.TestCase):
         root = self.root.resolve()
         candidate = root / 'screenshots/calm.ppm'
         def resolve(path, *args, **kwargs):
-            return root.parent / 'outside.ppm' if path == candidate else path
+            return root.parent / 'outside.ppm' if same_path(path, candidate) else path
         with mock.patch.object(Path, 'resolve', new=resolve), \
                 mock.patch.object(Path, 'lstat') as lstat:
             with self.assertRaisesRegex(Refusal, 'escaped artifact'):
