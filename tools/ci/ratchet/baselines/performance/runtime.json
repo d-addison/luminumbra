@@ -113,14 +113,6 @@
       "symbol": "Luminumbra::Rendering::WaterfallPass::execute( const RenderContext & ctx )"
     },
     {
-      "construct": "glGetNamedFramebufferAttachmentParameteriv ( ctx . lit_scene . id , GL_COLOR_ATTACHMENT0 , GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE , & attachment_type )",
-      "count": 1,
-      "file": "src/luminumbra_client/rendering/passes/WaterPass.cpp",
-      "key": "9d6d849d9dca7bd1434c8a371165d91892869b7ab541081a8694ffe9cb656f54",
-      "rule": "hot-gl-query",
-      "symbol": "Luminumbra::Rendering::WaterPass::execute( const RenderContext & ctx , const WaterPassInput & input , const Camera & camera , bool capture_visibility_requested )"
-    },
-    {
       "construct": "glGetIntegerv ( GL_DRAW_FRAMEBUFFER_BINDING , & framebuffer )",
       "count": 1,
       "file": "src/luminumbra_client/rendering/passes/PlantProcgenPass.cpp",
@@ -135,14 +127,6 @@
       "key": "c1713a48913aa0ab9d707a2bfcee7aa0d61f020d7dc1222c8e2e901afef39b52",
       "rule": "owner-blocking-wait",
       "symbol": "Luminumbra::world::GameSession::RunRegionScheduler( std :: uint64_t current_tick )"
-    },
-    {
-      "construct": "glGetNamedFramebufferAttachmentParameteriv ( ctx . lit_scene . id , GL_COLOR_ATTACHMENT0 , GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME , & color_texture )",
-      "count": 1,
-      "file": "src/luminumbra_client/rendering/passes/WaterPass.cpp",
-      "key": "c53a7ac2bed9070c86c647325d0e8c1efdbb69139ab353c9123964c39883e6d0",
-      "rule": "hot-gl-query",
-      "symbol": "Luminumbra::Rendering::WaterPass::execute( const RenderContext & ctx , const WaterPassInput & input , const Camera & camera , bool capture_visibility_requested )"
     },
     {
       "construct": "glGetIntegerv ( GL_POLYGON_MODE , polygon_mode . data ( ) )",
