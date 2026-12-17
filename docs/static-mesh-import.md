@@ -1,7 +1,7 @@
 # Static mesh import
 
 `asset_processor source.glb output.lmesh` compiles unskinned glTF 2.0 geometry
-into the existing LMSH format. Both `.gltf` and `.glb` inputs are accepted.
+into a static `.lmesh` file. Both `.gltf` and `.glb` inputs are accepted.
 Positions remain in glTF's right-handed, Y-up coordinates and meter units.
 
 The importer traverses the default scene, composing each node's transform with
@@ -16,11 +16,23 @@ Multiple scenes require an explicit default. Documents without scenes use their
 root nodes; a library with neither scenes nor nodes imports each mesh definition
 once at identity. An empty selected scene does not fall back to unused meshes.
 
-This command produces one combined mesh: node hierarchy, object identities and
-material bindings are not stored in LMSH. To compile a material part, use
-`--primitive N`. This zero-based index counts source primitives across mesh
-definitions; every selected scene instance of that primitive contributes to the
-output. Bind the resulting mesh to its material in the consuming application.
+This command produces one combined mesh. It flattens node hierarchy and object
+identities. Ordinary opaque geometry still uses LMSH and loads as OPAQUE with
+zero emission. MASK, BLEND and emissive materials use LMS3. LMS2 remains
+reserved for skinned meshes.
+
+LMS3 retains the 28-byte header and LMSH geometry offsets. A 40-byte record
+after the indices holds a 32-bit alpha mode (0 OPAQUE, 1 MASK, 2 BLEND) and
+nine floats for base RGBA, cutoff, linear emissive RGB and intensity. The
+`luminumbra.emission.v1` intensity comes from
+`extras.luminumbra_emission.intensity` in [0, 8] and can exceed one without
+clipping the RGB factor. The consumer supplies texture bindings. Static
+prefabs store materials and textures separately from shared LMSH geometry.
+
+Selected primitives with differing compiled material records cannot share a
+single output. Use `--primitive N` for each part. This zero-based index counts
+source primitives across mesh definitions. Every selected scene instance of
+that primitive contributes to the output.
 
 Each selected primitive must provide indexed triangles, `POSITION`, `NORMAL`
 and the base-color material's texture-coordinate set (set zero without a
