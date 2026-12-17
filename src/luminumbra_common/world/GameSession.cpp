@@ -633,6 +633,12 @@ struct GameSession::LoadedWorldState {
     Ecs::EntityRegistrySnapshot plants;
     luminumbra::ai::CreatureSnapshot creatures;
     std::shared_ptr<Persistence::OwnerContinuation> continuation;
+    bool FinishBodyAdmission(const WorldPreparationOptions& options,
+                             bool resetting_clock,
+                             Vec3 spawn,
+                             std::string& error);
+    std::optional<body::RestoredBodies> body_owners;
+    std::vector<BodyParticipant> body_participants;
     std::unique_ptr<Systems::PhysicsSystem> owner_physics;
     bool input_refused = false;
     std::optional<luminumbra::fields::EnergyFieldState> energy;
@@ -2007,6 +2013,11 @@ GameSession::WorldPreparationOptions GameSession::CaptureWorldPreparationOptions
             .job_system_available = m_jobSystem != nullptr,
             .transient_creation = false,
             .owner_continuation = m_continuationOptions.owner_continuation,
+            .body_plan = m_continuationOptions.body_plan,
+            .body_identity = BodyContinuationIdentity(),
+            .saved_preset_checksum = m_continuationOptions.body_plan
+                                         ? Persistence::StableChecksum(m_savedPresetJson)
+                                         : std::string{},
             .owner_world_seed = m_numericSeed,
             .owner_preset_identity = m_presetContentHash.substr(0, 16),
             .owner_roster_count = m_ownerRosterCount,
@@ -2051,6 +2062,8 @@ bool GameSession::AdoptPreparedWorld(const std::shared_ptr<WorldPreparation>& pr
         options.scheduler_override != m_regionSchedulerOverride ||
         options.weather_schedule != m_weatherSchedule ||
         options.owner_continuation != m_continuationOptions.owner_continuation ||
+        options.body_plan != m_continuationOptions.body_plan ||
+        options.body_identity != BodyContinuationIdentity() ||
         options.owner_roster_count != m_ownerRosterCount ||
         options.owner_moving_anchor != m_ownerMovingAnchor ||
         options.owner_water_smoke != m_ownerWaterSmoke ||
@@ -2241,6 +2254,12 @@ GameSession::GameSession(const AuthorityProfileOptions& authority_profile,
 GameSession::GameSession(const OwnerContinuationOptions& options)
     : GameSession() {
     m_continuationOptions = options;
+    if (options.body_plan) {
+        auto copy = std::make_shared<body::ContinuationPlan>(*options.body_plan);
+        if (copy->profile)
+            copy->profile = std::make_shared<const body::BodyProfile>(*copy->profile);
+        m_continuationOptions.body_plan = std::move(copy);
+    }
 }
 
 GameSession::~GameSession() {
@@ -2262,7 +2281,18 @@ GameSession::~GameSession() {
     m_worldSystem.reset();
 }
 
+void GameSession::ResetBodyRoster() {
+    m_bodyView.reset();
+    m_bodyViewOwners.clear();
+    m_bodyParticipants.clear();
+    m_bodyRoster = {};
+    m_bodyCustody.clear();
+    m_lastBodyStep = {};
+    m_bodyTrace = {};
+}
+
 void GameSession::ResetWorldSystems() {
+    ResetBodyRoster();
     DisableFarWorldAuthorityProducer();
     m_regionalEnergyStep.reset();
     m_registry.ctx().erase<luminumbra::foliage::FarmingReplayGate>();
@@ -3869,6 +3899,8 @@ GameSession::PrepareWorldLoad(const WorldPreparationOptions& options,
     auto state_options = options;
     state_options.owner_world_seed = static_cast<std::uint32_t>(prepared->world_seed);
     state_options.owner_preset_identity = preset.preset_content_hash.substr(0, 16);
+    if (options.body_plan)
+        state_options.saved_preset_checksum = Persistence::StableChecksum(saved.preset_json);
     if (options.active_regions) {
         TerrainGenParams params = preset.params;
         ClampTerrainParams(params);
@@ -5398,7 +5430,9 @@ GameSession::FindBodyParticipant(const body::BodyKey& key) const {
     return nullptr;
 }
 
-bool GameSession::AddBodyParticipant(body::BodyEntry entry, entt::entity entity) {
+bool GameSession::AddBodyParticipant(body::BodyEntry entry,
+                                     entt::entity entity,
+                                     body::BodyLoad load) {
     namespace Comp = Luminumbra::Components;
     if (!m_physicsSystem) {
         return false;
@@ -5431,7 +5465,7 @@ bool GameSession::AddBodyParticipant(body::BodyEntry entry, entt::entity entity)
     if (!m_bodyRoster.Add(std::move(entry))) {
         return false;
     }
-    m_bodyParticipants.push_back({key, entity, slot});
+    m_bodyParticipants.push_back({key, entity, slot, load});
     if (m_transientWorld && entity != entt::null &&
         m_registry.all_of<Comp::CreatureComponent>(entity)) {
         m_registry.emplace<luminumbra::ai::BodyWishSource>(entity, key);
@@ -6729,6 +6763,16 @@ bool GameSession::PrepareWorldMetadataTo(const fs::path& save_dir,
     if (!cursor) {
         return false;
     }
+    Vec3 spawn = m_metadata.spawnPoint;
+    const auto& plan = m_continuationOptions.body_plan;
+    const bool write_spawn = plan && !owner_bytes && !m_bodyRoster.empty();
+    if (write_spawn && !plan->noclip) {
+        const auto* player = m_bodyRoster.Find(plan->player);
+        if (!player)
+            return false;
+        spawn = World::ProjectBodyAvatar(0, player->ledger.state()).position;
+        spawn.y += 1.8f * 0.95f;
+    }
     // Regions-off saves have no regional clock. Without a weather schedule they
     // record the tick their wind, weather and Aether fields had reached, so a
     // reload can re-derive them. Owner saves carry their own continuation.
@@ -6795,7 +6839,7 @@ bool GameSession::PrepareWorldMetadataTo(const fs::path& save_dir,
                    (!missing && (!metadata.is_object() || !Persistence::AdmitMetadata(metadata)))) {
             return false;
         }
-        if (missing && cursor.value() == 0 && !owner_bytes) {
+        if (missing && cursor.value() == 0 && !owner_bytes && !write_spawn) {
             bytes.clear();
             return true;
         }
@@ -6822,6 +6866,10 @@ bool GameSession::PrepareWorldMetadataTo(const fs::path& save_dir,
                     : Persistence::WorldSaveService::kContainerVersion;
         }
         metadata["waterSimCursor"] = cursor.value();
+        if (write_spawn) {
+            metadata["spawnPoint"] = {{"x", spawn.x}, {"y", spawn.y}, {"z", spawn.z}};
+            metadata["presetIdentity"] = Persistence::StableChecksum(m_savedPresetJson);
+        }
         set_legacy_ambient_tick(metadata, owner_bytes != nullptr);
         // A partial save never raises what the destination already records.
         if (const auto revision = std::min(SavedTerrainMesherRevision(m_metadata),
@@ -6861,10 +6909,7 @@ bool GameSession::PrepareWorldMetadataTo(const fs::path& save_dir,
         {"seed", m_metadata.seed},
         {"worldType", m_metadata.worldType},
         {"creationTime", m_metadata.creationTime},
-        {"spawnPoint",
-         {{"x", m_metadata.spawnPoint.x},
-          {"y", m_metadata.spawnPoint.y},
-          {"z", m_metadata.spawnPoint.z}}},
+        {"spawnPoint", {{"x", spawn.x}, {"y", spawn.y}, {"z", spawn.z}}},
         // the rotating water sim-window cursor is evolution-relevant sim
         // state (which 64-chunk window sims first changes subsequent depths when more
         // chunks are awake than the per-tick cap). Persist it so a loaded session
@@ -7195,6 +7240,11 @@ bool GameSession::SaveWorldStateToImpl(const std::filesystem::path& save_dir,
     if (m_worldSystem) {
         m_worldSystem->quiesce_streaming_jobs_for_save();
     }
+    const auto& plan = m_continuationOptions.body_plan;
+    if (plan && !m_continuationOptions.owner_continuation &&
+        (!IsSimulationTickBoundary() || !m_bodyCustody.empty() ||
+         BodyContinuationIdentity().empty() || !body::CanSaveSpawn(*plan, m_bodyRoster)))
+        return false;
     std::string owner_bytes;
     if (m_continuationOptions.owner_continuation &&
         (!m_worldUsable || !m_worldSystem || !IsSimulationTickBoundary() ||
@@ -7203,7 +7253,7 @@ bool GameSession::SaveWorldStateToImpl(const std::filesystem::path& save_dir,
     }
     const auto* owner_record = m_continuationOptions.owner_continuation ? &owner_bytes : nullptr;
     full_snapshot = full_snapshot || m_continuationOptions.owner_continuation;
-    write_metadata = write_metadata || m_continuationOptions.owner_continuation;
+    write_metadata = write_metadata || m_continuationOptions.owner_continuation || plan;
     const auto save = [&]() {
         // Capture on the executing thread, including validation, nested writers and failures.
         // Report work independently of dirty acknowledgement or transaction success.
@@ -7625,7 +7675,7 @@ bool GameSession::LoadWorldStateFrom(const std::filesystem::path& save_dir) {
     if (!ReadWorldStateFrom(save_dir, state)) {
         // Recovery refusal leaves the faulted session available for another replacement.
         if (!m_regionFault) {
-            if (!state.input_refused) {
+            if (!state.input_refused && !m_continuationOptions.body_plan) {
                 DisableFarWorldAuthorityProducer();
                 ++m_worldRevision;
                 m_lastLoadedChunkCount = 0;
@@ -7730,6 +7780,105 @@ void FrozenAuthority::Adopt(ActiveRegionLedger& candidate,
     });
 }
 
+namespace {
+bool ReadBodySpawn(const GameSession::WorldPreparationOptions& options,
+                   const nlohmann::json& metadata,
+                   bool missing,
+                   bool resetting_clock,
+                   Vec3& spawn,
+                   std::string& error) {
+    if (missing || !metadata.is_object() || options.body_identity.empty() ||
+        (metadata.contains("authorityRulesRevision") &&
+         metadata.at("authorityRulesRevision") !=
+             luminumbra::core::SimulationIdentityValues::kAuthorityRulesRevision) ||
+        (metadata.contains("presetIdentity") &&
+         metadata.at("presetIdentity") != options.saved_preset_checksum)) {
+        error = "Saved-input admission refused: incompatible body world identity.";
+        return false;
+    }
+    if (!metadata.contains("owner_continuation")) {
+        if (!metadata.contains("spawnPoint") ||
+            (!resetting_clock && !metadata.contains("presetIdentity"))) {
+            error = "Saved-input admission refused: missing body spawn or identity.";
+            return false;
+        }
+        const auto& anchor = metadata.at("spawnPoint");
+        int axis = 0;
+        for (const auto* name : {"x", "y", "z"}) {
+            if (!anchor.contains(name) || !anchor.at(name).is_number()) {
+                error = "Saved-input admission refused: malformed body spawn.";
+                return false;
+            }
+            spawn[axis++] = anchor.at(name).get<float>();
+        }
+    }
+    return true;
+}
+
+bool CompatibleControllerGroup(const GameSession::WorldPreparationOptions& options,
+                               const Persistence::OwnerContinuation& saved) {
+    World::ControllerDescriptor descriptor;
+    if (saved.player && !World::DescribeController(saved.player->state, descriptor))
+        return false;
+    if (!options.body_plan)
+        return !descriptor.biped;
+    return descriptor.biped && options.body_plan->avatars.size() == saved.avatars.size();
+}
+} // namespace
+
+bool GameSession::LoadedWorldState::FinishBodyAdmission(const WorldPreparationOptions& options,
+                                                        bool resetting_clock,
+                                                        Vec3 spawn,
+                                                        std::string& error) {
+    if (continuation) {
+        if (!owner_physics || !GameSession::StageBodyOwners(*owner_physics,
+                                                            *continuation,
+                                                            *options.body_plan,
+                                                            options.body_identity,
+                                                            ground_objects,
+                                                            body_owners.emplace(),
+                                                            error,
+                                                            true))
+            return false;
+    } else {
+        // Follow the same absolute clock choice as the saved ambient fields.
+        auto tick = resetting_clock ? 0 : options.simulation_tick;
+        if (options.active_regions)
+            tick = clock.tick();
+        else if (weather_schedule)
+            tick = weather_schedule_tick;
+        else if (legacy_ambient_tick)
+            tick = legacy_ambient_tick;
+        if (!body::AdmitSpawn(*options.body_plan, spawn, tick, body_owners.emplace(), error))
+            return false;
+    }
+    if (!body_owners)
+        return false;
+    // Retained items temporarily leave the ground store but keep their
+    // persistent ID. No other saved participant can own the same ID.
+    for (const auto& held : body_owners->custody) {
+        if (!held.retained)
+            continue;
+        const auto id = held.retained->id;
+        if (id >= plants.next_id ||
+            std::any_of(plants.entities.begin(),
+                        plants.entities.end(),
+                        [id](const auto& plant) { return plant.entity_id == id; }) ||
+            std::any_of(creatures.entities.begin(),
+                        creatures.entities.end(),
+                        [id](const auto& creature) { return creature.id == id; })) {
+            error = "Saved-input admission refused: conflicting retained object ID.";
+            return false;
+        }
+    }
+    for (const auto& entry : body_owners->roster.entries()) {
+        const auto i = body_participants.size();
+        body_participants.push_back(
+            {.key = entry.ledger.state().key, .load = body_owners->loads.at(i)});
+    }
+    return true;
+}
+
 bool GameSession::ReadPreparedWorldState(
     const fs::path& save_dir,
     const WorldPreparationOptions& options,
@@ -7785,6 +7934,7 @@ bool GameSession::ReadPreparedWorldState(
                               error.starts_with("Corrupt plant authority:");
         return false;
     }
+    Vec3 spawn{};
     {
         nlohmann::json metadata;
         bool missing = false;
@@ -7801,6 +7951,11 @@ bool GameSession::ReadPreparedWorldState(
         }
         if (!missing)
             state.terrain_mesher_revision = ReadTerrainMesherRevision(metadata);
+        if (options.body_plan) {
+            state.input_refused = true;
+            if (!ReadBodySpawn(options, metadata, missing, resetting_clock, spawn, error))
+                return false;
+        }
         if (!missing && metadata.contains("owner_continuation")) {
             state.continuation = std::make_shared<Persistence::OwnerContinuation>();
             state.input_refused = true; // Continuation refusals never invalidate live state.
@@ -7814,6 +7969,10 @@ bool GameSession::ReadPreparedWorldState(
             if (state.continuation->version == 1) {
                 error = "Saved-input admission refused: legacy owner continuation v1 lacks exact "
                         "ambient and resident state.";
+                return false;
+            }
+            if (!CompatibleControllerGroup(options, *state.continuation)) {
+                error = "Saved-input admission refused: incompatible exact controller.";
                 return false;
             }
             if (state.continuation->ambient.has_value() !=
@@ -8153,24 +8312,27 @@ bool GameSession::ReadPreparedWorldState(
         }
         std::vector<JPH::BodyID> body_ids(bodies.owners.size());
         restored = restored && physics->restore_body_owners(bodies, body_ids);
-        // C2 owns capsule adoption, reference checks and allocator validation.
-        // All frozen bodies are already present, so no future reservations are needed.
-        Systems::PhysicsSystem::OwnerContinuation owners(*physics);
-        for (const auto& avatar : state.continuation->avatars) {
-            std::size_t index = 0;
-            if (!restored || cancelled() || !owners.restore_avatar_owner(avatar.physics, index)) {
-                restored = false;
-                break;
+        if (restored && !options.body_plan) {
+            // C2 owns capsule adoption, reference checks and allocator validation.
+            // All frozen bodies are already present, so no future reservations are needed.
+            Systems::PhysicsSystem::OwnerContinuation owners(*physics);
+            for (const auto& avatar : state.continuation->avatars) {
+                std::size_t index = 0;
+                if (!restored || cancelled() ||
+                    !owners.restore_avatar_owner(avatar.physics, index)) {
+                    restored = false;
+                    break;
+                }
             }
-        }
-        const auto& saved_player = state.continuation->player;
-        if (restored && saved_player.has_value()) {
-            const auto& player = *saved_player;
-            restored = owners.restore_player_owner(player.state);
-            const auto actual = physics->get_player_position();
-            for (int axis = 0; axis < 3; ++axis) {
-                restored = restored && std::bit_cast<std::uint32_t>(actual[axis]) ==
-                                           std::bit_cast<std::uint32_t>(player.anchor[axis]);
+            const auto& saved_player = state.continuation->player;
+            if (restored && saved_player.has_value()) {
+                const auto& player = *saved_player;
+                restored = owners.restore_player_owner(player.state);
+                const auto actual = physics->get_player_position();
+                for (int axis = 0; axis < 3; ++axis) {
+                    restored = restored && std::bit_cast<std::uint32_t>(actual[axis]) ==
+                                               std::bit_cast<std::uint32_t>(player.anchor[axis]);
+                }
             }
         }
         if (!restored) {
@@ -8179,6 +8341,10 @@ bool GameSession::ReadPreparedWorldState(
             return false;
         }
         state.owner_physics = std::move(physics);
+    }
+    if (options.body_plan && !state.FinishBodyAdmission(options, resetting_clock, spawn, error)) {
+        state.input_refused = true;
+        return false;
     }
     if (!AdoptFrozenProjection(state, save_dir, stop, error)) {
         state.input_refused = true;
@@ -8204,6 +8370,10 @@ bool GameSession::AdmitRosterReplacement(LoadedWorldState& saved) {
         ids.insert(creature.id);
     for (const auto& entry : saved.ground_objects.objects())
         ids.insert(entry.first);
+    if (saved.body_owners)
+        for (const auto& held : saved.body_owners->custody)
+            if (held.retained && !ids.insert(held.retained->id).second)
+                return refuse();
     for (const auto entity : m_registry.view<const Components::SimulationIdentityComponent>()) {
         if (m_registry.all_of<Components::PlantTag>(entity) ||
             (m_activeRegionsEnabled &&
@@ -8241,6 +8411,12 @@ void GameSession::AdoptWorldStateFrom(const fs::path& save_dir, LoadedWorldState
         m_physicsSystem = std::move(saved.owner_physics);
         Systems::PhysicsSystem::OwnerContinuation(*m_physicsSystem)
             .attach_world_system(m_worldSystem.get());
+    }
+    if (saved.body_owners) {
+        ResetBodyRoster();
+        m_bodyRoster = std::move(saved.body_owners->roster);
+        m_bodyParticipants = std::move(saved.body_participants);
+        m_bodyCustody = std::move(saved.body_owners->custody);
     }
     m_restoredOwnerContinuation = std::move(saved.continuation);
     if (m_restoredOwnerContinuation) {
@@ -9069,6 +9245,42 @@ const Persistence::OwnerContinuation* GameSession::RestoredOwnerContinuation() c
     return m_restoredOwnerContinuation.get();
 }
 
+std::string GameSession::BodyContinuationIdentity() const {
+    const auto& plan = m_continuationOptions.body_plan;
+    if (!plan || !plan->profile)
+        return {};
+    return EffectiveIdentityValues().ComputeBodyIdentity(
+        {World::PhysicsOwnerState::ControllerVersion(true),
+         plan->policy_epoch,
+         plan->profile->authority_sha256,
+         plan->profile->rig_authority,
+         plan->item_digest,
+         body::ContinuationModuleDigest(*plan)});
+}
+
+bool GameSession::StageBodyOwners(Systems::PhysicsSystem& physics,
+                                  const Persistence::OwnerContinuation& record,
+                                  const body::ContinuationPlan& plan,
+                                  const std::string& identity,
+                                  const GroundObjectStore& ground,
+                                  body::RestoredBodies& scratch,
+                                  std::string& error,
+                                  bool joining) {
+    error = "Invalid biped owner group.";
+    if (!record.player || record.avatars.size() != plan.avatars.size() ||
+        record.avatars.size() >= body::kViewOwnerBudget)
+        return false;
+    Systems::PhysicsSystem::OwnerContinuation owners(physics);
+    std::vector<body::BodyContinuation> group(record.avatars.size() + 1);
+    if (!owners.restore_player_owner(record.player->state, group.front()))
+        return false;
+    for (std::size_t i = 0; i < record.avatars.size(); ++i)
+        if (!owners.restore_avatar_owner(record.avatars[i].physics, group[i + 1]))
+            return false;
+    return body::RestoreContinuations(
+        plan, group, record.simulation_tick, identity, ground, scratch, error, joining);
+}
+
 bool GameSession::CaptureOwnerContinuation(std::string& bytes) const {
     if (!m_physicsSystem) {
         return false;
@@ -9107,26 +9319,88 @@ bool GameSession::CaptureOwnerContinuation(std::string& bytes) const {
     record.anchor = m_ownerAnchorSet ? m_ownerAnchor : m_metadata.spawnPoint;
     record.moving_anchor = m_ownerMovingAnchor;
     record.water_smoke = m_ownerWaterSmoke;
-    const auto roster_size = m_ownerAvatarSources ? m_ownerAvatarSources->size() : 0;
-    if (m_physicsSystem->avatar_character_slot_count() != roster_size) {
-        return false;
-    }
-    if (m_ownerAvatarSources) {
-        if (m_ownerAvatarSources->size() > Systems::PhysicsSystem::kMaxRestoredAvatars ||
-            (m_ownerRosterCount && m_ownerAvatarSources->size() != *m_ownerRosterCount)) {
+    const auto& plan = m_continuationOptions.body_plan;
+    if (plan) {
+        const auto* local = m_bodyRoster.Find(plan->player);
+        if (!m_continuationOptions.owner_continuation || !IsSimulationTickBoundary() || !local ||
+            m_physicsSystem->has_player_controller() ||
+            m_physicsSystem->avatar_character_slot_count() ||
+            plan->avatars.size() >= body::kViewOwnerBudget ||
+            m_bodyRoster.size() != plan->avatars.size() + 1 ||
+            (m_ownerRosterCount && *m_ownerRosterCount != plan->avatars.size()) ||
+            (m_ownerAvatarSources && m_ownerAvatarSources->size() != plan->avatars.size()))
+            return false;
+        if (m_bodyCustody.size() > m_bodyRoster.size())
+            return false;
+        std::set<std::uint64_t> retained;
+        for (const auto& held : m_bodyCustody) {
+            if (held.retained && (held.retained->id >= m_activeRegionLedger.next_persistent_id() ||
+                                  !retained.insert(held.retained->id).second))
+                return false;
+        }
+        if (!retained.empty()) {
+            const auto identities =
+                m_registry.view<const Components::SimulationIdentityComponent>();
+            for (const auto entity : identities)
+                if (retained.contains(
+                        identities.get<const Components::SimulationIdentityComponent>(entity).id))
+                    return false;
+        }
+        for (const auto& participant : m_bodyParticipants)
+            if (participant.entity != entt::null || participant.slot != body::kNoHostSlot ||
+                !m_bodyRoster.Find(participant.key))
+                return false;
+        record.player.emplace();
+        record.player->anchor = World::ProjectBodyAvatar(0, local->ledger.state()).position;
+        if (!CapturePlayerOwner(record.player->state))
+            return false;
+        for (std::size_t i = 0; i < plan->avatars.size(); ++i) {
+            const auto* avatar = m_bodyRoster.Find(plan->avatars[i]);
+            if (!avatar)
+                return false;
+            const auto projected = m_ownerAvatarSources
+                                       ? (*m_ownerAvatarSources)[i]
+                                       : World::ProjectBodyAvatar(static_cast<std::uint32_t>(i),
+                                                                  avatar->ledger.state());
+            if (!CaptureAvatarOwner(projected, i, record.avatars.emplace_back()))
+                return false;
+        }
+        body::RestoredBodies scratch;
+        std::string error;
+        if (!StageBodyOwners(*m_physicsSystem,
+                             record,
+                             *plan,
+                             BodyContinuationIdentity(),
+                             m_groundObjects,
+                             scratch,
+                             error,
+                             false) ||
+            scratch.custody.size() != m_bodyCustody.size())
+            return false;
+    } else {
+        if (!m_bodyRoster.empty())
+            return false;
+        const auto roster_size = m_ownerAvatarSources ? m_ownerAvatarSources->size() : 0;
+        if (m_physicsSystem->avatar_character_slot_count() != roster_size) {
             return false;
         }
-        for (std::size_t i = 0; i < m_ownerAvatarSources->size(); ++i) {
-            World::PlayerAvatarOwnerState avatar;
-            if (!CaptureAvatarOwner((*m_ownerAvatarSources)[i], i, avatar)) {
+        if (m_ownerAvatarSources) {
+            if (m_ownerAvatarSources->size() > Systems::PhysicsSystem::kMaxRestoredAvatars ||
+                (m_ownerRosterCount && m_ownerAvatarSources->size() != *m_ownerRosterCount)) {
                 return false;
             }
-            record.avatars.push_back(avatar);
-        }
-    } else if (m_restoredOwnerContinuation) {
-        // Unbound callers must bind their live projections before saving moving owners.
-        if (!m_restoredOwnerContinuation->avatars.empty()) {
-            return false;
+            for (std::size_t i = 0; i < m_ownerAvatarSources->size(); ++i) {
+                World::PlayerAvatarOwnerState avatar;
+                if (!CaptureAvatarOwner((*m_ownerAvatarSources)[i], i, avatar)) {
+                    return false;
+                }
+                record.avatars.push_back(avatar);
+            }
+        } else if (m_restoredOwnerContinuation) {
+            // Unbound callers must bind their live projections before saving moving owners.
+            if (!m_restoredOwnerContinuation->avatars.empty()) {
+                return false;
+            }
         }
     }
     Systems::PhysicsSystem::BodySetState body_set;

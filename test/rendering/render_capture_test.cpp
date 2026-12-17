@@ -2849,7 +2849,7 @@ TEST(TransientTargetPool, PipelineAndGlassPassHonorTheBorrowContract) {
         return text.str();
     };
     const std::string pipeline = read("src/luminumbra_client/rendering/RenderPipeline.cpp");
-    const std::string glass = read("src/luminumbra_client/rendering/passes/GlassOitPass.cpp");
+    const std::string glass = read("src/luminumbra_client/rendering/rhi/gl/GlassDraw.cpp");
     ASSERT_FALSE(pipeline.empty());
     ASSERT_FALSE(glass.empty());
     EXPECT_NE(pipeline.find("m_transient_plan.donor_of(\"oit.reveal\") == \"ssao.raw\""),
@@ -2867,7 +2867,7 @@ TEST(TransientTargetPool, PipelineAndGlassPassHonorTheBorrowContract) {
     EXPECT_NE(pipeline.find("bool RenderPipeline::weather_overlay_will_run() const"),
               std::string::npos);
     EXPECT_NE(pipeline.find("plan.runs(\"weather_opaque_snapshot\")"), std::string::npos);
-    EXPECT_NE(glass.find("glIsTexture(m_borrowed_reveal_tex)"), std::string::npos);
+    EXPECT_NE(glass.find("glIsTexture(offered)"), std::string::npos);
     EXPECT_NE(glass.find("glGetTextureLevelParameteriv("), std::string::npos);
     EXPECT_NE(glass.find("glGetTextureParameteriv("), std::string::npos);
     for (const auto* parameter : {"GL_TEXTURE_WIDTH",

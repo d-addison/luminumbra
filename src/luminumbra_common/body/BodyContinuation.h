@@ -1,0 +1,112 @@
+#pragma once
+
+#include "body/BodyCodec.h"
+#include "body/HeldMotion.h"
+#include "world/GroundObjectStore.h"
+
+#include <memory>
+#include <optional>
+#include <span>
+#include <string>
+#include <vector>
+
+namespace luminumbra::body {
+
+// The isolated host declares its durable identities before opening a world.
+// Avatar order is the stable player-ID order of the outer wrapper. No live
+// connection, ECS ID, character slot or callback crosses the save boundary.
+struct ContinuationPlan {
+    BodyKey player;
+    std::vector<BodyKey> avatars;
+    std::shared_ptr<const BodyProfile> profile;
+    std::string item_digest;
+    std::string module_digest;
+    std::uint32_t policy_epoch = 0;
+    MotionProfile motion;
+    SweepShapeSet standing;
+    // Complete frozen fixture geometry at the boundary. Absence fails closed.
+    std::vector<SweepCandidate> geometry;
+    std::vector<TraversalDescriptor> descriptors;
+    // A fresh network join gets new input epochs and no offline command buffer.
+    std::optional<std::uint32_t> join_epoch;
+    // Detached hosts supply the camera through the existing session spawn point.
+    bool noclip = false;
+};
+
+// Binds the module pin to the exact motion policy and frozen fixture input.
+// Equivalent provider registration orders have a single projection.
+[[nodiscard]] std::string ContinuationModuleDigest(const ContinuationPlan& plan);
+
+struct HeldContinuation {
+    CarryObject object;
+    std::optional<Luminumbra::world::GroundObject> retained;
+    friend bool operator==(const HeldContinuation&, const HeldContinuation&) = default;
+};
+
+enum class ControllerKind : std::uint8_t {
+    Avatar = 1,
+    Player = 2
+};
+
+inline bool operator==(const BodyLoad& a, const BodyLoad& b) {
+    return a.gear_g == b.gear_g && a.inventory_g == b.inventory_g &&
+           a.supported_g == b.supported_g && a.leg_injured == b.leg_injured &&
+           a.wing_incapacitated == b.wing_incapacitated;
+}
+
+struct BodyContinuation {
+    ControllerKind kind = ControllerKind::Player;
+    std::uint32_t player_id = 0;
+    std::string identity;
+    BodyState state;
+    BodyLoad load{};
+    SweepShapeSet shapes;
+    std::vector<BodyImpulse> pending;
+    std::vector<BodyIntentV1> commands;
+    std::optional<HeldContinuation> held;
+    friend bool operator==(const BodyContinuation&, const BodyContinuation&) = default;
+};
+
+// Controller scalar v2 carries the BodyCodec bytes unchanged. The caller
+// supplies the build's precision-tagged scalar version. Refusal is atomic.
+[[nodiscard]] bool EncodeContinuation(const BodyContinuation& record,
+                                      std::uint32_t version,
+                                      std::span<std::uint8_t> output,
+                                      std::uint32_t& size);
+[[nodiscard]] bool DecodeContinuation(std::span<const std::uint8_t> bytes,
+                                      std::uint32_t version,
+                                      BodyContinuation& output);
+
+[[nodiscard]] bool CaptureContinuation(const ContinuationPlan& plan,
+                                       const BodyRegistry& roster,
+                                       std::span<const HeldContinuation> custody,
+                                       ControllerKind kind,
+                                       std::uint32_t player_id,
+                                       const std::string& identity,
+                                       BodyContinuation& output);
+
+struct RestoredBodies {
+    BodyRegistry roster;
+    // Same ordered owner group as the records. Bound to keys before publication.
+    std::vector<BodyLoad> loads;
+    std::vector<HeldContinuation> custody;
+};
+
+// Receives the player followed by all ordered avatars. Validates links only
+// after every key, ledger, shape and private feature slice is available.
+[[nodiscard]] bool RestoreContinuations(const ContinuationPlan& plan,
+                                        std::span<const BodyContinuation> records,
+                                        std::uint64_t tick,
+                                        const std::string& identity,
+                                        const Luminumbra::world::GroundObjectStore& ground,
+                                        RestoredBodies& output,
+                                        std::string& error,
+                                        bool joining = false);
+[[nodiscard]] bool AdmitSpawn(const ContinuationPlan& plan,
+                              glm::vec3 anchor,
+                              std::uint64_t tick,
+                              RestoredBodies& output,
+                              std::string& error);
+[[nodiscard]] bool CanSaveSpawn(const ContinuationPlan& plan, const BodyRegistry& roster);
+
+} // namespace luminumbra::body

@@ -90,6 +90,7 @@
 #include <random>
 #include <stb_image.h>
 #include <stdexcept>
+#include <string_view>
 #include <unordered_set>
 #include <utility>
 
@@ -478,7 +479,6 @@ bool RenderPipeline::startup(u32 screen_width,
         init_material_lut();
         m_water_pass->init_water_fallback_textures(m_render_registry);
         init_gpu_pass_timers();
-        init_mdi_buffers(); // terrain command/origin stream
         // Menu/preview and direct world entry can render without PrepareHorizon.
         // Compile the sky kernels outside the timed LUT precompute as well.
         prewarm_lazy_programs();
@@ -2174,10 +2174,7 @@ RenderPipeline::RenderResourceRegistryStats RenderPipeline::get_resource_registr
         stats.buffers += block.vbo != 0 ? 1u : 0u;
         stats.buffers += block.ebo != 0 ? 1u : 0u;
     }
-    for (const MdiFrameBuffers& frame : m_mdi_frames) {
-        stats.buffers += frame.indirect_buffer != 0 ? 1u : 0u;
-        stats.buffers += frame.origin_buffer != 0 ? 1u : 0u;
-    }
+    stats.buffers += m_mdi_stream.buffer_count();
     for (const auto& [id, data] : m_water_render_data) {
         (void)id;
         count_water_slot(data);
@@ -2352,188 +2349,50 @@ void RenderPipeline::refresh_render_pass_metadata() {
          m_last_render_pass_stats.final_blits});
 }
 
-// --- PER-PASS GPU TIMERS ---
-
-// ===========================================================================
-// glMultiDrawElementsIndirect submission for live terrain chunks.
-//
-// The G-buffer and shadow passes share this path. Each visible pool-resident
-// chunk becomes one DrawElementsIndirectCommand (firstIndex/baseVertex into the
-// chunk's pool block) plus a chunk world origin written to the origin buffer at
-// the same draw index. Commands are grouped by pool block so each block's VAO
-// is bound once and submitted with a single glMultiDrawElementsIndirect (the
-// "per-bucket MDI" form from the dispatch). The vertex shaders read the origin
-// through an instanced attribute indexed by baseInstance.
-//
-// Independent command/origin pairs cover five submissions over three frames.
-// Fences prove completion; a pending/missing/failed fence causes storage orphaning.
-// The origin is an instanced vertex attribute, and commands retain their original bytes.
-// ===========================================================================
-void RenderPipeline::init_mdi_buffers() {
-    for (MdiFrameBuffers& frame : m_mdi_frames) {
-        frame.indirect_buffer = 0;
-        frame.origin_buffer = 0;
-        frame.command_capacity = 0;
-        frame.completion = nullptr;
-    }
-    m_mdi_stream = {};
-}
-
-void RenderPipeline::destroy_mdi_buffers() {
-    for (MdiFrameBuffers& frame : m_mdi_frames) {
-        if (frame.completion) {
-            glDeleteSync(frame.completion);
-            frame.completion = nullptr;
-        }
-        if (frame.indirect_buffer) {
-            glDeleteBuffers(1, &frame.indirect_buffer);
-            frame.indirect_buffer = 0;
-        }
-        if (frame.origin_buffer) {
-            glDeleteBuffers(1, &frame.origin_buffer);
-            frame.origin_buffer = 0;
-        }
-        frame.command_capacity = 0;
-    }
-    m_mdi_stream = {};
-    m_mdi_command_scratch.clear();
-    m_mdi_command_scratch.shrink_to_fit();
-    m_mdi_origin_scratch.clear();
-    m_mdi_origin_scratch.shrink_to_fit();
-}
-
-void RenderPipeline::ensure_mdi_capacity(MdiFrameBuffers& frame,
-                                         std::size_t commands,
-                                         bool orphan) {
-    const bool grow =
-        commands > frame.command_capacity || frame.indirect_buffer == 0 || frame.origin_buffer == 0;
-    if (!grow && !orphan)
+// Diagnostic metadata stays with the pass. The adapter consumes the writer
+// only when an attached deferred capture requests individual commands.
+void WriteTerrainIdentity(GBufferDiagnosticCapture*& capture,
+                          const DiagnosticTerrainDraw& resident,
+                          bool ladder) {
+    if (resident.lod < 0 || resident.lod > 255) {
+        // Coverage ends (the capture is marked failed); the remaining
+        // draws of this and later buckets render without identities.
+        capture->unsupported("terrain_resident_lod_unavailable");
+        capture->clear_current_identity();
+        capture = nullptr;
         return;
-    const std::size_t new_capacity =
-        grow ? TerrainStreamRing::capacity(commands) : frame.command_capacity;
-    // Check both exact sizes before any GL storage mutation. At most 65,536
-    // commands per pair, 15 current stores: 33.75 MiB for commands + origins.
-    // The driver retains orphaned stores until their previous consumers retire.
-    static_assert(TerrainStreamRing::kMaxCommands == ChunkGeometryPool::kMaxAllocations);
-    static_assert(TerrainStreamRing::kSubmissionsPerFrame == ShadowMap::CASCADE_COUNT + 1);
-    static_assert(sizeof(DrawElementsIndirectCommand) == 20 && sizeof(glm::vec4) == 16);
-    const auto byte_limit = static_cast<std::size_t>(std::numeric_limits<GLsizeiptr>::max());
-    const auto command_bytes = TerrainStreamRing::storage_bytes(
-        new_capacity, sizeof(DrawElementsIndirectCommand), byte_limit);
-    const auto origin_bytes =
-        TerrainStreamRing::storage_bytes(new_capacity, sizeof(glm::vec4), byte_limit);
-
-    // Keep names stable for VAOs and replay state restoration. glBufferData with
-    // null data replaces the store; previous draws retain the old backing store.
-    if (!frame.indirect_buffer)
-        glGenBuffers(1, &frame.indirect_buffer);
-    glBindBuffer(GL_DRAW_INDIRECT_BUFFER, frame.indirect_buffer);
-    glBufferData(
-        GL_DRAW_INDIRECT_BUFFER, static_cast<GLsizeiptr>(command_bytes), nullptr, GL_STREAM_DRAW);
-    if (!frame.origin_buffer)
-        glGenBuffers(1, &frame.origin_buffer);
-    glBindBuffer(GL_ARRAY_BUFFER, frame.origin_buffer);
-    glBufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(origin_bytes), nullptr, GL_STREAM_DRAW);
-    glBindBuffer(GL_ARRAY_BUFFER, 0);
-    glBindBuffer(GL_DRAW_INDIRECT_BUFFER, 0);
-
-    if (grow) {
-        const std::size_t slot = static_cast<std::size_t>(&frame - m_mdi_frames.data());
-        const std::string base = "terrain.mdi." + std::to_string(slot);
-        label_gl_object(GL_BUFFER, frame.indirect_buffer, base + ".indirect");
-        label_gl_object(GL_BUFFER, frame.origin_buffer, base + ".origins");
     }
-    frame.command_capacity = new_capacity;
-}
-
-void SubmitDiagnosticTerrainBucket(GBufferDiagnosticCapture*& capture,
-                                   std::span<const DiagnosticTerrainDraw> draws,
-                                   std::size_t first,
-                                   std::size_t command_stride,
-                                   bool ladder,
-                                   ChunkGeometryPool& pool,
-                                   u32 bucket) {
-    const std::size_t count = draws.size();
-    std::size_t mdi_first = first;
-    // One retirement per bucket covers its individual and batched draws, and
-    // still covers consumed draws if an identity write throws.
-    struct BucketRetirement {
-        ChunkGeometryPool& pool;
-        u32 bucket;
-        bool submitted = false;
-        ~BucketRetirement() {
-            if (submitted) {
-                pool.mark_submitted(bucket);
-            }
-        }
-    } retirement{pool, bucket};
-    if (capture) {
-        // Submit each original indirect command once, preserving its index,
-        // base vertex and base instance, in the same pool-bucket order.
-        for (std::size_t draw = first; draw < first + count; ++draw, mdi_first = draw) {
-            const auto& resident = draws[draw - first];
-            if (resident.lod < 0 || resident.lod > 255) {
-                // Coverage ends (the capture is marked failed); the remaining
-                // draws of this and later buckets render without identities.
-                capture->unsupported("terrain_resident_lod_unavailable");
-                capture->clear_current_identity();
-                capture = nullptr;
-                break;
-            }
-            // At most 94 bytes: three signed int32 coordinates, uint32 version,
-            // uint64 generation and fixed separators. Reserve once;
-            // format the generation on the stack to avoid another draw allocation.
-            std::string mesh_key;
-            mesh_key.reserve(94);
-            mesh_key += "terrain/";
-            mesh_key += std::to_string(resident.chunk[0]);
-            mesh_key += '/';
-            mesh_key += std::to_string(resident.chunk[1]);
-            mesh_key += '/';
-            mesh_key += std::to_string(resident.chunk[2]);
-            mesh_key += "/version/";
-            mesh_key += std::to_string(resident.mesh_version);
-            mesh_key += "/generation/";
-            std::array<char, 20> generation{}; // uint64 has at most 20 decimal digits.
-            const auto* generation_end = std::to_chars(generation.data(),
-                                                       generation.data() + generation.size(),
-                                                       resident.geometry_generation)
-                                             .ptr;
-            mesh_key.append(generation.data(),
-                            static_cast<std::size_t>(generation_end - generation.data()));
-            capture->write_current(
-                {.mesh_path = {},
-                 .shader_variant = ladder ? "terrain_mdi_ladder" : "terrain_mdi",
-                 .chunk = {resident.chunk[0], resident.chunk[1], resident.chunk[2]},
-                 .lod = static_cast<std::uint32_t>(resident.lod),
-                 .ownership = DiagnosticOwnership::Live,
-                 .pass = DiagnosticPass::GBuffer,
-                 .provenance = DiagnosticProvenance::Unknown,
-                 .generated_mesh = mesh_key});
-            if (capture->refused()) {
-                // A full identity table ends coverage: this command and every later
-                // terrain command return to batched multi-draws without identities.
-                capture->clear_current_identity();
-                capture = nullptr;
-                break;
-            }
-            Luminumbra::Rendering::AttributedGl::Submit(
-                glDrawElementsIndirect,
-                GLenum{GL_TRIANGLES},
-                GLenum{GL_UNSIGNED_INT},
-                reinterpret_cast<const void*>(draw * command_stride));
-            retirement.submitted = true;
-        }
-    }
-    if (mdi_first < first + count) {
-        Luminumbra::Rendering::AttributedGl::Submit(
-            glMultiDrawElementsIndirect,
-            GLenum{GL_TRIANGLES},
-            GLenum{GL_UNSIGNED_INT},
-            reinterpret_cast<const void*>(mdi_first * command_stride),
-            static_cast<GLsizei>(first + count - mdi_first),
-            static_cast<GLsizei>(command_stride));
-        retirement.submitted = true;
+    // Three signed coordinates, version, generation and separators fit in
+    // 94 bytes. The table consumes the key synchronously.
+    std::array<char, 94> key{};
+    auto* end = key.data();
+    const auto number = [&](auto value) {
+        end = std::to_chars(end, key.data() + key.size(), value).ptr;
+    };
+    end = std::ranges::copy(std::string_view("terrain/"), end).out;
+    number(resident.chunk[0]);
+    *end++ = '/';
+    number(resident.chunk[1]);
+    *end++ = '/';
+    number(resident.chunk[2]);
+    end = std::ranges::copy(std::string_view("/version/"), end).out;
+    number(resident.mesh_version);
+    end = std::ranges::copy(std::string_view("/generation/"), end).out;
+    number(resident.geometry_generation);
+    const std::string_view mesh_key(key.data(), static_cast<std::size_t>(end - key.data()));
+    capture->write_current({.mesh_path = {},
+                            .shader_variant = ladder ? "terrain_mdi_ladder" : "terrain_mdi",
+                            .chunk = {resident.chunk[0], resident.chunk[1], resident.chunk[2]},
+                            .lod = static_cast<std::uint32_t>(resident.lod),
+                            .ownership = DiagnosticOwnership::Live,
+                            .pass = DiagnosticPass::GBuffer,
+                            .provenance = DiagnosticProvenance::Unknown,
+                            .generated_mesh = mesh_key});
+    if (capture->refused()) {
+        // A full identity table ends coverage: this command and every later
+        // terrain command return to batched multi-draws without identities.
+        capture->clear_current_identity();
+        capture = nullptr;
     }
 }
 
@@ -2603,6 +2462,7 @@ void RenderPipeline::draw_chunks_mdi(const std::vector<const ChunkCullEntry*>& v
     }
     m_mdi_command_scratch.resize(running);
     m_mdi_origin_scratch.resize(running);
+    m_mdi_resident_scratch.resize(running);
 
     auto write_cursor = block_offset;
     for (const ChunkCullEntry* chunk : visible_chunks) {
@@ -2615,12 +2475,13 @@ void RenderPipeline::draw_chunks_mdi(const std::vector<const ChunkCullEntry*>& v
         const ChunkGeometryPool::Allocation& a = m_chunk_geometry_pool.allocation(rd.pool_handle);
 
         const std::size_t dst = write_cursor[a.block_index]++;
+        m_mdi_resident_scratch[dst] = m_chunk_geometry_pool.allocation_handle(rd.pool_handle);
         DrawElementsIndirectCommand& cmd = m_mdi_command_scratch[dst];
         cmd.count = a.index_count;
         cmd.instanceCount = 1u;
         cmd.firstIndex = a.index_offset;
         cmd.baseVertex = a.vertex_offset;
-        cmd.baseInstance = static_cast<GLuint>(dst); // origins[baseInstance]
+        cmd.baseInstance = static_cast<u32>(dst); // origins[baseInstance]
         if (diagnostic_capture) {
             diagnostic_chunks[dst] = {.chunk = {chunk->coords.x, chunk->coords.y, chunk->coords.z},
                                       .lod = rd.diagnostic_lod,
@@ -2638,91 +2499,21 @@ void RenderPipeline::draw_chunks_mdi(const std::vector<const ChunkCullEntry*>& v
     }
     out_draws = running;
 
-    MdiFrameBuffers& frame = m_mdi_frames[m_mdi_stream.cursor()];
-    if (m_far_world_paired && (frame.command_capacity < running || frame.indirect_buffer == 0 ||
-                               frame.origin_buffer == 0))
-        throw std::logic_error("Replay cannot allocate submission buffers");
-    {
-        // Native captures attribute CPU driver work in uploads separately from draws.
-        const bool marker = glPushDebugGroup && glPopDebugGroup && !m_far_world_paired;
-        if (marker)
-            glPushDebugGroup(GL_DEBUG_SOURCE_APPLICATION, 0u, -1, "Terrain upload");
-        ReplayRollback end_upload_marker([marker]() noexcept {
-            if (marker)
-                glPopDebugGroup();
-        });
-        bool completed = false;
-        if (frame.completion) {
-            // Exactly one poll, zero timeout/flags: never block the render thread.
-            const GLenum status = glClientWaitSync(frame.completion, 0, 0);
-            completed = status == GL_ALREADY_SIGNALED || status == GL_CONDITION_SATISFIED;
-            glDeleteSync(frame.completion);
-            frame.completion = nullptr;
-        }
-        // Parity/scale captures suppress timers while redispatching prepared
-        // frames. Like debug/far replays, they do not count as production submits.
-        const auto allocation = m_mdi_stream.acquire(
-            completed, diagnostic_replay || m_gpu_timers_suppressed || m_far_world_paired);
-        ensure_mdi_capacity(frame, running, allocation.orphan);
-
-        glBindBuffer(GL_DRAW_INDIRECT_BUFFER, frame.indirect_buffer);
-        glBufferSubData(GL_DRAW_INDIRECT_BUFFER,
-                        0,
-                        static_cast<GLsizeiptr>(running * sizeof(DrawElementsIndirectCommand)),
-                        m_mdi_command_scratch.data());
-        // Same bytes, including baseInstance: each pair has its own offset-zero range.
-        glBindBuffer(GL_ARRAY_BUFFER, frame.origin_buffer);
-        glBufferSubData(GL_ARRAY_BUFFER,
-                        0,
-                        static_cast<GLsizeiptr>(running * sizeof(glm::vec4)),
-                        m_mdi_origin_scratch.data());
-        glBindBuffer(GL_ARRAY_BUFFER, 0);
-    }
-    // Also retire partial submissions if diagnostic identity staging throws.
-    // A failed fence leaves null, so the next acquire must orphan this pair.
-    ReplayRollback retire_stream(
-        [&frame]() noexcept { frame.completion = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0); });
-
-    const auto& blocks = m_chunk_geometry_pool.blocks();
-    for (std::size_t b = 0; b < block_count; ++b) {
-        const std::size_t count = per_block_count[b];
-        if (count == 0)
-            continue;
-        const std::size_t first = block_offset[b];
-
-        glBindVertexArray(blocks[b].vao);
-        // Bind this frame's origin buffer to the VAO's instanced binding (1).
-        // baseInstance is absolute into this buffer, so offset 0 is correct.
-        PreserveReplayObject(ReplayObjectKind::VertexArray, blocks[b].vao);
-        glBindVertexBuffer(1, frame.origin_buffer, 0, sizeof(glm::vec4));
-        glBindBuffer(GL_DRAW_INDIRECT_BUFFER, frame.indirect_buffer);
-        if (diagnostic_chunks) {
-            SubmitDiagnosticTerrainBucket(diagnostic_capture,
-                                          {diagnostic_chunks.get() + first, count},
-                                          first,
-                                          sizeof(DrawElementsIndirectCommand),
-                                          m_frame_far_selection.effective == FarWorldMode::Ladder,
-                                          m_chunk_geometry_pool,
-                                          static_cast<u32>(b));
-            continue;
-        }
-        // Draws from mdi_first onward go through one ordinary multi-draw.
-        std::size_t mdi_first = first;
-        if (mdi_first < first + count) {
-            Luminumbra::Rendering::AttributedGl::Submit(
-                glMultiDrawElementsIndirect,
-                GLenum{GL_TRIANGLES},
-                GLenum{GL_UNSIGNED_INT},
-                reinterpret_cast<const void*>(mdi_first * sizeof(DrawElementsIndirectCommand)),
-                static_cast<GLsizei>(first + count - mdi_first),
-                static_cast<GLsizei>(sizeof(DrawElementsIndirectCommand)));
-            m_chunk_geometry_pool.mark_submitted(static_cast<u32>(b));
-        }
-    }
-
-    glBindVertexArray(0);
-    glBindBuffer(GL_DRAW_INDIRECT_BUFFER, 0);
+    static_assert(TerrainStreamRing::kSubmissionsPerFrame == ShadowMap::CASCADE_COUNT + 1);
+    m_mdi_stream.submit(m_chunk_geometry_pool,
+                        {.commands = m_mdi_command_scratch,
+                         .origins = m_mdi_origin_scratch,
+                         .residents = m_mdi_resident_scratch,
+                         .per_block_count = std::span(per_block_count).first(block_count),
+                         .replay = diagnostic_replay || m_gpu_timers_suppressed,
+                         .frozen = m_far_world_paired,
+                         .diagnostics = {diagnostic_chunks.get(), diagnostic_chunks ? running : 0},
+                         .capture = diagnostic_capture,
+                         .write_identity = WriteTerrainIdentity,
+                         .ladder = m_frame_far_selection.effective == FarWorldMode::Ladder});
 }
+
+// --- PER-PASS GPU TIMERS ---
 
 void RenderPipeline::init_gpu_pass_timers() {
     static_assert(sizeof(kGpuTimerPassNames) / sizeof(kGpuTimerPassNames[0]) == kGpuTimerPassCount,
@@ -3416,6 +3207,7 @@ bool RenderPipeline::render_far_world_off_pair(const Camera& camera) {
                     trace = m_frame_stage_trace,
                     commands = m_mdi_command_scratch,
                     origins = m_mdi_origin_scratch,
+                    residents = m_mdi_resident_scratch,
                     lighting = m_frame_lighting_ctx,
                     quality = m_volumetric_quality,
                     adopted = m_render_registry.adopted_state(),
@@ -3435,6 +3227,7 @@ bool RenderPipeline::render_far_world_off_pair(const Camera& camera) {
                 m_frame_stage_trace.swap(trace);
                 m_mdi_command_scratch.swap(commands);
                 m_mdi_origin_scratch.swap(origins);
+                m_mdi_resident_scratch.swap(residents);
                 // Context contains vectors: swap to keep exception rollback nonthrowing.
                 std::swap(m_frame_lighting_ctx, lighting);
                 m_render_registry.restore_adopted_state(adopted);
@@ -3857,13 +3650,14 @@ void RenderPipeline::execute_stage_shadow(const Camera& camera) {
         shadow_input.force_full_refresh = m_offscreen_target_active;
         // Startup establishes reversed Z; scene stages retain that convention.
         // dispatch_stages establishes depth writes/testing and back-face culling.
-        const ShadowPass::CallerState caller{
-            .depth = {.function = GL_GREATER, .write_mask = GL_TRUE, .test_enabled = GL_TRUE},
-            .clip_origin = GL_LOWER_LEFT,
-            .clip_depth = GL_ZERO_TO_ONE,
-            .clear_depth = 0.0,
-            .cull_face = GL_BACK,
-            .cull_enabled = GL_TRUE};
+        const ShadowPass::CallerState caller{.depth = {.function = Rhi::DepthCompare::Greater,
+                                                       .write_mask = true,
+                                                       .test_enabled = true},
+                                             .clip_origin = Rhi::ClipOrigin::LowerLeft,
+                                             .clip_depth = Rhi::ClipDepth::ZeroToOne,
+                                             .clear_depth = 0.0,
+                                             .cull_face = Rhi::CullFace::Back,
+                                             .cull_enabled = true};
         const auto shadow_stats = m_shadow_pass->execute(shadow_ctx, shadow_input, caller);
         for (std::size_t i = 0; i < ShadowMap::CASCADE_COUNT; ++i) {
             m_last_render_pass_stats.shadow_cascade_visible_chunks[i] =
@@ -5426,7 +5220,13 @@ void RenderPipeline::cleanup_gpu_resources() {
     // buffers without rewriting pending storage, so the resource registry is
     // empty after shutdown (RenderHealth empty_after_shutdown invariant).
     m_chunk_geometry_pool.destroy();
-    destroy_mdi_buffers();
+    m_mdi_stream.destroy_mdi_buffers();
+    m_mdi_command_scratch.clear();
+    m_mdi_command_scratch.shrink_to_fit();
+    m_mdi_origin_scratch.clear();
+    m_mdi_origin_scratch.shrink_to_fit();
+    m_mdi_resident_scratch.clear();
+    m_mdi_resident_scratch.shrink_to_fit();
 
     for (auto& [id, d] : m_water_render_data) {
         (void)id;

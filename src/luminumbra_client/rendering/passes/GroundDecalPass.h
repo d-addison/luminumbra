@@ -1,7 +1,6 @@
 #pragma once
 
-#include <glad/glad.h>
-#include <glm/glm.hpp>
+#include "../rhi/DecalDraw.h"
 
 #include <filesystem>
 #include <memory>
@@ -33,7 +32,7 @@ public:
     void update_scent(const ScentFieldRenderMirror& mirror);
 
     bool active() const {
-        return m_active;
+        return m_draw.active();
     }
 
     // Draw the fullscreen decal. Caller binds the G-buffer FBO + the albedo draw buffer
@@ -44,11 +43,7 @@ public:
 
 private:
     std::unique_ptr<Shader> m_shader;
-    GLuint m_vao = 0;       // empty VAO; the VS builds a fullscreen triangle
-    GLuint m_scent_tex = 0; // RG16F, cells x cells
-    int m_tex_extent = 0;
-    bool m_active = false;
-    float m_origin_x = 0.0f, m_origin_z = 0.0f, m_inv_world_span = 0.0f;
+    Rhi::DecalDraw m_draw;
     float m_scent_scale = 0.9f; // raw Sample() -> intensity (peak deposit ~3.4 -> visible gradient)
 };
 

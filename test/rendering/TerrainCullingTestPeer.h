@@ -12,6 +12,38 @@
 namespace Luminumbra::Rendering {
 
 struct TerrainCullingTestPeer {
+    static ChunkGeometryPool& TerrainPool(RenderPipeline& pipeline) {
+        return pipeline.m_chunk_geometry_pool;
+    }
+
+    // Install real resident slices in deliberate cull order, then return the
+    // same submission callback used by the G-buffer and each shadow cascade.
+    static SubmitTerrainChunksFn TerrainSubmitter(RenderPipeline& pipeline,
+                                                  std::span<const u32, 4> handles) {
+        std::vector<RenderPipeline::ChunkMeshSnapshot> chunks;
+        for (const auto index : {2u, 0u, 3u, 1u}) {
+            auto& chunk = chunks.emplace_back();
+            chunk.coords = {static_cast<int>(index), 0, 0};
+            chunk.id = Chunk::calculate_id(chunk.coords);
+            const auto& allocation = TerrainPool(pipeline).allocation(handles[index]);
+            chunk.terrain_vertex_count = allocation.vertex_count;
+            chunk.terrain_index_count = allocation.index_count;
+            auto& resident = pipeline.m_chunk_render_data[chunk.id];
+            resident.pool_handle = handles[index];
+            resident.element_count = allocation.index_count;
+            resident.mesh_version = 100 + index;
+            resident.diagnostic_lod = static_cast<int>(index);
+        }
+        pipeline.m_hierarchicalCuller.BuildHierarchy(chunks);
+        return pipeline.make_terrain_submitter();
+    }
+
+    static void TerrainMode(RenderPipeline& pipeline, bool ladder, bool paired = false) {
+        pipeline.m_frame_far_selection.effective =
+            ladder ? FarWorldMode::Ladder : FarWorldMode::Legacy;
+        pipeline.m_far_world_paired = paired;
+    }
+
     // The persistent client mapping is write-only. Observe the actual store
     // without changing the caller's array or copy-buffer bindings.
     static VoxelVertex ReadPoolVertex(const ChunkGeometryPool::Block& block, u32 offset) {

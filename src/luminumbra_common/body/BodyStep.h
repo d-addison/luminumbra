@@ -100,7 +100,11 @@ struct Decision {
     std::int32_t delta_yaw = 0;
     std::int32_t pitch = 0;
     std::uint16_t stamina_cost = 0;
-    std::uint32_t mass_g = 0; // zero keeps the original equal split of pair impulses
+    std::uint32_t mass_g = 0;     // zero keeps the original equal split of pair impulses
+    bool suspend_gravity = false; // an action supplies the complete vertical proposal
+    // Optional cleared action pose, immutable through Contacts. Posture still
+    // selects the shapes to commit for the following tick.
+    const SweepShapeSet* travel_shapes = nullptr;
 };
 
 // Strafe and Forward axes scaled by pace, turned by the post-look yaw. A
@@ -121,6 +125,15 @@ PathBoxOf(const BodyState& proposed, const SweepShapeSet& shapes, std::int64_t m
 [[nodiscard]] std::uint64_t
 DefaultPoseDigest(const BodyKey& key, const BodyState& state, PoseBoundary boundary);
 
+// Scratch only. Contacts can change action continuations, charge costs and
+// enqueue impulses before the common encoding and settlement gates.
+struct ContactBody {
+    const BodyState& begin;
+    BodyState& end;
+    std::uint16_t& cost;
+    std::vector<BodyImpulse>& pending;
+};
+
 struct StepHooks {
     // Frozen-view coverage. Unset: every body is eligible.
     std::function<bool(const BodyKey&)> eligible;
@@ -140,6 +153,10 @@ struct StepHooks {
     std::function<SweepFault(
         const DecideInput&, BodyState&, SweepShapeSet&, const CandidateSet&, WorkBudget&)>
         posture;
+    // After every body's sweep and posture, before the end pose is sampled.
+    // Resolve attachment changes against the roster's settled transforms.
+    std::function<SweepFault(BodyState&, SweepShapeSet&)> attachments;
+    std::function<SweepFault(std::span<ContactBody>, BodyKey&)> contacts;
 };
 
 struct BodyPublication {
