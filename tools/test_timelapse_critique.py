@@ -17,6 +17,7 @@ import numpy as np
 from PIL import Image
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import timelapse
 import timelapse_critique as tc
 import test_frame_defects as tfd
 
@@ -158,6 +159,48 @@ def horizon_band_parity_fixture():
 
 
 class TemporalTests(unittest.TestCase):
+    def test_fixed_daystep_ground_continuity_and_civil_twilight_balance(self):
+        # Same cadence as the showcase. Only change the bottom 40% so whole-frame
+        # and +/- endpoint ratios cannot stand in for a ground continuity check.
+        def measure(ground, sky=120, skip=None):
+            pairs = []
+            for index, value in enumerate(ground):
+                if index == skip:
+                    continue
+                angle = (22 + index)*math.tau/96
+                elevation = math.degrees(math.asin(math.cos(angle)/math.sqrt(1.04)))
+                pixels = image(sky)
+                pixels[-4:] = value
+                pairs.append((pixels, manifest(elevation, index*60)))
+            return tc.analyze_frames(pairs)
+
+        step = "TWILIGHT_GROUND_STEP"
+        dark = "TWILIGHT_DARK_GROUND"
+        stepped = [85, 80, 75, 40, 35, 30, 25, 20]
+        report = measure(stepped)
+        self.assertIn(step, report["flags"])
+        self.assertNotIn(dark, report["flags"])
+        passage, = report["twilight_continuity"]
+        self.assertAlmostEqual(passage["max_step"], 35)
+        self.assertAlmostEqual(passage["median_step"], 5)
+        self.assertEqual(passage["step_frame"], 3)
+        self.assertIn("| 35.00 | 3 | 5.00 |", tc.md(report))
+        dawn, = tc.twilight_continuity(report["frames"][::-1])
+        self.assertEqual(dawn["flags"], [step])
+        self.assertEqual(dawn["step_frame"], 5)
+        dim = measure([30, 25, 20, 15, 10, 5, 0, 0])
+        self.assertIn(dark, dim["flags"])
+        self.assertNotIn(step, dim["flags"])
+        self.assertAlmostEqual(dim["twilight_continuity"][0]["min_ground_sky"], .125)
+        smooth = measure([85, 75, 65, 55, 45, 35, 25, 15])
+        self.assertFalse({step, dark}.intersection(smooth["flags"]))
+        self.assertTrue({step, dark} <= tc.HARD_FLAGS)
+        self.assertEqual(measure(stepped, skip=2)["twilight_continuity"], [])
+        report["frames"][2]["rain_intensity"] = 1
+        self.assertEqual(tc.twilight_continuity(report["frames"]), [])
+        self.assertIn(step, measure([60]*4 + [30]*4)["flags"])
+        self.assertNotIn(step, measure([60]*8)["flags"])
+
     def test_strict_requires_complete_native_frame_records(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -1037,6 +1080,81 @@ class TemporalTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     with tc.regular_file(fifo):
                         self.fail('FIFO accepted')
+
+
+class MoonCameraTests(unittest.TestCase):
+    def moon_frames(self):
+        # Native sun travel points toward the moon, including the season's tilt.
+        # At this pitch the disc centre is one third of the way down the frame.
+        m = manifest(-60, time_of_day=.5, cloud_coverage=0, timelapse_camera="moon")
+        pitch = math.radians(60) - math.atan(math.tan(math.radians(45)/2)/3)
+        m["camera"] = dict(forward=[math.cos(pitch), math.sin(pitch), 0],
+                           vertical_fov_degrees=45)
+        sky = np.full((90, 120, 3), (40, 48, 75), dtype=np.uint8)
+        yy, xx = np.indices(sky.shape[:2])
+        disc = sky.copy()
+        disc[(xx-60)**2 + (yy-30)**2 <= 4**2] = (224, 222, 211)
+        return m, sky, disc
+
+    def test_moon_camera_requires_a_disc_at_the_projected_position(self):
+        m, sky, disc = self.moon_frames()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            output = root / 'report.json'
+            (root / 'frame_0000.manifest.json').write_text(json.dumps(m), encoding='utf-8')
+            for pixels, count in ((sky, 0), (disc, 49)):
+                with self.subTest(count=count), contextlib.redirect_stdout(io.StringIO()):
+                    Image.fromarray(pixels).save(root / 'frame_0000.ppm')
+                    status = tc.main(['analyze', directory, '--strict', '--json', str(output)])
+                    self.assertEqual(status, 1 if count == 0 else 0)
+                    report = json.loads(output.read_text(encoding='utf-8'))
+                    self.assertEqual(report["flags"], ["MOON_DISC_MISSING"] if count == 0 else [])
+                    self.assertEqual(report["frames"][0]["moon_disc_pixels"], count)
+        # A framing regression must not turn the moon check into a skipped check.
+        m["camera"]["forward"] = [-1, 0, 0]
+        self.assertIn("MOON_DISC_MISSING", tc.analyze_frame(disc, m)["flags"])
+        del m["render_settings"]["timelapse_camera"]
+        self.assertEqual(tc.analyze_frame(sky, m)["flags"], [])
+
+    def test_midnight_showcase_captures_and_checks_all_three_views(self):
+        def capture(command, *, env, check):
+            self.assertTrue(check)
+            self.assertEqual(env["LUMIN_MOON"], "1")
+            for flag in ("--hidden-window", "--no-audio", "--no-ui"):
+                self.assertIn(flag, command)
+            for option, value in (("--timelapse-frames", "1"), ("--timelapse-tod", "0.5"),
+                                  ("--timelapse-weather", "clear"), ("--world-preset", "default")):
+                self.assertEqual(command[command.index(option)+1], value)
+            frames = Path(command[command.index("--timelapse-dir")+1])
+            saves = Path(command[command.index("--save-root")+1])
+            frames.mkdir()
+            saves.mkdir()
+            self.assertEqual("--timelapse-vista" in command, frames.name == "vista")
+            self.assertEqual("--timelapse-moon" in command, frames.name == "moon")
+            m, sky, disc = self.moon_frames()
+            if frames.name != "moon" or case == "untagged":
+                del m["render_settings"]["timelapse_camera"]
+            sky[:] = {"grove": 50, "vista": 60, "moon": 70}[frames.name]
+            pixels = disc if frames.name == "moon" and case == "pass" else sky
+            Image.fromarray(pixels).save(frames / "frame_0000.ppm")
+            (frames / "frame_0000.manifest.json").write_text(json.dumps(m), encoding="utf-8")
+
+        for case in ("missing", "untagged", "pass"):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as directory, \
+                    patch.object(timelapse.subprocess, "run", side_effect=capture) as run:
+                root = Path(directory) / "showcase"
+                gif = root / "midnight.gif"
+                args = [str(root), "--midnight-showcase", "capture-stub", "-o", str(gif)]
+                if case == "pass":
+                    self.assertEqual(timelapse.main(args), 0)
+                    with Image.open(gif) as result:
+                        self.assertEqual(result.n_frames, 3)
+                else:
+                    error = "MOON_DISC_MISSING" if case == "missing" else "camera tag"
+                    with self.assertRaisesRegex(SystemExit, error):
+                        timelapse.main(args)
+                    self.assertFalse(gif.exists())
+                self.assertEqual(run.call_count, 3)
 
 
 class PixelDefectTests(unittest.TestCase):

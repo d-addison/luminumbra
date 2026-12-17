@@ -1,0 +1,382 @@
+#include "../ShadowDraw.h"
+
+#include "../../AttributedGl.h"
+#include "../../FarWorldReplay.h"
+#include "../../RenderInputs.h"
+#include "../../passes/PassUniformLocations.h"
+#include "../Program.h"
+#include "Resources.h"
+#include "core/Log.h"
+
+#include <algorithm>
+#include <array>
+#include <glad/glad.h>
+
+namespace Luminumbra::Rendering::Rhi {
+namespace {
+using Gl::Resources;
+constexpr auto depth_key = "shadow_depth_cascades";
+constexpr auto tint_key = "shadow_tint_cascades";
+constexpr auto quad_key = "shadow_quad";
+
+TextureDesc cascade_desc(u32 resolution, bool depth) {
+    TextureDesc desc;
+    desc.width = desc.height = resolution;
+    desc.layers = ShadowMap::CASCADE_COUNT;
+    desc.internal_format = depth ? GL_DEPTH_COMPONENT32F : GL_RGBA8;
+    desc.format = depth ? GL_DEPTH_COMPONENT : GL_RGBA;
+    desc.type = depth ? GL_FLOAT : GL_UNSIGNED_BYTE;
+    desc.min_filter = desc.mag_filter = depth ? GL_NEAREST : GL_LINEAR;
+    desc.wrap_s = desc.wrap_t = GL_CLAMP_TO_BORDER;
+    desc.has_border_color = true;
+    std::ranges::fill(desc.border_color, 1.f);
+    desc.expected_layout = depth ? "depth_attachment" : "color_attachment";
+    desc.debug_label = depth ? "shadow.depth_cascades" : "shadow.tint_cascades";
+    return desc;
+}
+
+struct Atlas {
+    GLuint depth, tint, depth_target, tint_target;
+};
+
+bool resolve(const RenderResourceRegistry& registry,
+             ShadowTargets targets,
+             u32 size,
+             Atlas& atlas) {
+    const auto matches = [&](const char* key, TextureHandle texture, GLenum format) {
+        const auto* desc = registry.owned_texture_desc(key);
+        return desc && desc->width == size && desc->height == size &&
+               desc->layers == ShadowMap::CASCADE_COUNT && desc->internal_format == format &&
+               registry.texture(key) == texture;
+    };
+    if (!matches(depth_key, targets.depth, GL_DEPTH_COMPONENT32F) ||
+        !matches(tint_key, targets.tint, GL_RGBA8) ||
+        registry.fbo("shadow_fbo") != targets.depth_target ||
+        registry.fbo("shadow_tint_fbo") != targets.tint_target)
+        return false;
+    atlas = {Resources::sampled_name(registry, targets.depth, ViewDimension::Array2D),
+             Resources::sampled_name(registry, targets.tint, ViewDimension::Array2D),
+             Resources::name(registry, targets.depth_target),
+             Resources::name(registry, targets.tint_target)};
+    return atlas.depth && atlas.tint && atlas.depth_target && atlas.tint_target &&
+           atlas.depth != atlas.tint && atlas.depth_target != atlas.tint_target;
+}
+
+void attach_tint(const Atlas& atlas, int layer) {
+    // Never mix a single color layer with a layered depth attachment.
+    glFramebufferTextureLayer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, atlas.tint, 0, layer);
+    glFramebufferTextureLayer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, atlas.depth, 0, layer);
+}
+
+void clear_tint(const Atlas& atlas) {
+    // Startup and resize may follow UI rendering. Clear the entire atlas.
+    const GLboolean scissor = glIsEnabled(GL_SCISSOR_TEST);
+    GLboolean mask[4]{};
+    glGetBooleanv(GL_COLOR_WRITEMASK, mask);
+    glDisable(GL_SCISSOR_TEST);
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    glBindFramebuffer(GL_FRAMEBUFFER, atlas.tint_target);
+    glClearColor(1, 1, 1, 1);
+    for (int i = 0; i < ShadowMap::CASCADE_COUNT; ++i) {
+        attach_tint(atlas, i);
+        glClear(GL_COLOR_BUFFER_BIT);
+    }
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glColorMask(mask[0], mask[1], mask[2], mask[3]);
+    if (scissor)
+        glEnable(GL_SCISSOR_TEST);
+}
+
+bool publish(const RenderResourceRegistry& registry, ShadowMap& map, u32 resolution) {
+    const ShadowTargets targets{registry.texture(depth_key),
+                                registry.texture(tint_key),
+                                registry.fbo("shadow_fbo"),
+                                registry.fbo("shadow_tint_fbo")};
+    Atlas atlas{};
+    if (!resolve(registry, targets, resolution, atlas))
+        return false;
+    clear_tint(atlas);
+    map.targets = targets;
+    map.resolution = resolution;
+    map.depth_texture_array = atlas.depth;
+    map.tint_texture_array = atlas.tint;
+    map.fbo_id = atlas.depth_target;
+    return true;
+}
+
+void release(RenderResourceRegistry& registry, ShadowTargets targets) {
+    (void)registry.release(targets.tint_target);
+    (void)registry.release(targets.tint);
+    (void)registry.release(targets.depth_target);
+    (void)registry.release(targets.depth);
+}
+
+// Validate the borrowed position stream once at import. The pipeline owns
+// this immutable quad and keeps both objects alive for the borrow.
+bool valid_quad(GLuint vao) {
+    if (!glIsVertexArray(vao))
+        return false;
+    const auto attribute = [vao](GLuint index, GLenum key) {
+        GLint result = 0;
+        glGetVertexArrayIndexediv(vao, index, key, &result);
+        return result;
+    };
+    if (!attribute(0, GL_VERTEX_ATTRIB_ARRAY_ENABLED) ||
+        attribute(0, GL_VERTEX_ATTRIB_ARRAY_TYPE) != GL_FLOAT ||
+        attribute(0, GL_VERTEX_ATTRIB_ARRAY_SIZE) != 3 ||
+        attribute(0, GL_VERTEX_ATTRIB_ARRAY_INTEGER))
+        return false;
+    const auto binding = static_cast<GLuint>(attribute(0, GL_VERTEX_ATTRIB_BINDING));
+    const auto buffer = static_cast<GLuint>(attribute(binding, GL_VERTEX_BINDING_BUFFER));
+    const GLint64 stride = attribute(binding, GL_VERTEX_BINDING_STRIDE);
+    const GLint64 relative = attribute(0, GL_VERTEX_ATTRIB_RELATIVE_OFFSET);
+    constexpr GLint64 width = 3 * sizeof(float);
+    if (!buffer || attribute(binding, GL_VERTEX_BINDING_DIVISOR) || stride < width ||
+        relative < 0 || relative > stride - width)
+        return false;
+    GLint64 offset = 0, bytes = 0;
+    glGetVertexArrayIndexed64iv(vao, binding, GL_VERTEX_BINDING_OFFSET, &offset);
+    glGetNamedBufferParameteri64v(buffer, GL_BUFFER_SIZE, &bytes);
+    return offset >= 0 && bytes >= offset && bytes - offset >= relative + 5 * stride + width;
+}
+
+struct TerrainParameters {
+    GLint origin, matrix;
+};
+struct TintParameters {
+    GLint model, color, thickness, matrix;
+};
+
+// Verify the loose setter's type on a generation miss, before changing state.
+GLint location(GLuint program, const char* name, GLenum type) {
+    const auto index = glGetProgramResourceIndex(program, GL_UNIFORM, name);
+    if (index == GL_INVALID_INDEX)
+        return -1;
+    const GLenum property = GL_TYPE;
+    GLint actual = 0;
+    glGetProgramResourceiv(program, GL_UNIFORM, index, 1, &property, 1, nullptr, &actual);
+    return static_cast<GLenum>(actual) == type ? glGetUniformLocation(program, name) : -1;
+}
+
+void draw_depth(const ShadowDraw& draw,
+                const Atlas& atlas,
+                TerrainParameters terrain,
+                GLint caster) {
+    const auto size = static_cast<GLsizei>(draw.resolution);
+    glViewport(0, 0, size, size);
+    glBindFramebuffer(GL_FRAMEBUFFER, atlas.depth_target);
+    PreserveReplayObject(ReplayObjectKind::LayerFramebuffer, atlas.depth_target);
+    glEnable(GL_DEPTH_TEST);
+    glDepthMask(GL_TRUE);
+    glDepthFunc(GL_LESS);
+    glClearDepth(1.0);
+    glCullFace(GL_FRONT);
+    bind_program(draw.terrain);
+    glUniform1i(terrain.origin, 1);
+    for (int i = 0; i < ShadowMap::CASCADE_COUNT; ++i) {
+        const auto index = static_cast<std::size_t>(i);
+        if (!draw.layers[index].depth)
+            continue;
+        glFramebufferTextureLayer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, atlas.depth, 0, i);
+        glClear(GL_DEPTH_BUFFER_BIT);
+        glUniformMatrix4fv(terrain.matrix, 1, GL_FALSE, &draw.matrices[index][0][0]);
+        draw.submit_terrain(i);
+        if (draw.layers[index].caster) {
+            bind_program(draw.caster);
+            glUniformMatrix4fv(caster, 1, GL_FALSE, &draw.matrices[index][0][0]);
+            draw.submit_caster(i);
+            glCullFace(GL_FRONT);
+            if (draw.caller.cull_enabled)
+                glEnable(GL_CULL_FACE);
+            else
+                glDisable(GL_CULL_FACE);
+            bind_program(draw.terrain);
+        }
+    }
+    glCullFace(GL_BACK);
+}
+
+void draw_tint(const ShadowDraw& draw, const Atlas& atlas, GLuint quad, TintParameters tint) {
+    glBindFramebuffer(GL_FRAMEBUFFER, atlas.tint_target);
+    PreserveReplayObject(ReplayObjectKind::LayerFramebuffer, atlas.tint_target);
+    glClearColor(1, 1, 1, 1);
+    glDepthMask(GL_FALSE);
+    glEnable(GL_DEPTH_TEST);
+    glDepthFunc(GL_LESS);
+    glDisable(GL_CULL_FACE);
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_DST_COLOR, GL_ZERO);
+    if (quad)
+        bind_program(draw.tint);
+    for (int i = 0; i < ShadowMap::CASCADE_COUNT; ++i) {
+        const auto index = static_cast<std::size_t>(i);
+        if (!draw.layers[index].tint)
+            continue;
+        attach_tint(atlas, i);
+        glDisable(GL_BLEND);
+        glClear(GL_COLOR_BUFFER_BIT);
+        glEnable(GL_BLEND);
+        if (!quad)
+            continue;
+        glUniformMatrix4fv(tint.matrix, 1, GL_FALSE, &draw.matrices[index][0][0]);
+        glBindVertexArray(quad);
+        for (const GlassPaneItem& pane : draw.panes) {
+            glUniformMatrix4fv(tint.model, 1, GL_FALSE, &pane.model[0][0]);
+            glUniform3fv(tint.color, 1, &pane.tint[0]);
+            glUniform1f(tint.thickness, pane.thickness);
+            AttributedGl::Submit(glDrawArrays, GLenum{GL_TRIANGLES}, 0, 6);
+        }
+        glBindVertexArray(0);
+    }
+    glDisable(GL_BLEND);
+    glEnable(GL_CULL_FACE);
+    glDepthMask(GL_TRUE);
+}
+} // namespace
+
+bool init_shadow_map(RenderResourceRegistry& registry, ShadowMap& map) {
+    ShadowTargets targets;
+    targets.depth = registry.create_texture(depth_key, cascade_desc(map.resolution, true));
+    if (!targets.depth)
+        return false;
+    FboDesc depth;
+    depth.attachments = {{GL_DEPTH_ATTACHMENT, depth_key}};
+    depth.no_color = true;
+    depth.debug_label = "shadow.fbo";
+    targets.depth_target = registry.create_fbo("shadow_fbo", depth);
+    if (!targets.depth_target) {
+        LUMINUMBRA_CORE_ERROR("Shadow Map FBO not complete!");
+        release(registry, targets);
+        return false;
+    }
+    targets.tint = registry.create_texture(tint_key, cascade_desc(map.resolution, false));
+    if (!targets.tint) {
+        release(registry, targets);
+        return false;
+    }
+    FboDesc tint;
+    tint.attachments = {{GL_COLOR_ATTACHMENT0, tint_key}, {GL_DEPTH_ATTACHMENT, depth_key}};
+    tint.debug_label = "shadow.tint_fbo";
+    targets.tint_target = registry.create_fbo("shadow_tint_fbo", tint);
+    if (!targets.tint_target || !publish(registry, map, map.resolution)) {
+        LUMINUMBRA_CORE_ERROR("Shadow tint FBO not complete!");
+        release(registry, targets);
+        return false;
+    }
+    return true;
+}
+
+bool set_shadow_resolution(RenderResourceRegistry& registry, ShadowMap& map, u32 resolution) {
+    if (resolution != 1024 && resolution != 1536 && resolution != 2048)
+        return false;
+    if (map.resolution == resolution)
+        return true;
+    if (!map.targets.depth_target) {
+        map.resolution = resolution;
+        return true;
+    }
+    // A scene-wide transaction may already have replaced both generations.
+    const auto* depth = registry.owned_texture_desc(depth_key);
+    const auto* tint = registry.owned_texture_desc(tint_key);
+    if (!depth || !tint)
+        return false;
+    if (depth->width != resolution || depth->height != resolution || tint->width != resolution ||
+        tint->height != resolution) {
+        const std::array extents{
+            RenderResourceRegistry::TargetExtent{depth_key, resolution, resolution},
+            RenderResourceRegistry::TargetExtent{tint_key, resolution, resolution}};
+        Atlas old{};
+        if (!resolve(registry, map.targets, map.resolution, old) ||
+            !registry.replace_targets(extents))
+            return false;
+    }
+    return publish(registry, map, resolution);
+}
+
+void destroy_shadow_map(RenderResourceRegistry& registry, ShadowMap& map) {
+    release(registry, map.targets);
+    // Retire the borrow before the pipeline can recycle the VAO name.
+    (void)registry.release(Resources::imported_geometry(registry, quad_key));
+    map.targets = {};
+    map.depth_texture_array = map.tint_texture_array = map.fbo_id = 0;
+}
+
+GeometryHandle shadow_quad(RenderResourceRegistry& registry, const ShadowPassInput& input) {
+    const auto current = Resources::imported_geometry(registry, quad_key);
+    if (current && Resources::name(registry, current) == input.glass_vao)
+        return current;
+    if (!valid_quad(input.glass_vao))
+        return {};
+    return Resources::import_geometry(registry, quad_key, input.glass_vao);
+}
+
+struct ShadowParameters::Storage {
+    PassParameterCache<ProgramHandle, TerrainParameters> terrain;
+    PassParameterCache<ProgramHandle, GLint> caster;
+    PassParameterCache<ProgramHandle, TintParameters> tint;
+};
+
+ShadowParameters::ShadowParameters()
+    : storage_(std::make_unique<Storage>()) {}
+ShadowParameters::~ShadowParameters() = default;
+
+bool Gl::draw_shadow(const ShadowDraw& draw) {
+    Atlas atlas{};
+    const auto terrain_program = program_name(draw.terrain);
+    if (!terrain_program || !draw.caller.valid() || draw.matrices.size() < draw.layers.size() ||
+        !resolve(draw.resources, draw.targets, draw.resolution, atlas))
+        return false;
+    const bool panes = !draw.panes.empty();
+    bool any_tint = false, any_caster = false;
+    for (const auto& layer : draw.layers) {
+        if ((layer.caster && !layer.depth) || (panes && layer.tint != layer.depth))
+            return false;
+        any_caster |= layer.caster;
+        any_tint |= layer.tint;
+    }
+    const auto caster_program = program_name(draw.caster);
+    const auto tint_program = program_name(draw.tint);
+    const auto quad = Resources::name(draw.resources, draw.quad);
+    if ((any_caster && !caster_program) ||
+        (panes && (!tint_program || !quad ||
+                   draw.quad != Resources::imported_geometry(draw.resources, quad_key))) ||
+        (!panes && (draw.quad || draw.tint)))
+        return false;
+
+    auto& cache = *draw.parameters.storage_;
+    const auto terrain = cache.terrain.Get(draw.terrain, [&] {
+        return TerrainParameters{location(terrain_program, "u_useInstanceOrigin", GL_INT),
+                                 location(terrain_program, "u_lightSpaceMatrix", GL_FLOAT_MAT4)};
+    });
+    if (terrain.origin < 0 || terrain.matrix < 0)
+        return false;
+    GLint caster = -1;
+    if (any_caster) {
+        caster = cache.caster.Get(draw.caster, [&] {
+            return location(caster_program, "u_lightSpaceMatrix", GL_FLOAT_MAT4);
+        });
+        if (caster < 0)
+            return false;
+    }
+    TintParameters tint{};
+    if (any_tint && panes) {
+        tint = cache.tint.Get(draw.tint, [&] {
+            return TintParameters{location(tint_program, "u_model", GL_FLOAT_MAT4),
+                                  location(tint_program, "u_tint", GL_FLOAT_VEC3),
+                                  location(tint_program, "u_thickness", GL_FLOAT),
+                                  location(tint_program, "u_lightSpaceMatrix", GL_FLOAT_MAT4)};
+        });
+        if (tint.model < 0 || tint.color < 0 || tint.thickness < 0 || tint.matrix < 0)
+            return false;
+    }
+
+    ReplayRollback restore_raster([&draw]() noexcept { draw.caller.Restore(); });
+    glClipControl(GL_LOWER_LEFT, GL_NEGATIVE_ONE_TO_ONE);
+    draw_depth(draw, atlas, terrain, caster);
+    if (any_tint)
+        draw_tint(draw, atlas, quad, tint);
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    return true;
+}
+
+} // namespace Luminumbra::Rendering::Rhi

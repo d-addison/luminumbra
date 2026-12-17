@@ -1231,6 +1231,13 @@ add_executable(pass_context_test
     rendering/rhi_draw_test.cpp
     rendering/rhi_7m_test.cpp
     rendering/rhi_7c_test.cpp
+    rendering/rhi_7d_test.cpp
+    rendering/rhi_7s_test.cpp
+    rendering/rhi_7h_test.cpp
+    rendering/rhi_7n_test.cpp
+    rendering/rhi_7l_test.cpp
+    rendering/rhi_7a_test.cpp
+    rendering/rhi_7o_test.cpp
     rendering/diagnostic_inspector_test.cpp
     rendering/diagnostic_contributions_test.cpp
     # Evidence reuse, stable surface slots and column-local invalidation on both backends.
@@ -2434,11 +2441,13 @@ add_executable(client_policy_test
     client/client_policy_test.cpp
 )
 target_include_directories(client_policy_test PRIVATE
-../src/luminumbra_client
+    ../src
+    ../src/luminumbra_client
 )
 target_link_libraries(client_policy_test PRIVATE
     gtest_main
     glm::glm
+    luminumbra_common
 )
 
 # Real key callback + ownership router + developer console + PlayerController: a one-shot
@@ -4604,7 +4613,8 @@ add_executable(traversal_soak_test
     ../src/luminumbra_client/rendering/rhi/gl/TerrainPool.cpp
     ../src/luminumbra_client/rendering/passes/ChunkGeometryPool.cpp)
 target_include_directories(traversal_soak_test PRIVATE ../src ../src/luminumbra_common ../include)
-target_link_libraries(traversal_soak_test PRIVATE entt glm glad nlohmann_json gl_debug_groups_test_support)
+target_link_libraries(traversal_soak_test PRIVATE entt glm glad nlohmann_json
+    gl_debug_groups_test_support frame_attribution_test_support)
 luminumbra_configure_first_party_target(traversal_soak_test)
 add_test(NAME RenderTraversalSoakSmoke COMMAND "${Python3_EXECUTABLE}" -I -B
     "${CMAKE_SOURCE_DIR}/tools/perf/check_soak_drift.py"

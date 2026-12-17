@@ -145,6 +145,8 @@ uint64_t scatter_signature(const FoliagePass::ChunkScatter& chunk) {
     mix(chunk.extent_m);
     mix(chunk.biome_id);
     mix(chunk.density);
+    if (chunk.density_corners.has_value())
+        mix(*chunk.density_corners);
     return hash;
 }
 
