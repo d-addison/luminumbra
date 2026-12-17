@@ -21,8 +21,8 @@ def static_mesh(obj, graph):
         if mesh is None:
             raise ValueError("Static modifier evaluation did not produce a mesh")
         materials = tuple(mesh.materials)
-        # Object-slot fallback is pending native qualification with glTF 5.2.41
-        # on Blender 5.2.4 LTS.
+        # Object-slot fallback is pending native qualification with glTF 5.2.42
+        # on Blender 5.2.5 LTS (not measured on 5.2.4 either).
         if materials == (None,):
             materials = tuple(slot.material for slot in obj.material_slots)
         yield mesh, materials

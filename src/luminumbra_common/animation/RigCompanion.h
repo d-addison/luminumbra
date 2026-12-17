@@ -14,6 +14,7 @@
 // Neutral engine code: no client, renderer or gameplay header is included.
 
 #include "../body/RigGeometry.h"
+#include "BodyRootPath.h"
 #include "SkinnedMeshFormat.h"
 
 #include <cstdint>
@@ -24,6 +25,9 @@
 #include <vector>
 
 namespace luminumbra::body {
+
+inline constexpr std::string_view kRigManifestSchema = "luminumbra.body_rig.manifest.v2";
+inline constexpr uint32_t kRigManifestVersion = 2;
 
 struct RigError {
     std::string rule;
@@ -91,7 +95,8 @@ bool CompileRigCompanion(std::string_view authoredJson,
                          const std::vector<std::string>& jointPaths,
                          const std::vector<animation::Lms2Joint>& joints,
                          RigCompanion& out,
-                         RigError& error);
+                         RigError& error,
+                         std::vector<RootPathSourceEntry>* rootPaths = nullptr);
 
 // Parse and verify canonical companion bytes: strict fields, every invariant, derived values
 // recomputed and both digests recomputed.
@@ -110,17 +115,24 @@ struct RigGenerationFile {
     std::string sha256;
 };
 
+struct RigRootFile {
+    RootPathSourceEntry definition;
+    RigGenerationFile baked;
+};
+
 std::string BuildRigManifest(const RigGenerationFile& mesh,
                              const std::vector<RigGenerationFile>& clips,
                              const RigGenerationFile& companionFile,
                              const RigCompanion& companion,
                              std::string_view sourceSha256,
-                             std::string_view rigSourceSha256);
+                             std::string_view rigSourceSha256,
+                             const std::vector<RigRootFile>& rootPaths = {});
 
 struct RigGeneration {
     RigCompanion companion;
     animation::SkinnedMeshAsset mesh;
     size_t clipCount = 0;
+    std::vector<BakedRootPath> rootPaths;
 };
 
 // Reload a complete generation: every listed file must match its digest and bytes, the mesh and

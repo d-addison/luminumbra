@@ -222,7 +222,7 @@ TEST(WaterCursorHash, SavedMetadataAndLoadedChunksReproduceTheSameHash) {
     ASSERT_TRUE(service.save_metadata(
         nlohmann::json{{"container_version", P::WorldSaveService::kContainerVersion},
                        {"terrainGenerationRevision", 1},
-                       {"authorityRulesRevision", 20},
+                       {"authorityRulesRevision", 21},
                        {"waterSimCursor", cursor}}
             .dump(),
         save,
