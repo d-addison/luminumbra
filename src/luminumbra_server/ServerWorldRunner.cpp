@@ -1266,7 +1266,10 @@ Persistence::WorldStreamingStateSubHashes ServerWorldRunner::ComputeWorldSubHash
             Persistence::AuthorityCaptureStatus::MissingCursor);
     }
     const std::string entities_snapshot =
-        Ecs::SerializeEntityRegistrySnapshotJson(World::BuildAvatarEntitySnapshot(m_avatars));
+        World::BuildSessionEntityProjection(m_avatars,
+                                            m_session->BodyRoster(),
+                                            m_session->LastBodyStep(),
+                                            Replay::BodyBootOf(*m_session));
     const auto result = m_session->CaptureAuthorityHashes(
         entities_snapshot, Persistence::AuthorityCaptureParts::SubHashes);
     if (!result.capture) {
@@ -1282,7 +1285,10 @@ void ServerWorldRunner::ComputeWorldHashAndSubHashes(
             Persistence::AuthorityCaptureStatus::MissingCursor);
     }
     const std::string entities_snapshot =
-        Ecs::SerializeEntityRegistrySnapshotJson(World::BuildAvatarEntitySnapshot(m_avatars));
+        World::BuildSessionEntityProjection(m_avatars,
+                                            m_session->BodyRoster(),
+                                            m_session->LastBodyStep(),
+                                            Replay::BodyBootOf(*m_session));
     const auto result = m_session->CaptureAuthorityHashes(entities_snapshot);
     if (!result.capture) {
         throw Persistence::AuthorityCaptureRefused(result.status);

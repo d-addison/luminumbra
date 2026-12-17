@@ -18,10 +18,8 @@ namespace {
 // is (boot parameters + per-tick inputs + 30-tick world_hash checkpoints).
 // Replay reboots from the header, feeds the recorded inputs, and verifies the
 // live hashes against the recorded checkpoints -- the first mismatch localizes a
-// desync to a tick + a sub-hash section (the  localization). The headless
-// smoke has NO player inputs today, so the per-tick input set is empty; the
-// format carries it anyway for  (lockstep transport, which consumes this
-// stream as its desync dump format).
+// desync to a tick and sub-hash. The ordinary headless mode keeps its empty
+// records. Only the explicit body fixture selects the consumed input family.
 //
 // Determinism: recording must NOT perturb the simulation. The ReplayWriter
 // buffers all records in memory and flushes to disk only at Finalize, so no
@@ -32,7 +30,8 @@ namespace {
 // hash revision: was 2fa007951a21e140 before the `wind` sub-hash slot landed).
 // ---------------------------------------------------------------------------
 
-constexpr std::uint64_t kCheckpointIntervalTicks = 30; // one second at 30 Hz
+constexpr auto kCheckpointIntervalTicks =
+    Luminumbra::Replay::kBodyCheckpointInterval; // one second at 30 Hz
 
 const char* ReplayRefusalMessage(Luminumbra::Replay::ConfigurationRefusal reason) {
     if (reason == Luminumbra::Replay::ConfigurationRefusal::SimulationContentIdentityMismatch)
@@ -82,9 +81,36 @@ std::optional<std::string> CaptureWorldHash(std::uint64_t tick,
     }
 }
 
+// This adapter is also used during playback. The step may retry, but only
+// the original sealed inputs are presented again.
+bool AdvanceReplayTick(Luminumbra::Server::ServerWorldRunner& runner,
+                       Luminumbra::Replay::BodyTickRecord* input,
+                       Luminumbra::Server::ServerTickReport& report) {
+    const auto run = [&] {
+        report = runner.RunFixedTicks(1);
+        return report.ticks_executed == 1 && !report.region_fault;
+    };
+    if (!input) {
+        run();
+        return true;
+    }
+    std::string error;
+    if (Luminumbra::Replay::ConsumeBodyTick(*runner.Session(), *input, run, error) ==
+        Luminumbra::Replay::BodyTickStatus::Refused) {
+        LUMINUMBRA_CORE_ERROR("replay: refused tick {} at {}", input->tick, error);
+        return false;
+    }
+    return true;
+}
+
+void WriteBodyInput(Luminumbra::Replay::ReplayWriter& writer,
+                    const Luminumbra::Replay::BodyTickRecord& consumed) {
+    writer.RecordInput(consumed.tick, Luminumbra::Replay::EncodeBodyTick(consumed));
+}
+
 } // namespace
 
-int RunRecord(const ServerCliOptions& options) {
+int RunRecord(const ServerCliOptions& options, const Luminumbra::Replay::BodyRecording* bodies) {
     LUMINUMBRA_CORE_INFO("Headless server RECORD (LREC1): preset={} seed={} ticks={} -> {}",
                          options.preset,
                          options.seed,
@@ -121,6 +147,21 @@ int RunRecord(const ServerCliOptions& options) {
     config.world_name = "Replay Record";
     config.autosave_interval_ticks = 0; // no autosave noise during recording
 
+    std::optional<Luminumbra::Replay::BodyReplayBoot> body_boot;
+    if (bodies) {
+        if (options.weather_schedule || !options.ticks || options.seed.empty() || !bodies->input ||
+            bodies->roster.size() > Luminumbra::Replay::kBodyReplayOwners ||
+            options.ticks > Luminumbra::Replay::ReplayReadLimits{}.field_bytes /
+                                (Luminumbra::Replay::kMaxBodyTickBytes + 1024))
+            return 1;
+        const auto base = Luminumbra::Server::ServerWorldRunner::DescribeReplayBoot(config);
+        body_boot =
+            Luminumbra::Replay::MakeBodyReplayBoot(base.authority_rules_revision, bodies->roster);
+        if (Luminumbra::Replay::EncodeBodyBoot(*body_boot).empty() ||
+            base.avatar_count > Luminumbra::Replay::kBodyReplayOwners - bodies->roster.size())
+            return 1;
+    }
+
     Luminumbra::Server::ThrowawaySaveDirGuard save_cleanup;
     const bool owner_continuation = !config.weather_schedule;
     Luminumbra::Server::ServerWorldRunner runner(std::move(config),
@@ -131,6 +172,10 @@ int RunRecord(const ServerCliOptions& options) {
     }
     save_cleanup.Arm(runner.Session()->GetWorldSaveDir());
 
+    if (bodies &&
+        (!body_boot.has_value() || !Luminumbra::Replay::InstallBodyReplay(
+                                       *runner.Session(), *body_boot, bodies->reverse_storage)))
+        return 1;
     auto header = runner.CaptureReplayHeader();
     const auto start_hash = CaptureWorldHash(0, runner);
     if (!start_hash) {
@@ -144,17 +189,18 @@ int RunRecord(const ServerCliOptions& options) {
         return 1;
     }
 
-    // Tick-by-tick: record the (empty today) per-tick input set, then capture a
-    // checkpoint every kCheckpointIntervalTicks ticks. Stepping one tick at a
-    // time keeps the recorder's hash-capture aligned to the same settled state
-    // the smoke's after-the-fact ComputeWorldHash observes.
-    const std::vector<std::uint8_t> empty_inputs; // no player inputs in headless
+    std::optional<Luminumbra::Replay::BodyTickRecord> sealed;
+    const std::vector<std::uint8_t> empty_inputs;
     std::uint64_t executed = 0;
     // At most one retry per requested input, across the whole run.
     const std::uint64_t max_preparation_retries = options.ticks;
     std::uint64_t preparation_retries = 0;
     while (executed < options.ticks) {
-        const auto step = runner.RunFixedTicks(1);
+        if (bodies && !sealed)
+            sealed = bodies->input(executed + 1);
+        Luminumbra::Server::ServerTickReport step;
+        if (!AdvanceReplayTick(runner, sealed ? &*sealed : nullptr, step))
+            return 1;
         executed += step.ticks_executed;
         if (step.region_fault) {
             LUMINUMBRA_CORE_ERROR(
@@ -174,7 +220,12 @@ int RunRecord(const ServerCliOptions& options) {
             return 1;
         }
         // Publish this input once, only after the simulation consumed its tick.
-        writer.RecordInput(executed, empty_inputs);
+        if (sealed) {
+            WriteBodyInput(writer, *sealed);
+            sealed.reset();
+        } else {
+            writer.RecordInput(executed, empty_inputs);
+        }
         if (runner.Session()->ActiveRegionsEnabled())
             schedule_trace.emplace_back(executed, runner.Session()->GetRegionSchedule().digest);
         if ((executed % kCheckpointIntervalTicks) == 0) {
@@ -229,6 +280,10 @@ int RunRecord(const ServerCliOptions& options) {
     return 0;
 }
 
+int RunRecord(const ServerCliOptions& options) {
+    return RunRecord(options, nullptr);
+}
+
 int RunReplay(const ServerCliOptions& options) {
     LUMINUMBRA_CORE_INFO("Headless server REPLAY (LREC1): {}", options.replay_path);
 
@@ -281,6 +336,7 @@ int RunReplay(const ServerCliOptions& options) {
                               engine_now);
         return 1;
     }
+    const bool body_replay = header.version == Luminumbra::Replay::kLrec1BodyVersion;
     if (contents->inputs.size() != contents->tick_count) {
         LUMINUMBRA_CORE_ERROR("replay: expected exactly one empty input per tick");
         return 1;
@@ -289,6 +345,11 @@ int RunReplay(const ServerCliOptions& options) {
     // Validate once in O(inputs); the empty-input tick path needs no lookup.
     std::uint64_t admitted_inputs = 0;
     for (const auto& input : contents->inputs) {
+        if (body_replay) {
+            // ReadReplay validated every grant, gap and decision against the pinned roster.
+            ++admitted_inputs;
+            continue;
+        }
         if (input.tick != admitted_inputs + 1 || !input.inputs.empty()) {
             LUMINUMBRA_CORE_ERROR("replay: unsupported input at tick {}: expected empty tick {}",
                                   input.tick,
@@ -314,11 +375,41 @@ int RunReplay(const ServerCliOptions& options) {
         return 1;
     }
     Luminumbra::Replay::ConfigurationRefusal refusal{};
-    auto config = ReplayRunnerConfigFrom(options, header, &refusal);
+    // The shared runner resolver owns the frozen v1 world fields. Its exact
+    // comparison still applies after independent admission of the v2 extension.
+    auto world_header = header;
+    const auto* bodies = header.BodyBoot();
+    if (body_replay) {
+        if (!bodies || !world_header.authority_boot.has_value())
+            return 1;
+        world_header.version = Luminumbra::Replay::kLrec1BootVersion;
+        world_header.authority_boot->bodies.reset();
+    }
+    auto config = ReplayRunnerConfigFrom(options, world_header, &refusal);
     if (!config) {
         LUMINUMBRA_CORE_ERROR("replay: {}", ReplayRefusalMessage(refusal));
         return 1;
     }
+    Luminumbra::Replay::RegionScheduleTrace schedule_trace;
+    const auto admit_trace = [&](bool enabled) {
+        if (enabled) {
+            std::string error;
+            if (!Luminumbra::Replay::ReadRegionScheduleTrace(
+                    options.replay_path, contents->tick_count, schedule_trace, error)) {
+                LUMINUMBRA_CORE_ERROR("replay: {}", error);
+                return false;
+            }
+        } else if (fs::exists(options.replay_path + ".regions.json")) {
+            LUMINUMBRA_CORE_ERROR(
+                "replay: incompatible configuration: region trace requires sim.active_regions");
+            return false;
+        }
+        return true;
+    };
+    constexpr auto regions = static_cast<std::size_t>(luminumbra::core::SysKey::SimActiveRegions);
+    if (body_replay && (!header.authority_boot.has_value() ||
+                        !admit_trace(header.authority_boot->system_gates[regions] != 0)))
+        return 1;
     Luminumbra::Server::ThrowawaySaveDirGuard save_cleanup;
     Luminumbra::Server::ServerWorldRunner runner(
         std::move(*config), {.owner_continuation = header.authority_boot.has_value()});
@@ -329,6 +420,9 @@ int RunReplay(const ServerCliOptions& options) {
     }
     save_cleanup.Arm(runner.Session()->GetWorldSaveDir());
 
+    if (bodies && !Luminumbra::Replay::InstallBodyReplay(*runner.Session(), *bodies))
+        return 1;
+
     if (!Luminumbra::Replay::ConfigurationMatches(header,
                                                   runner.Session()->SystemConfigIdentity(),
                                                   runner.Session()->PresetContentHash(),
@@ -337,19 +431,10 @@ int RunReplay(const ServerCliOptions& options) {
         return 1;
     }
 
-    Luminumbra::Replay::RegionScheduleTrace schedule_trace;
-    if (runner.Session()->ActiveRegionsEnabled()) {
-        std::string error;
-        if (!Luminumbra::Replay::ReadRegionScheduleTrace(
-                options.replay_path, contents->tick_count, schedule_trace, error)) {
-            LUMINUMBRA_CORE_ERROR("replay: {}", error);
-            return 1;
-        }
-    } else if (fs::exists(options.replay_path + ".regions.json")) {
-        LUMINUMBRA_CORE_ERROR(
-            "replay: incompatible configuration: region trace requires sim.active_regions");
+    if (!body_replay && !admit_trace(runner.Session()->ActiveRegionsEnabled()))
         return 1;
-    }
+    if (body_replay && runner.CaptureReplayHeader().authority_boot != header.authority_boot)
+        return 1;
 
     pair_guard.reset(); // Both inputs are owned before releasing publication.
 
@@ -366,6 +451,8 @@ int RunReplay(const ServerCliOptions& options) {
     bool diverged = false;
     std::uint64_t divergence_tick = 0;
     std::string divergence_section;
+    std::optional<Luminumbra::Replay::CheckpointRecord> observed;
+    std::optional<Luminumbra::Replay::BodySourceTick> ai_mismatch;
     std::string expected_hash;
     std::string actual_hash;
     std::uint64_t checkpoints_verified = 0;
@@ -395,8 +482,13 @@ int RunReplay(const ServerCliOptions& options) {
 
     while (!diverged && executed < contents->tick_count) {
         const std::uint64_t next_tick = executed + 1;
-        // Every input was admitted before boot; all are empty no-ops.
-        const auto step = runner.RunFixedTicks(1);
+        Luminumbra::Replay::BodyTickRecord body_input;
+        const auto& input = contents->inputs[static_cast<std::size_t>(executed)];
+        if (body_replay && !Luminumbra::Replay::DecodeBodyTick(input.inputs, body_input))
+            return 1;
+        Luminumbra::Server::ServerTickReport step;
+        if (!AdvanceReplayTick(runner, body_replay ? &body_input : nullptr, step))
+            return 1;
         executed += step.ticks_executed;
         if (step.region_fault) {
             LUMINUMBRA_CORE_ERROR("replay: region scheduler fault at tick {}: {}",
@@ -415,6 +507,30 @@ int RunReplay(const ServerCliOptions& options) {
             LUMINUMBRA_CORE_ERROR("replay: tick {} did not advance", next_tick);
             runner.Shutdown();
             return 1;
+        }
+
+        if (body_replay && Luminumbra::Replay::EncodeBodyTick(body_input) != input.inputs) {
+            Luminumbra::Replay::BodyTickRecord expected;
+            if (!Luminumbra::Replay::DecodeBodyTick(input.inputs, expected))
+                return 1;
+            diverged = true;
+            divergence_tick = executed;
+            divergence_section = "body_input";
+            for (std::size_t i = 0; i < expected.sources.size(); ++i) {
+                const auto& source = expected.sources[i];
+                if (source.ai_digest != body_input.sources[i].ai_digest) {
+                    divergence_section = "ai_digest";
+                    ai_mismatch = source;
+                    expected_hash = std::to_string(source.ai_digest);
+                    actual_hash = std::to_string(body_input.sources[i].ai_digest);
+                    LUMINUMBRA_CORE_ERROR("replay: AI mismatch at tick {} source {} body {}",
+                                          executed,
+                                          source.source,
+                                          source.key.id);
+                    break;
+                }
+            }
+            break;
         }
 
         if (runner.Session()->ActiveRegionsEnabled() &&
@@ -450,6 +566,8 @@ int RunReplay(const ServerCliOptions& options) {
                 live->water != recorded->water || live->entities != recorded->entities) {
                 diverged = true;
                 divergence_tick = executed;
+                if (body_replay)
+                    observed = *live;
                 expected_hash = recorded->world_hash;
                 actual_hash = live->world_hash;
                 if (live->terrain != recorded->terrain) {
@@ -505,13 +623,24 @@ int RunReplay(const ServerCliOptions& options) {
             {"checkpoints_verified_before_divergence", checkpoints_verified},
             {"tick_count", contents->tick_count},
         };
-        if (recorded != nullptr) {
+        if (ai_mismatch) {
+            artifact["source"] = ai_mismatch->source;
+            artifact["body"] = {{"kind", static_cast<unsigned>(ai_mismatch->key.kind)},
+                                {"id", ai_mismatch->key.id},
+                                {"generation", ai_mismatch->key.generation}};
+            artifact["ai_digest"] = {{"expected", expected_hash}, {"actual", actual_hash}};
+        } else if (recorded != nullptr) {
             artifact["sections"] = {
                 {"world_hash", {{"expected", recorded->world_hash}, {"actual", actual_hash}}},
                 {"terrain", {{"expected", recorded->terrain}}},
                 {"water", {{"expected", recorded->water}}},
                 {"entities", {{"expected", recorded->entities}}},
             };
+            if (observed) {
+                artifact["sections"]["terrain"]["actual"] = observed->terrain;
+                artifact["sections"]["water"]["actual"] = observed->water;
+                artifact["sections"]["entities"]["actual"] = observed->entities;
+            }
         }
         if (!options.artifact_path.empty()) {
             const fs::path artifact_path(options.artifact_path);
