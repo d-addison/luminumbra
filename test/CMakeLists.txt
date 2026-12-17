@@ -710,6 +710,8 @@ luminumbra_configure_first_party_target(physical_material_test)
 add_test(NAME PhysicalMaterial COMMAND physical_material_test)
 add_test(NAME BlenderExportParityPython COMMAND "${Python3_EXECUTABLE}" -B
     ${CMAKE_SOURCE_DIR}/tools/blender/test_check_export_parity.py)
+add_test(NAME BlenderQualifyExportsPython COMMAND "${Python3_EXECUTABLE}" -B
+    "${CMAKE_SOURCE_DIR}/tools/blender/test_qualify_exports.py" --processor "$<TARGET_FILE:asset_processor>")
 
 # Discover kits from the reviewed catalog at test time. Keep acquisition out
 # of configure, the default build and the game startup path.

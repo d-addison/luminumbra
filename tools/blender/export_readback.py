@@ -117,8 +117,8 @@ def readback(path: Path, data: bytes) -> tuple[dict, dict]:
         first = validator.findings[0]
         raise GlbError(f"{first['rule_id']}: {first['message']}")
     nodes, sockets, frames, parents = _nodes(document)
-    materials = document.get("materials", [])
-    bindings = {"sockets": frames, "materials": []}
+    summary, materials = mesh_summary(validator)
+    bindings = {"sockets": frames, "materials": materials}
     if document.get("skins"):
         skin = document["skins"][0]
         inverse = skin.get("inverseBindMatrices")
@@ -128,19 +128,27 @@ def readback(path: Path, data: bytes) -> tuple[dict, dict]:
             "inverse_bind_sha256": (digest(canonical(validator.read_accessor(inverse)))
                                     if inverse is not None else None),
         }
+    return {"nodes": nodes, "sockets": sockets, **summary}, bindings
+
+
+def mesh_summary(validator: Validator, *, instances=None) -> tuple[dict, list]:
+    """Decode shared receipt fields independently of the transform convention."""
+    document = validator.document
+    materials = document.get("materials", [])
+    bindings = []
     triangles = 0
-    for _, _, primitive in validator.mesh_primitives:
+    for mesh, _, primitive in validator.mesh_primitives:
         material = None
         if "material" in primitive:
             material = materials[_index(primitive["material"], materials, "material")]["name"]
-        bindings["materials"].append(material)
+        bindings.append(material)
         count = len(validator.read_accessor(primitive["indices"]))
         if count == 0 or count % 3:
             raise GlbError("expected a positive multiple of three indices")
-        triangles += count // 3
+        triangles += (count // 3) * (1 if instances is None else instances[mesh])
     names = [m["name"] for m in materials]
-    if set(names) != set(bindings["materials"]) - {None}:
+    if set(names) != set(bindings) - {None}:
         raise GlbError("materials: unbound material")
     clips = [_clip(validator, animation) for animation in document.get("animations", [])]
-    return {"nodes": nodes, "sockets": sockets, "materials": names,
-            "triangles": triangles, "skin": _skin(validator), "clips": clips or None}, bindings
+    return {"materials": names, "triangles": triangles,
+            "skin": _skin(validator), "clips": clips or None}, bindings

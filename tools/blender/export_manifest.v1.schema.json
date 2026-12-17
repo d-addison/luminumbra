@@ -1,0 +1,31 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "luminumbra.export_manifest.v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "runs"],
+  "properties": {
+    "schema": {"const": "luminumbra.export_manifest.v1"},
+    "runs": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["build_hash", "inputs", "outputs", "launcher_exit_code", "validate_glb_exit_code"],
+        "properties": {
+          "build_hash": {"type": "string", "pattern": "^.*\\S.*$"},
+          "inputs": {"$ref": "#/$defs/hashes"},
+          "outputs": {"$ref": "#/$defs/hashes"},
+          "launcher_exit_code": {"type": "integer"},
+          "validate_glb_exit_code": {"type": "integer"}
+        }
+      }
+    }
+  },
+  "$defs": {
+    "hashes": {
+      "type": "object",
+      "additionalProperties": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+    }
+  }
+}
