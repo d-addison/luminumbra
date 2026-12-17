@@ -2,7 +2,7 @@
 
 #include "../RenderContext.h"
 
-#include <glad/glad.h>
+#include "../rhi/PlantDraw.h"
 
 #include <cstdint>
 #include <filesystem>
@@ -45,13 +45,8 @@ class PlantProcgenPass {
 public:
     // One uploaded vertex (world-space pos + world-space normal + a bake flag in
     // uv.x: 0 = woody branch, 1 = leaf card). Matches the plant_procgen.vert
-    // attribute layout (locations 0/1/2).
-    struct Vertex {
-        glm::vec3 pos;
-        glm::vec3 normal;
-        glm::vec2 uv;
-        glm::vec3 color; // per-vertex albedo (genetic + seasonal leaf color / bark brown)
-    };
+    // attribute layout (locations 0/1/2/3).
+    using Vertex = Rhi::PlantVertex;
 
     PlantProcgenPass();
     ~PlantProcgenPass();
@@ -75,10 +70,10 @@ public:
         return m_enabled;
     }
     std::uint64_t signature() const {
-        return m_signature;
+        return m_draw.signature();
     }
     std::size_t index_count() const {
-        return m_index_count;
+        return m_draw.index_count();
     }
 
     // Draws the combined plant mesh into the currently-bound G-buffer FBO. The
@@ -88,14 +83,7 @@ public:
 
 private:
     std::unique_ptr<Shader> m_shader;
-    GLuint m_vao = 0;
-    GLuint m_vbo = 0;
-    GLuint m_ebo = 0;
-    GLsizei m_vbo_capacity_bytes = 0; // current VBO allocation
-    GLsizei m_ebo_capacity_bytes = 0; // current EBO allocation
-    std::size_t m_index_count = 0;
-    std::uint64_t m_signature = 0;
-    bool m_has_geometry = false;
+    Rhi::PlantDraw m_draw;
     bool m_enabled = false;
 };
 

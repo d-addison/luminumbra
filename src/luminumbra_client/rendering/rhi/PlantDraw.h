@@ -1,0 +1,47 @@
+#pragma once
+
+#include "SceneDraw.h"
+
+#include <memory>
+#include <optional>
+
+namespace Luminumbra::Rendering {
+struct RenderContext;
+class GBufferDiagnosticAttachment;
+
+namespace Rhi {
+
+struct PlantVertex {
+    Vec3 pos;
+    Vec3 normal;
+    Vec2 uv; // x selects a rigid branch or a swaying leaf
+    Vec3 color;
+};
+
+// The two stores retain their high-water capacities across replacements.
+// Only the current upload can supply a draw range.
+class PlantDraw {
+public:
+    PlantDraw();
+    ~PlantDraw();
+    void init_buffers();
+    void destroy_buffers();
+    void set_plants(std::span<const PlantVertex>, std::span<const u32>, u64 signature);
+    u64 signature() const {
+        return signature_;
+    }
+    u32 index_count() const {
+        return count_;
+    }
+    std::optional<SceneDraw>
+    prepare(const RenderContext&, ProgramHandle, std::optional<GBufferDiagnosticAttachment>&);
+
+private:
+    struct Storage;
+    std::unique_ptr<Storage> storage_;
+    u64 signature_ = 0;
+    u32 count_ = 0;
+};
+
+} // namespace Rhi
+} // namespace Luminumbra::Rendering
