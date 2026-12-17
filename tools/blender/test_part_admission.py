@@ -69,7 +69,8 @@ class PartAdmission(unittest.TestCase):
             output = source.with_suffix(".lmorph" if profile == "morph" else ".lmesh")
             write_glb(source, *fixture)
             result = subprocess.run([sys.executable, "-B", str(HERE / "validate_glb.py"),
-                                     "--profile", profile, str(source)], capture_output=True, text=True)
+                                     "--profile", profile, str(source)], capture_output=True, text=True,
+                                    encoding="utf-8")
             self.assertTrue(result.stdout, result.stderr)
             report = json.loads(result.stdout)
             expected = int(rule is not None)
@@ -77,7 +78,7 @@ class PartAdmission(unittest.TestCase):
                 command = [PROCESSOR, source, output]
                 if profile != "ordinary":
                     command.append("--kit")
-                native = subprocess.run(command, capture_output=True, text=True)
+                native = subprocess.run(command, capture_output=True, text=True, encoding="utf-8")
                 self.assertEqual((result.returncode, native.returncode), (expected, expected),
                                  (report["findings"], native.stderr))
                 self.assertEqual(output.exists(), rule is None)
