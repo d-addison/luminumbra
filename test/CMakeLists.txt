@@ -487,6 +487,7 @@ add_executable(common_tests
     # Body sweeps and supported motion on analytic courses.
     physics/BodySweepCourse_test.cpp
     physics/BipedFeelOracle_test.cpp
+    physics/HeldObjectCustody_test.cpp
     # One owner per tick: the shared body step pipeline.
     common/BodyTickOwnership_test.cpp
     ai/BodySourceEquivalence_test.cpp

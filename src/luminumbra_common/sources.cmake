@@ -75,6 +75,9 @@ set(COMMON_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/body/BodyPosture.cpp
     ${CMAKE_CURRENT_LIST_DIR}/ai/CreatureBodyIntent.cpp
     ${CMAKE_CURRENT_LIST_DIR}/body/BodyNavigation.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/body/BodyHands.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/game/BodyCustody.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/body/HeldMotion.cpp
 
     # Read-only content overlays
     ${CMAKE_CURRENT_LIST_DIR}/vfs/ContentVfs.cpp

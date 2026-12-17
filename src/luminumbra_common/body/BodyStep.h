@@ -140,6 +140,9 @@ struct StepHooks {
     std::function<SweepFault(
         const DecideInput&, BodyState&, SweepShapeSet&, const CandidateSet&, WorkBudget&)>
         posture;
+    // After every body's sweep and posture, before the end pose is sampled.
+    // Resolve attachment changes against the roster's settled transforms.
+    std::function<SweepFault(BodyState&, SweepShapeSet&)> attachments;
 };
 
 struct BodyPublication {
