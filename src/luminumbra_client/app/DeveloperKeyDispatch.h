@@ -11,12 +11,14 @@ inline KeyRoute DispatchDeveloperKey(Debug::DeveloperConsole* console,
                                      int key,
                                      int action,
                                      int mods,
-                                     unsigned scope) {
+                                     unsigned scope,
+                                     bool window_shortcut = false) {
     const Debug::KeyChord chord{key, mods & 15};
     const auto shortcut = console ? console->Bindings().Match(chord, action, scope) : std::nullopt;
     const bool toggle = console && console->Bindings().Get("console.toggle") == chord;
-    const auto route =
-        router ? router->Key(key, action, toggle, shortcut.has_value()) : KeyRoute::Gameplay;
+    const auto route = router
+                           ? router->Key(key, action, toggle, shortcut.has_value(), window_shortcut)
+                           : KeyRoute::Gameplay;
     if (route == KeyRoute::DeveloperShortcut && shortcut && console)
         console->InvokeAction(*shortcut);
     return route;
