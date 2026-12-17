@@ -1,9 +1,9 @@
 # Placeable prop containers {#prop-containers}
 
 Containers give placeable props (chests, jars, baskets, racks, crates) an item
-store. The engine stays generic: it knows item ids, integer counts, per-item mass
-in grams and volume in millilitres, and tags. Game items arrive through an
-`ItemTraitsTable` the game fills. Tests use synthetic items only.
+store. The engine knows item ids, integer counts, per-item mass in grams,
+volume in millilitres and tags. The game builds the engine's `ItemTraitsTable`
+when it loads the item catalogue.
 
 The runtime is opt-in. A world with zero container components does no work,
 writes no save member, adds no authority hash bytes and sends no replication
@@ -13,7 +13,7 @@ bytes. Hashes without containers stay byte-identical to the legacy goldens.
 
 | Concept | Where | Use here |
 | --- | --- | --- |
-| Item catalogue | `src/luminumbra_common/game/ItemCatalogue.h` and `data/common/items/items.json` | One item (`farming-seed`), hyphenated ids, no mass or volume. Not reused; see the open question below. |
+| Item catalogue | `src/luminumbra_common/game/ItemCatalogue.h` and `data/common/items/items.json` | Defines the stored items and their physical traits. |
 | Ground objects | `src/luminumbra_common/world/GroundObjectStore.h` | Persistent loose objects. Orthogonal to stored stacks. |
 | Seed inventory | `FarmingSystem.h`, dormant | Not a general inventory. |
 | Carry mass | the [body controller design](plans/body-controller.md) | The carried `ItemStore` sums into the same mass total. |
@@ -21,6 +21,27 @@ bytes. Hashes without containers stay byte-identical to the legacy goldens.
 
 No generic container or inventory model existed, so this slice adds a small one
 under `src/luminumbra_common/containers/`.
+
+## Catalogue items {#prop-containers-items}
+
+Each catalogue entry requires `mass_g` and `volume_ml` as unsigned 32-bit
+integers per unit. A `farming-seed` weighs 1 g and occupies 1 mL. Items have
+no tags and use `kMaxStackCount` as the per-slot ceiling. The container's
+mass and volume limits still apply to the whole store.
+
+Use `ItemDefinition::container_id` for stacks. For names starting with a
+letter, the game replaces each hyphen with an underscore, so `farming-seed`
+becomes `farming_seed`. Names starting with a digit use `item__` followed by
+the decimal item type. This fits even for 64-byte names. Catalogue names
+forbid underscores and adjacent hyphens, so replacing hyphens can never
+produce the reserved double underscore. The catalogue already requires
+unique item types. The engine checks every derived id for syntax and
+uniqueness before the new catalogue replaces the old one.
+
+The original name still determines the saved item type. For example,
+`farming-seed` retains type `516719959`. To use the same traits for operations
+and save loading, populate `ContainerTables::items` from
+`ItemCatalogue::ContainerTraits()` before installing the tables on the session.
 
 ## Kit data {#prop-containers-kit}
 
@@ -173,12 +194,8 @@ left unchanged.
 - Articulation drives the `articulation` node from `LidState` and the settle
   ticks.
 - Audio and effects bind the cue event names and fallbacks.
-- The game feeds the `ItemTraitsTable`.
 
 ## Open decisions {#prop-containers-open}
 
-- `ItemCatalogue` uses hyphenated ids and has no mass or volume. Merge it with
-  the traits table, or keep the table as a separate engine-side view of game
-  items.
 - Lock codes are a plain `u64` compared by equality. Keys, picks and lock
   strength are game rules layered on top.

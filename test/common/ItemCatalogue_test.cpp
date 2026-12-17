@@ -1,4 +1,5 @@
 #include "../support/UniqueTempPath.h"
+#include "luminumbra_common/containers/ContainerPersistence.h"
 #include "luminumbra_common/core/FilesystemPath.h"
 #include "luminumbra_common/game/ItemCatalogue.h"
 #include "luminumbra_common/persistence/SavedInputLimits.h"
@@ -7,20 +8,46 @@
 #include <fstream>
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
+#include <set>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace {
+namespace C = Luminumbra::Containers;
 using luminumbra::game::ItemCatalogue;
 using luminumbra::game::ItemTypeId;
 using Json = nlohmann::json;
+Json CatalogueItem(std::string_view id) {
+    return {{"id", id}, {"despawn_after", 900}, {"payload", 0}, {"mass_g", 7}, {"volume_ml", 11}};
+}
 Json CatalogueDocument() {
-    return {
-        {"schema", ItemCatalogue::kSchema},
-        {"items", Json::array({{{"id", "farming-seed"}, {"despawn_after", 900}, {"payload", 0}}})}};
+    return {{"schema", ItemCatalogue::kSchema},
+            {"items", Json::array({CatalogueItem("farming-seed")})}};
 }
 std::string Bytes(const Json& document) {
     return document.dump() + "\n";
+}
+
+void CheckContainerTraits(const Json& rows, const ItemCatalogue& catalogue) {
+    const auto& table = catalogue.ContainerTraits();
+    EXPECT_EQ(table.size(), rows.size());
+    std::set<std::string> ids;
+    for (const auto& row : rows) {
+        const auto name = row.at("id").get<std::string>();
+        SCOPED_TRACE(name);
+        const auto* item = catalogue.FindByName(name);
+        ASSERT_NE(item, nullptr);
+        EXPECT_EQ(catalogue.FindByType(ItemTypeId(name)), item);
+        EXPECT_TRUE(C::IsValidId(item->container_id)) << item->container_id;
+        EXPECT_TRUE(ids.insert(item->container_id).second) << item->container_id;
+        const auto* traits = table.Find(item->container_id);
+        ASSERT_NE(traits, nullptr);
+        EXPECT_EQ(item->mass_g, row.at("mass_g").get<std::uint32_t>());
+        EXPECT_EQ(item->volume_ml, row.at("volume_ml").get<std::uint32_t>());
+        EXPECT_EQ(traits->mass_g, item->mass_g);
+        EXPECT_EQ(traits->volume_ml, item->volume_ml);
+    }
 }
 
 TEST(ItemCatalogueTest, PinnedTypeVectorsAndRealCollision) {
@@ -31,28 +58,109 @@ TEST(ItemCatalogueTest, PinnedTypeVectorsAndRealCollision) {
     EXPECT_EQ(ItemTypeId("liquid"), 1582148253u);
     EXPECT_EQ(ItemTypeId("fxdsatwp"), 0u);
 }
+TEST(ItemCatalogueTest, EveryShippedItemHasUniqueValidContainerTraits) {
+    const auto path =
+        Luminumbra::Filesystem::PathFromUtf8(LUMINUMBRA_SOURCE_ROOT) / ItemCatalogue::kRelativePath;
+    ItemCatalogue catalogue;
+    std::string error;
+    ASSERT_TRUE(ItemCatalogue::load(path, catalogue, error)) << error;
+    ASSERT_TRUE(catalogue.ValidateGameAdmission(error)) << error;
+    std::ifstream input(path, std::ios::binary);
+    const auto document = Json::parse(input);
+    CheckContainerTraits(document.at("items"), catalogue);
+}
+TEST(ItemCatalogueTest, ContainerIdsCoverDigitPrefixesHyphensAndMaximumLength) {
+    auto document = CatalogueDocument();
+    document["items"] = Json::array({CatalogueItem("0"),
+                                     CatalogueItem(std::string(64, '9')),
+                                     CatalogueItem("a-b-c"),
+                                     CatalogueItem("a-bc"),
+                                     CatalogueItem("ab-c"),
+                                     CatalogueItem("abc"),
+                                     CatalogueItem("item-" + std::to_string(ItemTypeId("0"))),
+                                     CatalogueItem(std::string(64, 'z'))});
+    document["items"][0]["mass_g"] = 2;
+    document["items"][1]["volume_ml"] = 3;
+    ItemCatalogue catalogue;
+    std::string error;
+    ASSERT_TRUE(ItemCatalogue::parse(Bytes(document), catalogue, error)) << error;
+    CheckContainerTraits(document.at("items"), catalogue);
+    EXPECT_NE(catalogue.ContainerTraits().Find("a_b_c"), nullptr);
+    EXPECT_NE(catalogue.ContainerTraits().Find("abc"), nullptr);
+    EXPECT_NE(catalogue.ContainerTraits().Find("item__" + std::to_string(ItemTypeId("0"))),
+              nullptr);
+}
+TEST(ItemCatalogueTest, SavedSeedTypePutsPersistsAndTakesAStack) {
+    ItemCatalogue catalogue;
+    std::string error;
+    ASSERT_TRUE(ItemCatalogue::load(Luminumbra::Filesystem::PathFromUtf8(LUMINUMBRA_SOURCE_ROOT) /
+                                        ItemCatalogue::kRelativePath,
+                                    catalogue,
+                                    error))
+        << error;
+    const auto* seed = catalogue.FindByType(516719959u);
+    ASSERT_NE(seed, nullptr);
+    EXPECT_EQ(seed->id, "farming-seed");
+    EXPECT_EQ(seed->container_id, "farming_seed");
+    EXPECT_EQ(catalogue.ContainerTraits().Find(seed->id), nullptr);
+
+    C::ContainerDefinition chest;
+    chest.id = "chest";
+    chest.max_mass_g = 2;
+    chest.max_volume_ml = 2;
+    C::ContainerTables tables;
+    tables.items = catalogue.ContainerTraits();
+    ASSERT_TRUE(tables.definitions.Add(chest, error)) << error;
+    const C::OpContext context{tables.items, tables.definitions};
+    auto bag = C::MakeStore(1, 10, 10);
+    bag.slots[0] = {seed->container_id, 3};
+    const C::Actor actor{0, 0, 0, &bag};
+    auto container = C::MakeContainer(chest);
+    ASSERT_TRUE(C::Open(context, 1, container, actor).ok());
+    ASSERT_TRUE(C::Put(context, 1, container, actor, 0, 2).ok());
+    EXPECT_EQ(C::StoreMassG(container.store, tables.items), 2u);
+    EXPECT_EQ(C::StoreVolumeMl(container.store, tables.items), 2u);
+    EXPECT_EQ(C::CheckPut(context, container, actor, 0, 1), C::Refusal::MassLimit);
+
+    const auto bytes = C::SerializeContainerSnapshot({{{1, container}}});
+    C::ContainerSnapshot loaded;
+    ASSERT_TRUE(C::LoadContainerSnapshot(bytes, tables.definitions, tables.items, loaded, error))
+        << error;
+    ASSERT_EQ(loaded.containers.size(), 1u);
+    auto& restored = loaded.containers.front().state;
+    EXPECT_TRUE(restored.SameState(container));
+    ASSERT_TRUE(C::Take(context, 1, restored, actor, 0, 2).ok());
+    EXPECT_EQ(bag.slots[0], (C::ItemStack{"farming_seed", 3}));
+}
 TEST(ItemCatalogueTest, FindByNameAndTypeAndUnsignedBoundaries) {
     ItemCatalogue catalogue;
     std::string error;
     auto document = CatalogueDocument();
     document["items"][0]["despawn_after"] = UINT32_MAX;
     document["items"][0]["payload"] = UINT32_MAX;
+    document["items"][0]["mass_g"] = UINT32_MAX;
+    document["items"][0]["volume_ml"] = UINT32_MAX;
     ASSERT_TRUE(ItemCatalogue::parse(Bytes(document), catalogue, error)) << error;
     const auto* seed = catalogue.FindByName("farming-seed");
     ASSERT_NE(seed, nullptr);
     EXPECT_EQ(catalogue.FindByType(516719959u), seed);
     EXPECT_EQ(seed->despawn_after, UINT32_MAX);
     EXPECT_EQ(seed->payload, UINT32_MAX);
+    EXPECT_EQ(seed->mass_g, UINT32_MAX);
+    EXPECT_EQ(seed->volume_ml, UINT32_MAX);
     EXPECT_EQ(catalogue.FindByName("Farming-seed"), nullptr);
     EXPECT_EQ(catalogue.FindByType(0), nullptr);
     EXPECT_FALSE(catalogue.ValidateGameAdmission(error));
     document["items"][0]["payload"] = 0;
     document["items"][0]["despawn_after"] = 0;
+    document["items"][0]["mass_g"] = 0;
+    document["items"][0]["volume_ml"] = 0;
     ASSERT_TRUE(ItemCatalogue::parse(Bytes(document), catalogue, error));
     EXPECT_TRUE(catalogue.ValidateGameAdmission(error));
     seed = catalogue.FindByName("farming-seed");
     ASSERT_NE(seed, nullptr);
     EXPECT_EQ(seed->despawn_after, 0u);
+    CheckContainerTraits(document.at("items"), catalogue);
 }
 TEST(ItemCatalogueTest, StrictRefusalsLeavePreviouslyParsedStateUnchanged) {
     ItemCatalogue catalogue;
@@ -70,13 +178,13 @@ TEST(ItemCatalogueTest, StrictRefusalsLeavePreviouslyParsedStateUnchanged) {
         "{\"schema\":\"luminumbra.game.items.v1\",\"schema\":\"luminumbra.game.items.v1\","
         "\"items\":[]}\n",
         "{\"schema\":\"luminumbra.game.items.v1\",\"items\":[{\"id\":\"a\",\"payload\":0,"
-        "\"payload\":0,\"despawn_after\":1}]}\n"};
+        "\"payload\":0,\"despawn_after\":1,\"mass_g\":7,\"volume_ml\":11}]}\n"};
     for (const char* key : {"schema", "items"}) {
         auto document = valid;
         document.erase(key);
         invalid.push_back(Bytes(document));
     }
-    for (const char* key : {"id", "payload", "despawn_after"}) {
+    for (const char* key : {"id", "payload", "despawn_after", "mass_g", "volume_ml"}) {
         auto document = valid;
         document["items"][0].erase(key);
         invalid.push_back(Bytes(document));
@@ -88,7 +196,7 @@ TEST(ItemCatalogueTest, StrictRefusalsLeavePreviouslyParsedStateUnchanged) {
                               Json(-1),
                               Json(nullptr),
                               Json(4294967296ull)}) {
-        for (const char* key : {"payload", "despawn_after"}) {
+        for (const char* key : {"payload", "despawn_after", "mass_g", "volume_ml"}) {
             auto document = valid;
             document["items"][0][key] = value;
             invalid.push_back(Bytes(document));
@@ -106,6 +214,10 @@ TEST(ItemCatalogueTest, StrictRefusalsLeavePreviouslyParsedStateUnchanged) {
         invalid.push_back(Bytes(document));
     }
     auto document = valid;
+    document["items"][0].erase("mass_g");
+    document["items"][0].erase("volume_ml");
+    invalid.push_back(Bytes(document));
+    document = valid;
     document["unknown"] = 1;
     invalid.push_back(Bytes(document));
     document = valid;
@@ -118,12 +230,12 @@ TEST(ItemCatalogueTest, StrictRefusalsLeavePreviouslyParsedStateUnchanged) {
     document["items"].push_back(document["items"][0]);
     invalid.push_back(Bytes(document));
     document = valid;
-    document["items"].push_back({{"id", "a"}, {"payload", 0}, {"despawn_after", 0}});
+    document["items"].push_back(CatalogueItem("a"));
     invalid.push_back(Bytes(document));
     document = valid;
     document["items"] = Json::array();
     for (const char* name : {"costarring", "liquid"})
-        document["items"].push_back({{"id", name}, {"payload", 0}, {"despawn_after", 0}});
+        document["items"].push_back(CatalogueItem(name));
     invalid.push_back(Bytes(document));
     auto decimal = Bytes(valid);
     decimal.replace(decimal.find("900"), 3, "900.0");
@@ -142,6 +254,7 @@ TEST(ItemCatalogueTest, StrictRefusalsLeavePreviouslyParsedStateUnchanged) {
         const auto* seed = catalogue.FindByType(516719959u);
         ASSERT_NE(seed, nullptr);
         EXPECT_EQ(seed->despawn_after, 900u);
+        CheckContainerTraits(valid.at("items"), catalogue);
     }
 }
 TEST(ItemCatalogueTest, OptionalRenderIsStrictAndRequiresReferenceResolution) {
@@ -201,12 +314,6 @@ TEST(ItemCatalogueTest, SharedJsonDepthLimitRefusesBeforeRecursiveSerialization)
     ASSERT_TRUE(ItemCatalogue::parse(Bytes(CatalogueDocument()), catalogue, error)) << error;
     EXPECT_TRUE(error.empty());
     EXPECT_TRUE(catalogue.ValidateGameAdmission(error));
-    ASSERT_TRUE(ItemCatalogue::load(Luminumbra::Filesystem::PathFromUtf8(LUMINUMBRA_SOURCE_ROOT) /
-                                        "data/common/items/items.json",
-                                    catalogue,
-                                    error))
-        << error;
-    EXPECT_TRUE(catalogue.ValidateGameAdmission(error));
 }
 TEST(ItemCatalogueTest, EntryLimitAndRequiredSeedAdmission) {
     ItemCatalogue catalogue;
@@ -218,13 +325,11 @@ TEST(ItemCatalogueTest, EntryLimitAndRequiredSeedAdmission) {
     for (std::size_t i = 0; i < ItemCatalogue::kMaxItems; ++i) {
         const auto digits = std::to_string(i);
         document["items"].push_back(
-            {{"id", "entry-" + std::string(4 - digits.size(), '0') + digits},
-             {"payload", 0},
-             {"despawn_after", 0}});
+            CatalogueItem("entry-" + std::string(4 - digits.size(), '0') + digits));
     }
     ASSERT_TRUE(ItemCatalogue::parse(Bytes(document), catalogue, error)) << error;
     EXPECT_NE(catalogue.FindByName("entry-4095"), nullptr);
-    document["items"].push_back({{"id", "entry-4096"}, {"payload", 0}, {"despawn_after", 0}});
+    document["items"].push_back(CatalogueItem("entry-4096"));
     EXPECT_FALSE(ItemCatalogue::parse(Bytes(document), catalogue, error));
     EXPECT_NE(error.find("limit"), std::string::npos);
 }
