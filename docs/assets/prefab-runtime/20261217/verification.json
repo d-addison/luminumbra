@@ -1,0 +1,97 @@
+{
+  "execution_date": "2026-12-17",
+  "scope": "Headless static mesh placement and embedded MASK textures on Linux x86_64, Debug.",
+  "history": {
+    "integrated_commit": "69b47812f64cf49ee8dd99aecf47c32a104876a8",
+    "integrated_tree": "a7a522d93b0e9a46185e765ea693373c12c6d91e",
+    "native_source_commit": "008d6fda18a853e7726a8864a99dce020deac88c",
+    "evidence": "The integration commit records 337 selected native regression cases and independent reviews. Those results apply to the earlier work."
+  },
+  "source": {
+    "base_commit": "fb082706a6241d2008d08aa6ec1faab0b6ba6945",
+    "base_tree": "d243fe764cf0ace235aef044724fcf982b11760c",
+    "source_dirty": true,
+    "qualification_tree": "d83e444e2b8452c8a75ef440ad76e6a229f0ef1e",
+    "tree_scope": "Git tree computed from the base with the listed tools and test files replaced. Documentation is excluded from the overlay.",
+    "changed_file_sha256": {
+      "test/authoring/installed_prefab_runtime.py": "9cc9330332e32f5e42eae8b07bf274839498baec9ac1281c981f1a71568221ec",
+      "test/tools/alpha_cutoff_qualification_test.cpp": "112d1b4d94e6d3d622d96c40b49778afc9d33a8de8d8615c799a4133ed4a0e84",
+      "test/tools/asset_processor_round_trip_test.cpp": "3764b9e82200622721e2a1bf460e44eef27be9fbfaff05156660935f51d70805",
+      "tools/asset_processor.cpp": "65c273c7be6d02f4ed48082d2f9e8e2206e77db6f64faf059561e2257dcab373",
+      "tools/blender/authoring/service/luminumbra_author/prefab.py": "171c5c374851e36eb1fc0e5e34562dda18843591bb8753ff9356457430da76dd",
+      "tools/blender/authoring/service/tests/prefab_fixture.py": "c0b8022fff4faa8519b58dc8e7701810f342264e05b1811b74dfe3d7a25cbe38",
+      "tools/blender/authoring/service/tests/test_prefab.py": "a2c52d6222ef0b63382c1b15e559548339addddbbec9fd3a2cd5d4b324fd0a54",
+      "tools/blender/test_validate_glb.py": "cd188154723aec85794d6cd7c93f480a4b7181272d2722abd5f32112d8b9b001",
+      "tools/blender/validate_glb.py": "3fd37fcc146f460710b2cfe66db1b38970ab8d9cc6562e53baa373aa2142de21"
+    }
+  },
+  "installed": {
+    "compiler": "GCC 13.3.0",
+    "python": "3.12.3",
+    "asset_processor_sha256": "f5f6e96aef23191a571b6f4e2de45d08f55aeda804c88184795bdfe7f12fb3e6",
+    "service_sha256": "76f7e9e17ebbbe2bd8650bd1de79776e4bcec4af480c27effc67480c56c54dd7",
+    "inspector_sha256": "0121b82c4fb041f5d6f32ef44bfff04c63e98ff0983403cd2e9ba15b38205b33",
+    "toolchain_manifest_sha256": "15c1afe34b54a66d4dddab31abce9212a4d2de994cd376d1d8fb2108410609a9",
+    "qualification_receipt_sha256": "66be8e8a302f6c75a82a189bc380d3b8a7d30bff2143615f7d1e001bf18a2f05",
+    "acceptance_receipt_sha256": "6918223569129d6d61c34e179b35cabf37c7203302147312e9fe4c2a237abbd8",
+    "placed_manifest_sha256": "170ff05fc6239192dfb16ce744dfaf99c862c26e3c002a4c15c62806b83eaaed",
+    "placed_build_identity": "7811ad0c1a22727bc9320b181586135a0b3c93018bf8677ed69f8aeb6373512e",
+    "checks_passed": 49
+  },
+  "comparison": {
+    "compiler": "Clang 18.1.3 for tools/asset_processor.cpp with the same GCC dependency objects, service and inspector.",
+    "asset_processor_sha256": "57bf6705dc07c5f151772feb706bf116bbd9bb15bd18f7407d59edfd75deed56",
+    "toolchain_manifest_sha256": "6ea8130ff52086c76ef93e79e88ec3b7ff3a0fe0d38d65dac8102f75ab8e81f6",
+    "acceptance_receipt_sha256": "53ad0f2d2f8226c5556001505339a959eb53730049435e6ce499f336466c711e",
+    "checks_passed": 49
+  },
+  "matching_bytes": {
+    "fixture_input_sha256": {
+      "asset.json": "e3d731319e2e7fd78099b0f4bf4e92c375af6b9e71116274923e59f5e3c0460e",
+      "prefab.glb": "7037ede737df735292cdeb51e5653c2e005ae35b56bf19cc8470cf5ac0b05b1b"
+    },
+    "baked_lmsh_sha256": "006190e5806df9518c22b9f68264949f228acf61ac2a91ce907c9939582023dd",
+    "generation_member_sha256": {
+      "m-5e85a6560a5212d5352c0aab9ffc4637.lmesh": "a73fe420a99071fa4674ac4e035cd0ead2fdaa093f95fba61bb0cd741264ef05",
+      "m-b60ba04d190c7959d129401bf4b488c2.lmesh": "a73fe420a99071fa4674ac4e035cd0ead2fdaa093f95fba61bb0cd741264ef05",
+      "t-6a396af9a4f48d6d5432d7c5771ff633.ltex": "61110747b8e09a1874ba52dac97a20a571d95f0bdc38368593b74707f5e5c166",
+      "t-a7a3cbd9bc5abd8935e20a9789b5c151.ltex": "46961b50fc14bc9841c2dff5763ef264a1f68b0a468ceb6817ecd951021bdbe0",
+      "t-ce63d78ec000acc3ce80092668d1b19a.ltex": "03b9bbe69e352c92251c67d465aa2b82e6e4b71767d10c7e4cd20e14b58df1f6",
+      "prefab.json": "706201492bfa2ad32b38a940d20b1618b50cd758cf7b3c3b4921e33b542ee9d3"
+    },
+    "covered_texels": "Both materials retain 4/8, 1/2 and 1/1 texels at their respective thresholds of 153 and 1."
+  },
+  "tests": {
+    "round_trip": "All 83 cases passed using the CMake test objects linked with the required dependency objects.",
+    "prefab_runtime_cases_passed": 21,
+    "inline_texture_qualification_passed": true,
+    "native_prefab_checks_passed": 21,
+    "glb_validator_cases_passed": 43,
+    "service_cases_passed": 366,
+    "windows_locking_cases_skipped": 3
+  },
+  "detectors": {
+    "base_processor_failures": [
+      "StaticSceneImport.RefusesUnsupportedPrimitiveModesAndSingularPlacementsByRule",
+      "StaticSceneImport.RefusesMissingAndMisboundedStorageBeforeWriting",
+      "AlphaCutoffQualification.FirstMipMatchesTheBestAchievableCoverageOracle",
+      "AlphaCutoffQualification.SeparatesAdjacentCoverageStepsAtLowCutoffs"
+    ],
+    "discarded_parent": [
+      "StaticSceneImport.ComposesDeepHierarchiesWithMirroringAndNonuniformScaleAgainstOracle"
+    ],
+    "disabled_winding_reversal": [
+      "StaticSceneImport.ReversesMirroredTriangleWinding"
+    ],
+    "zeroed_cutoff": [
+      "AlphaCutoffQualification.FirstMipMatchesTheBestAchievableCoverageOracle",
+      "AlphaCutoffQualification.SeparatesAdjacentCoverageStepsAtLowCutoffs"
+    ]
+  },
+  "engine_rendered": false,
+  "remaining": [
+    "Independent review of the refreshed source",
+    "Other platform packages",
+    "Skin and animation dependency"
+  ]
+}

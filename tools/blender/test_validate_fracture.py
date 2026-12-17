@@ -175,7 +175,13 @@ class ValidateFractureTests(unittest.TestCase):
         self.refused("fracture.root", mutate_glb=lambda d: d["nodes"][0].update(name="other_root"))
         self.refused("fracture.root_transform", mutate_glb=lambda d: d["nodes"][0].update(translation=[0, 1, 0]))
         self.refused("fracture.node_transform", mutate_glb=lambda d: d["nodes"][1].update(scale=[2, 2, 2]))
-        self.refused("fracture.node_children", mutate_glb=lambda d: d["nodes"][1].update(children=[2]))
+        def grow_child(document: dict[str, Any]) -> None:
+            # A singly parented extra leaf keeps the glTF hierarchy valid, so
+            # only the fracture leaf rule can refuse the fragment.
+            document["nodes"].append({"name": "fragment_child"})
+            document["nodes"][1]["children"] = [len(document["nodes"]) - 1]
+
+        self.refused("fracture.node_children", mutate_glb=grow_child)
 
         def second_scene(document: dict[str, Any]) -> None:
             document["scenes"].append({"nodes": [0]})

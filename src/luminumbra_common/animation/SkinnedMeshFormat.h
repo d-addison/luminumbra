@@ -20,6 +20,7 @@
 #include <cstring>
 #include <fstream>
 #include <ios>
+#include <span>
 #include <string>
 #include <string_view>
 #include <unordered_set>
@@ -176,6 +177,23 @@ inline bool ValidateAnimTrack(const AnimTrack& track, float duration) {
         track.values.begin(), track.values.end(), [](float value) { return std::isfinite(value); });
 }
 
+// The importer and reader must agree even for singular matrices whose
+// determinant has a small rounding residual. Test relative to column lengths
+// so that changing units or mirroring an axis doesn't change admission.
+inline bool ValidInverseBind(std::span<const float, 16> matrix) {
+    for (const float value : matrix)
+        if (!std::isfinite(value))
+            return false;
+    if (matrix[3] != 0 || matrix[7] != 0 || matrix[11] != 0 || matrix[15] != 1)
+        return false;
+    const double a = matrix[0], b = matrix[1], c = matrix[2];
+    const double d = matrix[4], e = matrix[5], f = matrix[6];
+    const double g = matrix[8], h = matrix[9], i = matrix[10];
+    const double determinant = a * (e * i - f * h) + b * (f * g - d * i) + c * (d * h - e * g);
+    const double scale = std::hypot(a, b, c) * std::hypot(d, e, f) * std::hypot(g, h, i);
+    return std::abs(determinant) > 1e-12 * scale;
+}
+
 inline bool LoadSkinnedMeshAsset(const std::string& path, SkinnedMeshAsset& out) {
     Luminumbra::Filesystem::ContentInput in(path, std::ios::binary | std::ios::ate);
     if (!in)
@@ -235,15 +253,8 @@ inline bool LoadSkinnedMeshAsset(const std::string& path, SkinnedMeshAsset& out)
     std::unordered_set<uint32_t> identities;
     for (size_t j = 0; j < candidate.joints.size(); ++j) {
         const auto& joint = candidate.joints[j];
-        if (joint.parentIndex < -1 ||
-            (joint.parentIndex >= 0 && static_cast<size_t>(joint.parentIndex) >= j) ||
-            !identities.insert(joint.nameHash).second)
-            return false;
-        for (const float value : joint.inverseBind)
-            if (!std::isfinite(value))
-                return false;
-        if (joint.inverseBind[3] != 0 || joint.inverseBind[7] != 0 || joint.inverseBind[11] != 0 ||
-            joint.inverseBind[15] != 1)
+        if (joint.parentIndex < (j == 0 ? -1 : 0) || joint.parentIndex >= static_cast<int32_t>(j) ||
+            !identities.insert(joint.nameHash).second || !ValidInverseBind(joint.inverseBind))
             return false;
         for (const float value : joint.localTranslation)
             if (!std::isfinite(value))
