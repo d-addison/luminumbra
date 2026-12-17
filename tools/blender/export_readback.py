@@ -9,6 +9,14 @@ from authoring.service.luminumbra_author.contracts import canonical, digest, par
 from validate_glb import GlbError, Validator, parse_glb_bytes
 
 
+# Producer sockets are named socket_<name> or, in the parts library, socket/<asset>/<name>.
+SOCKET_PREFIXES = ("socket_", "socket/")
+
+
+def is_socket(name):
+    return name.lower().startswith(SOCKET_PREFIXES)
+
+
 def _index(index, rows, label):
     if type(index) is not int or not 0 <= index < len(rows):
         raise GlbError(f"invalid {label} index {index}")
@@ -42,7 +50,7 @@ def _nodes(document):
 
     sockets, frames = [], []
     for i, node in enumerate(nodes):
-        if node["name"].lower().startswith("socket_"):
+        if is_socket(node["name"]):
             chain = ancestors(i)
             sockets.append({"name": node["name"], "parent": chain[0]["name"] if chain else None,
                             "translation": node["translation"], "rotation": node["rotation"]})

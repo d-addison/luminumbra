@@ -1,5 +1,10 @@
 #!/usr/bin/env python3
-"""Qualify the twelve producer exports and publish VERDICT.json and STATUS.md in out/."""
+"""Qualify the producer exports and publish VERDICT.json and QUALIFICATION.md in out/.
+
+Only the Blender versions in QUALIFIED_VERSIONS are qualified. Each asset is exported
+twice per version and the two runs must repeat. Cross-version parity is checked only
+when two or more versions are qualified, and is "not applicable" otherwise.
+"""
 
 from __future__ import annotations
 
@@ -17,13 +22,26 @@ from authoring.service.luminumbra_author.contracts import (
 )
 from authoring.service.luminumbra_author.file_io import safe_path
 from authoring.service.luminumbra_author.meshgen_registry import validate_schema
-from check_export_parity import ASSETS, REFERENCE_BUILD, REFERENCE_EXPORTER, VERSIONS, differences
+from check_export_parity import ASSETS, differences
 from export_compiled import check_placements, compile_lod0
 from export_readback import mesh_summary
 from export_receipt import load_receipt
 from validate_glb import Validator, parse_glb_bytes, report_for_validator
 
 RUNS = ("run1", "run2")
+# The single place that names the qualified Blender versions. Blender 5.2.4 is recorded as
+# not qualified, so there is no second version to compare against.
+QUALIFIED_VERSIONS = ("5.2.5",)
+# Pinned build and exporter per version. A version without a pin is held to the profile of
+# its first run, so every run of that version still has to agree.
+PINNED_PROFILES = {"5.2.5": {"build_hash": "5f2fd03c4701", "exporter_id": "blender.gltf.5.2.42"}}
+# Producer notes next to MANIFEST.json are tolerated, never read and never trusted. Any
+# other top-level file must be listed in MANIFEST.json outputs, which verifies its bytes.
+PRODUCER_NOTES = ("COVER.md",)
+# The checker's own reports, replaced on every attempt. STATUS.md belongs to the producer.
+CHECKER_REPORTS = ("VERDICT.json", "QUALIFICATION.md")
+SETTINGS_FILE = "gltf_settings.json"
+RUN_FILES = ("receipt.json", "blender.json", "export.log")
 MANIFEST_SCHEMA = read_json(Path(__file__).with_name("export_manifest.v1.schema.json"))
 del MANIFEST_SCHEMA["$schema"]
 SOCKET_METRES = Decimal("0.001")
@@ -39,49 +57,126 @@ def inventory(directory, expected, optional=()):
         yield f"missing {name}"
     for name in sorted(actual - expected - set(optional)):
         yield f"unlisted {name}"
-    for name in sorted(actual & expected):
+    for name in sorted(actual & (expected | set(optional))):
         if path_is_link(directory / name):
             yield f"unsupported link {name}"
 
 
-def manifest_row(receipt):
-    return {
-        "build_hash": receipt["blender"]["build_hash"],
-        "inputs": {r["path"]: r["sha256"] for r in receipt["inputs"]},
-        "outputs": {r["path"]: r["sha256"] for r in receipt["outputs"]},
-        "launcher_exit_code": receipt["launcher"]["exit_code"],
-        "validate_glb_exit_code": receipt["validate_glb"]["exit_code"],
-    }
-
-
-def check_manifest(root, receipts, report):
+def load_manifest(root, report):
     try:
         raw = read_bounded(root / "MANIFEST.json", MAX_DOCUMENT)
         report["manifest_sha256"] = digest(raw)
-        manifest = validate_schema(parse_json(raw), MANIFEST_SCHEMA)
-        expected = {key: manifest_row(row) for key, row in receipts.items()}
-        report["errors"].extend(differences(expected, manifest["runs"], "MANIFEST.json.runs"))
+        return validate_schema(parse_json(raw), MANIFEST_SCHEMA)
     except Refusal as error:
         report["errors"].append(f"MANIFEST.json {error.finding['field']}: {error}")
     except DATA_ERRORS as error:
         report["errors"].append(f"MANIFEST.json: {error}")
+    return None
 
 
-def provenance(receipt, version, asset, profiles):
+def listed_by_path(rows, name, errors):
+    listed = {}
+    for row in rows:
+        if row["path"] in listed:
+            errors.append(f"MANIFEST.json {name}: duplicate {row['path']}")
+        if ".." in PurePosixPath(row["path"]).parts or "." in PurePosixPath(row["path"]).parts:
+            errors.append(f"MANIFEST.json {name}: expected relative path, got {row['path']!r}")
+        listed[row["path"]] = row
+    return listed
+
+
+def check_manifest_outputs(root, manifest, files, broken, errors):
+    """Every delivered file is listed with its exact bytes. Returns top-level listed names."""
+    listed = listed_by_path(manifest["outputs"], "outputs", errors)
+    top = {path for path in listed if "/" not in path}
+    for path in sorted(files - listed.keys()):
+        errors.append(f"MANIFEST.json outputs: {path} is not listed")
+    for path, row in sorted(listed.items()):
+        known = path in files or (path in top and path != "MANIFEST.json")
+        if not known:
+            if not any(path.startswith(prefix + "/") for prefix in broken):
+                errors.append(f"MANIFEST.json outputs: unexpected {path}")
+            continue
+        target = root / path
+        try:
+            if not target.is_file() or path_is_link(target):
+                continue  # The inventory already reported it.
+            data = read_bounded(target, MAX_OUTPUT)
+        except DATA_ERRORS as error:
+            errors.append(f"MANIFEST.json outputs: {path}: {error}")
+            continue
+        measured = {"path": path, "bytes": len(data), "sha256": digest(data)}
+        errors.extend(differences(measured, row, f"MANIFEST.json outputs {path}"))
+    return top
+
+
+def validator_result(name, row):
+    """The producer's recorded validate_glb outcome must describe a clean file."""
+    try:
+        result = parse_json(row["output"].encode("utf-8"))
+        clean = result["valid"] is True and result["findings"] == [] and result["path"] == name
+    except (Refusal, *DATA_ERRORS):
+        clean = False
+    if row["exit_code"] == 0 and not clean:
+        yield f"{name}: exit code 0 without a clean validate_glb result"
+
+
+def check_manifest_runs(manifest, receipts, versions, errors):
+    wanted = {f"{v}/{a}/{r}" for v in versions for a in ASSETS for r in RUNS}
+    runs = {}
+    for row in manifest["runs"]:
+        if row["path"] in runs:
+            errors.append(f"MANIFEST.json runs: duplicate {row['path']}")
+        runs[row["path"]] = row
+    for path in sorted(wanted - runs.keys()):
+        errors.append(f"MANIFEST.json runs: {path} missing")
+    for path in sorted(runs.keys() - wanted):
+        errors.append(f"MANIFEST.json runs: {path} unexpected")
+    for version in versions:
+        profile = {k: r["blender"][k] for r in receipts.values() if r["blender"]["version"] == version
+                   for k in ("version", "build_hash", "build_date")}
+        if version not in manifest["builds"]:
+            errors.append(f"MANIFEST.json builds: {version} missing")
+        elif profile:
+            errors.extend(differences(profile, manifest["builds"][version], f"MANIFEST.json builds.{version}"))
+    for version in sorted(manifest["builds"].keys() - set(versions)):
+        errors.append(f"MANIFEST.json builds: {version} is not qualified")
+    inputs = listed_by_path(manifest["inputs"], "inputs", errors)
+    for key, receipt in sorted(receipts.items()):
+        name = f"MANIFEST.json runs {key}"
+        for row in receipt["inputs"]:
+            if inputs.get(row["path"]) != row:
+                errors.append(f"MANIFEST.json inputs: {key} input {row['path']} differs from the receipt")
+        errors.extend(differences(receipt["launcher"], manifest["launcher"], "MANIFEST.json launcher"))
+        if key not in runs:
+            continue
+        run = runs[key]
+        errors.extend(differences(receipt["blender"], run["blender"], f"{name}.blender"))
+        errors.extend(differences(receipt["launcher"], run["launcher"], f"{name}.launcher"))
+        errors.extend(differences(0, run["export_exit_code"], f"{name}.export_exit_code"))
+        names = {row["path"] for row in receipt["outputs"]}
+        errors.extend(differences(sorted(names), sorted(run["validate_glb"]), f"{name}.validate_glb files"))
+        for file, row in sorted(run["validate_glb"].items()):
+            errors.extend(differences(receipt["validate_glb"]["exit_code"], row["exit_code"],
+                                      f"{name}.validate_glb.{file}.exit_code"))
+            errors.extend(f"{name}.validate_glb.{issue}" for issue in validator_result(file, row))
+
+
+def provenance(receipt, version, asset, profiles, pins):
     blender, exporter = receipt["blender"], receipt["exporter"]
     profile = {"build_hash": blender["build_hash"], "build_date": blender["build_date"],
                "exporter_id": exporter["id"]}
     if version not in profiles:
-        profiles[version] = dict(profile)
-        if version == VERSIONS[0]:
-            profiles[version].update(build_hash=REFERENCE_BUILD, exporter_id=REFERENCE_EXPORTER)
+        profiles[version] = {**profile, **pins.get(version, {})}
     yield from differences(profiles[version], profile, "profile")
     for field, expected in (("asset", asset), ("units", "meters"), ("up_axis", "+Y"),
                             ("forward_axis", "-Z")):
         yield from differences(expected, receipt[field], field)
     yield from differences(version, blender["version"], "blender.version")
-    yield from differences(digest(canonical(exporter["settings"])), exporter["settings_sha256"],
-                           "exporter.settings_sha256")
+    # The producer hashes its settings file, so bind the receipt to that listed input.
+    pinned = {row["sha256"] for row in receipt["inputs"] if PurePosixPath(row["path"]).name == SETTINGS_FILE}
+    if exporter["settings_sha256"] not in pinned:
+        yield f"exporter.settings_sha256: expected the sha256 of an input named {SETTINGS_FILE}"
     yield from differences(0, receipt["launcher"]["exit_code"], "launcher.exit_code")
     for row in receipt["inputs"]:
         path = PurePosixPath(row["path"])
@@ -136,9 +231,9 @@ def semantic_differences(left, right, *, parity):
     yield from transform_differences(left, right, "sockets", parity)
 
 
-def compare_runs(receipts, report):
+def compare_runs(receipts, versions, report):
     for asset in ASSETS:
-        for version in VERSIONS:
+        for version in versions:
             key = f"{version}/{asset}"
             a, b = (receipts.get(f"{key}/{run}") for run in RUNS)
             result = "incomplete"
@@ -152,15 +247,20 @@ def compare_runs(receipts, report):
                 elif all(len(rows) == len(r["outputs"]) for rows, r in zip(measured, (a, b))):
                     result = "byte-identical" if measured[0] == measured[1] else "semantic"
             report["repeatability"][key] = result
-        for run in RUNS:
-            key = f"{asset}/{run}"
-            a, b = (receipts.get(f"{version}/{key}") for version in VERSIONS)
-            if not a or not b:
-                report["parity"][key] = "incomplete"
-                continue
-            issues = list(semantic_differences(a, b, parity=True))
-            report["errors"].extend(f"{key} parity: {issue}" for issue in issues)
-            report["parity"][key] = "failed" if issues else "semantic"
+    if len(versions) < 2:
+        report["parity"] = f"not applicable: one qualified Blender version ({', '.join(versions)})"
+        return
+    for version in versions[1:]:
+        for asset in ASSETS:
+            for run in RUNS:
+                key = f"{version}/{asset}/{run}"
+                a, b = (receipts.get(f"{v}/{asset}/{run}") for v in (versions[0], version))
+                if not a or not b:
+                    report["parity"][key] = "incomplete"
+                    continue
+                issues = list(semantic_differences(a, b, parity=True))
+                report["errors"].extend(f"{key} parity vs {versions[0]}: {issue}" for issue in issues)
+                report["parity"][key] = "failed" if issues else "semantic"
 
 
 def check_glb(path, output, lod, receipt, run, processor, root, errors):
@@ -199,12 +299,25 @@ def check_glb(path, output, lod, receipt, run, processor, root, errors):
         run["compiled"] = compile_lod0(root, processor, data, validator, receipt, parents, world)
 
 
+def blender_json_issues(directory, receipt):
+    data = parse_json(read_bounded(directory / "blender.json", MAX_DOCUMENT))
+    if not isinstance(data, dict):
+        yield "blender.json: expected an object"
+        return
+    for field in ("asset", "asset_id", "blender"):
+        yield from differences(receipt[field], data.get(field), f"blender.json.{field}")
+
+
 def check_run(root, key, processor, receipt, report):
     directory = root / key
     outputs = {row["path"]: row for row in receipt["outputs"]}
     run = {"asset_id": receipt["asset_id"], "outputs": []}
     report["runs"][key] = run
-    issues = list(inventory(directory, {"receipt.json", *outputs}))
+    issues = list(inventory(directory, {*RUN_FILES, *outputs}))
+    try:
+        issues.extend(blender_json_issues(directory, receipt))
+    except DATA_ERRORS as error:
+        issues.append(f"blender.json: {error}")
     lods = {f"lod{row['level']}.glb": row for row in receipt["lods"]}
     if outputs.keys() != lods.keys() or set(outputs) != {f"lod{i}.glb" for i in range(len(outputs))}:
         issues.append("outputs and lods must cover the same consecutive levels from 0")
@@ -218,17 +331,21 @@ def check_run(root, key, processor, receipt, report):
     report["errors"].extend(f"{key}/{issue}" for issue in issues)
 
 
-def check(root: Path, processor: Path):
-    errors, receipts = [], {}
-    report = {"schema": "luminumbra.export_qualification.v1", "errors": errors, "profiles": {},
-              "runs": {}, "repeatability": {}, "parity": {}}
-    errors.extend(inventory(root, {"MANIFEST.json", *VERSIONS}, ("VERDICT.json", "STATUS.md")))
-    for version in VERSIONS:
+def check(root: Path, processor: Path, versions=QUALIFIED_VERSIONS, pins=PINNED_PROFILES):
+    errors, receipts, files, broken = [], {}, set(), []
+    report = {"schema": "luminumbra.export_qualification.v1", "versions": list(versions),
+              "errors": errors, "profiles": {}, "runs": {}, "repeatability": {}, "parity": {}}
+    manifest = load_manifest(root, report)
+    listed = {row["path"] for row in manifest["outputs"] if "/" not in row["path"]} if manifest else set()
+    errors.extend(inventory(root, {"MANIFEST.json", *versions, *listed},
+                            (*PRODUCER_NOTES, *CHECKER_REPORTS)))
+    for version in versions:
         try:
             parent = safe_path(root / version)
             errors.extend(f"{version}: {issue}" for issue in inventory(parent, set(ASSETS)))
         except DATA_ERRORS as error:
             errors.append(f"{version}: {error}")
+            broken.append(version)
             continue
         for asset in ASSETS:
             try:
@@ -236,6 +353,7 @@ def check(root: Path, processor: Path):
                 errors.extend(f"{version}/{asset}: {issue}" for issue in inventory(directory, set(RUNS)))
             except DATA_ERRORS as error:
                 errors.append(f"{version}/{asset}: {error}")
+                broken.append(f"{version}/{asset}")
                 continue
             for run in RUNS:
                 key = f"{version}/{asset}/{run}"
@@ -243,15 +361,21 @@ def check(root: Path, processor: Path):
                     receipt = load_receipt(root / key / "receipt.json")
                     normalize(receipt)
                     receipts[key] = receipt
+                    files.update(f"{key}/{name}" for name in
+                                 (*RUN_FILES, *(row["path"] for row in receipt["outputs"])))
                     errors.extend(f"{key}: {issue}" for issue in
-                                  provenance(receipt, version, asset, report["profiles"]))
+                                  provenance(receipt, version, asset, report["profiles"], pins))
                     check_run(root, key, processor, receipt, report)
                 except FileNotFoundError:
                     errors.append(f"{key}: missing run or receipt.json")
+                    broken.append(key)
                 except DATA_ERRORS as error:
                     errors.append(f"{key}/receipt.json: {error}")
-    check_manifest(root, receipts, report)
-    compare_runs(receipts, report)
+                    broken.append(key)
+    if manifest:
+        check_manifest_outputs(root, manifest, files, broken, errors)
+        check_manifest_runs(manifest, receipts, versions, errors)
+    compare_runs(receipts, versions, report)
     if receipts and not any(r["sockets"] for r in receipts.values()):
         errors.append("qualification must exercise sockets")
     report["glbs_checked"] = sum(len(run["outputs"]) for run in report["runs"].values())
@@ -261,12 +385,19 @@ def check(root: Path, processor: Path):
 
 def summary(report):
     verdict = "PASS" if report["passed"] else "FAIL"
+    expected = len(report["versions"]) * len(ASSETS) * len(RUNS)
     lines = [f"# Blender export qualification — {verdict}", "",
-             f"{len(report['runs'])}/12 runs, {report['glbs_checked']} GLBs, "
+             f"Qualified Blender versions: {', '.join(report['versions'])}.",
+             f"{len(report['runs'])}/{expected} runs, {report['glbs_checked']} GLBs, "
              f"{sum('compiled' in r for r in report['runs'].values())} compiled LOD0 readbacks.",
              "", "## Repeatability", ""]
     lines.extend(f"- {key} — {result}" for key, result in report["repeatability"].items())
-    lines.extend(["", f"Semantic parity passed for {list(report['parity'].values()).count('semantic')}/6 pairs."])
+    parity = report["parity"]
+    lines.append("")
+    if isinstance(parity, str):
+        lines.append(f"Cross-version parity: {parity}.")
+    else:
+        lines.append(f"Semantic parity passed for {list(parity.values()).count('semantic')}/{len(parity)} pairs.")
     if report["errors"]:
         lines.extend(["", "## Problems", ""])
         lines.extend(f"- {error}" for error in report["errors"][:20])
@@ -280,11 +411,14 @@ def main():
     parser.add_argument("root", type=Path, help="producer out/ directory")
     parser.add_argument("--processor", type=Path, default=Path("asset_processor"),
                         help="built asset_processor executable (default: on PATH)")
+    parser.add_argument("--versions", nargs="+", default=list(QUALIFIED_VERSIONS), metavar="VERSION",
+                        help=f"Blender versions to qualify (default: {' '.join(QUALIFIED_VERSIONS)}). "
+                             "Cross-version parity applies only with two or more.")
     args = parser.parse_args()
     try:
         root = safe_path(args.root)
-        status = safe_path(root / "STATUS.md")
-        report = check(root, args.processor)
+        status = safe_path(root / "QUALIFICATION.md")
+        report = check(root, args.processor, tuple(args.versions))
         text = summary(report)
         with tempfile.TemporaryDirectory(dir=root) as scratch:
             temp = Path(scratch) / status.name

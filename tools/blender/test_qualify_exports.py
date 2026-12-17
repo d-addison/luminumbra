@@ -16,12 +16,16 @@ from unittest.mock import patch
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 from fixtures.make_fixtures import write_glb
-from test_check_export_parity import VERSIONS, make_run, output, save
+from test_check_export_parity import make_run, output, save, sha
 from validate_glb import parse_glb
 import qualify_exports
 
 PROCESSOR = None
 CANDIDATE = "5.2.5/prop"
+SETTINGS = "in/gltf_settings.json"
+COMMIT = "693f7e611f718e0117e28b5469f4474ea2766ce3"
+PRODUCER_STATUS = "# Producer qualification\n\n- 5.2.5/prop/run1 OK\n"
+REAL_TOP_LEVEL = {"builds", "inputs", "launcher", "operator_decision", "outputs", "runs"}
 
 
 def load(path):
@@ -29,18 +33,35 @@ def load(path):
 
 
 class QualificationTests(unittest.TestCase):
+    """A fixture shaped like the real delivery: one Blender version, six runs."""
+
+    versions = ("5.2.5",)
+
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name).resolve()
-        for version in VERSIONS:
+        for version in self.versions:
             for asset in ("prop", "plant", "rig"):
                 for run in ("run1", "run2"):
                     directory = self.root / version / asset / run
                     make_run(directory, version, asset)
-                    self.change(directory, units="meters", up_axis="+Y")
+                    # The producer hashes its settings file and records the engine commit
+                    # of the validator it ran.
+                    receipt = load(directory / "receipt.json")
+                    settings = sha(b"gltf settings")
+                    receipt["inputs"][0]["engine_commit"] = COMMIT
+                    receipt["inputs"].append({"path": SETTINGS, "sha256": settings})
+                    receipt["exporter"]["settings_sha256"] = settings
+                    receipt.update(units="meters", up_axis="+Y")
+                    save(directory / "receipt.json", receipt)
+                    save(directory / "blender.json", {"asset": asset, "asset_id": receipt["asset_id"],
+                                                      "blender": receipt["blender"]})
+                    (directory / "export.log").write_text("INFO: export finished\n", encoding="utf-8")
         self.run = self.root / CANDIDATE / "run2"
         self.manifest = self.root / "MANIFEST.json"
+        (self.root / "STATUS.md").write_text(PRODUCER_STATUS, encoding="utf-8")
+        (self.root / "COVER.md").write_text("Delivery notes.\n", encoding="utf-8")
         self.sync_manifest()
 
     def change(self, directory, **fields):
@@ -48,17 +69,35 @@ class QualificationTests(unittest.TestCase):
         save(path, {**load(path), **fields})
 
     def sync_manifest(self):
-        runs = {}
-        for path in self.root.glob("*/*/*/receipt.json"):
-            r = load(path)
-            runs[path.parent.relative_to(self.root).as_posix()] = {
-                "build_hash": r["blender"]["build_hash"],
-                "inputs": {row["path"]: row["sha256"] for row in r["inputs"]},
-                "outputs": {row["path"]: row["sha256"] for row in r["outputs"]},
-                "launcher_exit_code": r["launcher"]["exit_code"],
-                "validate_glb_exit_code": r["validate_glb"]["exit_code"],
-            }
-        save(self.manifest, {"schema": "luminumbra.export_manifest.v1", "runs": runs})
+        """Write MANIFEST.json in the real layout from what is on disk."""
+        receipts = {path.parent.relative_to(self.root).as_posix(): load(path)
+                    for path in sorted(self.root.glob("*/*/*/receipt.json"))}
+        skipped = {"MANIFEST.json", "COVER.md", *qualify_exports.CHECKER_REPORTS}
+        outputs = []
+        for path in sorted(self.root.rglob("*")):
+            name = path.relative_to(self.root).as_posix()
+            if path.is_file() and name not in skipped:
+                data = path.read_bytes()
+                outputs.append({"path": name, "sha256": sha(data), "bytes": len(data)})
+        inputs, runs, builds = {}, [], {}
+        for key, r in receipts.items():
+            inputs.update({row["path"]: row for row in r["inputs"]})
+            builds[r["blender"]["version"]] = r["blender"]
+            results = {}
+            for row in r["outputs"]:
+                line = json.dumps({"findings": [], "path": row["path"], "profile": "static", "valid": True})
+                results[row["path"]] = {"exit_code": r["validate_glb"]["exit_code"], "output": line + "\n"}
+            runs.append({"path": key, "blender": r["blender"], "launcher": r["launcher"],
+                         "export_exit_code": 0, "validate_glb": results})
+        launcher = next(iter(receipts.values()))["launcher"]
+        save(self.manifest, {"builds": builds, "inputs": [inputs[k] for k in sorted(inputs)],
+                             "launcher": launcher, "outputs": outputs, "runs": runs,
+                             "operator_decision": "Blender 5.2.4 is not qualified."})
+
+    def edit_manifest(self, edit):
+        m = load(self.manifest)
+        edit(m)
+        save(self.manifest, m)
 
     def edit_prop(self, directory, offset=(0, 0, 0), *, extra=False, rotate=False):
         path = directory / "lod0.glb"
@@ -89,18 +128,40 @@ class QualificationTests(unittest.TestCase):
     def check(self, *expected):
         # The Python CI lane has no build. Only replace the native step here.
         with patch.object(qualify_exports, "compile_lod0", return_value={"triangles": 1}):
-            report = qualify_exports.check(self.root, Path("unused"))
+            report = qualify_exports.check(self.root, Path("unused"), self.versions)
         errors = "\n".join(report["errors"])
         self.assertEqual(report["passed"], not expected, errors)
         for fragment in expected:
             self.assertIn(fragment, errors)
         return report
 
+    def rename_socket(self, directory, name):
+        path = directory / "lod0.glb"
+        doc, binary = parse_glb(path)
+        receipt = load(directory / "receipt.json")
+        doc["nodes"][1]["name"] = name
+        receipt["nodes"][1]["name"] = receipt["sockets"][0]["name"] = name
+        write_glb(path, doc, binary)
+        receipt["outputs"][0] = output(path)
+        save(directory / "receipt.json", receipt)
+
+    def test_real_delivery_shape_passes(self):
+        self.assertEqual(set(load(self.manifest)), REAL_TOP_LEVEL)
+        report = self.check()
+        self.assertEqual(len(report["runs"]), 6 * len(self.versions))
+        self.assertEqual(report["versions"], list(self.versions))
+        text = qualify_exports.summary(report)
+        self.assertIn("PASS", text)
+        self.assertIn(f"{6 * len(self.versions)}/{6 * len(self.versions)} runs", text)
+
+    def test_qualified_versions_are_one_constant(self):
+        self.assertEqual(qualify_exports.QUALIFIED_VERSIONS, ("5.2.5",))
+        self.assertEqual(set(qualify_exports.PINNED_PROFILES), {"5.2.5"})
+
     def test_repeats_report_byte_or_semantic(self):
         report = self.check()
-        self.assertEqual(len(report["runs"]), 12)
-        self.assertEqual(report["glbs_checked"], 16)
-        self.assertEqual(list(report["repeatability"].values()), ["byte-identical"] * 6)
+        self.assertEqual(report["glbs_checked"], 8 * len(self.versions))
+        self.assertEqual(list(report["repeatability"].values()), ["byte-identical"] * 3 * len(self.versions))
         self.edit_prop(self.run, (0.0000009, 0, 0))
         self.sync_manifest()
         self.assertEqual(self.check()["repeatability"][CANDIDATE], "semantic")
@@ -148,33 +209,10 @@ class QualificationTests(unittest.TestCase):
         self.sync_manifest()
         self.check()
 
-    def test_centimetre_socket_shift(self):
-        for directory in self.run.parent.iterdir():
-            self.edit_prop(directory, (0.01, 0, 0))
-        self.sync_manifest()
-        self.check("parity", "socket_tip", "translation")
-
-    def test_millimetre_is_a_distance(self):
-        for displacement in ((0.001, 0, 0), (0, 0.001, 0)):
-            for directory in self.run.parent.iterdir():
-                self.edit_prop(directory, displacement)
-            self.sync_manifest()
-            self.check()
-        for directory in self.run.parent.iterdir():
-            self.edit_prop(directory, (0.0008, 0.0008, 0))
-        self.sync_manifest()
-        self.check("parity", "socket_tip")
-
     def test_transform_boundary_with_nonzero_origin(self):
         self.edit_prop(self.run, (0, 0.000001, 0))
         self.sync_manifest()
         self.assertEqual(self.check()["repeatability"][CANDIDATE], "semantic")
-
-    def test_candidate_only_socket(self):
-        for directory in self.run.parent.iterdir():
-            self.edit_prop(directory, extra=True)
-        self.sync_manifest()
-        self.check("parity", "socket_new")
 
     def test_missing_run(self):
         shutil.rmtree(self.run)
@@ -182,30 +220,123 @@ class QualificationTests(unittest.TestCase):
 
     def test_unlisted_file_and_directory(self):
         (self.run / "notes.txt").write_bytes(b"unlisted")
-        (self.root / "5.2.4/rig/run3").mkdir()
-        self.check("unlisted", "notes.txt", "run3")
+        (self.root / self.versions[0] / "rig/run3").mkdir()
+        (self.root / "other.md").write_bytes(b"unlisted")
+        self.check("unlisted", "notes.txt", "run3", "other.md")
 
-    def test_manifest_coverage_and_schema(self):
-        m = load(self.manifest)
-        row = m["runs"][f"{CANDIDATE}/run1"]
-        row.update(inputs={}, outputs={"lod0.glb": "b" * 64}, build_hash="wrong",
-                   validate_glb_exit_code=1, launcher_exit_code=2)
-        del m["runs"]["5.2.4/plant/run2"]
-        save(self.manifest, m)
-        self.check("MANIFEST.json", "inputs", "outputs", "build_hash", "validate_glb_exit_code",
-                   "launcher_exit_code", "5.2.4/plant/run2")
+    def test_run_files_are_required(self):
+        (self.run / "export.log").unlink()
+        (self.run / "blender.json").unlink()
+        self.check("missing export.log", "missing blender.json")
+
+    def test_documentation_rule(self):
+        # STATUS.md is listed, so its bytes are verified. COVER.md is an unverified note.
+        self.check()
+        (self.root / "STATUS.md").write_text("changed", encoding="utf-8")
+        self.check("STATUS.md", "sha256")
+        (self.root / "COVER.md").write_text("any text at all", encoding="utf-8")
+        (self.root / "STATUS.md").write_text(PRODUCER_STATUS, encoding="utf-8")
+        self.check()
+        (self.root / "STATUS.md").unlink()
+        self.check("missing STATUS.md")
         self.sync_manifest()
-        m = load(self.manifest)
-        m["runs"][f"{CANDIDATE}/run1"]["launcher_exit_code"] = False
-        save(self.manifest, m)
-        self.check("MANIFEST.json", "launcher_exit_code")
-        self.manifest.write_bytes(b'{"runs":{}, "runs":{}}')
+        self.check()
+        (self.root / "STATUS.md").write_text("new", encoding="utf-8")
+        self.check("unlisted STATUS.md")
+
+    def test_manifest_lists_exact_bytes(self):
+        def tamper(m):
+            for row in m["outputs"]:
+                if row["path"] == f"{CANDIDATE}/run1/lod0.glb":
+                    row.update(sha256="b" * 64, bytes=3)
+        self.edit_manifest(tamper)
+        self.check("MANIFEST.json outputs", "lod0.glb", "sha256", "bytes")
+        self.sync_manifest()
+        self.edit_manifest(lambda m: m["outputs"].pop(0))
+        self.check("is not listed")
+        self.sync_manifest()
+        self.edit_manifest(lambda m: m["outputs"].append({"path": "ghost.bin", "sha256": "c" * 64, "bytes": 1}))
+        self.check("missing ghost.bin")
+        self.sync_manifest()
+        self.edit_manifest(lambda m: m["outputs"].append({"path": "5.2.5/ghost.bin", "sha256": "c" * 64, "bytes": 1}))
+        self.check("unexpected 5.2.5/ghost.bin")
+        self.sync_manifest()
+        self.edit_manifest(lambda m: m["outputs"].append(m["outputs"][0]))
+        self.check("duplicate")
+        self.sync_manifest()
+        self.edit_manifest(lambda m: m["outputs"].append({"path": "../escape", "sha256": "c" * 64, "bytes": 1}))
+        self.check("relative path")
+
+    def test_manifest_schema_is_strict(self):
+        for edit, fragment in [
+            (lambda m: m.update(extra=1), "extra"),
+            (lambda m: m.pop("builds"), "MANIFEST.json"),
+            (lambda m: m["runs"][0].update(extra=1), "extra"),
+            (lambda m: m["inputs"][0].update(extra=1), "extra"),
+            (lambda m: m["inputs"][0].update(engine_commit="abc"), "engine_commit"),
+            (lambda m: m["outputs"][0].update(bytes=True), "MANIFEST.json"),
+            (lambda m: m["launcher"].update(exit_code="0"), "exit_code"),
+        ]:
+            with self.subTest(fragment=fragment):
+                self.sync_manifest()
+                self.edit_manifest(edit)
+                self.check("MANIFEST.json", fragment)
+        self.manifest.write_bytes(b'{"runs":[], "runs":[]}')
         self.check("MANIFEST.json", "Duplicate")
+        self.manifest.write_bytes(b'{"schema": "luminumbra.export_manifest.v1", "runs": {}}')
+        self.check("MANIFEST.json")
+
+    def test_manifest_must_match_the_receipts(self):
+        key = f"{self.versions[0]}/prop/run1"
+        for edit, fragment in [
+            (lambda m: m["runs"][0].update(export_exit_code=1), "export_exit_code"),
+            (lambda m: m["runs"][0]["blender"].update(build_hash="wrong"), "build_hash"),
+            (lambda m: m["runs"][0]["launcher"].update(sha256="d" * 64), "launcher"),
+            (lambda m: m["launcher"].update(exit_code=2), "launcher.exit_code"),
+            (lambda m: m["runs"][0]["validate_glb"].pop("lod0.glb"), "validate_glb files"),
+            (lambda m: m["runs"][0]["validate_glb"]["lod0.glb"].update(exit_code=1), "validate_glb.lod0.glb.exit_code"),
+            (lambda m: m["runs"][0]["validate_glb"]["lod0.glb"].update(output="not json"), "without a clean"),
+            (lambda m: m["builds"].update({"5.2.9": dict(m["builds"][self.versions[0]], version="5.2.9")}), "not qualified"),
+            (lambda m: m["builds"][self.versions[0]].update(build_date="1999-01-01"), "build_date"),
+            (lambda m: m["runs"].pop(0), "missing"),
+            (lambda m: m["runs"].append(m["runs"][0]), "duplicate"),
+            (lambda m: m["inputs"].pop(0), "input"),
+            (lambda m: m["inputs"][0].update(sha256="e" * 64), "differs from the receipt"),
+        ]:
+            with self.subTest(fragment=fragment):
+                self.sync_manifest()
+                self.edit_manifest(edit)
+                self.check("MANIFEST.json", fragment)
+        self.assertTrue(key)
 
     def test_receipt_schema_and_profile(self):
         self.change(self.run, extra=True)
         self.change(self.run.parent / "run1", units="cm", asset="plant", up_axis="Z")
         self.check("receipt.json", "extra", "units", "asset", "up_axis")
+
+    def test_engine_commit_is_the_only_new_input_field(self):
+        r = load(self.run / "receipt.json")
+        r["inputs"][0]["engine_commit"] = "ABC"
+        save(self.run / "receipt.json", r)
+        self.sync_manifest()
+        self.check("receipt.json", "engine_commit")
+        r["inputs"][0]["engine_commit"] = COMMIT
+        r["inputs"][0]["vendor"] = "x"
+        save(self.run / "receipt.json", r)
+        self.sync_manifest()
+        self.check("receipt.json", "vendor")
+
+    def test_settings_hash_binds_to_a_listed_input(self):
+        r = load(self.run / "receipt.json")
+        r["exporter"]["settings_sha256"] = "f" * 64
+        save(self.run / "receipt.json", r)
+        self.sync_manifest()
+        self.check("exporter.settings_sha256")
+
+    def test_blender_json_must_describe_the_run(self):
+        save(self.run / "blender.json", {"asset": "plant", "asset_id": "x", "blender": {}})
+        self.sync_manifest()
+        self.check("blender.json.asset", "blender.json.blender")
 
     def test_failed_validator_even_with_matching_hash(self):
         directory = self.root / "5.2.5/plant/run2"
@@ -230,8 +361,8 @@ class QualificationTests(unittest.TestCase):
             r["launcher"]["exit_code"] = 1
             save(directory / "receipt.json", r)
         self.sync_manifest()
-        self.check("validate_glb.exit_code", "launcher.exit_code", "parity", "weights_sha256",
-                   "channels_sha256", "triangles", "sound_ids")
+        self.check("validate_glb.exit_code", "launcher.exit_code", "weights_sha256",
+                   "channels_sha256", "triangles")
 
     def test_world_placement(self):
         for directory in self.root.glob("*/prop/run*"):
@@ -242,6 +373,27 @@ class QualificationTests(unittest.TestCase):
         r["sockets"][0]["translation"] = [0, 0.75, 0]
         save(self.run / "receipt.json", r)
         self.check("socket_tip", "translation")
+
+    def test_socket_names_may_use_a_path_separator(self):
+        for directory in self.root.glob("*/prop/run*"):
+            self.rename_socket(directory, "socket/demo/tip")
+        self.sync_manifest()
+        self.check()
+        for directory in self.root.glob("*/prop/run*"):
+            self.rename_socket(directory, "socket-demo")
+        self.sync_manifest()
+        self.check("sockets: name difference")
+
+    def test_receipt_claims_allow_float_noise_but_not_a_millimetre(self):
+        for offset, expected in ((3e-5, ()), (1e-3, ("world translation",))):
+            with self.subTest(offset=offset):
+                for directory in self.root.glob("*/prop/run*"):
+                    r = load(directory / "receipt.json")
+                    # The socket sits under an identity parent, so its claim is its world position.
+                    r["nodes"][1]["translation"] = r["sockets"][0]["translation"] = [0, 0.75 + offset, 0]
+                    save(directory / "receipt.json", r)
+                self.sync_manifest()
+                self.check(*expected)
 
     def test_refuse_corrupt_compiler_results(self):
         # Return structurally valid LMSH bytes that disagree with a clean source.
@@ -275,7 +427,7 @@ class QualificationTests(unittest.TestCase):
                                                  validator, r, *scene)
 
     def test_missing_processor_fails_closed(self):
-        report = qualify_exports.check(self.root, self.root / "absent-processor")
+        report = qualify_exports.check(self.root, self.root / "absent-processor", self.versions)
         self.assertFalse(report["passed"])
         self.assertIn("absent-processor", "\n".join(report["errors"]))
 
@@ -288,22 +440,80 @@ class QualificationTests(unittest.TestCase):
         before = set(self.root.rglob("*"))
         command = [sys.executable, "-B", str(HERE / "qualify_exports.py"), str(self.root),
                    "--processor", str(PROCESSOR)]
+        if self.versions != qualify_exports.QUALIFIED_VERSIONS:
+            command += ["--versions", *self.versions]
         result = subprocess.run(command, capture_output=True, check=False)
         self.assertEqual(result.returncode, 0, result.stderr)
         report = load(self.root / "VERDICT.json")
         self.assertTrue(report["passed"])
-        self.assertEqual(len(report["runs"]), 12)
+        self.assertEqual(len(report["runs"]), 6 * len(self.versions))
         for key, run in report["runs"].items():
             compiled = run["compiled"]
             self.assertEqual(compiled["triangles"], 2 if "/plant/" in key else 1)
             self.assertEqual(compiled["format"], "LMS2" if "/rig/" in key else "LMSH")
             self.assertEqual(compiled["sockets"], 1)
         self.assertEqual(set(self.root.rglob("*")) - before,
-                         {self.root / "VERDICT.json", self.root / "STATUS.md"})
+                         {self.root / "VERDICT.json", self.root / "QUALIFICATION.md"})
+        # The producer's listed STATUS.md survives the checker's own reports and a rerun.
+        self.assertEqual((self.root / "STATUS.md").read_text(encoding="utf-8"), PRODUCER_STATUS)
+        self.assertEqual(subprocess.run(command, capture_output=True, check=False).returncode, 0)
         (self.run / "extra").touch()
         self.assertEqual(subprocess.run(command, capture_output=True, check=False).returncode, 1)
         self.assertFalse(load(self.root / "VERDICT.json")["passed"])
-        self.assertIn("extra", (self.root / "STATUS.md").read_text(encoding="utf-8"))
+        self.assertIn("extra", (self.root / "QUALIFICATION.md").read_text(encoding="utf-8"))
+
+    def test_parity_is_not_applicable_with_one_version(self):
+        report = self.check()
+        if len(self.versions) == 1:
+            self.assertTrue(report["parity"].startswith("not applicable"))
+            self.assertIn("not applicable", qualify_exports.summary(report))
+        else:
+            self.assertEqual(set(report["parity"].values()), {"semantic"})
+
+
+    def test_default_pins_apply_to_the_qualified_build(self):
+        self.change(self.run, blender={"version": "5.2.5", "build_hash": "aaaaaaaaaaaa", "build_date": "2026-12-01"})
+        self.check("profile.build_hash")
+
+
+class TwoVersionTests(QualificationTests):
+    """Parity applies as soon as a second version is qualified."""
+
+    versions = ("5.2.4", "5.2.5")
+
+    def test_qualified_versions_are_one_constant(self):
+        pass
+
+    def test_centimetre_socket_shift(self):
+        for directory in self.run.parent.iterdir():
+            self.edit_prop(directory, (0.01, 0, 0))
+        self.sync_manifest()
+        self.check("parity", "socket_tip", "translation")
+
+    def test_millimetre_is_a_distance(self):
+        for displacement in ((0.001, 0, 0), (0, 0.001, 0)):
+            for directory in self.run.parent.iterdir():
+                self.edit_prop(directory, displacement)
+            self.sync_manifest()
+            self.check()
+        for directory in self.run.parent.iterdir():
+            self.edit_prop(directory, (0.0008, 0.0008, 0))
+        self.sync_manifest()
+        self.check("parity", "socket_tip")
+
+    def test_candidate_only_socket(self):
+        for directory in self.run.parent.iterdir():
+            self.edit_prop(directory, extra=True)
+        self.sync_manifest()
+        self.check("parity", "socket_new")
+
+    def test_changed_semantics_fail_parity(self):
+        for directory in (self.root / "5.2.5/rig").iterdir():
+            r = load(directory / "receipt.json")
+            r["sound_ids"] = ["changed"]
+            save(directory / "receipt.json", r)
+        self.sync_manifest()
+        self.check("parity", "sound_ids")
 
 
 if __name__ == "__main__":

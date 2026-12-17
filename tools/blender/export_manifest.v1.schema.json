@@ -3,29 +3,86 @@
   "$id": "luminumbra.export_manifest.v1",
   "type": "object",
   "additionalProperties": false,
-  "required": ["schema", "runs"],
+  "required": ["builds", "inputs", "launcher", "outputs", "runs"],
   "properties": {
-    "schema": {"const": "luminumbra.export_manifest.v1"},
-    "runs": {
-      "type": "object",
-      "additionalProperties": {
-        "type": "object",
-        "additionalProperties": false,
-        "required": ["build_hash", "inputs", "outputs", "launcher_exit_code", "validate_glb_exit_code"],
+    "builds": {
+      "type": "object", "maxProperties": 8,
+      "additionalProperties": {"$ref": "#/$defs/build"}
+    },
+    "inputs": {
+      "type": "array", "minItems": 1, "maxItems": 1024,
+      "items": {
+        "type": "object", "additionalProperties": false,
+        "required": ["path", "sha256"],
         "properties": {
-          "build_hash": {"type": "string", "pattern": "^.*\\S.*$"},
-          "inputs": {"$ref": "#/$defs/hashes"},
-          "outputs": {"$ref": "#/$defs/hashes"},
-          "launcher_exit_code": {"type": "integer"},
-          "validate_glb_exit_code": {"type": "integer"}
+          "path": {"$ref": "#/$defs/path"},
+          "sha256": {"$ref": "#/$defs/sha256"},
+          "engine_commit": {"$ref": "#/$defs/commit"}
+        }
+      }
+    },
+    "launcher": {"$ref": "#/$defs/launcher"},
+    "operator_decision": {"type": "string", "maxLength": 1024},
+    "outputs": {
+      "type": "array", "minItems": 1, "maxItems": 1024,
+      "items": {
+        "type": "object", "additionalProperties": false,
+        "required": ["path", "sha256", "bytes"],
+        "properties": {
+          "path": {"$ref": "#/$defs/path"},
+          "sha256": {"$ref": "#/$defs/sha256"},
+          "bytes": {"type": "integer", "minimum": 0}
+        }
+      }
+    },
+    "runs": {
+      "type": "array", "minItems": 1, "maxItems": 64,
+      "items": {
+        "type": "object", "additionalProperties": false,
+        "required": ["path", "blender", "launcher", "export_exit_code", "validate_glb"],
+        "properties": {
+          "path": {"type": "string", "pattern": "^[0-9A-Za-z.]+/(prop|plant|rig)/run[0-9]+$"},
+          "blender": {"$ref": "#/$defs/build"},
+          "launcher": {"$ref": "#/$defs/launcher"},
+          "export_exit_code": {"type": "integer"},
+          "validate_glb": {
+            "type": "object", "maxProperties": 64,
+            "additionalProperties": {
+              "type": "object", "additionalProperties": false,
+              "required": ["exit_code", "output"],
+              "properties": {
+                "exit_code": {"type": "integer"},
+                "output": {"type": "string", "maxLength": 65536}
+              }
+            }
+          }
         }
       }
     }
   },
   "$defs": {
-    "hashes": {
-      "type": "object",
-      "additionalProperties": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+    "text": {"type": "string", "pattern": "^.*\\S.*$"},
+    "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "commit": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
+    "path": {"type": "string", "maxLength": 512, "pattern": "^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*$"},
+    "build": {
+      "type": "object", "additionalProperties": false,
+      "required": ["version", "build_hash", "build_date"],
+      "properties": {
+        "version": {"$ref": "#/$defs/text"},
+        "build_hash": {"$ref": "#/$defs/text"},
+        "build_date": {"$ref": "#/$defs/text"}
+      }
+    },
+    "launcher": {
+      "type": "object", "additionalProperties": false,
+      "required": ["name", "version", "sha256", "exit_code"],
+      "properties": {
+        "name": {"$ref": "#/$defs/text"},
+        "version": {"$ref": "#/$defs/text"},
+        "sha256": {"$ref": "#/$defs/sha256"},
+        "exit_code": {"type": "integer"}
+      }
     }
   }
 }

@@ -47,7 +47,8 @@
         "required": ["path", "sha256"],
         "properties": {
           "path": {"$ref": "#/$defs/text"},
-          "sha256": {"$ref": "#/$defs/sha256"}
+          "sha256": {"$ref": "#/$defs/sha256"},
+          "engine_commit": {"$ref": "#/$defs/commit"}
         }
       }
     },
@@ -119,6 +120,7 @@
   "$defs": {
     "text": {"type": "string", "pattern": "^.*\\S.*$"},
     "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "commit": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
     "count": {"type": "integer", "minimum": 1},
     "vec3": {"type": "array", "minItems": 3, "maxItems": 3, "items": {"type": "number"}},
     "quat": {"type": "array", "minItems": 4, "maxItems": 4, "items": {"type": "number"}},

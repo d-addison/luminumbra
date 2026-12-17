@@ -12,13 +12,21 @@ import tempfile
 from authoring.service.luminumbra_author.contracts import MAX_OUTPUT, digest, read_bounded
 from authoring.service.luminumbra_author.formats import mesh_info
 from authoring.service.luminumbra_author.prefab import encode_glb
+from export_readback import is_socket
 from fixtures.make_fixtures import GlbBuilder
 from kit_geometry import IDENTITY, f32, matrix, mul, scene
 
 
-def close(a, b):
+def close(a, b, abs_tol=1e-6):
     # Allow the final float32 store even at larger world coordinates.
-    return all(math.isclose(x, y, abs_tol=1e-6, rel_tol=2e-7) for x, y in zip(a, b, strict=True))
+    return all(math.isclose(x, y, abs_tol=abs_tol, rel_tol=2e-7) for x, y in zip(a, b, strict=True))
+
+
+# A receipt records world transforms the producer composed from Blender's double precision
+# matrices. The GLB stores float32 locals, and composing a skeleton 6 to 9 bones deep drifts
+# from the claim by up to 1.4e-5 on the delivered rig. Allow 5e-5, about 20 times below the
+# 1 mm socket bar. Compiled readbacks compare GLB-derived values and keep the tight bound.
+CLAIM_TOLERANCE = 5e-5
 
 
 def check_placements(document, receipt):
@@ -30,20 +38,20 @@ def check_placements(document, receipt):
     if len(names) != len(nodes) or len(world) != len(nodes) or names != claims.keys():
         raise ValueError(f"nodes: expected unique selected scene nodes, difference {sorted(names ^ claims.keys())}")
     sockets = {s["name"]: s for s in receipt["sockets"]}
-    expected = {name for name in names if name.lower().startswith("socket_")}
+    expected = {name for name in names if is_socket(name)}
     if expected != sockets.keys():
         raise ValueError(f"sockets: name difference {sorted(expected ^ sockets.keys())}")
     for i, node in enumerate(nodes):
         name = node["name"]
         claim = claims[name]
-        if not close(matrix(claim), world[i]):
+        if not close(matrix(claim), world[i], CLAIM_TOLERANCE):
             raise ValueError(f"nodes.{name}: world translation, rotation or scale differs")
         if name in sockets:
             socket = sockets[name]
             parent = nodes[parents[i]]["name"] if i in parents else None
             if parent != socket["parent"]:
                 raise ValueError(f"sockets.{name}.parent: expected {parent}, got {socket['parent']}")
-            if not close(matrix(dict(socket, scale=claim["scale"])), world[i]):
+            if not close(matrix(dict(socket, scale=claim["scale"])), world[i], CLAIM_TOLERANCE):
                 raise ValueError(f"sockets.{name}: world translation or rotation differs")
     return parents, world
 
@@ -87,7 +95,7 @@ def check_probe(data, document, receipt):
         m = claims[node["name"]]
         for point in range(4):
             expected = [m[12+r] + (m[(point-1)*4+r] if point else 0) for r in range(3)]
-            if (index, point) not in points or not close(points[index, point], expected):
+            if (index, point) not in points or not close(points[index, point], expected, CLAIM_TOLERANCE):
                 raise ValueError(f"compiled placement differs for {node['name']} at basis point {point}")
 
 

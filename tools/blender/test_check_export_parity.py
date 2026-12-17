@@ -17,7 +17,7 @@ from fixtures.make_fixtures import make_document, write_glb
 from validate_glb import parse_glb
 
 VERSIONS = ("5.2.4", "5.2.5")
-BUILDS = ("cd5dc428cce1", "aaaaaaaaaaaa")
+BUILDS = ("cd5dc428cce1", "5f2fd03c4701")
 EXPORTERS = ("blender.gltf.5.2.41", "blender.gltf.5.2.42")
 
 
