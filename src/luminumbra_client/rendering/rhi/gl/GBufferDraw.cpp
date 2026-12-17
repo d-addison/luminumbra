@@ -2,9 +2,12 @@
 #include "../../AttributedGl.h"
 #include "../../FarWorldReplay.h"
 #include "../../GBuffer.h"
+#include "../../ImpostorBake.h"
 #include "../../Mesh.h"
 #include "../../PassShaderLayouts.h"
 #include "../../RenderContext.h"
+#include "../../RenderInputs.h"
+#include "../../passes/PassUniformLocations.h"
 #include "../../passes/StaticDrawPass.h"
 #include "../DrawResources.h"
 #include "../Program.h"
@@ -12,6 +15,7 @@
 #include "Resources.h"
 #include "core/Log.h"
 
+#include <algorithm>
 #include <array>
 #include <glad/glad.h>
 #include <limits>
@@ -105,6 +109,47 @@ GLenum storage_format(const Attachment& image, bool authored) {
     return authored && image.alias == &GBuffer::position_texture ? GL_RGB32F : image.storage;
 }
 
+bool bound_target(const GBufferBegin& stage) {
+    const auto target = Resources::name(stage.resources, stage.target);
+    GLint bound = 0;
+    glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &bound);
+    return target && static_cast<GLuint>(bound) == target &&
+           stage.target == stage.resources.fbo("gbuffer_fbo");
+}
+
+bool sampleable(GLuint name, GLenum dimension) {
+    if (!name || !glIsTexture(name))
+        return false;
+    GLint target = 0;
+    glGetTextureParameteriv(name, GL_TEXTURE_TARGET, &target);
+    return static_cast<GLenum>(target) == dimension;
+}
+
+GLint atlas_side(GLuint image) {
+    if (!sampleable(image, GL_TEXTURE_2D))
+        return 0;
+    GLint width = 0, height = 0, format = 0;
+    glGetTextureLevelParameteriv(image, 0, GL_TEXTURE_WIDTH, &width);
+    glGetTextureLevelParameteriv(image, 0, GL_TEXTURE_HEIGHT, &height);
+    glGetTextureLevelParameteriv(image, 0, GL_TEXTURE_INTERNAL_FORMAT, &format);
+    return width == height && format == GL_RGBA8 ? width : 0;
+}
+
+bool model_array(GLuint name, bool albedo) {
+    if (!sampleable(name, GL_TEXTURE_2D_ARRAY))
+        return false;
+    GLint format = 0;
+    glGetTextureLevelParameteriv(name, 0, GL_TEXTURE_INTERNAL_FORMAT, &format);
+    return format == GL_RGBA8 || (albedo && format == GL_SRGB8_ALPHA8);
+}
+
+bool feedback(const RenderResourceRegistry& resources, GLuint name) {
+    for (const auto& image : attachments)
+        if (name == Resources::texture_name(resources, image.key))
+            return true;
+    return false;
+}
+
 using Images = std::array<GLuint, 5>;
 bool resolve(const RenderResourceRegistry& resources,
              const GBufferSamples& samples,
@@ -119,30 +164,23 @@ bool resolve(const RenderResourceRegistry& resources,
             continue;
         const auto name = Resources::sampled_name(
             resources, handles[unit], unit == 0 ? ViewDimension::Image2D : ViewDimension::Array2D);
-        if (!name || !glIsTexture(name))
+        if (!sampleable(name, unit == 0 ? GL_TEXTURE_2D : GL_TEXTURE_2D_ARRAY) ||
+            feedback(resources, name))
             return false;
-        GLint target = 0;
-        glGetTextureParameteriv(name, GL_TEXTURE_TARGET, &target);
-        if (target != (unit == 0 ? GL_TEXTURE_2D : GL_TEXTURE_2D_ARRAY))
-            return false;
-        for (const auto& image : attachments)
-            if (name == Resources::texture_name(resources, image.key))
-                return false;
         images[unit] = name;
     }
     return true;
 }
 
-bool valid_layout(const GBufferProgram& command) {
-    if (!Gl::program_name(command.program))
+bool valid_layout(ProgramHandle program, bool diagnostic, const char* layout) {
+    if (!Gl::program_name(program))
         return false;
-    const auto* actual = declared_layout(command.program);
+    const auto* actual = declared_layout(program);
     // Diagnostic variants are compiled by their capture scope and have no
     // independent sampler declaration.
     if (!actual)
-        return command.diagnostic;
-    const auto* expected = FindPassExpectedLayout(
-        command.producer == GBufferProducer::Skinned ? "gbuffer_skinned" : "gbuffer_geometry");
+        return diagnostic;
+    const auto* expected = FindPassExpectedLayout(layout);
     if (!expected || actual->pass_name != expected->pass_name ||
         actual->samplers.size() != expected->samplers.size())
         return false;
@@ -153,6 +191,13 @@ bool valid_layout(const GBufferProgram& command) {
             return false;
     }
     return true;
+}
+
+bool valid_layout(const GBufferProgram& command) {
+    const char* layout = command.producer == GBufferProducer::Static    ? "gbuffer_static"
+                         : command.producer == GBufferProducer::Skinned ? "gbuffer_skinned"
+                                                                        : "gbuffer_geometry";
+    return valid_layout(command.program, command.diagnostic, layout);
 }
 } // namespace
 
@@ -257,6 +302,21 @@ bool Gl::bind_gbuffer(const GBufferProgram& command) {
     if (!stage.target || stage.target != stage.resources.fbo("gbuffer_fbo") ||
         !valid_layout(command) || !resolve(stage.resources, stage.samples, images))
         return false;
+    std::array<GLuint, 3> models{};
+    if (command.producer == GBufferProducer::Static) {
+        if (!bound_target(stage))
+            return false;
+        const std::array handles{
+            command.models.albedo, command.models.normal, command.models.surface};
+        for (std::size_t i = 0; i < models.size(); ++i) {
+            if (!handles[i])
+                continue;
+            models[i] =
+                Resources::sampled_name(stage.resources, handles[i], ViewDimension::Array2D);
+            if (!model_array(models[i], i == 0) || feedback(stage.resources, models[i]))
+                return false;
+        }
+    }
     bind_program(command.program);
     // Unit 3 must remain an array even for terrain. Units 5 and 6 are
     // inherited static-only samplers with explicit shader bindings.
@@ -266,6 +326,13 @@ bool Gl::bind_gbuffer(const GBufferProgram& command) {
                                "u_skinnedTextures",
                                "u_terrainRoughness"};
     for (unsigned unit = 0; unit < images.size(); ++unit) {
+        if (unit == 4 && command.producer == GBufferProducer::Static) {
+            // Preserve the legacy order and the active roughness unit on an empty frame.
+            glActiveTexture(GL_TEXTURE5);
+            glBindTexture(GL_TEXTURE_2D_ARRAY, models[1] ? models[1] : images[2]);
+            glActiveTexture(GL_TEXTURE6);
+            glBindTexture(GL_TEXTURE_2D_ARRAY, models[2] ? models[2] : images[1]);
+        }
         glActiveTexture(GL_TEXTURE0 + unit);
         glBindTexture(unit == 0 ? GL_TEXTURE_2D : GL_TEXTURE_2D_ARRAY, images[unit]);
         set_uniform(command.program, names[unit], static_cast<int>(unit));
@@ -417,6 +484,354 @@ void finish_skinned() {
     glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
 }
 
+namespace {
+struct BatchLocations {
+    GLint material, albedo, normal, alpha, normals_bound, surface, two_sided, metallic, wind, flat,
+        leaf;
+};
+
+struct InstanceStorage {
+    GLuint matrices = 0, tints = 0, quads = 0, vao = 0;
+    mutable PassParameterCache<ProgramHandle, BatchLocations> locations;
+    mutable ResourceTable caster_images;
+    ~InstanceStorage() {
+        if (vao)
+            glDeleteVertexArrays(1, &vao);
+        const GLuint buffers[]{matrices, tints, quads};
+        glDeleteBuffers(3, buffers);
+    }
+};
+
+auto& instance_streams() {
+    static thread_local ResourcePool<ResourceKind::Buffer, InstanceStorage> pool;
+    return pool;
+}
+
+void columns(GLuint first, GLuint count, GLsizei stride) {
+    for (GLuint i = 0; i < count; ++i) {
+        glEnableVertexAttribArray(first + i);
+        glVertexAttribPointer(first + i,
+                              4,
+                              GL_FLOAT,
+                              GL_FALSE,
+                              stride,
+                              reinterpret_cast<const void*>(sizeof(Vec4) * i));
+        glVertexAttribDivisor(first + i, 1);
+    }
+}
+
+bool active_program(ProgramHandle handle) {
+    const auto name = Gl::program_name(handle);
+    GLint active = 0;
+    glGetIntegerv(GL_CURRENT_PROGRAM, &active);
+    return name && static_cast<GLuint>(active) == name;
+}
+
+bool valid_instances(const InstanceBatch& batch, Gl::MeshNames mesh) {
+    if (!mesh.vao || !mesh.vbo || !mesh.ebo || batch.matrices.empty() || !batch.indices ||
+        batch.indices > static_cast<u32>(std::numeric_limits<GLsizei>::max()) ||
+        buffer_size(mesh.ebo) != static_cast<GLint64>(batch.indices) * 4)
+        return false;
+    // Only LMSH owns free attribute slots 3..7. Never reconfigure an LMS2 palette.
+    GLint elements = 0, stride = 0, source = 0;
+    glGetVertexArrayiv(mesh.vao, GL_ELEMENT_ARRAY_BUFFER_BINDING, &elements);
+    glGetVertexArrayIndexediv(mesh.vao, 0, GL_VERTEX_BINDING_STRIDE, &stride);
+    glGetVertexArrayIndexediv(mesh.vao, 0, GL_VERTEX_BINDING_BUFFER, &source);
+    return static_cast<GLuint>(elements) == mesh.ebo && stride == sizeof(Vertex) &&
+           static_cast<GLuint>(source) == mesh.vbo;
+}
+
+template<class T>
+void upload(GLuint buffer, std::span<const T> data) {
+    glBindBuffer(GL_ARRAY_BUFFER, buffer);
+    glBufferSubData(GL_ARRAY_BUFFER, 0, static_cast<GLsizeiptr>(data.size_bytes()), data.data());
+}
+
+void draw_indexed(u32 indices, std::size_t count) {
+    AttributedGl::Submit(glDrawElementsInstanced,
+                         GLenum{GL_TRIANGLES},
+                         static_cast<GLsizei>(indices),
+                         GLenum{GL_UNSIGNED_INT},
+                         nullptr,
+                         static_cast<GLsizei>(count));
+}
+
+void set_cull(bool enabled) {
+    if (enabled)
+        glEnable(GL_CULL_FACE);
+    else
+        glDisable(GL_CULL_FACE);
+}
+
+bool valid_layer(GLuint texture, int layer) {
+    if (layer < 0)
+        return true;
+    if (!texture)
+        return false;
+    GLint depth = 0;
+    glGetTextureLevelParameteriv(texture, 0, GL_TEXTURE_DEPTH, &depth);
+    return layer < depth;
+}
+} // namespace
+
+StaticSamples static_samples(RenderResourceRegistry& resources, const GBufferPassInput& input) {
+    const auto array = [&](const char* label, u32 name) {
+        return Resources::import_texture(resources, label, name, ViewDimension::Array2D);
+    };
+    return {array("static_model_albedo", input.static_model_texture_array),
+            array("static_model_normal", input.static_model_normal_array),
+            array("static_model_surface", input.static_model_surface_array)};
+}
+
+TextureHandle Gl::Resources::adopt_atlas_image(RenderResourceRegistry& registry,
+                                               const char* key,
+                                               u32& name,
+                                               u32 side) {
+    TextureDesc desc;
+    desc.width = desc.height = side;
+    desc.internal_format = GL_RGBA8;
+    desc.format = GL_RGBA;
+    desc.type = GL_UNSIGNED_BYTE;
+    desc.min_filter = desc.mag_filter = GL_LINEAR;
+    desc.wrap_s = desc.wrap_t = GL_CLAMP_TO_EDGE;
+    desc.expected_layout = "sampled";
+    const auto bytes = RenderResourceRegistry::texture_allocation_bytes(desc);
+    const auto [it, inserted] = registry.m_owned_textures.try_emplace(key);
+    if (!inserted)
+        throw std::logic_error("Duplicate impostor atlas image");
+    try {
+        const auto handle = registry.m_table->insert<ResourceKind::Texture>(name);
+        it->second = {std::exchange(name, 0), desc, bytes, handle};
+        return handle;
+    } catch (...) {
+        registry.m_owned_textures.erase(it);
+        throw;
+    }
+}
+
+InstanceStreams::~InstanceStreams() {
+    reset();
+}
+void InstanceStreams::reset() {
+    instance_streams().retire(std::exchange(handle_, {}));
+}
+TextureHandle InstanceStreams::caster_texture(u32 name) const {
+    const auto* storage = instance_streams().find(handle_);
+    return storage ? storage->caster_images.borrow<ResourceKind::Texture>(
+                         "shadow_albedo", name, ViewDimension::Array2D)
+                   : TextureHandle{};
+}
+u32 InstanceStreams::inventory_name() const {
+    const auto* storage = instance_streams().find(handle_);
+    return storage ? storage->matrices : 0;
+}
+
+void InstanceStreams::create() {
+    auto storage = std::make_unique<InstanceStorage>();
+    const auto allocate = [](GLuint& name, std::size_t stride, const char* label) {
+        glGenBuffers(1, &name);
+        if (!name)
+            return false;
+        glBindBuffer(GL_ARRAY_BUFFER, name);
+        Gl::label_gl_object(GL_BUFFER, name, label);
+        const auto bytes = static_cast<GLsizeiptr>(kStaticInstanceCapacity * stride);
+        glBufferData(GL_ARRAY_BUFFER, bytes, nullptr, GL_DYNAMIC_DRAW);
+        return buffer_size(name) == bytes;
+    };
+    if (!allocate(storage->matrices, sizeof(Mat4), "static_mesh.instance_matrices") ||
+        !allocate(storage->tints, sizeof(Vec3), "static_mesh.instance_tints") ||
+        !allocate(storage->quads, sizeof(ImpostorInstance), "tree_impostors.instances")) {
+        glBindBuffer(GL_ARRAY_BUFFER, 0);
+        return;
+    }
+    glGenVertexArrays(1, &storage->vao);
+    if (!storage->vao) {
+        glBindBuffer(GL_ARRAY_BUFFER, 0);
+        return;
+    }
+    glBindVertexArray(storage->vao);
+    Gl::label_gl_object(GL_VERTEX_ARRAY, storage->vao, "tree_impostors.vao");
+    columns(0, 5, sizeof(ImpostorInstance));
+    glBindVertexArray(0);
+    glBindBuffer(GL_ARRAY_BUFFER, 0);
+    const auto name = storage->matrices;
+    const auto handle = instance_streams().insert(name, std::move(storage));
+    if (handle) {
+        reset();
+        handle_ = handle;
+    }
+}
+
+bool Gl::draw_instances(const InstanceDraw& draw) {
+    const auto& pipeline = draw.pipeline;
+    const auto& batch = draw.batch;
+    const auto* storage = instance_streams().find(batch.streams);
+    const auto mesh = Resources::mesh_names(batch.geometry);
+    const auto* texture = draw.texture;
+    if (!storage || pipeline.producer != GBufferProducer::Static || !bound_target(pipeline.stage) ||
+        !active_program(pipeline.program) || !valid_layout(pipeline) ||
+        !valid_instances(batch, mesh) || batch.matrices.size() != draw.tints.size() ||
+        (draw.split_ids && !pipeline.diagnostic))
+        return false;
+    const auto& samples = pipeline.stage.samples;
+    const auto& models = pipeline.models;
+    const auto image = [&](TextureHandle handle) {
+        return Resources::sampled_name(pipeline.stage.resources, handle, ViewDimension::Array2D);
+    };
+    const auto source = texture ? models.albedo : (samples.skin ? samples.skin : samples.terrain);
+    const auto albedo = image(source);
+    if ((source && !albedo) ||
+        (texture && (!albedo || !valid_layer(albedo, texture->albedoLayer) ||
+                     !valid_layer(image(models.normal ? models.normal : samples.normals),
+                                  texture->normalLayer) ||
+                     !valid_layer(image(models.surface ? models.surface : samples.terrain),
+                                  texture->surfaceLayer))))
+        return false;
+
+    // Resolve the whole batch layout once per program generation. Diagnostic
+    // and reload links have distinct handles even when GL recycles the name.
+    const auto& loc = storage->locations.Get(pipeline.program, [&] {
+        const auto name = program_name(pipeline.program);
+        const auto get = [&](const char* key) {
+            return glGetUniformLocation(name, key);
+        };
+        return BatchLocations{get("u_materialId"),
+                              get("u_skinnedAlbedoLayer"),
+                              get("u_skinnedNormalLayer"),
+                              get("u_alphaTest"),
+                              get("u_staticNormalsBound"),
+                              get("u_staticSurfaceLayer"),
+                              get("u_staticDoubleSided"),
+                              get("u_staticMetallicFactor"),
+                              get("u_windStrength"),
+                              get("u_forceFlat"),
+                              get("u_leafSurface")};
+    });
+    glUniform1i(loc.material, draw.material);
+    glActiveTexture(GL_TEXTURE3);
+    glBindTexture(GL_TEXTURE_2D_ARRAY, albedo);
+    glUniform1i(loc.albedo, texture ? texture->albedoLayer : -1);
+    glUniform1i(loc.normal, texture ? texture->normalLayer : -1);
+    glUniform1i(loc.alpha, draw.alpha_test);
+    glUniform1i(loc.normals_bound, texture != nullptr);
+    glUniform1i(loc.surface, texture ? texture->surfaceLayer : -1);
+    glUniform1i(loc.two_sided, texture && texture->doubleSided);
+    if (texture)
+        glUniform1f(loc.metallic, texture->metallicFactor);
+    glUniform1f(loc.wind, draw.wind);
+    glUniform1i(loc.flat, draw.flat);
+    glUniform1i(loc.leaf, draw.leaf_surface);
+    set_cull(draw.cull);
+    for (std::size_t offset = 0; offset < batch.matrices.size();
+         offset += kStaticInstanceCapacity) {
+        const auto count = std::min(kStaticInstanceCapacity, batch.matrices.size() - offset);
+        glBindVertexArray(mesh.vao);
+        PreserveReplayObject(ReplayObjectKind::VertexArray, mesh.vao);
+        upload(storage->matrices, batch.matrices.subspan(offset, count));
+        columns(3, 4, sizeof(Mat4));
+        upload(storage->tints, draw.tints.subspan(offset, count));
+        glEnableVertexAttribArray(7);
+        glVertexAttribPointer(7, 3, GL_FLOAT, GL_FALSE, sizeof(Vec3), nullptr);
+        glVertexAttribDivisor(7, 1);
+        if (draw.split_ids) {
+            for (GLuint instance = 0; instance < count; ++instance) {
+                draw.identity(pipeline.program);
+                AttributedGl::Submit(glDrawElementsInstancedBaseInstance,
+                                     GLenum{GL_TRIANGLES},
+                                     static_cast<GLsizei>(batch.indices),
+                                     GLenum{GL_UNSIGNED_INT},
+                                     nullptr,
+                                     1,
+                                     instance);
+            }
+        } else {
+            draw_indexed(batch.indices, count);
+        }
+        glBindVertexArray(0);
+    }
+    return true;
+}
+
+void finish_instances(bool cull) {
+    set_cull(cull);
+}
+
+// ShadowDraw has already selected the layer, matrix and depth policy.
+bool bind_casters(ProgramHandle program, BufferHandle streams, float time, TextureHandle image) {
+    const auto* storage = instance_streams().find(streams);
+    if (!storage || !active_program(program))
+        return false;
+    const auto* slot = storage->caster_images.find(image);
+    const auto albedo = slot ? slot->object : 0;
+    if (image && !model_array(albedo, true))
+        return false;
+    set_uniform(program, "u_time", time);
+    glActiveTexture(GL_TEXTURE3);
+    glBindTexture(GL_TEXTURE_2D_ARRAY, albedo);
+    return true;
+}
+
+bool Gl::draw_casters(const CasterDraw& draw) {
+    const auto& batch = draw.batch;
+    const auto* storage = instance_streams().find(batch.streams);
+    const auto mesh = Resources::mesh_names(batch.geometry);
+    if (!storage || !active_program(draw.program) || !valid_instances(batch, mesh) ||
+        batch.matrices.size() > kStaticInstanceCapacity)
+        return false;
+    const auto* slot = storage->caster_images.find(draw.albedo);
+    if ((draw.albedo && !slot) || !valid_layer(slot ? slot->object : 0, draw.albedo_layer))
+        return false;
+    set_uniform(draw.program, "u_alphaTest", draw.alpha_test);
+    set_uniform(draw.program, "u_albedoLayer", draw.albedo_layer);
+    set_uniform(draw.program, "u_windStrength", draw.wind);
+    set_cull(!draw.two_sided);
+    glCullFace(GL_FRONT);
+    glBindVertexArray(mesh.vao);
+    upload(storage->matrices, batch.matrices);
+    columns(3, 4, sizeof(Mat4));
+    draw_indexed(batch.indices, batch.matrices.size());
+    return true;
+}
+void finish_casters() {
+    glBindVertexArray(0);
+    glEnable(GL_CULL_FACE);
+}
+
+bool Gl::draw_impostors(const ImpostorDraw& draw) {
+    const auto* storage = instance_streams().find(draw.streams);
+    if (!storage || draw.instances.empty() || draw.grid <= 0 || !bound_target(draw.stage) ||
+        !valid_layout(draw.program, draw.diagnostic, "gbuffer_impostor"))
+        return false;
+    const auto atlas = [&](TextureHandle handle) {
+        return Resources::sampled_name(draw.stage.resources, handle, ViewDimension::Image2D);
+    };
+    const auto albedo = atlas(draw.images.albedo);
+    const auto normal = atlas(draw.images.normal);
+    if (!albedo || !normal || albedo == normal)
+        return false;
+    const auto side = atlas_side(albedo);
+    if (!side || side % draw.grid || side != atlas_side(normal) ||
+        feedback(draw.stage.resources, albedo) || feedback(draw.stage.resources, normal))
+        return false;
+    bind_program(draw.program);
+    draw.parameters(draw.program);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, albedo);
+    glActiveTexture(GL_TEXTURE1);
+    glBindTexture(GL_TEXTURE_2D, normal);
+    for (std::size_t offset = 0; offset < draw.instances.size();
+         offset += kStaticInstanceCapacity) {
+        const auto count = std::min(kStaticInstanceCapacity, draw.instances.size() - offset);
+        upload(storage->quads, draw.instances.subspan(offset, count));
+        glBindVertexArray(storage->vao);
+        glDisable(GL_CULL_FACE);
+        AttributedGl::Submit(
+            glDrawArraysInstanced, GLenum{GL_TRIANGLE_STRIP}, 0, 4, static_cast<GLsizei>(count));
+        glBindVertexArray(0);
+    }
+    return true;
+}
+
 void GBufferCaller::save(const GBuffer& target, bool cull) {
     original_ = target.fbo_id;
     cull_ = cull;
@@ -451,4 +866,37 @@ void finish_gbuffer() {
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
 }
 } // namespace Rhi
+
+void ImpostorAtlasTextures::discard() {
+    if (albedoTex || normalTex)
+        DeleteImpostorTextures(std::exchange(albedoTex, 0), std::exchange(normalTex, 0));
+}
+
+void Rhi::ImpostorImages::retire(RenderResourceRegistry& resources) {
+    if (albedo)
+        (void)resources.release(std::exchange(albedo, {}));
+    if (normal)
+        (void)resources.release(std::exchange(normal, {}));
+}
+
+Rhi::ImpostorImages ImpostorAtlasTextures::adopt(RenderResourceRegistry& resources, u32 side) {
+    using Rhi::Gl::Resources;
+    Rhi::ImpostorImages images;
+    try {
+        if (!drawable() || !side || grid <= 0 || side % static_cast<u32>(grid) ||
+            albedoTex == normalTex || static_cast<u32>(Rhi::atlas_side(albedoTex)) != side ||
+            static_cast<u32>(Rhi::atlas_side(normalTex)) != side)
+            throw std::invalid_argument("Invalid baked impostor atlas");
+        images.albedo =
+            Resources::adopt_atlas_image(resources, "tree_impostor_albedo", albedoTex, side);
+        images.normal =
+            Resources::adopt_atlas_image(resources, "tree_impostor_normal", normalTex, side);
+        return images;
+    } catch (...) {
+        // The second insertion may fail. Release only this attempt's generations.
+        images.retire(resources);
+        discard();
+        throw;
+    }
+}
 } // namespace Luminumbra::Rendering

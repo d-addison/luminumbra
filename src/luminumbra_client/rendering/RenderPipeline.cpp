@@ -439,26 +439,17 @@ bool RenderPipeline::startup(u32 screen_width,
             TreeImpostorsRequested(Core::ReadEnvironment("LUMIN_TREE_IMPOSTORS"));
         if (m_staticModelContentEnabled && (requested || m_canopy)) {
             const auto g = m_canopy ? m_canopy->grid : OctaImpostorGrid{12, 384};
-            const auto ia = m_canopy
-                                ? BakeCanopyAtlas(*m_canopy, TreeMaterials(*this))
-                                : BakeTreeImpostorAtlasToTextures(m_root_path.string(), *this, g);
+            auto ia = m_canopy ? BakeCanopyAtlas(*m_canopy, TreeMaterials(*this))
+                               : BakeTreeImpostorAtlasToTextures(m_root_path.string(), *this, g);
             if (m_canopy && !ia.drawable())
                 throw std::runtime_error("canopy refused: " + ia.error);
             if (!requested) {
-                DeleteImpostorTextures(ia.albedoTex, ia.normalTex);
+                ia.discard();
             } else if (ia.drawable()) {
-                m_treeImpostorAlbedo = ia.albedoTex;
-                m_treeImpostorNormal = ia.normalTex;
                 m_treeImpostorGrid = ia.grid;
                 m_treeImpostorAtlasSize = g.gridResolution * g.tileResolution;
-                TextureDesc atlas;
-                atlas.width = static_cast<u32>(m_treeImpostorAtlasSize);
-                atlas.height = atlas.width;
-                atlas.internal_format = GL_RGBA8;
-                m_render_registry.track_texture_allocation(
-                    "tree_impostor_albedo", m_treeImpostorAlbedo, atlas);
-                m_render_registry.track_texture_allocation(
-                    "tree_impostor_normal", m_treeImpostorNormal, atlas);
+                m_treeImpostorImages =
+                    ia.adopt(m_render_registry, static_cast<u32>(m_treeImpostorAtlasSize));
                 m_treeImpostorRadius = ia.radius;
                 m_treeImpostorCenter = glm::vec3(ia.center.x, ia.center.y, ia.center.z);
                 m_treeImpostorsEnabled = true;
@@ -1897,11 +1888,10 @@ RenderPipeline::RuntimeRenderStats RenderPipeline::get_runtime_render_stats() co
     atlas.width = static_cast<u32>(m_treeImpostorAtlasSize);
     atlas.height = atlas.width;
     atlas.internal_format = GL_RGBA8;
-    for (const GLuint texture : {m_treeImpostorAlbedo, m_treeImpostorNormal}) {
-        if (texture) {
+    for (const auto texture : {m_treeImpostorImages.albedo, m_treeImpostorImages.normal}) {
+        if (m_render_registry.valid(texture))
             stats.tree_impostor_texture_bytes +=
                 RenderResourceRegistry::texture_allocation_bytes(atlas);
-        }
     }
     stats.estimated_vram_bytes = m_render_registry.allocated_bytes();
 
@@ -2099,8 +2089,8 @@ RenderPipeline::RenderResourceRegistryStats RenderPipeline::get_resource_registr
     stats.textures += count(m_staticModelTextureArray);
     stats.textures += count(m_staticModelNormalArray);
     stats.textures += count(m_staticModelSurfaceArray);
-    stats.textures += count(m_treeImpostorAlbedo);
-    stats.textures += count(m_treeImpostorNormal);
+    stats.textures += m_render_registry.valid(m_treeImpostorImages.albedo) ? 1u : 0u;
+    stats.textures += m_render_registry.valid(m_treeImpostorImages.normal) ? 1u : 0u;
     stats.textures += count(m_materialLUT);
     stats.textures += count(GlResources::name(m_render_registry, m_post_pass->lut()));
     stats.textures += count(m_lighting_pass->environment_brdf_texture());
@@ -2170,9 +2160,10 @@ RenderPipeline::RenderResourceRegistryStats RenderPipeline::get_resource_registr
     // accurate (debug-labelled, and empty after shutdown -- the pool/MDI buffers
     // are released in cleanup_gpu_resources).
     for (const ChunkGeometryPool::Block& block : m_chunk_geometry_pool.blocks()) {
-        stats.vertex_arrays += block.vao != 0 ? 1u : 0u;
-        stats.buffers += block.vbo != 0 ? 1u : 0u;
-        stats.buffers += block.ebo != 0 ? 1u : 0u;
+        if (block.geometry) {
+            ++stats.vertex_arrays;
+            stats.buffers += 2;
+        }
     }
     stats.buffers += m_mdi_stream.buffer_count();
     for (const auto& [id, data] : m_water_render_data) {
@@ -3775,8 +3766,7 @@ void RenderPipeline::execute_stage_gbuffer(const Camera& camera) {
             return static_model_tex(mesh_path);
         };
         gbuffer_input.tree_impostor_enabled = tree_impostor_enabled();
-        gbuffer_input.tree_impostor_albedo = tree_impostor_albedo();
-        gbuffer_input.tree_impostor_normal = tree_impostor_normal();
+        gbuffer_input.tree_impostor_images = m_treeImpostorImages;
         gbuffer_input.tree_impostor_grid = tree_impostor_grid();
         gbuffer_input.tree_impostor_radius = tree_impostor_radius();
         gbuffer_input.tree_impostor_center = tree_impostor_center();
@@ -5299,11 +5289,8 @@ void RenderPipeline::cleanup_gpu_resources() {
         glDeleteTextures(1, &m_terrainRoughnessArray);
         m_terrainRoughnessArray = 0;
     }
-    for (auto* texture : {&m_staticModelTextureArray,
-                          &m_staticModelNormalArray,
-                          &m_staticModelSurfaceArray,
-                          &m_treeImpostorAlbedo,
-                          &m_treeImpostorNormal}) {
+    for (auto* texture :
+         {&m_staticModelTextureArray, &m_staticModelNormalArray, &m_staticModelSurfaceArray}) {
         if (*texture) {
             glDeleteTextures(1, texture);
             *texture = 0;
@@ -5311,6 +5298,7 @@ void RenderPipeline::cleanup_gpu_resources() {
     }
     m_staticModelTextures.clear();
     m_staticModelNextLayer = 0;
+    m_treeImpostorImages.retire(m_render_registry);
     m_treeImpostorsEnabled = false;
     m_treeImpostorCoverage = {};
     m_treeImpostorGrid = 0;

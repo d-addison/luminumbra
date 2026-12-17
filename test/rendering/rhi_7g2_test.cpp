@@ -198,9 +198,10 @@ TEST(RhiMigration, SkinPaletteAndBounds) {
     TestSupport::MigrationCapture capture(luminumbra_shieldrt::GlString(GL_RENDERER),
                                           luminumbra_shieldrt::GlString(GL_VERSION));
     SkinScene scene(capture);
-    const auto* mesh = scene.pass.cached_mesh(scene.key, true);
-    ASSERT_NE(mesh, nullptr);
-    ASSERT_EQ(mesh->jointCount, 2u);
+    const auto mesh = scene.pass.cached_mesh(scene.key, true);
+    if (!mesh.has_value())
+        FAIL() << "Missing skinned mesh";
+    ASSERT_EQ(mesh->joint_count, 2u);
     ASSERT_NE(scene.pass.joint_palette_ssbo(), 0u);
     for (unsigned scale : {2u, 1u}) {
         scene.resize(scale);
@@ -240,8 +241,9 @@ TEST(GBufferDraw, RefusesInvalidSkinsBeforeWritingOrJoining) {
                                          luminumbra_shieldrt::GlString(GL_VERSION));
     SkinScene scene(output);
     scene.resize(1);
-    const auto* mesh = scene.pass.cached_mesh(scene.key, true);
-    ASSERT_NE(mesh, nullptr);
+    const auto mesh = scene.pass.cached_mesh(scene.key, true);
+    if (!mesh.has_value())
+        FAIL() << "Missing skinned mesh";
     const Rhi::GBufferBegin stage{scene.resources,
                                   scene.pass.gbuffer().target,
                                   {64, 32},
@@ -265,7 +267,7 @@ TEST(GBufferDraw, RefusesInvalidSkinsBeforeWritingOrJoining) {
         ++joins;
     };
     const Rhi::SkinnedDraw valid{program,
-                                 mesh->geometry(),
+                                 mesh->geometry,
                                  storage.handle(),
                                  6,
                                  2,

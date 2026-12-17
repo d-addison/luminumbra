@@ -1,9 +1,12 @@
 #pragma once
+#include "../GBufferInstanceData.h"
 #include "GraphicsDevice.h"
 
 namespace Luminumbra::Rendering {
 struct GBuffer;
 struct StaticCallerState;
+struct StaticModelTex;
+struct GBufferPassInput;
 
 namespace Rhi {
 
@@ -21,14 +24,85 @@ struct GBufferBegin {
 };
 enum class GBufferProducer {
     Terrain,
-    Skinned
+    Skinned,
+    Static
+};
+
+// One generation owns the paired matrix/tint streams, plus the billboard
+// view and its interleaved stream. All instance spans are consumed inline.
+class InstanceStreams {
+public:
+    InstanceStreams() = default;
+    ~InstanceStreams();
+    InstanceStreams(const InstanceStreams&) = delete;
+    InstanceStreams& operator=(const InstanceStreams&) = delete;
+    void create();
+    void reset();
+    BufferHandle handle() const {
+        return handle_;
+    }
+    // Legacy hosts still lend their array for the duration of the shadow callback.
+    TextureHandle caster_texture(u32 name) const;
+    u32 inventory_name() const;
+
+private:
+    BufferHandle handle_;
+};
+
+struct StaticSamples {
+    TextureHandle albedo, normal, surface;
 };
 struct GBufferProgram {
     const GBufferBegin& stage;
     ProgramHandle program;
     bool diagnostic;
     GBufferProducer producer = GBufferProducer::Terrain;
+    StaticSamples models{};
 };
+
+StaticSamples static_samples(RenderResourceRegistry&, const GBufferPassInput&);
+struct InstanceBatch {
+    BufferHandle streams;
+    GeometryHandle geometry;
+    u32 indices;
+    std::span<const Mat4> matrices;
+};
+
+struct InstanceDraw {
+    const GBufferProgram& pipeline;
+    InstanceBatch batch;
+    std::span<const Vec3> tints;
+    int material;
+    const StaticModelTex* texture;
+    float wind;
+    int alpha_test;
+    bool flat, leaf_surface, cull, split_ids;
+    ParameterWriter identity;
+};
+
+struct CasterDraw {
+    ProgramHandle program;
+    TextureHandle albedo;
+    InstanceBatch batch;
+    int alpha_test, albedo_layer;
+    float wind;
+    bool two_sided;
+};
+
+struct ImpostorDraw {
+    const GBufferBegin& stage;
+    ProgramHandle program;
+    bool diagnostic;
+    BufferHandle streams;
+    ImpostorImages images;
+    int grid;
+    std::span<const ImpostorInstance> instances;
+    ParameterWriter parameters;
+};
+
+bool bind_casters(ProgramHandle program, BufferHandle streams, float time, TextureHandle albedo);
+void finish_instances(bool cull);
+void finish_casters();
 
 class JointPalette {
 public:
@@ -63,6 +137,9 @@ namespace Gl {
 bool begin_gbuffer(const GBufferBegin&);
 bool bind_gbuffer(const GBufferProgram&);
 bool draw_skinned(const SkinnedDraw&);
+bool draw_instances(const InstanceDraw&);
+bool draw_casters(const CasterDraw&);
+bool draw_impostors(const ImpostorDraw&);
 } // namespace Gl
 
 void create_gbuffer(GBuffer&, RenderResourceRegistry&, Extent, bool authored);

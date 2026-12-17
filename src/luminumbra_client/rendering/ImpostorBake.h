@@ -43,9 +43,13 @@ ImpostorBakeResult BakeTreeImpostorAtlas(const std::string& outPpmPath,
                                          const RenderPipeline& rp,
                                          const OctaImpostorGrid& grid);
 
-// Runtime LOD3 still consumes the two texture names. On success the caller
-// owns both and releases them together via DeleteImpostorTextures. The local
-// bounding sphere sizes the billboard to match the geometry it replaces.
+class RenderResourceRegistry;
+namespace Rhi {
+struct ImpostorImages;
+}
+
+// A successful bake owns both colors until the caller discards them or
+// transfers them to the runtime registry. Draws only receive generations.
 struct ImpostorAtlasTextures {
     bool ok = false;
     unsigned int albedoTex = 0; // linear albedo, alpha zero outside the silhouette
@@ -58,6 +62,8 @@ struct ImpostorAtlasTextures {
     double max_switch_pixels = 0;
     double min_iou = 0; // Zero for legacy packs without reference views.
 
+    void discard();
+    [[nodiscard]] Rhi::ImpostorImages adopt(RenderResourceRegistry& resources, unsigned int side);
     bool drawable() const {
         return ok && albedoTex != 0 && normalTex != 0 && alpha_coverage.usable();
     }

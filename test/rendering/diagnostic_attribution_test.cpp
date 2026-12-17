@@ -14,6 +14,7 @@
 #include "rendering/passes/GlassOitPass.h"
 #include "rendering/passes/WaterPass.h"
 #include "rendering/passes/WaterfallPass.h"
+#include "rendering/rhi/gl/Resources.h"
 #include "world/TerrainPresetLoader.h"
 
 #define GLFW_INCLUDE_NONE
@@ -346,11 +347,14 @@ TEST(DiagnosticAttribution, DeferredVertexSiblingsSelectVariantsAndUploadInteger
     EXPECT_EQ(Count(pass, "diagnostic_uniforms.Cache(*shader)"), 3u);
     Contains(pass, "? \"instanced_static_mesh_ladder\"");
     Contains(pass, "? \"skinned_mesh_ladder\"");
-    Contains(pass, "std::numeric_limits<GLsizei>::max()");
-    Contains(pass, "diagnostic_static_mesh_index_count");
-    ASSERT_NE(pass.find("glDrawElementsInstancedBaseInstance"), std::string::npos);
-    EXPECT_LT(pass.find("diagnostic_static_mesh_index_count"),
-              pass.find("glDrawElementsInstancedBaseInstance"));
+    const auto instances = Body(pass, "void GBufferPass::geometry_pass_static_meshes(");
+    Contains(instances, "std::numeric_limits<std::int32_t>::max()");
+    Before(instances, "diagnostic_static_mesh_index_count", "encoder.draw_instances(");
+    const auto adapter = Read(kGBufferAdapter);
+    Contains(Body(adapter, "bool valid_instances("), "std::numeric_limits<GLsizei>::max()");
+    Before(Body(adapter, "bool Gl::draw_instances("),
+           "valid_instances(",
+           "glDrawElementsInstancedBaseInstance");
     const auto write =
         Body((Read(kTargets) + Read(kPass)), "void GBufferDiagnosticCapture::write(");
     Contains(write, "state_->table.submit(submission, id)");
@@ -417,20 +421,25 @@ TEST(DiagnosticAttribution, InactivePassGuardsAllSnapshotAndRestoreWork) {
 TEST(DiagnosticAttribution, StaticInstancesSubmitOnceEachWithTheResolvedLod) {
     const auto pass = Body(Read(kPass), "void GBufferPass::geometry_pass_static_meshes(");
     Contains(pass, "batch.drawPath == LodMeshPath(batch.basePath, level)");
-    Contains(pass, "for (GLsizei instance = 0; instance < instance_count; ++instance)");
     Contains(pass, ".lod = resolved_lod");
-    Contains(pass, "glDrawElementsInstancedBaseInstance");
-    Contains(pass, "static_cast<GLuint>(instance)");
+    Contains(pass, ".split_ids = capture != nullptr");
+    Contains(pass, "Rhi::ParameterWriter(join)");
+    Before(pass, "capture->write(", "encoder.draw_instances(");
     Contains(pass, "batch.basePath.size() > 1024 || batch.drawPath.size() > 1024");
     Contains(pass, "static_mesh_identity_path_limit");
     // An unrecordable identity path still draws; only the index-count refusal skips.
     Contains(pass, "!identity_path_unrecordable && level < kTreeLodCount");
     EXPECT_EQ(pass.find("capture->unsupported(\"static_mesh_identity_path_limit\")"),
               std::string::npos);
-    Contains(pass,
-             "} else {\n                "
-             "Luminumbra::Rendering::AttributedGl::Submit(glDrawElementsInstanced,");
-    EXPECT_LT(pass.find("capture->write("), pass.find("glDrawElementsInstancedBaseInstance"));
+    const auto adapter = Read(kGBufferAdapter);
+    const auto instances = WithoutWhitespace(Body(adapter, "bool Gl::draw_instances("));
+    Contains(instances, "for(GLuintinstance=0;instance<count;++instance)");
+    Before(instances,
+           "draw.identity(pipeline.program)",
+           "AttributedGl::Submit(glDrawElementsInstancedBaseInstance,");
+    Contains(instances, "nullptr,1,instance);");
+    Contains(instances, "}else{draw_indexed(batch.indices,count);");
+    Contains(Body(adapter, "void draw_indexed("), "AttributedGl::Submit(glDrawElementsInstanced,");
     const auto skinned = Body(Read(kPass), "void GBufferPass::geometry_pass_skinned_meshes(");
     Contains(skinned, ".mesh_path = mesh_info.meshPath");
     Before(skinned, "capture->write(", "encoder.draw_skinned(");
@@ -1082,7 +1091,9 @@ public:
         return true;
     }
     void bind(std::size_t bucket) const {
-        glBindVertexArray(pools[bucket].blocks()[0].vao);
+        glBindVertexArray(
+            Rhi::Gl::Resources::terrain_names(pools[bucket], pools[bucket].blocks()[0].geometry)
+                .vao);
         glBindVertexBuffer(1, buffers_[1], 0, sizeof(glm::vec4));
         glBindBuffer(GL_DRAW_INDIRECT_BUFFER, buffers_[0]);
     }
@@ -3183,8 +3194,8 @@ TEST(DiagnosticAttribution, ProceduralStaticsRetainResolvedKeysAndFallbackLods) 
     const auto draw = Body(Read(kPass), "void GBufferPass::geometry_pass_static_meshes(");
     Contains(draw, "generated && !identity_path_unrecordable");
     Contains(draw, "? \"procedural/\" + batch.drawPath.substr(10)");
-    Contains(draw, ".mesh_path = unattributed || generated ? std::string_view{}");
-    Contains(draw, ": batch.drawPath,");
+    Contains(WithoutWhitespace(draw),
+             ".mesh_path=unattributed||generated?std::string_view{}:batch.drawPath,");
     Contains(draw, ": DiagnosticProvenance::Mesh");
     Contains(draw, ".generated_mesh = generated_key");
     Contains(draw, "batch.drawPath == LodMeshPath(batch.basePath, level)");

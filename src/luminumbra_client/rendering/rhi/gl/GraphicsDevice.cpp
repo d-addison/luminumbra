@@ -588,6 +588,15 @@ private:
     bool draw_skinned(const SkinnedDraw& command) override {
         return Gl::draw_skinned(command);
     }
+    bool draw_instances(const InstanceDraw& command) override {
+        return Gl::draw_instances(command);
+    }
+    bool draw_casters(const CasterDraw& command) override {
+        return Gl::draw_casters(command);
+    }
+    bool draw_impostors(const ImpostorDraw& command) override {
+        return Gl::draw_impostors(command);
+    }
     bool draw_glass(const GlassAccum& command) override {
         return Gl::draw_glass(command);
     }

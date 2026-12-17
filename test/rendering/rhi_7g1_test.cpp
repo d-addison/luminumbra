@@ -1,5 +1,6 @@
 #include "rendering/passes/ChunkGeometryPool.h"
 #include "rendering/rhi/GBufferDraw.h"
+#include "rendering/rhi/gl/Resources.h"
 #include "rhi_7a_fixture.h"
 #include "rhi_7g_fixture.h"
 
@@ -41,7 +42,9 @@ struct TerrainScene : DeferredScene {
             EXPECT_EQ(state(GL_TEXTURE_BINDING_2D_ARRAY), static_cast<GLint>(layers));
             for (const auto index : {0u, 1u}) {
                 const auto& a = pool.allocation(index);
-                glBindVertexArray(pool.blocks().at(a.block_index).vao);
+                glBindVertexArray(Rhi::Gl::Resources::terrain_names(
+                                      pool, pool.blocks().at(a.block_index).geometry)
+                                      .vao);
                 glBindVertexBuffer(1, origin, 0, sizeof(glm::vec4));
                 const auto offset = static_cast<std::uintptr_t>(a.index_offset) * sizeof(u32);
                 glDrawElementsBaseVertex(GL_TRIANGLES,

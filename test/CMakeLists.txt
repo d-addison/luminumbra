@@ -1232,6 +1232,8 @@ add_executable(pass_context_test
     rendering/rhi_7w_test.cpp
     rendering/rhi_7g1_test.cpp
     rendering/rhi_7g2_test.cpp
+    rendering/rhi_7g3_test.cpp
+    rendering/rhi_7g4_test.cpp
     rendering/synthetic_mesh_fixture.cpp
     rendering/diagnostic_inspector_test.cpp
     rendering/diagnostic_contributions_test.cpp

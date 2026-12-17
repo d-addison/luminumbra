@@ -7,6 +7,7 @@
 
 namespace Luminumbra::Rendering::Rhi {
 class SceneGeometry;
+class TerrainPool;
 }
 
 namespace Luminumbra::Rendering::Rhi::Gl {
@@ -36,8 +37,12 @@ class Resources {
 public:
     static TargetHandle inherited_target(RenderResourceRegistry&,
                                          const RenderResourceRegistry* pipeline);
-    // Read-only aliases until the final G-buffer migration.
+    // Resolve at the point of use. Neither a mesh nor a pool block publishes native names.
     static MeshNames mesh_names(GeometryHandle handle);
+    static MeshNames terrain_names(const TerrainPool& pool, GeometryHandle handle);
+    // Takes one validated color from a completed bake without reallocating it.
+    static TextureHandle
+    adopt_atlas_image(RenderResourceRegistry& registry, const char* key, u32& name, u32 side);
     // Borrow an already validated upload until its owner replaces the contents.
     static SceneGeometry borrow_indexed(u32 vao, u32 vertices, u32 indices);
 

@@ -2895,6 +2895,19 @@ class UploadBudgetWiring(unittest.TestCase):
                      "StorageCapIncludesPendingWorldsAndReleasesOnlyCompletedEmptyBlocks"):
             self.assertIn("TEST_F(FarWorldWaterGl, " + name + ")", native)
 
+    def test_mesh_and_pool_publish_only_geometry_generations(self):
+        mesh = body(read(RENDERING / "Mesh.h"), "struct Mesh {")
+        block = body(read(RENDERING / "rhi/TerrainPool.h"), "struct Block {")
+        for owner in (mesh, block):
+            self.assertNotRegex(owner, r"\b(?:vao|vbo|ebo)\b")
+        self.assertIn("GeometryHandle geometry", block)
+        self.assertIn("Rhi::GeometryHandle geometry()", mesh)
+        cache = body(read(RENDERING / "passes/GBufferPass.h"), "struct MeshResidency {")
+        self.assertIn("Rhi::GeometryHandle geometry", cache)
+        submit = body(read(RENDERING / "RenderPipeline.cpp"), "void RenderPipeline::draw_chunks_mdi(")
+        self.assertIn("m_chunk_geometry_pool.allocation_handle(", submit)
+        self.assertNotRegex(submit, r"\.(?:vao|vbo|ebo)\b")
+
     def test_pool_reservations_commit_both_buffers_together(self):
         pool = read(RENDERING / "rhi/gl/TerrainPool.cpp")
         reserve = compact(body(pool, "bool TerrainPool::reserve_in_block("))

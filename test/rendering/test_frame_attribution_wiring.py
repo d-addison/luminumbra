@@ -617,10 +617,14 @@ class NamedPassWiring(unittest.TestCase):
                 self.assertTrue(body.strip().startswith(f'PassGl::ScopedDebugGroup group("{group}")'))
         impostors = block(geometry, 'if (impostorsOn && !impostorInstances.empty())')
         self.assertTrue(impostors.strip().startswith('PassGl::ScopedDebugGroup impostor_group("tree_impostors")'))
+        adapter = read(CLIENT / 'rendering/rhi/gl/GBufferDraw.cpp')
+        self.assertIn('m_instances.create()', block(geometry, 'void GBufferPass::init_instanced_static_mesh('))
         for label in ('static_mesh.instance_matrices', 'static_mesh.instance_tints',
                       'tree_impostors.instances', 'tree_impostors.vao'):
-            self.assertIn(f'"{label}"', geometry)
-        adapter = read(CLIENT / 'rendering/rhi/gl/GBufferDraw.cpp')
+            self.assertIn(f'"{label}"', block(adapter, 'void InstanceStreams::create('))
+        for call in ("glDrawElementsInstanced", "glDrawElementsInstancedBaseInstance",
+                     "glDrawArraysInstanced"):
+            self.assertRegex(adapter, rf"AttributedGl::Submit\(\s*{call},")
         self.assertIn('m_palette.create()', block(geometry, 'void GBufferPass::init_skinned_mesh('))
         self.assertIn('"skinned_mesh.joint_palette"', block(adapter, 'void JointPalette::create('))
         far = read(CLIENT / 'rendering/FarLodSystem.cpp')
@@ -5702,6 +5706,19 @@ class TreeImpostorCoverageWiringTest(unittest.TestCase):
         self.assertLess(export.index("if (!ra.ok)"), export.index("WritePpm("))
         self.assertIn("ra.alpha_coverage.cells[k]", export)
 
+    def test_runtime_impostor_ownership_follows_registry_generations(self):
+        pipeline = read(CLIENT / "rendering/RenderPipeline.cpp")
+        startup = block(pipeline, "bool RenderPipeline::startup(")
+        self.assertIn("ia.discard();", block(startup, "if (!requested)"))
+        self.assertIn("ia.adopt(", block(startup, "if (ia.drawable())"))
+        cleanup = block(pipeline, "void RenderPipeline::cleanup_gpu_resources(")
+        self.assertLess(cleanup.index("m_treeImpostorImages.retire(m_render_registry)"),
+                        cleanup.index("m_render_registry.reset()"))
+        self.assertIn("gbuffer_input.tree_impostor_images = m_treeImpostorImages;", pipeline)
+        self.assertIn("Rhi::ImpostorImages tree_impostor_images;",
+                      read(CLIENT / "rendering/RenderInputs.h"))
+        self.assertNotRegex(pipeline, r"m_treeImpostor(?:Albedo|Normal)\b")
+
     def test_refusal_reaches_draw_and_mesh_fallback_without_blocking_entry(self):
         pipeline = read(CLIENT / "rendering/RenderPipeline.cpp")
         header = read(CLIENT / "rendering/RenderPipeline.h")
@@ -5965,8 +5982,7 @@ class DeferredDiagnosticLeaseWiring(unittest.TestCase):
         for producer in ("geometry_pass_chunks(", "geometry_pass_static_meshes(",
                          "geometry_pass_skinned_meshes("):
             body = block(self.passes, "void GBufferPass::" + producer)
-            check = "UseDrawProgram(" if producer == "geometry_pass_static_meshes(" else "ValidDrawProgram("
-            self.assertLess(body.index("capture->variant("), body.index(check))
+            self.assertLess(body.index("capture->variant("), body.index("ValidDrawProgram("))
         skinned = block(self.passes, "void GBufferPass::geometry_pass_skinned_meshes(")
         self.assertLess(skinned.index("capture->variant("),
                         skinned.index("if (view.begin() == view.end())"))
@@ -5975,15 +5991,15 @@ class DeferredDiagnosticLeaseWiring(unittest.TestCase):
         static = block(self.passes, "void GBufferPass::geometry_pass_static_meshes(")
         queued = block(static, "if (impostorsOn && !impostorInstances.empty())")
         select = queued.index("RefusedImpostorProgram(m_tree_impostor_shader.get(), capture)")
-        self.assertLess(select, queued.index("if (!UseDrawProgram("))
-        self.assertIn("return;", block(queued, "if (!UseDrawProgram("))
+        self.assertLess(select, queued.index("if (!ValidDrawProgram("))
+        self.assertIn("return;", block(queued, "if (!ValidDrawProgram("))
         helper = block(self.passes, "Shader* RefusedImpostorProgram(")
         record = helper.index('capture->unsupported("tree_impostor_fragment_output_unavailable", 3)')
         self.assertLess(helper.index("if (!capture)"), record)
         self.assertIn("if (base && base->IsValid())", helper)
         self.assertLess(record, helper.index("return capture->variant(base, false, {}, true)"))
-        self.assertIn("UseDrawProgram(impostor_program, stats)", queued)
-        uniforms = queued[queued.index("UseDrawProgram("):]
+        self.assertIn("ValidDrawProgram(impostor_program, stats)", queued)
+        uniforms = queued[queued.index("ValidDrawProgram("):]
         self.assertIn('impostor_program->setMat4("u_proj", static_proj)', uniforms)
         self.assertNotIn("m_tree_impostor_shader->set", uniforms)
 
@@ -7634,10 +7650,10 @@ class PassCallerStateContract(unittest.TestCase):
                     ordinary = ordinary.replace(block(execute, "if (diagnostic_capture)"), "")
                     static = block(source, "void GBufferPass::geometry_pass_static_meshes(")
                     self.assertNotRegex(static, r"\bgl(?:Get\w*|IsEnabled\w*)\s*\(")
-                    self.assertIn("const GLboolean cull_was_enabled = caller.cull_enabled", static)
+                    self.assertIn("const bool cull_was_enabled = caller.cull_enabled", static)
                     for stats in ("stats", "replay_stats"):
-                        self.assertIn(f"geometry_pass_static_meshes(ctx, input, registry, camera, fp, {stats}, caller)",
-                                      compact(execute))
+                        self.assertIn(f"geometry_pass_static_meshes(ctx,input,stage,registry,camera,fp,{stats},caller)",
+                                      re.sub(r"\s+", "", execute))
                 elif name == "Particle":
                     adapter = read(CLIENT / "rendering/rhi/gl/ParticleDraw.cpp")
                     self.assertNotIn("glIsEnabled(", block(adapter, "bool Gl::draw_particles("))

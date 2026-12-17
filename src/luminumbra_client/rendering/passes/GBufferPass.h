@@ -4,14 +4,12 @@
 #include "../UploadBudget.h"
 #include "../rhi/GBufferDraw.h"
 #include "FarWorldPassUniforms.h"
-#include "PassUniformLocations.h"
 
 #include "../GBuffer.h"       // GBuffer attachments (value member)
 #include "../RenderContext.h" // per-frame pass contract (RenderContext)
 #include "../RenderInputs.h"  // GBufferPassInput / GBufferDrawStats
 
 #include <entt/entity/registry.hpp> // entt::registry& execute param
-#include <glad/glad.h>              // GLuint for the remaining static buffers
 #include <glm/glm.hpp>              // glm::vec3/vec4/mat4 in the cached-prop structs
 
 #include <array>
@@ -21,6 +19,7 @@
 #include <limits>
 #include <map>
 #include <memory>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -40,9 +39,6 @@ struct Mesh;
 class TreeShadowCasterIndex;
 struct Canopy;
 struct CanopySource;
-
-// Uniform count for the static prop batch loop.
-inline constexpr std::size_t kStaticBatchUniformCount = 11;
 
 class RenderResourceRegistry;
 
@@ -71,7 +67,7 @@ public:
         glm::vec3 camera_position{0.0f};
         float time_seconds = 0.0f;
         int cascade = 0;
-        GLuint static_model_texture_array = 0;
+        u32 static_model_texture_array = 0;
         const decltype(GBufferPassInput::static_model_tex)& static_model_tex;
     };
     // Prepare once before ShadowPass using this frame's camera, then share both cascades.
@@ -95,7 +91,7 @@ public:
     }
 
     struct CallerState {
-        GLboolean cull_enabled = GL_FALSE;
+        u8 cull_enabled = 0;
         static CallerState QueryExternal();
     };
     GBufferPass();
@@ -155,8 +151,8 @@ public:
     skinned_mesh_shader(FarWorldMode mode = FarWorldMode::Legacy) const {
         return mode == FarWorldMode::Ladder ? m_skinned_mesh_ladder_shader : m_skinned_mesh_shader;
     }
-    GLuint instance_matrix_vbo() const {
-        return m_instanceMatrixVBO;
+    u32 instance_matrix_vbo() const {
+        return m_instances.inventory_name();
     }
     // Const diagnostics for conservative spatial traversal on the last frame.
     const StaticPropSpatialIndex::Work& static_prop_work() const {
@@ -166,7 +162,7 @@ public:
     double last_static_prop_cpu_ms() const {
         return m_last_static_prop_cpu_ms;
     }
-    GLuint joint_palette_ssbo() const {
+    u32 joint_palette_ssbo() const {
         return m_palette.inventory_name();
     }
 
@@ -177,8 +173,13 @@ public:
     CanopySource canopy_source(const glm::vec3& camera, bool atlas) const;
     void register_cached_mesh(const std::string& key, std::unique_ptr<Mesh> mesh);
     [[nodiscard]] bool has_cached_mesh(const std::string& key) const;
-    // Read-only residency diagnostic; never requests or loads an asset.
-    const Mesh* cached_mesh(const std::string& key, bool skinned = false) const;
+    // A snapshot can outlive a cache replacement. Only the encoder resolves the generation.
+    struct MeshResidency {
+        Rhi::GeometryHandle geometry;
+        u32 joint_count;
+    };
+    [[nodiscard]] std::optional<MeshResidency> cached_mesh(const std::string& key,
+                                                           bool skinned = false) const;
     struct MeshPreparationStats {
         UploadWorkStats work{};
         std::size_t pending = 0;
@@ -215,6 +216,7 @@ private:
                               GBufferDrawStats& stats);
     void geometry_pass_static_meshes(const RenderContext& ctx,
                                      const GBufferPassInput& input,
+                                     const Rhi::GBufferBegin& stage,
                                      entt::registry& registry,
                                      const Camera& camera,
                                      const glm::vec4 (&frustum_planes)[6],
@@ -231,9 +233,6 @@ private:
     FarWorldPassUniforms m_geometry_far_uniforms, m_static_far_uniforms, m_skinned_far_uniforms;
     FarWorldPassUniforms m_geometry_ladder_uniforms, m_static_ladder_uniforms,
         m_skinned_ladder_uniforms;
-    // Per-batch uniform locations, resolved when a shader is built or
-    // reloaded. Diagnostic variants use call-local storage, never these members.
-    PassUniformLocations<kStaticBatchUniformCount> m_static_batch_locations;
     GBuffer m_gbuffer;
     std::unique_ptr<StaticDrawPass> m_authored_pass;
     std::unique_ptr<Shader> m_geometry_shader;
@@ -244,17 +243,8 @@ private:
     std::unique_ptr<Shader> m_skinned_mesh_ladder_shader;
     std::map<std::string, std::unique_ptr<Mesh>> m_meshCache;
     std::map<std::string, std::unique_ptr<Mesh>> m_skinnedMeshCache;
-    GLuint m_instanceMatrixVBO = 0;
-    GLuint m_instanceTintVBO = 0; // per-instance albedo tint (vast-forest colour variation)
-    //  far-field tree impostors (opt-in). One camera-facing quad per far tree, sampling the
-    // RenderPipeline impostor atlas. Lazily initialised on first use when impostors are enabled.
+    Rhi::InstanceStreams m_instances;
     std::unique_ptr<Shader> m_tree_impostor_shader;
-    GLuint m_impostorInstanceVBO = 0; // per-instance vec4 (xyz=tree base pos, w=scale)
-    GLuint m_impostorVAO = 0;
-    struct ImpostorInstance {
-        glm::mat4 model;
-        glm::vec4 tint;
-    };
     std::vector<ImpostorInstance>
         m_impostorInstances; // reused per frame (keep capacity, no realloc)
     Rhi::JointPalette m_palette;

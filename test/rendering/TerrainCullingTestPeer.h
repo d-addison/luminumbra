@@ -3,6 +3,7 @@
 #include "luminumbra_client/rendering/Camera.h"
 #include "luminumbra_client/rendering/RenderPipeline.h"
 #include "luminumbra_client/rendering/passes/ShadowPass.h"
+#include "rendering/rhi/gl/Resources.h"
 
 #include <algorithm>
 #include <glad/glad.h>
@@ -59,9 +60,11 @@ struct TerrainCullingTestPeer {
 
     // The persistent client mapping is write-only. Observe the actual store
     // without changing the caller's array or copy-buffer bindings.
-    static VoxelVertex ReadPoolVertex(const ChunkGeometryPool::Block& block, u32 offset) {
+    static VoxelVertex ReadPoolVertex(const ChunkGeometryPool& pool,
+                                      const ChunkGeometryPool::Block& block,
+                                      u32 offset) {
         VoxelVertex vertex{};
-        glGetNamedBufferSubData(block.vbo,
+        glGetNamedBufferSubData(Rhi::Gl::Resources::terrain_names(pool, block.geometry).vbo,
                                 static_cast<GLintptr>(offset * sizeof(VoxelVertex)),
                                 sizeof(vertex),
                                 &vertex);
