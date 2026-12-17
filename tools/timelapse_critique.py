@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Deterministic pixel/manifest gates for native time-lapses (numpy and Pillow).
 
-Usage: timelapse_critique.py analyze FRAMES_DIR [--strict] [--json OUT]
+Usage: timelapse_critique.py analyze FRAMES_DIR [--season] [--strict] [--json OUT]
 Light directions describe travel: true sun elevation is asin(-direction.y).
 """
 import argparse
@@ -17,6 +17,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import frame_defects  # noqa: E402  (single-frame detectors, issue #1873)
 
 T = {
+    "leaf_rg_increase_min": 0.20,  # provisional display RGB margin for summer -> autumn
     # Issue #1517: native setting/rising passages give -5/+2 ratios 0.16--0.39.
     "twilight_ratio_min": 0.40,
     "twilight_weather_span_max": 0.20,
@@ -38,7 +39,7 @@ T = {
 NATIVE_CHECKS = ("twilight_cliff", "clear_moon_night_underexposed", "weather_churn",
                  "predawn_glow", "night_horizon_row_step", "night_horizon_bright_band",
                  "water_above_horizon", "water_near_vertical", "frame_health", "edge_black_wedge", "bright_specks")
-HARD_FLAGS = {"NATIVE_TWILIGHT_CLIFF", "TWILIGHT_CLIFF", "CLEAR_MOON_NIGHT_UNDEREXPOSED", "WEATHER_CHURN"}
+HARD_FLAGS = {"NO_AUTUMN_SHIFT", "NATIVE_TWILIGHT_CLIFF", "TWILIGHT_CLIFF", "CLEAR_MOON_NIGHT_UNDEREXPOSED", "WEATHER_CHURN"}
 HARD_FLAGS.update("NATIVE_" + identifier.upper() for identifier in NATIVE_CHECKS)
 # Offline pixel detectors (tools/frame_defects.py, issue #1873): the wedge and speck
 # detectors mirror the native checks so frames without a verdict.json are still judged;
@@ -222,7 +223,7 @@ def number(mapping, key, low=None, high=None):
     return value
 
 
-def analyze_frame(a, manifest):
+def analyze_frame(a, manifest, plant_metrics=None):
     """Pure numpy core; reject incomplete/invalid metadata rather than pass it."""
     import numpy as np
 
@@ -285,6 +286,8 @@ def analyze_frame(a, manifest):
     out["snow_streaks_per_megapixel"] = streaks["per_megapixel"] if streaks else None
     out["dusk_fog_wedge"] = found["metrics"].get("dusk_fog_wedge")
     out["canopy_shadow"] = found["metrics"].get("canopy_shadow")
+    if plant_metrics is not None:
+        out.update(plant_metrics)
     return out
 
 
@@ -416,13 +419,21 @@ def summarize(frames):
 
 
 def analyze_frames(pairs):
-    """Array/manifest iterable; keep scalar metrics, release each image promptly."""
+    """Keep only the scalar metrics for each frame, including optional plant measurements."""
     frames = []
-    for a, manifest in pairs:
+    for pair in pairs:
         if len(frames) >= MAX_FRAMES:
             raise ValueError("too many frames")
-        frames.append(analyze_frame(a, manifest))
-    return summarize(frames)
+        frames.append(analyze_frame(*pair))
+    report = summarize(frames)
+    if "leaf_rg" in frames[0] or "leaf_rg" in frames[-1]:
+        if len(frames) < 2 or not all("leaf_rg" in f for f in (frames[0], frames[-1])):
+            raise ValueError("season requires two masked endpoints")
+        delta = frames[-1]["leaf_rg"] - frames[0]["leaf_rg"]
+        report["leaf_rg_increase"] = delta
+        if delta < T["leaf_rg_increase_min"]:
+            report["flags"].append("NO_AUTUMN_SHIFT")
+    return report
 
 
 @contextmanager
@@ -435,7 +446,7 @@ def regular_file(path):
         yield stream
 
 
-def load_pairs(directory):
+def load_pairs(directory, season=False):
     import numpy as np
     from PIL import Image
 
@@ -448,6 +459,9 @@ def load_pairs(directory):
                 raise ValueError("too many directory entries")
             name = entry.name
             if not name.startswith("frame_"):
+                continue
+            if name.endswith(".season.pgm"):
+                season = True
                 continue
             if name.endswith(".ppm"):
                 stem = name[:-4]
@@ -478,7 +492,14 @@ def load_pairs(directory):
             if im.width < 1 or im.height < 1 or im.width*im.height > MAX_PIXELS:
                 raise ValueError("capture exceeds pixel bound")
             a = np.asarray(im.convert("RGB"))
-        yield a, manifest
+        if season and stem in (ordered[0], ordered[-1]):
+            with regular_file(path.with_suffix(".season.pgm")) as stream:
+                metrics = frame_defects.measure_plants(stream, a)
+            if metrics["leaf_rg"] is None:
+                raise ValueError("season endpoint has no measurable procgen leaves")
+            yield a, manifest, metrics
+        else:
+            yield a, manifest
 
 
 def md(report):
@@ -498,6 +519,10 @@ def md(report):
               "", "| Night layer | Minimum luma |", "|---|---:|"]
     for layer, minimum in report["night_luma_min"].items():
         lines.append(f"| {layer} | {minimum if minimum is not None else 'unmeasured'} |")
+    if "leaf_rg_increase" in report:
+        lines.append("")
+        lines.append(f"Leaf R/G increase: {report['leaf_rg_increase']:.3f} "
+                     f"(minimum {T['leaf_rg_increase_min']:.2f})")
     return "\n".join(lines)
 
 
@@ -645,12 +670,14 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=["analyze"])
     parser.add_argument("frames_dir", type=Path)
+    parser.add_argument("--season", action="store_true",
+                        help="require first and last frame_*.season.pgm material masks")
     parser.add_argument("--strict", action="store_true")
     parser.add_argument("--json", type=Path)
     parser.add_argument("--verdict", type=Path)
     args = parser.parse_args(argv)
     try:
-        report = analyze_frames(load_pairs(args.frames_dir))
+        report = analyze_frames(load_pairs(args.frames_dir, args.season))
         if args.verdict:
             report["native_verdict"] = read_native_verdict(args.verdict, strict=args.strict,
                                                          capture_frames=report["frames"])

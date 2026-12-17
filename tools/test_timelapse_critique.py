@@ -158,6 +158,46 @@ def horizon_band_parity_fixture():
 
 
 class TemporalTests(unittest.TestCase):
+    def test_season_requires_a_leaf_shift_even_with_moving_background(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            result = root/'report.json'
+            for i in (0, 1):
+                (root/f'frame_{i:04}.manifest.json').write_text(
+                    json.dumps(manifest(30, i*60)), encoding='utf-8')
+                # The remaining material is grass, deliberately the old shared ID.
+                (root/f'frame_{i:04}.season.pgm').write_bytes(
+                    b'P5\n12 10\n255\n' + bytes([201])*24 + bytes([3])*96)
+
+            def write_frame(i, leaf, grass):
+                (root/f'frame_{i:04}.ppm').write_bytes(
+                    b'P6\n12 10\n255\n' + bytes(leaf)*24 + bytes(grass)*96)
+
+            def run(*args):
+                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                    return tc.main(['analyze', str(root), '--strict', '--json', str(result), *args])
+
+            green, amber = (70, 130, 64), (145, 95, 56)
+            write_frame(0, green, green)
+            write_frame(1, green, green)
+            self.assertEqual(run(), 1)
+            self.assertIn('NO_AUTUMN_SHIFT', json.loads(result.read_text(encoding='utf-8'))['flags'])
+            write_frame(1, green, amber)
+            self.assertEqual(run('--season'), 1)
+            write_frame(1, (95, 130, 64), green)  # +25/130 falls short of 0.20.
+            self.assertEqual(run('--season'), 1)
+            write_frame(1, (97, 130, 64), green)
+            self.assertEqual(run('--season'), 0)
+            write_frame(1, amber, green)
+            self.assertEqual(run('--season'), 0)
+            report = json.loads(result.read_text(encoding='utf-8'))
+            self.assertAlmostEqual(report['leaf_rg_increase'], 145/95 - 70/130)
+            self.assertEqual(report['frames'][0]['leaf_pixels'], 24)
+            (root/'frame_0001.season.pgm').write_bytes(b'P5\n12 10\n255\n' + bytes([3])*120)
+            self.assertEqual(run(), 2)
+            (root/'frame_0001.season.pgm').unlink()
+            self.assertEqual(run('--season'), 2)
+
     def test_strict_requires_complete_native_frame_records(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

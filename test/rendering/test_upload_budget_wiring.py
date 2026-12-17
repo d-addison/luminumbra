@@ -921,6 +921,20 @@ class UploadBudgetWiring(unittest.TestCase):
         self.assertIn("glfwPollEvents()", load)
         self.assertIn("MainLoopHeartbeat().fetch_add", load)
 
+    def test_plant_capture_schedule_reaches_initial_and_subsequent_bakes(self):
+        # CLI initialization alone is lost when finish_world_entry clears the plants.
+        initial = compact(body(self.main, "static void ConsumeWorldDressing("))
+        capture = compact(body(self.main, "static bool CaptureTimelapseFrame("))
+        schedule = ("g_procgen.set_capture_frame(g_app.capture.timelapse_grow, "
+                    "g_app.capture.timelapse_season, g_app.capture.timelapse_captured, "
+                    "g_app.capture.timelapse_frames);")
+        for path in (initial, capture):
+            self.assertEqual(path.count(schedule), 1)
+            self.assertLess(path.index(schedule), path.index("BakeProcgenPlants("))
+        self.assertLess(initial.index("BakeProcgenPlants("), initial.index("RebakeAllPlants("))
+        self.assertLess(capture.index("WritePlantMaterials("), capture.index("++g_app.capture.timelapse_captured"))
+        self.assertLess(capture.index("++g_app.capture.timelapse_captured"), capture.index(schedule))
+
     def test_timelapse_mode_and_final_camera_settle_before_first_capture(self):
         setup = self.main.index("const bool mode_ready =")
         self.assertLess(self.main.index("ws->debug_find_shoreline("), setup)

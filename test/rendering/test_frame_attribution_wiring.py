@@ -6830,10 +6830,21 @@ class LaterDiagnosticSubmissionWiring(unittest.TestCase):
         self.assertLess(glass.index("if (!input.glass_items || input.glass_items->empty()"),
                         glass.index("diagnostic_attachment.emplace("))
 
+    def test_plant_materials_exclude_emissive_markers(self):
+        source = read(ROOT / "res/shaders/plant_procgen.frag")
+        draw = block(source, "void main()")
+        self.assertIn("float emissive = 0.0;", draw)
+        self.assertIn("material = kLeafMaterial;", block(draw, "if (leaf)"))
+        self.assertIn("material = kBarkMaterial;", block(draw, "else if (bark)"))
+        self.assertEqual(draw.count("u_markerEmissive"), 1)
+        self.assertIn("u_markerEmissive", block(draw, "} else {"))
+        self.assertIn("bool leaf = fs_in.UV.x > 0.5;", draw)
+        self.assertIn("bool bark = fs_in.UV.x < -0.5;", draw)
+
     def test_plant_and_decal_keep_shipping_shaders_when_disabled(self):
         import hashlib
         for name, expected in (
-                ("plant_procgen", "5de3e367b62a29914f16b3014f84979b104765db67b97766cacf3c5fd5d4a3ed"),
+                ("plant_procgen", "97a57f4bf781d8007157aa28bdde3efd6cc4cbd5b81d5b52a3e799727678d7b1"),
                 ("scent_decal", "00536af5f2a9d77d493e4ebbe4accfd3bf0301d9882e9c36a5cba1a75d4d755e")):
             path = f"res/shaders/{name}.frag"
             source = read(ROOT / path)
