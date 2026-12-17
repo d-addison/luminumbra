@@ -81,6 +81,23 @@ public:
         return m_index_count;
     }
 
+    GLuint vertex_buffer() const {
+        return m_vbo;
+    }
+
+    // Initial composition, live updates and nested captures share one allowance
+    // until the pipeline finishes the frame, even when the batch is empty.
+    static constexpr std::size_t kMaxChangesPerFrame = 256;
+    void begin_plant_frame() {
+        m_changes = 0;
+    }
+    bool admit_plant_change() {
+        if (m_changes >= kMaxChangesPerFrame)
+            return false;
+        ++m_changes;
+        return true;
+    }
+
     // Draws the combined plant mesh into the currently-bound G-buffer FBO. The
     // caller binds the FBO + sets the viewport (same pattern as the
     // far-field injection). No-op when disabled, no shader, or no geometry.
@@ -94,6 +111,7 @@ private:
     GLsizei m_vbo_capacity_bytes = 0; // current VBO allocation
     GLsizei m_ebo_capacity_bytes = 0; // current EBO allocation
     std::size_t m_index_count = 0;
+    std::size_t m_changes = 0;
     std::uint64_t m_signature = 0;
     bool m_has_geometry = false;
     bool m_enabled = false;

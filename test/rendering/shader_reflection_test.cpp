@@ -21,10 +21,12 @@
 #include <glad/glad.h>
 
 #include <algorithm>
+#include <array>
 #include <filesystem>
 #include <fstream>
 #include <map>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <unordered_set>
@@ -313,6 +315,49 @@ TEST_F(ReflectionFixture, AbsentSamplerIsSoftWarningNotFailure) {
     EXPECT_TRUE(vr.had_warning);
 }
 
+TEST(ShaderAbi, ReflectionPreservesLinkedOutput) {
+    HiddenGlContext context;
+    ASSERT_TRUE(context.ready()) << context.error();
+    std::string error;
+    const auto program = LinkProgram(R"(#version 450 core
+void main() {
+    vec2 p = vec2(gl_VertexID & 1, gl_VertexID >> 1);
+    gl_Position = vec4(p * 4.0 - 1.0, 0, 1);
+})",
+                                     R"(#version 450 core
+layout(location=0) out vec4 color;
+uniform float gain;
+void main() { color = vec4(gl_FragCoord.xy / 4.0, gain, 1); }
+)",
+                                     error);
+    ASSERT_NE(program, 0u) << error;
+    GLuint vao = 0;
+    glGenVertexArrays(1, &vao);
+    glBindVertexArray(vao);
+    glUseProgram(program);
+    glViewport(0, 0, 4, 4);
+    const auto draw = [] {
+        std::array<GLubyte, 4 * 4 * 4> pixels{};
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+        glReadPixels(0, 0, 4, 4, GL_RGBA, GL_UNSIGNED_BYTE, pixels.data());
+        return pixels;
+    };
+    const auto off = draw();
+    glUniform1f(glGetUniformLocation(program, "gain"), 1.0F);
+    const auto before = draw();
+    EXPECT_NE(before, off);
+    EXPECT_EQ(Rhi::Gl::ReflectProgramLayout(program).outputs.size(), 1u);
+    EXPECT_EQ(draw(), before);
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+    RecordProperty("renderer", reinterpret_cast<const char*>(glGetString(GL_RENDERER)));
+    std::string bytes;
+    for (const auto channel : before)
+        bytes += std::to_string(channel) + ",";
+    RecordProperty("rgba8", bytes);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteProgram(program);
+}
+
 // The Reload ROLLBACK decision is exactly "candidate layout fails validation ->
 // do not adopt". Prove that decision predicate here at the free-function level
 // (decoupled from file IO): a good candidate validates, a bad candidate does not.
@@ -507,4 +552,177 @@ TEST(FarWorldWaterReflection, ProductionLadderKeepsIvec4ReadinessBufferAndMateri
     EXPECT_EQ(glGetFragDataLocation(program, "gNormalMaterial"), 1);
     EXPECT_EQ(glGetFragDataLocation(program, "gMetallicAO"), 3);
     glDeleteProgram(program);
+}
+
+namespace {
+ShaderLayoutV1& RequireAbi(auto& layout) {
+    if (!layout.abi.has_value())
+        throw std::logic_error("missing v1 fixture");
+    return *layout.abi;
+}
+
+ExpectedLayout AbiFixture() {
+    ExpectedLayout expected;
+    expected.pass_name = "reflection";
+    auto& abi = expected.abi.emplace();
+    abi.program = "fixture";
+    abi.variant = "ids";
+    abi.stages = {"vert", "frag"};
+    abi.io = {{"position", "vert", "in", 0, "vec3"},
+              {"shade", "vert", "out", 1, "vec3", 1, "flat"},
+              {"shade", "frag", "in", 1, "vec3", 1, "flat"},
+              {"pixel", "frag", "out", 2, "uvec4"}};
+    abi.resources = {{"layers", "sampled_image", {"frag"}, 1, 0, 3, 2, "read", "uint", "2DArray"},
+                     {"Params", "uniform_block", {"frag"}, 1, 1, 3}};
+    auto& block = abi.resources.back();
+    block.block_size = 112;
+    block.default_bytes.resize(112);
+    block.members = {
+        {"weights", "mat3", 0, 2, 48, 16, "column"}, {"bias", "float", 96}, {"gain", "float", 100}};
+    return expected;
+}
+
+TEST(ShaderAbi, RequiredAndOptional) {
+    auto expected = AbiFixture();
+    ReflectedLayout exact;
+    exact.abi = expected.abi;
+    const auto accepted = ValidateReflectedLayout(exact, expected);
+    ASSERT_TRUE(accepted.ok) << accepted.diagnostic;
+    EXPECT_FALSE(accepted.had_warning);
+
+    const auto reject = [&](const char* field, const char* name, auto mutate) {
+        SCOPED_TRACE(field);
+        auto changed = exact;
+        mutate(RequireAbi(changed));
+        const auto result = ValidateReflectedLayout(changed, expected);
+        EXPECT_FALSE(result.ok) << "accepted " << field;
+        EXPECT_NE(result.diagnostic.find("frag"), std::string::npos) << result.diagnostic;
+        EXPECT_NE(result.diagnostic.find(name), std::string::npos) << result.diagnostic;
+        EXPECT_NE(result.diagnostic.find(field), std::string::npos) << result.diagnostic;
+    };
+    reject("dimension", "layers", [](auto& a) { a.resources[0].dimension = "3D"; });
+    reject("scalar", "layers", [](auto& a) { a.resources[0].scalar = "int"; });
+    reject("binding", "layers", [](auto& a) { a.resources[0].binding = 4; });
+    reject("count", "layers", [](auto& a) { --a.resources[0].count; });
+    reject("array_stride", "weights", [](auto& a) { a.resources[1].members[0].array_stride = 36; });
+    reject("location", "pixel", [](auto& a) { ++a.io.back().location; });
+    reject("padding", "Params", [](auto& a) { a.resources[1].block_size -= 8; });
+    reject("missing", "gain", [](auto& a) { a.resources[1].members.pop_back(); });
+
+    reject(
+        "matrix_stride", "weights", [](auto& a) { a.resources[1].members[0].matrix_stride = 12; });
+    reject("major", "weights", [](auto& a) { a.resources[1].members[0].major = "row"; });
+    reject("offset", "bias", [](auto& a) { a.resources[1].members[1].offset = 92; });
+    reject("default_bytes", "Params", [](auto& a) { a.resources[1].default_bytes.back() = 1; });
+    reject("comparison", "layers", [](auto& a) { a.resources[0].comparison = true; });
+    reject("access", "layers", [](auto& a) { a.resources[0].access = "write"; });
+    reject("set", "layers", [](auto& a) { ++a.resources[0].set; });
+    reject("gl_slot", "layers", [](auto& a) { ++a.resources[0].gl_slot; });
+    reject("stages", "layers", [](auto& a) { a.resources[0].stages.insert("vert"); });
+    reject("interpolation", "shade", [](auto& a) { a.io[2].interpolation = "smooth"; });
+    reject("extra", "unexpected", [](auto& a) { a.resources[0].name = "unexpected"; });
+    reject("duplicate", "layers", [](auto& a) { a.resources.push_back(a.resources[0]); });
+
+    auto omitted = exact;
+    RequireAbi(omitted).resources[1].members.pop_back();
+    auto& gain = RequireAbi(expected).resources[1].members.back();
+    gain.required = false;
+    EXPECT_FALSE(ValidateReflectedLayout(omitted, expected).ok);
+    gain.reason = "Optimized away in the ID variant";
+    EXPECT_TRUE(ValidateReflectedLayout(omitted, expected).ok);
+    EXPECT_TRUE(ValidateReflectedLayout(exact, expected).ok);
+    reject("type", "gain", [](auto& a) { a.resources[1].members.back().type = "uint"; });
+    reject("missing", "bias", [](auto& a) {
+        auto& m = a.resources[1].members;
+        m.erase(m.begin() + 1);
+    });
+}
+
+TEST(ShaderAbi, InvalidDeclarationsCannotValidateThemselves) {
+    const auto reject = [](auto mutate) {
+        auto expected = AbiFixture();
+        mutate(RequireAbi(expected));
+        ReflectedLayout reflected;
+        reflected.abi = expected.abi;
+        EXPECT_FALSE(ValidateReflectedLayout(reflected, expected).ok);
+    };
+    reject([](auto& a) { a.resources[0].gl_slot = 15; });
+    reject([](auto& a) { a.resources[0].set = 4; });
+    reject([](auto& a) { a.resources[0].access = "write"; });
+    reject([](auto& a) { a.io[2].interpolation = "other"; });
+    reject([](auto& a) { a.resources[1].binding = 0; });
+    reject([](auto& a) { a.resources[1].default_bytes.pop_back(); });
+    reject([](auto& a) { a.resources[1].members.back().offset = 96; });
+    reject([](auto& a) { a.io[2].location = 2; });
+    reject([](auto& a) {
+        auto copy = a.resources.front();
+        copy.name = "alias";
+        copy.binding = 2;
+        copy.gl_slot = 4;
+        a.resources.push_back(copy);
+    });
+}
+
+TEST(ShaderAbi, UnmigratedLayoutsKeepSoftAbsenceAndUncheckedUnits) {
+    const auto* legacy = FindPassExpectedLayout("god_rays");
+    ASSERT_NE(legacy, nullptr);
+    EXPECT_EQ(FindPassExpectedLayout("god_rays", "unregistered"), nullptr);
+    ReflectedLayout reflected;
+    reflected.samplers = {{"u_scene", SamplerType::Sampler2D, 7},
+                          {"extra", SamplerType::Sampler3D, 8}};
+    reflected.abi = AbiFixture().abi;
+    const auto missing = ValidateReflectedLayout(reflected, *legacy);
+    EXPECT_TRUE(missing.ok) << missing.diagnostic;
+    EXPECT_TRUE(missing.had_warning);
+    EXPECT_NE(missing.diagnostic.find("u_sceneDepth"), std::string::npos);
+    reflected.samplers[0].type = SamplerType::Sampler3D;
+    EXPECT_FALSE(ValidateReflectedLayout(reflected, *legacy).ok);
+}
+} // namespace
+
+TEST(ShaderAbi, LinkedGlUsesPhysicalSlotsAndActiveMembers) {
+    HiddenGlContext context;
+    ASSERT_TRUE(context.ready()) << context.error();
+    std::string error;
+    const auto program = LinkProgram(R"(#version 450 core
+layout(location=0) in vec3 position;
+layout(location=1) flat out vec3 shade;
+void main() { shade = position; gl_Position = vec4(position, 1); }
+)",
+                                     R"(#version 450 core
+layout(location=1) flat in vec3 shade;
+layout(location=2) out uvec4 pixel;
+layout(binding=3) uniform usampler2DArray layers[2];
+layout(std140, binding=3) uniform Params { mat3 weights[2]; float bias; float gain; } params;
+layout(std140, binding=4) uniform Coeff { vec4 factor; } coeff[2];
+layout(std430, binding=2) readonly buffer Values { vec4 values[2]; };
+layout(binding=1, rgba32i) readonly uniform iimage3D source;
+void main() {
+    vec3 p = (params.weights[0] + params.weights[1]) * shade + params.bias;
+    pixel = texture(layers[0], p) + texture(layers[1], p) + uvec4(params.gain * values[1])
+          + uvec4(imageLoad(source, ivec3(0))) + uvec4(coeff[0].factor + coeff[1].factor);
+}
+)",
+                                     error);
+    ASSERT_NE(program, 0u) << error;
+    const auto linked = Rhi::Gl::ReflectProgramLayout(program);
+    glDeleteProgram(program);
+    ASSERT_EQ(glGetError(), GL_NO_ERROR);
+    auto expected = AbiFixture();
+    auto& resources = RequireAbi(expected).resources;
+    resources.push_back({"Coeff", "uniform_block", {"frag"}, 1, 2, 4, 2});
+    resources.back().block_size = 16;
+    resources.back().default_bytes.resize(16);
+    resources.back().members = {{"factor", "vec4"}};
+    resources.push_back({"Values", "storage_block", {"frag"}, 3, 0, 2});
+    resources.back().block_size = 32;
+    resources.back().default_bytes.resize(32);
+    resources.back().members = {{"values", "vec4", 0, 2, 16}};
+    resources.push_back({"source", "storage_image", {"frag"}, 2, 1, 1, 1, "read", "int", "3D"});
+    const auto result = ValidateReflectedLayout(linked, expected);
+    EXPECT_TRUE(result.ok) << result.diagnostic;
+    resources[0].gl_slot = 0;
+    const auto wrong = ValidateReflectedLayout(linked, expected);
+    EXPECT_FALSE(wrong.ok);
+    EXPECT_NE(wrong.diagnostic.find("frag layers gl_slot"), std::string::npos) << wrong.diagnostic;
 }

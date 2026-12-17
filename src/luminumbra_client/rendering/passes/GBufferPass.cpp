@@ -1,4 +1,5 @@
 #include "GBufferPass.h"
+#include "../Canopy.h"
 #include "../DiagnosticDrawTable.h"
 #include "../FarTileVisibility.h"
 #include "../FarWorldReplay.h"
@@ -26,6 +27,7 @@
 #include "luminumbra_common/core/IntegerPrimitives.h"
 #include "luminumbra_common/core/JobSystem.h"
 #include "luminumbra_common/world/Chunk.h"
+#include "player/BodyView.h"
 #include "rendering/Camera.h"
 #include "rendering/Mesh.h"
 #include "rendering/Shader.h"
@@ -198,7 +200,7 @@ GBufferPass::classify_shadow_caster(const InstanceBatchCached& batch,
         return {.alpha_test = texture->alphaTest ? 3 : 0,
                 .albedo_layer = texture->albedoLayer,
                 .two_sided = texture->doubleSided,
-                .wind_strength = 1.0f};
+                .wind_strength = batch.windStrength};
     }
     // Match geometry_pass_static_meshes, including its procedural fallback when no array exists.
     const bool isLeaf = batch.basePath.ends_with("_leaf");
@@ -259,6 +261,15 @@ void GBufferPass::release_anchor_chunks() {
     m_resolvedAnchorSlots.clear();
 }
 
+void GBufferPass::select_body_view(entt::entity owner,
+                                   std::shared_ptr<const BodyViewFrame> frame,
+                                   BodyPass pass) {
+    m_bodyCaster = nullptr;
+    m_bodyFrame = std::move(frame);
+    m_bodyOwner = owner;
+    m_bodyPass = pass;
+}
+
 void GBufferPass::prepare_shadow_casters(const RenderContext& ctx,
                                          entt::registry& registry,
                                          bool impostors) {
@@ -266,6 +277,19 @@ void GBufferPass::prepare_shadow_casters(const RenderContext& ctx,
     m_shadowCasterGroups.clear();
     m_shadowCasterPositions.clear();
     m_shadowCasterPreparedVisits = 0;
+    m_bodyCaster = nullptr;
+    if (m_bodyFrame && !ctx.frozen_replay && registry.valid(m_bodyOwner) && m_jointPaletteSSBO &&
+        m_bodyShader) {
+        const auto* info = registry.try_get<Components::SkinnedMeshComponent>(m_bodyOwner);
+        const auto* mesh = info ? cached_mesh(info->meshPath, true) : nullptr;
+        if (mesh &&
+            !PlanBodyDraw(*m_bodyFrame, BodyPass::Shadow, mesh->jointCount, mesh->indexCount)
+                 .palette.empty() &&
+            m_bodyFrame->palette.size() * sizeof(float) <= m_jointPaletteSSBOCapacityBytes) {
+            if (m_bodyShader->IsValid())
+                m_bodyCaster = mesh;
+        }
+    }
     if (!ctx.camera || ctx.frozen_replay)
         return;
     const auto& camera = ctx.camera->Position;
@@ -282,10 +306,7 @@ void GBufferPass::prepare_shadow_casters(const RenderContext& ctx,
             // Atlas billboards have no caster mesh; use mesh LOD2 for that band,
             // as the camera's mesh fallback does. Other procedural trees clamp to LOD2.
             const int lod =
-                std::min(2,
-                         SelectTreeLod(glm::length(cp.position - camera),
-                                       cp.authoredTree ? AuthoredTreeLodConfig(impostors)
-                                                       : TreeLodConfig{}));
+                std::min(2, tree_level(cp, glm::length(cp.position - camera), impostors));
             // Match the camera's resident fallback chain, then try the closest resident
             // LOD (lower detail index wins ties). Never request or load a missing mesh.
             Mesh* mesh = nullptr;
@@ -335,6 +356,8 @@ void GBufferPass::prepare_shadow_casters(const RenderContext& ctx,
                                                 .selection = {},
                                                 .active = true});
                 batch = std::prev(m_shadowCasterGroups.end());
+                if (m_canopy && cp.authoredTree)
+                    batch->windStrength = m_canopy->windStrength;
             }
             batch->mats.push_back(cp.model);
             m_shadowCasterPositions.push_back(cp.position);
@@ -588,6 +611,48 @@ ResolveUniformLocations(PassUniformLocations<Count>& cache,
     });
 }
 } // namespace
+
+void GBufferPass::bind_canopy(std::shared_ptr<const Canopy> tree) {
+    // Install the same in-memory snapshots used for qualification under the
+    // existing placement/material keys. Do this before any residency requests.
+    for (std::size_t role = 0; role < Canopy::roles.size(); ++role) {
+        for (std::size_t level = 0; level < tree->meshes.size(); ++level) {
+            auto mesh = MeshLoader::Adopt(tree->meshes[level][role]);
+            if (!mesh)
+                throw std::runtime_error("cannot upload canopy mesh");
+            register_cached_mesh(LodMeshPath(Canopy::Key(role), static_cast<int>(level)),
+                                 std::move(mesh));
+        }
+    }
+    m_canopy = std::move(tree);
+    m_staticPropCachePopulation = SIZE_MAX;
+}
+
+int GBufferPass::tree_level(const CachedStaticProp& prop, float distance, bool atlas) const {
+    if (prop.authoredTree && m_canopy)
+        return m_canopy->select(distance, prop.maxScale, atlas);
+    return SelectTreeLod(distance,
+                         prop.authoredTree ? AuthoredTreeLodConfig(atlas) : TreeLodConfig{});
+}
+
+CanopySource GBufferPass::canopy_source(const glm::vec3& camera, bool atlas) const {
+    CanopySource result;
+    if (!m_canopy)
+        return result;
+    // One listener-local loop. Reuse the bounded, content-ordered tree index,
+    // independent of visibility and changes to the current mesh batches.
+    m_treeCasterIndex->Visit(
+        {camera.x, camera.z}, 128.f, kTreeCasterCandidateBudget, [&](std::size_t index) {
+            const auto& cp = m_staticPropCache[index];
+            if (!cp.authoredTree || !cp.impostorLeaf)
+                return true;
+            const auto site = Core::Fnv1a64(&cp.model, sizeof(cp.model), 0x43414e4f505901ULL);
+            result = m_canopy->source(
+                site, cp.position, glm::length(camera - cp.position), atlas, cp.maxScale);
+            return false;
+        });
+    return result;
+}
 
 void GBufferPass::register_cached_mesh(const std::string& key, std::unique_ptr<Mesh> mesh) {
     if (mesh) {
@@ -874,7 +939,15 @@ void GBufferPass::init_instanced_static_mesh(const std::filesystem::path& root_p
     glBindBuffer(GL_ARRAY_BUFFER, 0);
 }
 
-void GBufferPass::init_skinned_mesh(const std::filesystem::path& root_path) {
+void GBufferPass::init_skinned_mesh(const std::filesystem::path& root_path, bool body_caster) {
+    m_bodyShader.reset();
+    if (body_caster) {
+        m_bodyShader = std::make_unique<Shader>(
+            (root_path / "res/shaders/shadow_map.vert").string().c_str(),
+            (root_path / "res/shaders/shadow_map.frag").string().c_str(),
+            std::vector<std::string>{},
+            std::vector<std::string>{"LUMIN_SHADOW_CASTER 1", "LUMIN_BODY_CASTER 1"});
+    }
     m_skinned_draw_locations.Reset();
     std::string skinned_vert_path = (root_path / "res/shaders/skinned_mesh.vert").string();
     std::string gbuffer_frag_path = (root_path / "res/shaders/g_buffer.frag").string();
@@ -935,6 +1008,8 @@ void GBufferPass::destroy_instanced_static_mesh() {
 }
 
 void GBufferPass::destroy_skinned_mesh() {
+    m_bodyCaster = nullptr;
+    m_bodyFrame.reset();
     if (m_jointPaletteSSBO) {
         glDeleteBuffers(1, &m_jointPaletteSSBO);
         m_jointPaletteSSBO = 0;
@@ -947,6 +1022,8 @@ void GBufferPass::destroy_skinned_mesh() {
 }
 
 void GBufferPass::reset_shaders() {
+    m_bodyCaster = nullptr;
+    m_bodyShader.reset();
     m_authored_pass.reset();
     // Detach the generation observers before destroying their Shader owners.
     m_geometry_far_uniforms.Cache(0);
@@ -1331,7 +1408,8 @@ template<class Props, class ResolveLod>
 StaticPropSpatialIndex BuildStaticPropSpatialIndex(const Props& props,
                                                    const ResolveLod& resolveLod,
                                                    const glm::vec3& impostorCenter,
-                                                   float impostorRadius) {
+                                                   float impostorRadius,
+                                                   const Canopy* canopy) {
     std::vector<StaticPropSpatialIndex::Item> items;
     if (props.size() > items.max_size())
         throw std::length_error("Static prop bounds too large");
@@ -1357,6 +1435,14 @@ StaticPropSpatialIndex BuildStaticPropSpatialIndex(const Props& props,
                 item.lodBounds[3].Include({center.x, center.y, center.z},
                                           impostorRadius * cp.maxScale);
             }
+        }
+        if (canopy && cp.authoredTree) {
+            // The spatial index uses legacy distance bands. Bound every
+            // custom band by the admitted sphere, including wind and scale.
+            const glm::vec3 center(cp.model * glm::vec4(canopy->center, 1));
+            for (auto& bounds : item.lodBounds)
+                bounds.Include({center.x, center.y, center.z},
+                               canopy->radius * cp.maxScale + canopy->windBound);
         }
         items.push_back(item);
     }
@@ -1450,6 +1536,7 @@ void GBufferPass::build_static_prop_cache(entt::registry& registry) {
         registry
             .view<const Components::TransformComponent, const Components::StaticMeshComponent>();
     m_staticPropCache.reserve(view.size_hint());
+    const std::array canopyKeys{Canopy::Key(0), Canopy::Key(1), Canopy::Key(2)};
     for (auto entity : view) {
         auto const& transform = view.get<const Components::TransformComponent>(entity);
         auto const& mesh_info = view.get<const Components::StaticMeshComponent>(entity);
@@ -1485,6 +1572,11 @@ void GBufferPass::build_static_prop_cache(entt::registry& registry) {
         cp.impostorTree = bp.find("tree") != std::string::npos;
         cp.impostorLeaf = cp.impostorTree && (bp.find("leaf") != std::string::npos ||
                                               bp.find("leaves") != std::string::npos);
+        if (m_canopy) {
+            cp.authoredTree =
+                std::find(canopyKeys.begin(), canopyKeys.end(), bp) != canopyKeys.end();
+            cp.impostorLeaf = bp == canopyKeys.back();
+        }
         cp.terrainAnchored = bp.starts_with("procgen://rock_") || bp.starts_with("procgen://bush_");
         IVec3 anchor_coords{};
         if (cp.terrainAnchored && AnchorChunkCoords(cp.position, anchor_coords)) {
@@ -1533,9 +1625,18 @@ void GBufferPass::build_static_prop_cache(entt::registry& registry) {
     });
     std::vector<TreeShadowCasterIndex::Item> items;
     items.reserve(order.size());
+    const CachedStaticProp* representative = nullptr;
     for (std::size_t rank = 0; rank < order.size(); ++rank) {
         const auto index = order[rank];
-        const auto& cp = m_staticPropCache[index];
+        auto& cp = m_staticPropCache[index];
+        // The authored tree has one atlas and all its parts share a model.
+        // A second leaf submesh must never enqueue another far quad.
+        if (cp.authoredTree && cp.impostorLeaf) {
+            if (representative && representative->model == cp.model)
+                cp.impostorLeaf = false;
+            else
+                representative = &cp;
+        }
         items.push_back({.position = {cp.position.x, cp.position.z}, .key = rank, .prop = index});
     }
     m_treeCasterIndex->Build(std::move(items));
@@ -1622,7 +1723,8 @@ GBufferPass::static_prop_candidates(const RenderContext& ctx,
                 return resolve_static_prop_lod(ctx, input, cp, lod)->second.first;
             },
             input.tree_impostor_center,
-            input.tree_impostor_radius);
+            input.tree_impostor_radius,
+            m_canopy.get());
         m_staticPropImpostorBounds = impostorBounds;
         m_staticPropIndexGeneration = m_mesh_preparation->generation;
         m_staticPropIndexValid = true;
@@ -1756,7 +1858,6 @@ void GBufferPass::geometry_pass_static_meshes(const RenderContext& ctx,
     // other props retain the LOD0 fallback when their selected variant is missing.
     const glm::vec3 cameraPos = camera.Position;
     const bool impostorsOn = input.tree_impostor_enabled;
-    TreeLodConfig kTreeLodCfg; // data-driven defaults; render.tree_lod.* may override later.
     const auto& candidates = static_prop_candidates(ctx, input, cameraPos, frustum_planes);
     if (auto* probe = PerfLeverProbe::current) {
         probe->prop_population = m_staticPropCache.size();
@@ -1774,8 +1875,7 @@ void GBufferPass::geometry_pass_static_meshes(const RenderContext& ctx,
         const CachedStaticProp& cp = m_staticPropCache[propIndex];
         const float dist = glm::length(cp.position - cameraPos);
         const bool authoredTree = cp.authoredTree;
-        int lod =
-            SelectTreeLod(dist, authoredTree ? AuthoredTreeLodConfig(impostorsOn) : kTreeLodCfg);
+        int lod = tree_level(cp, dist, impostorsOn);
         // This atlas covers only the authored species. All other trees retain mesh LOD2;
         // never fall back to the old LOD3 cross-card when no usable atlas covers them.
         if (cp.impostorTree && !authoredTree) {
@@ -1843,7 +1943,8 @@ void GBufferPass::geometry_pass_static_meshes(const RenderContext& ctx,
             continue;
         const glm::vec3 world_sphere_center =
             glm::vec3(cp.model * glm::vec4(glm::vec3(mesh->boundingSphere), 1.0f));
-        const float radius = mesh->boundingSphere.w * cp.maxScale;
+        const float radius = mesh->boundingSphere.w * cp.maxScale +
+                             (authoredTree && m_canopy ? m_canopy->windBound : 0.f);
         bool culled = false;
         for (int i = 0; i < 6; i++) {
             if (glm::dot(glm::vec4(world_sphere_center, 1.0f), frustum_planes[i]) < -radius) {
@@ -1863,6 +1964,8 @@ void GBufferPass::geometry_pass_static_meshes(const RenderContext& ctx,
             batch.drawPath = rit->second.second;
             batch.basePath = m_propMeshPaths[cp.pathIndex];
             batch.materialId = cp.materialId;
+            batch.windStrength = authoredTree && m_canopy ? m_canopy->windStrength : 1.f;
+            batch.canopyLevel = authoredTree && m_canopy ? lod : 0;
             batch.mesh = mesh; // acknowledge only after the allocating string assignments
         }
         batch.active = true;
@@ -1883,14 +1986,11 @@ void GBufferPass::geometry_pass_static_meshes(const RenderContext& ctx,
     if (m_impostorSelection.Finish())
         impostorInstances.resize(m_impostorSelection.size());
     const GLboolean cull_was_enabled = caller.cull_enabled;
-    for (const auto& kv : m_visibleGroups) {
-        const InstanceBatchCached& batch = kv.second;
-        if (!batch.active)
-            continue;
+    const auto submitBatch = [&](const InstanceBatchCached& batch) {
         const std::vector<glm::mat4>& matrices = batch.mats;
         Mesh* mesh = batch.mesh;
         if (!mesh || matrices.empty())
-            continue;
+            return;
         // Set when the mesh identity cannot be recorded: the draw is still submitted,
         // carrying an unsupported (path-less) identity so the scene is unchanged.
         bool identity_path_unrecordable = false;
@@ -1898,7 +1998,7 @@ void GBufferPass::geometry_pass_static_meshes(const RenderContext& ctx,
             if (mesh->indexCount >
                 static_cast<std::uint32_t>(std::numeric_limits<GLsizei>::max())) {
                 capture->unsupported("diagnostic_static_mesh_index_count");
-                continue;
+                return;
             }
             // Bound temporary LOD-path copies to the registry's 1,024-byte UTF-8 limit.
             identity_path_unrecordable =
@@ -1925,7 +2025,7 @@ void GBufferPass::geometry_pass_static_meshes(const RenderContext& ctx,
                 glUniform1i(batch_loc[kBatchDoubleSided], two_sided ? 1 : 0);
                 glUniform1f(batch_loc[kBatchMetallicFactor], smt->metallicFactor);
                 // textured tree parts sway in the wind (rigid props stay at 0).
-                glUniform1f(batch_loc[kBatchWindStrength], 1.0f);
+                glUniform1f(batch_loc[kBatchWindStrength], batch.windStrength);
                 glUniform1i(batch_loc[kBatchForceFlat], 0);
                 glUniform1i(batch_loc[kBatchLeafSurface], 0);
             } else {
@@ -2042,6 +2142,17 @@ void GBufferPass::geometry_pass_static_meshes(const RenderContext& ctx,
             }
             glBindVertexArray(0);
         }
+    };
+    // Draw nearer canopy bands first so their depth occludes the more
+    // distant crowns. Visit only the batches, preserving instance order
+    // and the retained streams. The unbound path stays a single pass.
+    const int bands = m_canopy ? 3 : 1;
+    for (int band = 0; band < bands; ++band) {
+        for (const auto& kv : m_visibleGroups) {
+            const auto& batch = kv.second;
+            if (batch.active && batch.canopyLevel == band)
+                submitBatch(batch);
+        }
     }
     if (cull_was_enabled)
         glEnable(GL_CULL_FACE);
@@ -2061,6 +2172,10 @@ void GBufferPass::geometry_pass_static_meshes(const RenderContext& ctx,
         }
         impostor_program->setMat4("u_view", static_view);
         impostor_program->setMat4("u_proj", static_proj);
+        impostor_program->setMat4("u_prev_view_proj", ctx.prev_view_proj);
+        impostor_program->setVec2("u_jitter_ndc",
+                                  ctx.far_world_ladder ? -static_taau_jit : static_taau_jit);
+        impostor_program->setVec2("u_quadExtent", m_canopy ? m_canopy->quadExtent : glm::vec2(1));
         impostor_program->setVec3("u_cameraPos", cameraPos);
         impostor_program->setFloat("u_radius", input.tree_impostor_radius);
         impostor_program->setVec3("u_center", input.tree_impostor_center);
@@ -2096,6 +2211,72 @@ void GBufferPass::geometry_pass_static_meshes(const RenderContext& ctx,
         m_last_static_prop_cpu_ms =
             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - _sp_t0)
                 .count();
+}
+
+namespace {
+// Shared by the colour and shadow skinned submissions: upload the joint
+// palette, submit every non-empty range from the mesh VAO, then unbind.
+// Only the colour pass can grow the storage, and replay never grows it.
+void SubmitSkinned(GLuint ssbo,
+                   std::size_t& capacity_bytes,
+                   const BodyDrawPlan& plan,
+                   GLuint vao,
+                   bool frozen_replay,
+                   GBufferDrawStats* stats) {
+    const std::size_t palette_bytes = plan.palette.size_bytes();
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, ssbo);
+    if (palette_bytes > capacity_bytes) {
+        if (frozen_replay)
+            throw std::logic_error("Replay cannot grow joint storage");
+        capacity_bytes = palette_bytes;
+        glBufferData(GL_SHADER_STORAGE_BUFFER,
+                     static_cast<GLsizeiptr>(palette_bytes),
+                     plan.palette.data(),
+                     GL_DYNAMIC_DRAW);
+    } else {
+        glBufferSubData(GL_SHADER_STORAGE_BUFFER,
+                        0,
+                        static_cast<GLsizeiptr>(palette_bytes),
+                        plan.palette.data());
+    }
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, ssbo);
+    glBindVertexArray(vao);
+    for (const auto range : plan.ranges) {
+        if (!range.count)
+            continue;
+        const auto offset = static_cast<std::uintptr_t>(range.first) * sizeof(std::uint32_t);
+        AttributedGl::Submit(glDrawElements,
+                             GLenum{GL_TRIANGLES},
+                             static_cast<GLsizei>(range.count),
+                             GLenum{GL_UNSIGNED_INT},
+                             reinterpret_cast<const void*>(offset));
+        if (stats) {
+            stats->skinned_draws++;
+            stats->skinned_indices += range.count;
+        }
+    }
+    glBindVertexArray(0);
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
+}
+} // namespace
+
+void GBufferPass::draw_shadow_casters(const glm::mat4& light_space) {
+    if (!m_bodyCaster)
+        return;
+    const auto plan = PlanBodyDraw(
+        *m_bodyFrame, BodyPass::Shadow, m_bodyCaster->jointCount, m_bodyCaster->indexCount);
+    m_bodyShader->use();
+    m_bodyShader->setMat4("u_lightSpaceMatrix", light_space);
+    m_bodyShader->setMat4("u_model", m_bodyFrame->model);
+    m_bodyShader->setInt("u_alphaTest", 0);
+    // prepare_shadow_casters admitted this caster outside replay with a
+    // palette that already fits, so the shared upload never grows here.
+    SubmitSkinned(m_jointPaletteSSBO,
+                  m_jointPaletteSSBOCapacityBytes,
+                  plan,
+                  m_bodyCaster->vao,
+                  false,
+                  nullptr);
 }
 
 void GBufferPass::geometry_pass_skinned_meshes(const RenderContext& ctx,
@@ -2208,15 +2389,26 @@ void GBufferPass::geometry_pass_skinned_meshes(const RenderContext& ctx,
         // The  runtime emits 16 floats per joint; a palette that does
         // not match the mesh skeleton is a wiring bug, skip the draw.
         const std::size_t expected_floats = static_cast<std::size_t>(mesh->jointCount) * 16u;
-        if (player.palette.size() != expected_floats)
+        const bool body = m_bodyFrame && entity == m_bodyOwner;
+        BodyDrawPlan plan;
+        if (body) {
+            plan = PlanBodyDraw(*m_bodyFrame, m_bodyPass, mesh->jointCount, mesh->indexCount);
+        } else {
+            plan.palette = player.palette;
+            plan.ranges.front() = {0, mesh->indexCount};
+        }
+        if (plan.palette.size() != expected_floats)
             continue;
 
         glm::mat4 model = glm::translate(glm::mat4(1.0f), transform.position);
         model *= glm::mat4_cast(transform.rotation);
         model = glm::scale(model, transform.scale);
+        if (body)
+            model = m_bodyFrame->model;
         // Bind-pose bounds share the draw's complete model transform, with
         // the existing animation-sway padding applied to the world radius.
-        if (InstanceSphereCulled(TransformInstanceSphere(model, mesh->boundingSphere, 1.5f),
+        if (!body &&
+            InstanceSphereCulled(TransformInstanceSphere(model, mesh->boundingSphere, 1.5f),
                                  frustum_planes))
             continue;
         glUniformMatrix4fv(draw_loc[kSkinnedModel], 1, GL_FALSE, &model[0][0]);
@@ -2225,25 +2417,6 @@ void GBufferPass::geometry_pass_skinned_meshes(const RenderContext& ctx,
         glUniform3f(
             draw_loc[kSkinnedAlbedoTint], mesh_info.tintR, mesh_info.tintG, mesh_info.tintB);
 
-        const std::size_t palette_bytes = player.palette.size() * sizeof(float);
-        glBindBuffer(GL_SHADER_STORAGE_BUFFER, m_jointPaletteSSBO);
-        if (palette_bytes > m_jointPaletteSSBOCapacityBytes) {
-            if (ctx.frozen_replay)
-                throw std::logic_error("Replay cannot grow joint storage");
-            m_jointPaletteSSBOCapacityBytes = palette_bytes;
-            glBufferData(GL_SHADER_STORAGE_BUFFER,
-                         static_cast<GLsizeiptr>(palette_bytes),
-                         player.palette.data(),
-                         GL_DYNAMIC_DRAW);
-        } else {
-            glBufferSubData(GL_SHADER_STORAGE_BUFFER,
-                            0,
-                            static_cast<GLsizeiptr>(palette_bytes),
-                            player.palette.data());
-        }
-        glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, m_jointPaletteSSBO);
-
-        glBindVertexArray(mesh->vao);
         if (capture) {
             capture->write(*shader,
                            {.mesh_path = mesh_info.meshPath,
@@ -2256,16 +2429,13 @@ void GBufferPass::geometry_pass_skinned_meshes(const RenderContext& ctx,
                             .pass = DiagnosticPass::GBuffer,
                             .provenance = DiagnosticProvenance::Mesh});
         }
-        Luminumbra::Rendering::AttributedGl::Submit(glDrawElements,
-                                                    GLenum{GL_TRIANGLES},
-                                                    static_cast<GLsizei>(mesh->indexCount),
-                                                    GLenum{GL_UNSIGNED_INT},
-                                                    nullptr);
-        glBindVertexArray(0);
-        stats.skinned_draws++;
-        stats.skinned_indices += mesh->indexCount;
+        SubmitSkinned(m_jointPaletteSSBO,
+                      m_jointPaletteSSBOCapacityBytes,
+                      plan,
+                      mesh->vao,
+                      ctx.frozen_replay,
+                      &stats);
     }
-    glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
 }
 
 } // namespace Luminumbra::Rendering

@@ -530,7 +530,10 @@ class WaterBedGapTests(unittest.TestCase):
 
 
 class WaterfallSiteCaptureTests(unittest.TestCase):
-    """Native WaterfallSiteSheetGl frames (sites 13 and 18, 320x180, issue #2543).
+    """WaterfallSiteSheetGl frames (sites 13 and 18, 320x180).
+
+    The water-on after frames are lossless software GL captures of the cascade.
+    The weld frame preserves the previous native outlet for the gap regression.
 
     The before frames carry the stepped water checker (flat per-cell treads with
     open risers, so the red-brown bed shows through as triangles), the opaque
@@ -563,21 +566,21 @@ class WaterfallSiteCaptureTests(unittest.TestCase):
                 self.assertNotIn("WATER_TRIANGLE_CHECKER", r["flags"])
                 self.assertNotIn("FLAT_WHITE_PLATE", r["flags"])
                 self.assertNotIn("GRASS_SPECULAR_BLOTCH", r["flags"])
-                if "site18_after" not in name:
-                    self.assertNotIn("WATER_BED_GAP", r["flags"])
+                self.assertNotIn("WATER_BED_GAP", r["flags"])
 
-    def test_site18_keeps_only_the_step_beyond_the_weld(self):
-        # The one gap left at site 18 is the river's near edge, where it stands
-        # 3.5-4 m above sea-level water on the same bed: taller than the weld
-        # step, so it stays a hard step. It must stay a thin strip at the frame
-        # bottom, under a third of the gap area the before frame showed.
-        def gap(name):
-            return fd.analyze_frame_defects(RealCaptureTests.load(name),
-                                            weather="clear")["metrics"]["water_bed_gap"]
-        before, after = gap("waterfall_site18_before.png"), gap("waterfall_site18_after.png")
-        self.assertLess(after["fraction"], before["fraction"] / 3.0)
-        for box in after["largest"]:
-            self.assertGreaterEqual(box["bbox"][1], 160)
+    def test_site18_cascade_closes_the_last_strip(self):
+        # The 3 m weld left the outlet open. A single contiguous gap can
+        # evade the patch-count threshold, so also check its fraction.
+        weld = fd.analyze_frame_defects(RealCaptureTests.load("waterfall_site18_weld.png"),
+                                        weather="clear")
+        after = fd.analyze_frame_defects(RealCaptureTests.load("waterfall_site18_after.png"),
+                                         weather="clear")
+        self.assertIn("WATER_BED_GAP", weld["flags"])
+        self.assertGreater(weld["metrics"]["water_bed_gap"]["fraction"],
+                           fd.THRESHOLDS["bed_flag_fraction"])
+        self.assertNotIn("WATER_BED_GAP", after["flags"])
+        self.assertLess(after["metrics"]["water_bed_gap"]["fraction"],
+                        fd.THRESHOLDS["bed_flag_fraction"])
 
 
 class PlumbingTests(unittest.TestCase):

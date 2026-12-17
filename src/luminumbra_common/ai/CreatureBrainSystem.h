@@ -12,12 +12,14 @@
 
 #include "CreatureTickAdmission.h"
 
+#include "CreatureBodyIntent.h"
 #include "CreatureBrain.h"
 #include "CreatureSpeciesRegistry.h"
 #include "Flocking.h"
 #include "PerceptionSubstrate.h" // canonical shared neighbor-scan substrate
 #include "ScentField.h"          // in-brain scent tracking (GradientSteer)
 #include "SpatialGrid.h"
+#include "SteeringConsumer.h"
 
 #include "../components/AlarmComponents.h"
 #include "../components/CircadianComponents.h"
@@ -33,6 +35,7 @@
 #include <cstdint>
 #include <functional>
 #include <stdexcept>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -297,6 +300,10 @@ inline CreatureBrainStats RunCreatureBrainSystemOnTick(
         auto& tf = view.get<Comp::TransformComponent>(e);
         auto& cr = view.get<Comp::CreatureComponent>(e);
 
+        const auto* body_input = reg.try_get<BodyWishSource>(e);
+        const bool instinct =
+            body_input && body_input->profile && body_input->base == WishBase::Instinct;
+
         // A caught carcass is inert: it neither decides nor moves (physics still grounds it).
         if (cr.eaten) {
             cr.wish_x = 0.0f;
@@ -363,7 +370,14 @@ inline CreatureBrainStats RunCreatureBrainSystemOnTick(
                 if (!sensed)
                     return;
             }
-            if (d < bestDist) {
+            // Legacy ties remain first-wins. A transient body cannot use a
+            // registry handle to break a tie between equally near targets.
+            const auto target_key = [&](entt::entity target, float x, float z) {
+                const auto key = BodyDecisionKey(reg, target);
+                return std::tuple{key.kind, key.id, key.generation, x, z};
+            };
+            if (d < bestDist || (body_input && found && d == bestDist &&
+                                 target_key(o.e, o.x, o.z) < target_key(te, tx, tz))) {
                 bestDist = d;
                 tx = o.x;
                 tz = o.z;
@@ -430,7 +444,9 @@ inline CreatureBrainStats RunCreatureBrainSystemOnTick(
         // The target was chosen from the PRE-tick snapshot, so an earlier (lower-id) predator
         // this same tick may have already eaten it -- re-check the LIVE eaten flag so one prey
         // sates at most ONE predator per tick (no feeding from an already-dead carcass).
-        if (cr.is_predator && found && bestDist < tuning.catch_radius && reg.valid(te) &&
+        // Proximity alone cannot confer a hit to or from a body participant.
+        if (!body_input && cr.is_predator && found && bestDist < tuning.catch_radius &&
+            reg.valid(te) && !reg.all_of<BodyWishSource>(te) &&
             !reg.get<Comp::CreatureComponent>(te).eaten) {
             reg.get<Comp::CreatureComponent>(te).eaten = true;
             cr.hunger = utility_clamp01(cr.hunger - tuning.catch_satiation);
@@ -492,10 +508,9 @@ inline CreatureBrainStats RunCreatureBrainSystemOnTick(
                 }
                 break;
             case CreatureAction::Wander: {
-                const float ang =
-                    2.39996323f *
-                    static_cast<float>(CreatureSeedIdentity(reg, e, stable_identity) % 16u +
-                                       1u); // deterministic per-id heading
+                const auto id =
+                    body_input ? body_input->key.id : CreatureSeedIdentity(reg, e, stable_identity);
+                const float ang = 2.39996323f * static_cast<float>(id % 16u + 1u);
                 dirx = dm::Cos(ang);
                 dirz = dm::Sin(ang);
                 break;
@@ -505,22 +520,25 @@ inline CreatureBrainStats RunCreatureBrainSystemOnTick(
                     utility_clamp01(cr.hunger - tuning.hunger_graze_sate * dt); // eating sates
                 break;
             case CreatureAction::Rest:
-                cr.stamina =
-                    utility_clamp01(cr.stamina + tuning.stamina_rest_recover * dt); // sprint fuel
+                if (!body_input)
+                    cr.stamina = utility_clamp01(cr.stamina + tuning.stamina_rest_recover * dt);
                 cr.energy = utility_clamp01(cr.energy +
                                             tuning.energy_rest_recover * dt); // rest off fatigue
                 break;
             case CreatureAction::Sleep:
                 // Deep rest: stay put (dirx/dirz remain 0 -> no wish velocity) and recover energy
                 // fast. Stamina recovers too. The per-tick drain below still applies (net recover).
-                cr.stamina = utility_clamp01(cr.stamina + tuning.stamina_rest_recover * dt);
+                if (!body_input)
+                    cr.stamina = utility_clamp01(cr.stamina + tuning.stamina_rest_recover * dt);
                 cr.energy = utility_clamp01(cr.energy + tuning.energy_sleep_recover * dt);
                 break;
             case CreatureAction::Drink:
                 // the arbiter chose water — head along the thirst system's
                 // cached direction toward the nearest hole (drinking itself happens in
                 // RunThirstOnTick once inside the radius). No component -> stay put.
-                if (th != nullptr) {
+                // Body participants take this tick's water wish once in
+                // the survival pass, after the thirst system has refreshed it.
+                if (!body_input && th != nullptr) {
                     dirx = th->wish_x;
                     dirz = th->wish_z;
                 }
@@ -540,8 +558,8 @@ inline CreatureBrainStats RunCreatureBrainSystemOnTick(
         // SAME-ROLE neighbours (from the pre-tick snapshot) so prey flee as a coherent herd
         // (and predators can pack) instead of each moving alone. A lone creature has no
         // same-role neighbour -> zero steer -> behaviour unchanged (keeps the 1v1 tests exact).
-        if (act == CreatureAction::Flee || act == CreatureAction::Hunt ||
-            act == CreatureAction::Wander) {
+        if (!instinct && (act == CreatureAction::Flee || act == CreatureAction::Hunt ||
+                          act == CreatureAction::Wander)) {
             // Radius-query the SAME-ROLE grid for the 3x3 cell block around self (cell size ==
             // neighbour radius, so this is a superset of every neighbour within the cohesion
             // radius; ComputeFlockSteer distance-filters internally exactly as the old full
@@ -579,7 +597,9 @@ inline CreatureBrainStats RunCreatureBrainSystemOnTick(
         const float len = dm::Sqrt(adirx * adirx + adirz * adirz);
         cr.wish_x = 0.0f;
         cr.wish_z = 0.0f;
-        if (len > 1.0e-5f) {
+        if (instinct) {
+            SelectInstinctWish(reg, e, cr);
+        } else if (len > 1.0e-5f) {
             const float inv = 1.0f / len;
             // the starving move at up to half pace (sprint included).
             const float speed =
@@ -588,13 +608,13 @@ inline CreatureBrainStats RunCreatureBrainSystemOnTick(
                 starve_degrade;
             cr.wish_x = adirx * inv * speed;
             cr.wish_z = adirz * inv * speed;
-            cr.stamina =
-                utility_clamp01(cr.stamina - tuning.stamina_move_drain * dt); // moving tires
+            if (!body_input)
+                cr.stamina = utility_clamp01(cr.stamina - tuning.stamina_move_drain * dt);
             // When a Jolt character owns this creature (CreaturePhysicsComponent), it
             // integrates the wish velocity against the terrain (gravity/collision/slopes);
             // the physics bridge reads the resolved position back. Otherwise — the pure,
             // unit-tested path — integrate X/Z directly here (terrain-independent).
-            if (!reg.all_of<Comp::CreaturePhysicsComponent>(e)) {
+            if (!body_input && !reg.all_of<Comp::CreaturePhysicsComponent>(e)) {
                 auto proposed = tf.position;
                 proposed.x += cr.wish_x * dt;
                 proposed.z += cr.wish_z * dt;

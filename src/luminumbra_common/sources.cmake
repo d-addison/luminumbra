@@ -64,12 +64,34 @@ set(COMMON_SOURCES
 
     # Body state and intent ledger
     ${CMAKE_CURRENT_LIST_DIR}/body/BodyCodec.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/body/BodyContinuation.cpp
     ${CMAKE_CURRENT_LIST_DIR}/body/IntentLedger.cpp
     ${CMAKE_CURRENT_LIST_DIR}/body/BodyProfile.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/body/ProfileEpoch.cpp
     ${CMAKE_CURRENT_LIST_DIR}/body/FeatureRegistry.cpp
     ${CMAKE_CURRENT_LIST_DIR}/body/BodySweep.cpp
     ${CMAKE_CURRENT_LIST_DIR}/body/BodyMotion.cpp
     ${CMAKE_CURRENT_LIST_DIR}/body/BodyStep.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/body/BipedMotion.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/body/BodyResources.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/body/BodyPosture.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/ai/CreatureBodyIntent.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/body/BodyNavigation.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/body/TraversalAdmission.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/body/TraversalAction.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/body/BodyHands.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/game/BodyCustody.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/body/HeldMotion.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/body/GroundActions.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/animation/ActionPose.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/body/Buoyancy.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/body/FallRecovery.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/body/BodyAim.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/game/BodyItemProfile.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/body/AimAssist.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/body/MeleeClock.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/body/RoleContacts.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/game/BodyEffects.cpp
 
     # Read-only content overlays
     ${CMAKE_CURRENT_LIST_DIR}/vfs/ContentVfs.cpp
@@ -87,6 +109,9 @@ set(COMMON_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/net/ReplicationProtocol.cpp
     ${CMAKE_CURRENT_LIST_DIR}/net/ReplicationAdmission.cpp
     ${CMAKE_CURRENT_LIST_DIR}/net/BodyCommands.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/net/BodyPrediction.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/replay/BodyTickRecord.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/replay/BodyTrace.cpp
     #  server/client replication endpoints over ILockstepTransport.
     ${CMAKE_CURRENT_LIST_DIR}/net/ReplicationEndpoint.cpp
     # Steamworks ISteamNetworkingSockets transport (body guarded by
@@ -107,6 +132,7 @@ set(COMMON_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/persistence/WorldPersistenceRoundtrip.cpp
     ${CMAKE_CURRENT_LIST_DIR}/persistence/SaveTransaction.cpp
     ${CMAKE_CURRENT_LIST_DIR}/persistence/SimulationPendingState.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/persistence/FarOverlaySave.cpp
     ${CMAKE_CURRENT_LIST_DIR}/persistence/WorldSaveService.cpp
     ${CMAKE_CURRENT_LIST_DIR}/persistence/SavedWorldCatalog.cpp
     ${CMAKE_CURRENT_LIST_DIR}/persistence/AsyncSavedWorldCatalog.cpp

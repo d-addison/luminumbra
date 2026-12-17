@@ -43,3 +43,7 @@ vendor/CMakeLists.txt text eol=lf
 
 # Linear image reference bytes are identical on every checkout.
 test/rendering/shader_scenes/references/*.ppm -text
+
+# The fixture ZIP and release manifests pin exact member bytes.
+test/fixtures/world_content/atlas_kit.json text eol=lf
+parts-library/manifests/*.json text eol=lf

@@ -1,0 +1,1 @@
+{"schema": 1, "selection": "95ef4faf38b8b91da034a60aff6cce61b57f63b9ea6b14888c97b797fee7665b", "reason": "test/CMakeLists.txt registers the new legacy-field round-trip test and WorldSaveService.h is widely included, which selects 188 compiler units; the changed sources are covered by the per-file clang-tidy shards and the GCC build."}

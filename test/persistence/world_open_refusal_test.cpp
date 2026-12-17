@@ -115,6 +115,33 @@ std::map<std::string, std::string> DiskBytes(const fs::path& root) {
     }
     return result;
 }
+// Far overlay tiles are derived render state that any committed save may rebuild
+// (docs/far-authority-overlay.md). Removes only the far/*.lmr files that the index
+// registers as derived members, after checking each against its entry, and those
+// entries, so the rest of a save still compares byte for byte. An unregistered or
+// mismatched far file stays in place and fails the caller's comparison.
+void StripDerivedFarTiles(std::map<std::string, std::string>& files) {
+    auto& encoded = files.at(Persistence::kSnapshotIndexRelativePath);
+    Persistence::SnapshotIndex index;
+    std::string error;
+    ASSERT_TRUE(Persistence::decode_snapshot_index(encoded, index, error)) << error;
+    std::size_t removed = 0;
+    std::erase_if(index.members, [&](const Persistence::SnapshotMember& member) {
+        if (member.cls != Persistence::MemberClass::Derived || !member.path.starts_with("far/") ||
+            !member.path.ends_with(".lmr") || !member.present)
+            return false;
+        const auto file = files.find(member.path);
+        if (file == files.end() || member.bytes != file->second.size() ||
+            member.fnv64 != Persistence::fnv1a64_bytes(file->second.data(), file->second.size()))
+            return false;
+        files.erase(file);
+        ++removed;
+        return true;
+    });
+    if (removed > 0)
+        files.erase("far");
+    encoded = Persistence::encode_snapshot_index(index);
+}
 
 std::uint32_t FixtureChunksFromEnv(const char* name, std::uint32_t fallback) {
     const char* text = std::getenv(name);
@@ -1698,7 +1725,8 @@ TEST_F(WorldOpenRefusal, CurrentServerBootKeepsLoadedAuthorityAndSkipsWaterSettl
     config.world_id = "fixture";
     config.surface_radius = 0;
     config.collision_radius = 0;
-    auto expected = DiskBytes(save);
+    const auto fixture = DiskBytes(save);
+    auto expected = fixture;
     auto metadata = nlohmann::json::parse(expected.at("world_info.json"));
     // Existing metadata is reconciled even at zero; absent metadata stays absent.
     metadata["waterSimCursor"] = 0;
@@ -1706,6 +1734,8 @@ TEST_F(WorldOpenRefusal, CurrentServerBootKeepsLoadedAuthorityAndSkipsWaterSettl
     ASSERT_TRUE(Luminumbra::Test::AdvanceSnapshotGeneration(expected));
     Server::ServerWorldRunner runner(config);
     ASSERT_TRUE(runner.Boot()) << runner.GetBootError();
+    // Boot itself writes nothing; only the shutdown save below commits.
+    EXPECT_EQ(DiskBytes(save), fixture);
     ASSERT_NE(runner.Session(), nullptr);
     EXPECT_EQ(runner.Session()->GetLastLoadedChunkCount(), 1u);
     EXPECT_TRUE(runner.GetBootSettleStats().water_settle_skipped);
@@ -1722,7 +1752,12 @@ TEST_F(WorldOpenRefusal, CurrentServerBootKeepsLoadedAuthorityAndSkipsWaterSettl
     }
     EXPECT_TRUE(found);
     runner.Shutdown();
-    EXPECT_EQ(DiskBytes(save), expected);
+    // The shutdown save commits a new generation, and the fixture's edited chunk
+    // has no far overlay yet, so that commit bakes the owed far tiles. They are
+    // derived render state, not loaded authority (docs/far-authority-overlay.md).
+    auto actual = DiskBytes(save);
+    StripDerivedFarTiles(actual);
+    EXPECT_EQ(actual, expected);
 }
 
 TEST_F(WorldOpenRefusal, RefusedServerBootReleasesItsSessionAndAllowsAFreshBoot) {
@@ -6644,9 +6679,10 @@ TEST_F(WorldOpenRefusal, EmptyLegacyEnergySavePreservesRebasedCadence) {
     loaded.SetJobSystem(&jobs);
     loaded.ApplySystemConfig(*config.systems_config_override);
     ASSERT_TRUE(loaded.LoadWorld(session->GetMetadata().worldId));
-    EXPECT_EQ(loaded.GetSimulationTickCount(), 0u);
+    // A legacy load resumes at the saved tick; the saved cadence offset (7) rebases from it.
+    EXPECT_EQ(loaded.GetSimulationTickCount(), 1u);
     EXPECT_EQ(loaded.GetEnergyFieldState()->page_count(), 0u);
-    EXPECT_EQ(loaded.GetEnergyFieldState()->next_fire_tick(), 7u);
+    EXPECT_EQ(loaded.GetEnergyFieldState()->next_fire_tick(), 1u + 7u);
     runner.Shutdown();
 }
 

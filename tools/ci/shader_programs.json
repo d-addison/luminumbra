@@ -1,5 +1,12 @@
 {
   "schema": "luminumbra.shader_programs.v1",
+  "desktop": {"targets": ["desktop"], "entry": "main"},
+  "dual_fixture": {
+    "name": "dual_compute",
+    "stage": "comp", "entry": "main", "targets": ["desktop", "vulkan"],
+    "layout_id": "dual_compute.v1", "feedback": [],
+    "defines": ["FIXTURE_SCALE 2u", "FIXTURE_BIAS 3u"]
+  },
   "stage_files": {
     "vert": ["basic.vert", "foliage.vert", "fullscreen_tri.vert", "g_buffer.vert", "glass_oit.vert", "instanced_mesh.vert", "lighting_pass.vert", "lightning_overlay.vert", "loading_hologram.vert", "loading_visual.vert", "magical_particles.vert", "plant_procgen.vert", "rml.vert", "shadow_map.vert", "shadow_tint.vert", "skinned_mesh.vert", "skybox.vert", "ssao.vert", "static_asset.vert", "tree_impostor.vert", "volumetric_lighting.vert", "water.vert"],
     "frag": ["basic.frag", "caustics_generator.frag", "cloud_composite.frag", "debug_view.frag", "foliage.frag", "g_buffer.frag", "glass_oit.frag", "glass_oit_resolve.frag", "god_rays.frag", "lighting_pass.frag", "lightning_overlay.frag", "loading_hologram.frag", "loading_visual.frag", "magical_particles.frag", "plant_procgen.frag", "post.frag", "rml.frag", "scent_decal.frag", "shadow_map.frag", "shadow_tint.frag", "skybox.frag", "ssao.frag", "ssao_bilateral_upsample.frag", "ssao_blur.frag", "ssao_gtao.frag", "static_asset.frag", "taau_resolve.frag", "tree_impostor.frag", "volumetric_lighting.frag", "water.frag", "waterfall.frag", "weather_system.frag"],
@@ -29,6 +36,7 @@
     "surface_ladder": {"defines": ["LUMIN_DIAG_SURFACE 1", "LUMINUMBRA_FAR_WORLD_LADDER 1"], "origin": "src/luminumbra_client/rendering/passes/DebugViewPass.cpp"},
     "zero_ids": {"defines": ["LUMIN_DIAG_ZERO_IDS 1"], "fragment_defines": ["main lumin_diagnostic_original_main"], "wrapper": true, "origin": "src/luminumbra_client/rendering/GBufferTargets.cpp"},
     "shadow_caster": {"defines": ["LUMIN_SHADOW_CASTER 1"], "origin": "src/luminumbra_client/rendering/passes/ShadowPass.cpp"},
+    "body_caster": {"defines": ["LUMIN_SHADOW_CASTER 1", "LUMIN_BODY_CASTER 1"], "origin": "src/luminumbra_client/rendering/passes/GBufferPass.cpp"},
     "contributions": {"defines": ["LUMIN_DIAG_CONTRIBUTIONS 1"], "origin": "src/luminumbra_client/rendering/passes/LightingPass.cpp"},
     "views": {"defines": ["LUMIN_DIAG_VIEWS 1"], "origin": "src/luminumbra_client/rendering/passes/DebugViewPass.cpp"},
     "measure_work": {"defines": ["PREFIX_MEASURE_WORK"], "placement": "after_first_line", "origin": "test/rendering/shader_scene_render_test.cpp"}
@@ -40,7 +48,7 @@
     {"name": "skinned_mesh_gbuffer", "stages": ["skinned_mesh.vert", "g_buffer.frag"], "registered": true, "layouts": ["gbuffer_skinned"], "variants": ["ladder", "ids", "ids_ladder", "surface", "surface_ladder"]},
     {"name": "lighting_pass", "stages": ["lighting_pass.vert", "lighting_pass.frag"], "registered": true, "layouts": ["lighting"], "variants": ["contributions"]},
     {"name": "skybox", "stages": ["skybox.vert", "skybox.frag"], "registered": true, "layouts": ["skybox"], "variants": []},
-    {"name": "shadow_map", "stages": ["shadow_map.vert", "shadow_map.frag"], "registered": true, "layouts": [], "variants": ["shadow_caster"]},
+    {"name": "shadow_map", "stages": ["shadow_map.vert", "shadow_map.frag"], "registered": true, "layouts": [], "variants": ["shadow_caster", "body_caster"]},
     {"name": "ssao", "stages": ["ssao.vert", "ssao.frag"], "registered": true, "layouts": ["ssao"], "variants": []},
     {"name": "post", "stages": ["ssao.vert", "post.frag"], "registered": true, "layouts": ["post"], "variants": []},
     {"name": "ssao_blur", "stages": ["ssao.vert", "ssao_blur.frag"], "registered": true, "layouts": ["ssao_blur"], "variants": []},
@@ -50,7 +58,7 @@
     {"name": "loading_visual", "stages": ["loading_visual.vert", "loading_visual.frag"], "registered": true, "layouts": [], "variants": []},
     {"name": "volumetric_lighting", "stages": ["volumetric_lighting.vert", "volumetric_lighting.frag"], "registered": true, "layouts": [], "variants": []},
     {"name": "magical_particles", "stages": ["magical_particles.vert", "magical_particles.frag", "magical_particles.geom"], "registered": true, "layouts": [], "variants": []},
-    {"name": "foliage", "stages": ["foliage.vert", "foliage.frag"], "registered": true, "layouts": [], "variants": ["ids"]},
+    {"name": "foliage", "feedback": ["VS_OUT.worldPos", "VS_OUT.heightT", "gl_Position"], "stages": ["foliage.vert", "foliage.frag"], "registered": true, "layouts": [], "variants": ["ids"]},
     {"name": "cloud_composite", "stages": ["ssao.vert", "cloud_composite.frag"], "registered": true, "layouts": ["cloud_composite"], "variants": []},
     {"name": "ssao_gtao", "stages": ["ssao.vert", "ssao_gtao.frag"], "registered": true, "layouts": ["ssao_gtao"], "variants": []},
     {"name": "ssao_bilateral_upsample", "stages": ["ssao.vert", "ssao_bilateral_upsample.frag"], "registered": true, "layouts": ["ssao_bilateral_upsample"], "variants": []},

@@ -127,8 +127,13 @@ class RegionAuthorityWiring(unittest.TestCase):
 
     def test_generated_crest_cache_uses_the_world_identity_epoch(self):
         source = SOURCE.read_text(encoding="utf-8")
-        cache = function(source, "SHIELD_WorldSystem::waterfall_crest_columns() const")
-        for token in ("acquire_worldgen_sample_scope()", "std::call_once(cache.once",
+        columns = function(source, "SHIELD_WorldSystem::waterfall_crest_columns() const")
+        self.assertLess(columns.index("acquire_worldgen_sample_scope()"),
+                        columns.index("waterfall_sites_for_meshing()"))
+        self.assertIn("return m_waterfall_crest_cache->columns;", columns)
+        self.assertNotIn("water_epoch", columns)
+        cache = function(source, "SHIELD_WorldSystem::waterfall_sites_for_meshing() const")
+        for token in ("std::call_once(cache.once", "cache.sites = std::move(sites)",
                       "World::DetectWaterfalls(*this)", "world_to_chunk_coords(",
                       "Chunk::kPackedMinXz", "Chunk::kPackedMaxXz",
                       "std::sort(columns.begin(), columns.end())",
@@ -1035,7 +1040,7 @@ class RegionAuthorityWiring(unittest.TestCase):
         self.assertIn("TEST(StreamingHardening, WaterAuthoritySurvivesTerrainBackfill)", native_promotion)
         mesher = (ROOT / "src/luminumbra_common/world/MarchingCubes.cpp").read_text(encoding="utf-8")
         water = function(mesher, "void GenerateWaterMesh(")
-        self.assertIn("resolution <= 1 || resolution > 32 || !HasCompleteWaterGrid(water_source, resolution)", water)
+        self.assertIn("resolution <= 1 || resolution > 32 || !HasCompleteWaterGrid(source, resolution)", water)
         self.assertLess(water.index("resolution <= 1"), water.index("water_vertices.reserve"))
         native = (ROOT / "test/shield/async_water_meshing_test.cpp").read_text(encoding="utf-8")
         for case in ("DueSnapshotsRetainVoxelInvalidationAndIndependentWater",

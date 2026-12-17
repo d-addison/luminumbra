@@ -541,11 +541,7 @@ void OwnerSchema(OwnerCodec& codec, OwnerRecipe& recipe) {
 // Controller scalar schema is version 1; body snapshots retain independent
 // version 2. Persistence wraps these payloads; wire and hash inputs are unchanged.
 void ControllerSchema(OwnerCodec& codec, OwnerRecipe& recipe) {
-#ifdef JPH_DOUBLE_PRECISION
-    constexpr std::uint32_t version = 0x00010001u;
-#else
-    constexpr std::uint32_t version = 1;
-#endif
+    const auto version = World::PhysicsOwnerState::ControllerVersion(false);
     OwnerCodec::require(codec.word(version) == version);
     recipe.kind = codec.word(recipe.kind);
     OwnerCodec::require(recipe.kind == 1u || recipe.kind == 2u);
@@ -577,8 +573,34 @@ void ControllerSchema(OwnerCodec& codec, OwnerRecipe& recipe) {
     codec.finish();
 }
 
+bool ControllerSchema(const luminumbra::body::BodyContinuation& record,
+                      luminumbra::body::ControllerKind kind,
+                      World::PhysicsOwnerState& output) {
+    World::PhysicsOwnerState staged;
+    if (record.kind != kind ||
+        !luminumbra::body::EncodeContinuation(
+            record, World::PhysicsOwnerState::ControllerVersion(true), staged.bytes, staged.size) ||
+        !World::ValidatePhysicsOwner(staged))
+        return false;
+    output = staged;
+    return true;
+}
+
+bool ControllerSchema(const World::PhysicsOwnerState& state,
+                      luminumbra::body::ControllerKind kind,
+                      luminumbra::body::BodyContinuation& output) {
+    World::ControllerDescriptor description;
+    luminumbra::body::BodyContinuation staged;
+    if (!World::DescribeController(state, description, &staged) || !description.biped ||
+        staged.kind != kind)
+        return false;
+    output = std::move(staged);
+    return true;
+}
+
 bool ParseController(const World::PhysicsOwnerState& state, OwnerRecipe& recipe) {
-    if (!World::ValidatePhysicsOwner(state)) {
+    World::ControllerDescriptor description;
+    if (!World::DescribeController(state, description) || description.biped) {
         return false;
     }
     try {
@@ -3111,6 +3133,23 @@ bool PhysicsSystem::OwnerContinuation::capture_player_owner(
 bool PhysicsSystem::OwnerContinuation::restore_player_owner(const World::PhysicsOwnerState& state) {
     return m_physics.restore_player_owner(state);
 }
+bool PhysicsSystem::OwnerContinuation::capture_player_owner(
+    const luminumbra::body::BodyContinuation& body, World::PhysicsOwnerState& output) const {
+    return ControllerSchema(body, luminumbra::body::ControllerKind::Player, output);
+}
+bool PhysicsSystem::OwnerContinuation::restore_player_owner(
+    const World::PhysicsOwnerState& state, luminumbra::body::BodyContinuation& body) const {
+    return ControllerSchema(state, luminumbra::body::ControllerKind::Player, body);
+}
+
+bool PhysicsSystem::OwnerContinuation::capture_avatar_owner(
+    const luminumbra::body::BodyContinuation& body, World::PhysicsOwnerState& output) const {
+    return ControllerSchema(body, luminumbra::body::ControllerKind::Avatar, output);
+}
+bool PhysicsSystem::OwnerContinuation::restore_avatar_owner(
+    const World::PhysicsOwnerState& state, luminumbra::body::BodyContinuation& body) const {
+    return ControllerSchema(state, luminumbra::body::ControllerKind::Avatar, body);
+}
 
 bool PhysicsSystem::capture_body_owner(JPH::BodyID body, BodyOwnerState& output) const {
     if (!m_jolt_system || body.IsInvalid() || body.GetIndex() >= kPhysicsCapacity) {
@@ -3852,11 +3891,55 @@ void PhysicsSystem::BatchedPhysicsQueries::SortQueriesSpatially(
 namespace Luminumbra::world {
 
 bool GameSession::CapturePlayerOwner(World::PhysicsOwnerState& output) const {
+    if (const auto& plan = m_continuationOptions.body_plan) {
+        body::BodyContinuation record;
+        const auto* participant = FindBodyParticipant(plan->player);
+        if (!participant || !m_physicsSystem || !m_continuationOptions.owner_continuation ||
+            !body::CaptureContinuation(*plan,
+                                       m_bodyRoster,
+                                       m_bodyCustody,
+                                       body::ControllerKind::Player,
+                                       0,
+                                       BodyContinuationIdentity(),
+                                       record) ||
+            record.state.tick != GetSimulationTickCount())
+            return false;
+        record.load = participant->load;
+        return Systems::PhysicsSystem::OwnerContinuation(*m_physicsSystem)
+            .capture_player_owner(record, output);
+    }
     return m_physicsSystem &&
            Systems::PhysicsSystem::OwnerContinuation(*m_physicsSystem).capture_player_owner(output);
 }
 
 bool GameSession::RestorePlayerOwner(const World::PhysicsOwnerState& state) {
+    if (const auto& plan = m_continuationOptions.body_plan) {
+        // Coupled owners must go through StageBodyOwners as one transaction.
+        if (!m_physicsSystem || !m_continuationOptions.owner_continuation ||
+            !plan->avatars.empty() || !m_bodyRoster.empty() || !m_bodyParticipants.empty() ||
+            !m_bodyCustody.empty() || m_physicsSystem->has_player_controller() ||
+            m_physicsSystem->avatar_character_slot_count() || !IsSimulationTickBoundary())
+            return false;
+        body::BodyContinuation record;
+        body::RestoredBodies scratch;
+        std::string error;
+        if (!Systems::PhysicsSystem::OwnerContinuation(*m_physicsSystem)
+                 .restore_player_owner(state, record) ||
+            record.held || // retained objects require the saved allocator and owner group
+            !body::RestoreContinuations(*plan,
+                                        {&record, 1},
+                                        GetSimulationTickCount(),
+                                        BodyContinuationIdentity(),
+                                        m_groundObjects,
+                                        scratch,
+                                        error,
+                                        true))
+            return false;
+        m_bodyParticipants.push_back({.key = plan->player, .load = record.load});
+        m_bodyRoster = std::move(scratch.roster);
+        m_bodyCustody = std::move(scratch.custody);
+        return true;
+    }
     return m_physicsSystem &&
            Systems::PhysicsSystem::OwnerContinuation(*m_physicsSystem).restore_player_owner(state);
 }
@@ -3869,8 +3952,27 @@ bool GameSession::CaptureAvatarOwner(const World::PlayerAvatar& avatar,
     }
     World::PlayerAvatarOwnerState staged;
     staged.avatar = avatar;
-    if (!Systems::PhysicsSystem::OwnerContinuation(*m_physicsSystem)
-             .capture_avatar_owner(physics_index, staged.physics)) {
+    if (const auto& plan = m_continuationOptions.body_plan) {
+        body::BodyContinuation record;
+        if (!m_continuationOptions.owner_continuation || physics_index != avatar.player_id ||
+            !body::CaptureContinuation(*plan,
+                                       m_bodyRoster,
+                                       m_bodyCustody,
+                                       body::ControllerKind::Avatar,
+                                       avatar.player_id,
+                                       BodyContinuationIdentity(),
+                                       record) ||
+            record.state.tick != GetSimulationTickCount())
+            return false;
+        const auto* participant = FindBodyParticipant(record.state.key);
+        if (!participant)
+            return false;
+        record.load = participant->load;
+        if (!Systems::PhysicsSystem::OwnerContinuation(*m_physicsSystem)
+                 .capture_avatar_owner(record, staged.physics))
+            return false;
+    } else if (!Systems::PhysicsSystem::OwnerContinuation(*m_physicsSystem)
+                    .capture_avatar_owner(physics_index, staged.physics)) {
         return false;
     }
     if (!World::ValidateAvatarOwner(staged)) {
@@ -3884,9 +3986,33 @@ bool GameSession::RestoreAvatarOwner(const World::PlayerAvatarOwnerState& state,
                                      World::PlayerAvatar& avatar,
                                      std::size_t& physics_index,
                                      std::span<const World::PhysicsOwnerState> remaining_frozen) {
-    if (!m_physicsSystem || GetSimulationTickCount() != 0 ||
-        state.avatar.player_id != m_physicsSystem->avatar_character_slot_count()) {
+    const auto& plan = m_continuationOptions.body_plan;
+    if (!m_physicsSystem ||
+        (!plan && (GetSimulationTickCount() != 0 ||
+                   state.avatar.player_id != m_physicsSystem->avatar_character_slot_count()))) {
         return false;
+    }
+    if (plan) {
+        // Bind the projection only after atomic group adoption. Never create a legacy slot.
+        const auto id = state.avatar.player_id;
+        body::BodyContinuation record;
+        if (!remaining_frozen.empty() || !m_continuationOptions.owner_continuation ||
+            id >= plan->avatars.size() || !World::ValidateAvatarOwner(state) ||
+            !Systems::PhysicsSystem::OwnerContinuation(*m_physicsSystem)
+                 .restore_avatar_owner(state.physics, record) ||
+            record.identity != BodyContinuationIdentity() ||
+            record.state.key != plan->avatars[id] || !m_bodyRoster.Find(record.state.key) ||
+            record.state.tick != GetSimulationTickCount() || !m_restoredOwnerContinuation ||
+            id >= m_restoredOwnerContinuation->avatars.size())
+            return false;
+        const auto& adopted = m_restoredOwnerContinuation->avatars[id].physics;
+        if (adopted.size != state.physics.size || !std::equal(adopted.bytes.begin(),
+                                                              adopted.bytes.begin() + adopted.size,
+                                                              state.physics.bytes.begin()))
+            return false;
+        physics_index = id;
+        avatar = state.avatar;
+        return true;
     }
     if (!World::ValidateAvatarOwner(state) ||
         !Systems::PhysicsSystem::OwnerContinuation(*m_physicsSystem)

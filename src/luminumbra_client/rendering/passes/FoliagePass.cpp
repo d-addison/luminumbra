@@ -337,9 +337,12 @@ void FoliagePass::update_ground_mesh(ChunkID id,
                    {}});
     column.revision = ++m_next_ground_revision;
     m_chunk_cache.erase(key);
+    if (key == m_rustle_column)
+        m_rustle = {};
 }
 
 void FoliagePass::clear_ground_meshes() {
+    m_rustle = {};
     m_ground_queue.invalidate();
     // In-flight jobs keep their immutable snapshots, but can never publish into
     // this world's absent columns (revision zero in the initial world).
@@ -389,6 +392,8 @@ void FoliagePass::remove_ground_mesh(ChunkID id) {
     }
     m_ground_columns.erase(it);
     m_chunk_cache.erase(key);
+    if (key == m_rustle_column)
+        m_rustle = {};
 }
 
 FoliagePass::SurfaceSample FoliagePass::sample_ground(
@@ -410,12 +415,7 @@ FoliagePass::SurfaceSample FoliagePass::sample_ground(
             mesh.payload.reset();
         }
         const auto hit = mesh.query->sample(x, z);
-        if (hit.valid && (!sample.valid || hit.height > sample.height)) {
-            sample.valid = true;
-            sample.height = hit.height;
-            sample.slope = std::clamp(hit.slope, 0.0f, 1.0f);
-            sample.moisture = 1.0f - sample.slope;
-        }
+        sample.include(hit);
     }
     return sample;
 }
@@ -467,7 +467,8 @@ void FoliagePass::poll_ground_builds(const std::vector<ChunkScatter>& chunks,
             m_surf_grid_cache.insert_or_assign(build.input.key,
                                                CachedSurfaceSamples{build.input.version.mesh,
                                                                     ++m_next_surface_revision,
-                                                                    std::move(build.samples)});
+                                                                    std::move(build.samples),
+                                                                    build.first_sample});
         });
     if (Attribution::foliage_frame_active()) {
         const auto& stats = m_ground_queue.stats();
@@ -488,7 +489,7 @@ const std::vector<glm::vec4>* FoliagePass::prepare_ground_samples(const ChunkSca
     // allocating a snapshot when the shared executor is already flooded.
     if (!m_ground_queue_available || !m_ground_queue.can_enqueue(surface_key))
         return nullptr;
-    FoliageGroundRequest input{surface_key, version, chunk, {}};
+    FoliageGroundRequest input{surface_key, version, chunk, {}, m_cover, m_density_scale};
     const auto column = m_ground_meshes.find(key);
     if (column != m_ground_meshes.end()) {
         const auto count = column->second.meshes.size();
@@ -512,7 +513,7 @@ const std::vector<glm::vec4>* FoliagePass::prepare_ground_samples(const ChunkSca
 
 bool FoliagePass::contributes_to_scatter(const ChunkScatter& chunk,
                                          const glm::vec3& camera_pos) const {
-    if (chunk.density <= 0.0f) {
+    if (!(chunk.density > 0.0f) || !m_cover || m_cover->row(chunk.biome_id).keys.empty()) {
         return false;
     }
     // Preserve the CPU/GPU admission arithmetic and conservative footprint.
@@ -663,11 +664,16 @@ void FoliagePass::destroy_compute() {
     m_scatter_built = false;
 }
 
-bool FoliagePass::load_scatter_set(const std::filesystem::path& json_path) {
+bool FoliagePass::load_scatter_set(const std::filesystem::path& json_path,
+                                   const World::BiomeTable* biomes,
+                                   int seed,
+                                   std::optional<glm::vec2> spawn) {
+    invalidate_placement();
+    m_palette_dirty = true;
+    m_palette_uploaded = false;
+    m_qualification = {};
     const auto fail = [this]() {
-        m_archetypes.clear();
-        m_palette_dirty = true;
-        m_palette_uploaded = false;
+        m_cover.reset();
         m_instances.clear();
         m_draw_instance_limit = 0;
         m_gpu_active = false;
@@ -700,44 +706,18 @@ bool FoliagePass::load_scatter_set(const std::filesystem::path& json_path) {
         LUMINUMBRA_CORE_WARN("FoliagePass: scatter set not found '{}'.", json_path.string());
         return fail();
     }
-    m_archetypes.clear();
-    m_palette_dirty = true;
-    m_palette_uploaded = false;
     try {
-        nlohmann::json doc = nlohmann::json::parse(in);
-        if (!doc.contains("archetypes") || !doc["archetypes"].is_array()) {
-            LUMINUMBRA_CORE_WARN("FoliagePass: scatter set '{}' missing 'archetypes' array.",
-                                 json_path.string());
-            return fail();
-        }
-        for (const auto& node : doc["archetypes"]) {
-            ArchetypeData a;
-            a.name = node.value("name", std::string("archetype"));
-            if (node.contains("color") && node["color"].is_array() && node["color"].size() == 3) {
-                a.color = glm::vec3(node["color"][0].get<float>(),
-                                    node["color"][1].get<float>(),
-                                    node["color"][2].get<float>());
-            }
-            a.half_width = node.value("half_width", a.half_width);
-            a.height = node.value("height", a.height);
-            a.sways = node.value("sways", a.sways);
-            a.density_weight = std::max(0.0f, node.value("density_weight", 1.0f));
-            a.loaded = true;
-            m_archetypes.push_back(std::move(a));
-        }
+        m_cover = std::make_shared<const GroundCover>(
+            GroundCover::Compile(nlohmann::json::parse(in), biomes, seed, spawn));
     } catch (const std::exception& e) {
         LUMINUMBRA_CORE_WARN(
             "FoliagePass: failed to parse scatter set '{}': {}", json_path.string(), e.what());
         return fail();
     }
-    if (m_archetypes.empty()) {
-        return fail();
-    }
     m_enabled = true;
     m_scatter_built = false;
-    ++m_chunk_cache_gen; // archetypes changed -> invalidate the per-chunk instance cache
     LUMINUMBRA_CORE_INFO("FoliagePass: loaded {} scatter archetypes from '{}'.",
-                         m_archetypes.size(),
+                         archetype_count(),
                          json_path.string());
     return true;
 }
@@ -835,7 +815,7 @@ void FoliagePass::rebuild_instances(const std::vector<ChunkScatter>& chunks,
             }
             ++contributing_columns;
             const std::uint64_t ch = scatter_signature(c);
-            chunk_acc ^= splitmix64(ch); // XOR fold -> order-independent over the chunk list
+            chunk_acc += splitmix64(ch); // Keep duplicate dependencies, independent of input order.
             if (m_use_rendered_ground) {
                 const auto key = detail::pack_foliage_chunk_key(c.chunk_xz.x, c.chunk_xz.y);
                 const auto column = m_ground_meshes.find(key);
@@ -905,6 +885,7 @@ void FoliagePass::rebuild_instances(const std::vector<ChunkScatter>& chunks,
     }
 
     signature_timer.stop();
+    m_rustle = {};
     m_uploaded_input_hash.reset();
     ++m_build_generation;
     // A held blade snapshot may outlive its build, but its count cannot
@@ -915,7 +896,7 @@ void FoliagePass::rebuild_instances(const std::vector<ChunkScatter>& chunks,
         poll_foliage_readback();
     m_build_frame = m_evidence_frame;
     m_build_phase = m_evidence_phase;
-    if (!m_enabled || m_archetypes.empty() || query == nullptr) {
+    if (!m_enabled || !m_cover || query == nullptr) {
         m_uploaded_chunk_count = 0;
         if (collect_attribution)
             m_rebuild_attribution.path = Attribution::FoliagePath::Inactive;
@@ -949,8 +930,22 @@ void FoliagePass::rebuild_instances(const std::vector<ChunkScatter>& chunks,
         const auto da = distance(a), db = distance(b);
         if (da != db)
             return da < db; // Preserve nearby cover if the fixed pool saturates.
+        if (m_cover->keyed && a.chunk_xz == b.chunk_xz)
+            return scatter_signature(a) < scatter_signature(b);
         return std::tie(a.chunk_xz.x, a.chunk_xz.y) < std::tie(b.chunk_xz.x, b.chunk_xz.y);
     });
+    if (m_cover->keyed) {
+        // Multiple vertical meshes share one XZ footprint and candidate budget.
+        // Order conflicting inputs deterministically as well as exact duplicates.
+        std::unordered_set<std::uint64_t> visited;
+        visited.reserve(ordered_chunks.size());
+        std::erase_if(ordered_chunks, [&](const auto& chunk) {
+            return !contributes_to_scatter(chunk, camera_pos) ||
+                   !visited
+                        .insert(detail::pack_foliage_chunk_key(chunk.chunk_xz.x, chunk.chunk_xz.y))
+                        .second;
+        });
+    }
     sort_timer.stop();
     //  #4: GPU scatter path. Generates the records on the GPU (compute + SSBO);
     // execute draws from the SSBO directly via glDrawArraysIndirect.
@@ -979,12 +974,8 @@ void FoliagePass::rebuild_instances(const std::vector<ChunkScatter>& chunks,
     m_candidate_slots = 0;
     m_candidate_count = 0;
 
-    //  implementation note: emit from the per-chunk CAMERA-INDEPENDENT cache. Each renderable
-    //  chunk's
-    // records are built once (the expensive SurfaceQuery + hashing) and reused as the camera moves;
-    // this loop only applies the cheap camera distance-fade culls and a fresh wind sway. The emit
-    // order (chunk order, then candidate-index order) and the global kMaxInstances truncation match
-    // stable nearby-first ordering used by the GPU compaction path.
+    // Cache triangle hits and choices independently of the camera. Apply the
+    // column quota, distance cull and wind when copying, in GPU compaction order.
     // Budget the uncached chunk BUILDS this frame (see m_foliage_build_backlog). Cached
     // chunks are free to emit; only first-time builds (the SurfaceQuery cost) are
     // rate-limited so a fast-moving streaming burst fades foliage in over a few frames instead of
@@ -1006,11 +997,10 @@ void FoliagePass::rebuild_instances(const std::vector<ChunkScatter>& chunks,
         const std::uint64_t key =
             (static_cast<std::uint64_t>(static_cast<std::uint32_t>(chunk.chunk_xz.x))) |
             (static_cast<std::uint64_t>(static_cast<std::uint32_t>(chunk.chunk_xz.y)) << 32);
-        const std::vector<InstanceRecord>* cachedp = nullptr;
+        const CachedChunkRecords* cachedp = nullptr;
         auto cit = m_chunk_cache.find(key);
-        if (cit != m_chunk_cache.end() && cit->second.gen == m_chunk_cache_gen &&
-            cit->second.placement == scatter_signature(chunk)) {
-            cachedp = &cit->second.records;
+        if (cit != m_chunk_cache.end() && cit->second.placement == scatter_signature(chunk)) {
+            cachedp = &cit->second;
         } else if (builds_left > 0) {
             if (m_worker_ground_active && !prepare_ground_samples(chunk)) {
                 if (collect_attribution)
@@ -1023,7 +1013,7 @@ void FoliagePass::rebuild_instances(const std::vector<ChunkScatter>& chunks,
             LUMIN_PROFILE_ZONE_N("Foliage CPU surface miss");
             if (collect_attribution)
                 ++m_rebuild_attribution.surface_misses;
-            cachedp = &build_or_get_chunk_records(chunk, query, query_ctx);
+            cachedp = &build_chunk_records(key, chunk, query, query_ctx);
             --builds_left;
         } else {
             if (collect_attribution)
@@ -1037,13 +1027,13 @@ void FoliagePass::rebuild_instances(const std::vector<ChunkScatter>& chunks,
         const Attribution::FoliageStageTimer repack_timer(
             m_rebuild_attribution, m_rebuild_attribution.repack_ms, collect_attribution);
         LUMIN_PROFILE_ZONE_N("Foliage CPU repack");
-        const std::vector<InstanceRecord>& cached = *cachedp;
+        const auto& cached = cachedp->records;
         m_candidate_slots += kMaxCandidatesPerChunk;
-        m_candidate_count += std::min<std::size_t>(
-            kMaxCandidatesPerChunk,
-            static_cast<std::size_t>(std::lround(
-                chunk.density * static_cast<float>(kMaxCandidatesPerChunk) * m_density_scale)));
-        for (const InstanceRecord& src : cached) {
+        m_candidate_count += FoliagePlacement(chunk, m_cover.get(), m_density_scale).count;
+        if (m_cover->keyed && !cached.empty() && !m_rustle.sound)
+            consider_rustle(key, cachedp->first_sample, camera_pos);
+        const auto limit = std::min<std::size_t>(cached.size(), column_quota(chunk, camera_pos));
+        for (const InstanceRecord& src : std::span(cached).first(limit)) {
             if (m_instances.size() >= kMaxInstances) {
                 break;
             }
@@ -1054,9 +1044,7 @@ void FoliagePass::rebuild_instances(const std::vector<ChunkScatter>& chunks,
                 continue;
             }
             InstanceRecord rec = src;
-            // sway rides FRESH from the current wind (cached record bakes 0). sway_scale (0/1) is
-            // preserved in color[3] (to_unorm8 -> 0 or 255), so sway = wind * scale reproduces the
-            // uncached loop's baked vector exactly.
+            // Alpha carries the tip weight. Only the live wind words are refreshed.
             if (rec.color[3] != 0) {
                 rec.sway[0] = m_wind_xz.x;
                 rec.sway[1] = m_wind_xz.y;
@@ -1117,25 +1105,46 @@ void FoliagePass::rebuild_instances(const std::vector<ChunkScatter>& chunks,
     }
 }
 
-//  implementation note: build (or fetch the cached) camera-independent instance records for one
-//  chunk.
-// This is the moved body of the old per-instance scatter loop, MINUS the camera distance cull
-// (applied by the caller) and with sway baked as 0 (set fresh per frame at copy). Pure function of
-// chunk_xz + the static terrain surface query + m_density_scale + m_archetypes (keyed by chunk_xz,
-// invalidated by m_chunk_cache_gen).; produces byte-identical output to the old single-pass loop.
-const std::vector<FoliagePass::InstanceRecord>& FoliagePass::build_or_get_chunk_records(
-    const ChunkScatter& chunk, SurfaceQuery query, void* query_ctx) {
-    const std::uint64_t key =
-        (static_cast<std::uint64_t>(static_cast<std::uint32_t>(chunk.chunk_xz.x))) |
-        (static_cast<std::uint64_t>(static_cast<std::uint32_t>(chunk.chunk_xz.y)) << 32);
-    auto it = m_chunk_cache.find(key);
+// Reserve against the full lattice, independent of resident support, worker
+// completion or the occupancy of other columns. Square shell r has 8r columns
+// and sum(r / 2^r, r >= 1) = 2. Rounding down can only reduce the total.
+// Keep the standalone unkeyed palette's original global truncation.
+std::uint32_t FoliagePass::column_quota(const ChunkScatter& chunk, const glm::vec3& camera) const {
+    if (!m_cover->keyed)
+        return kMaxCandidatesPerChunk;
+    const auto dx =
+        std::abs(std::floor(static_cast<double>(camera.x) / CHUNK_SIZE_X) - chunk.chunk_xz.x);
+    const auto dz =
+        std::abs(std::floor(static_cast<double>(camera.z) / CHUNK_SIZE_Z) - chunk.chunk_xz.y);
+    const auto radius = static_cast<unsigned>(std::min(31.0, std::max(dx, dz)));
+    constexpr std::uint32_t share = (kMaxInstances - kMaxCandidatesPerChunk) / 16;
+    return radius == 0 ? kMaxCandidatesPerChunk : share >> radius;
+}
+
+// One spatial loop for the nearest supported patch. The first accepted card
+// in candidate order represents its column across rebuilds, LODs and paths.
+// The backend reuses a site only when the sound binding is unchanged.
+void FoliagePass::consider_rustle(std::uint64_t column,
+                                  const glm::vec4& sample,
+                                  const glm::vec3& camera) {
+    const glm::vec3 position(sample);
+    if (glm::distance(position, camera) > std::min(24.0f, m_fade_end_m))
+        return;
+    const auto& sound = archetype(FoliagePlacement::card_index(sample.w)).sound;
+    auto hash = splitmix64(0x525553544C450001ull ^ m_cover->seed);
+    for (const char byte : sound.soundId)
+        hash = splitmix64(hash ^ static_cast<unsigned char>(byte));
+    m_rustle = {&sound, splitmix64(column ^ hash), position};
+    m_rustle_column = column;
+}
+
+// Cache in candidate order. Distance culling and the current wind are applied on copy.
+const FoliagePass::CachedChunkRecords& FoliagePass::build_chunk_records(std::uint64_t key,
+                                                                        const ChunkScatter& chunk,
+                                                                        SurfaceQuery query,
+                                                                        void* query_ctx) {
     const auto placement = scatter_signature(chunk);
-    if (it != m_chunk_cache.end() && it->second.gen == m_chunk_cache_gen &&
-        it->second.placement == placement) {
-        return it->second.records;
-    }
     CachedChunkRecords& slot = m_chunk_cache[key];
-    slot.gen = m_chunk_cache_gen;
     slot.placement = placement;
     slot.records.clear();
     const std::vector<glm::vec4>* samples = nullptr;
@@ -1144,155 +1153,50 @@ const std::vector<FoliagePass::InstanceRecord>& FoliagePass::build_or_get_chunk_
         surface->second.support_revision == ground_version(chunk).mesh)
         samples = &surface->second.samples;
 
-    // Total archetype weight for the deterministic per-instance archetype pick.
-    float total_weight = 0.0f;
-    for (const auto& a : m_archetypes) {
-        total_weight += a.density_weight;
-    }
-    if (total_weight <= 0.0f) {
-        total_weight = 1.0f;
-    }
+    const FoliagePlacement placement_data(chunk, m_cover.get(), m_density_scale);
+    if (Attribution::foliage_frame_active())
+        m_rebuild_attribution.surface_samples += placement_data.count;
+    for (std::uint32_t idx = 0; idx < placement_data.count; ++idx) {
+        const auto sample =
+            samples ? (*samples)[idx] : placement_data.sample(chunk, idx, [&](float x, float z) {
+                return sample_ground(chunk, query, query_ctx, x, z);
+            });
+        if (sample.w == 0)
+            continue;
+        if (slot.records.empty())
+            slot.first_sample = sample;
+        const auto& arch = archetype(FoliagePlacement::card_index(sample.w));
+        const auto h0 = foliage_candidate_hash(placement_data.basis, idx);
+        const auto h1 = splitmix64(h0 ^ 0x2545F4914F6CDD1Dull);
+        const auto h2 = splitmix64(h1 ^ 0x9E3779B97F4A7C15ull);
+        const auto h3 = splitmix64(h2 ^ 0xBF58476D1CE4E5B9ull);
+        InstanceRecord rec;
+        rec.pos[0] = sample.x;
+        rec.pos[1] = sample.y;
+        rec.pos[2] = sample.z;
+        // Slight per-instance size jitter (deterministic).
+        const float size_jit = 0.8f + 0.4f * hash_unit(splitmix64(h3 ^ 0x123456789ABCDEFull));
+        rec.size[0] = arch.half_width * size_jit;
+        rec.size[1] = arch.height * size_jit;
 
-    {
-        // Number of candidate slots scales with density (capped). Each candidate
-        // is a deterministic hash draw; slope/moisture decide the emit.
-        const std::size_t candidates = std::min<std::size_t>(
-            kMaxCandidatesPerChunk,
-            static_cast<std::size_t>(std::lround(
-                chunk.density * static_cast<float>(kMaxCandidatesPerChunk) * m_density_scale)));
-
-        if (Attribution::foliage_frame_active())
-            m_rebuild_attribution.surface_samples += candidates;
-
-        for (uint32_t idx = 0; idx < candidates; ++idx) {
-            const uint64_t h0 =
-                placement_hash(chunk.chunk_xz.x, chunk.chunk_xz.y, chunk.biome_id, idx);
-            const uint64_t h1 = splitmix64(h0 ^ 0x2545F4914F6CDD1Dull);
-            const uint64_t h2 = splitmix64(h1 ^ 0x9E3779B97F4A7C15ull);
-            const uint64_t h3 = splitmix64(h2 ^ 0xBF58476D1CE4E5B9ull);
-
-            // Jittered position inside the chunk footprint.
-            const float fx = hash_unit(h0);
-            const float fz = hash_unit(h1);
-            const float wx = chunk.origin.x + fx * chunk.extent_m;
-            const float wz = chunk.origin.z + fz * chunk.extent_m;
-
-            // NOTE: the per-instance distance-fade hard cull lives in the CALLER now (it depends on
-            // the camera); these cached records are camera-independent. The caller skips any record
-            // whose anchor is past m_fade_end_m before emitting, preserving the ring-bounded set.
-
-            const SurfaceSample surf = samples ? SurfaceSample{(*samples)[idx].x,
-                                                               (*samples)[idx].z,
-                                                               (*samples)[idx].y,
-                                                               (*samples)[idx].w != 0.0f}
-                                               : sample_ground(chunk, query, query_ctx, wx, wz);
-            if (!surf.valid) {
-                continue; // underwater / no ground here
-            }
-
-            // HARD placement gates so the
-            // scatter only ever lands on WALKABLE LAND. These are belt-and-braces
-            // on top of the surface query (which already rejects underwater
-            // columns): a card must never float on the water surface nor cling to a
-            // steep cliff face.
-            //   * WATER gate: skip any anchor at or below sea level. (The query
-            //     marks underwater columns invalid, but a shoreline sample can sit
-            //     a hair above the query's threshold yet still read as "on water";
-            //     the explicit sea-level reject removes the floaters seen plastered
-            //     on the water in the sweep.)
-            //   * SLOPE gate: skip steep ground above kMaxFoliageSlope. The slope is
-            //     a 0..1 rise-over-run estimate; cliffs/dune faces shed all foliage
-            //     so cards stop appearing pasted on the conical hillsides.
-            constexpr float kSeaLevel = 0.0f;         // Luminumbra::SEA_LEVEL
-            constexpr float kWaterMargin = 0.4f;      // keep blades off the wet fringe
-            constexpr float kMaxFoliageSlope = 0.70f; // ~35deg; steeper = bare cliff
-            if (surf.height <= kSeaLevel + kWaterMargin) {
-                continue; // on/at water -> no ground cover
-            }
-            if (surf.slope >= kMaxFoliageSlope) {
-                continue; // too steep -> bare dirt/cliff
-            }
-
-            // DENSITY MODULATION (documented design): biome density modulated
-            // by slope (steep ground sheds foliage) and moisture (wet ground
-            // grows more). The per-candidate accept threshold is a hash draw, so
-            // the placement stays a pure function of the world grid.
-            // the slope falloff is now
-            // sharpened (square of the remaining headroom under the cutoff) so
-            // gentle ground stays FULLY covered (no bald patches) while ground
-            // approaching the cutoff thins out smoothly instead of abruptly. The
-            // moisture term keeps a high floor so suitable flat land reads as
-            // CONTINUOUS cover rather than scattered tufts.
-            const float slope_head = std::clamp(1.0f - surf.slope / kMaxFoliageSlope, 0.0f, 1.0f);
-            const float slope_factor = slope_head * slope_head;
-            const float moisture_factor = std::clamp(0.78f + 0.22f * surf.moisture, 0.0f, 1.0f);
-            // Boost the effective density so flat, suitable ground reaches near-full
-            // candidate acceptance (continuous cover), still clamped to [0,1] so the
-            // per-chunk candidate budget remains the hard ceiling..
-            // raised the multiplier so the
-            // near-field ground reads as CONTINUOUS cover (no bald patches) in the
-            // down-pitched cells across all times of day.
-            const float accept =
-                std::clamp(chunk.density * 2.4f * m_density_scale * slope_factor * moisture_factor,
-                           0.0f,
-                           1.0f);
-            if (hash_unit(h2) > accept) {
-                continue;
-            }
-
-            // Deterministic per-instance archetype pick (weighted).
-            float pick = hash_unit(h3) * total_weight;
-            std::size_t arch_index = 0;
-            for (std::size_t a = 0; a < m_archetypes.size(); ++a) {
-                if (pick < m_archetypes[a].density_weight) {
-                    arch_index = a;
-                    break;
-                }
-                pick -= m_archetypes[a].density_weight;
-                arch_index = a;
-            }
-            const ArchetypeData& arch = m_archetypes[arch_index];
-
-            // Per-archetype sway FLAG (0/1). Pebbles/clutter (sways=false) never  The actual
-            // sway VECTOR is set by the caller per frame from the live wind (so a re-cached chunk
-            // never carries a stale wind direction); here it bakes 0 and rides the flag in alpha.
-            const float sway_scale = arch.sways ? 1.0f : 0.0f;
-
-            InstanceRecord rec;
-            rec.pos[0] = wx;
-            rec.pos[1] = surf.height;
-            rec.pos[2] = wz;
-            // Slight per-instance size jitter (deterministic).
-            const float size_jit = 0.8f + 0.4f * hash_unit(splitmix64(h3 ^ 0x123456789ABCDEFull));
-            rec.size[0] = arch.half_width * size_jit;
-            rec.size[1] = arch.height * size_jit;
-
-            // per-instance TONAL variation so
-            // the field is not a flat single neon hue. A deterministic value jitter
-            // (darker/lighter) plus a small green<->khaki hue jitter breaks up the
-            // billboard banding; the vertex/frag stage further darkens the ROOT of
-            // each card so blades read with a base-to-tip gradient. The base albedo
-            // is already desaturated in the JSON; here we only spread it. The result
-            // stays well clear of the speckle detector's green-dominance margin.
-            const float val_jit = 0.72f + 0.42f * hash_unit(splitmix64(h2 ^ 0xC2B2AE3D27D4EB4Full));
-            const float hue_jit =
-                (hash_unit(splitmix64(h1 ^ 0x165667B19E3779F9ull)) - 0.5f) * 0.10f;
-            float cr = arch.color.r * val_jit + hue_jit; // toward khaki when +
-            float cg = arch.color.g * val_jit;
-            float cb = arch.color.b * val_jit - 0.4f * hue_jit; // away from blue when +
-            rec.color[0] = to_unorm8(cr);
-            rec.color[1] = to_unorm8(cg);
-            rec.color[2] = to_unorm8(cb);
-            rec.color[3] = to_unorm8(sway_scale); // sway-flag scale rides in alpha
-            rec.sway[0] = 0.0f; // set fresh per frame by the caller from the live wind
-            rec.sway[1] = 0.0f;
-            rec.phase = encode_f16(hash_unit(h1) * 6.2831853f);
-            rec.facing = encode_f16(hash_unit(h0) * 6.2831853f);
-            slot.records.push_back(rec);
-        }
+        // Keep size, value and hue jitter in sync with grass_scatter.comp.
+        const float val_jit = 0.72f + 0.42f * hash_unit(splitmix64(h2 ^ 0xC2B2AE3D27D4EB4Full));
+        const float hue_jit = (hash_unit(splitmix64(h1 ^ 0x165667B19E3779F9ull)) - 0.5f) * 0.10f;
+        float cr = arch.color.r * val_jit + hue_jit; // toward khaki when +
+        float cg = arch.color.g * val_jit;
+        float cb = arch.color.b * val_jit - 0.4f * hue_jit; // away from blue when +
+        rec.color[0] = to_unorm8(cr);
+        rec.color[1] = to_unorm8(cg);
+        rec.color[2] = to_unorm8(cb);
+        rec.color[3] = to_unorm8(arch.tip_weight); // sway-flag scale rides in alpha
+        rec.sway[0] = 0.0f; // set fresh per frame by the caller from the live wind
+        rec.sway[1] = 0.0f;
+        rec.phase = encode_f16(hash_unit(h1) * 6.2831853f);
+        rec.facing = encode_f16(hash_unit(h0) * 6.2831853f);
+        slot.records.push_back(rec);
     }
 
-    return slot.records;
+    return slot;
 }
 
 bool FoliagePass::rebuild_instances_gpu(const std::vector<ChunkScatter>& chunks,
@@ -1393,6 +1297,7 @@ bool FoliagePass::rebuild_instances_gpu(const std::vector<ChunkScatter>& chunks,
     std::array<bool, kMaxGpuChunks> dirty_slots{};
     for (const auto* admitted_chunk : admitted) {
         const auto& chunk = *admitted_chunk;
+        const FoliagePlacement placement_data(chunk, m_cover.get(), m_density_scale);
 
         const std::uint64_t key =
             detail::pack_foliage_chunk_key(chunk.chunk_xz.x, chunk.chunk_xz.y);
@@ -1424,17 +1329,12 @@ bool FoliagePass::rebuild_instances_gpu(const std::vector<ChunkScatter>& chunks,
             }
             grid.clear();
             if (collect_attribution)
-                m_rebuild_attribution.surface_samples += kMaxCandidatesPerChunk;
-            for (uint32_t candidate = 0; candidate < kMaxCandidatesPerChunk; ++candidate) {
-                const uint64_t h0 =
-                    placement_hash(chunk.chunk_xz.x, chunk.chunk_xz.y, chunk.biome_id, candidate);
-                const uint64_t h1 = splitmix64(h0 ^ 0x2545F4914F6CDD1Dull);
-                const float wx = chunk.origin.x + hash_unit(h0) * chunk.extent_m;
-                const float wz = chunk.origin.z + hash_unit(h1) * chunk.extent_m;
-                const SurfaceSample s = sample_ground(chunk, query, query_ctx, wx, wz);
-                grid.emplace_back(s.height, s.moisture, s.slope, s.valid ? 1.0f : 0.0f);
-            }
+                m_rebuild_attribution.surface_samples +=
+                    m_cover->keyed ? placement_data.count : kMaxCandidatesPerChunk;
             auto& cached = m_surf_grid_cache[surface_key];
+            cached.first_sample = placement_data.fill(grid, chunk, [&](float x, float z) {
+                return sample_ground(chunk, query, query_ctx, x, z);
+            });
             cached.samples.swap(grid);
             cached.support_revision = support_revision;
             cached.revision = ++m_next_surface_revision;
@@ -1447,24 +1347,24 @@ bool FoliagePass::rebuild_instances_gpu(const std::vector<ChunkScatter>& chunks,
             continue;
         }
 
+        const auto& surface = m_surf_grid_cache.at(surface_key);
+        if (m_cover->keyed && !m_rustle.sound && surface.first_sample.w > 0)
+            consider_rustle(key, surface.first_sample, camera_pos);
         GpuChunk gc{};
-        gc.origin_extent[0] = chunk.origin.x;
-        gc.origin_extent[1] = chunk.origin.y;
-        gc.origin_extent[2] = chunk.origin.z;
-        gc.origin_extent[3] = chunk.extent_m;
+        gc.quota = column_quota(chunk, camera_pos);
         gc.id_density[0] = static_cast<float>(chunk.chunk_xz.x);
         gc.id_density[1] = static_cast<float>(chunk.chunk_xz.y);
         gc.id_density[2] = static_cast<float>(chunk.biome_id);
         gc.id_density[3] = chunk.density;
+        gc.hash_low = static_cast<std::uint32_t>(placement_data.basis);
+        gc.hash_high = static_cast<std::uint32_t>(placement_data.basis >> 32);
+        gc.count = placement_data.count;
         chunk_params.push_back(gc);
-        candidate_count += std::min<std::size_t>(
-            kMaxCandidatesPerChunk,
-            static_cast<std::size_t>(std::lround(
-                chunk.density * static_cast<float>(kMaxCandidatesPerChunk) * m_density_scale)));
+        candidate_count += placement_data.count;
         const auto slot = *m_surface_slots.find(key, placement);
         m_slot_order.push_back(static_cast<std::uint32_t>(slot));
         m_surface_keys.push_back(surface_key);
-        const auto revision = m_surf_grid_cache.at(surface_key).revision;
+        const auto revision = surface.revision;
         if (m_slot_revisions[slot] != revision && !dirty_slots[slot]) {
             m_dirty_surfaces.push_back({slot, gridp, revision});
             dirty_slots[slot] = true;
@@ -1533,27 +1433,27 @@ bool FoliagePass::rebuild_instances_gpu(const std::vector<ChunkScatter>& chunks,
     auto& pal = m_palette;
     if (m_palette_dirty) {
         float total_weight = 0.0f;
-        for (const auto& a : m_archetypes)
+        for (const auto& a : m_cover->cards)
             total_weight += a.density_weight;
         if (total_weight <= 0.0f)
             total_weight = 1.0f;
         // Check element and GL byte sizes before multiplication or allocation.
-        if (m_archetypes.size() > pal.max_size() / 8 ||
-            m_archetypes.size() > static_cast<std::size_t>(std::numeric_limits<int>::max()) ||
-            m_archetypes.size() >
+        if (archetype_count() > pal.max_size() / 8 ||
+            archetype_count() > static_cast<std::size_t>(std::numeric_limits<int>::max()) ||
+            archetype_count() >
                 static_cast<std::size_t>(std::numeric_limits<std::ptrdiff_t>::max()) /
                     sizeof(float) / 8)
             throw std::length_error("foliage palette size exceeds buffer range");
         pal.clear();
-        pal.reserve(m_archetypes.size() * 8);
-        for (const auto& a : m_archetypes) {
+        pal.reserve(archetype_count() * 8);
+        for (const auto& a : m_cover->cards) {
             pal.push_back(a.color.r);
             pal.push_back(a.color.g);
             pal.push_back(a.color.b);
             pal.push_back(a.density_weight);
             pal.push_back(a.half_width);
             pal.push_back(a.height);
-            pal.push_back(a.sways ? 1.0f : 0.0f);
+            pal.push_back(a.tip_weight);
             pal.push_back(0.0f);
         }
         m_palette_total_weight = total_weight;
@@ -1784,7 +1684,7 @@ bool FoliagePass::dispatch_scatter() {
     // changes between the two builds, independent of program binding state.
     const auto& [camera_x, camera_z, density, fade_end, total_weight] = m_uploaded_hash_settings;
     Rhi::ComputeValue scatter_constants[]{m_uploaded_chunk_count,
-                                          static_cast<int>(m_archetypes.size()),
+                                          static_cast<int>(archetype_count()),
                                           total_weight,
                                           static_cast<int>(kMaxCandidatesPerChunk),
                                           static_cast<u32>(kMaxInstances),

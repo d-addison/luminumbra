@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compile and link the desktop OpenGL shader inventory without a GL context.
+"""Compile and link the OpenGL inventory or the offline dual-target fixture.
 
 Shader.cpp expands quoted includes before ShaderSource.cpp injects defines.
 The compute loaders in FoliagePass, FroxelPass and LuminanceMeterPass read raw
@@ -15,15 +15,18 @@ runtime can build is compiled here, a variant's defines reach every
 non-geometry stage of its program, and the native RenderSmokeTest and
 ShaderSource tests replay the same manifest.
 
-glslang runs in desktop GLSL validation mode, using the source #version (450
-core for the engine's OpenGL 4.5 context). Do not use -V or -G: SPIR-V generation
-imposes different binding/location rules on otherwise valid OpenGL sources.
+The default remains desktop GLSL validation using the source #version.
+Use --target dual --shader-tools BUILD/shader-tools to also compile and
+link the fixture for desktop and Vulkan 1.3 using the T1 build. --target
+vulkan runs just the Vulkan side. No production program opts into Vulkan.
 """
 
 from __future__ import annotations
 
 import argparse
+from contextlib import nullcontext
 from dataclasses import dataclass
+import hashlib
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -47,6 +50,10 @@ MAX_SOURCE_BYTES = 1024 * 1024
 MAX_EXPANDED_BYTES = 8 * MAX_SOURCE_BYTES
 MAX_INCLUDE_DEPTH = 32
 REPO_ROOT = Path(__file__).resolve().parents[2]
+DESKTOP = "desktop"
+VULKAN = "vulkan"
+TARGET_ENV = "vulkan1.3"
+VALIDATION_OPTIONS = ("--target-env", TARGET_ENV)
 
 
 class ShaderError(ValueError):
@@ -55,8 +62,19 @@ class ShaderError(ValueError):
 
 @dataclass(frozen=True)
 class Source:
+    """One origin per physical LF line, including generated lines."""
     text: str
     locations: tuple[tuple[str, int], ...]
+
+
+@dataclass(frozen=True)
+class StageIO:
+    direction: str
+    location: int | None
+    interpolation: str
+    type: str
+    name: str
+    origin: tuple[str, int]
 
 
 @dataclass(frozen=True)
@@ -66,6 +84,23 @@ class Unit:
     defines: tuple[str, ...]
     source: Source
     variant: str = ""
+    entry: str = "main"
+
+    @property
+    def stage_io(self) -> tuple[StageIO, ...]:
+        """Index simple GLSL interface declarations for mapping linker messages.
+
+        Legacy implicit locations stay implicit. This is a source index,
+        not a substitute for reflection of the active interface.
+        """
+        declarations = []
+        for line, origin in zip(lines(self.source.text), self.source.locations):
+            match = re.match(r"\s*(?:layout\s*\(\s*location\s*=\s*(\d+)\s*\)\s*)?"
+                             r"(?:(flat|smooth|noperspective)\s+)?(in|out)\s+(\w+)\s+(\w+)\b", line)
+            if match:
+                location = int(match[1]) if match[1] else None
+                declarations.append(StageIO(match[3], location, match[2] or "smooth", match[4], match[5], origin))
+        return tuple(declarations)
 
 
 @dataclass(frozen=True)
@@ -73,6 +108,9 @@ class Program:
     name: str
     units: tuple[Unit, ...]
     variant: str = ""
+    targets: tuple[str, ...] = (DESKTOP,)
+    layout_id: str = ""
+    feedback: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -93,6 +131,18 @@ class ProgramSpec:
     registered: bool
     layouts: tuple[str, ...]
     variants: tuple[str, ...]
+    feedback: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class DualFixture:
+    name: str
+    stage: str
+    entry: str
+    targets: tuple[str, ...]
+    layout_id: str
+    feedback: tuple[str, ...]
+    defines: tuple[str, ...]
 
 
 @dataclass(frozen=True)
@@ -117,6 +167,9 @@ class Manifest:
     programs: tuple[ProgramSpec, ...]
     wrapper_tail: str
     fixtures: tuple[Fixture, ...]
+    entry: str
+    targets: tuple[str, ...]
+    dual_fixture: DualFixture | None
 
 
 def read_source(path: Path) -> str:
@@ -157,9 +210,25 @@ def _keys(value, expected: set[str], label: str, optional: frozenset[str] = froz
 def manifest_from_dict(data) -> Manifest:
     """Validate the program manifest; every refusal names the offending entry."""
     _keys(data, {"schema", "stage_files", "includes", "include_edges", "exceptions", "wrapper_tail",
-                 "variants", "programs", "fixtures"}, "root")
+                 "variants", "programs", "fixtures", "desktop"}, "root", frozenset({"dual_fixture"}))
     if data["schema"] != MANIFEST_SCHEMA:
         raise ShaderError(f"manifest schema must be {MANIFEST_SCHEMA}")
+    desktop = data["desktop"]
+    _keys(desktop, {"entry", "targets"}, "desktop")
+    if desktop["entry"] != "main" or desktop["targets"] != [DESKTOP]:
+        raise ShaderError("manifest desktop: expected main and desktop only")
+    dual = None
+    if "dual_fixture" in data:
+        item = data["dual_fixture"]
+        _keys(item, {"name", "stage", "entry", "targets", "layout_id", "feedback", "defines"},
+              "dual_fixture")
+        if (item["targets"] != [DESKTOP, VULKAN] or item["entry"] != "main" or item["stage"] != "comp"
+                or item["feedback"] != [] or not isinstance(item["name"], str)
+                or not re.fullmatch(r"\w+", item["name"])
+                or not isinstance(item["layout_id"], str) or not item["layout_id"]):
+            raise ShaderError("manifest dual_fixture: invalid compute fixture, targets, entry, layout or feedback")
+        dual = DualFixture(item["name"], item["stage"], item["entry"], tuple(item["targets"]),
+                           item["layout_id"], (), _names(item["defines"], "dual_fixture.defines"))
     _keys(data["stage_files"], set(STAGES), "stage_files")
     stage_files = {stage: _names(data["stage_files"][stage], f"stage_files.{stage}") for stage in STAGES}
     owners: dict[str, str] = {}
@@ -223,7 +292,8 @@ def manifest_from_dict(data) -> Manifest:
     programs = []
     layout_ids: set[str] = set()
     for entry in data["programs"]:
-        _keys(entry, {"name", "stages", "registered", "layouts", "variants"}, "programs entry")
+        _keys(entry, {"name", "stages", "registered", "layouts", "variants"}, "programs entry",
+              frozenset({"feedback"}))
         name = entry["name"]
         if not isinstance(name, str) or not name or not isinstance(entry["registered"], bool):
             raise ShaderError("manifest programs: invalid name or registered flag")
@@ -250,7 +320,10 @@ def manifest_from_dict(data) -> Manifest:
         layout_ids |= set(layouts)
         if layouts and shape[:2] != ("vert", "frag"):
             raise ShaderError(f"{name}: only graphics programs have pass layouts")
-        programs.append(ProgramSpec(name, stages, entry["registered"], layouts, program_variants))
+        feedback = _names(entry.get("feedback", []), f"programs.{name}.feedback")
+        if feedback and shape == ("comp",):
+            raise ShaderError(f"{name}: compute has no transform feedback")
+        programs.append(ProgramSpec(name, stages, entry["registered"], layouts, program_variants, feedback))
     used_variants = {variant for program in programs for variant in program.variants}
     if variants.keys() - used_variants:
         raise ShaderError(f"manifest variants: stale variants with no program {sorted(variants.keys() - used_variants)}")
@@ -275,7 +348,7 @@ def manifest_from_dict(data) -> Manifest:
         fixtures.append(Fixture(entry["name"], entry["stage"], entry["variant"], entry["entry"], files,
                                 entry["pre"], entry["final"], entry["lines"]))
     return Manifest(stage_files, frozenset(includes), edges, exceptions, variants, tuple(programs),
-                    data["wrapper_tail"], tuple(fixtures))
+                    data["wrapper_tail"], tuple(fixtures), desktop["entry"], tuple(desktop["targets"]), dual)
 
 
 def load_manifest(path: Path | None = None) -> Manifest:
@@ -433,8 +506,13 @@ def skip_trivia(source: str, cursor: int) -> int:
 
 
 def inject_defines(source: str, defines: tuple[str, ...]) -> str:
+    return _inject_defines(source, defines)[0]
+
+
+def _inject_defines(source: str, defines: tuple[str, ...]) -> tuple[str, int]:
+    """Return the exact runtime bytes and count of physical lines kept before insertion."""
     if not defines:
-        return source
+        return source, 0
     cursor = 0
     while cursor < len(source):
         cursor = next_token(source, cursor)
@@ -463,7 +541,7 @@ def inject_defines(source: str, defines: tuple[str, ...]) -> str:
     injected = ending if needs_newline else ""
     injected += "".join(f"#define {define}{ending}" for define in defines)
     injected += f"#line {original_line}{ending}"
-    return source[:insertion] + injected + source[insertion:]
+    return source[:insertion] + injected + source[insertion:], original_line - 1
 
 
 def apply_variant(name: str, stage: str, source: Source, variant: Variant | None,
@@ -478,14 +556,18 @@ def apply_variant(name: str, stage: str, source: Source, variant: Variant | None
         at = source.text.find("\n") + 1
         text = source.text[:at] + "".join(f"#define {define}\n" for define in defines) + source.text[at:]
         keep = 1 if at else 0
-        locations = (*locations[:keep], *((name, 1),) * len(defines), *locations[keep:])
     else:
-        text = inject_defines(source.text, defines)
+        text, keep = _inject_defines(source.text, defines)
+    # The define index is relative to this ordered list, not a C++ line number.
+    inserted = [(f"{variant.origin} [{variant.name} defines]", i) for i in range(1, len(defines) + 1)]
+    if defines and variant.placement == "after_version":
+        inserted.append((name, keep + 1))
+    locations = (*locations[:keep], *inserted, *locations[keep:])
     if variant.wrapper and stage == "frag":
         total = len(lines(text + wrapper_tail))
         base = len(locations)
         text += wrapper_tail
-        locations = (*locations, *((name, base + number) for number in range(1, total - base + 1)))
+        locations = (*locations, *(("Shader.cpp [wrapper]", number) for number in range(1, total - base + 1)))
     return defines, Source(text, locations)
 
 
@@ -509,7 +591,7 @@ def compile_units(sources: dict[str, str], manifest: Manifest | None = None) -> 
                 prepared[path] = expand_source(path, sources, used, edges=edges)
         defines, source = apply_variant(path, stage, prepared[path], manifest.variants.get(variant),
                                         manifest.wrapper_tail)
-        units.append(Unit(path, stage, defines, source, variant))
+        units.append(Unit(path, stage, defines, source, variant, manifest.entry))
     uncovered = sorted(sources.keys() - used - manifest.exceptions.keys())
     if uncovered:
         raise ShaderError(f"shader sources have no compile consumer: {uncovered}")
@@ -520,6 +602,18 @@ def compile_units(sources: dict[str, str], manifest: Manifest | None = None) -> 
                        for name in actual.keys() | expected.keys() if actual.get(name) != expected.get(name))
         raise ShaderError(f"shader include locations differ from the manifest: {wrong}")
     return units
+
+
+def dual_fixture(manifest: Manifest = MANIFEST) -> Program:
+    fixture = manifest.dual_fixture
+    if fixture is None:
+        raise ShaderError("missing dual_fixture in shader manifest")
+    variant = Variant(fixture.name, fixture.defines, MANIFEST_PATH.name)
+    path = f"test/fixtures/shaders/{fixture.name}.{fixture.stage}"
+    raw = raw_source(path, read_source(REPO_ROOT / path))
+    defines, source = apply_variant(path, fixture.stage, raw, variant, "")
+    unit = Unit(path, fixture.stage, defines, source, variant.name, fixture.entry)
+    return Program(fixture.name, (unit,), variant.name, fixture.targets, fixture.layout_id, fixture.feedback)
 
 
 def check_fixtures(manifest: Manifest) -> int:
@@ -538,25 +632,194 @@ def check_fixtures(manifest: Manifest) -> int:
     return len(manifest.fixtures)
 
 
-def compile_unit(unit: Unit, validator: str) -> str:
-    """Return mapped diagnostics; a nonzero validator status always fails."""
-    result = subprocess.run([validator, "-d", "--stdin", "-S", unit.stage],
-                            input=unit.source.text, text=True, encoding="utf-8",
-                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                            timeout=30, check=False)
+@dataclass(frozen=True)
+class HostTools:
+    compiler: str
+    validator: str
+    builds: tuple[str, ...]
+
+
+def host_tools(directory: Path) -> HostTools:
+    """Use T1's report, lock and host/bin together. Never search PATH for Vulkan tools."""
+    sys.path.insert(0, str(MANIFEST_PATH.parent))  # The gate also runs with python -I.
+    try:
+        import stage_shader_tools as stager
+    finally:
+        sys.path.pop(0)
+
+    try:
+        lock = stager.load_lock(REPO_ROOT / "vendor/shader-tools.lock.json")
+    except stager.StageError as error:
+        raise ShaderError(str(error)) from error
+    report = json.loads(read_source(directory / "shader-tools-report.json"))
+    expected = [{key: project[key] for key in ("name", "version", "commit", "sha256")}
+                for project in lock["projects"]]
+    if (not isinstance(report, dict) or report.get("schema") != 1 or report.get("pins") != expected
+            or not isinstance(report.get("tools"), list)):
+        raise ShaderError("shader-tools-report.json does not match the pinned shader tools")
+    builds = []
+    paths = {}
+    for name, arguments in stager.TOOLS:
+        if name == "spirv-opt":
+            continue
+        exe = directory.resolve() / "host/bin" / (name + (".exe" if os.name == "nt" else ""))
+        result = subprocess.run([str(exe), *arguments], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                encoding="utf-8", timeout=30, check=False)
+        output = result.stdout.strip().splitlines()
+        records = [row for row in report["tools"] if isinstance(row, dict) and row.get("tool") == name]
+        if (result.returncode or not output or len(records) != 1 or records[0].get("arguments") != list(arguments)
+                or records[0].get("first_line") != output[0].strip()):
+            raise ShaderError(f"{name}: build differs from shader-tools-report.json")
+        paths[name] = str(exe)
+        builds.append(f"{name} {output[0].strip()} {stager.sha256_of(exe)}")
+    return HostTools(paths["glslangValidator"], paths["spirv-val"], tuple(builds))
+
+
+@dataclass(frozen=True)
+class ArtifactKey:
+    stage: str
+    source_sha256: str
+    defines: tuple[str, ...]
+    feedback: tuple[str, ...]
+    entry: str
+    options: tuple[str, ...]
+    validation_options: tuple[str, ...]
+    builds: tuple[str, ...]
+    target: str
+    layout_id: str
+    layout_sha256: str
+    linked_inputs: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class Module:
+    """Only constructed after spirv-val has accepted the exact payload."""
+    key: ArtifactKey
+    payload: bytes
+
+
+def _options(target: str, unit: Unit, link: bool) -> tuple[str, ...]:
+    if unit.entry != "main" or target not in (DESKTOP, VULKAN):
+        raise ShaderError(f"unsupported shader target or entry: {target} {unit.entry}")
+    flags = ("-d",) if target == DESKTOP else ("-V", *VALIDATION_OPTIONS, "-e", unit.entry)
+    return (*flags, "-l") if link else (*flags, "--stdin", "-S", unit.stage)
+
+
+def artifact_key(unit: Unit, program: Program, tools: HostTools, target: str, *, linked: bool = False) -> ArtifactKey:
+    def digest(text: str) -> str:
+        return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+    # Until generated layouts arrive, hash the actual source layout declarations,
+    # including explicit stage IO, workgroup dimensions and both binding branches.
+    layout = [(stage.stage, [line.strip() for line in lines(stage.source.text)
+                             if re.match(r"\s*layout\s*\(", line)]) for stage in program.units]
+    linked_inputs = tuple(digest(stage.source.text) for stage in program.units) if linked else ()
+    return ArtifactKey(unit.stage, digest(unit.source.text), unit.defines, program.feedback, unit.entry,
+                       _options(target, unit, linked), VALIDATION_OPTIONS if target == VULKAN else (), tools.builds,
+                       TARGET_ENV if target == VULKAN else target, program.layout_id,
+                       digest(json.dumps(layout)), linked_inputs)
+
+
+def validate_module(unit: Unit, payload: bytes, tools: HostTools) -> None:
+    result = subprocess.run([tools.validator, *VALIDATION_OPTIONS, "-"], input=payload,
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=30, check=False)
+    if result.returncode:
+        diagnostic = result.stdout.decode("utf-8", errors="replace").strip()
+        # spirv-val's "line" is a one-based instruction index, not a GLSL
+        # line or a word offset. The magic number is word zero of the header.
+        where = ""
+        if "Invalid SPIR-V magic number" in diagnostic:
+            where = " at word 0"
+        elif match := re.search(r"error: line ([1-9]\d*):", diagnostic):
+            word = 5
+            for _ in range(1, int(match[1])):
+                size = int.from_bytes(payload[4 * word + 2:4 * word + 4], "little")
+                if not size:
+                    break
+                word += size
+            else:
+                where = f" at instruction word {word}"
+        raise ShaderError(f"{unit.name} [{unit.stage}, {unit.variant or 'default'}, {TARGET_ENV}]: "
+                          f"spirv-val failed{where}: {diagnostic}")
+
+
+def _mapped_diagnostic(unit: Unit, label: str, diagnostic: str) -> str:
+    """Map glslang's logical lines, including the overlap caused by the injected #line."""
+    pattern = re.compile(r"^(ERROR|WARNING): " + label + r":(\d+):(.*)$", re.M)
+    if not pattern.search(diagnostic):
+        return diagnostic
+    physical = lines(unit.source.text)
+    logical = {}
+    macros = {}
+    definitions = {}
+    number = 1
+    for line, origin in zip(physical, unit.source.locations):
+        logical[number] = (origin, line)
+        if match := re.match(r"\s*#define\s+(\S+)", line):
+            definitions[number] = (origin, line)
+            macros[match[1]] = origin
+        restore = re.match(r"\s*#line\s+(\d+)", line)
+        number = int(restore[1]) if restore else number + 1
 
     def location(match: re.Match[str]) -> str:
         number = int(match[2])
-        if 1 <= number <= len(unit.source.locations):
-            path, line = unit.source.locations[number - 1]
-            return f"{path}:{line}: {match[1].lower()}:"
-        return f"{unit.name}:{number}: {match[1].lower()}:"
+        origin, line = logical.get(number, ((unit.name, number), ""))
+        if "'#define'" in match[3] and number in definitions:
+            origin, line = definitions[number]
+        path, lineno = origin
+        message = f"{path}:{lineno}: {match[1].lower()}:{match[3]}"
+        # An invalid replacement token is reported at the use, not at the
+        # definition. Keep both locations, including generated includes.
+        for token in dict.fromkeys(re.findall(r"\b\w+\b", line)):
+            if token in macros and macros[token] != origin:
+                file, index = macros[token]
+                message += f"\n{file}:{index}: definition of {token}"
+        return message
 
-    diagnostic = re.sub(r"(?m)^(ERROR|WARNING): 0:(\d+):", location, result.stdout)
-    if result.returncode:
-        label = ", ".join(unit.defines) or "default"
-        raise ShaderError(f"{unit.name} [{label}]: glslangValidator failed ({result.returncode})\n{diagnostic}")
-    return diagnostic
+    return pattern.sub(location, diagnostic)
+
+
+def _compiler(validator: str | HostTools, target: str, program: Program | None) -> str:
+    if target == VULKAN:
+        if not isinstance(validator, HostTools):
+            raise ShaderError("Vulkan requires the pinned --shader-tools directory")
+        if not program or target not in program.targets or not program.layout_id:
+            raise ShaderError("desktop-only or missing program layout for Vulkan")
+    return validator.compiler if isinstance(validator, HostTools) else validator
+
+
+def _modules(directory: Path, units: tuple[Unit, ...], program: Program, tools: HostTools,
+             *, linked: bool) -> tuple[Module, ...]:
+    modules = []
+    for unit in units:
+        path = directory / (unit.stage + ".spv")
+        if not path.is_file():
+            raise ShaderError(f"{unit.name}: missing {TARGET_ENV} output {path.name}")
+        payload = path.read_bytes()
+        validate_module(unit, payload, tools)
+        modules.append(Module(artifact_key(unit, program, tools, VULKAN, linked=linked), payload))
+    return tuple(modules)
+
+
+def compile_unit(unit: Unit, validator: str | HostTools, *, target: str = DESKTOP,
+                 program: Program | None = None) -> str | Module:
+    """Return desktop diagnostics or one validated Vulkan module."""
+    compiler = _compiler(validator, target, program)
+    options = _options(target, unit, False)
+    if target == VULKAN and unit not in program.units:
+        raise ShaderError(f"{unit.name}: not a stage of {program.name}")
+    with tempfile.TemporaryDirectory(prefix="shader-compile-") if target == VULKAN else nullcontext() as directory:
+        result = subprocess.run([compiler, *options],
+                                input=unit.source.text, text=True, encoding="utf-8", cwd=directory,
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                timeout=30, check=False)
+        diagnostic = _mapped_diagnostic(unit, "(?:0|stdin)", result.stdout)
+        if result.returncode:
+            label = ", ".join(unit.defines) or "default"
+            raise ShaderError(f"{unit.name} [{label}] ({target}): glslangValidator failed ({result.returncode})\n{diagnostic}")
+        if target == VULKAN:
+            return _modules(Path(directory), (unit,), program, validator, linked=False)[0]
+        return diagnostic
 
 
 def without_comments(text: str) -> str:
@@ -676,56 +939,75 @@ def link_programs(units: list[Unit], registry: str, layouts: str,
                                       f"{path} [{variant or 'default'}]")
                 selected.append(by_key[key])
                 covered.add(key)
-            programs.append(Program(spec.name, tuple(selected), variant))
+            programs.append(Program(spec.name, tuple(selected), variant, manifest.targets,
+                                    spec.layouts[0] if spec.layouts else spec.name, spec.feedback))
     missing = sorted(by_key.keys() - covered)
     if missing:
         raise ShaderError(f"shader permutations missing from link set: {missing}")
     return programs
 
 
-def link_program(program: Program, validator: str) -> str:
-    """Link the exact prepared stage texts, with stage suffixes for glslang.
-
-    At most three files per registered program, each already limited to 8 MiB.
-    Close files before invoking the validator (also required on Windows).
-    """
+def link_program(program: Program, validator: str | HostTools, *, target: str = DESKTOP) -> str | tuple[Module, ...]:
+    """Link the exact prepared texts. glslang emits one SPIR-V file per stage in its cwd."""
+    compiler = _compiler(validator, target, program)
+    options = _options(target, program.units[0], True)
     with tempfile.TemporaryDirectory(prefix="shader-link-") as directory:
         paths = []
         for unit in program.units:
-            path = Path(directory) / unit.name
+            if unit.entry != program.units[0].entry:
+                raise ShaderError(f"{unit.name}: inconsistent entry {unit.entry}")
+            path = Path(directory) / Path(unit.name).name
             path.write_bytes(unit.source.text.encode("utf-8"))
             paths.append(str(path))
-        result = subprocess.run([validator, "-d", "-l", *paths], text=True, encoding="utf-8",
+        result = subprocess.run([compiler, *options, *paths], text=True, encoding="utf-8",
+                                cwd=directory if target == VULKAN else None,
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                 timeout=30, check=False)
         diagnostic = result.stdout
         for path, unit in zip(paths, program.units):
-            def location(match: re.Match[str]) -> str:
-                number = int(match[2])
-                if 1 <= number <= len(unit.source.locations):
-                    name, line = unit.source.locations[number - 1]
-                    return f"{name}:{line}: {match[1].lower()}:"
-                return f"{unit.name}:{number}: {match[1].lower()}:"
-
-            diagnostic = re.sub(r'(?m)^(ERROR|WARNING): ' + re.escape(path) + r':(\d+):',
-                                location, diagnostic)
-            diagnostic = diagnostic.replace(path, unit.name)
-    if result.returncode:
-        defines = sorted({define for unit in program.units for define in unit.defines})
-        stages = ", ".join(f"{unit.stage}={unit.name}" for unit in program.units)
-        raise ShaderError(f"program {program.name} [{', '.join(defines) or 'default'}] "
-                          f"({stages}): glslangValidator link failed ({result.returncode})\n{diagnostic}")
-    return diagnostic
+            diagnostic = _mapped_diagnostic(unit, re.escape(path), diagnostic).replace(path, unit.name)
+        if result.returncode:
+            # Interstage errors name the symbols but omit filenames and lines.
+            for unit in program.units:
+                for io in unit.stage_io:
+                    if re.search(rf"\b{re.escape(io.name)}\b", result.stdout):
+                        name, line = io.origin
+                        diagnostic += (f"\n{name}:{line}: {unit.stage} {io.direction} {io.interpolation} "
+                                       f"{io.type} {io.name}")
+                        if io.location is not None:
+                            diagnostic += f" at location {io.location}"
+            defines = list(dict.fromkeys(define for unit in program.units for define in unit.defines))
+            stages = ", ".join(f"{unit.stage}={unit.name}" for unit in program.units)
+            raise ShaderError(f"program {program.name} [{', '.join(defines) or 'default'}] "
+                              f"({target}, {stages}): glslangValidator link failed ({result.returncode})\n{diagnostic}")
+        if target == VULKAN:
+            return _modules(Path(directory), program.units, program, validator, linked=True)
+        return diagnostic
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, default=Path(__file__).resolve().parents[2] / "res/shaders")
-    parser.add_argument("--validator", default="glslangValidator")
+    parser.add_argument("--target", choices=(DESKTOP, VULKAN, "dual"), default=DESKTOP)
+    tools = parser.add_mutually_exclusive_group()
+    tools.add_argument("--validator", default="glslangValidator", help="desktop glslangValidator")
+    tools.add_argument("--shader-tools", type=Path, help="T1 shader-tools directory containing shader-tools-report.json")
     args = parser.parse_args()
     try:
         manifest = MANIFEST
         fixtures = check_fixtures(manifest)
+        validator = host_tools(args.shader_tools) if args.shader_tools else args.validator
+        if args.target != DESKTOP:
+            if not args.shader_tools:
+                raise ShaderError("--target vulkan and dual require --shader-tools")
+            fixture = dual_fixture(manifest)
+            for target in fixture.targets if args.target == "dual" else (VULKAN,):
+                for unit in fixture.units:
+                    compile_unit(unit, validator, target=target, program=fixture)
+                link_program(fixture, validator, target=target)
+                print(f"Compiled and linked {fixture.name} for {TARGET_ENV if target == VULKAN else target}.")
+            if args.target == VULKAN:
+                return 0
         sources = inventory(args.root)
         units = compile_units(sources)
         programs = link_programs(
@@ -734,14 +1016,14 @@ def main() -> int:
         failures = []
         for unit in units:
             try:
-                diagnostic = compile_unit(unit, args.validator)
+                diagnostic = compile_unit(unit, validator)
                 if diagnostic:
                     print(diagnostic, end="" if diagnostic.endswith("\n") else "\n")
             except ShaderError as error:
                 failures.append(str(error))
         for program in programs:
             try:
-                diagnostic = link_program(program, args.validator)
+                diagnostic = link_program(program, validator)
                 if diagnostic:
                     print(diagnostic, end="" if diagnostic.endswith("\n") else "\n")
             except ShaderError as error:
@@ -757,7 +1039,7 @@ def main() -> int:
               f"excluded {len(manifest.exceptions)} Slang HLSL pilots; "
               f"checked {fixtures} byte fixtures.")
         return 0
-    except (OSError, UnicodeError, ShaderError, subprocess.TimeoutExpired) as error:
+    except (OSError, UnicodeError, ShaderError, json.JSONDecodeError, subprocess.TimeoutExpired) as error:
         print(f"shader compile failed: {error}", file=sys.stderr)
         return 1
 

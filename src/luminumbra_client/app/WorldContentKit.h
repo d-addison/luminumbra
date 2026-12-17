@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <map>
@@ -95,6 +96,23 @@ struct WorldContentKit {
     std::map<std::string, KitPart> parts;
     std::vector<BiomeContent> biomes; // First-match order, not indexed by biome ID.
 };
+
+enum class AcousticClass {
+    Contact,
+    Rustle
+};
+
+struct PartSound {
+    std::string soundId;
+    std::string event;
+    AcousticClass acousticClass;
+    std::size_t lodCount;
+};
+
+// Keyed by part ID. A kit without a sound sidecar remains silent.
+using PartSounds = std::map<std::string, PartSound>;
+[[nodiscard]] PartSounds
+LoadPartSounds(const WorldContentKit& kit, std::string_view sidecar, std::string_view bank);
 
 // The caller supplies immutable, profile-validated GLBs keyed by snapshot basename.
 // Admission verifies the exact bytes and all joins before returning any metadata.

@@ -759,10 +759,13 @@ class NamedPassWiring(unittest.TestCase):
         self.assertIn('if (pushed_) pop_debug_group()', compact(scope))
         self.assertIn('using Rhi::ScopedDebugGroup;', read(CLIENT / 'rendering/passes/PassGlHelpers.h'))
         self.assertIn('using PassGl::label_gl_object;', read(CLIENT / 'rendering/RenderPipeline.cpp'))
-        for helper in (source, read(CLIENT / 'rendering/passes/ChunkGeometryPool.cpp')):
-            label = compact(block(helper, 'void label_gl_object('))
-            self.assertTrue(label.startswith('if (name == 0) { return; }'))
-            self.assertIn('if (glObjectLabel && is_valid_gl_object_name(identifier, name))', label)
+        label = compact(block(source, 'void label_gl_object('))
+        self.assertTrue(label.startswith('if (name == 0) { return; }'))
+        self.assertIn('if (glObjectLabel && is_valid_gl_object_name(identifier, name))', label)
+        pool = block(read(CLIENT / 'rendering/rhi/gl/TerrainPool.cpp'), 'u32 TerrainPool::add_block(')
+        self.assertIn('std::string("terrain.pool.") + label_seed + "." + std::to_string(block_index)', pool)
+        for kind, field in (('GL_VERTEX_ARRAY', 'vao'), ('GL_BUFFER', 'vbo'), ('GL_BUFFER', 'ebo')):
+            self.assertIn(f'Gl::label_gl_object({kind}, mapping->{field}, base + ".{field}")', pool)
         label = compact(block(source, 'void LabelGlObject('))
         self.assertTrue(label.startswith('if (name == 0) { return; }'))
         self.assertIn('if (glObjectLabel)', label)
@@ -2015,8 +2018,11 @@ class FrameAttributionWiring(unittest.TestCase):
 
     def test_capture_simulation_decision_covers_ticks_physics_and_water(self):
         main = compact(self.main)
+        self.assertIn('const bool fixed_view_capture = benchmark_v3 && !traversal && '
+                      'g_app.capture.profile_fly_seconds <= 0.0 && '
+                      'g_app.capture.timelapse_frames <= 0;', main)
         self.assertIn('const bool simulate_frame = !timelapse_waiting && !scenario_config.temporal_audit && Measurement::frame_simulation_enabled('
-                      'benchmark_v4, traversal.has_value(), measuring_v3, '
+                      'benchmark_v4, traversal.has_value(), fixed_view_capture, measuring_v3, '
                       'g_app.hud.paused, g_app.capture.timeScale);', main)
         self.assertIn('const bool advance_frame_simulation = !timelapse_waiting && !scenario_config.temporal_audit && (!g_rb_active || simulate_frame);', main)
         session = block(self.main, 'if (!scenario_config.networked_session_smoke())')
@@ -2060,18 +2066,20 @@ class FrameAttributionWiring(unittest.TestCase):
                                'inline bool frame_simulation_enabled('))
         rules = re.findall(r'(?:if \(([^()]*)\) )?return ([^;]+);', source)
         self.assertEqual(len(rules), 3)
-        for workload, traversal in ((True, True), (False, True), (False, False)):
+        for workload, traversal, fixed in ((True, True, False), (False, True, False),
+                                           (False, False, True), (False, False, False)):
             for measuring in (False, True):
                 for paused in (False, True):
                     for scale in (-1.0, 0.0, 0.5, 1.0, 16.0, float('nan')):
                         values = dict(workload_capture=workload, traversal_capture=traversal,
-                                      measuring=measuring, paused=paused, time_scale=scale)
+                                      fixed_view_capture=fixed, measuring=measuring,
+                                      paused=paused, time_scale=scale)
                         for condition, returned in rules:
                             if not condition or cpp_expression(condition, **values):
                                 actual = cpp_expression(re.sub(r'(?<=\d)f\b', '', returned), **values)
                                 break
                         expected = (measuring and not paused if workload else
-                                    measuring if traversal else scale > 0)
+                                    measuring if traversal else not fixed and scale > 0)
                         with self.subTest(**values):
                             self.assertEqual(actual, expected)
 
@@ -5465,7 +5473,7 @@ class ParticleContributorTests(unittest.TestCase):
                 start -= 1
             shader = shader[:start] + shader[end:]
         self.assertEqual(hashlib.sha256(shader.encode()).hexdigest(),
-                         "0180d19e4796168e03edfc96855c468c98839aab3299466ad47673b6e2283bf1")
+                         "2374f014f263999dd5134b0ae26070d3be54c3c2547f50f5e9310a7e7ca03184")
         draw = block(read(CLIENT / "rendering/passes/ParticlePass.cpp"),
                      "ParticlePass::execute(")
         branch = "if (auto* capture = GBufferDiagnosticCapture::Current())"
@@ -5480,7 +5488,7 @@ class ParticleContributorTests(unittest.TestCase):
         draw = draw.replace("draw_shader->", "m_shader->")
         original = "{" + re.sub(r"\s+", "", draw) + "}"
         self.assertEqual(hashlib.sha256(original.encode()).hexdigest(),
-                         "19041caa28a6824e601d86d60a17c6a54c6aabe33a63f14bbb32b9353357c90f")
+                         "c92ec7fae212f5cb6a13321ee6c67b13864ee6204a1f257affe3a267464aeadd")
 
 class WeatherOverlayContributorTests(unittest.TestCase):
     @staticmethod
@@ -5659,9 +5667,17 @@ class TreeImpostorCoverageWiringTest(unittest.TestCase):
         for marker in ("ImpostorBakeResult BakeTreeImpostorAtlas(",
                        "ImpostorAtlasTextures BakeTreeImpostorAtlasToTextures("):
             consumer = block(source, marker)
-            self.assertIn("RenderAtlas(rootDir, rp, grid)", consumer)
+            # Both consumers render through the validating RenderAtlas with the
+            # pipeline's own tree materials.
+            self.assertIn("RenderAtlas(rootDir, TreeMaterials(rp), grid)", consumer)
             self.assertIn("if (!ra.ok)", consumer)
             self.assertNotIn("glGetTexImage", consumer)
+        materials = block(source, "TreeBakeMaterials TreeMaterials(const RenderPipeline& rp)")
+        self.assertIn("rp.static_model_tex(Canopy::Key(i))", materials)
+        canopy = block(source, "ImpostorAtlasTextures BakeCanopyAtlas(")
+        self.assertIn("RenderAtlas({}, materials, tree.grid, &tree, level)", canopy)
+        self.assertLess(canopy.index("if (!atlas.ok)"), canopy.index("out.ok = true;"))
+        self.assertNotIn("glGetTexImage", canopy)
         runtime = block(source, "ImpostorAtlasTextures BakeTreeImpostorAtlasToTextures(")
         self.assertLess(runtime.index("out.alpha_coverage = ra.alpha_coverage;"),
                         runtime.index("if (!ra.ok)"))
@@ -5684,7 +5700,16 @@ class TreeImpostorCoverageWiringTest(unittest.TestCase):
         self.assertIn("const bool impostorsOn = input.tree_impostor_enabled;", draw)
         self.assertIn("if (impostorsOn && authoredTree && lod == 3 && cp.impostorTree)", draw)
         self.assertIn("if (cp.impostorTree && !authoredTree) { lod = std::min(lod, 2); }", draw)
-        self.assertIn("AuthoredTreeLodConfig(impostorsOn)", draw)
+        # Authored-tree LOD selection goes through tree_level, which keeps the
+        # refusal: without a usable atlas both the legacy config and a bound
+        # canopy clamp to mesh levels.
+        self.assertIn("int lod = tree_level(cp, dist, impostorsOn);", draw)
+        level = compact(block(read(CLIENT / "rendering/passes/GBufferPass.cpp"),
+                              "int GBufferPass::tree_level("))
+        self.assertIn("return m_canopy->select(distance, prop.maxScale, atlas);", level)
+        self.assertIn("AuthoredTreeLodConfig(atlas)", level)
+        canopy = compact(block(read(CLIENT / "rendering/Canopy.h"), "int select("))
+        self.assertIn("return atlas ? level : std::min(level, 2);", canopy)
         self.assertIn("if (impostorsOn && !impostorInstances.empty())", draw)
         lod = read(CLIENT / "rendering/TreeLod.h")
         self.assertIn("impostors ? 65.0f : std::numeric_limits<float>::infinity()", lod)
@@ -6412,7 +6437,7 @@ class DeferredRasterDiagnosticWiring(unittest.TestCase):
             return value
 
         self.assertEqual(fingerprint(without_guard(self.lighting, "LUMIN_DIAG_CONTRIBUTIONS")),
-                         0xca0e7a67a2020815)
+                         0x5d0af8462299b0b3)
         self.assertEqual(fingerprint(without_guard(self.fragment, "LUMIN_DIAG_SURFACE")),
                          0xb3d1374bdedf535c)
 
@@ -6432,7 +6457,7 @@ class DeferredRasterDiagnosticWiring(unittest.TestCase):
         native = read(ROOT / "test/rendering/FarWorldFogGl_test.cpp")
         self.assertIn("ProductionMoonlitGroundIsDimAndKeepsMaterialChroma", native)
         self.assertIn("EXPECT_GE(luma, 28);", native)
-        self.assertIn("EXPECT_LE(luma / day_luma, .50f)", native)
+        self.assertIn("EXPECT_LE(luma / day_luma, .49f)", native)
 
     def test_skybox_receives_the_actual_moon_phase(self):
         pipeline = read(CLIENT / "rendering/RenderPipeline.cpp")

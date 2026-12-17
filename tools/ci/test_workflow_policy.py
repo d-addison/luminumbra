@@ -2556,10 +2556,10 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
             "linux-gcc-build-2": "29771dacf7c588431c3023b5e4d9e49daefbd90c9d9d6700544b0015603daf0f",
             "linux-gcc-build-3": "a6e79b3e08322a833c24b4aef92d05ebabef308fc5d174c743e2803e5d7c0c0f",
             "linux-gcc-build-4": "a26c04d89602aa989f405ad25882264780f16c120f79c2bce6d3aa83ceef2d50",
-            "linux": "c2934c53ecd6549fabb140d19b5bb46ff58b8e04e643c4c57b2711ae854004f9",
+            "linux": "01e0788ae3c7f10f8c60b20137d53d266127a42decdcff30d092a1466ef75a9a",
             "anomaly-sweep": "16867a2130cf5cecb95c76398e2190beb058d2747691e48e2090f4c6eda1968b",
             "gns-compile-probe": "575722fb974bf4b37654b7a243ede0ce6bf87d056aa8c1f43fa96498a407190e",
-            "diligent-rhi": "2ba89e875e28d6a821ed465ee93304c7f0a84004d2d8ed16a492d24481c82521",
+            "diligent-rhi": "7f06e1306a1f781dc46fd765016d76e90fe6ed3408dfa32321f199233e8724a2",
             "linux-result": "54406ca920e7abcac46da370da16433f9ae942b2f14bacad5c906058871ed632",
             "lint": "3650ef9db8a0b1f296fa4f85cf09dd4dc268244caf704c6cca85fc031065a14e",
             "tidy-shard": "eae1dd3e43413c2356ec2441a21a173454d39fcdfaa64b36e44ce7daa46b88c4",
@@ -3543,11 +3543,12 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
                 for step in ("Clean compiler cache before saving", "Save compiler cache"):
                     condition = value(producer_steps[step], "if", 8)
                     self.assertTrue(condition.startswith("${{ matrix.shard == 1 && "))
-                    # Trusted pushes and non-draft pull requests save; a pull request's
-                    # cache is scoped to its merge ref, so only its own reruns restore it.
-                    self.assertIn("((github.event_name == 'push' && (github.ref == 'refs/heads/main' || "
-                                  "github.ref == 'refs/heads/devel')) || github.event_name == 'pull_request')", condition)
-                    self.assertIn("(github.event_name != 'pull_request' || github.event.pull_request.draft == false)", condition)
+                    # Only devel and main pushes save; pull requests restore the base
+                    # branch's cache read-only, so the budget holds one copy per branch.
+                    self.assertIn("(always() && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) && "
+                                  "github.event_name == 'push' && (github.ref == 'refs/heads/main' || "
+                                  "github.ref == 'refs/heads/devel') && ", condition)
+                    self.assertNotIn("github.event_name == 'pull_request'", condition)
                     self.assertIn("steps.compiler-cache.outputs.cache-hit != 'true'", condition)
                 self.assertNotIn("matrix.shard", producer_steps["Restore compiler cache"])
             else:

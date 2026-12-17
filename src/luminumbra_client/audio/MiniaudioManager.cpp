@@ -1,16 +1,20 @@
 #include "audio/MiniaudioManager.h"
 #include "../../luminumbra_common/systems/PhysicsSystem.h"
 #include "AudioSpatialCluster.h"
+#include "app/WorldContentKit.h"
 #include "audio/EnvironmentalAudioModel.h" // pure reverb-proxy param mapping
 #include "audio/PropAudio.h"
 #include "core/Log.h"
 #include "luminumbra_common/core/CaptureContentPaths.h"
 #include <algorithm>
+#include <atomic>
+#include <cmath>
 #include <cstring>
 #include <fstream>
 #include <iostream>
 #include <limits>
 #include <random>
+#include <type_traits>
 
 namespace Luminumbra::Client {
 namespace {
@@ -132,7 +136,203 @@ ma_result InitSoundFromFile(ma_engine* engine,
     }
     return result;
 }
+
+template<class Node>
+bool InitStereoNode(ma_engine* engine, Node& node) {
+    static_assert(std::is_standard_layout_v<Node> && offsetof(Node, node) == 0);
+    static const ma_node_vtable table{Node::Process, nullptr, 1, 1, MA_NODE_FLAG_PASSTHROUGH};
+    auto config = ma_node_config_init();
+    const ma_uint32 channels = 2;
+    config.vtable = &table;
+    config.pInputChannels = &channels;
+    config.pOutputChannels = &channels;
+    return ma_engine_get_channels(engine) == channels &&
+           ma_node_init(ma_engine_get_node_graph(engine),
+                        &config,
+                        &engine->allocationCallbacks,
+                        &node.node) == MA_SUCCESS;
+}
 } // namespace
+
+// The spatializer already supplies direction-dependent ear gains. Delay the far
+// ear by the projected interaural travel time (up to 30 samples at 48 kHz).
+// The audio thread alone owns the history. Detach the node before freeing sound.
+struct MiniaudioManager::SpatialVoice {
+    struct EarDelay {
+        ma_node_base node{};
+        ma_sound* sound = nullptr;
+        static constexpr std::size_t kHistory = 32;
+        std::array<std::array<float, 2>, kHistory> history{};
+        std::size_t cursor = 0;
+
+        static void
+        Process(ma_node* node, const float**, ma_uint32*, float** output, ma_uint32* frames) {
+            auto& delay = *static_cast<EarDelay*>(node);
+            const float side = ma_sound_get_direction_to_listener(delay.sound).x;
+            if (!std::isfinite(side))
+                return;
+            const std::size_t ear = side > 0 ? 1u : 0u;
+            const auto lag =
+                static_cast<std::size_t>(std::min(std::abs(side), 1.0f) * 30.0f + 0.5f);
+            // MA_NODE_FLAG_PASSTHROUGH presents the input in the output buffer.
+            auto* samples = output[0];
+            for (ma_uint32 i = 0; i < *frames; ++i, samples += 2) {
+                delay.history[delay.cursor] = {samples[0], samples[1]};
+                samples[ear] = delay.history[(delay.cursor + kHistory - lag) % kHistory][ear];
+                delay.cursor = (delay.cursor + 1) % kHistory;
+            }
+        }
+    } delay;
+
+    ma_node* target = nullptr;
+    AudioEventHandle handle = 0;
+    std::uint64_t id = 0;
+    std::string soundId;
+    AudioEventID event;
+    BusId bus = BusId::Sfx;
+    float base = 1.0f;
+    bool cue = false;
+    bool rendered = false;
+    bool selected = false;
+
+    bool Init(ma_engine* engine, ma_sound* sound) {
+        if (!InitStereoNode(engine, delay))
+            return false;
+        delay.sound = sound;
+        return ma_node_attach_output_bus(sound, 0, &delay.node, 0) == MA_SUCCESS;
+    }
+
+    ~SpatialVoice() {
+        if (delay.sound)
+            ma_node_uninit(&delay.node, &ma_sound_get_engine(delay.sound)->allocationCallbacks);
+    }
+};
+
+void MiniaudioManager::SelectSpatialVoices() {
+    // Control thread only. The mixer graph can reach just the selected nodes.
+    const auto listener = ma_engine_listener_get_position(m_engine.get(), 0);
+    std::array<SpatialVoice*, kLogicalLimit> candidates;
+    std::size_t count = 0;
+    for (auto& [handle, voice] : m_spatialVoices) {
+        voice->selected = false;
+        auto* sound = voice->delay.sound;
+        const auto pos = ma_sound_get_position(sound);
+        const glm::vec3 delta(pos.x - listener.x, pos.y - listener.y, pos.z - listener.z);
+        if (voice->base > 0 && glm::length(delta) < ma_sound_get_max_distance(sound) &&
+            ma_sound_is_playing(sound) && !ma_sound_at_end(sound))
+            candidates[count++] = voice.get();
+    }
+    const auto winners = std::min(kRenderLimit, count);
+    std::partial_sort(candidates.data(),
+                      candidates.data() + winners,
+                      candidates.data() + count,
+                      [](const SpatialVoice* a, const SpatialVoice* b) {
+                          if (a->cue != b->cue)
+                              return a->cue;
+                          if (a->id != b->id)
+                              return a->id < b->id;
+                          return a->handle < b->handle;
+                      });
+    for (std::size_t i = 0; i < winners; ++i)
+        candidates[i]->selected = true;
+
+    // Detach all losers first, including when a cue arrives mid-frame.
+    for (auto& [handle, voice] : m_spatialVoices) {
+        if (voice->rendered && !voice->selected) {
+            ma_node_detach_output_bus(&voice->delay.node, 0);
+            voice->rendered = false;
+            m_spatial_cluster->RemoveAudioSource(handle);
+            if (voice->bus == BusId::Events)
+                m_ducker.OnEventEnd();
+        }
+    }
+    for (std::size_t i = 0; i < winners; ++i) {
+        auto& voice = *candidates[i];
+        if (!voice.rendered &&
+            ma_node_attach_output_bus(&voice.delay.node, 0, voice.target, 0) == MA_SUCCESS) {
+            voice.rendered = true;
+            if (m_spatial_clustering_enabled) {
+                auto* sound = voice.delay.sound;
+                const auto pos = ma_sound_get_position(sound);
+                m_spatial_cluster->AddAudioSource(voice.handle,
+                                                  {pos.x, pos.y, pos.z},
+                                                  voice.base,
+                                                  ma_sound_get_min_distance(sound),
+                                                  ma_sound_get_max_distance(sound));
+            }
+            if (voice.bus == BusId::Events)
+                m_ducker.OnEventStart();
+        }
+    }
+}
+
+void MiniaudioManager::RemoveSpatialVoice(AudioEventHandle handle) {
+    const auto it = m_spatialVoices.find(handle);
+    if (it == m_spatialVoices.end())
+        return;
+    if (it->second->rendered && it->second->bus == BusId::Events)
+        m_ducker.OnEventEnd();
+    if (!it->second->soundId.empty())
+        m_partSites.erase(it->second->id);
+    m_spatialVoices.erase(it);
+}
+
+MiniaudioManager::SpatialState MiniaudioManager::SpatialSources() const {
+    SpatialState state;
+    state.logical = m_spatialVoices.size();
+    for (const auto& [handle, voice] : m_spatialVoices)
+        if (voice->rendered)
+            state.ids[state.rendered++] = voice->id;
+    std::sort(state.ids.data(), state.ids.data() + state.rendered);
+    return state;
+}
+
+ma_uint64 MiniaudioManager::VoiceFrames(AudioEventHandle handle) const {
+    const auto it = m_activeSounds.find(handle);
+    return it == m_activeSounds.end() ? 0 : ma_sound_get_time_in_pcm_frames(it->second.get());
+}
+
+// miniaudio's delay node scales the delay input and output. It has no
+// separate dry path. Keep the direct signal audible from the first frame,
+// including when the biome asks for zero reflections.
+struct MiniaudioManager::ReverbNode {
+    ma_node_base node{};
+    const ma_allocation_callbacks* hooks = nullptr;
+    static constexpr auto kFrames =
+        static_cast<std::size_t>(AudioModel::kReverbProxyDelayMs * kSampleRate / 1000);
+    std::array<std::array<float, 2>, kFrames> history{};
+    std::size_t cursor = 0;
+    std::atomic<float> wet{}, dry{}, feedback{};
+
+    void Set(AudioModel::ReverbProxyParams params) {
+        wet.store(params.wet, std::memory_order_relaxed);
+        dry.store(params.dry, std::memory_order_relaxed);
+        feedback.store(params.feedback, std::memory_order_relaxed);
+    }
+
+    static void
+    Process(ma_node* node, const float**, ma_uint32*, float** output, ma_uint32* frames) {
+        auto& room = *static_cast<ReverbNode*>(node);
+        const float wetGain = room.wet.load(std::memory_order_relaxed);
+        const float dryGain = room.dry.load(std::memory_order_relaxed);
+        const float decay = room.feedback.load(std::memory_order_relaxed);
+        auto* samples = output[0];
+        for (ma_uint32 i = 0; i < *frames; ++i, samples += 2) {
+            auto& echo = room.history[room.cursor];
+            for (std::size_t channel = 0; channel < 2; ++channel) {
+                const auto input = samples[channel];
+                samples[channel] = input * dryGain + echo[channel] * wetGain;
+                echo[channel] = input + echo[channel] * decay;
+            }
+            room.cursor = (room.cursor + 1) % kFrames;
+        }
+    }
+
+    ~ReverbNode() {
+        if (hooks)
+            ma_node_uninit(&node, hooks);
+    }
+};
 
 MiniaudioManager::MiniaudioManager(const std::string& root_path)
     : m_rootPath(root_path)
@@ -142,7 +342,7 @@ MiniaudioManager::MiniaudioManager(const std::string& root_path)
     m_spatial_cluster = std::make_unique<AudioSpatialCluster>();
 }
 MiniaudioManager::~MiniaudioManager() {
-    // Shutdown should be called explicitly
+    Shutdown();
 }
 
 bool MiniaudioManager::Init() {
@@ -152,12 +352,15 @@ bool MiniaudioManager::Init() {
 bool MiniaudioManager::Init(EngineInitializer initialize_engine) {
     m_engine = std::make_unique<ma_engine>();
     ma_engine_config capture_config = ma_engine_config_init();
+    capture_config.channels = 2;
+    capture_config.sampleRate = kSampleRate;
+    capture_config.periodSizeInFrames = kPeriodFrames;
     const bool capture = Filesystem::capture_content_paths().active();
     if (capture) {
         m_captureVfs = CaptureAudioCallbacks();
         capture_config.pResourceManagerVFS = &m_captureVfs;
     }
-    ma_result result = initialize_engine(capture ? &capture_config : nullptr, m_engine.get());
+    ma_result result = initialize_engine(&capture_config, m_engine.get());
     if (result != MA_SUCCESS) {
         LUMINUMBRA_CORE_ERROR("Failed to initialize miniaudio engine.");
         m_engine = nullptr;
@@ -235,19 +438,24 @@ void MiniaudioManager::Update() {
     }
 
     for (auto it = m_activeSounds.begin(); it != m_activeSounds.end();) {
-        if (!ma_sound_is_playing(it->second.get())) {
+        const auto voice = m_spatialVoices.find(it->first);
+        // A virtual loop can return. An out-ranked transient must never play late.
+        const bool dropped = voice != m_spatialVoices.end() && !voice->second->rendered &&
+                             !ma_sound_is_looping(it->second.get());
+        if (dropped || !ma_sound_is_playing(it->second.get()) ||
+            ma_sound_at_end(it->second.get())) {
             // Remove from spatial clustering system
-            if (m_spatial_clustering_enabled && m_spatial_cluster) {
-                m_spatial_cluster->RemoveAudioSource(it->first);
-            }
+            m_spatial_cluster->RemoveAudioSource(it->first);
 
-            m_soundBaseVolume.erase(it->first); // drop the occlusion base
+            RemoveSpatialVoice(it->first);
             ma_sound_uninit(it->second.get());
             it = m_activeSounds.erase(it);
         } else {
             ++it;
         }
     }
+
+    SelectSpatialVoices();
 
     //  read-back: make the occlusion the spatial cluster computed AUDIBLE.
     // For every active 3D voice we captured a base volume for, ask the cluster how
@@ -259,20 +467,21 @@ void MiniaudioManager::Update() {
     // node already carries the user SFX gain and miniaudio's spatializer already
     // applies the distance falloff, so passing 1 here avoids double-applying them.
     // occlusion 0 => volume == base => byte-identical to the pre- mix.
-    if (m_spatial_clustering_enabled && m_spatial_cluster && !m_soundBaseVolume.empty()) {
+    if (m_spatial_clustering_enabled && m_spatial_cluster && !m_spatialVoices.empty()) {
         const ma_vec3f ma_listener = ma_engine_listener_get_position(m_engine.get(), 0);
         const glm::vec3 listener_pos(ma_listener.x, ma_listener.y, ma_listener.z);
-        for (const auto& [handle, base] : m_soundBaseVolume) {
-            auto sit = m_activeSounds.find(handle);
-            if (sit == m_activeSounds.end())
-                continue; // reaped/stopped this frame
-            const ma_vec3f ma_src = ma_sound_get_position(sit->second.get());
+        for (const auto& [handle, voice] : m_spatialVoices) {
+            if (!voice->rendered)
+                continue;
+            const auto base = voice->base;
+            auto* sound = voice->delay.sound;
+            const ma_vec3f ma_src = ma_sound_get_position(sound);
             const glm::vec3 source_pos(ma_src.x, ma_src.y, ma_src.z);
             const float occlusion = m_spatial_cluster->QueryOcclusion(source_pos, listener_pos);
             const float volume = ComputeFinalVolume(base, 1.0f, 1.0f, occlusion);
             // Skip redundant identical writes (the common occlusion==0 steady state).
-            if (ma_sound_get_volume(sit->second.get()) != volume) {
-                ma_sound_set_volume(sit->second.get(), volume);
+            if (ma_sound_get_volume(sound) != volume) {
+                ma_sound_set_volume(sound, volume);
             }
         }
     }
@@ -280,7 +489,7 @@ void MiniaudioManager::Update() {
     // A scheduled voice may not yet be playing. Reap only at the end.
     std::erase_if(m_propSounds, [](const auto& voice) { return ma_sound_at_end(&voice->sound); });
 
-    // Reap fire-and-forget one-shots (PlayOneShot / PlayOneShot2D) that have finished
+    // Reap fire-and-forget 2D one-shots that have finished
     // playing. An Events-bus voice ending releases the sidechain duck (ref-counted).
     for (auto it = m_oneShotSounds.begin(); it != m_oneShotSounds.end();) {
         if (!ma_sound_is_playing(it->sound.get())) {
@@ -414,7 +623,10 @@ void MiniaudioManager::Shutdown() {
             ma_sound_uninit(m_currentMusic.get());
             m_currentMusic.reset();
         }
+        m_partSites.clear();
+        m_spatialVoices.clear();
         for (auto& [handle, sound_ptr] : m_activeSounds) {
+            m_spatial_cluster->RemoveAudioSource(handle);
             ma_sound_uninit(sound_ptr.get());
         }
         m_activeSounds.clear();
@@ -422,9 +634,6 @@ void MiniaudioManager::Shutdown() {
             ma_sound_uninit(voice.sound.get());
         }
         m_oneShotSounds.clear();
-        for (auto& [id, sound_ptr] : m_ambientSounds) {
-            ma_sound_uninit(sound_ptr.get());
-        }
         m_ambientSounds.clear();
         if (m_windSound) {
             ma_sound_uninit(m_windSound.get());
@@ -443,10 +652,7 @@ void MiniaudioManager::Shutdown() {
         uninit_group(m_sfxGroup);
         // the reverb-proxy delay node dies AFTER the groups (its only
         // input was the ambient group, already detached above), BEFORE the engine.
-        if (m_reverbNodeInitialized) {
-            ma_delay_node_uninit(&m_reverbNode, nullptr);
-            m_reverbNodeInitialized = false;
-        }
+        m_reverbNode.reset();
         m_ducker.Reset();
         ma_engine_uninit(m_engine.get());
         m_engine = nullptr;
@@ -529,78 +735,142 @@ void MiniaudioManager::SetListenerTransform(const glm::vec3& position,
     ma_engine_listener_set_position(m_engine.get(), 0, position.x, position.y, position.z);
     ma_engine_listener_set_direction(m_engine.get(), 0, forward.x, forward.y, forward.z);
     ma_engine_listener_set_world_up(m_engine.get(), 0, up.x, up.y, up.z);
+    SelectSpatialVoices();
 }
 
 bool MiniaudioManager::PlayEvent(const AudioEventID& eventID, AudioEventHandle& outHandle) {
+    return StartVoice(eventID, outHandle, {}, BusId::Sfx);
+}
+
+AudioEventHandle MiniaudioManager::PlayPart(const App::PartSound& binding,
+                                            std::uint64_t site,
+                                            std::size_t lod,
+                                            const glm::vec3& position,
+                                            float wetness) {
+    if (!m_engine || binding.soundId.empty() || lod >= binding.lodCount || !std::isfinite(wetness))
+        return {};
+    const auto* def = GetEventDefinition(binding.event);
+    if (!def || def->is_2d)
+        return {};
+
+    // Water damps foliage more than hard contacts. Optical roughness is not
+    // an input. Always rebase on the bank so successive samples don't compound.
+    const bool rustle = binding.acousticClass == App::AcousticClass::Rustle;
+    const float gain =
+        def->volume * (1.0f - (rustle ? 0.6f : 0.2f) * std::clamp(wetness, 0.0f, 1.0f));
+    if (const auto live = m_partSites.find(site); live != m_partSites.end()) {
+        const auto handle = live->second;
+        const auto& voice = *m_spatialVoices.at(handle);
+        if (voice.soundId != binding.soundId || voice.event != binding.event ||
+            rustle != (voice.bus == BusId::Ambient))
+            return {};
+        const auto pos = ma_sound_get_position(voice.delay.sound);
+        if (position != glm::vec3(pos.x, pos.y, pos.z))
+            SetEventPosition(handle, position);
+        if (gain != voice.base)
+            SetEventVolume(handle, gain);
+        return handle;
+    }
+    AudioEventHandle handle{};
+    StartVoice(binding.event,
+               handle,
+               position,
+               rustle ? BusId::Ambient : BusId::Sfx,
+               0.0f,
+               &binding,
+               site,
+               gain);
+    return handle;
+}
+
+bool MiniaudioManager::StartVoice(const AudioEventID& eventID,
+                                  AudioEventHandle& outHandle,
+                                  const glm::vec3& position,
+                                  BusId bus,
+                                  float radius,
+                                  const App::PartSound* part,
+                                  std::uint64_t site,
+                                  float gain) {
     if (!m_engine)
         return false;
-    const AudioEventDefinition* def = GetEventDefinition(eventID);
-    if (!def || def->files.empty())
+    const auto* def = GetEventDefinition(eventID);
+    if (!def || def->files.empty() || (!def->is_2d && m_spatialVoices.size() >= kLogicalLimit))
         return false;
 
     auto sound = std::make_unique<ma_sound>();
-
     std::uniform_int_distribution<std::size_t> dist(0, def->files.size() - 1);
-    const std::string& rel_path = def->files[dist(m_rng)];
-    const std::string full_path = m_rootPath + rel_path;
-
-    uint32_t flags = MA_SOUND_FLAG_DECODE;
-    if (def->is_2d)
-        flags |= MA_SOUND_FLAG_NO_SPATIALIZATION;
-
-    // Handle-based events are gameplay SFX: attach to the sfx bus.
-    if (InitSoundFromFile(
-            m_engine.get(), full_path.c_str(), flags, GroupFor(BusId::Sfx), nullptr, sound.get()) !=
-        MA_SUCCESS) {
+    const bool bed = radius > 0.0f;
+    const auto index = bed ? 0u : dist(m_rng);
+    const auto path = m_rootPath + def->files[index];
+    // Leave spatial voices disconnected until position, gain and priority are ready.
+    const ma_uint32 flags =
+        MA_SOUND_FLAG_DECODE |
+        (def->is_2d ? MA_SOUND_FLAG_NO_SPATIALIZATION : MA_SOUND_FLAG_NO_DEFAULT_ATTACHMENT);
+    const auto result = InitSoundFromFile(m_engine.get(),
+                                          path.c_str(),
+                                          flags,
+                                          def->is_2d ? GroupFor(bus) : nullptr,
+                                          nullptr,
+                                          sound.get());
+    if (result != MA_SUCCESS) {
+        if (bed) {
+            LUMINUMBRA_CORE_WARN("PlayAmbientLoop: failed to load '{}' (ma_result {})",
+                                 path,
+                                 static_cast<int>(result));
+        }
         return false;
     }
 
-    // Apply the volume and looping properties
-    ma_sound_set_volume(sound.get(), def->volume);
-    ma_sound_set_looping(sound.get(), def->is_looping);
-
-    // 3D Audio enhancements
+    ma_sound_set_volume(sound.get(), part ? gain : def->volume);
+    ma_sound_set_looping(sound.get(),
+                         bed || (part && part->acousticClass == App::AcousticClass::Rustle) ||
+                             def->is_looping);
+    if (bed)
+        ma_sound_set_volume(sound.get(), def->volume * m_currentEnvironment.ambient_volume);
+    else if (!part)
+        ApplyEnvironmentalEffects(sound.get());
+    if (!bed && def->pitch_variation > 0.0f) {
+        std::uniform_real_distribution<float> pitch(-def->pitch_variation, def->pitch_variation);
+        ma_sound_set_pitch(sound.get(), 1.0f + pitch(m_rng));
+    }
     if (!def->is_2d) {
-        ma_sound_set_min_distance(sound.get(), def->min_distance);
-        ma_sound_set_max_distance(sound.get(), def->max_distance);
+        const float near_distance = bed ? radius * 0.3f : def->min_distance;
+        const float far_distance = bed ? radius : def->max_distance;
+        ma_sound_set_position(sound.get(), position.x, position.y, position.z);
+        ma_sound_set_min_distance(sound.get(), near_distance);
+        ma_sound_set_max_distance(sound.get(), far_distance);
         ma_sound_set_rolloff(sound.get(), def->rolloff_factor);
         ma_sound_set_doppler_factor(sound.get(), def->doppler_factor);
+        if (def->attenuation_model == "linear")
+            ma_sound_set_attenuation_model(sound.get(), ma_attenuation_model_linear);
+
+        auto voice = std::make_unique<SpatialVoice>();
+        if (!voice->Init(m_engine.get(), sound.get())) {
+            voice.reset();
+            ma_sound_uninit(sound.get());
+            return false;
+        }
+        voice->bus = bus;
+        voice->target = GroupFor(bus);
+        if (!voice->target)
+            voice->target = ma_engine_get_endpoint(m_engine.get());
+        voice->base = ma_sound_get_volume(sound.get());
+        voice->id = part ? site : m_nextHandle;
+        voice->event = eventID;
+        if (part) {
+            voice->soundId = part->soundId;
+            m_partSites.emplace(site, m_nextHandle);
+        }
+        voice->handle = m_nextHandle;
+        voice->cue = bus == BusId::Events || eventID.starts_with("footstep_") ||
+                     eventID.starts_with("warning_") ||
+                     (part && part->acousticClass == App::AcousticClass::Contact);
+        m_spatialVoices.emplace(m_nextHandle, std::move(voice));
     }
-
-    // Apply pitch variation for realism
-    if (def->pitch_variation > 0.0f) {
-        std::uniform_real_distribution<float> pitch_dist(-def->pitch_variation,
-                                                         def->pitch_variation);
-        float pitch = 1.0f + pitch_dist(m_rng);
-        ma_sound_set_pitch(sound.get(), pitch);
-    }
-
-    // Apply environmental effects
-    ApplyEnvironmentalEffects(sound.get());
-
     ma_sound_start(sound.get());
-
     outHandle = m_nextHandle++;
     m_activeSounds[outHandle] = std::move(sound);
-
-    // Add to spatial clustering system if it's a 3D sound
-    if (m_spatial_clustering_enabled && m_spatial_cluster && !def->is_2d) {
-        // Default position at origin since this PlayEvent doesn't take a position parameter
-        // Position will be set later via SetEventPosition
-        glm::vec3 default_position(0.0f);
-        m_spatial_cluster->AddAudioSource(
-            outHandle, default_position, def->volume, def->min_distance, def->max_distance);
-    }
-
-    // remember the authored (post env-mult) volume for 3D voices so
-    // Update's occlusion read-back can re-derive their live volume without
-    // compounding. Tracked independently of m_spatial_clustering_enabled so the
-    // base survives a later EnableSpatialClustering(true). 2D voices are never
-    // occluded and are intentionally not tracked.
-    if (!def->is_2d) {
-        m_soundBaseVolume[outHandle] = ma_sound_get_volume(m_activeSounds[outHandle].get());
-    }
-
+    SelectSpatialVoices();
     return true;
 }
 
@@ -642,55 +912,11 @@ bool MiniaudioManager::PlayOneShot2D(const AudioEventID& eventID, BusId bus, flo
 bool MiniaudioManager::PlayOneShot(const AudioEventID& eventID,
                                    const glm::vec3& position,
                                    BusId bus) {
-    if (!m_engine)
-        return false;
-    const AudioEventDefinition* def = GetEventDefinition(eventID);
-    if (!def || def->files.empty())
-        return false;
-
-    std::uniform_int_distribution<std::size_t> dist(0, def->files.size() - 1);
-    const std::string& rel_path = def->files[dist(m_rng)];
-    const std::string full_path = m_rootPath + rel_path;
-
-    auto sound = std::make_unique<ma_sound>();
-    uint32_t flags = MA_SOUND_FLAG_DECODE;
-
-    // spatial one-shots attach to their routed bus group
-    // (default sfx; Events voices sidechain-duck the ambient bus).
-    if (InitSoundFromFile(
-            m_engine.get(), full_path.c_str(), flags, GroupFor(bus), nullptr, sound.get()) !=
-        MA_SUCCESS) {
-        return false;
-    }
-
-    // Set position and 3D properties
-    ma_sound_set_position(sound.get(), position.x, position.y, position.z);
-    ma_sound_set_volume(sound.get(), def->volume);
-    ma_sound_set_min_distance(sound.get(), def->min_distance);
-    ma_sound_set_max_distance(sound.get(), def->max_distance);
-    ma_sound_set_rolloff(sound.get(), def->rolloff_factor);
-    ma_sound_set_doppler_factor(sound.get(), def->doppler_factor);
-
-    // Apply pitch variation
-    if (def->pitch_variation > 0.0f) {
-        std::uniform_real_distribution<float> pitch_dist(-def->pitch_variation,
-                                                         def->pitch_variation);
-        float pitch = 1.0f + pitch_dist(m_rng);
-        ma_sound_set_pitch(sound.get(), pitch);
-    }
-
-    ApplyEnvironmentalEffects(sound.get());
-    ma_sound_start(sound.get());
-
-    if (bus == BusId::Events) {
-        m_ducker.OnEventStart(); // released when Update() reaps the finished voice
-    }
-
-    // Keep the node alive until it finishes (the mixing thread is still reading it). Update
-    // reaps stopped one-shots. Parking it here instead of a local unique_ptr fixes a
-    // use-after-free: returning would have freed the ma_sound mid-playback.
-    m_oneShotSounds.push_back(OneShotVoice{std::move(sound), bus});
-    return true;
+    const auto* def = GetEventDefinition(eventID);
+    if (def && def->is_2d)
+        return PlayOneShot2D(eventID, bus, def->volume);
+    AudioEventHandle handle{};
+    return StartVoice(eventID, handle, position, bus);
 }
 
 // --- MODIFIED FUNCTION ---
@@ -747,14 +973,13 @@ bool MiniaudioManager::StopEvent(AudioEventHandle handle, bool immediate) {
     auto it = m_activeSounds.find(handle);
     if (it != m_activeSounds.end()) {
         ma_sound_stop(it->second.get());
-        if (m_spatial_clustering_enabled && m_spatial_cluster) {
-            m_spatial_cluster->RemoveAudioSource(handle);
-        }
+        m_spatial_cluster->RemoveAudioSource(handle);
         if (immediate) {
+            RemoveSpatialVoice(handle);
             ma_sound_uninit(it->second.get());
             m_activeSounds.erase(it);
-            m_soundBaseVolume.erase(handle); // drop the occlusion base
         }
+        SelectSpatialVoices();
         return true;
     }
     return false;
@@ -769,6 +994,7 @@ bool MiniaudioManager::SetEventPosition(AudioEventHandle handle, const glm::vec3
         if (m_spatial_clustering_enabled && m_spatial_cluster) {
             m_spatial_cluster->UpdateSourcePosition(handle, position);
         }
+        SelectSpatialVoices();
 
         return true;
     }
@@ -852,9 +1078,10 @@ bool MiniaudioManager::SetEventVolume(AudioEventHandle handle, float volume) {
         // rebase the occlusion read-back on the caller's new volume (only
         // for tracked 3D voices) so Update re-occludes THIS value next frame
         // instead of clobbering it back to the old base.
-        auto bit = m_soundBaseVolume.find(handle);
-        if (bit != m_soundBaseVolume.end())
-            bit->second = volume;
+        auto bit = m_spatialVoices.find(handle);
+        if (bit != m_spatialVoices.end())
+            bit->second->base = volume;
+        SelectSpatialVoices();
 
         return true;
     }
@@ -876,9 +1103,10 @@ bool MiniaudioManager::SetEventParameter(AudioEventHandle handle,
         }
         // rebase the occlusion read-back on the caller's new volume so
         // Update re-occludes it rather than clobbering it (tracked 3D voices only).
-        auto bit = m_soundBaseVolume.find(handle);
-        if (bit != m_soundBaseVolume.end())
-            bit->second = value;
+        auto bit = m_spatialVoices.find(handle);
+        if (bit != m_spatialVoices.end())
+            bit->second->base = value;
+        SelectSpatialVoices();
         return true;
     }
 
@@ -968,112 +1196,40 @@ void MiniaudioManager::UpdateAudioOcclusion(AudioEventHandle handle, float occlu
 }
 
 void MiniaudioManager::SetGlobalReverb(float wet, float dry, float decay) {
-    // the biome/weather reverb is REAL now. miniaudio
-    // 0.11.22 (vendor FetchContent pin) has no built-in reverb DSP, so this is
-    // an HONEST PROXY: one feedback delay line (ma_delay_node) spliced between
-    // the ambient bus group and its parent. A short slap-back with feedback
-    // reads as early reflections + tail — convincing for canyon/cave/wet-air
-    // ambience, but NOT a true diffuse reverb (no allpass diffusion, and the
-    // delay TIME is fixed at init because ma_delay allocates its buffer then).
-    // wet/dry drive the node's mix; decay (pseudo-RT60 seconds from biomes.json
-    // / the weather shift) maps to a stability-capped feedback gain via the
-    // pure model (AudioModel::ReverbProxyFromParams — unit-tested CPU-only).
-    if (m_engine && !m_reverbNodeInitialized && m_ambientGroup) {
-        const ma_uint32 channels = ma_engine_get_channels(m_engine.get());
-        const ma_uint32 sampleRate = ma_engine_get_sample_rate(m_engine.get());
-        const ma_uint32 delayFrames = static_cast<ma_uint32>(
-            (AudioModel::kReverbProxyDelayMs / 1000.0f) * static_cast<float>(sampleRate));
-        ma_delay_node_config cfg = ma_delay_node_config_init(
-            channels, sampleRate, delayFrames > 0 ? delayFrames : 1, 0.0f);
-        if (ma_delay_node_init(
-                ma_engine_get_node_graph(m_engine.get()), &cfg, nullptr, &m_reverbNode) ==
-            MA_SUCCESS) {
-            // Park the mix at the incoming params BEFORE the node goes live in
-            // the graph (no one-buffer blip of the config defaults).
-            const AudioModel::ReverbProxyParams first =
-                AudioModel::ReverbProxyFromParams(wet, dry, decay);
-            ma_delay_node_set_wet(&m_reverbNode, first.wet);
-            ma_delay_node_set_dry(&m_reverbNode, first.dry);
-            ma_delay_node_set_decay(&m_reverbNode, first.feedback);
-            // Splice: ambient group -> reverb node -> the group's former parent
-            // (sfx group, or the endpoint if sfx failed to init). ONE attach, so
-            // the /10 ambient gain + sidechain duck upstream of the
-            // splice keep working unchanged.
-            ma_node* downstream = m_sfxGroup ? reinterpret_cast<ma_node*>(m_sfxGroup.get())
-                                             : ma_engine_get_endpoint(m_engine.get());
-            ma_node_attach_output_bus(&m_reverbNode, 0, downstream, 0);
-            ma_node_attach_output_bus(m_ambientGroup.get(), 0, &m_reverbNode, 0);
-            m_reverbNodeInitialized = true;
-            LUMINUMBRA_CORE_INFO(
-                "Global reverb proxy online: delay node {} ms spliced onto the ambient bus",
-                AudioModel::kReverbProxyDelayMs);
-        } else {
-            LUMINUMBRA_CORE_WARN(
-                "Global reverb proxy: ma_delay_node_init failed; reverb params log-only.");
-        }
+    if (!m_engine || !m_ambientGroup)
+        return;
+    const auto params = AudioModel::ReverbProxyFromParams(wet, dry, decay);
+    if (m_reverbNode) {
+        m_reverbNode->Set(params);
+        return;
     }
-    if (m_reverbNodeInitialized) {
-        const AudioModel::ReverbProxyParams p = AudioModel::ReverbProxyFromParams(wet, dry, decay);
-        ma_delay_node_set_wet(&m_reverbNode, p.wet);
-        ma_delay_node_set_dry(&m_reverbNode, p.dry);
-        ma_delay_node_set_decay(&m_reverbNode, p.feedback);
-    }
-    LUMINUMBRA_CORE_INFO("Global reverb set - Wet: {}, Dry: {}, Decay: {}{}",
-                         wet,
-                         dry,
-                         decay,
-                         m_reverbNodeInitialized ? "" : " (proxy offline: log-only)");
+
+    auto room = std::make_unique<ReverbNode>();
+    if (!InitStereoNode(m_engine.get(), *room))
+        return;
+    room->hooks = &m_engine->allocationCallbacks;
+    room->Set(params);
+    // Keep user gain and ducking upstream of the room response.
+    ma_node* downstream = m_sfxGroup ? static_cast<ma_node*>(m_sfxGroup.get())
+                                     : ma_engine_get_endpoint(m_engine.get());
+    if (ma_node_attach_output_bus(&room->node, 0, downstream, 0) == MA_SUCCESS &&
+        ma_node_attach_output_bus(m_ambientGroup.get(), 0, &room->node, 0) == MA_SUCCESS)
+        m_reverbNode = std::move(room);
 }
 
 void MiniaudioManager::PlayAmbientLoop(const AudioEventID& eventID,
                                        const glm::vec3& position,
                                        float radius) {
-    if (!m_engine)
-        return;
-
-    // Stop existing ambient if playing
     StopAmbientLoop(eventID);
-
-    const AudioEventDefinition* def = GetEventDefinition(eventID);
-    if (!def || def->files.empty())
-        return;
-
-    auto sound = std::make_unique<ma_sound>();
-    const std::string full_path = m_rootPath + def->files[0];
-
-    // Decode the (short) loop fully into memory instead of streaming: ogg streaming can fail
-    // silently, and a pre-decoded buffer loops seamlessly. Log failure so a missing/!decodable
-    // ambient file is diagnosable rather than silent. Ambient beds attach to the
-    // ambient bus (child of sfx): user.audio_sfx scales them, events sidechain-duck them.
-    const ma_result amb_rc = InitSoundFromFile(m_engine.get(),
-                                               full_path.c_str(),
-                                               MA_SOUND_FLAG_DECODE,
-                                               GroupFor(BusId::Ambient),
-                                               nullptr,
-                                               sound.get());
-    if (amb_rc != MA_SUCCESS) {
-        LUMINUMBRA_CORE_WARN("PlayAmbientLoop: failed to load '{}' (ma_result {})",
-                             full_path,
-                             static_cast<int>(amb_rc));
-    }
-    if (amb_rc == MA_SUCCESS) {
-        ma_sound_set_position(sound.get(), position.x, position.y, position.z);
-        ma_sound_set_volume(sound.get(), def->volume * m_currentEnvironment.ambient_volume);
-        ma_sound_set_looping(sound.get(), true);
-        ma_sound_set_min_distance(sound.get(), radius * 0.3f);
-        ma_sound_set_max_distance(sound.get(), radius);
-        ma_sound_start(sound.get());
-
-        m_ambientSounds[eventID] = std::move(sound);
-        LUMINUMBRA_CORE_INFO("Started ambient loop: {}", eventID);
-    }
+    AudioEventHandle handle{};
+    if (radius > 0 && StartVoice(eventID, handle, position, BusId::Ambient, radius))
+        m_ambientSounds.emplace(eventID, handle);
 }
 
 void MiniaudioManager::StopAmbientLoop(const AudioEventID& eventID) {
     auto it = m_ambientSounds.find(eventID);
     if (it != m_ambientSounds.end()) {
-        ma_sound_stop(it->second.get());
-        ma_sound_uninit(it->second.get());
+        StopEvent(it->second);
         m_ambientSounds.erase(it);
     }
 }
@@ -1086,7 +1242,7 @@ void MiniaudioManager::SetAmbientVolume(const AudioEventID& eventID, float scale
     const float base = (dit != m_eventDefinitions.end()) ? dit->second.volume : 1.0f;
     if (scale < 0.0f)
         scale = 0.0f;
-    ma_sound_set_volume(it->second.get(), base * scale * m_currentEnvironment.ambient_volume);
+    SetEventVolume(it->second, base * scale * m_currentEnvironment.ambient_volume);
 }
 
 void MiniaudioManager::ApplyEnvironmentalEffects(ma_sound* sound) {

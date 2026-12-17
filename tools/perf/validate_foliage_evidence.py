@@ -215,7 +215,7 @@ def validate(root: Path):
             require(va[3] == vb[3] == int(tip), 'vertex identity/height class')
             yaw = facing + (1.5707963 if j >= 6 else 0)
             side = -1 if j % 6 in (0, 2, 5) else 1
-            expected = [x + math.cos(yaw)*side*half_width, y + (height if tip else -.06),
+            expected = [x + math.cos(yaw)*side*half_width, y + (height if tip else 0),
                         z + math.sin(yaw)*side*half_width]
             require(math.dist(va[:3], expected) <= .0001, 'calm vertices do not belong to selected actual instances')
             for vertex in (va, vb):

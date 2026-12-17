@@ -65,7 +65,7 @@ def fixture(root):
                 tip=j%6 in (2,4,5); side=-1 if j%6 in (0,2,5) else 1
                 angle=1.5707963 if j>=6 else 0
                 world=[20+math.cos(angle)*side*.035 + (.05 if i and tip and blade!=63 else 0),
-                       10+(height if tip else -.06),math.sin(angle)*side*.035]
+                       10+(height if tip else 0),math.sin(angle)*side*.035]
                 clip=[sum(vp[col*4+row]*(*world,1)[col] for col in range(4)) for row in range(4)]
                 outputs.append(world+[int(tip)]+clip)
         vertices.append({'phase':i+1,'source_frame':capture,'available_frame':capture+1,'generation':gen,
@@ -155,6 +155,13 @@ class EvidenceTests(unittest.TestCase):
     def test_raw_geometry_vertex_join(self):
         def mutate(r): r['rendered_motion']['phases'][0]['vertices'][0][0]+=1
         with self.assertRaisesRegex(Refusal,'actual instances'):self.check(mutate)
+
+    def test_buried_root_refused(self):
+        def sink(report):
+            for phase in report['rendered_motion']['phases']:
+                phase['vertices'][0][1] -= .06
+        with self.assertRaisesRegex(Refusal, 'actual instances'):
+            self.check(sink)
 
     def test_actual_image_frame_join(self):
         def mutate(r):r['rendered_motion']['phases'][1]['source_frame']+=1

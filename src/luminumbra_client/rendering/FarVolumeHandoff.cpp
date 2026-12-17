@@ -1,6 +1,7 @@
 #include "FarVolumeHandoff.h"
 #include "FarWorldDiagnostics.h"
 #include "core/JobSystem.h"
+#include "core/Log.h"
 #include "luminumbra_client/rendering/FarVolumeBuildQueue.h"
 #include "luminumbra_client/rendering/FarVolumeResidency.h"
 #include "luminumbra_client/rendering/FarVolumeUpload.h"
@@ -106,6 +107,74 @@ std::uint64_t UploadBytes(const FarVolumeQueueCompletion& completion) {
     const auto& mesh = completion.mesh();
     return mesh.vertices.size() * sizeof(FarTileVertex) +
            mesh.indices.size() * sizeof(std::uint32_t);
+}
+const char* BuildFailureName(const FarVolumeQueueCompletion& completion) {
+    switch (completion.status()) {
+        case FarVolumeBuildStatus::DispatchRejected:
+            return "DispatchRejected";
+        case FarVolumeBuildStatus::Cancelled:
+            return "Cancelled";
+        case FarVolumeBuildStatus::CompileRefused: {
+            const auto& failure = completion.compilation_failure();
+            if (failure.code == World::FarVolumeFacadeError::HeightLimit)
+                return "HeightLimit";
+            if (failure.code == World::FarVolumeFacadeError::DensityLimit)
+                return "DensityLimit";
+            if (failure.generation == World::FarVolumeBuildError::WorkLimit)
+                return "CandidateBrickLimit";
+            if (failure.generation == World::FarVolumeBuildError::SurfaceLimit)
+                return "SurfaceBrickLimit";
+            switch (failure.mesh) {
+                case World::FarVolumeMeshError::VertexLimit:
+                    return "VertexLimit";
+                case World::FarVolumeMeshError::IndexLimit:
+                    return "IndexLimit";
+                case World::FarVolumeMeshError::CellLimit:
+                    return "CellLimit";
+                case World::FarVolumeMeshError::SampleLimit:
+                    return "SampleLimit";
+                case World::FarVolumeMeshError::AllocationFailure:
+                    return "MeshAllocation";
+                default:
+                    return "CompileRefused";
+            }
+        }
+        case FarVolumeBuildStatus::ConvertRefused:
+            return completion.conversion_failure() == FarVolumeRenderError::ByteLimit
+                       ? "ConversionByteLimit"
+                       : "ConvertRefused";
+        case FarVolumeBuildStatus::WaterRefused:
+            switch (completion.water_failure()) {
+                case FarWorldWaterError::ByteLimit:
+                    return "WaterByteLimit";
+                case FarWorldWaterError::WorkLimit:
+                    return "WaterWorkLimit";
+                case FarWorldWaterError::SpanRefused:
+                    return "WaterSpanRefused";
+                default:
+                    return "WaterRefused";
+            }
+        default:
+            return "BuildFailed";
+    }
+}
+const char* UploadFailureName(FarVolumeUploadError error) {
+    switch (error) {
+        case FarVolumeUploadError::AdmissionRefused:
+            return "UploadAdmission";
+        case FarVolumeUploadError::ByteLimit:
+            return "UploadByteLimit";
+        case FarVolumeUploadError::BackendFailure:
+            return "BackendFailure";
+        case FarVolumeUploadError::Stale:
+            return "StaleUpload";
+        case FarVolumeUploadError::InvalidIntent:
+            return "InvalidIntent";
+        case FarVolumeUploadError::InvalidBinding:
+            return "InvalidBinding";
+        default:
+            return "UploadNotReady";
+    }
 }
 World::FarVolumeMemoryLease AdmitControl(World::FarVolumeTierMemory& memory) {
     World::FarVolumeMemoryLease control(*memory.Pool(World::kFarTierCount));
@@ -941,7 +1010,7 @@ FarHandoffAdmissionPump FarVolumeHandoff::PumpAdmission(std::uint64_t budget) {
     };
     if (const auto refusal = check_current(); refusal != FarWorldRefusal::None)
         return refuse(refusal);
-    while (result.work < budget && pending.tile < pending.count) {
+    while (result.work < budget && pending.tile < pending.count && !pending.limits.ShouldYield()) {
         if (const auto refusal = check_current(); refusal != FarWorldRefusal::None)
             return refuse(refusal);
         if (pending.sampling && !pending.sampling->CheckDeadline()) {
@@ -1164,6 +1233,7 @@ bool FarVolumeHandoff::CommitTarget(const Admission& pending) {
         }
         if (!same || entry->eligibility == FarVolumeEligibility::RequestRejected) {
             entry->eligibility = FarVolumeEligibility::Wanted;
+            entry->retried = false;
             entry->build_failure.reset();
             entry->upload_failure.reset();
         }
@@ -1188,18 +1258,88 @@ bool FarVolumeHandoff::CommitTarget(const Admission& pending) {
     numeric_ = manifest.numeric;
     return true;
 }
-void FarVolumeHandoff::Reject(Entry& entry, FarVolumeFrameResult& result) {
-    if (!entry.key)
-        throw std::logic_error("Far-volume handoff missing key");
-    auto& tier = tiers_[entry.key->tier - 1];
-    if (!tier)
-        throw std::logic_error("Far-volume handoff missing tier");
-    tier->queue.Forget(*entry.key);
+struct FarVolumeHandoff::Rejection {
+    const char* reason;
+    bool transient = false;
+    std::uint64_t requested_bytes = 0;
+    std::optional<std::uint64_t> used_bytes = std::nullopt;
+    std::uint64_t upload_limit = 0;
+    const FarVolumeQueueCompletion* build = nullptr;
+};
+
+void FarVolumeHandoff::Reject(Entry& entry,
+                              FarVolumeFrameResult& result,
+                              const Rejection& failure) {
+    if (!entry.key || !entry.target)
+        throw std::logic_error("Far-volume handoff missing request");
+    const auto key = *entry.key;
+    const auto& span = entry.target->wanted.intent.extra_span;
+    auto& tier = GetTier(key.tier - 1);
+    const auto* pool = memory_.Pool(key.tier);
+    const auto& limits = tier.queue.Limits();
+    const auto& compile = limits.compilation;
+    const auto* build = failure.build;
+    const auto details = build ? build->compilation_failure() : World::FarVolumeFacadeFailure{};
+    const bool retry = failure.transient && !entry.retried;
+    // Emit once when collecting the failed attempt, never while observing a
+    // latched failure. The worker's allocation snapshot precedes scratch cleanup.
+    LUMINUMBRA_CORE_WARN(
+        "Far ladder request rejected tier={} key=[{},{},{}] serial={} requested_span=[{},{}] "
+        "resolved_span=[{},{}) reason={} attempt={} requested_bytes={} used_bytes={} "
+        "limit_bytes={} peak_bytes={} "
+        "upload_limit={} build={} facade={} generation={} mesh={} conversion={} water={} upload={} "
+        "heights={}/{} densities={}/{} max_candidate_bricks={} max_surface_bricks={} max_cells={} "
+        "max_samples={} "
+        "max_vertices={} max_indices={} max_converted_bytes={} descriptors={} retry={}",
+        key.tier,
+        key.tier,
+        key.tx,
+        key.tz,
+        state_.target_serial,
+        span ? span->min_y : static_cast<float>(entry.resolved.span.min_y),
+        span ? span->max_y : static_cast<float>(entry.resolved.span.max_y - 1),
+        entry.resolved.span.min_y,
+        entry.resolved.span.max_y,
+        failure.reason,
+        entry.retried ? 2 : 1,
+        failure.requested_bytes,
+        failure.used_bytes.value_or(pool->used()),
+        pool->limit(),
+        pool->peak(),
+        failure.upload_limit,
+        build ? BuildFailureName(*build) : "None",
+        static_cast<int>(details.code),
+        static_cast<int>(details.generation),
+        static_cast<int>(details.mesh),
+        build ? static_cast<int>(build->conversion_failure()) : 0,
+        build ? static_cast<int>(build->water_failure()) : 0,
+        entry.upload_failure ? static_cast<int>(*entry.upload_failure) : -1,
+        details.work.height_samples,
+        compile.authority.max_height_samples,
+        details.work.density_samples,
+        compile.authority.max_density_samples,
+        compile.generation.max_candidate_bricks,
+        compile.generation.max_surface_bricks,
+        compile.mesh.max_cells,
+        compile.mesh.max_sample_evaluations,
+        compile.mesh.max_vertices,
+        compile.mesh.max_indices,
+        limits.max_converted_bytes,
+        limits.descriptor_slots,
+        retry);
+    tier.queue.Forget(key);
     entry.completion.reset();
-    entry.eligibility = FarVolumeEligibility::RequestRejected;
     ++result.rejected;
-    ++result.tiers[entry.key->tier - 1].rejected;
-    result.horizon_refused |= entry.key->tier == World::kFarTierCount;
+    ++result.tiers[key.tier - 1].rejected;
+    if (retry) {
+        entry.retried = true;
+        entry.eligibility = FarVolumeEligibility::Wanted;
+        entry.build_failure.reset();
+        entry.upload_failure.reset();
+    } else {
+        entry.eligibility = FarVolumeEligibility::RequestRejected;
+        result.horizon_refused |= key.tier == World::kFarTierCount;
+    }
 }
 FarVolumeFrameResult FarVolumeHandoff::AdvanceFrame(double x,
                                                     double z,
@@ -1227,6 +1367,9 @@ FarVolumeFrameResult FarVolumeHandoff::AdvanceFrame(double x,
             // Within-tier ordering priority; nearest distance when the camera is stationary.
             entry.distance = World::FarTilePriorityDistance(
                 entry.target->wanted.identity.key, x, z, limits.motion);
+            if (entry.eligibility == FarVolumeEligibility::Building &&
+                entry.building_age_frames < std::numeric_limits<std::uint64_t>::max())
+                ++entry.building_age_frames;
             if ((entry.eligibility == FarVolumeEligibility::Building ||
                  entry.eligibility == FarVolumeEligibility::Pending) &&
                 held < tier->completion_slots) {
@@ -1235,17 +1378,36 @@ FarVolumeFrameResult FarVolumeHandoff::AdvanceFrame(double x,
                 if (completion) {
                     ++result.completed;
                     ++result.tiers[request.identity.key.tier - 1].completed;
-                    tier->queue.Forget(request.identity.key);
                     if ((completion->status() == FarVolumeBuildStatus::Ready ||
                          completion->status() == FarVolumeBuildStatus::ReadyEmpty) &&
                         completion->identity() == request.identity) {
+                        tier->queue.Forget(request.identity.key);
                         entry.completion.emplace(std::move(*completion));
                         entry.eligibility = FarVolumeEligibility::Ready;
                         ++held;
                     } else {
-                        entry.build_failure = completion->status();
-                        Reject(entry, result);
+                        const auto status = completion->status();
+                        entry.build_failure = status;
+                        const auto refusal = completion->memory_refusal();
+                        const bool interrupted = status == FarVolumeBuildStatus::DispatchRejected ||
+                                                 status == FarVolumeBuildStatus::Cancelled;
+                        const bool pressure = refusal.requested_bytes != 0;
+                        Rejection failure{pressure ? "PoolAdmission"
+                                                   : BuildFailureName(*completion),
+                                          pressure || interrupted};
+                        if (pressure) {
+                            failure.requested_bytes = refusal.requested_bytes;
+                            failure.used_bytes = refusal.used_bytes;
+                        }
+                        failure.build = &*completion;
+                        Reject(entry, result, failure);
                     }
+                } else if (entry.eligibility == FarVolumeEligibility::Building &&
+                           !tier->queue.WorkerRunning(request.identity.key)) {
+                    // Reaping a cancelled or stale slot may discard it without a
+                    // completion. Forget its descriptor so Submit can queue it anew.
+                    tier->queue.Forget(request.identity.key);
+                    entry.eligibility = FarVolumeEligibility::Wanted;
                 }
             }
         }
@@ -1272,7 +1434,7 @@ FarVolumeFrameResult FarVolumeHandoff::AdvanceFrame(double x,
                 ++result.upload_attempts;
                 ++result.tiers[n - 1].upload_attempts;
                 entry.upload_failure = FarVolumeUploadError::ByteLimit;
-                Reject(entry, result);
+                Reject(entry, result, {"UploadByteLimit", false, bytes, {}, limits.upload_bytes});
                 continue;
             }
             if (bytes > limits.upload_bytes - result.upload_bytes)
@@ -1281,9 +1443,13 @@ FarVolumeFrameResult FarVolumeHandoff::AdvanceFrame(double x,
             ++result.tiers[n - 1].upload_attempts;
             const auto& request = entry.target->wanted;
             auto* pool = memory_.Pool(n);
-            if (bytes > pool->limit() || pool->used() > pool->limit() - bytes) {
+            const auto used = pool->used();
+            if (bytes > pool->limit() || used > pool->limit() - bytes) {
                 entry.upload_failure = FarVolumeUploadError::AdmissionRefused;
-                Reject(entry, result);
+                Reject(
+                    entry,
+                    result,
+                    {"UploadAdmission", bytes <= pool->limit(), bytes, used, limits.upload_bytes});
                 continue;
             }
             const auto remaining = limits.upload_bytes - result.upload_bytes;
@@ -1291,6 +1457,8 @@ FarVolumeFrameResult FarVolumeHandoff::AdvanceFrame(double x,
             result.upload_bytes += bytes;
             result.tiers[n - 1].upload_bytes += bytes;
             FarVolumeUploadError error = FarVolumeUploadError::Stale;
+            World::FarVolumeMemoryPool::Refusal refusal;
+            World::FarVolumeMemoryPool::RefusalScope const capture(*pool, refusal);
             if (entry.completion->identity() != request.identity ||
                 !UploadFarVolume(*entry.completion,
                                  request.identity,
@@ -1301,7 +1469,13 @@ FarVolumeFrameResult FarVolumeHandoff::AdvanceFrame(double x,
                                  entry.staged_pair,
                                  &error)) {
                 entry.upload_failure = error;
-                Reject(entry, result);
+                Reject(entry,
+                       result,
+                       {UploadFailureName(error),
+                        error == FarVolumeUploadError::AdmissionRefused,
+                        bytes,
+                        refusal.requested_bytes ? refusal.used_bytes : used,
+                        remaining});
                 continue;
             }
             entry.completion.reset();
@@ -1319,11 +1493,22 @@ FarVolumeFrameResult FarVolumeHandoff::AdvanceFrame(double x,
         auto& tier = *slot;
         // Upload/discard is the only point that releases a taken result's slot.
         std::size_t held = 0;
-        for (const auto& entry : tier.entries)
+        bool isolate = false;
+        for (const auto& entry : tier.entries) {
             held += entry.completion.has_value();
+            isolate |= entry.target && entry.retried &&
+                       entry.eligibility != FarVolumeEligibility::Settled &&
+                       entry.eligibility != FarVolumeEligibility::RequestRejected;
+        }
+        // A worker can exceed the dispatch headroom while growing mesh buffers.
+        // Drain sibling scratch and retained results before retrying, then keep
+        // that tier exclusive through upload. Other tiers still use their slots.
+        if (isolate && tier.queue.ResultCapacity(held) != tier.completion_slots)
+            continue;
         for (auto i : tier.order) {
             auto& entry = tier.entries[i];
-            if (!entry.target || result.build_attempts == limits.builds ||
+            if (!entry.target || (isolate && !entry.retried) ||
+                result.build_attempts == limits.builds ||
                 (entry.eligibility != FarVolumeEligibility::Wanted &&
                  entry.eligibility != FarVolumeEligibility::Pending))
                 continue;
@@ -1335,9 +1520,16 @@ FarVolumeFrameResult FarVolumeHandoff::AdvanceFrame(double x,
             const std::array key{request.identity.key};
             if (entry.eligibility == FarVolumeEligibility::Wanted) {
                 auto* pool = memory_.Pool(n);
+                const auto used = pool->used();
                 if (request.build_headroom_bytes > pool->limit() ||
-                    pool->used() > pool->limit() - request.build_headroom_bytes) {
-                    Reject(entry, result);
+                    used > pool->limit() - request.build_headroom_bytes) {
+                    const bool overlap = tier.queue.ResultCapacity(held) < tier.completion_slots;
+                    Reject(entry,
+                           result,
+                           {"BuildHeadroom",
+                            overlap && request.build_headroom_bytes <= pool->limit(),
+                            request.build_headroom_bytes,
+                            used});
                     continue;
                 }
                 try {
@@ -1351,20 +1543,28 @@ FarVolumeFrameResult FarVolumeHandoff::AdvanceFrame(double x,
                         status != FarVolumeSubmitStatus::Coalesced &&
                         status != FarVolumeSubmitStatus::Duplicate) {
                         entry.build_failure = FarVolumeBuildStatus::DispatchRejected;
-                        Reject(entry, result);
+                        Reject(entry,
+                               result,
+                               {status == FarVolumeSubmitStatus::Invalid ? "InvalidRequest"
+                                : status == FarVolumeSubmitStatus::Full  ? "QueueFull"
+                                                                         : "SubmitAllocation",
+                                status != FarVolumeSubmitStatus::Invalid});
                         continue;
                     }
                 } catch (...) {
                     entry.build_failure = FarVolumeBuildStatus::DispatchRejected;
-                    Reject(entry, result);
+                    Reject(entry, result, {"SubmitException", true});
                     continue;
                 }
             }
             const auto dispatched = tier.queue.Pump(1, key, held);
             result.dispatched += dispatched;
             result.tiers[n - 1].dispatched += dispatched;
+            entry.building_age_frames = 0;
             entry.eligibility =
                 dispatched ? FarVolumeEligibility::Building : FarVolumeEligibility::Pending;
+            if (isolate)
+                break;
         }
     }
     return result;
@@ -1474,6 +1674,8 @@ FarHandoffTileObservation FarVolumeHandoff::ObserveEntry(const Entry& entry) con
     if (result.target)
         result.target->water.reset();
     result.target_eligibility = entry.eligibility;
+    if (entry.eligibility == FarVolumeEligibility::Building)
+        result.building_age_frames = entry.building_age_frames;
     result.target_build_failure = entry.build_failure;
     result.target_upload_failure = entry.upload_failure;
     for (const auto view : {FarHandoffCoverageView::Serving, FarHandoffCoverageView::Target}) {

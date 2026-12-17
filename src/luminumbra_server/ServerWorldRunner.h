@@ -25,6 +25,7 @@
 #include "RegionalCadenceWorkload.h"
 #include "luminumbra_common/core/JobSystem.h"
 #include "luminumbra_common/core/SystemConfig.h"
+#include "luminumbra_common/net/ReplicationEndpoint.h"
 #include "luminumbra_common/persistence/WorldPersistenceRoundtrip.h"
 #include "luminumbra_common/systems/PhysicsSystem.h"
 #include "luminumbra_common/world/ActiveRegionLedger.h"
@@ -67,6 +68,35 @@ public:
 
 private:
     std::filesystem::path m_save_dir;
+};
+
+// The server grants control. Neither a packet's player_id nor an avatar pool
+// index identifies a body. The player id only names its legacy projection.
+struct ServerAvatarOwner {
+    std::uint32_t player_id;
+    std::uint32_t client_id;
+    luminumbra::body::BodyKey key;
+};
+
+// Explicit transient hosts only. The CLI keeps the v1 path until cutover.
+struct ServerBodyPlan {
+    luminumbra::body::ContinuationPlan spawn;
+    std::vector<ServerAvatarOwner> owners;
+};
+
+// Shared by the synthetic joiners. A body setup supplies the sealed command
+// address and the first due tick, including after a late join.
+class ServerMovementSender {
+public:
+    bool Send(Net::ReplicationClient& client, const Net::UsercmdMsg& move);
+
+    [[nodiscard]] std::optional<float> ControlledX(const Net::ReplicationClient& client) const;
+
+private:
+    Net::BodyIdTable::Ident m_control;
+    std::optional<luminumbra::body::BodyIntentV1> m_first;
+    std::uint64_t m_start = 0;
+    std::uint64_t m_sent = 0;
 };
 
 struct ServerWorldRunnerConfig {
@@ -165,6 +195,7 @@ struct ServerWorldRunnerConfig {
     // takes effect for the fresh world Boot() creates. A loaded ledger must match an explicit
     // override; empty restores persisted settings, or defaults when no ledger exists.
     std::optional<Luminumbra::world::RegionSchedulerConfig> region_scheduler;
+    std::optional<ServerBodyPlan> body_plan;
 };
 
 struct ServerTickReport {
@@ -388,6 +419,22 @@ public:
         return m_water_hash_trace;
     }
 
+    Net::ReplicationServer& Replication() {
+        return m_replication;
+    }
+    const Net::BodyWireIdentity* BodyIdentity() const {
+        return m_booted && m_config.body_plan ? &m_bodyIdentity : nullptr;
+    }
+    // Attach only after admission. The transport outlives the registered link.
+    bool AttachClient(std::uint32_t client_id, Net::ILockstepTransport* transport);
+    bool SetAvatarMove(std::uint32_t client_id);
+    void StopAvatarMove(std::uint32_t client_id);
+    bool AttachNpc(entt::entity entity, luminumbra::body::BodyKey key);
+    bool SetNpcMove(entt::entity entity, std::size_t legacy_slot, glm::vec2 wish);
+    // Exactly one projection of a published tick. Non-body registry entities
+    // such as arrows retain membership alongside the typed owners.
+    bool BroadcastBodies();
+
     //  apply a player's network movement input (normalized world XZ in
     // [-1,1]) to its avatar's physics for the next tick. player_id == avatar index.
     // The caller decodes this from the replicated usercmd; persists until changed.
@@ -400,6 +447,13 @@ public:
     ServerShutdownResult Shutdown(world::WorldStateSaveReport* shutdown_save_report = nullptr);
 
 private:
+    bool PrepareBodyPlan();
+    bool SpawnBody(const World::PlayerAvatar& avatar);
+    const ServerAvatarOwner* ClientOwner(std::uint32_t client_id) const;
+    bool CommitBodies(std::uint64_t tick);
+    Net::ReplicationServer m_replication;
+    Net::BodyWireIdentity m_bodyIdentity;
+    std::uint64_t m_snapshotTick = 0;
     std::string m_bootError;
     ServerWorldRunnerConfig m_config;
     std::optional<RegionalCadenceWorkload> m_regionalWorkload;

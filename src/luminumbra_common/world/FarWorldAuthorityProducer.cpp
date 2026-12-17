@@ -1,15 +1,20 @@
 #include "FarWorldAuthorityProducer.h"
 #include "Chunk.h"
 #include "FarVolumeRuntime.h"
+#include "core/IoExecutor.h"
+#include "persistence/SaveTransaction.h"
+#include "systems/FarDensityRow.h"
 #include "systems/SHIELD_WorldSystem.h"
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <limits>
 #include <map>
 #include <mutex>
 #include <new>
 #include <optional>
+#include <thread>
 #include <tuple>
 #include <utility>
 
@@ -27,6 +32,7 @@ struct FarWorldAuthorityState {
     explicit FarWorldAuthorityState(const Producer::Limits& source_limits)
         : limits(source_limits)
         , index(FarVolumePoolAllocator<IndexEntry>(source_limits.memory))
+        , pristine(index.get_allocator())
         , spare_nodes(FarVolumePoolAllocator<decltype(index)::node_type>(source_limits.memory)) {
         // Attachment replaces the world's old change sink. Admit every index
         // node before that boundary so membership cannot allocate afterwards.
@@ -47,6 +53,15 @@ struct FarWorldAuthorityState {
     using IndexEntry = std::pair<const std::tuple<int, int, int>, Members>;
     std::map<std::tuple<int, int, int>, Members, std::less<>, FarVolumePoolAllocator<IndexEntry>>
         index;
+    // Pristine members share the same node reservation but need no visit
+    // during a publication. Chunk notifies before claiming either authority.
+    // Promote conservatively even outside the wanted set, then use the
+    // ordinary eligibility and ownership checks at the publication boundary.
+    decltype(index) pristine;
+    void Promote(const decltype(index)::key_type& key) {
+        if (auto node = pristine.extract(key))
+            index.insert(std::move(node));
+    }
     // At most index_records nodes, including unused capacity. Extraction and
     // reinsertion preserve their allocator and require no further allocation.
     std::vector<decltype(index)::node_type, FarVolumePoolAllocator<decltype(index)::node_type>>
@@ -57,6 +72,26 @@ struct FarWorldAuthorityState {
     std::size_t wanted_count = 0, pending_count = 0;
     bool overflow = false, all_dirty = false, index_failed = false;
     Producer::Counters counters;
+    const std::thread::id owner = std::this_thread::get_id();
+    std::weak_ptr<const Producer::SourceCapture> water_reference;
+    Producer::CaptureReason pending_reason() const {
+        using Reason = Producer::CaptureReason;
+        if (overflow)
+            return Reason::Overflow;
+        if (all_dirty)
+            return Reason::AllDirty;
+        if (!pending_count)
+            return Reason::None;
+        switch (pending.front().kind) {
+            case FarWorldAuthorityChange::Terrain:
+                return Reason::Terrain;
+            case FarWorldAuthorityChange::Water:
+                return Reason::Water;
+            case FarWorldAuthorityChange::Membership:
+                return Reason::Membership;
+        }
+        return Reason::AllDirty;
+    }
 };
 namespace {
 FarVolumeMemoryLease AdmitProducerControl(const Producer::Limits& limits) {
@@ -92,7 +127,12 @@ bool Contains(const Save::AuthorityWindow& window, const IVec3& coords) {
 // Lexicographically first requested column at or after the supplied column.
 // At most kSlots windows; ValidWindow bounds coordinates before this is called.
 std::optional<std::pair<int, int>>
-NextRequestedColumn(std::span<const Save::AuthorityWindow> windows, int x, int z) {
+NextRequestedColumn(std::span<const Save::AuthorityWindow> windows,
+                    int x,
+                    int z,
+                    const Save::AuthorityWindow*& hit) {
+    if (hit && Contains(*hit, {x, 0, z}))
+        return std::pair{x, z};
     std::optional<std::pair<int, int>> next;
     for (const auto& window : windows) {
         std::pair<int, int> candidate;
@@ -104,6 +144,10 @@ NextRequestedColumn(std::span<const Save::AuthorityWindow> windows, int x, int z
             candidate = {x + 1, window.min_chunk_z};
         } else {
             continue;
+        }
+        if (candidate == std::pair{x, z}) {
+            hit = &window;
+            return candidate;
         }
         if (!next || candidate < *next) {
             next = candidate;
@@ -137,6 +181,43 @@ bool Eligible(const std::shared_ptr<Chunk>& chunk) {
     }
     const auto state = chunk->get_state();
     return state == ChunkState::Idle || state == ChunkState::Ready || state == ChunkState::Meshing;
+}
+// Compare only synchronous owner publications of an already captured live
+// grid. Workers just enqueue. The reference is the frozen integer image,
+// never the previous tick, so slow drift eventually triggers a refresh.
+bool MinorWaterPublication(const FarWorldAuthorityState& state, const IVec3& coords) {
+    if (std::this_thread::get_id() != state.owner)
+        return false;
+    const auto source = state.water_reference.lock();
+    if (!source)
+        return false;
+    const auto key = std::tuple{coords.x, coords.z, coords.y};
+    const auto entry = state.index.find(key);
+    if (entry == state.index.end() || entry->second.parked)
+        return false;
+    const auto& live = entry->second.live;
+    if (!Eligible(live) || !live->has_water_authority())
+        return false;
+    // copy_published emits images in index order.
+    const auto& images = source->published;
+    const auto image = std::lower_bound(
+        images.begin(), images.end(), key, [](const Producer::Image& item, const auto& value) {
+            return std::tie(item.coords.x, item.coords.z, item.coords.y) < value;
+        });
+    if (image == images.end() || image->coords != coords || image->parked ||
+        !image->water_authority ||
+        image->water_resolution != live->current_water_resolution.load() ||
+        image->depth.size() != live->water_depth_mm.size() ||
+        image->bed.size() != live->water_bed_mm.size())
+        return false;
+    constexpr std::int64_t refresh_mm = 10;
+    for (std::size_t i = 0; i < image->depth.size(); ++i) {
+        const auto before = image->depth[i], after = live->water_depth_mm[i];
+        if (after < 0 || (before > 0) != (after > 0) || image->bed[i] != live->water_bed_mm[i] ||
+            std::abs(std::int64_t{after} - before) >= refresh_mm)
+            return false;
+    }
+    return true;
 }
 bool Charge(std::uint64_t count, std::uint64_t size, std::uint64_t limit, std::uint64_t& bytes) {
     if (count > (limit - bytes) / size) {
@@ -312,6 +393,9 @@ FarWorldAuthorityChanges::FarWorldAuthorityChanges(std::shared_ptr<FarWorldAutho
     : state_(std::move(state)) {}
 void FarWorldAuthorityChanges::notify(const IVec3& coords, FarWorldAuthorityChange change) {
     const std::lock_guard lock(state_->mutex);
+    if (change == FarWorldAuthorityChange::Water && MinorWaterPublication(*state_, coords))
+        return;
+    state_->Promote({coords.x, coords.z, coords.y});
     NotifyLocked(*state_, coords, change);
 }
 std::size_t FarWorldAuthorityChanges::record_limit() const {
@@ -326,31 +410,41 @@ void FarWorldAuthorityChanges::membership(const std::shared_ptr<Chunk>& chunk,
     const std::lock_guard lock(state_->mutex);
     const auto& coords = chunk->get_coords();
     const auto key = std::tuple(coords.x, coords.z, coords.y);
-    auto member = state_->index.find(key);
+    const bool owns = present && chunk->has_simulation_authority();
+    if (owns)
+        state_->Promote(key);
+    auto& index = owns || state_->index.contains(key) ? state_->index : state_->pristine;
+    auto member = index.find(key);
+    // Keep every resident bound for future edits; pristine residents stay in
+    // the pristine index until they gain authority. Pure generation
+    // neither supplies nor masks an owner in copy_published(). A replacement
+    // can still remove authority, even when the incoming chunk is pristine.
+    bool authority_changed = chunk->has_simulation_authority();
     if (present) {
         chunk->bind_far_world_authority_changes(weak_from_this());
-        if (member == state_->index.end()) {
-            if (!ValidLimits(state_->limits) ||
-                state_->index.size() >= state_->limits.index_records) {
+        if (member == index.end()) {
+            if (!ValidLimits(state_->limits) || !state_->spare_count) {
                 state_->index_failed = true;
                 state_->all_dirty = true;
                 return;
             }
             auto node = std::move(state_->spare_nodes[--state_->spare_count]);
             node.key() = key;
-            member = state_->index.insert(std::move(node)).position;
+            member = index.insert(std::move(node)).position;
         }
         auto& destination = parked ? member->second.parked : member->second.live;
         if (destination == chunk) {
             return;
         }
+        if (destination && destination->has_simulation_authority())
+            authority_changed = true;
         const auto& other = parked ? member->second.live : member->second.parked;
         if (destination && destination != other) {
             destination->bind_far_world_authority_changes({});
         }
         destination = chunk;
     } else {
-        if (member == state_->index.end()) {
+        if (member == index.end()) {
             return;
         }
         auto& destination = parked ? member->second.parked : member->second.live;
@@ -362,26 +456,25 @@ void FarWorldAuthorityChanges::membership(const std::shared_ptr<Chunk>& chunk,
             chunk->bind_far_world_authority_changes({});
         }
         if (!member->second.live && !member->second.parked) {
-            state_->spare_nodes[state_->spare_count++] = state_->index.extract(member);
+            state_->spare_nodes[state_->spare_count++] = index.extract(member);
         }
     }
-    NotifyLocked(*state_, coords, FarWorldAuthorityChange::Membership);
+    if (authority_changed)
+        NotifyLocked(*state_, coords, FarWorldAuthorityChange::Membership);
 }
 void FarWorldAuthorityChanges::clear() {
     const std::lock_guard lock(state_->mutex);
-    for (const auto& [key, members] : state_->index) {
-        (void)key;
-        if (members.live) {
-            members.live->bind_far_world_authority_changes({});
+    for (auto* index : {&state_->index, &state_->pristine}) {
+        while (!index->empty()) {
+            auto node = index->extract(index->begin());
+            auto& members = node.mapped();
+            if (members.live)
+                members.live->bind_far_world_authority_changes({});
+            if (members.parked)
+                members.parked->bind_far_world_authority_changes({});
+            members = {};
+            state_->spare_nodes[state_->spare_count++] = std::move(node);
         }
-        if (members.parked) {
-            members.parked->bind_far_world_authority_changes({});
-        }
-    }
-    for (auto entry = state_->index.begin(); entry != state_->index.end();) {
-        auto node = state_->index.extract(entry++);
-        node.mapped() = {};
-        state_->spare_nodes[state_->spare_count++] = std::move(node);
     }
     state_->index_failed = false;
     state_->pending_count = 0;
@@ -398,6 +491,59 @@ struct FarWorldAuthorityProducer::Impl {
     std::shared_ptr<FarWorldAuthorityState> state;
     std::shared_ptr<FarWorldAuthorityChanges> changes;
     Save::AuthorityWindowReader reader;
+    // One pool-owned window in flight. The I/O task never touches the
+    // producer, live index, source image, clocks or assembly cursors.
+    struct ReadJob {
+        enum class State {
+            Queued,
+            Running,
+            Done,
+            Cancelled
+        };
+        std::atomic<State> state{State::Queued};
+        const Save::AuthorityWindowReader* reader = nullptr;
+        Save::AuthorityWindow window{};
+        Save::AuthorityReadLimits limits{};
+        Save::AuthorityWindowResult result;
+        std::uint64_t serial = 0;
+
+        static void Run(void* data) noexcept {
+            auto& job = *static_cast<ReadJob*>(data);
+            if (job.state.load() != State::Queued)
+                return;
+            try {
+                // An outer save can already own publication when it fences
+                // source reads. Stay cancellable while waiting for that lock.
+                // The reader's nested acquisition is reentrant on this worker.
+                const Persistence::detail::SnapshotReadOwnership ownership;
+                auto expected = State::Queued;
+                if (!job.state.compare_exchange_strong(expected, State::Running))
+                    return;
+                job.result = job.reader->read(job.window, job.limits);
+            } catch (...) {
+                job.result.membership = Save::AuthorityMembership::Unavailable;
+            }
+            job.state.store(State::Done, std::memory_order_release);
+            job.state.notify_all();
+        }
+    };
+    std::shared_ptr<ReadJob> read_job;
+    // Never wait in a frame pump. Only explicit save/swap fences, reader
+    // replacement and retirement must drain an already running file read.
+    void FenceRead(bool wait) {
+        if (!read_job)
+            return;
+        using State = ReadJob::State;
+        auto expected = State::Queued;
+        if (read_job->state.compare_exchange_strong(expected, State::Cancelled)) {
+            read_job.reset();
+            return;
+        }
+        if (wait)
+            read_job->state.wait(State::Running);
+        if (!active && read_job->state.load() == State::Done)
+            read_job.reset();
+    }
     CaptureLimits capture_limits{};
     std::array<Save::AuthorityWindow, kSlots> capture_windows{};
     std::size_t capture_count = 0;
@@ -439,9 +585,10 @@ struct FarWorldAuthorityProducer::Impl {
     // The successor retains only the fixed wanted descriptors, never source data.
     std::shared_ptr<SourceCapture> active, serving;
     std::shared_ptr<FrozenComposition> frozen;
+    std::weak_ptr<CoverageColumns> columns;
     std::uint64_t serial = 0;
     std::uint32_t age = 0;
-    Error Assemble();
+    Error Assemble(IoExecutor* io, bool& waiting);
     Error error = Error::None;
     // Diagnostic storage is included in the admitted Impl allocation.
     std::array<char, 256> read_error{};
@@ -451,8 +598,8 @@ struct FarWorldAuthorityProducer::Impl {
         std::copy_n(value.begin(), read_error_size, read_error.begin());
     }
     bool retired = false;
-    bool configured = false, source_ready = false, queued = false, paused = false,
-         requested = false;
+    CaptureReason queued = CaptureReason::None;
+    bool configured = false, source_ready = false, paused = false, requested = false;
 };
 FarWorldAuthorityProducer::FarWorldAuthorityProducer(const Limits& limits)
     : FarWorldAuthorityProducer(limits, AdmitProducerControl(limits)) {}
@@ -493,6 +640,7 @@ FarWorldAuthorityProducer::DirtyTiles FarWorldAuthorityProducer::tick() {
     auto& state = *impl_->state;
     const std::lock_guard lock(state.mutex);
     DirtyTiles dirty;
+    dirty.reason = state.pending_reason();
     dirty.overflow = state.overflow;
     if (state.overflow || state.all_dirty) {
         for (std::size_t slot = 0; slot < state.wanted_count; ++slot) {
@@ -559,7 +707,8 @@ FarWorldAuthorityProducer::copy_published(std::span<const Save::AuthorityWindow>
     // at most one skip landing per requested X coordinate per window.
     std::optional<std::pair<int, int>> previous_column;
     bool water_seen = false;
-    const auto first = NextRequestedColumn(windows, Chunk::kPackedMinXz, Chunk::kPackedMinXz);
+    const Save::AuthorityWindow* hit = nullptr;
+    const auto first = NextRequestedColumn(windows, Chunk::kPackedMinXz, Chunk::kPackedMinXz, hit);
     if (!first) {
         return Error::InvalidWindow;
     }
@@ -570,7 +719,7 @@ FarWorldAuthorityProducer::copy_published(std::span<const Save::AuthorityWindow>
         const auto [x, z, y] = key;
         ++state.counters.index_visited;
         const auto column = std::pair{x, z};
-        const auto next = NextRequestedColumn(windows, x, z);
+        const auto next = NextRequestedColumn(windows, x, z, hit);
         if (!next) {
             break;
         }
@@ -663,16 +812,17 @@ bool FarWorldAuthorityProducer::admit_saved_source(const std::filesystem::path& 
         error = impl_->retired ? "Source binding is retired." : "Source reads are paused.";
         return false;
     }
+    impl_->FenceRead(true);
     if (!impl_->reader.admit(root, limits, error)) {
         impl_->error = Error::CommittedReadRefused;
         impl_->set_read_error(error);
         return false;
     }
-    const bool partial = impl_->active && impl_->progress.reads != 0;
+    const bool partial = impl_->active && (impl_->progress.reads != 0 || impl_->read_job);
     impl_->source_ready = true;
     if (impl_->requested) {
         cancel_capture();
-        impl_->queued = !partial;
+        impl_->queued = partial ? CaptureReason::None : CaptureReason::SavedSource;
     }
     if (partial) {
         impl_->error = Error::CommittedReadRefused;
@@ -737,20 +887,24 @@ bool FarWorldAuthorityProducer::request_capture(std::span<const Save::AuthorityW
         }
     }
     impl_->requested = true;
-    impl_->queued = true;
+    impl_->queued = CaptureReason::Request;
     return true;
 }
 
-bool FarWorldAuthorityProducer::needs_capture_boundary() const {
+FarWorldAuthorityProducer::CaptureReason
+FarWorldAuthorityProducer::capture_boundary_reason() const {
     if (!impl_->requested || !impl_->source_ready || impl_->paused || impl_->active) {
-        return false;
+        return CaptureReason::None;
     }
+    if (impl_->queued != CaptureReason::None)
+        return impl_->queued;
     const auto& state = *impl_->state;
     const std::lock_guard lock(state.mutex);
-    return impl_->queued || state.all_dirty || state.overflow || state.pending_count != 0;
+    return state.pending_reason();
 }
 
-FarWorldAuthorityProducer::Error FarWorldAuthorityProducer::Impl::Assemble() {
+FarWorldAuthorityProducer::Error FarWorldAuthorityProducer::Impl::Assemble(IoExecutor* io,
+                                                                           bool& waiting) {
     auto& pending = *assembly;
     auto& result = active->committed;
     using Phase = Assembly::Phase;
@@ -768,7 +922,28 @@ FarWorldAuthorityProducer::Error FarWorldAuthorityProducer::Impl::Assemble() {
                 return Error::CommittedReadRefused;
             }
             const auto& window = active->windows[pending.tile];
-            auto read = reader.read(window, limits);
+            if (read_job &&
+                read_job->state.load(std::memory_order_acquire) != ReadJob::State::Done) {
+                waiting = true;
+                break;
+            }
+            if (read_job && read_job->serial != active->serial)
+                read_job.reset(); // Cancelled transaction, never consume its result.
+            if (io && !read_job) {
+                auto job = std::allocate_shared<ReadJob>(
+                    FarVolumePoolAllocator<ReadJob>(state->limits.memory));
+                job->reader = &reader;
+                job->window = window;
+                job->limits = limits;
+                job->serial = active->serial;
+                // Backpressure retries next frame under the same deadlines.
+                if (io->try_dispatch(ReadJob::Run, job, "far-source-window"))
+                    read_job = std::move(job);
+                waiting = true;
+                break;
+            }
+            auto read = read_job ? std::move(read_job->result) : reader.read(window, limits);
+            read_job.reset();
             progress.last_window = window;
             progress.last_columns = static_cast<std::uint64_t>(std::int64_t(window.max_chunk_x) -
                                                                window.min_chunk_x + 1) *
@@ -795,6 +970,7 @@ FarWorldAuthorityProducer::Error FarWorldAuthorityProducer::Impl::Assemble() {
             }
             result.source_identity = read.source_identity;
             result.generation = read.generation;
+            result.overlays = read.overlays;
             pending.read = std::move(read);
             pending.cursor = 0;
             pending.phase = Phase::Members;
@@ -874,20 +1050,25 @@ FarWorldAuthorityProducer::Error FarWorldAuthorityProducer::Impl::Assemble() {
 void FarWorldAuthorityProducer::pump_capture() {
     // Compatibility owner: one call per prepared frame, with copy and reads on
     // separate boundaries. The controller supplies its explicit per-frame budget.
-    (void)pump_capture(std::numeric_limits<std::uint64_t>::max(), true, {});
+    (void)pump_capture(std::numeric_limits<std::uint64_t>::max(), true, nullptr, {}, {});
 }
 std::uint64_t FarWorldAuthorityProducer::pump_capture(std::uint64_t budget,
+                                                      IoExecutor* io,
+                                                      const FarFrozenCaptureDeadline& frame_slice,
                                                       const BeforeCopy& before_copy) {
-    return pump_capture(budget, false, before_copy);
+    return pump_capture(budget, false, io, frame_slice, before_copy);
 }
 std::uint64_t FarWorldAuthorityProducer::pump_capture(std::uint64_t budget,
                                                       bool defer_reads,
+                                                      IoExecutor* io,
+                                                      const FarFrozenCaptureDeadline& frame_slice,
                                                       const BeforeCopy& before_copy) {
     if (!impl_->requested || budget == 0) {
         return 0;
     }
     const auto dirty = tick();
-    impl_->queued = impl_->queued || dirty.tiles.any();
+    if (impl_->queued == CaptureReason::None && dirty.tiles.any())
+        impl_->queued = dirty.reason;
     if (impl_->active) {
         if (impl_->age >= impl_->capture_limits.deadline_frames) {
             cancel_capture();
@@ -903,13 +1084,13 @@ std::uint64_t FarWorldAuthorityProducer::pump_capture(std::uint64_t budget,
         if (impl_->paused) {
             return 0;
         }
-    } else if (impl_->paused || !impl_->queued || !impl_->source_ready) {
+    } else if (impl_->paused || impl_->queued == CaptureReason::None || !impl_->source_ready) {
         return 0;
     }
     std::uint64_t work = 0;
     try {
         if (!impl_->active) {
-            impl_->queued = false;
+            impl_->queued = CaptureReason::None;
             impl_->progress = {};
             const auto& clock = impl_->capture_limits.clock;
             const auto start = clock.now(clock.context);
@@ -961,6 +1142,10 @@ std::uint64_t FarWorldAuthorityProducer::pump_capture(std::uint64_t budget,
                 FarVolumePoolAllocator<Impl::Assembly>(memory_), memory_);
             candidate->serial = ++impl_->serial;
             impl_->active = std::move(candidate);
+            {
+                const std::lock_guard lock(impl_->state->mutex);
+                impl_->state->water_reference = impl_->active;
+            }
             impl_->assembly = std::move(assembly);
             impl_->age = 1;
             impl_->error = Error::None;
@@ -969,15 +1154,18 @@ std::uint64_t FarWorldAuthorityProducer::pump_capture(std::uint64_t budget,
                 return work;
             }
         }
-        while (work < budget) {
+        while (work < budget && !frame_slice.expired()) {
             if (impl_->active->deadline.expired()) {
                 cancel_capture();
                 impl_->error = Error::SourceReadExpired;
                 break;
             }
+            bool waiting = false;
+            const auto error = impl_->Assemble(io, waiting);
+            if (waiting)
+                break;
             ++work;
             ++impl_->progress.operations;
-            const auto error = impl_->Assemble();
             if (error != Error::None) {
                 cancel_capture();
                 impl_->error = error;
@@ -1002,30 +1190,36 @@ std::uint64_t FarWorldAuthorityProducer::pump_capture(std::uint64_t budget,
     return work;
 }
 void FarWorldAuthorityProducer::cancel_capture() {
+    {
+        const std::lock_guard lock(impl_->state->mutex);
+        impl_->state->water_reference.reset();
+    }
     if (impl_->active) {
         impl_->error = Error::AuthorityUnavailable;
     }
     impl_->assembly.reset();
     impl_->active.reset();
+    impl_->FenceRead(false);
 }
 FarWorldAuthorityProducer::CaptureProgress FarWorldAuthorityProducer::capture_progress() const {
     return impl_->progress;
 }
 
 void FarWorldAuthorityProducer::fence_source_reads(bool paused) {
-    // Reads are synchronous and retain no handles. Returning closes admission;
-    // there are no outstanding completions or workers to discard or join.
+    if (paused)
+        impl_->FenceRead(true);
     if (!impl_->retired)
         impl_->paused = paused;
 }
 void FarWorldAuthorityProducer::invalidate_source() {
     cancel_capture();
     impl_->source_ready = false;
-    impl_->queued = !impl_->retired;
+    impl_->queued = impl_->retired ? CaptureReason::None : CaptureReason::SavedSource;
     impl_->error = Error::AuthorityUnavailable;
 }
 void FarWorldAuthorityProducer::retire() {
     impl_->retired = true;
+    impl_->FenceRead(true);
     // Retire first: no subsequent source operation can reacquire eligibility.
     cancel_frozen();
     invalidate_source();
@@ -1043,11 +1237,11 @@ bool FarWorldAuthorityProducer::refresh_saved_source(const std::filesystem::path
         error = "Source reads are paused.";
         return false;
     }
-    const bool partial = impl_->active && impl_->progress.reads != 0;
+    const bool partial = impl_->active && (impl_->progress.reads != 0 || impl_->read_job);
     invalidate_source();
     const bool admitted = admit_saved_source(root, impl_->capture_limits.read, error);
     if (admitted && partial) {
-        impl_->queued = false;
+        impl_->queued = CaptureReason::None;
         impl_->error = Error::CommittedReadRefused;
         impl_->set_read_error("source changed");
     }
@@ -1061,20 +1255,52 @@ const FarWorldAuthorityProducer::SourceCapture* FarWorldAuthorityProducer::captu
 }
 FarWorldAuthorityProducer::CaptureStatus FarWorldAuthorityProducer::capture_status() const {
     const auto serving = impl_->serving ? impl_->serving->serial : 0;
+    const bool queued = impl_->queued != CaptureReason::None;
     return {.error = impl_->error,
             .serving_serial = serving,
-            .target_serial =
-                impl_->queued && impl_->serial < std::numeric_limits<std::uint64_t>::max()
-                    ? impl_->serial + 1
-                    : impl_->serial,
+            .target_serial = queued && impl_->serial < std::numeric_limits<std::uint64_t>::max()
+                                 ? impl_->serial + 1
+                                 : impl_->serial,
             .active = impl_->active != nullptr,
-            .queued = impl_->queued,
+            .queued = queued,
             .paused = impl_->paused,
-            .latest_ready = serving != 0 && !impl_->active && !impl_->queued &&
-                            impl_->source_ready && impl_->error == Error::None};
+            .latest_ready = serving != 0 && !impl_->active && !queued && impl_->source_ready &&
+                            impl_->error == Error::None};
 }
 std::string_view FarWorldAuthorityProducer::capture_read_error() const {
     return {impl_->read_error.data(), impl_->read_error_size};
+}
+
+struct FarWorldAuthorityProducer::CoverageColumns {
+    struct Tile {
+        static constexpr std::size_t side = 131;
+        FarVolumeTileKey key;
+        std::uint64_t identity;
+        bool complete = false;
+        std::array<float, side * side> heights;
+        std::array<FarFrozenWaterSample, side * side> water;
+    };
+    std::weak_ptr<const SourceCapture> source;
+    std::weak_ptr<const Systems::SHIELD_WorldSystem> world;
+    std::uint64_t generation = 0;
+    std::array<std::shared_ptr<Tile>, kSlots> tiles;
+};
+
+std::shared_ptr<Producer::CoverageColumns> FarWorldAuthorityProducer::retain_coverage_columns(
+    const std::shared_ptr<const Systems::SHIELD_WorldSystem>& world) {
+    if (!world || !impl_->serving || impl_->retired)
+        return {};
+    try {
+        auto columns =
+            std::allocate_shared<CoverageColumns>(FarVolumePoolAllocator<CoverageColumns>(memory_));
+        columns->source = impl_->serving;
+        columns->world = world;
+        columns->generation = world->water_seed_terrain_generation();
+        impl_->columns = columns;
+        return columns;
+    } catch (const std::bad_alloc&) {
+        return {};
+    }
 }
 
 struct FarWorldAuthorityProducer::FrozenContext {
@@ -1089,6 +1315,7 @@ struct FarWorldAuthorityProducer::FrozenContext {
         , source(implementation->serving)
         , world(&sampling_world)
         , world_owner(owner)
+        , pristine_row(sampling_world)
         , request(capture_request)
         , policy(capture_policy)
         , limits(capture_limits)
@@ -1114,6 +1341,59 @@ struct FarWorldAuthorityProducer::FrozenContext {
     std::shared_ptr<const SourceCapture> source;
     const Systems::SHIELD_WorldSystem* world;
     std::shared_ptr<const Systems::SHIELD_WorldSystem> world_owner;
+    Systems::FarDensityRow pristine_row;
+    std::shared_ptr<CoverageColumns::Tile> columns;
+    void BindColumns(bool discovery) {
+        const auto impl = producer.lock();
+        const auto cache = impl ? impl->columns.lock() : nullptr;
+        if (!cache || !world_owner || cache->source.lock() != source ||
+            cache->world.lock() != world_owner ||
+            cache->generation != world->water_seed_terrain_generation())
+            return;
+
+        if (!discovery) {
+            for (auto& tile : cache->tiles) {
+                if (tile && tile->complete && tile->key == request.key &&
+                    tile->identity == frozen.content_identity) {
+                    columns = std::move(tile);
+                    break;
+                }
+            }
+            return;
+        }
+
+        // Keep a full image's headroom in the source pool. Tight pools
+        // and small sampling limits use the ordinary point callbacks.
+        using Tile = CoverageColumns::Tile;
+        const auto& memory = impl->state->limits.memory;
+        const auto available = memory->limit() - memory->used();
+        if (limits.max_height_samples < 2 * Tile::side * Tile::side ||
+            available < limits.max_bytes || available - limits.max_bytes < sizeof(Tile))
+            return;
+        const auto slot = std::find(cache->tiles.begin(), cache->tiles.end(), nullptr);
+        if (slot == cache->tiles.end())
+            return;
+        try {
+            columns = std::allocate_shared<Tile>(FarVolumePoolAllocator<Tile>(memory));
+            columns->key = request.key;
+            columns->identity = frozen.content_identity;
+            *slot = columns;
+        } catch (const std::bad_alloc&) {
+            // Reuse is optional.
+        }
+    }
+    std::size_t ColumnIndex(std::int64_t x, std::int64_t z) const {
+        const auto tier = FarTierAt(request.key.tier);
+        // Admission rejects unknown tiers before columns exist.
+        if (!tier)
+            return 0;
+        const auto edge = std::int64_t(tier->tile_edge_meters);
+        const auto step = std::int64_t(tier->sample_spacing_meters);
+        const auto ix = (x - request.key.x * edge) / step + 1;
+        const auto iz = (z - request.key.z * edge) / step + 1;
+        return static_cast<std::size_t>(iz * std::int64_t{CoverageColumns::Tile::side} + ix);
+    }
+    bool has_terrain = false;
     FarVolumeRequest request;
     FrozenPolicy policy;
     FarFrozenCaptureLimits limits;
@@ -1413,6 +1693,7 @@ struct FarWorldAuthorityProducer::FrozenComposition {
                       (!record.material.empty() && record.material.size() != samples)))) {
                     return {Error::AuthorityUnavailable, FarFrozenCaptureError::None};
                 }
+                c.has_terrain |= record.terrain;
                 scalar = 0;
                 phase = Phase::Terrain;
                 break;
@@ -1475,6 +1756,7 @@ struct FarWorldAuthorityProducer::FrozenComposition {
                 }
                 if (result.complete) {
                     c.Bind();
+                    c.BindColumns(discovery);
                     if (discovery) {
                         phase = Phase::CoverageRecords;
                         cursor = 0;
@@ -1513,17 +1795,36 @@ struct FarWorldAuthorityProducer::FrozenComposition {
                     input->source.use = c.frozen.use;
                     input->source.session_water_resolution = c.frozen.session_water_resolution;
                     input->source.committed = std::cref(c.frozen.committed);
+                    input->source.overlays = c.source->committed.overlays;
                     input->source.parked = std::cref(c.frozen.parked);
                     input->source.live = std::cref(c.frozen.live);
                     input->source.water = std::cref(c.frozen.water);
                     input->source.parked_water = std::cref(c.frozen.parked_water);
                     input->source.live_water = std::cref(c.frozen.live_water);
+                    if (c.columns) {
+                        // Same closed lattice regardless of the final vertical
+                        // span. Discovery already resolved all three layers.
+                        input->source.pristine.height = [&c](std::int64_t x, std::int64_t z) {
+                            return c.columns->heights[c.ColumnIndex(x, z)];
+                        };
+                        input->source.water = [&c](std::int64_t x, std::int64_t z) {
+                            return c.columns->water[c.ColumnIndex(x, z)];
+                        };
+                        input->source.parked_water = {};
+                        input->source.live_water = {};
+                    }
                     input->regions = {&c.region, 1};
                     input->owner = context;
                     input->current = FrozenContext::Current;
                     auto bounded = c.limits;
                     bounded.work = &c.work;
+                    if (!c.world_owner)
+                        bounded.frame_slice = nullptr;
                     observation.Start(input, bounded, c.pool);
+                    // Only the retained world path can batch a proven pristine
+                    // tile. Water has its own independent layer resolution.
+                    if (c.world_owner && !c.has_terrain)
+                        observation.pristine_row_ = &c.pristine_row;
                     phase = Phase::Capture;
                 }
                 break;
@@ -1610,7 +1911,7 @@ struct FarWorldAuthorityProducer::FrozenComposition {
             return {};
         }
         if (phase == Phase::CoverageWater) {
-            constexpr std::size_t side = 131;
+            constexpr auto side = CoverageColumns::Tile::side;
             if (cursor == side * side) {
                 if (coverage.Start(coverage_intent, c.frozen.content_identity) !=
                     FarVolumeFacadeError::None) {
@@ -1642,6 +1943,13 @@ struct FarWorldAuthorityProducer::FrozenComposition {
             if (!sample || !std::isfinite(sample->surface_height)) {
                 return {Error::WaterUnavailable, FarFrozenCaptureError::None};
             }
+            if (c.columns) {
+                if (!c.work.ChargeHeight())
+                    return {Error::None, FarFrozenCaptureError::WorkLimit};
+                c.columns->heights[cursor] =
+                    c.world->GetTerrainHeightAt(static_cast<float>(x), static_cast<float>(z));
+                c.columns->water[cursor] = *sample;
+            }
             if (sample->wet) {
                 Extend(sample->surface_height, sample->surface_height);
             }
@@ -1656,12 +1964,13 @@ struct FarWorldAuthorityProducer::FrozenComposition {
                 phase = Phase::CoveragePublish;
                 return {};
             }
-            if (!c.work.ChargeHeight()) {
+            if (!c.columns && !c.work.ChargeHeight()) {
                 return {Error::None, FarFrozenCaptureError::WorkLimit};
             }
             const auto [x, z] = coverage.Column();
-            const auto height =
-                c.world->GetTerrainHeightAt(static_cast<float>(x), static_cast<float>(z));
+            const auto height = c.columns ? c.columns->heights[c.ColumnIndex(x, z)]
+                                          : c.world->GetTerrainHeightAt(static_cast<float>(x),
+                                                                        static_cast<float>(z));
             if (coverage.Observe(height) != FarVolumeFacadeError::None) {
                 return {Error::None, FarFrozenCaptureError::NonFiniteSample};
             }
@@ -1679,6 +1988,8 @@ struct FarWorldAuthorityProducer::FrozenComposition {
         try {
             const auto scope = context->world->acquire_worldgen_sample_scope();
             while (result.work < budget) {
+                if (!discovery && context->world_owner && context->limits.ShouldYield())
+                    break;
                 if (!FrozenContext::Current(context.get())) {
                     const auto impl = context->producer.lock();
                     result.result =
@@ -1692,9 +2003,12 @@ struct FarWorldAuthorityProducer::FrozenComposition {
                     result.result.capture = FarFrozenCaptureError::DeadlineExceeded;
                     break;
                 }
-                ++result.work;
                 if (phase == Phase::Capture) {
-                    const auto captured = observation.Pump(1, output);
+                    // Observation carries the same source guard and both
+                    // deadlines. Forward the unused allowance without nesting
+                    // a second producer pump around each scalar.
+                    const auto captured = observation.Pump(budget - result.work, output);
+                    result.work += captured.work;
                     result.complete = captured.complete;
                     result.result.capture = captured.error;
                     if (captured.error == FarFrozenCaptureError::DeadlineExceeded ||
@@ -1706,6 +2020,7 @@ struct FarWorldAuthorityProducer::FrozenComposition {
                         result.result.source = Error::WaterUnavailable;
                     }
                 } else {
+                    ++result.work;
                     result.result = Step();
                 }
                 if (discovery) {
@@ -1716,6 +2031,8 @@ struct FarWorldAuthorityProducer::FrozenComposition {
                         result.result = {Error::None, FarFrozenCaptureError::DeadlineExceeded};
                     } else if (result.result.ok() && phase == Phase::CoveragePublish &&
                                coverage_output) {
+                        if (context->columns)
+                            context->columns->complete = true;
                         *coverage_output = coverage_request;
                         result.complete = true;
                     }
