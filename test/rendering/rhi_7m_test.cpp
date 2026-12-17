@@ -9,6 +9,7 @@
 
 #include <array>
 #include <fstream>
+#include <optional>
 #include <type_traits>
 
 namespace {
@@ -240,13 +241,19 @@ void range_controls(Rhi::SceneDraw draw, GLuint fbo, const Pixels& expected) {
     b = {};
     reject(draw); // Stale argument buffer.
     draw.range = Rhi::IndexedRange{3};
-    auto other = Rhi::SceneGeometry::upload(vertices, indices);
-    const auto retired = other.handle();
-    const auto aliases = Resources::mesh_names(retired);
-    auto moved = std::move(other);
-    EXPECT_FALSE(other.handle());
+    Rhi::GeometryHandle retired;
+    Rhi::Gl::MeshNames aliases{};
+    std::optional<Rhi::SceneGeometry> moved;
+    {
+        auto other = Rhi::SceneGeometry::upload(vertices, indices);
+        retired = other.handle();
+        aliases = Resources::mesh_names(retired);
+        moved.emplace(std::move(other));
+        // The moved-from owner is destroyed here and must not retire the geometry.
+    }
+    EXPECT_TRUE(moved->handle() == retired);
     EXPECT_TRUE(glIsVertexArray(aliases.vao));
-    moved = {};
+    *moved = {};
     EXPECT_FALSE(glIsVertexArray(aliases.vao));
     EXPECT_FALSE(glIsBuffer(aliases.vbo));
     EXPECT_FALSE(glIsBuffer(aliases.ebo));
