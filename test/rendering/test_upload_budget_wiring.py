@@ -4343,6 +4343,18 @@ class UniformCacheWiring(unittest.TestCase):
 class AerialIlluminationTests(unittest.TestCase):
     """Pin the CPU mirror to the shipping mist and extinction expressions."""
 
+    def test_aerial_uses_the_same_storm_as_the_sky(self):
+        context = body(read(RENDERING / "RenderPipeline.cpp"),
+                       "RenderContext RenderPipeline::make_aerial_context(")
+        for field, source in (("weather_state", "&m_weather_state"),
+                              ("weather_type", "m_weather_type"),
+                              ("weather_intensity", "m_weather_intensity")):
+            self.assertIn(f"ctx.{field} = {source};", context)
+        aerial = compact(body(read(RENDERING / "passes/AerialPass.cpp"), "void AerialPass::execute("))
+        self.assertIn("ResolveWeatherOverlayState(", aerial)
+        self.assertIn("ctx.weather_type, ctx.weather_intensity", aerial)
+        self.assertIn('{"u_stormIntensity", weather.storm_intensity}', aerial)
+
     def test_mist_density_and_colour_each_have_one_day_envelope(self):
         shader = read(ROOT / 'res/shaders/volumetric_lighting.frag')
         mirror = read(ROOT / 'src/luminumbra_client/rendering/FarWorldFog.h')

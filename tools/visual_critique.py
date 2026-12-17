@@ -154,6 +154,178 @@ HARD_FLAGS.update({"SKY_DECK_STREAKS_NATIVE", "SKY_DECK_FLAT_NATIVE", "HORIZON_R
                    "HORIZON_BRIGHT_BAND", "AURORA_PANEL_STEPS"})
 
 
+# Showcase bounds are in RGB8 display levels. Provisional until the native
+# recapture. Use the same camera and weather for the two sides of a comparison.
+HARD_FLAGS.update({"MOON_DISC_MISSING", "NIGHT_HORIZON_BAND", "AURORA_STRAIGHT_EDGE",
+                   "STORM_FOG_TINT", "SHRUB_DISC"})
+
+
+def moon_disc(a, camera, toward):
+    """Compact bright component at the projected moon. None means out of view."""
+    if toward[1] <= 0 or not camera:
+        return None
+    if "forward" in camera:
+        front = np.asarray(camera["forward"], dtype=float)
+        fov = camera.get("vertical_fov_degrees", 45)
+    elif "yaw" in camera and "pitch" in camera:
+        yaw, pitch = map(math.radians, (camera["yaw"], camera["pitch"]))
+        front = np.array([math.cos(yaw)*math.cos(pitch), math.sin(pitch),
+                          math.sin(yaw)*math.cos(pitch)])
+        fov = camera.get("fov", 45)
+    else:
+        return None
+    right = np.cross(front, (0, 1, 0))
+    depth = np.dot(toward, front)
+    if depth <= 0 or np.linalg.norm(right) < 1e-6:
+        return None
+    right /= np.linalg.norm(right)
+    h, w = a.shape[:2]
+    scale = h / (2 * math.tan(math.radians(fov)/2) * depth)
+    x = w/2 + scale * np.dot(toward, right)
+    y = h/2 - scale * np.dot(toward, np.cross(right, front))
+    # The shader's soft limb starts at dot=.996. Search to twice that
+    # angular radius, allowing off-axis perspective stretching.
+    radius = max(2., .09*scale)
+    if not (0 <= x < w and 0 <= y < h):
+        return None
+    left, top = max(0, int(x-2*radius)), max(0, int(y-2*radius))
+    roi = luma(a[top:math.ceil(y+2*radius), left:math.ceil(x+2*radius)])
+    blobs, _ = frame_defects.components(roi >= 190, True, max(6, int(.15*radius**2)))
+    for c in blobs:
+        dx = left + (c["x0"]+c["x1"]+1)/2 - x
+        dy = top + (c["y0"]+c["y1"]+1)/2 - y
+        bw, bh = c["x1"]-c["x0"]+1, c["y1"]-c["y0"]+1
+        if (math.hypot(dx, dy) <= .6*radius and max(bw, bh) <= 2.8*radius
+                and min(bw, bh) >= .4*max(bw, bh) and c["pixels"] >= .5*bw*bh):
+            return c["pixels"]
+    return 0
+
+
+def night_horizon_step(a, horizon, fov):
+    """Median column change over ~.005 radians, including multi-row ramps."""
+    h = len(a)
+    focal = h / (2*math.tan(math.radians(fov)/2))
+    stride = max(1, round(.005*focal))
+    end = int(horizon)
+    band = luma(a[max(0, end-round(.11*focal)):end])
+    if not 0 < end <= h or len(band) <= stride:
+        return None
+    # Only a coherent step across most columns counts. A jagged treeline
+    # moves between columns and isolated stars have negligible support.
+    steps = np.median(band[:-stride] - band[stride:], axis=1)
+    return float(np.abs(steps).max() * .005*focal/stride)
+
+
+def aurora_straight_edge(sky):
+    """Longest uninterrupted horizontal or vertical boundary in the teal mask."""
+    r, g, b = sky.transpose(2, 0, 1)
+    mask = (g-r >= 24) & (g >= b-6) & (b-r >= 10)
+    longest = 0
+    for plane in (mask, mask.T):
+        edge = plane[1:] != plane[:-1]
+        if edge.size:
+            # Distances since the last non-edge, without counting image borders.
+            x = np.arange(1, edge.shape[1]+1, dtype=np.int32)
+            last = np.maximum.accumulate(np.where(edge, 0, x), axis=1)
+            longest = max(longest, int((x-last).max()))
+    return longest
+
+
+def storm_fog_hue(ground):
+    """Estimate the veil from smooth lower-scene tiles, excluding green cover."""
+    h, w = ground.shape[:2]
+    size = max(4, h//24)
+    if min(h, w) < size:
+        return None
+    tiles = ground[:h//size*size, :w//size*size].reshape(h//size, size, w//size, size, 3)
+    # Reject textured soil, near-black shadow, highlights and green objects.
+    rgb = tiles.mean(axis=(1, 3))
+    r, g, b = rgb.transpose(2, 0, 1)
+    smooth = tiles.std(axis=(1, 3)).max(axis=-1) <= 6
+    fog = smooth & (g >= 28) & (g <= 230) & (g-r <= np.maximum(8, .5*(g-b)))
+    if fog.sum() < max(4, .1*fog.size):
+        return None
+    r, g, b = rgb[fog].T
+    chroma = rgb[fog].max(axis=1) - rgb[fog].min(axis=1)
+    # Yellow-brown through yellow-green (35..90 degrees). Ignore neutral
+    # quantization noise, where hue alone is unstable.
+    olive = (chroma >= 8) & (g-b >= .58*chroma) & (r-b >= .5*chroma)
+    return {"chroma": float(np.percentile(chroma, 75)), "olive_fraction": float(olive.mean())}
+
+
+def shrub_disc_iou(ground):
+    """Best overlap of a complete green silhouette with its equal-area disc."""
+    r, g, b = ground.transpose(2, 0, 1)
+    mask = (g > r+8) & (g > b+8) & (g > 35)
+    blobs, _ = frame_defects.components(mask, True, min_pixels=80)
+    best = 0.
+    for c in blobs:
+        if (min(c["x0"], c["y0"]) == 0 or c["x1"]+1 == mask.shape[1]
+                or c["y1"]+1 == mask.shape[0]):
+            continue
+        y, left, right = c["rows"], c["c0"], c["c1"]
+        area = c["pixels"]
+        cx = np.dot(right-left, left+right-1)/(2*area)
+        cy = np.dot(right-left, y)/area
+        # Intersect horizontal runs analytically. No per-blob frame allocations.
+        radius2 = area/math.pi
+        half = np.sqrt(np.maximum(0, radius2 - (y-cy)**2))
+        lengths = np.minimum(right, np.floor(cx+half)+1) - np.maximum(left, np.ceil(cx-half))
+        overlap = np.maximum(0, lengths[half > 0]).sum()
+        best = max(best, float(overlap/(2*area-overlap)))
+    return best
+
+
+def showcase_metrics(a, m):
+    metrics, flags = {}, []
+    h = len(a)
+    if m.get("storm") or m.get("weather") == "storm":
+        if not m.get("pitched_up") and m.get("angle") != "water":
+            # Keep native resolution. A distant card can be only ten pixels
+            # wide even in a large capture.
+            ground = a[h//2:]
+            fog = metrics["storm_fog"] = storm_fog_hue(ground)
+            if fog and (fog["chroma"] > 18 or fog["olive_fraction"] > .1):
+                flags.append("STORM_FOG_TINT")
+            metrics["shrub_disc_iou"] = shrub_disc_iou(ground)
+            if metrics["shrub_disc_iou"] >= .90:
+                flags.append("SHRUB_DISC")
+        return metrics, flags
+    if (m.get("tod") != "night" or m.get("weather") not in (None, "clear", "none")
+            or m.get("cloud_coverage", 0) >= SKY_BAND_CLEAR_CLOUD_COVERAGE_MAX
+            or m.get("angle") == "water"):
+        return metrics, flags
+    camera = m.get("camera", {})
+    fov = camera.get("vertical_fov_degrees", camera.get("fov", 45 if camera else 75))
+    if not 0 < fov < 180:
+        raise ValueError("invalid camera field of view")
+    pitch = math.radians(camera.get("pitch", 25 if m.get("pitched_up") else 0))
+    if "forward" in camera:
+        pitch = math.asin(np.clip(camera["forward"][1], -1, 1))
+    horizon = h/2 * (1 + math.tan(pitch)/math.tan(math.radians(fov)/2))
+    if not m.get("pitched_down") and horizon > 0:
+        sky = a[:min(h, int(horizon))]
+        edge = metrics["aurora_edge_pixels"] = aurora_straight_edge(sky)
+        if edge >= max(14, .18*h):
+            flags.append("AURORA_STRAIGHT_EDGE")
+        step = metrics["night_horizon_step"] = night_horizon_step(a, horizon, fov)
+        if step is not None and step > 6:
+            flags.append("NIGHT_HORIZON_BAND")
+    if camera:
+        # The moon is opposite the sun. Native manifests record the actual
+        # sun travel direction, including seasonal tilt. Scene recipes without
+        # a manifest use the season-neutral ComputeSunGeometry convention.
+        if "sun_travel" in m:
+            toward = np.asarray(m["sun_travel"])
+        else:
+            angle = 2*math.pi*float(m.get("time_of_day", .5))
+            toward = np.array((math.sin(angle), -math.cos(angle), -.2))
+        pixels = metrics["moon_disc_pixels"] = moon_disc(a, camera, toward/np.linalg.norm(toward))
+        if pixels == 0:
+            flags.append("MOON_DISC_MISSING")
+    return metrics, flags
+
+
 def isolated_step(values, slack):
     steps = np.abs(np.diff(values))
     if not len(steps):
@@ -351,6 +523,9 @@ def analyze_array(a, m):
     band_metrics, band_flags = capture_band_metrics(a, m)
     metrics.update(band_metrics)
     flags.extend(sorted(band_flags))
+    scene_metrics, scene_flags = showcase_metrics(a, m)
+    metrics.update(scene_metrics)
+    flags.extend(scene_flags)
     # Brightness-normalized micro-contrast: |Laplacian| / mean-luma is light-independent,
     # so the SAME texture scores identically at noon and dusk (the raw |Laplacian| above
     # scales with luma and spuriously fails dim-but-textured terrain). This is the metric
@@ -562,20 +737,38 @@ def analyze_scene(image_path, config=None, weather=None, time_of_day=None):
     weather (snow streaks need weather "snow"; floating dots need dry weather) and
     the sun elevation implied by the time of day. Returns {file, weather,
     time_of_day, sun_elevation, flags, metrics}."""
+    conf = {}
     if config:
         with open(config, encoding="utf-8") as source:
             conf = json.load(source)
-        if weather is None:
-            raw = conf.get("weather")
-            weather = raw.get("type") if isinstance(raw, dict) else raw
-        if time_of_day is None:
-            time_of_day = conf.get("time_of_day")
+    settings = conf.get("render_settings", {})
+    if weather is None:
+        raw = conf.get("weather")
+        weather = raw.get("type") if isinstance(raw, dict) else raw
+        if "weather_type" in settings:
+            types = ("none", "rain", "snow", "fog", "storm")
+            index = settings["weather_type"]
+            if not isinstance(index, int) or not 0 <= index < len(types):
+                raise ValueError("invalid manifest weather_type")
+            weather = types[index]
+    if time_of_day is None:
+        time_of_day = settings.get("time_of_day", conf.get("time_of_day"))
     if weather in ("none", "clear", ""):
         weather = None
     sun_elevation = (frame_defects.sun_elevation_from_time_of_day(float(time_of_day))
                      if time_of_day is not None else None)
-    found = frame_defects.analyze_frame_defects(load(image_path), weather=weather,
-                                                sun_elevation=sun_elevation)
+    meta = dict(weather=weather, time_of_day=time_of_day, camera=conf.get("camera", {}),
+                cloud_coverage=settings.get("cloud_coverage", conf.get("clouds", {}).get("coverage", 0)))
+    if all("sun_direction_"+axis in settings for axis in "xyz"):
+        meta["sun_travel"] = [settings["sun_direction_"+axis] for axis in "xyz"]
+        sun_elevation = math.degrees(math.asin(np.clip(-meta["sun_travel"][1], -1., 1.)))
+    if sun_elevation is not None and sun_elevation < -18:
+        meta["tod"] = "night"
+    a = load(image_path)
+    found = frame_defects.analyze_frame_defects(a, weather=weather, sun_elevation=sun_elevation)
+    metrics, flags = showcase_metrics(a, meta)
+    found["metrics"].update(metrics)
+    found["flags"].extend(flags)
     return {"file": os.path.basename(image_path), "weather": weather,
             "time_of_day": time_of_day, "sun_elevation": sun_elevation,
             "flags": found["flags"], "metrics": found["metrics"]}
@@ -584,7 +777,7 @@ def _scene_main(args, strict):
     import argparse
     parser = argparse.ArgumentParser(prog="visual_critique.py scene")
     parser.add_argument("image")
-    parser.add_argument("--config")
+    parser.add_argument("--config", help="Scene config or capture manifest (includes seasonal sun direction)")
     parser.add_argument("--weather")
     parser.add_argument("--time-of-day",
                         type=lambda value: frame_defects.SWEEP_TIME_OF_DAY["dusk"] if value == "dusk" else float(value),
