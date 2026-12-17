@@ -18,7 +18,10 @@ TEST_P(QualificationBake, MeasuredEditCommitsAndBakesEveryTier) {
     const auto root = std::filesystem::path(LUMINUMBRA_SOURCE_ROOT);
     std::ifstream input(root / "tools/perf/fixtures" / GetParam());
     const auto script = Measurement::Traversal::read(input);
-    ASSERT_TRUE(script.commit_and_bake);
+    if (!script.commit_and_bake.has_value()) {
+        FAIL() << "qualification script lost its commit-and-bake tick";
+    }
+    ASSERT_FALSE(script.actions.empty());
     TestSupport::HeadlessRoot storage;
     JobSystem jobs;
     jobs.startup(1);
@@ -55,15 +58,17 @@ TEST_P(QualificationBake, MeasuredEditCommitsAndBakesEveryTier) {
         }
     }
     const auto edit_frame = 399u + static_cast<unsigned>(script.actions.back().tick);
-    if (!script.commit_and_bake.has_value()) {
-        FAIL() << "qualification script lost its commit-and-bake tick";
-    }
     const auto frame = 399u + static_cast<unsigned>(*script.commit_and_bake);
     const auto result = Measurement::qualification_checkpoint(
         session, script, edit_frame, frame, World::FarCaveMode::BandLimited);
     EXPECT_EQ(result.at("committed"), true);
     EXPECT_EQ(result.at("frame"), frame);
     EXPECT_EQ(result.at("edit_frame"), edit_frame);
+    const auto& edit = script.actions.back();
+    EXPECT_EQ(result.at("edit").at("name"), edit.name);
+    EXPECT_EQ(result.at("edit").at("tick"), edit.tick);
+    EXPECT_EQ(result.at("edit").at("position"), nlohmann::json(edit.position));
+    EXPECT_EQ(result.at("edit").at("radius"), edit.radius);
     EXPECT_GT(result.at("generation"), result.at("previous_generation"));
     EXPECT_EQ(result.at("snapshot_digest"),
               Measurement::saved_world_digest(session.GetWorldSaveDir()));
