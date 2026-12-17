@@ -1,4 +1,4 @@
-#include "rendering/passes/GlassRevealTarget.h"
+#include "rendering/rhi/gl/GlassRevealTarget.h"
 
 #include <gtest/gtest.h>
 
@@ -6,7 +6,7 @@
 #include <limits>
 
 namespace {
-using namespace Luminumbra::Rendering;
+using namespace Luminumbra::Rendering::Rhi::Gl;
 
 constexpr GlassRevealDonor MatchingDonor() {
     return {.is_texture = true,

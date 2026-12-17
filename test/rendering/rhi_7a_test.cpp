@@ -1,0 +1,318 @@
+#include "../performance/shieldrt_gl_harness.h"
+#include "core/IsolationConfig.h"
+#include "rendering/Camera.h"
+#include "rendering/FarWorldReplayGl.h"
+#include "rendering/RenderResourceRegistry.h"
+#include "rendering/Shader.h"
+#include "rendering/passes/GBufferPass.h"
+#include "rendering/passes/StaticDrawPass.h"
+#include "rendering/rhi/DebugGroups.h"
+#include "rhi_7a_fixture.h"
+
+#include <utility>
+
+namespace {
+using namespace Luminumbra;
+using namespace Luminumbra::Rendering;
+using TestSupport::MigrationCapture;
+namespace Panels = TestSupport::Authored;
+namespace SH = Client::ScenarioHarness;
+
+GLint value(GLenum key) {
+    GLint result = 0;
+    glGetIntegerv(key, &result);
+    return result;
+}
+
+struct Trace {
+    static inline PFNGLDRAWELEMENTSPROC draw;
+    static inline std::string events;
+    static inline int expected_depth;
+    static void APIENTRY submit(GLenum mode, GLsizei count, GLenum type, const void* offset) {
+        EXPECT_EQ(mode, GL_TRIANGLES);
+        EXPECT_EQ(count, 6);
+        EXPECT_EQ(type, GL_UNSIGNED_INT);
+        EXPECT_EQ(offset, nullptr);
+        EXPECT_TRUE(glIsEnabled(GL_DEPTH_TEST));
+        EXPECT_EQ(value(GL_DEPTH_FUNC), GL_GREATER);
+        EXPECT_EQ(value(GL_DEPTH_WRITEMASK), GL_TRUE);
+        EXPECT_FALSE(glIsEnabled(GL_BLEND));
+        EXPECT_FALSE(glIsEnabled(GL_FRAMEBUFFER_SRGB));
+        EXPECT_EQ(value(GL_CULL_FACE_MODE), GL_BACK);
+        EXPECT_EQ(Rhi::debug_group_depth(), expected_depth);
+        events += value(GL_FRONT_FACE) == GL_CW ? 'M' : glIsEnabled(GL_CULL_FACE) ? 'C' : 'D';
+        draw(mode, count, type, offset);
+    }
+    explicit Trace(bool external_gbuffer = false) {
+        expected_depth = external_gbuffer ? 2 : 1;
+        events.clear();
+        draw = std::exchange(glDrawElements, submit);
+    }
+    ~Trace() {
+        glDrawElements = draw;
+    }
+};
+
+// Fail the upload check after the real texture is populated. Its name must
+// retire on rollback even when all earlier bindings were cache hits.
+struct UploadFailure {
+    static inline PFNGLTEXIMAGE2DPROC image;
+    static inline PFNGLGETERRORPROC error;
+    static inline GLuint texture;
+    static void APIENTRY upload(GLenum target,
+                                GLint level,
+                                GLint format,
+                                GLsizei width,
+                                GLsizei height,
+                                GLint border,
+                                GLenum channels,
+                                GLenum type,
+                                const void* pixels) {
+        image(target, level, format, width, height, border, channels, type, pixels);
+        texture = static_cast<GLuint>(value(GL_TEXTURE_BINDING_2D));
+    }
+    static GLenum APIENTRY check() {
+        return texture ? GL_OUT_OF_MEMORY : error();
+    }
+    UploadFailure() {
+        texture = 0;
+        image = std::exchange(glTexImage2D, upload);
+        error = std::exchange(glGetError, check);
+    }
+    ~UploadFailure() {
+        glTexImage2D = image;
+        glGetError = error;
+    }
+};
+
+struct Scene {
+    RenderResourceRegistry resources;
+    GBufferPass pass;
+    entt::registry entities;
+    Camera camera{{0, 0, 0}, {0, 1, 0}, -90, 0};
+    SH::IsolationConfig isolation;
+    glm::vec4 planes[6]{};
+    RenderContext ctx;
+    GBufferPassInput input;
+    unsigned draws = 0;
+    std::string order;
+
+    Scene() {
+        pass.init_geometry_shader(LUMINUMBRA_SOURCE_ROOT);
+        pass.init_instanced_static_mesh(LUMINUMBRA_SOURCE_ROOT);
+        pass.init_skinned_mesh(LUMINUMBRA_SOURCE_ROOT);
+        ctx.camera = &camera;
+        ctx.registry = &resources;
+        ctx.frustum_planes = planes;
+        ctx.isolation = &isolation;
+        input.root_path = LUMINUMBRA_SOURCE_ROOT;
+        input.authored_draws = Panels::panels();
+        input.submit_terrain_chunks = [](const glm::vec4(&)[6]) {
+            Trace::events += 'T';
+            return TerrainSubmitStats{};
+        };
+        input.submit_ladder = [](const FarWorldPrepareDraw&) {
+            Trace::events += 'L';
+            return FarWorldSubmitStats{};
+        };
+        glClipControl(GL_LOWER_LEFT, GL_ZERO_TO_ONE);
+        glDisable(GL_BLEND);
+        glDisable(GL_DITHER);
+        glClearColor(0, 0, 0, 0);
+    }
+    ~Scene() {
+        glUseProgram(0);
+        pass.reset_shaders();
+        pass.destroy_skinned_mesh();
+        pass.destroy_instanced_static_mesh();
+        pass.destroy_gbuffer(resources);
+    }
+
+    void resize(const RenderView& view) {
+        if (pass.gbuffer().fbo_id)
+            pass.destroy_gbuffer(resources);
+        ctx.screen_width = view.description().width;
+        ctx.screen_height = view.description().height;
+        ctx.gbuffer_projection = glm::make_mat4(view.projection().data());
+        for (std::size_t i = 0; i < 6; ++i)
+            planes[i] = glm::make_vec4(view.frustum_planes()[i].data());
+        input.authored_view = &view;
+        pass.init_gbuffer(resources, ctx.screen_width, ctx.screen_height);
+        glViewport(
+            0, 0, static_cast<GLsizei>(ctx.screen_width), static_cast<GLsizei>(ctx.screen_height));
+    }
+
+    void frame(MigrationCapture& capture,
+               const std::string& label,
+               bool external,
+               bool isolated = false) {
+        SCOPED_TRACE(label);
+        isolation.layer_mask = isolated ? SH::IsolationLayer::Foliage : SH::IsolationLayer::All;
+        input.far_selection.effective = RequestedFarWorldMode(ctx.far_world_ladder);
+        DiagnosticTargets targets;
+        DiagnosticDrawTable table;
+        GBufferDiagnosticCapture diagnostic(targets, table);
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        glEnable(GL_CULL_FACE);
+        Trace trace(external);
+        const auto stats = external ? pass.execute_external(ctx, entities, input)
+                                    : pass.execute(ctx, entities, input, {.cull_enabled = GL_TRUE});
+        EXPECT_EQ(stats.authored_draws, isolated ? 0u : 4u);
+        EXPECT_EQ(stats.authored_indices, isolated ? 0u : 24u);
+        EXPECT_EQ(trace.events, isolated ? "" : ctx.far_world_ladder ? "TLMCDD" : "TMCDD");
+        order += label + "/" + trace.events + "/";
+        draws += static_cast<unsigned>(stats.authored_draws);
+        EXPECT_EQ(value(GL_DRAW_FRAMEBUFFER_BINDING), 0);
+        EXPECT_EQ(value(GL_READ_FRAMEBUFFER_BINDING), 0);
+        EXPECT_TRUE(glIsEnabled(GL_CULL_FACE));
+        EXPECT_EQ(Rhi::debug_group_depth(), 0);
+        ASSERT_EQ(diagnostic.complete(), !isolated);
+        ASSERT_TRUE(diagnostic.snapshot_ready());
+        Panels::read_panels(
+            capture, label, ctx.screen_height, pass.gbuffer().fbo_id, targets, table, isolated);
+    }
+};
+
+TEST(RhiMigration, StaticAlphaAndIsolation) {
+    luminumbra_shieldrt::HiddenGlContext context("authored-static");
+    ASSERT_TRUE(context.ready()) << context.error();
+    MigrationCapture capture(luminumbra_shieldrt::GlString(GL_RENDERER),
+                             luminumbra_shieldrt::GlString(GL_VERSION));
+    const auto small = Panels::view(32);
+    const auto large = Panels::view(48);
+    Scene scene;
+    scene.resize(small);
+    scene.frame(capture, "known", false);
+    scene.frame(capture, "isolated", true, true);
+    scene.ctx.far_world_ladder = true;
+    scene.frame(capture, "ladder", true);
+    scene.ctx.frozen_replay = true;
+    {
+        auto access = MakeFarWorldReplayGlAccess();
+        ReplayGlGuard guard(*access);
+        scene.frame(capture, "replay", false);
+    }
+    scene.ctx.frozen_replay = false;
+    scene.ctx.internal_width = 32;
+    EXPECT_THROW(scene.pass.execute_external(scene.ctx, scene.entities, scene.input),
+                 std::invalid_argument);
+    scene.ctx.internal_width = 0;
+    scene.resize(large);
+    scene.frame(capture, "resize", false);
+    capture.finish(scene.draws, 0, scene.order + "restored/fbo0/cull", glGetError());
+}
+
+// Reject a bad last material before publishing any of the valid prefix.
+// Exercise an installed host's unknown state, including a bound unpack buffer.
+TEST(RhiMigration, StaticRejectsPartialBatch) {
+    luminumbra_shieldrt::HiddenGlContext context("authored-validation");
+    ASSERT_TRUE(context.ready()) << context.error();
+    const auto view = Panels::view(32);
+    const auto snapshot = Panels::panels();
+    RenderResourceRegistry registry;
+    GBuffer target;
+    CreateGBufferTargets(target, registry, 64, 32, true);
+    glClipControl(GL_LOWER_LEFT, GL_ZERO_TO_ONE);
+    glViewport(0, 0, 64, 32);
+    glDepthFunc(GL_LEQUAL);
+    glDepthMask(GL_FALSE);
+    glDisable(GL_DEPTH_TEST);
+    glCullFace(GL_FRONT);
+    glFrontFace(GL_CW);
+    glEnable(GL_BLEND);
+    glEnable(GL_FRAMEBUFFER_SRGB);
+    GLuint buffer = 0, vao = 0;
+    std::array<GLuint, 5> textures{}, samplers{};
+    glCreateBuffers(1, &buffer);
+    glBindBuffer(GL_ARRAY_BUFFER, buffer);
+    glBindBuffer(GL_PIXEL_UNPACK_BUFFER, buffer);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 8);
+    glPixelStorei(GL_UNPACK_ROW_LENGTH, 23);
+    glCreateVertexArrays(1, &vao);
+    glBindVertexArray(vao);
+    glCreateTextures(GL_TEXTURE_2D, 5, textures.data());
+    glGenSamplers(5, samplers.data());
+    for (GLuint i = 0; i < textures.size(); ++i) {
+        glBindTextureUnit(i, textures[i]);
+        glBindSampler(i, samplers[i]);
+    }
+    glActiveTexture(GL_TEXTURE7);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
+    const auto restored = [&] {
+        EXPECT_EQ(value(GL_DRAW_FRAMEBUFFER_BINDING), 0);
+        EXPECT_EQ(value(GL_CURRENT_PROGRAM), 0);
+        EXPECT_EQ(value(GL_DEPTH_FUNC), GL_LEQUAL);
+        EXPECT_FALSE(value(GL_DEPTH_WRITEMASK));
+        EXPECT_FALSE(glIsEnabled(GL_DEPTH_TEST));
+        EXPECT_EQ(value(GL_FRONT_FACE), GL_CW);
+        EXPECT_EQ(value(GL_CULL_FACE_MODE), GL_FRONT);
+        EXPECT_FALSE(glIsEnabled(GL_CULL_FACE));
+        EXPECT_TRUE(glIsEnabled(GL_BLEND));
+        EXPECT_TRUE(glIsEnabled(GL_FRAMEBUFFER_SRGB));
+        EXPECT_EQ(static_cast<GLuint>(value(GL_VERTEX_ARRAY_BINDING)), vao);
+        EXPECT_EQ(static_cast<GLuint>(value(GL_ARRAY_BUFFER_BINDING)), buffer);
+        EXPECT_EQ(static_cast<GLuint>(value(GL_PIXEL_UNPACK_BUFFER_BINDING)), buffer);
+        EXPECT_EQ(value(GL_UNPACK_ALIGNMENT), 8);
+        EXPECT_EQ(value(GL_UNPACK_ROW_LENGTH), 23);
+        EXPECT_EQ(value(GL_ACTIVE_TEXTURE), GL_TEXTURE7);
+        for (GLuint i = 0; i < textures.size(); ++i) {
+            glActiveTexture(GL_TEXTURE0 + i);
+            EXPECT_EQ(static_cast<GLuint>(value(GL_TEXTURE_BINDING_2D)), textures[i]);
+            EXPECT_EQ(static_cast<GLuint>(value(GL_SAMPLER_BINDING)), samplers[i]);
+        }
+        glActiveTexture(GL_TEXTURE7);
+        EXPECT_EQ(glGetError(), GL_NO_ERROR);
+    };
+    {
+        StaticDrawPass pass(LUMINUMBRA_SOURCE_ROOT);
+        restored();
+        Trace trace;
+        const auto first = pass.Render(view, snapshot, target);
+        EXPECT_EQ(first.uploaded_meshes, 2u);
+        EXPECT_EQ(first.uploaded_textures, 2u);
+        EXPECT_EQ(trace.events, "MCDD");
+        restored();
+        trace.events.clear();
+        auto invalid = std::make_shared<StaticDrawSnapshot>(*snapshot);
+        auto last = std::make_shared<StaticMaterial>(*invalid->draws.back().material);
+        last->textures.back().sampler.mag_filter = 0;
+        invalid->draws.back().material = last;
+        EXPECT_THROW(pass.Render(view, invalid, target), std::invalid_argument);
+        EXPECT_TRUE(trace.events.empty()) << "partial indexed submissions: " << trace.events;
+        restored();
+        trace.events.clear();
+        last->textures.back().sampler = {};
+        auto extra = std::make_shared<StaticTexture>();
+        extra->identity = "rejected-emission";
+        extra->mips = {{1, 1, {255, 0, 0, 255}}};
+        last->textures.back().texture = extra;
+        {
+            UploadFailure failure;
+            EXPECT_THROW(pass.Render(view, invalid, target), std::invalid_argument);
+            EXPECT_NE(failure.texture, 0u);
+            EXPECT_FALSE(glIsTexture(failure.texture));
+        }
+        EXPECT_TRUE(trace.events.empty()) << "draws before upload failure: " << trace.events;
+        restored();
+        trace.events.clear();
+        auto wrong = target;
+        wrong.normal_texture = target.albedo_texture;
+        EXPECT_THROW(pass.Render(view, snapshot, wrong), std::invalid_argument);
+        EXPECT_TRUE(trace.events.empty());
+        restored();
+        trace.events.clear();
+        const auto recovered = pass.Render(view, snapshot, target);
+        EXPECT_EQ(trace.events, "MCDD");
+        EXPECT_EQ(recovered.updated_instances, 0u);
+        EXPECT_EQ(recovered.uploaded_meshes, 0u);
+        EXPECT_EQ(recovered.uploaded_textures, 0u);
+        restored();
+    }
+    glDeleteTextures(5, textures.data());
+    glDeleteSamplers(5, samplers.data());
+    glDeleteBuffers(1, &buffer);
+    glDeleteVertexArrays(1, &vao);
+    DestroyGBufferTargets(target, registry);
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+}
+} // namespace

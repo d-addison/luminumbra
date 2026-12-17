@@ -1,8 +1,11 @@
 #pragma once
 
 #include "../RenderResourceHandles.h"
+#include "../TerrainStreamRing.h"
+#include "../TerrainSubmit.h"
 #include <cstddef>
 #include <memory>
+#include <span>
 #include <utility>
 #include <vector>
 
@@ -113,6 +116,7 @@ public:
     void resident_capacity(std::size_t& vertices, std::size_t& indices) const;
 
 private:
+    friend class TerrainStream;
     struct Storage;
     struct Reuse;
     std::unique_ptr<Storage> m_storage;
@@ -152,6 +156,71 @@ private:
     std::vector<u32> m_free_handles;
     std::size_t m_live_count = 0;
 };
+
+// One stream per pipeline. The pass keeps its framebuffer, shader, viewport,
+// depth, clip and cull state. Binding 1 supplies one vec4 origin per command.
+// Spans are consumed synchronously in ascending pool block order.
+class TerrainStream {
+public:
+    struct Command {
+        u32 count;
+        u32 instanceCount; // Exactly one resident per command.
+        u32 firstIndex;    // Index elements from the start of the block.
+        u32 baseVertex;
+        u32 baseInstance; // Absolute origin index across all buckets.
+    };
+    struct Submission {
+        std::span<const Command> commands;
+        std::span<const Vec4> origins;
+        std::span<const TerrainPool::AllocationHandle> residents;
+        std::span<const std::size_t> per_block_count;
+        bool replay = false; // Exclude diagnostic work from production counters.
+        bool frozen = false; // Paired replay also forbids growth and upload markers.
+        std::span<const DiagnosticTerrainDraw> diagnostics{};
+        GBufferDiagnosticCapture* capture = nullptr;
+        TerrainIdentityWriter write_identity = nullptr;
+        bool ladder = false;
+    };
+
+    TerrainStream();
+    ~TerrainStream();
+    TerrainStream(const TerrainStream&) = delete;
+    TerrainStream& operator=(const TerrainStream&) = delete;
+    void submit(TerrainPool& pool, const Submission& submission);
+    void destroy_mdi_buffers();
+    std::size_t buffer_count() const;
+
+    void begin_frame() {
+        m_ring.begin_frame();
+    }
+    std::size_t cursor() const {
+        return m_ring.cursor();
+    }
+    void restore_cursor(std::size_t cursor) {
+        m_ring.restore_cursor(cursor);
+    }
+    const TerrainStreamRing::Diagnostics& diagnostics() const {
+        return m_ring.diagnostics();
+    }
+
+private:
+    struct Storage;
+    std::unique_ptr<Storage> m_storage;
+    TerrainStreamRing m_ring;
+};
+
+// Capture-only submission of one pool bucket, including its unattributed tail.
+// The caller binds the bucket VAO, origin buffer and original indirect buffer.
+// draws is in command order, bounded by 65,536 records; first is its buffer index.
+// A refusal clears the current identity and disables attribution in later buckets.
+void SubmitDiagnosticTerrainBucket(GBufferDiagnosticCapture*& capture,
+                                   std::span<const DiagnosticTerrainDraw> draws,
+                                   std::size_t first,
+                                   std::size_t command_stride,
+                                   bool ladder,
+                                   TerrainPool& pool,
+                                   u32 bucket,
+                                   TerrainIdentityWriter write_identity);
 
 } // namespace Rendering::Rhi
 } // namespace Luminumbra

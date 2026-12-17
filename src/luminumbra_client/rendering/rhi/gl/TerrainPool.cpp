@@ -1,4 +1,6 @@
 #include "../TerrainPool.h"
+#include "../../AttributedGl.h"
+#include "../../FarWorldReplay.h"
 #include "../../UploadBudget.h"
 #include "LegacyLabels.h"
 #include "ResourceTable.h"
@@ -10,6 +12,7 @@
 #include <deque>
 #include <glad/glad.h>
 #include <limits>
+#include <stdexcept>
 #include <string>
 
 namespace Luminumbra::Rendering::Rhi {
@@ -717,6 +720,278 @@ void TerrainPool::destroy() {
     m_free_handles.clear();
     m_live_count = 0;
     m_storage_bytes = 0;
+}
+
+// One offset-zero pair per submission. Replacing a busy store preserves
+// both its name (VAOs and replay) and the backing store of pending draws.
+struct TerrainStream::Storage {
+    struct MdiFrameBuffers {
+        GLuint indirect_buffer = 0;
+        GLuint origin_buffer = 0;
+        std::size_t command_capacity = 0;
+        GLsync completion = nullptr;
+    };
+    std::array<MdiFrameBuffers, TerrainStreamRing::kSlotCount> frames{};
+
+    void ensure_mdi_capacity(MdiFrameBuffers& frame, std::size_t commands, bool orphan);
+};
+
+TerrainStream::TerrainStream()
+    : m_storage(std::make_unique<Storage>()) {}
+
+TerrainStream::~TerrainStream() {
+    destroy_mdi_buffers();
+}
+
+std::size_t TerrainStream::buffer_count() const {
+    std::size_t count = 0;
+    for (const auto& frame : m_storage->frames) {
+        count += frame.indirect_buffer != 0 ? 1u : 0u;
+        count += frame.origin_buffer != 0 ? 1u : 0u;
+    }
+    return count;
+}
+
+void TerrainStream::destroy_mdi_buffers() {
+    for (auto& frame : m_storage->frames) {
+        if (frame.completion)
+            glDeleteSync(frame.completion);
+        if (frame.indirect_buffer)
+            glDeleteBuffers(1, &frame.indirect_buffer);
+        if (frame.origin_buffer)
+            glDeleteBuffers(1, &frame.origin_buffer);
+        frame = {};
+    }
+    m_ring = {};
+}
+
+void TerrainStream::Storage::ensure_mdi_capacity(MdiFrameBuffers& frame,
+                                                 std::size_t commands,
+                                                 bool orphan) {
+    const bool grow =
+        commands > frame.command_capacity || frame.indirect_buffer == 0 || frame.origin_buffer == 0;
+    if (!grow && !orphan)
+        return;
+    const std::size_t new_capacity =
+        grow ? TerrainStreamRing::capacity(commands) : frame.command_capacity;
+    // Check both exact sizes before any GL storage mutation. At most 65,536
+    // commands per pair, 15 current stores: 33.75 MiB for commands + origins.
+    // The driver retains orphaned stores until their previous consumers retire.
+    static_assert(TerrainStreamRing::kMaxCommands == TerrainPool::kMaxAllocations);
+    static_assert(sizeof(Command) == 20 && sizeof(glm::vec4) == 16);
+    const auto byte_limit = static_cast<std::size_t>(std::numeric_limits<GLsizeiptr>::max());
+    const auto command_bytes =
+        TerrainStreamRing::storage_bytes(new_capacity, sizeof(Command), byte_limit);
+    const auto origin_bytes =
+        TerrainStreamRing::storage_bytes(new_capacity, sizeof(glm::vec4), byte_limit);
+
+    // Keep names stable for VAOs and replay state restoration. glBufferData with
+    // null data replaces the store; previous draws retain the old backing store.
+    if (!frame.indirect_buffer)
+        glGenBuffers(1, &frame.indirect_buffer);
+    glBindBuffer(GL_DRAW_INDIRECT_BUFFER, frame.indirect_buffer);
+    glBufferData(
+        GL_DRAW_INDIRECT_BUFFER, static_cast<GLsizeiptr>(command_bytes), nullptr, GL_STREAM_DRAW);
+    if (!frame.origin_buffer)
+        glGenBuffers(1, &frame.origin_buffer);
+    glBindBuffer(GL_ARRAY_BUFFER, frame.origin_buffer);
+    glBufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(origin_bytes), nullptr, GL_STREAM_DRAW);
+    glBindBuffer(GL_ARRAY_BUFFER, 0);
+    glBindBuffer(GL_DRAW_INDIRECT_BUFFER, 0);
+
+    if (grow) {
+        const std::size_t slot = static_cast<std::size_t>(&frame - frames.data());
+        const std::string base = "terrain.mdi." + std::to_string(slot);
+        Gl::label_gl_object(GL_BUFFER, frame.indirect_buffer, base + ".indirect");
+        Gl::label_gl_object(GL_BUFFER, frame.origin_buffer, base + ".origins");
+    }
+    frame.command_capacity = new_capacity;
+}
+
+void SubmitDiagnosticTerrainBucket(GBufferDiagnosticCapture*& capture,
+                                   std::span<const DiagnosticTerrainDraw> draws,
+                                   std::size_t first,
+                                   std::size_t command_stride,
+                                   bool ladder,
+                                   TerrainPool& pool,
+                                   u32 bucket,
+                                   TerrainIdentityWriter write_identity) {
+    if (command_stride != sizeof(TerrainStream::Command) || bucket >= pool.block_count() ||
+        first > TerrainStreamRing::kMaxCommands ||
+        draws.size() > TerrainStreamRing::kMaxCommands - first || (capture && !write_identity))
+        throw std::invalid_argument("Invalid diagnostic bucket");
+    const std::size_t count = draws.size();
+    std::size_t mdi_first = first;
+    // One retirement per bucket covers its individual and batched draws, and
+    // still covers consumed draws if an identity write throws.
+    struct BucketRetirement {
+        TerrainPool& pool;
+        u32 bucket;
+        bool submitted = false;
+        ~BucketRetirement() {
+            if (submitted) {
+                pool.mark_submitted(bucket);
+            }
+        }
+    } retirement{pool, bucket};
+    if (capture) {
+        // Submit each original indirect command once, preserving its index,
+        // base vertex and base instance, in the same pool-bucket order.
+        for (std::size_t draw = first; draw < first + count; ++draw, mdi_first = draw) {
+            const auto& resident = draws[draw - first];
+            write_identity(capture, resident, ladder);
+            if (!capture)
+                break;
+            Luminumbra::Rendering::AttributedGl::Submit(
+                glDrawElementsIndirect,
+                GLenum{GL_TRIANGLES},
+                GLenum{GL_UNSIGNED_INT},
+                reinterpret_cast<const void*>(draw * command_stride));
+            retirement.submitted = true;
+        }
+    }
+    if (mdi_first < first + count) {
+        Luminumbra::Rendering::AttributedGl::Submit(
+            glMultiDrawElementsIndirect,
+            GLenum{GL_TRIANGLES},
+            GLenum{GL_UNSIGNED_INT},
+            reinterpret_cast<const void*>(mdi_first * command_stride),
+            static_cast<GLsizei>(first + count - mdi_first),
+            static_cast<GLsizei>(command_stride));
+        retirement.submitted = true;
+    }
+}
+
+void TerrainStream::submit(TerrainPool& pool, const Submission& submission) {
+    const auto running = submission.commands.size();
+    const auto per_block_count = submission.per_block_count;
+    const auto block_count = pool.block_count();
+    const auto diagnostic_chunks = submission.diagnostics;
+    auto* diagnostic_capture = submission.capture;
+    if (running > TerrainStreamRing::kMaxCommands || submission.origins.size() != running ||
+        submission.residents.size() != running || per_block_count.size() != block_count ||
+        (diagnostic_capture &&
+         (!submission.write_identity || diagnostic_chunks.size() != running)) ||
+        (!diagnostic_capture && !diagnostic_chunks.empty()))
+        throw std::invalid_argument("Invalid terrain submission spans");
+
+    // Validate every slice before advancing the ring, polling a fence or
+    // touching GL. Resolve each nonempty block generation exactly once.
+    std::array<GLuint, TerrainPool::kMaxBlocks> arrays{};
+    std::size_t end = 0;
+    for (std::size_t b = 0; b < block_count; ++b) {
+        const auto count = per_block_count[b];
+        if (!count)
+            continue;
+        if (count > running - end)
+            throw std::invalid_argument("Terrain bucket exceeds command range");
+        const auto& block = pool.m_blocks[b];
+        const auto* mapping = pool.m_storage->mappings.find(block.geometry);
+        if (!mapping)
+            throw std::invalid_argument("Missing terrain bucket");
+        arrays[b] = mapping->vao;
+        const auto first = end;
+        end += count;
+        for (auto i = first; i < end; ++i) {
+            const auto& resident = submission.residents[i];
+            const auto& cmd = submission.commands[i];
+            if (resident.geometry != block.geometry ||
+                !pool.valid_allocation(resident.index, cmd.count))
+                throw std::invalid_argument("Invalid terrain resident");
+            const auto& slice = pool.m_allocations[resident.index];
+            if (slice.block_index != b || slice.geometry_generation != resident.generation ||
+                cmd.firstIndex != slice.index_offset || cmd.baseVertex != slice.vertex_offset ||
+                cmd.instanceCount != 1 || cmd.baseInstance != i ||
+                (diagnostic_capture &&
+                 diagnostic_chunks[i].geometry_generation != resident.generation))
+                throw std::invalid_argument("Stale or mismatched terrain command");
+        }
+    }
+    if (end != running)
+        throw std::invalid_argument("Incomplete terrain buckets");
+    if (!running)
+        return;
+
+    auto& frame = m_storage->frames[m_ring.cursor()];
+    if (submission.frozen && (frame.command_capacity < running || frame.indirect_buffer == 0 ||
+                              frame.origin_buffer == 0))
+        throw std::logic_error("Replay cannot allocate submission buffers");
+    {
+        // Native captures attribute CPU driver work in uploads separately from draws.
+        const bool marker = glPushDebugGroup && glPopDebugGroup && !submission.frozen;
+        if (marker)
+            glPushDebugGroup(GL_DEBUG_SOURCE_APPLICATION, 0u, -1, "Terrain upload");
+        ReplayRollback end_upload_marker([marker]() noexcept {
+            if (marker)
+                glPopDebugGroup();
+        });
+        bool completed = false;
+        if (frame.completion) {
+            // Exactly one poll, zero timeout/flags: never block the render thread.
+            const GLenum status = glClientWaitSync(frame.completion, 0, 0);
+            completed = status == GL_ALREADY_SIGNALED || status == GL_CONDITION_SATISFIED;
+            glDeleteSync(frame.completion);
+            frame.completion = nullptr;
+        }
+        // Parity/scale captures suppress timers while redispatching prepared
+        // frames. Like debug/far replays, they do not count as production submits.
+        const auto allocation = m_ring.acquire(completed, submission.replay || submission.frozen);
+        m_storage->ensure_mdi_capacity(frame, running, allocation.orphan);
+
+        glBindBuffer(GL_DRAW_INDIRECT_BUFFER, frame.indirect_buffer);
+        glBufferSubData(GL_DRAW_INDIRECT_BUFFER,
+                        0,
+                        static_cast<GLsizeiptr>(running * sizeof(Command)),
+                        submission.commands.data());
+        // Same bytes, including baseInstance: each pair has its own offset-zero range.
+        glBindBuffer(GL_ARRAY_BUFFER, frame.origin_buffer);
+        glBufferSubData(GL_ARRAY_BUFFER,
+                        0,
+                        static_cast<GLsizeiptr>(running * sizeof(glm::vec4)),
+                        submission.origins.data());
+        glBindBuffer(GL_ARRAY_BUFFER, 0);
+    }
+    // Also retire partial submissions if diagnostic identity staging throws.
+    // A failed fence leaves null, so the next acquire must orphan this pair.
+    ReplayRollback retire_stream(
+        [&frame]() noexcept { frame.completion = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0); });
+
+    std::size_t first = 0;
+    for (std::size_t b = 0; b < block_count; ++b) {
+        const std::size_t count = per_block_count[b];
+        if (count == 0)
+            continue;
+
+        glBindVertexArray(arrays[b]);
+        // Bind this frame's origin buffer to the VAO's instanced binding (1).
+        // baseInstance is absolute into this buffer, so offset 0 is correct.
+        PreserveReplayObject(ReplayObjectKind::VertexArray, arrays[b]);
+        glBindVertexBuffer(1, frame.origin_buffer, 0, sizeof(glm::vec4));
+        glBindBuffer(GL_DRAW_INDIRECT_BUFFER, frame.indirect_buffer);
+        if (!diagnostic_chunks.empty()) {
+            SubmitDiagnosticTerrainBucket(diagnostic_capture,
+                                          diagnostic_chunks.subspan(first, count),
+                                          first,
+                                          sizeof(Command),
+                                          submission.ladder,
+                                          pool,
+                                          static_cast<u32>(b),
+                                          submission.write_identity);
+        } else {
+            Luminumbra::Rendering::AttributedGl::Submit(
+                glMultiDrawElementsIndirect,
+                GLenum{GL_TRIANGLES},
+                GLenum{GL_UNSIGNED_INT},
+                reinterpret_cast<const void*>(first * sizeof(Command)),
+                static_cast<GLsizei>(count),
+                static_cast<GLsizei>(sizeof(Command)));
+            pool.mark_submitted(static_cast<u32>(b));
+        }
+        first += count;
+    }
+
+    glBindVertexArray(0);
+    glBindBuffer(GL_DRAW_INDIRECT_BUFFER, 0);
 }
 
 } // namespace Luminumbra::Rendering::Rhi
