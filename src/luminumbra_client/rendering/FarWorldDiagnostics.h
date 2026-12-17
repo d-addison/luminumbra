@@ -60,8 +60,12 @@ FarWorldRefusal FarLadderBindingRefusal(FarWorldRefusal configured, AttachHost&&
 // Included in the renderer's integration charge. Serialization allocates only
 // when a recorder/scenario explicitly requests an artifact, never at capture.
 inline constexpr std::size_t kFarWorldDiagnosticTiles = 512;
+// Diagnostic threshold only. A slow worker still owns its slot until reaped.
+inline constexpr std::uint64_t kFarStuckBuildingFrames = 240;
 struct FarWorldTierDiagnostic {
     FarVolumeTierObservation resident;
+    std::size_t stuck_building = 0;
+    std::uint64_t oldest_building_age_frames = 0;
     std::uint64_t evicted_range = 0, evicted_budget = 0, stale_rebuilds = 0;
     std::size_t draws = 0, indices = 0, draw_refusals = 0;
 };

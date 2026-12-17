@@ -5279,9 +5279,14 @@ int main(int argc, char* argv[]) {
         const auto& work = renderPipeline.get_last_mesh_upload_stats();
         const auto pending = work.terrain_uploads_deferred + work.water_uploads_deferred +
                              work.asset_uploads_deferred;
-        const bool waiting = wait.waiting(pending,
-                                          work.terrain_budget.adopted + work.water_budget.adopted +
-                                              work.asset_budget.adopted);
+        // The upload queues can drain while an admitted Ladder target still
+        // has CPU builds in flight. Keep pumping within the same warmup cap.
+        const bool waiting =
+            wait.waiting(pending,
+                         work.terrain_budget.adopted + work.water_budget.adopted +
+                             work.asset_budget.adopted) ||
+            (frame_budget == &warmup_upload_budget &&
+             Measurement::LadderBuildsPending(renderPipeline.far_world_diagnostic()));
         if (frame_budget && (!frame_budget->observe(!waiting) || wait.failed())) {
             LUMINUMBRA_CORE_ERROR("Benchmark upload wait refused during {}", phase);
             exit_code = 2;
@@ -5966,9 +5971,13 @@ int main(int argc, char* argv[]) {
 
         const bool timelapse_waiting =
             g_app.capture.timelapse_frames > 0 && !timelapse_presentation_ready;
+        const bool fixed_view_capture = benchmark_v3 && !traversal &&
+                                        g_app.capture.profile_fly_seconds <= 0.0 &&
+                                        g_app.capture.timelapse_frames <= 0;
         const bool simulate_frame = !timelapse_waiting && !scenario_config.temporal_audit &&
                                     Measurement::frame_simulation_enabled(benchmark_v4,
                                                                           traversal.has_value(),
+                                                                          fixed_view_capture,
                                                                           measuring_v3,
                                                                           g_app.hud.paused,
                                                                           g_app.capture.timeScale);
@@ -8078,14 +8087,15 @@ int main(int argc, char* argv[]) {
                         LUMINUMBRA_CORE_WARN(
                             "  far-refresh: read_bytes={} copied_bytes={} decode_work={} "
                             "source_ms={:.3f} capture_work={} admission_work={} "
-                            "height_observations={}",
+                            "height_observations={} cpu_far_session_ms={:.3f}",
                             work.source_read_bytes,
                             work.source_copied_bytes,
                             work.source_decode_work,
                             work.source_ms,
                             work.capture_work,
                             work.admission_work,
-                            work.admission_height_observations);
+                            work.admission_height_observations,
+                            renderPipeline.get_last_render_pass_stats().cpu_far_session_ms);
                     } else {
                         LUMINUMBRA_CORE_WARN("  far-refresh: work unavailable");
                     }
@@ -8340,7 +8350,8 @@ int main(int argc, char* argv[]) {
             const bool record_warmup =
                 g_app.benchmark.warmupFrames < g_app.capture.render_benchmark_warmup &&
                 (g_app.benchmark.warmupFrames + 1 < g_app.capture.render_benchmark_warmup ||
-                 renderPipeline.render_uploads_settled());
+                 (renderPipeline.render_uploads_settled() &&
+                  !Measurement::LadderBuildsPending(renderPipeline.far_world_diagnostic())));
             const bool record_measured =
                 upload_warmup_complete &&
                 g_app.benchmark.measuredFrames < g_app.capture.render_benchmark_frames;
@@ -8535,6 +8546,12 @@ int main(int argc, char* argv[]) {
                                         "benchmark_capture",
                                         g_app.capture.render_benchmark_path,
                                         &capture_upload_budget)) {
+                runtime_state_recorder.capture("render_benchmark_complete",
+                                               &jobSystem,
+                                               gameSession.get(),
+                                               &renderPipeline,
+                                               renderPipeline.far_world_render_frame(),
+                                               last_readiness_report);
                 const double n = static_cast<double>(std::max(1, rb_count));
                 const double np = static_cast<double>(std::max(1, rb_nv_count));
                 const double gpu_sum = rb_total / n;
@@ -8936,8 +8953,10 @@ int main(int argc, char* argv[]) {
                                      rb_nv_ever ? rb_clock / np : 0.0,
                                      j["bound"].get<std::string>());
                 LUMINUMBRA_CORE_INFO(
-                    "  CPU submit breakdown: prepare {:.3f} | shadow {:.3f} | gbuffer {:.3f} "
+                    "  CPU submit breakdown: far_session {:.3f} | prepare {:.3f} | "
+                    "shadow {:.3f} | gbuffer {:.3f} "
                     "(static_prop {:.3f}) | post {:.3f} ms",
+                    j["avg"]["cpu_far_session_ms"].get<double>(),
                     rb_cpu_prep / n,
                     rb_cpu_shadow / n,
                     rb_cpu_gbuf / n,

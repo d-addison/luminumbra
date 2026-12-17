@@ -2100,7 +2100,7 @@ TEST(RenderSmokeTest, ShaderProgramManifestVariantsLink) {
             glDeleteProgram(gl_program);
         }
     }
-    EXPECT_EQ(linked, 71u);
+    EXPECT_EQ(linked, 72u);
     EXPECT_TRUE(DrainGlErrors().empty());
 }
 
@@ -3115,10 +3115,10 @@ namespace {
 class FullscreenFloatProbe {
 public:
     static constexpr int width = 32;
-    FullscreenFloatProbe() {
+    explicit FullscreenFloatProbe(GLint target_format = GL_RGBA32F) {
         glGenTextures(1, &target);
         glBindTexture(GL_TEXTURE_2D, target);
-        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA32F, width, 1, 0, GL_RGBA, GL_FLOAT, nullptr);
+        glTexImage2D(GL_TEXTURE_2D, 0, target_format, width, 1, 0, GL_RGBA, GL_FLOAT, nullptr);
         glGenFramebuffers(1, &fbo);
         glBindFramebuffer(GL_FRAMEBUFFER, fbo);
         glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, target, 0);
@@ -3924,6 +3924,125 @@ TEST(RenderSmokeTest, AmbientDustNeverFormsBrightSpecksOverGround) {
     glDeleteTextures(1, &depth);
     glDeleteFramebuffers(1, &fbo);
     glDeleteTextures(1, &target);
+    glDeleteProgram(program);
+}
+
+TEST(RenderSmokeTest, AmbientDustWarmsOnlySunlitShafts) {
+    using namespace Luminumbra::Rendering;
+    HiddenGlContext context;
+    ASSERT_TRUE(context.ready()) << context.error();
+    const GLuint program =
+        LinkProgram({"particles", "magical_particles.vert", "magical_particles.frag"});
+    ASSERT_NE(program, 0u);
+    FullscreenFloatProbe probe(GL_RGBA16F);
+    glClipControl(GL_LOWER_LEFT, GL_ZERO_TO_ONE);
+    glUseProgram(program);
+    const auto projection = ReversedZPerspective(glm::radians(90.0f), 1.0f, 0.1f, 3200.0f);
+    const auto inverse = glm::inverse(projection);
+    const auto ground = projection * glm::vec4(0, 0, -20, 1);
+    probe.texture(0, {glm::vec4(ground.z / ground.w)});
+    glUniformMatrix4fv(
+        glGetUniformLocation(program, "u_projection"), 1, GL_FALSE, &projection[0][0]);
+    glUniformMatrix4fv(
+        glGetUniformLocation(program, "u_dustClipToWorld"), 1, GL_FALSE, &inverse[0][0]);
+    SetMat4Identity(program, "u_view");
+    glUniform3f(glGetUniformLocation(program, "u_cameraRight"), 1, 0, 0);
+    glUniform3f(glGetUniformLocation(program, "u_cameraUp"), 0, 1, 0);
+    glUniform2f(glGetUniformLocation(program, "u_screenSize"), probe.width, 1);
+    glUniform1f(glGetUniformLocation(program, "u_nearPlane"), 0.1f);
+    glUniform1f(glGetUniformLocation(program, "u_farPlane"), 3200.0f);
+    glUniform3f(glGetUniformLocation(program, "u_sunDirection"), 0, -0.8f, -0.6f);
+    glUniform3f(glGetUniformLocation(program, "u_sunColor"), 1, 1, 1);
+    glUniform3f(glGetUniformLocation(program, "u_ambientColor"), 0.45f, 0.45f, 0.45f);
+
+    // The mote and receiver occupy different cascades so either end of the
+    // shaft can be blocked independently, even with the same bright backdrop.
+    GLuint shadows = 0;
+    glGenTextures(1, &shadows);
+    glActiveTexture(GL_TEXTURE1);
+    glBindTexture(GL_TEXTURE_2D_ARRAY, shadows);
+    glTexStorage3D(GL_TEXTURE_2D_ARRAY, 1, GL_DEPTH_COMPONENT32F, 1, 1, 4);
+    glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    const auto light = glm::ortho(-32.f, 32.f, -32.f, 32.f, 0.1f, 80.f) *
+                       glm::lookAt(glm::vec3(0, 32, 24), glm::vec3(0), glm::vec3(0, 1, 0));
+    const std::array matrices{light, light, light, light};
+    glUniformMatrix4fv(glGetUniformLocation(program, "u_lightSpaceMatrices[0]"),
+                       4,
+                       GL_FALSE,
+                       glm::value_ptr(matrices.front()));
+    glUniform4f(glGetUniformLocation(program, "u_cascadeSplits"), 15, 40, 100, 250);
+    probe.texture(2, {glm::vec4(0.5f, 1, 0, 0)}); // Octahedral +Y ground normal.
+    probe.texture(3, {glm::vec4(0.3f)});
+
+    // Centre an actual peak-life mote on texel 16, with the radial rotation tag.
+    const auto mote = nlohmann::json::parse(
+        ReadTextFile(SourceRoot() / "data/common/particles/ambient_motes.json"));
+    const auto peak = [&](const char* curve) {
+        return mote.at(curve).at(2).get<float>();
+    };
+    for (GLuint attribute = 0; attribute < 7; ++attribute)
+        glDisableVertexAttribArray(attribute);
+    constexpr float kCenter = 1.5f / FullscreenFloatProbe::width;
+    glVertexAttrib3f(0, kCenter, 0, -1.5f);
+    glVertexAttrib1f(1, peak("size_curve"));
+    glVertexAttrib4f(2,
+                     peak("color_r_curve"),
+                     peak("color_g_curve"),
+                     peak("color_b_curve"),
+                     peak("color_a_curve"));
+    glVertexAttribI1ui(3, 0);
+    glVertexAttrib1f(4, -1);
+    glVertexAttrib1f(5, 0);
+    glVertexAttribI1i(6, -128);
+    glEnable(GL_BLEND);
+    ParticlePass::apply_blend_state();
+    const auto contribution =
+        [&](float sun, float mote_depth, float ground_depth, float background) {
+            const std::array depths{mote_depth, ground_depth, 1.f, 1.f};
+            glTextureSubImage3D(
+                shadows, 0, 0, 0, 0, 1, 1, 4, GL_DEPTH_COMPONENT, GL_FLOAT, depths.data());
+            glUniform1f(glGetUniformLocation(program, "u_sunIntensity"), sun);
+            glClearColor(background, background, background, 1);
+            glClear(GL_COLOR_BUFFER_BIT);
+            const auto pixels = probe.draw();
+            EXPECT_FLOAT_EQ(pixels[16].a, 1);
+            // Subtract an uncovered pixel on the same half-float target.
+            return glm::vec3(pixels[16] - pixels[0]);
+        };
+    for (int alpha_batch : {0, 1}) {
+        glUniform1i(glGetUniformLocation(program, "u_alphaBlendBatch"), alpha_batch);
+        const auto delta = contribution(1, 1, 1, 0.435f);
+        const auto rgb =
+            (testing::Message() << delta.r << ", " << delta.g << ", " << delta.b).GetString();
+        RecordProperty(alpha_batch ? "alpha_rgb" : "additive_rgb", rgb);
+        SCOPED_TRACE(rgb);
+        // 0.001 HDR is at least two half-float steps at the composited level.
+        constexpr float kMargin = 0.001f;
+        EXPECT_GT(delta.r, delta.g + kMargin);
+        EXPECT_GT(delta.g, delta.b + kMargin);
+        EXPECT_GT(delta.b, 0.0f);
+        EXPECT_LE(delta.r, 0.435f * 0.42f) << "stay inside the original peak gain";
+        // At UV radius 0.25 the sprite mask is still full but the core has faded.
+        glVertexAttrib3f(0, kCenter + 0.5f * peak("size_curve"), 0, -1.5f);
+        const auto rim = contribution(1, 1, 1, 0.435f);
+        EXPECT_GT(delta.r, rim.r + kMargin);
+        EXPECT_GT(rim.r, 0.7f * delta.r) << "only a faint core";
+        glVertexAttrib3f(0, kCenter, 0, -1.5f);
+        EXPECT_EQ(contribution(1, 0, 1, 0.435f), glm::vec3(0)) << "occluded mote";
+        EXPECT_EQ(contribution(1, 1, 0, 0.135f), glm::vec3(0)) << "shaded ground";
+        EXPECT_EQ(contribution(0, 1, 1, 0.435f), glm::vec3(0)) << "ambient alone";
+    }
+    probe.texture(2, {glm::vec4(0.5f, 0, 0, 0)}); // Back-facing ground.
+    EXPECT_EQ(contribution(1, 1, 1, 0.435f), glm::vec3(0));
+    glUniform3f(glGetUniformLocation(program, "u_sunDirection"), 0, 0.8f, -0.6f);
+    EXPECT_EQ(contribution(1, 1, 1, 0.435f), glm::vec3(0)) << "sun below horizon";
+    glUniform3f(glGetUniformLocation(program, "u_sunDirection"), 0, -0.8f, -0.6f);
+    probe.texture(2, {glm::vec4(0.5f, 1, 0, 0)});
+    probe.texture(3, {glm::vec4(0)});
+    EXPECT_EQ(contribution(1, 1, 1, 0), glm::vec3(0)) << "no light over black";
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+    glDeleteTextures(1, &shadows);
     glDeleteProgram(program);
 }
 
@@ -8182,7 +8301,9 @@ TEST(RenderSmokeTest, RenderFrameworkContractsEmitArtifacts) {
            "\"resolution\":\"screen\",\"clear\":\"load lighting\",\"load_store\":\"store sky "
            "contribution\",\"draw_count_source\":\"skybox_draws\"},\n";
     pass_metadata << "    "
-                     "{\"name\":\"particles\",\"inputs\":[\"particle_instances\",\"gbuffer.depth\"]"
+                     "{\"name\":\"particles\",\"inputs\":[\"particle_instances\",\"gbuffer.depth\","
+                     "\"gbuffer.normal_material\",\"gbuffer.albedo_roughness\",\"shadow.depth_"
+                     "texture_array\"]"
                      ",\"outputs\":[\"lighting.color\"],\"resolution\":\"screen\",\"clear\":\"load "
                      "lighting\",\"load_store\":\"blend forward-lit "
                      "particles\",\"draw_count_source\":\"particle_draws\"},\n";
@@ -12166,11 +12287,11 @@ bool WritePassLayoutSources(const fs::path& root) {
                              "void main() { color = vec4(1.0); }\n");
 }
 
-template<typename Pass>
-void CheckPassLayoutAdoption(const fs::path& root,
-                             std::string_view name,
-                             void (Pass::*initialize)(const fs::path&),
-                             std::size_t rejected_programs) {
+template<typename Pass, typename Init>
+void CheckPassLayoutAdoptionWith(const fs::path& root,
+                                 std::string_view name,
+                                 Init initialize,
+                                 std::size_t rejected_programs) {
     SCOPED_TRACE(name);
     const auto* entry = FindPassShaderLayout(name);
     ASSERT_NE(entry, nullptr);
@@ -12204,7 +12325,7 @@ void CheckPassLayoutAdoption(const fs::path& root,
             }
         } cleanup{pass};
         ProgramDeletionCapture capture;
-        (pass.*initialize)(root);
+        initialize(pass, root);
         EXPECT_EQ(ProgramDeletionCapture::Current().count, rejects ? rejected_programs : 0u);
         if constexpr (requires { pass.shader(); }) {
             const Shader* shader = pass.shader().get();
@@ -12225,6 +12346,18 @@ void CheckPassLayoutAdoption(const fs::path& root,
         EXPECT_EQ(glGetError(), GL_NO_ERROR);
     }
     ASSERT_TRUE(WriteLayoutShader(fragment, compatible));
+}
+
+template<typename Pass>
+void CheckPassLayoutAdoption(const fs::path& root,
+                             std::string_view name,
+                             void (Pass::*initialize)(const fs::path&),
+                             std::size_t rejected_programs) {
+    CheckPassLayoutAdoptionWith<Pass>(
+        root,
+        name,
+        [initialize](Pass& pass, const fs::path& path) { (pass.*initialize)(path); },
+        rejected_programs);
 }
 
 // Observe real driver submissions through the public pass, restoring GL entry points.
@@ -13614,7 +13747,11 @@ TEST(RenderSmokeTest, PassesDiscardLayoutMismatchesAndKeepCompatiblePrograms) {
     ASSERT_TRUE(WritePassLayoutSources(root));
     CheckPassLayoutAdoption(root, "gbuffer_geometry", &GBufferPass::init_geometry_shader, 2);
     CheckPassLayoutAdoption(root, "gbuffer_static", &GBufferPass::init_instanced_static_mesh, 2);
-    CheckPassLayoutAdoption(root, "gbuffer_skinned", &GBufferPass::init_skinned_mesh, 2);
+    CheckPassLayoutAdoptionWith<GBufferPass>(
+        root,
+        "gbuffer_skinned",
+        [](GBufferPass& pass, const fs::path& path) { pass.init_skinned_mesh(path); },
+        2);
     CheckPassLayoutAdoption(root, "gbuffer_impostor", &GBufferPass::init_instanced_static_mesh, 1);
     for (const auto* name : {"ssao", "ssao_blur", "ssao_gtao", "ssao_bilateral_upsample"})
         CheckPassLayoutAdoption(root, name, &SsaoPass::init_shaders, 1);

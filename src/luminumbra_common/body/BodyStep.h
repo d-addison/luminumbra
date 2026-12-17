@@ -100,6 +100,7 @@ struct Decision {
     std::int32_t delta_yaw = 0;
     std::int32_t pitch = 0;
     std::uint16_t stamina_cost = 0;
+    std::uint32_t mass_g = 0; // zero keeps the original equal split of pair impulses
 };
 
 // Strafe and Forward axes scaled by pace, turned by the post-look yaw. A
@@ -133,6 +134,12 @@ struct StepHooks {
     std::function<std::uint64_t(const BodyKey&, const BodyState&, PoseBoundary)> pose;
     // Last gate before anything commits. false refuses the whole step.
     std::function<bool(const BodyKey&, const BodyState&)> settle;
+    // Optional stateful alternative to decide. Both hooks write only scratch.
+    // Posture uses the motion gather and its remaining budget at the end pose.
+    std::function<SweepFault(const DecideInput&, BodyState&, Decision&)> decide_modules;
+    std::function<SweepFault(
+        const DecideInput&, BodyState&, SweepShapeSet&, const CandidateSet&, WorkBudget&)>
+        posture;
 };
 
 struct BodyPublication {

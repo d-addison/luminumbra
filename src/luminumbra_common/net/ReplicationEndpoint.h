@@ -43,6 +43,9 @@
 
 namespace Luminumbra::Net {
 
+class BodyPrediction;
+class BodySnapshotInterpolator;
+
 class ReplicationServer {
 public:
     // Registers a connected client on its transport. client_id is the player id.
@@ -353,6 +356,14 @@ public:
     [[nodiscard]] bool body_enabled() const {
         return m_body;
     }
+    // Explicit fixture adapter after body admission. With no adapter installed,
+    // owner bytes and remote payloads stay opaque as before.
+    void BindBodyPrediction(std::shared_ptr<BodyPrediction> prediction);
+    [[nodiscard]] const BodySnapshotInterpolator* body_remotes() const {
+        return m_remotes.get();
+    }
+    void RequestBodyBaseline();
+
     // Sibling of SendUsercmd: records one sealed command and sends the newest three
     // commands plus every outstanding edge id, unreliably. False when not enabled, the
     // command is not newer than the last one, or the transport refused the frame.
@@ -401,6 +412,13 @@ private:
     bool m_ack_pending = false;
     SnapshotReceiver m_receiver;
     void ReleaseBodyReliable();
+    void ReceiveOwner(const BodyStateMsg& state);
+    void ReceiveRemotes(const BodySnapshotMsg& snapshot);
+    std::shared_ptr<BodyPrediction> m_prediction;
+    std::shared_ptr<BodySnapshotInterpolator> m_remotes;
+    BodyIdTable::Ident m_owner_id;
+    std::uint32_t m_owner_epoch = 0;
+    std::uint64_t m_latest_body_input = 0;
     bool m_body = false;
     BodyCommandSender m_body_sender;
     BodyResultReceiver m_body_results;

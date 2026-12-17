@@ -83,6 +83,20 @@ python3 tools/perf/validate_render_capture.py build/quality.json \
   --qualified-renderer 'NVIDIA GeForce RTX 5070 Ti'
 ```
 
+Fixed-view v3 runs hold simulation, physics and water at the post-entry state
+through warmup, upload waits, measurement and the report frame. This applies
+to both Legacy and Ladder. Streaming, meshing, far-world preparation and
+uploads keep running. The hold starts before warmup because even one water
+update can queue a new far target behind the initial build. A real edit or
+unfinished mesh still counts against settlement. Profile flights and
+timelapses keep their own timing.
+
+Streaming pristine procedural chunks into the fixed view leaves the Ladder
+source unchanged. The producer tracks those chunks for future edits. Gaining
+or losing terrain or water authority still invalidates affected windows.
+Ending warmup changes the planning and admission allowance. Neither the
+transition nor the report capture requests another refresh.
+
 Add `--traversal tools/perf/fixtures/surface-flight.traversal` to the client
 command (omit the fixed-view frame count), and supply that same `--traversal`
 path to the checker. This example advances 1800 host ticks (60 seconds of
@@ -133,6 +147,19 @@ recording its peak, so the budget reader preserves both values even when
 breakdown and unsigned counter bounds. Serialization runs after measurement. Storage is
 bounded to 36000 fixed observations, checked before allocation. Overflow
 refuses evidence through `storage_complete=false` rather than overwriting rows.
+
+The `work_scope` value `per_render_frame` identifies `frames[].tiers[].work`
+as the work of that render. A settled frame can have zero work even after a
+large fill. Each of the five entries in `work_totals` identifies its `tier`
+and sums the same nine counters in two windows. `capture` includes every
+recorded render from the armed origin, including loading and warmup.
+`measured` includes only renders with a `timing_frame`. Multiple renders
+joined to one timing frame each contribute once. The reader checks both
+totals against the rows. Older v1 captures omit both new fields.
+Completions include failed builds. A successful retry contributes another
+dispatch and completion, and the rejected attempt stays in `rejected`.
+The separate `far_world` tier field `request_rejected` counts tiles that
+remain in that state at the time of the observation.
 
 `fills` records the cold event separately from epoch, edit/bake, cohort and
 coverage-loss refill events. Each event retains its origin, explicit cohort
@@ -185,6 +212,28 @@ to wanted in every tier, no pending/building/ready work, rejected or evicted til
 horizon refusal, incomplete water coverage or draw refusal. Tile and tier wanted
 counts must agree. This reports current far coverage, without
 certifying the independent station expected-set or 90-second qualification gate.
+
+Once a session has admitted a Ladder target, the last benchmark warmup
+frame also waits for its outstanding builds and uploads. These extra renders
+use the existing upload wait allowance and stay in `cold_or_settling`.
+The fill deadline still starts at the original observation boundary. A change
+in committed generation starts an `edit_bake` observation, including the first
+publication after a frame with generation zero. The label records the change
+and has no effect on worker lifetime.
+
+Each measured row includes `captured`, `complete`, `advancement_occurred`,
+`ladder_water_available`, `frame_upload.horizon_refused` and five `tiers`.
+The tier summaries include water, rejection and eviction counts. Work counts
+are per-frame deltas. A session tile starts with age zero on dispatch.
+`oldest_building_age_frames` counts subsequent handoff advances and
+`stuck_building` counts builds at least 240 advances old. This diagnostic
+threshold never cancels a worker. Validation checks the actual measured
+window length. It refuses an effective Ladder run if a tier has builds in
+flight on every frame without an upload, a gain in settled or covering tiles,
+or a frame with more completions than rejections. This excludes repeated
+dispatch refusals and counts progress between the first and last frames.
+The benchmark writes a final snapshot with tile details to
+`last-known-runtime.json` at `render_benchmark_complete`.
 
 Each row's `settings` records resolved `gns_compiled` (standalone
 GameNetworkingSockets build availability, including both enabled and disabled

@@ -487,8 +487,10 @@ add_executable(common_tests
     physics/BodyCollisionAdmission_test.cpp
     # Body sweeps and supported motion on analytic courses.
     physics/BodySweepCourse_test.cpp
+    physics/BipedFeelOracle_test.cpp
     # One owner per tick: the shared body step pipeline.
     common/BodyTickOwnership_test.cpp
+    ai/BodySourceEquivalence_test.cpp
     common/KnobLayer_test.cpp
     common/LayerGraph_test.cpp
     common/WindFieldSystem_test.cpp
@@ -2231,6 +2233,8 @@ add_executable(world_open_refusal_test
     common/SurfaceWorkBudget_test.cpp
     # One owner per tick: the session and runner hosts.
     simulation/BodyHosts_test.cpp
+    net/BodyPredictionHistory_test.cpp
+    ../src/luminumbra_server/modes/Replicate.cpp
     ../src/luminumbra_client/world/WorldgenOverride.cpp
     persistence/async_saved_world_catalog_test.cpp
     persistence/saved_world_catalog_responsiveness_test.cpp
@@ -2430,6 +2434,8 @@ target_link_libraries(client_policy_test PRIVATE
 add_executable(input_capture_one_shot_test
     client/input_capture_one_shot_test.cpp
     client/BodyDeviceParity_test.cpp
+    client/BodyPredictionHost_test.cpp
+    client/BodyView_test.cpp
 )
 target_include_directories(input_capture_one_shot_test PRIVATE
 ../src
@@ -4063,7 +4069,7 @@ set_tests_properties(RecoveryQualificationRunnerContract PROPERTIES LABELS "pers
 # through the runner so an unconfigured gtest cannot report a vacuous pass.
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT LUMINUMBRA_ENABLE_ASAN)
     add_executable(recovery_qualification_worker persistence/recovery_qualification_worker.cpp)
-    target_link_libraries(recovery_qualification_worker PRIVATE gtest_main luminumbra_common)
+    target_link_libraries(recovery_qualification_worker PRIVATE gtest_main luminumbra_common ${CMAKE_DL_LIBS})
     luminumbra_configure_first_party_target(recovery_qualification_worker)
     add_test(NAME RecoveryQualificationWorker.Run
         COMMAND "${Python3_EXECUTABLE}" -I -B

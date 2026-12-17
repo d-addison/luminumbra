@@ -1,6 +1,29 @@
 #version 450 core
 layout (location = 0) in vec3 aPos;
 #ifdef LUMIN_SHADOW_CASTER
+#ifdef LUMIN_BODY_CASTER
+// Same LMS2 attributes and palette as skinned_mesh.vert, including the head.
+layout (location = 3) in uvec4 aJoints;
+layout (location = 4) in vec4 aWeights;
+layout (std430, binding = 0) readonly buffer JointPalette {
+    mat4 u_jointMatrices[];
+};
+out vec2 casterUV;
+uniform mat4 u_lightSpaceMatrix;
+uniform mat4 u_model;
+
+void main()
+{
+    mat4 skin =
+        aWeights.x * u_jointMatrices[aJoints.x] +
+        aWeights.y * u_jointMatrices[aJoints.y] +
+        aWeights.z * u_jointMatrices[aJoints.z] +
+        aWeights.w * u_jointMatrices[aJoints.w];
+    casterUV = vec2(0.0);
+    gl_Position = u_lightSpaceMatrix * (u_model * (skin * vec4(aPos, 1.0)));
+}
+#endif
+#ifndef LUMIN_BODY_CASTER
 layout (location = 2) in vec2 aUV;
 layout (location = 3) in mat4 aInstanceMatrix;
 out vec2 casterUV;
@@ -28,6 +51,7 @@ void main()
     casterUV = aUV;
     gl_Position = u_lightSpaceMatrix * worldPos;
 }
+#endif
 #else
 // per-DRAW chunk world origin (instanced attribute, divisor 1) for the
 // glMultiDrawElementsIndirect live-terrain path shared with the G-buffer pass.

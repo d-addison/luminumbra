@@ -2018,8 +2018,11 @@ class FrameAttributionWiring(unittest.TestCase):
 
     def test_capture_simulation_decision_covers_ticks_physics_and_water(self):
         main = compact(self.main)
+        self.assertIn('const bool fixed_view_capture = benchmark_v3 && !traversal && '
+                      'g_app.capture.profile_fly_seconds <= 0.0 && '
+                      'g_app.capture.timelapse_frames <= 0;', main)
         self.assertIn('const bool simulate_frame = !timelapse_waiting && !scenario_config.temporal_audit && Measurement::frame_simulation_enabled('
-                      'benchmark_v4, traversal.has_value(), measuring_v3, '
+                      'benchmark_v4, traversal.has_value(), fixed_view_capture, measuring_v3, '
                       'g_app.hud.paused, g_app.capture.timeScale);', main)
         self.assertIn('const bool advance_frame_simulation = !timelapse_waiting && !scenario_config.temporal_audit && (!g_rb_active || simulate_frame);', main)
         session = block(self.main, 'if (!scenario_config.networked_session_smoke())')
@@ -2063,18 +2066,20 @@ class FrameAttributionWiring(unittest.TestCase):
                                'inline bool frame_simulation_enabled('))
         rules = re.findall(r'(?:if \(([^()]*)\) )?return ([^;]+);', source)
         self.assertEqual(len(rules), 3)
-        for workload, traversal in ((True, True), (False, True), (False, False)):
+        for workload, traversal, fixed in ((True, True, False), (False, True, False),
+                                           (False, False, True), (False, False, False)):
             for measuring in (False, True):
                 for paused in (False, True):
                     for scale in (-1.0, 0.0, 0.5, 1.0, 16.0, float('nan')):
                         values = dict(workload_capture=workload, traversal_capture=traversal,
-                                      measuring=measuring, paused=paused, time_scale=scale)
+                                      fixed_view_capture=fixed, measuring=measuring,
+                                      paused=paused, time_scale=scale)
                         for condition, returned in rules:
                             if not condition or cpp_expression(condition, **values):
                                 actual = cpp_expression(re.sub(r'(?<=\d)f\b', '', returned), **values)
                                 break
                         expected = (measuring and not paused if workload else
-                                    measuring if traversal else scale > 0)
+                                    measuring if traversal else not fixed and scale > 0)
                         with self.subTest(**values):
                             self.assertEqual(actual, expected)
 
@@ -5468,7 +5473,7 @@ class ParticleContributorTests(unittest.TestCase):
                 start -= 1
             shader = shader[:start] + shader[end:]
         self.assertEqual(hashlib.sha256(shader.encode()).hexdigest(),
-                         "0180d19e4796168e03edfc96855c468c98839aab3299466ad47673b6e2283bf1")
+                         "2374f014f263999dd5134b0ae26070d3be54c3c2547f50f5e9310a7e7ca03184")
         draw = block(read(CLIENT / "rendering/passes/ParticlePass.cpp"),
                      "ParticlePass::execute(")
         branch = "if (auto* capture = GBufferDiagnosticCapture::Current())"
@@ -5483,7 +5488,7 @@ class ParticleContributorTests(unittest.TestCase):
         draw = draw.replace("draw_shader->", "m_shader->")
         original = "{" + re.sub(r"\s+", "", draw) + "}"
         self.assertEqual(hashlib.sha256(original.encode()).hexdigest(),
-                         "19041caa28a6824e601d86d60a17c6a54c6aabe33a63f14bbb32b9353357c90f")
+                         "c92ec7fae212f5cb6a13321ee6c67b13864ee6204a1f257affe3a267464aeadd")
 
 class WeatherOverlayContributorTests(unittest.TestCase):
     @staticmethod
