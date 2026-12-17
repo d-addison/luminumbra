@@ -1,11 +1,101 @@
 # Atlas producer qualification {#atlas-producer-qualification}
 
-The reference remains Blender **5.2.4 LTS**. Blender **5.2.5 LTS** is a
-candidate. The checker works offline with immutable snapshots. It never starts
-Blender or the game. The synthetic tests establish detector coverage. Production
-readback, native views and a joint supported-profile decision are still open.
+Blender **5.2.5 LTS** is the qualified and pinned version. Blender 5.2.4 is
+recorded as **not qualified**: the owner dropped it, so no 5.2.4 exports exist
+and there is no cross-version comparison to make. The checks run offline
+without starting Blender or the game. The synthetic tests establish detector
+coverage. Production readback and native views are still open.
 
 ## Check a delivery
+
+Build the `asset_processor` target. Run the following command from the
+repository root, adjusting the binary path for the configured build.
+
+```sh
+python3 -B tools/blender/qualify_exports.py out --processor build/lane/bin/asset_processor
+```
+
+The qualified versions are the single constant `QUALIFIED_VERSIONS` in
+`tools/blender/qualify_exports.py`, currently `("5.2.5",)`. The `--versions`
+option overrides it. The build hash and exporter ID of each qualified version
+are pinned in `PINNED_PROFILES`. A version without a pin must at least repeat
+its own first run.
+
+Supply a writable `out/` holding `MANIFEST.json` and one tree per qualified
+version. Each tree has `prop`, `plant` and `rig`, each containing `run1` and
+`run2`. That is six runs for 5.2.5. Every run has `receipt.json`,
+`blender.json`, `export.log` and a contiguous set of `lod0.glb`, `lod1.glb`
+and so on. Qualification is run1 against run2 for each asset, plus every
+check below on every GLB.
+
+Cross-version parity compares the first qualified version with each later one.
+It applies only when two or more versions are qualified. With one version the
+verdict reports parity as "not applicable" and that is not a failure.
+
+One rule covers every file in `out/`. Each file the manifest lists in
+`outputs` is verified for exact bytes and SHA-256. Every file in a run
+directory must be listed, and so must any top-level file other than
+`MANIFEST.json`, so a listed `STATUS.md` is verified too. The only exception
+is a producer note named in `PRODUCER_NOTES` (`COVER.md`). It may be present,
+is never read and is never trusted. Any other unlisted file or directory is
+refused, as is a link or a listed file that is missing. The checker writes
+only `out/VERDICT.json` and `out/QUALIFICATION.md`, both replaced on each
+attempt, and never touches the producer's `STATUS.md`. Temporary compiler
+files stay inside `out/`. Exit 0 means the checks passed, 1 means
+qualification failed and 2 indicates a usage or report I/O problem.
+
+`tools/blender/export_manifest.v1.schema.json` is the strict closed layout of
+the producer's `MANIFEST.json`:
+
+* `builds`: an object keyed by Blender version, each holding `version`,
+  `build_hash` and `build_date`. Its keys must equal the qualified versions.
+* `inputs`: rows of `path`, `sha256` and an optional 40-hex `engine_commit`
+  naming the engine revision of a vendored input such as `validate_glb.py`.
+  Every receipt input must appear here unchanged. The sources themselves stay
+  with the producer.
+* `launcher`: `name`, `version`, `sha256` and `exit_code`, equal to every
+  receipt's launcher.
+* `outputs`: rows of `path`, `sha256` and `bytes`, relative to `out/`.
+* `runs`: one row per run with `path` such as `5.2.5/prop/run1`, `blender`,
+  `launcher`, `export_exit_code` (zero), and `validate_glb`, a map from each
+  LOD file to its `exit_code` and captured `output`. The exit codes must equal
+  the receipt's, and a zero exit must carry a clean `valid: true` result.
+* `operator_decision`: an optional note, never checked.
+
+Paths in `inputs` and `runs` name the producer's tree and are relative labels.
+The checker still reruns `validate_glb.py` itself on every GLB.
+
+Use the [receipt conventions](@ref atlas-export-receipt) below with
+**world-space** node and socket transforms in glTF axes after conversion.
+Set `units` to `meters`, `up_axis` to `+Y` and `forward_axis` to `-Z`.
+The checker composes the node hierarchy and checks the socket parent.
+It reruns `tools/blender/validate_glb.py` in process for every LOD, checks
+each recorded code and verifies the bytes, triangles, materials, weights
+and clips. Check the pinned build and exporter ID in the verdict against
+the installation independently before approving support.
+
+For each LOD0 the checker compiles the original bytes and reads the indexed
+positions and triangle count from LMSH or LMS2. It checks the compiled
+joint hierarchy and rest pose for rigs. Flat meshes discard empty nodes
+and pivots. A second temporary GLB preserves the same hierarchy and puts
+four labeled points at each node's origin and basis vectors. Compiling
+and reading those points back tests placement for every node and socket.
+
+The verdict distinguishes byte-identical repeats from semantic matches.
+Repeated transforms allow an absolute difference of 0.000001 per component.
+When more than one version is qualified, both run pairs must also agree across
+versions on input and part identity, axes, units, sockets, material and sound
+IDs, LODs, skin and clips. Socket positions may differ by at most 1 mm in
+world space. A receipt's claimed world transforms may differ from the
+transforms composed from the GLB's float32 locals by up to `CLAIM_TOLERANCE`
+(0.00005 per matrix component) in `export_compiled.py`. The delivered rig
+drifts by 1.4e-5 down a bone chain nine deep. Compiled readbacks of the GLB
+itself keep the tight bound. The verdict leaves the pin unchanged.
+
+## Earlier local-space snapshots
+
+The following procedure applies to archived local-space receipts with
+byte-stable repeats. Use `qualify_exports.py` above for the world-space delivery.
 
 Collect the producer's build hash and bundled exporter ID independently from
 the candidate installation. Keep the evidence directory outside the source
@@ -18,12 +108,8 @@ python3 -B tools/blender/check_export_parity.py "$EXPORT_ROOT" \
   --report "$EVIDENCE/export-parity.json"
 ```
 
-The root holds `MANIFEST.json` and both version trees. Each of
-`5.2.4` and `5.2.5` has `prop`, `plant` and `rig`, each containing
-`run1` and `run2`. Every run has one `receipt.json` and a contiguous set
-of `lod0.glb`, `lod1.glb` and so on. The top-level manifest has no agreed
-field contract here. Require a nonempty JSON object and record its raw SHA-256
-for review. Derive the required twelve runs independently of its contents.
+This older checker accepts a nonempty manifest object and records its raw
+SHA-256 for review. It derives the twelve runs independently of its contents.
 
 The checker uses the reference Blender build and glTF exporter ID documented
 in `tools/blender/authoring/README.md`. Each version
@@ -59,25 +145,41 @@ the first producer sample before interpreting a refusal as an exporter defect.
   `validate_glb` exit codes must both be zero. Validator output is captured text.
   Lum reruns the profile on **every** GLB from the bytes it hashes.
 * Use compact UTF-8 JSON with sorted object keys, no trailing newline and
-  `ensure_ascii=False` for the settings, weight and channel digests. Use the
-  decoded numeric values and preserve array order. Input paths are stable
+  `ensure_ascii=False` for the weight and channel digests. Use the
+  decoded numeric values and preserve array order. `exporter.settings_sha256`
+  is the SHA-256 of the producer's settings file. The receipt must list that
+  file as an input named `gltf_settings.json` with the same digest. An input
+  may also carry `engine_commit`, a 40-hex engine revision. Input paths are stable
   source labels. Output paths are run-local basenames in increasing LOD order.
-  Count indexed triangles once per mesh primitive using the decoded indices.
-* List every named node in glTF order, including sockets. Supply local
+  Count indexed triangles per mesh instance in the selected scene. The
+  earlier checker counts each mesh primitive once.
+* List every named node in glTF order, including sockets. Supply world-space
   translation in metres, XYZW quaternion and scale, filling omitted values
-  with zero translation, identity rotation and unit scale. Export TRS directly.
-  List nodes prefixed `socket_` (case insensitive) as sockets with the exact
-  node name, immediate parent name or null, and the same local translation and
+  in the source with zero translation, identity rotation and unit scale before
+  composing the hierarchy. The earlier checker uses local transforms throughout.
+  List nodes prefixed `socket_` or `socket/` (case insensitive) as sockets with the exact
+  node name, immediate parent name or null, and the same translation and
   rotation. At least one socket must be exercised across the set.
 * List bound material names in glTF material order and stable sound IDs in
   producer order. Each LOD must reproduce the run's one shared set of nodes,
-  sockets, materials, skin and clips. A producer with distinct per-LOD rig
-  summaries needs a reviewed representation before that delivery can pass.
+  sockets, materials, `skin.joints`, `skin.max_influences` and clips. The
+  one reviewed exception is the skin weights. Decimated LODs have different
+  vertices and weights, so `skin.weights_sha256` is an array of SHA-256
+  digests with one entry per LOD output, in increasing LOD order. Its length
+  must equal the output count, and the scalar form is refused. The checker
+  matches entry N against `lodN.glb` alone, so a swapped, reordered, missing
+  or extra digest fails. Clip `channels_sha256` stays one digest per clip,
+  and every LOD must give the same value.
 * Static exports use null skin and null or empty clips. The rig exercises both.
   `skin.joints` counts skin 0 joints. `max_influences` counts the largest
-  number of positive lanes per vertex. Hash an array per primitive in mesh
-  order, each containing the vertex pairs `[JOINTS_0, WEIGHTS_0]` in order.
+  number of positive lanes per vertex. For each LOD GLB hash an array per
+  primitive in mesh order, each containing the vertex pairs
+  `[JOINTS_0, WEIGHTS_0]` in order, and list the digests by LOD.
   Keep all four lanes and decode normalized integer weights.
+  `python3 -B tools/blender/qualify_exports.py --print-digests lod0.glb lod1.glb ...`
+  reads the GLBs in the order given, changes nothing and prints these digests
+  and the clip channel digests as JSON. Producers copy
+  `receipt.skin.weights_sha256` and `receipt.clips.channels_sha256` from it.
 * For each animation hash the ordered array of channels, each represented by
   `[target_node_name, path, interpolation, seconds, output_vectors]`. Default
   interpolation is `LINEAR`. Include spline tangents. The sorted union of key
@@ -86,7 +188,7 @@ the first producer sample before interpreting a refusal as an exporter defect.
   allowing relative error of one part per million for float32 time storage.
   A single key cannot establish an independent rate.
 
-Within a version, compare the entire validated receipt apart from validator
+The earlier checker compares the entire validated receipt apart from validator
 stdout, including input and output hashes, settings and transforms. Across
 versions compare part and input identity, units, axes, material and sound IDs,
 LODs, skin, clips and sockets. Compare decoded per-primitive bindings, joint
@@ -94,12 +196,12 @@ order and pose, inverse binds and socket ancestors too. Only cross-version
 socket transforms use `SOCKET_TOLERANCE` of 0.00001 per component. GLB
 file hashes may differ between Blender versions.
 
-Run `python3 -B tools/blender/test_check_export_parity.py` for generated
+Run `python3 -B tools/blender/test_qualify_exports.py` for the Python checks.
+CTest `BlenderQualifyExportsPython` also runs the native processor on generated
 fixtures. CTest `WorldContentKit` admits a separately pinned static fixture
 and uses the asset processor's cgltf reader to check its socket, parent,
 translation and bound material. This test covers admission and import of the
-source bytes. The kit API returns metadata only. A compiled production asset
-still needs its own readback.
+source bytes. The kit API returns metadata only.
 
 ## Visual capture routes {#atlas-world-content-routes}
 

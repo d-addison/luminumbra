@@ -1,6 +1,6 @@
 #pragma once
 
-// --timelapse-vista / --timelapse-pan / --timelapse-settle policy for the capture
+// Sky camera, pan and settle policy for the timelapse capture
 // harness. Header-only and GL-free so the bounds and framing are unit-tested.
 
 #include <glm/glm.hpp>
@@ -53,15 +53,28 @@ inline Framing VistaFraming(const glm::vec3& spawn) {
             glm::vec3(spawn.x - 120.0f, spawn.y + 2.0f, spawn.z - 40.0f)};
 }
 
+struct Aim {
+    float yaw;
+    float pitch;
+};
+
+// SkyboxPass uses the opposite of the moon's travel direction for its disc.
+// Pitch down by the angle corresponding to +1/3 NDC at the current vertical FOV.
+inline Aim MoonAim(const glm::vec3& moon_travel, float vertical_fov_degrees) {
+    const glm::vec3 toward = -moon_travel;
+    const float elevation = std::atan2(toward.y, std::hypot(toward.x, toward.z));
+    const float offset = std::atan(std::tan(glm::radians(vertical_fov_degrees) * 0.5f) / 3.0f);
+    return {glm::degrees(std::atan2(toward.z, toward.x)), glm::degrees(elevation - offset)};
+}
+
 // Yaw added on top of the framing's base yaw for captured frame `captured`.
 inline float PanYawOffset(float pan_degrees_per_frame, int captured) {
     return pan_degrees_per_frame * static_cast<float>(captured);
 }
 
-// Vista owns the camera: scenario framings (rain, drain) still run their setup,
-// but only move the camera when vista is off.
-inline bool ScenarioMayFrameCamera(bool vista) {
-    return !vista;
+// Rain and drain still run their setup when a sky camera owns the framing.
+inline bool ScenarioMayFrameCamera(bool sky_camera) {
+    return !sky_camera;
 }
 
 } // namespace Luminumbra::TimelapseVista

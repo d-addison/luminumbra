@@ -38,6 +38,7 @@ uniform float u_aerialMaxDistance = 1600.0;
 // veil with b clamped <= g -> warm hazy depth without blue-tinting ground).
 uniform float u_inscatterStrength = 60.0;
 uniform float u_atmosphereWarmth = 1.0;
+uniform float u_stormIntensity = 0.0;
 // VALLEY / GROUND FOG: a ground-hugging mist layer that pools in low terrain and
 // fades with altitude, so valleys fill with morning/evening mist while hilltops
 // stay clear. Defaulted (C++ need not set them); stronger at low sun (dawn/dusk).
@@ -267,6 +268,12 @@ void main() {
     float mistAmt = clamp(groundFog / 0.9, 0.0, 1.0);
     vec3 mistColor = litValleyMist(inscatter, aHue);
     inscatter = mix(inscatter, mistColor, mistAmt * 0.7);
+    // This veil is composited after the weather overlay. A storm deck blocks
+    // the low sun's tint. Preserve the lit mist's display luma and opacity.
+    if (u_stormIntensity > 0.0) {
+        float luma = dot(inscatter, vec3(0.2126, 0.7152, 0.0722));
+        inscatter = mix(inscatter, vec3(luma), smoothstep(0.0, 1.0, u_stormIntensity));
+    }
 
     // Evaluation uses the clamped distance. Only the final fade uses the raw ray.
     vec4 fx = vec4(0.0, 0.0, 0.0, 1.0);
