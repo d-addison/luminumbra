@@ -284,9 +284,12 @@ set(COPY_DATA_STAMP "${CMAKE_BINARY_DIR}/copy_data.stamp")
 add_custom_command(
     OUTPUT "${COPY_DATA_STAMP}"
     COMMAND ${CMAKE_COMMAND} -E make_directory "${DATA_OUTPUT_DIR}"
+    COMMAND ${CMAKE_COMMAND} "-DBUILD_ROOT=${CMAKE_BINARY_DIR}"
+            -P "${CMAKE_SOURCE_DIR}/cmake/retire_foliage.cmake"
     COMMAND ${CMAKE_COMMAND} -E copy_directory "${DATA_SOURCE_DIR}" "${DATA_OUTPUT_DIR}"
     COMMAND ${CMAKE_COMMAND} -E touch "${COPY_DATA_STAMP}"
-    DEPENDS ${DATA_SOURCE_FILES}
+    DEPENDS ${DATA_SOURCE_FILES} "${CMAKE_SOURCE_DIR}/cmake/retire_foliage.cmake"
+            "${CMAKE_SOURCE_DIR}/config/game-asset-packs.json"
     COMMENT "Copying runtime data assets"
     VERBATIM
 )
