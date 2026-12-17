@@ -463,6 +463,7 @@ add_executable(common_tests
     common/SimulationClock_test.cpp
     common/BodyIntentLedger_test.cpp
     common/BodyFeatureAdmission_test.cpp
+    common/BodyProfileEpoch_test.cpp
     common/ActiveRegionLedger_test.cpp
     tools/active_regions_dump_test.cpp
     ../tools/active_regions_dump.cpp
@@ -2382,6 +2383,7 @@ add_executable(input_capture_one_shot_test
     client/input_capture_one_shot_test.cpp
     client/BodyDeviceParity_test.cpp
     client/BodyPredictionHost_test.cpp
+    client/BodyTuning_test.cpp
     client/BodyView_test.cpp
     client/BodyAimView_test.cpp
 )
