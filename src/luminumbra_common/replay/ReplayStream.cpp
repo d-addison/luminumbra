@@ -130,7 +130,9 @@ BodyTickStatus ConsumeBodyTick(world::GameSession& session,
 }
 
 std::string_view UnsupportedScheduledWorkload(const world::AuthorityBootDescriptor& workload) {
-    const world::AuthorityBootDescriptor defaults;
+    // Static: GCC 13 -O1 (ASan) misreports the inlined destructor of a local default as
+    // maybe-uninitialized and -Werror stops the build.
+    static const world::AuthorityBootDescriptor defaults{};
     if (workload.bodies)
         return "body participants";
     if (workload.avatar_count != defaults.avatar_count)
