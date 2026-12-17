@@ -115,7 +115,13 @@ set(CLIENT_INTERNAL_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/ResourceStorage.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/GraphicsDevice.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/SceneDraw.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/RasterState.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/ShadowDraw.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/StaticDraw.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/GlassDraw.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/TerrainPool.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/PlantDraw.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/DecalDraw.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/ImGuiBackend.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/InspectorImage.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/PreviewImage.cpp
@@ -123,6 +129,8 @@ set(CLIENT_INTERNAL_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/Ui.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/UiPrograms.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/DrawResources.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/ReadPixels.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/WaterDraw.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/WaterfallDetect.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/RenderSystem.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/Shader.cpp

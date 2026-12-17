@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <glm/glm.hpp>
 #include <limits>
+#include <span>
 #include <vector>
 
 namespace Luminumbra::Rendering {
@@ -17,6 +18,10 @@ struct WaterVisibilityMask {
     int height = 0;
     std::vector<unsigned char> pixels;
 
+    static bool valid_extent(std::uint32_t w, std::uint32_t h) {
+        return w <= 4096 && h <= 4096 && valid_size(static_cast<int>(w), static_cast<int>(h));
+    }
+
     static bool valid_size(int w, int h) {
         return w >= 4 && h >= 4 && w <= 4096 && h <= 4096 &&
                static_cast<std::size_t>(w) <= kMaxPixels / static_cast<std::size_t>(h);
@@ -27,7 +32,7 @@ struct WaterVisibilityMask {
                pixels.size() == static_cast<std::size_t>(width) * static_cast<std::size_t>(height);
     }
 
-    static WaterVisibilityMask FromRgba(int w, int h, const std::vector<unsigned char>& rgba) {
+    static WaterVisibilityMask FromRgba(int w, int h, std::span<const unsigned char> rgba) {
         if (!valid_size(w, h)) {
             return {};
         }

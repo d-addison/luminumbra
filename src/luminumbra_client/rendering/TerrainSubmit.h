@@ -1,31 +1,34 @@
 #pragma once
 
-// Shared terrain-submit seam.
-//
-// GBuffer and Shadow share live-terrain submission. Today each does, via the
-// RenderPipeline `friend`:
-//   std::vector<const ChunkCullEntry*> visible; visible.reserve(...);
-//   m_hierarchicalCuller.CullHierarchical(planes, visible);
-//   draw_chunks_mdi(visible, draws, indices);
-//   <apply terrain stats>
-// (GBufferPass.cpp geometry_pass_chunks / ShadowPass.cpp per cascade.)
-//
-// This callback wraps the pipeline's EXISTING CullHierarchical + draw_chunks_mdi
-// and RETURNS the counts. It does NOT mutate RenderPassFrameStats, does NOT sort,
-// batch, cache, or read back, and does NOT rebuild the culling hierarchy (the
-// pipeline owns that and builds it once per frame, before both passes). The
-// caller applies the exact =/+= stats policy from the returned struct.
-//
-// Contract: ONE call per shadow cascade + ONE for the G-buffer terrain submit.
-// `renderable_chunks` is intentionally ABSENT from the signature: its only use
-// in either pass was `visible.reserve(renderable_chunks.size)`, a capacity
-// hint with no observable effect on draw order or stats.
+// The G-buffer and each shadow cascade invoke this callback once. The pipeline
+// owns culling and bucket order. The caller owns the active target, shader,
+// clip and depth state, and folds the returned counts into its pass statistics.
 
-#include <cstddef>     // std::size_t
+#include <array>
+#include <cstddef> // std::size_t
+#include <cstdint>
 #include <functional>  // std::function
 #include <glm/glm.hpp> // glm::vec4 (frustum plane)
 
 namespace Luminumbra::Rendering {
+
+class GBufferDiagnosticCapture;
+
+struct DiagnosticTerrainDraw {
+    std::array<std::int32_t, 3> chunk{};
+    int lod = -1;
+    std::uint32_t mesh_version = 0;
+    std::uint64_t geometry_generation = 0;
+};
+
+// A diagnostic refusal clears the identity and nulls the capture. The adapter
+// then batches the unconsumed tail and all subsequent buckets normally.
+using TerrainIdentityWriter = void (*)(GBufferDiagnosticCapture*&,
+                                       const DiagnosticTerrainDraw&,
+                                       bool ladder);
+void WriteTerrainIdentity(GBufferDiagnosticCapture*& capture,
+                          const DiagnosticTerrainDraw& resident,
+                          bool ladder);
 
 struct TerrainSubmitStats {
     std::size_t visible_chunks = 0;
