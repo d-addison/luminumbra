@@ -552,7 +552,7 @@ water fields reports `water/cursor`. Unknown shapes report `water`.
   modules in that order. The module digest includes the motion parameters,
   standing shapes and sorted frozen collision and traversal inputs of the
   isolated host. Production identity omits this suffix. Regional
-  revision 20 and nonregional revision 18 remain unchanged.
+  revision 22 and nonregional revision 18 remain unchanged.
 
 A mismatched Hello is terminal before simulation, input admission, checkpoint
 comparison or replay publication. Pending connected handshakes and transient send
