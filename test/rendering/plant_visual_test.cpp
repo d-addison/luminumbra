@@ -15,6 +15,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <string>
 #include <vector>
 
 namespace {
@@ -132,12 +133,11 @@ TEST_F(PlantVisualTest, ReloadReproducesUploadedVerticesDespiteDifferentHandles)
         const auto before = Vertices();
         ASSERT_FALSE(before.empty());
         const auto signature = pass.signature();
-        const auto bytes = E::SerializeEntityRegistrySnapshotJson(
-            F::BuildPlantEntitySnapshot(registry, std::uint64_t{18}));
+        const auto roster = F::BuildPlantEntitySnapshot(registry, std::uint64_t{18});
+        std::string bytes, error;
+        ASSERT_TRUE(F::EncodePlantSnapshot(roster, bytes, error)) << error;
         E::EntityRegistrySnapshot saved;
-        std::vector<std::string> errors;
-        ASSERT_TRUE(E::LoadEntityRegistrySnapshotJson(bytes, saved, errors));
-        ASSERT_TRUE(saved.persistent_identity);
+        ASSERT_TRUE(F::DecodePlantSnapshot(bytes, saved, error)) << error;
         entt::registry restored;
         static_cast<void>(restored.create());
         ASSERT_TRUE(F::ApplyPlantEntitySnapshot(restored, saved));
