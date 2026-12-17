@@ -237,8 +237,13 @@ void main() {
     vec3 moonAlbedo = mix(albedo, vec3(dot(albedo, LUMA)), kMoonAlbedoDesaturation);
     float moonAmbientWeight = nightFactor * clamp(u_moonIllum, 0.0, 1.0) *
         clamp(max(u_moonRadiance.r, max(u_moonRadiance.g, u_moonRadiance.b)), 0.0, 1.0);
-    ambient = mix(ambient, vec3(dot(albedo, LUMA)) * u_ambientColor,
-                  kMoonAlbedoDesaturation * moonAmbientWeight);
+    // Solar transmittance can vanish within a single capture step. Ease
+    // exposure over astronomical twilight instead, and let the cool sky
+    // temper the grass hue while the direct key is disappearing.
+    float nightExposure = smoothstep(0.0, 0.32, u_sunDirection.y);
+    float twilight = (1.0 - smoothstep(0.0, 0.15, -u_sunDirection.y)) * (1.0 - nightExposure);
+    float tint = max(kMoonAlbedoDesaturation * moonAmbientWeight, 0.40 * twilight * fs_in.color.a);
+    ambient = mix(ambient, vec3(dot(albedo, LUMA)) * u_ambientColor, tint);
     // Overcast strongly cuts the diffuse sky light reaching the ground cover.
     ambient *= (1.0 - 0.9 * lightLoss);
 
@@ -272,7 +277,7 @@ void main() {
     // blade lands in the same sRGB space as the surrounding tonemapped terrain
     // (the lighting FBO this pass blends into is already tonemapped).
     // Preserve the authored daylight grass grade; follow scene exposure at night.
-    color *= mix(1.0, u_exposure, nightFactor);
+    color *= mix(1.0, u_exposure, nightExposure);
     color = color * (2.51 * color + 0.03) / (color * (2.43 * color + 0.59) + 0.14);
     color = pow(color, vec3(1.0 / 2.2));
 

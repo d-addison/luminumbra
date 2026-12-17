@@ -4858,6 +4858,77 @@ glm::vec3 MeanOfRows(const std::array<glm::vec3, FullscreenFloatProbe::width>& r
     return total;
 }
 
+// The previous isolated-step rule misses a smooth but very steep dark band.
+// One sample spans about one row in the 180-high, 45 degree grove capture.
+TEST(RenderSmokeTest, FullMoonHorizonLimitsAbsoluteRowSlope) {
+    HiddenGlContext context;
+    ASSERT_TRUE(context.ready()) << context.error();
+    GLuint program = 0;
+    CompileSkyHorizonProbe(program);
+    ASSERT_NE(program, 0u);
+    glUseProgram(program);
+    FullscreenFloatProbe probe;
+    probe.texture(0, {glm::vec4(1)});
+    SetSkyHorizonSun(program, -60.f);
+    glUniform3f(glGetUniformLocation(program, "u_moonDirection"), -.5f, .8660254f, 0);
+    glUniform1f(glGetUniformLocation(program, "u_moonSkyLight"), 1);
+    glUniform1f(glGetUniformLocation(program, "u_cloudCoverageAmount"), 0);
+    glUniform1i(glGetUniformLocation(program, "u_useSkyLut"), 0);
+    const auto rows = SkyHorizonRowMeans(program, probe, 0, .005f, 0, glm::two_pi<float>(), 64);
+    float worst = 0;
+    for (std::size_t i = 1; i < rows.size(); ++i) {
+        worst = std::max(worst, 255 * std::abs(SkyProbeLuma(rows[i] - rows[i - 1])));
+    }
+    RecordProperty("row_step", std::to_string(worst));
+    EXPECT_LE(worst, 6.f);
+    EXPECT_GT(SkyProbeLuma(rows[20]), .28f); // still a lit sky
+    glDeleteProgram(program);
+}
+
+// Sample the isolated curtain in equal azimuth columns. Perspective, clouds
+// and terrain cannot disguise vertical sides in this mask.
+TEST(RenderSmokeTest, AuroraCurtainsBendWithHeight) {
+    HiddenGlContext context;
+    ASSERT_TRUE(context.ready()) << context.error();
+    GLuint program = 0;
+    CompileSkyDomeProbe(R"(
+void main() {
+    float az = u_probe.x;
+    float y = .16 + gl_FragCoord.x * .02;
+    vec3 ray = vec3(sqrt(1-y*y)*cos(az), y, sqrt(1-y*y)*sin(az));
+    FragColor = vec4(renderAurora(ray, 0), 1);
+})",
+                        program);
+    ASSERT_NE(program, 0u);
+    glUseProgram(program);
+    FullscreenFloatProbe probe;
+    glUniform1f(glGetUniformLocation(program, "u_auroraStrength"), 1);
+    glUniform1f(glGetUniformLocation(program, "u_cloudCoverageAmount"), .2f);
+    int longest = 0;
+    for (const float time : {0.f, 37.f, 123.f}) {
+        glUniform1f(glGetUniformLocation(program, "u_time"), time);
+        std::array<bool, FullscreenFloatProbe::width> previous{};
+        int lit = 0;
+        for (int column = 0; column < 512; ++column) {
+            const float az = static_cast<float>(column) * glm::two_pi<float>() / 512;
+            glUniform4f(glGetUniformLocation(program, "u_probe"), az, 0, 0, 0);
+            const auto samples = probe.draw();
+            int run = 0;
+            for (std::size_t row = 0; row < samples.size(); ++row) {
+                const bool green = samples[row].g > .035f;
+                lit += green ? 1 : 0;
+                run = column > 0 && green != previous[row] ? run + 1 : 0;
+                longest = std::max(longest, run);
+                previous[row] = green;
+            }
+        }
+        EXPECT_GT(lit, 512); // erasing the aurora must fail
+    }
+    RecordProperty("longest_straight_edge", longest);
+    EXPECT_LT(longest, 16); // half the sampled height
+    glDeleteProgram(program);
+}
+
 // Row-to-row hard band rule. step_i is the luma change between rows i and i+1. A step
 // breaks the rule when it exceeds twice the largest neighbouring step (two rows either
 // side, where they exist) plus a quarter of an 8-bit level of slack for flat gradients.
@@ -16130,6 +16201,51 @@ TEST(RenderSmokeTest, SkyControlledNoonDuskNightAndBrightCloudsRetainOrdering) {
                 EXPECT_GE(stats[1].sky_warm_half_r_b_ratio, stats[0].sky_warm_half_r_b_ratio + .05);
             }
         }
+    }
+}
+
+// LUMIN_MOON sets illumination. It does not aim the camera at the moon.
+// Frame the actual midnight direction, well above both timelapse views.
+TEST(RenderSmokeTest, FullMoonIsCompactAndBrightWhenInFrame) {
+    HiddenGlContext context;
+    ASSERT_TRUE(context.ready()) << context.error();
+    ControlledSkyCapture capture;
+    capture.Init(false);
+    ASSERT_FALSE(HasFatalFailure());
+    const auto sun = ComputeSunGeometry(.5f, -kSeasonalTiltAmplitude);
+    const auto toward = -ComputeMoonGeometry(sun.angleRad, sun.tiltZ, sun.direction).direction;
+    // Even in winter (the lowest midnight moon), its lower limb is above
+    // both default timelapse frusta. Include the full five-degree soft limb.
+    for (const auto& view : {Luminumbra::TimelapseVista::GroveFraming(glm::vec3(0)),
+                             Luminumbra::TimelapseVista::VistaFraming(glm::vec3(0))}) {
+        const auto forward = glm::normalize(view.target - view.position);
+        EXPECT_GT(glm::degrees(std::asin(toward.y)) - 5.2f,
+                  glm::degrees(std::asin(forward.y)) + .5f * ZOOM);
+    }
+    capture.camera.Yaw = glm::degrees(std::atan2(toward.z, toward.x));
+    capture.camera.Pitch = glm::degrees(std::asin(toward.y));
+    capture.camera.Zoom = 45.f;
+    capture.camera.updateCameraVectors();
+    constexpr int width = ControlledSkyCapture::width, height = ControlledSkyCapture::height;
+    for (const bool lut : {false, true}) {
+        const auto image = capture.Draw(.5f, -kSeasonalTiltAmplitude, 0, lut);
+        ASSERT_EQ(image.size(), ControlledSkyCapture::channels);
+        int core = 0, ring = 0;
+        for (int y = -24; y <= 24; ++y) {
+            for (int x = -24; x <= 24; ++x) {
+                const auto i =
+                    static_cast<std::size_t>((height / 2 + y) * width + width / 2 + x) * 3;
+                const double luma = .2126 * image[i] + .7152 * image[i + 1] + .0722 * image[i + 2];
+                if (luma >= 190) {
+                    const int r2 = x * x + y * y;
+                    core += r2 <= 64 ? 1 : 0;
+                    ring += r2 >= 324 ? 1 : 0;
+                }
+            }
+        }
+        RecordProperty(lut ? "lut_core" : "fallback_core", core);
+        EXPECT_GT(core, 150);
+        EXPECT_LT(ring, 12);
     }
 }
 

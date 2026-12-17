@@ -90,12 +90,12 @@ inline float MoonLightFactor(float illumination, float moonUpFactor) {
 }
 
 // Scene ambient luminance at peak twilight; noon ambient is approximately 0.45.
-inline constexpr float kTwilightAmbientLuminance = 0.14f;
+inline constexpr float kTwilightAmbientLuminance = 0.20f;
 
 inline float TwilightAmbientWeight(float sunUp) {
-    // Reach the full fill at sunset, then fade through astronomical twilight.
-    // The positive-elevation taper is preserved.
-    return glm::smoothstep(-0.32f, 0.0f, sunUp) * (1.0f - glm::smoothstep(0.10f, 0.30f, sunUp));
+    // Peak just before sunset so the fade offsets rising camera exposure
+    // at the horizon. Keep the daylight taper and astronomical cutoff.
+    return glm::smoothstep(-0.32f, 0.05f, sunUp) * (1.0f - glm::smoothstep(0.10f, 0.30f, sunUp));
 }
 
 inline glm::vec3 TwilightAmbientFloor(float sunUp) {
@@ -131,6 +131,15 @@ inline glm::vec3 NightAmbientColor(float illumination, float moonUpFactor) {
     const float fill =
         glm::mix(kStarlightFillFloor, 1.0f, MoonAdaptation(illumination, moonUpFactor));
     return glm::vec3(0.008f, 0.010f, 0.015f) * kNightAmbientGain * glm::pi<float>() * fill;
+}
+
+// The setting sky and rising moon illuminate the same shaded receiver.
+// Taking just the brighter source creates a trough at their crossover.
+// Count only the lunar increment here. Starlight is already in the night
+// ambient, which takes over as the last twilight fades.
+inline glm::vec3 TwilightAmbientFloor(float sunUp, const glm::vec3& nightAmbient) {
+    const auto lunar = nightAmbient - NightAmbientColor(0.0f, 0.0f);
+    return TwilightAmbientFloor(sunUp) + lunar;
 }
 
 // Automatic exposure ceiling without a visible lunar key.
