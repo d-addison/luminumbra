@@ -80,6 +80,10 @@ set(COMMON_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/body/BodyHands.cpp
     ${CMAKE_CURRENT_LIST_DIR}/game/BodyCustody.cpp
     ${CMAKE_CURRENT_LIST_DIR}/body/HeldMotion.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/body/GroundActions.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/animation/ActionPose.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/body/Buoyancy.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/body/FallRecovery.cpp
 
     # Read-only content overlays
     ${CMAKE_CURRENT_LIST_DIR}/vfs/ContentVfs.cpp

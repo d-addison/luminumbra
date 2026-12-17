@@ -56,6 +56,8 @@ void Fields(Memory& m, Visit field) {
     field(m.pose.blocked);
 }
 
+} // namespace
+
 bool WriteBiped(const BodyProfile& profile, const BipedMemory& memory, BodyState& state) {
     const auto* feature = MotionFeature(profile);
     if (!feature)
@@ -81,6 +83,7 @@ bool WriteBiped(const BodyProfile& profile, const BipedMemory& memory, BodyState
     return bytes.size() == kBipedBytes;
 }
 
+namespace {
 using Planar = std::array<std::int32_t, 2>;
 
 Vec3i Flat(Planar v) {
