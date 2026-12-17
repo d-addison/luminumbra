@@ -13,7 +13,6 @@ src/luminumbra_client/rendering/ProgramBinaryCache.cpp constants
 src/luminumbra_client/rendering/ProgramBinaryCache.cpp m_state
 src/luminumbra_client/rendering/RenderPipeline.cpp required_passes
 src/luminumbra_client/rendering/passes/DebugViewPass.h identity_mode_names
-src/luminumbra_client/rendering/passes/StaticDrawPass.cpp unpack_names
 src/luminumbra_common/animation/RigCompanion.cpp kSocketKinds
 src/luminumbra_common/animation/RigCompanion.cpp m
 src/luminumbra_common/authoring/PrefabDigest.cpp kRoundConstants

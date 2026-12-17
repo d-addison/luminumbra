@@ -41,13 +41,15 @@ T query(GLenum key, const auto& values) {
     glGetIntegerv(key, &value);
     return decode<T>(values, static_cast<GLenum>(value));
 }
-} // namespace
-
-DepthState DepthState::QueryExternal() {
-    const auto depth = PassDepthState::QueryExternal();
+DepthState decode_depth(const PassDepthState& depth) {
     return {decode<DepthCompare>(comparisons, depth.function),
             depth.write_mask != GL_FALSE,
             depth.test_enabled != GL_FALSE};
+}
+} // namespace
+
+DepthState DepthState::QueryExternal() {
+    return decode_depth(PassDepthState::QueryExternal());
 }
 
 void DepthState::Restore() const noexcept {
@@ -57,12 +59,16 @@ void DepthState::Restore() const noexcept {
 }
 
 RasterState RasterState::QueryExternal() {
+    return QueryWithKnownDepth(PassDepthState::QueryExternal());
+}
+
+RasterState RasterState::QueryWithKnownDepth(const PassDepthState& known) {
     RasterState state;
     state.clip_origin = query<ClipOrigin>(GL_CLIP_ORIGIN, origins);
     state.clip_depth = query<ClipDepth>(GL_CLIP_DEPTH_MODE, modes);
     glGetDoublev(GL_DEPTH_CLEAR_VALUE, &state.clear_depth);
     state.cull_face = query<CullFace>(GL_CULL_FACE_MODE, faces);
-    state.depth = DepthState::QueryExternal();
+    state.depth = decode_depth(known);
     state.cull_enabled = glIsEnabled(GL_CULL_FACE) != GL_FALSE;
     return state;
 }

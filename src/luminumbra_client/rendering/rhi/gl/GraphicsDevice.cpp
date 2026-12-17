@@ -5,6 +5,7 @@
 #include "../Program.h"
 #include "../SceneDraw.h"
 #include "../ShadowDraw.h"
+#include "../StaticDraw.h"
 #include "Compute.h"
 #include "Resources.h"
 
@@ -536,6 +537,9 @@ private:
     }
     bool draw_shadow(const ShadowDraw& command) override {
         return Gl::draw_shadow(command);
+    }
+    bool draw_static(const StaticBatch& batch) override {
+        return Gl::draw_static(batch);
     }
     bool draw_scene(const SceneDraw& command) override {
         Bindings bindings{};
