@@ -20,6 +20,10 @@ T = {
     # Issue #1517: native setting/rising passages give -5/+2 ratios 0.16--0.39.
     "twilight_ratio_min": 0.40,
     "twilight_weather_span_max": 0.20,
+    # At 1/96 day there are 7-8 steps across +6..-18. Allow curved fades
+    # but reject an isolated cliff, and keep at least 1/5 of the sky luma.
+    "twilight_step_multiple": 3.0,
+    "civil_ground_sky_min": .20,
     "night_luma_min": 35.0,  # clear full-moon target 35--60; exclude overcast/rain
     "night_sun_max": -18.0,
     "moon_min": 0.9,
@@ -44,6 +48,8 @@ HARD_FLAGS.update("NATIVE_" + identifier.upper() for identifier in NATIVE_CHECKS
 # detectors mirror the native checks so frames without a verdict.json are still judged;
 # the streak, fog-wedge and canopy-shadow detectors have no native twin.
 HARD_FLAGS.update(frame_defects.FLAGS)
+HARD_FLAGS.add("MOON_DISC_MISSING")
+HARD_FLAGS.update(("TWILIGHT_GROUND_STEP", "TWILIGHT_DARK_GROUND"))
 # render_settings.weather_type values (WeatherType in RenderFrameTypes.h)
 WEATHER_NAMES = {0: "none", 1: "rain", 2: "snow", 3: "fog", 4: "storm"}
 # --strict also rejects a native check that is not a pass (unmeasured, unjudged, missing
@@ -266,6 +272,19 @@ def analyze_frame(a, manifest):
                   and out["storm_intensity"] == 0 and out["rain_intensity"] == 0)
     out["flags"] = (["CLEAR_MOON_NIGHT_UNDEREXPOSED"]
                     if clear_moon and out["mean_luma"] < T["night_luma_min"] else [])
+    if settings.get("timelapse_camera") == "moon":
+        from visual_critique import moon_disc
+
+        # As in visual_critique, native sun travel points toward the opposite
+        # moon, including seasonal tilt. This view promises a visible disc, so
+        # a projection outside the image (None) must also fail.
+        camera = manifest.get("camera", {})
+        if camera and not 0 < number(camera, "vertical_fov_degrees") < 180:
+            raise ValueError("invalid moon camera field of view")
+        pixels = moon_disc(a, camera, np.asarray(direction) / np.linalg.norm(direction))
+        out["moon_disc_pixels"] = pixels
+        if not pixels:
+            out["flags"].append("MOON_DISC_MISSING")
     # Offline twins of the native frame checks plus the streak/shadow detectors. Snow draws
     # rain-style streaks only when rain_intensity is 0, so "snow" is passed only then.
     precipitation = out["rain_intensity"] > 0 or out["storm_intensity"] > 0
@@ -358,6 +377,61 @@ def twilight_crossings(frames):
     return passages
 
 
+def twilight_continuity(frames):
+    """Judge clear fixed-daystep runs independently in each direction.
+
+    Captures do not record daystep. In the shallow arc around the horizon,
+    equal clock steps give nearly equal elevation steps even with seasonal
+    tilt. Reject missing frames, holds and irregular sweeps before comparing
+    absolute changes in the bottom 40% against their median.
+    """
+    from statistics import median
+
+    passages = []
+    first = None
+
+    def measure(start, end):
+        if start is None or end - start < 4:
+            return
+        run = frames[start:end+1]
+        cadence = [abs(a["sun_elevation"] - b["sun_elevation"]) for a, b in zip(run, run[1:])]
+        if max(cadence) > 1.10 * min(cadence):
+            return
+        if any(f["cloud_coverage"] >= T["clear_cloud_max"] or f["rain_intensity"]
+               or f["storm_intensity"] for f in run):
+            return
+        for key in ("cloud_coverage", "weather_intensity"):
+            if max(f[key] for f in run) - min(f[key] for f in run) > T["twilight_weather_span_max"]:
+                return
+        steps = [abs(a["ground_luma"] - b["ground_luma"]) for a, b in zip(run, run[1:])]
+        # Allow float32 direction roundoff at the two inclusive boundaries.
+        ratios = [f["ground_luma"]/f["sky_luma"] for f in run
+                  if -6.0001 <= f["sun_elevation"] <= .0001 and f["sky_luma"] > 0]
+        typical, worst = median(steps), max(steps)
+        flags = []
+        if worst > T["twilight_step_multiple"] * typical:
+            flags.append("TWILIGHT_GROUND_STEP")
+        if ratios and min(ratios) < T["civil_ground_sky_min"]:
+            flags.append("TWILIGHT_DARK_GROUND")
+        passages.append(dict(first_frame=start, last_frame=end, median_step=typical,
+                             max_step=worst, step_frame=start+1+steps.index(worst),
+                             min_ground_sky=min(ratios, default=None), flags=flags))
+
+    previous = 0
+    for index, (a, b) in enumerate(zip(frames, frames[1:])):
+        left, right = a["sun_elevation"], b["sun_elevation"]
+        delta = right - left
+        inside = delta != 0 and max(left, right) > -18 and min(left, right) < 6
+        if not inside or delta * previous < 0:
+            measure(first, index)
+            first = None
+        if inside and first is None:
+            first = index
+        previous = delta
+    measure(first, len(frames)-1)
+    return passages
+
+
 def summarize(frames):
     """Summarize validated frame metrics in capture order; O(frame count)."""
     import numpy as np
@@ -393,6 +467,8 @@ def summarize(frames):
         weather[key] = {"p90_per_minute": p90, "bound": bound, "exceedances": count,
                         "churn": p90 > bound and count >= T["weather_min_exceedances"]}
     flags = sorted({flag for frame in frames for flag in frame["flags"]})
+    continuity = twilight_continuity(frames)
+    flags.extend(sorted({flag for run in continuity for flag in run["flags"]}))
     if any(c["weather_eligible"] and c["ratio"] < T["twilight_ratio_min"] for c in crossings):
         flags.append("TWILIGHT_CLIFF")
     if any(not c["weather_eligible"] and c["ratio"] < T["twilight_ratio_min"] for c in crossings):
@@ -406,6 +482,7 @@ def summarize(frames):
              f["moon_illumination"] >= T["moon_min"] and f["cloud_coverage"] < T["clear_cloud_max"]
              and f["storm_intensity"] == 0 and f["rain_intensity"] == 0]
     return {"twilight_failed_layers": failed_layers,
+            "twilight_continuity": continuity,
             "night_luma_min": {name: min((f[key] for f in night), default=None) for name, key in
                                (("whole_frame", "mean_luma"), ("ground_band", "ground_luma"), ("sky_band", "sky_luma"))},
             "n_frames": len(frames), "frames": frames, "twilight_crossings": crossings,
@@ -490,6 +567,14 @@ def md(report):
         lines.append(f"| {crossing['direction']} | {crossing['luma_plus2']:.2f} | "
                      f"{crossing['luma_minus5']:.2f} | {crossing['ratio']:.3f} | "
                      f"{crossing['ground_ratio']:.3f} | {crossing['sky_ratio']:.3f} | {crossing['weather_eligible']} |")
+    if report["twilight_continuity"]:
+        lines += ["", "| Frames | Largest ground step | At frame | Median step | Min ground/sky (0 to −6°) |",
+                  "|---|---:|---:|---:|---:|"]
+        for run in report["twilight_continuity"]:
+            ratio = run["min_ground_sky"]
+            minimum = "unmeasured" if ratio is None else f"{ratio:.3f}"
+            lines.append(f"| {run['first_frame']}–{run['last_frame']} | {run['max_step']:.2f} | "
+                         f"{run['step_frame']} | {run['median_step']:.2f} | {minimum} |")
     lines += ["", f"Largest twilight drop/degree: {report['largest_twilight_drop_per_degree']:.3f}", "",
               "| Weather metric | p90/minute | Bound |", "|---|---:|---:|"]
     for key, value in report["weather_rates"].items():

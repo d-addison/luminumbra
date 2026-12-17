@@ -1119,9 +1119,9 @@ glm::vec3 ExposedGreySurface(float elevationDegrees,
         R::SunBaseHue() * R::SunIrradiance(glm::vec3(1.0f), glm::vec3(1.0f), sunUp);
     const float dayFactor = glm::smoothstep(-0.1f, 0.15f, sunUp);
     const glm::vec3 dayAmbient = glm::vec3(0.1f, 0.15f, 0.2f) * glm::pi<float>();
+    const auto night = R::NightAmbientColor(illumination, moonUp);
     const glm::vec3 ambient =
-        glm::max(glm::mix(R::NightAmbientColor(illumination, moonUp), dayAmbient, dayFactor),
-                 R::TwilightAmbientFloor(sunUp));
+        glm::max(glm::mix(night, dayAmbient, dayFactor), R::TwilightAmbientFloor(sunUp, night));
     const glm::vec3 sunDiffuse = 0.3f * 0.96f * sun * glm::max(sunUp, 0.0f);
     const float nightFactor =
         1.0f - glm::smoothstep(0.0f, 0.06f, glm::max(sun.r, glm::max(sun.g, sun.b)));
@@ -1174,6 +1174,35 @@ TEST(TwilightScene, FadeIsSmoothAndKeepsFortyPercentAtMinusFiveDegrees) {
         EXPECT_LE(current, previous + 1e-6f);
         EXPECT_LE(std::abs(current - previous), 0.15f * reference);
         previous = current;
+    }
+}
+
+TEST(TwilightScene, RisingFullMoonDoesNotLeaveAnAmbientTrough) {
+    namespace R = Luminumbra::Rendering;
+    // A shaded receiver sees the sky and lunar fill even without direct keys.
+    // Evaluate both bodies together at the showcase cadence, through -18 degrees.
+    for (const float tilt : {0.0f, -R::kSeasonalTiltAmplitude}) {
+        std::array<float, 7> fill{};
+        for (std::size_t i = 0; i < fill.size(); ++i) {
+            const auto sun = R::ComputeSunGeometry(.25f + static_cast<float>(i) / 96, tilt);
+            const auto moon = R::ComputeMoonGeometry(sun.angleRad, sun.tiltZ, sun.direction);
+            const auto night = R::NightAmbientColor(1, moon.upFactor);
+            const auto ambient = glm::max(glm::mix(night, glm::vec3(0), sun.sunIntensity),
+                                          R::TwilightAmbientFloor(sun.upFactor, night));
+            fill[i] =
+                SceneLuminance(ambient) *
+                R::MoonScaledAutoExposure(
+                    R::AutoExposureForElevation(sun.upFactor), sun.upFactor, 1, moon.upFactor);
+        }
+        // The two endpoints are similarly lit. A loss of even half a stop
+        // between them is visible as a dark pulse in a static scene.
+        const float dimmer = std::min(fill.front(), fill.back());
+        RecordProperty(tilt == 0 ? "neutral_min" : "winter_min",
+                       std::to_string(*std::min_element(fill.begin(), fill.end())));
+        EXPECT_GE(*std::min_element(fill.begin(), fill.end()), .7071f * dimmer)
+            << ::testing::PrintToString(fill);
+        EXPECT_LE(*std::max_element(fill.begin(), fill.end()),
+                  1.4143f * std::max(fill.front(), fill.back()));
     }
 }
 
@@ -2849,7 +2878,7 @@ TEST(TransientTargetPool, PipelineAndGlassPassHonorTheBorrowContract) {
         return text.str();
     };
     const std::string pipeline = read("src/luminumbra_client/rendering/RenderPipeline.cpp");
-    const std::string glass = read("src/luminumbra_client/rendering/passes/GlassOitPass.cpp");
+    const std::string glass = read("src/luminumbra_client/rendering/rhi/gl/GlassDraw.cpp");
     ASSERT_FALSE(pipeline.empty());
     ASSERT_FALSE(glass.empty());
     EXPECT_NE(pipeline.find("m_transient_plan.donor_of(\"oit.reveal\") == \"ssao.raw\""),
@@ -2867,7 +2896,7 @@ TEST(TransientTargetPool, PipelineAndGlassPassHonorTheBorrowContract) {
     EXPECT_NE(pipeline.find("bool RenderPipeline::weather_overlay_will_run() const"),
               std::string::npos);
     EXPECT_NE(pipeline.find("plan.runs(\"weather_opaque_snapshot\")"), std::string::npos);
-    EXPECT_NE(glass.find("glIsTexture(m_borrowed_reveal_tex)"), std::string::npos);
+    EXPECT_NE(glass.find("glIsTexture(offered)"), std::string::npos);
     EXPECT_NE(glass.find("glGetTextureLevelParameteriv("), std::string::npos);
     EXPECT_NE(glass.find("glGetTextureParameteriv("), std::string::npos);
     for (const auto* parameter : {"GL_TEXTURE_WIDTH",

@@ -15,6 +15,7 @@ __declspec(dllexport) extern const int AmdPowerXpressRequestHighPerformance = 1;
 
 #include "WorldDressing.h" // background world-dressing placement computation
 #include "app/AuthoringTools.h"
+#include "app/BodyTuning.h"
 #include "app/CaveFlourishes.h"
 #include "app/ClientAppContext.h"
 #include "app/CrashHandler.h"
@@ -124,6 +125,7 @@ __declspec(dllexport) extern const int AmdPowerXpressRequestHighPerformance = 1;
 #include "rendering/Camera.h"
 #include "rendering/CaptureManifestLive.h"
 #include "rendering/CaptureVerdict.h"
+#include "rendering/CelestialBodyModel.h"
 #include "rendering/ExposureModel.h" //  rendering: lens EV -> render exposure multiplier
 #include "rendering/FarLodSystem.h"
 #include "rendering/FarWorldDiagnostics.h"
@@ -906,14 +908,21 @@ static bool CaptureTimelapseFrame(ClientAppContext& g_app,
             if (Luminumbra::Rendering::CapturePixelBytes(vw, vh, 3, pixel_bytes)) {
                 char nm[32];
                 std::snprintf(nm, sizeof(nm), "frame_%04d.ppm", g_app.capture.timelapse_captured);
-                const auto capture_observation =
-                    Luminumbra::Rendering::ObserveCaptureManifest(*gameSession,
-                                                                  renderPipeline,
-                                                                  vw,
-                                                                  vh,
-                                                                  graphics,
-                                                                  g_app.overlay.wireframe_mode,
-                                                                  g_app.overlay.imgui_enabled);
+                const auto capture_observation = [&] {
+                    auto observation =
+                        Luminumbra::Rendering::ObserveCaptureManifest(*gameSession,
+                                                                      renderPipeline,
+                                                                      vw,
+                                                                      vh,
+                                                                      graphics,
+                                                                      g_app.overlay.wireframe_mode,
+                                                                      g_app.overlay.imgui_enabled);
+                    if (g_app.capture.timelapse_moon) {
+                        observation.render_settings.emplace("timelapse_camera",
+                                                            std::string("moon"));
+                    }
+                    return observation;
+                }();
                 const bool captured = Luminumbra::Rendering::WithCaptureManifest(
                     g_app.capture.timelapse_dir / nm, capture_observation, [&] {
                         std::vector<unsigned char> px(pixel_bytes);
@@ -1216,14 +1225,8 @@ static void UpdateFoliageScatter(ClientAppContext& g_app,
             const bool scatter_rebuild = (scenario_config.active() && !g_app.capture.play_paths) ||
                                          scatter_sig != g_app.foliage.cachedScatterSig;
             if (scatter_rebuild) {
-                //  implementation note: each per-chunk ChunkScatter
-                //  (GetTerrainHeightAt +
-                // BiomeIdAt at the chunk centre) is a pure function of the chunk +
-                // the static terrain/biome, so cache it per chunk id. The full
-                // rebuild on a chunk-set change then only COMPUTES the
-                // newly-streamed chunks instead of re-sampling every renderable
-                // chunk (~130ms while moving). The y-band reject is cached too
-                // (stored as accepted=false)..
+                // Cache height admission, placement seed and shared biome
+                // corners by chunk id. Only newly streamed chunks need sampling.
                 g_app.foliage.cachedScatter.clear();
                 g_app.foliage.cachedScatter.reserve(fol_renderable.size());
                 for (const Luminumbra::Chunk* chunk : fol_renderable) {
@@ -1233,28 +1236,11 @@ static void UpdateFoliageScatter(ClientAppContext& g_app,
                     const Luminumbra::ChunkID id = chunk->get_id();
                     auto it = g_app.foliage.scatterByChunk.find(id);
                     if (it == g_app.foliage.scatterByChunk.end()) {
-                        const Luminumbra::IVec3 c = chunk->get_coords();
-                        const float origin_x = static_cast<float>(c.x * Luminumbra::CHUNK_SIZE_X);
-                        const float origin_z = static_cast<float>(c.z * Luminumbra::CHUNK_SIZE_Z);
-                        const float center_x = origin_x + Luminumbra::CHUNK_SIZE_X * 0.5f;
-                        const float center_z = origin_z + Luminumbra::CHUNK_SIZE_Z * 0.5f;
-                        const float surf_h = fol_ws->GetTerrainHeightAt(center_x, center_z);
-                        const float chunk_y0 = static_cast<float>(c.y * Luminumbra::CHUNK_SIZE_Y);
                         FoliageScatterEntry entry{};
-                        if (surf_h < chunk_y0 || surf_h >= chunk_y0 + Luminumbra::CHUNK_SIZE_Y) {
-                            entry.accepted = false;
-                        } else {
-                            const Luminumbra::u8 biome_id = fol_ws->BiomeIdAt(center_x, center_z);
-                            const float density =
-                                fol_ws->biomes_enabled()
-                                    ? fol_ws->biome_table().vegetation_for(biome_id).density
-                                    : 0.3f;
+                        if (const auto column = Luminumbra::Rendering::FoliageScatterColumn(
+                                *fol_ws, chunk->get_coords())) {
                             entry.accepted = true;
-                            entry.scatter.chunk_xz = glm::ivec2(c.x, c.z);
-                            entry.scatter.origin = glm::vec3(origin_x, 0.0f, origin_z);
-                            entry.scatter.extent_m = static_cast<float>(Luminumbra::CHUNK_SIZE_X);
-                            entry.scatter.biome_id = biome_id;
-                            entry.scatter.density = density;
+                            entry.scatter = *column;
                         }
                         it = g_app.foliage.scatterByChunk.emplace(id, entry).first;
                     }
@@ -2281,6 +2267,9 @@ int main(int argc, char* argv[]) {
     g_app.capture.timelapse_fire = HasCommandLineFlag(argc, argv, "--timelapse-fire");
     g_app.capture.timelapse_dig = HasCommandLineFlag(argc, argv, "--timelapse-dig");
     g_app.capture.timelapse_vista = HasCommandLineFlag(argc, argv, "--timelapse-vista");
+    g_app.capture.timelapse_moon = HasCommandLineFlag(argc, argv, "--timelapse-moon");
+    if (g_app.capture.timelapse_moon)
+        g_app.capture.timelapse_tod = 0.5f; // midnight unless --timelapse-tod overrides it
     const int default_settle = g_app.capture.timelapse_settle_frames;
     g_app.capture.timelapse_settle_frames = Luminumbra::TimelapseVista::ClampSettleFrames(
         GetCommandLineIntOption(argc, argv, "--timelapse-settle", default_settle), default_settle);
@@ -2292,8 +2281,8 @@ int main(int argc, char* argv[]) {
     g_app.capture.timelapse_rain = HasCommandLineFlag(argc, argv, "--timelapse-rain");
     g_app.capture.timelapse_rain_mm =
         GetCommandLineIntOption(argc, argv, "--timelapse-rain-mm", 18);
-    const std::string timelapse_weather =
-        GetCommandLineOption(argc, argv, "--timelapse-weather", "");
+    const std::string timelapse_weather = GetCommandLineOption(
+        argc, argv, "--timelapse-weather", g_app.capture.timelapse_moon ? "clear" : "");
     const bool pin_clear_weather = timelapse_weather == "clear";
     auto& capture_verdict = runtime.capture_verdict;
     if (verdict_requested) {
@@ -2349,6 +2338,11 @@ int main(int argc, char* argv[]) {
     if (capture_verdict && ((g_app.capture.timelapse_frames <= 0 && !g_app.capture.survey_active) ||
                             (g_app.capture.timelapse_frames > 0 && g_app.capture.survey_active))) {
         return refuse_verdict_run("--verdict-out requires exactly one of timelapse or survey");
+    }
+    if (g_app.capture.timelapse_moon &&
+        (g_app.capture.timelapse_frames <= 0 || g_app.capture.timelapse_vista)) {
+        return refuse_verdict_run(
+            "--timelapse-moon requires a timelapse without --timelapse-vista");
     }
     if (HasCommandLineOption(argc, argv, "--timelapse-weather") &&
         (!pin_clear_weather || g_app.capture.timelapse_frames <= 0)) {
@@ -4220,9 +4214,11 @@ int main(int argc, char* argv[]) {
                 g_app.capture.timeScale,
                 Developer::FormatKeyChord(developerConsole.Bindings().Get("time.reset")));
         }};
-    widgetServices["player.state"] = {playerAvailable, [&](Developer::DeveloperFrameAdapter&) {
-                                          g_playerController->DrawDebugContents();
-                                      }};
+    BodyTuning bodyTuning;
+    widgetServices["player.state"] =
+        bodyTuning.Widget(playerAvailable, [&](Developer::DeveloperFrameAdapter&) {
+            g_playerController->DrawDebugContents();
+        });
     widgetServices["farm.debug"] = {worldAvailable, [&](Developer::DeveloperFrameAdapter&) {
                                         DrawFarmDiagnosticsContents(g_app);
                                     }};
@@ -6142,7 +6138,11 @@ int main(int argc, char* argv[]) {
                     g_playerController->ApplyGamepadFrame(gamepadFrame, deltaTime);
                     g_playerController->Update(deltaTime); // live input uses current ownership
                 }
-                if (g_app.capture.timelapse_frames > 0 && g_camera && gameSession) {
+                if (g_app.capture.timelapse_moon && g_camera && gameSession) {
+                    // Stream above the spawn canopy. Aim after the simulation tick and clock pin.
+                    const auto sp = gameSession->GetMetadata().spawnPoint;
+                    g_camera->Position = glm::vec3(sp.x, sp.y + 30.0f, sp.z);
+                } else if (g_app.capture.timelapse_frames > 0 && g_camera && gameSession) {
                     // FIXED timelapse camera: elevated, looking down at the grove around spawn.
                     // NOT tied to the (settling) player physics, so it can never fall through the
                     // world -- and it frames the plants instead of whatever the avatar sees.
@@ -6235,10 +6235,10 @@ int main(int argc, char* argv[]) {
                                 tlz);
                         }
                     }
-                    // Vista keeps its horizon framing; the drain setup above still runs.
+                    // Sky cameras keep their framing while the drain setup still runs.
                     if (g_app.capture.drain_state.init &&
                         Luminumbra::TimelapseVista::ScenarioMayFrameCamera(
-                            g_app.capture.timelapse_vista)) {
+                            g_app.capture.timelapse_vista || g_app.capture.timelapse_moon)) {
                         const glm::vec3 P(g_app.capture.drain_state.P.x,
                                           g_app.capture.drain_state.P.y,
                                           g_app.capture.drain_state.P.z);
@@ -6288,10 +6288,10 @@ int main(int argc, char* argv[]) {
                                                  bed);
                         }
                     }
-                    // Vista keeps its horizon framing; rain and the basin edit still run.
+                    // Sky cameras keep their framing while rain and the basin edit still run.
                     if (g_app.capture.drain_state.init &&
                         Luminumbra::TimelapseVista::ScenarioMayFrameCamera(
-                            g_app.capture.timelapse_vista)) {
+                            g_app.capture.timelapse_vista || g_app.capture.timelapse_moon)) {
                         const glm::vec3 P(g_app.capture.drain_state.P.x,
                                           g_app.capture.drain_state.P.y,
                                           g_app.capture.drain_state.P.z);
@@ -7030,11 +7030,32 @@ int main(int argc, char* argv[]) {
                         g_app, g_playerController.get(), renderPipeline, photo_capture_pinned);
                     // Time-lapse day drift: the live clock above rewrites time of day every
                     // frame, so re-apply the capture's drifting value here (frame order,
-                    // like the scene pins). daystep 0 keeps the live clock. It runs before
-                    // the scenario pins so a scenario's fixed time of day still wins.
+                    // like the scene pins). Only the moon camera pins a zero daystep. It runs
+                    // before the scenario pins so a scenario's fixed time of day still wins.
                     if (g_app.capture.timelapse_frames > 0 &&
-                        g_app.capture.timelapse_daystep > 0.0f) {
+                        (g_app.capture.timelapse_daystep > 0.0f || g_app.capture.timelapse_moon)) {
                         renderPipeline.set_time_of_day(g_app.capture.timelapse_tod);
+                    }
+                    if (g_app.capture.timelapse_moon) {
+                        namespace R = Luminumbra::Rendering;
+                        // Evaluate this frame's clock, not the previous render's declination.
+                        const auto tick = renderPipeline.get_season_tick();
+                        const auto season =
+                            gameSession->ActiveRegionsEnabled() || scenario_config.temporal_audit
+                                ? R::ComputeSeason(gameSession->GetWorldClock())
+                                : R::ComputeSeason(tick, R::RenderPipeline::kTicksPerSeasonCycle);
+                        renderPipeline.set_moon_illumination(1.0f);
+                        const auto sky =
+                            R::EvaluateCelestialBodies(renderPipeline.get_time_of_day(),
+                                                       season.sunDeclination,
+                                                       tick,
+                                                       1.0f,
+                                                       renderPipeline.get_lunar_period_ticks());
+                        const auto aim = Luminumbra::TimelapseVista::MoonAim(
+                            sky.moon.travel_direction, g_camera->Zoom);
+                        g_camera->Yaw = aim.yaw;
+                        g_camera->Pitch = aim.pitch;
+                        g_camera->updateCameraVectors();
                     }
                     // Scenario capture render pins (fixed time-of-day for the
                     // visual smokes; the season sweep's pin schedule) run at

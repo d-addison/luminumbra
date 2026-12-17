@@ -480,7 +480,9 @@ TEST_F(BodyDeviceParity, PadBindingsMatchKeyboardKeys) {
         if (meaning.axis >= 0) {
             const auto axis = static_cast<std::size_t>(meaning.axis);
             EXPECT_EQ(pad_motion.axes[axis], key_motion.axes[axis]) << "axis " << axis;
-            EXPECT_EQ(pad_motion.axes[axis], meaning.axis_sign * body::kAxisMax);
+            const int sign =
+                axis == Axis(body::BodyAxis::Lean) ? -meaning.axis_sign : meaning.axis_sign;
+            EXPECT_EQ(pad_motion.axes[axis], sign * body::kAxisMax);
         }
         if (meaning.held_bit != 0) {
             EXPECT_NE(Luminumbra::Client::ComposeBodyHeld(pad_sample.active) & meaning.held_bit,
@@ -630,7 +632,7 @@ TEST_F(BodyDeviceParity, LeanMatches) {
         const BodyMotion motion =
             Luminumbra::Client::ComposeBodyMotion(Luminumbra::Client::BodySampleFromGamepad(frame));
         EXPECT_EQ(motion.axes[Axis(body::BodyAxis::Lean)],
-                  Luminumbra::Client::QuantizeBodyAxis(frame.lean));
+                  Luminumbra::Client::QuantizeBodyAxis(-frame.lean));
 
         rig.backend.Hold(GamepadButton::LeftTrigger, 1.0f);
         rig.backend.Hold(GamepadButton::RightTrigger, 0.0f);
@@ -669,7 +671,7 @@ TEST_F(BodyDeviceParity, LookMatches) {
         }
         const BodyLookAccumulator::Delta mouse_look = mouse.Take();
         const BodyLookAccumulator::Delta stick_look = stick.Take();
-        EXPECT_EQ(mouse_look.yaw, 768);
+        EXPECT_EQ(mouse_look.yaw, -768);
         EXPECT_EQ(mouse_look.pitch, -768);
         EXPECT_EQ(IntentBytes(BodyMotion{}, 0, mouse_look),
                   IntentBytes(BodyMotion{}, 0, stick_look));
@@ -678,7 +680,7 @@ TEST_F(BodyDeviceParity, LookMatches) {
         EXPECT_EQ(again.pitch, 0);
         // A huge flick clamps to the per-tick limit and the excess is not replayed.
         mouse.AddMouse(10000.0, 0.0, config.mouse_degrees_per_pixel);
-        EXPECT_EQ(mouse.Take().yaw, body::kLookDeltaMax);
+        EXPECT_EQ(mouse.Take().yaw, -body::kLookDeltaMax);
         EXPECT_EQ(mouse.Take().yaw, 0);
     }
 }
@@ -750,7 +752,7 @@ TEST_F(BodyDeviceParity, Ownership) {
     Cursor(120.0, 70.0);
     {
         const body::BodyIntentV1 intent = Seal();
-        EXPECT_EQ(intent.look_yaw, 512) << "20 px at 0.1 degree per pixel";
+        EXPECT_EQ(intent.look_yaw, -512) << "20 px right at 0.1 degree per pixel";
         EXPECT_EQ(intent.look_pitch, 768) << "30 px up at 0.1 degree per pixel";
         const body::BodyIntentV1 next = Seal();
         EXPECT_EQ(next.look_yaw, 0);

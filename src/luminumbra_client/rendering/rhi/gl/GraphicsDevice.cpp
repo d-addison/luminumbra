@@ -4,6 +4,9 @@
 #include "../../RenderContext.h"
 #include "../Program.h"
 #include "../SceneDraw.h"
+#include "../ShadowDraw.h"
+#include "../StaticDraw.h"
+#include "../WaterDraw.h"
 #include "Compute.h"
 #include "Resources.h"
 
@@ -533,12 +536,32 @@ private:
         std::visit([&](auto state) { encode(command, resolved, state); }, command.state);
         return true;
     }
+    bool draw_shadow(const ShadowDraw& command) override {
+        return Gl::draw_shadow(command);
+    }
+    bool draw_static(const StaticBatch& batch) override {
+        return Gl::draw_static(batch);
+    }
     bool draw_scene(const SceneDraw& command) override {
         Bindings bindings{};
         if (!resolve_textures(
                 command.resources, declared_layout(command.program), command.textures, bindings))
             return false;
         return Gl::draw_scene(command, std::span(bindings).first(command.textures.size()));
+    }
+    WaterResult draw_water(const WaterDraw& command) override {
+        Bindings bindings{};
+        if (!valid_extent(command.extent) ||
+            !resolve_textures(
+                command.resources, declared_layout(command.program), command.textures, bindings))
+            return {};
+        return Gl::draw_water(command, std::span(bindings).first(command.textures.size()));
+    }
+    bool draw_glass(const GlassAccum& command) override {
+        return Gl::draw_glass(command);
+    }
+    bool resolve_glass(const GlassResolve& command) override {
+        return Gl::resolve_glass(command);
     }
     bool draw_ui(const UiDraw& d) override {
         using Gl::Resources;

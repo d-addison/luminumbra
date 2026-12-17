@@ -61,6 +61,8 @@
 namespace Luminumbra::Replay {
 class QueuedReplayRecorder;
 struct ReplayHeader;
+struct BodyTickRecord;
+struct BodyReplayBoot;
 } // namespace Luminumbra::Replay
 
 namespace Luminumbra::Net {
@@ -581,6 +583,10 @@ struct LockstepAdmissionStatus {
 // The host side provides per-tick local inputs and applies the agreed input set. These
 // simulation callbacks and optional replay sink keep the session engine-generic.
 // (The headless server passes empty inputs and an apply that just steps the world.)
+// The lower client ID controls the first external typed key. Source IDs
+// are independent, so the confirmed replay order can differ from peer order.
+[[nodiscard]] std::uint32_t LockstepBodySource(const Replay::BodyReplayBoot& boot, bool first);
+
 struct LockstepHooks {
     // Returns the LOCAL client's opaque input blob for `tick` (empty allowed). Called
     // once when the session schedules the local input for that tick.
@@ -610,6 +616,10 @@ struct LockstepHooks {
     // Borrow the consumed tick's schedule digest; null means regions disabled.
     // The automatic recorder copies the fixed 16 bytes before returning.
     const std::string* (*region_schedule_digest)(void* user) = nullptr;
+
+    // Body sessions only. Receives both agreed external slots. Fills the
+    // committed gap, late decisions and recomputed AI before any sink runs.
+    bool (*apply_body_step)(Replay::BodyTickRecord& input, void* user) = nullptr;
 };
 
 // --- LockstepSession ---------------------------------------------------------------
@@ -759,6 +769,10 @@ private:
     std::size_t m_peer_input_count = 0;
     std::size_t m_retained_peer_bytes = 0;
     std::uint64_t m_confirmed_peer_hash_tick = 0;
+    std::uint64_t m_body_final_tick = 0;
+    bool ApplyBodyInputs(std::uint64_t tick,
+                         const std::map<std::uint32_t, std::vector<std::uint8_t>>& slots,
+                         std::vector<std::uint8_t>& consumed);
 
     // Execution pauses at the checkpoint window until the oldest hash confirms.
     // Admission additionally reserves both horizons of remote lead. All limits

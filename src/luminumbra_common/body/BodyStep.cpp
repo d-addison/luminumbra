@@ -73,7 +73,11 @@ struct Work {
     Decision decision;
     SweepShapeSet end_shapes;
     BodyState proposed;
+    [[nodiscard]] const SweepShapeSet& travel(const BodyEntry& entry) const {
+        return decision.travel_shapes ? *decision.travel_shapes : entry.shapes;
+    }
     std::vector<SweepHit> contacts;
+    std::vector<BodyImpulse> pending;
     std::uint64_t pose_begin = 0;
     std::uint64_t pose_end = 0;
 };
@@ -253,14 +257,17 @@ BodyStepResult StepBodies(BodyRegistry& registry, std::uint64_t tick, const Step
         MotionRequest request;
         request.delta_yaw = item.decision.delta_yaw;
         MotionResult motion;
+        auto profile = entry.profile;
+        if (item.decision.suspend_gravity)
+            profile.gravity_per_tick_mm_s = 0;
         const SweepFault fault = IntegrateAndConstrain(
-            item.proposed, entry.shapes, request, *candidates, entry.profile, budget, motion);
+            item.proposed, item.travel(entry), request, *candidates, profile, budget, motion);
         if (fault != SweepFault::None) {
             return refuse(RefusalReason::Sweep, fault, item.key);
         }
         item.contacts = std::move(motion.contacts);
         if (hooks.posture) {
-            item.end_shapes = entry.shapes;
+            item.end_shapes = item.travel(entry);
             const DecideInput input{item.key, item.begin, item.resolved};
             const auto pose_fault =
                 hooks.posture(input, item.proposed, item.end_shapes, *candidates, budget);
@@ -279,6 +286,13 @@ BodyStepResult StepBodies(BodyRegistry& registry, std::uint64_t tick, const Step
         visit(StepStage::PoseBegin, item.key);
     }
     for (Work& item : work) {
+        if (hooks.attachments) {
+            if (!hooks.posture)
+                item.end_shapes = entries[item.index].shapes;
+            const auto fault = hooks.attachments(item.proposed, item.end_shapes);
+            if (fault != SweepFault::None)
+                return refuse(RefusalReason::Sweep, fault, item.key);
+        }
         item.pose_end = pose_of(item, item.proposed, PoseBoundary::End);
         visit(StepStage::PoseEnd, item.key);
     }
@@ -291,7 +305,7 @@ BodyStepResult StepBodies(BodyRegistry& registry, std::uint64_t tick, const Step
         for (const Work& item : work) {
             SweepBody body;
             body.key = item.key;
-            body.shapes = entries[item.index].shapes;
+            body.shapes = item.travel(entries[item.index]);
             body.start = {item.begin.position_mm, item.begin.yaw};
             for (std::size_t axis = 0; axis < 3; ++axis) {
                 const std::int64_t d =
@@ -311,6 +325,16 @@ BodyStepResult StepBodies(BodyRegistry& registry, std::uint64_t tick, const Step
             if (fault != SweepFault::None) {
                 return refuse(RefusalReason::Pairs, fault, BodyKey{});
             }
+        }
+        if (hooks.contacts) {
+            std::vector<ContactBody> roster;
+            roster.reserve(work.size());
+            for (auto& item : work)
+                roster.push_back(
+                    {item.begin, item.proposed, item.decision.stamina_cost, item.pending});
+            BodyKey owner;
+            if (auto fault = hooks.contacts(roster, owner); fault != SweepFault::None)
+                return refuse(RefusalReason::Pairs, fault, owner);
         }
         for (const Work& item : work) {
             visit(StepStage::Contacts, item.key);
@@ -337,10 +361,11 @@ BodyStepResult StepBodies(BodyRegistry& registry, std::uint64_t tick, const Step
         BodyEntry& entry = entries[item.index];
         item.resolved.next = item.proposed;
         (void)entry.ledger.Commit(std::move(item.resolved));
-        if (hooks.posture)
+        if (hooks.posture || hooks.attachments)
             entry.shapes = item.end_shapes;
         std::erase_if(entry.pending,
                       [tick](const BodyImpulse& impulse) { return impulse.tick < tick; });
+        entry.pending.insert(entry.pending.end(), item.pending.begin(), item.pending.end());
     }
     const auto mass = [&](const BodyKey& key) -> std::int64_t {
         return std::lower_bound(work.begin(),

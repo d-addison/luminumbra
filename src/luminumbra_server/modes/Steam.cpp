@@ -68,8 +68,9 @@ int RunSteamHost(const ServerCliOptions& options) {
         Luminumbra::Net::SteamLink::Shutdown();
         return 1;
     }
-    Luminumbra::Net::ReplicationServer server;
-    server.AddClient(1, &admitted);
+    auto& server = runner.Replication();
+    if (!runner.AttachClient(1, &admitted))
+        return 1;
     server.SetAoiChunkRadius(3, Luminumbra::CHUNK_SIZE_X * 1000);
     const std::uint32_t controlled = runner.Avatars().size() > 1 ? 1u : 0u;
     const float initial_x =
@@ -82,11 +83,8 @@ int RunSteamHost(const ServerCliOptions& options) {
     while (executed < options.ticks) {
         Luminumbra::Net::SteamLink::RunCallbacks();
         server.PumpInbound();
-        if (const Luminumbra::Net::UsercmdMsg* got = server.LatestUsercmd(1)) {
-            runner.SetAvatarMove(got->player_id,
-                                 static_cast<float>(got->move_x) / 32767.0f,
-                                 static_cast<float>(got->move_z) / 32767.0f);
-        }
+        if (!runner.SetAvatarMove(1))
+            return 1;
         const auto step = runner.RunFixedTicks(1);
         executed += step.ticks_executed;
         if (step.ticks_executed == 0 && !step.region_fault &&
@@ -99,8 +97,13 @@ int RunSteamHost(const ServerCliOptions& options) {
             LUMINUMBRA_CORE_ERROR("steam-host: tick stalled");
             return 1;
         }
-        const auto states = Luminumbra::World::BuildAvatarReplStates(runner.Avatars());
-        server.BroadcastSnapshot(executed, states);
+        if (runner.BodyIdentity()) {
+            if (!runner.BroadcastBodies())
+                return 1;
+        } else {
+            const auto states = Luminumbra::World::BuildAvatarReplStates(runner.Avatars());
+            server.BroadcastSnapshot(executed, states);
+        }
         if (!admitted.IsPeerConnected()) {
             LUMINUMBRA_CORE_WARN("steam-host: peer left at tick {}", executed);
             break;
@@ -156,6 +159,7 @@ int RunSteamJoin(const ServerCliOptions& options) {
         return 1;
     }
     Luminumbra::Net::ReplicationClient client(1, &admitted);
+    Luminumbra::Server::ServerMovementSender movement;
     std::uint32_t last_seq = 0;
     std::size_t max_entities = 0;
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
@@ -165,9 +169,13 @@ int RunSteamJoin(const ServerCliOptions& options) {
         cmd.tick = last_seq + 1;
         cmd.player_id = 1;
         cmd.move_x = 32767;
-        client.SendUsercmd(cmd);
+        if (!movement.Send(client, cmd))
+            return 1;
         client.PumpInbound();
-        if (client.has_snapshot()) {
+        if (client.body_enabled()) {
+            last_seq = client.body_replication().snapshot_seq();
+            max_entities = std::max(max_entities, client.body_replication().records().size());
+        } else if (client.has_snapshot()) {
             last_seq = client.snapshot().snapshot_seq;
             max_entities = std::max(max_entities, client.snapshot().entities.size());
         }
@@ -177,7 +185,10 @@ int RunSteamJoin(const ServerCliOptions& options) {
             break;
         std::this_thread::sleep_for(std::chrono::milliseconds(2));
     }
-    const bool ok = client.has_snapshot() && max_entities >= 2 && last_seq > 0;
+    const auto controlled_x = movement.ControlledX(client);
+    const bool ok = client.body_enabled()
+                        ? controlled_x.has_value() && last_seq > 0
+                        : client.has_snapshot() && max_entities >= 2 && last_seq > 0;
     if (!ok) {
         LUMINUMBRA_CORE_ERROR(
             "steam-join: did not mirror the host (has_snapshot={} max_entities={} last_seq={})",
@@ -188,11 +199,7 @@ int RunSteamJoin(const ServerCliOptions& options) {
         Luminumbra::Net::SteamLink::Shutdown();
         return 1;
     }
-    float mirror_x = 0.0f;
-    for (const auto& e : client.snapshot().entities) {
-        if (e.entity_id == 1u)
-            mirror_x = Luminumbra::Net::ReplDequantPos(e.px_mm);
-    }
+    const float mirror_x = controlled_x.value_or(0.0f);
     LUMINUMBRA_CORE_INFO(
         "steam-join: mirrored host over STEAM UDP -- last seq {}, up to {} entities; controlled "
         "avatar (id 1) at x={:.2f} m. Real Steam-transport replication confirmed.",

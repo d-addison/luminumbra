@@ -36,7 +36,7 @@ namespace Luminumbra::Client {
 // both hold verbs and held bits.
 struct BodyActionMeaning {
     std::int8_t axis = -1;      // luminumbra::body::BodyAxis index, or -1
-    std::int8_t axis_sign = 0;  // -1 or +1 when axis is set
+    std::int8_t axis_sign = 0;  // device direction before composition (+right, +forward, +up)
     std::uint64_t held_bit = 0; // BodyIntentV1::held bit, or 0
     std::uint8_t verb_namespace = 0;
     std::uint8_t verb = 0;     // 0 when the action is not a verb
@@ -85,6 +85,8 @@ struct BodyControlSample {
     float lean = 0.0f;    // gamepad signed trigger difference, [-1, 1]
 };
 
+// BodyIntentV1 uses rig-local axes. Strafe and lean are along local X,
+// so right is negative when facing +Z with +Y up.
 struct BodyMotion {
     std::array<std::int16_t, luminumbra::body::kAxisCount> axes{};
     std::uint16_t pace = 0;
@@ -133,7 +135,7 @@ public:
     // Right stick deflection integrated over `seconds`: +x right, +y up.
     void AddStick(double x, double y, double degrees_per_second, double seconds);
     struct Delta {
-        std::int16_t yaw = 0;
+        std::int16_t yaw = 0; // right-handed about +Y, negative for a right turn
         std::int16_t pitch = 0;
     };
     Delta Take();

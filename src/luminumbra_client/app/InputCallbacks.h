@@ -16,6 +16,7 @@ struct GLFWwindow;
 
 namespace Luminumbra::Client {
 class BodyCapture;
+class LocalBodyHost;
 class PlayerController;
 class RmlUiManager;
 } // namespace Luminumbra::Client
@@ -46,6 +47,9 @@ struct InputCallbackBindings {
     // every release, gameplay mouse motion, focus and the gameplay gate in callback order.
     // Null leaves the legacy paths unchanged.
     Luminumbra::Client::BodyCapture* bodyCapture = nullptr;
+    // Exclusive staged route. While selected, neither the legacy delegate nor
+    // the standalone comparison sink receives a second copy of an event.
+    LocalBodyHost* localBody = nullptr;
 };
 
 // Closes the Codex screen: the one close path shared by the keyboard (C or Escape through the

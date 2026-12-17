@@ -5,6 +5,10 @@
 #include "LegacyResources.h"
 #include "ResourceTable.h"
 
+namespace Luminumbra::Rendering::Rhi {
+class SceneGeometry;
+}
+
 namespace Luminumbra::Rendering::Rhi::Gl {
 
 struct TextureBinding {
@@ -12,7 +16,12 @@ struct TextureBinding {
     u32 target = 0;
     unsigned unit = 0;
 };
+bool validate_stage(const SceneDraw&);
 bool draw_scene(const SceneDraw&, std::span<const TextureBinding>);
+WaterResult draw_water(const WaterDraw&, std::span<const TextureBinding>);
+bool color_attachment(u32 fbo, u32 index, Extent& extent, u32& texture);
+bool draw_glass(const GlassAccum&);
+bool resolve_glass(const GlassResolve&);
 
 struct MeshNames {
     u32 vao, vbo, ebo;
@@ -22,8 +31,12 @@ struct MeshNames {
 // Imports are borrowed. Release them before the external owner recycles a name.
 class Resources {
 public:
+    static TargetHandle inherited_target(RenderResourceRegistry&,
+                                         const RenderResourceRegistry* pipeline);
     // Read-only aliases until the final G-buffer migration.
     static MeshNames mesh_names(GeometryHandle handle);
+    // Borrow an already validated upload until its owner replaces the contents.
+    static SceneGeometry borrow_indexed(u32 vao, u32 vertices, u32 indices);
 
     // A UI owner can retain many simultaneous, unnamed instances of the
     // same resource. Each borrow has its own lifetime, including on resize.
@@ -42,9 +55,18 @@ public:
     import_target(RenderResourceRegistry& registry, std::string_view name, u32 object) {
         return registry.m_imports->borrow<ResourceKind::Target>(name, object);
     }
+    static DepthHandle
+    import_depth(RenderResourceRegistry& registry, std::string_view name, u32 object) {
+        return registry.m_imports->borrow<ResourceKind::DepthAttachment>(name, object);
+    }
     static GeometryHandle
     import_geometry(RenderResourceRegistry& registry, std::string_view name, u32 object) {
         return registry.m_imports->borrow<ResourceKind::Geometry>(name, object);
+    }
+
+    static GeometryHandle imported_geometry(const RenderResourceRegistry& registry,
+                                            std::string_view name) {
+        return registry.m_imports->imported<ResourceKind::Geometry>(name);
     }
 
     static FullscreenInputs fullscreen_inputs(RenderResourceRegistry& registry, u32 quad) {

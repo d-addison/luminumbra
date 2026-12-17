@@ -1,0 +1,632 @@
+#include "../StaticDraw.h"
+
+#include "../../AttributedGl.h"
+#include "../../GBuffer.h"
+#include "../../passes/PassUniformLocations.h"
+#include "../../passes/StaticDrawPass.h"
+#include "../Program.h"
+#include "../RasterState.h"
+#include "LegacyLabels.h"
+#include "LegacyResources.h"
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstring>
+#include <glad/glad.h>
+#include <glm/gtc/type_ptr.hpp>
+#include <luminumbra/rendering/RenderView.h>
+#include <luminumbra/rendering/StaticScene.h>
+#include <map>
+#include <span>
+#include <stdexcept>
+#include <tuple>
+#include <vector>
+
+namespace Luminumbra::Rendering::Rhi {
+namespace {
+void Require(bool condition, const char* message) {
+    if (!condition)
+        throw std::invalid_argument(message);
+}
+
+// The G-buffer still lends native attachments until its own migration.
+// Reject a retired, incomplete or misdirected target before any state changes.
+bool valid_target(const StaticBatch& batch, bool diagnostic) {
+    const auto& target = batch.target;
+    const auto fbo = target.fbo_id;
+    if (!fbo || !glIsFramebuffer(fbo) ||
+        glCheckNamedFramebufferStatus(fbo, GL_DRAW_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE ||
+        (batch.caller && batch.caller->draw_framebuffer != fbo))
+        return false;
+    const auto& view = batch.view.description();
+    const auto property = [&](GLenum point, GLenum key) {
+        GLint value = 0;
+        glGetNamedFramebufferAttachmentParameteriv(fbo, point, key, &value);
+        return static_cast<GLuint>(value);
+    };
+    const auto matches = [&](GLenum point, GLuint texture, GLenum format) {
+        if (!texture || property(point, GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE) != GL_TEXTURE ||
+            property(point, GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME) != texture ||
+            property(point, GL_FRAMEBUFFER_ATTACHMENT_TEXTURE_LEVEL) != 0)
+            return false;
+        GLint kind = 0;
+        glGetTextureParameteriv(texture, GL_TEXTURE_TARGET, &kind);
+        if (kind != GL_TEXTURE_2D)
+            return false;
+        const auto level = [&](GLenum key) {
+            GLint value = 0;
+            glGetTextureLevelParameteriv(texture, 0, key, &value);
+            return static_cast<GLuint>(value);
+        };
+        return level(GL_TEXTURE_INTERNAL_FORMAT) == format &&
+               level(GL_TEXTURE_WIDTH) == view.width && level(GL_TEXTURE_HEIGHT) == view.height;
+    };
+    if (diagnostic &&
+        !matches(GL_COLOR_ATTACHMENT6,
+                 property(GL_COLOR_ATTACHMENT6, GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME),
+                 GL_RGBA32UI))
+        return false;
+    // Only these same-format pairs could alias each other. All sampled
+    // textures are private to this pass and never exported as targets.
+    return target.normal_texture != target.albedo_texture &&
+           target.material_texture != target.motion_vector_texture &&
+           matches(GL_COLOR_ATTACHMENT0, target.position_texture, GL_RGB32F) &&
+           matches(GL_COLOR_ATTACHMENT1, target.normal_texture, GL_RGBA8) &&
+           matches(GL_COLOR_ATTACHMENT2, target.albedo_texture, GL_RGBA8) &&
+           matches(GL_COLOR_ATTACHMENT3, target.material_texture, GL_RG16F) &&
+           matches(GL_COLOR_ATTACHMENT4, target.motion_vector_texture, GL_RG16F) &&
+           matches(GL_COLOR_ATTACHMENT5, target.authored_texture, GL_RGBA16F) &&
+           matches(GL_DEPTH_ATTACHMENT, target.depth_texture, GL_DEPTH_COMPONENT32F);
+}
+
+constexpr std::array<const char*, 5> sampler_names{
+    "u_baseColor", "u_metallicRoughness", "u_normalMap", "u_occlusion", "u_emissive"};
+constexpr std::array<const char*, 5> uv_names{
+    "u_uv[0]", "u_uv[1]", "u_uv[2]", "u_uv[3]", "u_uv[4]"};
+
+bool valid_program(GLuint program, bool diagnostic) {
+    constexpr std::array<const char*, 6> outputs{"gPosition",
+                                                 "gNormalMaterial",
+                                                 "gAlbedoRoughness",
+                                                 "gMetallicAO",
+                                                 "gMotionVector",
+                                                 "gAuthoredSurface"};
+    for (std::size_t i = 0; i < outputs.size(); ++i)
+        if (glGetFragDataLocation(program, outputs[i]) != static_cast<GLint>(i))
+            return false;
+    if (glGetFragDataLocation(program, "gDiagnosticIds") != (diagnostic ? 6 : -1))
+        return false;
+    for (const auto* name : sampler_names) {
+        const auto index = glGetProgramResourceIndex(program, GL_UNIFORM, name);
+        if (index == GL_INVALID_INDEX)
+            return false;
+        constexpr GLenum property = GL_TYPE;
+        GLint type = 0;
+        glGetProgramResourceiv(program, GL_UNIFORM, index, 1, &property, 1, nullptr, &type);
+        if (type != GL_SAMPLER_2D)
+            return false;
+    }
+    return true;
+}
+
+struct GlState {
+    GLint program{}, vao{}, front_face{}, active{}, array_buffer{}, unpack_buffer{};
+    GLboolean blend{}, framebuffer_srgb{};
+    RasterState raster;
+    GLuint draw_framebuffer{};
+    static constexpr auto unpack_names = std::to_array<GLenum>({GL_UNPACK_ALIGNMENT,
+                                                                GL_UNPACK_ROW_LENGTH,
+                                                                GL_UNPACK_SKIP_ROWS,
+                                                                GL_UNPACK_SKIP_PIXELS,
+                                                                GL_UNPACK_IMAGE_HEIGHT,
+                                                                GL_UNPACK_SKIP_IMAGES,
+                                                                GL_UNPACK_SWAP_BYTES,
+                                                                GL_UNPACK_LSB_FIRST});
+    std::array<GLint, 8> unpack_values{};
+    std::array<GLint, 5> textures{}, samplers{};
+    explicit GlState(const StaticCallerState* known_caller) {
+        if (known_caller) {
+            raster = RasterState::QueryWithKnownDepth(known_caller->depth);
+            draw_framebuffer = known_caller->draw_framebuffer;
+        } else {
+            // Installed preview hosts enter with arbitrary depth/target state.
+            raster = RasterState::QueryExternal();
+            GLint framebuffer = 0;
+            glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &framebuffer);
+            draw_framebuffer = static_cast<GLuint>(framebuffer);
+        }
+        Require(raster.valid(), "Invalid static caller state");
+        // These bindings remain unknown after the preceding mesh subpasses,
+        // including lazy uploads and diagnostic shader selection.
+        glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &array_buffer);
+        glGetIntegerv(GL_PIXEL_UNPACK_BUFFER_BINDING, &unpack_buffer);
+        for (size_t i = 0; i < unpack_names.size(); ++i) {
+            glGetIntegerv(unpack_names[i], &unpack_values[i]);
+            glPixelStorei(unpack_names[i], i == 0 ? 1 : 0);
+        }
+        glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+        glGetIntegerv(GL_CURRENT_PROGRAM, &program);
+        glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &vao);
+        glGetIntegerv(GL_FRONT_FACE, &front_face);
+        glGetIntegerv(GL_ACTIVE_TEXTURE, &active);
+        blend = glIsEnabled(GL_BLEND);
+        framebuffer_srgb = glIsEnabled(GL_FRAMEBUFFER_SRGB);
+        for (GLuint i = 0; i < textures.size(); ++i) {
+            glActiveTexture(GL_TEXTURE0 + i);
+            glGetIntegerv(GL_TEXTURE_BINDING_2D, &textures[i]);
+            glGetIntegeri_v(GL_SAMPLER_BINDING, i, &samplers[i]);
+        }
+    }
+    ~GlState() {
+        for (GLuint i = 0; i < textures.size(); ++i) {
+            glActiveTexture(GL_TEXTURE0 + i);
+            glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(textures[i]));
+            glBindSampler(i, static_cast<GLuint>(samplers[i]));
+        }
+        glActiveTexture(static_cast<GLenum>(active));
+        AttributedGl::UseProgram(glUseProgram, static_cast<GLuint>(program));
+        glBindVertexArray(static_cast<GLuint>(vao));
+        glBindBuffer(GL_ARRAY_BUFFER, static_cast<GLuint>(array_buffer));
+        glBindBuffer(GL_PIXEL_UNPACK_BUFFER, static_cast<GLuint>(unpack_buffer));
+        for (size_t i = 0; i < unpack_names.size(); ++i)
+            glPixelStorei(unpack_names[i], unpack_values[i]);
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, draw_framebuffer);
+        raster.Restore();
+        glFrontFace(static_cast<GLenum>(front_face));
+        if (blend)
+            glEnable(GL_BLEND);
+        else
+            glDisable(GL_BLEND);
+        if (framebuffer_srgb)
+            glEnable(GL_FRAMEBUFFER_SRGB);
+        else
+            glDisable(GL_FRAMEBUFFER_SRGB);
+    }
+};
+// Mark only entries touched by the current snapshot. A failed preflight or
+// upload discards new objects, retaining every previously published resource.
+struct Residency {
+    bool resident = false, used = false;
+    Residency() = default;
+    Residency(const Residency&) = delete;
+    Residency& operator=(const Residency&) = delete;
+};
+struct MeshObject : Residency {
+    GLuint vao = 0, vbo = 0, ebo = 0;
+    GLsizei count = 0;
+    std::shared_ptr<const StaticMesh> source;
+    ~MeshObject() {
+        if (vao)
+            glDeleteVertexArrays(1, &vao);
+        if (vbo)
+            glDeleteBuffers(1, &vbo);
+        if (ebo)
+            glDeleteBuffers(1, &ebo);
+    }
+};
+struct TextureObject : Residency {
+    GLuint name = 0;
+    std::shared_ptr<const StaticTexture> source;
+    ~TextureObject() {
+        if (name)
+            glDeleteTextures(1, &name);
+    }
+};
+
+struct SamplerObject : Residency {
+    GLuint name = 0;
+    ~SamplerObject() {
+        if (name)
+            glDeleteSamplers(1, &name);
+    }
+};
+using SamplerKey = std::tuple<std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t>;
+float Value(double value) {
+    Require(std::isfinite(value) && std::abs(value) <= 1e6,
+            "Static draw scalar outside GPU profile bounds");
+    return static_cast<float>(value);
+}
+
+void validate_mesh(const StaticMesh& mesh) {
+    Require(!mesh.vertices.empty() && mesh.vertices.size() <= 4000000 && !mesh.indices.empty() &&
+                mesh.indices.size() <= 12000000 && mesh.indices.size() % 3 == 0,
+            "Unsupported static mesh extent");
+    for (const auto& v : mesh.vertices) {
+        for (const auto x : v.position)
+            Value(x);
+        for (const auto x : v.normal)
+            Value(x);
+        for (const auto x : v.uv)
+            Value(x);
+        Require(glm::length(glm::make_vec3(v.normal.data())) > 1e-8f,
+                "Static mesh has zero normal");
+    }
+    for (auto index : mesh.indices)
+        Require(index < mesh.vertices.size(), "Static mesh index outside vertices");
+}
+
+void validate_texture(const StaticTexture& texture) {
+    Require(texture.encoding == StaticEncoding::Linear || texture.encoding == StaticEncoding::Srgb,
+            "Unsupported static texture encoding");
+    Require(texture.mips.size() <= 15, "Too many static texture mips");
+    std::uint32_t width = texture.mips.front().width, height = texture.mips.front().height;
+    Require(width > 0 && height > 0 && width <= 16384 && height <= 16384,
+            "Unsupported static texture extent");
+    for (size_t i = 0; i < texture.mips.size(); ++i) {
+        const auto& mip = texture.mips[i];
+        Require(mip.width == width && mip.height == height &&
+                    mip.rgba8.size() == 4ull * width * height,
+                "Static texture mip extent mismatch");
+        if (i + 1 == texture.mips.size())
+            Require(width == 1 && height == 1, "Incomplete static texture mip chain");
+        else
+            Require(width != 1 || height != 1, "Duplicate terminal static texture mip");
+        width = std::max(1u, width / 2);
+        height = std::max(1u, height / 2);
+    }
+}
+
+void validate_draw(const StaticDraw& draw) {
+    for (auto value : draw.model)
+        Value(value);
+    for (auto value : draw.normal)
+        Value(value);
+    const auto& material = *draw.material;
+    Require(material.alpha_mode == StaticAlphaMode::Opaque ||
+                material.alpha_mode == StaticAlphaMode::Mask,
+            "Unsupported static alpha mode");
+    for (auto value : material.base_color)
+        Require(Value(value) >= 0 && value <= 1, "Invalid base color factor");
+    for (auto value : material.emissive)
+        Require(Value(value) >= 0 && value <= 1, "Invalid emissive factor");
+    for (auto value : {material.metallic,
+                       material.roughness,
+                       material.occlusion_strength,
+                       material.alpha_cutoff})
+        Require(Value(value) >= 0 && value <= 1, "Invalid static material scalar");
+    Require(Value(material.normal_scale) >= 0, "Invalid normal scale");
+    const glm::dmat4 world = glm::make_mat4(draw.model.data());
+    const double determinant = glm::determinant(glm::dmat3(world));
+    Require(world[0][3] == 0 && world[1][3] == 0 && world[2][3] == 0 && world[3][3] == 1 &&
+                std::abs(determinant) > 1e-12 && (determinant < 0) == draw.reverse_front_face,
+            "Invalid static affine matrix or mirrored winding");
+    const glm::dmat3 normal = glm::transpose(glm::inverse(glm::dmat3(world)));
+    for (size_t i = 0; i < 9; ++i)
+        Require(std::abs(glm::value_ptr(normal)[i] - draw.normal[i]) <=
+                    1e-6 * std::max(1.0, std::abs(glm::value_ptr(normal)[i])),
+                "Static inverse-transpose normal differs from the full affine matrix");
+
+    for (const auto& binding : material.textures) {
+        Value(binding.rotation);
+        for (double v : binding.offset)
+            Value(v);
+        for (double v : binding.scale)
+            Value(v);
+    }
+}
+
+void upload_mesh(MeshObject& result) {
+    const auto& mesh = result.source;
+    result.count = static_cast<GLsizei>(mesh->indices.size());
+    glGenVertexArrays(1, &result.vao);
+    glBindVertexArray(result.vao);
+    Gl::label_gl_object(GL_VERTEX_ARRAY, result.vao, "static_draw_pass.result.vao");
+    glGenBuffers(1, &result.vbo);
+    glBindBuffer(GL_ARRAY_BUFFER, result.vbo);
+    Gl::label_gl_object(GL_BUFFER, result.vbo, "static_draw_pass.result.vbo");
+    glBufferData(GL_ARRAY_BUFFER,
+                 static_cast<GLsizeiptr>(mesh->vertices.size() * sizeof(StaticVertex)),
+                 mesh->vertices.data(),
+                 GL_STATIC_DRAW);
+    glGenBuffers(1, &result.ebo);
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, result.ebo);
+    Gl::label_gl_object(GL_BUFFER, result.ebo, "static_draw_pass.result.ebo");
+    glBufferData(GL_ELEMENT_ARRAY_BUFFER,
+                 static_cast<GLsizeiptr>(mesh->indices.size() * sizeof(std::uint32_t)),
+                 mesh->indices.data(),
+                 GL_STATIC_DRAW);
+    static_assert(sizeof(StaticVertex) == 32 && offsetof(StaticVertex, position) == 0 &&
+                  offsetof(StaticVertex, normal) == 12 && offsetof(StaticVertex, uv) == 24);
+    for (GLuint attribute = 0; attribute < 3; ++attribute) {
+        glEnableVertexAttribArray(attribute);
+        const size_t offset = attribute == 0 ? 0 : attribute == 1 ? 12 : 24;
+        glVertexAttribPointer(attribute,
+                              attribute == 2 ? 2 : 3,
+                              GL_FLOAT,
+                              GL_FALSE,
+                              sizeof(StaticVertex),
+                              reinterpret_cast<void*>(offset));
+    }
+    Require(glGetError() == GL_NO_ERROR, "Static mesh GPU allocation/upload failed");
+}
+
+void upload_texture(TextureObject& result) {
+    const auto& texture = result.source;
+    glGenTextures(1, &result.name);
+    glBindTexture(GL_TEXTURE_2D, result.name);
+    Gl::label_gl_object(GL_TEXTURE, result.name, "static_draw_pass.texture");
+    for (size_t i = 0; i < texture->mips.size(); ++i) {
+        const auto& mip = texture->mips[i];
+        glTexImage2D(GL_TEXTURE_2D,
+                     static_cast<GLint>(i),
+                     texture->encoding == StaticEncoding::Srgb ? GL_SRGB8_ALPHA8 : GL_RGBA8,
+                     static_cast<GLsizei>(mip.width),
+                     static_cast<GLsizei>(mip.height),
+                     0,
+                     GL_RGBA,
+                     GL_UNSIGNED_BYTE,
+                     mip.rgba8.data());
+    }
+    glTexParameteri(
+        GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, static_cast<GLint>(texture->mips.size() - 1));
+    Require(glGetError() == GL_NO_ERROR, "Static texture GPU allocation/upload failed");
+}
+
+void upload_sampler(GLuint& result, const StaticSampler& sampler) {
+    glGenSamplers(1, &result);
+    glSamplerParameteri(result, GL_TEXTURE_WRAP_S, static_cast<GLint>(sampler.wrap_s));
+    glSamplerParameteri(result, GL_TEXTURE_WRAP_T, static_cast<GLint>(sampler.wrap_t));
+    glSamplerParameteri(result, GL_TEXTURE_MIN_FILTER, static_cast<GLint>(sampler.min_filter));
+    glSamplerParameteri(result, GL_TEXTURE_MAG_FILTER, static_cast<GLint>(sampler.mag_filter));
+
+    Require(result && glGetError() == GL_NO_ERROR, "Static sampler allocation failed");
+}
+
+struct Binding {
+    TextureObject* texture;
+    SamplerObject* sampler;
+};
+struct Prepared {
+    MeshObject* mesh;
+    std::array<Binding, 5> bindings;
+};
+
+void submit(const StaticBatch& batch, const StaticDraw& draw, const Prepared& prepared) {
+    const auto program = batch.program;
+    const auto& material = *draw.material;
+    set_uniform(program, "u_model", glm::mat4(glm::make_mat4(draw.model.data())));
+    set_uniform(program, "u_normal", glm::mat3(glm::make_mat3(draw.normal.data())));
+    set_uniform(program, "u_baseFactor", glm::vec4(glm::make_vec4(material.base_color.data())));
+    set_uniform(program, "u_emissiveFactor", glm::vec3(glm::make_vec3(material.emissive.data())));
+    set_uniform(program, "u_metallicFactor", Value(material.metallic));
+    set_uniform(program, "u_roughnessFactor", Value(material.roughness));
+    set_uniform(program, "u_normalScale", Value(material.normal_scale));
+    set_uniform(program, "u_occlusionStrength", Value(material.occlusion_strength));
+    set_uniform(program, "u_alphaCutoff", Value(material.alpha_cutoff));
+    set_uniform(program, "u_mask", material.alpha_mode == StaticAlphaMode::Mask ? 1 : 0);
+    set_uniform(program, "u_doubleSided", material.double_sided ? 1 : 0);
+    set_uniform(program, "u_hasNormal", material.textures[2].texture ? 1 : 0);
+    for (size_t i = 0; i < material.textures.size(); ++i) {
+        const auto& binding = material.textures[i];
+        glActiveTexture(GL_TEXTURE0 + static_cast<GLenum>(i));
+        glBindTexture(GL_TEXTURE_2D, prepared.bindings[i].texture->name);
+        glBindSampler(static_cast<GLuint>(i), prepared.bindings[i].sampler->name);
+        const float cosine = std::cos(Value(binding.rotation)),
+                    sine = std::sin(Value(binding.rotation));
+        const float x = Value(binding.scale[0]), y = Value(binding.scale[1]);
+        const glm::mat3 uv(cosine * x,
+                           sine * x,
+                           0,
+                           -sine * y,
+                           cosine * y,
+                           0,
+                           Value(binding.offset[0]),
+                           Value(binding.offset[1]),
+                           1);
+        set_uniform(program, uv_names[i], uv);
+    }
+    glFrontFace(draw.reverse_front_face ? GL_CW : GL_CCW);
+    if (material.double_sided)
+        glDisable(GL_CULL_FACE);
+    else
+        glEnable(GL_CULL_FACE);
+
+    glBindVertexArray(prepared.mesh->vao);
+    batch.write_identity(draw);
+    AttributedGl::Submit(glDrawElements,
+                         GLenum{GL_TRIANGLES},
+                         prepared.mesh->count,
+                         GLenum{GL_UNSIGNED_INT},
+                         nullptr);
+}
+} // namespace
+
+struct StaticResources::Storage {
+    TextureObject white;
+    std::map<std::string_view, MeshObject> meshes;
+    std::map<std::string_view, TextureObject> textures;
+    std::map<SamplerKey, SamplerObject> samplers;
+    // Prepared pointers refer to stable map nodes, never to caller storage.
+    // Compare snapshot ownership, since revisions can repeat across scenes.
+    std::weak_ptr<const StaticDrawSnapshot> generation;
+    std::vector<Prepared> prepared;
+    PassParameterCache<ProgramHandle, bool> base_layout, diagnostic_layout;
+
+    struct UploadTransaction {
+        Storage& storage;
+        bool changed;
+        bool committed = false;
+        ~UploadTransaction() {
+            if (!changed)
+                return;
+            const auto retire = [this](auto& entries, bool keep_unused = false) {
+                for (auto it = entries.begin(); it != entries.end();) {
+                    auto& item = it->second;
+                    if (committed)
+                        item.resident = keep_unused || item.used;
+                    item.used = false;
+                    if (item.resident)
+                        ++it;
+                    else
+                        it = entries.erase(it);
+                }
+            };
+            retire(storage.meshes);
+            retire(storage.textures);
+            retire(storage.samplers, true);
+            if (!committed)
+                storage.prepared.clear();
+        }
+    };
+
+    MeshObject* mesh_for(const std::shared_ptr<const StaticMesh>& mesh) {
+        Require(mesh && !mesh->identity.empty(), "Missing immutable static mesh identity");
+        auto& result = meshes.try_emplace(mesh->identity).first->second;
+        if (!result.source) {
+            validate_mesh(*mesh);
+            result.source = mesh;
+        } else {
+            const auto& old = *result.source;
+            Require(result.source == mesh ||
+                        (old.vertices.size() == mesh->vertices.size() &&
+                         old.indices == mesh->indices &&
+                         std::memcmp(old.vertices.data(),
+                                     mesh->vertices.data(),
+                                     old.vertices.size() * sizeof(StaticVertex)) == 0),
+                    "Static mesh identity reused for different bytes");
+        }
+        result.used = true;
+        return &result;
+    }
+
+    TextureObject* texture_for(const std::shared_ptr<const StaticTexture>& texture) {
+        if (!texture)
+            return &white;
+        Require(!texture->identity.empty() && !texture->mips.empty(),
+                "Missing immutable static texture data");
+        auto& result = textures.try_emplace(texture->identity).first->second;
+        if (!result.source) {
+            validate_texture(*texture);
+            result.source = texture;
+        } else {
+            const auto& old = *result.source;
+            Require(old.encoding == texture->encoding && old.mips.size() == texture->mips.size(),
+                    "Static texture identity reused with a different format");
+            if (result.source != texture)
+                for (size_t i = 0; i < old.mips.size(); ++i)
+                    Require(old.mips[i].width == texture->mips[i].width &&
+                                old.mips[i].height == texture->mips[i].height &&
+                                old.mips[i].rgba8 == texture->mips[i].rgba8,
+                            "Static texture identity reused for different bytes");
+        }
+        result.used = true;
+        return &result;
+    }
+
+    SamplerObject* sampler_for(const StaticSampler& sampler) {
+        const SamplerKey key{
+            sampler.wrap_s, sampler.wrap_t, sampler.min_filter, sampler.mag_filter};
+        const auto wrap = [](auto value) {
+            return value == GL_REPEAT || value == GL_CLAMP_TO_EDGE || value == GL_MIRRORED_REPEAT;
+        };
+        Require(wrap(sampler.wrap_s) && wrap(sampler.wrap_t), "Unsupported static sampler wrap");
+        Require(sampler.mag_filter == GL_NEAREST || sampler.mag_filter == GL_LINEAR,
+                "Unsupported static sampler mag filter");
+        Require(sampler.min_filter == GL_NEAREST || sampler.min_filter == GL_LINEAR ||
+                    (sampler.min_filter >= GL_NEAREST_MIPMAP_NEAREST &&
+                     sampler.min_filter <= GL_LINEAR_MIPMAP_LINEAR),
+                "Unsupported static sampler min filter");
+
+        return &samplers.try_emplace(key).first->second;
+    }
+
+    void prepare(std::span<const StaticDraw> draws) {
+        generation.reset();
+        prepared.clear();
+        prepared.reserve(draws.size());
+        for (const auto& draw : draws) {
+            Require(draw.mesh && draw.material, "Missing static mesh/material binding");
+            validate_draw(draw);
+            auto& item = prepared.emplace_back();
+            item.mesh = mesh_for(draw.mesh);
+            for (size_t i = 0; i < item.bindings.size(); ++i) {
+                const auto& binding = draw.material->textures[i];
+                item.bindings[i] = {texture_for(binding.texture), sampler_for(binding.sampler)};
+            }
+        }
+    }
+};
+
+StaticResources::StaticResources(ProgramHandle program)
+    : storage_(std::make_unique<Storage>()) {
+    const auto name = Gl::program_name(program);
+    if (!name)
+        throw std::runtime_error("Static material shader failed to compile/link");
+    Require(storage_->base_layout.Get(program, [&] { return valid_program(name, false); }),
+            "Static material attachment output missing or wrong location");
+    GlState state(nullptr);
+    auto& white = storage_->white.name;
+    glGenTextures(1, &white);
+    glBindTexture(GL_TEXTURE_2D, white);
+    Gl::label_gl_object(GL_TEXTURE, white, "static_draw_pass.white");
+    const std::array<unsigned char, 4> rgba{255, 255, 255, 255};
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba.data());
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
+
+    Require(white && glGetError() == GL_NO_ERROR, "Static fallback allocation failed");
+}
+
+StaticResources::~StaticResources() = default;
+
+bool Gl::draw_static(const StaticBatch& batch) {
+    auto& storage = *batch.resources.storage_;
+    const auto name = program_name(batch.program);
+    auto& layout = batch.diagnostic ? storage.diagnostic_layout : storage.base_layout;
+    if (!name || !batch.snapshot || batch.snapshot->draws.size() > 65536 ||
+        !layout.Get(batch.program, [&] { return valid_program(name, batch.diagnostic); }) ||
+        !valid_target(batch, batch.diagnostic))
+        return false;
+    const auto& draws = batch.snapshot->draws;
+    const bool changed = storage.generation.lock() != batch.snapshot;
+    StaticResources::Storage::UploadTransaction uploads{storage, changed};
+    if (changed)
+        storage.prepare(draws);
+    GlState state(batch.caller);
+    if (changed) {
+        // Finish all fallible uploads before the first indexed submission.
+        for (size_t j = 0; j < storage.prepared.size(); ++j) {
+            const auto& item = storage.prepared[j];
+            if (!item.mesh->vao) {
+                upload_mesh(*item.mesh);
+                ++batch.stats.uploaded_meshes;
+            }
+            for (size_t i = 0; i < item.bindings.size(); ++i) {
+                const auto& binding = item.bindings[i];
+                if (!binding.texture->name) {
+                    upload_texture(*binding.texture);
+                    ++batch.stats.uploaded_textures;
+                }
+                if (!binding.sampler->name)
+                    upload_sampler(binding.sampler->name, draws[j].material->textures[i].sampler);
+            }
+        }
+    }
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, batch.target.fbo_id);
+    glEnable(GL_DEPTH_TEST);
+    glDepthFunc(GL_GREATER);
+    glDepthMask(GL_TRUE);
+    glDisable(GL_BLEND);
+    glDisable(GL_FRAMEBUFFER_SRGB);
+    glCullFace(GL_BACK);
+
+    const auto program = batch.program;
+    const auto& view = batch.view;
+    bind_program(program);
+    set_uniform(program, "u_view", glm::make_mat4(view.view().data()));
+    set_uniform(program, "u_projection", glm::make_mat4(view.projection().data()));
+    set_uniform(program, "u_normalView", glm::mat3(glm::make_mat4(view.view().data())));
+    for (size_t i = 0; i < sampler_names.size(); ++i)
+        set_uniform(program, sampler_names[i], static_cast<int>(i));
+
+    for (size_t i = 0; i < draws.size(); ++i) {
+        submit(batch, draws[i], storage.prepared[i]);
+        ++batch.stats.draws;
+        batch.stats.indices += draws[i].mesh->indices.size();
+    }
+    Require(glGetError() == GL_NO_ERROR, "Static production draw failed");
+    storage.generation = batch.snapshot;
+    uploads.committed = true;
+    return true;
+}
+} // namespace Luminumbra::Rendering::Rhi

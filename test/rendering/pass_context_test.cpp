@@ -2174,6 +2174,96 @@ void ExpectShadowRasterState(const Luminumbra::Rendering::ShadowPass::CallerStat
     EXPECT_EQ(units, 3.25f);
 }
 
+TEST(PassContext, ShadowRejectsInvalidInputsBeforeClearingOrSubmitting) {
+    HiddenGlContext gl;
+    ASSERT_TRUE(gl.ready()) << gl.error();
+    using namespace Luminumbra::Rendering;
+    RenderResourceRegistry registry, foreign;
+    ShadowPass pass;
+    pass.shadow_map().resolution = 8;
+    pass.init_shader(LUMINUMBRA_SOURCE_ROOT);
+    ASSERT_TRUE(pass.init_shadow_map(registry));
+    ShadowPassInput input;
+    input.light_space_matrices.assign(ShadowMap::CASCADE_COUNT, glm::mat4(1));
+    unsigned submissions = 0;
+    input.submit_terrain = [&](const glm::vec4*) {
+        ++submissions;
+        return TerrainSubmitStats{1, 1, 3};
+    };
+    RenderContext context;
+    const auto caller = ShadowPass::CallerState::QueryExternal();
+    glViewport(2, 3, 5, 7);
+    glUseProgram(0);
+    const float occupied = .375f;
+    glClearTexImage(
+        pass.shadow_map().depth_texture_array, 0, GL_DEPTH_COMPONENT, GL_FLOAT, &occupied);
+    const auto reject = [&](const ShadowPass::CallerState& state) {
+        pass.execute(context, input, state);
+        EXPECT_EQ(submissions, 0u);
+        std::array<GLint, 4> viewport{};
+        glGetIntegerv(GL_VIEWPORT, viewport.data());
+        EXPECT_EQ(viewport, (std::array<GLint, 4>{2, 3, 5, 7}));
+        GLint program = -1;
+        glGetIntegerv(GL_CURRENT_PROGRAM, &program);
+        EXPECT_EQ(program, 0);
+        std::array<float, 8 * 8 * ShadowMap::CASCADE_COUNT> depth{};
+        glGetTextureImage(pass.shadow_map().depth_texture_array,
+                          0,
+                          GL_DEPTH_COMPONENT,
+                          GL_FLOAT,
+                          static_cast<GLsizei>(sizeof(depth)),
+                          depth.data());
+        EXPECT_TRUE(std::ranges::all_of(depth, [=](float d) { return d == occupied; }));
+        EXPECT_TRUE(pass.shadow_map().light_space_matrices.empty());
+        EXPECT_EQ(glGetError(), GL_NO_ERROR);
+    };
+    context.registry = &foreign;
+    reject(caller);
+    context.registry = &registry;
+    auto invalid = caller;
+    invalid.clear_depth = -1;
+    reject(invalid);
+    auto& map = pass.shadow_map();
+    std::swap(map.targets.depth, map.targets.tint);
+    reject(caller);
+    std::swap(map.targets.depth, map.targets.tint);
+
+    const std::vector<GlassPaneItem> panes(1);
+    input.glass_items = &panes;
+    GLuint buffer = 0;
+    glCreateVertexArrays(1, &input.glass_vao);
+    glCreateBuffers(1, &buffer);
+    glNamedBufferData(buffer, 5 * 3 * sizeof(float), nullptr, GL_STATIC_DRAW);
+    glVertexArrayVertexBuffer(input.glass_vao, 0, buffer, 0, 3 * sizeof(float));
+    glVertexArrayAttribFormat(input.glass_vao, 0, 3, GL_FLOAT, GL_FALSE, 0);
+    glEnableVertexArrayAttrib(input.glass_vao, 0);
+    reject(caller); // A sixth position would overrun the borrowed store.
+    glNamedBufferData(buffer, 6 * 3 * sizeof(float), nullptr, GL_STATIC_DRAW);
+    const auto borrowed = Rhi::shadow_quad(registry, input);
+    ASSERT_TRUE(registry.valid(borrowed));
+    input.glass_items = nullptr;
+    const auto stale = map.targets;
+    pass.destroy_shadow_map(registry);
+    EXPECT_FALSE(registry.valid(borrowed));
+    EXPECT_TRUE(glIsVertexArray(input.glass_vao));
+    glDeleteVertexArrays(1, &input.glass_vao);
+    glDeleteBuffers(1, &buffer);
+    ASSERT_TRUE(pass.init_shadow_map(registry));
+    glClearTexImage(map.depth_texture_array, 0, GL_DEPTH_COMPONENT, GL_FLOAT, &occupied);
+    const auto live = map.targets;
+    map.targets = stale;
+    reject(caller);
+    map.targets = live;
+    pass.execute(context, input, caller);
+    EXPECT_EQ(submissions, ShadowMap::CASCADE_COUNT);
+    registry.reset();
+    ASSERT_TRUE(pass.init_shadow_map(registry));
+    EXPECT_FALSE(registry.valid(live.depth_target));
+    EXPECT_TRUE(registry.valid(map.targets.depth_target));
+    pass.destroy_shadow_map(registry);
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+}
+
 TEST(PassContext, ShadowKnownAndExternalRasterRestorationAreEquivalent) {
     HiddenGlContext gl;
     ASSERT_TRUE(gl.ready()) << gl.error();
@@ -2217,27 +2307,30 @@ TEST(PassContext, ShadowKnownAndExternalRasterRestorationAreEquivalent) {
     input.glass_vao = cleanup.vao;
     // Three caller conventions, two entry points and four tint transitions.
     const std::array<ShadowPass::CallerState, 3> callers{
-        ShadowPass::CallerState{
-            .depth = {.function = GL_GREATER, .write_mask = GL_TRUE, .test_enabled = GL_TRUE},
-            .clip_origin = GL_LOWER_LEFT,
-            .clip_depth = GL_ZERO_TO_ONE,
-            .clear_depth = 0.0,
-            .cull_face = GL_BACK,
-            .cull_enabled = GL_TRUE},
-        ShadowPass::CallerState{
-            .depth = {.function = GL_ALWAYS, .write_mask = GL_FALSE, .test_enabled = GL_FALSE},
-            .clip_origin = GL_UPPER_LEFT,
-            .clip_depth = GL_NEGATIVE_ONE_TO_ONE,
-            .clear_depth = 0.375,
-            .cull_face = GL_FRONT,
-            .cull_enabled = GL_FALSE},
-        ShadowPass::CallerState{
-            .depth = {.function = GL_LEQUAL, .write_mask = GL_FALSE, .test_enabled = GL_TRUE},
-            .clip_origin = GL_LOWER_LEFT,
-            .clip_depth = GL_NEGATIVE_ONE_TO_ONE,
-            .clear_depth = 1.0,
-            .cull_face = GL_FRONT_AND_BACK,
-            .cull_enabled = GL_TRUE}};
+        ShadowPass::CallerState{.depth = {.function = Rhi::DepthCompare::Greater,
+                                          .write_mask = true,
+                                          .test_enabled = true},
+                                .clip_origin = Rhi::ClipOrigin::LowerLeft,
+                                .clip_depth = Rhi::ClipDepth::ZeroToOne,
+                                .clear_depth = 0.0,
+                                .cull_face = Rhi::CullFace::Back,
+                                .cull_enabled = true},
+        ShadowPass::CallerState{.depth = {.function = Rhi::DepthCompare::Always,
+                                          .write_mask = false,
+                                          .test_enabled = false},
+                                .clip_origin = Rhi::ClipOrigin::UpperLeft,
+                                .clip_depth = Rhi::ClipDepth::NegativeOneToOne,
+                                .clear_depth = 0.375,
+                                .cull_face = Rhi::CullFace::Front,
+                                .cull_enabled = false},
+        ShadowPass::CallerState{.depth = {.function = Rhi::DepthCompare::LessEqual,
+                                          .write_mask = false,
+                                          .test_enabled = true},
+                                .clip_origin = Rhi::ClipOrigin::LowerLeft,
+                                .clip_depth = Rhi::ClipDepth::NegativeOneToOne,
+                                .clear_depth = 1.0,
+                                .cull_face = Rhi::CullFace::Both,
+                                .cull_enabled = true}};
     const RenderContext context;
     glEnable(GL_POLYGON_OFFSET_FILL);
     glPolygonOffset(-2.5f, 3.25f);

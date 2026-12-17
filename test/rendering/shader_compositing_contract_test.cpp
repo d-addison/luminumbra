@@ -889,8 +889,11 @@ TEST(GlassOitContract, UsesInternalExtentAndSharedLightingDepth) {
 
     ExpectContains(source, "ctx.internal_w()");
     ExpectContains(source, "ctx.internal_h()");
-    ExpectContains(source, "GL_RENDERBUFFER");
-    ExpectContains(source, "ctx.lit_scene_depth.id");
+    const auto adapter = ReadShader("src/luminumbra_client/rendering/rhi/gl/GlassDraw.cpp");
+    ExpectContains(source, ".depth = scene.depth");
+    ExpectContains(adapter, "ctx.lit_scene_depth.id");
+    ExpectContains(adapter, "Resources::name(resources, scene.depth)");
+    ExpectContains(adapter, "GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, shared_depth");
     // Screen-size accessors must not leak into the internal-scene path.
     EXPECT_EQ(source.find("screen_width"), std::string::npos);
     EXPECT_EQ(source.find("screen_height"), std::string::npos);
