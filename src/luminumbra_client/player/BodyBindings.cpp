@@ -7,6 +7,11 @@ namespace Luminumbra::Client {
 namespace {
 namespace body = luminumbra::body;
 
+// In the right-handed rig, forward (+Z) cross up (+Y) is right (-X).
+// Positive yaw about +Y also turns +Z towards +X. Convert right-positive
+// controls here so motion, posture, gaze and the camera share the rig frame.
+constexpr int kBodyRightX = -1;
+
 constexpr std::int8_t AxisIndex(body::BodyAxis axis) {
     return static_cast<std::int8_t>(axis);
 }
@@ -162,7 +167,7 @@ BodyMotion ComposeBodyMotion(const BodyControlSample& sample, std::size_t pace_l
 
     // Keys and the left stick share one wish vector on the unit disc. The direction is
     // normalized; the clamped radius becomes pace, scaled once by the walk level.
-    const double x = sums[strafe] + Finite(sample.stick_x);
+    const double x = kBodyRightX * (sums[strafe] + Finite(sample.stick_x));
     const double y = sums[forward] + Finite(sample.stick_y);
     const double length = std::sqrt(x * x + y * y);
     if (length > 0.0) {
@@ -173,7 +178,7 @@ BodyMotion ComposeBodyMotion(const BodyControlSample& sample, std::size_t pace_l
         motion.pace = QuantizeBodyPace(radius * level);
     }
 
-    sums[lean] += Finite(sample.lean);
+    sums[lean] = kBodyRightX * (sums[lean] + Finite(sample.lean));
     for (std::size_t axis = 0; axis < body::kAxisCount; ++axis) {
         if (axis == strafe || axis == forward)
             continue;
@@ -201,11 +206,13 @@ std::uint8_t BodySectorFromMotion(std::int16_t strafe, std::int16_t forward) {
     const std::int64_t ay = forward < 0 ? -static_cast<std::int64_t>(forward) : forward;
     if (ax * kTanDenominator <= ay * kTanNumerator)
         return forward > 0 ? 1 : 5;
+    // Sectors count clockwise from forward, independently of the rig axes.
+    const bool right = kBodyRightX * strafe > 0;
     if (ay * kTanDenominator <= ax * kTanNumerator)
-        return strafe > 0 ? 3 : 7;
+        return right ? 3 : 7;
     if (forward > 0)
-        return strafe > 0 ? 2 : 8;
-    return strafe > 0 ? 4 : 6;
+        return right ? 2 : 8;
+    return right ? 4 : 6;
 }
 
 BodyControlSample BodySampleFromGamepad(const Input::GamepadFrame& frame) {
@@ -272,7 +279,7 @@ BodyLookAccumulator::Delta BodyLookAccumulator::Take() {
         return clamped;
     };
     Delta delta;
-    delta.yaw = take(m_yaw);
+    delta.yaw = static_cast<std::int16_t>(kBodyRightX * take(m_yaw));
     delta.pitch = take(m_pitch);
     return delta;
 }

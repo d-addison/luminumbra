@@ -49,6 +49,10 @@ inline constexpr std::uint16_t kBipedBytes = 52;
 // Read the motion feature's little-endian ModuleSlice, also after DecodeState.
 [[nodiscard]] bool ReadBiped(const BodyProfile& profile, const BodyState& state, BipedMemory& out);
 
+// For a composed step to commit a cleared action stance to the same scratch slice.
+[[nodiscard]] bool
+WriteBiped(const BodyProfile& profile, const BipedMemory& memory, BodyState& state);
+
 struct BipedInput {
     BodyLoad load;
     PostureRequest posture;

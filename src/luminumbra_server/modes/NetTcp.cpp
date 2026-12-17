@@ -46,7 +46,7 @@ int RunNetHost(const ServerCliOptions& options) {
         return 1;
     }
 
-    Luminumbra::Net::ReplicationServer server;
+    auto& server = runner.Replication();
     std::vector<std::unique_ptr<Luminumbra::Net::TcpTransport>> transports;
     std::vector<std::uint32_t> client_ids;
     transports.reserve(expected_clients);
@@ -160,7 +160,8 @@ int RunNetHost(const ServerCliOptions& options) {
             return 1;
         }
         const std::uint32_t client_id = hello.client_id;
-        server.AddClient(client_id, transport.get());
+        if (!runner.AttachClient(client_id, transport.get()))
+            return 1;
         client_ids.push_back(client_id);
         transports.push_back(std::move(transport));
         LUMINUMBRA_CORE_INFO("net-host: client id {} joined on port {} ({}/{}).",
@@ -188,13 +189,10 @@ int RunNetHost(const ServerCliOptions& options) {
     std::uint64_t preparation_retries = 0;
     bool all_clients_connected = true;
     while (executed < options.ticks) {
-        server.PumpInbound(); // receive each client's usercmd (newest-wins)
+        server.PumpInbound();
         for (const std::uint32_t client_id : client_ids) {
-            if (const Luminumbra::Net::UsercmdMsg* got = server.LatestUsercmd(client_id)) {
-                runner.SetAvatarMove(got->player_id,
-                                     static_cast<float>(got->move_x) / 32767.0f,
-                                     static_cast<float>(got->move_z) / 32767.0f);
-            }
+            if (!runner.SetAvatarMove(client_id))
+                return 1;
         }
         const auto step = runner.RunFixedTicks(1);
         executed += step.ticks_executed;
@@ -211,8 +209,13 @@ int RunNetHost(const ServerCliOptions& options) {
             }
             return 1;
         }
-        const auto states = Luminumbra::World::BuildAvatarReplStates(runner.Avatars());
-        server.BroadcastSnapshot(executed, states); // reliable over TCP
+        if (runner.BodyIdentity()) {
+            if (!runner.BroadcastBodies())
+                return 1;
+        } else {
+            const auto states = Luminumbra::World::BuildAvatarReplStates(runner.Avatars());
+            server.BroadcastSnapshot(executed, states); // reliable over TCP
+        }
         std::size_t connected_count = 0;
         for (const auto& transport : transports) {
             if (transport->IsPeerConnected()) {
@@ -280,6 +283,7 @@ int RunNetJoin(const ServerCliOptions& options) {
     LUMINUMBRA_CORE_INFO("net-join: player {} connected over TCP.", player_id);
 
     Luminumbra::Net::ReplicationClient client(player_id, &transport);
+    Luminumbra::Server::ServerMovementSender movement;
 
     std::uint32_t last_seq = 0;
     std::size_t max_entities = 0;
@@ -291,9 +295,13 @@ int RunNetJoin(const ServerCliOptions& options) {
         cmd.tick = last_seq + 1;
         cmd.player_id = player_id;
         cmd.move_x = 32767; // +1.0
-        client.SendUsercmd(cmd);
+        if (!movement.Send(client, cmd))
+            return 1;
         client.PumpInbound();
-        if (client.has_snapshot()) {
+        if (client.body_enabled()) {
+            last_seq = client.body_replication().snapshot_seq();
+            max_entities = std::max(max_entities, client.body_replication().records().size());
+        } else if (client.has_snapshot()) {
             last_seq = client.snapshot().snapshot_seq;
             max_entities = std::max(max_entities, client.snapshot().entities.size());
         }
@@ -304,8 +312,11 @@ int RunNetJoin(const ServerCliOptions& options) {
         std::this_thread::sleep_for(std::chrono::milliseconds(2));
     }
 
-    const bool ok =
-        client.has_snapshot() && max_entities > static_cast<std::size_t>(player_id) && last_seq > 0;
+    const auto controlled_x = movement.ControlledX(client);
+    const bool ok = client.body_enabled()
+                        ? controlled_x.has_value() && last_seq > 0
+                        : client.has_snapshot() &&
+                              max_entities > static_cast<std::size_t>(player_id) && last_seq > 0;
     if (!ok) {
         LUMINUMBRA_CORE_ERROR("net-join: player {} did not mirror the host (has_snapshot={} "
                               "max_entities={} last_seq={})",
@@ -316,11 +327,7 @@ int RunNetJoin(const ServerCliOptions& options) {
         transport.Close();
         return 1;
     }
-    float mirror_x = 0.0f;
-    for (const auto& e : client.snapshot().entities) {
-        if (e.entity_id == player_id)
-            mirror_x = Luminumbra::Net::ReplDequantPos(e.px_mm);
-    }
+    const float mirror_x = controlled_x.value_or(0.0f);
     LUMINUMBRA_CORE_INFO("net-join: player {} mirrored host over TCP -- last seq {}, up to {} "
                          "entities; controlled avatar "
                          "mirrored at x={:.2f} m. Real over-the-wire replication confirmed.",

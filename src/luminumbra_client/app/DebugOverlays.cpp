@@ -161,7 +161,7 @@ GatherPhotoSubjects(const entt::registry& reg,
 // and the farming HUD (verbatim; the outer interactive-play guard lives in
 // UpdatePhotoModeAndHud).
 void UpdateCodexObjectivesFarmHud(ClientAppContext& app,
-                                  Luminumbra::Client::PlayerController* playerController,
+                                  const PlayerHudCommands& commands,
                                   Luminumbra::Rendering::Camera* camera,
                                   Luminumbra::Client::Rml_UIManager* uiManager,
                                   Luminumbra::Client::IAudioManager* audioManager,
@@ -177,7 +177,7 @@ void UpdateCodexObjectivesFarmHud(ClientAppContext& app,
     // Codex browse overlay (client-only). Its toggle takes precedence
     // over the HUD/viewfinder swap below and cannot open while the
     // viewfinder is active. Closing it resyncs the hud-swap state.
-    if (playerController->consume_codex_toggle() && !app.hud.photoMode.active) {
+    if (commands.codex && !app.hud.photoMode.active) {
         app.hud.codexOpen = !app.hud.codexOpen;
         if (audioManager)
             audioManager->PlayOneShot2D(app.hud.codexOpen ? "ui_codex_open" : "ui_codex_close");
@@ -393,7 +393,7 @@ void UpdateCodexObjectivesFarmHud(ClientAppContext& app,
 void UpdatePhotoCapture(ClientAppContext& app,
                         GLFWwindow* window,
                         const std::string& root_path_str,
-                        Luminumbra::Client::PlayerController* playerController,
+                        const PlayerHudCommands& commands,
                         Luminumbra::Rendering::Camera* camera,
                         Luminumbra::Client::Rml_UIManager* uiManager,
                         Luminumbra::Client::IAudioManager* audioManager,
@@ -402,12 +402,12 @@ void UpdatePhotoCapture(ClientAppContext& app,
     if (app.hud.photoMode.active) {
         // Apply lens nudges (aperture stops + focus metres), clamped
         // to sane photographic ranges.
-        app.hud.photoMode.lens.aperture_f += playerController->consume_aperture_nudge();
+        app.hud.photoMode.lens.aperture_f += commands.aperture;
         if (app.hud.photoMode.lens.aperture_f < 1.0f)
             app.hud.photoMode.lens.aperture_f = 1.0f;
         if (app.hud.photoMode.lens.aperture_f > 32.0f)
             app.hud.photoMode.lens.aperture_f = 32.0f;
-        app.hud.photoMode.lens.focus_distance_m += playerController->consume_focus_nudge();
+        app.hud.photoMode.lens.focus_distance_m += commands.focus;
         if (app.hud.photoMode.lens.focus_distance_m < 0.2f)
             app.hud.photoMode.lens.focus_distance_m = 0.2f;
         if (app.hud.photoMode.lens.focus_distance_m > 200.0f)
@@ -416,7 +416,7 @@ void UpdatePhotoCapture(ClientAppContext& app,
         //  manual exposure — shutter speed + ISO nudges
         // applied multiplicatively in stops. + shutter stop = FASTER
         // (less light, shorter time); + ISO stop = higher sensitivity.
-        const float shutter_stops = playerController->consume_shutter_speed_nudge();
+        const float shutter_stops = commands.shutter_speed;
         if (shutter_stops != 0.0f) {
             app.hud.photoMode.lens.shutter_s *= std::pow(2.0f, -shutter_stops);
             if (app.hud.photoMode.lens.shutter_s < 1.0f / 4000.0f)
@@ -424,7 +424,7 @@ void UpdatePhotoCapture(ClientAppContext& app,
             if (app.hud.photoMode.lens.shutter_s > 30.0f)
                 app.hud.photoMode.lens.shutter_s = 30.0f;
         }
-        const float iso_stops = playerController->consume_iso_nudge();
+        const float iso_stops = commands.iso;
         if (iso_stops != 0.0f) {
             app.hud.photoMode.lens.iso *= std::pow(2.0f, iso_stops);
             if (app.hud.photoMode.lens.iso < 50.0f)
@@ -502,7 +502,7 @@ void UpdatePhotoCapture(ClientAppContext& app,
             }
         }
 
-        if (playerController->consume_shutter_request()) {
+        if (commands.shutter) {
             // The core action gets its sound: a soft camera shutter on every
             // capture.
             if (audioManager)
@@ -615,11 +615,41 @@ void UpdatePhotoCapture(ClientAppContext& app,
 
 } // namespace
 
+bool PlayerOverlayInput::photo_mode_active() const {
+    return m_commands ? m_commands->PhotoActive() : m_legacy && m_legacy->photo_mode_active();
+}
+
+PlayerHudCommands PlayerOverlayInput::TakeHud() const {
+    if (m_commands)
+        return m_commands->TakeHud();
+    PlayerHudCommands commands;
+    if (m_legacy) {
+        commands.codex = m_legacy->consume_codex_toggle();
+        if (photo_mode_active()) {
+            commands.shutter = m_legacy->consume_shutter_request();
+            commands.aperture = m_legacy->consume_aperture_nudge();
+            commands.focus = m_legacy->consume_focus_nudge();
+            commands.shutter_speed = m_legacy->consume_shutter_speed_nudge();
+            commands.iso = m_legacy->consume_iso_nudge();
+        }
+    }
+    return commands;
+}
+
+PhotoEnvironmentCommands PlayerOverlayInput::TakeEnvironment() const {
+    if (m_commands)
+        return m_commands->TakeEnvironment();
+    if (m_legacy)
+        return {m_legacy->consume_tod_nudge(), m_legacy->consume_weather_cycle()};
+    return {};
+}
+
 void UpdatePhotoEnvironment(ClientAppContext& app,
-                            Luminumbra::Client::PlayerController* playerController,
+                            PlayerOverlayInput input,
                             Luminumbra::Rendering::RenderPipeline& renderPipeline,
                             bool capture_pinned) {
     auto& photo = app.hud.photoEnvironment;
+    const auto* playerController = input.get();
     const bool photo_active = playerController && playerController->photo_mode_active();
     app.hud.photoExposure.ReleaseIfInactive(renderPipeline, photo_active);
     if (!photo_active || capture_pinned) {
@@ -629,9 +659,10 @@ void UpdatePhotoEnvironment(ClientAppContext& app,
             photo.time_active = true;
             photo.time_of_day = renderPipeline.get_time_of_day();
         }
-        photo.time_of_day += playerController->consume_tod_nudge();
+        const auto commands = playerController->TakeEnvironment();
+        photo.time_of_day += commands.day;
         photo.time_of_day -= std::floor(photo.time_of_day);
-        if (const int cycle = playerController->consume_weather_cycle(); cycle != 0) {
+        if (const int cycle = commands.weather; cycle != 0) {
             photo = CyclePhotoWeather(photo, cycle);
         }
     }
@@ -660,22 +691,23 @@ void UpdatePhotoModeAndHud(ClientAppContext& app,
                            GameState currentState,
                            GLFWwindow* window,
                            const std::string& root_path_str,
-                           Luminumbra::Client::PlayerController* playerController,
+                           PlayerOverlayInput input,
                            Luminumbra::Rendering::Camera* camera,
                            Luminumbra::Client::Rml_UIManager* uiManager,
                            Luminumbra::Client::IAudioManager* audioManager,
                            Luminumbra::world::GameSession* gameSession,
                            Luminumbra::Rendering::RenderPipeline& renderPipeline,
                            const ScenarioHarness::RuntimeScenarioConfig& scenario_config) {
+    const auto* playerController = input.get();
     if (playerController && currentState == GameState::IN_GAME && !scenario_config.active() &&
         !app.hud.paused) {
         app.hud.photoMode.active = playerController->photo_mode_active();
-        UpdateCodexObjectivesFarmHud(
-            app, playerController, camera, uiManager, audioManager, gameSession);
+        const auto commands = playerController->TakeHud();
+        UpdateCodexObjectivesFarmHud(app, commands, camera, uiManager, audioManager, gameSession);
         UpdatePhotoCapture(app,
                            window,
                            root_path_str,
-                           playerController,
+                           commands,
                            camera,
                            uiManager,
                            audioManager,
@@ -690,8 +722,7 @@ void ReleasePhotoModeAndHud(ClientAppContext& app,
     app.hud.photoModeUiShown = false;
     // Run the inactive path to retire capture-local scrub state as well. Inactive
     // capture does not access the player, world, UI or capture destinations.
-    UpdatePhotoCapture(
-        app, nullptr, {}, nullptr, nullptr, nullptr, nullptr, nullptr, renderPipeline);
+    UpdatePhotoCapture(app, nullptr, {}, {}, nullptr, nullptr, nullptr, nullptr, renderPipeline);
     // Transition cleanup must also work without a subsequent gameplay frame. Release
     // only photo-owned overrides: untouched or simulation-driven weather is retained.
     app.hud.photoEnvironment = {};

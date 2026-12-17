@@ -462,7 +462,9 @@ add_executable(common_tests
     common/ServerHeadlessHygiene_test.cpp
     common/SimulationClock_test.cpp
     common/BodyIntentLedger_test.cpp
+    persistence/BodyOwnerCodec_test.cpp
     common/BodyFeatureAdmission_test.cpp
+    common/BodyProfileEpoch_test.cpp
     common/ActiveRegionLedger_test.cpp
     tools/active_regions_dump_test.cpp
     ../tools/active_regions_dump.cpp
@@ -488,9 +490,17 @@ add_executable(common_tests
     # Body sweeps and supported motion on analytic courses.
     physics/BodySweepCourse_test.cpp
     physics/BipedFeelOracle_test.cpp
+    physics/HeldObjectCustody_test.cpp
+    common/BodyAimTrace_test.cpp
+    common/MeleePhase_test.cpp
+    physics/MeleeContact_test.cpp
+    ../src/luminumbra_client/player/BodyFeedback.cpp
     # One owner per tick: the shared body step pipeline.
     common/BodyTickOwnership_test.cpp
     ai/BodySourceEquivalence_test.cpp
+    ai/TraversalClearanceTrace_test.cpp
+    physics/TraversalPath_test.cpp
+    simulation/TraversalMediumTimeline_test.cpp
     common/KnobLayer_test.cpp
     common/LayerGraph_test.cpp
     common/WindFieldSystem_test.cpp
@@ -2233,7 +2243,10 @@ add_executable(world_open_refusal_test
     common/SurfaceWorkBudget_test.cpp
     # One owner per tick: the session and runner hosts.
     simulation/BodyHosts_test.cpp
+    simulation/BodyServerCutover_test.cpp
     net/BodyPredictionHistory_test.cpp
+    common/BodyReplayCheckpoints_test.cpp
+    persistence/PlayerBodyContinuation_test.cpp
     ../src/luminumbra_server/modes/Replicate.cpp
     ../src/luminumbra_client/world/WorldgenOverride.cpp
     persistence/async_saved_world_catalog_test.cpp
@@ -2435,7 +2448,10 @@ add_executable(input_capture_one_shot_test
     client/input_capture_one_shot_test.cpp
     client/BodyDeviceParity_test.cpp
     client/BodyPredictionHost_test.cpp
+    client/BodyTuning_test.cpp
     client/BodyView_test.cpp
+    client/BodyAimView_test.cpp
+    client/BodyHostCutover_test.cpp
 )
 target_include_directories(input_capture_one_shot_test PRIVATE
 ../src

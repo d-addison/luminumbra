@@ -753,7 +753,7 @@ static_assert(!WindowsDirectoryRecordFits(1024, 68, 2, maximum, 8));
             match = re.search(r"if \(!ReadWorldStateFrom\([^;]*,\s*state\)\) \{", loading)
             self.assertIsNotNone(match)
             refusal = loading[match.end():].split("return false;", 1)[0]
-            refusal = body(refusal, "if (!state.input_refused)")
+            refusal = body(refusal, "if (!state.input_refused")
             self.assertIn("++m_worldRevision;", refusal)
             self.assertLess(refusal.index("++m_worldRevision;"),
                             refusal.index("m_worldSystem->clear_world("))

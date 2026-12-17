@@ -1,0 +1,1 @@
+{"schema": 1, "full_tree_inputs": "3811f540390e344fda3dd3248b5d908919b437f292598fbaaa305c1efc9d8c77", "reason": "The third player controller batch changes shared body step, custody, held motion and source registration files, which selects the full tree (942 compiler-unit pairs); the changed sources are covered by the per-file ratchet and clang-tidy jobs."}

@@ -97,8 +97,10 @@ struct LegacyProjection {
     glm::vec3 wish = frame.wishDirection;
     if (glm::length(wish) > 0.0f) {
         wish = glm::normalize(wish);
+        // The legacy camera measures right positively. The rig's +X and
+        // positive yaw both point left when looking along its +Z axis.
         out.intent.axes[static_cast<std::size_t>(body::BodyAxis::Strafe)] =
-            QuantizeAxis(glm::dot(wish, source.right));
+            QuantizeAxis(-glm::dot(wish, source.right));
         out.intent.axes[static_cast<std::size_t>(body::BodyAxis::Forward)] =
             QuantizeAxis(glm::dot(wish, source.forward));
         out.intent.pace = QuantizePace(frame.moveScale);
@@ -108,7 +110,7 @@ struct LegacyProjection {
     }
     if (source.look) {
         out.look_known = true;
-        out.intent.look_yaw = QuantizeLook(source.look->x);
+        out.intent.look_yaw = QuantizeLook(-source.look->x);
         out.intent.look_pitch = QuantizeLook(source.look->y);
     }
     out.mode_known = source.mode.has_value();

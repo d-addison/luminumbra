@@ -371,3 +371,20 @@ TEST(PerfLeverSwitches, InvalidInputNeverPublishesPartialSwitches) {
         }
     }
 }
+
+TEST(PlayerBodyContinuation, Feet) {
+    const glm::vec3 feet(5.125f, 12.25f, -3.5f);
+    constexpr float new_rig = 2.1f;
+    EXPECT_FLOAT_EQ(StandingEyeHeight(new_rig), 1.8f * 0.95f);
+    for (const float offset : {kCrouch * kCrouchingEyeHeightFactor, 1.8f * 0.95f + 0.025f}) {
+        SCOPED_TRACE(offset);
+        const glm::vec3 camera = feet + glm::vec3(0, offset, 0);
+        const auto saved = SavedSpawnAnchor(false, feet, camera);
+
+        EXPECT_EQ(saved, SavedSpawnAnchorForFeet(feet, new_rig));
+        EXPECT_EQ(SavedSpawnAnchor(true, feet, camera), camera);
+        EXPECT_FLOAT_EQ(FeetFromSpawnAnchor(saved, new_rig).y, feet.y);
+        EXPECT_NE(FeetFromSpawnAnchor(camera).y, feet.y);
+        EXPECT_NE(saved.y - new_rig * 0.95f, feet.y);
+    }
+}
