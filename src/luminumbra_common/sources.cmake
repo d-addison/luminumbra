@@ -66,6 +66,7 @@ set(COMMON_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/body/BodyCodec.cpp
     ${CMAKE_CURRENT_LIST_DIR}/body/IntentLedger.cpp
     ${CMAKE_CURRENT_LIST_DIR}/body/BodyProfile.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/body/ProfileEpoch.cpp
     ${CMAKE_CURRENT_LIST_DIR}/body/FeatureRegistry.cpp
     ${CMAKE_CURRENT_LIST_DIR}/body/BodySweep.cpp
     ${CMAKE_CURRENT_LIST_DIR}/body/BodyMotion.cpp
@@ -103,6 +104,7 @@ set(COMMON_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/net/BodyCommands.cpp
     ${CMAKE_CURRENT_LIST_DIR}/net/BodyPrediction.cpp
     ${CMAKE_CURRENT_LIST_DIR}/replay/BodyTickRecord.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/replay/BodyTrace.cpp
     #  server/client replication endpoints over ILockstepTransport.
     ${CMAKE_CURRENT_LIST_DIR}/net/ReplicationEndpoint.cpp
     # Steamworks ISteamNetworkingSockets transport (body guarded by

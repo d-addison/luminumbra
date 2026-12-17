@@ -283,6 +283,23 @@ state, field/collision identities, seed and edit ticks for deterministic A/B
 playback. Compare correctness to each preset's own oracle here. Collect
 comparative tuning and performance evidence in v0.8.0.
 
+Open `player.state` and start **Body tuning (isolated course)** to step a
+fresh biped against a floor and a wall. The panel can stage use duration
+and turn cap edits, record the consumed commands and replay them under
+Balanced, Agile or Milsim. It has no live player input or save binding.
+An edit closes queued presses with terminal receipts. The active action
+keeps its original end tick and debit. A missing or negative peer vote
+leaves the old profile in force. Publication suspends prediction on a
+successful change until the host installs the new baseline.
+
+The development companion `BTRC` v1 embeds a v2 authority boot descriptor
+and A7.3 body tick records. It pins the build, seed, compiled preset bundle,
+rig and modules, each edit boundary and each owner's action revision. Replay
+requires the frozen terrain, support and field revisions and a matching
+digest of the integer collision candidates at every tick. Recording stops
+at 4096 ticks or 64 MiB and discards an incomplete recording. The existing
+`LREC1` reader, authority rules and save versions are unchanged.
+
 ## Feel and movement {#body-feel}
 
 The intended middle ground is immediate input feedback with a body that
