@@ -4,8 +4,7 @@
 #include "../RenderInputs.h"
 #include "../ShadowCascadeSchedule.h"
 #include "../ShadowMap.h"
-#include "PassDepthState.h"
-#include "PassUniformLocations.h"
+#include "../rhi/ShadowDraw.h"
 #include "core/GraphicsPresets.h"
 
 #include <algorithm>
@@ -42,17 +41,8 @@ inline void InvalidateShadowScheduleAfterReload(ShadowCascadeSchedule& schedule,
 // hierarchy, stats collection, and the GPU timer issue/collect calls.
 class ShadowPass {
 public:
-    struct CallerState {
-        PassDepthState depth{};
-        GLenum clip_origin = GL_LOWER_LEFT;
-        GLenum clip_depth = GL_NEGATIVE_ONE_TO_ONE;
-        GLdouble clear_depth = 1.0;
-        GLenum cull_face = GL_BACK;
-        GLboolean cull_enabled = GL_FALSE;
+    using CallerState = Rhi::RasterState;
 
-        static CallerState QueryExternal();
-        void Restore() const;
-    };
     bool tint_dirty() const noexcept {
         return std::any_of(
             m_tint_layer_dirty.begin(), m_tint_layer_dirty.end(), [](bool dirty) { return dirty; });
@@ -144,11 +134,11 @@ public:
     // CASCADE_COUNT layers). Init-cleared to WHITE, so with no glass the lighting
     // pass multiplies by 1.0 — pixel-identical to the pre-C1 render.
     unsigned int tint_texture_array() const {
-        return m_tint_texture_array;
+        return m_shadow_map.tint_texture_array;
     }
 
 private:
-    void clear_tint();
+    RenderResourceRegistry* m_registry = nullptr;
     ShadowMap m_shadow_map;
     std::unique_ptr<Shader> m_shadow_shader;
     std::unique_ptr<Shader> m_caster_shader;
@@ -159,9 +149,7 @@ private:
     //  the tint cascade + its per-cascade FBO (color = tint layer,
     // depth = the SAME opaque depth layer, depth-test on / write off) + shader.
     std::unique_ptr<Shader> m_tint_shader;
-    PassUniformLocations<4> m_tint_locations;
-    unsigned int m_tint_texture_array = 0;
-    unsigned int m_tint_fbo = 0;
+    Rhi::ShadowParameters m_parameters;
     // Per layer: true while that tint cascade holds non-white texels. An empty glass
     // frame pays one clear per dirty layer to return to identity, then zero GPU cost
     // until glass returns.
@@ -172,7 +160,7 @@ private:
         std::uint64_t terrain, resize, shader;
         glm::mat4 matrix;
         glm::vec3 camera, forward, light;
-        GLboolean cull;
+        bool cull;
         bool operator==(const Layer&) const = default;
     };
     std::array<std::optional<Layer>, ShadowMap::CASCADE_COUNT> m_layers{};

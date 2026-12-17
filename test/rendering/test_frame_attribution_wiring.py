@@ -7585,10 +7585,11 @@ class PassCallerStateContract(unittest.TestCase):
         self.assertLess(dispatch.index("glEnable(GL_CULL_FACE)"),
                         dispatch.index("for (const std::string& node : kSchedule)"))
         shadow = block(pipeline, "void RenderPipeline::execute_stage_shadow(")
-        self.assertIn(".cull_enabled = GL_TRUE", shadow)
-        shadow_source = read(CLIENT / "rendering/passes/ShadowPass.cpp")
-        self.assertIn("caller.Restore()", block(shadow_source, "ShadowPass::execute("))
-        self.assertIn("if (cull_enabled)", block(shadow_source, "void ShadowPass::CallerState::Restore()"))
+        self.assertIn(".cull_enabled = true", shadow)
+        shadow_source = read(CLIENT / "rendering/rhi/gl/ShadowDraw.cpp")
+        raster = read(CLIENT / "rendering/rhi/gl/RasterState.cpp")
+        self.assertIn("draw.caller.Restore()", block(shadow_source, "bool Gl::draw_shadow("))
+        self.assertIn("if (cull_enabled)", block(raster, "void RasterState::Restore()"))
         for name, stage_name in (("GBuffer", "gbuffer"), ("Particle", "particles")):
             stage = compact(block(pipeline, f"void RenderPipeline::execute_stage_{stage_name}("))
             self.assertIn(f"const {name}Pass::CallerState caller{{.cull_enabled = GL_TRUE}}", stage)
@@ -7671,15 +7672,21 @@ class PassCallerStateContract(unittest.TestCase):
     def test_shipping_shadow_has_zero_state_queries(self):
         pipeline = read(CLIENT / "rendering/RenderPipeline.cpp")
         shadow = read(CLIENT / "rendering/passes/ShadowPass.cpp")
-        depth = read(CLIENT / "rendering/passes/PassDepthState.h")
+        depth = read(CLIENT / "rendering/rhi/gl/RasterState.cpp")
+        adapter = read(CLIENT / "rendering/rhi/gl/ShadowDraw.cpp")
+        encode = block(adapter, "bool Gl::draw_shadow(")
         # Check the execution body first: the original four queries fail here.
         execute = block(shadow, "ShadowPass::execute(")
         self.assertEqual(re.findall(r"\bgl(?:Get\w*|IsEnabled\w*)\s*\(", execute), [])
         stage = block(pipeline, "void RenderPipeline::execute_stage_shadow(")
         self.assertRegex(stage, r"m_shadow_pass->execute\(shadow_ctx,\s*shadow_input,\s*caller\)")
-        paths = (stage, execute,
-                 block(shadow, "void ShadowPass::CallerState::Restore()"),
-                 block(depth, "void Restore()"),
+        self.assertIn("current_device().graphics().draw_shadow(draw)", execute)
+        paths = (stage, execute, encode, block(adapter, "void draw_depth("),
+                 block(adapter, "void draw_tint("), block(adapter, "bool resolve("),
+                 block(adapter, "GeometryHandle shadow_quad("),
+                 block(depth, "void RasterState::Restore()"),
+                 block(depth, "void DepthState::Restore()"),
+                 block(depth, "void PassDepthState::Restore()"),
                  block(pipeline, "SubmitTerrainChunksFn RenderPipeline::make_terrain_submitter("),
                  block(pipeline, "void RenderPipeline::draw_chunks_mdi("),
                  block(read(CLIENT / "rendering/rhi/gl/TerrainPool.cpp"),
@@ -7690,10 +7697,10 @@ class PassCallerStateContract(unittest.TestCase):
             self.assertNotRegex(path, r"\bgl(?:Get(?:Integer\w*|Boolean\w*|Float\w*|Double\w*)|IsEnabled\w*)\s*\(")
             self.assertNotIn("QueryExternal(", path)
             self.assertNotIn("execute_external(", path)
-        self.assertIn("caller.Restore()", execute)
-        self.assertLess(execute.index("ReplayRollback restore_raster"),
-                        execute.index("glClipControl("))
-        self.assertNotIn("glPolygonOffset", execute)
+            self.assertNotIn("glPolygonOffset", path)
+        self.assertIn("draw.caller.Restore()", encode)
+        self.assertLess(encode.index("ReplayRollback restore_raster"), encode.index("glClipControl("))
+        self.assertLess(encode.index("draw_depth("), encode.index("draw_tint("))
 
     def test_tree_caster_gate_clock_and_scheduled_submission_are_wired(self):
         pipeline = read(CLIENT / "rendering/RenderPipeline.cpp")
@@ -7723,9 +7730,15 @@ class PassCallerStateContract(unittest.TestCase):
                         execute.index("input.submit_terrain(cascade_planes)"))
         self.assertLess(execute.index("input.submit_terrain(cascade_planes)"),
                         execute.index("m_tree_caster_draw(*m_caster_shader, i)"))
-        self.assertIn("m_tree_caster_draw(*m_caster_shader, i); glCullFace(GL_FRONT);", execute)
-        self.assertLess(execute.index("m_tree_caster_draw(*m_caster_shader, i)"),
-                        execute.rindex("m_shadow_shader->use()"))
+        self.assertIn("layers[index].caster = true", execute)
+        self.assertIn(".submit_caster = Rhi::ShadowSubmit(caster)", execute)
+        adapter = read(CLIENT / "rendering/rhi/gl/ShadowDraw.cpp")
+        depth = compact(block(adapter, "void draw_depth("))
+        self.assertLess(depth.index("if (!draw.layers[index].depth)"), depth.index("draw.submit_terrain(i)"))
+        self.assertLess(depth.index("draw.submit_terrain(i)"), depth.index("if (draw.layers[index].caster)"))
+        cast = block(depth, "if (draw.layers[index].caster)")
+        self.assertIn("draw.submit_caster(i); glCullFace(GL_FRONT);", cast)
+        self.assertLess(cast.index("draw.submit_caster(i)"), cast.index("bind_program(draw.terrain)"))
         header = read(CLIENT / "rendering/passes/ShadowPass.h")
         self.assertIn("kTreeCasterCascades = 2", header)
         self.assertIn("m_tree_casters_enabled = false", header)
@@ -7804,10 +7817,10 @@ class PassCallerStateContract(unittest.TestCase):
         for call in ("glEnable(GL_DEPTH_TEST)", "glDepthMask(GL_TRUE)",
                      "glEnable(GL_CULL_FACE)", "glCullFace(GL_BACK)"):
             self.assertIn(call, dispatch)
-        for field in (".function = GL_GREATER", ".write_mask = GL_TRUE",
-                      ".test_enabled = GL_TRUE", ".clip_origin = GL_LOWER_LEFT",
-                      ".clip_depth = GL_ZERO_TO_ONE", ".clear_depth = 0.0",
-                      ".cull_face = GL_BACK", ".cull_enabled = GL_TRUE"):
+        for field in (".function = Rhi::DepthCompare::Greater", ".write_mask = true",
+                      ".test_enabled = true", ".clip_origin = Rhi::ClipOrigin::LowerLeft",
+                      ".clip_depth = Rhi::ClipDepth::ZeroToOne", ".clear_depth = 0.0",
+                      ".cull_face = Rhi::CullFace::Back", ".cull_enabled = true"):
             self.assertIn(field, stage)
 
     def test_static_draw_queries_only_unknown_bindings_on_gbuffer_path(self):
@@ -7888,12 +7901,7 @@ class GlassUniformLocationWiring(unittest.TestCase):
                  "PassUniformLocations<3> diagnostic_pane_locations;",
                  "draw_shader", "kPaneUniformNames", "pane_loc",
                  ("kPaneModel", "kPaneTint", "kPaneThickness"), 3,
-                 ("build_accum_shader", "destroy")),
-                ("Shadow", "ShadowPass::execute(", "m_tint_locations",
-                 "m_tint_locations", None,
-                 "m_tint_shader", "kTintUniformNames", "tint_loc",
-                 ("kTintModel", "kTintColor", "kTintThickness"), 4,
-                 ("init_shader", "reset_shader"))):
+                 ("build_accum_shader", "destroy")),):
             with self.subTest(pass_name=name):
                 source = read(CLIENT / f"rendering/passes/{name}Pass.cpp")
                 header = read(CLIENT / f"rendering/passes/{name}Pass.h")
@@ -7933,24 +7941,29 @@ class GlassUniformLocationWiring(unittest.TestCase):
                         glass.index("ResolvePassUniformLocations("))
 
     def test_tint_resolves_once_before_cascades_and_keeps_clear_only_frames_query_free(self):
-        source = read(CLIENT / "rendering/passes/ShadowPass.cpp")
-        draw = block(source, "ShadowPass::execute(")
-        tint = block(draw, "if (any_tint_layer && m_tint_fbo != 0)")
-        setup = block(tint, "if (have_glass)")
-        self.assertIn("ResolvePassUniformLocations(", setup)
-        self.assertLess(setup.index("m_tint_shader->use();"),
-                        setup.index("ResolvePassUniformLocations("))
-        self.assertEqual(tint.count("ResolvePassUniformLocations("), 1)
-        self.assertLess(tint.index("ResolvePassUniformLocations("),
-                        tint.index("for (int i = 0; i < ShadowMap::CASCADE_COUNT; ++i)"))
-        cascades = block(tint, "for (int i = 0; i < ShadowMap::CASCADE_COUNT; ++i)")
-        self.assertLess(cascades.index("if (!have_glass)"),
-                        cascades.index("glUniformMatrix4fv("))
-        self.assertIn("if (!have_glass) continue;", compact(cascades))
-        self.assertNotIn('setMat4("u_lightSpaceMatrix"', cascades)
-        self.assertIn("glUniformMatrix4fv(tint_loc[kTintLightSpaceMatrix], 1, GL_FALSE, "
-                      "&light_space_matrices[static_cast<std::size_t>(i)][0][0]);", compact(cascades))
-        self.assertIn('"u_model", "u_tint", "u_thickness", "u_lightSpaceMatrix"', compact(source))
+        source = read(CLIENT / "rendering/rhi/gl/ShadowDraw.cpp")
+        encode = block(source, "bool Gl::draw_shadow(")
+        setup = block(encode, "if (any_tint && panes)")
+        self.assertEqual(encode.count("cache.tint.Get("), 1)
+        self.assertIn("cache.tint.Get(draw.tint,", setup)
+        self.assertIn("PassParameterCache<ProgramHandle, TintParameters> tint;", source)
+        for name, kind in (("u_model", "GL_FLOAT_MAT4"), ("u_tint", "GL_FLOAT_VEC3"),
+                           ("u_thickness", "GL_FLOAT"), ("u_lightSpaceMatrix", "GL_FLOAT_MAT4")):
+            self.assertIn(f'location(tint_program, "{name}", {kind})', setup)
+        self.assertLess(encode.index("cache.tint.Get("), encode.index("draw_tint("))
+        tint = block(source, "void draw_tint(")
+        self.assertLess(tint.index("bind_program(draw.tint)"), tint.index("for (int i ="))
+        self.assertNotRegex(tint, r"location\(|glGetUniformLocation|\.Get\(|set(?:Mat4|Vec3|Float)\(")
+        cascades = compact(block(tint, "for (int i ="))
+        self.assertIn("if (!quad) continue;", cascades)
+        self.assertLess(cascades.index("if (!quad)"), cascades.index("glUniformMatrix4fv("))
+        self.assertIn("glUniformMatrix4fv(tint.matrix, 1, GL_FALSE, &draw.matrices[index][0][0]);", cascades)
+        panes = block(cascades, "for (const GlassPaneItem& pane : draw.panes)")
+        for call in ("glUniformMatrix4fv(tint.model, 1, GL_FALSE, &pane.model[0][0]);",
+                     "glUniform3fv(tint.color, 1, &pane.tint[0]);",
+                     "glUniform1f(tint.thickness, pane.thickness);",
+                     "AttributedGl::Submit(glDrawArrays,"):
+            self.assertIn(call, panes)
 
 
 class SweepCameraInputWiring(unittest.TestCase):

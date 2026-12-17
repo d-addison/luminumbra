@@ -3625,13 +3625,14 @@ void RenderPipeline::execute_stage_shadow(const Camera& camera) {
         shadow_input.force_full_refresh = m_offscreen_target_active;
         // Startup establishes reversed Z; scene stages retain that convention.
         // dispatch_stages establishes depth writes/testing and back-face culling.
-        const ShadowPass::CallerState caller{
-            .depth = {.function = GL_GREATER, .write_mask = GL_TRUE, .test_enabled = GL_TRUE},
-            .clip_origin = GL_LOWER_LEFT,
-            .clip_depth = GL_ZERO_TO_ONE,
-            .clear_depth = 0.0,
-            .cull_face = GL_BACK,
-            .cull_enabled = GL_TRUE};
+        const ShadowPass::CallerState caller{.depth = {.function = Rhi::DepthCompare::Greater,
+                                                       .write_mask = true,
+                                                       .test_enabled = true},
+                                             .clip_origin = Rhi::ClipOrigin::LowerLeft,
+                                             .clip_depth = Rhi::ClipDepth::ZeroToOne,
+                                             .clear_depth = 0.0,
+                                             .cull_face = Rhi::CullFace::Back,
+                                             .cull_enabled = true};
         const auto shadow_stats = m_shadow_pass->execute(shadow_ctx, shadow_input, caller);
         for (std::size_t i = 0; i < ShadowMap::CASCADE_COUNT; ++i) {
             m_last_render_pass_stats.shadow_cascade_visible_chunks[i] =

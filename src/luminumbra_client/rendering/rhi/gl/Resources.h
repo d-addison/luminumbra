@@ -47,6 +47,11 @@ public:
         return registry.m_imports->borrow<ResourceKind::Geometry>(name, object);
     }
 
+    static GeometryHandle imported_geometry(const RenderResourceRegistry& registry,
+                                            std::string_view name) {
+        return registry.m_imports->imported<ResourceKind::Geometry>(name);
+    }
+
     static FullscreenInputs fullscreen_inputs(RenderResourceRegistry& registry, u32 quad) {
         return {registry.lit_scene(),
                 registry.texture("gbuffer_depth"),
