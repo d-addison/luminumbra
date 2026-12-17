@@ -372,6 +372,42 @@ class FarModeReportingTest(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, 'invalid far-world content identity'):
                         perf.validate_far_world_reporting(data, ladder_baseline=baseline)
 
+    def test_ladder_rejects_builds_without_progress_over_entire_measured_window(self):
+        for budget in (True, False):
+            with self.subTest(budget=budget):
+                data = far_capture()
+                rows = data['far_world']['frames']
+                if budget:
+                    # Captures predating compact tier summaries have only far_budget.
+                    rows = [dict(phase='measured', timing_frame=row['frame']) for row in rows]
+                    data['far_budget'] = dict(frames=[dict(phase='cold_or_settling')] + rows)
+                for i, row in enumerate(rows):
+                    row['tiers'] = []
+                    for tier in range(1, 6):
+                        work = dict(dispatched=0, completed=0, uploaded=0, rejected=0)
+                        row['tiers'].append(dict(tier=tier, building=2 if tier <= 3 else 0,
+                            settled=i if tier == 3 else 0, covering=0,
+                            **(dict(work=work) if budget else work)))
+                def work_at(index, tier):
+                    sample = rows[index]['tiers'][tier - 1]
+                    return sample['work'] if budget else sample
+                for tier in (1, 2):
+                    with self.assertRaisesRegex(ValueError, f'T{tier}.*building.*no progress.*4 measured'):
+                        perf.validate_far_world_reporting(data, ladder_baseline=True)
+                    # Checking only the endpoints would miss this completion.
+                    work_at(1, tier)['completed'] = 1
+                perf.validate_far_world_reporting(data, ladder_baseline=True)
+                work_at(1, 1)['completed'] = 0
+                rows[2]['tiers'][0]['building'] = 0
+                perf.validate_far_world_reporting(data, ladder_baseline=True)
+                rows[2]['tiers'][0]['building'] = 2
+                for i in range(len(rows)):
+                    work_at(i, 1).update(dispatched=2, completed=2, rejected=2)
+                with self.assertRaisesRegex(ValueError, 'T1.*no progress'):
+                    perf.validate_far_world_reporting(data)
+                work_at(2, 1)['uploaded'] = 1
+                perf.validate_far_world_reporting(data)
+
     def test_ladder_positive_and_rejection_controls(self):
         valid = far_capture()
         perf.validate_far_world_reporting(valid, ladder_baseline=True)

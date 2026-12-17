@@ -6,6 +6,26 @@
 
 namespace Luminumbra::Client::Measurement {
 
+// Hold only benchmark warmup for active, admitted session work. Leave actual
+// refusals observable, and never use elapsed build age as a cancellation signal.
+inline bool LadderBuildsPending(const Rendering::FarWorldDiagnosticSnapshot& snapshot) noexcept {
+    if (snapshot.authority_kind != Rendering::FarWorldAuthorityKind::Session ||
+        snapshot.selection.effective != Rendering::FarWorldMode::Ladder || !snapshot.captured ||
+        !snapshot.complete || !snapshot.advanced || !snapshot.target_serial ||
+        snapshot.latest_target_ready || !snapshot.source_failure.ok() ||
+        snapshot.upload.horizon_refused)
+        return false;
+    bool pending = false;
+    for (const auto& tier : snapshot.tiers) {
+        const auto& work = tier.resident;
+        if (work.request_rejected || work.budget_evicted)
+            return false;
+        pending =
+            pending || work.pending || work.building || work.ready || work.wanted > work.settled;
+    }
+    return pending;
+}
+
 struct FarBudgetTier {
     Rendering::FarWorldTierDiagnostic observation;
     Rendering::FarVolumeTierWork work;

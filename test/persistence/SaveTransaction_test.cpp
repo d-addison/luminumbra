@@ -1337,6 +1337,29 @@ TEST(SaveTransaction, MemberPathAllowListAcceptsOnlyKnownShapes) {
     }
 }
 
+TEST(SaveTransaction, FarMembersRequireScopedSchemaAndDerivedClass) {
+    auto index = MakeIndex();
+    EXPECT_NE(encode_snapshot_index(index).find("luminumbra.snapshot.v1"), std::string::npos);
+    index.members.insert(
+        index.members.begin() + 2,
+        MakeMember("far/v3.-2.1.lmr", MemberClass::Derived, true, 48, 0xabcULL, 2));
+    const auto encoded = encode_snapshot_index(index);
+    EXPECT_NE(encoded.find("luminumbra.snapshot.v2"), std::string::npos);
+    SnapshotIndex decoded;
+    std::string error;
+    ASSERT_TRUE(decode_snapshot_index(encoded, decoded, error)) << error;
+    EXPECT_FALSE(decode_snapshot_index(
+        ReplaceFirst(encoded, "luminumbra.snapshot.v2", "luminumbra.snapshot.v1"), decoded, error));
+    index.members[2].cls = MemberClass::Authoritative;
+    EXPECT_FALSE(decode_snapshot_index(encode_snapshot_index(index), decoded, error));
+    index.members[2].cls = MemberClass::Derived;
+    index.members[2].generation = index.generation + 1;
+    EXPECT_FALSE(decode_snapshot_index(encode_snapshot_index(index), decoded, error));
+    EXPECT_FALSE(member_path_allowed("far/v2.00.0.lmr"));
+    EXPECT_FALSE(member_path_allowed("far/v2.0.-0.lmr"));
+    EXPECT_FALSE(member_path_allowed("far/v6.0.0.lmr"));
+}
+
 TEST(SaveTransaction, IndexCodecRoundTripIsDeterministic) {
     const SnapshotIndex original = MakeIndex();
     const std::string encoded = encode_snapshot_index(original);
