@@ -685,9 +685,9 @@ class NamedPassWiring(unittest.TestCase):
                 if name in ('FoliageCount', 'FoliagePrefix', 'FoliageEmit'):
                     scatter = block(read(CLIENT / 'rendering/passes/FoliagePass.cpp'),
                                     'bool FoliagePass::dispatch_scatter()')
-                    self.assertIn(f'PassGl::ScopedDebugGroup group("{names[index]}")', scatter,
+                    self.assertIn(f'Rhi::ScopedDebugGroup group("{names[index]}")', scatter,
                                   f"{name}: bracket the scatter sub-step independently of timers")
-                    label_at = scatter.index(f'PassGl::ScopedDebugGroup group("{names[index]}")')
+                    label_at = scatter.index(f'Rhi::ScopedDebugGroup group("{names[index]}")')
                     opening = scatter.rfind('{', 0, label_at)
                     self.assertEqual(scatter[opening + 1:label_at].strip(), '',
                                      f'{name}: open the group at the sub-step scope entry')
@@ -7624,7 +7624,7 @@ class PassCallerStateContract(unittest.TestCase):
                 external = compact(block(source, f"{name}Pass::execute_external("))
                 self.assertIn("CallerState::QueryExternal()", external)
                 query = block(source, f"{name}Pass::CallerState::QueryExternal()")
-                if name in ("Lighting", "Skybox"):
+                if name in ("Lighting", "Skybox", "Foliage"):
                     method = "depth_test_enabled" if name == "Lighting" else "culling_enabled"
                     self.assertIn("Rhi::" + method + "()", query)
                     query = block(read(CLIENT / "rendering/rhi/gl/DrawResources.cpp"), "bool " + method + "()")
@@ -7679,6 +7679,19 @@ class PassCallerStateContract(unittest.TestCase):
         for name in ("Foliage", "Particle"):
             source = read(CLIENT / f"rendering/passes/{name}Pass.cpp")
             execute = block(source, f"{name}Pass::execute(")
+            if name == "Foliage":
+                self.assertIn(".cull_enabled = caller.cull_enabled != 0", execute)
+                self.assertIn("graphics().draw_foliage(draw)", execute)
+                adapter = read(CLIENT / "rendering/rhi/gl/FoliageDraw.cpp")
+                draw = compact(block(adapter, "FoliageResult Gl::draw_foliage("))
+                self.assertNotIn("glIsEnabled(", draw)
+                disable = draw.index("if (draw.cull_enabled) glDisable(GL_CULL_FACE);")
+                restore = draw.index("if (draw.cull_enabled) glEnable(GL_CULL_FACE);", disable)
+                self.assertNotRegex(draw[disable:restore], r"\breturn\b")
+                for command in ("glDrawArraysIndirect", "glDrawArraysInstanced",
+                                "glDrawArraysInstancedBaseInstance"):
+                    self.assertIn(f"AttributedGl::Submit({command},", compact(adapter))
+                continue
             self.assertIn("const GLboolean cull_was_enabled = caller.cull_enabled", execute)
             self.assertIn("if (cull_was_enabled) { glEnable(GL_CULL_FACE); }", compact(execute))
         skybox = read(CLIENT / "rendering/passes/SkyboxPass.cpp")

@@ -2,6 +2,7 @@
 #include "../../AttributedGl.h"
 #include "../../FarWorldReplay.h"
 #include "../../RenderContext.h"
+#include "../FoliageDraw.h"
 #include "../Program.h"
 #include "../SceneDraw.h"
 #include "../ShadowDraw.h"
@@ -541,6 +542,9 @@ private:
     }
     bool draw_static(const StaticBatch& batch) override {
         return Gl::draw_static(batch);
+    }
+    FoliageResult draw_foliage(const FoliageDraw& command) override {
+        return valid_extent(command.extent) ? Gl::draw_foliage(command) : FoliageResult{};
     }
     bool draw_scene(const SceneDraw& command) override {
         Bindings bindings{};

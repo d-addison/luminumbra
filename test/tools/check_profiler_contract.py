@@ -534,20 +534,23 @@ def check_pass_groups():
     # Include attributed substeps outside the pass classes (far LOD, UI, etc.).
     timing = cpp_without_comments(read(rendering.parent / "app/GpuPassTiming.h"))
     expected = set(re.findall(r'"(\w+)"', function_body(timing, "constexpr auto groups =")))
+    # Converted passes use the RHI scopes directly. Others still use the aliases.
+    scope_pattern = r'(?:PassGl|Rhi)::ScopedDebug'
     scopes = {label for source in rendering.parent.rglob("*.cpp")
-              for label in re.findall(r'PassGl::ScopedDebugGroup\s+\w+\("(\w+)"\);',
+              for label in re.findall(scope_pattern + r'Group\s+\w+\("(\w+)"\);',
                                       cpp_without_comments(read(source)))}
     require(expected and expected <= scopes, f"Missing capture groups: {sorted(expected - scopes)}")
-    # These labels have more than one owner, so check each use separately.
+    # Check the specific owner too, even if another group shares its label.
     for path, signature, label in (
+            ("passes/StaticDrawPass.cpp", "StaticDrawStats StaticDrawPass::Render(", "authored_mesh"),
             ("passes/FoliagePass.cpp", "bool FoliagePass::dispatch_scatter(", "foliage"),
             ("ImpostorBake.cpp", "ImpostorBakeResult BakeTreeImpostorAtlas(", "impostor_bake"),
             ("ImpostorBake.cpp", "ImpostorAtlasTextures BakeTreeImpostorAtlasToTextures(", "impostor_bake")):
         body = function_body(cpp_without_comments(read(rendering / path)), signature)
-        require(re.match(r'\s*PassGl::ScopedDebugGroup \w+\("' + label + r'"\);', body),
+        require(re.match(r'\s*' + scope_pattern + r'Group \w+\("' + label + r'"\);', body),
                 f"Missing {label} group in {signature}")
     grouped = grouped_stage_entries(pipeline, header, scopes)
-    # Pass call sites keep the PassGl names; the scopes and GL dispatch live behind the RHI.
+    # Both spellings must refer to the same RHI scopes and GL dispatch.
     aliases = cpp_without_comments(read(rendering / "passes/PassGlHelpers.h"))
     require(all(f"using Rhi::{name};" in aliases for name in (
                 "push_debug_group", "pop_debug_group", "ScopedDebugGroup", "ScopedDebugMarker")),
@@ -576,7 +579,7 @@ def check_pass_groups():
                         and body.index("ScopedDebugGroup") < body.index("timer->begin()"),
                         "Missing Hi-Z group before GPU work")
             elif (cls, method) not in grouped or cls == "FoliagePass":
-                require(re.match(r'PassGl::ScopedDebug(?:Group|Marker) \w+\("[a-z]\w*"\);', body),
+                require(re.match(scope_pattern + r'(?:Group|Marker) \w+\("[a-z]\w*"\);', body),
                         f"Missing named group: {cls}.{method}")
 
     # Inline overloads forward to the marked external entry without issuing GL work.
