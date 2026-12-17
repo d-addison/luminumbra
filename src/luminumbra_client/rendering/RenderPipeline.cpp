@@ -5121,6 +5121,9 @@ RenderContext RenderPipeline::make_aerial_context(const Camera& camera) {
     ctx.fullscreen = GlResources::fullscreen_inputs(m_render_registry, m_screen_quad_vao);
     ctx.sun = m_sun;
     ctx.sky_day_factor = m_skyDayFactor;
+    ctx.weather_state = &m_weather_state;
+    ctx.weather_type = m_weather_type;
+    ctx.weather_intensity = m_weather_intensity;
     ctx.underwater_factor = m_underwater_factor;
     ctx.sky_lut_ready = m_sky_lut.ready();
     ctx.sky_view = GlResources::import_texture(

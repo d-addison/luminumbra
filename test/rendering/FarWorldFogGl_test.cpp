@@ -6,6 +6,7 @@
 #include "luminumbra_client/rendering/FarWorldFog.h"
 #include "luminumbra_client/rendering/FrameHealth.h"
 #include "luminumbra_client/rendering/RenderResourceRegistry.h"
+#include "luminumbra_client/rendering/SkyAtmosphereLut.h"
 #include "luminumbra_client/rendering/SkyBandMetrics.h"
 #include "luminumbra_client/rendering/SunLightModel.h"
 #include "luminumbra_client/rendering/TimeOfDayModel.h"
@@ -226,6 +227,50 @@ protected:
     std::vector<GLuint> allocated;
     std::map<std::string, int> units;
 };
+
+TEST_F(FarWorldFogGl, StormDuskMistLosesTheClearSunTintWithoutChangingOpacityOrLuma) {
+    const auto sun = ComputeSunGeometry(.24f, -kSeasonalTiltAmplitude);
+    SkyAtmosphereLut sky;
+    ASSERT_TRUE(sky.initialize(-sun.direction));
+    auto program = Production("volumetric_lighting.frag");
+    ASSERT_TRUE(program->IsValid());
+    auto& shader = *program;
+    Bind(shader, "u_transmittanceLut", sky.transmittance_texture());
+    Bind(shader, "u_skyViewLut", sky.sky_view_texture());
+    shader.setVec3("u_sunDirection", -sun.direction);
+    shader.setFloat("u_sunCosZenith", sun.upFactor);
+    shader.setFloat("u_skyDayFactor", sun.skyDomeDayFactor);
+    shader.setFloat("u_aerialMaxDistance", 3000);
+    shader.setMat4("u_inverseProjection",
+                   glm::inverse(ReversedZPerspective(glm::radians(45.f), 1, .1f, 3000)));
+    Depth(shader, "gDepth", std::vector<float>(extent * extent, DepthAt(2000, 3000)));
+    constexpr glm::vec3 weights(.2126f, .7152f, .0722f);
+    float worst = 0;
+    for (const float yaw : {35.f, 120.f, 240.f}) {
+        Camera camera;
+        camera.Yaw = yaw;
+        camera.Pitch = -2;
+        camera.Position = {8, 19.1f, 8};
+        camera.updateCameraVectors();
+        shader.setMat4("u_inverseView", glm::inverse(camera.GetViewMatrix()));
+        shader.setVec3("u_viewPos", camera.Position);
+        shader.setFloat("u_stormIntensity", 0);
+        const auto clear = Draw();
+        shader.setFloat("u_stormIntensity", 1);
+        const auto storm = Draw();
+        EXPECT_GT(storm.a, .5f);
+        EXPECT_FLOAT_EQ(storm.a, clear.a);
+        EXPECT_NEAR(glm::dot(glm::vec3(storm - clear), weights), 0, .001f);
+        const auto chroma = [](glm::vec4 c) {
+            return (std::max({c.r, c.g, c.b}) - std::min({c.r, c.g, c.b})) * 255;
+        };
+        EXPECT_GT(chroma(clear), 18);
+        worst = std::max(worst, chroma(storm));
+        EXPECT_LE(chroma(storm), 8)
+            << "storm fog RGB " << storm.r << " " << storm.g << " " << storm.b;
+    }
+    RecordProperty("storm_chroma", std::to_string(worst));
+}
 
 TEST_F(FarWorldFogGl, ProductionMistUsesSkyLightAndNightExtinctionIsNeutral) {
     auto program = Production("volumetric_lighting.frag");
@@ -660,6 +705,26 @@ TEST_F(FarWorldFogGl, FullMoonGroveKeepsGroundDimAndFrameReadable) {
             RecordProperty(sample + "_band", std::to_string(band.bright_band_excess));
             RecordProperty(sample + "_glow", std::to_string(glow.excess_luma));
             RecordProperty(sample + "_specks", std::to_string(health.defects.bright_speck_count));
+            // Sample one of the four bilinear peaks per half-resolution texel.
+            // At least one resolved star per 25k sky pixels must retain 48
+            // display levels of contrast against the full-moon atmosphere.
+            if (time == .5f && i == 0) {
+                const auto luma = [&](int x, int y) {
+                    const auto j = static_cast<std::size_t>(y * width + x) * 3;
+                    return .2126 * pixels[j] + .7152 * pixels[j + 1] + .0722 * pixels[j + 2];
+                };
+                int stars = 0;
+                for (int y = height - static_cast<int>(horizon) + 8; y < height - 6; y += 2) {
+                    for (int x = 6; x < width - 6; x += 2) {
+                        const double surround = std::max(
+                            {luma(x - 6, y), luma(x + 6, y), luma(x, y - 6), luma(x, y + 6)});
+                        if (luma(x, y) - surround >= 48)
+                            ++stars;
+                    }
+                }
+                RecordProperty("resolved_stars", stars);
+                EXPECT_GE(stars, width * static_cast<int>(horizon) / 25000);
+            }
             EXPECT_FALSE(health.verdict.anomalous);
             EXPECT_LE(ground / day_ground[i], .50);
             EXPECT_GE(mean, 35);
