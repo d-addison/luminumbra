@@ -76,11 +76,12 @@ retained output, so only the pool is required for them.
   A retained lease must stay paired with the one output it describes.
 - A caller-supplied `upstream` must be thread-safe if operations share it.
 
-## Dormant page planning
+## Vertical page planning
 
 Issue #239 adds `FarVolumePagePlan` and `FarVolumePageCompleteness` in
-`FarVolumeRuntime.h`. Only tests call these APIs. Planning does not activate
-streaming or change build queues, span generations, world identity or save formats.
+`FarVolumeRuntime.h`. The [pristine CPU owner](@ref far-pristine-pages)
+uses both to stage and retain complete tiles. The renderer still uses its
+existing streaming and build queues.
 
 A plan stores one canonical `FarVolumeRequest` and a signed grid descriptor.
 Reset, indexed lookup, admission and acknowledgement take constant time and allocate
@@ -136,18 +137,20 @@ and failures preserve output, retained lease and pool usage.
 `CompilePristineFarVolumeSpan` and `CompilePristineFarVolumeSpanCharged` share the
 pristine adapter and hold one world-generation sampling scope through generation,
 meshing, normal halos and checksum work. Their charged and null-pool behavior
-matches the generic wrappers. These explicit-span paths remain dormant: only
-tests call them. Field purity and identity across separate calls remain the
-caller's responsibility; resident density and material disagreement with the
-mesher's authority is refused even at a page boundary.
+matches the generic wrappers. Direct callers must maintain field purity
+and identity across separate calls. `FarPristinePages` checks the world
+identity under the sampling lock on every nonzero pump and compiles through
+`CompileFarVolumeSpanCharged`. Resident density or material disagreement
+with the mesher's authority is refused even at a page boundary.
 
 Registered regressions compare full-span and paged bricks and world-space triangle
 multisets, including normals, materials and winding. They cover Y faces, XZ edges
 and corners, a torus crossing zero, boundary material disagreement, invalid inputs,
 pre-callback refusal, cancellation and every allocation admission in a sparse
 mixed-page fixture for both numeric profiles. Planner and facade regressions await
-native execution. Production page ownership, aggregate retained-page accounting,
-streaming and native seam qualification remain separate work.
+native qualification. The pristine owner charges all retained pages to a
+shared pool. [Frozen page capture, streaming and native seam qualification](@ref far-pristine-next)
+remain separate work.
 
 ## Out of scope
 
