@@ -535,6 +535,14 @@ water fields reports `water/cursor`. Unknown shapes report `water`.
   continuation comparison checks this field separately. Ordinary world and
   checkpoint hashes have no independent contribution from that counter.
   Revision 20 keeps both the owner comparison and empty-ledger conventions intact.
+- The [isolated biped save](@ref player-controller-save) calls
+  `ComputeBodyIdentity` with the effective simulation values. The encoder
+  appends the domain `body-controller:`, precision-tagged controller version,
+  policy epoch and the SHA-256 hex digests for profile, rig, items and
+  modules in that order. The module digest includes the motion parameters,
+  standing shapes and sorted frozen collision and traversal inputs of the
+  isolated host. Production identity omits this suffix. Regional
+  revision 20 and nonregional revision 18 remain unchanged.
 
 A mismatched Hello is terminal before simulation, input admission, checkpoint
 comparison or replay publication. Pending connected handshakes and transient send

@@ -462,6 +462,7 @@ add_executable(common_tests
     common/ServerHeadlessHygiene_test.cpp
     common/SimulationClock_test.cpp
     common/BodyIntentLedger_test.cpp
+    persistence/BodyOwnerCodec_test.cpp
     common/BodyFeatureAdmission_test.cpp
     common/BodyProfileEpoch_test.cpp
     common/ActiveRegionLedger_test.cpp
@@ -2182,6 +2183,7 @@ add_executable(world_open_refusal_test
     simulation/BodyHosts_test.cpp
     net/BodyPredictionHistory_test.cpp
     common/BodyReplayCheckpoints_test.cpp
+    persistence/PlayerBodyContinuation_test.cpp
     ../src/luminumbra_server/modes/Replicate.cpp
     ../src/luminumbra_client/world/WorldgenOverride.cpp
     persistence/async_saved_world_catalog_test.cpp

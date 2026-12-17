@@ -245,6 +245,14 @@ public:
     void ClearResync() noexcept {
         resync_requested_ = false;
     }
+    // Offline continuation preserves admitted commands in intended-tick order.
+    // Transport receipts, retries and resync requests are connection-local.
+    [[nodiscard]] const auto& pending_commands() const noexcept {
+        return commands_;
+    }
+    [[nodiscard]] VerbSupport verb_support() const noexcept {
+        return support_;
+    }
     [[nodiscard]] std::size_t buffered_commands() const noexcept {
         return commands_.size();
     }
