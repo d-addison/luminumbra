@@ -803,6 +803,21 @@ class ShaderLinkTests(unittest.TestCase):
             for unit in program.units:
                 self.assertTrue(any(unit is compiled for compiled in units))
 
+    def test_native_link_smoke_expects_every_offline_program(self):
+        """RenderSmokeTest.ShaderProgramManifestVariantsLink pins the same program count.
+
+        A new manifest variant once updated this suite but not the native pin, so the
+        drift only showed in the Linux GCC shard after a full build.
+        """
+        _, programs, registry = self.repository_programs()
+        start = registry.index("TEST(RenderSmokeTest, ShaderProgramManifestVariantsLink)")
+        end = registry.find("\nTEST(", start + 1)
+        pins = re.findall(r"EXPECT_EQ\(linked,\s*(\d+)u\);", registry[start:end if end > 0 else None])
+        self.assertEqual(len(pins), 1, "expected one linked-program pin in the native smoke test")
+        self.assertEqual(int(pins[0]), len(programs),
+                         "render_smoke_test.cpp ShaderProgramManifestVariantsLink pins a different "
+                         "program count than the shader manifest links offline")
+
     def test_combined_ladder_selects_ladder_vertex(self):
         """GBufferDiagnosticCapture::variant builds every stage with IDs then ladder."""
         _, programs, _ = self.repository_programs()
