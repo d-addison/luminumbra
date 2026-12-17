@@ -87,6 +87,9 @@ set(COMMON_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/body/BodyAim.cpp
     ${CMAKE_CURRENT_LIST_DIR}/game/BodyItemProfile.cpp
     ${CMAKE_CURRENT_LIST_DIR}/body/AimAssist.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/body/MeleeClock.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/body/RoleContacts.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/game/BodyEffects.cpp
 
     # Read-only content overlays
     ${CMAKE_CURRENT_LIST_DIR}/vfs/ContentVfs.cpp

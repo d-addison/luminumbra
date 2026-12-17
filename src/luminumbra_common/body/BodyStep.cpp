@@ -77,6 +77,7 @@ struct Work {
         return decision.travel_shapes ? *decision.travel_shapes : entry.shapes;
     }
     std::vector<SweepHit> contacts;
+    std::vector<BodyImpulse> pending;
     std::uint64_t pose_begin = 0;
     std::uint64_t pose_end = 0;
 };
@@ -325,6 +326,16 @@ BodyStepResult StepBodies(BodyRegistry& registry, std::uint64_t tick, const Step
                 return refuse(RefusalReason::Pairs, fault, BodyKey{});
             }
         }
+        if (hooks.contacts) {
+            std::vector<ContactBody> roster;
+            roster.reserve(work.size());
+            for (auto& item : work)
+                roster.push_back(
+                    {item.begin, item.proposed, item.decision.stamina_cost, item.pending});
+            BodyKey owner;
+            if (auto fault = hooks.contacts(roster, owner); fault != SweepFault::None)
+                return refuse(RefusalReason::Pairs, fault, owner);
+        }
         for (const Work& item : work) {
             visit(StepStage::Contacts, item.key);
         }
@@ -354,6 +365,7 @@ BodyStepResult StepBodies(BodyRegistry& registry, std::uint64_t tick, const Step
             entry.shapes = item.end_shapes;
         std::erase_if(entry.pending,
                       [tick](const BodyImpulse& impulse) { return impulse.tick < tick; });
+        entry.pending.insert(entry.pending.end(), item.pending.begin(), item.pending.end());
     }
     const auto mass = [&](const BodyKey& key) -> std::int64_t {
         return std::lower_bound(work.begin(),

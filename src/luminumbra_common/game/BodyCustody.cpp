@@ -178,6 +178,12 @@ struct Transaction {
                     if (verdict.decision != EdgeDecision::Start)
                         return verdict;
                 }
+                if (in.actions && in.actions->legal) {
+                    const auto decision = in.actions->legal(
+                        c.trace.owner, c.hands, c.item ? &c.grip : nullptr, query);
+                    if (decision)
+                        return *decision;
+                }
                 return Legal(entry, c, query.queued.edge);
             };
         }
@@ -311,7 +317,9 @@ struct Transaction {
             if (auto f = in.handling(input, c.item, modules); f != SweepFault::None)
                 return f;
         }
-        const auto fault = modules.Decide(input, state, decision);
+        const auto fault = in.actions && in.actions->decide
+                               ? in.actions->decide(modules, input, state, decision)
+                               : modules.Decide(input, state, decision);
         c.trace.mass_g = decision.mass_g;
         return fault;
     }
@@ -417,7 +425,10 @@ struct Transaction {
                        const CandidateSet& candidates,
                        WorkBudget& budget) {
         auto& c = Owner(input.key);
-        const auto motion = Modules(c).Posture(input, state, shapes, candidates, budget);
+        const auto motion =
+            in.actions && in.actions->posture
+                ? in.actions->posture(Modules(c), input, state, shapes, candidates, budget)
+                : Modules(c).Posture(input, state, shapes, candidates, budget);
         if (motion != SweepFault::None)
             return motion;
         if (c.item) {
@@ -464,6 +475,12 @@ struct Transaction {
                 f != SweepFault::None)
                 return f;
         }
+        if (in.actions && in.actions->pose)
+            in.actions->pose(state.key,
+                             c.item,
+                             c.grip,
+                             Offset(in.stances, shapes, c.item ? c.grip.solids.count : 0),
+                             c.trace);
         return BodyHands::Write(in.profile, c.hands, state) ? SweepFault::None
                                                             : SweepFault::BadShape;
     }
@@ -525,6 +542,8 @@ BodyStepResult StepCarriers(BodyRegistry& registry,
     hooks.attachments = [&](BodyState& state, SweepShapeSet& shapes) {
         return tx.Attachments(state, shapes);
     };
+    if (inputs.actions)
+        hooks.contacts = inputs.actions->contacts;
     hooks.settle = [&](const BodyKey& key, const BodyState& state) {
         std::vector<std::uint8_t> bytes;
         return EncodeState(state, bytes).ok() &&
