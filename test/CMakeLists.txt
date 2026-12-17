@@ -2442,11 +2442,13 @@ add_executable(client_policy_test
     client/client_policy_test.cpp
 )
 target_include_directories(client_policy_test PRIVATE
-../src/luminumbra_client
+    ../src
+    ../src/luminumbra_client
 )
 target_link_libraries(client_policy_test PRIVATE
     gtest_main
     glm::glm
+    luminumbra_common
 )
 
 # Real key callback + ownership router + developer console + PlayerController: a one-shot

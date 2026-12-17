@@ -38,6 +38,60 @@
 
 namespace FoliageTest {
 
+TEST_F(FoliageRebuildTest, AdjacentColumnsShareDensityInTheBorderStrips) {
+    // Sample the same biome transition on flat, wet ground, without fade or
+    // pool saturation. Compare the nearest metre with the remote sparse edge.
+    std::size_t cpu_count = 0;
+    for (bool gpu : {false, true}) {
+        SCOPED_TRACE(gpu);
+        ScopedPass scoped;
+        auto& pass = scoped.pass();
+        ASSERT_NO_FATAL_FAILURE(Initialize(pass, gpu));
+        pass.set_density_scale(1);
+        auto chunks = SupportedChunks(2);
+        const auto place = [&](float low) {
+            for (auto& chunk : chunks) {
+                chunk.sample_density(
+                    [low](float x, float) { return x < kColumnExtent ? low : .6f; });
+            }
+            pass.rebuild_instances(
+                chunks,
+                +[](void*, float, float) { return FoliagePass::SurfaceSample{10, 0, 1, true}; },
+                nullptr,
+                kCamera,
+                FoliagePass::Preparation::Complete);
+            return Records(pass, gpu);
+        };
+        const auto blades = place(.05f);
+        ASSERT_EQ(pass.gpu_scatter_active(), gpu);
+        if (gpu) {
+            EXPECT_EQ(blades.size(), cpu_count);
+        } else {
+            cpu_count = blades.size();
+        }
+        int sparse = 0, left = 0, right = 0;
+        for (const auto& blade : blades) {
+            const float x = blade.pos[0];
+            sparse += x < 1;
+            left += x >= kColumnExtent - 1 && x < kColumnExtent;
+            right += x >= kColumnExtent && x < kColumnExtent + 1;
+        }
+        ASSERT_GT(right, 200);
+        EXPECT_NEAR(left, right, .25 * right);
+        EXPECT_LT(sparse, .1 * right);
+        RecordProperty(gpu ? "gpu_left" : "cpu_left", left);
+        RecordProperty(gpu ? "gpu_right" : "cpu_right", right);
+        // Only the low corners change. The maximum is unchanged, but neither
+        // the record cache nor the surface slots can reuse the old field.
+        const auto denser = place(.45f);
+        EXPECT_GT(denser.size(), blades.size());
+        EXPECT_GT(std::count_if(denser.begin(),
+                                denser.end(),
+                                [](const auto& blade) { return blade.pos[0] < 1; }),
+                  150);
+    }
+}
+
 TEST_F(FoliageRebuildTest, CpuCountersDescribeInitialReusedAndCameraRebuilds) {
     using namespace Luminumbra::TestSupport;
     ScopedPass scoped;

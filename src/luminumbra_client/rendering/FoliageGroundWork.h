@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -23,7 +24,35 @@ struct FoliageScatterInput {
     glm::vec3 origin{0.0f};
     float extent_m = 32.0f;
     u8 biome_id = 255;
+    // Uniform density, or an upper bound for candidate enumeration. Only
+    // transition columns need interpolation. The immutable corner samples
+    // travel with the worker request, without any world access on the worker.
     float density = 0.0f;
+    std::optional<glm::vec4> density_corners{};
+
+    template<class Sample>
+    void sample_density(Sample sample) {
+        const float x = origin.x + extent_m;
+        const float z = origin.z + extent_m;
+        const glm::vec4 corners{
+            sample(origin.x, origin.z), sample(x, origin.z), sample(origin.x, z), sample(x, z)};
+        density = std::max({corners.x, corners.y, corners.z, corners.w});
+        if (corners == glm::vec4(density))
+            density_corners.reset();
+        else
+            density_corners = corners;
+    }
+
+    float density_at(float x, float z) const {
+        if (!density_corners.has_value())
+            return density;
+        // Adjacent columns use the same two endpoints and the same blend
+        // along their common edge. Ease to zero slope across that edge.
+        const auto& c = *density_corners;
+        const float u = glm::smoothstep(0.f, extent_m, x - origin.x);
+        const float v = glm::smoothstep(0.f, extent_m, z - origin.z);
+        return std::lerp(std::lerp(c.x, c.y, u), std::lerp(c.z, c.w, u), v);
+    }
 };
 
 struct FoliageGroundSample {
@@ -82,7 +111,7 @@ struct FoliagePlacement {
     static constexpr std::uint32_t kCandidates = 8192;
     std::uint64_t basis;
     std::uint32_t count;
-    float density;
+    float density_scale;
     const GroundCover* cover;
     const CoverRow* row;
 
@@ -91,7 +120,7 @@ struct FoliagePlacement {
               chunk.chunk_xz.x, chunk.chunk_xz.y, chunk.biome_id, table ? table->seed : 0))
         , count(static_cast<std::uint32_t>(
               std::lround(std::clamp(chunk.density * scale, 0.0f, 1.0f) * kCandidates)))
-        , density(chunk.density * 2.4f * scale)
+        , density_scale(scale)
         , cover(table)
         , row(table ? &table->row(chunk.biome_id) : nullptr) {}
 
@@ -150,16 +179,25 @@ struct FoliagePlacement {
         const float x = chunk.origin.x + foliage_hash_unit(h0) * chunk.extent_m;
         const float z = chunk.origin.z + foliage_hash_unit(h1) * chunk.extent_m;
         const auto hit = query(x, z);
+        // Columns on a shared biome edge blend between their corner densities.
+        // `count` is bounded by the column maximum. The slot cutoff and the
+        // acceptance probability use the density at this anchor, so both
+        // columns agree along their common edge.
+        const float local = chunk.density_at(x, z);
         // Standalone support queries return raw terrain data without a palette.
         if (!cover)
             return {hit.height, hit.moisture, hit.slope, hit.valid ? 1.0f : 0.0f};
-        if (candidate >= count || !hit.valid || !std::isfinite(hit.height) || hit.height <= 0.4f ||
+        if (candidate >= count ||
+            static_cast<float>(candidate) + 0.5f >
+                std::clamp(local * density_scale, 0.0f, 1.0f) * static_cast<float>(kCandidates) ||
+            !hit.valid || !std::isfinite(hit.height) || hit.height <= 0.4f ||
             !(hit.slope >= 0 && hit.slope < 0.70f) || !(hit.moisture >= 0 && hit.moisture <= 1) ||
             row->keys.empty())
             return {};
         const auto h2 = foliage_splitmix64(h1 ^ 0x9E3779B97F4A7C15ull);
         const float head = 1.0f - hit.slope / 0.70f;
-        const float accept = density * (head * head) * (0.78f + 0.22f * hit.moisture);
+        const float accept =
+            local * 2.4f * density_scale * (head * head) * (0.78f + 0.22f * hit.moisture);
         if (foliage_hash_unit(h2) > accept)
             return {};
         const auto index = select(foliage_splitmix64(h2 ^ 0xBF58476D1CE4E5B9ull));

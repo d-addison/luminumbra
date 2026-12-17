@@ -242,6 +242,43 @@ TEST(GroundCoverTable, SyntheticVariationsDoNotChangeKeySharesOrDensity) {
     EXPECT_EQ(choices.size(), 18u);
 }
 
+TEST(GroundCoverTable, SharedBiomeEdgesBlendDensityAcrossAdjacentColumns) {
+    const auto atlas = Luminumbra::World::BiomeTable::Load(root / "data/common/atlas_biomes.json");
+    const auto table = GroundCover::Compile(Json::parse(Read(palette)), &atlas, 17, {});
+    const auto biome = atlas.biomes().front().id;
+    constexpr float extent = 16;
+    // One sparse and one dense side of a biome edge, sampled by both columns.
+    const auto column = [&](int x) {
+        Column tile{{x, 0}, {x * extent, 0, 0}, extent, biome, 0};
+        tile.sample_density([extent](float wx, float) { return wx < extent ? 0.05f : 0.6f; });
+        return tile;
+    };
+    const auto left = column(0), right = column(1);
+    ASSERT_TRUE(left.density_corners.has_value());
+    EXPECT_FALSE(right.density_corners.has_value()); // uniformly dense
+    const auto count = [&](const Column& tile, float lo, float hi) {
+        const FoliagePlacement placement(tile, &table, 1);
+        int accepted = 0;
+        for (std::uint32_t i = 0; i < placement.count; ++i) {
+            const auto sample = placement.sample(tile, i, [](float, float) {
+                return Luminumbra::Rendering::FoliageGroundSample{8, 0, 1, true};
+            });
+            if (sample.w > 0)
+                accepted += sample.x >= lo && sample.x < hi;
+        }
+        return accepted;
+    };
+    // The nearest metre on each side of the shared edge is nearly continuous.
+    const auto near_left = count(left, extent - 1, extent);
+    const auto near_right = count(right, extent, extent + 1);
+    ASSERT_GT(near_right, 100);
+    EXPECT_NEAR(near_left, near_right, 0.25 * near_right);
+    // The remote edge of the sparse column stays sparse, bounded by the same
+    // maximum that enumerates its candidate slots.
+    EXPECT_LT(count(left, 0, 1), 0.1 * near_right);
+    EXPECT_EQ(FoliagePlacement(left, &table, 1).count, FoliagePlacement(right, &table, 1).count);
+}
+
 TEST_F(GroundCoverTest, StaleWorkerCannotPublishTranslatedTriangles) {
     const auto tile = Tile(0, 0, 2, 0.60f);
     for (const bool gpu : {false, true}) {
