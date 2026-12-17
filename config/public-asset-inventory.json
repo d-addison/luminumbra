@@ -1303,6 +1303,13 @@
       "source": "Luminumbra documentation assets"
     },
     {
+      "bytes": 5865,
+      "license": "MIT",
+      "path": "docs/assets/prefab-runtime/20261217/verification.json",
+      "sha256": "d9c8d527de6d3f4d0b8931f058b876eed7db1d3b62dcb3633e85ca973617886d",
+      "source": "Luminumbra documentation assets"
+    },
+    {
       "bytes": 44771,
       "license": "MIT",
       "path": "docs/assets/screenshots/main-menu.png",
@@ -1608,6 +1615,13 @@
       "license": "MIT",
       "path": "test/fixtures/shaders/dual_compute.comp",
       "sha256": "30a4f3370b3711c3bad3aefa8276bc93ee40bb50517cd0c6685a78787ed094f6",
+      "source": "Luminumbra test fixtures"
+    },
+    {
+      "bytes": 705,
+      "license": "MIT",
+      "path": "test/fixtures/shaders/shader_block.frag",
+      "sha256": "4e0b160e8efae49658de6c39a0ddc7b41ee30532c396a1542a1efa551abb59f0",
       "source": "Luminumbra test fixtures"
     },
     {

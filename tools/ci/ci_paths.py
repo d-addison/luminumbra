@@ -332,6 +332,8 @@ PYTHON_SELF_CHECKS = {
     ),
     "tools/blender/test_validate_glb.py": ("tools/blender/test_validate_glb.py",),
     "tools/blender/test_validate_glb_kit.py": ("tools/blender/test_validate_glb_kit.py",),
+    "tools/blender/qualify_exports.py": ("tools/blender/test_qualify_exports.py",),
+    "tools/blender/test_qualify_exports.py": ("tools/blender/test_qualify_exports.py",),
     "tools/assets/physical_materials.py": ("tools/assets/test_physical_materials.py",),
     "tools/assets/test_physical_materials.py": ("tools/assets/test_physical_materials.py",),
     "tools/assets/asset_kit.py": ("tools/assets/test_asset_kit.py",),
