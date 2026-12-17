@@ -3874,6 +3874,9 @@ set_tests_properties(RegionalAdmissionReportContract PROPERTIES LABELS "simulati
 add_test(NAME FieldPageEvidenceContract
     COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/tools/perf/test_field_page_evidence.py")
 set_tests_properties(FieldPageEvidenceContract PROPERTIES LABELS "simulation;tools" TIMEOUT 5)
+add_test(NAME RegionPanelEvidenceContract
+    COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/tools/perf/test_region_panel_evidence.py")
+set_tests_properties(RegionPanelEvidenceContract PROPERTIES LABELS "simulation;tools" TIMEOUT 5)
 add_test(NAME ActiveRegionScaleReportContract
     COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/tools/perf/test_active_region_scale.py")
 set_tests_properties(ActiveRegionScaleReportContract PROPERTIES LABELS "simulation;tools" TIMEOUT 5)
