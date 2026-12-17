@@ -4003,7 +4003,7 @@ set_tests_properties(RecoveryQualificationRunnerContract PROPERTIES LABELS "pers
 # through the runner so an unconfigured gtest cannot report a vacuous pass.
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT LUMINUMBRA_ENABLE_ASAN)
     add_executable(recovery_qualification_worker persistence/recovery_qualification_worker.cpp)
-    target_link_libraries(recovery_qualification_worker PRIVATE gtest_main luminumbra_common)
+    target_link_libraries(recovery_qualification_worker PRIVATE gtest_main luminumbra_common ${CMAKE_DL_LIBS})
     luminumbra_configure_first_party_target(recovery_qualification_worker)
     add_test(NAME RecoveryQualificationWorker.Run
         COMMAND "${Python3_EXECUTABLE}" -I -B

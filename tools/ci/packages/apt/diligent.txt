@@ -8,6 +8,7 @@ libglu1-mesa-dev
 libwayland-dev
 libxkbcommon-dev
 mesa-vulkan-drivers
+mold
 ninja-build
 pkg-config
 python3-numpy
