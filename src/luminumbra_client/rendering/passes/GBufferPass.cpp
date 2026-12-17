@@ -2134,13 +2134,49 @@ void GBufferPass::geometry_pass_static_meshes(const RenderContext& ctx,
 }
 
 namespace {
-void SubmitSkin(BodyIndexRange range) {
-    const auto offset = static_cast<std::uintptr_t>(range.first) * sizeof(std::uint32_t);
-    AttributedGl::Submit(glDrawElements,
-                         GLenum{GL_TRIANGLES},
-                         static_cast<GLsizei>(range.count),
-                         GLenum{GL_UNSIGNED_INT},
-                         reinterpret_cast<const void*>(offset));
+// Shared by the colour and shadow skinned submissions: upload the joint
+// palette, submit every non-empty range from the mesh VAO, then unbind.
+// Only the colour pass can grow the storage, and replay never grows it.
+void SubmitSkinned(GLuint ssbo,
+                   std::size_t& capacity_bytes,
+                   const BodyDrawPlan& plan,
+                   GLuint vao,
+                   bool frozen_replay,
+                   GBufferDrawStats* stats) {
+    const std::size_t palette_bytes = plan.palette.size_bytes();
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, ssbo);
+    if (palette_bytes > capacity_bytes) {
+        if (frozen_replay)
+            throw std::logic_error("Replay cannot grow joint storage");
+        capacity_bytes = palette_bytes;
+        glBufferData(GL_SHADER_STORAGE_BUFFER,
+                     static_cast<GLsizeiptr>(palette_bytes),
+                     plan.palette.data(),
+                     GL_DYNAMIC_DRAW);
+    } else {
+        glBufferSubData(GL_SHADER_STORAGE_BUFFER,
+                        0,
+                        static_cast<GLsizeiptr>(palette_bytes),
+                        plan.palette.data());
+    }
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, ssbo);
+    glBindVertexArray(vao);
+    for (const auto range : plan.ranges) {
+        if (!range.count)
+            continue;
+        const auto offset = static_cast<std::uintptr_t>(range.first) * sizeof(std::uint32_t);
+        AttributedGl::Submit(glDrawElements,
+                             GLenum{GL_TRIANGLES},
+                             static_cast<GLsizei>(range.count),
+                             GLenum{GL_UNSIGNED_INT},
+                             reinterpret_cast<const void*>(offset));
+        if (stats) {
+            stats->skinned_draws++;
+            stats->skinned_indices += range.count;
+        }
+    }
+    glBindVertexArray(0);
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
 }
 } // namespace
 
@@ -2153,16 +2189,14 @@ void GBufferPass::draw_shadow_casters(const glm::mat4& light_space) {
     m_bodyShader->setMat4("u_lightSpaceMatrix", light_space);
     m_bodyShader->setMat4("u_model", m_bodyFrame->model);
     m_bodyShader->setInt("u_alphaTest", 0);
-    glBindBuffer(GL_SHADER_STORAGE_BUFFER, m_jointPaletteSSBO);
-    glBufferSubData(GL_SHADER_STORAGE_BUFFER,
-                    0,
-                    static_cast<GLsizeiptr>(plan.palette.size_bytes()),
-                    plan.palette.data());
-    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, m_jointPaletteSSBO);
-    glBindVertexArray(m_bodyCaster->vao);
-    SubmitSkin(plan.ranges.front());
-    glBindVertexArray(0);
-    glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
+    // prepare_shadow_casters admitted this caster outside replay with a
+    // palette that already fits, so the shared upload never grows here.
+    SubmitSkinned(m_jointPaletteSSBO,
+                  m_jointPaletteSSBOCapacityBytes,
+                  plan,
+                  m_bodyCaster->vao,
+                  false,
+                  nullptr);
 }
 
 void GBufferPass::geometry_pass_skinned_meshes(const RenderContext& ctx,
@@ -2303,25 +2337,6 @@ void GBufferPass::geometry_pass_skinned_meshes(const RenderContext& ctx,
         glUniform3f(
             draw_loc[kSkinnedAlbedoTint], mesh_info.tintR, mesh_info.tintG, mesh_info.tintB);
 
-        const std::size_t palette_bytes = plan.palette.size_bytes();
-        glBindBuffer(GL_SHADER_STORAGE_BUFFER, m_jointPaletteSSBO);
-        if (palette_bytes > m_jointPaletteSSBOCapacityBytes) {
-            if (ctx.frozen_replay)
-                throw std::logic_error("Replay cannot grow joint storage");
-            m_jointPaletteSSBOCapacityBytes = palette_bytes;
-            glBufferData(GL_SHADER_STORAGE_BUFFER,
-                         static_cast<GLsizeiptr>(palette_bytes),
-                         plan.palette.data(),
-                         GL_DYNAMIC_DRAW);
-        } else {
-            glBufferSubData(GL_SHADER_STORAGE_BUFFER,
-                            0,
-                            static_cast<GLsizeiptr>(palette_bytes),
-                            plan.palette.data());
-        }
-        glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, m_jointPaletteSSBO);
-
-        glBindVertexArray(mesh->vao);
         if (capture) {
             capture->write(*shader,
                            {.mesh_path = mesh_info.meshPath,
@@ -2334,16 +2349,13 @@ void GBufferPass::geometry_pass_skinned_meshes(const RenderContext& ctx,
                             .pass = DiagnosticPass::GBuffer,
                             .provenance = DiagnosticProvenance::Mesh});
         }
-        for (const auto range : plan.ranges) {
-            if (!range.count)
-                continue;
-            SubmitSkin(range);
-            stats.skinned_draws++;
-            stats.skinned_indices += range.count;
-        }
-        glBindVertexArray(0);
+        SubmitSkinned(m_jointPaletteSSBO,
+                      m_jointPaletteSSBOCapacityBytes,
+                      plan,
+                      mesh->vao,
+                      ctx.frozen_replay,
+                      &stats);
     }
-    glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
 }
 
 } // namespace Luminumbra::Rendering
