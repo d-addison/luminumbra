@@ -890,7 +890,7 @@ class ContainmentLinkClosureTests(unittest.TestCase):
             ("tools/blender/authoring/probes/tool_build/CMakeLists.txt", "asset_processor"),
             ("tools/blender/authoring/probes/tool_build/CMakeLists.txt", "animation_readback"),
             ("test/CMakeLists.txt", "game_assets_test"),
-            ("test/CMakeLists.txt", "morph_asset_test"),
+            ("test/CMakeLists.txt", "asset_import_test_support"),
             ("tools/prefab_runtime/CMakeLists.txt", "luminumbra_prefab_runtime"),
             ("tools/static_preview/CMakeLists.txt", "luminumbra_render_static"),
             ("src/luminumbra_common/CMakeLists.txt", "luminumbra_common"),
@@ -905,7 +905,7 @@ class ContainmentLinkClosureTests(unittest.TestCase):
             ("tools/blender/authoring/probes/tool_build/CMakeLists.txt", "asset_processor"),
             ("tools/blender/authoring/probes/tool_build/CMakeLists.txt", "animation_readback"),
             ("test/CMakeLists.txt", "game_assets_test"),
-            ("test/CMakeLists.txt", "morph_asset_test"),
+            ("test/CMakeLists.txt", "asset_import_test_support"),
             ("tools/prefab_runtime/CMakeLists.txt", "luminumbra_prefab_runtime"),
         ):
             with self.subTest(target=name, cmake=cmake):
