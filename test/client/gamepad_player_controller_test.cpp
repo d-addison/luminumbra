@@ -355,22 +355,22 @@ TEST_F(BodyIntentLedger, LegacyProjectionCoversStrafeSprintAndLook) {
     source.look = glm::vec2(1.0f, -0.5f);
     source.mode = MovementMode::Walking;
     const legacy::LegacyProjection projected = legacy::ProjectFrame(source);
-    EXPECT_EQ(projected.intent.axes[static_cast<std::size_t>(body::BodyAxis::Strafe)], 32767);
+    EXPECT_EQ(projected.intent.axes[static_cast<std::size_t>(body::BodyAxis::Strafe)], -32767);
     EXPECT_EQ(projected.intent.axes[static_cast<std::size_t>(body::BodyAxis::Forward)], 0);
     EXPECT_EQ(projected.intent.pace, 65535u);
     EXPECT_NE(projected.intent.held & body::kHeldSprint, 0u);
     // Full deflection for one 1/30 s tick turns the legacy camera 3 degrees (a 900 unit/s stick
     // rate scaled by the camera sensitivity), which is 768 in 1/256 degree units.
-    EXPECT_EQ(projected.intent.look_yaw, 768);
+    EXPECT_EQ(projected.intent.look_yaw, -768);
     EXPECT_EQ(projected.intent.look_pitch, -384);
 
-    // The legacy camera turns by the same amount through the same rate.
+    // Camera yaw increases to the right while body yaw decreases.
     const float yaw = camera->Yaw;
     GamepadFrame turn;
     turn.connected = true;
     turn.look_x = 1.0f;
     player->ApplyGamepadFrame(turn, legacy::kLegacyTickSeconds);
-    EXPECT_NEAR(camera->Yaw - yaw, static_cast<float>(projected.intent.look_yaw) / 256.0f, 1e-3f);
+    EXPECT_NEAR(camera->Yaw - yaw, -static_cast<float>(projected.intent.look_yaw) / 256.0f, 1e-3f);
 
     // The result is a valid body command on the wire.
     body::BodyIntentV1 wire = projected.intent;
