@@ -108,6 +108,8 @@ set(CLIENT_INTERNAL_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/GraphicsDevice.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/SceneDraw.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/TerrainPool.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/PlantDraw.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/DecalDraw.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/ImGuiBackend.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/InspectorImage.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/PreviewImage.cpp

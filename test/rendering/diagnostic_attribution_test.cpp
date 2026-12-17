@@ -144,46 +144,6 @@ std::uint64_t SourceHash(const std::string& source) {
     return value;
 }
 
-// Remove only the two capture branches; pin every original uniform, attachment
-// operation and draw argument in the remaining execute body byte for byte.
-std::string WithoutLaterSubmissionDiagnostics(std::string source) {
-    constexpr std::string_view branch = "if (auto* capture = GBufferDiagnosticCapture::Current())";
-    const auto setup = source.find("    Shader* draw_shader = m_shader.get();\n");
-    const auto attachment = Body(source, branch);
-    EXPECT_NE(setup, std::string::npos);
-    EXPECT_FALSE(attachment.empty());
-    if (setup == std::string::npos || attachment.empty()) {
-        return {};
-    }
-    const auto attachment_end = source.find(attachment) + attachment.size();
-    source.erase(setup, attachment_end + 2 - setup);
-    const auto submission = Body(source, branch);
-    EXPECT_FALSE(submission.empty());
-    if (submission.empty()) {
-        return {};
-    }
-    const auto submission_start = source.find("    " + std::string(branch));
-    const auto submission_end = source.find(submission) + submission.size();
-    source.erase(submission_start, submission_end + 1 - submission_start);
-    // Keep the shared projection source contract on the default-program branch.
-    constexpr std::string_view projection =
-        "    if (draw_shader != m_shader.get()) {\n"
-        "        draw_shader->setMat4(\"projection\", projection);\n"
-        "    } else {\n"
-        "        m_shader->setMat4(\"projection\", projection);\n"
-        "    }\n";
-    if (const auto position = source.find(projection); position != std::string::npos) {
-        source.replace(
-            position, projection.size(), "    m_shader->setMat4(\"projection\", projection);\n");
-    }
-    constexpr std::string_view draw = "draw_shader->";
-    for (auto position = source.find(draw); position != std::string::npos;
-         position = source.find(draw, position + 10)) {
-        source.replace(position, draw.size(), "m_shader->");
-    }
-    return source;
-}
-
 // Capture-off execution keeps the complete original call sequence and arguments.
 // Ignore formatting only, so running the formatter cannot change the baseline.
 std::string WithoutWhitespace(std::string source) {
@@ -3497,25 +3457,28 @@ TEST_F(DiagnosticAttributionGl, NestedLadderSubmissionRestoresTheOuterPreparedCo
 TEST(DiagnosticAttribution, PlantBatchWritesItsUploadedIdentityAtTheOriginalSubmission) {
     const auto source = Read("src/luminumbra_client/rendering/passes/PlantProcgenPass.cpp");
     const auto draw = Body(source, "void PlantProcgenPass::execute(");
-    Contains(draw, "if (!m_enabled || !m_has_geometry || m_index_count == 0)");
-    Contains(draw, "if (!m_shader || !m_shader->IsValid() || m_vao == 0)");
-    Contains(draw, "glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &framebuffer)");
-    Contains(draw, "GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME");
-    Contains(draw, "target.position_texture = static_cast<GLuint>(position_texture)");
-    Contains(draw, "diagnostic_attachment.emplace(target,");
+    Contains(draw, "if (!m_enabled || index_count() == 0)");
+    Contains(draw, "if (!m_shader || !m_shader->IsValid())");
+    const auto setup =
+        Body(Read("src/luminumbra_client/rendering/rhi/gl/PlantDraw.cpp"), "PlantDraw::prepare(");
+    Contains(setup, "Gl::Resources::inherited_target(registry, ctx.registry)");
+    Contains(setup, "GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME");
+    Contains(setup, "buffer.position_texture = static_cast<GLuint>(position)");
+    Contains(setup, "diagnostic_attachment.emplace(buffer,");
+    Contains(setup, "IndexedRange{count_}");
     Contains(draw, "draw_shader = capture->variant(draw_shader, false)");
     Contains(draw, "if (draw_shader != m_shader.get())");
     Contains(draw, "draw_shader->setMat4(\"projection\", projection)");
     Contains(draw, "m_shader->setMat4(\"projection\", projection)");
-    Contains(draw, "std::to_string(m_signature)");
-    Contains(draw, "std::to_string(m_index_count)");
+    Contains(draw, "std::to_string(signature())");
+    Contains(draw, "std::to_string(index_count())");
     Contains(draw, ".shader_variant = \"plant_procgen\"");
     Contains(draw, ".pass = DiagnosticPass::GBuffer");
     Contains(draw, ".provenance = DiagnosticProvenance::Mesh");
     Contains(draw, ".generated_mesh = mesh_key");
-    EXPECT_LT(draw.find("capture->write("), draw.find("Submit(glDrawElements,"));
-    EXPECT_EQ(Count(draw, "Submit(glDrawElements,"), 1u);
-    EXPECT_EQ(SourceHash(WithoutLaterSubmissionDiagnostics(draw)), 0x17bde0693dc08760ull);
+    EXPECT_LT(draw.find("capture->write("), draw.find("draw_scene(*draw)"));
+    EXPECT_EQ(Count(draw, "draw_scene(*draw)"), 1u);
+    EXPECT_EQ(SourceHash(WithoutWhitespace(draw)), 0xf2dfb2dd852d2f41ull);
     EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(Read("res/shaders/plant_procgen.frag"))),
               0x4a332ea36f4fc1f5ull);
     Contains(Read("res/shaders/plant_procgen.frag"),
@@ -3525,17 +3488,19 @@ TEST(DiagnosticAttribution, PlantBatchWritesItsUploadedIdentityAtTheOriginalSubm
 TEST(DiagnosticAttribution, ScentDecalAttributesOnlyContributingFragmentsSeparately) {
     const auto draw = Body(Read("src/luminumbra_client/rendering/passes/GroundDecalPass.cpp"),
                            "void GroundDecalPass::execute(");
-    Contains(draw,
-             "!m_active || !m_shader || !m_shader->IsValid() || m_vao == 0 || m_scent_tex == 0");
-    Contains(draw, "diagnostic_attachment.emplace(static_cast<GLuint>(framebuffer),");
-    Contains(draw, "ctx.gbuffer_position.id");
+    Contains(draw, "!active() || !m_shader || !m_shader->IsValid()");
+    const auto setup =
+        Body(Read("src/luminumbra_client/rendering/rhi/gl/DecalDraw.cpp"), "DecalDraw::prepare(");
+    Contains(setup, "diagnostic_attachment.emplace(Gl::Resources::name(registry, target),");
+    Contains(setup, "Gl::Resources::name(registry, inputs.position)");
+    Contains(setup, "ArrayRange{3}");
     Contains(draw, "draw_shader = capture->variant(draw_shader, false)");
     Contains(draw, ".shader_variant = \"scent_decal\"");
     Contains(draw, ".pass = DiagnosticPass::Forward");
     Contains(draw, ".generated_mesh = \"scent-decal/fullscreen-triangle\"");
-    EXPECT_LT(draw.find("capture->write_current("), draw.find("Submit(glDrawArrays,"));
-    EXPECT_EQ(Count(draw, "Submit(glDrawArrays,"), 1u);
-    EXPECT_EQ(SourceHash(WithoutLaterSubmissionDiagnostics(draw)), 0x46646c0093fc3f8aull);
+    EXPECT_LT(draw.find("capture->write_current("), draw.find("draw_scene(*draw)"));
+    EXPECT_EQ(Count(draw, "draw_scene(*draw)"), 1u);
+    EXPECT_EQ(SourceHash(WithoutWhitespace(draw)), 0x89f53aa5090b2348ull);
     const auto shader = Read("res/shaders/scent_decal.frag");
     EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(shader, 6)), 0xa4287f15e67f0f16ull);
     EXPECT_EQ(Count(shader, "discard;"), 4u);

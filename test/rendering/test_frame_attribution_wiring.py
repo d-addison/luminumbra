@@ -6821,55 +6821,58 @@ class LaterDiagnosticSubmissionWiring(unittest.TestCase):
             self.assertIn("gDiagnosticIds = u_diagnosticIds;", source)
 
     def test_disabled_submissions_preserve_original_uniforms_and_draw_arguments(self):
-        branch = "if (auto* capture = GBufferDiagnosticCapture::Current())"
-        for name, expected in (("PlantProcgenPass", 0x17bde0693dc08760),
-                               ("GroundDecalPass", 0x46646c0093fc3f8a)):
+        # Pin the entire immediate writer, including both diagnostic and ordinary paths.
+        for name, expected in (("PlantProcgenPass", 0xf2dfb2dd852d2f41),
+                               ("GroundDecalPass", 0x89f53aa5090b2348)):
             source = read(CLIENT / f"rendering/passes/{name}.cpp")
             draw = "{" + block(source, f"void {name}::execute(") + "}"
-            for stage in range(2):
-                inner = block(draw, branch)
-                begin = (draw.index("    Shader* draw_shader = m_shader.get();")
-                         if stage == 0 else draw.index("    " + branch))
-                end = draw.index(inner, draw.index(branch)) + len(inner) + (3 if stage == 0 else 2)
-                draw = draw[:begin] + draw[end:]
-            draw = re.sub(r'    if \(draw_shader != m_shader.get\(\)\) \{\n.*?\n    \}\n',
-                          '    m_shader->setMat4("projection", projection);\n', draw, flags=re.S)
-            draw = draw.replace("draw_shader->", "m_shader->")
             digest = 14695981039346656037
-            for byte in draw.encode():
+            for byte in re.sub(r"\s+", "", draw).encode():
                 digest = ((digest ^ byte) * 1099511628211) & ((1 << 64) - 1)
             self.assertEqual(digest, expected)
+            self.assertLess(draw.index("m_draw.prepare("), draw.index("capture->variant("))
+            self.assertIn("draw->program = draw_shader->handle()", draw)
+            self.assertLess(draw.index("Rhi::ParameterWriter(write)"), draw.index("draw_scene(*draw)"))
+        scene = read(CLIENT / "rendering/rhi/gl/SceneDraw.cpp")
+        encode = block(scene, "bool Gl::draw_scene(")
+        self.assertLess(encode.index("d.write(d.program)"), encode.index("issue(primitives"))
+        for kind, call in (("Indexed", "glDrawElements"), ("Array", "glDrawArrays")):
+            issue = block(scene, f"void issue(GLenum mode, {kind}Range range, bool stage)")
+            self.assertEqual(len(re.findall(r"AttributedGl::Submit\(\s*" + call + ",", issue)), 1)
 
     def test_plant_attributes_one_original_uploaded_batch(self):
         draw = block(read(CLIENT / "rendering/passes/PlantProcgenPass.cpp"),
                      "void PlantProcgenPass::execute(")
-        for early in ("if (!m_enabled || !m_has_geometry || m_index_count == 0)",
-                      "if (!m_shader || !m_shader->IsValid() || m_vao == 0)"):
+        for early in ("if (!m_enabled || index_count() == 0)",
+                      "if (!m_shader || !m_shader->IsValid())"):
             self.assertLess(draw.index(early), draw.index("GBufferDiagnosticAttachment"))
             self.assertIn("return;", block(draw, early))
-        setup = block(draw, "if (auto* capture = GBufferDiagnosticCapture::Current())")
-        for text in ("GL_DRAW_FRAMEBUFFER_BINDING", "GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME",
-                     "target.position_texture = static_cast<GLuint>(position_texture)",
-                     "diagnostic_attachment.emplace(target,", "capture->variant(draw_shader, false)"):
+        setup = block(read(CLIENT / "rendering/rhi/gl/PlantDraw.cpp"), "PlantDraw::prepare(")
+        for text in ("Gl::Resources::inherited_target(", "GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME",
+                     "buffer.position_texture = static_cast<GLuint>(position)",
+                     "diagnostic_attachment.emplace(buffer,", "IndexedRange{count_}"):
             self.assertIn(text, setup)
+        self.assertIn("capture->variant(draw_shader, false)", draw)
         identity = draw[draw.index("const std::string mesh_key"):]
-        for text in ("std::to_string(m_signature)", "std::to_string(m_index_count)",
+        for text in ("std::to_string(signature())", "std::to_string(index_count())",
                      '.shader_variant = "plant_procgen"', ".pass = DiagnosticPass::GBuffer",
                      ".generated_mesh = mesh_key"):
             self.assertIn(text, identity)
-        self.assertLess(identity.index("capture->write("), identity.index("Submit(glDrawElements,"))
-        self.assertEqual(draw.count("Submit(glDrawElements,"), 1)
+        self.assertLess(identity.index("capture->write("), identity.index("draw_scene(*draw)"))
+        self.assertEqual(draw.count("draw_scene(*draw)"), 1)
 
     def test_decal_uses_forward_storage_and_discards_noncontributors(self):
         draw = block(read(CLIENT / "rendering/passes/GroundDecalPass.cpp"),
                      "void GroundDecalPass::execute(")
-        self.assertIn("diagnostic_attachment.emplace(static_cast<GLuint>(framebuffer),", draw)
-        self.assertIn("ctx.gbuffer_position.id", draw)
+        setup = block(read(CLIENT / "rendering/rhi/gl/DecalDraw.cpp"), "DecalDraw::prepare(")
+        self.assertIn("diagnostic_attachment.emplace(Gl::Resources::name(registry, target),", setup)
+        self.assertIn("Gl::Resources::name(registry, inputs.position)", setup)
+        self.assertIn("ArrayRange{3}", setup)
         self.assertIn('capture->variant(draw_shader, false)', draw)
         self.assertIn(".pass = DiagnosticPass::Forward", draw)
         self.assertIn('.generated_mesh = "scent-decal/fullscreen-triangle"', draw)
-        self.assertLess(draw.index("capture->write_current("), draw.index("Submit(glDrawArrays,"))
-        self.assertEqual(draw.count("Submit(glDrawArrays,"), 1)
+        self.assertLess(draw.index("capture->write_current("), draw.index("draw_scene(*draw)"))
+        self.assertEqual(draw.count("draw_scene(*draw)"), 1)
         shader = read(ROOT / "res/shaders/scent_decal.frag")
         guarded = re.findall(r"#ifdef LUMIN_DIAG_IDS\n(.*?)#else\n", shader, re.S)
         self.assertEqual(len(guarded), 4)

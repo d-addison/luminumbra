@@ -5,6 +5,10 @@
 #include "LegacyResources.h"
 #include "ResourceTable.h"
 
+namespace Luminumbra::Rendering::Rhi {
+class SceneGeometry;
+}
+
 namespace Luminumbra::Rendering::Rhi::Gl {
 
 struct TextureBinding {
@@ -12,6 +16,7 @@ struct TextureBinding {
     u32 target = 0;
     unsigned unit = 0;
 };
+bool validate_stage(const SceneDraw&);
 bool draw_scene(const SceneDraw&, std::span<const TextureBinding>);
 
 struct MeshNames {
@@ -22,8 +27,12 @@ struct MeshNames {
 // Imports are borrowed. Release them before the external owner recycles a name.
 class Resources {
 public:
+    static TargetHandle inherited_target(RenderResourceRegistry&,
+                                         const RenderResourceRegistry* pipeline);
     // Read-only aliases until the final G-buffer migration.
     static MeshNames mesh_names(GeometryHandle handle);
+    // Borrow an already validated upload until its owner replaces the contents.
+    static SceneGeometry borrow_indexed(u32 vao, u32 vertices, u32 indices);
 
     // A UI owner can retain many simultaneous, unnamed instances of the
     // same resource. Each borrow has its own lifetime, including on resize.
