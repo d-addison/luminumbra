@@ -461,7 +461,9 @@ TEST(DiagnosticAttribution, StaticInstancesSubmitOnceEachWithTheResolvedLod) {
     Contains(skinned, "Rhi::ParameterWriter(identity)");
     const auto draw = Body(Read(kGBufferAdapter), "bool Gl::draw_skinned(");
     Before(draw, "glBindVertexArray(", "draw.identity(");
-    Before(draw, "draw.identity(", "AttributedGl::Submit(glDrawElements,");
+    Before(draw, "draw.identity(", "submit_ranges(draw.ranges, draw.indices);");
+    Contains(Body(Read(kGBufferAdapter), "void submit_ranges("),
+             "AttributedGl::Submit(glDrawElements,");
 }
 
 TEST(DiagnosticAttribution, BothLegacyFarWritersCarryTheActualTierAndOwner) {
