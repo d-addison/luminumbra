@@ -102,10 +102,12 @@ Glass is core glTF `alphaMode: BLEND` on a material named `glass` or
 Core `emissiveFactor` (three finite numbers in [0, 1]) and `emissiveTexture` are
 admitted. Intensity above 1 cannot be expressed in core glTF, so it travels as
 `materials[i].extras.luminumbra_emission = {"intensity": n}` with `n` in [0, 8].
-This is the same range as the planned `luminumbra.emission.v1` in
-[world content layers](plans/world-content-layers.md), which will carry it by part
-and material. An intensity needs a non-zero factor or a texture to scale, and an
-unknown `luminumbra_*` extras key is refused.
+The prefab compiler pins the `luminumbra.emission.v1` intensity to the material
+in the immutable generation. The renderer multiplies the linear RGB factor by
+the sampled emission mask and the intensity. A positive intensity needs a nonzero
+factor or a texture. A texture alone uses a white multiplier. Core emission
+without this companion keeps its glTF factor and a unit multiplier.
+Unknown `luminumbra_*` extras keys are refused by the kit validator.
 
 ### Static morph targets
 
@@ -119,18 +121,14 @@ refuse morph targets.
 
 ## What the renderer draws today {#prop-kit-renderer-status}
 
-Admission is not rendering. As of this contract:
-
-- The world content kit loader has no renderer consumer yet; only its tests call it.
-- Alpha-blended meshes are not drawn. The weighted blended OIT glass pipeline
-  (`glass_oit` shaders, `GlassOitPass`, `OitModel.h`) only draws `GlassPaneItem`
-  quads. The compiled static prefab path (`StaticScene`, `StaticDrawPass`) accepts
-  only OPAQUE and MASK and refuses BLEND outright, and `asset_processor` ignores
-  `alphaMode` for the `.lmesh` path. A `glass` kit prop therefore renders opaque or
-  not at all until a renderer slice routes blended kit meshes through the OIT pass.
-  The engine does not substitute an opaque or masked stand-in.
-- Emission is partly drawn. The static prefab path uploads `emissiveFactor` in
-  [0, 1]; the `.lmesh` path reads only the base colour texture. Intensity above 1
-  needs the emission route described in the world content layers plan.
+- Compiled static prefabs draw OPAQUE and MASK surfaces in the G-buffer. BLEND
+  meshes keep their original indices, winding and texture coordinates in the
+  same weighted OIT accumulation and resolve as glass panes. The base color
+  tints the opaque scene and its alpha multiplies sampled texture coverage.
+- Authored emission reaches lighting through the authored surface buffer for
+  opaque and masked materials. Glass adds emission before OIT weighting.
+  The standalone `asset_processor` also records the alpha mode, emissive RGB
+  and intensity in material-bearing static `.lmesh` files.
+- The world content kit loader has no renderer consumer yet.
 - Morph targets are compiled by `asset_processor` into `.lmorph` and evaluated on
   the CPU, but no kit part is wired to that path yet.

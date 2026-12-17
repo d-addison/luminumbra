@@ -382,6 +382,70 @@ TEST_F(StaticPreviewRender, TrueSamplerWrapChangesSamplingWithoutChangingRawGeom
     EXPECT_EQ(clamp.uploaded_meshes, 0u);
     EXPECT_EQ(clamp.uploaded_textures, 0u);
 }
+TEST_F(StaticPreviewRender, KitGlassTintsVisibleBackgroundWithoutWritingDepth) {
+    const auto view = OrthographicView();
+    const auto scene = Scene();
+    const auto background = renderer->Render(view, scene);
+    const auto glass = Material();
+    glass->alpha_mode = StaticAlphaMode::Blend;
+    glass->base_color = {0, 1, 1, .5};
+    glass->textures[0].texture = Texture("glass", {255, 255, 255, 128}, StaticEncoding::Srgb);
+    auto blended = std::make_shared<StaticDrawSnapshot>(*scene);
+    auto front = scene->draws.front();
+    front.material = glass;
+    front.key.node_id = "glass";
+    front.model[14] = 1;
+    blended->draws.push_back(front);
+    const auto tinted = renderer->Render(view, blended);
+    EXPECT_EQ(tinted.depth32f, background.depth32f);
+    EXPECT_EQ(tinted.coverage8, background.coverage8);
+    EXPECT_EQ(tinted.draw_count, 2u);
+    EXPECT_EQ(tinted.index_count, 12u);
+    constexpr size_t center = 4 * (60 * 160 + 80);
+    ASSERT_GT(background.rgba8[center], 40);
+    // The sampled alpha multiplies the factor, so about 75% of the red survives.
+    EXPECT_NEAR(tinted.rgba8[center], .75 * background.rgba8[center], 3);
+    EXPECT_NEAR(tinted.rgba8[center + 1], background.rgba8[center + 1], 3);
+    // Half the quad is absent. Converting the authored indices to a pane
+    // would incorrectly tint the upper-left sample too.
+    auto triangle = Quad();
+    triangle->identity = "glass-triangle";
+    triangle->indices = {0, 1, 2};
+    auto partial = std::make_shared<StaticDrawSnapshot>(*blended);
+    partial->draws.back().mesh = triangle;
+    const auto cut = renderer->Render(view, partial);
+    EXPECT_EQ(cut.index_count, 9u);
+    constexpr size_t outside = 4 * (70 * 160 + 70);
+    constexpr size_t inside = 4 * (50 * 160 + 90);
+    EXPECT_EQ(cut.rgba8[outside], background.rgba8[outside]);
+    EXPECT_EQ(cut.rgba8[inside], tinted.rgba8[inside]);
+    auto luminous = std::make_shared<StaticMaterial>(*glass);
+    luminous->emissive = {.125, 0, 0};
+    luminous->emission_intensity = 4;
+    auto lamp = std::make_shared<StaticDrawSnapshot>(*partial);
+    lamp->draws.back().material = luminous;
+    const auto glow = renderer->Render(view, lamp);
+    EXPECT_NEAR(glow.rgba8[inside] - cut.rgba8[inside], 32, 2);
+    EXPECT_EQ(glow.rgba8[outside], cut.rgba8[outside]);
+    EXPECT_EQ(glow.depth32f, background.depth32f);
+    auto hidden = std::make_shared<StaticDrawSnapshot>(*blended);
+    hidden->draws.back().model[14] = -1;
+    EXPECT_EQ(renderer->Render(view, hidden).rgba8, background.rgba8);
+    auto second = Material();
+    second->alpha_mode = glass->alpha_mode;
+    second->base_color = {1, 0, 1, .5};
+    auto layers = std::make_shared<StaticDrawSnapshot>(*blended);
+    front.material = second;
+    front.key.node_id = "other";
+    front.model[14] = .5;
+    layers->draws.push_back(front);
+    const auto both = renderer->Render(view, layers);
+    EXPECT_LT(both.rgba8[center + 1], tinted.rgba8[center + 1]);
+    auto reversed = std::make_shared<StaticDrawSnapshot>(*layers);
+    std::reverse(reversed->draws.begin(), reversed->draws.end());
+    EXPECT_EQ(renderer->Render(view, reversed).rgba8, both.rgba8);
+    EXPECT_EQ(renderer->Render(view, scene).rgba8, background.rgba8);
+}
 TEST_F(StaticPreviewRender, MaskUsesNumericCutoffAndOpaqueIgnoresTextureAlpha) {
     auto material = Material();
     material->alpha_mode = StaticAlphaMode::Mask;
@@ -465,6 +529,14 @@ TEST_F(StaticPreviewRender, AuthoredRgbEmissionAndMaterialOcclusionReachProducti
     const auto glow = renderer->Render(View(), changed);
     EXPECT_GT(Sum(glow, 0), Sum(dark, 0));
     EXPECT_EQ(glow.depth32f, dark.depth32f);
+    auto brighter = std::make_shared<StaticMaterial>(*emission);
+    brighter->emission_intensity = 3;
+    const auto lamp = renderer->Render(View(), Scene(brighter));
+    EXPECT_GT(Sum(lamp, 0), Sum(glow, 0));
+    EXPECT_EQ(Sum(lamp, 1), Sum(glow, 1));
+    auto invalid = std::make_shared<StaticMaterial>(*brighter);
+    invalid->emission_intensity = 9;
+    EXPECT_THROW(renderer->Render(View(), Scene(invalid)), std::invalid_argument);
     auto ao = Material();
     ao->textures[3].texture = Texture("ao", {0, 0, 0, 255});
     changed = std::make_shared<StaticDrawSnapshot>(*scene);
