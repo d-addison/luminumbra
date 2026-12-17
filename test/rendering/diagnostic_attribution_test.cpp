@@ -3804,12 +3804,12 @@ TEST(DiagnosticAttribution, GlassAttributesEachPaneBeforeOitResolveWithoutReplac
     Contains(entry, "PaneCoverageRefusal pane_coverage;");
     Before(entry, "graphics().draw_glass(", "pane_coverage.disarm();");
     Contains(Body(source, "class PaneCoverageRefusal"), "\"glass_accumulation_unavailable\"");
-    EXPECT_EQ(SourceHash(WithoutWhitespace(entry + draw)), 0x66a517b94a31ae5ull);
-    EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(shader)), 0x65ad88713c0671a3ull);
+    EXPECT_EQ(SourceHash(WithoutWhitespace(entry + draw)), 0xd5ecb214438af6d3ull);
+    EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(shader)), 0x93aed9d554a85485ull);
     const auto resolve = Body(source, "void GlassOitPass::execute_resolve(") +
                          Body(adapter, "bool Gl::resolve_glass(");
     EXPECT_EQ(resolve.find("Diagnostic"), std::string::npos);
-    EXPECT_EQ(SourceHash(WithoutWhitespace(resolve)), 0xe50f540ce1c22518ull);
+    EXPECT_EQ(SourceHash(WithoutWhitespace(resolve)), 0x614fe76a828d9778ull);
 }
 
 namespace {

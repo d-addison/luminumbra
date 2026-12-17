@@ -17,6 +17,7 @@ layout (location = 6) out uvec4 gDiagnosticIds;
 uniform uvec4 u_diagnosticIds;
 #endif
 
+in vec2 vUv;
 in vec3 vWorldPos;
 in vec3 vWorldNormal;
 in float vViewDepth;
@@ -24,6 +25,12 @@ in float vViewDepth;
 uniform sampler2D u_opaqueScene; // lighting.opaque_color (the pre-water snapshot)
 uniform vec2 u_screenSize;
 uniform vec3 u_cameraPos;
+uniform bool u_mesh;
+uniform sampler2D u_baseColor;
+uniform sampler2D u_emissive;
+uniform vec4 u_baseFactor;
+uniform vec3 u_emissiveFactor;
+uniform mat3 u_uv[5];
 uniform vec3 u_tint;       // unit-thickness transmission (GlassTintModel)
 uniform float u_thickness;
 uniform float u_refractionStrength; // screen-space offset scale (pixels-ish)
@@ -47,6 +54,13 @@ void main() {
     // Coverage: tinted glass mostly REPLACES the un-refracted background behind
     // it (the refracted+filtered scene is the new content).
     float alpha = 0.85;
+    if (u_mesh) {
+        vec4 base = texture(u_baseColor, (u_uv[0] * vec3(vUv, 1.0)).xy) * u_baseFactor;
+        vec3 emission = texture(u_emissive, (u_uv[4] * vec3(vUv, 1.0)).xy).rgb * u_emissiveFactor;
+        alpha = base.a;
+        if (alpha <= 0.0) discard;
+        color = refracted * base.rgb + vec3(fresnel) * 0.35 + emission;
+    }
 
     // McGuire-Bavoil depth weight - mirrors OitModel::DepthWeight exactly.
     float d = max(vViewDepth, 1e-2) / 200.0;
