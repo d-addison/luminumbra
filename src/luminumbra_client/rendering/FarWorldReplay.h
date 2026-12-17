@@ -54,19 +54,19 @@ inline void PreserveReplayObject(ReplayObjectKind kind, std::uint32_t name) {
     if (active_replay_state())
         active_replay_state()->PreserveObject(kind, name);
 }
-class ReplayGlGuard {
+class ReplayStateGuard {
 public:
-    explicit ReplayGlGuard(ReplayStateAccess& access)
+    explicit ReplayStateGuard(ReplayStateAccess& access)
         : access_(access) {
         access_.Save();
         previous_ = std::exchange(active_replay_state(), &access_);
     }
-    ~ReplayGlGuard() {
+    ~ReplayStateGuard() {
         active_replay_state() = previous_;
         access_.Restore();
     }
-    ReplayGlGuard(const ReplayGlGuard&) = delete;
-    ReplayGlGuard& operator=(const ReplayGlGuard&) = delete;
+    ReplayStateGuard(const ReplayStateGuard&) = delete;
+    ReplayStateGuard& operator=(const ReplayStateGuard&) = delete;
 
 private:
     ReplayStateAccess& access_;
@@ -89,11 +89,11 @@ private:
     Restore restore_;
 };
 // Save completes before any mutation. Both guards cover begin AND dispatch,
-// and the ON CPU state is restored before entry GL state on either exit.
+// and the ON CPU state is restored before entry device state on either exit.
 template<class Save, class Begin, class Run>
-void RunFarWorldReplay(ReplayStateAccess& gl, Save save, Begin begin, Run run) {
+void RunFarWorldReplay(ReplayStateAccess& access, Save save, Begin begin, Run run) {
     auto restore = save();
-    ReplayGlGuard bindings(gl);
+    ReplayStateGuard bindings(access);
     ReplayRollback<decltype(restore)> rollback(std::move(restore));
     begin();
     run();

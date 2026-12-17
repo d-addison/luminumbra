@@ -628,11 +628,18 @@ class NamedPassWiring(unittest.TestCase):
         self.assertIn('m_palette.create()', block(geometry, 'void GBufferPass::init_skinned_mesh('))
         self.assertIn('"skinned_mesh.joint_palette"', block(adapter, 'void JointPalette::create('))
         far = read(CLIENT / 'rendering/FarLodSystem.cpp')
-        terrain = far.index('PassGl::ScopedDebugGroup group("far_lod")')
-        water = far.index('PassGl::ScopedDebugGroup water_group("far_water")', terrain)
-        self.assertIn('glDrawElements', far[terrain:water])
-        self.assertIn('glDrawElements', far[water:])
-        self.assertIn('label_prefix + ".water.vao"', far)
+        terrain = far.index('Rhi::ScopedDebugGroup group("far_lod")')
+        water = far.index('Rhi::ScopedDebugGroup water_group("far_water")', terrain)
+        self.assertIn('pass.draw(region.terrain, region.element_count,', far[terrain:water])
+        self.assertIn('pass.draw(region.water, region.water_element_count,', far[water:])
+        adapter = read(CLIENT / 'rendering/rhi/gl/FarDraw.cpp')
+        submit = block(adapter, "void FarRegionPass::draw(")
+        self.assertRegex(submit, r'AttributedGl::Submit\(\s*glDrawElements,')
+        self.assertIn("Rhi::make_far_volume_driver()", read(CLIENT / "rendering/RenderPipeline.cpp"))
+        upload = read(CLIENT / 'rendering/rhi/gl/FarUpload.cpp')
+        self.assertIn('label_prefix + ".water"', far)
+        self.assertIn('region.water = Rhi::upload_far_region(', far)
+        self.assertIn('label + ".vao"', upload)
 
     def test_paired_timing_tracks_the_normal_swap_and_rejects_software_timestamps(self):
         main = read(CLIENT / 'main_client.cpp')
@@ -804,10 +811,10 @@ class NamedPassWiring(unittest.TestCase):
         deferred = {
             ('rendering/rhi/gl/Timestamps.cpp', 'Queries', 'ids'):
                 ('label_gl_object(GL_QUERY, ids[i], "gpu.timestamp")', 'create labels every materialised query'),
-            ('rendering/FarVolumeGlBackend.cpp', 'VertexArrays', 'name'):
+            ('rendering/rhi/gl/FarUpload.cpp', 'VertexArrays', 'name'):
                 ('label_gl_object(GL_VERTEX_ARRAY, static_cast<GLuint>(binding), "far_volume.tile.vao")',
                  'driver labels during initial layout setup'),
-            ('rendering/FarVolumeGlBackend.cpp', 'Buffers', 'name'):
+            ('rendering/rhi/gl/FarUpload.cpp', 'Buffers', 'name'):
                 ('label_gl_object(GL_BUFFER, static_cast<GLuint>(binding),', 'driver labels during upload'),
         }
         used = set()
@@ -6258,7 +6265,7 @@ class DeferredRasterDiagnosticWiring(unittest.TestCase):
         self.assertIn("glPolygonMode(GL_FRONT_AND_BACK, view == Overdraw ? GL_FILL : GL_LINE);", attach)
         self.assertIn("DebugViewPass::replay_depth_policy();", attach)
         self.assertIn("glDepthMask(GL_FALSE);", block(self.debug, "void DebugViewPass::replay_depth_policy()"))
-        self.assertLess(attach.index("std::make_unique<ReplayGlGuard>"),
+        self.assertLess(attach.index("std::make_unique<ReplayStateGuard>"),
                         attach.index("glPolygonMode("))
         self.assertIn('entry.shader->setInt("u_surfaceMode", view == Wireframe ? RawFinite : view);',
                       self.debug)
@@ -6274,7 +6281,7 @@ class DeferredRasterDiagnosticWiring(unittest.TestCase):
                         chunks.index("DebugViewPass::replay_depth_policy();"))
         self.assertIn("replay.a >= texelFetch(gDepth, pixel, 0).r", self.overlay)
         execute = block(self.debug, "void DebugViewPass::execute(")
-        self.assertIn("overlay_guard = std::make_unique<ReplayGlGuard>", execute)
+        self.assertIn("overlay_guard = std::make_unique<ReplayStateGuard>", execute)
         self.assertIn("GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ZERO, GL_ONE", execute)
         pipeline = read(CLIENT / "rendering/RenderPipeline.cpp")
         dispatch = block(pipeline, "void RenderPipeline::dispatch_stages(")
@@ -7782,7 +7789,7 @@ class PassCallerStateContract(unittest.TestCase):
         adapter = read(CLIENT / "rendering/rhi/gl/TerrainPool.cpp")
         self.assertNotIn("GL_CULL_FACE", terrain + block(adapter, "void TerrainStream::submit(")
                          + block(adapter, "void SubmitDiagnosticTerrainBucket("))
-        for filename in ("FarLodSystem.cpp", "FarVolumeGlBackend.cpp"):
+        for filename in ("FarLodSystem.cpp", "rhi/gl/FarDraw.cpp"):
             source = read(CLIENT / f"rendering/{filename}")
             self.assertNotRegex(source, r"gl(?:Enable|Disable)\s*\(GL_CULL_FACE\)")
         replay = block(pipeline, "bool RenderPipeline::render_far_world_off_pair(")

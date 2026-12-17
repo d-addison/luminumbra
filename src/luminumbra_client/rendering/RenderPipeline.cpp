@@ -5,9 +5,7 @@
 #include "DiagnosticReadback.h"
 #include "ExposureModel.h" //  rendering: SelectRenderExposure (manual EV precedence)
 #include "FarLodSystem.h"
-#include "FarVolumeGlBackend.h"
 #include "FarWorldReplay.h"
-#include "FarWorldReplayGl.h"
 #include "FarWorldSessionController.h"
 #include "FroxelGrid.h" // froxel volume extent for the transient target plan
 #include "GBufferTargets.h"
@@ -69,6 +67,8 @@
 #include "rendering/Shader.h"
 #include "rendering/TreeImpostorPolicy.h"
 #include "rendering/rhi/gl/Resources.h"
+#include "rhi/FarDraw.h"
+#include "rhi/Replay.h"
 #include <GLFW/glfw3.h>
 #include <algorithm>
 #include <array>
@@ -401,7 +401,7 @@ bool RenderPipeline::startup(u32 screen_width,
     try {
         // startup runs after successful GL loading, with the client context
         // current. Never capture a GL context in the independent constructor.
-        m_far_world->InstallBackend(std::make_unique<FarVolumeGlDriver>());
+        m_far_world->InstallBackend(Rhi::make_far_volume_driver());
         set_default_shadow_cascade_splits(m_shadow_pass->shadow_map());
 
         init_shaders();
@@ -3167,7 +3167,7 @@ bool RenderPipeline::render_far_world_off_pair(const Camera& camera) {
                        history_matches) != FarReplayRefusal::None)
         return false;
     static_assert(std::is_nothrow_swappable_v<RenderContext>);
-    auto gl = MakeFarWorldReplayGlAccess();
+    auto state = Rhi::make_replay_state();
     std::unique_ptr<RenderView> authored_view;
     bool replay_ready = false;
     const ReplayRollback release_replay(
@@ -3182,7 +3182,7 @@ bool RenderPipeline::render_far_world_off_pair(const Camera& camera) {
         }
     });
     RunFarWorldReplay(
-        *gl,
+        *state,
         [this, &authored_view] {
             // Allocate/copy before begin. Rollback uses swaps and scalar assignments only.
             return [this,

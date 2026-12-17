@@ -68,6 +68,14 @@
       "reason": "Fake shader files the test writes into its own temporary directory to exercise the shader cache, reload, diagnostics and program labels."
     },
     {
+      "file": "test/rendering/rhi_far_fixture.h",
+      "names": [
+        "far.frag",
+        "far.vert"
+      ],
+      "reason": "Fake shader files the far-world RHI fixture writes into its own temporary directory."
+    },
+    {
       "file": "tools/ci/shader_programs.json",
       "names": [
         "a.glsl",

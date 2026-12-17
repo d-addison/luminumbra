@@ -1842,7 +1842,7 @@ class UploadBudgetWiring(unittest.TestCase):
         self.assertIn("u_farRecords[fs_in.FarRecord]", legacy)
         self.assertEqual(fragment.count("u_farRecords["), 2)
         self.assertIn("flat out", vertex)
-        self.assertIn("PerfLever::FarPoolSplit", read(RENDERING / "FarVolumeGlBackend.cpp"))
+        self.assertIn("PerfLever::FarPoolSplit", read(RENDERING / "rhi/gl/FarUpload.cpp"))
 
     def test_waiting_ladder_defers_only_worker_drain_until_source_can_advance(self):
         session = read(ROOT / "src/luminumbra_common/world/GameSession.cpp")

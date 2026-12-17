@@ -4,8 +4,8 @@
 
 #include "../DiagnosticDrawTable.h"
 #include "../DiagnosticTargets.h"
-#include "../FarWorldReplayGl.h"
 #include "../GBufferTargets.h"
+#include "../rhi/Replay.h"
 
 #include <array>
 #include <exception>
@@ -407,7 +407,7 @@ struct DebugViewPass::SurfaceState {
     std::array<Variant, 6> variants{};
     GLuint texture = 0;
     std::unique_ptr<ReplayStateAccess> replay_access;
-    std::unique_ptr<ReplayGlGuard> replay_guard;
+    std::unique_ptr<ReplayStateGuard> replay_guard;
     DiagnosticExtent extent{};
     int view = None;
     GLuint framebuffer = 0;
@@ -495,8 +495,8 @@ struct DebugViewPass::SurfaceState {
         if (replay_mode(view)) {
             // Existing replay journal restores bindings, raster state and mutated objects,
             // including every indexed blend function/mask and separate framebuffer bindings.
-            replay_access = MakeFarWorldReplayGlAccess();
-            replay_guard = std::make_unique<ReplayGlGuard>(*replay_access);
+            replay_access = Rhi::make_replay_state();
+            replay_guard = std::make_unique<ReplayStateGuard>(*replay_access);
         }
         for (GLint index = 0; index < buffer_count; ++index) {
             GLint value = GL_NONE;
@@ -1236,10 +1236,10 @@ void DebugViewPass::execute(const RenderContext& ctx) {
 
     // The overlay also restores everything it touches, independently of replay.
     std::unique_ptr<ReplayStateAccess> overlay_access;
-    std::unique_ptr<ReplayGlGuard> overlay_guard;
+    std::unique_ptr<ReplayStateGuard> overlay_guard;
     if (replay_mode(mode())) {
-        overlay_access = MakeFarWorldReplayGlAccess();
-        overlay_guard = std::make_unique<ReplayGlGuard>(*overlay_access);
+        overlay_access = Rhi::make_replay_state();
+        overlay_guard = std::make_unique<ReplayStateGuard>(*overlay_access);
     }
     std::array<GLint, 2> polygon_mode{};
     std::optional<InspectorStorageBinding> storage_binding;
