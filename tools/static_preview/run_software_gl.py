@@ -25,6 +25,7 @@ EXPECTED_CASES = frozenset({
         "DistantAuthoredPositionsRemainFiniteBeyondBinary16Range",
         "TransformUpdatesReuseImmutableMeshAndChangeActualPixels",
         "TrueSamplerWrapChangesSamplingWithoutChangingRawGeometry",
+        "KitGlassTintsVisibleBackgroundWithoutWritingDepth",
         "MaskUsesNumericCutoffAndOpaqueIgnoresTextureAlpha",
         "NormalBasisUsesRawUvAndNormalScaleChangesActualLighting",
         "FullAffineMirrorPreservesWindingAndShearRemainsVisible",

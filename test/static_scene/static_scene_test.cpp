@@ -335,11 +335,41 @@ TEST_F(StaticSceneTest, EqualCountReplacementAndRemovalRetainOldGeneration) {
     EXPECT_TRUE(scene.Snapshot()->draws.empty());
     EXPECT_EQ(before->draws.size(), 2u);
 }
-TEST_F(StaticSceneTest, BlendAndFloatOverflowMaterialsRefuseBeforePublish) {
-    descriptor["materials"]["mat.copper"]["alpha_mode"] = "BLEND";
+TEST_F(StaticSceneTest, KitGlassPreservesBlendAndCoverage) {
+    auto& material = descriptor["materials"]["mat.copper"];
+    material["alpha_mode"] = "BLEND";
+    material["double_sided"] = false;
+    Publish();
+    StaticScene scene;
+    scene.Replace(
+        "glass", StaticPrefab::Load(project.string(), kGeneration, digest), kStaticIdentity, 0);
+    const auto snapshot = scene.Snapshot();
+    ASSERT_EQ(snapshot->draws.size(), 2u);
+    const auto& glass = *snapshot->draws.front().material;
+    EXPECT_EQ(glass.alpha_mode, StaticAlphaMode::Blend);
+    EXPECT_DOUBLE_EQ(glass.base_color[3], .9);
+    ASSERT_TRUE(glass.textures[0].texture);
+    EXPECT_EQ(glass.textures[0].texture->mips.front().rgba8[3], 200);
+}
+TEST_F(StaticSceneTest, EmissionCompanionIsBoundedAndVersioned) {
+    auto& emission = descriptor["materials"]["mat.copper"]["emission"];
+    emission = {{"schema", "luminumbra.emission.v1"}, {"intensity", 3}};
+    Publish();
+    StaticScene scene;
+    scene.Replace(
+        "lamp", StaticPrefab::Load(project.string(), kGeneration, digest), kStaticIdentity, 0);
+    const auto snapshot = scene.Snapshot();
+    ASSERT_FALSE(snapshot->draws.empty());
+    EXPECT_DOUBLE_EQ(snapshot->draws.front().material->emission_intensity, 3);
+    emission["intensity"] = 9;
     Publish();
     EXPECT_THROW(StaticPrefab::Load(project.string(), kGeneration, digest), std::runtime_error);
-    descriptor["materials"]["mat.copper"]["alpha_mode"] = "OPAQUE";
+    emission["intensity"] = 1;
+    emission["schema"] = "unknown";
+    Publish();
+    EXPECT_THROW(StaticPrefab::Load(project.string(), kGeneration, digest), std::runtime_error);
+}
+TEST_F(StaticSceneTest, FloatOverflowMaterialsRefuseBeforePublish) {
     descriptor["materials"]["mat.copper"]["normal_scale"] = 1e100;
     Publish();
     EXPECT_THROW(StaticPrefab::Load(project.string(), kGeneration, digest), std::runtime_error);
