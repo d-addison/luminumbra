@@ -921,6 +921,19 @@ void main() {
     ambientDiffuse = mix(ambientDiffuse, kD_amb *
         vec3(dot(Albedo, vec3(0.2126, 0.7152, 0.0722))) * hemiAmbient,
         kMoonAlbedoDesaturation * moonAmbientWeight * float(u_staticStudio == 0));
+    // Moonlit sand and rock reach the filmic shoulder in daylight, so a
+    // fixed fill makes them too bright relative to their daytime appearance.
+    // Roll off only reflected diffuse sky light over the first degree below
+    // astronomical twilight (sin 18 to sin 19). Leave the lunar key, glints
+    // and local lights alone. A full-moon 18% grey card stays below the knee.
+    if (u_staticStudio == 0 && moonAmbientWeight > 0.0) {
+        float night = smoothstep(0.309017, 0.325568, u_sun.direction.y);
+        float fill = dot(ambientDiffuse, vec3(0.2126, 0.7152, 0.0722));
+        const float knee = 0.036;
+        // Unit slope at the knee, approaching twice the knee at high fill.
+        float excess = 1.0 - knee / max(fill, knee);
+        ambientDiffuse *= 1.0 - night * excess * excess;
+    }
     // Recover incident radiance from the PI-scaled sky irradiance and apply the
     // integrated rough-surface response. Pointwise Fresnel overstates grazing
     // reflections and previously turned brown soil purple under the cool sky.

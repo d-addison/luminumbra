@@ -4,6 +4,7 @@
 #include "systems/PhysicsSystem.h"
 #include "systems/RegionalWater.h"
 #include "systems/SHIELD_WorldSystem.h"
+#include "systems/WaterCascade.h"
 #include "systems/WaterSystem.h"
 #include "world/Chunk.h"
 #include "world/MarchingCubes.h"
@@ -201,6 +202,68 @@ TEST(AsyncWaterMeshing, InlineTerrainRemeshKeepsDugPondDepth) {
 
 TEST(AsyncWaterMeshing, InlineWaterOnlyRemeshKeepsDugPondDepth) {
     CheckDugPondMesh(false, MeshRequest::WaterOnly);
+}
+
+TEST(WaterMesh, CascadeDrainsBanksAndGradesTheOutletOnBothSidesOfAChunkEdge) {
+    // A generated lip upstream of an outlet straddling z=16. Both mesh jobs
+    // evaluate the same cells, once locally and once in the captured ring.
+    World::WaterfallSite site;
+    site.crest = {0.0f, 12.0f, 4.0f};
+    site.foot = {0.0f, 6.0f, 12.0f};
+    site.run_length = 8.0f;
+    site.drop_height = 6.0f;
+    site.flow_dir = {0.0f, 1.0f};
+    site.width = 8.0f;
+    const std::array sites{site};
+    const WaterCascade upstream(sites, {-1, -1}, {17, 17});
+    const WaterCascade downstream(sites, {-1, 15}, {17, 33});
+    const WaterCascade distant(sites, {31, 31}, {49, 49});
+    EXPECT_TRUE(distant.empty());
+    EXPECT_FLOAT_EQ(upstream.surface({0, 4}, 8, 12), 12);
+    EXPECT_FLOAT_EQ(upstream.surface({0, 8}, 5, 11), 9);
+    EXPECT_LT(upstream.surface({10, 8}, 8, 11), 8);
+    EXPECT_FLOAT_EQ(upstream.surface({0, 8}, 5, 6), 6);
+    const glm::vec2 edge(4.5f, 15.5f);
+    const glm::vec2 sea(4.5f, 16.5f);
+    const float upper = upstream.surface(edge, 0.25f, 4.0f);
+    const float lower = upstream.surface(sea, -0.5f, 0.0f);
+    EXPECT_EQ(upper, downstream.surface(edge, 0.25f, 4.0f));
+    EXPECT_EQ(lower, downstream.surface(sea, -0.5f, 0.0f));
+    EXPECT_GT(upper, 0.25f);
+    EXPECT_FLOAT_EQ(lower, 0.0f);
+    EXPECT_LE(upper - lower, 3.0f);
+
+    // The measured tick-30 outlet pair has a 3.241 m head difference over
+    // 0.582 m of bed relief. Both columns must still carry water.
+    float lip = 5.869f;
+    float tail = 2.628f;
+    std::int32_t lip_depth = 4887;
+    std::int32_t tail_depth = 2228;
+    upstream.project(edge, lip, lip_depth, 1.0f);
+    downstream.project(sea, tail, tail_depth, 1.0f);
+    EXPECT_GT(lip_depth, 50);
+    EXPECT_GT(tail_depth, 50);
+    EXPECT_GT(lip, tail);
+    EXPECT_LE(lip - tail, 3.0f);
+    EXPECT_LE(tail, 3.0f);
+
+    // On the steep bank the upper column of the 6.161 m step has no
+    // standing surface above its bed. A dry or unknown cell stays untouched.
+    float hillside = 16.738f;
+    std::int32_t hillside_depth = 4450;
+    upstream.project({10, 8}, hillside, hillside_depth, 1.0f);
+    EXPECT_EQ(hillside_depth, 0);
+    EXPECT_LT(hillside, 12.288f);
+    float shore = 11.0f;
+    std::int32_t shore_depth = 1500;
+    upstream.project({0, 8}, shore, shore_depth, 1.0f);
+    EXPECT_FLOAT_EQ(shore, 9.0f);
+    EXPECT_EQ(shore_depth, 1500);
+    for (std::int32_t depth : {0, std::numeric_limits<std::int32_t>::max()}) {
+        float level = 16.738f;
+        upstream.project({10, 8}, level, depth, 1.0f);
+        EXPECT_EQ(level, 16.738f);
+    }
 }
 
 TEST(WaterMesh, DryBedsCannotPullStandingWaterOntoBanksOrIntoExcavations) {

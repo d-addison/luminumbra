@@ -604,7 +604,10 @@ class UploadBudgetWiring(unittest.TestCase):
         self.assertIn("chunk.water_mesh_inputs_captured ? chunk : "
                       "world_system.column_water_mesh_source(chunk)", mesher)
         self.assertIn("const float surface = water_source.water_level_data[cell_index];", mesher)
-        self.assertIn("HasCompleteWaterGrid(water_source, resolution)", mesher)
+        self.assertIn("HasCompleteWaterGrid(source, resolution)", mesher)
+        # Waterfall cascades mesh from a projected copy of the column source.
+        self.assertIn("WaterGridView water_source{source.water_level_data, "
+                      "source.water_depth_mm};", mesher)
         self.assertEqual(mesher.count("SampleChunkWaterLevel(water_source,"), 4)
         self.assertIn("water_source.water_depth_mm[", mesher)
         self.assertNotIn("SampleChunkWaterLevel(chunk,", mesher)
@@ -615,6 +618,14 @@ class UploadBudgetWiring(unittest.TestCase):
         predicate = re.search(r"if \((!std::isfinite\(surface\).*?)\) \{", mesher,
                               re.S).group(1)
         predicate = compact(predicate).replace("std::isfinite", "math.isfinite")
+        # Ownership stays with the column's unprojected sample. The cascade
+        # projection leaves non-finite levels untouched, so that sample is
+        # finite exactly when the projected surface is.
+        predicate = predicate.replace("source.water_level_data[cell_index]", "surface")
+        cascade = read(ROOT / "src/luminumbra_common/systems/WaterCascade.h")
+        guard = compact(body(cascade, "void project(")).split("{ return; }")[0]
+        self.assertTrue(guard.startswith("if ("), guard)
+        self.assertIn("!std::isfinite(level))", guard)
         predicate = predicate.replace("chunk.water_mesh_min_y", "lower")
         predicate = predicate.replace("chunk.water_mesh_max_y", "upper")
         predicate = predicate.replace("!", " not ").replace("||", " or ").strip()
