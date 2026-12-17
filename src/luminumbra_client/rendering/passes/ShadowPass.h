@@ -19,6 +19,7 @@
 namespace Luminumbra::Rendering {
 
 class Camera;
+class GBufferPass;
 class Shader;
 class RenderResourceRegistry;
 
@@ -109,7 +110,10 @@ public:
     // input.submit_terrain (make_terrain_submitter) once per cascade; light-space
     // matrices are precomputed at the call site. Returns per-cascade submit stats.
     std::array<TerrainSubmitStats, ShadowMap::CASCADE_COUNT>
-    execute(const RenderContext& ctx, const ShadowPassInput& input, const CallerState& caller);
+    execute(const RenderContext& ctx,
+            const ShadowPassInput& input,
+            const CallerState& caller,
+            GBufferPass* body_casters = nullptr);
     // Explicit unknown-state boundary for tools and direct pass callers.
     // RenderPipeline must always supply its known CallerState to execute().
     std::array<TerrainSubmitStats, ShadowMap::CASCADE_COUNT>
@@ -155,6 +159,7 @@ private:
     // until glass returns.
     std::array<bool, ShadowMap::CASCADE_COUNT> m_tint_layer_dirty{};
     ShadowCascadeSchedule m_schedule;
+    bool m_had_body = false;
     bool m_has_trees = true;
     struct Layer {
         std::uint64_t terrain, resize, shader;

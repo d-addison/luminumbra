@@ -33,6 +33,8 @@ class JobSystem;
 namespace Luminumbra::Rendering {
 
 class Camera;
+enum class BodyPass;
+struct BodyViewFrame;
 class StaticDrawPass;
 class Shader;
 struct Mesh;
@@ -74,6 +76,13 @@ public:
     // Bounded cache selection and support checks; resident meshes only, independent of frustum.
     void prepare_shadow_casters(const RenderContext& ctx, entt::registry& registry, bool impostors);
     void draw_shadow_casters(Shader& caster, const ShadowCasterView& view);
+    // Explicit per-frame selection. Empty by default, including all live hosts.
+    void
+    select_body_view(entt::entity owner, std::shared_ptr<const BodyViewFrame> frame, BodyPass pass);
+    bool has_body_caster() const {
+        return m_bodyCaster != nullptr;
+    }
+    void draw_shadow_casters(const glm::mat4& light_space);
     struct ShadowCasterWork {
         std::size_t candidate_visits = 0; // BVH nodes, including internal nodes and refused leaves
         std::size_t submitted_instances = 0;
@@ -101,7 +110,7 @@ public:
     void init_instanced_static_mesh(const std::filesystem::path& root_path);
     // non-instanced skinned draw stage (skinned_mesh.vert +
     // g_buffer.frag) with a joint-palette SSBO fed by the  runtime.
-    void init_skinned_mesh(const std::filesystem::path& root_path);
+    void init_skinned_mesh(const std::filesystem::path& root_path, bool body_caster = false);
     // the G-buffer FBO + attachments are REGISTRY-OWNED
     // (allocated/resized/destroyed by the registry, the rendering pilot-gate
     // ownership leg). The GBuffer struct caches the owned GL ids so every
@@ -248,6 +257,11 @@ private:
     std::vector<ImpostorInstance>
         m_impostorInstances; // reused per frame (keep capacity, no realloc)
     Rhi::JointPalette m_palette;
+    entt::entity m_bodyOwner = entt::null;
+    std::shared_ptr<const BodyViewFrame> m_bodyFrame;
+    BodyPass m_bodyPass{};
+    const Mesh* m_bodyCaster = nullptr;
+    std::unique_ptr<Shader> m_bodyShader;
 
     // Cached static-prop instance data. Model matrix + albedo tint + base-mesh hash
     // are rebuilt on relevant component signals instead of for ALL ~84k instances every frame

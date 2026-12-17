@@ -16,10 +16,15 @@
 #include <filesystem>
 #include <optional>
 #include <span>
+#include <stop_token>
 #include <string>
 #include <string_view>
 #include <vector>
 
+namespace Luminumbra::Persistence {
+struct SnapshotIndex;
+struct SnapshotMember;
+} // namespace Luminumbra::Persistence
 namespace Luminumbra::World {
 
 inline constexpr std::uint16_t kFsv1Version = 1;
@@ -78,6 +83,7 @@ enum class FarOverlayError : std::uint8_t {
     LimitExceeded,
     SizeMismatch, // body_bytes disagrees with the records
     TrailingBytes,
+    SnapshotMismatch,
 };
 
 struct FarOverlayDecodeResult {
@@ -113,14 +119,21 @@ bool WriteFarOverlay(const std::filesystem::path& save_dir,
 
 // Reads and decodes the overlay for `key`. A missing file gives NotFound; a file
 // larger than kFsv1MaxFileBytes is refused before it is read.
-FarOverlayDecodeResult ReadFarOverlay(const std::filesystem::path& save_dir, const FarTileKey& key);
+FarOverlayDecodeResult ReadFarOverlay(const std::filesystem::path& save_dir,
+                                      const FarTileKey& key,
+                                      const Persistence::SnapshotMember* expected = nullptr,
+                                      const std::stop_token& stop = {});
 
 // Decodes every `<save_dir>/far/v*.lmr` (sorted by file name). A missing `far/`
 // directory is valid. Returns false and appends one message per refused file when
 // any overlay is corrupt, from a newer format, or disagrees with its file name.
 // Files whose name does not parse as an overlay name are ignored.
+// World admission supplies the index. Every present file then requires a
+// matching derived member. Missing files can be regenerated from chunk records.
 bool ValidateFarOverlayDirectory(const std::filesystem::path& save_dir,
-                                 std::vector<std::string>* errors = nullptr);
+                                 std::vector<std::string>* errors = nullptr,
+                                 const Persistence::SnapshotIndex* index = nullptr,
+                                 const std::stop_token& stop = {});
 
 // Pure bake derivation. No edited chunks: not due. Edited chunks and no overlay:
 // due (rebuild from chunk records, never pristine). Otherwise due iff the newest

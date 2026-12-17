@@ -3025,8 +3025,8 @@ class FarVolumeAdmissionSourceContract(unittest.TestCase):
                     pump = self.method(
                         path, "FarHandoffAdmissionPump FarVolumeHandoff::PumpAdmission(",
                         "bool FarVolumeHandoff::StageTarget(")
-                    self.assertIn("while (result.work < budget && pending.tile < pending.count)",
-                                  pump)
+                    self.assertIn("while (result.work < budget && pending.tile < pending.count && "
+                                  "!pending.limits.ShouldYield())", pump)
                     self.assertLess(pump.index("++result.work"),
                                     pump.index("AdmissionStep(pending)"))
                     self.assertNotIn("PrepareTarget(", pump)

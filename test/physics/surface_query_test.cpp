@@ -20,18 +20,22 @@
 // links luminumbra_common, which carries Jolt.
 #include "gtest/gtest.h"
 
+#include "../support/UniqueTempPath.h"
 #include "luminumbra/core/Types.h"
+#include "persistence/WorldSaveService.h"
 #include "systems/PhysicsSystem.h"
 #include "systems/SHIELD_WorldSystem.h"
 #include "systems/WaterSystem.h"
 #include "world/Chunk.h"
 #include "world/TerrainCollision.h"
+#include "world/WorldStreamingState.h"
 
 #include <glm/glm.hpp>
 
 #include <array>
 #include <bit>
 #include <cmath>
+#include <filesystem>
 #include <limits>
 #include <memory>
 #include <stdexcept>
@@ -1168,6 +1172,82 @@ TEST(SurfaceQuery, DurableUpperSlabRefusesMissingUnknownAndUnreadableAuthority) 
         if (input >= 3) {
             EXPECT_EQ(heights[8 * 17 + 8], input == 3 ? 32.0f : 8.0f);
         }
+    }
+}
+
+namespace {
+struct EditedFloor {
+    float ray_y = 0;
+    float avatar_y = 0;
+    bool grounded = false;
+};
+
+// One terraform on a flat floor, either through the historical live edit or through the
+// selected canonical service; both must leave the same collision world behind.
+EditedFloor EditFloorWith(bool canonical, bool fill) {
+    auto params = Luminumbra::Test::SyntheticTerrainParams();
+    params.base_amplitude = 0;
+    params.peaks_amplitude = 0;
+    params.height_offset = 8;
+    params.continental_spline = {{{-1, 0}}, {{1, 0}}};
+    params.caves_enabled = false;
+    SHIELD_WorldSystem world(nullptr, nullptr, params, 4242);
+    PhysicsSystem physics;
+    physics.startup();
+    physics.set_world_system(&world);
+    auto floor = MakeFlatFloorChunk({0, 0, 0}, 8);
+    world.GenerateChunkData(*floor);
+    const auto root = Luminumbra::TestSupport::CreateUniqueTempDirectory("canonical_edit_");
+    if (canonical) {
+        auto saved = MakeFlatFloorChunk({0, 0, 0}, 8);
+        world.GenerateChunkData(*saved);
+        saved->mark_voxel_data_dirty();
+        Luminumbra::WorldStreamingState disk;
+        EXPECT_TRUE(disk.insert_chunk(saved));
+        EXPECT_TRUE(Luminumbra::Persistence::WorldSaveService{}.save_world(disk, root));
+    }
+    EXPECT_TRUE(world.adopt_streamed_chunk(floor));
+    EXPECT_TRUE(physics.add_chunk_collision(*floor));
+    const std::array<Luminumbra::Vec3, 1> anchors{{{8, 16, 8}}};
+    EXPECT_TRUE(physics.prepare_simulation_collisions(anchors, 7));
+    if (canonical) {
+        std::string error;
+        EXPECT_TRUE(world.EnableSimulationTerrain(root, {}, error)) << error;
+        const std::array<Luminumbra::world::SimulationTerrain::Key, 1> keys{{{0, 0, 0}}};
+        EXPECT_EQ(world.AdmitSimulationTerrain(keys),
+                  Luminumbra::world::SimulationTerrain::Admission::Accepted);
+    }
+    EXPECT_GT(world.EditTerrainVoxel({8, 8, 8}, 4, fill, &physics), 0);
+    // No further preparation: the edit itself must have refreshed the collision world.
+    EditedFloor result;
+    const auto ray = physics.audio_raycast({8.25f, 20, 8.25f}, {8.25f, -4, 8.25f});
+    EXPECT_TRUE(ray.hit);
+    result.ray_y = ray.hit_point.y;
+    const auto avatar = physics.create_avatar_character({8.25f, 16, 8.25f});
+    for (int tick = 0; tick < 120; ++tick) {
+        EXPECT_TRUE(physics.prepare_simulation_collisions({}));
+        physics.update(1.0f / 60);
+        physics.update_avatars(1.0f / 60);
+    }
+    result.avatar_y = physics.get_avatar_position(avatar).y;
+    result.grounded = physics.is_avatar_grounded(avatar);
+    physics.shutdown();
+    std::error_code ignored;
+    std::filesystem::remove_all(root, ignored);
+    return result;
+}
+} // namespace
+
+TEST(CanonicalTerrainEditCollision, TerraformRefreshesRayAndAvatarLikeTheHistoricalEdit) {
+    for (const bool fill : {false, true}) {
+        SCOPED_TRACE(fill);
+        const auto expected = EditFloorWith(false, fill);
+        const auto actual = EditFloorWith(true, fill);
+        EXPECT_NEAR(expected.ray_y, fill ? 12.0f : 4.0f, 1.5f);
+        EXPECT_NEAR(actual.ray_y, expected.ray_y, 0.01f);
+        EXPECT_NEAR(actual.avatar_y, expected.avatar_y, 0.05f);
+        EXPECT_TRUE(actual.grounded);
+        EXPECT_EQ(actual.grounded, expected.grounded);
     }
 }
 

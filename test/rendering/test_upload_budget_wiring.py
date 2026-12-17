@@ -1983,6 +1983,15 @@ class UploadBudgetWiring(unittest.TestCase):
         header = read(RENDERING / "RenderPipeline.h")
         self.assertIn("std::unique_ptr<FarSessionState> m_far_session;", header)
 
+    def test_far_session_time_resets_and_accumulates_per_measured_frame(self):
+        # Reload can render several times in one measured frame, and a menu-only frame renders
+        # nothing: it must not inherit the previous sample.
+        main = compact(self.main)
+        self.assertIn("budget_timing_frame.reset(); far_render = {};", main)
+        self.assertIn("far_render.session_ms += s.cpu_far_session_ms;", main)
+        self.assertIn("frame_sample.far_render = far_render;", main)
+        self.assertNotIn("far_refresh_ms", main)
+
     def test_diagnostics_refresh_receipts_are_terminal_and_bounded(self):
         controller = read(RENDERING / "FarWorldSessionController.cpp")
         record = body(controller, "void Record(")
@@ -2471,6 +2480,17 @@ class UploadBudgetWiring(unittest.TestCase):
         self.assertIn("water_data.SetPresentedLadderWaterUpload(", self.pipeline)
         presentation = body(self.header, "void SetPresentedLadderWaterUpload(")
         self.assertIn("SetLadderWaterUpload(upload, mesh_version, enabled)", presentation)
+
+    def test_benchmark_warmup_includes_admitted_ladder_builds(self):
+        wait = compact(body(self.main, "const auto wait_for_uploads ="))
+        self.assertIn("frame_budget == &warmup_upload_budget &&", wait)
+        self.assertIn("Measurement::LadderBuildsPending(renderPipeline.far_world_diagnostic())", wait)
+        self.assertLess(wait.index("LadderBuildsPending"), wait.index("frame_budget->observe(!waiting)"))
+
+    def test_completed_render_benchmark_updates_last_known_runtime(self):
+        capture = compact(body(self.main, "else if (wait_for_uploads(capture_upload_wait,"))
+        self.assertIn('runtime_state_recorder.capture("render_benchmark_complete", &jobSystem, '
+                      'gameSession.get(), &renderPipeline,', capture)
 
     def test_settled_capture_and_per_frame_telemetry_are_both_wired(self):
         settled = body(self.header, "bool render_uploads_settled() const")

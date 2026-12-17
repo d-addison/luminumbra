@@ -8546,11 +8546,6 @@ TEST(GameSessionHeadlessWorldTest, JoinedLedgerWriterDoesNotRetainCallerLocalRef
 }
 
 TEST(GameSessionHeadlessWorldTest, FarOverlayFilesDoNotChangeTheWorldHash) {
-    using Luminumbra::World::FarBrickState;
-    using Luminumbra::World::FarOverlayBrick;
-    using Luminumbra::World::FarOverlayTile;
-    using Luminumbra::World::FarTileKey;
-
     const HeadlessRoot root;
     JobSystem jobs;
     jobs.startup(1);
@@ -8560,20 +8555,19 @@ TEST(GameSessionHeadlessWorldTest, FarOverlayFilesDoNotChangeTheWorldHash) {
         session->SetJobSystem(&jobs);
     }
     ASSERT_TRUE(original.CreateWorld("Far overlay", "1337", "default"));
+    auto edit = std::make_shared<Luminumbra::Chunk>(Luminumbra::IVec3(0, 0, 0));
+    edit->set_state(Luminumbra::ChunkState::Idle);
+    edit->sdf_data.assign(17u * 17u * 17u, 1.0f);
+    edit->sdf_data.front() = -1.0f;
+    edit->mark_voxel_data_dirty();
+    ASSERT_TRUE(original.GetWorldSystem()->adopt_streamed_chunk(edit));
     ASSERT_TRUE(original.SaveWorldState());
     const auto save = original.GetWorldSaveDir();
     const auto before = SessionWorldHash(original);
 
-    FarOverlayTile near_tile;
-    near_tile.key = FarTileKey{1, 0, 0};
-    near_tile.generation = 1;
-    near_tile.bricks.push_back(FarOverlayBrick{0, 0, 0, FarBrickState::HomogeneousAir});
-    FarOverlayTile coarse_tile;
-    coarse_tile.key = FarTileKey{3, -1, -1};
-    coarse_tile.generation = 1;
-    coarse_tile.bricks.push_back(FarOverlayBrick{-32, 1, -32, FarBrickState::HomogeneousSolid});
-    ASSERT_TRUE(Luminumbra::World::WriteFarOverlay(save, near_tile));
-    ASSERT_TRUE(Luminumbra::World::WriteFarOverlay(save, coarse_tile));
+    // Only the save writer can register these files with the committed generation.
+    ASSERT_TRUE(fs::exists(Luminumbra::World::FarOverlayPath(save, {1, 0, 0})));
+    ASSERT_TRUE(fs::exists(Luminumbra::World::FarOverlayPath(save, {3, -1, -1})));
     ASSERT_TRUE(P::WorldSaveService::validate_save(save));
     ASSERT_TRUE(Luminumbra::World::ValidateFarOverlayDirectory(save));
 

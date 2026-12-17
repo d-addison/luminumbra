@@ -20,6 +20,7 @@ namespace Luminumbra::Client::Measurement {
 // Streaming, meshing, uploads and presentation do not depend on this decision.
 inline bool frame_simulation_enabled(bool workload_capture,
                                      bool traversal_capture,
+                                     bool fixed_view_capture,
                                      bool measuring,
                                      bool paused,
                                      float time_scale) noexcept {
@@ -27,7 +28,9 @@ inline bool frame_simulation_enabled(bool workload_capture,
         return measuring && !paused;
     if (traversal_capture)
         return measuring;
-    return time_scale > 0.0f;
+    // Hold the post-entry simulation throughout a fixed view. Even a warmup
+    // tick can publish water and queue a successor behind the initial build.
+    return !fixed_view_capture && time_scale > 0.0f;
 }
 
 // Initial saved authority is outside the v4 identity. Only reloads of the world

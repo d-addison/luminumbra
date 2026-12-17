@@ -398,6 +398,30 @@ bool valid_skin(Gl::MeshNames mesh, u32 count) {
     }
     return true;
 }
+
+// Every run lies inside the element buffer. An empty list is the whole mesh.
+bool valid_ranges(std::span<const IndexRange> ranges, u32 indices) {
+    return std::ranges::all_of(ranges, [&](const IndexRange& range) {
+        return std::uint64_t{range.first} + range.count <= indices;
+    });
+}
+
+void submit_ranges(std::span<const IndexRange> ranges, u32 indices) {
+    const auto submit = [](IndexRange range) {
+        if (!range.count)
+            return;
+        const auto offset = static_cast<std::uintptr_t>(range.first) * sizeof(u32);
+        AttributedGl::Submit(glDrawElements,
+                             GLenum{GL_TRIANGLES},
+                             static_cast<GLsizei>(range.count),
+                             GLenum{GL_UNSIGNED_INT},
+                             reinterpret_cast<const void*>(offset));
+    };
+    if (ranges.empty())
+        submit({0, indices});
+    for (const auto range : ranges)
+        submit(range);
+}
 } // namespace
 
 JointPalette::~JointPalette() {
@@ -410,6 +434,11 @@ void JointPalette::reset() {
 u32 JointPalette::inventory_name() const {
     const auto* storage = palettes().find(handle_);
     return storage ? storage->name : 0;
+}
+
+u64 JointPalette::capacity_bytes() const {
+    const auto* storage = palettes().find(handle_);
+    return storage ? static_cast<u64>(buffer_size(storage->name)) : 0;
 }
 
 void JointPalette::create() {
@@ -442,7 +471,7 @@ bool Gl::draw_skinned(const SkinnedDraw& draw) {
     if (!storage || !draw.joints || draw.matrices.size() != std::size_t{draw.joints} * 16 || !fbo ||
         stage.target != stage.resources.fbo("gbuffer_fbo") ||
         pipeline.producer != GBufferProducer::Skinned || !valid_layout(pipeline) ||
-        !valid_skin(mesh, draw.indices))
+        !valid_skin(mesh, draw.indices) || !valid_ranges(draw.ranges, draw.indices))
         return false;
     GLint bound = 0, active = 0;
     glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &bound);
@@ -470,11 +499,7 @@ bool Gl::draw_skinned(const SkinnedDraw& draw) {
     glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, storage->name);
     glBindVertexArray(mesh.vao);
     draw.identity(pipeline.program);
-    AttributedGl::Submit(glDrawElements,
-                         GLenum{GL_TRIANGLES},
-                         static_cast<GLsizei>(draw.indices),
-                         GLenum{GL_UNSIGNED_INT},
-                         nullptr);
+    submit_ranges(draw.ranges, draw.indices);
     glBindVertexArray(0);
     return true;
 }
@@ -795,6 +820,31 @@ bool Gl::draw_casters(const CasterDraw& draw) {
 void finish_casters() {
     glBindVertexArray(0);
     glEnable(GL_CULL_FACE);
+}
+
+bool Gl::draw_skinned_caster(const SkinnedCasterDraw& draw) {
+    const auto* storage = palettes().find(draw.palette);
+    const auto mesh = Resources::mesh_names(draw.geometry);
+    // The caster was admitted with a palette that fits. Never grow storage here.
+    if (!storage || !draw.joints || draw.matrices.size() != std::size_t{draw.joints} * 16 ||
+        !active_program(draw.program) || !valid_skin(mesh, draw.indices) ||
+        !valid_ranges(draw.ranges, draw.indices) ||
+        static_cast<GLint64>(draw.matrices.size_bytes()) > buffer_size(storage->name))
+        return false;
+    set_uniform(draw.program, "u_lightSpaceMatrix", draw.light_space);
+    set_uniform(draw.program, "u_model", draw.model);
+    set_uniform(draw.program, "u_alphaTest", 0);
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, storage->name);
+    glBufferSubData(GL_SHADER_STORAGE_BUFFER,
+                    0,
+                    static_cast<GLsizeiptr>(draw.matrices.size_bytes()),
+                    draw.matrices.data());
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, storage->name);
+    glBindVertexArray(mesh.vao);
+    submit_ranges(draw.ranges, draw.indices);
+    glBindVertexArray(0);
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
+    return true;
 }
 
 bool Gl::draw_impostors(const ImpostorDraw& draw) {

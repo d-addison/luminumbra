@@ -95,6 +95,7 @@ PYTHON_TESTS = (
     "tools/ci/test_replay_source_contract.py",
     "tools/ci/test_engine_game_boundary.py",
     "tools/ci/test_workflow_ccache_provisioning.py",
+    "tools/ci/test_workflow_fast_linker.py",
     "tools/ci/test_msvc_environment_reads.py",
     "tools/ci/test_engine_version_scan.py",
     "test/tools/test_region_fixture_capture_contract.py",

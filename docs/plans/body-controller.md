@@ -53,8 +53,8 @@ and `server/` abbreviate `src/luminumbra_client/`, `src/luminumbra_common/` and
 | `common/animation/SkinnedMeshFormat.h`, `kMaxJointsPerSkeleton`, `SkinnedVertexData`, `HashJointName`, `LoadSkinnedMeshAsset`, `LoadAnimClipAsset` and `AnimInterpolation` | LMS2 version 1 admits 256 parent-ordered joints, four byte indices and weights summing to 255. LANM v1 uses legacy linear sampling, v2 adds step, linear and cubic spline tracks keyed by 32-bit name hash. Readers check exact lengths. Use companion assets. |
 | `common/animation/MorphMesh.h`, `MorphMeshAsset`, `EvaluateMorphMesh`, `tools/asset_processor.cpp`, `ImportSkeleton`, `PrepareAnimationClips`, `process_skinned_gltf` and `tools/blender/validate_glb.py`, `MAX_JOINTS_PER_SKELETON` | CPU morph evaluation yields vertices separately from skinning. The importer remaps ancestors and prepares clips. The Blender profile caps joints at 128. Validate the expanded palette against the producer contract as well. |
 | `client/app/WorldContentKit.cpp`, `LoadWorldContentKit`, `LoadParts` and `Fields` | The kit loader checks closed fields and resolves pinned GLB payloads. Keep body metadata in a separately reviewed manifest under [world content layers](world-content-layers.md). |
-| `common/ai/CreatureBrain.h`, `DecideCreatureAction`, `UtilityAI.h`, `SelectAction`, `Perception.h`, `InVisionCone`, `Flocking.h`, `ComputeFlockSteer` and `CreatureBrainSystem.h`, `RunCreatureBrainSystemOnTick` | Decisions use sensed inputs and steering. The brain writes wish velocity, spends stamina and integrates XZ directly without a physics component. Split decision from all three body effects. |
-| `common/ai/InstinctPlanner.cpp`, `PlanInstincts`, `InstinctLocomotionSystem.cpp`, `RunInstinctLocomotionOnTick`, `SteeringConsumer.h`, `RunSteeringConsumerOnTick` and `AStarGrid.h`, `FindPath` | Planning, XZ intent with arrival and neighbor steering, creature wish modifiers and grid routes are distinct seams. Merge once, then request traversal through capabilities. |
+| `common/ai/CreatureBrain.h`, `DecideCreatureAction`, `UtilityAI.h`, `SelectAction`, `Perception.h`, `InVisionCone`, `Flocking.h`, `ComputeFlockSteer` and `CreatureBrainSystem.h`, `RunCreatureBrainSystemOnTick` | Decisions use sensed inputs and steering. Ordinary creatures retain the brain’s wish, stamina changes and direct XZ integration when no physics component is present. A transient body participant leaves motion and stamina to the shared step. |
+| `common/ai/InstinctPlanner.cpp`, `PlanInstincts`, `InstinctLocomotionSystem.cpp`, `RunInstinctLocomotionOnTick`, `SteeringConsumer.h`, `RunSteeringConsumerOnTick` and `AStarGrid.h`, `FindPath` | The transient biped adapter selects one base wish before mate seeking, steering and survival. Explicit routes filter directed links before search and recheck them at each waypoint. |
 | `common/ai/CreatureTickAdmission.h`, `Capture`, `Allows`, `ElapsedTicks` and `common/world/CreatureRegions.cpp`, `AdvanceCreatureRegions`, `Demote`, `StepTravel` | Admission caches pre-motion ownership and elapsed windows for full creatures. Due distant owners have integer coarse travel, frozen owners wait. Preserve this distinction from visual LOD. |
 | `common/ai/CreaturePersistence.h`, `kCreatureSchema`, `kCreatureControllerStampBytes`, `kCreatureControllerStampNodes` and `CreaturePersistence.cpp`, `AdoptLegacyController`, `CheckController`, `BuildCreatureSnapshot`, `ApplyCreatureSnapshot` | [Creature v1](../creature-entities.md) stamps Controller participation independently of velocity. Absent legacy metadata means false. True needs LocomotionState. Compact stamp allowances are at most 63 bytes and eight nodes per record. Runtime avatar slots are excluded. |
 | `common/world/CreatureRegions.cpp`, `AdmitCreature` and `common/world/GameSession.cpp`, `AdmitSessionCreatures`, `PrepareCreatureSave`, `LoadWorldStateFrom`, `StepCreatureAvatars` | A runtime physics bridge exists. Persistent sessions refuse physical participation at admission, save and restore. Enable all three together only after reconstruction works. |
@@ -69,7 +69,7 @@ and `server/` abbreviate `src/luminumbra_client/`, `src/luminumbra_common/` and
 | `common/net/ReplicationProtocol.h`, `kReplProtocolVersion`, `kUsercmdPayloadBytes`, `UsercmdMsg`, `UsercmdReceiver`, `ReplEntityState`, `SnapshotMsg` | Version 1 carries a 19-byte command with tick, player, XZ, yaw and action bits. Newest wins. Snapshots carry baseline, acknowledgement, transform, flags, type and animation state/phase. A missed tap cannot be recovered from a later hold alone. |
 | `common/net/ReplicationAdmission.cpp`, `ReplicationAdmissionState::OnFrame` and `common/net/LockstepSession.h`, `HelloMsg`, `kLockstepProtocolVersion` | Admission shares the reliable version 4 lockstep Hello. A command with the same type byte is distinguished by the 19-byte payload length. Allocate distinct tags for new body traffic. |
 | `common/net/ReplicationEndpoint.cpp`, `ReplicationServer::BroadcastSnapshotEntities` | Snapshot generation sets the acknowledged tick from the latest inbound command, scopes interest around the client's avatar and can delta against acknowledged snapshots. Separate consumption from receipt and anchor interest to the controlled body. |
-| `common/net/ReplicationEndpoint.h`, `LocalPlayerPredictor::Reconcile` and `SnapshotInterpolator::Sample` | Prediction replays constant-speed XZ steps. Remote interpolation clamps at the ends. Replace the prediction step and preserve clamped playback. |
+| `common/net/ReplicationEndpoint.h`, `LocalPlayerPredictor::Reconcile` and `SnapshotInterpolator::Sample` | The legacy path replays constant-speed XZ steps and clamps remote interpolation at the ends. The isolated body fixture binds `BodyPrediction` and `BodySnapshotInterpolator` explicitly. |
 | `common/net/GnsTransport.cpp`, `GnsTransport::SendFrame`, `NetSocketsTransport.cpp`, `NetSocketsTransport::SendFrame`, `ReplicationEndpoint.cpp`, `ReplicationClient::SendUsercmd` and `NetworkSim.h`, `NetworkConditions`, `NetworkSim::Tick` | GNS maps delivery through the shared sockets adapter. Commands use unreliable delivery. The simulator schedules seeded delay, jitter and unreliable loss in ticks. Exercise that seam. |
 | `common/replay/ReplayStream.h`, `ReplayHeader`, `InputRecord`, `SupportedVersion`, `QueuedReplayRecorder` and `server/modes/Replay.cpp`, `RunRecord`, `RunReplay`, `CaptureCheckpoint` | LREC1 versions 3–8 carry opaque tick inputs. This server mode writes and requires empty records, checks every 30 ticks and at the end, and compares region schedules where enabled. A client frame replay alone cannot prove session replay. |
 | `common/world/AuthorityBootDescriptor.h`, `AuthorityBootDescriptor::kVersion`, `EncodeAuthorityBootDescriptor` and `common/ai/EcologyHash.h`, `ComputeEcologySubHash` | Boot version 1 has fixed gate and parameter slots. Regional ecology v3 hashes the serialized creature snapshot. Keep a distinct boot version and update the ecology domain tag when its projection changes. |
@@ -371,6 +371,30 @@ reduces speed to 65% and produces a limp. An incapacitated wing clears
 powered flight immediately. Recompute navigation capability on injury,
 healing, load change and equipment swap.
 
+### Isolated biped fixtures
+
+The A4.2 fixture selects exactly one authority feature from
+`motion.balanced`, `motion.agile` and `motion.milsim`. API major 1 uses a
+52-byte schema 1 module slice for velocity segments, turn inertia, resource
+clocks and posture. Existing state fields carry position remainders, gait,
+stamina and fatigue. The optional `stamina` and `injury` features contribute
+only when authority enables them. The fixture uses a 1.2 m stride, a 65%
+injured stride and a dead zone of 1/32 of full travel. The step hooks stage
+the slice and clearance shapes until the entire roster can publish.
+
+The V1 stance edge has no direction payload. A second press reverses a
+transition. At crouch the fixture uses positive trim to rise and otherwise
+lowers to prone. Hosts can also specify a stance target and a lean lock.
+The generated standing, crouching and prone capsules measure 1.8, 1.2 and
+0.6 m. Sweeps include upper volumes and any supplied carried volumes.
+
+The presentation fixture uses a 3 m boom, 100 mm camera clearance and a
+250 mm minimum boom length. An obstructed shorter boom returns to the eye.
+Only the local eye pass omits the mesh's declared interior triangles.
+The body caster needs explicit startup selection and a prepared body frame
+for the shadow pass. Existing clients select none of these adapters.
+These fixture choices remain subject to review before live selection.
+
 ### Manual posture and traversal
 
 Standing, crouching and prone use separate shape sets. Move one adjacent
@@ -650,6 +674,20 @@ latency contract, with no claim of measured superiority.
 
 ### Server decisions and simulation tiers
 
+The [A4.3 fixture](@ref body-a-43) uses `GameSession::AddBodyParticipant`
+in a transient world. Set the creature’s `BodyWishSource` profile and
+choose `Brain` or `Instinct` to produce server input. An empty profile
+leaves command capture to the external controller. The adapter converts
+the final world velocity into axes relative to the post-look yaw and pace
+against the neutral 4 m/s walk speed. Only a published step mirrors stamina
+back to the ecology view. No creature save or live spawn policy changes.
+
+An optional `NavigationFollower` receives the observed cell and frozen
+link measurements from the host. A changed route stops the approach for
+that tick and records why. A jump or traversal request still passes through
+the ledger and host legality check. Losing the link revokes a pending
+request even if its input window is still open.
+
 For profiled actors adapt `LocomotionIntent.wish_xz` or the brain's final
 wish, selecting one base source per profile. Apply flocking, pack, territory,
 survival and migration modifiers once, normalize to a requested direction
@@ -838,6 +876,17 @@ phase transitions. Do not infer a hit from a remote pose.
   relocation, death, ownership change or a different seat. The proposed
   default evaluates contacts at the current authoritative tick for everyone.
   See the [owner choices](@ref body-owner-choices).
+
+The A7.2 overload in `src/luminumbra_server/modes/Replicate.cpp` drives
+the admitted endpoints through `NetworkSim`. The CLI keeps its existing
+loopback smoke. The fixture carries the entire sorted group, including
+next-step impulses, in the existing 4 KiB owner payload. Adjacent history
+entries share a boundary and account for the oldest pre-state separately.
+An incomplete group or missing replay dependency leaves the published group
+intact and requests a full replacement with state acknowledgement sequence
+zero. The client adapter in `src/luminumbra_client/player/BodyPredictionHost.cpp`
+smooths displacements up to 100 mm only while the presentation path is clear.
+These fixture choices leave live authority and saves unchanged.
 
 ### Reproduction
 
