@@ -131,7 +131,7 @@ TEST_F(PlantVisualTest, ReloadReproducesUploadedVerticesDespiteDifferentHandles)
         ASSERT_FALSE(before.empty());
         const auto signature = pass.signature();
         const auto bytes =
-            E::SerializeEntityRegistrySnapshotJson(F::BuildPlantEntitySnapshot(registry, true));
+            E::SerializeEntityRegistrySnapshotJson(F::BuildPlantEntitySnapshot(registry));
         E::EntityRegistrySnapshot saved;
         std::vector<std::string> errors;
         ASSERT_TRUE(E::LoadEntityRegistrySnapshotJson(bytes, saved, errors));
@@ -298,7 +298,7 @@ TEST_F(PlantVisualTest, ToggleLeavesFieldsGrazingAndReplayHashesIdentical) {
         ASSERT_TRUE(visuals.live.load(palette));
         visuals.live.enabled = enabled;
         const auto plants = [&] {
-            return E::SerializeEntityRegistrySnapshotJson(F::BuildPlantEntitySnapshot(reg, true));
+            return E::SerializeEntityRegistrySnapshotJson(F::BuildPlantEntitySnapshot(reg));
         };
         for (int tick = 1; tick <= 2; ++tick) {
             if (tick == 2)
