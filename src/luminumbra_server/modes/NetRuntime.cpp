@@ -46,7 +46,7 @@ int RunNetHostServerMode(const ServerCliOptions& options) {
         return 1;
     }
 
-    Luminumbra::Net::ReplicationServer server;
+    auto& server = runner.Replication();
     auto expected_hello = RuntimeHelloFrom(options);
     std::vector<RuntimeTcpClientSlot> slots;
     slots.reserve(expected_clients);
@@ -82,7 +82,8 @@ int RunNetHostServerMode(const ServerCliOptions& options) {
         for (RuntimeTcpClientSlot& slot : slots) {
             if (PollRuntimeTcpAccept(slot, expected_hello)) {
                 slot.joined_tick = executed;
-                server.AddClient(slot.client_id, slot.transport.get());
+                if (!runner.AttachClient(slot.client_id, slot.transport.get()))
+                    return 1;
                 accepted_count += 1;
                 LUMINUMBRA_CORE_INFO(
                     "net-host server-mode: client {} joined on port {} at host tick {}",
@@ -99,16 +100,13 @@ int RunNetHostServerMode(const ServerCliOptions& options) {
             }
             const bool connected_now = slot.transport->IsPeerConnected();
             if (connected_now) {
-                if (const Luminumbra::Net::UsercmdMsg* got = server.LatestUsercmd(slot.client_id)) {
-                    runner.SetAvatarMove(got->player_id,
-                                         static_cast<float>(got->move_x) / 32767.0f,
-                                         static_cast<float>(got->move_z) / 32767.0f);
-                }
+                if (!runner.SetAvatarMove(slot.client_id))
+                    return 1;
             } else if (slot.connected) {
                 slot.connected = false;
                 slot.left_tick = executed;
                 left_count += 1;
-                runner.SetAvatarMove(slot.client_id, 0.0f, 0.0f);
+                runner.StopAvatarMove(slot.client_id);
                 LUMINUMBRA_CORE_INFO(
                     "net-host server-mode: client {} left at host tick {}; server continues",
                     slot.client_id,
@@ -134,8 +132,13 @@ int RunNetHostServerMode(const ServerCliOptions& options) {
             return 1;
         }
 
-        const auto states = Luminumbra::World::BuildAvatarReplStates(runner.Avatars());
-        server.BroadcastSnapshot(executed, states);
+        if (runner.BodyIdentity()) {
+            if (!runner.BroadcastBodies())
+                return 1;
+        } else {
+            const auto states = Luminumbra::World::BuildAvatarReplStates(runner.Avatars());
+            server.BroadcastSnapshot(executed, states);
+        }
         next_tick_time += std::chrono::milliseconds(33);
         std::this_thread::sleep_until(next_tick_time);
     }

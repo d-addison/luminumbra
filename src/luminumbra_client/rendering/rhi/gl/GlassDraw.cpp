@@ -1,0 +1,426 @@
+#include "../GlassDraw.h"
+#include "../../AttributedGl.h"
+#include "../../DiagnosticDrawTable.h"
+#include "../../FarWorldReplay.h"
+#include "../../GBufferTargets.h"
+#include "../../RenderContext.h"
+#include "../../RenderInputs.h"
+#include "../../Shader.h"
+#include "../DrawResources.h"
+#include "../Program.h"
+#include "GlassRevealTarget.h"
+#include "LegacyLabels.h"
+#include "Resources.h"
+#include "core/Log.h"
+
+#include <glad/glad.h>
+#include <initializer_list>
+#include <limits>
+#include <optional>
+#include <utility>
+
+namespace Luminumbra::Rendering::Rhi {
+struct GlassStorage {
+    GlassStorage() = default;
+    GlassStorage(const GlassStorage&) = delete;
+    GlassStorage& operator=(const GlassStorage&) = delete;
+
+    GLuint m_fbo = 0;
+    GLuint m_accum_tex = 0;
+    GLuint m_reveal_tex = 0;
+    bool m_reveal_borrowed = false;
+    DepthHandle depth;
+    TextureHandle donor_handle;
+    Extent extent{};
+
+    ~GlassStorage() {
+        if (m_fbo)
+            glDeleteFramebuffers(1, &m_fbo);
+        if (m_accum_tex)
+            glDeleteTextures(1, &m_accum_tex);
+        if (m_reveal_tex && !m_reveal_borrowed)
+            glDeleteTextures(1, &m_reveal_tex);
+    }
+
+    bool ready() const {
+        return m_fbo != 0 && m_accum_tex != 0 && m_reveal_tex != 0;
+    }
+    bool create_targets(GLuint shared_depth, GLuint offered);
+};
+
+namespace {
+using Gl::Resources;
+
+auto& glass_targets() {
+    static thread_local ResourcePool<ResourceKind::Target, GlassStorage> pool;
+    return pool;
+}
+
+bool valid_depth(GLuint depth, Extent extent) {
+    if (!depth || !glIsRenderbuffer(depth))
+        return false;
+    auto property = [depth](GLenum key) {
+        GLint value = 0;
+        glGetNamedRenderbufferParameteriv(depth, key, &value);
+        return value;
+    };
+    const auto format = property(GL_RENDERBUFFER_INTERNAL_FORMAT);
+    return (format == GL_DEPTH_COMPONENT32F || format == GL_DEPTH_COMPONENT24) &&
+           property(GL_RENDERBUFFER_WIDTH) == static_cast<GLint>(extent.width) &&
+           property(GL_RENDERBUFFER_HEIGHT) == static_cast<GLint>(extent.height) &&
+           property(GL_RENDERBUFFER_SAMPLES) == 0;
+}
+
+const GlassStorage*
+resolve_targets(const RenderResourceRegistry& resources, TargetHandle handle, Extent extent) {
+    const auto* storage = glass_targets().find(handle);
+    if (!storage || storage->extent.width != extent.width ||
+        storage->extent.height != extent.height || !resources.valid(storage->depth) ||
+        (storage->m_reveal_borrowed &&
+         Resources::sampled_name(resources, storage->donor_handle, ViewDimension::Image2D) !=
+             storage->m_reveal_tex))
+        return nullptr;
+    return storage;
+}
+
+// Direct hosts may use constant attributes. For enabled streams check the last
+// fetch, including separate attribute and binding offsets, before any binds.
+bool valid_stream(GLuint vao, GLuint index, GLint components, GLint vertices) {
+    auto property = [vao](GLuint slot, GLenum key) {
+        GLint value = 0;
+        glGetVertexArrayIndexediv(vao, slot, key, &value);
+        return value;
+    };
+    if (!property(index, GL_VERTEX_ATTRIB_ARRAY_ENABLED))
+        return true;
+    const auto binding = static_cast<GLuint>(property(index, GL_VERTEX_ATTRIB_BINDING));
+    const auto buffer = static_cast<GLuint>(property(binding, GL_VERTEX_BINDING_BUFFER));
+    const GLint stride = property(binding, GL_VERTEX_BINDING_STRIDE);
+    const GLint relative = property(index, GL_VERTEX_ATTRIB_RELATIVE_OFFSET);
+    if (!buffer || property(index, GL_VERTEX_ATTRIB_ARRAY_TYPE) != GL_FLOAT ||
+        property(index, GL_VERTEX_ATTRIB_ARRAY_SIZE) != components ||
+        property(binding, GL_VERTEX_BINDING_DIVISOR) != 0 || stride < components * 4 ||
+        relative < 0)
+        return false;
+    GLint64 offset = 0, bytes = 0;
+    glGetVertexArrayIndexed64iv(vao, binding, GL_VERTEX_BINDING_OFFSET, &offset);
+    glGetNamedBufferParameteri64v(buffer, GL_BUFFER_SIZE, &bytes);
+    return offset >= 0 && bytes >= offset &&
+           bytes - offset >=
+               relative + static_cast<GLint64>(vertices - 1) * stride + components * 4;
+}
+
+bool valid_image(GLuint image, Extent extent) {
+    if (!image || !glIsTexture(image))
+        return false;
+    GLint target = 0, width = 0, height = 0, type = 0;
+    glGetTextureParameteriv(image, GL_TEXTURE_TARGET, &target);
+    if (target != GL_TEXTURE_2D)
+        return false;
+    glGetTextureLevelParameteriv(image, 0, GL_TEXTURE_WIDTH, &width);
+    glGetTextureLevelParameteriv(image, 0, GL_TEXTURE_HEIGHT, &height);
+    glGetTextureLevelParameteriv(image, 0, GL_TEXTURE_RED_TYPE, &type);
+    return width == static_cast<GLint>(extent.width) &&
+           height == static_cast<GLint>(extent.height) &&
+           (type == GL_FLOAT || type == GL_UNSIGNED_NORMALIZED || type == GL_SIGNED_NORMALIZED);
+}
+
+bool valid_destination(GLuint fbo, const GlassStorage& storage) {
+    if (!fbo || !glIsFramebuffer(fbo) || fbo == storage.m_fbo ||
+        glCheckNamedFramebufferStatus(fbo, GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
+        return false;
+    auto property = [fbo](GLenum key) {
+        GLint value = 0;
+        glGetNamedFramebufferAttachmentParameteriv(fbo, GL_COLOR_ATTACHMENT0, key, &value);
+        return value;
+    };
+    if (property(GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE) != GL_TEXTURE ||
+        property(GL_FRAMEBUFFER_ATTACHMENT_TEXTURE_LEVEL) != 0)
+        return false;
+    const auto color = static_cast<GLuint>(property(GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME));
+    return color != storage.m_accum_tex && color != storage.m_reveal_tex &&
+           valid_image(color, storage.extent);
+}
+
+bool valid_program(ProgramHandle program,
+                   std::string_view pass,
+                   std::initializer_list<std::string_view> samplers) {
+    const auto* layout = declared_layout(program);
+    if (!layout || layout->pass_name != pass || layout->samplers.size() != samplers.size())
+        return false;
+    std::size_t unit = 0;
+    for (const auto name : samplers) {
+        const auto& input = layout->samplers[unit];
+        if (input.name != name || input.type != SamplerType::Sampler2D ||
+            (input.unit >= 0 && input.unit != static_cast<int>(unit)))
+            return false;
+        ++unit;
+    }
+    return true;
+}
+
+enum PaneUniform : std::size_t {
+    kPaneModel,
+    kPaneTint,
+    kPaneThickness
+};
+constexpr std::array kPaneUniformNames{"u_model", "u_tint", "u_thickness"};
+
+const auto& pane_locations(GlassPaneBindings& cache, ProgramHandle program) {
+    if (cache.program != program) {
+        const auto name = Gl::program_name(program);
+        for (std::size_t i = 0; i < kPaneUniformNames.size(); ++i)
+            cache.locations[i] = glGetUniformLocation(name, kPaneUniformNames[i]);
+        cache.program = program;
+    }
+    return cache.locations;
+}
+
+} // namespace
+
+GlassInputs glass_inputs(const RenderContext& ctx, RenderResourceRegistry& registry, u32 pane) {
+    auto shared = draw_inputs(ctx, registry).shared;
+    if (!ctx.fullscreen.quad && !ctx.fullscreen.scene.target && ctx.lit_scene_depth &&
+        Resources::name(registry, shared.scene.depth) != ctx.lit_scene_depth.id)
+        shared.scene.depth =
+            Resources::import_depth(registry, "glass.depth", ctx.lit_scene_depth.id);
+    return {shared, Resources::import_geometry(registry, "glass.pane", pane)};
+}
+
+bool GlassStorage::create_targets(GLuint shared_depth, GLuint offered) {
+    using namespace Gl;
+    auto make_target = [&](GLenum ifmt, const char* name) {
+        GLuint t = 0;
+        glGenTextures(1, &t);
+        if (!t)
+            return t;
+        glBindTexture(GL_TEXTURE_2D, t);
+        glTexStorage2D(GL_TEXTURE_2D,
+                       1,
+                       ifmt,
+                       static_cast<GLsizei>(extent.width),
+                       static_cast<GLsizei>(extent.height)); // match internal lighting depth
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        Gl::label_gl_object(GL_TEXTURE, t, name);
+        return t;
+    };
+    // The reveal target may reuse a same-shape texture whose lifetime ends before this pass
+    // starts (the frame graph's transient target plan); it is cleared before every use.
+    m_reveal_borrowed = offered != 0;
+    if (m_reveal_borrowed) {
+        GlassRevealDonor donor;
+        donor.is_texture = glIsTexture(offered) == GL_TRUE;
+        if (donor.is_texture) {
+            // Direct queries preserve texture bindings. Query failures leave zero
+            // metadata, which is refused by the same policy as known mismatches.
+            glGetTextureParameteriv(offered, GL_TEXTURE_TARGET, &donor.target);
+            if (donor.target == GL_TEXTURE_2D) {
+                glGetTextureLevelParameteriv(offered, 0, GL_TEXTURE_WIDTH, &donor.width);
+                glGetTextureLevelParameteriv(offered, 0, GL_TEXTURE_HEIGHT, &donor.height);
+                glGetTextureLevelParameteriv(
+                    offered, 0, GL_TEXTURE_INTERNAL_FORMAT, &donor.internal_format);
+                glGetTextureParameteriv(offered, GL_TEXTURE_MIN_FILTER, &donor.min_filter);
+                glGetTextureParameteriv(offered, GL_TEXTURE_MAG_FILTER, &donor.mag_filter);
+            }
+        }
+        if (const char* mismatch = GlassRevealDonorMismatch(
+                donor, static_cast<GLint>(extent.width), static_cast<GLint>(extent.height))) {
+            LUMINUMBRA_CORE_ERROR(
+                "glass_oit: borrowed reveal texture {} refused: {} mismatch", offered, mismatch);
+            m_reveal_borrowed = false;
+        }
+    }
+    m_accum_tex = make_target(GL_RGBA16F, "oit.accum");
+    m_reveal_tex = m_reveal_borrowed ? offered : make_target(GL_R16F, "oit.reveal");
+    if (!m_accum_tex || !m_reveal_tex)
+        return false;
+    glGenFramebuffers(1, &m_fbo);
+    if (!m_fbo)
+        return false;
+    glBindFramebuffer(GL_FRAMEBUFFER, m_fbo);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, m_accum_tex, 0);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT1, GL_TEXTURE_2D, m_reveal_tex, 0);
+    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, shared_depth);
+    Gl::label_gl_object(GL_FRAMEBUFFER, m_fbo, "oit.fbo");
+    bool complete = glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+    if (RetryGlassRevealAttachment(m_reveal_borrowed, complete)) {
+        LUMINUMBRA_CORE_ERROR(
+            "glass_oit: borrowed reveal attachment incomplete; using private texture");
+        m_reveal_borrowed = false;
+        m_reveal_tex = make_target(GL_R16F, "oit.reveal");
+        glFramebufferTexture2D(
+            GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT1, GL_TEXTURE_2D, m_reveal_tex, 0);
+        complete = glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+    }
+    if (!complete) {
+        LUMINUMBRA_CORE_ERROR("glass_oit: MRT FBO incomplete; OIT disabled");
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        glDeleteFramebuffers(1, &m_fbo);
+        m_fbo = 0;
+        return false;
+    }
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    return true;
+}
+
+GlassTargets::GlassTargets() = default;
+
+GlassTargets::~GlassTargets() {
+    reset();
+}
+
+void GlassTargets::reset() {
+    if (handle_)
+        glass_targets().retire(std::exchange(handle_, {}));
+    offer_ = 0;
+    incomplete_.reset();
+}
+
+bool GlassTargets::borrowed() const {
+    const auto* storage = glass_targets().find(handle_);
+    return storage && storage->m_reveal_borrowed;
+}
+
+bool GlassTargets::create(RenderResourceRegistry& resources, const LitScene& scene, Extent extent) {
+    constexpr auto maximum = static_cast<u32>(std::numeric_limits<GLsizei>::max());
+    const auto depth = Resources::name(resources, scene.depth);
+    const auto opaque = Resources::sampled_name(resources, scene.opaque, ViewDimension::Image2D);
+    if (attempted() || !extent.width || !extent.height || extent.width > maximum ||
+        extent.height > maximum || !valid_depth(depth, extent) || !valid_image(opaque, extent))
+        return false;
+    auto storage = std::make_unique<GlassStorage>();
+    storage->depth = scene.depth;
+    storage->extent = extent;
+    // The opaque snapshot remains live through accumulation. Even an otherwise
+    // compatible texture cannot be both a sampler and the reveal attachment.
+    const auto offered =
+        offer_ == opaque || offer_ == Resources::name(resources, scene.color) ? 0u : offer_;
+    if (!storage->create_targets(depth, offered) || !storage->ready()) {
+        // As in the original pass, keep failed private textures (including
+        // the current binding) until teardown. Never publish a partial MRT.
+        incomplete_ = std::move(storage);
+        return false;
+    }
+    if (storage->m_reveal_borrowed) {
+        const auto raw = resources.texture("ssao_raw");
+        storage->donor_handle = Resources::name(resources, raw) == offered
+                                    ? raw
+                                    : Resources::import_texture(resources, "glass.donor", offered);
+    }
+    const auto fbo = storage->m_fbo;
+    handle_ = glass_targets().insert(fbo, std::move(storage));
+    return static_cast<bool>(handle_);
+}
+
+bool Gl::draw_glass(const GlassAccum& draw) {
+    const auto* storage = resolve_targets(draw.resources, draw.targets, draw.extent);
+    const auto pane_vao = Resources::name(draw.resources, draw.pane);
+    const auto opaque =
+        Resources::sampled_name(draw.resources, draw.opaque, ViewDimension::Image2D);
+    if (!storage || storage->depth != draw.depth ||
+        !valid_program(draw.program, "glass_oit", {"u_opaqueScene"}) || draw.panes.empty() ||
+        draw.panes.size() > std::numeric_limits<GLsizei>::max() || !pane_vao ||
+        !glIsVertexArray(pane_vao) || !valid_stream(pane_vao, 0, 3, 6) ||
+        !valid_image(opaque, draw.extent) || opaque == storage->m_accum_tex ||
+        opaque == storage->m_reveal_tex ||
+        (GBufferDiagnosticCapture::Current() &&
+         (!draw.diagnostic_source || draw.diagnostic_source->handle() != draw.program)))
+        return false;
+
+    glBindFramebuffer(GL_FRAMEBUFFER, storage->m_fbo);
+    PreserveReplayObject(ReplayObjectKind::Framebuffer, storage->m_fbo);
+    constexpr GLenum bufs[] = {GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1};
+    glDrawBuffers(2, bufs);
+    glViewport(
+        0, 0, static_cast<GLsizei>(draw.extent.width), static_cast<GLsizei>(draw.extent.height));
+    constexpr GLfloat clear_accum[4] = {};
+    constexpr GLfloat clear_reveal[4] = {1, 1, 1, 1};
+    glClearBufferfv(GL_COLOR, 0, clear_accum);
+    glClearBufferfv(GL_COLOR, 1, clear_reveal);
+    glEnable(GL_DEPTH_TEST);
+    glDepthFunc(GL_GREATER);
+    glDepthMask(GL_FALSE);
+    glDisable(GL_CULL_FACE);
+    glEnable(GL_BLEND);
+    glBlendFunci(0, GL_ONE, GL_ONE);
+    glBlendFunci(1, GL_ZERO, GL_ONE_MINUS_SRC_ALPHA);
+
+    auto program = draw.program;
+    std::optional<GBufferDiagnosticAttachment> diagnostic_attachment;
+    if (auto* capture = GBufferDiagnosticCapture::Current()) {
+        diagnostic_attachment.emplace(storage->m_fbo,
+                                      storage->m_accum_tex,
+                                      DiagnosticExtent{draw.extent.width, draw.extent.height});
+        program = capture->variant(draw.diagnostic_source, false)->handle();
+    }
+    bind_program(program);
+    set_uniform(program, "u_view", draw.view);
+    set_uniform(program, "u_projection", draw.projection);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, opaque);
+    set_uniform(program, "u_opaqueScene", 0);
+    set_uniform(program, "u_screenSize", Vec2(draw.extent.width, draw.extent.height));
+    set_uniform(program, "u_cameraPos", draw.camera);
+    set_uniform(program, "u_refractionStrength", .35f);
+    GlassPaneBindings diagnostic_pane_locations;
+    const auto& pane_loc = pane_locations(
+        program == draw.program ? draw.bindings : diagnostic_pane_locations, program);
+    glBindVertexArray(pane_vao);
+    for (const GlassPaneItem& pane : draw.panes) {
+        glUniformMatrix4fv(pane_loc[kPaneModel], 1, GL_FALSE, &pane.model[0][0]);
+        glUniform3fv(pane_loc[kPaneTint], 1, &pane.tint[0]);
+        glUniform1f(pane_loc[kPaneThickness], pane.thickness);
+        if (auto* capture = GBufferDiagnosticCapture::Current()) {
+            capture->write_current({.mesh_path = {},
+                                    .shader_variant = "glass_oit",
+                                    .chunk = {},
+                                    .lod = 0,
+                                    .ownership = DiagnosticOwnership::Live,
+                                    .pass = DiagnosticPass::Forward,
+                                    .provenance = DiagnosticProvenance::Mesh,
+                                    .generated_mesh = "glass/unit-pane"});
+        }
+        AttributedGl::Submit(glDrawArrays, GLenum{GL_TRIANGLES}, 0, 6);
+    }
+    glBindVertexArray(0);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    glDisable(GL_BLEND);
+    glEnable(GL_CULL_FACE);
+    glDepthMask(GL_TRUE);
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    return true;
+}
+
+bool Gl::resolve_glass(const GlassResolve& draw) {
+    const auto* storage = resolve_targets(draw.resources, draw.targets, draw.extent);
+    const auto quad = Resources::name(draw.resources, draw.quad);
+    const auto destination = Resources::name(draw.resources, draw.destination);
+    if (!storage || !valid_program(draw.program, "glass_oit_resolve", {"u_accum", "u_reveal"}) ||
+        !quad || !glIsVertexArray(quad) || !valid_stream(quad, 0, 3, 4) ||
+        !valid_stream(quad, 1, 2, 4) || !valid_destination(destination, *storage))
+        return false;
+
+    glBindFramebuffer(GL_FRAMEBUFFER, destination);
+    glViewport(
+        0, 0, static_cast<GLsizei>(draw.extent.width), static_cast<GLsizei>(draw.extent.height));
+    glDisable(GL_DEPTH_TEST);
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    bind_program(draw.program);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, storage->m_accum_tex);
+    set_uniform(draw.program, "u_accum", 0);
+    glActiveTexture(GL_TEXTURE1);
+    glBindTexture(GL_TEXTURE_2D, storage->m_reveal_tex);
+    set_uniform(draw.program, "u_reveal", 1);
+    glBindVertexArray(quad);
+    AttributedGl::Submit(glDrawArrays, GLenum{GL_TRIANGLE_STRIP}, 0, 4);
+    glBindVertexArray(0);
+    glDisable(GL_BLEND);
+    glEnable(GL_DEPTH_TEST);
+    glActiveTexture(GL_TEXTURE0);
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    return true;
+}
+} // namespace Luminumbra::Rendering::Rhi

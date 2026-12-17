@@ -2,7 +2,7 @@
 
 #include <glad/glad.h>
 
-namespace Luminumbra::Rendering {
+namespace Luminumbra::Rendering::Rhi::Gl {
 
 // Zero-initialized queries fail closed. This value owns no GL resources; the
 // validation and retry decisions can also be used without a current context.
@@ -48,4 +48,4 @@ constexpr bool RetryGlassRevealAttachment(bool borrowed, bool complete) {
     return borrowed && !complete;
 }
 
-} // namespace Luminumbra::Rendering
+} // namespace Luminumbra::Rendering::Rhi::Gl

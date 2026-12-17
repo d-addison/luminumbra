@@ -58,8 +58,8 @@ and `server/` abbreviate `src/luminumbra_client/`, `src/luminumbra_common/` and
 | `common/ai/CreatureTickAdmission.h`, `Capture`, `Allows`, `ElapsedTicks` and `common/world/CreatureRegions.cpp`, `AdvanceCreatureRegions`, `Demote`, `StepTravel` | Admission caches pre-motion ownership and elapsed windows for full creatures. Due distant owners have integer coarse travel, frozen owners wait. Preserve this distinction from visual LOD. |
 | `common/ai/CreaturePersistence.h`, `kCreatureSchema`, `kCreatureControllerStampBytes`, `kCreatureControllerStampNodes` and `CreaturePersistence.cpp`, `AdoptLegacyController`, `CheckController`, `BuildCreatureSnapshot`, `ApplyCreatureSnapshot` | [Creature v1](../creature-entities.md) stamps Controller participation independently of velocity. Absent legacy metadata means false. True needs LocomotionState. Compact stamp allowances are at most 63 bytes and eight nodes per record. Runtime avatar slots are excluded. |
 | `common/world/CreatureRegions.cpp`, `AdmitCreature` and `common/world/GameSession.cpp`, `AdmitSessionCreatures`, `PrepareCreatureSave`, `LoadWorldStateFrom`, `StepCreatureAvatars` | A runtime physics bridge exists. Persistent sessions refuse physical participation at admission, save and restore. Enable all three together only after reconstruction works. |
-| `common/systems/PhysicsSystem.cpp`, `ControllerSchema`, `capture_player_owner`, `restore_player_owner`, `kOwnerVersion` and `PhysicsSystem.h`, `Persistence::OwnerContinuation` | Controller scalar version 1 distinguishes player and avatar, precision and stance/freeze flags. Rigid body version 2 is independent. The outer version 2 record has an optional player. Preserve these separate boundaries. |
-| `common/world/GameSession.h`, `OwnerContinuationOptions::owner_continuation` and `GameSession.cpp`, `SaveWorldStateToImpl`, `CaptureOwnerContinuation` | Exact owner capture defaults off. When enabled it requires a tick boundary, requests a full snapshot and checks the singleton to include the player. Replace that lookup during cutover. |
+| `common/systems/PhysicsSystem.cpp`, `ControllerSchema`, `capture_player_owner`, `restore_player_owner`, `kOwnerVersion` and `PhysicsSystem.h`, `Persistence::OwnerContinuation` | The [controller save format](@ref player-controller-save) uses scalar 1 for legacy Jolt flags and scalar 2 for isolated biped continuations. Rigid scalar 2 and the outer version 2 record retain their layouts. |
+| `common/world/GameSession.h`, `OwnerContinuationOptions::owner_continuation` and `GameSession.cpp`, `SaveWorldStateToImpl`, `CaptureOwnerContinuation` | Exact owner capture defaults off. It requires a tick boundary and a full snapshot. An explicit biped plan requires its stable registry player and ordered avatars. Legacy callers still capture the singleton when present. |
 
 ### Replication, replay and extensions
 
@@ -71,9 +71,9 @@ and `server/` abbreviate `src/luminumbra_client/`, `src/luminumbra_common/` and
 | `common/net/ReplicationEndpoint.cpp`, `ReplicationServer::BroadcastSnapshotEntities` | Snapshot generation sets the acknowledged tick from the latest inbound command, scopes interest around the client's avatar and can delta against acknowledged snapshots. Separate consumption from receipt and anchor interest to the controlled body. |
 | `common/net/ReplicationEndpoint.h`, `LocalPlayerPredictor::Reconcile` and `SnapshotInterpolator::Sample` | The legacy path replays constant-speed XZ steps and clamps remote interpolation at the ends. The isolated body fixture binds `BodyPrediction` and `BodySnapshotInterpolator` explicitly. |
 | `common/net/GnsTransport.cpp`, `GnsTransport::SendFrame`, `NetSocketsTransport.cpp`, `NetSocketsTransport::SendFrame`, `ReplicationEndpoint.cpp`, `ReplicationClient::SendUsercmd` and `NetworkSim.h`, `NetworkConditions`, `NetworkSim::Tick` | GNS maps delivery through the shared sockets adapter. Commands use unreliable delivery. The simulator schedules seeded delay, jitter and unreliable loss in ticks. Exercise that seam. |
-| `common/replay/ReplayStream.h`, `ReplayHeader`, `InputRecord`, `SupportedVersion`, `QueuedReplayRecorder` and `server/modes/Replay.cpp`, `RunRecord`, `RunReplay`, `CaptureCheckpoint` | LREC1 versions 3–8 carry opaque tick inputs. This server mode writes and requires empty records, checks every 30 ticks and at the end, and compares region schedules where enabled. A client frame replay alone cannot prove session replay. |
-| `common/world/AuthorityBootDescriptor.h`, `AuthorityBootDescriptor::kVersion`, `EncodeAuthorityBootDescriptor` and `common/ai/EcologyHash.h`, `ComputeEcologySubHash` | Boot version 1 has fixed gate and parameter slots. Regional ecology v3 hashes the serialized creature snapshot. Keep a distinct boot version and update the ecology domain tag when its projection changes. |
-| `server/ServerWorldRunner.cpp`, `ComputeWorldHashAndSubHashes`, `common/world/PlayerAvatar.h`, `BuildAvatarEntitySnapshot` and `common/core/SystemConfig.h`, `SimulationIdentityValues::kAuthorityRulesRevision` | Avatar projection feeds the entities sub-hash. The current compiled authority revision is 17. Bind future body rules and full state explicitly. |
+| `common/replay/ReplayStream.h`, `ReplayHeader`, `InputRecord`, `SupportedVersion`, `QueuedReplayRecorder` and `server/modes/Replay.cpp`, `RunRecord`, `RunReplay`, `CaptureCheckpoint` | The ordinary headless modes keep empty inputs on LREC1 versions 3–8. The explicit body fixture writes consumed inputs in version 9. Version 10 retains a diagnostic suffix. Both paths compare checkpoints every 30 ticks and at the end, plus region schedules where enabled. |
+| `common/world/AuthorityBootDescriptor.h`, `AuthorityBootDescriptor::kVersion`, `EncodeAuthorityBootDescriptor` and `common/ai/EcologyHash.h`, `ComputeEcologySubHash` | Boot version 1 keeps 25 gates and 46 parameters. Version 2 appends the pinned body identity, session epoch and initial source roster. Regional ecology v3 still hashes the serialized creature snapshot. |
+| `server/ServerWorldRunner.cpp`, `ComputeWorldHashAndSubHashes`, `common/world/PlayerAvatar.h`, `BuildAvatarEntitySnapshot` and `common/core/SystemConfig.h`, `SimulationIdentityValues::kAuthorityRulesRevision` | Both server hash paths use `BuildSessionEntityProjection`. An empty body roster preserves the avatar snapshot exactly. Body fixtures use the existing effective authority revision for the selected region setting. |
 | `common/mods/NativePluginLoader.h`, `NativePluginLoader::load` and `include/luminumbra/abi/luminumbra_abi.h`, `LumHostApi`, `LumPluginInfo` | Trust and exact binary pins are explicit. The C boundary has version, residency, rules revision and procedure lookup. Supply a typed C++ wrapper and retain that boundary. |
 
 ## One body, one tick {#body-core}
@@ -283,6 +283,23 @@ state, field/collision identities, seed and edit ticks for deterministic A/B
 playback. Compare correctness to each preset's own oracle here. Collect
 comparative tuning and performance evidence in v0.8.0.
 
+Open `player.state` and start **Body tuning (isolated course)** to step a
+fresh biped against a floor and a wall. The panel can stage use duration
+and turn cap edits, record the consumed commands and replay them under
+Balanced, Agile or Milsim. It has no live player input or save binding.
+An edit closes queued presses with terminal receipts. The active action
+keeps its original end tick and debit. A missing or negative peer vote
+leaves the old profile in force. Publication suspends prediction on a
+successful change until the host installs the new baseline.
+
+The development companion `BTRC` v1 embeds a v2 authority boot descriptor
+and A7.3 body tick records. It pins the build, seed, compiled preset bundle,
+rig and modules, each edit boundary and each owner's action revision. Replay
+requires the frozen terrain, support and field revisions and a matching
+digest of the integer collision candidates at every tick. Recording stops
+at 4096 ticks or 64 MiB and discards an incomplete recording. The existing
+`LREC1` reader, authority rules and save versions are unchanged.
+
 ## Feel and movement {#body-feel}
 
 The intended middle ground is immediate input feedback with a body that
@@ -395,6 +412,55 @@ The body caster needs explicit startup selection and a prepared body frame
 for the shadow pass. Existing clients select none of these adapters.
 These fixture choices remain subject to review before live selection.
 
+### Isolated traversal fixture
+
+The [A5.1 fixture](@ref body-a-51) registers the authority feature
+`traversal` with API major 1. Its 114-byte schema 1 slice retains the
+two-tick jump grace counter, solid address, landing support, original
+path anchors and cumulative proposal. The step debits stamina in
+hundredths on the accepted start. The generated profile charges 300
+for jump and 800 for vault. A refused step spends neither.
+
+Both sources use core jump and traverse. A V1 target of kind `Other`
+addresses an explicit solid by provider in the upper 32 bits, subshape
+in the lower 32 and the solid generation. Without a target the fixture
+can select the nearest legal descriptor. Module verbs 2 through 5 select
+vault, mantle, ladder and climb respectively. A release detaches from
+a climb or ladder. Module verb 6 addresses the starting sequence to
+cancel an active action. Core cancel still addresses queued presses.
+
+On entry the grip must lie strictly ahead of the body (+Z at zero yaw)
+and the feet must be outside the approach face. A rear or side grip
+refuses an explicit request with `Reach`. Contextual selection continues
+to the next candidate. A ledge tags the top of the box, so use the local
+Z rim facing the approach and keep the body heading through the crossing.
+A ladder still requires its tagged local +Z face. A ledge also supplies
+the explicit climb hold. The fixture uses a 20 mm hand probe and a 20 mm
+margin beyond the body radius for rail alignment and landing.
+
+Vault and mantle feet follow two parabolic segments meeting with zero
+vertical speed 120 mm above the top, at tick 7 of 12 and 13 of 21
+respectively. On each side, multiply the drop to that endpoint by the
+squared fraction of the interval measured from the apex. Round the drop
+to millimetres. For elapsed fraction `t` of the whole action, horizontal
+progress is `t² / (t² + (1-t)²)` for a mantle and
+`(t + 63 t² / (t² + 5 (1-t)⁵)) / 64` for a vault. The latter moves
+past the far rim before the steep descent. Pin these fractions to the
+nearest ten-thousandth at tick boundaries, then round cumulative local
+displacement to millimetres. Admission sweeps each segment in the frozen
+frame. Including hand and endpoint checks, one candidate needs 14 casts
+for a vault or 23 for a mantle. The feature requires a budget of at least
+23 casts within the shared 64. A clipped root step ends the action at the
+achieved pose, cancelling before commitment and falling afterwards without
+repaying lost travel.
+
+Climb and ladder exits cross 18 mm above the top to avoid early support
+snap. Recheck the remaining corridor and endpoint each tick. Limit each
+exit displacement to 50 mm, including the final descent to 9 mm and the
+last millimetre settled by the shared support cast. The fixture's 340 mm
+ladder crossing takes seven ticks and its 570 mm climb exit takes twelve.
+These fixture parameters require review before live selection.
+
 ### Manual posture and traversal
 
 Standing, crouching and prone use separate shape sets. Move one adjacent
@@ -427,6 +493,33 @@ resource debit, allowed hand usage and target. Reject incompatible simultaneous
 actions before spending. Milsim disables slide, dolphin-dive, aim assist and
 third person. The server can independently forbid third person, restrict an
 action or disable slide on any preset.
+
+### Isolated ground and shore fixture
+
+`TraversalMediumTimeline` opts into `ground.actions` with the compiled biped
+profile. No live host selects this adapter. Schema 1 stores the initiating
+edge sequence, world dive direction, slide rearm, consecutive water samples
+and last impact speed in a 14-byte slice. The common state carries the
+action, phase and medium. The ledger owns buffered presses and receipts.
+Module verbs 1–3 request slide, dive and dolphin-dive. Verb 4 addresses an
+active sequence. Core cancel still addresses a pending press. The fixture
+checks sprint at the last settled gait and allows a new slide after twelve
+complete ticks out of the action.
+
+The generated fixture charges one, two and three stamina points respectively
+on entry and four for its buffered jump. A dive covers 1.92 m and a
+dolphin-dive covers 3.2 m with a 360 mm peak. The solver sweeps the
+crouching or prone set and discards blocked travel. The downed body uses
+the prone set for at least twelve ticks. It tries both adjacent expansions
+in scratch and stays down until the full rise clears.
+
+The water fixture uses the frozen surface relative to the feet and the
+standing envelope height. At 70% immersion displacement balances unloaded
+mass. Each tick removes one quarter of the velocity error relative to the
+current and swimming wish, capped at 600 mm/s per component. Leaving the
+water removes thrust and drag immediately, even while the mode awaits a
+supported exit. The shared sweep applies world gravity once. These generated curves,
+costs and recovery values need review before live selection.
 
 ## Semantic rigs, motion and camera {#body-rig}
 
@@ -596,6 +689,40 @@ handling offsets and the resolved socket. Free-look never steers an item.
   configured cost and starts stagger. Drop, transfer, interruption and
   replay cannot apply a second impulse or duplicate an item.
 
+The isolated A6.1 fixture enters through `game::StepCustody`. Its `hands`
+feature keeps a 28-byte schema-1 slice with the typed object key, grab,
+charge and pending drop sequences, charge ticks and obstruction. The V1
+`handling.throw` press starts charging. Hands module verbs 1 and 2 address
+that press to release or cancel. Verb 3 addresses the grab to drop, and
+releasing grab also requests a drop. A blocked drop retries while attached.
+After a blocked throw the holder can cancel or issue another release.
+
+The fixture resolves claims in typed body order and stages catalogue
+objects in a copy of the ground store. A carried or thrown object retains
+its ground record and ID. A downed proxy keeps its actor key and has no
+independent movement writer. After all sweeps, the optional attachment
+hook checks placement against the resolved roster and other cargo before
+sampling end poses. A successful tick publishes the graph, body slices,
+ground changes and transfer events together. Live hosts leave the hook unset.
+
+The isolated A6.2 fixture selects `game::StepItemAim` around the same
+custody transaction. A catalogue item binds a grip, a sight socket and
+integer tuning to the resolved profile. The `ads` feature stores 55 bytes
+in schema 1, including the exact transition phase, eased fraction, lag,
+retained kick, last event, sight offset, constrained direction and assist
+selection and correction. The fixture uses a 2 kg reference mass and a
+synthetic impulse of 1° pitch and seeded ±0.25° yaw. The game confirms
+a newly started `handling.use` by its edge sequence on that tick. Repeated
+confirmations consume one response. A blocked grip or sight path suppresses
+the response, and refusal discards the entire tick including the RNG advance.
+
+The optional `aim_assist` feature requires server and mode permission and
+owner opt-in. Milsim and free-look disable it. The resolved
+`assist_max_ppm` scales the correction limit. Prediction and authority use
+the same integer solver and frozen target points. Both camera modes ease
+to the published sight while the action ray starts at the settled grip.
+The third-person boom and visual head pose remain presentation-only.
+
 ### A single melee clock
 
 `Ready → Windup → Release → Recovery → Ready` owns an action ID, elapsed
@@ -669,6 +796,39 @@ latency contract, with no claim of measured superiority.
    presentation for one or two ticks and drives bounded camera kick, audio
    and recoil. Simulation, buffering and the phase clock continue. Match
    predicted effects by ID and suppress duplicates on confirmation.
+
+### Isolated melee fixture
+
+The [A6.3 fixture](@ref body-a-63) runs `game::StepMelee` inside the
+custody transaction. Its authority feature `melee` uses schema 1 and 274
+bytes. Directional is the default. Set one of `five_way_flag` and
+`simple_flag` to 1 to choose a different scheme. The V1 melee edge needs
+a sector even for a Simple light attack, where the adapter ignores it.
+Guard uses the V1 press and release. Module verbs 1 through 8 select heavy,
+feint, morph, stance, correction, cancel, chain and counter respectively.
+Address a started attack by its initiating sequence for feint, morph,
+correction, cancel and chain. The ledger owns cancellation of queued input.
+The clock refuses presses outside the scheme buffer even if their V1
+deadline is later.
+
+The generated game table charges 300 or 500 stamina units for light or
+heavy attacks. The three-link chain uses sectors 1, 3, 5. The opposing
+sectors for 1 through 5 are 4, 5, 3, 1, 2. A parry costs 100, a shield
+block 200 and a weapon block 400. The fixture permits one hit per target
+per action. The attack arc is signed by sector and the braced path follows
+the socket. Hurt boxes follow body yaw and reject tilted local frames.
+Capsules follow their compiled role frames. Each active item shares the
+cast and pair counters with movement, including the initial overlap check
+and any tangent sweep.
+
+At 10 m/s the edge, blunt and tip values are 100, 70 and 125. A braced
+tip uses 175 at or above 8 m/s. Mass and closing speed cap at 4 kg and
+20 m/s. Region 1 multiplies by 1.5 and region 2 by 0.75. Protection and
+a glancing slide each halve the result. Region 2 damage of at least 30
+affects the next movement decision. The reference severity reaches 1
+at 20 kg·m/s before location, protection and slide adjustments. These
+values are generated test data pending review before live use. Published
+impacts drive `ImpactFeedback` independently of the simulation clock.
 
 ## AI and additional bodies {#body-creatures}
 
@@ -889,6 +1049,31 @@ smooths displacements up to 100 mm only while the presentation path is clear.
 These fixture choices leave live authority and saves unchanged.
 
 ### Reproduction
+
+The A7.3 server fixture takes a `BodyRecording` before tick one. It uses the
+compiled neutral biped and a deterministic patrol. A 24-byte module slice
+stores the source ID, policy epoch, first tick of the current control grant
+and a running digest of discrete actions. Repeated edge IDs add no action.
+It leaves default CLI recording and save authority unchanged. The fixture
+pins body, rig, item and module digests through the body Hello codec.
+Offsets use signed millimetres relative to the resolved spawn. The bounded
+roster names at most 64 owners by typed key and includes initial parent links.
+
+LREC1 version 9 uses authority boot descriptor 2. A tick has at most 128 KiB
+of body input and carries one grant per source in increasing source ID order.
+Each external source carries up to three canonical intent packets, its resolved
+gap length and its late receipts. A late press retains its original deadline
+and records any terminal decision reached on the consuming tick. A source
+transfer advances the target's control epoch and excludes commands from
+before the grant. A policy change advances the policy epoch. AI sources carry
+only the digest of the command to recompute. Playback validates the stream
+and the grants before world creation, then checks AI on each committed tick.
+Version 10 records the elided prefix boundary and digest for diagnostics.
+
+In the two-peer fixture, the lower client ID owns the first external typed
+key at boot. Peer slots stay separate until both commands are available.
+Only the settled result reaches the recorder, in source order. Client ID,
+lookahead and arrival order are absent from the consumed set.
 
 Project canonical bodies sorted by typed ID into the entities check alongside
 avatars, including authority digests, action queues, control links, motion,

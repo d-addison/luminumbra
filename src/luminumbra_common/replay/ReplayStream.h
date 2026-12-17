@@ -26,9 +26,8 @@
 //    version mismatch loudly (Factorio replays break silently across versions;
 //    we refuse instead).
 //
-// The format is engine-generic: it knows about ticks, opaque per-tick input
-// blobs, and hash checkpoints. It knows NOTHING about voxels, biomes, cameras,
-// or any game concept.
+// Versions 3–8 retain opaque inputs. The body family validates the entire
+// consumed set against the declared boot roster before any world is created.
 
 #include <array>
 #include <cstddef>
@@ -72,8 +71,18 @@ inline constexpr std::uint16_t kLrec1BootElidedVersion = 6;
 // u32 little-endian length and canonical WSC1 bytes after preset_content_hash.
 inline constexpr std::uint16_t kLrec1WeatherVersion = 7;
 inline constexpr std::uint16_t kLrec1WeatherElidedVersion = 8;
+// Consumed body ticks and boot descriptor v2. Version 10 is diagnostic only.
+inline constexpr std::uint16_t kLrec1BodyVersion = 9;
+inline constexpr std::uint16_t kLrec1BodyElidedVersion = 10;
+[[nodiscard]] inline bool BodyVersion(std::uint16_t version) {
+    return version == kLrec1BodyVersion || version == kLrec1BodyElidedVersion;
+}
+[[nodiscard]] inline bool HasBootDescriptor(std::uint16_t version) {
+    return version == kLrec1BootVersion || version == kLrec1BootElidedVersion ||
+           BodyVersion(version);
+}
 [[nodiscard]] inline bool SupportedVersion(std::uint16_t version) {
-    return version >= kLrec1Version && version <= kLrec1WeatherElidedVersion;
+    return version >= kLrec1Version && version <= kLrec1BodyElidedVersion;
 }
 [[nodiscard]] inline bool WeatherVersion(std::uint16_t version) {
     return version == kLrec1WeatherVersion || version == kLrec1WeatherElidedVersion;
@@ -82,11 +91,11 @@ inline constexpr std::uint16_t kLrec1WeatherElidedVersion = 8;
 [[nodiscard]] inline bool PlaybackVersion(std::uint16_t version) {
     return version == kLrec1Version || version == kLrec1ElidedVersion ||
            version == kLrec1BootVersion || version == kLrec1BootElidedVersion ||
-           WeatherVersion(version);
+           WeatherVersion(version) || version == kLrec1BodyVersion;
 }
 [[nodiscard]] inline bool ElidedVersion(std::uint16_t version) {
     return version == kLrec1ElidedVersion || version == kLrec1BootElidedVersion ||
-           version == kLrec1WeatherElidedVersion;
+           version == kLrec1WeatherElidedVersion || version == kLrec1BodyElidedVersion;
 }
 inline constexpr char kLrec1Trailer[8] = {'L', 'R', 'E', 'C', 'E', 'N', 'D', '1'};
 // Upper word 1 tags a resolved uint32 seed in the existing u64 header slot.
@@ -96,7 +105,7 @@ inline constexpr std::uint64_t kResolvedSeedTag = UINT64_C(1) << 32;
 enum class RecordType : std::uint8_t {
     Input = 0x01,        // per-tick input set (may be empty -- valid + compact)
     Checkpoint = 0x02,   // world_hash + authoritative sub-hashes at a tick
-    ElidedPrefix = 0x03, // versions 4/6/8 diagnostic suffix: tick and removed-prefix digest
+    ElidedPrefix = 0x03, // versions 4/6/8/10 diagnostic suffix: tick and removed-prefix digest
 };
 
 // Session boot parameters -- everything ServerWorldRunner boots from, so a
@@ -122,10 +131,16 @@ struct ReplayHeader {
     // Same opaque content identity as Hello. Preserve the complete captured
     // value, including any simulation binding after the resolved preset hash.
     std::string preset_content_hash;
-    // Required only for versions 5/6; absent in every other version.
+    // Required only for versions 5/6 and 9/10; absent in every other version.
     std::optional<world::AuthorityBootDescriptor> authority_boot = std::nullopt;
     // Canonical WSC1, at most 856 bytes; present only in versions 7/8.
     std::string weather_schedule;
+
+    [[nodiscard]] const BodyReplayBoot* BodyBoot() const {
+        if (!authority_boot.has_value() || !authority_boot->bodies.has_value())
+            return nullptr;
+        return &*authority_boot->bodies;
+    }
 };
 
 // Shared producer capture. Workload fields (rosters, anchor policy and parked
@@ -169,14 +184,17 @@ enum class ConfigurationRefusal {
     SimulationContentIdentityMismatch
 };
 
+[[nodiscard]] bool ValidBootHeader(const ReplayHeader& header);
+
 [[nodiscard]] inline bool ConfigurationMatches(const ReplayHeader& header,
                                                const std::string& live_identity,
                                                const std::string& live_preset_hash,
                                                ConfigurationRefusal* refusal = nullptr) {
     auto reason = ConfigurationRefusal::None;
     if (!PlaybackVersion(header.version) ||
-        ((header.version == kLrec1BootVersion || header.version == kLrec1BootElidedVersion) !=
-         header.authority_boot.has_value()) ||
+        HasBootDescriptor(header.version) != header.authority_boot.has_value() ||
+        BodyVersion(header.version) != (header.BodyBoot() != nullptr) ||
+        (BodyVersion(header.version) && !ValidBootHeader(header)) ||
         (header.authority_boot && header.authority_boot->system_config_identity != live_identity) ||
         WeatherVersion(header.version) != !header.weather_schedule.empty() ||
         live_identity.empty() || header.system_config_identity != live_identity) {
@@ -189,13 +207,11 @@ enum class ConfigurationRefusal {
     return reason == ConfigurationRefusal::None;
 }
 
-// One per-tick input record. The headless smoke has no player inputs today, so
-// `inputs` is typically empty -- the format still carries the (empty) set so the
-// stream shape is identical once  feeds real inputs. `inputs` is an
-// OPAQUE engine-generic blob: the input encoding is the transport's concern.
+// Versions 3–8 preserve the transport's opaque blob, including zero bytes.
+// Body versions require exactly one encoded BodyTickRecord per consumed tick.
 struct InputRecord {
     std::uint64_t tick = 0;
-    std::vector<std::uint8_t> inputs; // opaque; empty is valid and compact
+    std::vector<std::uint8_t> inputs;
 };
 
 // One checkpoint record: the world_hash + authoritative sub-hashes at a tick.
@@ -265,6 +281,8 @@ private:
     std::vector<std::uint8_t> m_buffer; // header + records, flushed on Finalize
     std::uint64_t m_input_count = 0;
     std::uint64_t m_checkpoint_count = 0;
+    std::optional<BodyTickCursor> m_body_cursor;
+    std::uint64_t m_body_checkpoint = 0;
     bool m_open = false;
     std::unique_ptr<const Persistence::ReplayPairReadGuard> m_replacement_guard;
 };
@@ -362,6 +380,8 @@ private:
 
     bool m_regions = false;
     ReplayHeader m_header;
+    std::optional<BodyTickCursor> m_body_cursor;
+    std::uint64_t m_body_checkpoint = 0;
     std::string m_directory;
     std::ofstream m_output;
     std::deque<Segment> m_segments;
@@ -453,7 +473,7 @@ struct ReplayReadLimits {
 // are unchanged. Limits do not constrain tick values or the encoded file size.
 // Admission, resource, seek, read, and allocation failures return nullopt;
 // Malformed 3/4/7/8 record tails retain their parsed prefix with truncated=true.
-// Versions 5/6 require a valid descriptor and a complete, exact stream.
+// Versions 5/6 and 9/10 require a valid descriptor and a complete, exact stream.
 // Versions 7/8 require a valid canonical WSC1 schedule before publishing any state.
 std::optional<ReplayContents> ReadReplay(const std::string& path);
 std::optional<ReplayContents> ReadReplay(const std::string& path, ReplayReadLimits limits);
@@ -462,7 +482,7 @@ std::optional<ReplayContents> ReadReplay(const std::string& path, ReplayReadLimi
 // The caller retains ownership and must prevent concurrent modification. Stream
 // exceptions are contained by the same refusal boundary as file reads.
 std::optional<ReplayContents> ReadReplay(std::istream& input, ReplayReadLimits limits = {});
-// Diagnostic overloads. Versions 5/6 reject every malformed tail atomically;
+// Diagnostic overloads. Versions 5/6 and 9/10 reject every malformed tail atomically;
 // versions 3/4/7/8 retain parsed-prefix/truncated behaviour.
 std::optional<ReplayContents>
 ReadReplay(const std::string& path, ReplayReadLimits limits, std::string& error);

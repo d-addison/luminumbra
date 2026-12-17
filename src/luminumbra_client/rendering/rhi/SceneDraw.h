@@ -11,6 +11,9 @@ struct Vertex;
 struct SkinnedVertex;
 
 namespace Rhi {
+namespace Gl {
+class Resources;
+}
 
 // Geometry owns its vertex and element storage. A generated draw uses only
 // the vertex ID. All three forms carry an explicit vertex limit.
@@ -33,6 +36,7 @@ public:
     }
 
 private:
+    friend class Gl::Resources;
     explicit SceneGeometry(GeometryHandle handle)
         : handle_(handle) {}
     GeometryHandle handle_;
@@ -87,7 +91,10 @@ private:
 enum class SceneDestination {
     Offscreen,
     Inherited, // Require this same non-window target and viewport on entry.
-    Window
+    Window,
+    // The caller owns the complete stage, including raster state. Keep the
+    // last sampled unit active (or the caller's unit for an untextured draw).
+    InheritedStage
 };
 // Normalized attachments take floating point outputs. Integer IDs require
 // an explicit matching scalar class. An empty span selects depth only.
@@ -102,6 +109,8 @@ struct SceneTarget {
     Extent extent;
     SceneDestination destination = SceneDestination::Offscreen;
     std::span<const SceneColor> colors{&default_color, 1};
+    u32 first_color = 0;         // Inherited stages can route output zero to albedo.
+    bool diagnostic_ids = false; // Additional sparse integer output at location 6.
 };
 enum class Topology {
     Triangles,
