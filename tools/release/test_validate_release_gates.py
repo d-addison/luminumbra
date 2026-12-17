@@ -20,6 +20,9 @@ import tempfile
 import unittest
 from unittest import mock
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools/ci"))
+from fault_paths import same_path
+
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import validate_release_gates as gate
 from test_native_smoke import smoke_record
@@ -1154,7 +1157,7 @@ class RecordTests(unittest.TestCase):
             root_reads = 0
             def replaced_root(path, **kwargs):
                 nonlocal root_reads
-                if Path(path) == root:
+                if same_path(path, root):
                     root_reads += 1
                     if root_reads > 1:
                         return other_directory

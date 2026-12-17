@@ -24,6 +24,9 @@ from pathlib import Path
 from unittest import mock
 from typing import Dict, List, Optional, Sequence, Tuple
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools/ci"))
+from fault_paths import same_path
+
 # Import from this directory even under `python3 -I`, which drops the script directory from sys.path.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import verify_release as verifier  # noqa: E402
@@ -372,13 +375,13 @@ def report_symlink(link: Path, target: Path):
             original_lexists = os.path.lexists
             original_islink = os.path.islink
             def lstat(path, *args, **kwargs):
-                if Path(path) == link:
+                if same_path(path, link):
                     return mock.Mock(st_mode=stat.S_IFLNK)
                 return original_lstat(path, *args, **kwargs)
             def lexists(path):
-                return Path(path) == link or original_lexists(path)
+                return same_path(path, link) or original_lexists(path)
             def islink(path):
-                return Path(path) == link or original_islink(path)
+                return same_path(path, link) or original_islink(path)
             stack.enter_context(mock.patch.object(os, "lstat", new=lstat))
             stack.enter_context(mock.patch.object(Path, "lstat", new=lstat))
             # Windows native existence and link queries can bypass lstat.
