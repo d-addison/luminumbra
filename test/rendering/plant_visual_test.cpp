@@ -132,8 +132,8 @@ TEST_F(PlantVisualTest, ReloadReproducesUploadedVerticesDespiteDifferentHandles)
         const auto before = Vertices();
         ASSERT_FALSE(before.empty());
         const auto signature = pass.signature();
-        const auto bytes =
-            E::SerializeEntityRegistrySnapshotJson(F::BuildPlantEntitySnapshot(registry));
+        const auto bytes = E::SerializeEntityRegistrySnapshotJson(
+            F::BuildPlantEntitySnapshot(registry, std::uint64_t{18}));
         E::EntityRegistrySnapshot saved;
         std::vector<std::string> errors;
         ASSERT_TRUE(E::LoadEntityRegistrySnapshotJson(bytes, saved, errors));
