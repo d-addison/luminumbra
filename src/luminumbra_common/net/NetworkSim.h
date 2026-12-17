@@ -53,6 +53,7 @@ private:
     struct PendingFrame {
         std::uint64_t deliver_tick = 0;
         std::uint64_t seq = 0;
+        FrameDelivery delivery = FrameDelivery::Reliable; // the class the sender asked for
         std::vector<std::uint8_t> data;
     };
 
@@ -82,12 +83,20 @@ private:
         PendingFrame pf;
         pf.deliver_tick = m_tick + static_cast<std::uint64_t>(delay);
         pf.seq = seq;
+        pf.delivery = d;
         pf.data = f;
         (isA ? m_ab : m_ba).push_back(std::move(pf));
         return true;
     }
 
     bool Recv(bool isA, std::vector<std::uint8_t>& out) {
+        FrameDelivery ignored = FrameDelivery::Reliable;
+        return Recv(isA, out, ignored);
+    }
+
+    // Both classes are jittered; the receiver sees the class the sender used, as the
+    // real sockets transports report it.
+    bool Recv(bool isA, std::vector<std::uint8_t>& out, FrameDelivery& delivery) {
         std::deque<PendingFrame>& q = isA ? m_ba : m_ab; // A receives from the B->A queue
         int best = -1;
         for (int i = 0; i < static_cast<int>(q.size()); ++i) {
@@ -105,6 +114,7 @@ private:
         if (best < 0)
             return false;
         out = std::move(q[static_cast<std::size_t>(best)].data);
+        delivery = q[static_cast<std::size_t>(best)].delivery;
         q.erase(q.begin() + best);
         return true;
     }
@@ -129,6 +139,10 @@ private:
         }
         bool TryReceiveFrame(std::vector<std::uint8_t>& out) override {
             return m_sim->Recv(m_isA, out);
+        }
+        bool TryReceiveFrameWithDelivery(std::vector<std::uint8_t>& out,
+                                         FrameDelivery& delivery) override {
+            return m_sim->Recv(m_isA, out, delivery);
         }
         [[nodiscard]] bool IsPeerConnected() const override {
             return m_sim->PeerOpen(m_isA);

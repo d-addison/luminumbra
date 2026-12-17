@@ -1,7 +1,10 @@
 #include "ShadowPass.h"
 #include "../FarWorldReplay.h"
+#include "../PerfLeverEnvironment.h"
+#include "GBufferPass.h"
 #include "core/Profiler.h"
 #include "rendering/AttributedGl.h"
+#include "rendering/rhi/gl/Resources.h"
 
 #include "../RenderResourceRegistry.h"
 #include "PassGlHelpers.h"
@@ -43,6 +46,7 @@ ShadowPass::ShadowPass() = default;
 ShadowPass::~ShadowPass() = default;
 
 void ShadowPass::init_shader(const std::filesystem::path& root_path) {
+    m_schedule.invalidate();
     m_tint_locations.Reset();
     m_shadow_shader =
         std::make_unique<Shader>((root_path / "res/shaders/shadow_map.vert").string().c_str(),
@@ -82,8 +86,8 @@ bool ShadowPass::init_shadow_map(RenderResourceRegistry& registry) {
     depth_desc.border_color[3] = 1.0f;
     depth_desc.expected_layout = "depth_attachment";
     depth_desc.debug_label = "shadow.depth_cascades";
-    m_shadow_map.depth_texture_array =
-        registry.create_texture("shadow_depth_cascades", depth_desc).id;
+    m_shadow_map.depth_texture_array = Rhi::Gl::Resources::name(
+        registry, registry.create_texture("shadow_depth_cascades", depth_desc));
     if (!m_shadow_map.depth_texture_array)
         return false;
 
@@ -91,7 +95,8 @@ bool ShadowPass::init_shadow_map(RenderResourceRegistry& registry) {
     fbo_desc.attachments = {{GL_DEPTH_ATTACHMENT, "shadow_depth_cascades"}};
     fbo_desc.no_color = true;
     fbo_desc.debug_label = "shadow.fbo";
-    m_shadow_map.fbo_id = registry.create_fbo("shadow_fbo", fbo_desc).id;
+    m_shadow_map.fbo_id =
+        Rhi::Gl::Resources::name(registry, registry.create_fbo("shadow_fbo", fbo_desc));
     if (m_shadow_map.fbo_id == 0) {
         LUMINUMBRA_CORE_ERROR("Shadow Map FBO not complete!");
         destroy_shadow_map(registry);
@@ -122,7 +127,8 @@ bool ShadowPass::init_shadow_map(RenderResourceRegistry& registry) {
     tint_desc.border_color[3] = 1.0f;
     tint_desc.expected_layout = "color_attachment";
     tint_desc.debug_label = "shadow.tint_cascades";
-    m_tint_texture_array = registry.create_texture("shadow_tint_cascades", tint_desc).id;
+    m_tint_texture_array = Rhi::Gl::Resources::name(
+        registry, registry.create_texture("shadow_tint_cascades", tint_desc));
     if (!m_tint_texture_array) {
         destroy_shadow_map(registry);
         return false;
@@ -135,7 +141,8 @@ bool ShadowPass::init_shadow_map(RenderResourceRegistry& registry) {
     tint_fbo_desc.attachments = {{GL_COLOR_ATTACHMENT0, "shadow_tint_cascades"},
                                  {GL_DEPTH_ATTACHMENT, "shadow_depth_cascades"}};
     tint_fbo_desc.debug_label = "shadow.tint_fbo";
-    m_tint_fbo = registry.create_fbo("shadow_tint_fbo", tint_fbo_desc).id;
+    m_tint_fbo =
+        Rhi::Gl::Resources::name(registry, registry.create_fbo("shadow_tint_fbo", tint_fbo_desc));
     if (m_tint_fbo == 0) {
         LUMINUMBRA_CORE_ERROR("Shadow tint FBO not complete!");
         destroy_shadow_map(registry);
@@ -164,10 +171,11 @@ bool ShadowPass::set_resolution(RenderResourceRegistry& registry, u32 resolution
                                       tint->height == resolution;
         if (!already_replaced && !registry.replace_targets(extents))
             return false;
-        m_shadow_map.depth_texture_array = registry.texture("shadow_depth_cascades").id;
-        m_shadow_map.fbo_id = registry.fbo("shadow_fbo").id;
-        m_tint_texture_array = registry.texture("shadow_tint_cascades").id;
-        m_tint_fbo = registry.fbo("shadow_tint_fbo").id;
+        m_shadow_map.depth_texture_array =
+            Rhi::Gl::Resources::texture_name(registry, "shadow_depth_cascades");
+        m_shadow_map.fbo_id = Rhi::Gl::Resources::target_name(registry, "shadow_fbo");
+        m_tint_texture_array = Rhi::Gl::Resources::texture_name(registry, "shadow_tint_cascades");
+        m_tint_fbo = Rhi::Gl::Resources::target_name(registry, "shadow_tint_fbo");
         clear_tint();
     }
     m_shadow_map.resolution = resolution;
@@ -263,8 +271,11 @@ ShadowPass::execute_external(const RenderContext& ctx, const ShadowPassInput& in
     return execute(ctx, input, CallerState::QueryExternal());
 }
 
-std::array<TerrainSubmitStats, ShadowMap::CASCADE_COUNT> ShadowPass::execute(
-    const RenderContext& ctx, const ShadowPassInput& input, const CallerState& caller) {
+std::array<TerrainSubmitStats, ShadowMap::CASCADE_COUNT>
+ShadowPass::execute(const RenderContext& ctx,
+                    const ShadowPassInput& input,
+                    const CallerState& caller,
+                    GBufferPass* body_casters) {
     LUMIN_PROFILE_ZONE_N("GL ShadowPass.execute");
     std::array<TerrainSubmitStats, ShadowMap::CASCADE_COUNT> cascade_stats{};
     if (!m_shadow_shader || m_shadow_map.fbo_id == 0 || m_shadow_map.depth_texture_array == 0) {
@@ -286,13 +297,49 @@ std::array<TerrainSubmitStats, ShadowMap::CASCADE_COUNT> ShadowPass::execute(
 
     // Cascades the schedule skips keep their depth layer and the light-space matrix they
     // were rendered with; the lighting pass reads these matrices, so they stay paired.
-    const ShadowCascadeSchedule::Mask render_cascade =
-        m_schedule.plan({.frame_index = input.frame_index,
-                         .camera_position = input.camera_position,
-                         .camera_forward = input.camera_forward,
-                         .light_direction = input.light_direction,
-                         .resize_generation = input.resize_generation,
-                         .force_full_refresh = input.force_full_refresh});
+    // Animated owners invalidate even amortised layers on entry, motion and removal.
+    const bool has_body = body_casters && body_casters->has_body_caster() && !ctx.frozen_replay;
+    if (has_body || m_had_body)
+        m_schedule.invalidate();
+    m_had_body = has_body;
+    const bool consecutive = m_last_frame && input.frame_index == *m_last_frame + 1;
+    if (!consecutive || m_schedule.refresh_pending())
+        for (auto& layer : m_layers)
+            layer.reset();
+    m_last_frame.reset(); // Exceptions must invalidate every partially updated layer.
+    auto render_cascade = m_schedule.plan({.frame_index = input.frame_index,
+                                           .camera_position = input.camera_position,
+                                           .camera_forward = input.camera_forward,
+                                           .light_direction = input.light_direction,
+                                           .resize_generation = input.resize_generation,
+                                           .force_full_refresh = input.force_full_refresh});
+    // Only reuse opaque terrain whose complete revision the caller owns.
+    // Animated foliage and glass may change without a terrain upload. Preserve
+    // explicit interval scheduling, capture refreshes and frozen replay.
+    const bool cacheable = !has_body && PerformanceLevers().Enabled(PerfLever::ShadowReuse) &&
+                           input.terrain_revision && !ctx.frozen_replay &&
+                           !input.force_full_refresh && !m_schedule.amortised() &&
+                           (!input.glass_items || input.glass_items->empty()) &&
+                           m_shadow_shader->IsValid();
+    for (std::size_t layer = 0; layer < m_layers.size(); ++layer) {
+        auto& saved = m_layers[layer];
+        if (!cacheable || (m_tree_casters_enabled && m_has_trees && m_tree_caster_draw &&
+                           layer < static_cast<std::size_t>(kTreeCasterCascades))) {
+            saved.reset();
+            continue;
+        }
+        const Layer key{*input.terrain_revision,
+                        input.resize_generation,
+                        m_shadow_shader->ProgramGeneration(),
+                        light_space_matrices[layer],
+                        input.camera_position,
+                        input.camera_forward,
+                        input.light_direction,
+                        caller.cull_enabled};
+        if (saved && *saved == key)
+            render_cascade[layer] = false;
+        saved = key;
+    }
     ShadowCascadeSchedule::MergeMatrices(
         m_shadow_map.light_space_matrices, light_space_matrices, render_cascade);
     glViewport(0,
@@ -344,6 +391,10 @@ std::array<TerrainSubmitStats, ShadowMap::CASCADE_COUNT> ShadowPass::execute(
                 glEnable(GL_CULL_FACE);
             else
                 glDisable(GL_CULL_FACE);
+            m_shadow_shader->use();
+        }
+        if (has_body) {
+            body_casters->draw_shadow_casters(light_space_matrices[static_cast<std::size_t>(i)]);
             m_shadow_shader->use();
         }
     }
@@ -418,6 +469,7 @@ std::array<TerrainSubmitStats, ShadowMap::CASCADE_COUNT> ShadowPass::execute(
     }
 
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    m_last_frame = input.frame_index;
     return cascade_stats;
 }
 

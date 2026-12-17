@@ -1,6 +1,7 @@
 #pragma once
 
 #include "FarWorldSessionLimits.h"
+#include <utility>
 
 namespace Luminumbra::Rendering {
 // Owner-thread refresh orchestration, inactive until explicitly configured.
@@ -35,9 +36,12 @@ public:
     // refresh this replaces only the single successor, never the accepted source.
     // Empty/invalid requests preserve both active and queued transactions.
     bool Request(std::span<const World::FarTileKey> keys);
-    // At most one pump per increasing prepared-frame number. Source copy/read
-    // remain synchronous bounded calls; their entire elapsed cost is measured.
-    Phase Pump(std::uint64_t frame, bool benchmark_warmup = false);
+    // At most one pump per increasing prepared-frame number. Only the
+    // publication snapshot needs the owner boundary, and before_copy runs
+    // right before it. Play polls saved reads.
+    Phase Pump(std::uint64_t frame,
+               bool benchmark_warmup = false,
+               const World::FarWorldAuthorityProducer::BeforeCopy& before_copy = {});
     void Cancel();
     Phase phase() const;
     const FarWorldRefreshWork& work() const;
@@ -64,5 +68,20 @@ private:
     FarWorldRefusal refusal_ = FarWorldRefusal::None;
     FarWorldRefreshWork work_;
     World::FarWorldAuthorityProducer::FrozenResult failure_;
+};
+
+// Keep the worker boundary pending across any number of readiness checks.
+// Waiting can finish or refuse a target, but only a later Pump can begin a copy.
+class FarStreamWait {
+public:
+    bool Take(FarWorldSessionController::Phase phase, bool requested, bool defer) noexcept {
+        pending_ = pending_ || requested;
+        if (defer && phase == FarWorldSessionController::Phase::Waiting)
+            return false;
+        return std::exchange(pending_, false);
+    }
+
+private:
+    bool pending_ = false;
 };
 } // namespace Luminumbra::Rendering

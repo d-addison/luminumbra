@@ -389,7 +389,7 @@ TEST_P(SimBudgetWorldParity, PollinationIndexMatchesBruteForceWorldHash) {
             EXPECT_EQ(stats.crossed, count);
         }
         const auto bytes = Luminumbra::Ecs::SerializeEntityRegistrySnapshotJson(
-            F::BuildPlantEntitySnapshot(registry, true));
+            F::BuildPlantEntitySnapshot(registry));
         const auto hash = runner.ComputeWorldHash();
         ASSERT_FALSE(hash.empty());
         if (indexed) {

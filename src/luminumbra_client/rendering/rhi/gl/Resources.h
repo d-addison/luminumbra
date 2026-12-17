@@ -1,0 +1,92 @@
+#pragma once
+
+#include "../../RenderResourceRegistry.h"
+#include "../GraphicsDevice.h"
+#include "LegacyResources.h"
+#include "ResourceTable.h"
+
+namespace Luminumbra::Rendering::Rhi::Gl {
+
+struct TextureBinding {
+    u32 image = 0;
+    u32 target = 0;
+    unsigned unit = 0;
+};
+bool draw_scene(const SceneDraw&, std::span<const TextureBinding>);
+
+struct MeshNames {
+    u32 vao, vbo, ebo;
+};
+
+// Native interop for context construction and remaining direct GL users.
+// Imports are borrowed. Release them before the external owner recycles a name.
+class Resources {
+public:
+    // Read-only aliases until the final G-buffer migration.
+    static MeshNames mesh_names(GeometryHandle handle);
+
+    // A UI owner can retain many simultaneous, unnamed instances of the
+    // same resource. Each borrow has its own lifetime, including on resize.
+    template<ResourceKind K>
+    static Handle<K> track(RenderResourceRegistry& registry, u32 object) {
+        return registry.m_imports->insert<K>(object);
+    }
+
+    static TextureHandle import_texture(RenderResourceRegistry& registry,
+                                        std::string_view name,
+                                        u32 object,
+                                        ViewDimension dimension = ViewDimension::Image2D) {
+        return registry.m_imports->borrow<ResourceKind::Texture>(name, object, dimension);
+    }
+    static TargetHandle
+    import_target(RenderResourceRegistry& registry, std::string_view name, u32 object) {
+        return registry.m_imports->borrow<ResourceKind::Target>(name, object);
+    }
+    static GeometryHandle
+    import_geometry(RenderResourceRegistry& registry, std::string_view name, u32 object) {
+        return registry.m_imports->borrow<ResourceKind::Geometry>(name, object);
+    }
+
+    static FullscreenInputs fullscreen_inputs(RenderResourceRegistry& registry, u32 quad) {
+        return {registry.lit_scene(),
+                registry.texture("gbuffer_depth"),
+                import_geometry(registry, "screen_quad", quad)};
+    }
+
+    static u32 texture_name(const RenderResourceRegistry& registry, std::string_view key) {
+        return name(registry, registry.texture(key));
+    }
+    static u32 target_name(const RenderResourceRegistry& registry, std::string_view key) {
+        return name(registry, registry.fbo(key));
+    }
+    static u32 depth_name(const RenderResourceRegistry& registry, std::string_view key) {
+        return name(registry, registry.renderbuffer(key));
+    }
+
+    // Old GL passes still consume raw bindings in RenderContext. Keep that
+    // conversion out of the registry and never import owned storage twice.
+    static Rendering::TextureHandle
+    legacy_texture(RenderResourceRegistry& registry, std::string_view key, u32 object) {
+        if (registry.owns_texture(key))
+            return {name(registry, registry.texture(key))};
+        return {name(registry, import_texture(registry, key, object))};
+    }
+
+    static u32 sampled_name(const RenderResourceRegistry& registry,
+                            TextureHandle handle,
+                            ViewDimension dimension) {
+        auto* slot = registry.m_table->find(handle);
+        if (!slot)
+            slot = registry.m_imports->find(handle);
+        return slot && slot->dimension == dimension ? slot->object : 0;
+    }
+    template<ResourceKind K>
+    static u32 name(const RenderResourceRegistry& registry, Handle<K> handle) {
+        auto* slot = registry.m_table->find(handle);
+        if (!slot)
+            slot = registry.m_imports->find(handle);
+        return slot ? slot->object : 0;
+    }
+};
+
+} // namespace Luminumbra::Rendering::Rhi::Gl

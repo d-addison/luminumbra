@@ -1,50 +1,131 @@
 #pragma once
 
-#include <glad/glad.h>
-
+#include <cstdint>
+#include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <vector>
 
-// shader-resource REFLECTION + layout validation.
-//
-// At program-link time we introspect the linked GL program's declared resource
-// layout -- the samplers it actually uses (name + GL type + default texture unit),
-// the uniform / shader-storage blocks (name + binding point), and the fragment
-// outputs (name + location). A pass then declares the bindings it ADOPTS for that
-// shader (the units/types it will glActiveTexture+glBindTexture into) and we
-// validate that declaration against the reflected layout. A mismatch -- a missing
-// sampler, a wrong binding point, or (the "renders garbage" bug) a TYPE mismatch
-// such as binding a sampler2DArray where the shader declares sampler2D -- is
-// reported loudly instead of silently producing a corrupt frame.
-//
-// ReflectedLayout is backend-neutral: linked OpenGL introspection and compiled
-// shader reflection both produce the same validation input.
-//
-// Reflection-only: every call here is a read-only GL program query
-// (glGetProgramInterfaceiv / glGetProgramResource*) plus glGetUniformiv to read a
-// sampler's post-link unit. None of it touches framebuffer/pipeline state, so it
-// is pixel-neutral by construction.
-
 namespace Luminumbra::Rendering {
 
-// --- Reflected (introspected) layout ----------------------------------------
+// Shared by pass declarations, linked programs and compiled shader reflection.
+// Preserve the sampled scalar type, shape and comparison semantics independently
+// of the native API's type codes.
+enum class SamplerType {
+    Unknown,
+    Sampler1D,
+    Sampler2D,
+    Sampler3D,
+    SamplerCube,
+    Sampler1DShadow,
+    Sampler2DShadow,
+    Sampler1DArray,
+    Sampler2DArray,
+    Sampler1DArrayShadow,
+    Sampler2DArrayShadow,
+    Sampler2DMultisample,
+    Sampler2DMultisampleArray,
+    SamplerCubeShadow,
+    SamplerBuffer,
+    Sampler2DRect,
+    Sampler2DRectShadow,
+    SamplerCubeArray,
+    SamplerCubeArrayShadow,
+    ISampler1D,
+    ISampler2D,
+    ISampler3D,
+    ISamplerCube,
+    ISampler1DArray,
+    ISampler2DArray,
+    ISampler2DMultisample,
+    ISampler2DMultisampleArray,
+    ISamplerBuffer,
+    ISampler2DRect,
+    ISamplerCubeArray,
+    USampler1D,
+    USampler2D,
+    USampler3D,
+    USamplerCube,
+    USampler1DArray,
+    USampler2DArray,
+    USampler2DMultisample,
+    USampler2DMultisampleArray,
+    USamplerBuffer,
+    USampler2DRect,
+    USamplerCubeArray,
+};
+
+std::string SamplerName(SamplerType type);
 
 struct ReflectedSampler {
-    std::string name;    // active uniform name (e.g. "u_shadowCascades")
-    GLenum type = 0;     // GL_SAMPLER_2D / GL_SAMPLER_2D_ARRAY / GL_SAMPLER_CUBE /...
-    GLint location = -1; // glGetUniformLocation (for reading the unit)
-    GLint unit = 0;      // post-link sampler value: layout(binding=) default, else 0
+    std::string name;
+    SamplerType type = SamplerType::Unknown;
+    int unit = 0; // Explicit binding, or the post-link default.
 };
 
 struct ReflectedBlock {
-    std::string name;  // block name (e.g. "ScatterParams")
-    GLint binding = 0; // GL_BUFFER_BINDING (the layout(binding=) point)
+    std::string name;
+    int binding = 0;
 };
 
 struct ReflectedOutput {
-    std::string name;    // fragment output name (e.g. "FragColor")
-    GLint location = -1; // GL_LOCATION (the draw-buffer / attachment index)
+    std::string name;
+    int location = -1;
+};
+
+// GL-free v1 vocabulary shared with tools/ci/shader_layout.schema.json.
+// Types use GLSL spellings. A zero member count denotes a runtime storage tail.
+// Policy and default bytes are authored by the manifest, never inferred from GL.
+struct ShaderMember {
+    std::string name;
+    std::string type;
+    int offset = 0;
+    int count = 1;
+    int array_stride = 0;
+    int matrix_stride = 0;
+    std::string major = "none";
+    bool required = true;
+    std::string reason{};
+};
+
+struct ShaderResource {
+    std::string name;
+    std::string kind;
+    std::set<std::string> stages;
+    int set = -1;
+    int binding = -1;
+    int gl_slot = -1;
+    int count = 1;
+    std::string access = "read";
+    std::string scalar{};
+    std::string dimension{};
+    bool comparison = false;
+    int block_size = 0;
+    std::vector<ShaderMember> members{};
+    std::vector<std::uint8_t> default_bytes{};
+    bool required = true;
+    std::string reason{};
+};
+
+struct ShaderStageIo {
+    std::string name;
+    std::string stage;
+    std::string direction;
+    int location = -1;
+    std::string type;
+    int count = 1;
+    std::string interpolation = "smooth";
+    bool required = true;
+    std::string reason{};
+};
+
+struct ShaderLayoutV1 {
+    std::string program;
+    std::string variant;
+    std::set<std::string> stages;
+    std::vector<ShaderStageIo> io{};
+    std::vector<ShaderResource> resources{};
 };
 
 struct ReflectedLayout {
@@ -52,22 +133,20 @@ struct ReflectedLayout {
     std::vector<ReflectedBlock> uniform_blocks;
     std::vector<ReflectedBlock> storage_blocks;
     std::vector<ReflectedOutput> outputs;
+    std::optional<ShaderLayoutV1> abi{};
+    // A linked GL program exposes endpoints and physical slots only. Compare the
+    // logical bindings, interstage IO, access and defaults on the offline path.
+    bool linked_gl = false;
 
     const ReflectedSampler* find_sampler(std::string_view name) const;
     const ReflectedBlock* find_uniform_block(std::string_view name) const;
     const ReflectedBlock* find_storage_block(std::string_view name) const;
 };
 
-// Introspect a successfully-linked GL program. Safe to call on program 0 (returns
-// an empty layout). Requires GL 4.3+ program-interface query (the engine is 4.5).
-ReflectedLayout ReflectProgramLayout(GLuint program);
-
-// --- Expected (pass-declared) layout -----------------------------------------
-
 struct ExpectedSampler {
     std::string name; // sampler the pass binds into
-    GLenum type = 0;  // required GL sampler type (the garbage-prevention check)
-    int unit = -1;    // <0 => don't check the unit; >=0 => require reflected unit == this
+    SamplerType type = SamplerType::Unknown;
+    int unit = -1; // <0 => don't check the unit; >=0 => require reflected unit == this
 };
 
 struct ExpectedBlock {
@@ -80,29 +159,27 @@ struct ExpectedLayout {
     std::vector<ExpectedSampler> samplers;
     std::vector<ExpectedBlock> uniform_blocks;
     std::vector<ExpectedBlock> storage_blocks;
+    std::optional<ShaderLayoutV1> abi{}; // Opt in per program variant.
 };
 
 struct ValidationResult {
-    bool ok = true;           // false only on a HARD mismatch (type / binding-point)
+    bool ok = true;           // false on a hard mismatch
     bool had_warning = false; // a soft issue (an expected sampler the linker stripped)
     std::string diagnostic;   // human-readable; empty when fully clean
 };
 
 // Validate a pass's expected layout against the reflected layout.
 //
+// V1 requires exact agreement on every observable field. Only named declarations
+// marked optional with a reason may be absent. Unmigrated layouts use the rules below.
+//
 // Hard failure (ok=false): an expected sampler/block is PRESENT in the program but
-//   has the wrong GL type or a wrong binding/unit. This is the "renders garbage"
+//   has the wrong type or a wrong binding/unit. This is the "renders garbage"
 //   class and the load-time tripwire   targets.
 // Soft warning (had_warning=true, ok stays true): an expected sampler is ABSENT.
 //   The GL linker strips declared-but-unused uniforms, so absence alone is not
 //   proof of a real bug -- we surface it but do not fail the program.
 ValidationResult ValidateReflectedLayout(const ReflectedLayout& reflected,
                                          const ExpectedLayout& expected);
-
-// Human-readable GL sampler/type name for diagnostics (falls back to hex).
-std::string GlTypeName(GLenum type);
-
-// True for the GL_SAMPLER_* / GL_INT_SAMPLER_* / GL_UNSIGNED_INT_SAMPLER_* family.
-bool IsSamplerType(GLenum type);
 
 } // namespace Luminumbra::Rendering

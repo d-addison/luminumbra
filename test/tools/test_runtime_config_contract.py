@@ -186,7 +186,10 @@ class RuntimeConfigSourceContract(unittest.TestCase):
         self.assertIn("Persistence::WorldClockAuthority::ReadMetadata(metadata,clock,error)", service)
         self.assertIn("Persistence::WorldClockAuthority::WriteMetadata(clock,metadata)", service)
         fold = cpp_block(session, "GameSession::FoldClockIntoEcologyHash(")
-        self.assertIn("Persistence::WorldClockAuthority::CanonicalBytes(m_worldClock)", fold)
+        self.assertIn("AuthorityHashState::Capture(*this).FoldEcology(ecology_hash)", fold)
+        capture = cpp_block(session, "AuthorityHashStateAuthorityHashState::Capture(")
+        self.assertIn("Persistence::WorldClockAuthority::CanonicalBytes(session.GetWorldClock())",
+                      capture)
         self.assertIn("Persistence::WorldClockAuthority::WriteMetadata(m_worldClock,metadata_json)", session)
         adapter = compact_cpp((ROOT / "src/luminumbra_common/persistence/WorldClockAuthority.h")
                               .read_text(encoding="utf-8"))
@@ -197,7 +200,8 @@ class RuntimeConfigSourceContract(unittest.TestCase):
         self.assertIn("contributors.LegacyCanonicalState(modules,kRequiredModules,kContributorId)", adapter)
 
     def test_clock_contributor_registration_stays_in_game_source(self):
-        for relative in ("persistence/WorldSaveService.cpp", "world/GameSession.cpp"):
+        for relative in ("persistence/WorldSaveService.cpp", "world/GameSession.cpp",
+                         "world/AuthorityHashState.cpp"):
             with self.subTest(source=relative):
                 source = (ROOT / "src/luminumbra_common" / relative).read_text(encoding="utf-8")
                 self.assertNotIn("WorldClockAuthorityAdapter", source)
@@ -218,10 +222,18 @@ class RuntimeConfigSourceContract(unittest.TestCase):
             "core/RuntimeScenarioConfig.cpp": (
                 "Core::ParseNumber(value,parsed)",
                 "Core::ParseNumber(remaining.substr(0,comma),parsed[index])",
-                "Core::ParseNumber(dimensions.substr(0,x_pos),width)",
-                "Core::ParseNumber(dimensions.substr(x_pos+1),height)",
+                'Core::ParseResolution(GetCommandLineOption(argc,argv,"--resolution",""),',
                 "Core::ParseNumber(s,v)",
                 'Core::ParseNumber(GetCommandLineOption(argc,argv,"--hang-watchdog-seconds","0"),watchdog_seconds)',
+            ),
+            "core/StrictNumeric.h": (
+                "ParseNumber(dimensions.substr(0,x_pos),width)",
+                "ParseNumber(dimensions.substr(x_pos+1),height)",
+            ),
+            "app/DebugOverlays.cpp": ("Core::ParseResolution(resos[rcur],width,height)",),
+            "core/scenarios/PersistenceRoundtrip.cpp": (
+                "!id_json.is_string()||!Core::ParseNumber(id_json.get_ref<conststd::string&>(),id)",
+                'result.failure_reason="save_phase_chunk_ids_invalid";returnresult;',
             ),
             "core/TimelapseVista.h": ("Core::ParseNumber(text,parsed)",),
             "ui/components/common/Input.cpp": ("Core::ParseNumber(value,parsed)",),
@@ -433,7 +445,7 @@ class RuntimeConfigSourceContract(unittest.TestCase):
         prefix = ("AuthorityCaptureResultCaptureAuthorityHashes(constWorldStreamingState&state,"
                   "std::optional<std::uint64_t>water_sim_cursor,")
         return (service,
-                cpp_block(service, prefix + "conststd::optional<std::string>&regional_projection"),
+                cpp_block(service, prefix + "conststd::optional<AuthorityRegionDigests>&regional_digests"),
                 cpp_block(service, prefix + "constAuthorityRegionalInputs&regional"))
 
     def test_authority_capture_slots_keep_legacy_domains(self):
@@ -444,7 +456,7 @@ class RuntimeConfigSourceContract(unittest.TestCase):
                          "parts==AuthorityCaptureParts::Chunk;}")
         for expression in (
                 "want_streamed?ComputeWorldStreamingStateHash(state,cursor,work):std::string()",
-                "want_chunk?(regional_projection?StableChecksum(*regional_projection):streamed):std::string()",
+                "want_chunk?(regional_digests?HashAuthorityRegions(*regional_digests,cursor):streamed):std::string()",
                 "sub=ComputeWorldStreamingStateSubHashes(state,cursor,requested,work);",
                 "sub.entities=StableChecksum(entity_snapshot_json);",
                 "ComposeCompositeWorldHash(chunk,runtime)"):
@@ -453,6 +465,10 @@ class RuntimeConfigSourceContract(unittest.TestCase):
         self.assertIn("ComposeWorldHash(chunk,runtime.wind,runtime.weather,runtime.aether,"
                       "runtime.scent,runtime.ecology,runtime.plant,contributors)", service)
         self.assertIn("parts==AuthorityCaptureParts::StreamedAndSubHashes", capture)
+        fold = cpp_block(service, "std::stringHashAuthorityRegions(")
+        self.assertEqual(service.count('"authoritative_chunks:v2:"'), 1)
+        self.assertIn('"authoritative_chunks:v2:"+std::to_string(cursor)+":"', fold)
+        self.assertIn("returnStableChecksum(projection);", fold)
         for field in ("wind", "weather", "aether", "aether_state"):
             self.assertIn("sub." + field + "=runtime." + field + ";", capture)
         header = compact_cpp((ROOT / "src/luminumbra_common/persistence/WorldSaveService.h")
@@ -509,7 +525,7 @@ class RuntimeConfigSourceContract(unittest.TestCase):
         self.assertLess(regional.index(guard), regional.index(loop))
         self.assertNotIn("prepared", loop.replace(local, ""))
         self.assertNotIn("PreparedRegionDigest", regional.replace(local, ""))
-        self.assertLess(loop.index(local), loop.index("projection+="))
+        self.assertLess(loop.index(local), loop.index("projection.push_back({region.key,digest})"))
         for container in ("vector<PreparedRegionDigest", "vector<std::optional<PreparedRegionDigest"):
             self.assertNotIn(container, service)
         prepare = cpp_block(service, "PreparedRegionDigestRegionDigestOperation::prepare(")
@@ -543,6 +559,8 @@ class RuntimeConfigSourceContract(unittest.TestCase):
         self.assertIn("CaptureAuthorityHashes({},Persistence::AuthorityCaptureParts::Chunk)", chunk)
         self.assertIn("returnresult.capture?result.capture->chunk:std::string();", chunk)
         capture = cpp_block(session, "GameSession::CaptureAuthorityHashes(")
+        self.assertNotIn("authoritative_chunks:v2:", session)
+        self.assertIn("CheckedWaterSimWindowCursor(m_waterSystem.get())", capture)
         self.assertIn("constboolwant_chunk=parts==AuthorityCaptureParts::All||"
                       "parts==AuthorityCaptureParts::Composite||parts==AuthorityCaptureParts::Chunk;",
                       capture)
@@ -624,7 +642,7 @@ class RuntimeConfigSourceContract(unittest.TestCase):
                   "menuPreviewState.scene_image.release_scene_image();",
                   "worldgenPreview.reset();", "render_pipeline_owner->shutdown();",
                   "render_pipeline_owner.reset();", "developerConsole.Shutdown();",
-                  "worldGenViewer.reset();", "ImGui_ImplOpenGL3_Shutdown();",
+                  "worldGenViewer.reset();", "ImGuiBackend::shutdown();",
                   "ImGui_ImplGlfw_Shutdown();", "ImGui::DestroyContext();",
                   "finish_shutdown();", "glfwDestroyWindow(window);", "glfwTerminate();")
         positions = [teardown.index(stage) for stage in stages]
@@ -643,9 +661,13 @@ class RuntimeConfigSourceContract(unittest.TestCase):
         # destructor below still runs when the manager releases it.
         self.assertIn("classGameRendererfinal:publicRenderInterface_GL3{", ui_header)
         self.assertIn("GameRendererm_renderInterface;", ui_header)
-        self.assertIn("RenderLayerStackrender_layers;", gl3_header)
+        self.assertIn("RenderLayerStackrender_layers{canvas};", gl3_header)
         gl3_destructor = cpp_block(gl3_source, "RenderInterface_GL3::~RenderInterface_GL3()")
-        self.assertIn("Gfx::DestroyShaders(*program_data);", gl3_destructor)
+        self.assertIn("ReleaseGeometry(fullscreen_quad_geometry);", gl3_destructor)
+        self.assertIn("RmlGfx::Programsprograms;", gl3_header)
+        programs = compact_cpp((ROOT / "src/luminumbra_client/rendering/rhi/gl/UiPrograms.cpp")
+                               .read_text(encoding="utf-8"))
+        self.assertIn("EnumArray<Program,ProgramId>programs{};", programs)
         layer_destructor = cpp_block(gl3_source, "RenderInterface_GL3::RenderLayerStack::~RenderLayerStack()")
         self.assertIn("DestroyFramebuffers();", layer_destructor)
 
@@ -661,7 +683,7 @@ class RuntimeConfigSourceContract(unittest.TestCase):
         self.assertIn("if(window){glfwDestroyWindow(window);window=nullptr;}"
                       "glfwTerminate();glfw_initialized=false;", teardown)
         self.assertIn("GLFWwindow*window=nullptr;boolimgui_started=false;", self.client)
-        self.assertIn('ImGui_ImplOpenGL3_Init("#version450");imgui_started=true;', self.client)
+        self.assertIn('ImGuiBackend::initialize(window);imgui_started=true;', self.client)
         self.assertIn("if(window){glfwMakeContextCurrent(window);}", teardown)
         self.assertIn("if(window){glfwSetWindowCloseCallback(window,nullptr);", teardown)
         for creation in ("g_uiManager=std::make_unique<", "render_pipeline_owner=std::make_unique<"):
@@ -669,7 +691,7 @@ class RuntimeConfigSourceContract(unittest.TestCase):
                                self.client.index("if(!gladLoadGLLoader("))
         mismatch = cpp_block(self.client, "if(!capture_size.empty()&&")
         self.assertIn("teardown_client(ignore_shutdown,[]{});return2;", mismatch)
-        self.assertLess(self.client.index('ImGui_ImplOpenGL3_Init("#version450");'),
+        self.assertLess(self.client.index('ImGuiBackend::initialize(window);'),
                         self.client.index("if(!capture_size.empty()&&"))
         self.assertLess(self.client.index("if(!capture_size.empty()&&"),
                         self.client.index("g_uiManager=std::make_unique<"))
@@ -1533,8 +1555,8 @@ class RuntimeConfigSourceContract(unittest.TestCase):
         end = service.index("boolWorldSaveService::load_plant_entities(", start)
         save = service[start:end]
         self.assertIn("constautostaging=save_dir/path.filename();", save)
-        self.assertLess(save.index("ReclaimAbandonedStaging(staging);"),
-                        save.index("if(m_empty)"))
+        self.assertLess(save.index("ReclaimAbandonedStaging(staging,true);"),
+                        save.index("FileBytesEqual(path,m_bytes)"))
         self.assertIn("WriteFileDurably(path,", save)
         self.assertIn(",staging,errors)", save)
 
@@ -1661,7 +1683,7 @@ class RuntimeConfigSourceContract(unittest.TestCase):
         ownership = sequence.index(guard)
         # The worker callback keeps ownership across all phases and early returns.
         self.assertEqual(sequence[:ownership].count("{") - sequence[:ownership].count("}"), 2)
-        for capture in ("quiesce_streaming_jobs_for_save();", "BuildPlantEntitySnapshot(m_registry)",
+        for capture in ("quiesce_streaming_jobs_for_save();", "BuildPlantEntitySnapshot(m_registry,plant_snapshot,plant_error)",
                         "state.dirty_chunk_ids()"):
             self.assertLess(sequence.index(capture), ownership)
         for operation in ("ClockConfigurationCompatible(save_dir)",
@@ -1742,6 +1764,13 @@ class RuntimeConfigSourceContract(unittest.TestCase):
         scenario = compact_cpp((ROOT / "src/luminumbra_client/core/scenarios/PersistenceRoundtrip.cpp")
                                .read_text(encoding="utf-8"))
         self.assertIn("SaveWorldStateTo(config.persistence_session_dir,&save_report,true)", scenario)
+        self.assertIn("CaptureEditedChunks(restricted,world_system->"
+                      "CheckedWaterSimWindowCursor(game_session->GetWaterSystem()))", scenario)
+        self.assertIn("CaptureEditedChunks(restricted,saved_water_cursor)", scenario)
+        self.assertIn("CaptureAuthorityHashes(restricted,cursor,std::nullopt,{},{},"
+                      "Persistence::AuthorityCaptureParts::Chunk)", scenario)
+        self.assertEqual(scenario.count("hashes.capture->streamed"), 2)
+        self.assertNotIn("save_service.world_hash(", scenario)
 
     def test_client_complete_saves_include_metadata(self):
         exit_save = compact_cpp((ROOT / "src/luminumbra_client/app/SessionExit.h")
@@ -1755,18 +1784,16 @@ class RuntimeConfigSourceContract(unittest.TestCase):
         self.assertLess(fixture.index("WorldSaveService{}.save_world("),
                         fixture.index("WorldSaveService::save_metadata("))
 
-    def test_empty_plant_roster_checks_removal_error(self):
+    def test_empty_plant_roster_has_the_same_indexed_publication_as_a_live_roster(self):
         service = compact_cpp((ROOT / "src/luminumbra_common/persistence/WorldSaveService.cpp")
                               .read_text(encoding="utf-8"))
-        start = service.index("if(m_empty){")
-        end = service.index("returnFlushRemovalDirectory(path,errors)&&scope.commit(errors);", start)
-        empty_roster = service[start:end]
-        self.assertIn("PublicationFilesystem::remove(path,ec);}if(ec){", empty_roster)
-        self.assertLess(empty_roster.index("LockPublication(path)"),
-                        empty_roster.index("PublicationFilesystem::remove(path,ec)"))
-        self.assertIn("if(!AllowPublication(path,true,errors)){", empty_roster)
-        self.assertIn("returnfalse;", empty_roster)
-        self.assertIn("returnFlushRemovalDirectory(path,errors)&&scope.commit(errors);", service[end:])
+        writer = cpp_block(service, "boolWorldSaveService::PreparedPlantWrite::publish(")
+        self.assertIn("TransactionScopescope(save_dir,{kPlantPath},errors,true);", writer)
+        self.assertNotIn("m_empty", writer)
+        self.assertNotIn("remove(", writer)
+        self.assertLess(writer.index("TransactionScopescope(save_dir,{kPlantPath},errors,true);"),
+                        writer.index("FileBytesEqual(path,m_bytes)"))
+        self.assertIn("WriteFileDurably(path,m_bytes,staging,errors)&&scope.commit(errors)", writer)
 
 
 class CaptureFailureSourceContract(unittest.TestCase):
@@ -2005,6 +2032,14 @@ class StreamingLifecycleSourceContract(unittest.TestCase):
         cls.index = compact_cpp((ROOT / "src/luminumbra_common/world/ActivationResidencyIndex.h")
                                 .read_text(encoding="utf-8"))
         cls.native = (ROOT / "test/common/ActivationResidencyIndex_test.cpp").read_text(encoding="utf-8")
+
+    def test_meshing_reuses_anchor_chunks_and_one_nearest_distance(self):
+        update = cpp_block(self.world, "voidSHIELD_WorldSystem::update(entt::registry&registry,"
+                           "conststd::vector<Vec3>&anchor_positions,")
+        candidate = cpp_block(update, "constautocollect_candidate=")
+        self.assertNotIn("world_to_chunk_coords(", candidate)
+        self.assertEqual(candidate.count("horizontal_distance_sq("), 1)
+        self.assertIn("distance_sq", candidate[candidate.index("meshing_candidates.push_back("):])
 
     def test_both_census_boundaries_read_exact_transition_counts(self):
         update = cpp_block(self.world, "voidSHIELD_WorldSystem::update(entt::registry&registry,"

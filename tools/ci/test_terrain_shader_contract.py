@@ -269,7 +269,9 @@ class TerrainShaderContract(unittest.TestCase):
         self.assertNotIn("gl_DrawID", terrain_vertex + self.shader)
         renderer = source("src/luminumbra_client/rendering/FarWorldRenderer.cpp")
         self.assertIn("const std::array<double, 3>& camera", renderer)
-        self.assertIn("candidate.relative_origin[i] = static_cast<float>(origin[i] - camera[i]);",
+        self.assertIn("const auto draw_camera = FarDrawCamera(camera);", renderer)
+        self.assertIn("camera_ = FarDrawCamera(camera);", renderer)
+        self.assertIn("candidate.relative_origin[i] = static_cast<float>(origin[i] - draw_camera[i]);",
                       renderer)
         uniforms = source("src/luminumbra_client/rendering/passes/FarWorldPassUniforms.cpp")
         self.assertIn('relative_ = glGetUniformLocation(program_, "u_farRelativeOrigin");', uniforms)

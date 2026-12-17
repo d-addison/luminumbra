@@ -16,6 +16,12 @@ set(COMMON_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/containers/ContainerPersistence.cpp
     ${CMAKE_CURRENT_LIST_DIR}/containers/ContainerReplication.cpp
 
+    # Destruction
+    ${CMAKE_CURRENT_LIST_DIR}/destruction/FractureSet.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/destruction/DebrisWorld.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/systems/DestructionSystem.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/persistence/DestructionPersistence.cpp
+
     # Game items
     ${CMAKE_CURRENT_LIST_DIR}/game/ItemCatalogue.cpp
 
@@ -25,9 +31,17 @@ set(COMMON_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/fields/FieldPageState.cpp
     ${CMAKE_CURRENT_LIST_DIR}/fields/FoliageFieldPages.cpp
 
+    # Physical materials (one ID per surface)
+    ${CMAKE_CURRENT_LIST_DIR}/materials/PhysicalMaterial.cpp
+
     # Animation
     ${CMAKE_CURRENT_LIST_DIR}/animation/AnimationRuntime.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/animation/BodyPalette.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/animation/BodyRootPath.cpp
     ${CMAKE_CURRENT_LIST_DIR}/animation/MorphMesh.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/animation/RigCompanion.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/animation/BodyPose.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/animation/BodyConstraints.cpp
 
     # Core
     ${CMAKE_CURRENT_LIST_DIR}/core/CommandRegistry.cpp
@@ -54,12 +68,27 @@ set(COMMON_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/core/SystemConfig.cpp
     ${CMAKE_CURRENT_LIST_DIR}/core/GraphicsPresets.cpp
 
+    # Body state and intent ledger
+    ${CMAKE_CURRENT_LIST_DIR}/body/BodyCodec.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/body/IntentLedger.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/body/BodyProfile.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/body/FeatureRegistry.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/body/BodySweep.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/body/BodyMotion.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/body/BodyStep.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/body/BipedMotion.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/body/BodyResources.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/body/BodyPosture.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/ai/CreatureBodyIntent.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/body/BodyNavigation.cpp
+
     # Read-only content overlays
     ${CMAKE_CURRENT_LIST_DIR}/vfs/ContentVfs.cpp
 
     # Mods
     ${CMAKE_CURRENT_LIST_DIR}/mods/ModManifest.cpp
     ${CMAKE_CURRENT_LIST_DIR}/mods/ModDependencySolver.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/mods/PropMods.cpp
 
     # Net
     # delay-based lockstep transport (engine-generic; LoopbackTransport
@@ -68,6 +97,8 @@ set(COMMON_SOURCES
     #  authoritative-server state-replication wire protocol.
     ${CMAKE_CURRENT_LIST_DIR}/net/ReplicationProtocol.cpp
     ${CMAKE_CURRENT_LIST_DIR}/net/ReplicationAdmission.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/net/BodyCommands.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/net/BodyPrediction.cpp
     #  server/client replication endpoints over ILockstepTransport.
     ${CMAKE_CURRENT_LIST_DIR}/net/ReplicationEndpoint.cpp
     # Steamworks ISteamNetworkingSockets transport (body guarded by
@@ -84,8 +115,11 @@ set(COMMON_SOURCES
 
     # Persistence
     ${CMAKE_CURRENT_LIST_DIR}/persistence/AuthorityContributor.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/persistence/PropState.cpp
     ${CMAKE_CURRENT_LIST_DIR}/persistence/WorldPersistenceRoundtrip.cpp
     ${CMAKE_CURRENT_LIST_DIR}/persistence/SaveTransaction.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/persistence/SimulationPendingState.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/persistence/FarOverlaySave.cpp
     ${CMAKE_CURRENT_LIST_DIR}/persistence/WorldSaveService.cpp
     ${CMAKE_CURRENT_LIST_DIR}/persistence/SavedWorldCatalog.cpp
     ${CMAKE_CURRENT_LIST_DIR}/persistence/AsyncSavedWorldCatalog.cpp
@@ -110,6 +144,8 @@ set(COMMON_SOURCES
 
     # Systems
     ${CMAKE_CURRENT_LIST_DIR}/systems/PhysicsSystem.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/systems/PropIsland.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/systems/PropSolverCodec.cpp
     ${CMAKE_CURRENT_LIST_DIR}/systems/SHIELD_WorldSystem.cpp
     ${CMAKE_CURRENT_LIST_DIR}/systems/WaterSystem.cpp
     ${CMAKE_CURRENT_LIST_DIR}/systems/RegionalWater.cpp
@@ -148,6 +184,7 @@ set(COMMON_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/replay/RegionScheduleTrace.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/WorldClock.cpp
     ${CMAKE_CURRENT_LIST_DIR}/game/WorldClockAuthorityAdapter.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/world/AuthorityHashState.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/GameSession.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/CreatureRegions.cpp
     #  semantic-knob -> generation_params response table + persisted layer.

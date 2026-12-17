@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "LockstepSession.h"
+#include "ReplicationProtocol.h"
 
 namespace Luminumbra::Net {
 
@@ -25,13 +26,21 @@ enum class ReplicationAdmissionPhase {
     SendingAck,
     AwaitAck,
     Admitted,
-    Failed
+    Failed,
+    // Body negotiation phases (EnableBody only). They sit between the legacy Hello
+    // exchange and Admitted, so nothing is admitted before the positive body reply.
+    SendBodyHello,   // joiner: send the BodyHello
+    AwaitBodyReply,  // joiner: wait for the reliable reply
+    AwaitBodyHello,  // host: wait for the BodyHello
+    SendingBodyReply // host: send the reply, then admit
 };
 enum class ReplicationAdmissionAction {
     Discard,
     SendHello,
     SendAck,
-    Forward
+    Forward,
+    SendBodyHello,
+    SendBodyReply
 };
 
 // Pure policy: callers supply monotonic local handshake ticks and perform actions.
@@ -45,6 +54,8 @@ public:
                                        FrameDelivery delivery);
     void OnHelloSendResult(bool sent, std::uint64_t now);
     void OnAckSendResult(bool sent);
+    void OnBodyHelloSendResult(bool sent);
+    void OnBodyReplySendResult(bool sent);
     void CheckDeadline(std::uint64_t now);
     void Fail(const std::string& reason);
 
@@ -64,9 +75,44 @@ public:
         return EncodeHello(m_local);
     }
 
+    // Opt in to the body protocol. Call before Begin. The legacy handshake is then
+    // followed by a reliable BodyHello and a positive BodyHelloReply; the state is
+    // admitted only after that reply, and a mismatch fails before any spawn. Without
+    // this call the state machine is byte-identical to the version 1 behavior. An
+    // identity that cannot be encoded fails the state at once (no silent downgrade).
+    void EnableBody(const BodyWireIdentity& identity);
+    [[nodiscard]] bool body_enabled() const {
+        return m_body;
+    }
+    // True once the positive reply has been exchanged (implies admitted()).
+    [[nodiscard]] bool body_ready() const {
+        return m_body && admitted();
+    }
+    // The negotiated command lead; meaningful once body_ready().
+    [[nodiscard]] std::uint8_t body_command_lead() const {
+        return m_body_lead;
+    }
+    [[nodiscard]] const BodyWireIdentity& body_identity() const {
+        return m_body_local;
+    }
+    [[nodiscard]] std::vector<std::uint8_t> body_hello_frame() const {
+        return EncodeBodyHello(m_body_local);
+    }
+    [[nodiscard]] const std::vector<std::uint8_t>& body_reply_frame() const {
+        return m_body_reply;
+    }
+
 private:
+    ReplicationAdmissionAction OnBodyFrame(const std::vector<std::uint8_t>& frame,
+                                           FrameDelivery delivery);
+    ReplicationAdmissionAction OnBodyHello(const std::vector<std::uint8_t>& frame);
+    ReplicationAdmissionAction OnBodyHelloReply(const std::vector<std::uint8_t>& frame);
     ReplicationAdmissionRole m_role;
     HelloMsg m_local;
+    bool m_body = false;
+    BodyWireIdentity m_body_local;
+    std::vector<std::uint8_t> m_body_reply;
+    std::uint8_t m_body_lead = 0;
     std::uint32_t m_peer_client_id;
     ReplicationAdmissionPhase m_phase = ReplicationAdmissionPhase::Idle;
     std::uint64_t m_started = 0;
@@ -81,6 +127,12 @@ public:
                                  ReplicationAdmissionRole role,
                                  HelloMsg local,
                                  std::uint32_t peer_client_id);
+    // Opt in to body negotiation before Begin (see ReplicationAdmissionState::EnableBody).
+    // Body-tagged frames can then be sent and received only after the positive reply;
+    // without it, body tags are refused in both directions.
+    void EnableBody(const BodyWireIdentity& identity) {
+        m_state.EnableBody(identity);
+    }
     void Begin(std::uint64_t now);
     void PumpAdmission(std::uint64_t now);
     [[nodiscard]] const ReplicationAdmissionState& admission() const {

@@ -164,9 +164,17 @@ struct FarDrawRecord {
     vec2 child_local_y_spans[4];                // 64, stride 8
     vec4 tier_values;                          // 96: edge, outer, finer, bias
 };
+// Only the terrain MDI variant carries these values. Keep the ordinary
+// uniform path and the reference record shader free of extra varyings.
+#ifdef LUMIN_FAR_FLAT_RECORDS
+flat in FarDrawRecord farRecord;
+#define FAR_RECORD farRecord
+#else
+#define FAR_RECORD u_farRecords[fs_in.FarRecord]
 layout(std430, binding = 4) readonly buffer FarWorldDrawRecords {
     FarDrawRecord u_farRecords[];
 };
+#endif
 uniform int u_farUseRecords;
 
 uniform int u_farWorldLadder;
@@ -215,29 +223,29 @@ bool farUsesRecords() {
     return u_farWorldLadder == 1 && u_farUseRecords == 1;
 }
 int farArrivalEligible() {
-    return farUsesRecords() ? u_farRecords[fs_in.FarRecord].arrival_eligible : u_farArrivalEligible;
+    return farUsesRecords() ? FAR_RECORD.arrival_eligible : u_farArrivalEligible;
 }
 vec2 farChildY(int child) {
-    return farUsesRecords() ? u_farRecords[fs_in.FarRecord].child_local_y_spans[child] : u_farChildY[child];
+    return farUsesRecords() ? FAR_RECORD.child_local_y_spans[child] : u_farChildY[child];
 }
 ivec3 farOriginChunk() {
-    return farUsesRecords() ? u_farRecords[fs_in.FarRecord].origin_chunk : u_farOriginChunk;
+    return farUsesRecords() ? FAR_RECORD.origin_chunk : u_farOriginChunk;
 }
 vec3 farOriginRemainder() {
-    return farUsesRecords() ? u_farRecords[fs_in.FarRecord].origin_remainder : u_farOriginRemainder;
+    return farUsesRecords() ? FAR_RECORD.origin_remainder : u_farOriginRemainder;
 }
 float farTileEdge() {
-    return farUsesRecords() ? u_farRecords[fs_in.FarRecord].tier_values.x : u_farTileEdge;
+    return farUsesRecords() ? FAR_RECORD.tier_values.x : u_farTileEdge;
 }
 float farOuterRadius() {
-    return farUsesRecords() ? u_farRecords[fs_in.FarRecord].tier_values.y : u_farOuterRadius;
+    return farUsesRecords() ? FAR_RECORD.tier_values.y : u_farOuterRadius;
 }
 float farFinerOuterRadius() {
-    return farUsesRecords() ? u_farRecords[fs_in.FarRecord].tier_values.z : u_farFinerOuterRadius;
+    return farUsesRecords() ? FAR_RECORD.tier_values.z : u_farFinerOuterRadius;
 }
 #ifdef LUMINUMBRA_FAR_WORLD_LADDER
 float farRayBiasMeters() {
-    return farUsesRecords() ? u_farRecords[fs_in.FarRecord].tier_values.w : u_farRayBiasMeters;
+    return farUsesRecords() ? FAR_RECORD.tier_values.w : u_farRayBiasMeters;
 }
 #endif
 bool farCellLess(ivec3 a, ivec3 b) {
@@ -270,7 +278,7 @@ bool farLiveOwns(vec3 local, uint materialId) {
 
 
 vec3 farVertexLocal(uint index) {
-    uint vertexBase = farUsesRecords() ? u_farRecords[fs_in.FarRecord].vertex_word_base : 0u;
+    uint vertexBase = farUsesRecords() ? FAR_RECORD.vertex_word_base : 0u;
     uint word = vertexBase + index * 3u;
     uint packedXY = u_farVertexWords[word];
     uint packedZ = u_farVertexWords[word + 1u];
@@ -279,7 +287,7 @@ vec3 farVertexLocal(uint index) {
            vec3(edge / 32768.0, edge / 8192.0, edge / 32768.0);
 }
 vec3 farTileLocal() {
-    uint indexBase = farUsesRecords() ? u_farRecords[fs_in.FarRecord].index_base : 0u;
+    uint indexBase = farUsesRecords() ? FAR_RECORD.index_base : 0u;
     uint first = indexBase + uint(gl_PrimitiveID) * 3u;
     vec3 a = farVertexLocal(u_farIndices[first]);
     vec3 b = farVertexLocal(u_farIndices[first + 1u]);
@@ -491,6 +499,12 @@ void terrainSurface(uint materialId, vec3 worldPos, vec3 dx, vec3 dy, vec3 surfa
     // the map array is unavailable.
     float baseRoughness = (u_terrainRoughnessValid == 1)
         ? triplanar_roughness(worldPos, weights, texLayer, scale, dx, dy): roughness;
+    // Grass and dry soil are matte. The Grass003 plate is a glossy wet-blade
+    // photo (median 0.29, three quarters of its texels under the 0.35 floor),
+    // so sunlit grass slopes rendered as white GGX blotches over the dark
+    // albedo. Their authored roughness (materials.json) is the floor; the plate
+    // only adds variation above it.
+    if (materialId == 2u || materialId == 3u) baseRoughness = max(baseRoughness, roughness);
 
     if (materialId == 4u) {
         // A finer, incommensurate scale breaks the plate's short repeat.

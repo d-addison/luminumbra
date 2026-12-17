@@ -43,7 +43,41 @@ enum class ReplMessageType : std::uint8_t {
     // containers/ContainerReplication). They never change the Snapshot or Ack encodings above.
     ContainerDelta = 0x04, // server -> client: container records changed since the client's acks
     ContainerAck = 0x05,   // client -> server: container revisions the client now holds
+
+    // Body protocol tags. They are fresh: none shares a byte with a lockstep message
+    // (0x01..0x04) or a replication message (0x01..0x05), so the legacy
+    // nineteen byte length rule never has to disambiguate them. A peer that did not
+    // negotiate the body protocol never sends or accepts them.
+    BodyHello = 0x10,      // joiner -> host, reliable: body identity and pins
+    BodyHelloReply = 0x11, // host -> joiner, reliable: positive or negative reply
+    BodyCommand = 0x12,    // client -> server, unreliable: current plus two prior commands
+    BodyState = 0x13,      // server -> owner, unreliable: lossless full or delta owner state
+    BodyControl = 0x14,    // either way, reliable: setup, control and baseline requests
+    BodyResult = 0x15,     // server -> owner, reliable: terminal edge results, ordered
+    BodySnapshot = 0x16,   // server -> client, unreliable: remote body records
+    BodyAck = 0x17,        // client -> server, unreliable: applied state and snapshot seqs
 };
+
+inline constexpr std::uint8_t kFirstBodyTag = 0x10;
+inline constexpr std::uint8_t kLastBodyTag = 0x17;
+
+// True for the body tags above (handshake and data).
+[[nodiscard]] inline bool IsBodyReplMessageType(ReplMessageType type) {
+    const auto tag = static_cast<std::uint8_t>(type);
+    return tag >= kFirstBodyTag && tag <= kLastBodyTag;
+}
+// Handshake tags are owned by admission; every other body tag is endpoint traffic.
+[[nodiscard]] inline bool IsBodyHandshakeType(ReplMessageType type) {
+    return type == ReplMessageType::BodyHello || type == ReplMessageType::BodyHelloReply;
+}
+// The one delivery class each body tag may travel on. Control, results and the
+// handshake are applied exactly once in order, so they ride the reliable class;
+// commands, state and snapshots are superseded by newer data, so they ride the
+// unreliable class.
+[[nodiscard]] inline bool BodyTagIsReliable(ReplMessageType type) {
+    return type == ReplMessageType::BodyHello || type == ReplMessageType::BodyHelloReply ||
+           type == ReplMessageType::BodyControl || type == ReplMessageType::BodyResult;
+}
 
 // One tick of a player's input (the opaque blob the server applies to that
 // player's avatar). Movement axes are quantized [-1,1] -> [-32767,32767]; look
@@ -152,6 +186,199 @@ bool DecodeAck(const std::vector<std::uint8_t>& frame, AckMsg& out);
 bool DecodeContainerFrame(const std::vector<std::uint8_t>& frame,
                           ReplMessageType expected,
                           std::vector<std::uint8_t>& payload);
+
+// ---------------------------------------------------------------------------
+// Body protocol handshake (version 1 of the body wire). The identity below is
+// everything both peers must agree on before a body is spawned. It travels in a
+// reliable BodyHello (joiner to host) and is echoed in a reliable BodyHelloReply
+// (host to joiner), so each side checks the other's pins. Only the command lead is
+// negotiated (the smaller offer wins); every other field must match exactly.
+// ---------------------------------------------------------------------------
+inline constexpr char kBodyMagic[5] = {'B', 'O', 'D', 'Y', '1'};
+inline constexpr std::uint16_t kBodyWireVersion = 1;
+inline constexpr std::size_t kBodyDigestBytes = 32;
+inline constexpr std::uint8_t kMaxBodyCommandLeadTicks = 8;
+// BodyHello payload: magic plus the fixed identity block (167 bytes). A BodyHelloReply
+// payload is three status bytes followed by the same block.
+inline constexpr std::size_t kBodyIdentityPayloadBytes = 5 + 167;
+inline constexpr std::size_t kBodyHelloReplyPayloadBytes = 3 + kBodyIdentityPayloadBytes;
+
+enum class BodyRejectReason : std::uint8_t {
+    None = 0,
+    Version = 1,
+    RulesRevision = 2,
+    Residency = 3,
+    TickRate = 4,
+    Precision = 5,
+    BodyDigest = 6,
+    RigDigest = 7,
+    ItemDigest = 8,
+    ModuleDigest = 9,
+    FeatureCaps = 10,
+    Features = 11,
+    PolicyEpoch = 12,
+    Lead = 13,
+    Malformed = 14,
+};
+inline constexpr std::uint8_t kBodyRejectReasonCount = 15;
+
+struct BodyWireIdentity {
+    std::uint16_t body_wire_version = kBodyWireVersion;
+    std::uint32_t rules_revision = 0;
+    std::uint8_t residency = 1; // 0 cosmetic or client, 1 authority
+    std::uint16_t tick_rate_hz = 30;
+    std::uint32_t pos_scale = static_cast<std::uint32_t>(kReplPosScale);
+    std::uint32_t angle_scale = static_cast<std::uint32_t>(kReplAngleScale);
+    // Lowercase SHA-256 hex, exactly 64 characters each.
+    std::string body_digest;
+    std::string rig_digest;
+    std::string item_digest;
+    std::string module_digest;
+    // The session's feature caps (body::FeatureCaps field for field).
+    std::uint16_t plugin_features = 0;
+    std::uint16_t state_bytes = 0;
+    std::uint16_t id_length = 0;
+    std::uint16_t events = 0;
+    // Allowed features: the effective verb support (body::VerbSupport).
+    std::uint64_t core_handling_mask = 0;
+    bool modules = false;
+    std::uint32_t policy_epoch = 0;
+    // Offered command lead in ticks (0..kMaxBodyCommandLeadTicks); negotiated down.
+    std::uint8_t max_command_lead_ticks = 0;
+
+    friend bool operator==(const BodyWireIdentity&, const BodyWireIdentity&) = default;
+};
+
+struct BodyHelloReplyMsg {
+    bool accepted = false;
+    BodyRejectReason reason = BodyRejectReason::None;
+    std::uint8_t command_lead_ticks = 0; // the negotiated lead (accepted only)
+    BodyWireIdentity host;               // the host's own identity, always present
+};
+
+// Empty when the identity can be encoded; otherwise names the first bad field.
+[[nodiscard]] std::string BodyIdentityProblem(const BodyWireIdentity& identity);
+// First field (in wire order) on which the two identities disagree, or None. The
+// command lead is negotiated and is never compared.
+[[nodiscard]] BodyRejectReason BodyIdentityMismatch(const BodyWireIdentity& local,
+                                                    const BodyWireIdentity& peer);
+[[nodiscard]] const char* BodyRejectText(BodyRejectReason reason);
+// The lead both peers will use: the smaller of the two offers.
+[[nodiscard]] std::uint8_t NegotiatedBodyLead(const BodyWireIdentity& local,
+                                              const BodyWireIdentity& peer);
+
+// Both encoders return an empty vector for an identity that fails BodyIdentityProblem.
+std::vector<std::uint8_t> EncodeBodyHello(const BodyWireIdentity& identity);
+std::vector<std::uint8_t> EncodeBodyHelloReply(const BodyHelloReplyMsg& reply);
+// Decoders accept only the canonical encoding (re-encoding reproduces the frame).
+bool DecodeBodyHello(const std::vector<std::uint8_t>& frame, BodyWireIdentity& out);
+bool DecodeBodyHelloReply(const std::vector<std::uint8_t>& frame, BodyHelloReplyMsg& out);
+// The version a BodyHello or BodyHelloReply frame claims, readable even when the rest
+// of the layout belongs to a different version. False on a short or untagged frame.
+bool PeekBodyWireVersion(const std::vector<std::uint8_t>& frame, std::uint16_t& version);
+
+// ---------------------------------------------------------------------------
+// Body state, remote snapshot and control messages
+// ---------------------------------------------------------------------------
+// Owner state and remote snapshots are lossless: they carry canonical bytes and
+// exact integers, never quantised floats. A delta is only ever taken against a
+// baseline the receiver acknowledged, and a receiver that cannot apply one asks for
+// a replacement instead of keeping a partial result.
+
+inline constexpr std::uint8_t kBodyStateVersion = 1;
+inline constexpr std::uint8_t kBodySnapshotVersion = 1;
+inline constexpr std::uint8_t kBodyControlVersion = 1;
+// Owner state: the full canonical state fits 4096 bytes; a delta body is bounded the same.
+inline constexpr std::size_t kMaxBodyOwnerStateBytes = 4096;
+// Remote records: at most 256 bytes each, 32 per page. A controlled group that does not
+// fit one page is refused, never truncated.
+inline constexpr std::size_t kMaxBodyRecordBytes = 256;
+inline constexpr std::size_t kMaxBodyPageRecords = 32;
+inline constexpr std::size_t kBodyRecordHeaderBytes = 4 + 4 + 4 + 12 + 2;
+inline constexpr std::size_t kMaxBodyRecordPayloadBytes =
+    kMaxBodyRecordBytes - kBodyRecordHeaderBytes;
+inline constexpr std::size_t kMaxBodyControlPayloadBytes = 256;
+
+// FNV-1a 64 over the given bytes: the check that a rebuilt baseline is exact.
+[[nodiscard]] std::uint64_t BodyHash64(const std::vector<std::uint8_t>& bytes);
+
+// Owner state correction (unreliable). state_seq orders states; delta_from_seq is 0
+// for a full state, else the acknowledged state the delta applies to. `bytes` holds
+// the canonical state (full) or the byte runs (delta).
+struct BodyStateMsg {
+    std::uint32_t state_seq = 0;
+    std::uint32_t delta_from_seq = 0;
+    std::uint64_t server_tick = 0;
+    std::uint64_t consumed_tick = 0; // newest tick the host committed for this body
+    std::uint32_t control_epoch = 0;
+    std::uint32_t net_id = 0;
+    std::uint32_t generation = 0;
+    std::uint64_t target_hash = 0;   // BodyHash64 of the full canonical state
+    std::uint64_t baseline_hash = 0; // BodyHash64 of the baseline (delta only)
+    std::vector<std::uint8_t> bytes;
+
+    friend bool operator==(const BodyStateMsg&, const BodyStateMsg&) = default;
+};
+[[nodiscard]] std::vector<std::uint8_t> EncodeBodyState(const BodyStateMsg& msg);
+bool DecodeBodyState(const std::vector<std::uint8_t>& frame, BodyStateMsg& out);
+
+// One remote body. net_id is the compact id; generation changes whenever the id is
+// reused for another body. parent_net_id is 0 for a root, else the linked body.
+struct BodyRecord {
+    std::uint32_t net_id = 0;
+    std::uint32_t generation = 0;
+    std::uint32_t parent_net_id = 0;
+    std::int32_t px_mm = 0;
+    std::int32_t py_mm = 0;
+    std::int32_t pz_mm = 0;
+    std::vector<std::uint8_t> payload;
+
+    friend bool operator==(const BodyRecord&, const BodyRecord&) = default;
+};
+[[nodiscard]] std::size_t EncodedBodyRecordSize(const BodyRecord& record);
+
+// Remote snapshot (unreliable): a full set (delta_from_seq 0) or a delta that adds or
+// replaces `records` and drops `removed`. target_hash covers the full resulting set.
+struct BodySnapshotMsg {
+    std::uint32_t snapshot_seq = 0;
+    std::uint32_t delta_from_seq = 0;
+    std::uint64_t server_tick = 0;
+    std::uint32_t interest_epoch = 0;
+    std::uint64_t target_hash = 0;
+    std::vector<BodyRecord> records;
+    std::vector<std::uint32_t> removed;
+
+    friend bool operator==(const BodySnapshotMsg&, const BodySnapshotMsg&) = default;
+};
+// Hash of a full record set in canonical (net_id ascending) order.
+[[nodiscard]] std::uint64_t BodyRecordSetHash(const std::vector<BodyRecord>& records);
+// Empty when the message breaks a bound (page size, record size, id order, parent links
+// in a full set, duplicate ids).
+[[nodiscard]] std::vector<std::uint8_t> EncodeBodySnapshot(const BodySnapshotMsg& msg);
+bool DecodeBodySnapshot(const std::vector<std::uint8_t>& frame, BodySnapshotMsg& out);
+// A full set is well formed: unique ascending ids, bounded, every parent present, no
+// cycle. Used by encode, by the receiver after applying a delta, and by the sender.
+[[nodiscard]] bool BodyRecordSetValid(const std::vector<BodyRecord>& records);
+
+enum class BodyControlKind : std::uint8_t {
+    Setup = 1,  // control granted: binds the controlled body to its net id
+    Effect = 2, // a one-shot effect that must apply once, in order
+};
+
+// Reliable setup and effect message. message_sequence is the one reliable order shared
+// with BodyResult; a receiver applies messages strictly in that order.
+struct BodyControlMsg {
+    std::uint32_t message_sequence = 0;
+    std::uint32_t control_epoch = 0;
+    BodyControlKind kind = BodyControlKind::Setup;
+    std::uint32_t net_id = 0;
+    std::uint32_t generation = 0;
+    std::vector<std::uint8_t> payload; // at most kMaxBodyControlPayloadBytes
+
+    friend bool operator==(const BodyControlMsg&, const BodyControlMsg&) = default;
+};
+[[nodiscard]] std::vector<std::uint8_t> EncodeBodyControl(const BodyControlMsg& msg);
+bool DecodeBodyControl(const std::vector<std::uint8_t>& frame, BodyControlMsg& out);
 
 // --- Quantization helpers (so the server/client agree on the mapping). ---
 inline std::int32_t ReplQuantPos(float metres) {

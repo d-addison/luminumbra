@@ -144,9 +144,9 @@ struct StaticDrawPass::Impl {
         for (const char* name :
              {"u_baseColor", "u_metallicRoughness", "u_normalMap", "u_occlusion", "u_emissive"}) {
             const auto* reflected = shader.Reflected().find_sampler(name);
-            Require(reflected && reflected->type == GL_SAMPLER_2D,
+            Require(reflected && reflected->type == SamplerType::Sampler2D,
                     "Static material sampler missing or wrong type");
-            layout.samplers.push_back({name, GL_SAMPLER_2D, -1});
+            layout.samplers.push_back({name, SamplerType::Sampler2D, -1});
         }
         Require(shader.ValidateLayout(layout), "Static material sampler layout mismatch");
         const std::array<const char*, 6> outputs{"gPosition",

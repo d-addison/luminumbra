@@ -16,8 +16,10 @@
 #include "luminumbra_client/core/PresentationClock.h"
 #include "luminumbra_client/rendering/Camera.h"
 #include "luminumbra_client/rendering/FarWorldReplayGl.h"
+#include "luminumbra_client/rendering/FarWorldSessionController.h"
 #include "luminumbra_client/rendering/GBufferInstanceData.h"
 #include "luminumbra_client/rendering/Mesh.h"
+#include "luminumbra_client/rendering/PerfLeverProbe.h"
 #include "luminumbra_client/rendering/RenderContext.h"
 #include "luminumbra_client/rendering/RenderPipeline.h"
 #include "luminumbra_client/rendering/RenderResourceRegistry.h"
@@ -38,6 +40,9 @@
 #include "luminumbra_client/rendering/passes/SsaoPass.h"
 #include "luminumbra_client/rendering/passes/StaticDrawPass.h"
 #include "luminumbra_client/rendering/passes/TaauPass.h"
+#include "luminumbra_client/rendering/rhi/Timestamps.h"
+#include "luminumbra_client/rendering/rhi/gl/Compute.h"
+#include "luminumbra_client/rendering/rhi/gl/Resources.h"
 #include "luminumbra_common/components/CoreComponents.h"
 #include "luminumbra_common/core/GraphicsPresets.h"
 #include "luminumbra_common/core/JobSystem.h"
@@ -321,7 +326,7 @@ TEST(PassContext, LightingAndSkyboxKnownAndExternalEntriesAreEquivalent) {
                             glDisable(GL_CULL_FACE);
                         // No depth attachment reproduces the reduced-resolution dome target.
                         glDisable(GL_DEPTH_TEST);
-                        const SkyboxPass::CallerState caller{.cull_enabled = enabled};
+                        const SkyboxPass::CallerState caller{.cull_enabled = enabled != GL_FALSE};
                         const auto before = sky_draws;
                         if (external)
                             skybox.execute_external(ctx, camera, replay);
@@ -332,7 +337,8 @@ TEST(PassContext, LightingAndSkyboxKnownAndExternalEntriesAreEquivalent) {
                     } else {
                         if (!enabled)
                             glDisable(GL_DEPTH_TEST);
-                        const LightingPass::CallerState caller{.depth_test_enabled = enabled};
+                        const LightingPass::CallerState caller{.depth_test_enabled =
+                                                                   enabled != GL_FALSE};
                         if (external)
                             lighting.execute_external(ctx);
                         else
@@ -360,6 +366,37 @@ TEST(PassContext, LightingAndSkyboxKnownAndExternalEntriesAreEquivalent) {
                 }
             }
         }
+    }
+    ctx.frozen_replay = false;
+    const auto dome = [&](bool expect_hit) {
+        glBindFramebuffer(GL_FRAMEBUFFER, target.fbo);
+        glDisable(GL_DEPTH_TEST);
+        const auto draws = sky_draws;
+        EXPECT_EQ(skybox.execute_dome(ctx, camera, {.cull_enabled = GL_TRUE}, target.tex),
+                  expect_hit);
+        EXPECT_EQ(sky_draws, draws + (expect_hit ? 0U : 1U));
+        return ReadTarget(target);
+    };
+    const auto original = dome(false);
+    ctx.time_seconds += 1.f;
+    EXPECT_EQ(original, dome(true));
+    ctx.cloud_state.scroll_offset.x += .01f;
+    dome(false);
+    camera.Zoom += 1.f;
+    dome(false);
+    ctx.sky_day_factor = 0.f;
+    dome(false);
+    ctx.time_seconds += 1.f;
+    const auto night = dome(false);
+    EXPECT_EQ(night, dome(true));
+    skybox.invalidate_dome();
+    EXPECT_EQ(night, dome(false));
+    {
+        const auto off = PerfLeverSwitches::Parse("cloud_reuse");
+        const PerfLeverProbe::Queries ids{};
+        PerfLeverProbe switch_off(off, ids, [](std::uint32_t) {});
+        EXPECT_EQ(night, dome(false));
+        EXPECT_EQ(night, dome(false));
     }
     // Existing early validation remains a refusal before any GL state mutation.
     ctx.render_view = nullptr;
@@ -1425,6 +1462,82 @@ TEST(PassContext, ShadowCascadesDiscardPreviousFrameDepth) {
         }
     }
     pass.destroy_shadow_map(registry);
+}
+
+TEST(PassContext, ShadowReuseInvalidatesMovedCastersLightCameraAndIndividualLayers) {
+    using namespace Luminumbra::Rendering;
+    HiddenGlContext gl;
+    ASSERT_TRUE(gl.ready()) << gl.error();
+    RenderResourceRegistry registry;
+    ShadowPass pass;
+    pass.shadow_map().resolution = 8;
+    pass.init_shader(LUMINUMBRA_SOURCE_ROOT);
+    ASSERT_TRUE(pass.init_shadow_map(registry));
+    ShadowPassInput input;
+    input.terrain_revision = 1;
+    input.light_space_matrices.assign(ShadowMap::CASCADE_COUNT, glm::mat4(1));
+    // A triangle covering the atlas, translated with the same instance
+    // origin attribute used by the live chunk caster shader.
+    constexpr auto triangle = std::to_array<float>({-2, -2, 0, 6, -2, 0, -2, 6, 0});
+    GLuint vao = 0, vertices = 0;
+    glCreateVertexArrays(1, &vao);
+    glCreateBuffers(1, &vertices);
+    glNamedBufferStorage(vertices, sizeof(triangle), triangle.data(), 0);
+    glVertexArrayVertexBuffer(vao, 0, vertices, 0, 3 * sizeof(float));
+    glVertexArrayAttribFormat(vao, 0, 3, GL_FLOAT, GL_FALSE, 0);
+    glEnableVertexArrayAttrib(vao, 0);
+    int draws = 0;
+    float caster_depth = .25f;
+    input.submit_terrain = [&](const glm::vec4*) {
+        glBindVertexArray(vao);
+        glVertexAttrib3f(3, 0, 0, 2 * caster_depth - 1);
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+        glBindVertexArray(0);
+        ++draws;
+        return TerrainSubmitStats{};
+    };
+    const auto run = [&](int count) {
+        draws = 0;
+        ++input.frame_index;
+        pass.execute_external({}, input);
+        EXPECT_EQ(draws, count);
+        std::array<float, 8 * 8 * ShadowMap::CASCADE_COUNT> image{};
+        glGetTextureImage(pass.shadow_map().depth_texture_array,
+                          0,
+                          GL_DEPTH_COMPONENT,
+                          GL_FLOAT,
+                          static_cast<GLsizei>(sizeof(image)),
+                          image.data());
+        for (auto depth : image)
+            EXPECT_FLOAT_EQ(depth, caster_depth);
+    };
+    run(4);
+    run(0);
+    input.light_space_matrices[2][3].x = .01f;
+    run(1);
+    caster_depth = .75f;
+    ++*input.terrain_revision;
+    run(4);
+    run(0);
+    input.light_direction.x += .001f;
+    run(4);
+    input.camera_position.z += .01f;
+    run(4);
+    run(0);
+    input.force_full_refresh = true;
+    run(4);
+    input.force_full_refresh = false;
+    run(4);
+    run(0);
+    const auto off = PerfLeverSwitches::Parse("shadow_reuse");
+    const PerfLeverProbe::Queries ids{};
+    PerfLeverProbe switch_off(off, ids, [](std::uint32_t) {});
+    run(4);
+    run(4);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &vertices);
+    pass.destroy_shadow_map(registry);
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
 }
 
 TEST(PassContext, ShadowTreeCasterPresetGate) {
@@ -2878,7 +2991,7 @@ TEST(PassContext, FoliageActualDrawFeedbackSurvivesReloadAndPreservesFrameIdenti
             if (phase == 1)
                 phase = 2;
         }
-        glFinish();
+        glFlush();
         if (frame == 4) {
             ASSERT_TRUE(pass.begin_qualification());
         }
@@ -2891,6 +3004,8 @@ TEST(PassContext, FoliageActualDrawFeedbackSurvivesReloadAndPreservesFrameIdenti
     ASSERT_EQ(proof.vertices[1].vertices.size(), 768u);
     ASSERT_EQ(proof.gpu.size(), 64u);
     EXPECT_LT(proof.vertices[0].source_frame, proof.vertices[1].source_frame);
+    // Software drivers keep per-frame timers, so every renderer supplies GPU times.
+    EXPECT_TRUE(Rhi::Timestamps::supported());
     for (std::size_t i = 0; i < proof.gpu.size(); ++i) {
         EXPECT_GT(proof.gpu[i].milliseconds, 0);
         EXPECT_EQ(proof.gpu[i].query_id, i + 1);
@@ -2916,6 +3031,88 @@ TEST(PassContext, FoliageActualDrawFeedbackSurvivesReloadAndPreservesFrameIdenti
     pass.reset_shader();
     glDeleteFramebuffers(1, &target.fbo);
     glDeleteTextures(1, &target.tex);
+}
+
+TEST(PassContext, SsaoFastFilterPreservesDepthEdgesAndBoxBlur) {
+    HiddenGlContext gl;
+    ASSERT_TRUE(gl.ready()) << gl.error();
+    using namespace Luminumbra::Rendering;
+    RenderResourceRegistry resources;
+    SsaoPass pass;
+    pass.init_shaders(LUMINUMBRA_SOURCE_ROOT);
+    constexpr int w = 31, h = 17;
+    pass.init_ssao(resources, w, h);
+    ASSERT_TRUE(pass.ssao().gtaoShader && pass.ssao().upsampleShader && pass.ssao().blurShader);
+    GLuint quad = 0, buffer = 0;
+    constexpr auto vertices =
+        std::to_array<float>({-1, -1, 0, 0, 0, 1, -1, 0, 1, 0, -1, 1, 0, 0, 1, 1, 1, 0, 1, 1});
+    glGenVertexArrays(1, &quad);
+    glGenBuffers(1, &buffer);
+    glBindVertexArray(quad);
+    glBindBuffer(GL_ARRAY_BUFFER, buffer);
+    glBufferData(GL_ARRAY_BUFFER, sizeof(vertices), vertices.data(), GL_STATIC_DRAW);
+    glEnableVertexAttribArray(0);
+    glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 5 * sizeof(float), nullptr);
+    glEnableVertexAttribArray(1);
+    glVertexAttribPointer(1,
+                          2,
+                          GL_FLOAT,
+                          GL_FALSE,
+                          5 * sizeof(float),
+                          reinterpret_cast<const void*>(3 * sizeof(float)));
+    std::vector<float> positions(w * h * 4), depths(w * h * 4);
+    for (std::size_t i = 0; i < w * h; ++i) {
+        positions[4 * i] = static_cast<float>(i % w) * .03f;
+        positions[4 * i + 1] = static_cast<float>(i / w) * .03f;
+        positions[4 * i + 2] = i % w < 15 ? -1.f : -1.4f;
+        depths[4 * i] = i % w < 3 ? 0.f : .1f;
+    }
+    Camera camera;
+    RenderContext ctx;
+    ctx.camera = &camera;
+    ctx.screen_width = w;
+    ctx.screen_height = h;
+    ctx.screen_quad_vao = quad;
+    ctx.gbuffer_position = TextureHandle{MakeFloatTexture(w, h, positions)};
+    ctx.gbuffer_depth = TextureHandle{MakeFloatTexture(w, h, depths)};
+    ctx.gbuffer_normal = TextureHandle{MakeFloatTexture(1, 1, {.5f, .5f, 0, 0})};
+    ctx.gbuffer_projection = camera.GetProjectionMatrix(w, h);
+    ctx.gbuffer_inverse_projection = glm::inverse(ctx.gbuffer_projection);
+    glViewport(0, 0, w, h);
+    glDisable(GL_DEPTH_TEST);
+    const auto draw = [&]() {
+        pass.execute_ssao(ctx);
+        pass.execute_blur(ctx);
+        std::array<float, w * h> image{};
+        glGetTextureImage(pass.ssao().ssaoColorBufferBlur,
+                          0,
+                          GL_RED,
+                          GL_FLOAT,
+                          static_cast<GLsizei>(sizeof(image)),
+                          image.data());
+        return image;
+    };
+    for (bool ladder : {false, true}) {
+        ctx.far_world_ladder = ladder;
+        for (int q = 0; q <= 3; ++q) {
+            ctx.ssao_quality = q;
+            const auto fast = draw();
+            const auto off = PerfLeverSwitches::Parse("ssao_fast_filter");
+            const PerfLeverProbe::Queries ids{};
+            PerfLeverProbe switch_off(off, ids, [](std::uint32_t) {});
+            EXPECT_EQ(fast, draw()) << q;
+            if (q == 3) {
+                EXPECT_NE(*std::min_element(fast.begin(), fast.end()),
+                          *std::max_element(fast.begin(), fast.end()));
+            }
+        }
+    }
+    for (GLuint texture : {ctx.gbuffer_position.id, ctx.gbuffer_normal.id, ctx.gbuffer_depth.id})
+        glDeleteTextures(1, &texture);
+    pass.destroy_ssao(resources);
+    glDeleteBuffers(1, &buffer);
+    glDeleteVertexArrays(1, &quad);
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
 }
 
 TEST(PassContext, SsaoReinitializationKeepsExactlyTheOriginalKernelAndNoise) {
@@ -2979,7 +3176,7 @@ void ExpectReplayAllocationFailure(Luminumbra::Rendering::TaauPass& pass,
     } reject_storage;
     EXPECT_FALSE(pass.prepare_replay(resources));
     EXPECT_FALSE(pass.replay_available());
-    EXPECT_EQ(resources.texture("taau_replay_output").id, 0u);
+    EXPECT_FALSE(resources.texture("taau_replay_output"));
     EXPECT_EQ(pass.history_state(), original);
 }
 
@@ -3050,7 +3247,7 @@ TEST(PassContext, TaauReplayTargetBytesReturnToZeroAfterCompletionAndUnwind) {
                 [] {},
                 [&] {
                     EXPECT_TRUE(pass.prepare_replay(resources));
-                    scratch = resources.texture("taau_replay_output").id;
+                    scratch = Rhi::Gl::Resources::texture_name(resources, "taau_replay_output");
                     EXPECT_NE(scratch, 0u);
                     EXPECT_EQ(ReplayTargetBytes(resources), 7u * 3u * 8u);
                     if (interrupted) {
@@ -3095,7 +3292,7 @@ TEST(PassContext, TaauReplayStorageIsLazyReusableAndMatchesNormalResolveAfterRes
     EXPECT_FALSE(pass.prepare_replay(resources));
     pass.init(resources, 0, 6);
     EXPECT_FALSE(pass.prepare_replay(resources));
-    EXPECT_EQ(resources.texture("taau_replay_output").id, 0u);
+    EXPECT_FALSE(resources.texture("taau_replay_output"));
     pass.init_shader(LUMINUMBRA_SOURCE_ROOT);
     constexpr std::array<float, 20> vertices{-1, 1, 0, 0, 1, -1, -1, 0, 0, 0,
                                              1,  1, 0, 1, 1, 1,  -1, 0, 1, 0};
@@ -3115,7 +3312,7 @@ TEST(PassContext, TaauReplayStorageIsLazyReusableAndMatchesNormalResolveAfterRes
         SCOPED_TRACE(output_width);
         pass.init(resources, output_width, 8);
         ASSERT_FALSE(pass.replay_available());
-        ASSERT_EQ(resources.texture("taau_replay_output").id, 0u);
+        ASSERT_FALSE(resources.texture("taau_replay_output"));
         EXPECT_EQ(ReplayTargetBytes(resources), 0u);
         const unsigned input_width = output_width == 8 ? output_width : output_width / 2;
         const unsigned input_height = output_width == 8 ? 8u : 4u;
@@ -3154,17 +3351,17 @@ TEST(PassContext, TaauReplayStorageIsLazyReusableAndMatchesNormalResolveAfterRes
             glBindTexture(GL_TEXTURE_2D, frozen.textures[write_index]);
             glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA, GL_HALF_FLOAT, expected.data());
             if (!valid) {
-                ASSERT_EQ(resources.texture("taau_replay_output").id, 0u);
+                ASSERT_FALSE(resources.texture("taau_replay_output"));
                 ExpectReplayAllocationFailure(pass, resources);
             }
             ASSERT_TRUE(PrepareReplayPreservingBindings(
                 pass, resources, cleanup.inputs[2], cleanup.buffer));
-            const auto scratch = resources.texture("taau_replay_output").id;
+            const auto scratch = Rhi::Gl::Resources::texture_name(resources, "taau_replay_output");
             ASSERT_NE(scratch, 0u);
             EXPECT_NE(scratch, frozen.textures[0]);
             EXPECT_NE(scratch, frozen.textures[1]);
             ASSERT_TRUE(pass.prepare_replay(resources));
-            EXPECT_EQ(resources.texture("taau_replay_output").id, scratch);
+            EXPECT_EQ(Rhi::Gl::Resources::texture_name(resources, "taau_replay_output"), scratch);
             const auto* desc = resources.owned_texture_desc("taau_replay_output");
             ASSERT_NE(desc, nullptr);
             EXPECT_EQ(desc->width, output_width);
@@ -3190,7 +3387,7 @@ TEST(PassContext, TaauReplayStorageIsLazyReusableAndMatchesNormalResolveAfterRes
         }
         pass.destroy(resources);
         EXPECT_FALSE(pass.prepare_replay(resources));
-        EXPECT_EQ(resources.texture("taau_replay_output").id, 0u);
+        EXPECT_FALSE(resources.texture("taau_replay_output"));
         glDeleteTextures(static_cast<GLsizei>(cleanup.inputs.size()), cleanup.inputs.data());
         cleanup.inputs.fill(0);
         glDeleteFramebuffers(1, &cleanup.target.fbo);
@@ -3198,6 +3395,68 @@ TEST(PassContext, TaauReplayStorageIsLazyReusableAndMatchesNormalResolveAfterRes
         cleanup.target = {};
     }
     EXPECT_EQ(glGetError(), GL_NO_ERROR);
+}
+
+TEST(PassContext, GpuTimerPollHalvesAvailabilityCallsWithoutReadingPendingQueries) {
+    HiddenGlContext gl;
+    ASSERT_TRUE(gl.ready()) << gl.error();
+    using namespace Luminumbra;
+    using namespace Luminumbra::Rendering;
+    RenderPipeline pipeline;
+    ASSERT_TRUE(pipeline.startup(64, 48, LUMINUMBRA_SOURCE_ROOT));
+    pipeline.set_far_lod_enabled(false);
+    Systems::TerrainGenParams params;
+    params.biomes_enabled = params.structures_enabled = params.hydro_enabled = false;
+    Systems::SHIELD_WorldSystem world(nullptr, nullptr, params, 1337);
+    entt::registry registry;
+    Camera camera({8, 80, 8}, {0, 1, 0}, -90, 0);
+    const auto render = [&] {
+        pipeline.render_frame(registry, world, camera, 0.f);
+    };
+    // Prime the same set of passes on two consecutive slots.
+    render();
+    render();
+    static unsigned polls;
+    static bool resolved;
+    struct Stub {
+        PFNGLGETQUERYOBJECTIVPROC get = glGetQueryObjectiv;
+        PFNGLGETQUERYOBJECTUI64VPROC result = glGetQueryObjectui64v;
+        static void GLAPIENTRY Poll(GLuint, GLenum mode, GLint* value) {
+            EXPECT_EQ(mode, GLenum{GL_QUERY_RESULT_AVAILABLE});
+            *value = resolved ? GL_TRUE : GL_FALSE;
+            ++polls;
+        }
+        static void GLAPIENTRY Read(GLuint, GLenum, GLuint64* value) {
+            if (!resolved)
+                ADD_FAILURE() << "read pending GPU query";
+            *value = 0;
+        }
+        Stub() {
+            glGetQueryObjectiv = Poll;
+            glGetQueryObjectui64v = Read;
+        }
+        ~Stub() {
+            glGetQueryObjectiv = get;
+            glGetQueryObjectui64v = result;
+        }
+    } stub;
+    // Pending pairs are polled but never read.
+    resolved = false;
+    polls = 0;
+    render();
+    ASSERT_GT(polls, 0u);
+    // Resolved pairs: the lever polls only the end stamp; the fallback polls both.
+    resolved = true;
+    polls = 0;
+    render();
+    const unsigned single = polls;
+    ASSERT_GT(single, 0u);
+    const auto off = PerfLeverSwitches::Parse("gpu_timer_poll");
+    const PerfLeverProbe::Queries ids{};
+    PerfLeverProbe switch_off(off, ids, [](std::uint32_t) {});
+    polls = 0;
+    render();
+    EXPECT_EQ(polls, 2 * single);
 }
 
 TEST(PassContext, CloudScrollIsDownwindAndContinuousAcrossWindChanges) {
@@ -3283,6 +3542,22 @@ void AdoptTerrainUploads(Luminumbra::Systems::SHIELD_WorldSystem& world, int chu
     }
 }
 
+TEST(PassContext, FarWorkerWaitCoalescesUntilTargetFinishesOrRefuses) {
+    using namespace Luminumbra::Rendering;
+    using Phase = FarWorldSessionController::Phase;
+    FarStreamWait wait;
+    for (const auto terminal : {Phase::Complete, Phase::Refused}) {
+        EXPECT_FALSE(wait.Take(Phase::Waiting, true, true));
+        EXPECT_FALSE(wait.Take(Phase::Waiting, true, true));
+        EXPECT_FALSE(wait.Take(Phase::Waiting, false, true));
+        EXPECT_TRUE(wait.Take(terminal, false, true));
+        EXPECT_FALSE(wait.Take(terminal, false, true));
+    }
+    EXPECT_TRUE(wait.Take(Phase::Waiting, true, false));
+    for (const auto phase : {Phase::Idle, Phase::Source, Phase::Planning, Phase::Admission})
+        EXPECT_TRUE(wait.Take(phase, true, true));
+}
+
 TEST(PassContext, HeldWarmupFramePumpsFarSessionOnlyOnce) {
     HiddenGlContext gl;
     ASSERT_TRUE(gl.ready()) << gl.error();
@@ -3291,15 +3566,17 @@ TEST(PassContext, HeldWarmupFramePumpsFarSessionOnlyOnce) {
     using Producer = World::FarWorldAuthorityProducer;
     TestSupport::ScopedTempFile saved("far_warmup_", "");
     ASSERT_TRUE(Persistence::WorldSaveService{}.save_world(WorldStreamingState{}, saved.Path()));
-    const auto params = Luminumbra::Test::SyntheticTerrainParams();
+    auto params = Luminumbra::Test::SyntheticTerrainParams();
+    params.base_amplitude = 0;
+    params.height_offset = 8;
+    JobSystem jobs;
+    jobs.startup(1);
     Systems::WaterSystem water(nullptr, nullptr);
     struct Host {
         std::shared_ptr<Systems::SHIELD_WorldSystem> world;
         std::filesystem::path root;
-    } host{std::make_shared<Systems::SHIELD_WorldSystem>(nullptr, &water, params, 1337),
+    } host{std::make_shared<Systems::SHIELD_WorldSystem>(&jobs, &water, params, 1337),
            saved.Path()};
-    JobSystem jobs;
-    jobs.startup(1);
     bool warmup = true;
     int pumps = 0;
     RenderPipeline pipeline;
@@ -3322,7 +3599,7 @@ TEST(PassContext, HeldWarmupFramePumpsFarSessionOnlyOnce) {
                      World::FarVolumePoolAllocator<Producer>(config.source.memory), config.source);
                  return producer->admit_saved_source(source.root, config.capture.read, error);
              },
-         .prepare = [](void*) { return true; },
+         .prepare = [](void*, bool&) { return true; },
          .fence = [](void*, bool) {},
          .benchmark_warmup =
              [&] {
@@ -3344,11 +3621,27 @@ TEST(PassContext, HeldWarmupFramePumpsFarSessionOnlyOnce) {
         pipeline.render_frame(registry, *host.world, camera, 0, false, UploadPresentation::Settled);
         ASSERT_FALSE(pipeline.render_uploads_settled());
         EXPECT_EQ(pumps, 1);
+        const auto& stats = pipeline.get_last_render_pass_stats();
+        EXPECT_GE(stats.cpu_far_session_ms, stats.cpu_far_wait_ms + stats.cpu_far_pump_ms);
+        if (attempt) {
+            EXPECT_EQ(stats.cpu_far_wait_ms, 0);
+            EXPECT_EQ(stats.cpu_far_pump_ms, 0);
+        }
     }
+    // A real tick-keyed mesh batch remains outstanding until publication,
+    // regardless of worker speed. Moving the camera queues a successor while
+    // this frame only samples the already accepted source.
+    const Vec3 anchor(8.0f);
+    ASSERT_TRUE(host.world->PrepareTerrainVoxelEdit(anchor, 1.0f));
+    host.world->begin_tick(0);
+    host.world->update(registry, anchor, nullptr, false);
+    ASSERT_GT(host.world->get_streaming_telemetry_stats().meshing_batches, 0u);
+    camera.Position.x += 512.0f;
     warmup = false;
     pipeline.render_frame(registry, *host.world, camera, 1.0f / 30.0f);
     EXPECT_FALSE(pipeline.render_uploads_settled());
     EXPECT_EQ(pumps, 2);
+    EXPECT_EQ(pipeline.get_last_render_pass_stats().cpu_far_wait_ms, 0.0);
     const auto& diagnostic = pipeline.far_world_diagnostic();
     const auto* refresh_work = diagnostic.refresh_work ? &*diagnostic.refresh_work : nullptr;
     ASSERT_NE(refresh_work, nullptr);
@@ -3965,15 +4258,16 @@ struct ScopedFroxelPass {
 } // namespace
 
 TEST(RegistryOwnership, HeterogeneousAdoptedLookupsPreserveKeysAndSnapshots) {
+    using namespace Luminumbra::Rendering;
     Luminumbra::Rendering::RenderResourceRegistry registry;
     const std::string key = "case_sensitive_resource_name_beyond_small_string_storage";
     const std::string_view view(key);
     const char* text = key.c_str();
-    registry.adopt_texture(view, 123u);
-    registry.adopt_fbo(text, 456u);
+    Rhi::Gl::Resources::import_texture(registry, view, 123u);
+    Rhi::Gl::Resources::import_target(registry, text, 456u);
     const auto check = [&](const auto& name) {
-        EXPECT_EQ(registry.texture(name).id, 123u);
-        EXPECT_EQ(registry.fbo(name).id, 456u);
+        EXPECT_EQ(Rhi::Gl::Resources::texture_name(registry, name), 123u);
+        EXPECT_EQ(Rhi::Gl::Resources::target_name(registry, name), 456u);
         EXPECT_TRUE(registry.has_fbo(name));
         EXPECT_FALSE(registry.owns_texture(name));
         EXPECT_FALSE(registry.owns_fbo(name));
@@ -3992,35 +4286,25 @@ TEST(RegistryOwnership, HeterogeneousAdoptedLookupsPreserveKeysAndSnapshots) {
     }
     // Views need no terminator, and embedded nulls retain their full key length.
     const std::string decorated = key + "suffix";
-    EXPECT_EQ(registry.texture(std::string_view(decorated.data(), key.size())).id, 123u);
+    EXPECT_EQ(Rhi::Gl::Resources::name(
+                  registry, registry.texture(std::string_view(decorated.data(), key.size()))),
+              123u);
     const std::string embedded("key\0suffix", 10);
-    registry.adopt_texture(std::string_view(embedded), 789u);
-    EXPECT_EQ(registry.texture(embedded).id, 789u);
+    Rhi::Gl::Resources::import_texture(registry, std::string_view(embedded), 789u);
+    EXPECT_EQ(Rhi::Gl::Resources::texture_name(registry, embedded), 789u);
     EXPECT_FALSE(static_cast<bool>(registry.texture(embedded.c_str())));
 
-    // Public snapshots use the same heterogeneous maps; these find(view) calls
-    // fail to compile if either adopted map loses transparent lookup.
+    const auto texture = registry.texture(view);
+    const auto fbo = registry.fbo(view);
     auto state = registry.adopted_state();
-    const auto texture = state.textures.find(view);
-    const auto fbo = state.fbos.find(view);
-    ASSERT_NE(texture, state.textures.end());
-    ASSERT_NE(fbo, state.fbos.end());
-    EXPECT_EQ(texture->second.id, 123u);
-    EXPECT_EQ(fbo->second.id, 456u);
-    EXPECT_EQ(state.textures.find(std::string_view("missing")), state.textures.end());
-    EXPECT_EQ(state.fbos.find("missing"), state.fbos.end());
-    registry.adopt_texture(text, 321u);
-    registry.adopt_fbo(view, 654u);
-    EXPECT_EQ(registry.texture(view).id, 321u);
-    EXPECT_EQ(registry.fbo(text).id, 654u);
+    Rhi::Gl::Resources::import_texture(registry, text, 321u);
+    Rhi::Gl::Resources::import_target(registry, view, 654u);
+    EXPECT_EQ(Rhi::Gl::Resources::texture_name(registry, view), 321u);
+    EXPECT_EQ(Rhi::Gl::Resources::target_name(registry, text), 654u);
     registry.restore_adopted_state(state);
     check(view);
-    const auto restored_texture = state.textures.find(view);
-    const auto restored_fbo = state.fbos.find(text);
-    ASSERT_NE(restored_texture, state.textures.end());
-    ASSERT_NE(restored_fbo, state.fbos.end());
-    EXPECT_EQ(restored_texture->second.id, 321u);
-    EXPECT_EQ(restored_fbo->second.id, 654u);
+    EXPECT_FALSE(registry.valid(texture));
+    EXPECT_FALSE(registry.valid(fbo));
     registry.clear_adopted();
     EXPECT_FALSE(static_cast<bool>(registry.texture(view)));
     EXPECT_FALSE(registry.has_fbo(text));
@@ -4055,16 +4339,16 @@ TEST(RegistryOwnership, HeterogeneousOwnedLookupsWinOverAdoptedEntries) {
     fbo_desc.draw_buffers = {GL_COLOR_ATTACHMENT0};
     const auto fbo = registry.create_fbo("owned_fbo", fbo_desc);
     ASSERT_TRUE(static_cast<bool>(fbo));
-    registry.adopt_texture("owned_color", 999999u);
-    registry.adopt_fbo("owned_fbo", 999998u);
+    Rhi::Gl::Resources::import_texture(registry, "owned_color", 999999u);
+    Rhi::Gl::Resources::import_target(registry, "owned_fbo", 999998u);
     const auto check = [&]<typename T>() {
         const T color_key("owned_color");
         const T fbo_key("owned_fbo");
         const T depth_key("owned_depth");
         const T missing("missing");
-        EXPECT_EQ(registry.texture(color_key).id, texture.id);
-        EXPECT_EQ(registry.fbo(fbo_key).id, fbo.id);
-        EXPECT_EQ(registry.renderbuffer(depth_key).id, depth.id);
+        EXPECT_EQ(registry.texture(color_key), texture);
+        EXPECT_EQ(registry.fbo(fbo_key), fbo);
+        EXPECT_EQ(registry.renderbuffer(depth_key), depth);
         EXPECT_TRUE(registry.owns_texture(color_key));
         EXPECT_TRUE(registry.owns_fbo(fbo_key));
         EXPECT_TRUE(registry.owns_renderbuffer(depth_key));
@@ -4172,7 +4456,7 @@ TEST(PassContext, FroxelInitializationFailureCleansUpAndRequiresExplicitRetry) {
         } else {
             EXPECT_FALSE(pass.execute_inject(ctx, failure == 7 ? root / "res" : root));
         }
-        EXPECT_EQ(pass.integrated_texture(), 0u);
+        EXPECT_FALSE(pass.integrated_texture());
         EXPECT_EQ(calls.live_programs, 0);
         EXPECT_EQ(calls.live_textures, 0);
         EXPECT_EQ(calls.dispatches, 0);
@@ -4195,9 +4479,12 @@ TEST(PassContext, FroxelInitializationFailureCleansUpAndRequiresExplicitRetry) {
         EXPECT_EQ(calls.texture_calls, textures + 2);
         EXPECT_EQ(calls.live_programs, 2);
         EXPECT_EQ(calls.live_textures, 2);
-        ASSERT_NE(pass.integrated_texture(), 0u);
+        ASSERT_TRUE(pass.integrated_texture());
         GLint immutable = GL_FALSE;
-        glGetTextureParameteriv(pass.integrated_texture(), GL_TEXTURE_IMMUTABLE_FORMAT, &immutable);
+        glGetTextureParameteriv(
+            Luminumbra::Rendering::Rhi::Gl::image_name(pass.integrated_texture()),
+            GL_TEXTURE_IMMUTABLE_FORMAT,
+            &immutable);
         EXPECT_EQ(immutable, GL_TRUE);
         pass.execute_integrate(ctx);
         EXPECT_EQ(calls.dispatches, 2);
@@ -4270,10 +4557,10 @@ TEST(PassContext, FroxelPrewarmIsIdempotentAndFirstInjectionCreatesNoNewProgram)
     EXPECT_EQ(calls.live_textures, 2);
     EXPECT_EQ(calls.uniform_lookups, 18);
     EXPECT_EQ(calls.dispatches, 0);
-    EXPECT_NE(pass.integrated_texture(), 0u);
+    EXPECT_TRUE(pass.integrated_texture());
 
     // A second prewarm is a no-op: no compile, no allocation, no new lookup.
-    const GLuint integrated = pass.integrated_texture();
+    const auto integrated = pass.integrated_texture();
     ASSERT_TRUE(pass.prewarm(ctx, LUMINUMBRA_SOURCE_ROOT));
     EXPECT_EQ(calls.shader_checks, 2);
     EXPECT_EQ(calls.texture_calls, 2);
@@ -4325,7 +4612,7 @@ TEST(PassContext, FroxelPrewarmKeepsQualityFrozenReplayAndLatchedFailureGates) {
     EXPECT_EQ(calls.shader_checks, 0);
     EXPECT_EQ(calls.texture_calls, 0);
     EXPECT_EQ(calls.live_programs, 0);
-    EXPECT_EQ(pass.integrated_texture(), 0u);
+    EXPECT_FALSE(pass.integrated_texture());
 
     // A failed prewarm latches: fixing the input does not retry it, the first
     // injection reports the same failure, and only destroy() permits a new attempt.
@@ -4486,7 +4773,8 @@ struct LuminancePrewarmScene {
 
     LuminancePrewarmScene() {
         ctx.registry = &registry;
-        ctx.lit_scene_color = registry.adopt_texture("lit_scene_color", texture);
+        ctx.fullscreen.scene.color = Luminumbra::Rendering::Rhi::Gl::Resources::import_texture(
+            registry, "lighting_color", texture);
     }
     ~LuminancePrewarmScene() {
         glDeleteTextures(1, &texture);

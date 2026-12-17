@@ -94,12 +94,7 @@ WorldgenPreview::~WorldgenPreview() {
         m_drain_pipeline->prepare_world_swap();
     }
 
-    if (m_color_texture)
-        glDeleteTextures(1, &m_color_texture);
-    if (m_depth_rbo)
-        glDeleteRenderbuffers(1, &m_depth_rbo);
-    if (m_fbo)
-        glDeleteFramebuffers(1, &m_fbo);
+    m_target.reset();
     // Tear down in dependency order: water holds a SHIELD_WorldSystem*, the world holds
     // collision refs into physics. Drop water -> world for BOTH the pending and live
     // sets (physics destructs last by member order).
@@ -110,42 +105,8 @@ WorldgenPreview::~WorldgenPreview() {
 }
 
 void WorldgenPreview::ensure_target(int width, int height) {
-    width = std::max(1, width);
-    height = std::max(1, height);
-    if (m_fbo != 0 && width == m_fbo_w && height == m_fbo_h) {
-        return;
-    }
-    m_fbo_w = width;
-    m_fbo_h = height;
-
-    if (m_color_texture == 0)
-        glGenTextures(1, &m_color_texture);
-    glBindTexture(GL_TEXTURE_2D, m_color_texture);
-    glTexImage2D(
-        GL_TEXTURE_2D, 0, GL_RGBA8, m_fbo_w, m_fbo_h, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-    glBindTexture(GL_TEXTURE_2D, 0);
-
-    if (m_depth_rbo == 0)
-        glGenRenderbuffers(1, &m_depth_rbo);
-    glBindRenderbuffer(GL_RENDERBUFFER, m_depth_rbo);
-    glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH24_STENCIL8, m_fbo_w, m_fbo_h);
-    glBindRenderbuffer(GL_RENDERBUFFER, 0);
-
-    if (m_fbo == 0)
-        glGenFramebuffers(1, &m_fbo);
-    glBindFramebuffer(GL_FRAMEBUFFER, m_fbo);
-    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, m_color_texture, 0);
-    glFramebufferRenderbuffer(
-        GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, m_depth_rbo);
-    const GLenum status = glCheckFramebufferStatus(GL_FRAMEBUFFER);
-    if (status != GL_FRAMEBUFFER_COMPLETE) {
-        LUMINUMBRA_CORE_ERROR("WorldgenPreview FBO incomplete (status 0x{:x})", status);
-    }
-    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    if (!m_target.ensure(std::max(1, width), std::max(1, height)))
+        LUMINUMBRA_CORE_ERROR("WorldgenPreview target allocation failed");
 }
 
 bool WorldgenPreview::set_candidate(const nlohmann::json& resolved_preset_json,
@@ -597,7 +558,7 @@ bool WorldgenPreview::render(Rendering::RenderPipeline& pipeline, float dt) {
         return false;
     m_drain_pipeline =
         &pipeline; // remember it so the dtor can drain far-LOD before freeing the world
-    if (m_fbo == 0) {
+    if (!m_target.texture()) {
         return false; // no target allocated yet
     }
     // adopt any completed background build (GL thread). swap clears
@@ -637,8 +598,8 @@ bool WorldgenPreview::render(Rendering::RenderPipeline& pipeline, float dt) {
     // a shared pipeline — used only for one-shot headless capture/tests.)
     const u32 prev_w = pipeline.screen_width();
     const u32 prev_h = pipeline.screen_height();
-    pipeline.on_resize(static_cast<u32>(m_fbo_w), static_cast<u32>(m_fbo_h));
-    pipeline.set_offscreen_target(m_fbo, static_cast<u32>(m_fbo_w), static_cast<u32>(m_fbo_h));
+    if (!m_target.redirect(pipeline))
+        return false;
 
     // Far-LOD OFF for the transient (swapped + freed) preview world — see render_to_backbuffer.
     pipeline.set_far_lod_enabled(false);

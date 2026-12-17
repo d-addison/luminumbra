@@ -1063,7 +1063,9 @@ def aggregate_invalid_expression(producer):
     expression = ("needs.changes.result != 'success' || "
                   f"(needs.{producer}.result != 'success' && needs.{producer}.result != 'skipped')")
     if producer == "linux":
-        expression += " || needs.python-contracts.result != 'success'"
+        expression += (" || needs.python-contracts.result != 'success' || "
+                       "(needs.anomaly-sweep.result != 'success' && "
+                       "(needs.anomaly-sweep.result != 'skipped' || needs.changes.outputs.needs_cpp != 'false'))")
     if producer == "windows-msvc":
         expression += " || (needs.windows-msvc-python-contracts.result != 'success' && needs.windows-msvc-python-contracts.result != 'skipped')"
     if producer == "asan-shard":
@@ -1088,6 +1090,7 @@ def evaluate_condition(expression, dependencies, *, cancelled=False, failed=None
                                lambda match: repr(status[match[1]]), expression)
     expression = re.sub(r"needs\.([\w-]+)\.result",
                         lambda match: repr(dependencies[match[1]]), expression)
+    expression = expression.replace("needs.changes.outputs.needs_cpp", repr("true"))
     expression = expression.replace("github.event_name", repr("pull_request"))
     expression = re.sub(r"!(?!=)", "not ", expression)
     expression = expression.replace("== false", "== False").replace("&&", " and ").replace("||", " or ")
@@ -1359,7 +1362,7 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
                          "actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0")
         self.assertEqual(value(selector, "python-version", 10), "${{ steps.floor.outputs.version }}")
         self.assertIn("check_python_floor.py --print-floor", job)
-        self.assertIn("python3 -B tools/ci/ci_paths.py python-tests", job)
+        self.assertIn("run: python3 -B tools/ci/ci_paths.py python-tests --jobs 2\n", job)
         self.assertIn("list: pip/floor.txt", job)
         self.assertIn("python: python3", job)
         for pin in ("numpy==", "Pillow==", "jsonschema=="):
@@ -1383,12 +1386,16 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
     def test_base_controlled_workflow_trust_shape(self):
         path = ROOT / ".github/workflows/workflow-trust-check.yml"
         self.assertTrue(path.is_file())
-        # Pin the complete privileged-event surface, including every command.
+        # Pin the complete trigger, permission and command surface.
         self.assertEqual(path.read_text(encoding="utf-8"), textwrap.dedent('''\
             name: Workflow trust check
 
             on:
-              pull_request_target:
+              # GitHub refuses to start pull_request_target workflows in this public repository, so that
+              # trigger never ran the check. The job only reads: it checks out the base commit's checker and
+              # treats the candidate workflows as data. A pull request can edit this file for its own run;
+              # review has to catch that.
+              pull_request:
                 types: [opened, synchronize, reopened]
                 branches: [devel, main]
 
@@ -1423,6 +1430,21 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
                       done < "$RUNNER_TEMP/pr-workflows.list"
                       python3 -I -B "$GITHUB_WORKSPACE/tools/ci/check_workflow_trusted_checkout.py" --root "$RUNNER_TEMP/pr-tree"
             '''))
+
+    def test_no_workflow_declares_pull_request_target(self):
+        # GitHub ends such a run with startup_failure in this repository, so a check behind that
+        # trigger reports nothing and looks like a check that passed.
+        declared = {}
+        for path in workflow_files(ROOT):
+            workflow = load_yaml(path.read_text(encoding="utf-8"))
+            # YAML 1.1 loaders read an unquoted `on` key as True.
+            events = workflow.get("on", workflow.get(True))
+            names = [events] if isinstance(events, str) else list(events or ())
+            self.assertTrue(names, path.name)
+            declared[path.name] = names
+        self.assertIn("pull_request", declared["workflow-trust-check.yml"])
+        self.assertEqual([], sorted(name for name, names in declared.items()
+                                    if "pull_request_target" in names))
 
     def test_base_controlled_workflow_trust_failure_paths(self):
         workflow = (ROOT / ".github/workflows/workflow-trust-check.yml").read_text(encoding="utf-8")
@@ -2276,6 +2298,42 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
                 checked.append(directory)
         self.assertIn("static_preview", checked)
 
+    def test_fast_lane_configures_every_test_option_that_gates_an_executable(self):
+        # The same refusal applies to test sources. An option that test/CMakeLists.txt
+        # declares to gate its own executables (the recovery lab guest, the shader
+        # scenes) must reach both fast configures, or any change to those TUs fails.
+        fast = jobs(self.workflows["ci.yml"])["fast-compile"]
+        tests = re.sub(r"#[^\n]*", "", (ROOT / "test" / "CMakeLists.txt").read_text())
+        declared = set(re.findall(r"\boption\s*\(\s*(LUMINUMBRA_[A-Z0-9_]+)\b", tests))
+        conditions = []
+        gated = {}
+        for command in re.finditer(r"\b(if|elseif|else|endif|add_executable)\s*\(", tests):
+            depth, end = 1, command.end()
+            while depth:
+                depth += {"(": 1, ")": -1}.get(tests[end], 0)
+                end += 1
+            argument = " ".join(tests[command.end():end - 1].split())
+            word = command[1]
+            if word == "if":
+                conditions.append(argument)
+            elif word == "elseif":
+                conditions[-1] = argument
+            elif word == "else":
+                conditions[-1] = ""
+            elif word == "endif":
+                conditions.pop()
+            elif re.search(r"\.cpp\b", argument):
+                for condition in conditions:
+                    for option in set(re.findall(r"\bLUMINUMBRA_[A-Z0-9_]+\b", condition)) & declared:
+                        gated.setdefault(option, argument.split()[0])
+        self.assertFalse(conditions, "unbalanced if/endif in test/CMakeLists.txt")
+        for option, target in sorted(gated.items()):
+            with self.subTest(option=option, target=target):
+                # A step output that turns the option on for its own changes also counts.
+                enabled = max(fast.count(f"-D{option}=ON"), fast.count(f'-D{option}="${{{{ steps.'))
+                self.assertEqual(enabled, 2, f"fast configures leave {target} disabled ({option})")
+        self.assertIn("LUMINUMBRA_RECOVERY_LAB", gated)
+
     def test_fast_lane_has_bounded_caches_and_no_required_consumers(self):
         blocks = jobs(self.workflows["ci.yml"])
         fast = blocks["fast-compile"]
@@ -2491,22 +2549,23 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
     def test_every_preexisting_ci_job_definition_is_unchanged(self):
         # Pin literal check names and existing limits and gates.
         expected = {
-            "python-floor": "3961aa94287837e9772dc4a81e1b4a2c77f457ca73034be1e651055658d6c66d",
+            "python-floor": "7bbacdb9a64d0e45abd547adb151899b5a5082a3dce173f41a44df31747338fb",
             "changes": "ee44cbd3bd4de35af5c4fe902e02b3db0aaafdde796dfa739e30f22b4122e833",
             # Qualification target partitions and their required-name aggregate.
             "linux-gcc-build-1": "202328720fec33624cb1df7c270a73c5179c8d00e569df41389d7ad4754d2f3a",
             "linux-gcc-build-2": "29771dacf7c588431c3023b5e4d9e49daefbd90c9d9d6700544b0015603daf0f",
             "linux-gcc-build-3": "a6e79b3e08322a833c24b4aef92d05ebabef308fc5d174c743e2803e5d7c0c0f",
             "linux-gcc-build-4": "a26c04d89602aa989f405ad25882264780f16c120f79c2bce6d3aa83ceef2d50",
-            "linux": "03a1a51ad503571fa69ca1d5f2e82239529ab07e9b90715670504d89d8a28a76",
+            "linux": "01e0788ae3c7f10f8c60b20137d53d266127a42decdcff30d092a1466ef75a9a",
+            "anomaly-sweep": "16867a2130cf5cecb95c76398e2190beb058d2747691e48e2090f4c6eda1968b",
             "gns-compile-probe": "575722fb974bf4b37654b7a243ede0ce6bf87d056aa8c1f43fa96498a407190e",
-            "diligent-rhi": "2ba89e875e28d6a821ed465ee93304c7f0a84004d2d8ed16a492d24481c82521",
-            "linux-result": "bad9fdbe391c7f330f54191aa4e6d6771852d66ffcb0ea1f885ba4f9352aaa7d",
+            "diligent-rhi": "7f06e1306a1f781dc46fd765016d76e90fe6ed3408dfa32321f199233e8724a2",
+            "linux-result": "54406ca920e7abcac46da370da16433f9ae942b2f14bacad5c906058871ed632",
             "lint": "3650ef9db8a0b1f296fa4f85cf09dd4dc268244caf704c6cca85fc031065a14e",
-            "tidy-shard": "fc5449c5e0c3d2f774aedba59a6e57aa7185d02caf5007bb33e7787673c95ad2",
+            "tidy-shard": "eae1dd3e43413c2356ec2441a21a173454d39fcdfaa64b36e44ce7daa46b88c4",
             "tidy": "9c7e37ba07488aefd7232a216a927229f1a0a7b83820f4439187f1972f057ad8",
-            # Includes the trusted-base text encoding check and quoted relative include check.
-            "public-tree": "455fc69cc019efb9f3bc95dd54aaf9a3e1a80b0d4d5507b2333976b42348acb2",
+            # Includes the literal array check against the integration base.
+            "public-tree": "ad108c0acd8a7ddfaab03e718755c28a2b46777ad8ddf564878708411198f2e4",
         }
         actual = jobs(self.workflows["ci.yml"])
         self.assertTrue(all(not key.startswith("windows-") for key in actual))
@@ -2522,11 +2581,11 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
             "changes": "80fdf93700540ec94229a6e410156b2ab3239132308031d6282d69e116a4ba14",
             # The ccache report runs its setup-python call as its own single-command step, and the
             # standalone Python contracts always run in the required companion job.
-            "windows-msvc": "9316d06d8e761048fd95496fe65c4b530edb9bddf4be333eabca0270c4925d61",
+            "windows-msvc": "84fc8de4ed4f42e1930241d6393ed2cbd3665ad4b148eda45d1ec4665bac39dc",
             "windows-msvc-python-contracts": "d58fa18ecb57c3af3fa368ba79907c2b75bf053c11977a2c609e4633af9dd2b8",
-            "windows-ucrt64": "b9676e7c4e3ab85adedd48ccdd3a44939613b949f778320177df20e2fa36249b",
-            "windows-msvc-result": "a2ead7b5f6a4970b6b7363feec2897f4e8d5623854471df24bb52737887bbc60",
-            "windows-ucrt64-result": "04e353e2a30c70db417b88c84f22fcb2aeec0c3c2b4ea5b958dd645c68bd94cb",
+            "windows-ucrt64": "f7353a818cddf5c72f07980a86600da72da58bf259e69d9a9d9b899aa00faa09",
+            "windows-msvc-result": "0d00ab772df204dd4dadb565d200c5f054e40c5861121b73d3f50d4c8691f454",
+            "windows-ucrt64-result": "032569c8ffb374fb7359ebf94ea61f0d7b811b681a1892b3099eed808473ca19",
         }
         actual = jobs(self.workflows["windows-build.yml"])
         self.assertEqual(set(actual), set(expected))
@@ -2647,7 +2706,7 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
                 self.assertEqual(value(job, "needs", 4),
                                  "[changes, fast-lane, asan-shard]" if job_id == "asan" else
                                  "[changes, fast-lane]" if job_id == "asan-shard" else
-                                 "[changes, linux, python-contracts]" if job_id == "linux-result" else
+                                 "[changes, linux, python-contracts, anomaly-sweep]" if job_id == "linux-result" else
                                  "[changes, linux-gcc-build-4]" if job_id == "linux" else
                                  f"[changes, {job_id.removesuffix('-result')}]" if job_id.endswith("-result") else "changes")
                 condition = ("!cancelled() || " + aggregate_invalid_expression(
@@ -2979,10 +3038,52 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
                     "github.event_name": event, "github.base_ref": base, "matrix.shard": shard})
                 self.assertEqual(actual, 120 if event == "pull_request" and base == "main" else 60)
 
-    def test_linux_gcc_qualification_uses_staged_build_targets_and_two_test_shards(self):
+    def test_gcc_matrix_name_and_planner_count_must_agree(self):
+        count = shards.SHARD_COUNTS["gcc"]
+        block = jobs(self.workflows["ci.yml"])["linux"]
+        self.assertEqual(value(block, "shard", 8), str(list(shards.shard_ids("gcc"))))
+        self.assertEqual(value(block, "name", 4), f"${{{{ format('Linux / GCC shard {{0}}/{count}', matrix.shard) }}}}")
+        # A matrix or job-name denominator that drifts from the planner must
+        # fail the contract test that pins the Linux GCC producer.
+        for old, new, test in (
+                (f"shard: {list(range(1, count + 1))}", f"shard: {list(range(1, count))}",
+                 "test_linux_gcc_qualification_uses_staged_build_targets_and_three_test_shards"),
+                (f"GCC shard {{0}}/{count}", f"GCC shard {{0}}/{count - 1}",
+                 "test_native_matrices_aggregates_limits_and_full_qualification_route")):
+            self.assertIn(old, self.workflows["ci.yml"])
+            case = type(self)(test)
+            case.workflows = {**self.workflows, "ci.yml": self.workflows["ci.yml"].replace(old, new)}
+            result = unittest.TestResult()
+            case.run(result)
+            self.assertEqual(len(result.failures), 1)
+            self.assertFalse(result.errors)
+
+    def test_world_anomaly_shards_compare_raw_reports_and_gate_every_seed(self):
+        ci = jobs(self.workflows["ci.yml"])
+        self.assertIn("anomaly-sweep", ci)
+        sweep = ci["anomaly-sweep"]
+        self.assertEqual(value(sweep, "needs", 4), "[changes, linux]")
+        self.assertEqual(value(sweep, "fail-fast", 6), "false")
+        self.assertEqual(value(sweep, "seed", 8), "[66, 145, 153]")
+        self.assertIn('--seed "$SEED" --sampling-seed "$SEED" --samples-per-class 1', sweep)
+        self.assertNotIn("continue-on-error", sweep)
+        binary = "world-anomaly-tool-${{ github.sha }}-${{ github.run_id }}"
+        self.assertIn("name: " + binary, ci["linux"])
+        self.assertIn("name: " + binary, sweep)
+        self.assertIn('cmp "$report" "$repeat"', sweep)
+        self.assertIn("tools/world_anomaly_report.py", sweep)
+        self.assertIn("--fail-on-findings", sweep)
+        upload = steps(sweep)[-1]
+        self.assertIn("always()", value(upload, "if", 8))
+        self.assertIn("actions/upload-artifact@", upload)
+        self.assertIn("${{ matrix.seed }}", value(upload, "name", 10))
+        self.assertEqual(value(upload, "if-no-files-found", 10), "error")
+        self.assertIn("anomaly-sweep", value(ci["linux-result"], "needs", 4))
+
+    def test_linux_gcc_qualification_uses_staged_build_targets_and_three_test_shards(self):
         ci = jobs(self.workflows["ci.yml"])
         linux, aggregate = ci["linux"], ci["linux-result"]
-        self.assertEqual(value(linux, "shard", 8), "[1, 2]")
+        self.assertEqual(value(linux, "shard", 8), str(list(shards.shard_ids("gcc"))))
         self.assertEqual(value(linux, "needs", 4), "[changes, linux-gcc-build-4]")
         self.assertNotIn("full qualification", value(linux, "name", 4))
         self.assertEqual(value(aggregate, "name", 4), "Linux / GCC")
@@ -3092,18 +3193,19 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
                 ("windows-ucrt64", "ucrt64", "Windows / MSYS2 UCRT64", "${{ fromJSON(inputs.runner) }}", "360", "2320")):
             with self.subTest(job=job_id):
                 producer, aggregate = ci[job_id], ci[job_id + "-result"]
-                self.assertEqual(value(producer, "shard", 8), "[1, 2]" if profile == "gcc" else matrix)
+                self.assertEqual(value(producer, "shard", 8),
+                                 str(list(shards.shard_ids("gcc"))) if profile == "gcc" else matrix)
                 self.assertEqual(value(producer, "fail-fast", 6), "false")
                 self.assertEqual(value(producer, "timeout-minutes", 4), limit)
                 self.assertEqual(value(producer, "runs-on", 4), runner)
                 if profile != "gcc":
                     self.assertIn(title + " full qualification", value(producer, "name", 4))
-                self.assertIn(title + " shard {0}/2", value(producer, "name", 4))
+                self.assertIn(title + " shard {0}/" + str(shards.SHARD_COUNTS[profile]), value(producer, "name", 4))
                 self.assertEqual(value(aggregate, "name", 4), title)
                 self.assertEqual(windows_condition(value(aggregate, "if", 4)),
                                  "${{ (!cancelled() || " + aggregate_invalid_expression(job_id) + ") }}" if job_id.startswith("windows-") else
                                  ci_event_condition("!cancelled() || " + aggregate_invalid_expression(job_id)))
-                self.assertEqual(value(aggregate, "needs", 4), "[changes, linux, python-contracts]" if job_id == "linux" else
+                self.assertEqual(value(aggregate, "needs", 4), "[changes, linux, python-contracts, anomaly-sweep]" if job_id == "linux" else
                                  "[changes, windows-msvc, windows-msvc-python-contracts]" if job_id == "windows-msvc" else f"[changes, {job_id}]")
                 self.assertEqual(value(aggregate, "timeout-minutes", 4), "5")
                 self.assertEqual(self.workflows["windows-build.yml" if job_id.startswith("windows-") else "ci.yml"].count("    name: " + title + "\n"), 1)
@@ -3441,11 +3543,12 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
                 for step in ("Clean compiler cache before saving", "Save compiler cache"):
                     condition = value(producer_steps[step], "if", 8)
                     self.assertTrue(condition.startswith("${{ matrix.shard == 1 && "))
-                    # Trusted pushes and non-draft pull requests save; a pull request's
-                    # cache is scoped to its merge ref, so only its own reruns restore it.
-                    self.assertIn("((github.event_name == 'push' && (github.ref == 'refs/heads/main' || "
-                                  "github.ref == 'refs/heads/devel')) || github.event_name == 'pull_request')", condition)
-                    self.assertIn("(github.event_name != 'pull_request' || github.event.pull_request.draft == false)", condition)
+                    # Only devel and main pushes save; pull requests restore the base
+                    # branch's cache read-only, so the budget holds one copy per branch.
+                    self.assertIn("(always() && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) && "
+                                  "github.event_name == 'push' && (github.ref == 'refs/heads/main' || "
+                                  "github.ref == 'refs/heads/devel') && ", condition)
+                    self.assertNotIn("github.event_name == 'pull_request'", condition)
                     self.assertIn("steps.compiler-cache.outputs.cache-hit != 'true'", condition)
                 self.assertNotIn("matrix.shard", producer_steps["Restore compiler cache"])
             else:
@@ -3472,7 +3575,9 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
         self.assertIn("steps.tests.outputs.prefab == 'true'", value(prefab, "if", 8))
         self.assertIn("--ctest-report build/release/ctest.junit.xml", prefab)
         netsoak = next(step for step in steps(linux) if "name: Test over-the-wire networking\n" in step)
-        self.assertIn("matrix.shard != 2", value(netsoak, "if", 8))
+        # NetSoak runs on the networking owner, shard 1, and nowhere else.
+        self.assertIn("matrix.shard == 1", value(netsoak, "if", 8))
+        self.assertNotIn("matrix.shard !=", value(netsoak, "if", 8))
         self.assertIn("-R '^NetSoak$'", netsoak)
         self.assertIn("--parallel 1 --output-junit netsoak.junit.xml", netsoak)
         for text in ("build/package-off", "build/package-linux", "build/release/Testing/Temporary",
@@ -3860,6 +3965,7 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
                     dependencies = {"changes": classification, producer: result}
                     if producer == "linux":
                         dependencies["python-contracts"] = "success"
+                        dependencies["anomaly-sweep"] = "success"
                     if producer == "windows-msvc":
                         dependencies["windows-msvc-python-contracts"] = "success"
                     if producer == "asan-shard":
@@ -3887,6 +3993,7 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
                 dependencies = {"changes": "success", producer: result}
                 if producer == "linux":
                     dependencies["python-contracts"] = "success"
+                    dependencies["anomaly-sweep"] = "success"
                 if producer == "windows-msvc":
                     dependencies["windows-msvc-python-contracts"] = "success"
                 if producer == "asan-shard":
@@ -4140,7 +4247,7 @@ class WorkflowRequiredAggregatePolicyTests(WorkflowPolicyFixture, unittest.TestC
             aggregate = jobs(self.workflows[filename])[job_id]
             self.assertEqual(value(aggregate, "needs", 4),
                              "[changes, fast-lane, asan-shard]" if shard_id == "asan-shard"
-                             else "[changes, linux, python-contracts]" if shard_id == "linux"
+                             else "[changes, linux, python-contracts, anomaly-sweep]" if shard_id == "linux"
                              else "[changes, windows-msvc, windows-msvc-python-contracts]" if shard_id == "windows-msvc"
                              else f"[changes, {shard_id}]")
             self.assertIsNone(value(aggregate, "continue-on-error", 4))
@@ -4184,6 +4291,7 @@ class WorkflowRequiredAggregatePolicyTests(WorkflowPolicyFixture, unittest.TestC
         for key, item in (("needs.changes.result", changes), (f"needs.{shard_id}.result", shard),
                           ("needs.fast-lane.result", "success"),
                           ("needs.python-contracts.result", "success"),
+                          ("needs.anomaly-sweep.result", "success"), ("needs.changes.outputs.needs_cpp", "true"),
                           ("needs.windows-msvc-python-contracts.result", "success"),
                           ("github.event_name", event), ("github.event.pull_request.draft", False)):
             rendered = rendered.replace(key, repr(item))
@@ -4506,7 +4614,7 @@ class WorkflowUcrtClassifierPolicyTests(WorkflowPolicyFixture, unittest.TestCase
         self.assertLess(script.index("Enter-VsDevShell "), script.index("Set-Alias -Name python"))
         self.assertLess(script.index("Set-Alias -Name python"), script.index("python -B tools/ci/ci_paths.py"))
         linux_step = next(step for step in steps(ci["python-contracts"]) if "name: Run standalone Python contracts" in step)
-        self.assertEqual(value(linux_step, "run", 8), "python3 -B tools/ci/ci_paths.py python-tests")
+        self.assertEqual(value(linux_step, "run", 8), "python3 -B tools/ci/ci_paths.py python-tests --jobs 2")
         aggregate = ci["windows-msvc-result"]
         self.assertEqual(value(aggregate, "name", 4), "Windows / MSVC")
         self.assertEqual(value(aggregate, "needs", 4), "[changes, windows-msvc, windows-msvc-python-contracts]")
@@ -4618,7 +4726,7 @@ class WorkflowBaseEditPolicyTests(unittest.TestCase):
             "needs.changes.outputs.needs_cpp": cpp,
             "needs.changes.outputs.needs_python": "false",
             **{f"needs.{job}.result": result for job in (
-                "changes", "linux", "python-contracts", "windows-msvc", "windows-ucrt64", "tidy-shard")},
+                "changes", "linux", "python-contracts", "anomaly-sweep", "windows-msvc", "windows-ucrt64", "tidy-shard")},
         }
 
     @staticmethod
@@ -8156,6 +8264,7 @@ POLICY_CLASS_PARTITIONS = {
     "WorkflowUcrtClassifierPolicyTests": "11",
     "WorkflowExpressionPolicyTests": "0",
     "WorkflowCacheCleanupPolicyTests": "0",
+    "WorkflowDevelCompilePolicyTests": "0",
     "WorkflowChecklistXrefPolicyTests": "0",
     "WorkflowAttributionPolicyTests": "30",
     "WorkflowReleaseRecordsPolicyTests": "31",
@@ -8208,6 +8317,122 @@ def policy_partition_suite(loader, module, partition):
     if not selected:
         raise ValueError("empty policy partition")
     return unittest.TestSuite(selected)
+
+
+DEVEL_COMPILE_WORKFLOW = ROOT / ".github/workflows/devel-compile.yml"
+DEVEL_COMPILE_TIMEOUT_CAP = 60
+
+
+def uncommented(text):
+    return "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("#"))
+
+
+def check_devel_compile(workflow):
+    """Raise AssertionError unless the devel sentinel keeps its 2604 contract."""
+    head, tail = workflow.split("\non:\n", 1)
+    triggers, rest = tail.split("\npermissions:\n", 1)
+    permissions, rest = rest.split("\nconcurrency:\n", 1)
+    concurrency, _ = rest.split("\njobs:\n", 1)
+    # Only devel pushes: no PR, manual, scheduled or workflow_run trigger, no main.
+    assert uncommented(triggers).strip() == "push:\n    branches: [devel]", triggers
+    # Read-only token everywhere; no job may widen it.
+    assert uncommented(permissions).strip() == "contents: read", permissions
+    assert "\n    permissions:" not in workflow and "write" not in uncommented(workflow), "write permission"
+    # One group per commit and no cancellation: a shared group keeps one waiting run.
+    assert value(concurrency, "group", 2) == "${{ github.workflow }}-${{ github.sha }}", concurrency
+    assert value(concurrency, "cancel-in-progress", 2) == "false", concurrency
+    job = jobs(workflow)["compile"]
+    assert set(jobs(workflow)) == {"compile"}
+    assert value(job, "needs", 4) is None
+    timeout = int(value(job, "timeout-minutes", 4))
+    assert 21 <= timeout <= DEVEL_COMPILE_TIMEOUT_CAP, timeout
+    # Restore the compiler cache and never save one; the cache budget is spent.
+    body = uncommented(workflow)
+    assert re.findall(r"uses: (actions/cache\S*)@", body) == ["actions/cache/restore"], "cache action"
+    assert "actions/cache/save" not in body and "ccache --cleanup" not in body
+    # Cover both 2604 failure modes: the generated header (luminumbra_common) and a
+    # test translation unit (common_tests).
+    builds = [step for step in steps(job) if "cmake --build" in step]
+    assert len(builds) == 1, builds
+    command = value(builds[0], "run", 8)
+    assert re.search(r"--target luminumbra_common common_tests(?: |$)", command), command
+    assert "ctest" not in body
+    # Same offline conventions as ci.yml's Linux job.
+    for token in ("uses: ./tools/ci/packages", "uses: ./tools/ci/sources",
+                  "rmlui_source.py init --root build/release", "-C scratch/offline-init.cmake",
+                  "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1",
+                  "actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0"):
+        assert token in body, token
+
+
+class WorkflowDevelCompilePolicyTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.workflow = DEVEL_COMPILE_WORKFLOW.read_text(encoding="utf-8")
+
+    def test_workflow_keeps_the_devel_sentinel_contract(self):
+        check_devel_compile(self.workflow)
+
+    def test_each_regression_of_the_contract_is_refused(self):
+        w = self.workflow
+        mutations = {
+            "pull request trigger": w.replace("  push:\n    branches: [devel]", "  push:\n    branches: [devel]\n  pull_request:", 1),
+            "main push": w.replace("branches: [devel]", "branches: [main, devel]", 1),
+            "manual trigger": w.replace("  push:\n", "  workflow_dispatch:\n  push:\n", 1),
+            "write token": w.replace("contents: read", "contents: write", 1),
+            "job write token": w.replace("    timeout-minutes", "    permissions:\n      checks: write\n    timeout-minutes", 1),
+            "cancelling": w.replace("cancel-in-progress: false", "cancel-in-progress: true", 1),
+            "shared group": w.replace("${{ github.workflow }}-${{ github.sha }}", "${{ github.workflow }}-${{ github.ref }}", 1),
+            "workflow-only group": w.replace("${{ github.workflow }}-${{ github.sha }}", "${{ github.workflow }}", 1),
+            "ccache save": w.replace("      - name: Report compiler cache statistics",
+                                     "      - name: Save\n        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0\n"
+                                     "      - name: Report compiler cache statistics", 1),
+            "combined cache action": w.replace("actions/cache/restore@", "actions/cache@", 1),
+            "no header target": w.replace("--target luminumbra_common common_tests", "--target common_tests", 1),
+            "no test target": w.replace("--target luminumbra_common common_tests", "--target luminumbra_common", 1),
+            "default build": w.replace("--target luminumbra_common common_tests -- -k 0", "", 1),
+            "longer timeout": w.replace("timeout-minutes: 60", "timeout-minutes: 90", 1),
+            "no timeout": w.replace("timeout-minutes: 60", "", 1),
+            "runs tests": w.replace("      - name: Report compiler cache statistics",
+                                    "      - name: Test\n        run: ctest --preset release\n      - name: Report compiler cache statistics", 1),
+        }
+        for label, mutated in mutations.items():
+            with self.subTest(mutation=label):
+                self.assertNotEqual(mutated, w)
+                with self.assertRaises((AssertionError, ValueError, TypeError)):
+                    check_devel_compile(mutated)
+
+    def test_built_targets_contain_both_2604_failure_modes(self):
+        # The header is compiled by luminumbra_common; the removed designated
+        # initializer lived in a source that is part of common_tests.
+        sources = (ROOT / "src/luminumbra_common/sources.cmake").read_text(encoding="utf-8")
+        self.assertIn("core/EngineVersion.cpp", sources)
+        self.assertIn('#include "core/EngineVersion.h"',
+                      (ROOT / "src/luminumbra_common/core/EngineVersion.cpp").read_text(encoding="utf-8"))
+        self.assertTrue((ROOT / "src/luminumbra_common/core/EngineVersion.h.in").is_file())
+        tests = (ROOT / "test/CMakeLists.txt").read_text(encoding="utf-8")
+        common_tests = tests.split("add_executable(common_tests", 1)[1].split("\n)\n", 1)[0]
+        self.assertIn("physics/BodyCollisionAdmission_test.cpp", common_tests)
+        self.assertTrue((ROOT / "test/physics/BodyCollisionAdmission_test.cpp").is_file())
+
+    def test_no_other_workflow_depends_on_the_sentinel(self):
+        # Advisory only: it cannot gate ci.yml aggregates or required contexts.
+        for path in sorted((ROOT / ".github/workflows").glob("*.yml")):
+            if path == DEVEL_COMPILE_WORKFLOW:
+                continue
+            text = path.read_text(encoding="utf-8")
+            self.assertNotIn("devel-compile", text, path.name)
+            self.assertNotIn("Devel compile", text, path.name)
+        for contexts in REQUIRED_CONTEXT_JOBS.values():
+            self.assertNotIn("compile", contexts)
+        self.assertNotIn("devel-compile.yml", " ".join(GUARDED))
+
+    def test_sentinel_does_not_join_the_cache_writer_roster(self):
+        # cache-cleanup.yml lists the workflows that write rolling caches. This one
+        # only restores, so it must not need to be listed there.
+        self.assertIsNone(re.search(r"^\s+(?:- )?uses: actions/cache(?:/save)?@", self.workflow, re.MULTILINE))
+        cleanup = (ROOT / ".github/workflows/cache-cleanup.yml").read_text(encoding="utf-8")
+        self.assertNotIn("Devel compile", cleanup)
 
 
 class PolicyTimingResult(unittest.TextTestResult):

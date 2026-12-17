@@ -1042,6 +1042,9 @@ class ReplaySourceContract(unittest.TestCase):
         capture = "../src/luminumbra_client/rendering/DiagnosticCapture.cpp"
         temporal = "../src/luminumbra_client/rendering/TemporalAudit.cpp"
         graph = TEST_SOURCES["test_targets"](ROOT, cmake)
+        owners = TEST_SOURCES["source_owners"](graph)
+        for source in (runtime, capture, temporal):
+            self.assertEqual(owners.get(source[3:]), {"capture_launch_test_support"}, source)
         closures = {name: TEST_SOURCES["source_closure"](graph, name) for name in targets}
         consumers = {name for name, sources in closures.items() if Path(runtime[3:]) in sources}
         self.assertEqual(consumers, {"capture_manifest_test", "capture_feature_profile_test",
@@ -1123,9 +1126,11 @@ class ReplaySourceContract(unittest.TestCase):
     def test_diagnostic_bundle_build_graph_rejects_missing_dependencies_and_duplicate_owner(self):
         cmake = read_source("test/CMakeLists.txt")
         for target, token in (
-            ("diagnostic_bundle_test", "../src/luminumbra_client/rendering/TemporalAudit.cpp"),
-            ("capture_profile_test_support", "../src/luminumbra_client/rendering/DiagnosticCapture.cpp"),
-            ("capture_profile_test_support", "../src/luminumbra_client/rendering/TemporalAudit.cpp"),
+            ("diagnostic_bundle_test", "capture_launch_test_support"),
+            ("capture_manifest_test", "capture_launch_test_support"),
+            ("capture_profile_test_support", "capture_launch_test_support"),
+            ("capture_launch_test_support", "../src/luminumbra_client/rendering/DiagnosticCapture.cpp"),
+            ("capture_launch_test_support", "../src/luminumbra_client/rendering/TemporalAudit.cpp"),
             ("capture_profile_test_support", "../src/luminumbra_client/rendering/CaptureFeatureProfile.cpp"),
             ("capture_launch_test_support", "../src/luminumbra_client/core/RuntimeScenarioConfig.cpp"),
             ("capture_manifest_test", "rendering/temporal_audit_test.cpp"),
@@ -1649,13 +1654,13 @@ class SessionUsabilitySourceContract(unittest.TestCase):
                       read_source("src/luminumbra_common/persistence/SaveTransaction.h"))
 
     def assert_receipt_removal_retains_unknown_volume(self, source):
-        completion = self.function(source, "CompleteReceipts", "")
+        completion = self.function(source, "CompleteReceiptsImpl", "")
         guard = completion.index('if (!removal.receipt->completion.stable_volume.known())')
         retained = completion.index('return detail::NamespaceRetirementOutcome::Retained;', guard)
         self.assertLess(guard, retained)
         self.assertLess(retained, completion.index('WorldSaveService::artifact_identity('))
         self.assertLess(retained, completion.index('RecordReceipts('))
-        finish = self.function(source, "FinishJournal", "")
+        finish = self.function(source, "FinishJournalImpl", "")
         guard = finish.index('if (file_outcome == detail::NamespaceRetirementOutcome::Retained)')
         self.assertLess(finish.index('return IsolateRetainedJournal(save_dir, document, errors);', guard),
                         finish.index('CompleteReceipts(save_dir, document, directory_removals'))
@@ -1803,7 +1808,7 @@ class SessionUsabilitySourceContract(unittest.TestCase):
                       self.function(source, "ParseJournal", ""))
         self.assertIn('record.current_schema != out.current_schema', stream)
         self.assertIn('journal receipt transition invalid', stream)
-        completion = self.function(source, "CompleteReceipts", "")
+        completion = self.function(source, "CompleteReceiptsImpl", "")
         self.assertIn('!detail::QualifiesNamespaceFlush(receipt.completion.stable_volume, latest_flush)', completion)
         self.assertIn('if (!receipt.completion.stable_volume.known())', completion)
         self.assertIn('FlushReceiptCarrier(RecoveryControl(save_dir, document), control)', completion)
@@ -1828,7 +1833,7 @@ class SessionUsabilitySourceContract(unittest.TestCase):
         self.assertIn('serial == actual.front()', flush)
         self.assertIn('detail::VolumeIdentityFromHandle(file)', flush)
         self.assertIn('if (!::CloseHandle(file))', flush)
-        finish = self.function(source, "FinishJournal", "")
+        finish = self.function(source, "FinishJournalImpl", "")
         self.assertLess(finish.index('PrepareReceipts('), finish.index('WorldSaveService::publish_restoration('))
         self.assertLess(finish.index('document.external_control = true;'), finish.index('bool all_retired'))
         self.assertLess(finish.index('if (!all_retired)'), finish.index('"crash-before-receipt-retirement"'))
@@ -2470,12 +2475,15 @@ class SessionUsabilitySourceContract(unittest.TestCase):
 
     def test_every_plant_reader_admits_and_reads_the_same_regular_file_handle(self):
         source = read_source("src/luminumbra_common/persistence/WorldSaveService.cpp")
-        reader = self.function(source, "load_plant_entities", "WorldSaveService::")
-        self.assertIn("const SavedInputFile input(path);", reader)
+        entry = self.function(source, "load_plant_entities", "WorldSaveService::")
+        self.assertIn("ReadPlantMember(out, save_dir, errors, stop, true)", entry)
+        reader = self.function(source, "ReadPlantMember", "bool ")
+        self.assertIn("const SavedInputFile input(WorldSaveService::plant_entities_path(save_dir));",
+                      reader)
         self.assertNotIn("std::filesystem::exists(", reader)
         self.assertNotIn("ifstream", reader)
         self.assertLess(reader.index("input.read(bytes, SavedInputLimits::kPlantFileBytes, stop)"),
-                        reader.index("LoadEntityRegistrySnapshotJson(bytes,"))
+                        reader.index("DecodePlantSnapshot(bytes, candidate, error)"))
         admission = (self.function(source, "SavedInputFile", "SavedInputFile::") +
                      read_source("src/luminumbra_common/persistence/SavedInputFile.h"))
         self.assertIn("O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC", admission)
@@ -2491,8 +2499,10 @@ class SessionUsabilitySourceContract(unittest.TestCase):
         self.assertIn("size - offset", admission)
         self.assertLess(admission.index("size > maximum"),
                         admission.index("std::string candidate("))
-        self.assertLess(reader.index("AdmitPlantComponentBytes(bytes)"),
-                        reader.index("LoadEntityRegistrySnapshotJson(bytes,"))
+        codec = read_source("src/luminumbra_common/game/PlantSnapshot.h")
+        decoder = self.function(codec, "DecodePlantSnapshot", "inline bool ")
+        self.assertLess(decoder.index("AdmitPlantComponentBytes(bytes)"),
+                        decoder.index("admission.Read(bytes)"))
         for name in ("read_exact", "at_end"):
             body = self.function(admission, name, "bool ")
             self.assertIn("detail::ReadSavedInputRetryingInterrupt(", body)
@@ -2514,7 +2524,7 @@ class SessionUsabilitySourceContract(unittest.TestCase):
         load = self.function(source, "load_world", "WorldSaveService::")
         inspect = self.function(source, "inspect_save", "WorldSaveService::")
         validate = self.function(source, "validate_save", "WorldSaveService::")
-        self.assertRegex(load, r"return load_world_impl\([\s\S]*decoded_chunk_count,\s*false,\s*nullptr,\s*creatures\);")
+        self.assertRegex(load, r"return load_world_impl\([\s\S]*decoded_chunk_count,\s*false,\s*nullptr,\s*creatures,\s*pending\);")
         self.assertRegex(inspect, r"load_world_impl\([\s\S]*nullptr,\s*nullptr,\s*true,\s*payloads_verified\);")
         self.assertIn(".load_world(", validate)
         self.assertNotIn("load_world_impl", validate)
@@ -2765,8 +2775,14 @@ class SessionUsabilitySourceContract(unittest.TestCase):
                         loader.index("entity.components.push_back("))
         source = read_source("src/luminumbra_common/persistence/WorldSaveService.cpp")
         writer = self.function(source, "prepare_plant_entities", "WorldSaveService::")
-        self.assertLess(writer.index("AdmitJsonValueDepth(component.data,"),
-                        writer.index('values.push_back({{"type", component.type}'))
+        self.assertIn("EncodePlantSnapshot(snapshot, bytes, error)", writer)
+        codec = read_source("src/luminumbra_common/game/PlantSnapshot.h")
+        encoder = codec.split("inline bool EncodePlantSnapshot(", 1)[1]
+        self.assertLess(encoder.index("BoundedJsonDump(component.data,"),
+                        encoder.index("total += encoded.size()"))
+        dump = self.function(admission, "BoundedJsonDump", "inline bool ")
+        self.assertLess(dump.index("AdmitJsonValueDepth(value,"),
+                        dump.index("LimitedJsonBuffer buffer(maximum)"))
 
     def test_metadata_writer_and_catalog_share_one_limit_and_creation_is_session_owned(self):
         limits = read_source("src/luminumbra_common/persistence/SavedInputLimits.h")
@@ -2942,10 +2958,12 @@ class SessionUsabilitySourceContract(unittest.TestCase):
         self.assertNotIn("RestoreWorldClock(", reader)
         self.assertNotIn("m_worldUsable = true;", snapshot)
         saving = self.function(source, "SaveWorldStateToImpl")
-        self.assertLess(saving.index("ValidatePlantEntitySnapshot(plant_snapshot)"),
-                        saving.index("prepared_chunks.publish("))
-        self.assertLess(saving.index("ValidatePlantEntitySnapshot(plant_snapshot)"),
-                        saving.index("prepared_plants.publish("))
+        saving = "".join(saving.split())
+        validation = ("ValidatePlantEntitySnapshot(plant_snapshot,"
+                      "m_activeRegionLedger,m_groundObjects,plant_error)")
+        self.assertIn(validation, saving)
+        self.assertLess(saving.rindex(validation), saving.index("prepared_chunks.publish("))
+        self.assertLess(saving.rindex(validation), saving.index("prepared_plants.publish("))
         runner = read_source("src/luminumbra_server/ServerWorldRunner.cpp")
         full_snapshot = runner.split("ServerWorldRunner::SaveFullSnapshot()", 1)[1].split(
             "ServerWorldRunner::StreamedChunkCount()", 1)[0]
@@ -3007,8 +3025,8 @@ class FarVolumeAdmissionSourceContract(unittest.TestCase):
                     pump = self.method(
                         path, "FarHandoffAdmissionPump FarVolumeHandoff::PumpAdmission(",
                         "bool FarVolumeHandoff::StageTarget(")
-                    self.assertIn("while (result.work < budget && pending.tile < pending.count)",
-                                  pump)
+                    self.assertIn("while (result.work < budget && pending.tile < pending.count && "
+                                  "!pending.limits.ShouldYield())", pump)
                     self.assertLess(pump.index("++result.work"),
                                     pump.index("AdmissionStep(pending)"))
                     self.assertNotIn("PrepareTarget(", pump)

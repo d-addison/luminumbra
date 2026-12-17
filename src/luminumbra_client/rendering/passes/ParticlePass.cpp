@@ -198,7 +198,7 @@ void ParticlePass::init_shader(const std::filesystem::path& root_path) {
     m_shader = std::make_unique<Shader>(
         (root_path / "res/shaders/magical_particles.vert").string().c_str(),
         (root_path / "res/shaders/magical_particles.frag").string().c_str());
-    // validate the soft-particle depth sampler against the registry.
+    // Validate soft-particle depth and dust lighting inputs against the registry.
     if (m_shader && m_shader->IsValid()) {
         if (const ExpectedLayout* layout = FindPassExpectedLayout("magical_particles");
             layout && !m_shader->ValidateLayout(*layout)) {
@@ -587,12 +587,16 @@ uint32_t ParticlePass::add_waterfall_spray(const std::filesystem::path& json_pat
     return id;
 }
 
-void ParticlePass::set_waterfall_live_factors(std::span<const float> live_factors) {
+void ParticlePass::set_waterfall_live_factors(std::span<const float> live_factors,
+                                              std::span<const float> landing_offsets) {
     // At most kMaxEmitters, with one constant-time site lookup per bound spray.
     for (auto& emitter : m_active_emitters) {
         if (!emitter.waterfall_spray || emitter.waterfall_site == kInvalidEmitter) {
             continue;
         }
+        emitter.landing_offset_y = emitter.waterfall_site < landing_offsets.size()
+                                       ? landing_offsets[emitter.waterfall_site]
+                                       : 0.0f;
         const float live = emitter.waterfall_site < live_factors.size()
                                ? live_factors[emitter.waterfall_site]
                                : 0.0f;
@@ -659,6 +663,8 @@ void ParticlePass::spawn_from_emitter(ActiveEmitter& emitter, float dt) {
     to_spawn = std::min(to_spawn, static_cast<int>(kMaxInstances));
 
     const uint32_t emitter_index = static_cast<uint32_t>(&emitter - m_active_emitters.data());
+    auto origin = emitter.world_origin;
+    origin.y += emitter.landing_offset_y;
     for (int i = 0; i < to_spawn; ++i) {
         Particle& p = m_particles[m_ring_head];
         if (!p.alive) {
@@ -670,10 +676,9 @@ void ParticlePass::spawn_from_emitter(ActiveEmitter& emitter, float dt) {
         p.age = 0.0f;
         p.lifetime = emitter.data.lifetime;
         p.emitter_index = emitter_index;
-        p.pos = emitter.world_origin +
-                glm::vec3(rng_signed(emitter.rng_state) * emitter.data.origin_extent.x,
-                          rng_signed(emitter.rng_state) * emitter.data.origin_extent.y,
-                          rng_signed(emitter.rng_state) * emitter.data.origin_extent.z);
+        p.pos = origin + glm::vec3(rng_signed(emitter.rng_state) * emitter.data.origin_extent.x,
+                                   rng_signed(emitter.rng_state) * emitter.data.origin_extent.y,
+                                   rng_signed(emitter.rng_state) * emitter.data.origin_extent.z);
         p.vel = emitter.data.base_velocity + glm::vec3(rng_signed(emitter.rng_state),
                                                        rng_signed(emitter.rng_state),
                                                        rng_signed(emitter.rng_state)) *
@@ -875,6 +880,13 @@ ParticlePass::CallerState ParticlePass::CallerState::QueryExternal() {
     return {.cull_enabled = glIsEnabled(GL_CULL_FACE)};
 }
 
+void ParticlePass::apply_blend_state() {
+    // Premultiplied source over the scene scaled by one minus source alpha. The
+    // lit target is float, so a negative dust alpha brightens without clamping.
+    // Particles leave the lit target's alpha channel unchanged.
+    glBlendFuncSeparate(GL_ONE, GL_ONE_MINUS_SRC_ALPHA, GL_ZERO, GL_ONE);
+}
+
 std::size_t ParticlePass::execute_external(const RenderContext& ctx, const Camera& camera) {
     LUMIN_PROFILE_ZONE_N("GL ParticlePass.execute_external");
     PassGl::ScopedDebugMarker group("particles");
@@ -900,8 +912,7 @@ ParticlePass::execute(const RenderContext& ctx, const Camera& camera, const Call
                static_cast<GLsizei>(ctx.internal_w()),
                static_cast<GLsizei>(ctx.internal_h())); // particles into the internal scene
 
-    // Transparent particles: test against scene depth but do not write depth,
-    // and blend additively into the HDR lighting target.
+    // Transparent particles test against scene depth without writing it.
     glEnable(GL_DEPTH_TEST);
     glDepthMask(GL_FALSE);
     glDepthFunc(GL_GEQUAL);
@@ -913,8 +924,9 @@ ParticlePass::execute(const RenderContext& ctx, const Camera& camera, const Call
     // translucent curtain. If ANY active emitter requests alpha blending (rain /
     // splash), use standard src-alpha transparency so the streaks composite as a
     // translucent veil; otherwise keep additive (emissive magical sparkles). The
-    // two never coexist in a scene, so a single per-draw choice is sufficient and
-    // keeps the additive fixture path byte-identical.
+    // two never coexist in a scene, so a single per-draw choice is sufficient.
+    // The fragment stage applies that choice to premultiplied colour, which also
+    // lets ambient dust scale the scene behind it instead of adding light.
     bool any_alpha = false;
     for (const auto& e : m_active_emitters) {
         if (e.data.loaded && e.data.blend == BlendMode::AlphaBlend) {
@@ -922,11 +934,7 @@ ParticlePass::execute(const RenderContext& ctx, const Camera& camera, const Call
             break;
         }
     }
-    if (any_alpha) {
-        glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-    } else {
-        glBlendFunc(GL_SRC_ALPHA, GL_ONE);
-    }
+    apply_blend_state();
     const GLboolean cull_was_enabled = caller.cull_enabled;
     if (cull_was_enabled) {
         glDisable(GL_CULL_FACE);
@@ -987,6 +995,7 @@ ParticlePass::execute(const RenderContext& ctx, const Camera& camera, const Call
     draw_shader->setVec3("u_sunColor", ctx.sun.color);
     draw_shader->setFloat("u_sunIntensity", ctx.sun.intensity);
     draw_shader->setVec3("u_ambientColor", ctx.sky_ambient_color);
+    draw_shader->setInt("u_alphaBlendBatch", any_alpha ? 1 : 0);
 
     // Fixed names use Shader's per-program cache, including capture variants.
     // Shader::Reload clears it only after a successful link; replacement owns a new cache.
@@ -1031,6 +1040,27 @@ ParticlePass::execute(const RenderContext& ctx, const Camera& camera, const Call
     glBindTexture(GL_TEXTURE_2D, ctx.gbuffer_depth.id);
     draw_shader->setInt("u_sceneDepth", 0);
 
+    // Each dust fragment can span two different cascades along the camera ray.
+    // Keep direct hosts without shadow maps on neutral, destination-only scatter.
+    static constexpr std::array matrix_names{"u_lightSpaceMatrices[0]",
+                                             "u_lightSpaceMatrices[1]",
+                                             "u_lightSpaceMatrices[2]",
+                                             "u_lightSpaceMatrices[3]"};
+    const bool dust_lighting = m_ambient_emitter_index != kMaxEmitters &&
+                               ctx.shadow_depth_array.id && ctx.gbuffer_normal.id &&
+                               ctx.gbuffer_albedo.id && ctx.light_space_matrices &&
+                               ctx.light_space_matrices->size() >= matrix_names.size();
+    draw_shader->setVec4("u_cascadeSplits", dust_lighting ? ctx.cascade_splits : glm::vec4(0));
+    if (dust_lighting) {
+        const std::array textures{
+            ctx.shadow_depth_array.id, ctx.gbuffer_normal.id, ctx.gbuffer_albedo.id};
+        glBindTextures(1, static_cast<GLsizei>(textures.size()), textures.data());
+        draw_shader->setMat4("u_dustClipToWorld",
+                             glm::inverse(view) * ctx.gbuffer_inverse_projection);
+        for (std::size_t i = 0; i < matrix_names.size(); ++i)
+            draw_shader->setMat4(matrix_names[i], (*ctx.light_space_matrices)[i]);
+    }
+
     // Point the VAO's binding 0 at this frame's ring slot, then instanced-draw
     // 4 verts (a quad) per particle.
     glBindVertexArray(m_vao);
@@ -1055,8 +1085,7 @@ ParticlePass::execute(const RenderContext& ctx, const Camera& camera, const Call
                                                 static_cast<GLsizei>(m_frame_instance_count));
     glBindVertexArray(0);
 
-    glActiveTexture(GL_TEXTURE0);
-    glBindTexture(GL_TEXTURE_2D, 0);
+    glBindTextures(0, dust_lighting ? 4 : 1, nullptr);
     if (cull_was_enabled) {
         glEnable(GL_CULL_FACE);
     }

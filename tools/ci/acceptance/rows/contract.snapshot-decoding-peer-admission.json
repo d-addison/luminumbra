@@ -1,7 +1,7 @@
 {
   "id": "contract.snapshot-decoding-peer-admission",
   "source": "docs/active-regions.md#snapshot-decoding-and-peer-admission",
-  "statement": "Plain JSON terrain decoding preserves canonical serialization, legacy fallback and all-or-nothing publication; terminal Hello refusal prevents subsequent admission and ticks while pending connected handshakes retry. Existing revision-8 cursor bytes and both restore paths remain unchanged. Native execution remains pending.",
+  "statement": "Plain JSON terrain decoding preserves canonical serialization, legacy fallback and all-or-nothing publication; terminal Hello refusal prevents subsequent admission and ticks while pending connected handshakes retry. Authority rules revision 20 (18 without active regions) rejects older peers and replays in both region modes and preserves the raw water-scheduler cursor binding.",
   "status": "covered",
   "requirements": [
     "ar.snapshot-peer.001",
@@ -56,6 +56,14 @@
     {
       "kind": "ctest",
       "ref": "GameSessionHeadlessWorldTest.DisabledRegionsIncrementalSaveRestoresSchedulerAndAuthorityHash"
+    },
+    {
+      "kind": "ctest",
+      "ref": "SimulationIdentityContract.AuthorityRulesChangeAdmissionInBothRegionModes"
+    },
+    {
+      "kind": "ctest",
+      "ref": "ReplayStreamTest.AuthorityRulesRevisionAdmission"
     }
   ]
 }

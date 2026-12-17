@@ -16,13 +16,51 @@ history for `git merge-base` to succeed. Committed, staged, unstaged and
 untracked files are included by default. `--no-worktree` and
 `--no-include-untracked` are available for callers checking committed inputs.
 
+## Pre-landing gate for devel
+
+Before landing a change, run this from a networked environment with GitHub CLI
+authenticated for the target repository. Replace `OWNER/REPO` with its full name.
+
+```bash
+python3 -B tools/ci/devel_health.py --repo OWNER/REPO
+```
+
+Land only on exit 0. The probe checks push runs of `.github/workflows/ci.yml`
+on `devel`. It skips pending and cancelled runs. The newest remaining completed
+run must have succeeded on the branch tip or one of its two preceding first-parent
+commits. A newer failure blocks landing even if an older success is still in
+that window. Use `--branch NAME` to check another branch and `--k N` to set the
+window length, including the tip.
+
+Exit 1 means CI is red or lacks a recent result. Inspect the reported commit
+and wait for a qualifying green push run before landing. Exit 2 means the
+probe could not verify the result. Check the arguments, GitHub CLI access and
+API response, then rerun. The offline tests use recorded scenarios and need
+no GitHub access.
+
+## Literal array sizes
+
+Run `python3 -B tools/ci/check_literal_arrays.py` to check first-party C++
+sources and header templates. For a fully populated table of eight or more
+entries, use `std::to_array<T>({...})` so concurrent additions cannot leave a
+stale element count. Shorter fixed-size values such as colours and offsets,
+symbolic sizes, partial initializers and empty buffers are outside the check.
+
+`tools/ci/literal_arrays_baseline.txt` records one path and name per existing
+declaration. Repeated lines count separate declarations in the same file.
+Remove the matching line when converting a table. CI refuses new entries and
+reports stale ones. If a table still has a literal size, check for a mismatch
+before removing its entry. Two branches can add different elements and make
+the same size change, leaving the merged list longer than the declared size.
+Use `--report` to list the current declarations.
+
 ## Owner provisioning
 
 Outside the sandbox, install GCC/G++, Clang/Clang++, clang-tidy (prefer version
 18), CMake, Ninja, ccache, Git, Python 3.10 or newer, and the Linux development
 packages in `tools/ci/packages/apt/build.txt`: `build-essential`,
 `extra-cmake-modules`, `libfreetype6-dev`, `libgl1-mesa-dev`, `libglu1-mesa-dev`,
-`libwayland-dev`, `libxkbcommon-dev`, `pkg-config`, `python3-numpy`,
+`libwayland-dev`, `libxkbcommon-dev`, `mold`, `pkg-config`, `python3-numpy`,
 `python3-pil`, `wayland-protocols`, `xorg-dev`, `xauth`, and `xvfb`.
 Workers cannot install missing packages.
 
@@ -402,8 +440,10 @@ updating CMake and regenerating the database using the CI configuration.
 Tidy runs the repository `.clang-tidy`, whose `WarningsAsErrors` is empty.
 `--also-ci-gate` additionally reproduces the curated blocking configuration
 from `scripts/tidy.sh` used by `.github/workflows/ci.yml`, including its
-thresholds, header filter, fatal diagnostics, and existing per-TU global-state
-exceptions. The helper reads the literal configuration without executing the
+thresholds and fatal diagnostics. All gated translation units share the same
+global-state checks. The header filter covers checkout paths under `src/`,
+`include/`, `test/` and `tools/` and excludes build and dependency trees.
+The helper reads the literal configuration without executing the
 script, and fails if that format is unsupported. The additional gate reads the
 script's file filter too: only TUs under `src/`, `test/`, and `tools/`, excluding
 the GL3 backend. Other selected TUs still receive the repository configuration.
@@ -760,6 +800,51 @@ precedence over schema 2 so the entire original bounded sample must pass.
 ```json
 {"schema": 1, "selection": "<sha256 from the deferred message>", "reason": "<why>"}
 ```
+
+A `selection` fingerprint covers the sorted pair list, so it changes whenever
+devel adds, removes or renames a selected unit. For a **full-tree** selection,
+where every in-scope pair is selected, the deferred message instead suggests
+`full_tree_inputs`:
+
+```json
+{"schema": 1, "full_tree_inputs": "<sha256 from the deferred message>", "reason": "<why>"}
+```
+
+It fingerprints why the selection is full, not the unit list. It covers the
+diff's changed headers, header templates and CMake/configure inputs
+(`CMakeLists.txt`, `CMakePresets.json`, `*.cmake` and `cmake/`). For each one it
+records the path and a digest of the diff's own added and removed lines, without
+line numbers or context. A devel landing that adds or renames a unit, or edits
+another part of a shared file such as `test/CMakeLists.txt`, keeps the record
+valid. Changing the PR's own edits to those inputs invalidates it. In CI, a
+selection still counts as full when it misses only units devel added after the
+branch tip. A full-tree selection without such an input (only source edits)
+offers `selection` alone. A schema 1 record holds exactly one of the two keys.
+Existing `selection` records keep working unchanged.
+
+A `selection` record can still go stale: an older full-tree record, or a
+partial selection that gained or lost a devel unit. In the CI pull-request
+merge, and in a devel push of a single merge, a stale `selection` record still
+passes when it matches the selection at the branch tip, that is, after
+discounting the units devel added and restoring up to four units devel removed
+since. The log prints `strict ratchet warning:` with the replacement record and
+raises a GitHub warning annotation. Any other mismatch, including a change to
+the PR's own selection, still defers. The message names the unmatched records.
+
+To refresh or migrate a record, run the following from the branch, with no
+compile. It keeps the reason and rewrites the fingerprint in place. A full-tree
+selection with changed inputs gets `full_tree_inputs`; any other selection gets
+the current `selection`. Commit the result.
+
+```bash
+python3 -B tools/ci/strict_ratchet.py --gcc-build-dir build/fast-gcc \
+  --clang-build-dir build/fast-clang --base-ref origin/devel \
+  --refresh-deferral tools/ci/strict_ratchet_deferrals/<slug>.json
+```
+
+Pass `--committed-only` to ignore uncommitted edits, as CI does. The command
+refuses schema 2 records and leaves a record unchanged when the selection is
+within `--max-pairs`.
 
 The step summary identifies the matching schema. The log names the accepted
 records and their reasons.

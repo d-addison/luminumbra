@@ -1,37 +1,43 @@
 #!/usr/bin/env python3
-"""Report traversal drift against the owner-approved default tolerances.
+"""Report native traversal drift or gate a traversal against its soak policy.
 
-No engine is launched. Report-only exits 0 even with findings; --enforce opts into
-exit 1 for findings. Invalid input exits 2. Missing/short series never fail a run.
-Percentiles use nearest rank: sorted_values[ceil(p * count) - 1].
+Headless smoke evidence is always enforced. A native full-run capture is
+enforced with `--full --enforce` once its policy status in
+`qualification/traversal-soak.json` is `approved` (owner approval recorded);
+a `proposed` policy is refused for enforcement and stays report-only. Enforced
+full runs use the configured limits and embedded observations only. Timing
+percentiles are descriptive and never gate.
+Exit 1 indicates resource growth in an enforced run, 2 indicates invalid input,
+an unapproved enforcement request or an incomplete traversal.
 """
 
 from __future__ import annotations
 
 import argparse
+import itertools
 import json
 import math
 import os
 from pathlib import Path
 import stat
 import statistics
+import subprocess
 import sys
 import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import render_contract
 from gl_renderer import require_hardware_gl_renderer
 
-# Owner-approved defaults (#1422). Changing these requires explicit owner approval.
-APPROVED_DEFAULTS = {
-    "frame_p50_pct": 5, "frame_p99_pct": 10, "memory_pct": 5, "heap_pct": 5,
-    "quarantine_abs": 8, "residency_pct": 10, "monotonic_fraction": 0.8,
-    "settle_fraction": 0.10, "buckets": 10,
-}
+ROOT = Path(__file__).resolve().parent
+SMOKE_SCHEMA = "luminumbra.traversal_soak_smoke.v1"
+RESOURCE_FIELDS = ("heap_allocated_bytes", "gpu_memory_bytes", "chunk_geometry_quarantine")
+LIMIT_KEYS = {"memory_pct", "memory_abs", "heap_pct", "heap_abs", "quarantine_abs",
+              "residency_pct", "residency_abs", "monotonic_fraction", "settle_fraction", "buckets"}
 # Each input is bounded to 256 MiB before parsing; all scans are input-sized.
 MAX_INPUT_BYTES = 256 * 1024 * 1024
-ABS_FLOORS = {"frame": 0.25, "memory": 16 * 1024**2, "heap": 64 * 1024**2,
-              "residency": 8}
-SIDECAR_KINDS = {"heap_private_bytes": "level", "heap_working_set_bytes": "level",
+SIDECAR_KINDS = {"heap_allocated_bytes": "level",
+                 "heap_private_bytes": "level", "heap_working_set_bytes": "level",
                  "heap_peak_working_set_bytes": "high_water", "gpu_memory_bytes": "level",
                  "chunk_geometry_quarantine": "level"}
 COUNTS = ("wanted", "covering", "settled", "pending", "building", "ready")
@@ -97,30 +103,72 @@ def array_value(value: object) -> list:
     return value
 
 
-def tolerances(overrides: list[str]) -> dict:
-    result = dict(APPROVED_DEFAULTS)
+def profile(name: str) -> dict:
+    config = load_json(ROOT / "qualification/traversal-soak.json")
+    spec = object_value(config.get(name))
+    allowed = ("enforce",) if name == "smoke" else ("proposed", "approved")
+    if config.get("schema") != "luminumbra.traversal_soak.v1" or spec.get("status") not in allowed:
+        raise InvalidInput(f"unexpected {name} soak policy")
+    if spec["status"] == "approved" and not (
+            isinstance(spec.get("approved"), str) and spec["approved"].strip()):
+        raise InvalidInput(f"approved {name} soak policy lacks an approval record")
+    if not isinstance(spec.get("fixture"), str):
+        raise InvalidInput("missing traversal fixture")
+    for key in ("duration_seconds", "speed_mps", "drift_m"):
+        number(spec.get(key))
+    limits = object_value(spec.get("limits"))
+    if limits.keys() != LIMIT_KEYS:
+        raise InvalidInput("invalid drift limits")
+    for value in limits.values():
+        number(value)
+    return spec
+
+
+def fixture(spec: dict) -> tuple[Path, str, int]:
+    path = ROOT / "fixtures" / spec["fixture"]
+    text = read_bounded(path)
+    route = render_contract.traversal_manifest(text)
+    matrix = load_json(ROOT / "qualification/far-budgets.json")
+    world = next((w for w in array_value(matrix.get("worlds"))
+                  if object_value(w).get("id") == "default"), {})
+    for key in ("seed", "preset", "preset_revision", "preset_identity", "content_identity"):
+        if route[key] != world.get(key):
+            raise InvalidInput(f"soak fixture differs from far-budget default: {key}")
+    ticks = route["expected_ticks"]
+    end = render_contract.camera_sample(route, ticks)["position"]
+    drift = math.dist(route["path"][-2][:3], end)
+    if (not text.startswith("luminumbra.traversal.v1") or
+            route["duration_seconds"] != spec["duration_seconds"] or
+            route["speed_mps"] != spec["speed_mps"] or
+            abs(drift - number(spec["drift_m"])) > 0.05):
+        raise InvalidInput("soak traversal differs from configured route")
+    return path, text, ticks
+
+
+def tolerances(overrides: list[str], variant: str = "full") -> dict:
+    result = profile(variant)["limits"]
+    if variant == "smoke" and overrides:
+        raise InvalidInput("smoke tolerances cannot be overridden")
     for override in overrides:
         name, separator, text = override.partition("=")
         if not separator or name not in result:
             raise InvalidInput(f"unknown tolerance {override!r}; use NAME=VALUE")
         value = number(float(text))
-        if name == "buckets":
-            if not 2 <= value <= MAX_INPUT_BYTES // 5 or not value.is_integer():
-                raise InvalidInput("buckets must be an integer >= 2 within the input bound")
-            value = int(value)
-        if name in ("settle_fraction", "monotonic_fraction") and value > 1:
-            raise InvalidInput(f"{name} must be in 0..1")
-        if name == "settle_fraction" and value == 1:
-            raise InvalidInput("settle_fraction must be less than 1")
         result[name] = value
+    buckets = number(result["buckets"])
+    if not 2 <= buckets <= MAX_INPUT_BYTES // 5 or not buckets.is_integer():
+        raise InvalidInput("buckets must be an integer >= 2 within the input bound")
+    result["buckets"] = int(buckets)
+    if not 0 < result["monotonic_fraction"] <= 1 or result["settle_fraction"] >= 1:
+        raise InvalidInput("invalid monotonic or settling fraction")
     return result
 
 
 def extract(capture: dict, sidecar: dict | None) -> dict:
-    if capture.get("schema") not in ("luminumbra.render_benchmark.v3",
-                                     "luminumbra.render_benchmark.v4"):
-        raise InvalidInput("capture must be render_benchmark.v3 or v4")
-    require_hardware_gl_renderer(capture)
+    if capture.get("schema") != SMOKE_SCHEMA:
+        if capture.get("schema") not in render_contract.SCHEMAS:
+            raise InvalidInput("capture must be render_benchmark.v3 or v4")
+        require_hardware_gl_renderer(capture)
     series = {name: {"kind": kind, "samples": []} for name, kind in SIDECAR_KINDS.items()}
     for metric in ("frame_wall_ms", "gpu_frame_ms"):
         series[metric] = {"kind": "frame", "samples": []}
@@ -130,7 +178,7 @@ def extract(capture: dict, sidecar: dict | None) -> dict:
                 "kind": "high_water" if field == "memory.peak_bytes" else "level", "samples": []}
     for index, row in enumerate(array_value(capture.get("frame_samples", []))):
         row = object_value(row)
-        for metric in ("frame_wall_ms", "gpu_frame_ms"):
+        for metric in ("frame_wall_ms", "gpu_frame_ms", *RESOURCE_FIELDS):
             if row.get(metric) is not None:
                 series[metric]["samples"].append((index, number(row[metric])))
     block = object_value(capture.get("far_budget", {}))
@@ -162,7 +210,7 @@ def extract(capture: dict, sidecar: dict | None) -> dict:
                 raise InvalidInput(f"invalid kind for {name}")
             if name == "heap_peak_working_set_bytes" and kind != "high_water":
                 raise InvalidInput(f"incorrect kind for {name}")
-            if name in series and name not in SIDECAR_KINDS:
+            if name in series and (name not in SIDECAR_KINDS or series[name]["samples"]):
                 raise InvalidInput(f"sidecar cannot replace capture series {name}")
             samples = []
             for pair in array_value(entry.get("samples")):
@@ -170,6 +218,15 @@ def extract(capture: dict, sidecar: dict | None) -> dict:
                     raise InvalidInput(f"invalid sample for {name}")
                 samples.append((number(pair[0]), number(pair[1])))
             series[name] = {"kind": kind, "samples": samples}
+    for name in ("heap_allocated_bytes", "gpu_memory_bytes"):
+        samples = series[name]["samples"]
+        if samples and series[name]["kind"] == "level":
+            peak = name.removesuffix("_bytes") + "_peak_bytes"
+            if peak in series:
+                raise InvalidInput(f"sidecar cannot replace computed series {peak}")
+            maxima = itertools.accumulate((v for _, v in samples), max)
+            series[peak] = {"kind": "high_water",
+                            "samples": [(t, value) for (t, _), value in zip(samples, maxima)]}
     for entry in series.values():
         samples = entry["samples"]
         if any(samples[i][0] < samples[i - 1][0] for i in range(1, len(samples))):
@@ -180,7 +237,7 @@ def extract(capture: dict, sidecar: dict | None) -> dict:
 def group_for(name: str) -> str:
     if name == "chunk_geometry_quarantine":
         return "quarantine"
-    if name in SIDECAR_KINDS and name.startswith("heap_"):
+    if name == "heap_allocated_peak_bytes" or (name in SIDECAR_KINDS and name.startswith("heap_")):
         return "heap"
     if name in FAR_COUNT_NAMES:
         return "residency"
@@ -205,7 +262,8 @@ def evaluate(name: str, entry: dict, limits: dict, percentile: int | None = None
                          if percentile else statistics.median(bucket))
     first, last = summaries[0], summaries[-1]
     rising = sum(b > a for a, b in zip(summaries, summaries[1:])) / (buckets - 1)
-    result.update(first_bucket_value=first, last_bucket_value=last, monotonic_fraction=rising)
+    result.update(first_bucket_value=first, last_bucket_value=last, monotonic_fraction=rising,
+                  buckets=summaries, maximum=max(values))
     if entry["kind"] == "high_water":
         first, last = values[(count * 2) // 3], values[-1]
         result.update(late_baseline_value=first, end_value=last)
@@ -213,34 +271,109 @@ def evaluate(name: str, entry: dict, limits: dict, percentile: int | None = None
     relative = absolute / max(first, 1e-12)
     if not math.isfinite(relative) or not math.isfinite(absolute):
         raise InvalidInput("growth calculation exceeds numeric range")
-    group = "frame" if percentile else group_for(name)
-    floor = limits["quarantine_abs"] if group == "quarantine" else ABS_FLOORS[group]
-    key = f"frame_p{percentile}_pct" if percentile else f"{group}_pct"
-    exceeded = absolute > floor and (group == "quarantine" or relative > limits[key] / 100)
-    finding = exceeded and (entry["kind"] == "high_water" or rising >= limits["monotonic_fraction"])
-    result.update(absolute_growth=absolute, relative_growth=relative,
-                  verdict="finding" if finding else "ok")
+    result.update(absolute_growth=absolute, relative_growth=relative)
+    if percentile:
+        result["verdict"] = "report-only"
+        return result
+    group = group_for(name)
+    # Slow steady leaks and large steps are independent failure modes. Flat
+    # steps do not rise, and a reversal breaks a monotonic run.
+    monotonic = (rising >= limits["monotonic_fraction"] and
+                 all(b >= a for a, b in zip(summaries, summaries[1:])))
+    drift = (absolute > limits[f"{group}_abs"] and
+             (group == "quarantine" or relative > limits[f"{group}_pct"] / 100))
+    result.update(monotonic=monotonic, drift=drift, verdict="finding" if monotonic or drift else "ok")
     return result
 
 
-def make_report(capture: dict, sidecar: dict | None, limits: dict, enforce: bool) -> dict:
+def check_smoke(capture: dict, entries: dict, spec: dict) -> None:
+    _, script, ticks = fixture(spec)
+    if capture.get("schema") != SMOKE_SCHEMA or capture.get("script") != script:
+        raise InvalidInput("expected pinned headless smoke traversal")
+    frames = array_value(capture.get("frame_samples"))
+    far = array_value(object_value(capture.get("far_budget")).get("frames"))
+    if len(frames) != ticks or len(far) != ticks:
+        raise InvalidInput("incomplete smoke traversal")
+    for tick, (frame, row) in enumerate(zip(frames, far), 1):
+        if (type(frame.get("frame")) is not int or frame["frame"] != tick or
+                type(row.get("timing_frame")) is not int or row["timing_frame"] != tick):
+            raise InvalidInput(f"missing smoke tick {tick}")
+    for name in (*RESOURCE_FIELDS, *(f"far.tier{i}.{field}" for i in range(1, 6)
+                                     for field in ("wanted", "covering"))):
+        values = entries[name]["samples"]
+        if len(values) != ticks or not all(value.is_integer() for _, value in values):
+            raise InvalidInput(f"incomplete smoke series {name}")
+        if name != "chunk_geometry_quarantine" and not any(value for _, value in values):
+            raise InvalidInput(f"smoke never exercised {name}")
+
+
+def check_full(capture: dict, entries: dict, spec: dict) -> None:
+    path, script, ticks = fixture(spec)
+    check_provenance(capture, path)
+    workload = capture["workload"]
+    if (capture.get("schema") != render_contract.SCHEMA or workload.get("script") != script or
+            workload.get("actual_ticks") != ticks or len(capture.get("frame_samples", [])) != ticks):
+        raise InvalidInput("incomplete or mismatched full traversal")
+    modes = array_value(object_value(capture.get("far_world")).get("frames"))
+    if (capture.get("far_budget", {}).get("storage_complete") is not True or len(modes) != ticks or
+            any(object_value(row).get("effective_mode") != "ladder" for row in modes)):
+        raise InvalidInput("incomplete Ladder evidence")
+    rate = int(ticks / spec["duration_seconds"])
+    heap_ticks = [i + 1 for i, _ in entries["heap_allocated_bytes"]["samples"]]
+    if heap_ticks != list(range(rate, ticks + 1, rate)):
+        raise InvalidInput("expected a heap sample every simulation second")
+    for name in ("heap_allocated_bytes", "gpu_memory_bytes"):
+        if not any(value for _, value in entries[name]["samples"]):
+            raise InvalidInput(f"missing native allocations for {name}")
+    for name in ("gpu_memory_bytes", "chunk_geometry_quarantine", *FAR_COUNT_NAMES, *FAR_MEMORY_NAMES):
+        if len(entries[name]["samples"]) != ticks:
+            raise InvalidInput(f"incomplete full series {name}")
+
+
+def make_report(capture: dict, sidecar: dict | None, limits: dict, enforce: bool,
+                *, full: bool = False) -> dict:
     entries = extract(capture, sidecar)
+    smoke = capture.get("schema") == SMOKE_SCHEMA
+    variant = "smoke" if smoke else "full"
+    spec = profile(variant)
+    if smoke and not enforce:
+        raise InvalidInput("smoke evidence is always enforced")
+    if enforce and spec["status"] not in ("enforce", "approved"):
+        raise InvalidInput(f"the {variant} soak tolerances are {spec['status']}; "
+                           "only approved tolerances can be enforced")
+    if smoke:
+        if sidecar is not None or limits != tolerances([], "smoke"):
+            raise InvalidInput("smoke requires recorded observations and configured limits")
+        check_smoke(capture, entries, spec)
+    else:
+        if enforce and not full:
+            raise InvalidInput("enforcing the full soak requires --full")
+        if enforce and limits != tolerances([], "full"):
+            raise InvalidInput("enforced full soak requires the configured limits")
+        if full:
+            if sidecar is not None:
+                raise InvalidInput("full traversal requires embedded observations")
+            check_full(capture, entries, spec)
     rows = []
     for name in sorted(entries):
         entry = entries[name]
         if entry["kind"] == "frame":
-            for percentile in (50, 99):
+            for percentile in (50, 95, 99):
                 rows.append(evaluate(f"{name}.p{percentile}", entry, limits, percentile))
         else:
             rows.append(evaluate(name, entry, limits))
+    if enforce and any(row["verdict"] == "insufficient" and row["kind"] != "frame" for row in rows):
+        raise InvalidInput("insufficient soak observations")
     groups = {"heap": [name for name in SIDECAR_KINDS if name.startswith("heap_")],
-              "GPU memory total": ["gpu_memory_bytes"],
+              "GPU memory": ["gpu_memory_bytes"],
               "ChunkGeometryPool quarantine": ["chunk_geometry_quarantine"],
               "frame wall time": ["frame_wall_ms"], "GPU frame time": ["gpu_frame_ms"],
               "far residency": FAR_COUNT_NAMES, "far memory": FAR_MEMORY_NAMES}
     return {"schema": "luminumbra.soak_drift_report.v1",
-            "gl_renderer": capture["gl_renderer"],
-            "mode": "enforce" if enforce else "report-only", "tolerances_approved": limits == APPROVED_DEFAULTS,
+            "gl_renderer": capture.get("gl_renderer"),
+            "mode": "enforce" if enforce else "report-only",
+            "profile": variant, "tolerances_approved": spec["status"] == "approved",
+            "traversal": {k: v for k, v in spec.items() if k != "limits"} if enforce or full else None,
             "tolerances": limits, "series": rows,
             "findings": [row["name"] for row in rows if row["verdict"] == "finding"],
             "unavailable_groups": [group for group, names in groups.items()
@@ -287,7 +420,9 @@ def write_atomic(path: Path, report: dict) -> None:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    parser.add_argument("capture", type=Path)
+    parser.add_argument("capture", type=Path, nargs="?")
+    parser.add_argument("--smoke-driver", type=Path, help="run the headless CTest probe")
+    parser.add_argument("--full", action="store_true", help="require the pinned full traversal")
     parser.add_argument("--samples", type=Path)
     parser.add_argument("--traversal", type=Path, help="check v1 script identity pins only")
     parser.add_argument("--json-out", type=Path)
@@ -295,19 +430,34 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--tolerance", action="append", default=[], metavar="NAME=VALUE")
     args = parser.parse_args(argv)
     try:
-        limits = tolerances(args.tolerance)
-        capture = load_json(args.capture)
+        if bool(args.capture) == bool(args.smoke_driver):
+            raise InvalidInput("provide a capture or --smoke-driver")
+        if args.smoke_driver:
+            script, _, _ = fixture(profile("smoke"))
+            with tempfile.TemporaryDirectory() as directory:
+                path = Path(directory) / "smoke.json"
+                with path.open("wb") as output:
+                    subprocess.run([args.smoke_driver, script], stdout=output, check=True, timeout=20)
+                capture = load_json(path)
+            if capture.get("schema") != SMOKE_SCHEMA:
+                raise InvalidInput("invalid headless probe output")
+        else:
+            capture = load_json(args.capture)
+        smoke = capture.get("schema") == SMOKE_SCHEMA
+        if smoke and (args.samples or args.traversal or args.full):
+            raise InvalidInput("smoke requires a self-contained headless capture")
+        enforce = smoke or args.enforce
+        limits = tolerances(args.tolerance, "smoke" if smoke else "full")
         if args.traversal:
             check_provenance(capture, args.traversal)
         report = make_report(capture, load_json(args.samples) if args.samples else None,
-                             limits, args.enforce)
+                             limits, enforce, full=args.full)
         if args.json_out:
             write_atomic(args.json_out, report)
-    except (OSError, ValueError, OverflowError, RecursionError) as exc:
+    except (OSError, ValueError, OverflowError, RecursionError, subprocess.SubprocessError) as exc:
         print(f"check_soak_drift: {exc}", file=sys.stderr)
         return 2
-    state = "approved defaults" if report["tolerances_approved"] else "overridden, not the approved defaults"
-    print(f"Soak drift: {report['mode']}; tolerances are {state}")
+    print(f"Soak drift: {report['mode']} ({report['profile']})")
     print("Tolerances: " + json.dumps(report["tolerances"], sort_keys=True))
     print("name | kind | samples | usable | first bucket | last bucket | relative growth | "
           "absolute growth | rising fraction | verdict")
@@ -319,7 +469,7 @@ def main(argv: list[str] | None = None) -> int:
             print(f"  Last-third baseline: {row['late_baseline_value']}; end: {row['end_value']}")
     print("Findings: " + (", ".join(report["findings"]) or "none"))
     print("Unavailable metric groups: " + (", ".join(report["unavailable_groups"]) or "none"))
-    return int(args.enforce and bool(report["findings"]))
+    return int(enforce and bool(report["findings"]))
 
 
 if __name__ == "__main__":

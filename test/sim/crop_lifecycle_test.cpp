@@ -171,12 +171,15 @@ TEST(CropLifecycle, NonGrazeableParentsProduceNonGrazeableOffspring) {
 TEST(CropLifecycle, GrazingOptInDoesNotChangeExistingOffspringStateOrReplay) {
     const auto run = [](bool grazeable) {
         entt::registry r;
+        Luminumbra::world::ActiveRegionLedger ledger;
         for (std::uint64_t i = 0; i < 6; ++i) {
             const auto parent = spawnRipe(r,
                                           /*perennial=*/(i % 2u == 0),
                                           /*lifespan=*/2,
                                           Luminumbra::Vec3(static_cast<float>(i * 4u), 0, 0),
                                           RandomGenome(i));
+            r.emplace<C::SimulationIdentityComponent>(
+                parent, *Luminumbra::simulation::AllocateSimulationIdentity(ledger));
             if (grazeable) {
                 r.emplace<C::GrazeableComponent>(parent, C::GrazeableComponent{0.25f, 1u});
             }
@@ -187,9 +190,13 @@ TEST(CropLifecycle, GrazingOptInDoesNotChangeExistingOffspringStateOrReplay) {
                 static_cast<std::uint16_t>(i + 1u);
         }
         for (std::uint64_t tick = 1; tick <= 30; ++tick) {
-            F::RunCropLifecycleOnTick(r, tick, 123u);
+            using Gate = Luminumbra::world::RegionConsumerGate;
+            F::RunCropLifecycleOnTick(r, tick, 123u, Gate(Gate::PlantIdentity::Simulation), ledger);
         }
-        return Luminumbra::Ecs::SerializeEntityRegistrySnapshotJson(F::BuildPlantEntitySnapshot(r));
+        // Only the explicit grazing role may differ.
+        r.clear<C::GrazeableComponent>();
+        return Luminumbra::Ecs::SerializeEntityRegistrySnapshotJson(
+            F::BuildPlantEntitySnapshot(r, ledger.next_persistent_id()));
     };
     EXPECT_EQ(run(true), run(false));
     EXPECT_EQ(run(true), run(true));
@@ -211,11 +218,12 @@ TEST(CropLifecycle, PersistentOffspringRoundtripPreservesGrazingOptIn) {
             r.get<C::TransformComponent>(child).position);
         r.emplace<C::PlantRegionComponent>(child,
                                            C::PlantRegionComponent{1u, owner.x, owner.z, 7u});
-        const auto snapshot = F::BuildPlantEntitySnapshot(r, true);
-        const auto bytes = Luminumbra::Ecs::SerializeEntityRegistrySnapshotJson(snapshot);
+        r.emplace<C::SimulationIdentityComponent>(child, 1u);
+        const auto snapshot = F::BuildPlantEntitySnapshot(r, 2);
+        std::string bytes, error;
+        ASSERT_TRUE(F::EncodePlantSnapshot(snapshot, bytes, error));
         Luminumbra::Ecs::EntityRegistrySnapshot loaded;
-        std::vector<std::string> errors;
-        ASSERT_TRUE(Luminumbra::Ecs::LoadEntityRegistrySnapshotJson(bytes, loaded, errors));
+        ASSERT_TRUE(F::DecodePlantSnapshot(bytes, loaded, error));
         entt::registry restored;
         ASSERT_TRUE(F::ApplyPlantEntitySnapshot(restored, loaded));
         ASSERT_EQ(plantCount(restored), 1u);
@@ -225,9 +233,10 @@ TEST(CropLifecycle, PersistentOffspringRoundtripPreservesGrazingOptIn) {
             EXPECT_FLOAT_EQ(restored.get<C::GrazeableComponent>(restored_child).biomass, 1.0f);
             EXPECT_EQ(restored.get<C::GrazeableComponent>(restored_child).last_grazed_tick, 0u);
         }
-        EXPECT_EQ(Luminumbra::Ecs::SerializeEntityRegistrySnapshotJson(
-                      F::BuildPlantEntitySnapshot(restored, true)),
-                  bytes);
+        std::string reencoded;
+        ASSERT_TRUE(F::EncodePlantSnapshot(
+            F::BuildPlantEntitySnapshot(restored, loaded.next_id), reencoded, error));
+        EXPECT_EQ(bytes, reencoded);
     }
 }
 
@@ -333,6 +342,7 @@ TEST(CropLifecycle, SimulationExhaustionPreservesAnnualAndPerennialParents) {
             Luminumbra::world::ActiveRegionLedger::kPersistentIdLimit));
         const auto stats = F::RunCropLifecycleOnTick(
             registry, 7, 99, Gate(Gate::PlantIdentity::Simulation), allocator);
+        EXPECT_TRUE(stats.identity_exhausted);
         EXPECT_EQ(stats.reseeded, 0);
         EXPECT_EQ(stats.ripening, 0);
         ASSERT_TRUE(registry.valid(parent));
@@ -377,7 +387,7 @@ void ExpectInvalidOwnedDestinationUnchanged(const Luminumbra::Vec3& position,
     const auto before_ledger = ledger.encode();
     const auto before_entities = registry.storage<entt::entity>().free_list();
     const auto before_plants = Luminumbra::Ecs::SerializeEntityRegistrySnapshotJson(
-        F::BuildPlantEntitySnapshot(registry, true));
+        F::BuildPlantEntitySnapshot(registry, ledger.next_persistent_id()));
     const auto identity =
         simulation ? Gate::PlantIdentity::Simulation : Gate::PlantIdentity::Legacy;
     const std::array due{owner};
@@ -403,7 +413,7 @@ void ExpectInvalidOwnedDestinationUnchanged(const Luminumbra::Vec3& position,
     ASSERT_TRUE(registry.valid(parent));
     EXPECT_EQ(plantCount(registry), 1u);
     EXPECT_EQ(Luminumbra::Ecs::SerializeEntityRegistrySnapshotJson(
-                  F::BuildPlantEntitySnapshot(registry, true)),
+                  F::BuildPlantEntitySnapshot(registry, ledger.next_persistent_id())),
               before_plants);
     EXPECT_EQ(F::RequirePlantSimulationId(registry, parent), 1u);
     EXPECT_EQ(registry.get<C::CropLifecycleComponent>(parent).ripe_ticks, 0u);
@@ -628,10 +638,19 @@ TEST(CropLifecycle, RegionalElapsedPreservesBirthIdentityAndEventMultiplicity) {
         EXPECT_EQ(gate.owner_visits(), 21u);
         EXPECT_EQ(regional_ledger.next_persistent_id(), 11u);
         EXPECT_EQ(regional_ledger.encode(), reference_ledger.encode());
+        if (!simulation) {
+            // This isolated comparison also exercises the regional callback factory.
+            for (auto* roster : {&regional, &reference})
+                for (auto plant : roster->view<C::PlantRegionComponent>()) {
+                    const auto id = roster->get<C::PlantRegionComponent>(plant).persistent_id;
+                    EXPECT_EQ(roster->get_or_emplace<C::SimulationIdentityComponent>(plant, id).id,
+                              id);
+                }
+        }
         EXPECT_EQ(Luminumbra::Ecs::SerializeEntityRegistrySnapshotJson(
-                      F::BuildPlantEntitySnapshot(regional, true)),
-                  Luminumbra::Ecs::SerializeEntityRegistrySnapshotJson(
-                      F::BuildPlantEntitySnapshot(reference, true)));
+                      F::BuildPlantEntitySnapshot(regional, regional_ledger.next_persistent_id())),
+                  Luminumbra::Ecs::SerializeEntityRegistrySnapshotJson(F::BuildPlantEntitySnapshot(
+                      reference, reference_ledger.next_persistent_id())));
         for (const auto entity : regional.view<C::PlantRegionComponent>()) {
             const auto id = regional.get<C::PlantRegionComponent>(entity).persistent_id;
             if (id < 7)

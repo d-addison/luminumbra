@@ -122,6 +122,47 @@ def refresh_pass_statistics(data):
     data['avg_ms']['total'] = data['avg']['gpu_pass_sum_ms']
 
 
+def resolve_software_pass_timers(data):
+    """Give a software-GL capture's unresolved pass timers synthetic zero durations.
+
+    Software rasterizers cannot attribute per-pass GPU time, so a retained
+    llvmpipe capture reports issued passes with no duration. Plumbing tests
+    validate such a capture through an in-memory hardware-identity fixture,
+    and this keeps that fixture self-consistent. The retained capture itself,
+    and every hardware capture, keep failing the unmodified contract.
+    """
+    if data['gl_renderer']['software'] is not True:
+        raise ValueError('only a software-GL capture may have unresolved pass timers synthesized')
+    rows = data['frame_samples']
+    pass_names = contract.PASSES
+    if rows and any(name in rows[0]['passes'] for name in contract.GPU_STAGES):
+        pass_names += contract.GPU_STAGES
+    for row in rows:
+        total = 0.0
+        for name in pass_names:
+            timer = row['passes'][name]
+            if timer['issued'] and timer['ms'] is None:
+                timer['ms'] = 0.0
+            if timer['issued'] and name not in contract.GPU_SUBSTAGES:
+                total += timer['ms']
+        row.pop('gpu_timer_unavailable', None)
+        row['gpu_pass_sum_ms'] = total
+        if row['gpu_frame_ms'] is None:
+            row['gpu_frame_ms'] = total
+    for name in contract.METRICS:
+        values = [row[name] for row in rows]
+        summary = perf.summarize(values, 'ms')
+        block = data['distribution'][name]
+        block.update({key: summary[key] for key in contract.STATS})
+        block.update(unit='ms', sample_count=len(rows), unavailable_count=0)
+        data['avg'][name] = sum(values) / len(rows)
+    for name in pass_names:
+        data['avg_ms'][name] = sum(row['passes'][name]['ms'] or 0 for row in rows) / len(rows)
+    data['avg_ms']['total'] = data['avg']['gpu_pass_sum_ms']
+    data['avg_ms']['ssao_total'] = data['avg_ms'].get('ssao', 0) + data['avg_ms'].get('ssao_blur', 0)
+    return data
+
+
 class RenderContractTests(unittest.TestCase):
     def test_gpu_unavailable_diagnostics_explain_null_pass_sum(self):
         data = artifact()
@@ -484,6 +525,30 @@ class RenderContractTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 contract.validate(data, QUALIFIED, far_budget=True)
 
+    def test_far_budget_work_totals_match_capture_and_measured_renders(self):
+        data = budget_artifact()
+        block = data['far_budget']
+        contract.validate_far_budget(data)  # Earlier v1 artifacts have only per-render work.
+        block['work_scope'] = 'per_render_frame'
+        rows = block['frames']
+        block['work_totals'] = []
+        for tier in rows[0]['tiers']:
+            def totals(count):
+                return {key: value * count for key, value in tier['work'].items()}
+            block['work_totals'].append(dict(tier=tier['tier'], capture=totals(len(rows)),
+                                             measured=totals(len(rows) - 2)))
+        contract.validate_far_budget(data)
+        for mutation in (lambda b: b.pop('work_scope'), lambda b: b.pop('work_totals'),
+                         lambda b: b.update(work_scope='cumulative'),
+                         lambda b: b['work_totals'].pop(),
+                         lambda b: b['work_totals'][1]['capture'].update(dispatched=0),
+                         lambda b: b['work_totals'][1]['measured'].update(uploaded=len(rows)),
+                         lambda b: b['work_totals'][0]['capture'].update(rejected=False)):
+            broken = copy.deepcopy(data)
+            mutation(broken['far_budget'])
+            with self.assertRaisesRegex(ValueError, 'far budget work'):
+                contract.validate_far_budget(broken)
+
     def test_far_budget_fill_summaries_cannot_hide_incomplete_or_timeout(self):
         for key, value in [('completed_ms', 10), ('accepted_ms', 0), ('status', 'timeout'),
                            ('tier_completed_ms', [10] * 5), ('kind', 'refill')]:
@@ -552,6 +617,34 @@ class RenderContractTests(unittest.TestCase):
         self.assertIn('capture_content_paths().read_file(', file_interface)
         self.assertIn('std::make_unique<std::istringstream>(std::move(bytes)', file_interface)
         self.assertIn('if (stars >= 4)', gallery)
+
+    def test_far_cpu_and_submission_evidence_is_complete_and_consistent(self):
+        data = artifact()
+        fields = dict(cpu_far_session_ms=1.0, cpu_far_wait_ms=0.8,
+                      cpu_far_pump_ms=0.1, cpu_far_submit_ms=0.05,
+                      far_mdi_commands=2, far_mdi_indices=6)
+        for row in data['frame_samples']:
+            row.update(fields)
+        data['avg'].update(fields)
+        contract.validate(data, QUALIFIED)
+        for key in fields:
+            with self.subTest(key=key):
+                broken = copy.deepcopy(data)
+                broken['avg'][key] += 1
+                with self.assertRaises(ValueError):
+                    contract.validate(broken, QUALIFIED)
+                broken = copy.deepcopy(data)
+                del broken['frame_samples'][0][key]
+                with self.assertRaises(ValueError):
+                    contract.validate(broken, QUALIFIED)
+        for key, bad in [('cpu_far_wait_ms', 1.1), ('cpu_far_session_ms', -1.0),
+                         ('far_mdi_commands', 0), ('far_mdi_indices', 7)]:
+            broken = copy.deepcopy(data)
+            for row in broken['frame_samples']:
+                row[key] = bad
+            broken['avg'][key] = bad
+            with self.assertRaises(ValueError):
+                contract.validate(broken, QUALIFIED)
 
     def test_valid_capture(self):
         self.assertEqual(capture.validate(artifact(), args())['verdict'], 'PASS')
@@ -716,6 +809,42 @@ class RenderContractTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'incomplete timer'):
             contract.validate(data, QUALIFIED)
 
+    def test_software_capture_with_unresolved_pass_timers_needs_a_synthetic_fixture(self):
+        # llvmpipe keeps per-frame timers but cannot resolve issued passes. The
+        # contract must keep refusing that capture, on software and on hardware.
+        for software in (True, False):
+            data = artifact()
+            data['gl_renderer']['software'] = software
+            row = data['frame_samples'][0]
+            row['passes']['gbuffer']['ms'] = None
+            row['passes']['final_blit'] = {'issued': True, 'ms': None}
+            row['gpu_pass_sum_ms'] = None
+            with self.subTest(software=software):
+                if not software:
+                    with self.assertRaisesRegex(ValueError, 'frame 2 GPU timers: final_blit=unsupported_or_unresolved, gbuffer='):
+                        contract.validate(data, QUALIFIED)
+                    with self.assertRaisesRegex(ValueError, 'only a software-GL capture'):
+                        resolve_software_pass_timers(data)
+                    continue
+                with self.assertRaisesRegex(ValueError, 'software GL renderer'):
+                    contract.validate(data, QUALIFIED)
+                with self.assertRaisesRegex(ValueError, 'frame 2 GPU timers: final_blit=unsupported_or_unresolved, gbuffer='):
+                    contract.validate(dict(copy.deepcopy(data), gl_renderer=dict(data['gl_renderer'], software=False)),
+                                      QUALIFIED)
+                fixture = resolve_software_pass_timers(copy.deepcopy(data))
+                fixture['gl_renderer']['software'] = False
+                self.assertEqual(contract.validate(fixture, QUALIFIED)['verdict'], 'PASS')
+                self.assertEqual(fixture['frame_samples'][0]['passes']['ssao'], {'issued': False, 'ms': None})
+
+    def test_software_fixture_keeps_whole_frame_bracketing(self):
+        data = artifact()
+        data['gl_renderer']['software'] = True
+        resolve_software_pass_timers(data)
+        data['gl_renderer']['software'] = False
+        data['frame_samples'][0]['gpu_frame_ms'] = 0.5
+        with self.assertRaisesRegex(ValueError, 'whole-frame GPU'):
+            contract.validate(data, QUALIFIED)
+
     def test_adapter_mismatch_committed_fixture(self):
         data = json.loads((FIXTURES / 'adapter-mismatch.v3.json').read_text(encoding="utf-8"))
         with self.assertRaisesRegex(ValueError, 'adapter does not match'):
@@ -874,7 +1003,8 @@ class RenderContractTests(unittest.TestCase):
         cave = (FIXTURES / 'cave.traversal').read_bytes().decode('utf-8')
         ticks = [int(line.split()[1]) for line in cave.splitlines() if line.startswith('action ')]
         self.assertGreater(len(ticks), 1)
-        self.assertEqual(set(ticks), {0})
+        self.assertEqual(set(ticks[:-1]), {0})
+        self.assertEqual(ticks[-1], 120)
         contract.traversal_manifest(cave)
 
     def test_traversal_capture_and_refusals(self):
@@ -1249,6 +1379,15 @@ class RenderContractTests(unittest.TestCase):
         self.assertTrue(all(isinstance(value, (int, float)) for value in result['max_absolute_errors'].values()))
 
 
+def checkpoint(manifest, warmup):
+    edit = manifest['actions'][-1]['tick']
+    tick = manifest['commit_and_bake']
+    return dict(edit_tick=edit, edit_frame=warmup + edit - 1, tick=tick, frame=warmup + tick - 1,
+                committed=True, previous_generation=2, generation=3, snapshot_digest='fnv1a64:' + 'a' * 16,
+                tiers=[dict(tier=i, generation=3, tiles=2, bricks=5, digest='fnv1a64:' + str(i) * 16)
+                       for i in range(1, 6)])
+
+
 def workload_artifact(kind, script):
     """Synthetic state evidence; never a native timing or scene qualification."""
     manifest = contract.traversal_manifest(script.read_bytes().decode('utf-8'))
@@ -1272,13 +1411,15 @@ def workload_artifact(kind, script):
     data['excluded_windows'][-1].update(first_frame=count + 2, last_frame=count + 2)
     observed = data['workload']
     observed.update({key: value for key, value in manifest.items()
-                     if key not in ('path', 'point_ticks', 'actions')})
+                     if key not in ('path', 'point_ticks', 'actions', 'commit_and_bake')})
     observed.update(expected_frames=count, actual_ticks=count, script=script.read_bytes().decode('utf-8'),
                     script_path=script.name, measured_duration_seconds=0.001,
                     camera_samples=[contract.camera_sample(manifest, tick) for tick in range(1, count + 1)],
                     actions=[dict(tick=a['tick'], name=a['name'], succeeded=True,
                                   modified_chunks=1 if a['name'] in ('dig', 'fill') else 0)
                              for a in manifest['actions']], observations=[], reload=None)
+    if 'commit_and_bake' in manifest:
+        observed['checkpoint'] = checkpoint(manifest, 2)
     state, paused = 'gameplay', False
     document = 'hud'
     for tick in range(1, count + 1):
@@ -1374,7 +1515,7 @@ class ScriptedWorkloadTests(unittest.TestCase):
                     tokens[1] = '1'
                 elif tokens[0] == 'expected_ticks':
                     tokens[1] = '30'
-                elif tokens[0] in ('point', 'action'):
+                elif tokens[0] in ('point', 'action', 'commit_and_bake'):
                     self.assertEqual(int(tokens[1]) % 60, 0)
                     tokens[1] = str(int(tokens[1]) // 60)
                 lines[index] = ' '.join(tokens)

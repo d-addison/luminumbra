@@ -429,6 +429,10 @@ jobs:
             build/release/qualification-git-status.trace
           if-no-files-found: error
           retention-days: 30
+      - name: Validate retained render crash bundles
+        if: ${{ always() && needs.changes.outputs.needs_cpp != 'false' && (steps.native.outcome == 'success' || steps.native.outcome == 'failure') }}
+        shell: pwsh
+        run: '& "${{ steps.python.outputs.python-path }}" -I -B tools/perf/render_crash_bundle.py --artifacts build/release/test-artifacts'
       - name: Upload test evidence
         if: ${{ needs.changes.outputs.needs_cpp != 'false' && (always()) }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -821,6 +825,10 @@ jobs:
             build/release/qualification-git-status.trace
           if-no-files-found: error
           retention-days: 30
+      - name: Validate retained render crash bundles
+        if: ${{ always() && needs.changes.outputs.needs_cpp != 'false' && (steps.tests.outcome == 'success' || steps.tests.outcome == 'failure') }}
+        shell: pwsh
+        run: '& "${{ steps.python.outputs.python-path }}" -I -B tools/perf/render_crash_bundle.py --artifacts build/release/test-artifacts'
       - name: Upload test evidence
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -986,7 +994,7 @@ jobs:
         run: |
           full=()
           if [ "$CI_QUALIFICATION" = true ]; then full=(--full); fi
-          python3 tools/ci/ctest_shards.py collect --directory build/msvc-shards \
+          python3 tools/ci/ctest_shards.py collect --profile msvc --directory build/msvc-shards \
             --prefix msvc-junit-${{ needs.changes.outputs.head_sha }}-${{ github.run_id }} --attempt ${{ github.run_attempt }} "${full[@]}"
           python3 tools/ci/ctest_shards.py merge --profile msvc --directory build/msvc-shards \
             --output build/release/ctest.junit.xml "${full[@]}" --needs-heavy "$CI_NEEDS_HEAVY" --reason "$CI_HEAVY_REASON"
@@ -1100,7 +1108,7 @@ jobs:
         run: |
           full=()
           if [ "$CI_QUALIFICATION" = true ]; then full=(--full); fi
-          python3 tools/ci/ctest_shards.py collect --directory build/ucrt64-shards \
+          python3 tools/ci/ctest_shards.py collect --profile ucrt64 --directory build/ucrt64-shards \
             --prefix ucrt64-junit-${{ needs.changes.outputs.head_sha }}-${{ github.run_id }} --attempt ${{ github.run_attempt }} "${full[@]}"
           python3 tools/ci/ctest_shards.py merge --profile ucrt64 --directory build/ucrt64-shards \
             --output build/release/ctest.junit.xml "${full[@]}" --needs-heavy "$CI_NEEDS_HEAVY" --reason "$CI_HEAVY_REASON"

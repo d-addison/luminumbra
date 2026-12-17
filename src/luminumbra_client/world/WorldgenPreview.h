@@ -26,7 +26,7 @@
 // upload stay main-thread). Same seed/params/sequence -> identical world; only
 // WHEN the rebuild completes changes (render-only -> zero world_hash impact).
 
-#include <glad/glad.h>
+#include "rendering/rhi/PreviewImage.h"
 
 #include <atomic>
 #include <condition_variable>
@@ -87,13 +87,13 @@ public:
     // Requires a current GL context. Safe to call repeatedly.
     void ensure_target(int width, int height);
     int target_width() const {
-        return m_fbo_w;
+        return m_target.width();
     }
     int target_height() const {
-        return m_fbo_h;
+        return m_target.height();
     }
-    GLuint color_texture() const {
-        return m_color_texture;
+    const Rendering::Rhi::PreviewImage& target() const {
+        return m_target;
     }
 
     // Candidate params source. set_candidate stores the resolved preset JSON +
@@ -219,12 +219,8 @@ private:
     // m_rebuild_generation so it is a one-shot per world build, not per-frame).
     void rebuild_foliage_if_needed(Rendering::RenderPipeline& pipeline);
 
-    // GL offscreen target.
-    GLuint m_fbo = 0;
-    GLuint m_color_texture = 0;
-    GLuint m_depth_rbo = 0;
-    int m_fbo_w = 0;
-    int m_fbo_h = 0;
+    // Offscreen preview target.
+    Rendering::Rhi::PreviewImage m_target{Rendering::Rhi::PreviewUse::World};
 
     // --- LIVE world (read by the render/main thread only). ---
     // Candidate world params (resolved) + the live built world.

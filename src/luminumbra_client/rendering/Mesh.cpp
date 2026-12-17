@@ -3,7 +3,7 @@
 #include "core/Log.h"
 #include "luminumbra_common/animation/SkinnedMeshFormat.h"
 #include "luminumbra_common/core/CaptureContentPaths.h"
-#include "passes/PassGlHelpers.h"
+#include "rhi/gl/Resources.h"
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -211,14 +211,26 @@ std::unique_ptr<Mesh> MeshLoader::Load(const std::string& path) {
     return payload ? Adopt(*payload) : nullptr;
 }
 
+Mesh::Mesh(Rhi::SceneGeometry geometry)
+    : Mesh(std::move(geometry), Rhi::Gl::Resources::mesh_names(geometry.handle())) {}
+
+Mesh::Mesh(Rhi::SceneGeometry&& geometry, Rhi::Gl::MeshNames names)
+    : geometry_(std::move(geometry))
+    , vao(names.vao)
+    , vbo(names.vbo)
+    , ebo(names.ebo) {}
+
 std::unique_ptr<Mesh> MeshLoader::CreateFromArrays(const std::vector<Vertex>& vertices,
                                                    const std::vector<uint32_t>& indices) {
-    auto mesh = std::make_unique<Mesh>();
     if (vertices.empty() || indices.empty())
-        return mesh; // empty mesh (caller checks indexCount)
+        return std::make_unique<Mesh>(); // empty mesh (caller checks indexCount)
     std::size_t uploadBytes = 0;
     if (!mesh_upload_bytes(vertices.size(), sizeof(Vertex), indices.size(), uploadBytes))
         return nullptr;
+    auto geometry = Rhi::SceneGeometry::upload(vertices, indices);
+    if (!geometry.handle())
+        return nullptr;
+    auto mesh = std::make_unique<Mesh>(std::move(geometry));
     mesh->indexCount = static_cast<uint32_t>(indices.size());
 
     // Bounding sphere from the AABB centre + farthest vertex (the instanced renderer frustum-
@@ -234,30 +246,6 @@ std::unique_ptr<Mesh> MeshLoader::CreateFromArrays(const std::vector<Vertex>& ve
         r2 = glm::max(r2, glm::dot(v.pos - c, v.pos - c));
     mesh->boundingSphere = glm::vec4(c, std::sqrt(r2));
 
-    glGenVertexArrays(1, &mesh->vao);
-    glGenBuffers(1, &mesh->vbo);
-    glGenBuffers(1, &mesh->ebo);
-    glBindVertexArray(mesh->vao);
-    Luminumbra::Rendering::PassGl::label_gl_object(GL_VERTEX_ARRAY, mesh->vao, "mesh.vao");
-    glBindBuffer(GL_ARRAY_BUFFER, mesh->vbo);
-    Luminumbra::Rendering::PassGl::label_gl_object(GL_BUFFER, mesh->vbo, "mesh.vbo");
-    glBufferData(GL_ARRAY_BUFFER,
-                 static_cast<GLsizeiptr>(vertices.size() * sizeof(Vertex)),
-                 vertices.data(),
-                 GL_STATIC_DRAW);
-    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, mesh->ebo);
-    Luminumbra::Rendering::PassGl::label_gl_object(GL_BUFFER, mesh->ebo, "mesh.ebo");
-    glBufferData(GL_ELEMENT_ARRAY_BUFFER,
-                 static_cast<GLsizeiptr>(indices.size() * sizeof(uint32_t)),
-                 indices.data(),
-                 GL_STATIC_DRAW);
-    glEnableVertexAttribArray(0);
-    glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, sizeof(Vertex), (void*)offsetof(Vertex, pos));
-    glEnableVertexAttribArray(1);
-    glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, sizeof(Vertex), (void*)offsetof(Vertex, norm));
-    glEnableVertexAttribArray(2);
-    glVertexAttribPointer(2, 2, GL_FLOAT, GL_FALSE, sizeof(Vertex), (void*)offsetof(Vertex, uv));
-    glBindVertexArray(0);
     return mesh;
 }
 
@@ -322,45 +310,18 @@ std::unique_ptr<Mesh> MeshLoader::Adopt(const MeshPayload& payload) {
                            payload.indices.size(),
                            uploadBytes))
         return nullptr;
-    auto mesh = std::make_unique<Mesh>();
+    if ((skinned && !payload.vertices.empty()) || (!skinned && !payload.skinnedVertices.empty()) ||
+        payload.jointCount > luminumbra::animation::kMaxJointsPerSkeleton)
+        return nullptr;
+    auto geometry = skinned ? Rhi::SceneGeometry::upload(
+                                  payload.skinnedVertices, payload.jointCount, payload.indices)
+                            : Rhi::SceneGeometry::upload(payload.vertices, payload.indices);
+    if (!geometry.handle())
+        return nullptr;
+    auto mesh = std::make_unique<Mesh>(std::move(geometry));
     mesh->indexCount = static_cast<uint32_t>(payload.indices.size());
     mesh->jointCount = payload.jointCount;
     mesh->boundingSphere = payload.boundingSphere;
-    glGenVertexArrays(1, &mesh->vao);
-    glGenBuffers(1, &mesh->vbo);
-    glGenBuffers(1, &mesh->ebo);
-    glBindVertexArray(mesh->vao);
-    Luminumbra::Rendering::PassGl::label_gl_object(GL_VERTEX_ARRAY, mesh->vao, "mesh.vao");
-    glBindBuffer(GL_ARRAY_BUFFER, mesh->vbo);
-    Luminumbra::Rendering::PassGl::label_gl_object(GL_BUFFER, mesh->vbo, "mesh.vbo");
-    const auto vertexBytes = skinned ? count * sizeof(SkinnedVertex) : count * sizeof(Vertex);
-    glBufferData(GL_ARRAY_BUFFER,
-                 static_cast<GLsizeiptr>(vertexBytes),
-                 skinned ? static_cast<const void*>(payload.skinnedVertices.data())
-                         : static_cast<const void*>(payload.vertices.data()),
-                 GL_STATIC_DRAW);
-    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, mesh->ebo);
-    Luminumbra::Rendering::PassGl::label_gl_object(GL_BUFFER, mesh->ebo, "mesh.ebo");
-    glBufferData(GL_ELEMENT_ARRAY_BUFFER,
-                 static_cast<GLsizeiptr>(payload.indices.size() * sizeof(uint32_t)),
-                 payload.indices.data(),
-                 GL_STATIC_DRAW);
-    const auto stride = static_cast<GLsizei>(skinned ? sizeof(SkinnedVertex) : sizeof(Vertex));
-    glEnableVertexAttribArray(0);
-    glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, stride, (void*)offsetof(Vertex, pos));
-    glEnableVertexAttribArray(1);
-    glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, stride, (void*)offsetof(Vertex, norm));
-    glEnableVertexAttribArray(2);
-    glVertexAttribPointer(2, 2, GL_FLOAT, GL_FALSE, stride, (void*)offsetof(Vertex, uv));
-    if (skinned) {
-        glEnableVertexAttribArray(3);
-        glVertexAttribIPointer(
-            3, 4, GL_UNSIGNED_BYTE, stride, (void*)offsetof(SkinnedVertex, joints));
-        glEnableVertexAttribArray(4);
-        glVertexAttribPointer(
-            4, 4, GL_UNSIGNED_BYTE, GL_TRUE, stride, (void*)offsetof(SkinnedVertex, weights));
-    }
-    glBindVertexArray(0);
     if (skinned) {
         LUMINUMBRA_CORE_INFO("Loaded skinned mesh '{}' ({} verts, {} indices, {} joints)",
                              payload.resolvedPath,

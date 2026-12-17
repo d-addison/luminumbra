@@ -192,6 +192,24 @@ world::AuthorityBootDescriptor DescribeWorkload(const ServerWorldRunnerConfig& c
     return boot;
 }
 
+// A body-step participant owns its avatar's motion: read the settled position and
+// velocity from the body, never from the frozen character. Empty roster: no-op.
+void SyncBodyParticipants(const world::GameSession& session,
+                          std::vector<World::PlayerAvatar>& avatars) {
+    if (!session.BodyParticipationActive()) {
+        return;
+    }
+    for (const auto& participant : session.BodyParticipants()) {
+        if (participant.slot >= avatars.size()) {
+            continue;
+        }
+        if (const auto motion = session.BodyParticipantMotion(participant.key)) {
+            avatars[participant.slot].position = motion->position;
+            avatars[participant.slot].velocity = motion->velocity;
+        }
+    }
+}
+
 } // namespace
 
 world::AuthorityBootDescriptor
@@ -263,9 +281,8 @@ bool ServerWorldRunner::Boot() {
     // optional worker-count override (LUMINUMBRA_JOB_WORKERS). The
     // streamed-chunk world_hash is INVARIANT to worker count (hashes are computed
     // after a full streaming quiesce), so this is a pure scheduling knob: the
-    // replay gates set it to 1 to minimize the headless server's known
-    // intermittent shutdown/streaming race (documented in ) without
-    // touching the hash. Unset => one worker per hardware thread (production).
+    // replay gates set it to 1 to keep their runs serial without touching the
+    // hash. Unset => one worker per hardware thread (production).
     if (const auto workers = Core::ReadEnvironment("LUMINUMBRA_JOB_WORKERS")) {
         m_jobSystem.startup(static_cast<std::size_t>(std::strtoul(workers->c_str(), nullptr, 10)));
     } else {
@@ -279,6 +296,19 @@ bool ServerWorldRunner::Boot() {
         m_jobSystem.shutdown();
         return false;
     }
+    // Every refusal from here on releases the partially built session before the
+    // worker pool, so a refused runner never exposes a half-built session or keeps
+    // workers alive; only a completed boot disarms it.
+    struct BootRollback {
+        ServerWorldRunner& runner;
+        bool armed = true;
+        ~BootRollback() {
+            if (armed) {
+                runner.m_session.reset();
+                runner.m_jobSystem.shutdown();
+            }
+        }
+    } boot_rollback{*this};
     m_session = std::make_unique<world::GameSession>(m_continuationOptions);
     if (m_continuationOptions.owner_continuation) {
         m_session->ConfigureOwnerContinuation(m_avatars,
@@ -649,6 +679,7 @@ bool ServerWorldRunner::Boot() {
             return false;
         }
     }
+    boot_rollback.armed = false;
     m_booted = true;
     return true;
 }
@@ -665,7 +696,8 @@ void ServerWorldRunner::SetAvatarMove(std::uint32_t player_id, float move_x, flo
                                       glm::vec2(move_x, move_z) * kWalkSpeedMs);
 }
 
-ServerTickReport ServerWorldRunner::RunFixedTicks(std::uint64_t tick_count) {
+ServerTickReport ServerWorldRunner::RunFixedTicks(std::uint64_t tick_count,
+                                                  std::optional<Vec3> station) {
     ServerTickReport report;
     if (!m_booted || !m_session) {
         report.region_fault = true;
@@ -813,6 +845,7 @@ ServerTickReport ServerWorldRunner::RunFixedTicks(std::uint64_t tick_count) {
                 m_avatars[i].position = physics_system->get_avatar_position(i);
                 m_avatars[i].velocity = physics_system->get_avatar_velocity(i);
             }
+            SyncBodyParticipants(*m_session, m_avatars);
         }
         budget.Record(BudgetStage::ServerPhysics,
                       budget_tick,
@@ -852,6 +885,9 @@ ServerTickReport ServerWorldRunner::RunFixedTicks(std::uint64_t tick_count) {
                 m_avatars[i].velocity = physics_system->get_avatar_velocity(i);
             }
         }
+        // The dispatch settled inside the tick, so the anchors and the entity hash
+        // see the published positions in both host modes.
+        SyncBodyParticipants(*m_session, m_avatars);
         report.frames_executed += 1;
         if (m_continuationOptions.owner_continuation) {
             ++m_ownerStreamTick;
@@ -885,7 +921,7 @@ ServerTickReport ServerWorldRunner::RunFixedTicks(std::uint64_t tick_count) {
         ServerStreamingBudget streaming_budget(budget);
         streaming_budget.MeasureUpdate([&] {
             if (m_avatars.empty()) {
-                Vec3 anchor = spawn_anchor;
+                Vec3 anchor = station.value_or(spawn_anchor);
                 if (m_config.water_smoke) {
                     // water-smoke walk: +X 2 m/tick from the wet anchor, so the run keeps
                     // streaming fresh columns THROUGH/along the wet body — first-time grid
@@ -1313,9 +1349,10 @@ std::size_t ServerWorldRunner::CreatureCount() const {
         .size();
 }
 
-void ServerWorldRunner::Shutdown(world::WorldStateSaveReport* shutdown_save_report) {
+ServerShutdownResult
+ServerWorldRunner::Shutdown(world::WorldStateSaveReport* shutdown_save_report) {
     if (m_shutdown) {
-        return;
+        return m_shutdownResult;
     }
     m_shutdown = true;
 
@@ -1324,7 +1361,11 @@ void ServerWorldRunner::Shutdown(world::WorldStateSaveReport* shutdown_save_repo
         // Save on shutdown via WorldSaveService (incremental contract: a
         // never-edited world writes no chunk snapshot).
         world::WorldStateSaveReport save_report;
-        m_session->SaveWorldState(&save_report);
+        const bool owes_save = !m_session->GetWorldSaveDir().empty();
+        m_shutdownResult.save_failed = !m_session->SaveWorldState(&save_report) && owes_save;
+        if (const auto& fault = m_session->GetRegionSchedulerFault()) {
+            m_shutdownResult.fault_message = fault->message;
+        }
         if (shutdown_save_report) {
             *shutdown_save_report = save_report;
         }
@@ -1340,6 +1381,7 @@ void ServerWorldRunner::Shutdown(world::WorldStateSaveReport* shutdown_save_repo
         m_jobSystem.shutdown();
     }
     m_booted = false;
+    return m_shutdownResult;
 }
 
 } // namespace Luminumbra::Server

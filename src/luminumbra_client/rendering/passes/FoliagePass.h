@@ -1,12 +1,14 @@
 #pragma once
 
 #include "../AsyncReadbackRing.h"
-#include "../AttributedGl.h"
+#include "../BenchmarkGpuQueries.h"
 #include "../FoliageCountObservation.h"
 #include "../FoliageEvidence.h"
 #include "../FoliageGroundWork.h"
 #include "../FoliageSurfaceSlots.h"
 #include "../RenderContext.h"
+#include "../rhi/Compute.h"
+#include "../rhi/Program.h"
 #include "app/FrameAttribution.h"
 #include "app/RenderMeasurement.h"
 
@@ -28,14 +30,13 @@ class JobSystem;
 
 namespace Luminumbra::Rendering {
 
-struct GlBenchmarkTimestamps;
 // Borrowed query ids and issued flag belong to the pipeline's current ring slot.
 // The benchmark ring retains its own originating-frame bookkeeping.
 struct GpuPassTimer {
-    std::uint32_t begin_query = 0;
-    std::uint32_t end_query = 0;
+    Rhi::TimestampHandle begin_query;
+    Rhi::TimestampHandle end_query;
     bool* issued = nullptr;
-    Client::Measurement::GpuQueryRing<GlBenchmarkTimestamps>* benchmark = nullptr;
+    BenchmarkGpuQueries* benchmark = nullptr;
     std::size_t pass = 0;
 
     void begin() const;
@@ -266,10 +267,19 @@ public:
         return m_surface_scratch_allocations;
     }
     using CountObservation = FoliageCountObservation;
-    // Window-boundary diagnostic only. Reads the actual indirect draw count,
-    // never the play-mode capacity marker. May wait for GPU completion; callers
-    // must keep this outside the measured frame intervals.
-    CountObservation observe_counts() const;
+    // One snapshot per benchmark window. Capture the command before the
+    // next rebuild can replace it. Only publish a completed snapshot.
+    class CountReadback {
+    public:
+        std::optional<CountObservation> consume();
+
+    private:
+        friend class FoliagePass;
+        CountObservation m_counts{};
+        AsyncReadbackRing m_ring;
+        bool m_pending = false;
+    };
+    void observe_counts(CountReadback& snapshot) const;
     bool build_pending() const {
         return m_foliage_build_backlog;
     }
@@ -571,7 +581,7 @@ private:
     // m_blade_ssbo this session (execute then draws from it directly through
     // the command stored in m_count_ssbo).
     std::array<GpuPassTimer, 3> m_scatter_gpu_timers{};
-    void dispatch_scatter();
+    [[nodiscard]] bool dispatch_scatter();
     void collect_input_hash();
     void poll_vertex_evidence();
     void destroy_qualification();
@@ -593,28 +603,11 @@ private:
     std::unique_ptr<EvidenceQueries> m_evidence_queries;
     std::array<std::size_t, 2> m_phase_query_counts{};
     std::size_t m_last_draw_calls = 0;
-    AttributedGl::Program m_compute_prog{};
-    AttributedGl::Program m_prefix_prog{};
-    struct ScatterUniforms {
-        int chunk_count = -1;
-        int archetype_count = -1;
-        int total_weight = -1;
-        int max_candidates = -1;
-        int max_instances = -1;
-        int density_scale = -1;
-        int camera_xz = -1;
-        int fade_end_m = -1;
-        int wind_xz = -1;
-        int emit = -1;
-    } m_scatter_uniforms;
-    struct PrefixUniforms {
-        int group_count = -1;
-        int max_instances = -1;
-        int pass = -1;
-    } m_prefix_uniforms;
-    u32 m_group_counts_ssbo = 0;
-    u32 m_group_offsets_ssbo = 0;
-    u32 m_block_scan_ssbo = 0;
+    Rhi::Program m_compute_prog{};
+    Rhi::Program m_prefix_prog{};
+    Rhi::StorageBuffer m_group_counts_ssbo;
+    Rhi::StorageBuffer m_group_offsets_ssbo;
+    Rhi::StorageBuffer m_block_scan_ssbo;
     int m_uploaded_chunk_count = 0;
     static constexpr std::size_t kMaxGpuChunks = FoliageSurfaceSlots::kCapacity;
     // Rebuild scratch retains its high-water capacity. GPU input scratch is
@@ -658,11 +651,11 @@ private:
     bool m_palette_dirty = true;
     bool m_palette_uploaded = false;
     std::size_t m_group_storage_bytes = 0;
-    u32 m_chunk_ssbo = 0;
-    u32 m_surf_ssbo = 0;
-    u32 m_blade_ssbo = 0;
-    u32 m_count_ssbo = 0;
-    u32 m_arch_ssbo = 0;
+    Rhi::StorageBuffer m_chunk_ssbo;
+    Rhi::StorageBuffer m_surf_ssbo;
+    Rhi::StorageBuffer m_blade_ssbo;
+    Rhi::StorageBuffer m_count_ssbo;
+    Rhi::StorageBuffer m_arch_ssbo;
     bool m_gpu_scatter = false;
     bool m_gpu_active = false;
     bool m_readback_enabled = true; // gate needs CPU readback; play/benchmark disable it

@@ -1,8 +1,10 @@
 #include "PhysicsSystem.h"
 #include "../../../include/luminumbra/core/Types.h"
+#include "../body/CollisionView.h"
 #include "../world/Chunk.h"
 #include "../world/GameSession.h"
 #include "../world/PlayerAvatar.h"
+#include "PhysicsSweepGather.h"
 #include "SHIELD_WorldSystem.h"
 #include "world/TerrainCollision.h"
 
@@ -70,7 +72,7 @@ constexpr std::uint32_t kFrozenBodyOwner = 1;
 constexpr std::uint32_t kSphereOwner = 3;
 constexpr std::uint32_t kMaxOwnerContacts = 256;
 constexpr std::uint32_t kMaxOwnerPairs = 64;
-constexpr std::uint32_t kPhysicsCapacity = 10240;
+constexpr std::uint32_t kPhysicsCapacity = PhysicsSystem::kPhysicsCapacity;
 struct OwnerStateRefusal {};
 
 class OwnerNativeStream final : public JPH::StateRecorder {
@@ -1066,6 +1068,14 @@ private:
     bool m_owned = false;
 };
 
+void JoltRuntimeLeaseDeleter::operator()(JoltRuntimeLease* lease) const noexcept {
+    delete lease;
+}
+
+JoltRuntimeLeaseHandle acquire_jolt_runtime_lease() {
+    return JoltRuntimeLeaseHandle(new JoltRuntimeLease());
+}
+
 namespace {
 struct PendingPhysicsResources {
     // Reverse destruction joins/releases jobs before their dependencies and
@@ -1224,6 +1234,7 @@ void PhysicsSystem::set_world_system(const SHIELD_WorldSystem* world_system) {
 }
 
 void PhysicsSystem::clear_simulation_collisions() {
+    invalidate_collision_view();
     if (!m_simulation_collisions) {
         return;
     }
@@ -1327,6 +1338,356 @@ bool PhysicsSystem::can_admit_simulation_owner(const glm::vec3& position,
         }
     }
     return true;
+}
+
+// --- Body collision view ----------------------------------------------
+static_assert(body::kViewOwnerBudget == PhysicsSystem::kSimulationOwnerBudget);
+static_assert(body::kViewColumnBudget == PhysicsSystem::kSimulationColliderBudget);
+static_assert(body::kColumnCells == CHUNK_SIZE_X && body::kColumnCells == CHUNK_SIZE_Z);
+static_assert(body::kColumnSamples == (CHUNK_SIZE_X + 1) * (CHUNK_SIZE_Z + 1));
+
+// Heap-held: the prepared view is about 150 KB. The solid registry holds engine
+// values only. Nothing here owns or registers a Jolt body, so enabling the view
+// leaves the allocator history, the saves and the rules revision untouched.
+struct PhysicsSystem::BodyViewState {
+    body::PreparedCollisionView view;
+    std::array<body::SolidDescriptor, body::kViewSolidBudget> registry{};
+    std::size_t registry_count = 0;
+    std::uint64_t next_generation = 1;
+    body::ViewTotals totals{};
+};
+
+namespace {
+body::CollisionLease LeaseOf(const body::PreparedCollisionView& view) {
+    return {view.generation, view.tick, view.edit_revision, view.owner_set_id};
+}
+
+bool FiniteVec(const glm::vec3& value) {
+    return std::isfinite(value.x) && std::isfinite(value.y) && std::isfinite(value.z);
+}
+} // namespace
+
+void PhysicsSystem::invalidate_collision_view() {
+    if (m_body_view) {
+        m_body_view->view.valid = false;
+        m_body_view->view.frozen = false;
+    }
+}
+
+body::PrepareOutcome
+PhysicsSystem::prepare_collision_view(std::span<const body::OwnerRequest> owners,
+                                      std::span<const body::OwnerGroupSpan> groups,
+                                      std::uint64_t tick) try {
+    if (!m_body_view) {
+        m_body_view = std::make_unique<BodyViewState>();
+    }
+    auto& state = *m_body_view;
+    auto& view = state.view;
+    // A global refusal publishes nothing and invalidates the old lease. It spends
+    // no tick, no random draw and no hash: only the refusal counter moves.
+    const auto refuse = [&](body::Refusal reason) {
+        view.valid = false;
+        view.frozen = false;
+        ++state.totals.refusals;
+        return body::PrepareOutcome{reason, {}};
+    };
+    if (!m_body_interface) {
+        return refuse(body::Refusal::NoCollisionContract);
+    }
+    if (!m_world_system) {
+        return refuse(body::Refusal::MissingProvider);
+    }
+    if (owners.size() > body::kViewOwnerBudget) {
+        return refuse(body::Refusal::OwnerBudget);
+    }
+    for (std::size_t i = 0; i < owners.size(); ++i) {
+        if (!SimulationHorizon::valid(owners[i].anchor)) {
+            return refuse(body::Refusal::InvalidOwner);
+        }
+        for (std::size_t j = 0; j < i; ++j) {
+            if (owners[j].token == owners[i].token) {
+                return refuse(body::Refusal::DuplicateOwner);
+            }
+        }
+    }
+    std::array<std::uint8_t, body::kViewOwnerBudget> group_len{};
+    if (!body::LayoutGroups(owners.size(), groups, group_len)) {
+        return refuse(body::Refusal::BadGroups);
+    }
+    const auto owner_set_id = body::OwnerSetId(owners, groups);
+    const auto edit_revision = m_world_system->collision_edit_revision();
+    if (view.valid && view.tick == tick && view.edit_revision == edit_revision) {
+        if (view.owner_set_id == owner_set_id) {
+            ++state.totals.reuses;
+            return {body::Refusal::None, LeaseOf(view)};
+        }
+        // The view of a prepared tick is frozen: a different owner set cannot
+        // silently replace it.
+        return refuse(body::Refusal::OwnerSetChanged);
+    }
+    view.valid = false;
+    view.frozen = false;
+
+    // Whole groups, in request order, against the shared 128-column horizon. A
+    // group that does not fit waits intact; later groups may still fit.
+    SimulationHorizon horizon;
+    std::array<bool, body::kViewOwnerBudget> admitted{};
+    for (std::size_t first = 0; first < owners.size();) {
+        const std::size_t length = std::max<std::size_t>(group_len[first], 1);
+        const SimulationHorizon snapshot = horizon;
+        bool fits = true;
+        for (std::size_t i = first; i < first + length && fits; ++i) {
+            fits = horizon.add(owners[i].anchor);
+        }
+        if (!fits) {
+            horizon = snapshot;
+        }
+        for (std::size_t i = first; i < first + length; ++i) {
+            admitted[i] = fits;
+        }
+        first += length;
+    }
+
+    // Sample straight into the view: any failure below invalidates it anyway.
+    view.column_count = 0;
+    std::uint32_t samples = 0;
+    for (std::size_t i = 0; i < horizon.count; ++i) {
+        auto& column = view.columns[i];
+        column.id = horizon.columns[i];
+        const auto coords = Chunk::decode_id(column.id);
+        column.x = coords.x;
+        column.z = coords.z;
+        ++samples;
+        if (!m_world_system->sample_simulation_collision(coords.x, coords.z, column.heights)) {
+            ++state.totals.refusals;
+            return {body::Refusal::SamplingFailed, {}};
+        }
+    }
+    view.column_count = horizon.count;
+
+    if (simulation_collisions_enabled()) {
+        // Regional hosts also publish the horizon as private terrain bodies. Force
+        // a rebuild: the legacy same-tick shortcut knows nothing about owner sets.
+        if (m_simulation_collisions) {
+            m_simulation_collisions->ready = false;
+        }
+        std::array<Vec3, body::kViewOwnerBudget> anchors{};
+        std::size_t anchor_count = 0;
+        for (std::size_t i = 0; i < owners.size(); ++i) {
+            if (admitted[i]) {
+                anchors[anchor_count++] = owners[i].anchor;
+            }
+        }
+        if (!prepare_simulation_collisions_impl(
+                std::span<const Vec3>(anchors.data(), anchor_count), tick, false)) {
+            view.column_count = 0;
+            ++state.totals.refusals;
+            return {body::Refusal::BodyPoolRefused, {}};
+        }
+    }
+
+    view.owner_count = owners.size();
+    std::uint32_t covered = 0;
+    for (std::size_t i = 0; i < owners.size(); ++i) {
+        auto& coverage = view.owners[i];
+        coverage.token = owners[i].token;
+        coverage.anchor = owners[i].anchor;
+        coverage.state = admitted[i] ? body::OwnerState::Covered : body::OwnerState::Waiting;
+        coverage.blocked_edges = 0;
+        std::size_t leader = i;
+        while (leader > 0 && group_len[leader] == 0) {
+            --leader;
+        }
+        coverage.group_first = static_cast<std::uint32_t>(leader);
+        coverage.group_count =
+            static_cast<std::uint32_t>(std::max<std::size_t>(group_len[leader], 1));
+        if (admitted[i]) {
+            ++covered;
+            continue;
+        }
+        const auto cx =
+            static_cast<i32>(std::floor(static_cast<double>(owners[i].anchor.x) / CHUNK_SIZE_X));
+        const auto cz =
+            static_cast<i32>(std::floor(static_cast<double>(owners[i].anchor.z) / CHUNK_SIZE_Z));
+        const auto end = horizon.columns.begin() + static_cast<std::ptrdiff_t>(horizon.count);
+        for (int dz = -1; dz <= 1; ++dz) {
+            for (int dx = -1; dx <= 1; ++dx) {
+                if (std::binary_search(horizon.columns.begin(),
+                                       end,
+                                       Chunk::calculate_id(IVec3(cx + dx, 0, cz + dz)))) {
+                    continue;
+                }
+                if (dx < 0) {
+                    coverage.blocked_edges |= body::kEdgeMinX;
+                }
+                if (dx > 0) {
+                    coverage.blocked_edges |= body::kEdgeMaxX;
+                }
+                if (dz < 0) {
+                    coverage.blocked_edges |= body::kEdgeMinZ;
+                }
+                if (dz > 0) {
+                    coverage.blocked_edges |= body::kEdgeMaxZ;
+                }
+            }
+        }
+        if (coverage.blocked_edges == 0) {
+            // Its own ring is present: a group member holds it back, so no
+            // single side can be named and every side stays blocked.
+            coverage.blocked_edges =
+                body::kEdgeMinX | body::kEdgeMaxX | body::kEdgeMinZ | body::kEdgeMaxZ;
+        }
+    }
+    view.counters = {static_cast<std::uint32_t>(owners.size()),
+                     covered,
+                     static_cast<std::uint32_t>(owners.size()) - covered,
+                     static_cast<std::uint32_t>(horizon.count),
+                     samples};
+    view.generation = state.next_generation++;
+    view.tick = tick;
+    view.edit_revision = edit_revision;
+    view.owner_set_id = owner_set_id;
+    view.content_hash = body::HashColumns(
+        std::span<const body::ViewColumn>(view.columns.data(), view.column_count));
+    view.solid_count = 0;
+    view.solid_tick = 0;
+    view.frozen = false;
+    view.valid = true;
+    ++state.totals.prepares;
+    state.totals.peak_columns =
+        std::max(state.totals.peak_columns, static_cast<std::uint32_t>(horizon.count));
+    state.totals.peak_owners =
+        std::max(state.totals.peak_owners, static_cast<std::uint32_t>(owners.size()));
+    return {body::Refusal::None, LeaseOf(view)};
+} catch (const std::exception&) {
+    // Allocation or provider exceptions are a refusal, never a half-built view.
+    if (m_body_view) {
+        m_body_view->view.valid = false;
+        m_body_view->view.frozen = false;
+        ++m_body_view->totals.refusals;
+    }
+    return {body::Refusal::SamplingFailed, {}};
+}
+
+bool PhysicsSystem::collision_lease_valid(const body::CollisionLease& lease) const {
+    return m_body_view && m_world_system && m_body_view->view.valid && lease.named() &&
+           lease == LeaseOf(m_body_view->view) &&
+           m_world_system->collision_edit_revision() == m_body_view->view.edit_revision;
+}
+
+const body::PreparedCollisionView*
+PhysicsSystem::collision_view(const body::CollisionLease& lease) const {
+    return collision_lease_valid(lease) ? &m_body_view->view : nullptr;
+}
+
+body::Refusal PhysicsSystem::freeze_collision_view(const body::CollisionLease& lease) {
+    if (!collision_lease_valid(lease)) {
+        return body::Refusal::Stale;
+    }
+    auto& state = *m_body_view;
+    auto& view = state.view;
+    if (view.frozen) {
+        return body::Refusal::None; // once per generation: later motion waits
+    }
+    view.solid_count = state.registry_count;
+    for (std::size_t i = 0; i < state.registry_count; ++i) {
+        view.solids[i] = state.registry[i];
+    }
+    view.solid_tick = view.tick;
+    view.frozen = true;
+    return body::Refusal::None;
+}
+
+body::SweepFault gather_sweep_candidates(const PhysicsSystem& physics,
+                                         const body::CollisionLease& lease,
+                                         const body::GatherBox& box,
+                                         body::CandidateSet& out,
+                                         body::WorkBudget& budget) {
+    out.fault = body::SweepFault::None;
+    out.count = 0;
+    const auto* view = physics.collision_view(lease);
+    if (!view || !view->frozen) {
+        out.fault = body::SweepFault::UnknownGeometry;
+        return out.fault;
+    }
+    return body::GatherCandidates(*view, box, out, budget);
+}
+
+bool PhysicsSystem::register_collision_solid(const body::SolidDescriptor& solid) {
+    if (!FiniteVec(solid.center) || !FiniteVec(solid.half_extents) || !FiniteVec(solid.velocity) ||
+        !std::isfinite(solid.yaw) || !std::isfinite(solid.yaw_rate) ||
+        solid.half_extents.x <= 0.0f || solid.half_extents.y <= 0.0f ||
+        solid.half_extents.z <= 0.0f) {
+        return false;
+    }
+    if (!m_body_view) {
+        m_body_view = std::make_unique<BodyViewState>();
+    }
+    auto& state = *m_body_view;
+    const auto begin = state.registry.begin();
+    const auto end = begin + static_cast<std::ptrdiff_t>(state.registry_count);
+    const auto found = std::lower_bound(
+        begin, end, solid.key, [](const body::SolidDescriptor& left, const body::SolidKey& key) {
+            return left.key < key;
+        });
+    if (found != end && found->key == solid.key) {
+        *found = solid; // the same key replaces, so duplicates collapse
+        return true;
+    }
+    if (state.registry_count >= body::kViewSolidBudget) {
+        return false;
+    }
+    std::move_backward(found, end, end + 1);
+    *found = solid;
+    ++state.registry_count;
+    return true;
+}
+
+bool PhysicsSystem::move_collision_solid(const body::SolidKey& key,
+                                         const glm::vec3& center,
+                                         float yaw,
+                                         const glm::vec3& velocity,
+                                         float yaw_rate) {
+    if (!m_body_view || !FiniteVec(center) || !FiniteVec(velocity) || !std::isfinite(yaw) ||
+        !std::isfinite(yaw_rate)) {
+        return false;
+    }
+    auto& state = *m_body_view;
+    for (std::size_t i = 0; i < state.registry_count; ++i) {
+        if (state.registry[i].key == key) {
+            state.registry[i].center = center;
+            state.registry[i].yaw = yaw;
+            state.registry[i].velocity = velocity;
+            state.registry[i].yaw_rate = yaw_rate;
+            return true;
+        }
+    }
+    return false;
+}
+
+void PhysicsSystem::remove_collision_solid(const body::SolidKey& key) {
+    if (!m_body_view) {
+        return;
+    }
+    auto& state = *m_body_view;
+    for (std::size_t i = 0; i < state.registry_count; ++i) {
+        if (state.registry[i].key == key) {
+            std::move(state.registry.begin() + static_cast<std::ptrdiff_t>(i) + 1,
+                      state.registry.begin() + static_cast<std::ptrdiff_t>(state.registry_count),
+                      state.registry.begin() + static_cast<std::ptrdiff_t>(i));
+            --state.registry_count;
+            return;
+        }
+    }
+}
+
+std::size_t PhysicsSystem::collision_solid_count() const {
+    return m_body_view ? m_body_view->registry_count : 0;
+}
+
+const body::ViewTotals& PhysicsSystem::collision_view_totals() const {
+    static const body::ViewTotals kEmpty{};
+    return m_body_view ? m_body_view->totals : kEmpty;
 }
 
 bool PhysicsSystem::prepare_simulation_collisions(std::span<const Vec3> anchors,
@@ -1543,6 +1904,7 @@ bool PhysicsSystem::capture_simulation_terrain(SimulationTerrainState& output) c
 }
 
 bool PhysicsSystem::restore_simulation_terrain(const SimulationTerrainState& input) {
+    invalidate_collision_view();
     if (!m_body_interface || m_simulation_collisions ||
         input.bodies.size() > kSimulationColliderBudget ||
         input.columns.size() > input.bodies.size()) {
@@ -1618,6 +1980,11 @@ PhysicsSystem::~PhysicsSystem() {
 }
 
 void PhysicsSystem::startup() {
+    const auto hardware_threads = std::thread::hardware_concurrency();
+    startup_with_workers(hardware_threads > 1 ? hardware_threads - 1 : 1);
+}
+
+void PhysicsSystem::startup_with_workers(unsigned workers) {
     if (m_started) {
         LUMINUMBRA_CORE_WARN("PhysicsSystem startup requested while already running.");
         return;
@@ -1638,10 +2005,8 @@ void PhysicsSystem::startup() {
                           broad_phase_layer_interface,
                           object_vs_broadphase_layer_filter,
                           object_vs_object_layer_filter);
-    const uint hardware_threads = std::thread::hardware_concurrency();
-    const uint num_worker_threads = hardware_threads > 1 ? hardware_threads - 1 : 1;
-    pending.jobs = std::make_unique<JobSystemThreadPool>(
-        cMaxPhysicsJobs, cMaxPhysicsBarriers, num_worker_threads);
+    pending.jobs =
+        std::make_unique<JobSystemThreadPool>(cMaxPhysicsJobs, cMaxPhysicsBarriers, workers);
     auto* const body_interface = &pending.physics->GetBodyInterface();
     LUMINUMBRA_CORE_INFO("Jolt Physics System Initialized.");
 
@@ -1689,6 +2054,11 @@ void PhysicsSystem::shutdown() {
     m_started = false;
 }
 
+bool PhysicsSystem::step_solver(float delta_time) {
+    return m_jolt_system->Update(delta_time, 1, m_temp_allocator.get(), m_jolt_job_system.get()) ==
+           JPH::EPhysicsUpdateError::None;
+}
+
 void PhysicsSystem::update(float delta_time) {
     m_work_items = {};
     if (!m_jolt_system) {
@@ -1727,7 +2097,7 @@ void PhysicsSystem::update(float delta_time) {
             }
         }
     }
-    m_jolt_system->Update(delta_time, 1, m_temp_allocator.get(), m_jolt_job_system.get());
+    static_cast<void>(step_solver(delta_time));
 
     // Process batched physics queries each frame
     m_batched_queries.ProcessBatch(this);
@@ -2398,6 +2768,7 @@ bool PhysicsSystem::capture_player_owner(World::PhysicsOwnerState& output) const
 }
 
 bool PhysicsSystem::restore_player_owner(const World::PhysicsOwnerState& state) {
+    invalidate_collision_view();
     OwnerRecipe recipe;
     if (!m_jolt_system || m_player_character || !ParseController(state, recipe) ||
         recipe.kind != 2u ||
@@ -2450,6 +2821,7 @@ bool PhysicsSystem::restore_avatar_owner(
     const World::PhysicsOwnerState& state,
     std::size_t& index,
     std::span<const World::PhysicsOwnerState> remaining_frozen) {
+    invalidate_collision_view();
     OwnerRecipe recipe;
     if (!m_jolt_system || m_avatars.size() >= kMaxRestoredAvatars ||
         !ParseController(state, recipe) || recipe.kind != 1u ||
@@ -2773,6 +3145,7 @@ bool PhysicsSystem::capture_body_owners(BodySetState& output) const {
 }
 
 bool PhysicsSystem::restore_body_owners(const BodySetState& state, std::span<JPH::BodyID> bodies) {
+    invalidate_collision_view();
     const auto& states = state.owners;
     if (!m_jolt_system || m_avatars.size() > kMaxRestoredAvatars ||
         states.size() > kMaxRestoredBodies || bodies.size() != states.size() ||

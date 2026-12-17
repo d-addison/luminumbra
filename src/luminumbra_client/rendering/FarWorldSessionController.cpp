@@ -12,6 +12,28 @@ using namespace World;
 using Producer = FarWorldAuthorityProducer;
 using Plan = FarWorldCapturePlan;
 namespace {
+const char* SourceReasonName(Producer::CaptureReason reason) {
+    using Reason = Producer::CaptureReason;
+    switch (reason) {
+        case Reason::None:
+            return "none";
+        case Reason::Request:
+            return "capture_request";
+        case Reason::SavedSource:
+            return "saved_source";
+        case Reason::Terrain:
+            return "terrain";
+        case Reason::Water:
+            return "water";
+        case Reason::Membership:
+            return "membership";
+        case Reason::AllDirty:
+            return "all_dirty";
+        case Reason::Overflow:
+            return "overflow";
+    }
+    return "unknown";
+}
 bool Finite(std::uint64_t value) {
     return value != 0 && value != std::numeric_limits<std::uint64_t>::max();
 }
@@ -48,15 +70,16 @@ bool FarWorldSessionQualificationLimits::Complete() const noexcept {
     if (!rendering.Complete() || !tiles || tiles > Producer::kSlots || !source.index_records ||
         source.index_records > Producer::kMaxIndexRecords || source.memory || !capture.clock.now ||
         !capture.deadline_frames || !refresh_frames || !sampling.max_regions || sampling.work ||
-        sampling.deadline.now || !Finite(source.copy_bytes) || !Finite(source.query_columns) ||
-        source.copy_bytes > rendering.budgets.bytes.back() || !Finite(capture.clock.max_ticks) ||
-        !Finite(refresh_ticks) || !Finite(ticks_per_second) || !Finite(planning_operations) ||
-        !Finite(admission_operations) || !Finite(operations_per_pump) ||
+        sampling.frame_slice || sampling.deadline.now || !Finite(source.copy_bytes) ||
+        !Finite(source.query_columns) || source.copy_bytes > rendering.budgets.bytes.back() ||
+        !Finite(capture.clock.max_ticks) || !Finite(refresh_ticks) || !Finite(ticks_per_second) ||
+        !Finite(planning_operations) || !Finite(admission_operations) ||
+        !Finite(operations_per_pump) ||
         (warmup_operations_per_pump && !Finite(warmup_operations_per_pump)) ||
-        !Finite(sampling.max_bytes) || !Finite(sampling.max_height_samples) ||
-        !Finite(sampling.max_density_samples) || !Finite(sampling.max_water_samples) ||
-        !Finite(transaction_samples.height) || !Finite(transaction_samples.density) ||
-        !Finite(transaction_samples.water))
+        (live_ticks_per_pump && !Finite(live_ticks_per_pump)) || !Finite(sampling.max_bytes) ||
+        !Finite(sampling.max_height_samples) || !Finite(sampling.max_density_samples) ||
+        !Finite(sampling.max_water_samples) || !Finite(transaction_samples.height) ||
+        !Finite(transaction_samples.density) || !Finite(transaction_samples.water))
         return false;
     for (const auto value : {read.members,
                              read.records,
@@ -83,8 +106,10 @@ struct FarWorldSessionController::Impl {
     std::shared_ptr<Producer> producer;
     std::shared_ptr<const Systems::SHIELD_WorldSystem> world;
     Plan plan;
+    std::shared_ptr<Producer::CoverageColumns> columns;
     std::optional<FarFrozenCaptureWork> sampling;
-    FarFrozenCaptureDeadline deadline;
+    FarFrozenCaptureDeadline deadline, frame_slice;
+    IoExecutor* io = nullptr;
     // Fixed 512-slot controls and transaction scratch, admitted with Impl before
     // allocation. No container grows with world size or publication count.
     struct Ledger {
@@ -96,7 +121,10 @@ struct FarWorldSessionController::Impl {
     std::array<FarSessionHandoffTile, Producer::kSlots> tiles{};
     std::array<FarTileKey, Producer::kSlots> successor{}, retained{};
     std::size_t history_count = 0, pending_count = 0, tile_count = 0, successor_count = 0;
-    bool queued = false;
+    bool wanted_requested = false;
+    Producer::CaptureReason source_reason = Producer::CaptureReason::None;
+    std::uint64_t source_frame = 0;
+    const char* reason = "initial";
     std::optional<std::uint64_t> frame;
     std::uint64_t start_frame = 0, epoch = 0, source_operations = 0;
     // Constant-size terminal measurement receipt. Source progress survives a
@@ -106,6 +134,14 @@ struct FarWorldSessionController::Impl {
     std::uint64_t start_ticks = 0, elapsed_ticks = 0;
     std::uint64_t source_frames = 0, preparation_frames = 0;
     bool receipt_pending = false;
+    bool SameWanted() const {
+        if (successor_count != tile_count)
+            return false;
+        for (std::size_t i = 0; i < tile_count; ++i)
+            if (successor[i] != tiles[i].wanted.identity.key)
+                return false;
+        return true;
+    }
     void Record(const FarWorldRefreshWork& work,
                 FarWorldRefusal refusal,
                 const Producer::FrozenResult& failure,
@@ -129,7 +165,7 @@ struct FarWorldSessionController::Impl {
             "compressed_bytes={} decoded_bytes={} source_ops={} planning_ops={} "
             "admission_ops={} height_samples={} density_samples={} water_samples={} "
             "source_frames={} preparation_frames={} elapsed_ticks={} refusal={} "
-            "source_error={} capture_error={} outcome={}",
+            "source_error={} capture_error={} outcome={} reason={} start_frame={}",
             measured_source.reads,
             measured_source.columns,
             measured_source.members,
@@ -147,7 +183,9 @@ struct FarWorldSessionController::Impl {
             FarWorldRefusalName(refusal),
             static_cast<int>(failure.source),
             static_cast<int>(failure.capture),
-            outcome);
+            outcome,
+            reason,
+            start_frame);
     }
 };
 FarWorldSessionController::FarWorldSessionController(FarWorldRenderer& renderer)
@@ -183,6 +221,7 @@ FarWorldSessionController::Configure(JobSystem& jobs,
     try {
         auto state = std::allocate_shared<Impl>(FarVolumePoolAllocator<Impl>(pool), pool);
         state->limits = limits;
+        state->io = &jobs.io_executor();
         state->policy = policy;
         state->epoch = epoch;
         impl_ = std::move(state);
@@ -238,7 +277,7 @@ bool FarWorldSessionController::Request(std::span<const FarTileKey> keys) {
     std::sort(impl_->successor.begin(), end);
     end = std::unique(impl_->successor.begin(), end);
     impl_->successor_count = static_cast<std::size_t>(end - impl_->successor.begin());
-    impl_->queued = true;
+    impl_->wanted_requested = true;
     return true;
 }
 void FarWorldSessionController::Refuse(FarWorldRefusal refusal,
@@ -252,6 +291,7 @@ void FarWorldSessionController::Refuse(FarWorldRefusal refusal,
                        renderer_.SessionMemoryPool(kFarTierCount) == pool_;
     if (bound)
         renderer_.CancelAdmission();
+    impl_->columns.reset();
     impl_->sampling.reset();
     failure_ = failure;
     phase_ = Phase::Refused;
@@ -290,7 +330,8 @@ void FarWorldSessionController::Begin() {
         Refuse(FarWorldProducerRefusal(failure), failure);
         return;
     }
-    state.queued = false;
+    state.wanted_requested = false;
+    state.source_reason = Producer::CaptureReason::None;
     phase_ = Phase::Source;
 }
 void FarWorldSessionController::PlanAdmission() {
@@ -371,6 +412,7 @@ void FarWorldSessionController::PlanAdmission() {
     auto sampling = state.limits.sampling;
     sampling.work = &transaction;
     sampling.deadline = state.deadline;
+    sampling.frame_slice = &state.frame_slice;
     const auto result = renderer_.StartSessionTarget(state.producer,
                                                      state.world,
                                                      {state.tiles.data(), state.tile_count},
@@ -383,8 +425,8 @@ void FarWorldSessionController::PlanAdmission() {
     }
     phase_ = Phase::Admission;
 }
-FarWorldSessionController::Phase FarWorldSessionController::Pump(std::uint64_t frame,
-                                                                 bool benchmark_warmup) {
+FarWorldSessionController::Phase FarWorldSessionController::Pump(
+    std::uint64_t frame, bool benchmark_warmup, const Producer::BeforeCopy& before_copy) {
     CheckOwner();
     if (!impl_ || !impl_->producer)
         return phase_;
@@ -398,12 +440,44 @@ FarWorldSessionController::Phase FarWorldSessionController::Pump(std::uint64_t f
                {Producer::Error::AuthorityUnavailable});
         return phase_;
     }
+    // Keep the hard transaction and source deadlines independent of this
+    // frame's yield point. All nested cursors share one rearmed slice.
+    state.frame_slice = {};
+    const auto duration = state.limits.live_ticks_per_pump;
+    if (!benchmark_warmup && duration) {
+        const auto& clock = state.limits.capture.clock;
+        const auto now = clock.now(clock.context);
+        const auto room = std::numeric_limits<std::uint64_t>::max() - now;
+        state.frame_slice = {clock.now, clock.context, now + std::min(duration, room)};
+    }
     // Dirty publication queues at most the last wanted set. It does not pump,
     // tick, replace source images or disturb either active sampling cursor.
-    state.queued = state.queued || state.producer->needs_capture_boundary();
+    if (state.source_reason == Producer::CaptureReason::None) {
+        state.source_reason = state.producer->capture_boundary_reason();
+        if (state.source_reason != Producer::CaptureReason::None)
+            state.source_frame = frame;
+    }
     if (phase_ == Phase::Idle || phase_ == Phase::Complete || phase_ == Phase::Refused) {
-        if (!state.queued)
+        // The camera may have returned to the serving set while the build ran.
+        // Drop only that request. An edit at the same keys still needs capture.
+        if (phase_ == Phase::Complete && state.wanted_requested && state.SameWanted())
+            state.wanted_requested = false;
+        const bool source_changed = state.source_reason != Producer::CaptureReason::None;
+        if (!state.wanted_requested && !source_changed)
             return phase_;
+        state.reason = source_changed             ? SourceReasonName(state.source_reason)
+                       : phase_ == Phase::Idle    ? "initial"
+                       : phase_ == Phase::Refused ? "retry"
+                                                  : "wanted_set";
+        LUMINUMBRA_CORE_INFO("Far ladder refresh request: reason={} source_frame={} start_frame={} "
+                             "warmup={} wanted_changed={} tiles={} world_epoch={}",
+                             state.reason,
+                             source_changed ? state.source_frame : 0,
+                             frame,
+                             benchmark_warmup,
+                             state.wanted_requested,
+                             state.successor_count,
+                             state.epoch);
         RetireIdleHistory();
         Begin();
     }
@@ -428,7 +502,7 @@ FarWorldSessionController::Phase FarWorldSessionController::Pump(std::uint64_t f
         }
     }
     // Only frozen sampling and admission may use the warmup slice. Preserve
-    // the synchronous source read bound, aggregate work caps and deadlines.
+    // the source read bound, aggregate work caps and deadlines.
     const auto slice = benchmark_warmup && state.limits.warmup_operations_per_pump
                            ? state.limits.warmup_operations_per_pump
                            : state.limits.operations_per_pump;
@@ -440,7 +514,7 @@ FarWorldSessionController::Phase FarWorldSessionController::Pump(std::uint64_t f
         const auto before = clock.now(clock.context);
         const auto copied = state.producer->counters().copied_bytes;
         // Source assembly shares the aggregate admission allowance. Each
-        // synchronous read remains independently bounded by the injected read
+        // saved read remains independently bounded by the injected read
         // limits; evidence/record merging is resumable one entry per unit.
         const auto remaining = state.limits.admission_operations - state.source_operations;
         if (!remaining) {
@@ -449,7 +523,10 @@ FarWorldSessionController::Phase FarWorldSessionController::Pump(std::uint64_t f
             return phase_;
         }
         state.source_operations +=
-            state.producer->pump_capture(std::min(remaining, state.limits.operations_per_pump));
+            state.producer->pump_capture(std::min(remaining, state.limits.operations_per_pump),
+                                         state.frame_slice.now ? state.io : nullptr,
+                                         state.frame_slice,
+                                         before_copy);
         const auto after = clock.now(clock.context);
         work_.source_copied_bytes += state.producer->counters().copied_bytes - copied;
         const auto progress = state.producer->capture_progress();
@@ -482,6 +559,9 @@ FarWorldSessionController::Phase FarWorldSessionController::Pump(std::uint64_t f
         auto sampling = state.limits.sampling;
         sampling.work = &*state.sampling;
         sampling.deadline = state.deadline;
+        sampling.frame_slice = &state.frame_slice;
+        if (!state.history_count)
+            state.columns = state.producer->retain_coverage_columns(state.world);
         const auto started = state.plan.Start(
             state.producer,
             state.world,
@@ -522,6 +602,7 @@ FarWorldSessionController::Phase FarWorldSessionController::Pump(std::uint64_t f
         if (result.status == FarHandoffAdmissionStatus::Complete) {
             state.history = state.pending_history;
             state.history_count = state.pending_count;
+            state.columns.reset();
             state.plan.Reset();
             phase_ = Phase::Waiting;
             refusal_ = FarWorldRefusal::None;
@@ -536,6 +617,18 @@ FarWorldSessionController::Phase FarWorldSessionController::Pump(std::uint64_t f
         const auto* diagnostic = renderer_.SessionDiagnostic();
         if (diagnostic && FarWorldHandoffTargetReady(*diagnostic))
             phase_ = Phase::Complete;
+        else if (diagnostic && diagnostic->captured && diagnostic->complete) {
+            // A transient rejection remains Wanted until its isolated retry.
+            // A terminal refusal cannot make progress on this publication.
+            for (std::size_t i = 0; i < diagnostic->tile_count; ++i) {
+                const auto& tile = diagnostic->tiles[i].observation;
+                if (tile.target &&
+                    tile.target_eligibility == FarVolumeEligibility::RequestRejected) {
+                    Refuse(FarWorldRefusal::AdmissionFailed);
+                    return phase_;
+                }
+            }
+        }
     }
     if (phase_ != Phase::Refused && state.deadline.expired()) {
         Refuse(FarWorldRefusal::AdmissionFailed, {Producer::Error::DeadlineExceeded});
@@ -543,7 +636,7 @@ FarWorldSessionController::Phase FarWorldSessionController::Pump(std::uint64_t f
     }
     if (phase_ == Phase::Complete)
         state.Record(work_, FarWorldRefusal::None, {});
-    // This constant-size projection includes synchronous read/copy elapsed cost.
+    // Source time covers owner work only. The transaction clock includes I/O waits.
     renderer_.SetSessionRefresh(refusal_, failure_, work_);
     return phase_;
 }

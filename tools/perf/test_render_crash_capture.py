@@ -17,6 +17,7 @@ import unittest
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import render_crash_bundle as bundle
 import render_crash_capture as capture
 import render_runner_process as runner
 sys.path.append(str(Path(__file__).resolve().parents[2] / "tools" / "ci"))
@@ -26,9 +27,11 @@ parser = argparse.ArgumentParser(add_help=False)
 parser.add_argument('--runner', type=Path, default=Path(__file__).with_name('test_render_runner.py'))
 parser.add_argument('--native-windows-smoke', action='store_true')
 parser.add_argument('--smoke-artifacts', type=Path)
+parser.add_argument('--crash-helper', type=Path)
 options, remaining = parser.parse_known_args()
-if options.native_windows_smoke and (os.name != 'nt' or options.smoke_artifacts is None):
-    parser.error('native Windows smoke requires Windows and --smoke-artifacts')
+if options.native_windows_smoke and (
+        os.name != 'nt' or options.smoke_artifacts is None or options.crash_helper is None):
+    parser.error('native Windows smoke requires Windows, --crash-helper and --smoke-artifacts')
 spec = importlib.util.spec_from_file_location('device_runner', options.runner)
 device = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(device)
@@ -58,25 +61,59 @@ def event(kind, *, code=0, first=0):
     return result
 
 
-def dump_bytes(code=CRASH, tid=17):
-    # An AMD64 minidump with one thread stack/context, one module and exception.
+def pdb_bytes(guid=bytes(range(16)), age=2):
+    # MSF superblock, block map, stream directory and PDB info stream.
+    data = bytearray(512 * 4)
+    struct.pack_into('<32s6I', data, 0, b'Microsoft C/C++ MSF 7.00\r\n\x1aDS\0\0\0',
+                     512, 0, 4, 16, 0, 1)
+    struct.pack_into('<I', data, 512, 2)
+    struct.pack_into('<4I', data, 1024, 2, 0, 28, 3)
+    struct.pack_into('<I16s', data, 1536 + 8, age, guid)
+    return data
+
+
+def pe_image(stamp=1, dwarf=False):
+    data = bytearray(512)
+    data[:2] = b'MZ'
+    struct.pack_into('<I', data, 60, 64)
+    struct.pack_into('<4sHHIIIH', data, 64, b'PE\0\0', 0x8664, 2, stamp, 320, 0, 112)
+    struct.pack_into('<H54xI', data, 88, 0x20b, 4096)
+    if dwarf:
+        for offset, name in ((200, b'/4'), (240, b'/16')):
+            struct.pack_into('<8s8xII', data, offset, name, 32, offset + 220)
+        struct.pack_into('<I24s', data, 320, 28, b'.debug_info\0.debug_line\0')
+    return data
+
+
+def dump_bytes(code=CRASH, tid=17, dll='libgallium_wgl.dll', versioned=True):
+    # AMD64 minidump with one thread, two loaded modules and an exception.
     threads_offset = 32 + 3 * 12
     modules_offset = threads_offset + 52
-    exception_offset = modules_offset + 112
+    exception_offset = modules_offset + 4 + 2 * 108
     context_offset = exception_offset + 168
     stack_offset = context_offset + 1232
-    header = struct.pack('<8I', 0x504d444d, 0xa793, 3, 32, 0, 0, 0, 0)
-    directory = b''.join(struct.pack('<3I', *row) for row in (
-        (3, 52, threads_offset), (4, 112, modules_offset), (6, 168, exception_offset)))
-    thread = bytearray(48)
-    struct.pack_into('<I', thread, 0, tid)
-    struct.pack_into('<4I', thread, 32, 8, stack_offset, 1232, context_offset)
-    exception = bytearray(168)
-    struct.pack_into('<I', exception, 0, tid)
-    struct.pack_into('<I', exception, 8, code)
-    struct.pack_into('<2I', exception, 160, 1232, context_offset)
-    return (header + directory + struct.pack('<I', 1) + thread
-            + struct.pack('<I', 1) + bytes(108) + exception + bytes(1232) + b'stack123')
+    data = bytearray(stack_offset) + b'stack123'
+    struct.pack_into('<4I', data, 0, 0x504d444d, 0xa793, 3, 32)
+    struct.pack_into('<9I', data, 32, 3, 52, threads_offset, 4, 220, modules_offset,
+                     6, 168, exception_offset)
+    struct.pack_into('<II', data, threads_offset, 1, tid)
+    struct.pack_into('<4I', data, threads_offset + 36, 8, stack_offset, 1232, context_offset)
+    struct.pack_into('<I', data, modules_offset, 2)
+    for index, name in enumerate(('client.exe', dll)):
+        offset = modules_offset + 4 + index * 108
+        struct.pack_into('<Q8I', data, offset, 0x140000000 + index * 0x40000000, 4096, 0,
+                         1 + index, len(data), 0xfeef04bd if versioned else 0, 0, 0x10002, 0x30004)
+        encoded = ('fixture\\' + name).encode('utf-16-le')
+        data += struct.pack('<I', len(encoded)) + encoded
+    struct.pack_into('<II', data, modules_offset + 4 + 76, 24, len(data))
+    data += struct.pack('<4s16sI', b'RSDS', bytes(range(16)), 2)
+    struct.pack_into('<I4xI12xQI4xQQ', data, exception_offset, tid, code, 0x12345678,
+                     2, 1, 0x98765432)
+    struct.pack_into('<2I', data, exception_offset + 160, 1232, context_offset)
+    struct.pack_into('<I', data, context_offset + 48, 0x10000b)
+    struct.pack_into('<Q', data, context_offset + 152, 0x1234)
+    struct.pack_into('<Q', data, context_offset + 248, 0x12345678)
+    return bytes(data)
 
 
 class Backend:
@@ -120,7 +157,8 @@ class Backend:
             raise self.dump_payload
         if self.dump_payload is not None:
             output.write(self.dump_payload)
-        return {'rip': current.data.exception.record.address, 'rsp': 0x1234}
+        return dict(dict.fromkeys(capture.AMD64_REGISTERS, 0), eflags=0,
+                    rip=current.data.exception.record.address, rsp=0x1234)
 
 
 class Child:
@@ -152,9 +190,9 @@ class CaptureTests(unittest.TestCase):
         self.runtime.mkdir()
         self.artifacts.mkdir()
         self.exe, self.mesa = self.runtime / 'client.exe', self.runtime / 'libgallium_wgl.dll'
-        self.exe.write_bytes(b'current executable bytes')
-        self.mesa.write_bytes(b'loaded Mesa bytes')
-        self.exe.with_suffix('.pdb').write_bytes(b'available PDB')
+        self.exe.write_bytes(pe_image())
+        self.mesa.write_bytes(pe_image(stamp=2))
+        self.exe.with_suffix('.pdb').write_bytes(pdb_bytes())
         self.images = {11: self.exe, 12: self.mesa}
         self.receipt = dict(binary_path=str(self.exe),
                             binary_sha256=hashlib.sha256(self.exe.read_bytes()).hexdigest(),
@@ -223,6 +261,129 @@ class CaptureTests(unittest.TestCase):
                 self.assertFalse((Path(data['directory']) / 'exception.dmp').exists())
                 self.assertTrue(data['executable_retained'])
 
+    def test_crash_bundle_is_portable_and_requires_dump_and_modules(self):
+        self.assertEqual(self.launch(self.crash_events()).returncode, CRASH)
+        data = self.receipt['native_diagnostics']
+        directory = Path(data['directory'])
+        manifest = directory / 'manifest.json'
+        self.assertTrue(manifest.is_file(), self.receipt['evidence_errors'])
+        payload = manifest.read_text(encoding='utf-8')
+        self.assertNotIn(str(self.root), payload)
+        self.assertNotIn('\\', payload)
+        for path in self.runtime.iterdir():
+            path.unlink()
+        self.runtime.rmdir()
+        moved = directory.rename(self.root / 'download')
+        record = capture.validate_bundle(moved)
+        self.assertEqual(record['access_type'], 'write')
+        self.assertEqual(record['accessed_address'], 0x98765432)
+        self.assertEqual(record['registers']['rip'], record['exception_address'])
+        self.assertEqual(record['threads'], [{'id': 17, 'stack_bytes': 8}])
+        modules = {item['name']: item for item in record['modules']}
+        self.assertEqual(modules['client.exe']['sha256'], self.receipt['binary_sha256'])
+        self.assertEqual(modules['libgallium_wgl.dll']['sha256'],
+                         hashlib.sha256(pe_image(stamp=2)).hexdigest())
+        self.assertEqual(modules['libgallium_wgl.dll']['version'], '1.2.3.4')
+        self.assertEqual(record['symbols']['format'], 'pdb')
+        manifest = moved / 'manifest.json'
+        for broken in ({key: value for key, value in record.items() if key != 'modules'},
+                       {**record, 'modules': []}, {**record, 'modules': record['modules'][:1]},
+                       {**record, 'access_type': 'read'}, {**record, 'symbols': None}):
+            manifest.write_text(json.dumps(broken), encoding='utf-8')
+            with self.assertRaises(OSError):
+                capture.validate_bundle(moved)
+        manifest.write_text(payload, encoding='utf-8')
+        (moved / 'exception.dmp').unlink()
+        with self.assertRaises(OSError):
+            capture.validate_bundle(moved)
+
+    def test_mismatched_symbol_candidate_does_not_qualify_a_crash(self):
+        for pdb in (b'stale PDB', pdb_bytes(age=1), pdb_bytes(guid=bytes(16)), None):
+            if pdb is None:
+                self.exe.with_suffix('.pdb').unlink()
+            else:
+                self.exe.with_suffix('.pdb').write_bytes(pdb)
+            self.receipt['evidence_errors'].clear()
+            self.assertEqual(self.launch(self.crash_events()).returncode, CRASH)
+            data = self.receipt['native_diagnostics']
+            self.assertEqual(data['dump_status'], 'retained')
+            self.assertTrue(data['executable_retained'])
+            self.assertEqual(data['status'], 'incomplete')
+            self.assertTrue(self.receipt['evidence_errors'])
+
+    def test_embedded_dwarf_is_bound_to_the_executable(self):
+        self.exe.with_suffix('.pdb').unlink()
+        self.exe.write_bytes(pe_image(dwarf=True))
+        self.receipt['binary_sha256'] = runner.file_sha256(self.exe)
+        self.assertEqual(self.launch(self.crash_events()).returncode, CRASH)
+        data = self.receipt['native_diagnostics']
+        self.assertEqual(data['status'], 'retained')
+        directory = Path(data['directory'])
+        record = capture.validate_bundle(directory)
+        self.assertEqual(record['symbols'], dict(format='embedded_dwarf', name=self.exe.name,
+                                                 sha256=self.receipt['binary_sha256']))
+        retained = next(item for item in data['files'] if item['role'] == 'executable')
+        Path(retained['path']).write_bytes(pe_image())
+        with self.assertRaisesRegex(OSError, 'SHA-256'):
+            capture.validate_bundle(directory)
+
+    def test_same_name_different_mesa_build_cannot_match_dump(self):
+        self.mesa.write_bytes(pe_image(stamp=3))
+        self.assertEqual(self.launch(self.crash_events()).returncode, CRASH)
+        data = self.receipt['native_diagnostics']
+        self.assertEqual(data['dump_status'], 'retained')
+        self.assertEqual(data['status'], 'incomplete')
+
+    def test_unversioned_non_graphics_dll_is_hashed_without_copying(self):
+        dll = self.mesa.rename(self.runtime / 'runtime.dll')
+        self.images[12] = dll
+        backend = Backend(self.images, self.crash_events())
+        backend.dump_payload = dump_bytes(dll=dll.name, versioned=False)
+        self.assertEqual(self.launch([], backend=backend).returncode, CRASH)
+        data = self.receipt['native_diagnostics']
+        self.assertEqual(data['status'], 'retained')
+        record = capture.validate_bundle(Path(data['directory']))
+        self.assertEqual(record['modules'][1]['sha256'], runner.file_sha256(dll))
+        self.assertNotIn(dll.name, [item['name'] for item in record['files']])
+
+    def test_same_exception_and_thread_with_different_access_is_not_a_match(self):
+        backend = Backend(self.images, self.crash_events())
+        backend.dump_payload = dump_bytes().replace(struct.pack('<Q', 0x98765432), bytes(8))
+        self.assertEqual(self.launch([], backend=backend).returncode, CRASH)
+        self.assertEqual(self.receipt['native_diagnostics']['status'], 'incomplete')
+        self.assertIn('exception_information', self.receipt['evidence_errors'][0])
+
+    def test_workflow_matches_faulting_instruction_to_case_and_launch_hash(self):
+        self.artifacts = self.artifacts / 'render-runner'
+        self.artifacts.mkdir()
+        backend = Backend(self.images, self.crash_events())
+        address = 0x1800000ab
+        backend.events[-2].data.exception.record.address = address
+        backend.dump_payload = dump_bytes().replace(struct.pack('<Q', 0x12345678), struct.pack('<Q', address))
+        self.assertEqual(self.launch([], backend=backend).returncode, CRASH)
+        self.receipt.update(return_code=CRASH, binary_identity_status='verified')
+        path = self.artifacts / 'case.process.json'
+        path.write_text(json.dumps(self.receipt), encoding='utf-8')
+        bundle.check_artifacts(self.artifacts.parent)
+        index = json.loads((self.artifacts.parent / 'render-crashes.json').read_bytes())
+        self.assertEqual(index[0]['fault'], dict(name=self.mesa.name, rva=0xab))
+        self.assertEqual(index[0]['origin'], 'render-runner')
+        self.assertEqual(index[0]['case'], path.name)
+        self.assertEqual(index[0]['sha256'], self.receipt['binary_sha256'])
+        path.write_text(json.dumps(dict(self.receipt, binary_sha256='0' * 64)), encoding='utf-8')
+        with self.assertRaisesRegex(OSError, 'process receipt'):
+            bundle.check_artifacts(self.artifacts.parent)
+        path.write_text(json.dumps(self.receipt), encoding='utf-8')
+        (Path(self.receipt['native_diagnostics']['directory']) / 'exception.dmp').unlink()
+        with self.assertRaises(OSError):
+            bundle.check_artifacts(self.artifacts.parent)
+        path.write_text(json.dumps(dict(return_code=CRASH)), encoding='utf-8')
+        with self.assertRaisesRegex(OSError, 'incomplete'):
+            bundle.check_artifacts(self.artifacts.parent)
+        path.unlink()
+        with self.assertRaisesRegex(OSError, 'lacks a matching process receipt'):
+            bundle.check_artifacts(self.artifacts.parent)
+
     def test_wrong_head_image_is_never_published_as_matching(self):
         self.receipt['binary_sha256'] = '0' * 64
         self.assertEqual(self.launch(self.crash_events()).returncode, CRASH)
@@ -253,7 +414,7 @@ class CaptureTests(unittest.TestCase):
             return original_dump(child, current, output, deadline)
         def validate(source, code, tid):
             self.assertIs(source, owned[0])
-            original_validate(source, code, tid)
+            return original_validate(source, code, tid)
         backend.dump = dump
         with mock.patch.object(capture, 'validate_dump_stream', side_effect=validate) as checked, \
                 mock.patch.object(capture, 'validate_dump', side_effect=AssertionError('reopened dump')):
@@ -492,7 +653,7 @@ class CaptureTests(unittest.TestCase):
     def test_symbol_short_or_long_spelling_uses_handle_identity_and_refuses_replacement(self):
         symbol = self.exe.with_suffix('.pdb')
         with capture.open_symbol(symbol) as source:
-            self.assertEqual(source.read(), b'available PDB')
+            self.assertEqual(source.read(), pdb_bytes())
         # No symlink privilege is needed to exercise the same identity refusal.
         fstat = capture.os.fstat
         def other_identity(fd):
@@ -508,7 +669,8 @@ class CaptureTests(unittest.TestCase):
         good = dump_bytes()
         variants = [b'', b'MDMP', b'wrong' + good[5:]]
         for offset, value in ((8, 0xffffffff), (12, 0xffffffff), (32, 99), (36, 0xffffffff),
-                              (68, 0), (104, 0), (120, 0), (392, 0)):
+                              (44, 99), (68, 0), (104, 0), (112, 0), (120, 0), (372, 0),
+                              (380, 4), (500, 0), (556, 0), (660, 0), (756, 0)):
             data = bytearray(good)
             struct.pack_into('<I', data, offset, value)
             variants.append(bytes(data))
@@ -518,6 +680,14 @@ class CaptureTests(unittest.TestCase):
                 target.write_bytes(data)
                 with self.assertRaises(OSError):
                     capture.validate_dump(target, CRASH, 17)
+
+    def test_blank_module_record_is_not_a_module_list(self):
+        payload = bytearray(dump_bytes())
+        payload[124:232] = bytes(108)
+        target = self.artifacts / 'empty-module.dmp'
+        target.write_bytes(payload)
+        with self.assertRaisesRegex(OSError, 'module'):
+            capture.validate_dump(target, CRASH, 17)
 
     def test_cleanup_failure_does_not_mask_timeout(self):
         backend = Backend(self.images, [])
@@ -655,6 +825,7 @@ class WiringTests(unittest.TestCase):
         self.assertIn('-DCMAKE_CXX_FLAGS=/Z7', workflow)
         self.assertIn('-DCMAKE_EXE_LINKER_FLAGS=/DEBUG /OPT:REF /OPT:ICF', workflow)
         self.assertIn('-DCMAKE_CXX_FLAGS=-g', workflow)
+        self.assertEqual(workflow.count('render_crash_bundle.py --artifacts build/release/test-artifacts'), 2)
         for lane in ('windows-msvc', 'windows-ucrt64'):
             upload = workflow.split('name: ' + lane + '-test-evidence-', 1)[1].split('retention-days:', 1)[0]
             self.assertIn('build/release/test-artifacts', upload)
@@ -662,9 +833,10 @@ class WiringTests(unittest.TestCase):
     def test_native_smoke_is_registered_only_in_the_windows_native_lane(self):
         root = Path(__file__).resolve().parents[2]
         cmake = (root / 'test/CMakeLists.txt').read_text(encoding='utf-8')
-        block = cmake.split('if(WIN32)\n    # Exercise real debug events', 1)[1].split('endif()', 1)[0]
+        block = cmake.split('if(WIN32)\n    # Exercise real debug events', 1)[1].split('\nendif()', 1)[0]
         self.assertIn('RenderCrashCaptureWindows', block)
         self.assertIn('--native-windows-smoke', block)
+        self.assertIn('--crash-helper $<TARGET_FILE:render_measurement_test>', block)
         self.assertIn('--smoke-artifacts ${CMAKE_BINARY_DIR}/test-artifacts/render-debugger', block)
         self.assertIn('WindowsSmokeTests.${smoke_case}', block)
         for case in ('test_success_and_expected_refusal', 'test_unhandled_access_violation'):
@@ -672,82 +844,73 @@ class WiringTests(unittest.TestCase):
         self.assertIn('PROPERTIES TIMEOUT 30', block)
 
 
-if options.native_windows_smoke:
-    class WindowsSmokeTests(unittest.TestCase):
-        """Real Win32 events and bounded DbgHelp I/O; never selected by POSIX CI."""
+@unittest.skipUnless(options.native_windows_smoke, 'requires Win32 debug events and the Windows CTest helper')
+class WindowsSmokeTests(unittest.TestCase):
+    """Real Win32 events and bounded DbgHelp I/O in the native Windows lane."""
 
-        def launch(self, program, expected_exit=0):
-            options.smoke_artifacts.mkdir(parents=True, exist_ok=True)
-            directory = Path(tempfile.mkdtemp(prefix='debugger-smoke-', dir=options.smoke_artifacts))
-            receipt = dict(binary_path=str(Path(sys.executable).resolve()), evidence_errors=[])
-            try:
-                with runner.verified_binary(receipt), (directory / 'child.log').open('wb') as output:
-                    result = capture.run([receipt['binary_path'], '-I', '-B', '-c', program],
-                        cwd=directory, env=os.environ.copy(), stdout=output, stderr=subprocess.STDOUT,
-                        timeout=HANG_GUARD_SECONDS, check=False, receipt=receipt, evidence_parent=directory,
-                        expected_exit=expected_exit)
-            finally:
-                # Keep the smoke's own logs/receipts/dump for both existing
-                # Windows evidence uploads, including a failing smoke assertion.
-                (directory / 'process.json').write_text(json.dumps(receipt, indent=2) + '\n',
-                                                       encoding='utf-8')
-            self.assertEqual(receipt['evidence_errors'], [])
-            self.assertEqual(receipt['binary_identity_status'], 'verified')
-            return result, receipt, directory
+    def launch(self, command, expected_exit=0):
+        options.smoke_artifacts.mkdir(parents=True, exist_ok=True)
+        directory = Path(tempfile.mkdtemp(prefix='debugger-smoke-', dir=options.smoke_artifacts))
+        receipt = dict(binary_path=command[0], evidence_errors=[])
+        try:
+            with tempfile.TemporaryDirectory(dir=directory) as runtime, runner.verified_binary(receipt), \
+                    (directory / 'child.log').open('wb') as output:
+                result = capture.run(command, cwd=runtime, env=os.environ.copy(), stdout=output,
+                    stderr=subprocess.STDOUT, timeout=HANG_GUARD_SECONDS, check=False,
+                    receipt=receipt, evidence_parent=directory, expected_exit=expected_exit)
+                receipt['return_code'] = result.returncode
+        finally:
+            # Keep the smoke's own evidence even on a failing assertion.
+            (directory / 'process.json').write_text(json.dumps(receipt, indent=2) + '\n',
+                                                   encoding='utf-8')
+        self.assertEqual(receipt['evidence_errors'], [])
+        self.assertEqual(receipt['binary_identity_status'], 'verified')
+        return result, receipt, directory
 
-        def test_success_and_expected_refusal(self):
-            # Two tiny children, each bounded to eight seconds; no rendering,
-            # host configuration, module retention or dump on an expected exit.
-            for code in (0, 2):
-                with self.subTest(exit_code=code):
-                    result, receipt, directory = self.launch(f'import os; os._exit({code})', code)
-                    self.assertEqual(result.returncode, code)
-                    data = receipt['native_diagnostics']
-                    self.assertEqual(data['status'], 'normal_exit')
-                    self.assertIsNone(data['directory'])
-                    self.assertEqual(data['files'], [])
-                    self.assertEqual(sorted(path.name for path in directory.iterdir()),
-                                     ['child.log', 'process.json'])
+    def test_success_and_expected_refusal(self):
+        for code in (0, 2):
+            with self.subTest(exit_code=code):
+                result, receipt, directory = self.launch(
+                    [sys.executable, '-I', '-B', '-c', f'import os; os._exit({code})'], code)
+                self.assertEqual(result.returncode, code)
+                data = receipt['native_diagnostics']
+                self.assertEqual(data['status'], 'normal_exit')
+                self.assertIsNone(data['directory'])
+                self.assertEqual(data['files'], [])
+                self.assertEqual(sorted(path.name for path in directory.iterdir()),
+                                 ['child.log', 'process.json'])
 
-        def test_unhandled_access_violation(self):
-            # ctypes catches SEH on the calling Python thread. Call the CRT's
-            # strlen on address 1 from a native thread instead. The valid DLL
-            # entry also works with control-flow protection; no test DLL needed.
-            program = '''import ctypes as C
-k = C.WinDLL('kernel32', use_last_error=True, winmode=0x800)
-k_crt = C.WinDLL('ucrtbase', use_last_error=True, winmode=0x800)
-k.SetErrorMode(2)
-k.CreateThread.restype = C.c_void_p
-k.CreateThread.argtypes = [C.c_void_p, C.c_size_t, C.c_void_p, C.c_void_p, C.c_uint32, C.c_void_p]
-k.WaitForSingleObject.argtypes = [C.c_void_p, C.c_uint32]
-thread = k.CreateThread(None, 0, C.cast(k_crt.strlen, C.c_void_p), C.c_void_p(1), 0, None)
-if not thread:
-    raise C.WinError(C.get_last_error())
-k.WaitForSingleObject(thread, 5000)
-raise RuntimeError('native fault did not terminate the child')
-'''
-            result, receipt, _directory = self.launch(program)
-            self.assertEqual(result.returncode, CRASH)
-            data = receipt['native_diagnostics']
-            self.assertEqual(data['status'], 'retained')
-            self.assertEqual(data['dump_status'], 'retained')
-            self.assertEqual(data['exception_code'], CRASH)
-            self.assertEqual(data['access_type'], 'read')
-            # Optimized strlen can align its first read within the unmapped
-            # first page. It must still fault on the supplied invalid pointer.
-            self.assertGreaterEqual(data['accessed_address'], 0)
-            self.assertLess(data['accessed_address'], 4096)
-            self.assertGreater(data['registers']['rip'], 0)
-            self.assertEqual(data['registers']['rip'], data['exception_address'])
-            self.assertTrue(data['executable_retained'])
-            capture.validate_dump(Path(data['dump_path']), CRASH, data['thread_id'])
-            self.assertLessEqual(Path(data['dump_path']).stat().st_size, capture.MAX_DUMP_BYTES)
-            images = [item for item in data['files'] if item['role'] == 'executable']
-            self.assertEqual(len(images), 1)
-            self.assertEqual(images[0]['sha256'], receipt['binary_sha256'])
-            self.assertEqual(runner.file_sha256(images[0]['path']), receipt['binary_sha256'])
-            self.assertLessEqual(len(data['files']), capture.MAX_FILES)
-            self.assertLessEqual(sum(item['bytes'] for item in data['files']), capture.MAX_IMAGE_BYTES)
+    def test_unhandled_access_violation(self):
+        result, receipt, _directory = self.launch([str(options.crash_helper), 'windows-crash-helper'])
+        self.assertEqual(result.returncode, CRASH)
+        data = receipt['native_diagnostics']
+        self.assertEqual(data['status'], 'retained')
+        self.assertEqual(data['dump_status'], 'retained')
+        self.assertEqual(data['exception_code'], CRASH)
+        self.assertEqual(data['access_type'], 'read')
+        self.assertEqual(data['accessed_address'], 1)
+        self.assertGreater(data['registers']['rip'], 0)
+        self.assertEqual(data['registers']['rip'], data['exception_address'])
+        self.assertTrue(data['executable_retained'])
+        capture.validate_dump(Path(data['dump_path']), CRASH, data['thread_id'])
+        self.assertLessEqual(Path(data['dump_path']).stat().st_size, capture.MAX_DUMP_BYTES)
+        images = [item for item in data['files'] if item['role'] == 'executable']
+        self.assertEqual(len(images), 1)
+        self.assertEqual(images[0]['sha256'], receipt['binary_sha256'])
+        self.assertEqual(runner.file_sha256(images[0]['path']), receipt['binary_sha256'])
+        self.assertLessEqual(len(data['files']), capture.MAX_FILES)
+        self.assertLessEqual(sum(item['bytes'] for item in data['files']), capture.MAX_IMAGE_BYTES)
+        record = capture.validate_bundle(Path(data['directory']))
+        self.assertGreaterEqual(len(record['threads']), 2)
+        modules = {item['name'].lower(): item for item in record['modules']}
+        helper = modules[options.crash_helper.name.lower()]
+        self.assertEqual(helper['sha256'], receipt['binary_sha256'])
+        self.assertIn(record['exception_address'], range(helper['base'], helper['base'] + helper['image_size']))
+        self.assertIn(record['symbols']['format'], ('pdb', 'embedded_dwarf'))
+        self.assertIn('sha256', modules['opengl32.dll'])
+        if os.environ.get('GALLIUM_DRIVER') == 'llvmpipe':
+            for name in ('opengl32.dll', 'libgallium_wgl.dll'):
+                self.assertEqual(modules[name]['sha256'], runner.file_sha256(options.crash_helper.parent / name))
 
 
 if __name__ == '__main__':

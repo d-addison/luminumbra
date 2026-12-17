@@ -18,13 +18,6 @@ ROOT = Path(__file__).resolve().parents[2]
 _PARSE = runpy.run_path(str(ROOT / "tools/ci/test_containment_link_closure.py"))["targets_in"]
 
 # Remove owners as sharing becomes possible; do not extend existing allowances.
-_CAPTURE_VARIANTS = (
-    frozenset({"capture_profile_test_support", "capture_launch_test_support",
-               "capture_manifest_test", "diagnostic_bundle_test"}),
-    "Profile support uses first-party warnings/debug definitions; launch support "
-    "does not. Manifest adds glad (including its shared-library export definition); "
-    "bundle adds LUMINUMBRA_SOURCE_ROOT.",
-)
 _DEVELOPER_VARIANTS = (
     frozenset({"developer_console_pure_test", "developer_console_imgui_test"}),
     "The pure target links spdlog's compiled-library definitions; the ImGui target "
@@ -60,9 +53,6 @@ ALLOWLIST = {
         "the common-only header search path."),
     "src/luminumbra_client/ui/core/UIComponent.cpp": _UI_VARIANTS,
     "src/luminumbra_client/ui/core/UIStateManager.cpp": _UI_VARIANTS,
-    "src/luminumbra_client/core/RuntimeScenarioConfig.cpp": _CAPTURE_VARIANTS,
-    "src/luminumbra_client/rendering/DiagnosticCapture.cpp": _CAPTURE_VARIANTS,
-    "src/luminumbra_client/rendering/TemporalAudit.cpp": _CAPTURE_VARIANTS,
     "src/luminumbra_client/app/RegisterDeveloperWidgets.cpp": _DEVELOPER_VARIANTS,
     "src/luminumbra_client/debug/DeveloperCommandRegistry.cpp": _DEVELOPER_VARIANTS,
     "src/luminumbra_client/debug/DeveloperConsole.cpp": _DEVELOPER_VARIANTS,
@@ -70,6 +60,7 @@ ALLOWLIST = {
     "src/luminumbra_client/debug/DeveloperWidgetRegistry.cpp": _DEVELOPER_VARIANTS,
     "src/luminumbra_client/rendering/PassShaderLayouts.cpp": _REFLECTION_VARIANTS,
     "src/luminumbra_client/rendering/ShaderReflection.cpp": _REFLECTION_VARIANTS,
+    "src/luminumbra_client/rendering/rhi/gl/ShaderReflection.cpp": _REFLECTION_VARIANTS,
     "src/luminumbra_client/rendering/CaptureHooks.cpp": (
         frozenset({"capture_sdk_trigger_test", "render_capture_test"}),
         "Render capture adds LUMINUMBRA_SOURCE_ROOT, first-party policy and GL "

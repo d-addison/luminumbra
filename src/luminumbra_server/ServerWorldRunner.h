@@ -212,6 +212,14 @@ struct ServerTickReport {
     WaterTelemetry water;
 };
 
+// How the shutdown save ended. WorldStateSaveReport::saved cannot say this: it is also
+// false when a never-edited world had nothing to write.
+struct ServerShutdownResult {
+    bool save_failed = false;
+    // The session's first fault, including one raised after the last tick report.
+    std::optional<std::string> fault_message;
+};
+
 class ServerWorldRunner {
 public:
     explicit ServerWorldRunner(ServerWorldRunnerConfig config);
@@ -265,7 +273,10 @@ public:
     // Runs exactly tick_count fixed 30 Hz simulation ticks (one per frame:
     // physics -> TickSimulation -> spawn-anchor streaming update -> streaming
     // quiesce). Returns the per-run report. Requires Boot to have succeeded.
-    ServerTickReport RunFixedTicks(std::uint64_t tick_count);
+    // A route station replaces the zero-avatar streaming anchor for this batch
+    // only. It never publishes a new simulation owner.
+    ServerTickReport RunFixedTicks(std::uint64_t tick_count,
+                                   std::optional<Vec3> station = std::nullopt);
 
     // Deterministic hash over the in-memory streamed-chunk snapshot and water cursor
     // (WorldSaveService::world_hash; format-independent persistence hash).
@@ -384,8 +395,9 @@ public:
 
     // Saves world state through WorldSaveService (incremental contract: a
     // never-edited world writes nothing) and tears the session down.
-    // Called by the destructor when not invoked explicitly.
-    void Shutdown(world::WorldStateSaveReport* shutdown_save_report = nullptr);
+    // Called by the destructor when not invoked explicitly. Later calls do nothing
+    // and return the first call's result.
+    ServerShutdownResult Shutdown(world::WorldStateSaveReport* shutdown_save_report = nullptr);
 
 private:
     std::string m_bootError;
@@ -414,6 +426,7 @@ private:
     std::string ComputeAvailabilityDigest();
     bool m_booted = false;
     bool m_shutdown = false;
+    ServerShutdownResult m_shutdownResult;
     // Ticks until a failed scheduled autosave is retried; 0 when none is pending.
     std::uint64_t m_autosave_retry_countdown = 0;
     BootSettleStats m_boot_settle; //  settle-exit stats (see getter)

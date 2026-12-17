@@ -24,9 +24,16 @@ SPEC.loader.exec_module(REGEN)
 
 
 def capture(indexed=False):
+    # One LOD-0 origin record, one byte of payload. The index covers its
+    # logical header and payload, excluding the container header and LOD.
     region = b"LMR1" + bytes(20)
-    manifest = {"container": "LMR1", "container_version": 2, "terrainGenerationRevision": 1,
-                "schema": "luminumbra.persistence.world_manifest.v1"}
+    if indexed:
+        region = (b"LMR1" + bytes([2, 0, 1, 0]) + bytes(9) + bytes([1])
+                  + (1).to_bytes(4, "little") * 2 + b"x")
+    manifest = {"container": "LMR1", "container_version": 2,
+                "authorityRulesRevision": 22, "terrainGenerationRevision": 1,
+                "schema": "luminumbra.persistence.world_manifest.v2" if indexed
+                else "luminumbra.persistence.world_manifest.v1"}
     scenarios = {}
     for scenario in REGEN.SCENARIOS:
         payloads = {REGEN.REGION: region, REGEN.MANIFEST: REGEN.canonical_json(manifest)}
@@ -36,11 +43,12 @@ def capture(indexed=False):
                 else "luminumbra.ecs.entity_snapshot.v1",
                 "entities": [{}] if scenario.endswith("plant-edit") else [], "next_id": 2})
         if indexed:
+            indexed_bytes = {**payloads, REGEN.REGION: bytes(8) + region[17:]}
             payloads[REGEN.INDEX] = REGEN.canonical_json({
                 "schema": "luminumbra.snapshot.v1", "generation": 1, "tick": 7,
                 "txn_id": 1, "anchors": [[0.0, 0.0, 0.0]], "members": [
                     {"path": name, "state": "present", "class": "authoritative",
-                     "bytes": len(payloads[name]), "fnv64": REGEN.fnv64(payloads[name]),
+                     "bytes": len(indexed_bytes[name]), "fnv64": REGEN.fnv64(indexed_bytes[name]),
                      "generation": 1} for name in sorted(payloads)]})
         members = {name: {"bytes": len(data), "hex": data.hex(), "fnv64": REGEN.fnv64(data)}
                    for name, data in payloads.items()}
@@ -53,6 +61,24 @@ def capture(indexed=False):
 
 
 class RegionFixtureRegeneratorTests(unittest.TestCase):
+    def test_indexed_region_binds_logical_record_and_requires_indexed_manifest(self):
+        value = capture(indexed=True)
+        REGEN.artifacts(REGEN.canonical_json(value))
+        for path in (REGEN.REGION, REGEN.MANIFEST):
+            changed = capture(indexed=True)
+            members = changed["scenarios"]["devel-off"]["members"]
+            index = json.loads(bytes.fromhex(members[REGEN.INDEX]["hex"]))
+            if path == REGEN.MANIFEST:
+                members[path] = capture()["scenarios"]["devel-off"]["members"][path]
+            for record in index["members"]:
+                if record["path"] == path:
+                    record.update(bytes=members[path]["bytes"], fnv64=members[path]["fnv64"])
+            payload = REGEN.canonical_json(index)
+            members[REGEN.INDEX] = {"hex": payload.hex(), "bytes": len(payload),
+                                    "fnv64": REGEN.fnv64(payload)}
+            with self.assertRaises(ValueError):
+                REGEN.artifacts(REGEN.canonical_json(changed))
+
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory(prefix="region-regenerator-")
         self.addCleanup(self.temporary.cleanup)
@@ -94,19 +120,20 @@ class RegionFixtureRegeneratorTests(unittest.TestCase):
         return json.loads(bytes.fromhex(
             value["scenarios"]["devel-off"]["members"][REGEN.INDEX]["hex"]))
 
-    def test_terrain_generation_revision_is_required(self):
-        for revision in (None, 0, True, 1.0, 2):
-            with self.subTest(revision=revision):
-                value = capture()
-                member = value["scenarios"]["devel-off"]["members"][REGEN.MANIFEST]
-                manifest = json.loads(bytes.fromhex(member["hex"]))
-                if revision is None:
-                    del manifest["terrainGenerationRevision"]
-                else:
-                    manifest["terrainGenerationRevision"] = revision
-                payload = REGEN.canonical_json(manifest)
-                member.update(bytes=len(payload), hex=payload.hex(), fnv64=REGEN.fnv64(payload))
-                self.assert_refused(value)
+    def test_current_save_revisions_are_required(self):
+        for field, current in (("terrainGenerationRevision", 1), ("authorityRulesRevision", 22)):
+            for revision in (None, current - 1, True, float(current), current + 1):
+                with self.subTest(field=field, revision=revision):
+                    value = capture()
+                    member = value["scenarios"]["devel-off"]["members"][REGEN.MANIFEST]
+                    manifest = json.loads(bytes.fromhex(member["hex"]))
+                    if revision is None:
+                        del manifest[field]
+                    else:
+                        manifest[field] = revision
+                    payload = REGEN.canonical_json(manifest)
+                    member.update(bytes=len(payload), hex=payload.hex(), fnv64=REGEN.fnv64(payload))
+                    self.assert_refused(value)
 
     def test_same_path_refused_without_modification(self):
         self.write(capture())

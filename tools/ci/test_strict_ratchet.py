@@ -1264,6 +1264,9 @@ class RunTests(unittest.TestCase):
         (self.root / ".clang-tidy").touch()
         (self.root / "scripts").mkdir()
         (self.root / "scripts/tidy.sh").touch()
+        helper = self.root / "tools/ci/check_tidy_suppressions.py"
+        helper.parent.mkdir(parents=True, exist_ok=True)
+        helper.touch()
         log = io.StringIO()
         with contextlib.ExitStack() as stack, contextlib.redirect_stderr(log), contextlib.redirect_stdout(log), \
                 mock.patch.object(sr.CT.subprocess, "check_output", return_value=b""), \
@@ -1453,6 +1456,308 @@ class RunTests(unittest.TestCase):
         entry = {"file": self.tu, "directory": self.root, "arguments": ["clang++", "-w", str(self.tu)]}
         with self.assertRaises(sr.RatchetError):
             sr.strict_command(entry, "clang")
+
+    # Deferrals that survive base-branch unit changes. The scenario below mirrors
+    # the CI pull-request merge: main plays devel, "topic" is the pull request,
+    # HEAD^1 is the base and HEAD^2 the branch tip the author ran locally.
+    CMAKE = "test/CMakeLists.txt"
+    ADDED = "src/luminumbra_client/audio/Added.cpp"
+    REMOVED = "src/luminumbra_client/audio/Removed.cpp"
+
+    def add_unit(self, relative):
+        path = self.root / relative
+        path.write_text("// unit\n", encoding="utf-8")
+        for label in sr.COMPILERS:
+            compiler = "/usr/bin/" + ("g++" if label == "gcc" else "clang++")
+            self.entries[label].append({"file": path, "directory": self.root / "build/seed",
+                                        "arguments": [compiler, str(path)]})
+        return path
+
+    def remove_unit(self, relative):
+        path = self.root / relative
+        path.unlink()
+        for label in sr.COMPILERS:
+            self.entries[label][:] = [entry for entry in self.entries[label] if entry["file"] != path]
+
+    def consumers(self, full):
+        """Every unit consumes the header (a full-tree selection), or every unit except Draw.cpp."""
+        def dependencies(entry):
+            return {entry["file"], self.header} if full or entry["file"] != self.other else {entry["file"]}
+        return [mock.patch.object(sr.CT, "select", REAL_SELECT),
+                mock.patch.object(sr.CT, "dependencies", side_effect=dependencies),
+                mock.patch.object(sr.CT, "configured_header_inputs", return_value=({}, True)),
+                mock.patch.object(sr.CT, "changed_paths", REAL_CHANGED_PATHS),
+                mock.patch.dict(os.environ, {"GITHUB_ACTIONS": "false", "GITHUB_EVENT_NAME": "pull_request",
+                                             "GITHUB_BASE_REF": "devel", "GITHUB_HEAD_REF": "topic"})]
+
+    def topic_history(self, full=True, extra_units=()):
+        """A pull request that edits a shared header and its own CMake registration."""
+        self.write_baseline(Counter())
+        cmake = self.root / self.CMAKE
+        cmake.parent.mkdir(parents=True, exist_ok=True)
+        cmake.write_text("".join(f"add_test(existing_{index})\n" for index in range(8)), encoding="utf-8")
+        for relative in extra_units:
+            self.add_unit(relative)
+        git = self.initial_history()
+        git("checkout", "--quiet", "-b", "topic")
+        self.header.write_text("// shared header edit\n", encoding="utf-8")
+        with cmake.open("a", encoding="utf-8") as stream:
+            stream.write("add_test(topic_registration)\n")
+        git("commit", "--quiet", "-am", "topic edits header and cmake")
+        return git
+
+    def local_suggestion(self, full=True):
+        """Run the documented local command at the branch tip and return the suggested schema 1 record."""
+        code, _, err = self.run_with(self.consumers(full), "--base-ref", "main", "--max-pairs", "1")
+        self.assertEqual(code, sr.EXIT_DEFERRED, err)
+        return json.loads(re.search(r' as (\{"schema": 1, .*?\}) for review', err)[1])
+
+    def commit_record(self, git, data, message="record deferral"):
+        self.record("topic.json", data)
+        git("add", DEFERRALS)
+        git("commit", "--quiet", "-m", message)
+
+    def ci_merge(self, git):
+        git("checkout", "--quiet", "--detach", "main")
+        git("merge", "--quiet", "--no-ff", "--no-edit", "topic")
+
+    def ci_run(self, full=True, *extra):
+        self.compiled.clear()
+        return self.run_with(self.consumers(full), "--committed-only", "--base-ref", "HEAD^1",
+                             "--max-pairs", "1", *extra)
+
+    def test_full_tree_deferral_survives_a_devel_unit_addition(self):
+        # Detector: before full_tree_inputs, the record suggested at the branch
+        # tip pinned the unit list, so this devel-only addition rejected it (exit 4).
+        git = self.topic_history()
+        record = self.local_suggestion()
+        self.commit_record(git, {**record, "reason": "cmake registration selects every unit"})
+        git("checkout", "--quiet", "main")
+        self.add_unit(self.ADDED)
+        git("add", self.ADDED)
+        git("commit", "--quiet", "-m", "devel adds an unrelated unit")
+        self.ci_merge(git)
+        code, out, err = self.ci_run()
+        self.assertEqual(code, 0, err)
+        self.assertIn("full_tree_inputs", record)
+        self.assertIn(f"{DEFERRALS}/topic.json (full_tree_inputs {record['full_tree_inputs']})", err)
+        self.assertIn("cmake registration selects every unit", err)
+        self.assertIn("accepted deferral (schema 1)", out)
+        self.assertNotIn("warning", err)
+        self.assertEqual(len(self.compiled), 1)
+
+    def test_full_tree_inputs_ignore_devel_edits_elsewhere_in_a_shared_cmake_file(self):
+        git = self.topic_history()
+        self.commit_record(git, {**self.local_suggestion(), "reason": "reviewed"})
+        git("checkout", "--quiet", "main")
+        cmake = self.root / self.CMAKE
+        cmake.write_text(cmake.read_text(encoding="utf-8").replace("existing_0", "devel_renamed"), encoding="utf-8")
+        self.add_unit(self.ADDED)
+        git("add", ".")
+        git("commit", "--quiet", "-m", "devel registers and renames tests")
+        self.ci_merge(git)
+        code, _, err = self.ci_run()
+        self.assertEqual(code, 0, err)
+        self.assertIn("full_tree_inputs", err)
+
+    def test_full_tree_inputs_change_when_the_pull_requests_own_inputs_change(self):
+        for edit in ("cmake", "header", "new cmake input"):
+            with self.subTest(edit=edit):
+                self.setUp()
+                git = self.topic_history()
+                record = self.local_suggestion()
+                self.commit_record(git, {**record, "reason": "reviewed"})
+                if edit == "cmake":
+                    cmake = self.root / self.CMAKE
+                    cmake.write_text(cmake.read_text(encoding="utf-8").replace("topic_registration", "renamed"),
+                                     encoding="utf-8")
+                elif edit == "header":
+                    self.header.write_text("// a different shared header edit\n", encoding="utf-8")
+                else:
+                    (self.root / "cmake").mkdir()
+                    (self.root / "cmake/extra.cmake").write_text("set(EXTRA ON)\n", encoding="utf-8")
+                git("add", ".")
+                git("commit", "--quiet", "-m", "topic changes its own inputs")
+                self.assertNotEqual(self.local_suggestion(), record)
+                self.ci_merge(git)
+                code, _, err = self.ci_run()
+                self.assertEqual(code, sr.EXIT_DEFERRED, err)
+                self.assertIn(f"No schema 1 record matched ({DEFERRALS}/topic.json)", err)
+                self.assertIn(f"--refresh-deferral {DEFERRALS}/topic.json", err)
+
+    def test_full_tree_inputs_never_cover_a_partial_selection(self):
+        git = self.topic_history()
+        record = self.local_suggestion()
+        self.commit_record(git, {**record, "reason": "reviewed"})
+        self.ci_merge(git)
+        self.assertEqual(self.ci_run(full=True)[0], 0)
+        code, _, err = self.ci_run(False)
+        self.assertEqual(code, sr.EXIT_DEFERRED, err)
+        self.assertIn('as {"schema": 1, "selection": ', err)
+
+    def test_a_full_tree_selection_without_changed_inputs_pins_the_unit_list(self):
+        self.write_baseline(Counter())
+        self.changed = {self.tu, self.other}
+        code, _, err = self.main("--max-pairs", "1", tu=None)
+        self.assertEqual(code, sr.EXIT_DEFERRED, err)
+        self.assertIn('as {"schema": 1, "selection": ', err)
+        self.assertNotIn("full_tree_inputs", err)
+
+    def test_untracked_inputs_fingerprint_like_their_commit(self):
+        self.write_baseline(Counter())
+        git = self.initial_history()
+        git("checkout", "--quiet", "-b", "topic")
+        path = self.root / "cmake/extra.cmake"
+        path.parent.mkdir()
+        for content in (b"set(EXTRA ON)\n", b"set(EXTRA ON)", b""):
+            with self.subTest(content=content):
+                path.write_bytes(content)
+                changed = {path, self.header}
+                local = sr.full_tree_inputs_fingerprint(self.root, "main", changed, committed_only=False)
+                git("add", "cmake")
+                git("commit", "--quiet", "--allow-empty", "-m", "commit the input")
+                committed = sr.full_tree_inputs_fingerprint(self.root, "main", changed, committed_only=True)
+                self.assertEqual(local, committed)
+                git("reset", "--quiet", "--soft", "main")
+                git("rm", "--quiet", "--cached", "cmake/extra.cmake")
+        self.assertIsNone(sr.full_tree_inputs_fingerprint(self.root, "main", {self.tu}, committed_only=True))
+
+    def test_legacy_exact_selection_records_still_validate(self):
+        git = self.topic_history()
+        self.local_suggestion()
+        self.ci_merge(git)
+        digest = hashlib.sha256("\n".join(sorted(f"{label} {path}" for label in sr.COMPILERS
+                                                 for path in (TU, OTHER))).encode()).hexdigest()
+        git("checkout", "--quiet", "topic")
+        self.commit_record(git, {"schema": 1, "selection": digest, "reason": "legacy exact review"})
+        self.ci_merge(git)
+        code, _, err = self.ci_run()
+        self.assertEqual(code, 0, err)
+        self.assertIn(f"(selection {digest}): legacy exact review", err)
+        self.assertNotIn("warning", err)
+
+    def test_stale_legacy_selection_from_devel_unit_changes_passes_with_the_replacement(self):
+        for full, change in ((True, "added"), (False, "added"), (False, "removed")):
+            with self.subTest(full=full, change=change):
+                self.setUp()
+                git = self.topic_history(extra_units=(self.REMOVED,))
+                tip = self.local_suggestion(full)
+                pairs = [f"{label} {path}" for label in sr.COMPILERS
+                         for path in (TU, self.REMOVED, *([OTHER] if full else []))]
+                legacy = hashlib.sha256("\n".join(sorted(pairs)).encode()).hexdigest()
+                self.commit_record(git, {"schema": 1, "selection": legacy, "reason": "legacy review"})
+                git("checkout", "--quiet", "main")
+                if change == "added":
+                    self.add_unit(self.ADDED)
+                else:
+                    self.remove_unit(self.REMOVED)
+                git("add", "-A", "src")
+                git("commit", "--quiet", "-m", f"devel {change} a unit")
+                self.ci_merge(git)
+                with mock.patch.dict(os.environ, {"GITHUB_ACTIONS": "true"}):
+                    stack = contextlib.ExitStack()
+                    with stack:
+                        for patch in self.consumers(full)[:-1]:
+                            stack.enter_context(patch)
+                        code, out, err = self.main("--committed-only", "--base-ref", "HEAD^1", "--max-pairs", "1",
+                                                   tu=None)
+                self.assertEqual(code, 0, err)
+                self.assertIn(f"strict ratchet warning: {DEFERRALS}/topic.json pins the stale selection {legacy}",
+                              err)
+                self.assertIn("::warning title=Strict ratchet stale deferral::", out)
+                self.assertIn(f"--refresh-deferral {DEFERRALS}/topic.json", err)
+                self.assertIn("(stale_selection ", err)
+                replacement = json.loads(re.search(r"Replace the record with (\{.*?\}) or run", err)[1])
+                self.assertEqual(replacement["reason"], "legacy review")
+                if full:
+                    self.assertEqual(replacement["full_tree_inputs"], tip["full_tree_inputs"])
+                else:
+                    self.assertIn("selection", replacement)
+                    self.assertNotEqual(replacement["selection"], legacy)
+
+    def test_a_stale_selection_is_only_excused_by_base_side_unit_changes(self):
+        git = self.topic_history(extra_units=(self.REMOVED,))
+        self.local_suggestion(False)
+        # The pull request itself adds a consumer after its record was written.
+        self.commit_record(git, {"schema": 1, "selection": hashlib.sha256("\n".join(sorted(
+            f"{label} {path}" for label in sr.COMPILERS for path in (TU, self.REMOVED))).encode()).hexdigest(),
+            "reason": "outdated review"})
+        self.add_unit(self.ADDED)
+        git("add", self.ADDED)
+        git("commit", "--quiet", "-m", "topic adds a consumer")
+        self.ci_merge(git)
+        code, _, err = self.ci_run(False)
+        self.assertEqual(code, sr.EXIT_DEFERRED, err)
+        self.assertNotIn("stale selection", err)
+        # Outside a merge of the base, a moved selection is never excused.
+        git("checkout", "--quiet", "topic")
+        code, _, err = self.ci_run(False, "--base-ref", "main")
+        self.assertEqual(code, sr.EXIT_DEFERRED, err)
+
+    def test_refresh_rewrites_a_schema_1_record_in_place(self):
+        git = self.topic_history()
+        path = self.record("topic.json", {"schema": 1, "selection": "0" * 64, "reason": "keep this reason"})
+        code, out, err = self.run_with(self.consumers(True), "--base-ref", "main", "--max-pairs", "1",
+                                       "--refresh-deferral", f"{DEFERRALS}/topic.json")
+        self.assertEqual(code, 0, err)
+        self.assertIn("full-tree selection", out)
+        data = json.loads(path.read_text(encoding="utf-8"))
+        self.assertEqual(set(data), {"schema", "full_tree_inputs", "reason"})
+        self.assertEqual((data["schema"], data["reason"]), (1, "keep this reason"))
+        self.assertEqual(self.compiled, [])
+        # The refreshed local record is what the local gate now accepts.
+        code, _, err = self.run_with(self.consumers(True), "--base-ref", "main", "--max-pairs", "1")
+        self.assertEqual(code, 0, err)
+        self.assertIn(f"(full_tree_inputs {data['full_tree_inputs']})", err)
+        code, out, _ = self.run_with(self.consumers(True), "--base-ref", "main", "--max-pairs", "1",
+                                     "--refresh-deferral", f"{DEFERRALS}/topic.json")
+        self.assertEqual(code, 0)
+        self.assertIn("already pins the current full_tree_inputs", out)
+        code, out, err = self.run_with(self.consumers(False), "--base-ref", "main", "--max-pairs", "1",
+                                       "--refresh-deferral", f"{DEFERRALS}/topic.json")
+        self.assertEqual(code, 0, err)
+        self.assertIn("partial selection", out)
+        selection = json.loads(path.read_text(encoding="utf-8"))["selection"]
+        code, _, err = self.run_with(self.consumers(False), "--base-ref", "main", "--max-pairs", "1")
+        self.assertEqual(code, 0, err)
+        self.assertIn(f"(selection {selection})", err)
+        git("add", ".")
+        git("commit", "--quiet", "-m", "refreshed record")
+        self.ci_merge(git)
+        self.assertEqual(self.ci_run(False)[0], 0)
+        code, out, _ = self.run_with(self.consumers(False), "--base-ref", "main", "--max-pairs", "9",
+                                     "--refresh-deferral", f"{DEFERRALS}/topic.json")
+        self.assertEqual(code, 0)
+        self.assertIn("is not needed and was left unchanged", out)
+
+    def test_refresh_refuses_schema_2_missing_records_and_other_modes(self):
+        self.topic_history()
+        self.record("topic.json", {"schema": 2, "reviewed": [f"gcc {TU}"], "reason": "reviewed"})
+        for flags, message in (((), "only schema 1"), (("--all",), "needs the full diff"),
+                               (("--tu", TU), "needs the full diff")):
+            with self.subTest(flags=flags):
+                code, _, err = self.run_with(self.consumers(True), "--base-ref", "main", *flags,
+                                             "--refresh-deferral", f"{DEFERRALS}/topic.json")
+                self.assertEqual(code, sr.EXIT_ERROR, err)
+                self.assertIn(message, err)
+        code, _, err = self.run_with(self.consumers(True), "--refresh-deferral", f"{DEFERRALS}/missing.json")
+        self.assertEqual(code, sr.EXIT_ERROR)
+        self.assertIn("expected an existing regular file", err)
+
+    def test_schema_1_records_pin_exactly_one_fingerprint(self):
+        digest = "a" * 64
+        for data, valid in (({"schema": 1, "full_tree_inputs": digest, "reason": "r"}, True),
+                            ({"schema": 1, "selection": digest, "full_tree_inputs": digest, "reason": "r"}, False),
+                            ({"schema": 1, "full_tree_inputs": digest.upper(), "reason": "r"}, False),
+                            ({"schema": 1, "reason": "r"}, False),
+                            ({"schema": 2, "full_tree_inputs": digest, "reason": "r"}, False)):
+            with self.subTest(data=data):
+                content = json.dumps(data).encode()
+                if valid:
+                    self.assertEqual(sr.parse_override("x.json", content)["full_tree_inputs"], digest)
+                else:
+                    with self.assertRaises(sr.RatchetError):
+                        sr.parse_override("x.json", content)
 
 
 class WorkingTreeSelectionTests(unittest.TestCase):

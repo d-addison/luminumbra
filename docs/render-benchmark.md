@@ -83,6 +83,20 @@ python3 tools/perf/validate_render_capture.py build/quality.json \
   --qualified-renderer 'NVIDIA GeForce RTX 5070 Ti'
 ```
 
+Fixed-view v3 runs hold simulation, physics and water at the post-entry state
+through warmup, upload waits, measurement and the report frame. This applies
+to both Legacy and Ladder. Streaming, meshing, far-world preparation and
+uploads keep running. The hold starts before warmup because even one water
+update can queue a new far target behind the initial build. A real edit or
+unfinished mesh still counts against settlement. Profile flights and
+timelapses keep their own timing.
+
+Streaming pristine procedural chunks into the fixed view leaves the Ladder
+source unchanged. The producer tracks those chunks for future edits. Gaining
+or losing terrain or water authority still invalidates affected windows.
+Ending warmup changes the planning and admission allowance. Neither the
+transition nor the report capture requests another refresh.
+
 Add `--traversal tools/perf/fixtures/surface-flight.traversal` to the client
 command (omit the fixed-view frame count), and supply that same `--traversal`
 path to the checker. This example advances 1800 host ticks (60 seconds of
@@ -96,7 +110,7 @@ duration; it does not select camera poses or end the traversal. The measured
 frame count equals the expected tick count, within the 18000-frame capacity.
 Streaming transients inside the measured window are included. The example is
 surface flight only. The scripted workloads below use traversal v2 and artifact
-v4; edited-world bake qualification remains separate.
+v4. Native fixture recording uses the schedule below.
 
 ## Far budget observations (issue #133)
 
@@ -133,6 +147,19 @@ recording its peak, so the budget reader preserves both values even when
 breakdown and unsigned counter bounds. Serialization runs after measurement. Storage is
 bounded to 36000 fixed observations, checked before allocation. Overflow
 refuses evidence through `storage_complete=false` rather than overwriting rows.
+
+The `work_scope` value `per_render_frame` identifies `frames[].tiers[].work`
+as the work of that render. A settled frame can have zero work even after a
+large fill. Each of the five entries in `work_totals` identifies its `tier`
+and sums the same nine counters in two windows. `capture` includes every
+recorded render from the armed origin, including loading and warmup.
+`measured` includes only renders with a `timing_frame`. Multiple renders
+joined to one timing frame each contribute once. The reader checks both
+totals against the rows. Older v1 captures omit both new fields.
+Completions include failed builds. A successful retry contributes another
+dispatch and completion, and the rejected attempt stays in `rejected`.
+The separate `far_world` tier field `request_rejected` counts tiles that
+remain in that state at the time of the observation.
 
 `fills` records the cold event separately from epoch, edit/bake, cohort and
 coverage-loss refill events. Each event retains its origin, explicit cohort
@@ -185,6 +212,28 @@ to wanted in every tier, no pending/building/ready work, rejected or evicted til
 horizon refusal, incomplete water coverage or draw refusal. Tile and tier wanted
 counts must agree. This reports current far coverage, without
 certifying the independent station expected-set or 90-second qualification gate.
+
+Once a session has admitted a Ladder target, the last benchmark warmup
+frame also waits for its outstanding builds and uploads. These extra renders
+use the existing upload wait allowance and stay in `cold_or_settling`.
+The fill deadline still starts at the original observation boundary. A change
+in committed generation starts an `edit_bake` observation, including the first
+publication after a frame with generation zero. The label records the change
+and has no effect on worker lifetime.
+
+Each measured row includes `captured`, `complete`, `advancement_occurred`,
+`ladder_water_available`, `frame_upload.horizon_refused` and five `tiers`.
+The tier summaries include water, rejection and eviction counts. Work counts
+are per-frame deltas. A session tile starts with age zero on dispatch.
+`oldest_building_age_frames` counts subsequent handoff advances and
+`stuck_building` counts builds at least 240 advances old. This diagnostic
+threshold never cancels a worker. Validation checks the actual measured
+window length. It refuses an effective Ladder run if a tier has builds in
+flight on every frame without an upload, a gain in settled or covering tiles,
+or a frame with more completions than rejections. This excludes repeated
+dispatch refusals and counts progress between the first and last frames.
+The benchmark writes a final snapshot with tile details to
+`last-known-runtime.json` at `render_benchmark_complete`.
 
 Each row's `settings` records resolved `gns_compiled` (standalone
 GameNetworkingSockets build availability, including both enabled and disabled
@@ -255,6 +304,183 @@ suites cover refusal controls and repair of individual measured frames.
 `RenderBenchmarkMeasuredFrameBounds` registers strict v2/v3 frame-count refusals,
 and `RenderBenchmarkIsolationSubmission` checks isolation reporting. The
 existing native runner cases require far-mode rows and the dynamic startup log.
+
+### Far submission and CPU attribution
+
+Use `avg` for measured means and `frame_samples` in v3/v4 for individual
+ticks. Sum multiple render calls within a tick before averaging. Older
+captures may omit this entire group.
+
+| Field | Scope |
+|---|---|
+| `cpu_far_session_ms` | World session preparation before `cpu_prepare_ms`, including host refresh, wanted-set construction, worker wait and controller pump |
+| `cpu_far_wait_ms` | Streaming job drain inside that session |
+| `cpu_far_pump_ms` | Controller pump inside that session |
+| `cpu_far_submit_ms` | Ladder submission inside `cpu_gbuffer_ms`, including immediate fallbacks |
+| `far_mdi_commands` | Successfully submitted indirect draw commands |
+| `far_mdi_indices` | Indices in those commands |
+
+The adjacent prepare, shadow, G-buffer and post CPU timers span preparation
+through the render epilogue. Static prop work is already in G-buffer. Subtract
+the four phases and the session once from `render_frame_wall_ms` to inspect
+remaining overhead. Swap is outside `cpu_submit_ms`. GPU timestamps can
+overlap CPU work. Cloud dome and composite are children of skybox.
+
+The default far path submits per-tile uniforms and uses unmapped pooled
+geometry. Compare these switches in separate processes with the same
+surface-flight traversal and ladder diagnostic declaration. Pool creation
+precedes rendering. The four-arm flat-lands sweep remains unchanged.
+
+| Token in `LUMIN_PERF_LEVERS_OFF` | Effect |
+|---|---|
+| `far_uniform_draws` | Use multi-draw indirect for the eligible pooled prefix. Diagnostics and immediate fallbacks keep their original submission order. |
+| `far_unmapped_geometry` | Request persistent coherent geometry mapping where supported. |
+| `far_command_reuse` | Upload staged records and indirect commands every pass, even when the bytes match. Use with `far_uniform_draws`. |
+| `far_copy_wait` | Restore the earlier pre-pump worker drain, including camera requests during planning or admission. |
+| `far_wait_prune` | With `far_copy_wait` also off, drain even on readiness-only pumps. |
+| `far_flat_records` | With `far_uniform_draws` off, restore the dependent fragment SSBO lookup. Uniform submission is a negative control. |
+| `far_pool_split` | Restore 64 MiB vertex and 32 MiB index storage. The new split is 40 and 56 MiB within the same 96 MiB store. Custom capacities and tier admission stay independent. |
+| `far_visibility` | Submit every serving tile, including those outside the view or completely masked by settled children. |
+| `shadow_reuse` | Restore the original cascade schedule without checking for identical opaque caster and transform inputs. |
+| `ladder_sky_skip` | Shade the full lighting quad when the ladder is active. |
+| `cloud_reuse` | Redraw the reduced dome on every frame. |
+| `ssao_fast_filter` | Restore the full horizon math and original bilateral and box filters. |
+| `gpu_timer_poll` | Poll both legacy pass timestamp endpoints before reading results. |
+
+The session still prepares saved sources only at a tick boundary with publication
+fenced. The default drain runs immediately before copying published chunks,
+including when the controller starts a queued successor. Committed reads,
+frozen sampling and admission do not need this fence. Save and world retirement
+retain their independent drains. `cpu_far_pump_ms` excludes `cpu_far_wait_ms`
+even when the latter runs inside the pump.
+
+Compare both orders and check the actual indirect counts. Join measured
+`far_budget.frames[].timing_frame` to `frame_samples[].frame` for tier draws,
+indices, refusals and uploads. Report unsettled frames separately and check
+streaming and simulation time for work displaced by a shorter session wait.
+
+### Ladder submission and pass checks
+
+The matched audit workload needed about 99.7 MiB for indices alone. A single
+96 MiB store cannot hold the complete working set. Pool exhaustion retains
+the ordered immediate fallback. The MDI shader now fetches the record in the
+vertex stage and passes flat values to the fragment stage. Geometry and live
+cell reads still implement exact ownership, including constant-axis handling
+at half-open boundaries. A single run comparing MDI with uniform submission
+cannot separate shader cost from mapping cost. Keep uniform draws as the
+default until the native comparison demonstrates a gain.
+
+The session handoff checks decoded bounds including water against the
+jittered zero-to-one frustum. A tile also qualifies for rejection when its
+entire box lies strictly inside the finer radius, tile domain and all four
+eligible child height spans. Ambiguous edges, missing bounds and possible
+tree impostor roots keep the draw. This uses the ladder's existing coverage
+proof. A previous frame's occlusion history cannot establish current ownership
+through streaming holes. Horizon station qualification, terrain coverage
+probes, paired replay and offscreen views retain all draws. Tier index counts follow the submitted serving
+geometry even when the current target differs. The headless
+`FarVisibilitySurfaceFlight` detector uses the actual traversal poses with a
+fully resident 128×128 quad sheet per wanted key. Its XML properties report
+the two index totals, independent of worker scheduling. They are synthetic
+work counts. Use `far_budget` for the actual streamed workload.
+
+A cascade may retain its depth only on consecutive frames with identical
+light-space transform, camera, light, raster culling, terrain revision, shader
+and resize generation. Uploads, removals and culling hierarchy changes
+invalidate the revision. Animated tree layers, glass, explicit amortisation
+schedules, forced captures and frozen replay keep their own refresh rules.
+Far tiles remain outside the shadow caster set.
+
+Lighting tests against the separate D32F depth copy when the sky composite
+will replace the clear background. Every positive reversed depth, including
+distant ladder geometry, still uses the original depth for reconstruction.
+Studio and contribution diagnostics remain excluded. The reduced dome can
+be reused only with identical shader inputs and valid retained storage.
+Translation is absent from the sky transform. Daylight disables both animated
+night terms. Wind scroll, weather, orientation, projection, sky LUT updates,
+shader changes and night animation invalidate reuse. Full-resolution skies
+and the depth-tested composite still run normally.
+
+Quality 3 already runs half-resolution GTAO. Out-of-radius samples have zero
+horizon influence. The bilateral pass reuses its validated center with unit
+weight. The full-resolution blur uses nine gathers to sum the same 25 nearest
+texels in the original order. The headless test compares R16F on both depth
+paths across qualities 0–3.
+
+### Present and native confirmation
+
+The supplied base runs averaged 9.49 and 9.34 ms in present. On 1,474 and
+1,448 of their 1,800 frames CPU submit was shorter than GPU frame time.
+Their median present times on those frames were 9.60 and 9.45 ms. The
+corresponding MDI medians were 10.84 and 10.72 ms. Swap is measured around
+`glfwSwapBuffers` with interval zero. There is no unconditional finish,
+flush or screenshot in that interval. The legacy ring now tests the later
+timestamp of each issued pair before consuming either endpoint, following the
+[same-type query ordering rule](https://registry.khronos.org/OpenGL/specs/gl/glspec46.core.pdf#page=72).
+The separate benchmark ring can still wait before reusing a pending slot
+at frame start. Its final drain is outside measurement.
+
+For a driver trace, align the CPU swap interval with GPU command execution,
+pending presents, compositor scheduling and display retirement in Nsight
+Systems and GPUView. Check whether queued work drains during swap, how many
+presents are pending, and whether vendor frame limiting or the desktop
+compositor holds an idle GPU. Inspect timestamp retrieval at slot reuse,
+buffer uploads, sync waits and readbacks on the submitting thread. Compare
+frame wall as well as present so a shifted stall is visible. Preserve the
+captured driver settings and frame pacing. The query lever isolates polling
+overhead and makes no assumption about the driver's wait reason.
+
+### Mirrored ladder sweep
+
+Use one native Release build and a quiet Windows RTX host. Keep the original
+Ultra revision 1 settings, scale 1, grass density 2, grass fade 159–160 m
+and near refinement enabled. Run from the repository root in PowerShell.
+The order starts with every lever enabled, then disables one lever per arm.
+Additional MDI arms isolate mapping, record lookup and pool split. The
+second half reverses the entire first half.
+
+```powershell
+$exe = ".\build\release\bin\luminumbra_client_app.exe"
+$root = Join-Path $PWD ("runs\mdi-audit-" + (Get-Date -Format yyyyMMdd-HHmmss))
+$order = python3 -B tools/perf/report_perf_levers.py --ladder-order | ConvertFrom-Json
+if ($LASTEXITCODE -ne 0) { throw "Missing sweep order" }
+$previous = $env:LUMIN_PERF_LEVERS_OFF
+try {
+    for ($i = 0; $i -lt $order.Count; $i++) {
+        $off = $order[$i]
+        $dir = Join-Path $root ("{0:D2}-arm" -f $i)
+        New-Item -ItemType Directory -Path $dir | Out-Null
+        $overrides = @{"cli:--far-ladder-diagnostics" = "true"}
+        Remove-Item Env:LUMIN_PERF_LEVERS_OFF -ErrorAction SilentlyContinue
+        if ($off) {
+            $env:LUMIN_PERF_LEVERS_OFF = $off
+            $overrides["env:LUMIN_PERF_LEVERS_OFF"] = $off
+        }
+        $decl = Join-Path $dir "ladder-overrides.json"
+        [IO.File]::WriteAllText($decl, ($overrides | ConvertTo-Json -Compress),
+                                [Text.UTF8Encoding]::new($false))
+        & $exe --no-audio --hidden-window --render-benchmark (Join-Path $dir "far-mdi.json") `
+            --render-benchmark-schema v3 --capture-size 3840x1600 --perf-profile quality `
+            --render-benchmark-warmup 400 --traversal tools/perf/fixtures/surface-flight.traversal `
+            --far-ladder-diagnostics --declare-render-overrides $decl *> (Join-Path $dir "client.log")
+        if ($LASTEXITCODE -ne 0) { throw "Capture failed for arm $i" }
+    }
+} finally {
+    $env:LUMIN_PERF_LEVERS_OFF = $previous
+}
+python3 -B tools/perf/report_perf_levers.py --ladder $root
+```
+
+Report both half deltas and the full-window mean, p50, p95 and p99 for
+session, wait, pump, far submit, CPU submit, present, frame wall, GPU frame,
+G-buffer, shadow, lighting, depth blit, cloud dome and composite, SSAO and blur.
+Check simulation and streaming averages, effective mode, settlement, serials,
+refusals, tier draws, indices, uploads and MDI commands and indices. The
+reporter joins the measured timing frames, checks camera and override
+identity and includes a second comparison for ticks with matching serials,
+settlement, tier draws, indices and upload counts. A null matched delta means
+no matched ticks. Visibility deliberately changes submitted work, so retain
+the complete 1,800-tick comparison. Positive off-minus-on means savings.
 
 ## Artifact v3
 
@@ -402,7 +628,7 @@ traversal v1 retain their existing contracts. V4 requires one of these scripts:
 
 | Script in `tools/perf/fixtures` | Workload | Fixed schedule at 30 ticks/second |
 |---|---|---|
-| `cave.traversal` | `cave` | Prepare a connected shaft/tunnel with tick-zero digs, descend from Y=80 to Y=-8 by tick 600, traverse to X=56 by tick 1200, hold through 1800 |
+| `cave.traversal` | `cave` | Prepare the shaft at tick zero, finish the tunnel at tick 120, commit and bake at 180, descend from Y=80 to Y=-8 by tick 600, traverse to X=56 by tick 1200, hold through 1800 |
 | `edit.traversal` | `edit` | Dig at tick 120 and fill at tick 300, both at (8,12,8), radius 8 m; hold the camera throughout |
 | `region-crossing.traversal` | `region_crossing` | Travel from X=8 to X=2056 by tick 600, return during ticks 900–1500, hold through 1800 |
 | `save-load.traversal` | `save_load` | Save at tick 240, reload at 300, hold through 1200, resume the path through 1800 |
@@ -451,6 +677,13 @@ workload permits only the action sequence in the table; unsupported versions,
 workloads, malformed/truncated fields and trailing tokens refuse. Both parsers
 accept LF and CRLF; scripts use ASCII tokens and whitespace, within the existing
 1 MiB file bound. Files that change size during native reading refuse.
+
+A cave or edit script can end with `commit_and_bake <tick>` after its final
+positive edit tick, within the measured window. The canonical cave and edited
+scripts require this directive. The checkpoint commits a new snapshot, verifies
+the identified edit by reading the committed terrain and encodes V1–V5 tiles
+from that generation in memory. The final edited-world fill runs at tick 1360
+and the checkpoint runs at 1380.
 
 Cave preparation uses the normal terrain edit/remesh path to establish a fixed
 route, rather than searching for a different entrance at runtime. Qualification
@@ -545,7 +778,8 @@ additional required evidence is:
 | `windows.warmup` | Every warmup `frame_wall_samples_ms`, plus distribution with p50/p95/p99/max/MAD, sample and unavailable counts |
 | `windows.measured` | Full measured frame-wall distribution, identical to the top-level distribution |
 | Each window's `foliage` | Actual `instances`, density-admitted `candidates`, submitted `candidate_slots`, `backend` (CPU/GPU), `observation: "window_end"` |
-| `workload.actions` | Observed tick, action name, success and modified chunk count; dig/fill in the edit workload must change terrain |
+| `workload.actions` | Observed tick, action name, success and modified chunk count; each measured dig/fill must change terrain |
+| `workload.checkpoint` | When scripted, the final edit and commit ticks and frames, commit success, previous and committed generation, snapshot digest and V1–V5 generations, tile/brick counts and encoded tile digests |
 | `workload.observations` | Consecutive tick/frame IDs, menu/pause state and visible document, region key/transitions, far/cave policies, underground and camera-in-air flags, terrain uploads, foliage build generation, queue counters and settled flag |
 
 Startup is elapsed time for initialization, not a rendered frame distribution.
@@ -768,9 +1002,10 @@ For planning alone, omit the second invocation and its exit check. The plan
 records the selected overlay, display, profile, timing target and both commands
 for each ready cell. Run through the runner so it stages the overlay, override
 declaration and traversal snapshot. A full run returns 3 when some cells remain
-unevaluated and no other failures occur. Only surface flight currently has all
-inputs. Twelve fixed-view cells need recorded poses, twelve need native pose
-confirmation and eight need canonical cave-walk or edited-world-tour scripts.
+unevaluated and no other failures occur. All three traversal scripts are pinned.
+For native pose and world identity recording, follow `tools/perf/qualification/README.md`.
+The recording plan covers all 36 rendering cells and 32 far-budget cells.
+Hidden v4 checkpoint observations carry no render floor verdict.
 
 Each measured artifact retains `frame_samples` and the validated distributions.
 The aggregate includes the distributions and `verdict.target.p99_met` for both
@@ -1008,15 +1243,30 @@ runs produce no dump or image copies. POSIX retains its existing launch behavior
 Failure evidence uses a fresh `native-failure-*` directory beside the process
 receipt, under `test-artifacts` for integrated tests. The `native_diagnostics`
 receipt field records exception code, instruction address, access type/address,
-registers, loaded module paths/bases, retention status and image hashes. A normal
-minidump retains exception context, thread stacks and modules; full process memory
-is excluded. Capture requires the faulting thread's stack/context and rejects
-partial or mismatched dumps. Timeout evidence explicitly reports no exception dump.
-The collector holds loaded image file handles and copies the launch executable
-only when its SHA-256 matches the launch receipt, plus relevant GL/Vulkan modules
-including Mesa. Adjacent PDB and debug files are retained as symbol candidates;
-their debugger build identity still needs validation. Missing or failed evidence
-is an explicit error and cannot make a crash or timeout pass.
+registers, loaded module identities, retention status and image hashes.
+Before fixture cleanup, the collector writes `exception.dmp` and a portable
+`manifest.json`. It checks the exception and registers against the debug event
+and requires a module list and thread stacks with contexts. Timeout evidence
+explicitly reports no exception dump.
+
+The manifest uses module basenames, load addresses, PE image identities and
+file versions or SHA-256 hashes. The collector copies the executable and loaded
+graphics modules, including Mesa, through the loader's file handles. It checks
+the executable against the launch SHA-256 and each retained image against the
+dump. The `symbols` field identifies the PDB matching the executable's CodeView
+GUID and age or the MinGW executable with embedded DWARF information and line
+tables. Additional adjacent symbol files remain candidates. Raw dumps include
+stack memory and can contain paths. Treat the diagnostic artifacts as sensitive.
+
+Both Windows jobs run `tools/perf/render_crash_bundle.py` before the test
+evidence upload, including after CTest failures. For verified crashes,
+`test-artifacts/render-crashes.json` lists each case, bundle, executable hash
+and the faulting module and relative address when the instruction maps to an
+image. To recheck a downloaded bundle,
+run `python3 -B tools/perf/render_crash_bundle.py --bundle <native-failure-directory>`.
+The validator checks file hashes and reconstructs the manifest from the dump and
+retained images. Missing or mismatched evidence fails validation. A crash or
+timeout still fails the original test.
 
 Collection caps are 512 live module handles, 32 image/symbol files, 512 MiB total
 image/symbol bytes, 1 MiB copy blocks and a 64 MiB dump enforced before each dump
@@ -1029,13 +1279,13 @@ native access violation remains unresolved until matching CI evidence locates it
 cause; these diagnostics claim no rendering fix.
 
 Windows CTest also registers `RenderCrashCaptureWindows.test_success_and_expected_refusal`
-and `RenderCrashCaptureWindows.test_unhandled_access_violation`. These use real
-debug events with eight-second child deadlines: expected exits retain no images,
-and an unhandled native-thread read fault requires a validated bounded dump,
-registers and a matching retained executable. Their logs and receipts remain in
-`test-artifacts/render-debugger` for both Windows uploads. Device-free mocks do
-not establish native debugger correctness; native smoke execution and diagnosis
-of the original render crash remain pending Windows evidence.
+and `RenderCrashCaptureWindows.test_unhandled_access_violation`. Expected exits
+retain no images. The second case launches `render_measurement_test` in a
+Windows-only helper mode that loads the graphics libraries and faults on a
+worker thread. The test checks that the faulting instruction lies inside the
+retained executable and that its symbols and the staged Mesa hashes match.
+Both uploads retain the smoke evidence in `test-artifacts/render-debugger`.
+Native verification and diagnosis of the original render crash remain pending.
 
 Terminal shutdown now emits seven timestamped `Shutdown stage:` breadcrumbs:
 `query_cleanup_started`, `query_cleanup_finished`, `world_readers_drain_started`,

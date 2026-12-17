@@ -1,5 +1,6 @@
 #include "SaveTransaction.h"
 #include "PublicationFilesystem.h"
+#include "SimulationPendingState.h"
 #include "core/CaptureContentPaths.h"
 #include "core/FilesystemPath.h"
 
@@ -12,6 +13,7 @@
 #include "WorkerBoundary.h"
 #include "WorldSaveService.h"
 #include "fields/EnergyFieldState.h"
+#include "world/FarAuthorityOverlay.h"
 
 #include "nlohmann/json.hpp"
 
@@ -1666,12 +1668,15 @@ ReceiptRemoval ReceiptRemovalFor(const fs::path& save_dir,
 // carrier flush can qualify every earlier removal on that same NTFS volume.
 // Vectors are bounded by the existing journal byte and member limits.
 detail::NamespaceRetirementOutcome
-CompleteReceipts(const fs::path& save_dir,
-                 JournalDocument& document,
-                 const std::vector<ReceiptRemoval>& removals,
-                 ArtifactIdentity& control,
-                 std::vector<std::string>* errors,
-                 const RemovalJournalVerification* verification = nullptr) {
+CompleteReceiptsImpl(const fs::path& save_dir,
+                     JournalDocument& document,
+                     const std::vector<ReceiptRemoval>& removals,
+                     ArtifactIdentity& control,
+                     std::vector<std::string>* errors,
+                     const RemovalJournalVerification* verification) {
+    // Test observation only. Without an installed probe none of this runs.
+    detail::RecoveryBarrierProbe* const probe = detail::ActiveRecoveryBarrierProbe();
+    std::vector<detail::NamespaceReceiptPhase> entry_phases;
     const auto fail = [&] {
         AddError(errors, "cannot complete recorded snapshot namespaces");
         return detail::NamespaceRetirementOutcome::Failed;
@@ -1718,6 +1723,9 @@ CompleteReceipts(const fs::path& save_dir,
     // Explicit invalidation must be durable before a resurrected entry is removed.
     if (!RecordReceipts(save_dir, document, resets, 0, control, errors, nullptr, true))
         return fail();
+    if (probe)
+        for (const auto& removal : removals)
+            entry_phases.push_back(removal.receipt->completion.phase);
     std::vector<RetirementReceipt*> namespace_done;
     for (std::size_t i = 0; i < removals.size(); ++i) {
         const auto& removal = removals[i];
@@ -1733,10 +1741,15 @@ CompleteReceipts(const fs::path& save_dir,
             return fail();
 #if !defined(_WIN32)
         // Keep each directory barrier before advancing to its parent's removal.
-        if (!WorldSaveService::durable_flush_directory(
-                NearestExistingDirectory((save_dir / receipt.path).parent_path()), errors) ||
-            !WorldSaveService::durable_flush_directory(
-                NearestExistingDirectory(removal.stage.directory), errors))
+        const auto parent_sync = [&](std::uint8_t slot, const fs::path& directory) {
+            return detail::ObserveRecoveryBarrier(
+                detail::RecoveryBarrier::ReceiptParentSync,
+                slot,
+                [&] { return WorldSaveService::durable_flush_directory(directory, errors); },
+                static_cast<std::uint8_t>(i));
+        };
+        if (!parent_sync(0, NearestExistingDirectory((save_dir / receipt.path).parent_path())) ||
+            !parent_sync(1, NearestExistingDirectory(removal.stage.directory)))
             return fail();
 #endif
         if (receipt.completion.phase == detail::NamespaceReceiptPhase::Prepared)
@@ -1747,8 +1760,8 @@ CompleteReceipts(const fs::path& save_dir,
         return fail();
     std::vector<RetirementReceipt*> flush_observed;
     bool all_retired = true;
-    for (const auto& removal : removals) {
-        auto& receipt = *removal.receipt;
+    for (std::size_t i = 0; i < removals.size(); ++i) {
+        auto& receipt = *removals[i].receipt;
         if (receipt.completion.phase != detail::NamespaceReceiptPhase::NamespaceDone)
             continue;
         report_snapshot_step("crash-before-namespace-completion", save_dir / receipt.path);
@@ -1758,6 +1771,17 @@ CompleteReceipts(const fs::path& save_dir,
             latest_flush = FlushReceiptCarrier(RecoveryControl(save_dir, document), control);
         if (!latest_flush.succeeded)
             return fail();
+        if (probe) {
+            detail::RecoveryBarrierEvent decision;
+            decision.barrier = detail::RecoveryBarrier::ReceiptNamespaceFlush;
+            decision.role = detail::CurrentRecoveryMemberRole();
+            decision.item = static_cast<std::uint8_t>(i);
+            decision.succeeded =
+                detail::QualifiesNamespaceFlush(receipt.completion.stable_volume, latest_flush);
+            decision.flush = latest_flush;
+            decision.stable_volume = receipt.completion.stable_volume;
+            probe->record(decision);
+        }
         if (!detail::QualifiesNamespaceFlush(receipt.completion.stable_volume, latest_flush)) {
             all_retired = false;
             continue;
@@ -1787,8 +1811,39 @@ CompleteReceipts(const fs::path& save_dir,
     // A completed receipt that appends nothing still needs this call's check.
     if (verification && !verification->verify(errors))
         return fail();
+    if (probe) {
+        for (std::size_t i = 0; i < removals.size(); ++i) {
+            const auto& receipt = *removals[i].receipt;
+            detail::RecoveryBarrierEvent phase;
+            phase.barrier = detail::RecoveryBarrier::ReceiptPhase;
+            phase.role = detail::CurrentRecoveryMemberRole();
+            phase.item = static_cast<std::uint8_t>(i);
+            // Only a receipt this call retired claims a qualifying barrier.
+            phase.retired = std::find(retired.begin(), retired.end(), &receipt) != retired.end();
+            phase.succeeded = receipt.retired;
+            phase.entry_phase = entry_phases[i];
+            phase.phase = receipt.completion.phase;
+            phase.stable_volume = receipt.completion.stable_volume;
+            probe->record(phase);
+        }
+    }
     return all_retired ? detail::NamespaceRetirementOutcome::Retired
                        : detail::NamespaceRetirementOutcome::Retained;
+}
+
+detail::NamespaceRetirementOutcome
+CompleteReceipts(const fs::path& save_dir,
+                 JournalDocument& document,
+                 const std::vector<ReceiptRemoval>& removals,
+                 ArtifactIdentity& control,
+                 std::vector<std::string>* errors,
+                 const RemovalJournalVerification* verification = nullptr) {
+    detail::RecoveryBarrierScope batch(detail::RecoveryBarrier::ReceiptsComplete);
+    const auto outcome =
+        CompleteReceiptsImpl(save_dir, document, removals, control, errors, verification);
+    batch.set_outcome(static_cast<std::uint8_t>(outcome),
+                      outcome == detail::NamespaceRetirementOutcome::Retired);
+    return outcome;
 }
 
 detail::NamespaceRetirementOutcome
@@ -1815,7 +1870,28 @@ bool CompleteRemoval(const fs::path& save_dir,
                      std::vector<std::string>* errors,
                      bool directory = false,
                      const BoundPublicationStage* stage = nullptr,
-                     const RemovalJournalVerification* verification = nullptr) {
+                     const RemovalJournalVerification* verification = nullptr);
+
+// Test observation only: volume evidence for a completed barrier. Callers use it
+// only while a probe is installed, so production paths never pay for the lookup.
+detail::StableVolumeIdentity StableVolumeOf(const fs::path& path) {
+    ArtifactIdentity identity{};
+    bool missing = false;
+    detail::StableVolumeIdentity volume{};
+    if (!WorldSaveService::artifact_identity(path, identity, missing, false, 1, &volume))
+        return {};
+    return volume;
+}
+
+bool CompleteRemovalImpl(const fs::path& save_dir,
+                         JournalDocument& document,
+                         const fs::path& path,
+                         const ArtifactIdentity& identity,
+                         ArtifactIdentity& control,
+                         std::vector<std::string>* errors,
+                         bool directory,
+                         const BoundPublicationStage* stage,
+                         const RemovalJournalVerification* verification) {
 #if !defined(_WIN32)
     const auto recorded_slot = stage ? stage->directory / stage->name : fs::path{};
     if (document.current_schema &&
@@ -2106,6 +2182,23 @@ bool RetirePublicationAliases(const fs::path& save_dir,
 
 // Undo is replayable: the identity of a restoration is itself journaled before publication.
 // Never overwrite an occupant merely because its bytes differ from the old commit.
+bool CompleteRemoval(const fs::path& save_dir,
+                     JournalDocument& document,
+                     const fs::path& path,
+                     const ArtifactIdentity& identity,
+                     ArtifactIdentity& control,
+                     std::vector<std::string>* errors,
+                     bool directory,
+                     const BoundPublicationStage* stage,
+                     const RemovalJournalVerification* verification) {
+    detail::RecoveryBarrierScope removal(detail::RecoveryBarrier::RemovalComplete);
+    if (!CompleteRemovalImpl(
+            save_dir, document, path, identity, control, errors, directory, stage, verification))
+        return false;
+    removal.succeed();
+    return true;
+}
+
 bool RollbackEntries(const fs::path& save_dir,
                      JournalDocument& document,
                      ArtifactIdentity& control,
@@ -2146,6 +2239,12 @@ bool RollbackEntries(const fs::path& save_dir,
     }
     for (auto* entry : order) {
         const auto destination = save_dir / entry->path;
+        // Test observation only: attribute every completed barrier in this
+        // restoration to the member it serves.
+        detail::ScopedRecoveryMember member(entry->path == kSnapshotIndexRelativePath
+                                                ? detail::RecoveryMemberRole::Index
+                                                : detail::RecoveryMemberRole::Payload);
+        detail::RecoveryBarrierScope entry_barrier(detail::RecoveryBarrier::RollbackEntry);
         ArtifactIdentity current{};
         bool missing = false;
         bool previous_bytes = false;
@@ -2294,6 +2393,9 @@ bool RollbackEntries(const fs::path& save_dir,
         if (!WorldSaveService::durable_flush_directory(
                 NearestExistingDirectory(destination.parent_path()), errors))
             return false;
+        if (entry_barrier.observing())
+            entry_barrier.set_volume(StableVolumeOf(destination.parent_path()));
+        entry_barrier.succeed();
     }
     return true;
 }
@@ -2653,10 +2755,10 @@ bool IsolateRetainedJournal(const fs::path& save_dir,
     return true;
 }
 
-bool FinishJournal(const fs::path& save_dir,
-                   JournalDocument& document,
-                   ArtifactIdentity control,
-                   std::vector<std::string>* errors) {
+bool FinishJournalImpl(const fs::path& save_dir,
+                       JournalDocument& document,
+                       ArtifactIdentity control,
+                       std::vector<std::string>* errors) {
     if (!document.current_schema)
         return FinishLegacyJournal(save_dir, document, control, errors);
     const auto journal = journal_directory(save_dir);
@@ -2815,6 +2917,18 @@ bool FinishJournal(const fs::path& save_dir,
         false,
         &carrier_slot,
         &ReceiptFor(document, "journal").completion.stable_volume);
+}
+
+bool FinishJournal(const fs::path& save_dir,
+                   JournalDocument& document,
+                   ArtifactIdentity control,
+                   std::vector<std::string>* errors) {
+    detail::ScopedRecoveryMember member(detail::RecoveryMemberRole::Journal);
+    detail::RecoveryBarrierScope finish(detail::RecoveryBarrier::JournalFinish);
+    if (!FinishJournalImpl(save_dir, document, control, errors))
+        return false;
+    finish.succeed();
+    return true;
 }
 
 // Receipt names are a closed, bounded inventory in the save root. They remain
@@ -3029,10 +3143,17 @@ bool member_path_allowed(std::string_view relative_path) {
         relative_path == "chunks/region/plant-identities.json" ||
         relative_path == "chunks/region/creature-entities.json" ||
         relative_path == "chunks/region/container-state.ctn" ||
+        relative_path == SimulationPendingState::kMember ||
         relative_path == "chunks/region/ground-objects.json" ||
         relative_path == "chunks/region/field-pages.fpg" ||
         relative_path == "chunks/region/active-regions.arl") {
         return true;
+    }
+    if (relative_path.starts_with("far/")) {
+        const auto key = World::ParseFarOverlayFileName(relative_path.substr(4));
+        return key && key->tx >= -World::kFsv1MaxAbsTileIndex &&
+               key->tx <= World::kFsv1MaxAbsTileIndex && key->tz >= -World::kFsv1MaxAbsTileIndex &&
+               key->tz <= World::kFsv1MaxAbsTileIndex;
     }
     constexpr std::string_view kPrefix = "chunks/region/r.";
     constexpr std::string_view kSuffix = ".lmr";
@@ -3052,7 +3173,11 @@ bool member_path_allowed(std::string_view relative_path) {
 
 std::string encode_snapshot_index(const SnapshotIndex& index) {
     nlohmann::json root = nlohmann::json::object();
-    root["schema"] = kSnapshotIndexSchema;
+    const bool has_far_members =
+        std::ranges::any_of(index.members, [](const SnapshotMember& member) {
+            return member.path.starts_with("far/");
+        });
+    root["schema"] = has_far_members ? kFarSnapshotIndexSchema : kSnapshotIndexSchema;
     root["generation"] = index.generation;
     root["tick"] = index.tick;
     root["txn_id"] = index.txn_id;
@@ -3096,7 +3221,8 @@ bool decode_snapshot_index(std::string_view bytes, SnapshotIndex& out, std::stri
         return false;
     }
     const nlohmann::json* schema = Field(root, "schema");
-    if (!schema || !schema->is_string() || schema->get<std::string>() != kSnapshotIndexSchema) {
+    const bool far_schema = schema && *schema == kFarSnapshotIndexSchema;
+    if (!schema || !schema->is_string() || (!far_schema && *schema != kSnapshotIndexSchema)) {
         error = "unsupported snapshot schema";
         return false;
     }
@@ -3188,6 +3314,12 @@ bool decode_snapshot_index(std::string_view bytes, SnapshotIndex& out, std::stri
         }
         member.bytes = member_bytes->get<std::uint64_t>();
         member.generation = member_generation->get<std::uint64_t>();
+        if (member.path.starts_with("far/") &&
+            (!far_schema || member.cls != MemberClass::Derived || !member.generation ||
+             member.generation > index.generation || member.bytes > World::kFsv1MaxFileBytes)) {
+            error = "invalid far overlay member";
+            return false;
+        }
         index.members.push_back(std::move(member));
     }
     out = std::move(index);
@@ -3644,6 +3776,18 @@ bool SaveTransaction::begin(std::vector<std::string>* errors) {
         if (m_previous.generation == std::numeric_limits<std::uint64_t>::max() ||
             m_previous.txn_id == std::numeric_limits<std::uint64_t>::max()) {
             AddError(errors, "snapshot generation identity exhausted");
+            release_registration();
+            return false;
+        }
+        if (m_digest_fn == &WorldSaveService::member_digest &&
+            std::any_of(m_previous.members.begin(),
+                        m_previous.members.end(),
+                        [](const SnapshotMember& member) {
+                            return member.path == WorldSaveService::kPlantPath ||
+                                   member.path == WorldSaveService::kRetiredPlantPath ||
+                                   member.path == "chunks/region/world-manifest.json";
+                        }) &&
+            !WorldSaveService::read_plant_cursor(m_save_dir, m_plantCursor, errors)) {
             release_registration();
             return false;
         }
@@ -4233,7 +4377,10 @@ bool SaveTransaction::protect(const std::vector<std::string>& relative_paths,
                 missing = input.missing();
                 if (!missing && (!input.identity(entry.previous_identity) ||
                                  !input.version(entry.previous_version) ||
-                                 !input.read(previous, kMaxUndoBytes))) {
+                                 !input.read(previous,
+                                             rel == SimulationPendingState::kMember
+                                                 ? SimulationPendingState::kMaxFileBytes
+                                                 : kMaxUndoBytes))) {
                     AddError(errors, "unreadable or oversized transaction member: " + rel);
                     return false;
                 }
@@ -4554,6 +4701,20 @@ bool SaveTransaction::commit(std::vector<std::string>* errors) {
         return false;
     }
     try {
+        // A chunk-only creator may publish its first manifest directly. It still
+        // needs a roster before we enumerate and digest the initial generation.
+        if (m_digest_fn == &WorldSaveService::member_digest && !was_indexed() &&
+            !member_is_protected(WorldSaveService::kPlantPath) &&
+            std::any_of(m_entries.begin(),
+                        m_entries.end(),
+                        [](const Entry& entry) {
+                            return entry.action == "create" &&
+                                   entry.path == "chunks/region/world-manifest.json";
+                        }) &&
+            !WorldSaveService::initialize_plant_member(*this, m_save_dir, errors, m_artifacts)) {
+            abort(errors);
+            return false;
+        }
         SnapshotIndex next = m_previous;
         next.generation = m_new_generation;
         next.tick = m_tick;
@@ -4594,6 +4755,40 @@ bool SaveTransaction::commit(std::vector<std::string>* errors) {
         // Nothing writes between the baseline and entry passes of one commit, so an entry
         // the baseline already digested reuses that result.
         std::map<std::string, MemberDigest> baseline_digests;
+        // A first ledger can enable a member ignored by the legacy baseline.
+        // Compare original bytes with the old index and validate final bytes
+        // against the installed siblings. A retained member is read just once.
+        const std::string pending_path = SimulationPendingState::kMember;
+        const auto pending = m_entry_indices.find(pending_path);
+        const auto ledger = m_entry_indices.find("chunks/region/active-regions.arl");
+        const bool ledger_change =
+            ledger != m_entry_indices.end() &&
+            (m_entries[ledger->second].action == "replace" ||
+             !SavedInputFile(WorldSaveService::active_regions_path(m_save_dir)).missing());
+        if (m_digest_fn == &WorldSaveService::member_digest &&
+            (pending != m_entry_indices.end() || ledger_change ||
+             m_entry_indices.contains(world::GroundObjectStore::kRelativePath))) {
+            MemberDigest original;
+            if (pending != m_entry_indices.end()) {
+                const auto& entry = m_entries[pending->second];
+                original = {entry.action == "replace", entry.prev_bytes, entry.prev_fnv64};
+            } else {
+                if (!digest_member(pending_path, original)) {
+                    abort(errors);
+                    return false;
+                }
+                baseline_digests.emplace(pending_path, original);
+            }
+            const auto prior = members.find(pending_path);
+            const bool indexed = prior != members.end() && prior->second.present;
+            if (original.present != indexed ||
+                (indexed && (prior->second.bytes != original.bytes ||
+                             prior->second.fnv64 != original.fnv64))) {
+                AddError(errors, "inconsistent snapshot: " + pending_path);
+                abort(errors);
+                return false;
+            }
+        }
         if (m_previous.generation == 0) {
             // First indexing of this directory: enumerate the baseline members.
             std::vector<std::string> baseline = {
@@ -4602,6 +4797,7 @@ bool SaveTransaction::commit(std::vector<std::string>* errors) {
                 "chunks/region/world-manifest.json",
                 "chunks/region/plant-entities.json",
                 "chunks/region/plant-identities.json",
+                "chunks/region/creature-entities.json",
                 "chunks/region/ground-objects.json",
                 "chunks/region/field-pages.fpg",
                 "chunks/region/active-regions.arl",
@@ -4636,6 +4832,8 @@ bool SaveTransaction::commit(std::vector<std::string>* errors) {
                 return false;
             }
             for (const std::string& rel : baseline) {
+                if (baseline_digests.contains(rel))
+                    continue;
                 MemberDigest digest;
                 if (!digest_member(rel, digest)) {
                     abort(errors);
@@ -4682,7 +4880,8 @@ bool SaveTransaction::commit(std::vector<std::string>* errors) {
             }
             SnapshotMember member;
             member.path = entry.path;
-            member.cls = MemberClass::Authoritative;
+            member.cls =
+                entry.path.starts_with("far/") ? MemberClass::Derived : MemberClass::Authoritative;
             member.present = digest.present;
             member.bytes = digest.present ? digest.bytes : 0;
             member.fnv64 = digest.present ? digest.fnv64 : 0;
@@ -4690,6 +4889,17 @@ bool SaveTransaction::commit(std::vector<std::string>* errors) {
             members[entry.path] = std::move(member);
         }
 
+        if (m_digest_fn == &WorldSaveService::member_digest &&
+            (members.contains(WorldSaveService::kPlantPath) ||
+             members.contains("chunks/region/world-manifest.json")) &&
+            (!members.contains(WorldSaveService::kPlantPath) ||
+             !members.at(WorldSaveService::kPlantPath).present ||
+             members.contains(WorldSaveService::kRetiredPlantPath) ||
+             !WorldSaveService::validate_plant_commit(m_save_dir, m_plantCursor, errors))) {
+            AddError(errors, "Corrupt plant authority: unsupported or inconsistent v2 member.");
+            abort(errors);
+            return false;
+        }
         if (members.size() > kMaxSnapshotMembers) {
             AddError(errors, "too many snapshot members");
             abort(errors);

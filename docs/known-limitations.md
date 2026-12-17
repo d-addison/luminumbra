@@ -224,8 +224,7 @@ rosters should not be confused with missing simulation wiring.
   The [engine guide](engine-guide.md) documents the other extension paths.
   Binary releases are dormant by policy — releases are source-only.
 
-Regional water continuation remains behind the test-only authority profile; the
-active-region switch alone does not select it. Its current planning, publication
-and compatibility boundaries are documented in
-[Regional water continuation](regional-water-continuation.md). Native qualification
-and production activation remain pending.
+The shipped active-region setting selects [regional water continuation](regional-water-continuation.md)
+and idle eviction independent of streamed chunks. Saves predating
+[authority rules revision 22](@ref simulation-authority-compatibility) require
+a new world. Representative-world profiling is deferred to v0.8.0 (issue #610).

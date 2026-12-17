@@ -1,6 +1,13 @@
 {
   "entries": [
     {
+      "file": "config/public-asset-inventory.json",
+      "names": [
+        "test/fixtures/shaders/dual_compute.comp"
+      ],
+      "reason": "The asset inventory lists every shader in the tree; this one is the offline compiler's test fixture and never ships under res/shaders/."
+    },
+    {
       "file": "docs/development/naming.md",
       "names": [
         "enhanced_skybox.frag"
@@ -61,6 +68,19 @@
       "reason": "Fake shader files the test writes into its own temporary directory to exercise the shader cache, reload, diagnostics and program labels."
     },
     {
+      "file": "tools/ci/shader_programs.json",
+      "names": [
+        "a.glsl",
+        "b.glsl",
+        "inc/a.glsl",
+        "k.comp",
+        "main.frag",
+        "main.vert",
+        "not-expanded.glsl"
+      ],
+      "reason": "Byte fixtures: the loader and define-injection replays write these fake shader files into temporary directories, plus deliberately absent includes and stale or unlisted names for the refusal cases."
+    },
+    {
       "file": "tools/ci/test_check_naming.py",
       "names": [
         "limits.comp",
@@ -119,14 +139,20 @@
         "entry.vert",
         "extra.frag",
         "extra.glsl",
+        "extra.vert",
         "fixture.comp",
         "fixture.frag",
         "fixture.geom",
         "fixture.vert",
+        "ghost.frag",
+        "ghost.glsl",
         "included.glsl",
+        "k.comp",
+        "lonely.glsl",
         "main.frag",
         "mesh.vert",
         "not-expanded.glsl",
+        "orphan.frag",
         "other.frag",
         "other.vert",
         "out.glsl",
@@ -137,8 +163,10 @@
         "res/shaders/ignored.vert",
         "res/shaders/mesh.vert",
         "res/shaders/new.vert",
+        "res/shaders/other.frag",
         "res/shaders/unknown.vert",
         "sub/a.glsl",
+        "unreviewed.frag",
         "unused.vert"
       ],
       "reason": "Fixture shaders the compile tests write into temporary directories, plus deliberately absent includes."

@@ -36,6 +36,8 @@ namespace AI = luminumbra::ai;
 entt::entity Plant(entt::registry& registry, float x) {
     const auto entity = registry.create();
     registry.emplace<C::TransformComponent>(entity).position = {x, 0, 8};
+    if (!registry.ctx().contains<F::PlantIdentitySource>())
+        registry.emplace<C::SimulationIdentityComponent>(entity, 1u);
     registry.emplace<C::PlantTag>(entity);
     registry.emplace<C::PlantGenomeComponent>(entity).genes.fill(0.5f);
     registry.emplace<C::PlantGrowthComponent>(entity);
@@ -49,7 +51,7 @@ entt::entity Plant(entt::registry& registry, float x) {
 
 std::string Plants(const entt::registry& registry) {
     return Luminumbra::Ecs::SerializeEntityRegistrySnapshotJson(
-        F::BuildPlantEntitySnapshot(registry, true));
+        F::BuildPlantEntitySnapshot(registry));
 }
 
 // Execute the approved system order against one candidate and one immutable window view.
@@ -63,7 +65,13 @@ void AdvanceCandidate(F::FoliageRegistryStage& stage,
         if (elapsed != 0)
             due.push_back(owner);
     }
-    const W::RegionConsumerGate gate(registry, due, W::RegionElapsedTicks(windows), tick);
+    std::vector<std::uint64_t> scratch;
+    const W::RegionConsumerGate gate(registry,
+                                     due,
+                                     scratch,
+                                     W::RegionConsumerGate::PlantIdentity::Simulation,
+                                     W::RegionElapsedTicks(windows),
+                                     tick);
     AI::CreatureTickAdmission admission;
     admission.Capture(registry, gate);
     std::vector<entt::entity> growth;
@@ -73,10 +81,7 @@ void AdvanceCandidate(F::FoliageRegistryStage& stage,
     F::RunRegionalPlantGrowthOnTick(registry, tick, environment, gate, growth);
     F::RunPollinationRegional(registry, tick, gate);
     F::RunPlantDiseaseRegional(registry, tick, gate);
-    const auto allocate = [&stage](std::uint64_t& id) {
-        return stage.AllocatePersistentId(id);
-    };
-    F::RunCropLifecycleRegional(registry, tick, gate, 0, allocate);
+    F::RunCropLifecycleRegional(registry, tick, gate, 0, stage.identity_allocator());
     luminumbra::sim::RunFireSpreadOnTick<false, true>(registry, tick, {}, {}, gate);
     AI::RunWildlifeFoliageOnTick<true>(registry, tick, {}, gate, &admission);
     AI::RunLifespanOnTick<true>(registry, tick, gate, &admission);
@@ -136,7 +141,9 @@ TEST(RegionalCadenceIntegration, IntegerPathsMatchIndependentFullRateOracle) {
     const auto plant = Plant(live, 8);
     const auto reference = Plant(oracle, 8);
     F::FoliageRegistryStage stage;
-    stage.Begin(live, 1, true);
+    W::ActiveRegionLedger ledger;
+    ASSERT_TRUE(ledger.reserve_persistent_ids(2));
+    stage.Begin(live, ledger, true);
     AdvanceCandidate(stage, {{{0, 0}, 8}}, 8);
     for (std::uint64_t tick = 1; tick <= 8; ++tick) {
         F::RunPlantGrowthSystemOnTick(oracle, tick, [](const C::TransformComponent&) {
@@ -285,7 +292,9 @@ TEST(RegionalCadenceIntegration, BatchedFramesAbortAndResumePublishOnce) {
         F::FoliageRegistryStage stage;
         std::string expected;
         for (unsigned attempt = 0; attempt < 2; ++attempt) {
-            stage.Begin(live, 2, true);
+            W::ActiveRegionLedger ledger;
+            ASSERT_TRUE(ledger.reserve_persistent_ids(2));
+            stage.Begin(live, ledger, true);
             auto candidate_fields = fields;
             F::FoliageWindowReplay replay(candidate_fields, windows, 33, true);
             replay.Advance(stage.registry(), candidate_fields);

@@ -2,79 +2,70 @@
 
 #include "luminumbra/core/Types.h"
 
-// typed render-resource handles.
-//
-// A handle is a thin, strongly-typed wrapper over a GL object name. It exists so
-// passes reference render targets/textures/buffers BY HANDLE through the
-// RenderContext + RenderResourceRegistry instead of reaching into RenderPipeline
-// privates via `friend`. The registry can either ALLOCATE a resource (owning it)
-// or ADOPT an externally-owned GL object (wrap-existing) during the incremental
-// migration — both yield the same handle type, so a pass cannot tell (nor should
-// it) whether the pipeline or the registry owns the underlying object.
-//
-// This is deliberately the strict "pass-descriptor / resource-registry" layer
-// (  lean), NOT a frame graph with automatic barrier insertion / transient
-// aliasing. That can be added later if the Vulkan port needs it.
+namespace Luminumbra::Rendering::Rhi {
 
-namespace Luminumbra::Rendering {
+class ResourceTable;
 
-// Distinct handle types prevent passing an FBO where a texture is expected.
-struct TextureHandle {
-    u32 id = 0; // GL texture name (0 == invalid)
-    explicit operator bool() const {
-        return id != 0;
-    }
-    bool operator==(const TextureHandle& o) const {
-        return id == o.id;
-    }
+// A nonempty handle still needs validation against the submitting registry.
+// Only the backend table can mint one. No native object, pointer or descriptor
+// index is encoded in it.
+enum class ResourceKind : u8 {
+    Texture,
+    Target,
+    DepthAttachment,
+    Geometry,
+    Program,
+    Buffer,
+    Timestamp
 };
 
-struct FboHandle {
-    u32 id = 0;         // GL framebuffer name (0 is VALID here: the default framebuffer)
-    bool valid = false; // distinguishes "default framebuffer (0)" from "unset"
-    explicit operator bool() const {
-        return valid;
+template<ResourceKind Kind>
+class Handle {
+public:
+    constexpr Handle() = default;
+    constexpr explicit operator bool() const {
+        return m_device != 0;
     }
-    bool operator==(const FboHandle& o) const {
-        return id == o.id && valid == o.valid;
-    }
+    constexpr bool operator==(const Handle&) const = default;
+
+private:
+    friend class ResourceTable;
+    constexpr Handle(u64 device, u32 slot, u32 generation)
+        : m_device(device)
+        , m_slot(slot)
+        , m_generation(generation) {}
+    u64 m_device = 0;
+    u32 m_slot = 0;
+    u32 m_generation = 0;
 };
 
-struct BufferHandle {
-    u32 id = 0; // GL buffer name (0 == invalid)
-    explicit operator bool() const {
-        return id != 0;
-    }
-    bool operator==(const BufferHandle& o) const {
-        return id == o.id;
-    }
+using TextureHandle = Handle<ResourceKind::Texture>;
+using TargetHandle = Handle<ResourceKind::Target>;
+using DepthHandle = Handle<ResourceKind::DepthAttachment>;
+using GeometryHandle = Handle<ResourceKind::Geometry>;
+using BufferHandle = Handle<ResourceKind::Buffer>;
+using TimestampHandle = Handle<ResourceKind::Timestamp>;
+using ProgramHandle = Handle<ResourceKind::Program>;
+
+struct LitScene {
+    TargetHandle target;
+    TextureHandle color;
+    TextureHandle opaque;
+    DepthHandle depth;
 };
 
-// a registry-owned renderbuffer (e.g. the lighting FBO's depth
-// attachment). Distinct from TextureHandle because a renderbuffer is not
-// samplable and attaches via glFramebufferRenderbuffer, not glFramebufferTexture.
-struct RenderbufferHandle {
-    u32 id = 0; // GL renderbuffer name (0 == invalid)
-    explicit operator bool() const {
-        return id != 0;
-    }
-    bool operator==(const RenderbufferHandle& o) const {
-        return id == o.id;
-    }
+// Capture the versions selected by the context builder, before the timed
+// draw. A later resize or rebind must not redirect an already prepared draw.
+struct FullscreenInputs {
+    LitScene scene;
+    TextureHandle sampled_depth;
+    GeometryHandle quad;
 };
 
-// Helpers to construct handles when adopting an existing GL name.
-inline TextureHandle adopt_texture(u32 gl_id) {
-    return TextureHandle{gl_id};
-}
-inline FboHandle adopt_fbo(u32 gl_id) {
-    return FboHandle{gl_id, true};
-}
-inline FboHandle default_framebuffer() {
-    return FboHandle{0u, true};
-}
-inline BufferHandle adopt_buffer(u32 gl_id) {
-    return BufferHandle{gl_id};
-}
+enum class ViewDimension {
+    Image2D,
+    Volume3D,
+    Array2D
+};
 
-} // namespace Luminumbra::Rendering
+} // namespace Luminumbra::Rendering::Rhi

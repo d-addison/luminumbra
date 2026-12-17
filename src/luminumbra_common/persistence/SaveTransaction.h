@@ -125,6 +125,8 @@ struct SnapshotIndex {
 };
 
 inline constexpr const char* kSnapshotIndexSchema = "luminumbra.snapshot.v1";
+// Only snapshots carrying derived FSV1 members require the extended allow-list.
+inline constexpr const char* kFarSnapshotIndexSchema = "luminumbra.snapshot.v2";
 inline constexpr const char* kJournalSchema = "luminumbra.journal.v6";
 inline constexpr std::size_t kMaxSnapshotMembers = 1'048'576;
 inline constexpr std::size_t kMaxSnapshotIndexBytes = 16u * 1024u * 1024u;
@@ -138,8 +140,9 @@ std::filesystem::path journal_directory(const std::filesystem::path& save_dir);
 // Allow-list for relative member paths: world_info.json, aether_state.efs and
 // chunks/region/{world-manifest.json, plant-entities.json, plant-identities.json,
 // ground-objects.json, creature-entities.json, container-state.ctn, field-pages.fpg,
-// active-regions.arl,
-// r.<int>.<int>.lmr}. Rejects empty, absolute, drive/UNC, backslash and any ".." component.
+// active-regions.arl, simulation-pending.spn, r.<int>.<int>.lmr} and canonical
+// far/v<tier>.<tx>.<tz>.lmr overlays.
+// Rejects empty, absolute, drive/UNC, backslash and any ".." component.
 // snapshot.json itself is not a member.
 bool member_path_allowed(std::string_view relative_path);
 
@@ -354,6 +357,7 @@ private:
     CreatedWorldArtifacts* m_artifacts = nullptr;
     State m_state = State::Idle;
     SnapshotIndex m_previous;
+    std::uint64_t m_plantCursor = 1;
     std::uint64_t m_txn_id = 0;
     std::uint64_t m_new_generation = 0;
     std::vector<Entry> m_entries;
@@ -384,6 +388,9 @@ private:
 // "retirement-quarantined", "crash-before-restoration-completion",
 // "crash-before-namespace-completion", "crash-receipt-carrier-published",
 // "crash-before-receipt-retirement").
+// The hook fires on ENTRY to a step, so it can place a cut but cannot attest that the
+// step succeeded. Completed barriers, with their actual result, member role and stable
+// volume, are observed through detail::RecoveryBarrierProbe in RecoveryDurability.h.
 using SnapshotStepHook = void (*)(const char* step, const std::filesystem::path& path);
 void set_snapshot_step_hook_for_testing(SnapshotStepHook hook);
 void report_snapshot_step(const char* step, const std::filesystem::path& path);

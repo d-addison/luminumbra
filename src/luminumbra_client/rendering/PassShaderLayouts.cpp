@@ -1,18 +1,12 @@
 #include "PassShaderLayouts.h"
 
-#include <glad/glad.h>
+#include <set>
+#include <stdexcept>
+#include <utility>
 
 namespace Luminumbra::Rendering {
 
-// The single source of truth ( + ). One entry per render-pass SHADER
-// that binds samplers, listing ONLY the samplers the fragment stage actually samples
-// (the GL linker strips declared-but-unused uniforms; see the two NB exclusions).
-//
-// Sampler GL types were introspected from the res/shaders/*.frag declarations and
-// cross-checked against the C++ glActiveTexture+glBindTexture bindings each pass issues
-// in execute. unit=-1 everywhere: the bindings are imperative (glActiveTexture), not
-// layout(binding=), so there is no post-link unit to check -- only the TYPE, which is
-// what guards the "sampler2DArray bound where the shader wants sampler2D -> garbage" bug.
+// List only active samplers. A negative unit means the pass assigns it at draw time.
 const std::vector<PassShaderLayout>& AllPassShaderLayouts() {
     static const std::vector<PassShaderLayout> kLayouts = [] {
         std::vector<PassShaderLayout> v;
@@ -20,16 +14,16 @@ const std::vector<PassShaderLayout>& AllPassShaderLayouts() {
         v.push_back({"god_rays", "res/shaders/ssao.vert", "res/shaders/god_rays.frag", [] {
                          ExpectedLayout e;
                          e.pass_name = "god_rays";
-                         e.samplers = {{"u_scene", GL_SAMPLER_2D, -1},
-                                       {"u_sceneDepth", GL_SAMPLER_2D, -1}};
+                         e.samplers = {{"u_scene", SamplerType::Sampler2D, -1},
+                                       {"u_sceneDepth", SamplerType::Sampler2D, -1}};
                          return e;
                      }()});
 
         v.push_back({"post", "res/shaders/ssao.vert", "res/shaders/post.frag", [] {
                          ExpectedLayout expected;
                          expected.pass_name = "post";
-                         expected.samplers = {{"u_scene", GL_SAMPLER_2D, -1},
-                                              {"u_lookLut", GL_SAMPLER_3D, -1}};
+                         expected.samplers = {{"u_scene", SamplerType::Sampler2D, -1},
+                                              {"u_lookLut", SamplerType::Sampler3D, -1}};
                          return expected;
                      }()});
 
@@ -41,12 +35,12 @@ const std::vector<PassShaderLayout>& AllPassShaderLayouts() {
                  ExpectedLayout e;
                  e.pass_name = "gbuffer_geometry";
                  e.samplers = {
-                     {"u_materialLUT", GL_SAMPLER_2D, -1},
-                     {"u_terrainTextures", GL_SAMPLER_2D_ARRAY, -1},
-                     {"u_terrainNormals", GL_SAMPLER_2D_ARRAY, -1},
-                     {"u_skinnedTextures", GL_SAMPLER_2D_ARRAY, -1},
-                     {"u_staticSurface", GL_SAMPLER_2D_ARRAY, 6},
-                     {"u_terrainRoughness", GL_SAMPLER_2D_ARRAY, -1},
+                     {"u_materialLUT", SamplerType::Sampler2D, -1},
+                     {"u_terrainTextures", SamplerType::Sampler2DArray, -1},
+                     {"u_terrainNormals", SamplerType::Sampler2DArray, -1},
+                     {"u_skinnedTextures", SamplerType::Sampler2DArray, -1},
+                     {"u_staticSurface", SamplerType::Sampler2DArray, 6},
+                     {"u_terrainRoughness", SamplerType::Sampler2DArray, -1},
                  };
                  return e;
              }()});
@@ -58,7 +52,7 @@ const std::vector<PassShaderLayout>& AllPassShaderLayouts() {
             entry.layout_name = mesh.first;
             entry.vert = mesh.second;
             entry.expected.pass_name = mesh.first;
-            entry.expected.samplers.push_back({"u_staticNormals", GL_SAMPLER_2D_ARRAY, 5});
+            entry.expected.samplers.push_back({"u_staticNormals", SamplerType::Sampler2DArray, 5});
             v.push_back(std::move(entry));
         }
         v.push_back({"gbuffer_impostor",
@@ -68,8 +62,8 @@ const std::vector<PassShaderLayout>& AllPassShaderLayouts() {
                          ExpectedLayout e;
                          e.pass_name = "gbuffer_impostor";
                          e.samplers = {
-                             {"u_albedo", GL_SAMPLER_2D, -1},
-                             {"u_normal", GL_SAMPLER_2D, -1},
+                             {"u_albedo", SamplerType::Sampler2D, -1},
+                             {"u_normal", SamplerType::Sampler2D, -1},
                          };
                          return e;
                      }()});
@@ -85,7 +79,7 @@ const std::vector<PassShaderLayout>& AllPassShaderLayouts() {
                                                   "u_normalMap",
                                                   "u_occlusion",
                                                   "u_emissive"})
-                             expected.samplers.push_back({name, GL_SAMPLER_2D, -1});
+                             expected.samplers.push_back({name, SamplerType::Sampler2D, -1});
                          return expected;
                      }()});
 
@@ -94,10 +88,10 @@ const std::vector<PassShaderLayout>& AllPassShaderLayouts() {
                          ExpectedLayout e;
                          e.pass_name = "ssao";
                          e.samplers = {
-                             {"gPosition", GL_SAMPLER_2D, -1},
-                             {"gDepth", GL_SAMPLER_2D, -1},
-                             {"gNormalMaterial", GL_SAMPLER_2D, -1},
-                             {"u_noiseTexture", GL_SAMPLER_2D, -1},
+                             {"gPosition", SamplerType::Sampler2D, -1},
+                             {"gDepth", SamplerType::Sampler2D, -1},
+                             {"gNormalMaterial", SamplerType::Sampler2D, -1},
+                             {"u_noiseTexture", SamplerType::Sampler2D, -1},
                          };
                          return e;
                      }()});
@@ -105,9 +99,9 @@ const std::vector<PassShaderLayout>& AllPassShaderLayouts() {
                          ExpectedLayout e;
                          e.pass_name = "ssao_gtao";
                          e.samplers = {
-                             {"gPosition", GL_SAMPLER_2D, -1},
-                             {"gDepth", GL_SAMPLER_2D, -1},
-                             {"gNormalMaterial", GL_SAMPLER_2D, -1},
+                             {"gPosition", SamplerType::Sampler2D, -1},
+                             {"gDepth", SamplerType::Sampler2D, -1},
+                             {"gNormalMaterial", SamplerType::Sampler2D, -1},
                          };
                          return e;
                      }()});
@@ -115,7 +109,7 @@ const std::vector<PassShaderLayout>& AllPassShaderLayouts() {
                          ExpectedLayout e;
                          e.pass_name = "ssao_blur";
                          e.samplers = {
-                             {"u_ssaoInput", GL_SAMPLER_2D, -1},
+                             {"u_ssaoInput", SamplerType::Sampler2D, -1},
                          };
                          return e;
                      }()});
@@ -126,9 +120,9 @@ const std::vector<PassShaderLayout>& AllPassShaderLayouts() {
                          ExpectedLayout e;
                          e.pass_name = "ssao_bilateral_upsample";
                          e.samplers = {
-                             {"u_aoHalf", GL_SAMPLER_2D, -1},
-                             {"gPosition", GL_SAMPLER_2D, -1},
-                             {"gDepth", GL_SAMPLER_2D, -1},
+                             {"u_aoHalf", SamplerType::Sampler2D, -1},
+                             {"gPosition", SamplerType::Sampler2D, -1},
+                             {"gDepth", SamplerType::Sampler2D, -1},
                          };
                          return e;
                      }()});
@@ -139,10 +133,10 @@ const std::vector<PassShaderLayout>& AllPassShaderLayouts() {
                      [] {
                          ExpectedLayout e;
                          e.pass_name = "aerial_perspective";
-                         e.samplers = {{"gDepth", GL_SAMPLER_2D, -1},
-                                       {"u_skyViewLut", GL_SAMPLER_2D, -1},
-                                       {"u_transmittanceLut", GL_SAMPLER_2D, -1},
-                                       {"u_froxelIntegrated", GL_SAMPLER_3D, -1}};
+                         e.samplers = {{"gDepth", SamplerType::Sampler2D, -1},
+                                       {"u_skyViewLut", SamplerType::Sampler2D, -1},
+                                       {"u_transmittanceLut", SamplerType::Sampler2D, -1},
+                                       {"u_froxelIntegrated", SamplerType::Sampler3D, -1}};
                          return e;
                      }()});
 
@@ -156,17 +150,18 @@ const std::vector<PassShaderLayout>& AllPassShaderLayouts() {
                  ExpectedLayout e;
                  e.pass_name = "lighting";
                  e.samplers = {
-                     {"gPosition", GL_SAMPLER_2D, -1},
-                     {"gNormalMaterial", GL_SAMPLER_2D, -1},
-                     {"gAlbedoRoughness", GL_SAMPLER_2D, -1},
-                     {"gMetallicAO", GL_SAMPLER_2D, -1},
-                     {"u_ssao", GL_SAMPLER_2D, -1},
-                     {"u_materialLUT", GL_SAMPLER_2D, -1},
-                     {"u_aetherField", GL_SAMPLER_2D, -1},
-                     {"u_environmentBrdf", GL_SAMPLER_2D, -1},
-                     {"u_sceneDepth", GL_SAMPLER_2D, -1},
-                     {"u_authoredSurface", GL_SAMPLER_2D, -1},
-                     {"u_shadowCascades", GL_SAMPLER_2D_ARRAY, -1},
+                     {"gPosition", SamplerType::Sampler2D, -1},
+                     {"gNormalMaterial", SamplerType::Sampler2D, -1},
+                     {"gAlbedoRoughness", SamplerType::Sampler2D, -1},
+                     {"gMetallicAO", SamplerType::Sampler2D, -1},
+                     {"u_ssao", SamplerType::Sampler2D, -1},
+                     {"u_materialLUT", SamplerType::Sampler2D, -1},
+                     {"u_aetherField", SamplerType::Sampler2D, -1},
+                     {"u_environmentBrdf", SamplerType::Sampler2D, -1},
+                     {"u_sceneDepth", SamplerType::Sampler2D, -1},
+                     {"u_authoredSurface", SamplerType::Sampler2D, -1},
+                     {"u_shadowCascades", SamplerType::Sampler2DArray, -1},
+                     {"u_shadowTintCascades", SamplerType::Sampler2DArray, -1},
                  };
                  return e;
              }()});
@@ -178,8 +173,8 @@ const std::vector<PassShaderLayout>& AllPassShaderLayouts() {
                          ExpectedLayout e;
                          e.pass_name = "lightning_overlay";
                          e.samplers = {
-                             {"u_scene", GL_SAMPLER_2D, -1},
-                             {"u_sceneDepth", GL_SAMPLER_2D, -1},
+                             {"u_scene", SamplerType::Sampler2D, -1},
+                             {"u_sceneDepth", SamplerType::Sampler2D, -1},
                          };
                          return e;
                      }()});
@@ -189,12 +184,12 @@ const std::vector<PassShaderLayout>& AllPassShaderLayouts() {
                          ExpectedLayout e;
                          e.pass_name = "water";
                          e.samplers = {
-                             {"u_opaque_scene_color", GL_SAMPLER_2D, -1},
-                             {"u_opaque_depth", GL_SAMPLER_2D, -1},
-                             {"u_normal_map", GL_SAMPLER_2D, -1},
-                             {"u_flow_map", GL_SAMPLER_2D, -1},
-                             {"u_caustics_texture", GL_SAMPLER_2D, -1},
-                             {"u_underwater_texture", GL_SAMPLER_2D, -1},
+                             {"u_opaque_scene_color", SamplerType::Sampler2D, -1},
+                             {"u_opaque_depth", SamplerType::Sampler2D, -1},
+                             {"u_normal_map", SamplerType::Sampler2D, -1},
+                             {"u_flow_map", SamplerType::Sampler2D, -1},
+                             {"u_caustics_texture", SamplerType::Sampler2D, -1},
+                             {"u_underwater_texture", SamplerType::Sampler2D, -1},
                          };
                          return e;
                      }()});
@@ -204,11 +199,19 @@ const std::vector<PassShaderLayout>& AllPassShaderLayouts() {
                          ExpectedLayout e;
                          e.pass_name = "skybox";
                          e.samplers = {
-                             {"u_skyViewLut", GL_SAMPLER_2D, -1},
-                             {"u_transmittanceLut", GL_SAMPLER_2D, -1},
+                             {"u_skyViewLut", SamplerType::Sampler2D, -1},
+                             {"u_transmittanceLut", SamplerType::Sampler2D, -1},
                          };
                          return e;
                      }()});
+        v.push_back(
+            {"cloud_composite", "res/shaders/ssao.vert", "res/shaders/cloud_composite.frag", [] {
+                 ExpectedLayout e;
+                 e.pass_name = "cloud_composite";
+                 e.samplers = {{"u_cloudColor", SamplerType::Sampler2D, -1},
+                               {"u_sceneDepth", SamplerType::Sampler2D, -1}};
+                 return e;
+             }()});
         // The weather overlay reuses ssao.vert. NB: gPosition is declared + bound at
         // unit 2 but never sampled in weather_system.frag -> stripped -> excluded.
         v.push_back(
@@ -216,9 +219,9 @@ const std::vector<PassShaderLayout>& AllPassShaderLayouts() {
                  ExpectedLayout e;
                  e.pass_name = "weather_overlay";
                  e.samplers = {
-                     {"u_sceneColor", GL_SAMPLER_2D, -1},
-                     {"u_sceneDepth", GL_SAMPLER_2D, -1},
-                     {"gNormal", GL_SAMPLER_2D, -1},
+                     {"u_sceneColor", SamplerType::Sampler2D, -1},
+                     {"u_sceneDepth", SamplerType::Sampler2D, -1},
+                     {"gNormal", SamplerType::Sampler2D, -1},
                  };
                  return e;
              }()});
@@ -231,7 +234,10 @@ const std::vector<PassShaderLayout>& AllPassShaderLayouts() {
                          ExpectedLayout e;
                          e.pass_name = "magical_particles";
                          e.samplers = {
-                             {"u_sceneDepth", GL_SAMPLER_2D, -1},
+                             {"u_sceneDepth", SamplerType::Sampler2D, -1},
+                             {"u_shadowCascades", SamplerType::Sampler2DArray, 1},
+                             {"u_dustNormal", SamplerType::Sampler2D, 2},
+                             {"u_dustAlbedo", SamplerType::Sampler2D, 3},
                          };
                          return e;
                      }()});
@@ -242,10 +248,10 @@ const std::vector<PassShaderLayout>& AllPassShaderLayouts() {
                  ExpectedLayout e;
                  e.pass_name = "debug_view";
                  e.samplers = {
-                     {"gPosition", GL_SAMPLER_2D, -1},
-                     {"gNormalMaterial", GL_SAMPLER_2D, -1},
-                     {"gAlbedo", GL_SAMPLER_2D, -1},
-                     {"gDepth", GL_SAMPLER_2D, -1},
+                     {"gPosition", SamplerType::Sampler2D, -1},
+                     {"gNormalMaterial", SamplerType::Sampler2D, -1},
+                     {"gAlbedo", SamplerType::Sampler2D, -1},
+                     {"gDepth", SamplerType::Sampler2D, -1},
                  };
                  return e;
              }()});
@@ -256,9 +262,9 @@ const std::vector<PassShaderLayout>& AllPassShaderLayouts() {
                  ExpectedLayout e;
                  e.pass_name = "scent_decal";
                  e.samplers = {
-                     {"gPosition", GL_SAMPLER_2D, -1},
-                     {"gDepth", GL_SAMPLER_2D, -1},
-                     {"u_scentField", GL_SAMPLER_2D, -1},
+                     {"gPosition", SamplerType::Sampler2D, -1},
+                     {"gDepth", SamplerType::Sampler2D, -1},
+                     {"u_scentField", SamplerType::Sampler2D, -1},
                  };
                  return e;
              }()});
@@ -267,29 +273,36 @@ const std::vector<PassShaderLayout>& AllPassShaderLayouts() {
                          ExpectedLayout expected;
                          expected.pass_name = "taau_resolve";
                          expected.samplers = {
-                             {"u_current", GL_SAMPLER_2D, -1},
-                             {"u_history", GL_SAMPLER_2D, -1},
-                             {"u_motion", GL_SAMPLER_2D, -1},
-                             {"u_sceneDepth", GL_SAMPLER_2D, -1},
+                             {"u_current", SamplerType::Sampler2D, -1},
+                             {"u_history", SamplerType::Sampler2D, -1},
+                             {"u_motion", SamplerType::Sampler2D, -1},
+                             {"u_sceneDepth", SamplerType::Sampler2D, -1},
                          };
                          return expected;
                      }()});
 
+        std::set<std::pair<std::string_view, std::string_view>> identities;
+        for (const auto& entry : v) {
+            if (!identities.emplace(entry.layout_name, entry.variant()).second)
+                throw std::logic_error("Duplicate pass shader variant for " + entry.layout_name);
+        }
         return v;
     }();
     return kLayouts;
 }
 
-const PassShaderLayout* FindPassShaderLayout(std::string_view layout_name) {
+const PassShaderLayout* FindPassShaderLayout(std::string_view layout_name,
+                                             std::string_view variant) {
     for (const auto& entry : AllPassShaderLayouts()) {
-        if (entry.layout_name == layout_name)
+        if (entry.layout_name == layout_name && entry.variant() == variant)
             return &entry;
     }
     return nullptr;
 }
 
-const ExpectedLayout* FindPassExpectedLayout(std::string_view layout_name) {
-    const PassShaderLayout* entry = FindPassShaderLayout(layout_name);
+const ExpectedLayout* FindPassExpectedLayout(std::string_view layout_name,
+                                             std::string_view variant) {
+    const PassShaderLayout* entry = FindPassShaderLayout(layout_name, variant);
     return entry ? &entry->expected : nullptr;
 }
 

@@ -37,6 +37,7 @@ set(LUMINUMBRA_RUNTIME_DATA_MANIFEST
     "common/particles/precip_snow.json"
     "common/particles/precip_splash.json"
     "common/particles/waterfall_spray.json"
+    "common/physical_materials.json"
     "common/scenario/skinned_showcase_model.json"
     "common/structures/cairn/cairn.json"
     "common/structures/cairn/placement.json"

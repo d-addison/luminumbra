@@ -20,13 +20,16 @@
 #include <ios>
 #include <iterator>
 #include <limits>
+#include <map>
 #include <sstream>
 #include <string>
 #include <system_error>
 #include <utility>
 #include <vector>
 
+#include "../authoring/GeneratedBodyRigs.h"
 #include "luminumbra_common/animation/AnimationRuntime.h"
+#include "luminumbra_common/animation/RigCompanion.h"
 #include "luminumbra_common/animation/SkinnedMeshFormat.h"
 
 void process_gltf(const std::string& input_path, const std::string& output_path);
@@ -1655,4 +1658,457 @@ TEST(SkinImportQualification, SampledJointPalettesMatchTheReferenceInterpolation
                   RoundedChecksum(reference, sample.times.size()));
         EXPECT_EQ(RoundedChecksum(reference, sample.times.size()), sample.checksum);
     }
+}
+
+// ---------------------------------------------------------------------------
+// Body rig companion: semantic roles bound to the expanded skeleton at import.
+// ---------------------------------------------------------------------------
+namespace {
+
+namespace rigs = Luminumbra::TestRigs;
+using luminumbra::body::RigCompanion;
+using luminumbra::body::RigError;
+using luminumbra::body::RigGeneration;
+
+SkinRig RigFrom(const rigs::Generated& g) {
+    SkinRig rig;
+    rig.nodes = g.nodes;
+    rig.skinJoints = g.skinJoints;
+    rig.sceneNodes = g.sceneNodes;
+    rig.inverseBind = g.inverseBind;
+    return rig;
+}
+
+void WriteText(const std::filesystem::path& path, const std::string& text) {
+    std::ofstream out(path, std::ios::binary);
+    out << text;
+}
+
+std::string ReadText(const std::filesystem::path& path) {
+    const auto bytes = ReadAllBytes(path);
+    return std::string(bytes.begin(), bytes.end());
+}
+
+bool Replace(std::string& text, const std::string& from, const std::string& to) {
+    const auto at = text.find(from);
+    if (at == std::string::npos)
+        return false;
+    text.replace(at, from.size(), to);
+    return true;
+}
+
+bool ReplaceAll(std::string& text, const std::string& from, const std::string& to) {
+    bool any = false;
+    for (size_t at = text.find(from); at != std::string::npos;
+         at = text.find(from, at + to.size())) {
+        text.replace(at, from.size(), to);
+        any = true;
+    }
+    return any;
+}
+
+// Writes rig.gltf and its sibling authored companion source, imports into the same directory.
+ImportRun ImportGenerated(const std::filesystem::path& dir,
+                          const rigs::Generated& g,
+                          const std::string* authoredOverride = nullptr,
+                          const SkinRig* rigOverride = nullptr) {
+    WriteSkinRig(dir / "rig.gltf", rigOverride ? *rigOverride : RigFrom(g));
+    WriteText(dir / "rig.body_rig_source.json", authoredOverride ? *authoredOverride : g.authored);
+    return RunImport(dir / "rig.gltf", dir / "rig.lmesh");
+}
+
+const std::vector<std::string> kRigOutputs = {
+    "rig.body_rig.json", "rig.body_rig.manifest.json", "rig.lmesh", "rig.wiggle.lanim"};
+
+std::vector<std::string> SourceFiles() {
+    return {"rig.body_rig_source.json", "rig.gltf"};
+}
+
+std::vector<std::string> WithOutputs() {
+    auto names = SourceFiles();
+    names.insert(names.end(), kRigOutputs.begin(), kRigOutputs.end());
+    std::sort(names.begin(), names.end());
+    return names;
+}
+
+RigCompanion LoadCompanion(const std::filesystem::path& dir) {
+    RigCompanion companion;
+    RigError error;
+    const auto text = ReadText(dir / "rig.body_rig.json");
+    EXPECT_TRUE(luminumbra::body::ReadRigCompanion(text, companion, error))
+        << error.rule << ": " << error.message;
+    return companion;
+}
+
+uint32_t CapabilityBit(const std::string& name) {
+    using namespace luminumbra::body;
+    if (name == "view")
+        return kCapView;
+    if (name == "item_use")
+        return kCapItemUse;
+    if (name == "gait.biped")
+        return kCapBipedGait;
+    if (name == "gait.quadruped")
+        return kCapQuadrupedGait;
+    if (name == "lift")
+        return kCapLift;
+    if (name == "swim")
+        return kCapSwim;
+    return 0;
+}
+
+int ExpandedIndex(const rigs::Generated& g, const std::string& path) {
+    const auto it = std::find(g.expandedPaths.begin(), g.expandedPaths.end(), path);
+    return it == g.expandedPaths.end() ? -1 : static_cast<int>(it - g.expandedPaths.begin());
+}
+
+std::vector<rigs::Generated> AllPlans() {
+    rigs::Options helper;
+    helper.extraHelper = true;
+    return {rigs::GenerateBiped(),
+            rigs::GenerateQuadruped(),
+            rigs::GenerateFish(),
+            rigs::GenerateBird(),
+            rigs::GenerateBiped(helper)};
+}
+
+} // namespace
+
+TEST(RigRoleReadback, ExpandedTree) {
+    for (const auto& g : AllPlans()) {
+        SCOPED_TRACE(g.plan + " helpers=" + std::to_string(g.helperCount));
+        const TempDirectory temp;
+        const auto run = ImportGenerated(temp.path(), g);
+        ASSERT_TRUE(run.ok) << run.errors;
+        EXPECT_EQ(DirectoryEntries(temp.path()), WithOutputs());
+
+        SkinnedMeshAsset mesh;
+        ASSERT_TRUE(LoadSkinnedMeshAsset((temp.path() / "rig.lmesh").string(), mesh));
+        // The independent tables: skin joints plus every non-joint ancestor, parent first.
+        ASSERT_EQ(mesh.joints.size(), g.expandedNames.size());
+        ASSERT_EQ(mesh.joints.size(), g.jointCount + g.helperCount);
+        for (size_t i = 0; i < mesh.joints.size(); ++i) {
+            EXPECT_EQ(mesh.joints[i].nameHash, HashJointName(g.expandedNames[i])) << i;
+            EXPECT_EQ(mesh.joints[i].parentIndex, g.expandedParents[i]) << i;
+        }
+        for (const char* ancestor : {"armature", "pelvis_helper"})
+            EXPECT_TRUE(std::find(g.expandedNames.begin(), g.expandedNames.end(), ancestor) !=
+                        g.expandedNames.end());
+
+        const auto companion = LoadCompanion(temp.path());
+        ASSERT_TRUE(companion.geometry);
+        ASSERT_TRUE(companion.visual);
+        const auto& geometry = *companion.geometry;
+        ASSERT_EQ(geometry.roles.size(), g.roles.size());
+        for (size_t i = 0; i < g.roles.size(); ++i) {
+            const auto& want = g.roles[i];
+            const auto& got = geometry.roles[i];
+            EXPECT_EQ(got.id, want.id);
+            EXPECT_EQ(got.parent, want.parent) << want.id;
+            EXPECT_EQ(got.local.position.x, want.position[0]) << want.id;
+            EXPECT_EQ(got.local.position.y, want.position[1]) << want.id;
+            EXPECT_EQ(got.local.position.z, want.position[2]) << want.id;
+            EXPECT_EQ(got.local.rotation.x, want.rotation[0]) << want.id;
+            EXPECT_EQ(got.local.rotation.y, want.rotation[1]) << want.id;
+            EXPECT_EQ(got.local.rotation.z, want.rotation[2]) << want.id;
+            EXPECT_EQ(got.local.rotation.w, want.rotation[3]) << want.id;
+        }
+        // Every bound role resolves to the expanded joint with the same full source path.
+        for (const auto& binding : companion.visual->bindings) {
+            const int expected = ExpandedIndex(g, binding.path);
+            ASSERT_GE(expected, 0) << binding.path;
+            EXPECT_EQ(binding.joint, static_cast<uint32_t>(expected)) << binding.path;
+            EXPECT_EQ(binding.nameHash, HashJointName(g.expandedNames[expected])) << binding.path;
+        }
+        EXPECT_EQ(companion.pins.jointCount, mesh.joints.size());
+        EXPECT_EQ(companion.pins.namesSha256,
+                  luminumbra::body::NamesSha256(g.expandedPaths, mesh.joints));
+        EXPECT_EQ(companion.pins.projectionSha256, luminumbra::body::ProjectionSha256(mesh.joints));
+        EXPECT_TRUE(ExpandedIndex(g, g.firstBoundPath) >= 0);
+
+        RigGeneration generation;
+        RigError error;
+        EXPECT_TRUE(luminumbra::body::VerifyRigGeneration(
+            temp.path() / "rig.body_rig.manifest.json", generation, error))
+            << error.rule << ": " << error.message;
+        EXPECT_EQ(generation.clipCount, 1u);
+    }
+}
+
+TEST(RigRoleReadback, ExpandedTreeNegatives) {
+    const auto g = rigs::GenerateBiped();
+    {
+        // An authored path that skips a non-joint ancestor names a node that does not exist.
+        auto authored = g.authored;
+        ASSERT_TRUE(ReplaceAll(authored, "armature/pelvis_helper/", "armature/"));
+        const TempDirectory temp;
+        const auto run = ImportGenerated(temp.path(), g, &authored);
+        EXPECT_FALSE(run.ok);
+        EXPECT_NE(run.errors.find("Error [binding.missing]"), std::string::npos) << run.errors;
+        EXPECT_EQ(DirectoryEntries(temp.path()), SourceFiles());
+    }
+    {
+        // A '/' in a joint name would make source paths ambiguous.
+        auto rig = RigFrom(g);
+        ASSERT_TRUE(Replace(rig.nodes, R"("name":"head")", R"("name":"he/ad")"));
+        const TempDirectory temp;
+        const auto run = ImportGenerated(temp.path(), g, nullptr, &rig);
+        EXPECT_FALSE(run.ok);
+        EXPECT_NE(run.errors.find("Error [rig.path]"), std::string::npos) << run.errors;
+        EXPECT_EQ(DirectoryEntries(temp.path()), SourceFiles());
+    }
+    {
+        // The engine palette limit still counts ancestors and leaves earlier output in place.
+        const TempDirectory temp;
+        ASSERT_TRUE(ImportGenerated(temp.path(), g).ok);
+        const auto before = ReadAllBytes(temp.path() / "rig.lmesh");
+        const auto manifest = ReadAllBytes(temp.path() / "rig.body_rig.manifest.json");
+        WriteSkinRig(temp.path() / "rig.gltf", ChainRig(256, true));
+        const auto run = RunImport(temp.path() / "rig.gltf", temp.path() / "rig.lmesh");
+        EXPECT_FALSE(run.ok);
+        EXPECT_NE(run.errors.find("Error [skin.limit]"), std::string::npos) << run.errors;
+        EXPECT_EQ(ReadAllBytes(temp.path() / "rig.lmesh"), before);
+        EXPECT_EQ(ReadAllBytes(temp.path() / "rig.body_rig.manifest.json"), manifest);
+        WriteSkinRig(temp.path() / "rig.gltf", ChainRig(255, true));
+        std::filesystem::remove(temp.path() / "rig.body_rig_source.json");
+        EXPECT_TRUE(RunImport(temp.path() / "rig.gltf", temp.path() / "chain.lmesh").ok);
+        SkinnedMeshAsset mesh;
+        ASSERT_TRUE(LoadSkinnedMeshAsset((temp.path() / "chain.lmesh").string(), mesh));
+        EXPECT_EQ(mesh.joints.size(), 256u);
+    }
+}
+
+TEST(RigRoleReadback, SplitDigests) {
+    const auto g = rigs::GenerateBiped();
+    // Rejected authoring leaves no output at all.
+    struct Refusal {
+        const char* name;
+        rigs::Options options;
+        const char* rule;
+    };
+    rigs::Options swapped, noEye, scaled;
+    swapped.swapSides = true;
+    noEye.omitEye = true;
+    scaled.scaleSocket = true;
+    const std::vector<Refusal> refusals = {
+        {"swapped sides", swapped, "binding.side"},
+        {"required eye omitted", noEye, "capability.view"},
+        {"scaled socket", scaled, "socket.scaled"},
+    };
+    for (const auto& refusal : refusals) {
+        SCOPED_TRACE(refusal.name);
+        const auto bad = rigs::GenerateBiped(refusal.options);
+        const TempDirectory temp;
+        const auto run = ImportGenerated(temp.path(), bad);
+        EXPECT_FALSE(run.ok);
+        EXPECT_NE(run.errors.find(std::string("Error [") + refusal.rule + "]"), std::string::npos)
+            << run.errors;
+        EXPECT_EQ(DirectoryEntries(temp.path()), SourceFiles());
+    }
+    {
+        // A mirrored armature has no rigid role frame.
+        auto rig = RigFrom(g);
+        ASSERT_TRUE(Replace(rig.nodes,
+                            R"("rotation":[0,0.70710678,0,0.70710678])",
+                            R"("rotation":[0,0.70710678,0,0.70710678],"scale":[-1,1,1])"));
+        const TempDirectory temp;
+        const auto run = ImportGenerated(temp.path(), g, nullptr, &rig);
+        EXPECT_FALSE(run.ok);
+        EXPECT_NE(run.errors.find("Error [basis."), std::string::npos) << run.errors;
+        EXPECT_EQ(DirectoryEntries(temp.path()), SourceFiles());
+    }
+
+    const TempDirectory temp;
+    ASSERT_TRUE(ImportGenerated(temp.path(), g).ok);
+    const auto base = LoadCompanion(temp.path());
+    SkinnedMeshAsset mesh;
+    ASSERT_TRUE(LoadSkinnedMeshAsset((temp.path() / "rig.lmesh").string(), mesh));
+
+    {
+        // Name aliases are refused through the compile API on the expanded skeleton itself.
+        RigCompanion out;
+        RigError error;
+        auto joints = mesh.joints;
+        joints[3].nameHash = joints[2].nameHash;
+        EXPECT_FALSE(
+            luminumbra::body::CompileRigCompanion(g.authored, g.expandedPaths, joints, out, error));
+        EXPECT_EQ(error.rule, "skeleton.hash_alias");
+        auto paths = g.expandedPaths;
+        paths[3] = paths[2];
+        EXPECT_FALSE(
+            luminumbra::body::CompileRigCompanion(g.authored, paths, mesh.joints, out, error));
+        EXPECT_EQ(error.rule, "skeleton.path_alias");
+        EXPECT_TRUE(luminumbra::body::CompileRigCompanion(
+            g.authored, g.expandedPaths, mesh.joints, out, error))
+            << error.rule;
+        EXPECT_EQ(out.bytes, base.bytes);
+    }
+
+    // Authority rows: virtual eye, view origin, pole, reach and capabilities.
+    const auto& geometry = *base.geometry;
+    EXPECT_EQ(geometry.viewOrigin.x, g.viewOrigin[0]);
+    EXPECT_EQ(geometry.viewOrigin.y, g.viewOrigin[1]);
+    EXPECT_EQ(geometry.viewOrigin.z, g.viewOrigin[2]);
+    ASSERT_EQ(geometry.eyeRoles.size(), g.eyeRoles.size());
+    for (size_t i = 0; i < g.eyeRoles.size(); ++i) {
+        EXPECT_EQ(geometry.eyeRoles[i], g.eyeRoles[i]);
+        EXPECT_TRUE(geometry.roles[geometry.eyeRoles[i]].isVirtual);
+    }
+    ASSERT_EQ(geometry.protectedRoles.size(), g.protectedRoles.size());
+    for (size_t i = 0; i < g.protectedRoles.size(); ++i)
+        EXPECT_EQ(geometry.protectedRoles[i], g.protectedRoles[i]);
+    ASSERT_EQ(geometry.chains.size(), g.chainIds.size());
+    for (size_t i = 0; i < g.chainIds.size(); ++i) {
+        EXPECT_EQ(geometry.chains[i].id, g.chainIds[i]);
+        EXPECT_EQ(geometry.chains[i].reach, g.chainReach[i]) << g.chainIds[i];
+        EXPECT_EQ(geometry.chains[i].pole.z, 1'000'000) << g.chainIds[i];
+    }
+    ASSERT_EQ(geometry.sockets.size(), g.socketIds.size());
+    for (size_t i = 0; i < g.socketIds.size(); ++i) {
+        EXPECT_EQ(geometry.sockets[i].id, g.socketIds[i]);
+        EXPECT_EQ(geometry.sockets[i].requiredReach, g.socketReach[i]) << g.socketIds[i];
+    }
+    uint32_t bits = 0;
+    for (const auto& name : g.capabilities)
+        bits |= CapabilityBit(name);
+    EXPECT_EQ(geometry.capabilities, bits);
+
+    // A rename with its updated map moves only the visual digest.
+    {
+        auto rig = RigFrom(g);
+        auto authored = g.authored;
+        ASSERT_TRUE(Replace(rig.nodes, R"("name":"head")", R"("name":"skull")"));
+        ASSERT_TRUE(Replace(authored, "/head\"", "/skull\""));
+        const TempDirectory renamed;
+        const auto run = ImportGenerated(renamed.path(), g, &authored, &rig);
+        ASSERT_TRUE(run.ok) << run.errors;
+        const auto other = LoadCompanion(renamed.path());
+        EXPECT_EQ(other.authoritySha256, base.authoritySha256);
+        EXPECT_NE(other.visualSha256, base.visualSha256);
+        EXPECT_NE(other.pins.namesSha256, base.pins.namesSha256);
+    }
+    // A changed reach moves only the authority digest.
+    {
+        auto authored = g.authored;
+        const auto at = authored.find("\"extent\":");
+        ASSERT_NE(at, std::string::npos);
+        const auto begin = at + 9;
+        auto end = begin;
+        while (end < authored.size() &&
+               (std::isdigit(static_cast<unsigned char>(authored[end])) || authored[end] == '.'))
+            ++end;
+        authored.replace(begin, end - begin, "0.31");
+        const TempDirectory longer;
+        const auto run = ImportGenerated(longer.path(), g, &authored);
+        ASSERT_TRUE(run.ok) << run.errors;
+        const auto other = LoadCompanion(longer.path());
+        EXPECT_NE(other.authoritySha256, base.authoritySha256);
+        EXPECT_EQ(other.visualSha256, base.visualSha256);
+        EXPECT_NE(other.geometry->chains[0].reach, base.geometry->chains[0].reach);
+    }
+}
+
+TEST(RigRoleReadback, PublishComplete) {
+    const auto g = rigs::GenerateBiped();
+    const TempDirectory temp;
+    const auto live = temp.path() / "live";
+    std::filesystem::create_directories(live);
+    ASSERT_TRUE(ImportGenerated(live, g).ok);
+    EXPECT_EQ(DirectoryEntries(live), WithOutputs());
+    std::map<std::string, std::vector<char>> good;
+    for (const auto& name : WithOutputs())
+        good[name] = ReadAllBytes(live / name);
+    const auto expectUnchanged = [&](const std::filesystem::path& dir) {
+        EXPECT_EQ(DirectoryEntries(dir), WithOutputs());
+        for (const auto& [name, bytes] : good)
+            EXPECT_EQ(ReadAllBytes(dir / name), bytes) << name;
+    };
+    const auto verify = [](const std::filesystem::path& dir, RigError& error) {
+        RigGeneration generation;
+        return luminumbra::body::VerifyRigGeneration(
+            dir / "rig.body_rig.manifest.json", generation, error);
+    };
+    RigError error;
+    ASSERT_TRUE(verify(live, error)) << error.rule;
+
+    // A refused reimport never touches the published generation or leaves staging behind.
+    rigs::Options swapped;
+    swapped.swapSides = true;
+    const auto bad = rigs::GenerateBiped(swapped);
+    const auto run = ImportGenerated(live, bad);
+    EXPECT_FALSE(run.ok);
+    EXPECT_NE(run.errors.find("Error [binding.side]"), std::string::npos) << run.errors;
+    WriteText(live / "rig.body_rig_source.json", g.authored);
+    WriteSkinRig(live / "rig.gltf", RigFrom(g));
+    good["rig.body_rig_source.json"] = ReadAllBytes(live / "rig.body_rig_source.json");
+    good["rig.gltf"] = ReadAllBytes(live / "rig.gltf");
+    expectUnchanged(live);
+
+    // A valid reimport reproduces every byte, and the clip and mesh bytes match a legacy import
+    // of the same asset without any rig source.
+    ASSERT_TRUE(RunImport(live / "rig.gltf", live / "rig.lmesh").ok);
+    expectUnchanged(live);
+    const auto legacy = temp.path() / "legacy";
+    std::filesystem::create_directories(legacy);
+    WriteSkinRig(legacy / "rig.gltf", RigFrom(g));
+    ASSERT_TRUE(RunImport(legacy / "rig.gltf", legacy / "rig.lmesh").ok);
+    EXPECT_EQ(DirectoryEntries(legacy),
+              (std::vector<std::string>{"rig.gltf", "rig.lmesh", "rig.wiggle.lanim"}));
+    EXPECT_EQ(ReadAllBytes(legacy / "rig.lmesh"), ReadAllBytes(live / "rig.lmesh"));
+    EXPECT_EQ(ReadAllBytes(legacy / "rig.wiggle.lanim"), ReadAllBytes(live / "rig.wiggle.lanim"));
+    const auto mesh = ReadAllBytes(live / "rig.lmesh");
+    EXPECT_EQ(std::string(mesh.data(), 4), "LMS2");
+
+    // Parse failures: the manifest itself is unreadable or malformed.
+    {
+        const auto copy = temp.path() / "parse";
+        std::filesystem::copy(live, copy, std::filesystem::copy_options::recursive);
+        WriteText(copy / "rig.body_rig.manifest.json", "{\"schema\":");
+        EXPECT_FALSE(verify(copy, error));
+        EXPECT_EQ(error.rule.rfind("manifest.", 0), 0u) << error.rule;
+        std::filesystem::remove(copy / "rig.body_rig.manifest.json");
+        EXPECT_FALSE(verify(copy, error));
+        EXPECT_EQ(error.rule, "manifest.missing");
+    }
+    // Late failures: the manifest parses, then a file it names is wrong. Each is refused while
+    // the previous complete generation stays readable.
+    {
+        const auto copy = temp.path() / "late_companion";
+        std::filesystem::copy(live, copy, std::filesystem::copy_options::recursive);
+        auto companion = ReadText(copy / "rig.body_rig.json");
+        companion.back() = companion.back() == '}' ? ' ' : '}';
+        WriteText(copy / "rig.body_rig.json", companion);
+        EXPECT_FALSE(verify(copy, error));
+        EXPECT_EQ(error.rule, "generation.digest");
+        std::filesystem::remove(copy / "rig.lmesh");
+        EXPECT_FALSE(verify(copy, error));
+        EXPECT_EQ(error.rule, "generation.missing");
+        ASSERT_TRUE(verify(live, error)) << error.rule;
+    }
+    {
+        // Rebuild a manifest around a mesh whose skeleton no longer matches the pinned names:
+        // every digest is consistent, so only the skeleton pin can refuse it.
+        const auto copy = temp.path() / "late_pin";
+        std::filesystem::copy(live, copy, std::filesystem::copy_options::recursive);
+        auto meshBytes = ReadText(copy / "rig.lmesh");
+        meshBytes[meshBytes.size() - 4] ^= 0x01;
+        WriteText(copy / "rig.lmesh", meshBytes);
+        const auto describe = [&](const std::string& name) {
+            const auto bytes = ReadText(copy / name);
+            return luminumbra::body::RigGenerationFile{
+                name, bytes.size(), luminumbra::body::Sha256Hex(bytes)};
+        };
+        const auto companion = LoadCompanion(copy);
+        const auto manifest = luminumbra::body::BuildRigManifest(describe("rig.lmesh"),
+                                                                 {describe("rig.wiggle.lanim")},
+                                                                 describe("rig.body_rig.json"),
+                                                                 companion,
+                                                                 std::string(64, 'a'),
+                                                                 std::string(64, 'b'));
+        WriteText(copy / "rig.body_rig.manifest.json", manifest);
+        EXPECT_FALSE(verify(copy, error));
+        EXPECT_EQ(error.rule, "pins.mismatch") << error.message;
+        ASSERT_TRUE(verify(live, error)) << error.rule;
+    }
+    expectUnchanged(live);
 }

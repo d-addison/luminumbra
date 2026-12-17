@@ -540,17 +540,23 @@ def check_pass_groups():
     require(expected and expected <= scopes, f"Missing capture groups: {sorted(expected - scopes)}")
     # These labels have more than one owner, so check each use separately.
     for path, signature, label in (
-            ("passes/FoliagePass.cpp", "void FoliagePass::dispatch_scatter(", "foliage"),
+            ("passes/FoliagePass.cpp", "bool FoliagePass::dispatch_scatter(", "foliage"),
             ("ImpostorBake.cpp", "ImpostorBakeResult BakeTreeImpostorAtlas(", "impostor_bake"),
             ("ImpostorBake.cpp", "ImpostorAtlasTextures BakeTreeImpostorAtlasToTextures(", "impostor_bake")):
         body = function_body(cpp_without_comments(read(rendering / path)), signature)
         require(re.match(r'\s*PassGl::ScopedDebugGroup \w+\("' + label + r'"\);', body),
                 f"Missing {label} group in {signature}")
     grouped = grouped_stage_entries(pipeline, header, scopes)
-    helpers = cpp_without_comments(read(rendering / "passes/PassGlHelpers.h"))
+    # Pass call sites keep the PassGl names; the scopes and GL dispatch live behind the RHI.
+    aliases = cpp_without_comments(read(rendering / "passes/PassGlHelpers.h"))
+    require(all(f"using Rhi::{name};" in aliases for name in (
+                "push_debug_group", "pop_debug_group", "ScopedDebugGroup", "ScopedDebugMarker")),
+            "PassGl must forward the RHI debug group scopes")
+    helpers = cpp_without_comments(read(rendering / "rhi/DebugGroups.h"))
+    gl_groups = cpp_without_comments(read(rendering / "rhi/gl/DebugGroups.cpp"))
     require("glPushDebugGroup(GL_DEBUG_SOURCE_APPLICATION, 0u, -1, label);" in
-            function_body(helpers, "inline void push_debug_group(")
-            and "glPopDebugGroup();" in function_body(helpers, "inline void pop_debug_group("),
+            function_body(gl_groups, "bool push_debug_group(")
+            and "glPopDebugGroup();" in function_body(gl_groups, "void pop_debug_group("),
             "Missing GL debug group dispatch")
 
     # Standalone calls bypass the graph. Hi-Z opens after input checks.
@@ -581,6 +587,8 @@ def check_pass_groups():
             if (source.stem, entry[1]) == ("FinalBlitPass", "execute"):
                 require(body.startswith('LUMIN_PROFILE_ZONE_N("GL FinalBlitPass.execute");'),
                         "Missing final blit zone")
+            elif (source.stem, entry[1]) == ("PostPass", "execute"):
+                continue  # The post entry is checked with its final blit fallback below.
             else:
                 require((source.stem, "execute_external") in entries
                         and re.fullmatch(r"return execute_external\([\w, ]+\);", body),
@@ -592,8 +600,9 @@ def check_pass_groups():
             "Missing standalone skybox weather group")
     # Inline post-processing either has its own label or delegates to the
     # final blit inside the stage's final_blit group.
-    post = function_body(pipeline, "void execute(const RenderContext& ctx, u32 scene_color")
-    require(("PostPass", "execute") in grouped and "FinalBlitPass{}.execute(ctx);" in post
+    post = function_body(cpp_without_comments(read(rendering / "passes/PostPass.h")),
+                         "void execute(const RenderContext& ctx, Rhi::TargetHandle destination")
+    require(("PostPass", "execute") in grouped and "FinalBlitPass{}.execute(ctx, destination);" in post
             and re.search(r'LUMIN_PROFILE_ZONE_N\("GL PostPass.execute"\);\s*'
                           r'PassGl::ScopedDebugMarker \w+\("post"\);', post),
             "Missing post or final blit group")
@@ -605,7 +614,7 @@ def check_pass_groups():
                 f"Missing standalone SSAO group: {label}")
     for scope in ("ScopedDebugGroup", "ScopedDebugMarker"):
         body = function_body(helpers, "struct " + scope)
-        require("push_debug_group(label);" in body and "pop_debug_group();" in body,
+        require("push_debug_group(label)" in body and "pop_debug_group();" in body,
                 f"Unbalanced {scope}")
 
 

@@ -138,7 +138,7 @@ jobs:
           list: apt/python.txt
       - name: Run standalone Python contracts (including CTest-registered suites)
         if: ${{ needs.changes.outputs.needs_cpp == 'false' || needs.changes.outputs.needs_python != 'false' }}
-        run: python3 -B tools/ci/ci_paths.py python-tests
+        run: python3 -B tools/ci/ci_paths.py python-tests --jobs 2
 
   # Advisory runtime qualification at the same minimum used by CMake.
   python-floor:
@@ -165,7 +165,7 @@ jobs:
           list: pip/floor.txt
           python: python3
       - name: Run standalone Python contracts at the floor
-        run: python3 -B tools/ci/ci_paths.py python-tests
+        run: python3 -B tools/ci/ci_paths.py python-tests --jobs 2
 
   linux-gcc-build-1:
     name: Linux / GCC qualification build 1/4
@@ -207,7 +207,7 @@ jobs:
       previous-artifact: ${{ needs.linux-gcc-build-3.outputs.artifact }}
 
   linux:
-    name: ${{ format('Linux / GCC shard {0}/2', matrix.shard) }}
+    name: ${{ format('Linux / GCC shard {0}/3', matrix.shard) }}
     # The required-name aggregate and the producer guard both reject drafts.
     needs: [changes, linux-gcc-build-4]
     if: ${{ !cancelled() }}
@@ -218,8 +218,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Routine and qualification runs use the same exact two-shard union.
-        shard: [1, 2]
+        # Routine and qualification runs use the same exact three-shard union.
+        shard: [1, 2, 3]
     env:
       CI_QUALIFICATION: ${{ github.event_name == 'workflow_dispatch' && inputs.qualification_capture }}
       CI_JOB_TIMEOUT: ${{ github.event_name == 'pull_request' && github.base_ref == 'main' && 120 || 60 }}
@@ -330,12 +330,14 @@ jobs:
             test -f build/release/CMakeCache.txt
           else
             cmake --preset release "-DPython3_EXECUTABLE=$(python3 -I -B -c 'import sys; print(sys.executable)')" -DCMAKE_CXX_COMPILER_LAUNCHER=ccache -C scratch/offline-init.cmake \
-              -DLUMINUMBRA_ENABLE_PREFAB_RUNTIME=ON
+              -DLUMINUMBRA_ENABLE_PREFAB_RUNTIME=ON -DINTERPROCEDURAL_OPTIMIZATION=OFF -DCMAKE_EXE_LINKER_FLAGS=-fuse-ld=mold -DCMAKE_SHARED_LINKER_FLAGS=-fuse-ld=mold
           fi
       - name: Reset compiler cache statistics
         if: ${{ needs.changes.outputs.needs_cpp != 'false' && (always() && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) && (github.event_name != 'workflow_dispatch' || inputs.qualification_capture != true)) }}
         continue-on-error: true
-        run: ccache -z || true
+        run: |
+          ccache -z || true
+          date +%s > "$RUNNER_TEMP/ccache-build-start"
       - name: Build
         if: ${{ needs.changes.outputs.needs_cpp != 'false' }}
         id: build
@@ -348,20 +350,40 @@ jobs:
           else
             cmake --build --preset release --parallel 4
           fi
+      - name: Share the headless sweep with the seed shards
+        if: ${{ matrix.shard == 1 && needs.changes.outputs.needs_cpp != 'false' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          # Failed-only reruns can reuse this run's successful build.
+          name: world-anomaly-tool-${{ github.sha }}-${{ github.run_id }}
+          path: build/release/bin/luminumbra_world_anomaly_sweep
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 14
       - name: Report compiler cache statistics
         if: ${{ needs.changes.outputs.needs_cpp != 'false' && (always() && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) && (github.event_name != 'workflow_dispatch' || inputs.qualification_capture != true)) }}
         continue-on-error: true
-        run: ccache -s || true
+        run: |
+          ccache -s || true
+          python3 -I -B tools/ci/ccache_report.py cleanups --label "Linux / GCC shard ${{ matrix.shard }}/3" || true
       - name: Clean compiler cache before saving
-        if: ${{ matrix.shard == 1 && needs.changes.outputs.needs_cpp != 'false' && (always() && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) && ((github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/devel')) || github.event_name == 'pull_request') && (github.event_name != 'workflow_dispatch' || inputs.qualification_capture != true) && steps.compiler-cache.outcome == 'success' && steps.compiler-cache.outputs.cache-hit != 'true') }}
+        if: ${{ matrix.shard == 1 && needs.changes.outputs.needs_cpp != 'false' && (always() && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) && github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/devel') && steps.compiler-cache.outcome == 'success' && steps.compiler-cache.outputs.cache-hit != 'true') }}
         continue-on-error: true
-        run: ccache --cleanup || true
+        env:
+          BUILD_OUTCOME: ${{ steps.build.outcome }}
+        run: |
+          # A finished build touched every entry it uses, so evict the rest: the saved
+          # cache then holds one full build and the next build has the rest of the cap
+          # for its misses without cleanups.
+          if [ "$BUILD_OUTCOME" = success ] && [ -s "$RUNNER_TEMP/ccache-build-start" ]; then
+            ccache --evict-older-than "$(( $(date +%s) - $(cat "$RUNNER_TEMP/ccache-build-start") + 60 ))s" || true
+          fi
+          ccache --cleanup || true
       - name: Save compiler cache
-        if: ${{ matrix.shard == 1 && needs.changes.outputs.needs_cpp != 'false' && (always() && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) && ((github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/devel')) || github.event_name == 'pull_request') && (github.event_name != 'workflow_dispatch' || inputs.qualification_capture != true) && steps.compiler-cache.outcome == 'success' && steps.compiler-cache.outputs.cache-hit != 'true') }}
-        # Cache writes are best-effort, including collisions on same-SHA reruns. Non-draft
-        # pull requests save too: GitHub scopes that cache to the pull request's merge ref,
-        # so only its own reruns restore it and a cold build of a wide header change can
-        # finish warm on rerun. cache-cleanup.yml keeps pull request caches only briefly.
+        if: ${{ matrix.shard == 1 && needs.changes.outputs.needs_cpp != 'false' && (always() && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) && github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/devel') && steps.compiler-cache.outcome == 'success' && steps.compiler-cache.outputs.cache-hit != 'true') }}
+        # Cache writes are best-effort, including collisions on same-SHA reruns. Only devel
+        # and main pushes save: pull requests restore the base branch's latest cache
+        # read-only, so the Actions cache budget holds one copy per branch, not one per PR.
         continue-on-error: true
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -386,7 +408,7 @@ jobs:
             --ctest-report build/release/ctest.junit.xml \
             --output build/release/test-artifacts/prefab-runtime
       - name: Test over-the-wire networking
-        if: ${{ needs.changes.outputs.needs_cpp != 'false' && matrix.shard != 2 }}
+        if: ${{ needs.changes.outputs.needs_cpp != 'false' && matrix.shard == 1 }}
         run: |
           ctest --preset release --no-tests=error -R '^NetSoak$' \
             --parallel 1 --output-junit netsoak.junit.xml
@@ -457,6 +479,47 @@ jobs:
         if: always() && (github.event_name != 'pull_request' || github.event.pull_request.draft == false)
         run: python3 -B tools/ci/job_headroom.py --start-file "$RUNNER_TEMP/job-start" --timeout-minutes "$CI_JOB_TIMEOUT" --qualification "$CI_QUALIFICATION"
 
+  anomaly-sweep:
+    name: World anomaly sweep / seed ${{ matrix.seed }}
+    needs: [changes, linux]
+    if: ${{ !cancelled() && needs.linux.result == 'success' && needs.changes.outputs.needs_cpp != 'false' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    strategy:
+      fail-fast: false
+      matrix:
+        seed: [66, 145, 153]
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Download the headless sweep
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: world-anomaly-tool-${{ github.sha }}-${{ github.run_id }}
+          path: build/sweep
+      - name: Compare repeat bytes and require zero findings
+        env:
+          SEED: ${{ matrix.seed }}
+        run: |
+          tool=build/sweep/luminumbra_world_anomaly_sweep
+          chmod +x "$tool"
+          mkdir -p build/reports
+          report="build/reports/sweep-$SEED.json"
+          repeat="$RUNNER_TEMP/repeat-$SEED.json"
+          args=(--preset worlds/atlas/presets/flat_lands.json --seed "$SEED" --sampling-seed "$SEED" --samples-per-class 1)
+          "$tool" "${args[@]}" --out "$report"
+          "$tool" "${args[@]}" --out "$repeat"
+          cmp "$report" "$repeat"
+          python3 -B tools/world_anomaly_report.py "$report" --heatmap "build/reports/sweep-$SEED.png" --fail-on-findings
+      - name: Archive the original report and heatmap even on findings
+        if: ${{ always() && !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: world-anomaly-${{ github.sha }}-${{ github.run_id }}-seed-${{ matrix.seed }}-attempt-${{ github.run_attempt }}
+          path: build/reports/
+          if-no-files-found: error
+          retention-days: 14
+
   gns-compile-probe:
     name: GNS transport / compile probe
     needs: changes
@@ -515,7 +578,7 @@ jobs:
     timeout-minutes: 60
     env:
       CCACHE_COMPILERCHECK: content
-      CCACHE_MAXSIZE: 250M
+      CCACHE_MAXSIZE: 350M
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -544,12 +607,15 @@ jobs:
         run: |
           python3 -I -B tools/ci/rmlui_source.py init --root build/release
           cmake --preset release "-DPython3_EXECUTABLE=$(python3 -I -B -c 'import sys; print(sys.executable)')" -DCMAKE_CXX_COMPILER_LAUNCHER=ccache -C scratch/offline-init.cmake \
-            -DLUMINUMBRA_ENABLE_DILIGENT=ON
+            -DLUMINUMBRA_ENABLE_DILIGENT=ON -DINTERPROCEDURAL_OPTIMIZATION=OFF -DCMAKE_EXE_LINKER_FLAGS=-fuse-ld=mold -DCMAKE_SHARED_LINKER_FLAGS=-fuse-ld=mold
       - name: Reset compiler cache statistics
         if: ${{ always() && !(github.event_name == 'workflow_dispatch' && inputs.qualification_capture) }}
         continue-on-error: true
-        run: ccache -z || true
+        run: |
+          ccache -z || true
+          date +%s > "$RUNNER_TEMP/ccache-build-start"
       - name: Build with Diligent RHI
+        id: build
         env:
           EVENT_NAME: ${{ github.event_name }}
         run: |
@@ -567,11 +633,22 @@ jobs:
       - name: Report compiler cache statistics
         if: ${{ always() && !(github.event_name == 'workflow_dispatch' && inputs.qualification_capture) }}
         continue-on-error: true
-        run: ccache -s || true
+        run: |
+          ccache -s || true
+          python3 -I -B tools/ci/ccache_report.py cleanups --label "Diligent RHI / software GL" || true
       - name: Clean compiler cache before saving
         if: ${{ always() && github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/devel') && !(github.event_name == 'workflow_dispatch' && inputs.qualification_capture) && steps.compiler-cache.outcome == 'success' && steps.compiler-cache.outputs.cache-hit != 'true' }}
         continue-on-error: true
-        run: ccache --cleanup || true
+        env:
+          BUILD_OUTCOME: ${{ steps.build.outcome }}
+        run: |
+          # A finished build touched every entry it uses, so evict the rest: the saved
+          # cache then holds one full build and the next build has the rest of the cap
+          # for its misses without cleanups.
+          if [ "$BUILD_OUTCOME" = success ] && [ -s "$RUNNER_TEMP/ccache-build-start" ]; then
+            ccache --evict-older-than "$(( $(date +%s) - $(cat "$RUNNER_TEMP/ccache-build-start") + 60 ))s" || true
+          fi
+          ccache --cleanup || true
       - name: Save compiler cache
         if: ${{ always() && github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/devel') && !(github.event_name == 'workflow_dispatch' && inputs.qualification_capture) && steps.compiler-cache.outcome == 'success' && steps.compiler-cache.outputs.cache-hit != 'true' }}
         continue-on-error: true
@@ -610,10 +687,10 @@ jobs:
 
   linux-result:
     name: Linux / GCC
-    needs: [changes, linux, python-contracts]
+    needs: [changes, linux, python-contracts, anomaly-sweep]
     # Keep invalid dependencies on the explicit failure path during cancellation.
     # Otherwise cancellation must stop the job even after its first guard.
-    if: ${{ !cancelled() || needs.changes.result != 'success' || (needs.linux.result != 'success' && needs.linux.result != 'skipped') || needs.python-contracts.result != 'success' }}
+    if: ${{ !cancelled() || needs.changes.result != 'success' || (needs.linux.result != 'success' && needs.linux.result != 'skipped') || needs.python-contracts.result != 'success' || (needs.anomaly-sweep.result != 'success' && (needs.anomaly-sweep.result != 'skipped' || needs.changes.outputs.needs_cpp != 'false')) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     env:
@@ -637,7 +714,7 @@ jobs:
       - name: Record job start
         run: date +%s > "$RUNNER_TEMP/job-start"
       - name: Reject invalid dependencies
-        if: ${{ always() && (needs.changes.result != 'success' || (needs.linux.result != 'success' && needs.linux.result != 'skipped') || needs.python-contracts.result != 'success') }}
+        if: ${{ always() && (needs.changes.result != 'success' || (needs.linux.result != 'success' && needs.linux.result != 'skipped') || needs.python-contracts.result != 'success' || (needs.anomaly-sweep.result != 'success' && (needs.anomaly-sweep.result != 'skipped' || needs.changes.outputs.needs_cpp != 'false'))) }}
         run: |
           echo "Aggregate dependencies did not pass" >&2
           exit 1
@@ -667,7 +744,7 @@ jobs:
         env:
           CI_QUALIFICATION: ${{ github.event_name == 'workflow_dispatch' && inputs.qualification_capture }}
         run: |
-          python3 tools/ci/ctest_shards.py collect --directory build/gcc-shards \
+          python3 tools/ci/ctest_shards.py collect --profile gcc --directory build/gcc-shards \
             --prefix gcc-junit-${{ github.sha }}-${{ github.run_id }} --attempt ${{ github.run_attempt }}
           python3 tools/ci/ctest_shards.py merge --profile gcc --directory build/gcc-shards \
             --output build/release/ctest.junit.xml --needs-heavy "$CI_NEEDS_HEAVY" --reason "$CI_HEAVY_REASON"
@@ -853,7 +930,7 @@ jobs:
             -DCMAKE_EXPORT_COMPILE_COMMANDS=ON -DBUILD_TESTING=ON \
             -DLUMINUMBRA_SHADER_SCENES="${{ steps.shader-scenes.outputs.needs_shader_scenes }}" \
             -DLUMINUMBRA_ENABLE_DILIGENT=OFF -DLUMINUMBRA_ENABLE_PREFAB_RUNTIME=ON -DLUMINUMBRA_BUILD_TOOLS=ON \
-            -DLUMINUMBRA_ENABLE_STATIC_PREVIEW=ON -DLUMINUMBRA_WARNINGS_AS_ERRORS=ON \
+            -DLUMINUMBRA_ENABLE_STATIC_PREVIEW=ON -DLUMINUMBRA_RECOVERY_LAB=ON -DLUMINUMBRA_WARNINGS_AS_ERRORS=ON \
             -DCMAKE_C_COMPILER=gcc -DCMAKE_CXX_COMPILER=g++
           cmake --build build/fast-gcc --target glad --parallel 2
           python3 -I -B tools/ci/rmlui_source.py init --root build/fast-clang
@@ -861,7 +938,7 @@ jobs:
             -DCMAKE_EXPORT_COMPILE_COMMANDS=ON -DBUILD_TESTING=ON \
             -DLUMINUMBRA_SHADER_SCENES="${{ steps.shader-scenes.outputs.needs_shader_scenes }}" \
             -DLUMINUMBRA_ENABLE_DILIGENT=OFF -DLUMINUMBRA_ENABLE_PREFAB_RUNTIME=ON -DLUMINUMBRA_BUILD_TOOLS=ON \
-            -DLUMINUMBRA_ENABLE_STATIC_PREVIEW=ON -DLUMINUMBRA_WARNINGS_AS_ERRORS=ON \
+            -DLUMINUMBRA_ENABLE_STATIC_PREVIEW=ON -DLUMINUMBRA_RECOVERY_LAB=ON -DLUMINUMBRA_WARNINGS_AS_ERRORS=ON \
             -DCMAKE_C_COMPILER=clang-18 -DCMAKE_CXX_COMPILER=clang++-18
           cmake --build build/fast-clang --target glad --parallel 2
       - name: Render and compare software shader scenes
@@ -933,12 +1010,12 @@ jobs:
             --job-started-epoch "$CI_JOB_STARTED_EPOCH" --summary-file "$GITHUB_STEP_SUMMARY"
 
   tidy-shard:
-    name: Static analysis / clang-tidy shard ${{ matrix.shard }}/5
+    name: Static analysis / clang-tidy shard ${{ matrix.shard }}/6
     needs: changes
     if: ${{ !cancelled() && needs.changes.outputs.needs_cpp != 'false' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) }}
     runs-on: ubuntu-24.04
     # The gate analyses every first-party translation unit across src/, test/
-    # and tools/ plus their headers. Five standard hosted runners partition that
+    # and tools/ plus their headers. Six standard hosted runners partition that
     # full scope by path hash so every merged tip gets complete analysis within
     # the unchanged 60-minute timeout; pushes still never skip cached units.
     # tools/ci/test_tidy_shard.py caps units per shard; add a shard, never time.
@@ -946,7 +1023,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4, 5]
+        shard: [1, 2, 3, 4, 5, 6]
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -979,19 +1056,19 @@ jobs:
         if: github.event_name == 'pull_request'
         with:
           path: .tidy-cache
-          key: tidy-cache-${{ runner.os }}-shard${{ matrix.shard }}of5-${{ github.sha }}
-          restore-keys: tidy-cache-${{ runner.os }}-shard${{ matrix.shard }}of5-
+          key: tidy-cache-${{ runner.os }}-shard${{ matrix.shard }}of6-${{ github.sha }}
+          restore-keys: tidy-cache-${{ runner.os }}-shard${{ matrix.shard }}of6-
       - name: Run blocking clang-tidy gate
         env:
           TIDY_CACHE_MODE: ${{ github.event_name == 'pull_request' && 'readwrite' || 'writeonly' }}
-        run: scripts/tidy.sh --build-dir build/tidy --jobs 4 --shard ${{ matrix.shard }}/5 --cache-dir .tidy-cache --cache-mode "$TIDY_CACHE_MODE"
+        run: scripts/tidy.sh --build-dir build/tidy --jobs 4 --shard ${{ matrix.shard }}/6 --cache-dir .tidy-cache --cache-mode "$TIDY_CACHE_MODE"
       - name: Save clang-tidy result cache
         if: ${{ !cancelled() && github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/devel') && steps.tidy-cache.outputs.cache-hit != 'true' }}
         continue-on-error: true
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .tidy-cache
-          key: tidy-cache-${{ runner.os }}-shard${{ matrix.shard }}of5-${{ github.sha }}
+          key: tidy-cache-${{ runner.os }}-shard${{ matrix.shard }}of6-${{ github.sha }}
 
   tidy:
     # Report the required result on uncancelled ready runs, including routed skips.
@@ -1082,6 +1159,10 @@ jobs:
           fi
       - name: Check quoted relative includes
         run: python3 -I -B tools/ci/check_relative_includes.py --root .
+      - name: Check literal array sizes against the integration base
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: python3 -I -B tools/ci/check_literal_arrays.py --base-ref "$BASE"
       - name: Validate publishable tree
         run: |
           python3 -I -B test/persistence/test_world_entry_filesystem_wiring.py

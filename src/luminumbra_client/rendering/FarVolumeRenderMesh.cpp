@@ -44,6 +44,25 @@ std::uint64_t FarVolumeRenderRetainedBytes(const FarVolumeRenderMesh& mesh) {
            static_cast<std::uint64_t>(mesh.indices.capacity()) * sizeof(std::uint32_t);
 }
 
+bool OptimizeFarTileVertexCache(std::span<std::uint32_t> indices,
+                                std::size_t vertex_count,
+                                World::FarVolumeMemoryPool& pool) {
+    if (indices.empty())
+        return true;
+    // v0.22 cache scratch includes the in-place index copy. Each concurrent
+    // builder holds its own lease, without overriding the global allocator.
+    const auto count = std::uint64_t(indices.size());
+    const auto vertices = std::uint64_t(vertex_count);
+    constexpr auto maximum = std::numeric_limits<std::size_t>::max();
+    if (vertices > maximum / 12 || count > (maximum - vertices * 12) / 10)
+        return false;
+    World::FarVolumeMemoryLease scratch(pool);
+    if (!scratch.TryCharge(vertices * 12 + count * 8 + (count / 3) * 5))
+        return false;
+    meshopt_optimizeVertexCache(indices.data(), indices.data(), indices.size(), vertex_count);
+    return true;
+}
+
 bool AdaptFarVolumeRenderMesh(const World::FarVolumeMesh& source,
                               std::uint64_t max_buffer_bytes,
                               const World::FarVolumeMemory& memory,
@@ -122,25 +141,9 @@ bool AdaptFarVolumeRenderMesh(const World::FarVolumeMesh& source,
         candidate.indices.insert(
             candidate.indices.end(), source.indices.begin(), source.indices.end());
         if (!candidate.indices.empty()) {
-            // v0.22 cache scratch: 12*V + 8*I + 5*(I/3) bytes, including the
-            // in-place index copy. Admit before its internal allocations; no global
-            // allocator override, so concurrent builders keep independent charges.
-            const auto count = std::uint64_t(candidate.indices.size());
-            const auto vertices = std::uint64_t(candidate.vertices.size());
-            constexpr auto maximum =
-                std::min(std::numeric_limits<std::uint64_t>::max(),
-                         std::uint64_t(std::numeric_limits<std::size_t>::max()));
-            if (vertices > maximum / 12 || count > (maximum - vertices * 12) / 10)
+            if (!OptimizeFarTileVertexCache(
+                    candidate.indices, candidate.vertices.size(), *memory.pool))
                 return fail(FarVolumeRenderError::AllocationFailure);
-            {
-                World::FarVolumeMemoryLease scratch(*memory.pool);
-                if (!scratch.TryCharge(vertices * 12 + count * 8 + (count / 3) * 5))
-                    return fail(FarVolumeRenderError::AllocationFailure);
-                meshopt_optimizeVertexCache(candidate.indices.data(),
-                                            candidate.indices.data(),
-                                            candidate.indices.size(),
-                                            candidate.vertices.size());
-            }
             // No overdraw optimization: the ladder has no view-independent clustering.
             std::pmr::vector<unsigned int> remap(scope.resource());
             remap.resize(candidate.vertices.size());

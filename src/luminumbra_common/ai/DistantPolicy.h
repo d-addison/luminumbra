@@ -85,6 +85,9 @@ private:
         std::string name;
         DistantCreatureRules rules;
     };
+    // The game adapter supplies only the identities from the captured table.
+    static std::map<std::string, std::uint16_t>
+    SpeciesIndex(const Luminumbra::World::WorldgenDependencySnapshot& inventory);
     static DistantPolicy Resolve(const nlohmann::json* document,
                                  const Luminumbra::World::WorldgenDependencySnapshot& inventory);
     [[nodiscard]] nlohmann::json Document() const;

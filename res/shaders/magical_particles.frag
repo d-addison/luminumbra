@@ -44,6 +44,8 @@ uniform vec3  u_sunDirection;  // light travel direction
 uniform vec3  u_sunColor;
 uniform float u_sunIntensity;
 uniform vec3  u_ambientColor;
+// Nonzero when the batch is alpha-blended, zero when it is additive.
+uniform int   u_alphaBlendBatch;
 
 struct PointLight {
     vec3  position;
@@ -56,6 +58,46 @@ uniform PointLight u_pointLights[4];
 
 // Scene depth for soft-particle fade.
 uniform sampler2D u_sceneDepth;
+
+// Dust reads the same shadow cascades and surface inputs as deferred lighting.
+// Never sample the colour attachment we are blending into.
+layout (binding = 1) uniform sampler2DArray u_shadowCascades;
+layout (binding = 2) uniform sampler2D u_dustNormal;
+layout (binding = 3) uniform sampler2D u_dustAlbedo;
+uniform mat4 u_lightSpaceMatrices[4];
+uniform vec4 u_cascadeSplits;
+uniform mat4 u_dustClipToWorld;
+uniform mat4 u_view;
+
+// One nearest comparison per end of the shaft. Outside the available shadow
+// data there is no evidence for direct sun, so withhold the effect.
+bool dustSunlit(vec3 position, float viewDepth, float bias) {
+    int layer = int(viewDepth > u_cascadeSplits.x) + int(viewDepth > u_cascadeSplits.y)
+              + int(viewDepth > u_cascadeSplits.z);
+    vec4 light = u_lightSpaceMatrices[layer] * vec4(position, 1.0);
+    if (light.w <= 0.0 || viewDepth > u_cascadeSplits.w) return false;
+    vec3 p = light.xyz / light.w * 0.5 + 0.5;
+    if (any(lessThan(p, vec3(0.0))) || any(greaterThanEqual(p, vec3(1.0)))) return false;
+    return p.z - bias <= textureLod(u_shadowCascades, vec3(p.xy, layer), 0.0).r;
+}
+
+float dustShaft(vec2 screenUV, float depth, float viewDepth) {
+    float sun = clamp(dot(u_sunColor, vec3(0.2126, 0.7152, 0.0722)) * u_sunIntensity, 0.0, 1.0);
+    // Twilight can still have nonzero sun colour after the key switches to the moon.
+    if (u_sunDirection.y >= 0.0 || sun <= 0.0 ||
+        !dustSunlit(fs_in.worldPos, fs_in.viewDepth, 0.0)) return 0.0;
+
+    // Decode the view-space octahedral normal, including the lower hemisphere.
+    vec2 e = textureLod(u_dustNormal, screenUV, 0.0).xy * 2.0 - 1.0;
+    vec3 n = vec3(e, 1.0 - abs(e.x) - abs(e.y));
+    if (n.z < 0.0) n.xy = (1.0 - abs(n.yx)) * (step(0.0, n.xy) * 2.0 - 1.0);
+    float facing = dot(normalize(n), mat3(u_view) * -normalize(u_sunDirection));
+    if (facing <= 0.0) return 0.0;
+    vec4 ground = u_dustClipToWorld * vec4(screenUV * 2.0 - 1.0, depth, 1.0);
+    float bias = max(0.005 * (1.0 - facing), 0.001); // lighting_pass receiver bias
+    if (ground.w <= 0.0 || !dustSunlit(ground.xyz / ground.w, viewDepth, bias)) return 0.0;
+    return sun * smoothstep(0.0, 0.25, facing);
+}
 
 // Linearize a hardware depth-buffer sample to view-space depth (positive).
 float linearize_depth(float d) {
@@ -123,12 +165,22 @@ void main() {
 
     vec4 finalColor = fs_in.color;
     if (isAmbientMote) {
-        // Dust scatters local light rather than emitting it. Clear reversed-Z
-        // depth is sky: suppress that backdrop so dust cannot resemble stars.
+        // Clear reversed-Z depth is sky. Hosts without cascade data retain
+        // neutral scattering, with no tint or sparkle.
         float skyFade = sceneDepthRaw > 0.0 ? 1.0 : 0.0;
         float distanceFade = 1.0 - smoothstep(4.0, 24.0, fs_in.distanceToCamera);
-        finalColor.rgb *= clamp(lit, vec3(0.0), vec3(1.0));
-        finalColor.a *= shape * softFade * skyFade * distanceFade;
+        float scatter = clamp(dot(lit, vec3(0.2126, 0.7152, 0.0722)), 0.0, 1.0);
+        finalColor.a *= shape * softFade * skyFade * distanceFade * scatter;
+        finalColor.rgb = vec3(0.0);
+        if (u_cascadeSplits.w > 0.0 && finalColor.a >= 0.01) {
+            // A faint radial core inside the original gain envelope. All lift
+            // comes from the destination. Warm it by absorbing more blue than
+            // green, weighted by surface reflectance to spare dark materials.
+            float core = 1.0 - smoothstep(0.0, 0.25, length(uv - 0.5));
+            finalColor.a *= dustShaft(screenUV, sceneDepthRaw, sceneViewDepth) * (0.55 + 0.15 * core);
+            vec3 albedo = clamp(textureLod(u_dustAlbedo, screenUV, 0.0).rgb, 0.0, 0.5);
+            finalColor.rgb = -albedo * (1.0 - clamp(fs_in.color.rgb, 0.0, 1.0));
+        }
     } else if (isRain || isSnow) {
         // Precipitation scatters scene light; it is not a magical emitter.
         float illumination = clamp(dot(lit, vec3(0.2126, 0.7152, 0.0722)), 0.04, 1.0);
@@ -156,6 +208,12 @@ void main() {
         discard;
     }
 
+    // ParticlePass blends premultiplied colour over the scene by one minus
+    // source alpha. Alpha-blended batches cover the scene by their alpha and
+    // additive batches keep all of it. Dust writes only nonpositive RGB and
+    // negative alpha, so no channel can exceed scene * (1 + coverage).
+    finalColor.rgb *= finalColor.a;
+    finalColor.a = isAmbientMote ? -finalColor.a : (u_alphaBlendBatch != 0 ? finalColor.a : 0.0);
     FragColor = finalColor;
 
 #ifdef LUMIN_DIAG_IDS

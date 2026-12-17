@@ -17,7 +17,11 @@
 // orthogonal step = 10, diagonal step = 14 (the standard 10/14 octile lattice),
 // heuristic = octile distance in the same units (admissible -> shortest path).
 
+#include <compare>
 #include <cstdint>
+#include <limits>
+#include <map>
+#include <utility>
 #include <vector>
 
 namespace luminumbra::ai {
@@ -25,10 +29,17 @@ namespace luminumbra::ai {
 struct GridCoord {
     int x = 0;
     int z = 0;
-    bool operator==(const GridCoord& o) const {
-        return x == o.x && z == o.z;
-    }
+    auto operator<=>(const GridCoord&) const = default;
 };
+
+// A caller may supply a closed set of certified directed edges instead of
+// the uniform lattice. Parallel links compete by (cost, stable link ID).
+struct GridArc {
+    std::uint32_t cost = 0;
+    std::uint32_t id = 0;
+    auto operator<=>(const GridArc&) const = default;
+};
+using GridRoutes = std::map<GridCoord, std::map<GridCoord, GridArc>>;
 
 // A rectangular walkability grid. `walkable[z*width + x]` is true when an agent
 // may occupy cell (x,z). Out-of-bounds is treated as blocked.
@@ -57,6 +68,15 @@ public:
         return i < m_walkable.size() && m_walkable[i] != 0u;
     }
 
+    [[nodiscard]] bool adjacent(GridCoord from, GridCoord to) const {
+        if (!walkable(from.x, from.z) || !walkable(to.x, to.z) || from == to)
+            return false;
+        const int dx = to.x - from.x;
+        const int dz = to.z - from.z;
+        return dx >= -1 && dx <= 1 && dz >= -1 && dz <= 1 &&
+               (dx == 0 || dz == 0 || (walkable(from.x, to.z) && walkable(to.x, from.z)));
+    }
+
 private:
     int m_w;
     int m_h;
@@ -67,12 +87,12 @@ namespace detail {
 
 // Octile heuristic in 10/14 units: 14*min(dx,dz) + 10*|dx-dz|. Admissible and
 // consistent for the 8-neighbour 10/14 lattice -> A* returns a true shortest path.
-inline int octile(int ax, int az, int bx, int bz) {
+inline std::int64_t octile(int ax, int az, int bx, int bz) {
     int dx = ax > bx ? ax - bx : bx - ax;
     int dz = az > bz ? az - bz : bz - az;
     int lo = dx < dz ? dx : dz;
     int hi = dx < dz ? dz : dx;
-    return 14 * lo + 10 * (hi - lo);
+    return 14LL * lo + 10LL * (hi - lo);
 }
 
 } // namespace detail
@@ -84,7 +104,10 @@ inline int octile(int ax, int az, int bx, int bz) {
 //
 // Deterministic: ties in the priority frontier resolve by ascending cell index,
 // so the path is a pure function of (grid, start, goal).
-inline std::vector<GridCoord> FindPath(const NavGrid& grid, GridCoord start, GridCoord goal) {
+// With explicit routes use a zero heuristic: shortcuts can cost less than
+// octile distance. No implicit edge may bypass a refused link.
+inline std::vector<GridCoord>
+FindPath(const NavGrid& grid, GridCoord start, GridCoord goal, const GridRoutes* routes = nullptr) {
     const int W = grid.width();
     const int H = grid.height();
     if (W <= 0 || H <= 0)
@@ -95,13 +118,16 @@ inline std::vector<GridCoord> FindPath(const NavGrid& grid, GridCoord start, Gri
         return {start};
 
     const std::size_t N = static_cast<std::size_t>(W) * static_cast<std::size_t>(H);
-    const int INF = 0x3fffffff;
+    constexpr auto INF = std::numeric_limits<std::int64_t>::max();
+    const auto heuristic = [&](GridCoord cell) {
+        return routes ? 0 : detail::octile(cell.x, cell.z, goal.x, goal.z);
+    };
     auto idx = [W](int x, int z) {
         return static_cast<std::size_t>(z) * static_cast<std::size_t>(W) +
                static_cast<std::size_t>(x);
     };
 
-    std::vector<int> g(N, INF);            // best known cost from start
+    std::vector<std::int64_t> g(N, INF);   // best known cost from start
     std::vector<std::int64_t> came(N, -1); // predecessor cell index (-1 = none)
     std::vector<std::uint8_t> closed(N, 0u);
 
@@ -109,8 +135,8 @@ inline std::vector<GridCoord> FindPath(const NavGrid& grid, GridCoord start, Gri
     // lower g (prefer progress), then lower index (STABLE -> deterministic). Hand-
     // rolled so the comparator is explicit and container-independent.
     struct Node {
-        int f;
-        int gc;
+        std::int64_t f;
+        std::int64_t gc;
         std::size_t i;
     };
     auto worse = [](const Node& a, const Node& b) {
@@ -154,7 +180,7 @@ inline std::vector<GridCoord> FindPath(const NavGrid& grid, GridCoord start, Gri
     };
 
     g[idx(start.x, start.z)] = 0;
-    push({detail::octile(start.x, start.z, goal.x, goal.z), 0, idx(start.x, start.z)});
+    push({heuristic(start), 0, idx(start.x, start.z)});
 
     const std::size_t goal_i = idx(goal.x, goal.z);
     // 8 neighbours: 4 orthogonal (cost 10) then 4 diagonal (cost 14). Fixed order
@@ -173,26 +199,28 @@ inline std::vector<GridCoord> FindPath(const NavGrid& grid, GridCoord start, Gri
 
         const int cx = static_cast<int>(cur.i % static_cast<std::size_t>(W));
         const int cz = static_cast<int>(cur.i / static_cast<std::size_t>(W));
-        for (int k = 0; k < 8; ++k) {
-            const int nx = cx + ox[k];
-            const int nz = cz + oz[k];
-            if (!grid.walkable(nx, nz))
-                continue;
-            if (k >= 4) {
-                // Disallow diagonal corner-cutting: both shared orthogonal cells
-                // must be walkable, else the diagonal would clip a wall corner.
-                if (!grid.walkable(cx + ox[k], cz) || !grid.walkable(cx, cz + oz[k]))
-                    continue;
-            }
-            const std::size_t ni = idx(nx, nz);
-            if (closed[ni] != 0u)
-                continue;
-            const int ng = g[cur.i] + oc[k];
-            if (ng < g[ni]) {
+        const auto visit = [&](GridCoord next, std::int64_t cost) {
+            if (!grid.walkable(next.x, next.z) || cost <= 0 || cost >= INF - cur.gc)
+                return;
+            const auto ni = idx(next.x, next.z);
+            const auto ng = cur.gc + cost;
+            if (closed[ni] == 0u && ng < g[ni]) {
                 g[ni] = ng;
                 came[ni] = static_cast<std::int64_t>(cur.i);
-                push({ng + detail::octile(nx, nz, goal.x, goal.z), ng, ni});
+                push({ng + heuristic(next), ng, ni});
             }
+        };
+        if (routes) {
+            if (const auto it = routes->find({cx, cz}); it != routes->end()) {
+                for (const auto& [next, arc] : it->second)
+                    visit(next, arc.cost);
+            }
+            continue;
+        }
+        for (int k = 0; k < 8; ++k) {
+            const GridCoord next{cx + ox[k], cz + oz[k]};
+            if (grid.adjacent({cx, cz}, next))
+                visit(next, oc[k]);
         }
     }
 

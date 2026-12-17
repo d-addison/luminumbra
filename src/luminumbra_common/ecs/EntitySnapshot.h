@@ -23,13 +23,13 @@ struct EntitySnapshotRecord {
     std::uint64_t entity_id = 0;
     std::string name;
     std::vector<EntityComponentSnapshot> components;
-    // Transient runtime handle for the legacy plant projection; never serialized here.
-    std::uint64_t legacy_entity_id = 0;
 };
 
 struct EntityRegistrySnapshot {
     std::vector<EntitySnapshotRecord> entities;
     bool persistent_identity = false;
+    // Used by the plant envelope only. The generic ECS fixture has no allocator.
+    std::uint64_t next_id = 1;
 };
 
 inline const char* EntitySnapshotSchema() {
@@ -127,7 +127,6 @@ inline bool LoadEntityRegistrySnapshotJson(const std::string& json_text,
                 return false;
             }
             entity.entity_id = entity_json.at("entity_id").get<std::uint64_t>();
-            entity.legacy_entity_id = entity.entity_id;
             entity.name = entity_json.at("name").get<std::string>();
 
             for (const nlohmann::json& component_json : entity_json.at("components")) {

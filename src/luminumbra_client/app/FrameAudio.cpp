@@ -464,6 +464,11 @@ void UpdateFrameAudio(ClientAppContext& app,
                       const ScenarioHarness::RuntimeScenarioConfig& scenario_config) {
     UpdateListenerEnvironment(
         currentState, deltaTime, audioManager, envAudio, camera, gameSession, renderPipeline);
+    // Drain even when muted. Re-enabling playback must not replay a stale hit.
+    audio.props.Flush(currentState == GameState::IN_GAME && !app.hud.paused &&
+                              scenario_config.audio_playback_enabled()
+                          ? audioManager
+                          : nullptr);
     UpdatePlayerFootsteps(
         app, audio, currentState, deltaTime, audioManager, camera, gameSession, scenario_config);
     UpdateLivingWorldAudio(app,

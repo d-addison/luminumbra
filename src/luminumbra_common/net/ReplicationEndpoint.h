@@ -31,17 +31,22 @@
 #include <deque>
 #include <functional>
 #include <map>
+#include <memory>
 #include <optional>
 #include <set>
 #include <vector>
 
 #include "../containers/ContainerReplication.h"
+#include "BodyCommands.h"     // body command envelope, inbox, sender
 #include "LockstepSession.h"  // ILockstepTransport
 #include "ReplicationDelta.h" // MakeSnapshotDelta / ApplySnapshotDelta
 #include "ReplicationProtocol.h"
 #include "luminumbra/core/Types.h"
 
 namespace Luminumbra::Net {
+
+class BodyPrediction;
+class BodySnapshotInterpolator;
 
 class ReplicationServer {
 public:
@@ -166,6 +171,50 @@ public:
     // Revisions this client has acknowledged (empty for an unknown client).
     [[nodiscard]] const Containers::AckedRevisions* ContainerAcked(std::uint32_t client_id) const;
 
+    // ---- Body command traffic (opt-in; fresh tags only; see BodyCommands.h) ----
+    // Registers a connected client as a body client once its transport completed the
+    // positive body handshake. Body frames from any other client are dropped. False
+    // when the client is unknown or already registered.
+    bool AddBodyClient(std::uint32_t client_id, const BodyInboxConfig& config);
+    // The client's inbox, or null when it is not a body client.
+    [[nodiscard]] BodyCommandInbox* BodyInbox(std::uint32_t client_id);
+    // Commits the next tick of a body client, then sends the consumption acknowledgement
+    // (unreliable) and any new terminal edge results (reliable). False, with nothing
+    // sent, when the client is not a body client or the tick is not the next one.
+    bool CommitBodyTick(std::uint32_t client_id, body::ResolvedTick&& resolved);
+
+    // ---- Body baselines ----
+    enum class BodySend : std::uint8_t {
+        Sent,
+        NotBodyClient, // unknown client, or not registered for body traffic
+        NoControl,     // no setup was sent yet, so there is no controlled body
+        Refused,       // the content breaks a bound; nothing was sent, nothing truncated
+        TransportBusy, // the transport did not take the frame
+    };
+    struct BodyBroadcastStats {
+        std::uint32_t sent = 0;
+        std::uint32_t refused = 0;
+        std::uint32_t skipped = 0;
+    };
+    // Reliable, ordered setup (a new control: resets baselines, binds the controlled
+    // body to its net id) or effect. Shares the result sequence space.
+    BodySend SendBodyControl(std::uint32_t client_id,
+                             BodyControlKind kind,
+                             std::uint64_t controlled_key,
+                             const std::vector<std::uint8_t>& payload);
+    // Unreliable owner state of the controlled body (canonical bytes, at most 4096).
+    BodySend SendBodyState(std::uint32_t client_id,
+                           const std::vector<std::uint8_t>& canonical,
+                           std::uint64_t server_tick);
+    // Lossless companion of BroadcastSnapshot for body clients: each gets the complete
+    // linked tree of its controlled body plus what fits nearby, as a delta against its
+    // acknowledged set or a full one. Never trims the controlled group: a group that
+    // does not fit is refused. Does not touch the legacy snapshot path.
+    BodyBroadcastStats BroadcastBodySnapshots(std::uint64_t server_tick,
+                                              const std::vector<BodyInterestCandidate>& candidates,
+                                              std::int64_t radius_mm);
+    [[nodiscard]] const BodyReplicationOut* BodyOut(std::uint32_t client_id) const;
+
     // The newest usercmd received from a client (for the sim to apply), or null.
     [[nodiscard]] const UsercmdMsg* LatestUsercmd(std::uint32_t client_id) const;
     [[nodiscard]] std::uint32_t AckedSnapshotSeq(std::uint32_t client_id) const;
@@ -255,8 +304,19 @@ private:
         std::uint64_t forced_keyframes = 0;
         bool backed_up = false;
         int over_hwm_streak = 0;
+        // Body command traffic: present only for a registered body client.
+        std::shared_ptr<BodyCommandInbox> body;
+        std::shared_ptr<BodyReplicationOut> body_out;
+        std::uint64_t body_controlled_key = 0;
+        // Encoded reliable results not yet accepted by the transport, in send order.
+        std::deque<std::vector<std::uint8_t>> body_reliable;
     };
     static bool DrainClientInbound(ClientLink& link, FrameReceiveBudget& work);
+    static void DrainBodyFrame(ClientLink& link,
+                               ReplMessageType type,
+                               const std::vector<std::uint8_t>& frame,
+                               FrameDelivery delivery);
+    static void FlushBody(ClientLink& link);
     static bool CloseClientTransport(ClientLink& link, FrameReceiveBudget& work);
     std::optional<std::uint32_t> m_last_inbound_client;
     std::map<std::uint32_t, ClientLink> m_clients; // ordered -> deterministic broadcast order
@@ -306,6 +366,44 @@ public:
     // Continue with PumpInbound or SendUsercmd until the receive source drains.
     void SendUsercmd(const UsercmdMsg& cmd);
 
+    // ---- Body command traffic (opt-in; fresh tags only; see BodyCommands.h) ----
+    // Marks this client as a body client after the positive body handshake. Body
+    // frames are ignored until then.
+    void EnableBody() {
+        m_body = true;
+    }
+    [[nodiscard]] bool body_enabled() const {
+        return m_body;
+    }
+    // Explicit fixture adapter after body admission. With no adapter installed,
+    // owner bytes and remote payloads stay opaque as before.
+    void BindBodyPrediction(std::shared_ptr<BodyPrediction> prediction);
+    [[nodiscard]] const BodySnapshotInterpolator* body_remotes() const {
+        return m_remotes.get();
+    }
+    void RequestBodyBaseline();
+
+    // Sibling of SendUsercmd: records one sealed command and sends the newest three
+    // commands plus every outstanding edge id, unreliably. False when not enabled, the
+    // command is not newer than the last one, or the transport refused the frame.
+    bool SendBodyCommand(const body::BodyIntentV1& sealed,
+                         std::uint32_t last_applied_state_seq = 0);
+    // The consumption acknowledgement: the newest tick the host committed.
+    [[nodiscard]] std::uint64_t body_consumed_tick() const {
+        return m_body_sender.consumed_tick();
+    }
+    // Terminal edge results released since the last call, in the order the host sent them.
+    [[nodiscard]] std::vector<body::EdgeReceipt> TakeBodyResults();
+    [[nodiscard]] const BodyCommandSender& body_sender() const {
+        return m_body_sender;
+    }
+    // Reliable setup and effect messages released since the last call, server order.
+    [[nodiscard]] std::vector<BodyControlMsg> TakeBodyControls();
+    // The owner state and remote records as last rebuilt from acknowledged baselines.
+    [[nodiscard]] const BodyReplicationIn& body_replication() const {
+        return m_body_in;
+    }
+
     // Applies inbound snapshots (most-recent-wins) and ACKs the newest. Each
     // public call shares the server receive bounds across all nested drains;
     // pending terminal close retains the transport until an empty receive poll.
@@ -346,6 +444,20 @@ private:
     bool m_receive_drain_pending = false;
     bool m_ack_pending = false;
     SnapshotReceiver m_receiver;
+    void ReleaseBodyReliable();
+    void ReceiveOwner(const BodyStateMsg& state);
+    void ReceiveRemotes(const BodySnapshotMsg& snapshot);
+    std::shared_ptr<BodyPrediction> m_prediction;
+    std::shared_ptr<BodySnapshotInterpolator> m_remotes;
+    BodyIdTable::Ident m_owner_id;
+    std::uint32_t m_owner_epoch = 0;
+    std::uint64_t m_latest_body_input = 0;
+    bool m_body = false;
+    BodyCommandSender m_body_sender;
+    BodyResultReceiver m_body_results;
+    std::vector<body::EdgeReceipt> m_body_ready;
+    BodyReplicationIn m_body_in;
+    std::vector<BodyControlMsg> m_body_controls;
     std::uint64_t m_latest_usercmd_tick = 0;
     bool m_sent_any_usercmd = false;
     //  reconstructed FULL snapshots, keyed by seq, so an incoming delta can

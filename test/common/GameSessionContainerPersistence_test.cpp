@@ -10,6 +10,7 @@
 #include "luminumbra_common/containers/ContainerPersistence.h"
 #include "luminumbra_common/core/JobSystem.h"
 #include "luminumbra_common/ecs/EntitySnapshot.h"
+#include "luminumbra_common/persistence/PlantPersistence.h"
 #include "luminumbra_common/persistence/SaveTransaction.h"
 #include "luminumbra_common/persistence/WorldSaveService.h"
 #include "luminumbra_common/world/ActiveRegionLedger.h"
@@ -85,7 +86,19 @@ void CreateRegionalWorld(GameSession& session) {
     ledger.activate_owned(kOwner, WorldClock{});
     auto metadata = nlohmann::json::parse(ReadClockTestFile(save / "world_info.json"));
     WorldClock{}.write_metadata(metadata);
-    ASSERT_TRUE(WorldSaveService::save_metadata_and_active_regions(metadata.dump(), ledger, save));
+    // The plant roster carries the allocator cursor and must agree with the ledger.
+    const auto plants =
+        luminumbra::foliage::BuildPlantEntitySnapshot(session.GetRegistry(), kRegionalNextId);
+    std::vector<std::string> errors;
+    ASSERT_TRUE(Luminumbra::Test::PublishIndexedSave(
+        save,
+        [&] {
+            return WorldSaveService::save_plant_entities(plants, save, &errors) &&
+                   WorldSaveService::save_metadata_and_active_regions(
+                       metadata.dump(), ledger, save, &errors);
+        },
+        &errors))
+        << ::testing::PrintToString(errors);
     ASSERT_TRUE(session.LoadWorldStateFrom(save)) << session.GetWorldOpenError();
     ASSERT_EQ(session.GetActiveRegionLedger().next_persistent_id(), kRegionalNextId);
 }
@@ -226,9 +239,11 @@ TEST(GameSessionContainerPersistenceTest, CorruptMemberIsRefusedWithoutChangingT
     ASSERT_TRUE(target.CreateWorld("Corrupt target", "1337", "default"));
     const std::string before = C::CanonicalContainerState(target.GetRegistry());
 
+    // Refresh the index digest for the injected bytes so the refusal comes from the container
+    // decoder, not from an index digest mismatch.
     const auto rewrite = [&](const std::string& bytes) {
-        std::ofstream out(MemberPath(save), std::ios::binary | std::ios::trunc);
-        out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+        ASSERT_TRUE(Luminumbra::Test::WriteIndexedSingleton(
+            save, std::string(C::kContainerStatePath), bytes));
     };
     std::string flipped = good;
     flipped[good.size() / 2] = static_cast<char>(flipped[good.size() / 2] ^ 0x5a);
@@ -237,12 +252,12 @@ TEST(GameSessionContainerPersistenceTest, CorruptMemberIsRefusedWithoutChangingT
                                    good + "x",
                                    std::string{},
                                    std::string("CTN1")}) {
-        rewrite(bad);
+        ASSERT_NO_FATAL_FAILURE(rewrite(bad));
         EXPECT_FALSE(target.LoadWorldStateFrom(save)) << "bytes=" << bad.size();
         EXPECT_EQ(C::CanonicalContainerState(target.GetRegistry()), before);
     }
     // The untouched member still loads once restored.
-    rewrite(good);
+    ASSERT_NO_FATAL_FAILURE(rewrite(good));
     EXPECT_TRUE(target.LoadWorldStateFrom(save)) << target.GetWorldOpenError();
 }
 

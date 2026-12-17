@@ -6,11 +6,13 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <iterator>
 #include <stdexcept>
 #include <string>
+#include <system_error>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -36,6 +38,8 @@
 #define STB_IMAGE_RESIZE_IMPLEMENTATION
 #include "stb_image_resize2.h"
 
+#include "luminumbra_common/animation/BodyRootPath.h"
+#include "luminumbra_common/animation/RigCompanion.h"
 #include "luminumbra_common/animation/SkinnedMeshFormat.h"
 
 bool process_morph_gltf_checked(const std::string& input_path, const std::string& output_path);
@@ -511,21 +515,30 @@ bool PrepareAnimationClips(const cgltf_data* data,
     return true;
 }
 
+// LANM v2 bytes exactly as written beside the mesh.
+std::string EncodeAnimClip(const luminumbra::animation::AnimClipAsset& asset) {
+    std::string bytes;
+    const auto append = [&](const void* data, size_t size) {
+        bytes.append(static_cast<const char*>(data), size);
+    };
+    append(&asset.header, sizeof(asset.header));
+    for (const auto& track : asset.tracks) {
+        const luminumbra::animation::LanimTrackHeaderV2 header{
+            track.header, static_cast<uint32_t>(track.interpolation)};
+        append(&header, sizeof(header));
+        append(track.times.data(), track.times.size() * sizeof(float));
+        append(track.values.data(), track.values.size() * sizeof(float));
+    }
+    return bytes;
+}
+
 bool WriteAnimationClips(const std::vector<PreparedClip>& clips) {
     for (const auto& clip : clips) {
         std::ofstream output(clip.path, std::ios::binary);
         if (!output)
             return ImportError("animation.write", "Cannot open " + clip.path);
-        output.write(reinterpret_cast<const char*>(&clip.asset.header), sizeof(clip.asset.header));
-        for (const auto& track : clip.asset.tracks) {
-            const luminumbra::animation::LanimTrackHeaderV2 header{
-                track.header, static_cast<uint32_t>(track.interpolation)};
-            output.write(reinterpret_cast<const char*>(&header), sizeof(header));
-            output.write(reinterpret_cast<const char*>(track.times.data()),
-                         static_cast<std::streamsize>(track.times.size() * sizeof(float)));
-            output.write(reinterpret_cast<const char*>(track.values.data()),
-                         static_cast<std::streamsize>(track.values.size() * sizeof(float)));
-        }
+        const std::string bytes = EncodeAnimClip(clip.asset);
+        output.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
         output.close();
         if (!output)
             return ImportError("animation.write", "Cannot finish " + clip.path);
@@ -644,7 +657,8 @@ bool ImportSkeleton(const cgltf_data* data,
                     const std::vector<const cgltf_node*>& selected,
                     std::vector<Lms2Joint>& joints,
                     std::vector<uint8_t>& remap,
-                    std::vector<ImportMatrix>& bindPalette) {
+                    std::vector<ImportMatrix>& bindPalette,
+                    std::vector<std::string>& jointNames) {
     if (skin->joints_count == 0 || skin->joints_count > kMaxJointsPerSkeleton)
         return ImportError("skin.limit", "Export between 1 and 256 joints per skin.");
     const auto* inverse = skin->inverse_bind_matrices;
@@ -715,6 +729,7 @@ bool ImportSkeleton(const cgltf_data* data,
                 return ImportError("skin.bounds", "The joint bind palette overflows.");
             index.emplace(node, static_cast<int32_t>(ordered.size()));
             ordered.push_back(node);
+            jointNames.push_back(JointName(node, static_cast<size_t>(node - data->nodes)));
             joints.push_back(joint);
             bindPalette.push_back(palette);
         }
@@ -722,6 +737,311 @@ bool ImportSkeleton(const cgltf_data* data,
     remap.resize(skin->joints_count);
     for (size_t j = 0; j < skin->joints_count; ++j)
         remap[j] = static_cast<uint8_t>(index.at(skin->joints[j]));
+    return true;
+}
+
+// ----------------------------------------------------------------------------
+// Body rig generation (opt-in).
+//
+// A sibling "<input stem>.body_rig_source.json" binds semantic roles to joints by full source
+// path. The import then compiles the companion before anything is written, stages the mesh, the
+// clips, the companion and a manifest, verifies the staged generation as a runtime would load it,
+// and only then publishes it with the manifest last. Any failure leaves the previous complete
+// generation in place. Without the sibling file the import is unchanged.
+// ----------------------------------------------------------------------------
+
+struct RigImport {
+    bool enabled = false;
+    std::string sourceSha256;
+    luminumbra::body::RigCompanion companion;
+};
+
+constexpr uintmax_t kMaxRigSourceBytes = 4u << 20;
+
+bool ReadWholeFile(const std::filesystem::path& path, std::string& out) {
+    std::error_code ec;
+    const auto size = std::filesystem::file_size(path, ec);
+    if (ec || size > (512u << 20))
+        return false;
+    std::ifstream in(path, std::ios::binary);
+    out.assign(static_cast<size_t>(size), '\0');
+    in.read(out.data(), static_cast<std::streamsize>(size));
+    return in.good() || (size == 0 && in.eof());
+}
+
+bool PrepareRigImport(const std::string& input_path,
+                      const std::vector<std::string>& jointNames,
+                      const std::vector<Lms2Joint>& joints,
+                      RigImport& rig) {
+    const std::filesystem::path source = OutputStem(input_path) + ".body_rig_source.json";
+    std::error_code ec;
+    if (!std::filesystem::exists(source, ec))
+        return true;
+    std::string text;
+    if (std::filesystem::file_size(source, ec) > kMaxRigSourceBytes || !ReadWholeFile(source, text))
+        return ImportError("rig.source", "The rig source cannot be read or exceeds 4 MiB.");
+    std::vector<std::string> paths;
+    for (size_t i = 0; i < jointNames.size(); ++i) {
+        if (jointNames[i].find('/') != std::string::npos)
+            return ImportError("rig.path", "Rig joint names cannot contain '/'.");
+        paths.push_back(joints[i].parentIndex >= 0
+                            ? paths[static_cast<size_t>(joints[i].parentIndex)] + "/" +
+                                  jointNames[i]
+                            : jointNames[i]);
+    }
+    luminumbra::body::RigError error;
+    if (!luminumbra::body::CompileRigCompanion(text, paths, joints, rig.companion, error))
+        return ImportError(error.rule.c_str(), error.message);
+    rig.sourceSha256 = luminumbra::body::Sha256Hex(text);
+    rig.enabled = true;
+    return true;
+}
+
+// ----------------------------------------------------------------------------
+// Root-led action paths
+//
+// A sibling "<input stem>.body_root_source.json" (it needs the rig source too) names the rig
+// action paths whose root motion the body follows, each with reviewed integer knots and, when a
+// clip carries the motion, the clip name. The knots are the authority: a named clip must follow
+// them within one millimetre and one yaw unit at every tick, its root translation and yaw are then
+// removed from the visual track, and the stripped clip must show no residual root motion. Each path
+// is baked to "<output stem>.root_path_<id>.json" bound to the stripped clip and the companion
+// authority digest, and published inside the rig generation before its manifest.
+// ----------------------------------------------------------------------------
+
+struct StagedRootPath {
+    std::string name;
+    std::string clipName; // file name of the stripped clip; empty for procedural paths
+    std::string bytes;
+};
+
+bool PrepareRootPaths(const std::string& input_path,
+                      const std::string& output_path,
+                      const RigImport& rig,
+                      const std::vector<Lms2Joint>& joints,
+                      std::vector<PreparedClip>& clips,
+                      std::vector<StagedRootPath>& baked) {
+    namespace body = luminumbra::body;
+    const std::filesystem::path source = OutputStem(input_path) + ".body_root_source.json";
+    std::error_code ec;
+    if (!std::filesystem::exists(source, ec))
+        return true;
+    if (!rig.enabled)
+        return ImportError("root.source", "A root path source needs the rig source beside it.");
+    std::string text;
+    if (std::filesystem::file_size(source, ec) > kMaxRigSourceBytes || !ReadWholeFile(source, text))
+        return ImportError("root.source", "The root path source cannot be read or exceeds 4 MiB.");
+    body::RootPathError error;
+    std::vector<body::RootPathSourceEntry> entries;
+    if (!body::ParseRootPathSource(text, rig.companion.geometry->actionPaths, entries, error))
+        return ImportError(error.rule.c_str(), error.message);
+    const auto& bindings = rig.companion.visual->bindings;
+    const auto root =
+        std::find_if(bindings.begin(), bindings.end(), [](const auto& b) { return b.role == 0; });
+    if (root == bindings.end())
+        return ImportError("root.joint", "The rig root role binds no joint.");
+    const std::string stem = std::filesystem::path(OutputStem(output_path)).filename().string();
+    for (const auto& entry : entries) {
+        body::BakedRootPath out;
+        out.authoritySha256 = rig.companion.authoritySha256;
+        if (!body::RootPathFromKnots(entry.actionPath, entry.loop, entry.knots, out.path, error))
+            return ImportError(error.rule.c_str(), error.message);
+        StagedRootPath staged;
+        staged.name = stem + ".root_path_" + std::to_string(entry.actionPath) + ".json";
+        if (!entry.clip.empty()) {
+            const std::string clipPath = OutputStem(output_path) + "." + entry.clip + ".lanim";
+            const auto clip = std::find_if(
+                clips.begin(), clips.end(), [&](const auto& c) { return c.path == clipPath; });
+            if (clip == clips.end())
+                return ImportError("root.clip",
+                                   "Root path " + std::to_string(entry.actionPath) +
+                                       " names clip '" + entry.clip + "', which is not imported.");
+            body::RootPath extracted;
+            if (!body::ExtractRootPath(
+                    clip->asset, joints, root->joint, entry.loop, extracted, error) ||
+                !body::CompareRootPaths(out.path, extracted, body::kRootParityTolerance, error) ||
+                !body::StripRootMotion(clip->asset, joints, root->joint, error))
+                return ImportError(error.rule.c_str(), entry.clip + ": " + error.message);
+            body::RootPath residual;
+            if (!body::ExtractRootPath(
+                    clip->asset, joints, root->joint, entry.loop, residual, error))
+                return ImportError(error.rule.c_str(), entry.clip + ": " + error.message);
+            if (std::any_of(residual.steps.begin(), residual.steps.end(), [](const auto& s) {
+                    return s != body::RootStep{};
+                }))
+                return ImportError("root.residual",
+                                   entry.clip +
+                                       ": root motion remains after stripping; key the root "
+                                       "rotation more densely.");
+            out.clip = entry.clip;
+            out.clipSha256 = body::Sha256Hex(EncodeAnimClip(clip->asset));
+            staged.clipName = std::filesystem::path(clipPath).filename().string();
+        }
+        staged.bytes = body::EncodeBakedRootPath(out);
+        baked.push_back(std::move(staged));
+    }
+    return true;
+}
+
+template<typename WriteMesh>
+bool PublishRigGeneration(const std::string& input_path,
+                          const std::string& output_path,
+                          const RigImport& rig,
+                          const std::vector<PreparedClip>& clips,
+                          const std::vector<StagedRootPath>& rootPaths,
+                          const WriteMesh& writeMesh) {
+    namespace fs = std::filesystem;
+    using luminumbra::body::RigGenerationFile;
+    const fs::path outPath(output_path);
+    const fs::path dir = outPath.has_parent_path() ? outPath.parent_path() : fs::path(".");
+    const std::string stem = fs::path(OutputStem(output_path)).filename().string();
+    const fs::path stage = dir / (".rig_stage_" + stem);
+    std::error_code ec;
+    fs::remove_all(stage, ec);
+    fs::create_directories(stage, ec);
+    if (ec)
+        return ImportError("generation.stage", "Cannot create the staging directory.");
+    const auto fail = [&](const char* rule, const std::string& message) {
+        std::error_code ignore;
+        fs::remove_all(stage, ignore);
+        return ImportError(rule, message);
+    };
+
+    const auto describe = [&](const std::string& name, RigGenerationFile& file) {
+        std::string bytes;
+        if (!ReadWholeFile(stage / name, bytes))
+            return false;
+        file = {name, bytes.size(), luminumbra::body::Sha256Hex(bytes)};
+        return true;
+    };
+
+    std::vector<std::string> names;
+    const std::string meshName = outPath.filename().string();
+    if (!writeMesh((stage / meshName).string()))
+        return fail("generation.write", "Cannot stage the mesh.");
+    names.push_back(meshName);
+    std::vector<PreparedClip> staged = clips;
+    for (auto& clip : staged) {
+        const std::string name = fs::path(clip.path).filename().string();
+        clip.path = (stage / name).string();
+        names.push_back(name);
+    }
+    if (!WriteAnimationClips(staged))
+        return fail("generation.write", "Cannot stage the animation clips.");
+    const std::string companionName = stem + ".body_rig.json";
+    const std::string manifestName = stem + ".body_rig.manifest.json";
+    {
+        std::ofstream out(stage / companionName, std::ios::binary);
+        out.write(rig.companion.bytes.data(),
+                  static_cast<std::streamsize>(rig.companion.bytes.size()));
+        out.close();
+        if (!out)
+            return fail("generation.write", "Cannot stage the companion.");
+    }
+    names.push_back(companionName);
+    for (const auto& path : rootPaths) {
+        std::ofstream out(stage / path.name, std::ios::binary);
+        out.write(path.bytes.data(), static_cast<std::streamsize>(path.bytes.size()));
+        out.close();
+        if (!out)
+            return fail("generation.write", "Cannot stage " + path.name);
+        names.push_back(path.name);
+    }
+
+    RigGenerationFile meshFile;
+    RigGenerationFile companionFile;
+    std::vector<RigGenerationFile> clipFiles;
+    if (!describe(meshName, meshFile) || !describe(companionName, companionFile))
+        return fail("generation.write", "Cannot read back the staged files.");
+    for (size_t i = 0; i < staged.size(); ++i) {
+        RigGenerationFile file;
+        if (!describe(fs::path(staged[i].path).filename().string(), file))
+            return fail("generation.write", "Cannot read back the staged files.");
+        clipFiles.push_back(file);
+    }
+    std::string inputBytes;
+    if (!ReadWholeFile(input_path, inputBytes))
+        return fail("generation.write", "Cannot read the source asset.");
+    const std::string manifest =
+        luminumbra::body::BuildRigManifest(meshFile,
+                                           clipFiles,
+                                           companionFile,
+                                           rig.companion,
+                                           luminumbra::body::Sha256Hex(inputBytes),
+                                           rig.sourceSha256);
+    {
+        std::ofstream out(stage / manifestName, std::ios::binary);
+        out.write(manifest.data(), static_cast<std::streamsize>(manifest.size()));
+        out.close();
+        if (!out)
+            return fail("generation.write", "Cannot stage the manifest.");
+    }
+    names.push_back(manifestName);
+
+    luminumbra::body::RigGeneration verified;
+    luminumbra::body::RigError error;
+    if (!luminumbra::body::VerifyRigGeneration(stage / manifestName, verified, error))
+        return fail(error.rule.c_str(), error.message);
+    // Read every baked root path back as a runtime would: canonical, bound to this companion and
+    // to the stripped clip bytes that were staged with it.
+    for (const auto& path : rootPaths) {
+        std::string bytes;
+        luminumbra::body::BakedRootPath readback;
+        luminumbra::body::RootPathError rootError;
+        if (!ReadWholeFile(stage / path.name, bytes) ||
+            !luminumbra::body::ReadBakedRootPath(bytes, readback, rootError))
+            return fail("root.baked", path.name + ": " + rootError.message);
+        std::string clipBytes;
+        const bool clipBound =
+            path.clipName.empty()
+                ? readback.clipSha256.empty()
+                : ReadWholeFile(stage / path.clipName, clipBytes) &&
+                      readback.clipSha256 == luminumbra::body::Sha256Hex(clipBytes);
+        if (readback.authoritySha256 != verified.companion.authoritySha256 || !clipBound)
+            return fail("root.baked", path.name + " is stale against the staged generation.");
+    }
+
+    struct Moved {
+        fs::path dest;
+        fs::path prev;
+        bool hadPrevious = false;
+    };
+    std::vector<Moved> moved;
+    const auto rollback = [&]() {
+        std::error_code ignore;
+        for (auto it = moved.rbegin(); it != moved.rend(); ++it) {
+            fs::remove(it->dest, ignore);
+            if (it->hadPrevious)
+                fs::rename(it->prev, it->dest, ignore);
+        }
+        fs::remove_all(stage, ignore);
+    };
+    for (const auto& name : names) {
+        Moved entry;
+        entry.dest = dir / name;
+        entry.prev = dir / (name + ".prev");
+        entry.hadPrevious = fs::exists(entry.dest, ec);
+        if (entry.hadPrevious) {
+            fs::remove(entry.prev, ec);
+            fs::rename(entry.dest, entry.prev, ec);
+            if (ec) {
+                rollback();
+                return ImportError("generation.publish", "Cannot back up " + name);
+            }
+        }
+        moved.push_back(entry);
+        fs::rename(stage / name, entry.dest, ec);
+        if (ec) {
+            rollback();
+            return ImportError("generation.publish", "Cannot publish " + name);
+        }
+    }
+    for (const auto& entry : moved)
+        if (entry.hadPrevious)
+            fs::remove(entry.prev, ec);
+    fs::remove_all(stage, ec);
+    std::cout << "  - Rig companion -> '" << (dir / companionName).string() << "'\n";
+    std::cout << "  - Rig manifest -> '" << (dir / manifestName).string() << "'\n";
     return true;
 }
 
@@ -756,7 +1076,13 @@ bool process_skinned_gltf(cgltf_data* data,
     std::vector<Lms2Joint> joints;
     std::vector<uint8_t> jointRemap;
     std::vector<ImportMatrix> bindPalette;
-    if (!ImportSkeleton(data, skin, selected, joints, jointRemap, bindPalette))
+    std::vector<std::string> jointNames;
+    if (!ImportSkeleton(data, skin, selected, joints, jointRemap, bindPalette, jointNames))
+        return false;
+
+    // An authored rig source beside the input opts the import into a complete generation.
+    RigImport rig;
+    if (!PrepareRigImport(input_path, jointNames, joints, rig))
         return false;
 
     std::vector<SkinnedVertexData> master_raw_vertices;
@@ -929,21 +1255,35 @@ bool process_skinned_gltf(cgltf_data* data,
     std::vector<PreparedClip> clips;
     if (!PrepareAnimationClips(data, output_path, joints, clips))
         return false;
-
-    std::ofstream outFile(output_path, std::ios::binary);
-    if (!outFile) {
-        std::cerr << "Error: Could not open output file " << output_path << std::endl;
+    std::vector<StagedRootPath> rootPaths;
+    if (!PrepareRootPaths(input_path, output_path, rig, joints, clips, rootPaths))
         return false;
-    }
 
-    outFile.write(reinterpret_cast<const char*>(&header), sizeof(header));
-    outFile.write(reinterpret_cast<const char*>(optimized_vertices.data()),
-                  static_cast<std::streamsize>(unique_vertex_count * sizeof(SkinnedVertexData)));
-    outFile.write(reinterpret_cast<const char*>(optimized_indices.data()),
-                  static_cast<std::streamsize>(optimized_indices.size() * sizeof(uint32_t)));
-    outFile.write(reinterpret_cast<const char*>(joints.data()),
-                  static_cast<std::streamsize>(joints.size() * sizeof(Lms2Joint)));
-    outFile.close();
+    const auto writeMesh = [&](const std::string& path) {
+        std::ofstream outFile(path, std::ios::binary);
+        if (!outFile) {
+            std::cerr << "Error: Could not open output file " << path << std::endl;
+            return false;
+        }
+        outFile.write(reinterpret_cast<const char*>(&header), sizeof(header));
+        outFile.write(
+            reinterpret_cast<const char*>(optimized_vertices.data()),
+            static_cast<std::streamsize>(unique_vertex_count * sizeof(SkinnedVertexData)));
+        outFile.write(reinterpret_cast<const char*>(optimized_indices.data()),
+                      static_cast<std::streamsize>(optimized_indices.size() * sizeof(uint32_t)));
+        outFile.write(reinterpret_cast<const char*>(joints.data()),
+                      static_cast<std::streamsize>(joints.size() * sizeof(Lms2Joint)));
+        outFile.close();
+        return static_cast<bool>(outFile);
+    };
+
+    if (rig.enabled) {
+        if (!PublishRigGeneration(input_path, output_path, rig, clips, rootPaths, writeMesh))
+            return false;
+    } else {
+        if (!writeMesh(output_path))
+            return false;
+    }
 
     std::cout << "Successfully processed skinned '" << input_path << "' -> '" << output_path
               << "' (LMS2)" << std::endl;
@@ -952,7 +1292,7 @@ bool process_skinned_gltf(cgltf_data* data,
     std::cout << "  - Indices: " << optimized_indices.size() << std::endl;
     std::cout << "  - Joints: " << joints.size() << std::endl;
 
-    return static_cast<bool>(outFile) && WriteAnimationClips(clips);
+    return rig.enabled || WriteAnimationClips(clips);
 }
 
 // ----------------------------------------------------------------------------

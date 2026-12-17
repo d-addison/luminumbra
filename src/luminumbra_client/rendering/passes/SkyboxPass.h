@@ -2,10 +2,11 @@
 
 #include "../RenderContext.h"
 
-#include <glad/glad.h>
+#include "../rhi/DrawResources.h"
 
 #include <filesystem>
 #include <memory>
+#include <optional>
 
 namespace Luminumbra::Rendering {
 
@@ -28,14 +29,18 @@ class Shader;
 class SkyboxPass {
 public:
     struct CallerState {
-        GLboolean cull_enabled = GL_FALSE;
+        bool cull_enabled = false;
+        Rhi::TargetHandle target{};
+        Rhi::Extent extent{};
+        bool reduced = false;
         static CallerState QueryExternal();
     };
     SkyboxPass();
     ~SkyboxPass();
 
     void init_shader(const std::filesystem::path& root_path);
-    void init_geometry();
+    void init_geometry(RenderResourceRegistry* registry = nullptr);
+    static void composite(const RenderContext&, const Shader&, Rhi::TextureHandle);
     void destroy_geometry();
     void reset_shader();
 
@@ -44,6 +49,16 @@ public:
                  const Camera& camera,
                  bool draw_weather_overlay,
                  const CallerState& caller);
+    // Only the pipeline-owned reduced-resolution texture persists across frames.
+    // Returns true when the composite can use the previous dome.
+    bool execute_dome(const RenderContext& ctx,
+                      const Camera& camera,
+                      const CallerState& caller,
+                      unsigned int target);
+    void invalidate_dome() {
+        m_dome.reset();
+    }
+
     void execute_external(const RenderContext& ctx,
                           const Camera& camera,
                           bool draw_weather_overlay = true);
@@ -59,11 +74,8 @@ public:
     const std::unique_ptr<Shader>& weather_shader() const {
         return m_weather_shader;
     }
-    u32 vao() const {
-        return m_skybox_vao;
-    }
-    u32 vbo() const {
-        return m_skybox_vbo;
+    const Rhi::PositionMesh& mesh() const {
+        return m_mesh;
     }
 
 private:
@@ -71,10 +83,27 @@ private:
                                  const Camera& camera,
                                  const glm::mat4& projection);
 
+    struct DomeKey {
+        std::uint64_t program;
+        unsigned int texture;
+        glm::mat3 view;
+        float zoom, near_plane, far_plane;
+        int width, height, backdrop;
+        glm::vec3 sun, moon;
+        float intensity, illumination, day, animation_time, storm;
+        bool lut_ready;
+        unsigned int sky_lut, transmittance;
+        glm::vec2 scroll;
+        float coverage, variation, plane_height, shadow;
+        bool operator==(const DomeKey&) const = default;
+    };
+    std::optional<DomeKey> m_dome;
     std::unique_ptr<Shader> m_skybox_shader;
     std::unique_ptr<Shader> m_weather_shader;
-    u32 m_skybox_vao = 0;
-    u32 m_skybox_vbo = 0;
+    // Standalone preview hosts may own only the currently bound framebuffer.
+    RenderResourceRegistry m_external;
+    RenderResourceRegistry* m_registry = &m_external;
+    Rhi::PositionMesh m_mesh{};
 };
 
 } // namespace Luminumbra::Rendering
