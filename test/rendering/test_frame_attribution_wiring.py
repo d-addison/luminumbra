@@ -7714,6 +7714,7 @@ class PassCallerStateContract(unittest.TestCase):
                 for command in ("glDrawArraysIndirect", "glDrawArraysInstanced",
                                 "glDrawArraysInstancedBaseInstance"):
                     self.assertIn(f"AttributedGl::Submit({command},", compact(adapter))
+                continue
             if name == "Particle":
                 self.assertIn(".cull_enabled = caller.cull_enabled != 0", execute)
                 adapter = read(CLIENT / "rendering/rhi/gl/ParticleDraw.cpp")
