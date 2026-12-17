@@ -178,7 +178,8 @@ struct CaptureModes {
     // Sky showcase: a low camera near the horizon looking toward the setting sun (-x), so the sky
     // fills the upper half of the frame. Render-only; takes precedence over the other framings.
     bool timelapse_vista = false;
-    float timelapse_pan = 0.0f; // vista only: degrees of yaw added per captured frame (0 = fixed)
+    bool timelapse_moon = false; // clear, full moon at midnight, tracking the disc as time advances
+    float timelapse_pan = 0.0f;  // vista only: degrees of yaw added per captured frame (0 = fixed)
     // Frames rendered before frame 0 so terrain, far LOD and foliage stream in.
     int timelapse_settle_frames = kTimelapseSettleFrames;
     // --render-benchmark <path>: averages the per-pass GPU timers over

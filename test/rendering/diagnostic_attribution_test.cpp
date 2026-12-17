@@ -19,6 +19,7 @@
 #define GLFW_INCLUDE_NONE
 #include <GLFW/glfw3.h>
 #include <glad/glad.h>
+#include <glm/gtc/constants.hpp>
 #include <glm/gtc/type_ptr.hpp>
 
 #include <gtest/gtest.h>
@@ -274,6 +275,54 @@ TEST(GroundCoverContract, NearBushesUseFullLeafQuadsAndNeverTerrainGrassTexturin
     Contains(frag, "if (proceduralLeaf || u_leafSurface == 1) {");
 }
 
+// A three-quarter view foreshortens the palette's 0.48 m width to its
+// 0.36 m height. Rasterize the real triangles with the analytical leaf
+// cutout used by both g_buffer and shadow_map, then compare to an equal-area disc.
+TEST(GroundCoverContract, ObliqueBushLeafDoesNotProjectToADisc) {
+    const auto normal = glm::normalize(glm::vec3(0, 1, 1.6180339887f));
+    const auto quad = Luminumbra::Client::App::BuildBushLeafCard(glm::vec3(0), normal, .24f, .18f);
+    constexpr int extent = 120;
+    constexpr float scale = 200;
+    const auto project = [normal](glm::vec3 p) {
+        return glm::vec2(.75f * p.x, p.y * normal.z - p.z * normal.y);
+    };
+    const glm::vec2 origin = project(quad[0]);
+    const glm::vec2 diagonal = project(quad[2]) - origin;
+    const auto lower = glm::inverse(glm::mat2(project(quad[1]) - origin, diagonal));
+    const auto upper = glm::inverse(glm::mat2(diagonal, project(quad[3]) - origin));
+    std::vector<glm::vec2> samples;
+    glm::vec2 center(0);
+    for (int y = 0; y < extent; ++y) {
+        for (int x = 0; x < extent; ++x) {
+            const auto p = (glm::vec2(x, y) + .5f - .5f * extent) / scale;
+            const auto a = lower * (p - origin);
+            const auto b = upper * (p - origin);
+            const auto uv = a.x >= 0 ? glm::vec2(a.x + a.y, a.y) : glm::vec2(b.x, b.x + b.y);
+            if (glm::any(glm::lessThan(uv, glm::vec2(0))) ||
+                glm::any(glm::greaterThan(uv, glm::vec2(1))))
+                continue;
+            auto leaf = 2.f * uv - 1.f;
+            leaf.x *= 1 + .1f * std::sin(uv.y * 22);
+            if (glm::dot(leaf, leaf) <= 1) {
+                samples.push_back(p);
+                center += p;
+            }
+        }
+    }
+    const int area = static_cast<int>(samples.size());
+    ASSERT_GT(area, 1500);
+    center /= static_cast<float>(area);
+    const float radius2 = static_cast<float>(area) / (glm::pi<float>() * scale * scale);
+    int overlap = 0;
+    for (const auto& p : samples) {
+        if (glm::dot(p - center, p - center) <= radius2)
+            ++overlap;
+    }
+    const double iou = static_cast<double>(overlap) / (2 * area - overlap);
+    RecordProperty("disc_iou", std::to_string(iou));
+    EXPECT_LT(iou, .90);
+}
+
 TEST(GroundCoverContract, LeafCardsAreFiniteOutwardQuadsForSideAndPolarNormals) {
     const glm::vec3 center(2, -3, 5);
     for (const glm::vec3 normal : {glm::vec3(1, 0, 0),
@@ -281,10 +330,14 @@ TEST(GroundCoverContract, LeafCardsAreFiniteOutwardQuadsForSideAndPolarNormals) 
                                    glm::vec3(0, -1, 0),
                                    glm::normalize(glm::vec3(1, 2, 3))}) {
         const auto card = Luminumbra::Client::App::BuildBushLeafCard(center, normal, 0.24f, 0.18f);
-        EXPECT_NEAR(glm::length(card[1] - card[0]), 0.48f, 1e-5f);
+        const auto base = (card[0] + card[3]) * .5f;
+        const auto tip = (card[1] + card[2]) * .5f;
+        EXPECT_NEAR(glm::length(tip - base), 0.48f, 1e-5f);
         EXPECT_NEAR(glm::length(card[3] - card[0]), 0.36f, 1e-5f);
-        EXPECT_LT(glm::length((card[0] + card[2]) * 0.5f - center), 1e-5f);
+        EXPECT_NEAR(glm::length(card[2] - card[1]), 0.126f, 1e-5f);
+        EXPECT_LT(glm::length((base + tip) * 0.5f - center), 1e-5f);
         EXPECT_GT(glm::dot(glm::cross(card[1] - card[0], card[2] - card[0]), normal), 0.0f);
+        EXPECT_GT(glm::dot(glm::cross(card[2] - card[0], card[3] - card[0]), normal), 0.0f);
         for (const auto& position : card) {
             EXPECT_TRUE(std::isfinite(position.x));
             EXPECT_TRUE(std::isfinite(position.y));
@@ -299,8 +352,9 @@ TEST(DiagnosticAttribution, DefaultShaderTextIsUnchangedWithoutTheVariant) {
     // Re-pinned for the matte grass and dry soil roughness floor in terrainSurface.
     EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(Read("res/shaders/g_buffer.frag"))),
               0x2c223955486946dull);
+    // Re-pinned for the elevation-driven twilight exposure and grass tint.
     EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(Read("res/shaders/foliage.frag"))),
-              0x3f0fb8ee4100bc30ull);
+              0xf32bbf0570bc103aull);
     EXPECT_EQ(SourceHash(Read("res/shaders/instanced_mesh.vert")), 0xe283c01d1f6b9157ull);
     const auto create = Body((Read(kTargets) + Read(kPass)), "void CreateGBufferTargets(");
     Contains(create, "GL_COLOR_ATTACHMENT4");
