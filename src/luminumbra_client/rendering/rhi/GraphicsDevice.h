@@ -146,6 +146,8 @@ struct ShadowDraw;
 struct WaterDraw;
 struct WaterResult;
 struct StaticBatch;
+struct GlassAccum;
+struct GlassResolve;
 
 class CommandEncoder {
 public:
@@ -165,6 +167,8 @@ public:
     [[nodiscard]] virtual bool draw_static(const StaticBatch& batch) = 0;
     [[nodiscard]] virtual bool draw_scene(const SceneDraw& draw) = 0;
     [[nodiscard]] virtual WaterResult draw_water(const WaterDraw& draw) = 0;
+    [[nodiscard]] virtual bool draw_glass(const GlassAccum& draw) = 0;
+    [[nodiscard]] virtual bool resolve_glass(const GlassResolve& draw) = 0;
 };
 
 class Device {

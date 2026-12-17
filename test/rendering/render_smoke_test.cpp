@@ -12077,7 +12077,7 @@ struct LayoutPassTargets {
     LayoutPassTargets() {
         DebugViewPass::controls() = {};
         lighting.init_lighting_fbo(registry, 2, 2);
-        glGenVertexArrays(1, &vao);
+        glCreateVertexArrays(1, &vao);
         ctx.screen_width = 2;
         ctx.screen_height = 2;
         ctx.screen_quad_vao = vao;

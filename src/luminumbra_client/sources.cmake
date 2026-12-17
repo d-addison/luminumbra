@@ -110,6 +110,7 @@ set(CLIENT_INTERNAL_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/RasterState.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/ShadowDraw.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/StaticDraw.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/GlassDraw.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/TerrainPool.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/PlantDraw.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/DecalDraw.cpp

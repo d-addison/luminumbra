@@ -5,8 +5,8 @@
 #include "../Program.h"
 #include "../SceneDraw.h"
 #include "../ShadowDraw.h"
-#include "../WaterDraw.h"
 #include "../StaticDraw.h"
+#include "../WaterDraw.h"
 #include "Compute.h"
 #include "Resources.h"
 
@@ -556,6 +556,12 @@ private:
                 command.resources, declared_layout(command.program), command.textures, bindings))
             return {};
         return Gl::draw_water(command, std::span(bindings).first(command.textures.size()));
+    }
+    bool draw_glass(const GlassAccum& command) override {
+        return Gl::draw_glass(command);
+    }
+    bool resolve_glass(const GlassResolve& command) override {
+        return Gl::resolve_glass(command);
     }
     bool draw_ui(const UiDraw& d) override {
         using Gl::Resources;

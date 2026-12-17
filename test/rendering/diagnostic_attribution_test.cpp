@@ -3664,50 +3664,57 @@ TEST(DiagnosticAttribution, WaterAttributesOriginalChunkSubmissionsOnTheContribu
 
 TEST(DiagnosticAttribution, GlassAttributesEachPaneBeforeOitResolveWithoutReplacingItsIds) {
     const auto source = Read("src/luminumbra_client/rendering/passes/GlassOitPass.cpp");
-    const auto draw = Body(source, "void GlassOitPass::execute_accum(");
+    const auto adapter = Read("src/luminumbra_client/rendering/rhi/gl/GlassDraw.cpp");
+    const auto entry = Body(source, "void GlassOitPass::execute_accum(");
+    const auto draw = Body(adapter, "bool Gl::draw_glass(");
     const auto shader = Read("res/shaders/glass_oit.frag");
-    ForwardSubmissionContract(draw, shader);
-    Contains(draw, "m_fbo, m_accum_tex, DiagnosticExtent");
-    Contains(
-        WithoutWhitespace(Body(
-            draw,
-            "if (!m_resolve_shader || !m_resolve_shader->IsValid() || ctx.screen_quad_vao == 0)")),
-        "capture->unsupported(\"glass_resolve_unavailable\",0,DiagnosticOwnership::Live,"
-        "DiagnosticPass::Forward);");
-    EXPECT_LT(draw.find("glClearBufferfv(GL_COLOR, 1"),
-              draw.find("diagnostic_attachment.emplace("));
-    Contains(draw, "for (const GlassPaneItem& pane : *input.glass_items)");
-    Contains(draw, "PassUniformLocations<3> diagnostic_pane_locations;");
-    Before(
-        draw, "PassUniformLocations<3> diagnostic_pane_locations;", "ResolvePassUniformLocations(");
+    Contains(entry, ".diagnostic_source = capture ? m_accum_shader.get() : nullptr");
+    Contains(WithoutWhitespace(Body(entry, "if (capture && !inputs.shared.quad)")),
+             "capture->unsupported(\"glass_resolve_unavailable\",0,DiagnosticOwnership::Live,"
+             "DiagnosticPass::Forward);");
+    Contains(draw, "std::optional<GBufferDiagnosticAttachment> diagnostic_attachment;");
     Contains(WithoutWhitespace(draw),
-             "ResolvePassUniformLocations(draw_shader==m_accum_shader.get()?m_pane_locations:"
-             "diagnostic_pane_locations,*draw_shader,kPaneUniformNames,"
-             "QueryUniformLocation)");
-    Before(draw,
-           "ResolvePassUniformLocations(",
-           "for (const GlassPaneItem& pane : *input.glass_items)");
-    const auto panes = Body(draw, "for (const GlassPaneItem& pane : *input.glass_items)");
+             "diagnostic_attachment.emplace(storage->m_fbo,storage->m_accum_tex,"
+             "DiagnosticExtent{draw.extent.width,draw.extent.height});");
+    Before(draw, "glClearBufferfv(GL_COLOR, 1", "diagnostic_attachment.emplace(");
+    Before(
+        draw, "diagnostic_attachment.emplace(", "capture->variant(draw.diagnostic_source, false)");
+    Before(draw, "capture->variant(", "bind_program(program);");
+    Before(draw, "GlassPaneBindings diagnostic_pane_locations;", "pane_locations(");
+    Contains(
+        WithoutWhitespace(draw),
+        "pane_locations(program==draw.program?draw.bindings:diagnostic_pane_locations,program)");
+    Before(draw, "pane_locations(", "for (const GlassPaneItem& pane : draw.panes)");
+    const auto panes = Body(draw, "for (const GlassPaneItem& pane : draw.panes)");
     EXPECT_EQ(panes.find("setMat4(\"u_model\""), std::string::npos);
     Contains(panes, "glUniformMatrix4fv(pane_loc[kPaneModel], 1, GL_FALSE, &pane.model[0][0]);");
     Contains(panes, "glUniform3fv(pane_loc[kPaneTint], 1, &pane.tint[0]);");
     Contains(panes, "glUniform1f(pane_loc[kPaneThickness], pane.thickness);");
+    Before(panes, "capture->write_current({.mesh_path = {},", "AttributedGl::Submit");
+    EXPECT_EQ(Count(draw, "capture->write_current("), 1u);
+    Contains(panes, ".lod = 0");
+    Contains(panes, ".ownership = DiagnosticOwnership::Live");
+    Contains(panes, ".pass = DiagnosticPass::Forward");
+    Contains(panes, ".provenance = DiagnosticProvenance::Mesh");
     Contains(draw, ".shader_variant = \"glass_oit\"");
     Contains(draw, ".generated_mesh = \"glass/unit-pane\"");
     EXPECT_EQ(Count(draw, "Submit(glDrawArrays,"), 1u);
     Contains(shader, "float alpha = 0.85;"); // Every depth-passing pane contributes.
     EXPECT_LT(shader.find("outReveal ="), shader.find("gDiagnosticIds ="));
-    Contains(draw, "PaneCoverageRefusal pane_coverage;");
-    Contains(Body(draw, "if (auto* capture = GBufferDiagnosticCapture::Current())"),
-             "pane_coverage.disarm();");
+    Contains(shader,
+             "#ifdef LUMIN_DIAG_IDS\nlayout (location = 6) out uvec4 gDiagnosticIds;\n"
+             "uniform uvec4 u_diagnosticIds;\n#endif");
+    Contains(shader, "    gDiagnosticIds = u_diagnosticIds;\n#endif");
+    EXPECT_EQ(Count(shader, "gDiagnosticIds ="), 1u);
+    Contains(entry, "PaneCoverageRefusal pane_coverage;");
+    Before(entry, "graphics().draw_glass(", "pane_coverage.disarm();");
     Contains(Body(source, "class PaneCoverageRefusal"), "\"glass_accumulation_unavailable\"");
-    EXPECT_EQ(SourceHash(WithoutForwardSubmissionDiagnostics(WithoutRefusalOnlyCode(draw),
-                                                             "m_accum_shader")),
-              0xb5e17fc4f5186149ull);
+    EXPECT_EQ(SourceHash(WithoutWhitespace(entry + draw)), 0x66a517b94a31ae5ull);
     EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(shader)), 0x65ad88713c0671a3ull);
-    const auto resolve = Body(source, "void GlassOitPass::execute_resolve(");
+    const auto resolve = Body(source, "void GlassOitPass::execute_resolve(") +
+                         Body(adapter, "bool Gl::resolve_glass(");
     EXPECT_EQ(resolve.find("Diagnostic"), std::string::npos);
-    EXPECT_EQ(SourceHash(WithoutWhitespace(resolve)), 0xb4c44ec97da4bb25ull);
+    EXPECT_EQ(SourceHash(WithoutWhitespace(resolve)), 0xe50f540ce1c22518ull);
 }
 
 namespace {
@@ -4330,7 +4337,7 @@ protected:
         glGenRenderbuffers(1, &depth_);
         glBindRenderbuffer(GL_RENDERBUFFER, depth_);
         glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT32F, 32, 32);
-        glGenVertexArrays(1, &pane_vao_);
+        glCreateVertexArrays(1, &pane_vao_);
         glGenVertexArrays(1, &quad_vao_);
         ctx_.lit_scene = FboHandle{pass_.gbuffer().fbo_id, true};
         ctx_.lit_scene_depth = RenderbufferHandle{depth_};
@@ -4486,6 +4493,7 @@ TEST_F(ForwardRefusalGl, WaterMissingProgramRefusesWithoutThrowingOrLeavingBlend
 }
 
 TEST_F(ForwardRefusalGl, GlassUnavailableAccumulationRefusesSubmittedPanes) {
+    ctx_.opaque_scene = TextureHandle{pass_.gbuffer().position_texture};
     const std::filesystem::path root(LUMINUMBRA_SOURCE_ROOT);
     const std::vector<GlassPaneItem> panes(1);
     const std::vector<GlassPaneItem> none;
@@ -4594,6 +4602,8 @@ TEST_F(DiagnosticAttributionGl, CombinedProducerSetFitsTheVariantBudgetWithoutFa
             Count(Read("src/luminumbra_client/rendering/passes/" + std::string(file) + ".cpp"),
                   "capture->variant(");
     }
+    call_sites +=
+        Count(Read("src/luminumbra_client/rendering/rhi/gl/GlassDraw.cpp"), "capture->variant(");
     EXPECT_EQ(call_sites, producers.size());
     EXPECT_LE(producers.size(), GBufferDiagnosticCapture::kMaxVariants);
     for (const bool ladder : {false, true}) {
