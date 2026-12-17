@@ -20,6 +20,7 @@
 #include <limits>
 #include <map>
 #include <string>
+#include <string_view>
 
 #include <glm/glm.hpp>
 
@@ -154,6 +155,14 @@ struct SimulationIdentityValues {
     std::uint32_t daylight_denominator = 3;
     std::uint32_t lunar_cycle_days = 8;
 
+    // Only explicit body fixtures supply these pins. Historical and ordinary
+    // identities have no additional bytes.
+    struct BodyPins {
+        std::uint32_t controller_version;
+        std::uint32_t policy_epoch;
+        std::string_view profile, rig, items, modules;
+    };
+    [[nodiscard]] std::string ComputeBodyIdentity(const BodyPins& pins) const;
     SimulationIdentityValues();
     [[nodiscard]] std::uint32_t EffectiveAuthorityRulesRevision() const;
     [[nodiscard]] std::string ComputeIdentity() const;
@@ -161,7 +170,8 @@ struct SimulationIdentityValues {
     [[nodiscard]] std::string ComputeLegacyRevision3Identity() const;
 
 private:
-    [[nodiscard]] std::string ComputeIdentityForRevision(std::uint32_t revision) const;
+    [[nodiscard]] std::string ComputeIdentityForRevision(std::uint32_t revision,
+                                                         const BodyPins* pins = nullptr) const;
 };
 
 class SystemConfig {

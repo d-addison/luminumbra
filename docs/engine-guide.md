@@ -290,8 +290,8 @@ append three LE `u32` fields: `daylightNumerator`, `daylightDenominator`,
 `lunarCycleDays` (28 payload bytes). They encode resolved values independently
 of source JSON. Representable legacy calendars preserve their enabled-clock
 hash bytes. The calendar change leaves container v2, LMR1, ARL1 and entity/chunk
-formats unchanged. Lockstep and LREC1 use version 3 for configuration and preset
-identity binding; see the [identity contract](development/system-config-identity.md).
+formats unchanged. Lockstep Hello v4 and all supported LREC1 versions bind
+configuration and preset identity. See the [identity contract](development/system-config-identity.md).
 Save calls inside a simulation catch-up batch remain refused; successful
 snapshots observe completed tick boundaries.
 
@@ -455,9 +455,9 @@ resolved preset-content identities before admitting state or stepping ticks. The
 content identity binds canonical preset JSON and a sorted manifest of exact biome
 and structure dependency bytes; generation uses that immutable snapshot. Runtime
 and soak TCP slots release peers that fail to complete a matching Hello within
-10 seconds (issue #315). The shared networking Hello is version 4; LREC1 replay
-uses version 3 for complete streams and version 4 for diagnostic suffixes with
-an elided prefix. Readers accept both; older Hello layouts are refused. See the
+10 seconds (issue #315). The shared networking Hello is version 4. Replay readers
+distinguish complete recordings from diagnostic suffixes with an elided prefix.
+Older Hello layouts are refused. See the
 [identity contract](development/system-config-identity.md) for the effective
 SystemConfig/presentation split, refusal rules and dependency encoding.
 
@@ -582,13 +582,16 @@ simulation or hash results; a failed artifact is never reported as successful.
 On desync, the recorder finalizes LREC1 at the configured dump destination and
 populates the existing `LockstepStatus::dump_path` (the server's peer destination
 still appends `.peer`). It keeps every retained input and the local checkpoints
-through the divergence. When the prefix has rotated away, the header is version 4 and an `ElidedPrefix`
+through the divergence. When the prefix has rotated away, an `ElidedPrefix`
 record contains its last tick and a rolling FNV-1a digest of its exact encoded
 record bytes. `ReadReplay` exposes `elided_through_tick` and
 `elided_prefix_digest`; these artifacts support diagnostics, and `--replay`
-explicitly refuses to replay them from the seed. Recordings with no elided
-prefix keep the byte-identical version-3 LREC1 contents. The optional
-`LockstepHooks::record_replay_tick` remains available for additional bounded,
+explicitly refuses to replay them from the seed. LREC1 uses 3/4 for legacy complete/suffix
+recordings, 5/6 for the original authority boot and 7/8 for scheduled weather.
+The [body controller fixture](@ref body-network) uses 9/10 with a version 2
+boot descriptor. It retains only consumed ticks through the divergence and
+checks the final tick even when it falls between scheduled checkpoints.
+The optional `LockstepHooks::record_replay_tick` remains available for additional bounded,
 caller-owned recording; the buffering `ReplayWriter` must not be used as an
 unbounded full-session sink.
 
@@ -597,6 +600,43 @@ both GNS and Steam sockets. Loopback and TCP always deliver reliably and ignore
 `FrameDelivery`. CI builds the GNS implementation against upstream headers and
 libraries; that compile coverage does not test a live GNS/Steam multi-client
 connection. The owner-provided Steam SDK needs separate build validation.
+
+#### Player and avatar saves {#player-controller-save}
+
+An ordinary walking save records the feet plus `1.8 × 0.95` metres on Y.
+The inverse always uses this same standing height, including after a change
+of rig or stance. Detached Noclip saves the camera anchor. The isolated
+biped host admits an anchor-only world as an idle player after checking the
+world identity, profile, bounds and standing clearance. It refuses a spawn
+save that would orphan another owner, a shared action or a held object.
+
+The [body migration](@ref body-migration) introduces **controller scalar
+version 2** for explicitly selected bipeds. Legacy Jolt controllers still
+use scalar 1. Both tag double precision at bit 16 and refuse a different
+precision. The rigid scalar remains 2. The world container stays at 2,
+indexed metadata at 3 and terrain generation at 1. The outer
+`Persistence::OwnerContinuation` stays at 2 with the same 40-byte avatar
+wrapper. Avatar ID, feet, facing and velocity must match the body projection
+bit for bit.
+
+The little-endian biped scalar starts with a 32-bit version and 32-bit
+payload length. The payload contains the controller kind, wrapper ID, typed
+body key with generation, 16 hex digits of body identity, length-prefixed
+canonical body state, committed collision shapes, pending impulses, buffered
+offline commands, equipment masses, injury flags and optional custody
+record. Counts and lengths use 32 bits.
+A 64-bit FNV-1a checksum covers the header and payload. The limits are 4096
+bytes per canonical state, 64 KiB per scalar, 1 MiB of combined owner data
+including wrappers and terrain samples, and 1536 KiB for the encoded record.
+
+A session declares its save policy at creation. Exact saves require a
+complete tick boundary and use the existing full snapshot and undo journal.
+An exact record takes precedence over the spawn anchor. The reader restores
+terrain and rigid owners in scratch, then validates the ordered body group,
+action slices, retained items, support and clearance before adoption.
+An incompatible or incomplete exact record refuses the load. Offline
+reopen keeps the input queue and future commands. A fresh network join
+uses a new session epoch and drops the old transport buffer.
 
 #### Field-page save format (FPG1)
 
@@ -1051,8 +1091,8 @@ cache retries I/O failures at five-second intervals using the existing frame
 clock, logs only changed failure diagnostics and recovery, and caches successful
 loads (including empty directories and valid neighbours of malformed JSON).
 
-Hello v4 carries negotiated lockstep admission limits; complete LREC1 streams use
-version 3 and elided diagnostic suffixes use version 4. Binding species does not
+Hello v4 carries negotiated lockstep admission limits. Legacy LREC1 streams use
+version 3 and their elided diagnostic suffixes use version 4. Binding species does not
 change those layouts. A species mismatch refuses TCP admission, lockstep handshake
 and replay verification before simulation advances. Existing content-mismatch
 diagnostics apply; lockstep and replay name

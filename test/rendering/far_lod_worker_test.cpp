@@ -1215,14 +1215,16 @@ TEST(TreeImpostorMaterial, FilteredLeafEdgesPreserveColorNormalRoughnessAndOcclu
     std::ofstream(vertex_path) << R"(#version 450 core
 uniform vec2 sampleUV;
 out vec2 vQuadUV;
-out vec3 vViewDir, vWorldPos, vViewPos;
+out vec3 vViewDir, vViewPos;
+out vec4 vPrevClip, vCurrClip;
 flat out mat3 vObjectToWorld;
 flat out vec3 vTint;
 void main() {
     vec2 p = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2);
     gl_Position = vec4(p * 2.0 - 1.0, 0, 1);
     vQuadUV = sampleUV; vViewDir = vec3(0, 1, 0);
-    vWorldPos = vec3(0); vViewPos = vec3(0, 0, -10); vTint = vec3(1);
+    vCurrClip = gl_Position; vPrevClip = gl_Position; // a still sample has no motion
+    vViewPos = vec3(0, 0, -10); vTint = vec3(1);
     vObjectToWorld = mat3(0,0,-1, 0,1,0, 1,0,0); // object +Z becomes world +X
 }
 )";

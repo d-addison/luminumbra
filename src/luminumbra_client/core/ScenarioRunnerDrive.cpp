@@ -476,8 +476,12 @@ bool ScenarioRunnerImpl::onPreRenderFoliage() {
     auto* world_system = gameSession->GetWorldSystem();
     if (foliage != nullptr && foliage_camera_initialized) {
         if (!foliage_scatter_loaded) {
-            foliage_scatter_loaded =
-                foliage->load_scatter_set(root_dir / "data/common/foliage/scatter_set.json");
+            foliage_scatter_loaded = foliage->load_scatter_set(
+                root_dir / "data/common/foliage/scatter_set.json",
+                world_system->biomes_enabled() ? &world_system->biome_table() : nullptr,
+                world_system->get_seed(),
+                glm::vec2(gameSession->GetMetadata().spawnPoint.x,
+                          gameSession->GetMetadata().spawnPoint.z));
         }
         foliage->set_fade_distances(FoliageVisualProfile::fade_start_m,
                                     FoliageVisualProfile::fade_end_m);
@@ -499,30 +503,10 @@ bool ScenarioRunnerImpl::onPreRenderFoliage() {
             if (chunk == nullptr) {
                 continue;
             }
-            const Luminumbra::IVec3 c = chunk->get_coords();
-            // Only ground-level chunks (the column the surface sits in)
-            // contribute scatter; skip clearly sub-surface / sky chunks.
-            const float origin_x = static_cast<float>(c.x * Luminumbra::CHUNK_SIZE_X);
-            const float origin_z = static_cast<float>(c.z * Luminumbra::CHUNK_SIZE_Z);
-            const float center_x = origin_x + Luminumbra::CHUNK_SIZE_X * 0.5f;
-            const float center_z = origin_z + Luminumbra::CHUNK_SIZE_Z * 0.5f;
-            const float surf_h = world_system->GetTerrainHeightAt(center_x, center_z);
-            // The chunk that straddles the surface column.
-            const float chunk_y0 = static_cast<float>(c.y * Luminumbra::CHUNK_SIZE_Y);
-            if (surf_h < chunk_y0 || surf_h >= chunk_y0 + Luminumbra::CHUNK_SIZE_Y) {
-                continue;
+            if (const auto column = Luminumbra::Rendering::FoliageScatterColumn(
+                    *world_system, chunk->get_coords())) {
+                chunk_scatter.push_back(*column);
             }
-            const Luminumbra::u8 biome_id = world_system->BiomeIdAt(center_x, center_z);
-            const float density = world_system->biomes_enabled()
-                                      ? world_system->biome_table().vegetation_for(biome_id).density
-                                      : 0.3f; // default temperate density when biomes are off
-            Luminumbra::Rendering::FoliagePass::ChunkScatter cs;
-            cs.chunk_xz = glm::ivec2(c.x, c.z);
-            cs.origin = glm::vec3(origin_x, 0.0f, origin_z);
-            cs.extent_m = static_cast<float>(Luminumbra::CHUNK_SIZE_X);
-            cs.biome_id = biome_id;
-            cs.density = density;
-            chunk_scatter.push_back(cs);
         }
         foliage->rebuild_instances(chunk_scatter,
                                    &Luminumbra::Client::ScenarioHarness::FoliageSurfaceQuery,

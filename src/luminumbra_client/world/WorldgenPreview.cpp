@@ -370,12 +370,14 @@ void WorldgenPreview::rebuild_foliage_if_needed(Rendering::RenderPipeline& pipel
         return;
     }
 
-    // Load the scatter archetype set once (the SAME set the live game uses). The
+    // Compile the same palette as live play once per preview world. The
     // data root is the absolute path to data/; the scatter set lives under
     // common/foliage/. If we never received a data root (pure set_params caller),
     // skip the load — the pass stays disabled and renders no foliage.
-    if (!m_foliage_loaded && !m_data_root.empty()) {
-        foliage->load_scatter_set(m_data_root / "common/foliage/scatter_set.json");
+    if (m_last_foliage_generation != m_rebuild_generation && !m_data_root.empty()) {
+        foliage->load_scatter_set(m_data_root / "common/foliage/scatter_set.json",
+                                  m_world->biomes_enabled() ? &m_world->biome_table() : nullptr,
+                                  m_world->get_seed());
         m_foliage_loaded = true; // attempt once; on failure the pass stays empty
     }
 
@@ -399,29 +401,10 @@ void WorldgenPreview::rebuild_foliage_if_needed(Rendering::RenderPipeline& pipel
             if (chunk == nullptr) {
                 continue;
             }
-            const Luminumbra::IVec3 c = chunk->get_coords();
-            const float origin_x = static_cast<float>(c.x * Luminumbra::CHUNK_SIZE_X);
-            const float origin_z = static_cast<float>(c.z * Luminumbra::CHUNK_SIZE_Z);
-            const float center_x = origin_x + Luminumbra::CHUNK_SIZE_X * 0.5f;
-            const float center_z = origin_z + Luminumbra::CHUNK_SIZE_Z * 0.5f;
-            const float surf_h = m_world->GetTerrainHeightAt(center_x, center_z);
-            // Only the chunk straddling the surface column contributes scatter (skip
-            // clearly sub-surface / sky chunks).
-            const float chunk_y0 = static_cast<float>(c.y * Luminumbra::CHUNK_SIZE_Y);
-            if (surf_h < chunk_y0 || surf_h >= chunk_y0 + Luminumbra::CHUNK_SIZE_Y) {
-                continue;
+            if (const auto column =
+                    Luminumbra::Rendering::FoliageScatterColumn(*m_world, chunk->get_coords())) {
+                m_foliage_scatter.push_back(*column);
             }
-            const Luminumbra::u8 biome_id = m_world->BiomeIdAt(center_x, center_z);
-            const float density = m_world->biomes_enabled()
-                                      ? m_world->biome_table().vegetation_for(biome_id).density
-                                      : 0.3f; // default temperate density when biomes are off
-            Rendering::FoliagePass::ChunkScatter cs;
-            cs.chunk_xz = glm::ivec2(c.x, c.z);
-            cs.origin = glm::vec3(origin_x, 0.0f, origin_z);
-            cs.extent_m = static_cast<float>(Luminumbra::CHUNK_SIZE_X);
-            cs.biome_id = biome_id;
-            cs.density = density;
-            m_foliage_scatter.push_back(cs);
         }
         m_last_foliage_generation = m_rebuild_generation;
     }

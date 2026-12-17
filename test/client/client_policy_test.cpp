@@ -9,6 +9,8 @@
 #include "core/BenchmarkPose.h"
 #include "core/TimelapseVista.h"
 #include "player/SaveAnchor.h"
+#include "rendering/Camera.h"
+#include "rendering/CelestialBodyModel.h"
 #include "rendering/PerfLeverSwitches.h"
 #include "rendering/SkyBandMetrics.h"
 #include "rendering/TreeImpostorPolicy.h"
@@ -271,6 +273,41 @@ TEST(TimelapseVista, GroveFramingContainsTheCompleteHorizonAuditWindow) {
     EXPECT_EQ(moved.target - moved.position, framing.target - framing.position);
 }
 
+TEST(TimelapseVista, MoonProjectsIntoUpperThirdAcrossMidnightAndSeasons) {
+    namespace R = Luminumbra::Rendering;
+    // Default calendar starts in midwinter. Also cross the equinox and summer
+    // solstice, where the moon passes on the other side of the zenith.
+    const Luminumbra::world::WorldClock start;
+    const auto year = start.year_length_ticks();
+    for (const auto tick : {start.tick(), year / 4, year / 2}) {
+        SCOPED_TRACE(tick);
+        const Luminumbra::world::WorldClock clock(tick);
+        for (const float tod : {0.45f, 0.5f, 0.55f}) {
+            SCOPED_TRACE(tod);
+            const auto sky = R::EvaluateCelestialBodies(tod,
+                                                        R::ComputeSeason(clock).sunDeclination,
+                                                        tick,
+                                                        1.0f,
+                                                        clock.lunar_period_ticks());
+            R::Camera camera;
+            const auto aim = TV::MoonAim(sky.moon.travel_direction, camera.Zoom);
+            camera.Yaw = aim.yaw;
+            camera.Pitch = aim.pitch;
+            camera.updateCameraVectors();
+            // SkyboxPass places the disc opposite the direction the light travels.
+            const glm::vec4 disc(-sky.moon.travel_direction * 100.0f, 1.0f);
+            const auto clip =
+                camera.GetProjectionMatrix(3840, 1600) * camera.GetViewMatrix() * disc;
+            ASSERT_GT(clip.w, 0.0f);
+            const auto ndc = glm::vec3(clip) / clip.w;
+            EXPECT_NEAR(ndc.x, 0.0f, 0.001f);
+            EXPECT_NEAR(ndc.y, 1.0f / 3.0f, 0.001f);
+            EXPECT_GE(ndc.z, 0.0f);
+            EXPECT_LE(ndc.z, 1.0f);
+        }
+    }
+}
+
 TEST(TimelapseVista, PanAccumulatesPerCapturedFrameAndZeroKeepsTheFramingFixed) {
     EXPECT_FLOAT_EQ(TV::PanYawOffset(0.0f, 0), 0.0f);
     EXPECT_FLOAT_EQ(TV::PanYawOffset(0.0f, 900), 0.0f);
@@ -369,5 +406,22 @@ TEST(PerfLeverSwitches, InvalidInputNeverPublishesPartialSwitches) {
         for (std::size_t index = 0; index < PerfLeverSwitches::Ids().size(); ++index) {
             EXPECT_TRUE(switches.Enabled(static_cast<PerfLever>(index)));
         }
+    }
+}
+
+TEST(PlayerBodyContinuation, Feet) {
+    const glm::vec3 feet(5.125f, 12.25f, -3.5f);
+    constexpr float new_rig = 2.1f;
+    EXPECT_FLOAT_EQ(StandingEyeHeight(new_rig), 1.8f * 0.95f);
+    for (const float offset : {kCrouch * kCrouchingEyeHeightFactor, 1.8f * 0.95f + 0.025f}) {
+        SCOPED_TRACE(offset);
+        const glm::vec3 camera = feet + glm::vec3(0, offset, 0);
+        const auto saved = SavedSpawnAnchor(false, feet, camera);
+
+        EXPECT_EQ(saved, SavedSpawnAnchorForFeet(feet, new_rig));
+        EXPECT_EQ(SavedSpawnAnchor(true, feet, camera), camera);
+        EXPECT_FLOAT_EQ(FeetFromSpawnAnchor(saved, new_rig).y, feet.y);
+        EXPECT_NE(FeetFromSpawnAnchor(camera).y, feet.y);
+        EXPECT_NE(saved.y - new_rig * 0.95f, feet.y);
     }
 }

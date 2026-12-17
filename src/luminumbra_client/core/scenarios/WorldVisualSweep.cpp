@@ -170,27 +170,10 @@ BuildSweepFoliageScatter(Luminumbra::Systems::SHIELD_WorldSystem* world_system) 
         if (chunk == nullptr) {
             continue;
         }
-        const Luminumbra::IVec3 c = chunk->get_coords();
-        const float origin_x = static_cast<float>(c.x * Luminumbra::CHUNK_SIZE_X);
-        const float origin_z = static_cast<float>(c.z * Luminumbra::CHUNK_SIZE_Z);
-        const float center_x = origin_x + Luminumbra::CHUNK_SIZE_X * 0.5f;
-        const float center_z = origin_z + Luminumbra::CHUNK_SIZE_Z * 0.5f;
-        const float surf_h = world_system->GetTerrainHeightAt(center_x, center_z);
-        const float chunk_y0 = static_cast<float>(c.y * Luminumbra::CHUNK_SIZE_Y);
-        if (surf_h < chunk_y0 || surf_h >= chunk_y0 + Luminumbra::CHUNK_SIZE_Y) {
-            continue;
+        if (const auto column =
+                Luminumbra::Rendering::FoliageScatterColumn(*world_system, chunk->get_coords())) {
+            chunk_scatter.push_back(*column);
         }
-        const Luminumbra::u8 biome_id = world_system->BiomeIdAt(center_x, center_z);
-        const float density = world_system->biomes_enabled()
-                                  ? world_system->biome_table().vegetation_for(biome_id).density
-                                  : 0.3f;
-        Luminumbra::Rendering::FoliagePass::ChunkScatter cs;
-        cs.chunk_xz = glm::ivec2(c.x, c.z);
-        cs.origin = glm::vec3(origin_x, 0.0f, origin_z);
-        cs.extent_m = static_cast<float>(Luminumbra::CHUNK_SIZE_X);
-        cs.biome_id = biome_id;
-        cs.density = density;
-        chunk_scatter.push_back(cs);
     }
     return chunk_scatter;
 }
@@ -263,8 +246,12 @@ bool RunWorldVisualSweep(const WorldVisualSweepDeps& deps) {
     FoliagePass* foliage = pipeline->foliage();
     if (foliage != nullptr) {
         foliage->set_enabled(true);
-        foliage_ready =
-            foliage->load_scatter_set(deps.root_dir / "data/common/foliage/scatter_set.json");
+        foliage_ready = foliage->load_scatter_set(
+            deps.root_dir / "data/common/foliage/scatter_set.json",
+            world_system->biomes_enabled() ? &world_system->biome_table() : nullptr,
+            world_system->get_seed(),
+            glm::vec2(game_session->GetMetadata().spawnPoint.x,
+                      game_session->GetMetadata().spawnPoint.z));
         //  (defect 1): tighten the fade so foliage is a
         // NEAR-FIELD ground cover only. The old (60,120) ring let distant cards sit
         // out near the horizon, where a card's tip can poke ABOVE the terrain

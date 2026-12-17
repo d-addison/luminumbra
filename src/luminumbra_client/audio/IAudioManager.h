@@ -3,6 +3,7 @@
 #include "luminumbra_common/components/audio/AudioTypes.h"
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <span>
@@ -14,6 +15,10 @@ using Luminumbra::Common::AudioEventID;
 using Luminumbra::Common::AudioParamID;
 
 namespace Luminumbra::Client {
+
+namespace App {
+struct PartSound;
+}
 
 // Pure presentation gain: stronger is louder; each additional 600 m attenuates
 // the cue. Negative distance is treated as zero; unknown inputs are silent.
@@ -75,6 +80,15 @@ public:
                                       const glm::vec3& up) = 0;
 
     virtual bool PlayEvent(const AudioEventID& eventID, AudioEventHandle& outHandle) = 0;
+    // A site is a stable world object identity, independent of the visual mesh.
+    // Reissuing a live site updates it in place. Silent backends return handle zero.
+    virtual AudioEventHandle PlayPart(const App::PartSound&,
+                                      std::uint64_t /*site*/,
+                                      std::size_t /*lod*/,
+                                      const glm::vec3&,
+                                      float /*wetness*/) {
+        return {};
+    }
     // One-shot playback with explicit bus routing. The default,
     // BusId::Sfx, preserves the pre-bus behaviour for every existing call site
     // (all bus volumes boot at 1.0, so audio is unchanged until a volume moves).

@@ -14,6 +14,7 @@ import xml.etree.ElementTree as ET
 # Exact registrations in test/rendering/static_preview_render_test.cpp. Keep the
 # evidence inventory explicit so a removed obligation cannot be substituted.
 EXPECTED_CASES = frozenset({
+    ("RhiMigration", "StaticAlphaAndIsolation"),
     ("StaticPreviewRendererProfile", "NativeRequiresExactPinsAndRefusesSoftwareIdentities"),
 } | {
     ("StaticPreviewRender", name) for name in (

@@ -462,7 +462,9 @@ add_executable(common_tests
     common/ServerHeadlessHygiene_test.cpp
     common/SimulationClock_test.cpp
     common/BodyIntentLedger_test.cpp
+    persistence/BodyOwnerCodec_test.cpp
     common/BodyFeatureAdmission_test.cpp
+    common/BodyProfileEpoch_test.cpp
     common/ActiveRegionLedger_test.cpp
     tools/active_regions_dump_test.cpp
     ../tools/active_regions_dump.cpp
@@ -488,9 +490,17 @@ add_executable(common_tests
     # Body sweeps and supported motion on analytic courses.
     physics/BodySweepCourse_test.cpp
     physics/BipedFeelOracle_test.cpp
+    physics/HeldObjectCustody_test.cpp
+    common/BodyAimTrace_test.cpp
+    common/MeleePhase_test.cpp
+    physics/MeleeContact_test.cpp
+    ../src/luminumbra_client/player/BodyFeedback.cpp
     # One owner per tick: the shared body step pipeline.
     common/BodyTickOwnership_test.cpp
     ai/BodySourceEquivalence_test.cpp
+    ai/TraversalClearanceTrace_test.cpp
+    physics/TraversalPath_test.cpp
+    simulation/TraversalMediumTimeline_test.cpp
     common/KnobLayer_test.cpp
     common/LayerGraph_test.cpp
     common/WindFieldSystem_test.cpp
@@ -652,15 +662,52 @@ add_custom_command(
     DEPENDS "${kit_fixture_script}" "${CMAKE_SOURCE_DIR}/tools/blender/fixtures/make_fixtures.py"
             "${CMAKE_SOURCE_DIR}/tools/blender/validate_glb.py"
     VERBATIM)
+set(canopy_files "${kit_fixture_dir}/canopy/views.alpha")
+foreach(role stem wood crown)
+    foreach(level RANGE 0 2)
+        list(APPEND canopy_files "${kit_fixture_dir}/canopy/${role}_${level}.lmesh")
+    endforeach()
+endforeach()
+set(canopy_script "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/world_content/make_canopy.py")
+add_custom_command(OUTPUT ${canopy_files}
+    COMMAND "${Python3_EXECUTABLE}" -B "${canopy_script}" "${kit_fixture_dir}/canopy" "$<TARGET_FILE:asset_processor>"
+    DEPENDS asset_processor "${canopy_script}" "${CMAKE_SOURCE_DIR}/tools/blender/fixtures/make_fixtures.py"
+            "${CMAKE_SOURCE_DIR}/tools/blender/validate_glb.py"
+    VERBATIM)
+add_custom_target(canopy_fixture DEPENDS ${canopy_files})
+
+# The audio manager and its spatial cluster compile once for every test that needs
+# a device-free manager (constructor only; Init() never opens a device).
+add_library(audio_manager_test_support STATIC
+    ../src/luminumbra_client/audio/MiniaudioManager.cpp
+    ../src/luminumbra_client/audio/AudioSpatialCluster.cpp)
+target_include_directories(audio_manager_test_support PUBLIC
+    ../src
+    ../src/luminumbra_client
+    ../src/luminumbra_common
+    ../include)
+target_link_libraries(audio_manager_test_support PUBLIC
+    luminumbra_common
+    miniaudio
+    nlohmann_json
+    glm
+    spdlog::spdlog)
+
+# Link the client library: Mesh now uploads through the RHI scene geometry.
 add_executable(world_content_kit_test
+    rendering/canopy_test.cpp
     client/world_content_kit_test.cpp
-    ../src/luminumbra_client/app/WorldContentKit.cpp
+    audio/part_audio_test.cpp
+    support/AllocationScope.cpp)
+add_custom_target(world_content_fixture DEPENDS
     "${kit_fixture_dir}/near.glb" "${kit_fixture_dir}/far.glb" "${kit_fixture_dir}/readback.glb")
+add_dependencies(canopy_fixture world_content_fixture)
+add_dependencies(world_content_kit_test canopy_fixture)
 target_compile_definitions(world_content_kit_test PRIVATE
     LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}" KIT_FIXTURE_DIR="${kit_fixture_dir}")
-target_include_directories(world_content_kit_test PRIVATE ../src)
+target_include_directories(world_content_kit_test PRIVATE ../src ../src/luminumbra_client)
 target_include_directories(world_content_kit_test SYSTEM PRIVATE ../vendor/cgltf)
-target_link_libraries(world_content_kit_test PRIVATE gtest_main nlohmann_json prefab_digest_test_support)
+target_link_libraries(world_content_kit_test PRIVATE gtest luminumbra_client)
 luminumbra_configure_first_party_target(world_content_kit_test)
 add_test(NAME WorldContentKit COMMAND world_content_kit_test)
 
@@ -673,6 +720,17 @@ luminumbra_configure_first_party_target(physical_material_test)
 add_test(NAME PhysicalMaterial COMMAND physical_material_test)
 add_test(NAME BlenderExportParityPython COMMAND "${Python3_EXECUTABLE}" -B
     ${CMAKE_SOURCE_DIR}/tools/blender/test_check_export_parity.py)
+
+# Discover kits from the reviewed catalog at test time. Keep acquisition out
+# of configure, the default build and the game startup path.
+add_dependencies(world_content_kit_test asset_processor)
+add_test(NAME WorldContentKitBundles
+    COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/tools/assets/test_parts_library.py")
+add_test(NAME WorldContentKitAdmission
+    COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/tools/assets/parts_library.py" admit
+            --root "${CMAKE_BINARY_DIR}/parts-library"
+            --checker "$<TARGET_FILE:world_content_kit_test>"
+            --processor "$<TARGET_FILE:asset_processor>")
 
 # Tree LOD selection remains independent of content acquisition.
 # under test (src/luminumbra_client/rendering/TreeLod.h) is OpenGL-free pure logic,
@@ -1145,6 +1203,13 @@ else()
     target_link_libraries(registry_ownership_test PRIVATE OpenGL::GL)
 endif()
 
+add_executable(canopy_render_test rendering/canopy_render_test.cpp)
+add_dependencies(canopy_render_test canopy_fixture)
+target_compile_definitions(canopy_render_test PRIVATE
+    KIT_FIXTURE_DIR="${kit_fixture_dir}" LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
+target_include_directories(canopy_render_test PRIVATE ../src ../src/luminumbra_client ../src/luminumbra_common)
+target_link_libraries(canopy_render_test PRIVATE gtest_main luminumbra_client ${OPENGL_LIBRARIES})
+
 # Finite reversed-Z precision and frustum coverage on a hidden GL 4.5 target.
 add_executable(reversed_z_depth_test rendering/reversed_z_depth_test.cpp)
 target_link_libraries(reversed_z_depth_test PRIVATE gtest_main luminumbra_client)
@@ -1166,10 +1231,19 @@ add_executable(pass_context_test
     rendering/rhi_draw_test.cpp
     rendering/rhi_7m_test.cpp
     rendering/rhi_7c_test.cpp
+    rendering/rhi_7d_test.cpp
+    rendering/rhi_7s_test.cpp
+    rendering/rhi_7h_test.cpp
+    rendering/rhi_7n_test.cpp
+    rendering/rhi_7l_test.cpp
+    rendering/rhi_7a_test.cpp
+    rendering/rhi_7o_test.cpp
     rendering/diagnostic_inspector_test.cpp
     rendering/diagnostic_contributions_test.cpp
     # Evidence reuse, stable surface slots and column-local invalidation on both backends.
     rendering/foliage_rebuild_test.cpp
+    rendering/ground_cover_test.cpp
+    rendering/plant_visual_test.cpp
     # Includes deterministic CPU/compute work budgets, idle zero and stale results.
     # Fresh-pass equivalence and moving horizons on both scatter backends.
     rendering/foliage_invalidation_test.cpp
@@ -1177,7 +1251,9 @@ add_executable(pass_context_test
     rendering/hiz_pyramid_test.cpp
 )
 
+add_dependencies(pass_context_test world_content_fixture)
 target_compile_definitions(pass_context_test PRIVATE
+    KIT_FIXTURE_DIR="${kit_fixture_dir}"
     LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}"
     LUMINUMBRA_TEST_ARTIFACT_DIR="${CMAKE_BINARY_DIR}/test-artifacts"
 )
@@ -2048,7 +2124,8 @@ add_executable(regional_scent_allocation_test common/regional_scent_allocation_t
 target_include_directories(regional_scent_allocation_test PRIVATE ../src)
 target_link_libraries(regional_scent_allocation_test PRIVATE gtest_main luminumbra_common)
 
-add_executable(replication_delta_allocation_test common/replication_delta_allocation_test.cpp)
+add_executable(replication_delta_allocation_test common/replication_delta_allocation_test.cpp
+    support/AllocationScope.cpp)
 target_link_libraries(replication_delta_allocation_test PRIVATE gtest_main luminumbra_common)
 
 # Keep throwing allocation replacement isolated from every other test executable.
@@ -2173,7 +2250,10 @@ add_executable(world_open_refusal_test
     common/SurfaceWorkBudget_test.cpp
     # One owner per tick: the session and runner hosts.
     simulation/BodyHosts_test.cpp
+    simulation/BodyServerCutover_test.cpp
     net/BodyPredictionHistory_test.cpp
+    common/BodyReplayCheckpoints_test.cpp
+    persistence/PlayerBodyContinuation_test.cpp
     ../src/luminumbra_server/modes/Replicate.cpp
     ../src/luminumbra_client/world/WorldgenOverride.cpp
     persistence/async_saved_world_catalog_test.cpp
@@ -2361,11 +2441,13 @@ add_executable(client_policy_test
     client/client_policy_test.cpp
 )
 target_include_directories(client_policy_test PRIVATE
-../src/luminumbra_client
+    ../src
+    ../src/luminumbra_client
 )
 target_link_libraries(client_policy_test PRIVATE
     gtest_main
     glm::glm
+    luminumbra_common
 )
 
 # Real key callback + ownership router + developer console + PlayerController: a one-shot
@@ -2375,7 +2457,10 @@ add_executable(input_capture_one_shot_test
     client/input_capture_one_shot_test.cpp
     client/BodyDeviceParity_test.cpp
     client/BodyPredictionHost_test.cpp
+    client/BodyTuning_test.cpp
     client/BodyView_test.cpp
+    client/BodyAimView_test.cpp
+    client/BodyHostCutover_test.cpp
 )
 target_include_directories(input_capture_one_shot_test PRIVATE
 ../src
@@ -2386,13 +2471,10 @@ target_link_libraries(input_capture_one_shot_test PRIVATE
     luminumbra_client
 )
 
-# edge-triggered physics binding log. Compiles MiniaudioManager.cpp
-# and AudioSpatialCluster.cpp directly (constructor only; Init() never opens a device);
-# needs miniaudio + nlohmann_json for the manager's link interface.
+# edge-triggered physics binding log. Links the shared device-free audio manager
+# (constructor only; Init() never opens a device).
 add_executable(audio_physics_binding_test
     audio/audio_physics_binding_test.cpp
-../src/luminumbra_client/audio/MiniaudioManager.cpp
-../src/luminumbra_client/audio/AudioSpatialCluster.cpp
 )
 target_include_directories(audio_physics_binding_test PRIVATE
 ../src
@@ -2402,6 +2484,7 @@ target_include_directories(audio_physics_binding_test PRIVATE
 )
 target_link_libraries(audio_physics_binding_test PRIVATE
     gtest_main
+    audio_manager_test_support
     luminumbra_common
     miniaudio
     nlohmann_json
@@ -3055,6 +3138,7 @@ set(LUMINUMBRA_GTEST_TARGETS
     registry_ownership_test
     environment_brdf_test
     pass_context_test
+    canopy_render_test
     reversed_z_depth_test
     shader_reflection_test
     rhi_backend_test
@@ -3123,6 +3207,7 @@ set(LUMINUMBRA_GL_GTEST_TARGETS
     registry_ownership_test
     environment_brdf_test
     pass_context_test
+    canopy_render_test
     reversed_z_depth_test
     shader_reflection_test
     waterfall_visual_test
@@ -4547,7 +4632,8 @@ add_executable(traversal_soak_test
     ../src/luminumbra_client/rendering/rhi/gl/TerrainPool.cpp
     ../src/luminumbra_client/rendering/passes/ChunkGeometryPool.cpp)
 target_include_directories(traversal_soak_test PRIVATE ../src ../src/luminumbra_common ../include)
-target_link_libraries(traversal_soak_test PRIVATE entt glm glad nlohmann_json gl_debug_groups_test_support)
+target_link_libraries(traversal_soak_test PRIVATE entt glm glad nlohmann_json
+    gl_debug_groups_test_support frame_attribution_test_support)
 luminumbra_configure_first_party_target(traversal_soak_test)
 add_test(NAME RenderTraversalSoakSmoke COMMAND "${Python3_EXECUTABLE}" -I -B
     "${CMAKE_SOURCE_DIR}/tools/perf/check_soak_drift.py"

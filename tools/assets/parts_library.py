@@ -1,0 +1,317 @@
+#!/usr/bin/env python3
+"""Pack, fetch or admit pinned Atlas kits without a Blender installation."""
+
+from __future__ import annotations
+
+import argparse
+from dataclasses import dataclass
+import os
+from pathlib import Path
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import urllib.request
+import zipfile
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "tools/assets"))
+sys.path.insert(0, str(ROOT / "tools/blender"))
+sys.path.insert(0, str(ROOT / "tools/blender/authoring/service"))
+import acquire
+from luminumbra_author.contracts import file_digest, parse_json
+from luminumbra_author.formats import clip_info, mesh_info
+from validate_glb import report_for_path
+
+LIBRARY = ROOT / "parts-library"
+# Production kits are game content and ship as luminumbra-game releases. Only
+# the synthetic admission fixture is an engine release.
+ENGINE_RELEASES = "https://github.com/d-addison/luminumbra/releases/download"
+GAME_RELEASES = "https://github.com/d-addison/luminumbra-game/releases/download"
+FIXTURE = "atlas-fixture-v1"
+MANIFEST = "manifest.json"
+GLB = re.compile(r"(?:[a-z0-9][a-z0-9_.-]{0,63}/){0,7}[a-z][a-z0-9_]{0,63}\.glb")
+# ZIP member streams are binary-only. Their modes are "r" and "w".
+open_zip_member = zipfile.ZipFile.open
+
+
+def release_url(name):
+    """Return the only accepted download URL for a reviewed bundle key."""
+    host = ENGINE_RELEASES if name == FIXTURE else GAME_RELEASES
+    return f"{host}/parts-{name}/{name}.zip"
+
+
+@dataclass(frozen=True)
+class Kit:
+    name: str
+    archive: dict
+    members: dict
+    world_content_sha256: str
+    part_sound: tuple[Path, str] | None = None
+
+
+def inventory(label, expected, actual):
+    missing, extra = sorted(set(expected) - set(actual)), sorted(set(actual) - set(expected))
+    if missing or extra:
+        raise ValueError(f"{label}: missing {missing}, extra {extra}")
+
+
+def check_identity(label, item):
+    if not isinstance(item, dict):
+        raise ValueError(f"invalid {label}")
+    try:
+        acquire.validate_identity(item)
+    except (TypeError, ValueError) as error:
+        raise ValueError(f"invalid {label} size or SHA-256") from error
+
+
+def catalog(library=LIBRARY):
+    inventory("parts library", {"bundles.json", "pins.json", "manifests"},
+              [path.name for path in library.iterdir()])
+    bundles = parse_json((library / "bundles.json").read_bytes())
+    pins = parse_json((library / "pins.json").read_bytes())
+    if not isinstance(pins, dict) or not pins or not isinstance(bundles, dict):
+        raise ValueError("expected a nonempty parts library")
+    inventory("bundle index", pins, bundles)
+    manifests = library / "manifests"
+    expected_manifests = {key + ".json" for key in pins}
+    kits = {}
+    for name, pin in pins.items():
+        if not re.fullmatch(r"[a-z][a-z0-9_-]*-v[0-9]+(?:\.[0-9]+)*", name):
+            raise ValueError(f"invalid versioned bundle name {name!r}")
+        archive = bundles[name]
+        check_identity(f"bundle {name}", archive)
+        if archive.get("url") != release_url(name):
+            raise ValueError(f"{name}: expected versioned GitHub release URL")
+        if (not isinstance(pin, dict) or not isinstance(pin.get("world_content_sha256"), str)
+                or not re.fullmatch("[0-9a-f]{64}", pin["world_content_sha256"])):
+            raise ValueError(f"{name}: invalid reviewed world content pin")
+        members = pin.get("members")
+        if not isinstance(members, dict) or MANIFEST not in members or len(members) < 2:
+            raise ValueError(f"{name}: expected manifest and GLB pins")
+        for path, identity in members.items():
+            acquire.relative_path(path)
+            if path != MANIFEST and (len(path) > 255 or not GLB.fullmatch(path)):
+                raise ValueError(f"{name}: invalid GLB path {path!r}")
+            check_identity(f"{name} member {path}", identity)
+        if sum(entry["size"] for entry in members.values()) > acquire.MAX_PACK_BYTES:
+            raise ValueError(f"{name}: kit exceeds expanded asset limit")
+        manifest = acquire.checked_path(manifests, name + ".json")
+        if not acquire.matches(manifest, members[MANIFEST]):
+            raise ValueError(f"{name}: committed manifest pin mismatch")
+        document = parse_json(manifest.read_bytes())
+        if document["schema"] != "luminumbra.asset_kit.v1":
+            raise ValueError(f"{name}: unsupported kit schema")
+        expected = {path: item["sha256"] for path, item in members.items() if path != MANIFEST}
+        inventory(f"{name} GLB pins", expected, document["glbs"])
+        for path, digest in expected.items():
+            if document["glbs"][path] != digest:
+                raise ValueError(f"{name}: GLB pin mismatch {path}")
+        sidecar = None
+        if "part_sound" in pin:
+            check_identity(f"{name} part sound", pin["part_sound"])
+            path = acquire.checked_path(manifests, name + ".sound.json")
+            expected_manifests.add(path.name)
+            if not acquire.matches(path, pin["part_sound"]):
+                raise ValueError(f"{name}: committed part sound pin mismatch")
+            sidecar = (path, pin["part_sound"]["sha256"])
+        kits[name] = Kit(name, archive, members, pin["world_content_sha256"], sidecar)
+    inventory("kit manifests", expected_manifests, [p.name for p in manifests.iterdir()])
+    return kits
+
+
+def pack(source: Path, output: Path):
+    """Fixed metadata and stored bytes keep the fixture identical across platforms."""
+    paths = {}
+    for path in source.rglob("*"):
+        name = path.relative_to(source).as_posix()
+        if acquire.is_redirect(path):
+            raise ValueError(f"unexpected link {name}")
+        if path.is_dir():
+            continue
+        if not path.is_file() or (name != MANIFEST and not GLB.fullmatch(name)):
+            raise ValueError(f"unexpected file {name}")
+        paths[name] = path
+    if MANIFEST not in paths or len(paths) < 2:
+        raise ValueError("expected manifest.json and GLBs")
+    with zipfile.ZipFile(output, "x") as bundle:
+        for name, path in sorted(paths.items()):
+            info = zipfile.ZipInfo(name)
+            info.create_system = 3
+            info.external_attr = (stat.S_IFREG | 0o644) << 16
+            with path.open("rb") as src, open_zip_member(bundle, info, "w") as dest:
+                shutil.copyfileobj(src, dest)
+
+
+def fixture_archive(directory):
+    sys.path.insert(0, str(ROOT / "test/fixtures/world_content"))
+    import make_glbs
+
+    # The generator also writes importer-only snapshots. Pack just the reviewed
+    # kit members, which the manifest names.
+    generated = directory / "generated"
+    make_glbs.main(generated)
+    manifest = ROOT / "test/fixtures/world_content/atlas_kit.json"
+    source = directory / "fixture"
+    source.mkdir()
+    shutil.copyfile(manifest, source / MANIFEST)
+    for name in parse_json(manifest.read_bytes())["glbs"]:
+        shutil.copyfile(generated / name, source / name)
+    output = directory / (FIXTURE + ".zip")
+    pack(source, output)
+    return output
+
+
+def extract(archive, destination, members):
+    with zipfile.ZipFile(archive) as bundle:
+        files = {}
+        for info in bundle.infolist():
+            name = info.orig_filename
+            if name in files:
+                raise ValueError(f"duplicate member {name!r}")
+            mode = stat.S_IFMT(info.external_attr >> 16)
+            if info.is_dir() or mode not in (0, stat.S_IFREG):
+                raise ValueError(f"non-regular member {name!r}")
+            files[name] = info
+        inventory("ZIP members", members, files)
+        # Only create paths from the reviewed list, never from an archive entry.
+        for name, identity in members.items():
+            info = files[name]
+            if info.file_size != identity["size"]:
+                raise ValueError(f"{name}: expected {identity['size']} bytes, got {info.file_size}")
+            target = acquire.checked_path(destination, name)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                with open_zip_member(bundle, info) as stream:
+                    acquire.copy_verified(stream, target, identity)
+            except (ValueError, zipfile.BadZipFile, RuntimeError) as error:
+                raise ValueError(f"{name}: {error}") from error
+
+
+def download(url, target, identity):
+    request = urllib.request.Request(url, headers={"User-Agent": "Luminumbra-assets/1"})
+    try:
+        with urllib.request.urlopen(request, timeout=30) as stream:
+            if request.type == "https" and not stream.geturl().startswith("https://"):
+                raise ValueError("redirected away from HTTPS")
+            acquire.copy_verified(stream, target, identity)
+    except (OSError, ValueError) as error:
+        raise ValueError(f"bundle {target.name}: {error}") from error
+
+
+def fetch(kit, root, cache, *, offline=False, archive=None):
+    key = kit.archive["sha256"]
+    destination = acquire.checked_path(root, f"{kit.name}/{key}")
+    cached = acquire.checked_path(cache, key + ".zip")
+    shared = os.environ.get("LUMINUMBRA_DEPS_CACHE")
+    layers = [cached]
+    if shared:
+        layers.append(acquire.checked_path(Path(shared), "parts-library/" + cached.name))
+
+    # An explicit local candidate must pass even on a warm cache. Never write
+    # back to the shared dependency snapshot.
+    source = None
+    if archive is None:
+        source = next((path for path in layers if path.exists()), None)
+        if source is None and offline:
+            raise ValueError(f"offline bundle unavailable: {cached.name}")
+        if source is not None and not acquire.matches(source, kit.archive):
+            raise ValueError(f"corrupt cached bundle {source}")
+        if source is not None and destination.exists():
+            acquire.verify_install(destination, kit.members)
+            return destination
+
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=destination.parent) as work:
+        stage = Path(work) / "kit"
+        if source is not None:
+            extract(source, stage, kit.members)
+        else:
+            if archive is None and kit.name == FIXTURE:
+                archive = fixture_archive(Path(work))
+            url = archive.resolve().as_uri() if archive else kit.archive["url"]
+            cache.mkdir(parents=True, exist_ok=True)
+            with tempfile.TemporaryDirectory(dir=cache) as pending:
+                candidate = Path(pending) / cached.name
+                download(url, candidate, kit.archive)
+                extract(candidate, stage, kit.members)
+                os.replace(candidate, cached)
+        if destination.exists():
+            acquire.verify_install(destination, kit.members)
+        else:
+            stage.rename(destination)
+    return destination
+
+
+def admit(kit, directory, checker, processor):
+    profiles = {}
+    for name in kit.members:
+        if name == MANIFEST:
+            continue
+        report, status = report_for_path(directory / name)
+        if status:
+            raise ValueError(f"{name}: {report['findings']}")
+        profiles[name] = report["profile"]
+
+    command = [checker, "--admit", directory, kit.world_content_sha256]
+    if kit.part_sound is not None:
+        command.extend(kit.part_sound)
+    subprocess.run(command, check=True)
+    for name, profile in profiles.items():
+        # A fresh directory prevents both stale output and collisions between
+        # identically named LODs in different producer subdirectories.
+        with tempfile.TemporaryDirectory(dir=directory.parent) as work:
+            output = Path(work) / "part.lmesh"
+            subprocess.run([processor, directory / name, output], check=True)
+            try:
+                info = mesh_info(output.read_bytes())
+                if info["format"] != {"static": "LMSH", "skinned": "LMS2"}[profile]:
+                    raise ValueError("compiled mesh profile mismatch")
+                for clip in output.parent.glob("*.lanim"):
+                    clip_info(clip.read_bytes(), info["joint_ids"])
+            except (OSError, ValueError) as error:
+                raise ValueError(f"{name}: compiled readback failed: {error}") from error
+            print(f"{name}: {info['format']}, vertices={info['vertices']}, triangles={info['triangles']}")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="action", required=True)
+    package = commands.add_parser("pack", help="create a deterministic release ZIP without writing pins")
+    package.add_argument("source", type=Path, help="directory of manifest.json and GLBs")
+    package.add_argument("output", type=Path)
+    for action in ("fetch", "admit"):
+        command = commands.add_parser(action)
+        command.add_argument("bundle", nargs="?", help="versioned bundle name (default: all)")
+        command.add_argument("--root", type=Path, default=ROOT / "build/parts-library")
+        command.add_argument("--cache", type=Path, default=ROOT / ".asset-cache")
+        command.add_argument("--archive", type=Path, help="verify a local ZIP even on cache hits")
+        command.add_argument("--offline", action="store_true")
+        if action == "admit":
+            command.add_argument("--checker", type=Path, required=True, help="world_content_kit_test binary")
+            command.add_argument("--processor", type=Path, required=True, help="asset_processor binary")
+    args = parser.parse_args()
+    if args.action == "pack":
+        pack(args.source, args.output)
+        print(f"{args.output.name} {args.output.stat().st_size} {file_digest(args.output)}")
+        return
+    kits = catalog()
+    if args.archive and not args.bundle:
+        parser.error("--archive requires one bundle name")
+    if args.bundle and args.bundle not in kits:
+        parser.error(f"unknown bundle {args.bundle}")
+    for name in ([args.bundle] if args.bundle else kits):
+        kit = kits[name]
+        directory = fetch(kit, args.root, args.cache, offline=args.offline, archive=args.archive)
+        print(f"Verified {name} at {directory}", flush=True)
+        if args.action == "admit":
+            admit(kit, directory, args.checker, args.processor)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (ValueError, OSError, KeyError, TypeError, zipfile.BadZipFile, subprocess.CalledProcessError) as error:
+        sys.exit(f"Parts library refused: {error}")

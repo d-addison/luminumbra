@@ -9,13 +9,16 @@ layout(location = 4) in vec4 iTint;
 
 uniform mat4 u_view;
 uniform mat4 u_proj;
+uniform mat4 u_prev_view_proj;
+uniform vec2 u_quadExtent = vec2(1.0);
 uniform vec3 u_cameraPos;
 uniform float u_radius;   // tree local bounding-sphere radius
 uniform vec3 u_center;   // tree local bounding-sphere center
 
 out vec2 vQuadUV;   // [0,1] within-tile UV (the billboard surface)
 out vec3 vViewDir;  // world direction tree -> camera (selects the octa tile)
-out vec3 vWorldPos;
+out vec4 vPrevClip;
+out vec4 vCurrClip;
 flat out mat3 vObjectToWorld;
 flat out vec3 vTint;
 out vec3 vViewPos;  // view-space position (gPosition attachment)
@@ -23,7 +26,9 @@ out vec3 vViewPos;  // view-space position (gPosition attachment)
 void main() {
     // Triangle-strip quad corners.
     vec2 corners[4] = vec2[](vec2(-1.0, -1.0), vec2(1.0, -1.0), vec2(-1.0, 1.0), vec2(1.0, 1.0));
-    vec2 c = corners[gl_VertexID];
+    // Remove only the empty border. Apply the same crop to position and UV
+    // to preserve the location, scale and sampling of every covered texel.
+    vec2 c = corners[gl_VertexID] * u_quadExtent;
 
     vec3 treeCenter = (iModel * vec4(u_center, 1.0)).xyz;
     vec3 scale = vec3(length(iModel[0].xyz), length(iModel[1].xyz), length(iModel[2].xyz));
@@ -44,6 +49,9 @@ void main() {
     vViewDir = transpose(orientation) * vd;
     vObjectToWorld = orientation;
     vTint = iTint.rgb;
-    vWorldPos = worldPos;
+    // The baked silhouette is static. Reproject its visible surface through
+    // the previous camera using the same world-space convention as the mesh.
+    vCurrClip = gl_Position;
+    vPrevClip = u_prev_view_proj * vec4(worldPos, 1.0);
     vViewPos = (u_view * vec4(worldPos, 1.0)).xyz;
 }
