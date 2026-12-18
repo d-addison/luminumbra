@@ -766,7 +766,7 @@ target_link_libraries(tree_lod_test PRIVATE
 # Rendering defaults and override parsing are pure headers (no client/GL link).
 add_executable(rendering_defaults_test rendering/RenderingDefaults_test.cpp)
 target_include_directories(rendering_defaults_test PRIVATE ../src)
-target_link_libraries(rendering_defaults_test PRIVATE gtest_main)
+target_link_libraries(rendering_defaults_test PRIVATE gtest_main glm::glm nlohmann_json::nlohmann_json)
 luminumbra_configure_first_party_target(rendering_defaults_test)
 
 # Render-owned history and reconstruction contracts need no client or graphics device.
@@ -4826,6 +4826,11 @@ set_tests_properties(CcacheReportContract PROPERTIES TIMEOUT 60)
 add_test(NAME RangeForTemporaryContract COMMAND "${Python3_EXECUTABLE}" -I -B
     ${CMAKE_SOURCE_DIR}/tools/ci/test_check_range_for_temporaries.py)
 set_tests_properties(RangeForTemporaryContract PROPERTIES TIMEOUT 60)
+# MSVC rejects json == std::string_view with error C2666, and GCC/Clang accept it, so the
+# Linux build cannot catch it; this scan can.
+add_test(NAME JsonStringViewCompareContract COMMAND "${Python3_EXECUTABLE}" -I -B
+    ${CMAKE_SOURCE_DIR}/tools/ci/test_check_json_string_view_compare.py)
+set_tests_properties(JsonStringViewCompareContract PROPERTIES TIMEOUT 120)
 add_test(NAME RelativeIncludeContract COMMAND "${Python3_EXECUTABLE}" -I -B
     ${CMAKE_SOURCE_DIR}/tools/ci/test_check_relative_includes.py)
 set_tests_properties(RelativeIncludeContract PROPERTIES TIMEOUT 30)
@@ -4885,7 +4890,7 @@ if(LUMINUMBRA_SHADER_SCENES)
         LUMINUMBRA_SHADER_SCENE_INPUT_HASH="${_shader_scene_hash}"
         LUMINUMBRA_SHADER_SCENE_CAMERA_HASH="${_shader_scene_camera_hash}")
     target_include_directories(shader_scene_render_test PRIVATE ../src)
-    target_link_libraries(shader_scene_render_test PRIVATE gtest_main glfw glad glm::glm)
+    target_link_libraries(shader_scene_render_test PRIVATE gtest_main glfw glad glm::glm nlohmann_json::nlohmann_json)
     if(WIN32)
         target_link_libraries(shader_scene_render_test PRIVATE opengl32)
     elseif(APPLE)

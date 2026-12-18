@@ -294,6 +294,7 @@ class DependencyTests(unittest.TestCase):
 
     def test_outage_signatures_and_exit_status(self):
         for manager, logs in {
+            "image": ["CI image pull failed for ghcr.io/example/engine-ci@sha256:" + "a" * 64],
             "apt": ["Temporary failure resolving 'archive.ubuntu.com'"] + [
                 f"E: Failed to fetch https://mirror.invalid/InRelease  {status} unavailable" for status in (403, 404, 503)],
             "pip": ["pip._vendor.requests.exceptions.ConnectionError", "HTTPError: upstream unavailable"],
