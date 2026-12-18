@@ -4,13 +4,10 @@
 #include "../FoliageGroundWork.h"
 #include "luminumbra_common/core/CaptureContentPaths.h"
 #include "luminumbra_common/core/IntegerPrimitives.h"
-#include "rendering/AttributedGl.h"
+#include "rendering/rhi/DebugGroups.h"
+#include "rendering/rhi/DrawResources.h"
 #include "rendering/rhi/GraphicsDevice.h"
-#include "rendering/rhi/gl/FrameBuffers.h"
 
-#include "GBufferPass.h"
-#include "LightingPass.h"
-#include "PassGlHelpers.h"
 #include "app/FrameAttribution.h"
 #include "app/RenderMeasurement.h"
 #include "core/Log.h"
@@ -28,7 +25,6 @@
 #include <glm/ext/vector_float4.hpp>
 #include <glm/ext/vector_int3.hpp>
 #include <glm/geometric.hpp>
-#include <glm/gtc/type_ptr.hpp>
 #include <glm/trigonometric.hpp>
 #include <nlohmann/json.hpp>
 #include <nlohmann/json_fwd.hpp>
@@ -50,7 +46,6 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
-#include <type_traits>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -191,45 +186,20 @@ FoliagePass::placement_hash(int chunk_x, int chunk_z, u8 biome_id, uint32_t inst
 }
 
 void FoliagePass::init_shader(const std::filesystem::path& root_path) {
-    m_shader = std::make_unique<Shader>(
-        (root_path / "res/shaders/foliage.vert").string().c_str(),
-        (root_path / "res/shaders/foliage.frag").string().c_str(),
-        std::vector<std::string>{"VS_OUT.worldPos", "VS_OUT.heightT", "gl_Position"});
-    cache_draw_uniforms();
-}
-
-void FoliagePass::cache_draw_uniforms() {
-    m_draw_uniforms = {};
-    m_draw_shader_generation = 0;
-    if (!m_shader || !m_shader->IsValid())
-        return;
-    const auto program = m_shader->Id();
-    m_draw_uniforms = {
-        .view = glGetUniformLocation(program, "u_view"),
-        .projection = glGetUniformLocation(program, "u_projection"),
-        .camera_pos = glGetUniformLocation(program, "u_cameraPos"),
-        .time = glGetUniformLocation(program, "u_time"),
-        .sway_amplitude = glGetUniformLocation(program, "u_swayAmplitude"),
-        .sway_speed = glGetUniformLocation(program, "u_swaySpeed"),
-        .fade_start = glGetUniformLocation(program, "u_fadeStart"),
-        .fade_end = glGetUniformLocation(program, "u_fadeEnd"),
-        .sun_direction = glGetUniformLocation(program, "u_sunDirection"),
-        .sun_color = glGetUniformLocation(program, "u_sunColor"),
-        .sun_intensity = glGetUniformLocation(program, "u_sunIntensity"),
-        .ambient_color = glGetUniformLocation(program, "u_ambientColor"),
-        .moon_dir = glGetUniformLocation(program, "u_moonDir"),
-        .moon_radiance = glGetUniformLocation(program, "u_moonRadiance"),
-        .moon_illumination = glGetUniformLocation(program, "u_moonIllum"),
-        .exposure = glGetUniformLocation(program, "u_exposure"),
-        .cloud_shadow_enabled = glGetUniformLocation(program, "u_cloudShadowEnabled"),
-        .cloud_scroll_offset = glGetUniformLocation(program, "u_cloudScrollOffset"),
-        .cloud_coverage_amount = glGetUniformLocation(program, "u_cloudCoverageAmount"),
-        .cloud_biome_variation = glGetUniformLocation(program, "u_cloudBiomeVariation"),
-        .cloud_plane_height = glGetUniformLocation(program, "u_cloudPlaneHeight"),
-        .cloud_shadow_strength = glGetUniformLocation(program, "u_cloudShadowStrength"),
-        .cloud_sun_dir = glGetUniformLocation(program, "u_cloudSunDir"),
-    };
-    m_draw_shader_generation = m_shader->ProgramGeneration();
+    const auto vertex = (root_path / "res/shaders/foliage.vert").string();
+    const auto fragment = (root_path / "res/shaders/foliage.frag").string();
+    const bool feedback = Rhi::foliage_feedback_supported();
+    if (feedback) {
+        m_shader = std::make_unique<Shader>(
+            vertex.c_str(),
+            fragment.c_str(),
+            std::vector<std::string>{"VS_OUT.worldPos", "VS_OUT.heightT", "gl_Position"});
+    }
+    // An unavailable feedback link must not disable the ordinary raster pass.
+    if (!feedback || !m_shader->IsValid()) {
+        m_shader = std::make_unique<Shader>(vertex.c_str(), fragment.c_str());
+    }
+    m_draw.cache_draw_uniforms(m_shader->handle());
 }
 
 void FoliagePass::init_buffers() {
@@ -238,85 +208,22 @@ void FoliagePass::init_buffers() {
     m_instances.reserve(4096);
     m_draw_instance_limit = 0;
 
-    glGenVertexArrays(1, &m_vao);
-
-    glBindVertexArray(m_vao);
-    PassGl::label_gl_object(GL_VERTEX_ARRAY, m_vao, "foliage.vao");
-
-    const GLbitfield storage_flags = GL_MAP_WRITE_BIT | GL_MAP_PERSISTENT_BIT | GL_MAP_COHERENT_BIT;
-    const GLsizeiptr bytes = static_cast<GLsizeiptr>(kMaxInstances * sizeof(InstanceRecord));
-
-    for (std::size_t ring = 0; ring < kRingFrames; ++ring) {
-        glGenBuffers(1, &m_instance_vbo[ring]);
-        glBindBuffer(GL_ARRAY_BUFFER, m_instance_vbo[ring]);
-        glBufferStorage(GL_ARRAY_BUFFER, bytes, nullptr, storage_flags);
-        m_instance_ptr[ring] = static_cast<InstanceRecord*>(
-            glMapBufferRange(GL_ARRAY_BUFFER, 0, bytes, storage_flags));
-        PassGl::label_gl_object(
-            GL_BUFFER, m_instance_vbo[ring], "foliage.instances." + std::to_string(ring));
-    }
-
-    glBindBuffer(GL_ARRAY_BUFFER, m_instance_vbo[0]);
-    glVertexBindingDivisor(0, 1); // one record per instance
-
-    // location 0: pos (vec3)
-    glEnableVertexAttribArray(0);
-    glVertexAttribFormat(0, 3, GL_FLOAT, GL_FALSE, offsetof(InstanceRecord, pos));
-    glVertexAttribBinding(0, 0);
-    // location 1: size (vec2)
-    glEnableVertexAttribArray(1);
-    glVertexAttribFormat(1, 2, GL_FLOAT, GL_FALSE, offsetof(InstanceRecord, size));
-    glVertexAttribBinding(1, 0);
-    // location 2: color (rgba8 normalized)
-    glEnableVertexAttribArray(2);
-    glVertexAttribFormat(2, 4, GL_UNSIGNED_BYTE, GL_TRUE, offsetof(InstanceRecord, color));
-    glVertexAttribBinding(2, 0);
-    // location 3: sway (vec2)
-    glEnableVertexAttribArray(3);
-    glVertexAttribFormat(3, 2, GL_FLOAT, GL_FALSE, offsetof(InstanceRecord, sway));
-    glVertexAttribBinding(3, 0);
-    // location 4: phase (half float)
-    glEnableVertexAttribArray(4);
-    glVertexAttribFormat(4, 1, GL_HALF_FLOAT, GL_FALSE, offsetof(InstanceRecord, phase));
-    glVertexAttribBinding(4, 0);
-    // location 5: facing (half float)
-    glEnableVertexAttribArray(5);
-    glVertexAttribFormat(5, 1, GL_HALF_FLOAT, GL_FALSE, offsetof(InstanceRecord, facing));
-    glVertexAttribBinding(5, 0);
-
-    glBindVertexBuffer(0, m_instance_vbo[0], 0, sizeof(InstanceRecord));
-
-    glBindVertexArray(0);
-    glBindBuffer(GL_ARRAY_BUFFER, 0);
+    m_draw.init();
+    if (m_shader)
+        m_draw.cache_draw_uniforms(m_shader->handle());
 }
 
 void FoliagePass::destroy_buffers() {
     clear_ground_meshes();
-    for (std::size_t ring = 0; ring < kRingFrames; ++ring) {
-        if (m_instance_vbo[ring]) {
-            glBindBuffer(GL_ARRAY_BUFFER, m_instance_vbo[ring]);
-            glUnmapBuffer(GL_ARRAY_BUFFER);
-            glDeleteBuffers(1, &m_instance_vbo[ring]);
-            m_instance_vbo[ring] = 0;
-            m_instance_ptr[ring] = nullptr;
-        }
-    }
-    glBindBuffer(GL_ARRAY_BUFFER, 0);
-    if (m_vao) {
-        glDeleteVertexArrays(1, &m_vao);
-        m_vao = 0;
-    }
+    m_draw.reset();
     m_instances.clear();
     m_instances.shrink_to_fit();
     m_gpu_generated_count.reset();
-    m_ring_cursor = 0;
     m_draw_instance_limit = 0;
 }
 
 void FoliagePass::reset_shader() {
     m_shader.reset();
-    m_draw_uniforms = {};
-    m_draw_shader_generation = 0;
 }
 
 void FoliagePass::update_ground_mesh(ChunkID id,
@@ -617,12 +524,7 @@ void FoliagePass::destroy_qualification() {
         m_evidence_queries->queries.shutdown();
     m_evidence_queries.reset();
     m_vertex_readback.shutdown();
-    if (m_vertex_feedback_buffer)
-        glDeleteBuffers(1, &m_vertex_feedback_buffer);
-    if (m_vertex_feedback_object)
-        glDeleteTransformFeedbacks(1, &m_vertex_feedback_object);
-    m_vertex_feedback_object = 0;
-    m_vertex_feedback_buffer = 0;
+    m_draw.reset_feedback();
     m_qualification = {};
     m_phase_query_counts = {};
     m_vertex_selection_ready = false;
@@ -1093,16 +995,11 @@ void FoliagePass::rebuild_instances(const std::vector<ChunkScatter>& chunks,
         const Attribution::FoliageStageTimer timer(
             m_rebuild_attribution, m_rebuild_attribution.upload_ms, collect_attribution);
         LUMIN_PROFILE_ZONE_N("Foliage mapped upload");
-        map_instances_for_frame();
-        if (m_instance_ptr[m_ring_cursor] != nullptr) {
-            if (collect_attribution)
-                m_rebuild_attribution.uploaded_bytes +=
-                    m_draw_instance_limit * sizeof(InstanceRecord);
-            if (collect_attribution && m_draw_instance_limit != 0)
-                ++m_rebuild_attribution.uploads;
-            if (collect_attribution)
-                m_rebuild_attribution.copied_bytes +=
-                    m_draw_instance_limit * sizeof(InstanceRecord);
+        m_draw_instance_limit = m_draw.upload(m_instances);
+        if (collect_attribution && m_draw_instance_limit != 0) {
+            m_rebuild_attribution.uploaded_bytes += m_draw_instance_limit * sizeof(InstanceRecord);
+            ++m_rebuild_attribution.uploads;
+            m_rebuild_attribution.copied_bytes += m_draw_instance_limit * sizeof(InstanceRecord);
         }
     }
 }
@@ -1677,7 +1574,7 @@ void FoliagePass::collect_input_hash() {
 }
 
 bool FoliagePass::dispatch_scatter() {
-    PassGl::ScopedDebugGroup scatter_group("foliage");
+    Rhi::ScopedDebugGroup scatter_group("foliage");
     using Rhi::NextUse;
     auto& encoder = Rhi::current_device().graphics();
     constexpr u32 groups_x = (kMaxCandidatesPerChunk + 63) / 64;
@@ -1707,7 +1604,7 @@ bool FoliagePass::dispatch_scatter() {
                               {m_chunk_ssbo.handle()}};
     bool submitted = false;
     {
-        PassGl::ScopedDebugGroup group("foliage_count");
+        Rhi::ScopedDebugGroup group("foliage_count");
         m_scatter_gpu_timers[0].begin();
         submitted = encoder.dispatch({.program = m_compute_prog.handle(),
                                       .x = groups_x,
@@ -1719,7 +1616,7 @@ bool FoliagePass::dispatch_scatter() {
     if (!submitted)
         return false;
     {
-        PassGl::ScopedDebugGroup group("foliage_prefix");
+        Rhi::ScopedDebugGroup group("foliage_prefix");
         m_scatter_gpu_timers[1].begin();
         const u32 group_count = groups_x * chunks;
         constexpr u32 scan_width = 256;
@@ -1741,7 +1638,7 @@ bool FoliagePass::dispatch_scatter() {
     if (!submitted)
         return false;
     {
-        PassGl::ScopedDebugGroup group("foliage_emit");
+        Rhi::ScopedDebugGroup group("foliage_emit");
         m_scatter_gpu_timers[2].begin();
         scatter_constants[9] = 1;
         scatter[2].after = NextUse::Storage | NextUse::CopySource | NextUse::Vertex;
@@ -1821,36 +1718,20 @@ void FoliagePass::poll_foliage_readback() {
     m_instance_available_frame = m_evidence_frame;
 }
 
-void FoliagePass::map_instances_for_frame() {
-    m_ring_cursor = (m_ring_cursor + 1) % kRingFrames;
-    InstanceRecord* dst = m_instance_ptr[m_ring_cursor];
-    if (dst == nullptr) {
-        m_draw_instance_limit = 0;
-        return;
-    }
-    const std::size_t count = std::min(m_instances.size(), kMaxInstances);
-    if (count > 0) {
-        std::memcpy(dst, m_instances.data(), count * sizeof(InstanceRecord));
-    }
-    m_draw_instance_limit = count;
-}
-
-static_assert(std::is_same_v<GLboolean, unsigned char>);
-
 FoliagePass::CallerState FoliagePass::CallerState::QueryExternal() {
-    return {.cull_enabled = glIsEnabled(GL_CULL_FACE)};
+    return {.cull_enabled = Rhi::culling_enabled()};
 }
 
 std::size_t FoliagePass::execute_external(const RenderContext& ctx, const Camera& camera) {
     LUMIN_PROFILE_ZONE_N("GL FoliagePass.execute_external");
-    PassGl::ScopedDebugMarker group("foliage");
+    Rhi::ScopedDebugMarker group("foliage");
     return execute(ctx, camera, CallerState::QueryExternal());
 }
 
 std::size_t
 FoliagePass::execute(const RenderContext& ctx, const Camera& camera, const CallerState& caller) {
     LUMIN_PROFILE_ZONE_N("GL FoliagePass.execute");
-    PassGl::ScopedDebugGroup draw_group("foliage_draw");
+    Rhi::ScopedDebugGroup draw_group("foliage_draw");
     const auto saved_draws = m_last_draw_calls;
     const auto saved_time = m_last_draw_shader_time;
     ReplayRollback rollback([this, &ctx, saved_draws, saved_time]() noexcept {
@@ -1861,11 +1742,12 @@ FoliagePass::execute(const RenderContext& ctx, const Camera& camera, const Calle
     });
     m_last_draw_calls = 0;
     if (!m_enabled || !m_shader || !m_shader->IsValid() || m_draw_instance_limit == 0 ||
-        m_vao == 0) {
+        !m_draw.handle()) {
         return 0;
     }
 
-    if (!ctx.lit_scene.id) {
+    if ((!ctx.lit_scene.id && !ctx.fullscreen.scene.target) || !ctx.screen_width ||
+        !ctx.screen_height) {
         return 0;
     }
 
@@ -1893,112 +1775,47 @@ FoliagePass::execute(const RenderContext& ctx, const Camera& camera, const Calle
         m_evidence_queries->queries.begin_pass(8); // Foliage pass timestamp index.
     }
 
-    glBindFramebuffer(GL_FRAMEBUFFER, ctx.lit_scene.id);
-    glViewport(0,
-               0,
-               static_cast<GLsizei>(ctx.internal_w()),
-               static_cast<GLsizei>(ctx.internal_h())); // forward foliage into the internal scene
-
-    // Opaque-ish ground cover: depth test AND write against the scene depth so
-    // the cards occlude correctly, alpha-tested in the frag shader. Blend on for
-    // soft edges.
-    glEnable(GL_DEPTH_TEST);
-    glDepthMask(GL_TRUE);
-    glDepthFunc(GL_GEQUAL);
-    glEnable(GL_BLEND);
-    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-    const GLboolean cull_was_enabled = caller.cull_enabled;
-    if (cull_was_enabled) {
-        glDisable(GL_CULL_FACE); // two-sided cards
-    }
-
-    m_shader->use();
-    if (m_draw_shader_generation != m_shader->ProgramGeneration())
-        cache_draw_uniforms();
     const glm::mat4 projection = ReversedZPerspective(glm::radians(camera.Zoom),
                                                       static_cast<float>(ctx.screen_width) /
                                                           static_cast<float>(ctx.screen_height),
                                                       camera.GetNearPlane(),
                                                       camera.GetFarPlane());
     const glm::mat4 view = camera.GetViewMatrix();
-    glUniformMatrix4fv(m_draw_uniforms.view, 1, GL_FALSE, glm::value_ptr(view));
-    glUniformMatrix4fv(m_draw_uniforms.projection, 1, GL_FALSE, glm::value_ptr(projection));
-    glUniform3fv(m_draw_uniforms.camera_pos, 1, glm::value_ptr(camera.Position));
-    m_last_draw_shader_time = m_qualification.frozen_inputs ? 1.0f : ctx.time_seconds;
-    glUniform1f(m_draw_uniforms.time, m_last_draw_shader_time);
-    glUniform1f(m_draw_uniforms.sway_amplitude, m_sway_amplitude);
-    glUniform1f(m_draw_uniforms.sway_speed, m_sway_speed);
-    glUniform1f(m_draw_uniforms.fade_start, m_fade_start_m);
-    glUniform1f(m_draw_uniforms.fade_end, m_fade_end_m);
-
-    glUniform3fv(m_draw_uniforms.sun_direction, 1, glm::value_ptr(ctx.sun.direction));
-    glUniform3fv(m_draw_uniforms.sun_color, 1, glm::value_ptr(ctx.sun.color));
-    glUniform1f(m_draw_uniforms.sun_intensity, ctx.sun.intensity);
-    glUniform3fv(m_draw_uniforms.ambient_color, 1, glm::value_ptr(ctx.sky_ambient_color));
-    // foliage-night: feed the SAME moon toward-light direction the deferred lighting
-    // pass keys its moon term off (moon-shadows workstream), so night blades pick up
-    // the identical cool moonlit tone as the terrain instead of glowing.
-    glUniform3fv(m_draw_uniforms.moon_dir, 1, glm::value_ptr(ctx.moon_light_dir));
-    glUniform3fv(m_draw_uniforms.moon_radiance, 1, glm::value_ptr(ctx.moon_radiance));
-    glUniform1f(m_draw_uniforms.moon_illumination, ctx.moon_illumination);
-    glUniform1f(m_draw_uniforms.exposure, ctx.exposure);
-
-    //  feed the SAME projected cloud cast-shadow state the
-    // lighting pass uses, so storm-overcast cells drive the blades DARK like the
-    // terrain (no more teal glow under storm). Cleanly disabled when clouds are
-    // off (enabled==0 -> the shader's cloud term is a no-op).
-    const Luminumbra::Rendering::CloudRenderState& cloud = ctx.cloud_state;
-    const bool cloud_on = cloud.enabled && cloud.shadow_enabled;
-    glUniform1i(m_draw_uniforms.cloud_shadow_enabled, cloud_on ? 1 : 0);
-    glUniform2fv(m_draw_uniforms.cloud_scroll_offset, 1, glm::value_ptr(cloud.scroll_offset));
-    glUniform1f(m_draw_uniforms.cloud_coverage_amount, cloud.coverage_amount);
-    glUniform1f(m_draw_uniforms.cloud_biome_variation, cloud.biome_variation);
-    glUniform1f(m_draw_uniforms.cloud_plane_height, cloud.plane_height);
-    glUniform1f(m_draw_uniforms.cloud_shadow_strength, cloud.shadow_strength);
-    glUniform3fv(m_draw_uniforms.cloud_sun_dir, 1, glm::value_ptr(cloud.sun_travel_dir));
-
-    glBindVertexArray(m_vao);
-    PreserveReplayObject(ReplayObjectKind::VertexArray, m_vao);
-    //  #4/: when the GPU scatter path built this frame, draw straight
-    // from the blade SSBO using the compute-written indirect command. The CPU
-    // fallback path still uses the persistent-mapped ring buffer.
-    if (m_gpu_active && m_count_ssbo.handle()) {
-        glBindVertexBuffer(
-            0, Rhi::Gl::buffer_name(m_blade_ssbo.handle()), 0, sizeof(InstanceRecord));
-        if (!vertex_due || !capture_vertices(projection * view)) {
-            glBindBuffer(GL_DRAW_INDIRECT_BUFFER, Rhi::Gl::buffer_name(m_count_ssbo.handle()));
-            Luminumbra::Rendering::AttributedGl::Submit(
-                glDrawArraysIndirect,
-                GLenum{GL_TRIANGLES},
-                reinterpret_cast<const void*>(kGrassDrawCommandOffsetBytes));
-            glBindBuffer(GL_DRAW_INDIRECT_BUFFER, 0);
-            m_last_draw_calls = 1;
-        }
-    } else {
-        glBindVertexBuffer(0, m_instance_vbo[m_ring_cursor], 0, sizeof(InstanceRecord));
-        //  12 verts/instance = two crossed quads (6 verts
-        // each) so a blade reads as upright cover from any angle, not a flat decal.
-        Luminumbra::Rendering::AttributedGl::Submit(glDrawArraysInstanced,
-                                                    GLenum{GL_TRIANGLES},
-                                                    0,
-                                                    12,
-                                                    static_cast<GLsizei>(m_draw_instance_limit));
-        m_last_draw_calls = 1;
+    auto& resources = ctx.registry ? *ctx.registry : m_external;
+    Rhi::FoliageDraw draw{.resources = resources,
+                          .inputs = Rhi::foliage_inputs(ctx, resources),
+                          .extent = {ctx.internal_w(), ctx.internal_h()},
+                          .program = m_shader->handle(),
+                          .geometry = m_draw.handle(),
+                          .view = view,
+                          .projection = projection,
+                          .camera = camera.Position,
+                          .time = m_qualification.frozen_inputs ? 1.0f : ctx.time_seconds,
+                          .sway_amplitude = m_sway_amplitude,
+                          .sway_speed = m_sway_speed,
+                          .fade_start = m_fade_start_m,
+                          .fade_end = m_fade_end_m,
+                          .cull_enabled = caller.cull_enabled != 0,
+                          .instance_limit = m_draw_instance_limit};
+    if (m_gpu_active) {
+        draw.indirect = Rhi::FoliageIndirect{
+            m_blade_ssbo.handle(), m_count_ssbo.handle(), kGrassDrawCommandOffsetBytes};
+        if (vertex_due && select_feedback_range(projection * view))
+            draw.feedback.emplace(
+                m_vertex_readback, m_evidence_frame, m_vertex_first_instance, m_instances.size());
     }
-    glBindVertexArray(0);
-
-    if (cull_was_enabled) {
-        glEnable(GL_CULL_FACE);
-    }
-    glDisable(GL_BLEND);
-    glDepthMask(GL_TRUE);
-    glDepthFunc(GL_GREATER);
+    const auto result = Rhi::current_device().graphics().draw_foliage(draw);
+    m_last_draw_calls = result.draws;
+    if (result.draws)
+        m_last_draw_shader_time = draw.time;
+    if (result.captured)
+        record_feedback(projection * view);
 
     if (query_due && m_evidence_queries) {
         m_evidence_queries->queries.end_pass(8);
         m_evidence_queries->queries.end_frame();
     }
-    return frame_instance_count();
+    return result.draws ? frame_instance_count() : 0;
 }
 
 bool FoliagePass::begin_qualification() {
@@ -2010,13 +1827,7 @@ bool FoliagePass::begin_qualification() {
     if (!input_hash)
         return false;
     m_qualification.frozen_inputs = true;
-    const auto identity = [](GLenum name) {
-        const auto* value = glGetString(name);
-        return value ? std::string(reinterpret_cast<const char*>(value)) : std::string();
-    };
-    m_qualification.gl_vendor = identity(GL_VENDOR);
-    m_qualification.gl_renderer = identity(GL_RENDERER);
-    m_qualification.gl_version = identity(GL_VERSION);
+    Rhi::foliage_identity(m_qualification);
     auto& proof = m_qualification.rebuild;
     proof.input_hash = Core::Fnv1a64(&m_wind_xz[0], sizeof(float) * 2, *input_hash);
     proof.first_generation = m_build_generation;
@@ -2094,16 +1905,8 @@ void FoliagePass::rebuild_frozen_inputs() {
         submit_foliage_readback();
 }
 
-bool FoliagePass::capture_vertices(const glm::mat4& view_projection) {
-    if (glIsEnabled(GL_RASTERIZER_DISCARD))
-        return false;
-    GLboolean feedback_active = GL_FALSE;
-    glGetBooleanv(GL_TRANSFORM_FEEDBACK_ACTIVE, &feedback_active);
-    if (feedback_active)
-        return false;
-    constexpr std::size_t sample_count = 64;
-    static_assert(kMaxInstances <= static_cast<std::size_t>(std::numeric_limits<GLsizei>::max()));
-    constexpr std::size_t vertex_bytes = sample_count * 12 * sizeof(std::array<float, 8>);
+bool FoliagePass::select_feedback_range(const glm::mat4& view_projection) {
+    constexpr auto sample_count = Rhi::FoliageFeedback::samples;
     if (!m_vertex_selection_ready) {
         // Search once, in bounded linear time, for a contiguous real draw range
         // with visible swaying blades and a non-swaying control. No injected grass.
@@ -2133,64 +1936,12 @@ bool FoliagePass::capture_vertices(const glm::mat4& view_projection) {
             }
         }
     }
-    if (!m_vertex_selection_ready || m_vertex_first_instance + sample_count > m_instances.size() ||
-        !m_vertex_readback.ensure(vertex_bytes, 2) || !m_vertex_readback.begin())
-        return false;
-    if (!m_vertex_feedback_buffer) {
-        glGenBuffers(1, &m_vertex_feedback_buffer);
-        glBindBuffer(GL_TRANSFORM_FEEDBACK_BUFFER, m_vertex_feedback_buffer);
-        Luminumbra::Rendering::PassGl::label_gl_object(
-            GL_BUFFER, m_vertex_feedback_buffer, "foliage_pass.vertex_feedback_buffer");
-        glBufferData(GL_TRANSFORM_FEEDBACK_BUFFER, vertex_bytes, nullptr, GL_STREAM_READ);
-        glBindBuffer(GL_TRANSFORM_FEEDBACK_BUFFER, 0);
-        glGenTransformFeedbacks(1, &m_vertex_feedback_object);
-    }
-    GLint previous_feedback = 0, previous_buffer = 0;
-    glGetIntegerv(GL_TRANSFORM_FEEDBACK_BINDING, &previous_feedback);
-    glGetIntegerv(GL_TRANSFORM_FEEDBACK_BUFFER_BINDING, &previous_buffer);
-    glBindTransformFeedback(GL_TRANSFORM_FEEDBACK, m_vertex_feedback_object);
-    glBindBufferBase(GL_TRANSFORM_FEEDBACK_BUFFER, 0, m_vertex_feedback_buffer);
+    return m_vertex_selection_ready && m_vertex_first_instance + sample_count <= m_instances.size();
+}
+
+void FoliagePass::record_feedback(const glm::mat4& view_projection) {
     const auto first = m_vertex_first_instance;
-    // These three ranges partition the ORIGINAL draw. Rasterization remains ON;
-    // there is no replacement shader, duplicate draw, or synthetic geometry.
-    if (first) {
-        Luminumbra::Rendering::AttributedGl::Submit(glDrawArraysInstancedBaseInstance,
-                                                    GLenum{GL_TRIANGLES},
-                                                    0,
-                                                    12,
-                                                    static_cast<GLsizei>(first),
-                                                    0u);
-        ++m_last_draw_calls;
-    }
-    glBeginTransformFeedback(GL_TRIANGLES);
-    Luminumbra::Rendering::AttributedGl::Submit(glDrawArraysInstancedBaseInstance,
-                                                GLenum{GL_TRIANGLES},
-                                                0,
-                                                12,
-                                                static_cast<GLsizei>(sample_count),
-                                                first);
-    glEndTransformFeedback();
-    ++m_last_draw_calls;
-    const auto after = first + sample_count;
-    if (after < m_instances.size()) {
-        Luminumbra::Rendering::AttributedGl::Submit(
-            glDrawArraysInstancedBaseInstance,
-            GLenum{GL_TRIANGLES},
-            0,
-            12,
-            static_cast<GLsizei>(m_instances.size() - after),
-            static_cast<GLuint>(after));
-        ++m_last_draw_calls;
-    }
-    glBindTransformFeedback(GL_TRANSFORM_FEEDBACK, static_cast<GLuint>(previous_feedback));
-    glBindBuffer(GL_TRANSFORM_FEEDBACK_BUFFER, static_cast<GLuint>(previous_buffer));
-    glMemoryBarrier(GL_TRANSFORM_FEEDBACK_BARRIER_BIT | GL_BUFFER_UPDATE_BARRIER_BIT);
-    m_vertex_readback.copy_region(
-        Rhi::Gl::BorrowedBuffer(m_vertex_feedback_buffer, vertex_bytes).handle(),
-        0,
-        0,
-        vertex_bytes);
-    m_vertex_readback.submit(m_evidence_frame);
+    const auto after = first + Rhi::FoliageFeedback::samples;
     auto& result = m_qualification.vertices[m_evidence_phase - 1];
     result.source_frame = m_evidence_frame;
     result.generation = m_build_generation;
@@ -2203,7 +1954,6 @@ bool FoliagePass::capture_vertices(const glm::mat4& view_projection) {
         result.blade_heights.push_back(m_instances[i].size[1]);
         result.sways.push_back(m_instances[i].color[3] != 0);
     }
-    return true;
 }
 
 void FoliagePass::poll_vertex_evidence() {
@@ -2214,9 +1964,9 @@ void FoliagePass::poll_vertex_evidence() {
         return;
     for (auto& phase : m_qualification.vertices) {
         if (phase.source_frame != frame || !phase.vertices.empty() ||
-            count != 64 * 12 * sizeof(std::array<float, 8>))
+            count != Rhi::FoliageFeedback::bytes)
             continue;
-        phase.vertices.resize(64 * 12);
+        phase.vertices.resize(Rhi::FoliageFeedback::samples * 12);
         std::memcpy(phase.vertices.data(), bytes, count);
         phase.available_frame = m_evidence_frame;
     }

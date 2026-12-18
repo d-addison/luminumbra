@@ -9,6 +9,7 @@
 // proj, isolation) travels through RenderContext. These structs carry the rest.
 
 #include "FarWorldSelection.h"
+#include "GBufferInstanceData.h"
 #include "StaticModelTex.h"        // namespace-scope StaticModelTex (the lookup return)
 #include "TerrainSubmit.h"         // SubmitTerrainChunksFn + TerrainSubmitStats
 #include "luminumbra/core/Types.h" // u32
@@ -72,8 +73,7 @@ struct GBufferPassInput {
 
     //  far-field tree impostors (opt-in; all 0/false when disabled).
     bool tree_impostor_enabled = false;
-    u32 tree_impostor_albedo = 0; // raw GL texture name (bound directly)
-    u32 tree_impostor_normal = 0; // raw GL texture name (bound directly)
+    Rhi::ImpostorImages tree_impostor_images;
     int tree_impostor_grid = 0;
     float tree_impostor_radius = 0.0f;
     glm::vec3 tree_impostor_center{0.0f};

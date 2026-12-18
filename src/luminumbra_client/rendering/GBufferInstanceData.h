@@ -1,10 +1,30 @@
 #pragma once
 
+#include "RenderResourceHandles.h"
+
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <glm/glm.hpp>
 
 namespace Luminumbra::Rendering {
+
+class RenderResourceRegistry;
+namespace Rhi {
+struct ImpostorImages {
+    TextureHandle albedo, normal;
+    void retire(RenderResourceRegistry& resources);
+};
+} // namespace Rhi
+
+// Dense stands may exceed a single upload. Keep the three streams in
+// lockstep with the allocation and split larger groups without truncation.
+inline constexpr std::size_t kStaticInstanceCapacity = 131072;
+struct ImpostorInstance {
+    glm::mat4 model;
+    glm::vec4 tint;
+};
+static_assert(sizeof(ImpostorInstance) == 80 && offsetof(ImpostorInstance, tint) == 64);
 
 // Existing batches begin before traversal; batches inserted during traversal
 // must also begin before selecting an ID or appending either instance stream.

@@ -1,30 +1,6 @@
 {
   "entries": [
     {
-      "construct": "glGetIntegerv ( GL_READ_FRAMEBUFFER_BINDING , & previous_read_fbo )",
-      "count": 1,
-      "file": "src/luminumbra_client/rendering/passes/GBufferPass.cpp",
-      "key": "02be6fe421d54316cf8d589e9eecdd3abc1510b09d28f4edbfc1a40cde626e65",
-      "rule": "hot-gl-query",
-      "symbol": "Luminumbra::Rendering::GBufferPass::execute( const RenderContext & ctx , entt :: registry & registry , const GBufferPassInput & input , const CallerState & caller )"
-    },
-    {
-      "construct": "glGetNamedFramebufferAttachmentParameteriv ( ctx . lit_scene . id , GL_COLOR_ATTACHMENT0 , GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE , & attachment_type )",
-      "count": 1,
-      "file": "src/luminumbra_client/rendering/passes/WaterfallPass.cpp",
-      "key": "048d2aaafb56269c99cfa27d557065a641285ae4e2ce89823da96488277c4ca7",
-      "rule": "hot-gl-query",
-      "symbol": "Luminumbra::Rendering::WaterfallPass::execute( const RenderContext & ctx )"
-    },
-    {
-      "construct": "glIsEnabled ( GL_DEPTH_TEST )",
-      "count": 1,
-      "file": "src/luminumbra_client/rendering/passes/WaterfallPass.cpp",
-      "key": "183decf970c199f62ccf2c93bc6edee696dba4b8331890335be2ed3fbf4f7ea4",
-      "rule": "hot-gl-query",
-      "symbol": "Luminumbra::Rendering::WaterfallPass::execute( const RenderContext & ctx )"
-    },
-    {
       "construct": "RunWorkerBoundary ( m_job_system , \"committed-chunk-read\" , [ & ] { chunk = m_durable_chunk_loader ( coords ) ; if ( ! chunk || chunk -> get_id ( ) != Chunk :: calculate_id ( coords ) || chunk -> get_coords ( ) != coords || ( chunk -> sdf_data . empty ( ) && chunk -> heightmap_data . empty ( ) && ! ( coords . y == 0 && chunk -> has_water_authority ( ) && Persistence :: HasValidWaterColumnState ( * chunk ) ) ) ) throw std :: runtime_error ( \"expected durable chunk is missing, empty or has wrong identity\" ) ; if ( prepare_water ) { chunk -> stage_water_seed_inputs ( { } ) ; const auto scope = acquire_worldgen_sample_scope ( ) ; if ( const auto inputs = request_water_seed_inputs ( * chunk ) ) { ComputeHighWaterSeedInputs ( * inputs , coords , * this ) ; } } } )",
       "count": 1,
       "file": "src/luminumbra_common/systems/SHIELD_WorldSystem.cpp",
@@ -41,62 +17,6 @@
       "symbol": "Luminumbra::world::GameSession::SaveWorldStateToImpl( const std :: filesystem :: path & save_dir , WorldStateSaveReport * report , bool full_snapshot , bool write_metadata )"
     },
     {
-      "construct": "glGetNamedFramebufferAttachmentParameteriv ( ctx . lit_scene . id , GL_COLOR_ATTACHMENT0 , GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE , & attachment_type )",
-      "count": 1,
-      "file": "src/luminumbra_client/rendering/passes/ParticlePass.cpp",
-      "key": "43bf1348f4f957945eaf33171aa8f4c2ab02173462ed731a24c17bbb73d561b4",
-      "rule": "hot-gl-query",
-      "symbol": "Luminumbra::Rendering::ParticlePass::execute( const RenderContext & ctx , const Camera & camera , const CallerState & caller )"
-    },
-    {
-      "construct": "glGetIntegerv ( GL_VERTEX_ARRAY_BINDING , & previous_vao )",
-      "count": 1,
-      "file": "src/luminumbra_client/rendering/passes/GBufferPass.cpp",
-      "key": "5423afd599174a33300d70026b773faaff2dd72eb459fea268e9cd2dcc70b63e",
-      "rule": "hot-gl-query",
-      "symbol": "Luminumbra::Rendering::GBufferPass::execute( const RenderContext & ctx , entt :: registry & registry , const GBufferPassInput & input , const CallerState & caller )"
-    },
-    {
-      "construct": "glGetNamedFramebufferAttachmentParameteriv ( ctx . lit_scene . id , GL_COLOR_ATTACHMENT0 , GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME , & color_texture )",
-      "count": 1,
-      "file": "src/luminumbra_client/rendering/passes/ParticlePass.cpp",
-      "key": "54dfc4e7ae37dc048fbbdf6a02bc7a3dca1c53753e416d9c41423716f25acc96",
-      "rule": "hot-gl-query",
-      "symbol": "Luminumbra::Rendering::ParticlePass::execute( const RenderContext & ctx , const Camera & camera , const CallerState & caller )"
-    },
-    {
-      "construct": "glIsEnabled ( GL_BLEND )",
-      "count": 1,
-      "file": "src/luminumbra_client/rendering/passes/WaterfallPass.cpp",
-      "key": "7e720c05946d81844bb35cc575cdd6923fed96443acfe205dbea18aadfb9a7f9",
-      "rule": "hot-gl-query",
-      "symbol": "Luminumbra::Rendering::WaterfallPass::execute( const RenderContext & ctx )"
-    },
-    {
-      "construct": "glGetIntegerv ( GL_DRAW_FRAMEBUFFER_BINDING , & previous_draw_fbo )",
-      "count": 1,
-      "file": "src/luminumbra_client/rendering/passes/GBufferPass.cpp",
-      "key": "8814fe7114f456cc62cf2ae6ec8e8e2b2b69a0055da979e44ae8be6dd44352d3",
-      "rule": "hot-gl-query",
-      "symbol": "Luminumbra::Rendering::GBufferPass::execute( const RenderContext & ctx , entt :: registry & registry , const GBufferPassInput & input , const CallerState & caller )"
-    },
-    {
-      "construct": "glGetNamedFramebufferAttachmentParameteriv ( ctx . lit_scene . id , GL_COLOR_ATTACHMENT0 , GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME , & color_texture )",
-      "count": 1,
-      "file": "src/luminumbra_client/rendering/passes/WaterfallPass.cpp",
-      "key": "8cbd9f716a03081277e0558eff647abab12c7e5f87fa8e112a56941ee4a72c75",
-      "rule": "hot-gl-query",
-      "symbol": "Luminumbra::Rendering::WaterfallPass::execute( const RenderContext & ctx )"
-    },
-    {
-      "construct": "glIsEnabled ( GL_POLYGON_OFFSET_FILL )",
-      "count": 1,
-      "file": "src/luminumbra_client/rendering/passes/WaterfallPass.cpp",
-      "key": "9a1c4762b2f247a1e865bc2d68f4c283e860716570b9007631697e134928f877",
-      "rule": "hot-gl-query",
-      "symbol": "Luminumbra::Rendering::WaterfallPass::execute( const RenderContext & ctx )"
-    },
-    {
       "construct": "RunWorkerBoundary ( m_jobSystem , \"region-freeze-digest\" , [ & ] { if ( ! digest_operation ) { digest_operation . emplace ( directory , m_regionRequiresIndex ) ; } digest = digest_operation -> digest ( key , inputs ) ; } )",
       "count": 1,
       "file": "src/luminumbra_common/world/GameSession.cpp",
@@ -111,14 +31,6 @@
       "key": "cb8e44c63e7753d29b485da107f886a2d5ab30214ddaa0415b626a87a0a39a3f",
       "rule": "hot-gl-query",
       "symbol": "Luminumbra::Rendering::DebugViewPass::execute( const RenderContext & ctx )"
-    },
-    {
-      "construct": "glIsEnabled ( GL_CULL_FACE )",
-      "count": 1,
-      "file": "src/luminumbra_client/rendering/passes/WaterfallPass.cpp",
-      "key": "d0a8dce122e9bc84aedc7802d17a81c3f41f18f519079000928bbec82841f27a",
-      "rule": "hot-gl-query",
-      "symbol": "Luminumbra::Rendering::WaterfallPass::execute( const RenderContext & ctx )"
     }
   ],
   "schema": 1
