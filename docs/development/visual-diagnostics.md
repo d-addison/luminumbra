@@ -93,8 +93,14 @@ injection skips shadow evaluation where the sun in-scatter is below 1e-5 per met
 otherwise it averages five depth comparisons over neighbouring froxels and floors
 sun visibility at 25%, with centre-tap tint. The fetch budget is pinned structurally;
 its appearance still requires attribution with volumetrics active.
-Orange-brown canopy hue remains unattributed;
-no palette or art change is justified by the code evidence alone.
+
+Low internal resolution can put the first upward sky-visibility sample back
+on the receiver's own G-buffer texel. Above the horizon its apparent depth gap
+can pass the ceiling test. Refining a crossing with foreground foliage can
+hit the same texel too. Both paths now treat an exact repeat of the decoded
+receiver as open. The smoke probe checks both position backends and a distinct
+overhead surface that must still occlude. This isolates a source of false
+ambient shade. The orange-brown hue in the audit still needs native attribution.
 A native review must locate the wedge in paired final/depth first, then compare
 fog opacity/color, cascade layers and matrices, sky LUT, SSAO and canopy controls.
 A clear-depth edge implicates coverage; a continuous fog term over discontinuous
@@ -113,8 +119,8 @@ ownership discards, the depth ray bias and the signed AO tag. Lighting skips sun
 and moon cascade shadows on tagged distant surfaces, so a shadowed slope can step
 at the ownership radius. That is a residency and view-range property for the
 longer-view work, not a palette or BRDF error. Fine normal detail still falls off
-outside the live ring. With no path defect demonstrated, there is no correction or
-regression detector. Haze tuning and detail continuity remain authored work, and
+outside the live ring. Surface and cave residency are finite. Distant terrain
+omits caves and live edits. Haze tuning and detail continuity remain authored work, and
 `RenderSmokeTest.AerialHazeContinuesAcrossDistantTerrainAndLeavesOnlySkyClear`
 keeps the haze term continuous across distant terrain. Individual cool pixels do
 not establish a defect.
@@ -1417,6 +1423,36 @@ shape in a depth or normal debug view can be told apart from a shading-only one.
 `visual_critique.py scene <image> --config scene.json --strict` checks one
 scene capture with the weather and solar time from its config.
 
+#### Software GL controls for pixel defects
+
+These readbacks use controlled geometry and the production shaders. In the
+canopy test, the unmodified march at `130f365286` returned 0.062 visibility
+on open sky in both position modes. The corrected march returns 1.0 and
+reduces the read count on the repeated coarse sample from sixteen to eight.
+A distinct roof still gives less than 0.4 visibility.
+
+The following fault injections failed under llvmpipe. Restoring the current
+inputs passed the same probes. The controls isolate specific mechanisms.
+They cannot identify a pixel in a private capture.
+
+| Probe | Changed input | Observed failure |
+| --- | --- | --- |
+| `CoolSkyPreservesBrownSoilInGrazingShade` | Use pointwise Fresnel with the full sky irradiance | Blue exceeds green and green exceeds red at grazing incidence |
+| `DistantWaterStillUsesOpaqueTerrainDepthAndRejectsDryGround` | Restore additive caustics and broad shoreline foam from before `9fa0e11` | Peak channel 1.303, zero colored shallows against a minimum of 16 |
+| `AerialHazeContinuesAcrossDistantTerrainAndLeavesOnlySkyClear` | Treat reversed depth up to 0.0001 as clear | Distant haze drops to zero |
+| `FroxelSunVisibilityIsFilteredAndFlooredAcrossAShadowEdge` | Replace the visibility floor with a binary threshold at 0.5 | The fractional shadow transition disappears |
+| `AmbientDustNeverFormsBrightSpecksOverGround` | Use the particle fragment shader preceding `44f83bc7ba` | The ground probe counts nine bright specks |
+| `ReversedDepthSoftParticlesFadeAgainstGeometry` | Force snow to use the rain aspect of seven | The two orthogonal profiles cover 2 and 32 pixels |
+| `SnowSwitchRetiresStaleRainParticles` | Omit retirement on a precipitation switch | Old particles survive the switch |
+
+For the right edge, a separate 60-frame camera probe advanced yaw by 0.12
+degrees per frame from -159.15 degrees at pitch -3.4 degrees, vertical FOV 45
+and aspect 16/9. It unprojected points at normalized device X 0.995, Y in
+{-0.5, 0, 0.5} and reversed depth in {0.02, 0.005}. The frustum cache from
+before `5ac9691c3e` rejected 324 of 360 in-view points. Per-frame planes
+rejected zero. Both frame-health triangle and border tests passed. This
+measures plane errors independently of chunk bounds and the private camera.
+
 #### Midnight showcase
 
 Capture the grove, sunset vista and moon as three clear midnight stills on the
@@ -1445,6 +1481,50 @@ no disc requirement. Use the offline critique for a single still because the
 native sequence verdict also requires a twilight passage.
 
 #### Native recapture for pixel defects
+
+From the checkout on a native graphics host, use the version-stamped client,
+matching QA client and the content pack actually loaded by both binaries.
+Set `CLIENT`, `QA_CLIENT` and `CONTENT_PACK` to those files. Choose a fresh
+private directory for `OUT`. The existing offline critiques require their
+usual image dependencies. The soil comparison uses only the Python standard library.
+
+```bash
+bash tools/rendering/acceptance/recapture_visual_defects.sh "$CLIENT" "$QA_CLIENT" "$CONTENT_PACK" "$OUT"
+```
+
+Keep the package version, hashes, configuration, reports and captures together.
+The script records input file hashes before and after the run. Verify the pack
+mount separately. Preserve earlier isolation, rejected-fit, quadrature, LUT
+lifecycle and water readbacks. The new captures use the current matrix poses.
+
+- Inspect settled Default/424242 ground at FOV 110 for cool shaded soil and
+  retained sand detail in quiet shallows. Compare against the water-off view.
+  For canopy shade compare both half-scale frames with the native-scale view.
+  The pair check verifies the actual G-buffer sizes and lighting uniforms.
+  Confirm shade is visible in the frames. Review the sweep's dusk
+  fog planes at both audited yaws and its down35 clear detail scores.
+- Compare snow with particles off and with the rain control. Check that
+  flakes are visible. A direct weather pin overrides the simulated weather
+  in the live manifest and terrain receipt, as it does in the overlay.
+  In schema 1, `live_menu_preview` mirrors `live_menu_preview_preference`.
+  Neither key indicates a menu draw. Check dry frames for bright specks and
+  review the culling pair at indices 40, 60, 95 and 133. This full-day pan
+  exercises the edge case independently of the private recording's camera.
+  The pair check requires all 145 camera poses and ticks to match, checks
+  the saved preference alias and verifies opposite culling settings.
+- Recheck the high pair with
+  `python3 -B tools/rendering/acceptance/visual_defect_pairs.py soil "$OUT/high" "$OUT/high-no-aerial"`.
+  The central third and outer thirds of the lower half are screen regions.
+  They only approximate residency. The comparison requires identical depth,
+  soil ID, albedo and normal at each retained pixel, at least 64 matches and
+  a majority of covered soil in each region. It reports mean linear albedo,
+  adjacent normal differences, opacity and display RGB. Aerial haze is the
+  leading explanation when the outer region is hazier and brighter in all
+  channels and disabling aerial removes over half the summed absolute RGB
+  difference. Exit 1 calls for inspection of the residual. Exit 2 means the
+  comparison lacks valid evidence. Neither result justifies a palette change.
+
+For a shorter fixed-camera check and an additional fog pair, use the following runs.
 
 Use a fresh output directory on a native graphics host. The paired runs
 change only live terrain frustum culling for camera and shadow submissions.

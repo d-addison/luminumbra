@@ -504,17 +504,19 @@ class CacheRetentionTests(unittest.TestCase):
             self.assertIn(workflow.splitlines()[0].removeprefix("name: "), triggers)
 
     def test_compiler_cache_caps_match_each_lane(self):
-        for workflow, job, cap in (
-            ("ci", "linux", "400M"),
-            ("asan", "asan-shard", "1200M"),
-            ("ci", "diligent-rhi", "350M"),
-            ("windows-build", "windows-msvc", "4G"),
-            ("windows-build", "windows-ucrt64", "1200M"),
+        for workflow, job, build_cap, save_cap in (
+            ("ci", "linux", "500M", "400M"),
+            ("asan", "asan-shard", "1200M", "1200M"),
+            ("ci", "diligent-rhi", "500M", "350M"),
+            ("windows-build", "windows-msvc", "4G", None),
+            ("windows-build", "windows-ucrt64", "1200M", None),
         ):
             with self.subTest(workflow=workflow, job=job):
-                workflow = (ROOT / f".github/workflows/{workflow}.yml").read_text(encoding="utf-8")
-                body = workflow.split(f"  {job}:\n", 1)[1].split("    steps:\n", 1)[0]
-                self.assertEqual(body.split("CCACHE_MAXSIZE: ", 1)[1].splitlines()[0], cap)
+                text = (ROOT / f".github/workflows/{workflow}.yml").read_text(encoding="utf-8")
+                self.assertEqual(job_cache_cap(text, job), ccache_size_bytes(build_cap))
+                if save_cap:
+                    self.assertEqual(job_cache_cap(text, job, "Clean compiler cache before saving"),
+                                     ccache_size_bytes(save_cap))
 
     def test_compiler_caps_retire_old_generations_only_when_reserved_caches_fit_budget(self):
         # The five hosted lanes; daily Windows keeps its caches on the runner's disk.
@@ -627,15 +629,15 @@ class CacheRetentionTests(unittest.TestCase):
 # into its 60-minute limit (devel run 49911303286: 85 cleanups, 59% hits,
 # shard 1/3 and Diligent cancelled).
 #
-# FULL_BUILD_BYTES records an upper bound on the ccache size of one complete
-# cold build (ccache 4.9.1, GCC 13.3, CCACHE_COMPILERCHECK=content, release
-# preset, devel 2c2db18d67, measured 2026-12-16; see docs/development.md).
-# Linux: 111.3 MB after 915 of 1079 cacheable compilations; the 113 remaining
-# test compilations add about 15-20 MB, so 141 MB bounds the build. Diligent:
-# the Linux build plus 389 DiligentCore misses that cached 16.15 MB.
+# Release cache budget with ccache 4.9.1, GCC 13.3 and compiler_check=content.
+# The original estimates (2c2db18d67) allowed 141 MB for Linux and another
+# 16.2 MB for DiligentCore. They excluded 324 Jolt and RmlUi PCH calls.
+# These calls used 62,724 KiB after eviction on 18e2328468 with Jolt LTO off.
+# Round up to 70 MB for both PCHs and the 322 objects that consume them.
+PCH_BUILD_BYTES = 70_000_000
 FULL_BUILD_BYTES = {
-    ("ci", "linux"): 141_000_000,
-    ("ci", "diligent-rhi"): 157_200_000,
+    ("ci", "linux"): 141_000_000 + PCH_BUILD_BYTES,
+    ("ci", "diligent-rhi"): 157_200_000 + PCH_BUILD_BYTES,
 }
 # Restored generation + one full build of misses.
 NO_CLEANUP_FACTOR = 2
@@ -722,9 +724,15 @@ def _step_condition(step):
     return match.group(1) if match else None
 
 
-def job_cache_cap(text, job=None):
-    """Return the CCACHE_MAXSIZE a job (or the workflow env) sets, in bytes."""
-    scope = job_text(text, job).split("    steps:\n", 1)[0] if job else text.split("\njobs:\n", 1)[0]
+def job_cache_cap(text, job=None, step=None):
+    """Return CCACHE_MAXSIZE in bytes, giving a step's override precedence."""
+    scope = text.split("\njobs:\n", 1)[0]
+    if job:
+        body = job_text(text, job)
+        scope = body.split("    steps:\n", 1)[0]
+        if step:
+            block = step_named(body, step) or ""
+            scope = block.split("        run:", 1)[0] + "\n" + scope
     match = re.search(r"(?m)^\s*CCACHE_MAXSIZE: (\S+)$", scope)
     return ccache_size_bytes(match.group(1)) if match else None
 
@@ -755,9 +763,9 @@ def compiler_cache_budget_violations(sources):
         cap = job_cache_cap(sources[f".github/workflows/{workflow}.yml"], job)
         if cap is None or cap < NO_CLEANUP_FACTOR * full_build:
             problems.append(f"{workflow}/{job}: CCACHE_MAXSIZE {cap} is below {NO_CLEANUP_FACTOR} x "
-                            f"the measured {full_build}-byte full build")
+                            f"the {full_build}-byte full build budget")
     devel_cap = job_cache_cap(sources[".github/workflows/devel-compile.yml"], "compile")
-    linux_cap = job_cache_cap(ci, "linux")
+    linux_cap = job_cache_cap(ci, "linux", "Clean compiler cache before saving")
     if devel_cap is None or linux_cap is None or devel_cap < linux_cap:
         problems.append(f"devel-compile/compile: CCACHE_MAXSIZE {devel_cap} is below the "
                         f"{linux_cap}-byte Linux cache it restores")
@@ -853,8 +861,8 @@ class CompilerCacheBudgetPolicyTests(unittest.TestCase):
 
     def test_old_ci_workflow_fails_the_policy(self):
         # The workflow before this policy: non-draft pull requests saved their own
-        # Linux cache, saves kept entries the build never used and the Diligent
-        # cap was below two full builds.
+        # Linux cache, saves kept entries the build never used and neither
+        # lane had room for two full builds with cached PCHs.
         try:
             old = subprocess.run(["git", "-C", str(ROOT), "show", "2c2db18d67:.github/workflows/ci.yml"],
                                  capture_output=True, text=True, check=True).stdout
@@ -863,8 +871,10 @@ class CompilerCacheBudgetPolicyTests(unittest.TestCase):
         problems = compiler_cache_budget_violations(dict(self.sources, **{".github/workflows/ci.yml": old}))
         self.assertEqual(problems, [
             ".github/workflows/ci.yml: name: Save compiler cache: cache save is not gated to github.event_name == 'push'",
-            f"ci/diligent-rhi: CCACHE_MAXSIZE 250000000 is below 2 x the measured "
-            f"{FULL_BUILD_BYTES[('ci', 'diligent-rhi')]}-byte full build",
+            f"ci/diligent-rhi: CCACHE_MAXSIZE 250000000 is below 2 x the "
+            f"{FULL_BUILD_BYTES[('ci', 'diligent-rhi')]}-byte full build budget",
+            f"ci/linux: CCACHE_MAXSIZE 400000000 is below 2 x the "
+            f"{FULL_BUILD_BYTES[('ci', 'linux')]}-byte full build budget",
             "ci/linux: the build start is not recorded before the build",
             "ci/linux: entries a successful build did not use are not evicted before saving",
             "ci/linux: ccache cleanups during the build are not reported",
