@@ -1908,14 +1908,6 @@ private:
     // render-only snow ground cover (0 = byte-identical default).
     float m_snowCover = 0.0f;
     size_t m_terrain_texture_fallback_layers = 0;
-    // Resolution the terrain albedo/normal arrays are allocated at.: raised
-    // 256 -> 1024. The repo already ships full AmbientCG 2K CC0 PBR sets per material
-    // (Rock028/Ground048/Grass003/Ground087/Gravel040) but the runtime had been
-    // loading 256px.ltex plates that threw away the near-ground micro-detail the
-    // visual-fidelity  fidelity floor wants. The 1024.ltex are regenerated from the 2K Color/
-    // NormalGL PNGs (16x the texels). VRAM: 1024^2 x 5 layers x 4 B x 2 arrays = 42 MB
-    // (trivial on the 16 GB RTX 5070 Ti target).
-    static constexpr int kTerrainTextureResolution = 1024;
 
     // Emissive intensity LUT scale. The RGBA8 material LUT stores
     // emissive_intensity normalized by this ceiling; the lighting pass rescales.

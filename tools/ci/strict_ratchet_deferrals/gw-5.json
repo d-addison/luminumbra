@@ -1,0 +1,1 @@
+{"schema": 1, "selection": "b49fff384d8b350dbb4475bfe30e284131cc5b58c75e1585ecc7a3f719806902", "reason": "The terrain layer change edits the render pipeline and registers a new rendering test, so the selection fans out to 302 compiler-unit pairs. The pairs checked in the fast lane passed strict checks. The required GCC, clang and ASan builds compile every unit."}

@@ -1,1 +1,0 @@
-{"schema": 1, "selection": "28d6af58a72f5361208ccc4c5eea715aa064325b04c2c84802e91751d21d3221", "reason": "The footstep change edits the shared frame audio state header, so the selection fans out to 300 compiler-unit pairs. The pairs checked in the fast lane passed strict checks. The required GCC, clang and ASan builds compile every unit."}
