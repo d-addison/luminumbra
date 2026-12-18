@@ -1,6 +1,7 @@
 #include "RigCompanion.h"
 
 #include "../authoring/PrefabDigest.h"
+#include "RigRootPaths.h"
 
 #include <nlohmann/json.hpp>
 
@@ -1509,9 +1510,18 @@ RigShape AuthoredShape(const Json& j, const Lookup& lookup, bool hurt) {
     return s;
 }
 
+std::vector<RootPathSourceEntry> RootDefinitions(const Json& paths, const RigGeometry& rig) {
+    std::vector<RootPathSourceEntry> entries;
+    RootPathError error;
+    if (!DecodeRootPaths(paths, rig.actionPaths, entries, error))
+        Refuse(error.rule.c_str(), error.message);
+    return entries;
+}
+
 RigCompanion CompileImpl(std::string_view authoredJson,
                          const std::vector<std::string>& jointPaths,
-                         const std::vector<Lms2Joint>& joints) {
+                         const std::vector<Lms2Joint>& joints,
+                         std::vector<RootPathSourceEntry>& roots) {
     const Json doc = ParseStrict(authoredJson, "rig.json");
     Keys(doc,
          {"action_paths",
@@ -1524,6 +1534,7 @@ RigCompanion CompileImpl(std::string_view authoredJson,
           "hurt",
           "plan",
           "roles",
+          "root_paths",
           "schema",
           "sockets",
           "stances",
@@ -1774,6 +1785,8 @@ RigCompanion CompileImpl(std::string_view authoredJson,
     }
 
     Finalize(g);
+    if (doc.contains("root_paths"))
+        roots = RootDefinitions(doc["root_paths"], g);
 
     // Visual: masks and detail levels.
     if (doc.contains("visual")) {
@@ -1948,9 +1961,13 @@ bool CompileRigCompanion(std::string_view authoredJson,
                          const std::vector<std::string>& jointPaths,
                          const std::vector<Lms2Joint>& joints,
                          RigCompanion& out,
-                         RigError& error) {
+                         RigError& error,
+                         std::vector<RootPathSourceEntry>* rootPaths) {
     try {
-        out = CompileImpl(authoredJson, jointPaths, joints);
+        std::vector<RootPathSourceEntry> roots;
+        out = CompileImpl(authoredJson, jointPaths, joints, roots);
+        if (rootPaths)
+            *rootPaths = std::move(roots);
         return true;
     } catch (const Refusal& r) {
         error = {r.rule, r.message};
@@ -2039,13 +2056,27 @@ std::string BuildRigManifest(const RigGenerationFile& mesh,
                              const RigGenerationFile& companionFile,
                              const RigCompanion& companion,
                              std::string_view sourceSha256,
-                             std::string_view rigSourceSha256) {
+                             std::string_view rigSourceSha256,
+                             const std::vector<RigRootFile>& rootPaths) {
     auto sorted = clips;
     std::sort(
         sorted.begin(), sorted.end(), [](const auto& a, const auto& b) { return a.file < b.file; });
     Json clipList = Json::array();
     for (const auto& c : sorted)
         clipList.push_back(EncodeFile(c));
+    Json roots = Json::array();
+    for (const auto& [source, file] : rootPaths) {
+        Json knots = Json::array();
+        for (const auto& [tick, at] : source.knots)
+            knots.push_back({tick, at.x, at.y, at.z, at.yaw});
+        Json definition{
+            {"action_path", source.actionPath}, {"loop", source.loop}, {"knots", knots}};
+        if (!source.clip.empty())
+            definition["clip"] = source.clip;
+        Json entry = EncodeFile(file);
+        entry["definition"] = std::move(definition);
+        roots.push_back(std::move(entry));
+    }
     Json companionJson = EncodeFile(companionFile);
     companionJson["authority_sha256"] = companion.authoritySha256;
     companionJson["visual_sha256"] = companion.visualSha256;
@@ -2053,9 +2084,10 @@ std::string BuildRigManifest(const RigGenerationFile& mesh,
                 {"companion", companionJson},
                 {"mesh", EncodeFile(mesh)},
                 {"rig_source_sha256", std::string(rigSourceSha256)},
-                {"schema", "luminumbra.body_rig.manifest.v1"},
+                {"root_paths", roots},
+                {"schema", kRigManifestSchema},
                 {"source_sha256", std::string(sourceSha256)},
-                {"version", 1}}
+                {"version", kRigManifestVersion}}
         .dump();
 }
 
@@ -2072,11 +2104,16 @@ bool VerifyRigGeneration(const std::filesystem::path& manifestPath,
         std::string text(static_cast<size_t>(size), '\0');
         in.read(text.data(), static_cast<std::streamsize>(size));
         const Json doc = ParseStrict(text, "manifest.json");
+        Require(Str(Get(doc, "schema"), "schema") == kRigManifestSchema &&
+                    Int(Get(doc, "version"), "version", 0, 1000) == kRigManifestVersion,
+                "manifest.schema",
+                "unsupported manifest schema");
         Keys(doc,
              {"clips",
               "companion",
               "mesh",
               "rig_source_sha256",
+              "root_paths",
               "schema",
               "source_sha256",
               "version"},
@@ -2084,14 +2121,11 @@ bool VerifyRigGeneration(const std::filesystem::path& manifestPath,
               "companion",
               "mesh",
               "rig_source_sha256",
+              "root_paths",
               "schema",
               "source_sha256",
               "version"},
              "manifest");
-        Require(Str(Get(doc, "schema"), "schema") == "luminumbra.body_rig.manifest.v1" &&
-                    Int(Get(doc, "version"), "version", 0, 1000) == 1,
-                "manifest.schema",
-                "unsupported manifest schema");
         Require(IsHexDigest(Str(Get(doc, "source_sha256"), "source digest")) &&
                     IsHexDigest(Str(Get(doc, "rig_source_sha256"), "rig source digest")),
                 "manifest.digest",
@@ -2109,6 +2143,16 @@ bool VerifyRigGeneration(const std::filesystem::path& manifestPath,
         }
         Require(
             names.size() == clips.size() + 2, "manifest.path", "a manifest file is listed twice");
+        Json definitions = Json::array();
+        std::vector<RigGenerationFile> roots;
+        for (auto entry : Arr(Get(doc, "root_paths"), "root paths", kMaxRootPaths)) {
+            definitions.push_back(Get(entry, "definition"));
+            entry.erase("definition");
+            roots.push_back(DecodeFile(entry, false));
+            Require(names.insert(roots.back().file).second,
+                    "manifest.path",
+                    "a root path file is listed twice");
+        }
         RigGeneration generation;
         // Everything above is a parse step. Everything below checks the files a complete
         // generation must hold, so a late failure never looks like a parse failure.
@@ -2134,6 +2178,37 @@ bool VerifyRigGeneration(const std::filesystem::path& manifestPath,
                 "generation.digest",
                 "the manifest digests differ from the companion");
         VerifyImpl(generation.companion, generation.mesh);
+        const auto sources = RootDefinitions(definitions, *generation.companion.geometry);
+        const auto stem = std::filesystem::path(meshFile.file).stem().string();
+        for (size_t i = 0; i < sources.size(); ++i) {
+            const auto& source = sources[i];
+            const auto& file = roots[i];
+            Require(file.file == stem + ".root_path_" + std::to_string(source.actionPath) + ".json",
+                    "manifest.path",
+                    "root path file does not match its action");
+            RootPathError pathError;
+            BakedRootPath baked;
+            RootPath expected;
+            if (!ReadBakedRootPath(ReadFileChecked(dir, file), baked, pathError) ||
+                !RootPathFromKnots(
+                    source.actionPath, source.loop, source.knots, expected, pathError))
+                Refuse(pathError.rule.c_str(), pathError.message);
+            Require(baked.path == expected && baked.clip == source.clip &&
+                        baked.authoritySha256 == generation.companion.authoritySha256,
+                    "root.baked",
+                    "baked root path differs from the rig manifest");
+            if (!source.clip.empty()) {
+                const auto name = stem + "." + source.clip + ".lanim";
+                Require(std::any_of(clips.begin(),
+                                    clips.end(),
+                                    [&](const auto& clip) {
+                                        return clip.file == name && clip.sha256 == baked.clipSha256;
+                                    }),
+                        "root.baked",
+                        "root path does not bind its stripped clip");
+            }
+            generation.rootPaths.push_back(std::move(baked));
+        }
         out = std::move(generation);
         return true;
     } catch (const Refusal& r) {
