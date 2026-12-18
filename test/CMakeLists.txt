@@ -2283,6 +2283,7 @@ add_executable(world_open_refusal_test
     ../src/luminumbra_client/ui/core/UIHotReload.cpp
     common/SimBudgetWorldParity_test.cpp
     common/EffectivePresetIdentity_test.cpp
+    common/ExtractionCompatibility_test.cpp
     common/ReplayModeAdmission_test.cpp
     common/BenchArtifactMode_test.cpp
     common/SurfaceWorkBudget_test.cpp
@@ -2784,6 +2785,11 @@ target_link_libraries(prop_foundations_test PRIVATE gtest_main luminumbra_common
 luminumbra_configure_first_party_target(prop_foundations_test)
 luminumbra_pin_fp_determinism(prop_foundations_test)
 
+add_executable(sdk_services_test sdk/Services_test.cpp)
+target_link_libraries(sdk_services_test PRIVATE gtest_main Luminumbra::SimulationClock Luminumbra::Fields)
+luminumbra_configure_first_party_target(sdk_services_test)
+luminumbra_pin_fp_determinism(sdk_services_test)
+
 add_executable(authority_contributor_test common/AuthorityContributor_test.cpp)
 target_include_directories(authority_contributor_test PRIVATE ../src)
 target_link_libraries(authority_contributor_test PRIVATE gtest_main luminumbra_common)
@@ -2959,7 +2965,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     add_library(installed_sdk_hosts_compile OBJECT EXCLUDE_FROM_ALL
         sdk/runtime_hosts/headless.cpp sdk/runtime_hosts/graphical.cpp)
     target_link_libraries(installed_sdk_hosts_compile PRIVATE
-        Luminumbra::Runtime Luminumbra::SimulationClock Luminumbra::Commands)
+        Luminumbra::Runtime Luminumbra::SimulationClock Luminumbra::Commands Luminumbra::Fields)
     luminumbra_configure_first_party_target(installed_sdk_hosts_compile)
 endif()
 add_test(NAME DiagnosticCapturePython COMMAND "${Python3_EXECUTABLE}" -I -B
@@ -3103,6 +3109,7 @@ set(LUMINUMBRA_GTEST_TARGETS
     mod_dependency_solver_test
     native_plugin_loader_test
     authority_contributor_test
+    sdk_services_test
     prop_foundations_test
     upload_budget_test
     jolt_startup_test
