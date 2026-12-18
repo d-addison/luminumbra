@@ -39,11 +39,11 @@
 #define STB_IMAGE_RESIZE_IMPLEMENTATION
 #include "stb_image_resize2.h"
 
+#include "kit/KitFinish.h"
+#include "kit/MorphImport.h"
 #include "luminumbra_common/animation/BodyRootPath.h"
 #include "luminumbra_common/animation/RigCompanion.h"
 #include "luminumbra_common/animation/SkinnedMeshFormat.h"
-
-bool process_morph_gltf_checked(const std::string& input_path, const std::string& output_path);
 
 struct Vertex {
     float pos[3];
@@ -166,10 +166,6 @@ bool FiniteAffine(const ImportMatrix& matrix) {
 bool ValidateStaticLocal(const ImportMatrix& local, size_t index);
 
 bool CollectStaticInstances(const cgltf_data* data, std::vector<StaticInstance>& instances) {
-    for (size_t i = 0; i < data->extensions_required_count; ++i) {
-        if (std::strcmp(data->extensions_required[i], "KHR_texture_transform") != 0)
-            return ImportError("extension.unsupported", data->extensions_required[i]);
-    }
     if (data->animations_count != 0)
         return ImportError("static.animation",
                            "Bake a selected static pose before mesh conversion.");
@@ -1185,9 +1181,6 @@ bool ReadInfluences(const std::vector<InfluenceSet>& sets,
 bool process_skinned_gltf(cgltf_data* data,
                           const std::string& input_path,
                           const std::string& output_path) {
-    for (size_t i = 0; i < data->extensions_required_count; ++i)
-        if (std::strcmp(data->extensions_required[i], "KHR_texture_transform") != 0)
-            return ImportError("extension.unsupported", data->extensions_required[i]);
     std::vector<const cgltf_node*> selected;
     if (!SelectedSceneNodes(data, selected))
         return false;
@@ -1785,7 +1778,7 @@ static size_t g_max_tris = 0;
 // NOLINTNEXTLINE(cppcoreguidelines-avoid-non-const-global-variables)
 static int g_only_primitive = -1;
 
-bool process_gltf_checked(const std::string& input_path, const std::string& output_path) {
+static bool ProcessMesh(const std::string& input_path, const std::string& output_path, bool kit) {
     cgltf_options options = {};
     cgltf_data* data = nullptr;
     if (cgltf_parse_file(&options, input_path.c_str(), &data) != cgltf_result_success) {
@@ -1793,6 +1786,11 @@ bool process_gltf_checked(const std::string& input_path, const std::string& outp
         return false;
     }
 
+    if (kit && (data->file_type != cgltf_file_type_glb || data->buffers_count != 1 ||
+                data->buffers[0].uri)) {
+        cgltf_free(data);
+        return ImportError("kit.buffer", "Kit parts require one embedded GLB buffer.");
+    }
     if (cgltf_load_buffers(&options, data, input_path.c_str()) != cgltf_result_success) {
         cgltf_free(data);
         return ImportError("mesh.buffer", "Could not load glTF buffers for: " + input_path);
@@ -1807,6 +1805,21 @@ bool process_gltf_checked(const std::string& input_path, const std::string& outp
         std::cerr << "Error: Invalid glTF data: " << input_path << std::endl;
         cgltf_free(data);
         return false;
+    }
+
+    if (kit) {
+        if (!Luminumbra::Kit::ValidateKitMaterials(*data)) {
+            cgltf_free(data);
+            return false;
+        }
+    } else {
+        for (size_t i = 0; i < data->extensions_required_count; ++i) {
+            if (std::strcmp(data->extensions_required[i], "KHR_texture_transform") != 0) {
+                ImportError("extension.unsupported", data->extensions_required[i]);
+                cgltf_free(data);
+                return false;
+            }
+        }
     }
 
     // Skinned assets take the LMS2 path; unskinned input continues through the
@@ -2001,6 +2014,10 @@ bool process_gltf_checked(const std::string& input_path, const std::string& outp
     return static_cast<bool>(outFile);
 }
 
+bool process_gltf_checked(const std::string& input_path, const std::string& output_path) {
+    return ProcessMesh(input_path, output_path, false);
+}
+
 void process_gltf(const std::string& input_path, const std::string& output_path) {
     (void)process_gltf_checked(input_path, output_path);
 }
@@ -2013,6 +2030,7 @@ int main(int argc, char* argv[]) {
                      "<output.lmesh|output.ltex|output.lmorph> "
                      "[target_size] [--preview-png] [--max-tris N]"
                   << std::endl;
+        std::cerr << "  --kit: enforce kit GLB material rules for mesh or morph output\n";
         std::cerr << "  --max-tris N: for.lmesh output, simplify toward N triangles, bounded by "
                      "topology and error (LOD0)"
                   << std::endl;
@@ -2050,12 +2068,16 @@ int main(int argc, char* argv[]) {
     };
 
     if (ends_with(output_path, ".lmorph")) {
-        if (argc != 3) {
+        const bool kit = argc == 4 && std::string(argv[3]) == "--kit";
+        if (argc != 3 && !kit) {
             std::cerr
                 << "Error: The static morph profile accepts no LOD/texture/primitive switches\n";
             return 1;
         }
-        return process_morph_gltf_checked(argv[1], output_path) ? 0 : 1;
+        return process_morph_gltf_checked(
+                   argv[1], output_path, kit ? Luminumbra::Kit::ValidateKitMaterials : nullptr)
+                   ? 0
+                   : 1;
     }
 
     if (ends_with(output_path, ".ltex")) {
@@ -2127,6 +2149,7 @@ int main(int argc, char* argv[]) {
     // budgets. The renderer (Luminumbra::Rendering::LodMeshPath / SelectTreeLod)
     // picks these by camera distance; missing variants fall back to LOD0. This is
     // a render-only optimization and does not change the LOD0 output.
+    bool kit = false;
     bool emit_lods = false;
     for (int a = 3; a < argc; ++a) {
         const std::string arg = argv[a];
@@ -2144,6 +2167,8 @@ int main(int argc, char* argv[]) {
                 std::cerr << "Error: --primitive needs an integer" << std::endl;
                 return 1;
             }
+        } else if (arg == "--kit") {
+            kit = true;
         } else if (arg == "--emit-lods") {
             emit_lods = true;
         } else {
@@ -2152,7 +2177,7 @@ int main(int argc, char* argv[]) {
         }
     }
     g_max_tris = max_tris;
-    if (!process_gltf_checked(argv[1], output_path))
+    if (!ProcessMesh(argv[1], output_path, kit))
         return 1;
 
     if (emit_lods) {
@@ -2175,7 +2200,7 @@ int main(int argc, char* argv[]) {
             const std::string lod_path = stem + ".lod" + std::to_string(lod) + kExt;
             std::cout << "Emitting LOD" << lod << " (target " << g_max_tris << " tris) -> '"
                       << lod_path << "'" << std::endl;
-            if (!process_gltf_checked(argv[1], lod_path))
+            if (!ProcessMesh(argv[1], lod_path, kit))
                 return 1;
         }
     }

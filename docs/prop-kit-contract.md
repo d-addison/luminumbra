@@ -76,11 +76,66 @@ loader and its refusal messages; a parity test keeps them aligned.
 
 ## GLB profiles {#prop-kit-glb-profiles}
 
-`tools/blender/validate_glb.py --profile ordinary|kit|morph` selects the rule set.
-`ordinary` is the asset processor's mesh profile and is unchanged. `kit` adds the
-material rules below. `morph` is `kit` plus the morph subset. Every profile still
-refuses all glTF extensions, so `KHR_materials_transmission` and
-`KHR_materials_emissive_strength` stay refused.
+Use `python3 -B tools/blender/validate_glb.py --profile kit part.glb` before
+`asset_processor part.glb part.lmesh --kit`. For a morph part use `--profile morph`
+and a `.lmorph` output with `--kit`. The parts library selects kit validation and
+conversion for each GLB. For ordinary meshes omit both switches.
+
+All profiles require the exact `TEXCOORD_n` named by `baseColorTexture.texCoord`,
+defaulting to `TEXCOORD_0` even without a base colour texture. Bake static poses
+and remove all animation clips from static parts. Skinned parts can carry clips.
+
+### Interim finish limits {#prop-kit-finish}
+
+Declare each surface class in the part's GLB at
+`materials[i].extras.luminumbra_material_class` on every LOD. A part may combine
+classes. For example, a painted hinge can use the following material.
+
+```json
+{
+  "name": "hinge",
+  "extras": {"luminumbra_material_class": "painted_worn_metal"},
+  "pbrMetallicRoughness": {
+    "baseColorFactor": [0.45, 0.45, 0.45, 1],
+    "metallicFactor": 1,
+    "roughnessFactor": 0.6
+  }
+}
+```
+
+A missing class means `matte_dielectric` for wood, stone, plaster, earth, cloth,
+foliage, bone, leather and other non-glass surfaces. A glass name still selects
+`glass`. An explicit glass class needs a matching glass name. Unknown classes or
+one failing material refuse the whole part. Emission is an additional property
+of the chosen surface and keeps the emission checks below. The physical
+`material_id` and kit manifest are unchanged.
+
+| Class | Metallic | Effective roughness | Linear base luminance | Finish extensions |
+| --- | --- | --- | --- | --- |
+| `matte_dielectric` | Set `metallicFactor` to 0. Texture blue p99 at most 0.05 | Median at least 0.65 and p5 at least 0.50 | 0.03 through 0.80 | No clearcoat or sheen. If present, `KHR_materials_specular.specularFactor` at most 0.5 |
+| `painted_worn_metal` | At most 1 | Median at least 0.45 and p5 at least 0.30 | At least 0.35 wherever effective metallic exceeds 0.5 | No clearcoat |
+| `glass` | Glass rules below | Exempt | Exempt | Exempt from matte limits |
+
+Use explicit factors. glTF defaults metallic and roughness to 1 and base colour
+to white. For textures, multiply the factors by the green (roughness) and blue
+(metallic) channels of `metallicRoughnessTexture`. The dielectric blue-channel
+limit checks the texture itself. Decode base colour from sRGB before multiplying
+by the linear RGB factors and taking luminance with weights 0.2126, 0.7152 and
+0.0722. Without a texture use the factors directly.
+
+Embed non-interlaced 8-bit RGB or RGBA PNGs in buffer views for these two maps
+(up to 16,777,216 pixels each). Use the named UV set for each map. Each texel
+covered by the material's indexed UV triangles counts once after sampler wrapping.
+Unused atlas regions do not count. Percentiles use nearest rank and an even
+median averages the middle two samples. Keep coverage within 67,108,864 texel
+visits per material, including repeated triangles and colour checks.
+
+Only the kit and morph profiles admit the material extensions
+`KHR_materials_specular`, `KHR_materials_sheen` and `KHR_materials_clearcoat`
+where the table allows them. Other extensions, including transmission and
+emissive strength, remain outside these profiles. Keep `tools/blender/kit_finish.py`
+and `tools/blender/kit_finish.json` beside the validator for kit checks. The
+processor embeds the same JSON limits at build time.
 
 ### Glass
 
