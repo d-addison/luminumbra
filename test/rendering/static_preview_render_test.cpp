@@ -1,3 +1,5 @@
+#include "AtlasGlowFixture.h"
+#include "RouteReadability.h"
 #include "core/Environment.h"
 #include "rendering/GBufferTargets.h"
 #include "rendering/RenderResourceRegistry.h"
@@ -465,6 +467,30 @@ TEST_F(StaticPreviewRender, AuthoredRgbEmissionAndMaterialOcclusionReachProducti
     const auto glow = renderer->Render(View(), changed);
     EXPECT_GT(Sum(glow, 0), Sum(dark, 0));
     EXPECT_EQ(glow.depth32f, dark.depth32f);
+    Luminumbra::TestSupport::GlowFixture fixture;
+    double previous = -1;
+    for (int intensity : {0, 1, 3, 8}) {
+        fixture.profile["intensity"] = intensity;
+        const auto profile = fixture.admit();
+        double near_total = 0;
+        for (std::size_t lod : {0u, 1u}) {
+            auto bound = std::make_shared<StaticMaterial>(profile.material(lod, 0));
+            const auto frame = renderer->Render(View(), Scene(bound));
+            const auto count = Coverage(frame);
+            ASSERT_GT(count, 1000u);
+            std::vector<float> hdr(frame.coverage8.size());
+            glReadBuffer(GL_COLOR_ATTACHMENT5);
+            glReadPixels(0, 0, 160, 120, GL_RED, GL_FLOAT, hdr.data());
+            const auto total = std::accumulate(hdr.begin(), hdr.end(), 0.);
+            if (lod == 0) {
+                EXPECT_GT(total, previous);
+                EXPECT_NEAR(total / static_cast<double>(count), .1 * intensity, .001);
+                previous = near_total = total;
+            } else {
+                EXPECT_NEAR(total, near_total, .1 * near_total);
+            }
+        }
+    }
     auto ao = Material();
     ao->textures[3].texture = Texture("ao", {0, 0, 0, 255});
     changed = std::make_shared<StaticDrawSnapshot>(*scene);
@@ -594,5 +620,82 @@ TEST_F(StaticPreviewRender, TerrainSnowPreservesAuthoredMaterialButStillAffectsL
     const auto legacy_snow = render();
     context.snow_cover = 0;
     EXPECT_NE(render(), legacy_snow);
+
+    // The authored buffer stores linear radiance and 1 + the field response.
+    // A uniform field must only brighten the explicitly responsive surface.
+    context.sun.color = glm::vec3(0);
+    context.sky_ambient_color = glm::vec3(.08f);
+    context.aether_world_origin = {-8, -8};
+    context.aether_cell_size = 16;
+    context.aether_extent = 1;
+    GLuint field = 0;
+    glCreateTextures(GL_TEXTURE_2D, 1, &field);
+    glTextureStorage2D(field, 1, GL_R32F, 1, 1);
+    const float energy = 1;
+    glClearTexImage(field, 0, GL_RED, GL_FLOAT, &energy);
+    context.aether_field = adopt_texture(field);
+    const auto field_pair = [&](float response, float radiance) {
+        const GLfloat glow[]{radiance, 0, 0, 1 + response};
+        glClearTexImage(gbuffer.authored_texture, 0, GL_RGBA, GL_FLOAT, glow);
+        context.aether_active = false;
+        auto off = render();
+        context.aether_active = true;
+        return std::pair{off, render()};
+    };
+    const auto soil = field_pair(0, 0);
+    EXPECT_EQ(soil.first, soil.second);
+    auto prior = soil;
+    for (const auto level : {.03f, .09f, .24f}) {
+        const auto current = field_pair(1, level);
+        EXPECT_GT(current.first[0], prior.first[0]);
+        EXPECT_GT(current.second[0], prior.second[0]);
+        prior = current;
+    }
+    const auto unresponsive = field_pair(0, .09f);
+    EXPECT_EQ(unresponsive.first, unresponsive.second);
+    const auto crystal = field_pair(1, .09f);
+    EXPECT_GT(crystal.second[0], crystal.first[0]) << "authored field response";
+    // Controller-facing step risers and adjacent flat ground patches under
+    // night sky and a roofed local lantern. Mark a full row on each side.
+    using namespace Luminumbra::TestSupport;
+    glClearTexImage(gbuffer.authored_texture, 0, GL_RGBA, GL_FLOAT, authored);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, gbuffer.fbo_id);
+    glEnable(GL_SCISSOR_TEST);
+    glScissor(0, 0, width, height / 2);
+    const GLfloat riser[]{.5f, .5f, 0, 0};
+    glClearBufferfv(GL_COLOR, 1, riser);
+    glDisable(GL_SCISSOR_TEST);
+    const std::vector<PointLight> lights{{{0, 2, -2.85f}, 6, {.7f, .9f, 1.f}, 5}};
+    context.point_lights = &lights;
+    for (bool cave : {false, true}) {
+        context.sky_ambient_color = glm::vec3(cave ? .01f : .12f);
+        const auto route = [&](float reflectance) {
+            const GLfloat stone[]{reflectance, reflectance, reflectance, .8f};
+            glClearTexImage(gbuffer.albedo_texture, 0, GL_RGBA, GL_FLOAT, stone);
+            render();
+            std::array<RoutePixel, width> top{}, edge{};
+            glReadPixels(0, height / 2 + 1, width, 1, GL_RGBA, GL_UNSIGNED_BYTE, top.data());
+            glReadPixels(0, height / 2 - 1, width, 1, GL_RGBA, GL_UNSIGNED_BYTE, edge.data());
+            std::vector<StepPair> pairs;
+            for (std::size_t x = 0; x < width; ++x)
+                pairs.push_back({edge[x], top[x]});
+            return pairs;
+        };
+        const auto pairs = route(.2f);
+        EXPECT_TRUE(Readable(pairs))
+            << cave << " " << int(pairs[0].step[0]) << " " << int(pairs[0].ground[0]);
+        auto clipped = pairs;
+        for (std::size_t i = 0; i < 4; ++i)
+            clipped[i].ground = {255, 255, 255, 255};
+        EXPECT_FALSE(Readable(clipped));
+        auto washed = pairs;
+        for (auto& pair : washed)
+            pair.step = pair.ground;
+        EXPECT_FALSE(Readable(washed));
+        for (auto& pair : washed)
+            pair = {{0, 0, 0, 255}, {0, 0, 0, 255}};
+        EXPECT_FALSE(Readable(washed));
+    }
+    glDeleteTextures(1, &field);
 }
 } // namespace
