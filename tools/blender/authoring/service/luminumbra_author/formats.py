@@ -3,6 +3,7 @@ import math
 import struct
 
 from .contracts import parse_json, require
+from . import kit_finish_glass as glass
 
 
 def select_glb_scene(document, scenes):
@@ -40,7 +41,13 @@ def validate_glb(data):
         for item in items:
             require("uri" not in item, "glb.external", "Embed all buffer/image data in the GLB.")
     required = document.get("extensionsRequired", [])
-    require(isinstance(required, list) and all(x == "KHR_texture_transform" for x in required),
+    supported = {"KHR_texture_transform"}
+    materials = document.get("materials")
+    if isinstance(materials, list):
+        for source in materials:
+            if isinstance(source, dict) and glass.candidate(source):
+                supported.update(source["extensions"].keys() & glass.FIELDS.keys())
+    require(isinstance(required, list) and all(isinstance(x, str) and x in supported for x in required),
             "glb.extension", "Required extension is unavailable in the geometry profile.")
     # Extras carry correlation IDs only. Required engine metadata belongs in the
     # validated sidecar; never execute unknown namespaced payloads in GLB extras.
@@ -114,7 +121,9 @@ def mesh_info(data):
     require(sphere[3] >= 0 and vertices > 0 and indices > 0 and indices % 3 == 0,
             "output.mesh", "Invalid mesh counts or bounding sphere.")
     material = magic == b"LMS3"
-    reader.extent(vertices * (40 if skinned else 32) + indices * 4 + joints * 112 + (40 if material else 0))
+    size = vertices * (40 if skinned else 32) + indices * 4 + joints * 112 + (40 if material else 0)
+    optical = material and len(data) - reader.at == size + 56
+    reader.extent(size + (56 if optical else 0))
     for _ in range(vertices):
         finite(reader.take("8f"))
         if skinned:
@@ -127,6 +136,12 @@ def mesh_info(data):
         mode, *factors, intensity = reader.take("I9f")
         require(mode <= 2 and all(0 <= x <= 1 for x in factors) and 0 <= intensity <= 8,
                 "output.material", "Invalid compiled alpha mode, factors or emission intensity.")
+        if optical:
+            tag, transmission, ior, thickness, distance, *rest = reader.take("4s8f5I")
+            require(tag == b"GLS1" and mode == 2 and factors[3] > 0 and 0 < transmission <= 1
+                    and 1 <= ior <= 2.5 and 0 <= thickness <= 2
+                    and (distance == 0 or .001 <= distance <= 1000) and all(0 <= v <= 1 for v in rest[:4]),
+                    "output.glass", "Invalid compiled glass optics.")
     names = set()
     for index in range(joints):
         name, parent = reader.take("Ii")

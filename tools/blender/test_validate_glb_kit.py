@@ -122,7 +122,53 @@ class GlassTests(unittest.TestCase):
     def test_unknown_alpha_mode_is_refused(self) -> None:
         self.check({"name": "x", "alphaMode": "TRANSLUCENT"}, {"material.alpha_mode"})
 
-    def test_transmission_stays_refused_as_an_extension(self) -> None:
+    def test_refractive_kit_glass_and_bounds(self) -> None:
+        glass = {**GLASS, "extras": {"luminumbra_material_class": "glass"},
+                 "pbrMetallicRoughness": {"metallicFactor": 0, "roughnessFactor": .25},
+                 "extensions": {
+                     "KHR_materials_transmission": {"transmissionFactor": .95},
+                     "KHR_materials_volume": {"thicknessFactor": .4, "thicknessTexture": {"index": 0},
+                                              "attenuationColor": [0, .6, 1], "attenuationDistance": 1},
+                     "KHR_materials_ior": {"ior": 1.5}}}
+        document, binary = with_material(glass, textures=[{}], extensionsUsed=list(glass["extensions"]),
+                                         extensionsRequired=["KHR_materials_volume"])
+        self.assertEqual(rules(document, binary, "kit"), set())
+        self.assertIn("extension.unsupported", rules(document, binary, "ordinary"))
+        for extension, field, values in (
+            ("ior", "ior", [0, .99, 2.501, True, "1.5"]),
+            ("volume", "thicknessFactor", [-.01, 2.01, False]),
+            ("volume", "thicknessTexture", [{"index": 1}, {"index": False}, {"index": 0, "texCoord": 2}]),
+            ("volume", "attenuationColor", [[1, 2, 1], [1, -.2, 1], [1, 1], [1, True, 1]]),
+            ("volume", "attenuationDistance", [0, .0001, 1001, float("nan")]),
+            ("transmission", "transmissionFactor", [0, 1.1, True]),
+        ):
+            for value in values:
+                with self.subTest(field=field, value=value):
+                    bad = copy.deepcopy(document)
+                    bad["materials"][0]["extensions"]["KHR_materials_" + extension][field] = value
+                    self.assertIn("material.glass_volume", rules(bad, binary, "kit"))
+        for target, name in (("nodes", "KHR_materials_ior"), ("materials", "KHR_materials_dispersion")):
+            bad = copy.deepcopy(document)
+            bad[target][0].setdefault("extensions", {})[name] = {}
+            self.assertIn("extension.unsupported", rules(bad, binary, "kit"))
+        glass["name"] = "metal"
+        self.assertIn("extension.unsupported", rules(document, binary, "kit"))
+
+    def test_glass_finish_variants_are_admissible(self) -> None:
+        data = json.loads((HERE / "kit_finish.glass.json").read_text(encoding="utf-8"))
+        self.assertEqual(set(data["variants"]), {"clear", "tinted", "smoked", "frosted", "stained"})
+        for name, variant in data["variants"].items():
+            with self.subTest(variant=name):
+                pbr = {"metallicFactor": 0, "roughnessFactor": variant.pop("roughnessFactor")}
+                if "baseColorTexture" in variant:
+                    pbr["baseColorTexture"] = variant.pop("baseColorTexture")
+                extensions = {"KHR_materials_transmission": {"transmissionFactor": 1},
+                              "KHR_materials_volume": {"thicknessFactor": .1, **variant}}
+                material = {**GLASS, "pbrMetallicRoughness": pbr, "extensions": extensions,
+                            "extras": {"luminumbra_material_class": data["class"]}}
+                self.assertEqual(rules(*with_material(material, textures=[{}]), "kit"), set())
+
+    def test_transmission_on_opaque_glass_stays_refused(self) -> None:
         document, binary = with_material({
             **GLASS, "alphaMode": "OPAQUE",
             "extensions": {"KHR_materials_transmission": {"transmissionFactor": 0.9}}})
@@ -289,6 +335,13 @@ class MorphTests(unittest.TestCase):
     def test_extensions_stay_refused_in_the_morph_profile(self) -> None:
         document, binary = with_targets(1)
         document["extensionsUsed"] = ["KHR_mesh_quantization"]
+        self.assertIn("extension.unsupported", rules(document, binary, "morph"))
+        del document["extensionsUsed"]
+        material = {**GLASS, "extras": {"luminumbra_material_class": "glass"}}
+        document["materials"] = [material]
+        document["meshes"][0]["primitives"][0]["material"] = 0
+        self.assertIn("material.extras_unknown", rules(document, binary, "morph"))
+        material["extensions"] = {"KHR_materials_transmission": {"transmissionFactor": 1}}
         self.assertIn("extension.unsupported", rules(document, binary, "morph"))
 
     def test_the_morph_profile_also_applies_the_kit_material_rules(self) -> None:

@@ -5,6 +5,7 @@ import hashlib
 
 from .contracts import ID, MAX_DOCUMENT, MAX_OUTPUT, MAX_SNAPSHOT, PREFAB_PROFILE, canonical, digest, require
 from .formats import validate_glb
+from . import kit_finish_glass as glass
 
 PROFILE = PREFAB_PROFILE
 SCHEMA = "luminumbra.asset.prefab.v1"
@@ -124,6 +125,22 @@ class PrefabPlan:
         self.binary = self.binary[:buffers[0]["byteLength"]]
         require(not document.get("skins") and not document.get("animations"),
                 "prefab.static", "Use the character profile for skins or animation.")
+        self.optics = {}
+        materials = document.get("materials", [])
+        textures = document.get("textures", [])
+        require(isinstance(materials, list) and isinstance(textures, list),
+                "prefab.material", "Expected material and texture arrays.")
+        allowed = {"KHR_texture_transform"}
+        for source in materials:
+            if isinstance(source, dict) and glass.candidate(source):
+                try:
+                    self.optics[id(source)] = glass.decode(source, len(textures))
+                except ValueError as error:
+                    require(False, "prefab.glass", str(error))
+                allowed.update(source["extensions"])
+        used = document.get("extensionsUsed", [])
+        require(isinstance(used, list) and all(isinstance(name, str) and name in allowed for name in used),
+                "prefab.extension", "Unsupported prefab extension.")
         pending = [document]
         while pending:
             value = pending.pop()
@@ -131,9 +148,10 @@ class PrefabPlan:
                 pending.extend(value)
             elif isinstance(value, dict):
                 extensions = value.get("extensions", {})
-                require(isinstance(extensions, dict) and extensions.keys() <= {"KHR_texture_transform"}
+                supported = glass.FIELDS.keys() if id(value) in self.optics else {"KHR_texture_transform"}
+                require(isinstance(extensions, dict) and extensions.keys() <= supported
                         and all(isinstance(extension, dict) for extension in extensions.values()),
-                        "prefab.extension", "This prefab profile supports only texture-transform extensions.")
+                        "prefab.extension", "Unsupported extension at this prefab location.")
                 pending.extend(value.values())
         self.tasks, self.materials, self.meshes = {}, {}, {}
         self.material_cache, self.mesh_cache = {}, {}
@@ -272,6 +290,11 @@ class PrefabPlan:
                                       ("emissiveTexture", source, "color")):
             if name in container:
                 material["textures"][name] = self.texture(container[name], role, effective_cutoff if name == "baseColorTexture" else None)
+        if id(source) in self.optics:
+            material["glass"], selectors = self.optics[id(source)]
+            for role in ("thicknessTexture", "transmissionTexture"):
+                if role in selectors:
+                    material["textures"][role] = self.texture(selectors[role], "data", None)
         extras = source.get("extras", {})
         if "luminumbra_emission" in extras:
             emission = extras["luminumbra_emission"]
@@ -326,7 +349,9 @@ class PrefabPlan:
             # the compiler's coordinate selector, even when base color is flat.
             original = item(self.document, "materials", primitive["material"]) if "material" in primitive else {}
             original_pbr = original.get("pbrMetallicRoughness", {})
-            candidates = [original_pbr.get(name) or original.get(name) for name in material["textures"]]
+            selectors = self.optics.get(id(original), (None, {}))[1]
+            candidates = [original_pbr.get(name) or original.get(name) or selectors[name]
+                          for name in material["textures"]]
             # Retain the selected raw UV lane. Applying a texture transform to
             # vertices would also change the derivative normal-map basis. The
             # prefab material carries that transform for texture sampling only.

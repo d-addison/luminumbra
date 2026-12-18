@@ -1833,6 +1833,17 @@ class Formats(unittest.TestCase):
             with self.assertRaises(Refusal):
                 mesh_info(geometry + tail)
 
+    def test_lms3_glass_trailer_is_bounded_and_exact(self):
+        mesh = b"LMS3" + triangle()[4:] + struct.pack("<I9f", 2, 1, 1, 1, 1, .5, 0, 0, 0, 0)
+        def glass(ior=1.5, distance=1, width=.25):
+            return struct.pack("<4s8f5I", b"GLS1", .8, ior, width, distance, .1, 1, 1, .4, 0, 0, 0, 1, 0)
+
+        self.assertEqual(mesh_info(mesh + glass())["format"], "LMS3")
+        for tail in (glass()[:-1], glass() + b"x", glass(ior=.5), glass(distance=-1),
+                     glass(width=3), glass(width=float("nan")), b"GLS2" + glass()[4:]):
+            with self.assertRaises(Refusal):
+                mesh_info(mesh + tail)
+
     def test_known_mesh_and_invalid_extents_indices_attributes(self):
         expected = triangle()
         self.assertEqual(mesh_info(expected)["vertices"], 3)
