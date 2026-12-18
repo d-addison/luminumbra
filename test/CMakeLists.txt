@@ -836,6 +836,7 @@ luminumbra_configure_first_party_target(frame_health_test)
 add_executable(capture_manifest_test
     rendering/capture_manifest_test.cpp
     rendering/diagnostic_capture_test.cpp
+    ../src/luminumbra_client/rendering/rhi/gl/DiagnosticStorage.cpp
     rendering/temporal_audit_test.cpp
     rendering/temporal_sequence_test.cpp
     ../src/luminumbra_client/rendering/CaptureManifest.cpp)
@@ -1078,6 +1079,9 @@ endif()
 add_executable(render_smoke_test
     ${GPU_FRAME_ARENA_TEST_SOURCES}
     rendering/diagnostic_attribution_test.cpp
+    rendering/rhi_8r_test.cpp
+    rendering/rhi_8d_test.cpp
+    rendering/rhi_8b_test.cpp
     rendering/RuntimeBootShaderCache_test.cpp
     rendering/RuntimeRecorderArtifactWrite_test.cpp
     rendering/render_smoke_test.cpp
@@ -1265,6 +1269,15 @@ add_executable(pass_context_test
     rendering/rhi_7l_test.cpp
     rendering/rhi_7a_test.cpp
     rendering/rhi_7o_test.cpp
+    rendering/rhi_7i_test.cpp
+    rendering/rhi_7f_test.cpp
+    rendering/rhi_7p_test.cpp
+    rendering/rhi_7w_test.cpp
+    rendering/rhi_7g1_test.cpp
+    rendering/rhi_7g2_test.cpp
+    rendering/rhi_7g3_test.cpp
+    rendering/rhi_7g4_test.cpp
+    rendering/synthetic_mesh_fixture.cpp
     rendering/diagnostic_inspector_test.cpp
     rendering/diagnostic_contributions_test.cpp
     # Evidence reuse, stable surface slots and column-local invalidation on both backends.
@@ -1279,7 +1292,7 @@ add_executable(pass_context_test
     rendering/hiz_pyramid_test.cpp
 )
 
-add_dependencies(pass_context_test world_content_fixture)
+add_dependencies(pass_context_test world_content_fixture canopy_fixture)
 target_compile_definitions(pass_context_test PRIVATE
     KIT_FIXTURE_DIR="${kit_fixture_dir}"
     LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}"
@@ -3909,6 +3922,9 @@ set_tests_properties(RegionalAdmissionReportContract PROPERTIES LABELS "simulati
 add_test(NAME FieldPageEvidenceContract
     COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/tools/perf/test_field_page_evidence.py")
 set_tests_properties(FieldPageEvidenceContract PROPERTIES LABELS "simulation;tools" TIMEOUT 5)
+add_test(NAME RegionPanelEvidenceContract
+    COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/tools/perf/test_region_panel_evidence.py")
+set_tests_properties(RegionPanelEvidenceContract PROPERTIES LABELS "simulation;tools" TIMEOUT 5)
 add_test(NAME ActiveRegionScaleReportContract
     COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/tools/perf/test_active_region_scale.py")
 set_tests_properties(ActiveRegionScaleReportContract PROPERTIES LABELS "simulation;tools" TIMEOUT 5)

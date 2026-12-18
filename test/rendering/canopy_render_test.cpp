@@ -21,6 +21,7 @@ constexpr int side = 256;
 struct Counts {
     std::size_t draws = 0, triangles = 0, parts = 0, quads = 0;
     GLuint64 fragments = 0;
+    GLint quad = 0, stream = 0;
 };
 
 // Forward the real instanced calls, including any splits or duplicate submissions.
@@ -44,6 +45,8 @@ struct Capture {
         EXPECT_EQ(mode, GLenum{GL_TRIANGLE_STRIP});
         EXPECT_EQ(n, 4);
         ++c.draws;
+        glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &c.quad);
+        glGetVertexAttribiv(0, GL_VERTEX_ATTRIB_ARRAY_BUFFER_BINDING, &c.stream);
         c.quads += static_cast<std::size_t>(instances);
         c.triangles += static_cast<std::size_t>(n - 2) * static_cast<std::size_t>(instances);
         active->arrays(mode, first, n, instances);
@@ -114,8 +117,9 @@ struct Stand {
         input.static_model_normal_array = materials.normal;
         input.static_model_surface_array = materials.surface;
         input.tree_impostor_enabled = true;
-        input.tree_impostor_albedo = atlas.albedoTex;
-        input.tree_impostor_normal = atlas.normalTex;
+        input.tree_impostor_images = atlas.adopt(
+            resources,
+            static_cast<unsigned>(tree->grid.gridResolution * tree->grid.tileResolution));
         input.tree_impostor_grid = atlas.grid;
         input.tree_impostor_center = tree->center;
         input.tree_impostor_radius = atlas.radius;
@@ -166,8 +170,8 @@ struct Stand {
         }
         glDeleteTextures(1, &lut);
         glDeleteTextures(1, &materials.albedo);
-        glDeleteTextures(1, &atlas.albedoTex);
-        glDeleteTextures(1, &atlas.normalTex);
+        input.tree_impostor_images.retire(resources);
+        atlas.discard();
     }
 };
 
@@ -187,11 +191,17 @@ TEST_F(CanopyRender, BakeChecksEveryLevelAgainstIndependentViews) {
         return rgba;
     };
     const auto retained = pixels(stand.atlas.albedoTex);
+    const auto normals = pixels(stand.atlas.normalTex);
+    EXPECT_NE(normals, retained);
     const auto repeat = BakeCanopyAtlas(*stand.tree, stand.materials);
     ASSERT_TRUE(repeat.drawable()) << repeat.error;
     EXPECT_EQ(pixels(repeat.albedoTex), retained);
-    glDeleteTextures(1, &repeat.albedoTex);
-    glDeleteTextures(1, &repeat.normalTex);
+    EXPECT_EQ(pixels(repeat.normalTex), normals);
+    DeleteImpostorTextures(repeat.albedoTex, repeat.normalTex);
+    EXPECT_FALSE(glIsTexture(repeat.albedoTex));
+    EXPECT_FALSE(glIsTexture(repeat.normalTex));
+    EXPECT_EQ(pixels(stand.atlas.albedoTex), retained);
+    EXPECT_EQ(pixels(stand.atlas.normalTex), normals);
     const auto extent = stand.tree->quadExtent;
     EXPECT_LT(extent.x, 1);
     for (std::size_t i = 0; i < width * width; ++i) {
@@ -238,6 +248,63 @@ TEST_F(CanopyRender, OneQuadPerTransformAndCameraHistory) {
     stand.ctx.prev_view_proj = glm::translate(glm::mat4(1), glm::vec3(.15f, 0, 0)) *
                                camera.GetProjectionMatrix(side, side) * camera.GetViewMatrix();
     EXPECT_NEAR(motion(), -.15f, .001f);
+}
+
+TEST_F(CanopyRender, RetiresQuadAndStreamWithStaticMeshes) {
+    Stand stand;
+    ASSERT_TRUE(stand.atlas.drawable()) << stand.atlas.error;
+    const auto albedo = stand.atlas.albedoTex;
+    const auto normal = stand.atlas.normalTex;
+    stand.init();
+    EXPECT_EQ(stand.atlas.albedoTex, 0u);
+    EXPECT_EQ(stand.atlas.normalTex, 0u);
+    const auto images = stand.input.tree_impostor_images;
+    EXPECT_EQ(stand.resources.texture("tree_impostor_albedo"), images.albedo);
+    EXPECT_EQ(stand.resources.texture("tree_impostor_normal"), images.normal);
+    stand.plant({});
+    Camera camera({0, 2, 100}, {0, 1, 0}, -90, 0);
+    const auto recorded = stand.draw(camera);
+    const auto quad = static_cast<GLuint>(recorded.quad);
+    const auto stream = static_cast<GLuint>(recorded.stream);
+    ASSERT_TRUE(glIsVertexArray(quad));
+    ASSERT_TRUE(glIsBuffer(stream));
+    stand.pass.destroy_instanced_static_mesh();
+    EXPECT_FALSE(glIsVertexArray(quad));
+    EXPECT_FALSE(glIsBuffer(stream));
+    EXPECT_TRUE(glIsTexture(albedo));
+    EXPECT_TRUE(glIsTexture(normal));
+    const auto bytes = stand.resources.allocated_bytes();
+    stand.input.tree_impostor_images.retire(stand.resources);
+    const auto extent =
+        static_cast<std::size_t>(stand.tree->grid.gridResolution * stand.tree->grid.tileResolution);
+    EXPECT_EQ(bytes - stand.resources.allocated_bytes(), 2 * extent * extent * 4);
+    EXPECT_FALSE(stand.resources.valid(images.albedo));
+    EXPECT_FALSE(stand.resources.valid(images.normal));
+    EXPECT_FALSE(glIsTexture(albedo));
+    EXPECT_FALSE(glIsTexture(normal));
+}
+
+TEST_F(CanopyRender, AtlasTransferRollsBackOnlyItsOwnImages) {
+    Stand stand;
+    ASSERT_TRUE(stand.atlas.drawable()) << stand.atlas.error;
+    const auto albedo = stand.atlas.albedoTex;
+    const auto normal = stand.atlas.normalTex;
+    TextureDesc desc;
+    desc.width = desc.height = 1;
+    desc.internal_format = GL_RGBA8;
+    desc.format = GL_RGBA;
+    desc.type = GL_UNSIGNED_BYTE;
+    const auto other = stand.resources.create_texture("tree_impostor_normal", desc);
+    ASSERT_TRUE(stand.resources.valid(other));
+    const auto extent =
+        static_cast<unsigned>(stand.tree->grid.gridResolution * stand.tree->grid.tileResolution);
+    EXPECT_THROW((void)stand.atlas.adopt(stand.resources, extent), std::logic_error);
+    EXPECT_TRUE(stand.resources.valid(other));
+    EXPECT_FALSE(stand.resources.texture("tree_impostor_albedo"));
+    EXPECT_EQ(stand.resources.allocated_bytes(), 4u);
+    EXPECT_FALSE(glIsTexture(albedo));
+    EXPECT_FALSE(glIsTexture(normal));
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
 }
 
 TEST_F(CanopyRender, RootAndHistoryMatchTheShadowCaster) {

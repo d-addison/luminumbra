@@ -2,11 +2,16 @@
 #include "../../AttributedGl.h"
 #include "../../FarWorldReplay.h"
 #include "../../RenderContext.h"
+#include "../AtlasBake.h"
+#include "../FoliageDraw.h"
+#include "../GBufferDraw.h"
+#include "../ParticleDraw.h"
 #include "../Program.h"
 #include "../SceneDraw.h"
 #include "../ShadowDraw.h"
 #include "../StaticDraw.h"
 #include "../WaterDraw.h"
+#include "../WaterfallDraw.h"
 #include "Compute.h"
 #include "Resources.h"
 
@@ -542,12 +547,26 @@ private:
     bool draw_static(const StaticBatch& batch) override {
         return Gl::draw_static(batch);
     }
+    FoliageResult draw_foliage(const FoliageDraw& command) override {
+        return valid_extent(command.extent) ? Gl::draw_foliage(command) : FoliageResult{};
+    }
     bool draw_scene(const SceneDraw& command) override {
         Bindings bindings{};
         if (!resolve_textures(
                 command.resources, declared_layout(command.program), command.textures, bindings))
             return false;
         return Gl::draw_scene(command, std::span(bindings).first(command.textures.size()));
+    }
+    bool draw_particles(const ParticleDraw& command) override {
+        Bindings bindings{};
+        const auto* layout = declared_layout(command.program);
+        if (!valid_extent(command.extent) || !layout || layout->pass_name != "magical_particles" ||
+            !resolve_textures(command.resources, layout, command.textures, bindings))
+            return false;
+        return Gl::draw_particles(command, std::span(bindings).first(command.textures.size()));
+    }
+    bool draw_waterfalls(const WaterfallDraw& command) override {
+        return valid_extent(command.extent) && Gl::draw_waterfalls(command);
     }
     WaterResult draw_water(const WaterDraw& command) override {
         Bindings bindings{};
@@ -556,6 +575,30 @@ private:
                 command.resources, declared_layout(command.program), command.textures, bindings))
             return {};
         return Gl::draw_water(command, std::span(bindings).first(command.textures.size()));
+    }
+    BakedAtlas bake_atlas(const AtlasBake& command, std::string& error) override {
+        return Gl::bake_atlas(command, error);
+    }
+    bool begin_gbuffer(const GBufferBegin& command) override {
+        return Gl::begin_gbuffer(command);
+    }
+    bool bind_gbuffer(const GBufferProgram& command) override {
+        return Gl::bind_gbuffer(command);
+    }
+    bool draw_skinned(const SkinnedDraw& command) override {
+        return Gl::draw_skinned(command);
+    }
+    bool draw_skinned_caster(const SkinnedCasterDraw& command) override {
+        return Gl::draw_skinned_caster(command);
+    }
+    bool draw_instances(const InstanceDraw& command) override {
+        return Gl::draw_instances(command);
+    }
+    bool draw_casters(const CasterDraw& command) override {
+        return Gl::draw_casters(command);
+    }
+    bool draw_impostors(const ImpostorDraw& command) override {
+        return Gl::draw_impostors(command);
     }
     bool draw_glass(const GlassAccum& command) override {
         return Gl::draw_glass(command);
