@@ -49,6 +49,13 @@ def compressed():
 
 
 class MeshoptBundle(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        # Plain unittest discovery over tools/assets imports this module without
+        # --processor; the dedicated MeshoptBundle CTest always passes it.
+        if PROCESSOR is None:
+            raise unittest.SkipTest("needs --processor (run by the MeshoptBundle CTest)")
+
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
