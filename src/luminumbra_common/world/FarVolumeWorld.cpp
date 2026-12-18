@@ -1,6 +1,7 @@
 #include "FarVolume.h"
 
 #include "FarFrozenObservation.h"
+#include "FarPristinePages.h"
 
 #include "luminumbra/core/Types.h"
 #include "systems/SHIELD_WorldSystem.h"
@@ -20,19 +21,25 @@
 #include <memory>
 #include <new>
 #include <type_traits>
+#include <utility>
+#include <vector>
 
 namespace Luminumbra::World {
 namespace {
+bool ValidPristinePolicy(FarCaveMode caves, FarVolumeNumericProfile numeric, int water_resolution) {
+    return (caves == FarCaveMode::BandLimited || caves == FarCaveMode::BoxFiltered) &&
+           (numeric == FarVolumeNumericProfile::RawFloat ||
+            numeric == FarVolumeNumericProfile::LegacySigned16) &&
+           (water_resolution == 4 || water_resolution == 8 || water_resolution == 16 ||
+            water_resolution == 32);
+}
+
 std::uint64_t ScopedIdentity(const Systems::SHIELD_WorldSystem& world,
                              FarCaveMode caves,
                              FarVolumeNumericProfile numeric,
                              int water_resolution) {
     const auto& params = world.get_params();
-    if ((caves != FarCaveMode::BandLimited && caves != FarCaveMode::BoxFiltered) ||
-        (numeric != FarVolumeNumericProfile::RawFloat &&
-         numeric != FarVolumeNumericProfile::LegacySigned16) ||
-        (water_resolution != 4 && water_resolution != 8 && water_resolution != 16 &&
-         water_resolution != 32) ||
+    if (!ValidPristinePolicy(caves, numeric, water_resolution) ||
         ((params.biomes_enabled || params.structures_enabled) && !params.worldgen_dependencies)) {
         return 0;
     }
@@ -415,6 +422,34 @@ bool CompilePristineFarVolume(const Systems::SHIELD_WorldSystem& world,
 }
 
 namespace {
+FarVolumeAuthority ScopedPristineAuthority(const Systems::SHIELD_WorldSystem& world,
+                                           std::uint64_t field_identity,
+                                           FarCaveMode caves,
+                                           FarVolumeNumericProfile numeric) {
+    FarVolumeAuthority authority;
+    authority.field_identity = field_identity;
+    authority.caves = caves;
+    authority.numeric = numeric;
+    authority.height = [&world](std::int64_t x, std::int64_t z) {
+        return world.GetTerrainHeightAt(static_cast<float>(x), static_cast<float>(z));
+    };
+    authority.density = [&world](const FarVolumePosition& position,
+                                 float height,
+                                 std::uint32_t spacing,
+                                 FarCaveMode mode) {
+        // The facade checks integer coordinate representability before this
+        // conversion. The existing sampler separately retains its filter guard.
+        const Vec3 p(static_cast<float>(position.x),
+                     static_cast<float>(position.y),
+                     static_cast<float>(position.z));
+        const auto material = p.y < height - 4.0f ? MaterialType::Stone
+                                                  : world.SurfaceVertexMaterial(p.x, p.z, height);
+        return FarVolumeSample{world.SamplePristineFarDensity(p, height, spacing, mode),
+                               static_cast<std::uint8_t>(material)};
+    };
+    return authority;
+}
+
 template<class Input>
 bool CompilePristineWith(const Systems::SHIELD_WorldSystem& world,
                          const Input& input,
@@ -429,28 +464,7 @@ bool CompilePristineWith(const Systems::SHIELD_WorldSystem& world,
         // One scope owns every world observation, including the normal halo. The
         // synchronous operation never hands a borrowed world pointer to a worker.
         const auto scope = world.acquire_worldgen_sample_scope();
-        FarVolumeAuthority authority;
-        authority.field_identity = field_identity;
-        authority.caves = caves;
-        authority.numeric = numeric;
-        authority.height = [&world](std::int64_t x, std::int64_t z) {
-            return world.GetTerrainHeightAt(static_cast<float>(x), static_cast<float>(z));
-        };
-        authority.density = [&world](const FarVolumePosition& position,
-                                     float height,
-                                     std::uint32_t spacing,
-                                     FarCaveMode mode) {
-            // The facade checks integer coordinate representability before this
-            // conversion. The existing sampler separately retains its filter guard.
-            const Vec3 p(static_cast<float>(position.x),
-                         static_cast<float>(position.y),
-                         static_cast<float>(position.z));
-            const auto material = p.y < height - 4.0f
-                                      ? MaterialType::Stone
-                                      : world.SurfaceVertexMaterial(p.x, p.z, height);
-            return FarVolumeSample{world.SamplePristineFarDensity(p, height, spacing, mode),
-                                   static_cast<std::uint8_t>(material)};
-        };
+        const auto authority = ScopedPristineAuthority(world, field_identity, caves, numeric);
         if constexpr (std::is_same_v<Input, FarVolumeRequest>) {
             return CompileFarVolumeSpanCharged(input, authority, limits, memory, output, failure);
         } else {
@@ -509,6 +523,192 @@ bool CompilePristineFarVolumeSpanCharged(const Systems::SHIELD_WorldSystem& worl
                                          FarVolumeFacadeFailure* failure) {
     return CompilePristineWith(
         world, request, request.field_identity, caves, numeric, limits, memory, output, failure);
+}
+
+struct FarPristinePages::Image {
+    struct Page {
+        // Destroy the buffers before returning their reservation.
+        FarVolumeMemoryLease retained;
+        FarVolumeCompilation compilation;
+    };
+    using Handle = std::shared_ptr<const Page>;
+
+    Image(const std::shared_ptr<FarVolumeMemoryPool>& pool,
+          const FarVolumeRequest& input,
+          const FarVolumePagePlan& layout,
+          const FarVolumePageWork& work,
+          FarCaveMode mode,
+          FarVolumeNumericProfile profile,
+          int resolution)
+        : request(input)
+        , plan(layout)
+        , progress(plan)
+        , limits{{work.height_samples, work.density_samples},
+                 {work.candidates, static_cast<std::size_t>(work.candidates)},
+                 {work.cells,
+                  work.mesh_samples,
+                  static_cast<std::size_t>(work.vertices),
+                  static_cast<std::size_t>(work.indices)}}
+        , caves(mode)
+        , numeric(profile)
+        , water_resolution(resolution)
+        , pages(FarVolumePoolAllocator<Handle>(pool)) {
+        pages.reserve(static_cast<std::size_t>(plan.size()));
+    }
+
+    Handle Find(const FarVolumeRequest& page) const {
+        const auto it = std::lower_bound(
+            pages.begin(), pages.end(), page.span.min_y, [](const Handle& handle, std::int64_t y) {
+                return handle->compilation.tile.request.span.min_y < y;
+            });
+        if (it == pages.end() || (*it)->compilation.tile.request != page)
+            return {};
+        return *it;
+    }
+
+    FarVolumeRequest request;
+    FarVolumePagePlan plan;
+    FarVolumePageCompleteness progress;
+    FarVolumeCompilationLimits limits;
+    FarCaveMode caves;
+    FarVolumeNumericProfile numeric;
+    int water_resolution;
+    std::vector<Handle, FarVolumePoolAllocator<Handle>> pages;
+};
+
+FarPristinePages::FarPristinePages(std::shared_ptr<FarVolumeMemoryPool> pool)
+    : pool_(std::move(pool)) {}
+
+FarPristinePages::Error FarPristinePages::Start(const FarVolumeRequest& request,
+                                                FarCaveMode caves,
+                                                FarVolumeNumericProfile numeric,
+                                                int water_resolution,
+                                                const Limits& limits) {
+    if (pending_)
+        return Error::Busy;
+    FarVolumePagePlan plan;
+    if (!pool_ || !request.field_identity ||
+        !ValidPristinePolicy(caves, numeric, water_resolution) ||
+        !plan.Reset(request, limits.stride_meters, limits.max_pages))
+        return Error::InvalidRequest;
+    if (resident_ && (resident_->request.key != request.key ||
+                      resident_->request.span.min_y < request.span.min_y ||
+                      resident_->request.span.max_y > request.span.max_y))
+        return Error::InvalidRequest;
+    FarVolumePageWork work;
+    if (!plan.Admit(limits.per_page, work))
+        return Error::WorkLimit;
+    try {
+        pending_ = std::allocate_shared<Image>(FarVolumePoolAllocator<Image>(pool_),
+                                               pool_,
+                                               request,
+                                               plan,
+                                               work,
+                                               caves,
+                                               numeric,
+                                               water_resolution);
+        return Error::None;
+    } catch (const std::bad_alloc&) {
+        return Error::AllocationFailure;
+    }
+}
+
+FarPristinePages::Result FarPristinePages::Pump(const Systems::SHIELD_WorldSystem& world,
+                                                std::uint64_t page_allowance) {
+    Result result;
+    if (!pending_) {
+        result.error = Error::Inactive;
+        return result;
+    }
+    if (page_allowance == 0)
+        return result;
+    const auto refuse = [&](Error error) {
+        Cancel();
+        result.error = error;
+        return result;
+    };
+    try {
+        const auto scope = world.acquire_worldgen_sample_scope();
+        auto& next = *pending_;
+        const auto identity =
+            ScopedIdentity(world, next.caves, next.numeric, next.water_resolution);
+        if (identity != next.request.field_identity)
+            return refuse(Error::IdentityMismatch);
+        const auto authority = ScopedPristineAuthority(world, identity, next.caves, next.numeric);
+        while (result.built + result.reused < page_allowance) {
+            FarVolumeRequest request;
+            if (!next.plan.Page(next.progress.accepted(), request))
+                return refuse(Error::InvalidRequest);
+            // Lookup by world boundary, not index. A deeper request can move
+            // every old page and either clipped end may need regeneration.
+            Image::Handle page;
+            if (resident_)
+                page = resident_->Find(request);
+            if (page) {
+                ++result.reused;
+            } else {
+                auto fresh =
+                    std::allocate_shared<Image::Page>(FarVolumePoolAllocator<Image::Page>(pool_));
+                FarVolumeFacadeFailure status;
+                const bool ok = CompileFarVolumeSpanCharged(request,
+                                                            authority,
+                                                            next.limits,
+                                                            {pool_.get(), &fresh->retained},
+                                                            fresh->compilation,
+                                                            &status);
+                result.samples.height_samples += status.work.height_samples;
+                result.samples.density_samples += status.work.density_samples;
+                if (!ok) {
+                    result.failure = status;
+                    return refuse(status.code == FarVolumeFacadeError::AllocationFailure
+                                      ? Error::AllocationFailure
+                                      : Error::CompilationFailed);
+                }
+                page = std::move(fresh);
+                ++result.built;
+            }
+            if (!next.progress.Acknowledge(page->compilation.tile.request))
+                return refuse(Error::InvalidRequest);
+            next.pages.push_back(std::move(page));
+            if (next.progress.Complete()) {
+                resident_ = std::move(pending_);
+                result.complete = true;
+                break;
+            }
+        }
+    } catch (const std::bad_alloc&) {
+        return refuse(Error::AllocationFailure);
+    } catch (...) {
+        return refuse(Error::CompilationFailed);
+    }
+    return result;
+}
+
+void FarPristinePages::Cancel() noexcept {
+    pending_.reset();
+}
+
+void FarPristinePages::Reset() noexcept {
+    Cancel();
+    resident_.reset();
+}
+
+std::size_t FarPristinePages::staged_pages() const noexcept {
+    return pending_ ? pending_->pages.size() : 0;
+}
+
+std::size_t FarPristinePages::resident_pages() const noexcept {
+    return resident_ ? resident_->pages.size() : 0;
+}
+
+const FarVolumeRequest* FarPristinePages::resident_request() const noexcept {
+    return resident_ ? &resident_->request : nullptr;
+}
+
+const FarVolumeCompilation* FarPristinePages::resident_page(std::size_t index) const noexcept {
+    if (!resident_ || index >= resident_->pages.size())
+        return nullptr;
+    return &resident_->pages[index]->compilation;
 }
 
 } // namespace Luminumbra::World

@@ -150,6 +150,32 @@ TEST(PlantProcgen, PipeModelTrunkThickest) {
     EXPECT_FLOAT_EQ(trunk_r, max_r); // root carries every leaf's cross-section -> thickest
 }
 
+TEST(PlantProcgen, TrunkAndBranchesStaySlenderAtEveryStage) {
+    using namespace luminumbra::foliage;
+    for (const auto seed : {7u, 19u, 113u, 7777u}) {
+        auto rng = luminumbra::core::DeterministicRng::seeded(kPlantSeedOffset, seed, 1u);
+        for (int i = 0; i < 5; ++i) {
+            // Consume the same yaw and scale draws as the five showcase heroes.
+            static_cast<void>(rng.next_unit());
+            static_cast<void>(rng.next_unit());
+            const auto genome = RandomGenome(rng);
+            for (std::uint8_t stage = 0; stage <= kFruiting; ++stage) {
+                const auto plant = GeneratePlant(genome, stage, {{0.8f, 0.6f, 0.0f}, 0.5f});
+                float height = 0, trunk = 0, maxAspect = 0;
+                for (const auto& br : plant.branches) {
+                    height = std::max(height, br.b.y);
+                    if (br.depth == 0)
+                        trunk = std::max(trunk, br.radius);
+                    maxAspect = std::max(maxAspect, br.radius / glm::length(br.b - br.a));
+                }
+                ASSERT_GT(trunk, 0.0f);
+                EXPECT_LT(trunk / height, 0.12f) << seed << " stage " << int(stage);
+                EXPECT_LT(maxAspect, 0.12f) << seed << " stage " << int(stage);
+            }
+        }
+    }
+}
+
 // Leaves grow with maturity, and a leafier genome grows more of them.
 TEST(PlantProcgen, LeafCountScalesWithStageAndGenome) {
     const Comp::PlantGenomeComponent g = UniformGenome(0.6f);
@@ -203,7 +229,8 @@ TEST(PlantProcgen, ConiferNarrowerThanBroadleaf) {
 
 TEST(PlantProcgen, StructureGolden) {
     const std::uint64_t h = HashStructure(GeneratePlant(UniformGenome(0.6f), kFruiting));
-    EXPECT_EQ(h, 6743362585011370933ull); // libm-free determinism golden (branches + leaf clusters)
+    EXPECT_EQ(h,
+              11220380134514015636ull); // libm-free determinism golden (branches + leaf clusters)
 }
 
 // --- Tessellation: structure -> renderable triangle mesh ---
@@ -234,10 +261,38 @@ TEST(PlantProcgen, TessellateValidAndCounts) {
     for (std::uint32_t idx : m.indices)
         EXPECT_LT(idx, m.vertices.size());
 
-    // Counts: each branch -> radial*2 verts + radial*6 indices; each leaf -> 4 verts + 6 indices.
+    // Each branch repeats the first ring pair at the bark texture seam.
     const std::size_t nb = s.branches.size(), nl = s.leaves.size();
-    EXPECT_EQ(m.vertices.size(), nb * radial * 2u + nl * 4u);
+    EXPECT_EQ(m.vertices.size(), nb * (radial + 1u) * 2u + nl * 4u);
     EXPECT_EQ(m.indices.size(), nb * radial * 6u + nl * 6u);
+}
+
+TEST(PlantProcgen, LeafCardsAreElongatedAndKeepBothTextureAxes) {
+    const auto s = GeneratePlant(UniformGenome(0.4f), kFruiting);
+    const auto mesh = TessellatePlant(s);
+    ASSERT_FALSE(s.leaves.empty());
+    const auto& v = mesh.vertices;
+    ASSERT_GE(v.size(), s.leaves.size() * 4u);
+    for (auto i = v.size() - s.leaves.size() * 4u; i < v.size(); i += 4) {
+        const float width = glm::length(v[i + 1].pos - v[i].pos);
+        const float length = glm::length(v[i + 3].pos - v[i].pos);
+        ASSERT_GT(width, 0.0f);
+        ASSERT_LT(width, 0.75f * length);
+        ASSERT_EQ(v[i].uv, glm::vec2(0, 0));
+        ASSERT_EQ(v[i + 2].uv, glm::vec2(1, 1));
+    }
+}
+
+TEST(PlantProcgen, BarkTapersAndFacesOutward) {
+    const auto s = GeneratePlant(UniformGenome(0.4f), kFruiting);
+    const auto mesh = TessellatePlant(s);
+    const auto& br = s.branches.front();
+    const auto& v = mesh.vertices;
+    EXPECT_LT(glm::length(v[1].pos - br.b), 0.9f * glm::length(v[0].pos - br.a));
+    const auto edge = [&](std::size_t i) {
+        return v[mesh.indices[i]].pos - v[mesh.indices.front()].pos;
+    };
+    EXPECT_GT(glm::dot(glm::cross(edge(1), edge(2)), v.front().normal), 0.0f);
 }
 
 TEST(PlantProcgen, TessellateDeterministic) {
@@ -247,7 +302,7 @@ TEST(PlantProcgen, TessellateDeterministic) {
 
 TEST(PlantProcgen, TessellateGolden) {
     const auto s = GeneratePlant(UniformGenome(0.6f), kFruiting);
-    EXPECT_EQ(HashProcMesh(TessellatePlant(s, 6)), 4738719477643067794ull); // tessellation golden
+    EXPECT_EQ(HashProcMesh(TessellatePlant(s, 6)), 3191395553008473090ull); // tessellation golden
 }
 
 } // namespace
