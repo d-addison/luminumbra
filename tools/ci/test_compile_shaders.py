@@ -1153,8 +1153,11 @@ class ShaderManifestTests(unittest.TestCase):
         with self.assertRaisesRegex(shaders.ShaderError, "include locations differ.*basic.vert"):
             shaders.compile_units(added)
         removed = dict(sources)
-        removed["debug_view.frag"] = removed["debug_view.frag"].replace(
-            '#include "far_world_position.glsl"\n', "")
+        # Sources keep their checkout line endings (CRLF on Windows runners).
+        stripped = re.sub(r'#include "far_world_position\.glsl"\r?\n', "",
+                          removed["debug_view.frag"], count=1)
+        self.assertNotEqual(stripped, removed["debug_view.frag"], "include line not found")
+        removed["debug_view.frag"] = stripped
         with self.assertRaisesRegex(shaders.ShaderError, "include locations differ.*debug_view.frag"):
             shaders.compile_units(removed)
 
