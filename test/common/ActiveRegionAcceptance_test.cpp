@@ -1,6 +1,7 @@
 #include "../support/ActiveRegionAcceptanceWorld.h"
 #include "luminumbra_common/core/FilesystemPath.h"
 #include "luminumbra_common/persistence/WorldSaveService.h"
+#include "luminumbra_common/simulation/RegionObservation.h"
 
 #include <gtest/gtest.h>
 
@@ -76,6 +77,21 @@ void ReplayInputs(unsigned workers, bool reopen, std::vector<AcceptanceFrame>& f
             EXPECT_LT(record.last_ticked, record.frozen_at);
         }
         EXPECT_FALSE(session->GetRegionSchedule().digest.empty());
+        // Only the reopened replay observes the panel. Compare it to the closed
+        // reference on every tick, including transitions into and out of Frozen.
+        if (reopen) {
+            const auto snapshot = Luminumbra::simulation::ObserveRegions(
+                ledger, session->GetRegionSchedule(), session->GetFieldPages());
+            ASSERT_EQ(snapshot.rows.size(), 10u);
+            EXPECT_EQ(snapshot.tick, tick);
+            EXPECT_EQ(snapshot.active + snapshot.reduced + snapshot.frozen, 10u);
+            EXPECT_EQ(snapshot.frozen, expected == RegionState::Frozen ? 1u : 0u);
+            EXPECT_EQ(snapshot.rows.back().x, kRemote.x);
+            EXPECT_EQ(snapshot.rows.back().last_tick, record.last_ticked);
+            EXPECT_EQ(snapshot.rows.back().water_cursor, record.water_cursor);
+            EXPECT_EQ(snapshot.rows.back().foliage_tick, ledger.foliage_completion(kRemote));
+            EXPECT_EQ(snapshot.ambient_pages, session->GetFieldPages().page_count());
+        }
         frames.push_back({session->GetRegionSchedule().digest,
                           ledger.canonical_bytes(),
                           SessionWorldHash(*session)});

@@ -226,7 +226,10 @@ jobs:
       CI_NEEDS_HEAVY: ${{ needs.changes.outputs.needs_heavy }}
       CI_HEAVY_REASON: ${{ needs.changes.outputs.heavy_reason }}
       CCACHE_COMPILERCHECK: content
-      CCACHE_MAXSIZE: 400M
+      # Hold the restore and a cold build including Jolt and RmlUi PCHs.
+      # The cleanup step applies the smaller Actions cache budget.
+      CCACHE_MAXSIZE: 500M
+      CCACHE_SLOPPINESS: pch_defines,time_macros
     outputs:
       route: ${{ steps.route.outputs.route }}
     steps:
@@ -371,6 +374,7 @@ jobs:
         continue-on-error: true
         env:
           BUILD_OUTCOME: ${{ steps.build.outcome }}
+          CCACHE_MAXSIZE: 400M
         run: |
           # A finished build touched every entry it uses, so evict the rest: the saved
           # cache then holds one full build and the next build has the rest of the cap
@@ -578,7 +582,9 @@ jobs:
     timeout-minutes: 60
     env:
       CCACHE_COMPILERCHECK: content
-      CCACHE_MAXSIZE: 350M
+      # As in Linux / GCC, trim to the Actions cache budget only after building.
+      CCACHE_MAXSIZE: 500M
+      CCACHE_SLOPPINESS: pch_defines,time_macros
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -641,6 +647,7 @@ jobs:
         continue-on-error: true
         env:
           BUILD_OUTCOME: ${{ steps.build.outcome }}
+          CCACHE_MAXSIZE: 350M
         run: |
           # A finished build touched every entry it uses, so evict the rest: the saved
           # cache then holds one full build and the next build has the rest of the cap
@@ -831,6 +838,7 @@ jobs:
       CCACHE_DIR: ${{ github.workspace }}/scratch/fast-ccache
       CCACHE_MAXSIZE: 250M
       CCACHE_COMPILERCHECK: content
+      CCACHE_SLOPPINESS: pch_defines,time_macros
       CCACHE_REMOTE_STORAGE: ""
     steps:
       - name: Record the job start for the replay time budget

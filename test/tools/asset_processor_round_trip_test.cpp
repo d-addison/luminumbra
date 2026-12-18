@@ -1141,6 +1141,17 @@ TEST(StaticSceneImport, RefusesUnsupportedPrimitiveModesAndSingularPlacementsByR
     refusals.push_back({nodes,
                         R"("nodes": [{"children": [1], "scale": [1,1,0]}, {"mesh": 0}])",
                         "scene.singular_transform"});
+    // Rounding the composed matrix can hide a zero scale between two rotations.
+    refusals.push_back({nodes,
+                        R"("nodes": [{"children":[1], "rotation":[0,0,0.6,0.8]},
+                                     {"children":[2], "scale":[0,1,1]},
+                                     {"mesh":0, "rotation":[0,0,0.8,0.6]}])",
+                        "scene.singular_transform"});
+    refusals.push_back({nodes,
+                        R"("nodes": [{"children":[1], "rotation":[0,0,0.6,0.8]},
+                                     {"children":[2], "matrix":[0,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1]},
+                                     {"mesh":0, "rotation":[0,0,0.8,0.6]}])",
+                        "scene.singular_transform"});
     refusals.push_back({nodes,
                         R"("nodes": [{"mesh": 0, "matrix": [1,2,3,0, 2,4,6,0, 0,0,1,0, 0,0,0,1]}])",
                         "scene.singular_transform"});
@@ -1174,6 +1185,40 @@ TEST(StaticSceneImport, RefusesUnsupportedPrimitiveModesAndSingularPlacementsByR
         const std::string errors = ErrorsOf(input, output);
         EXPECT_NE(errors.find(std::string("[") + refusal.rule + "]"), std::string::npos) << errors;
         EXPECT_FALSE(std::filesystem::exists(output));
+    }
+}
+
+TEST(StaticSceneImport, RefusesMissingAndMisboundedStorageBeforeWriting) {
+    const TempDirectory temp;
+    const auto input = temp.path() / "storage.gltf";
+    const auto output = temp.path() / "storage.lmesh";
+    struct Case {
+        const char* from;
+        const char* to;
+        const char* rule;
+    };
+    const std::vector<Case> cases = {
+        {R"("uri":)", R"("extras":)", "mesh.buffer"},
+        {R"("uri":)", R"("uri":"missing.bin", "extras":)", "mesh.buffer"},
+        {R"("bufferView": 0,)", "", "mesh.accessor"},
+        {R"("bufferView": 3,)", "", "mesh.accessor"},
+        {R"("byteLength": 36)", R"("byteLength": 32)", "mesh.accessor"},
+        {R"("byteLength": 36)", R"("byteLength": 36, "byteStride": 8)", "mesh.accessor"},
+        {R"("bufferView": 3,)", R"("bufferView": 3, "byteOffset": 2,)", "mesh.accessor"},
+        {R"("byteOffset": 0)", R"("byteOffset": 1)", "mesh.accessor"},
+        {R"("byteOffset": 0)", R"("byteOffset": 400)", "mesh.buffer"},
+    };
+    for (const auto& sample : cases) {
+        SCOPED_TRACE(sample.to);
+        WriteTwoPrimitiveGltf(input);
+        ASSERT_TRUE(ReplaceGltf(input, sample.from, sample.to));
+        std::filesystem::remove(output);
+        const auto error = ErrorsOf(input, output);
+        EXPECT_NE(error.find(std::string("[") + sample.rule + "]"), std::string::npos) << error;
+        EXPECT_FALSE(std::filesystem::exists(output));
+        std::ofstream(output) << "retained";
+        EXPECT_FALSE(process_gltf_checked(input.string(), output.string()));
+        EXPECT_EQ(FileBytes(output), "retained");
     }
 }
 

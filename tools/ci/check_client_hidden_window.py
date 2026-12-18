@@ -875,7 +875,9 @@ def _env_split_command(rest: list[Word]) -> list[Word] | str | None:
             tail = rest[index + consumed:]
             if not parsed:
                 return " ".join([value] + [word.text for word in tail])
-            return [Word(word, word) for word in split] + tail
+            # env parses the expanded argv again, including switches and the
+            # end-of-options marker before the command. Reuse the wrapper parser.
+            return [Word("env", "env"), *(Word(word, word) for word in split), *tail]
         index += consumed
     return None
 
@@ -973,6 +975,9 @@ def _wrapped_command(words: list[Word], start: int) -> tuple[int | None, bool, s
             text = words[index].text
             if text == "--":
                 index += 1
+                if program == "env":
+                    while index < len(words) and ASSIGNMENT_WORD.match(words[index].text):
+                        index += 1
                 break
             if text.startswith("-") and len(text) > 1:
                 if text in LOOKUP_OPTIONS or text in WRAPPER_LOOKUP_OPTIONS.get(program, ()):
@@ -1042,7 +1047,7 @@ def _command_misses_flag(command: Command, variables: set[str], *, inline: bool,
             # in a wrapper's command string that starts with an option (ssh host --flag ./client).
             continue
         argument = words[index + 1].text if index + 1 < len(words) else None
-        at_command = index == start or wrapped
+        at_command = index == command_index if argv else index == start or wrapped
         bare = at_command and (argv or (not inline and (
             argument is None or argument[:1] in ("*", "@", "$") or words[index + 1].grouped)))
         option = argument is not None and OPTION_NEXT.match(argument) is not None

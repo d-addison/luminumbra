@@ -873,6 +873,14 @@ class HiddenWindowLintFollowUpTests(unittest.TestCase):
              f"env -S \"./{APP} --render-benchmark 'cap (1).json'\"",
              f"env -S './{APP} --no-audio' 'a;--hidden-window'"])
 
+    def test_env_split_end_of_options_precedes_the_command_word(self):
+        self.check(
+            [f"env -S '-- ./{APP} --hidden-window'", f"env -S '-- echo ./{APP} --no-audio'",
+             f"env -S '-- NAME=value echo ./{APP} --no-audio'", f"env -S '-- ls ./{APP}'",
+             f"env -S 'ls ./{APP}'", f"env -S '-u NAME -- ./{APP}' --hidden-window"],
+            [f"env -S '-- ./{APP} --no-audio'", f"env -S '-- ./{APP}'", f"env -S '-i -- ./{APP}'",
+             f"env -S '-- NAME=value ./{APP}'", f"env --split-string='--' ./{APP}"])
+
     def test_env_split_string_follows_env_quoting_rules(self):
         self.check(
             [f"env -S './{APP} --title \"a b\" --hidden-window'", f"env -S './{APP} --hidden-window #--no-audio'"],

@@ -702,9 +702,11 @@ even when `changed_tus.py` falls back to every unit because the configure
 provenance is incomplete. Each compiler's own database is scanned and the
 consumers are kept per compiler, so a unit that only clang (or only gcc) builds
 is not lost. A changed header template such as
-`src/luminumbra_common/core/EngineVersion.h.in` selects the units that include the
-header generated from it (matched by directory and file name), and a diagnostic
-reported in that generated header is attributed to the template path.
+`src/luminumbra_common/core/EngineVersion.h.in` selects the units that include its
+exact generated path in each compiler's build directory. The ratchet attributes
+diagnostics at that path to the template. Before scanning, it checks the hashes
+of both files against the adjacent `.sha256` file written by CMake. Reconfigure
+each affected build directory after a template edit or if the hashes are missing.
 
 For header changes, fast-checks passes its raw, per-command dependencies to
 the committed-only ratchet through a temporary file on the same runner. The
@@ -807,17 +809,19 @@ precedence over schema 2 so the entire original bounded sample must pass.
 {"schema": 1, "selection": "<sha256 from the deferred message>", "reason": "<why>"}
 ```
 
-A `selection` fingerprint covers the sorted pair list, so it changes whenever
-devel adds, removes or renames a selected unit. For a **full-tree** selection,
-where every in-scope pair is selected, the deferred message instead suggests
-`full_tree_inputs`:
+A `selection` fingerprint covers the sorted pair list and the paths and contents
+of changed C++ sources, headers, header templates and configure inputs. Changing
+an unsampled source invalidates the approval even when the same pairs remain
+selected. Use `--refresh-deferral` to update older pair-only records for review.
+For a **full-tree** selection with a changed header, template or configure input,
+the deferred message suggests `full_tree_inputs`.
 
 ```json
 {"schema": 1, "full_tree_inputs": "<sha256 from the deferred message>", "reason": "<why>"}
 ```
 
-It fingerprints why the selection is full, not the unit list. It covers the
-diff's changed headers, header templates and CMake/configure inputs
+This fingerprint covers the diff's changed sources, headers, header templates
+and configure inputs
 (`CMakeLists.txt`, `CMakePresets.json`, `*.cmake` and `cmake/`). For each one it
 records the path and a digest of the diff's own added and removed lines, without
 line numbers or context. A devel landing that adds or renames a unit, or edits
@@ -827,15 +831,13 @@ valid. Changing the PR's own edits to those inputs invalidates it. With
 devel added after the
 branch tip. A full-tree selection without such an input (only source edits)
 offers `selection` alone. A schema 1 record holds exactly one of the two keys.
-Existing `selection` records keep working unchanged.
 
-A `selection` record can still go stale: an older full-tree record, or a
-partial selection that gained or lost a devel unit. In a committed-only local
-check of a single merge, a stale `selection` record still
-passes when it matches the selection at the branch tip, that is, after
-discounting the units devel added and restoring up to four units devel removed
-since. The log prints `strict ratchet warning:` with the replacement record and
-raises a GitHub warning annotation. Any other mismatch, including a change to
+A `selection` record can still go stale when devel adds or removes a unit.
+In a committed-only local check of a single merge, the ratchet can verify the
+selection at the branch tip by discounting the units devel added and restoring
+up to four units devel removed. The changed input identities must still match.
+On success the log prints `strict ratchet warning:` with the replacement record
+and raises a GitHub warning annotation. Any other mismatch, including a change to
 the PR's own selection, still defers. The message names the unmatched records.
 
 To refresh or migrate a record, run the following from the branch, with no

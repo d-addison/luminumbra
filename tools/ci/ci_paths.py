@@ -85,6 +85,7 @@ PYTHON_TESTS = (
     "tools/ci/test_job_headroom.py",
     "tools/ci/test_workflow_policy.py",
     "tools/ci/test_package_cache.py",
+    "tools/ci/test_ci_image.py",
     "tools/ci/test_devel_health.py",
     "tools/ci/test_devel_issue_sync.py",
     "tools/ci/test_checklist_xref.py",
@@ -330,6 +331,8 @@ PYTHON_SELF_CHECKS = {
     ),
     "tools/blender/test_validate_glb.py": ("tools/blender/test_validate_glb.py",),
     "tools/blender/test_validate_glb_kit.py": ("tools/blender/test_validate_glb_kit.py",),
+    "tools/blender/qualify_exports.py": ("tools/blender/test_qualify_exports.py",),
+    "tools/blender/test_qualify_exports.py": ("tools/blender/test_qualify_exports.py",),
     "tools/assets/physical_materials.py": ("tools/assets/test_physical_materials.py",),
     "tools/assets/test_physical_materials.py": ("tools/assets/test_physical_materials.py",),
     "tools/assets/asset_kit.py": ("tools/assets/test_asset_kit.py",),
@@ -366,7 +369,7 @@ COVERED_PYTHON_FILES = (
 
 # CI infrastructure and executable test/validation entrypoints cannot exempt
 # themselves from native qualification. Keep this ahead of the Python allowlist.
-CI_PREFIXES = ("tools/ci/", ".github/workflows/", "scripts/")
+CI_PREFIXES = ("tools/ci/", ".github/workflows/", "scripts/", "tools/sdk/", "test/sdk/")
 CI_ENTRYPOINTS = (
     set(PYTHON_TESTS)
     | {command[0] for command in python_self_check_commands()}

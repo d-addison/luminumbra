@@ -95,7 +95,7 @@ class ParseDiagnosticsTests(unittest.TestCase):
                 self.assertEqual(errors, [])
 
     def test_a_generated_header_diagnostic_is_attributed_to_its_template(self):
-        templates = {("core", "EngineVersion.h"): TEMPLATE}
+        templates = {self.root / GENERATED: TEMPLATE}
         output = "\n".join([gcc_line("/checkout/" + GENERATED, 7, "conversion"),
                             gcc_line("/checkout/" + GENERATED, 9, "conversion"),
                             gcc_line("/checkout/build/generated/other/Unrelated.h", 3, "shadow"),
@@ -108,7 +108,7 @@ class ParseDiagnosticsTests(unittest.TestCase):
         self.assertEqual((counts, ignored), (Counter(), 4))
 
     def test_a_source_header_wins_over_a_template_with_the_same_name(self):
-        templates = {("core", "EngineVersion.h"): TEMPLATE}
+        templates = {self.root / GENERATED: TEMPLATE}
         counts, _, _ = sr.parse_diagnostics(self.root, self.root / "build",
                                             gcc_line("/checkout/src/other/core/EngineVersion.h", 1, "shadow"),
                                             templates)
@@ -318,7 +318,9 @@ class RunTests(unittest.TestCase):
     def fake_execute(self, command, directory, check=True):
         source = next(Path(arg) for arg in command if arg.endswith(".cpp"))
         self.compiled.append(f"{Path(command[0]).name}:{source.relative_to(self.root).as_posix()}")
-        return SimpleNamespace(stdout="", stderr=self.output.get(source.relative_to(self.root).as_posix(), ""),
+        label = "clang" if "clang" in command[0] else "gcc"
+        output = self.output.get(source.relative_to(self.root).as_posix(), "")
+        return SimpleNamespace(stdout="", stderr=output.replace("{compiler}", label),
                                returncode=0)
 
     def fake_changed_paths(self, root, base_ref, worktree=True, include_untracked=True):
@@ -859,6 +861,12 @@ class RunTests(unittest.TestCase):
         self.changed.add(path)
         return path
 
+    def exact_digest(self, pairs, *inputs):
+        identities = [(name, hashlib.sha256((self.root / name).read_bytes().replace(b"\r\n", b"\n")).hexdigest())
+                      for name in sorted(inputs)]
+        data = json.dumps([sorted(pairs), identities], separators=(",", ":"))
+        return hashlib.sha256(data.encode("utf-8")).hexdigest()
+
     def deferral_branches(self, legacy):
         """Two independent changes from one base, in this test's temporary checkout."""
         self.write_baseline(Counter())
@@ -866,7 +874,7 @@ class RunTests(unittest.TestCase):
         for topic, source in (("audio", TU), ("render", OTHER)):
             git("checkout", "--quiet", "-b", topic, "main")
             (self.root / source).write_text("// changed\n", encoding="utf-8")
-            digest = hashlib.sha256(f"clang {source}\ngcc {source}".encode()).hexdigest()
+            digest = self.exact_digest([f"clang {source}", f"gcc {source}"], source)
             record = {"schema": 1, "selection": digest, "reason": f"reviewed {topic}"}
             if legacy:
                 (self.root / LEGACY).write_text(json.dumps(record), encoding="utf-8")
@@ -936,7 +944,7 @@ class RunTests(unittest.TestCase):
 
     def test_landed_exact_match_and_legacy_review_are_both_inert(self):
         self.write_baseline(Counter())
-        digest = hashlib.sha256(f"clang {TU}\ngcc {TU}".encode()).hexdigest()
+        digest = self.exact_digest([f"clang {TU}", f"gcc {TU}"], TU)
         self.record("exact.json", {"schema": 1, "selection": digest, "reason": "old exact review"})
         self.write_reviewed([f"gcc {TU}"])
         git = self.initial_history()
@@ -1028,7 +1036,7 @@ class RunTests(unittest.TestCase):
         self.write_baseline(Counter())
         self.changed = {self.tu}
         self.record("audio.json", {"schema": 2, "reviewed": [f"clang {TU}"], "reason": "clang run"})
-        digest = hashlib.sha256(f"clang {TU}\ngcc {TU}".encode()).hexdigest()
+        digest = self.exact_digest([f"clang {TU}", f"gcc {TU}"], TU)
         self.record("exact.json", {"schema": 1, "selection": digest, "reason": "exact review"})
         code, _, err = self.main("--max-pairs", "1", tu=None)
         self.assertEqual(code, 0, err)
@@ -1053,7 +1061,7 @@ class RunTests(unittest.TestCase):
     def test_malformed_record_after_exact_match_fails_closed_and_names_the_file(self):
         self.write_baseline(Counter())
         self.changed = {self.tu}
-        digest = hashlib.sha256(f"clang {TU}\ngcc {TU}".encode()).hexdigest()
+        digest = self.exact_digest([f"clang {TU}", f"gcc {TU}"], TU)
         self.record("exact.json", {"schema": 1, "selection": digest, "reason": "reviewed"})
         path = self.record("later.json", {})
         self.changed.remove(path)  # Even an unchanged record on the base must validate.
@@ -1131,6 +1139,40 @@ class RunTests(unittest.TestCase):
         for text in (out, err, summary.read_text(encoding="utf-8")):
             self.assertIn("schema 1", text)
 
+    def test_edit_to_unsampled_source_invalidates_exact_selection(self):
+        self.write_baseline(Counter())
+        self.changed = {self.tu, self.other}
+        args = ("--max-pairs", "1")
+        code, _, err = self.main(*args, tu=None)
+        self.assertEqual(code, sr.EXIT_DEFERRED, err)
+        self.write_override(selection=re.search(r'"selection": "([0-9a-f]{64})"', err)[1])
+        self.assertEqual(self.main(*args, tu=None)[0], 0)
+        self.other.write_text("// different unsampled input\n", encoding="utf-8")
+        self.assertEqual(self.main(*args, tu=None)[0], sr.EXIT_DEFERRED)
+        self.assertNotIn(f"g++:{OTHER}", self.compiled)
+
+    def test_partial_selection_rejects_changed_header_with_same_consumers(self):
+        self.write_baseline(Counter())
+        self.write_override(selection=self.fingerprint())
+        self.assertEqual(self.run_with(self.oversized())[0], 0)
+        self.header.write_text("// different input\n", encoding="utf-8")
+        self.assertEqual(self.run_with(self.oversized())[0], sr.EXIT_DEFERRED)
+
+    def test_exact_selection_uses_committed_inputs_only_in_ci(self):
+        self.write_baseline(Counter())
+        git = self.initial_history()
+        self.tu.write_text("// reviewed input\n", encoding="utf-8")
+        self.record("audio.json", {"schema": 1, "selection": self.exact_digest([f"clang {TU}", f"gcc {TU}"], TU),
+                                   "reason": "reviewed"})
+        git("add", TU, DEFERRALS)
+        git("commit", "--quiet", "-m", "review audio")
+        self.tu.write_text("// uncommitted change\n", encoding="utf-8")
+        args = ("--base-ref", "HEAD^", "--max-pairs", "1")
+        with mock.patch.object(sr.CT, "changed_paths", REAL_CHANGED_PATHS):
+            self.assertEqual(self.main(*args, tu=None)[0], sr.EXIT_DEFERRED)
+            code, _, err = self.main(*args, "--committed-only", tu=None)
+            self.assertEqual(code, 0, err)
+
     def test_an_override_for_another_selection_or_a_malformed_one_does_not_accept(self):
         self.write_baseline(Counter())
         self.write_override(selection="f" * 64)
@@ -1142,11 +1184,13 @@ class RunTests(unittest.TestCase):
                 self.assertEqual(self.run_with(self.oversized())[0], sr.EXIT_ERROR)
 
     def test_the_selection_fingerprint_names_the_pairs_not_their_order(self):
-        units = [("gcc", {"file": self.tu}), ("clang", {"file": self.other})]
-        expected = hashlib.sha256(f"clang {OTHER}\ngcc {TU}".encode("utf-8")).hexdigest()
-        self.assertEqual(sr.selection_fingerprint(self.root, units), expected)
-        self.assertEqual(sr.selection_fingerprint(self.root, units), sr.selection_fingerprint(self.root, units[::-1]))
-        self.assertNotEqual(sr.selection_fingerprint(self.root, units), sr.selection_fingerprint(self.root, units[:1]))
+        pairs = [f"gcc {TU}", f"clang {OTHER}"]
+        inputs = sr.selection_inputs(self.root, {self.tu, self.other})
+        expected = self.exact_digest(pairs, TU, OTHER)
+        self.assertEqual(sr.selection_fingerprint(pairs, inputs), expected)
+        self.assertEqual(sr.selection_fingerprint(pairs[::-1], inputs), expected)
+        self.assertNotEqual(sr.selection_fingerprint(pairs[:1], inputs), expected)
+        self.assertNotEqual(sr.selection_fingerprint(pairs, inputs[:1]), expected)
 
     def write_reviewed(self, reviewed, **fields):
         data = {"schema": 2, "reviewed": reviewed, "reason": "checked locally", **fields}
@@ -1175,7 +1219,7 @@ class RunTests(unittest.TestCase):
         # Only one compiler is new for each of these four files.
         new = {f"clang src/luminumbra_client/audio/Unit{i}.cpp" for i in range(4)}
         reviewed = sorted(set(self.oversized_pairs()) - new)
-        self.write_override(selection=hashlib.sha256("\n".join(reviewed).encode("utf-8")).hexdigest())
+        self.write_override(selection=self.exact_digest(reviewed, HEADER))
         self.assertEqual(self.run_with(patches)[0], sr.EXIT_DEFERRED)
         self.assertEqual(len(self.compiled), sr.DEFAULT_MAX_PAIRS)
         self.compiled.clear()
@@ -1204,7 +1248,7 @@ class RunTests(unittest.TestCase):
         self.assertIn(f"{sr.DEFAULT_MAX_PAIRS + 1} unreviewed", err)
         self.assertIn("extend the reviewed list after a full local run", err)
         self.assertIn(f"{DEFERRALS}/<slug>.json", err)
-        self.assertIn(hashlib.sha256("\n".join(self.oversized_pairs()).encode()).hexdigest(), err)
+        self.assertIn(self.exact_digest(self.oversized_pairs(), HEADER), err)
         self.assertNotIn("accepted reviewed override", out + err)
 
     def test_reviewed_pairs_do_not_hide_a_violation_at_the_limit_or_skip_a_small_selection(self):
@@ -1360,10 +1404,11 @@ class RunTests(unittest.TestCase):
             return self.main("--committed-only", *options, tu=None)
 
     def test_fast_scans_preserve_the_full_sample_and_fingerprint(self):
+        self.initial_history()
         code, _, err = self.reuse_fast_scans(self.oversized())
         self.assertEqual(code, sr.EXIT_DEFERRED, err)
         self.assertEqual(len(self.compiled), sr.DEFAULT_MAX_PAIRS)
-        fingerprint = hashlib.sha256("\n".join(self.oversized_pairs()).encode()).hexdigest()
+        fingerprint = self.exact_digest(self.oversized_pairs(), HEADER)
         self.assertIn(fingerprint, err)
         self.assertIn("reusing", err)
 
@@ -1432,19 +1477,71 @@ class RunTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(sorted(self.compiled), sorted([f"g++:{TU}", f"g++:{OTHER}", f"clang++:{TU}"]))
 
-    def with_template(self, consumers):
+    def with_template(self, consumers, *, external=False):
         """A changed header template whose generated header only some units reach."""
-        template, generated = self.root / TEMPLATE, self.root / GENERATED
-        for path in (template, generated):
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text("// generated\n", encoding="utf-8")
+        template = self.root / TEMPLATE
+        template.parent.mkdir(parents=True, exist_ok=True)
+        template.write_text("// generated\n", encoding="utf-8")
+        outputs = {}
+        for label in sr.COMPILERS:
+            header = self.root / GENERATED.replace("build/", f"build/{label}/")
+            header.parent.mkdir(parents=True, exist_ok=True)
+            header.write_text(f"// {label}\n", encoding="utf-8")
+            stamp = header.with_name(header.name + ".sha256")
+            stamp.write_text("".join(hashlib.sha256(p.read_bytes()).hexdigest() + "\n"
+                                     for p in (template, header)), encoding="ascii")
+            outputs[label] = header
 
         def dependencies(entry):
+            label = "clang" if "clang" in entry["arguments"][0] else "gcc"
+            generated = self.root / "vendor/core/EngineVersion.h" if external else outputs[label]
             return {entry["file"], generated} if entry["file"] in consumers else {entry["file"]}
         self.changed = {template}
         return [mock.patch.object(sr.CT, "select", REAL_SELECT),
                 mock.patch.object(sr.CT, "dependencies", side_effect=dependencies),
                 mock.patch.object(sr.CT, "configured_header_inputs", return_value=({}, True))]
+
+    def test_external_header_with_same_suffix_is_not_a_template_consumer(self):
+        self.write_baseline(Counter())
+        code, _, err = self.run_with(self.with_template({self.tu}, external=True))
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.compiled, [])
+
+    def test_external_header_with_same_suffix_is_not_an_owned_diagnostic(self):
+        self.write_baseline(Counter())
+        patches = self.with_template({self.tu})
+        self.output[TU] = gcc_line(str(self.root / "vendor/core/EngineVersion.h"), 4, "conversion")
+        code, out, err = self.run_with(patches)
+        self.assertEqual(code, 0, err)
+        self.assertIn("2 third-party ignored", out)
+
+    def test_template_edit_requires_reconfigure_before_scanning(self):
+        self.write_baseline(Counter())
+        patches = self.with_template({self.tu})
+        template = self.root / TEMPLATE
+        original = template.stat()
+        template.write_text("// edited after configure\n", encoding="utf-8")
+        os.utime(template, ns=(original.st_atime_ns, original.st_mtime_ns))
+        with mock.patch.object(sr.CT, "dependencies") as scan:
+            code, _, err = self.main(tu=None)
+        self.assertEqual(code, sr.EXIT_ERROR, err)
+        self.assertIn(TEMPLATE, err)
+        self.assertIn("cmake -S", err)
+        scan.assert_not_called()
+        self.assertEqual(self.compiled, [])
+        template.write_text("// generated\n", encoding="utf-8")
+        self.assertEqual(self.run_with(patches)[0], 0)
+
+    def test_wrong_generated_output_in_second_build_requires_reconfigure(self):
+        self.write_baseline(Counter())
+        self.with_template({self.tu})
+        header = self.root / GENERATED.replace("build/", "build/clang/")
+        header.write_text("// stale\n", encoding="utf-8")
+        code, _, err = self.main()
+        self.assertEqual(code, sr.EXIT_ERROR, err)
+        self.assertIn("build/clang", err.replace("\\", "/"))
+        self.assertIn("cmake -S", err)
+        self.assertEqual(self.compiled, [])
 
     def test_a_header_template_change_selects_the_units_that_include_the_generated_header(self):
         self.write_baseline(Counter())
@@ -1462,7 +1559,7 @@ class RunTests(unittest.TestCase):
     def test_a_generated_header_diagnostic_fails_the_ratchet_against_its_template(self):
         self.write_baseline(Counter())
         patches = self.with_template({self.tu})
-        self.output[TU] = gcc_line(str(self.root / GENERATED), 4, "conversion")
+        self.output[TU] = gcc_line(str(self.root / GENERATED.replace("build/", "build/{compiler}/")), 4, "conversion")
         code, _, err = self.run_with(patches)
         self.assertEqual(code, sr.EXIT_VIOLATION)
         self.assertIn(f"{TU} [gcc] {TEMPLATE} -Wconversion", err)
@@ -1472,7 +1569,7 @@ class RunTests(unittest.TestCase):
         self.write_baseline(Counter({(TU, "gcc", TEMPLATE, "conversion"): 1,
                                      (TU, "clang", TEMPLATE, "conversion"): 1}))
         patches = self.with_template({self.tu})
-        self.output[TU] = gcc_line(str(self.root / GENERATED), 4, "conversion")
+        self.output[TU] = gcc_line(str(self.root / GENERATED.replace("build/", "build/{compiler}/")), 4, "conversion")
         self.assertEqual(self.run_with(patches)[0], 0)
 
     def test_explicit_whole_scope_and_named_runs_are_never_deferred(self):
@@ -1631,10 +1728,12 @@ class RunTests(unittest.TestCase):
         self.assertIn("full_tree_inputs", err)
 
     def test_full_tree_inputs_change_when_the_pull_requests_own_inputs_change(self):
-        for edit in ("cmake", "header", "new cmake input"):
+        for edit in ("cmake", "header", "new cmake input", "unsampled source"):
             with self.subTest(edit=edit):
                 self.setUp()
                 git = self.topic_history()
+                if edit == "unsampled source":
+                    self.other.write_text("// first edit\n", encoding="utf-8")
                 record = self.local_suggestion()
                 self.commit_record(git, {**record, "reason": "reviewed"})
                 if edit == "cmake":
@@ -1643,6 +1742,8 @@ class RunTests(unittest.TestCase):
                                      encoding="utf-8")
                 elif edit == "header":
                     self.header.write_text("// a different shared header edit\n", encoding="utf-8")
+                elif edit == "unsampled source":
+                    self.other.write_text("// second edit\n", encoding="utf-8")
                 else:
                     (self.root / "cmake").mkdir()
                     (self.root / "cmake/extra.cmake").write_text("set(EXTRA ON)\n", encoding="utf-8")
@@ -1692,7 +1793,7 @@ class RunTests(unittest.TestCase):
                 git("rm", "--quiet", "--cached", "cmake/extra.cmake")
         self.assertIsNone(sr.full_tree_inputs_fingerprint(self.root, "main", {self.tu}, committed_only=True))
 
-    def test_legacy_exact_selection_records_still_validate(self):
+    def test_pair_only_selection_records_validate_but_require_refresh(self):
         git = self.topic_history()
         self.local_suggestion()
         self.ci_merge(git)
@@ -1702,11 +1803,11 @@ class RunTests(unittest.TestCase):
         self.commit_record(git, {"schema": 1, "selection": digest, "reason": "legacy exact review"})
         self.ci_merge(git)
         code, _, err = self.ci_run()
-        self.assertEqual(code, 0, err)
-        self.assertIn(f"(selection {digest}): legacy exact review", err)
+        self.assertEqual(code, sr.EXIT_DEFERRED, err)
+        self.assertIn(f"--refresh-deferral {DEFERRALS}/topic.json", err)
         self.assertNotIn("warning", err)
 
-    def test_stale_legacy_selection_from_devel_unit_changes_passes_with_the_replacement(self):
+    def test_stale_selection_from_devel_unit_changes_passes_with_the_replacement(self):
         for full, change in ((True, "added"), (False, "added"), (False, "removed")):
             with self.subTest(full=full, change=change):
                 self.setUp()
@@ -1714,8 +1815,8 @@ class RunTests(unittest.TestCase):
                 tip = self.local_suggestion(full)
                 pairs = [f"{label} {path}" for label in sr.COMPILERS
                          for path in (TU, self.REMOVED, *([OTHER] if full else []))]
-                legacy = hashlib.sha256("\n".join(sorted(pairs)).encode()).hexdigest()
-                self.commit_record(git, {"schema": 1, "selection": legacy, "reason": "legacy review"})
+                previous = self.exact_digest(pairs, HEADER, self.CMAKE)
+                self.commit_record(git, {"schema": 1, "selection": previous, "reason": "reviewed inputs"})
                 git("checkout", "--quiet", "main")
                 if change == "added":
                     self.add_unit(self.ADDED)
@@ -1732,26 +1833,24 @@ class RunTests(unittest.TestCase):
                         code, out, err = self.main("--committed-only", "--base-ref", "HEAD^1", "--max-pairs", "1",
                                                    tu=None)
                 self.assertEqual(code, 0, err)
-                self.assertIn(f"strict ratchet warning: {DEFERRALS}/topic.json pins the stale selection {legacy}",
+                self.assertIn(f"strict ratchet warning: {DEFERRALS}/topic.json pins the stale selection {previous}",
                               err)
                 self.assertIn("::warning title=Strict ratchet stale deferral::", out)
                 self.assertIn(f"--refresh-deferral {DEFERRALS}/topic.json", err)
                 self.assertIn("(stale_selection ", err)
                 replacement = json.loads(re.search(r"Replace the record with (\{.*?\}) or run", err)[1])
-                self.assertEqual(replacement["reason"], "legacy review")
+                self.assertEqual(replacement["reason"], "reviewed inputs")
                 if full:
                     self.assertEqual(replacement["full_tree_inputs"], tip["full_tree_inputs"])
                 else:
                     self.assertIn("selection", replacement)
-                    self.assertNotEqual(replacement["selection"], legacy)
+                    self.assertNotEqual(replacement["selection"], previous)
 
     def test_a_stale_selection_is_only_excused_by_base_side_unit_changes(self):
         git = self.topic_history(extra_units=(self.REMOVED,))
-        self.local_suggestion(False)
+        tip = self.local_suggestion(False)
         # The pull request itself adds a consumer after its record was written.
-        self.commit_record(git, {"schema": 1, "selection": hashlib.sha256("\n".join(sorted(
-            f"{label} {path}" for label in sr.COMPILERS for path in (TU, self.REMOVED))).encode()).hexdigest(),
-            "reason": "outdated review"})
+        self.commit_record(git, {**tip, "reason": "outdated review"})
         self.add_unit(self.ADDED)
         git("add", self.ADDED)
         git("commit", "--quiet", "-m", "topic adds a consumer")

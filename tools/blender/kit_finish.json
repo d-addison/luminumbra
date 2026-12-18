@@ -1,0 +1,27 @@
+{
+  "default": "matte_dielectric",
+  "extensions": ["KHR_materials_clearcoat", "KHR_materials_sheen", "KHR_materials_specular"],
+  "classes": {
+    "matte_dielectric": {
+      "metallic_max": 0,
+      "metallic_texture_p99_max": 0.05,
+      "roughness_median_min": 0.65,
+      "roughness_p5_min": 0.50,
+      "luminance_min": 0.03,
+      "luminance_max": 0.80,
+      "forbid": ["KHR_materials_clearcoat", "KHR_materials_sheen"],
+      "specular_max": 0.5
+    },
+    "painted_worn_metal": {
+      "metallic_max": 1,
+      "roughness_median_min": 0.45,
+      "roughness_p5_min": 0.30,
+      "luminance_min": 0.35,
+      "luminance_when_metallic_above": 0.5,
+      "forbid": ["KHR_materials_clearcoat"]
+    },
+    "glass": {
+      "forbid": []
+    }
+  }
+}
