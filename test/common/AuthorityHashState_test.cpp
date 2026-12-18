@@ -5,6 +5,7 @@
 #include "luminumbra_common/persistence/SaveTransaction.h"
 #include "luminumbra_common/persistence/SimulationPendingState.h"
 #include "luminumbra_common/persistence/WorldSaveService.h"
+#include "luminumbra_common/replay/ReplayStream.h"
 
 #include <gtest/gtest.h>
 
@@ -148,17 +149,30 @@ TEST_F(AuthorityHashStateTest, RetainedDepositsIncludeMultiplicityAndIgnoreInser
 
 TEST_F(AuthorityHashStateTest, PendingContinuationMatchesUninterruptedRun) {
     for (auto* session : {&first, &second}) {
-        session->GetSimulationEventBus().publish(4, "region.visit", "east", 2);
-        session->GetSimulationEventBus().publish(4, "region.visit", "west", -1);
-        session->GetSimulationEventBus().publish(12, "region.visit", "north");
+        auto& events = session->GetSimulationEventBus();
+        EXPECT_EQ(events.schedule_at(4, "region.visit", "east", 2), 0u);
+        const auto cancelled = events.schedule_at(4, "region.visit", "south");
+        EXPECT_EQ(
+            events.schedule_after(session->GetSimulationClock(), 4, "region.visit", "west", -1),
+            2u);
+        EXPECT_EQ(events.schedule_at(4, "region.visit", "central", 2), 3u);
+        EXPECT_EQ(events.schedule_at(12, "region.visit", "north"), 4u);
+        ASSERT_TRUE(events.cancel(cancelled));
         ASSERT_NO_FATAL_FAILURE(Advance(*session, 2));
     }
+    const auto pending = [](const GameSession& session) {
+        return P::SimulationPendingState::capture(session.GetSimulationEventBus(), nullptr)
+            .encode();
+    };
+    const auto before = pending(first);
     const auto checkpoint = Hash(first);
     ASSERT_EQ(checkpoint, Hash(second));
     ASSERT_TRUE(first.SaveWorldState());
     EXPECT_EQ(Hash(first), checkpoint);
     ASSERT_TRUE(first.LoadWorld(first.GetMetadata().worldId)) << first.GetWorldOpenError();
     EXPECT_EQ(Hash(first), checkpoint);
+    EXPECT_EQ(pending(first), before);
+    EXPECT_EQ(first.GetSimulationEventBus().pending_usage().count, 4u);
     std::vector<std::string> resumed, uninterrupted;
     first.GetSimulationEventBus().subscribe(
         [&](const auto& event) { resumed.push_back(event.payload); });
@@ -169,10 +183,60 @@ TEST_F(AuthorityHashStateTest, PendingContinuationMatchesUninterruptedRun) {
         ASSERT_NO_FATAL_FAILURE(Advance(second, 1));
         EXPECT_EQ(Hash(first), Hash(second));
     }
-    EXPECT_EQ(uninterrupted, (std::vector<std::string>{"west", "east"}));
+    EXPECT_EQ(uninterrupted, (std::vector<std::string>{"west", "east", "central"}));
     EXPECT_EQ(resumed, uninterrupted);
     EXPECT_EQ(first.GetSimulationEventBus().pending_count(), 1u);
-    EXPECT_EQ(first.GetSimulationEventBus().next_sequence(), 3u);
+    EXPECT_EQ(first.GetSimulationEventBus().next_sequence(), 5u);
+}
+
+TEST_F(AuthorityHashStateTest, RecordedInputReplaysConditionalAlarmOnTheSameTick) {
+    namespace replay = Luminumbra::Replay;
+    const auto path = (root.path() / "alarms.lrec1").string();
+    replay::ReplayWriter writer;
+    auto header = replay::CaptureReplayHeader(first, 0, 0);
+    header.start_world_hash = Hash(first);
+    ASSERT_TRUE(writer.Open(path, header));
+    const auto bind = [](GameSession& session, std::vector<std::uint64_t>& fired) {
+        session.GetSimulationEventBus().subscribe_when(
+            [](const auto& event) { return event.topic == "alarm" && event.payload == "armed"; },
+            [&](const auto&) { fired.push_back(session.GetSimulationClock().tick_count()); });
+    };
+    // The game interprets the input byte as a delay from the previous boundary.
+    const auto apply = [](GameSession& session, const std::vector<std::uint8_t>& inputs) {
+        for (const auto delay : inputs) {
+            auto& bus = session.GetSimulationEventBus();
+            const auto id =
+                bus.schedule_after(session.GetSimulationClock(), delay, "alarm", "armed");
+            ASSERT_TRUE(bus.next_sequence() > id);
+        }
+        ASSERT_NO_FATAL_FAILURE(Advance(session, 1));
+    };
+    std::vector<std::uint64_t> recorded, played;
+    std::vector<std::string> hashes;
+    bind(first, recorded);
+    replay::RegionScheduleTrace schedule;
+    for (std::uint64_t tick = 1; tick <= 4; ++tick) {
+        std::vector<std::uint8_t> inputs;
+        if (tick == 1)
+            inputs = {4, 2};
+        writer.RecordInput(tick, inputs);
+        ASSERT_NO_FATAL_FAILURE(apply(first, inputs));
+        schedule.emplace_back(tick, first.GetRegionSchedule().digest);
+        hashes.push_back(Hash(first));
+    }
+    ASSERT_TRUE(writer.Finalize(4, &schedule));
+    const auto contents = replay::ReadReplay(path);
+    if (!contents.has_value())
+        FAIL() << "Missing alarm replay";
+    ASSERT_EQ(contents->header.start_world_hash, Hash(second));
+    ASSERT_EQ(contents->inputs.size(), hashes.size());
+    bind(second, played);
+    for (const auto& input : contents->inputs) {
+        ASSERT_NO_FATAL_FAILURE(apply(second, input.inputs));
+        EXPECT_EQ(Hash(second), hashes.at(input.tick - 1));
+    }
+    EXPECT_EQ(recorded, (std::vector<std::uint64_t>{2, 4}));
+    EXPECT_EQ(played, recorded);
 }
 
 TEST(SimulationPendingStateTest, FirstLedgerCannotBlessUnindexedPendingBytes) {

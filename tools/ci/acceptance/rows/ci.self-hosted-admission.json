@@ -1,7 +1,7 @@
 {
   "id": "ci.self-hosted-admission",
   "source": "docs/development.md#linux-worker-admission-tooling",
-  "statement": "A one-shot Linux admission component authenticates a trusted listener channel, binds same-repository push or pull-request metadata to a private job/run/attempt plan, and refuses invalid assignments before worker creation. It executes a protected descriptor with sealed assignment stdin, separate worker credentials and a fresh environment. Registered offline regressions model privileged ownership and account transitions; they do not qualify a deployed host. No Linux routing is enabled. Listener/worker integration, authenticated metadata normalization, descendant containment, cancellation, startup/lifetime bounds, replay prevention and integrated host qualification remain required before activation; LUM_SELF_HOSTED defaults to disabled.",
+  "statement": "A one-shot Linux supervisor authenticates a local service bridge, normalizes one same-repository push or pull request, and checks both LUM_SELF_HOSTED gates and a durable replay reservation before worker creation. The worker receives sealed stdin, separate credentials, a clean environment and pre-exec cgroup containment. The supervisor handles cancellation, lifetime and descendant cleanup. Offline controls model privileged transitions and cgroup operations. The read-only qualifier checks policy and host prerequisites. Pinned service and worker integration and deployed-host evidence remain pending. Linux routing stays disabled.",
   "status": "partial",
   "evidence": [
     {
@@ -18,8 +18,20 @@
     },
     {
       "kind": "script",
-      "ref": "tools/ci/self_hosted_listener.py",
-      "planned": "Implement pinned listener/worker integration, containment and deployed-host qualification before activation; owner: maintainers"
+      "ref": "tools/ci/self_hosted_listener.py"
+    },
+    {
+      "kind": "script",
+      "ref": "tools/ci/qualify_self_hosted.py"
+    },
+    {
+      "kind": "ctest",
+      "ref": "SelfHostedListenerContract"
+    },
+    {
+      "kind": "script",
+      "ref": "tools/ci/test_self_hosted_integration.py",
+      "planned": "Verify the pinned service bridge and worker with integrated host qualification before activation; owner: maintainers"
     }
   ],
   "requirements": []

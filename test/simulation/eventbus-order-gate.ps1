@@ -7,23 +7,26 @@ $ErrorActionPreference = "Stop"
 $RepoRoot = Resolve-Path (Join-Path $PSScriptRoot "../..")
 $SourcePath = Join-Path $RepoRoot "src/luminumbra_common/simulation/SimulationEventBus.cpp"
 $HeaderPath = Join-Path $RepoRoot "src/luminumbra_common/simulation/SimulationEventBus.h"
+$QueuePath = Join-Path $RepoRoot "src/luminumbra_common/core/OrderedEventBus.h"
 $TestPath = Join-Path $RepoRoot "test/simulation/eventbus_order_gate_test.cpp"
 $ArtifactDir = Join-Path $RepoRoot "build/$BuildPreset/test-artifacts/simulation"
 $ArtifactPath = Join-Path $ArtifactDir "eventbus-replay.json"
 
-foreach ($path in @($SourcePath, $HeaderPath, $TestPath)) {
+foreach ($path in @($SourcePath, $HeaderPath, $QueuePath, $TestPath)) {
     if (-not (Test-Path $path)) {
         throw "Missing simulation event bus order gate file: $path"
     }
 }
 
 $source = Get-Content $SourcePath -Raw
-$header = Get-Content $HeaderPath -Raw
+$adapter = Get-Content $HeaderPath -Raw
+$header = Get-Content $QueuePath -Raw
 $test = Get-Content $TestPath -Raw
 
 $sourceChecks = @(
-    @{ name = "ordered bus assigns monotonic sequence ids"; passed = ($source -match "next_sequence_\+\+" -and $header -match "std::uint64_t\s+publish") },
-    @{ name = "same tick delivery is stable by lane then sequence"; passed = ($source -match "std::stable_sort" -and $source -match "lhs\.event\.lane" -and $source -match "lhs\.event\.sequence") },
+    @{ name = "session uses the installed queue"; passed = ($adapter -match "core::BasicOrderedEventBus<SimulationEvent>") },
+    @{ name = "ordered bus assigns monotonic sequence ids"; passed = ($header -match "\+\+next_sequence_" -and $header -match "std::uint64_t\s+publish") },
+    @{ name = "same tick delivery is stable by lane then sequence"; passed = ($header -match "std::stable_sort" -and $header -match "lhs\.event\.lane" -and $header -match "lhs\.event\.sequence") },
     @{ name = "future tick events remain queued until eligible"; passed = ($header -match "first_future->event\.tick <= inclusive_tick" -and $test -match "pending_count\(\) != 2") },
     @{ name = "replay emits deterministic checksum"; passed = ($source -match "eventbus_order_checksum" -and $source -match "fnv1a64") },
     @{ name = "gate artifact records delivered order"; passed = ($test -match "expected_order" -and $source -match "describe_event_order") }
@@ -68,6 +71,7 @@ $artifact = [ordered]@{
     event_bus = [ordered]@{
         source = "src/luminumbra_common/simulation/SimulationEventBus.cpp"
         header = "src/luminumbra_common/simulation/SimulationEventBus.h"
+        queue_header = "src/luminumbra_common/core/OrderedEventBus.h"
         test = "test/simulation/eventbus_order_gate_test.cpp"
         order_contract = "tick_then_lane_then_sequence"
         same_tick_fifo = $true
