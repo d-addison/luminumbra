@@ -600,6 +600,10 @@ def _run_claimed(plan, job, root, shard, bindings, executor, directory, batch, d
     work.mkdir()
 
     environment = {**os.environ, **bindings.environment}
+    # A saved plan can run in a fresh interpreter. A direct gtest launch
+    # bypasses the repeat producer's dump lock, WER preflight and receipt.
+    if executor is None and job.family == "repeats":
+        executor = plan_module.load_family(job.family).executor_for(bindings)
     executor = executor or SubprocessExecutor()
     wait = bindings.lock_wait_seconds
     gpu = bindings.locks.get("gpu", str(root / "locks" / "gpu.lock"))
@@ -674,7 +678,11 @@ def _run_claimed(plan, job, root, shard, bindings, executor, directory, batch, d
 
 
 def _run_inproc(plan, job, shard, bindings, directory, batch):
-    handler = INPROC_HANDLERS.get(job.argv[0].partition(":")[2])
+    name = job.argv[0].partition(":")[2]
+    if name not in INPROC_HANDLERS and job.family in plan_module.FAMILY_MODULES:
+        # Plan.load validates the jobs without importing their producer modules.
+        plan_module.load_family(job.family)
+    handler = INPROC_HANDLERS.get(name)
     if handler is None:
         return _blocked(plan, batch, job, shard, directory, "unknown-inproc-handler")
     produced = handler(job, {"resolve": bindings.resolve})

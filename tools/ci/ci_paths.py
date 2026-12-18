@@ -368,7 +368,7 @@ COVERED_PYTHON_FILES = (
 
 # CI infrastructure and executable test/validation entrypoints cannot exempt
 # themselves from native qualification. Keep this ahead of the Python allowlist.
-CI_PREFIXES = ("tools/ci/", ".github/workflows/", "scripts/")
+CI_PREFIXES = ("tools/ci/", ".github/workflows/", "scripts/", "tools/sdk/", "test/sdk/")
 CI_ENTRYPOINTS = (
     set(PYTHON_TESTS)
     | {command[0] for command in python_self_check_commands()}
