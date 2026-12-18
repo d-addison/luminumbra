@@ -1998,6 +1998,8 @@ if(BUILD_TESTING)
                 --root "${CMAKE_SOURCE_DIR}")
     set_tests_properties(AcceptanceMatrixTree
         PROPERTIES LABELS "hygiene;tools" TIMEOUT 30)
+    add_test(NAME FoliagePackContract
+        COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/assets/test_foliage_pack.py")
     add_test(
         NAME PublicAssetInventory
         COMMAND "${Python3_EXECUTABLE}"
@@ -2098,6 +2100,11 @@ if(BUILD_TESTING)
         NAME SelfHostedAdmissionContract
         COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_self_hosted_admission.py")
     set_tests_properties(SelfHostedAdmissionContract
+        PROPERTIES LABELS "ci;tools" TIMEOUT 30)
+    add_test(
+        NAME SelfHostedListenerContract
+        COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_self_hosted_listener.py")
+    set_tests_properties(SelfHostedListenerContract
         PROPERTIES LABELS "ci;tools" TIMEOUT 30)
     # Disjoint policy partitions preserve every unittest case and the 30s deadline.
     # Direct Python invocation and unittest discovery still execute the full suite.

@@ -423,56 +423,154 @@ merge; offline policy tests do not establish hosted-runner qualification.
 
 ### Linux worker admission tooling
 
-`tools/ci/self_hosted_admission.py` supplies a one-shot admission component for a
-trusted Linux listener adapter. No workflow calls it and no Linux job is routed
-to a self-hosted runner. The existing Windows daily runner is unchanged.
-`LUM_SELF_HOSTED` remains an opt-in and kill switch: the host-owned launch plan
-defaults to disabled and accepts only the case-insensitive string `true`.
-Changing a workflow, its environment or its runner labels cannot supply that plan.
+**Linux self-hosted routing is disabled.** Keep Linux instances offline, leave
+the repository variable `LUM_SELF_HOSTED` unset or false, and keep the host
+switch off. No workflow calls this tooling. Existing checks, labels, workflow
+trust and the Windows daily runner are unchanged. Routing requires a separate
+owner-approved change.
 
-The threat model treats workflow code, action code, shell startup files, event
-files and the job account as hostile, including leftovers from an earlier job.
-The operating system, root supervisor, separately privileged listener, installed
-worker adapter and their configuration are trusted. The supervisor must start
-with an absolute protected Python interpreter, `-I -B`, a clean environment and
-root-protected imports outside the checkout. This Python module cannot protect
-its own interpreter startup. A stock job-start hook cannot enforce admission:
-`always()`, `failure()` and shell startup can execute despite hook denial.
+#### Where admission happens
 
-The listener must authenticate the service assignment, derive its normalized
-metadata, and supply the corresponding private `LaunchPlan` before job code can
-execute. The supervisor verifies Linux Unix-stream peer PID and UID against that
-plan, then reads a four-byte network-order length, at most 65536 UTF-8 JSON bytes,
-and EOF from the listener's write-half closure. One channel carries one assignment.
-Duplicate keys, unknown or missing fields, invalid identities, external head/base
-repositories and cancellation refuse execution. Job UUID, run ID and attempt must
-match the private plan. Only same-repository push and pull-request events are
-accepted; other events fail closed. Pull requests bind head and execution revisions
-and their merge ref; pushes bind matching head/execution revisions and their ref.
-Reads and the final pre-launch decision share a five-second monotonic deadline.
+A job-start hook runs too late. Bash can process `BASH_ENV` before the hook,
+and a failed hook can still leave `always()`, `failure()` or `cancelled()` steps
+eligible. A fork can request labels directly. Treat workflows, actions, event
+files, environment variables, checkout contents and the job account as hostile.
 
-Before creating a worker, the supervisor opens a fixed native ELF executable
-through retained directory descriptors, refuses symlinks and job-writable or
-non-root-owned components, and executes that same descriptor. The exact admitted
-JSON bytes become sealed anonymous stdin. The child receives only fixed PATH and
-LANG settings, no supplementary groups, a separate non-root account, a private
-session and a restrictive umask. No shell, checkout import or job environment is
-consulted. Any exception is a terminal refusal; the listener must never fall back
-to an alternate worker. The returned process belongs to the trusted listener.
-The worker adapter must consume this stdin contract; a stock Runner.Worker is
-not compatible with it. The registered `SelfHostedAdmissionContract` covers policy,
-refusals, process creation, descriptor binding and shell-startup sentinels; it
-models privileged ownership and account transitions and is not host qualification.
+`tools/ci/self_hosted_listener.py` is a single-threaded, one-assignment Linux
+supervisor. Its trust boundary is a private, accepted Unix stream on stdin from
+a dedicated local service bridge. The bridge must authenticate the actual
+service assignment, bind its dispatch and event, and obtain the repository
+variable independently of job inputs. Before reading, the supervisor checks
+the [Unix peer credentials](https://man7.org/linux/man-pages/man7/unix.7.html)
+for a positive PID and the exact policy UID and GID. The host
+must reserve that account exclusively for the bridge and prevent descriptor
+sharing. The supervisor does not implement the remote Actions protocol.
+A stock listener hook or stock worker cannot consume this contract.
 
-Activation still requires a pinned listener/worker adapter with no alternate
-launch path, authenticated assignment normalization, supervisor credential and
-filesystem isolation, and per-job descendant containment established before
-launch. The listener must enforce cancellation, startup and lifetime deadlines,
-stop and reap every job descendant, and prevent replay before taking another job.
-Host qualification must exercise direct label requests, status and cancellation
-conditions, action preparation, containers, pre/post actions, startup injection,
-prior-job tampering and independent runner instances. Keep Linux instances offline
-and `LUM_SELF_HOSTED` unset until that integrated qualification succeeds.
+The bridge sends a four-byte network-order length, one UTF-8 JSON object of at
+most 65536 bytes, then closes its write half. It keeps its read half open for
+the lifetime of that job and closes the connection to cancel. Unknown fields,
+duplicate keys, extra frames, malformed identities, cancellation, disconnects
+and unsupported events deny execution. The dispatch fields are exactly
+`job_id` (nonzero lowercase UUID), positive integer `run_id` and `run_attempt`,
+`LUM_SELF_HOSTED` (string), `repository`, `event`, `ref`, `revision`, `cancelled`
+(boolean false) and `payload`. The payload is a strict projection.
+
+- For `push`, send `repository.full_name`, `ref` and `after`. The ref and SHA must
+  match the dispatch.
+- For `pull_request`, send `repository.full_name`, `number`, `pull_request.number`,
+  `pull_request.head.repo.full_name`, `pull_request.head.sha` and
+  `pull_request.base.repo.full_name`. Both numbers must identify the dispatched
+  merge ref. The dispatch carries the execution SHA separately from the head SHA.
+  All repository identities must equal `d-addison/luminumbra`.
+
+`tools/ci/self_hosted_admission.py` validates the normalized record against the
+dispatch plan and opens the fixed ELF adapter through protected descriptors.
+Admission uses one five-second monotonic deadline. The supervisor exclusively
+creates and syncs a permanent job UUID entry before launch. A retry after an
+exec failure needs a new UUID. Never clear or roll back the replay directory.
+Multiple instances eligible for the same assignment need the same durable,
+atomic replay store.
+
+The normalized record retains the dispatch fields except `payload` and
+`LUM_SELF_HOSTED`. It adds `head_repository`, `base_repository`, `head_revision`
+and `pull_request` (number or null). Pushes use the dispatch repository on
+both sides. The adapter receives the JSON directly on sealed stdin without
+the length prefix.
+
+The adapter gets a new session, a non-root UID and GID, no supplementary
+groups, a private umask and only fixed `PATH` and `LANG`. Standard output
+and error go to the null device. The adapter
+must run only the exact admitted job. The supervisor enables no-new-privileges
+and acts as a [child subreaper](https://man7.org/linux/man-pages/man2/PR_SET_CHILD_SUBREAPER.2const.html).
+Before exec the child joins the locked [cgroup v2](https://docs.kernel.org/admin-guide/cgroup-v2.html)
+through a pre-opened control and closes that handle. A failed join prevents
+exec. On cancellation, source loss, host switch failure, SIGTERM, SIGHUP,
+SIGINT, lifetime expiry, worker failure or normal completion, the supervisor
+kills the entire leaf, reaps the worker and adopted descendants, and checks
+that the leaf is empty. Cleanup has a five-second bound. Treat any error or
+supervisor crash as a stop condition. Quarantine the instance and verify the
+leaf and replay state before reuse. There is no alternate launch path.
+
+#### Host policy and read-only qualification
+
+Use reviewed root-owned copies of all three Python files, a protected absolute
+interpreter, isolated Python with `-I -B -S`, a clean service environment and
+a fixed absolute policy argument outside all job directories. Never start the
+privileged interpreter from a checkout, shell hook or workflow. The host must
+protect interpreter startup, imports, the supervisor, bridge, worker and their
+dependencies. Each policy is a strict JSON object. These are example values
+for an offline instance.
+
+```json
+{
+  "source_uid": 2101,
+  "source_gid": 2101,
+  "worker_uid": 2102,
+  "worker_gid": 2102,
+  "command": ["/opt/lum-ci/worker-adapter"],
+  "home": "/var/empty/lum-ci",
+  "state": "/var/lib/lum-ci/admitted",
+  "cgroup": "/sys/fs/cgroup/lum-ci/worker",
+  "LUM_SELF_HOSTED": "/etc/lum-ci/LUM_SELF_HOSTED",
+  "max_seconds": 3600
+}
+```
+
+All paths must be absolute and canonical. Protect every component against
+symlinks and group or other writes. The policy, switch, empty account home,
+state directory, cgroup leaf and native adapter must be root-owned. The
+adapter must be executable by the worker after the privilege drop. Give the
+replay directory mode 0700 on durable storage. Reserve an empty, unfrozen
+cgroup v2 domain leaf per instance, with no delegation or writable migration
+controls available to jobs. Give each instance a dedicated non-login worker
+account with a private primary group and no supplementary groups. Use a
+separate disposable work area for each job. The lifetime in seconds is a
+positive integer capped at 3600. It does not change workflow timeouts.
+
+The host switch file contains `false` while offline. Only a case-insensitive
+`true` in **both** the host file and the trusted dispatch permits launch. The
+file accepts one optional final newline. The host switch is checked again
+before creation and while the job runs. Missing or invalid values fail closed.
+
+On a separate offline candidate, an operator can run the reviewed copy of
+`tools/ci/qualify_self_hosted.py` with the same privileges as the supervisor.
+
+```sh
+/usr/bin/python3 -I -B -S /opt/lum-ci/qualify_self_hosted.py /etc/lum-ci/policy.json
+```
+
+The script prints PASS or FAIL for the policy, account separation, empty
+protected home, protected ELF, private replay store, empty cgroup and writable
+controls, and switch readability. An off switch passes the readability check.
+A failure returns nonzero. The script checks directory entries without reading
+home files. It makes no reservations, writes no controls and starts no worker.
+A pass cannot establish service provenance, sudo policy, isolation of external
+credentials, actual migration or cleanup.
+
+#### Evidence required before routing
+
+1. Review and pin the service bridge and stdin-compatible worker, disable
+   unreviewed updates, and verify the only launch path on an isolated candidate.
+   Confirm the bridge authenticates assignments and cancellation and that the
+   adapter binds the admitted identity to the exact job before any preparation.
+2. Provision separate accounts, protected files, durable replay storage and
+   isolated per-instance cgroups and work areas. Audit sudo, service sockets,
+   credentials, cgroup permissions and crash recovery. Record all qualification
+   results and installed versions outside the checkout.
+3. Exercise same-repository push and PR admission and direct-label fork refusal
+   with synthetic service traffic while routing remains off. Verify no denied
+   job starts a status step, shell, checkout, action preparation, container or
+   pre/post action. Test malformed and repeated deliveries, startup injection,
+   switch-off, cancellation, expiry, escaped sessions, restart, prior-job
+   tampering and concurrent instances. Verify real privilege drop, sealed input,
+   empty cgroups and complete reaping without affecting another instance.
+4. Submit the evidence for owner review in a separate routing change. Keep the
+   switch off pending explicit approval. The offline `SelfHostedAdmissionContract`
+   and `SelfHostedListenerContract` suites model privileged account transitions
+   and cgroup controls. They do not qualify an installation.
+
+### Hosted validation and required checks
 
 For ready pull requests needing native validation, ASan first runs a Python-only
 fast lane with the `ChangedTranslationUnitsContract` and

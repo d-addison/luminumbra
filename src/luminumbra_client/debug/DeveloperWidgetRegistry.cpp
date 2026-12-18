@@ -374,6 +374,13 @@ std::vector<WidgetDef> BuiltinDeveloperWidgets() {
         false,
         -1,
         false);
+    add("world.regions",
+        "Region ledger",
+        "Inspection",
+        "Inspect active, reduced and frozen regions, field pages and water cursors",
+        false,
+        -1,
+        false);
     add("world.creature_labels",
         "Creature labels",
         "Inspection",
