@@ -18,6 +18,10 @@ from test_parts_library import identity
 sys.path.insert(0, str(parts.ROOT / "tools"))
 from ppm_to_png import write_png
 
+# Set from the command line by the KitTurntable CTest. Unittest discovery over
+# tools/assets imports this module without them, so the render tests skip.
+args = None
+
 
 def fixture(directory, fault=""):
     doc, binary = make_document(skinned=False)
@@ -66,6 +70,11 @@ class Turntable(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
 
+    def tools(self):
+        if args is None:
+            self.skipTest("render tests need --processor and --renderer")
+        return args.processor, args.renderer
+
     def test_missing_response(self):
         for peak in (0, 0.01, 0.015, float("nan")):
             with self.subTest(peak=peak), self.assertRaisesRegex(ValueError, "missing finish"):
@@ -84,7 +93,7 @@ class Turntable(unittest.TestCase):
                             ("magenta", "magenta"), ("black", "black pixel")):
             with self.subTest(fault=fault), self.assertRaisesRegex(ValueError, rule):
                 turntable.capture(fixture(self.root, fault), self.root / fault,
-                                  args.processor, args.renderer)
+                                  *self.tools())
 
     def test_good_repeat(self):
         # Exercise the v2 prop catalog, archive verifier and the actual output
@@ -113,10 +122,10 @@ class Turntable(unittest.TestCase):
         kit = parts.catalog(catalog)[key]
         directory = parts.fetch(kit, self.root / "root", self.root / "cache", archive=archive)
         output = self.root / "output"
-        turntable.render_kit(kit, directory, output, args.processor, args.renderer)
+        turntable.render_kit(kit, directory, output, *self.tools())
         expected = hashes(output)
         self.assertEqual(len(expected), 34)
-        turntable.render_kit(kit, directory, output, args.processor, args.renderer)
+        turntable.render_kit(kit, directory, output, *self.tools())
         self.assertEqual(expected, hashes(output))
         first = output / part["id"]
         result = json.loads((first / "part.json").read_bytes())
@@ -141,7 +150,7 @@ class Turntable(unittest.TestCase):
         kit = parts.catalog()[parts.FIXTURE]
         directory = parts.fetch(kit, self.root / "root", self.root / "cache")
         first = self.root / "evidence"
-        turntable.render_kit(kit, directory, first, args.processor, args.renderer)
+        turntable.render_kit(kit, directory, first, *self.tools())
         sheet = (first / "contact.png").read_bytes()
         self.assertTrue(sheet.startswith(b"\x89PNG\r\n\x1a\n"))
         manifest = json.loads((directory / "manifest.json").read_bytes())

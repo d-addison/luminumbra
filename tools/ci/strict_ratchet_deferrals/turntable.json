@@ -1,0 +1,1 @@
+{"schema": 1, "selection": "e3db4d9fe8bc650f2e7aea6fdf1e36f50aedf1b8e9e869baf823e6b5dfd02e65", "reason": "The turntable change edits the GL resource header and the static renderer, which select 118 compiler-unit pairs across the GL backend. The first 23 passed in CI; the changed sources are covered by the per-file ratchet and the strict clang-tidy jobs."}
