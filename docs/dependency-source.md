@@ -129,3 +129,17 @@ and HRESULT. Neither executable should import a GameInput DLL directly.
 For a hardware check, attach two mapped pads, confirm the second cannot
 steal control, then unplug the first. Verify that held buttons and sticks
 on the replacement or a reconnected pad stay quiet until released or centred.
+
+**Hosted compile and test job.** The opt-in `GameInput Windows` workflow
+(`.github/workflows/gameinput-windows.yml`) runs the MSVC build and the two
+gamepad tests with `LUMINUMBRA_ENABLE_GAMEINPUT=ON` on a hosted `windows-2025`
+runner. It starts manually or for pull requests that touch the GameInput and
+gamepad input sources, `cmake/gameinput.cmake` or the workflow. It is not a
+required check, and no ruleset or aggregate result depends on it. The job
+downloads the 4.1.327 package from nuget.org, checks the SHA-256 of the
+`.nupkg` against a pinned value in the workflow before extracting it, and
+passes the extracted directory as `LUMINUMBRA_GAMEINPUT_ROOT`. CMake then
+verifies the header and loader pins as usual. The hosted runner has no pad and
+may have no GameInput runtime, so the job's step summary lists the recorded
+`backend` and `fallback_reason` and either result passes. The hardware check
+above is still needed.

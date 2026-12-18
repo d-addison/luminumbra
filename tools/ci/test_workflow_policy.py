@@ -8361,6 +8361,7 @@ POLICY_CLASS_PARTITIONS = {
     "WorkflowExpressionPolicyTests": "0",
     "WorkflowCacheCleanupPolicyTests": "0",
     "WorkflowDevelCompilePolicyTests": "0",
+    "WorkflowGameInputPolicyTests": "0",
     "WorkflowChecklistXrefPolicyTests": "0",
     "WorkflowAttributionPolicyTests": "30",
     "WorkflowReleaseRecordsPolicyTests": "31",
@@ -8529,6 +8530,68 @@ class WorkflowDevelCompilePolicyTests(unittest.TestCase):
         self.assertIsNone(re.search(r"^\s+(?:- )?uses: actions/cache(?:/save)?@", self.workflow, re.MULTILINE))
         cleanup = (ROOT / ".github/workflows/cache-cleanup.yml").read_text(encoding="utf-8")
         self.assertNotIn("Devel compile", cleanup)
+
+
+class WorkflowGameInputPolicyTests(unittest.TestCase):
+    """The GameInput job is an opt-in Windows check and never a required one."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.workflow = (ROOT / ".github/workflows/gameinput-windows.yml").read_text(encoding="utf-8")
+        cls.job = jobs(cls.workflow)["gameinput"]
+
+    def test_triggers_are_manual_or_narrow_pull_requests_only(self):
+        triggers = self.workflow.split("\non:\n", 1)[1].split("\npermissions:\n", 1)[0]
+        self.assertEqual(re.findall(r"^  (\w+):", triggers, re.MULTILINE), ["workflow_dispatch", "pull_request"])
+        paths = re.findall(r"^      - '(.+)'$", triggers, re.MULTILINE)
+        self.assertIn(".github/workflows/gameinput-windows.yml", paths)
+        self.assertIn("cmake/gameinput.cmake", paths)
+        self.assertTrue(all(path.startswith(("src/luminumbra_client/input/", "test/client/gamepad_", "cmake/gameinput",
+                                             ".github/workflows/gameinput-windows")) for path in paths), paths)
+
+    def test_job_is_not_a_required_check_or_a_dependency_of_one(self):
+        name = value(self.job, "name", 4)
+        required = {required_name for names in REQUIRED_CONTEXT_JOBS.values() for required_name in names.values()}
+        self.assertNotIn(name, required)
+        self.assertIsNone(value(self.job, "continue-on-error", 4))
+        for path in sorted((ROOT / ".github/workflows").glob("*.yml")):
+            if path.name == "gameinput-windows.yml":
+                continue
+            with self.subTest(workflow=path.name):
+                text = path.read_text(encoding="utf-8")
+                self.assertNotIn("gameinput-windows", text)
+                self.assertNotIn(name, text)
+        for path in sorted((ROOT / "tools/ci").glob("*.py")):
+            if path.name != "test_workflow_policy.py":
+                self.assertNotIn(name, path.read_text(encoding="utf-8"), path.name)
+
+    def test_job_is_hosted_unprivileged_and_bounded_by_existing_windows_jobs(self):
+        self.assertEqual(value(self.workflow, "contents", 2), "read")
+        self.assertEqual(value(self.job, "runs-on", 4), "windows-2025")
+        timeout = int(value(self.job, "timeout-minutes", 4))
+        existing = [int(value(jobs(path.read_text(encoding="utf-8"))[job], "timeout-minutes", 4))
+                    for path, job in ((ROOT / ".github/workflows/windows-daily.yml", "hosted-msvc"),
+                                      (ROOT / ".github/workflows/ucrt-attribution.yml", "attribution"))]
+        self.assertLessEqual(timeout, min(existing))
+        self.assertIn("concurrency:", self.workflow)
+        self.assertIsNone(re.search(r"\bsecrets\.", self.workflow))
+        for action in re.findall(r"^\s+(?:- )?uses: (\S+@\S+)", self.workflow, re.MULTILINE):
+            self.assertRegex(action, r"@[0-9a-f]{40}$")
+
+    def test_job_keeps_the_option_on_and_verifies_the_package_hash_before_extraction(self):
+        for fragment in ("-DBUILD_TESTING=ON", "-DLUMINUMBRA_ENABLE_GAMEINPUT=ON",
+                         "-DLUMINUMBRA_GAMEINPUT_ROOT=", "luminumbra_client_app", "gamepad_input_test",
+                         "gamepad_player_controller_test", "bin/gamepad_input_test.exe",
+                         "bin/gamepad_player_controller_test.exe"):
+            self.assertIn(fragment, self.job)
+        self.assertEqual(value(self.job, "GAMEINPUT_VERSION", 6), "'4.1.327'")
+        self.assertRegex(value(self.job, "GAMEINPUT_NUPKG_SHA256", 6), r"^'[0-9a-f]{64}'$")
+        self.assertIn("https://api.nuget.org/v3-flatcontainer/microsoft.gameinput/", self.job)
+        self.assertEqual(re.findall(r"https?://[^/\s\"']+", self.job), ["https://api.nuget.org"])
+        self.assertLess(self.job.index("Get-FileHash -Algorithm SHA256"), self.job.index("Expand-Archive"))
+        self.assertLess(self.job.index("throw \"Microsoft.GameInput"), self.job.index("Expand-Archive"))
+        self.assertLess(self.job.index("Expand-Archive"), self.job.index("cmake --preset release"))
+        self.assertIn("4.1.327", (ROOT / "cmake/gameinput.cmake").read_text(encoding="utf-8"))
 
 
 class PolicyTimingResult(unittest.TextTestResult):
