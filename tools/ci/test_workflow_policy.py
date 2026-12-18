@@ -2442,6 +2442,32 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
                         if size > 500000000:
                             self.assertIn("::warning::", result.stdout)
 
+    def test_ccache_jobs_keep_precompiled_headers_cacheable(self):
+        # Check the effective environment at build time. A setting on the
+        # configure step alone cannot reach Ninja's compiler invocations.
+        checked = set()
+        for path in workflow_files(ROOT):
+            workflow = load_yaml(path.read_text(encoding="utf-8"))
+            for name, job in workflow["jobs"].items():
+                env = {**workflow.get("env", {}), **job.get("env", {})}
+                if env.get("CCACHE_DISABLE") == "1":
+                    continue
+                # Windows disables PCH. Fast compile invokes ccache through
+                # changed_tus.py instead of a CMake compiler launcher.
+                commands = (uncommented(step.get("run", "")) for step in job.get("steps", []))
+                cached_pch = any("COMPILER_LAUNCHER=ccache" in run and "-DCMAKE_DISABLE_PRECOMPILE_HEADERS=ON" not in run
+                                 for run in commands)
+                if not cached_pch and (path.name, name) != ("ci.yml", "fast-compile"):
+                    continue
+                checked.add((path.name, name))
+                with self.subTest(workflow=path.name, job=name):
+                    setting = env.get("CCACHE_SLOPPINESS")
+                    self.assertEqual(setting, "pch_defines,time_macros")
+                    for step in job["steps"]:
+                        self.assertEqual(step.get("env", {}).get("CCACHE_SLOPPINESS", setting),
+                                         setting, step.get("name"))
+        self.assertTrue({("ci.yml", "linux"), ("ci.yml", "diligent-rhi")} <= checked)
+
     def test_msvc_configure_keeps_dependency_compiles_cacheable(self):
         # Keep dependency PCHs disabled on both cached Windows lanes without
         # relaxing ccache's input checks. MSVC embeds symbols through /Z7 and
@@ -2561,10 +2587,10 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
             "linux-gcc-build-2": "29771dacf7c588431c3023b5e4d9e49daefbd90c9d9d6700544b0015603daf0f",
             "linux-gcc-build-3": "a6e79b3e08322a833c24b4aef92d05ebabef308fc5d174c743e2803e5d7c0c0f",
             "linux-gcc-build-4": "a26c04d89602aa989f405ad25882264780f16c120f79c2bce6d3aa83ceef2d50",
-            "linux": "d730dccbce993fe3c13f4fb6506d20a646264f170c569aff328d20454d52109f",
+            "linux": "0cf7f9e75081d325c877a573d087aecde4a1630dd65bdbaae9639ef4c015c015",
             "anomaly-sweep": "775f8df9f9311f6108024ae43f8f2e0d51901dec6c6f8d4b6ef3a21d316652fe",
             "gns-compile-probe": "3c299faa4917f4c50c3f004a2f79757b22981216729abc3af1c1d0bda7299da0",
-            "diligent-rhi": "89e71e48842ee7a99fdf5d1d7a393711b04194a3c1b71388e3c720c1ef210f47",
+            "diligent-rhi": "3e95e478549b608579ad0ada53b38d7eebe12eeff24a145d84201e7e54897d0a",
             "linux-result": "54406ca920e7abcac46da370da16433f9ae942b2f14bacad5c906058871ed632",
             "lint": "1c3f16ca83af19751ae8361feefabf8d1dd33650744f4d16e70c7cbade291a29",
             "tidy-shard": "cf644aada12a458b18b129379a1de4a86a66a933f5a273c07b52bd795bff3dbf",
@@ -6618,7 +6644,7 @@ class WorkflowReleaseRecordsPolicyTests(unittest.TestCase):
         # Bootstrap-sensitive: main must install these exact release-cut bytes.
         release_cut = (ROOT / ".github/workflows/release-cut.yml").read_text(encoding="utf-8")
         self.assertEqual(hashlib.sha256(release_cut.encode()).hexdigest(),
-                         "7835fb23b0f78683b21e151d0d795e884077dfeeee86e2b31dda926c66fc1886")
+                         "1effc0948b2833cfca5cd31a2afe679bee32dd5d121cd41a9fb276d9fb8d2002")
         # The privileged cut job proves the decided commit is on main before it checks it out:
         # the sha arrives through env, must be exactly 40 lowercase hex, and the repository-bound
         # compare API must report it identical to or behind main, failing the job otherwise.

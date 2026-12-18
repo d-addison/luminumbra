@@ -8,6 +8,7 @@
 
 #include "core/ScenarioRunnerImpl.h"
 
+#include "core/FoliageDirectory.h"
 #include "core/Log.h"
 #include "core/PresentationClock.h"
 #include "core/scenarios/ScenarioCommon.h"
@@ -477,7 +478,7 @@ bool ScenarioRunnerImpl::onPreRenderFoliage() {
     if (foliage != nullptr && foliage_camera_initialized) {
         if (!foliage_scatter_loaded) {
             foliage_scatter_loaded = foliage->load_scatter_set(
-                root_dir / "data/common/foliage/scatter_set.json",
+                ResolveFoliageDirectory(root_dir) / "scatter_set.json",
                 world_system->biomes_enabled() ? &world_system->biome_table() : nullptr,
                 world_system->get_seed(),
                 glm::vec2(gameSession->GetMetadata().spawnPoint.x,

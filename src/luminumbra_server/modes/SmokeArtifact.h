@@ -1,12 +1,15 @@
 #pragma once
 
+#include "../RegionalHashes.h"
 #include "../ServerCliOptions.h"
 #include "../ServerWorldRunner.h"
+#include "luminumbra_common/simulation/RegionDiagnostics.h"
 #include "luminumbra_common/simulation/SimBudgetTelemetry.h"
 #include <cstddef>
 #include <cstdint>
 #include <map>
 #include <nlohmann/json_fwd.hpp>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -20,6 +23,8 @@ struct SmokeRunResult {
     std::string world_hash;
     // per-system sub-hashes (additive; top-level world_hash unchanged).
     Luminumbra::Persistence::WorldStreamingStateSubHashes sub_hashes;
+    std::optional<RegionalHashes> regional;
+    std::optional<simulation::RegionDiagnostics> region_ledger;
     std::string scent_hash;
     // gate-populated-world-replay: id-ordered ecology sub-hash (empty when no
     // roster) + creature counts before/after the run (non-vacuity oracle).
