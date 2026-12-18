@@ -1,0 +1,1 @@
+{"schema": 1, "full_tree_inputs": "17a68d9632a2389e42003e61b52053ddbc415c39504286745daf8e17a5ba47b4", "reason": "The change to the shared static scene header selects the full client tree for the strict ratchet; existing clang-tidy findings in the files outside the kit finish compile path were not analyzed and are tracked by the ratchet."}
