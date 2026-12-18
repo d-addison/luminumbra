@@ -980,10 +980,48 @@ flag, default on: explicit false selects Medium, with 8×8 cells per 16 m chunk 
 `GameSession` applies the chosen resolution at world creation/load; the underlying
 solver also supports amortized grid resizing. See the [water limits](known-limitations.md).
 
+## Install and embed the runtime {#installed-runtime-sdk}
+
+Build the standalone C++20 SDK with a compatible host toolchain. No game
+checkout, dependency downloads or asset installation are required.
+
+```sh
+cmake -S tools/sdk -B build/sdk -DCMAKE_BUILD_TYPE=Release
+cmake --build build/sdk --config Release --parallel 1
+cmake --install build/sdk --config Release --prefix "$PWD/build/prefix" --component SDK
+```
+
+Point the consuming project's `CMAKE_PREFIX_PATH` at the installed prefix.
+Select individual services in the host's CMake project.
+
+```cmake
+find_package(Luminumbra CONFIG REQUIRED COMPONENTS Runtime SimulationClock)
+target_link_libraries(host PRIVATE Luminumbra::Runtime Luminumbra::SimulationClock)
+```
+
+| Imported target | Interface |
+| --- | --- |
+| `Luminumbra::ABI` | C plugin procedure tables and the inline C++ body feature helper |
+| `Luminumbra::ModuleContracts` | C++20 declarations under `luminumbra/modules/` |
+| `Luminumbra::Runtime` | `ModuleRegistry`, `PhaseScheduler` and their execution traces |
+| `Luminumbra::SimulationClock` | Fixed ticks via `luminumbra/core/SimulationClock.h` |
+| `Luminumbra::Commands` | Local command dispatch via `luminumbra/core/CommandRegistry.h` |
+
+For just the two header targets, pass `-DLUMINUMBRA_SDK_RUNTIME=OFF` at
+standalone configure time. Use the C ABI for native plugins across toolchains.
+
+The independent project in `test/sdk/runtime_hosts/` builds a headless command
+host and an X11 window host. Configure with `-DBUILD_GRAPHICAL_HOST=OFF` to
+omit X11. On Linux, `python3 -I -B test/sdk/test_installed_sdk.py --hosts`
+builds a minimal producer, relocates its installation, deletes the producer
+and builds both consumers. It runs each executable twice from an empty directory
+after removing the installation. The graphical check uses `xvfb-run` for
+window creation and pixel readback.
+
 ## Embed the common engine
 
-The project does not yet install a stable SDK, but its in-tree hosts share this
-ownership pattern:
+The composed in-tree hosts also manage jobs and a game session. These interfaces
+remain private to the source tree. Their ownership pattern is shown below.
 
 ```cpp
 Luminumbra::JobSystem jobs;
