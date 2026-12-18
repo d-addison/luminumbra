@@ -732,6 +732,29 @@ add_test(NAME BlenderExportParityPython COMMAND "${Python3_EXECUTABLE}" -B
     ${CMAKE_SOURCE_DIR}/tools/blender/test_check_export_parity.py)
 add_test(NAME WorldContentKitMaterialLibrary COMMAND "${Python3_EXECUTABLE}" -I -B
     "${CMAKE_SOURCE_DIR}/tools/assets/test_matlib.py" --processor "$<TARGET_FILE:asset_processor>")
+if(TARGET luminumbra_render_static AND UNIX AND NOT APPLE)
+    set(matlib_fixture "${CMAKE_CURRENT_BINARY_DIR}/matlib")
+    add_custom_command(OUTPUT "${matlib_fixture}/pin" "${matlib_fixture}/part.lmesh"
+                              "${matlib_fixture}/part.lmesh.matlib.json"
+        COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/tools/assets/test_matlib.py"
+                --processor "$<TARGET_FILE:asset_processor>" --render-fixture "${matlib_fixture}"
+        DEPENDS asset_processor "${CMAKE_SOURCE_DIR}/tools/assets/test_matlib.py"
+                "${CMAKE_SOURCE_DIR}/tools/assets/make_matlib_seed.py"
+                "${CMAKE_SOURCE_DIR}/tools/blender/fixtures/make_fixtures.py"
+                "${CMAKE_SOURCE_DIR}/data/common/physical_materials.json" VERBATIM)
+    add_executable(matlib_render_test rendering/matlib_render_test.cpp "${matlib_fixture}/pin"
+        ../src/luminumbra_common/materials/PhysicalMaterial.cpp)
+    target_include_directories(matlib_render_test PRIVATE ../src ../src/luminumbra_client)
+    target_compile_definitions(matlib_render_test PRIVATE MATLIB_ROOT="${CMAKE_SOURCE_DIR}"
+        MATLIB_FIXTURE="${matlib_fixture}" MATLIB_REGISTRY="${CMAKE_SOURCE_DIR}/data/common/physical_materials.json")
+    target_link_libraries(matlib_render_test PRIVATE luminumbra_matlib luminumbra_render_static
+        luminumbra_prefab_runtime gtest_main glad glm nlohmann_json)
+    luminumbra_configure_first_party_target(matlib_render_test)
+    add_test(NAME MaterialLibrarySoftwareGL COMMAND "${Python3_EXECUTABLE}" -I -B
+        "${CMAKE_SOURCE_DIR}/tools/static_preview/run_software_gl.py"
+        --binary "$<TARGET_FILE:matlib_render_test>" --profile matlib --xvfb "${STATIC_PREVIEW_XVFB}")
+    set_tests_properties(MaterialLibrarySoftwareGL PROPERTIES LABELS "rendering;software-gl")
+endif()
 add_test(NAME WorldContentKitPartAdmission COMMAND "${Python3_EXECUTABLE}" -B
     "${CMAKE_SOURCE_DIR}/tools/blender/test_part_admission.py" --processor "$<TARGET_FILE:asset_processor>")
 add_test(NAME BlenderQualifyExportsPython COMMAND "${Python3_EXECUTABLE}" -B
