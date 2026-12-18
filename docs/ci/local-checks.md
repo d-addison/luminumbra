@@ -729,10 +729,21 @@ Missing history, release-only code changes, ordinary PRs/pushes and local runs
 retain the normal selection and limit. Explicit `--all`/`--tu` runs still analyze
 units. No per-release override is needed.
 
-The ratchet checks every selected pair up to `--max-pairs` (default 40). Above
-that limit it samples the first pairs in path then compiler order, up to the
-same cap. It plans one pair per worker for each full 15 seconds left after
-selection. This allows 25% headroom over the estimated 12 seconds per pair.
+For pull requests and pushes, the fast job checks up to 40 compiler-unit pairs
+directly. Above 40, `--shard-output` sends the entire selection to the
+**Strict diagnostics** matrix. Each job rebuilds one compiler's database and
+runs `--shard` with at most 40 compile commands and the same 600-second budget.
+All target variants of a source stay together because they share a baseline
+count. A missing source or changed command count fails the job. All shards
+run even if one finds a violation. CI validates deferral records but always
+analyzes the full selection, including reviewed pairs.
+
+### Recording a strict diagnostics deferral
+
+The following rules apply to local runs without `--shard-output`. A local diff
+above `--max-pairs` (default 40) samples the first pairs in path then compiler
+order, up to the same cap. It plans one pair per worker for each full 15
+seconds left after selection. This allows 25% headroom over the estimated 12 seconds per pair.
 For example, 200 seconds left with two jobs permits a sample of 26 pairs.
 The summary records the full selection size, remaining time and sample size.
 
@@ -741,10 +752,8 @@ If even one sample pair cannot fit, the ratchet fails with exit 5
 schema 1 override. A violation in any analyzed pair exits 1. A clean sample
 without an accepted override exits 4 with `strict ratchet deferred`.
 
-### Recording a strict diagnostics deferral
-
-Commit one `tools/ci/strict_ratchet_deferrals/<slug>.json` per PR. Choose an
-unused, descriptive slug such as `audio-header-rename` and keep it across merges
+For a local review, use one `tools/ci/strict_ratchet_deferrals/<slug>.json`
+per PR. Choose an unused, descriptive slug such as `audio-header-rename` and keep it across merges
 from devel. Use 1–64 lowercase ASCII letters, digits and single hyphens. Start
 with a letter, end with a letter or digit and omit PR numbers. If another
 change has a similar name, add a distinctive suffix. Update only your own file.
@@ -756,26 +765,23 @@ even if the record is unchanged or a different record matches.
 
 Both schemas and the legacy file apply only when the oversized diff under
 review adds or modifies the record. Local runs include staged, unstaged and
-untracked changes. CI uses only committed changes. Keep your record in the
-merge so the devel push sees it in the diff against the previous devel tip.
+untracked changes unless you pass `--committed-only`.
 Once landed, unchanged records are inert and may be pruned at any time.
 The log counts ignored records and names them when there are five or fewer.
 To test one file in isolation, pass `--deferral-override PATH` with its
 checkout-relative path. The same diff rule applies.
 
 **Schema 2** records the compiler-unit pairs checked locally. Run the full diff
-with both compile databases, setting `--max-pairs` to at least the **total**
-selection reported by the gate. This example checks an 82-pair diff.
+with both compile databases. This example checks the entire scope.
 
 ```bash
 python3 -B tools/ci/strict_ratchet.py --gcc-build-dir build/fast-gcc \
   --clang-build-dir build/fast-clang --base-ref origin/devel --jobs 2 \
-  --max-pairs 82 \
+  --all \
   --write-reviewed-override tools/ci/strict_ratchet_deferrals/audio-header-rename.json \
   --reason "Reviewed both compilers after the shared header rename"
 ```
 
-Alternatively, replace `--max-pairs 82` with `--all` to check the entire scope.
 The writer requires a non-empty reason. After a clean full run it creates the
 directory if needed and writes or replaces the named file. A partial run,
 `--tu`, `--seed` or `--shrink-only` cannot produce it.
@@ -783,15 +789,15 @@ Commit the generated file for review. Its only keys are `schema`, `reviewed`
 and `reason`. The `reviewed` array contains sorted, unique fingerprint lines,
 each with `gcc` or `clang`, one space and a repository-relative POSIX path.
 
-For an oversized diff without an exact schema 1 match, CI combines the schema 2
-lists added or modified in that diff. Each compiler and path pair counts once,
+For an oversized diff without an exact schema 1 match, the local ratchet
+combines the schema 2 lists added or modified in that diff. Each compiler and path pair counts once,
 even if several records cover it.
-CI skips reviewed pairs still selected and logs the count outside the selection.
-If the reviews cover everything, CI analyzes zero pairs. Up to 40 remaining
+It skips reviewed pairs still selected and logs the count outside the selection.
+If the reviews cover everything, it analyzes zero pairs. Up to 40 remaining
 pairs are checked within the same time budget. If four pairs join 78 reviewed
 pairs, the gate reports
 `strict ratchet (schema 2): accepted reviewed override: 78 reviewed, 4 analyzed`
-on success. If more than 40 pairs remain, CI applies the bounded sample to
+on success. If more than 40 pairs remain, it applies the bounded sample to
 those pairs and still defers. Extend the review by repeating the full local run
 for the new total.
 
@@ -820,18 +826,18 @@ and configure inputs
 records the path and a digest of the diff's own added and removed lines, without
 line numbers or context. A devel landing that adds or renames a unit, or edits
 another part of a shared file such as `test/CMakeLists.txt`, keeps the record
-valid. Changing the PR's own edits to those inputs invalidates it. In CI, a
-selection still counts as full when it misses only units devel added after the
+valid. Changing the PR's own edits to those inputs invalidates it. With
+`--committed-only`, a selection still counts as full when it misses only units
+devel added after the
 branch tip. A full-tree selection without such an input (only source edits)
 offers `selection` alone. A schema 1 record holds exactly one of the two keys.
 
 A `selection` record can still go stale when devel adds or removes a unit.
-For a CI pull-request merge or a single merge pushed to devel, the ratchet
-can verify the selection at the branch tip by discounting the units devel
-added and restoring up to four units devel removed. The changed input
-identities must still match. On success the log prints `strict ratchet warning:`
-with the replacement record and raises a GitHub warning annotation.
-Any other mismatch, including a change to
+In a committed-only local check of a single merge, the ratchet can verify the
+selection at the branch tip by discounting the units devel added and restoring
+up to four units devel removed. The changed input identities must still match.
+On success the log prints `strict ratchet warning:` with the replacement record
+and raises a GitHub warning annotation. Any other mismatch, including a change to
 the PR's own selection, still defers. The message names the unmatched records.
 
 To refresh or migrate a record, run the following from the branch, with no
