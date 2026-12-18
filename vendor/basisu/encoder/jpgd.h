@@ -1,5 +1,5 @@
 // jpgd.h - C++ class for JPEG decompression.
-// Public domain, Rich Geldreich <richgel99@gmail.com>
+// Public domain, Rich Geldreich
 #ifndef JPEG_DECODER_H
 #define JPEG_DECODER_H
 
