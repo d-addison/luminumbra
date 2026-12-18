@@ -2878,6 +2878,9 @@ void RenderPipeline::finish_gpu_pass_timer_frame() {
 
 void RenderPipeline::gather_lights(entt::registry& registry, const glm::vec3& camera_pos) {
     m_point_lights_this_frame.clear();
+    m_landmarks.clear();
+    if (m_authored_draws)
+        OfferAuthoredLights(m_landmarks, *m_authored_draws, camera_pos);
     auto view =
         registry
             .view<const Components::TransformComponent, const Components::PointLightComponent>();
@@ -2896,9 +2899,17 @@ void RenderPipeline::gather_lights(entt::registry& registry, const glm::vec3& ca
         light.color = light_data.color;
         light.radius = light_data.radius;
         light.intensity = light_data.intensity;
+        if (const auto* cave = registry.try_get<CaveLightSite>(entity)) {
+            OfferLandmark(m_landmarks, {cave->site, light, {}}, camera_pos);
+            continue;
+        }
         const glm::vec3 d =
             glm::vec3(light.position.x, light.position.y, light.position.z) - camera_pos;
         cands.push_back({light, glm::dot(d, d)});
+    }
+    for (const auto& landmark : m_landmarks) {
+        const auto delta = landmark.light.position - camera_pos;
+        cands.push_back({landmark.light, glm::dot(delta, delta)});
     }
     if (static_cast<int>(cands.size()) > MAX_POINT_LIGHTS) {
         std::nth_element(

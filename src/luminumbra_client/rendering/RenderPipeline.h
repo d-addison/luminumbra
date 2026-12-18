@@ -18,6 +18,7 @@
 #include "GBuffer.h"           // GBuffer (extracted)
 #include "GraphicsRuntimeConfig.h"
 #include "ImpostorCoverage.h"
+#include "Landmarks.h"
 #include "Mesh.h"
 #include "NearTerrainRefinement.h"
 #include "RenderContext.h"    // pass contract (make_ssao_context returns by value)
@@ -725,6 +726,9 @@ public:
     }
     std::span<const glm::vec4> terrain_origins() const {
         return {m_mdi_origin_scratch.data(), m_mdi_origin_scratch.size()};
+    }
+    std::span<const Landmark> prepared_landmarks() const {
+        return m_landmarks;
     }
     std::span<const PointLight> prepared_point_lights() const {
         return m_point_lights_this_frame;
@@ -2137,6 +2141,7 @@ private:
     ScratchVector<LightCandidate> m_light_candidate_scratch{
         RenderScratchAllocator<LightCandidate>(m_preparation_scratch_allocations)};
     std::vector<PointLight> m_point_lights_this_frame;
+    std::vector<Landmark> m_landmarks;
     const int MAX_POINT_LIGHTS = 32;
 
     void gather_lights(entt::registry& registry, const glm::vec3& camera_pos);

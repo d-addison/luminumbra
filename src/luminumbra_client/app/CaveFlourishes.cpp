@@ -8,6 +8,7 @@
 #include "luminumbra_common/systems/SHIELD_WorldSystem.h"
 #include "luminumbra_common/world/GameSession.h"
 #include "rendering/Camera.h"
+#include "rendering/Landmarks.h"
 
 #include <atomic>
 #include <memory>
@@ -133,7 +134,8 @@ void UpdateCaveFlourishes(ClientAppContext& app,
                 auto& cpl = freg.emplace<Luminumbra::Components::PointLightComponent>(ce);
                 cpl.color = Luminumbra::Vec3(0.55f, 0.85f, 1.0f);
                 cpl.intensity = 6.0f; // hero crystal (mirrors the interactive one)
-                cpl.radius = 40.0f;
+                cpl.radius = Rendering::kLandmarkRadius;
+                freg.emplace<Rendering::CaveLightSite>(ce, 0u);
                 LUMINUMBRA_CORE_INFO(
                     "--debug-goto cave: hero crystal lit at the framed cave (headless)");
             }
@@ -155,9 +157,7 @@ void UpdateCaveFlourishes(ClientAppContext& app,
     // LUMIN CRYSTALS — emissive point lights that light dark caves (so you can
     // see + photograph underground without sunlight) and double as photo subjects.
     // consume the background scan when the batch lands (non-blocking
-    // poll of the JobHandle counter). Dedup runs here in the ORIGINAL sequential
-    // anchor order with the same 16-cap, so placement is byte-identical to the
-    // old inline walk. Client-only point lights (never hashed) — no re-pin.
+    // poll of the JobHandle counter). Rank the deduplicated sites around the viewer.
     if (background_scan.scan && background_scan.scan->world == fws &&
         (!background_scan.handle.counter ||
          background_scan.handle.counter->load(std::memory_order_acquire) <= 0)) {
@@ -179,65 +179,32 @@ void UpdateCaveFlourishes(ClientAppContext& app,
         // Crystal scatter: the roof-checked enclosed caverns found near each anchor
         // (cave bug B fix preserved — no floating crystals in open dips).
         constexpr float kMinSepSq = 20.0f * 20.0f; // de-dup nearby hits
-        int placed = 0;
-        float firstX = 0.0f, firstY = 0.0f, firstZ = 0.0f;
-        std::vector<glm::vec3> caveCenters;
-        for (const auto& maybe_cave : scan.anchor_caves) {
-            if (placed >= 16)
-                break;
-            if (!maybe_cave)
+        std::vector<Rendering::Landmark> candidates;
+        if (scan.hero.has_value())
+            candidates.push_back(
+                {0, {scan.hero->target, Rendering::kLandmarkRadius, {.55f, .85f, 1}, 6}, {}});
+        for (const auto& cave : scan.anchor_caves) {
+            if (!cave.has_value())
                 continue;
-            const glm::vec3 c = *maybe_cave; // interior void point of the cavern
-            bool dup = false;
-            for (const glm::vec3& prev : caveCenters) {
-                const glm::vec3 d = prev - c;
-                if (glm::dot(d, d) < kMinSepSq) {
-                    dup = true;
-                    break;
-                }
-            }
-            if (dup)
-                continue;
-            caveCenters.push_back(c);
-            const auto e = freg.create();
-            auto& tf = freg.emplace<Luminumbra::Components::TransformComponent>(e);
-            tf.position = Luminumbra::Vec3(c.x, c.y + 0.6f, c.z);
-            auto& pl = freg.emplace<Luminumbra::Components::PointLightComponent>(e);
-            pl.color = Luminumbra::Vec3(0.45f, 0.78f, 1.0f); // cyan lumin glow
-            pl.intensity = 4.5f;
-            pl.radius = 24.0f;
-            if (placed == 0) {
-                firstX = c.x;
-                firstY = c.y;
-                firstZ = c.z;
-            }
-            ++placed;
+            const glm::vec3 position = *cave + glm::vec3(0, .6f, 0);
+            const auto duplicate = [&](const auto& candidate) {
+                const auto d = position - candidate.light.position;
+                return glm::dot(d, d) < kMinSepSq;
+            };
+            if (!std::ranges::any_of(candidates, duplicate))
+                candidates.push_back({candidates.size() + 1,
+                                      {position, Rendering::kLandmarkRadius, {.45f, .78f, 1}, 4.5f},
+                                      {}});
         }
-        LUMINUMBRA_CORE_INFO(
-            "Lumin crystals: placed {} enclosed-cave glow point-lights near spawn; "
-            "first at world ({:.1f}, {:.1f}, {:.1f})",
-            placed,
-            firstX,
-            firstY,
-            firstZ);
-        // Hero crystal in the located enclosed cave (aligns with --debug-goto cave).
-        // Take the pose by value so the guarded access below reads a local
-        // optional (the registry emplaces cannot re-seat it).
-        const std::optional<Luminumbra::Debug::DebugCamPose> hero_pose = scan.hero;
-        if (hero_pose.has_value()) {
-            const Luminumbra::Debug::DebugCamPose& hero = hero_pose.value();
-            const auto ce = freg.create();
-            auto& ctf = freg.emplace<Luminumbra::Components::TransformComponent>(ce);
-            ctf.position = Luminumbra::Vec3(hero.target.x, hero.target.y, hero.target.z);
-            auto& cpl = freg.emplace<Luminumbra::Components::PointLightComponent>(ce);
-            cpl.color = Luminumbra::Vec3(0.55f, 0.85f, 1.0f);
-            cpl.intensity = 6.0f; // hero crystal in the located enclosed cave
-            cpl.radius = 40.0f;
-            LUMINUMBRA_CORE_INFO(
-                "Lumin crystal: hero light in enclosed cave at ({:.1f}, {:.1f}, {:.1f})",
-                hero.target.x,
-                hero.target.y,
-                hero.target.z);
+        for (const auto& site : candidates) {
+            const auto e = freg.create();
+            freg.emplace<Rendering::CaveLightSite>(e, site.site);
+            auto& tf = freg.emplace<Components::TransformComponent>(e);
+            tf.position = site.light.position;
+            auto& light = freg.emplace<Components::PointLightComponent>(e);
+            light.color = site.light.color;
+            light.radius = site.light.radius;
+            light.intensity = site.light.intensity;
         }
         background_scan.scan.reset();
         background_scan.handle = {};
