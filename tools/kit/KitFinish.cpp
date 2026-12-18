@@ -9,6 +9,7 @@
 #include <array>
 #include <cmath>
 #include <cstring>
+#include <fstream>
 #include <iostream>
 #include <limits>
 #include <memory>
@@ -257,7 +258,8 @@ void CheckFinish(const cgltf_data& data,
                  const Json& factor) {
     const Json m = pbr.value("metallicFactor", Json(1));
     const Json r = pbr.value("roughnessFactor", Json(1));
-    Check(Unit(m) && m <= limits.at("metallic_max"), "material.metallic");
+    Check(Unit(m) && m >= limits.value("metallic_min", 0.0) && m <= limits.at("metallic_max"),
+          "material.metallic");
     Check(Unit(r), "material.roughness");
     Check(factor.is_array() && factor.size() == 4 &&
               std::all_of(factor.begin(), factor.end(), Unit),
@@ -309,11 +311,15 @@ void CheckFinish(const cgltf_data& data,
         Check(count > 0, "material.texture: no used texels");
         median = (Rank(greens, (count + 1) / 2) + Rank(greens, count / 2 + 1)) / 2;
         p5 = Rank(greens, (5 * count + 99) / 100);
+        if (limits.contains("metallic_min"))
+            Check(metallic * Rank(blues, 1) >= limits.at("metallic_min"),
+                  "material.metallic: blue minimum");
         if (limits.contains("metallic_texture_p99_max"))
             Check(Rank(blues, (99 * count + 99) / 100) <= limits.at("metallic_texture_p99_max"),
                   "material.metallic: blue p99");
     }
     Check(roughness * median >= limits.at("roughness_median_min") &&
+              roughness * median <= limits.value("roughness_median_max", 1.0) &&
               roughness * p5 >= limits.at("roughness_p5_min"),
           "material.roughness: median or p5");
     const double low = limits.at("luminance_min"), high = limits.value("luminance_max", 1.0);
@@ -331,7 +337,52 @@ void CheckFinish(const cgltf_data& data,
     }
 }
 
-void CheckMaterial(const cgltf_data& data, size_t index, const Json& material, const Json& table) {
+// Each field descriptor is [inclusive minimum, inclusive maximum, glTF default].
+// The class preset only applies when the entire extension is absent.
+void CompileLayers(const Json& table, const Json& limits, const Json& extensions, Json& record) {
+    const auto& layers = table.at("layers");
+    const auto& names = limits.at("layers");
+    for (const auto& [extension, payload] : extensions.items()) {
+        Check(std::any_of(names.begin(),
+                          names.end(),
+                          [&](const Json& name) {
+                              return layers.at(name.get<std::string>()).at("extension") ==
+                                     extension;
+                          }),
+              "material." + extension.substr(std::strlen("KHR_materials_")));
+    }
+    for (const auto& name : names) {
+        const auto& layer = layers.at(name.get<std::string>());
+        const auto extension = layer.at("extension").get<std::string>();
+        const auto rule = "material." + extension.substr(std::strlen("KHR_materials_"));
+        Check(extensions.contains(extension) || layer.contains("preset"), rule);
+        const auto& values =
+            extensions.contains(extension) ? extensions.at(extension) : layer.at("preset");
+        const auto& fields = layer.at("fields");
+        for (const auto& key : values.items())
+            Check(fields.contains(key.key()), rule);
+        for (const auto& [key, range] : fields.items()) {
+            const auto& fallback = range.at(2);
+            const auto& value = values.contains(key) ? values.at(key) : fallback;
+            const double low = range.at(0), high = range.at(1);
+            const auto valid = [low, high](const Json& v) {
+                return v.is_number() && v >= low && v <= high;
+            };
+            if (fallback.is_array()) {
+                Check(value.is_array() && value.size() == 3 &&
+                          std::all_of(value.begin(), value.end(), valid) &&
+                          *std::max_element(value.begin(), value.end()) >=
+                              layer.value("peak_min", 0.0),
+                      rule);
+            } else {
+                Check(valid(value), rule);
+            }
+            record[key] = value;
+        }
+    }
+}
+
+Json CheckMaterial(const cgltf_data& data, size_t index, const Json& material, const Json& table) {
     const auto name = material.value("name", "");
     const bool glass =
         name == "glass" ||
@@ -354,14 +405,25 @@ void CheckMaterial(const cgltf_data& data, size_t index, const Json& material, c
           "material.class");
     const auto& limits = classes.at(kind.get<std::string>());
     const auto extensions = material.value("extensions", Json::object());
-    for (const auto& forbidden : limits.at("forbid")) {
-        const auto key = forbidden.get<std::string>();
-        Check(!extensions.contains(key), "material." + key.substr(std::strlen("KHR_materials_")));
-    }
-    if (extensions.contains("KHR_materials_specular")) {
-        const Json specular =
-            extensions.at("KHR_materials_specular").value("specularFactor", Json(1));
-        Check(Unit(specular) && specular <= limits.value("specular_max", 1.0), "material.specular");
+    Json record = {{"class", kind}};
+    if (limits.contains("layers")) {
+        CompileLayers(table, limits, extensions, record);
+    } else {
+        const auto& legacy = table.at("legacy_extensions");
+        for (const auto& item : extensions.items())
+            Check(std::find(legacy.begin(), legacy.end(), item.key()) != legacy.end(),
+                  "extension.unsupported");
+        for (const auto& forbidden : limits.at("forbid")) {
+            const auto key = forbidden.get<std::string>();
+            Check(!extensions.contains(key),
+                  "material." + key.substr(std::strlen("KHR_materials_")));
+        }
+        if (extensions.contains("KHR_materials_specular")) {
+            const Json specular =
+                extensions.at("KHR_materials_specular").value("specularFactor", Json(1));
+            Check(Unit(specular) && specular <= limits.value("specular_max", 1.0),
+                  "material.specular");
+        }
     }
     const auto pbr = material.value("pbrMetallicRoughness", Json::object());
     const auto factor = pbr.value("baseColorFactor", Json::array({1, 1, 1, 1}));
@@ -372,37 +434,73 @@ void CheckMaterial(const cgltf_data& data, size_t index, const Json& material, c
                   (factor[3] < 1 ||
                    (pbr.contains("baseColorTexture") && pbr.at("baseColorTexture").is_object())),
               "material.glass_alpha");
-        return;
+    } else {
+        CheckFinish(data, data.materials[index], pbr, limits, factor);
     }
-    CheckFinish(data, data.materials[index], pbr, limits, factor);
+    return record;
 }
 
 } // namespace
 
-bool ValidateKitMaterials(const cgltf_data& data) {
+bool CompileKitMaterials(const cgltf_data& data, const std::string& output) {
     size_t index = 0;
     try {
         static const auto table = Json::parse(kFinishTable);
         // Read authored numbers as doubles. cgltf's rounded float factors can change
         // an inclusive comparison at a limit, and do not retain JSON scalar types.
         const auto doc = Json::parse(data.json, data.json + data.json_size);
-        const auto& allowed = table.at("extensions");
+        const Json empty = Json::array();
+        const auto& materials = doc.contains("materials") ? doc.at("materials") : empty;
+        Check(materials.is_array() && materials.size() == data.materials_count, "material.invalid");
+        Json allowed = table.at("legacy_extensions");
+        const auto& classes = table.at("classes");
+        for (const auto& material : materials) {
+            if (!material.contains("extras"))
+                continue;
+            const auto& extras = material.at("extras");
+            if (!extras.contains("luminumbra_material_class"))
+                continue;
+            const auto& kind = extras.at("luminumbra_material_class");
+            if (!kind.is_string() || !classes.contains(kind.get<std::string>()))
+                continue;
+            const auto& limits = classes.at(kind.get<std::string>());
+            if (!limits.contains("layers"))
+                continue;
+            for (const auto& name : limits.at("layers")) {
+                const auto& extension =
+                    table.at("layers").at(name.get<std::string>()).at("extension");
+                if (std::find(allowed.begin(), allowed.end(), extension) == allowed.end())
+                    allowed.push_back(extension);
+            }
+        }
         for (const auto* field : {"extensionsUsed", "extensionsRequired"}) {
             if (doc.contains(field))
                 for (const auto& name : doc.at(field))
                     Check(std::find(allowed.begin(), allowed.end(), name) != allowed.end(),
                           "extension.unsupported");
         }
-        const Json empty = Json::array();
-        const auto& materials = doc.contains("materials") ? doc.at("materials") : empty;
         CheckExtensions(doc, allowed, materials);
-        Check(materials.is_array() && materials.size() == data.materials_count, "material.invalid");
-        for (; index < materials.size(); ++index)
-            CheckMaterial(data, index, materials[index], table);
+        Json records = Json::array();
+        for (; index < materials.size(); ++index) {
+            auto record = CheckMaterial(data, index, materials[index], table);
+            if (!output.empty())
+                records.push_back(std::move(record));
+        }
+        if (!output.empty()) {
+            const Json result = {{"schema", "luminumbra.kit_finishes.v1"},
+                                 {"materials", std::move(records)}};
+            std::ofstream file(output, std::ios::binary);
+            file << result.dump() << '\n';
+            file.close();
+            Check(file.good(), "material.write");
+        }
         return true;
     } catch (const std::exception& error) {
         std::cerr << "Kit material " << index << ": " << error.what() << '\n';
         return false;
     }
+}
+bool ValidateKitMaterials(const cgltf_data& data) {
+    return CompileKitMaterials(data, {});
 }
 } // namespace Luminumbra::Kit
