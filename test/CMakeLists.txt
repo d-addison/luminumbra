@@ -4890,10 +4890,8 @@ add_test(NAME TemporalAssemblyPython COMMAND "${Python3_EXECUTABLE}" -I -B
 
 # Ordinary test lanes need no downloaded game art. Generate valid synthetic
 # meshes/materials and their manifest solely for the isolated runner roots.
-add_test(NAME RenderBenchmarkAssets COMMAND "${Python3_EXECUTABLE}"
-    ${CMAKE_SOURCE_DIR}/tools/perf/synthetic_render_content.py
-    --root ${CMAKE_BINARY_DIR}/test-artifacts/render-synthetic-content)
-set_tests_properties(RenderBenchmarkAssets PROPERTIES FIXTURES_SETUP render_benchmark_assets TIMEOUT 30)
+set(_render_asset_suffix "")
+set(_render_runner_priority)
 # A fresh client entry runs the shared boot water settle (#1210), about 170 s
 # under ASan. Scale only the sanitizer build; other builds keep 180 s and 600 s.
 set(_render_runner_asan_args)
@@ -4901,6 +4899,11 @@ set(_render_runner_ctest_timeout 600)
 if(LUMINUMBRA_ENABLE_ASAN)
     set(_render_runner_asan_args --process-timeout 540)
     set(_render_runner_ctest_timeout 1200)
+    # One shared setup would join all the runners into a single shard. Rotate
+    # through three independent fixtures, each with its own writable root.
+    set(_render_asset_suffixes "" "-2" "-3")
+    # Start the serial GL work while the second CTest slot still has other work.
+    set(_render_runner_priority COST 1)
 endif()
 foreach(case IN ITEMS
     "RenderTraversalIntegrated;test_traversal_twice"
@@ -4923,15 +4926,27 @@ foreach(case IN ITEMS
     "RenderTraversalEmbeddedPresetRefusal;test_embedded_preset_refusal")
     list(GET case 0 test_name)
     list(GET case 1 test_method)
+    if(LUMINUMBRA_ENABLE_ASAN)
+        list(POP_FRONT _render_asset_suffixes _render_asset_suffix)
+        list(APPEND _render_asset_suffixes "${_render_asset_suffix}")
+    endif()
+    set(_render_assets "${CMAKE_BINARY_DIR}/test-artifacts/render-synthetic-content${_render_asset_suffix}")
+    set(_render_fixture "render_benchmark_assets${_render_asset_suffix}")
+    if(NOT TEST RenderBenchmarkAssets${_render_asset_suffix})
+        add_test(NAME RenderBenchmarkAssets${_render_asset_suffix} COMMAND "${Python3_EXECUTABLE}"
+            ${CMAKE_SOURCE_DIR}/tools/perf/synthetic_render_content.py --root "${_render_assets}")
+        set_tests_properties(RenderBenchmarkAssets${_render_asset_suffix} PROPERTIES
+            FIXTURES_SETUP ${_render_fixture} TIMEOUT 30 ${_render_runner_priority})
+    endif()
     add_test(NAME ${test_name} COMMAND "${Python3_EXECUTABLE}"
         ${CMAKE_SOURCE_DIR}/tools/perf/test_render_runner.py
         --client $<TARGET_FILE:luminumbra_client_app>
         --source ${CMAKE_SOURCE_DIR}
-        --assets ${CMAKE_BINARY_DIR}/test-artifacts/render-synthetic-content
+        --assets "${_render_assets}"
         --artifacts ${CMAKE_BINARY_DIR}/test-artifacts/render-runner
         ${_render_runner_asan_args}
         RenderRunnerTests.${test_method})
     set_tests_properties(${test_name} PROPERTIES TIMEOUT ${_render_runner_ctest_timeout}
-        FIXTURES_REQUIRED render_benchmark_assets
+        FIXTURES_REQUIRED ${_render_fixture} ${_render_runner_priority}
         RESOURCE_LOCK luminumbra_gl_context)
 endforeach()
