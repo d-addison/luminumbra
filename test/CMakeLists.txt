@@ -720,6 +720,13 @@ target_link_libraries(world_content_kit_test PRIVATE gtest luminumbra_client)
 luminumbra_configure_first_party_target(world_content_kit_test)
 add_test(NAME WorldContentKit COMMAND world_content_kit_test)
 
+add_executable(surface_weather_test common/SurfaceWeather_test.cpp)
+target_include_directories(surface_weather_test PRIVATE ../src)
+target_link_libraries(surface_weather_test PRIVATE gtest_main)
+luminumbra_configure_first_party_target(surface_weather_test)
+luminumbra_pin_fp_determinism(surface_weather_test)
+add_test(NAME SurfaceWeather COMMAND surface_weather_test)
+
 # Physical material registry: strict data load, bank-backed audio fallbacks, burn seeds.
 add_executable(physical_material_test materials/physical_material_test.cpp)
 target_compile_definitions(physical_material_test PRIVATE LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
