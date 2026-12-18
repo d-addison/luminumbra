@@ -3038,7 +3038,7 @@ TEST(DiagnosticAttribution, AuthoredSurfacesAttributeImmutableMeshesAtTheOrigina
     Before(submit, "batch.write_identity(draw)", "glDrawElements,");
     EXPECT_EQ(Count(adapter, "glDrawElements,"), 1u);
     const auto fragment = Read("res/shaders/static_asset.frag");
-    EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(fragment)), 0x976bbadca29ae05bull);
+    EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(fragment)), 0x926c19627e5747ecull);
     Contains(fragment,
              "#ifdef LUMIN_DIAG_IDS\nlayout (location = 6) out uvec4 gDiagnosticIds;\n"
              "uniform uvec4 u_diagnosticIds;\n#endif");

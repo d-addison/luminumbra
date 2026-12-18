@@ -278,6 +278,8 @@ void validate_draw(const StaticDraw& draw) {
             "Unsupported static alpha mode");
     for (auto value : material.base_color)
         Require(Value(value) >= 0 && value <= 1, "Invalid base color factor");
+    Require(material.emissive_strength >= 0 && material.emissive_strength <= 8,
+            "Invalid emissive strength");
     for (auto value : material.emissive)
         Require(Value(value) >= 0 && value <= 1, "Invalid emissive factor");
     for (auto value : {material.metallic,
@@ -404,6 +406,18 @@ glm::vec4 finish_layer(const StaticFinish& f) {
                     scalar(f.sheen_roughness, .1)};
         case StaticFinishKind::Thin:
             return {scalar(f.transmission), 0, 0, 0};
+        case StaticFinishKind::Subsurface: {
+            // Constant optical path. Resolve attenuation once per draw so the
+            // existing layer can carry RGB transmittance and the diffuse split.
+            const float path = scalar(f.thickness, .001, .1) / scalar(f.attenuation_distance, .001);
+            const auto tint = [&](double c) {
+                return std::pow(scalar(c, .01), path);
+            };
+            return {tint(f.attenuation_color[0]),
+                    tint(f.attenuation_color[1]),
+                    tint(f.attenuation_color[2]),
+                    scalar(f.transmission, .05, .8)};
+        }
         case StaticFinishKind::Brushed:
             return {scalar(f.anisotropy), scalar(f.rotation, -6.283186, 6.283186), 0, 0};
     }
@@ -422,7 +436,9 @@ void submit(const StaticBatch& batch, const StaticDraw& draw, const Prepared& pr
     set_uniform(program, "u_model", glm::mat4(glm::make_mat4(draw.model.data())));
     set_uniform(program, "u_normal", glm::mat3(glm::make_mat3(draw.normal.data())));
     set_uniform(program, "u_baseFactor", glm::vec4(glm::make_vec4(material.base_color.data())));
-    set_uniform(program, "u_emissiveFactor", glm::vec3(glm::make_vec3(material.emissive.data())));
+    set_uniform(program,
+                "u_emissiveFactor",
+                glm::vec3(glm::make_vec3(material.emissive.data()) * material.emissive_strength));
     set_uniform(program, "u_metallicFactor", Value(material.metallic));
     set_uniform(program, "u_roughnessFactor", Value(material.roughness));
     set_uniform(program, "u_finishKind", static_cast<int>(material.finish.kind));
