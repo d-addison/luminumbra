@@ -11,6 +11,7 @@
 #include "app/UiInputRouter.h"
 #include "app/WindowModeControls.h"
 #include "debug/DeveloperConsole.h"
+#include "input/GamepadGate.h"
 #include "luminumbra_common/core/SystemConfig.h"
 #include "player/PlayerController.h"
 #include "rendering/Camera.h"
@@ -232,6 +233,142 @@ TEST_F(InputCaptureOneShotTest, JumpQueuedBeforeCaptureOpensOutsideKeyEventIsCle
 
 TEST_F(InputCaptureOneShotTest, CrouchQueuedBeforeCaptureOpensOutsideKeyEventIsClearedAfterPoll) {
     CaptureOpenedWithoutKeyEvent(InputAction::Crouch);
+}
+
+TEST_F(InputCaptureOneShotTest, PauseAndConsoleBackRestoreTheirExactOriginOnReopen) {
+    const auto play = router_.Contexts().Focused();
+    const auto registrations = router_.Contexts().RegisteredCount();
+    const auto tap = [this](int key) {
+        Key(key, GLFW_PRESS);
+        Key(key, GLFW_RELEASE);
+    };
+    for (int iteration = 0; iteration < 3; ++iteration) {
+        tap(GLFW_KEY_ESCAPE);
+        ASSERT_TRUE(app_.hud.paused);
+        const auto pause = router_.Contexts().Focused();
+        EXPECT_NE(pause, play);
+        EXPECT_EQ(router_.Owner(), InputOwner::RmlUi);
+        EXPECT_EQ(glfwGetInputMode(window_, GLFW_CURSOR), GLFW_CURSOR_NORMAL);
+        tap(kConsoleToggleKey);
+        EXPECT_TRUE(console_.IsOpen());
+        EXPECT_EQ(router_.Owner(), InputOwner::Developer);
+        tap(GLFW_KEY_ESCAPE);
+        EXPECT_FALSE(console_.IsOpen());
+        EXPECT_TRUE(app_.hud.paused);
+        EXPECT_EQ(router_.Contexts().Focused(), pause);
+        tap(GLFW_KEY_ESCAPE);
+        EXPECT_FALSE(app_.hud.paused);
+        EXPECT_EQ(router_.Contexts().Focused(), play);
+        EXPECT_EQ(router_.Contexts().RegisteredCount(), registrations);
+        EXPECT_EQ(glfwGetInputMode(window_, GLFW_CURSOR), GLFW_CURSOR_DISABLED);
+    }
+}
+
+TEST_F(InputCaptureOneShotTest, BackDoesNotDismissPauseUnderAnotherRegisteredMenu) {
+    SetGamePaused(window_, true);
+    const auto pause = router_.Contexts().Focused();
+    ScopedInputContext menu(router_.Contexts(), {InputOwner::RmlUi, CursorMode::Visible});
+    ASSERT_TRUE(router_.Contexts().Focus(menu.Id()));
+    Key(GLFW_KEY_ESCAPE, GLFW_PRESS);
+    Key(GLFW_KEY_ESCAPE, GLFW_RELEASE);
+    EXPECT_TRUE(app_.hud.paused);
+    EXPECT_EQ(router_.Contexts().Focused(), pause);
+}
+
+TEST_F(InputCaptureOneShotTest, PhotoGamepadChordAndBackNeverReachThePlayer) {
+    using namespace Luminumbra::Client::Input;
+    struct Pad final : IGamepadBackend {
+        GamepadRawState state;
+        const char* Name() const override {
+            return "test";
+        }
+        GamepadRawState Poll() override {
+            return state;
+        }
+    } backend;
+    backend.state.connected = true;
+    backend.state.device_id = 1;
+    GamepadInput pad(backend);
+    pad.Bindings().Bind(InputAction::Shutter, GamepadButton::A, GamepadButton::LeftBumper);
+    const auto poll = [&] {
+        const auto frame = pad.Poll(MakeGamepadGate(router_));
+        EXPECT_TRUE(frame.pressed.none());
+        EXPECT_TRUE(frame.held.none());
+        DispatchUiNavigation(window_, pad);
+    };
+    poll();
+    Key(player_->key(InputAction::TogglePhotoMode), GLFW_PRESS);
+    Key(player_->key(InputAction::TogglePhotoMode), GLFW_RELEASE);
+    ASSERT_TRUE(player_->photo_mode_active());
+    auto& buttons = backend.state.buttons;
+    buttons.set(static_cast<std::size_t>(GamepadButton::A));
+    poll();
+    EXPECT_FALSE(player_->consume_shutter_request());
+    buttons.reset();
+    buttons.set(static_cast<std::size_t>(GamepadButton::LeftBumper));
+    poll();
+    buttons.set(static_cast<std::size_t>(GamepadButton::A));
+    poll();
+    EXPECT_TRUE(player_->consume_shutter_request());
+    EXPECT_FALSE(Snapshot().wantsToJump);
+    buttons.set(static_cast<std::size_t>(GamepadButton::B));
+    poll();
+    EXPECT_FALSE(player_->photo_mode_active());
+    poll();
+    EXPECT_FALSE(Snapshot().wantsToCrouch);
+    EXPECT_TRUE(router_.GameplayAllowed());
+}
+
+TEST_F(InputCaptureOneShotTest, ResizeAndFocusLossNeutralizeEvenWithinOneEventBatch) {
+    const int jump = player_->key(InputAction::Jump);
+    for (const int width : {800, 0, -1}) {
+        Key(jump, GLFW_PRESS);
+        ASSERT_TRUE(Snapshot().wantsToJump);
+        app_.input.firstMouse = false;
+        if (width < 0) {
+            window_focus_callback(window_, GLFW_FALSE);
+            EXPECT_FALSE(router_.CursorCaptured());
+            window_focus_callback(window_, GLFW_TRUE);
+        } else {
+            framebuffer_size_callback(window_, width, 600);
+        }
+        EXPECT_TRUE(app_.input.firstMouse);
+        EXPECT_FALSE(router_.GameplayKeyAllowed(jump));
+        EXPECT_TRUE(router_.Contexts().TakeReleasedKeys().test(static_cast<std::size_t>(jump)));
+        ExpectNeutralFrame(InputAction::Jump);
+        Key(jump, GLFW_RELEASE);
+        EXPECT_TRUE(router_.GameplayKeyAllowed(jump));
+    }
+}
+
+TEST_F(InputCaptureOneShotTest, PhotoToolsOwnTheCameraWithoutMovingOrJumpingThePlayer) {
+    const auto tap = [this](int key) {
+        Key(key, GLFW_PRESS);
+        Key(key, GLFW_RELEASE);
+    };
+    config_.user().mouse_sensitivity = 0.5f;
+    config_.user().keybinds["Shutter"] = player_->key(InputAction::Jump);
+    player_->ApplyKeyBindings(config_);
+    router_.Contexts().SetSettings({.invert_y = true});
+    RefreshInputSettings(window_);
+    content_scale_callback(window_, 2.0f, 1.5f);
+    EXPECT_FLOAT_EQ(router_.Contexts().Settings().dpi_x, 2.0f);
+    EXPECT_FLOAT_EQ(router_.Contexts().Settings().dpi_y, 1.5f);
+    tap(player_->key(InputAction::TogglePhotoMode));
+    ASSERT_TRUE(player_->photo_mode_active());
+    EXPECT_FALSE(router_.GameplayAllowed());
+    EXPECT_FALSE(router_.GameplayKeyAllowed(GLFW_KEY_W));
+    const float pitch = camera_->Pitch;
+    mouse_callback(window_, 10, 20);
+    mouse_callback(window_, 10, 30);
+    EXPECT_FLOAT_EQ(camera_->Pitch, pitch + 5.0f);
+    tap(player_->key(InputAction::Jump));
+    EXPECT_FALSE(Snapshot().wantsToJump);
+    EXPECT_TRUE(player_->consume_shutter_request());
+    tap(GLFW_KEY_ESCAPE);
+    EXPECT_FALSE(app_.hud.paused);
+    EXPECT_FALSE(player_->photo_mode_active());
+    EXPECT_TRUE(router_.GameplayAllowed());
 }
 
 } // namespace
