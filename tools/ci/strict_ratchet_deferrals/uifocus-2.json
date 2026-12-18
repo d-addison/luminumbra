@@ -1,0 +1,1 @@
+{"schema": 1, "selection": "963b731331f98c45473960562e4f51ef26d4efa767ad67861b32ca6b9dd420f7", "reason": "The gamepad and player controller headers select 54 compiler and translation unit pairs, above the 40-pair CI limit. GCC and Clang checked the changed translation units directly. Run the bounded sample for transitive consumers."}
