@@ -4472,6 +4472,9 @@ set_tests_properties(ShaderCacheIdentityEvidence PROPERTIES LABELS "perf;tools" 
 add_test(NAME TimelapseVerdictCaptureIdentity
     COMMAND "${Python3_EXECUTABLE}" -I -B ${CMAKE_SOURCE_DIR}/tools/test_timelapse_verdict.py)
 set_tests_properties(TimelapseVerdictCaptureIdentity PROPERTIES LABELS "visual;critique" TIMEOUT 30)
+add_test(NAME SkyAndPondCritique
+    COMMAND "${Python3_EXECUTABLE}" -I -B ${CMAKE_SOURCE_DIR}/tools/test_visual_critique_sky_water.py)
+set_tests_properties(SkyAndPondCritique PROPERTIES LABELS "visual;critique" TIMEOUT 30)
 
 # Capture diagnostics need both image packages in the same interpreter.
 set(_vl_python "")

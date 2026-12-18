@@ -148,7 +148,7 @@ void main()
     vec3 view_dir = normalize(fs_in.world_pos - u_camera_pos);
 
     // --- 1b. Time-of-day light factor (kills the night "emissive cyan" glow) ---
-    // The water body colour, caustics and the minimum tint floor below used to
+    // The water body colour, caustics and the shoreline foam below used to
     // be constants, so at night the lake stayed fully bright teal while the sky
     // and terrain went dark -- it read as a self-lit emissive material and was
     // the brightest thing in a night frame. u_sky_color is the time-of-day
@@ -219,6 +219,9 @@ void main()
 
     // --- 4. Refraction ---
     vec2 refraction_offset = surface_normal.xz * (0.05 + flow_data.a * 0.02);
+    // Thin water has almost no lateral optical path. A full offset here
+    // pulls exposed bank colours across the waterline.
+    refraction_offset *= smoothstep(0.0, 1.0, water_depth);
     vec2 refraction_uv = clamp(screen_uv + refraction_offset, vec2(0.001), vec2(0.999));
     // Light-scaled deep tint used wherever the surface falls back to a constant
     // water colour (refraction/reflection misses). Like the body colour, this
@@ -237,6 +240,12 @@ void main()
     // upward directions and the deep water tint for grazing/downward ones.
     vec3 resolved_background_color = texture(u_opaque_scene_color, screen_uv).rgb;
     vec3 sky_miss_color = background_has_opaque_depth ? u_sky_color : resolved_background_color;
+    // The sky proxy is a zenith colour. Haze desaturates upward misses
+    // toward the horizon as the reflected ray moves with the ripples.
+    if (background_has_opaque_depth) {
+        sky_miss_color = mix(vec3(sky_luma * 1.2), sky_miss_color,
+                             smoothstep(0.0, 1.0, reflection_vector.y));
+    }
     vec3 miss_color = mix(deep_fill, sky_miss_color, clamp(reflection_vector.y * 2.0 + 0.2, 0.0, 1.0));
     vec3 reflected_color = miss_color;
 
@@ -313,23 +322,20 @@ void main()
     reflected_color *= u_reflection_power;
 
     // --- 6. Fresnel Term ---
-    float fresnel = pow(1.0 - max(0.0, dot(-view_dir, surface_normal)), 4.0);
-    fresnel = clamp(fresnel, 0.05, 0.95);
+    // Keep some sky even at normal incidence. Ease into grazing reflection
+    // without a clamped plateau across the whole overhead view.
+    float grazing = 1.0 - clamp(dot(-view_dir, surface_normal), 0.0, 1.0);
+    float fresnel = mix(0.08, 0.95, pow(grazing, 4.0));
 
     // --- 7. Water Color & Absorption ---
-    float absorption_factor = 1.0 - exp(-water_depth * u_water_depth_scaler);
-    // Smooth depth tint curve: the eased exponential keeps the first couple
-    // of meters bright teal and rolls smoothly into the dark deep tint
-    // instead of the old quasi-linear ramp.
-    float tint_curve = smoothstep(0.0, 1.0, absorption_factor);
-    vec3 shallow_tint = u_shallow_color * 1.08; // slight lift so the shallows read bright
-    vec3 water_color = mix(shallow_tint, u_deep_color, tint_curve);
-    // Dim the water body by the time-of-day light factor. This is the term that
-    // made the lake glow electric cyan at night: it is a constant material
-    // colour, so without this scale it stays fully bright regardless of how
-    // dark the scene is. At noon light_scale ~= 1.0 (natural blue preserved);
-    // at night it drops to a faint sheen so only sky/moon reflection remains.
-    water_color *= light_scale;
+    // Bed light makes a round trip. Red attenuates fastest, leaving a
+    // blue-green body tint. Broken light in the first shallow layer
+    // scatters toward the shallow colour before the deep tint takes over.
+    float optical_depth = water_depth * u_water_depth_scaler;
+    float shallow_scatter = 0.38 * smoothstep(0.0, 0.30, water_depth);
+    vec3 transmission = exp(-vec3(2.2, 1.6, 1.25) * (optical_depth + shallow_scatter));
+    float tint_curve = smoothstep(0.0, 1.0, 1.0 - exp(-optical_depth));
+    vec3 water_color = mix(u_shallow_color, u_deep_color, tint_curve) * light_scale;
 
     // --- 8. Specular Highlight ---
     // Both inputs point toward the surface; Blinn needs surface-to-light + surface-to-eye.
@@ -402,28 +408,16 @@ void main()
     // light source on top of the water. The additive path clipped sunlit sand
     // to white and lit dark beds even when they had no light to concentrate.
     vec3 caustic_refraction = refracted_color * (vec3(1.0) + caustics_color * 0.35);
-    vec3 final_color = mix(caustic_refraction, reflected_color, fresnel);
-    final_color = mix(final_color, water_color, clamp(0.22 + absorption_factor * 0.68, 0.22, 0.9));
-    final_color += underwater_color; // Add underwater environment
-    final_color += specular_highlight;
-    final_color = mix(final_color, foam_color, foam_factor); // Blend foam on top
+    // Reflection and specular light leave the surface without traversing
+    // the water column. Only the bed and underwater light are transmitted.
+    vec3 through_water = mix(water_color, caustic_refraction + underwater_color, transmission);
+    vec3 final_color = mix(through_water, reflected_color, fresnel) + specular_highlight;
+    final_color = mix(final_color, foam_color, foam_factor);
 
-    // Minimum tint floor. Previously this clamped the surface up to a constant
-    // teal (vec3(0.025,0.14,0.24)) no matter the lighting, which is what kept
-    // the lake glowing cyan at night even after everything else darkened. Scale
-    // the whole floor by the daylight factor so at night the floor collapses
-    // toward black (only sky/moon reflection survives) while daytime water keeps
-    // its lifted body colour and reads as natural water.
-    vec3 minimum_water_tint = max(
-        mix(u_shallow_color, u_deep_color, clamp(absorption_factor, 0.0, 1.0)) * 0.72,
-        vec3(0.025, 0.14, 0.24)
-    ) * light_scale;
-    final_color = max(final_color, minimum_water_tint);
-
-    float alpha = clamp(0.58 + absorption_factor * 0.22 + fresnel * 0.12, 0.58, 0.86);
-    // Foam is opaque froth on the surface; lift alpha with the foam factor so
-    // the band stays bright over any background.
-    alpha = clamp(alpha + foam_factor * 0.25, 0.58, 0.97);
+    // Refraction already includes the bed. Use straight alpha for shore
+    // coverage and retain the translucent pass's 0.97 ceiling so the
+    // unfiltered scene contributes only a small fraction under full cover.
+    float alpha = 0.97 * mix(smoothstep(0.0, 0.15, water_depth), 1.0, foam_factor);
     o_frag_color = vec4(final_color, alpha);
 #ifdef LUMIN_DIAG_IDS
     gDiagnosticIds = u_diagnosticIds;

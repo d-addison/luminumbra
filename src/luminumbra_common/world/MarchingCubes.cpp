@@ -698,6 +698,38 @@ float SampleChunkWaterLevel(const WaterGridView& chunk,
     return reference_surface;
 }
 
+// Round a right-angle turn toward the midpoints of its two exposed edges.
+// Stay below a quarter cell so the tip of a one-cell-wide spit keeps
+// positive triangle area. The four cells around the corner determine
+// the same offset for every incident quad, independent of traversal order.
+// Leave chunk boundaries fixed so missing neighbours cannot open a seam.
+Vec3 ShorelineOffset(const WaterGridView& grid, int x, int z, int resolution, Vec3 pitch) {
+    if (x == 0 || z == 0 || x == resolution || z == resolution)
+        return Vec3(0);
+
+    int wet = 0;
+    Vec3 toward_wet(0);
+    float low = std::numeric_limits<float>::max();
+    float high = std::numeric_limits<float>::lowest();
+    for (int dz = -1; dz <= 0; ++dz) {
+        for (int dx = -1; dx <= 0; ++dx) {
+            const auto i = static_cast<std::size_t>((z + dz) * resolution + x + dx);
+            const float level = grid.water_level_data[i];
+            if (grid.water_depth_mm[i] <= kMinRenderableWaterDepthMm || !std::isfinite(level))
+                continue;
+            low = std::min(low, level);
+            high = std::max(high, level);
+            ++wet;
+            toward_wet += Vec3(2 * dx + 1, 0, 2 * dz + 1);
+        }
+    }
+    // Keep straight edges, diagonal contacts and river steps on the grid.
+    // A convex tip moves toward the wet cell, a notch toward the dry cell.
+    if ((wet != 1 && wet != 3) || high - low > kMaxWaterCornerBandM)
+        return Vec3(0);
+    return pitch * toward_wet * (wet == 1 ? 0.20f : -0.20f);
+}
+
 u32 FallbackTransitionMaterial(const Chunk& chunk, TerrainTransitionFace face) {
     for (const VoxelVertex& vertex : chunk.mesh_vertices) {
         if (VertexOnTransitionFace(vertex, face)) {
@@ -2411,6 +2443,14 @@ void GenerateWaterMesh(const Systems::WaterSystem& water_system,
                 Vec3 p11 = {static_cast<float>(x + 1) * cell_width_x,
                             water_h11 - static_cast<float>(chunk_base_pos.y),
                             static_cast<float>(z + 1) * cell_width_z};
+
+                if (have_depth) {
+                    const Vec3 pitch(cell_width_x, 0, cell_width_z);
+                    p00 += ShorelineOffset(water_source, x, z, resolution, pitch);
+                    p10 += ShorelineOffset(water_source, x + 1, z, resolution, pitch);
+                    p01 += ShorelineOffset(water_source, x, z + 1, resolution, pitch);
+                    p11 += ShorelineOffset(water_source, x + 1, z + 1, resolution, pitch);
+                }
 
                 water_vertices.push_back({p00, normal, water_mat_id});
                 water_vertices.push_back({p01, normal, water_mat_id});
