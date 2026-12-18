@@ -118,6 +118,14 @@ target_include_directories(terrain_analysis PUBLIC ../src ${CMAKE_CURRENT_SOURCE
 target_compile_definitions(terrain_analysis PUBLIC LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
 luminumbra_configure_first_party_target(terrain_analysis)
 
+add_executable(atlas_features_test
+    rendering/atlas_emission_test.cpp
+)
+target_include_directories(atlas_features_test PRIVATE ../src ../src/luminumbra_client)
+target_compile_definitions(atlas_features_test PRIVATE LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
+target_link_libraries(atlas_features_test PRIVATE gtest_main luminumbra_common)
+luminumbra_configure_first_party_target(atlas_features_test)
+
 add_executable(terrain_report diagnostics/terrain_report.cpp)
 target_link_libraries(terrain_report PRIVATE terrain_analysis stb_headers)
 luminumbra_configure_first_party_target(terrain_report)
@@ -3086,6 +3094,7 @@ add_test(NAME TemporalMontagesPython COMMAND "${Python3_EXECUTABLE}" -I -B
 set_tests_properties(TemporalMontagesPython PROPERTIES LABELS "tools" TIMEOUT 60)
 
 set(LUMINUMBRA_GTEST_TARGETS
+    atlas_features_test
     inspector_registry_test
     lumpack_test
     content_vfs_test
