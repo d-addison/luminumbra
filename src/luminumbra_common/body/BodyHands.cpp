@@ -179,7 +179,7 @@ CompileGrip(const RigGeometry& rig, const GripSpec& spec, GripBinding& out, Work
         return fault;
     for (std::size_t i = 0; i < grip.solids.count; ++i) {
         const auto& shape = grip.solids.shapes[i];
-        if (!Local(shape.a) || !Local(shape.b) || shape.radius > kSweepLocalRangeMm / 4)
+        if (!Local(shape.a) || !Local(shape.b) || !Local(ShapeExtent(shape)))
             return SweepFault::OutOfRange;
     }
     out = grip;

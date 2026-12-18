@@ -50,7 +50,13 @@ Shapes(const BipedStances& rig, Durations ticks, const BodyPosture& p, const Swe
     const auto height = Height(rig, ticks, p);
     for (std::size_t n = 0; n < set.count; ++n) {
         auto& shape = set.shapes[n];
-        shape.b.y = std::max(shape.a.y, shape.b.y + height - rig.heights_mm[i]);
+        if (shape.box()) {
+            // A rigid box translates with the top of the stance.
+            shape.a.y += height - rig.heights_mm[i];
+            shape.b = shape.a;
+        } else {
+            shape.b.y = std::max(shape.a.y, shape.b.y + height - rig.heights_mm[i]);
+        }
     }
     const auto offset = Offset(rig, ticks, p);
     for (std::size_t n = 0; n < upper.count; ++n)
@@ -161,9 +167,10 @@ SweepFault CompileStances(const RigGeometry& rig, BipedStances& out) {
             return SweepFault::ShapeBudget;
         for (std::size_t j = 0; j < set.count; ++j) {
             const auto& s = set.shapes[j];
-            if (s.a.y < s.radius || s.b.y < s.a.y || s.b.y + s.radius > 10000)
+            const auto extent = ShapeExtent(s).y;
+            if (s.a.y < extent || s.b.y < s.a.y || s.b.y + extent > 10000)
                 return SweepFault::BadShape;
-            pose.heights_mm[i] = std::max(pose.heights_mm[i], static_cast<int>(s.b.y + s.radius));
+            pose.heights_mm[i] = std::max(pose.heights_mm[i], static_cast<int>(s.b.y + extent));
         }
         if (i && pose.heights_mm[i] >= pose.heights_mm[i - 1])
             return SweepFault::BadShape;
