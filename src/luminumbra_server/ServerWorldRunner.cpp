@@ -1483,6 +1483,17 @@ ServerTickReport ServerWorldRunner::RunFixedTicks(std::uint64_t tick_count,
                                              physics_system->work_items(),
                                              water ? water->cells_stepped_last_update() : 0u,
                                              world_system->snapshot_copies() - snapshots_before);
+            if (m_config.sim_residency) {
+                using luminumbra::simulation::SimResidency;
+                const auto stats = world_system->get_runtime_chunk_stats();
+                budget.RecordResidency(
+                    SimResidency::StreamedSdf, stats.sdf_payload_bytes, stats.total_chunks);
+                budget.RecordResidency(SimResidency::StreamedHeightmap,
+                                       stats.heightmap_payload_bytes,
+                                       stats.total_chunks);
+                budget.RecordResidency(
+                    SimResidency::StreamedMesh, stats.terrain_payload_bytes, stats.total_chunks);
+            }
             streaming_budget.Record(budget_tick,
                                     timing,
                                     scheduled,
