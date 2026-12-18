@@ -127,10 +127,19 @@ def validate_dump_stream(source, exception_code, thread_id):
     threads = {}
     for thread in records(3, 48):
         tid = struct.unpack_from('<I', thread)[0]
-        stack, stack_rva, length, rva = struct.unpack_from('<4I', thread, 32)
+        start, stack, stack_rva, length, rva = struct.unpack_from('<Q4I', thread, 24)
         if (not tid or tid in threads or not stack or stack_rva < 32 or stack_rva > size - stack
                 or length < 1232 or rva < 32 or rva > size - length):
             raise OSError('invalid minidump thread stack or context')
+        # The stack RVA locates the bytes in the dump. StartOfMemoryRange
+        # locates them in the debuggee. Require a saved word at RSP in both
+        # the thread context and the separately supplied exception context.
+        thread_flags, rsp = struct.unpack('<I100xQ', _read(source, rva + 48, 112))
+        end = start + stack
+        if (thread_flags & 0x100003 != 0x100003 or not start or end > 1 << 64
+                or not start <= rsp <= end - 8
+                or (tid == thread_id and not start <= registers['rsp'] <= end - 8)):
+            raise OSError('minidump thread stack does not cover the saved AMD64 context')
         threads[tid] = dict(id=tid, stack_bytes=stack)
     if thread_id not in threads:
         raise OSError('minidump lacks faulting thread stack')
@@ -415,8 +424,9 @@ def check_artifacts(root):
         record = validate_bundle(directory)
         image = next(item for item in record['files'] if item['role'] == 'executable')
         if (image['sha256'] != receipt.get('binary_sha256')
-                or any(record[key] != data.get(key) for key in
+                or any(record.get(key) != data.get(key) for key in
                        ('modules', 'thread_id', 'exception_code', 'registers', 'exception_information',
+                        'exception_address', 'access_type', 'accessed_address',
                         'executable_base', 'dump', 'symbols'))):
             raise OSError(f'{path.name}: crash bundle does not match process receipt')
         # Index the instruction's module, not the possibly unmapped data

@@ -111,6 +111,8 @@ def fake_worker():
             return
         step("before-rollback")
         for name in [validator.INDEX] + state["members"]:
+            if name == validator.INDEX and explicit and "--skip-abort-index" in sys.argv:
+                continue
             destination = save / name
             saved = journal / ("undo-" + name.replace("/", "_"))
             if saved.exists():
@@ -119,6 +121,9 @@ def fake_worker():
                 destination.unlink()
                 step("crash-artifact-removed")
                 sync_dir(destination.parent)
+            elif destination == index:
+                # Initial creation may not have made the index directory yet.
+                sync_dir(next(parent for parent in destination.parents if parent.is_dir()))
         outcome = "RolledBack"
         retire()
 
@@ -208,9 +213,9 @@ class RunnerTests(unittest.TestCase):
 
     def test_correct_all_cells(self):
         with tempfile.TemporaryDirectory() as first:
-            code, verdict = self.invoke(first)
+            code, verdict = self.invoke(first, "--require-linux-model")
             if not NATIVE_AVAILABLE:
-                self.assertEqual(code, 0)
+                self.assertEqual(code, 1)
                 self.assertEqual(verdict["counts"]["unevaluated"], 54)
                 self.assertTrue(all(item["reason"] for item in verdict["cells"]))
                 return
@@ -266,6 +271,15 @@ class RunnerTests(unittest.TestCase):
             code, verdict = self.invoke(temporary, command="missing-qualification-worker")
             self.assertEqual(code, 0)
             self.assertEqual(verdict["counts"]["unevaluated"], 54)
+        with tempfile.TemporaryDirectory() as temporary:
+            code, verdict = self.invoke(temporary, "--require-linux-model", command="missing-qualification-worker")
+            self.assertEqual(code, 1)
+            self.assertEqual(verdict["counts"]["unevaluated"], 54)
+        with tempfile.TemporaryDirectory() as temporary:
+            code, verdict = self.invoke(temporary, "--require-linux-model", "--cells",
+                                        "matching_restore.process_termination")
+            self.assertEqual(code, 1)
+            self.assertGreaterEqual(verdict["counts"]["unevaluated"], 53)
         actual_which = runner.shutil.which
         with tempfile.TemporaryDirectory() as temporary, mock.patch.object(
                 runner.shutil, "which", side_effect=lambda name: None if name == "cc" else actual_which(name)):
@@ -292,6 +306,16 @@ class RunnerTests(unittest.TestCase):
                 failure = next(item for item in verdict["cells"] if item["status"] == "failed")
                 if flags == ('--ignore-kill',):
                     self.assertIn("unreached injection", failure["reason"])
+
+    @unittest.skipUnless(NATIVE_AVAILABLE, "requires Linux and cc")
+    def test_correct_retry_cannot_hide_an_unordered_explicit_abort(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            code, verdict = self.invoke(temporary, "--cells", "absent_create.injected_fault",
+                                        command=fake_command("--skip-abort-index"))
+            self.assertEqual(code, 1)
+            failure = next(item for item in verdict["cells"] if item["status"] == "failed")
+            self.assertIn("abort:", failure["reason"])
+            self.assertIn("index parent", failure["reason"])
 
     @unittest.skipUnless(NATIVE_AVAILABLE, "requires Linux and cc")
     def test_native_identity_replays_only_durable_names(self):

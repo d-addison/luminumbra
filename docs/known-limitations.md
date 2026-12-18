@@ -231,5 +231,5 @@ rosters should not be confused with missing simulation wiring.
 
 The shipped active-region setting selects [regional water continuation](regional-water-continuation.md)
 and idle eviction independent of streamed chunks. Saves predating
-[authority rules revision 20](@ref simulation-authority-compatibility) require
+[authority rules revision 21](@ref simulation-authority-compatibility) require
 a new world. Representative-world profiling is deferred to v0.8.0 (issue #610).

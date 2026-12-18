@@ -170,3 +170,29 @@ share-mode behavior remain **NEEDS-NATIVE-RUN**.
 Receipts retain the label `process repetitions`. A passed receipt proves its
 process/gtest checks passed; it does not by itself qualify native crash-dump
 capture. Dump preflight overrides and collection errors remain recorded.
+
+## Loaded server boot diagnostic on Linux
+
+Use a Debug build of `world_open_refusal_test` and GDB when the host sends
+cores to a system handler. Run the ten shards serially in a new private
+directory and stop on the first failure.
+
+```sh
+out=$(mktemp -d)
+python3 -I -B tools/qualify/server_load_diagnostic.py \
+  --exe build/lane/bin/world_open_refusal_test --out "$out/diagnostic"
+```
+
+Each shard runs 20 fresh processes with a 120-second guard per start.
+The focal test in `tools/qualify/server_load_cases.json` uses the loaded
+seed-1337 fixture, legacy clock, zero radii and 8×8 water. GDB records
+signal information, registers, mappings and thread stacks on a signal stop.
+Keep the aggregate `campaign.json` and `repeat.junit.xml` with each shard's
+`receipt.json`, `repeat.junit.xml`, debugger logs and gtest reports together.
+A failed shard also keeps the executable. These files can contain private
+paths and memory values.
+
+The runner pins one executable digest across the 200 starts. Use
+`--shard N` to investigate a single shard separately. A clean Linux run
+leaves the cause unresolved. The 100-case MSVC campaign, historical evidence,
+strict CI and main-promotion server smokes still require their own receipts.

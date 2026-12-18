@@ -35,8 +35,8 @@ def validate_snapshot(scene, collection, request):
 
 def main():
     request = read_json(Path(sys.argv[sys.argv.index("--") + 1]))
-    if bpy.app.version != (5, 2, 4):
-        raise RuntimeError("This adapter is qualified for Blender 5.2.4 only")
+    if bpy.app.version != (5, 2, 5):
+        raise RuntimeError("This adapter is qualified for Blender 5.2.5 only")
     project = Path(request["project"]).resolve(strict=True)
     snapshot = Path(request["snapshot"]).resolve(strict=True)
     if not snapshot.is_relative_to(project):
@@ -104,11 +104,11 @@ def main():
     files = sorted(
         ({"path": path.relative_to(exporter_root).as_posix(), "sha256": file_hash(path)}
          for path in exporter_root.rglob("*.py")), key=lambda entry: entry["path"])
-    exporter = {"id": "blender.gltf.5.2.41", "sha256": digest(json.dumps(
+    exporter = {"id": "blender.gltf.5.2.42", "sha256": digest(json.dumps(
         files, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8"))}
     # Canonical sorted {path, sha256} records cover all 126 exporter Python
-    # files measured for the Blender 5.2.4 LTS profile.
-    if exporter["sha256"] != "06723e7f58aa29513f951b67f1a5788d74693066c0cae6432da7230b162172fd":
+    # files measured for the Blender 5.2.5 LTS profile.
+    if exporter["sha256"] != "22833456a1fdd4dab13a33d1a5c686b674b96d784f6058afa17da771283e3500":
         raise RuntimeError("Exporter source differs from the qualified Blender profile")
     asset = {"schema": "luminumbra.authoring.asset.v1", "profile": build_profile,
              "asset_id": request["asset_id"], "revision": request["revision"],
