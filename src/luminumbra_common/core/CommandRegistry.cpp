@@ -1,4 +1,4 @@
-#include "core/CommandRegistry.h"
+#include "CommandRegistry.h"
 
 #include <algorithm>
 #include <charconv>
