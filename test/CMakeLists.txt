@@ -2552,10 +2552,10 @@ luminumbra_configure_first_party_target(inspector_registry_test)
 
 # Developer foundations compile directly, without the client or graphics libraries.
 add_library(command_registry_test_support STATIC
-    ../src/luminumbra_common/core/CommandRegistry.cpp
     ../src/luminumbra_client/app/UiInputService.cpp
     ../src/luminumbra_client/app/UiInputRouter.cpp
 )
+target_link_libraries(command_registry_test_support PRIVATE Luminumbra::Commands)
 target_include_directories(command_registry_test_support
     PUBLIC ../src/luminumbra_common
     PRIVATE ../src/luminumbra_client)
@@ -2963,6 +2963,17 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     add_test(NAME InstalledSdkConsumer COMMAND "${Python3_EXECUTABLE}" -I -B
         "${CMAKE_SOURCE_DIR}/test/sdk/test_installed_sdk.py" --consume)
     set_tests_properties(InstalledSdkConsumer PROPERTIES TIMEOUT 30)
+    add_test(NAME InstalledSdkRuntimePackage COMMAND "${Python3_EXECUTABLE}" -I -B
+        "${CMAKE_SOURCE_DIR}/test/sdk/test_installed_sdk.py" --prepare-runtime)
+    set_tests_properties(InstalledSdkRuntimePackage PROPERTIES TIMEOUT 30 FIXTURES_SETUP SdkRuntimePackage)
+    add_test(NAME InstalledSdkRuntime COMMAND "${Python3_EXECUTABLE}" -I -B
+        "${CMAKE_SOURCE_DIR}/test/sdk/test_installed_sdk.py" --hosts --prepared)
+    set_tests_properties(InstalledSdkRuntime PROPERTIES TIMEOUT 30 FIXTURES_REQUIRED SdkRuntimePackage)
+    add_library(installed_sdk_hosts_compile OBJECT EXCLUDE_FROM_ALL
+        sdk/runtime_hosts/headless.cpp sdk/runtime_hosts/graphical.cpp)
+    target_link_libraries(installed_sdk_hosts_compile PRIVATE
+        Luminumbra::Runtime Luminumbra::SimulationClock Luminumbra::Commands)
+    luminumbra_configure_first_party_target(installed_sdk_hosts_compile)
 endif()
 add_test(NAME DiagnosticCapturePython COMMAND "${Python3_EXECUTABLE}" -I -B
     "${CMAKE_SOURCE_DIR}/tools/gates/test_diagnostic_capture.py")

@@ -67,7 +67,7 @@ struct BodyContinuation {
     friend bool operator==(const BodyContinuation&, const BodyContinuation&) = default;
 };
 
-// Controller scalar v2 carries the BodyCodec bytes unchanged. The caller
+// Controller scalar v3 carries the BodyCodec bytes unchanged. The caller
 // supplies the build's precision-tagged scalar version. Refusal is atomic.
 [[nodiscard]] bool EncodeContinuation(const BodyContinuation& record,
                                       std::uint32_t version,

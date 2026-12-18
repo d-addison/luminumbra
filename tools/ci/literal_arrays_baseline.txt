@@ -20,7 +20,6 @@ src/luminumbra_common/body/BodyIntent.h kVerbTable
 src/luminumbra_common/core/DeterministicScriptMath.cpp coefficients
 src/luminumbra_common/core/DeterministicScriptMath.cpp coefficients
 src/luminumbra_server/HeavyComparison.h fields
-src/luminumbra_server/HeavyComparison.h kTable
 test/ai/creature_identity_test.cpp expected
 test/audio/audio_physics_binding_test.cpp wave
 test/audio/audio_physics_binding_test.cpp wave

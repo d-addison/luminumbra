@@ -86,6 +86,47 @@ struct CandidatePose {
             candidate.yaw + AtFraction(candidate.delta_yaw, tick_at)};
 }
 
+[[nodiscard]] Vec3i RotateMicro(const std::array<std::int64_t, 4>& q, const Vec3i& v);
+
+struct OrientedBox {
+    Vec3i center;
+    Vec3i half;
+    std::array<Vec3i, 3> axes; // unit axes in Q30
+};
+
+OrientedBox BoxAt(Vec3i center, Vec3i half, QQuat q, YawRotation yaw) {
+    const auto axis = [&](Vec3i v) {
+        if (q != QQuat{})
+            v = NormalQ30(RotateMicro({q.x, q.y, q.z, q.w}, v));
+        return RotateYaw(yaw, v);
+    };
+    return {center, half, {axis({kQ30One, 0, 0}), axis({0, kQ30One, 0}), axis({0, 0, kQ30One})}};
+}
+
+std::int64_t Project(Vec3i point, Vec3i unit) {
+    return RoundShift(Dot(point, unit), 30);
+}
+
+Vec3i InBoxFrame(const OrientedBox& box, Vec3i v) {
+    return {Project(v, box.axes[0]), Project(v, box.axes[1]), Project(v, box.axes[2])};
+}
+
+Vec3i FromBoxFrame(const OrientedBox& box, Vec3i v) {
+    const auto& [x, y, z] = box.axes;
+    return {Project(v, {x.x, y.x, z.x}), Project(v, {x.y, y.y, z.y}), Project(v, {x.z, y.z, z.z})};
+}
+
+std::int64_t ProjectionRadius(const OrientedBox& box, Vec3i unit) {
+    const auto local = InBoxFrame(box, unit);
+    return Project(box.half, {Abs(local.x), Abs(local.y), Abs(local.z)});
+}
+
+Vec3i BoxExtent(const OrientedBox& box) {
+    return {ProjectionRadius(box, {kQ30One, 0, 0}),
+            ProjectionRadius(box, {0, kQ30One, 0}),
+            ProjectionRadius(box, {0, 0, kQ30One})};
+}
+
 // A candidate placed in cast-local coordinates at one instant.
 struct Placed {
     CandidateKind kind = CandidateKind::Triangle;
@@ -93,7 +134,7 @@ struct Placed {
     Vec3i n15, n30; // triangle normal, zero when degenerate
     Vec3i pivot;    // box centre or body origin
     YawRotation rotation;
-    Vec3i half;   // box half extents
+    OrientedBox box;
     Vec3i sa, sb; // body capsule segment
     std::int64_t radius = 0;
 };
@@ -126,7 +167,7 @@ struct Placed {
             }
             out.pivot = local;
             out.rotation = RotationOf(pose.yaw);
-            out.half = candidate.half_mm;
+            out.box = BoxAt(local, candidate.half_mm, {}, out.rotation);
             return SweepFault::None;
         case CandidateKind::BodyShape:
             if (!InRange(local, kSweepLocalRangeMm / 2)) {
@@ -136,6 +177,13 @@ struct Placed {
             out.rotation = RotationOf(pose.yaw);
             out.sa = local + RotateYaw(out.rotation, candidate.p);
             out.sb = local + RotateYaw(out.rotation, candidate.q);
+            if (candidate.half_mm != Vec3i{}) {
+                if (candidate.radius != 0 || candidate.p != candidate.q ||
+                    !ValidSweepBox(candidate.half_mm, candidate.orientation))
+                    return SweepFault::BadShape;
+                out.kind = CandidateKind::Box;
+                out.box = BoxAt(out.sa, candidate.half_mm, candidate.orientation, out.rotation);
+            }
             out.radius = candidate.radius;
             return SweepFault::None;
     }
@@ -196,8 +244,8 @@ struct PointQuery {
     return best;
 }
 
-[[nodiscard]] PointQuery PointBox(const Vec3i& point, const Placed& box) {
-    const Vec3i local = UnrotateYaw(box.rotation, point - box.pivot);
+[[nodiscard]] PointQuery PointBox(const Vec3i& point, const OrientedBox& box) {
+    const Vec3i local = InBoxFrame(box, point - box.center);
     const Vec3i clamped{std::clamp(local.x, -box.half.x, box.half.x),
                         std::clamp(local.y, -box.half.y, box.half.y),
                         std::clamp(local.z, -box.half.z, box.half.z)};
@@ -212,11 +260,11 @@ struct PointQuery {
     const int axes = (excess.x != 0 ? 1 : 0) + (excess.y != 0 ? 1 : 0) + (excess.z != 0 ? 1 : 0);
     Vec3i face;
     if (axes == 1) {
-        face = RotateYaw(
-            box.rotation,
+        face = FromBoxFrame(
+            box,
             Vec3i{sign(excess.x) * kQ15One, sign(excess.y) * kQ15One, sign(excess.z) * kQ15One});
     }
-    return {Length(excess), box.pivot + RotateYaw(box.rotation, clamped), face};
+    return {Length(excess), box.center + FromBoxFrame(box, clamped), face};
 }
 
 [[nodiscard]] PointQuery PointObstacle(const Vec3i& point, const Placed& obstacle) {
@@ -224,7 +272,7 @@ struct PointQuery {
         case CandidateKind::Triangle:
             return PointTriangle(point, obstacle);
         case CandidateKind::Box:
-            return PointBox(point, obstacle);
+            return PointBox(point, obstacle.box);
         case CandidateKind::BodyShape:
             return PointSegment(point, obstacle.sa, obstacle.sb);
     }
@@ -275,6 +323,63 @@ struct SegmentQuery {
     return best;
 }
 
+// A separating plane gives a lower bound on travel to contact. Test both
+// sets of face normals and every edge cross product (15 axes for boxes,
+// 13 for a triangle). Recompute the axes at each conservative advance.
+SegmentQuery BoxObstacle(const OrientedBox& box, const Placed& obstacle) {
+    const bool triangle = obstacle.kind == CandidateKind::Triangle;
+    const auto& other = obstacle.box;
+    std::int64_t gap = std::numeric_limits<std::int64_t>::min();
+    Vec3i normal;
+    const auto test = [&](Vec3i axis) {
+        if (axis == Vec3i{})
+            return;
+        const auto radius = ProjectionRadius(box, axis);
+        std::int64_t lo = 0;
+        std::int64_t hi = 0;
+        if (triangle) {
+            const auto a = Project(obstacle.a - box.center, axis);
+            const auto b = Project(obstacle.b - box.center, axis);
+            const auto c = Project(obstacle.c - box.center, axis);
+            lo = std::min({a, b, c});
+            hi = std::max({a, b, c});
+        } else {
+            const auto middle = Project(other.center - box.center, axis);
+            const auto extent = ProjectionRadius(other, axis);
+            lo = middle - extent;
+            hi = middle + extent;
+        }
+        const auto distance = std::max(lo, -hi) - radius;
+        if (distance > gap) {
+            gap = distance;
+            normal = lo > -hi ? Vec3i{} - axis : axis;
+        }
+    };
+    for (const auto& axis : box.axes)
+        test(axis);
+    const auto edges = [&](Vec3i edge) {
+        for (const auto& axis : box.axes)
+            test(NormalQ30(Cross(axis, edge)));
+    };
+    if (triangle) {
+        test(obstacle.n30);
+        edges(obstacle.b - obstacle.a);
+        edges(obstacle.c - obstacle.b);
+        edges(obstacle.a - obstacle.c);
+    } else {
+        for (const auto& axis : other.axes) {
+            test(axis);
+            edges(axis);
+        }
+    }
+    // A face normal leaves two coordinates free. Use the point opposite
+    // the obstacle on that face so turning speed includes its lever arm.
+    const auto witness = PointObstacle(box.center, obstacle).closest;
+    const auto p = PointBox(witness, box).closest;
+    const auto n = NormalQ15(normal);
+    return {gap, p, PointObstacle(p, obstacle).closest, {n[0], n[1], n[2]}};
+}
+
 // ----- swept bounds ----------------------------------------------------------
 
 struct Bounds {
@@ -299,7 +404,8 @@ struct Bounds {
 };
 
 [[nodiscard]] std::int64_t ShapeReach(const SweepShape& shape) {
-    return std::max(HorizontalLength(shape.a), HorizontalLength(shape.b));
+    return std::max(HorizontalLength(shape.a), HorizontalLength(shape.b)) +
+           (shape.box() ? Length(shape.half_mm) + 1 : 0);
 }
 
 // Bounds of a shape posed at the start and at the end of a motion, grown by
@@ -313,8 +419,16 @@ struct Bounds {
     for (const auto& [offset, yaw] :
          {std::pair{start_local, yaw0}, std::pair{start_local + delta, yaw0 + delta_yaw}}) {
         const auto rotation = RotationOf(yaw);
-        bounds.add(offset + RotateYaw(rotation, shape.a));
-        bounds.add(offset + RotateYaw(rotation, shape.b));
+        const auto center = offset + RotateYaw(rotation, shape.a);
+        if (shape.box()) {
+            const auto extent =
+                BoxExtent(BoxAt(center, shape.half_mm, shape.orientation, rotation));
+            bounds.add(center - extent);
+            bounds.add(center + extent);
+        } else {
+            bounds.add(center);
+            bounds.add(offset + RotateYaw(rotation, shape.b));
+        }
     }
     bounds.grow(shape.radius + ArcBoundMm(delta_yaw, ShapeReach(shape)) + 1);
     return bounds;
@@ -333,16 +447,20 @@ struct Bounds {
             fault != SweepFault::None) {
             return fault;
         }
-        switch (candidate.kind) {
+        switch (placed.kind) {
             case CandidateKind::Triangle:
                 out.add(placed.a);
                 out.add(placed.b);
                 out.add(placed.c);
                 break;
             case CandidateKind::Box: {
-                const std::int64_t reach = HorizontalLength({placed.half.x, 0, placed.half.z}) + 1;
-                out.add(placed.pivot + Vec3i{reach, placed.half.y, reach});
-                out.add(placed.pivot - Vec3i{reach, placed.half.y, reach});
+                const auto extent = candidate.kind == CandidateKind::BodyShape
+                                        ? BoxExtent(placed.box)
+                                        : Vec3i{HorizontalLength(placed.box.half) + 1,
+                                                placed.box.half.y,
+                                                HorizontalLength(placed.box.half) + 1};
+                out.add(placed.box.center + extent);
+                out.add(placed.box.center - extent);
                 break;
             }
             case CandidateKind::BodyShape:
@@ -355,7 +473,8 @@ struct Bounds {
         const std::int64_t span_yaw =
             AtFraction(candidate.delta_yaw, end) - AtFraction(candidate.delta_yaw, begin);
         const std::int64_t reach =
-            std::max(HorizontalLength(candidate.p), HorizontalLength(candidate.q));
+            std::max(HorizontalLength(candidate.p), HorizontalLength(candidate.q)) +
+            (candidate.half_mm == Vec3i{} ? 0 : Length(candidate.half_mm) + 1);
         grow += candidate.radius + ArcBoundMm(span_yaw, reach);
     }
     out.grow(grow);
@@ -373,6 +492,7 @@ struct PairSetup {
     std::int64_t delta_yaw = 0;
     std::uint32_t begin = 0; // tick fractions spanned by the cast
     std::uint32_t end = kToiOne;
+    std::int64_t gap = kContactGapMm;
 };
 
 struct PairSample {
@@ -405,7 +525,23 @@ struct PairSample {
         fault != SweepFault::None) {
         return fault;
     }
-    const auto q = SegmentObstacle(a, b, placed);
+    SegmentQuery q;
+    if (!setup.shape->box()) {
+        q = SegmentObstacle(a, b, placed);
+    } else {
+        const auto box = BoxAt(a, setup.shape->half_mm, setup.shape->orientation, rotation);
+        if (placed.kind == CandidateKind::BodyShape) {
+            // Reuse the capsule/box distance with the roles reversed.
+            Placed own;
+            own.kind = CandidateKind::Box;
+            own.box = box;
+            q = SegmentObstacle(placed.sa, placed.sb, own);
+            std::swap(q.body_point, q.obstacle_point);
+            q.face = Vec3i{} - q.face;
+        } else {
+            q = BoxObstacle(box, placed);
+        }
+    }
     out.separation = q.distance - setup.shape->radius - placed.radius - kDistanceSlackMm;
     out.body_point = q.body_point;
     out.obstacle_point = q.obstacle_point;
@@ -456,7 +592,8 @@ struct PairSample {
     if (candidate.kind == CandidateKind::Box) {
         obstacle_reach = HorizontalLength({candidate.half_mm.x, 0, candidate.half_mm.z}) + 1;
     } else if (candidate.kind == CandidateKind::BodyShape) {
-        obstacle_reach = std::max(HorizontalLength(candidate.p), HorizontalLength(candidate.q));
+        obstacle_reach = std::max(HorizontalLength(candidate.p), HorizontalLength(candidate.q)) +
+                         (candidate.half_mm == Vec3i{} ? 0 : Length(candidate.half_mm) + 1);
     }
     const std::int64_t turn_bound = ArcBoundMm(setup.delta_yaw, ShapeReach(*setup.shape)) +
                                     ArcBoundMm(obstacle_turn, obstacle_reach);
@@ -485,7 +622,7 @@ struct PairSample {
             obstacle_delta +
             TurnVelocity(obstacle_turn, sample.obstacle_point - sample.obstacle_pivot);
         closing = -RoundDiv(Dot(n, body_velocity - obstacle_velocity), kQ15One);
-        if (sample.separation <= kContactGapMm) {
+        if (sample.separation <= setup.gap) {
             if (closing <= 0) {
                 return SweepFault::None; // resting or separating: no hit
             }
@@ -496,7 +633,7 @@ struct PairSample {
         const std::int64_t linear = std::max<std::int64_t>(0, -RoundDiv(Dot(n, relative), kQ15One));
         const std::int64_t speed = linear + turn_bound + 1;
         const std::int64_t step =
-            std::max<std::int64_t>(1, (sample.separation - kContactGapMm) * kToiOne / speed);
+            std::max<std::int64_t>(1, (sample.separation - setup.gap) * kToiOne / speed);
         u += step;
         if (u >= kToiOne) {
             return SweepFault::None;
@@ -522,6 +659,8 @@ struct PairSample {
                                     const SweepMotion& motion,
                                     std::span<const SweepCandidate> candidates,
                                     std::vector<SweepHit>& hits) {
+    if (shapes.count > kSweepShapeBudget)
+        return SweepFault::ShapeBudget;
     if (motion.window_begin > motion.window_end || motion.window_end > kToiOne) {
         return SweepFault::OutOfRange;
     }
@@ -532,11 +671,16 @@ struct PairSample {
     setup.delta_yaw = motion.delta_yaw;
     setup.begin = motion.window_begin;
     setup.end = motion.window_end;
+    if (motion.material_contact)
+        setup.gap = -kDistanceSlackMm;
     if (!InRange(setup.delta, kSweepLocalRangeMm / 2)) {
         return SweepFault::OutOfRange;
     }
     for (std::size_t s = 0; s < shapes.count; ++s) {
         setup.shape = &shapes.shapes[s];
+        if (setup.shape->box() && (setup.shape->a != setup.shape->b || setup.shape->radius != 0 ||
+                                   !ValidSweepBox(setup.shape->half_mm, setup.shape->orientation)))
+            return SweepFault::BadShape;
         for (const auto& candidate : candidates) {
             setup.candidate = &candidate;
             bool hit = false;
@@ -798,6 +942,25 @@ std::int32_t RadiansToYaw(float radians) {
     return static_cast<std::int32_t>(rounded);
 }
 
+bool ValidSweepBox(Vec3i half, QQuat orientation) {
+    if (half.x <= 0 || half.y <= 0 || half.z <= 0 || !InRange(half, kSweepLocalRangeMm))
+        return false;
+    std::int64_t sum = 0;
+    for (const std::int64_t component :
+         {orientation.x, orientation.y, orientation.z, orientation.w}) {
+        if (Abs(component) > kRigUnit)
+            return false;
+        sum += component * component;
+    }
+    return Abs(static_cast<std::int64_t>(ISqrt(static_cast<std::uint64_t>(sum))) - kRigUnit) <= 10;
+}
+
+Vec3i ShapeExtent(const SweepShape& shape) {
+    if (shape.box())
+        return BoxExtent(BoxAt({}, shape.half_mm, shape.orientation, {}));
+    return {shape.radius, shape.radius, shape.radius};
+}
+
 SweepFault CompileShapeSet(const RigGeometry& rig, std::size_t stance, SweepShapeSet& out) {
     out = {};
     if (stance >= rig.stances.size()) {
@@ -837,21 +1000,21 @@ SweepFault CompileShapeSet(const RigGeometry& rig, std::size_t stance, SweepShap
                 radius = d.x;
                 break;
             case ShapeKind::Box: {
-                // The capsule along the longest axis that contains the box.
-                std::array<std::int64_t, 3> h{d.x, d.y, d.z};
-                const auto longest =
-                    static_cast<std::size_t>(std::max_element(h.begin(), h.end()) - h.begin());
-                std::array<std::int64_t, 3> unit{0, 0, 0};
-                unit[longest] = h[longest];
-                axis = {unit[0], unit[1], unit[2]};
-                std::int64_t across = 0;
-                for (std::size_t k = 0; k < 3; ++k) {
-                    if (k != longest) {
-                        across += h[k] * h[k];
-                    }
+                auto& box = out.shapes[out.count];
+                box.role = shape.role;
+                box.index = static_cast<std::uint8_t>(out.count);
+                box.a = box.b = MicroToMm(frame.p);
+                box.half_mm = {MicroToMmCeil(d.x), MicroToMmCeil(d.y), MicroToMmCeil(d.z)};
+                box.orientation = {static_cast<std::int32_t>(frame.q[0]),
+                                   static_cast<std::int32_t>(frame.q[1]),
+                                   static_cast<std::int32_t>(frame.q[2]),
+                                   static_cast<std::int32_t>(frame.q[3])};
+                if (!ValidSweepBox(box.half_mm, box.orientation)) {
+                    out = {};
+                    return SweepFault::BadShape;
                 }
-                radius = static_cast<std::int64_t>(ISqrt(static_cast<std::uint64_t>(across))) + 1;
-                break;
+                ++out.count;
+                continue;
             }
         }
         if (radius <= 0) {
@@ -1002,6 +1165,8 @@ SweepFault BodyCandidates(const BodyKey& key,
                           std::int32_t delta_yaw,
                           CandidateSet& set,
                           WorkBudget& budget) {
+    if (shapes.count > kSweepShapeBudget)
+        return SweepFault::ShapeBudget;
     for (std::size_t i = 0; i < shapes.count; ++i) {
         const auto& shape = shapes.shapes[i];
         SweepCandidate candidate;
@@ -1017,6 +1182,8 @@ SweepFault BodyCandidates(const BodyKey& key,
         candidate.p = shape.a;
         candidate.q = shape.b;
         candidate.radius = shape.radius;
+        candidate.half_mm = shape.half_mm;
+        candidate.orientation = shape.orientation;
         candidate.delta_mm = delta_mm;
         candidate.delta_yaw = delta_yaw;
         if (const auto fault = AddCandidate(set, candidate, budget); fault != SweepFault::None) {
@@ -1124,6 +1291,10 @@ std::int64_t Separation(const SweepShapeSet& shapes,
                         std::uint32_t tick_at,
                         SweepFault& fault) {
     fault = SweepFault::None;
+    if (shapes.count > kSweepShapeBudget) {
+        fault = SweepFault::ShapeBudget;
+        return 0;
+    }
     std::int64_t best = std::numeric_limits<std::int64_t>::max();
     PairSetup setup;
     setup.cast_origin = FromArray(pose.position_mm);
@@ -1205,10 +1376,10 @@ SweepFault ProbeDown(std::span<const SweepCandidate> candidates,
             normal = NormalQ15(n);
         } else {
             const Vec3i local = UnrotateYaw(placed.rotation, Vec3i{0, 0, 0} - placed.pivot);
-            if (Abs(local.x) > placed.half.x || Abs(local.z) > placed.half.z) {
+            if (Abs(local.x) > placed.box.half.x || Abs(local.z) > placed.box.half.z) {
                 continue;
             }
-            y = placed.pivot.y + placed.half.y;
+            y = placed.pivot.y + placed.box.half.y;
             normal = {0, static_cast<std::int16_t>(kQ15One), 0};
         }
         const std::int64_t world_y = top_mm + y;
@@ -1234,8 +1405,10 @@ SweepFault ProbeDown(std::span<const SweepCandidate> candidates,
     return SweepFault::None;
 }
 
-SweepFault
-ResolveBodyPairs(std::span<const SweepBody> bodies, WorkBudget& budget, PairResolution& out) {
+SweepFault ResolveBodyPairs(std::span<const SweepBody> bodies,
+                            WorkBudget& budget,
+                            PairResolution& out,
+                            bool material_contact) {
     out = {};
     std::vector<const SweepBody*> order;
     order.reserve(bodies.size());
@@ -1249,6 +1422,10 @@ ResolveBodyPairs(std::span<const SweepBody> bodies, WorkBudget& budget, PairReso
     std::vector<Bounds> bounds(order.size());
     for (std::size_t i = 0; i < order.size(); ++i) {
         const auto& body = *order[i];
+        if (body.shapes.count > kSweepShapeBudget) {
+            out.fault = SweepFault::ShapeBudget;
+            return out.fault;
+        }
         const Vec3i start = FromArray(body.start.position_mm);
         for (std::size_t s = 0; s < body.shapes.count; ++s) {
             const auto shape = ShapeBounds(body.shapes.shapes[s],
@@ -1288,6 +1465,7 @@ ResolveBodyPairs(std::span<const SweepBody> bodies, WorkBudget& budget, PairReso
                 break;
             }
             SweepMotion motion;
+            motion.material_contact = material_contact;
             motion.start = first.start;
             motion.delta_mm = first.delta_mm;
             motion.delta_yaw = first.delta_yaw;
@@ -1297,6 +1475,8 @@ ResolveBodyPairs(std::span<const SweepBody> bodies, WorkBudget& budget, PairReso
                 out.fault = fault;
                 break;
             }
+            if (!material_contact || !hits.empty())
+                out.neighbours.emplace_back(i, j);
             for (const auto& hit : hits) {
                 out.contacts.push_back({first.key, second.key, hit});
             }
@@ -1305,20 +1485,21 @@ ResolveBodyPairs(std::span<const SweepBody> bodies, WorkBudget& budget, PairReso
             break;
         }
     }
-    std::sort(
-        out.contacts.begin(), out.contacts.end(), [](const PairContact& a, const PairContact& b) {
-            if (a.hit.toi != b.hit.toi) {
-                return a.hit.toi < b.hit.toi;
-            }
-            if (const auto c = CompareKeys(a.first, b.first); c != 0) {
-                return c < 0;
-            }
-            if (const auto c = CompareKeys(a.second, b.second); c != 0) {
-                return c < 0;
-            }
-            return HitBefore(a.hit, b.hit);
-        });
+    std::sort(out.contacts.begin(), out.contacts.end(), PairBefore);
     return out.fault;
+}
+
+bool PairBefore(const PairContact& a, const PairContact& b) {
+    if (a.hit.toi != b.hit.toi) {
+        return a.hit.toi < b.hit.toi;
+    }
+    if (const auto c = CompareKeys(a.first, b.first); c != 0) {
+        return c < 0;
+    }
+    if (const auto c = CompareKeys(a.second, b.second); c != 0) {
+        return c < 0;
+    }
+    return HitBefore(a.hit, b.hit);
 }
 
 } // namespace luminumbra::body
