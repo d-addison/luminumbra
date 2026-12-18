@@ -1,6 +1,11 @@
 {
   "default": "matte_dielectric",
   "extensions": ["KHR_materials_clearcoat", "KHR_materials_sheen", "KHR_materials_specular"],
+  "water_retention": {
+    "matte_dielectric": 0.65,
+    "painted_worn_metal": 0.08,
+    "glass": 0
+  },
   "classes": {
     "matte_dielectric": {
       "metallic_max": 0,
