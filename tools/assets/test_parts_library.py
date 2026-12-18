@@ -16,6 +16,7 @@ import zipfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import parts_library as parts
+from fixtures.make_fixtures import make_document, write_glb
 
 
 def identity(path):
@@ -237,9 +238,21 @@ class PartsLibraryTest(unittest.TestCase):
                 parts.admit(self.kit, self.source, "checker", "processor")
             run.assert_not_called()
 
+    def test_glossy_part_is_refused_before_native_admission(self):
+        document, binary = make_document(skinned=False)
+        document["materials"] = [{"pbrMetallicRoughness": {
+            "metallicFactor": 0, "roughnessFactor": .2, "baseColorFactor": [.4, .4, .4, 1]}}]
+        document["meshes"][0]["primitives"][0]["material"] = 0
+        write_glb(self.source / "near.glb", document, binary)
+        with mock.patch("subprocess.run") as run:
+            with self.assertRaisesRegex(ValueError, "near.glb.*material.roughness"):
+                parts.admit(self.kit, self.source, "checker", "processor")
+            run.assert_not_called()
+
     def test_successful_processor_must_emit_readable_mesh(self):
         def compile_mesh(command, **kwargs):
             if command[0] == "processor":
+                self.assertEqual(command[3:], ["--kit"])
                 command[2].write_bytes(b"LMSH")
 
         with mock.patch("subprocess.run", side_effect=compile_mesh) as run:

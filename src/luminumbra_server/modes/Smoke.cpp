@@ -2,6 +2,7 @@
 #include "Modes.h"
 #include "SmokeArtifact.h"
 #include "luminumbra_common/persistence/WorldSaveService.h"
+#include "luminumbra_common/simulation/RegionObservation.h"
 
 namespace fs = std::filesystem;
 
@@ -79,7 +80,20 @@ SmokeRunResult RunSmokeOnce(const ServerCliOptions& options, const char* run_lab
     }
     runner.ComputeWorldHashAndSubHashes(result.world_hash, result.sub_hashes);
     result.scent_hash = runner.Session() ? runner.Session()->ComputeScentSubHash() : std::string();
-    result.ecology_hash = runner.ComputeEcologySubHash();
+    if (session->ActiveRegionsEnabled()) {
+        if (options.sim_budget)
+            result.region_ledger =
+                Luminumbra::simulation::ObserveRegions(session->GetActiveRegionLedger(),
+                                                       session->GetRegionSchedule(),
+                                                       session->GetFieldPages());
+        const auto& hashes = result.regional.emplace(Luminumbra::Server::RegionalHashes::Capture(
+            *session,
+            session->GetActiveRegionLedger().canonical_bytes(),
+            session->GetFieldPages().canonical_bytes()));
+        result.ecology_hash = session->FoldClockIntoEcologyHash(hashes.creatures);
+    } else {
+        result.ecology_hash = runner.ComputeEcologySubHash();
+    }
     result.plant_hash = runner.Session() ? runner.Session()->ComputePlantSubHash() : std::string();
     result.creature_count_end = runner.CreatureCount();
     result.avail_trace = runner.AvailabilityTrace();   // empty unless --avail-trace

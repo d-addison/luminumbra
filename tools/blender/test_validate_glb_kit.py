@@ -30,9 +30,14 @@ def base_document() -> tuple[dict[str, Any], bytes]:
     return FIXTURES["make_document"](skinned=False)
 
 
+# Keep glass and emission tests focused on their own rules. Omitted glTF PBR
+# factors default to white metal, outside the kit's dielectric band.
+MATTE = {"metallicFactor": 0, "baseColorFactor": [0.4, 0.4, 0.4, 1]}
+
+
 def with_material(material: dict[str, Any], **extra: Any) -> tuple[dict[str, Any], bytes]:
     document, binary = base_document()
-    document["materials"] = [material]
+    document["materials"] = [{"pbrMetallicRoughness": MATTE, **material}]
     document["meshes"][0]["primitives"][0]["material"] = 0
     document.update(extra)
     return document, binary
@@ -98,9 +103,9 @@ class GlassTests(unittest.TestCase):
 
     def test_blend_is_refused_for_anything_that_is_not_glass(self) -> None:
         self.check({"name": "banner", "alphaMode": "BLEND"}, {"material.blend_not_glass"})
-        self.check({**GLASS, "name": "Glass_Bottle"},
+        self.check({"name": "Glass_Bottle", "alphaMode": "BLEND"},
                    {"material.blend_not_glass"})
-        self.check({**GLASS, "name": "stained_glass"}, {"material.blend_not_glass"})
+        self.check({"name": "stained_glass", "alphaMode": "BLEND"}, {"material.blend_not_glass"})
 
     def test_glass_must_really_blend(self) -> None:
         self.check({**GLASS, "alphaMode": "OPAQUE"}, {"material.glass_not_blend"})
@@ -293,7 +298,7 @@ class MorphTests(unittest.TestCase):
 
     def test_the_morph_profile_also_applies_the_kit_material_rules(self) -> None:
         document, binary = with_targets(1)
-        document["materials"] = [{"name": "banner", "alphaMode": "BLEND"}]
+        document["materials"] = [{"name": "banner", "alphaMode": "BLEND", "pbrMetallicRoughness": MATTE}]
         document["meshes"][0]["primitives"][0]["material"] = 0
         self.assertEqual(rules(document, binary, "morph"), {"material.blend_not_glass"})
 

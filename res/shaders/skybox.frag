@@ -320,6 +320,9 @@ float cloudDensity(vec3 p, float structureWeight, out float coverageOut) {
 vec3 renderClouds(vec3 viewDir, vec3 baseColor, float dayFactor) {
     if (viewDir.y <= 0.0) return baseColor;
 
+    // Zero coverage means clear sky. Even at its highest threshold, the
+    // shared noise field has isolated peaks that would still enter the march.
+    if (u_cloudCoverageAmount <= 0.0) return baseColor;
     float structureWeight = smoothstep(0.55, 0.80, u_cloudCoverageAmount);
 
     // Eye at the origin of the (translation-stripped) sky cube. The slab spans
@@ -340,6 +343,7 @@ vec3 renderClouds(vec3 viewDir, vec3 baseColor, float dayFactor) {
     // Horizon fade: fair weather thins to clear haze at the horizon (clear-sky
     // gate intact); a storm keeps near-full cover right down to the horizon band.
     float horizonFade = cloudHorizonFade(viewDir.y, structureWeight);
+    horizonFade *= smoothstep(0.0, 0.10, u_cloudCoverageAmount);
 
     // --- Raymarch the slab front-to-back. ---
     const int   kSteps      = 28;
@@ -353,6 +357,13 @@ vec3 renderClouds(vec3 viewDir, vec3 baseColor, float dayFactor) {
     float sunlight = smoothstep(0.0, 0.06, u_sunCosZenith);
     vec3 sunLight = sunTransmittance(u_sunCosZenith) * (2.4 * sunlight);
     vec3 ambient = mix(vec3(0.025, 0.028, 0.035), vec3(0.42, 0.47, 0.58), dayFactor);
+    // Approximate diffuse multiple scattering under sunlit cumulus. Use
+    // local sky luminance in the same HDR units as the march, capped so a
+    // solar disc behind the cloud cannot light up the entire column.
+    float fairDay = smoothstep(0.0, 0.20, u_sunCosZenith)
+                    * (1.0 - smoothstep(0.45, 0.70, u_cloudCoverageAmount));
+    float skyFill = min(dot(baseColor, vec3(0.2126, 0.7152, 0.0722)), 2.5);
+    ambient = mix(ambient, max(ambient, vec3(skyFill * 1.12)), fairDay);
     // Scattered twilight can illuminate the underside without direct sunlight.
     float twilightLightWeight = mix(0.6, 1.0, smoothstep(0.10, 0.80, u_cloudCoverageAmount));
     ambient += twilightGlow(viewDir) * (1.0 - dayFactor) * twilightLightWeight;
@@ -715,44 +726,33 @@ void main()
     // Hand that interval to the explicitly coloured twilight model in both paths.
     float solarVisibility = smoothstep(-0.035, 0.0, u_sunCosZenith);
 
-    // aerial warm-grade factors, computed once and applied POST-tonemap
-    // (section 7). The dome is bright (~0.8-1.0 after exposure), which is exactly
-    // the ACES saturating region where R,G,B all crush toward white -- a
-    // pre-tonemap chroma tint is flattened back to neutral (the root-cause "the
-    // tonemap eats the warmth" failure that left the dome too-blue at noon and
-    // paradoxically BLUER at dusk). So the warm shift is applied to the FINAL
-    // tonemapped color where it survives. The hue is the physical sun-path
-    // transmittance (blue scattered OUT along the long aerial path), shared with
-    // the sun disc / aerial fog -> one coherent warm palette, no authored color.
+    // Use the sun path's transmission hue only at low sun. Applying its
+    // blue attenuation to the whole daytime dome cancels Rayleigh scattering.
+    // Grade after the filmic curve so the dusk hue survives bright highlights.
     vec3 aerialTrans = sunTransmittance(u_sunCosZenith);
     float aerialNorm = max(aerialTrans.r, max(aerialTrans.g, aerialTrans.b));
     vec3 aerialHue = aerialTrans / max(aerialNorm, 1e-4);   // pure hue, peak = 1
-    // Deepen the hue so the bright midday sky still resolves a clearly warm
-    // (pale-amber) band rather than the too-blue Rayleigh dome. R stays ~1
-    // (peak), G/B pushed DOWN (exponent > 1 on a sub-unit value shrinks it). At
-    // low sun the hue is already deeply red, so its weight must stay bounded.
     aerialHue = pow(clamp(aerialHue, vec3(0.0), vec3(1.0)), vec3(1.0, 1.45, 2.6));
     float aerialHorizonF = 1.0 - 0.55 * smoothstep(0.25, 1.0, max(viewDir.y, 0.0));
     float aerialTowardSun = 0.80 + 0.20 * clamp(dot(viewDir, u_sunDirection), -1.0, 1.0);
-    // Sun-elevation ramp: enough at noon to lift the SkyboxVisual horizon band
-    // over the warm threshold, rising to a STRONGER warm at low sun so dusk warms
-    // MORE than noon (the required dusk-over-noon warm SHIFT). The luminance-
-    // preserving post grade means raising noon warmth does NOT brighten the dome.
-    float aerialLowSun = mix(1.05, 1.45, 1.0 - smoothstep(0.10, 0.85, u_sunCosZenith));
-    // Night fade: hold the warm grade through dusk (dayFactor ~0.43); only fade
-    // it out at deep night. A plain `* dayFactor` halved the warmth at dusk.
+    float aerialLowSun = 1.0 - smoothstep(0.20, 0.55, u_sunCosZenith);
     float aerialNightFade = smoothstep(0.0, 0.22, dayFactor);
-    // A broad low-sun lobe warms the sun-side horizon without a floor on the
-    // opposite side. Retain only 20% of the band overhead and cap its weight at
-    // 0.65: at full low-sun blend, even a pure-red hue retains 35% of the blue.
-    // Blend back to the original weight as the sun climbs, leaving noon unchanged.
-    float duskLobe = clamp(dot(viewDir, u_sunDirection) * 2.0, 0.0, 1.0);
-    float duskBand = 1.0 - 0.80 * smoothstep(0.25, 1.0, max(viewDir.y, 0.0));
-    float duskWarm = clamp(duskLobe * duskBand * 2.0, 0.0, 0.65);
+
+    // Ease over about 42 degrees across the terminator, with zero slope
+    // at both ends. Scale the lobe rather than clipping its middle. Leave
+    // at least 35% blue even at the reddest point of the low-sun lobe.
+    float duskLobe = smoothstep(-0.28, 0.43, dot(viewDir, u_sunDirection));
+    float duskBand = 1.0 - 0.80 * smoothstep(0.65, 1.0, max(viewDir.y, 0.0));
+    float duskWarm = 0.65 * duskLobe * duskBand;
     float lowSunAmount = 1.0 - smoothstep(0.10, 0.45, u_sunCosZenith);
     float aerialWarm = mix(clamp(aerialHorizonF * aerialTowardSun * aerialLowSun, 0.0, 1.0),
                            duskWarm, lowSunAmount)
                        * aerialNightFade;
+
+    // Above 20 degrees, confine any remaining warmth to the solar halo.
+    // Broad daytime haze takes its colour from the scattering LUT.
+    float halo = smoothstep(0.70, 1.0, dot(viewDir, u_sunDirection));
+    aerialWarm *= mix(1.0, 0.20 * halo, smoothstep(0.20, 0.34, u_sunCosZenith));
 
     // --- 1. SCATTERING COLOR FROM THE SKY-VIEW LUT ---
     // The LUT supplies the COLOR (coherent low-sun pinks/oranges); u_skyDayFactor
@@ -762,34 +762,6 @@ void main()
     vec3 daylightSky;
     if (u_useSkyLut != 0) {
         daylightSky = sampleSkyView(viewDir) * u_skyExposure;
-        //  FIX: the night envelope must DARKEN the warm scattering, not
-        // CROSS-FADE it to a fixed blue base. The old `mix(nightBase, lut,
-        // dayFactor)` blended ~57% deep-blue base into the dusk dome (dayFactor
-        // ~0.43 at the t=0.22 dusk), pulling the sun-side r/b DOWN below noon --
-        // the "dusk got bluer" regression. Instead we (1) scale the LUT radiance
-        // by dayFactor so the dome darkens through dusk into night while KEEPING
-        // its warm scattering hue, and (2) add a wide smooth deep-night ADDITIVE floor
-        // that only matters once dayFactor ~ 0 (true night), so stars/moon still
-        // read against a dark dome. The warm low-sun palette now survives dusk.
-        //  FIX (aerial reddening of the dome): the sky-view LUT in-scatter
-        // is Rayleigh/multi-scatter blue-dominant at ALL sun angles, and at a low
-        // sun the (faint, reddened) single-scatter is overpowered by the
-        // ISOTROPIC multi-scatter blue floor, so the dome paradoxically read
-        // BLUER at dusk than noon. The terrain already warms (m_sun.color carries
-        // the sun-path transmittance); the DOME must redden the same way. The
-        // in-scattered sunlight reaching the eye along a near-horizon / toward-sun
-        // ray traversed a long atmospheric path, so it is the sun-path
-        // transmittance (blue scattered OUT) that survives. We tint the dome
-        // toward the chromatic sun transmittance, normalized to a pure HUE shift
-        // (so luminance/exposure are preserved and noon-overhead -- neutral
-        // transmittance -- is untouched), weighted by a horizon factor, a
-        // toward-sun factor, and a LOW-SUN factor so the effect vanishes at high
-        // noon and rises as the sun drops. This is the same transmittance the sun
-        // disc + aerial fog use -> one coherent warm palette, no authored color.
-        // The aerial warm grade is applied POST-tonemap (section 7) only, so it
-        // does NOT darken the HDR scattering here (a pre-tonemap multiply by the
-        // sub-unit warm hue dimmed the dome and broke the noon>dusk luminance
-        // ordering). The LUT radiance feeds the tonemap at full brightness.
     } else {
         daylightSky = legacyGradient(viewDir);
     }
