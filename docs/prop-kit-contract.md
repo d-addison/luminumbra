@@ -238,9 +238,13 @@ pressure the engine follows the player's texture pool setting, then lowers
 mips automatically, then biases LOD, and shows the state on an on-screen VRAM
 meter. It never silently drops a mesh LOD first.
 
-Deliverable formats for compressed kits: BC7 for colour, BC5 for normals,
-BC4 for single-channel masks and BC6H for HDR data, in KTX2 with Zstd
-supercompression. Meshes may use `EXT_meshopt_compression` with
+Compressed kit textures are KTX2 in one of two admitted forms. The
+first-party default is direct BC payloads with Zstd supercompression: BC7 for
+colour, BC5 for normals, BC4 for single-channel masks and BC6H for HDR data,
+uploaded without transcoding. Basis Universal (`KHR_texture_basisu`) is also
+admitted and is transcoded at load. The asset processor emits either form per
+kit or per texture, and admission checks that the stored format matches the
+declared map kind. Meshes may use `EXT_meshopt_compression` with
 `KHR_mesh_quantization`. Draco is not admitted. PNG and uncompressed GLB
 buffers stay admitted.
 
