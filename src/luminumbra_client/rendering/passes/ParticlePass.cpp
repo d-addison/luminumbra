@@ -579,12 +579,70 @@ uint32_t ParticlePass::add_waterfall_spray(const std::filesystem::path& json_pat
     spray.data.origin_extent = glm::vec3(half_w, 0.5f, half_w);
     // Mist intensity scales with drop height (a taller fall aerates more water).
     const float intensity = std::clamp(drop_height / 8.0f, 0.5f, 4.0f);
+    spray.baked_intensity = intensity;
+    spray.authored_rise = spray.data.base_velocity.y;
     spray.data.spawn_rate *= intensity;
     // Bias the mist UPWARD/outward from the impact (against gravity) so it reads
     // as rising spray; keep the authored horizontal jitter for the fan-out.
     spray.data.base_velocity.y = std::max(spray.data.base_velocity.y, 1.5f * intensity);
     spray.data.wind_response = std::max(spray.data.wind_response, 0.4f); // mist drifts on wind
     return id;
+}
+
+void ParticlePass::bind_waterfall_frame(std::span<const Falls::Spray> selected) {
+    // Keep existing bindings on distance-order changes. Release only the
+    // retired sites, purging their particles in a single pass over the ring.
+    std::array<bool, kMaxEmitters> retire{};
+    std::array<bool, Falls::limit> bound{};
+    bool purge = false;
+    const auto bind = [](ActiveEmitter& emitter, const Falls::Spray& spray) {
+        emitter.waterfall_site = spray.index;
+        emitter.spray_displacement = spray.foot + emitter.data.origin - emitter.world_origin;
+        emitter.landing_offset_y = 0;
+        const float intensity = std::clamp(spray.drop / 8.f, .5f, 4.f);
+        const float radius = std::clamp(spray.width * .6f, 1.5f, 8.f);
+        emitter.data.origin_extent = {radius, .5f, radius};
+        emitter.data.base_velocity.y = std::max(emitter.authored_rise, 1.5f * intensity);
+        emitter.spawn_scale = spray.live * intensity / emitter.baked_intensity;
+    };
+    selected = selected.first(std::min(selected.size(), Falls::limit));
+    for (std::size_t i = 0; i < m_active_emitters.size(); ++i) {
+        auto& emitter = m_active_emitters[i];
+        if (!emitter.waterfall_spray || emitter.waterfall_site == kInvalidEmitter)
+            continue;
+        auto it = std::ranges::find(selected, emitter.waterfall_site, &Falls::Spray::index);
+        if (it != selected.end()) {
+            bound[static_cast<std::size_t>(it - selected.begin())] = true;
+            bind(emitter, *it);
+        } else if (emitter.spawn_scale > 0) {
+            retire[i] = true;
+            purge = true;
+            emitter.spawn_scale = 0;
+            emitter.spawn_accumulator = 0;
+        }
+    }
+    if (purge) {
+        for (std::size_t slot = 0; slot < m_particles.size(); ++slot) {
+            auto& particle = m_particles[slot];
+            if (particle.alive && retire[particle.emitter_index]) {
+                particle.alive = false;
+                m_active_slots->erase(slot);
+                --m_live_count;
+            }
+        }
+        m_frame_instance_count = 0;
+    }
+    std::size_t next = 0;
+    for (auto& emitter : m_active_emitters) {
+        if (!emitter.waterfall_spray || emitter.waterfall_site == kInvalidEmitter ||
+            emitter.spawn_scale > 0)
+            continue;
+        while (next < selected.size() && bound[next])
+            ++next;
+        if (next == selected.size())
+            break;
+        bind(emitter, selected[next++]);
+    }
 }
 
 void ParticlePass::set_waterfall_live_factors(std::span<const float> live_factors,
@@ -663,7 +721,7 @@ void ParticlePass::spawn_from_emitter(ActiveEmitter& emitter, float dt) {
     to_spawn = std::min(to_spawn, static_cast<int>(kMaxInstances));
 
     const uint32_t emitter_index = static_cast<uint32_t>(&emitter - m_active_emitters.data());
-    auto origin = emitter.world_origin;
+    auto origin = emitter.world_origin + emitter.spray_displacement;
     origin.y += emitter.landing_offset_y;
     for (int i = 0; i < to_spawn; ++i) {
         Particle& p = m_particles[m_ring_head];

@@ -107,7 +107,9 @@ public:
 
     // Main thread, once before particle motion. Shares the existing per-site
     // world queries between sheets, spray and audio; no frame allocations.
-    void update_liveness(const Systems::SHIELD_WorldSystem& world, ParticlePass* particle_pass);
+    void update_liveness(const Systems::SHIELD_WorldSystem& world,
+                         ParticlePass* particle_pass,
+                         glm::vec3 camera = {});
 
     struct RoarSource {
         const WaterfallSite* site = nullptr;
