@@ -3,6 +3,7 @@
 #include "luminumbra_client/rendering/Camera.h"
 #include "luminumbra_client/rendering/RenderPipeline.h"
 #include "luminumbra_client/rendering/passes/ShadowPass.h"
+#include "rendering/rhi/gl/Resources.h"
 
 #include <algorithm>
 #include <glad/glad.h>
@@ -12,6 +13,19 @@
 namespace Luminumbra::Rendering {
 
 struct TerrainCullingTestPeer {
+    // Seed the public tree bake hosts without starting the whole pipeline.
+    static void TreeMaterial(RenderPipeline& pipeline,
+                             const std::string& key,
+                             StaticModelTex texture,
+                             u32 albedo,
+                             u32 normal,
+                             u32 surface) {
+        pipeline.m_staticModelTextureArray = albedo;
+        pipeline.m_staticModelNormalArray = normal;
+        pipeline.m_staticModelSurfaceArray = surface;
+        pipeline.m_staticModelTextures[key] = texture;
+    }
+
     static ChunkGeometryPool& TerrainPool(RenderPipeline& pipeline) {
         return pipeline.m_chunk_geometry_pool;
     }
@@ -46,9 +60,11 @@ struct TerrainCullingTestPeer {
 
     // The persistent client mapping is write-only. Observe the actual store
     // without changing the caller's array or copy-buffer bindings.
-    static VoxelVertex ReadPoolVertex(const ChunkGeometryPool::Block& block, u32 offset) {
+    static VoxelVertex ReadPoolVertex(const ChunkGeometryPool& pool,
+                                      const ChunkGeometryPool::Block& block,
+                                      u32 offset) {
         VoxelVertex vertex{};
-        glGetNamedBufferSubData(block.vbo,
+        glGetNamedBufferSubData(Rhi::Gl::Resources::terrain_names(pool, block.geometry).vbo,
                                 static_cast<GLintptr>(offset * sizeof(VoxelVertex)),
                                 sizeof(vertex),
                                 &vertex);

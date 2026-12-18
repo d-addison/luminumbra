@@ -2005,6 +2005,8 @@ if(BUILD_TESTING)
                 --root "${CMAKE_SOURCE_DIR}")
     set_tests_properties(AcceptanceMatrixTree
         PROPERTIES LABELS "hygiene;tools" TIMEOUT 30)
+    add_test(NAME FoliagePackContract
+        COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/assets/test_foliage_pack.py")
     add_test(
         NAME PublicAssetInventory
         COMMAND "${Python3_EXECUTABLE}"

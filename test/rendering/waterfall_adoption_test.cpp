@@ -877,6 +877,7 @@ public:
     unsigned deleted_buffers = 0;
     unsigned deleted_arrays = 0;
     bool fail_generation = false;
+    bool fail_storage = false;
 
 private:
     static UploadCapture*& Active() {
@@ -931,12 +932,21 @@ private:
         EXPECT_EQ(source, nullptr);
         ASSERT_GE(bytes, 0);
         ASSERT_LE(bytes, static_cast<GLsizeiptr>(64 * 1024));
+        Active()->m_allocated = Active()->fail_storage ? 0 : static_cast<GLint>(bytes);
+        if (Active()->fail_storage)
+            return;
         Active()->current_page_base = Active()->received.size();
         ASSERT_LT(Active()->m_bound_buffer, Active()->m_page_bases.size());
         Active()->m_page_bases[Active()->m_bound_buffer] = Active()->current_page_base;
         const auto count = static_cast<std::size_t>(bytes) / sizeof(float);
         ASSERT_LE(Active()->received.size(), 1000u * 72u - count);
         Active()->received.resize(Active()->received.size() + count);
+    }
+    GLint m_allocated = 0;
+    static void GLAPIENTRY Size(GLenum target, GLenum parameter, GLint* value) {
+        EXPECT_EQ(target, GL_ARRAY_BUFFER);
+        EXPECT_EQ(parameter, GL_BUFFER_SIZE);
+        *value = Active()->m_allocated;
     }
     static void GLAPIENTRY SubData(GLenum, GLintptr offset, GLsizeiptr bytes, const void* source) {
         ASSERT_GE(offset, 0);
@@ -959,6 +969,7 @@ private:
     ReplaceEntryPoint<PFNGLGENBUFFERSPROC> m_gen_buffers{glad_glGenBuffers, GenBuffers};
     ReplaceEntryPoint<PFNGLBINDVERTEXARRAYPROC> m_bind_array{glad_glBindVertexArray, BindArray};
     ReplaceEntryPoint<PFNGLBINDBUFFERPROC> m_bind_buffer{glad_glBindBuffer, BindBuffer};
+    ReplaceEntryPoint<PFNGLGETBUFFERPARAMETERIVPROC> m_size{glad_glGetBufferParameteriv, Size};
     ReplaceEntryPoint<PFNGLBUFFERDATAPROC> m_data{glad_glBufferData, Data};
     ReplaceEntryPoint<PFNGLBUFFERSUBDATAPROC> m_sub_data{glad_glBufferSubData, SubData};
     ReplaceEntryPoint<PFNGLVERTEXATTRIBPOINTERPROC> m_attribute{glad_glVertexAttribPointer,
@@ -995,6 +1006,34 @@ WaterfallPass::PreparedGeometry Geometry(std::size_t sites) {
     for (std::size_t index = 0; index < geometry.vertices.size(); ++index)
         geometry.vertices[index] = static_cast<float>(index);
     return geometry;
+}
+
+TEST(WaterfallAdoption, FailedPageStorageDoesNotPublishOrAdvanceAndCanRetry) {
+    UploadCapture capture;
+    WaterfallPass pass;
+    ParticlePass particles;
+    const auto root = std::filesystem::path(LUMINUMBRA_SOURCE_ROOT);
+    auto geometry = Geometry(228);
+    const auto original = geometry.vertices;
+    pass.begin_adoption(std::move(geometry));
+    ASSERT_FALSE(pass.adopt_next(&particles, root));
+    capture.fail_storage = true;
+    EXPECT_THROW(pass.adopt_next(&particles, root), std::runtime_error);
+    particles.rebuild_emitter_descriptors(777, 0);
+    EXPECT_EQ(particles.emitter_descriptors().size(), 1u);
+    EXPECT_EQ(capture.writes.size(), 1u);
+    EXPECT_EQ(capture.deleted_buffers, 1u);
+    EXPECT_EQ(capture.deleted_arrays, 1u);
+    capture.fail_storage = false;
+    for (unsigned site = 1; site < 24; ++site)
+        EXPECT_EQ(pass.adopt_next(&particles, root), site == 23);
+    particles.rebuild_emitter_descriptors(777, 1);
+    EXPECT_EQ(particles.emitter_descriptors().size(), 24u);
+    EXPECT_EQ(capture.writes, (std::vector<std::size_t>{227 * 288, 288}));
+    EXPECT_EQ(capture.received, original);
+    pass.destroy_geometry();
+    EXPECT_EQ(capture.deleted_buffers, 3u);
+    EXPECT_EQ(capture.deleted_arrays, 3u);
 }
 
 TEST(WaterfallAdoption, DryUphillCellCannotFeedASheet) {
