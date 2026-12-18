@@ -38,6 +38,12 @@ public:
     static std::string ModulePath(); // Actual loaded renderer module, for executable-byte receipts.
     StaticRenderer(const StaticRenderer&) = delete;
     StaticRenderer& operator=(const StaticRenderer&) = delete;
+    // Resolve a compiled kit material against this context's sampling formats.
+    // Force RGBA8 for devices or comparisons that need the portable path.
+    void LoadKitTextures(StaticMaterial& material,
+                         const std::string& mesh,
+                         std::size_t material_index,
+                         bool force_rgba8 = false);
     StaticFrame Render(const RenderView& view,
                        const std::shared_ptr<const StaticDrawSnapshot>& scene);
 
