@@ -1,6 +1,7 @@
 {
   "default": "matte_dielectric",
   "legacy_extensions": ["KHR_materials_clearcoat", "KHR_materials_sheen", "KHR_materials_specular"],
+  "emission": {"extension": "KHR_materials_emissive_strength", "strength": [0, 8, 1]},
   "layers": {
     "specular": {
       "extension": "KHR_materials_specular",
@@ -40,6 +41,15 @@
       "extension": "KHR_materials_diffuse_transmission",
       "preset": {"diffuseTransmissionFactor": 0.35},
       "fields": {"diffuseTransmissionFactor": [0.05, 0.80, 0]}
+    },
+    "volume": {
+      "extension": "KHR_materials_volume",
+      "preset": {"thicknessFactor": 0.01, "attenuationDistance": 0.02, "attenuationColor": [1, 0.4, 0.2]},
+      "fields": {
+        "thicknessFactor": [0.001, 0.1, 0],
+        "attenuationDistance": [0.001, 1, 0],
+        "attenuationColor": [0.01, 1, [1, 1, 1]]
+      }
     },
     "brush": {
       "extension": "KHR_materials_anisotropy",
@@ -101,6 +111,12 @@
     },
     "thin_translucent": {
       "layers": ["specular", "ior", "sheet"],
+      "metallic_max": 0,
+      "roughness_median_min": 0.20, "roughness_median_max": 0.95, "roughness_p5_min": 0.10,
+      "luminance_min": 0.005, "luminance_max": 0.90
+    },
+    "subsurface": {
+      "layers": ["specular", "ior", "sheet", "volume"],
       "metallic_max": 0,
       "roughness_median_min": 0.20, "roughness_median_max": 0.95, "roughness_p5_min": 0.10,
       "luminance_min": 0.005, "luminance_max": 0.90
