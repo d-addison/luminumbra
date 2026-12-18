@@ -1039,9 +1039,10 @@ TEST(DiagnosticInspector, DisplayReadinessIsSeparateFromPublicationCompleteness)
     EXPECT_NE(frame.find("Snapshot refused: incomplete or unsupported coverage"),
               std::string::npos);
     EXPECT_LT(frame.find("return;"), frame.find("pass_.finish_frame(ctx);"));
-    const auto coverage = SourceSection("src/luminumbra_client/rendering/GBufferTargets.cpp",
-                                        "bool GBufferDiagnosticCapture::complete() const",
-                                        "Shader* GBufferDiagnosticCapture::variant(");
+    const auto coverage =
+        SourceSection("src/luminumbra_client/rendering/rhi/gl/DiagnosticTargets.cpp",
+                      "bool GBufferDiagnosticCapture::complete() const",
+                      "Shader* GBufferDiagnosticCapture::variant(");
     EXPECT_NE(
         coverage.find("state_->captured && !state_->framebuffer && !state_->attachment_lease"),
         std::string::npos);

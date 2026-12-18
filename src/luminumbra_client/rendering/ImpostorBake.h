@@ -43,14 +43,16 @@ ImpostorBakeResult BakeTreeImpostorAtlas(const std::string& outPpmPath,
                                          const RenderPipeline& rp,
                                          const OctaImpostorGrid& grid);
 
-// Runtime variant: bakes the impostor atlas into two KEPT GL_TEXTURE_2D handles (albedo +
-// object-space normal) for the runtime LOD3 impostor draw to sample. The caller owns/deletes the
-// textures. Also reports the tree's local-space bounding sphere (center + radius) so the runtime
-// billboard can be sized to match the geometry it replaces. No disk output. Requires a current GL
-// context.
+class RenderResourceRegistry;
+namespace Rhi {
+struct ImpostorImages;
+}
+
+// A successful bake owns both colors until the caller discards them or
+// transfers them to the runtime registry. Draws only receive generations.
 struct ImpostorAtlasTextures {
     bool ok = false;
-    unsigned int albedoTex = 0; // GL_TEXTURE_2D, atlas_size^2, linear albedo (alpha zero = empty)
+    unsigned int albedoTex = 0; // linear albedo, alpha zero outside the silhouette
     unsigned int normalTex = 0; // octahedral object normal RG, roughness B, occlusion A
     int grid = 0;               // tiles per axis (== OctaImpostorGrid.gridResolution)
     Vec3f center{};             // tree local bounding-sphere center
@@ -60,6 +62,8 @@ struct ImpostorAtlasTextures {
     double max_switch_pixels = 0;
     double min_iou = 0; // Zero for legacy packs without reference views.
 
+    void discard();
+    [[nodiscard]] Rhi::ImpostorImages adopt(RenderResourceRegistry& resources, unsigned int side);
     bool drawable() const {
         return ok && albedoTex != 0 && normalTex != 0 && alpha_coverage.usable();
     }

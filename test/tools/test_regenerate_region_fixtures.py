@@ -31,7 +31,7 @@ def capture(indexed=False):
         region = (b"LMR1" + bytes([2, 0, 1, 0]) + bytes(9) + bytes([1])
                   + (1).to_bytes(4, "little") * 2 + b"x")
     manifest = {"container": "LMR1", "container_version": 2,
-                "authorityRulesRevision": 21, "terrainGenerationRevision": 1,
+                "authorityRulesRevision": 22, "terrainGenerationRevision": 1,
                 "schema": "luminumbra.persistence.world_manifest.v2" if indexed
                 else "luminumbra.persistence.world_manifest.v1"}
     scenarios = {}
@@ -121,7 +121,7 @@ class RegionFixtureRegeneratorTests(unittest.TestCase):
             value["scenarios"]["devel-off"]["members"][REGEN.INDEX]["hex"]))
 
     def test_current_save_revisions_are_required(self):
-        for field, current in (("terrainGenerationRevision", 1), ("authorityRulesRevision", 21)):
+        for field, current in (("terrainGenerationRevision", 1), ("authorityRulesRevision", 22)):
             for revision in (None, current - 1, True, float(current), current + 1):
                 with self.subTest(field=field, revision=revision):
                     value = capture()

@@ -1,0 +1,1 @@
+{"schema": 1, "selection": "f38c2c473733975527b457d45bc158ba0c4bf14472c037d073b543cc0beeb3b2", "reason": "The ordered event queue header is included by the simulation event bus, which selects a partial set of 230 compiler units; the changed sources are covered by the per-file ratchet, clang-tidy and the common gtest build."}

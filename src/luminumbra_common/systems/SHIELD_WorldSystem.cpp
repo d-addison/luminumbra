@@ -8446,6 +8446,70 @@ bool SHIELD_WorldSystem::capture_resident_chunk_ids(std::vector<ChunkID>& ids,
     return true;
 }
 
+world::SimulationTerrain::Result SHIELD_WorldSystem::ground_object_surface(
+    std::int64_t x_mm, std::int64_t start_mm, std::int64_t z_mm, double procedural_mm) const {
+    using Terrain = world::SimulationTerrain;
+    constexpr auto side = Terrain::kChunkCells * 1000;
+    const auto column_coord = [](std::int64_t mm) {
+        return static_cast<i32>(mm / side - (mm % side < 0 ? 1 : 0));
+    };
+    const auto x = column_coord(x_mm);
+    const auto z = column_coord(z_mm);
+    Terrain::Result fallback{.status = Terrain::Status::NoSurface};
+    if (procedural_mm <= static_cast<double>(start_mm))
+        fallback = {Terrain::Status::Surface, std::llround(procedural_mm)};
+
+    // Merge the owner-published edit index with unresolved durable membership,
+    // descending from the supporting cell. Never consult the streaming map.
+    const auto found = m_collision_columns.find(World::ActivationResidencyIndex::column_key(x, z));
+    if (found == m_collision_columns.end())
+        return fallback;
+    const auto& column = found->second;
+    const auto first = column_coord(start_mm - 1);
+    auto live = column.slabs.upper_bound(first);
+    auto cold = column.pending.upper_bound(first);
+    while (live != column.slabs.begin() || cold != column.pending.begin()) {
+        const bool pending =
+            cold != column.pending.begin() &&
+            (live == column.slabs.begin() || *std::prev(cold) >= std::prev(live)->first);
+        const i32 y = pending ? *--cold : std::prev(live)->first;
+        const auto bottom = static_cast<std::int64_t>(y) * side;
+        const auto top = bottom + side;
+        if (fallback.status == Terrain::Status::Surface && procedural_mm > static_cast<double>(top))
+            break;
+
+        const CollisionSlab* slab = nullptr;
+        if (live != column.slabs.begin() && std::prev(live)->first == y)
+            slab = &(--live)->second;
+        const Terrain* edit = nullptr;
+        if (!pending && slab) {
+            if (!slab->valid)
+                return {};
+            if (!slab->active)
+                continue;
+            edit = slab->ground_edit.get();
+        }
+        Terrain saved(Terrain::Limits{.lattices = 1});
+        if (!edit) {
+            const auto chunk = read_committed_chunk({x, y, z}, false);
+            if (!chunk || !chunk->has_simulation_authority())
+                return {};
+            if (!chunk->has_terrain_authority())
+                continue; // A water-only record does not replace the procedural surface.
+            if (saved.admit({x, y, z}, chunk->sdf_data) != Terrain::Admission::Accepted)
+                return {};
+            edit = &saved;
+        }
+        const auto hit = edit->first_surface(x_mm, z_mm, std::min(start_mm, top), bottom);
+        if (hit.status != Terrain::Status::NoSurface)
+            return hit;
+        // A cut can remove the old surface entirely. Do not put it back in the cavity.
+        if (procedural_mm >= static_cast<double>(bottom))
+            fallback.status = Terrain::Status::NoSurface;
+    }
+    return fallback;
+}
+
 void SHIELD_WorldSystem::update_collision_slab(const IVec3& coords,
                                                const std::shared_ptr<Chunk>& source,
                                                std::span<const bool> changed) const {
@@ -8498,6 +8562,19 @@ void SHIELD_WorldSystem::update_collision_slab(const IVec3& coords,
     const bool prepared = candidate.active && candidate.valid;
     if (source && !source->has_terrain_authority())
         candidate.valid = true;
+    // An unsaved edit supersedes any prior committed lattice. Freeze it at
+    // publication so later LOD changes and parking cannot change the query.
+    // Clean durable records need no second retained copy of the SDF.
+    candidate.ground_edit.reset();
+    if (candidate.valid && candidate.active &&
+        (source->is_voxel_data_dirty() || !m_durable_chunks.contains(source->get_id()))) {
+        using Terrain = world::SimulationTerrain;
+        auto snapshot = std::make_shared<Terrain>(Terrain::Limits{.lattices = 1});
+        if (snapshot->admit({coords.x, coords.y, coords.z}, source->sdf_data) !=
+            Terrain::Admission::Accepted)
+            candidate.valid = false;
+        candidate.ground_edit = std::move(snapshot);
+    }
     // Malformed authority blocks publication; keep the last aggregate intact
     // until a complete valid replacement or retirement is supplied.
     column.invalid -= slab.valid ? 0u : 1u;

@@ -127,6 +127,7 @@ public:
         return enabled_;
     }
     void Clear() {
+        order_.clear();
         for (auto& stage : samples_)
             stage.clear();
         for (auto& counter : work_items_)
@@ -135,6 +136,11 @@ public:
     }
     [[nodiscard]] const Samples& SamplesByStage() const {
         return samples_;
+    }
+
+    // First completion of each stage on the latest observed tick.
+    [[nodiscard]] const auto& StageOrder() const {
+        return order_;
     }
 
     void Record(SimBudgetStage stage, std::uint64_t tick, std::uint64_t work, double duration_ms) {
@@ -146,6 +152,11 @@ public:
             AddWork(samples.back().work, work);
             samples.back().duration_ms += duration_ms;
         } else {
+            if (order_tick_ != tick) {
+                order_.clear();
+                order_tick_ = tick;
+            }
+            order_.push_back(stage);
             samples.push_back({tick, work, duration_ms});
         }
     }
@@ -272,6 +283,8 @@ private:
 
     bool enabled_ = false;
     std::array<SimResidencyStats, kSimResidencyNames.size()> residency_{};
+    std::uint64_t order_tick_ = 0;
+    std::vector<SimBudgetStage> order_;
     Samples samples_;
     // Finite captures only, with the same lifetime/reset policy as stage traces.
     std::array<std::vector<SimWorkSample>, kSimWorkNames.size()> work_items_;
