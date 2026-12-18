@@ -5894,8 +5894,9 @@ std::string GroundEventPayload(const GroundObject& object) {
            std::to_string(object.z_mm);
 }
 
-std::optional<float> ProceduralGroundHeight(const Systems::SHIELD_WorldSystem& world,
-                                            const GroundObject& object) {
+} // namespace
+
+std::optional<std::int64_t> GameSession::GroundHeightMm(const GroundObject& object) {
     if (object.x_mm <= -GroundObjectStore::kMaxCoordinateMm ||
         object.x_mm >= GroundObjectStore::kMaxCoordinateMm ||
         object.z_mm <= -GroundObjectStore::kMaxCoordinateMm ||
@@ -5909,22 +5910,26 @@ std::optional<float> ProceduralGroundHeight(const Systems::SHIELD_WorldSystem& w
         std::clamp(static_cast<float>(object.x_mm) / 1000.0f, -kSamplerLimit, kSamplerLimit);
     const float z =
         std::clamp(static_cast<float>(object.z_mm) / 1000.0f, -kSamplerLimit, kSamplerLimit);
-    const float height = world.GetTerrainHeightAt(x, z);
-    if (!std::isfinite(height) || std::abs(height) >= 1048576.0f ||
-        static_cast<double>(height) * 1000.0 > static_cast<double>(object.y_mm))
+    const float height = m_worldSystem->GetTerrainHeightAt(x, z);
+    if (!std::isfinite(height) || std::abs(height) >= 1048576.0f)
         return std::nullopt;
-    return height;
+    const auto result = m_worldSystem->ground_object_surface(
+        object.x_mm, object.y_mm, object.z_mm, static_cast<double>(height) * 1000.0);
+    if (result.status == SimulationTerrain::Status::Surface)
+        return result.y_mm;
+    if (result.status != SimulationTerrain::Status::NoSurface && !m_regionFault.has_value())
+        LatchRegionFault(m_worldClock.tick(), "ground terrain authority unavailable");
+    return std::nullopt;
 }
 
-bool SettleGroundObjectOnTerrain(GroundObject& object, const std::optional<float>& height) {
+namespace {
+bool SettleGroundObjectOnTerrain(GroundObject& object, std::optional<std::int64_t> height) {
     if (object.settled())
         return true;
-    if (!height || !std::isfinite(*height))
+    if (!height.has_value() || *height <= -GroundObjectStore::kMaxVerticalMm ||
+        *height >= GroundObjectStore::kMaxVerticalMm)
         return false;
-    const double y_mm = static_cast<double>(*height) * 1000.0;
-    if (std::abs(y_mm) >= static_cast<double>(GroundObjectStore::kMaxVerticalMm))
-        return false;
-    object.y_mm = std::llround(y_mm);
+    object.y_mm = *height;
     object.flags = static_cast<std::uint16_t>(object.flags | GroundObject::kSettled);
     return true;
 }
@@ -5961,6 +5966,9 @@ std::uint64_t GameSession::SpawnGroundObject(std::uint32_t type,
         ++m_regionInputRejections.ground_spawns;
         return 0;
     }
+    const auto height = GroundHeightMm(candidate);
+    if (m_regionFault.has_value())
+        return 0;
     std::uint64_t id = 0;
     try {
         if (!m_activeRegionLedger.allocate_persistent_id(id)) {
@@ -5977,7 +5985,7 @@ std::uint64_t GameSession::SpawnGroundObject(std::uint32_t type,
         ++m_regionInputRejections.ground_spawns;
         return 0;
     }
-    SettleGroundObjectOnTerrain(candidate, ProceduralGroundHeight(*m_worldSystem, candidate));
+    SettleGroundObjectOnTerrain(candidate, height);
     const luminumbra::simulation::SimulationEvent notification{tick,
                                                                0,
                                                                m_simulationEventBus.next_sequence(),
@@ -6038,7 +6046,7 @@ void GameSession::AdvanceGroundObjects(std::uint64_t tick) {
     // The ledger emits each map key at most once. Collect only owned due regions in key order;
     // the schedule's rank/proximity order stays intact and needs no copy, sort or deduplication.
     std::map<RegionKey, std::uint64_t> due;
-    std::map<std::uint64_t, std::optional<float>> heights;
+    std::map<std::uint64_t, std::optional<std::int64_t>> heights;
     std::uint64_t despawn_count = 0;
     for (const RegionKey key : m_regionSchedule.due) {
         const auto processed = static_cast<std::uint64_t>(m_groundObjects.region_size(key));
@@ -6050,10 +6058,12 @@ void GameSession::AdvanceGroundObjects(std::uint64_t tick) {
                 ++despawn_count;
             }
             if (!object.settled()) {
-                heights.emplace(object.id, ProceduralGroundHeight(*m_worldSystem, object));
+                heights.emplace(object.id, GroundHeightMm(object));
             }
         });
     }
+    if (m_regionFault.has_value())
+        return;
     if (despawn_count >
         std::numeric_limits<std::uint64_t>::max() - m_simulationEventBus.next_sequence()) {
         LatchRegionFault(tick, "Simulation event sequence exhausted");

@@ -1,7 +1,7 @@
 {
   "id": "contract.snapshot-decoding-peer-admission",
   "source": "docs/active-regions.md#snapshot-decoding-and-peer-admission",
-  "statement": "Plain JSON terrain decoding preserves canonical serialization, legacy fallback and all-or-nothing publication; terminal Hello refusal prevents subsequent admission and ticks while pending connected handshakes retry. Authority rules revision 22 (18 without active regions) rejects older peers and replays in both region modes and preserves the raw water-scheduler cursor binding.",
+  "statement": "Plain JSON terrain decoding preserves canonical serialization, legacy fallback and all-or-nothing publication; terminal Hello refusal prevents subsequent admission and ticks while pending connected handshakes retry. Authority rules revision 23 (19 without active regions) rejects older peers and replays in both region modes and preserves the raw water-scheduler cursor binding.",
   "status": "covered",
   "requirements": [
     "ar.snapshot-peer.001",

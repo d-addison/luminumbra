@@ -1207,6 +1207,7 @@ private:
     // Publishes the water ownership a completed tick established, unless the host defers it.
     void SettleWaterAuthority(bool deferred);
     void RunRegionScheduler(std::uint64_t current_tick);
+    std::optional<std::int64_t> GroundHeightMm(const GroundObject& object);
     void AdvanceGroundObjects(std::uint64_t tick);
     // Stage existing field authority; publish only after the tick's consumers and work succeed.
     [[nodiscard]] std::optional<FieldPageState> PrepareScheduledFieldPages(std::uint64_t tick);
