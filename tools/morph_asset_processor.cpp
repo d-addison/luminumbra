@@ -1,4 +1,5 @@
 #include "cgltf.h"
+#include "kit/KitMeshCodec.h"
 #include "kit/MorphImport.h"
 #include "luminumbra_common/animation/MorphMesh.h"
 
@@ -260,6 +261,11 @@ bool CompileMorph(std::span<const std::uint8_t> bytes,
     cgltf_data* raw = nullptr;
     if (cgltf_parse(&options, bytes.data(), bytes.size(), &raw) != cgltf_result_success)
         return Refuse("Could not parse morph GLB");
+    std::vector<std::uint8_t> decoded;
+    if (check && !Luminumbra::Kit::PrepareGeometry(raw, decoded)) {
+        cgltf_free(raw);
+        return false;
+    }
     const std::unique_ptr<cgltf_data, decltype(&cgltf_free)> data(raw, cgltf_free);
     if (data->file_type != cgltf_file_type_glb || data->nodes_count > 4096 || data->skins_count ||
         data->animations_count ||

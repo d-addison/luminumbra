@@ -1,6 +1,7 @@
 #include "luminumbra_client/app/WorldContentKit.h"
 #include "luminumbra_common/authoring/PrefabDigest.h"
 
+#include <algorithm>
 #include <cmath>
 #include <deque>
 #include <filesystem>
@@ -41,6 +42,8 @@ std::span<const std::uint8_t> Bytes(const std::string& data) {
     return {reinterpret_cast<const std::uint8_t*>(data.data()), data.size()};
 }
 
+std::set<std::string> ShippedMaterialIds();
+
 // Enumerate the verified tree independently of the manifest. Keep the backing
 // strings alive until admission has checked every span, including shared LODs.
 WorldContentKit AdmitSnapshot(const fs::path& directory, std::string_view expected) {
@@ -56,11 +59,23 @@ WorldContentKit AdmitSnapshot(const fs::path& directory, std::string_view expect
             throw std::invalid_argument("unexpected kit file " + name);
         glbs.emplace(name, Bytes(payloads.emplace_back(Read(entry.path()))));
     }
+    const auto manifest = Read(directory / "manifest.json");
+    const auto materials = ShippedMaterialIds();
+    KitLoadOptions options{[&](std::string_view id) {
+        return materials.contains(std::string(id));
+    }};
+    const auto doc = Json::parse(manifest);
+    const auto& parts = doc.at("parts");
+    if (doc.at("schema") == "luminumbra.asset_kit.v2" &&
+        std::all_of(
+            parts.begin(), parts.end(), [](const Json& part) { return part.at("kind") == "prop"; }))
+        return LoadAssetKit(manifest, glbs, expected, options);
     return LoadWorldContentKit(Read(root / "data/common/atlas_biomes.json"),
                                Read(root / "data/common/atlas_content.json"),
-                               Read(directory / "manifest.json"),
+                               manifest,
                                glbs,
-                               expected);
+                               expected,
+                               options);
 }
 
 class WorldContentKitTest : public testing::Test {

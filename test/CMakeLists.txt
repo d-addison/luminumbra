@@ -739,6 +739,13 @@ add_test(NAME BlenderQualifyExportsPython COMMAND "${Python3_EXECUTABLE}" -B
 add_dependencies(world_content_kit_test asset_processor)
 add_test(NAME WorldContentKitBundles
     COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/tools/assets/test_parts_library.py")
+add_test(NAME WorldContentKitMeshopt
+    COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/tools/assets/test_meshopt_bundle.py"
+            --processor "$<TARGET_FILE:asset_processor>")
+add_test(NAME WorldContentKitMeshoptAdmission
+    COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/tools/assets/test_meshopt_bundle.py"
+            --processor "$<TARGET_FILE:asset_processor>" --checker "$<TARGET_FILE:world_content_kit_test>"
+            MeshoptBundle.test_pinned_bundle MeshoptBundle.test_prop_bundle)
 add_test(NAME WorldContentKitAdmission
     COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/tools/assets/parts_library.py" admit
             --root "${CMAKE_BINARY_DIR}/parts-library"
