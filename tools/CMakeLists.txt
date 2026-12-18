@@ -42,6 +42,24 @@ if(LUMINUMBRA_BUILD_TOOLS)
     endif()
 endif()
 
+# Embed the producer validator's table so a relocated processor needs no source checkout.
+set(kit_finish_table "${CMAKE_CURRENT_SOURCE_DIR}/blender/kit_finish.json")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${kit_finish_table}")
+file(READ "${kit_finish_table}" KIT_FINISH_JSON)
+# The strict ratchet expects templates below tools/ in generated/ with an input and output stamp.
+set(kit_finish_template "${CMAKE_CURRENT_SOURCE_DIR}/kit/KitFinishTable.h.in")
+set(kit_finish_header "${CMAKE_BINARY_DIR}/generated/kit/KitFinishTable.h")
+file(SHA256 "${kit_finish_template}" kit_finish_template_digest)
+configure_file("${kit_finish_template}" "${kit_finish_header}" @ONLY)
+file(SHA256 "${kit_finish_header}" kit_finish_header_digest)
+file(WRITE "${kit_finish_header}.sha256" "${kit_finish_template_digest}\n${kit_finish_header_digest}\n")
+add_library(kit_finish STATIC kit/KitFinish.cpp)
+target_include_directories(kit_finish PRIVATE "${CMAKE_BINARY_DIR}/generated/kit")
+target_include_directories(kit_finish SYSTEM PRIVATE "${CMAKE_SOURCE_DIR}/vendor/cgltf")
+target_link_libraries(kit_finish PRIVATE stb_headers nlohmann_json::nlohmann_json)
+luminumbra_configure_first_party_target(kit_finish)
+luminumbra_pin_fp_determinism(kit_finish)
+
 add_executable(asset_processor
     asset_processor.cpp
     morph_asset_processor.cpp
@@ -62,7 +80,7 @@ target_include_directories(asset_processor SYSTEM PRIVATE
 )
 # Vendor headers are SYSTEM includes: third-party code (stb, meshoptimizer)
 # is not held to the project's -Werror warning policy.
-target_link_libraries(asset_processor PRIVATE meshoptimizer stb_headers nlohmann_json::nlohmann_json)
+target_link_libraries(asset_processor PRIVATE kit_finish meshoptimizer stb_headers nlohmann_json::nlohmann_json)
 
 # CPU-only station discovery uses the common query surface without a server lifecycle.
 add_executable(luminumbra_station_discovery station_discovery.cpp HydroDomain.cpp)

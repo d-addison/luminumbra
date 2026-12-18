@@ -14,24 +14,32 @@ namespace {
 constexpr const char* kServerTickArtifactSchema = "luminumbra.server_tick.v1";
 constexpr const char* kRegionalCadencePassSchema = "luminumbra.regional_cadence_pass.v1";
 
+nlohmann::json SmokeSubHashes(const SmokeRunResult& run, bool summary) {
+    nlohmann::json sub{
+        {"terrain", run.sub_hashes.terrain},
+        {"mesh", run.sub_hashes.mesh},
+        {"water", run.sub_hashes.water},
+        {"entities", run.sub_hashes.entities},
+        {"wind", run.sub_hashes.wind},
+        {"weather", run.sub_hashes.weather},
+        {"aether", run.sub_hashes.aether},
+        {"aether_state", run.sub_hashes.aether_state},
+        {"scents", run.scent_hash},
+        {"ecology", run.ecology_hash},
+    };
+    // The legacy summary omitted plants, while individual runs always carried it.
+    if (!summary || run.regional)
+        sub["plants"] = run.plant_hash;
+    if (run.regional)
+        run.regional->AppendTo(sub);
+    return sub;
+}
+
 nlohmann::json SmokeRunJson(const SmokeRunResult& run) {
-    return nlohmann::json{
+    nlohmann::json result{
         {"ok", run.ok},
         {"world_hash", run.world_hash},
-        {"sub_hashes",
-         {
-             {"terrain", run.sub_hashes.terrain},
-             {"mesh", run.sub_hashes.mesh},
-             {"water", run.sub_hashes.water},
-             {"entities", run.sub_hashes.entities},
-             {"wind", run.sub_hashes.wind},
-             {"weather", run.sub_hashes.weather},
-             {"aether", run.sub_hashes.aether},
-             {"aether_state", run.sub_hashes.aether_state},
-             {"scents", run.scent_hash},
-             {"ecology", run.ecology_hash},
-             {"plants", run.plant_hash},
-         }},
+        {"sub_hashes", SmokeSubHashes(run, false)},
         {"entity_count_start", run.creature_count_start},
         {"entity_count_end", run.creature_count_end},
         {"world_id", run.world_id},
@@ -50,6 +58,25 @@ nlohmann::json SmokeRunJson(const SmokeRunResult& run) {
              {"saved", run.shutdown_save.saved},
          }},
     };
+    if (run.region_ledger) {
+        const auto& ledger = *run.region_ledger;
+        result["region_ledger"] = {{"tick", ledger.tick},
+                                   {"active", ledger.active},
+                                   {"reduced", ledger.reduced},
+                                   {"frozen", ledger.frozen},
+                                   {"due", ledger.due},
+                                   {"transitions", ledger.transitions},
+                                   {"work", ledger.work},
+                                   {"work_limit", ledger.work_limit},
+                                   {"rejected_anchors", ledger.rejected_anchors},
+                                   {"rejected_work", ledger.rejected_work},
+                                   {"rejected_capacity", ledger.rejected_capacity},
+                                   {"ambient_pages", ledger.ambient_pages},
+                                   {"storms", ledger.storms},
+                                   {"soil_pages", ledger.soil_pages},
+                                   {"irrigation_pages", ledger.irrigation_pages}};
+    }
+    return result;
 }
 
 } // namespace
@@ -71,16 +98,16 @@ int WriteSmokeArtifact(const ServerCliOptions& options,
     // WorldPersistenceRoundtrip kRenderMeshHashExcludedFields), so it is reported for
     // localization but NOT required to match run==replay. Every SIM-truth sub-hash below
     // (terrain/water/entities/wind/weather/aether/scents/ecology/plants) must still match.
-    const bool sub_hashes_match = first.sub_hashes.terrain == replay.sub_hashes.terrain &&
-                                  first.sub_hashes.water == replay.sub_hashes.water &&
-                                  first.sub_hashes.entities == replay.sub_hashes.entities &&
-                                  first.sub_hashes.wind == replay.sub_hashes.wind &&
-                                  first.sub_hashes.weather == replay.sub_hashes.weather &&
-                                  first.sub_hashes.aether == replay.sub_hashes.aether &&
-                                  first.sub_hashes.aether_state == replay.sub_hashes.aether_state &&
-                                  first.scent_hash == replay.scent_hash &&
-                                  first.ecology_hash == replay.ecology_hash &&
-                                  first.plant_hash == replay.plant_hash;
+    const bool sub_hashes_match =
+        first.sub_hashes.terrain == replay.sub_hashes.terrain &&
+        first.sub_hashes.water == replay.sub_hashes.water &&
+        first.sub_hashes.entities == replay.sub_hashes.entities &&
+        first.sub_hashes.wind == replay.sub_hashes.wind &&
+        first.sub_hashes.weather == replay.sub_hashes.weather &&
+        first.sub_hashes.aether == replay.sub_hashes.aether &&
+        first.sub_hashes.aether_state == replay.sub_hashes.aether_state &&
+        first.scent_hash == replay.scent_hash && first.ecology_hash == replay.ecology_hash &&
+        first.plant_hash == replay.plant_hash && first.regional == replay.regional;
 
     const bool deterministic = first.ok && replay.ok && first.world_hash == replay.world_hash &&
                                sub_hashes_match &&
@@ -151,32 +178,8 @@ int WriteSmokeArtifact(const ServerCliOptions& options,
         {"runs", nlohmann::json::array({SmokeRunJson(first), SmokeRunJson(replay)})},
         {"world_hash", first.world_hash},
         {"world_hash_replay", replay.world_hash},
-        {"sub_hashes",
-         {
-             {"terrain", first.sub_hashes.terrain},
-             {"mesh", first.sub_hashes.mesh},
-             {"water", first.sub_hashes.water},
-             {"entities", first.sub_hashes.entities},
-             {"wind", first.sub_hashes.wind},
-             {"weather", first.sub_hashes.weather},
-             {"aether", first.sub_hashes.aether},
-             {"aether_state", first.sub_hashes.aether_state},
-             {"scents", first.scent_hash},
-             {"ecology", first.ecology_hash},
-         }},
-        {"sub_hashes_replay",
-         {
-             {"terrain", replay.sub_hashes.terrain},
-             {"mesh", replay.sub_hashes.mesh},
-             {"water", replay.sub_hashes.water},
-             {"entities", replay.sub_hashes.entities},
-             {"wind", replay.sub_hashes.wind},
-             {"weather", replay.sub_hashes.weather},
-             {"aether", replay.sub_hashes.aether},
-             {"aether_state", replay.sub_hashes.aether_state},
-             {"scents", replay.scent_hash},
-             {"ecology", replay.ecology_hash},
-         }},
+        {"sub_hashes", SmokeSubHashes(first, true)},
+        {"sub_hashes_replay", SmokeSubHashes(replay, true)},
         {"sub_hashes_match", sub_hashes_match},
         {"entity_count_start", first.creature_count_start},
         {"entity_count_end", first.creature_count_end},

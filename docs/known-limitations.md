@@ -6,6 +6,11 @@ and content formats may still change.
 
 ## Simulation and world
 
+- Profiled server residency covers streamed SDF, heightmap and mesh payloads
+  at completed ticks. It excludes allocator overhead, scratch space, parked
+  chunks and GPU resources. Production far-tier limits and native visual
+  qualification remain pending.
+
 > This world predates the v0.3.0 format and cannot be opened. Create a new world; migration is not supported.
 
 - **v0.3.0 breaks saved-world compatibility.** Create a new world. Current saves

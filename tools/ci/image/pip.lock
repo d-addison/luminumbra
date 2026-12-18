@@ -1,0 +1,6 @@
+contracts pip==24.0
+requirements-sbom pip==24.0
+floor packaging==26.3
+floor pip==23.0.1
+floor setuptools==79.0.1
+floor wheel==0.46.3

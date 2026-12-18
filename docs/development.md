@@ -315,12 +315,23 @@ checks and diagnostic artifacts remain enabled.
 
 The shared helper partitions ASan across three shards with a 90-minute job
 deadline. Fixture groups and each of `SimBudgetWorldParity.` and
-`AmbientDeterminismReceipt.` stay together. Groups are assigned in descending
-cost order to the least-loaded shard, with stable name and shard-index ties.
-Optional timing observations override CTest `COST` hints; other tests have unit
-weight. The shard count is shared by planning, execution, merging and manual
-qualification capture. A heavy-only ASan selection refuses because its single
-suite cannot fill three nonempty shards. ASan retains its execution settings.
+`AmbientDeterminismReceipt.` stay together. Each runner has its own Xvfb
+server, so tests holding `luminumbra_gl_context` can run on separate shards.
+ASan gives the render cases three independent asset fixtures. Each setup
+stays with its consumers. Other resource locks still require a shared shard.
+
+The planner uses seconds from `tools/ci/asan_timings.json`, then CTest
+`COST` hints. Without either it estimates 0.25 seconds per individually
+discovered GoogleTest case and one second per other test. For each shard,
+`plan` reports the longest lock chain and the predicted wall time. The
+prediction is the maximum of the longest chain, the longest test and half
+the summed seconds for two workers. The planner tries spreading locked
+groups and balancing total work under successively tighter chain limits.
+It chooses the lowest worst-case prediction, breaking ties by the longest
+chain and then the largest total. Planning, execution, merging and manual
+qualification capture share the shard count. The planner rejects a heavy-only
+ASan selection because its single suite cannot fill three nonempty shards.
+ASan retains its execution settings.
 Immediately before execution, every producer rechecks
 the ordered discovery roster in the execution environment and refuses drift.
 Indices address the filtered roster and support literal names with regex syntax.
