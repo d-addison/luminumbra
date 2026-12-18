@@ -187,6 +187,12 @@ public:
     // Polls the backend once. Call once per frame, before the player update.
     GamepadFrame Poll(const GamepadGate& gate);
 
+    // UI-only edges from the same sample as Poll. Never part of the player
+    // frame. Buttons held across an ownership or device change are not edges.
+    GamepadButtonSet NavigationPresses() const {
+        return m_navigationPressed;
+    }
+    bool NavigationPressed(InputAction action) const;
     GamepadBindings& Bindings() {
         return m_bindings;
     }
@@ -204,8 +210,6 @@ public:
     }
 
 private:
-    GamepadButtonSet DismissButtons() const;
-
     IGamepadBackend& m_backend;
     GamepadConfig m_config;
     GamepadBindings m_bindings;
@@ -217,7 +221,8 @@ private:
     GamepadButtonSet m_previous;
     // Physical buttons (including digital triggers) down at the previous poll, kept across
     // blocked polls so a screen can be dismissed on a fresh press only.
-    GamepadButtonSet m_dismissHeld;
+    GamepadButtonSet m_navigationHeld;
+    GamepadButtonSet m_navigationPressed;
     GamepadButtonSet m_quarantined;
     bool m_leftStickQuarantined = false;
     bool m_rightStickQuarantined = false;

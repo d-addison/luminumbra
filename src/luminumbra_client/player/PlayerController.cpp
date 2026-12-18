@@ -54,7 +54,9 @@ void PlayerController::DrawDebugContents() {
     ImGui::Separator();
 
     // Display Action States
-    bool is_sprinting = glfwGetKey(m_window, key(InputAction::Sprint)) == GLFW_PRESS;
+    const int sprint = key(InputAction::Sprint);
+    const bool is_sprinting =
+        (!m_liveInputGate || m_liveInputGate(sprint)) && glfwGetKey(m_window, sprint) == GLFW_PRESS;
     ImGui::Text("Sprinting: %s", is_sprinting && !m_isCrouching ? "Yes" : "No");
 
     // Display mode-specific info
@@ -205,6 +207,11 @@ void PlayerController::UpdateCameraFromControllerPosition() {
 
 void PlayerController::ProcessKeyInput(int key, int action) {
     ApplyInputEvent([&](InputAction a) { return key == this->key(a); }, action);
+}
+
+void PlayerController::ProcessPhotoInput(InputAction control, int event) {
+    if (control >= InputAction::TogglePhotoMode && control <= InputAction::PhotoWeatherCycle)
+        ApplyInputEvent([control](InputAction action) { return action == control; }, event);
 }
 
 void PlayerController::ApplyInputEvent(const std::function<bool(InputAction)>& matches,

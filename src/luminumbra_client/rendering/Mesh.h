@@ -29,13 +29,8 @@ struct SkinnedVertex {
 };
 static_assert(sizeof(SkinnedVertex) == 40, "LMS2 vertex layout is 40 bytes");
 
-namespace Rhi::Gl {
-struct MeshNames;
-}
-
 struct Mesh {
 private:
-    Mesh(Rhi::SceneGeometry&& geometry, Rhi::Gl::MeshNames names);
     Rhi::SceneGeometry geometry_;
 
 public:
@@ -46,10 +41,6 @@ public:
         return geometry_.handle();
     }
 
-    // Borrowed by the remaining direct passes. Only geometry_ owns them.
-    const uint32_t vao = 0;
-    const uint32_t vbo = 0;
-    const uint32_t ebo = 0;
     uint32_t indexCount = 0;
     // Non-zero only for skinned (LMS2) meshes: the joint palette uploaded to
     // the skinning SSBO must carry exactly this many mat4s.

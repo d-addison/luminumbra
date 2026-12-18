@@ -136,8 +136,11 @@ void LocalBodyHost::OnFocus(bool focused) {
 }
 
 void LocalBodyHost::OnGate(const Input::GamepadGate& gate) {
-    if (gate.revision != m_gate.revision || !gate.gameplay_allowed)
+    // A closed gate can still receive UI-owned photo commands. Clear them on
+    // the transition, not on each callback during the same ownership interval.
+    if (gate.revision != m_gate.revision || (m_gate.gameplay_allowed && !gate.gameplay_allowed))
         ReleaseControls();
+    m_capture.SetPhotoMode(m_commands.PhotoActive());
     m_capture.OnGate(gate);
     m_gate = gate;
 }
