@@ -315,7 +315,13 @@ Grass tufts set only R and leave G, B and A at 0. Carry `_WIND` on every LOD
 of a part; a generated LOD keeps the values of the LOD0 vertices it retains.
 The attribute is separate from the response mask wind weight in the
 [surface channels](@ref prop-render), which stays the single freedom value
-for rigid props. Today the kit profile checks only its vertex count and the
+for rigid props. Plant parts ship both: `_WIND` drives the wind deformation,
+and the response mask keeps G water retention, B detail modulation and A
+transmitted-light weight. On a part that carries `_WIND`, author the response
+mask R as the largest of `_WIND` R, G and B at that vertex, so consumers that
+read only the mask, such as bakes, still see a consistent freedom value. Wood
+that sways with the canopy follows the same rule; only wood with all-zero
+`_WIND` weights keeps the rigid default (0,1,1,0). Today the kit profile checks only its vertex count and the
 processor drops it; format checks and the renderer consumer are planned.
 
 ### Variety {#prop-kit-variety}
