@@ -214,3 +214,111 @@ with production inputs before enabling a replacement.
 
 Retain earlier releases and their matching metadata for rollback. Never
 overwrite a published asset or refresh pins automatically.
+
+## Shared library handoff and release {#parts-matlib}
+
+The [material and trim contract](@ref prop-kit-matlib) defines the exported
+bytes, UVs and [catalogue targets](@ref prop-kit-matlib-catalogue). A library
+is a separate release dependency. Keep every kit ZIP, its GLB pins and its
+world content digest intact. No game library is pinned yet.
+
+### Blender producer handoff
+
+1. Deliver a directory containing only `matlib.json` and the named raw maps.
+   Export RGB base colour in sRGB and normal, ORM and optional R height as
+   non-colour data. Pack roughness into green, metallic into blue and AO into
+   red. Check opposing tile edges at the authored repeat distance. For trims,
+   review the full strip layout and a rail crossing the U seam. Supply sample
+   measurements, intended physical and acoustic joins, MIT licence review,
+   input attribution and exporter receipts outside the directory.
+2. Once the manifest digest is reviewed, assign the reference and explicit
+   class on **each** glTF material. Use the same material name as the prop's
+   physical slot, or its default physical ID when no slot overrides it. Strip
+   Blender's embedded images, PBR factors and unused material blocks. Export
+   separate GLBs for legacy materials. Check all LODs and put the final GLB
+   hashes in the kit manifest. Re-export any kit moving to another library pin.
+3. Run the following checks with the reviewed digest in `pin` and
+   `lib=build/producer-matlib`. Use the physical registry from the target
+   engine, never a replacement supplied by the library. The GLB validator
+   needs the sibling `tools/assets` and `tools/blender` modules for this profile.
+
+   ```sh
+   registry=data/common/physical_materials.json
+   python3 -B tools/assets/matlib.py "$lib" "$pin" "$registry"
+   python3 -B tools/blender/validate_glb.py --profile kit build/producer/part.glb \
+     --matlib "$lib" "$pin" "$registry"
+   python3 -B tools/assets/asset_kit.py build/producer/manifest.json \
+     --glb-dir build/producer --materials "$registry" --matlib "$lib" "$pin"
+   build/release/bin/asset_processor build/producer/part.glb build/part.lmesh \
+     --kit --matlib "$lib" "$pin" "$registry"
+   ```
+
+   For the Atlas qualification command also append
+   `--matlib "$lib" "$pin" "$registry"` to `parts_library.py admit`.
+   Legacy parts retain the existing finish checks. For multi-material
+   reduction, compile each primitive separately with `--primitive` before
+   setting a triangle budget that would merge material ranges.
+
+### Publish and acquire
+
+1. Use a fresh numeric version, for example `version=1.0.0`, and set
+   `key=matlib-v$version`. Stage the exact checked directory and run
+   `python3 -B tools/assets/matlib.py "$lib" "$pin" "$registry" --pack "build/$key.tar.gz"`.
+   The tool uses sorted, regular USTAR members and a fixed gzip header.
+   Inspect the printed measurements against the independent review. Record
+   the approved entry under `packs` in `config/game-asset-packs.json` using
+   the versioned key. Keep `kind` equal to `luminumbra.matlib.v1`. Verify
+   the archive and expanded sizes, URL, version, install directory and all
+   member sizes and SHA-256 values including the manifest. Both sizes must
+   fit 512 MiB. Never derive the expected pin from an incoming GLB.
+2. Test the candidate with a clean cache before publishing. The reviewed
+   `files` entry for `matlib.json` supplies the pin used throughout.
+
+   ```sh
+   check=$(mktemp -d build/matlib-check.XXXXXX)
+   python3 -B tools/assets/acquire.py --pack "$key" --offline --archive "build/$key.tar.gz" \
+     --root "$check" --cache "$check/cache"
+   python3 -B tools/assets/matlib.py "$check/game-assets/matlib/$version" "$pin" "$registry"
+   ```
+
+3. The game release owner publishes the tested archive as the asset
+   `matlib-v<version>.tar.gz` on the matching `matlib-v<version>` tag of
+   luminumbra-game. Use the approved revision, attribution and release
+   procedure above. Reacquire by key into a second empty cache, repeat
+   qualification and land the reviewed pins together. Retain older
+   generations for rollback. Keep production bytes out of the engine tree.
+
+### Runtime and deterministic qualification
+
+Distribute the compiled `.lmesh` and its `.lmesh.matlib.json` together.
+The companion records the library digest, mesh digest and ordered index
+counts with a material and optional strip per range. Use a fresh output
+directory and publish only a successful conversion. Load one
+`Rendering::MaterialLibrary` per pinned generation with `Load(directory,
+manifest_sha256, physical_registry)`. Call `LoadPart(mesh, instance)` to
+obtain identity-placed static draws and retain those draws for reuse.
+Apply placement, bounds and inverse transpose as for any static snapshot.
+`Resolve(id, strip)` exposes the shared material, finish and physical ID.
+No file access takes place during draw submission. The first use uploads
+one linear array and subsequent snapshots reuse it while resident. A
+generation switch can require another binding. Base colour is decoded to
+linear RGBA8 like the other roles, which costs some precision in dark tones;
+issue #2764 tracks a separate sRGB base-colour array. The existing placement
+system remains responsible for submitting the snapshot, and kit placement
+does not route parts through the library yet; issue #2763 tracks that.
+
+To reproduce offline with synthetic content, use a clean working directory
+under `build` and the fixture-only pin in the `fixtures` section.
+
+```sh
+python3 -I -B tools/assets/make_matlib_seed.py build/seed-source --archive build/seed.tar.gz
+python3 -I -B tools/assets/acquire.py --pack matlib-seed --offline --archive build/seed.tar.gz
+python3 -I -B tools/assets/test_matlib.py --processor build/release/bin/asset_processor
+```
+
+With testing and `LUMINUMBRA_ENABLE_STATIC_PREVIEW` enabled on Linux, build
+`matlib_render_test` and run `MaterialLibrarySoftwareGL` under CTest.
+The test compiles a generated GLB, counts the driver's array uploads and
+bindings for 16 parts and reads mean linear colour and roughness from the
+production G-buffer under llvmpipe. Repeat the producer and appearance
+checks on real art before promotion.
