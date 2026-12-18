@@ -50,12 +50,12 @@ struct PlayerAvatar {
 
 // Internal continuation values, independent of the quantized diagnostic and wire
 // projections. The payload uses little-endian scalar fields, never struct padding.
-// Controller v1 (legacy Jolt) and v2 (isolated biped) both tag precision at bit 16.
+// Controller v1 (legacy Jolt) and v3 (isolated biped) both tag precision at bit 16.
 // The physics payload is bounded to 64 KiB per owner (including contact caches).
 struct PhysicsOwnerState {
     static constexpr std::size_t kMaxBytes = 65536;
     static constexpr std::uint32_t kLegacyControllerVersion = 1;
-    static constexpr std::uint32_t kControllerVersion = 2;
+    static constexpr std::uint32_t kControllerVersion = 3;
     // Resolved in the physics translation unit with the Jolt build flags.
     static std::uint32_t ControllerVersion(bool biped);
     std::array<std::uint8_t, kMaxBytes> bytes{};
