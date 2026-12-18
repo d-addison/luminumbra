@@ -244,9 +244,10 @@ bool Import(const cgltf_data& data, MorphMeshData& out) {
         out.source_material_index = static_cast<std::uint32_t>(primitive.material - data.materials);
     return true;
 }
-} // namespace
 
-bool CompileStaticMorph(std::span<const std::uint8_t> bytes, std::vector<std::uint8_t>& encoded) {
+bool CompileMorph(std::span<const std::uint8_t> bytes,
+                  std::vector<std::uint8_t>& encoded,
+                  MorphMaterialCheck check) {
     using namespace luminumbra::animation;
     if (bytes.size() < 20 || bytes.size() > kMorphMaxBytes)
         return Refuse("Invalid morph source size");
@@ -261,7 +262,8 @@ bool CompileStaticMorph(std::span<const std::uint8_t> bytes, std::vector<std::ui
         return Refuse("Could not parse morph GLB");
     const std::unique_ptr<cgltf_data, decltype(&cgltf_free)> data(raw, cgltf_free);
     if (data->file_type != cgltf_file_type_glb || data->nodes_count > 4096 || data->skins_count ||
-        data->animations_count || data->extensions_used_count || data->extensions_required_count ||
+        data->animations_count ||
+        (!check && (data->extensions_used_count || data->extensions_required_count)) ||
         data->data_extensions_count || data->asset.extensions_count || data->buffers_count != 1 ||
         data->buffers[0].uri || data->buffers[0].size > data->bin_size ||
         data->buffers[0].size > kMorphMaxBytes || data->buffers[0].extensions_count)
@@ -278,6 +280,8 @@ bool CompileStaticMorph(std::span<const std::uint8_t> bytes, std::vector<std::ui
     if (cgltf_load_buffers(&options, data.get(), nullptr) != cgltf_result_success ||
         cgltf_validate(data.get()) != cgltf_result_success)
         return Refuse("Morph GLB buffer/accessor validation failed");
+    if (check && !check(*data))
+        return false;
     MorphMeshData builder;
     if (!Import(*data, builder))
         return false;
@@ -296,7 +300,19 @@ bool CompileStaticMorph(std::span<const std::uint8_t> bytes, std::vector<std::ui
     return EncodeMorphMeshAsset(*asset, encoded) || Refuse("Morph encoding failed");
 }
 
+} // namespace
+
+bool CompileStaticMorph(std::span<const std::uint8_t> bytes, std::vector<std::uint8_t>& encoded) {
+    return CompileMorph(bytes, encoded, nullptr);
+}
+
 bool process_morph_gltf_checked(const std::string& input_path, const std::string& output_path) {
+    return process_morph_gltf_checked(input_path, output_path, nullptr);
+}
+
+bool process_morph_gltf_checked(const std::string& input_path,
+                                const std::string& output_path,
+                                MorphMaterialCheck check) {
     using namespace luminumbra::animation;
     std::ifstream input(input_path, std::ios::binary | std::ios::ate);
     const auto size = input.tellg();
@@ -308,7 +324,7 @@ bool process_morph_gltf_checked(const std::string& input_path, const std::string
     if (!input || input.peek() != std::char_traits<char>::eof())
         return Refuse("GLB changed or could not be read completely");
     std::vector<std::uint8_t> encoded;
-    if (!CompileStaticMorph(bytes, encoded))
+    if (!CompileMorph(bytes, encoded, check))
         return false;
     // Validate the complete candidate before opening/replacing any output. This
     // asset write is not a world-save transaction or a power-loss durability claim.

@@ -339,6 +339,9 @@ TEST_F(RhiDraw, LightingDepthDomeAndOverlays) {
     strike.active = true;
     strike.pulse_intensity = 0.9f;
     strike.ground_flash = 1.0f;
+    // Centre the impact on the unlit pixel at column 4, row 3 of the 8x6 target, so the
+    // overlay's own footprint, not a rounding difference in a sky pixel, separates the captures.
+    strike.ground_ndc = {0.125f, 1.0f / 6.0f};
     lighting.execute_lightning_overlay(ctx);
     EXPECT_NE(fog, capture("strike", lit, w, h));
 }
