@@ -6,6 +6,7 @@
 #include <filesystem>
 #include <fstream>
 #include <gtest/gtest.h>
+#include <iterator>
 #include <nlohmann/json.hpp>
 #include <string>
 #include <vector>
@@ -13,6 +14,7 @@
 namespace {
 using luminumbra::game::ItemCatalogue;
 using luminumbra::game::ItemTypeId;
+using luminumbra::game::PinnedKitParts;
 using Json = nlohmann::json;
 Json CatalogueDocument() {
     return {
@@ -148,15 +150,15 @@ TEST(ItemCatalogueTest, OptionalRenderIsStrictAndRequiresReferenceResolution) {
     ItemCatalogue catalogue;
     std::string error;
     auto document = CatalogueDocument();
-    document["items"][0]["render"] = {{"model_id", "farming-seed"}, {"material_id", 2}};
+    document["items"][0]["render"] = {{"model_id", "atlas-fixture-v1:fern"}, {"material_id", 2}};
     ASSERT_TRUE(ItemCatalogue::parse(Bytes(document), catalogue, error));
     EXPECT_FALSE(catalogue.ValidateGameAdmission(error));
     for (const Json& render :
          {Json(nullptr),
           Json::object(),
-          Json{{"model_id", "farming-seed"}},
-          Json{{"model_id", "farming-seed"}, {"material_id", true}},
-          Json{{"model_id", "farming-seed"}, {"material_id", 2}, {"extra", 0}}}) {
+          Json{{"model_id", "atlas-fixture-v1:fern"}},
+          Json{{"model_id", "atlas-fixture-v1:fern"}, {"material_id", true}},
+          Json{{"model_id", "atlas-fixture-v1:fern"}, {"material_id", 2}, {"extra", 0}}}) {
         document["items"][0]["render"] = render;
         EXPECT_FALSE(ItemCatalogue::parse(Bytes(document), catalogue, error));
         const auto* seed = catalogue.FindByName("farming-seed");
@@ -168,6 +170,158 @@ TEST(ItemCatalogueTest, OptionalRenderIsStrictAndRequiresReferenceResolution) {
             FAIL() << "Refused parsing discarded the saved render reference.";
         }
     }
+}
+const std::string kPin(64, 'a');
+Json RenderingCatalogue(const std::string& model_id) {
+    auto document = CatalogueDocument();
+    document["items"].push_back({{"id", "tin-cup"},
+                                 {"despawn_after", 0},
+                                 {"payload", 3},
+                                 {"render", {{"model_id", model_id}, {"material_id", 0}}}});
+    return document;
+}
+PinnedKitParts SalvagePins() {
+    PinnedKitParts pins;
+    std::string error;
+    EXPECT_TRUE(pins.Add("salvage-v1", kPin, {"tin_cup", "glass_cup"}, error)) << error;
+    return pins;
+}
+TEST(ItemCatalogueTest, RenderReferenceToAPinnedKitPartIsAdmitted) {
+    ItemCatalogue catalogue;
+    std::string error;
+    ASSERT_TRUE(
+        ItemCatalogue::parse(Bytes(RenderingCatalogue("salvage-v1:tin_cup")), catalogue, error))
+        << error;
+    const auto pins = SalvagePins();
+    EXPECT_TRUE(catalogue.ValidateGameAdmission(pins, error)) << error;
+    EXPECT_TRUE(error.empty());
+    const auto named = catalogue.FindByModel("salvage-v1:tin_cup");
+    ASSERT_EQ(named.size(), 1u);
+    EXPECT_EQ(named.front(), catalogue.FindByName("tin-cup"));
+    EXPECT_EQ(named.front()->render->material_id, 0u);
+    EXPECT_TRUE(catalogue.FindByModel("salvage-v1:glass_cup").empty());
+    // The reviewed engine parts library pins the Atlas fixture by its manifest bytes.
+    PinnedKitParts library;
+    ASSERT_TRUE(PinnedKitParts::LoadLibrary(
+        Luminumbra::Filesystem::PathFromUtf8(LUMINUMBRA_SOURCE_ROOT) / "parts-library",
+        library,
+        error))
+        << error;
+    ASSERT_NE(library.Pin("atlas-fixture-v1"), nullptr);
+    EXPECT_EQ(*library.Pin("atlas-fixture-v1"),
+              "d306d53e2d83aec67d964603f7171be6784bb1dbe5e1390c5480e6b3514358df");
+    ASSERT_TRUE(
+        ItemCatalogue::parse(Bytes(RenderingCatalogue("atlas-fixture-v1:fern")), catalogue, error));
+    EXPECT_TRUE(catalogue.ValidateGameAdmission(library, error)) << error;
+}
+TEST(ItemCatalogueTest, RenderReferenceToAnUnknownPartIsRefused) {
+    ItemCatalogue catalogue;
+    std::string error;
+    ASSERT_TRUE(
+        ItemCatalogue::parse(Bytes(RenderingCatalogue("salvage-v1:tin_pot")), catalogue, error));
+    EXPECT_FALSE(catalogue.ValidateGameAdmission(SalvagePins(), error));
+    EXPECT_EQ(error,
+              "Item catalogue render reference names an unknown part of a pinned kit: tin-cup "
+              "names salvage-v1:tin_pot");
+}
+TEST(ItemCatalogueTest, RenderReferenceToAnUnpinnedKitIsRefused) {
+    ItemCatalogue catalogue;
+    std::string error;
+    const auto pins = SalvagePins();
+    for (const char* model : {"salvage-v2:tin_cup", "salvage-v1.1:tin_cup", "pantry-v1:tin_cup"}) {
+        ASSERT_TRUE(ItemCatalogue::parse(Bytes(RenderingCatalogue(model)), catalogue, error));
+        EXPECT_FALSE(catalogue.ValidateGameAdmission(pins, error));
+        EXPECT_EQ(
+            error,
+            std::string("Item catalogue render reference names an unpinned kit: tin-cup names ") +
+                model);
+    }
+    // Without pins no kit is pinned, and a kit cannot be recorded without a SHA-256 pin.
+    ASSERT_TRUE(
+        ItemCatalogue::parse(Bytes(RenderingCatalogue("salvage-v1:tin_cup")), catalogue, error));
+    EXPECT_FALSE(catalogue.ValidateGameAdmission(error));
+    EXPECT_NE(error.find("unpinned kit"), std::string::npos) << error;
+    PinnedKitParts unpinned;
+    for (const auto& pin : {std::string(), std::string(63, 'a'), std::string(64, 'A'), kPin + "a"})
+        EXPECT_FALSE(unpinned.Add("salvage-v1", pin, {"tin_cup"}, error)) << pin;
+    EXPECT_EQ(unpinned.Pin("salvage-v1"), nullptr);
+    EXPECT_FALSE(catalogue.ValidateGameAdmission(unpinned, error));
+    EXPECT_NE(error.find("unpinned kit"), std::string::npos) << error;
+}
+TEST(ItemCatalogueTest, MalformedRenderReferenceIsRefused) {
+    ItemCatalogue catalogue;
+    std::string error;
+    ASSERT_TRUE(
+        ItemCatalogue::parse(Bytes(RenderingCatalogue("salvage-v1:tin_cup")), catalogue, error));
+    for (const auto& model : {std::string("farming-seed"),
+                              std::string("tin_cup"),
+                              std::string("salvage-v1"),
+                              std::string("salvage-v1:"),
+                              std::string(":tin_cup"),
+                              std::string("salvage:tin_cup"),
+                              std::string("salvage-v:tin_cup"),
+                              std::string("salvage-v1.:tin_cup"),
+                              std::string("salvage-v1..2:tin_cup"),
+                              std::string("-v1:tin_cup"),
+                              std::string("Salvage-v1:tin_cup"),
+                              std::string("salvage-v1:Tin_cup"),
+                              std::string("salvage-v1:tin-cup"),
+                              std::string("salvage-v1:1tin"),
+                              std::string("salvage-v1:tin:cup"),
+                              std::string("salvage-v1/tin_cup"),
+                              "salvage-v1:" + std::string(65, 'a'),
+                              std::string(62, 'a') + "-v1:tin_cup"}) {
+        EXPECT_FALSE(ItemCatalogue::parse(Bytes(RenderingCatalogue(model)), catalogue, error))
+            << model;
+        EXPECT_NE(error.find("malformed render model_id"), std::string::npos)
+            << model << ": " << error;
+        ASSERT_NE(catalogue.FindByName("tin-cup"), nullptr);
+        EXPECT_EQ(catalogue.FindByName("tin-cup")->render->model_id, "salvage-v1:tin_cup");
+    }
+    for (const auto& model : {std::string("a-v1:b"),
+                              std::string("salvage-v1.2.10:tin_cup"),
+                              std::string("old-v2-kit-v3:tin_2"),
+                              std::string(61, 'a') + "-v1:" + std::string(64, 'b')})
+        EXPECT_TRUE(ItemCatalogue::parse(Bytes(RenderingCatalogue(model)), catalogue, error))
+            << model << ": " << error;
+}
+TEST(ItemCatalogueTest, PinnedLibraryRequiresTheReviewedManifestBytes) {
+    const auto root = Luminumbra::TestSupport::CreateUniqueTempDirectory("pinned_kit_parts_");
+    struct Cleanup {
+        std::filesystem::path root;
+        ~Cleanup() {
+            std::error_code ec;
+            std::filesystem::remove_all(root, ec);
+        }
+    } cleanup{root};
+    const auto source =
+        Luminumbra::Filesystem::PathFromUtf8(LUMINUMBRA_SOURCE_ROOT) / "parts-library";
+    std::filesystem::copy(source, root / "library", std::filesystem::copy_options::recursive);
+    const auto library = root / "library";
+    PinnedKitParts pins;
+    std::string error;
+    ASSERT_TRUE(PinnedKitParts::LoadLibrary(library, pins, error)) << error;
+    EXPECT_TRUE(pins.Contains("atlas-fixture-v1", "fern"));
+    EXPECT_FALSE(pins.Contains("atlas-fixture-v1", "tin_cup"));
+    const auto manifest = library / "manifests/atlas-fixture-v1.json";
+    std::string bytes;
+    {
+        std::ifstream input(manifest, std::ios::binary);
+        bytes.assign(std::istreambuf_iterator<char>(input), {});
+    }
+    // Same size, one changed part ID byte.
+    auto altered = bytes;
+    altered.replace(altered.find("\"fern\""), 6, "\"ferm\"");
+    std::ofstream(manifest, std::ios::binary | std::ios::trunc) << altered;
+    EXPECT_FALSE(PinnedKitParts::LoadLibrary(library, pins, error));
+    EXPECT_NE(error.find("reviewed manifest does not match its pin: atlas-fixture-v1"),
+              std::string::npos)
+        << error;
+    EXPECT_TRUE(pins.Contains("atlas-fixture-v1", "fern"));
+    std::filesystem::remove(manifest);
+    EXPECT_FALSE(PinnedKitParts::LoadLibrary(library, pins, error));
+    EXPECT_NE(error.find("atlas-fixture-v1.json"), std::string::npos) << error;
+    EXPECT_TRUE(pins.Contains("atlas-fixture-v1", "fern"));
 }
 TEST(ItemCatalogueTest, SharedJsonDepthLimitRefusesBeforeRecursiveSerialization) {
     constexpr auto limit = Luminumbra::Persistence::SavedInputLimits::kJsonNestingDepth;
