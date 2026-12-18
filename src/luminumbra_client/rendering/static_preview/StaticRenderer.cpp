@@ -2,10 +2,12 @@
 #include "../RenderContext.h"
 #include "../RenderResourceRegistry.h"
 #include "../Shader.h"
+#include "../passes/DebugViewPass.h"
 #include "../passes/LightingPass.h"
 #include "../passes/PassGlHelpers.h"
 #include "../passes/StaticDrawPass.h"
 #include <glad/glad.h>
+#include <glm/gtc/type_ptr.hpp>
 #include <luminumbra/rendering/StaticRenderer.h>
 #define GLFW_INCLUDE_NONE
 #include <GLFW/glfw3.h>
@@ -181,7 +183,8 @@ std::string StaticRenderer::ModulePath() {
 #endif
 }
 StaticFrame StaticRenderer::Render(const RenderView& view,
-                                   const std::shared_ptr<const StaticDrawSnapshot>& scene) {
+                                   const std::shared_ptr<const StaticDrawSnapshot>& scene,
+                                   StaticInspection* inspection) {
     auto& impl = *m_impl;
     if (std::this_thread::get_id() != impl.owner)
         throw std::runtime_error("Static renderer must be used on its owning thread");
@@ -221,7 +224,34 @@ StaticFrame StaticRenderer::Render(const RenderView& view,
     context.sky_ambient_color = glm::vec3(.22f);
     context.exposure = 1.0f;
     context.moon_illumination = 0;
-    impl.lighting->execute(context);
+    if (inspection) {
+        context.sun.direction = glm::normalize(glm::make_vec3(inspection->light_direction.data()));
+        context.sun.color = glm::make_vec3(inspection->light_color.data());
+        context.sky_ambient_color = glm::make_vec3(inspection->sky_ambient.data());
+        auto& controls = DebugViewPass::controls();
+        struct Restore {
+            DebugViewPass::Controls saved;
+            ~Restore() {
+                DebugViewPass::controls() = std::move(saved);
+            }
+        } restore{std::move(controls)};
+        controls = {};
+        controls.enabled = true;
+        controls.view = DebugViewPass::Specular;
+        impl.lighting->execute(context);
+        if (!controls.contribution_texture || controls.contribution_view != controls.view)
+            throw std::runtime_error("Missing specular contribution");
+        auto& specular = inspection->specular_rgba;
+        specular.resize(static_cast<size_t>(impl.width) * impl.height * 4);
+        glGetTextureImage(controls.contribution_texture,
+                          0,
+                          GL_RGBA,
+                          GL_FLOAT,
+                          static_cast<GLsizei>(specular.size() * sizeof(float)),
+                          specular.data());
+    } else {
+        impl.lighting->execute(context);
+    }
     StaticFrame frame;
     frame.sequence = impl.sequence + 1;
     frame.scene_revision = scene->revision;
@@ -235,7 +265,28 @@ StaticFrame StaticRenderer::Render(const RenderView& view,
     glBindFramebuffer(GL_READ_FRAMEBUFFER, impl.lighting->lighting_fbo().fbo_id);
     glReadBuffer(GL_COLOR_ATTACHMENT0);
     glReadPixels(0, 0, gl_width, gl_height, GL_RGBA, GL_UNSIGNED_BYTE, frame.rgba8.data());
+    if (inspection) {
+        // The lighting attachment is floating point. Conversion to RGBA8 alone
+        // could silently turn NaN into a valid-looking channel.
+        std::vector<float> color(pixels * 4);
+        glReadPixels(0, 0, gl_width, gl_height, GL_RGBA, GL_FLOAT, color.data());
+        for (const auto* channels : {&color, &inspection->specular_rgba})
+            if (!std::ranges::all_of(*channels, [](float v) { return std::isfinite(v); }))
+                throw std::runtime_error("non-finite lighting pixel");
+    }
     glBindFramebuffer(GL_READ_FRAMEBUFFER, impl.gbuffer.fbo_id);
+    if (inspection) {
+        inspection->albedo_roughness.resize(pixels * 4);
+        glReadBuffer(GL_COLOR_ATTACHMENT2);
+        glReadPixels(0,
+                     0,
+                     gl_width,
+                     gl_height,
+                     GL_RGBA,
+                     GL_UNSIGNED_BYTE,
+                     inspection->albedo_roughness.data());
+        glReadBuffer(GL_COLOR_ATTACHMENT0);
+    }
     glReadPixels(0, 0, gl_width, gl_height, GL_DEPTH_COMPONENT, GL_FLOAT, frame.depth32f.data());
     if (glGetError() != GL_NO_ERROR)
         throw std::runtime_error("Static frame readback failed");
@@ -261,5 +312,9 @@ StaticFrame StaticRenderer::Render(const RenderView& view,
             .count();
     ++impl.sequence;
     return frame;
+}
+StaticFrame StaticRenderer::Render(const RenderView& view,
+                                   const std::shared_ptr<const StaticDrawSnapshot>& scene) {
+    return Render(view, scene, nullptr);
 }
 } // namespace Luminumbra::Rendering

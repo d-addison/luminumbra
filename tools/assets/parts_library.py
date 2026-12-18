@@ -102,7 +102,7 @@ def catalog(library=LIBRARY):
         if not acquire.matches(manifest, members[MANIFEST]):
             raise ValueError(f"{name}: committed manifest pin mismatch")
         document = parse_json(manifest.read_bytes())
-        if document["schema"] != "luminumbra.asset_kit.v1":
+        if document["schema"] not in ("luminumbra.asset_kit.v1", "luminumbra.asset_kit.v2"):
             raise ValueError(f"{name}: unsupported kit schema")
         expected = {path: item["sha256"] for path, item in members.items() if path != MANIFEST}
         inventory(f"{name} GLB pins", expected, document["glbs"])

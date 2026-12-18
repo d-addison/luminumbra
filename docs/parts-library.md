@@ -18,7 +18,7 @@ uses `kit_id` of `atlas` to match `data/common/atlas_content.json`.
 
 | Path | Reviewed contents |
 | --- | --- |
-| `parts-library/manifests/<key>.json` | Exact LF bytes of the closed `luminumbra.asset_kit.v1` manifest |
+| `parts-library/manifests/<key>.json` | Exact LF bytes of the closed `luminumbra.asset_kit.v1` or `luminumbra.asset_kit.v2` manifest |
 | `parts-library/manifests/<key>.sound.json` | Optional producer bindings with a separate `part_sound` byte size and SHA-256 in `parts-library/pins.json` |
 | `parts-library/bundles.json` | Per-key luminumbra-game release URL ending in `/releases/download/parts-<key>/<key>.zip`, byte size and SHA-256 |
 | `parts-library/pins.json` | Independent `world_content_sha256` and a `members` map of relative names to byte sizes and SHA-256 values |
@@ -111,6 +111,52 @@ mono PCM and the null device at 48 kHz with 480 frames per callback. It
 checks both ears on the first mix, LOD continuity, wetness, biome response,
 overload in both submission orders, complete allocation-free callbacks,
 missing clips and replay hashes with playback disabled.
+
+## Kit turntables {#parts-kit-turntable}
+
+On Linux, `WorldContentKitTurntable` fetches each reviewed bundle and writes
+`test-artifacts/kit-turntables/<key>/` in the build tree. Open `contact.png`
+in the Linux GCC test evidence artifact. Each part has four rows in manifest
+order. The top two show neutral studio light at 15° and 45° elevation. The
+bottom two repeat those views at dawn with the production sky LUT, direct
+sun and sky ambient. Columns start at +Z and orbit toward +X in 45° steps.
+The orthographic frame stays fixed around the transformed LOD0 bounds.
+Backs and edges of single-sided cards can be empty.
+
+For a closer look, open `<part>/dawn-15-090.png` or another full 192 × 192
+frame beside `<part>/part.json`. Compare matching views and renderer versions
+across deliveries. The sidecar records the archive and manifest pins, GLB
+hash and compiled triangle count for each LOD, LOD0 bounds, material names
+and finish classes, light settings, the GL renderer and each PNG digest.
+
+| Measurement | Interpretation |
+| --- | --- |
+| `coverage` | Depth-covered pixels divided by frame area. Each rig needs at least one view with 2% coverage. |
+| `luminance` | Minimum, mean and maximum Rec. 709 weighted RGB after reversing the lighting pass's 2.2 gamma. |
+| `saturation` | Minimum, mean and maximum HSV saturation in the delivered PNG. Both distributions exclude the background and are null for empty views. |
+| Frame `specular_peak` | Brightest pre-grade specular contribution on the visible mesh. It can be zero for an individual angle. |
+| Material `specular_peak` and `specular_off_axis` | The same finish on a flat sample under unit light at normal incidence and 60° off axis. A peak must exceed the off-axis value by 10%, or exceed four times that value for glossy finishes with roughness factor at most 0.5. A matte dielectric peak above 0.18 also fails. |
+
+The gate rejects inverted normals, non-finite inputs or lighting, missing
+maps, magenta fallback pixels and surfaces at the shader's black floor.
+The static compiler and renderer support opaque and cutout materials.
+A BLEND material fails explicitly until static mesh glass can use OIT.
+Material-free fixture geometry gets a neutral matte finish. Repeated GLB
+hashes reuse one capture within a kit.
+
+To reproduce one kit on Linux with Mesa llvmpipe and Xvfb, run
+
+```sh
+cmake --build --preset release --target kit_turntable --parallel 2
+python3 -I -B tools/assets/kit_turntable.py atlas-fixture-v1 \
+  --renderer build/release/bin/kit_turntable --processor build/release/bin/asset_processor \
+  --output build/release/test-artifacts/kit-turntables
+ctest --preset release -R '^WorldContentKitTurntable' --no-tests=error --output-on-failure
+```
+
+Omit the bundle key for every pin. `WorldContentKitTurntableControls` runs
+the renderer twice on the same textured v2 prop and compares every PNG,
+the contact sheet and the sidecar byte for byte.
 
 ## Canopy qualification {#parts-canopy}
 

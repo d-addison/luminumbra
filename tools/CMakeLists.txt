@@ -136,6 +136,27 @@ if(LUMINUMBRA_ENABLE_STATIC_PREVIEW)
     add_subdirectory(static_preview)
 endif()
 
+# The Linux admission shard already runs under software GL. Share the client
+# library there. Standalone inspection builds can avoid building the game.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND (LUMINUMBRA_BUILD_TOOLS OR BUILD_TESTING))
+    add_executable(kit_turntable kit/Turntable.cpp)
+    add_dependencies(kit_turntable asset_processor)
+    target_include_directories(kit_turntable PRIVATE ../src ../src/luminumbra_client ../src/luminumbra_common ../include)
+    if(TARGET luminumbra_render_static)
+        target_sources(kit_turntable PRIVATE ../src/luminumbra_client/rendering/rhi/gl/AsyncReadbackRing.cpp)
+        target_compile_definitions(kit_turntable PRIVATE LUMINUMBRA_TURNTABLE_STANDALONE)
+        target_link_libraries(kit_turntable PRIVATE luminumbra_render_static glad glm spdlog entt nlohmann_json)
+    else()
+        target_sources(kit_turntable PRIVATE
+            ../src/luminumbra_common/authoring/PrefabScene.cpp
+            ../src/luminumbra_client/rendering/static_scene/StaticScene.cpp
+            ../src/luminumbra_client/rendering/static_preview/StaticRenderer.cpp)
+        target_link_libraries(kit_turntable PRIVATE luminumbra_client ${CMAKE_DL_LIBS})
+    endif()
+    luminumbra_configure_first_party_target(kit_turntable)
+    luminumbra_pin_fp_determinism(kit_turntable)
+endif()
+
 if(BUILD_TESTING)
     # Selecting the regression alone also runs the producer. A full CTest run
     # pays for the six tile builds only once. All fixture counts are exact.

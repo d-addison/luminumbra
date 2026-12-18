@@ -23,6 +23,14 @@ struct StaticFrame {
     std::string vendor, renderer, version;
 };
 
+// Optional per-capture input and output. The light direction is ray travel.
+// Read back the pre-grade specular contribution and base color on demand.
+struct StaticInspection {
+    std::array<float, 3> light_direction{}, light_color{}, sky_ambient{};
+    std::vector<float> specular_rgba;
+    std::vector<std::uint8_t> albedo_roughness;
+};
+
 // Initial installed inspection module: one hidden context on its owning thread,
 // no game process/services and no temporal history. Uses the production static
 // geometry and LightingPass. Render() performs a bounded synchronous readback;
@@ -40,6 +48,10 @@ public:
     StaticRenderer& operator=(const StaticRenderer&) = delete;
     StaticFrame Render(const RenderView& view,
                        const std::shared_ptr<const StaticDrawSnapshot>& scene);
+
+    StaticFrame Render(const RenderView& view,
+                       const std::shared_ptr<const StaticDrawSnapshot>& scene,
+                       StaticInspection* inspection);
 
 private:
     struct Impl;
