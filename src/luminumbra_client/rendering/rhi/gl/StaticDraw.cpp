@@ -280,6 +280,14 @@ void validate_draw(const StaticDraw& draw) {
         Require(Value(value) >= 0 && value <= 1, "Invalid base color factor");
     for (auto value : material.emissive)
         Require(Value(value) >= 0 && value <= 1, "Invalid emissive factor");
+    Require(Value(material.glow_intensity) >= 0 && material.glow_intensity <= 8 &&
+                material.glow_pulse >= .9 && material.glow_pulse <= 1.1 &&
+                material.glow_response >= 0 && material.glow_response <= 1,
+            "Invalid glow profile");
+    Require(
+        (material.glow_intensity == 1 && material.glow_pulse == 1 && material.glow_response == 0) ||
+            material.textures[4].texture,
+        "Missing emission mask");
     for (auto value : {material.metallic,
                        material.roughness,
                        material.occlusion_strength,
@@ -388,7 +396,11 @@ void submit(const StaticBatch& batch, const StaticDraw& draw, const Prepared& pr
     set_uniform(program, "u_model", glm::mat4(glm::make_mat4(draw.model.data())));
     set_uniform(program, "u_normal", glm::mat3(glm::make_mat3(draw.normal.data())));
     set_uniform(program, "u_baseFactor", glm::vec4(glm::make_vec4(material.base_color.data())));
-    set_uniform(program, "u_emissiveFactor", glm::vec3(glm::make_vec3(material.emissive.data())));
+    set_uniform(program,
+                "u_emissiveFactor",
+                glm::vec3(glm::make_vec3(material.emissive.data())) *
+                    Value(material.glow_intensity * material.glow_pulse));
+    set_uniform(program, "u_glowResponse", Value(material.glow_response));
     set_uniform(program, "u_metallicFactor", Value(material.metallic));
     set_uniform(program, "u_roughnessFactor", Value(material.roughness));
     set_uniform(program, "u_normalScale", Value(material.normal_scale));
