@@ -27,6 +27,7 @@ struct CoverCard {
     bool loaded = false;
     float tip_weight = 1.0f;
     float max_slope = 0.7f;
+    float route_clearance = 0.0f;
     glm::vec2 wetness{0, 1};
     std::string part;
     Client::App::PartSound sound{};
