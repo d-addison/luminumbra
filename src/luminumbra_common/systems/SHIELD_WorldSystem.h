@@ -1,5 +1,6 @@
 #pragma once
 
+#include "body/TerrainLayers.h"
 #include "world/StreamingBounds.h"
 
 #include "../../../include/luminumbra/core/Types.h"
@@ -1218,7 +1219,11 @@ public:
     bool sample_simulation_collision(i32 chunk_x,
                                      i32 chunk_z,
                                      std::span<float> heights,
-                                     std::span<const float> baseline = {}) const;
+                                     std::span<const float> baseline = {},
+                                     ::luminumbra::body::TerrainLayerPtr* layers = nullptr) const;
+    u64 simulation_collision_layer_rebuilds() const {
+        return m_collision_layer_rebuilds;
+    }
     // Owner-thread diagnostic: scalar terrain evaluations performed by collision sampling.
     u64 simulation_collision_terrain_evaluations() const {
         return m_collision_terrain_evaluations;
@@ -1559,6 +1564,9 @@ private:
         bool saved = false;
         bool sdf = false;
         bool projected = false;
+        bool layers_ready = false;
+        ::luminumbra::body::TerrainLayerPtr layers;
+        std::vector<float> layer_heights;
         bool initialized = false;
         bool valid = false;
         bool complete = false;
@@ -1572,6 +1580,11 @@ private:
     mutable u64 m_collision_sdf_samples = 0;
     u64 m_collision_edit_revision = 0;
     mutable u64 m_collision_sample_clock = 0;
+    mutable u64 m_collision_layer_rebuilds = 0;
+    bool sample_collision_layers(CollisionSamples& cached,
+                                 std::span<const float> heights,
+                                 ::luminumbra::body::TerrainLayerPtr& layers,
+                                 std::span<const std::shared_ptr<Chunk>> resolved = {}) const;
     bool m_evictions_suspended = false;
     // Only restoration prepares derived seeds; read-only hash/collision probes do no extra work.
     std::shared_ptr<Chunk> read_committed_chunk(const IVec3& coords,
