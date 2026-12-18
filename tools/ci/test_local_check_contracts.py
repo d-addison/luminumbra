@@ -435,7 +435,8 @@ class RegistrationTests(unittest.TestCase):
                 run = steps["Run registered local-check deadlines"]
                 self.assertIsNone(policy.value(run, "if", 8))
                 self.assertIsNone(policy.value(run, "continue-on-error", 8))
-                self.assertEqual(policy.value(run, "shell", 8), "bash")
+                self.assertEqual(policy.value(run, "shell", 8), "bash" if job == "windows-msvc" else
+                                 "python3 -I -B tools/ci/image/runner.py --pipefail run {0}")
                 self.assertEqual(policy.value(run, "id", 8), "local-contracts")
                 configure = "cmake -S tools/ci/contracts -B build/local-check-contracts -G Ninja"
                 normalization = []

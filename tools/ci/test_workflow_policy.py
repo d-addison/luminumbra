@@ -2169,8 +2169,9 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
         named = {value(step, "- name", 6): step for step in steps(fast)}
         install = named["Install offline shader compiler"]
         compile_shaders = named["Validate shader compiler contracts and all shader permutations"]
+        self.assertEqual(value(install, "if", 8), "env.CI_TOOLCHAIN_IMAGE == ''")
+        self.assertIsNone(value(compile_shaders, "if", 8))
         for step in (install, compile_shaders):
-            self.assertIsNone(value(step, "if", 8))
             self.assertIsNone(value(step, "continue-on-error", 8))
         self.assertEqual(value(install, "list", 10), "apt/shader.txt")
         self.assertEqual((ROOT / "tools/ci/packages/apt/shader.txt").read_text(encoding="utf-8").split(),
@@ -2188,14 +2189,15 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
         named = {value(step, "- name", 6): step for step in steps(fast)}
         # Pull-request diffs use the merge commit's first parent: GitHub can merge a
         # newer base than the payload records, which would select base-only changes.
-        compare = steps(fast)[2]
+        self.assertEqual(value(steps(fast)[2], "run", 8), "python3 -I -B tools/ci/image/runner.py select")
+        compare = steps(fast)[3]
         self.assertEqual(value(compare, "- name", 6), "Resolve the merged comparison base")
         self.assertIn("CI_PAYLOAD_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}", compare)
         self.assertIn("CI_PR_HEAD: ${{ github.event.pull_request.head.sha }}", compare)
         self.assertIn("""if [ "$(git rev-parse -q --verify 'HEAD^2' || true)" = "$CI_PR_HEAD" ]; then""", compare)
         self.assertIn('base="$(git rev-parse \'HEAD^1\')"', compare)
         self.assertIn('echo "sha=$base" >> "$GITHUB_OUTPUT"', compare)
-        route = steps(fast)[3]
+        route = steps(fast)[4]
         self.assertIn("changed_tus.py route", route)
         for name in ("Route explicit non-native paths or conservative validation",
                      "Classify software shader scenes",
@@ -2208,10 +2210,10 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
         native_steps = {value(step, "- name", 6): step for step in steps(fast)}
         scene_or_native = ("(steps.route.outputs.native != 'false' || "
                            "steps.shader-scenes.outputs.needs_shader_scenes == 'true')")
-        for name in ("Install fast validation dependencies",
-                     "Configure GCC and Clang databases and generate headers"):
-            step = native_steps[name]
-            self.assertEqual(value(step, "if", 8), scene_or_native)
+        self.assertEqual(value(native_steps["Install fast validation dependencies"], "if", 8),
+                         "env.CI_TOOLCHAIN_IMAGE == '' && " + scene_or_native)
+        self.assertEqual(value(native_steps["Configure GCC and Clang databases and generate headers"], "if", 8),
+                         scene_or_native)
         replay = native_steps["Replay selected compiles and both tidy configurations"]
         self.assertEqual(value(replay, "if", 8), "steps.route.outputs.native != 'false'")
         evidence = native_steps["Upload fast selection and replay evidence"]
@@ -2359,7 +2361,7 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
             if path.is_file() and any(word in path.name for word in ("ruleset", "required")):
                 self.assertNotIn("Fast compile / GCC + clang-tidy", path.read_text(encoding="utf-8"))
         inventory = blocks["public-tree"]
-        contracts = steps(fast)[4]
+        contracts = steps(fast)[5]
         self.assertIn("python3 -I -B tools/ci/test_changed_tus.py", contracts)
         self.assertIsNone(value(contracts, "if", 8))
         for suite in ("test_tidy_shard.py", "test_workflow_policy.py"):
@@ -2372,7 +2374,10 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
         self.assertIn("uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9", restore)
         scene_or_native = ("(steps.route.outputs.native != 'false' || "
                            "steps.shader-scenes.outputs.needs_shader_scenes == 'true')")
-        self.assertEqual(value(restore, "if", 8), scene_or_native)
+        self.assertEqual(value(restore, "if", 8), "env.CI_TOOLCHAIN_IMAGE == '' && " + scene_or_native)
+        seed = named["Read fast dependency sources from the image"]
+        self.assertEqual(value(seed, "if", 8), "env.CI_TOOLCHAIN_IMAGE != '' && " + scene_or_native)
+        self.assertIn("image/manifest.py seed", value(seed, "run", 8))
         self.assertNotIn("restore-keys:", restore)
         key = value(restore, "key", 10)
         self.assertTrue(key.startswith("sources-v1-${{ runner.os }}-core-${{ hashFiles("))
@@ -2549,23 +2554,23 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
     def test_every_preexisting_ci_job_definition_is_unchanged(self):
         # Pin literal check names and existing limits and gates.
         expected = {
-            "python-floor": "7bbacdb9a64d0e45abd547adb151899b5a5082a3dce173f41a44df31747338fb",
+            "python-floor": "00f3775eecb1f7ec37fc7c700e072c2603060cbabdc142ca4676ba0a6d0d490e",
             "changes": "ee44cbd3bd4de35af5c4fe902e02b3db0aaafdde796dfa739e30f22b4122e833",
             # Qualification target partitions and their required-name aggregate.
             "linux-gcc-build-1": "202328720fec33624cb1df7c270a73c5179c8d00e569df41389d7ad4754d2f3a",
             "linux-gcc-build-2": "29771dacf7c588431c3023b5e4d9e49daefbd90c9d9d6700544b0015603daf0f",
             "linux-gcc-build-3": "a6e79b3e08322a833c24b4aef92d05ebabef308fc5d174c743e2803e5d7c0c0f",
             "linux-gcc-build-4": "a26c04d89602aa989f405ad25882264780f16c120f79c2bce6d3aa83ceef2d50",
-            "linux": "01e0788ae3c7f10f8c60b20137d53d266127a42decdcff30d092a1466ef75a9a",
-            "anomaly-sweep": "16867a2130cf5cecb95c76398e2190beb058d2747691e48e2090f4c6eda1968b",
-            "gns-compile-probe": "575722fb974bf4b37654b7a243ede0ce6bf87d056aa8c1f43fa96498a407190e",
-            "diligent-rhi": "7f06e1306a1f781dc46fd765016d76e90fe6ed3408dfa32321f199233e8724a2",
+            "linux": "d730dccbce993fe3c13f4fb6506d20a646264f170c569aff328d20454d52109f",
+            "anomaly-sweep": "775f8df9f9311f6108024ae43f8f2e0d51901dec6c6f8d4b6ef3a21d316652fe",
+            "gns-compile-probe": "3c299faa4917f4c50c3f004a2f79757b22981216729abc3af1c1d0bda7299da0",
+            "diligent-rhi": "89e71e48842ee7a99fdf5d1d7a393711b04194a3c1b71388e3c720c1ef210f47",
             "linux-result": "54406ca920e7abcac46da370da16433f9ae942b2f14bacad5c906058871ed632",
-            "lint": "3650ef9db8a0b1f296fa4f85cf09dd4dc268244caf704c6cca85fc031065a14e",
-            "tidy-shard": "eae1dd3e43413c2356ec2441a21a173454d39fcdfaa64b36e44ce7daa46b88c4",
+            "lint": "1c3f16ca83af19751ae8361feefabf8d1dd33650744f4d16e70c7cbade291a29",
+            "tidy-shard": "cf644aada12a458b18b129379a1de4a86a66a933f5a273c07b52bd795bff3dbf",
             "tidy": "9c7e37ba07488aefd7232a216a927229f1a0a7b83820f4439187f1972f057ad8",
             # Includes the literal array check against the integration base.
-            "public-tree": "ad108c0acd8a7ddfaab03e718755c28a2b46777ad8ddf564878708411198f2e4",
+            "public-tree": "32f6f86b97f4c23bc6d138ae09dd7ebf1b56a3128b7dbcf6b0b6df6127624bd2",
         }
         actual = jobs(self.workflows["ci.yml"])
         self.assertTrue(all(not key.startswith("windows-") for key in actual))
@@ -2573,7 +2578,7 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
         for name, digest in expected.items():
             self.assertEqual(hashlib.sha256(actual[name].encode()).hexdigest(), digest, name)
         builder = jobs((ROOT / ".github/workflows/linux-gcc-qualification-build.yml").read_text(encoding="utf-8"))["build"]
-        self.assertEqual(hashlib.sha256(builder.encode()).hexdigest(), "0d98a7a846f8d2cca63f79d7389349889cea7d28f5a73d15201d6752c00bc35d")
+        self.assertEqual(hashlib.sha256(builder.encode()).hexdigest(), "898404c19987bb7ef75c32fb22c8a2d240b76396810680fd3c6637a55d219ae4")
 
     def test_relocated_windows_job_definitions_are_pinned(self):
         # Retain whole-job pins after moving the full Windows coverage out of CI.
@@ -2833,7 +2838,8 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
         scripts = list(dict.fromkeys(re.findall(
             r'COMMAND "\$\{Python3_EXECUTABLE\}" -I -B "\$\{_local_check_source_dir\}/([^"\n]+)"', registered)))
         self.assertEqual(scripts, ["test_changed_tus.py", "test_offline_deps.py"])
-        commands = [value(step, "run", 8) for step in steps(fast)[1:]]
+        self.assertEqual(value(steps(fast)[1], "run", 8), "python3 -I -B tools/ci/image/runner.py select")
+        commands = [value(step, "run", 8) for step in steps(fast)[2:]]
         self.assertEqual(commands, [f"python3 -I -B tools/ci/{script}" for script in scripts])
         checkout = steps(jobs(self.workflows["ci.yml"])["linux"])[1]
         self.assertEqual(value(steps(fast)[0], "uses", 8), value(checkout, "uses", 8))

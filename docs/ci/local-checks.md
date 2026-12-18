@@ -469,15 +469,11 @@ CI infrastructure, generators and unknown files take the native path. Missing
 history and empty diffs require conservative full selection; manual runs use
 that path too. Routing does not fetch or change the existing lane classifier.
 
-After checkout, hosted Ubuntu workflows run `tools/ci/apt_install.sh` with
-the packages for each step. The helper logs and renames any apt source file
-that includes a non-Ubuntu repository. It keeps the Ubuntu archive, security
-updates and Azure mirror. Both the index refresh and package installation
-use three retries, 30-second HTTP and HTTPS timeouts and a five-minute
-limit per command. The fast job refreshes the index once for `glslang-tools`
-and reuses it for the optional dependencies.
+Hosted Ubuntu builds use the [Linux CI image](@ref linux-ci-image) when its
+digest is set and the pull succeeds. Otherwise `tools/ci/packages` installs
+the selected lists using the layered cache and Ubuntu-only apt sources.
 
-For native work the job installs Linux configuration dependencies plus GCC,
+For native work the job uses Linux configuration dependencies plus GCC,
 Clang 18, clang-tidy 18 and ccache. It configures separate
 Release GCC and Clang compile databases with tests exposed and Diligent off.
 The pilot reflection executable remains in both databases without `slangc`,

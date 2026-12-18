@@ -25,7 +25,12 @@ BUILDER = ("ci-image.yml", "build-image")
 DIGEST = "sha256:" + "a" * 64
 SHELL = "tools/ci/image/runner.py"
 FALLBACK = "env.CI_TOOLCHAIN_IMAGE == ''"
-CONSUMERS = {}
+CONSUMERS = {
+    "ci.yml": ("python-contracts python-floor linux anomaly-sweep gns-compile-probe "
+               "diligent-rhi lint fast-compile tidy-shard public-tree"),
+    "asan.yml": "fast-lane asan-shard",
+    "linux-gcc-qualification-build.yml": "build",
+}
 
 
 def writes_packages(block):
@@ -109,6 +114,29 @@ class ImagePolicyTests(unittest.TestCase):
         for path in workflow_files(ROOT):
             with self.subTest(path=path.name):
                 self.assertEqual(problems(path.name, path.read_text(encoding="utf-8")), [])
+
+    def test_network_install_in_copy_of_linux_job(self):
+        source = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        marker = "      - name: Install analysis dependencies\n"
+        for step in ("run: sudo apt-get update", "run: python3 -m pip install example",
+                     "run: git clone https://example.invalid/source", "uses: ./tools/ci/packages",
+                     "run: python3 -B tools/ci/offline_deps.py snapshot --profile core"):
+            changed = source.replace(marker, "      - " + step + "\n" + marker, 1)
+            self.assertIn("tidy-shard: network install in image", "\n".join(problems("ci.yml", changed)))
+
+    def test_tags_permissions_and_guard_bypasses(self):
+        source = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        for change, reason in (("container: ghcr.io/example/engine-ci:latest", "unpinned image"),
+                               ("container:\n      image: ghcr.io/example/engine-ci:main", "unpinned image"),
+                               ("permissions: {packages: write}", "packages: write"),
+                               ("permissions: write-all", "packages: write")):
+            changed = source.replace("  linux:\n", f"  linux:\n    {change}\n", 1)
+            self.assertIn("linux: " + reason, "\n".join(problems("ci.yml", changed)), change)
+        env = "env:\n  IMAGE: ghcr.io/example/engine-ci:latest\n"
+        self.assertIn("workflow: unpinned image", "\n".join(problems("example.yml", env + "jobs: {}\n")))
+        self.assertTrue(problems("ci.yml", source.replace("contents: read", "packages: write", 1)))
+        self.assertTrue(problems("ci.yml", source.replace(FALLBACK, FALLBACK + " || true")))
+        self.assertTrue(problems("ci.yml", source.replace("runner.py select", "runner.py disabled")))
 
     def test_direct_container_cannot_use_the_host_fallback(self):
         source = textwrap.dedent(f"""\

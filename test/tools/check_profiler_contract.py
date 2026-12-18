@@ -272,6 +272,9 @@ def check_enabled_compile():
     commands = []
     for step in re.split(r"(?=^      - name: )", job, flags=re.MULTILINE)[1:]:
         if "uses: ./tools/ci/packages" in step and "list: apt/gns.txt" in step:
+            fallback = "        if: env.CI_TOOLCHAIN_IMAGE == ''\n"
+            require(fallback in step, "Only the pulled image can replace the GNS package install")
+            step = step.replace(fallback, "", 1)
             commands.append("install gns packages")
         elif "        run:" not in step:
             continue
@@ -292,8 +295,8 @@ def check_enabled_compile():
             "CI must configure the enabled profile preset with both compile fixtures available")
     configure_index = commands.index(configure)
     bootstrap = commands[:configure_index]
-    require("install gns packages" in bootstrap,
-            "Profile dependencies must be installed before configure")
+    require(bootstrap == ["python3 -I -B tools/ci/image/runner.py select", "install gns packages"],
+            "Profile dependencies must be selected before configure")
     packages = read("tools/ci/packages/apt/gns.txt").split()
     for package in ("python3-numpy", "python3-pil"):
         require(package in packages, f"Profile BUILD_TESTING configuration requires {package} before configure")

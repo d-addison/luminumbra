@@ -114,9 +114,15 @@ jobs:
     if: ${{ !cancelled() && github.event_name == 'pull_request' && toJSON(github.event.pull_request.draft) == 'false' && needs.changes.outputs.needs_cpp != 'false' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
+    defaults:
+      run:
+        shell: python3 -I -B tools/ci/image/runner.py run {0}
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Select pinned Linux toolchain
+        shell: bash
+        run: python3 -I -B tools/ci/image/runner.py select
       - name: Check changed translation unit contracts
         run: python3 -I -B tools/ci/test_changed_tus.py
       - name: Check offline dependency contracts
@@ -144,6 +150,9 @@ jobs:
       CXX: g++
       CCACHE_COMPILERCHECK: content
       CCACHE_MAXSIZE: 1200M
+    defaults:
+      run:
+        shell: python3 -I -B tools/ci/image/runner.py run {0}
     steps:
       - name: Reject draft pull requests
         shell: bash
@@ -157,11 +166,15 @@ jobs:
           fi
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Select pinned Linux toolchain
+        shell: bash
+        run: python3 -I -B tools/ci/image/runner.py select
       - name: Verify manual qualification identity and dependencies
         id: identity
         if: github.event_name == 'workflow_dispatch' && inputs.qualification_capture
         run: python tools/ci/qualification_capture.py preflight --lane asan --expected-sha "$QUALIFICATION_EXPECTED_SHA"
       - name: Install build and test dependencies
+        if: env.CI_TOOLCHAIN_IMAGE == ''
         uses: ./tools/ci/packages
         with:
           list: apt/build.txt
