@@ -62,6 +62,13 @@ encode distance levels and do not count as producer variations. The selection
 test checks all 18 shapes without changing key shares or candidate density.
 The full-ring test counts submitted triangles and draws on both paths.
 
+`test/fixtures/world_content/terrain_layers.json` records the approved material
+bytes, texture and normal layers, scale and sound IDs for the five surfaces.
+The Atlas tests compare all four roles per biome to the registry and the
+admitted kit, then sample the shipped texture plates through the live and far
+G-buffer paths. They use the existing calibrated plates pending delivery of
+producer material samples. The fixture adds no runtime textures.
+
 ## Living plant variants
 
 The pinned `atlas-fixture-v1` shares `near.glb` and `far.glb` across scatter
