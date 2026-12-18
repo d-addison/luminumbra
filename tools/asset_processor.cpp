@@ -40,6 +40,7 @@
 #define STB_IMAGE_RESIZE_IMPLEMENTATION
 #include "stb_image_resize2.h"
 
+#include "KitGlassImport.h"
 #include "luminumbra_common/animation/BodyRootPath.h"
 #include "luminumbra_common/animation/RigCompanion.h"
 #include "luminumbra_common/animation/SkinnedMeshFormat.h"
@@ -64,6 +65,7 @@ using luminumbra::animation::SkinnedVertexData;
 using Luminumbra::Authoring::LMeshAlphaMode;
 using Luminumbra::Authoring::LMeshHeader;
 using Luminumbra::Authoring::LMeshMaterial;
+namespace GlassImport = Luminumbra::KitGlassImport;
 
 // Use a common denominator for all four remainders. Subtracting independently
 // rounded fractions would break ties (for example, weights 1, 1, 3, 4).
@@ -165,7 +167,9 @@ bool ValidateStaticLocal(const ImportMatrix& local, size_t index);
 
 bool CollectStaticInstances(const cgltf_data* data, std::vector<StaticInstance>& instances) {
     for (size_t i = 0; i < data->extensions_required_count; ++i) {
-        if (std::strcmp(data->extensions_required[i], "KHR_texture_transform") != 0)
+        const std::string_view name(data->extensions_required[i]);
+        if (name != "KHR_texture_transform" && name != GlassImport::kTransmission &&
+            name != GlassImport::kIor && name != GlassImport::kVolume)
             return ImportError("extension.unsupported", data->extensions_required[i]);
     }
     if (data->animations_count != 0)
@@ -373,7 +377,8 @@ bool AppendStaticPrimitive(const cgltf_primitive& primitive,
                            const StaticInstance& instance,
                            size_t primitiveIndex,
                            std::vector<Vertex>& vertices,
-                           std::vector<uint32_t>& indices) {
+                           std::vector<uint32_t>& indices,
+                           int glassUv = -1) {
     const std::string owner = instance.nodeIndex == SIZE_MAX
                                   ? "mesh library"
                                   : "node " + std::to_string(instance.nodeIndex);
@@ -395,6 +400,8 @@ bool AppendStaticPrimitive(const cgltf_primitive& primitive,
         wantedUv = color->has_transform && color->transform.has_texcoord ? color->transform.texcoord
                                                                          : color->texcoord;
     }
+    if (glassUv >= 0)
+        wantedUv = glassUv;
     const cgltf_accessor *position = nullptr, *normal = nullptr, *uv = nullptr;
     for (size_t i = 0; i < primitive.attributes_count; ++i) {
         const auto& attr = primitive.attributes[i];
@@ -1892,6 +1899,12 @@ bool process_gltf_checked(const std::string& input_path, const std::string& outp
         }
     }
 
+    std::vector<GlassImport::Material> optics(data->materials_count);
+    if (!GlassImport::Read({data->json, data->json_size}, data->textures_count, optics)) {
+        cgltf_free(data);
+        return ImportError("material.glass_volume",
+                           "Invalid static glass extensions, maps or factors.");
+    }
     std::vector<StaticInstance> instances;
     if (!CollectStaticInstances(data, instances)) {
         cgltf_free(data);
@@ -1900,6 +1913,7 @@ bool process_gltf_checked(const std::string& input_path, const std::string& outp
     std::vector<Vertex> master_raw_vertices;
     std::vector<uint32_t> master_indices;
     LMeshMaterial material;
+    Luminumbra::Authoring::LMeshGlass glass;
     bool selected_material = false;
     // --primitive keeps identifying a source mesh primitive, independently of
     // node traversal order. Every selected instance of that primitive is baked.
@@ -1913,22 +1927,31 @@ bool process_gltf_checked(const std::string& input_path, const std::string& outp
             if (g_only_primitive >= 0 && primitiveIndex != static_cast<size_t>(g_only_primitive))
                 continue;
             LMeshMaterial part;
-            if (!StaticMaterialFor(instance.mesh->primitives[i].material, part)) {
+            const auto* source = instance.mesh->primitives[i].material;
+            const auto properties =
+                source ? optics[cgltf_material_index(data, source)] : GlassImport::Material{};
+            if (!StaticMaterialFor(source, part)) {
                 cgltf_free(data);
                 return false;
             }
-            if (selected_material && part != material) {
+            if (properties.optics.transmission > 0 && part.base_color[3] <= 0) {
+                cgltf_free(data);
+                return ImportError("material.glass_volume", "Expected positive glass coverage.");
+            }
+            if (selected_material && (part != material || properties.optics != glass)) {
                 cgltf_free(data);
                 return ImportError("material.mixed",
                                    "Use --primitive to compile distinct kit materials separately.");
             }
             material = part;
+            glass = properties.optics;
             selected_material = true;
             if (!AppendStaticPrimitive(instance.mesh->primitives[i],
                                        instance,
                                        primitiveIndex,
                                        master_raw_vertices,
-                                       master_indices)) {
+                                       master_indices,
+                                       properties.uv)) {
                 cgltf_free(data);
                 return false;
             }
@@ -2070,6 +2093,8 @@ bool process_gltf_checked(const std::string& input_path, const std::string& outp
                   static_cast<std::streamsize>(optimized_indices.size() * sizeof(uint32_t)));
     if (has_material)
         outFile.write(reinterpret_cast<const char*>(&material), sizeof(material));
+    if (glass.transmission > 0)
+        outFile.write(reinterpret_cast<const char*>(&glass), sizeof(glass));
     outFile.close();
 
     std::cout << "Successfully processed '" << input_path << "' -> '" << output_path << "'"

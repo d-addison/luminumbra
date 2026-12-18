@@ -1,5 +1,7 @@
 #pragma once
 
+#include "GlassOptics.h"
+
 #include <algorithm>
 #include <array>
 #include <cstdint>
@@ -52,4 +54,9 @@ inline bool ReadLMeshMaterial(std::istream& input, std::uint32_t magic, LMeshMat
            input.read(reinterpret_cast<char*>(&material), sizeof(material)) && material.valid();
 }
 
+inline bool ReadLMeshGlass(std::istream& input, const LMeshMaterial& material, LMeshGlass& glass) {
+    return material.alpha_mode == LMeshAlphaMode::Blend && material.base_color[3] > 0 &&
+           input.read(reinterpret_cast<char*>(&glass), sizeof(glass)) && glass.valid() &&
+           input.peek() == std::istream::traits_type::eof();
+}
 } // namespace Luminumbra::Authoring
