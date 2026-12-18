@@ -21,7 +21,6 @@ struct Fighter {
 
 struct HurtShape {
     SweepShape shape;
-    Vec3i half{};
     std::uint16_t region = 0;
 };
 
@@ -37,28 +36,11 @@ SweepFault CompileHurt(const RigGeometry& rig, WorkCounter& work, std::vector<Hu
     RigGeometry frames;
     frames.roles = rig.roles;
     frames.stances.resize(1);
-    for (auto authored : rig.hurtShapes) {
+    for (const auto& authored : rig.hurtShapes) {
         if (authored.sensor || authored.role >= rig.roles.size())
             return SweepFault::BadShape;
         HurtShape hurt;
         hurt.region = authored.region;
-        // Boxes in the fixture are aligned to their body's yaw. Refuse a
-        // tilted frame instead of silently replacing the box by a capsule.
-        if (authored.kind == ShapeKind::Box) {
-            if (authored.local.rotation != QQuat{})
-                return SweepFault::BadShape;
-            for (int role = authored.role; role >= 0;) {
-                const auto& frame = rig.roles[static_cast<std::size_t>(role)];
-                if (frame.local.rotation != QQuat{} || frame.parent >= role)
-                    return SweepFault::BadShape;
-                role = frame.parent;
-            }
-            const auto d = authored.dimensions;
-            if (d.x <= 0 || d.y <= 0 || d.z <= 0)
-                return SweepFault::BadShape;
-            hurt.half = {(d.x + 999LL) / 1000, (d.y + 999LL) / 1000, (d.z + 999LL) / 1000};
-            authored.kind = ShapeKind::Sphere;
-        }
         frames.stances[0].shapes = {authored};
         SweepShapeSet one;
         if (auto f = CompileShapeSet(frames, 0, one); f != SweepFault::None)
@@ -70,13 +52,11 @@ SweepFault CompileHurt(const RigGeometry& rig, WorkCounter& work, std::vector<Hu
     return SweepFault::None;
 }
 
-SweepFault
-Volume(const Fighter& target, const SweepShape& shape, Vec3i half, Vec3i prior, RoleVolume& out) {
+SweepFault Volume(const Fighter& target, const SweepShape& shape, Vec3i prior, RoleVolume& out) {
     const auto& a = target.body->begin;
     const auto& b = target.body->end;
-    const bool box = half != Vec3i{};
     auto& c = out.shape;
-    c.kind = c.target.kind = box ? CandidateKind::Box : CandidateKind::BodyShape;
+    c.kind = c.target.kind = CandidateKind::BodyShape;
     c.priority = Obstruction::Body;
     c.target.body = a.key;
     c.target.role = shape.role;
@@ -84,16 +64,13 @@ Volume(const Fighter& target, const SweepShape& shape, Vec3i half, Vec3i prior, 
     c.yaw = a.yaw;
     c.delta_yaw =
         (b.yaw - a.yaw + kYawUnitsPerTurn * 3 / 2) % kYawUnitsPerTurn - kYawUnitsPerTurn / 2;
-    if (box)
-        c.half_mm = half;
-    else {
-        c.p = shape.a;
-        c.q = shape.b;
-        c.radius = shape.radius;
-    }
-    const Vec3i center = box ? shape.a : Vec3i{};
-    const auto p = RotateYaw(RotationOf(a.yaw), center + prior);
-    const auto q = RotateYaw(RotationOf(b.yaw), center + target.offset);
+    c.p = shape.a;
+    c.q = shape.b;
+    c.radius = shape.radius;
+    c.half_mm = shape.half_mm;
+    c.orientation = shape.orientation;
+    const auto p = RotateYaw(RotationOf(a.yaw), prior);
+    const auto q = RotateYaw(RotationOf(b.yaw), target.offset);
     c.origin_mm = {a.position_mm[0] + p.x, a.position_mm[1] + p.y, a.position_mm[2] + p.z};
     const std::array<std::int64_t, 3> end{
         b.position_mm[0] + q.x, b.position_mm[1] + q.y, b.position_mm[2] + q.z};
@@ -239,8 +216,7 @@ struct Exchange {
                 auto& v = volumes.emplace_back();
                 v.layer = ContactLayer::Hurt;
                 v.region = hurt.region;
-                if (auto f = Volume(target, hurt.shape, hurt.half, offset, v);
-                    f != SweepFault::None)
+                if (auto f = Volume(target, hurt.shape, offset, v); f != SweepFault::None)
                     return f;
             }
             if (!target.item || (!target.grip->shield && !target.clock.state.guard))
@@ -249,7 +225,7 @@ struct Exchange {
             for (std::size_t i = 0; i < grip.solids.count; ++i) {
                 auto& v = volumes.emplace_back();
                 v.layer = grip.shield ? ContactLayer::Shield : ContactLayer::Guard;
-                if (auto f = Volume(target, grip.solids.shapes[i], {}, offset, v);
+                if (auto f = Volume(target, grip.solids.shapes[i], offset, v);
                     f != SweepFault::None)
                     return f;
             }

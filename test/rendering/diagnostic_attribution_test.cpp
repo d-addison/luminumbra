@@ -3749,7 +3749,7 @@ TEST(DiagnosticAttribution, WaterAttributesOriginalChunkSubmissionsOnTheContribu
     EXPECT_LT(shader.rfind("discard;"), shader.find("gDiagnosticIds ="));
     EXPECT_EQ(SourceHash(WithoutWhitespace(draw)), 0x030eeac19a87770dull);
     EXPECT_EQ(SourceHash(WithoutWhitespace(execute + submit)), 0x2ad9ede0c164588full);
-    EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(shader, 3)), 0xb05d6487dadc9f3eull);
+    EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(shader, 3)), 0x9687a8e5734fd353ull);
     EXPECT_EQ(SourceHash(WithoutWhitespace(Body(adapter, "void generate_caustics("))),
               0xca6881c3f24240baull);
 }

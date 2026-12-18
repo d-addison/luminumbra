@@ -1,0 +1,5 @@
+#pragma once
+
+namespace Luminumbra::Kit {
+inline constexpr char kFinishTable[] = R"json(@KIT_FINISH_JSON@)json";
+}

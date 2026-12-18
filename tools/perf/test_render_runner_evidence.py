@@ -1017,7 +1017,7 @@ class RenderRunnerRegistrationTests(unittest.TestCase):
         start = source.index('set(LUMINUMBRA_GTEST_TARGETS\n')
         end = source.index('\nendforeach()', source.index('foreach(_lum_gtest_target'))
         native = source[start:end + len('\nendforeach()')]
-        integrations = source[source.index('add_test(NAME RenderBenchmarkAssets'):]
+        integrations = source[source.index('# Ordinary test lanes need no downloaded game art.'):]
         manual = source[source.index('add_test(NAME ShieldRtTracerProfileGpu'):
                         source.index('#  per-flag fixtures')]
         cpu = source[source.index('add_test(NAME ShieldRtSpike'):
