@@ -202,7 +202,8 @@ def repository_edges(tree):
 SDK = runpy.run_path(str(ROOT / "test/sdk/test_installed_sdk.py"))
 HOSTS = "test/sdk/runtime_hosts/"
 SYSTEM_HEADERS = frozenset("""
-    algorithm charconv cmath cstddef cstdint deque iostream map set span sstream
+    algorithm charconv cmath cstddef cstdint deque functional iostream iterator limits
+    map optional set span sstream stdexcept type_traits
     stdbool.h stdint.h string string_view unordered_map unordered_set utility variant vector
 """.split())
 CONTENT_PATH = re.compile(r'["\'](?:[^"\'\n]*/)?(?:assets|config|content|data|game-assets|parts-library|res|worlds)/|'
@@ -220,13 +221,13 @@ def verify_sdk(root):
         **{target: ({core + unit + ".cpp" for unit in units}, {"luminumbra_module_contracts"})
            for target, units in archives.items()},
         "headless": ({HOSTS + "headless.cpp"}, {"Luminumbra::Runtime", "Luminumbra::SimulationClock",
-                                               "Luminumbra::Commands"}),
+                                               "Luminumbra::Commands", "Luminumbra::Fields"}),
         "graphical": ({HOSTS + "graphical.cpp"}, {"Luminumbra::Runtime", "Luminumbra::SimulationClock",
                                                  "X11::X11"}),
     }
     for alias, target in (("ABI", "luminumbra_abi"), ("ModuleContracts", "luminumbra_module_contracts"),
                           ("Runtime", "luminumbra_runtime"), ("SimulationClock", "luminumbra_simulation_clock"),
-                          ("Commands", "luminumbra_commands")):
+                          ("Commands", "luminumbra_commands"), ("Fields", "luminumbra_fields")):
         expected["Luminumbra::" + alias] = (set(), {target})
 
     sources = set(SDK["PUBLIC_HEADERS"].values()) | set(SDK["RUNTIME_INPUTS"]) | {HOSTS + "Host.h"}
