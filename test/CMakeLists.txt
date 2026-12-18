@@ -739,7 +739,9 @@ set_tests_properties(KitBrowserModel PROPERTIES FIXTURES_REQUIRED kit_browser)
 if(UNIX AND NOT APPLE)
     find_program(KIT_BROWSER_XVFB_RUN xvfb-run)
     if(KIT_BROWSER_XVFB_RUN)
+        # -noreset keeps the private server up between clients, as for the other Xvfb tests.
         add_test(NAME KitBrowserCapture COMMAND "${KIT_BROWSER_XVFB_RUN}" -a
+            -s "-screen 0 640x480x24 -noreset"
             "$<TARGET_FILE:kit_browser_test>" --gtest_filter=KitBrowserCapture.*)
         set_tests_properties(KitBrowserCapture PROPERTIES FIXTURES_REQUIRED kit_browser
             ENVIRONMENT "LIBGL_ALWAYS_SOFTWARE=1;GALLIUM_DRIVER=llvmpipe;LP_NUM_THREADS=2"

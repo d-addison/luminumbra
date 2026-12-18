@@ -133,15 +133,16 @@ void KitBrowserPanel::Draw() {
                         ImGui::Checkbox("Bounds and pivot", &overlay);
                         if (ImGui::Button("Clear preview"))
                             Stop();
-                        if (!browser.Item().empty()) {
+                        if (browser.CanPlace()) {
                             ImGui::SameLine();
                             if (ImGui::Button("Place"))
-                                message = browser.Place() ? "Placed ground item."
-                                                          : "Placement refused. Check the item "
-                                                            "catalogue and active regions.";
+                                message = browser.Place()
+                                              ? "Placed through the host placement path."
+                                              : "Placement refused by the host.";
                             if (browser.Active())
-                                ImGui::TextWrapped("Ground item %s. Rotation is preview only.",
-                                                   browser.Item().c_str());
+                                ImGui::TextWrapped("Rotation is preview only.");
+                        } else if (browser.Placeable()) {
+                            ImGui::TextWrapped("No placement handler is registered for kit props.");
                         }
                     }
                 }

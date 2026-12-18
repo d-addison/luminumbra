@@ -101,7 +101,6 @@ __declspec(dllexport) extern const int AmdPowerXpressRequestHighPerformance = 1;
 #include "luminumbra_common/core/SystemConfig.h" // user.* video/audio/controls settings
 #include "luminumbra_common/core/WaterAttribution.h"
 #include "luminumbra_common/game/CodexView.h" // pure presentation model for the codex browse screen
-#include "luminumbra_common/game/ItemCatalogue.h"
 #include "luminumbra_common/game/Objectives.h" // progression goals surfaced on the HUD
 #include "luminumbra_common/game/PhotoMode.h" // photo-capture feature: photo-mode capture loop (read-only observer)
 #include "luminumbra_common/network/NetworkLoopbackAuthority.h"
@@ -4160,20 +4159,8 @@ int main(int argc, char* argv[]) {
     };
     AuthoringTools authoring(root_dir, g_systemConfig);
     AuthoringPreview authoringPreview;
-    KitBrowserPanel kitBrowser(root_dir, [&](const std::string& item, glm::dvec3 position) {
-        if (!worldAvailable().available || scenario_config.active() || !DeveloperUiAllowed(g_app))
-            return false;
-        luminumbra::game::ItemCatalogue catalogue;
-        std::string error;
-        if (!luminumbra::game::ItemCatalogue::load(
-                root_dir / luminumbra::game::ItemCatalogue::kRelativePath, catalogue, error) ||
-            !catalogue.ValidateGameAdmission(error))
-            return false;
-        const auto* row = catalogue.FindByName(item);
-        return row &&
-               gameSession->SpawnGroundObject(
-                   row->type, Luminumbra::Vec3(position), row->despawn_after, row->payload) != 0;
-    });
+    // Kit parts have no game item join yet, so the browser previews without placement.
+    KitBrowserPanel kitBrowser(root_dir, {});
     widgetServices["assets.kits"] = kitBrowser.Widget(worldAvailable);
     widgetServices["assets.models"] = {{}, [&](Developer::DeveloperFrameAdapter&) {
                                            authoring.Models();

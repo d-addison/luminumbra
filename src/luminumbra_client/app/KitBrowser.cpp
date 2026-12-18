@@ -118,12 +118,6 @@ ShowFinishes(const Rendering::StaticDrawSnapshot& snapshot, const BrowserLod& lo
     }
     return debug;
 }
-
-std::string ItemId(const WorldContentKit& kit, const std::string& id) {
-    std::string result = kit.kitId + "-" + id;
-    std::ranges::replace(result, '_', '-');
-    return result;
-}
 } // namespace
 
 KitBrowser::KitBrowser(Placement callback)
@@ -185,21 +179,12 @@ void KitBrowser::Select(const std::string& key, const std::string& part, std::si
     center = (low + high) * .5;
     distance = std::max(.3, 1.4 * glm::length(high - low));
     pivot = {};
-    item.clear();
-    if (entry.prop.has_value()) {
+    placeable = entry.prop.has_value();
+    if (placeable) {
         const auto& prop = *entry.prop;
         pivot = glm::make_vec3(prop.bench.origin.data());
         for (std::size_t i = 0; i < prop.itemOrigin.size(); ++i)
             pivot += prop.itemOrigin[i] * glm::make_vec3(prop.bench.axes[i].data());
-        item = ItemId(kit.manifest, part);
-        // Distinct kit/part pairs may collapse to the same catalogue name.
-        for (const auto& [otherKey, other] : kits) {
-            if (otherKey == key)
-                continue;
-            for (const auto& [id, candidatePart] : other.manifest.parts)
-                if (candidatePart.prop.has_value() && ItemId(other.manifest, id) == item)
-                    item.clear();
-        }
     }
     selectedKit = key;
     selectedPart = part;
@@ -271,7 +256,8 @@ KitPreview KitBrowser::Frame(const glm::dmat4& cameraToWorld, double yawDegrees,
 }
 
 bool KitBrowser::Place() {
-    if (!current.draws || !place || item.empty() || !place(item, current.pivot))
+    if (!current.draws || !CanPlace() ||
+        !place({selectedKit, kits.at(selectedKit).manifest.kitId, selectedPart, current.pivot}))
         return false;
     Clear();
     return true;
@@ -282,7 +268,7 @@ void KitBrowser::Clear() {
         scene.Remove("preview", scene.Snapshot()->revision);
     prefab.reset();
     current = {};
-    item.clear();
+    placeable = false;
     selectedKit.clear();
     selectedPart.clear();
 }

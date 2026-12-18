@@ -205,13 +205,14 @@ origin marker. Static previews use native resolution up to 4096 pixels per
 axis with TAAU temporarily disabled. **Clear preview**, hiding the panel or
 leaving the world removes the draw and restores the rendering settings.
 
-Preview state stays outside simulation, saves and world hashes. **Place**
-requests a ground item at the displayed pivot for a prop with a matching
-admitted item ID. The lookup joins the kit and part IDs with a hyphen and
-converts underscores to hyphens. Ground-object activation, terrain settling
-and capacity checks apply. The game session saves the catalogue item at its
-settled position. Rotation is for inspection only. A refused request leaves
-the preview active. The Atlas fixture has only surface and scatter parts.
+Preview state stays outside simulation, saves and world hashes. The engine
+never names game items. For a prop part, **Place** passes the bundle key, kit
+ID, part ID and displayed pivot to a placement handler supplied by the host,
+which owns the join from kit parts to game items and applies its normal
+placement rules. The client registers no handler until that join is defined,
+so the panel reports that prop placement is unavailable. Rotation is for
+inspection only. A refused request leaves the preview active. The Atlas
+fixture has only surface and scatter parts.
 
 For a headless documentation shot, set `LUMIN_KIT_PREVIEW` in the environment
 of the scene capture process. A turntable can change `yaw` in degrees per shot.

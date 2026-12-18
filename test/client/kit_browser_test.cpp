@@ -98,8 +98,8 @@ TEST(KitBrowser, ForcedLodChangesGeometryWithoutStaleSelection) {
 
 TEST(KitBrowser, RejectedPlacementPreservesPreviewAndUsesTheDisplayedPivot) {
     glm::dvec3 requested{};
-    KitBrowser browser([&](const std::string&, glm::dvec3 position) {
-        requested = position;
+    KitBrowser browser([&](const Client::App::KitPlacement& request) {
+        requested = request.position;
         return false;
     });
     Load(browser);
@@ -130,15 +130,19 @@ TEST(KitBrowser, PreviewCleanupPreservesWorldHashAndSaveUntilExplicitPlacement) 
     const auto before = hash();
     const auto saved = ground.serialize();
     unsigned requests = 0;
-    KitBrowser browser([&](const std::string& item, glm::dvec3 position) {
+    KitBrowser browser([&](const Client::App::KitPlacement& request) {
         ++requests;
-        EXPECT_EQ(item, "salvage-props-tin-cup");
-        EXPECT_LT(position.z, -1);
-        return ground.insert({.id = 2, .type = 8, .z_mm = std::llround(position.z * 1000)});
+        // The engine forwards the pinned identities only; it never derives game item names.
+        EXPECT_EQ(request.bundle, "salvage-v1");
+        EXPECT_EQ(request.kit, "salvage_props");
+        EXPECT_EQ(request.part, "tin_cup");
+        EXPECT_LT(request.position.z, -1);
+        return ground.insert({.id = 2, .type = 8, .z_mm = std::llround(request.position.z * 1000)});
     });
     Load(browser);
     browser.Select("atlas-fixture-v1", "fern");
     browser.Frame(glm::dmat4(1), 0, false);
+    EXPECT_FALSE(browser.Placeable());
     EXPECT_FALSE(browser.Place());
     browser.Select("salvage-v1", "tin_cup");
     EXPECT_FALSE(browser.Frame(glm::dmat4(1), 30, true).draws->draws.empty());
@@ -157,6 +161,17 @@ TEST(KitBrowser, PreviewCleanupPreservesWorldHashAndSaveUntilExplicitPlacement) 
     EXPECT_FALSE(browser.Place());
     EXPECT_EQ(requests, 1u);
     EXPECT_NE(hash(), before);
+}
+
+TEST(KitBrowser, PropsWithoutAHostHandlerPreviewButNeverPlace) {
+    KitBrowser browser;
+    Load(browser);
+    browser.Select("salvage-v1", "tin_cup");
+    EXPECT_FALSE(browser.Frame(glm::dmat4(1), 0, false).draws->draws.empty());
+    EXPECT_TRUE(browser.Placeable());
+    EXPECT_FALSE(browser.CanPlace());
+    EXPECT_FALSE(browser.Place());
+    EXPECT_TRUE(browser.Active());
 }
 
 TEST(KitBrowserCapture, PinnedCardIsVisibleAndCleanupRestoresBackground) {
