@@ -342,7 +342,7 @@ cleanup, dependencies and resource locks stay together; CTest keeps its existing
 qualification still sees all required cases. Explicit serial NetSoak, packaging
 checks and diagnostic artifacts remain enabled.
 
-The shared helper partitions ASan across three shards with a 90-minute job
+The shared helper partitions ASan across five shards with a 90-minute job
 deadline. Fixture groups and each of `SimBudgetWorldParity.` and
 `AmbientDeterminismReceipt.` stay together. Each runner has its own Xvfb
 server, so tests holding `luminumbra_gl_context` can run on separate shards.
@@ -600,16 +600,26 @@ credentials, actual migration or cleanup.
 
 ### Hosted validation and required checks
 
-For ready pull requests needing native validation, ASan first runs a Python-only
-fast lane with the `ChangedTranslationUnitsContract` and
+AddressSanitizer is not a required check. On pull requests it runs only when the
+pull request carries the `ci:asan` label: adding that label starts a run, and later
+`synchronize`, `reopened`, `ready_for_review` and `converted_to_draft` events
+rerun it while the label is present. Without the label every ASan job skips.
+Adding any other label starts a no-op run in its own concurrency group, so it never
+cancels a running ASan pull-request run. Pushes to main/devel, and manual
+dispatches, always run ASan exactly as before. Labelled pull requests whose
+changes are only documentation or reviewed Python (see the native route below)
+take ASan's existing routed skip.
+
+For labelled ready pull requests needing native validation, ASan first runs a
+Python-only fast lane with the `ChangedTranslationUnitsContract` and
 `OfflineDependenciesContract` suites registered by the compiler-free contracts
-project. All three shards wait for success; a failed fast lane skips the shards and
-fails the required `Linux / GCC ASan` aggregate. The fast lane skips drafts and
+project. All five shards wait for its success; a failed fast lane skips the shards and
+fails the `Linux / GCC ASan` aggregate. The fast lane skips drafts and
 non-C++ routes, preserving their existing rejection and successful path skip,
 respectively. Pushes to main/devel and manual dispatches skip the fast lane and
 retain their existing shard admission and full ASan build/test execution.
 
-The required `Linux / GCC` and `Linux / GCC ASan` checks are ordinary aggregates.
+The required `Linux / GCC` check and the `Linux / GCC ASan` check are ordinary aggregates.
 Workflow cancellation stops aggregates with valid dependencies; invalid dependencies
 still reach an explicit failure step. They reject drafts, missing draft metadata,
 cancellations and missing or unsuccessful expected producers. GCC retains its
@@ -665,9 +675,10 @@ first-party translation unit and its headers on every executed merged-tip run;
 pushes use `writeonly` caching and never skip analysis. PRs restore only their
 matching shard's cache. The required `Static analysis / clang-tidy` check aggregates the
 shards and requires all six to succeed whenever native analysis is needed.
-The shards use the same path gate as other heavy lanes. On ready PRs where
-classification succeeds with `needs_cpp=false`, skipped shards produce a successful
-aggregate with an explicit routed-skip summary. Missing or failed classification
+The shards and the required `GNS transport / compile probe` job use the native
+route: on ready PRs to `devel` whose classification from the base revision
+reports `needs_native=false`, skipped shards produce a successful aggregate with an
+explicit routed-skip summary, and the skipped GNS probe reports success. Missing or failed classification
 keeps analysis required; skipped, failed, or cancelled shards then fail the
 aggregate. Both the shards and the aggregate check skip draft pull requests.
 Local `scripts/tidy.sh` still analyses the full scope by default;
@@ -700,6 +711,16 @@ Unknown tooling remains on the build path. Heavy sensitivity takes precedence
 over standalone Python exemptions, so persistence tooling and validation
 entrypoints also require native correctness tests.
 
+The native route (`ci_paths.py classify-native`, `needs_native`) is narrower and
+only feeds clang-tidy, the GNS compile probe, ASan and the paired server
+comparison. A path is native-inert only when it is documentation-only (as above)
+or reviewed Python with standalone coverage that no configure, build, generator
+or install rule names. CTest-registered Python still runs on `Linux / GCC`.
+Changes to `tools/ci/**`, `.github/workflows/**` or `scripts/**`, non-PR events,
+non-`devel` bases, fork PRs and any classification failure keep every native lane.
+The paired server comparison also keeps running for `tools/perf/**` and
+`tools/persistence/**`, which it executes.
+
 The performance workflow's three `Runner contract` checks depend directly on
 `changes` and skip PRs only when classification succeeds with both `needs_cpp`
 and `needs_python` false. Covered Python changes therefore retain these contracts
@@ -725,9 +746,10 @@ The draft guards use the existing required-check configuration.
 Marking a pull request ready for review triggers the full checks on its current
 head. The CI, AddressSanitizer, and performance workflows listen for `opened`,
 `synchronize`, `reopened`, `ready_for_review`, and `converted_to_draft`; existing
-branch and path filters still apply. CI also listens for `labeled` and
-`unlabeled`. CI does not listen for `edited`; its required check names are plain
-strings. The separate Base retarget workflow reports `Base retarget / fresh CI
+branch and path filters still apply. CI does not listen for `labeled`,
+`unlabeled` or `edited`: no CI job reads labels and its required check names are
+plain strings. AddressSanitizer additionally listens for `labeled` for its
+`ci:asan` opt-in. The separate Base retarget workflow reports `Base retarget / fresh CI
 required` on every CI pull-request event listed above and on `edited`, including
 drafts. Its job always computes a verdict; title/body edits cannot clear a base
 mismatch. Bases outside `ci.yml`'s pull-request branch filter (`main` and `devel`)
@@ -745,8 +767,7 @@ records the base and head; the check uses a sparse checkout of the base revision
 and never executes pull-request code. A missing base-revision script fails.
 
 After retargeting, start fresh CI with `synchronize` (push a new head), `reopened`,
-`ready_for_review`, `converted_to_draft`, `labeled` or `unlabeled`; `opened` also
-starts CI. Rerunning a previous-base run retains its old event payload and is
+`ready_for_review` or `converted_to_draft`; `opened` also starts CI. Rerunning a previous-base run retains its old event payload and is
 insufficient. Per-pull-request concurrency uses `cancel-in-progress: false`, so a
 stale rerun cannot cancel a running guard. [GitHub concurrency semantics](https://docs.github.com/en/actions/using-jobs/using-concurrency)
 allow one running and one pending run per group, replacement of pending runs, and
@@ -758,7 +779,9 @@ re-triggered. The context is not yet required: after this lands, the owner adds
 CI run whose base matches the current pull-request base.
 Windows validation separately admits only same-repository PRs labelled
 `windows-proof`; admitted proof runs select full MSVC and UCRT64 validation,
-including for confirmed non-C++ changes. Their aggregates require successful
+including for confirmed non-C++ changes. Every other pull-request event of
+`windows-daily.yml` (no proof label, a fork, or adding an unrelated label) is a
+no-op run in its own concurrency group and cannot cancel a running proof. Their aggregates require successful
 native producers. Other workflows retain their existing event types.
 Maintainers must not merge until the `ready_for_review` run's required checks are green on the current head, and must
 wait again after any head update. This repository does not implement a separate

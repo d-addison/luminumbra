@@ -4,7 +4,9 @@ on:
   push:
     branches: [main, devel]
   pull_request:
-    types: [opened, synchronize, reopened, ready_for_review, converted_to_draft]
+    # PR runs are opt-in through the ci:asan label; push, schedule and manual
+    # runs keep their full coverage. labeled admits the run when the label lands.
+    types: [opened, synchronize, reopened, ready_for_review, converted_to_draft, labeled]
     branches: [main, devel]
   workflow_dispatch:
     inputs:
@@ -33,8 +35,10 @@ concurrency:
   # descendants; only their own successful rerun or an explicit resolution
   # can resolve them.
   # Main pushes and manual runs (including qualification captures) have isolated
-  # groups and never cancel. PR ref grouping/cancellation stays unchanged.
-  group: ${{ github.event_name == 'workflow_dispatch' && format('{0}-manual-{1}', github.workflow, github.run_id) || github.event_name == 'push' && github.ref == 'refs/heads/main' && format('{0}-{1}-{2}-{3}', github.workflow, github.ref, github.sha, github.run_id) || github.event_name == 'push' && github.ref == 'refs/heads/devel' && format('{0}-{1}-push', github.workflow, github.ref) || format('{0}-{1}', github.workflow, github.ref) }}
+  # groups and never cancel. PR ref grouping/cancellation stays unchanged,
+  # except that adding any other label gets an isolated no-op group so it never
+  # cancels a running ci:asan PR run.
+  group: ${{ github.event_name == 'pull_request' && github.event.action == 'labeled' && github.event.label.name != 'ci:asan' && format('{0}-label-{1}', github.workflow, github.run_id) || github.event_name == 'workflow_dispatch' && format('{0}-manual-{1}', github.workflow, github.run_id) || github.event_name == 'push' && github.ref == 'refs/heads/main' && format('{0}-{1}-{2}-{3}', github.workflow, github.ref, github.sha, github.run_id) || github.event_name == 'push' && github.ref == 'refs/heads/devel' && format('{0}-{1}-push', github.workflow, github.ref) || format('{0}-{1}', github.workflow, github.ref) }}
   cancel-in-progress: ${{ github.event_name != 'push' && github.event_name != 'workflow_dispatch' }}
 
 env:
@@ -48,10 +52,13 @@ jobs:
   # !cancelled() and != false keep missing/failed classification on the build path.
   changes:
     name: Classify changed paths
+    # PRs run ASan only with the ci:asan label; other events always run.
+    if: ${{ (github.event_name != 'pull_request' || (contains(github.event.pull_request.labels.*.name, 'ci:asan') && (github.event.action != 'labeled' || github.event.label.name == 'ci:asan'))) && (!cancelled()) }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
-      needs_cpp: ${{ steps.paths.outputs.needs_cpp }}
+      # Documentation and reviewed Python cannot change sanitizer results.
+      needs_cpp: ${{ steps.native-paths.outputs.needs_native == 'false' && 'false' || steps.paths.outputs.needs_cpp }}
       needs_python: ${{ steps.paths.outputs.needs_python }}
       needs_heavy: ${{ steps.paths.outputs.needs_heavy }}
       heavy_reason: ${{ steps.paths.outputs.heavy_reason }}
@@ -105,13 +112,49 @@ jobs:
           else
             all_lanes
           fi
+      - name: Classify native analysis paths
+        id: native-paths
+        env:
+          CI_EVENT: ${{ github.event_name }}
+          CI_REPOSITORY: ${{ github.repository }}
+          CI_HEAD_REPOSITORY: ${{ github.event.pull_request.head.repo.full_name }}
+          CI_BASE_REF: ${{ github.base_ref }}
+          CI_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          CI_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          # Load policy from the base; old or invalid policy keeps native lanes on.
+          # Only documentation and reviewed Python PRs route these lanes to a skip.
+          all_native() {
+            echo 'needs_native=true' >> "$GITHUB_OUTPUT"
+          }
+          if [ "$CI_EVENT" != pull_request ] || [ "$CI_BASE_REF" != devel ] || [ -z "$CI_BASE_SHA" ] ||
+             [ -z "$CI_HEAD_SHA" ] || [ -z "$CI_REPOSITORY" ] || [ -z "$CI_HEAD_REPOSITORY" ] ||
+             [ "$CI_REPOSITORY" != "$CI_HEAD_REPOSITORY" ]; then
+            all_native
+          elif ! git diff --quiet "$CI_BASE_SHA" "$CI_HEAD_SHA" -- tools/ci/ .github/workflows/ scripts/; then
+            all_native
+          elif git show "$CI_BASE_SHA:tools/ci/ci_paths.py" > "$RUNNER_TEMP/trusted-native-paths.py"; then
+            rm -f "$RUNNER_TEMP/classified-native-paths.txt"
+            if GITHUB_OUTPUT="$RUNNER_TEMP/classified-native-paths.txt" python3 -I -B "$RUNNER_TEMP/trusted-native-paths.py" classify-native --root "$GITHUB_WORKSPACE" &&
+               python3 -I -B -c '
+          import pathlib, sys
+          rows = pathlib.Path(sys.argv[1]).read_text().splitlines()
+          assert rows in (["needs_native=true"], ["needs_native=false"])
+          ' "$RUNNER_TEMP/classified-native-paths.txt"; then
+              cat "$RUNNER_TEMP/classified-native-paths.txt" >> "$GITHUB_OUTPUT"
+            else
+              all_native
+            fi
+          else
+            all_native
+          fi
 
   # Run the two stdlib suites registered by tools/ci/local_check_contracts.cmake
   # before admitting expensive PR shards. No compiler, packages or build tree.
   fast-lane:
     name: ASan / Python contracts
     needs: changes
-    if: ${{ !cancelled() && github.event_name == 'pull_request' && toJSON(github.event.pull_request.draft) == 'false' && needs.changes.outputs.needs_cpp != 'false' }}
+    if: ${{ (github.event_name != 'pull_request' || (contains(github.event.pull_request.labels.*.name, 'ci:asan') && (github.event.action != 'labeled' || github.event.label.name == 'ci:asan'))) && (!cancelled() && github.event_name == 'pull_request' && toJSON(github.event.pull_request.draft) == 'false' && needs.changes.outputs.needs_cpp != 'false') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -125,17 +168,17 @@ jobs:
   # Drafts cannot merge. ready_for_review reruns this job on the same head;
   # maintainers must wait for that run's required checks to pass before merging.
   asan-shard:
-    name: Linux / GCC ASan shard ${{ matrix.shard }}/3
+    name: Linux / GCC ASan shard ${{ matrix.shard }}/5
     # Drafts, including missing metadata, must reach the guard even on docs-only
     # changes. Ready PRs can still skip this lane through the path gate.
     needs: [changes, fast-lane]
-    if: ${{ !cancelled() && ((github.event_name == 'pull_request' && toJSON(github.event.pull_request.draft) != 'false') || needs.changes.outputs.needs_cpp != 'false') && (github.event_name != 'pull_request' || toJSON(github.event.pull_request.draft) != 'false' || needs.fast-lane.result == 'success') }}
+    if: ${{ (github.event_name != 'pull_request' || (contains(github.event.pull_request.labels.*.name, 'ci:asan') && (github.event.action != 'labeled' || github.event.label.name == 'ci:asan'))) && (!cancelled() && ((github.event_name == 'pull_request' && toJSON(github.event.pull_request.draft) != 'false') || needs.changes.outputs.needs_cpp != 'false') && (github.event_name != 'pull_request' || toJSON(github.event.pull_request.draft) != 'false' || needs.fast-lane.result == 'success')) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3]
+        shard: [1, 2, 3, 4, 5]
     env:
       CI_NEEDS_HEAVY: ${{ needs.changes.outputs.needs_heavy }}
       CI_HEAVY_REASON: ${{ needs.changes.outputs.heavy_reason }}
@@ -266,7 +309,7 @@ jobs:
     # this required check even though its dependent shards are skipped.
     # Keep invalid dependencies on the explicit failure path during cancellation.
     # Otherwise cancellation must stop the job even after its first guard.
-    if: ${{ !cancelled() || needs.changes.result != 'success' || (needs.asan-shard.result != 'success' && needs.asan-shard.result != 'skipped') || (needs.fast-lane.result != 'success' && needs.fast-lane.result != 'skipped') }}
+    if: ${{ (github.event_name != 'pull_request' || (contains(github.event.pull_request.labels.*.name, 'ci:asan') && (github.event.action != 'labeled' || github.event.label.name == 'ci:asan'))) && (!cancelled() || needs.changes.result != 'success' || (needs.asan-shard.result != 'success' && needs.asan-shard.result != 'skipped') || (needs.fast-lane.result != 'success' && needs.fast-lane.result != 'skipped')) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     env:

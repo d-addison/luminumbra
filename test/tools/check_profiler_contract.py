@@ -267,8 +267,8 @@ def check_enabled_compile():
     job = workflow.split("\n  gns-compile-probe:\n", 1)[1].split("\n  diligent-rhi:", 1)[0]
     require("    runs-on: ubuntu-24.04\n" in job and "    timeout-minutes: 45\n" in job,
             "Profile qualification must retain the existing hosted runner and timeout")
-    require("!cancelled() && needs.changes.outputs.needs_cpp != 'false'" in job,
-            "Profile qualification must fail open when path classification fails")
+    require("!cancelled() && needs.changes.outputs.needs_native != 'false'" in job,
+            "Profile qualification must follow the native route and fail open when path classification fails")
     commands = []
     for step in re.split(r"(?=^      - name: )", job, flags=re.MULTILINE)[1:]:
         if "uses: ./tools/ci/packages" in step and "list: apt/gns.txt" in step:

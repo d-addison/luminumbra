@@ -43,8 +43,11 @@ are stored in this repository.
 
 Trigger on demand with `gh workflow run windows-daily.yml` (optionally `--ref`
 with a branch or tag). For a same-repository pull request, add the `windows-proof`
-label. Labeled, synchronize, reopened and ready-for-review events run only while that
-label is present, so marking a labeled draft ready starts its proof run. Fork PRs
+label. Synchronize, reopened and ready-for-review events run only while that
+label is present, and a labeled event runs only when the added label is
+`windows-proof`, so marking a labeled draft ready starts its proof run. Every other
+pull-request event (no proof label, a fork, or another label being added) is a
+no-op run in a unique concurrency group, so it never cancels a running proof. Fork PRs
 cannot reach any self-hosted job through this workflow, and a fork could edit its
 own copy of the workflow, so the repository's server-side setting **Settings >
 Actions > General > Fork pull request workflows > Require approval for all external
