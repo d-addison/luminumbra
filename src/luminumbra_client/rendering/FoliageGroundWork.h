@@ -206,7 +206,7 @@ struct FoliagePlacement {
             // Clear a 5 m square and a capsule-width exit along the default
             // camera's -Z heading. Include room for card width and tip bend.
             const auto d = glm::vec2{x, z} - *cover->spawn;
-            const float margin = 1.2f * (card.half_width + 0.45f * card.height);
+            const float margin = card.route_clearance;
             if ((std::abs(d.x) <= 2.5f + margin && std::abs(d.y) <= 2.5f + margin) ||
                 (std::abs(d.x) <= 1.0f + margin && d.y >= -16 - margin && d.y <= 0))
                 return {};
