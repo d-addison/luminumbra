@@ -234,6 +234,49 @@ TEST_F(StaticSceneTest, CompiledEyePreservesSpecularCoatAndRejectsInvalidBinding
     EXPECT_THROW(Load(), std::runtime_error);
 }
 
+TEST_F(StaticSceneTest, CompiledWaxAndEmissionRemainIndependentAndBounded) {
+    auto& material = descriptor["materials"]["mat.copper"];
+    material["metallic"] = 0;
+    material["emissive_strength"] = 8;
+    auto& finish = material["finish"];
+    finish = {{"class", "subsurface"},
+              {"ior", 1.5},
+              {"specularFactor", 1},
+              {"specularColorFactor", {1, 1, 1}},
+              {"thicknessFactor", .014},
+              {"attenuationDistance", .04},
+              {"attenuationColor", {.95, .6, .3}},
+              {"diffuseTransmissionFactor", .48}};
+    Publish();
+    StaticScene scene;
+    scene.Replace(
+        "wax", StaticPrefab::Load(project.string(), kGeneration, digest), kStaticIdentity, 0);
+    const auto snapshot = scene.Snapshot();
+    ASSERT_FALSE(snapshot->draws.empty());
+    const auto& decoded = *snapshot->draws.front().material;
+    EXPECT_DOUBLE_EQ(decoded.emissive_strength, 8);
+    EXPECT_DOUBLE_EQ(decoded.emissive[2], .3);
+    EXPECT_EQ(decoded.finish.kind, StaticFinishKind::Subsurface);
+    EXPECT_DOUBLE_EQ(decoded.finish.thickness, .014);
+    EXPECT_DOUBLE_EQ(decoded.finish.attenuation_distance, .04);
+    EXPECT_DOUBLE_EQ(decoded.finish.attenuation_color[1], .6);
+    EXPECT_DOUBLE_EQ(decoded.finish.transmission, .48);
+    for (auto key : {"thicknessFactor", "attenuationDistance", "diffuseTransmissionFactor"}) {
+        const auto saved = finish.at(key);
+        finish[key] = 0;
+        Publish();
+        EXPECT_THROW(Load(), std::runtime_error);
+        finish[key] = saved;
+    }
+    finish["attenuationColor"][1] = 1.1;
+    Publish();
+    EXPECT_THROW(Load(), std::runtime_error);
+    finish["attenuationColor"][1] = .6;
+    material["emissive_strength"] = 9;
+    Publish();
+    EXPECT_THROW(Load(), std::runtime_error);
+}
+
 TEST_F(StaticSceneTest, InlineCutoffMipBytesAndAuthoredMaterialSurviveDecoding) {
     namespace Fixture = Luminumbra::TestSupport::InlineTexture;
     for (const auto& sample : Fixture::kCutoffs) {

@@ -30,10 +30,12 @@ constexpr std::size_t kOutputLimit = 256 * 1024 * 1024;
 
 void Fields(const Json& value,
             std::initializer_list<std::string_view> names,
-            std::string_view optional = {}) {
-    const bool present = !optional.empty() && value.contains(optional);
-    Require(value.is_object() && value.size() == names.size() + (present ? 1u : 0u),
-            "Unsupported prefab fields");
+            std::initializer_list<std::string_view> optional = {}) {
+    std::size_t expected = names.size();
+    for (const auto name : optional)
+        if (value.contains(name))
+            ++expected;
+    Require(value.is_object() && value.size() == expected, "Unsupported prefab fields");
     for (const auto name : names)
         Require(value.contains(std::string(name)), "Missing prefab field");
 }
@@ -242,8 +244,13 @@ void Finish(const Json& value, const Json& material) {
         Vector(color, 3, 0, 1);
         Require(*std::max_element(color.begin(), color.end()) >= .05, "Empty sheen layer");
         Number(field("sheenRoughnessFactor"), .1, 1);
-    } else if (kind == "thin_translucent") {
+    } else if (kind == "thin_translucent" || kind == "subsurface") {
         Number(field("diffuseTransmissionFactor"), .05, .8);
+        if (kind == "subsurface") {
+            Number(field("thicknessFactor"), .001, .1);
+            Number(field("attenuationDistance"), .001, 1);
+            Vector(field("attenuationColor"), 3, .01, 1);
+        }
     } else if (kind == "brushed_metal") {
         Number(field("anisotropyStrength"), .1, 1);
         Number(field("anisotropyRotation"), -6.283186, 6.283186);
@@ -268,7 +275,7 @@ Material(const Json& value,
             "textures",
             "normal_scale",
             "occlusion_strength"},
-           "finish");
+           {"finish", "emissive_strength"});
     Vector(value.at("base_color"), 4, 0, 1);
     Vector(value.at("emissive"), 3, 0, 1);
     for (const auto key : {"metallic", "roughness", "alpha_cutoff", "occlusion_strength"})
@@ -281,6 +288,13 @@ Material(const Json& value,
         Finish(value.at("finish"), value);
     const auto& maps = value.at("textures");
     Require(maps.is_object() && maps.size() <= 5, "Invalid material texture map");
+    if (value.contains("emissive_strength")) {
+        const auto& factor = value.at("emissive");
+        Require(Number(value.at("emissive_strength"), 0, 8) == 0 ||
+                    maps.contains("emissiveTexture") ||
+                    *std::max_element(factor.begin(), factor.end()) > 0,
+                "Missing prefab emission source");
+    }
     auto material = std::make_shared<PrefabMaterial>();
     material->properties = value;
     Json common_coordinates;
