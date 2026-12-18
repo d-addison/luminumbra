@@ -492,6 +492,50 @@ TEST(GamepadDismiss, FreshTogglePressClosesTheCodexWhileItOwnsInput) {
     EXPECT_FALSE(PollWithCodexOpen(rig).dismiss_screen);
 }
 
+TEST(GamepadNavigation, HeldButtonsDoNotActivateNewMenusOrReopenGameplay) {
+    Rig rig;
+    rig.backend.Press(GamepadButton::A);
+    ASSERT_TRUE(Pressed(rig.Poll(), InputAction::Jump));
+    rig.Own({.in_world = true, .modal_menu = true});
+    EXPECT_TRUE(Quiet(rig.Poll()));
+    EXPECT_TRUE(rig.pad.NavigationPresses().none());
+    rig.backend.Release(GamepadButton::A);
+    rig.Poll();
+    rig.backend.Press(GamepadButton::B);
+    EXPECT_TRUE(Quiet(rig.Poll()));
+    EXPECT_TRUE(rig.pad.NavigationPresses().test(Idx(GamepadButton::B)));
+    rig.Own({.in_world = true, .console_open = true});
+    EXPECT_TRUE(Quiet(rig.Poll()));
+    EXPECT_TRUE(rig.pad.NavigationPresses().none());
+    rig.Own(InWorld());
+    EXPECT_TRUE(Quiet(rig.Poll()));
+    rig.backend.Release(GamepadButton::B);
+    rig.Poll();
+    rig.backend.Press(GamepadButton::B);
+    EXPECT_TRUE(Pressed(rig.Poll(), InputAction::Crouch));
+    EXPECT_TRUE(rig.pad.NavigationPresses().none());
+}
+
+TEST(GamepadDismiss, BackCannotDismissACoveredOrUnfocusedScreen) {
+    for (const auto flag : {&UiInputOwnership::console_open,
+                            &UiInputOwnership::binding_capture,
+                            &UiInputOwnership::interactive_panel,
+                            &UiInputOwnership::window_focused}) {
+        Rig rig;
+        auto covered = CodexOwnsInput();
+        covered.*flag = !(covered.*flag);
+        rig.Own(covered);
+        rig.backend.Press(GamepadButton::B);
+        EXPECT_FALSE(PollWithCodexOpen(rig).dismiss_screen);
+        rig.Own(CodexOwnsInput());
+        EXPECT_FALSE(PollWithCodexOpen(rig).dismiss_screen);
+        rig.backend.Release(GamepadButton::B);
+        PollWithCodexOpen(rig);
+        rig.backend.Press(GamepadButton::B);
+        EXPECT_TRUE(PollWithCodexOpen(rig).dismiss_screen);
+    }
+}
+
 TEST(GamepadDismiss, BackButtonAlsoClosesTheCodex) {
     Rig rig;
     rig.Own(CodexOwnsInput());
@@ -531,6 +575,20 @@ TEST(GamepadDismiss, FollowsTheCodexToggleBinding) {
     rig.backend.Press(GamepadButton::DpadDown);
     EXPECT_FALSE(PollWithCodexOpen(rig).dismiss_screen);
     rig.backend.Release(GamepadButton::DpadDown);
+    PollWithCodexOpen(rig);
+    rig.backend.Press(GamepadButton::Y);
+    EXPECT_TRUE(PollWithCodexOpen(rig).dismiss_screen);
+}
+
+TEST(GamepadDismiss, ReboundChordRequiresItsModifierAndAFreshButton) {
+    Rig rig;
+    rig.pad.Bindings().Bind(InputAction::ToggleCodex, GamepadButton::Y, GamepadButton::LeftBumper);
+    rig.Own(CodexOwnsInput());
+    rig.backend.Press(GamepadButton::Y);
+    EXPECT_FALSE(PollWithCodexOpen(rig).dismiss_screen);
+    rig.backend.Press(GamepadButton::LeftBumper);
+    EXPECT_FALSE(PollWithCodexOpen(rig).dismiss_screen);
+    rig.backend.Release(GamepadButton::Y);
     PollWithCodexOpen(rig);
     rig.backend.Press(GamepadButton::Y);
     EXPECT_TRUE(PollWithCodexOpen(rig).dismiss_screen);

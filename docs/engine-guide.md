@@ -862,6 +862,21 @@ Avatar state contributes to the `entities` sub-hash. Opt-in creature and plant
 rosters exercise simulation and persistence through separate ecology and plant
 sub-hashes in the composite world hash.
 
+### Smoke budget profiles {#smoke-budget-profiles}
+
+`--sim-budget-profile <path>` enables paired smoke and telemetry. Supply a
+`luminumbra.sim_budget_profile.v1` JSON object of at most 64 KiB. The optional
+`stages` and `residency` maps take unsigned integer caps, including zero.
+The former accepts timed stage names and work counter names such as
+`active_region_due`, `streaming_generation` and `streaming_meshing`. The latter
+can measure `streamed_sdf`, `streamed_heightmap` and `streamed_mesh`. Omit
+`region_scheduler` to retain the configured scheduling defaults.
+
+The CLI refuses malformed or unreadable profiles before boot with exit 2.
+An exceeded cap, missing observation or replay mismatch fails smoke with
+exit 1. Inspect `sim_budget.enforcement.violations` and `unevaluated` separately.
+An unknown counter name remains unevaluated even if no observed limit failed.
+
 ## Data and configuration
 
 Runtime inputs have explicit homes:

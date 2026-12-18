@@ -37,7 +37,9 @@ bool Valid(const RoleVolume& volume) {
                c.half_mm.x <= kSweepBoxRangeMm && c.half_mm.y <= kSweepBoxRangeMm &&
                c.half_mm.z <= kSweepBoxRangeMm;
     if (c.kind == CandidateKind::BodyShape)
-        return c.radius > 0 && c.radius <= kSweepLocalRangeMm;
+        return c.half_mm != Vec3i{}
+                   ? c.radius == 0 && c.p == c.q && ValidSweepBox(c.half_mm, c.orientation)
+                   : c.radius > 0 && c.radius <= kSweepLocalRangeMm;
     return c.kind == CandidateKind::Triangle && volume.layer == ContactLayer::World &&
            Cross(c.p, c.q) != Vec3i{};
 }
@@ -274,8 +276,12 @@ SweepFault SweepRoles(const ReleasePath& path,
         return SweepFault::ShapeBudget;
     for (std::size_t i = 0; i < path.item.count; ++i) {
         const auto& shape = path.item.shapes[i];
-        if (shape.index != i || !Local(shape.a) || !Local(shape.b) || shape.radius <= 0 ||
-            shape.radius > kSweepLocalRangeMm / 4 || path.labels[i] > ItemRegion::Tip)
+        const bool valid = shape.box() ? shape.radius == 0 && shape.a == shape.b &&
+                                             ValidSweepBox(shape.half_mm, shape.orientation) &&
+                                             Local(ShapeExtent(shape))
+                                       : shape.radius > 0 && shape.radius <= kSweepLocalRangeMm / 4;
+        if (shape.index != i || !Local(shape.a) || !Local(shape.b) || !valid ||
+            path.labels[i] > ItemRegion::Tip)
             return SweepFault::BadShape;
     }
     Sweep sweep{path, held, budget, {}, {}, {}};
