@@ -1,0 +1,1 @@
+{"schema": 1, "full_tree_inputs": "aea600a5374848c4daf2d669af90bf952a71bd08592e1783772156b92ea5a02f", "reason": "The meshopt bundle lane adds a vendored decoder and changes CMake inputs, which select all 1066 compiler-unit pairs. The changed sources are covered by the per-file ratchet and the strict clang-tidy jobs in CI."}
