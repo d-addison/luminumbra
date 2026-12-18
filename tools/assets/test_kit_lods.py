@@ -82,6 +82,13 @@ def identity(path):
 
 
 class KitLods(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        # Plain unittest discovery over tools/assets imports this module without
+        # --processor; the WorldContentKitLodGeneration CTest always passes it.
+        if PROCESSOR is None:
+            raise unittest.SkipTest("needs --processor (run by the WorldContentKitLodGeneration CTest)")
+
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
