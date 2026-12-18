@@ -84,6 +84,7 @@ def validate(packet, *, full_route=False, measurement=False):
     frames = rows(packet["frames"], MAX_FRAMES)
     require(len(frames) == 4 * (1 + (distance + stride - 1) // stride), "truncated route")
     previous = {}
+    previous_masks = {}
     reduced_since = {}
     pressure_run = 0
     activations = freezes = stable = completed = 0
@@ -150,17 +151,20 @@ def validate(packet, *, full_route=False, measurement=False):
         for owner_key, owner in owners.items():
             if owner["completed_work"] and owner_key not in due:
                 require(boundary_work(owner_key, owners, tick), "work outside scheduled authority")
-        mask_keys = []
+        masks = {}
         cells = dict.fromkeys(owners, 0)
         require(type(frame["masks"]) is list and len(frame["masks"]) <= 1024, "invalid mask count")
         for mask in frame["masks"]:
             keys(mask, "key words")
             page_x, page_z = key(mask["key"], -(2**31), 2**31 - 1)
-            mask_keys.append((page_x, page_z))
+            page = (page_x, page_z)
+            require(page not in masks, "duplicate mask")
             words = mask["words"]
             require(type(words) is list and len(words) == 4 and all(uint(word) for word in words),
                     "invalid mask")
             require(any(words), "empty mask")
+            masks[page] = words
+            prior_words = previous_masks.get(page)
             # FieldPageState::CellSlotOf / RegionAxisOfCell: 16x16 pages,
             # row-major bits, 24 m cells owned by their centres in 512 m regions.
             # At most 1024 * 256 bit visits per frame; no world scan.
@@ -174,12 +178,18 @@ def validate(packet, *, full_route=False, measurement=False):
                     owner_key = ((cell_x * 24000 + 12000) // 512000,
                                  (cell_z * 24000 + 12000) // 512000)
                     require(owner_key in owners, "mask owner outside roster")
+                    # Equal frozen counts above plus membership of each current bit
+                    # proves equality without pinning other owners on a shared page.
+                    if owners[owner_key]["state"] == 2:
+                        require(prior_words is not None and prior_words[word_index] & (1 << bit),
+                                "frozen mask changed")
                     cells[owner_key] += 1
                     word &= word - 1
-        require(mask_keys == sorted(set(mask_keys)) and
+        require(list(masks) == sorted(masks) and
                 all(cells[owner_key] == owner["cells"] for owner_key, owner in owners.items()),
                 "mask/owner cell mismatch")
         previous = owners
+        previous_masks = masks
     require(activations > 0 and completed > 0, "zero activation or completed work")
     require(not pressure or (freezes > 0 and stable > 0), "zero freeze or repeated frozen observation")
     reopened = packet["reopen"]
