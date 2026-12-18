@@ -26,6 +26,12 @@ Diligent::TEXTURE_FORMAT TextureFormat(const StaticTexture& texture) {
             return TEX_FORMAT_BC5_UNORM;
         case StaticStorage::Bc7:
             return srgb ? TEX_FORMAT_BC7_UNORM_SRGB : TEX_FORMAT_BC7_UNORM;
+        case StaticStorage::Bc4:
+            return TEX_FORMAT_BC4_UNORM;
+        case StaticStorage::Bc6h:
+            return TEX_FORMAT_BC6H_UF16;
+        case StaticStorage::Rgba16f:
+            return TEX_FORMAT_RGBA16_FLOAT;
         case StaticStorage::Rgba8:
             return srgb ? TEX_FORMAT_RGBA8_UNORM_SRGB : TEX_FORMAT_RGBA8_UNORM;
     }
@@ -52,8 +58,9 @@ KitResource UploadKitTexture(Diligent::IRenderDevice& device, const StaticTextur
     desc.BindFlags = BIND_SHADER_RESOURCE;
     std::vector<TextureSubResData> levels;
     for (const auto& mip : texture.mips) {
-        const auto rows =
-            texture.storage == StaticStorage::Rgba8 ? mip.height : (mip.height + 3) / 4;
+        const bool texels =
+            texture.storage == StaticStorage::Rgba8 || texture.storage == StaticStorage::Rgba16f;
+        const auto rows = texels ? mip.height : (mip.height + 3) / 4;
         levels.emplace_back(mip.rgba8.data(), mip.rgba8.size() / rows, mip.rgba8.size());
     }
     const TextureData data(levels.data(), desc.MipLevels);
@@ -74,10 +81,12 @@ void LoadKitMaterial(Diligent::IRenderDevice& device,
         return info.Supported && (info.BindFlags & BIND_SHADER_RESOURCE) != 0 &&
                (info.Dimensions & RESOURCE_DIMENSION_SUPPORT_TEX_2D) != 0;
     };
-    const Kit::TextureSupport support{sampled(TEX_FORMAT_BC1_UNORM_SRGB),
-                                      sampled(TEX_FORMAT_BC5_UNORM),
-                                      sampled(TEX_FORMAT_BC7_UNORM) &&
-                                          sampled(TEX_FORMAT_BC7_UNORM_SRGB)};
+    const Kit::TextureSupport support{.bc1 = sampled(TEX_FORMAT_BC1_UNORM_SRGB),
+                                      .bc5 = sampled(TEX_FORMAT_BC5_UNORM),
+                                      .bc7 = sampled(TEX_FORMAT_BC7_UNORM) &&
+                                             sampled(TEX_FORMAT_BC7_UNORM_SRGB),
+                                      .bc4 = sampled(TEX_FORMAT_BC4_UNORM),
+                                      .bc6h = sampled(TEX_FORMAT_BC6H_UF16)};
     StaticMaterial material;
     material.identity = mesh;
     Kit::LoadTextures(material, mesh, 0, support);
@@ -85,7 +94,8 @@ void LoadKitMaterial(Diligent::IRenderDevice& device,
     for (const auto& slot : material.textures) {
         if (slot.texture && !resources.contains(slot.texture.get())) {
             resources.emplace(slot.texture.get(), UploadKitTexture(device, *slot.texture));
-            if (slot.texture->storage != StaticStorage::Rgba8)
+            if (slot.texture->storage != StaticStorage::Rgba8 &&
+                slot.texture->storage != StaticStorage::Rgba16f)
                 ++result.compressed_kit_textures;
         }
     }
