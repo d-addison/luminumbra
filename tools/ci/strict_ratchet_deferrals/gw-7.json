@@ -1,0 +1,1 @@
+{"schema": 1, "selection": "5d9214cfe28b6bd5b3ec6c0b6faf8f585dbc63739a3d32f0ee611a308ea10e37", "reason": "The landmark lighting change adds a client header and a new rendering test target, so the selection fans out to 326 compiler-unit pairs. The pairs checked in the fast lane passed strict checks. The required GCC, clang and ASan builds compile every unit."}
