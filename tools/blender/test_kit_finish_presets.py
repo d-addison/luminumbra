@@ -71,8 +71,7 @@ class FakeBpy:
 
 class KitFinishPresets(unittest.TestCase):
     def setUp(self):
-        self.table = json.loads(kit_finish.TABLE_PATH.read_bytes()) if hasattr(kit_finish, "TABLE_PATH") \
-            else kit_finish.TABLE
+        self.table = kit_finish.TABLE
         self.document = json.loads(presets.PRESETS_PATH.read_bytes())
 
     def test_committed_library_matches_the_table(self):

@@ -220,10 +220,6 @@ std::string StaticRenderer::ModulePath() {
 #endif
 }
 StaticFrame StaticRenderer::Render(const RenderView& view,
-                                   const std::shared_ptr<const StaticDrawSnapshot>& scene) {
-    return Render(view, scene, StaticRenderOptions{});
-}
-StaticFrame StaticRenderer::Render(const RenderView& view,
                                    const std::shared_ptr<const StaticDrawSnapshot>& scene,
                                    const StaticRenderOptions& options) {
     auto& impl = *m_impl;
@@ -325,5 +321,9 @@ StaticFrame StaticRenderer::Render(const RenderView& view,
             .count();
     ++impl.sequence;
     return frame;
+}
+StaticFrame StaticRenderer::Render(const RenderView& view,
+                                   const std::shared_ptr<const StaticDrawSnapshot>& scene) {
+    return Render(view, scene, StaticRenderOptions{});
 }
 } // namespace Luminumbra::Rendering

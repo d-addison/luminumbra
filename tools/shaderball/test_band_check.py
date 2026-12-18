@@ -102,7 +102,7 @@ def build(root, presets, rigs, table, mutate=None, fixture_ok=False):
     add("marker.emissive", "matte_dielectric", "ball", "emissive", matte, emissive=True)
     if mutate:
         mutate(manifest, root)
-    (root / "manifest.json").write_text(json.dumps(manifest))
+    (root / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
     return manifest
 
 
