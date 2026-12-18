@@ -2,6 +2,7 @@
 
 #include "DistantContentLimits.h"
 #include "core/CaptureContentPaths.h"
+#include "core/JsonCompare.h"
 #include "foliage/SpeciesId.h"
 #include "persistence/SavedInputLimits.h"
 #include "persistence/WorldPersistenceRoundtrip.h"
@@ -22,6 +23,7 @@ namespace fs = std::filesystem;
 namespace World = Luminumbra::World;
 namespace Persistence = Luminumbra::Persistence;
 using Json = nlohmann::json;
+using Luminumbra::Core::JsonEquals;
 using Snapshot = World::WorldgenDependencySnapshot;
 constexpr std::string_view kTag = ":distant-v1:";
 constexpr std::size_t kDigest = 16;
@@ -234,7 +236,7 @@ DistantPolicy DistantPolicy::Resolve(const Json* document, const Snapshot& inven
     candidate.m_limits = {kMaxCreatures, kMaxCreatures, kMaxCreatures};
     if (document) {
         Keys(*document, {"schema", "creature_species", "population", "plant_species"});
-        Require(document->at("schema") == kSchema, "Unknown distant policy schema");
+        Require(JsonEquals(document->at("schema"), kSchema), "Unknown distant policy schema");
         const auto& rows = document->at("creature_species");
         Require(rows.is_object() && rows.size() <= kMaxSpecies, "Invalid creature policy table");
         for (const auto& item : rows.items()) {

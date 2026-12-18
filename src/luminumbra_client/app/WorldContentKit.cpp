@@ -1,6 +1,7 @@
 #include "WorldContentKit.h"
 
 #include "luminumbra_common/authoring/PrefabDigest.h"
+#include "luminumbra_common/core/JsonCompare.h"
 
 #include <algorithm>
 #include <cmath>
@@ -14,6 +15,7 @@
 namespace Luminumbra::Client::App {
 namespace {
 using Json = nlohmann::json;
+using Luminumbra::Core::JsonEquals;
 using Names = std::set<std::string>;
 using Authoring::Detail::Sha256;
 
@@ -418,8 +420,8 @@ void LoadParts(WorldContentKit& kit,
                const KitGlbs& glbs,
                const KitLoadOptions& options) {
     // Version 2 only adds the prop kind and the optional bundle record. Version 1 stays closed.
-    const bool v2 =
-        manifest.is_object() && manifest.contains("schema") && manifest.at("schema") == kSchemaV2;
+    const bool v2 = manifest.is_object() && manifest.contains("schema") &&
+                    JsonEquals(manifest.at("schema"), kSchemaV2);
     if (v2)
         FieldsOptional(
             manifest,
@@ -428,7 +430,7 @@ void LoadParts(WorldContentKit& kit,
     else
         Fields(manifest,
                {"schema", "kit_id", "material_version", "acoustic_version", "glbs", "parts"});
-    Require(v2 || manifest.at("schema") == kSchemaV1, "unsupported kit schema");
+    Require(v2 || JsonEquals(manifest.at("schema"), kSchemaV1), "unsupported kit schema");
     kit.schemaVersion = v2 ? 2 : 1;
     kit.kitId = Id(manifest, "kit_id");
     CheckVersions(manifest);
@@ -601,7 +603,8 @@ WorldContentKit LoadAssetKit(std::string_view manifest,
                              const KitLoadOptions& options) try {
     WorldContentKit kit;
     const auto assets = Parse(manifest);
-    Require(assets.is_object() && assets.contains("schema") && assets.at("schema") == kSchemaV2,
+    Require(assets.is_object() && assets.contains("schema") &&
+                JsonEquals(assets.at("schema"), kSchemaV2),
             "asset kit entry point needs the v2 schema");
     LoadParts(kit, assets, glbs, options);
     const auto digest = AssetKitDigest(manifest);
