@@ -11,6 +11,7 @@
 
 #include <bit>
 #include <fstream>
+#include <span>
 
 namespace {
 using namespace Luminumbra::Authoring;
@@ -248,6 +249,56 @@ TEST_F(StaticSceneTest, InlineCutoffMipBytesAndAuthoredMaterialSurviveDecoding) 
         EXPECT_EQ(draw.material, snapshot->draws[1].material);
     }
 }
+TEST_F(StaticSceneTest, PinnedRefractiveGlassDecodesAndRefusesCorruptOptics) {
+    auto& material = descriptor["materials"]["mat.copper"];
+    material["alpha_mode"] = "BLEND";
+    material["double_sided"] = false;
+    material["metallic"] = 0;
+    material["glass"] = {{"schema", "luminumbra.glass.v1"},
+                         {"ior", 1.7},
+                         {"thickness", .4},
+                         {"transmission", .8},
+                         {"attenuation_color", {.1, .4, 1}},
+                         {"attenuation_distance", .5}};
+    auto& maps = material["textures"];
+    maps["thicknessTexture"] = maps.at("baseColorTexture");
+    maps["thicknessTexture"]["encoding"] = "linear";
+    maps["transmissionTexture"] = maps.at("thicknessTexture");
+    Publish();
+    StaticScene scene;
+    scene.Replace("instance.glass",
+                  StaticPrefab::Load(project.string(), kGeneration, digest),
+                  kStaticIdentity,
+                  0);
+    const auto snapshot = scene.Snapshot();
+    ASSERT_EQ(snapshot->draws.size(), 2u);
+    const auto& decoded = *snapshot->draws.front().material;
+    EXPECT_EQ(decoded.alpha_mode, StaticAlphaMode::Blend);
+    if (!decoded.glass.has_value())
+        FAIL() << "Missing pinned optics";
+    EXPECT_DOUBLE_EQ(decoded.glass->ior, 1.7);
+    EXPECT_DOUBLE_EQ(decoded.glass->thickness, .4);
+    EXPECT_DOUBLE_EQ(decoded.glass->transmission, .8);
+    EXPECT_DOUBLE_EQ(decoded.glass->attenuation_distance, .5);
+    EXPECT_EQ(decoded.glass->attenuation_color, (std::array<double, 3>{.1, .4, 1}));
+    const auto& thickness = decoded.textures[static_cast<size_t>(StaticTextureRole::Thickness)];
+    ASSERT_TRUE(thickness.texture);
+    EXPECT_EQ(thickness.texture->encoding, StaticEncoding::Linear);
+    EXPECT_NE(thickness.texture, decoded.textures[0].texture);
+    EXPECT_EQ(thickness.source_uv_set, 1u);
+    const auto& transmission =
+        decoded.textures[static_cast<size_t>(StaticTextureRole::Transmission)];
+    EXPECT_EQ(transmission.texture, thickness.texture);
+    EXPECT_EQ(transmission.source_uv_set, 1u);
+    material["glass"]["ior"] = .9;
+    Publish();
+    EXPECT_THROW(Load(), std::runtime_error);
+    material["glass"]["ior"] = 1.5;
+    maps["thicknessTexture"]["encoding"] = "srgb";
+    Publish();
+    EXPECT_THROW(Load(), std::runtime_error);
+}
+
 TEST_F(StaticSceneTest, TransformBatchPreservesGeometryAndImmutableOldSnapshot) {
     auto asset = StaticPrefab::Load(project.string(), kGeneration, digest);
     StaticScene scene;
@@ -399,7 +450,11 @@ TEST_F(StaticSceneTest, TextureRolesKeepDistinctEncodingAndAllAuthoredMips) {
     StaticScene scene;
     scene.Replace("instance.one", asset, kStaticIdentity, 0);
     const auto& maps = scene.Snapshot()->draws[0].material->textures;
-    for (const auto& map : maps) {
+    // This masked material authors every core role and no glass-only maps.
+    EXPECT_FALSE(maps[static_cast<size_t>(StaticTextureRole::Thickness)].texture);
+    EXPECT_FALSE(maps[static_cast<size_t>(StaticTextureRole::Transmission)].texture);
+    for (const auto& map :
+         std::span(maps).first(static_cast<size_t>(StaticTextureRole::Thickness))) {
         ASSERT_TRUE(map.texture);
         ASSERT_EQ(map.texture->mips.size(), 2u);
         EXPECT_EQ(map.texture->mips[1].rgba8, (std::vector<std::uint8_t>{16, 17, 18, 19}));

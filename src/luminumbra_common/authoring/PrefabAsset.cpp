@@ -30,9 +30,10 @@ constexpr std::size_t kOutputLimit = 256 * 1024 * 1024;
 
 void Fields(const Json& value,
             std::initializer_list<std::string_view> names,
-            std::string_view optional = {}) {
-    const bool extra = !optional.empty() && value.contains(optional);
-    Require(value.is_object() && value.size() == names.size() + (extra ? 1u : 0u),
+            std::initializer_list<std::string_view> optional = {}) {
+    const auto extra =
+        std::ranges::count_if(optional, [&](auto key) { return value.contains(key); });
+    Require(value.is_object() && value.size() == names.size() + static_cast<std::size_t>(extra),
             "Unsupported prefab fields");
     for (const auto name : names)
         Require(value.contains(std::string(name)), "Missing prefab field");
@@ -208,6 +209,27 @@ void Enumerator(const Json& value, std::initializer_list<int> supported) {
             "Unsupported sampler enumerant");
 }
 
+void Glass(const Json& value) {
+    const auto& glass = value.at("glass");
+    Fields(glass,
+           {"schema",
+            "transmission",
+            "ior",
+            "thickness",
+            "attenuation_distance",
+            "attenuation_color"});
+    Require(glass.at("schema") == "luminumbra.glass.v1" && value.at("alpha_mode") == "BLEND" &&
+                value.at("double_sided") == false && value.at("metallic") == 0 &&
+                value.at("base_color").at(3) > 0,
+            "Invalid glass material");
+    Require(Number(glass.at("transmission"), 0, 1) > 0, "Missing glass transmission");
+    Number(glass.at("ior"), 1, 2.5);
+    Number(glass.at("thickness"), 0, 2);
+    const auto distance = Number(glass.at("attenuation_distance"), 0, 1000);
+    Require(distance == 0 || distance >= .001, "Invalid glass attenuation distance");
+    Vector(glass.at("attenuation_color"), 3, 0, 1);
+}
+
 std::shared_ptr<const PrefabMaterial>
 Material(const Json& value,
          const std::map<std::string, std::shared_ptr<const PrefabTexture>>& textures,
@@ -223,7 +245,7 @@ Material(const Json& value,
             "textures",
             "normal_scale",
             "occlusion_strength"},
-           "emission");
+           {"emission", "glass"});
     Vector(value.at("base_color"), 4, 0, 1);
     Vector(value.at("emissive"), 3, 0, 1);
     for (const auto key : {"metallic", "roughness", "alpha_cutoff", "occlusion_strength"})
@@ -233,7 +255,9 @@ Material(const Json& value,
     const auto mode = value.at("alpha_mode").get<std::string>();
     Require(mode == "OPAQUE" || mode == "MASK" || mode == "BLEND", "Unsupported alpha mode");
     const auto& maps = value.at("textures");
-    Require(maps.is_object() && maps.size() <= 5, "Invalid material texture map");
+    if (value.contains("glass"))
+        Glass(value);
+    Require(maps.is_object() && maps.size() <= 7, "Invalid material texture map");
     if (value.contains("emission")) {
         const auto& emission = value.at("emission");
         Fields(emission, {"schema", "intensity"});
@@ -250,7 +274,9 @@ Material(const Json& value,
     for (const auto& [role, map] : maps.items()) {
         const bool srgb = role == "baseColorTexture" || role == "emissiveTexture";
         Require(srgb || role == "metallicRoughnessTexture" || role == "normalTexture" ||
-                    role == "occlusionTexture",
+                    role == "occlusionTexture" ||
+                    (value.contains("glass") &&
+                     (role == "thicknessTexture" || role == "transmissionTexture")),
                 "Unsupported material texture role");
         Fields(map, {"file", "encoding", "sampler", "coordinates"});
         Require(map.at("encoding") == (srgb ? "srgb" : "linear"), "Invalid texture encoding");
