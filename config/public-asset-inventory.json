@@ -120,10 +120,10 @@
       "source": "Luminumbra first-party runtime data"
     },
     {
-      "bytes": 5498,
+      "bytes": 6983,
       "license": "MIT",
       "path": "data/common/foliage/scatter_set.json",
-      "sha256": "6f7a6ad2339f7193cbdb1db32f71f684a33c88f97d20bba6a3dfe6f9e9a13980",
+      "sha256": "1e758e227d7a5d6f0a2ffa087d14132f490df9b6540aaab83255d4cabe28f5f1",
       "source": "Luminumbra first-party runtime data"
     },
     {

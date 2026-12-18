@@ -22,6 +22,23 @@ def identity(path):
     return {"size": path.stat().st_size, "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
 
 
+class AtlasCoverTest(unittest.TestCase):
+    def test_each_scatter_part_has_two_distinct_rooted_shapes(self):
+        common = parts.ROOT / "data/common"
+        scatter = json.loads((common / "atlas_content.json").read_text(encoding="utf-8"))["scatter"]
+        profiles = json.loads((common / "foliage/scatter_set.json").read_text(encoding="utf-8"))["cover"]["profiles"]
+        self.assertEqual(len(scatter), 9)
+        self.assertEqual({key: value["part"] for key, value in profiles.items()}, scatter)
+        for key, profile in profiles.items():
+            with self.subTest(key=key):
+                cards = profile["variants"]
+                self.assertGreaterEqual(len({(c["half_width"], c["height"]) for c in cards}), 2)
+                for card in cards:
+                    root, tip = card["wind"]
+                    self.assertEqual(root, 0)
+                    self.assertTrue(0 <= tip <= 1)
+
+
 class PartsLibraryTest(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
