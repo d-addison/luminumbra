@@ -296,10 +296,44 @@ def sha256_hex(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def check_library_parts(parts, glbs, library):
+    """Join each library slot to the owning prop, once per LOD, after inventory checks."""
+    cache = {}
+    for part in parts:
+        for lod in part["lods"]:
+            name = lod["glb"]
+            if name not in cache:
+                data = glbs[name]
+                cache[name] = []
+                # Keep the byte-only inventory API for legacy opaque test members.
+                if not data.startswith(b"glTF"):
+                    continue
+                import matlib
+                from validate_glb import Validator, parse_glb_bytes
+                doc, binary = parse_glb_bytes(data)
+                rows = doc.get("materials", [])
+                if not matlib.references(rows):
+                    continue
+                validator = Validator(Path(name), doc, binary, "kit", library)
+                validator.validate()
+                if validator.findings:
+                    raise KitError(f"{name}: {validator.findings[0]['rule_id']}")
+                cache[name] = rows
+            if part["kind"] == "prop":
+                prop = part["prop"]
+                for row in cache[name]:
+                    require(not prop.get("morph"), "matlib.profile")
+                    ref = row["extras"][matlib.KEY]
+                    target = prop.get("material_slots", {}).get(row["name"], prop["material_id"])
+                    require(library[1][ref["id"]]["physical_material_id"] == target,
+                            f"matlib.physical {name} {row['name']}")
+
+
 def load_manifest(
     manifest: Any,
     glbs: dict[str, bytes] | None = None,
     materials: set[str] | None = None,
+    library=None,
 ) -> dict[str, Any]:
     """Validate a parsed manifest. Returns a summary used by the bundle merge.
 
@@ -383,6 +417,8 @@ def load_manifest(
     for name in sorted(fracture_files):
         require(name not in lod_files, f"fracture GLB is also a LOD {name}")
     require(len(used) == len(files), "unused GLB")
+    if glbs is not None:
+        check_library_parts(parts, glbs, library)
     return {"schema": 2 if v2 else 1, "kit_id": kit_id, "bundle": bundle,
             "glbs": dict(files), "parts": summary_parts}
 
@@ -438,20 +474,27 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("manifests", nargs="+", type=Path)
     parser.add_argument("--glb-dir", type=Path, help="directory holding the kit GLBs, checked against the digests")
     parser.add_argument("--materials", type=Path, help="physical_materials.json; required for prop parts")
+    parser.add_argument("--matlib", nargs=2, metavar=("DIR", "SHA256"))
     parser.add_argument("--merge", action="store_true", help="treat the manifests as every bundle of one split kit")
     args = parser.parse_args(argv)
     try:
         materials = material_ids(args.materials) if args.materials else None
+        library = None
+        if args.matlib:
+            import matlib
+            require(args.glb_dir and args.materials, "--matlib needs --glb-dir and --materials")
+            directory, pin = args.matlib
+            library = pin, matlib.load(directory, pin, args.materials)[1]
         summaries = []
         for path in args.manifests:
             manifest = read_manifest(path)
             glbs = read_glbs(manifest, args.glb_dir) if args.glb_dir else None
-            summaries.append(load_manifest(manifest, glbs, materials))
+            summaries.append(load_manifest(manifest, glbs, materials, library))
         if args.merge:
             merge_bundles(summaries)
         elif len(summaries) != 1:
             raise KitError("pass --merge to validate several bundles together")
-    except (KitError, physical_materials.RegistryError, OSError) as error:
+    except (ValueError, OSError, RecursionError) as error:
         print(f"asset kit: {error}", file=sys.stderr)
         return 1
     print("valid")
