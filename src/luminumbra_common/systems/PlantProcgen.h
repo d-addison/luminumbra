@@ -144,7 +144,7 @@ struct PlantBranch {
     int depth;
 };
 struct PlantLeaf {
-    glm::vec3 pos;    // attach point (a terminal twig tip)
+    glm::vec3 pos;    // attach point on a terminal twig
     glm::vec3 normal; // facing direction (toward the sun under phototropism)
 };
 struct PlantStructure {
@@ -152,22 +152,20 @@ struct PlantStructure {
     std::vector<PlantLeaf> leaves;
 };
 
-inline constexpr float kTwigRadius =
-    0.018f; // terminal-twig base radius (pipe-model leaf unit) -> thicker trunks
-
-// Post-order recursion: returns this branch's pipe-model radius. Da Vinci / Borchert-Honda
-// pipe model — a parent's cross-section area equals the sum of its children's
-// (r_parent = sqrt(Sum r_child^2)) -> a naturally thick trunk tapering to thin twigs.
-inline float GrowPlant(const glm::vec3& base,
-                       const glm::vec3& dir,
-                       float len,
-                       int depth,
-                       const ProcgenParams& p,
-                       const PlantEnvDir& env,
-                       PlantStructure& s) {
+// Split the trunk's cross-section equally between children (pipe model).
+// A fixed terminal radius made the trunk grow as sqrt(twig count), even
+// for short genomes. With equal splits each child's radius is r/sqrt(n).
+inline void GrowPlant(const glm::vec3& base,
+                      const glm::vec3& dir,
+                      float len,
+                      float radius,
+                      int depth,
+                      const ProcgenParams& p,
+                      const PlantEnvDir& env,
+                      PlantStructure& s) {
     const glm::vec3 tip = base + dir * len;
     if (depth >= p.max_depth) {
-        s.branches.push_back({base, tip, kTwigRadius, depth});
+        s.branches.push_back({base, tip, radius, depth});
         // A deterministic CLUSTER of leaves per twig -> a fuller canopy. The cards fan
         // WIDELY around the twig (outward) with only a mild sun bias, so the canopy is
         // visible + leafy from ANY camera angle (cards all facing the sun read edge-on /
@@ -177,28 +175,25 @@ inline float GrowPlant(const glm::vec3& base,
         constexpr int kLeavesPerTwig = 5;
         constexpr float kGoldenAngle = 2.39996323f;
         for (int li = 0; li < kLeavesPerTwig; ++li) {
-            const glm::vec3 n =
-                RotateBranch(base_n, 1.0f, kGoldenAngle * static_cast<float>(li + 1)); // wide fan
-            const glm::vec3 along =
-                NormDet(dir) * (len * 0.16f * static_cast<float>(li)); // staggered up the twig
-            s.leaves.push_back({tip + along, n});
+            const glm::vec3 n = RotateBranch(base_n,
+                                             0.65f + 0.10f * static_cast<float>(li),
+                                             kGoldenAngle * static_cast<float>(li + 1));
+            const glm::vec3 along = dir * (len * 0.14f * static_cast<float>(li));
+            s.leaves.push_back({tip - along, n}); // anchored on the twig
         }
-        return kTwigRadius;
+        return;
     }
     constexpr float kGoldenAngle = 2.39996323f;
-    float sum_r2 = 0.0f;
+    const float childRadius = radius / dm::Sqrt(static_cast<float>(p.child_count));
     for (int i = 0; i < p.child_count; ++i) {
         const float az =
             kGoldenAngle * static_cast<float>(i + 1) + static_cast<float>(depth) * 0.7f;
         glm::vec3 cdir = RotateBranch(dir, p.branch_tilt, az);
         if (p.photo > 0.0f)
             cdir = NormDet(cdir * (1.0f - p.photo) + env.sun_dir * p.photo);
-        const float rc = GrowPlant(tip, cdir, len * p.length_ratio, depth + 1, p, env, s);
-        sum_r2 += rc * rc;
+        GrowPlant(tip, cdir, len * p.length_ratio, childRadius, depth + 1, p, env, s);
     }
-    const float r = dm::Sqrt(sum_r2); // pipe model
-    s.branches.push_back({base, tip, r, depth});
-    return r;
+    s.branches.push_back({base, tip, radius, depth});
 }
 
 // PURE: identical (genome, stage, env) -> identical structure on any platform.
@@ -212,7 +207,10 @@ inline PlantStructure GeneratePlant(const Comp::PlantGenomeComponent& genome,
     const glm::vec3 trunk_dir =
         (p.photo > 0.0f) ? NormDet(up * (1.0f - p.photo * 0.5f) + env.sun_dir * (p.photo * 0.5f))
                          : up;
-    GrowPlant(glm::vec3(0.0f), trunk_dir, p.trunk_len, 0, p, env, s);
+    // Radius grows from 1.8% to 5.3% of the leader length. Even the
+    // shortest two-way children (length ratio 0.62) stay below 11%.
+    const float radius = p.trunk_len * (0.018f + 0.007f * static_cast<float>(p.max_depth));
+    GrowPlant(glm::vec3(0.0f), trunk_dir, p.trunk_len, radius, 0, p, env, s);
     return s;
 }
 
@@ -238,7 +236,8 @@ inline ProcMesh TessellatePlant(const PlantStructure& s, int radial = 6, float l
 
     for (const PlantBranch& br : s.branches) {
         const glm::vec3 axis = br.b - br.a;
-        if (axis.x * axis.x + axis.y * axis.y + axis.z * axis.z <= 0.0f)
+        const float lengthSquared = axis.x * axis.x + axis.y * axis.y + axis.z * axis.z;
+        if (lengthSquared <= 0.0f)
             continue;
         const glm::vec3 dir = NormDet(axis);
         const glm::vec3 ref = (dir.y > 0.99f || dir.y < -0.99f) ? glm::vec3(1.0f, 0.0f, 0.0f)
@@ -246,22 +245,25 @@ inline ProcMesh TessellatePlant(const PlantStructure& s, int radial = 6, float l
         const glm::vec3 u = NormDet(CrossDet(dir, ref));
         const glm::vec3 v = CrossDet(dir, u);
         const std::uint32_t base = static_cast<std::uint32_t>(m.vertices.size());
-        for (int k = 0; k < radial; ++k) {
-            const float ang = dm::kTwoPi * static_cast<float>(k) / static_cast<float>(radial);
-            const glm::vec3 off = dm::Cos(ang) * u + dm::Sin(ang) * v; // unit ring offset = normal
+        const float tipRadius = br.radius * 0.72f;
+        const float slope = (br.radius - tipRadius) / dm::Sqrt(lengthSquared);
+        // Duplicate the seam so the final facet samples the last strip of bark.
+        for (int k = 0; k <= radial; ++k) {
             const float uvx = static_cast<float>(k) / static_cast<float>(radial);
-            m.vertices.push_back({br.a + off * br.radius, off, glm::vec2(uvx, 0.0f)});
-            m.vertices.push_back({br.b + off * br.radius, off, glm::vec2(uvx, 1.0f)});
+            const float ang = k == radial ? 0.0f : dm::kTwoPi * uvx;
+            const glm::vec3 off = dm::Cos(ang) * u + dm::Sin(ang) * v;
+            const glm::vec3 normal = NormDet(off + dir * slope);
+            m.vertices.push_back({br.a + off * br.radius, normal, glm::vec2(uvx, 0.0f)});
+            m.vertices.push_back({br.b + off * tipRadius, normal, glm::vec2(uvx, 1.0f)});
         }
         for (int k = 0; k < radial; ++k) {
-            const int k1 = (k + 1) % radial;
+            const int k1 = k + 1;
             const std::uint32_t a0 = base + 2u * static_cast<std::uint32_t>(k), a1 = a0 + 1u;
             const std::uint32_t b0 = base + 2u * static_cast<std::uint32_t>(k1), b1 = b0 + 1u;
-            m.indices.insert(m.indices.end(), {a0, a1, b1, a0, b1, b0}); // two tris per side
+            m.indices.insert(m.indices.end(), {a0, b1, a1, a0, b0, b1}); // two tris per side
         }
     }
 
-    const float h = leaf_size * 0.5f;
     for (const PlantLeaf& lf : s.leaves) {
         const glm::vec3 n = NormDet(lf.normal);
         const glm::vec3 ref = (n.y > 0.99f || n.y < -0.99f) ? glm::vec3(1.0f, 0.0f, 0.0f)
@@ -269,10 +271,16 @@ inline ProcMesh TessellatePlant(const PlantStructure& s, int radial = 6, float l
         const glm::vec3 t = NormDet(CrossDet(n, ref));
         const glm::vec3 b = CrossDet(n, t);
         const std::uint32_t base = static_cast<std::uint32_t>(m.vertices.size());
-        m.vertices.push_back({lf.pos + (-t - b) * h, n, glm::vec2(0.0f, 0.0f)});
-        m.vertices.push_back({lf.pos + (t - b) * h, n, glm::vec2(1.0f, 0.0f)});
-        m.vertices.push_back({lf.pos + (t + b) * h, n, glm::vec2(1.0f, 1.0f)});
-        m.vertices.push_back({lf.pos + (-t + b) * h, n, glm::vec2(0.0f, 1.0f)});
+        // Anchor the short edge at the twig. Cupped normals soften the
+        // fold along the midrib without adding any vertices to the card.
+        const glm::vec3 halfWidth = t * (leaf_size * 0.38f);
+        const glm::vec3 tip = lf.pos + b * (leaf_size * 1.25f);
+        const glm::vec3 left = NormDet(n + 0.25f * t);
+        const glm::vec3 right = NormDet(n - 0.25f * t);
+        m.vertices.push_back({lf.pos - halfWidth, left, glm::vec2(0.0f, 0.0f)});
+        m.vertices.push_back({lf.pos + halfWidth, right, glm::vec2(1.0f, 0.0f)});
+        m.vertices.push_back({tip + halfWidth, right, glm::vec2(1.0f, 1.0f)});
+        m.vertices.push_back({tip - halfWidth, left, glm::vec2(0.0f, 1.0f)});
         m.indices.insert(m.indices.end(), {base, base + 1u, base + 2u, base, base + 2u, base + 3u});
     }
     return m;

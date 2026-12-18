@@ -54,7 +54,7 @@ and reproduction integers would lose adjacent values if converted to binary32. S
 zeros remain distinct. FNV-1a uses offset
 14695981039346656037 and prime 1099511628211, with unsigned 64-bit wraparound. The result
 is 16 lowercase hex digits emitted without locale formatting. Shipped defaults serialize
-to **359 bytes → `85ad75eb0241b724`** for revision 20 with active regions enabled.
+to **359 bytes → `150e44861315f399`** for revision 21 with active regions enabled.
 The final 20 bytes are ASCII `regional-cadence:v1:`, appended after the calendar
 only for enabled configurations at revision 9 or later. This distinguishes the earlier enabled
 revision-9 profile (**339 bytes → `bf48b15682a969bd`**) before elapsed consumers
@@ -130,7 +130,7 @@ Deliberate exclusions from the setter audit:
   locate content, and required-client-asset lists validate client files; neither is a
   simulation rule value. Worldgen content is bound separately by the preset identity below.
 
-The encoder selects authority-rules revision 20 with active regions and 18
+The encoder selects authority-rules revision 21 with active regions and 18
 otherwise. Admission distinguishes compiled rules and configured values. It retains the resolved
 calendar that the admission identity already folds in. The shipping identity
 changed from `49f694fd70645bcc` to the revision-4 value `2f2a9405252345a8` when the revision
@@ -211,15 +211,21 @@ allocator, and saves require the indexed plant envelope even after extinction. E
 and replays using revision 19 (`817f21186553d7c7`) and disabled ones using revision 17
 (`55226f4e073e8f0c`) fail admission before advancement.
 
+`kAuthorityRulesRevision` 21 covers creature tier selection, coarse steps and controller
+continuation in active regions. The full set ships together. Enabled peers and replays using
+revision 20 (`85ad75eb0241b724`) fail admission before advancement. Disabled sessions retain
+revision 18, but the save marker is shared, so saves from revision 20 and earlier require a
+new world in both region modes.
+
 Current enabled configurations retain the regional cadence suffix and identify as
-`85ad75eb0241b724`. Off configurations identify as `da1805258fa4487b`.
+`150e44861315f399`. Off configurations identify as `da1805258fa4487b`.
 Replay boot capture uses the same effective revision selector. Earlier enabled
 identities, including revision-9 cadence identity `c1cfd4e42aa58f8d`, and off
 revision-8 identity `bafe22eabc5fc385` refuse peer and replay admission before
-advancement. Historical replay parsing remains available for inspection. Save admission requires the revision-20 plant envelope even after extinction.
+advancement. Historical replay parsing remains available for inspection. Save admission requires the plant envelope even after extinction.
 Older regional saves without a creature binding validate the roster against the resolved policy
 before adoption. Bound ledgers also require matching content on reload. Save
-metadata and region manifests require [authority rules revision 20](@ref simulation-authority-compatibility).
+metadata and region manifests require [authority rules revision 21](@ref simulation-authority-compatibility).
 World-state, water and replay checkpoint encodings remain unchanged.
 
 The current vectors in `SystemConfig_test.cpp` cover the complete encoding
@@ -505,7 +511,7 @@ Capturing shipping-default absolute hashes still requires native runs.
 
 ## Water scheduling and peer refusal
 
-Authority rules revision 20 retains the current configuration identity encoding and
+Authority rules revision 21 retains the current configuration identity encoding and
 its existing raw global water-scheduler cursor binding. Nonzero cursors contribute
 the existing water-cursor suffix to streamed world and water hashes; regional
 chunk captures also include the raw cursor in their established regional
@@ -534,7 +540,7 @@ water fields reports `water/cursor`. Unknown shapes report `water`.
 - Opt-in owner continuation persists `stream_tick` for moving anchors. The heavy
   continuation comparison checks this field separately. Ordinary world and
   checkpoint hashes have no independent contribution from that counter.
-  Revision 20 keeps both the owner comparison and empty-ledger conventions intact.
+  Revision 21 keeps both the owner comparison and empty-ledger conventions intact.
 - The [isolated biped save](@ref player-controller-save) calls
   `ComputeBodyIdentity` with the effective simulation values. The encoder
   appends the domain `body-controller:`, precision-tagged controller version,
@@ -542,7 +548,7 @@ water fields reports `water/cursor`. Unknown shapes report `water`.
   modules in that order. The module digest includes the motion parameters,
   standing shapes and sorted frozen collision and traversal inputs of the
   isolated host. Production identity omits this suffix. Regional
-  revision 20 and nonregional revision 18 remain unchanged.
+  revision 21 and nonregional revision 18 remain unchanged.
 
 A mismatched Hello is terminal before simulation, input admission, checkpoint
 comparison or replay publication. Pending connected handshakes and transient send

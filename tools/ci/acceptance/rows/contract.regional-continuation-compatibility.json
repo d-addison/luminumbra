@@ -20,7 +20,7 @@
     },
     {
       "kind": "ctest",
-      "ref": "WorldOpenRefusal.PreRevision20AuthorityRefusedBeforeAnyChunkReadOrReplacement"
+      "ref": "WorldOpenRefusal.OlderAuthorityRevisionRefusedBeforeAnyChunkReadOrReplacement"
     },
     {
       "kind": "ctest",

@@ -1,11 +1,7 @@
 #pragma once
 
-// Procedural plant/rock/bush render content for the client app, extracted
-// verbatim from main_client.cpp: the decoration-tier procgen plant scatter
-// state, the combined plant bake / re-bake / promotion helpers, the creature
-// and combustible marker bakes (drawn through the same PlantProcgenPass), and
-// the instanced tree/rock/bush palette builders. Everything here is
-// render-only decoration — never sim state, never hashed.
+// Client scatter, live plant visuals, markers and instanced palettes.
+// Mesh signatures are local upload keys and never enter the simulation hash.
 
 #include "app/PlantVisuals.h"
 #include "luminumbra_common/components/PlantComponents.h"
@@ -13,6 +9,7 @@
 
 #include "entt/entity/registry.hpp"
 
+#include <array>
 #include <cstdint>
 #include <glm/glm.hpp>
 #include <glm/gtc/quaternion.hpp>
@@ -42,24 +39,27 @@ struct ProcgenPlantInstance {
     bool suppressed = false;
 };
 
+// Showcase positions are relative to spawn. The caller supplies terrain height.
+std::array<ProcgenPlantInstance, 5> ShowcasePlants(const glm::vec3& sunDir);
+
 // Bundled procgen plant/scatter render state — formerly a set of main_client.cpp
 // globals. main_client.cpp owns the single instance and passes it by reference.
 struct ProcgenPlantState {
     std::vector<ProcgenPlantInstance> plants;
-    // Bumped whenever the scatter set changes (a promotion suppresses an instance) so the combined
-    // plant re-bake knows to rebuild the cached scatter geometry. The sim tier is keyed separately.
-    std::uint64_t scatterRevision = 0;
     std::uint64_t lastCombinedPlantSig = 0; // cache key for the composited scatter+sim mesh upload
     PlantVisuals live;
-    // Cache of the last-baked procedural TREE mesh, so the creature timelapse can draw the
-    // programmatic trees AND the moving creature markers through the single PlantProcgenPass
-    // (creatures are appended to this each frame).
-    std::vector<Luminumbra::Rendering::PlantProcgenPass::Vertex> treeVerts;
-    std::vector<std::uint32_t> treeIndices;
-    float stageF = 5.0f; // growth: 0 = Seed.. 5 = Fruiting (drives structure + size)
-    float lastBakedStage = -2.0f;
+    PlantVisuals::Mesh scatter;
+    float stageF = static_cast<float>(Components::PlantStage::Fruiting);
     glm::vec3 sunDir = glm::vec3(0.0f, 1.0f, 0.0f);
     float season = 0.0f; // 0 = summer green.. 1 = autumn ochre (seasonal leaf color)
+    // Resolve after world entry resets the state, before baking each captured frame.
+    void set_capture_frame(bool grow, bool drift, int captured, int frames) {
+        const float progress =
+            frames > 1 ? static_cast<float>(captured) / static_cast<float>(frames - 1) : 0.0f;
+        stageF = static_cast<float>(Components::PlantStage::Fruiting) * (grow ? progress : 1.0f);
+        season = drift ? progress : 0.0f;
+    }
+
     // Instanced palette entry counts (each palette builds once per world load; 0 = not built).
     int treePaletteCount = 0;
     int rockPaletteCount = 0;
@@ -71,10 +71,9 @@ struct ProcgenPlantState {
 inline const char* const kBarkMatKey = "_bark";
 inline const char* const kLeafMatKey = "_leaf";
 
-// Re-bake the combined procgen plant mesh at growth `stageF` and push it to the pass.
-void BakeProcgenPlants(ProcgenPlantState& state,
-                       Luminumbra::Rendering::PlantProcgenPass* pp,
-                       float stageF);
+// Build the decoration cache on the CPU. RebakeAllPlants owns the single upload.
+void BakeProcgenPlants(ProcgenPlantState& state);
+std::uint64_t CombinedPlantSignature(const ProcgenPlantState& state);
 
 // Composite the decoration-tier scatter with the sim-tier PlantTag plants into
 // the single PlantProcgenPass upload. Returns the sim plant count.

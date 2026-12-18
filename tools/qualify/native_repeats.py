@@ -22,6 +22,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import sys
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -261,6 +262,19 @@ def _file_entry(path: Path, job_dir: Path) -> dict:
     return {"path": shown, "sha256": np_.file_sha256(path), "size": stat.st_size}
 
 
+def _clean_iteration(receipt: Any, iteration: Any) -> bool:
+    """The producer summary and the underlying process outcome must agree."""
+    return (isinstance(receipt, dict) and receipt.get("status") == "passed"
+            and receipt.get("failure_count") == 0 and receipt.get("first_failure") is None
+            and receipt.get("exit_code_histogram") == {"exit:0": 1}
+            and isinstance(iteration, dict) and iteration.get("status") == "exit:0"
+            and iteration.get("failed") is False and iteration.get("failure_reason") is None
+            and type(iteration.get("exit_code")) is int and iteration["exit_code"] == 0
+            and "signal" in iteration and iteration["signal"] is None and iteration.get("timed_out") is False
+            and not iteration.get("executable_identity_error") and not iteration.get("launch_error")
+            and not iteration.get("cleanup_errors") and iteration.get("crash_artifacts") == [])
+
+
 class RepeatExecutor:
     """Runs one start through `run_qualification` and harvests it into the job directory.
 
@@ -346,23 +360,26 @@ class RepeatExecutor:
                 located.append(found)
                 dumps["collected"].append(_file_entry(found, job_dir))
         if self.analyzer is not None and located:
-            for name, data in self.analyzer(located, job_dir).items():
-                if name in ANALYSIS_FILES.values():
-                    (job_dir / name).write_bytes(data)
+            try:
+                for name, data in self.analyzer(located, job_dir).items():
+                    if name in ANALYSIS_FILES.values():
+                        (job_dir / name).write_bytes(data)
+            except Exception as error:
+                # Analysis must never replace the process exception or lose the dump inventory.
+                dumps["collection_errors"].append(f"dump analysis: {type(error).__name__}: {error}")
         (job_dir / "dumps.json").write_bytes(canonical_bytes(dumps))
-        snapshot = receipt.get("exe", {}).get("snapshot_path")
-        if snapshot and Path(snapshot).is_file():
-            Path(snapshot).unlink()
-        if not located:
-            shutil.rmtree(scratch, ignore_errors=True)
         observed, problems = _gtest_identity((job_dir / "gtest.json").read_bytes()
                                              if (job_dir / "gtest.json").is_file() else None)
-        faulted = (code != 0 or iteration.get("failed") or dumps["collection_errors"]
-                   or observed != case or bool(problems))
+        faulted = (code != 0 or not _clean_iteration(receipt, iteration)
+                   or iteration.get("collection_errors") != [] or receipt.get("collection_error_count") != 0
+                   or not (job_dir / "iteration.log").is_file() or observed != case or bool(problems))
+        if not faulted:
+            shutil.rmtree(scratch, ignore_errors=True)
         exit_code = iteration.get("exit_code")
+        signum = signal.Signals.__members__.get(str(iteration.get("signal")))
         if faulted and not (isinstance(exit_code, int) and exit_code != 0):
             exit_code = None if iteration.get("signal") or iteration.get("timed_out") else 1
-        return proc.ExecResult(exit_code=exit_code if faulted else 0, signal=None,
+        return proc.ExecResult(exit_code=exit_code if faulted else 0, signal=int(signum) if signum else None,
                                timed_out=bool(iteration.get("timed_out")))
 
 
@@ -475,11 +492,10 @@ def observe(job: Job, files: Mapping[str, bytes]) -> dict:
     else:
         entries.append(_flag("case_matches", observed_name == case and not gtest_problems))
     status = iteration.get("status") if isinstance(iteration, dict) else None
-    clean = bool(isinstance(iteration, dict) and status == "exit:0" and iteration.get("failed") is False)
+    clean = _clean_iteration(receipt, iteration)
     entries.append(_flag("process_clean", clean))
     exit_code = iteration.get("exit_code") if isinstance(iteration, dict) else None
     collection = iteration.get("collection_errors") if isinstance(iteration, dict) else None
-    entries.append(_flag("collection_clean", isinstance(collection, list) and not collection))
     if isinstance(exit_code, int) and not isinstance(exit_code, bool):
         entries.append(observation("exit_code", exit_code, "exit_code", kind="count"))
     else:
@@ -495,19 +511,30 @@ def observe(job: Job, files: Mapping[str, bytes]) -> dict:
     if log is not None:
         evidence["log_sha256"] = hashlib.sha256(log).hexdigest()
         evidence["log_tail"] = log[-LOG_TAIL_BYTES:].decode("utf-8", "replace")
-    faulted = not (clean and observed_name == case and not gtest_problems and receipt_ok)
-    evidence["outcome"] = "fault" if faulted else "clean"
     dumps: dict | None = None
     if files.get("dumps.json") is not None:
         try:
             dumps = loads_strict(files["dumps.json"])
             expect_mapping(dumps, "dumps", ("schema", "collected", "uncollected", "collection_errors"),
                            ("schema", "collected", "uncollected", "collection_errors"))
+            if (dumps["schema"] != DUMPS_SCHEMA
+                    or not all(isinstance(dumps[key], list) for key in ("collected", "uncollected", "collection_errors"))
+                    or not all(isinstance(message, str) for message in dumps["collection_errors"])):
+                raise ValueError("invalid dump inventory")
         except (ValueError, np_.NativeBatchError):
             dumps = None
             gaps.append("dumps.json unreadable")
     evidence["dumps"] = dumps["collected"] if dumps else []
+    collection_clean = (log is not None and collection == [] and receipt_ok
+                        and receipt.get("collection_error_count") == 0
+                        and dumps == {"schema": DUMPS_SCHEMA, "collected": [], "uncollected": [],
+                                      "collection_errors": []})
+    entries.append(_flag("collection_clean", collection_clean))
+    faulted = not (clean and observed_name == case and not gtest_problems and collection_clean)
+    evidence["outcome"] = "fault" if faulted else "clean"
     if faulted:
+        if log is None:
+            gaps.append("iteration log missing")
         # Explicit evidence gaps for everything a fault investigation needs.
         if dumps is None:
             entries.append(missing_observation("dump_evidence", "flag", "no dump record for a faulted start"))
@@ -529,6 +556,9 @@ def observe(job: Job, files: Mapping[str, bytes]) -> dict:
                 entries.append(missing_observation(f"{label}_available", "flag",
                                                    f"{name} was not produced for this fault"))
                 gaps.append(f"{label} not produced")
+        for message in (dumps or {}).get("collection_errors", []):
+            if message not in evidence["collection_errors"]:
+                evidence["collection_errors"].append(message)
         for message in evidence["collection_errors"]:
             gaps.append(f"collection: {message}")
     return observations_document(job.id, entries, evidence)
