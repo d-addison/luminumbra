@@ -917,6 +917,7 @@ def synthetic_cell(job: Job, roots: Roots, build: Mapping[str, Any] = SYNTHETIC_
         edit = manifest["actions"][-1]["tick"]
         warmup = p.runner.CANONICAL_WARMUP
         workload["checkpoint"] = dict(
+            edit=manifest["actions"][-1],
             edit_tick=edit, edit_frame=warmup + edit - 1, tick=tick, frame=warmup + tick - 1,
             committed=True, previous_generation=2, generation=3, snapshot_digest="fnv1a64:" + "a" * 16,
             tiers=[dict(tier=i, generation=3, tiles=2, bricks=5, digest="fnv1a64:" + str(i) * 16)

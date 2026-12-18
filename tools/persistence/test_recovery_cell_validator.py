@@ -120,6 +120,56 @@ class ValidatorTests(unittest.TestCase):
         result = self.evaluate(image, events=events)
         self.assert_red(result, "durable_at_completion")
 
+    def test_matching_index_requires_fresh_parent_sync_before_payload(self):
+        initial = flat_events(index_bytes(), b"old")
+        sync = dict(initial[3], seq=7)
+        payload = file_event(8, b"payload")
+        for label, retry in (("missing", [dict(payload, seq=7)]),
+                             ("wrong-parent", [dict(sync, ino=42), payload]),
+                             ("late", [dict(payload, seq=7), dict(sync, seq=8)]),
+                             ("ordered", [sync, payload])):
+            with self.subTest(label=label):
+                events = initial + retry
+                phases = [{"kind": "restore", "start": len(initial), "end": len(events)}]
+                if label == "ordered":
+                    self.assertEqual(validator.ordering_check(events, phases), 1)
+                else:
+                    with self.assertRaisesRegex(ValueError, "index parent"):
+                        validator.ordering_check(events, phases)
+
+    def test_absent_index_must_be_durable_before_removing_created_payload(self):
+        initial = [root(), file_event(2, b"new"), directory_event(3, [("world_info.json", 2)])]
+        for ordered in (False, True):
+            events = initial + ([dict(initial[-1], seq=4)] if ordered else [])
+            events.append(directory_event(len(events) + 1, []))
+            phases = [{"kind": "restore", "start": len(initial), "end": len(events)}]
+            if ordered:
+                self.assertEqual(validator.ordering_check(events, phases), 1)
+            else:
+                with self.assertRaisesRegex(ValueError, "index parent"):
+                    validator.ordering_check(events, phases)
+
+    def test_shared_parent_barrier_only_covers_an_unlink_from_a_previous_attempt(self):
+        events = flat_events(index_bytes(), b"payload")
+        region = events[3]
+        entries = [*region["entries"], {"name": "plant-entities.json", "ino": 6, "type": "file"}]
+        events.extend([file_event(7, b"new", 6), dict(region, seq=8, entries=entries), dict(region, seq=9)])
+        live = {validator.INDEX, "world_info.json"}
+        phase = {"kind": "restore", "start": 8, "end": 9, "live_paths": live}
+        self.assertEqual(validator.ordering_check(events, [phase]), 1)
+        live.add("chunks/region/plant-entities.json")
+        with self.assertRaisesRegex(ValueError, "index parent"):
+            validator.ordering_check(events, [phase])
+
+    def test_empty_journal_directory_must_be_durably_retired(self):
+        listing = directory_event(2, [])
+        listing["entries"].append({"name": "journal", "ino": 22, "type": "dir"})
+        events = [root(), listing]
+        self.assert_red(self.evaluate({}, expected=validator.receipt({}), events=events),
+                        "durable_at_completion")
+        events.append(directory_event(3, []))
+        self.assertTrue(self.evaluate({}, expected=validator.receipt({}), events=events)["passed"])
+
     def test_unchanged_side_is_counted_not_applicable(self):
         image = {validator.INDEX: index_bytes(), "world_info.json": b"payload"}
         events = flat_events(image[validator.INDEX], b"payload")
