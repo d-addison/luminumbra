@@ -1,0 +1,1 @@
+{"schema": 1, "full_tree_inputs": "17734bdaf35ad451da40010f412328c9d769830e63b078e88a17a44661286f7f", "reason": "The LOD generation change edits CMake inputs, which select all 1068 compiler-unit pairs. The changed simplifier and asset processor sources are covered by the per-file ratchet and the strict clang-tidy jobs in CI."}
