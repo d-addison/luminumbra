@@ -1,0 +1,1 @@
+{"schema": 1, "selection": "ed63f4e502e0569dc7af84d2c5e6425b238e20c07512ec38bf017bef731a0e13", "reason": "The lifespan, thirst, utility and energy field headers and sources select a partial set of compiler units; the changed files are covered by the per-file ratchet, clang-tidy, the common gtest build and the installed SDK runtime host."}
