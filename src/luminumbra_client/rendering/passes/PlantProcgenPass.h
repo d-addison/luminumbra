@@ -76,9 +76,12 @@ public:
         return m_draw.index_count();
     }
 
-    // Backend vertex store, for readback in tests; 0 before init_buffers().
-    std::uint32_t vertex_buffer() const {
-        return m_draw.native_vertex_buffer();
+    bool has_buffers() const {
+        return m_draw.has_buffers();
+    }
+    // Test inspection of the whole vertex store, including any tail beyond the current upload.
+    std::vector<Vertex> read_vertex_store() const {
+        return m_draw.read_vertex_store();
     }
 
     // Initial composition, live updates and nested captures share one allowance

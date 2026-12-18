@@ -29,7 +29,12 @@ DrawInputs draw_inputs(const RenderContext& ctx, RenderResourceRegistry& registr
         inputs.shared = ctx.fullscreen;
     } else {
         auto& shared = inputs.shared;
-        shared = Resources::fullscreen_inputs(registry, ctx.screen_quad_vao);
+        // Forward geometry hosts have no fullscreen VAO. Importing zero would
+        // retire the quad already captured by later stages in this frame.
+        if (ctx.screen_quad_vao)
+            shared = Resources::fullscreen_inputs(registry, ctx.screen_quad_vao);
+        else
+            shared.scene = registry.lit_scene();
         shared.sampled_depth = texture("gbuffer_depth", ctx.gbuffer_depth);
         if (ctx.lit_scene.id && ctx.lit_scene.id != Resources::name(registry, shared.scene.target))
             shared.scene.target =
@@ -143,8 +148,12 @@ void attach_forward(std::optional<GBufferDiagnosticAttachment>& diagnostic_attac
                     TargetHandle handle,
                     Extent extent) {
     const auto framebuffer = Gl::Resources::name(registry, handle);
-    if (!framebuffer)
+    if (!framebuffer || !glIsFramebuffer(framebuffer)) {
+        // A stale target must refuse the active capture just like a missing
+        // color attachment. Silently skipping it could certify deferred IDs.
+        diagnostic_attachment.emplace(0u, 0u, DiagnosticExtent{extent.width, extent.height});
         return;
+    }
     GLint color_texture = 0;
     GLint attachment_type = 0;
     glGetNamedFramebufferAttachmentParameteriv(

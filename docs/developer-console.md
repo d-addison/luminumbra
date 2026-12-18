@@ -32,6 +32,7 @@ widgets draw independently and never take focus.
 | `runtime.time_indicator` | On, when scale differs from 1 | Unbound | Passive time indicator |
 | `player.state` | Off | Unbound | Current player diagnostics |
 | `farm.debug` | Off | Unbound | Farming diagnostics |
+| `world.regions` | Off | Unbound | Region ledger, field pages and water work |
 | `world.creature_labels` | Off | Unbound | Foreground creature labels |
 | `ui.data_stream` | Off | Unbound | UI stream diagnostics |
 | `ui.debugger` | Off | Unbound | RmlUi debugger adapter |
@@ -171,6 +172,36 @@ render-parity, render-benchmark, survey, impostor, scenario and UI screenshot/th
 runs suppress developer drawing and shortcuts without rewriting saved preferences.
 The ecology timelapse retains its explicit creature-label override. Essential
 loading and gameplay presentation keep their existing capture rules.
+
+### Region ledger {#developer-region-ledger}
+
+In a loaded world, enter `widget show world.regions`. The read-only panel
+shows the last schedule, work pressure, rejected inputs, page counts and storms.
+Each page lists up to 16 owners in signed coordinate order. **Due** marks a
+region selected by that schedule. The foliage column shows the last completed
+plant tick. Water cursor and debt show how service carries over between ticks.
+Use **Next** and **Previous** to inspect more owners.
+
+For a populated capture, use a fresh save root and leave the UI enabled.
+The explicit timelapse flag draws the ledger without opening the hub or
+changing its settings. The detector requires three visible active rows with
+contrasting labels. Check the coordinates, headers and numeric columns in the
+second frame as well.
+
+```sh
+build/lane/bin/luminumbra_client_app --hidden-window --no-audio \
+  --auto-create-world --auto-enter-world --world-preset archipelago \
+  --timelapse-frames 2 --timelapse-ticks 8 --timelapse-settle 8 \
+  --timelapse-simgrow --timelapse-region-panel \
+  --timelapse-dir build/lane/region-panel --save-root "$PWD/build/lane/panel-saves"
+python3 -I -B tools/perf/region_panel_evidence.py build/lane/region-panel/frame_0001.ppm
+```
+
+On the server, regional smoke and heavy artifacts include `regions`, `creatures`,
+`items` and `pages` in `sub_hashes`. Smoke with `--sim-budget` also reports the
+final `region_ledger` in each run alongside the existing stage distributions.
+
+### Registering a widget
 
 Register definitions explicitly through `app/RegisterDeveloperWidgets.cpp` after
 configuration and services exist. `BuiltinDeveloperWidgets()` supplies stable
