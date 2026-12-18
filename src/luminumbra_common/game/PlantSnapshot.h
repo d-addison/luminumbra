@@ -26,6 +26,7 @@
 #include "../components/PlantComponents.h"
 #include "../components/PollinationComponents.h"
 #include "../components/SoilComponents.h"
+#include "../core/JsonCompare.h"
 #include "../core/WaterComponents.h"
 #include "../ecs/EntitySnapshot.h"
 #include "../simulation/SimulationIdentity.h"
@@ -376,7 +377,8 @@ struct DocumentReader {
             Unsigned(header.at("authority_revision")) != kRevision)
             throw std::invalid_argument(
                 "unsupported plant format or authority revision (expected luminumbra.plants.v2)");
-        Require(header.size() == 7 && header.at("order_contract") == kOrder &&
+        Require(header.size() == 7 &&
+                ::Luminumbra::Core::JsonEquals(header.at("order_contract"), kOrder) &&
                 header.at("entities").is_array() && header.at("entities").empty() &&
                 Unsigned(header.at("entity_count")) == records &&
                 Unsigned(header.at("component_count")) == components);
