@@ -925,7 +925,7 @@ target_link_libraries(prop_feedback_test PRIVATE gtest_main prop_audio_test_supp
 luminumbra_configure_first_party_target(prop_feedback_test)
 
 add_executable(frame_audio_state_test audio/frame_audio_state_test.cpp)
-target_include_directories(frame_audio_state_test PRIVATE ../src ../src/luminumbra_client)
+target_include_directories(frame_audio_state_test PRIVATE ../include ../src ../src/luminumbra_client)
 target_link_libraries(frame_audio_state_test PRIVATE gtest_main prop_audio_test_support glm::glm entt)
 luminumbra_configure_first_party_target(frame_audio_state_test)
 add_test(NAME FrameAudioOwnershipContract COMMAND "${Python3_EXECUTABLE}" -I -B
