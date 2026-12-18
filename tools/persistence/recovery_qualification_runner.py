@@ -229,6 +229,21 @@ def install_native_image(save, image, durable_ids):
     return extra
 
 
+def abort_start(events, start, before, scenario):
+    # Explicit abort runs in the writer. The destination may become durable
+    # before the staging name disappears from the source directory. Require
+    # the complete forward fixture, including the original (or absent) index.
+    expected = dict(before)
+    expected.update({"aether_state.efs": b"aether-new", "world_info.json": b"world-new"})
+    if scenario == "absent_abort":
+        expected["chunks/region/plant-entities.json"] = b"created-new"
+    for sequence, image in model.durable_images(events, start):
+        members = {path: data for path, data in image.items() if not path.startswith("journal/")}
+        if members == expected:
+            return sequence
+    raise CellFailure("missing durable forward publication before abort")
+
+
 def run_cell(cell, definition, mechanism, command, library, sandbox, readonly, timeout):
     cell_started = time.monotonic()
     cell.mkdir(parents=True)
@@ -271,6 +286,7 @@ def run_cell(cell, definition, mechanism, command, library, sandbox, readonly, t
             launch_env = env.copy()
             invocation = bwrap_command(cell, invocation, readonly, preload=launch_env.pop("LD_PRELOAD"))
         start_count = len(events()) if logs else 0
+        live_paths = set(model.read_tree(save)) if mode == "recover" else set()
         result = child(invocation, cwd=cell, env=launch_env, timeout=timeout, output=cell / f"{base}.output.log")
         result.update(name=name, mode=mode, kill_step=kill, fault_step=fault,
                       environment={key: value for key, value in env.items()
@@ -278,12 +294,16 @@ def run_cell(cell, definition, mechanism, command, library, sandbox, readonly, t
         phases.append(result)
         if log.exists():
             logs.append(log)
-        end_count = len(events())
-        if mode in ("mutate", "recover", "seed"):
-            order_phases.append({"kind": "restore" if mode == "recover" or (scenario or "").endswith("_abort") else "commit",
-                                 "start": start_count, "end": end_count})
         if result["timed_out"]:
             raise CellFailure(f"{name}: own child exceeded phase deadline")
+        observed = events()
+        if mode in ("mutate", "recover", "seed"):
+            kind = "restore" if mode == "recover" else "commit"
+            if (scenario or "").endswith("_abort"):
+                kind = "abort"
+                start_count = abort_start(observed, start_count, before, scenario)
+            order_phases.append({"kind": kind, "start": start_count, "end": len(observed),
+                                 "live_paths": live_paths})
         if kill:
             if not log.exists():
                 raise CellFailure(f"{name}: missing durability log at cut")
@@ -421,6 +441,8 @@ def main(argv=None):
     parser.add_argument("--sandbox", choices=("auto", "bwrap", "process"), default="auto")
     parser.add_argument("--timeout-seconds", type=float, default=120)
     parser.add_argument("--require-complete", action="store_true")
+    parser.add_argument("--require-linux-model", action="store_true",
+                        help="require all 18 Linux cells including the six simulated resets")
     args = parser.parse_args(argv)
     allowed = {f"{case}.{mechanism}" for case in CASES for mechanism in MECHANISMS}
     if not math.isfinite(args.timeout_seconds) or args.timeout_seconds <= 0 or (args.cells and not set(args.cells) <= allowed):
@@ -494,7 +516,10 @@ def main(argv=None):
                    "physical_power_loss_qualified": False, "cells": cells}
         write_json(out / "verdict.json", verdict)
         print(json.dumps(verdict, sort_keys=True, indent=2))
-        return int(bool(counts["failed"] or (args.require_complete and counts["unevaluated"])))
+        linux_incomplete = any(cell["lane"] == "posix" and cell["status"] == "unevaluated"
+                               for cell in cells)
+        return int(bool(counts["failed"] or (args.require_complete and counts["unevaluated"])
+                        or (args.require_linux_model and linux_incomplete)))
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         print(f"setup error: {error}", file=sys.stderr)
         return 2

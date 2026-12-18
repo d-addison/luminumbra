@@ -5805,6 +5805,21 @@ class TreeImpostorCoverageWiringTest(unittest.TestCase):
 
 
 class ComparisonAtmosphereWiring(unittest.TestCase):
+    def test_capture_weather_uses_final_overlay_inputs_for_direct_snow(self):
+        # Direct pins retain the previous driven payload so photo mode can restore it.
+        # Both receipts must follow the overlay and native verdict at observation time.
+        for file, prefix in (("CaptureManifestLive.cpp", "pipeline."), ("TerrainCoverageCapture.cpp", "")):
+            with self.subTest(file=file):
+                source = re.sub(r"\s+", "", read(CLIENT / "rendering" / file))
+                arguments = ",".join(prefix + "get_weather_" + name + "()"
+                                     for name in ("state", "type", "intensity"))
+                self.assertIn(f"constautoweather=ResolveWeatherOverlayState({arguments});", source)
+                for key in ("rain_intensity", "fog_density"):
+                    self.assertRegex(source, f'"{key}",(?:double[(])?weather[.]{key}')
+                if prefix:
+                    self.assertIn('"snow_intensity",double(weather.snow_intensity)', source)
+                    self.assertIn('"storm_intensity",double(weather.storm_intensity)', source)
+
     def test_comparison_pins_follow_live_defaults_for_both_scenarios(self):
         main = read(CLIENT / "main_client.cpp")
         hook = main.index("scenario_runner->onPreRenderCapturePins();")
@@ -6491,7 +6506,7 @@ class DeferredRasterDiagnosticWiring(unittest.TestCase):
             return value
 
         self.assertEqual(fingerprint(without_guard(self.lighting, "LUMIN_DIAG_CONTRIBUTIONS")),
-                         0x5d0af8462299b0b3)
+                         0xf8b1160e089886b8)
         self.assertEqual(fingerprint(without_guard(self.fragment, "LUMIN_DIAG_SURFACE")),
                          0xb3d1374bdedf535c)
 
