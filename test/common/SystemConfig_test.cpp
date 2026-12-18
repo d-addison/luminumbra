@@ -439,7 +439,7 @@ TEST(SystemConfig, FrozenIdentitySessionOptionsCoverBothRegionProfiles) {
         {"acd293f874d98fe6", "2003f5a753512e4d"},
         {"6d5a1d4eaaa43586", "c85921514e39c2ed"},
         {"60ab39242d54c970", "6b7a0e66aa47bf97"},
-};
+    };
     std::size_t index = 0;
     for (const bool regions : {false, true}) {
         for (int option = 0; option < 6; ++option) {
