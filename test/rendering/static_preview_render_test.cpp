@@ -11,6 +11,7 @@
 #include <gtest/gtest.h>
 #include <luminumbra/rendering/StaticRenderer.h>
 #include <numeric>
+#include <string>
 
 namespace {
 using namespace Luminumbra::Rendering;
@@ -440,11 +441,165 @@ TEST_F(StaticPreviewRender, KitGlassTintsVisibleBackgroundWithoutWritingDepth) {
     front.model[14] = .5;
     layers->draws.push_back(front);
     const auto both = renderer->Render(view, layers);
+    // Record full-frame RGBA fingerprints for comparing extension-free OIT
+    // on the same driver without pinning rounding across different GPUs.
+    const auto fingerprint = [](const StaticFrame& frame) {
+        std::uint64_t hash = 14695981039346656037ull;
+        for (auto byte : frame.rgba8)
+            hash = (hash ^ byte) * 1099511628211ull;
+        return std::to_string(hash);
+    };
+    RecordProperty("tinted_rgba", fingerprint(tinted));
+    RecordProperty("cut_rgba", fingerprint(cut));
+    RecordProperty("glow_rgba", fingerprint(glow));
+    RecordProperty("layers_rgba", fingerprint(both));
     EXPECT_LT(both.rgba8[center + 1], tinted.rgba8[center + 1]);
     auto reversed = std::make_shared<StaticDrawSnapshot>(*layers);
     std::reverse(reversed->draws.begin(), reversed->draws.end());
     EXPECT_EQ(renderer->Render(view, reversed).rgba8, both.rgba8);
     EXPECT_EQ(renderer->Render(view, scene).rgba8, background.rgba8);
+}
+// At this projection a metre spans 30 pixels. The emissive chart repeats
+// every 12 pixels, with a six-pixel light band followed by six dark pixels.
+struct GlassChart {
+    std::shared_ptr<StaticDrawSnapshot> background;
+    std::shared_ptr<StaticMesh> slab;
+    GlassChart() {
+        auto stripes = Material();
+        stripes->base_color = {0, 0, 0, 1};
+        stripes->emissive = {.75, .75, .75};
+        stripes->textures[4].texture =
+            Texture("stripes", {255, 255, 255, 255, 0, 0, 0, 255}, StaticEncoding::Srgb);
+        auto chart = Quad(0);
+        chart->identity = "striped-quad";
+        chart->vertices[1].uv[0] = chart->vertices[2].uv[0] = 5;
+        background = Scene(stripes, chart);
+        slab = Quad(0);
+        slab->identity = "tilted-slab";
+        for (auto& vertex : slab->vertices)
+            vertex.normal = {.6f, 0, .8f};
+        slab->vertices[1].uv[0] = slab->vertices[2].uv[0] = 1;
+    }
+    std::shared_ptr<StaticDrawSnapshot> scene(double ior,
+                                              double thickness,
+                                              double roughness = 0,
+                                              double red = 1,
+                                              bool mapped = false) const {
+        auto glass = Material();
+        glass->alpha_mode = StaticAlphaMode::Blend;
+        glass->roughness = roughness;
+        auto& volume = glass->glass.emplace();
+        volume.ior = ior;
+        volume.thickness = thickness;
+        volume.transmission = 1;
+        volume.attenuation_color = {red, 1, 1};
+        volume.attenuation_distance = .5;
+        if (mapped) {
+            glass->textures[5].texture = Texture("width", {255, 0, 255, 255, 0, 255, 0, 255});
+            glass->textures[6].texture = Texture("transmit", {255, 0, 0, 255, 128, 255, 0, 255});
+            glass->textures[0].texture =
+                Texture("stain", {255, 128, 255, 255}, StaticEncoding::Srgb);
+        }
+        auto result = std::make_shared<StaticDrawSnapshot>(*background);
+        auto front = result->draws.front();
+        front.key.node_id = "lens";
+        front.model[14] = 1;
+        front.mesh = slab;
+        front.material = glass;
+        result->draws.push_back(front);
+        return result;
+    }
+};
+
+int ChartPixel(const StaticFrame& frame, size_t x, size_t channel = 0) {
+    return frame.rgba8[4 * (60 * 160 + x) + channel];
+}
+
+int StripeShift(const StaticFrame& reference, const StaticFrame& through) {
+    int best = 0;
+    int minimum = 100000;
+    for (int shift = 0; shift <= 8; ++shift) {
+        int error = 0;
+        for (size_t x = 60; x < 96; ++x)
+            error += std::abs(ChartPixel(through, x) -
+                              ChartPixel(reference, x + static_cast<size_t>(shift)));
+        if (error < minimum) {
+            minimum = error;
+            best = shift;
+        }
+    }
+    return best;
+}
+
+int StripeContrast(const StaticFrame& frame) {
+    int difference = 0;
+    for (size_t x = 60; x < 96; ++x)
+        difference += std::abs(ChartPixel(frame, x) - ChartPixel(frame, x + 6));
+    return difference / 36;
+}
+
+TEST_F(StaticPreviewRender, KitGlassStripeOffsetGrowsWithIndexAndThickness) {
+    const GlassChart chart;
+    const auto view = OrthographicView();
+    const auto background = renderer->Render(view, chart.background);
+    const auto shift = [&](double ior, double thickness) {
+        const auto frame = renderer->Render(view, chart.scene(ior, thickness));
+        EXPECT_EQ(frame.depth32f, background.depth32f);
+        return StripeShift(background, frame);
+    };
+    EXPECT_EQ(shift(1, .5), 0);
+    EXPECT_EQ(shift(1.25, .5), 2);
+    EXPECT_EQ(shift(1.8, .5), 4);
+    EXPECT_EQ(shift(1.8, .75), 6);
+
+    // Pan right up to the viewport edge. The displaced interior sample sees
+    // a bright band. At x=155 the lookup would land offscreen and must show
+    // the dark local band instead of stretching the bright last column.
+    const auto edge = OrthographicView(2, -1.97);
+    const auto local = renderer->Render(edge, chart.background);
+    const auto offset = renderer->Render(edge, chart.scene(1.8, .75));
+    ASSERT_GT(ChartPixel(local, 159) - ChartPixel(local, 155), 150);
+    EXPECT_GT(ChartPixel(offset, 142) - ChartPixel(local, 142), 120);
+    EXPECT_NEAR(ChartPixel(offset, 155), ChartPixel(local, 155), 10);
+}
+
+TEST_F(StaticPreviewRender, KitGlassAbsorbsPerChannelWithThicknessAndLinearMasks) {
+    const GlassChart chart;
+    const auto view = OrthographicView();
+    const auto clear = renderer->Render(view, chart.scene(1, .5));
+    const auto thin = renderer->Render(view, chart.scene(1, .5, 0, .5));
+    const auto thick = renderer->Render(view, chart.scene(1, 1, 0, .5));
+    const auto mapped = renderer->Render(view, chart.scene(1, .5, 0, .5, true));
+    RecordProperty("clear_red", ChartPixel(clear, 64));
+    RecordProperty("thin_red", ChartPixel(thin, 64));
+    RecordProperty("thick_red", ChartPixel(thick, 64));
+    for (const size_t x : {64u, 88u}) {
+        const int light = ChartPixel(clear, x);
+        ASSERT_GT(light, 150);
+        EXPECT_NEAR(ChartPixel(thin, x), light * .5, 2);
+        EXPECT_NEAR(ChartPixel(thick, x), light * .25, 2);
+        EXPECT_EQ(ChartPixel(thick, x, 2), ChartPixel(clear, x, 2));
+        EXPECT_NEAR(ChartPixel(mapped, x), light * (x < 80 ? 1 : .25), 2);
+        EXPECT_NEAR(ChartPixel(mapped, x, 1), light * (x < 80 ? .216 : .108), 2);
+        EXPECT_NEAR(ChartPixel(mapped, x, 2), light * (x < 80 ? 1 : .5), 2);
+    }
+}
+
+TEST_F(StaticPreviewRender, KitGlassFrostReducesStripeContrast) {
+    const GlassChart chart;
+    const auto view = OrthographicView();
+    const int sharp = StripeContrast(renderer->Render(view, chart.scene(1.5, .5)));
+    const int frosted = StripeContrast(renderer->Render(view, chart.scene(1.5, .5, 1)));
+    RecordProperty("sharp_contrast", sharp);
+    RecordProperty("frosted_contrast", frosted);
+    ASSERT_GT(sharp, 150);
+    EXPECT_LT(frosted, sharp / 2);
+
+    auto mapped = chart.scene(1.5, .5, 1);
+    auto surface = std::make_shared<StaticMaterial>(*mapped->draws.back().material);
+    surface->textures[1].texture = Texture("smooth", {255, 0, 255, 255});
+    mapped->draws.back().material = surface;
+    EXPECT_EQ(StripeContrast(renderer->Render(view, mapped)), sharp);
 }
 TEST_F(StaticPreviewRender, MaskUsesNumericCutoffAndOpaqueIgnoresTextureAlpha) {
     auto material = Material();

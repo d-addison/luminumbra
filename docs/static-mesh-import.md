@@ -29,6 +29,15 @@ nine floats for base RGBA, cutoff, linear emissive RGB and intensity. The
 clipping the RGB factor. The consumer supplies texture bindings. Static
 prefabs store materials and textures separately from shared LMSH geometry.
 
+[Refractive glass](@ref prop-kit-refractive-glass) adds a 56-byte trailer
+only after a BLEND record. Its `GLS1` tag precedes eight floats in order
+of transmission, IOR, thickness, attenuation distance (0 encodes infinity),
+linear attenuation RGB and roughness. Five unsigned 32-bit source texture
+indices follow for base colour, metallic-roughness, emission, thickness and
+transmission. Each index is stored plus one, with zero indicating no map.
+All maps use a single UV set. Older exact-size readers reject the trailer.
+Existing extension-free files retain their original bytes.
+
 Selected primitives with differing compiled material records cannot share a
 single output. Use `--primitive N` for each part. This zero-based index counts
 source primitives across mesh definitions. Every selected scene instance of
@@ -36,7 +45,9 @@ that primitive contributes to the output.
 
 Each selected primitive must provide indexed triangles, `POSITION`, `NORMAL`
 and the base-color material's texture-coordinate set (set zero without a
-base-color texture). `KHR_texture_transform`, including its coordinate-set
+base-color texture). Refractive glass uses the UV set of its bound maps even
+when base colour is flat. For ordinary materials, `KHR_texture_transform`,
+including its coordinate-set
 override, is baked into the single output UV lane. Missing requested coordinates
 are an error. Separate normal/ARM map coordinates and arbitrary shader graphs
 are not represented by this format; prepare maps using the same coordinates.

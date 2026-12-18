@@ -319,7 +319,14 @@ bool Gl::draw_glass(const GlassAccum& draw) {
     const auto opaque =
         Resources::sampled_name(draw.resources, draw.opaque, ViewDimension::Image2D);
     if (!storage || storage->depth != draw.depth ||
-        !valid_program(draw.program, "glass_oit", {"u_opaqueScene", "u_baseColor", "u_emissive"}) ||
+        !valid_program(draw.program,
+                       "glass_oit",
+                       {"u_opaqueScene",
+                        "u_baseColor",
+                        "u_emissive",
+                        "u_metallicRoughness",
+                        "u_thicknessMap",
+                        "u_transmissionMap"}) ||
         (!draw.meshes && draw.panes.empty()) || (draw.meshes && !valid_static_glass(draw.meshes)) ||
         (!draw.panes.empty() &&
          (draw.panes.size() > std::numeric_limits<GLsizei>::max() || !pane_vao ||
