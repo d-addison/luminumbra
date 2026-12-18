@@ -413,7 +413,11 @@ SweepFault GroundActions::Decide(const DecideInput& in, BodyState& proposed, Dec
     proposed.gait = 0;
     if (Diving(active))
         return Dive(proposed, memory, motion, out);
-    if (!Walkable(in.previous.support.normal))
+    // The previous motion step already resolved the exact support face.
+    // A valid layered slope must also admit the first tick of a slide.
+    const auto& support = in.previous.support;
+    if (!(support.kind == SupportKind::Terrain ? WalkableTerrain(support.normal)
+                                               : Walkable(support.normal)))
         return SweepFault::BadShape;
     const auto preset = MotionPreset(profile);
     if (!preset)

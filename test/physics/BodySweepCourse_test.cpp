@@ -707,6 +707,54 @@ TEST(BodySweepCourse, SupportSteps) {
     }
 }
 
+// Same split as the analytic ramp, under the SDF contact rules. The vertical
+// riser also exercises the full capsule rise and the obstructed roof case.
+TEST(BodySweepCourse, LayeredStepSlopeAndHeadroom) {
+    const auto standing = Standing();
+    const auto layer = [](body::SweepCandidate face) {
+        face.target.geometry.generation = body::kLayerGeneration;
+        return face;
+    };
+    for (const std::int64_t rise : {700, 701}) {
+        for (bool roof : {false, true}) {
+            SCOPED_TRACE(::testing::Message() << rise << " " << roof);
+            std::vector<body::SweepCandidate> faces{
+                Floor(),
+                layer(Face(1, 0, {1000, 0, -2000}, {0, 0, 4000}, {0, rise, 0})),
+                layer(Face(1, 1, {1000, 0, 2000}, {0, rise, 0}, {0, rise, -4000})),
+                layer(Face(2, 0, {1000, rise, -2000}, {0, 0, 4000}, {4000, 0, 0})),
+                layer(Face(2, 1, {1000, rise, 2000}, {4000, 0, 0}, {4000, 0, -4000}))};
+            if (roof)
+                faces.push_back(
+                    layer(Face(3, 0, {-4000, 2000, -4000}, {10000, 0, 0}, {0, 0, 10000})));
+            const auto course = SetOf(faces);
+            auto state = SettledAt(course, standing, {640, 20, 0});
+            bool climbed = false;
+            for (int tick = 0; tick < 20; ++tick) {
+                state.velocity_mm_s = {3000, 0, 0};
+                const auto step = Tick(state, course, standing);
+                ASSERT_EQ(step.fault, body::SweepFault::None);
+                climbed |= step.result.stepped;
+            }
+            EXPECT_EQ(climbed, rise == 700 && !roof);
+            EXPECT_EQ(state.position_mm[0] > 1300, rise == 700 && !roof);
+        }
+    }
+    for (const std::int64_t rise : {4700, 4800}) {
+        const auto course =
+            SetOf({Floor(),
+                   layer(Face(1, 0, {1000, 0, -2000}, {0, 0, 4000}, {4000, rise, 0})),
+                   layer(Face(1, 1, {1000, 0, 2000}, {4000, rise, 0}, {4000, rise, -4000}))});
+        auto state = SettledAt(course, standing, {0, 20, 0});
+        for (int tick = 0; tick < 30; ++tick) {
+            state.velocity_mm_s = {3000, 0, 0};
+            ASSERT_EQ(Tick(state, course, standing).fault, body::SweepFault::None);
+        }
+        // A 4 m run at 50 degrees rises 4.767 m.
+        EXPECT_EQ(state.position_mm[1] > 800, rise == 4700);
+    }
+}
+
 // Slopes: 45 degrees is walkable (inclusive), 45.6 degrees is not and
 // is never climbed by pushing into it.
 TEST(BodySweepCourse, SupportSlopes) {

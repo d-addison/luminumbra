@@ -156,8 +156,11 @@ bool ValidRecord(const BodyContinuation& r) {
     for (const auto& impulse : r.pending)
         if (impulse.tick != s.tick || (impulse.source != BodyKey{} && !impulse.source.valid()))
             return false;
+    // The support digest is resolved against its actual face in ValidateLinks.
+    const bool walkable = s.support.kind == SupportKind::Terrain ? WalkableTerrain(s.support.normal)
+                                                                 : Walkable(s.support.normal);
     if (s.support.kind == SupportKind::None ? s.support != SupportFrame{}
-                                            : !s.support.support_id || !Walkable(s.support.normal))
+                                            : !s.support.support_id || !walkable)
         return false;
     auto previous = s.tick;
     IntentLedger ledger(s);
@@ -320,7 +323,8 @@ bool ValidateLinks(const ContinuationPlan& plan,
                                   : candidate.priority == Obstruction::Terrain
                                       ? SupportKind::Terrain
                                       : SupportKind::Rigid;
-                supported = state.support.kind == kind && gap <= kPerchToleranceMm;
+                supported = state.support.kind == kind && gap <= kPerchToleranceMm &&
+                            WalkableContact(candidate.target, state.support.normal);
             }
         }
         if (!supported) {
