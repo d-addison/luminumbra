@@ -943,9 +943,11 @@ Committed and generated evidence has these compatibility rules:
   paths. These cases run in the ordinary lanes and fail rather than skip when
   rendering or their synthetic inputs are unavailable. The `RenderBenchmarkAssets`
   CTest fixture runs `tools/perf/synthetic_render_content.py` without acquisition,
-  network access or an archive cache. It generates all 18 required files and a
-  matching size/SHA-256 manifest in a build-local content root: nine valid 136-byte
-  LMSH triangle meshes (three parts, three LODs) and nine solid-color LTEX textures.
+  network access or an archive cache. ASan rotates the cases across three
+  independent fixtures so each shard can prepare its own content. Each setup
+  generates all 18 required files and a matching size/SHA-256 manifest in a
+  build-local content root. The inputs comprise nine valid 136-byte LMSH
+  triangle meshes (three parts, three LODs) and nine solid-color LTEX textures.
   The material loader requires 512×512 RGBA with ten mip levels, so even these
   synthetic textures need complete mip chains (1,398,117 bytes each). The runner
   copies the synthetic manifest and inputs into each isolated runtime directory;

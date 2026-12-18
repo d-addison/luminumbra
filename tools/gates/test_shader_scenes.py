@@ -92,15 +92,17 @@ class SkyWarmGradeTests(unittest.TestCase):
         sun_dot = (math.sin(elevation) * sun_y + math.cos(elevation)
                    * math.sqrt(1 - sun_y ** 2) * math.cos(azimuth))
         toward = .80 + .20 * min(1, max(-1, sun_dot))
-        low_sun = 1.05 + .40 * (1 - self.smoothstep(.10, .85, sun_y))
+        low_sun = 1 - self.smoothstep(.20, .55, sun_y)
         whole_dome = min(1, max(0, horizon * toward * low_sun))
         # At low sun the weight follows the sun lobe and the horizon band.
-        dusk_lobe = min(1, max(0, sun_dot * 2))
-        dusk_band = 1 - .80 * self.smoothstep(.25, 1, max(math.sin(elevation), 0))
-        dusk_warm = min(.65, max(0, dusk_lobe * dusk_band * 2.0))
+        dusk_lobe = self.smoothstep(-.28, .43, sun_dot)
+        dusk_band = 1 - .80 * self.smoothstep(.65, 1, max(math.sin(elevation), 0))
+        dusk_warm = .65 * dusk_lobe * dusk_band
         low_sun_amount = 1 - self.smoothstep(.10, .45, sun_y)
         warmth = whole_dome + (dusk_warm - whole_dome) * low_sun_amount
         warmth *= self.smoothstep(0, .22, day_factor)
+        halo = self.smoothstep(.70, 1, sun_dot)
+        warmth *= 1 + (.20 * halo - 1) * self.smoothstep(.20, .34, sun_y)
         return tuple(1 + (c - 1) * warmth for c in hue)
 
     def candidate(self, color, tint, day_factor=0, sun_y=1, night_fade=1, use_lut=True):
@@ -147,15 +149,17 @@ class SkyWarmGradeTests(unittest.TestCase):
                 'pow(clamp(aerialHue, vec3(0.0), vec3(1.0)), vec3(1.0, 1.45, 2.6))',
                 '1.0 - 0.55 * smoothstep(0.25, 1.0, max(viewDir.y, 0.0))',
                 '0.80 + 0.20 * clamp(dot(viewDir, u_sunDirection), -1.0, 1.0)',
-                'mix(1.05, 1.45, 1.0 - smoothstep(0.10, 0.85, u_sunCosZenith))',
+                '1.0 - smoothstep(0.20, 0.55, u_sunCosZenith)',
                 'smoothstep(0.0, 0.22, dayFactor)',
-                'float duskLobe = clamp(dot(viewDir, u_sunDirection) * 2.0, 0.0, 1.0);',
-                'float duskBand = 1.0 - 0.80 * smoothstep(0.25, 1.0, max(viewDir.y, 0.0));',
-                'float duskWarm = clamp(duskLobe * duskBand * 2.0, 0.0, 0.65);',
+                'float duskLobe = smoothstep(-0.28, 0.43, dot(viewDir, u_sunDirection));',
+                'float duskBand = 1.0 - 0.80 * smoothstep(0.65, 1.0, max(viewDir.y, 0.0));',
+                'float duskWarm = 0.65 * duskLobe * duskBand;',
                 'lowSun * (0.35 + 0.65 * lit) * dayFactor',
                 'float lowSunAmount = 1.0 - smoothstep(0.10, 0.45, u_sunCosZenith);',
                 'float aerialWarm = mix(clamp(aerialHorizonF * aerialTowardSun * aerialLowSun, '
                 '0.0, 1.0), duskWarm, lowSunAmount) * aerialNightFade;',
+                'float halo = smoothstep(0.70, 1.0, dot(viewDir, u_sunDirection));',
+                'aerialWarm *= mix(1.0, 0.20 * halo, smoothstep(0.20, 0.34, u_sunCosZenith));',
                 'vec3 tint = mix(vec3(1.0), aerialHue, clamp(aerialWarm, 0.0, 1.0));',
                 'skyColor = clamp(skyColor * (2.51 * skyColor + 0.03) '
                 '/ (skyColor * (2.43 * skyColor + 0.59) + 0.14), 0.0, 1.0);',
@@ -209,6 +213,24 @@ class SkyWarmGradeTests(unittest.TestCase):
                            '4.4e-6', 'vec3(5.802e-6, 13.558e-6, 33.1e-6)',
                            'TW = 256', 'TH = 64', 'SAMPLES = 40'):
             self.assertIn(expression, lut)
+
+    def test_sunset_grade_spreads_hue_change_across_azimuth(self):
+        # At 12 degrees up, cross the boundary on both sides of the sun.
+        # The old double clamp concentrated most of the shift in ten degrees.
+        for sign in (-1, 1):
+            blue = [self.tint(self.transmittance(.203), .203, .85,
+                              math.radians(12), sign * math.radians(angle))[2]
+                    for angle in range(45, 136)]
+            shift = blue[-1] - blue[0]
+            self.assertGreater(shift, .4)
+            self.assertLess(max(abs(a-b) for a, b in zip(blue, blue[5:])), .25 * shift)
+
+    def test_clear_daylight_preserves_scattered_blue(self):
+        for sun_y in (math.sin(math.radians(20)), .365, .75, .86, 1):
+            tint = self.tint(self.transmittance(sun_y), sun_y, 1, math.radians(10), 1.5)
+            red, green, blue = self.grade((.66, .79, .91), tint, day_factor=1, sun_y=sun_y)
+            with self.subTest(sun_y=sun_y):
+                self.assertGreater(blue - max(red, green), .06)
 
     def test_dusk_and_dawn_dome_keeps_gradient_without_clipped_plateau(self):
         # Existing dusk scene sun and dawn gate sun, plus their horizon approach
@@ -329,22 +351,14 @@ class SkyWarmGradeTests(unittest.TestCase):
                     if view_y == 1:
                         self.assertGreaterEqual(toward[2], .8)
 
-        # No new tint at night and exactly the original high-sun weight at noon.
-        for sun_y in (.45, .85, 1):
+        # The warm grade is neutral both at high sun and after twilight.
+        for sun_y in (-.2, .10, .45, .55, .85, 1):
             transmittance = self.transmittance(sun_y)
-            peak = max(transmittance)
-            hue = tuple((c / peak) ** exponent for c, exponent in
-                        zip(transmittance, (1, 1.45, 2.6)))
             for elevation in (0, math.pi / 4, math.pi / 2):
                 for azimuth in (0, math.pi / 2, math.pi):
-                    sun_dot = (math.sin(elevation) * sun_y + math.cos(elevation)
-                               * math.sqrt(1 - sun_y ** 2) * math.cos(azimuth))
-                    weight = min(1, (1 - .55 * self.smoothstep(.25, 1, math.sin(elevation)))
-                                 * (.8 + .2 * sun_dot)
-                                 * (1.05 + .4 * (1 - self.smoothstep(.1, .85, sun_y))))
-                    tint = self.tint(transmittance, sun_y, 1, elevation, azimuth)
-                    for actual, channel in zip(tint, hue):
-                        self.assertAlmostEqual(actual, 1 + (channel - 1) * weight)
+                    if sun_y >= .55:
+                        self.assertEqual(self.tint(transmittance, sun_y, 1, elevation, azimuth),
+                                         (1, 1, 1))
                     self.assertEqual(self.tint(transmittance, sun_y, 0, elevation, azimuth),
                                      (1, 1, 1))
 

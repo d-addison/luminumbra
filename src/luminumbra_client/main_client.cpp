@@ -50,6 +50,7 @@ __declspec(dllexport) extern const int AmdPowerXpressRequestHighPerformance = 1;
 #include "core/CaptureSizePolicy.h"
 #include "core/Debug.h"
 #include "core/EngineVersion.h"
+#include "core/FoliageDirectory.h"
 #include "core/FrameLimiter.h"
 #include "core/GameState.h"
 #include "core/GlRendererInfo.h"
@@ -661,8 +662,9 @@ static void ConsumeWorldDressing(ClientAppContext& g_app,
             if (g_app.capture.timelapse_simgrow) {
                 luminumbra::foliage::SpeciesRegistry species;
                 std::vector<std::string> sperr;
-                species.LoadFromDirectory(root_dir / "data/common/foliage/species", sperr);
-                const char* picks[] = {"wheat", "oak", "wheat", "oak", "wheat"};
+                species.LoadFromDirectory(FoliageDirectory(root_dir) / "species", sperr);
+                // Alternate the first annual and perennial in stable filename order.
+                const auto& templates = species.all();
                 const glm::vec3 simOffsets[] = {{-5.0f, 0.0f, 9.0f},
                                                 {0.0f, 0.0f, 12.0f},
                                                 {5.0f, 0.0f, 8.0f},
@@ -672,8 +674,11 @@ static void ConsumeWorldDressing(ClientAppContext& g_app,
                     luminumbra::foliage::kPlantSeedOffset, 4242u, 7u);
                 int seeded = 0;
                 for (std::size_t i = 0; i < 5; ++i) {
-                    const auto* tmpl = species.Find(picks[i]);
-                    if (!tmpl)
+                    const auto tmpl =
+                        std::find_if(templates.begin(), templates.end(), [i](const auto& item) {
+                            return item.perennial == (i % 2 != 0);
+                        });
+                    if (tmpl == templates.end())
                         continue;
                     const float hx = anchor.x + simOffsets[i].x, hz = anchor.z + simOffsets[i].z;
                     luminumbra::foliage::MakePlantFromSpecies(
@@ -1206,7 +1211,7 @@ static void UpdateFoliageScatter(ClientAppContext& g_app,
         if (fol_ws != nullptr && g_camera) {
             if (!g_app.foliage.loaded) {
                 const bool grass_enabled = foliage->enabled();
-                foliage->load_scatter_set(root_dir / "data/common/foliage/scatter_set.json",
+                foliage->load_scatter_set(FoliageDirectory(root_dir) / "scatter_set.json",
                                           fol_ws->biomes_enabled() ? &fol_ws->biome_table()
                                                                    : nullptr,
                                           fol_ws->get_seed(),
@@ -1384,8 +1389,8 @@ static void HandlePlayerVerbs(ClientAppContext& g_app,
     if (g_playerController && currentState == GameState::IN_GAME && !scenario_config.active() &&
         !g_app.hud.paused && gameSession && g_camera) {
         if (g_app.hud.farmSpecies.NeedsUpdate(frame_seconds)) {
-            const auto species_update = g_app.hud.farmSpecies.Update(
-                frame_seconds, root_dir / "data/common/foliage/species");
+            const auto species_update =
+                g_app.hud.farmSpecies.Update(frame_seconds, FoliageDirectory(root_dir) / "species");
             using SpeciesUpdate = Luminumbra::Client::App::FarmSpeciesCache::UpdateResult;
             if (species_update != SpeciesUpdate::Unchanged) {
                 for (const auto& error : g_app.hud.farmSpecies.diagnostics())
@@ -1394,7 +1399,7 @@ static void HandlePlayerVerbs(ClientAppContext& g_app,
                     LUMINUMBRA_CORE_INFO("Farm species: directory load recovered");
             }
         }
-        // V cycles the selected species to plant (data-driven; oak/wheat/...).
+        // V cycles the selected species to plant.
         {
             const bool fv_now = inputRouter.GameplayKeyAllowed(GLFW_KEY_V) &&
                                 glfwGetKey(window, GLFW_KEY_V) == GLFW_PRESS;
@@ -1576,6 +1581,8 @@ int main(int argc, char* argv[]) {
             argc, argv, luminumbra::core::SimulationIdentityValues::kAuthorityRulesRevision)) {
         return 0;
     }
+    // Engine previews and scenarios read foliage through the verified game pack.
+    Luminumbra::Client::SetFoliageDirectoryResolver(&Luminumbra::Client::App::FoliageDirectory);
     // After --version (which runs nothing), a --verdict-out run replaces any stale verdict
     // before ANY admission or option check, so every later refusal (scenario, temporal,
     // path, benchmark, camera or capture options) leaves a complete, unmeasured verdict
@@ -3266,7 +3273,7 @@ int main(int argc, char* argv[]) {
         scenario_ready = false;
         release_player_controller();
         g_procgen = {};
-        g_procgen.live.load(root_dir / "data/common/foliage/scatter_set.json");
+        g_procgen.live.load(FoliageDirectory(root_dir) / "scatter_set.json");
         g_app.worldDressing = {};
         g_app.foragers = {};
         g_app.weather = {};

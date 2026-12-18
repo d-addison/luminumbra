@@ -1542,7 +1542,7 @@ class CliTests(unittest.TestCase):
         self.assertEqual(json.loads(self.decide_cli().stdout)["action"], "NOOP")
 
     def test_special_inputs_refuse_without_blocking(self):
-        if hasattr(os, "mkfifo"):
+        if os.name == "posix":  # os.mkfifo exists only on POSIX
             path = self.files["gates"]
             path.unlink()
             os.mkfifo(path)
@@ -1666,7 +1666,7 @@ class WorkflowDriftTests(unittest.TestCase):
             path.write_bytes(b"x" * (1024 * 1024 + 1))
             self.assertEqual(cut.workflow_drift(self.main, self.devel), "unreadable")
             path.unlink()
-            if hasattr(os, "mkfifo"):
+            if os.name == "posix":  # os.mkfifo exists only on POSIX
                 os.mkfifo(path)
                 self.assertEqual(cut.workflow_drift(self.main, self.devel), "unreadable")
                 path.unlink()
@@ -1854,6 +1854,37 @@ class WorkflowTests(unittest.TestCase):
         self.assertRegex(triggers, r"dry_run:\n(?:        .*\n)*        type: boolean\n        default: true")
         self.assertEqual(self.workflow.split("\npermissions:\n", 1)[1].split("\n\n", 1)[0], "  contents: read")
         self.assertIn("  group: release-cut\n  cancel-in-progress: false", self.workflow)
+
+    def test_final_decision_is_logged_and_annotated_after_resume_selection(self):
+        # Execute the real tail of the loop with offline decisions for each branch.
+        shell = release_script(job_blocks(self.workflow)["decide"])
+        tail = shell[shell.index('action=$(jq -r \'.action\' decision.json)'):]
+        script = '''set -euo pipefail
+resume_decision=
+for branch in main devel; do
+    cp "$branch.json" decision.json
+''' + tail
+        noop = dict(action="NOOP", reason="Milestone has 2 open issues.", branch="")
+        resume = dict(action="RESUME-CUT", reason="Build missing.", branch="")
+        for event, main, level, branch, decision in (
+                ("schedule", noop, "notice", "devel", noop),
+                ("workflow_dispatch", noop, "warning", "devel", noop),
+                ("workflow_dispatch", resume, "notice", "main", resume)):
+            with self.subTest(event=event, decision=decision), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                for name, data in (("main", main), ("devel", noop)):
+                    (root / f"{name}.json").write_text(json.dumps(data) + "\n", encoding="utf-8")
+                result = subprocess.run(
+                    [BASH, "--noprofile", "--norc", "-c", script], cwd=root,
+                    env={**os.environ, "GITHUB_EVENT_NAME": event, "GITHUB_OUTPUT": "output",
+                         "GITHUB_STEP_SUMMARY": "summary"}, capture_output=True, text=True,
+                    encoding="utf-8", timeout=HANG_GUARD_SECONDS)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                message = f"action={decision['action']} reason={decision['reason']} branch={branch}"
+                self.assertEqual([line for line in result.stdout.splitlines() if line.startswith("::")],
+                                 [f"::{level}::{message}"])
+                self.assertIn(message, result.stdout.splitlines())
+                self.assertIn(decision["reason"], (root / "summary").read_text(encoding="utf-8"))
 
     def test_decision_is_read_only_and_trusted(self):
         jobs = job_blocks(self.workflow)
