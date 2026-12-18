@@ -22,6 +22,7 @@
     "ssao.frag": ["far_world_position.glsl"],
     "ssao_bilateral_upsample.frag": ["far_world_position.glsl"],
     "ssao_gtao.frag": ["far_world_position.glsl"],
+    "static_asset.frag": ["surface_weather.glsl"],
     "volumetric_lighting.frag": ["far_world_position.glsl"]
   },
   "exceptions": [

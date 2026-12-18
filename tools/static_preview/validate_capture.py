@@ -231,7 +231,7 @@ def validate(artifact_dir, request_path, expectations_path):
         digest(expectations[key], 40 if key == 'source_commit' else 64)
         require(capture[key] == expectations[key], 'external '+key+' pin mismatch')
     require(type(expectations['source_dirty']) is bool and capture['source_dirty'] is expectations['source_dirty'], 'source dirtiness pin')
-    resources = {'static_asset.vert','static_asset.frag','lighting_pass.vert','lighting_pass.frag','config_constants.gen.glsl'}
+    resources = {'static_asset.vert','static_asset.frag','lighting_pass.vert','lighting_pass.frag','surface_weather.glsl', 'config_constants.gen.glsl'}
     require(set(capture['resources']) == set(expectations['resources']) == resources, 'resource set')
     for name in resources:
         require(capture['resources'][name] == digest(expectations['resources'][name]), 'external resource hash mismatch')

@@ -1,4 +1,5 @@
 #version 450 core
+#include "surface_weather.glsl"
 layout(location = 0) out vec3 gPosition;
 layout(location = 1) out vec4 gNormalMaterial;
 layout(location = 2) out vec4 gAlbedoRoughness;
@@ -66,6 +67,9 @@ void main() {
     gAlbedoRoughness = vec4(base.rgb, mr.g * u_roughnessFactor);
     float ao = mix(1.0, texture(u_occlusion, sampleUv(3)).r, u_occlusionStrength);
     gMetallicAO = vec2(mr.b * u_metallicFactor, ao);
+    applySurfaceWeather(gAlbedoRoughness, worldPosition,
+                        normalize(worldNormal).y * (u_doubleSided != 0 && !gl_FrontFacing ? -1.0 : 1.0),
+                        ao, u_surfaceResponse, 1.0, false);
     // The first static profile has no temporal history; its caller refuses TAAU.
     gMotionVector = vec2(0.0);
     gAuthoredSurface = vec4(texture(u_emissive, sampleUv(4)).rgb * u_emissiveFactor, 1.0);
