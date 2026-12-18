@@ -30,6 +30,7 @@ std::vector<ImageDesc>& descriptions() {
 struct StorageAllocation {
     BufferHandle handle;
     BufferUsage usage;
+    NextUse after = NextUse::None;
 };
 std::vector<StorageAllocation>& allocations() {
     static thread_local std::vector<StorageAllocation> table;
@@ -53,6 +54,7 @@ struct Resolved {
     std::array<GLuint, 2> samples{};
     std::array<GLuint, 2> storage{};
     std::array<GLuint, 8> buffers{};
+    std::array<StorageAllocation*, 8> allocations{};
     GLbitfield barriers = 0;
 };
 
@@ -125,7 +127,8 @@ bool resolve(const ComputeDispatch& cmd, const ComputeLayout& layout, Resolved& 
         const auto index = Gl::frame_buffers().index(*buffer);
         if (index >= allocations().size() || allocations()[index].handle != view.buffer)
             return false;
-        const auto usage = allocations()[index].usage;
+        out.allocations[i] = &allocations()[index];
+        const auto usage = out.allocations[i]->usage;
         auto allowed = NextUse::Storage | NextUse::CopySource;
         if (usage == BufferUsage::Vertex)
             allowed = allowed | NextUse::Vertex;
@@ -217,6 +220,9 @@ bool Gl::dispatch(const ComputeDispatch& cmd) {
     AttributedGl::Submit(glDispatchCompute, cmd.x, cmd.y, cmd.z);
     if (resolved.barriers)
         glMemoryBarrier(resolved.barriers);
+    // Publish visibility per allocation, only after a successful dispatch and barrier.
+    for (std::size_t i = 0; i < cmd.buffers.size(); ++i)
+        resolved.allocations[i]->after = cmd.buffers[i].after;
     if (cmd.exit == ComputeExit::UnbindImagesAndSamples) {
         for (GLuint i = 0; i < cmd.images.size(); ++i)
             glBindImageTexture(
@@ -231,6 +237,23 @@ bool Gl::dispatch(const ComputeDispatch& cmd) {
             glBindBufferBase(GL_SHADER_STORAGE_BUFFER, slot.binding, 0);
     AttributedGl::UseProgram(glUseProgram, 0);
     return true;
+}
+
+u32 Gl::transitioned_buffer(BufferHandle handle,
+                            BufferUsage usage,
+                            NextUse required,
+                            std::size_t bytes) {
+    const auto* slot = frame_buffers().find(handle);
+    if (!slot || slot->buffer_bytes < bytes)
+        return 0;
+    const auto index = frame_buffers().index(*slot);
+    if (index >= allocations().size())
+        return 0;
+    const auto& allocation = allocations()[index];
+    return allocation.handle == handle && allocation.usage == usage &&
+                   (allocation.after | required) == allocation.after
+               ? slot->object
+               : 0;
 }
 
 u32 Gl::sampled_image_name(TextureHandle handle, ViewDimension dim) {
@@ -358,6 +381,7 @@ bool StorageBuffer::update(std::size_t offset, std::size_t bytes, const void* da
     const auto* slot = Gl::frame_buffers().find(m_handle);
     if (!slot || !data || offset > slot->buffer_bytes || bytes > slot->buffer_bytes - offset)
         return false;
+    allocations()[Gl::frame_buffers().index(*slot)].after = NextUse::None;
     glBindBuffer(GL_SHADER_STORAGE_BUFFER, slot->object);
     glBufferSubData(GL_SHADER_STORAGE_BUFFER,
                     static_cast<GLintptr>(offset),
@@ -368,7 +392,9 @@ bool StorageBuffer::update(std::size_t offset, std::size_t bytes, const void* da
 }
 
 void StorageBuffer::clear() const {
-    if (const auto name = Gl::buffer_name(m_handle)) {
+    if (const auto* slot = Gl::frame_buffers().find(m_handle)) {
+        allocations()[Gl::frame_buffers().index(*slot)].after = NextUse::None;
+        const auto name = slot->object;
         const GLuint zero = 0;
         glBindBuffer(GL_SHADER_STORAGE_BUFFER, name);
         glClearBufferData(

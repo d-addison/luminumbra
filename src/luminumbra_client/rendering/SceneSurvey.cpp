@@ -15,9 +15,10 @@
 #include "luminumbra_common/systems/SHIELD_WorldSystem.h"
 #include "luminumbra_common/world/GameSession.h"
 
+#include "rhi/ReadPixels.h"
+
 #define GLFW_INCLUDE_NONE
 #include <GLFW/glfw3.h>
-#include <glad/glad.h>
 #include <glm/glm.hpp>
 #include <glm/gtc/constants.hpp>
 #include <nlohmann/json.hpp>
@@ -430,10 +431,11 @@ bool RunSceneSurvey(GLFWwindow* window,
                     return false;
 
                 std::vector<unsigned char> px(pixel_bytes);
-                glReadBuffer(GL_BACK);
-                glPixelStorei(GL_PACK_ALIGNMENT, 1);
-                glReadPixels(0, 0, fbw, fbh, GL_RGB, GL_UNSIGNED_BYTE, px.data());
-                if (glGetError() != GL_NO_ERROR ||
+                const Rhi::Extent output{static_cast<u32>(fbw), static_cast<u32>(fbh)};
+                if (!Rhi::read_pixels(Rhi::WindowBackBuffer{output},
+                                      {0, 0, output},
+                                      Rhi::PixelFormat::RGB8,
+                                      px) ||
                     !WritePixelBufferPpm(out_dir / (t.label + ".ppm"), fbw, fbh, px) ||
                     !WriteFrameScanReport(rep, out_dir / (t.label + ".json")))
                     return false;
