@@ -97,5 +97,9 @@ at tick 180. The edited tour ends its 28 edits at tick 1360 and commits and
 bakes at 1380. Both edited far cells replay the whole script. The settled
 cell also checks the stationary final 240 frames. Each checkpoint reads the
 new committed generation, verifies the final edit, and encodes affected
-tiles for V1 through V5 in memory within that frame. The tool checks generation,
-counts and digests. It does not install an overlay or assign a timing verdict.
+tiles for V1 through V5 in memory within that frame. The checkpoint's `edit`
+object must match the script's final action in name, tick, position and radius.
+Each tier must contain tiles and at least one brick per tile. The complete
+five-tier bake is bounded by 128 tiles and 8,192 bricks in total. The validator
+also checks the generation and digest fields. Record fresh evidence if older
+reports omit the edit. No overlay is installed or timing verdict assigned.

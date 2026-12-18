@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -34,9 +35,10 @@ def stub_path_header(directory):
     Git for Windows' launcher prepends its own /mingw64/bin and /usr/bin to PATH, so the real git
     would win over a stub placed on PATH from Python; prepending inside the script keeps it first.
     """
+    quoted = shlex.quote(directory.as_posix())
     if sys.platform == "win32":
-        return f'export PATH="$(cygpath -u \'{directory.as_posix()}\'):$PATH"\n'
-    return f'export PATH=\'{directory.as_posix()}\':"$PATH"\n'
+        return f'export PATH="$(cygpath -u {quoted}):$PATH"\n'
+    return f'export PATH={quoted}:"$PATH"\n'
 
 
 SPEC = importlib.util.spec_from_file_location("release_cut", SCRIPT)
@@ -1540,7 +1542,7 @@ class CliTests(unittest.TestCase):
         self.assertEqual(json.loads(self.decide_cli().stdout)["action"], "NOOP")
 
     def test_special_inputs_refuse_without_blocking(self):
-        if hasattr(os, "mkfifo"):
+        if os.name == "posix":  # os.mkfifo exists only on POSIX
             path = self.files["gates"]
             path.unlink()
             os.mkfifo(path)
@@ -1664,7 +1666,7 @@ class WorkflowDriftTests(unittest.TestCase):
             path.write_bytes(b"x" * (1024 * 1024 + 1))
             self.assertEqual(cut.workflow_drift(self.main, self.devel), "unreadable")
             path.unlink()
-            if hasattr(os, "mkfifo"):
+            if os.name == "posix":  # os.mkfifo exists only on POSIX
                 os.mkfifo(path)
                 self.assertEqual(cut.workflow_drift(self.main, self.devel), "unreadable")
                 path.unlink()
@@ -1832,6 +1834,19 @@ class WorkflowTests(unittest.TestCase):
         cls.workflow = (ROOT / ".github/workflows/release-cut.yml").read_text(encoding="utf-8")
         cls.release = (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
 
+    def test_stub_path_header_quotes_apostrophes_in_both_shells(self):
+        directory = Path("O'Brien profile") / "commands"
+        for platform in ("linux", "win32"):
+            with self.subTest(platform=platform):
+                with patch.object(sys, "platform", platform):
+                    header = stub_path_header(directory)
+                script = ('cygpath() { [[ $# == 2 && $1 == -u ]] && printf "%s" "$2"; }\n'
+                          'PATH=original\n' + header + 'printf "%s" "$PATH"\n')
+                result = subprocess.run([BASH, "--noprofile", "--norc"], input=script, capture_output=True,
+                                        text=True, encoding="utf-8", timeout=HANG_GUARD_SECONDS)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout, directory.as_posix() + ":original")
+
     def test_cut_triggers_and_top_level_permissions(self):
         triggers = self.workflow.split("on:\n", 1)[1].split("\npermissions:", 1)[0]
         self.assertEqual(re.findall(r"(?m)^  ([a-z_]+):", triggers), ["schedule", "workflow_dispatch"])
@@ -1839,6 +1854,37 @@ class WorkflowTests(unittest.TestCase):
         self.assertRegex(triggers, r"dry_run:\n(?:        .*\n)*        type: boolean\n        default: true")
         self.assertEqual(self.workflow.split("\npermissions:\n", 1)[1].split("\n\n", 1)[0], "  contents: read")
         self.assertIn("  group: release-cut\n  cancel-in-progress: false", self.workflow)
+
+    def test_final_decision_is_logged_and_annotated_after_resume_selection(self):
+        # Execute the real tail of the loop with offline decisions for each branch.
+        shell = release_script(job_blocks(self.workflow)["decide"])
+        tail = shell[shell.index('action=$(jq -r \'.action\' decision.json)'):]
+        script = '''set -euo pipefail
+resume_decision=
+for branch in main devel; do
+    cp "$branch.json" decision.json
+''' + tail
+        noop = dict(action="NOOP", reason="Milestone has 2 open issues.", branch="")
+        resume = dict(action="RESUME-CUT", reason="Build missing.", branch="")
+        for event, main, level, branch, decision in (
+                ("schedule", noop, "notice", "devel", noop),
+                ("workflow_dispatch", noop, "warning", "devel", noop),
+                ("workflow_dispatch", resume, "notice", "main", resume)):
+            with self.subTest(event=event, decision=decision), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                for name, data in (("main", main), ("devel", noop)):
+                    (root / f"{name}.json").write_text(json.dumps(data) + "\n", encoding="utf-8")
+                result = subprocess.run(
+                    [BASH, "--noprofile", "--norc", "-c", script], cwd=root,
+                    env={**os.environ, "GITHUB_EVENT_NAME": event, "GITHUB_OUTPUT": "output",
+                         "GITHUB_STEP_SUMMARY": "summary"}, capture_output=True, text=True,
+                    encoding="utf-8", timeout=HANG_GUARD_SECONDS)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                message = f"action={decision['action']} reason={decision['reason']} branch={branch}"
+                self.assertEqual([line for line in result.stdout.splitlines() if line.startswith("::")],
+                                 [f"::{level}::{message}"])
+                self.assertIn(message, result.stdout.splitlines())
+                self.assertIn(decision["reason"], (root / "summary").read_text(encoding="utf-8"))
 
     def test_decision_is_read_only_and_trusted(self):
         jobs = job_blocks(self.workflow)

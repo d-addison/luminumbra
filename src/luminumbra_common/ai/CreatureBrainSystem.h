@@ -33,6 +33,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <stdexcept>
 #include <tuple>
 #include <utility>
@@ -195,18 +196,19 @@ inline int WorldToScentCell(float world, float origin, float cell_size) {
 // trajectory (proven equivalent by test/ai/creature_brain_substrate_test.cpp).
 // `stable_identity` selects the candidate identity contract; shipping callers leave it
 // false until authority activation. Every admitted participant must already have an ID.
-inline CreatureBrainStats
-RunCreatureBrainSystemOnTick(entt::registry& reg,
-                             float dt,
-                             const EcologyTuning& tuning = {},
-                             const ScentField* scent = nullptr,
-                             float scent_origin_x = 0.0f,
-                             float scent_origin_z = 0.0f,
-                             float scent_cell_size = 0.0f,
-                             bool use_perception_substrate = true,
-                             const CreatureSpeciesRegistry* species = nullptr,
-                             const CreatureTickAdmission* admission = nullptr,
-                             bool stable_identity = false) {
+inline CreatureBrainStats RunCreatureBrainSystemOnTick(
+    entt::registry& reg,
+    float dt,
+    const EcologyTuning& tuning = {},
+    const ScentField* scent = nullptr,
+    float scent_origin_x = 0.0f,
+    float scent_origin_z = 0.0f,
+    float scent_cell_size = 0.0f,
+    bool use_perception_substrate = true,
+    const CreatureSpeciesRegistry* species = nullptr,
+    const CreatureTickAdmission* admission = nullptr,
+    bool stable_identity = false,
+    const std::function<void(entt::entity, const ::Luminumbra::Vec3&)>& move = {}) {
     CreatureBrainStats stats;
     auto view = reg.view<Comp::CreatureComponent, Comp::TransformComponent>();
 
@@ -613,8 +615,13 @@ RunCreatureBrainSystemOnTick(entt::registry& reg,
             // the physics bridge reads the resolved position back. Otherwise — the pure,
             // unit-tested path — integrate X/Z directly here (terrain-independent).
             if (!body_input && !reg.all_of<Comp::CreaturePhysicsComponent>(e)) {
-                tf.position.x += cr.wish_x * dt;
-                tf.position.z += cr.wish_z * dt;
+                auto proposed = tf.position;
+                proposed.x += cr.wish_x * dt;
+                proposed.z += cr.wish_z * dt;
+                if (move)
+                    move(e, proposed);
+                else
+                    tf.position = proposed;
             }
         }
         cr.hunger =

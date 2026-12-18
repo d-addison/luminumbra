@@ -1,4 +1,4 @@
-"""Installed header contracts; --consume also builds and runs the C/C++ fixture."""
+"""Relocated SDK contracts, the C/C++ consumer and standalone runtime hosts."""
 
 import ast
 from pathlib import Path
@@ -29,6 +29,16 @@ PUBLIC_HEADERS = {
     "include/luminumbra/modules/ModuleRegistry.h": "src/luminumbra_common/core/ModuleRegistry.h",
     "include/luminumbra/modules/PhaseScheduler.h": "src/luminumbra_common/core/PhaseScheduler.h",
 }
+CORE = "src/luminumbra_common/core/"
+RUNTIME_HEADERS = {f"include/luminumbra/core/{name}.h": CORE + name + ".h"
+                   for name in ("SimulationClock", "CommandRegistry")}
+ARCHIVES = {
+    "luminumbra_runtime": ("LifecycleGraph", "ModuleRegistry", "PhaseScheduler"),
+    "luminumbra_simulation_clock": ("SimulationClock",),
+    "luminumbra_commands": ("CommandRegistry",),
+}
+RUNTIME_INPUTS = (*RUNTIME_HEADERS.values(), CORE + "LifecycleGraph.h",
+                  *(CORE + name + ".cpp" for units in ARCHIVES.values() for name in units))
 PACKAGE_FILES = {
     "lib/cmake/Luminumbra/LuminumbraTargets.cmake",
     "lib/cmake/Luminumbra/LuminumbraConfig.cmake",
@@ -52,30 +62,38 @@ def portable_dir(root, name):
     return root / name
 
 
-def copy_fixture_source(root):
+def copy_fixture_source(root, *, version_probe=True, runtime=False):
     """Copy the fixed recipe, version inputs and headers without scanning the tree."""
     source = root / "producer source"
-    for relative in ("CMakeLists.txt", "VERSION", "cmake/engine_version.cmake",
-                     "src/luminumbra_common/core/EngineVersion.h.in", "tools/sdk/CMakeLists.txt",
+    extra = ("CMakeLists.txt", CORE + "EngineVersion.h.in", *STARTUP_PARSERS) if version_probe else ()
+    for relative in ("VERSION", "cmake/engine_version.cmake", "tools/sdk/CMakeLists.txt",
                      "tools/sdk/LuminumbraConfig.cmake.in", *PUBLIC_HEADERS.values(),
-                     *STARTUP_PARSERS):
+                     *extra, *(RUNTIME_INPUTS if runtime else ())):
         target = source / relative
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(ROOT / relative, target)
     return source
 
 
-def install_relocated(root):
+def install_relocated(root, *, runtime=False):
     """Use a source tree containing only the package recipe and its fixed inputs."""
-    source = copy_fixture_source(root)
+    source = copy_fixture_source(root, version_probe=False, runtime=runtime)
     build = root / "producer build"
     original = root / "original prefix"
     relocated = root / "relocated prefix"
-    run("cmake", "-S", str(source / "tools/sdk"), "-B", str(build), cwd=root,
+    options = ("-G", "Ninja") if runtime else ("-DLUMINUMBRA_SDK_RUNTIME=OFF",)
+    run("cmake", "-S", str(source / "tools/sdk"), "-B", str(build), *options, cwd=root,
         timeout=CMAKE_CONFIGURE_GUARD_SECONDS)
+    if runtime:
+        for target in ARCHIVES:
+            run("cmake", "--build", str(build), "--target", target, "--parallel", "1", cwd=root)
     run("cmake", "--install", str(build), "--prefix", str(original),
         "--component", "SDK", cwd=root)
     original.rename(relocated)
+    for config in (relocated / "lib/cmake/Luminumbra").glob("*.cmake"):
+        text = config.read_text(encoding="utf-8")
+        if any(path in text for path in (ROOT.as_posix(), root.as_posix(), str(ROOT), str(root))):
+            raise AssertionError(f"non-relocatable SDK file: {config.name}")
     shutil.rmtree(source)
     shutil.rmtree(build)
     return relocated
@@ -180,6 +198,8 @@ if(NOT includes STREQUAL "${CMAKE_PREFIX_PATH}/include" OR abi_links OR abi_feat
 endif()
 ''')
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            result = probe(root, prefix, "headers only", "CONFIG REQUIRED COMPONENTS Runtime")
+            self.assertNotEqual(result.returncode, 0)
             result = probe(root, prefix, "unknown", "CONFIG REQUIRED COMPONENTS Renderer")
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("Luminumbra_FOUND", result.stdout + result.stderr)
@@ -190,6 +210,21 @@ endif()
             result = probe(root, prefix, "optional", "CONFIG REQUIRED OPTIONAL_COMPONENTS Renderer",
                            'if(Luminumbra_Renderer_FOUND)\nmessage(FATAL_ERROR "Unknown component found")\nendif()')
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_late_build_only_game_link_refused(self):
+        with tempfile.TemporaryDirectory(prefix="sdk-late-link-") as temporary:
+            root = Path(temporary)
+            source = copy_fixture_source(root, version_probe=False)
+            recipe = source / "tools/sdk/CMakeLists.txt"
+            with recipe.open("a", encoding="utf-8") as output:
+                output.write("\nadd_library(game INTERFACE)\n"
+                             "target_link_libraries(luminumbra_module_contracts INTERFACE $<BUILD_INTERFACE:game>)\n")
+            result = subprocess.run(
+                ["cmake", "-S", str(recipe.parent), "-B", str(root / "build"),
+                 "-DLUMINUMBRA_SDK_RUNTIME=OFF"], cwd=root, capture_output=True, text=True,
+                timeout=CMAKE_CONFIGURE_GUARD_SECONDS, encoding="utf-8")
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("External SDK dependency on luminumbra_module_contracts", result.stderr)
 
     def test_registration_and_standalone_version(self):
         main_cmake = (ROOT / "CMakeLists.txt").read_text(encoding="utf-8")
@@ -569,10 +604,65 @@ def consume():
         run("cmake", "-S", str(source), "-B", str(build),
             f"-DCMAKE_PREFIX_PATH={prefix.as_posix()}", "-DCMAKE_BUILD_TYPE=Release", cwd=root,
             timeout=CMAKE_CONFIGURE_GUARD_SECONDS)
-        run("cmake", "--build", str(build), "--config", "Release", "--parallel", "2", cwd=root)
+        run("cmake", "--build", str(build), "--config", "Release",
+            "--target", "installed_consumer", "--parallel", "1", cwd=root)
         result = run("ctest", "--test-dir", str(build), "-C", "Release",
                      "--output-on-failure", cwd=root)
         print(result.stdout, end="")
+
+
+def prepare_runtime():
+    # CTest runs both fixture stages in the test build directory. Transfer
+    # only the installation between them, never a source or build tree.
+    with tempfile.TemporaryDirectory(prefix="sdk-producer-") as temporary:
+        prefix = install_relocated(Path(temporary), runtime=True)
+        shutil.make_archive("installed-runtime", "zip", prefix)
+
+
+def consume_runtime(*, prepared=False):
+    """Compile the SDK from an explicit subset, discard it, then build only from imports."""
+    with tempfile.TemporaryDirectory(prefix="installed-runtime-") as temporary:
+        root = Path(temporary)
+        if prepared:
+            prefix = root / "relocated prefix"
+            shutil.unpack_archive("installed-runtime.zip", prefix)
+        else:
+            prefix = install_relocated(root, runtime=True)
+        expected = set(PUBLIC_HEADERS) | set(RUNTIME_HEADERS) | PACKAGE_FILES | {
+            f"lib/lib{target}.a" for target in ARCHIVES}
+        files = {path.relative_to(prefix).as_posix() for path in prefix.rglob("*") if path.is_file()}
+        # CMake writes one additional import map for the built configuration.
+        maps = {name for name in files if re.fullmatch(r"lib/cmake/Luminumbra/LuminumbraTargets-[-a-z0-9_]+\.cmake", name)}
+        if len(maps) != 1 or files != expected | maps:
+            raise AssertionError(f"unexpected SDK contents: {files ^ expected}")
+        for installed, original in {**PUBLIC_HEADERS, **RUNTIME_HEADERS}.items():
+            if (prefix / installed).read_bytes() != (ROOT / original).read_bytes():
+                raise AssertionError(f"wrong installed header: {installed}")
+
+        source = root / "host source"
+        shutil.copytree(ROOT / "test/sdk/runtime_hosts", source)
+        build = root / "host build"
+        run("cmake", "-G", "Ninja", "-S", str(source), "-B", str(build),
+            f"-DLuminumbra_DIR={prefix.as_posix()}/lib/cmake/Luminumbra", cwd=root,
+            timeout=CMAKE_CONFIGURE_GUARD_SECONDS)
+        for target in ("headless", "graphical"):
+            run("cmake", "--build", str(build), "--target", target, "--parallel", "1", cwd=root)
+        # Run with no host or producer source, build files, SDK or data directories.
+        for target in ("headless", "graphical"):
+            (build / target).rename(root / target)
+        for directory in (build, source, prefix):
+            shutil.rmtree(directory)
+        launch = root / "empty"
+        launch.mkdir()
+        # Independent FNV-1a vectors for time/output startup, reverse teardown,
+        # and four ordered step/emit pairs. A stable but empty trace also fails.
+        expected_trace = "ticks=4 value=10 lifecycle=8618311157940344593 schedule=9142187942534935989"
+        for target, wrapper in (("headless", ()), ("graphical", ("xvfb-run", "-a", "-s", "-noreset"))):
+            for _ in range(2):
+                result = run(*wrapper, str(root / target), cwd=launch)
+                if result.stdout.strip() != expected_trace or any(launch.iterdir()):
+                    raise AssertionError(f"{target}: unexpected startup, trace or output: {result.stdout!r}")
+                print(target, result.stdout.strip())
 
 
 # Bound malformed-version work to four configure processes per case, on both
@@ -606,6 +696,10 @@ def contract_suite(partition):
 if __name__ == "__main__":
     if sys.argv[1:] == ["--consume"]:
         consume()
+    elif sys.argv[1:] == ["--prepare-runtime"]:
+        prepare_runtime()
+    elif sys.argv[1:] in (["--hosts"], ["--hosts", "--prepared"]):
+        consume_runtime(prepared="--prepared" in sys.argv)
     elif len(sys.argv) == 3 and sys.argv[1] == "--contract-partition":
         raise SystemExit(not unittest.TextTestRunner(verbosity=2).run(contract_suite(int(sys.argv[2]))).wasSuccessful())
     else:

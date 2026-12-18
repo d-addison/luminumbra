@@ -938,7 +938,7 @@ TEST(DeveloperRouting, GlobalShortcutsRespectCaptureTextAndFocusInMenusAndPaused
         state.rml_text_input = false;
         state.imgui_text_input = true;
         router.SetOwnership(state);
-        EXPECT_EQ(router.Key(296, 1, false, true), KeyRoute::Ignore);
+        EXPECT_EQ(router.Key(296, 1, false, true), KeyRoute::Developer);
         router.Key(296, 0, false, false);
         state.imgui_text_input = false;
         state.window_focused = false;
@@ -970,7 +970,7 @@ TEST(DeveloperRouting, CapturedTypingBlocksEveryGameplayPollAndTimeShortcut) {
     state.imgui_text_input = true;
     router.SetOwnership(state);
     for (const int key : {87, 32, 70, 71, 72, 74, 82, 84, 257, 91, 93, 92}) {
-        EXPECT_EQ(router.Key(key, 1, false, key >= 91 && key <= 93), KeyRoute::Ignore);
+        EXPECT_EQ(router.Key(key, 1, false, key >= 91 && key <= 93), KeyRoute::Developer);
         EXPECT_FALSE(router.GameplayKeyAllowed(key));
     }
     EXPECT_FALSE(router.GameplayMouseAllowed());
@@ -1031,6 +1031,8 @@ TEST(DeveloperRouting, CaptureToggleEscapePriorityRepeatAndUnicodeDelivery) {
     router.SetOwnership(state);
     EXPECT_EQ(router.Key(290, 1, true, true), KeyRoute::Capture);
     EXPECT_EQ(router.Key(256, 1, false, false), KeyRoute::Capture);
+    router.Key(290, 0, false, false);
+    router.Key(256, 0, false, false);
     state.binding_capture = false;
     router.SetOwnership(state);
     EXPECT_EQ(router.Key(290, 1, true, true), KeyRoute::ConsoleToggle);
@@ -1287,6 +1289,8 @@ TEST(DeveloperWidgets, CompleteAdaptersShareRowsCommandsShortcutsAndCloseButtons
         auto ownership = World();
         ownership.interactive_panel = true;
         router.SetOwnership(ownership);
+        EXPECT_EQ(router.Key(chord->key, 2, false, true), KeyRoute::Ignore);
+        router.Key(chord->key, 0, false, false);
         EXPECT_EQ(router.Key(chord->key, 1, false, true), KeyRoute::DeveloperShortcut);
         EXPECT_TRUE(console.InvokeAction(*shortcut).success);
         EXPECT_FALSE(console.Widgets().Visible(id));
@@ -1479,7 +1483,7 @@ TEST(DeveloperRouting, CallbackSequencePreservesPrintableRmlTextAndSuppressesTog
     EXPECT_EQ(router.Key(96, 2, false, false), KeyRoute::Ignore); // modifier changed while held
     EXPECT_EQ(router.Character('`'), InputOwner::Unfocused);
     router.Key(96, 0, true, false);
-    EXPECT_EQ(router.Key(65, 1, false, false), KeyRoute::Ignore);
+    EXPECT_EQ(router.Key(65, 1, false, false), KeyRoute::Developer);
     EXPECT_EQ(router.Character('a'), InputOwner::Developer); // ordinary console typing
     ASSERT_EQ(router.Key(96, 1, true, true), KeyRoute::ConsoleToggle);
     console.InvokeAction("console.toggle");
@@ -1509,7 +1513,7 @@ TEST(DeveloperRouting, PrintableTogglePreservesImGuiAndRmlTextEntry) {
             state.rml_text_input = text_owner == 2;
             state.rml_interaction = text_owner == 2;
             router.SetOwnership(state);
-            const auto route = text_owner == 2 ? KeyRoute::RmlUi : KeyRoute::Ignore;
+            const auto route = text_owner == 2 ? KeyRoute::RmlUi : KeyRoute::Developer;
             const auto owner = text_owner == 2 ? InputOwner::RmlUi : InputOwner::Developer;
             const unsigned int character = key == 96 ? '`' : (key == 75 ? 'k' : '0');
             EXPECT_EQ(DispatchDeveloperKey(&console, &router, key, 1, 0, Gameplay), route);
@@ -1541,7 +1545,7 @@ TEST(DeveloperRouting, PrintableToggleOutsideTextEntryStillTogglesAndSuppressesC
         EXPECT_EQ(router.Key(96, 2, false, false), KeyRoute::Ignore);
         EXPECT_EQ(router.Character('`'), InputOwner::Unfocused);
         router.Key(96, 0, false, false);
-        EXPECT_EQ(router.Key(96, 1, true, true), KeyRoute::Ignore);
+        EXPECT_EQ(router.Key(96, 1, true, true), KeyRoute::Developer);
         EXPECT_EQ(router.Character('`'), InputOwner::Developer);
     }
 }
@@ -1623,7 +1627,7 @@ TEST(DeveloperRouting, TextCaptureBlocksFunctionActionsTimeControlsAndReboundPan
         router.SetOwnership(state);
         for (const int key : {294, 295, 298, 91, 93, 92, 75}) {
             EXPECT_EQ(router.Key(key, 1, false, true),
-                      text_owner == 2 ? KeyRoute::RmlUi : KeyRoute::Ignore);
+                      text_owner == 2 ? KeyRoute::RmlUi : KeyRoute::Developer);
             EXPECT_FALSE(router.GameplayAllowed());
             EXPECT_EQ(router.Character('x'),
                       text_owner == 2 ? InputOwner::RmlUi : InputOwner::Developer);

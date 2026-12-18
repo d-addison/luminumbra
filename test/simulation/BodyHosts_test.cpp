@@ -17,6 +17,7 @@
 #include "luminumbra_common/body/BodyStep.h"
 #include "luminumbra_common/body/BodySweep.h"
 #include "luminumbra_common/components/CoreComponents.h"
+#include "luminumbra_common/components/CreatureComponents.h"
 #include "luminumbra_common/core/JobSystem.h"
 #include "luminumbra_common/systems/PhysicsSystem.h"
 #include "luminumbra_common/systems/SHIELD_WorldSystem.h"
@@ -449,6 +450,26 @@ TEST(BodyTickOwnership, HostsApplyQueuedImpulseOnceAtTheNextStep) {
             EXPECT_EQ(avatar->impulse_applied_mm_s, expected[k]);
         }
     }
+}
+
+TEST(BodyTickOwnership, HostsRefuseACreatureItsRegionalControllerOwns) {
+    namespace Comp = Luminumbra::Components;
+    Rig rig(kModes[0], true);
+    ASSERT_NO_FATAL_FAILURE(rig.Open());
+    auto& registry = rig.session().GetRegistry();
+    const auto entity = registry.create();
+    registry.emplace<Comp::TransformComponent>(entity);
+    auto& controller = registry.emplace<Comp::CreatureControllerComponent>(entity);
+    const auto add = [&] {
+        return rig.session().AddBodyParticipant(
+            MakeEntry(Key(body::BodyKind::Creature, 77), rig.Feet(6.0f, 0.0f), rig.first_tick(), 1),
+            entity);
+    };
+    controller.physics_controlled = true;
+    EXPECT_FALSE(add());
+    EXPECT_TRUE(rig.session().BodyParticipants().empty());
+    controller.physics_controlled = false;
+    EXPECT_TRUE(add());
 }
 
 TEST(BodyTickOwnership, HostsEmptyRosterLeavesTheLegacyHostsAlone) {

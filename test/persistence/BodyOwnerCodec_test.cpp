@@ -38,7 +38,7 @@ void Put(std::span<std::uint8_t> bytes,
 // wire tag. Freeze both precision tags, both kinds and the trailing checksum.
 std::vector<std::uint8_t> Frozen(bool wide, bool avatar) {
     std::vector<std::uint8_t> bytes(331);
-    Put(bytes, 0, wide ? 0x10002u : 2u);
+    Put(bytes, 0, wide ? 0x10003u : 3u);
     Put(bytes, 4, 315);
     bytes[8] = avatar ? 1 : 2;
     for (auto offset : {13u, 47u}) {
@@ -56,26 +56,47 @@ std::vector<std::uint8_t> Frozen(bool wide, bool avatar) {
     bytes[293] = 150;
     Put(bytes,
         323,
-        wide ? (avatar ? 0x6a40dc80858a2bfdULL : 0xfe625f1cb47be910ULL)
-             : (avatar ? 0x8adbf5ff9f74135eULL : 0xc6eca6348d4355afULL),
+        wide ? (avatar ? 0xc2244894760a4f76ULL : 0x0d7c760da4d34707ULL)
+             : (avatar ? 0x2f8ad44d00b28775ULL : 0x146dc009b9e50b88ULL),
         8);
     return bytes;
 }
 
+TEST(PlayerBodyContinuation, OrientedBoxScalar) {
+    auto input = Sample(ControllerKind::Avatar);
+    auto& box = input.shapes.shapes[0];
+    box.a = box.b = {25, 350, 0};
+    box.radius = 0;
+    box.half_mm = {300, 25, 125};
+    box.orientation = {0, 0, 707107, 707107};
+    Scalar state;
+    const auto version = Scalar::ControllerVersion(true);
+    ASSERT_TRUE(EncodeContinuation(input, version, state.bytes, state.size));
+    EXPECT_EQ(state.size, 371u);
+    BodyContinuation restored;
+    ASSERT_TRUE(DecodeContinuation(std::span(state.bytes).first(state.size), version, restored));
+    EXPECT_EQ(restored, input);
+    box.orientation.w = 0;
+    EXPECT_FALSE(EncodeContinuation(input, version, state.bytes, state.size));
+    box.orientation = {};
+    box.half_mm.x = 0;
+    EXPECT_FALSE(EncodeContinuation(input, version, state.bytes, state.size));
+}
+
 TEST(PlayerBodyContinuation, Scalars) {
-    static_assert(Scalar::kControllerVersion == 2 && Scalar::kLegacyControllerVersion == 1);
+    static_assert(Scalar::kControllerVersion == 3 && Scalar::kLegacyControllerVersion == 1);
     static_assert(P::WorldSaveService::kTerrainGenerationRevision == 1 &&
                   P::WorldSaveService::kContainerVersion == 2 &&
                   P::WorldSaveService::kIndexedMetadataVersion == 3);
     const auto version = Scalar::ControllerVersion(true);
-    ASSERT_EQ(version, Scalar::ControllerVersion(false) + 1);
+    ASSERT_EQ(version, Scalar::ControllerVersion(false) + 2);
     for (auto kind : {ControllerKind::Player, ControllerKind::Avatar}) {
         auto input = Sample(kind);
         Scalar state;
         ASSERT_TRUE(EncodeContinuation(input, version, state.bytes, state.size));
         const auto bytes = std::span(state.bytes).first(state.size);
         EXPECT_EQ(std::vector<std::uint8_t>(bytes.begin(), bytes.end()),
-                  Frozen(version > 2, kind == ControllerKind::Avatar));
+                  Frozen(version > 3, kind == ControllerKind::Avatar));
         BodyContinuation actual;
         W::ControllerDescriptor descriptor;
         ASSERT_TRUE(W::DescribeController(state, descriptor, &actual));
@@ -100,7 +121,7 @@ TEST(PlayerBodyContinuation, Scalars) {
 
             EXPECT_EQ(actual, input);
         }
-        for (const auto tag : {Scalar::ControllerVersion(false), version + 1}) {
+        for (const auto tag : {Scalar::ControllerVersion(false), version - 1, version + 1}) {
             Scalar unsupported = state;
             Put(unsupported.bytes, 0, tag);
             Put(unsupported.bytes, 323, HashBytes(std::span(unsupported.bytes).first(323)), 8);
@@ -187,7 +208,7 @@ TEST(PlayerBodyContinuation, Scalars) {
 
 TEST(PlayerBodyContinuation, Projection) {
     using Values = luminumbra::core::SimulationIdentityValues;
-    static_assert(Values::kAuthorityRulesRevision == 20);
+    static_assert(Values::kAuthorityRulesRevision == 21);
     Values values;
     const auto live = values.ComputeIdentity();
     const std::string a(64, 'a'), b(64, 'b');

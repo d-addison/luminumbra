@@ -27,83 +27,11 @@
 
 namespace Luminumbra::Client::App {
 
-// Re-bake the combined procgen plant mesh at growth `stageF` and push it to the pass. Young
-// stages -> shallower branch recursion + smaller size; deterministic pure functions.
-void BakeProcgenPlants(ProcgenPlantState& state,
-                       Luminumbra::Rendering::PlantProcgenPass* pp,
-                       float stageF) {
-    if (!pp)
-        return;
-    if (state.plants.empty()) {
-        pp->set_enabled(false);
-        return;
-    }
-    const int kFruiting = static_cast<int>(Luminumbra::Components::PlantStage::Fruiting);
-    const std::uint8_t stage =
-        static_cast<std::uint8_t>(std::clamp(static_cast<int>(stageF), 0, kFruiting));
-    const float growF =
-        0.16f + 0.84f * std::clamp(stageF / static_cast<float>(kFruiting), 0.0f, 1.0f);
-    luminumbra::foliage::PlantEnvDir env;
-    env.sun_dir = state.sunDir;
-    env.phototropism = 0.5f;
-    std::vector<Luminumbra::Rendering::PlantProcgenPass::Vertex> verts;
-    std::vector<std::uint32_t> indices;
-    for (const ProcgenPlantInstance& inst : state.plants) {
-        if (inst.suppressed)
-            continue; // promoted to a sim PlantTag -> the sim tier draws it now
-        const luminumbra::foliage::PlantStructure ps =
-            luminumbra::foliage::GeneratePlant(inst.genome, stage, env);
-        const luminumbra::foliage::ProcMesh pm = luminumbra::foliage::TessellatePlant(ps);
-        const glm::mat3 rot = glm::mat3_cast(inst.rot);
-        const float sc = inst.effScale * growF;
-        const std::size_t leafVertStart = pm.vertices.size() >= ps.leaves.size() * 4u
-                                              ? pm.vertices.size() - ps.leaves.size() * 4u
-                                              : pm.vertices.size();
-        // GENETIC + SEASONAL albedo: leaf greens vary by genome, shifting toward autumn
-        // ochre with the season; bark brown varies subtly per genome.
-        using G = Luminumbra::Components::PlantGene;
-        const float hueVar = inst.genome.gene(G::LeafDensity);
-        const float valVar = inst.genome.gene(G::Hardiness);
-        const glm::vec3 summerLeaf(
-            0.09f + 0.10f * hueVar, 0.32f + 0.22f * valVar, 0.07f + 0.05f * hueVar);
-        const glm::vec3 autumnLeaf(0.42f + 0.10f * hueVar, 0.20f + 0.10f * valVar, 0.05f);
-        const glm::vec3 leafColor =
-            glm::mix(summerLeaf, autumnLeaf, std::clamp(state.season, 0.0f, 1.0f));
-        const glm::vec3 barkColor(0.16f + 0.06f * valVar, 0.10f, 0.06f);
-        const std::uint32_t baseVert = static_cast<std::uint32_t>(verts.size());
-        for (std::size_t vi = 0; vi < pm.vertices.size(); ++vi) {
-            const luminumbra::foliage::ProcVertex& src = pm.vertices[vi];
-            Luminumbra::Rendering::PlantProcgenPass::Vertex v;
-            v.pos = rot * (src.pos * sc) + inst.worldPos;
-            v.normal = glm::normalize(rot * src.normal);
-            const bool isLeaf = vi >= leafVertStart;
-            v.uv = glm::vec2(isLeaf ? 1.0f : 0.0f, src.uv.y);
-            v.color = isLeaf ? leafColor : barkColor;
-            verts.push_back(v);
-        }
-        for (std::uint32_t idx : pm.indices)
-            indices.push_back(baseVert + idx);
-    }
-    state.lastBakedStage = stageF;
-    // Cache the tree mesh so the creature demo can composite creatures on top of it.
-    state.treeVerts = verts;
-    state.treeIndices = indices;
-    if (verts.empty()) {
-        pp->set_enabled(false);
-        return;
-    }
-    const std::uint64_t sig = ((static_cast<std::uint64_t>(state.plants.size()) << 24) ^
-                               static_cast<std::uint64_t>(stageF * 1000.0f)) |
-                              1ull;
-    pp->set_plants(verts, indices, sig);
-    pp->set_enabled(true);
-}
-
 // Plant unification — PROMOTION: turn the decoration-tier scatter plant nearest `aim` (within
 // `reach`) into a SIM-tier PlantTag entity, so the player can tend a wild forest tree into a
 // living, growing, persisting plant. The promoted plant inherits the scatter instance's genome + a
 // grown (Mature) perennial state; the scatter instance is SUPPRESSED (so it is not double-drawn)
-// and the scatter revision bumped (the caller rebuilds the scatter cache). Sim stays bounded —
+// and the caller rebuilds the scatter cache. Sim stays bounded —
 // promotion is gated by player interaction. Returns the new entity, or entt::null if no scatter
 // plant is in reach.
 entt::entity PromoteNearestScatter(ProcgenPlantState& state,
@@ -149,7 +77,6 @@ entt::entity PromoteNearestScatter(ProcgenPlantState& state,
     cl.lifespan_ticks = 4800u;
     cl.species_id = g.species_id;
     inst.suppressed = true;
-    ++state.scatterRevision;
     return e;
 }
 
@@ -186,7 +113,7 @@ void BakeCreatureMarkers(Luminumbra::Rendering::PlantProcgenPass* pp,
             Luminumbra::Rendering::PlantProcgenPass::Vertex v;
             v.pos = p;
             v.normal = glm::normalize(p - c);
-            v.uv = glm::vec2(0.0f, 0.0f); // bark flag -> no wind sway, vertex color albedo
+            v.uv = glm::vec2(0.0f, 0.0f); // marker, no wind sway
             v.color = color;
             verts.push_back(v);
         }

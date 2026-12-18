@@ -39,11 +39,11 @@
 #define STB_IMAGE_RESIZE_IMPLEMENTATION
 #include "stb_image_resize2.h"
 
+#include "kit/KitFinish.h"
+#include "kit/MorphImport.h"
 #include "luminumbra_common/animation/BodyRootPath.h"
 #include "luminumbra_common/animation/RigCompanion.h"
 #include "luminumbra_common/animation/SkinnedMeshFormat.h"
-
-bool process_morph_gltf_checked(const std::string& input_path, const std::string& output_path);
 
 struct Vertex {
     float pos[3];
@@ -166,10 +166,6 @@ bool FiniteAffine(const ImportMatrix& matrix) {
 bool ValidateStaticLocal(const ImportMatrix& local, size_t index);
 
 bool CollectStaticInstances(const cgltf_data* data, std::vector<StaticInstance>& instances) {
-    for (size_t i = 0; i < data->extensions_required_count; ++i) {
-        if (std::strcmp(data->extensions_required[i], "KHR_texture_transform") != 0)
-            return ImportError("extension.unsupported", data->extensions_required[i]);
-    }
     if (data->animations_count != 0)
         return ImportError("static.animation",
                            "Bake a selected static pose before mesh conversion.");
@@ -813,6 +809,7 @@ struct RigImport {
     bool enabled = false;
     std::string sourceSha256;
     luminumbra::body::RigCompanion companion;
+    std::vector<luminumbra::body::RootPathSourceEntry> rootPaths;
 };
 
 constexpr uintmax_t kMaxRigSourceBytes = 4u << 20;
@@ -834,8 +831,11 @@ bool PrepareRigImport(const std::string& input_path,
                       RigImport& rig) {
     const std::filesystem::path source = OutputStem(input_path) + ".body_rig_source.json";
     std::error_code ec;
+    if (std::filesystem::exists(OutputStem(input_path) + ".body_root_source.json", ec) || ec)
+        return ImportError("root.source",
+                           "Move root_paths into the rig source and remove the old sidecar.");
     if (!std::filesystem::exists(source, ec))
-        return true;
+        return !ec || ImportError("rig.source", "Cannot inspect the rig source.");
     std::string text;
     if (std::filesystem::file_size(source, ec) > kMaxRigSourceBytes || !ReadWholeFile(source, text))
         return ImportError("rig.source", "The rig source cannot be read or exceeds 4 MiB.");
@@ -849,7 +849,8 @@ bool PrepareRigImport(const std::string& input_path,
                             : jointNames[i]);
     }
     luminumbra::body::RigError error;
-    if (!luminumbra::body::CompileRigCompanion(text, paths, joints, rig.companion, error))
+    if (!luminumbra::body::CompileRigCompanion(
+            text, paths, joints, rig.companion, error, &rig.rootPaths))
         return ImportError(error.rule.c_str(), error.message);
     rig.sourceSha256 = luminumbra::body::Sha256Hex(text);
     rig.enabled = true;
@@ -859,8 +860,7 @@ bool PrepareRigImport(const std::string& input_path,
 // ----------------------------------------------------------------------------
 // Root-led action paths
 //
-// A sibling "<input stem>.body_root_source.json" (it needs the rig source too) names the rig
-// action paths whose root motion the body follows, each with reviewed integer knots and, when a
+// The rig source names root-led actions in root_paths with reviewed integer knots and, when a
 // clip carries the motion, the clip name. The knots are the authority: a named clip must follow
 // them within one millimetre and one yaw unit at every tick, its root translation and yaw are then
 // removed from the visual track, and the stripped clip must show no residual root motion. Each path
@@ -869,43 +869,33 @@ bool PrepareRigImport(const std::string& input_path,
 // ----------------------------------------------------------------------------
 
 struct StagedRootPath {
+    luminumbra::body::RootPathSourceEntry definition;
     std::string name;
-    std::string clipName; // file name of the stripped clip; empty for procedural paths
     std::string bytes;
 };
 
-bool PrepareRootPaths(const std::string& input_path,
-                      const std::string& output_path,
+bool PrepareRootPaths(const std::string& output_path,
                       const RigImport& rig,
                       const std::vector<Lms2Joint>& joints,
                       std::vector<PreparedClip>& clips,
                       std::vector<StagedRootPath>& baked) {
     namespace body = luminumbra::body;
-    const std::filesystem::path source = OutputStem(input_path) + ".body_root_source.json";
-    std::error_code ec;
-    if (!std::filesystem::exists(source, ec))
+    if (rig.rootPaths.empty())
         return true;
-    if (!rig.enabled)
-        return ImportError("root.source", "A root path source needs the rig source beside it.");
-    std::string text;
-    if (std::filesystem::file_size(source, ec) > kMaxRigSourceBytes || !ReadWholeFile(source, text))
-        return ImportError("root.source", "The root path source cannot be read or exceeds 4 MiB.");
     body::RootPathError error;
-    std::vector<body::RootPathSourceEntry> entries;
-    if (!body::ParseRootPathSource(text, rig.companion.geometry->actionPaths, entries, error))
-        return ImportError(error.rule.c_str(), error.message);
     const auto& bindings = rig.companion.visual->bindings;
     const auto root =
         std::find_if(bindings.begin(), bindings.end(), [](const auto& b) { return b.role == 0; });
     if (root == bindings.end())
         return ImportError("root.joint", "The rig root role binds no joint.");
     const std::string stem = std::filesystem::path(OutputStem(output_path)).filename().string();
-    for (const auto& entry : entries) {
+    for (const auto& entry : rig.rootPaths) {
         body::BakedRootPath out;
         out.authoritySha256 = rig.companion.authoritySha256;
         if (!body::RootPathFromKnots(entry.actionPath, entry.loop, entry.knots, out.path, error))
             return ImportError(error.rule.c_str(), error.message);
         StagedRootPath staged;
+        staged.definition = entry;
         staged.name = stem + ".root_path_" + std::to_string(entry.actionPath) + ".json";
         if (!entry.clip.empty()) {
             const std::string clipPath = OutputStem(output_path) + "." + entry.clip + ".lanim";
@@ -934,7 +924,6 @@ bool PrepareRootPaths(const std::string& input_path,
                                        "rotation more densely.");
             out.clip = entry.clip;
             out.clipSha256 = body::Sha256Hex(EncodeAnimClip(clip->asset));
-            staged.clipName = std::filesystem::path(clipPath).filename().string();
         }
         staged.bytes = body::EncodeBakedRootPath(out);
         baked.push_back(std::move(staged));
@@ -998,12 +987,16 @@ bool PublishRigGeneration(const std::string& input_path,
             return fail("generation.write", "Cannot stage the companion.");
     }
     names.push_back(companionName);
+    std::vector<luminumbra::body::RigRootFile> rootFiles;
     for (const auto& path : rootPaths) {
         std::ofstream out(stage / path.name, std::ios::binary);
         out.write(path.bytes.data(), static_cast<std::streamsize>(path.bytes.size()));
         out.close();
         if (!out)
             return fail("generation.write", "Cannot stage " + path.name);
+        rootFiles.push_back(
+            {path.definition,
+             {path.name, path.bytes.size(), luminumbra::body::Sha256Hex(path.bytes)}});
         names.push_back(path.name);
     }
 
@@ -1027,7 +1020,8 @@ bool PublishRigGeneration(const std::string& input_path,
                                            companionFile,
                                            rig.companion,
                                            luminumbra::body::Sha256Hex(inputBytes),
-                                           rig.sourceSha256);
+                                           rig.sourceSha256,
+                                           rootFiles);
     {
         std::ofstream out(stage / manifestName, std::ios::binary);
         out.write(manifest.data(), static_cast<std::streamsize>(manifest.size()));
@@ -1041,25 +1035,6 @@ bool PublishRigGeneration(const std::string& input_path,
     luminumbra::body::RigError error;
     if (!luminumbra::body::VerifyRigGeneration(stage / manifestName, verified, error))
         return fail(error.rule.c_str(), error.message);
-    // Read every baked root path back as a runtime would: canonical, bound to this companion and
-    // to the stripped clip bytes that were staged with it.
-    for (const auto& path : rootPaths) {
-        std::string bytes;
-        luminumbra::body::BakedRootPath readback;
-        luminumbra::body::RootPathError rootError;
-        if (!ReadWholeFile(stage / path.name, bytes) ||
-            !luminumbra::body::ReadBakedRootPath(bytes, readback, rootError))
-            return fail("root.baked", path.name + ": " + rootError.message);
-        std::string clipBytes;
-        const bool clipBound =
-            path.clipName.empty()
-                ? readback.clipSha256.empty()
-                : ReadWholeFile(stage / path.clipName, clipBytes) &&
-                      readback.clipSha256 == luminumbra::body::Sha256Hex(clipBytes);
-        if (readback.authoritySha256 != verified.companion.authoritySha256 || !clipBound)
-            return fail("root.baked", path.name + " is stale against the staged generation.");
-    }
-
     struct Moved {
         fs::path dest;
         fs::path prev;
@@ -1206,9 +1181,6 @@ bool ReadInfluences(const std::vector<InfluenceSet>& sets,
 bool process_skinned_gltf(cgltf_data* data,
                           const std::string& input_path,
                           const std::string& output_path) {
-    for (size_t i = 0; i < data->extensions_required_count; ++i)
-        if (std::strcmp(data->extensions_required[i], "KHR_texture_transform") != 0)
-            return ImportError("extension.unsupported", data->extensions_required[i]);
     std::vector<const cgltf_node*> selected;
     if (!SelectedSceneNodes(data, selected))
         return false;
@@ -1364,7 +1336,7 @@ bool process_skinned_gltf(cgltf_data* data,
     if (!PrepareAnimationClips(data, output_path, joints, clips))
         return false;
     std::vector<StagedRootPath> rootPaths;
-    if (!PrepareRootPaths(input_path, output_path, rig, joints, clips, rootPaths))
+    if (!PrepareRootPaths(output_path, rig, joints, clips, rootPaths))
         return false;
 
     const auto writeMesh = [&](const std::string& path) {
@@ -1806,7 +1778,7 @@ static size_t g_max_tris = 0;
 // NOLINTNEXTLINE(cppcoreguidelines-avoid-non-const-global-variables)
 static int g_only_primitive = -1;
 
-bool process_gltf_checked(const std::string& input_path, const std::string& output_path) {
+static bool ProcessMesh(const std::string& input_path, const std::string& output_path, bool kit) {
     cgltf_options options = {};
     cgltf_data* data = nullptr;
     if (cgltf_parse_file(&options, input_path.c_str(), &data) != cgltf_result_success) {
@@ -1814,6 +1786,11 @@ bool process_gltf_checked(const std::string& input_path, const std::string& outp
         return false;
     }
 
+    if (kit && (data->file_type != cgltf_file_type_glb || data->buffers_count != 1 ||
+                data->buffers[0].uri)) {
+        cgltf_free(data);
+        return ImportError("kit.buffer", "Kit parts require one embedded GLB buffer.");
+    }
     if (cgltf_load_buffers(&options, data, input_path.c_str()) != cgltf_result_success) {
         cgltf_free(data);
         return ImportError("mesh.buffer", "Could not load glTF buffers for: " + input_path);
@@ -1828,6 +1805,21 @@ bool process_gltf_checked(const std::string& input_path, const std::string& outp
         std::cerr << "Error: Invalid glTF data: " << input_path << std::endl;
         cgltf_free(data);
         return false;
+    }
+
+    if (kit) {
+        if (!Luminumbra::Kit::ValidateKitMaterials(*data)) {
+            cgltf_free(data);
+            return false;
+        }
+    } else {
+        for (size_t i = 0; i < data->extensions_required_count; ++i) {
+            if (std::strcmp(data->extensions_required[i], "KHR_texture_transform") != 0) {
+                ImportError("extension.unsupported", data->extensions_required[i]);
+                cgltf_free(data);
+                return false;
+            }
+        }
     }
 
     // Skinned assets take the LMS2 path; unskinned input continues through the
@@ -2022,6 +2014,10 @@ bool process_gltf_checked(const std::string& input_path, const std::string& outp
     return static_cast<bool>(outFile);
 }
 
+bool process_gltf_checked(const std::string& input_path, const std::string& output_path) {
+    return ProcessMesh(input_path, output_path, false);
+}
+
 void process_gltf(const std::string& input_path, const std::string& output_path) {
     (void)process_gltf_checked(input_path, output_path);
 }
@@ -2034,6 +2030,7 @@ int main(int argc, char* argv[]) {
                      "<output.lmesh|output.ltex|output.lmorph> "
                      "[target_size] [--preview-png] [--max-tris N]"
                   << std::endl;
+        std::cerr << "  --kit: enforce kit GLB material rules for mesh or morph output\n";
         std::cerr << "  --max-tris N: for.lmesh output, simplify toward N triangles, bounded by "
                      "topology and error (LOD0)"
                   << std::endl;
@@ -2071,12 +2068,16 @@ int main(int argc, char* argv[]) {
     };
 
     if (ends_with(output_path, ".lmorph")) {
-        if (argc != 3) {
+        const bool kit = argc == 4 && std::string(argv[3]) == "--kit";
+        if (argc != 3 && !kit) {
             std::cerr
                 << "Error: The static morph profile accepts no LOD/texture/primitive switches\n";
             return 1;
         }
-        return process_morph_gltf_checked(argv[1], output_path) ? 0 : 1;
+        return process_morph_gltf_checked(
+                   argv[1], output_path, kit ? Luminumbra::Kit::ValidateKitMaterials : nullptr)
+                   ? 0
+                   : 1;
     }
 
     if (ends_with(output_path, ".ltex")) {
@@ -2148,6 +2149,7 @@ int main(int argc, char* argv[]) {
     // budgets. The renderer (Luminumbra::Rendering::LodMeshPath / SelectTreeLod)
     // picks these by camera distance; missing variants fall back to LOD0. This is
     // a render-only optimization and does not change the LOD0 output.
+    bool kit = false;
     bool emit_lods = false;
     for (int a = 3; a < argc; ++a) {
         const std::string arg = argv[a];
@@ -2165,6 +2167,8 @@ int main(int argc, char* argv[]) {
                 std::cerr << "Error: --primitive needs an integer" << std::endl;
                 return 1;
             }
+        } else if (arg == "--kit") {
+            kit = true;
         } else if (arg == "--emit-lods") {
             emit_lods = true;
         } else {
@@ -2173,7 +2177,7 @@ int main(int argc, char* argv[]) {
         }
     }
     g_max_tris = max_tris;
-    if (!process_gltf_checked(argv[1], output_path))
+    if (!ProcessMesh(argv[1], output_path, kit))
         return 1;
 
     if (emit_lods) {
@@ -2196,7 +2200,7 @@ int main(int argc, char* argv[]) {
             const std::string lod_path = stem + ".lod" + std::to_string(lod) + kExt;
             std::cout << "Emitting LOD" << lod << " (target " << g_max_tris << " tris) -> '"
                       << lod_path << "'" << std::endl;
-            if (!process_gltf_checked(argv[1], lod_path))
+            if (!ProcessMesh(argv[1], lod_path, kit))
                 return 1;
         }
     }

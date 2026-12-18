@@ -1,5 +1,7 @@
 #pragma once
 
+#include "input/UiInputSettings.h"
+
 #include <array>
 #include <bitset>
 #include <cstddef>
@@ -9,6 +11,7 @@ namespace Luminumbra::Client::App {
 enum class InputOwner {
     Gameplay,
     Developer,
+    PhotoTools,
     RmlUi,
     Unfocused
 };
@@ -34,6 +37,8 @@ public:
     // Fixed storage bounds context operations and key tracking without allocations.
     static constexpr std::size_t kMaxContexts = 32;
     static constexpr std::size_t kKeyCount = 512;
+    static constexpr std::size_t kButtonCount = 8;
+    using ButtonSet = std::bitset<kButtonCount>;
     using KeySet = std::bitset<kKeyCount>;
 
     UiInputService() = default;
@@ -57,9 +62,15 @@ public:
     void KeyUp(int key);
     bool KeyQuarantined(int key) const;
     bool GameplayKeyAllowed(int key) const;
+    void ButtonDown(int button);
+    void ButtonUp(int button);
+    bool ButtonQuarantined(int button) const;
+    void SetSettings(Input::UiInputSettings settings);
+    const Input::UiInputSettings& Settings() const;
     // Hosts clear queued actions on Revision changes; synthetic releases are also available.
     void ReleaseHeldInput();
     KeySet TakeReleasedKeys();
+    ButtonSet TakeReleasedButtons();
     std::uint64_t Revision() const;
 
 private:
@@ -77,9 +88,35 @@ private:
     std::uint64_t m_nextId = 1;
     std::uint64_t m_revision = 0;
     bool m_windowFocused = true;
-    KeySet m_held;
-    KeySet m_quarantined;
-    KeySet m_released;
+    // Physical state survives a synthetic release. Only a physical up re-arms
+    // the control, even if several ownership changes occur before the next poll.
+    template<std::size_t Count>
+    struct Controls {
+        std::bitset<Count> held, quarantined, released;
+        static bool Valid(int code) {
+            return code >= 0 && static_cast<std::size_t>(code) < Count;
+        }
+        void Down(int code) {
+            if (Valid(code))
+                held.set(static_cast<std::size_t>(code));
+        }
+        void Up(int code) {
+            if (Valid(code)) {
+                held.reset(static_cast<std::size_t>(code));
+                quarantined.reset(static_cast<std::size_t>(code));
+            }
+        }
+        bool Blocked(int code) const {
+            return !Valid(code) || quarantined.test(static_cast<std::size_t>(code));
+        }
+        void Release() {
+            released |= held & ~quarantined;
+            quarantined |= held;
+        }
+    };
+    Controls<kKeyCount> m_keys;
+    Controls<kButtonCount> m_buttons;
+    Input::UiInputSettings m_settings;
 };
 
 // The service must outlive its scoped registrations. Destruction removes even a

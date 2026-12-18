@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <string_view>
 #include <vector>
 
@@ -81,6 +82,24 @@ inline constexpr std::array<std::string_view, static_cast<std::size_t>(SimBudget
                             "server_streaming",
                             "server_water"};
 
+// Current CPU payload and high-water mark at completed tick boundaries.
+enum class SimResidency : std::uint8_t {
+    StreamedSdf,
+    StreamedHeightmap,
+    StreamedMesh,
+    Count
+};
+inline constexpr std::array<std::string_view, static_cast<std::size_t>(SimResidency::Count)>
+    kSimResidencyNames{"streamed_sdf", "streamed_heightmap", "streamed_mesh"};
+
+struct SimResidencyStats {
+    std::uint64_t resident_bytes = 0;
+    std::uint64_t peak_bytes = 0;
+    std::uint64_t count = 0;
+    bool observed = false;
+    bool operator==(const SimResidencyStats&) const = default;
+};
+
 struct SimBudgetSample {
     std::uint64_t tick = 0;
     std::uint64_t work = 0;
@@ -112,6 +131,7 @@ public:
             stage.clear();
         for (auto& counter : work_items_)
             counter.clear();
+        residency_ = {};
     }
     [[nodiscard]] const Samples& SamplesByStage() const {
         return samples_;
@@ -123,7 +143,7 @@ public:
         auto& samples = samples_[static_cast<std::size_t>(stage)];
         // Resume can revisit a stage within one host tick. Measure the whole opportunity.
         if (!samples.empty() && samples.back().tick == tick) {
-            samples.back().work += work;
+            AddWork(samples.back().work, work);
             samples.back().duration_ms += duration_ms;
         } else {
             samples.push_back({tick, work, duration_ms});
@@ -131,16 +151,31 @@ public:
     }
 
     void RecordWork(SimWork counter, std::uint64_t tick, std::uint64_t work) {
-        if (enabled_)
-            work_items_[static_cast<std::size_t>(counter)].push_back({tick, work});
+        if (!enabled_)
+            return;
+        auto& samples = work_items_[static_cast<std::size_t>(counter)];
+        if (!samples.empty() && samples.back().tick == tick)
+            AddWork(samples.back().work, work);
+        else
+            samples.push_back({tick, work});
     }
     [[nodiscard]] const auto& WorkItems() const {
         return work_items_;
     }
 
+    void RecordResidency(SimResidency cls, std::uint64_t bytes, std::uint64_t count) {
+        if (!enabled_)
+            return;
+        auto& stats = residency_[static_cast<std::size_t>(cls)];
+        stats = {bytes, std::max(stats.peak_bytes, bytes), count, true};
+    }
+    [[nodiscard]] const auto& Residency() const {
+        return residency_;
+    }
+
     // Deliberately excludes all wall-clock values, including in replay validation.
     [[nodiscard]] bool WorkMatches(const SimBudgetTelemetry& other) const {
-        if (work_items_ != other.work_items_)
+        if (work_items_ != other.work_items_ || residency_ != other.residency_)
             return false;
         for (std::size_t stage = 0; stage < samples_.size(); ++stage) {
             const auto& left = samples_[stage];
@@ -160,7 +195,7 @@ public:
         const auto& samples = samples_[static_cast<std::size_t>(stage)];
         durations.reserve(samples.size());
         for (const auto& sample : samples) {
-            result.work_total += sample.work;
+            AddWork(result.work_total, sample.work);
             durations.push_back(sample.duration_ms);
         }
         result.samples = samples.size();
@@ -230,7 +265,13 @@ public:
     };
 
 private:
+    // A wrapped total could otherwise pass a lower cap.
+    static void AddWork(std::uint64_t& total, std::uint64_t work) {
+        total += std::min(work, std::numeric_limits<std::uint64_t>::max() - total);
+    }
+
     bool enabled_ = false;
+    std::array<SimResidencyStats, kSimResidencyNames.size()> residency_{};
     Samples samples_;
     // Finite captures only, with the same lifetime/reset policy as stage traces.
     std::array<std::vector<SimWorkSample>, kSimWorkNames.size()> work_items_;

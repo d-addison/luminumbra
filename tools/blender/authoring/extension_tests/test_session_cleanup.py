@@ -14,7 +14,7 @@ EXTENSION = Path(__file__).resolve().parents[1] / "extension"
 class SessionCleanup(unittest.TestCase):
     def setUp(self):
         self.bpy = MagicMock()
-        self.bpy.app.version = (5, 2, 4)
+        self.bpy.app.version = (5, 2, 5)
         self.bpy.types.Operator = type("Operator", (), {})
         self.bpy.types.Panel = type("Panel", (), {})
         self.bpy.types.Scene = type("Scene", (), {})
