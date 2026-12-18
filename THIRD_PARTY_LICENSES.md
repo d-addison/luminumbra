@@ -17,8 +17,12 @@ Dependencies are obtained in one of two ways, noted per entry:
 | Project | Use | License |
 | --- | --- | --- |
 | [FastNoise2](https://github.com/Auburn/FastNoise2) | Coherent noise for terrain generation | MIT |
+| [Basis Universal v1_60](https://github.com/BinomialLLC/basis_universal/tree/v1_60) | Kit KTX2 encoder and transcoder | Apache-2.0. See `vendor/basisu/LICENSE` and bundled component notices in `vendor/basisu/LICENSES/` and the sources. |
+| [Zstandard](https://github.com/facebook/zstd) | UASTC supercompression in Basis Universal | BSD-3-Clause, reproduced in `vendor/basisu/zstd/LICENSE` |
 | [RenderDoc](https://github.com/baldurk/renderdoc) (`renderdoc_app.h` only) | In-application graphics capture API | MIT |
 | fdlibm | Binary64 script trigonometric kernels and constants | Sun permissive notice (below) |
+
+The Basis Universal source archive and SHA-256 are recorded in `vendor/basisu/CMakeLists.txt`. The local BC5 correction forwards the requested normal channels to the UASTC transcoder. Two debug assertions specify uint64_t to resolve overloaded shifts on LP64.
 
 The FastNoise2 copy in `vendor/fastnoise` includes a local correction to AVX
 reciprocal and reciprocal-square-root evaluation. A separate translation unit

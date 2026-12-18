@@ -249,6 +249,23 @@ class PartsLibraryTest(unittest.TestCase):
                 parts.admit(self.kit, self.source, "checker", "processor")
             run.assert_not_called()
 
+    def test_texture_counts_deduplicate_source_and_check_compiled_bytes(self):
+        mesh = self.base / "part.lmesh"
+        rows = []
+        for n in range(2):
+            path = Path(f"{mesh}.{n}.ktx2")
+            path.write_bytes(b"data")
+            rows.append(dict(image=3, suffix=f".{n}.ktx2", source_bytes=50, ktx2_bytes=4,
+                             rgba8_bytes=64, desktop_bytes=16, sha256=identity(path)["sha256"]))
+        Path(f"{mesh}.textures.json").write_text(json.dumps({
+            "schema": "luminumbra.kit_textures.v1", "maps": rows}), encoding="utf-8")
+        self.assertEqual(parts.texture_counts(mesh),
+                         dict(source_bytes=50, ktx2_bytes=8, rgba8_bytes=128, desktop_bytes=32))
+        for damage in (b"dat", b"dAta"):
+            path.write_bytes(damage)
+            with self.assertRaisesRegex(ValueError, "KTX2 byte count or SHA-256 mismatch"):
+                parts.texture_counts(mesh)
+
     def test_successful_processor_must_emit_readable_mesh(self):
         def compile_mesh(command, **kwargs):
             if command[0] == "processor":

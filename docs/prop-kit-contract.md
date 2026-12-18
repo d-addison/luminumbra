@@ -123,7 +123,8 @@ limit checks the texture itself. Decode base colour from sRGB before multiplying
 by the linear RGB factors and taking luminance with weights 0.2126, 0.7152 and
 0.0722. Without a texture use the factors directly.
 
-Embed non-interlaced 8-bit RGB or RGBA PNGs in buffer views for these two maps
+Embed non-interlaced 8-bit RGB or RGBA PNGs or
+[kit KTX2 images](@ref prop-kit-textures) in buffer views for these two maps
 (up to 16,777,216 pixels each). Use the named UV set for each map. Each texel
 covered by the material's indexed UV triangles counts once after sampler wrapping.
 Unused atlas regions do not count. Percentiles use nearest rank and an even
@@ -132,10 +133,69 @@ visits per material, including repeated triangles and colour checks.
 
 Only the kit and morph profiles admit the material extensions
 `KHR_materials_specular`, `KHR_materials_sheen` and `KHR_materials_clearcoat`
-where the table allows them. Other extensions, including transmission and
+where the table allows them. Other material extensions, including transmission and
 emissive strength, remain outside these profiles. Keep `tools/blender/kit_finish.py`
 and `tools/blender/kit_finish.json` beside the validator for kit checks. The
 processor embeds the same JSON limits at build time.
+
+### Kit texture delivery {#prop-kit-textures}
+
+Use an embedded PNG as before, or put `KHR_texture_basisu` on the glTF texture
+and point its `source` to an embedded `image/ktx2` image. List the extension in
+`extensionsUsed` and require it if there is no core PNG source. When both are
+present the Basis image wins, including during finish validation. A broken
+Basis image fails admission even if the PNG is valid. The ordinary GLB profile
+is unchanged. Keep `tools/blender/kit_basis.py` beside the validator. For KTX2
+inputs put `asset_processor` on PATH or set `LUMINUMBRA_ASSET_PROCESSOR` to the
+executable so Python can use the same decoder as native admission.
+
+`asset_processor part.glb part.lmesh --kit` emits `part.lmesh.textures.json`
+and numbered `part.lmesh.N.ktx2` files. Ship these together. The index records
+the source material, slot, UV set, sampler, map kind, image index, SHA-256 and
+byte counts. A shared packed image for occlusion and metallic-roughness uses
+one output. The mesh ABI, ordinary PNG import and standalone `.ltex` stay
+unchanged. Existing KTX2 payloads pass through byte for byte after validation.
+New encodes also carry a `luminumbra.payloadSha256` KTX key for the bytes
+following the key/value section, covering the codebook and all mip levels.
+The loader checks it when present. External GLBs retain the bundle SHA-256 pin.
+
+| Map | Transfer | PNG encoding | Maximum RMS error per RGB channel | Preferred GPU format |
+| --- | --- | --- | ---: | --- |
+| Base colour | sRGB | ETC1S quality 200 for opaque inputs, otherwise UASTC | 10 | BC1 for opaque ETC1S, BC7 otherwise |
+| Emissive | sRGB | Same as base colour | 10 | Same as base colour |
+| Tangent normal | Linear | UASTC | 8 | BC5, storing red and green |
+| Occlusion, roughness, metallic (ORM) | Linear | UASTC | 8 | BC7 |
+
+Use UASTC level 3 with Zstandard level 6. The pinned encoder runs single threaded.
+Measure mip zero after decoding to RGBA8 against the source PNG in byte units.
+The alpha bound is 4 for every map. Retry over-budget ETC1S with UASTC and
+refuse over-budget UASTC. Generate box-filtered mips down to 1×1, with colour
+filtered in linear light and normals renormalized. Supply a complete chain
+for embedded KTX2 as well. Use 2D images with the default right/down orientation,
+straight alpha and no swizzle. The maximum axis is 16,384 texels.
+
+`Kit::LoadTextures` verifies and transcodes all levels at load. The OpenGL static
+pass reconstructs positive normal Z from BC5. Backends can use BC7 if BC1 or
+BC5 is unavailable and RGBA8 when no suitable block format is supported.
+The software GL gate compares the same triangle rendered from PNG and KTX2
+with both desktop formats and forced RGBA8. Coverage must be identical. Over
+covered RGB samples the mean absolute error must be at most 5 and the maximum
+at most 20 in 8-bit output.
+
+`tools/assets/parts_library.py admit` sums actual selected input image bytes once
+per image in each GLB and subtracts the emitted KTX2 payload sizes. VRAM savings
+compare all RGBA8 mip bytes with all desktop block bytes, including partial
+4×4 blocks. Both counts exclude geometry, metadata and driver allocation overhead.
+The two GLBs in `atlas-fixture-v1` have no maps, so both savings are zero bytes.
+For a textured control, `WorldContentKitTextures` generates a 64×32 part with
+four distinct images and five bindings. On the Linux reference build the PNGs
+total 8,784 bytes and the KTX2 files 7,348 bytes. The complete chains use
+43,696 bytes as RGBA8 and 8,304 bytes as BC1, BC5 and BC7.
+
+Enable `LUMINUMBRA_ENABLE_STATIC_PREVIEW` for `WorldContentKitTextureSoftwareGL`
+on Linux. It calls `StaticRenderer::LoadKitTextures` with the authored material
+index. With `LUMINUMBRA_ENABLE_DILIGENT`, `WorldContentKitDiligent` also creates
+sampled textures through the headless GL and Vulkan devices.
 
 ### Glass
 
