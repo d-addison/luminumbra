@@ -120,6 +120,8 @@ luminumbra_configure_first_party_target(terrain_analysis)
 
 add_executable(atlas_features_test
     rendering/atlas_emission_test.cpp
+    rendering/atlas_fall_test.cpp
+    ../src/luminumbra_client/rendering/WaterfallDetect.cpp
     rendering/liquid_body_test.cpp
 )
 target_include_directories(atlas_features_test PRIVATE ../src ../src/luminumbra_client)
