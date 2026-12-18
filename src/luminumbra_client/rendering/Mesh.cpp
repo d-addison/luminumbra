@@ -165,7 +165,11 @@ std::unique_ptr<MeshPayload> MeshLoader::Read(const std::string& path, bool opti
     std::size_t uploadBytes = 0;
     const auto maximumRead =
         static_cast<std::uintmax_t>(std::numeric_limits<std::streamsize>::max());
-    if (!inFile || actualSize < 0 || static_cast<std::uintmax_t>(actualSize) != expectedSize ||
+    const bool has_glass =
+        header.magic == Authoring::kLMeshMagic &&
+        static_cast<std::uintmax_t>(actualSize) == expectedSize + sizeof(Authoring::LMeshGlass);
+    if (!inFile || actualSize < 0 ||
+        (!has_glass && static_cast<std::uintmax_t>(actualSize) != expectedSize) ||
         vertexBytes > maximumRead || indexBytes > maximumRead ||
         !mesh_upload_bytes(header.vertexCount, sizeof(Vertex), header.indexCount, uploadBytes)) {
         LUMINUMBRA_CORE_ERROR("Mesh file size mismatch for: {}", resolvedPath.string());
@@ -187,7 +191,8 @@ std::unique_ptr<MeshPayload> MeshLoader::Read(const std::string& path, bool opti
     }
 
     auto payload = std::make_unique<MeshPayload>();
-    if (!Authoring::ReadLMeshMaterial(inFile, header.magic, payload->material)) {
+    if (!Authoring::ReadLMeshMaterial(inFile, header.magic, payload->material) ||
+        (has_glass && !Authoring::ReadLMeshGlass(inFile, payload->material, payload->glass))) {
         LUMINUMBRA_CORE_ERROR("Invalid compiled mesh material: {}", resolvedPath.string());
         return nullptr;
     }
@@ -311,6 +316,7 @@ std::unique_ptr<Mesh> MeshLoader::Adopt(const MeshPayload& payload) {
     mesh->indexCount = static_cast<uint32_t>(payload.indices.size());
     mesh->jointCount = payload.jointCount;
     mesh->material = payload.material;
+    mesh->glass = payload.glass;
     mesh->boundingSphere = payload.boundingSphere;
     if (skinned) {
         LUMINUMBRA_CORE_INFO("Loaded skinned mesh '{}' ({} verts, {} indices, {} joints)",
