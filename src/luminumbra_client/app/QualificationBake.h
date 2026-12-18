@@ -192,7 +192,12 @@ nlohmann::json qualification_checkpoint(Session& session,
                          {"bricks", bricks},
                          {"digest", content_digest_hex(hash)}});
     }
-    return {{"edit_tick", edit.tick},
+    return {{"edit",
+             {{"name", edit.name},
+              {"tick", edit.tick},
+              {"position", edit.position},
+              {"radius", edit.radius}}},
+            {"edit_tick", edit.tick},
             {"edit_frame", edit_frame},
             {"tick", *script.commit_and_bake},
             {"frame", frame},

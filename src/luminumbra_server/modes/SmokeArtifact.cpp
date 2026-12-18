@@ -123,13 +123,17 @@ int WriteSmokeArtifact(const ServerCliOptions& options,
         !options.sim_budget || first.sim_budget.WorkMatches(replay.sim_budget);
     if (!sim_budget_match)
         LUMINUMBRA_CORE_ERROR("Simulation budget work trace does not match replay");
-    // Budget profile violations fail the smoke. Unevaluated profile entries do not. The verdict
-    // is recomputed identically by AppendSimBudgetEnforcement when the artifact is written.
-    const bool sim_budget_profile_ok =
-        !options.sim_budget_profile ||
-        EvaluateSimBudgetProfile(*options.sim_budget_profile, first.sim_budget).no_violation;
-    if (!sim_budget_profile_ok)
-        LUMINUMBRA_CORE_ERROR("Simulation budget profile violated (see sim_budget.enforcement)");
+    // WorkMatches also compares the sampled residency peaks and final values.
+    bool sim_budget_profile_ok = true;
+    if (options.sim_budget_profile) {
+        const auto verdict =
+            EvaluateSimBudgetProfile(*options.sim_budget_profile, first.sim_budget);
+        sim_budget_profile_ok = first.sim_budget.Enabled() && replay.sim_budget.Enabled() &&
+                                verdict.no_violation && verdict.coverage_complete;
+        if (!sim_budget_profile_ok)
+            LUMINUMBRA_CORE_ERROR(
+                "Simulation budget exceeded or incomplete (see sim_budget.enforcement)");
+    }
     const bool passed = sim_budget_match && deterministic && sim_budget_profile_ok &&
                         first.ticks.ticks_executed == options.ticks &&
                         replay.ticks.ticks_executed == options.ticks && first.chunks_streamed > 0 &&

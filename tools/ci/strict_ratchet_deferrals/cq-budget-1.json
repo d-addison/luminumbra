@@ -1,0 +1,1 @@
+{"schema": 1, "full_tree_inputs": "f3d70ad2bcda5ed150a9293f6526a6619e787f599764d2ddc9295dff028a57fc", "reason": "Smoke budget enforcement changes test/CMakeLists.txt, which selects every compiler unit; the changed server and simulation sources are covered by the per-file ratchet and clang-tidy jobs."}
