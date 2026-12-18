@@ -3,10 +3,10 @@
 // Continuous body sweeps in fixed arithmetic.
 //
 // Engine values only: no Jolt, ECS or client types appear here. A body is a
-// small set of capsules in its own frame (yawed about +Y at the body origin).
+// small set of capsules and oriented boxes in its own frame (yawed about +Y at the body origin).
 // Obstacles are candidates in integer millimetres: terrain triangles taken
 // from a frozen PreparedCollisionView, explicit solids as analytic yawed boxes
-// with their per-tick motion, and other bodies' capsules. RelativeCast advances
+// with their per-tick motion, and other bodies' shapes. RelativeCast advances
 // every (shape, candidate) pair conservatively over the cast window, so a thin
 // wall or a corner swept by a rotating secondary shape stops the body even
 // when both end poses are clear.
@@ -31,6 +31,7 @@
 #include <limits>
 #include <span>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace luminumbra::body {
@@ -184,15 +185,25 @@ struct YawRotation {
 
 // ----- body shapes -------------------------------------------------------------
 
-// A capsule in the body frame. A sphere has a == b.
+// Capsules have segment ends a,b and a radius. For a box a == b is the
+// centre, radius is zero and the local axes include the complete rig rotation.
 struct SweepShape {
     std::uint16_t role = 0; // RigShape::role
     std::uint8_t index = 0; // position in the compiled set
     Vec3i a{};              // segment ends, mm, body frame
     Vec3i b{};
     std::int64_t radius = 0; // mm
+    Vec3i half_mm{};
+    QQuat orientation{};
+    [[nodiscard]] bool box() const {
+        return half_mm != Vec3i{};
+    }
     friend constexpr bool operator==(const SweepShape&, const SweepShape&) = default;
 };
+
+// Body-frame extents about a segment end or box centre.
+[[nodiscard]] Vec3i ShapeExtent(const SweepShape& shape);
+[[nodiscard]] bool ValidSweepBox(Vec3i half, QQuat orientation);
 
 struct SweepShapeSet {
     std::size_t count = 0;
@@ -202,8 +213,8 @@ struct SweepShapeSet {
 
 // Compiles the structural (non-sensor) shapes of `stance` from the rig's rest
 // frames with integer quaternion maths. A capsule's segment spans its half
-// height along the shape's local +Y; a box becomes the capsule that contains
-// it. More than kSweepShapeBudget structural shapes is ShapeBudget.
+// height along the shape's local +Y. Boxes retain their oriented faces.
+// More than kSweepShapeBudget structural shapes is ShapeBudget.
 [[nodiscard]] SweepFault
 CompileShapeSet(const RigGeometry& rig, std::size_t stance, SweepShapeSet& out);
 
@@ -212,7 +223,7 @@ CompileShapeSet(const RigGeometry& rig, std::size_t stance, SweepShapeSet& out);
 enum class CandidateKind : std::uint8_t {
     Triangle = 1,  // a static terrain face
     Box = 2,       // an explicit solid, moving by its descriptor
-    BodyShape = 3, // one capsule of another body
+    BodyShape = 3, // one shape of another body
 };
 
 // Obstruction priority: lower values win ties at equal toi.
@@ -244,7 +255,7 @@ struct SweepCandidate {
     std::array<std::int64_t, 3> origin_mm{};
     std::int32_t yaw = 0;
     // Triangle: vertices b and c relative to a. Body: segment ends in the body
-    // frame.
+    // frame, or p == q at the box centre.
     Vec3i p{};
     Vec3i q{};
     Vec3i half_mm{};         // box half extents
@@ -252,6 +263,7 @@ struct SweepCandidate {
     // Motion over the whole tick.
     std::array<std::int32_t, 3> delta_mm{};
     std::int32_t delta_yaw = 0;
+    QQuat orientation{}; // box local rotation before body yaw
     friend constexpr bool operator==(const SweepCandidate&, const SweepCandidate&) = default;
 };
 
@@ -278,7 +290,7 @@ void FinalizeCandidates(CandidateSet& set);
 [[nodiscard]] SweepFault BoxCandidate(const SolidDescriptor& solid, SweepCandidate& out);
 // Converts one terrain triangle; vertices round to the nearest mm.
 [[nodiscard]] SweepFault TriangleCandidate(const Triangle& triangle, SweepCandidate& out);
-// The capsules of a body as candidates moving with that body.
+// The structural shapes of a body as candidates moving with that body.
 [[nodiscard]] SweepFault BodyCandidates(const BodyKey& key,
                                         const SweepShapeSet& shapes,
                                         const std::array<std::int64_t, 3>& origin_mm,
@@ -318,6 +330,7 @@ struct SweepMotion {
     std::int32_t delta_yaw = 0;
     std::uint32_t window_begin = 0;
     std::uint32_t window_end = kToiOne;
+    bool material_contact = false; // shield coverage excludes movement clearance
 };
 
 struct SweepHit {
@@ -408,6 +421,9 @@ struct PairContact {
 struct PairResolution {
     SweepFault fault = SweepFault::None;
     std::uint32_t pairs_tested = 0;
+    // Indices in typed-key order. The first pass includes all overlapping
+    // bounds for integration. A material recheck lists just blocking pairs.
+    std::vector<std::pair<std::size_t, std::size_t>> neighbours;
     std::vector<PairContact> contacts; // ordered by (toi, first, second, hit order)
 };
 
@@ -415,7 +431,11 @@ struct PairResolution {
 // key against higher) and orders the contacts. The result does not depend on
 // the input order. The 65th overlapping pair stops with PairBudget; contacts
 // already certified in key order are kept.
-[[nodiscard]] SweepFault
-ResolveBodyPairs(std::span<const SweepBody> bodies, WorkBudget& budget, PairResolution& out);
+[[nodiscard]] SweepFault ResolveBodyPairs(std::span<const SweepBody> bodies,
+                                          WorkBudget& budget,
+                                          PairResolution& out,
+                                          bool material_contact = false);
+
+[[nodiscard]] bool PairBefore(const PairContact& a, const PairContact& b);
 
 } // namespace luminumbra::body

@@ -150,6 +150,7 @@ jobs:
       CXX: g++
       CCACHE_COMPILERCHECK: content
       CCACHE_MAXSIZE: 1200M
+      CCACHE_SLOPPINESS: pch_defines,time_macros
     defaults:
       run:
         shell: python3 -I -B tools/ci/image/runner.py run {0}

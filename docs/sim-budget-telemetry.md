@@ -2,7 +2,10 @@
 
 Regional resume can revisit a stage several times during one host tick. The
 collector sums those visits into one stage sample for that tick, including their
-work and measured durations. Integer work-item observations remain independent.
+work and measured durations. Independent work counters also sum repeated
+observations within the same tick. The [smoke profile](@ref smoke-budget-profiles)
+can cap either series. Only an explicit residency request enables the additional
+payload scan.
 The parameterised 3,600-tick parity test retains three passes per region mode,
 comparing telemetry work, world hashes and saves without adding another long test
 to the sanitizer shards.

@@ -1,0 +1,11 @@
+{
+  "id": "annual",
+  "perennial": false,
+  "lifespan_ticks": 1000,
+  "genes": {
+    "GrowthRate": [0.4, 0.6],
+    "MaxScale": [0.4, 0.6],
+    "ColdTolerance": [0.2, 0.4],
+    "HeatTolerance": [0.6, 0.8]
+  }
+}

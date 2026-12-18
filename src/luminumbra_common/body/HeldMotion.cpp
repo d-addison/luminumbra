@@ -148,9 +148,10 @@ SweepFault PlaceHeld(const GripBinding& grip,
     std::int64_t low = std::numeric_limits<std::int64_t>::max();
     for (std::size_t i = 0; i < shapes.count; ++i) {
         const auto& shape = shapes.shapes[i];
+        const auto extent = ShapeExtent(shape).y;
         for (const auto& end : {shape.a, shape.b}) {
-            if (end.y - shape.radius < low) {
-                low = end.y - shape.radius;
+            if (end.y - extent < low) {
+                low = end.y - extent;
                 foot = RotateYaw(RotationOf(path.pose.yaw), end);
             }
         }
@@ -259,32 +260,17 @@ SweepFault ShieldCoverage(const SweepBody& shield,
         f != SweepFault::None)
         return f;
     FinalizeCandidates(candidates);
-    // Movement stops at a conservative clearance. Coverage needs material
-    // contact. Remove the clearance from the two radii for this query only.
-    constexpr auto clearance = kDistanceSlackMm + kContactGapMm;
-    auto trim = clearance;
-    for (const auto& candidate : candidates.view())
-        trim = std::min(trim, candidate.radius);
-    for (std::size_t i = 0; i < candidates.count; ++i)
-        candidates.items[i].radius -= trim;
-    auto volumes = incoming.shapes;
-    for (std::size_t i = 0; i < volumes.count; ++i) {
-        auto& radius = volumes.shapes[i].radius;
-        if (radius < clearance - trim)
-            return SweepFault::BadShape;
-        radius -= clearance - trim;
-    }
-    const SweepMotion path{incoming.start, incoming.delta_mm, incoming.delta_yaw};
+    SweepMotion path{incoming.start, incoming.delta_mm, incoming.delta_yaw};
+    path.material_contact = true;
     CastResult cast;
-    if (auto f = RelativeCast(volumes, path, candidates.view(), budget, cast);
+    if (auto f = RelativeCast(incoming.shapes, path, candidates.view(), budget, cast);
         f != SweepFault::None)
         return f;
-    for (auto hit : cast.hits) {
+    for (const auto& hit : cast.hits) {
         if (hit.toi > region_toi)
             break;
         // Iteration exhaustion can yield a conservative stop short of contact.
-        if (hit.separation_mm <= kContactGapMm) {
-            hit.separation_mm -= clearance;
+        if (hit.separation_mm <= -kDistanceSlackMm) {
             contact = hit;
             break;
         }

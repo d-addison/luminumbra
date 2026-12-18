@@ -49,6 +49,26 @@ class NativeFixtures(unittest.TestCase):
                     self.assertGreater(manifest['commit_and_bake'], manifest['actions'][-1]['tick'])
                     self.assertNotIn('--enforce-floor', check)
 
+    def test_checkpoint_binds_the_identified_edit_and_whole_bake(self):
+        for filename in ('cave.traversal', 'far-cave-dense.traversal', 'far-edited.traversal'):
+            script = planner.ROOT / 'tools/perf/fixtures' / filename
+            manifest = render_contract.traversal_manifest(script.read_text(encoding='utf-8'))
+            valid = controls.checkpoint(manifest, 400)
+            render_contract.validate_checkpoint(valid, manifest, 400)
+            for label, change in (
+                    ('missing', lambda c: c.pop('edit')),
+                    ('operation', lambda c: c['edit'].update(name='other')),
+                    ('position', lambda c: c['edit']['position'].__setitem__(0, 0.0)),
+                    ('radius', lambda c: c['edit'].update(radius=1.0)),
+                    ('tiles', lambda c: c['tiers'][0].update(tiles=128, bricks=128)),
+                    ('bricks', lambda c: c['tiers'][0].update(bricks=8192)),
+                    ('empty tile', lambda c: c['tiers'][0].update(bricks=1))):
+                with self.subTest(script=filename, field=label):
+                    forged = copy.deepcopy(valid)
+                    change(forged)
+                    with self.assertRaises(ValueError):
+                        render_contract.validate_checkpoint(forged, manifest, 400)
+
     def test_missing_bake_is_not_live_coverage(self):
         world = far_budget.load_matrix()['worlds'][-1]
         script = planner.ROOT / world['script']

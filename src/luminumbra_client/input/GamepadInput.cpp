@@ -126,16 +126,16 @@ GamepadInput::GamepadInput(IGamepadBackend& backend, GamepadConfig config, Gamep
     , m_config(config)
     , m_bindings(bindings) {}
 
-GamepadButtonSet GamepadInput::DismissButtons() const {
-    GamepadButtonSet buttons;
-    buttons.set(Index(GamepadButton::B));
-    if (const auto toggle = m_bindings.Get(InputAction::ToggleCodex))
-        buttons.set(Index(*toggle));
-    return buttons;
+bool GamepadInput::NavigationPressed(InputAction action) const {
+    const auto button = m_bindings.Get(action);
+    const auto modifier = m_bindings.Modifier(action);
+    return button.has_value() && m_navigationPressed.test(Index(*button)) &&
+           (!modifier.has_value() || m_navigationHeld.test(Index(*modifier)));
 }
 
 GamepadFrame GamepadInput::Poll(const GamepadGate& gate) {
     GamepadFrame frame;
+    m_navigationPressed.reset();
     const GamepadRawState raw = m_backend.Poll();
     const bool connected = raw.connected && raw.device_id >= 0;
     const bool swapped = m_connected && connected && raw.device_id != m_device;
@@ -146,7 +146,7 @@ GamepadFrame GamepadInput::Poll(const GamepadGate& gate) {
     if (m_connected && (!connected || swapped)) {
         frame.disconnected_event = true;
         m_previous.reset();
-        m_dismissHeld.reset();
+        m_navigationHeld.reset();
         m_quarantined.reset();
         m_triggerDown.reset();
         m_leftStickQuarantined = false;
@@ -184,11 +184,13 @@ GamepadFrame GamepadInput::Poll(const GamepadGate& gate) {
         down.set(bit, now);
     }
 
-    // Dismissal is the one thing a blocked gate still lets through, and only as a fresh press:
-    // buttons already held when the screen opened (or the pad appeared) never count.
-    const GamepadButtonSet dismiss_edges = down & DismissButtons() & ~m_dismissHeld;
-    m_dismissHeld = down;
-    if (!fresh && gate.dismissible_screen_open && !gate.gameplay_allowed && dismiss_edges.any())
+    // Track holds on both sides of the gate. Navigation only gets fresh edges
+    // while gameplay is blocked, never a button held across a screen change.
+    if (!fresh && !gate.gameplay_allowed)
+        m_navigationPressed = down & ~m_navigationHeld;
+    m_navigationHeld = down;
+    if (gate.dismissible_screen_open && (m_navigationPressed.test(Index(GamepadButton::B)) ||
+                                         NavigationPressed(InputAction::ToggleCodex)))
         frame.dismiss_screen = true;
 
     // A fresh device starts with everything it already holds quarantined, and so does any
