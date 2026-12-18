@@ -130,8 +130,9 @@ bool PinnedKitParts::LoadLibrary(const std::filesystem::path& library,
             if (!identity.at("size").is_number_unsigned() || identity.at("size") != bytes.size() ||
                 Luminumbra::Authoring::Detail::Sha256(view) != sha256)
                 throw std::invalid_argument("reviewed manifest does not match its pin: " + key);
+            const auto manifest = detail::ParseUniqueKeys(bytes);
             std::set<std::string> parts;
-            for (const auto& part : detail::ParseUniqueKeys(bytes).at("parts"))
+            for (const auto& part : manifest.at("parts"))
                 if (!parts.insert(part.at("id").get<std::string>()).second)
                     throw std::invalid_argument("repeated part id in " + key);
             std::string added;
