@@ -1,0 +1,1 @@
+{"schema": 1, "selection": "28afaa983e004f7408d1de94565992f6549b5e71e83180ccb59eb049b9f4a6ca", "reason": "The authored glow change edits the static material contract and two shaders, so the selection fans out to 324 compiler-unit pairs. The pairs checked in the fast lane passed strict checks. The required GCC, clang and ASan builds compile every unit."}
