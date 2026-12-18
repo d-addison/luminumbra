@@ -85,6 +85,60 @@ std::filesystem::path CheckedPath(const std::filesystem::path& root, const std::
     return result;
 }
 
+nlohmann::json ReadManifest(const std::filesystem::path& root) {
+    const auto manifestPath = root / "config/game-asset-packs.json";
+    if (std::filesystem::file_size(manifestPath) > 1024u * 1024u)
+        throw std::runtime_error("Game asset manifest exceeds 1 MiB");
+    Luminumbra::Filesystem::ContentInput stream(manifestPath);
+    return nlohmann::json::parse(stream);
+}
+
+std::set<std::string> VerifyFiles(const nlohmann::json& pack,
+                                  const std::filesystem::path& directory,
+                                  std::size_t minimum) {
+    const auto& files = pack.at("files");
+    if (!files.is_array() || files.size() < minimum || files.size() > 32)
+        throw std::runtime_error("Game asset manifest has an invalid required-file count");
+    std::set<std::string> verified;
+    for (const auto& item : files) {
+        const auto relative = item.at("path").get<std::string>();
+        const auto path = CheckedPath(directory, relative);
+        const auto size = item.at("size").get<std::uint64_t>();
+        const auto sha = item.at("sha256").get<std::string>();
+        if (size == 0 || size > 64u * 1024u * 1024u || sha.size() != 64 ||
+            !verified.insert(relative).second || !std::filesystem::is_regular_file(path) ||
+            std::filesystem::file_size(path) != size || AssetFileSha256(path) != sha)
+            throw std::runtime_error("Missing or corrupt required asset: " + path.string());
+    }
+    return verified;
+}
+
+std::filesystem::path CheckedFoliageDirectory(const std::filesystem::path& root) {
+    constexpr auto location = "game-assets/foliage/1.0.0";
+    const auto directory = CheckedPath(root, location);
+    if (!std::filesystem::exists(directory))
+        return root / "data/common/foliage";
+
+    const auto manifest = ReadManifest(root);
+    const auto& pack = manifest.at("packs").at("foliage-profiles");
+    if (manifest.at("schema") != "luminumbra.game.asset-packs.v1" ||
+        pack.at("version") != "1.0.0" || pack.at("install_dir") != location)
+        throw std::runtime_error("Unsupported foliage pack version");
+    auto verified = VerifyFiles(pack, directory, 2);
+    if (!verified.erase("data/common/foliage/scatter_set.json"))
+        throw std::runtime_error("Missing foliage palette");
+    // The registry enumerates this directory. Unlisted species would bypass the pins.
+    const auto base = directory / "data/common/foliage";
+    for (const auto& entry : std::filesystem::directory_iterator(base / "species")) {
+        const auto name = entry.path().lexically_relative(directory).generic_string();
+        if (entry.path().extension() != ".json" || !verified.erase(name))
+            throw std::runtime_error("Unexpected foliage entry: " + name);
+    }
+    if (!verified.empty())
+        throw std::runtime_error("Incomplete foliage species directory");
+    return base;
+}
+
 } // namespace
 
 std::string AssetFileSha256(const std::filesystem::path& path) {
@@ -132,32 +186,31 @@ std::string AssetFileSha256(const std::filesystem::path& path) {
     return output.str();
 }
 
+std::filesystem::path FoliageDirectory(const std::filesystem::path& root) {
+    try {
+        return CheckedFoliageDirectory(root);
+    } catch (const std::exception&) {
+        // World entry reports the refusal. Never use a partial pack for the menu preview.
+        return root / "data/common/foliage";
+    }
+}
+
 std::string VerifyGameAssets(const std::filesystem::path& root) {
     try {
-        const auto manifestPath = root / "config/game-asset-packs.json";
-        if (std::filesystem::file_size(manifestPath) > 1024u * 1024u)
-            throw std::runtime_error("Game asset manifest exceeds 1 MiB");
-        Luminumbra::Filesystem::ContentInput stream(manifestPath);
-        const auto manifest = nlohmann::json::parse(stream);
+        CheckedFoliageDirectory(root);
+    } catch (const std::exception& error) {
+        return std::string("Invalid foliage pack. ") + error.what() +
+               ". Run python3 tools/assets/acquire.py --pack foliage-profiles --repair and "
+               "restart.";
+    }
+    try {
+        const auto manifest = ReadManifest(root);
         const auto& pack = manifest.at("packs").at("tree-small-02-runtime");
         if (manifest.at("schema") != "luminumbra.game.asset-packs.v1" ||
             pack.at("version") != "1.0.0" || pack.at("install_dir") != kTreePackDirectory)
             throw std::runtime_error("Unsupported game asset pack version");
         const auto directory = CheckedPath(root, kTreePackDirectory);
-        const auto& files = pack.at("files");
-        if (!files.is_array() || files.size() < 18 || files.size() > 32)
-            throw std::runtime_error("Game asset manifest has an invalid required-file count");
-        std::set<std::string> verified;
-        for (const auto& item : files) {
-            const auto relative = item.at("path").get<std::string>();
-            const auto path = CheckedPath(directory, relative);
-            const auto size = item.at("size").get<std::uint64_t>();
-            const auto sha = item.at("sha256").get<std::string>();
-            if (size == 0 || size > 64u * 1024u * 1024u || sha.size() != 64 ||
-                !verified.insert(relative).second || !std::filesystem::is_regular_file(path) ||
-                std::filesystem::file_size(path) != size || AssetFileSha256(path) != sha)
-                throw std::runtime_error("Missing or corrupt required asset: " + path.string());
-        }
+        const auto verified = VerifyFiles(pack, directory, 18);
         for (const std::string part : {"trunk", "branches", "leaves"})
             for (const std::string lod : {"", ".lod1", ".lod2"})
                 if (!verified.contains("data/models/trees/tree_small_02_" + part + lod + ".lmesh"))

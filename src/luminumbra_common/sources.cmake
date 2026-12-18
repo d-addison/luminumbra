@@ -44,7 +44,6 @@ set(COMMON_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/animation/BodyConstraints.cpp
 
     # Core
-    ${CMAKE_CURRENT_LIST_DIR}/core/CommandRegistry.cpp
     # Shared exact-byte SHA-256 for content and capture manifests.
     ${CMAKE_CURRENT_LIST_DIR}/authoring/PrefabAsset.cpp
     ${CMAKE_CURRENT_LIST_DIR}/authoring/PrefabDigest.cpp
@@ -60,11 +59,8 @@ set(COMMON_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/core/JobSystem.cpp
     ${CMAKE_CURRENT_LIST_DIR}/core/IoExecutor.cpp
     ${CMAKE_CURRENT_LIST_DIR}/core/Log.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/core/ModuleRegistry.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/core/PhaseScheduler.cpp
     ${CMAKE_CURRENT_LIST_DIR}/core/PaletteTable.cpp
     ${CMAKE_CURRENT_LIST_DIR}/core/BoundedConsoleSink.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/core/SimulationClock.cpp
     ${CMAKE_CURRENT_LIST_DIR}/core/SystemConfig.cpp
     ${CMAKE_CURRENT_LIST_DIR}/core/GraphicsPresets.cpp
 
