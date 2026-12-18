@@ -52,7 +52,21 @@ void ShapeFields(Codec& codec, Shape& shape) {
             Require(v >= -kSweepLocalRangeMm && v <= kSweepLocalRangeMm);
     }
     Scalar(codec, shape.radius);
-    Require(shape.radius > 0 && shape.radius <= kSweepLocalRangeMm);
+    // Scalar 3 reserves radius zero for an oriented box. Positive radii
+    // retain the capsule fields and cannot conceal an unencoded transform.
+    Require(shape.radius >= 0 && shape.radius <= kSweepLocalRangeMm);
+    if (shape.radius == 0) {
+        Scalar(codec, shape.half_mm.x);
+        Scalar(codec, shape.half_mm.y);
+        Scalar(codec, shape.half_mm.z);
+        Scalar(codec, shape.orientation.x);
+        Scalar(codec, shape.orientation.y);
+        Scalar(codec, shape.orientation.z);
+        Scalar(codec, shape.orientation.w);
+        Require(shape.a == shape.b && ValidSweepBox(shape.half_mm, shape.orientation));
+    } else {
+        Require(!shape.box() && shape.orientation == QQuat{});
+    }
 }
 
 template<class Codec, class Impulse>

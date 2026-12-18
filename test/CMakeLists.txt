@@ -217,6 +217,7 @@ if(TARGET AssetProcessor)
 endif()
 
 target_link_libraries(asset_processor_round_trip_test PRIVATE
+    kit_finish
     gtest_main
     stb_headers
     luminumbra_common
@@ -240,7 +241,7 @@ add_executable(morph_asset_test
     "${CMAKE_CURRENT_SOURCE_DIR}/../src/luminumbra_common/core/FilesystemPath.cpp")
 target_include_directories(morph_asset_test PRIVATE ../src)
 target_include_directories(morph_asset_test SYSTEM PRIVATE ../vendor/cgltf)
-target_link_libraries(morph_asset_test PRIVATE gtest_main nlohmann_json meshoptimizer stb_headers
+target_link_libraries(morph_asset_test PRIVATE kit_finish gtest_main nlohmann_json meshoptimizer stb_headers
     prefab_digest_test_support)
 luminumbra_configure_first_party_target(morph_asset_test)
 luminumbra_pin_fp_determinism(morph_asset_test)
@@ -728,6 +729,8 @@ luminumbra_configure_first_party_target(physical_material_test)
 add_test(NAME PhysicalMaterial COMMAND physical_material_test)
 add_test(NAME BlenderExportParityPython COMMAND "${Python3_EXECUTABLE}" -B
     ${CMAKE_SOURCE_DIR}/tools/blender/test_check_export_parity.py)
+add_test(NAME WorldContentKitPartAdmission COMMAND "${Python3_EXECUTABLE}" -B
+    "${CMAKE_SOURCE_DIR}/tools/blender/test_part_admission.py" --processor "$<TARGET_FILE:asset_processor>")
 add_test(NAME BlenderQualifyExportsPython COMMAND "${Python3_EXECUTABLE}" -B
     "${CMAKE_SOURCE_DIR}/tools/blender/test_qualify_exports.py" --processor "$<TARGET_FILE:asset_processor>")
 
@@ -2885,6 +2888,9 @@ set_tests_properties(DevelIssueSyncContract PROPERTIES LABELS "ci;tools" TIMEOUT
 add_test(NAME ChecklistXrefContract COMMAND "${Python3_EXECUTABLE}" -I -B
     "${CMAKE_SOURCE_DIR}/tools/ci/test_checklist_xref.py")
 set_tests_properties(ChecklistXrefContract PROPERTIES LABELS "ci;tools" TIMEOUT 30)
+add_test(NAME GeneratedHeaderTemplateContract COMMAND "${Python3_EXECUTABLE}" -I -B
+    "${CMAKE_SOURCE_DIR}/tools/ci/test_generated_header_templates.py")
+set_tests_properties(GeneratedHeaderTemplateContract PROPERTIES LABELS "ci;tools" TIMEOUT 30)
 add_test(NAME InlineTextureQualification COMMAND "${Python3_EXECUTABLE}" -I -B
     "${CMAKE_SOURCE_DIR}/test/tools/test_inline_texture_qualification.py")
 set_tests_properties(InlineTextureQualification PROPERTIES LABELS "tools" TIMEOUT 30)
@@ -4466,6 +4472,9 @@ set_tests_properties(ShaderCacheIdentityEvidence PROPERTIES LABELS "perf;tools" 
 add_test(NAME TimelapseVerdictCaptureIdentity
     COMMAND "${Python3_EXECUTABLE}" -I -B ${CMAKE_SOURCE_DIR}/tools/test_timelapse_verdict.py)
 set_tests_properties(TimelapseVerdictCaptureIdentity PROPERTIES LABELS "visual;critique" TIMEOUT 30)
+add_test(NAME SkyAndPondCritique
+    COMMAND "${Python3_EXECUTABLE}" -I -B ${CMAKE_SOURCE_DIR}/tools/test_visual_critique_sky_water.py)
+set_tests_properties(SkyAndPondCritique PROPERTIES LABELS "visual;critique" TIMEOUT 30)
 
 # Capture diagnostics need both image packages in the same interpreter.
 set(_vl_python "")
@@ -4886,10 +4895,8 @@ add_test(NAME TemporalAssemblyPython COMMAND "${Python3_EXECUTABLE}" -I -B
 
 # Ordinary test lanes need no downloaded game art. Generate valid synthetic
 # meshes/materials and their manifest solely for the isolated runner roots.
-add_test(NAME RenderBenchmarkAssets COMMAND "${Python3_EXECUTABLE}"
-    ${CMAKE_SOURCE_DIR}/tools/perf/synthetic_render_content.py
-    --root ${CMAKE_BINARY_DIR}/test-artifacts/render-synthetic-content)
-set_tests_properties(RenderBenchmarkAssets PROPERTIES FIXTURES_SETUP render_benchmark_assets TIMEOUT 30)
+set(_render_asset_suffix "")
+set(_render_runner_priority)
 # A fresh client entry runs the shared boot water settle (#1210), about 170 s
 # under ASan. Scale only the sanitizer build; other builds keep 180 s and 600 s.
 set(_render_runner_asan_args)
@@ -4897,6 +4904,11 @@ set(_render_runner_ctest_timeout 600)
 if(LUMINUMBRA_ENABLE_ASAN)
     set(_render_runner_asan_args --process-timeout 540)
     set(_render_runner_ctest_timeout 1200)
+    # One shared setup would join all the runners into a single shard. Rotate
+    # through three independent fixtures, each with its own writable root.
+    set(_render_asset_suffixes "" "-2" "-3")
+    # Start the serial GL work while the second CTest slot still has other work.
+    set(_render_runner_priority COST 1)
 endif()
 foreach(case IN ITEMS
     "RenderTraversalIntegrated;test_traversal_twice"
@@ -4919,15 +4931,27 @@ foreach(case IN ITEMS
     "RenderTraversalEmbeddedPresetRefusal;test_embedded_preset_refusal")
     list(GET case 0 test_name)
     list(GET case 1 test_method)
+    if(LUMINUMBRA_ENABLE_ASAN)
+        list(POP_FRONT _render_asset_suffixes _render_asset_suffix)
+        list(APPEND _render_asset_suffixes "${_render_asset_suffix}")
+    endif()
+    set(_render_assets "${CMAKE_BINARY_DIR}/test-artifacts/render-synthetic-content${_render_asset_suffix}")
+    set(_render_fixture "render_benchmark_assets${_render_asset_suffix}")
+    if(NOT TEST RenderBenchmarkAssets${_render_asset_suffix})
+        add_test(NAME RenderBenchmarkAssets${_render_asset_suffix} COMMAND "${Python3_EXECUTABLE}"
+            ${CMAKE_SOURCE_DIR}/tools/perf/synthetic_render_content.py --root "${_render_assets}")
+        set_tests_properties(RenderBenchmarkAssets${_render_asset_suffix} PROPERTIES
+            FIXTURES_SETUP ${_render_fixture} TIMEOUT 30 ${_render_runner_priority})
+    endif()
     add_test(NAME ${test_name} COMMAND "${Python3_EXECUTABLE}"
         ${CMAKE_SOURCE_DIR}/tools/perf/test_render_runner.py
         --client $<TARGET_FILE:luminumbra_client_app>
         --source ${CMAKE_SOURCE_DIR}
-        --assets ${CMAKE_BINARY_DIR}/test-artifacts/render-synthetic-content
+        --assets "${_render_assets}"
         --artifacts ${CMAKE_BINARY_DIR}/test-artifacts/render-runner
         ${_render_runner_asan_args}
         RenderRunnerTests.${test_method})
     set_tests_properties(${test_name} PROPERTIES TIMEOUT ${_render_runner_ctest_timeout}
-        FIXTURES_REQUIRED render_benchmark_assets
+        FIXTURES_REQUIRED ${_render_fixture} ${_render_runner_priority}
         RESOURCE_LOCK luminumbra_gl_context)
 endforeach()
