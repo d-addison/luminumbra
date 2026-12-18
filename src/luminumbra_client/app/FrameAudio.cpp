@@ -16,6 +16,7 @@
 #include "luminumbra_common/world/GameSession.h"
 #include "rendering/Camera.h"
 #include "rendering/Canopy.h"
+#include "rendering/LiquidBody.h"
 #include "rendering/RenderPipeline.h"
 #include "rendering/passes/FoliagePass.h"
 
@@ -85,6 +86,7 @@ void UpdatePlayerFootsteps(ClientAppContext& app,
             const glm::vec3 contact(fp.x, fth, fp.z);
             const char* fev = FrameAudioState::FootstepEvent(support, fws->IsUnderwater(contact));
             audioManager->PlayOneShot(fev, contact);
+            audio.traversalCue = .35f;
         }
     }
 }
@@ -107,8 +109,40 @@ void UpdateLivingWorldAudio(ClientAppContext& app,
     // untouched).
     if (currentState == GameState::IN_GAME && audioManager && camera && !app.hud.paused &&
         !scenario_config.active() && gameSession) {
+        audio.hum.update(
+            *audioManager, renderPipeline.prepared_landmarks(), audio.traversalCue > 0);
+        audio.traversalCue = std::max(0.f, audio.traversalCue - deltaTime);
         audio.AdvanceTimers(deltaTime);
         const glm::vec3 pc = camera->Position;
+        // The nearest live baked sheet drives the roar, using the last
+        // prepared frame's water/support factors without another survey.
+        {
+            auto& roarOn = audio.waterfallRoarOn;
+            auto& roarPosition = audio.waterfallRoarPosition;
+            const auto source = renderPipeline.waterfall_roar_source(pc);
+            const auto* best = source.site;
+            if (best != nullptr) {
+                const auto roar = Luminumbra::Client::AudioPropagationSystem::ComputeWaterfallRoar(
+                    best->crest, best->drop_height, pc);
+                if (roar.audible) {
+                    if (!roarOn || roarPosition != best->crest) {
+                        if (roarOn) {
+                            audioManager->StopAmbientLoop("waterfall_roar");
+                        }
+                        audioManager->PlayAmbientLoop("waterfall_roar", best->crest, 400.0f);
+                        roarOn = true;
+                        roarPosition = best->crest;
+                    }
+                    audioManager->SetAmbientVolume("waterfall_roar", source.gain(roar.volume));
+                } else if (roarOn) {
+                    audioManager->StopAmbientLoop("waterfall_roar");
+                    roarOn = false;
+                }
+            } else if (roarOn) {
+                audioManager->StopAmbientLoop("waterfall_roar");
+                roarOn = false;
+            }
+        }
         if (audio.envTimer >= 0.5f) {
             audio.envTimer = 0.0f;
             const auto* foliage = renderPipeline.foliage();
@@ -170,57 +204,18 @@ void UpdateLivingWorldAudio(ClientAppContext& app,
                     }
                 }
             }
-            // Water: a gentle stream bed when standing water is within ~14 m (a ring probe of
-            // the water surface vs terrain). Fades in/out as you approach / leave a river or
-            // lake.
+            // Follow the closest shoreline of the current wet volume.
             if (auto* ws2 = gameSession->GetWorldSystem()) {
-                static const float off[5][2] = {{0, 0}, {14, 0}, {-14, 0}, {0, 14}, {0, -14}};
-                bool nearWater = false;
-                for (const auto& o : off) {
-                    const float wx = pc.x + o[0], wz = pc.z + o[1];
-                    if (ws2->WaterLevelAt(wx, wz) > ws2->GetTerrainHeightAt(wx, wz) + 0.4f) {
-                        nearWater = true;
-                        break;
+                const auto bank = Rendering::Liquid::Listen(*ws2, pc, audio.streamTile);
+                if (bank.has_value()) {
+                    if (!audio.waterOn || glm::distance(audio.streamPosition, *bank) > 8.f) {
+                        audioManager->PlayAmbientLoop("ambient_stream", *bank, 28.f);
+                        audio.streamPosition = *bank;
+                        audio.waterOn = true;
                     }
-                }
-                if (nearWater && !audio.waterOn) {
-                    audioManager->PlayAmbientLoop("ambient_stream", pc, 1.0e6f);
-                    audio.waterOn = true;
-                } else if (!nearWater && audio.waterOn) {
+                } else if (audio.waterOn) {
                     audioManager->StopAmbientLoop("ambient_stream");
                     audio.waterOn = false;
-                }
-                // The nearest live baked sheet drives the roar, using the last
-                // prepared frame's water/support factors without another survey.
-                {
-                    auto& roarOn = audio.waterfallRoarOn;
-                    auto& roarPosition = audio.waterfallRoarPosition;
-                    const auto source = renderPipeline.waterfall_roar_source(pc);
-                    const auto* best = source.site;
-                    if (best != nullptr) {
-                        const auto roar =
-                            Luminumbra::Client::AudioPropagationSystem::ComputeWaterfallRoar(
-                                best->crest, best->drop_height, pc);
-                        if (roar.audible) {
-                            if (!roarOn || roarPosition != best->crest) {
-                                if (roarOn) {
-                                    audioManager->StopAmbientLoop("waterfall_roar");
-                                }
-                                audioManager->PlayAmbientLoop(
-                                    "waterfall_roar", best->crest, 400.0f);
-                                roarOn = true;
-                                roarPosition = best->crest;
-                            }
-                            audioManager->SetAmbientVolume("waterfall_roar",
-                                                           source.gain(roar.volume));
-                        } else if (roarOn) {
-                            audioManager->StopAmbientLoop("waterfall_roar");
-                            roarOn = false;
-                        }
-                    } else if (roarOn) {
-                        audioManager->StopAmbientLoop("waterfall_roar");
-                        roarOn = false;
-                    }
                 }
             }
             // Wind GUSTS: the wind bed never stops, but its volume breathes with the live
