@@ -200,6 +200,8 @@ TEST(ItemCatalogueTest, RenderReferenceToAPinnedKitPartIsAdmitted) {
     EXPECT_EQ(named.front(), catalogue.FindByName("tin-cup"));
     const auto& render = named.front()->render;
     ASSERT_TRUE(render.has_value());
+    if (!render.has_value())
+        return;
     EXPECT_EQ(render->material_id, 0u);
     EXPECT_TRUE(catalogue.FindByModel("salvage-v1:glass_cup").empty());
     // The reviewed engine parts library pins the Atlas fixture by its manifest bytes.
@@ -281,6 +283,8 @@ TEST(ItemCatalogueTest, MalformedRenderReferenceIsRefused) {
         ASSERT_NE(kept, nullptr);
         const auto& render = kept->render;
         ASSERT_TRUE(render.has_value());
+        if (!render.has_value())
+            return;
         EXPECT_EQ(render->model_id, "salvage-v1:tin_cup");
     }
     for (const auto& model : {std::string("a-v1:b"),
