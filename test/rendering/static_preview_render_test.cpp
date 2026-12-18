@@ -304,6 +304,94 @@ TEST_F(StaticPreviewRender, OrthographicPanZoomAndResizeChangeActualCoverage) {
     EXPECT_EQ(Coverage(larger), 4 * Coverage(baseline));
     EXPECT_EQ(larger.coverage8.size(), 4 * baseline.coverage8.size());
 }
+// Fixed studio key (-.35, .55, .75) and sky. Orthographic rays make the
+// centre pixel a repeatable BRDF probe without camera-distance variation.
+constexpr std::array<float, 3> Halfway{-.188f, .295f, .937f};
+using Pixel = std::array<int, 3>;
+Pixel Tile(StaticRenderer& renderer,
+           StaticFinish finish,
+           std::array<float, 3> normal = Halfway,
+           double roughness = .5,
+           double grey = .08,
+           double metallic = 0) {
+    auto mesh = Quad();
+    mesh->identity = "tile";
+    for (auto& vertex : mesh->vertices) {
+        vertex.normal = normal;
+        vertex.uv = {vertex.position[0], vertex.position[1]};
+    }
+    for (float axis : normal)
+        mesh->identity += ":" + std::to_string(axis);
+    auto material = Material();
+    material->metallic = metallic;
+    material->base_color = {grey, grey, grey, 1};
+    material->roughness = roughness;
+    material->finish = finish;
+    const auto frame = renderer.Render(OrthographicView(), Scene(material, mesh));
+    constexpr size_t center = 60 * 160 + 80;
+    EXPECT_EQ(frame.coverage8[center], 1);
+    return {frame.rgba8[4 * center], frame.rgba8[4 * center + 1], frame.rgba8[4 * center + 2]};
+}
+
+TEST_F(StaticPreviewRender, GlossyDielectricSpecularLevelControlsHighlight) {
+    StaticFinish finish{.kind = StaticFinishKind::Glossy};
+    const auto bright = Tile(*renderer, finish);
+    finish.dielectric_f0 = .01;
+    EXPECT_GT(bright[0], Tile(*renderer, finish)[0] + 20);
+}
+
+TEST_F(StaticPreviewRender, ClearcoatAddsSeparateLobeOverRoughBase) {
+    StaticFinish finish{.kind = StaticFinishKind::Coat, .coat = .8, .coat_roughness = .25};
+    EXPECT_GT(Tile(*renderer, finish, Halfway, .8)[0], Tile(*renderer, {}, Halfway, .8)[0] + 60);
+    const auto shoulder = Tile(*renderer, finish, {0, 0, 1}, .8);
+    EXPECT_LT(shoulder[0], Tile(*renderer, finish, Halfway, .8)[0] - 60);
+}
+
+TEST_F(StaticPreviewRender, EyeKeepsDarkPupilOutsideCornealGlint) {
+    StaticFinish eye{.kind = StaticFinishKind::Coat, .coat = 1, .coat_roughness = .08};
+    const auto peak = Tile(*renderer, eye, Halfway, .7, .002);
+    EXPECT_GT(peak[0], 230);
+    EXPECT_LT(Tile(*renderer, eye, {0, 0, 1}, .7, .002)[0], 65);
+}
+
+TEST_F(StaticPreviewRender, PearlFilmChangesHighlightHue) {
+    StaticFinish pearl{.kind = StaticFinishKind::Pearl, .iridescence = 1};
+    const auto first = Tile(*renderer, pearl, Halfway, .45);
+    pearl.thickness_nm = 270;
+    const auto second = Tile(*renderer, pearl, Halfway, .45);
+    EXPECT_GT(std::abs((first[0] - first[2]) - (second[0] - second[2])), 12);
+}
+
+TEST_F(StaticPreviewRender, SheenTintsTheGrazingFibreLobe) {
+    StaticFinish velvet{.kind = StaticFinishKind::Sheen, .sheen = {.9, .04, .04}};
+    const auto grazing = Tile(*renderer, velvet, {-.98f, 0, .2f}, .8);
+    const auto front = Tile(*renderer, velvet, {0, 0, 1}, .8);
+    EXPECT_GT(grazing[0] - grazing[1], front[0] - front[1] + 15);
+}
+
+TEST_F(StaticPreviewRender, ThinSheetTransfersDiffuseEnergyToBacklight) {
+    StaticFinish thin{.kind = StaticFinishKind::Thin, .transmission = .65};
+    constexpr std::array<float, 3> backlit{.75f, -.6f, .28f};
+    EXPECT_GT(Tile(*renderer, thin, backlit)[0], Tile(*renderer, {}, backlit)[0] + 20);
+    EXPECT_LT(Tile(*renderer, thin, {0, 0, 1})[0], Tile(*renderer, {}, {0, 0, 1})[0] - 5);
+}
+
+TEST_F(StaticPreviewRender, PolishedConductorRetainsSharpReflection) {
+    StaticFinish metal{.kind = StaticFinishKind::Polished};
+    const auto peak = Tile(*renderer, metal, Halfway, .05, .5, 1);
+    EXPECT_GT(peak[0], 240);
+    EXPECT_GT(peak[0], Tile(*renderer, metal, {0, 0, 1}, .05, .5, 1)[0] + 100);
+}
+
+TEST_F(StaticPreviewRender, BrushedConductorHighlightFollowsUvRotation) {
+    StaticFinish metal{.kind = StaticFinishKind::Brushed, .anisotropy = .9};
+    constexpr std::array<float, 3> shoulder{.14f, .295f, .945f};
+    const auto along = Tile(*renderer, metal, shoulder, .25, .5, 1);
+    metal.rotation = 1.57079632679;
+    const auto across = Tile(*renderer, metal, shoulder, .25, .5, 1);
+    EXPECT_GT(along[0], across[0] + 35);
+}
+
 TEST_F(StaticPreviewRender, OrthographicSpecularUsesParallelRaysAndPerspectiveRestoresPointEye) {
     auto material = Material();
     material->metallic = 1;
