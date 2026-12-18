@@ -62,9 +62,6 @@ Selection SelectPriorityWindow(std::vector<Candidate> candidates,
 
 namespace WaterKernels {
 
-// Selected only together with the shared authority-rules revision.
-inline constexpr bool kSourceInclusiveActivity = false;
-
 // Refuse leaves both integer authority and runtime mirrors unchanged. Saturate retains the
 // legacy solver's depth clamps, saturation sinks and receiver-limited seam transfers.
 enum class OverflowPolicy {

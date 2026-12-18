@@ -124,6 +124,22 @@ class FieldPageEvidenceContract(unittest.TestCase):
                 with self.subTest(name=name, invalid=invalid), self.assertRaisesRegex(ValueError, "scheduler"):
                     evidence.validate(value)
 
+    def test_frozen_mask_cannot_move_cells_even_on_shared_pages(self):
+        for tick in (9, 10):
+            value = packet()
+            # Slots 4 and 5 on page (1, 0) straddle the region boundary.
+            for frame in value["frames"][4:]:
+                frame["masks"] = [{"key": [1, 0], "words": [(1 << 4) | (1 << 5), 0, 0, 0]}]
+            # A neighbouring owner's new initialization leaves the frozen bit intact.
+            for frame in value["frames"][tick - 1:]:
+                frame["masks"][0]["words"][0] |= 1 << 6
+                frame["owners"][1]["cells"] += 1
+            self.assertEqual(evidence.validate(value)["freezes"], 1)
+            for frame in value["frames"][tick - 1:]:
+                frame["masks"][0]["words"][0] ^= (1 << 4) | (1 << 3)
+            with self.subTest(tick=tick), self.assertRaisesRegex(ValueError, "frozen mask"):
+                evidence.validate(value)
+
     def test_mask_foreign_owner(self):
         value = packet()
         value["frames"][0]["masks"][0]["key"] = [100, 0]

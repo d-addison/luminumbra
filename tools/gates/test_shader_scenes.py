@@ -19,6 +19,13 @@ import xml.etree.ElementTree as ET
 ROOT = Path(__file__).resolve().parents[2]
 
 
+def fast_compile_job():
+    """Return the fast-compile job of ci.yml, ending at the next job, whichever job follows it."""
+    workflow = (ROOT / '.github/workflows/ci.yml').read_text(encoding='utf-8')
+    job = workflow.split('\n  fast-compile:\n', 1)[1]
+    following = re.search(r'^  [A-Za-z0-9_-]+:$', job, re.MULTILINE)
+    return job[:following.start()] if following else job
+
 def module(name, path):
     spec = importlib.util.spec_from_file_location(name, ROOT / path)
     loaded = importlib.util.module_from_spec(spec)
@@ -738,16 +745,21 @@ class ShaderScenesTests(unittest.TestCase):
         self.assertIn("{0u, 1u, 2u, 0u, 2u, 3u}", palette)
         draw = compact(body(read(rendering / "passes/GBufferPass.cpp"),
                             "void GBufferPass::geometry_pass_static_meshes("))
-        self.assertIn('const bool isBush = batch.basePath.starts_with("procgen://bush_");', draw)
-        self.assertIn("const bool leafCards = isLeaf || (isBush && !isFarLod);", draw)
-        self.assertIn('glUniform1i(batch_loc[kBatchAlphaTest], leafCards ? 2 : 0);', draw)
-        self.assertIn("two_sided = leafCards;", draw)
-        self.assertIn('glUniform1f(batch_loc[kBatchWindStrength], leafCards ? 0.85f : 0.0f);', draw)
-        self.assertNotIn('isLeaf ? 0.85f', draw)
-        self.assertIn('glUniform1i(batch_loc[kBatchForceFlat], (isBush || (isLeaf && isFarLod)) ? 1 : 0);', draw)
-        # Closed far hulls keep the leaf reflectance; every other draw resets it.
-        self.assertIn('glUniform1i(batch_loc[kBatchLeafSurface], isBush ? 1 : 0);', draw)
-        self.assertIn('glUniform1i(batch_loc[kBatchForceFlat], 0); glUniform1i(batch_loc[kBatchLeafSurface], 0);', draw)
+        self.assertIn('const bool bush = batch.basePath.starts_with("procgen://bush_");', draw)
+        self.assertIn("const bool cards = leaf || (bush && !distant);", draw)
+        self.assertIn("const int alpha = texture ? (texture->alphaTest ? 3 : 0) : (cards ? 2 : 0);", draw)
+        self.assertIn("const bool two_sided = texture ? texture->doubleSided : cards;", draw)
+        self.assertIn("const float wind = texture ? batch.windStrength : (cards ? .85f : 0.f);", draw)
+        self.assertNotIn("leaf ? .85f", draw)
+        self.assertIn(".flat = !texture && (bush || (leaf && distant)),", draw)
+        # Closed far hulls keep the leaf reflectance; textured draws never take it.
+        self.assertIn(".leaf_surface = !texture && bush,", draw)
+        # The adapter writes both policies on every instanced draw, so none can leak.
+        adapter = compact(read(rendering / "rhi/gl/GBufferDraw.cpp"))
+        self.assertIn("glUniform1i(loc.alpha, draw.alpha_test);", adapter)
+        self.assertIn("glUniform1f(loc.wind, draw.wind);", adapter)
+        self.assertIn("glUniform1i(loc.flat, draw.flat);", adapter)
+        self.assertIn("glUniform1i(loc.leaf, draw.leaf_surface);", adapter)
         frag = compact(read(ROOT / "res/shaders/g_buffer.frag"))
         self.assertIn("uniform int u_leafSurface = 0;", frag)
         self.assertIn("if (proceduralLeaf || u_leafSurface == 1) {", frag)
@@ -1389,7 +1401,7 @@ class ShaderScenesTests(unittest.TestCase):
         self.assertLess(block.index('CMAKE_CONFIGURE_DEPENDS'), block.index('string(SHA256 _shader_scene_hash'))
         self.assertIn('"${CMAKE_SOURCE_DIR}/test/rendering/shader_scene_render_test.cpp"', block)
         self.assertIn('LUMINUMBRA_SHADER_SCENE_CAMERA_HASH="${_shader_scene_camera_hash}"', block)
-        workflow = (ROOT / '.github/workflows/ci.yml').read_text(encoding='utf-8').split('  fast-compile:', 1)[1].split('  tidy-shard:', 1)[0]
+        workflow = fast_compile_job()
         demand = "steps.shader-scenes.outputs.needs_shader_scenes == 'true'"
         for step in ('Install fast validation dependencies', 'Restore fast dependency sources',
                      'Populate missing fast dependency sources',
@@ -1408,7 +1420,7 @@ class ShaderScenesTests(unittest.TestCase):
         self.assertIn('add_test(NAME ShaderScenesPython', cmake)
         self.assertIn('add_test(NAME ShaderSceneSoftwareGl', cmake)
         self.assertLess(cmake.index('add_test(NAME ShaderScenesPython'), cmake.index('add_test(NAME RenderBenchmarkAssets'))
-        workflow = (ROOT / '.github/workflows/ci.yml').read_text(encoding='utf-8').split('  fast-compile:', 1)[1].split('  tidy-shard:', 1)[0]
+        workflow = fast_compile_job()
         for step in ('Render and compare software shader scenes', 'Upload software shader scenes'):
             block = workflow.split('- name: ' + step, 1)[1].split('      - name:', 1)[0]
             self.assertIn("steps.shader-scenes.outputs.needs_shader_scenes == 'true'", block)

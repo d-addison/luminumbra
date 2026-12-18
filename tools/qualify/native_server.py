@@ -76,6 +76,7 @@ ARTIFACT_NAME = "server-smoke.json"
 # itself does not require it to match, so neither does this gate.
 SIM_SUB_HASHES = ("terrain", "water", "entities", "wind", "weather", "aether", "aether_state",
                   "scents", "ecology")
+REGIONAL_HASHES = ("regions", "creatures", "items", "pages")
 
 HISTORY_ROLES = {"cmd": "history-cmd.txt", "log": "history-log.txt",
                  "junit": "history-junit.xml", "receipt": "history-receipt.json"}
@@ -181,6 +182,14 @@ def artifact_problems(raw: bytes | None, seed: int) -> list[str]:
             if not authority_digest(name, first.get(name)) or first.get(name) != replay.get(name):
                 problems.append(f"sub-hash-differs:{name}")
     if isinstance(runs, list) and len(runs) == 2 and all(isinstance(run, dict) for run in runs):
+        # Older smoke artifacts omit regional names. Once present, require every
+        # checkpoint to agree, including the empty identity for absent rosters.
+        sections = (first, replay, *(run.get("sub_hashes") for run in runs))
+        if any(key in sub for sub in sections if isinstance(sub, dict) for key in REGIONAL_HASHES):
+            for name in (*REGIONAL_HASHES, "plants"):
+                values = [sub.get(name) if isinstance(sub, dict) else None for sub in sections]
+                if not isinstance(values[0], str) or any(value != values[0] for value in values):
+                    problems.append(f"sub-hash-differs:{name}")
         if (not authority_digest("world_hash", document.get("world_hash"))
                 or any(run.get("world_hash") != document.get("world_hash") for run in runs)):
             problems.append("run-world_hash-differs")
