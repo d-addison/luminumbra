@@ -4,6 +4,7 @@
 #include "../FarTileVisibility.h"
 #include "../FarWorldReplay.h"
 #include "../GBufferTargets.h"
+#include "../SurfaceWeatherFrame.h"
 #include "../rhi/DrawResources.h"
 #include "../rhi/GBufferDraw.h"
 #include "DebugViewPass.h"
@@ -1012,7 +1013,8 @@ GBufferDrawStats GBufferPass::execute(const RenderContext& ctx,
         if (authored) {
             DebugViewPass::unsupported_surface();
             // Established above; mesh subpasses only change bindings/culling.
-            const auto authored_caller = Rhi::authored_caller(m_gbuffer);
+            auto authored_caller = Rhi::authored_caller(m_gbuffer);
+            authored_caller.surface_weather = ctx.surface_weather;
             const auto authored_stats = m_authored_pass->Render(
                 *input.authored_view, input.authored_draws, m_gbuffer, false, &authored_caller);
             stats.authored_draws += authored_stats.draws;
@@ -1129,6 +1131,7 @@ void GBufferPass::geometry_pass_chunks(const RenderContext& ctx,
     // View rotation: triplanar normal mapping perturbs the normal in
     // world space then rotates it into view space for the octahedral G-buffer.
     shader->setMat3("u_normalViewMatrix", glm::mat3(view));
+    UploadSurfaceWeather(*shader, ctx.surface_weather, "stone");
     // live terrain is now submitted via glMultiDrawElementsIndirect
     // from the shared geometry pool; the per-draw chunk origin arrives through
     // the instanced aOrigin attribute, so the per-chunk model uniform path is
@@ -1620,6 +1623,7 @@ void GBufferPass::geometry_pass_static_meshes(const RenderContext& ctx,
                          ? std::log2((float)ctx.internal_w() / (float)ctx.screen_width)
                          : 0.0f);
     shader->setMat3("u_normalViewMatrix", glm::mat3(static_view));
+    UploadSurfaceWeather(*shader, ctx.surface_weather, "matte_dielectric");
     shader->setInt("u_skinnedAlbedoLayer", -1);
     shader->setInt("u_skinnedNormalLayer", -1);
     shader->setInt("u_alphaTest", 0); // Overridden per group below.
@@ -1803,6 +1807,16 @@ void GBufferPass::geometry_pass_static_meshes(const RenderContext& ctx,
         const float wind = texture ? batch.windStrength : (cards ? .85f : 0.f);
         const int alpha = texture ? (texture->alphaTest ? 3 : 0) : (cards ? 2 : 0);
 
+        if (const auto* frame = ctx.surface_weather) {
+            const auto* material =
+                input.static_model_tex ? input.static_model_tex(batch.basePath) : nullptr;
+            const std::string_view fallback = leaf ? "fibre" : "matte_dielectric";
+            shader->setVec4(
+                "u_surfaceResponse",
+                frame->Profile(material ? std::string_view(material->physicalMaterial) : fallback));
+            shader->setInt("u_retentionMask", texture && texture->retentionMask ? 1 : 0);
+        }
+
         DiagnosticSubmission submission{};
         std::string generated_key;
         if (capture) {
@@ -1880,6 +1894,7 @@ void GBufferPass::geometry_pass_static_meshes(const RenderContext& ctx,
         }
         const auto parameters = [&](Rhi::ProgramHandle) {
             impostor_program->setMat4("u_view", static_view);
+            UploadSurfaceWeather(*impostor_program, ctx.surface_weather, "fibre");
             impostor_program->setMat4("u_proj", static_proj);
             impostor_program->setMat4("u_prev_view_proj", ctx.prev_view_proj);
             impostor_program->setVec2("u_jitter_ndc",

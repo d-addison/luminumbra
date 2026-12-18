@@ -2,6 +2,7 @@
 #include "../FarWorldReplay.h"
 #include "../FoliageGroundMesh.h"
 #include "../FoliageGroundWork.h"
+#include "../SurfaceWeatherFrame.h"
 #include "luminumbra_common/core/CaptureContentPaths.h"
 #include "luminumbra_common/core/IntegerPrimitives.h"
 #include "rendering/rhi/DebugGroups.h"
@@ -1775,6 +1776,9 @@ FoliagePass::execute(const RenderContext& ctx, const Camera& camera, const Calle
         m_evidence_queries->queries.begin_pass(8); // Foliage pass timestamp index.
     }
 
+    // Uniforms are program state; the device binds the same program to draw.
+    m_shader->use();
+    UploadSurfaceWeather(*m_shader, ctx.surface_weather, "fibre");
     const glm::mat4 projection = ReversedZPerspective(glm::radians(camera.Zoom),
                                                       static_cast<float>(ctx.screen_width) /
                                                           static_cast<float>(ctx.screen_height),

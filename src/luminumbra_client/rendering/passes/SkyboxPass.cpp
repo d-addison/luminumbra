@@ -486,16 +486,18 @@ void SkyboxPass::execute_weather_overlay(const RenderContext& ctx,
         // precip + nearest-storm + advected wind feed u_rainIntensity/u_snowIntensity/
         // u_fogDensity/u_stormIntensity/u_windDirection/u_windStrength directly. The
         // legacy set_weather DEBUG mapping (deriving the uniforms from a single
-        // WeatherType+intensity) is the FALLBACK for non-driven callers. The wetness
-        // material response (u_wetness) is: it shifts roughness/albedo by
-        // local precip and never feeds back into the sim or world_hash.
+        // WeatherType+intensity) is the FALLBACK for non-driven callers. Geometry already applies
+        // wetness when surface history is bound. Only standalone overlays need the legacy response.
         const auto weather =
             ResolveWeatherOverlayState(*ctx.weather_state, ctx.weather_type, ctx.weather_intensity);
         draw_shader->setFloat("u_rainIntensity", weather.rain_intensity);
         draw_shader->setFloat("u_snowIntensity", weather.snow_intensity);
         draw_shader->setFloat("u_fogDensity", weather.fog_density);
         draw_shader->setFloat("u_stormIntensity", ResolveWeatherOvercast(weather));
-        draw_shader->setFloat("u_wetness", weather.wetness);
+        if (ctx.surface_weather)
+            draw_shader->setFloat("u_wetness", 0.0f);
+        else
+            draw_shader->setFloat("u_wetness", weather.wetness);
         draw_shader->setVec3("u_windDirection", weather.wind_direction);
         draw_shader->setFloat("u_windStrength", weather.wind_strength);
 
