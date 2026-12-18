@@ -340,6 +340,7 @@ add_test(NAME MovingResidencyContract
 set_tests_properties(MovingResidencyContract PROPERTIES LABELS "streaming")
 
 add_executable(creature_continuation_test common/CreatureContinuation_test.cpp
+    common/GameSessionCreatures_test.cpp
     common/CreatureCoarse_test.cpp
     common/RegionRng_test.cpp
     ai/creature_region_gates_test.cpp
@@ -441,6 +442,7 @@ add_executable(common_tests
     common/DeterministicWorkBudget_test.cpp
     common/HeavyComparison_test.cpp
     common/SimBudgetProfile_test.cpp
+    common/SimBudgetEnforcement_test.cpp
     common/JobSystem_test.cpp
     common/JobWatchdog_test.cpp
     audio/AudioBankIntegrity_test.cpp
@@ -1251,6 +1253,7 @@ add_executable(pass_context_test
     # Evidence reuse, stable surface slots and column-local invalidation on both backends.
     rendering/foliage_rebuild_test.cpp
     rendering/ground_cover_test.cpp
+    rendering/plant_bake_test.cpp
     rendering/plant_visual_test.cpp
     # Includes deterministic CPU/compute work budgets, idle zero and stale results.
     # Fresh-pass equivalence and moving horizons on both scatter backends.

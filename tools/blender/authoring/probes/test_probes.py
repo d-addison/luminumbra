@@ -46,31 +46,31 @@ class Contracts(unittest.TestCase):
         return bpy, entry
 
     def test_blender_fixture_exact_profile(self):
-        for version in ((5, 2, 4), (5, 1, 0), (5, 2, 3), (5, 2, 5), (5, 3, 0), (4, 5, 4)):
+        for version in ((5, 2, 5), (5, 1, 0), (5, 2, 3), (5, 2, 4), (5, 2, 6), (5, 3, 0), (4, 5, 4)):
             with self.subTest(version=version), tempfile.TemporaryDirectory() as root:
                 bpy, entry = self.blender_entry("blender_fixture.py", version)
                 bpy.ops.object.select_all.side_effect = RuntimeError("qualified boundary")
                 output = Path(root) / "outputs"
                 argv = ["blender", "--", "--suite", "prop", "--output", str(output)]
-                expected = "qualified boundary" if version == (5, 2, 4) else "expected exact 5.2.4 LTS profile"
+                expected = "qualified boundary" if version == (5, 2, 5) else "expected exact 5.2.5 LTS profile"
                 with patch.object(sys, "argv", argv), self.assertRaisesRegex(RuntimeError, expected):
                     entry["main"]()
-                self.assertEqual(output.exists(), version == (5, 2, 4))
-                self.assertEqual(bpy.ops.object.select_all.call_count, int(version == (5, 2, 4)))
+                self.assertEqual(output.exists(), version == (5, 2, 5))
+                self.assertEqual(bpy.ops.object.select_all.call_count, int(version == (5, 2, 5)))
 
     def test_blender_extension_exact_profile(self):
-        for version in ((5, 2, 4), (5, 1, 0), (5, 2, 3), (5, 2, 5), (5, 3, 0), (4, 5, 4)):
+        for version in ((5, 2, 5), (5, 1, 0), (5, 2, 3), (5, 2, 4), (5, 2, 6), (5, 3, 0), (4, 5, 4)):
             with self.subTest(version=version):
                 bpy, entry = self.blender_entry("extension/__init__.py", version)
                 bpy.utils.register_class.side_effect = RuntimeError("qualified boundary")
-                expected = "qualified boundary" if version == (5, 2, 4) else "pinned to Blender 5.2.4 LTS"
+                expected = "qualified boundary" if version == (5, 2, 5) else "pinned to Blender 5.2.5 LTS"
                 with self.assertRaisesRegex(RuntimeError, expected):
                     entry["register"]()
-                self.assertEqual(bpy.utils.register_class.call_count, int(version == (5, 2, 4)))
+                self.assertEqual(bpy.utils.register_class.call_count, int(version == (5, 2, 5)))
                 bpy.app.timers.register.assert_not_called()
 
     def test_blender_extension_session_close_survives_broken_stdin(self):
-        _, entry = self.blender_entry("extension/__init__.py", (5, 2, 4))
+        _, entry = self.blender_entry("extension/__init__.py", (5, 2, 5))
         for error in (None, BrokenPipeError("worker exited"), OSError("pipe failed"),
                       ValueError("pipe already closed")):
             for timeouts in range(4):
@@ -97,7 +97,7 @@ class Contracts(unittest.TestCase):
                     session.log.close.assert_called_once_with()
 
     def test_blender_extension_session_close_without_stdin(self):
-        _, entry = self.blender_entry("extension/__init__.py", (5, 2, 4))
+        _, entry = self.blender_entry("extension/__init__.py", (5, 2, 5))
         session = object.__new__(entry["Session"])
         session.process = Mock(stdin=None)
         session.log = Mock()
@@ -108,7 +108,7 @@ class Contracts(unittest.TestCase):
         session.log.close.assert_called_once_with()
 
     def test_blender_extension_session_close_closes_log_on_process_errors(self):
-        _, entry = self.blender_entry("extension/__init__.py", (5, 2, 4))
+        _, entry = self.blender_entry("extension/__init__.py", (5, 2, 5))
         for stage in ("stdin", "wait", "terminate", "kill"):
             with self.subTest(stage=stage):
                 session = object.__new__(entry["Session"])
@@ -128,7 +128,7 @@ class Contracts(unittest.TestCase):
         for error in (None, OSError("close failed"), ValueError("log closed"),
                       subprocess.TimeoutExpired("worker", 0.3)):
             with self.subTest(error=error):
-                _, entry = self.blender_entry("extension/__init__.py", (5, 2, 4))
+                _, entry = self.blender_entry("extension/__init__.py", (5, 2, 5))
                 # run_path returns a copy; mutate the globals used by the function.
                 entry = entry["stop"].__globals__
                 session = Mock()
@@ -146,7 +146,7 @@ class Contracts(unittest.TestCase):
     def test_blender_extension_unregister_completes_when_stop_fails(self):
         for error in (None, OSError("close failed"), subprocess.TimeoutExpired("worker", 0.3)):
             with self.subTest(error=error):
-                bpy, entry = self.blender_entry("extension/__init__.py", (5, 2, 4))
+                bpy, entry = self.blender_entry("extension/__init__.py", (5, 2, 5))
                 entry = entry["stop"].__globals__
                 session = Mock()
                 session.close.side_effect = error
@@ -171,7 +171,7 @@ class Contracts(unittest.TestCase):
                 self.assertIsNone(entry["_session"])
 
     def test_blender_extension_probe_exact_profile(self):
-        for version in ((5, 2, 4), (5, 1, 0), (5, 2, 3), (5, 2, 5), (5, 3, 0), (4, 5, 4)):
+        for version in ((5, 2, 5), (5, 1, 0), (5, 2, 3), (5, 2, 4), (5, 2, 6), (5, 3, 0), (4, 5, 4)):
             with self.subTest(version=version), tempfile.TemporaryDirectory() as root:
                 bpy, entry = self.blender_entry("blender_extension_probe.py", version)
                 repos = bpy.context.preferences.extensions.repos
@@ -180,14 +180,14 @@ class Contracts(unittest.TestCase):
                 output = Path(root) / "outputs"
                 argv = ["blender", "--", "--archive", str(Path(root) / "mock.zip"),
                         "--output", str(output), "--python", sys.executable]
-                error = RuntimeError if version == (5, 2, 4) else AssertionError
-                expected = "qualified boundary" if version == (5, 2, 4) else "exact Blender profile"
+                error = RuntimeError if version == (5, 2, 5) else AssertionError
+                expected = "qualified boundary" if version == (5, 2, 5) else "exact Blender profile"
                 with patch.object(sys, "argv", argv), self.assertRaisesRegex(error, expected):
                     entry["main"]()
                 receipt = read_json(output / "extension-receipt.json")
                 self.assertEqual(receipt["checks"], [{"check": "exact Blender profile",
-                                                     "passed": version == (5, 2, 4)}])
-                self.assertEqual(repos.new.call_count, int(version == (5, 2, 4)))
+                                                     "passed": version == (5, 2, 5)}])
+                self.assertEqual(repos.new.call_count, int(version == (5, 2, 5)))
                 bpy.ops.extensions.package_install_files.assert_not_called()
 
     @unittest.skipUnless(sys.version_info >= (3, 11), "tomllib needs Python 3.11")
@@ -200,8 +200,8 @@ class Contracts(unittest.TestCase):
         fields.read_string("[manifest]\n" + manifest.read_text(encoding="utf-8"))
         value = {key: json.loads(fields["manifest"][key])
                  for key in ("blender_version_min", "blender_version_max")}
-        self.assertEqual(value["blender_version_min"], "5.2.4")
-        self.assertEqual(value["blender_version_max"], "5.2.5")
+        self.assertEqual(value["blender_version_min"], "5.2.5")
+        self.assertEqual(value["blender_version_max"], "5.2.6")
 
     def test_blender_identity_uses_52_exporter_paths(self):
         runner = importlib.import_module("run")

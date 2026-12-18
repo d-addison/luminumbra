@@ -30,6 +30,11 @@ struct DistantCreatureRules {
     bool operator==(const DistantCreatureRules&) const = default;
 };
 
+struct DistantPlantRules {
+    std::uint8_t max_cadence_shift;
+    std::uint32_t resume_cap_ticks;
+};
+
 struct PopulationLimits {
     std::size_t max_creatures;
     std::size_t max_per_species;
@@ -57,6 +62,10 @@ public:
                       std::string& error);
     [[nodiscard]] std::string CanonicalBytes() const;
     [[nodiscard]] const DistantCreatureRules* Find(std::uint16_t species) const;
+    [[nodiscard]] const DistantPlantRules* FindPlant(std::uint16_t species) const;
+    [[nodiscard]] bool HasPlantRules() const {
+        return !m_plants.empty();
+    }
     [[nodiscard]] const PopulationLimits& Limits() const {
         return m_limits;
     }
@@ -92,6 +101,7 @@ private:
                                  const Luminumbra::World::WorldgenDependencySnapshot& inventory);
     [[nodiscard]] nlohmann::json Document() const;
     std::map<std::uint16_t, Entry> m_entries;
+    std::map<std::uint16_t, std::pair<std::string, DistantPlantRules>> m_plants;
     PopulationLimits m_limits{};
     std::string m_identity;
     bool m_authored = false;

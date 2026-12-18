@@ -2,6 +2,7 @@
 """Keep GLAD generation on the specification packaged with its pinned release."""
 
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -26,6 +27,52 @@ class GladReproducibleContract(unittest.TestCase):
         self.assertIsNotNone(setting, "GLAD_REPRODUCIBLE must be cache-forced ON")
         self.assertLess(setting.start(), source.index("FetchContent_Declare(glad"))
         self.assertLess(setting.start(), source.index("FetchContent_MakeAvailable("))
+
+    def test_generator_uses_the_bootstrap_python_and_reads_a_bom_without_a_preset(self):
+        source = (ROOT / "vendor/CMakeLists.txt").read_text(encoding="utf-8")
+        setup = source.split('include("${CMAKE_CURRENT_LIST_DIR}/../cmake/rmlui_source.cmake")')[0]
+        setup = setup.split("add_library(glad ")[0]
+        with tempfile.TemporaryDirectory(prefix="glad probe ") as directory:
+            root = Path(directory)
+            # Model the pinned project's independent FindPython call. No download,
+            # C compiler or installed glad package is needed for this probe.
+            (root / "CMakeLists.txt").write_text(
+                'cmake_minimum_required(VERSION 3.20)\nproject(Probe LANGUAGES NONE)\n'
+                'foreach(dep FREETYPE ENTT GLM GLFW GLAD NLOHMANN_JSON JOLTPHYSICS)\n'
+                '  set(FETCHCONTENT_SOURCE_DIR_${dep} "${CMAKE_CURRENT_SOURCE_DIR}/empty")\n'
+                'endforeach()\nset(FETCHCONTENT_SOURCE_DIR_GLAD "${CMAKE_CURRENT_SOURCE_DIR}/upstream")\n'
+                + setup, encoding="utf-8")
+            (root / "empty").mkdir()
+            upstream = root / "upstream"
+            upstream.mkdir()
+            package = upstream / "glad"
+            package.mkdir()
+            (upstream / "CMakeLists.txt").write_text(
+                'find_package(Python)\nadd_custom_target(glad-generate-files\n'
+                '  COMMAND "${Python_EXECUTABLE}" -m glad --reproducible\n'
+                '  WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")\nadd_library(glad INTERFACE)\n',
+                encoding="utf-8")
+            (package / "files").mkdir()
+            (package / "files/gl.xml").write_bytes(b'\xef\xbb\xbf<registry/>')
+            (package / "files/khrplatform.h").touch()
+            (package / "__main__.py").write_text(
+                'import pathlib, sys, xml.etree.ElementTree as ET\n'
+                f'assert pathlib.Path(sys.executable).samefile({sys.executable!r})\n'
+                'assert "--reproducible" in sys.argv\n'
+                'with open("glad/files/gl.xml") as stream:\n'
+                '    assert ET.parse(stream).getroot().tag == "registry"\n'
+                'assert sys.flags.utf8_mode == 1\n', encoding="utf-8")
+            for index, cached in enumerate((sys.executable, root / "stale")):
+                build = root / f"build{index}"
+                with self.subTest(cached=cached):
+                    for command in (
+                            ["cmake", "-S", str(root), "-B", str(build), "-G", "Ninja",
+                             f"-DPython3_EXECUTABLE={sys.executable}", f"-DPython_EXECUTABLE={cached}"],
+                            ["cmake", "--build", str(build), "--target", "glad-generate-files", "--parallel", "1"]):
+                        result = subprocess.run(command, env={**os.environ, "PYTHONUTF8": "0",
+                                                "LC_ALL": "C", "PYTHONCOERCECLOCALE": "0"},
+                                                capture_output=True, text=True, encoding="utf-8", timeout=30)
+                        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_effective_setting_overrides_stale_cache(self):
         source = (ROOT / "vendor/CMakeLists.txt").read_text(encoding="utf-8")
@@ -61,8 +108,8 @@ class GladUtf8BuildEnvironmentContract(unittest.TestCase):
     The file starts with a UTF-8 byte order mark. Windows locales such as cp1252
     decode it as three Latin-1 characters, so the parser stops at line 1, column 1
     and every Windows build fails at "Generating GLAD". Python's UTF-8 mode makes
-    the default encoding UTF-8 and the same file parses. A Windows build therefore
-    has to run with PYTHONUTF8=1 wherever it can reach the GLAD generator.
+    the default encoding UTF-8 and the same file parses. Keep the preset and
+    workflow defaults as well as the direct generator's explicit -X utf8.
     """
 
     DOCUMENT = "\ufeff<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<registry/>\n"

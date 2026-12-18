@@ -117,6 +117,8 @@ BodyKit LoadBodyKit(const std::filesystem::path& manifestPath,
         Refuse("kit.stale", "manifest changed while the kit was staged");
     std::vector<ListedFile> all{mesh, companion};
     all.insert(all.end(), clips.begin(), clips.end());
+    for (const auto& entry : doc.at("root_paths"))
+        all.push_back(Listed(entry));
     for (const auto& listed : all)
         if (body::Sha256Hex(ReadBytes(dir / listed.file, kMaxKitFileBytes, "kit.file")) !=
             listed.sha256)
@@ -131,6 +133,7 @@ BodyKit LoadBodyKit(const std::filesystem::path& manifestPath,
                                       error))
             Refuse("kit.palette", error.rule + ": " + error.message);
     }
+    kit.rootPaths = std::move(generation.rootPaths);
     kit.companion = std::make_shared<const body::RigCompanion>(std::move(generation.companion));
     kit.mesh = std::make_shared<const anim::SkinnedMeshAsset>(std::move(generation.mesh));
     return kit;
