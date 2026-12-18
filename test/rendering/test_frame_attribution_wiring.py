@@ -8144,8 +8144,16 @@ class SweepCameraInputWiring(unittest.TestCase):
         self.assertIn("player->ClearQueuedLiveInput();", changed)
         for signature in ("void mouse_callback(", "void scroll_callback("):
             callback = compact(block(callbacks, signature))
-            self.assertIn("if (bindings.router && !bindings.router->GameplayMouseAllowed()) "
-                          "return;", callback)
+            owner = ("const auto owner = bindings.router ? bindings.router->PointerOwner() : "
+                     "InputOwner::Gameplay;")
+            gate = "if (owner != InputOwner::Gameplay && owner != InputOwner::PhotoTools) return;"
+            self.assertIn(owner, callback)
+            self.assertIn(gate, callback)
+            self.assertLess(callback.index(owner), callback.index(gate))
+            self.assertLess(callback.index(gate), callback.index("ProcessMouse"))
+        router = read(CLIENT / "app/UiInputRouter.cpp")
+        self.assertIn("return m_gameplayInputHeld ? InputOwner::Unfocused : Owner();",
+                      compact(block(router, "InputOwner UiInputRouter::PointerOwner(")))
         self.assertIn("g_playerController->SetLiveInputGate(", loop)
         self.assertIn("uiInputRouter.GameplayKeyAllowed(key)", loop)
 

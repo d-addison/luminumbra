@@ -4364,17 +4364,26 @@ class NightLightingSourceTests(unittest.TestCase):
 
     def test_twilight_floor_follows_ambient_tints_and_precedes_exposure(self):
         source = read(RENDERING / 'RenderPipeline.cpp')
-        update = body(source, 'void RenderPipeline::update_time_of_day(')
-        floor = ('m_skyAmbientColor = glm::max(m_skyAmbientColor, '
-                 'Rendering::TwilightAmbientFloor(sun_up_factor, nightAmbient));')
-        self.assertIn(floor, compact(update))
-        floor_position = compact(update).index(floor)
-        self.assertLess(compact(update).index('m_skyAmbientColor *= (amb_lum / new_lum);'),
-                        floor_position)
-        self.assertLess(floor_position, compact(update).index('m_scene_exposure ='))
-        # No later tint or assignment may undo the floor before exposure is chosen.
-        suffix = compact(update)[floor_position + len(floor):]
-        self.assertNotIn('m_skyAmbientColor', suffix.split('m_scene_exposure =', 1)[0])
+        update = compact(body(source, 'void RenderPipeline::update_time_of_day('))
+        model = compact(body(read(RENDERING / 'ExposureModel.h'), 'ComputeSkyAmbient('))
+        floor = 'return glm::max(ambient, TwilightAmbientFloor(sunUp, nightAmbient));'
+        self.assertLess(model.index('ambient *= before / after;'), model.index(floor))
+        self.assertTrue(model.endswith(floor))
+        self.assertIn('m_sky_lut.ready() ? std::optional{m_skyScatterAmbient} : std::nullopt', update)
+        self.assertIn('m_skyScatterAmbient = m_sky_lut.sky_ambient();', body(update, 'if (refreshed)'))
+        self.assertEqual(update.count('m_skyAmbientColor'), 1)
+        self.assertLess(update.index('m_skyAmbientColor = ComputeSkyAmbient(skyIrradiance,'),
+                        update.index('m_scene_exposure ='))
+
+    def test_surface_ambient_is_separate_from_the_visible_atmosphere(self):
+        source = read(RENDERING / 'RenderPipeline.cpp')
+        for name in ('lighting', 'foliage', 'froxel', 'particle'):
+            context = compact(body(source, 'RenderContext RenderPipeline::make_' + name + '_context('))
+            expected = ('SurfaceSkyAmbient(m_skyAmbientColor, m_sunElevationRad)'
+                        if name in ('lighting', 'foliage') else 'm_skyAmbientColor')
+            self.assertEqual(context.count('ctx.sky_ambient_color'), 1)
+            self.assertIn('ctx.sky_ambient_color = ' + expected + ';', context)
+        self.assertEqual(source.count('SurfaceSkyAmbient('), 2)
 
     def test_forward_and_deferred_keys_use_the_scaled_radiance(self):
         for filename in ('lighting_pass.frag', 'foliage.frag'):
