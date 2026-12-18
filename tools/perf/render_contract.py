@@ -796,6 +796,11 @@ def validate_checkpoint(checkpoint, manifest, warmup):
     plan = checkpoint_plan(manifest, warmup)
     if not isinstance(checkpoint, dict) or checkpoint.get('committed') is not True:
         raise ValueError('missing or unsuccessful checkpoint commit')
+    edit = checkpoint.get('edit')
+    if (edit != plan['edit'] or type(edit['tick']) is not int
+            or type(edit['radius']) not in (int, float)
+            or any(type(component) not in (int, float) for component in edit['position'])):
+        raise ValueError('checkpoint edit differs from the measured script action')
     for key, expected in (('edit_tick', plan['edit']['tick']), ('edit_frame', plan['edit_frame']),
                           ('tick', plan['tick']), ('frame', plan['frame'])):
         integer(checkpoint.get(key), 'checkpoint ' + key, expected, expected)
@@ -809,8 +814,12 @@ def validate_checkpoint(checkpoint, manifest, warmup):
             raise ValueError('missing checkpoint tier')
         integer(row.get('tier'), 'bake tier', index, index)
         integer(row.get('generation'), 'bake generation', generation, generation)
-        integer(row.get('tiles'), 'baked tiles', 1, 128)
-        integer(row.get('bricks'), 'baked bricks', 1, 8192)
+        # The qualification caller supplies the entire changed image as its footprint.
+        tiles = integer(row.get('tiles'), 'baked tiles', 1, 128)
+        integer(row.get('bricks'), 'baked bricks', tiles, 8192)
+    # QualificationBake.h applies both allocation caps across all five tiers.
+    if sum(row['tiles'] for row in tiers) > 128 or sum(row['bricks'] for row in tiers) > 8192:
+        raise ValueError('checkpoint exceeds whole-bake limits')
     for digest in [checkpoint.get('snapshot_digest'), *(row.get('digest') for row in tiers)]:
         if not isinstance(digest, str) or not re.fullmatch('fnv1a64:[a-f0-9]{16}', digest):
             raise ValueError('invalid snapshot or bake digest')

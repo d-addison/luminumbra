@@ -250,7 +250,7 @@ def admit(kit, directory, checker, processor):
     for name in kit.members:
         if name == MANIFEST:
             continue
-        report, status = report_for_path(directory / name)
+        report, status = report_for_path(directory / name, profile="kit")
         if status:
             raise ValueError(f"{name}: {report['findings']}")
         profiles[name] = report["profile"]
@@ -264,7 +264,7 @@ def admit(kit, directory, checker, processor):
         # identically named LODs in different producer subdirectories.
         with tempfile.TemporaryDirectory(dir=directory.parent) as work:
             output = Path(work) / "part.lmesh"
-            subprocess.run([processor, directory / name, output], check=True)
+            subprocess.run([processor, directory / name, output, "--kit"], check=True)
             try:
                 info = mesh_info(output.read_bytes())
                 if info["format"] != {"static": "LMSH", "skinned": "LMS2"}[profile]:

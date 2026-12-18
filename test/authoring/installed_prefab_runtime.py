@@ -6,15 +6,74 @@ toolchain and prefab inspector. No Blender, engine window or graphics calls.
 import argparse
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import stat
+import struct
 import subprocess
 import sys
 
 
 def sha(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def check_placement(check, instance, baked):
+    # The parent maps (x,y,z) to (4z,2x,3y) before translation. The second
+    # instance mirrors X and tilts Y toward Z, producing world-space shear.
+    expected = {
+        "fixture.first": ([(10, 12, 3), (10, 16, 3), (10, 12, 6)], (1, 0, 0)),
+        "fixture.second": ([(10, 2, 3), (10, -2, 3), (13.2, 2, 4.8)], (9, 0, -16)),
+    }
+    nodes = {node["id"]: node for node in instance["nodes"]}
+    data = baked.read_bytes()
+    check("baked LMSH v1 contains two triangles",
+          struct.unpack_from("<4sII", data) == (b"LMSH", 6, 6) and len(data) == 28 + 6*32 + 6*4)
+    vertices = [struct.unpack_from("<8f", data, 28 + i*32) for i in range(6)]
+    indices = struct.unpack_from("<6I", data, 28 + 6*32)
+    for name, (points, normal) in expected.items():
+        node = nodes[name]
+        unit = [x / math.hypot(*normal) for x in normal]
+        transformed = node["normal_matrix"][6:9]
+        mirrored = name == "fixture.second"
+        check(name + " inverse transpose and front face",
+              node["reverse_front_face"] == mirrored and
+              math.dist(unit, [x / math.hypot(*transformed) for x in transformed]) < 1e-6)
+        for bound, reduce in (("minimum", min), ("maximum", max)):
+            corner = [reduce(axis) + t for axis, t in zip(zip(*points), (100, 200, 300))]
+            check(name + " runtime " + bound, len(node["draws"]) == 2 and all(
+                math.dist(draw["world_bounds"][bound], corner) < 1e-6 for draw in node["draws"]))
+        # meshoptimizer may reorder triangles and rotate each index triple.
+        if mirrored:
+            points = [points[0], points[2], points[1]]
+        check(name + " baked positions normals and winding", any(
+            all(math.dist(row[:3], points[(i + shift) % 3]) < 1e-5 and math.dist(row[3:6], unit) < 1e-6
+                for i, row in enumerate(vertices[j] for j in indices[start:start+3]))
+            for start in (0, 3) for shift in range(3)))
+
+
+def check_cutouts(check, instance, directory, pixels):
+    files = set()
+    for name, cutoff, threshold, alphas in (("fixture.paint", .48, 153, (153, 91, 153)),
+                                            ("fixture.leaf", .002, 1, (1, 0, 1))):
+        material = instance["materials"][name]
+        check(name + " runtime MASK binding", material["alpha_mode"] == "MASK"
+              and material["alpha_cutoff"] == cutoff and material["base_color"][3] == .8)
+        path = directory / material["textures"]["baseColorTexture"]["file"]
+        files.add(path)
+        data = path.read_bytes()
+        check(name + " LTEX v1 and authored RGBA", len(data) == 61 and
+              struct.unpack_from("<4sHHIIB", data) == (b"LTEX", 1, 3, 4, 2, 4) and data[17:49] == pixels)
+        # Threshold = ceil(255 * cutoff / .8). At 1x1 ties prefer coverage.
+        check(name + " coverage at every mip", [
+            sum(alpha >= threshold for alpha in mip[3::4])
+            for mip in (data[17:49], data[49:57], data[57:])
+        ] == [4, 1, 1])
+        # Pin the complete filtered payload across platforms, including the tie at 1x1.
+        check(name + " filtered RGBA bytes",
+              data[49:] == b"".join(bytes((20, 100, 40, a)) for a in alphas))
+    check("one embedded image with two effective cutoffs has distinct mip chains", len(files) == 2)
 
 
 def main():
@@ -34,7 +93,7 @@ def main():
     source = Path(__file__).resolve().parents[2]
     fixture_dir = source / "tools/blender/authoring/service/tests"
     sys.path.insert(0, str(fixture_dir))
-    from prefab_fixture import fixture
+    from prefab_fixture import fixture, png
     sys.path.insert(0, str(args.service))
     from luminumbra_author.prefab import encode_glb
 
@@ -74,14 +133,20 @@ def main():
 
     document, binary = fixture()
 
-    def build(revision):
+    def build(revision, refusal=None):
         (project / "prefab.glb").write_bytes(encode_glb(document, binary))
         sidecar = {"schema": "luminumbra.authoring.asset.v1", "profile": "glb-static-prefab-v1",
                    "asset_id": "fixture.prefab", "revision": revision, "source": "prefab.glb",
                    "dependencies": [], "exporter": {"id": "fixture.prefab.v1", "sha256": inputs["fixture"]}}
         (project / "asset.json").write_text(json.dumps(sidecar), encoding="utf-8")
-        run([sys.executable, args.service, "--project", project, "--toolchain", args.toolchain,
-             "build", "asset.json", "--revision", str(revision)])
+        result = run([sys.executable, args.service, "--project", project, "--toolchain", args.toolchain,
+                      "build", "asset.json", "--revision", str(revision)], success=refusal is None)
+        if refusal:
+            job = json.loads(result.stdout)["result"]
+            check(refusal + " refused before compiling any parts", job["status"] == "failed"
+                  and job["findings"][0]["rule_id"] == refusal and not job["engine_executed"]
+                  and not job.get("compiled_parts") and not job.get("outputs"))
+            return None
         pointer = json.loads((project / ".luminumbra-author/current.json").read_text(encoding="utf-8"))
         directory = project / ".luminumbra-author/generations" / pointer["job_id"]
         return directory
@@ -154,6 +219,43 @@ def main():
           not refusal.stdout and "hash or byte count mismatch" in refusal.stderr)
     check("old generation still loads after another generation is corrupted",
           json.loads(inspect(first, manifest_pin=first_pin).stdout) == initial)
+
+    pixels = bytes((20, 100, 40, 180, 20, 100, 40, 0)) * 4
+    document, binary = fixture(color=png(4, 2, pixels))
+    root, ordinary, mirrored = document["nodes"]
+    root.update(rotation=[.5, .5, .5, .5], scale=[2, 3, 4])
+    ordinary["translation"][0] = 5
+    del mirrored["scale"]
+    mirrored["matrix"] = [-1, 0, 0, 0, 0, .6, .8, 0, 0, -.8, .6, 0, 0, 0, 0, 1]
+    paint, leaf = document["materials"]
+    leaf["alphaCutoff"] = .002
+    paint.update(alphaMode="MASK", alphaCutoff=.48, pbrMetallicRoughness=leaf["pbrMetallicRoughness"])
+    third = build(3)
+    placed = json.loads(inspect(third).stdout)
+    baked = args.output / "baked.lmesh"
+    run([args.toolchain.parent / toolchain["processor"], project / "prefab.glb", baked, "--primitive", "1"])
+    check_placement(check, placed, baked)
+    check_cutouts(check, placed, third, pixels)
+    repeated = build(3)
+    members = {path.name: sha(path) for path in third.iterdir() if path.name != "manifest.json"}
+    check("repeated compilation preserves every member byte", members ==
+          {path.name: sha(path) for path in repeated.iterdir() if path.name != "manifest.json"})
+    report.update(placed_members=members, baked_sha256=sha(baked),
+                  placed_manifest_sha256=sha(third / "manifest.json"), placed_generation=third.name)
+
+    state = project / ".luminumbra-author"
+    pointer = (state / "current.json").read_bytes()
+    generations = set((state / "generations").iterdir())
+    mirrored["matrix"][4] = .25
+    build(4, "prefab.shear")
+    mirrored["matrix"][4] = 0
+    document["accessors"][0]["byteOffset"] = 4
+    build(5, "prefab.accessor")
+    del document["accessors"][0]["byteOffset"]
+    del document["buffers"]
+    build(6, "prefab.buffer")
+    check("invalid sources publish no generation", pointer == (state / "current.json").read_bytes()
+          and generations == set((state / "generations").iterdir()))
     check("consumer and service binaries remain unchanged",
           sha(args.consumer) == inputs["consumer"] and sha(args.service) == inputs["service"])
     check("compiler dependencies remain pinned", all(sha(args.toolchain.parent / name) == digest

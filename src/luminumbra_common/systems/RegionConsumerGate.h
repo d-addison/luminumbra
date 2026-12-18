@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <map>
 #include <optional>
 #include <span>
 #include <vector>
@@ -30,6 +31,8 @@ public:
         bool allowed;
         std::uint32_t elapsed_ticks;
     };
+    // Per-plant windows are captured before growth mutates the region stamp.
+    using PlantWindows = std::map<entt::entity, std::uint32_t>;
     RegionConsumerGate() = default;
     explicit RegionConsumerGate(PlantIdentity identity)
         : m_simulationIdentity(identity == PlantIdentity::Simulation) {}
@@ -46,13 +49,15 @@ public:
                        std::vector<std::uint64_t>& scratch,
                        PlantIdentity identity = PlantIdentity::Legacy,
                        const RegionElapsedTicks& elapsed = {},
-                       std::optional<std::uint64_t> due_tick = {})
+                       std::optional<std::uint64_t> due_tick = {},
+                       const PlantWindows* plant_windows = nullptr)
         : m_registry(&registry)
         , m_due(due)
         , m_scratch(&scratch)
         , m_simulationIdentity(identity == PlantIdentity::Simulation)
         , m_elapsed(elapsed)
-        , m_dueTick(due_tick) {}
+        , m_dueTick(due_tick)
+        , m_plantWindows(plant_windows) {}
 
     // Explicit candidate selection, independent of regional scheduling. Shipping
     // construction keeps the legacy identity/ordering path until activation.
@@ -88,6 +93,11 @@ public:
         if (const auto* owner =
                 m_registry->try_get<const Components::PlantRegionComponent>(entity)) {
             result = ForOwner({owner->owner_x, owner->owner_z});
+            if (m_plantWindows) {
+                const auto found = m_plantWindows->find(entity);
+                if (found != m_plantWindows->end())
+                    result = {found->second != 0, found->second};
+            }
         } else if (const auto* transform =
                        m_registry->try_get<const Components::TransformComponent>(entity)) {
             result = AtPosition(transform->position);
@@ -170,6 +180,7 @@ private:
     bool m_simulationIdentity = false;
     RegionElapsedTicks m_elapsed;
     std::optional<std::uint64_t> m_dueTick;
+    const PlantWindows* m_plantWindows = nullptr;
     mutable std::vector<entt::entity> m_plantIdentityScratch;
     mutable std::vector<std::uint64_t> m_owned;
     mutable bool m_built = false;

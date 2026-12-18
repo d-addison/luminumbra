@@ -43,7 +43,18 @@ example's species rules for every captured species and sets all caps to
 16,384. An empty inventory admits no species. The coarse kernel uses this
 table for admitted creatures. Loading a policy creates no creatures.
 
-The loader refuses unknown keys, unknown species, duplicate keys and
+An optional `plant_species` object maps up to 256 names to overrides such as
+`{"wheat":{"max_cadence_shift":1,"resume_cap_ticks":2}}`. Both fields are
+required unsigned integers. The shift is 1 through 8 and the resume cap is
+0 through 36,000 ticks. Entries use the foliage species ID and contribute
+to the policy identity. Unlisted plants follow the owner window. A listed
+plant in a Reduced region uses the smaller of the owner and species shifts
+with the owner's phase for that shift. Its early tick leaves the page
+schedule unchanged. On thaw the elapsed interval is limited by the owner
+resume window, the plant stamp and the species cap. A zero cap acknowledges
+the resume and advances the stamp without growth or nutrient uptake.
+
+The loader refuses unknown keys, unknown creature species, duplicate keys and
 colliding species IDs. Each document is bounded to 1 MiB. At most 256
 species definitions and 16 MiB of species bytes are admitted. Lookup and
 admission use the same immutable table in `src/luminumbra_common/ai/DistantPolicy.h`.
@@ -196,16 +207,14 @@ of these counters and installs no creature ResumeHook. Admission rounding,
 travel and tier conversion rules belong to the simulation consumers.
 
 `LocomotionState` holds all three velocity bits and the grounded flag.
-GameSession currently refuses physics-controlled creatures at admission, save
-and load. Runtime
-`CreaturePhysics.avatar_index` is excluded and restore creates no avatars.
-`Controller.physics_controlled` records participation independently of velocity
-component presence and the runtime handle. Saving an attached controller sets
-this bit; a restored entity retains it until controller reconstruction consumes
-it. A true bit requires `LocomotionState`. This package restores the participation
-bit and velocity/grounded values. Avatar creation and activation belong to the
-session tier/controller integration; no movement step should run between restore
-and that integration.
+`Controller.physics_controlled` records participation independently of the
+runtime handle. A true bit requires `LocomotionState`. A saved controller
+has no `CreaturePhysics.avatar_index`. Before the first admitted Full step,
+the session creates the character from the transform and locomotion state
+in persistent ID order. Accepted movement updates this state. Refusal
+restores the character to its pre-step state. Leaving Full or suspension
+releases the runtime character without losing the controller's intent.
+These characters use separate handles from the host player slots.
 
 Nested vectors and planner objects have these exact inventories:
 
@@ -250,14 +259,22 @@ including the final newline. The legacy runtime roster retains its v2 hash.
 
 ## Coarse simulation and admission {#creature-coarse}
 
-Revision 18 includes the first coarse kernel for the existing kinematic
-roster. The session selects the tier before `CreatureTickAdmission::Capture`
-seals the previous owner and tier for the tick. Full creatures participate
-in perception, instinct planning, flocking and steering as actors and
-sources. Coarse creatures run `StepCoarseCreatures` instead. Frozen and
-off-cadence owners suspend both paths. Legacy creatures keep their existing
-regional windows. Controller reconstruction and population activation remain
-separate work.
+Under revision 18 the session selects the tier before
+`CreatureTickAdmission::Capture` seals the previous owner and tier for the
+tick. Active owners permit Full simulation within the species' nonzero
+horizontal `promote_distance_m` of a simulation anchor. An existing Full
+creature retains that tier for a further 64 metres. Other Active creatures
+and Reduced owners use coarse simulation. A Frozen owner preserves the
+saved tier. Frozen and off-cadence owners suspend both paths. Legacy
+creatures keep their existing regional windows.
+
+Full creatures participate in perception, instinct planning, flocking and
+steering as actors and sources. The handoff to `StepCoarseCreatures` captures
+position in millimetres and need pressures in ppm. Full re-entry restores
+those values. Kinematic and controller steps both check every owner crossed
+by the actual floating-point segment. An exact corner requires both side
+owners. A missing or Frozen owner, or a full destination, refuses the move.
+The session updates the owner and transform together on acceptance.
 
 Each due owner permits one step per absolute window `tick >> cadence_shift`.
 A nonzero `region_stamp` in the same window prevents a second step after a

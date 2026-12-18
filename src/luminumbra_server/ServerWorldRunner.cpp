@@ -1,5 +1,6 @@
 #include "ServerWorldRunner.h"
 
+#include "RegionalHashes.h"
 #include "ServerStreamingBudget.h"
 
 #include <algorithm>
@@ -1483,6 +1484,17 @@ ServerTickReport ServerWorldRunner::RunFixedTicks(std::uint64_t tick_count,
                                              physics_system->work_items(),
                                              water ? water->cells_stepped_last_update() : 0u,
                                              world_system->snapshot_copies() - snapshots_before);
+            if (m_config.sim_residency) {
+                using luminumbra::simulation::SimResidency;
+                const auto stats = world_system->get_runtime_chunk_stats();
+                budget.RecordResidency(
+                    SimResidency::StreamedSdf, stats.sdf_payload_bytes, stats.total_chunks);
+                budget.RecordResidency(SimResidency::StreamedHeightmap,
+                                       stats.heightmap_payload_bytes,
+                                       stats.total_chunks);
+                budget.RecordResidency(
+                    SimResidency::StreamedMesh, stats.terrain_payload_bytes, stats.total_chunks);
+            }
             streaming_budget.Record(budget_tick,
                                     timing,
                                     scheduled,
@@ -1840,4 +1852,18 @@ ServerWorldRunner::Shutdown(world::WorldStateSaveReport* shutdown_save_report) {
     return m_shutdownResult;
 }
 
+} // namespace Luminumbra::Server
+
+namespace Luminumbra::Server {
+RegionalHashes RegionalHashes::Capture(const world::GameSession& session,
+                                       const std::string& ledger_bytes,
+                                       const std::string& page_bytes) {
+    const auto digest = [](const std::string& bytes) {
+        return bytes.empty() ? std::string{} : Persistence::StableChecksum(bytes);
+    };
+    return {digest(ledger_bytes),
+            luminumbra::ai::ComputeEcologySubHash(session.GetRegistry()),
+            digest(session.GetGroundObjects().canonical_bytes()),
+            digest(page_bytes)};
+}
 } // namespace Luminumbra::Server

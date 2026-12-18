@@ -291,8 +291,8 @@ resolution in the checker.
   and SDK diagnostics and bytes on every valid and mutated fixture.
 * Keep [export receipts](@ref atlas-export-receipt) unchanged. Add a
   versioned prop receipt for piece profiles, per-LOD remaps, materials,
-  weight bounds, markers and measured errors. Repeat the reference 5.2.4
-  and candidate 5.2.5 LTS matrix under the qualification plan. Require
+  weight bounds, markers and measured errors. Run the 5.2.5 LTS matrix
+  under the qualification plan; 5.2.4 is not qualified. Require
   independent pins before promoting a profile. Production native review
   remains separate from offline admission.
 

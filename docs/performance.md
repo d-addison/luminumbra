@@ -339,6 +339,22 @@ archipelago, use the [simulation budget capture command](sim-budget-telemetry.md
 It reports deterministic work separately from wall-time distributions and
 leaves the normal server smoke artifact unchanged when disabled.
 
+## Deterministic server budgets
+
+A [smoke budget profile](@ref smoke-budget-profiles) compares each requested
+stage or work counter with its inclusive per-tick cap. Repeated work in one
+tick accumulates. With a residency request, the server also scans streamed
+chunks after each completed update. The artifact's `residency` rows report
+final logical CPU payload bytes, peak bytes across sampled ticks, final chunk
+count and the configured byte limit. Mesh bytes include terrain and water.
+The paired runs must agree on the work traces and residency summaries.
+Check the byte rows independently with
+`python3 -B tools/perf/check_residency.py --artifact smoke.json --profile profile.json`.
+
+Use the [headless far count gate](@ref far-headless-counts) within its measured
+workload. Native production tier limits require separate review. Timing and
+A/B evidence for expanded qualification belong to v0.8.0.
+
 ## Measurement layers
 
 | Layer | Representative evidence |
