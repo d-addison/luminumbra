@@ -220,6 +220,7 @@ jobs:
             if test "$branch" = devel && test "$action" = NOOP && test -n "$resume_decision"; then
               printf '%s\n' "$resume_decision" > decision.json
               action=$(jq -r '.action' decision.json)
+              branch=main
             fi
             tag=$(jq -r '.tag' decision.json)
             sha=$(jq -r '.sha' decision.json)
@@ -236,6 +237,16 @@ jobs:
               break
             fi
           done
+          # Report the winning decision once, including a restored main cut.
+          message="action=$action reason=$reason branch=$branch"
+          printf '%s\n' "$message"
+          level=notice
+          if test "$action" = NOOP && test "$GITHUB_EVENT_NAME" = workflow_dispatch; then
+            level=warning
+          fi
+          escaped=${message//'%'/'%25'}
+          escaped=${escaped//$'\r'/'%0D'}
+          printf '::%s::%s\n' "$level" "${escaped//$'\n'/'%0A'}"
 
   # RESUME-CUT repairs a cut that failed after the tag push. Deciding whether to reuse
   # or rebuild runs release_cut.py, read from the mutable devel branch, and that code

@@ -1,0 +1,1 @@
+{"schema": 1, "full_tree_inputs": "1f6cf49aec54792e7af94b01289cb5c9532b9dd1ff0bc00af56082ca94522d7a", "reason": "SDK export and test/CMakeLists changes reselect the full tree; the 1010 strict pairs are analyzed by the CI strict tidy shards, not locally."}
