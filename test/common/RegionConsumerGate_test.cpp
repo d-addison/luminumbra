@@ -1077,7 +1077,7 @@ TEST(RegionConsumerGate, FrozenRegionDigestIncludesExactWaterDebtAndEmptyDebtKee
         nlohmann::json metadata{{"container_version", P::WorldSaveService::kIndexedMetadataVersion},
                                 {"snapshotFormat", 1},
                                 {"terrainGenerationRevision", 1},
-                                {"authorityRulesRevision", 20}};
+                                {"authorityRulesRevision", 22}};
         clock.write_metadata(metadata);
         ASSERT_TRUE(P::WorldSaveService::save_metadata_and_active_regions(
             metadata.dump(), ledger, directory));
@@ -1270,7 +1270,7 @@ bool OpenLedger(W::GameSession& session,
     std::filesystem::create_directories(directory);
     nlohmann::json metadata{{"container_version", P::WorldSaveService::kContainerVersion},
                             {"terrainGenerationRevision", 1},
-                            {"authorityRulesRevision", 20}};
+                            {"authorityRulesRevision", 22}};
     W::WorldClock{}.write_metadata(metadata);
     {
         P::WorldSaveService::SaveFactsScope facts(directory);

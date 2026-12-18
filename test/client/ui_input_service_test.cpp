@@ -266,6 +266,267 @@ TEST(UiInputService, FocusedTeardownReleasesKeysAndDrainsAllRegistrations) {
     EXPECT_EQ(service.Owner(), InputOwner::Unfocused);
 }
 
+TEST(UiInputService, EffectiveSettingsClampUserValuesAndKeepMonitorAndLayoutScalesDistinct) {
+    UiInputService service;
+    service.SetSettings({0.2f, true, 1.25f, 1.1f, 2.0f, 2.0f});
+    const auto& settings = service.Settings();
+    EXPECT_FLOAT_EQ(settings.sensitivity, 0.2f);
+    EXPECT_TRUE(settings.invert_y);
+    EXPECT_FLOAT_EQ(settings.dpi_x, 2.0f);
+    EXPECT_FLOAT_EQ(settings.Density(2080, 1440), 2.5f);
+    EXPECT_FLOAT_EQ(settings.Density(3440, 720), 1.25f);
+    EXPECT_FLOAT_EQ(settings.FontScale(), 1.375f);
+    service.SetSettings({std::numeric_limits<float>::quiet_NaN(), false, 9, 10, -1, 0});
+    EXPECT_FLOAT_EQ(settings.sensitivity, 0.025f);
+    EXPECT_FLOAT_EQ(settings.ui_scale, 2.5f);
+    EXPECT_FLOAT_EQ(settings.text_scale, 1.5f);
+    EXPECT_FLOAT_EQ(settings.FontScale(), 2.5f);
+    EXPECT_FLOAT_EQ(settings.dpi_y, 1.0f);
+    EXPECT_FLOAT_EQ(settings.dpi_x, 1.0f);
+}
+
+TEST(UiInputIntegration, CallbackMatrix) {
+    using enum InputOwner;
+    struct Row {
+        const char* name;
+        UiInputOwnership state;
+        KeyRoute key;
+        InputOwner character;
+        InputOwner pointer;
+        InputOwner navigation;
+        bool captured;
+    };
+    // Keep the callback table in docs/ui-input-services.md in sync.
+    constexpr auto rows = std::to_array<Row>({
+        {"Gameplay", {.in_world = true}, KeyRoute::Gameplay, Unfocused, Gameplay, Gameplay, true},
+        {"Text entry",
+         {.in_world = true, .rml_text_input = true},
+         KeyRoute::RmlUi,
+         RmlUi,
+         RmlUi,
+         RmlUi,
+         false},
+        {"Menu", {}, KeyRoute::RmlUi, RmlUi, RmlUi, RmlUi, false},
+        {"Pause",
+         {.in_world = true, .modal_menu = true},
+         KeyRoute::RmlUi,
+         RmlUi,
+         RmlUi,
+         RmlUi,
+         false},
+        {"Console",
+         {.in_world = true, .console_open = true},
+         KeyRoute::Developer,
+         Developer,
+         Developer,
+         Developer,
+         false},
+        {"ImGui text",
+         {.in_world = true, .imgui_text_input = true},
+         KeyRoute::Developer,
+         Developer,
+         Developer,
+         Developer,
+         false},
+        {"Tools",
+         {.in_world = true, .interactive_panel = true},
+         KeyRoute::Developer,
+         Developer,
+         Developer,
+         Developer,
+         false},
+        {"Photo",
+         {.in_world = true, .photo_tools = true},
+         KeyRoute::PhotoTools,
+         Unfocused,
+         PhotoTools,
+         PhotoTools,
+         true},
+        {"Unfocused",
+         {.in_world = true, .window_focused = false},
+         KeyRoute::Ignore,
+         Unfocused,
+         Unfocused,
+         Unfocused,
+         false},
+    });
+    for (const auto& row : rows) {
+        SCOPED_TRACE(row.name);
+        UiInputRouter router;
+        router.SetOwnership(row.state);
+        EXPECT_EQ(router.Key(87, 1, false, false), row.key);
+        EXPECT_EQ(router.Character('w'), row.character);
+        EXPECT_EQ(router.MouseButton(0, true), row.pointer);
+        EXPECT_EQ(router.PointerOwner(), row.pointer);
+        EXPECT_EQ(router.NavigationOwner(), row.navigation);
+        EXPECT_EQ(router.CursorCaptured(), row.captured);
+        EXPECT_EQ(router.GameplayAllowed(), row.key == KeyRoute::Gameplay);
+        EXPECT_EQ(router.GameplayKeyAllowed(87), row.key == KeyRoute::Gameplay);
+        EXPECT_EQ(router.GameplayMouseAllowed(), row.pointer == Gameplay);
+    }
+}
+
+TEST(UiInputIntegration, EngineOnlyPanelWorksWithoutAnyGameRegistration) {
+    UiInputService engine;
+    {
+        ScopedInputContext panel(engine, kText);
+        ASSERT_TRUE(engine.Focus(panel.Id()));
+        EXPECT_TRUE(engine.TextEntry());
+        EXPECT_EQ(engine.Owner(), InputOwner::Developer);
+        EXPECT_FALSE(engine.GameplayKeyAllowed(87));
+        EXPECT_EQ(engine.Cursor(), CursorMode::Visible);
+        EXPECT_FALSE(engine.Back());
+    }
+    EXPECT_EQ(engine.RegisteredCount(), 0u);
+    EXPECT_EQ(engine.Owner(), InputOwner::Unfocused);
+
+    UiInputRouter router;
+    router.SetOwnership({.console_open = true});
+    EXPECT_EQ(router.NavigationOwner(), InputOwner::Developer);
+    EXPECT_EQ(router.Key(256, 1, false, false), KeyRoute::DeveloperEscape);
+    router.SetOwnership({});
+    EXPECT_FALSE(router.GameplayAllowed());
+}
+
+TEST(UiInputIntegration, BackFromPauseRestoresTheCoveredPolicy) {
+    UiInputRouter router;
+    router.SetOwnership({.in_world = true});
+    const auto origin = router.Contexts().Focused();
+    router.SetOwnership({.in_world = true, .modal_menu = true});
+    ASSERT_TRUE(router.Contexts().Back());
+    EXPECT_EQ(router.Contexts().Focused(), origin);
+    EXPECT_TRUE(router.GameplayAllowed());
+    EXPECT_TRUE(router.CursorCaptured());
+}
+
+TEST(UiInputIntegration, LoadingControlsYieldToTextAndOverlays) {
+    UiInputRouter router;
+    EXPECT_TRUE(router.LegacyScreenFocused());
+    // The loading screen's own cancel button is an ImGui control.
+    router.SetOwnership({.imgui_mouse = true});
+    EXPECT_TRUE(router.LegacyScreenFocused());
+    router.SetOwnership({.console_open = true, .imgui_mouse = true});
+    EXPECT_FALSE(router.LegacyScreenFocused());
+    router.SetOwnership({.interactive_panel = true});
+    EXPECT_FALSE(router.LegacyScreenFocused());
+    router.SetOwnership({.rml_text_input = true});
+    EXPECT_FALSE(router.LegacyScreenFocused());
+    router.SetOwnership({});
+    ScopedInputContext overlay(router.Contexts(), kMenu);
+    ASSERT_TRUE(router.Contexts().Focus(overlay.Id()));
+    EXPECT_FALSE(router.LegacyScreenFocused());
+}
+
+TEST(UiInputIntegration, HeldToggleCannotOpenAnotherLayerUntilReleased) {
+    UiInputRouter router;
+    router.SetOwnership({.in_world = true});
+    EXPECT_EQ(router.Key(290, 1, true, true), KeyRoute::ConsoleToggle);
+    router.SetOwnership({.in_world = true, .console_open = true});
+    EXPECT_EQ(router.Key(290, 1, true, true), KeyRoute::Ignore);
+    router.Key(290, 0, false, false);
+    EXPECT_EQ(router.Key(290, 1, true, true), KeyRoute::ConsoleToggle);
+}
+
+TEST(UiInputIntegration, HeldButtonsAndKeysRequireNeutralAfterEveryInterruption) {
+    for (const int interruption : {0, 1, 2}) {
+        UiInputRouter router;
+        UiInputOwnership world{.in_world = true};
+        router.SetOwnership(world);
+        auto& service = router.Contexts();
+        ASSERT_EQ(router.Key(87, 1, false, false), KeyRoute::Gameplay);
+        ASSERT_EQ(router.MouseButton(0, true), InputOwner::Gameplay);
+        if (interruption == 0)
+            router.SetOwnership({.in_world = true, .modal_menu = true});
+        else if (interruption == 1)
+            router.SetOwnership({.in_world = true, .window_focused = false});
+        else
+            service.ReleaseHeldInput();
+        EXPECT_TRUE(service.TakeReleasedKeys().test(87));
+        EXPECT_TRUE(service.TakeReleasedButtons().test(0));
+        router.SetOwnership(world);
+        EXPECT_TRUE(service.TakeReleasedButtons().none());
+        EXPECT_TRUE(service.TakeReleasedKeys().none());
+        EXPECT_EQ(router.MouseButton(0, true), InputOwner::Unfocused);
+        EXPECT_FALSE(router.GameplayKeyAllowed(87));
+        router.Key(87, 0, false, false);
+        router.MouseButton(0, false);
+        EXPECT_EQ(router.MouseButton(0, true), InputOwner::Gameplay);
+        EXPECT_TRUE(router.GameplayKeyAllowed(87));
+        EXPECT_EQ(router.MouseButton(-1, true), InputOwner::Unfocused);
+        EXPECT_EQ(router.MouseButton(999, true), InputOwner::Unfocused);
+    }
+}
+
+TEST(UiInputIntegration, WindowShortcutsDoNotBypassTextOrReachGameplayPolls) {
+    UiInputRouter router;
+    router.SetOwnership({.in_world = true, .rml_text_input = true});
+    EXPECT_EQ(router.Key(300, 1, false, false, true), KeyRoute::RmlUi);
+    router.Key(300, 0, false, false);
+    router.SetOwnership({.in_world = true});
+    EXPECT_EQ(router.Key(300, 1, false, false, true), KeyRoute::WindowShortcut);
+    EXPECT_FALSE(router.GameplayKeyAllowed(300));
+    EXPECT_EQ(router.Key(300, 2, false, false), KeyRoute::Ignore);
+    router.Key(300, 0, false, false);
+    EXPECT_TRUE(router.GameplayKeyAllowed(300));
+}
+
+TEST(UiInputIntegration, ShortcutAndBindingPressCannotAlsoDrivePolledGameplay) {
+    UiInputRouter router;
+    UiInputOwnership world;
+    world.in_world = true;
+    router.SetOwnership(world);
+    for (const bool toggle : {false, true}) {
+        ASSERT_EQ(router.Key(87, 1, toggle, true),
+                  toggle ? KeyRoute::ConsoleToggle : KeyRoute::DeveloperShortcut);
+        EXPECT_FALSE(router.GameplayKeyAllowed(87));
+        EXPECT_TRUE(router.GameplayKeyAllowed(65));
+        EXPECT_EQ(router.Key(87, 2, false, false), KeyRoute::Ignore);
+        router.Key(87, 0, false, false);
+        EXPECT_TRUE(router.GameplayKeyAllowed(87));
+    }
+    world.binding_capture = true;
+    router.SetOwnership(world);
+    EXPECT_EQ(router.Key(87, 1, false, false), KeyRoute::Capture);
+    world.binding_capture = false;
+    router.SetOwnership(world);
+    EXPECT_FALSE(router.GameplayKeyAllowed(87));
+}
+
+TEST(UiInputService, OnePhysicalHoldProducesOnlyOneReleaseAcrossNestedFocusChanges) {
+    UiInputService service;
+    ScopedInputContext play(service, kGameplay);
+    ScopedInputContext menu(service, kMenu);
+    service.Focus(play.Id());
+    service.KeyDown(87);
+    service.Focus(menu.Id());
+    EXPECT_TRUE(service.TakeReleasedKeys().test(87));
+    service.SetWindowFocused(false);
+    service.SetWindowFocused(true);
+    ASSERT_TRUE(service.Back());
+    EXPECT_TRUE(service.TakeReleasedKeys().none());
+    EXPECT_FALSE(service.GameplayKeyAllowed(87));
+    service.KeyUp(87);
+    service.KeyDown(87);
+    service.ReleaseHeldInput();
+    EXPECT_TRUE(service.TakeReleasedKeys().test(87));
+}
+
+TEST(UiInputIntegration, RegisteredMenuMasksWorldBindingsAndHeldRepeats) {
+    UiInputRouter router;
+    UiInputOwnership world;
+    world.in_world = true;
+    router.SetOwnership(world);
+    ASSERT_EQ(router.Key(87, 1, false, false), KeyRoute::Gameplay);
+    ScopedInputContext menu(router.Contexts(), kMenu);
+    ASSERT_TRUE(router.Contexts().Focus(menu.Id()));
+    EXPECT_FALSE(router.WorldShortcutsAllowed());
+    EXPECT_EQ(router.Key(87, 2, false, false), KeyRoute::Ignore);
+    EXPECT_EQ(router.Character('w'), InputOwner::Unfocused);
+    router.Key(87, 0, false, false);
+    EXPECT_EQ(router.Key(87, 1, false, false), KeyRoute::RmlUi);
+    EXPECT_EQ(router.Character('w'), InputOwner::RmlUi);
+}
+
 TEST(UiInputIntegration, RegisteredTextEntryBlocksGameplayAndDeveloperShortcuts) {
     for (const auto owner : {InputOwner::Developer, InputOwner::RmlUi}) {
         UiInputRouter router;
@@ -282,9 +543,9 @@ TEST(UiInputIntegration, RegisteredTextEntryBlocksGameplayAndDeveloperShortcuts)
         EXPECT_FALSE(router.CursorCaptured());
         EXPECT_FALSE(router.GameplayKeyAllowed(87));
         EXPECT_EQ(router.Key(87, 1, false, true),
-                  owner == InputOwner::RmlUi ? KeyRoute::RmlUi : KeyRoute::Ignore);
+                  owner == InputOwner::RmlUi ? KeyRoute::RmlUi : KeyRoute::Developer);
         EXPECT_EQ(router.Key(294, 1, false, true),
-                  owner == InputOwner::RmlUi ? KeyRoute::RmlUi : KeyRoute::Ignore);
+                  owner == InputOwner::RmlUi ? KeyRoute::RmlUi : KeyRoute::Developer);
         EXPECT_EQ(router.Character('w'), owner);
         EXPECT_TRUE(router.Contexts().Back());
         EXPECT_TRUE(router.SetOwnership(world));
@@ -312,6 +573,7 @@ TEST(UiInputIntegration, ConsoleBackRestoresOriginAndReopeningKeepsRegistrationB
         EXPECT_EQ(router.Owner(), InputOwner::Developer);
         EXPECT_NE(router.Contexts().Focused(), origin.Id());
         EXPECT_EQ(router.Key(256, 1, false, false), KeyRoute::DeveloperEscape);
+        router.Key(256, 0, false, false);
         ASSERT_TRUE(console.CloseTopInteraction());
         world.console_open = console.IsOpen();
         ASSERT_TRUE(router.SetOwnership(world));

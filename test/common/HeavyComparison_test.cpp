@@ -79,6 +79,9 @@ const HeavySubsystem* FindRow(std::span<const HeavySubsystem> table, const std::
 void ExpectFieldArityMatchesTable(const HeavyHashes& hashes, std::size_t table_rows) {
     [[maybe_unused]] const auto& [world_hash,
                                   sub,
+                                  regional,
+                                  ecology,
+                                  plants,
                                   scent_hash,
                                   scent_bits,
                                   active_regions,
@@ -95,32 +98,23 @@ void ExpectFieldArityMatchesTable(const HeavyHashes& hashes, std::size_t table_r
                                   weather,
                                   aether,
                                   aether_state] = hashes.sub;
-    constexpr std::size_t kTopLevelFields = 10;
+    [[maybe_unused]] const auto& [regions, creatures, items, pages] = hashes.regional;
+    constexpr std::size_t kTopLevelFields = 13;
+    constexpr std::size_t kRegionalFields = 4;
     constexpr std::size_t kSubFields = 8;
-    // One table row per leaf field; `sub` is a container of the kSubFields rows.
-    EXPECT_EQ(table_rows, kTopLevelFields - 1 + kSubFields);
+    // Both sub and regional are containers, with one table row per leaf.
+    EXPECT_EQ(table_rows, kTopLevelFields - 2 + kSubFields + kRegionalFields);
 }
 
 TEST(HeavyComparison, TableCoversEveryHashField) {
     ExpectFieldArityMatchesTable(HeavyHashes{}, HeavySubsystemTable().size());
     const auto table = HeavySubsystemTable();
-    const std::set<std::string> expected{"terrain",
-                                         "water",
-                                         "entities",
-                                         "ground_objects",
-                                         "ground_notifications",
-                                         "active_regions",
-                                         "clock",
-                                         "ledger",
-                                         "field_pages",
-                                         "wind",
-                                         "weather",
-                                         "aether",
-                                         "aether_state",
-                                         "mesh",
-                                         "scents",
-                                         "scent_grid",
-                                         "world_hash"};
+    const std::set<std::string> expected{
+        "terrain",        "water",   "entities",     "ground_objects", "ground_notifications",
+        "active_regions", "clock",   "ledger",       "field_pages",    "wind",
+        "weather",        "aether",  "aether_state", "mesh",           "scents",
+        "scent_grid",     "regions", "creatures",    "items",          "pages",
+        "ecology",        "plants",  "world_hash"};
     std::set<std::string> names;
     for (const auto& row : table) {
         names.insert(row.name);
@@ -182,6 +176,24 @@ TEST(HeavyComparison, InactiveRegionsStillComparesAlwaysRows) {
         HeavyHashes mutated = base;
         row->mutate(mutated);
         EXPECT_FALSE(AuthoritativeStateEqual(base, mutated));
+    }
+}
+
+TEST(HeavyComparison, RegionalCompositeAndNamedSlotsGateBothDirections) {
+    for (const auto* name :
+         {"world_hash", "regions", "creatures", "items", "pages", "ecology", "plants"}) {
+        SCOPED_TRACE(name);
+        const auto* row = FindRow(HeavySubsystemTable(), name);
+        EXPECT_NE(row, nullptr);
+        if (!row)
+            continue;
+        for (const bool enabled : {false, true}) {
+            const auto base = MakeBase(enabled);
+            auto changed = base;
+            row->mutate(changed);
+            EXPECT_EQ(AuthoritativeStateEqual(base, changed), !enabled);
+            EXPECT_EQ(AuthoritativeStateEqual(changed, base), !enabled);
+        }
     }
 }
 

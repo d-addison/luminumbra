@@ -4730,7 +4730,7 @@ TEST(RegionalWaterCadence, ReopenPreservesCursorDebtAndSealedMass) {
         ASSERT_TRUE(service.save_world(live, save, &errors));
         nlohmann::json metadata = {{"container_version", P::WorldSaveService::kContainerVersion},
                                    {"terrainGenerationRevision", 1},
-                                   {"authorityRulesRevision", 20}};
+                                   {"authorityRulesRevision", 22}};
         WorldClock(4).write_metadata(metadata);
         ASSERT_TRUE(P::WorldSaveService::save_metadata_and_active_regions(
             metadata.dump(), ledger, save, &errors));
@@ -4923,6 +4923,54 @@ TEST(RegionalWaterExecution, CombinedCompletionCapacityRefusesBeforeWaterPublica
     EXPECT_EQ(Mass(*chunks.front()), 64 * 1002);
     EXPECT_TRUE(water.mesh_invalidations().contains(chunks.front()->get_id()));
     EXPECT_TRUE(ledger.prepare_energy_work({}, calibrated));
+}
+
+TEST(RegionalWaterExecution, IsolatedSpringAdvancesBothCadencesOncePerTick) {
+    SHIELD_WorldSystem shield(nullptr, nullptr, TerrainGenParams{}, 1337);
+    entt::registry registry;
+    const auto spring = registry.create();
+    registry.emplace<Components::TransformComponent>(
+        spring, Components::TransformComponent{.position = Vec3(1.0f, 1.0f, 1.0f)});
+    registry.emplace<Components::FlowingWaterSourceComponent>(
+        spring, Components::FlowingWaterSourceComponent{.flow_rate = 1.0f});
+
+    for (bool regional : {false, true}) {
+        SCOPED_TRACE(regional);
+        WaterSystem water(nullptr, &shield);
+        water.SetSimResolution(8);
+        water.SetRegionalScheduling(regional);
+        auto ledger = PlanningLedger({{0, 0}});
+        const auto chunk = TransactionChunk(0, 0);
+        chunk->water_mesh_generated.store(true);
+        chunk->ticks_below_threshold = 119;
+        chunk->is_water_sleeping.store(true);
+        chunk->water_bed_mm.front() = 500;
+        chunk->water_sim_terrain_height.front() = 0.5f;
+        const std::vector chunks{chunk};
+        const std::unordered_map<ChunkID, std::shared_ptr<Chunk>> active{{chunk->get_id(), chunk}};
+        for (int tick = 0; tick < 15; ++tick) {
+            SCOPED_TRACE(tick);
+            if (regional) {
+                const auto now = static_cast<std::uint64_t>(tick);
+                if (tick != 0)
+                    static_cast<void>(ledger.schedule(WorldClock(now)));
+                std::vector<world::RegionWork> completed;
+                water.UpdateRegional(
+                    registry, chunks, ledger, ExecutionSchedule(now, {{0, 0}}), completed);
+            } else {
+                water.update(registry, active);
+            }
+            ASSERT_EQ(Mass(*chunk), 8 * (tick + 1));
+            ASSERT_EQ(chunk->water_depth_mm.front(), Mass(*chunk));
+            EXPECT_FLOAT_EQ(chunk->max_water_delta_last_tick, 0.008f);
+            EXPECT_EQ(chunk->ticks_below_threshold, 0);
+            EXPECT_FALSE(chunk->is_water_sleeping.load());
+            EXPECT_EQ(chunk->water_mesh_dirty_ticks, (tick + 1) % 15);
+            EXPECT_EQ(chunk->water_mesh_generated.load(), tick < 14);
+            EXPECT_EQ(chunk->water_mesh_invalidation_version, tick < 14 ? 0u : 1u);
+            EXPECT_EQ(water.mesh_invalidations().contains(chunk->get_id()), tick == 14);
+        }
+    }
 }
 
 TEST(RegionalWaterExecution, PhysicalSourcesPublishOnceAndOverflowDiscardsInjection) {
@@ -5783,6 +5831,7 @@ TEST(RegionalWaterTransaction, SourceActivityCancellationUsesNetDepthAndOneCalmA
     EXPECT_EQ(chunks[0]->ticks_below_threshold, 119);
     EXPECT_EQ(chunks[0]->water_mesh_dirty_ticks, 14);
     EXPECT_TRUE(chunks[0]->water_mesh_generated.load());
+    EXPECT_EQ(chunks[0]->water_mesh_invalidation_version, 0u);
     EXPECT_TRUE(invalidations.empty());
 }
 

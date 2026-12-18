@@ -282,7 +282,7 @@ void key_callback(GLFWwindow* window, int key, int scancode, int action, int mod
         RefreshInputOwnership(window);
         return;
     }
-    if (route == KeyRoute::Ignore)
+    if (route == KeyRoute::Ignore || route == KeyRoute::Developer)
         return;
     // Rebind capture: while waiting for a key for some action, the next key press becomes
     // its binding (Escape cancels). Intercept first so any key — even F-keys — can be bound.

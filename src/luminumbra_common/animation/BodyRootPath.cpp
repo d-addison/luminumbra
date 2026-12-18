@@ -1,5 +1,6 @@
 #include "BodyRootPath.h"
 
+#include "RigRootPaths.h"
 #include "SkinnedMeshFormat.h"
 
 #include <nlohmann/json.hpp>
@@ -679,40 +680,16 @@ bool ReadBakedRootPath(std::string_view bytes, BakedRootPath& out, RootPathError
     return true;
 }
 
-bool ParseRootPathSource(std::string_view json,
-                         const std::vector<uint16_t>& rigActionPaths,
-                         std::vector<RootPathSourceEntry>& out,
-                         RootPathError& error) {
-    Json doc;
-    try {
-        std::vector<std::set<std::string>> open;
-        bool duplicate = false;
-        const Json::parser_callback_t track = [&](int, Json::parse_event_t event, Json& parsed) {
-            if (event == Json::parse_event_t::object_start)
-                open.emplace_back();
-            else if (event == Json::parse_event_t::object_end && !open.empty())
-                open.pop_back();
-            else if (event == Json::parse_event_t::key && !open.empty() &&
-                     !open.back().insert(parsed.get<std::string>()).second)
-                duplicate = true;
-            return true;
-        };
-        doc = Json::parse(json.begin(), json.end(), track);
-        if (duplicate)
-            return Fail(error, "root.source", "The root path source repeats a key.");
-    } catch (const Json::exception&) {
-        return Fail(error, "root.source", "The root path source is not valid JSON.");
-    }
-    if (!ExactKeys(doc, {"paths", "schema"}) || !doc["schema"].is_string() ||
-        doc["schema"].get<std::string>() != kRootSourceSchema || !doc["paths"].is_array() ||
-        doc["paths"].empty() || doc["paths"].size() > kMaxRootPaths)
-        return Fail(error,
-                    "root.source",
-                    "The root path source holds a schema and 1 to 16 paths, nothing else.");
+bool DecodeRootPaths(const Json& paths,
+                     const std::vector<uint16_t>& rigActionPaths,
+                     std::vector<RootPathSourceEntry>& out,
+                     RootPathError& error) {
+    if (!paths.is_array() || paths.size() > kMaxRootPaths)
+        return Fail(error, "root.source", "Expected an array of at most 16 root paths.");
     std::vector<RootPathSourceEntry> entries;
     std::set<uint16_t> actions;
     std::set<std::string> clips;
-    for (const auto& p : doc["paths"]) {
+    for (const auto& p : paths) {
         RootPathSourceEntry e;
         int64_t action = 0;
         if (!ExactKeys(p, {"action_path", "knots", "loop"}, {"clip"}) ||
@@ -735,6 +712,9 @@ bool ParseRootPathSource(std::string_view json,
                             " is not declared by the rig.");
         if (!actions.insert(e.actionPath).second)
             return Fail(error, "root.action", "Each action path has one root path.");
+        RootPath checked;
+        if (!RootPathFromKnots(e.actionPath, e.loop, e.knots, checked, error))
+            return false;
         entries.push_back(std::move(e));
     }
     out = std::move(entries);

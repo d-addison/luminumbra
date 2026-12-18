@@ -1229,6 +1229,10 @@ struct PhysicsSystem::SimulationCollisions {
     bool ready = false;
     std::uint64_t tick = std::numeric_limits<std::uint64_t>::max();
     std::uint64_t edit_revision = 0;
+    // This tick's creature candidates, bounded by the owner budget. A body view
+    // reserved later in the same tick rebuilds the horizon and must keep them.
+    std::vector<Vec3> creatures;
+    std::uint64_t creature_tick = std::numeric_limits<std::uint64_t>::max();
 };
 
 bool PhysicsSystem::simulation_collisions_enabled() const {
@@ -1500,8 +1504,12 @@ PhysicsSystem::prepare_collision_view(std::span<const body::OwnerRequest> owners
                 anchors[anchor_count++] = owners[i].anchor;
             }
         }
+        std::span<const Vec3> creatures;
+        if (m_simulation_collisions && m_simulation_collisions->creature_tick == tick) {
+            creatures = m_simulation_collisions->creatures;
+        }
         if (!prepare_simulation_collisions_impl(
-                std::span<const Vec3>(anchors.data(), anchor_count), tick, false)) {
+                std::span<const Vec3>(anchors.data(), anchor_count), tick, false, creatures)) {
             view.column_count = 0;
             ++state.totals.refusals;
             return {body::Refusal::BodyPoolRefused, {}};
@@ -1713,8 +1721,18 @@ const body::ViewTotals& PhysicsSystem::collision_view_totals() const {
 }
 
 bool PhysicsSystem::prepare_simulation_collisions(std::span<const Vec3> anchors,
-                                                  std::uint64_t tick) {
-    return prepare_simulation_collisions_impl(anchors, tick, false);
+                                                  std::uint64_t tick,
+                                                  std::span<const Vec3> creatures) {
+    if (!prepare_simulation_collisions_impl(anchors, tick, false, creatures)) {
+        return false;
+    }
+    if (m_simulation_collisions) {
+        auto& state = *m_simulation_collisions;
+        const auto kept = creatures.first(std::min(creatures.size(), kSimulationOwnerBudget));
+        state.creatures.assign(kept.begin(), kept.end());
+        state.creature_tick = tick;
+    }
+    return true;
 }
 
 bool PhysicsSystem::refresh_simulation_collisions(const Vec3& edit_anchor) {
@@ -1725,7 +1743,8 @@ bool PhysicsSystem::refresh_simulation_collisions(const Vec3& edit_anchor) {
 
 bool PhysicsSystem::prepare_simulation_collisions_impl(std::span<const Vec3> anchors,
                                                        std::uint64_t tick,
-                                                       bool retain_horizon) try {
+                                                       bool retain_horizon,
+                                                       std::span<const Vec3> creatures) try {
     if (!simulation_collisions_enabled()) {
         return true; // Preserve the legacy path, including body allocation order and hashes.
     }
@@ -1784,6 +1803,14 @@ bool PhysicsSystem::prepare_simulation_collisions_impl(std::span<const Vec3> anc
         if (!include_existing(get_body_position(state.dynamic_owners[i].id))) {
             return false;
         }
+    }
+    // The same fixed terrain budget covers creature candidates, after host
+    // owners. A skipped ring holds its controller still until it is covered.
+    for (const auto& position : creatures) {
+        if (state.owner_visit_count >= kSimulationOwnerBudget)
+            break;
+        ++state.owner_visit_count;
+        (void)horizon.add(position);
     }
     const auto count = horizon.count;
     // Everything that can refuse happens before publication. Staged shapes have fixed
@@ -2063,6 +2090,7 @@ void PhysicsSystem::shutdown() {
     }
     m_chunk_bodies.clear();
     m_player_character.reset();
+    m_creatureAvatars.clear();
     clear_avatar_characters(); // Release server avatars before the Jolt system.
     // Properly release the reference-counted shapes
     m_player_stand_shape = nullptr;
@@ -2077,6 +2105,7 @@ void PhysicsSystem::shutdown() {
 }
 
 bool PhysicsSystem::step_solver(float delta_time) {
+    ++m_solver_steps;
     return m_jolt_system->Update(delta_time, 1, m_temp_allocator.get(), m_jolt_job_system.get()) ==
            JPH::EPhysicsUpdateError::None;
 }
@@ -2581,6 +2610,10 @@ void PhysicsSystem::clear_avatar_characters() {
 }
 
 void PhysicsSystem::remove_avatar_character(std::size_t index) {
+    if (index >= kInvalidAvatar / 2) {
+        m_creatureAvatars.erase(index);
+        return;
+    }
     if (index >= m_avatars.size() || !m_avatars[index].character) {
         return;
     }
@@ -2723,7 +2756,6 @@ void PhysicsSystem::update_avatars(float dt) {
     // Step the live list in creation order, including reused slots at the tail,
     // so collide-and-slide remains deterministic for the same lifecycle history.
     // Gravity and ground-stick mirror update_player's vertical handling.
-    const JPH::Vec3 gravity = m_jolt_system->GetGravity();
     for (auto i = m_avatar_head; i != kNoAvatar; i = m_avatars[i].next) {
         auto& character = m_avatars[i].character;
         if (!character || m_avatars[i].frozen ||
@@ -2731,43 +2763,99 @@ void PhysicsSystem::update_avatars(float dt) {
              !m_simulation_collisions->horizon.covers(get_avatar_position(i)))) {
             continue;
         }
-        ++m_work_items.characters;
-        const glm::vec2 wish = m_avatars[i].wish;
-        const JPH::Vec3 current_velocity = character->GetLinearVelocity();
-        const bool grounded =
-            character->GetGroundState() == JPH::CharacterBase::EGroundState::OnGround;
-        JPH::Vec3 desired_velocity(wish.x, current_velocity.GetY(), wish.y);
-        if (grounded) {
-            desired_velocity.SetY(-1.0f); // stick to slopes / ground
-        } else {
-            desired_velocity.SetY(current_velocity.GetY() + gravity.GetY() * dt);
-        }
-        character->SetLinearVelocity(desired_velocity);
-        character->Update(dt,
-                          gravity,
-                          BroadPhaseLayerFilterAll(),
-                          ObjectLayerFilterAll(),
-                          JPH::BodyFilter(),
-                          JPH::ShapeFilter(),
-                          *m_temp_allocator);
+        step_character(*character, m_avatars[i].wish, is_avatar_grounded(i), dt);
     }
 }
 
+void PhysicsSystem::step_character(JPH::CharacterVirtual& character,
+                                   glm::vec2 wish,
+                                   bool grounded,
+                                   float dt) {
+    const auto gravity = m_jolt_system->GetGravity();
+    ++m_work_items.characters;
+
+    const JPH::Vec3 current_velocity = character.GetLinearVelocity();
+
+    JPH::Vec3 desired_velocity(wish.x, current_velocity.GetY(), wish.y);
+    if (grounded) {
+        desired_velocity.SetY(-1.0f); // stick to slopes / ground
+    } else {
+        desired_velocity.SetY(current_velocity.GetY() + gravity.GetY() * dt);
+    }
+    character.SetLinearVelocity(desired_velocity);
+    character.Update(dt,
+                     gravity,
+                     BroadPhaseLayerFilterAll(),
+                     ObjectLayerFilterAll(),
+                     JPH::BodyFilter(),
+                     JPH::ShapeFilter(),
+                     *m_temp_allocator);
+}
+
+std::size_t
+PhysicsSystem::create_creature_avatar(const Vec3& position, const Vec3& velocity, bool grounded) {
+    if (!m_jolt_system || m_nextCreatureHandle == kInvalidAvatar)
+        throw std::runtime_error("Creature avatar unavailable");
+    if (!m_avatar_shape)
+        m_avatar_shape = FeetCapsule(0.9f, 1.3f);
+    const auto handle = m_nextCreatureHandle++;
+    auto character = PrepareController(m_avatar_shape, position, m_jolt_system.get());
+    character->SetLinearVelocity(JPH::Vec3(velocity.x, velocity.y, velocity.z));
+    m_creatureAvatars.emplace(handle, CreatureAvatar{std::move(character), grounded});
+    return handle;
+}
+
+void PhysicsSystem::reset_creature_avatar(std::size_t handle,
+                                          const Vec3& position,
+                                          const Vec3& velocity,
+                                          bool grounded) {
+    auto& avatar = m_creatureAvatars.at(handle);
+    avatar.character->SetPosition(JPH::RVec3(position.x, position.y, position.z));
+    avatar.character->SetLinearVelocity(JPH::Vec3(velocity.x, velocity.y, velocity.z));
+    avatar.grounded = grounded;
+}
+
+void PhysicsSystem::step_creature_avatar(std::size_t handle, glm::vec2 wish, float dt) {
+    auto& avatar = m_creatureAvatars.at(handle);
+    if (!simulation_collisions_ready() ||
+        (simulation_collisions_enabled() &&
+         (!m_simulation_collisions ||
+          !m_simulation_collisions->horizon.covers(get_avatar_position(handle))))) {
+        return;
+    }
+    step_character(*avatar.character, wish, avatar.grounded, dt);
+    avatar.grounded =
+        avatar.character->GetGroundState() == JPH::CharacterBase::EGroundState::OnGround;
+}
+
+const JPH::CharacterVirtual* PhysicsSystem::avatar_character(std::size_t index) const {
+    if (index < m_avatars.size())
+        return m_avatars[index].character.get();
+    const auto found = m_creatureAvatars.find(index);
+    return found != m_creatureAvatars.end() ? found->second.character.get() : nullptr;
+}
+
 glm::vec3 PhysicsSystem::get_avatar_position(std::size_t index) const {
-    if (index >= m_avatars.size() || !m_avatars[index].character)
+    const auto* character = avatar_character(index);
+    if (!character)
         return glm::vec3(0.0f);
-    const JPH::RVec3 p = m_avatars[index].character->GetPosition();
+    const auto p = character->GetPosition();
     return glm::vec3((float)p.GetX(), (float)p.GetY(), (float)p.GetZ());
 }
 
 glm::vec3 PhysicsSystem::get_avatar_velocity(std::size_t index) const {
-    if (index >= m_avatars.size() || !m_avatars[index].character)
+    const auto* character = avatar_character(index);
+    if (!character)
         return glm::vec3(0.0f);
-    const JPH::Vec3 v = m_avatars[index].character->GetLinearVelocity();
+    const auto v = character->GetLinearVelocity();
     return glm::vec3((float)v.GetX(), (float)v.GetY(), (float)v.GetZ());
 }
 
 bool PhysicsSystem::is_avatar_grounded(std::size_t index) const {
+    if (index >= kInvalidAvatar / 2) {
+        const auto found = m_creatureAvatars.find(index);
+        return found != m_creatureAvatars.end() && found->second.grounded;
+    }
     if (index >= m_avatars.size() || !m_avatars[index].character)
         return false;
     return m_avatars[index].character->GetGroundState() ==

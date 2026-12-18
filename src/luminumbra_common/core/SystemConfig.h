@@ -125,11 +125,15 @@ struct SimulationIdentityValues {
     // per regional capture and checkpoint, pending event and retained energy hash
     // bindings, and idle region eviction without streamed residency.
     // Revision 20 adds indexed plant persistence, which also applies without regions.
-    static constexpr std::uint32_t kAuthorityRulesRevision = 20;
-    // Every revision 18 and 19 rule is gated on active regions; sessions without
+    // Revision 21 adds regional creature tiers, coarse steps and controller continuation.
+    // Revision 22 settles objects on edited terrain. Both profiles include source
+    // injection in water activity, advancing the independent off profile from 18.
+    static constexpr std::uint32_t kAuthorityRulesRevision = 22;
+    // Every revision 18, 19 and 21 rule is gated on active regions; sessions without
     // them advance and hash exactly as under revision 17, except that revision 18
-    // adds indexed plant persistence in both region modes.
-    static constexpr std::uint32_t kNonRegionalAuthorityRulesRevision = 18;
+    // adds indexed plant persistence in both region modes. Revision 22 water
+    // activity applies in both region modes and advances this profile to 19.
+    static constexpr std::uint32_t kNonRegionalAuthorityRulesRevision = 19;
     // Frozen first revision whose checked capture binds the water scheduling envelope.
     static constexpr std::uint32_t kWaterScheduleEnvelopeAuthorityRulesRevision = 13;
     // Historical issue #136/#138 activation revision; applies only with active regions.

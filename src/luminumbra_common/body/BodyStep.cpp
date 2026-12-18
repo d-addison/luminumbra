@@ -73,6 +73,10 @@ struct Work {
     Decision decision;
     SweepShapeSet end_shapes;
     BodyState proposed;
+    BodyState trial;
+    std::unique_ptr<CandidateSet> candidates;
+    WorkBudget budget;
+    bool has_peer = false;
     [[nodiscard]] const SweepShapeSet& travel(const BodyEntry& entry) const {
         return decision.travel_shapes ? *decision.travel_shapes : entry.shapes;
     }
@@ -128,11 +132,13 @@ PathBox PathBoxOf(const BodyState& proposed, const SweepShapeSet& shapes, std::i
     std::int64_t high = 0;
     for (std::size_t i = 0; i < shapes.count; ++i) {
         const SweepShape& shape = shapes.shapes[i];
+        const auto extent = ShapeExtent(shape);
         for (const Vec3i& end : {shape.a, shape.b}) {
             const std::int64_t flat = std::max(std::abs(end.x), std::abs(end.z));
-            horizontal = std::max(horizontal, flat * 2 + shape.radius);
-            low = std::min(low, end.y - shape.radius);
-            high = std::max(high, end.y + shape.radius);
+            horizontal =
+                std::max(horizontal, flat * 2 + (shape.box() ? extent.x + extent.z : shape.radius));
+            low = std::min(low, end.y - extent.y);
+            high = std::max(high, end.y + extent.y);
         }
     }
     PathBox box;
@@ -240,37 +246,134 @@ BodyStepResult StepBodies(BodyRegistry& registry, std::uint64_t tick, const Step
     }
 
     // ---- Sweep -------------------------------------------------------------
-    for (Work& item : work) {
+    // Freeze the world-constrained proposals of the whole group before
+    // resolving any pair. This includes gravity, remainders, support carry
+    // and walls that shorten a neighbour's available travel.
+    const auto integrate = [&](Work& item, BodyState& state) {
         const BodyEntry& entry = entries[item.index];
-        visit(StepStage::Sweep, item.key);
-        auto candidates = std::make_unique<CandidateSet>();
-        WorkBudget budget;
-        budget.begin_tick();
-        if (hooks.candidates) {
-            const SweepFault gathered =
-                hooks.candidates(item.key, item.proposed, *candidates, budget);
-            if (gathered != SweepFault::None) {
-                return refuse(RefusalReason::Sweep, gathered, item.key);
-            }
-        }
-        FinalizeCandidates(*candidates);
         MotionRequest request;
         request.delta_yaw = item.decision.delta_yaw;
         MotionResult motion;
         auto profile = entry.profile;
         if (item.decision.suspend_gravity)
             profile.gravity_per_tick_mm_s = 0;
-        const SweepFault fault = IntegrateAndConstrain(
-            item.proposed, item.travel(entry), request, *candidates, profile, budget, motion);
-        if (fault != SweepFault::None) {
-            return refuse(RefusalReason::Sweep, fault, item.key);
-        }
+        const auto fault = IntegrateAndConstrain(
+            state, item.travel(entry), request, *item.candidates, profile, item.budget, motion);
         item.contacts = std::move(motion.contacts);
+        return fault;
+    };
+    const auto path = [](const Work& item, SweepBody& body) {
+        for (std::size_t axis = 0; axis < 3; ++axis) {
+            const auto d = item.trial.position_mm[axis] - item.begin.position_mm[axis];
+            if (d < kInt32Min || d > kInt32Max)
+                return false;
+            body.delta_mm[axis] = static_cast<std::int32_t>(d);
+        }
+        body.delta_yaw = YawDifference(item.begin.yaw, item.trial.yaw);
+        return true;
+    };
+    std::vector<SweepBody> bodies;
+    bodies.reserve(work.size());
+    for (Work& item : work) {
+        visit(StepStage::Sweep, item.key);
+        item.candidates = std::make_unique<CandidateSet>();
+        if (hooks.candidates) {
+            const auto fault =
+                hooks.candidates(item.key, item.proposed, *item.candidates, item.budget);
+            if (fault != SweepFault::None)
+                return refuse(RefusalReason::Sweep, fault, item.key);
+        }
+        FinalizeCandidates(*item.candidates);
+        item.trial = item.proposed;
+        if (const auto fault = integrate(item, item.trial); fault != SweepFault::None)
+            return refuse(RefusalReason::Sweep, fault, item.key);
+        if (work.size() == 1)
+            continue;
+        auto& body = bodies.emplace_back();
+        body.key = item.key;
+        body.shapes = item.travel(entries[item.index]);
+        body.start = {item.begin.position_mm, item.begin.yaw};
+        if (!path(item, body))
+            return refuse(RefusalReason::Pairs, SweepFault::ArithmeticOverflow, item.key);
+    }
+    // Freeze both directions before advancing either body. A constrained
+    // path can create a new impact behind a stopped neighbour. Update just
+    // those candidates, keeping earlier blockers and the original proposals.
+    const auto add = [&](Work& item, const SweepBody& peer) {
+        item.has_peer = true;
+        bool found = false;
+        auto& set = *item.candidates;
+        for (auto& c : std::span(set.items).first(set.count)) {
+            if (c.kind == CandidateKind::BodyShape && c.target.body == peer.key) {
+                c.delta_mm = peer.delta_mm;
+                c.delta_yaw = peer.delta_yaw;
+                found = true;
+            }
+        }
+        if (found)
+            return SweepFault::None;
+        return BodyCandidates(peer.key,
+                              peer.shapes,
+                              peer.start.position_mm,
+                              peer.start.yaw,
+                              peer.delta_mm,
+                              peer.delta_yaw,
+                              set,
+                              item.budget);
+    };
+    WorkBudget pair_budget;
+    std::vector<PairContact> contacts;
+    bool recheck = false;
+    while (bodies.size() > 1) {
+        PairResolution pairs;
+        if (const auto f = ResolveBodyPairs(bodies, pair_budget, pairs, recheck);
+            f != SweepFault::None)
+            return refuse(RefusalReason::Pairs, f, BodyKey{});
+        if (pairs.neighbours.empty())
+            break;
+        for (const auto& [a, b] : pairs.neighbours) {
+            // A new relative cast supersedes the earlier impact for this
+            // pair. A retry must never queue a second copy of its impulse.
+            if (recheck) {
+                std::erase_if(contacts, [&](const PairContact& previous) {
+                    return previous.first == bodies[a].key && previous.second == bodies[b].key;
+                });
+            }
+            if (const auto f = add(work[a], bodies[b]); f != SweepFault::None)
+                return refuse(RefusalReason::Pairs, f, bodies[a].key);
+            if (const auto f = add(work[b], bodies[a]); f != SweepFault::None)
+                return refuse(RefusalReason::Pairs, f, bodies[b].key);
+        }
+        contacts.insert(contacts.end(), pairs.contacts.begin(), pairs.contacts.end());
+        bool changed = false;
+        for (std::size_t i = 0; i < work.size(); ++i) {
+            auto& item = work[i];
+            if (!item.has_peer)
+                continue;
+            item.has_peer = false;
+            FinalizeCandidates(*item.candidates);
+            item.trial = item.proposed;
+            if (const auto f = integrate(item, item.trial); f != SweepFault::None)
+                return refuse(RefusalReason::Sweep, f, item.key);
+            const auto delta = bodies[i].delta_mm;
+            const auto yaw = bodies[i].delta_yaw;
+            if (!path(item, bodies[i]))
+                return refuse(RefusalReason::Pairs, SweepFault::ArithmeticOverflow, item.key);
+            changed |= bodies[i].delta_mm != delta || bodies[i].delta_yaw != yaw;
+        }
+        // An isolated pair has no third path to interrupt. All rechecks
+        // spend the original tick's pair, cast and motion pass budgets.
+        if (!recheck && (bodies.size() == 2 || !changed))
+            break;
+        recheck = true;
+    }
+    for (Work& item : work) {
+        item.proposed = std::move(item.trial);
         if (hooks.posture) {
-            item.end_shapes = item.travel(entry);
+            item.end_shapes = item.travel(entries[item.index]);
             const DecideInput input{item.key, item.begin, item.resolved};
             const auto pose_fault =
-                hooks.posture(input, item.proposed, item.end_shapes, *candidates, budget);
+                hooks.posture(input, item.proposed, item.end_shapes, *item.candidates, item.budget);
             if (pose_fault != SweepFault::None)
                 return refuse(RefusalReason::Sweep, pose_fault, item.key);
         }
@@ -298,34 +401,28 @@ BodyStepResult StepBodies(BodyRegistry& registry, std::uint64_t tick, const Step
     }
 
     // ---- Contacts ----------------------------------------------------------
-    PairResolution pairs;
+    const auto participant = [&](const BodyKey& key) -> const Work& {
+        return *std::lower_bound(
+            work.begin(), work.end(), key, [](const Work& item, const BodyKey& other) {
+                return CompareKeys(item.key, other) < 0;
+            });
+    };
+    // The proposal cast also sees targets behind an earlier blocker. Only
+    // queue impulses for shape pairs reached during constrained motion.
+    const auto reached = [&](BodyKey key, std::uint8_t shape, BodyKey peer, std::uint8_t other) {
+        return std::ranges::any_of(participant(key).contacts, [&](const SweepHit& hit) {
+            return hit.shape == shape && hit.target.kind == CandidateKind::BodyShape &&
+                   hit.target.body == peer && hit.target.shape == other;
+        });
+    };
+    if (recheck)
+        std::sort(contacts.begin(), contacts.end(), PairBefore);
+    std::erase_if(contacts, [&](const PairContact& pair) {
+        const auto a = pair.hit.shape;
+        const auto b = pair.hit.target.shape;
+        return !reached(pair.first, a, pair.second, b) && !reached(pair.second, b, pair.first, a);
+    });
     {
-        std::vector<SweepBody> bodies;
-        bodies.reserve(work.size());
-        for (const Work& item : work) {
-            SweepBody body;
-            body.key = item.key;
-            body.shapes = item.travel(entries[item.index]);
-            body.start = {item.begin.position_mm, item.begin.yaw};
-            for (std::size_t axis = 0; axis < 3; ++axis) {
-                const std::int64_t d =
-                    item.proposed.position_mm[axis] - item.begin.position_mm[axis];
-                if (d < kInt32Min || d > kInt32Max) {
-                    return refuse(RefusalReason::Pairs, SweepFault::ArithmeticOverflow, item.key);
-                }
-                body.delta_mm[axis] = static_cast<std::int32_t>(d);
-            }
-            body.delta_yaw = YawDifference(item.begin.yaw, item.proposed.yaw);
-            bodies.push_back(body);
-        }
-        WorkBudget budget;
-        budget.begin_tick();
-        if (bodies.size() > 1) {
-            const SweepFault fault = ResolveBodyPairs(bodies, budget, pairs);
-            if (fault != SweepFault::None) {
-                return refuse(RefusalReason::Pairs, fault, BodyKey{});
-            }
-        }
         if (hooks.contacts) {
             std::vector<ContactBody> roster;
             roster.reserve(work.size());
@@ -367,16 +464,7 @@ BodyStepResult StepBodies(BodyRegistry& registry, std::uint64_t tick, const Step
                       [tick](const BodyImpulse& impulse) { return impulse.tick < tick; });
         entry.pending.insert(entry.pending.end(), item.pending.begin(), item.pending.end());
     }
-    const auto mass = [&](const BodyKey& key) -> std::int64_t {
-        return std::lower_bound(work.begin(),
-                                work.end(),
-                                key,
-                                [](const Work& item, const BodyKey& other) {
-                                    return CompareKeys(item.key, other) < 0;
-                                })
-            ->decision.mass_g;
-    };
-    for (const PairContact& contact : pairs.contacts) {
+    for (const PairContact& contact : contacts) {
         BodyEntry* first = registry.Find(contact.first);
         BodyEntry* second = registry.Find(contact.second);
         if (first == nullptr || second == nullptr) {
@@ -388,8 +476,8 @@ BodyStepResult StepBodies(BodyRegistry& registry, std::uint64_t tick, const Step
         BodyImpulse onto_second;
         onto_second.tick = tick;
         onto_second.source = contact.first;
-        const auto a = mass(contact.first);
-        const auto b = mass(contact.second);
+        const auto a = participant(contact.first).decision.mass_g;
+        const auto b = participant(contact.second).decision.mass_g;
         const auto split = [a, b](std::int64_t component, std::int64_t other) {
             if (a == 0 || b == 0 || a == b)
                 return RoundDiv(component, 2LL * kQ15One);
@@ -422,7 +510,7 @@ BodyStepResult StepBodies(BodyRegistry& registry, std::uint64_t tick, const Step
         pub.impulse_applied_mm_s = item.impulse;
         pub.stamina_cost = item.decision.stamina_cost;
         pub.contacts = std::move(item.contacts);
-        for (const PairContact& contact : pairs.contacts) {
+        for (const PairContact& contact : contacts) {
             if (contact.first == item.key || contact.second == item.key) {
                 pub.pair_contacts.push_back(contact);
             }

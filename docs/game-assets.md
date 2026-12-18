@@ -35,6 +35,35 @@ Use `--repair` to replace a corrupt installation; the previous directory is
 preserved with a `.corrupt-` suffix. A failed transfer or extraction does not
 replace installed content. These directories and the cache are excluded from Git.
 
+## Optional foliage profiles {#optional-foliage-profiles}
+
+The engine supplies a synthetic annual, a perennial and a matching scatter
+palette under `data/common/foliage/`. The optional `foliage-profiles` pack
+replaces the whole palette and species directory together. The client verifies
+the version, member sizes and SHA-256 pins before use. An incomplete or modified
+installation blocks world entry. Menu previews fall back to the engine data.
+The separate tree mesh requirement still applies.
+
+The v1.0.0 archive is pinned for handoff. Publication in the game repository is
+pending. From an engine checkout containing the pre-split history, create a new
+handoff directory and install the verified archive offline with
+
+```sh
+python3 -I -B tools/assets/stage_foliage.py ../foliage-handoff
+python3 -I -B tools/assets/acquire.py --pack foliage-profiles --offline --archive ../foliage-handoff/foliage-profiles-v1.0.0.tar.gz
+```
+
+The staged game tree contains `content/foliage/scatter_set.json`, the six
+original profiles in `content/foliage/species/`, the release manifest
+`assets/foliage/runtime-manifest.json` and `tools/validators/foliage.py`.
+The validator registers the scatter schema and species file pattern and
+checks the captured bytes against the release manifest. Archive members
+use the runtime prefix `data/common/foliage/` inside the isolated install
+directory `game-assets/foliage/1.0.0/`. After publication, omit the offline
+and archive arguments to fetch the pinned release.
+
+## Tree materials
+
 The tree is Poly Haven's **Tree Small 02** by Rico Cilliers, distributed under CC0.
 The game repository's source manifest records upstream identities and license
 provenance. Its conversion tool verifies those source files, exports separate

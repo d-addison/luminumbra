@@ -34,7 +34,7 @@ entt::entity Plant(entt::registry& registry) {
     registry.emplace<C::TransformComponent>(plant).position = {0, 0, 0};
     registry.emplace<C::PlantGenomeComponent>(plant).genes.fill(0.5f);
     auto& growth = registry.emplace<C::PlantGrowthComponent>(plant);
-    growth.species_id = F::SpeciesId16("wheat");
+    growth.species_id = F::SpeciesId16("annual");
     growth.stage = static_cast<std::uint8_t>(C::PlantStage::Mature);
     registry.emplace<C::GrazeableComponent>(plant);
     return plant;
@@ -155,7 +155,7 @@ TEST_F(PlantVisualTest, ReloadReproducesUploadedVerticesDespiteDifferentHandles)
 TEST_F(PlantVisualTest, SpeciesAndBandSelectTheProfileAndShareOneCoverSound) {
     F::SpeciesRegistry species;
     std::vector<std::string> errors;
-    ASSERT_EQ(species.LoadFromDirectory(palette.parent_path() / "species", errors), 6u);
+    ASSERT_EQ(species.LoadFromDirectory(palette.parent_path() / "species", errors), 2u);
     ASSERT_TRUE(errors.empty());
     ASSERT_EQ(species.all().size(), state.live.profiles.size());
     const auto kit = nlohmann::json::parse(
@@ -190,12 +190,12 @@ TEST_F(PlantVisualTest, SpeciesAndBandSelectTheProfileAndShareOneCoverSound) {
         ASSERT_EQ(Bake(), 1u);
         EXPECT_NEAR(Height(), healthy * profile.scale[0], 1e-5f);
     }
-    growth.species_id = F::SpeciesId16("wheat");
+    growth.species_id = F::SpeciesId16("annual");
     ASSERT_EQ(Bake(), 1u);
-    const auto wheat = Height();
-    growth.species_id = F::SpeciesId16("maize");
+    const auto annual = Height();
+    growth.species_id = F::SpeciesId16("perennial");
     ASSERT_EQ(Bake(), 1u);
-    EXPECT_NE(Height(), wheat);
+    EXPECT_NE(Height(), annual);
 
     // A promoted plant can lack grazing state. Keep its original stage and
     // colors even when a cover profile exists for the species.

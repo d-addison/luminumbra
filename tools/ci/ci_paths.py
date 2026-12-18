@@ -85,10 +85,12 @@ PYTHON_TESTS = (
     "tools/ci/test_job_headroom.py",
     "tools/ci/test_workflow_policy.py",
     "tools/ci/test_package_cache.py",
+    "tools/ci/test_ci_image.py",
     "tools/ci/test_devel_health.py",
     "tools/ci/test_devel_issue_sync.py",
     "tools/ci/test_checklist_xref.py",
     "tools/ci/test_self_hosted_admission.py",
+    "tools/ci/test_self_hosted_listener.py",
     "tools/ci/test_subprocess_env_inherit.py",
     "tools/ci/test_wallclock_waits.py",
     "tools/ci/test_load_sensitive_tests.py",
@@ -223,6 +225,8 @@ PYTHON_MODULES = {
     "tools/ci/check_client_hidden_window.py",
     "tools/ci/check_workflow_trusted_checkout.py",
     "tools/ci/self_hosted_admission.py",
+    "tools/ci/self_hosted_listener.py",
+    "tools/ci/qualify_self_hosted.py",
     "tools/ci/devel_health.py",
     "tools/ci/devel_issue_sync.py",
     "tools/ci/checklist_xref.py",
@@ -368,7 +372,7 @@ COVERED_PYTHON_FILES = (
 
 # CI infrastructure and executable test/validation entrypoints cannot exempt
 # themselves from native qualification. Keep this ahead of the Python allowlist.
-CI_PREFIXES = ("tools/ci/", ".github/workflows/", "scripts/")
+CI_PREFIXES = ("tools/ci/", ".github/workflows/", "scripts/", "tools/sdk/", "test/sdk/")
 CI_ENTRYPOINTS = (
     set(PYTHON_TESTS)
     | {command[0] for command in python_self_check_commands()}
