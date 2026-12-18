@@ -57,7 +57,10 @@ void GlassOitPass::build_accum_shader(const std::filesystem::path& root_path) {
     layout.pass_name = "glass_oit";
     layout.samplers = {{"u_opaqueScene", SamplerType::Sampler2D, -1},
                        {"u_baseColor", SamplerType::Sampler2D, -1},
-                       {"u_emissive", SamplerType::Sampler2D, -1}};
+                       {"u_emissive", SamplerType::Sampler2D, -1},
+                       {"u_metallicRoughness", SamplerType::Sampler2D, -1},
+                       {"u_thicknessMap", SamplerType::Sampler2D, -1},
+                       {"u_transmissionMap", SamplerType::Sampler2D, -1}};
     m_accum_rejection.clear();
     if (!m_accum_shader->ValidateLayout(layout) && m_accum_shader->IsValid()) {
         // Keep the reason: the deleted program leaves the roster, and the reload report
