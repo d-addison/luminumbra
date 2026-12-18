@@ -78,14 +78,17 @@ Portable tests alone do not qualify Blender editor behavior on another platform.
 
 ## Export profile
 
-The authoring profile is Windows Blender 5.2.4 LTS with glTF exporter 5.2.41.
-Blender build `cd5dc428cce1` is the upstream tool pin. The exporter digest is
-`06723e7f58aa29513f951b67f1a5788d74693066c0cae6432da7230b162172fd`:
+The authoring profile is Blender 5.2.5 LTS with glTF exporter 5.2.42.
+Blender build `5f2fd03c4701` is the upstream tool pin. Blender 5.2.4 is not
+qualified. The exporter digest is
+`22833456a1fdd4dab13a33d1a5c686b674b96d784f6058afa17da771283e3500`:
 SHA-256 of canonical JSON `{path, sha256}` records for all 126 `*.py` files,
 sorted by relative POSIX path, using `sort_keys=True`,
 `separators=(",", ":")` and `ensure_ascii=False`. The version and exporter source
-identity were measured natively. On 5.2.4 the native basis, evaluated-asset,
-presentation and recipe probes pass; the installed-viewport engine probe is still
+identity were measured from the official Linux x64 5.2.5 tarball, not on the
+Windows install. The exporter Python sources should be identical on both. The
+native basis, evaluated-asset, presentation and recipe probes passed on 5.2.4
+and have not been rerun on 5.2.5. The installed-viewport engine probe is still
 pending, as it was on 5.1.0. Portable Python tests do not qualify Linux Blender.
 
 Use scene unit scale 1 for meters. Include every parent, rig, constraint and

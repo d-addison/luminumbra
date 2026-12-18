@@ -466,10 +466,10 @@ std::vector<GltfClip> BipedClips() {
 }
 
 const char* const kSource =
-    R"({"schema":"luminumbra.body_root_source.v1","paths":[)"
+    R"([)"
     R"({"action_path":1,"clip":"vault","loop":false,"knots":[[0,0,0,0,0],[15,0,450,1200,7680]]},)"
     R"({"action_path":2,"loop":false,"knots":[[0,0,0,0,0],[6,0,0,300,0],[12,0,0,900,0]]},)"
-    R"({"action_path":3,"clip":"stride","loop":true,"knots":[[0,0,0,0,0],[12,0,0,600,0]]}]})";
+    R"({"action_path":3,"clip":"stride","loop":true,"knots":[[0,0,0,0,0],[12,0,0,600,0]]}])";
 
 rigs::Generated Biped() {
     auto g = rigs::GenerateBiped();
@@ -499,8 +499,11 @@ Run Import(const fs::path& dir,
     const auto g = Biped();
     WriteRig(dir / "rig.gltf", g, clips);
     if (withRig)
-        WriteText(dir / "rig.body_rig_source.json", g.authored);
-    WriteText(dir / "rig.body_root_source.json", source);
+        WriteText(dir / "rig.body_rig_source.json",
+                  g.authored.substr(0, g.authored.size() - 1) + R"(,"root_paths":)" + source + "}");
+    else
+        WriteText(dir / "rig.body_root_source.json",
+                  R"({"schema":"luminumbra.body_root_source.v1","paths":)" + source + "}");
     Run run;
     testing::internal::CaptureStderr();
     run.ok = process_gltf_checked((dir / "rig.gltf").string(), (dir / "rig.lmesh").string());
@@ -602,6 +605,22 @@ TEST(BodyRootPathAndLod, SeamsImportBakesAndStrips) {
     const TempDir again;
     ASSERT_TRUE(Import(again.path(), kSource).ok);
     EXPECT_EQ(Outputs(again.path()), Outputs(dir));
+
+    // A validly encoded replacement with an updated file digest must still
+    // reference the actual stripped clip from this generation.
+    const auto manifest = dir / "rig.body_rig.manifest.json";
+    auto listing = ReadText(manifest);
+    auto rebound = vault;
+    rebound.clipSha256 = stride.clipSha256;
+    const auto oldDigest = Sha256Hex(EncodeBakedRootPath(vault));
+    const auto changed = EncodeBakedRootPath(rebound);
+    const auto at = listing.find(oldDigest);
+    ASSERT_NE(at, std::string::npos);
+    listing.replace(at, oldDigest.size(), Sha256Hex(changed));
+    WriteText(dir / "rig.root_path_1.json", changed);
+    WriteText(manifest, listing);
+    EXPECT_FALSE(VerifyRigGeneration(manifest, generation, rigError));
+    EXPECT_EQ(rigError.rule, "root.baked");
 }
 
 TEST(BodyRootPathAndLod, SeamsImportRefusesBeforePublishing) {
@@ -615,7 +634,7 @@ TEST(BodyRootPathAndLod, SeamsImportRefusesBeforePublishing) {
         EXPECT_NE(run.errors.find(std::string("Error [") + rule + "]"), std::string::npos)
             << run.errors;
         auto now = Outputs(temp.path());
-        now["rig.body_root_source.json"] = published.at("rig.body_root_source.json");
+        now["rig.body_rig_source.json"] = published.at("rig.body_rig_source.json");
         EXPECT_EQ(now, published);
     };
     const auto edit = [](std::string text, const std::string& from, const std::string& to) {
@@ -630,15 +649,19 @@ TEST(BodyRootPathAndLod, SeamsImportRefusesBeforePublishing) {
     expectRefused(edit(kSource, "[12,0,0,600,0]", "[12,0,0,600,256]"), "root.loop");
     expectRefused(
         edit(kSource, "\"loop\":false,\"knots\"", "\"loop\":false,\"loop\":false,\"knots\""),
-        "root.source");
+        "rig.json");
     expectRefused(edit(kSource, "\"loop\":false,\"knots\"", "\"loop\":false,\"speed\":1,\"knots\""),
                   "root.source");
 
-    // A root source without a rig source refuses before any output.
+    // Neither a standalone nor a second legacy definition may be ignored.
     const TempDir bare;
     const auto run = Import(bare.path(), kSource, false);
     EXPECT_FALSE(run.ok);
     EXPECT_NE(run.errors.find("Error [root.source]"), std::string::npos) << run.errors;
+    EXPECT_FALSE(fs::exists(bare.path() / "rig.lmesh"));
+    const auto mixed = Import(bare.path(), kSource);
+    EXPECT_FALSE(mixed.ok);
+    EXPECT_NE(mixed.errors.find("Error [root.source]"), std::string::npos) << mixed.errors;
     EXPECT_FALSE(fs::exists(bare.path() / "rig.lmesh"));
 
     // Baked readback is strict: canonical bytes, known fields, bound digests.
@@ -668,7 +691,10 @@ void WriteBipedSources(const std::filesystem::path& dir, const std::vector<std::
     for (const auto& name : clips)
         written.push_back({name, {0, 1}, {}, {0, 0, 0, 1, 0, 0.0871557f, 0, 0.9961947f}});
     WriteRig(dir / "rig.gltf", g, written);
-    WriteText(dir / "rig.body_rig_source.json", g.authored);
+    WriteText(
+        dir / "rig.body_rig_source.json",
+        g.authored.substr(0, g.authored.size() - 1) +
+            R"(,"root_paths":[{"action_path":2,"loop":false,"knots":[[0,0,0,0,0],[2,0,0,120,0]]}]})");
 }
 
 } // namespace Luminumbra::BodyKitFixture

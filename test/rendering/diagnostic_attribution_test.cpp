@@ -3586,10 +3586,13 @@ TEST(DiagnosticAttribution, PlantBatchWritesItsUploadedIdentityAtTheOriginalSubm
     EXPECT_LT(draw.find("capture->write("), draw.find("draw_scene(*draw)"));
     EXPECT_EQ(Count(draw, "draw_scene(*draw)"), 1u);
     EXPECT_EQ(SourceHash(WithoutWhitespace(draw)), 0xf2dfb2dd852d2f41ull);
-    EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(Read("res/shaders/plant_procgen.frag"))),
-              0x4a332ea36f4fc1f5ull);
-    Contains(Read("res/shaders/plant_procgen.frag"),
-             "layout (location = 6) out uvec4 gDiagnosticIds;");
+    const auto fragment = Read("res/shaders/plant_procgen.frag");
+    EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(fragment)), 0x51aae2dcd21b595eull);
+    Contains(fragment, "layout (location = 6) out uvec4 gDiagnosticIds;");
+    Contains(Body(fragment, "float leafSurface("), "discard;");
+    Before(Body(fragment, "void main()"), "leafSurface(uv)", "gDiagnosticIds = u_diagnosticIds;");
+    Contains(fragment, "const int kLeafMaterial = 201;");
+    Contains(fragment, "const int kBarkMaterial = 202;");
 }
 
 TEST(DiagnosticAttribution, ScentDecalAttributesOnlyContributingFragmentsSeparately) {

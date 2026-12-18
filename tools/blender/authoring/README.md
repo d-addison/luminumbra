@@ -47,21 +47,24 @@ CUBICSPLINE samples, and incorrect joint-order/matrix bind palettes. Those are
 engine defects to repair, not capabilities advertised by this package.
 
 Every report identifies the actual source revision, source files and Python
-profile. Optional `--blender-root` identifies a Blender 5.2.4 LTS installation and runs
+profile. Optional `--blender-root` identifies a Blender 5.2.5 LTS installation and runs
 its packaging validator as a Python script; it does not launch Blender. Generated
 assets, captures, archives, receipts and build trees are ignored and stay local.
 
 ## Native Blender qualification
 
-The probes and mock extension deliberately require exact Blender 5.2.4 LTS.
-The qualified Windows profile uses Blender build `cd5dc428cce1` and bundled glTF
-exporter 5.2.41, with 126 Python source files and exporter source digest
-`06723e7f58aa29513f951b67f1a5788d74693066c0cae6432da7230b162172fd`.
+The probes and mock extension deliberately require exact Blender 5.2.5 LTS.
+The qualified profile uses Blender build `5f2fd03c4701` and bundled glTF
+exporter 5.2.42, with 126 Python source files and exporter source digest
+`22833456a1fdd4dab13a33d1a5c686b674b96d784f6058afa17da771283e3500`.
+This digest was measured from the official Linux x64 5.2.5 tarball, not on the
+Windows install. Blender 5.2.4 is not qualified. The native probes passed on
+5.2.4 and still need a native rerun on 5.2.5.
 The digest is SHA-256 of UTF-8 canonical JSON (`sort_keys=True`,
 `separators=(",", ":")`, `ensure_ascii=False`) over the array of `{path, sha256}`
 records for every exporter `*.py` file, sorted by relative POSIX path, with no
 trailing newline. Exporter and packaging scripts reside under `5.2/scripts/addons_core/`.
-Blender 5.1.0 was the previous profile and is no longer qualified. Other versions
+Blender 5.1.0 and 5.2.4 are no longer qualified. Other versions
 require qualification; a successful Linux CPU run does not qualify Linux Blender.
 
 Run the native launchers with the host's Python, passing its Blender executable:
@@ -94,7 +97,7 @@ unload stop the worker. Blender data access stays on the main thread.
 
 ## Headless scripting traps
 
-These were found while authoring and rendering scenes headless on Blender 5.1.2. Recheck any that matter on the qualified 5.2.4 profile.
+These were found while authoring and rendering scenes headless on Blender 5.1.2. Recheck any that matter on the qualified 5.2.5 profile.
 
 1. In background mode, `bpy.ops.object.select_all` is cancelled, and `view_layer.objects` can contain `None`. Call `view_layer.update()`, then select with `obj.select_set()`.
 2. A name used only on a rare path raises `NameError` only when that path runs. `tools/ci/test_undefined_names.py` rejects tracked Python that uses a global it never binds.

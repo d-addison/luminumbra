@@ -145,11 +145,13 @@ function(luminumbra_configure_engine_version)
     set(LUMINUMBRA_ENGINE_VERSION_INCLUDE_DIR "${CMAKE_BINARY_DIR}/generated/luminumbra_common")
     set(LUMINUMBRA_ENGINE_VERSION_HEADER "${LUMINUMBRA_ENGINE_VERSION_INCLUDE_DIR}/core/EngineVersion.h")
 
-    configure_file(
-        "${CMAKE_SOURCE_DIR}/src/luminumbra_common/core/EngineVersion.h.in"
-        "${LUMINUMBRA_ENGINE_VERSION_HEADER}"
-        @ONLY
-    )
+    set(_template "${CMAKE_SOURCE_DIR}/src/luminumbra_common/core/EngineVersion.h.in")
+    file(SHA256 "${_template}" _template_digest)
+    configure_file("${_template}" "${LUMINUMBRA_ENGINE_VERSION_HEADER}" @ONLY)
+    # The strict ratchet replays compile commands without running Ninja's
+    # regeneration rule. Record the exact input and output of this configure.
+    file(SHA256 "${LUMINUMBRA_ENGINE_VERSION_HEADER}" _header_digest)
+    file(WRITE "${LUMINUMBRA_ENGINE_VERSION_HEADER}.sha256" "${_template_digest}\n${_header_digest}\n")
     set(LUMINUMBRA_ENGINE_VERSION_INCLUDE_DIR "${LUMINUMBRA_ENGINE_VERSION_INCLUDE_DIR}" PARENT_SCOPE)
     set(LUMINUMBRA_ENGINE_VERSION_HEADER "${LUMINUMBRA_ENGINE_VERSION_HEADER}" PARENT_SCOPE)
 endfunction()
