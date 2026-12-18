@@ -87,6 +87,36 @@ TEST_F(GameAssets, CompletePackVerifiesAndSameLengthCorruptionIsRefused) {
     EXPECT_EQ(bytes, "changed");
 }
 
+TEST_F(GameAssets, OptionalFoliageMustBeCompleteAndPinnedWhenPresent) {
+    makePack();
+    EXPECT_TRUE(VerifyGameAssets(root).empty());
+    EXPECT_EQ(FoliageDirectory(root), root / "data/common/foliage");
+    const fs::path pack = "game-assets/foliage/1.0.0";
+    const auto base = pack / "data/common/foliage";
+    write(base / "species/fixture.json", "fixture");
+    EXPECT_FALSE(VerifyGameAssets(root).empty());
+    auto files = nlohmann::json::array();
+    for (const std::string name : {"species/fixture.json", "scatter_set.json"}) {
+        write(base / name, "fixture");
+        files.push_back({{"path", "data/common/foliage/" + name},
+                         {"size", 7},
+                         {"sha256", AssetFileSha256(root / base / name)}});
+    }
+    manifest["packs"]["foliage-profiles"] = {
+        {"version", "1.0.0"}, {"install_dir", pack.generic_string()}, {"files", files}};
+    writeManifest();
+    EXPECT_TRUE(VerifyGameAssets(root).empty());
+    EXPECT_EQ(FoliageDirectory(root), root / base);
+    write(base / "species/extra.json", "fixture");
+    EXPECT_FALSE(VerifyGameAssets(root).empty());
+    EXPECT_EQ(FoliageDirectory(root), root / "data/common/foliage");
+    fs::remove(root / base / "species/extra.json");
+    write(base / "species/fixture.json", "changed");
+    EXPECT_FALSE(VerifyGameAssets(root).empty());
+    fs::remove(root / base / "species/fixture.json");
+    EXPECT_FALSE(VerifyGameAssets(root).empty());
+}
+
 TEST_F(GameAssets, MissingManifestOrLodCannotBecomeAValidPack) {
     EXPECT_FALSE(VerifyGameAssets(root).empty());
     makePack();
