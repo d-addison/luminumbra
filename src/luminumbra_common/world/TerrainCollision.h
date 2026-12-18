@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Chunk.h"
+#include "body/TerrainLayers.h"
 
 #include <algorithm>
 #include <cmath>
@@ -36,8 +37,13 @@ TerrainCollisionSurface(const Chunk& chunk, std::size_t x, std::size_t z, u64* w
     return base;
 }
 
-// Overlay one authoritative slab, highest slabs first. This remains a heightfield:
-// caves below the top solid surface and overhang undersides cannot be represented.
+// Build the additional geometry from full-resolution slabs in ascending Y order.
+bool BuildTerrainLayers(std::span<const Chunk* const> slabs,
+                        std::span<const float> heights,
+                        ::luminumbra::body::TerrainLayerPtr& result);
+
+// Project the upper grid of one authoritative slab, highest slabs first.
+// The collision layer builder consumes this projection and the original SDF.
 // Generated chunks retain their original height samples, including their exact bits.
 inline bool OverlayTerrainCollision(const Chunk& chunk, std::span<float> heights) {
     constexpr std::size_t kSide = CHUNK_SIZE_X + 1;
