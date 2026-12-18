@@ -31,7 +31,7 @@ struct FarVolumePageBudget {
     std::uint64_t max_buffer_bytes = 0, max_cache_entries = 0;
 };
 
-// Dormant, test-only caller contract. No queue, identity or format integration.
+// Shared by the pristine CPU page owner. No queue or format integration.
 // Stores one request and grid descriptor, never a page container. All operations
 // are allocation-free O(1). Reset/lookup/admission refusals preserve their output.
 // Stride is a positive brick multiple, at most 4096 m; page_cap is in [1,1024].

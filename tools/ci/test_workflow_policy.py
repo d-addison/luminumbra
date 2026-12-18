@@ -7786,7 +7786,7 @@ SELECTED_PYTHON_VARIABLE = "CI_PYTHON_EXECUTABLE"
 # Bash assignment that converts the selected native path once, quoted at both levels.
 NORMALIZED_PYTHON = re.compile(r'(\w+)="\$\(cygpath -u "\$(?:\{CI_PYTHON_EXECUTABLE\}|CI_PYTHON_EXECUTABLE)"\)"')
 NORMALIZED_PYTHON_COMMAND = re.compile(r'"\$\(cygpath -u "\$(?:\{CI_PYTHON_EXECUTABLE\}|CI_PYTHON_EXECUTABLE)"\)"(?:\s|$)')
-CMAKE_CONFIGURE = re.compile(r"\bcmake\s+(?:-C\s+\S+\s+)?(?:--preset\b|-S\b)")
+SHELL_WORD = re.compile(r"""(?:[^\s"';&|]+|"(?:\\.|[^"\\])*"|'[^']*')+|[;&|]+""")
 CMAKE_PYTHON_BINDINGS = {
     "bash": ('"-DPython3_EXECUTABLE=$CI_PYTHON_EXECUTABLE"', '"-DPython3_EXECUTABLE=${CI_PYTHON_EXECUTABLE}"'),
     "pwsh": ('"-DPython3_EXECUTABLE=$env:CI_PYTHON_EXECUTABLE"',),
@@ -7827,12 +7827,46 @@ def unquoted_bash_expansions(line, name):
     return found
 
 
+def selected_python_commands(line):
+    """Keep quotes and separate simple commands so a binding cannot cover a neighbour."""
+    words = []
+    for word in SHELL_WORD.findall(line):
+        if word.startswith("#"):
+            break
+        if word[0] in ";&|":
+            if words:
+                yield words
+                words = []
+        elif words or not (word in ("if", "then", "else", "!", "exec", "command", "env")
+                           or re.match(r"[a-zA-Z_]\w*=", word)):
+            words.append(word)
+    if words:
+        yield words
+
+
+def cmake_configures(line):
+    for command in selected_python_commands(line):
+        executable = command[0].strip("'\"").replace("\\", "/").rsplit("/", 1)[-1]
+        if executable not in ("cmake", "cmake.exe"):
+            continue
+        args = [word.strip("'\"") for word in command[1:]]
+        if any(arg in ("--build", "--install", "--open", "--workflow", "-E", "-P") for arg in args):
+            continue
+        if any(arg.startswith(("-S", "-B", "--preset=")) or arg == "--preset" for arg in args):
+            yield command
+
+
 def selected_python_command_variables(line):
     """Yield (name, quoted) for each simple command whose first word is a variable expansion."""
-    for command in re.split(r"&&|\|\||;|\|", line):
-        match = re.match(r'\s*(?:(?:exec|command|env)\s+)?("?)\$\{?(\w+)\}?("?)(?=\s|$)', command)
+    for command in selected_python_commands(line):
+        match = re.fullmatch(r'("?)\$\{?(\w+)\}?("?)', command[0])
         if match:
             yield match[2], bool(match[1]) and bool(match[3])
+
+
+def selected_python_steps(job):
+    """Align the first key with the others, including when a step starts with run or id."""
+    return ["        " + block for block in re.split(r"^      - ", job, flags=re.MULTILINE)[1:]]
 
 
 def selected_python_selectors(blocks):
@@ -7850,9 +7884,9 @@ def selected_python_selectors(blocks):
 def selected_python_consumers(workflow):
     """Yield (job, step name, shell) for every step that reads the selected interpreter path."""
     for job_id, job in jobs(workflow).items():
-        for step in steps(job):
+        for step in selected_python_steps(job):
             if PYTHON_PATH_OUTPUT.search(step):
-                yield job_id, value(step, "name", 6) or step.splitlines()[0].split(": ", 1)[-1], value(step, "shell", 8)
+                yield job_id, value(step, "name", 8) or step.splitlines()[0].split(": ", 1)[-1], value(step, "shell", 8)
 
 
 def windows_python_boundary_violations(workflow):
@@ -7864,16 +7898,16 @@ def windows_python_boundary_violations(workflow):
     """
     found = []
     for job_id, job in jobs(workflow).items():
-        blocks = steps(job)
+        blocks = selected_python_steps(job)
         selectors = selected_python_selectors(blocks)
         for step_id, (_, pinned) in selectors.items():
             if not pinned and any(f"steps.{step_id}.outputs.python-path" in step for step in blocks):
                 found.append(f"{job_id}: setup-python step {step_id} is not pinned to an exact version")
-        job_selects = any(PYTHON_PATH_OUTPUT.search(step) for step in blocks)
+        job_selects = bool(selectors) or any(PYTHON_PATH_OUTPUT.search(step) for step in blocks)
         for index, step in enumerate(blocks):
-            where = f"{job_id}: {value(step, 'name', 6) or index}"
+            where = f"{job_id}: {value(step, 'name', 8) or index}"
             shell = value(step, "shell", 8)
-            run = value(step, "run", 8) or ""
+            run = next(workflow_run_scripts(step), "")
             for step_id in PYTHON_PATH_OUTPUT.findall(step):
                 if step_id not in selectors or selectors[step_id][0] >= index:
                     found.append(f"{where}: python-path is not from an earlier setup-python step ({step_id})")
@@ -7884,19 +7918,21 @@ def windows_python_boundary_violations(workflow):
                     found.append(f"{where}: {SELECTED_PYTHON_VARIABLE} is not bound to the selected interpreter")
             powershell = shell in ("pwsh", "powershell")
             if job_selects:
+                forms = ((*CMAKE_PYTHON_BINDINGS["bash"], *CMAKE_PYTHON_BINDINGS["pwsh"]) if shell is None
+                         else CMAKE_PYTHON_BINDINGS["pwsh" if powershell else "bash"])
+                if powershell and re.search(rf"(?m)^\s*\$pythonExecutable = \$env:{SELECTED_PYTHON_VARIABLE}\s*$", run):
+                    forms += ('"-DPython3_EXECUTABLE=$pythonExecutable"',)
                 for line in selected_python_logical_lines(run, powershell=powershell):
-                    if not CMAKE_CONFIGURE.search(line):
-                        continue
-                    forms = ((*CMAKE_PYTHON_BINDINGS["bash"], *CMAKE_PYTHON_BINDINGS["pwsh"]) if shell is None
-                             else CMAKE_PYTHON_BINDINGS["pwsh" if powershell else "bash"])
-                    if powershell and re.search(rf"(?m)^\s*\$pythonExecutable = \$env:{SELECTED_PYTHON_VARIABLE}\s*$", run):
-                        forms += ('"-DPython3_EXECUTABLE=$pythonExecutable"',)
-                    if not any(form in line for form in forms):
-                        found.append(f"{where}: CMake configure does not keep the quoted Python3_EXECUTABLE binding")
+                    for command in cmake_configures(line):
+                        if not any(form in command for form in forms):
+                            found.append(f"{where}: CMake configure does not keep the quoted Python3_EXECUTABLE binding")
             if shell not in WINDOWS_PYTHON_BASH_SHELLS:
                 continue
             if PYTHON_PATH_OUTPUT.search(run):
                 found.append(f"{where}: python-path is expanded into the Bash script, not passed through env")
+            # MSYS2 also runs its own packaged Python (including the NumPy/Pillow
+            # preflight). Its Windows interpreter consumers bind the selected path.
+            selected = job_selects and (shell == "bash" or binding is not None or PYTHON_PATH_OUTPUT.search(step))
             normalized = set()
             for line in selected_python_logical_lines(run):
                 assigned = NORMALIZED_PYTHON.fullmatch(line)
@@ -7912,6 +7948,10 @@ def windows_python_boundary_violations(workflow):
                 for name in normalized:
                     if unquoted_bash_expansions(line, name):
                         found.append(f"{where}: unquoted interpreter variable {name}")
+                if selected:
+                    for command in selected_python_commands(line):
+                        if command[0].strip("'\"") in ("python", "python3"):
+                            found.append(f"{where}: invoke the normalized selected interpreter instead of {command[0]}")
                 if NORMALIZED_PYTHON_COMMAND.match(line):
                     continue
                 for name, quoted in selected_python_command_variables(line):
@@ -8045,10 +8085,13 @@ class WorkflowCTestHeadroomPolicyTests(unittest.TestCase):
         self.assertIn('NAME CTestHeadroomContract', (ROOT / "tools/CMakeLists.txt").read_text(encoding="utf-8"))
 
 class WorkflowWindowsPythonBoundaryPolicyTests(unittest.TestCase):
+    @staticmethod
+    def read_workflows(root):
+        return {path.name: path.read_text(encoding="utf-8") for path in workflow_files(root)}
+
     @classmethod
     def setUpClass(cls):
-        cls.workflows = {path.name: path.read_text(encoding="utf-8")
-                         for path in sorted((ROOT / ".github/workflows").glob("*.yml"))}
+        cls.workflows = cls.read_workflows(ROOT)
         cls.windows = cls.workflows["windows-build.yml"]
 
     def violations(self, workflow):
@@ -8058,6 +8101,59 @@ class WorkflowWindowsPythonBoundaryPolicyTests(unittest.TestCase):
         for name, workflow in self.workflows.items():
             with self.subTest(workflow=name):
                 self.assertEqual(self.violations(workflow), [])
+
+    def test_boundary_sweep_reads_both_workflow_extensions(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            workflows = root / ".github/workflows"
+            workflows.mkdir(parents=True)
+            for name in ("a.yml", "b.yaml", "c.yml.bak"):
+                (workflows / name).write_text(name, encoding="utf-8")
+            self.assertEqual(self.read_workflows(root), {"a.yml": "a.yml", "b.yaml": "b.yaml"})
+
+    def test_configure_binding_is_checked_per_command_in_any_option_order(self):
+        binding = '"-DPython3_EXECUTABLE=$CI_PYTHON_EXECUTABLE"'
+        original = 'cmake -S tools/ci/contracts -B build/local-check-contracts -G Ninja ' + binding
+        self.assertIn(original, self.windows)
+        for command in ("cmake -B out -S .", "cmake -G Ninja -S .", "cmake -B out", "cmake -Bout",
+                        "cmake --fresh --preset release"):
+            with self.subTest(command=command):
+                mutated = self.windows.replace(original, command)
+                self.assertTrue(any("CMake configure" in error for error in self.violations(mutated)))
+                self.assertEqual(self.violations(self.windows.replace(original, command + " " + binding)), [])
+        chained = self.windows.replace(original, original + " && cmake -B other")
+        self.assertTrue(any("CMake configure" in error for error in self.violations(chained)))
+        for command in ("cmake --build --preset release", "cmake -E echo -B", 'echo "cmake -B out"'):
+            self.assertEqual(self.violations(self.windows.replace(original, command)), [])
+
+    def test_bash_consumers_cannot_bypass_selected_python_via_path(self):
+        for shell, tool in (("bash", "check_ctest_junit"), ("msys2 {0}", "rmlui_source")):
+            invocation = f'"$CI_PYTHON_BASH" -I -B tools/ci/{tool}.py'
+            self.assertIn(invocation, self.windows)
+            for command in ("python", "python3", "true && command python", "env FLAG=1 python3"):
+                with self.subTest(shell=shell, command=command):
+                    mutated = self.windows.replace(invocation, invocation.replace('"$CI_PYTHON_BASH"', command))
+                    self.assertTrue(any("normalized selected interpreter" in error for error in self.violations(mutated)))
+        marker = "      - name: Run registered local-check deadlines"
+        for command, rejected in (("python3 probe.py", True), ("'python probe.py'", True), ("echo python", False),
+                                  ("printf 'test && python3 probe.py'", False)):
+            with self.subTest(new_step=command):
+                step = f"      - name: New consumer\n        shell: bash\n        run: {command}\n"
+                mutated = self.windows.replace(marker, step + marker)
+                self.assertNotEqual(mutated, self.windows)
+                self.assertEqual(bool(self.violations(mutated)), rejected)
+
+    def test_removing_the_last_path_binding_does_not_disable_the_boundary(self):
+        selector = next(step for step in steps(jobs(self.windows)["windows-msvc"])
+                        if "uses: actions/setup-python@" in step)
+        workflow = "name: Check\njobs:\n  check:\n    runs-on: windows-latest\n    steps:\n" + selector
+        for run in ("python3 probe.py", "cmake -B out", "cmake -G Ninja -S ."):
+            with self.subTest(run=run):
+                consumer = f"      - name: Check\n        shell: bash\n        run: {run}\n"
+                self.assertTrue(self.violations(workflow + consumer))
+            with self.subTest(unnamed=run):
+                steps_text = "      - run: echo ready\n        shell: bash\n" + f"      - run: {run}\n        shell: bash\n"
+                self.assertTrue(self.violations(workflow + steps_text))
 
     def test_the_sweep_is_not_vacuous(self):
         consumers = {name: list(selected_python_consumers(workflow)) for name, workflow in self.workflows.items()}
@@ -8071,7 +8167,7 @@ class WorkflowWindowsPythonBoundaryPolicyTests(unittest.TestCase):
                          if PYTHON_PATH_OUTPUT.search(job)
                          for step in steps(job)
                          for line in selected_python_logical_lines(value(step, "run", 8) or "", powershell=True)
-                         if CMAKE_CONFIGURE.search(line))
+                         for command in cmake_configures(line))
         self.assertGreaterEqual(configures, 7)
 
     def test_a_missing_or_wrong_normalization_is_found(self):

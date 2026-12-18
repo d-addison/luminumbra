@@ -5,12 +5,8 @@ layout (location = 6) out uvec4 gDiagnosticIds;
 uniform uvec4 u_diagnosticIds;
 #endif
 layout (location = 5) out vec4 gAuthoredSurface; // RGB emission, A material lane
-//  render-only PROCEDURAL plant pass (behind render.plant_procgen).
-// Writes the SAME deferred G-buffer layout as g_buffer.frag so the downstream
-// lighting / SSAO / tonemap chain treats procgen plants exactly like the other
-// solid geometry. Self-contained (no material LUT / triplanar): a flat bark vs
-// leaf albedo keyed off the bake UV, with a fixed plant material id so the
-// lighting pass shades it normally.
+// Same deferred layout as g_buffer.frag. Cut out the leaf before writing
+// depth, material or diagnostic identity so background remains visible.
 layout (location = 0) out vec3 gPosition;        // RGB16F: view-space position
 layout (location = 1) out vec4 gNormalMaterial;  // RGBA8: octahedral normal + material id
 layout (location = 2) out vec4 gAlbedoRoughness; // RGBA8: albedo + roughness
@@ -32,37 +28,69 @@ vec2 encode_octahedral(vec3 n) {
     return n.z >= 0.0 ? n.xy : octWrap(n.xy);
 }
 
-// Flat albedos chosen to read as bark vs foliage under the deferred lighting.
-const vec3 kBarkAlbedo = vec3(0.20, 0.12, 0.06);  // brown trunk/branch
-const vec3 kLeafAlbedo = vec3(0.16, 0.42, 0.12);  // green canopy
-uniform int u_plantMaterialId = 3; // Grass id: shaded as soft vegetation by lighting
-// EMISSIVE MARKERS: when this pass draws the gameplay BEACON octahedra (creatures /
-// foragers / food / nest / crystals), the C++ sets u_markerEmissive>0 so each marker
-// glows in its own (species-tinted) albedo even with no sky/cave light. Stored in the
-// otherwise-unused gNormalMaterial.b channel; the lighting pass reads it and adds an
-// additive glow scaled DOWN by daylight. Default 0.0 -> .b stays 0.0 -> pixel-identical
-// to the pre-change G-buffer for any non-marker use of this shader.
+// Render-only IDs for the timelapse material masks (tools/frame_defects.py).
+// Keep the existing marker material and glow on zero-UV beacon geometry.
+const int kLeafMaterial = 201;
+const int kBarkMaterial = 202;
+uniform int u_plantMaterialId = 3;
 uniform float u_markerEmissive = 0.0;
+
+float leafSurface(vec2 uv)
+{
+    // Taper from the attachment through a broad shoulder to a pointed tip.
+    float x = abs(2.0 * uv.x - 1.0);
+    float y = uv.y;
+    float outline = 4.0 * y * (1.0 - y) * (1.12 - 0.30 * y);
+    float alpha = outline - x;
+    if (alpha < 0.0)
+        discard;
+
+    float midrib = 1.0 - smoothstep(0.012, 0.050, x);
+    float veins = abs(fract(7.0 * y - 1.8 * x) - 0.5);
+    float ribs = 1.0 - smoothstep(0.01, 0.09, veins);
+    return 0.85 + 0.22 * y - 0.07 * x + 0.18 * midrib + 0.09 * ribs;
+}
+
+float barkSurface(vec2 uv)
+{
+    // Periodic angular coordinates meet at the ring seam. Meandering
+    // grooves split into finer ridges, fading away below pixel scale.
+    float angle = uv.x * 6.2831853;
+    float grain = angle * 13.0 + sin(3.0 * angle + 9.0 * uv.y)
+                + 0.4 * sin(7.0 * angle - 18.0 * uv.y);
+    float detail = 1.0 - smoothstep(0.6, 3.0, fwidth(grain));
+    float groove = smoothstep(0.45, 0.98, sin(grain));
+    float ridges = sin(grain * 3.0 + sin(uv.y * 38.0));
+    return 0.91 + 0.09 * uv.y + detail * (0.12 - 0.37 * groove + 0.09 * ridges);
+}
 
 void main()
 {
-    gAuthoredSurface = vec4(0.0);
-    // The CPU bake (PlantProcgenPass) OVERWRITES UV.x with a clean per-vertex
-    // class flag: 0.0 for woody branch-ring verts, 1.0 for leaf-card verts. So a
-    // simple threshold cleanly separates the brown trunk from the green canopy.
-    bool isLeaf = fs_in.UV.x >= 0.5;
-    // Per-vertex genetic + seasonal albedo from the bake; fall back to the flat constants
-    // if a vertex carries no color (length ~0).
-    vec3 albedo = dot(fs_in.Color, fs_in.Color) > 1e-6 ? fs_in.Color
-                                                       : (isLeaf ? kLeafAlbedo : kBarkAlbedo);
-    float roughness = isLeaf ? 0.85 : 0.70;
+    bool leaf = fs_in.UV.x > 0.5;
+    bool bark = fs_in.UV.x < -0.5;
+    vec2 uv = vec2(abs(fs_in.UV.x) - 1.0, fs_in.UV.y);
+    vec3 albedo = fs_in.Color;
+    float roughness = 0.70;
+    int material = u_plantMaterialId;
+    float emissive = 0.0;
+    vec3 normal = normalize(fs_in.Normal);
+    if (leaf) {
+        albedo *= leafSurface(uv);
+        roughness = 0.85;
+        material = kLeafMaterial;
+        if (!gl_FrontFacing)
+            normal = -normal;
+    } else if (bark) {
+        albedo *= barkSurface(uv);
+        roughness = 0.90;
+        material = kBarkMaterial;
+    } else {
+        emissive = clamp(u_markerEmissive, 0.0, 1.0);
+    }
 
+    gAuthoredSurface = vec4(0.0);
     gPosition = fs_in.FragPos;
-    vec2 encoded_normal = encode_octahedral(normalize(fs_in.Normal));
-    float material_id_normalized = float(u_plantMaterialId) / 255.0;
-    // Pack the emissive strength into the (previously 0.0) .b channel; the lighting
-    // pass multiplies the marker's albedo by this to make it a glowing beacon.
-    gNormalMaterial = vec4(encoded_normal * 0.5 + 0.5, clamp(u_markerEmissive, 0.0, 1.0), material_id_normalized);
+    gNormalMaterial = vec4(encode_octahedral(normal) * 0.5 + 0.5, emissive, float(material) / 255.0);
     gAlbedoRoughness = vec4(albedo, roughness);
     gMetallicAO = vec2(0.0, 1.0);
 #ifdef LUMIN_DIAG_IDS
