@@ -13,9 +13,10 @@
     "comp": ["froxel_inject.comp", "froxel_integrate.comp", "grass_compact_prefix.comp", "grass_scatter.comp", "hiz_pyramid.comp", "luminance_reduce.comp"],
     "geom": ["magical_particles.geom"]
   },
-  "includes": ["config_constants.gen.glsl", "far_world_position.glsl"],
+  "includes": ["config_constants.gen.glsl", "far_world_position.glsl", "surface_weather.glsl"],
   "include_edges": {
     "debug_view.frag": ["far_world_position.glsl"],
+    "g_buffer.frag": ["surface_weather.glsl"],
     "lighting_pass.frag": ["config_constants.gen.glsl", "far_world_position.glsl"],
     "scent_decal.frag": ["far_world_position.glsl"],
     "ssao.frag": ["far_world_position.glsl"],

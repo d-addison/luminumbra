@@ -7,6 +7,7 @@
 #include "luminumbra_client/rendering/ExposureModel.h"
 #include "luminumbra_client/rendering/SunLightModel.h"
 #include "luminumbra_client/rendering/TimeOfDayModel.h"
+#include "luminumbra_common/systems/SurfaceWeather.h"
 
 #include <algorithm>
 #include <array>
@@ -19,6 +20,7 @@
 #include <fstream>
 #include <ios>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -163,7 +165,11 @@ protected:
         return shader;
     }
     static GLuint Compile(GLenum stage, const std::string& filename) {
-        return CompileSource(stage, Source("res/shaders/" + filename), filename);
+        auto source = Source("res/shaders/" + filename);
+        constexpr std::string_view include = "#include \"surface_weather.glsl\"";
+        if (const auto offset = source.find(include); offset != std::string::npos)
+            source.replace(offset, include.size(), Source("res/shaders/surface_weather.glsl"));
+        return CompileSource(stage, source, filename);
     }
     static GLuint Link(GLuint vertex, GLuint fragment = 0) {
         const GLuint linkedProgram = glCreateProgram();
@@ -786,6 +792,33 @@ TEST_F(ShaderScene, TerrainMaterialTransition) {
     ASSERT_EQ(glGetError(), GL_NO_ERROR);
     ASSERT_FALSE(HasFailure());
     Save("terrain-blend", pixels);
+    // Use the production terrain blend with the same dry reflectance on
+    // adjacent faces. Only the orientation and water history change.
+    glActiveTexture(GL_TEXTURE0);
+    for (std::size_t id = 1; id <= 5; ++id) {
+        lut[4 * id + 1] = .8f;
+        lut[4 * id + 2] = 1;
+    }
+    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 256, 4, GL_RGBA, GL_FLOAT, lut.data());
+    const auto roughness = [&](float y, float z, float water) {
+        glVertexAttrib3f(1, 0, y, z);
+        glUniform4f(glGetUniformLocation(program, "u_surfaceHistory"), water, water, 0, 0);
+        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+        std::array<float, 4> result{};
+        glReadPixels(64, 64, 1, 1, GL_RGBA, GL_FLOAT, result.data());
+        return result[3];
+    };
+    const float pool = roughness(1, 0, 1);
+    const float steep = roughness(.6f, .8f, 1);
+    RecordProperty("flat_roughness", std::to_string(pool));
+    RecordProperty("steep_roughness", std::to_string(steep));
+    EXPECT_GE(pool, .05f);
+    EXPECT_LE(pool, .12f);
+    EXPECT_GT(steep, .5f);
+    EXPECT_LT(steep, .8f);
+    EXPECT_GT(roughness(1, 0, .4f), .5f);
+    EXPECT_FLOAT_EQ(roughness(1, 0, 0), .8f);
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
     ASSERT_FALSE(HasFatalFailure());
 
     // Across the pond bank, Soil gives way to Grass along X. World Y spans
@@ -1029,6 +1062,34 @@ void ShaderScene::ShrubLeafReflectanceCutoutAndScaledNormals() {
     ASSERT_FALSE(HasFailure());
     Save("shrub-leaf", albedo);
     Save("shrub-normal", normals);
+
+    // Reuse the instanced UV path. With only pore water remaining, an
+    // opted-in black mask seals the tile. Unused alpha must have no effect.
+    glViewport(0, 0, Size, Size);
+    glReadBuffer(GL_COLOR_ATTACHMENT2);
+    glVertexAttrib3f(1, 0, 1, 0);
+    glUniform1i(Uniform("u_leafSurface"), 0);
+    glUniform1i(Uniform("u_alphaTest"), 0);
+    glUniform1i(Uniform("u_skinnedAlbedoLayer"), 0);
+    glUniform4f(Uniform("u_surfaceResponse"), 1, .4f, -.2f, .004f);
+    glActiveTexture(GL_TEXTURE1);
+    const auto masked = [&](float mask, bool enabled) {
+        const std::array<float, 4> texel{1, .75f, 0, mask};
+        glTexSubImage3D(GL_TEXTURE_2D_ARRAY, 0, 0, 0, 0, 1, 1, 1, GL_RGBA, GL_FLOAT, texel.data());
+        glUniform1i(Uniform("u_retentionMask"), enabled ? 1 : 0);
+        glDrawArraysInstanced(GL_TRIANGLE_STRIP, 0, 4, 1);
+        std::array<float, 4> result{};
+        glReadPixels(64, 64, 1, 1, GL_RGBA, GL_FLOAT, result.data());
+        return result;
+    };
+    const auto dry = masked(0, false);
+    glUniform4f(Uniform("u_surfaceHistory"), 0, 1, 0, 0);
+    const auto porous = masked(1, true);
+    EXPECT_EQ(masked(0, true), dry);
+    EXPECT_EQ(masked(0, false), porous);
+    EXPECT_GT(dry[0] - porous[0], .25f);
+    EXPECT_GT(dry[3] - porous[3], .1f);
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
 }
 
 TEST_F(ShaderScene, NightSkyHorizonAndRadialStars) {
