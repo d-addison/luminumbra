@@ -45,6 +45,10 @@ inline Framing GroveFraming(const glm::vec3& spawn) {
     return {spawn + glm::vec3(0.0f, 7.0f, 20.0f), spawn + glm::vec3(0.0f, 2.125f, 0.0f)};
 }
 
+inline Framing PlantFraming(const glm::vec3& spawn) {
+    return {spawn + glm::vec3(0, 4, 22), spawn + glm::vec3(0, 3, 10)};
+}
+
 // A low camera near the horizon looking far toward the sunset side (the sun
 // sets toward -x), aimed a few degrees below the horizon so ground, sky and sun
 // path share the frame.

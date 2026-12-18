@@ -265,11 +265,12 @@ class SystemConfigIdentityTest(unittest.TestCase):
                 self.assertEqual(canonical_bytes(document),
                                  old[:297] + struct.pack("<I", current) + old[301:])
         # Revisions 18 and 19 were regional-only; plant persistence is 20 (18 when off);
-        # prop container hash binding is 22 (regional only).
+        # creature tiers are 21 and prop container hash binding is 22 (regional only).
         self.assertEqual(identity(SHIPPED, authority_rules_revision=18), "c77b015c7d1db61a")
         self.assertEqual(identity(SHIPPED, authority_rules_revision=19), "817f21186553d7c7")
         self.assertNotEqual(identity(SHIPPED), "817f21186553d7c7")
         self.assertNotEqual(identity(SHIPPED), "85ad75eb0241b724")
+        self.assertNotEqual(identity(SHIPPED), "150e44861315f399")
         self.assertNotEqual(identity(SHIPPED), identity(SHIPPED, authority_rules_revision=5))
         self.assertNotEqual(identity(SHIPPED), identity(SHIPPED, authority_rules_revision=6))
         self.assertNotEqual(identity(SHIPPED), identity(SHIPPED, authority_rules_revision=7))
@@ -324,6 +325,7 @@ class SystemConfigIdentityTest(unittest.TestCase):
         self.assertEqual(identity(SHIPPED, authority_rules_revision=17), "76ed4b4f10779f45")
         self.assertEqual(identity(SHIPPED, authority_rules_revision=18), "c77b015c7d1db61a")
         self.assertEqual(identity(SHIPPED, authority_rules_revision=20), "85ad75eb0241b724")
+        self.assertEqual(identity(SHIPPED, authority_rules_revision=21), "150e44861315f399")
         self.assertEqual(identity(SHIPPED), "20d5aab174fec48e")
         disabled = {"sim": {"active_regions": {"enabled": False}}}
         self.assertEqual(len(canonical_bytes(disabled)), 339)

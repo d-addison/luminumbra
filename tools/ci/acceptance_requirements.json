@@ -5337,8 +5337,8 @@
     {
       "id": "ar.continuation.004",
       "source": "docs/active-regions.md#regional-continuation-compatibility",
-      "quote": "Revision 20 requires an authority marker in save metadata and manifests and retains existing hash bindings, payloads, replay, checkpoint, Hello and configuration layouts.",
-      "text": "Revision 20 requires an authority marker in save metadata and manifests and retains existing hash bindings, payloads, replay, checkpoint, Hello and configuration layouts."
+      "quote": "Revision 22 requires an authority marker in save metadata and manifests and retains existing hash bindings, payloads, replay, checkpoint, Hello and configuration layouts.",
+      "text": "Revision 22 requires an authority marker in save metadata and manifests and retains existing hash bindings, payloads, replay, checkpoint, Hello and configuration layouts."
     },
     {
       "id": "ar.history.100",

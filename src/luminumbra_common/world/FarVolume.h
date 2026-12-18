@@ -181,7 +181,7 @@ bool CompileFarVolumeCharged(const FarVolumeCoverageIntent& intent,
                              FarVolumeCompilation& output,
                              FarVolumeFacadeFailure* failure = nullptr);
 
-// Dormant explicit-span compilation; only tests call these paths. The request
+// Explicit-span compilation for callers such as FarPristinePages. The request
 // must have a valid key and brick-aligned nonempty span with its complete normal
 // halo in the exact-coordinate domain; identity must equal authority.field_identity.
 // FarVolumePagePlan supplies such requests. No discovery or span extension is

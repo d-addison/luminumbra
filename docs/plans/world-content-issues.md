@@ -23,15 +23,15 @@ the real first-match atlas without installing assets.
 
 **Suggested milestone** v0.3.3
 
-After 1, compare repository Blender 5.2.4 LTS with the producer's 5.2.5 LTS
-using identical inputs. The producer exports and validates snapshots. Lum
-checks compiled readback and captures reference performance. Keep the
-existing pin until a separate compatibility decision.
+After 1, qualify the producer's Blender 5.2.5 LTS exports, which is also the
+repository pin. Blender 5.2.4 is not qualified. The producer exports and
+validates snapshots. Lum checks compiled readback and captures reference
+performance.
 
 **Acceptance criteria**
 
-- [ ] Two exports per profile of a prop, plant and rig reproduce within profile. Compare axes, units, sockets, material and sound IDs, LODs, skin and clips across profiles.
-- [ ] An incorrect exporter receipt and displaced socket fail. Record build identities, corrected readback and the agreed supported profiles.
+- [ ] Two exports of a prop, plant and rig on Blender 5.2.5 reproduce. Compare axes, units, sockets, material and sound IDs, LODs, skin and clips on Lum importer readback.
+- [ ] An incorrect exporter receipt and displaced socket fail. Record build identities, corrected readback and the qualified profile.
 - [ ] Pin machine, renderer, settings, routes, camera, seeds and capture recipe for forest, coast, falls and cave. Include oblique foliage overdraw and source-frame GPU timings.
 
 ## 3. Admit part acoustics and bound spatial audio (#2247)

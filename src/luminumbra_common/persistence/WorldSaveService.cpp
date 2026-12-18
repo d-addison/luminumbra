@@ -10496,6 +10496,26 @@ std::string LoadSavedCreatureRoster(const SavedInputFile& input,
     }
     return {};
 }
+
+// Loads the saved creature roster, then checks container identities against it.
+// A null container input means the world keeps no regional containers.
+std::string LoadSavedRosterAndContainers(const SavedInputFile& creature_input,
+                                         const SavedInputFile* container_input,
+                                         const world::ActiveRegionLedger& ledger,
+                                         const world::GroundObjectStore& ground,
+                                         const Ecs::EntityRegistrySnapshot& plants,
+                                         const std::stop_token& stop,
+                                         luminumbra::ai::CreatureSnapshot& roster) {
+    if (!creature_input.missing()) {
+        std::string error =
+            LoadSavedCreatureRoster(creature_input, ledger, ground, plants, stop, roster);
+        if (!error.empty())
+            return error;
+    }
+    if (container_input == nullptr)
+        return {};
+    return LoadSavedContainerIdentities(*container_input, ledger, ground, plants, roster, stop);
+}
 } // namespace
 
 namespace {
@@ -10896,18 +10916,16 @@ bool WorldSaveService::load_world_impl(WorldStreamingState& state,
                 if (!luminumbra::foliage::ValidatePlantEntitySnapshot(
                         plants, ledger, ground, plant_error))
                     return reject(plant_error);
-                if (!creature_input.missing()) {
-                    const auto creature_error = LoadSavedCreatureRoster(
-                        creature_input, ledger, ground, plants, stop, roster);
-                    if (!creature_error.empty())
-                        return reject(creature_error);
-                }
-                if (regional_containers) {
-                    const std::string container_error = LoadSavedContainerIdentities(
-                        container_input, ledger, ground, plants, roster, stop);
-                    if (!container_error.empty())
-                        return reject(container_error);
-                }
+                const std::string identity_error =
+                    LoadSavedRosterAndContainers(creature_input,
+                                                 regional_containers ? &container_input : nullptr,
+                                                 ledger,
+                                                 ground,
+                                                 plants,
+                                                 stop,
+                                                 roster);
+                if (!identity_error.empty())
+                    return reject(identity_error);
             }
         }
         if (stop.stop_requested())

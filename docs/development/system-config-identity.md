@@ -211,13 +211,17 @@ allocator, and saves require the indexed plant envelope even after extinction. E
 and replays using revision 19 (`817f21186553d7c7`) and disabled ones using revision 17
 (`55226f4e073e8f0c`) fail admission before advancement.
 
-`kAuthorityRulesRevision` 21 is reserved.
+`kAuthorityRulesRevision` 21 covers creature tier selection, coarse steps and controller
+continuation in active regions. The full set ships together. Enabled peers and replays using
+revision 20 (`85ad75eb0241b724`) fail admission before advancement. Disabled sessions retain
+revision 18, but the save marker is shared, so saves from revision 20 and earlier require a
+new world in both region modes.
 
 `kAuthorityRulesRevision` 22 (`kNonRegionalAuthorityRulesRevision` stays 18) adds prop
 container state hashing and replication. Container state binds into the composite world hash
 through the authority contributor suffix. A world with no containers keeps its previous hash
 bytes, so the bump only separates peers that disagree about container rules. Enabled sessions
-reject revision-20 peers and recordings (`85ad75eb0241b724`). Disabled sessions retain
+reject revision-21 peers and recordings (`150e44861315f399`). Disabled sessions retain
 revision 18 (`da1805258fa4487b`), because no placement system creates containers in a
 nonregional session yet.
 
@@ -226,7 +230,7 @@ Current enabled configurations retain the regional cadence suffix and identify a
 Replay boot capture uses the same effective revision selector. Earlier enabled
 identities, including revision-9 cadence identity `c1cfd4e42aa58f8d`, and off
 revision-8 identity `bafe22eabc5fc385` refuse peer and replay admission before
-advancement. Historical replay parsing remains available for inspection. Save admission requires the revision-20 plant envelope even after extinction.
+advancement. Historical replay parsing remains available for inspection. Save admission requires the plant envelope even after extinction.
 Older regional saves without a creature binding validate the roster against the resolved policy
 before adoption. Bound ledgers also require matching content on reload. Save
 metadata and region manifests require [authority rules revision 22](@ref simulation-authority-compatibility).
@@ -544,7 +548,7 @@ water fields reports `water/cursor`. Unknown shapes report `water`.
 - Opt-in owner continuation persists `stream_tick` for moving anchors. The heavy
   continuation comparison checks this field separately. Ordinary world and
   checkpoint hashes have no independent contribution from that counter.
-  Revision 20 keeps both the owner comparison and empty-ledger conventions intact.
+  Revision 22 keeps both the owner comparison and empty-ledger conventions intact.
 - The [isolated biped save](@ref player-controller-save) calls
   `ComputeBodyIdentity` with the effective simulation values. The encoder
   appends the domain `body-controller:`, precision-tagged controller version,
