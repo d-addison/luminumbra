@@ -120,52 +120,24 @@
       "source": "Luminumbra first-party runtime data"
     },
     {
-      "bytes": 6983,
+      "bytes": 6529,
       "license": "MIT",
       "path": "data/common/foliage/scatter_set.json",
-      "sha256": "1e758e227d7a5d6f0a2ffa087d14132f490df9b6540aaab83255d4cabe28f5f1",
+      "sha256": "d4234e073987ea4fd5755309a2511cdd9c24e75c4646da4b6b668ba7b2fb8721",
       "source": "Luminumbra first-party runtime data"
     },
     {
-      "bytes": 387,
+      "bytes": 210,
       "license": "MIT",
-      "path": "data/common/foliage/species/frostberry.json",
-      "sha256": "80095b612ee1b0f9d90b68839291ca98c6698b3624a0bfa1a500c56a591d50ac",
+      "path": "data/common/foliage/species/annual.json",
+      "sha256": "05df496592ae07dac18b33bb4b1fe60ceb6be2543ba70a67fc21181e609aae03",
       "source": "Luminumbra first-party runtime data"
     },
     {
-      "bytes": 382,
+      "bytes": 212,
       "license": "MIT",
-      "path": "data/common/foliage/species/maize.json",
-      "sha256": "b2e9dc25f06edef7518f79f062c89df8cdbc671210c302fb9f60e230ed08ade0",
-      "source": "Luminumbra first-party runtime data"
-    },
-    {
-      "bytes": 387,
-      "license": "MIT",
-      "path": "data/common/foliage/species/moonpetal.json",
-      "sha256": "eb1d873a2396b5f70619f1b89f273b699813f2c7d2ba724a6b169e1738bc196f",
-      "source": "Luminumbra first-party runtime data"
-    },
-    {
-      "bytes": 383,
-      "license": "MIT",
-      "path": "data/common/foliage/species/oak.json",
-      "sha256": "308bfb604bdfb653fcc57be8191ee1e4d2336a28dc87c023b20b5a0fda59125d",
-      "source": "Luminumbra first-party runtime data"
-    },
-    {
-      "bytes": 385,
-      "license": "MIT",
-      "path": "data/common/foliage/species/sungourd.json",
-      "sha256": "9f35db584231a12bf6e33b46cfef93476ee23e45fb75a1cb62b11c085a4b661b",
-      "source": "Luminumbra first-party runtime data"
-    },
-    {
-      "bytes": 381,
-      "license": "MIT",
-      "path": "data/common/foliage/species/wheat.json",
-      "sha256": "66ab38676f4e436daa37425354915a28a7928228630586dd95168eb7d5ad5e92",
+      "path": "data/common/foliage/species/perennial.json",
+      "sha256": "561d86043a6292e51dc639b2b54082637482f8abaae40d2f70fb77f322e14763",
       "source": "Luminumbra first-party runtime data"
     },
     {

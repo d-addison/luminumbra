@@ -266,6 +266,59 @@ TEST(WaterMesh, CascadeDrainsBanksAndGradesTheOutletOnBothSidesOfAChunkEdge) {
     }
 }
 
+TEST(WaterMesh, TwoMetrePondRoundsStairsWithoutOpeningSharedEdges) {
+    SHIELD_WorldSystem world(nullptr, nullptr, Luminumbra::Test::SyntheticTerrainParams(), 424242);
+    WaterSystem water(nullptr, &world);
+    Chunk pond(IVec3(0));
+    pond.current_water_resolution.store(8);
+    pond.has_water_sim.store(true);
+    pond.water_depth_mm.assign(64, 0);
+    pond.water_level_data.assign(64, 6.f);
+    const auto wet = [](int x, int z) {
+        return std::abs(x - 3) + std::abs(z - 3) <= 2;
+    };
+    for (int z = 0; z < 8; ++z) {
+        for (int x = 0; x < 8; ++x) {
+            if (wet(x, z))
+                pond.water_depth_mm[static_cast<std::size_t>(z * 8 + x)] = 600;
+        }
+    }
+    World::MarchingCubes::GenerateWaterMesh(water, world, pond);
+    ASSERT_EQ(pond.water_mesh_vertices.size(), 13u * 4);
+    ASSERT_EQ(pond.water_mesh_indices.size(), 13u * 6);
+    // Count only exposed edges, never the diagonal inside a quad.
+    constexpr std::array<int, 4> dx{-1, 0, 1, 0}, dz{0, 1, 0, -1};
+    std::array<Vec3, 81> corners{};
+    std::array<bool, 81> seen{};
+    std::size_t base = 0;
+    int slanted = 0;
+    for (int z = 0; z < 8; ++z) {
+        for (int x = 0; x < 8; ++x) {
+            if (!wet(x, z))
+                continue;
+            for (std::size_t i = 0; i < 4; ++i) {
+                const auto& a = pond.water_mesh_vertices[base + i].position;
+                const auto& b = pond.water_mesh_vertices[base + (i + 1) % 4].position;
+                const auto& c = pond.water_mesh_vertices[base + (i + 2) % 4].position;
+                EXPECT_GT(glm::cross(b - a, c - b).y, .1f);
+                const auto k = static_cast<std::size_t>(9 * z + x) + (i == 1 || i == 2 ? 9u : 0u) +
+                               (i >= 2 ? 1u : 0u);
+                if (seen[k]) {
+                    EXPECT_EQ(a, corners[k]);
+                }
+                corners[k] = a;
+                seen[k] = true;
+                if (!wet(x + dx[i], z + dz[i]) &&
+                    std::min(std::abs(a.x - b.x), std::abs(a.z - b.z)) > .25f)
+                    ++slanted;
+            }
+            base += 4;
+        }
+    }
+    RecordProperty("slanted_edges", slanted);
+    EXPECT_GE(slanted, 16) << "at most the four tips of this diamond may be axis aligned";
+}
+
 TEST(WaterMesh, DryBedsCannotPullStandingWaterOntoBanksOrIntoExcavations) {
     const auto params = Luminumbra::Test::SyntheticTerrainParams();
     SHIELD_WorldSystem world(nullptr, nullptr, params, 424242);

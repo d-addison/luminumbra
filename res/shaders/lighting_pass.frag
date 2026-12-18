@@ -527,7 +527,11 @@ float computeSkyVisibility(vec3 viewPosFrag, vec3 viewNrm) {
         // pixel. If the stored surface is in FRONT of the ray sample (closer to
         // the eye) within the thickness band, a ceiling/overhang occludes this
         // upward sample.
-        float depthGap = length(p) - length(sampPos);
+        // A step smaller than a projected texel can read the receiver again.
+        // Its radial gap grows above the horizon even though the ray is open.
+        // Both positions use the same nearest G-buffer sample and decoder, so
+        // use exact equality and keep neighbouring thin occluders eligible.
+        float depthGap = sampPos == viewPosFrag ? 0.0 : length(p) - length(sampPos);
         bool crossing = previousValid && previousDepthGap <= 0.05 && depthGap > 0.05;
         // An empty coarse tap supplies an open endpoint, but only overhead
         // geometry may start recovery. Save the endpoint before advancing it.
@@ -576,7 +580,9 @@ float computeSkyVisibility(vec3 viewPosFrag, vec3 viewNrm) {
                     }
                     break;
                 }
-                float refinedGap = length(refinedPoint) - length(refinedPosition);
+                // Bisection at a foreground edge can also return to the receiver.
+                float refinedGap = refinedPosition == viewPosFrag
+                    ? 0.0 : length(refinedPoint) - length(refinedPosition);
                 // Below-origin foreground cannot replace an overhead recovery
                 // endpoint, including when viewing elevated geometry from below.
                 if (emptyCrossing && refinedGap > 0.05 &&
