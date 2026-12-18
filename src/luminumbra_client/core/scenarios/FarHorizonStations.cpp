@@ -85,7 +85,7 @@ BuildFarLodHorizonStations(std::istream* manifest, std::string_view preset, std:
     }
     const auto document = ReadManifest(*manifest);
     if (document.size() != 4 || document.at("schema") != "luminumbra.farlod_stations.v1" ||
-        preset.empty() || document.at("world_preset") != preset || seed > 2147483615 ||
+        preset.empty() || document.at("world_preset") != json(preset) || seed > 2147483615 ||
         !document.at("seed").is_number_unsigned() || document.at("seed") != seed) {
         throw std::runtime_error("Station manifest schema or world mismatch");
     }
