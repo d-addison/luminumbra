@@ -55,11 +55,11 @@ controls whether saved meshes can be reused.
 In v0.3.3, idle scheduling history depends on simulation ownership independently
 of which chunks the renderer has streamed. Fixed-tick regional water and this
 eviction policy follow `sim.active_regions` in production. Saves in both region modes use
-`SimulationIdentityValues::kAuthorityRulesRevision`. Peers and replays use revision 21 with
-active regions and `kNonRegionalAuthorityRulesRevision` 18 otherwise.
+`SimulationIdentityValues::kAuthorityRulesRevision`. Peers and replays use revision 22 with
+active regions and `kNonRegionalAuthorityRulesRevision` 19 otherwise.
 
 Every present metadata file and region manifest must carry
-`authorityRulesRevision` 21. Missing and older markers require a new world.
+`authorityRulesRevision` 22. Missing and older markers require a new world.
 Malformed and future values also fail admission before chunk decoding or
 replacement. No migration is available. The snapshot index, LMR1 payloads,
 water debt and scheduler cursor encodings stay unchanged.
@@ -155,7 +155,7 @@ atomic replacement primitive as region containers. Its ARL1
 byte layout, allocation limits, checksum, absent/corrupt/future refusal rules,
 activation inputs, scheduler ordering, ecology projection and replay companion
 are specified in [Active-region ledger and scheduler](active-regions.md).
-Under [authority rules revision 21](@ref simulation-authority-compatibility),
+Under [authority rules revision 22](@ref simulation-authority-compatibility),
 the default scheduler retains edited regions through streaming eviction and
 runs regional water once per simulation tick. Profiling is deferred to
 v0.8.0 (issue #610).
