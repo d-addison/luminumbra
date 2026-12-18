@@ -737,8 +737,8 @@ TEST_F(WorldOpenRefusal, OlderAuthorityRevisionRefusedBeforeAnyChunkReadOrReplac
     const auto original = DiskBytes(save);
     for (const auto& path : {metadata, manifest}) {
         const auto bytes = Read(path);
-        for (const auto& revision :
-             nlohmann::json::array({nullptr, 17, 18, 19, 19.0, 20, 20.0, 21, 21.0, -1, true, "22", 23})) {
+        for (const auto& revision : nlohmann::json::array(
+                 {nullptr, 17, 18, 19, 19.0, 20, 20.0, 21, 21.0, -1, true, "22", 23})) {
             SCOPED_TRACE(path.filename().string() + " " + revision.dump());
             auto document = nlohmann::json::parse(bytes);
             if (revision.is_null())
