@@ -1,5 +1,7 @@
 // Pure rendering override policy: no client library or GL context required.
+#include "luminumbra_client/rendering/ExposureModel.h"
 #include "luminumbra_client/rendering/RenderingDefaults.h"
+#include "luminumbra_client/rendering/TimeOfDayModel.h"
 
 #include <gtest/gtest.h>
 
@@ -28,6 +30,75 @@
 // Hex floats are retained because the old %f accepted them (C99 syntax).
 
 using Luminumbra::Rendering::ParseCommaSeparatedPrefix;
+
+TEST(SkyAmbient, DaylightBoundsBlueAndPreservesRec709Luminance) {
+    namespace R = Luminumbra::Rendering;
+    // Unit-sun hemisphere integrals from the three SkyAtmosphereLut compute
+    // kernels. Include the twilight crossover and the high ecology sun at TOD .05.
+    struct Sample {
+        float elevationDegrees;
+        glm::vec3 irradiance;
+    };
+    constexpr auto samples = std::to_array<Sample>({
+        {0, {.0106544f, .0122355f, .0112909f}},
+        {3, {.0168889f, .0253179f, .0278739f}},
+        {6, {.0197083f, .0338895f, .0458795f}},
+        {9, {.0212026f, .0389687f, .0603898f}},
+        {12, {.0221256f, .0421856f, .0711094f}},
+        {18, {.0232309f, .0460685f, .0856713f}},
+        {30, {.0242943f, .0498427f, .1012702f}},
+        {45, {.0249420f, .0521505f, .1111169f}},
+        {54.686f, {.0252070f, .0530892f, .1150414f}},
+        {75, {.0255379f, .0542580f, .1197828f}},
+        {90, {.0256068f, .0544867f, .1205993f}},
+    });
+    const glm::vec3 weights(.2126f, .7152f, .0722f);
+    const auto night = R::NightAmbientColor(1, 0);
+    for (const auto& [degrees, irradiance] : samples) {
+        SCOPED_TRACE(degrees);
+        const float up = std::sin(glm::radians(degrees));
+        const float day = glm::smoothstep(-.1f, .15f, up);
+        // Neutral default, midwinter ecology capture and the coolest summer.
+        for (float wave : {0.f, -1.f, 1.f}) {
+            SCOPED_TRACE(wave);
+            for (bool ready : {true, false}) {
+                SCOPED_TRACE(ready);
+                const auto sky = ready ? std::optional{irradiance} : std::nullopt;
+                const auto atmosphere =
+                    R::ComputeSkyAmbient(sky, night, R::SeasonPaletteTint(wave), day, up);
+                const auto surface = R::SurfaceSkyAmbient(atmosphere, glm::radians(degrees));
+                EXPECT_GT(surface.r, 0);
+                EXPECT_LE(surface.b / surface.r, 1.500001f);
+                EXPECT_NEAR(glm::dot(surface, weights), glm::dot(atmosphere, weights), 1e-7f);
+                if (up >= .30f) {
+                    const auto raw =
+                        ready ? irradiance * 8.49f : glm::vec3(.1f, .15f, .2f) * glm::pi<float>();
+                    EXPECT_NEAR(glm::dot(surface, weights), glm::dot(raw, weights), 2e-7f);
+                    EXPECT_GT(surface.b, surface.r);
+                }
+                if (atmosphere.b <= 1.5f * atmosphere.r) {
+                    EXPECT_EQ(surface, atmosphere);
+                }
+            }
+        }
+    }
+}
+
+TEST(SkyAmbient, LunarAndTwilightFillStayUnchanged) {
+    namespace R = Luminumbra::Rendering;
+    for (float up : {-1.f, -.32f, -.15f, -.10f, -.05f, -.01f}) {
+        for (float phase : {R::kNewMoonFloor, 1.f}) {
+            const auto night = R::NightAmbientColor(phase, -up);
+            const float day = glm::smoothstep(-.1f, .15f, up);
+            const auto atmosphere =
+                R::ComputeSkyAmbient(glm::vec3(0), night, glm::vec3(1), day, up);
+            const auto expected =
+                glm::max(glm::mix(night, glm::vec3(0), day), R::TwilightAmbientFloor(up, night));
+            EXPECT_EQ(R::SurfaceSkyAmbient(atmosphere, std::asin(up)), expected);
+            EXPECT_EQ(atmosphere, expected);
+        }
+    }
+}
 
 TEST(RenderDefaults, ShippingPresentationAndExplicitOff) {
     using namespace Luminumbra::Rendering;

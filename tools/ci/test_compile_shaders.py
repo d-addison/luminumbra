@@ -1190,7 +1190,7 @@ class ShaderManifestTests(unittest.TestCase):
 
     def test_manifest_define_order_matches_the_runtime(self):
         manifest = shaders.load_manifest()
-        targets = shaders.read_source(ROOT / "src/luminumbra_client/rendering/GBufferTargets.cpp")
+        targets = shaders.read_source(ROOT / "src/luminumbra_client/rendering/rhi/gl/DiagnosticTargets.cpp")
         self.assertRegex(targets, r'defines\{zero_ids \? "LUMIN_DIAG_ZERO_IDS 1" : "LUMIN_DIAG_IDS 1"\};\s*'
                                   r'if \(ladder\) \{\s*defines.emplace_back\("LUMINUMBRA_FAR_WORLD_LADDER 1"\);')
         self.assertEqual(manifest.variants["ids_ladder"].defines, (*manifest.variants["ids"].defines,

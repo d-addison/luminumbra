@@ -10,15 +10,149 @@ import re
 import subprocess
 import sys
 import tempfile
+import textwrap
 import unittest
 from unittest.mock import patch
 
 CI = Path(__file__).resolve().parent
 ROOT = CI.parents[1]
 sys.path.insert(0, str(CI))
+from check_workflow_trusted_checkout import load_yaml, workflow_files
 from image import manifest, runner
+from test_workflow_policy import external_fetches
 
+BUILDER = ("ci-image.yml", "build-image")
 DIGEST = "sha256:" + "a" * 64
+SHELL = "tools/ci/image/runner.py"
+FALLBACK = "env.CI_TOOLCHAIN_IMAGE == ''"
+CONSUMERS = {}
+
+
+def writes_packages(block):
+    permissions = block.get("permissions")
+    return permissions == "write-all" or isinstance(permissions, dict) and permissions.get("packages") == "write"
+
+
+def fallback_only(step):
+    condition = str(step.get("if", "")).removeprefix("${{").removesuffix("}}").strip()
+    # No top-level OR can bypass the fallback condition.
+    while re.search(r"\([^()]*\)", condition):
+        condition = re.sub(r"\([^()]*\)", "group", condition)
+    return condition == FALLBACK or condition.startswith(FALLBACK + " && ") and "||" not in condition
+
+
+def installs(step):
+    uses = step.get("uses", "")
+    script = step.get("run", "")
+    return (uses.endswith("/tools/ci/packages") or uses.startswith("actions/setup-python@")
+            or external_fetches("run: |\n" + textwrap.indent(script, "  "))
+            or re.search(r"apt_install\.sh|package_cache\.py\s+install|offline_deps\.py\s+snapshot|"
+                         r"\b(?:uv\s+sync|npm\s+(?:ci|install))\b", script.replace("\\\n", " ")))
+
+
+def problems(filename, source):
+    doc = load_yaml(source)
+    errors = []
+    if writes_packages(doc):
+        errors.append("workflow-wide packages: write")
+    for scope, block in [("workflow", doc.get("env", {})), *doc["jobs"].items()]:
+        # Include services, step images, env bindings and direct docker run/pull commands.
+        for ref in re.findall(r'ghcr\.io/[^\s\'"]+', str(block)):
+            if (filename, scope) == BUILDER and ref == "ghcr.io/${GITHUB_REPOSITORY,,}-ci":
+                continue  # Destination of the new image, before it has a digest.
+            if not re.fullmatch(r"ghcr\.io/[a-z0-9._/-]+@sha256:[0-9a-f]{64}", ref):
+                errors.append(f"{scope}: unpinned image {ref}")
+    for name, job in doc["jobs"].items():
+        container = job.get("container")
+        image = container.get("image") if isinstance(container, dict) else container
+        if container and not re.fullmatch(r"[^@\s]+@sha256:[0-9a-f]{64}", str(image)):
+            errors.append(f"{name}: container requires a digest")
+        if (filename, name) == BUILDER:
+            continue
+        if writes_packages(job):
+            errors.append(f"{name}: packages: write")
+        expected = name in CONSUMERS.get(filename, "").split()
+        default = job.get("defaults", {}).get("run", {}).get("shell", "")
+        steps = job.get("steps", [])
+        consumer = expected or container or SHELL in str(job) or "ghcr.io/" in str(job)
+        selected = False
+        wrapped = False
+        for step in steps:
+            command = step.get("run", "")
+            if command in (f"python3 -I -B {SHELL} select", f"python3 -I -B ci-tools/{SHELL} select"):
+                if step.get("shell") != "bash" or step.get("if") not in (None, "runner.os == 'Linux'"):
+                    errors.append(f"{name}: invalid image selection")
+                selected = True
+                continue
+            shell = step.get("shell", default)
+            if SHELL in step.get("shell", "") and "${{" in shell:
+                errors.append(f"{name}: select matrix shells in job defaults")
+            if command and SHELL in shell:
+                wrapped = True
+                if not selected:
+                    errors.append(f"{name}: shell precedes image selection")
+            # Release and comparison jobs fetch checkout history before selection.
+            fetch = (selected or container) and re.search(r"\bgit\b[^\n]*\bfetch\b", command)
+            if consumer and (installs(step) or fetch):
+                if container or not fallback_only(step):
+                    errors.append(f"{name}: network install in image: {step.get('name', command)}")
+            if (selected and command and SHELL not in shell and "tools/assets/acquire.py" not in command
+                    and step.get("name") != "Create source-only GitHub release"):
+                errors.append(f"{name}: step bypasses the image shell")
+        if expected and not (selected and wrapped):
+            errors.append(f"{name}: missing image selection or shell")
+    return errors
+
+
+class ImagePolicyTests(unittest.TestCase):
+    def test_workflows(self):
+        for path in workflow_files(ROOT):
+            with self.subTest(path=path.name):
+                self.assertEqual(problems(path.name, path.read_text(encoding="utf-8")), [])
+
+    def test_direct_container_cannot_use_the_host_fallback(self):
+        source = textwrap.dedent(f"""\
+            jobs:
+              trial:
+                runs-on: ubuntu-24.04
+                container: ghcr.io/example/engine-ci@{DIGEST}
+                steps:
+                  - run: cmake --version
+        """)
+        self.assertEqual(problems("trial.yml", source), [])
+        source += f"      - if: {FALLBACK}\n        run: sudo apt-get update\n"
+        self.assertIn("trial: network install in image", "\n".join(problems("trial.yml", source)))
+
+    def test_publisher_checks_before_credentials_or_push(self):
+        doc = load_yaml((ROOT / ".github/workflows" / BUILDER[0]).read_text(encoding="utf-8"))
+        self.assertEqual(set(doc["on"]), {"push", "schedule", "workflow_dispatch"})
+        self.assertEqual(doc["on"]["push"]["branches"], ["main", "devel"])
+        for path in ("tools/ci/image/**", "tools/ci/packages/apt/**", "tools/ci/packages/pip/**"):
+            self.assertIn(path, doc["on"]["push"]["paths"])
+        job = doc["jobs"][BUILDER[1]]
+        self.assertEqual(job["if"], "github.ref == 'refs/heads/main' || github.ref == 'refs/heads/devel'")
+        self.assertEqual(job["permissions"], {"contents": "read", "packages": "write"})
+        checkout, build, verify, publish = job["steps"]
+        self.assertIs(checkout["with"]["persist-credentials"], False)
+        self.assertIn("docker build ", build["run"])
+        self.assertIn("test_ci_image.py", build["run"])
+        self.assertIn("--network none", verify["run"])
+        self.assertIn("manifest.py check", verify["run"])
+        self.assertNotIn("if", verify)
+        self.assertNotIn("continue-on-error", verify)
+        self.assertNotIn("if", publish)
+        self.assertEqual(publish["env"], {"GITHUB_TOKEN": "${{ github.token }}"})
+        self.assertIn('docker push "$CANDIDATE"', publish["run"])
+
+    def test_source_action_never_populates_or_saves_from_image(self):
+        restore, seed, stage, save = load_yaml((CI / "sources/action.yml").read_text(encoding="utf-8"))["runs"]["steps"]
+        self.assertTrue(fallback_only(restore))
+        self.assertEqual(seed["if"], "env.CI_TOOLCHAIN_IMAGE != ''")
+        self.assertIn('runner.py" seed', seed["run"])
+        self.assertEqual(stage["env"]["HIT"],
+                         "${{ env.CI_TOOLCHAIN_IMAGE != '' && 'true' || steps.sources.outputs.cache-hit }}")
+        self.assertIn('if [[ "$HIT" != true ]]; then\n  "$RUNTIME" -I -B "$helper" snapshot', stage["run"])
+        self.assertIn(FALLBACK, save["if"])
 
 
 class ToolchainTests(unittest.TestCase):

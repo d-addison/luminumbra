@@ -8,6 +8,7 @@
 #include "../FoliageSurfaceSlots.h"
 #include "../RenderContext.h"
 #include "../rhi/Compute.h"
+#include "../rhi/FoliageDraw.h"
 #include "../rhi/Program.h"
 #include "app/FrameAttribution.h"
 #include "app/RenderMeasurement.h"
@@ -113,12 +114,13 @@ public:
     }
 
     // --- Pinned capacities. ---
-    static constexpr std::size_t kMaxInstances = 262144; // global scatter pool
+    static constexpr std::size_t kMaxInstances =
+        Rhi::FoliageBuffers::capacity; // global scatter pool
     // Instance stride: pos(12) + size(8) + color(4) + sway(8) + phase(2) + facing(2).
     static constexpr std::size_t kInstanceStride = 36;
     // Double-buffer the persistent mapping (CPU writes frame N+1 while the GPU
     // may still read frame N).
-    static constexpr std::size_t kRingFrames = 2;
+    static constexpr std::size_t kRingFrames = Rhi::FoliageBuffers::rings;
     // Per-chunk scatter cap (placement evaluates this many candidate slots per
     // chunk; density + slope/moisture decide which actually emit).
     //  (defect 2): raised 256 -> 2048 so daytime ground
@@ -138,17 +140,7 @@ public:
               // fade so the global cap still fits).
     static_assert(kMaxCandidatesPerChunk == FoliageGroundBuild::kCandidates);
 
-    // Packed 36-byte instance record (matches the GL vertex-attribute layout).
-#pragma pack(push, 1)
-    struct InstanceRecord {
-        float pos[3];     // world ground anchor
-        float size[2];    // half-width, height (world units)
-        uint8_t color[4]; // rgba8 (a = per-archetype sway flag scale 0..255)
-        float sway[2];    // per-instance raw wind input (world XZ)
-        uint16_t phase;   // f16 sway phase offset (radians)
-        uint16_t facing;  // f16 card yaw in the XZ plane (radians)
-    };
-#pragma pack(pop)
+    using InstanceRecord = Rhi::FoliageInstance;
     static_assert(sizeof(InstanceRecord) == kInstanceStride, "foliage instance must be 36 bytes");
 
     using ArchetypeData = CoverCard;
@@ -206,10 +198,10 @@ public:
         return m_shader;
     }
     u32 vao() const {
-        return m_vao;
+        return m_draw.vao();
     }
     u32 instance_buffer(std::size_t ring) const {
-        return m_instance_vbo[ring % kRingFrames];
+        return m_draw.instance_buffer(ring);
     }
     // Borrowed until the next palette load. Audio owns the playing voice.
     struct RustleSource {
@@ -484,7 +476,6 @@ private:
     bool m_attributed_signature_valid = false;
     Client::Attribution::FallbackReason m_last_fallback =
         Client::Attribution::FallbackReason::GpuDisabled;
-    void map_instances_for_frame();
     //  #4: GPU scatter rebuild (dispatch compute -> SSBO, read back into
     // m_instances for the gate/cache surface). Returns false if it could not run
     // (caller then falls back to the CPU loop).
@@ -531,34 +522,8 @@ private:
     std::unordered_map<std::uint64_t, GroundColumn> m_ground_meshes;
 
     std::unique_ptr<Shader> m_shader;
-    void cache_draw_uniforms();
-    std::uint64_t m_draw_shader_generation = 0;
-    struct DrawUniforms {
-        int view = -1;
-        int projection = -1;
-        int camera_pos = -1;
-        int time = -1;
-        int sway_amplitude = -1;
-        int sway_speed = -1;
-        int fade_start = -1;
-        int fade_end = -1;
-        int sun_direction = -1;
-        int sun_color = -1;
-        int sun_intensity = -1;
-        int ambient_color = -1;
-        int moon_dir = -1;
-        int moon_radiance = -1;
-        int moon_illumination = -1;
-        int exposure = -1;
-        int cloud_shadow_enabled = -1;
-        int cloud_scroll_offset = -1;
-        int cloud_coverage_amount = -1;
-        int cloud_biome_variation = -1;
-        int cloud_plane_height = -1;
-        int cloud_shadow_strength = -1;
-        int cloud_sun_dir = -1;
-    } m_draw_uniforms;
-    u32 m_vao = 0;
+    Rhi::FoliageBuffers m_draw;
+    RenderResourceRegistry m_external;
 
     // GPU scatter resources ( #4). m_gpu_scatter gates the whole path; when
     // false the CPU loop runs. m_gpu_active is true once a GPU build populated
@@ -569,7 +534,8 @@ private:
     void collect_input_hash();
     void poll_vertex_evidence();
     void destroy_qualification();
-    bool capture_vertices(const glm::mat4& view_projection);
+    bool select_feedback_range(const glm::mat4& view_projection);
+    void record_feedback(const glm::mat4& view_projection);
     void rebuild_frozen_inputs();
     FoliageQualificationEvidence m_qualification;
     std::vector<InstanceRecord> m_rebuild_reference;
@@ -579,8 +545,6 @@ private:
     glm::vec3 m_uploaded_camera{0.0f};
     std::array<float, 5> m_uploaded_hash_settings{};
     AsyncReadbackRing m_vertex_readback;
-    u32 m_vertex_feedback_buffer = 0;
-    u32 m_vertex_feedback_object = 0;
     std::uint32_t m_vertex_first_instance = 0;
     bool m_vertex_selection_ready = false;
     struct EvidenceQueries;
@@ -662,9 +626,6 @@ private:
     std::uint32_t m_build_phase = 0;
     float m_last_draw_shader_time = 0.0f;
     bool m_instances_from_gpu_readback = false;
-    std::array<u32, kRingFrames> m_instance_vbo{};
-    std::array<InstanceRecord*, kRingFrames> m_instance_ptr{};
-    std::size_t m_ring_cursor = 0;
 
     std::shared_ptr<const GroundCover> m_cover;
     RustleSource m_rustle;

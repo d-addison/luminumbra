@@ -572,6 +572,14 @@ class RegionalCadenceCaptureContract(unittest.TestCase):
                 self.validate(data)
 
     def test_refuses_exceeded_cell_caps(self):
+        for field, value, owner in (("water_granted_windows", 15, None),
+                                    ("water_granted_windows", 17, None),
+                                    ("water_border_windows", 1, None),
+                                    ("water_interior_windows", 1, 0)):
+            with self.subTest(field=field, value=value), self.assertRaisesRegex(
+                    ValueError, "water (visits|windows|service)"):
+                self.validate(self.mutate_diagnostic(field, value, owner))
+
         for field, value in (("water_total_cells_max", 4097), ("water_completed_cells", 8193)):
             with self.subTest(field=field), self.assertRaisesRegex(ValueError, "cap"):
                 self.validate(self.mutate_diagnostic(field, value))
@@ -596,6 +604,17 @@ class RegionalCadenceCaptureContract(unittest.TestCase):
         data["runs"][1]["sub_hashes"]["plants"] = "f" * 16
         with self.assertRaisesRegex(ValueError, "divergent"):
             self.validate(data)
+        for key in ("regions", "creatures", "items", "pages"):
+            data = artifact()
+            for run in data["runs"]:
+                run["sub_hashes"].update(regions=HASH, creatures="", items="", pages=HASH)
+            data["runs"][1]["sub_hashes"][key] = "f" * 16
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, "divergent"):
+                self.validate(data)
+            for run in data["runs"]:
+                del run["sub_hashes"][key]
+            with self.subTest(missing=key), self.assertRaisesRegex(ValueError, "truth hashes"):
+                self.validate(data)
         def change_second(value, number):
             if number == 2:
                 for mode in ("run", "replay"):
@@ -846,6 +865,7 @@ class RegionalCadenceCaptureContract(unittest.TestCase):
         self.assertEqual(native["water"], HASH + "|waterSimCursor:v1:" + HASH)
         for mode in ("run", "replay"):
             data["regional_cadence"][mode]["water_window_visits"] += 9
+            data["regional_cadence"][mode]["water_granted_windows"] += 1
         self.validate(data)  # Unobserved owners can also receive interior water work.
         for value in (True, -1, float("inf"), 10**400, {}, None):
             data = artifact()

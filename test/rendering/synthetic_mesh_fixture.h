@@ -4,6 +4,9 @@
 
 namespace luminumbra::test {
 
+// Write a two-joint LMS2 quad with a bind-pose centre four units from the origin.
+void WriteTwoBoneMesh(const std::filesystem::path& path);
+
 // Builds a temporary runtime-root overlay containing valid fallback tree
 // meshes and textures. Existing real assets are linked into the overlay and
 // are never replaced or modified.
