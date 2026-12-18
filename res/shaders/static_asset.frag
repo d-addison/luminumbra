@@ -73,7 +73,8 @@ void writeFinish(vec3 normal) {
         bits = quantize(reflectance, 63u) | (quantize(layer.x, 63u) << 6)
              | (quantize((layer.y - 1.2) / .6, 15u) << 12)
              | (quantize((layer.z - 100.0) / 700.0, 255u) << 16);
-    } else if (u_finishKind == 4) { // Sheen: RGB555, roughness, F0
+    } else if (u_finishKind == 4 || u_finishKind == 8) {
+        // RGB555 and a five-bit scalar (sheen/roughness or attenuation/transmission).
         bits = quantize(layer.r, 31u) | (quantize(layer.g, 31u) << 5)
              | (quantize(layer.b, 31u) << 10) | (quantize(layer.a, 31u) << 15)
              | (quantize(reflectance, 15u) << 20);
@@ -85,7 +86,10 @@ void writeFinish(vec3 normal) {
              | (quantize(axis.y, 255u) << 16);
     }
     gNormalMaterial.ba = vec2((bits >> 8) & 255u, bits >> 16) / 255.0;
-    gAuthoredSurface.a = float(u_finishKind * 256) + float(bits & 255u);
+    // Binary16 spacing doubles at 2048. Use even tags for subsurface so
+    // the low tint bit round-trips just like the existing layers.
+    uint stride = u_finishKind == 8 ? 2u : 1u;
+    gAuthoredSurface.a = float(u_finishKind * 256) + float((bits & 255u) * stride);
 }
 
 void main() {

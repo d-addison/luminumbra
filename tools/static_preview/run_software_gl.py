@@ -29,6 +29,8 @@ EXPECTED_CASES = frozenset({
         "ThinSheetTransfersDiffuseEnergyToBacklight",
         "PolishedConductorRetainsSharpReflection",
         "BrushedConductorHighlightFollowsUvRotation",
+        "MaskedHdrTileBloomsAcrossTheUnlitEdge",
+        "SubsurfaceSphereWrapsTheTerminatorAndTransmitsTintedBacklight",
         "OrthographicSpecularUsesParallelRaysAndPerspectiveRestoresPointEye",
         "DistantAuthoredPositionsRemainFiniteBeyondBinary16Range",
         "TransformUpdatesReuseImmutableMeshAndChangeActualPixels",

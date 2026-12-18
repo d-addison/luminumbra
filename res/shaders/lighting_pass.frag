@@ -451,7 +451,7 @@ vec3 TriPlanar(vec3 worldPos, vec3 normal, sampler2DArray texArray, float layer,
 }
 
 // StaticFinishKind. Legacy draws never reinterpret normal.ba or authored RGB.
-const int COAT = 2, PEARL = 3, SHEEN = 4, THIN = 5, BRUSHED = 7;
+const int COAT = 2, PEARL = 3, SHEEN = 4, THIN = 5, BRUSHED = 7, SUBSURFACE = 8;
 struct SurfaceFinish {
     int kind;
     float f0;
@@ -461,6 +461,8 @@ SurfaceFinish finish = SurfaceFinish(0, .04, vec4(0.0));
 
 void readFinish(float tag, vec2 packedBytes, vec3 normal) {
     uint code = uint(round(tag));
+    // Subsurface occupies even binary16 tags 2048..2558.
+    if (code >= 2048u) code = 2048u + ((code - 2048u) >> 1);
     finish.kind = int(code >> 8);
     uvec2 bytes = uvec2(round(packedBytes * 255.0));
     uint bits = (code & 255u) | (bytes.x << 8) | (bytes.y << 16);
@@ -472,7 +474,7 @@ void readFinish(float tag, vec2 packedBytes, vec3 normal) {
         finish.layer.x = float((bits >> 6) & 63u) / 63.0;
         finish.layer.y = 1.2 + .6 * float((bits >> 12) & 15u) / 15.0;
         finish.layer.z = 100.0 + 700.0 * packedBytes.y;
-    } else if (finish.kind == SHEEN) {
+    } else if (finish.kind == SHEEN || finish.kind == SUBSURFACE) {
         finish.f0 = float(bits >> 20) * (.1 / 15.0);
         finish.layer = vec4(bits & 31u, (bits >> 5) & 31u, (bits >> 10) & 31u,
                             (bits >> 15) & 31u) / 31.0;
@@ -514,6 +516,15 @@ float sheenCoverage(float nv) {
     return max(tint.r,max(tint.g,tint.b)) * (.08 + .72 * edge);
 }
 
+// The squared denominator preserves the cosine integral across both
+// hemispheres. The back lobe loses light along the baked optical path.
+vec3 subsurfaceDiffuse(float nl, float nv, vec3 F0, vec3 albedo) {
+    const float wrap = .45;
+    float front = max(nl + wrap, 0.0) / ((1.0 + wrap) * (1.0 + wrap));
+    vec3 back = finish.layer.rgb * max(-nl, 0.0);
+    return (1.0 - fresnelSchlick(nv, F0)) * albedo * mix(vec3(front), back, finish.layer.a) / PI;
+}
+
 vec3 finishLight(vec3 L, vec3 V, vec3 N, vec3 F0, vec3 albedo, float metallic,
                  float a2, float k, vec3 radiance) {
     float nl = dot(N,L);
@@ -522,6 +533,8 @@ vec3 finishLight(vec3 L, vec3 V, vec3 N, vec3 F0, vec3 albedo, float metallic,
     diagnosticLightSpecular = vec3(0.0);
 #endif
     if (nl <= 0.0) {
+        if (finish.kind == SUBSURFACE)
+            return subsurfaceDiffuse(nl, nv, F0, albedo) * radiance;
         if (finish.kind != THIN) return vec3(0.0);
         vec3 transmitted = (1.0 - fresnelSchlick(nv, F0)) * albedo * finish.layer.x;
         return transmitted * radiance * (-nl / PI);
@@ -557,6 +570,8 @@ vec3 finishLight(vec3 L, vec3 V, vec3 N, vec3 F0, vec3 albedo, float metallic,
 #ifdef LUMIN_DIAG_CONTRIBUTIONS
     diagnosticLightSpecular = specular * radiance * nl;
 #endif
+    if (finish.kind == SUBSURFACE)
+        return (subsurfaceDiffuse(nl, nv, F0, albedo) + specular * nl) * radiance;
     return (diffuse + specular) * radiance * nl;
 }
 
@@ -729,6 +744,27 @@ float computeSkyVisibility(vec3 viewPosFrag, vec3 viewNrm) {
     }
     // occluded in [0,1]; map to a sky-visibility multiplier in [floor,1].
     return mix(1.0, u_caveAmbientFloor, clamp(occluded, 0.0, 1.0));
+}
+
+// Twelve neighbouring HDR texels, with twice the weight at distance one.
+// Extract only the portion above unit peak while preserving hue. Both the
+// source and its local bloom go through the same exposure and filmic curve.
+vec3 authoredBloom() {
+    ivec2 size = textureSize(u_authoredSurface, 0);
+    ivec2 center = ivec2(TexCoords * vec2(size));
+    vec3 sum = vec3(0.0);
+    for (int y = -2; y <= 2; ++y) {
+        for (int x = -2; x <= 2; ++x) {
+            int radius = abs(x) + abs(y);
+            if (radius == 0 || radius > 2) continue;
+            ivec2 p = clamp(center + ivec2(x, y), ivec2(0), size - 1);
+            vec4 source = texelFetch(u_authoredSurface, p, 0);
+            float peak = max(source.r, max(source.g, source.b));
+            if (source.a > .5 && peak > 1.0)
+                sum += source.rgb * (1.0 - 1.0 / peak) * float(3 - radius);
+        }
+    }
+    return sum * (.08 / 16.0);
 }
 
 void main() {
@@ -1091,9 +1127,12 @@ void main() {
             ambientDiffuse *= base;
             ambientSpecular = ambientSpecular * base
                 + finish.layer.rgb * ((1.0-base)/max(peak,.001)) * hemiAmbient / PI;
-        } else if (finish.kind == THIN) {
+        } else if (finish.kind == THIN || finish.kind == SUBSURFACE) {
             vec3 opposite = mix(u_skyAmbientColor, groundBounce, hemi);
-            ambientDiffuse = mix(ambientDiffuse, kD_amb * Albedo * opposite, finish.layer.x);
+            if (finish.kind == SUBSURFACE)
+                ambientDiffuse = mix(ambientDiffuse, kD_amb * Albedo * opposite * finish.layer.rgb, finish.layer.a);
+            else
+                ambientDiffuse = mix(ambientDiffuse, kD_amb * Albedo * opposite, finish.layer.x);
         }
     }
     if (MaterialID == 200u) {
@@ -1125,8 +1164,8 @@ void main() {
         markerGlow = Albedo * (markerEmissive * 6.0 * dayFade);
     }
 
-    vec3 color = ambient + Lo + crystalGlow + aetherGlow + markerGlow
-        + (authored ? authoredSurface.rgb : vec3(0.0)); // + emissive markers
+    vec3 authoredGlow = authored ? authoredSurface.rgb + authoredBloom() : vec3(0.0);
+    vec3 color = ambient + Lo + crystalGlow + aetherGlow + markerGlow + authoredGlow;
 
 #ifdef LUMIN_DIAG_CONTRIBUTIONS
     // Linear terms before exposure/grade. Material views show the values lighting uses.
@@ -1139,8 +1178,7 @@ void main() {
     else if (u_contributionMode == 14) diagnosticValue = ambient;
     else if (u_contributionMode == 15) diagnosticValue = vec3(diagnosticShadow);
     else if (u_contributionMode == 16) diagnosticValue = vec3(ao);
-    else if (u_contributionMode == 17) diagnosticValue = crystalGlow + aetherGlow + markerGlow
-        + (authored ? authoredSurface.rgb : vec3(0.0));
+    else if (u_contributionMode == 17) diagnosticValue = crystalGlow + aetherGlow + markerGlow + authoredGlow;
     else if (u_contributionMode == 19) diagnosticValue = diagnosticSpecular + ambientSpecular * ao * skyVis;
     else if (u_contributionMode == 20) diagnosticValue = vec3(Roughness);
     else if (u_contributionMode == 21) diagnosticValue = vec3(Metallic);
