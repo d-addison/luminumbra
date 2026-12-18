@@ -51,6 +51,22 @@ runtime review. Its proposed API manifest is not evidence that every binding exi
 Script or content changes may require a controlled session restart; live reload
 must have an explicit state and compatibility contract before it is advertised.
 
+## Enforced SDK boundary
+
+The [installed runtime](@ref installed-runtime-sdk) and its two sample hosts
+have an explicit source, header and link inventory. The CI check in
+`tools/ci/test_engine_game_boundary.py` examines conditional branches too.
+The runtime services and sample hosts have no filesystem or content service.
+CI rejects file readers, authored content paths and game schema includes
+even when missing files would be silently ignored. CMake also checks for
+dependencies added after the SDK directory finishes configuring.
+
+`InstalledSdkRuntime` builds the package from an isolated set of inputs and
+checks lifecycle order, four scheduled ticks, command dispatch, X11 drawing
+and teardown using the relocated exports. Existing mixed client, server and
+common targets still use the include baseline until game extraction finishes.
+The installed checks cover only the services listed in the SDK.
+
 ## Acceptance
 
 - Engine-only graphical and headless hosts build/run with game code/content absent.

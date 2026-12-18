@@ -21,7 +21,8 @@ Only C++ sources, headers and header templates (`Name.h.in`, which configure
 turns into a generated header) are selected, through tools/ci/changed_tus.py's
 dependency scan; other changed paths cannot introduce a diagnostic. Each
 compiler's own compile database is scanned, so a consumer that only one compiler
-builds is kept. A diagnostic in a generated header is attributed to its template.
+builds is kept. Each build's generated header and template must match the hashes
+recorded by configure. Only that exact header path is attributed to the template.
 Local runs include staged, unstaged and untracked changes; --committed-only
 restricts the diff to commits, as CI does on a clean checkout.
 
@@ -44,9 +45,11 @@ Use --write-reviewed-override PATH --reason TEXT with --max-pairs covering
 the full diff or with --all to write schema 2 only after a clean full run.
 
 A schema 1 record pins one of two fingerprints. "selection" is the SHA-256 of
-the sorted "compiler path" pair list. "full_tree_inputs" applies only to a
+the sorted "compiler path" pair list together with the paths and content digests
+of changed sources, headers, templates and configure inputs. Refresh older
+pair-only records for review. "full_tree_inputs" applies only to a
 full-tree selection: every in-scope pair is selected (in CI, apart from units the
-base branch added since the diff tip). It is the SHA-256 of the changed headers,
+base branch added since the diff tip). It is the SHA-256 of the changed sources, headers,
 header templates and CMake/configure inputs (CMakeLists.txt, CMakePresets.json,
 *.cmake, cmake/) that drive selection, each with a digest of this diff's own
 added and removed lines for that path (line numbers and context excluded). A
@@ -83,6 +86,7 @@ import math
 import os
 from pathlib import Path, PurePosixPath
 import re
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -169,7 +173,7 @@ def strict_command(entry: dict, compiler: str) -> list[str]:
     return command + strict_flags(compiler)
 
 
-Templates = dict[tuple[str, str], str]  # (directory name, generated header name) -> template path
+Templates = dict[Path, str]  # absolute generated header path -> checkout-relative template
 
 
 def template_output_name(name: str) -> str | None:
@@ -180,26 +184,30 @@ def template_output_name(name: str) -> str | None:
     return None
 
 
-def template_key(path: Path) -> tuple[str, str] | None:
-    """Match key of the header a template generates: its directory name and file name.
-
-    The configure step places the generated header under the build tree at a
-    different prefix than the template, so only the trailing components can match.
-    """
-    output = template_output_name(path.name)
-    return (path.parent.name, output) if output else None
+def generated_header(build: Path, relative: Path) -> Path:
+    """configure_file mirrors the path below src/ in this compiler's generated/ tree."""
+    return build / "generated" / Path(*relative.parts[1:]).with_suffix("")
 
 
-def find_templates(root: Path) -> Templates:
-    """First-party header templates in the checkout, keyed by the header they generate."""
+def find_templates(root: Path, build: Path) -> Templates:
+    """Verify both sides of configure_file before scanning or replaying compile commands."""
     found: Templates = {}
     for top in OWNED_TOP_LEVELS:
         for directory, children, files in os.walk(root / top):
             children[:] = sorted(c for c in children if c not in TEMPLATE_SKIPPED_DIRECTORIES)
             for name in sorted(files):
-                key = template_key(Path(directory) / name)
-                if key:
-                    found.setdefault(key, (Path(directory) / name).relative_to(root).as_posix())
+                if not template_output_name(name):
+                    continue
+                template = Path(directory) / name
+                relative = template.relative_to(root)
+                header = generated_header(build, relative)
+                stamp = header.with_name(header.name + ".sha256")
+                if (not header.is_file() or not stamp.is_file()
+                        or stamp.read_text(encoding="ascii").splitlines() != [
+                            hashlib.sha256(path.read_bytes()).hexdigest() for path in (template, header)]):
+                    command = shlex.join(["cmake", "-S", str(root), "-B", str(build)])
+                    raise RatchetError(f"stale generated header for {relative.as_posix()}, run {command}")
+                found[header] = relative.as_posix()
     return found
 
 
@@ -216,7 +224,7 @@ def owned_path(root: Path, directory: Path, name: str, templates: Templates | No
         relative = None
     if relative is not None and relative.parts[0] in OWNED_TOP_LEVELS:
         return relative.as_posix()
-    return templates.get((path.parent.name, path.name)) if templates else None
+    return templates.get(path) if templates else None
 
 
 def parse_diagnostics(root: Path, directory: Path, output: str,
@@ -411,7 +419,7 @@ def fast_scans(args, root: Path, budget, databases: dict[str, list[dict]]) -> di
 
 
 def header_consumers(args, root: Path, budget, label: str, entries: list[dict], headers: set[Path],
-                     templates: set[Path], cached: dict[int, set[Path]] | None = None) -> set[Path]:
+                     generated: set[Path], cached: dict[int, set[Path]] | None = None) -> set[Path]:
     """Units of one compiler's database that consume a changed header or header template.
 
     Each compiler is scanned on its own: a unit that only one compiler builds, or
@@ -440,14 +448,9 @@ def header_consumers(args, root: Path, budget, label: str, entries: list[dict], 
             # through a configure copy, keeps the full selection (and its deferral).
             selected = [entry for entry, scan in zip(entries, scans[-1]) if scan & inputs]
         consumers |= {e["file"] for e in selected}
-    if templates:
-        # configure_file output lands in the build tree, where the provenance reader
-        # cannot follow the computed paths. A unit consumes a template when its scan
-        # reaches a header generated under the template's name.
-        keys = {template_key(p) for p in templates}
+    if generated:
         scan = scans[-1] if scans else scan_runner(CT.dependencies, entries, args.jobs)
-        consumers |= {entry["file"] for entry, found in zip(entries, scan)
-                      if any((d.parent.name, d.name) in keys for d in found)}
+        consumers |= {entry["file"] for entry, found in zip(entries, scan) if found & generated}
     return consumers
 
 
@@ -521,8 +524,8 @@ def select_units(args, root: Path, budget, databases: dict[str, list[dict]],
             raise RatchetError("not a client translation unit in the compile database: " + ", ".join(unknown))
     else:
         changed = {p for p in paths
-                   if p.suffix.lower() in CT.SOURCE_SUFFIXES | CT.HEADER_SUFFIXES or template_key(p)}
-        templates = {p for p in changed if template_key(p) and CT.first_party(p.relative_to(root))}
+                   if p.suffix.lower() in CT.SOURCE_SUFFIXES | CT.HEADER_SUFFIXES or template_output_name(p.name)}
+        templates = {p for p in changed if template_output_name(p.name) and CT.first_party(p.relative_to(root))}
         changed -= templates
         sources = {p for p in changed if p.suffix.lower() in CT.SOURCE_SUFFIXES and p.is_file()}
         headers = changed - {p for p in changed if p.suffix.lower() in CT.SOURCE_SUFFIXES}
@@ -537,7 +540,9 @@ def select_units(args, root: Path, budget, databases: dict[str, list[dict]],
         if headers or templates:
             cached = fast_scans(args, root, budget, databases)
             for label, entries in scoped.items():
-                chosen[label] = header_consumers(args, root, budget, label, entries, headers, templates, cached)
+                build = CT.checked_resolve(root / getattr(args, label + "_build_dir"))
+                generated = {generated_header(build, path.relative_to(root)) for path in templates}
+                chosen[label] = header_consumers(args, root, budget, label, entries, headers, generated, cached)
     return [(label, entry) for label in COMPILERS if label in scoped
             for entry in scoped[label] if entry["file"] in files or entry["file"] in chosen[label]]
 
@@ -547,12 +552,10 @@ def pair_line(root: Path, unit: tuple[str, dict]) -> str:
     return f"{label} {entry['file'].relative_to(root).as_posix()}"
 
 
-def lines_fingerprint(lines) -> str:
-    return hashlib.sha256("\n".join(sorted(lines)).encode("utf-8")).hexdigest()
-
-
-def selection_fingerprint(root: Path, units: list[tuple[str, dict]]) -> str:
-    return lines_fingerprint(pair_line(root, unit) for unit in units)
+def selection_fingerprint(lines: list[str], inputs: list[tuple[str, str]]) -> str:
+    """Keep the reviewed inputs fixed even when accounting for base-side unit drift."""
+    content = json.dumps([sorted(lines), inputs], separators=(",", ":"))
+    return hashlib.sha256(content.encode("utf-8")).hexdigest()
 
 
 def full_tree_input(root: Path, path: Path) -> bool:
@@ -561,8 +564,30 @@ def full_tree_input(root: Path, path: Path) -> bool:
     suffix = path.suffix.lower()
     if suffix in CT.SOURCE_SUFFIXES:
         return False  # A source selects only itself.
-    return (suffix in CT.HEADER_SUFFIXES or template_key(path) is not None or path.name in CONFIGURE_NAMES
+    return (suffix in CT.HEADER_SUFFIXES or template_output_name(path.name) is not None or path.name in CONFIGURE_NAMES
             or path.suffix == CONFIGURE_SUFFIX or relative.parts[0] == CONFIGURE_TOP_LEVEL)
+
+
+def selection_inputs(root: Path, paths: set[Path], committed_only=False) -> list[tuple[str, str]]:
+    """Bind an exact selection to changed compile inputs, excluding the record itself."""
+    names = sorted(p.relative_to(root).as_posix() for p in paths
+                   if p.suffix.lower() in CT.SOURCE_SUFFIXES or full_tree_input(root, p))
+    if committed_only:
+        # A deleted input can have a locally recreated copy. Consult the tree
+        # before reading blobs so a Git error never masquerades as a deletion.
+        present = set(_git(root, "ls-tree", "-r", "-z", "--name-only", "HEAD").split(b"\0"))
+    inputs = []
+    for name in names:
+        if committed_only:
+            data = _git(root, "cat-file", "blob", f"HEAD:{name}") if os.fsencode(name) in present else None
+        else:
+            try:
+                data = (root / name).read_bytes()
+            except FileNotFoundError:
+                data = None
+        digest = "deleted" if data is None else hashlib.sha256(data.replace(b"\r\n", b"\n")).hexdigest()
+        inputs.append((name, digest))
+    return inputs
 
 
 def _git(root: Path, *arguments: str) -> bytes:
@@ -595,9 +620,12 @@ def full_tree_inputs_fingerprint(root: Path, base_ref: str, paths: set[Path], co
     in a shared file such as test/CMakeLists.txt, and it is the same for a local
     branch and the CI merge of that branch.
     """
-    inputs = sorted(p.relative_to(root).as_posix() for p in paths if full_tree_input(root, p))
-    if not inputs:
+    if not any(full_tree_input(root, p) for p in paths):
         return None
+    # Sources cannot induce a full selection on their own, but can change
+    # diagnostics in the unsampled part of one induced by a shared header.
+    inputs = sorted(p.relative_to(root).as_posix() for p in paths
+                    if full_tree_input(root, p) or p.suffix.lower() in CT.SOURCE_SUFFIXES)
     base = _git(root, "merge-base", "--", base_ref, "HEAD").decode("ascii").strip()
     diff = ["-c", "core.quotePath=false", "diff", "--no-color", "--no-ext-diff", "--no-textconv",
             "--no-renames", "--text", "-U0", "--diff-algorithm=myers", "--indent-heuristic", base]
@@ -637,7 +665,7 @@ def merge_side_units(root: Path, base_ref: str) -> tuple[set[str], set[str]] | N
     return merged - tip, tip - merged
 
 
-def stale_selection_candidates(lines: list[str], added: set[str], removed: set[str],
+def stale_selection_candidates(lines: list[str], inputs: list[tuple[str, str]], added: set[str], removed: set[str],
                                labels: tuple[str, ...]) -> set[str]:
     """Selection fingerprints as at the second parent: drop units the base side added, restore removed ones."""
     kept = [line for line in lines if line.partition(" ")[2] not in added]
@@ -651,7 +679,7 @@ def stale_selection_candidates(lines: list[str], added: set[str], removed: set[s
 
     def extend(index, chosen):
         if index == len(options):
-            candidates.add(lines_fingerprint(kept + chosen))
+            candidates.add(selection_fingerprint(kept + chosen, inputs))
             return
         for option in options[index]:
             extend(index + 1, chosen + option)
@@ -899,10 +927,13 @@ def run(args, root: Path) -> int:
                     print("\n".join(grown), file=sys.stderr)
                     return EXIT_VIOLATION
         databases = {}
+        templates = {}
         for label in COMPILERS:
             directory = getattr(args, label + "_build_dir")
             if directory is not None:
-                databases[label] = CT.read_database(root, CT.checked_resolve(root / directory))
+                build = CT.checked_resolve(root / directory)
+                databases[label] = CT.read_database(root, build)
+                templates[label] = find_templates(root, build)
                 if not databases[label]:
                     raise RatchetError(f"empty {label} compile database")
         if not databases:
@@ -916,7 +947,6 @@ def run(args, root: Path) -> int:
         budget.log(f"{len(units)} compiler-unit pairs: "
                    + ", ".join(f"{label} {sum(1 for l, _ in units if l == label)}" for label in databases))
         selected = len(units)
-        templates = find_templates(root)
         override = None
         deferred = 0
         if refreshing and selected <= args.max_pairs:
@@ -929,7 +959,8 @@ def run(args, root: Path) -> int:
                 raise RatchetError("cannot write schema 2 override for a partial run: "
                                    f"pass --max-pairs {selected} or --all")
             lines = [pair_line(root, unit) for unit in units]
-            fingerprint = lines_fingerprint(lines)
+            identities = selection_inputs(root, changed, args.committed_only)
+            fingerprint = selection_fingerprint(lines, identities)
             selection = set(lines)
             sides = merge_side_units(root, args.base_ref) if args.committed_only else None
             added, removed = sides or (set(), set())
@@ -953,7 +984,7 @@ def run(args, root: Path) -> int:
             if refreshing:
                 summary["status"] = "refreshed"
                 return refresh_record(args.refresh_deferral, refreshed, current, replacement, selected, full_tree)
-            stale = (lambda: stale_selection_candidates(lines, added, removed, tuple(databases))) if sides else None
+            stale = (lambda: stale_selection_candidates(lines, identities, added, removed, tuple(databases))) if sides else None
             override = matching_override(records, fingerprint, selection, inputs, stale)
             if override:
                 summary["override_schema"] = override["schema"]
@@ -985,7 +1016,7 @@ def run(args, root: Path) -> int:
                 units = bounded_subset(units, limit, root)
                 budget.log(f"selection above {args.max_pairs} pairs; {remaining:.1f}s left after selection, "
                            f"analyzing the first {limit} in path order and deferring {deferred}")
-        results = budget.map("strict", lambda unit: analyze_entry(root, unit[1], unit[0], templates), units,
+        results = budget.map("strict", lambda unit: analyze_entry(root, unit[1], unit[0], templates[unit[0]]), units,
                              args.jobs, lambda index, unit: f"{unit[0]}:{CT.unit_name(root, unit[1], index)}")
         observed, ignored = Counter(), 0
         for counts, skipped in results:
@@ -1027,7 +1058,7 @@ def run(args, root: Path) -> int:
                           "were NOT analyzed, so the gate fails.")
             example = f"{DEFERRAL_DIR}/<slug>.json"
             suggestion = json.dumps({**replacement, "reason": "<why>"})
-            kind = (" This full-tree selection pins its changed headers, templates and CMake inputs, so devel "
+            kind = (" This full-tree selection pins its changed sources, headers, templates and CMake inputs, so devel "
                     "adding or renaming units does not invalidate it." if inputs else "")
             unmatched = [name for name, record in records.items() if record["schema"] == 1]
             refresh = (f" No schema 1 record matched ({', '.join(unmatched)}); rewrite yours with "

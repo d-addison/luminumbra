@@ -217,6 +217,7 @@ if(TARGET AssetProcessor)
 endif()
 
 target_link_libraries(asset_processor_round_trip_test PRIVATE
+    kit_finish
     gtest_main
     stb_headers
     luminumbra_common
@@ -240,7 +241,7 @@ add_executable(morph_asset_test
     "${CMAKE_CURRENT_SOURCE_DIR}/../src/luminumbra_common/core/FilesystemPath.cpp")
 target_include_directories(morph_asset_test PRIVATE ../src)
 target_include_directories(morph_asset_test SYSTEM PRIVATE ../vendor/cgltf)
-target_link_libraries(morph_asset_test PRIVATE gtest_main nlohmann_json meshoptimizer stb_headers
+target_link_libraries(morph_asset_test PRIVATE kit_finish gtest_main nlohmann_json meshoptimizer stb_headers
     prefab_digest_test_support)
 luminumbra_configure_first_party_target(morph_asset_test)
 luminumbra_pin_fp_determinism(morph_asset_test)
@@ -340,6 +341,7 @@ add_test(NAME MovingResidencyContract
 set_tests_properties(MovingResidencyContract PROPERTIES LABELS "streaming")
 
 add_executable(creature_continuation_test common/CreatureContinuation_test.cpp
+    common/GameSessionCreatures_test.cpp
     common/CreatureCoarse_test.cpp
     common/RegionRng_test.cpp
     ai/creature_region_gates_test.cpp
@@ -441,6 +443,7 @@ add_executable(common_tests
     common/DeterministicWorkBudget_test.cpp
     common/HeavyComparison_test.cpp
     common/SimBudgetProfile_test.cpp
+    common/SimBudgetEnforcement_test.cpp
     common/JobSystem_test.cpp
     common/JobWatchdog_test.cpp
     audio/AudioBankIntegrity_test.cpp
@@ -726,6 +729,8 @@ luminumbra_configure_first_party_target(physical_material_test)
 add_test(NAME PhysicalMaterial COMMAND physical_material_test)
 add_test(NAME BlenderExportParityPython COMMAND "${Python3_EXECUTABLE}" -B
     ${CMAKE_SOURCE_DIR}/tools/blender/test_check_export_parity.py)
+add_test(NAME WorldContentKitPartAdmission COMMAND "${Python3_EXECUTABLE}" -B
+    "${CMAKE_SOURCE_DIR}/tools/blender/test_part_admission.py" --processor "$<TARGET_FILE:asset_processor>")
 add_test(NAME BlenderQualifyExportsPython COMMAND "${Python3_EXECUTABLE}" -B
     "${CMAKE_SOURCE_DIR}/tools/blender/test_qualify_exports.py" --processor "$<TARGET_FILE:asset_processor>")
 
@@ -1251,6 +1256,7 @@ add_executable(pass_context_test
     # Evidence reuse, stable surface slots and column-local invalidation on both backends.
     rendering/foliage_rebuild_test.cpp
     rendering/ground_cover_test.cpp
+    rendering/plant_bake_test.cpp
     rendering/plant_visual_test.cpp
     # Includes deterministic CPU/compute work budgets, idle zero and stale results.
     # Fresh-pass equivalence and moving horizons on both scatter backends.
@@ -2536,10 +2542,10 @@ luminumbra_configure_first_party_target(inspector_registry_test)
 
 # Developer foundations compile directly, without the client or graphics libraries.
 add_library(command_registry_test_support STATIC
-    ../src/luminumbra_common/core/CommandRegistry.cpp
     ../src/luminumbra_client/app/UiInputService.cpp
     ../src/luminumbra_client/app/UiInputRouter.cpp
 )
+target_link_libraries(command_registry_test_support PRIVATE Luminumbra::Commands)
 target_include_directories(command_registry_test_support
     PUBLIC ../src/luminumbra_common
     PRIVATE ../src/luminumbra_client)
@@ -2882,6 +2888,9 @@ set_tests_properties(DevelIssueSyncContract PROPERTIES LABELS "ci;tools" TIMEOUT
 add_test(NAME ChecklistXrefContract COMMAND "${Python3_EXECUTABLE}" -I -B
     "${CMAKE_SOURCE_DIR}/tools/ci/test_checklist_xref.py")
 set_tests_properties(ChecklistXrefContract PROPERTIES LABELS "ci;tools" TIMEOUT 30)
+add_test(NAME GeneratedHeaderTemplateContract COMMAND "${Python3_EXECUTABLE}" -I -B
+    "${CMAKE_SOURCE_DIR}/tools/ci/test_generated_header_templates.py")
+set_tests_properties(GeneratedHeaderTemplateContract PROPERTIES LABELS "ci;tools" TIMEOUT 30)
 add_test(NAME InlineTextureQualification COMMAND "${Python3_EXECUTABLE}" -I -B
     "${CMAKE_SOURCE_DIR}/test/tools/test_inline_texture_qualification.py")
 set_tests_properties(InlineTextureQualification PROPERTIES LABELS "tools" TIMEOUT 30)
@@ -2947,6 +2956,17 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     add_test(NAME InstalledSdkConsumer COMMAND "${Python3_EXECUTABLE}" -I -B
         "${CMAKE_SOURCE_DIR}/test/sdk/test_installed_sdk.py" --consume)
     set_tests_properties(InstalledSdkConsumer PROPERTIES TIMEOUT 30)
+    add_test(NAME InstalledSdkRuntimePackage COMMAND "${Python3_EXECUTABLE}" -I -B
+        "${CMAKE_SOURCE_DIR}/test/sdk/test_installed_sdk.py" --prepare-runtime)
+    set_tests_properties(InstalledSdkRuntimePackage PROPERTIES TIMEOUT 30 FIXTURES_SETUP SdkRuntimePackage)
+    add_test(NAME InstalledSdkRuntime COMMAND "${Python3_EXECUTABLE}" -I -B
+        "${CMAKE_SOURCE_DIR}/test/sdk/test_installed_sdk.py" --hosts --prepared)
+    set_tests_properties(InstalledSdkRuntime PROPERTIES TIMEOUT 30 FIXTURES_REQUIRED SdkRuntimePackage)
+    add_library(installed_sdk_hosts_compile OBJECT EXCLUDE_FROM_ALL
+        sdk/runtime_hosts/headless.cpp sdk/runtime_hosts/graphical.cpp)
+    target_link_libraries(installed_sdk_hosts_compile PRIVATE
+        Luminumbra::Runtime Luminumbra::SimulationClock Luminumbra::Commands)
+    luminumbra_configure_first_party_target(installed_sdk_hosts_compile)
 endif()
 add_test(NAME DiagnosticCapturePython COMMAND "${Python3_EXECUTABLE}" -I -B
     "${CMAKE_SOURCE_DIR}/tools/gates/test_diagnostic_capture.py")
@@ -4452,6 +4472,9 @@ set_tests_properties(ShaderCacheIdentityEvidence PROPERTIES LABELS "perf;tools" 
 add_test(NAME TimelapseVerdictCaptureIdentity
     COMMAND "${Python3_EXECUTABLE}" -I -B ${CMAKE_SOURCE_DIR}/tools/test_timelapse_verdict.py)
 set_tests_properties(TimelapseVerdictCaptureIdentity PROPERTIES LABELS "visual;critique" TIMEOUT 30)
+add_test(NAME SkyAndPondCritique
+    COMMAND "${Python3_EXECUTABLE}" -I -B ${CMAKE_SOURCE_DIR}/tools/test_visual_critique_sky_water.py)
+set_tests_properties(SkyAndPondCritique PROPERTIES LABELS "visual;critique" TIMEOUT 30)
 
 # Capture diagnostics need both image packages in the same interpreter.
 set(_vl_python "")

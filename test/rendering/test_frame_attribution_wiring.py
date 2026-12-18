@@ -5771,6 +5771,21 @@ class TreeImpostorCoverageWiringTest(unittest.TestCase):
 
 
 class ComparisonAtmosphereWiring(unittest.TestCase):
+    def test_capture_weather_uses_final_overlay_inputs_for_direct_snow(self):
+        # Direct pins retain the previous driven payload so photo mode can restore it.
+        # Both receipts must follow the overlay and native verdict at observation time.
+        for file, prefix in (("CaptureManifestLive.cpp", "pipeline."), ("TerrainCoverageCapture.cpp", "")):
+            with self.subTest(file=file):
+                source = re.sub(r"\s+", "", read(CLIENT / "rendering" / file))
+                arguments = ",".join(prefix + "get_weather_" + name + "()"
+                                     for name in ("state", "type", "intensity"))
+                self.assertIn(f"constautoweather=ResolveWeatherOverlayState({arguments});", source)
+                for key in ("rain_intensity", "fog_density"):
+                    self.assertRegex(source, f'"{key}",(?:double[(])?weather[.]{key}')
+                if prefix:
+                    self.assertIn('"snow_intensity",double(weather.snow_intensity)', source)
+                    self.assertIn('"storm_intensity",double(weather.storm_intensity)', source)
+
     def test_comparison_pins_follow_live_defaults_for_both_scenarios(self):
         main = read(CLIENT / "main_client.cpp")
         hook = main.index("scenario_runner->onPreRenderCapturePins();")
@@ -6454,7 +6469,7 @@ class DeferredRasterDiagnosticWiring(unittest.TestCase):
             return value
 
         self.assertEqual(fingerprint(without_guard(self.lighting, "LUMIN_DIAG_CONTRIBUTIONS")),
-                         0x5d0af8462299b0b3)
+                         0xf8b1160e089886b8)
         self.assertEqual(fingerprint(without_guard(self.fragment, "LUMIN_DIAG_SURFACE")),
                          0xb3d1374bdedf535c)
 
@@ -6867,10 +6882,21 @@ class LaterDiagnosticSubmissionWiring(unittest.TestCase):
         self.assertLess(glass.index("if (!input.glass_items || input.glass_items->empty()"),
                         glass.index("graphics().draw_glass("))
 
+    def test_plant_materials_exclude_emissive_markers(self):
+        source = read(ROOT / "res/shaders/plant_procgen.frag")
+        draw = block(source, "void main()")
+        self.assertIn("float emissive = 0.0;", draw)
+        self.assertIn("material = kLeafMaterial;", block(draw, "if (leaf)"))
+        self.assertIn("material = kBarkMaterial;", block(draw, "else if (bark)"))
+        self.assertEqual(draw.count("u_markerEmissive"), 1)
+        self.assertIn("u_markerEmissive", block(draw, "} else {"))
+        self.assertIn("bool leaf = fs_in.UV.x > 0.5;", draw)
+        self.assertIn("bool bark = fs_in.UV.x < -0.5;", draw)
+
     def test_plant_and_decal_keep_shipping_shaders_when_disabled(self):
         import hashlib
         for name, expected in (
-                ("plant_procgen", "5de3e367b62a29914f16b3014f84979b104765db67b97766cacf3c5fd5d4a3ed"),
+                ("plant_procgen", "97a57f4bf781d8007157aa28bdde3efd6cc4cbd5b81d5b52a3e799727678d7b1"),
                 ("scent_decal", "00536af5f2a9d77d493e4ebbe4accfd3bf0301d9882e9c36a5cba1a75d4d755e")):
             path = f"res/shaders/{name}.frag"
             source = read(ROOT / path)

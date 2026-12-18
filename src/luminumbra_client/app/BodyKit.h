@@ -38,6 +38,7 @@ struct BodyKit {
     std::string manifestSha256;
     std::shared_ptr<const luminumbra::body::RigCompanion> companion;
     std::shared_ptr<const luminumbra::animation::SkinnedMeshAsset> mesh;
+    std::vector<luminumbra::body::BakedRootPath> rootPaths;
     std::vector<BodyKitClip> clips;               // every other clip, manifest order
     std::map<std::string, BodyKitClip> coreClips; // biped core clips that are present
     std::vector<std::string> missingCoreClips;    // core clips covered by procedural motion

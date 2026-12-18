@@ -1,6 +1,8 @@
-#include "app/UiInputService.h"
+#include "UiInputService.h"
 
+#include <cmath>
 #include <limits>
+#include <utility>
 
 namespace Luminumbra::Client::App {
 std::size_t UiInputService::Find(InputContextId id) const {
@@ -118,31 +120,51 @@ void UiInputService::SetWindowFocused(bool focused) {
     }
 }
 void UiInputService::KeyDown(int key) {
-    if (key >= 0 && static_cast<std::size_t>(key) < kKeyCount)
-        m_held.set(static_cast<std::size_t>(key));
+    m_keys.Down(key);
 }
 void UiInputService::KeyUp(int key) {
-    if (key >= 0 && static_cast<std::size_t>(key) < kKeyCount) {
-        m_held.reset(static_cast<std::size_t>(key));
-        m_quarantined.reset(static_cast<std::size_t>(key));
-    }
+    m_keys.Up(key);
 }
 bool UiInputService::GameplayKeyAllowed(int key) const {
     return Owner() == InputOwner::Gameplay && !KeyQuarantined(key);
 }
 bool UiInputService::KeyQuarantined(int key) const {
-    return key < 0 || static_cast<std::size_t>(key) >= kKeyCount ||
-           m_quarantined.test(static_cast<std::size_t>(key));
+    return m_keys.Blocked(key);
+}
+void UiInputService::ButtonDown(int button) {
+    m_buttons.Down(button);
+}
+void UiInputService::ButtonUp(int button) {
+    m_buttons.Up(button);
+}
+bool UiInputService::ButtonQuarantined(int button) const {
+    return m_buttons.Blocked(button);
 }
 void UiInputService::ReleaseHeldInput() {
-    m_quarantined |= m_held;
-    m_released |= m_held;
+    m_keys.Release();
+    m_buttons.Release();
     ++m_revision;
 }
 UiInputService::KeySet UiInputService::TakeReleasedKeys() {
-    const auto released = m_released;
-    m_released.reset();
-    return released;
+    return std::exchange(m_keys.released, {});
+}
+UiInputService::ButtonSet UiInputService::TakeReleasedButtons() {
+    return std::exchange(m_buttons.released, {});
+}
+void UiInputService::SetSettings(Input::UiInputSettings settings) {
+    const auto clamp = [](float value, float low, float high, float fallback) {
+        return std::isfinite(value) ? std::clamp(value, low, high) : fallback;
+    };
+    settings.sensitivity = clamp(settings.sensitivity, 0.01f, 1.0f, 0.025f);
+    settings.ui_scale = clamp(settings.ui_scale, 0.5f, 2.5f, 1.0f);
+    settings.text_scale = clamp(settings.text_scale, 0.85f, 1.5f, 1.0f);
+    for (auto* scale : {&settings.dpi_x, &settings.dpi_y})
+        if (!std::isfinite(*scale) || *scale <= 0)
+            *scale = 1.0f;
+    m_settings = settings;
+}
+const Input::UiInputSettings& UiInputService::Settings() const {
+    return m_settings;
 }
 std::uint64_t UiInputService::Revision() const {
     return m_revision;
