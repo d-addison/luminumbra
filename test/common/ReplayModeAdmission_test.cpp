@@ -1133,12 +1133,12 @@ TEST_F(ReplayModeAdmission, RegionalCadenceRejectsIncompatibleAuthority) {
         return;
     EXPECT_EQ(replay::kLrec1BootVersion, 5u);
     EXPECT_EQ(recorded->header.version, replay::kLrec1BootVersion);
-    EXPECT_EQ(recorded->header.authority_boot->authority_rules_revision, 20u);
+    EXPECT_EQ(recorded->header.authority_boot->authority_rules_revision, 21u);
     EXPECT_TRUE(ReplayRunnerConfigFrom(options, recorded->header).has_value());
     ASSERT_EQ(RunReplay(options), 0) << logs.str();
     // All historical enabled identities are readable, but cannot select the
     // current authority. A mismatched descriptor alone must also refuse.
-    for (unsigned mutation = 0; mutation < 15; ++mutation) {
+    for (unsigned mutation = 0; mutation < 16; ++mutation) {
         SCOPED_TRACE(mutation);
         auto changed = *recorded;
         if (!changed.header.authority_boot) {
@@ -1202,11 +1202,16 @@ TEST_F(ReplayModeAdmission, RegionalCadenceRejectsIncompatibleAuthority) {
             changed.header.system_config_identity = "c77b015c7d1db61a";
             boot.system_config_identity = changed.header.system_config_identity;
             boot.authority_rules_revision = 18;
-        } else {
+        } else if (mutation == 14) {
             // Revision 19 predates stable plant persistence and checkpoint identity.
             changed.header.system_config_identity = "817f21186553d7c7";
             boot.system_config_identity = changed.header.system_config_identity;
             boot.authority_rules_revision = 19;
+        } else {
+            // Revision 20 predates creature tier selection and coarse steps.
+            changed.header.system_config_identity = "85ad75eb0241b724";
+            boot.system_config_identity = changed.header.system_config_identity;
+            boot.authority_rules_revision = 20;
         }
         EXPECT_FALSE(ReplayRunnerConfigFrom(options, changed.header).has_value());
         if (mutation == 4) {

@@ -2,6 +2,7 @@
 
 #include "luminumbra_common/core/DeterministicRng.h"
 #include "luminumbra_common/fields/FieldPageState.h"
+#include "luminumbra_common/simulation/RegionObservation.h"
 
 #include <algorithm>
 #include <array>
@@ -82,6 +83,106 @@ ReferenceCellSlot ReferenceSlotOf(std::int32_t cell_x, std::int32_t cell_z) {
     const auto page_z = (std::int64_t{cell_z} - local_z) / span;
     return {{static_cast<std::int32_t>(page_x), static_cast<std::int32_t>(page_z)},
             static_cast<std::size_t>(local_z * 16u + local_x)};
+}
+
+TEST(RegionDiagnostics, PagedSnapshotUsesSignedKeysAndActualDueListWithoutChangingBytes) {
+    using Luminumbra::simulation::ObserveRegions;
+    ActiveRegionLedger ledger;
+    FieldPageState fields;
+    RegionSchedule schedule;
+    EXPECT_TRUE(ObserveRegions(ledger, schedule, fields).rows.empty());
+    for (int x = -10; x <= 10; ++x)
+        ledger.activate_owned({x, 1}, WorldClock{});
+    ledger.set_water_cursor({10, 1}, 37);
+    ASSERT_TRUE(ledger.set_water_debts({{{10, 1}, 13}}));
+    ASSERT_TRUE(fields.activate_region({10, 1}, kSeed, 0));
+    schedule.due = {{10, 1}, {-8, 1}, {6, 1}};
+    const auto before = ledger.encode();
+    const auto field_bytes = fields.serialize();
+    const auto first = ObserveRegions(ledger, schedule, fields);
+    const auto last =
+        ObserveRegions(ledger, schedule, fields, std::numeric_limits<std::size_t>::max());
+    EXPECT_EQ(first.page_count, 2u);
+    EXPECT_EQ(last.page, 1u);
+    EXPECT_EQ(first.active, 21u);
+    EXPECT_EQ(last.due, 3u);
+    ASSERT_EQ(first.rows.size(), 16u);
+    ASSERT_EQ(last.rows.size(), 5u);
+    EXPECT_EQ(first.rows.front().x, -10);
+    EXPECT_EQ(last.rows.front().x, 6);
+    EXPECT_TRUE(first.rows[2].due);
+    EXPECT_TRUE(last.rows.front().due);
+    EXPECT_FALSE(last.rows[1].due);
+    EXPECT_TRUE(last.rows.back().due);
+    EXPECT_EQ(last.rows.back().water_cursor, 37u);
+    EXPECT_EQ(last.rows.back().water_debt, 13u);
+    EXPECT_GT(last.ambient_pages, 0u);
+    EXPECT_EQ(ledger.encode(), before);
+    EXPECT_EQ(fields.serialize(), field_bytes);
+}
+
+TEST(RegionDiagnostics, MovingAnchorKeepsFrozenPagesAndReopensAfterTwentyKilometres) {
+    // Exercise the scheduler and FPG codec directly along the axial pressure
+    // route. The separate regional_field_evidence run covers GameSession I/O.
+    ActiveRegionLedger ledger({10, 2, 1});
+    FieldPageState fields;
+    const auto advance = [](ActiveRegionLedger& regions, FieldPageState& pages) {
+        const auto tick = regions.tick() + 1;
+        const auto& schedule =
+            regions.schedule(WorldClock(tick), std::nullopt, {}, [&](RegionKey key) {
+                return Fnv(pages.region_bytes(key));
+            });
+        const auto previous = pages.scheduled_snapshot(regions.records(), schedule.due, tick);
+        auto candidate = previous;
+        for (auto owner : schedule.due)
+            ASSERT_TRUE(candidate.activate_region(owner, kSeed, tick));
+        const auto work =
+            candidate.step_scheduled(regions.records(), schedule.due, kSeed, tick, &previous);
+        pages.adopt_scheduled_pages(std::move(candidate));
+        std::vector<RegionWork> completed;
+        for (const auto& [key, count] : work)
+            completed.push_back({key, 0, 0, 0, count});
+        regions.publish_completed_work(completed);
+    };
+    for (int distance = 0;; distance = std::min(distance + 512, 20000)) {
+        ledger.set_local_anchor({256.0f + static_cast<float>(distance), 0, 256});
+        for (int dwell = 0; dwell < 4; ++dwell)
+            ASSERT_NO_FATAL_FAILURE(advance(ledger, fields));
+        if (distance == 20000)
+            break;
+    }
+    const auto* schedule = ledger.last_schedule();
+    ASSERT_NE(schedule, nullptr);
+    const auto view = Luminumbra::simulation::ObserveRegions(ledger, *schedule, fields);
+    EXPECT_GT(view.active, 0u);
+    EXPECT_GT(view.frozen, 0u);
+    EXPECT_GT(view.page_count, 1u);
+    EXPECT_GT(view.ambient_pages, 0u);
+    RecordProperty("ticks", std::to_string(view.tick));
+    RecordProperty("owners", std::to_string(ledger.records().size()));
+    RecordProperty("frozen", std::to_string(view.frozen));
+    RecordProperty("pages", std::to_string(view.ambient_pages));
+    for (const auto& [key, record] : ledger.records()) {
+        if (record.state == RegionState::Frozen) {
+            const auto bytes = fields.region_bytes(key);
+            EXPECT_FALSE(bytes.empty());
+            EXPECT_EQ(Fnv(bytes), record.frozen_digest);
+            EXPECT_FALSE(ledger.completed_work().contains(key));
+        }
+    }
+    ActiveRegionLedger restored;
+    FieldPageState reopened;
+    std::string error;
+    ASSERT_TRUE(ActiveRegionLedger::decode(ledger.encode(), restored, error)) << error;
+    ASSERT_TRUE(FieldPageState::parse(fields.serialize(), reopened, error)) << error;
+    for (int step = 0; step <= 2; ++step) {
+        if (step) {
+            ASSERT_NO_FATAL_FAILURE(advance(ledger, fields));
+            ASSERT_NO_FATAL_FAILURE(advance(restored, reopened));
+        }
+        EXPECT_EQ(ledger.canonical_bytes(), restored.canonical_bytes());
+        EXPECT_EQ(fields.serialize(), reopened.serialize());
+    }
 }
 
 TEST(FieldPageStateTest, ReferenceSlotsKeepNegativePageBoundariesInBounds) {
