@@ -23,6 +23,7 @@ uniform sampler2D u_environmentBrdf;
 uniform sampler2D u_sceneDepth;
 uniform sampler2D u_authoredSurface;
 uniform int u_authoredEnabled = 0;
+uniform float u_authoredModulation = 0.0;
 uniform int u_staticStudio = 0;
 uniform vec3 u_studioBackground = vec3(0.02, 0.025, 0.03);
 
@@ -967,8 +968,13 @@ void main() {
         markerGlow = Albedo * (markerEmissive * 6.0 * dayFade);
     }
 
+    // Alpha zero is legacy geometry. One preserves the original authored
+    // factor. Only the mask, never bare ground, can receive the field gain.
+    float response = clamp(authoredSurface.a - 1.0, 0.0, 1.0);
+    vec3 authoredGlow = authored ? authoredSurface.rgb *
+        (1.0 + response * clamp(aetherLocal, 0.0, 1.0) * u_authoredModulation) : vec3(0.0);
     vec3 color = ambient + Lo + crystalGlow + aetherGlow + markerGlow
-        + (authored ? authoredSurface.rgb : vec3(0.0)); // + emissive markers
+        + authoredGlow; // + emissive markers
 
 #ifdef LUMIN_DIAG_CONTRIBUTIONS
     // Linear terms before exposure/grade. Material views show the values lighting uses.
@@ -982,7 +988,7 @@ void main() {
     else if (u_contributionMode == 15) diagnosticValue = vec3(diagnosticShadow);
     else if (u_contributionMode == 16) diagnosticValue = vec3(ao);
     else if (u_contributionMode == 17) diagnosticValue = crystalGlow + aetherGlow + markerGlow
-        + (authored ? authoredSurface.rgb : vec3(0.0));
+        + authoredGlow;
     else if (u_contributionMode == 19) diagnosticValue = diagnosticSpecular + ambientSpecular * ao * skyVis;
     else if (u_contributionMode == 20) diagnosticValue = vec3(Roughness);
     else if (u_contributionMode == 21) diagnosticValue = vec3(Metallic);

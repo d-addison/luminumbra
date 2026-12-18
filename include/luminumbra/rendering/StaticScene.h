@@ -70,6 +70,10 @@ struct StaticMaterial {
     double alpha_cutoff = .5;
     bool double_sided = false;
     std::array<StaticTextureBinding, 5> textures;
+    // Identity defaults preserve the legacy glTF emissive factor and fallback.
+    double glow_intensity = 1, glow_pulse = 1, glow_response = 0;
+    double landmark_radius = 0;
+    std::string landmark_hum;
 };
 
 // Immutable validated generation, loaded by the real pinned PrefabAsset reader.
