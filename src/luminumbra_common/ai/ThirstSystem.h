@@ -24,6 +24,7 @@
 // creatures carry none — and any world with no creatures — does nothing, so the canonical
 // NetworkStateHash baseline stays byte-identical.
 
+#include "../core/Behavior.h"
 #include <algorithm>
 #include <array>
 #include <cstddef>
@@ -171,6 +172,7 @@ inline ThirstStats RunThirstOnTickImpl(entt::registry& reg,
         return stats; // empty roster -> pure no-op.
 
     // dt-scaled rates: the sim's fixed dt (~1/30s) gives the tuned per-second constants.
+    constexpr core::Resource thirst(&Comp::ThirstComponent::thirst, 0.0f, 1.0f);
     const float rise = tuning.rise_rate * dt;
     const float drink = tuning.drink_rate * dt;
 
@@ -193,7 +195,7 @@ inline ThirstStats RunThirstOnTickImpl(entt::registry& reg,
         ++stats.participants;
 
         // Thirst rises this tick (clamped).
-        th.thirst = ThirstClamp01(th.thirst + rise);
+        thirst.adjust(th, rise);
 
         // Find the nearest water hole (by squared distance; id-order breaks ties since the
         // first hole at a given distance wins the strict-less comparison).
@@ -234,7 +236,7 @@ inline ThirstStats RunThirstOnTickImpl(entt::registry& reg,
             // In range of the nearest hole: drink. Thirst falls (clamped >= 0). No wish — it
             // has arrived; the orchestrator can stop pulling it toward water.
             th.drinking = 1;
-            th.thirst = ThirstClamp01(th.thirst - drink);
+            thirst.adjust(th, -drink);
             ++stats.drinking;
             continue;
         }
