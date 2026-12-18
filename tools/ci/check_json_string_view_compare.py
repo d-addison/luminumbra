@@ -302,7 +302,7 @@ def scan_text(text: str, known_constants: set[str] | frozenset[str] = frozenset(
 def format_finding(path: str, finding: Finding) -> str:
     return (f"{path}:{finding.line}: json compared with a std::string_view "
             f"({finding.left} {finding.operator} {finding.right}); MSVC rejects this under C++20 "
-            f"(C2666). Use {HELPER}(json, view)")
+            f"with error C2666. Use {HELPER}(json, view)")
 
 
 def source_files(root: Path, targets: list[str]) -> list[Path]:
