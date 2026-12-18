@@ -780,6 +780,63 @@ TEST_F(ShaderScene, TerrainMaterialTransition) {
     ASSERT_FALSE(HasFailure());
     Save("terrain-blend", pixels);
     ASSERT_FALSE(HasFatalFailure());
+
+    // Across the pond bank, Soil gives way to Grass along X. World Y spans
+    // -1 to +1 m. Use the linear means, layers and tints from materials.json.
+    constexpr std::array<Vertex, 4> bank{
+        Vertex{{-1, -1, 0}, 2}, Vertex{{1, -1, 0}, 3}, Vertex{{-1, 1, 0}, 2}, Vertex{{1, 1, 0}, 3}};
+    glBufferSubData(GL_ARRAY_BUFFER, 0, sizeof(bank), bank.data());
+    glVertexAttrib3f(1, 0, 1, 0);
+    glUniform1i(Uniform("u_macroRockOverlay"), 1);
+    constexpr auto columns = std::to_array<glm::vec4>({
+        {0, .9f, 1, 0},
+        {0, .8f, 1, 0}, // surface properties
+        {1 / 255.f, 0, 3 / 64.f, 1},
+        {2 / 255.f, 0, 3 / 64.f, 1}, // texture layers
+        {0, 1, 0, 0},
+        {0, 1, 0, 0}, // scale
+        {1, .95f, .9f, 1},
+        {1, .96f, .9f, 1}, // tint
+    });
+    glActiveTexture(GL_TEXTURE0);
+    glTexSubImage2D(GL_TEXTURE_2D, 0, 2, 0, 2, 4, GL_RGBA, GL_FLOAT, columns.data());
+    constexpr auto layers = std::to_array<glm::vec4>({
+        {.5f, .5f, 1, 1}, // flat normal
+        {.114f, .061f, .041f, 1},
+        {.056f, .071f, .014f, 1},
+    });
+    glActiveTexture(GL_TEXTURE1);
+    glTexImage3D(GL_TEXTURE_2D_ARRAY, 0, GL_RGBA32F, 1, 1, 3, 0, GL_RGBA, GL_FLOAT, layers.data());
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    glReadPixels(0, 0, Size, Size, GL_RGB, GL_FLOAT, pixels.data());
+    ASSERT_EQ(glGetError(), GL_NO_ERROR);
+    const auto albedo = [&](std::size_t x, std::size_t y) {
+        const auto i = 3 * (y * Size + x);
+        return glm::vec3(pixels[i], pixels[i + 1], pixels[i + 2]);
+    };
+    // High ecology sky irradiance plus partial sun. Check the pink-bank
+    // detector's green trough in linear diffuse light, before the filmic grade.
+    const glm::vec3 light = glm::vec3(.228f, .452f, .921f) + .2f * glm::vec3(1.04f, .92f, .75f);
+    const glm::vec3 dry = albedo(0, 112);
+    const glm::vec3 drySoil(.114f, .061f * .95f, .041f * .90f);
+    const glm::vec3 grass(.056f, .071f * .96f, .014f * .90f);
+    EXPECT_LT(glm::length(dry - glm::mix(drySoil, grass, .5f / Size)), 1e-5f);
+    const glm::vec3 control = dry * light;
+    ASSERT_GT(std::min(control.r, control.b), control.g);
+    EXPECT_LT(glm::length(albedo(0, 16) - dry), 1e-5f);
+    for (const auto y : {56u, 64u, 72u}) {
+        SCOPED_TRACE(y);
+        const glm::vec3 soil = albedo(0, y);
+        const glm::vec3 lit = soil * light;
+        EXPECT_GE(lit.r, lit.g);
+        EXPECT_GE(lit.g, lit.b);
+        EXPECT_NEAR(soil.g, dry.g, 1e-5f);
+        // At pixel centres 0.5 and 64.5 the Soil shares are 127.5/128
+        // and 63.5/128. The change must track only that share.
+        EXPECT_LT(glm::length(albedo(64, y) - albedo(64, 112) - (soil - dry) * (63.5f / 127.5f)),
+                  1e-5f);
+    }
+    ASSERT_FALSE(HasFailure());
     ReleaseDraw();
     ShrubLeafReflectanceCutoutAndScaledNormals();
     ASSERT_FALSE(HasFatalFailure());
