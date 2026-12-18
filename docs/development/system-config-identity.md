@@ -218,7 +218,7 @@ revision 18, but the save marker is shared, so saves from revision 20 and earlie
 new world in both region modes.
 
 Revision 22 with active regions and revision 19 without them introduce
-layered terrain collision. Both profiles simulate
+[layered terrain collision](@ref terrain-layer-contacts). Both profiles simulate
 underground contacts. Peers and replays with the previous default identities
 `150e44861315f399` and `da1805258fa4487b` fail admission. Both save modes require
 the shared revision 22 marker, including worlds with caves disabled because

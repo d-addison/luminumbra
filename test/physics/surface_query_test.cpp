@@ -268,6 +268,7 @@ TEST(SurfaceQuery, TerrainMaterialMatchesSurfaceVertexMaterial) {
     const auto result =
         physics.audio_raycast(glm::vec3(8.0f, 20.0f, 8.0f), glm::vec3(8.0f, 0.0f, 8.0f));
     ASSERT_TRUE(result.hit);
+    EXPECT_NEAR(result.hit_point.y, 8.0f, 0.001f);
 
     // The terrain hit must classify through the SAME biome-aware function the
     // mesher uses, fed the hit point (whose y IS the cached terrain height).
