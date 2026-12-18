@@ -74,6 +74,14 @@ nlohmann::json Column(const SHIELD_WorldSystem& w, const Vec3& point) {
             {"source_mm", chunk->water_src_mm.empty() ? 0 : chunk->water_src_mm.at(cell)}};
 }
 
+TEST(WaterfallSurvey, SheetFlagsSeparateLiveSupportAndSubmission) {
+    EXPECT_EQ(ClassifyWaterfallSheet(12, 10, 1, 1, true, 12), WATERFALL_SHEET_HEALTHY);
+    EXPECT_EQ(ClassifyWaterfallSheet(12, 10, 1, 0, true, 12), WATERFALL_NOT_DRAWN);
+    EXPECT_EQ(ClassifyWaterfallSheet(12, 10, 0, 0, false), WATERFALL_SHEET_FLOATING);
+    EXPECT_EQ(ClassifyWaterfallSheet(12, 10, 1, 0, false),
+              WATERFALL_NOT_DRAWN | WATERFALL_SHEET_FLOATING);
+}
+
 TEST_F(WaterfallWorld, EveryDetectedLipAndLandingMeetsTheMesh) {
     const auto& w = *session.GetWorldSystem();
     WaterfallPass pass;
