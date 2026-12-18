@@ -13,8 +13,7 @@ TABLE = json.loads(Path(__file__).with_name("kit_finish.json").read_bytes())
 
 
 def extensions(document):
-    # Preserve the old declaration allowlist for documents without new finishes.
-    allowed = set(TABLE["legacy_extensions"])
+    allowed = set(TABLE["legacy_extensions"]) | {TABLE["emission"]["extension"]}
     materials = document.get("materials")
     if isinstance(materials, list):
         for material in materials:
@@ -272,7 +271,7 @@ def check_layers(kind, limits, extensions, refuse, record):
                 refuse(rule, f"{kind} needs {name} in [{low}, {high}]")
 
 
-def validate(validator, index, label, material, glass):
+def validate(validator, index, label, material, glass, emission):
     def refuse(rule, message):
         validator.add("material." + rule, f"{label}: {message}")
 
@@ -282,11 +281,12 @@ def validate(validator, index, label, material, glass):
     if not isinstance(kind, str) or kind not in TABLE["classes"] or (kind == "glass") != glass:
         return refuse("class", f"invalid {CLASS_KEY} {kind!r}, glass must also use a glass name")
     limits = TABLE["classes"][kind]
-    record = {"class": kind}
+    record = {"class": kind, **emission}
     validator.finish_records.append(record)
     extensions = material.get("extensions", {})
     if not isinstance(extensions, dict):
         return  # Already reported by the extension walk.
+    extensions = {k: v for k, v in extensions.items() if k != TABLE["emission"]["extension"]}
     if "layers" in limits:
         check_layers(kind, limits, extensions, refuse, record)
     elif extensions.keys() - set(TABLE["legacy_extensions"]):

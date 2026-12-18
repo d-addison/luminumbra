@@ -52,8 +52,14 @@ emissive images use the compiler's sRGB mode; normal and data maps use their
 respective linear modes. This profile accepts embedded PNG and JPEG images.
 
 Samplers retain glTF wrap/filter enumerants. Omitted values resolve to repeat,
-linear magnification and trilinear minification. `KHR_texture_transform` is the
-only accepted extension. Unsupported combinations are refused before publication.
+linear magnification and trilinear minification. Ordinary prefabs accept
+`KHR_texture_transform`. Kit finishes and explicit emission strengths select
+kit admission for the entire source GLB. Bake transforms for that profile
+and use the factor limits in `docs/prop-kit-contract.md`. The compiler checks
+the material-index readback against source fields and binds it by persistent
+material ID. Optional `emissive_strength` scales the linear factor and sRGB
+mask independently of `finish`, defaulting to 1. The `subsurface` finish
+retains thickness, attenuation colour and distance, and diffuse transmission.
 
 For textured MASK materials, coverage-preserving mip construction uses the
 authored cutoff divided by the base-color alpha factor. The descriptor retains
