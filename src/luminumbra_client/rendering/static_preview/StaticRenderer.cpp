@@ -6,6 +6,7 @@
 #include "../passes/LightingPass.h"
 #include "../passes/PassGlHelpers.h"
 #include "../passes/StaticDrawPass.h"
+#include "../rhi/gl/Resources.h"
 #include <glad/glad.h>
 #include <glm/gtc/type_ptr.hpp>
 #include <luminumbra/rendering/StaticRenderer.h>
@@ -243,12 +244,8 @@ StaticFrame StaticRenderer::Render(const RenderView& view,
             throw std::runtime_error("Missing specular contribution");
         auto& specular = inspection->specular_rgba;
         specular.resize(static_cast<size_t>(impl.width) * impl.height * 4);
-        glGetTextureImage(controls.contribution_texture,
-                          0,
-                          GL_RGBA,
-                          GL_FLOAT,
-                          static_cast<GLsizei>(specular.size() * sizeof(float)),
-                          specular.data());
+        if (!Rhi::Gl::read_texture_rgba32f(controls.contribution_texture, specular))
+            throw std::runtime_error("Specular contribution readback failed");
     } else {
         impl.lighting->execute(context);
     }
@@ -269,7 +266,14 @@ StaticFrame StaticRenderer::Render(const RenderView& view,
         // The lighting attachment is floating point. Conversion to RGBA8 alone
         // could silently turn NaN into a valid-looking channel.
         std::vector<float> color(pixels * 4);
-        glReadPixels(0, 0, gl_width, gl_height, GL_RGBA, GL_FLOAT, color.data());
+        if (!Rhi::Gl::read_attachment(impl.lighting->lighting_fbo().fbo_id,
+                                      0,
+                                      impl.width,
+                                      impl.height,
+                                      Rhi::Gl::AttachmentFormat::RGBA32F,
+                                      color.data(),
+                                      color.size() * sizeof(float)))
+            throw std::runtime_error("Lighting float readback failed");
         for (const auto* channels : {&color, &inspection->specular_rgba})
             if (!std::ranges::all_of(*channels, [](float v) { return std::isfinite(v); }))
                 throw std::runtime_error("non-finite lighting pixel");
@@ -277,15 +281,14 @@ StaticFrame StaticRenderer::Render(const RenderView& view,
     glBindFramebuffer(GL_READ_FRAMEBUFFER, impl.gbuffer.fbo_id);
     if (inspection) {
         inspection->albedo_roughness.resize(pixels * 4);
-        glReadBuffer(GL_COLOR_ATTACHMENT2);
-        glReadPixels(0,
-                     0,
-                     gl_width,
-                     gl_height,
-                     GL_RGBA,
-                     GL_UNSIGNED_BYTE,
-                     inspection->albedo_roughness.data());
-        glReadBuffer(GL_COLOR_ATTACHMENT0);
+        if (!Rhi::Gl::read_attachment(impl.gbuffer.fbo_id,
+                                      2,
+                                      impl.width,
+                                      impl.height,
+                                      Rhi::Gl::AttachmentFormat::RGBA8,
+                                      inspection->albedo_roughness.data(),
+                                      inspection->albedo_roughness.size()))
+            throw std::runtime_error("Albedo/roughness readback failed");
     }
     glReadPixels(0, 0, gl_width, gl_height, GL_DEPTH_COMPONENT, GL_FLOAT, frame.depth32f.data());
     if (glGetError() != GL_NO_ERROR)

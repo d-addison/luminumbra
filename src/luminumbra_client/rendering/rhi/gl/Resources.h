@@ -5,6 +5,9 @@
 #include "LegacyResources.h"
 #include "ResourceTable.h"
 
+#include <cstddef>
+#include <span>
+
 namespace Luminumbra::Rendering::Rhi {
 class SceneGeometry;
 }
@@ -20,6 +23,20 @@ bool validate_stage(const SceneDraw&);
 bool draw_scene(const SceneDraw&, std::span<const TextureBinding>);
 WaterResult draw_water(const WaterDraw&, std::span<const TextureBinding>);
 bool color_attachment(u32 fbo, u32 index, Extent& extent, u32& texture);
+enum class AttachmentFormat {
+    RGBA8,
+    RGBA32F
+};
+// Synchronous full-attachment readback for offline inspection tools. Restores
+// the read framebuffer, read buffer and pack state.
+bool read_attachment(u32 fbo,
+                     u32 index,
+                     u32 width,
+                     u32 height,
+                     AttachmentFormat format,
+                     void* destination,
+                     std::size_t bytes);
+bool read_texture_rgba32f(u32 texture, std::span<float> destination);
 bool draw_glass(const GlassAccum&);
 bool resolve_glass(const GlassResolve&);
 
