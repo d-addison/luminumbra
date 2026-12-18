@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -34,9 +35,10 @@ def stub_path_header(directory):
     Git for Windows' launcher prepends its own /mingw64/bin and /usr/bin to PATH, so the real git
     would win over a stub placed on PATH from Python; prepending inside the script keeps it first.
     """
+    quoted = shlex.quote(directory.as_posix())
     if sys.platform == "win32":
-        return f'export PATH="$(cygpath -u \'{directory.as_posix()}\'):$PATH"\n'
-    return f'export PATH=\'{directory.as_posix()}\':"$PATH"\n'
+        return f'export PATH="$(cygpath -u {quoted}):$PATH"\n'
+    return f'export PATH={quoted}:"$PATH"\n'
 
 
 SPEC = importlib.util.spec_from_file_location("release_cut", SCRIPT)
@@ -1831,6 +1833,19 @@ class WorkflowTests(unittest.TestCase):
     def setUpClass(cls):
         cls.workflow = (ROOT / ".github/workflows/release-cut.yml").read_text(encoding="utf-8")
         cls.release = (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
+
+    def test_stub_path_header_quotes_apostrophes_in_both_shells(self):
+        directory = Path("O'Brien profile") / "commands"
+        for platform in ("linux", "win32"):
+            with self.subTest(platform=platform):
+                with patch.object(sys, "platform", platform):
+                    header = stub_path_header(directory)
+                script = ('cygpath() { [[ $# == 2 && $1 == -u ]] && printf "%s" "$2"; }\n'
+                          'PATH=original\n' + header + 'printf "%s" "$PATH"\n')
+                result = subprocess.run([BASH, "--noprofile", "--norc"], input=script, capture_output=True,
+                                        text=True, encoding="utf-8", timeout=HANG_GUARD_SECONDS)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout, directory.as_posix() + ":original")
 
     def test_cut_triggers_and_top_level_permissions(self):
         triggers = self.workflow.split("on:\n", 1)[1].split("\npermissions:", 1)[0]
