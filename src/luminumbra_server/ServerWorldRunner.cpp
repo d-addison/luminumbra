@@ -1,5 +1,6 @@
 #include "ServerWorldRunner.h"
 
+#include "RegionalHashes.h"
 #include "ServerStreamingBudget.h"
 
 #include <algorithm>
@@ -1851,4 +1852,18 @@ ServerWorldRunner::Shutdown(world::WorldStateSaveReport* shutdown_save_report) {
     return m_shutdownResult;
 }
 
+} // namespace Luminumbra::Server
+
+namespace Luminumbra::Server {
+RegionalHashes RegionalHashes::Capture(const world::GameSession& session,
+                                       const std::string& ledger_bytes,
+                                       const std::string& page_bytes) {
+    const auto digest = [](const std::string& bytes) {
+        return bytes.empty() ? std::string{} : Persistence::StableChecksum(bytes);
+    };
+    return {digest(ledger_bytes),
+            luminumbra::ai::ComputeEcologySubHash(session.GetRegistry()),
+            digest(session.GetGroundObjects().canonical_bytes()),
+            digest(page_bytes)};
+}
 } // namespace Luminumbra::Server

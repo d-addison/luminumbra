@@ -413,8 +413,12 @@ SweepFault IntegrateAndConstrain(BodyState& state,
         }
         const SweepHit* hit = nullptr;
         for (const auto& candidate_hit : cast.hits) {
+            // After clipping our inward component the peer resolves its own
+            // approach. Its frozen proposal must not consume every tangent pass.
+            const bool peer_clipped = candidate_hit.target.kind == CandidateKind::BodyShape &&
+                                      Dot(remaining, FromNormal(candidate_hit.normal)) >= 0;
             const bool sliding = candidate_hit.toi == 0 &&
-                                 candidate_hit.closing_mm <= kSlideToleranceMm &&
+                                 (candidate_hit.closing_mm <= kSlideToleranceMm || peer_clipped) &&
                                  std::find(touched.begin(),
                                            touched.begin() + static_cast<std::ptrdiff_t>(clips),
                                            candidate_hit.target) !=
@@ -444,7 +448,8 @@ SweepFault IntegrateAndConstrain(BodyState& state,
 
         const bool walkable = Walkable(hit->normal);
         const Vec3i flat{remaining.x, 0, remaining.z};
-        if (!walkable && was_grounded && flat != Vec3i{} && !result.stepped) {
+        if (!walkable && was_grounded && flat != Vec3i{} && !result.stepped &&
+            hit->target.kind != CandidateKind::BodyShape) {
             StepAttempt attempt;
             if (const auto f =
                     TryStep(shapes, view, pos, yaw, flat, window, profile, budget, result, attempt);
