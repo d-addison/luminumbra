@@ -7,6 +7,7 @@
 #include "FarLodSystem.h"
 #include "Shader.h"
 #include "UploadBudget.h"
+#include "WeatherOverlayModel.h"
 #include "luminumbra_common/systems/SHIELD_WorldSystem.h"
 #include "passes/AerialPass.h"
 #include "passes/FroxelPass.h"
@@ -862,9 +863,11 @@ bool RenderPipeline::capture_terrain_coverage(const std::filesystem::path& out_d
             {"enabled", m_cloud_state.enabled},
             {"coverage", m_cloud_state.coverage_amount},
             {"scroll_offset", {m_cloud_state.scroll_offset.x, m_cloud_state.scroll_offset.y}}};
-        receipt["weather"] = {{"driven", m_weather_state.driven},
-                              {"rain_intensity", m_weather_state.rain_intensity},
-                              {"fog_density", m_weather_state.fog_density}};
+        const auto weather = ResolveWeatherOverlayState(
+            get_weather_state(), get_weather_type(), get_weather_intensity());
+        receipt["weather"] = {{"driven", weather.driven},
+                              {"rain_intensity", weather.rain_intensity},
+                              {"fog_density", weather.fog_density}};
         receipt["lighting_source_scope"] = "raw_pass_inputs_and_composites_not_additive_terms";
         receipt["unavailable_terms"] = {"canopy_visibility_no_standalone_target"};
         if (!WriteFloatPlane(

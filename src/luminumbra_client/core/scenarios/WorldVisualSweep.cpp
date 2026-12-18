@@ -4,6 +4,7 @@
 
 #include <glad/glad.h>
 
+#include "core/FoliageDirectory.h"
 #include "core/Log.h"
 #include "core/RuntimeScenarioHarness.h"
 #include "core/scenarios/ScenarioCommon.h"
@@ -247,7 +248,7 @@ bool RunWorldVisualSweep(const WorldVisualSweepDeps& deps) {
     if (foliage != nullptr) {
         foliage->set_enabled(true);
         foliage_ready = foliage->load_scatter_set(
-            deps.root_dir / "data/common/foliage/scatter_set.json",
+            ResolveFoliageDirectory(deps.root_dir) / "scatter_set.json",
             world_system->biomes_enabled() ? &world_system->biome_table() : nullptr,
             world_system->get_seed(),
             glm::vec2(game_session->GetMetadata().spawnPoint.x,
