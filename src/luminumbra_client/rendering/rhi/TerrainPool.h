@@ -13,6 +13,9 @@ namespace Luminumbra {
 struct VoxelVertex;
 
 namespace Rendering::Rhi {
+namespace Gl {
+class Resources;
+}
 
 // Context-thread owner of the vertex and index stores for terrain buckets.
 // Each block has one geometry generation. Its suballocations have independent
@@ -45,11 +48,6 @@ public:
 
     struct Block {
         GeometryHandle geometry;
-        // Read-only compatibility aliases for the remaining direct draws
-        // and inventory. Only the adapter owns or maps these objects.
-        u32 vao = 0;
-        u32 vbo = 0;
-        u32 ebo = 0;
         u32 vertex_capacity = 0;
         u32 index_capacity = 0;
         u32 vertex_high_water = 0;
@@ -117,6 +115,7 @@ public:
 
 private:
     friend class TerrainStream;
+    friend class Gl::Resources;
     struct Storage;
     struct Reuse;
     std::unique_ptr<Storage> m_storage;

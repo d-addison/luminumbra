@@ -17,7 +17,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from compile_shaders import REPO_ROOT as ROOT, ShaderError, Source, lines, read_source
 
 CLIENT = "src/luminumbra_client/"
-BAKE = CLIENT + "rendering/ImpostorBake.cpp"
+BAKE = CLIENT + "rendering/rhi/gl/AtlasBake.cpp"
 SKY = CLIENT + "rendering/SkyAtmosphereLut.ipp"
 RML = CLIENT + "rendering/rhi/gl/UiPrograms.cpp"
 IMGUI_HOST = CLIENT + "rendering/rhi/gl/ImGuiBackend.cpp"

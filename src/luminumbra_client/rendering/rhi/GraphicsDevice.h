@@ -4,6 +4,7 @@
 #include "RhiBackend.h"
 
 #include <span>
+#include <string>
 #include <string_view>
 #include <variant>
 
@@ -143,11 +144,24 @@ struct Blit {
 struct ComputeDispatch;
 struct SceneDraw;
 struct ShadowDraw;
+struct ParticleDraw;
+struct WaterfallDraw;
 struct WaterDraw;
 struct WaterResult;
 struct StaticBatch;
+struct GBufferBegin;
+struct GBufferProgram;
+struct SkinnedDraw;
+struct SkinnedCasterDraw;
+struct InstanceDraw;
+struct CasterDraw;
+struct ImpostorDraw;
 struct GlassAccum;
 struct GlassResolve;
+struct AtlasBake;
+class BakedAtlas;
+struct FoliageDraw;
+struct FoliageResult;
 
 class CommandEncoder {
 public:
@@ -165,8 +179,19 @@ public:
     copy_color(const RenderResourceRegistry&, TargetHandle, TextureHandle, Extent) = 0;
     [[nodiscard]] virtual bool draw_shadow(const ShadowDraw& draw) = 0;
     [[nodiscard]] virtual bool draw_static(const StaticBatch& batch) = 0;
+    [[nodiscard]] virtual FoliageResult draw_foliage(const FoliageDraw& draw) = 0;
     [[nodiscard]] virtual bool draw_scene(const SceneDraw& draw) = 0;
+    [[nodiscard]] virtual bool draw_particles(const ParticleDraw& draw) = 0;
+    [[nodiscard]] virtual bool draw_waterfalls(const WaterfallDraw& draw) = 0;
     [[nodiscard]] virtual WaterResult draw_water(const WaterDraw& draw) = 0;
+    [[nodiscard]] virtual BakedAtlas bake_atlas(const AtlasBake&, std::string& error) = 0;
+    [[nodiscard]] virtual bool begin_gbuffer(const GBufferBegin&) = 0;
+    [[nodiscard]] virtual bool bind_gbuffer(const GBufferProgram&) = 0;
+    [[nodiscard]] virtual bool draw_skinned(const SkinnedDraw&) = 0;
+    [[nodiscard]] virtual bool draw_skinned_caster(const SkinnedCasterDraw&) = 0;
+    [[nodiscard]] virtual bool draw_instances(const InstanceDraw&) = 0;
+    [[nodiscard]] virtual bool draw_casters(const CasterDraw&) = 0;
+    [[nodiscard]] virtual bool draw_impostors(const ImpostorDraw&) = 0;
     [[nodiscard]] virtual bool draw_glass(const GlassAccum& draw) = 0;
     [[nodiscard]] virtual bool resolve_glass(const GlassResolve& draw) = 0;
 };
