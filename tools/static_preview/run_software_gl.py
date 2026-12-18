@@ -68,7 +68,7 @@ def main():
     destination.add_argument('--output')
     # Repeatable registrations get a fresh child directory per invocation.
     destination.add_argument('--output-parent')
-    parser.add_argument('--profile', choices=('static-preview', 'shader-scenes'), default='static-preview')
+    parser.add_argument('--profile', choices=('static-preview', 'shader-scenes', 'matlib'), default='static-preview')
     args = parser.parse_args()
     if args.output:
         output = Path(args.output)
@@ -118,6 +118,8 @@ def main():
                 raise RuntimeError(f'Production software rendering tests exited {result.returncode}')
             root = ET.parse(output / 'tests.xml').getroot()
             expected = SHADER_CASES if args.profile == 'shader-scenes' else EXPECTED_CASES
+            if args.profile == 'matlib':
+                expected = {('MaterialLibraryGL', 'SharedPartsAndLinearTile')}
             validate_report(root, expected)
             print(f'Software GL: {len(expected)} exact {args.profile} cases passed; artifacts: {output}')
     finally:
