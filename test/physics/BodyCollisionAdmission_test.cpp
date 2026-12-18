@@ -683,6 +683,23 @@ void ExpectUnknownSpaceBlocks(const body::PreparedCollisionView& view_c) {
 
 } // namespace
 
+TEST(BodyCollisionAdmission, BodyViewKeepsThisTicksCreatureColumns) {
+    // A creature ring is admitted before the body view is reserved. The view rebuilds
+    // the private terrain, so it must carry that ring for the rest of the same tick.
+    Rig rig(true);
+    const std::array<glm::vec3, 1> anchors{Centre(0, 0)};
+    const std::array<glm::vec3, 1> creatures{Centre(20, 20)};
+    const auto owners = OwnersAt({{0, 0}});
+    ASSERT_TRUE(rig.physics.prepare_simulation_collisions(anchors, 1, creatures));
+    ASSERT_EQ(rig.physics.simulation_collision_sample_count(), 18u);
+    ASSERT_TRUE(rig.physics.prepare_collision_view(owners, {}, 1).ok());
+    EXPECT_EQ(rig.physics.simulation_collision_sample_count(), 18u);
+
+    // Candidates belong to one tick: a view for the next one does not inherit them.
+    ASSERT_TRUE(rig.physics.prepare_collision_view(owners, {}, 2).ok());
+    EXPECT_EQ(rig.physics.simulation_collision_sample_count(), 9u);
+}
+
 TEST(BodyCollisionAdmission, StableGeometry) {
     ASSERT_NO_FATAL_FAILURE(ExpectTerrainSplitMatchesJolt());
 

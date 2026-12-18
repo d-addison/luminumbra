@@ -241,11 +241,37 @@ def durable_image(events, upto=None, *, identities=None):
     return result(identities) if callable(result) else result
 
 
+def durable_images(events, after):
+    """Walk each durable tree in order, retaining only the current image."""
+    for sequence, current in _images(events):
+        if sequence > after:
+            yield sequence, current()
+
+
 def first_durable_sequence(events, member_path, final_bytes, after=0):
     """First sequence whose durable tree contains exactly final_bytes at path."""
     safe_path(member_path)
-    for sequence, current in _images(events):
-        if sequence > after and current().get(member_path) == final_bytes:
+    for sequence, image in durable_images(events, after):
+        if image.get(member_path) == final_bytes:
+            return sequence
+    return None
+
+
+def first_parent_sync(events, member_path, final_bytes, after):
+    """Find a successful namespace barrier in this retry, even for matching bytes."""
+    parents = [str(path) if path.parts else "" for path in PurePosixPath(safe_path(member_path)).parents]
+    for event, (sequence, current) in zip(events, _images(events)):
+        if sequence <= after or event["event"] != "fsync_dir":
+            continue
+        identities = {}
+        image = current(identities)
+        # For an initial creation even the index directory may be missing.
+        # Only a sync of the nearest surviving directory proves that absence.
+        parent = next((path for path in parents if path in identities), None)
+        if (parent is not None and parent not in image
+                and identities[parent] == (event["dev"], event["ino"])
+                and image.get(member_path) == final_bytes
+                and (member_path in identities) == (final_bytes is not None)):
             return sequence
     return None
 

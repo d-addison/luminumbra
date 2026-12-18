@@ -102,9 +102,10 @@ Extraction stages under `--root` (default `build/parts-library/`) and publishes
 `<key>/<sha256>/` only after the exact inventory and hashes pass.
 
 CTest runs the bundle controls and admits every kit. It validates each distinct
-GLB with `tools/blender/validate_glb.py`, calls `LoadWorldContentKit` with the
+GLB against the [kit GLB profile](@ref prop-kit-glb-profiles) with
+`tools/blender/validate_glb.py --profile kit`, calls `LoadWorldContentKit` with the
 shipping Atlas table, bindings and reviewed pin, then reads back the mesh and
-any clips produced by `asset_processor`. No Blender installation is required.
+any clips produced by `asset_processor` with `--kit`. No Blender installation is required.
 For each pinned sound file, the checker joins the candidate to the shipping
 bank and runs `PartAudio.*` against those bindings. The suite uses temporary
 mono PCM and the null device at 48 kHz with 480 frames per callback. It

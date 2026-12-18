@@ -3,13 +3,14 @@
 
 A gate CI never runs isn't a gate: these fixtures pin every objective flag the
 WorldVisualSweep critique can raise, so a threshold edit that silently stops
-catching a defect fails here. Pure numpy (no Pillow / no disk) -- each fixture
-builds a synthetic RGB array that should trip exactly the targeted defect and
-asserts analyze_array() raises it. Run directly; exits non-zero on any failure.
+catching a defect fails here. Most fixtures use synthetic RGB arrays. The plant
+checks also exercise the PPM and material mask reader in a temporary directory. Run directly; exits non-zero on any failure.
 
   python tools/test_visual_critique.py
 """
 import json, os, sys
+import tempfile
+from pathlib import Path
 from unittest.mock import mock_open, patch
 import numpy as np
 
@@ -428,6 +429,23 @@ for name, cell in (("noon", noon_cell), ("dusk", dusk_cell)):
           expect_absent=sorted(tfd.fd.FLAGS))
 json.dumps(vc.analyze_array(tfd.with_fog_wedge(tfd.fog_scene()), dusk_cell)["metrics"])  # JSON-serialisable
 
+# The plant gate sees the mask alone, even against more saturated grass.
+with tempfile.TemporaryDirectory() as directory:
+    path = Path(directory) / 'frame_0059.ppm'
+    path.with_suffix('.grow.pgm').write_bytes(
+        b'P5\n12 10\n255\n' + bytes([201])*20 + bytes([202])*4 + bytes([3])*96)
+    def plant_scene(leaf, grass):
+        path.write_bytes(b'P6\n12 10\n255\n' + bytes(leaf)*20 + bytes((80, 70, 60))*4 + bytes(grass)*96)
+        return vc.analyze_scene(path)
+    neon, sage = (5, 240, 10), (88, 126, 76)
+    assert 'PLANT_OVERSATURATED' in plant_scene(neon, sage)['flags']
+    clean = plant_scene(sage, neon)
+    assert 'PLANT_OVERSATURATED' not in clean['flags']
+    assert clean['metrics']['plant_pixels'] == 24
+    # With four bark pixels at 0.25 saturation, the leaf limit is 0.73.
+    assert 'PLANT_OVERSATURATED' in plant_scene((26, 100, 26), sage)['flags']
+    assert 'PLANT_OVERSATURATED' not in plant_scene((28, 100, 28), sage)['flags']
+
 # A moon is expected only where the camera projects it above the horizon.
 # Noon is time zero. At midnight and neutral tilt the moon is at (0,1,-.2).
 night = dict(tod="night", weather="clear", time_of_day=.5, cloud_coverage=0.,
@@ -538,7 +556,7 @@ def check_chunk_edges():
 check_chunk_edges()
 
 # --- the blocking-flag registry must cover every flag these fixtures raise ---
-raised = {"DEAD_BLACK_FRAME", "FLAT_DARK_NO_DETAIL", "WASHED_OUT", "GREEN_SKY_SPECKLE",
+raised = {"PLANT_OVERSATURATED", "DEAD_BLACK_FRAME", "FLAT_DARK_NO_DETAIL", "WASHED_OUT", "GREEN_SKY_SPECKLE",
           "CLOUDS_FLAT_NO_STRUCTURE", "AURORA_AT_DUSK", "FOLIAGE_SPARSE",
           "NIGHT_STORM_TOO_BLACK", "SKY_VERTICAL_SEAM", "DUSK_DOME_NO_BLUE",
           "SKY_DECK_STREAKS_NATIVE", "SKY_DECK_FLAT_NATIVE", "HORIZON_ROW_STEP",

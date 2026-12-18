@@ -52,11 +52,11 @@ already configured checkout, run the following with a new empty output
 directory outside every checkout.
 
 ```sh
-cmake --build build/clang --target recovery_qualification_worker --parallel 2
+cmake --build build/clang --target recovery_qualification_worker --parallel 1
 ctest --test-dir build/clang -R '^RecoveryQualificationWorker\.Run$' --output-on-failure
 out=$(mktemp -d)
 python3 -B tools/persistence/recovery_qualification_runner.py \
-  --worker build/clang/bin/recovery_qualification_worker --out-dir "$out"
+  --worker build/clang/bin/recovery_qualification_worker --out-dir "$out" --require-linux-model
 ```
 
 CTest runs the matrix in disposable process sandboxes and checks the Linux
@@ -93,6 +93,13 @@ The shim records actual successful flushes in `LUM_PL_LOG` with file bytes
 in `LUM_PL_BLOBS`. The runner checks recovery, a second `NothingToDo`
 recovery, and a read-only inspection. `tools/persistence/recovery_cell_validator.py`
 checks receipts, journal records, index digests, ordering and final durability.
+When index bytes already match, the retry needs a fresh sync of the index
+parent before a payload change becomes durable. For a missing index the
+nearest surviving parent supplies the barrier. A shared parent sync may
+confirm a payload unlink that happened before the retry. For an explicit
+abort the validator starts checking rollback at the last durable forward
+write in the fixture. It checks the subsequent recovery separately. The
+final durable namespace must omit the journal directory even when empty.
 
 For a simulated reset the runner retains a copy of the last fsynced tree
 under `powerloss/save`. Native ownership binds device and inode identities.
@@ -106,8 +113,10 @@ this way stays unevaluated with a reason.
 Keep `verdict.json` and the per-cell `cell.json`, `validator.json`,
 `images/`, phase logs, results and blobs together. A missing worker leaves
 the matrix unevaluated. A malformed record fails its cell. The default exit
-code permits unevaluated cells, so inspect the counts. `--require-complete`
-also fails on any unevaluated cell, including the Windows lanes.
+code permits unevaluated cells. `--require-linux-model` requires all 18
+Linux cells, including the six simulated resets. The 36 Windows cells stay
+unevaluated. `--require-complete` still fails on any unevaluated cell,
+including the Windows lanes.
 
 ### Diagnostic evidence
 

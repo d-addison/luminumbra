@@ -6,9 +6,6 @@ project(Luminumbra VERSION "${LUMINUMBRA_VERSION_NUMERIC}" LANGUAGES C CXX)
 
 include(CTest)
 
-# Header contracts have no game, content or third-party dependencies.
-add_subdirectory(tools/sdk)
-
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
@@ -241,6 +238,13 @@ function(luminumbra_pin_fp_determinism TARGET_NAME)
     target_compile_options(${TARGET_NAME} ${_lpfd_scope} -ffp-contract=off)
   endif()
 endfunction()
+
+# SDK targets are independent of the composed hosts and their dependencies.
+add_subdirectory(tools/sdk)
+foreach(_service IN ITEMS luminumbra_runtime luminumbra_simulation_clock luminumbra_commands)
+  luminumbra_configure_first_party_target(${_service})
+  luminumbra_pin_fp_determinism(${_service})
+endforeach()
 
 luminumbra_configure_engine_version()
 

@@ -125,8 +125,9 @@ struct SimulationIdentityValues {
     // per regional capture and checkpoint, pending event and retained energy hash
     // bindings, and idle region eviction without streamed residency.
     // Revision 20 adds indexed plant persistence, which also applies without regions.
-    static constexpr std::uint32_t kAuthorityRulesRevision = 20;
-    // Every revision 18 and 19 rule is gated on active regions; sessions without
+    // Revision 21 adds regional creature tiers, coarse steps and controller continuation.
+    static constexpr std::uint32_t kAuthorityRulesRevision = 21;
+    // Every revision 18, 19 and 21 rule is gated on active regions; sessions without
     // them advance and hash exactly as under revision 17, except that revision 18
     // adds indexed plant persistence in both region modes.
     static constexpr std::uint32_t kNonRegionalAuthorityRulesRevision = 18;
