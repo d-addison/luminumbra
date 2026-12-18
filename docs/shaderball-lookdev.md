@@ -14,7 +14,7 @@ The sample for a class is a ball with factor values and a cloth plane. The cloth
 2x2-texel weave whose two cells use the low and high ends of the class roughness,
 metallic and base colour ranges, so one image exercises the whole band. The capture
 renders through the production static geometry pass and deferred `LightingPass`
-(see [the static preview](@ref static-preview)).
+(see [the static preview](static-preview.md)).
 
 ## Look-dev workflow {#shaderball-lookdev-workflow}
 

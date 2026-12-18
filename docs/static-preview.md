@@ -1,4 +1,4 @@
-# Installed static prefab preview {#static-preview}
+# Installed static prefab preview
 
 The optional static preview module renders a pinned compiled prefab through the
 production static geometry pass and deferred `LightingPass`. Its host loads an

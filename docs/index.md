@@ -43,7 +43,7 @@ See [world format compatibility](engine-guide.md).
   the commands and default-seed findings for prop, roof and terrain seam checks.
 - [Installed static prefab preview](static-preview.md) describes the neutral
   production renderer, supported materials, camera and capture evidence.
-- [Shader-ball look-dev suite](shaderball-lookdev.md) shows every finish class under
+- [Shader-ball look-dev suite](@ref shaderball-lookdev) shows every finish class under
   five pinned rigs and fails a finish that leaves its class bands.
 - [Persistent viewport host](persistent-viewport.md) describes authenticated
   complete-state updates and installed-host acceptance, with remaining Blender work.
