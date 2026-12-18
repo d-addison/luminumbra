@@ -13,6 +13,9 @@ inline constexpr char kTreeMeshPrefix[] =
 // Returns an actionable setup error, or an empty string after verifying every file.
 std::string VerifyGameAssets(const std::filesystem::path& root);
 
+// Previews may run even when world entry is refused. Only select a verified pack.
+std::filesystem::path FoliageDirectory(const std::filesystem::path& root);
+
 // Streaming SHA-256 used to verify the acquisition manifest's exact file identities.
 std::string AssetFileSha256(const std::filesystem::path& path);
 
