@@ -29,6 +29,7 @@ __declspec(dllexport) extern const int AmdPowerXpressRequestHighPerformance = 1;
 #include "app/GraphicsStartup.h"
 #include "app/HangWatchdog.h"
 #include "app/InputCallbacks.h"
+#include "app/KitBrowserPanel.h"
 #include "app/MenuScreens.h"
 #include "app/ProcgenPalettes.h"
 #include "app/QualificationBake.h"
@@ -100,6 +101,7 @@ __declspec(dllexport) extern const int AmdPowerXpressRequestHighPerformance = 1;
 #include "luminumbra_common/core/SystemConfig.h" // user.* video/audio/controls settings
 #include "luminumbra_common/core/WaterAttribution.h"
 #include "luminumbra_common/game/CodexView.h" // pure presentation model for the codex browse screen
+#include "luminumbra_common/game/ItemCatalogue.h"
 #include "luminumbra_common/game/Objectives.h" // progression goals surfaced on the HUD
 #include "luminumbra_common/game/PhotoMode.h" // photo-capture feature: photo-mode capture loop (read-only observer)
 #include "luminumbra_common/network/NetworkLoopbackAuthority.h"
@@ -4158,6 +4160,21 @@ int main(int argc, char* argv[]) {
     };
     AuthoringTools authoring(root_dir, g_systemConfig);
     AuthoringPreview authoringPreview;
+    KitBrowserPanel kitBrowser(root_dir, [&](const std::string& item, glm::dvec3 position) {
+        if (!worldAvailable().available || scenario_config.active() || !DeveloperUiAllowed(g_app))
+            return false;
+        luminumbra::game::ItemCatalogue catalogue;
+        std::string error;
+        if (!luminumbra::game::ItemCatalogue::load(
+                root_dir / luminumbra::game::ItemCatalogue::kRelativePath, catalogue, error) ||
+            !catalogue.ValidateGameAdmission(error))
+            return false;
+        const auto* row = catalogue.FindByName(item);
+        return row &&
+               gameSession->SpawnGroundObject(
+                   row->type, Luminumbra::Vec3(position), row->despawn_after, row->payload) != 0;
+    });
+    widgetServices["assets.kits"] = kitBrowser.Widget(worldAvailable);
     widgetServices["assets.models"] = {{}, [&](Developer::DeveloperFrameAdapter&) {
                                            authoring.Models();
                                        }};
@@ -5889,6 +5906,17 @@ int main(int argc, char* argv[]) {
         GameState currentState = entry_activated_this_frame ? GameState::WORLD_LOADING
                                                             : gameStateManager.GetCurrentState();
 
+        try {
+            kitBrowser.BeginFrame(renderPipeline,
+                                  currentState == GameState::IN_GAME && DeveloperUiAllowed(g_app) &&
+                                      developerConsole.Widgets().Visible("assets.kits"),
+                                  currentState == GameState::IN_GAME && g_app.capture.scene_active);
+        } catch (const std::exception& error) {
+            LUMINUMBRA_CORE_ERROR("Kit preview refused: {}", error.what());
+            exit_code = 2;
+            break;
+        }
+
         // Frame audio — 3D listener, player footsteps, and the living-world
         // rain/creature-call region (app/FrameAudio.cpp).
         UpdateFrameAudio(g_app,
@@ -7338,6 +7366,13 @@ int main(int argc, char* argv[]) {
                          .benchmark = !g_app.capture.render_benchmark_path.empty(),
                          .headless = hidden_window || g_windowState.mode == WindowMode::Headless,
                          .test_harness = sky_test_harness});
+                    try {
+                        kitBrowser.Submit(renderPipeline, *g_camera);
+                    } catch (const std::exception& error) {
+                        LUMINUMBRA_CORE_ERROR("Kit preview failed: {}", error.what());
+                        exit_code = 2;
+                        break;
+                    }
                     const auto scene_budget_begin = begin_budget_frame();
                     renderPipeline.set_diagnostic_capture_armed(
                         !g_rb_active ||

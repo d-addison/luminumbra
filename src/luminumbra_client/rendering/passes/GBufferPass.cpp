@@ -1127,6 +1127,9 @@ GBufferDrawStats GBufferPass::execute(const RenderContext& ctx,
             CreateGBufferTargets(
                 m_gbuffer, *ctx.registry, ctx.internal_w(), ctx.internal_h(), true);
         }
+    } else if (!ctx.frozen_replay) {
+        // Closing the kit browser must release the last snapshot and its GPU resources.
+        m_authored_pass.reset();
     }
     const Camera& camera = *ctx.camera;
 
