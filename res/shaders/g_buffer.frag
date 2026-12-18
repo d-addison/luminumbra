@@ -524,16 +524,6 @@ void terrainSurface(uint materialId, vec3 worldPos, vec3 dx, vec3 dy, vec3 surfa
     // Calibrate each source before rock substitution and coverage blending.
     baseAlbedo *= albedoScale * albedoTint;
 
-    // The underwater Soil palette reaches the exposed bank at SEA_LEVEL (0 m).
-    // Cool skylight and partial sun turn its red-brown plate pink there. Give
-    // the silt Sand's R/G and B/G ratios (materials.json means after tint),
-    // retaining Soil's texture and green reflectance. Cover the 15 cm shore
-    // transition in water.frag and fade back to ordinary Soil within 0.5 m.
-    if (u_macroRockOverlay == 1 && materialId == 2u) {
-        float bank = 1.0 - smoothstep(0.15, 0.5, abs(worldPos.y));
-        baseAlbedo *= mix(vec3(1.0), vec3(0.81, 1.0, 0.52), bank);
-    }
-
     // Natural ground, including sand, exposes rock on steep faces. Flat sand
     // keeps its calibrated reflectance. Jitter is bounded to +/-0.09, so slopes
     // at or above 0.89 need no noise evaluation or additional texture samples.
