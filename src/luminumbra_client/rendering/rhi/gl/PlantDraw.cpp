@@ -91,14 +91,22 @@ void PlantDraw::init_buffers() {
     storage_ = std::move(next);
 }
 
-u32 PlantDraw::native_vertex_buffer() const {
-    return storage_ ? storage_->vertices.name : 0;
-}
-
 void PlantDraw::destroy_buffers() {
     storage_.reset();
     signature_ = 0;
     count_ = 0;
+}
+
+std::vector<PlantVertex> PlantDraw::read_vertex_store() const {
+    if (!storage_ || !storage_->vertices.name)
+        return {};
+    std::vector<PlantVertex> mesh(static_cast<std::size_t>(storage_->vertices.capacity) /
+                                  sizeof(PlantVertex));
+    glGetNamedBufferSubData(storage_->vertices.name,
+                            0,
+                            static_cast<GLsizeiptr>(mesh.size() * sizeof(PlantVertex)),
+                            mesh.data());
+    return mesh;
 }
 
 void PlantDraw::set_plants(std::span<const PlantVertex> vertices,

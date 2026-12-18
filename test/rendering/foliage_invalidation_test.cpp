@@ -216,6 +216,41 @@ protected:
     }
 };
 
+TEST_F(FoliageInvalidationTest, ReloadKeepsWindowCountButRetiresOldBladeGeneration) {
+    ScopedPass scoped;
+    auto& pass = scoped.pass();
+    ASSERT_NO_FATAL_FAILURE(Initialize(pass));
+    pass.set_readback_enabled(true);
+    const auto first = Chunks(2);
+    Rebuild(pass, first, 1);
+    FoliagePass::CountReadback snapshot;
+    pass.observe_counts(snapshot);
+    glFinish();
+    const auto old_count = GpuRecords().size();
+    const auto generation = pass.build_generation();
+    ASSERT_TRUE(pass.instances().empty());
+
+    ASSERT_TRUE(pass.load_scatter_set(std::filesystem::path(LUMINUMBRA_SOURCE_ROOT) /
+                                      "data/common/foliage/scatter_set.json"));
+    const auto second = Chunks(1);
+    const auto changed = RebuildAttributed(pass, second, 2);
+    EXPECT_EQ(changed.stale_results, 1u);
+    EXPECT_FALSE(pass.frame_instance_count_known());
+    EXPECT_TRUE(pass.instances().empty());
+    EXPECT_GT(pass.build_generation(), generation);
+    const auto previous = snapshot.consume();
+    if (!previous.has_value())
+        FAIL() << "lost count snapshot from before reload";
+    EXPECT_EQ(previous->instances, old_count);
+    glFinish();
+    Rebuild(pass, second, 3);
+    ASSERT_TRUE(pass.frame_instance_count_known());
+    EXPECT_LT(pass.frame_instance_count(), old_count);
+    EXPECT_GT(pass.frame_instance_count(), 0u);
+    EXPECT_EQ(pass.frame_instance_count_generation(), pass.build_generation());
+    ExpectSame(pass.instances(), GpuRecords());
+}
+
 TEST_F(FoliageInvalidationTest, SamplerLossInvalidatesCompletedScatter) {
     ASSERT_NO_FATAL_FAILURE(ExpectSamplerTransition(true));
 }

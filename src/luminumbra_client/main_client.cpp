@@ -32,6 +32,7 @@ __declspec(dllexport) extern const int AmdPowerXpressRequestHighPerformance = 1;
 #include "app/MenuScreens.h"
 #include "app/ProcgenPalettes.h"
 #include "app/QualificationBake.h"
+#include "app/RegionPanel.h"
 #include "app/RegisterDeveloperWidgets.h"
 #include "app/RenderBenchmarkReport.h"
 #include "app/RenderConfiguration.h"
@@ -107,6 +108,7 @@ __declspec(dllexport) extern const int AmdPowerXpressRequestHighPerformance = 1;
 #include "luminumbra_common/persistence/SavedWorldCatalog.h"
 #include "luminumbra_common/persistence/WorldPersistenceRoundtrip.h"
 #include "luminumbra_common/persistence/WorldSaveService.h"
+#include "luminumbra_common/simulation/RegionObservation.h"
 #include "luminumbra_common/systems/AetherFieldSystem.h" // Aether-field sampling.
 #include "luminumbra_common/systems/CreatureProcgen.h" // genome -> body-proportion build (procedural silhouette)
 #include "luminumbra_common/systems/FarmingSystem.h" //  MakePlantFromSpecies + SpeciesRegistry
@@ -2367,6 +2369,13 @@ int main(int argc, char* argv[]) {
                                                  ? scenario_config.artifact_dir / "timelapse"
                                                  : std::filesystem::path("timelapse"));
     }
+    const bool capture_region_panel = HasCommandLineFlag(argc, argv, "--timelapse-region-panel");
+    if (capture_region_panel &&
+        (g_app.capture.timelapse_frames <= 0 || !g_app.overlay.imgui_enabled || capture_verdict ||
+         g_app.capture.scene_active || scenario_config.active())) {
+        return refuse_verdict_run(
+            "Region panel capture requires a standalone timelapse with UI enabled");
+    }
     if (capture_verdict && ((g_app.capture.timelapse_frames <= 0 && !g_app.capture.survey_active) ||
                             (g_app.capture.timelapse_frames > 0 && g_app.capture.survey_active))) {
         return refuse_verdict_run("--verdict-out requires exactly one of timelapse or survey");
@@ -4248,6 +4257,27 @@ int main(int argc, char* argv[]) {
     widgetServices["farm.debug"] = {worldAvailable, [&](Developer::DeveloperFrameAdapter&) {
                                         DrawFarmDiagnosticsContents(g_app);
                                     }};
+    std::size_t region_page = 0;
+    const auto draw_region_panel = [&] {
+        const auto& session = *gameSession;
+        if (!session.ActiveRegionsEnabled()) {
+            ImGui::TextDisabled("Active regions disabled");
+            return;
+        }
+        if (const auto& fault = session.GetRegionSchedulerFault(); fault)
+            ImGui::TextWrapped("Scheduler stopped at tick %llu. %s",
+                               static_cast<unsigned long long>(fault->tick),
+                               fault->message.c_str());
+        DrawRegionPanelContents(
+            Luminumbra::simulation::ObserveRegions(session.GetActiveRegionLedger(),
+                                                   session.GetRegionSchedule(),
+                                                   session.GetFieldPages(),
+                                                   region_page),
+            region_page);
+    };
+    widgetServices["world.regions"] = {worldAvailable, [&](Developer::DeveloperFrameAdapter&) {
+                                           draw_region_panel();
+                                       }};
     widgetServices["world.creature_labels"] = {
         worldAvailable, [&](Developer::DeveloperFrameAdapter&) {
             DrawCreatureNameplates(g_app, window, g_camera.get(), gameSession.get());
@@ -7867,6 +7897,9 @@ int main(int argc, char* argv[]) {
                             developerConsole.Widgets(), developerFrame, def, contents);
                     };
                     developerConsole.Draw(developerFrame);
+                } else if (capture_region_panel && currentState == GameState::IN_GAME &&
+                           gameSession) {
+                    DrawRegionPanelCapture(draw_region_panel);
                 }
                 RefreshInputOwnership(window);
                 ImGui::Render();

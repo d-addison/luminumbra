@@ -4,6 +4,7 @@
 
 #include <memory>
 #include <optional>
+#include <vector>
 
 namespace Luminumbra::Rendering {
 struct RenderContext;
@@ -33,8 +34,11 @@ public:
     u32 index_count() const {
         return count_;
     }
-    // Backend name of the vertex store (GL buffer object) for test readback; 0 when unallocated.
-    u32 native_vertex_buffer() const;
+    bool has_buffers() const {
+        return storage_ != nullptr;
+    }
+    // Reads back the whole vertex store, including any tail beyond the current upload.
+    std::vector<PlantVertex> read_vertex_store() const;
     std::optional<SceneDraw>
     prepare(const RenderContext&, ProgramHandle, std::optional<GBufferDiagnosticAttachment>&);
 

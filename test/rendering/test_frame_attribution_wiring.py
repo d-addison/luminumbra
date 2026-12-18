@@ -617,9 +617,16 @@ class NamedPassWiring(unittest.TestCase):
                 self.assertTrue(body.strip().startswith(f'PassGl::ScopedDebugGroup group("{group}")'))
         impostors = block(geometry, 'if (impostorsOn && !impostorInstances.empty())')
         self.assertTrue(impostors.strip().startswith('PassGl::ScopedDebugGroup impostor_group("tree_impostors")'))
+        adapter = read(CLIENT / 'rendering/rhi/gl/GBufferDraw.cpp')
+        self.assertIn('m_instances.create()', block(geometry, 'void GBufferPass::init_instanced_static_mesh('))
         for label in ('static_mesh.instance_matrices', 'static_mesh.instance_tints',
-                      'tree_impostors.instances', 'tree_impostors.vao', 'skinned_mesh.joint_palette'):
-            self.assertIn(f'"{label}"', geometry)
+                      'tree_impostors.instances', 'tree_impostors.vao'):
+            self.assertIn(f'"{label}"', block(adapter, 'void InstanceStreams::create('))
+        for call in ("glDrawElementsInstanced", "glDrawElementsInstancedBaseInstance",
+                     "glDrawArraysInstanced"):
+            self.assertRegex(adapter, rf"AttributedGl::Submit\(\s*{call},")
+        self.assertIn('m_palette.create()', block(geometry, 'void GBufferPass::init_skinned_mesh('))
+        self.assertIn('"skinned_mesh.joint_palette"', block(adapter, 'void JointPalette::create('))
         far = read(CLIENT / 'rendering/FarLodSystem.cpp')
         terrain = far.index('PassGl::ScopedDebugGroup group("far_lod")')
         water = far.index('PassGl::ScopedDebugGroup water_group("far_water")', terrain)
@@ -685,9 +692,9 @@ class NamedPassWiring(unittest.TestCase):
                 if name in ('FoliageCount', 'FoliagePrefix', 'FoliageEmit'):
                     scatter = block(read(CLIENT / 'rendering/passes/FoliagePass.cpp'),
                                     'bool FoliagePass::dispatch_scatter()')
-                    self.assertIn(f'PassGl::ScopedDebugGroup group("{names[index]}")', scatter,
+                    self.assertIn(f'Rhi::ScopedDebugGroup group("{names[index]}")', scatter,
                                   f"{name}: bracket the scatter sub-step independently of timers")
-                    label_at = scatter.index(f'PassGl::ScopedDebugGroup group("{names[index]}")')
+                    label_at = scatter.index(f'Rhi::ScopedDebugGroup group("{names[index]}")')
                     opening = scatter.rfind('{', 0, label_at)
                     self.assertEqual(scatter[opening + 1:label_at].strip(), '',
                                      f'{name}: open the group at the sub-step scope entry')
@@ -1525,7 +1532,7 @@ class ProgramCreationCoverage(unittest.TestCase):
             ("prewarm", 'm_luminance_meter_pass->prewarm('),
         ('rendering/passes/HizPyramidPass.cpp', 'HizPyramidPass::ensure_program'):
             ("exempt", 'Disabled by default and not yet wired into RenderPipeline; prewarm() builds the program ahead of the first frame once a later slice enables it.'),
-        ('rendering/GBufferTargets.cpp', 'GBufferDiagnosticCapture::variant'):
+        ('rendering/rhi/gl/DiagnosticTargets.cpp', 'GBufferDiagnosticCapture::variant'):
             ("exempt", 'Opt-in diagnostic ids variant; developer diagnostics are off by default.'),
         ('rendering/passes/DebugViewPass.cpp', 'DebugViewPass::SurfaceState::variant'):
             ("exempt", 'Opt-in diagnostic surface variant; developer diagnostics are off by default.'),
@@ -1541,7 +1548,7 @@ class ProgramCreationCoverage(unittest.TestCase):
             ("exempt", 'Dormant authored static draws in shipped play; static preview constructs this eagerly at startup.'),
         ('rendering/static_preview/StaticRenderer.cpp', 'StaticRenderer::Impl::Impl'):
             ("exempt", 'Static preview eagerly builds its program in its renderer constructor, outside the world frame loop.'),
-        ('rendering/ImpostorBake.cpp', 'CompileBakeProgram'):
+        ('rendering/rhi/gl/AtlasBake.cpp', 'CompileBakeProgram'):
             ("exempt", 'Atlas bake helper for offline tooling and startup baking, outside the world frame loop.'),
         ('rendering/rhi/gl/ProgramBinaryCache.cpp', 'LoadProgramBinary'):
             ("exempt", 'Shader cache/factory internals, also used by explicit Shader::Reload.'),
@@ -2364,7 +2371,7 @@ class FrameAttributionWiring(unittest.TestCase):
         self.assertIn("programs.select(", block(backend, "void RenderInterface_GL3::UseProgram("))
         self.assertIn("program.use();", block(programs, "ProgramHandle Programs::select("))
         self.assertIn("Phase::ShaderLoad",
-                      block(read(CLIENT / "rendering/ImpostorBake.cpp"),
+                      block(read(CLIENT / "rendering/rhi/gl/AtlasBake.cpp"),
                             "AttributedGl::Program CompileBakeProgram("))
         # Every raw compute compile goes through one cached factory that owns the phase scope.
         compute_factory = block(read(CLIENT / "rendering/rhi/gl/Program.cpp"),
@@ -2480,9 +2487,10 @@ class FrameAttributionWiring(unittest.TestCase):
         self.assertIsNotNone(target)
         sources = re.findall(r'"\$\{STATIC_PREVIEW_ROOT\}/(src/[^"]+\.cpp)"', target.group(1))
         callers = [source for source in sources
-                   if re.search(r'#include "(?:rendering/)?DiagnosticDrawTable\.h"|EncodeDiagnosticId\(',
+                   if re.search(r'#include "(?:rendering/|\.\./\.\./)?DiagnosticDrawTable\.h"|EncodeDiagnosticId\(',
                                 read(ROOT / source))]
-        self.assertIn("src/luminumbra_client/rendering/GBufferTargets.cpp", callers)
+        self.assertIn("src/luminumbra_client/rendering/rhi/gl/DiagnosticTargets.cpp", callers)
+        self.assertIn("src/luminumbra_client/rendering/rhi/gl/DiagnosticStorage.cpp", sources)
         self.assertIn("src/luminumbra_client/rendering/DiagnosticCapture.cpp", sources)
 
     def test_program_owners_retain_the_first_use_bit_on_every_backend(self):
@@ -5424,28 +5432,35 @@ class WorldVisualSweepWiring(unittest.TestCase):
 class ParticleContributorTests(unittest.TestCase):
     def test_original_particle_batch_uses_the_shared_forward_transaction(self):
         source = read(CLIENT / "rendering/passes/ParticlePass.cpp")
-        draw = block(source, "ParticlePass::execute(")
+        host = block(source, "ParticlePass::execute(")
+        self.assertLess(host.index("if (!ctx.lit_scene.id)"), host.index("graphics().draw_particles("))
+        self.assertLess(host.index("m_frame_instance_count == 0"), host.index("graphics().draw_particles("))
+        self.assertIn(".ring = m_ring_cursor", host)
+        self.assertIn(".count = m_frame_instance_count", host)
+        draw = block(read(CLIENT / "rendering/rhi/gl/ParticleDraw.cpp"), "bool Gl::draw_particles(")
         setup = block(draw, "if (auto* capture = GBufferDiagnosticCapture::Current())")
-        for required in ("GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE", "if (attachment_type == GL_TEXTURE)",
-                         "GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME", "diagnostic_attachment.emplace(",
-                         "DiagnosticExtent{ctx.internal_w(), ctx.internal_h()}",
-                         "draw_shader = capture->variant(draw_shader, false)"):
-            self.assertIn(required, setup)
+        self.assertIn("diagnostic_attachment.emplace(target, color,", setup)
+        self.assertIn("DiagnosticExtent{extent.width, extent.height}", setup)
+        self.assertIn("program = capture->variant(draw.diagnostic_source, false)->handle()", setup)
+        self.assertLess(draw.index("color_attachment(target, 0, extent, color)"),
+                        draw.index("diagnostic_attachment.emplace("))
+        attachment = block(read(CLIENT / "rendering/rhi/gl/ReadPixels.cpp"), "bool Gl::color_attachment(")
+        for required in ("GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE", "kind == GL_TEXTURE ? name : 0",
+                         "GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME"):
+            self.assertIn(required, attachment)
         for required in ('.shader_variant = "magical_particles"', '.chunk = {}', '.lod = 0',
                          '.ownership = DiagnosticOwnership::Live', '.pass = DiagnosticPass::Forward',
                          '.provenance = DiagnosticProvenance::Mesh',
                          '.generated_mesh = "particles/instanced-billboards"'):
             self.assertIn(required, draw)
-        self.assertLess(draw.index("if (!ctx.lit_scene.id)"), draw.index("diagnostic_attachment.emplace("))
-        self.assertLess(draw.index("m_frame_instance_count == 0"), draw.index("diagnostic_attachment.emplace("))
-        self.assertLess(draw.index("diagnostic_attachment.emplace("), draw.index("draw_shader->use()"))
+        self.assertLess(draw.index("diagnostic_attachment.emplace("), draw.index("bind_program(program)"))
         self.assertLess(draw.index("capture->write_current("), draw.index("AttributedGl::Submit("))
         self.assertEqual(draw.count("capture->write_current("), 1)
         self.assertEqual(draw.count("AttributedGl::Submit("), 1)
-        self.assertIn("glDrawArraysInstanced,GLenum{GL_TRIANGLE_STRIP},0,4,static_cast<GLsizei>(m_frame_instance_count)",
+        self.assertIn("glDrawArraysInstanced,GLenum{GL_TRIANGLE_STRIP},0,4,static_cast<GLsizei>(draw.count)",
                       re.sub(r"\s+", "", draw))
         # Both refusal paths keep the original identity but block publication.
-        shared = read(CLIENT / "rendering/GBufferTargets.cpp")
+        shared = read(CLIENT / "rendering/rhi/gl/DiagnosticTargets.cpp")
         current = block(shared, "void GBufferDiagnosticCapture::write_current(")
         self.assertIn("record_contributor();", block(current, "if (!state_->framebuffer)"))
         self.assertIn('constexpr std::string_view suffix = ":contributor_only";', current)
@@ -5458,7 +5473,7 @@ class ParticleContributorTests(unittest.TestCase):
         for producer in ("set_precipitation(", "spawn_splash_burst(", "add_waterfall_spray(",
                          "update_ambient_motes(", "spawn_from_emitter("):
             self.assertIn(producer, source)
-        self.assertIn("m_instance_vbo[m_ring_cursor]", draw)
+        self.assertIn("glBindVertexBuffer(0, storage->buffers[draw.ring], 0, sizeof(InstanceRecord))", draw)
 
     def test_capture_off_bytes_and_fragment_rejection_are_preserved(self):
         shader = read(ROOT / "res/shaders/magical_particles.frag")
@@ -5485,21 +5500,17 @@ class ParticleContributorTests(unittest.TestCase):
             shader = shader[:start] + shader[end:]
         self.assertEqual(hashlib.sha256(shader.encode()).hexdigest(),
                          "2374f014f263999dd5134b0ae26070d3be54c3c2547f50f5e9310a7e7ca03184")
-        draw = block(read(CLIENT / "rendering/passes/ParticlePass.cpp"),
-                     "ParticlePass::execute(")
+        host = block(read(CLIENT / "rendering/passes/ParticlePass.cpp"), "ParticlePass::execute(")
+        draw = block(read(CLIENT / "rendering/rhi/gl/ParticleDraw.cpp"), "bool Gl::draw_particles(")
         branch = "if (auto* capture = GBufferDiagnosticCapture::Current())"
-        setup = draw.index("Shader* draw_shader = m_shader.get();")
-        contents = block(draw, branch)
-        end = draw.index(contents) + len(contents) + 1
-        draw = draw[:setup] + draw[end:]
-        start = draw.index(branch)
-        contents = block(draw, branch)
-        end = draw.index(contents, start) + len(contents) + 1
-        draw = draw[:start] + draw[end:]
-        draw = draw.replace("draw_shader->", "m_shader->")
-        original = "{" + re.sub(r"\s+", "", draw) + "}"
+        for _ in range(2):
+            start = draw.index(branch)
+            contents = block(draw, branch)
+            end = draw.index(contents, start) + len(contents) + 1
+            draw = draw[:start] + draw[end:]
+        original = re.sub(r"\s+", "", host + draw)
         self.assertEqual(hashlib.sha256(original.encode()).hexdigest(),
-                         "c92ec7fae212f5cb6a13321ee6c67b13864ee6204a1f257affe3a267464aeadd")
+                         "574692483743fcf8e32d03788499efa7fc155f80435f1964c6a437d56f33944f")
 
 class WeatherOverlayContributorTests(unittest.TestCase):
     @staticmethod
@@ -5542,7 +5553,7 @@ class WeatherOverlayContributorTests(unittest.TestCase):
         self.assertIn("GL_TRIANGLE_STRIP", submit)
         self.assertIn("dome ? 36 : 4", submit)
         self.assertNotIn("weather_overlay_contributor_uninstrumented", draw)
-        shared = read(CLIENT / "rendering/GBufferTargets.cpp")
+        shared = read(CLIENT / "rendering/rhi/gl/DiagnosticTargets.cpp")
         current = block(shared, "void GBufferDiagnosticCapture::write_current(")
         # Both absent storage and an unavailable variant refuse publication.
         self.assertIn("record_contributor();", block(current, "if (!state_->framebuffer)"))
@@ -5648,7 +5659,7 @@ class WeatherOverlayContributorTests(unittest.TestCase):
         self.assertIn("diagnostic_program.shader = m_weather_shader.get();", setup)
         self.assertLess(draw.index("WeatherProgramRestore diagnostic_program;"),
                         draw.index("std::optional<GBufferDiagnosticAttachment> diagnostic_attachment;"))
-        targets = read(CLIENT / "rendering/GBufferTargets.cpp")
+        targets = read(CLIENT / "rendering/rhi/gl/DiagnosticTargets.cpp")
         detach = block(targets, "void GBufferDiagnosticCapture::detach_target()")
         for required in ("GL_COLOR_ATTACHMENT6, GL_TEXTURE_2D, 0, 0",
                          "glDrawBuffers(state_->buffer_count, state_->buffers.data())",
@@ -5666,15 +5677,20 @@ class TreeImpostorCoverageWiringTest(unittest.TestCase):
     def test_both_bake_consumers_validate_before_publishing(self):
         source = read(CLIENT / "rendering/ImpostorBake.cpp")
         render = block(source, "RenderAtlas(const std::string&")
-        self.assertEqual(len(re.findall(r"glGetTextureImage\(\s*out\.albedo", render)), 1)
-        self.assertEqual(len(re.findall(r"glGetTextureImage\(\s*out\.albedo", source)), 1)
+        adapter = read(CLIENT / "rendering/rhi/gl/AtlasBake.cpp")
+        bake = block(adapter, "BakedAtlas Gl::bake_atlas(")
+        self.assertEqual(len(re.findall(r"glGetTextureImage\(\s*out\.albedo", bake)), 1)
+        self.assertEqual(len(re.findall(r"glGetTextureImage\(\s*out\.albedo", adapter)), 1)
+        self.assertNotIn("glGetTextureImage", source)
+        self.assertLess(render.index("graphics().bake_atlas("), render.index("MeasureImpostorCoverage("))
         self.assertIn("MeasureImpostorCoverage(out.rgba, atlas, atlas, n)", compact(render))
         self.assertIn("out.ok = out.alpha_coverage.usable();", render)
         refusal = block(render, "if (!out.ok)")
         for required in ("LUMINUMBRA_CORE_ERROR", "kTreeImpostorAtlasName",
-                         "out.alpha_coverage.coverage", "glDeleteTextures(1, &out.albedo)",
-                         "glDeleteTextures(1, &out.normal)", "out.albedo = out.normal = 0;"):
+                         "out.alpha_coverage.coverage", "out.textures = {};"):
             self.assertIn(required, refusal)
+        self.assertIn("DeleteImpostorTextures(albedo, normal);", block(adapter, "~Colors()"))
+        self.assertIn("glDeleteTextures(2, textures);", block(adapter, "void DeleteImpostorTextures("))
         for marker in ("ImpostorBakeResult BakeTreeImpostorAtlas(",
                        "ImpostorAtlasTextures BakeTreeImpostorAtlasToTextures("):
             consumer = block(source, marker)
@@ -5695,6 +5711,19 @@ class TreeImpostorCoverageWiringTest(unittest.TestCase):
         export = block(source, "ImpostorBakeResult BakeTreeImpostorAtlas(")
         self.assertLess(export.index("if (!ra.ok)"), export.index("WritePpm("))
         self.assertIn("ra.alpha_coverage.cells[k]", export)
+
+    def test_runtime_impostor_ownership_follows_registry_generations(self):
+        pipeline = read(CLIENT / "rendering/RenderPipeline.cpp")
+        startup = block(pipeline, "bool RenderPipeline::startup(")
+        self.assertIn("ia.discard();", block(startup, "if (!requested)"))
+        self.assertIn("ia.adopt(", block(startup, "if (ia.drawable())"))
+        cleanup = block(pipeline, "void RenderPipeline::cleanup_gpu_resources(")
+        self.assertLess(cleanup.index("m_treeImpostorImages.retire(m_render_registry)"),
+                        cleanup.index("m_render_registry.reset()"))
+        self.assertIn("gbuffer_input.tree_impostor_images = m_treeImpostorImages;", pipeline)
+        self.assertIn("Rhi::ImpostorImages tree_impostor_images;",
+                      read(CLIENT / "rendering/RenderInputs.h"))
+        self.assertNotRegex(pipeline, r"m_treeImpostor(?:Albedo|Normal)\b")
 
     def test_refusal_reaches_draw_and_mesh_fallback_without_blocking_entry(self):
         pipeline = read(CLIENT / "rendering/RenderPipeline.cpp")
@@ -5756,7 +5785,8 @@ class TreeImpostorCoverageWiringTest(unittest.TestCase):
 
     def test_readback_restores_transfer_state_and_uses_bounded_dsa(self):
         source = read(CLIENT / "rendering/ImpostorBake.cpp")
-        guard = block(source, "struct BakeGlState")
+        adapter = read(CLIENT / "rendering/rhi/gl/AtlasBake.cpp")
+        guard = block(adapter, "struct BakeGlState")
         for name in ("GL_PACK_ALIGNMENT", "GL_PACK_ROW_LENGTH", "GL_PACK_SKIP_ROWS",
                      "GL_PACK_SKIP_PIXELS", "GL_PACK_IMAGE_HEIGHT", "GL_PACK_SKIP_IMAGES",
                      "GL_PACK_SWAP_BYTES", "GL_PACK_LSB_FIRST"):
@@ -5766,8 +5796,12 @@ class TreeImpostorCoverageWiringTest(unittest.TestCase):
         self.assertIn("glBindBuffer(GL_PIXEL_PACK_BUFFER, static_cast<GLuint>(pack_buffer));", guard)
         render = compact(block(source, "RenderAtlas(const std::string&"))
         self.assertLess(render.index("kImpostorMaxAtlasSide / n"), render.index("const int atlas = n * tile"))
-        self.assertIn("const BakeGlState gl_state;", render)
-        self.assertIn("static_cast<GLsizei>(bytes), out.rgba.data()", render)
+        bake = compact(block(adapter, "BakedAtlas Gl::bake_atlas("))
+        self.assertLess(bake.index("resolve(command, materials)"), bake.index("const BakeGlState gl_state;"))
+        self.assertIn("static_cast<GLsizei>(command.rgba.size()), command.rgba.data()", bake)
+        normal = compact(block(adapter, "bool BakedAtlas::read_normal_rgb("))
+        self.assertIn("const BakeGlState gl_state;", normal)
+        self.assertIn("static_cast<GLsizei>(pixels.size()), pixels.data()", normal)
 
 
 class ComparisonAtmosphereWiring(unittest.TestCase):
@@ -5872,7 +5906,7 @@ class DeferredDiagnosticLeaseWiring(unittest.TestCase):
     """Evaluate capture admission and guard every skipped deferred producer."""
 
     def setUp(self):
-        self.targets = read(CLIENT / "rendering/GBufferTargets.cpp")
+        self.targets = read(CLIENT / "rendering/rhi/gl/DiagnosticTargets.cpp")
         self.passes = read(CLIENT / "rendering/passes/GBufferPass.cpp")
 
     def test_completion_requires_all_six_conditions(self):
@@ -5949,8 +5983,9 @@ class DeferredDiagnosticLeaseWiring(unittest.TestCase):
         execute = block(self.passes, "GBufferDrawStats GBufferPass::execute(")
         attachment = execute.index("GBufferDiagnosticAttachment diagnostic_attachment(")
         self.assertLess(execute.index("ReplayRollback restore_gl("), attachment)
-        self.assertLess(execute.index("glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT)"),
-                        attachment)
+        self.assertLess(execute.index(".begin_gbuffer("), attachment)
+        begin = block(read(CLIENT / "rendering/rhi/gl/GBufferDraw.cpp"), "bool Gl::begin_gbuffer(")
+        self.assertIn("glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT)", begin)
         for producer in ("geometry_pass_chunks(", "geometry_pass_static_meshes(",
                          "geometry_pass_skinned_meshes("):
             self.assertLess(attachment, execute.index(producer))
@@ -5968,7 +6003,7 @@ class DeferredDiagnosticLeaseWiring(unittest.TestCase):
         for producer in ("geometry_pass_chunks(", "geometry_pass_static_meshes(",
                          "geometry_pass_skinned_meshes("):
             body = block(self.passes, "void GBufferPass::" + producer)
-            self.assertLess(body.index("capture->variant("), body.index("UseDrawProgram("))
+            self.assertLess(body.index("capture->variant("), body.index("ValidDrawProgram("))
         skinned = block(self.passes, "void GBufferPass::geometry_pass_skinned_meshes(")
         self.assertLess(skinned.index("capture->variant("),
                         skinned.index("if (view.begin() == view.end())"))
@@ -5977,15 +6012,15 @@ class DeferredDiagnosticLeaseWiring(unittest.TestCase):
         static = block(self.passes, "void GBufferPass::geometry_pass_static_meshes(")
         queued = block(static, "if (impostorsOn && !impostorInstances.empty())")
         select = queued.index("RefusedImpostorProgram(m_tree_impostor_shader.get(), capture)")
-        self.assertLess(select, queued.index("if (!UseDrawProgram("))
-        self.assertIn("return;", block(queued, "if (!UseDrawProgram("))
+        self.assertLess(select, queued.index("if (!ValidDrawProgram("))
+        self.assertIn("return;", block(queued, "if (!ValidDrawProgram("))
         helper = block(self.passes, "Shader* RefusedImpostorProgram(")
         record = helper.index('capture->unsupported("tree_impostor_fragment_output_unavailable", 3)')
         self.assertLess(helper.index("if (!capture)"), record)
         self.assertIn("if (base && base->IsValid())", helper)
         self.assertLess(record, helper.index("return capture->variant(base, false, {}, true)"))
-        self.assertIn("UseDrawProgram(impostor_program, stats)", queued)
-        uniforms = queued[queued.index("UseDrawProgram("):]
+        self.assertIn("ValidDrawProgram(impostor_program, stats)", queued)
+        uniforms = queued[queued.index("ValidDrawProgram("):]
         self.assertIn('impostor_program->setMat4("u_proj", static_proj)', uniforms)
         self.assertNotIn("m_tree_impostor_shader->set", uniforms)
 
@@ -6102,8 +6137,10 @@ class DeferredRasterDiagnosticWiring(unittest.TestCase):
                          "glEnable(GL_DEPTH_TEST)", "glDisable(GL_DEPTH_TEST)"):
             self.assertIn(restored, state)
         gbuffer = block(self.gbuffer, "GBufferDrawStats GBufferPass::execute(")
-        self.assertIn("glClearDepth(0.0)", gbuffer)
-        self.assertIn("glDepthFunc(GL_GREATER)", gbuffer)
+        self.assertIn(".begin_gbuffer(", gbuffer)
+        begin = block(read(CLIENT / "rendering/rhi/gl/GBufferDraw.cpp"), "bool Gl::begin_gbuffer(")
+        self.assertLess(begin.index("glClearDepth(0.0)"), begin.index("glClear("))
+        self.assertLess(begin.index("glDepthFunc(GL_GREATER)"), begin.index("glClear("))
         pipeline = read(CLIENT / "rendering/RenderPipeline.cpp")
         stage = block(pipeline, "void RenderPipeline::execute_stage_lighting(")
         self.assertIn("m_lighting_pass->execute(m_frame_lighting_ctx, caller, sky_replaces_color);", stage)
@@ -6682,7 +6719,7 @@ class LaterDiagnosticSubmissionWiring(unittest.TestCase):
     """Guard original submissions, disabled rendering and continuation refusals."""
 
     def setUp(self):
-        self.source = read(CLIENT / "rendering/GBufferTargets.cpp")
+        self.source = read(CLIENT / "rendering/rhi/gl/DiagnosticTargets.cpp")
         self.attach = block(self.source, "bool GBufferDiagnosticCapture::attach_target(")
 
     def test_deferred_only_policy_requires_an_admitted_frame_and_is_not_a_default(self):
@@ -6824,9 +6861,9 @@ class LaterDiagnosticSubmissionWiring(unittest.TestCase):
             with self.subTest(producer=name):
                 source = read(CLIENT / f"rendering/passes/{name}.cpp")
                 draw = block(source, f"{name}::execute(")
-                self.assertIn(f"{sequence}.begin(), {sequence}.end()", compact(draw))
-                self.assertIn("capture->write_current(", draw)
                 if name == "WaterPass":
+                    self.assertIn(f"{sequence}.begin(), {sequence}.end()", compact(draw))
+                    self.assertIn("capture->write_current(", draw)
                     setup = block(draw, "if (auto* capture = GBufferDiagnosticCapture::Current(); capture && water_draws)")
                     self.assertIn("Rhi::attach_forward(", setup)
                     self.assertEqual(draw.count("Rhi::attach_forward("), 1)
@@ -6858,15 +6895,24 @@ class LaterDiagnosticSubmissionWiring(unittest.TestCase):
                             selected.append(admitted)
                         self.assertEqual(any(selected), any(0 < count <= 2**31 - 1 for count in counts))
                 else:
-                    setup = block(draw, "if (auto* capture = GBufferDiagnosticCapture::Current())")
-                    self.assertIn("if (std::any_of(", setup)
-                    predicate_body = block(setup, "if (std::any_of(")
-                    gate = block(setup, "}))")
-                    self.assertIn(f"{sequence}.begin(), {sequence}.end()", compact(setup))
+                    adapter = read(CLIENT / "rendering/rhi/gl/WaterfallDraw.cpp")
+                    submit = block(adapter, "bool Gl::draw_waterfalls(")
+                    setup = block(submit, "if (auto* capture = GBufferDiagnosticCapture::Current())")
+                    gate = block(setup, "if (!draw.sheets.empty())")
                     self.assertIn("diagnostic_attachment.emplace(", gate)
-                    self.assertIn("draw_shader = capture->variant(draw_shader, false)", gate)
-                    self.assertEqual(setup.count("diagnostic_attachment.emplace("), 1)
-                    predicate = re.search(r"return (.*?);", predicate_body).group(1)
+                    self.assertIn("program = capture->variant(draw.diagnostic_source, false)->handle()", gate)
+                    self.assertEqual(submit.count("diagnostic_attachment.emplace("), 1)
+                    self.assertIn("capture->write_current(", submit)
+                    self.assertIn("while (!sheets.empty() && sheets.front().index < end)", submit)
+                    self.assertIn("auto sheets = draw.sheets;", submit)
+                    self.assertIn(".sheets = m_visible", draw)
+                    self.assertLess(draw.index("m_visible.clear()"), draw.index("if (live < 0.02f)"))
+                    self.assertLess(draw.index("continue;"), draw.index("m_visible.push_back({i, uniforms})"))
+                    self.assertIn("AnyLiveSheet(m_live_factors)", draw)
+                    predicate_body = block(source, "bool AnyLiveSheet(")
+                    self.assertIn("std::any_of(", predicate_body)
+                    self.assertIn("live_factors.begin(), live_factors.end()", compact(predicate_body))
+                    predicate = re.search(r"return (.*?);", block(predicate_body, "[](float live)")).group(1)
                     skip = re.search(r"if \((live .*?)\) \{", draw).group(1)
                     self.assertIn("continue;", block(draw, "if (live < 0.02f)"))
                     for factors in ((), (0,), (0.019,), (0.02,), (0, 1), (1, 0),
@@ -7286,7 +7332,7 @@ class DiagnosticCaptureRefusalWiring(unittest.TestCase):
         submit = block(read(CLIENT / "rendering/rhi/gl/StaticDraw.cpp"), "void submit(")
         self.assertLess(submit.index("glBindVertexArray("), submit.index("batch.write_identity(draw)"))
         self.assertLess(submit.index("batch.write_identity(draw)"), submit.index("glDrawElements,"))
-        targets = read(CLIENT / "rendering/GBufferTargets.cpp")
+        targets = read(CLIENT / "rendering/rhi/gl/DiagnosticTargets.cpp")
         unsupported = block(targets, "void GBufferDiagnosticCapture::unsupported(")
         self.assertIn("state_->failed = true", unsupported)
         self.assertIn(".provenance = DiagnosticProvenance::Unsupported", unsupported)
@@ -7310,7 +7356,7 @@ class DiagnosticCaptureRefusalWiring(unittest.TestCase):
                     self.assertEqual(bool(cpp_expression(guard.group(1), **{
                         "capture": attached, "far_stats.refused": refused})),
                         attached and refused != 0)
-        targets = read(CLIENT / "rendering/GBufferTargets.cpp")
+        targets = read(CLIENT / "rendering/rhi/gl/DiagnosticTargets.cpp")
         self.assertIn("state_->failed = true", block(targets, "void GBufferDiagnosticCapture::abort()"))
         self.assertIn("!state_->failed", block(targets, "bool GBufferDiagnosticCapture::complete()"))
 
@@ -7319,7 +7365,7 @@ class DiagnosticContributorWiring(unittest.TestCase):
     """Evaluate bounded admission and guard the shared deferred/contributor path."""
 
     def setUp(self):
-        self.source = read(CLIENT / "rendering/GBufferTargets.cpp")
+        self.source = read(CLIENT / "rendering/rhi/gl/DiagnosticTargets.cpp")
         self.attach = block(self.source, "bool GBufferDiagnosticCapture::attach_target(")
 
     def test_selected_storage_is_ensured_and_leased_before_attachment(self):
@@ -7636,12 +7682,13 @@ class PassCallerStateContract(unittest.TestCase):
                     ordinary = ordinary.replace(block(execute, "if (diagnostic_capture)"), "")
                     static = block(source, "void GBufferPass::geometry_pass_static_meshes(")
                     self.assertNotRegex(static, r"\bgl(?:Get\w*|IsEnabled\w*)\s*\(")
-                    self.assertIn("const GLboolean cull_was_enabled = caller.cull_enabled", static)
+                    self.assertIn("const bool cull_was_enabled = caller.cull_enabled", static)
                     for stats in ("stats", "replay_stats"):
-                        self.assertIn(f"geometry_pass_static_meshes(ctx, input, registry, camera, fp, {stats}, caller)",
-                                      compact(execute))
+                        self.assertIn(f"geometry_pass_static_meshes(ctx,input,stage,registry,camera,fp,{stats},caller)",
+                                      re.sub(r"\s+", "", execute))
                 elif name == "Particle":
-                    ordinary = ordinary.replace(block(execute, "if (auto* capture = GBufferDiagnosticCapture::Current())"), "", 1)
+                    adapter = read(CLIENT / "rendering/rhi/gl/ParticleDraw.cpp")
+                    self.assertNotIn("glIsEnabled(", block(adapter, "bool Gl::draw_particles("))
                 self.assertNotRegex(ordinary, r"\bgl(?:Get\w*|IsEnabled\w*)\s*\(")
                 self.assertNotIn("QueryExternal(", execute)
                 self.assertIn("caller.", execute)
@@ -7655,7 +7702,7 @@ class PassCallerStateContract(unittest.TestCase):
                 external = compact(block(source, f"{name}Pass::execute_external("))
                 self.assertIn("CallerState::QueryExternal()", external)
                 query = block(source, f"{name}Pass::CallerState::QueryExternal()")
-                if name in ("Lighting", "Skybox"):
+                if name in ("Lighting", "Skybox", "GBuffer", "Foliage", "Particle"):
                     method = "depth_test_enabled" if name == "Lighting" else "culling_enabled"
                     self.assertIn("Rhi::" + method + "()", query)
                     query = block(read(CLIENT / "rendering/rhi/gl/DrawResources.cpp"), "bool " + method + "()")
@@ -7710,6 +7757,25 @@ class PassCallerStateContract(unittest.TestCase):
         for name in ("Foliage", "Particle"):
             source = read(CLIENT / f"rendering/passes/{name}Pass.cpp")
             execute = block(source, f"{name}Pass::execute(")
+            if name == "Foliage":
+                self.assertIn(".cull_enabled = caller.cull_enabled != 0", execute)
+                self.assertIn("graphics().draw_foliage(draw)", execute)
+                adapter = read(CLIENT / "rendering/rhi/gl/FoliageDraw.cpp")
+                draw = compact(block(adapter, "FoliageResult Gl::draw_foliage("))
+                self.assertNotIn("glIsEnabled(", draw)
+                disable = draw.index("if (draw.cull_enabled) glDisable(GL_CULL_FACE);")
+                restore = draw.index("if (draw.cull_enabled) glEnable(GL_CULL_FACE);", disable)
+                self.assertNotRegex(draw[disable:restore], r"\breturn\b")
+                for command in ("glDrawArraysIndirect", "glDrawArraysInstanced",
+                                "glDrawArraysInstancedBaseInstance"):
+                    self.assertIn(f"AttributedGl::Submit({command},", compact(adapter))
+                continue
+            if name == "Particle":
+                self.assertIn(".cull_enabled = caller.cull_enabled != 0", execute)
+                adapter = read(CLIENT / "rendering/rhi/gl/ParticleDraw.cpp")
+                self.assertIn("if (draw.cull_enabled) { glEnable(GL_CULL_FACE); }",
+                              compact(block(adapter, "bool Gl::draw_particles(")))
+                continue
             self.assertIn("const GLboolean cull_was_enabled = caller.cull_enabled", execute)
             self.assertIn("if (cull_was_enabled) { glEnable(GL_CULL_FACE); }", compact(execute))
         skybox = read(CLIENT / "rendering/passes/SkyboxPass.cpp")
@@ -7723,6 +7789,10 @@ class PassCallerStateContract(unittest.TestCase):
         waterfall = compact(block(read(CLIENT / "rendering/passes/WaterfallPass.cpp"),
                                   "void WaterfallPass::execute("))
         self.assertIn("const auto uniforms = sheet_uniforms(i);", waterfall)
+        self.assertIn("m_visible.push_back({i, uniforms});", waterfall)
+        self.assertIn("graphics().draw_waterfalls(draw)", waterfall)
+        waterfall = compact(block(read(CLIENT / "rendering/rhi/gl/WaterfallDraw.cpp"),
+                                  "bool Gl::draw_waterfalls("))
         self.assertIn("glUniform1f(sheet_loc[kSheetCrestY], uniforms.crest_y);", waterfall)
         self.assertNotIn("glUniform1f(sheet_loc[kSheetCrestY], s.crest.y);", waterfall)
         self.assertIn("const GLboolean cull_was = glIsEnabled(GL_CULL_FACE)", waterfall)
@@ -7933,11 +8003,16 @@ class PassCallerStateContract(unittest.TestCase):
         self.assertIn("raster.Restore()", remainder)
         gbuffer = block(read(CLIENT / "rendering/passes/GBufferPass.cpp"),
                         "GBufferDrawStats GBufferPass::execute(")
-        self.assertIn(".draw_framebuffer = m_gbuffer.fbo_id", gbuffer)
+        backend = read(CLIENT / "rendering/rhi/gl/GBufferDraw.cpp")
+        caller = block(backend, "StaticCallerState authored_caller(")
+        self.assertIn(".draw_framebuffer = target.fbo_id", caller)
+        self.assertIn(".function = GL_GREATER", caller)
+        self.assertLess(gbuffer.index(".begin_gbuffer("), gbuffer.index("Rhi::authored_caller(m_gbuffer)"))
+        begin = block(backend, "bool Gl::begin_gbuffer(")
         self.assertIn("m_gbuffer, false, &authored_caller)", compact(gbuffer))
         for call in ("glEnable(GL_DEPTH_TEST)", "glDepthFunc(GL_GREATER)",
-                     "glDepthMask(GL_TRUE)", "glBindFramebuffer(GL_FRAMEBUFFER, m_gbuffer.fbo_id)"):
-            self.assertLess(gbuffer.index(call), gbuffer.index("StaticDrawPass::CallerState authored_caller"))
+                     "glDepthMask(GL_TRUE)", "glBindFramebuffer(GL_FRAMEBUFFER, fbo)"):
+            self.assertLess(begin.index(call), begin.index("glClear("))
 
 
 class GlassRevealTargetWiring(unittest.TestCase):
@@ -8237,9 +8312,9 @@ class ScenarioGeometryMaskWiringTests(unittest.TestCase):
         header = read(CLIENT / "rendering/GBufferTargets.h")
         self.assertIn("static constexpr std::size_t kMaxVariants = 16;", header)
         sites = 0
-        for path in sorted((CLIENT / "rendering/passes").glob("*.cpp")):
-            sites += read(path).count("capture->variant(")
-        sites += read(CLIENT / "rendering/rhi/gl/GlassDraw.cpp").count("capture->variant(")
+        for directory in ("rendering/passes", "rendering/rhi/gl"):
+            for path in sorted((CLIENT / directory).glob("*.cpp")):
+                sites += read(path).count("capture->variant(")
         # Each call site is one distinct producer variant at most, so the combined producer set
         # always fits under the bounded budget.
         self.assertEqual(sites, 12)

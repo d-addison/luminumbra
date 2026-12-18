@@ -32,6 +32,9 @@ class SHIELD_WorldSystem;
 
 namespace Luminumbra::Rendering {
 
+namespace Rhi {
+struct GBufferSamples;
+}
 class Camera;
 class RenderView;
 
@@ -137,6 +140,7 @@ struct RenderContext {
     TextureHandle shadow_tint_array{}; // <- m_shadow_pass->tint_texture_array()
     TextureHandle ssao_blur{};         // <- m_ssao_pass->ssao().ssaoColorBufferBlur
 
+    Rhi::GBufferSamples gbuffer_samples(RenderResourceRegistry& resources) const;
     // Group F — terrain/material arrays (GBuffer + Lighting).
     TextureHandle material_lut{};      // <- m_materialLUT
     TextureHandle terrain_textures{};  // <- m_terrainTextureArray
