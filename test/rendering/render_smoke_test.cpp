@@ -95,6 +95,7 @@
 #include <limits>
 #include <map>
 #include <memory>
+#include <numbers>
 #include <optional>
 #include <set>
 #include <sstream>
@@ -1473,6 +1474,8 @@ struct LitNoonResult {
 struct AmbientReflectionProbe {
     float normal_dot_view = 1.0f;
     unsigned char material_id = 1;
+    // Unit incident sky radiance corresponds to PI irradiance.
+    glm::vec3 sky_irradiance{std::numbers::pi_v<float>};
 };
 
 // Synthetic lighting draws bind the same embedded RG16F table as LightingPass.
@@ -1708,10 +1711,10 @@ LitNoonResult LitChainNoonOnscreenSrgb(GLuint lighting_program,
     }
 
     if (ambient_probe) {
-        // Unit incident sky radiance corresponds to PI irradiance. The caller
-        // rotates the plate upward so the hemispheric sky weight is one.
-        constexpr float pi = 3.14159265358979323846f;
-        glUniform3f(glGetUniformLocation(lighting_program, "u_skyAmbientColor"), pi, pi, pi);
+        // The caller rotates the plate upward so the hemispheric sky weight is one.
+        glUniform3fv(glGetUniformLocation(lighting_program, "u_skyAmbientColor"),
+                     1,
+                     &ambient_probe->sky_irradiance[0]);
         glUniform3f(glGetUniformLocation(lighting_program, "u_sun.color"), 0, 0, 0);
         glUniform3f(glGetUniformLocation(lighting_program, "u_moonDir"), 0, -1, 0);
         glUniform3f(glGetUniformLocation(lighting_program, "u_moonRadiance"), 0, 0, 0);
@@ -3292,6 +3295,67 @@ void ExpectCanopyRoomCrossings(GLuint program,
 }
 } // namespace
 
+TEST(RenderSmokeTest, CanopySkyVisibilityNeverCountsTheReceiverAsItsOwnRoof) {
+    HiddenGlContext context;
+    ASSERT_TRUE(context.ready()) << context.error();
+    GLuint program = 0;
+    ASSERT_NO_FATAL_FAILURE(CompileCanopyProbeProgram(program));
+    FullscreenFloatProbe probe;
+    glUseProgram(program);
+    glUniform1i(glGetUniformLocation(program, "gPosition"), 0);
+    glUniform1i(glGetUniformLocation(program, "u_sceneDepth"), 1);
+    SetMat4Identity(program, "u_inverseView");
+    const auto projection =
+        Luminumbra::Rendering::ReversedZPerspective(glm::radians(90.0f), 1.0f, 0.1f, 3200.0f);
+    const auto inverse = glm::inverse(projection);
+    glUniformMatrix4fv(
+        glGetUniformLocation(program, "u_projection"), 1, GL_FALSE, &projection[0][0]);
+    glUniformMatrix4fv(
+        glGetUniformLocation(program, "u_gbufferInverseProjection"), 1, GL_FALSE, &inverse[0][0]);
+    glUniform1f(glGetUniformLocation(program, "u_caveSkyMaxDist"), 24);
+    glUniform1f(glGetUniformLocation(program, "u_caveAmbientFloor"), 0.06f);
+    glUniform1f(glGetUniformLocation(program, "u_caveThickness"), 1.5f);
+    glUniform1i(glGetUniformLocation(program, "u_caveSkySteps"), 8);
+
+    // Above the horizon the radial distance grows as the ray rises. With 96 rows
+    // at 384 m the first 3 m step still reads the receiver. At 96 m it instead
+    // finds foreground foliage, then bisection returns to the receiver's row.
+    constexpr int rows = 96;
+    constexpr int receiver = rows / 2 + 7;
+    for (int ladder : {0, 1}) {
+        SCOPED_TRACE(ladder);
+        glUniform1i(glGetUniformLocation(program, "u_farWorldLadder"), ladder);
+        const auto draw = [&](float distance, float foreground) {
+            std::vector<glm::vec4> positions(rows, glm::vec4(0));
+            std::vector<glm::vec4> depths(rows, glm::vec4(0));
+            for (int row = receiver; row <= receiver + 2; ++row) {
+                const float z = row == receiver ? distance : foreground;
+                if (z == 0)
+                    continue;
+                const float y = (2 * (static_cast<float>(row) + 0.5f) / rows - 1) * z;
+                const auto index = static_cast<std::size_t>(row);
+                positions[index] = glm::vec4(0, y, -z, 1);
+                const auto clip = projection * positions[index];
+                depths[index] = glm::vec4(clip.z / clip.w);
+            }
+            glUniform3fv(
+                glGetUniformLocation(program, "probePosition"), 1, &positions[receiver][0]);
+            probe.texture(0, positions, rows);
+            probe.texture(1, depths, rows);
+            return probe.draw()[16];
+        };
+        const auto coarse = draw(384, 0);
+        EXPECT_FLOAT_EQ(coarse.r, 1);
+        EXPECT_FLOAT_EQ(coarse.g, 8) << "self samples must not start refinement";
+        const auto refined = draw(96, 48);
+        EXPECT_FLOAT_EQ(refined.r, 1);
+        EXPECT_GT(refined.g, 8) << "exercise the foreground crossing";
+        EXPECT_LT(draw(96, 95.5f).r, 0.4f) << "nearby overhead geometry must still occlude";
+    }
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+    glDeleteProgram(program);
+}
+
 TEST(RenderSmokeTest, CanopySkyVisibilityRecoversCeilingAfterEmptyCoarseSample) {
     HiddenGlContext context;
     ASSERT_TRUE(context.ready()) << context.error();
@@ -3789,6 +3853,29 @@ TEST(RenderSmokeTest, ReversedDepthSoftParticlesFadeAgainstGeometry) {
         EXPECT_NEAR(alpha(32), 1.0f, 0.001f);
         EXPECT_GT(probe.draw()[16].r, 0.25f);
     }
+    // Read both axes through the centre of a side-on precipitation billboard.
+    // A quarter turn puts its vertical profile on the probe's single scanline.
+    glVertexAttrib1f(1, 11.25f); // six pixel radius at 30 m
+    glVertexAttribI1i(6, 0);
+    const auto profile = [&](const char* file, float rotation) {
+        const auto emitter =
+            nlohmann::json::parse(ReadTextFile(SourceRoot() / "data/common/particles" / file));
+        const float aspect = emitter.at("streak_aspect").get<float>();
+        constexpr float max_aspect = Luminumbra::Rendering::ParticlePass::kMaxStreakAspect;
+        glVertexAttribI1ui(3, emitter.at("atlas_layer").get<GLuint>());
+        glVertexAttrib1f(4, rotation);
+        glVertexAttrib1f(5, std::round(255.0f * aspect / max_aspect) / 255.0f);
+        glClear(GL_COLOR_BUFFER_BIT);
+        const auto pixels = probe.draw();
+        return std::count_if(
+            pixels.begin(), pixels.end(), [](const auto& p) { return p.a > 0.1f; });
+    };
+    const auto flake = profile("precip_snow.json", 0);
+    EXPECT_GE(flake, 8);
+    EXPECT_EQ(flake, profile("precip_snow.json", 0.5f));
+    const auto drop = profile("precip_rain.json", 0);
+    EXPECT_GT(drop, 0);
+    EXPECT_GT(profile("precip_rain.json", 0.5f), drop * 3);
     EXPECT_EQ(glGetError(), GL_NO_ERROR);
     glDeleteProgram(program);
 }
@@ -6957,6 +7044,37 @@ TEST(RenderSmokeTest, RoughAmbientReflectionMatchesIntegratedGgx) {
         EXPECT_FLOAT_EQ(matte_water.r, 4.0f / 255.0f);
         EXPECT_FLOAT_EQ(matte_water.g, 4.0f / 255.0f);
         EXPECT_FLOAT_EQ(matte_water.b, 4.0f / 255.0f);
+    }
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+    glDeleteProgram(program);
+}
+
+TEST(RenderSmokeTest, CoolSkyPreservesBrownSoilInGrazingShade) {
+    HiddenGlContext context;
+    ASSERT_TRUE(context.ready()) << context.error();
+    const GLuint program =
+        LinkProgram({"lighting_pass", "lighting_pass.vert", "lighting_pass.frag"});
+    ASSERT_NE(program, 0u);
+    const auto inverse_view = glm::rotate(glm::mat4(1), glm::radians(-90.0f), glm::vec3(1, 0, 0));
+    // Isolate the noon sky fill on the soil swatch. Pointwise Fresnel at
+    // grazing angles used to overwhelm its red-green and green-blue separation.
+    for (float ndv : {1.0f, 0.1f, 0.02f}) {
+        SCOPED_TRACE(ndv);
+        const AmbientReflectionProbe probe{ndv, 2, {0.1f, 0.15f, 0.19f}};
+        const auto soil = LitChainNoonOnscreenSrgb(program,
+                                                   {0.114f, 0.061f, 0.041f},
+                                                   0.9f,
+                                                   {},
+                                                   -1,
+                                                   0,
+                                                   0,
+                                                   {0, -1, 0},
+                                                   false,
+                                                   inverse_view,
+                                                   &probe);
+        EXPECT_GT(soil.r, soil.g);
+        EXPECT_GE(soil.g, soil.b);
+        EXPECT_GT(soil.b, 4.0f / 255.0f);
     }
     EXPECT_EQ(glGetError(), GL_NO_ERROR);
     glDeleteProgram(program);
