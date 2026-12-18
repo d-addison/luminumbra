@@ -247,4 +247,19 @@ if(BUILD_TESTING)
                 --binary "$<TARGET_FILE:static_preview_render_test>" --xvfb "${STATIC_PREVIEW_XVFB}")
         set_tests_properties(StaticPreviewSoftwareGL PROPERTIES LABELS "rendering;authoring;software-gl" TIMEOUT 200)
     endif()
+    add_executable(shaderball_render_test "${STATIC_PREVIEW_ROOT}/test/rendering/shaderball_render_test.cpp")
+    target_link_libraries(shaderball_render_test PRIVATE luminumbra_render_static gtest_main glm glad entt nlohmann_json)
+    target_include_directories(shaderball_render_test PRIVATE
+        "${STATIC_PREVIEW_ROOT}/src/luminumbra_client" "${STATIC_PREVIEW_ROOT}/src/luminumbra_common")
+    target_compile_definitions(shaderball_render_test PRIVATE STATIC_PREVIEW_RESOURCE_ROOT="${STATIC_PREVIEW_ROOT}")
+    if(COMMAND luminumbra_configure_first_party_target)
+        luminumbra_configure_first_party_target(shaderball_render_test)
+    endif()
+    if(UNIX AND NOT APPLE)
+        add_test(NAME ShaderBallSoftwareGL
+            COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/run_software_gl.py"
+                --binary "$<TARGET_FILE:shaderball_render_test>" --xvfb "${STATIC_PREVIEW_XVFB}"
+                --profile shaderball)
+        set_tests_properties(ShaderBallSoftwareGL PROPERTIES LABELS "rendering;authoring;software-gl" TIMEOUT 200)
+    endif()
 endif()
