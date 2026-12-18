@@ -1101,7 +1101,7 @@ are excluded from render overrides.
 
 Every launched cell receives an absolute `--runtime-root`. The runner resolves
 the selected client executable before launch and searches only its directory and
-ancestors for `res/shaders/g_buffer.vert`, `data/audio/music.bank.json` and
+ancestors for `res/shaders/g_buffer.vert`, `data/common/albedo_calibration_reference.json` and
 `worlds/atlas/presets/default.json`. For other layouts, supply the runner's
 `--runtime-root <absolute-directory>` argument. An incomplete explicit root fails
 without falling back to discovery. The output directory and per-cell working

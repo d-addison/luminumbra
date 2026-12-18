@@ -137,6 +137,7 @@ __declspec(dllexport) extern const int AmdPowerXpressRequestHighPerformance = 1;
 #include "rendering/FrameHealth.h" // auto frame-health anomaly verdict (black/unlit/blown), render-only
 #include "rendering/FrameScan.h" // framescan: deterministic what's-in-frame scan tool (render-only)
 #include "rendering/ImpostorBake.h"  //  far-field tree impostor atlas bake (render-only)
+#include "rendering/ImpostorCoverage.h"
 #include "rendering/LightningBolt.h" // Deterministic bolt geometry.
 #include "rendering/LiveStrikeComposer.h"
 #include "rendering/LiveStrikeVisibility.h"
@@ -403,9 +404,10 @@ static void ConsumeWorldDressing(ClientAppContext& g_app,
                     sm.meshPath = meshKey;
                     sm.materialId = mat;
                 };
-                emit(std::string(kTreeMeshPrefix) + "trunk.lmesh", 2u);
-                emit(std::string(kTreeMeshPrefix) + "branches.lmesh", 2u);
-                emit(std::string(kTreeMeshPrefix) + "leaves.lmesh", 3u);
+                const auto prefix = Luminumbra::Rendering::TreeMeshPrefix();
+                emit(prefix + "trunk.lmesh", 2u);
+                emit(prefix + "branches.lmesh", 2u);
+                emit(prefix + "leaves.lmesh", 3u);
             }
             if (!pend.trees_logged && pend.trees_done == pend.result.trees.size()) {
                 pend.trees_logged = true;
@@ -3068,6 +3070,8 @@ int main(int argc, char* argv[]) {
         Luminumbra::Core::ParseNumber(*sq, ssao_quality);
     }
     const std::string game_asset_startup_error = VerifyGameAssets(root_dir);
+    // Mesh keys, canopy roles and the impostor atlas follow the pinned tree pack version.
+    Luminumbra::Rendering::SetTreeImpostorAtlasName(TreePackId(root_dir));
     if (!game_asset_startup_error.empty())
         LUMINUMBRA_CORE_WARN("{}", game_asset_startup_error);
     renderPipeline.enable_static_model_content(game_asset_startup_error.empty());
@@ -3248,7 +3252,8 @@ int main(int argc, char* argv[]) {
                 return error;
         }
         for (const std::string part : {"trunk", "branches", "leaves"}) {
-            if (!renderPipeline.static_model_tex(std::string(kTreeMeshPrefix) + part + ".lmesh"))
+            if (!renderPipeline.static_model_tex(Luminumbra::Rendering::TreeMeshPrefix() + part +
+                                                 ".lmesh"))
                 return "Required tree materials could not be loaded by the renderer. Check the "
                        "client log, repair the asset pack and restart.";
         }

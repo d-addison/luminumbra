@@ -46,7 +46,7 @@ LOCK_NAME = '.qualification.lock'
 BUILD_SCHEMA = 'luminumbra.performance_build.v1'
 EXPANDED_REASON = 'requires a verified v0.3.4 acceptance receipt'
 REFRESH_TEXT = re.compile(r'[0-9]{1,4}')
-RUNTIME_SENTINELS = ('res/shaders/g_buffer.vert', 'data/audio/music.bank.json',
+RUNTIME_SENTINELS = ('res/shaders/g_buffer.vert', 'data/common/albedo_calibration_reference.json',
                      'worlds/atlas/presets/default.json')
 EXPECTED_FOV = 45.0  # The client default from SystemConfig.
 # Geometry and settling checks are supplied by the matrix checker command.

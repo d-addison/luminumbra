@@ -22,7 +22,7 @@ import validate_package as validator
 
 
 class PackageTests(unittest.TestCase):
-    SENTINELS = ("res/shaders/g_buffer.vert", "data/audio/music.bank.json",
+    SENTINELS = ("res/shaders/g_buffer.vert", "data/common/albedo_calibration_reference.json",
                  "worlds/atlas/presets/default.json")
 
     def asset_members(self, root="pkg/"):
@@ -95,6 +95,17 @@ class PackageTests(unittest.TestCase):
                         self.assertEqual(rc, 0 if accepted else 1, output)
                         if not accepted:
                             self.assertIn("no packaged runtime root", output)
+
+    # Content the game package is taking over. Runtime discovery must not depend on it,
+    # or the content could never leave the engine tree.
+    GAME_OWNED_PREFIXES = ("data/audio/", "data/common/foliage/", "data/common/creatures/",
+                           "data/common/structures/", "data/models/", "data/textures/",
+                           "data/ui/")
+
+    def test_runtime_sentinels_are_engine_owned(self):
+        for sentinel in validator.runtime_sentinels():
+            with self.subTest(sentinel=sentinel):
+                self.assertFalse(sentinel.startswith(self.GAME_OWNED_PREFIXES), sentinel)
 
     def test_runtime_sentinels_follow_source_and_refuse_drift(self):
         self.assertEqual(validator.runtime_sentinels(), self.SENTINELS)
@@ -247,7 +258,7 @@ class PackageTests(unittest.TestCase):
                                     self.assertTrue(validator.manifest_paths(archive, member))
                             code, output = self.run_main(path)
                             self.assertEqual(code, 0, output)
-                self.make_archive(path, valid + ["pkg/DATA/audio/music.bank.json"])
+                self.make_archive(path, valid + ["pkg/DATA/common/albedo_calibration_reference.json"])
                 self.assertEqual(self.run_main(path)[0], 1)
                 for invalid in ("../pkg/bin/luminumbra_client_app.exe",
                                 "/pkg/bin/luminumbra_client_app.exe",

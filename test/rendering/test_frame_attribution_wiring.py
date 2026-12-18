@@ -5686,7 +5686,7 @@ class TreeImpostorCoverageWiringTest(unittest.TestCase):
         self.assertIn("MeasureImpostorCoverage(out.rgba, atlas, atlas, n)", compact(render))
         self.assertIn("out.ok = out.alpha_coverage.usable();", render)
         refusal = block(render, "if (!out.ok)")
-        for required in ("LUMINUMBRA_CORE_ERROR", "kTreeImpostorAtlasName",
+        for required in ("LUMINUMBRA_CORE_ERROR", "TreeImpostorAtlasName()",
                          "out.alpha_coverage.coverage", "out.textures = {};"):
             self.assertIn(required, refusal)
         self.assertIn("DeleteImpostorTextures(albedo, normal);", block(adapter, "~Colors()"))
@@ -5759,7 +5759,7 @@ class TreeImpostorCoverageWiringTest(unittest.TestCase):
     def test_live_capture_serializes_measured_coverage_and_refusal(self):
         live = compact(read(CLIENT / "rendering/CaptureManifestLive.cpp"))
         self.assertIn("const auto& atlas = pipeline.tree_impostor_coverage();", live)
-        for key, value in (("atlas", "std::string(kTreeImpostorAtlasName)"),
+        for key, value in (("atlas", "TreeImpostorAtlasName()"),
                            ("alpha_coverage", "atlas.coverage"),
                            ("alpha_refused", "atlas.refused()"),
                            ("alpha_status", "std::string(atlas.status())"),
