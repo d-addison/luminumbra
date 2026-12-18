@@ -1,6 +1,6 @@
 #include "ModuleRegistry.h"
 
-#include "EngineContracts.h"
+#include "LifecycleGraph.h"
 
 #include <algorithm>
 #include <map>
