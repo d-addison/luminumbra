@@ -1,0 +1,1 @@
+{"schema": 1, "full_tree_inputs": "ca5cfd5cb5da04292482d6dba1f167d4134afc479fc506857f20316ef14822f6", "reason": "The liquid body change adds a client header and edits the shared terrain analysis helpers, so the selection fans out to 1016 compiler-unit pairs. The pairs checked in the fast lane passed strict checks. The required GCC, clang and ASan builds compile every unit."}
