@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <vector>
@@ -55,7 +56,19 @@ enum class StaticTextureRole : std::size_t {
     MetallicRoughness,
     Normal,
     Occlusion,
-    Emissive
+    Emissive,
+    Thickness,
+    Transmission,
+    Count
+};
+inline constexpr auto kStaticTextureCount = static_cast<std::size_t>(StaticTextureRole::Count);
+
+struct StaticGlassVolume {
+    double transmission = 1;
+    double ior = 1.5;
+    double thickness = 0;            // Mesh metres before instance scale.
+    double attenuation_distance = 0; // Zero encodes omitted (infinite).
+    std::array<double, 3> attenuation_color{1, 1, 1};
 };
 enum class StaticAlphaMode {
     Opaque,
@@ -71,7 +84,8 @@ struct StaticMaterial {
     StaticAlphaMode alpha_mode = StaticAlphaMode::Opaque;
     double alpha_cutoff = .5;
     bool double_sided = false;
-    std::array<StaticTextureBinding, 5> textures;
+    std::array<StaticTextureBinding, kStaticTextureCount> textures;
+    std::optional<StaticGlassVolume> glass; // Absent for extension-free BLEND meshes.
 };
 
 // Immutable validated generation, loaded by the real pinned PrefabAsset reader.

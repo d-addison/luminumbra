@@ -170,6 +170,15 @@ std::shared_ptr<const StaticPrefab> StaticPrefab::Load(const std::string& projec
             if (properties.contains("emission"))
                 material->emission_intensity =
                     properties.at("emission").at("intensity").get<double>();
+            if (properties.contains("glass")) {
+                const auto& optics = properties.at("glass");
+                auto& volume = material->glass.emplace();
+                volume.transmission = optics.at("transmission").get<double>();
+                volume.ior = optics.at("ior").get<double>();
+                volume.thickness = optics.at("thickness").get<double>();
+                volume.attenuation_distance = optics.at("attenuation_distance").get<double>();
+                volume.attenuation_color = Values<3>(optics.at("attenuation_color"));
+            }
             material->metallic = properties.at("metallic").get<double>();
             material->roughness = properties.at("roughness").get<double>();
             material->normal_scale = properties.at("normal_scale").get<double>();
@@ -187,11 +196,13 @@ std::shared_ptr<const StaticPrefab> StaticPrefab::Load(const std::string& projec
                                  material->occlusion_strength,
                                  material->alpha_cutoff})
                 GpuNumber(value);
-            constexpr std::array<const char*, 5> roles{"baseColorTexture",
-                                                       "metallicRoughnessTexture",
-                                                       "normalTexture",
-                                                       "occlusionTexture",
-                                                       "emissiveTexture"};
+            constexpr std::array<const char*, kStaticTextureCount> roles{"baseColorTexture",
+                                                                         "metallicRoughnessTexture",
+                                                                         "normalTexture",
+                                                                         "occlusionTexture",
+                                                                         "emissiveTexture",
+                                                                         "thicknessTexture",
+                                                                         "transmissionTexture"};
             for (std::size_t i = 0; i < roles.size(); ++i) {
                 const auto& maps = properties.at("textures");
                 if (!maps.contains(roles[i]))

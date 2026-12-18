@@ -8,6 +8,7 @@
 #include "../RasterState.h"
 #include "LegacyLabels.h"
 #include "LegacyResources.h"
+#include "authoring/GlassOptics.h"
 
 #include <algorithm>
 #include <array>
@@ -82,8 +83,10 @@ bool valid_target(const StaticBatch& batch, bool diagnostic) {
 
 constexpr std::array<const char*, 5> sampler_names{
     "u_baseColor", "u_metallicRoughness", "u_normalMap", "u_occlusion", "u_emissive"};
-constexpr std::array<const char*, 5> uv_names{
-    "u_uv[0]", "u_uv[1]", "u_uv[2]", "u_uv[3]", "u_uv[4]"};
+constexpr std::array<const char*, kStaticTextureCount> uv_names{
+    "u_uv[0]", "u_uv[1]", "u_uv[2]", "u_uv[3]", "u_uv[4]", "u_uv[5]", "u_uv[6]"};
+// Snapshot on unit 0. Normal and occlusion are unused in the forward glass pass.
+constexpr std::array<GLuint, kStaticTextureCount> glass_units{1, 3, 0, 0, 2, 4, 5};
 
 bool valid_program(GLuint program, bool diagnostic) {
     constexpr std::array<const char*, 6> outputs{"gPosition",
@@ -124,7 +127,7 @@ struct GlState {
                                                                 GL_UNPACK_SWAP_BYTES,
                                                                 GL_UNPACK_LSB_FIRST});
     std::array<GLint, 8> unpack_values{};
-    std::array<GLint, 5> textures{}, samplers{};
+    std::array<GLint, 6> textures{}, samplers{};
     explicit GlState(const StaticCallerState* known_caller) {
         if (known_caller) {
             raster = RasterState::QueryWithKnownDepth(known_caller->depth);
@@ -288,6 +291,19 @@ void validate_draw(const StaticDraw& draw) {
                        material.occlusion_strength,
                        material.alpha_cutoff})
         Require(Value(value) >= 0 && value <= 1, "Invalid static material scalar");
+    if (material.glass.has_value()) {
+        Require(material.alpha_mode == StaticAlphaMode::Blend && !material.double_sided &&
+                    material.metallic == 0 && material.base_color[3] > 0 &&
+                    Authoring::ValidGlassOptics(*material.glass),
+                "Invalid static glass optics");
+        for (const auto role : {StaticTextureRole::Thickness,
+                                StaticTextureRole::Transmission,
+                                StaticTextureRole::MetallicRoughness}) {
+            const auto& texture = material.textures[static_cast<size_t>(role)].texture;
+            Require(!texture || texture->encoding == StaticEncoding::Linear,
+                    "Glass data maps require linear samples");
+        }
+    }
     Require(Value(material.normal_scale) >= 0, "Invalid normal scale");
     const glm::dmat4 world = glm::make_mat4(draw.model.data());
     const double determinant = glm::determinant(glm::dmat3(world));
@@ -382,8 +398,25 @@ struct Binding {
 };
 struct Prepared {
     MeshObject* mesh;
-    std::array<Binding, 5> bindings;
+    std::array<Binding, kStaticTextureCount> bindings;
 };
+
+void glass_parameters(ProgramHandle program, const StaticMaterial& material) {
+    if (!material.glass.has_value()) {
+        set_uniform(program, "u_glass", glm::vec4(0));
+        return;
+    }
+    const auto& volume = *material.glass;
+    set_uniform(program,
+                "u_glass",
+                Value(volume.transmission),
+                Value(volume.ior),
+                Value(volume.thickness),
+                Value(volume.attenuation_distance));
+    set_uniform(
+        program, "u_attenuation", glm::vec3(glm::make_vec3(volume.attenuation_color.data())));
+    set_uniform(program, "u_roughnessFactor", Value(material.roughness));
+}
 
 void submit(const auto& batch, const StaticDraw& draw, const Prepared& prepared) {
     const auto program = batch.program;
@@ -394,7 +427,9 @@ void submit(const auto& batch, const StaticDraw& draw, const Prepared& prepared)
     const bool glass = material.alpha_mode == StaticAlphaMode::Blend;
     const auto emission = glm::vec3(glm::make_vec3(material.emissive.data()));
     set_uniform(program, "u_emissiveFactor", emission * Value(material.emission_intensity));
-    if (!glass) {
+    if (glass) {
+        glass_parameters(program, material);
+    } else {
         set_uniform(program, "u_metallicFactor", Value(material.metallic));
         set_uniform(program, "u_roughnessFactor", Value(material.roughness));
         set_uniform(program, "u_normalScale", Value(material.normal_scale));
@@ -404,12 +439,11 @@ void submit(const auto& batch, const StaticDraw& draw, const Prepared& prepared)
         set_uniform(program, "u_doubleSided", material.double_sided ? 1 : 0);
         set_uniform(program, "u_hasNormal", material.textures[2].texture ? 1 : 0);
     }
-    for (size_t i = 0; i < material.textures.size(); ++i) {
-        // Glass reserves unit zero for the opaque snapshot. Only base RGBA and
-        // emission are sampled from the authored material.
-        if (glass && i != 0 && i != 4)
+    const auto count = glass ? glass_units.size() : sampler_names.size();
+    for (size_t i = 0; i < count; ++i) {
+        const auto unit = glass ? glass_units[i] : static_cast<GLuint>(i);
+        if (glass && (!unit || (unit > 2 && !material.glass.has_value())))
             continue;
-        const auto unit = static_cast<GLuint>(glass ? (i == 0 ? 1 : 2) : i);
         const auto& binding = material.textures[i];
         glActiveTexture(GL_TEXTURE0 + unit);
         glBindTexture(GL_TEXTURE_2D, prepared.bindings[i].texture->name);
@@ -674,6 +708,9 @@ void Gl::draw_static_glass(const StaticGlass& glass, ProgramHandle program) {
     set_uniform(program, "u_mesh", true);
     set_uniform(program, "u_baseColor", 1);
     set_uniform(program, "u_emissive", 2);
+    set_uniform(program, "u_metallicRoughness", 3);
+    set_uniform(program, "u_thicknessMap", 4);
+    set_uniform(program, "u_transmissionMap", 5);
     struct GlassSubmission {
         ProgramHandle program;
         StaticIdentity write_identity;
