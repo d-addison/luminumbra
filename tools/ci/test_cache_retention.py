@@ -783,6 +783,12 @@ def compiler_cache_budget_violations(sources):
             problems.append(f"ci/{job}: entries a successful build did not use are not evicted before saving")
         if "tools/ci/ccache_report.py cleanups --label" not in report:
             problems.append(f"ci/{job}: ccache cleanups during the build are not reported")
+    # A full ASan cache evicted objects mid-build, so the build ran past the job limit.
+    asan = sources.get(".github/workflows/asan.yml")
+    if asan is not None:
+        report = step_named(job_text(asan, "asan-shard"), "Report compiler cache statistics") or ""
+        if "tools/ci/ccache_report.py cleanups --label" not in report:
+            problems.append("asan/asan-shard: ccache cleanups during the build are not reported")
     return problems
 
 
@@ -850,6 +856,14 @@ class CompilerCacheBudgetPolicyTests(unittest.TestCase):
                 sources = dict(self.sources, **{".github/workflows/ci.yml": ci.replace(broken, "true")})
                 self.assertEqual([p.split(":", 1)[0] for p in compiler_cache_budget_violations(sources)],
                                  ["ci/linux", "ci/diligent-rhi"])
+
+    def test_asan_build_must_report_ccache_cleanups(self):
+        asan = self.sources[".github/workflows/asan.yml"]
+        broken = "tools/ci/ccache_report.py cleanups --label"
+        self.assertEqual(asan.count(broken), 1)
+        sources = dict(self.sources, **{".github/workflows/asan.yml": asan.replace(broken, "true")})
+        self.assertEqual(compiler_cache_budget_violations(sources),
+                         ["asan/asan-shard: ccache cleanups during the build are not reported"])
 
     def test_condition_conjuncts_only_flatten_conjunctions(self):
         self.assertEqual(condition_conjuncts("${{ a && (b && (c || d)) && !(e && f) }}"),

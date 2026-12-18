@@ -211,7 +211,8 @@ holds two full builds in each lane. `tools/ci/test_cache_retention.py`
 checks both the build and save caps.
 
 Before cleanup, `tools/ci/ccache_report.py cleanups` warns if ccache evicted
-entries during compilation. If that happens, measure a full build again.
+entries during compilation. The ASan shards run the same report. If that
+happens, measure a full build again.
 On a successful push build, `ccache --evict-older-than` removes entries older
 than the build plus a one-minute margin. The final `ccache --cleanup` applies
 the smaller save cap.

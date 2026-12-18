@@ -200,7 +200,9 @@ jobs:
       - name: Report compiler cache statistics
         if: ${{ always() && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) && (github.event_name != 'workflow_dispatch' || inputs.qualification_capture != true) }}
         continue-on-error: true
-        run: ccache -s || true
+        run: |
+          ccache -s || true
+          python3 -I -B tools/ci/ccache_report.py cleanups --label "ASan shard ${{ matrix.shard }}" || true
       - name: Clean compiler cache before saving
         if: ${{ matrix.shard == 1 && always() && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) && github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/devel') && (github.event_name != 'workflow_dispatch' || inputs.qualification_capture != true) && steps.compiler-cache.outcome == 'success' && steps.compiler-cache.outputs.cache-hit != 'true' }}
         continue-on-error: true
