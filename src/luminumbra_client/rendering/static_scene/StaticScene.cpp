@@ -151,9 +151,16 @@ StaticFinish DecodeFinish(const nlohmann::json& value) {
             result.film_ior = value.at("iridescenceIor").get<double>();
             result.thickness_nm = value.at("iridescenceThicknessMaximum").get<double>();
         } else {
-            Require(kind == "thin_translucent", "Unsupported static finish");
-            result.kind = StaticFinishKind::Thin;
             result.transmission = value.at("diffuseTransmissionFactor").get<double>();
+            if (kind == "subsurface") {
+                result.kind = StaticFinishKind::Subsurface;
+                result.thickness = value.at("thicknessFactor").get<double>();
+                result.attenuation_distance = value.at("attenuationDistance").get<double>();
+                result.attenuation_color = Values<3>(value.at("attenuationColor"));
+            } else {
+                Require(kind == "thin_translucent", "Unsupported static finish");
+                result.kind = StaticFinishKind::Thin;
+            }
         }
     }
     return result;
@@ -207,6 +214,7 @@ std::shared_ptr<const StaticPrefab> StaticPrefab::Load(const std::string& projec
                 material->finish = DecodeFinish(properties.at("finish"));
             material->base_color = Values<4>(properties.at("base_color"));
             material->emissive = Values<3>(properties.at("emissive"));
+            material->emissive_strength = properties.value("emissive_strength", 1.0);
             material->metallic = properties.at("metallic").get<double>();
             material->roughness = properties.at("roughness").get<double>();
             material->normal_scale = properties.at("normal_scale").get<double>();

@@ -21,6 +21,7 @@ DIELECTRIC = "matte_dielectric"
 METAL = "painted_worn_metal"
 CLASS_KEY = "luminumbra_material_class"
 PROCESSOR = None
+PARSE_REFUSAL = "Could not parse glTF file"
 
 
 def surface(kind=None, *, roughness=0.7, metallic=0, grey=0.45):
@@ -63,7 +64,9 @@ def texture(fixture, slot, pixels, *, coord=0, width=None):
 
 
 class PartAdmission(unittest.TestCase):
-    def check(self, fixture, rule=None, *, profile="kit", detail=None):
+    # cgltf refuses some malformed extension shapes while parsing, before the
+    # kit rules run. Such cases name the parser refusal as native_rule.
+    def check(self, fixture, rule=None, *, profile="kit", detail=None, native_rule=None):
         with tempfile.TemporaryDirectory() as directory:
             source = Path(directory) / "part.glb"
             output = source.with_suffix(".lmorph" if profile == "morph" else ".lmesh")
@@ -83,7 +86,7 @@ class PartAdmission(unittest.TestCase):
                                  (report["findings"], native.stderr))
                 self.assertEqual(output.exists(), rule is None)
                 if rule and profile != "ordinary":
-                    self.assertIn(rule, native.stderr)
+                    self.assertIn(native_rule or rule, native.stderr)
             self.assertEqual(result.returncode, expected, report)
             if rule:
                 self.assertIn(rule, {item["rule_id"] for item in report["findings"]})
@@ -139,6 +142,106 @@ class PartAdmission(unittest.TestCase):
         lamp["extras"]["luminumbra_emission"]["intensity"] = 9
         self.check(part(lamp), "material.emission_sidecar")
 
+    def test_hdr_overlay(self):
+        extension = "KHR_materials_emissive_strength"
+        lamp = dict(surface(), emissiveFactor=[1, .5, 0])
+        for kind in (None, "thin_translucent", "polished_metal", "subsurface"):
+            for strength in (0, 1, 3, 8):
+                with self.subTest(kind=kind, strength=strength):
+                    base = surface(kind, roughness=.3, metallic=1) if kind == "polished_metal" else surface(kind)
+                    base.update(emissiveFactor=[1, .5, 0], extensions={extension: {"emissiveStrength": strength}})
+                    doc, binary = part(base)
+                    doc["extensionsUsed"] = doc["extensionsRequired"] = [extension]
+                    record, = self.check((doc, binary))["finishes"]["materials"]
+                    self.assertEqual(record["emissiveStrength"], strength)
+        self.check(part(dict(lamp, extensions={extension: {}}), morph=True), profile="morph")
+        for payload in ({"emissiveStrength": -.01}, {"emissiveStrength": 8.01},
+                        {"emissiveStrength": True}, {"other": 1}, None, [1]):
+            with self.subTest(payload=payload):
+                native = None if isinstance(payload, dict) else PARSE_REFUSAL
+                self.check(part(dict(lamp, extensions={extension: payload})), "material.emissive_strength",
+                           native_rule=native)
+        self.check(part(dict(surface(), extensions={extension: {}})), "material.emission_without_emissive")
+        self.check(part(dict(lamp, extensions={extension: {"emissiveStrength": 2}},
+                             extras={"luminumbra_emission": {"intensity": 2}})), "material.emissive_strength")
+        self.check(part(dict(lamp, extensions={extension: {}, "KHR_materials_transmission": {}})),
+                   "extension.unsupported")
+
+    def test_subsurface_limits(self):
+        volume = "KHR_materials_volume"
+        wax = surface("subsurface")
+        valid = {"thicknessFactor": .01, "attenuationDistance": .02, "attenuationColor": [1, .45, .1]}
+        for override in ({"thicknessFactor": .0009}, {"thicknessFactor": .101}, {"thicknessFactor": True},
+                         {"attenuationDistance": 0}, {"attenuationDistance": 1.01},
+                         {"attenuationColor": [1, 1]}, {"attenuationColor": [1, -.1, 1]},
+                         {"attenuationColor": [1, 1.01, 1]}):
+            with self.subTest(override=override):
+                native = PARSE_REFUSAL if override == {"attenuationColor": [1, 1]} else None
+                self.check(part(dict(wax, extensions={volume: {**valid, **override}})), "material.volume",
+                           native_rule=native)
+        # Supply a real image so that even a native importer which resolves
+        # texture references before kit admission reaches the layer restriction.
+        mapped = dict(surface("subsurface"), extensions={volume: {**valid, "thicknessTexture": {"index": 0}}})
+        self.check(texture(part(mapped), "baseColorTexture", [(200, 200, 200)]), "material.volume")
+        self.check(part(dict(wax, extensions={"KHR_materials_transmission": {}})), "extension.unsupported")
+        for thickness, distance in ((.001, 1), (.1, .001)):
+            values = {"thicknessFactor": thickness, "attenuationDistance": distance}
+            record, = self.check(part(dict(wax, extensions={volume: values})))["finishes"]["materials"]
+            self.assertEqual(record["attenuationColor"], [1, 1, 1])
+        self.check(part(dict(surface("thin_translucent"), extensions={volume: valid}), wax), "material.volume")
+        self.check(part(dict(wax, extensions={volume: valid}), morph=True), profile="morph")
+        self.check(part(dict(wax, extensions={"KHR_materials_diffuse_transmission":
+                                             {"diffuseTransmissionFactor": .81}})), "material.diffuse_transmission")
+        preset, = self.check(part(wax))["finishes"]["materials"]
+        self.assertEqual(preset["thicknessFactor"], .01)
+        self.assertEqual(preset["attenuationColor"], [1, .4, .2])
+        self.assertEqual(preset["diffuseTransmissionFactor"], .35)
+
+    def test_prefab_emission_readback(self):
+        sys.path.insert(0, str(HERE / "authoring/service"))
+        from luminumbra_author.contracts import Refusal
+        from luminumbra_author.prefab import PrefabPlan, encode_glb
+        for kind, sidecar in ((None, True), (None, False), ("subsurface", False)):
+            with self.subTest(kind=kind, sidecar=sidecar):
+                lamp = dict(surface(kind), emissiveFactor=[1, .5, .25])
+                extras = lamp.setdefault("extras", {})
+                extras["luminumbra.material_id"] = "lamp"
+                if sidecar:
+                    extras["luminumbra_emission"] = {"intensity": 6}
+                else:
+                    lamp["extensions"] = {"KHR_materials_emissive_strength": {"emissiveStrength": 6}}
+                doc, binary = texture(part(lamp), "emissiveTexture", [(0, 0, 0), (255, 128, 255)])
+                lamp["emissiveTexture"] = lamp["pbrMetallicRoughness"].pop("emissiveTexture")
+                doc["extensionsUsed"] = doc["extensionsRequired"] = list(lamp.get("extensions", {}))
+                doc["nodes"][0]["extras"] = {"luminumbra.object_id": "test.node"}
+                doc["meshes"][0]["extras"] = {"luminumbra.asset_id": "test.mesh"}
+                doc["buffers"][0]["byteLength"] = len(binary)
+                plan = PrefabPlan(encode_glb(doc, binary), "fixture")
+                self.assertTrue(plan.kit_finishes)
+                report = self.check((doc, binary))["finishes"]
+                binding, = report["materials"]
+                self.assertEqual(binding["emissiveStrength"], 6)
+                self.assertEqual(binding["emissiveFactor"], [1, .5, .25])
+                self.assertEqual(binding["emissiveTexture"], lamp["emissiveTexture"])
+                if PROCESSOR:
+                    with tempfile.TemporaryDirectory() as directory:
+                        source = Path(directory) / "part.glb"
+                        output = source.with_suffix(".finishes.json")
+                        write_glb(source, doc, binary)
+                        subprocess.run([PROCESSOR, source, output, "--kit"], check=True, capture_output=True)
+                        self.assertEqual(json.loads(output.read_bytes()), report)
+                plan.bind_finishes(report)
+                compiled = plan.materials["lamp"]
+                self.assertEqual(compiled["emissive_strength"], 6)
+                self.assertEqual(compiled["emissive"], [1, .5, .25])
+                self.assertEqual(compiled["textures"]["emissiveTexture"]["encoding"], "srgb")
+                self.assertEqual("finish" in compiled, kind is not None)
+                if kind:
+                    self.assertNotIn("emissiveStrength", compiled["finish"])
+                binding["emissiveStrength"] = 5
+                with self.assertRaises(Refusal):
+                    plan.bind_finishes(report)
+
     def test_class_limits(self):
         for material, rule in (
             (surface(metallic=.01), "material.metallic"),
@@ -179,6 +282,8 @@ class PartAdmission(unittest.TestCase):
                                                   "iridescenceThicknessMaximum": 330}),
             ("sheen", .8, 0, "sheen", {"sheenColorFactor": [.6, .4, .3], "sheenRoughnessFactor": .65}),
             ("thin_translucent", .5, 0, "diffuse_transmission", {"diffuseTransmissionFactor": .45}),
+            ("subsurface", .6, 0, "volume", {"thicknessFactor": .008, "attenuationDistance": .03,
+                                             "attenuationColor": [1, .6, .3]}),
             ("polished_metal", .08, 1, None, {}),
             ("brushed_metal", .28, 1, "anisotropy", {"anisotropyStrength": .8, "anisotropyRotation": 1.2}),
         ):
