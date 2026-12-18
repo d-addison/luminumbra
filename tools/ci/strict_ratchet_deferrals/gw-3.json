@@ -1,1 +1,0 @@
-{"schema": 1, "selection": "d1cd88147c3c417256e06a0bc587d2f47d140e742d645ee3253183afc931dc0c", "reason": "The shader change edits the g-buffer fragment shader and its pinned fingerprints, so the selection fans out to 294 compiler-unit pairs. The pairs checked in the fast lane passed strict checks. The required GCC, clang and ASan builds compile every unit."}
