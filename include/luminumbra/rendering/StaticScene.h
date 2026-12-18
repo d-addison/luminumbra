@@ -34,7 +34,10 @@ enum class StaticStorage {
     Rgba8,
     Bc1,
     Bc5,
-    Bc7
+    Bc7,
+    Bc4,
+    Bc6h,
+    Rgba16f // Half-float RGBA, the CPU fallback for BC6H.
 };
 struct StaticMip {
     std::uint32_t width = 0, height = 0;

@@ -57,7 +57,7 @@ add_library(kit_texture STATIC
     ../src/luminumbra_client/rendering/kit/KitTexture.cpp
     ../src/luminumbra_common/authoring/PrefabDigest.cpp)
 target_include_directories(kit_texture PUBLIC ../include ../src/luminumbra_client PRIVATE ../src)
-target_link_libraries(kit_texture PRIVATE basisu_transcoder nlohmann_json::nlohmann_json)
+target_link_libraries(kit_texture PRIVATE basisu_encoder nlohmann_json::nlohmann_json)
 luminumbra_configure_first_party_target(kit_texture)
 luminumbra_pin_fp_determinism(kit_texture)
 
