@@ -190,6 +190,7 @@ struct ServerWorldRunnerConfig {
     bool simulation_smoke = false;
     RegionalCadenceSelection regional_cadence_workload{}; // Explicit distributed smoke inputs.
     bool regional_diagnostics = false; // Independent observation toggle for parity checks.
+    bool sim_residency = false;        // Only scan payloads for explicit residency profiles.
     bool sim_budget = false; // Opt-in simulation stage observation; default artifact unchanged.
     // Applied via GameSession::SetRegionSchedulerConfig right after the root path is set, so it
     // takes effect for the fresh world Boot() creates. A loaded ledger must match an explicit
