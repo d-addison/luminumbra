@@ -14,6 +14,7 @@ import tempfile
 import unittest
 import xml.etree.ElementTree as ET
 from pathlib import Path
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 if str(HERE) not in sys.path:
@@ -23,6 +24,7 @@ import native_plan as np_  # noqa: E402
 import native_process as proc  # noqa: E402
 import native_repeats as nr  # noqa: E402
 import repeat_qualification as rq  # noqa: E402
+import server_load_diagnostic as diagnostic  # noqa: E402
 
 ROOT = HERE.parents[1]
 LANE = "msvc-lane"
@@ -321,6 +323,37 @@ class ObserveReduceTests(unittest.TestCase):
         self.assertEqual(nr.local_state(document)[0], "fail")
         self.assertIn("exe_identity", nr.local_state(document)[1])
 
+    def test_success_summary_cannot_hide_a_crash_or_lost_observation(self):
+        job = self.plan.jobs[0]
+        for update in ({"exit_code": nr.CRASH_EXIT_CODE}, {"signal": "SIGSEGV"}, {"timed_out": True},
+                       {"crash_artifacts": ["wer/test.dmp"]}, {"executable_identity_error": "changed"}):
+            with self.subTest(update=update):
+                files = nr.synthetic_files(job.attributes["case"], 1, exe_sha=EXE_SHA)
+                receipt = json.loads(files[nr.RECEIPT_NAME])
+                receipt["iterations"][0].update(update)
+                files[nr.RECEIPT_NAME] = np_.canonical_bytes(receipt)
+                document = nr.observe(job, files)
+                self.assertEqual(nr.local_state(document)[0], "fail")
+                self.assertEqual(document["evidence"]["outcome"], "fault")
+        for missing in ("iteration.log", "dumps.json"):
+            files = nr.synthetic_files(job.attributes["case"], 1, exe_sha=EXE_SHA)
+            del files[missing]
+            self.assertEqual(nr.local_state(nr.observe(job, files))[0], "fail", missing)
+
+    def test_malformed_dump_inventory_does_not_hide_the_original_crash(self):
+        job = self.plan.jobs[0]
+        for key, value in (("schema", "unknown"), ("collection_errors", None),
+                           ("collected", "missing"), ("uncollected", False)):
+            with self.subTest(key=key):
+                files = nr.synthetic_files(job.attributes["case"], 1, "crash", exe_sha=EXE_SHA)
+                inventory = json.loads(files["dumps.json"])
+                inventory[key] = value
+                files["dumps.json"] = np_.canonical_bytes(inventory)
+                evidence = nr.observe(job, files)["evidence"]
+                self.assertEqual(evidence["exit_code"], nr.CRASH_EXIT_CODE)
+                self.assertIn("dumps.json unreadable", evidence["gaps"])
+                self.assertEqual(evidence["dumps"], [])
+
     def test_guard_and_count_changes_in_the_receipt_are_failures(self):
         job = self.plan.jobs[0]
         for field, value in (("timeout_seconds", 90.0), ("count", 2), ("expected_tests", 2)):
@@ -503,6 +536,30 @@ class ExecutorTests(unittest.TestCase):
             self.assertTrue((tmp / "dumps.json").is_file())
             self.assertFalse((tmp / "work" / "repeat").exists(), "a clean start leaves no snapshot behind")
 
+    def test_default_runner_collects_dumps_after_reloading_the_plan(self):
+        plan = np_.Plan.load(build().to_bytes())
+        job = plan.jobs[0]
+        shard = next(iter(plan.document["shards"][LANE]))
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            exe = root / "world_open_refusal_test.exe"
+            exe.write_bytes(FAKE_EXE)
+            bindings = proc.Bindings({"schema": proc.BINDINGS_SCHEMA,
+                                      "executables": {f"{LANE}/gtest": str(exe)},
+                                      "directories": {"wer": str(root / "wer")}})
+            fake = FakeQualify(EXE_SHA, {1: "crash"})
+            with mock.patch.object(rq, "run_qualification", fake), \
+                    mock.patch.object(proc, "SubprocessExecutor", side_effect=AssertionError("raw gtest")) as direct:
+                receipt = proc.run_job(plan, job, root / "batch", shard, bindings)
+            direct.assert_not_called()
+            self.assertEqual(len(fake.calls), 1)
+            self.assertEqual(fake.calls[0][0].wer_dump_folder, root / "wer")
+            self.assertEqual(receipt["exit_code"], nr.CRASH_EXIT_CODE)
+            self.assertEqual(receipt["status"], "failed")
+            files = read_job_files(root / "batch", job)
+            evidence = nr.observe(job, files)["evidence"]
+            self.assertEqual(evidence["dumps"][0]["sha256"], hashlib.sha256(b"MDMP fixture").hexdigest())
+
     def test_a_lost_receipt_is_a_nonzero_exit(self):
         case = nr.load_cases()["focal"]
         with tempfile.TemporaryDirectory() as raw:
@@ -517,6 +574,114 @@ class ExecutorTests(unittest.TestCase):
                 raise OSError("disk gone")
             self.assertEqual(nr.RepeatExecutor(qualify=aborts)(self.request(tmp, good)).exit_code, 1)
             self.assertIn("producer aborted", (tmp / "stderr.log").read_text(encoding="utf-8"))
+
+    def test_failed_stack_analysis_preserves_exception_and_dump(self):
+        case = nr.load_cases()["focal"]
+        with tempfile.TemporaryDirectory() as raw:
+            tmp = Path(raw)
+            exe = tmp / "test.exe"
+            exe.write_bytes(FAKE_EXE)
+            command = rq.build_command(exe, case, [], tmp / "gtest.json")
+
+            def broken_analyzer(dumps, directory):
+                raise OSError("no symbols available")
+
+            executor = nr.RepeatExecutor(qualify=FakeQualify(EXE_SHA, {1: "crash"}),
+                                         analyzer=broken_analyzer)
+            result = executor(self.request(tmp, command))
+            self.assertEqual(result.exit_code, nr.CRASH_EXIT_CODE)
+            evidence = json.loads((tmp / "dumps.json").read_bytes())
+            self.assertIn("no symbols available", evidence["collection_errors"][0])
+            retained = tmp / evidence["collected"][0]["path"]
+            self.assertEqual(np_.file_sha256(retained), evidence["collected"][0]["sha256"])
+
+
+class LinuxDiagnosticTests(unittest.TestCase):
+    def run_fixture(self, root, failure=None):
+        exe = root / diagnostic.BINARY
+        exe.write_bytes(FAKE_EXE)
+        output = root / "shards"
+        case = nr.load_cases()["focal"]
+
+        def launch(command, cwd, env, log, timeout):
+            self.assertEqual(timeout, 120)
+            self.assertIn("--return-child-result", command)
+            self.assertIn("thread apply all bt", (cwd / "capture.gdb").read_text(encoding="utf-8"))
+            self.assertIn("print $_siginfo", (cwd / "capture.gdb").read_text(encoding="utf-8"))
+            report = log.with_name("gtest.json")
+            self.assertIn("set args " + " ".join(rq.build_command(exe, case, [], report.relative_to(cwd))[1:]),
+                          command)
+            self.assertEqual(Path(env[rq.CRASH_DIR_ENV]), log.parent / "crash")
+            fault = failure if launcher.call_count == 7 else None
+            log.write_text("signal SIGSEGV\nframe 0\n" if fault == "signal" else "run\n", encoding="utf-8")
+            if fault != "signal":
+                report.write_bytes(nr.synthetic_files(case, 1, fault or "pass")["gtest.json"])
+            if fault == "missing-crash-directory":
+                Path(env[rq.CRASH_DIR_ENV]).rmdir()
+            if fault == "staged-image-drift":
+                next(cwd.glob(f"executable-*/{diagnostic.BINARY}")).write_bytes(b"changed")
+            return {"status": "exit:1" if fault == "signal" else "exit:0", "cleanup_errors": []}
+
+        with mock.patch.object(rq, "run_iteration", side_effect=launch) as launcher:
+            result = diagnostic.run_campaign(exe, output, CANDIDATE)
+        self.assertEqual(launcher.call_count, 7 if failure else 200)
+        self.assertEqual(result, int(bool(failure)))
+        receipt = json.loads((output / "campaign.json").read_bytes())
+        self.assertEqual(receipt["clean"], not failure)
+        self.assertEqual(receipt["cause"], "unresolved")
+        self.assertEqual(receipt["exe_sha256"], EXE_SHA)
+        junit = ET.parse(output / "repeat.junit.xml").getroot()
+        self.assertEqual(junit.get("skipped"), "193" if failure else "0")
+        return output, receipt
+
+    def test_shards_are_disjoint_and_keep_the_focal_workload(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            output, campaign = self.run_fixture(Path(tmp))
+            indices = []
+            for shard in range(1, diagnostic.SHARDS + 1):
+                receipt = json.loads((output / f"shard-{shard}" / "receipt.json").read_bytes())
+                indices.extend(start["repetition"] for start in receipt["starts"])
+            self.assertEqual(indices, list(range(1, 201)))
+            self.assertEqual(indices, [start["repetition"] for start in campaign["starts"]])
+
+    def test_campaign_stops_if_image_changes_between_shards(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            exe = root / diagnostic.BINARY
+            exe.write_bytes(FAKE_EXE)
+            output = root / "shards"
+            case = nr.load_cases()["focal"]
+
+            def launch(command, cwd, env, log, timeout):
+                log.write_text("ok", encoding="utf-8")
+                report = nr.synthetic_files(case, 1)["gtest.json"]
+                log.with_name("gtest.json").write_bytes(report)
+                if launcher.call_count == 20:
+                    exe.write_bytes(b"rebuilt")
+                return {"status": "exit:0", "cleanup_errors": []}
+
+            with mock.patch.object(rq, "run_iteration", side_effect=launch) as launcher:
+                self.assertNotEqual(diagnostic.run_campaign(exe, output, CANDIDATE), 0)
+            self.assertEqual(launcher.call_count, 20)
+            aggregate = json.loads((output / "campaign.json").read_bytes())
+            self.assertEqual(aggregate["exe_sha256"], EXE_SHA)
+            self.assertFalse(aggregate["clean"])
+            self.assertEqual(aggregate["first_failure"], 21)
+            self.assertEqual(ET.parse(output / "repeat.junit.xml").getroot().get("skipped"), "180")
+
+    def test_failure_keeps_first_fault_and_stops_before_start_eight(self):
+        for failure in ("signal", "wrong-name", "missing-crash-directory", "staged-image-drift"):
+            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as tmp:
+                root, receipt = self.run_fixture(Path(tmp), failure)
+                output = root / "shard-1"
+                self.assertFalse((root / "shard-2").exists())
+                self.assertEqual(receipt["first_failure"], 7)
+                retained = (output / diagnostic.BINARY).read_bytes()
+                self.assertEqual(retained, b"changed" if failure == "staged-image-drift" else FAKE_EXE)
+                self.assertEqual(receipt["starts"][6]["state"], "fail")
+                self.assertTrue(all(s["state"] == "pass" for s in receipt["starts"][:6]))
+                log = output / f"start-{receipt['first_failure']:03d}" / "debugger.log"
+                self.assertEqual(receipt["starts"][6]["files"]["debugger.log"], rq.sha256_file(log))
 
 
 class DryFixtureTests(unittest.TestCase):

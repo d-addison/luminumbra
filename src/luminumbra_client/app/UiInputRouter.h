@@ -1,8 +1,8 @@
 #pragma once
 
-#include "app/UiInputService.h"
+#include "UiInputService.h"
 
-#include <set>
+#include <optional>
 
 namespace Luminumbra::Client::App {
 enum class KeyRoute {
@@ -10,6 +10,9 @@ enum class KeyRoute {
     ConsoleToggle,
     DeveloperEscape,
     DeveloperShortcut,
+    WindowShortcut,
+    Developer,
+    PhotoTools,
     RmlUi,
     Gameplay,
     Ignore
@@ -26,6 +29,8 @@ struct UiInputOwnership {
     bool imgui_text_input = false;
     bool imgui_keyboard = false;
     bool imgui_mouse = false;
+    bool modal_menu = false;
+    bool photo_tools = false;
     bool operator==(const UiInputOwnership&) const = default;
 };
 // No window/UI dependencies: the host updates explicit ownership within each event batch.
@@ -51,7 +56,18 @@ public:
     UiInputService& Contexts();
     bool SetOwnership(UiInputOwnership ownership);
     InputOwner Owner() const;
-    KeyRoute Key(int key, int action, bool console_toggle, bool developer_shortcut);
+    KeyRoute Key(int key,
+                 int action,
+                 bool console_toggle,
+                 bool developer_shortcut,
+                 bool window_shortcut = false);
+    InputOwner MouseButton(int button, bool down);
+    InputOwner PointerOwner() const;
+    InputOwner NavigationOwner() const;
+    bool LegacyScreenFocused() const;
+    // The host handles its own documents and widgets. Other registered layers
+    // can be popped here without affecting a covered host screen.
+    bool BackFromRegisteredLayer();
     InputOwner Character(unsigned int codepoint) const;
     bool GameplayAllowed() const;
     // Developer panels retain world bindings; menus and modal world screens use global ones.
@@ -66,7 +82,8 @@ private:
     UiInputService m_contexts;
     ScopedInputContext m_legacyContext;
     ScopedInputContext m_consoleContext;
-    std::set<int> m_consumedShortcutKeys;
+    std::optional<ScopedInputContext> m_modalMenu;
+    UiInputService::KeySet m_consumedShortcutKeys;
     std::uint64_t m_seenRevision = 0;
     bool m_suppressCharacter = false;
     bool m_gameplayInputHeld = false;

@@ -169,17 +169,19 @@ Do not add fields to closed v1 objects.
    sound drift, missing and corrupt bytes, row order and harmless formatting.
    Hash each distinct GLB once at admission. Zero per-frame I/O, parses or
    lookups in simulation. No save, traversal or lighting change.
-2. **Producer qualification** depends on 1. Keep this repo's **5.2.4 LTS**
-   pin unchanged. The Blender lane starts new work on **5.2.5 LTS**. Compare
-   the same prop, plant and rig twice per version, recording exporter build,
+2. **Producer qualification** depends on 1. This repo's pin is **5.2.5 LTS**;
+   5.2.4 is recorded as not qualified. Export the same prop, plant and rig
+   twice on 5.2.5, recording exporter build,
    input hashes, transforms, materials, sockets, clips, weights, sound IDs and
    file hashes. Reject a mismatched exporter receipt and a shifted socket.
-   Require repeatability within each profile and reviewed semantic parity
-   across profiles with Lum importer readback. Decide jointly whether to
-   qualify both profiles or update the pin in separate work. Freeze the
-   [visual capture routes](@ref atlas-world-content-routes) here. Use the
-   [offline qualification procedure](@ref atlas-producer-qualification) for
-   the producer delivery. No shipping runtime cost or save impact.
+   Require repeatability within the profile and Lum importer readback.
+   Freeze the
+   [visual capture routes](@ref atlas-world-content-routes) here. Build
+   `asset_processor`, then run
+   `python3 -B tools/blender/qualify_exports.py out --processor build/lane/bin/asset_processor`.
+   Review `out/STATUS.md` and `out/VERDICT.json` against the
+   [producer handoff contract](@ref atlas-producer-qualification).
+   No shipping runtime cost or save impact.
 3. **Sound admission** depends on 1 and 2 and applies to all later work.
    `client/app/FrameAudio.cpp` already consumes biome reverb, creature calls
    and waterfall roar. `client/audio/MiniaudioManager.cpp` has a delay-based

@@ -97,7 +97,7 @@ def dump_bytes(code=CRASH, tid=17, dll='libgallium_wgl.dll', versioned=True):
     struct.pack_into('<9I', data, 32, 3, 52, threads_offset, 4, 220, modules_offset,
                      6, 168, exception_offset)
     struct.pack_into('<II', data, threads_offset, 1, tid)
-    struct.pack_into('<4I', data, threads_offset + 36, 8, stack_offset, 1232, context_offset)
+    struct.pack_into('<Q4I', data, threads_offset + 28, 0x1234, 8, stack_offset, 1232, context_offset)
     struct.pack_into('<I', data, modules_offset, 2)
     for index, name in enumerate(('client.exe', dll)):
         offset = modules_offset + 4 + index * 108
@@ -261,6 +261,29 @@ class CaptureTests(unittest.TestCase):
                 self.assertFalse((Path(data['directory']) / 'exception.dmp').exists())
                 self.assertTrue(data['executable_retained'])
 
+    def test_stack_must_cover_thread_and_exception_stack_pointers(self):
+        # The thread context and exception context can be separate records.
+        # An in-bounds stack descriptor alone doesn't make the dump unwindable.
+        for fault in ('stack', 'thread_rsp', 'exception_rsp', 'flags'):
+            with self.subTest(fault=fault):
+                data = bytearray(dump_bytes())
+                thread = struct.unpack_from('<I', data, 40)[0] + 4
+                context = struct.unpack_from('<I', data, thread + 44)[0]
+                separate = len(data)
+                data.extend(data[context:context + 1232])
+                struct.pack_into('<I', data, thread + 44, separate)
+                if fault == 'stack':
+                    struct.pack_into('<Q', data, thread + 24, 0x1240)
+                elif fault == 'flags':
+                    struct.pack_into('<I', data, separate + 48, 0)
+                else:
+                    offset = separate if fault == 'thread_rsp' else context
+                    struct.pack_into('<Q', data, offset + 152, 0x123c)
+                path = self.root / 'incomplete.dmp'
+                path.write_bytes(data)
+                with self.assertRaisesRegex(OSError, 'thread stack'):
+                    capture.validate_dump(path, CRASH, 17)
+
     def test_crash_bundle_is_portable_and_requires_dump_and_modules(self):
         self.assertEqual(self.launch(self.crash_events()).returncode, CRASH)
         data = self.receipt['native_diagnostics']
@@ -370,6 +393,13 @@ class CaptureTests(unittest.TestCase):
         self.assertEqual(index[0]['origin'], 'render-runner')
         self.assertEqual(index[0]['case'], path.name)
         self.assertEqual(index[0]['sha256'], self.receipt['binary_sha256'])
+        for key, wrong in (('accessed_address', 0), ('access_type', 'execute'), ('exception_address', 0)):
+            with self.subTest(key=key):
+                (self.artifacts.parent / 'render-crashes.json').unlink(missing_ok=True)
+                data = dict(self.receipt['native_diagnostics'], **{key: wrong})
+                path.write_text(json.dumps(dict(self.receipt, native_diagnostics=data)), encoding='utf-8')
+                with self.assertRaisesRegex(OSError, 'process receipt'):
+                    bundle.check_artifacts(self.artifacts.parent)
         path.write_text(json.dumps(dict(self.receipt, binary_sha256='0' * 64)), encoding='utf-8')
         with self.assertRaisesRegex(OSError, 'process receipt'):
             bundle.check_artifacts(self.artifacts.parent)

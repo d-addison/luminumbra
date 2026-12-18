@@ -6,6 +6,12 @@ target_include_directories(frame_attribution_test_support PRIVATE ../src)
 target_link_libraries(frame_attribution_test_support PRIVATE gtest_main)
 luminumbra_configure_first_party_target(frame_attribution_test_support)
 
+# The registry and the CPU cache tests use the same binary format implementation.
+add_library(program_binary_cache_test_support STATIC
+    ../src/luminumbra_client/rendering/ProgramBinaryCache.cpp
+)
+target_include_directories(program_binary_cache_test_support PRIVATE ../src)
+
 add_library(gl_debug_groups_test_support STATIC
     ../src/luminumbra_client/rendering/rhi/gl/DebugGroups.cpp
 )
@@ -334,6 +340,7 @@ add_test(NAME MovingResidencyContract
 set_tests_properties(MovingResidencyContract PROPERTIES LABELS "streaming")
 
 add_executable(creature_continuation_test common/CreatureContinuation_test.cpp
+    common/GameSessionCreatures_test.cpp
     common/CreatureCoarse_test.cpp
     common/RegionRng_test.cpp
     ai/creature_region_gates_test.cpp
@@ -400,7 +407,6 @@ add_executable(common_tests
     rendering/ShaderSource_test.cpp
     ../src/luminumbra_client/rendering/ShaderSource.cpp
     rendering/ProgramBinaryCache_test.cpp
-    ../src/luminumbra_client/rendering/ProgramBinaryCache.cpp
     ../src/luminumbra_client/rendering/FarWorldDiagnostics.cpp
     ../src/luminumbra_client/rendering/FarWorldRenderer.cpp
     ../src/luminumbra_client/rendering/FarVolumeHandoff.cpp
@@ -436,6 +442,7 @@ add_executable(common_tests
     common/DeterministicWorkBudget_test.cpp
     common/HeavyComparison_test.cpp
     common/SimBudgetProfile_test.cpp
+    common/SimBudgetEnforcement_test.cpp
     common/JobSystem_test.cpp
     common/JobWatchdog_test.cpp
     audio/AudioBankIntegrity_test.cpp
@@ -586,6 +593,7 @@ target_include_directories(common_tests PRIVATE
 )
 
 target_link_libraries(common_tests PRIVATE
+    program_binary_cache_test_support
     meshoptimizer
     gtest_main
     luminumbra_common
@@ -720,6 +728,8 @@ luminumbra_configure_first_party_target(physical_material_test)
 add_test(NAME PhysicalMaterial COMMAND physical_material_test)
 add_test(NAME BlenderExportParityPython COMMAND "${Python3_EXECUTABLE}" -B
     ${CMAKE_SOURCE_DIR}/tools/blender/test_check_export_parity.py)
+add_test(NAME BlenderQualifyExportsPython COMMAND "${Python3_EXECUTABLE}" -B
+    "${CMAKE_SOURCE_DIR}/tools/blender/test_qualify_exports.py" --processor "$<TARGET_FILE:asset_processor>")
 
 # Discover kits from the reviewed catalog at test time. Keep acquisition out
 # of configure, the default build and the game startup path.
@@ -1243,6 +1253,7 @@ add_executable(pass_context_test
     # Evidence reuse, stable surface slots and column-local invalidation on both backends.
     rendering/foliage_rebuild_test.cpp
     rendering/ground_cover_test.cpp
+    rendering/plant_bake_test.cpp
     rendering/plant_visual_test.cpp
     # Includes deterministic CPU/compute work budgets, idle zero and stale results.
     # Fresh-pass equivalence and moving horizons on both scatter backends.
@@ -1356,12 +1367,30 @@ else()
     target_link_libraries(dual_backend_flip_test PRIVATE OpenGL::GL)
 endif()
 
+# Generate the test mirror at configure time so syntax-only jobs see it too.
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+    "${CMAKE_SOURCE_DIR}/tools/ci/test_shader_layouts.py"
+    "${CMAKE_SOURCE_DIR}/tools/ci/generate_shader_layouts.py"
+    "${CMAKE_SOURCE_DIR}/tools/ci/reflect_shader.py"
+    "${CMAKE_SOURCE_DIR}/tools/ci/shader_layout.schema.json")
+execute_process(COMMAND "${Python3_EXECUTABLE}" -I -B
+    "${CMAKE_SOURCE_DIR}/tools/ci/test_shader_layouts.py"
+    --generate-fixture "${CMAKE_CURRENT_BINARY_DIR}/ShaderFixture.gen.h"
+    COMMAND_ERROR_IS_FATAL ANY)
+
 # shader-resource reflection + layout validation. Compiles small
 # known programs in a hidden GL context and asserts the introspected layout +
 # pass-expectation validation (incl. the hot-reload rollback predicate). Links the
 # reflection TU under test directly (GL-only, no luminumbra_client dependency).
 add_executable(shader_reflection_test
     rendering/shader_reflection_test.cpp
+    rendering/rhi_shader_abi_test.cpp
+    ../src/luminumbra_client/rendering/rhi/gl/ShaderBlock.cpp
+    ../src/luminumbra_client/rendering/rhi/gl/GpuFrameArena.cpp
+    ../src/luminumbra_client/rendering/rhi/gl/Program.cpp
+    ../src/luminumbra_client/rendering/rhi/gl/ProgramBinaryCache.cpp
+    ../src/luminumbra_common/core/Log.cpp
+    ../src/luminumbra_common/core/BoundedConsoleSink.cpp
     ../src/luminumbra_common/core/FilesystemPath.cpp
 ../src/luminumbra_client/rendering/ShaderReflection.cpp
 ../src/luminumbra_client/rendering/rhi/gl/ShaderReflection.cpp
@@ -1374,11 +1403,20 @@ target_compile_definitions(shader_reflection_test PRIVATE
 )
 
 target_include_directories(shader_reflection_test PRIVATE
+    "${CMAKE_CURRENT_BINARY_DIR}"
+    ../include
+    ../src/luminumbra_common
 ../src
 ../src/luminumbra_client
 )
 
 target_link_libraries(shader_reflection_test PRIVATE
+    program_binary_cache_test_support
+    gl_debug_groups_test_support
+    frame_attribution_test_support
+    spdlog::spdlog
+    entt
+    glm::glm
     gtest_main
     glfw
     glad
@@ -2501,10 +2539,10 @@ luminumbra_configure_first_party_target(inspector_registry_test)
 
 # Developer foundations compile directly, without the client or graphics libraries.
 add_library(command_registry_test_support STATIC
-    ../src/luminumbra_common/core/CommandRegistry.cpp
     ../src/luminumbra_client/app/UiInputService.cpp
     ../src/luminumbra_client/app/UiInputRouter.cpp
 )
+target_link_libraries(command_registry_test_support PRIVATE Luminumbra::Commands)
 target_include_directories(command_registry_test_support
     PUBLIC ../src/luminumbra_common
     PRIVATE ../src/luminumbra_client)
@@ -2912,6 +2950,17 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     add_test(NAME InstalledSdkConsumer COMMAND "${Python3_EXECUTABLE}" -I -B
         "${CMAKE_SOURCE_DIR}/test/sdk/test_installed_sdk.py" --consume)
     set_tests_properties(InstalledSdkConsumer PROPERTIES TIMEOUT 30)
+    add_test(NAME InstalledSdkRuntimePackage COMMAND "${Python3_EXECUTABLE}" -I -B
+        "${CMAKE_SOURCE_DIR}/test/sdk/test_installed_sdk.py" --prepare-runtime)
+    set_tests_properties(InstalledSdkRuntimePackage PROPERTIES TIMEOUT 30 FIXTURES_SETUP SdkRuntimePackage)
+    add_test(NAME InstalledSdkRuntime COMMAND "${Python3_EXECUTABLE}" -I -B
+        "${CMAKE_SOURCE_DIR}/test/sdk/test_installed_sdk.py" --hosts --prepared)
+    set_tests_properties(InstalledSdkRuntime PROPERTIES TIMEOUT 30 FIXTURES_REQUIRED SdkRuntimePackage)
+    add_library(installed_sdk_hosts_compile OBJECT EXCLUDE_FROM_ALL
+        sdk/runtime_hosts/headless.cpp sdk/runtime_hosts/graphical.cpp)
+    target_link_libraries(installed_sdk_hosts_compile PRIVATE
+        Luminumbra::Runtime Luminumbra::SimulationClock Luminumbra::Commands)
+    luminumbra_configure_first_party_target(installed_sdk_hosts_compile)
 endif()
 add_test(NAME DiagnosticCapturePython COMMAND "${Python3_EXECUTABLE}" -I -B
     "${CMAKE_SOURCE_DIR}/tools/gates/test_diagnostic_capture.py")
@@ -4682,6 +4731,8 @@ add_test(NAME LiteralArraySizeFixtures COMMAND "${Python3_EXECUTABLE}" -I -B
     ${CMAKE_SOURCE_DIR}/tools/ci/test_check_literal_arrays.py)
 add_test(NAME ShaderCompilePython COMMAND "${Python3_EXECUTABLE}" -I -B
     ${CMAKE_SOURCE_DIR}/tools/ci/test_compile_shaders.py)
+add_test(NAME ShaderLayoutsPython COMMAND "${Python3_EXECUTABLE}" -I -B
+    ${CMAKE_SOURCE_DIR}/tools/ci/test_shader_layouts.py)
 add_test(NAME GladReproducibleContract COMMAND "${Python3_EXECUTABLE}" -I -B
     ${CMAKE_SOURCE_DIR}/tools/ci/test_glad_reproducible.py)
 set_tests_properties(GladReproducibleContract PROPERTIES TIMEOUT 30)

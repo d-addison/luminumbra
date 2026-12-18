@@ -141,45 +141,67 @@ std::vector<PlantSnapshot> Snapshot(const entt::registry& registry,
     return result;
 }
 
-PlantVisuals::Mesh Bake(const PlantSnapshot& plant, std::uint64_t signature) {
+// Both decoration and simulation plants use the same albedo, UV packing
+// and silhouette. The live farm profile alone adds tint and a harvest cue.
+void AppendPlant(PlantVisuals::Mesh& mesh,
+                 const ProcgenPlantInstance& plant,
+                 float stageF,
+                 const glm::vec3& sun,
+                 float season,
+                 const glm::vec3* profileTint = nullptr) {
     using G = C::PlantGene;
+    constexpr auto fruiting = static_cast<float>(C::PlantStage::Fruiting);
+    const float growth = std::clamp(stageF, 0.0f, fruiting);
+    const auto stage = static_cast<std::uint8_t>(growth);
+    const float scale = plant.effScale * (0.16f + 0.84f * (growth / fruiting));
     const auto& genome = plant.genome;
-    const auto stage = plant.stage;
-    const float growF =
-        0.16f + 0.84f * (static_cast<float>(stage) / static_cast<float>(C::PlantStage::Fruiting));
-    const auto structure = F::GeneratePlant(genome, stage, {plant.sun, 0.5f});
-    auto mesh = F::TessellatePlant(structure);
+    const auto structure = F::GeneratePlant(genome, stage, {sun, 0.5f});
+    const auto local = F::TessellatePlant(structure);
+    const auto rot = glm::mat3_cast(plant.rot);
+    const auto leafStart = local.vertices.size() - structure.leaves.size() * 4u;
+    const float hue = genome.gene(G::LeafDensity);
+    const float value = genome.gene(G::Hardiness);
+    const glm::vec3 summer(0.11f + 0.06f * hue, 0.24f + 0.10f * value, 0.09f + 0.05f * hue);
+    const glm::vec3 autumn(0.42f + 0.08f * hue, 0.19f + 0.08f * value, 0.085f);
+    const auto color = profileTint ? glm::mix(summer, *profileTint, 0.35f) : summer;
+    const auto leaf = glm::mix(color, autumn, std::clamp(season, 0.0f, 1.0f));
+    const glm::vec3 bark(0.12f + 0.035f * value, 0.095f + 0.025f * value, 0.078f);
+
+    if (mesh.vertices.empty()) {
+        mesh.vertices.reserve(local.vertices.size());
+        mesh.indices.reserve(local.indices.size());
+    }
+    const auto base = static_cast<std::uint32_t>(mesh.vertices.size());
+    const bool ready = profileTint && stage >= static_cast<std::uint8_t>(C::PlantStage::Mature);
+    for (std::size_t i = 0; i < local.vertices.size(); ++i) {
+        const auto& src = local.vertices[i];
+        const bool isLeaf = i >= leafStart;
+        // Preserve both UV axes. The sign tags leaf (+) or bark (-) for
+        // plant_procgen.vert/frag, leaving zero for the emissive markers.
+        const float u = (isLeaf ? 1.0f : -1.0f) * (1.0f + src.uv.x);
+        const bool cue = ready && isLeaf && ((i - leafStart) / 4) % 5 == 4;
+        mesh.vertices.push_back({rot * (src.pos * scale) + plant.worldPos,
+                                 glm::normalize(rot * src.normal),
+                                 {u, src.uv.y},
+                                 cue ? glm::vec3(0.93f, 0.55f, 0.09f) : (isLeaf ? leaf : bark)});
+    }
+    for (const auto index : local.indices)
+        mesh.indices.push_back(base + index);
+}
+
+PlantVisuals::Mesh Bake(const PlantSnapshot& plant, std::uint64_t signature) {
     const auto seed =
         static_cast<std::uint32_t>(plant.id ^ ((plant.id & ~F::kLegacyPlantIdTag) >> 32));
     const float yaw = (static_cast<float>((seed * 2654435761u) >> 8) / 16777216.0f) * 6.2831853f;
-    const glm::mat3 rot = glm::mat3_cast(glm::angleAxis(yaw, glm::vec3(0, 1, 0)));
-    const float scale = (0.6f + 1.8f * genome.gene(G::MaxScale)) * growF * plant.scale;
-    const auto leafStart = mesh.vertices.size() - structure.leaves.size() * 4u;
-    const float hue = genome.gene(G::LeafDensity);
-    const float value = genome.gene(G::Hardiness);
-    const glm::vec3 summer(0.09f + 0.10f * hue, 0.32f + 0.22f * value, 0.07f + 0.05f * hue);
-    const glm::vec3 autumn(0.42f + 0.10f * hue, 0.20f + 0.10f * value, 0.05f);
-    const auto color = plant.useProfile ? glm::mix(summer, plant.tint, 0.35f) : summer;
-    const auto leaf = glm::mix(color, autumn, std::clamp(plant.season, 0.0f, 1.0f));
-    const glm::vec3 bark(0.16f + 0.06f * value, 0.10f, 0.06f);
-
+    const float scale = (0.6f + 1.8f * plant.genome.gene(C::PlantGene::MaxScale)) * plant.scale;
     PlantVisuals::Mesh result;
     result.signature = signature;
-    result.vertices.reserve(mesh.vertices.size());
-    // Keep the actual stage silhouette. A gold leaf in each mature cluster
-    // remains visible even at zero standing mass, matching the farming HUD.
-    const bool ready =
-        plant.useProfile && stage >= static_cast<std::uint8_t>(C::PlantStage::Mature);
-    for (std::size_t i = 0; i < mesh.vertices.size(); ++i) {
-        const auto& src = mesh.vertices[i];
-        const bool isLeaf = i >= leafStart;
-        const bool cue = ready && isLeaf && ((i - leafStart) / 4) % 5 == 4;
-        result.vertices.push_back({rot * (src.pos * scale) + plant.position,
-                                   glm::normalize(rot * src.normal),
-                                   {isLeaf ? 1.0f : 0.0f, src.uv.y},
-                                   cue ? glm::vec3(0.93f, 0.55f, 0.09f) : (isLeaf ? leaf : bark)});
-    }
-    result.indices = std::move(mesh.indices);
+    AppendPlant(result,
+                {plant.position, glm::angleAxis(yaw, glm::vec3(0, 1, 0)), scale, plant.genome},
+                static_cast<float>(plant.stage),
+                plant.sun,
+                plant.season,
+                plant.useProfile ? &plant.tint : nullptr);
     return result;
 }
 
@@ -234,6 +256,53 @@ void ApplyChanges(PlantVisuals& visuals,
 }
 } // namespace
 
+void BakeProcgenPlants(ProcgenPlantState& state) {
+    auto& verts = state.scatter.vertices;
+    auto& indices = state.scatter.indices;
+    verts.clear();
+    indices.clear();
+    for (const auto& plant : state.plants) {
+        if (!plant.suppressed)
+            AppendPlant(state.scatter, plant, state.stageF, state.sunDir, state.season);
+    }
+    // Key the actual upload, including seasonal colours, placement and suppressed
+    // instances. Hash only on a rebake. No padding participates in the vertex stream.
+    static_assert(sizeof(Rendering::PlantProcgenPass::Vertex) == 11 * sizeof(float));
+    const auto hash = Core::Fnv1a64(
+        verts.data(), verts.size() * sizeof(verts.front()), Core::kFnv1a64HistoricalBasis);
+    state.scatter.signature =
+        Core::Fnv1a64(indices.data(), indices.size() * sizeof(indices.front()), hash);
+}
+
+std::array<ProcgenPlantInstance, 5> ShowcasePlants(const glm::vec3& sunDir) {
+    const glm::vec3 offsets[] = {{-5, 0, 9}, {0, 0, 12}, {5, 0, 8}, {-2.5f, 0, 6}, {2.5f, 0, 6.5f}};
+    auto rng = luminumbra::core::DeterministicRng::seeded(F::kPlantSeedOffset, 7777u, 1u);
+    std::array<ProcgenPlantInstance, std::size(offsets)> heroes{};
+    for (std::size_t i = 0; i < heroes.size(); ++i) {
+        auto& hero = heroes[i];
+        hero.worldPos = offsets[i];
+        hero.rot = glm::angleAxis(rng.next_unit() * 6.2831853f, glm::vec3(0, 1, 0));
+        const float targetHeight = 5.5f + 1.3f * rng.next_unit();
+        hero.genome = F::RandomGenome(rng);
+        // At the nearest hero the top of the 45-degree frame is about 7 m
+        // above spawn. Fit once at maturity so the same scale holds during growth.
+        const auto mature = F::GeneratePlant(
+            hero.genome, static_cast<std::uint8_t>(C::PlantStage::Fruiting), {sunDir, 0.5f});
+        float height = 0.0f;
+        for (const auto& branch : mature.branches)
+            height = std::max(height, branch.b.y);
+        hero.effScale = targetHeight / height;
+    }
+    return heroes;
+}
+
+std::uint64_t CombinedPlantSignature(const ProcgenPlantState& state) {
+    auto sig = state.scatter.signature;
+    for (const auto& [id, mesh] : state.live.applied)
+        sig = (sig ^ mesh.signature) * 1099511628211ull;
+    return sig;
+}
+
 std::size_t RebakeAllPlants(ProcgenPlantState& state,
                             PlantProcgenPass* pp,
                             const entt::registry& reg,
@@ -246,22 +315,27 @@ std::size_t RebakeAllPlants(ProcgenPlantState& state,
 
     // Only admitted changes enter the batch key. Reuse the existing decoration
     // geometry and the last admitted mesh of each plant in a single upload.
-    auto sig = Core::kFnv1a64HistoricalBasis ^ (state.scatterRevision * 1099511628211ull);
-    std::size_t vertexCount = state.treeVerts.size(), indexCount = state.treeIndices.size();
-    for (const auto& [id, mesh] : state.live.applied) {
-        sig = (sig ^ mesh.signature) * 1099511628211ull;
-        vertexCount += mesh.vertices.size();
-        indexCount += mesh.indices.size();
-    }
+    const auto sig = CombinedPlantSignature(state);
     if (sig == state.lastCombinedPlantSig)
         return snapshot.size();
     state.lastCombinedPlantSig = sig;
+    if (state.live.applied.empty()) {
+        pp->set_plants(state.scatter.vertices, state.scatter.indices, sig);
+        pp->set_enabled(!state.scatter.vertices.empty());
+        return snapshot.size();
+    }
+    std::size_t vertexCount = state.scatter.vertices.size(),
+                indexCount = state.scatter.indices.size();
+    for (const auto& [id, mesh] : state.live.applied) {
+        vertexCount += mesh.vertices.size();
+        indexCount += mesh.indices.size();
+    }
     std::vector<PlantProcgenPass::Vertex> vertices;
     std::vector<std::uint32_t> indices;
     vertices.reserve(vertexCount);
     indices.reserve(indexCount);
-    vertices = state.treeVerts;
-    indices = state.treeIndices;
+    vertices = state.scatter.vertices;
+    indices = state.scatter.indices;
     for (const auto& [id, mesh] : state.live.applied) {
         const auto base = static_cast<std::uint32_t>(vertices.size());
         vertices.insert(vertices.end(), mesh.vertices.begin(), mesh.vertices.end());

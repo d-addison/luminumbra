@@ -126,19 +126,21 @@ def argv_problem(argv: Any, seed: int) -> str | None:
 _PERF: Any = None
 
 
-def _perf() -> Any:
-    """Load `tools/perf/perf.py` on first use; its siblings need its directory on the path."""
+def _validators() -> tuple[Callable, Callable]:
+    """Use the shared smoke and authority validators, including neutral state encodings."""
     global _PERF
     if _PERF is None:
         directory = ROOT / "tools" / "perf"
+        previous = sys.path[:]
         sys.path.insert(0, str(directory))
         try:
+            from check_active_regions import authority_digest
             spec = importlib.util.spec_from_file_location("_native_server_perf", directory / "perf.py")
             module = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(module)
+            _PERF = (module.validate_server_smoke_evidence, authority_digest)
         finally:
-            sys.path.remove(str(directory))
-        _PERF = module
+            sys.path[:] = previous
     return _PERF
 
 
@@ -154,10 +156,14 @@ def artifact_problems(raw: bytes | None, seed: int) -> list[str]:
         return ["artifact-not-an-object"]
     problems: list[str] = []
     try:
+        validate_smoke, authority_digest = _validators()
+    except (OSError, ImportError) as error:
+        return ["perf-validator-unavailable:" + type(error).__name__]
+    try:
         with tempfile.TemporaryDirectory(prefix="server-smoke-") as scratch:
             path = Path(scratch) / ARTIFACT_NAME
             path.write_bytes(raw)
-            _perf().validate_server_smoke_evidence(path, {
+            validate_smoke(path, {
                 "ticks": TICKS, "surface_radius": SURFACE_RADIUS,
                 "collision_radius": COLLISION_RADIUS, "seed": seed, "world_preset": PRESET})
     except ValueError as error:
@@ -172,12 +178,24 @@ def artifact_problems(raw: bytes | None, seed: int) -> list[str]:
         problems.append("sub-hashes-absent")
     else:
         for name in SIM_SUB_HASHES:
-            if not first.get(name) or first.get(name) != replay.get(name):
+            if not authority_digest(name, first.get(name)) or first.get(name) != replay.get(name):
                 problems.append(f"sub-hash-differs:{name}")
     if isinstance(runs, list) and len(runs) == 2 and all(isinstance(run, dict) for run in runs):
-        for name in ("world_hash",):
-            if not runs[0].get(name) or runs[0].get(name) != runs[1].get(name):
-                problems.append(f"run-{name}-differs")
+        if (not authority_digest("world_hash", document.get("world_hash"))
+                or any(run.get("world_hash") != document.get("world_hash") for run in runs)):
+            problems.append("run-world_hash-differs")
+        # SmokeArtifact writes plants only inside the per-run records. Require
+        # both copies of every simulation component, even when neutral.
+        original, repeated = (run.get("sub_hashes") for run in runs)
+        if not all(isinstance(item, dict) for item in (original, repeated, first, replay)):
+            problems.append("run-sub-hashes-absent")
+        else:
+            for name in SIM_SUB_HASHES:
+                if original.get(name) != first.get(name) or repeated.get(name) != replay.get(name):
+                    problems.append(f"run-sub-hash-differs:{name}")
+            if (not authority_digest("plants", original.get("plants"))
+                    or original.get("plants") != repeated.get("plants")):
+                problems.append("run-sub-hash-differs:plants")
         if document.get("ticks_requested") != TICKS:
             problems.append("ticks-requested")
     return problems
@@ -671,11 +689,13 @@ def synthetic_artifact(seed: int, *, ticks: int = TICKS, sub_hash_drift: bool = 
     replay = dict(sub)
     if sub_hash_drift:
         replay["terrain"] = "f" * 16
-    run = {"ok": True, "ticks_executed": ticks, "chunks_streamed": 5, "world_hash": "0123456789abcdef"}
+    run = {"ok": True, "ticks_executed": ticks, "chunks_streamed": 5, "world_hash": "0123456789abcdef",
+           "sub_hashes": {**sub, "plants": "", "mesh": "aaaaaaaaaaaaaaaa"}}
+    second = {**run, "sub_hashes": {**replay, "plants": "", "mesh": "bbbbbbbbbbbbbbbb"}}
     document = {
         "schema": ARTIFACT_SCHEMA, "passed": True, "deterministic": True, "seed": str(seed),
         "preset": PRESET, "ticks_requested": ticks, "surface_radius": SURFACE_RADIUS,
-        "collision_radius": COLLISION_RADIUS, "runs": [run] if one_run else [run, dict(run)],
+        "collision_radius": COLLISION_RADIUS, "runs": [run] if one_run else [run, second],
         "world_hash": "0123456789abcdef", "world_hash_replay": "0123456789abcdef",
         "sub_hashes": {**sub, "mesh": "aaaaaaaaaaaaaaaa"},
         "sub_hashes_replay": {**replay, "mesh": "bbbbbbbbbbbbbbbb"},

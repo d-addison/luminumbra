@@ -1,4 +1,4 @@
-"""Ratchet literal engine-to-game includes against a reviewed baseline.
+"""Enforce game-free SDK targets and ratchet mixed engine-to-game includes.
 
 Ownership follows docs/engine-game-boundary.md: species/ecology rules, farming,
 photography, abilities, game composition and presentation belong to the game.
@@ -9,7 +9,8 @@ remain engine facilities. The patterns below name policy-bearing code, including
 mixed headers that still expose game rules. New files in these domains inherit
 ownership; other src/ and include/ files default to engine ownership.
 
-This is a lexical include contract, not proof of engine-only linkage or startup.
+The installed host tests exercise actual linkage and startup. The mixed-target
+check below is a lexical include contract.
 It unions preprocessor branches and CMake platform branches, follows engine
 headers, and stops at the first game header. Baseline entries are unique directed
 (source, header) edges per compile target; the headers bucket also covers public
@@ -23,6 +24,7 @@ import posixpath
 from pathlib import Path, PurePosixPath
 import re
 import runpy
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -195,7 +197,99 @@ def repository_edges(tree):
     return collect_edges(sources, targets), targets
 
 
+# The SDK and its example hosts have a closed dependency graph. The mixed
+# game targets above retain their separate, shrinking include baseline.
+SDK = runpy.run_path(str(ROOT / "test/sdk/test_installed_sdk.py"))
+HOSTS = "test/sdk/runtime_hosts/"
+SYSTEM_HEADERS = frozenset("""
+    algorithm charconv cmath cstddef cstdint deque iostream map set span sstream
+    stdbool.h stdint.h string string_view unordered_map unordered_set utility variant vector
+""".split())
+CONTENT_PATH = re.compile(r'["\'](?:[^"\'\n]*/)?(?:assets|config|content|data|game-assets|parts-library|res|worlds)/|'
+                          r'\.(?:glb|gltf|json|lua|rml)\b', re.IGNORECASE)
+FILE_READER = re.compile(r'\b(?:fopen(?:64|_s)?|freopen|open(?:64|at)?|ifstream|fstream|filebuf|'
+                         r'filesystem|CreateFile[AW]?)\b')
+
+
+def verify_sdk(root):
+    core = SDK["CORE"]
+    archives = SDK["ARCHIVES"]
+    expected = {
+        "luminumbra_abi": (set(), set()),
+        "luminumbra_module_contracts": (set(), {"luminumbra_abi"}),
+        **{target: ({core + unit + ".cpp" for unit in units}, {"luminumbra_module_contracts"})
+           for target, units in archives.items()},
+        "headless": ({HOSTS + "headless.cpp"}, {"Luminumbra::Runtime", "Luminumbra::SimulationClock",
+                                               "Luminumbra::Commands"}),
+        "graphical": ({HOSTS + "graphical.cpp"}, {"Luminumbra::Runtime", "Luminumbra::SimulationClock",
+                                                 "X11::X11"}),
+    }
+    for alias, target in (("ABI", "luminumbra_abi"), ("ModuleContracts", "luminumbra_module_contracts"),
+                          ("Runtime", "luminumbra_runtime"), ("SimulationClock", "luminumbra_simulation_clock"),
+                          ("Commands", "luminumbra_commands")):
+        expected["Luminumbra::" + alias] = (set(), {target})
+
+    sources = set(SDK["PUBLIC_HEADERS"].values()) | set(SDK["RUNTIME_INPUTS"]) | {HOSTS + "Host.h"}
+    for manifest in ("tools/sdk/CMakeLists.txt", HOSTS + "CMakeLists.txt"):
+        for target, details in CMAKE["targets_in"](root, root / manifest, strict_sources=True).items():
+            owned = {path.as_posix() for path in details["sources"]}
+            links = details["links"] - {"PUBLIC", "PRIVATE", "INTERFACE"}
+            if details.get("objects") or expected.pop(target, None) != (owned, links):
+                raise ValueError(f"unexpected SDK sources or links: {target}: {sorted(owned)}, {sorted(links)}")
+            sources.update(owned)
+    if expected:
+        raise ValueError(f"missing SDK targets: {sorted(expected)}")
+
+    installed = {path.removeprefix("include/") for path in (*SDK["PUBLIC_HEADERS"], *SDK["RUNTIME_HEADERS"])}
+    public = set(SDK["PUBLIC_HEADERS"].values()) | set(SDK["RUNTIME_HEADERS"].values())
+    for path in sorted(sources):
+        source = (root / path).read_text(encoding="utf-8")
+        for name, quoted in include_names(path, source):
+            if quoted:
+                sibling = posixpath.join(posixpath.dirname(path), name)
+                allowed = sibling in (public if path in public else sources)
+            else:
+                allowed = name in SYSTEM_HEADERS or name in installed or (
+                    path == HOSTS + "graphical.cpp" and name in {"X11/Xlib.h", "X11/Xutil.h"})
+            if not allowed:
+                raise ValueError(f"forbidden SDK include: {path}: {name}")
+        # No filesystem service is selected. This also catches best-effort
+        # loads that would quietly succeed with missing assets in the smoke test.
+        if (FILE_READER.search(IO["mask"](source)) or
+                CONTENT_PATH.search(IO["mask"](source, literals=False).replace("\\", "/"))):
+            raise ValueError(f"SDK startup file or content dependency: {path}")
+
+
 class EngineGameBoundary(unittest.TestCase):
+    def test_game_free_sdk_targets_headers_and_startup(self):
+        verify_sdk(ROOT)
+
+    def test_sdk_refuses_game_dependencies_without_an_allowance(self):
+        with tempfile.TemporaryDirectory(prefix="sdk-boundary-") as directory:
+            root = SDK["copy_fixture_source"](Path(directory), version_probe=False, runtime=True)
+            shutil.copytree(ROOT / HOSTS, root / HOSTS)
+            verify_sdk(root)
+            for path, violation, reason in (
+                (SDK["CORE"] + "ModuleRegistry.h", '#ifdef _WIN32\n#include "../game/PhotoMode.h"\n#endif',
+                 "forbidden SDK include"),
+                (SDK["CORE"] + "LifecycleGraph.h", '#include "ConfigSchema.json"', "forbidden SDK include"),
+                ("tools/sdk/CMakeLists.txt", "target_link_libraries(luminumbra_runtime PRIVATE luminumbra_common)",
+                 "unexpected SDK sources or links"),
+                (HOSTS + "CMakeLists.txt", "target_link_libraries(headless PRIVATE game)", "unexpected SDK sources or links"),
+                (SDK["CORE"] + "ModuleRegistry.cpp", 'auto file = fopen("data/game.json", "r");',
+                 "startup file or content"),
+                (HOSTS + "graphical.cpp", 'auto preset = "worlds/atlas/presets.json";', "startup file or content"),
+                (HOSTS + "headless.cpp", 'auto species = "species.json";', "startup file or content"),
+                (HOSTS + "graphical.cpp", 'auto mesh = "parts-library/props/arch";', "startup file or content"),
+            ):
+                with self.subTest(path=path):
+                    target = root / path
+                    original = target.read_text(encoding="utf-8")
+                    target.write_text(original + "\n" + violation + "\n", encoding="utf-8")
+                    with self.assertRaisesRegex(ValueError, reason):
+                        verify_sdk(root)
+                    target.write_text(original, encoding="utf-8")
+
     def test_repository_has_no_new_game_include_edges(self):
         tree = IO["Tree"](ROOT)
         current, targets = repository_edges(tree)
@@ -255,7 +349,12 @@ class EngineGameBoundary(unittest.TestCase):
                 self.assertTrue(registry["needs_python"](directory + "/Service" + suffix))
         self.assertTrue(registry["needs_python"]("src/CMakeLists.txt"))
         self.assertTrue(registry["needs_python"](BASELINE))
+        for path in ("tools/sdk/CMakeLists.txt", "tools/sdk/LuminumbraConfig.cmake.in", HOSTS + "Host.h"):
+            self.assertTrue(registry["needs_python"](path), path)
+            self.assertTrue(registry["needs_cpp"](path), path)
         cmake = (ROOT / "test/CMakeLists.txt").read_text(encoding="utf-8")
+        self.assertIn('add_test(NAME InstalledSdkRuntime COMMAND', cmake)
+        self.assertIn('test/sdk/test_installed_sdk.py" --hosts --prepared)', cmake)
         self.assertIn('add_test(NAME EngineGameBoundarySourceContract COMMAND "${Python3_EXECUTABLE}" -I -B\n'
                       '    ${CMAKE_SOURCE_DIR}/tools/ci/test_engine_game_boundary.py)', cmake)
 

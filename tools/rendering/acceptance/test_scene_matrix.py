@@ -13,6 +13,7 @@ import io
 import json
 import re
 import shlex
+import struct
 import sys
 import tempfile
 import unittest
@@ -27,6 +28,7 @@ VALIDATOR_PATH = REPO_ROOT / "tools" / "perf" / "validate_render_capture.py"
 sys.dont_write_bytecode = True  # never leave bytecode in the source tree
 sys.path.insert(0, str(HERE))
 import scene_matrix as sm  # noqa: E402
+import visual_defect_pairs  # noqa: E402
 
 # Independent identity oracle: changing a checked-in fixture must be intentional.
 CANONICAL_CAMERAS = {
@@ -623,6 +625,18 @@ class EngineContractTests(unittest.TestCase):
             for key in _json_keys(config):
                 self.assertIn(key, literals, f"{path.name}: {key}")
 
+    def test_visual_recapture_uses_supported_flags_and_single_layer_isolations(self):
+        script = (HERE / "recapture_visual_defects.sh").read_text(encoding="utf-8")
+        allowed = _client_flag_literals() | _validator_flags() | {
+            "--out", "--config", "--json", "--strict", "--verdict"}
+        self.assertFalse(set(re.findall(r"--[a-zA-Z0-9-]+", script)) - allowed)
+        for line in script.splitlines():
+            if re.search(r'"\$(client|qa)" ', line) and "sha256sum" not in line:
+                self.assertIn("--hidden-window --no-audio", line)
+        masks = re.findall(r"--isolation-layers ([a-z,]+)", script)
+        self.assertCountEqual([mask.split(",") for mask in masks],
+                              [ISOLATION_VARIANTS[k] for k in ("no-aerial", "no-particles", "no-water")])
+
     def test_seed_and_weather_identities_match_client_inputs(self):
         text = (SRC / "main_client.cpp").read_text(encoding="utf-8")
         self.assertIn('traversal ? std::to_string(traversal->seed) : "424242"', text)
@@ -635,6 +649,106 @@ class EngineContractTests(unittest.TestCase):
                 if token == "--isolation-layers":
                     for layer in argv[index + 1].split(","):
                         self.assertIn(layer, accepted)
+
+
+class HighSoilIsolationTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.full, self.bare = [Path(tmp.name) / name for name in ("full", "no-aerial")]
+        for root in (self.full, self.bare):
+            root.mkdir()
+            aerial = root == self.full
+            sources = ({"aerial-opacity": {"status": "captured", "channels": 1,
+                        "dimensions": [24, 16, 1], "files": ["aerial-opacity-0.pfm"]}}
+                       if aerial else {"aerial": {"status": "unavailable"}})
+            manifest = dict(schema="luminumbra.terrain_coverage_capture.v1", enabled=True, complete=True,
+                            capture_phase="same_rendered_frame_after_postprocessing_before_present_unmeasured",
+                            matrix_layout="column_major",
+                            live=dict(render_uploads_settled=True, streaming=dict(generation_pending=0,
+                                      meshing_pending=0, terrain_uploads_pending=0, water_uploads_pending=0)),
+                            jitter_ndc=[0, 0], taau_enabled=False, lighting_sources=sources,
+                            depth_convention=dict(direction="reversed", clear_value=0),
+                            color_dimensions=[24, 16], gbuffer_dimensions=[24, 16],
+                            view=[1]*16, gbuffer_projection=[1]*16, render_frame=401, time_of_day=0.04,
+                            weather={}, ambient_color=[0.1]*3, clouds={}, volumetric_quality=0)
+            (root / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+            # Only the lower half has covered soil. PFM starts there, PGM/PPM end there.
+            (root / "material.pgm").write_bytes(b"P5\n24 16\n255\n" + bytes([255]*192 + [2]*192))
+            (root / "depth.pfm").write_bytes(b"Pf\n24 16\n-1.0\n" + struct.pack("<f", 0.1)*192 + bytes(768))
+            for name, sample in (("albedo", (0.1, 0.06, 0.04)), ("normal", (0, 1, 0))):
+                (root / (name + ".pfm")).write_bytes(b"PF\n24 16\n1.0\n" + struct.pack(">3f", *sample)*192 + bytes(2304))
+            def band(central, outer):
+                return (outer*8 + central*8 + outer*8)*8
+            if aerial:
+                (root / "aerial-opacity-0.pfm").write_bytes(b"Pf\n24 16\n-1.0\n" +
+                    band(struct.pack("<f", 0.1), struct.pack("<f", 0.3)) + bytes(768))
+            colors = ((138, 111, 107), (150, 126, 123)) if aerial else ((123, 91, 87), (123, 91, 88))
+            (root / "color.ppm").write_bytes(b"P6\n24 16\n255\n" + bytes(576) + band(*map(bytes, colors)))
+
+    def test_matched_historical_lift_and_persistent_step(self):
+        result = visual_defect_pairs.compare(self.full, self.bare)
+        self.assertTrue(result["aerial_dominant"])
+        self.assertEqual(result["outer_minus_central"], [12, 15, 16])
+        self.assertEqual(result["no_aerial_outer_minus_central"], [0, 0, 1])
+        self.assertEqual(result["screen_regions"]["central"]["matched"], 64)
+        (self.bare / "color.ppm").write_bytes((self.full / "color.ppm").read_bytes())
+        self.assertFalse(visual_defect_pairs.compare(self.full, self.bare)["aerial_dominant"])
+
+    def test_refuses_changed_pose_backlog_or_mismatched_gbuffer(self):
+        path = self.bare / "manifest.json"
+        original = json.loads(path.read_text(encoding="utf-8"))
+        for key in ("view", "live"):
+            manifest = copy.deepcopy(original)
+            if key == "view":
+                manifest[key][12] += 1
+            else:
+                manifest[key]["streaming"]["meshing_pending"] = 1
+            path.write_text(json.dumps(manifest), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                visual_defect_pairs.compare(self.full, self.bare)
+        path.write_text(json.dumps(original), encoding="utf-8")
+        (self.bare / "albedo.pfm").write_bytes((self.bare / "normal.pfm").read_bytes())
+        with self.assertRaisesRegex(ValueError, "insufficient matched soil"):
+            visual_defect_pairs.compare(self.full, self.bare)
+
+    def test_half_scale_and_actual_canopy_control_are_required(self):
+        receipt = json.loads((self.full / "manifest.json").read_text(encoding="utf-8"))
+        for root, enabled in ((self.full, 1), (self.bare, 0)):
+            receipt["color_dimensions"] = [48, 32]
+            receipt["lighting_uniforms"] = {"u_caveAmbientOcclusion": [enabled]}
+            (root / "manifest.json").write_text(json.dumps(receipt), encoding="utf-8")
+        self.assertTrue(visual_defect_pairs.canopy(self.full, self.bare)["half_scale_pair"])
+        for key, bad in (("lighting_uniforms", {"u_caveAmbientOcclusion": [1]}),
+                         ("color_dimensions", [24, 16])):
+            (self.bare / "manifest.json").write_text(json.dumps({**receipt, key: bad}), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                visual_defect_pairs.canopy(self.full, self.bare)
+
+    def test_world_pan_accepts_enabled_preference_but_rejects_ambiguous_or_unpaired_frames(self):
+        settings = dict(ui_overlay=False, live_menu_preview=True, live_menu_preview_preference=True,
+                        time_of_day=0.04, render_scale=1, isolation_layer_mask=511, weather_type=0,
+                        rain_intensity=0, snow_intensity=0, cloud_coverage=0)
+        receipt = dict(schema=1, status="complete", world_seed=424242, camera={"position": [8, 19, 8]},
+                       resolution={"width": 1280, "height": 720}, render_settings=settings)
+        for root, enabled in ((self.full, True), (self.bare, False)):
+            settings["terrain_culling"] = enabled
+            for index in range(145):
+                receipt["simulation_tick"] = index * 60
+                (root / f"frame_{index:04d}.manifest.json").write_text(json.dumps(receipt), encoding="utf-8")
+        self.assertEqual(visual_defect_pairs.pan(self.full, self.bare)["matched_pan_frames"], 145)
+        path = self.bare / "frame_0040.manifest.json"
+        original = json.loads(path.read_text(encoding="utf-8"))
+        for field in ("terrain_culling", "live_menu_preview", "ui_overlay"):
+            changed = copy.deepcopy(original)
+            changed["render_settings"][field] = not settings[field]
+            path.write_text(json.dumps(changed), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                visual_defect_pairs.pan(self.full, self.bare)
+        original["camera"]["position"][0] += 1
+        path.write_text(json.dumps(original), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "mismatched camera"):
+            visual_defect_pairs.pan(self.full, self.bare)
 
 
 if __name__ == "__main__":
