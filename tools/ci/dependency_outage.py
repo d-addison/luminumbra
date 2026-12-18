@@ -9,6 +9,7 @@ import sys
 
 
 SIGNATURES = {
+    "image": r"CI image pull failed for ghcr\.io/",
     "apt": r"Failed to fetch\s+\S+.*?\b(?:403|404|5\d\d)\b|Temporary failure resolving",
     "pip": r"\b(?:NewConnectionError|ConnectionError|HTTPError)\b|Could not fetch URL.*connection",
     "pacman": r"failed (?:retrieving file|to retrieve some files|to download)|error:.*download library error",
