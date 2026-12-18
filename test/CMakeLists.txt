@@ -217,6 +217,7 @@ if(TARGET AssetProcessor)
 endif()
 
 target_link_libraries(asset_processor_round_trip_test PRIVATE
+    kit_finish
     gtest_main
     stb_headers
     luminumbra_common
@@ -240,7 +241,7 @@ add_executable(morph_asset_test
     "${CMAKE_CURRENT_SOURCE_DIR}/../src/luminumbra_common/core/FilesystemPath.cpp")
 target_include_directories(morph_asset_test PRIVATE ../src)
 target_include_directories(morph_asset_test SYSTEM PRIVATE ../vendor/cgltf)
-target_link_libraries(morph_asset_test PRIVATE gtest_main nlohmann_json meshoptimizer stb_headers
+target_link_libraries(morph_asset_test PRIVATE kit_finish gtest_main nlohmann_json meshoptimizer stb_headers
     prefab_digest_test_support)
 luminumbra_configure_first_party_target(morph_asset_test)
 luminumbra_pin_fp_determinism(morph_asset_test)
@@ -728,6 +729,8 @@ luminumbra_configure_first_party_target(physical_material_test)
 add_test(NAME PhysicalMaterial COMMAND physical_material_test)
 add_test(NAME BlenderExportParityPython COMMAND "${Python3_EXECUTABLE}" -B
     ${CMAKE_SOURCE_DIR}/tools/blender/test_check_export_parity.py)
+add_test(NAME WorldContentKitPartAdmission COMMAND "${Python3_EXECUTABLE}" -B
+    "${CMAKE_SOURCE_DIR}/tools/blender/test_part_admission.py" --processor "$<TARGET_FILE:asset_processor>")
 add_test(NAME BlenderQualifyExportsPython COMMAND "${Python3_EXECUTABLE}" -B
     "${CMAKE_SOURCE_DIR}/tools/blender/test_qualify_exports.py" --processor "$<TARGET_FILE:asset_processor>")
 
@@ -2885,6 +2888,9 @@ set_tests_properties(DevelIssueSyncContract PROPERTIES LABELS "ci;tools" TIMEOUT
 add_test(NAME ChecklistXrefContract COMMAND "${Python3_EXECUTABLE}" -I -B
     "${CMAKE_SOURCE_DIR}/tools/ci/test_checklist_xref.py")
 set_tests_properties(ChecklistXrefContract PROPERTIES LABELS "ci;tools" TIMEOUT 30)
+add_test(NAME GeneratedHeaderTemplateContract COMMAND "${Python3_EXECUTABLE}" -I -B
+    "${CMAKE_SOURCE_DIR}/tools/ci/test_generated_header_templates.py")
+set_tests_properties(GeneratedHeaderTemplateContract PROPERTIES LABELS "ci;tools" TIMEOUT 30)
 add_test(NAME InlineTextureQualification COMMAND "${Python3_EXECUTABLE}" -I -B
     "${CMAKE_SOURCE_DIR}/test/tools/test_inline_texture_qualification.py")
 set_tests_properties(InlineTextureQualification PROPERTIES LABELS "tools" TIMEOUT 30)
