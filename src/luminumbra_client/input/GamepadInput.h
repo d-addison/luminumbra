@@ -2,9 +2,12 @@
 
 // Backend-neutral gamepad seam.
 //
-// A backend (GLFW today; an optional Windows GameInput backend can implement
-// IGamepadBackend later) reports one raw device snapshot per poll. GamepadInput turns that
-// into a per-frame GamepadFrame: dead-zoned analog sticks and triggers, plus the held and
+// GLFW is the default. Windows builds with LUMINUMBRA_ENABLE_GAMEINPUT try GameInput
+// first and fall back to GLFW on startup failure. The MIT loader uses a separately
+// installed runtime (see docs/dependency-source.md).
+//
+// IGamepadBackend reports one raw device snapshot per poll. GamepadInput turns that
+// into a GamepadFrame with dead-zoned analog sticks and triggers, plus the held and
 // newly pressed InputActions resolved through rebindable button bindings.
 //
 // Ownership: the host passes the same gameplay gate the keyboard obeys (UiInputRouter).

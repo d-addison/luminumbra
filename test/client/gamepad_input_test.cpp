@@ -6,17 +6,21 @@
 //  (4) the GLFW backend's axis conversion matches the backend contract;
 //  (5) a controller can close the Codex while it owns input, by a fresh press only, and
 //      nothing else passes while gameplay is blocked;
-//  (6) a GLFW slot re-assigned to another pad between two polls is a new connection.
+//  (6) a GLFW slot re-assigned to another pad between two polls is a new connection;
+//  (7) GameInput v4 button masks, axes and connection changes obey the same contract.
 #include "app/UiInputRouter.h"
+#include "input/GameInputGamepadBackend.h"
 #include "input/GamepadGate.h"
 #include "input/GamepadInput.h"
 #include "input/GlfwGamepadBackend.h"
 
 #include <gtest/gtest.h>
 
+#include <array>
 #include <cmath>
 #include <limits>
 #include <set>
+#include <string>
 
 namespace Luminumbra::Client::Input {
 namespace {
@@ -677,6 +681,23 @@ TEST(GlfwSlotReuse, UnchangedSlotKeepsItsDevice) {
     EXPECT_TRUE(Pressed(frame, InputAction::Jump));
 }
 
+TEST(GamepadBackendSelection, StartupChoosesOneBackendWithoutRequiringAPad) {
+    const auto selected = CreateGamepadBackend();
+    ASSERT_NE(selected.backend, nullptr);
+    RecordProperty("backend", selected.backend->Name());
+    RecordProperty("fallback_reason", selected.fallback_reason);
+#if defined(_WIN32) && defined(LUMINUMBRA_ENABLE_GAMEINPUT)
+    if (selected.fallback_reason.empty()) {
+        EXPECT_STREQ(selected.backend->Name(), "gameinput");
+        return;
+    }
+    EXPECT_NE(selected.fallback_reason.find("HRESULT"), std::string::npos);
+#else
+    EXPECT_TRUE(selected.fallback_reason.empty());
+#endif
+    EXPECT_STREQ(selected.backend->Name(), "glfw");
+}
+
 TEST(GlfwGamepadConversion, MapsButtonsAndNormalisesAxes) {
     GLFWgamepadstate state{};
     state.buttons[GLFW_GAMEPAD_BUTTON_A] = GLFW_PRESS;
@@ -711,6 +732,128 @@ TEST(GlfwGamepadConversion, EveryGlfwButtonMapsToItsOwnSeamButton) {
         EXPECT_EQ(raw.buttons.count(), 1u) << glfw_button;
         EXPECT_TRUE(raw.buttons.test(static_cast<std::size_t>(glfw_button))) << glfw_button;
     }
+}
+
+TEST(GameInputGamepadConversion, EachButtonHasItsOwnSlotAndGuideUsesTheSystemReading) {
+    // GameInputGamepadButtons bits 0 through 13, in native order.
+    constexpr auto buttons = std::to_array<GamepadButton>({
+        GamepadButton::Start,
+        GamepadButton::Back,
+        GamepadButton::A,
+        GamepadButton::B,
+        GamepadButton::X,
+        GamepadButton::Y,
+        GamepadButton::DpadUp,
+        GamepadButton::DpadDown,
+        GamepadButton::DpadLeft,
+        GamepadButton::DpadRight,
+        GamepadButton::LeftBumper,
+        GamepadButton::RightBumper,
+        GamepadButton::LeftStick,
+        GamepadButton::RightStick,
+    });
+    static_assert(buttons.size() + 1 == kGamepadPhysicalButtonCount);
+    GameInputPadReading reading;
+    for (std::size_t bit = 0; bit < buttons.size(); ++bit) {
+        reading.buttons = 1u << bit;
+        const auto raw = ConvertGameInputGamepadState(17, reading);
+        EXPECT_EQ(raw.buttons.count(), 1u) << bit;
+        EXPECT_TRUE(raw.buttons.test(Idx(buttons[bit]))) << bit;
+    }
+    // Extra buttons, digital trigger flags and Share cannot alias Guide or an action.
+    reading.buttons = 0xffffc000u;
+    reading.system_buttons = 2;
+    EXPECT_TRUE(ConvertGameInputGamepadState(17, reading).buttons.none());
+    reading.system_buttons = 1;
+    const auto raw = ConvertGameInputGamepadState(17, reading);
+    EXPECT_EQ(raw.buttons.count(), 1u);
+    EXPECT_TRUE(raw.buttons.test(Idx(GamepadButton::Guide)));
+}
+
+TEST(GameInputGamepadConversion, NormalizedAxesKeepPositiveUpAndZeroAtRest) {
+    GameInputPadReading reading;
+    reading.left_x = -1.0f;
+    reading.left_y = 0.5f;
+    reading.right_x = 0.25f;
+    reading.right_y = -0.75f;
+    reading.right_trigger = 0.6f;
+    const auto raw = ConvertGameInputGamepadState(17, reading);
+    EXPECT_TRUE(raw.connected);
+    EXPECT_EQ(raw.device_id, 17);
+    EXPECT_FLOAT_EQ(raw.axes[Idx(GamepadAxis::LeftX)], -1.0f);
+    EXPECT_FLOAT_EQ(raw.axes[Idx(GamepadAxis::LeftY)], 0.5f);
+    EXPECT_FLOAT_EQ(raw.axes[Idx(GamepadAxis::RightX)], 0.25f);
+    EXPECT_FLOAT_EQ(raw.axes[Idx(GamepadAxis::RightY)], -0.75f);
+    EXPECT_FLOAT_EQ(raw.axes[Idx(GamepadAxis::LeftTrigger)], 0.0f);
+    EXPECT_FLOAT_EQ(raw.axes[Idx(GamepadAxis::RightTrigger)], 0.6f);
+    reading.left_trigger = 1.1f;
+    reading.right_trigger = -0.1f;
+    reading.left_x = std::numeric_limits<float>::quiet_NaN();
+    reading.left_y = 1.2f;
+    const auto clamped = ConvertGameInputGamepadState(17, reading);
+    EXPECT_FLOAT_EQ(clamped.axes[Idx(GamepadAxis::LeftTrigger)], 1.0f);
+    EXPECT_FLOAT_EQ(clamped.axes[Idx(GamepadAxis::RightTrigger)], 0.0f);
+    EXPECT_FLOAT_EQ(clamped.axes[Idx(GamepadAxis::LeftX)], 0.0f);
+    EXPECT_FLOAT_EQ(clamped.axes[Idx(GamepadAxis::LeftY)], 1.0f);
+}
+
+TEST(GameInputGamepadConversion, DisconnectedIgnoresStaleButtonsAndAxes) {
+    GameInputPadReading reading;
+    reading.buttons = 4;
+    reading.left_y = 1.0f;
+    const auto raw = ConvertGameInputGamepadState(-1, reading);
+    EXPECT_FALSE(raw.connected);
+    EXPECT_EQ(raw.device_id, -1);
+    EXPECT_TRUE(raw.buttons.none());
+    EXPECT_EQ(raw.axes, GamepadRawState{}.axes);
+}
+
+TEST(GameInputHotplug, SecondPadWaitsForThePrimaryAndKeepsItsOwnIdentity) {
+    GameInputConnections<int> pads;
+    EXPECT_EQ(pads.Primary().id, -1);
+    pads.Connect(41);
+    const int first = pads.Primary().id;
+    ASSERT_GE(first, 0);
+    pads.Connect(23);
+    pads.Connect(41);
+    EXPECT_EQ(pads.Primary().device, 41);
+    EXPECT_EQ(pads.Primary().id, first);
+    pads.Disconnect(41);
+    const int second = pads.Primary().id;
+    ASSERT_GE(second, 0);
+    EXPECT_NE(first, second);
+    EXPECT_EQ(pads.Primary().device, 23);
+    pads.Connect(41);
+    pads.Disconnect(41);
+    EXPECT_EQ(pads.Primary().id, second);
+    pads.Disconnect(23);
+    EXPECT_EQ(pads.Primary().id, -1);
+}
+
+TEST(GameInputHotplug, ReusedDeviceBetweenPollsQuarantinesHeldButtonsAndSticks) {
+    GameInputConnections<int> pads;
+    FakeBackend backend;
+    GamepadInput pad(backend);
+    GameInputPadReading reading;
+    const auto poll = [&]() {
+        backend.state = ConvertGameInputGamepadState(pads.Primary().id, reading);
+        return pad.Poll({});
+    };
+    pads.Connect(41);
+    ASSERT_TRUE(poll().connected_event);
+    pads.Disconnect(41);
+    pads.Connect(41);
+    reading.buttons = 4;
+    reading.left_y = 1.0f;
+    const auto frame = poll();
+    EXPECT_TRUE(frame.disconnected_event);
+    EXPECT_TRUE(frame.connected_event);
+    EXPECT_TRUE(Quiet(frame));
+    EXPECT_TRUE(Quiet(poll()));
+    reading = {};
+    EXPECT_TRUE(Quiet(poll()));
+    reading.buttons = 4;
+    EXPECT_TRUE(Pressed(poll(), InputAction::Jump));
 }
 } // namespace
 } // namespace Luminumbra::Client::Input

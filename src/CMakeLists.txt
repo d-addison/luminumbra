@@ -54,6 +54,11 @@ if(WIN32)
     target_link_libraries(luminumbra_client PUBLIC winmm)
 endif()
 
+if(LUMINUMBRA_ENABLE_GAMEINPUT)
+    target_sources(luminumbra_client PRIVATE luminumbra_client/input/GameInputGamepadBackend.cpp)
+    target_link_libraries(luminumbra_client PRIVATE luminumbra_gameinput)
+endif()
+
 # --- Client QA Library (RuntimeScenarioHarness) ---
 # The QA scenario harness (the gate/scenario driver behind
 # `luminumbra_client_qa_app --scenario <name>`) lives in its own static library

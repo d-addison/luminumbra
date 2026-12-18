@@ -893,6 +893,25 @@ for the config example and qualification gates. Saved-world far production
 authority remains fixture-only until FW S8 (v0.3.1); the renderer reports an
 explicit unavailable/refusal diagnostic.
 
+### Gamepad input {#gamepad-input}
+
+The client picks one gamepad backend at startup. GLFW is the default on all
+platforms. On Windows, `LUMINUMBRA_ENABLE_GAMEINPUT=ON` first tries GameInput
+v4. If creation or device callback registration fails, one warning gives the
+reason and the client uses GLFW for the session. An empty device list keeps
+GameInput active for hot-plug. The public header and loader are MIT licensed.
+The separately licensed runtime must be installed for GameInput and is not
+bundled. See [GameInput setup and redistribution](@ref gameinput-dependency).
+
+GLFW recognizes pads in its SDL mapping database. GameInput accepts devices
+exposing `GameInputKindGamepad`, with Guide available through system-button
+readings. A generic joystick may lack either mapping. Each backend keeps one
+primary pad until disconnect. A reconnect, even between polls, starts a new
+connection. `GamepadInput` applies dead zones, rebinding and the keyboard
+gameplay gate. Held controls on a new pad or across UI capture stay suppressed
+until released or centred. Only the resulting `GamepadFrame` enters the
+existing `PlayerController` command path.
+
 ### Developer console
 
 The ordinary and QA clients provide the same developer console in Release and

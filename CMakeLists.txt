@@ -28,6 +28,13 @@ option(LUMINUMBRA_WARNINGS_AS_ERRORS "Treat first-party compiler warnings as err
 option(LUMINUMBRA_ENABLE_ASAN "Enable AddressSanitizer for first-party targets in Debug builds" OFF)
 option(LUMINUMBRA_ENABLE_COVERAGE "Instrument first-party targets with gcov coverage counters (--coverage)" OFF)
 option(LUMINUMBRA_ENABLE_FRAME_POINTERS "Preserve frame pointers in first-party targets" OFF)
+option(LUMINUMBRA_ENABLE_GAMEINPUT "Prefer GameInput for gamepads on Windows" OFF)
+if(LUMINUMBRA_ENABLE_GAMEINPUT)
+  if(NOT WIN32 OR NOT CMAKE_HOST_WIN32)
+    message(FATAL_ERROR "LUMINUMBRA_ENABLE_GAMEINPUT requires a Windows host and target")
+  endif()
+  include(cmake/gameinput.cmake)
+endif()
 option(ENABLE_BINARY_RELEASES "Enable Windows/Linux runtime package generation" OFF)
 
 if(ENABLE_BINARY_RELEASES)

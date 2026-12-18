@@ -61,3 +61,71 @@ The Python controls and source checks do not qualify generated compile commands,
 native builds, Windows, or minimum-supported CMake 3.20. Those require execution
 on their supported lanes. Separate dependency and SDK failures retain their own
 qualification requirements.
+
+## Windows gamepads with GameInput {#gameinput-dependency}
+
+The default build uses GLFW. `LUMINUMBRA_ENABLE_GAMEINPUT=ON` requires a
+Windows host and target. Extract the public
+[Microsoft.GameInput 4.1.327 NuGet package](https://www.nuget.org/packages/Microsoft.GameInput/4.1.327)
+outside the checkout. Pass both options to the normal CMake configure step,
+using the package directory that contains `native` as the root.
+
+```text
+-DLUMINUMBRA_ENABLE_GAMEINPUT=ON -DLUMINUMBRA_GAMEINPUT_ROOT="<package-root>"
+```
+
+`cmake/gameinput.cmake` verifies the SHA-256 pins for `native/include/v4/GameInput.h`
+and `native/src/GameInput.cpp`. CMake builds the static loader with the client's
+toolchain to avoid a dependency on the prebuilt library's MSVC runtime. The
+loader resolves GameInput at startup. The build needs no GDK installation
+and performs no NuGet restore, runtime download or staging. With the option
+off CMake skips the package entirely.
+
+**Runtime.** To use this backend, install a GameInput v4-compatible runtime
+on the PC. Microsoft supplies `redist/GameInputRedist.msi` in the package
+and documents `winget install Microsoft.GameInput` for development machines.
+A newer compatible installation also works. If startup or callback registration
+fails, the client logs the operation and HRESULT once and uses GLFW. No
+controller has to be present at startup. See
+[Microsoft's PC deployment instructions](https://learn.microsoft.com/en-us/gaming/gdk/docs/features/common/input/overviews/input-nuget)
+and [gamepad input](@ref gamepad-input).
+
+**Licence and redistribution.** The package README records the MIT grant for
+the public header and static loader from version 3.5 onward. The v4 header
+and loader source carry the notice reproduced in `THIRD_PARTY_LICENSES.md`.
+The MIT grant permits copying and linking these files with the notice retained.
+This integration vendors no package files and ships only the linked loader
+with that notice.
+
+The NuGet manifest points to `LICENSE.txt`, the
+[Microsoft GameInput Redistributable terms](https://www.nuget.org/packages/Microsoft.GameInput/4.1.327/License).
+Sections 1–3 permit development and testing and allow designated object code
+to accompany a substantial application under conditions. These include
+protective terms for distributors and end users, indemnity, preserving
+notices, and restrictions on endorsement and relicensing. There is no general
+right to republish the package or offer the runtime on its own. The repository's
+MIT licence alone does not meet those distribution conditions.
+
+Microsoft directs PC game installers to install the redistributable and also
+documents [v4 app-local deployment](https://learn.microsoft.com/en-us/gaming/gdk/docs/features/common/input/overviews/input-agility-redistributable).
+This build leaves the runtime to the user. It never packages the MSI,
+`GameInputRedist.dll` or `GameInputRawInputProxy.exe`. Before distributing
+any of them with a game, review the applicable distributable list, notices
+(including `NOTICE.txt`), installer and agreement obligations for that release.
+
+**Windows verification.** Use separate Release builds for MSVC x64 and MSYS2
+UCRT64 with the options above and `BUILD_TESTING=ON`. In each build root run
+
+```text
+cmake --build . --target luminumbra_client_app luminumbra_client_qa_app gamepad_input_test gamepad_player_controller_test --parallel 2
+bin/gamepad_input_test.exe --gtest_output=xml:gamepad.xml
+bin/gamepad_player_controller_test.exe
+```
+
+Check the startup test's XML properties with no pad attached. Expect
+`backend=gameinput` and an empty `fallback_reason` with a compatible runtime.
+On a machine without one, expect `backend=glfw` and a failing operation
+and HRESULT. Neither executable should import a GameInput DLL directly.
+For a hardware check, attach two mapped pads, confirm the second cannot
+steal control, then unplug the first. Verify that held buttons and sticks
+on the replacement or a reconnected pad stay quiet until released or centred.

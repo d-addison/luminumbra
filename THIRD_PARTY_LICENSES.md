@@ -3,8 +3,9 @@
 Luminumbra is distributed under the MIT License (see `LICENSE`). It builds on the
 third-party projects below, each under its own license.
 
-Dependencies are obtained in one of two ways, noted per entry:
+Each entry identifies how the build obtains the dependency:
 
+- **external** — supplied by the developer outside the repository
 - **vendored** — source is committed in this repository, usually under `vendor/`
 - **fetched** — downloaded at configure time by CMake `FetchContent`
 - **staged offline** — build-only host tools built from hash-pinned source archives
@@ -110,6 +111,41 @@ ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
 SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ```
+
+## External Windows gamepad dependency
+
+[Microsoft.GameInput 4.1.327](https://www.nuget.org/packages/Microsoft.GameInput/4.1.327)
+provides the optional GameInput v4 header and static loader. Both use the MIT
+license. Keep the following notice with GameInput-enabled binaries.
+
+```text
+Copyright (c) Microsoft Corporation.
+
+This file is licensed under the MIT License.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+The [Microsoft GameInput Redistributable terms](https://www.nuget.org/packages/Microsoft.GameInput/4.1.327/License)
+apply separately to the runtime. Luminumbra neither vendors the package nor
+bundles the installer, runtime DLL or proxy. See `docs/dependency-source.md`
+for the deployment conditions and installation instructions.
 
 ## Host shader tools (build-only)
 

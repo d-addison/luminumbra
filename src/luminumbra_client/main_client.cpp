@@ -1639,10 +1639,12 @@ int main(int argc, char* argv[]) {
     Luminumbra::Client::Debug::DeveloperLogAttachment developerLogAttachment(
         developerConsole.Log());
     UiInputRouter uiInputRouter;
-    // Gamepad seam: GLFW is the baseline backend; it is only polled in the live in-game
-    // branch below, through the same ownership gate as keyboard gameplay input.
-    Luminumbra::Client::Input::GlfwGamepadBackend gamepadBackend;
-    Luminumbra::Client::Input::GamepadInput gamepadInput(gamepadBackend);
+    // Poll only in the live in-game branch, through the keyboard gameplay gate.
+    const auto gamepad = Luminumbra::Client::Input::CreateGamepadBackend();
+    if (!gamepad.fallback_reason.empty())
+        LUMINUMBRA_CORE_WARN("GameInput unavailable: {}. Falling back to GLFW.",
+                             gamepad.fallback_reason);
+    Luminumbra::Client::Input::GamepadInput gamepadInput(*gamepad.backend);
     RuntimePathOptions path_options;
     std::filesystem::path root_dir;
     try {
