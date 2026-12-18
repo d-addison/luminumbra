@@ -141,7 +141,7 @@
   "inputs": {
     "res/shaders/foliage.frag": "749802ec54d4c7ec177a915e5d872d0b180ca1705678f0e776ef489b14f17cfa",
     "res/shaders/foliage.vert": "98ad6f80c47a4a6d4e88b6cc3b3155ad46068d8f510a4fed801f0353ee22463e",
-    "res/shaders/g_buffer.frag": "e6cccf652d27ad98070e0407615d03a1e3484cefcedb135ddcc7291b17fffa62",
+    "res/shaders/g_buffer.frag": "ea522fcfdbcb3ba8be30a53031c7efa232e6feb306a69c7e2f86b4ac6762eabe",
     "res/shaders/g_buffer.vert": "43b14a9da642b0227de16a34d5776c18f3c6ce786ce8546c1b7ea872caef0555",
     "res/shaders/grass_compact_prefix.comp": "efcb77ed4b0f514887b79883345b16e7485dbbb9317ce607db3344413b5a1203",
     "res/shaders/grass_scatter.comp": "57933ce602c8ecf78da93c6f71d3b2021d6b2ac8091aa60f6c052481651066da",
