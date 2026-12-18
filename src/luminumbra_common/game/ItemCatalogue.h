@@ -1,5 +1,7 @@
 #pragma once
 
+#include "containers/ContainerTypes.h"
+
 #include <cstdint>
 #include <filesystem>
 #include <map>
@@ -23,6 +25,9 @@ struct ItemRender {
 struct ItemDefinition {
     std::string id;
     std::uint32_t type = 0;
+    std::string container_id; // Derived stack key. The saved type still hashes id.
+    std::uint32_t mass_g = 0;
+    std::uint32_t volume_ml = 0;
     std::uint32_t despawn_after = 0;
     std::uint32_t payload = 0;
     std::optional<ItemRender> render;
@@ -39,11 +44,15 @@ public:
     static bool load(const std::filesystem::path& path, ItemCatalogue& out, std::string& error);
     [[nodiscard]] const ItemDefinition* FindByName(std::string_view name) const;
     [[nodiscard]] const ItemDefinition* FindByType(std::uint32_t type) const;
+    [[nodiscard]] const Luminumbra::Containers::ItemTraitsTable& ContainerTraits() const {
+        return m_containerTraits;
+    }
     // The first consumer has no model registry. Present render references refuse admission.
     [[nodiscard]] bool ValidateGameAdmission(std::string& error) const;
 
 private:
     std::map<std::string, ItemDefinition, std::less<>> m_items;
     std::map<std::uint32_t, std::string> m_types;
+    Luminumbra::Containers::ItemTraitsTable m_containerTraits;
 };
 } // namespace luminumbra::game
