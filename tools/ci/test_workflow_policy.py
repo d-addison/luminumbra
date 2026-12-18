@@ -2437,6 +2437,32 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
                         if size > 500000000:
                             self.assertIn("::warning::", result.stdout)
 
+    def test_ccache_jobs_keep_precompiled_headers_cacheable(self):
+        # Check the effective environment at build time. A setting on the
+        # configure step alone cannot reach Ninja's compiler invocations.
+        checked = set()
+        for path in workflow_files(ROOT):
+            workflow = load_yaml(path.read_text(encoding="utf-8"))
+            for name, job in workflow["jobs"].items():
+                env = {**workflow.get("env", {}), **job.get("env", {})}
+                if env.get("CCACHE_DISABLE") == "1":
+                    continue
+                # Windows disables PCH. Fast compile invokes ccache through
+                # changed_tus.py instead of a CMake compiler launcher.
+                commands = (uncommented(step.get("run", "")) for step in job.get("steps", []))
+                cached_pch = any("COMPILER_LAUNCHER=ccache" in run and "-DCMAKE_DISABLE_PRECOMPILE_HEADERS=ON" not in run
+                                 for run in commands)
+                if not cached_pch and (path.name, name) != ("ci.yml", "fast-compile"):
+                    continue
+                checked.add((path.name, name))
+                with self.subTest(workflow=path.name, job=name):
+                    setting = env.get("CCACHE_SLOPPINESS")
+                    self.assertEqual(setting, "pch_defines,time_macros")
+                    for step in job["steps"]:
+                        self.assertEqual(step.get("env", {}).get("CCACHE_SLOPPINESS", setting),
+                                         setting, step.get("name"))
+        self.assertTrue({("ci.yml", "linux"), ("ci.yml", "diligent-rhi")} <= checked)
+
     def test_msvc_configure_keeps_dependency_compiles_cacheable(self):
         # Keep dependency PCHs disabled on both cached Windows lanes without
         # relaxing ccache's input checks. MSVC embeds symbols through /Z7 and
@@ -2556,10 +2582,10 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
             "linux-gcc-build-2": "29771dacf7c588431c3023b5e4d9e49daefbd90c9d9d6700544b0015603daf0f",
             "linux-gcc-build-3": "a6e79b3e08322a833c24b4aef92d05ebabef308fc5d174c743e2803e5d7c0c0f",
             "linux-gcc-build-4": "a26c04d89602aa989f405ad25882264780f16c120f79c2bce6d3aa83ceef2d50",
-            "linux": "01e0788ae3c7f10f8c60b20137d53d266127a42decdcff30d092a1466ef75a9a",
+            "linux": "7f7eb135cb08f6c0817776c43396d251607eb8a520016ce2da89e5be936e2b1b",
             "anomaly-sweep": "16867a2130cf5cecb95c76398e2190beb058d2747691e48e2090f4c6eda1968b",
             "gns-compile-probe": "575722fb974bf4b37654b7a243ede0ce6bf87d056aa8c1f43fa96498a407190e",
-            "diligent-rhi": "7f06e1306a1f781dc46fd765016d76e90fe6ed3408dfa32321f199233e8724a2",
+            "diligent-rhi": "ea6ad46e5b061285edf2d0acb7320aead421718c55781555d3723a9e5a05642f",
             "linux-result": "54406ca920e7abcac46da370da16433f9ae942b2f14bacad5c906058871ed632",
             "lint": "3650ef9db8a0b1f296fa4f85cf09dd4dc268244caf704c6cca85fc031065a14e",
             "tidy-shard": "eae1dd3e43413c2356ec2441a21a173454d39fcdfaa64b36e44ce7daa46b88c4",
