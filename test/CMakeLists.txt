@@ -4824,6 +4824,11 @@ set_tests_properties(CcacheReportContract PROPERTIES TIMEOUT 60)
 add_test(NAME RangeForTemporaryContract COMMAND "${Python3_EXECUTABLE}" -I -B
     ${CMAKE_SOURCE_DIR}/tools/ci/test_check_range_for_temporaries.py)
 set_tests_properties(RangeForTemporaryContract PROPERTIES TIMEOUT 60)
+# MSVC rejects json == std::string_view with error C2666, and GCC/Clang accept it, so the
+# Linux build cannot catch it; this scan can.
+add_test(NAME JsonStringViewCompareContract COMMAND "${Python3_EXECUTABLE}" -I -B
+    ${CMAKE_SOURCE_DIR}/tools/ci/test_check_json_string_view_compare.py)
+set_tests_properties(JsonStringViewCompareContract PROPERTIES TIMEOUT 120)
 add_test(NAME RelativeIncludeContract COMMAND "${Python3_EXECUTABLE}" -I -B
     ${CMAKE_SOURCE_DIR}/tools/ci/test_check_relative_includes.py)
 set_tests_properties(RelativeIncludeContract PROPERTIES TIMEOUT 30)
