@@ -47,7 +47,8 @@ public:
     static constexpr std::size_t kMaxBytes = 4 * 1024 * 1024;
     // Records the part IDs of one kit under its manifest pin. Refuses a malformed key, pin or
     // part ID and a key that is already present.
-    bool Add(std::string key, std::string pin, std::set<std::string> parts, std::string& error);
+    bool
+    Add(std::string key, std::string pin, const std::set<std::string>& parts, std::string& error);
     // Reads `pins.json` and each reviewed `manifests/<key>.json` from a parts-library
     // directory. Every manifest must match the size and SHA-256 recorded for the kit's
     // `manifest.json` member. Transactional: failure leaves out unchanged.

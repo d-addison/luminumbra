@@ -198,7 +198,9 @@ TEST(ItemCatalogueTest, RenderReferenceToAPinnedKitPartIsAdmitted) {
     const auto named = catalogue.FindByModel("salvage-v1:tin_cup");
     ASSERT_EQ(named.size(), 1u);
     EXPECT_EQ(named.front(), catalogue.FindByName("tin-cup"));
-    EXPECT_EQ(named.front()->render->material_id, 0u);
+    const auto& render = named.front()->render;
+    ASSERT_TRUE(render.has_value());
+    EXPECT_EQ(render->material_id, 0u);
     EXPECT_TRUE(catalogue.FindByModel("salvage-v1:glass_cup").empty());
     // The reviewed engine parts library pins the Atlas fixture by its manifest bytes.
     PinnedKitParts library;
@@ -275,8 +277,11 @@ TEST(ItemCatalogueTest, MalformedRenderReferenceIsRefused) {
             << model;
         EXPECT_NE(error.find("malformed render model_id"), std::string::npos)
             << model << ": " << error;
-        ASSERT_NE(catalogue.FindByName("tin-cup"), nullptr);
-        EXPECT_EQ(catalogue.FindByName("tin-cup")->render->model_id, "salvage-v1:tin_cup");
+        const auto* kept = catalogue.FindByName("tin-cup");
+        ASSERT_NE(kept, nullptr);
+        const auto& render = kept->render;
+        ASSERT_TRUE(render.has_value());
+        EXPECT_EQ(render->model_id, "salvage-v1:tin_cup");
     }
     for (const auto& model : {std::string("a-v1:b"),
                               std::string("salvage-v1.2.10:tin_cup"),

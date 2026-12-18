@@ -92,14 +92,14 @@ std::optional<KitPartReference> ParseKitPartReference(std::string_view model_id)
 
 bool PinnedKitParts::Add(std::string key,
                          std::string pin,
-                         std::set<std::string> parts,
+                         const std::set<std::string>& parts,
                          std::string& error) {
     if (!KitKeyValid(key) || !PinValid(pin) || m_kits.contains(key)) {
         error = "Pinned kit parts: invalid or repeated kit key or manifest pin: " + key;
         return false;
     }
     Kit kit{std::move(pin), {}};
-    for (auto& part : parts) {
+    for (const auto& part : parts) {
         if (!PartValid(part)) {
             error = "Pinned kit parts: invalid part id in " + key + ": " + part;
             return false;
@@ -135,7 +135,7 @@ bool PinnedKitParts::LoadLibrary(const std::filesystem::path& library,
                 if (!parts.insert(part.at("id").get<std::string>()).second)
                     throw std::invalid_argument("repeated part id in " + key);
             std::string added;
-            if (!candidate.Add(key, sha256, std::move(parts), added))
+            if (!candidate.Add(key, sha256, parts, added))
                 throw std::invalid_argument(added);
         }
         out = std::move(candidate);
