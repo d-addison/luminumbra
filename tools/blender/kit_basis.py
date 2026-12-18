@@ -15,6 +15,7 @@ EXTENSION = "KHR_texture_basisu"
 def decode(data, kind, processor):
     require(len(data) >= 104 and data[:12] == b"\xabKTX 20\xbb\r\n\x1a\n",
             "truncated or invalid KTX2 header")
+    require(struct.unpack_from("<I", data, 12)[0] == 0, "KHR_texture_basisu requires a Basis payload")
     processor = processor or os.environ.get("LUMINUMBRA_ASSET_PROCESSOR") or shutil.which("asset_processor")
     require(processor, "KTX2 needs asset_processor on PATH or LUMINUMBRA_ASSET_PROCESSOR")
     with tempfile.TemporaryDirectory() as directory:
