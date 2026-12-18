@@ -104,6 +104,35 @@ ctest --preset release -L manual \
 
 ## Dependency caches and offline builds
 
+### Linux CI image {#linux-ci-image}
+
+`tools/ci/image/digest` controls all Linux build, test and analysis jobs. An
+empty file uses the dependency caches below. With a digest, the runner pulls
+once after checkout and runs build scripts without network access. A pull
+failure reports `external dependency outage (image)` and uses the same caches.
+An invalid pin or a failing build fails the job. Checkout, cache transfers,
+asset downloads and publication stay on the host.
+
+1. Update the pinned bases and signed Ubuntu snapshot in `tools/ci/image/` as
+   needed. Review the full amd64 `dpkg-query` package and version set in
+   `apt.lock`, including the base and transitive packages. Update the hashed
+   lists in `tools/ci/packages/pip/`, interpreter bootstrap versions in
+   `pip.lock` and resolved commits including submodules in `git.lock` alongside
+   any changed dependency declarations. Clear the digest for an incompatible
+   dependency change until the replacement is available.
+2. After merge, check the **Linux CI image** push run on `devel`, or run
+   `gh workflow run ci-image.yml --ref devel` once the workflow is on `main`.
+   The weekly build also checks apt, `pip freeze --all` and Git revisions
+   before publishing. Inspect any reported differences before revising pins.
+3. Verify the full `ghcr.io/<owner>/<repository>-ci@sha256:…` reference from
+   the successful run summary with an anonymous `docker pull`. The package
+   must allow public reads. Copy only the `sha256:` prefix and its 64 lowercase
+   hex digits into `tools/ci/image/digest` on one line. Run
+   `python3 -I -B tools/ci/test_ci_image.py` and open a digest-only PR to
+   `devel`. Check that the package steps were skipped. Empty the file to revert.
+
+### Layered dependency caches
+
 CI restores exact keys. An intact hit skips the upstream request. A miss
 downloads the closure, installs or verifies it locally, then saves it on
 eligible runs. A failed download or invalid cache fails the step. For a failed
