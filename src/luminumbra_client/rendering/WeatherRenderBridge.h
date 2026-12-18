@@ -24,7 +24,9 @@ namespace Luminumbra::Rendering::WeatherBridge {
 // verbatim scaling constant.
 inline constexpr float kWindFullStrength = 13.0f;
 
-inline WeatherRenderState BuildWeatherRenderState(const Systems::WeatherSample& s) {
+inline WeatherRenderState
+BuildWeatherRenderState(const Systems::WeatherSample& s,
+                        const Systems::SurfaceWeather* surface = nullptr) {
     using Systems::WeatherCategory;
     WeatherRenderState w;
     w.driven = true;
@@ -38,6 +40,10 @@ inline WeatherRenderState BuildWeatherRenderState(const Systems::WeatherSample& 
     w.fog_density = (s.category == WeatherCategory::Fog) ? 0.4f : 0.0f;
     w.storm_intensity = std::clamp(s.storm_intensity, 0.0f, 1.0f);
     w.wetness = precip;
+    if (surface) {
+        w.surface = *surface;
+        w.wetness = std::max(surface->global.film, surface->global.pores);
+    }
     const float wlen = std::sqrt(s.wind.x * s.wind.x + s.wind.y * s.wind.y);
     if (wlen > 1e-4f) {
         w.wind_direction = glm::vec3(s.wind.x / wlen, 0.0f, s.wind.y / wlen);
