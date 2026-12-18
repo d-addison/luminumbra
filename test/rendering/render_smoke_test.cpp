@@ -10416,7 +10416,7 @@ private:
                               0};
         glBindBuffer(GL_DRAW_INDIRECT_BUFFER, indirect_);
         glBufferData(GL_DRAW_INDIRECT_BUFFER, sizeof(command), &command, GL_STREAM_DRAW);
-        glBindVertexArray(block.vao);
+        glBindVertexArray(Rhi::Gl::Resources::terrain_names(pool_, block.geometry).vao);
         glDisableVertexAttribArray(3);
         glVertexAttrib3f(3, origin.x, origin.y, origin.z);
         glUniform1i(Location("u_farWorldLadder"), 0);
@@ -12765,6 +12765,15 @@ TEST(RenderSmokeTest, RefusedTreeImpostorsSubmitAvailableMeshLods) {
         return nullptr;
     };
     input.tree_impostor_enabled = true;
+    TextureDesc atlas;
+    atlas.width = atlas.height = 1;
+    atlas.internal_format = GL_RGBA8;
+    atlas.format = GL_RGBA;
+    atlas.type = GL_UNSIGNED_BYTE;
+    atlas.min_filter = GL_NEAREST;
+    input.tree_impostor_images = {resources.create_texture("tree_impostor_albedo", atlas),
+                                  resources.create_texture("tree_impostor_normal", atlas)};
+    ASSERT_TRUE(input.tree_impostor_images.albedo && input.tree_impostor_images.normal);
     input.tree_impostor_grid = 1;
     input.tree_impostor_radius = 1;
     const glm::vec3 root(200, 12, 0);
@@ -15578,7 +15587,8 @@ TEST(RenderSmokeTest, AllocationLedgerTracksCompleteTerrainBackingThroughRetirem
     ASSERT_NE(handle, ChunkGeometryPool::kInvalid);
     std::size_t backing = 0;
     for (const auto& block : pool.blocks()) {
-        for (const GLuint buffer : {block.vbo, block.ebo}) {
+        const auto objects = Rhi::Gl::Resources::terrain_names(pool, block.geometry);
+        for (const GLuint buffer : {objects.vbo, objects.ebo}) {
             GLint64 bytes = 0;
             glGetNamedBufferParameteri64v(buffer, GL_BUFFER_SIZE, &bytes);
             ASSERT_GT(bytes, 0);
@@ -18263,7 +18273,7 @@ TEST(RenderSmokeTest, MeshDrawCacheMissesDoNoFileReadsOrMeshUploads) {
     EXPECT_EQ(MeshLoader::file_read_count(), reads);
     EXPECT_EQ(calls.buffers, 0u);
     EXPECT_EQ(calls.uploads, 0u);
-    EXPECT_EQ(pass.cached_mesh(temporary.Path().filename().string()), nullptr);
+    EXPECT_EQ(pass.cached_mesh(temporary.Path().filename().string()), std::nullopt);
     bool prepared = false;
     for (std::size_t frame = 0; frame < count * (kTreeLodCount + 1) + 1; ++frame) {
         if (pass.prepare_meshes(entities, input.root_path, UploadPresentation::Settled).pending ==
@@ -18273,7 +18283,7 @@ TEST(RenderSmokeTest, MeshDrawCacheMissesDoNoFileReadsOrMeshUploads) {
         }
     }
     ASSERT_TRUE(prepared);
-    ASSERT_NE(pass.cached_mesh(temporary.Path().filename().string()), nullptr);
+    ASSERT_NE(pass.cached_mesh(temporary.Path().filename().string()), std::nullopt);
     // A negative draw memo must not pin a mesh that has since been adopted.
     TreeSubmissionCapture submissions;
     const auto resident_reads = MeshLoader::file_read_count();
@@ -18323,7 +18333,7 @@ TEST(RenderSmokeTest, MeshPreparationBoundsActualGlCallsAndDrainsSettledInventor
             for (std::size_t index = 0; index < count; ++index)
                 EXPECT_NE(
                     pass.cached_mesh("asset" + std::to_string(index) + ".lmesh", index % 2 != 0),
-                    nullptr);
+                    std::nullopt);
             settled = true;
             break;
         }
@@ -18361,7 +18371,8 @@ TEST(RenderSmokeTest, PreparedMeshPayloadsPreserveBuffersAndRejectPartialInputs)
         const auto vertex_bytes = skinned ? payload->skinnedVertices.size() * sizeof(SkinnedVertex)
                                           : payload->vertices.size() * sizeof(Vertex);
         std::vector<char> actual(vertex_bytes);
-        glBindBuffer(GL_ARRAY_BUFFER, mesh->vbo);
+        glBindBuffer(GL_ARRAY_BUFFER,
+                     Luminumbra::Rendering::Rhi::Gl::Resources::mesh_names(mesh->geometry()).vbo);
         glGetBufferSubData(
             GL_ARRAY_BUFFER, 0, static_cast<GLsizeiptr>(actual.size()), actual.data());
         const auto* expected = skinned
@@ -18416,7 +18427,7 @@ TEST(RenderSmokeTest, MeshPreparationTracksOnlyChangedEntitiesAndSurvivesJobRefu
             break;
         ASSERT_LT(frame, kTreeLodCount);
     }
-    ASSERT_NE(pass.cached_mesh(temporary.Path().filename().string()), nullptr);
+    ASSERT_NE(pass.cached_mesh(temporary.Path().filename().string()), std::nullopt);
     ASSERT_TRUE(WritePreparedMesh(root / "replacement.lmesh"));
     jobs.startup(1);
     entities.patch<Luminumbra::Components::StaticMeshComponent>(
@@ -18435,8 +18446,8 @@ TEST(RenderSmokeTest, MeshPreparationTracksOnlyChangedEntitiesAndSurvivesJobRefu
         }
     }
     EXPECT_TRUE(complete);
-    EXPECT_NE(pass.cached_mesh("replacement.lmesh"), nullptr);
-    EXPECT_EQ(pass.cached_mesh("removed.lmesh"), nullptr);
+    EXPECT_NE(pass.cached_mesh("replacement.lmesh"), std::nullopt);
+    EXPECT_EQ(pass.cached_mesh("removed.lmesh"), std::nullopt);
     EXPECT_EQ(pass.prepare_meshes(entities, root, UploadPresentation::Settled).inventory_visits,
               0u);
     jobs.shutdown();

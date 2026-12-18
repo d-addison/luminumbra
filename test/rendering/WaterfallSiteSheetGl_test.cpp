@@ -854,8 +854,28 @@ TEST(WaterfallSiteSheetGl, ExecuteSubmitsUploadedCrestAfterLiveTopMoves) {
         std::fill_n(
             chunk->water_level_data.begin(), chunk->water_level_data.size() / 4, landing + depth);
         pass.update_liveness(world_system, nullptr);
+        glEnable(GL_POLYGON_OFFSET_FILL);
+        glPolygonOffset(-2, -3);
+        glEnable(GL_CULL_FACE);
+        glDisable(GL_BLEND);
+        glDisable(GL_DEPTH_TEST);
         pass.execute(draw_context);
         ASSERT_EQ(pass.sheet_diagnostic(0).sheet_draws, 1U);
+        EXPECT_TRUE(glIsEnabled(GL_POLYGON_OFFSET_FILL));
+        EXPECT_TRUE(glIsEnabled(GL_CULL_FACE));
+        EXPECT_FALSE(glIsEnabled(GL_BLEND));
+        EXPECT_FALSE(glIsEnabled(GL_DEPTH_TEST));
+        GLint state = -1;
+        glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &state);
+        EXPECT_EQ(state, 0);
+        glGetIntegerv(GL_POLYGON_OFFSET_FACTOR, &state);
+        EXPECT_EQ(state, 0);
+        glGetIntegerv(GL_POLYGON_OFFSET_UNITS, &state);
+        EXPECT_EQ(state, 0);
+        glGetIntegerv(GL_BLEND_SRC_RGB, &state);
+        EXPECT_EQ(state, GL_SRC_ALPHA);
+        glGetIntegerv(GL_BLEND_DST_RGB, &state);
+        EXPECT_EQ(state, GL_ONE_MINUS_SRC_ALPHA);
         float crest_y = 0.0f;
         float foot_y = 0.0f;
         glGetUniformfv(program, crest_location, &crest_y);
