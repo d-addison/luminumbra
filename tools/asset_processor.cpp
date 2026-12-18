@@ -11,8 +11,10 @@
 #include <fstream>
 #include <iostream>
 #include <iterator>
+#include <span>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <unordered_map>
 #include <unordered_set>
@@ -40,16 +42,13 @@
 #include "stb_image_resize2.h"
 
 #include "kit/KitFinish.h"
+#include "kit/KitLod.h"
 #include "kit/MorphImport.h"
 #include "luminumbra_common/animation/BodyRootPath.h"
 #include "luminumbra_common/animation/RigCompanion.h"
 #include "luminumbra_common/animation/SkinnedMeshFormat.h"
 
-struct Vertex {
-    float pos[3];
-    float norm[3];
-    float uv[2];
-};
+using Vertex = Luminumbra::Kit::LodVertex;
 
 struct LMeshHeader {
     uint32_t magic;
@@ -1778,10 +1777,16 @@ static size_t g_max_tris = 0;
 // NOLINTNEXTLINE(cppcoreguidelines-avoid-non-const-global-variables)
 static int g_only_primitive = -1;
 
-static bool ProcessMesh(const std::string& input_path, const std::string& output_path, bool kit) {
+static bool ProcessMesh(const std::string& input_path,
+                        const std::string& output_path,
+                        bool kit,
+                        Luminumbra::Kit::LodBuild* lods = nullptr) {
     cgltf_options options = {};
     cgltf_data* data = nullptr;
-    if (cgltf_parse_file(&options, input_path.c_str(), &data) != cgltf_result_success) {
+    const auto parsed = lods && !lods->source.empty()
+                            ? cgltf_parse(&options, lods->source.data(), lods->source.size(), &data)
+                            : cgltf_parse_file(&options, input_path.c_str(), &data);
+    if (parsed != cgltf_result_success) {
         std::cerr << "Error: Could not parse glTF file: " << input_path << std::endl;
         return false;
     }
@@ -1836,6 +1841,10 @@ static bool ProcessMesh(const std::string& input_path, const std::string& output
                 return node->mesh && node->skin;
             });
         if (skinned) {
+            if (lods) {
+                cgltf_free(data);
+                return ImportError("kit.lod.static", "Generation requires static geometry.");
+            }
             const bool ok = process_skinned_gltf(data, input_path, output_path);
             cgltf_free(data);
             return ok;
@@ -1849,6 +1858,7 @@ static bool ProcessMesh(const std::string& input_path, const std::string& output
     }
     std::vector<Vertex> master_raw_vertices;
     std::vector<uint32_t> master_indices;
+    std::vector<Luminumbra::Kit::LodPrimitive> primitives;
     // --primitive keeps identifying a source mesh primitive, independently of
     // node traversal order. Every selected instance of that primitive is baked.
     std::vector<size_t> primitiveOffsets(data->meshes_count, 0);
@@ -1868,6 +1878,13 @@ static bool ProcessMesh(const std::string& input_path, const std::string& output
                 cgltf_free(data);
                 return false;
             }
+            if (lods) {
+                const auto* material = instance.mesh->primitives[i].material;
+                primitives.push_back(
+                    {master_raw_vertices.size(),
+                     master_indices.size(),
+                     material ? static_cast<int>(material - data->materials) : -1});
+            }
         }
     }
 
@@ -1876,6 +1893,11 @@ static bool ProcessMesh(const std::string& input_path, const std::string& output
         cgltf_free(data);
         return false;
     }
+
+    cgltf_free(data);
+    if (lods && !Luminumbra::Kit::GenerateLods(
+                    output_path, master_raw_vertices, master_indices, primitives, *lods))
+        return false;
 
     // Now, run the optimization pipeline on the combined geometry
     std::vector<unsigned int> remap(master_raw_vertices.size());
@@ -1955,6 +1977,21 @@ static bool ProcessMesh(const std::string& input_path, const std::string& output
                   << g_max_tris << ", rel error " << result_error << ")" << std::endl;
     }
 
+    if (!Luminumbra::Kit::WriteStaticMesh(output_path, optimized_vertices, optimized_indices))
+        return false;
+    std::cout << "Successfully processed '" << input_path << "' -> '" << output_path << "'"
+              << std::endl;
+    std::cout << "  - Vertices: " << master_raw_vertices.size() << " -> " << unique_vertex_count
+              << std::endl;
+    std::cout << "  - Indices: " << optimized_indices.size() << std::endl;
+
+    return true;
+}
+
+bool Luminumbra::Kit::WriteStaticMesh(const std::string& output_path,
+                                      std::span<const LodVertex> optimized_vertices,
+                                      std::span<const uint32_t> optimized_indices) {
+    const size_t unique_vertex_count = optimized_vertices.size();
     float min_ext[3] = {FLT_MAX, FLT_MAX, FLT_MAX};
     float max_ext[3] = {-FLT_MAX, -FLT_MAX, -FLT_MAX};
 
@@ -1979,7 +2016,6 @@ static bool ProcessMesh(const std::string& input_path, const std::string& output
 
     if (!std::all_of(
             std::begin(sphere), std::end(sphere), [](float v) { return std::isfinite(v); })) {
-        cgltf_free(data);
         return ImportError("mesh.bounds",
                            "Compiled bounding sphere exceeds the finite mesh format.");
     }
@@ -1987,7 +2023,6 @@ static bool ProcessMesh(const std::string& input_path, const std::string& output
     std::ofstream outFile(output_path, std::ios::binary);
     if (!outFile) {
         std::cerr << "Error: Could not open output file " << output_path << std::endl;
-        cgltf_free(data);
         return false;
     }
 
@@ -2004,13 +2039,6 @@ static bool ProcessMesh(const std::string& input_path, const std::string& output
                   static_cast<std::streamsize>(optimized_indices.size() * sizeof(uint32_t)));
     outFile.close();
 
-    std::cout << "Successfully processed '" << input_path << "' -> '" << output_path << "'"
-              << std::endl;
-    std::cout << "  - Vertices: " << master_raw_vertices.size() << " -> " << unique_vertex_count
-              << std::endl;
-    std::cout << "  - Indices: " << optimized_indices.size() << std::endl;
-
-    cgltf_free(data);
     return static_cast<bool>(outFile);
 }
 
@@ -2025,11 +2053,16 @@ void process_gltf(const std::string& input_path, const std::string& output_path)
 int main(int argc, char* argv[]) {
     g_only_primitive = -1;
     g_max_tris = 0;
+    if (argc == 6 && std::string_view(argv[3]) == "--kit-manifest")
+        return Luminumbra::Kit::CompileKit(argv[1], argv[2], argv[4], argv[5], ProcessMesh) ? 0 : 1;
     if (argc < 3) {
         std::cerr << "Usage: AssetProcessor.exe <input.glb|input.png> "
                      "<output.lmesh|output.ltex|output.lmorph> "
                      "[target_size] [--preview-png] [--max-tris N]"
                   << std::endl;
+        std::cerr << "       asset_processor <kit-dir> <output-dir> --kit-manifest <sha256> "
+                     "<physical_materials.json>\n";
+        std::cerr << "  --kit --emit-lods: generate static kit LOD1 through LOD3 from LOD0\n";
         std::cerr << "  --kit: enforce kit GLB material rules for mesh or morph output\n";
         std::cerr << "  --max-tris N: for.lmesh output, simplify toward N triangles, bounded by "
                      "topology and error (LOD0)"
@@ -2175,6 +2208,14 @@ int main(int argc, char* argv[]) {
             std::cerr << "Error: unrecognized argument '" << arg << "'" << std::endl;
             return 1;
         }
+    }
+    if (kit && emit_lods) {
+        if (max_tris || !output_path.ends_with(".lmesh")) {
+            std::cerr << "kit.lod: use an unmodified LOD0 and a .lmesh output\n";
+            return 1;
+        }
+        Luminumbra::Kit::LodBuild build;
+        return ProcessMesh(argv[1], output_path, true, &build) ? 0 : 1;
     }
     g_max_tris = max_tris;
     if (!ProcessMesh(argv[1], output_path, kit))

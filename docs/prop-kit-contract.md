@@ -74,6 +74,85 @@ binding needs every part. The loader takes a `KitLoadOptions` resolver for mater
 IDs, so a prop with no resolver is refused. `tools/assets/asset_kit.py` mirrors the
 loader and its refusal messages; a parity test keeps them aligned.
 
+## Static prop LODs {#prop-kit-generated-lods}
+
+A standalone v2 static prop kit can ship **LOD0 only**. Generation runs at
+admission. Each prop still resolves to four mesh files. This profile covers
+rigid triangle geometry. Keep the existing authored paths for skinned or
+morph pieces, rig sidecars and canopy kits.
+
+### Producer delivery
+
+In the pinned `manifest.json`, set `parts[i].lods` to the authored levels
+only, in order from zero. This example shows the field for a single bake.
+
+```json
+{"lods": [{"level": 0, "glb": "parts/cup/lod0.glb"}]}
+```
+
+For an authored LOD1 append `{"level": 1, "glb": "parts/cup/lod1.glb"}`.
+Levels must stay contiguous. An entry always wins, including its own UVs,
+materials and atlases. The compiler only fills the remaining suffix, always
+from LOD0. Four entries disable generation. A missing, unpinned or invalid
+authored file fails admission. Never list placeholder files or generated
+rows in the delivery. Remove omitted GLBs from the bundle, `glbs` and member
+pins unless another part uses them. Re-pin the changed manifest and archive.
+
+| Producer measurement | Authored level | Omitted level |
+| --- | --- | --- |
+| Triangle count and budget | Keep the measured count and approved budget | Omit both. Admission measures compiled indices and applies the table below |
+| UV atlas, resolution and measured texel density | Keep the level's own maps and measurements | Omit the bake, atlas and density fields. Sample the LOD0 material and atlas mip chain |
+| Finish class and limits | Keep each material's `extras.luminumbra_material_class` and the level's finish checks | Omit per-level finish records. Inherit the validated LOD0 material |
+| Geometric error and generator version | No generator fields | The engine writes `error_ppm` and `generator_version` |
+
+These measurements in the producer's bake report stay outside the closed
+`luminumbra.asset_kit.v2` input. Its exact LOD row keys remain `level` and
+`glb`. No change to `prop`, sockets, physical material IDs or fracture files.
+The [finish limits](@ref prop-kit-finish) still apply to the retained bake,
+including the per-image pixel cap. See the [export steps](@ref parts-static-lods).
+
+### Generator version 1
+
+| Generated level | Maximum triangles as a share of LOD0 | Maximum relative object-space error | Protected edges |
+| --- | --- | --- | --- |
+| 1 | 60% | 5,000 ppm (0.5%) | All borders, UV seams and material boundaries |
+| 2 | 35% | 10,000 ppm (1%) | Same |
+| 3 | 20% | 20,000 ppm (2%) | Same |
+
+Count indexed triangles over the selected scene including repeated instances.
+Round each part cap down with a minimum of one triangle. Simplify each
+primitive independently in baked object space. The error is meshoptimizer
+0.22's geometric quadric error relative to the largest referenced axis
+extent of that primitive. Record the worst primitive value rounded **up**
+to parts per million. This metric estimates geometric error and gives no
+screen-space guarantee. Split indexed vertices at UV seams. The compiler
+locks both endpoints of each unpaired edge before simplification and checks
+the directed boundary edges again afterward, separately for every draw. It
+retains original positions, normals and selected UVs. An empty draw, changed
+boundary, excessive error or excess triangle count refuses the chain. If
+locks or curvature prevent reduction, adjust the topology or supply the
+affected levels as authored GLBs.
+
+### Compiled kit manifest
+
+`kit.lods.json` is a derived build artifact, separate from the immutable
+source inventory. Its fields are `schema` (`luminumbra.kit_lods.v1`),
+`kit_id`, `asset_kit_sha256` (the reviewed canonical source digest) and
+`parts`, a map from part ID to four ordered rows. Every row contains
+`level`, `mesh`, `sha256` of the compiled bytes, `triangles`, `generated`
+(boolean) and `material_glb` (the original GLB key for the level's material
+and atlas). A generated row always references the LOD0 GLB and adds integer
+`generator_version` (1), integer `error_ppm` and ordered `draws`. Each draw
+gives its LOD0 `material` index (−1 for the default) and exclusive cumulative
+`index_end` in the compiled index buffer. No generator fields appear on an
+authored row.
+
+The base file is `<id>.lmesh`. Levels 1 through 3 use `<id>.lodN.lmesh`
+through the existing `LodMeshPath` convention. LOD3 remains geometry for
+the mesh fallback and impostor bake. This adds no runtime generation, extra
+distance band or change to when an impostor replaces a mesh. The rendering
+limits [below](@ref prop-kit-renderer-status) still apply.
+
 ## GLB profiles {#prop-kit-glb-profiles}
 
 Use `python3 -B tools/blender/validate_glb.py --profile kit part.glb` before
