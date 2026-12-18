@@ -19,6 +19,7 @@
 // EV this mapping consumes are bit-identical.
 
 #include <cmath>
+#include <optional>
 
 #include <glm/glm.hpp> // glm::smoothstep / glm::mix for the auto TOD exposure curve
 
@@ -140,6 +141,59 @@ inline glm::vec3 NightAmbientColor(float illumination, float moonUpFactor) {
 inline glm::vec3 TwilightAmbientFloor(float sunUp, const glm::vec3& nightAmbient) {
     const auto lunar = nightAmbient - NightAmbientColor(0.0f, 0.0f);
     return TwilightAmbientFloor(sunUp) + lunar;
+}
+
+// Shared by atmospheric and surface lighting. The sky-view LUT already
+// contains the cosine-weighted integral, including multiple scattering.
+inline glm::vec3 ComputeSkyAmbient(std::optional<glm::vec3> skyIrradiance,
+                                   const glm::vec3& nightAmbient,
+                                   const glm::vec3& seasonTint,
+                                   float dayFactor,
+                                   float sunUp) {
+    // The LUT integrates a unit sun over the upper hemisphere. Preserve the
+    // calibrated noon Y (0.05291 * 8.49 ~= 0.449) and the PI-scaled fallback.
+    constexpr float kSkyAmbientRenderScale = 8.49f;
+    const auto dayAmbient = skyIrradiance.has_value()
+                                ? *skyIrradiance * kSkyAmbientRenderScale
+                                : glm::vec3(0.1f, 0.15f, 0.2f) * glm::pi<float>();
+    auto ambient = glm::mix(nightAmbient, dayAmbient, dayFactor);
+    const auto luminance = [](const glm::vec3& c) {
+        return c.r * 0.2126f + c.g * 0.7152f + c.b * 0.0722f;
+    };
+    // Retain the original scattering hue during the day/night transition.
+    if (skyIrradiance.has_value()) {
+        const float scatterY = luminance(*skyIrradiance);
+        if (scatterY > 1e-6f) {
+            const auto tinted = (*skyIrradiance / scatterY) * luminance(ambient);
+            ambient = glm::mix(ambient, tinted, 0.9f * dayFactor);
+        }
+    }
+    const float before = luminance(ambient);
+    ambient = glm::mix(ambient, ambient * seasonTint, dayFactor);
+    const float after = luminance(ambient);
+    if (after > 1e-6f) {
+        ambient *= before / after;
+    }
+    return glm::max(ambient, TwilightAmbientFloor(sunUp, nightAmbient));
+}
+
+// Apply only to the surface lighting passes. Volumetric scattering and
+// particles keep the original ambient, and the visible dome keeps its LUT.
+inline glm::vec3 SurfaceSkyAmbient(const glm::vec3& ambient, float sunElevationRad) {
+    // Clear skylight on a horizontal surface averages about 8000 K in
+    // Sekine's daylight model (CIE D at 8000 K gives B/R ~1.34 in linear
+    // Rec.709). Allow a cooler cast, but keep the Rayleigh-heavy dome from
+    // acting as a saturated blue illuminant. Preserve lunar and warm light.
+    constexpr float kMaxBlueRed = 1.5f;
+    const float excess = ambient.b - kMaxBlueRed * ambient.r;
+    if (sunElevationRad < 0.0f || excess <= 0.0f) {
+        return ambient;
+    }
+    // Solve B = kMaxBlueRed * R along the line to equal-Y neutral grey.
+    // Doing this after the component-wise twilight floor preserves its Y too.
+    const float y = glm::dot(ambient, glm::vec3(.2126f, .7152f, .0722f));
+    const float neutral = excess / (excess + (kMaxBlueRed - 1.0f) * y);
+    return glm::mix(ambient, glm::vec3(y), neutral);
 }
 
 // Automatic exposure ceiling without a visible lunar key.
