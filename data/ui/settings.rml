@@ -186,6 +186,14 @@
                                         </select>
                                     </div>
                                     <div class="form-group settings-row">
+                                        <label for="graphics_bloom_quality">HDR bloom<span id="graphics_bloom_quality_session"></span></label>
+                                        <select id="graphics_bloom_quality" data-key="bloom_quality" class="form-control graphics-control">
+                                            <option value="0">Off</option>
+                                            <option value="1">Medium</option>
+                                            <option value="2">High</option>
+                                        </select>
+                                    </div>
+                                    <div class="form-group settings-row">
                                         <label for="graphics_ui_blur">Backdrop blur<span id="graphics_ui_blur_session"></span></label>
                                         <select id="graphics_ui_blur" data-key="ui_blur" class="form-control graphics-control">
                                             <option value="off">Off</option>
