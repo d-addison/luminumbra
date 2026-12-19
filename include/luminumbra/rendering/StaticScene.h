@@ -68,6 +68,27 @@ enum class StaticAlphaMode {
     Opaque,
     Mask
 };
+// Numeric tags are shared by static_asset.frag and lighting_pass.frag.
+enum class StaticFinishKind {
+    Legacy,
+    Glossy,
+    Coat,
+    Pearl,
+    Sheen,
+    Thin,
+    Polished,
+    Brushed
+};
+struct StaticFinish {
+    StaticFinishKind kind = StaticFinishKind::Legacy;
+    double dielectric_f0 = .04;
+    double coat = 0, coat_roughness = .1;
+    std::array<double, 3> sheen{};
+    double sheen_roughness = .5;
+    double iridescence = .65, film_ior = 1.3, thickness_nm = 400;
+    double transmission = .35;
+    double anisotropy = .65, rotation = 0;
+};
 struct StaticMaterial {
     std::string identity;
     std::array<double, 4> base_color{1, 1, 1, 1};
@@ -77,6 +98,7 @@ struct StaticMaterial {
     double alpha_cutoff = .5;
     bool double_sided = false;
     std::array<StaticTextureBinding, 5> textures;
+    StaticFinish finish;
 };
 
 // Immutable validated generation, loaded by the real pinned PrefabAsset reader.

@@ -67,7 +67,7 @@ in this section are the integration points for the proposals that follow.
 | --- | --- |
 | `common/core/SimulationClock.h`, `kCanonicalTickRateHz`. `common/world/GameSession.cpp`, `GameSession::TickSimulation` and `StepHostPhysics`. `server/ServerWorldRunner.cpp`, `RunFixedTicks` | Coordinate host physics and session ticks at 30 Hz. Introduce a single preparation barrier across host modes. The [body design](@ref body-rig) and [seat plan](@ref body-creatures) are proposed interoperability contracts, including metre frames, semantic roles and [shared limits](@ref body-counts). |
 | `common/systems/PhysicsSystem.cpp`, `kPhysicsCapacity`, `PhysicsSystem::startup`, `update`, `create_dynamic_sphere` and `capture_body_owner`. `PhysicsSystem.h`, `kTerrainBodyHeadroom`, `prepare_simulation_collisions`, `kSimulationOwnerBudget`, `kSimulationColliderBudget` and `kMaxRestoredBodies` | Jolt has 10,240 slots, 8,192 terrain headroom, a 64-character/128-column preparation horizon and a 128-body restore bound. Dynamic sphere continuation and contact capture do not qualify arbitrary constrained compounds. [Startup ownership](../jolt-startup.md) covers initialization. Test solver and restore determinism separately. |
-| `common/game/ItemCatalogue.h`, `ItemTypeId`, `ItemDefinition` and `ItemRender`. `ItemCatalogue.cpp`, `ItemCatalogue::ValidateGameAdmission` | Exact name bytes hash to a 32-bit type. Admission refuses unresolved render references. Keep types distinct from instance IDs and make the new game-to-part join explicit. |
+| `common/game/ItemCatalogue.h`, `ItemTypeId`, `ItemDefinition` and `ItemRender`. `ItemCatalogue.cpp`, `ItemCatalogue::ValidateGameAdmission` | Exact name bytes hash to a 32-bit type. A render `model_id` names a pinned kit part as `<kit key>:<part id>`, and admission refuses a malformed ID, an unpinned kit or an unknown part. Keep types distinct from instance IDs and make the new game-to-part join explicit. |
 | `common/systems/FarmingSystem.h`, `FarmingController::seeds` and `harvests`. `common/components/ForagingComponents.h`, `FoodSourceComponent`. `common/world/GroundObjectStore.h`, `GroundObject` and `GroundObjectStore::kSchema`. `common/world/GameSession.cpp`, `SpawnGroundObject` and `AdvanceGroundObjects` | Counters, food sources and regional drops with type, payload, millimetre position, age and settled flag supply no general slot or container transfer model. Add a custody ledger. Do not overload payload or spawn a second item for presentation. |
 | `common/world/ActiveRegionLedger.h`, `allocate_persistent_id`, `kPersistentIdLimit`, `RegionSchedule::due` and `OwnershipProbe`. `common/components/SimulationIdentityComponent.h`, `SimulationIdentityComponent` | Use the persistent namespace below 2^63 and scheduler ownership in [active regions](../active-regions.md). `common/ai/CreaturePersistence.h`, `kCreatureSchema`, `ValidateCreatureSnapshot`, `ApplyCreatureSnapshot` and `CreatureRegionProjection` separate [durable identities and reference restoration](../creature-entities.md) from live handles. |
 | `common/persistence/SaveTransaction.h`, `SaveTransaction`, `kSnapshotIndexSchema` and `kMaxSnapshotIndexBytes`. `SaveTransaction.cpp`, `member_path_allowed`. `AuthorityContributor.h`, `AuthorityContributorRegistry` and `ComposeWorldHash` in the same directory | The snapshot member allowlist and bounded index need explicit integration. Use a separate versioned prop member and canonical hash contribution. `common/persistence/WorldSaveService.h`, `WorldSaveService::kContainerVersion`, `kIndexedMetadataVersion` and `kTerrainGenerationRevision` distinguish unrelated format changes. |
@@ -162,7 +162,8 @@ that either imported path has passed yet.
 
 Ship four mesh LODs and **zero impostors**. Engine import bakes octahedral
 atlases from LOD3 and resolved materials for every placeable, including mod
-content. Geometry remains available for states an atlas cannot represent.
+content. The engine adds the LOD4 tail itself; producers need not ship it.
+Geometry remains available for states an atlas cannot represent.
 See the [bake contract](@ref prop-bake).
 
 ### 8. Masks and stamps
@@ -363,17 +364,27 @@ EnTT handles or LOD.
 
 | Owner view | Density at LOD0 | Triangles at LOD0 / LOD1 / LOD2 / LOD3 |
 | --- | --- | --- |
-| Held | 2,048 px/m | 20,000 / 12,000 / 7,000 / 4,000 |
-| Placed | 512 px/m | 12,000 / 7,200 / 4,200 / 2,400 |
-| Worn gear and characters | 1,024 px/m | Declare the approved role cap, then 100 / 60 / 35 / 20 percent, rounded down. The placed representation still meets the placed cap. |
+| Held | 2,048 px/m | 30,000 / 18,000 / 10,500 / 6,000. Hero, opt-in: 60,000 / 36,000 / 21,000 / 12,000 |
+| Placed | 512 px/m | 12,000 / 7,200 / 4,200 / 2,400. Hero, opt-in: 24,000 / 14,400 / 8,400 / 4,800 |
+| Worn gear and characters | 1,024 px/m | Declare the approved role cap (50,000 for players, NPCs and large creatures, 35,000 for mobs), then 100 / 60 / 35 / 20 percent, rounded down. The placed representation still meets the placed cap. |
+
+Every static chain also gets an engine-generated LOD4 of at most 600
+triangles. The [detail budgets](@ref prop-kit-detail-budgets) in the contract
+hold the full rules: hero tiers, GTX 1060 substitutions, the 150,000-triangle
+per-view held budget, character skin reduction, texture sets, the `_WIND`
+attribute and species variants.
 
 Sum compiled indexed triangles over all visible pieces of each legal state,
 including repeated modules. Use strictly ordered levels 0–3, non-increasing
 counts and non-decreasing measured maximum deviation. Measure density as
 the square root of UV texel area divided by surface area on each labelled
 patch, within 5% at reference scale. Require an explicit trim repeat scale.
-Keep each on-screen transition within 2 px at 1080p and 60° vertical field
-of view. Measure both directions including the held-to-placed handoff.
+Keep each on-screen transition within 2 px for world props and 1 px for
+held items and hero props, at 1080p and 60° vertical field of view. Derive
+switch distances from each level's geometric deviation and the live
+projection, including aiming down sights and zoom, as in
+[LOD error](@ref prop-kit-lod-error). Measure both directions including the
+held-to-placed handoff.
 
 ### Drives and clips
 
@@ -1198,9 +1209,20 @@ Compare exact reference bytes only on the pinned reference backend.
 Bin by mesh, material, LOD and pass. Store instance ID, current and prior
 transform, state indices, phase and bounded per-instance parameters.
 Retain motion history across mesh changes and invalidate it on teleport.
-Select the coarsest qualified LOD by projected error using hysteresis
-(enter at ≤1.5 px, leave above 2 px). Consider impostors below 32 px
-height and return to mesh above 40 px or on error. Blend neighbouring
+Select the coarsest qualified LOD by projected error: 2 px for world
+props, 1 px for held items and hero props. Switch hard with a 10% distance
+band (coarser beyond 1.1 × the switch distance, finer inside 0.9 ×). Hero
+props and the tree-to-impostor handover cross-fade by dither when temporal
+anti-aliasing is on, and a runtime toggle cross-fades every change for
+comparison. Past LOD3 draw the generated LOD4 (≤600 triangles), and draw
+distant building and rock clusters as merged proxies. Consider impostors
+below 32 px height and return to mesh above 40 px or on error. Tree
+impostor atlases are tiered by hardware: 12 × 12 views at 2,048 px on the
+RTX 4070 tier and 8 × 8 views at 1,024 px with a shorter impostor range on
+the GTX 1060 tier. Every tier bakes one impostor per tree variant by
+default, with a player setting to share one per species. Because per-variant
+atlases outgrow a fixed cap, the resident tree atlas cap follows the VRAM
+texture pool and hardware tier. Prop atlases keep the grid above. Blend neighbouring
 tiles and use a single ownership mask at transitions. No double shadows,
 double alpha, missing blockers or duplicated voices. Retire stale work by
 generation. Geometry for interaction comes from authority even if no draw
@@ -1222,8 +1244,8 @@ work per session tick, drawing per view frame and delivery per peer tick.
 | Physics | Reserve 8,192 terrain slots and budget ≤1,024 prop bodies including sleepers, ≤128 awake, ≤256 active links, ≤4,096 candidate pairs and ≤4,096 contacts inside the shared 10,240 limits. Retain the shared 64 character owners and 128 terrain columns. Batch dormant solids into spatial blockers with reversible ID maps. Preflight wake islands, never drop a collision. |
 | Solver continuation | Provide a new bounded island codec before exceeding the existing 128-body restore path. ≤1,024 body records, 4,096 contact records and 8 MiB aggregate solver bytes. Prove a 129-body save before opening that capacity. Until then keep the shared restore ceiling. |
 | Environment and fracture | ≤256 roles × 8 probes per tick, ≤512 fire neighbour tests, ≤8 breaks, 64 released bodies within the physics allowance and one carve transaction per tick. Prioritize active hazards. Persist sorted remaining due work. |
-| Draw and upload | ≤16,384 resident instance rows, 8,192 visible, 256 prop draws across passes, 4 million submitted prop triangles, 128 visible glass draws within those totals. ≤512 changed instance rows and 4 MiB prop uploads per frame. Rebatch or demote eligible visuals. Reject a fixture that requires hiding a visible part to pass. |
-| Visual detail | Share 32 detailed rigs with bodies, ≤16 CPU morph evaluations per frame, ≤8 active targets per evaluated piece, ≤8 source lights, ≤32 contact emitters within world quotas. Reuse identical poses. Protect held and manipulated views. |
+| Draw and upload | ≤16,384 resident instance rows, 8,192 visible, 256 prop draws across passes, 4 million submitted prop triangles, 128 visible glass draws within those totals. Average ≤800 submitted triangles per visible instance in reference scenes, reported with the LOD histogram. ≤512 changed instance rows and 4 MiB prop uploads per frame. Rebatch or demote eligible visuals. Reject a fixture that requires hiding a visible part to pass. |
+| Visual detail | Share 32 detailed rigs with bodies, ≤16 CPU morph evaluations per frame, ≤8 active targets per evaluated piece, ≤8 source lights, ≤32 contact emitters within world quotas. Reuse identical poses. Protect held and manipulated views within ≤150,000 held-item triangles per view including shadow passes, with held shadows at LOD2. |
 | Bake cache | 64 views per silhouette, ≤6 MiB including mips per atlas, ≤4 atlases per object. Stage ≤2 atlases concurrently, ≤128 MiB resident GPU atlas pages. Stream by visible demand, evict by last-used presentation step then ID. |
 | Sound | 1,024 logical, 64 rendered, ≤128 direct rays and 32 first-reflection paths per mix update. Cache by revision, provide dry/direct fallback, count zero allocations in the callback. |
 | Save and dirty work | ≤256 KiB per page, ≤128 root records per page, ≤16 KiB per root excluding separately bounded island and contents pages. Stage ≤16 dirty pages or 4 MiB per save work step. ≤8,192 prop pages and ≤2 MiB prop index within the outer snapshot limits. A checkpoint spans as many bounded steps as needed. Never acknowledge a partial one. |
@@ -1312,6 +1334,7 @@ catalogue proof. Track native performance separately at v0.8.0.
 | Atlas variants exhaust memory or show stale silhouettes | Key by pose and revision, page by demand and keep qualified mesh fallback. Reject a stale intact draw. |
 | Estimated acoustics hide weak cues | Match dry/wet impulse and fallback fixtures, then require blind review. Refine only the failing material family. |
 | A mod changes physics through a cosmetic field | Compare authority projections, require tier and capability matches and refuse any undeclared dependency. |
+| Far instances keep costing their LOD3 and break the frame triangle ceiling | Generate LOD4 at ≤600 triangles, merge distant clusters and fail reference scenes above 800 average submitted triangles per visible instance. |
 | Passing isolated budgets hides aggregate overflow | Charge shared limits once and rerun the continuous route with all consumers active before increasing variety. |
 
 ## Owner decisions {#prop-open}
@@ -1323,4 +1346,5 @@ fixed producer answers.
 | --- | --- |
 | Who can authorize a terrain cut on a shared build? | Build-group permission. The explicit cut grant stays separate from ordinary break permission, so breaking things cannot silently alter a shared foundation. |
 | How long does ordinary loose salvage remain claimable? | Until collected. Salvage that is left untouched for a long time becomes a target for AI scavengers, and the flow is conserved. Scavengers carry items into their inventories or settlement stock, and those items resurface later as trade, loot or crafted goods. Nothing is created from nothing, so every item stays traceable and deterministic. Owned, occupied or supporting items are never scavenged. Measure persistent counts before tuning the age threshold. |
+| How much detail does a model carry? | Held items 30,000 triangles at LOD0, hero held items up to 60,000. Placed props 12,000, hero props up to 24,000. Players, NPCs and large creatures 50,000, mobs 35,000. 2 px LOD error for the world and 1 px for held and hero items, hard switches with a 10% band and an LOD4 tail of ≤600 triangles. See the [detail budgets](@ref prop-kit-detail-budgets). |
 | How does an existing prop-free world opt in? | New worlds only for the first slice. Preserve the original reader. Qualify a copy-and-verify migration separately if it is requested later. |

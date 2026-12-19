@@ -245,32 +245,44 @@ def fetch(kit, root, cache, *, offline=False, archive=None):
     return destination
 
 
-def admit(kit, directory, checker, processor):
+def admit(kit, directory, checker, processor, library_args=None):
+    library = None
+    options = []
+    if library_args:
+        import matlib
+        root, pin, registry = library_args
+        library = pin, matlib.load(root, pin, registry)[1]
+        options = ["--matlib", *library_args]
     profiles = {}
     for name in kit.members:
         if name == MANIFEST:
             continue
-        report, status = report_for_path(directory / name, profile="kit")
+        report, status = report_for_path(directory / name, profile="kit", matlib=library)
         if status:
             raise ValueError(f"{name}: {report['findings']}")
-        profiles[name] = report["profile"]
+        profiles[name] = report["profile"], report.get("finishes")
 
     command = [checker, "--admit", directory, kit.world_content_sha256]
     if kit.part_sound is not None:
         command.extend(kit.part_sound)
     subprocess.run(command, check=True)
-    for name, profile in profiles.items():
+    for name, (profile, finishes) in profiles.items():
         # A fresh directory prevents both stale output and collisions between
         # identically named LODs in different producer subdirectories.
         with tempfile.TemporaryDirectory(dir=directory.parent) as work:
             output = Path(work) / "part.lmesh"
-            subprocess.run([processor, directory / name, output, "--kit"], check=True)
+            subprocess.run([processor, directory / name, output, "--kit", *options], check=True)
             try:
                 info = mesh_info(output.read_bytes())
                 if info["format"] != {"static": "LMSH", "skinned": "LMS2"}[profile]:
                     raise ValueError("compiled mesh profile mismatch")
                 for clip in output.parent.glob("*.lanim"):
                     clip_info(clip.read_bytes(), info["joint_ids"])
+                if finishes is not None:
+                    table = output.with_suffix(".finishes.json")
+                    subprocess.run([processor, directory / name, table, "--kit"], check=True)
+                    if parse_json(table.read_bytes()) != finishes:
+                        raise ValueError("finish table differs from validated materials")
             except (OSError, ValueError) as error:
                 raise ValueError(f"{name}: compiled readback failed: {error}") from error
             print(f"{name}: {info['format']}, vertices={info['vertices']}, triangles={info['triangles']}")
@@ -290,6 +302,7 @@ def main():
         command.add_argument("--archive", type=Path, help="verify a local ZIP even on cache hits")
         command.add_argument("--offline", action="store_true")
         if action == "admit":
+            command.add_argument("--matlib", nargs=3, metavar=("DIR", "SHA256", "REGISTRY"))
             command.add_argument("--checker", type=Path, required=True, help="world_content_kit_test binary")
             command.add_argument("--processor", type=Path, required=True, help="asset_processor binary")
     args = parser.parse_args()
@@ -307,7 +320,7 @@ def main():
         directory = fetch(kit, args.root, args.cache, offline=args.offline, archive=args.archive)
         print(f"Verified {name} at {directory}", flush=True)
         if args.action == "admit":
-            admit(kit, directory, args.checker, args.processor)
+            admit(kit, directory, args.checker, args.processor, args.matlib)
 
 
 if __name__ == "__main__":

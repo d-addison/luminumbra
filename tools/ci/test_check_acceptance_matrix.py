@@ -77,6 +77,9 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from fault_paths import same_path
+
 
 _NATIVE_FSYNC = os.fsync
 
@@ -546,7 +549,7 @@ raise SystemExit(module["main"](sys.argv[3:]))
                     def resolved(path: Path, *args: Any, **kwargs: Any) -> Path:
                         # Resolve parent components after following the alias,
                         # as a real directory link or Windows short name does.
-                        if path == alias:
+                        if same_path(path, alias):
                             path = current
                         elif directory and path.is_relative_to(alias):
                             path = current / path.relative_to(alias)
@@ -623,7 +626,7 @@ class AcceptanceMatrixTests(AcceptanceFixture):
         resolve = Path.resolve
         def document_alias(path, *args, **kwargs):
             resolved = resolve(path, *args, **kwargs)
-            return first if resolved == document else resolved
+            return first if same_path(resolved, document) else resolved
         with mock.patch.object(Path, "resolve", document_alias):
             code, _, error = self.run_main(*options, "--refresh-inventory", "--write-doc", str(document))
         self.assertEqual(code, 2, error)
@@ -657,7 +660,7 @@ class AcceptanceMatrixTests(AcceptanceFixture):
         lock = MODULE._refresh_lock_path(self.root)
         compare = MODULE._PathComparisons.same
         def same_input(comparisons, left, right):
-            return left == first and right == lock or compare(comparisons, left, right)
+            return same_path(left, first) and same_path(right, lock) or compare(comparisons, left, right)
         with mock.patch.object(MODULE._PathComparisons, "same", same_input), \
                 mock.patch.object(MODULE, "load_layout") as load:
             for mode in ([], ["--implode", str(export)]):
@@ -693,7 +696,7 @@ class AcceptanceMatrixTests(AcceptanceFixture):
             before.pop(path)
         replace = Path.replace
         def deny_inventory(path, target):
-            if target == inventory:
+            if same_path(target, inventory):
                 raise PermissionError("inventory denied")
             return replace(path, target)
         with mock.patch.object(Path, "replace", deny_inventory):
@@ -887,12 +890,12 @@ class AcceptanceMatrixTests(AcceptanceFixture):
                 before = {path: path.read_bytes() for path in base.iterdir()}
                 path_open = Path.open
                 def fail_metadata(path, mode="r", *args, **kwargs):
-                    if path == foreign and mode == "xb" and failure == "publication":
+                    if same_path(path, foreign) and mode == "xb" and failure == "publication":
                         raise PermissionError("metadata denied")
-                    if path == foreign and mode == "xb" and failure == "racing-metadata":
+                    if same_path(path, foreign) and mode == "xb" and failure == "racing-metadata":
                         foreign.write_bytes(b"racing metadata")
                     stream = path_open(path, mode, *args, **kwargs)
-                    if path == foreign and mode == "xb":
+                    if same_path(path, foreign) and mode == "xb":
                         if failure == "publication-short-write":
                             write = stream.write
                             stream.write = lambda data: write(data[:len(data) // 2])
@@ -901,7 +904,7 @@ class AcceptanceMatrixTests(AcceptanceFixture):
                     return stream
                 mkdir = Path.mkdir
                 def create_directory(path, *args, **kwargs):
-                    if path == rows and failure == "racing-directory":
+                    if same_path(path, rows) and failure == "racing-directory":
                         mkdir(path)
                     return mkdir(path, *args, **kwargs)
                 write = Path.write_text
@@ -990,7 +993,7 @@ class AcceptanceMatrixTests(AcceptanceFixture):
                         journal = base / "refresh.transaction" if journaled else None
                         replace = Path.replace
                         def interrupted(source: Path, target: Path) -> Path:
-                            if target != second:
+                            if not same_path(target, second):
                                 return replace(source, target)
                             # Keep the old inode allocated. A same-byte external
                             # occupant must not reuse the just-unlinked original's
@@ -1031,18 +1034,18 @@ class AcceptanceMatrixTests(AcceptanceFixture):
                     def publish(source: Path, target: Path) -> Path:
                         nonlocal active
                         result = replace(source, target)
-                        if target == paths[-1]:
+                        if same_path(target, paths[-1]):
                             active = True
                             raise KeyboardInterrupt("publication completed")
                         return result
                     def interrupted_restore(source: Any, target: Any) -> None:
                         restore(source, target)
-                        if active and Path(target) in paths:
+                        if active and any(same_path(target, item) for item in paths):
                             restores.append(Path(target))
                             raise KeyboardInterrupt("restore completed")
                     def interrupted_removal(path: Path, *args: Any, **kwargs: Any) -> None:
                         unlink(path, *args, **kwargs)
-                        if active and path in paths:
+                        if active and any(same_path(path, item) for item in paths):
                             restores.append(path)
                             raise KeyboardInterrupt("removal completed")
                     with mock.patch.object(Path, "replace", publish), \
@@ -1067,12 +1070,12 @@ class AcceptanceMatrixTests(AcceptanceFixture):
             def publish(source: Path, target: Path) -> Path:
                 nonlocal active
                 result = replace(source, target)
-                if target == second:
+                if same_path(target, second):
                     active = True
                     raise KeyboardInterrupt("publication completed")
                 return result
             def interrupted(source: Any, target: Any) -> None:
-                if active and Path(target) == second:
+                if active and same_path(target, second):
                     raise KeyboardInterrupt("restore not performed")
                 restore(source, target)
             with mock.patch.object(Path, "replace", publish), mock.patch.object(os, "replace", interrupted), \
@@ -1100,13 +1103,13 @@ class AcceptanceMatrixTests(AcceptanceFixture):
                 def publish(source: Path, target: Path) -> Path:
                     nonlocal active
                     result = replace(source, target)
-                    if target == paths[-1]:
+                    if same_path(target, paths[-1]):
                         active = True
                         raise KeyboardInterrupt("publication completed")
                     return result
                 def change_restored(source: Any, target: Any) -> None:
                     restore(source, target)
-                    if active and Path(target) == paths[1]:
+                    if active and same_path(target, paths[1]):
                         if replacement:
                             paths[-1].rename(base / "displaced")
                         paths[-1].write_bytes(b"external edit")
@@ -1162,12 +1165,12 @@ class AcceptanceMatrixTests(AcceptanceFixture):
                 count = 0
                 def interrupted(source: Any, target: Any) -> None:
                     nonlocal count
-                    if Path(target) == journal:
+                    if same_path(target, journal):
                         count += 1
                         if count == boundary and not completed:
                             raise KeyboardInterrupt("journal not published")
                     replace(source, target)
-                    if Path(target) == journal and (count == boundary or (boundary == 3 and count == 2)):
+                    if same_path(target, journal) and (count == boundary or (boundary == 3 and count == 2)):
                         raise KeyboardInterrupt("journal publication completed")
                 with mock.patch.object(os, "replace", interrupted):
                     if boundary == 3:
@@ -1195,7 +1198,7 @@ class AcceptanceMatrixTests(AcceptanceFixture):
                 removed = False
                 def publish(source: Path, target: Path) -> Path:
                     result = replace(source, target)
-                    if target == second and not committed:
+                    if same_path(target, second) and not committed:
                         raise KeyboardInterrupt("publication completed")
                     return result
                 def interrupted_cleanup(path: Path, *args: Any, **kwargs: Any) -> None:
@@ -1269,7 +1272,7 @@ class AcceptanceMatrixTests(AcceptanceFixture):
             candidate = journal.with_suffix(".pending")
             replace = os.replace
             def edited_pending(source: Any, target: Any) -> None:
-                if Path(target) == journal:
+                if same_path(target, journal):
                     Path(source).write_bytes(b"external journal candidate edit")
                     raise KeyboardInterrupt("journal publication refused")
                 replace(source, target)
@@ -1333,7 +1336,7 @@ class AcceptanceMatrixTests(AcceptanceFixture):
             replace = os.replace
             def interrupted(source: Any, target: Any) -> None:
                 replace(source, target)
-                if Path(target) in paths:
+                if any(same_path(target, item) for item in paths):
                     self.assertTrue(all(backup.exists() for backup in backups))
                     raise KeyboardInterrupt("recovery restore completed")
             with mock.patch.object(os, "replace", interrupted), self.assertRaises(KeyboardInterrupt):
@@ -1350,10 +1353,10 @@ class AcceptanceMatrixTests(AcceptanceFixture):
             with self.subTest(journal_completed=completed), self.recovery_transaction() as (base, paths, backups, journal):
                 replace = os.replace
                 def interrupted_marker(source: Any, target: Any) -> None:
-                    if Path(target) == journal and not completed:
+                    if same_path(target, journal) and not completed:
                         raise KeyboardInterrupt("recovery journal not published")
                     replace(source, target)
-                    if Path(target) == journal:
+                    if same_path(target, journal):
                         raise KeyboardInterrupt("recovery journal completed")
                 with mock.patch.object(os, "replace", interrupted_marker), self.assertRaises(KeyboardInterrupt):
                     MODULE._recover_outputs(journal)
@@ -1370,7 +1373,7 @@ class AcceptanceMatrixTests(AcceptanceFixture):
             replace = os.replace
             def external_edit(source: Any, target: Any) -> None:
                 replace(source, target)
-                if Path(target) == paths[0]:
+                if same_path(target, paths[0]):
                     paths[-1].write_bytes(b"external edit after restore")
             with mock.patch.object(os, "replace", external_edit), \
                     self.assertRaisesRegex(MODULE.MatrixError, "recovery copies retained"):
@@ -1419,10 +1422,10 @@ class AcceptanceMatrixTests(AcceptanceFixture):
             for failure in ("unreadable", "partial", "unknown"):
                 with self.subTest(failure=failure):
                     def damaged(path: Path, limit: int) -> Any:
-                        if path == candidate and failure == "unreadable":
+                        if same_path(path, candidate) and failure == "unreadable":
                             raise PermissionError("restore candidate unreadable")
                         data, metadata = read(path, limit)
-                        if path == candidate:
+                        if same_path(path, candidate):
                             if failure == "partial":
                                 data = data[:1]
                             elif failure == "unknown":
@@ -1448,7 +1451,7 @@ class AcceptanceMatrixTests(AcceptanceFixture):
         observed = []
         def interrupted(source: Path, target: Path) -> Path:
             result = replace(source, target)
-            if target == receipt:
+            if same_path(target, receipt):
                 observed.append(stat.S_IMODE(target.stat().st_mode))
                 raise KeyboardInterrupt("receipt publication completed")
             return result
@@ -1538,7 +1541,7 @@ class AcceptanceMatrixTests(AcceptanceFixture):
         read, flow = MODULE._read_text, MODULE.CMAKE_FLOW_RE
         def observed(file: Path) -> str:
             text = read(file)
-            return ObservedText(text) if file == path else text
+            return ObservedText(text) if same_path(file, path) else text
         path.write_bytes(original.encode("utf-8"))
         try:
             for active in (False, True):
@@ -1632,7 +1635,7 @@ class AcceptanceMatrixTests(AcceptanceFixture):
                 cmake.write_bytes(text.encode("utf-8"))
                 read = MODULE._read_text
                 def denied(path: Path) -> str:
-                    if path == cmake:
+                    if same_path(path, cmake):
                         raise PermissionError("source parse denied")
                     return read(path)
                 with mock.patch.object(MODULE, "_read_text", denied):
@@ -1670,7 +1673,7 @@ class AcceptanceMatrixTests(AcceptanceFixture):
         resolve = Path.resolve
         roots = []
         def resolution(path: Path, *values: Any, **options: Any) -> Path:
-            if path == root:
+            if same_path(path, root):
                 roots.append(path)
             return resolve(path, *values, **options)
         # Each extra, distinct reference needs a target check, not another root check.
@@ -1695,7 +1698,7 @@ class AcceptanceMatrixTests(AcceptanceFixture):
         root, resolve = self.root.resolve(), Path.resolve
         calls = []
         def resolution(path: Path, *values: Any, **options: Any) -> Path:
-            if path == root:
+            if same_path(path, root):
                 calls.append(path)
             return resolve(path, *values, **options)
         matrix = baseline_matrix()
@@ -1987,7 +1990,7 @@ raise SystemExit(module["main"](["--root", sys.argv[2], "--matrix", sys.argv[3],
         interleaved = False
         def create(path: Any, flags: int, *args: Any, **kwargs: Any) -> int:
             nonlocal interleaved
-            if Path(path) == lock and not interleaved:
+            if same_path(path, lock) and not interleaved:
                 interleaved = True
                 code, _, err = self.run_main(*self.base_args(), "--refresh-inventory")
                 self.assertEqual(code, 0, err)
@@ -2012,7 +2015,7 @@ raise SystemExit(module["main"](["--root", sys.argv[2], "--matrix", sys.argv[3],
                     lock.unlink()
                     interleaved = False
                     def readonly(path: Any, flags: int, *args: Any, **kwargs: Any) -> int:
-                        if Path(path) == lock and flags & os.O_CREAT:
+                        if same_path(path, lock) and flags & os.O_CREAT:
                             raise OSError(errno.EROFS, "read-only metadata")
                         return system_open(path, flags, *args, **kwargs)
                     def first_writer(path: Path) -> Any:
@@ -2044,7 +2047,7 @@ raise SystemExit(module["main"](["--root", sys.argv[2], "--matrix", sys.argv[3],
         for error in (errno.EACCES, errno.EPERM, errno.EROFS, errno.EIO):
             with self.subTest(error=error):
                 def denied(path: Any, flags: int, *args: Any, **kwargs: Any) -> int:
-                    if Path(path) == lock:
+                    if same_path(path, lock):
                         raise OSError(error, "creation denied")
                     return system_open(path, flags, *args, **kwargs)
                 with mock.patch.object(os, "open", denied):
@@ -2130,7 +2133,7 @@ raise SystemExit(module["main"](["--root", sys.argv[2], "--matrix", sys.argv[3],
         identity, opened = lock.stat(), []
         open_path = Path.open
         def read_only(path: Path, mode: str = "r", *args: Any, **kwargs: Any) -> Any:
-            if path == lock:
+            if same_path(path, lock):
                 opened.append(mode)
                 if mode != "rb":
                     raise PermissionError("metadata is read-only")
@@ -2490,7 +2493,7 @@ raise SystemExit(module["main"](["--root", sys.argv[2], "--matrix", sys.argv[3],
             self.assertEqual(MODULE._run_locked(args, self.root), 0)
         # Metadata failures are not cached across calls or treated as absence.
         def denied(path: Path, *values: Any, **options: Any) -> Any:
-            if path == lock:
+            if same_path(path, lock):
                 raise PermissionError("lock metadata denied")
             return metadata(path, *values, **options)
         with mock.patch.object(Path, "stat", denied):
@@ -2655,7 +2658,7 @@ script.write_text('changed input', encoding='utf-8')
                                 changed = True
                             def after_read(path: Path) -> Any:
                                 result = load(path)
-                                if boundary == "loaded" and path == paths[2].resolve():
+                                if boundary == "loaded" and same_path(path, paths[2].resolve()):
                                     change()
                                 return result
                             def before_stage(*args: Any, **kwargs: Any) -> None:
@@ -2798,7 +2801,7 @@ script.write_text('changed input', encoding='utf-8')
                         MODULE._RefreshSnapshot._fingerprint, Path.resolve
                     def resolved(path: Path, *args: Any, **kwargs: Any) -> Path:
                         result = resolve(path, *args, **kwargs)
-                        return lock if failure == "lock" and result == second else result
+                        return lock if failure == "lock" and same_path(result, second) else result
                     def create(snapshot_self: Any, *args: Any, **kwargs: Any) -> None:
                         retarget()
                         snapshot(snapshot_self, *args, **kwargs)
@@ -2827,7 +2830,7 @@ script.write_text('changed input', encoding='utf-8')
             with self.subTest(failure=failure):
                 def metadata(path: Path) -> Any:
                     result = lstat(path)
-                    if path == paths[2]:
+                    if same_path(path, paths[2]):
                         if failure == "unreadable":
                             raise PermissionError("input identity unreadable")
                         values = list(result)
@@ -2892,7 +2895,7 @@ script.write_text('changed input', encoding='utf-8')
             def selected(path: Path, *args: Any, **kwargs: Any) -> Path:
                 nonlocal changed
                 result = resolve(path, *args, **kwargs)
-                if path == doc and not changed:
+                if same_path(path, doc) and not changed:
                     changed = True
                     retarget()
                 return result
@@ -3016,7 +3019,7 @@ script.write_text('changed input', encoding='utf-8')
                             resolve = Path.resolve
                             def resolved(path: Path, *args: Any, **kwargs: Any) -> Path:
                                 result = resolve(path, *args, **kwargs)
-                                return doc if result == alias else result
+                                return doc if same_path(result, alias) else result
                             stack.enter_context(mock.patch.object(Path, "resolve", resolved))
                     stack.callback(alias.unlink)
                     before = doc.read_bytes()
@@ -3058,21 +3061,17 @@ script.write_text('changed input', encoding='utf-8')
                     destination.write_bytes(before[doc])
                     def resolved(path: Path, *args: Any, **kwargs: Any) -> Path:
                         result = resolve(path, *args, **kwargs)
-                        return destination if result == doc else result
-                    read = Path.read_bytes
-                    def read_resolved(path: Path) -> bytes:
-                        return read(destination if path == doc else path)
+                        return destination if same_path(result, doc) else result
                     replace = Path.replace
                     published = []
                     def publish(path: Path, target: Path) -> Path:
                         published.append(target)
-                        if fail and target == paths[-1]:
+                        if fail and same_path(target, paths[-1]):
                             raise PermissionError("last output unavailable")
                         return replace(path, target)
                     # Models reparse/short-name resolution without requiring
                     # Windows symlink privileges; the identity checks stay real.
                     with mock.patch.object(Path, "resolve", resolved), \
-                            mock.patch.object(Path, "read_bytes", read_resolved), \
                             mock.patch.object(Path, "replace", publish):
                         code, _, err = self.run_main(*self.base_args(), "--refresh-inventory")
                     if outside:
@@ -3110,7 +3109,7 @@ script.write_text('changed input', encoding='utf-8')
                         doc.write_bytes(b"External document edit.\n")
                     return result
                 def read_after_validation(path: Path, limit: int, **kwargs: Any) -> Any:
-                    if checked and path == doc and failure == "unreadable":
+                    if checked and same_path(path, doc) and failure == "unreadable":
                         raise PermissionError("document unreadable")
                     return read(path, limit, **kwargs)
                 with mock.patch.object(MODULE, "validate", validate_then_change), \
@@ -3136,12 +3135,10 @@ script.write_text('changed input', encoding='utf-8')
         for path in (first, second):
             path.write_bytes(before[doc])
         current = first
-        resolve, read, validate = Path.resolve, Path.read_bytes, MODULE.validate
+        resolve, validate = Path.resolve, MODULE.validate
         def resolved(path: Path, *args: Any, **kwargs: Any) -> Path:
             result = resolve(path, *args, **kwargs)
-            return current if result == doc else result
-        def read_resolved(path: Path) -> bytes:
-            return read(current if path == doc else path)
+            return current if same_path(result, doc) else result
         def validate_then_retarget(*args: Any, **kwargs: Any) -> Any:
             nonlocal current
             result = validate(*args, **kwargs)
@@ -3149,7 +3146,6 @@ script.write_text('changed input', encoding='utf-8')
             current = second  # Identical bytes, but a different alias target.
             return result
         with mock.patch.object(Path, "resolve", resolved), \
-                mock.patch.object(Path, "read_bytes", read_resolved), \
                 mock.patch.object(MODULE, "validate", validate_then_retarget), \
                 mock.patch.object(Path, "replace") as publish:
             code, _, err = self.run_main(*self.base_args(), "--refresh-inventory")
@@ -3176,11 +3172,11 @@ script.write_text('changed input', encoding='utf-8')
                     # POSIX also exercises actual symlink replacement semantics.
                     def resolved(path: Path, *args: Any, **kwargs: Any) -> Path:
                         result = resolve(path, *args, **kwargs)
-                        return destination if result == alias else result
+                        return destination if same_path(result, alias) else result
                     published = []
                     def publish(path: Path, target: Path) -> Path:
                         published.append(target)
-                        if fail and len(published) == 3:
+                        if fail and same_path(target, expected[-1]):
                             raise PermissionError("last output unavailable")
                         return replace(path, target)
                     expected = [destination if path == alias else path for path in paths]
@@ -3223,7 +3219,7 @@ script.write_text('changed input', encoding='utf-8')
                 alias.write_bytes(b"partial input")
                 def resolved(path: Path, *args: Any, **kwargs: Any) -> Path:
                     result = resolve(path, *args, **kwargs)
-                    return destination if result == alias else result
+                    return destination if same_path(result, alias) else result
                 try:
                     with mock.patch.object(Path, "resolve", resolved):
                         code, _, err = self.run_main("--root", str(self.root))
@@ -3235,7 +3231,7 @@ script.write_text('changed input', encoding='utf-8')
                         self.assertNotEqual(code, 0, err)
                     read = Path.read_text
                     def unreadable(path: Path, *args: Any, **kwargs: Any) -> str:
-                        if path == destination:
+                        if same_path(path, destination):
                             raise PermissionError("resolved input unreadable")
                         return read(path, *args, **kwargs)
                     with mock.patch.object(Path, "resolve", resolved), \
@@ -3260,7 +3256,7 @@ script.write_text('changed input', encoding='utf-8')
                 with self.subTest(alias=alias, refresh=refresh):
                     def resolved(path: Path, *args: Any, **kwargs: Any) -> Path:
                         result = resolve(path, *args, **kwargs)
-                        return lock if result == alias else result
+                        return lock if same_path(result, alias) else result
                     with mock.patch.object(Path, "resolve", resolved), \
                             mock.patch.object(MODULE, "load_matrix") as load:
                         code, _, err = self.run_main("--root", str(self.root),
@@ -3293,7 +3289,7 @@ script.write_text('changed input', encoding='utf-8')
                         source.write_bytes(b"# Part")
                     return result
                 def unreadable(file: Path, limit: int, **kwargs: Any) -> Any:
-                    if replaced and file == source and failure == "unreadable":
+                    if replaced and same_path(file, source) and failure == "unreadable":
                         raise PermissionError("commit input unreadable")
                     return read(file, limit, **kwargs)
                 try:
@@ -3315,7 +3311,7 @@ script.write_text('changed input', encoding='utf-8')
         copies: dict[Path, bytes] = {}
         def edit_after_publication(file: Path, target: Path) -> Path:
             result = replace(file, target)
-            if target == paths[-1]:
+            if same_path(target, paths[-1]):
                 copies.update({path: path.read_bytes() for path in self.tmp.rglob(".acceptance-*")})
                 for path, data in changed.items():
                     path.write_bytes(data)
@@ -3352,7 +3348,7 @@ script.write_text('changed input', encoding='utf-8')
         restored: list[Path] = []
         def fail_after_publication(file: Path, target: Path) -> Path:
             result = replace(file, target)
-            if target == paths[-1]:
+            if same_path(target, paths[-1]):
                 copies.update({path: path.read_bytes() for path in self.tmp.rglob(".acceptance-*")})
                 (self.root / MODULE.CONTRACT_DOCUMENTS[1]).write_bytes(b"external source edit\n")
             return result
@@ -3396,7 +3392,7 @@ script.write_text('changed input', encoding='utf-8')
                 reads = 0
                 def fail_after_publication(file: Path, target: Path) -> Path:
                     result = replace(file, target)
-                    if target == paths[-1]:
+                    if same_path(target, paths[-1]):
                         copies.update({path: read(path) for path in self.tmp.rglob(".acceptance-*")})
                         published.update({path: read(path) for path in paths})
                         if failure == "removed-output":
@@ -3417,17 +3413,17 @@ script.write_text('changed input', encoding='utf-8')
                         active = True
                         raise
                 def locked_restore(file: Path, target: Path) -> None:
-                    if active and target == matrix and failure in ("restore", "restore-and-cleanup"):
+                    if active and same_path(target, matrix) and failure in ("restore", "restore-and-cleanup"):
                         raise PermissionError("restore denied")
                     restore(file, target)
                 def failed_cleanup(file: Path, *args: Any, **kwargs: Any) -> None:
-                    if active and failure == "restore-and-cleanup" and file.parent == matrix.parent \
+                    if active and failure == "restore-and-cleanup" and same_path(file.parent, matrix.parent) \
                             and file.name.startswith(".acceptance-") and file not in copies and file.exists():
                         raise PermissionError("restore candidate cleanup denied")
                     unlink(file, *args, **kwargs)
                 def faulted_read(file: Path) -> bytes:
                     nonlocal reads
-                    if active and file == matrix:
+                    if active and same_path(file, matrix):
                         reads += 1
                         if failure == "unreadable-output" or (failure == "unreadable-final-output" and reads == 2):
                             raise PermissionError("published output unreadable")
@@ -3450,30 +3446,30 @@ script.write_text('changed input', encoding='utf-8')
                     return read(file)
                 def faulted_bounded_read(file: Path, limit: int, **kwargs: Any) -> Any:
                     data, file_metadata = bounded_read(file, limit, **kwargs)
-                    if active and (file == matrix or file in copies):
+                    if active and (same_path(file, matrix) or file in copies):
                         data = faulted_read(file)
                     return data, file_metadata
                 def unknown_identity(file: Path, *args: Any, **kwargs: Any) -> os.stat_result:
                     result = metadata(file, *args, **kwargs)
                     if failure == "unknown-identity" and kwargs.get("follow_symlinks", True) \
-                            and file.parent == matrix.parent and file.name.startswith(".acceptance-"):
+                            and same_path(file.parent, matrix.parent) and file.name.startswith(".acceptance-"):
                         values = list(result)
                         values[1] = 0
                         return os.stat_result(values)
                     return result
                 def changed_resolution(file: Path, *args: Any, **kwargs: Any) -> Path:
-                    if active and file == matrix and failure == "changed-resolution":
+                    if active and same_path(file, matrix) and failure == "changed-resolution":
                         return displaced
                     return resolve(file, *args, **kwargs)
                 def failed_mode(file: Path, mode: int, *args: Any, **kwargs: Any) -> None:
-                    if active and failure == "candidate-mode" and file.parent == matrix.parent:
+                    if active and failure == "candidate-mode" and same_path(file.parent, matrix.parent):
                         raise PermissionError("restore permission copy denied")
                     chmod(file, mode, *args, **kwargs)
                 def faulted_candidate(file: Path, *args: Any, **kwargs: Any) -> Any:
-                    if active and file.parent == matrix.parent and failure == "create-candidate":
+                    if active and same_path(file.parent, matrix.parent) and failure == "create-candidate":
                         raise PermissionError("restore creation denied")
                     handle = create(file, *args, **kwargs)
-                    if active and file.parent == matrix.parent and failure == "partial-candidate":
+                    if active and same_path(file.parent, matrix.parent) and failure == "partial-candidate":
                         write = handle.write
                         def partial(data: bytes) -> None:
                             write(data[:8])
@@ -3552,10 +3548,10 @@ script.write_text('changed input', encoding='utf-8')
                 published = b""
                 def fail_after_receipt(file: Path, target: Path) -> Path:
                     nonlocal published
-                    if target == document:
+                    if same_path(target, document):
                         raise PermissionError("additional document locked")
                     result = replace(file, target)
-                    if target == receipt:
+                    if same_path(target, receipt):
                         published = target.read_bytes()
                         copies.update({copy: data for copy in self.tmp.rglob(".acceptance-*")
                                        if (data := copy.read_bytes()) in before.values()})
@@ -3565,7 +3561,7 @@ script.write_text('changed input', encoding='utf-8')
                             receipt.unlink()
                     return result
                 def denied_unlink(file: Path, *args: Any, **kwargs: Any) -> None:
-                    if published and file == receipt and failure == "unlink-denied":
+                    if published and same_path(file, receipt) and failure == "unlink-denied":
                         raise PermissionError("receipt removal denied")
                     unlink(file, *args, **kwargs)
                 args = [*self.base_args(), "--write-doc", str(document), "--junit", str(report),
@@ -3956,7 +3952,7 @@ script.write_text('changed input', encoding='utf-8')
                     path.write_bytes(original)
         read = Path.read_text
         def denied(file: Path, *args: Any, **kwargs: Any) -> str:
-            if file == path:
+            if same_path(file, path):
                 raise PermissionError("contract denied")
             return read(file, *args, **kwargs)
         with mock.patch.object(Path, "read_text", denied), mock.patch.object(Path, "replace") as replace:
@@ -4033,7 +4029,7 @@ script.write_text('changed input', encoding='utf-8')
                 replaced = []
                 replace = Path.replace
                 def locked(file: Path, target: Path) -> Path:
-                    if target == paths[failed_name]:
+                    if same_path(target, paths[failed_name]):
                         raise PermissionError("destination locked")
                     replaced.append(target)
                     return replace(file, target)
@@ -4137,7 +4133,7 @@ script.write_text('changed input', encoding='utf-8')
         for blocked in paths:
             with self.subTest(path=blocked):
                 def denied(file: Path, limit: int, **kwargs: Any) -> Any:
-                    if file == blocked:
+                    if same_path(file, blocked):
                         raise PermissionError("output read denied")
                     return read(file, limit, **kwargs)
                 with mock.patch.object(MODULE, "_read_transaction_file", denied), \
@@ -4173,7 +4169,7 @@ script.write_text('changed input', encoding='utf-8')
         discovery.write_bytes(original)
         replace = Path.replace
         def locked(file: Path, target: Path) -> Path:
-            if target == self.matrix_path:
+            if same_path(target, self.matrix_path):
                 raise PermissionError("matrix locked")
             return replace(file, target)
         with mock.patch.object(Path, "replace", locked):
@@ -4194,7 +4190,7 @@ script.write_text('changed input', encoding='utf-8')
         all_paths = (*paths, extra_doc, receipt)
         old = [path.read_bytes() for path in all_paths]
         def inventory_locked(file: Path, target: Path) -> Path:
-            if target == paths[0]:
+            if same_path(target, paths[0]):
                 raise PermissionError("inventory locked")
             return replace(file, target)
         with mock.patch.object(Path, "replace", inventory_locked):
@@ -4248,12 +4244,12 @@ script.write_text('changed input', encoding='utf-8')
         denied = []
         replace = Path.replace
         def locked(file: Path, target: Path) -> Path:
-            if target == path:
+            if same_path(target, path):
                 self.assertEqual(file.stat().st_mode, readonly_mode)
                 raise PermissionError("replace denied")
             return replace(file, target)
         def readonly(file: Path, *args: Any, **kwargs: Any) -> None:
-            if file.parent == path.parent and file != path and not denied:
+            if same_path(file.parent, path.parent) and not same_path(file, path) and not denied:
                 denied.append(file)
                 raise PermissionError("read-only candidate")
             unlink(file, *args, **kwargs)
@@ -4358,7 +4354,7 @@ script.write_text('changed input', encoding='utf-8')
     def test_unreadable_source_anchor_is_a_validation_error(self) -> None:
         original = MODULE._read_text
         def denied(path: Path) -> str:
-            if path == self.root / "docs/d.md":
+            if same_path(path, self.root / "docs/d.md"):
                 raise PermissionError("source denied")
             return original(path)
         with mock.patch.object(MODULE, "_read_text", side_effect=denied):
@@ -6153,12 +6149,12 @@ raise SystemExit(module["main"](sys.argv[5:]))
                 lock.unlink()
                 matrix_reads = 0
                 def readonly(path: Any, flags: int, *args: Any, **kwargs: Any) -> int:
-                    if Path(path) == lock and flags & os.O_CREAT:
+                    if same_path(path, lock) and flags & os.O_CREAT:
                         raise OSError(errno.EROFS, "read-only metadata")
                     return system_open(path, flags, *args, **kwargs)
                 def interleave(path: Path) -> Any:
                     nonlocal matrix_reads
-                    if path == self.matrix_path:
+                    if same_path(path, self.matrix_path):
                         matrix_reads += 1
                         if matrix_reads == 2:
                             self.assertFalse(journal.exists())
@@ -6173,7 +6169,7 @@ raise SystemExit(module["main"](sys.argv[5:]))
                         return old
                     return load(path)
                 def read_journal(path: Path, limit: int) -> Any:
-                    if path == journal and failure == "unreadable":
+                    if same_path(path, journal) and failure == "unreadable":
                         raise PermissionError("journal unreadable")
                     return read(path, limit)
                 with mock.patch.object(os, "open", readonly), \
@@ -6298,7 +6294,7 @@ raise SystemExit(module["main"](sys.argv[5:]))
         journal.write_bytes(original)
         read = MODULE._read_transaction_file
         def denied(path: Path, limit: int) -> Any:
-            if path == journal:
+            if same_path(path, journal):
                 raise PermissionError("journal unreadable")
             return read(path, limit)
         with mock.patch.object(MODULE, "_read_transaction_file", denied), \
@@ -6342,20 +6338,20 @@ raise SystemExit(module["main"](sys.argv[5:]))
                 at_failure = {path: path.read_bytes() if path.exists() else None for path in paths}
                 read, replace, unlink = MODULE._read_transaction_file, os.replace, Path.unlink
                 def faulted_read(path: Path, limit: int) -> Any:
-                    if path == backup and failure == "unreadable-backup":
+                    if same_path(path, backup) and failure == "unreadable-backup":
                         raise PermissionError("backup unreadable")
                     data, metadata = read(path, limit)
-                    if path == paths[1] and failure == "unknown-identity":
+                    if same_path(path, paths[1]) and failure == "unknown-identity":
                         fields = list(metadata)
                         fields[1] = 0
                         metadata = os.stat_result(fields)
                     return data, metadata
                 def denied_restore(source: Any, target: Any) -> None:
-                    if Path(target) == paths[1] and failure == "restore-denied":
+                    if same_path(target, paths[1]) and failure == "restore-denied":
                         raise PermissionError("restore denied")
                     replace(source, target)
                 def denied_cleanup(path: Path, *args: Any, **kwargs: Any) -> None:
-                    if path == journal and failure == "cleanup-denied":
+                    if same_path(path, journal) and failure == "cleanup-denied":
                         raise PermissionError("journal cleanup denied")
                     unlink(path, *args, **kwargs)
                 with mock.patch.object(MODULE, "_read_transaction_file", faulted_read), \
@@ -6437,7 +6433,7 @@ raise SystemExit(module["main"](sys.argv[3:]))
         denied = False
         def readonly(path: Path, *args: Any, **kwargs: Any) -> None:
             nonlocal denied
-            if path == backup and not denied:
+            if same_path(path, backup) and not denied:
                 denied = True
                 raise PermissionError("read-only candidate")
             unlink(path, *args, **kwargs)
@@ -6520,7 +6516,7 @@ raise SystemExit(module["main"](sys.argv[3:]))
                     return handle
                 def faulted_replace(source: Any, target: Any) -> None:
                     nonlocal calls
-                    if Path(target) == journal:
+                    if same_path(target, journal):
                         calls += 1
                         if failure == "replace" or (failure == "commit" and calls == 2):
                             raise PermissionError("journal publication denied")
@@ -6600,7 +6596,7 @@ raise SystemExit(module["main"](sys.argv[3:]))
                         resolve = Path.resolve
                         def resolved(path: Path, *args: Any, **kwargs: Any) -> Path:
                             result = resolve(path, *args, **kwargs)
-                            return source if result == destination else result
+                            return source if same_path(result, destination) else result
                         with contextlib.ExitStack() as stack:
                             if alias == "hardlink":
                                 destination.unlink()
@@ -6659,7 +6655,7 @@ raise SystemExit(module["main"](sys.argv[3:]))
                     doc.write_bytes(original)
                     def resolved(path: Path, *args: Any, **kwargs: Any) -> Path:
                         result = resolve(path, *args, **kwargs)
-                        return source if result == doc else result
+                        return source if same_path(result, doc) else result
                     stack.enter_context(mock.patch.object(Path, "resolve", resolved))
                 code, _, err = self.run_main(*self.base_args(), "--refresh-inventory")
                 self.assertEqual(code, 2, err)
@@ -7296,7 +7292,7 @@ class AcceptanceCustodyTests(AcceptanceFixture):
                 raise TimeoutError("validation deadline expired")
             return run_locked(invocation, root)
         def load_input(path):
-            if failure == "unreadable" and path == self.matrix_path:
+            if failure == "unreadable" and same_path(path, self.matrix_path):
                 raise PermissionError("matrix denied")
             return load(path)
         with mock.patch.object(MODULE, "_run_locked", after_recovery), \
@@ -7400,7 +7396,7 @@ class AcceptanceCustodyTests(AcceptanceFixture):
                 def opened(path, flags, *args, **kwargs):
                     nonlocal receipt_descriptor
                     descriptor = native_open(path, flags, *args, **kwargs)
-                    if Path(path) == authority:
+                    if same_path(path, authority):
                         receipt_descriptor = descriptor
                     return descriptor
                 def synced(descriptor):
@@ -7434,10 +7430,10 @@ class AcceptanceCustodyTests(AcceptanceFixture):
                 native_open, native_fdopen, native_sync = os.open, os.fdopen, os.fsync
                 descriptors = []
                 def opened(path, flags, *args, **kwargs):
-                    if Path(path) == authority and failure == "open":
+                    if same_path(path, authority) and failure == "open":
                         raise PermissionError("receipt denied")
                     descriptor = native_open(path, flags, *args, **kwargs)
-                    if Path(path) == authority:
+                    if same_path(path, authority):
                         descriptors.append(descriptor)
                     return descriptor
                 def handled(descriptor, mode):
@@ -7807,7 +7803,7 @@ g["_replace_outputs"]([(journal.parent / "output", "candidate\r\n")], journal=jo
         for denied in (owner.path, artifact):
             before = self.image()
             def reading(path: Path, limit: int) -> Any:
-                if path == denied:
+                if same_path(path, denied):
                     raise PermissionError("read denied")
                 return read(path, limit)
             with mock.patch.object(MODULE, "_read_transaction_file", reading), self.assertRaises(PermissionError):
@@ -8233,7 +8229,7 @@ class AcceptanceSelectionTests(_PhaseCase):
             snapshot = []
             def changed(source: Any, target: Any) -> None:
                 replace(source, target)
-                if Path(target) == paths[0]:
+                if same_path(target, paths[0]):
                     os.link(backups[-1], base / "alias")
                     snapshot.append(self.link_image(base))
             with mock.patch.object(os, "replace", changed), self.assertRaisesRegex(MODULE.MatrixError, "sole link"):
@@ -8461,9 +8457,9 @@ class AcceptanceSelectionTests(_PhaseCase):
                     system_open, builtin_open, lstat = os.open, open, Path.lstat
                     native, stats, identities, marker_bytes = [], [], {}, []
                     def checked_stat(path: Path, *args: Any, **kwargs: Any) -> Any:
-                        if path == marker and failure == "marker-stat" and native:
+                        if same_path(path, marker) and failure == "marker-stat" and native:
                             raise PermissionError(errno.EACCES, "marker identity unavailable")
-                        if path == candidate:
+                        if same_path(path, candidate):
                             stats.append(path)
                             if failure == "stat-before" or (failure == "stat-after" and len(stats) == 2):
                                 raise PermissionError(errno.EACCES, "candidate identity unavailable")
@@ -8475,7 +8471,7 @@ class AcceptanceSelectionTests(_PhaseCase):
                                 return os.stat_result(fields)
                         return lstat(path, *args, **kwargs)
                     def opened(name: Any, flags: int, *args: Any, **kwargs: Any) -> int:
-                        if Path(name) != candidate or not flags & os.O_CREAT:
+                        if not same_path(name, candidate) or not flags & os.O_CREAT:
                             return system_open(name, flags, *args, **kwargs)
                         native.append(flags)
                         marker_bytes.append(marker.read_bytes())
@@ -8524,7 +8520,7 @@ class AcceptanceSelectionTests(_PhaseCase):
                             raise KeyboardInterrupt("signal after native create")
                         raise RuntimeError("signal after native create")
                     def handled(name: Any, *args: Any, **kwargs: Any) -> Any:
-                        if Path(name) == candidate:
+                        if same_path(name, candidate):
                             if failure == "before-opener":
                                 raise PermissionError(errno.EACCES, "before native opener")
                             handle = builtin_open(name, *args, **kwargs)
@@ -9353,7 +9349,7 @@ watchdog.join()
                         substitute()
                     bind(preparation, record)
                 def renamed(source: Any, target: Any) -> None:
-                    if suffix == ".pending" and Path(target) == journal and not foreign_identity:
+                    if suffix == ".pending" and same_path(target, journal) and not foreign_identity:
                         substitute()
                         raise OSError("publication refused")
                     replace(source, target)
@@ -9410,7 +9406,7 @@ watchdog.join()
                 read = MODULE._read_transaction_file
                 owned = []
                 def opened(path: Any, flags: int, *args: Any, **kwargs: Any) -> int:
-                    if Path(path) == marker and flags & os.O_CREAT:
+                    if same_path(path, marker) and flags & os.O_CREAT:
                         if failure == "create":
                             raise PermissionError("marker creation denied")
                         descriptor = system_open(path, flags, *args, **kwargs)
@@ -9449,7 +9445,7 @@ watchdog.join()
                         raise OSError("marker sync denied")
                     sync(descriptor)
                 def unreadable(path: Path, limit: int, **kwargs: Any) -> Any:
-                    if failure == "unreadable" and path == marker:
+                    if failure == "unreadable" and same_path(path, marker):
                         raise PermissionError("marker unreadable")
                     return read(path, limit, **kwargs)
                 with mock.patch.object(os, "open", opened), mock.patch.object(os, "fdopen", handle), \
@@ -9483,7 +9479,7 @@ watchdog.join()
             descriptors = []
             def created(path: Any, flags: int, *args: Any, **kwargs: Any) -> int:
                 descriptor = system_open(path, flags, *args, **kwargs)
-                if Path(path) == pending:
+                if same_path(path, pending):
                     descriptors.append(descriptor)
                 return descriptor
             with mock.patch.object(os, "open", created), \
