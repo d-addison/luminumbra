@@ -1,0 +1,1 @@
+{"schema": 1, "selection": "0892775b662dbd000084771d05c09f1586e1dd9a4a212d39b639e9eb60be749d", "reason": "The post pass bloom changes the render context, runtime config and pipeline headers, which select 286 compiler-unit pairs; the changed sources are covered by the per-file ratchet and clang-tidy jobs."}
