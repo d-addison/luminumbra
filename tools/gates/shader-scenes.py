@@ -10,6 +10,7 @@ import json
 import math
 import os
 from pathlib import Path, PurePosixPath
+import re
 import stat
 import struct
 import sys
@@ -47,7 +48,11 @@ INPUTS = {'res/shaders/instanced_mesh.vert', 'res/shaders/static_asset.vert', 'r
           'res/shaders/ssao.vert', 'res/shaders/taau_resolve.frag',
           'res/shaders/grass_compact_prefix.comp', 'res/shaders/grass_scatter.comp',
           'res/shaders/foliage.vert', 'res/shaders/foliage.frag',
-          'test/rendering/shader_scene_render_test.cpp'}
+          'test/rendering/shader_scene_render_test.cpp',
+          # Included shader text is compiled with its includer, so it is pinned too.
+          'res/shaders/specular_aa.glsl', 'res/shaders/far_world_position.glsl',
+          'res/shaders/config_constants.gen.glsl'}
+SHADER_SUFFIXES = ('.vert', '.frag', '.comp', '.geom', '.glsl')
 
 
 def post_inputs():
@@ -385,6 +390,20 @@ def local_file(root, name):
     return resolved
 
 
+def unpinned_includes(root, inputs):
+    """Includes named by pinned shaders that are not themselves pinned inputs."""
+    missing = []
+    for name in sorted(inputs):
+        if not name.endswith(SHADER_SUFFIXES):
+            continue
+        text = read_file(local_file(root, name)).decode('utf-8')
+        for include in re.findall(r'^#include "([^"]+)"\r?$', text, re.M):
+            target = str(PurePosixPath(name).parent / include)
+            if target not in inputs:
+                missing.append(f'{name} -> {target}')
+    return missing
+
+
 def load_manifest(path, root=ROOT, verify_inputs=True):
     manifest = json.loads(read_file(path))
     if (not isinstance(manifest, dict) or type(manifest.get('schema')) is not int
@@ -401,6 +420,9 @@ def load_manifest(path, root=ROOT, verify_inputs=True):
         raise ValueError('scene dimensions and mask must be integers')
     if not isinstance(manifest.get('inputs'), dict) or set(manifest['inputs']) != INPUTS:
         raise ValueError('incomplete shader/fixture input inventory')
+    unpinned = unpinned_includes(root, manifest['inputs'])
+    if unpinned:
+        raise ValueError('shader include not pinned as an input: ' + ', '.join(unpinned))
     if verify_inputs:
         for name, expected_hash in manifest['inputs'].items():
             if digest(read_file(local_file(root, name)).replace(b'\r\n', b'\n')) != expected_hash:
