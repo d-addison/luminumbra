@@ -10,9 +10,13 @@ import os
 from pathlib import Path, PurePosixPath
 import re
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from fault_paths import same_path
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -192,7 +196,7 @@ class ScanTests(unittest.TestCase):
                           OSError(errno.EINVAL, "Invalid argument", str(blocked)), PermissionError()):
                 with self.subTest(operation=operation, error=error):
                     def metadata(path, *args, **kwargs):
-                        if path == blocked:
+                        if same_path(path, blocked):
                             raise error
                         return original(path, *args, **kwargs)
 
@@ -221,7 +225,7 @@ class ScanTests(unittest.TestCase):
         blocked, original = (root / "res/shaders/blocked.frag").resolve(), Path.stat
 
         def metadata(path, *args, **kwargs):
-            if path == blocked:
+            if same_path(path, blocked):
                 raise PermissionError(errno.EACCES, "Permission denied")
             return original(path, *args, **kwargs)
 
@@ -245,14 +249,14 @@ class ScanTests(unittest.TestCase):
                 (PermissionError(errno.EACCES, "denied"), False)):
             with self.subTest(error=error):
                 def metadata(path, *args, **kwargs):
-                    if path == blocked:
+                    if same_path(path, blocked):
                         raise error
                     return original(path, *args, **kwargs)
 
                 resolve = Path.resolve
 
                 def resolution(path, *args, **kwargs):
-                    if path == blocked and kwargs.get("strict") and error is loop:
+                    if same_path(path, blocked) and kwargs.get("strict") and error is loop:
                         raise loop
                     return resolve(path, *args, **kwargs)
 
