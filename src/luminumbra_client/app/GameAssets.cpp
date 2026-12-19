@@ -113,17 +113,52 @@ std::set<std::string> VerifyFiles(const nlohmann::json& pack,
     return verified;
 }
 
+// Major 1 only: MAJOR.MINOR.PATCH with plain decimal parts and no leading zeros.
+bool SupportedPackVersion(const std::string& version) {
+    std::size_t parts = 0;
+    std::size_t begin = 0;
+    for (;;) {
+        const auto end = version.find('.', begin);
+        const auto part = version.substr(begin, end == std::string::npos ? end : end - begin);
+        if (part.empty() || part.size() > 4 ||
+            part.find_first_not_of("0123456789") != std::string::npos ||
+            (part.size() > 1 && part[0] == '0') || (parts == 0 && part != "1"))
+            return false;
+        ++parts;
+        if (end == std::string::npos)
+            return parts == 3;
+        begin = end + 1;
+    }
+}
+
+// The pin names both the version and the install directory. They must agree, so a pack is
+// re-pinned by editing config/game-asset-packs.json only.
+const nlohmann::json& PinnedPack(const nlohmann::json& manifest,
+                                 const char* pack_id,
+                                 const char* name,
+                                 std::string& install_dir) {
+    const auto& pack = manifest.at("packs").at(pack_id);
+    const auto version = pack.at("version").get<std::string>();
+    install_dir = std::string("game-assets/") + name + "/" + version;
+    if (manifest.at("schema") != "luminumbra.game.asset-packs.v1" ||
+        !SupportedPackVersion(version) || pack.at("install_dir") != install_dir)
+        throw std::runtime_error(std::string("Unsupported ") + name + " pack version");
+    return pack;
+}
+
 std::filesystem::path CheckedFoliageDirectory(const std::filesystem::path& root) {
-    constexpr auto location = "game-assets/foliage/1.0.0";
-    const auto directory = CheckedPath(root, location);
-    if (!std::filesystem::exists(directory))
+    // No installed foliage pack at all: use the bundled palette without needing a manifest.
+    if (!std::filesystem::exists(CheckedPath(root, "game-assets/foliage")))
         return root / "data/common/foliage";
 
     const auto manifest = ReadManifest(root);
-    const auto& pack = manifest.at("packs").at("foliage-profiles");
-    if (manifest.at("schema") != "luminumbra.game.asset-packs.v1" ||
-        pack.at("version") != "1.0.0" || pack.at("install_dir") != location)
-        throw std::runtime_error("Unsupported foliage pack version");
+    if (!manifest.at("packs").contains("foliage-profiles"))
+        throw std::runtime_error("Installed foliage pack is not pinned");
+    std::string location;
+    const auto& pack = PinnedPack(manifest, "foliage-profiles", "foliage", location);
+    const auto directory = CheckedPath(root, location);
+    if (!std::filesystem::exists(directory))
+        return root / "data/common/foliage";
     auto verified = VerifyFiles(pack, directory, 2);
     if (!verified.erase("data/common/foliage/scatter_set.json"))
         throw std::runtime_error("Missing foliage palette");
@@ -205,11 +240,9 @@ std::string VerifyGameAssets(const std::filesystem::path& root) {
     }
     try {
         const auto manifest = ReadManifest(root);
-        const auto& pack = manifest.at("packs").at("tree-small-02-runtime");
-        if (manifest.at("schema") != "luminumbra.game.asset-packs.v1" ||
-            pack.at("version") != "1.0.0" || pack.at("install_dir") != kTreePackDirectory)
-            throw std::runtime_error("Unsupported game asset pack version");
-        const auto directory = CheckedPath(root, kTreePackDirectory);
+        std::string location;
+        const auto& pack = PinnedPack(manifest, "tree-small-02-runtime", "tree-small-02", location);
+        const auto directory = CheckedPath(root, location);
         const auto verified = VerifyFiles(pack, directory, 18);
         for (const std::string part : {"trunk", "branches", "leaves"})
             for (const std::string lod : {"", ".lod1", ".lod2"})
@@ -225,6 +258,17 @@ std::string VerifyGameAssets(const std::filesystem::path& root) {
         return std::string("Required game content is unavailable. ") + error.what() +
                ". Run python3 tools/assets/acquire.py --repair from the game folder, then restart "
                "the client.";
+    }
+}
+
+std::string TreePackId(const std::filesystem::path& root) {
+    try {
+        std::string location;
+        PinnedPack(ReadManifest(root), "tree-small-02-runtime", "tree-small-02", location);
+        CheckedPath(root, location);
+        return location.substr(std::string_view("game-assets/").size());
+    } catch (const std::exception&) {
+        return kDefaultTreePackId;
     }
 }
 

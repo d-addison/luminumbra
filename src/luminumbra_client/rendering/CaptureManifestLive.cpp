@@ -147,7 +147,7 @@ CaptureManifestInput ObserveCaptureManifest(const world::GameSession& session,
                                   std::int64_t(pipeline.isolation_config().backdrop));
     input.render_settings.emplace("tree_impostor_enabled", pipeline.tree_impostor_enabled());
     const auto& atlas = pipeline.tree_impostor_coverage();
-    input.render_settings.emplace("tree_impostor_atlas", std::string(kTreeImpostorAtlasName));
+    input.render_settings.emplace("tree_impostor_atlas", TreeImpostorAtlasName());
     input.render_settings.emplace("tree_impostor_alpha_coverage", atlas.coverage);
     input.render_settings.emplace("tree_impostor_alpha_refused", atlas.refused());
     input.render_settings.emplace("tree_impostor_alpha_status", std::string(atlas.status()));
