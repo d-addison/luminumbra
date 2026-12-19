@@ -72,7 +72,7 @@ struct StaticDrawPass::Impl {
         libraries.clear();
         keys.reserve(snapshot.draws.size());
         meshes.reserve(snapshot.draws.size());
-        textures.reserve(snapshot.draws.size() * 5);
+        textures.reserve(snapshot.draws.size() * kStaticTextureCount);
         for (const auto& draw : snapshot.draws) {
             Require(draw.mesh && draw.material, "Missing static mesh/material binding");
             keys.push_back(&draw);
@@ -134,6 +134,51 @@ StaticDrawStats StaticDrawPass::Render(const RenderView& view,
     StaticDrawStats stats;
     if (impl.previous != snapshot)
         stats.updated_instances = impl.prepare(*snapshot);
+    // Both submissions identify the same immutable mesh. Forward draws use
+    // the diagnostic program already bound by the glass pass.
+    static const auto write_identity = [](const StaticDraw& draw,
+                                          GBufferDiagnosticCapture* capture,
+                                          Shader* shader,
+                                          std::string& mesh_key) {
+        if (capture) {
+            const auto& identity = draw.mesh->identity;
+            constexpr std::string_view mesh_prefix = "authored/";
+            // Hex encoding is injective and bounded by the 1,024-byte registry key.
+            if (identity.empty() || identity.size() > (1024 - mesh_prefix.size()) / 2) {
+                if (shader)
+                    capture->unsupported("authored_static_surface");
+                else
+                    capture->unsupported(
+                        "authored_glass", 0, DiagnosticOwnership::Live, DiagnosticPass::Forward);
+                capture->clear_current_identity();
+            } else {
+                mesh_key.assign(mesh_prefix);
+                mesh_key.reserve(1024);
+                constexpr std::string_view digits = "0123456789abcdef";
+                for (const char character : identity) {
+                    const auto byte = static_cast<unsigned char>(character);
+                    mesh_key += digits[byte >> 4];
+                    mesh_key += digits[byte & 15];
+                }
+                if (shader)
+                    capture->write(*shader,
+                                   {.mesh_path = {},
+                                    .shader_variant = "static_asset",
+                                    .chunk = {},
+                                    .lod = 0,
+                                    .ownership = DiagnosticOwnership::Live,
+                                    .pass = DiagnosticPass::GBuffer,
+                                    .provenance = DiagnosticProvenance::Mesh,
+                                    .generated_mesh = mesh_key});
+                else
+                    capture->write_current({.mesh_path = {},
+                                            .shader_variant = "glass_oit",
+                                            .pass = DiagnosticPass::Forward,
+                                            .provenance = DiagnosticProvenance::Mesh,
+                                            .generated_mesh = mesh_key});
+            }
+        }
+    };
     auto* capture = GBufferDiagnosticCapture::Current();
     if (capture && !capture->deferred_attached()) {
         capture = nullptr;
@@ -146,7 +191,7 @@ StaticDrawStats StaticDrawPass::Render(const RenderView& view,
     std::string mesh_key;
     const auto* surface = caller ? caller->surface_weather : nullptr;
     bool first_draw = true;
-    const auto write_identity = [&](const StaticDraw& draw) {
+    const auto write_deferred = [&](const StaticDraw& draw) {
         // The batch binds its program before this per-draw callback.
         if (first_draw) {
             UploadSurfaceWeather(shader, surface, "matte_dielectric");
@@ -155,33 +200,7 @@ StaticDrawStats StaticDrawPass::Render(const RenderView& view,
         if (surface)
             shader.setVec4("u_surfaceResponse",
                            surface->Profile(draw.material_id, draw.material->metallic > 0.5));
-        if (capture) {
-            const auto& identity = draw.mesh->identity;
-            constexpr std::string_view mesh_prefix = "authored/";
-            // Hex encoding is injective and bounded by the 1,024-byte registry key.
-            if (identity.empty() || identity.size() > (1024 - mesh_prefix.size()) / 2) {
-                capture->unsupported("authored_static_surface");
-                capture->clear_current_identity();
-            } else {
-                mesh_key.assign(mesh_prefix);
-                mesh_key.reserve(1024);
-                constexpr std::string_view digits = "0123456789abcdef";
-                for (const char character : identity) {
-                    const auto byte = static_cast<unsigned char>(character);
-                    mesh_key += digits[byte >> 4];
-                    mesh_key += digits[byte & 15];
-                }
-                capture->write(shader,
-                               {.mesh_path = {},
-                                .shader_variant = "static_asset",
-                                .chunk = {},
-                                .lod = 0,
-                                .ownership = DiagnosticOwnership::Live,
-                                .pass = DiagnosticPass::GBuffer,
-                                .provenance = DiagnosticProvenance::Mesh,
-                                .generated_mesh = mesh_key});
-            }
-        }
+        write_identity(draw, capture, selected_shader, mesh_key);
     };
     const Rhi::StaticBatch batch{impl.resources,
                                  shader.handle(),
@@ -190,9 +209,15 @@ StaticDrawStats StaticDrawPass::Render(const RenderView& view,
                                  target,
                                  caller,
                                  snapshot,
-                                 Rhi::StaticIdentity(write_identity),
+                                 Rhi::StaticIdentity(write_deferred),
                                  stats};
     Require(Rhi::current_device().graphics().draw_static(batch), "Invalid static draw bindings");
+    if (stats.glass) {
+        stats.glass.write_identity = [](const StaticDraw& draw) {
+            std::string key;
+            write_identity(draw, GBufferDiagnosticCapture::Current(), nullptr, key);
+        };
+    }
     if (impl.previous != snapshot) {
         impl.previous = std::move(snapshot);
         impl.previous_keys.swap(impl.keys);

@@ -6888,24 +6888,43 @@ class LaterDiagnosticSubmissionWiring(unittest.TestCase):
         self.assertIn("TEST(PassContext, OmittedWaterInvalidatesVisibilityAcrossPolicyAndIsolationChanges)",
                       compact(read(ROOT / "test/rendering/pass_context_test.cpp")))
 
+    def test_prepared_glass_meshes_schedule_both_stages_without_a_pane_vao(self):
+        source = read(CLIENT / "rendering/RenderPipeline.cpp")
+        plan = block(source, "RenderPipeline::plan_frame_passes() const")
+        work = re.search(r"facts.glass_has_work\s*=\s*([^;]+);", plan).group(1)
+        for empty, vao, mesh in itertools.product((False, True), repeat=3):
+            inputs = {"m_glass_pane_items.empty()": empty, "m_glass_quad_vao": vao,
+                      "m_gbuffer_pass->static_glass()": mesh}
+            self.assertEqual(cpp_expression(work, **inputs), mesh or (not empty and vao), inputs)
+        for stage in ("accum", "resolve"):
+            execute = block(source, "void RenderPipeline::execute_stage_glass_oit_" + stage + "(")
+            self.assertLess(execute.index("input.meshes = m_gbuffer_pass->static_glass();"),
+                            execute.index("m_glass_oit_pass->execute_" + stage + "("))
+        deferred = block(read(CLIENT / "rendering/passes/GBufferPass.cpp"), "GBufferPass::execute(")
+        self.assertLess(deferred.index("m_static_glass = {};"), deferred.index("m_authored_pass->Render("))
+        self.assertLess(deferred.index("m_authored_pass->Render("), deferred.index("m_static_glass = authored_stats.glass;"))
+
     def test_glass_replay_admits_only_complete_resources_before_any_mutation(self):
         source = read(CLIENT / "rendering/RenderPipeline.cpp")
         pair = block(source, "bool RenderPipeline::render_far_world_off_pair(")
-        marker = "if (!m_glass_pane_items.empty() &&"
-        predicate = re.search(r"if \((!m_glass_pane_items.empty\(\).*?)\) \{", pair, re.S).group(1)
+        marker = "if (!m_glass_pane_items.empty() && !m_glass_quad_vao)"
+        self.assertEqual(compact(block(pair, marker)), "return false;")
+        predicate = re.search(r"if \((\(!m_glass_pane_items.empty\(\).*?)\) \{", pair, re.S).group(1)
         resources = ("m_glass_oit_pass->has_targets()",
                      "m_glass_oit_pass->accum_shader()",
                      "m_glass_oit_pass->accum_shader()->IsValid()",
                      "m_glass_oit_pass->resolve_shader()",
                      "m_glass_oit_pass->resolve_shader()->IsValid()",
-                     "m_glass_quad_vao", "m_screen_quad_vao")
-        for empty in (False, True):
+                     "m_screen_quad_vao")
+        for empty, mesh in itertools.product((False, True), repeat=2):
             for values in itertools.product((False, True), repeat=len(resources)):
                 bindings = dict(zip(resources, values))
                 bindings["m_glass_pane_items.empty()"] = empty
+                bindings["m_gbuffer_pass->static_glass()"] = mesh
                 self.assertEqual(cpp_expression(predicate, **bindings),
-                                 not empty and not all(values), (empty, values))
-        self.assertEqual(compact(block(pair, marker)), "return false;")
+                                 (not empty or mesh) and not all(values), (empty, mesh, values))
+        self.assertEqual(compact(block(pair, "if ((!m_glass_pane_items.empty()")), "return false;")
+        self.assertLess(pair.index(resources[0]), pair.index("RunFarWorldReplay("))
         self.assertLess(pair.index(marker), pair.index("RunFarWorldReplay("))
         self.assertLess(pair.index(resources[1]), pair.index(resources[2]))
         self.assertLess(pair.index(resources[3]), pair.index(resources[4]))
@@ -7011,8 +7030,9 @@ class LaterDiagnosticSubmissionWiring(unittest.TestCase):
                         self.assertEqual(selected, submitted)
         glass = block(read(CLIENT / "rendering/passes/GlassOitPass.cpp"),
                       "void GlassOitPass::execute_accum(")
-        self.assertIn("return;", block(glass, "if (!input.glass_items || input.glass_items->empty()"))
-        self.assertLess(glass.index("if (!input.glass_items || input.glass_items->empty()"),
+        self.assertIn("input.glass_items && !input.glass_items->empty() && input.glass_vao != 0", compact(glass))
+        self.assertIn("return;", block(glass, "if (!panes && !input.meshes)"))
+        self.assertLess(glass.index("if (!panes && !input.meshes)"),
                         glass.index("graphics().draw_glass("))
 
     def test_plant_materials_exclude_emissive_markers(self):
@@ -7415,7 +7435,10 @@ class DiagnosticCaptureRefusalWiring(unittest.TestCase):
                     "identity.empty()": length == 0, "identity.size()": length,
                     "mesh_prefix.size()": len("authored/")})
                 self.assertEqual(actual, length == 0 or length > 507)
-        self.assertLess(render.index(capture), render.index("Rhi::StaticIdentity(write_identity)"))
+        self.assertIn('.shader_variant = "glass_oit"', supported)
+        self.assertIn('.pass = DiagnosticPass::Forward', supported)
+        self.assertIn('write_identity(draw, GBufferDiagnosticCapture::Current(), nullptr, key)', render)
+        self.assertLess(render.index(capture), render.index("Rhi::StaticIdentity(write_deferred)"))
         submit = block(read(CLIENT / "rendering/rhi/gl/StaticDraw.cpp"), "void submit(")
         self.assertLess(submit.index("glBindVertexArray("), submit.index("batch.write_identity(draw)"))
         self.assertLess(submit.index("batch.write_identity(draw)"), submit.index("glDrawElements,"))

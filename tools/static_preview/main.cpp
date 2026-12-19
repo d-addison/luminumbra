@@ -212,11 +212,15 @@ int main(int argc, char** argv) {
                      {"frames", Json::array()},
                      {"generations", Json::object()},
                      {"resources", Json::object()},
-                     {"profile", "static-perspective-opaque-mask-v1"}};
+                     {"profile", "static-perspective-oit-v2"}};
         for (const char* name : {"static_asset.vert",
                                  "static_asset.frag",
                                  "lighting_pass.vert",
                                  "lighting_pass.frag",
+                                 "glass_oit.vert",
+                                 "glass_oit.frag",
+                                 "volumetric_lighting.vert",
+                                 "glass_oit_resolve.frag",
                                  "surface_weather.glsl",
                                  "far_world_position.glsl",
                                  "gbuffer_finish.glsl",

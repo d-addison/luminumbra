@@ -3,6 +3,7 @@
 #include "../RenderResourceRegistry.h"
 #include "../Shader.h"
 #include "../passes/DebugViewPass.h"
+#include "../passes/GlassOitPass.h"
 #include "../passes/LightingPass.h"
 #include "../passes/PassGlHelpers.h"
 #include "../passes/PostPass.h"
@@ -96,11 +97,14 @@ struct StaticRenderer::Impl {
     PostPass post;
     Rhi::TargetHandle display;
     std::unique_ptr<StaticDrawPass> geometry;
+    GlassOitPass glass;
+    std::filesystem::path resource_root;
     GLuint quad = 0, quad_buffer = 0;
     std::uint32_t width = 0, height = 0;
     std::uint64_t sequence = 0;
     std::string vendor, renderer, version;
-    Impl(const std::string& root, bool software) {
+    Impl(const std::string& root, bool software)
+        : resource_root(Utf8Path(root)) {
         bool expected = false;
         if (!ActiveFlag().compare_exchange_strong(expected, true))
             throw std::runtime_error(
@@ -153,12 +157,12 @@ struct StaticRenderer::Impl {
                                   4 * sizeof(float),
                                   reinterpret_cast<void*>(2 * sizeof(float)));
             lighting = std::make_unique<LightingPass>();
-            lighting->init_shader(Utf8Path(root));
+            lighting->init_shader(resource_root);
             lighting->init_environment_brdf(resources);
-            post.init(Utf8Path(root), resources);
+            post.init(resource_root, resources);
             if (!lighting->shader() || !lighting->shader()->IsValid())
                 throw std::runtime_error("Production lighting shader failed to compile/link");
-            geometry = std::make_unique<StaticDrawPass>(Utf8Path(root));
+            geometry = std::make_unique<StaticDrawPass>(resource_root);
             if (glGetError() != GL_NO_ERROR)
                 throw std::runtime_error("Static preview graphics initialization failed");
         } catch (...) {
@@ -169,6 +173,7 @@ struct StaticRenderer::Impl {
     void Cleanup() noexcept {
         if (window) {
             glfwMakeContextCurrent(window);
+            glass.destroy();
             geometry.reset();
             post.destroy(resources);
             lighting.reset();
@@ -192,6 +197,7 @@ struct StaticRenderer::Impl {
     void Resize(std::uint32_t w, std::uint32_t h) {
         if (w == width && h == height)
             return;
+        glass.destroy_targets();
         DestroyGBufferTargets(gbuffer, resources);
         resources.destroy_owned("studio.display");
         lighting->destroy_lighting_fbo(resources);
@@ -335,6 +341,25 @@ StaticFrame StaticRenderer::Render(const RenderView& view,
     } else {
         impl.lighting->execute(context);
     }
+    if (stats.glass) {
+        const Rhi::Extent extent{impl.width, impl.height};
+        if (!Rhi::current_device().graphics().copy_depth(
+                {impl.resources,
+                 impl.gbuffer.target,
+                 impl.resources.lit_scene().target,
+                 extent,
+                 extent},
+                impl.lighting->depth_copied_from_gbuffer()))
+            throw std::runtime_error("Static glass depth copy failed");
+        impl.lighting->copy_lighting_color_to_opaque_texture(context);
+        context.view = glm::make_mat4(view.view().data());
+        context.projection = glm::make_mat4(view.projection().data());
+        const GlassOitPassInput input{.root_path = impl.resource_root, .meshes = stats.glass};
+        impl.glass.execute_accum(context, input);
+        if (!impl.glass.accumulated())
+            throw std::runtime_error("Static glass accumulation failed");
+        impl.glass.execute_resolve(context, input);
+    }
     context.offscreen_active = true;
     context.offscreen_w = impl.width;
     context.offscreen_h = impl.height;
@@ -395,8 +420,8 @@ StaticFrame StaticRenderer::Render(const RenderView& view,
         if (frame.rgba8[i * 4 + 3] != (covered ? 255 : 0))
             throw std::runtime_error("Color/depth coverage mismatch in the production capture");
     }
-    frame.draw_count = stats.draws;
-    frame.index_count = stats.indices;
+    frame.draw_count = stats.draws + stats.glass.draws;
+    frame.index_count = stats.indices + stats.glass.indices;
     frame.uploaded_meshes = stats.uploaded_meshes;
     frame.uploaded_textures = stats.uploaded_textures;
     frame.updated_instances = stats.updated_instances;

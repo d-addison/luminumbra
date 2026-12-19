@@ -3,6 +3,7 @@
 #include "../StaticPropSpatialIndex.h"
 #include "../UploadBudget.h"
 #include "../rhi/GBufferDraw.h"
+#include "../rhi/StaticDraw.h"
 #include "FarWorldPassUniforms.h"
 #include "StaticDrawPass.h" // SpecularAntialiasing settings (value member)
 
@@ -61,6 +62,9 @@ class RenderResourceRegistry;
 // (the official entity/fwd.hpp header declares the registry alias).
 class GBufferPass {
 public:
+    const Rhi::StaticGlass& static_glass() const {
+        return m_static_glass;
+    }
     // Two cascade submissions share a hard frame budget; no world traversal or LOD requests.
     static constexpr std::size_t kTreeCasterInstanceBudget = 2048;
     static constexpr float kTreeCasterMaxDistance = 40.0f;
@@ -254,6 +258,7 @@ private:
         m_skinned_ladder_uniforms;
     GBuffer m_gbuffer;
     std::unique_ptr<StaticDrawPass> m_authored_pass;
+    Rhi::StaticGlass m_static_glass;
     SpecularAntialiasing m_specular_aa{};
     std::unique_ptr<Shader> m_geometry_shader;
     std::unique_ptr<Shader> m_geometry_ladder_shader;

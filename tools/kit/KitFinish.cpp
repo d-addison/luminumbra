@@ -1,4 +1,5 @@
 #include "KitFinish.h"
+#include "../KitGlassImport.h"
 #include "KitFinishTable.h"
 #include "KitTextures.h"
 
@@ -435,7 +436,11 @@ void CompileLayers(const Json& table, const Json& limits, const Json& extensions
     }
 }
 
-Json CheckMaterial(const cgltf_data& data, size_t index, const Json& material, const Json& table) {
+Json CheckMaterial(const cgltf_data& data,
+                   size_t index,
+                   const Json& material,
+                   const Json& table,
+                   bool static_glass_ok) {
     const auto name = material.value("name", "");
     const bool glass =
         name == "glass" ||
@@ -460,7 +465,26 @@ Json CheckMaterial(const cgltf_data& data, size_t index, const Json& material, c
     Json record = {{"class", kind}};
     CompileEmission(
         material, extras, data.textures_count, table.at("emission"), extensions, record);
-    if (limits.contains("layers")) {
+    const bool refractive = glass && static_glass_ok && mode == "BLEND" &&
+                            extensions.contains(Luminumbra::KitGlassImport::kTransmission);
+    if (refractive) {
+        Luminumbra::KitGlassImport::Material decoded;
+        Check(Luminumbra::KitGlassImport::Decode(material, data.textures_count, decoded, true),
+              "material.glass_volume");
+        if (decoded.uv >= 0) {
+            for (size_t i = 0; i < data.meshes_count; ++i) {
+                const auto& mesh = data.meshes[i];
+                for (size_t j = 0; j < mesh.primitives_count; ++j) {
+                    const auto& primitive = mesh.primitives[j];
+                    if (primitive.material != &data.materials[index])
+                        continue;
+                    Check(cgltf_find_accessor(
+                              &primitive, cgltf_attribute_type_texcoord, decoded.uv) != nullptr,
+                          "material.glass_volume");
+                }
+            }
+        }
+    } else if (limits.contains("layers")) {
         CompileLayers(table, limits, extensions, record);
     } else {
         const auto& legacy = table.at("legacy_extensions");
@@ -485,7 +509,7 @@ Json CheckMaterial(const cgltf_data& data, size_t index, const Json& material, c
         Check(mode == "BLEND", "material.glass_not_blend");
         Check(!material.value("doubleSided", false), "material.glass_double_sided");
         Check(factor.is_array() && factor.size() == 4 && Unit(factor[3]) && factor[3] > 0 &&
-                  (factor[3] < 1 ||
+                  (refractive || factor[3] < 1 ||
                    (pbr.contains("baseColorTexture") && pbr.at("baseColorTexture").is_object())),
               "material.glass_alpha");
     } else {
@@ -506,10 +530,35 @@ bool CompileKitMaterials(const cgltf_data& data, const std::string& output) {
         const Json empty = Json::array();
         const auto& materials = doc.contains("materials") ? doc.at("materials") : empty;
         Check(materials.is_array() && materials.size() == data.materials_count, "material.invalid");
+        bool has_morph = false;
+        for (size_t i = 0; i < data.meshes_count && !has_morph; ++i)
+            for (size_t j = 0; j < data.meshes[i].primitives_count; ++j)
+                if (data.meshes[i].primitives[j].targets_count > 0)
+                    has_morph = true;
+        const bool static_glass_ok =
+            data.skins_count == 0 && data.animations_count == 0 && !has_morph;
         Json allowed = table.at("legacy_extensions");
         allowed.push_back(table.at("emission").at("extension"));
+        const auto add_allowed = [&](const std::string& ext) {
+            if (std::find(allowed.begin(), allowed.end(), ext) == allowed.end())
+                allowed.push_back(ext);
+        };
         const auto& classes = table.at("classes");
         for (const auto& material : materials) {
+            if (static_glass_ok && material.is_object() && material.contains("extensions") &&
+                material.at("extensions").is_object() &&
+                material.at("extensions").contains(Luminumbra::KitGlassImport::kTransmission) &&
+                material.value("alphaMode", "OPAQUE") == "BLEND" && material.contains("name") &&
+                material.at("name").is_string() &&
+                Luminumbra::KitGlassImport::GlassName(
+                    material.at("name").get_ref<const std::string&>())) {
+                for (const char* glass_ext : {Luminumbra::KitGlassImport::kTransmission,
+                                              Luminumbra::KitGlassImport::kIor,
+                                              Luminumbra::KitGlassImport::kVolume}) {
+                    if (material.at("extensions").contains(glass_ext))
+                        add_allowed(glass_ext);
+                }
+            }
             if (!material.contains("extras"))
                 continue;
             const auto& extras = material.at("extras");
@@ -522,10 +571,10 @@ bool CompileKitMaterials(const cgltf_data& data, const std::string& output) {
             if (!limits.contains("layers"))
                 continue;
             for (const auto& name : limits.at("layers")) {
-                const auto& extension =
-                    table.at("layers").at(name.get<std::string>()).at("extension");
-                if (std::find(allowed.begin(), allowed.end(), extension) == allowed.end())
-                    allowed.push_back(extension);
+                add_allowed(table.at("layers")
+                                .at(name.get<std::string>())
+                                .at("extension")
+                                .get<std::string>());
             }
         }
         for (const auto* field : {"extensionsUsed", "extensionsRequired"}) {
@@ -538,7 +587,7 @@ bool CompileKitMaterials(const cgltf_data& data, const std::string& output) {
         CheckExtensions(doc, allowed, doc);
         Json records = Json::array();
         for (; index < materials.size(); ++index) {
-            auto record = CheckMaterial(data, index, materials[index], table);
+            auto record = CheckMaterial(data, index, materials[index], table, static_glass_ok);
             if (!output.empty())
                 records.push_back(std::move(record));
         }

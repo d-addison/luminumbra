@@ -185,7 +185,8 @@ def load_prefabs(request, expectations):
     return prefabs
 
 
-def scene_draws(instances, prefabs):
+def scene_draws(instances, prefabs, *, allow_blend=False):
+    modes = ('OPAQUE', 'MASK', 'BLEND') if allow_blend else ('OPAQUE', 'MASK')
     result = {}; index_count = 0
     for identity, instance in sorted(instances.items()):
         item, descriptor, manifest, nodes = prefabs[instance['prefab']]
@@ -200,7 +201,7 @@ def scene_draws(instances, prefabs):
                 worlds[key] = world
                 for primitive, draw in enumerate(descriptor['meshes'][node['mesh']] if 'mesh' in node else []):
                     require(len(result) < 1024, 'draw extent')
-                    require(descriptor['materials'][draw['material']]['alpha_mode'] in ('OPAQUE', 'MASK'), 'unsupported material')
+                    require(descriptor['materials'][draw['material']]['alpha_mode'] in modes, 'unsupported material')
                     result[(identity, key, primitive)] = {
                         'instance_id':identity, 'node_id':key, 'primitive_index':primitive,
                         'material_id':draw['material'], 'model':world, 'normal':normals(world),
@@ -223,7 +224,8 @@ def validate(artifact_dir, request_path, expectations_path):
     require(capture['schema'] == 'luminumbra.static_preview.capture.v1' and capture['status'] == 'complete' and
             capture['shutdown_complete'] is True and capture['visual_approved'] is False and capture['watchdog_seconds'] == 60,
             'capture incomplete/approval/watchdog mismatch')
-    require(capture['profile'] == 'static-perspective-opaque-mask-v1', 'capture profile')
+    glass = capture['profile'] == 'static-perspective-oit-v2'
+    require(glass or capture['profile'] == 'static-perspective-opaque-mask-v1', 'capture profile')
     require(expectations['exit_code'] == 0 and type(expectations['exit_code']) is int and
             expectations['timed_out'] is False and expectations['cancelled'] is False and
             uint(expectations['pid']) > 0 and capture['pid'] == expectations['pid'], 'external process failed')
@@ -233,6 +235,8 @@ def validate(artifact_dir, request_path, expectations_path):
     require(type(expectations['source_dirty']) is bool and capture['source_dirty'] is expectations['source_dirty'], 'source dirtiness pin')
     resources = {'static_asset.vert','static_asset.frag','lighting_pass.vert','lighting_pass.frag','surface_weather.glsl','config_constants.gen.glsl',
         'far_world_position.glsl', 'gbuffer_finish.glsl', 'specular_aa.glsl', 'ssao.vert', 'post.frag'}
+    if glass:
+        resources.update(('glass_oit.vert', 'glass_oit.frag', 'volumetric_lighting.vert', 'glass_oit_resolve.frag'))
     require(set(capture['resources']) == set(expectations['resources']) == resources, 'resource set')
     for name in resources:
         require(capture['resources'][name] == digest(expectations['resources'][name]), 'external resource hash mismatch')
@@ -270,7 +274,7 @@ def validate(artifact_dir, request_path, expectations_path):
             instance['updates'][key[1]] = affine(update['local'])
         if updates: revision += 1
         require(uint(frame['scene_revision']) == revision, 'scene revision mismatch')
-        expected_draws, indices = scene_draws(instances, prefabs)
+        expected_draws, indices = scene_draws(instances, prefabs, allow_blend=glass)
         require(type(frame['instances']) is list and len(frame['instances']) == len(expected_draws), 'draw record count')
         seen=set()
         for actual in frame['instances']:

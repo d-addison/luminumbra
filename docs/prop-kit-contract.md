@@ -495,10 +495,82 @@ Glass is core glTF `alphaMode: BLEND` on a material named `glass` or
   transparency and is refused.
 - Glass is single sided (`doubleSided` false). Model a closed shell with real
   thickness instead of a two-sided pane.
-- Glass needs real translucency: `baseColorFactor` alpha in (0, 1), unless a base
-  colour texture carries the coverage.
+- For extension-free glass, keep `baseColorFactor` alpha in (0, 1) unless a
+  base colour texture carries the coverage.
 - There is no sort key to author. The engine's glass path is order independent
   (weighted blended OIT), and glass does not write depth.
+
+#### Refractive glass {#prop-kit-refractive-glass}
+
+Keep the glass name, single-sided shell and BLEND path. The optional
+`extras.luminumbra_material_class` for these materials is `glass`. To opt in,
+set `metallicFactor` to 0 and add
+[`KHR_materials_transmission`](https://github.com/KhronosGroup/glTF/tree/main/extensions/2.0/Khronos/KHR_materials_transmission).
+The base alpha now represents coverage in (0, 1], multiplied by texture
+alpha. Use 1 for an unbroken slab. Extension-free glass keeps its original
+shading and coverage rules. Only static `kit` glass admits these three
+extensions (`morph` keeps its ban on transmission).
+
+| Material input | Kit limits and interpretation |
+| --- | --- |
+| `transmissionFactor` | Required in (0, 1]. Optional linear `transmissionTexture` red multiplies it. |
+| [`KHR_materials_ior`](https://github.com/KhronosGroup/glTF/tree/main/extensions/2.0/Khronos/KHR_materials_ior) | `ior` in [1, 2.5], default 1.5. At 1 the offset is zero. |
+| [`KHR_materials_volume`](https://github.com/KhronosGroup/glTF/tree/main/extensions/2.0/Khronos/KHR_materials_volume) | `thicknessFactor` in [0, 2] mesh metres, default 0 for a thin sheet. Optional linear `thicknessTexture` green multiplies it. |
+| Volume absorption | `attenuationColor` is three linear values in [0, 1], default white. `attenuationDistance` in [0.001, 1000] world metres, omitted for infinite distance. |
+| Frost | `roughnessFactor` in [0, 1], default 1, multiplied by metallic-roughness green. Set it explicitly to 0 for clear glass. |
+
+Use the same UV set (0 through 7) for all maps. Choose the look per material
+using the examples in `tools/blender/kit_finish.glass.json`. A clear lens
+uses white base and attenuation. Tint the attenuation for coloured glass or
+lower all three channels together for smoke. Raise roughness towards 1 for
+frosted or fogged glass. Paint stained panes in the sRGB base colour texture,
+which modulates transmitted light independently of thickness. These variants
+can be combined. For a blue-green pane, a material entry can look like this.
+
+```json
+{
+  "name": "glass_vigil",
+  "alphaMode": "BLEND",
+  "extras": {"luminumbra_material_class": "glass"},
+  "pbrMetallicRoughness": {"metallicFactor": 0, "roughnessFactor": 0.08},
+  "extensions": {
+    "KHR_materials_transmission": {"transmissionFactor": 0.98},
+    "KHR_materials_ior": {"ior": 1.52},
+    "KHR_materials_volume": {
+      "thicknessFactor": 0.1,
+      "attenuationColor": [0.3, 0.8, 1.0],
+      "attenuationDistance": 0.1
+    }
+  }
+}
+```
+
+List the extensions used in the GLB's `extensionsUsed` array. Both the
+prefab compiler and the standalone mesh compiler accept these names in
+`extensionsRequired` when the corresponding glass properties are present.
+The prefab descriptor pins the optics as `luminumbra.glass.v1` and compiles
+the data maps with linear mip levels. It keeps the original mesh UVs.
+
+Each visible fragment samples the lit opaque scene captured before water.
+The slab approximation projects a displacement along the view-space normal
+scaled by world thickness and `1 - 1/ior`. Perspective divides by view depth.
+A 5 by 5 binomial blur widens with squared roughness up to a six-pixel
+radius. Clear glass takes one sharp sample. As the footprint reaches a
+screen edge, the shader fades to the unshifted sharp sample. Off-screen
+content, water and other glass are unavailable, and opaque foreground edges
+can leak into the displaced sample. Shared reverse-Z depth still hides
+occluded glass.
+
+The approximation uses the authored thickness scaled by the distance
+between transformed parallel faces along the normal as the path length
+`d`. It does not trace an exit face. Beer–Lambert transmission per channel is
+`attenuationColor ^ (d / attenuationDistance)`. A zero path or infinite
+distance gives unit transmission. Each layer contributes its own filtered
+snapshot, base stain, transmission, edge highlight and emission to weighted
+OIT. Overlaps give a weighted average with combined coverage, without
+recursive bending or cumulative absorption across separate shells. Glass
+writes no depth. Subsequent weather and aerial fog see the resolved colour
+and use the existing scene depth, so fog distance follows the background.
 
 ### Emission {#prop-kit-emission}
 
@@ -712,18 +784,19 @@ attachment layouts and mesh bytes stay unchanged.
 
 The following integration limits still apply.
 
+- Compiled static prefabs draw OPAQUE and MASK surfaces in the G-buffer. BLEND
+  meshes keep their original indices, winding and texture coordinates in the
+  same weighted OIT accumulation and resolve as glass panes, compositing over
+  the linear HDR lit scene before post-processing. The base color tints the
+  opaque scene and its alpha multiplies sampled texture coverage; refractive
+  glass additionally refracts, blurs and absorbs the pre-water snapshot.
+- Authored emission (`emissive_strength`) reaches lighting through the authored
+  surface buffer for opaque and masked materials, and glass adds emission before
+  OIT weighting. The standalone `asset_processor` records the alpha mode,
+  emissive RGB and intensity in material-bearing static `LMS4` `.lmesh` files,
+  with an optional `GLS1` trailer for refractive glass (`LMS3` remains the
+  per-vertex wear bake format).
 - The world content kit loader has no renderer consumer yet; only its tests call it.
-- Alpha-blended meshes are not drawn. The weighted blended OIT glass pipeline
-  (`glass_oit` shaders, `GlassOitPass`, `OitModel.h`) only draws `GlassPaneItem`
-  quads. The compiled static prefab path (`StaticScene`, `StaticDrawPass`) accepts
-  only OPAQUE and MASK and refuses BLEND outright, and `asset_processor` ignores
-  `alphaMode` for the `.lmesh` path. A `glass` kit prop therefore renders opaque or
-  not at all until a renderer slice routes blended kit meshes through the OIT pass.
-  The engine does not substitute an opaque or masked stand-in.
-- Standalone LMSH stores geometry and the base UV set. It has no material
-  emission payload. When the LMS3 kit mesh reader lands, bind its authored
-  factor, mask and strength to the same `StaticMaterial` fields. Apply strength
-  exactly once at draw submission. The prefab route already does this.
 - Morph targets are compiled by `asset_processor` into `.lmorph` and evaluated on
   the CPU, but no kit part is wired to that path yet.
 - Deferred decals and prop stamps (maker marks, glyphs, cracks, repairs, scorch,

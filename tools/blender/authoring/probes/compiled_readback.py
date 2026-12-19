@@ -80,7 +80,7 @@ def main():
                   'validator_findings': validator.findings,
                   'material_alpha_modes': [m.get('alphaMode', 'OPAQUE') for m in document.get('materials', [])]}
         data = output.read_bytes()
-        if data[:4] == b'LMSH':
+        if data[:4] in (b'LMSH', b'LMS3', b'LMS4'):
             count, indices = struct.unpack_from('<II', data, 4)
             points = [struct.unpack_from('<3f', data, 28 + i*32) for i in range(count)]
             record.update(vertices=count, triangles=indices//3, compiled_bounds=bounds(points))

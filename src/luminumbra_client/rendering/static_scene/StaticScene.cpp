@@ -217,12 +217,19 @@ std::shared_ptr<const StaticPrefab> StaticPrefab::Load(const std::string& projec
             if (impl->materials.contains(draw.material_id))
                 continue;
             const auto& properties = draw.material->properties;
-            Require(properties.at("alpha_mode") != "BLEND",
-                    "Static preview does not support BLEND");
             auto material = std::make_shared<StaticMaterial>();
             material->identity = manifest_sha256 + ":material:" + draw.material_id;
             if (properties.contains("finish"))
                 material->finish = DecodeFinish(properties.at("finish"));
+            if (properties.contains("glass")) {
+                const auto& optics = properties.at("glass");
+                auto& volume = material->glass.emplace();
+                volume.transmission = optics.at("transmission").get<double>();
+                volume.ior = optics.at("ior").get<double>();
+                volume.thickness = optics.at("thickness").get<double>();
+                volume.attenuation_distance = optics.at("attenuation_distance").get<double>();
+                volume.attenuation_color = Values<3>(optics.at("attenuation_color"));
+            }
             material->base_color = Values<4>(properties.at("base_color"));
             material->emissive = Values<3>(properties.at("emissive"));
             material->emissive_strength = properties.value("emissive_strength", 1.0);
@@ -231,8 +238,11 @@ std::shared_ptr<const StaticPrefab> StaticPrefab::Load(const std::string& projec
             material->normal_scale = properties.at("normal_scale").get<double>();
             material->occlusion_strength = properties.at("occlusion_strength").get<double>();
             material->alpha_cutoff = properties.at("alpha_cutoff").get<double>();
-            material->alpha_mode = properties.at("alpha_mode") == "MASK" ? StaticAlphaMode::Mask
-                                                                         : StaticAlphaMode::Opaque;
+            const auto& mode = properties.at("alpha_mode");
+            if (mode == "MASK")
+                material->alpha_mode = StaticAlphaMode::Mask;
+            else if (mode == "BLEND")
+                material->alpha_mode = StaticAlphaMode::Blend;
             material->double_sided = properties.at("double_sided").get<bool>();
             if (properties.contains("wear")) {
                 const auto& wear = properties.at("wear");
@@ -259,11 +269,13 @@ std::shared_ptr<const StaticPrefab> StaticPrefab::Load(const std::string& projec
                                  material->occlusion_strength,
                                  material->alpha_cutoff})
                 GpuNumber(value);
-            constexpr std::array<const char*, 5> roles{"baseColorTexture",
-                                                       "metallicRoughnessTexture",
-                                                       "normalTexture",
-                                                       "occlusionTexture",
-                                                       "emissiveTexture"};
+            constexpr std::array<const char*, kStaticTextureCount> roles{"baseColorTexture",
+                                                                         "metallicRoughnessTexture",
+                                                                         "normalTexture",
+                                                                         "occlusionTexture",
+                                                                         "emissiveTexture",
+                                                                         "thicknessTexture",
+                                                                         "transmissionTexture"};
             for (std::size_t i = 0; i < roles.size(); ++i) {
                 const auto& maps = properties.at("textures");
                 if (!maps.contains(roles[i]))

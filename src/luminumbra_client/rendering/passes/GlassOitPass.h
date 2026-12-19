@@ -17,6 +17,7 @@ struct GlassOitPassInput {
     const std::vector<GlassPaneItem>* glass_items = nullptr;
     u32 glass_vao = 0;
     std::filesystem::path root_path;
+    Rhi::StaticGlass meshes{};
 };
 
 // Weighted blended order-independent-transparency glass pass extracted from
@@ -56,6 +57,10 @@ public:
     // Releases the targets only; the shaders (and any prewarm) survive. Used when the
     // internal size changes and the shared lighting depth is replaced.
     void destroy_targets();
+    bool accumulated() const {
+        return m_accumulated;
+    }
+
     // Releases the targets and the shaders.
     void destroy();
 

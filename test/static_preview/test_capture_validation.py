@@ -88,6 +88,21 @@ class CaptureValidationTest(unittest.TestCase):
     def test_complete_pinned_two_frame_fixture(self):
         result=self.check();self.assertTrue(result['passed']);self.assertFalse(result['visual_approved']);self.assertEqual(len(result['frames']),2)
 
+    def test_glass_profile_pins_accumulation_and_resolve_shaders(self):
+        self.capture['profile'] = 'static-perspective-oit-v2'
+        self.pin()
+        self.refuse('resource set')
+        for name in ('glass_oit.vert', 'glass_oit.frag', 'volumetric_lighting.vert', 'glass_oit_resolve.frag'):
+            self.capture['resources'][name] = '7'*64
+        self.pin()
+        self.assertTrue(self.check()['passed'])
+        prefabs = validator.load_prefabs(self.request, self.expect)
+        prefabs['fixture'][1]['materials']['paint']['alpha_mode'] = 'BLEND'
+        instances = {'one': {'prefab': 'fixture', 'placement': IDENTITY, 'updates': {}}}
+        with self.assertRaises(validator.Refusal):
+            validator.scene_draws(instances, prefabs)
+        self.assertEqual(validator.scene_draws(instances, prefabs, allow_blend=True)[1], 3)
+
     def test_external_capture_pin_required(self):
         self.capture['pid']=9;write(self.output/'capture.json',self.capture);self.refuse('external capture')
 

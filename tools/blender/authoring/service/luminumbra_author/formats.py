@@ -3,6 +3,7 @@ import math
 import struct
 
 from .contracts import parse_json, require
+from . import kit_finish_glass as glass
 
 
 def select_glb_scene(document, scenes):
@@ -64,7 +65,12 @@ def validate_glb(data, *, prefab=False):
         for item in items:
             require("uri" not in item, "glb.external", "Embed all buffer/image data in the GLB.")
     required = document.get("extensionsRequired", [])
-    allowed = FINISH_EXTENSIONS if prefab and has_kit_finishes(document) else {"KHR_texture_transform"}
+    allowed = set(FINISH_EXTENSIONS) if prefab and has_kit_finishes(document) else {"KHR_texture_transform"}
+    materials = document.get("materials")
+    if isinstance(materials, list):
+        for source in materials:
+            if isinstance(source, dict) and glass.candidate(source):
+                allowed.update(source["extensions"].keys() & glass.FIELDS.keys())
     require(isinstance(required, list) and all(isinstance(x, str) and x in allowed for x in required),
             "glb.extension", "Required extension is unavailable in the geometry profile.")
     # Extras carry correlation IDs only. Required engine metadata belongs in the
@@ -126,10 +132,12 @@ def texture_info(data):
 def mesh_info(data):
     reader = Reader(data)
     magic, = reader.take("4s")
-    require(magic in (b"LMSH", b"LMS2", b"LMS3"), "output.format", "Unknown mesh format.")
+    require(magic in (b"LMSH", b"LMS2", b"LMS3", b"LMS4"), "output.format", "Unknown mesh format.")
     skinned = magic == b"LMS2"
     # LMS3 is LMSH plus four wear bytes per vertex after the indices.
     wear = magic == b"LMS3"
+    # LMS4 is LMSH plus a 40-byte material record and an optional 56-byte GLS1 trailer.
+    material = magic == b"LMS4"
     if skinned:
         version, vertices, indices, joints = reader.take("4I")
         require(version == 1 and 1 <= joints <= 256, "output.skin", "Unsupported LMS2 palette.")
@@ -140,7 +148,9 @@ def mesh_info(data):
     finite(sphere)
     require(sphere[3] >= 0 and vertices > 0 and indices > 0 and indices % 3 == 0,
             "output.mesh", "Invalid mesh counts or bounding sphere.")
-    reader.extent(vertices * (40 if skinned else 36 if wear else 32) + indices * 4 + joints * 112)
+    size = vertices * (40 if skinned else 36 if wear else 32) + indices * 4 + joints * 112 + (40 if material else 0)
+    optical = material and len(data) - reader.at == size + 56
+    reader.extent(size + (56 if optical else 0))
     for _ in range(vertices):
         finite(reader.take("8f"))
         if skinned:
@@ -151,6 +161,16 @@ def mesh_info(data):
         require(reader.take("I")[0] < vertices, "output.index", "Mesh index is out of bounds.")
     for _ in range(vertices if wear else 0):
         reader.take("4B")
+    if material:
+        mode, *factors, intensity = reader.take("I9f")
+        require(mode <= 2 and all(0 <= x <= 1 for x in factors) and 0 <= intensity <= 8,
+                "output.material", "Invalid compiled alpha mode, factors or emission intensity.")
+        if optical:
+            tag, transmission, ior, thickness, distance, *rest = reader.take("4s8f5I")
+            require(tag == b"GLS1" and mode == 2 and factors[3] > 0 and 0 < transmission <= 1
+                    and 1 <= ior <= 2.5 and 0 <= thickness <= 2
+                    and (distance == 0 or .001 <= distance <= 1000) and all(0 <= v <= 1 for v in rest[:4]),
+                    "output.glass", "Invalid compiled glass optics.")
     names = set()
     for index in range(joints):
         name, parent = reader.take("Ii")

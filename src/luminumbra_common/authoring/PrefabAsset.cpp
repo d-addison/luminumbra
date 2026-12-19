@@ -215,6 +215,27 @@ void Enumerator(const Json& value, std::initializer_list<int> supported) {
             "Unsupported sampler enumerant");
 }
 
+void Glass(const Json& value) {
+    const auto& glass = value.at("glass");
+    Fields(glass,
+           {"schema",
+            "transmission",
+            "ior",
+            "thickness",
+            "attenuation_distance",
+            "attenuation_color"});
+    Require(glass.at("schema") == "luminumbra.glass.v1" && value.at("alpha_mode") == "BLEND" &&
+                value.at("double_sided") == false && value.at("metallic") == 0 &&
+                value.at("base_color").at(3) > 0,
+            "Invalid glass material");
+    Require(Number(glass.at("transmission"), 0, 1) > 0, "Missing glass transmission");
+    Number(glass.at("ior"), 1, 2.5);
+    Number(glass.at("thickness"), 0, 2);
+    const auto distance = Number(glass.at("attenuation_distance"), 0, 1000);
+    Require(distance == 0 || distance >= .001, "Invalid glass attenuation distance");
+    Vector(glass.at("attenuation_color"), 3, 0, 1);
+}
+
 // The compiled descriptor is closed even for callers loading an independently
 // produced generation. Source UV percentiles are checked during compilation.
 void Finish(const Json& value, const Json& material) {
@@ -287,7 +308,7 @@ Material(const Json& value,
             "textures",
             "normal_scale",
             "occlusion_strength"},
-           {"finish", "emissive_strength"});
+           {"finish", "emissive_strength", "glass"});
     Vector(value.at("base_color"), 4, 0, 1);
     Vector(value.at("emissive"), 3, 0, 1);
     for (const auto key : {"metallic", "roughness", "alpha_cutoff", "occlusion_strength"})
@@ -298,8 +319,10 @@ Material(const Json& value,
     Require(mode == "OPAQUE" || mode == "MASK" || mode == "BLEND", "Unsupported alpha mode");
     if (value.contains("finish"))
         Finish(value.at("finish"), value);
+    if (value.contains("glass"))
+        Glass(value);
     const auto& maps = value.at("textures");
-    Require(maps.is_object() && maps.size() <= 5, "Invalid material texture map");
+    Require(maps.is_object() && maps.size() <= 7, "Invalid material texture map");
     if (value.contains("emissive_strength")) {
         const auto& factor = value.at("emissive");
         Require(Number(value.at("emissive_strength"), 0, 8) == 0 ||
@@ -315,7 +338,9 @@ Material(const Json& value,
     for (const auto& [role, map] : maps.items()) {
         const bool srgb = role == "baseColorTexture" || role == "emissiveTexture";
         Require(srgb || role == "metallicRoughnessTexture" || role == "normalTexture" ||
-                    role == "occlusionTexture",
+                    role == "occlusionTexture" ||
+                    (value.contains("glass") &&
+                     (role == "thicknessTexture" || role == "transmissionTexture")),
                 "Unsupported material texture role");
         Fields(map, {"file", "encoding", "sampler", "coordinates"});
         Require(map.at("encoding") == (srgb ? "srgb" : "linear"), "Invalid texture encoding");

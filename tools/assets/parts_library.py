@@ -360,7 +360,7 @@ def admit(kit, directory, checker, processor, library_args=None):
                 if library is None or Path(f"{output}.textures.json").exists():
                     for key, count in texture_counts(output).items():
                         totals[key] += count
-                if info["format"] != {"static": "LMSH", "skinned": "LMS2"}[profile]:
+                if info["format"] not in {"static": ("LMSH", "LMS3", "LMS4"), "skinned": ("LMS2",)}[profile]:
                     raise ValueError("compiled mesh profile mismatch")
                 for clip in output.parent.glob("*.lanim"):
                     clip_info(clip.read_bytes(), info["joint_ids"])
