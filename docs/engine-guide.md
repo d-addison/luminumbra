@@ -1060,6 +1060,26 @@ Diffusion uses one 32-bit scratch value per cell. Save the cells and host
 configuration, excluding scratch. The game's sparse field projects each
 active window into the same `FieldChannel` kernel.
 
+### Check extraction compatibility {#sdk-extraction-fixtures}
+
+Run `ExtractionCompatibility.*` in `world_open_refusal_test`. The fixtures
+in `test/fixtures/extraction/` were captured with the game implementations
+from `9cf3675ca7` before moving the queue, behavior and grid operations.
+Both populated hosts run the same seed, one avatar, eight creatures and
+six plants. Each tick must run the physics solver exactly once. The fixtures
+pin stage order, boot bytes, authority and subsystem hashes. Each host
+also replays the recording and reopens a save. The loaded and continued
+checkpoints are independent baselines. For instance, the outer host does
+not restore the fresh ecology roster. Authority revisions 18 and 21 cover
+the outer and regional paths respectively. Both paths reject revision 14.
+
+The preset test resolves each shipped and archived preset in both historical
+and new-world modes. It includes omitted settings and canonical bytes for
+the unversioned case and revisions 6 through 9. On a mismatch, inspect the
+reported JSON changes against the intended compatibility decision. Refresh
+only the affected fixture and rerun both hosts. The field fixture also pins
+the canonical projection and `EFS1` record across a page seam.
+
 ## Embed the common engine
 
 The composed in-tree hosts also manage jobs and a game session. These interfaces

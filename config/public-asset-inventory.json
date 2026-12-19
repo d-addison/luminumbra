@@ -1527,6 +1527,34 @@
       "source": "Luminumbra test fixtures"
     },
     {
+      "bytes": 634,
+      "license": "MIT",
+      "path": "test/fixtures/extraction/field.json",
+      "sha256": "17f8745554f7bc20213377585280ed6516c8c8244e9653ceddd49c3b0e8e88d6",
+      "source": "Luminumbra test fixtures"
+    },
+    {
+      "bytes": 4477,
+      "license": "MIT",
+      "path": "test/fixtures/extraction/outer.json",
+      "sha256": "3430ca47fec6a2a8c068880b7749a273ca81dc63000499abe3e4c255ee5f56ac",
+      "source": "Luminumbra test fixtures"
+    },
+    {
+      "bytes": 10649,
+      "license": "MIT",
+      "path": "test/fixtures/extraction/presets.json",
+      "sha256": "93aeaa5355f74f4355776124deae297d0f7d5909073422f1111f6e59e3148e65",
+      "source": "Luminumbra test fixtures"
+    },
+    {
+      "bytes": 4563,
+      "license": "MIT",
+      "path": "test/fixtures/extraction/regional.json",
+      "sha256": "b4393c3690cda109600ed393cc79aa08b1cd88cf6a34d70eb28f06f5d351cdfe",
+      "source": "Luminumbra test fixtures"
+    },
+    {
       "bytes": 960,
       "license": "MIT",
       "path": "test/fixtures/far_volume/FoundationFixture.h",
