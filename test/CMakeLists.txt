@@ -177,9 +177,6 @@ add_executable(asset_processor_round_trip_test
     tools/asset_processor_round_trip_test.cpp
     tools/alpha_cutoff_qualification_test.cpp
     tools/skeletal_asset_round_trip_test.cpp
-    authoring/BodyRootPath_test.cpp
-    rendering/BodyPalette_test.cpp
-    ../src/luminumbra_client/app/BodyKit.cpp
     "${ASSET_PROCESSOR_SOURCE}"
     "${CMAKE_CURRENT_SOURCE_DIR}/../tools/morph_asset_processor.cpp"
 )
@@ -230,21 +227,37 @@ elseif(TARGET meshoptimizer::meshoptimizer)
 endif()
 luminumbra_pin_fp_determinism(asset_processor_round_trip_test)
 
-# This geometry-only compiler/runtime target does not build or start the client.
-add_executable(morph_asset_test
-    tools/morph_asset_test.cpp
+# Import test support shared by the geometry and client staging tests.
+add_library(asset_import_test_support STATIC
     "${ASSET_PROCESSOR_SOURCE}"
     "${CMAKE_CURRENT_SOURCE_DIR}/../tools/morph_asset_processor.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/../src/luminumbra_common/animation/BodyRootPath.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/../src/luminumbra_common/animation/MorphMesh.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/../src/luminumbra_common/animation/RigCompanion.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/../src/luminumbra_common/core/FilesystemPath.cpp")
-target_include_directories(morph_asset_test PRIVATE ../src)
-target_include_directories(morph_asset_test SYSTEM PRIVATE ../vendor/cgltf)
-target_link_libraries(morph_asset_test PRIVATE kit_finish gtest_main nlohmann_json meshoptimizer stb_headers
+target_include_directories(asset_import_test_support PRIVATE ../src)
+target_include_directories(asset_import_test_support SYSTEM PRIVATE ../vendor/cgltf)
+target_link_libraries(asset_import_test_support PRIVATE kit_finish nlohmann_json meshoptimizer stb_headers
     prefab_digest_test_support)
+luminumbra_configure_first_party_target(asset_import_test_support)
+luminumbra_pin_fp_determinism(asset_import_test_support)
+
+add_executable(morph_asset_test tools/morph_asset_test.cpp)
+target_include_directories(morph_asset_test PRIVATE ../src)
+target_link_libraries(morph_asset_test PRIVATE gtest_main nlohmann_json asset_import_test_support)
 luminumbra_configure_first_party_target(morph_asset_test)
 luminumbra_pin_fp_determinism(morph_asset_test)
+
+# Client admission of generated kits without the game, window system or a GPU.
+add_executable(client_body_kit_test
+    authoring/BodyRootPath_test.cpp
+    rendering/BodyPalette_test.cpp
+    ../src/luminumbra_client/app/BodyKit.cpp
+    ../src/luminumbra_common/animation/BodyPalette.cpp)
+target_include_directories(client_body_kit_test PRIVATE ../src)
+target_link_libraries(client_body_kit_test PRIVATE gtest_main nlohmann_json asset_import_test_support)
+luminumbra_configure_first_party_target(client_body_kit_test)
+luminumbra_pin_fp_determinism(client_body_kit_test)
 
 # The palette primitive has no client or world-service dependency.
 add_executable(palette_table_test
@@ -497,6 +510,7 @@ add_executable(common_tests
     physics/BodyCollisionAdmission_test.cpp
     # Body sweeps and supported motion on analytic courses.
     physics/BodySweepCourse_test.cpp
+    physics/BodyContactCourse_test.cpp
     physics/BipedFeelOracle_test.cpp
     physics/HeldObjectCustody_test.cpp
     common/BodyAimTrace_test.cpp
@@ -3139,6 +3153,7 @@ set(LUMINUMBRA_GTEST_TARGETS
     worldgen_layer_snapshot_test
     asset_processor_round_trip_test
     morph_asset_test
+    client_body_kit_test
     game_assets_test
     common_tests
     creature_continuation_test
