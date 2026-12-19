@@ -1,10 +1,56 @@
 {
   "default": "matte_dielectric",
-  "extensions": ["KHR_materials_clearcoat", "KHR_materials_sheen", "KHR_materials_specular"],
   "water_retention": {
     "matte_dielectric": 0.65,
     "painted_worn_metal": 0.08,
     "glass": 0
+  },
+  "legacy_extensions": ["KHR_materials_clearcoat", "KHR_materials_sheen", "KHR_materials_specular"],
+  "layers": {
+    "specular": {
+      "extension": "KHR_materials_specular",
+      "preset": {},
+      "fields": {"specularFactor": [0.25, 1, 1], "specularColorFactor": [1, 1, [1, 1, 1]]}
+    },
+    "ior": {
+      "extension": "KHR_materials_ior",
+      "preset": {},
+      "fields": {"ior": [1.30, 1.80, 1.5]}
+    },
+    "coat": {
+      "extension": "KHR_materials_clearcoat",
+      "fields": {"clearcoatFactor": [0.10, 1, 0], "clearcoatRoughnessFactor": [0.05, 0.45, 0]}
+    },
+    "cornea": {
+      "preset": {"clearcoatFactor": 1, "clearcoatRoughnessFactor": 0.08},
+      "extension": "KHR_materials_clearcoat",
+      "fields": {"clearcoatFactor": [0.70, 1, 0], "clearcoatRoughnessFactor": [0.05, 0.18, 0]}
+    },
+    "film": {
+      "extension": "KHR_materials_iridescence",
+      "preset": {"iridescenceFactor": 0.65},
+      "fields": {
+        "iridescenceFactor": [0.10, 1, 0],
+        "iridescenceIor": [1.2, 1.8, 1.3],
+        "iridescenceThicknessMinimum": [0, 800, 100],
+        "iridescenceThicknessMaximum": [100, 800, 400]
+      }
+    },
+    "sheen": {
+      "extension": "KHR_materials_sheen",
+      "fields": {"sheenColorFactor": [0, 1, [0, 0, 0]], "sheenRoughnessFactor": [0.1, 1, 0]},
+      "peak_min": 0.05
+    },
+    "sheet": {
+      "extension": "KHR_materials_diffuse_transmission",
+      "preset": {"diffuseTransmissionFactor": 0.35},
+      "fields": {"diffuseTransmissionFactor": [0.05, 0.80, 0]}
+    },
+    "brush": {
+      "extension": "KHR_materials_anisotropy",
+      "preset": {"anisotropyStrength": 0.65},
+      "fields": {"anisotropyStrength": [0.10, 1, 0], "anisotropyRotation": [-6.283186, 6.283186, 0]}
+    }
   },
   "classes": {
     "matte_dielectric": {
@@ -27,6 +73,54 @@
     },
     "glass": {
       "forbid": []
+    },
+    "glossy_dielectric": {
+      "layers": ["specular", "ior"],
+      "metallic_max": 0,
+      "roughness_median_min": 0.08, "roughness_median_max": 0.64, "roughness_p5_min": 0.05,
+      "luminance_min": 0.005, "luminance_max": 0.92
+    },
+    "clearcoat": {
+      "layers": ["specular", "ior", "coat"],
+      "metallic_max": 1,
+      "roughness_median_min": 0.10, "roughness_median_max": 1, "roughness_p5_min": 0.05,
+      "luminance_min": 0.005, "luminance_max": 0.95
+    },
+    "eye": {
+      "layers": ["specular", "ior", "cornea"],
+      "metallic_max": 0,
+      "roughness_median_min": 0.05, "roughness_median_max": 0.85, "roughness_p5_min": 0,
+      "luminance_min": 0, "luminance_max": 0.95
+    },
+    "pearlescent": {
+      "layers": ["specular", "ior", "film"],
+      "metallic_max": 0,
+      "roughness_median_min": 0.10, "roughness_median_max": 0.55, "roughness_p5_min": 0,
+      "luminance_min": 0.02, "luminance_max": 0.95
+    },
+    "sheen": {
+      "layers": ["specular", "ior", "sheen"],
+      "metallic_max": 0,
+      "roughness_median_min": 0.40, "roughness_median_max": 1, "roughness_p5_min": 0.25,
+      "luminance_min": 0.005, "luminance_max": 0.90
+    },
+    "thin_translucent": {
+      "layers": ["specular", "ior", "sheet"],
+      "metallic_max": 0,
+      "roughness_median_min": 0.20, "roughness_median_max": 0.95, "roughness_p5_min": 0.10,
+      "luminance_min": 0.005, "luminance_max": 0.90
+    },
+    "polished_metal": {
+      "layers": [],
+      "metallic_min": 1, "metallic_max": 1,
+      "roughness_median_min": 0.05, "roughness_median_max": 0.35, "roughness_p5_min": 0.05,
+      "luminance_min": 0.35
+    },
+    "brushed_metal": {
+      "layers": ["brush"],
+      "metallic_min": 1, "metallic_max": 1,
+      "roughness_median_min": 0.15, "roughness_median_max": 0.65, "roughness_p5_min": 0.10,
+      "luminance_min": 0.35
     }
   }
 }

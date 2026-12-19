@@ -29,6 +29,7 @@ __declspec(dllexport) extern const int AmdPowerXpressRequestHighPerformance = 1;
 #include "app/GraphicsStartup.h"
 #include "app/HangWatchdog.h"
 #include "app/InputCallbacks.h"
+#include "app/KitBrowserPanel.h"
 #include "app/MenuScreens.h"
 #include "app/ProcgenPalettes.h"
 #include "app/QualificationBake.h"
@@ -4151,6 +4152,9 @@ int main(int argc, char* argv[]) {
     };
     AuthoringTools authoring(root_dir, g_systemConfig);
     AuthoringPreview authoringPreview;
+    // Kit parts have no game item join yet, so the browser previews without placement.
+    KitBrowserPanel kitBrowser(root_dir, {});
+    widgetServices["assets.kits"] = kitBrowser.Widget(worldAvailable);
     widgetServices["assets.models"] = {{}, [&](Developer::DeveloperFrameAdapter&) {
                                            authoring.Models();
                                        }};
@@ -5892,6 +5896,17 @@ int main(int argc, char* argv[]) {
         GameState currentState = entry_activated_this_frame ? GameState::WORLD_LOADING
                                                             : gameStateManager.GetCurrentState();
 
+        try {
+            kitBrowser.BeginFrame(renderPipeline,
+                                  currentState == GameState::IN_GAME && DeveloperUiAllowed(g_app) &&
+                                      developerConsole.Widgets().Visible("assets.kits"),
+                                  currentState == GameState::IN_GAME && g_app.capture.scene_active);
+        } catch (const std::exception& error) {
+            LUMINUMBRA_CORE_ERROR("Kit preview refused: {}", error.what());
+            exit_code = 2;
+            break;
+        }
+
         // Frame audio — 3D listener, player footsteps, and the living-world
         // rain/creature-call region (app/FrameAudio.cpp).
         UpdateFrameAudio(g_app,
@@ -7344,6 +7359,13 @@ int main(int argc, char* argv[]) {
                          .benchmark = !g_app.capture.render_benchmark_path.empty(),
                          .headless = hidden_window || g_windowState.mode == WindowMode::Headless,
                          .test_harness = sky_test_harness});
+                    try {
+                        kitBrowser.Submit(renderPipeline, *g_camera);
+                    } catch (const std::exception& error) {
+                        LUMINUMBRA_CORE_ERROR("Kit preview failed: {}", error.what());
+                        exit_code = 2;
+                        break;
+                    }
                     const auto scene_budget_begin = begin_budget_frame();
                     renderPipeline.set_diagnostic_capture_armed(
                         !g_rb_active ||
