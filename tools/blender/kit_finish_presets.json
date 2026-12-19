@@ -1,0 +1,454 @@
+{
+  "classes": {
+    "brushed_metal": {
+      "ball": {
+        "base_color": [0.7, 0.68, 0.66],
+        "metallic": 1.0,
+        "roughness": 0.42
+      },
+      "cloth": {
+        "base_a": [0.7, 0.68, 0.66],
+        "base_b": [0.6, 0.58, 0.56],
+        "metallic_hi": 1.0,
+        "metallic_lo": 1.0,
+        "roughness_hi": 0.5,
+        "roughness_lo": 0.36
+      },
+      "limits": {
+        "layers": ["brush"],
+        "luminance_min": 0.35,
+        "metallic_max": 1,
+        "metallic_min": 1,
+        "roughness_median_max": 0.65,
+        "roughness_median_min": 0.15,
+        "roughness_p5_min": 0.1
+      },
+      "material_property": {
+        "luminumbra_material_class": "brushed_metal"
+      },
+      "node_group": "LUM_Finish_brushed_metal",
+      "principled": {
+        "Base Color": [0.7, 0.68, 0.66, 1.0],
+        "Coat Roughness": 0.03,
+        "Coat Weight": 0.0,
+        "IOR": 1.5,
+        "Metallic": 1.0,
+        "Roughness": 0.42,
+        "Sheen Roughness": 0.5,
+        "Sheen Weight": 0.0,
+        "Specular IOR Level": 0.5,
+        "Subsurface Weight": 0.0,
+        "Transmission Weight": 0.0
+      }
+    },
+    "clearcoat": {
+      "ball": {
+        "base_color": [0.1, 0.16, 0.34],
+        "metallic": 0.0,
+        "roughness": 0.45
+      },
+      "cloth": {
+        "base_a": [0.12, 0.18, 0.36],
+        "base_b": [0.3, 0.1, 0.1],
+        "metallic_hi": 0.0,
+        "metallic_lo": 0.0,
+        "roughness_hi": 0.55,
+        "roughness_lo": 0.4
+      },
+      "limits": {
+        "layers": ["specular", "ior", "coat"],
+        "luminance_max": 0.95,
+        "luminance_min": 0.005,
+        "metallic_max": 1,
+        "roughness_median_max": 1,
+        "roughness_median_min": 0.1,
+        "roughness_p5_min": 0.05
+      },
+      "material_property": {
+        "luminumbra_material_class": "clearcoat"
+      },
+      "node_group": "LUM_Finish_clearcoat",
+      "principled": {
+        "Base Color": [0.1, 0.16, 0.34, 1.0],
+        "Coat Roughness": 0.08,
+        "Coat Weight": 1.0,
+        "IOR": 1.5,
+        "Metallic": 0.0,
+        "Roughness": 0.45,
+        "Sheen Roughness": 0.5,
+        "Sheen Weight": 0.0,
+        "Specular IOR Level": 0.5,
+        "Subsurface Weight": 0.0,
+        "Transmission Weight": 0.0
+      }
+    },
+    "eye": {
+      "ball": {
+        "base_color": [0.8, 0.78, 0.74],
+        "metallic": 0.0,
+        "roughness": 0.1
+      },
+      "cloth": {
+        "base_a": [0.8, 0.78, 0.74],
+        "base_b": [0.2, 0.34, 0.5],
+        "metallic_hi": 0.0,
+        "metallic_lo": 0.0,
+        "roughness_hi": 0.14,
+        "roughness_lo": 0.08
+      },
+      "limits": {
+        "layers": ["specular", "ior", "cornea"],
+        "luminance_max": 0.95,
+        "luminance_min": 0,
+        "metallic_max": 0,
+        "roughness_median_max": 0.85,
+        "roughness_median_min": 0.05,
+        "roughness_p5_min": 0
+      },
+      "material_property": {
+        "luminumbra_material_class": "eye"
+      },
+      "node_group": "LUM_Finish_eye",
+      "principled": {
+        "Base Color": [0.8, 0.78, 0.74, 1.0],
+        "Coat Roughness": 0.03,
+        "Coat Weight": 1.0,
+        "IOR": 1.5,
+        "Metallic": 0.0,
+        "Roughness": 0.1,
+        "Sheen Roughness": 0.5,
+        "Sheen Weight": 0.0,
+        "Specular IOR Level": 0.6,
+        "Subsurface Weight": 0.0,
+        "Transmission Weight": 0.0
+      }
+    },
+    "glass": {
+      "ball": {
+        "base_color": [0.9, 0.95, 1.0],
+        "metallic": 0.0,
+        "roughness": 0.05
+      },
+      "capture": "pending",
+      "cloth": {
+        "base_a": [0.9, 0.95, 1.0],
+        "base_b": [0.8, 0.9, 0.95],
+        "metallic_hi": 0.0,
+        "metallic_lo": 0.0,
+        "roughness_hi": 0.08,
+        "roughness_lo": 0.03
+      },
+      "limits": {
+        "forbid": []
+      },
+      "material_property": {
+        "luminumbra_material_class": "glass"
+      },
+      "node_group": "LUM_Finish_glass",
+      "pending_reason": "refractive glass is not rendered by the static profile",
+      "principled": {
+        "Base Color": [0.9, 0.95, 1.0, 1.0],
+        "Coat Roughness": 0.03,
+        "Coat Weight": 0.0,
+        "IOR": 1.45,
+        "Metallic": 0.0,
+        "Roughness": 0.05,
+        "Sheen Roughness": 0.5,
+        "Sheen Weight": 0.0,
+        "Specular IOR Level": 0.5,
+        "Subsurface Weight": 0.0,
+        "Transmission Weight": 1.0
+      }
+    },
+    "glossy_dielectric": {
+      "ball": {
+        "base_color": [0.3, 0.12, 0.1],
+        "metallic": 0.0,
+        "roughness": 0.35
+      },
+      "cloth": {
+        "base_a": [0.32, 0.14, 0.12],
+        "base_b": [0.14, 0.18, 0.3],
+        "metallic_hi": 0.0,
+        "metallic_lo": 0.0,
+        "roughness_hi": 0.45,
+        "roughness_lo": 0.3
+      },
+      "limits": {
+        "layers": ["specular", "ior"],
+        "luminance_max": 0.92,
+        "luminance_min": 0.005,
+        "metallic_max": 0,
+        "roughness_median_max": 0.64,
+        "roughness_median_min": 0.08,
+        "roughness_p5_min": 0.05
+      },
+      "material_property": {
+        "luminumbra_material_class": "glossy_dielectric"
+      },
+      "node_group": "LUM_Finish_glossy_dielectric",
+      "principled": {
+        "Base Color": [0.3, 0.12, 0.1, 1.0],
+        "Coat Roughness": 0.03,
+        "Coat Weight": 0.0,
+        "IOR": 1.5,
+        "Metallic": 0.0,
+        "Roughness": 0.35,
+        "Sheen Roughness": 0.5,
+        "Sheen Weight": 0.0,
+        "Specular IOR Level": 0.5,
+        "Subsurface Weight": 0.0,
+        "Transmission Weight": 0.0
+      }
+    },
+    "matte_dielectric": {
+      "ball": {
+        "base_color": [0.33, 0.3, 0.27],
+        "metallic": 0.0,
+        "roughness": 0.8
+      },
+      "cloth": {
+        "base_a": [0.42, 0.34, 0.24],
+        "base_b": [0.22, 0.26, 0.3],
+        "metallic_hi": 0.0,
+        "metallic_lo": 0.0,
+        "roughness_hi": 0.9,
+        "roughness_lo": 0.7
+      },
+      "limits": {
+        "forbid": ["KHR_materials_clearcoat", "KHR_materials_sheen"],
+        "luminance_max": 0.8,
+        "luminance_min": 0.03,
+        "metallic_max": 0,
+        "metallic_texture_p99_max": 0.05,
+        "roughness_median_min": 0.65,
+        "roughness_p5_min": 0.5,
+        "specular_max": 0.5
+      },
+      "material_property": {
+        "luminumbra_material_class": "matte_dielectric"
+      },
+      "node_group": "LUM_Finish_matte_dielectric",
+      "principled": {
+        "Base Color": [0.33, 0.3, 0.27, 1.0],
+        "Coat Roughness": 0.03,
+        "Coat Weight": 0.0,
+        "IOR": 1.5,
+        "Metallic": 0.0,
+        "Roughness": 0.8,
+        "Sheen Roughness": 0.5,
+        "Sheen Weight": 0.0,
+        "Specular IOR Level": 0.4,
+        "Subsurface Weight": 0.0,
+        "Transmission Weight": 0.0
+      }
+    },
+    "painted_worn_metal": {
+      "ball": {
+        "base_color": [0.62, 0.6, 0.58],
+        "metallic": 1.0,
+        "roughness": 0.55
+      },
+      "cloth": {
+        "base_a": [0.55, 0.2, 0.16],
+        "base_b": [0.66, 0.64, 0.62],
+        "metallic_hi": 1.0,
+        "metallic_lo": 0.0,
+        "roughness_hi": 0.7,
+        "roughness_lo": 0.52
+      },
+      "limits": {
+        "forbid": ["KHR_materials_clearcoat"],
+        "luminance_min": 0.35,
+        "luminance_when_metallic_above": 0.5,
+        "metallic_max": 1,
+        "roughness_median_min": 0.45,
+        "roughness_p5_min": 0.3
+      },
+      "material_property": {
+        "luminumbra_material_class": "painted_worn_metal"
+      },
+      "node_group": "LUM_Finish_painted_worn_metal",
+      "principled": {
+        "Base Color": [0.62, 0.6, 0.58, 1.0],
+        "Coat Roughness": 0.03,
+        "Coat Weight": 0.0,
+        "IOR": 1.5,
+        "Metallic": 1.0,
+        "Roughness": 0.55,
+        "Sheen Roughness": 0.5,
+        "Sheen Weight": 0.0,
+        "Specular IOR Level": 0.5,
+        "Subsurface Weight": 0.0,
+        "Transmission Weight": 0.0
+      }
+    },
+    "pearlescent": {
+      "ball": {
+        "base_color": [0.7, 0.68, 0.72],
+        "metallic": 0.0,
+        "roughness": 0.3
+      },
+      "cloth": {
+        "base_a": [0.72, 0.7, 0.74],
+        "base_b": [0.56, 0.6, 0.7],
+        "metallic_hi": 0.0,
+        "metallic_lo": 0.0,
+        "roughness_hi": 0.4,
+        "roughness_lo": 0.25
+      },
+      "limits": {
+        "layers": ["specular", "ior", "film"],
+        "luminance_max": 0.95,
+        "luminance_min": 0.02,
+        "metallic_max": 0,
+        "roughness_median_max": 0.55,
+        "roughness_median_min": 0.1,
+        "roughness_p5_min": 0
+      },
+      "material_property": {
+        "luminumbra_material_class": "pearlescent"
+      },
+      "node_group": "LUM_Finish_pearlescent",
+      "principled": {
+        "Base Color": [0.7, 0.68, 0.72, 1.0],
+        "Coat Roughness": 0.15,
+        "Coat Weight": 0.6,
+        "IOR": 1.5,
+        "Metallic": 0.0,
+        "Roughness": 0.3,
+        "Sheen Roughness": 0.5,
+        "Sheen Weight": 0.0,
+        "Specular IOR Level": 0.6,
+        "Subsurface Weight": 0.0,
+        "Transmission Weight": 0.0
+      }
+    },
+    "polished_metal": {
+      "ball": {
+        "base_color": [0.8, 0.78, 0.74],
+        "metallic": 1.0,
+        "roughness": 0.18
+      },
+      "cloth": {
+        "base_a": [0.8, 0.78, 0.74],
+        "base_b": [0.72, 0.7, 0.68],
+        "metallic_hi": 1.0,
+        "metallic_lo": 1.0,
+        "roughness_hi": 0.25,
+        "roughness_lo": 0.12
+      },
+      "limits": {
+        "layers": [],
+        "luminance_min": 0.35,
+        "metallic_max": 1,
+        "metallic_min": 1,
+        "roughness_median_max": 0.35,
+        "roughness_median_min": 0.05,
+        "roughness_p5_min": 0.05
+      },
+      "material_property": {
+        "luminumbra_material_class": "polished_metal"
+      },
+      "node_group": "LUM_Finish_polished_metal",
+      "principled": {
+        "Base Color": [0.8, 0.78, 0.74, 1.0],
+        "Coat Roughness": 0.03,
+        "Coat Weight": 0.0,
+        "IOR": 1.5,
+        "Metallic": 1.0,
+        "Roughness": 0.18,
+        "Sheen Roughness": 0.5,
+        "Sheen Weight": 0.0,
+        "Specular IOR Level": 0.5,
+        "Subsurface Weight": 0.0,
+        "Transmission Weight": 0.0
+      }
+    },
+    "sheen": {
+      "ball": {
+        "base_color": [0.3, 0.1, 0.22],
+        "metallic": 0.0,
+        "roughness": 0.85
+      },
+      "cloth": {
+        "base_a": [0.32, 0.12, 0.24],
+        "base_b": [0.18, 0.08, 0.14],
+        "metallic_hi": 0.0,
+        "metallic_lo": 0.0,
+        "roughness_hi": 0.95,
+        "roughness_lo": 0.8
+      },
+      "limits": {
+        "layers": ["specular", "ior", "sheen"],
+        "luminance_max": 0.9,
+        "luminance_min": 0.005,
+        "metallic_max": 0,
+        "roughness_median_max": 1,
+        "roughness_median_min": 0.4,
+        "roughness_p5_min": 0.25
+      },
+      "material_property": {
+        "luminumbra_material_class": "sheen"
+      },
+      "node_group": "LUM_Finish_sheen",
+      "principled": {
+        "Base Color": [0.3, 0.1, 0.22, 1.0],
+        "Coat Roughness": 0.03,
+        "Coat Weight": 0.0,
+        "IOR": 1.5,
+        "Metallic": 0.0,
+        "Roughness": 0.85,
+        "Sheen Roughness": 0.5,
+        "Sheen Weight": 0.8,
+        "Specular IOR Level": 0.3,
+        "Subsurface Weight": 0.0,
+        "Transmission Weight": 0.0
+      }
+    },
+    "thin_translucent": {
+      "ball": {
+        "base_color": [0.55, 0.5, 0.3],
+        "metallic": 0.0,
+        "roughness": 0.6
+      },
+      "cloth": {
+        "base_a": [0.56, 0.52, 0.32],
+        "base_b": [0.4, 0.46, 0.28],
+        "metallic_hi": 0.0,
+        "metallic_lo": 0.0,
+        "roughness_hi": 0.7,
+        "roughness_lo": 0.55
+      },
+      "limits": {
+        "layers": ["specular", "ior", "sheet"],
+        "luminance_max": 0.9,
+        "luminance_min": 0.005,
+        "metallic_max": 0,
+        "roughness_median_max": 0.95,
+        "roughness_median_min": 0.2,
+        "roughness_p5_min": 0.1
+      },
+      "material_property": {
+        "luminumbra_material_class": "thin_translucent"
+      },
+      "node_group": "LUM_Finish_thin_translucent",
+      "principled": {
+        "Base Color": [0.55, 0.5, 0.3, 1.0],
+        "Coat Roughness": 0.03,
+        "Coat Weight": 0.0,
+        "IOR": 1.5,
+        "Metallic": 0.0,
+        "Roughness": 0.6,
+        "Sheen Roughness": 0.5,
+        "Sheen Weight": 0.0,
+        "Specular IOR Level": 0.4,
+        "Subsurface Weight": 0.3,
+        "Transmission Weight": 0.0
+      }
+    }
+  },
+  "default": "matte_dielectric",
+  "extensions": ["KHR_materials_clearcoat", "KHR_materials_sheen", "KHR_materials_specular"],
+  "schema": "luminumbra.kit_finish_presets.v1"
+}
