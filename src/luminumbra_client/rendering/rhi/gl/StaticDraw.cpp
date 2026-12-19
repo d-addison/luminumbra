@@ -616,6 +616,9 @@ bool Gl::draw_static(const StaticBatch& batch) {
     set_uniform(program, "u_view", glm::make_mat4(view.view().data()));
     set_uniform(program, "u_projection", glm::make_mat4(view.projection().data()));
     set_uniform(program, "u_normalView", glm::mat3(glm::make_mat4(view.view().data())));
+    const auto specular_aa = batch.caller ? batch.caller->specular_aa : SpecularAntialiasing{};
+    set_uniform(program, "u_specularAaVariance", specular_aa.variance);
+    set_uniform(program, "u_specularAaThreshold", specular_aa.threshold);
     for (size_t i = 0; i < sampler_names.size(); ++i)
         set_uniform(program, sampler_names[i], static_cast<int>(i));
 

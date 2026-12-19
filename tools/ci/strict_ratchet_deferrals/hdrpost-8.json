@@ -1,0 +1,1 @@
+{"schema": 1, "selection": "25861dce667c3da25694491169332d1c77e21cad5d2857776efc3ca17c37f99c", "reason": "The specular antialiasing settings change the graphics presets, runtime config and G-buffer pass headers, which select 310 compiler-unit pairs; the changed sources are covered by the per-file ratchet and clang-tidy jobs."}

@@ -121,6 +121,8 @@ auto GraphicsValueMembers(const GraphicsValues& values) {
                     values.shadow_resolution,
                     values.volumetric_quality,
                     values.bloom_quality,
+                    values.specular_aa_variance,
+                    values.specular_aa_threshold,
                     values.grass_candidates_per_column,
                     values.grass_instance_cap,
                     values.shadow_cascades,
@@ -200,6 +202,14 @@ bool ApplyGraphicsOverrides(const GraphicsOverrides& overrides,
             }
             if (key == "bloom_quality" && (*number == 0.0 || *number == 1.0 || *number == 2.0)) {
                 values.bloom_quality = static_cast<int>(*number);
+                continue;
+            }
+            if (key == "specular_aa_variance" && *number >= 0.0 && *number <= 1.0) {
+                values.specular_aa_variance = *number;
+                continue;
+            }
+            if (key == "specular_aa_threshold" && *number >= 0.0 && *number <= 1.0) {
+                values.specular_aa_threshold = *number;
                 continue;
             }
             if (key == "volumetric_quality" && (*number == 0.0 || *number == 1.0)) {

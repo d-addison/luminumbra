@@ -49,6 +49,10 @@ struct GraphicsValues {
     int shadow_resolution = 2048;
     int volumetric_quality = 1;
     int bloom_quality = 0; // Off, three levels, five levels.
+    // Specular antialiasing: screen-space normal variance and the cap on added
+    // variance, which also bounds glossy widening. Filament's defaults, every tier.
+    double specular_aa_variance = 0.15;
+    double specular_aa_threshold = 0.2;
     int grass_candidates_per_column = 8192;
     int grass_instance_cap = 262144;
     int shadow_cascades = 4;
