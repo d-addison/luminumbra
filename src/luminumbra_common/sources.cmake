@@ -26,6 +26,7 @@ set(COMMON_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/fields/FoliageFieldPages.cpp
 
     # Physical materials (one ID per surface)
+    ${CMAKE_CURRENT_LIST_DIR}/materials/DecalStamps.cpp
     ${CMAKE_CURRENT_LIST_DIR}/materials/PhysicalMaterial.cpp
 
     # Animation
