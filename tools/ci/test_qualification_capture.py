@@ -192,7 +192,7 @@ class CaptureContract(unittest.TestCase):
         return [{**self.asan_binding(), "shard": shard,
                  "producers": dict.fromkeys(capture.LANES["asan"][2], "success"),
                  "binary_sha256": "2" * 64, "junit_sha256": HASH,
-                 **({"ambient": RECEIPT} if shard == 2 else {})} for shard in (1, 2, 3)]
+                 **({"ambient": RECEIPT} if shard == 2 else {})} for shard in capture.capture_shard_ids("asan")]
 
     def test_asan_combines_all_producers_and_uses_receipt_producers_binary(self):
         records = self.asan_records()
@@ -203,25 +203,25 @@ class CaptureContract(unittest.TestCase):
                              ("workflow_sha", OTHER), ("fixture_hash", "0" * 64),
                              ("source_dirty", True), ("job_name", "other"),
                              ("binary_sha256", ""), ("junit_sha256", "")):
-            changed = [records[0], {**records[1], field: value}, records[2]]
+            changed = [records[0], {**records[1], field: value}, *records[2:]]
             with self.subTest(field=field), self.assertRaises(ValueError):
                 capture.asan_producers(self.asan_binding(), changed)
         for state in ("failure", "skipped", "cancelled", ""):
-            changed = [records[0], {**records[1], "producers": {**records[1]["producers"], "tests": state}}, records[2]]
+            changed = [records[0], {**records[1], "producers": {**records[1]["producers"], "tests": state}}, *records[2:]]
             with self.subTest(state=state), self.assertRaises(ValueError):
                 capture.asan_producers(self.asan_binding(), changed)
         for changed in ([], records[:2], records + [records[0]], records[::-1],
-                        [records[0], records[0], records[2]],
-                        [records[0], records[1], {**records[2], "shard": 4}],
-                        [records[0], records[1], {}],
+                        [records[0], records[0], *records[2:]],
+                        [*records[:-1], {**records[-1], "shard": len(records) + 1}],
+                        [*records[:-1], {}],
                         [{**records[0], "shard": True}, *records[1:]],
                         [{**records[0], "ambient": RECEIPT}, *records[1:]],
-                        [records[0], {key: value for key, value in records[1].items() if key != "ambient"}, records[2]]):
+                        [records[0], {key: value for key, value in records[1].items() if key != "ambient"}, *records[2:]]):
             with self.subTest(changed=changed), self.assertRaises(ValueError):
                 capture.asan_producers(self.asan_binding(), changed)
 
     def test_asan_producers_reject_different_binaries_in_every_shard_or_attempt(self):
-        for shard in (1, 2, 3):
+        for shard in capture.capture_shard_ids("asan"):
             for attempt in (1, 2):
                 records = self.asan_records()
                 records[shard - 1].update(binary_sha256="3" * 64, run_attempt=attempt)
@@ -248,7 +248,7 @@ class CaptureContract(unittest.TestCase):
         self.assertIn("ambient", capture.read_json(args.output))
         self.assertEqual(capture.read_json(args.output)["ambient"], RECEIPT)
         previous = args.output.read_bytes()
-        for shard in (0, 4, True, "3", None):
+        for shard in (0, len(capture.capture_shard_ids("asan")) + 1, True, "3", None):
             args.shard = shard
             with self.subTest(shard=shard), self.assertRaisesRegex(ValueError, "invalid ASan shard"), \
                     patch.object(capture, "source_identity") as source:
@@ -260,7 +260,10 @@ class CaptureContract(unittest.TestCase):
         binary = self.root / "common_tests"
         binary.write_bytes(b"binary digest fixture")
         producers = dict.fromkeys(capture.LANES[lane][2], "success")
-        for shard in capture.capture_shard_ids(lane):
+        shard_ids = list(capture.capture_shard_ids(lane))
+        # Unlisted trailing shards repeat the last attempt so fixtures fit every lane's count.
+        shard_attempts = (*shard_attempts, *[shard_attempts[-1]] * (len(shard_ids) - len(shard_attempts)))
+        for shard in shard_ids:
             source = self.root / f"shard-{shard}"
             source.mkdir()
             junit = self.junit(producers=1 if shard == 2 else 0)
@@ -343,18 +346,18 @@ class CaptureContract(unittest.TestCase):
                 capture.verify_producer(doc)
 
     def test_asan_aggregate_only_rerun_accepts_original_successful_producers(self):
-        args, _, _ = self.write_asan_capture((1, 1, 1))
+        args, _, _ = self.write_asan_capture((1, 1, 1, 1, 1))
         document = capture.read_json(args.output)
         self.assertEqual(document["status"], "complete")
         self.assertEqual(document["run_attempt"], 2)
-        self.assertEqual([record["run_attempt"] for record in document["asan_shards"]], [1, 1, 1])
+        self.assertEqual([record["run_attempt"] for record in document["asan_shards"]], [1, 1, 1, 1, 1])
 
     def test_asan_single_shard_rerun_preserves_each_producers_actual_attempt(self):
-        args, _, _ = self.write_asan_capture((1, 2, 1))
+        args, _, _ = self.write_asan_capture((1, 2, 1, 1, 1))
         document = capture.read_json(args.output)
         self.assertEqual(document["status"], "complete")
         self.assertEqual(document["run_attempt"], 2)
-        self.assertEqual([record["run_attempt"] for record in document["asan_shards"]], [1, 2, 1])
+        self.assertEqual([record["run_attempt"] for record in document["asan_shards"]], [1, 2, 1, 1, 1])
 
     def test_asan_manifest_writer_refuses_different_shard_binaries(self):
         args, _, _ = self.write_asan_capture((1, 2, 1))
@@ -405,7 +408,7 @@ class CaptureContract(unittest.TestCase):
         self.assertEqual(document["producers"], producers)
         self.assertEqual(document["binary_sha256"], capture.digest(binary))
         self.assertEqual(document["files"], {"ctest.junit.xml": capture.digest(args.junit)})
-        self.assertEqual(len(document["asan_shards"]), 3)
+        self.assertEqual(len(document["asan_shards"]), 5)
         for state in ("failure", "skipped", "cancelled", ""):
             args.output.unlink()
             with patch.object(capture, "source_identity", return_value=self.asan_binding()), \

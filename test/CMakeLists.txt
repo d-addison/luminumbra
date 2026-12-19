@@ -4840,6 +4840,9 @@ set_tests_properties(PythonFloorContract PROPERTIES TIMEOUT 120)
 add_test(NAME StaticPreviewRuntimeClosureContract COMMAND "${Python3_EXECUTABLE}" -I -B
     ${CMAKE_SOURCE_DIR}/test/static_preview/test_runtime_closure.py)
 set_tests_properties(StaticPreviewRuntimeClosureContract PROPERTIES TIMEOUT 30)
+add_test(NAME StaticPreviewShaderInstallClosure COMMAND "${Python3_EXECUTABLE}" -I -B
+    ${CMAKE_SOURCE_DIR}/test/static_preview/test_shader_install_closure.py)
+set_tests_properties(StaticPreviewShaderInstallClosure PROPERTIES LABELS "rendering;tools" TIMEOUT 30)
 add_test(NAME RegionAuthorityWiringContract COMMAND "${Python3_EXECUTABLE}" -I -B
     ${CMAKE_SOURCE_DIR}/test/tools/test_region_authority_wiring.py)
 set_tests_properties(RegionAuthorityWiringContract PROPERTIES TIMEOUT 30)
@@ -4953,6 +4956,10 @@ add_test(NAME ShaderScenesPython COMMAND "${Python3_EXECUTABLE}" -I -B
     "${CMAKE_SOURCE_DIR}/tools/gates/test_shader_scenes.py")
 add_test(NAME TemporalAssemblyPython COMMAND "${Python3_EXECUTABLE}" -I -B
     "${CMAKE_SOURCE_DIR}/tools/gates/test_temporal_assembly.py")
+add_test(NAME ShaderBallBandCheckPython COMMAND "${Python3_EXECUTABLE}" -I -B
+    "${CMAKE_SOURCE_DIR}/tools/shaderball/test_band_check.py")
+add_test(NAME KitFinishPresetsPython COMMAND "${Python3_EXECUTABLE}" -I -B
+    "${CMAKE_SOURCE_DIR}/tools/blender/test_kit_finish_presets.py")
 
 # Ordinary test lanes need no downloaded game art. Generate valid synthetic
 # meshes/materials and their manifest solely for the isolated runner roots.
