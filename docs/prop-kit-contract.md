@@ -165,6 +165,51 @@ All profiles require the exact `TEXCOORD_n` named by `baseColorTexture.texCoord`
 defaulting to `TEXCOORD_0` even without a base colour texture. Bake static poses
 and remove all animation clips from static parts. Skinned parts can carry clips.
 
+### Compressed kit geometry {#prop-kit-meshopt}
+
+The `kit` and `morph` profiles accept `EXT_meshopt_compression` and
+`KHR_mesh_quantization`. Declare both in `extensionsUsed` when using both.
+Quantization must also appear in `extensionsRequired`. Put all stored bytes
+in GLB buffer 0. A second, URI-free buffer can describe the decoded space
+only when compression is required. Only compressed views may reference it.
+An embedded fallback in buffer 0 is also allowed. The compressed stream
+always wins and a decode error refuses the part.
+
+Use `ATTRIBUTES` for vertex streams and `INDICES` or `TRIANGLES` for 16-bit
+or 32-bit indices. Omit `filter` or use `NONE`. The stream must fit buffer 0
+and decode to exactly `count * byteStride` bytes. Keep the expanded GLB,
+including the stored data, unpacked views and float copies, within 512 MiB
+and respect the existing 256 MiB morph limit. Use dense, four-byte-aligned
+vertex records. Positions and UVs admit signed and unsigned bytes and shorts,
+normalized or raw. Normals and tangents require normalized signed integers
+or floats. Morph deltas stay dense float VEC3s.
+
+The release encoder rounds to the nearest 16-bit normalized integer, with
+ties away from zero and zero-filled padding. These are maximum absolute
+errors per component against the source float32 accessor after decoding to
+float32, before node transforms and normal renormalization.
+
+| Attribute | Encoding | Maximum error |
+| --- | --- | --- |
+| POSITION | UNORM16 in [0, 1], otherwise SNORM16 in [-1, 1] | 0.0000077 m unsigned, 0.0000153 m signed in mesh space |
+| NORMAL | SNORM16 in [-1, 1] | 0.0000153 |
+| TANGENT including handedness | SNORM16 in [-1, 1] | 0.0000153 |
+| TEXCOORD_n | UNORM16 in [0, 1], otherwise SNORM16 in [-1, 1] | 0.0000077 unsigned, 0.0000153 signed |
+| Triangle indices, skin data, morph deltas and other attributes | Lossless | 0 |
+
+A component outside the listed domains keeps that entire accessor in
+float32 with zero error. This preserves tiled UVs and avoids changing node
+transforms, sockets or inverse binds. The index sequence codec preserves
+corner order. Images and material declarations stay with the part.
+
+Set `LUMINUMBRA_ASSET_PROCESSOR` to the built `asset_processor` executable or
+put it on PATH when running `tools/blender/validate_glb.py --profile kit`
+or `--profile morph` on an encoded file. The validator calls the same native
+decoder as `asset_processor part.glb part.lmesh --kit`. Both run the normal
+geometry and material checks on decoded data, including texture coverage
+with decoded UVs. Ordinary validation stays standalone. See the
+[release procedure](@ref parts-meshopt) for packing and pins.
+
 ### Surface finishes {#prop-kit-finish}
 
 Declare each surface class in the part's GLB at
@@ -265,8 +310,9 @@ median averages the middle two samples. Keep coverage within 67,108,864 texel
 visits per material, including repeated triangles and colour checks.
 
 Only the kit and morph admission profiles allow the listed material
-extensions. Other extensions, including `KHR_materials_transmission` and
-`KHR_materials_emissive_strength`, remain outside these profiles. Keep
+extensions. Other material extensions, including
+`KHR_materials_transmission` and `KHR_materials_emissive_strength`, remain
+outside these profiles. Keep
 `tools/blender/kit_finish.py` and `tools/blender/kit_finish.json` beside
 the validator for kit checks. The processor embeds the same JSON limits
 at build time.

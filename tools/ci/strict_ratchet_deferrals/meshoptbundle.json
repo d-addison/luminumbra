@@ -1,0 +1,1 @@
+{"schema": 1, "full_tree_inputs": "aea600a5374848c4daf2d669af90bf952a71bd08592e1783772156b92ea5a02f", "reason": "The meshopt bundle change edits tools/CMakeLists.txt and test/CMakeLists.txt, which select all 1066 compiler-unit pairs. The changed kit codec and asset processor sources are covered by the per-file ratchet and the strict clang-tidy jobs in CI."}

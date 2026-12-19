@@ -23,9 +23,10 @@ sys.path.insert(0, str(ROOT / "tools/blender"))
 sys.path.insert(0, str(ROOT / "tools/blender/authoring/service"))
 import acquire
 import kit_lods
+import asset_kit
 from luminumbra_author.contracts import file_digest, parse_json
 from luminumbra_author.formats import clip_info, mesh_info
-from validate_glb import report_for_path
+from validate_glb import Validator, parse_glb_bytes, report_for_path
 
 LIBRARY = ROOT / "parts-library"
 # Production kits are game content and ship as luminumbra-game releases. Only
@@ -52,6 +53,7 @@ class Kit:
     members: dict
     world_content_sha256: str
     part_sound: tuple[Path, str] | None = None
+    morphs: frozenset[str] = frozenset()
 
 
 def inventory(label, expected, actual):
@@ -104,8 +106,17 @@ def catalog(library=LIBRARY):
         if not acquire.matches(manifest, members[MANIFEST]):
             raise ValueError(f"{name}: committed manifest pin mismatch")
         document = parse_json(manifest.read_bytes())
-        if document["schema"] not in ("luminumbra.asset_kit.v1", "luminumbra.asset_kit.v2"):
+        if document["schema"] not in (asset_kit.SCHEMA_V1, asset_kit.SCHEMA_V2):
             raise ValueError(f"{name}: unsupported kit schema")
+        morphs = frozenset()
+        if document["schema"] == asset_kit.SCHEMA_V2:
+            asset_kit.load_manifest(document, materials=asset_kit.material_ids(
+                ROOT / "data/common/physical_materials.json"))
+            morphs = frozenset(lod["glb"] for part in document["parts"]
+                               if part.get("prop", {}).get("morph") for lod in part["lods"])
+            if any(lod["glb"] in morphs for part in document["parts"]
+                   if not part.get("prop", {}).get("morph") for lod in part["lods"]):
+                raise ValueError(f"{name}: GLB shared between mesh and morph profiles")
         expected = {path: item["sha256"] for path, item in members.items() if path != MANIFEST}
         inventory(f"{name} GLB pins", expected, document["glbs"])
         for path, digest in expected.items():
@@ -119,12 +130,12 @@ def catalog(library=LIBRARY):
             if not acquire.matches(path, pin["part_sound"]):
                 raise ValueError(f"{name}: committed part sound pin mismatch")
             sidecar = (path, pin["part_sound"]["sha256"])
-        kits[name] = Kit(name, archive, members, pin["world_content_sha256"], sidecar)
+        kits[name] = Kit(name, archive, members, pin["world_content_sha256"], sidecar, morphs)
     inventory("kit manifests", expected_manifests, [p.name for p in manifests.iterdir()])
     return kits
 
 
-def pack(source: Path, output: Path):
+def pack(source: Path, output: Path, *, compression=zipfile.ZIP_STORED):
     """Fixed metadata and stored bytes keep the fixture identical across platforms."""
     paths = {}
     for path in source.rglob("*"):
@@ -142,6 +153,7 @@ def pack(source: Path, output: Path):
         for name, path in sorted(paths.items()):
             info = zipfile.ZipInfo(name)
             info.create_system = 3
+            info.compress_type = compression
             info.external_attr = (stat.S_IFREG | 0o644) << 16
             with path.open("rb") as src, open_zip_member(bundle, info, "w") as dest:
                 shutil.copyfileobj(src, dest)
@@ -203,7 +215,7 @@ def download(url, target, identity):
         raise ValueError(f"bundle {target.name}: {error}") from error
 
 
-def fetch(kit, root, cache, *, offline=False, archive=None):
+def fetch(kit, root, cache, *, offline=False, archive=None, processor=None):
     key = kit.archive["sha256"]
     destination = acquire.checked_path(root, f"{kit.name}/{key}")
     cached = acquire.checked_path(cache, key + ".zip")
@@ -223,6 +235,7 @@ def fetch(kit, root, cache, *, offline=False, archive=None):
             raise ValueError(f"corrupt cached bundle {source}")
         if source is not None and destination.exists():
             acquire.verify_install(destination, kit.members)
+            validate_parts(kit, destination, processor)
             return destination
 
     destination.parent.mkdir(parents=True, exist_ok=True)
@@ -230,6 +243,7 @@ def fetch(kit, root, cache, *, offline=False, archive=None):
         stage = Path(work) / "kit"
         if source is not None:
             extract(source, stage, kit.members)
+            validate_parts(kit, stage, processor)
         else:
             if archive is None and kit.name == FIXTURE:
                 archive = fixture_archive(Path(work))
@@ -239,12 +253,29 @@ def fetch(kit, root, cache, *, offline=False, archive=None):
                 candidate = Path(pending) / cached.name
                 download(url, candidate, kit.archive)
                 extract(candidate, stage, kit.members)
+                validate_parts(kit, stage, processor)
                 os.replace(candidate, cached)
         if destination.exists():
             acquire.verify_install(destination, kit.members)
         else:
             stage.rename(destination)
     return destination
+
+
+def validate_parts(kit, directory, processor, library=None):
+    profiles = {}
+    for name in kit.members:
+        if name == MANIFEST:
+            continue
+        profile = "morph" if name in kit.morphs else "kit"
+        report, status = report_for_path(directory / name, profile=profile, matlib=library, processor=processor)
+        if status:
+            raise ValueError(f"{name}: {report['findings']}")
+        if name in kit.morphs:
+            profiles[name] = "morph", None
+        else:
+            profiles[name] = report["profile"], report.get("finishes")
+    return profiles
 
 
 def admit(kit, directory, checker, processor, library_args=None):
@@ -255,14 +286,7 @@ def admit(kit, directory, checker, processor, library_args=None):
         root, pin, registry = library_args
         library = pin, matlib.load(root, pin, registry)[1]
         options = ["--matlib", *library_args]
-    profiles = {}
-    for name in kit.members:
-        if name == MANIFEST:
-            continue
-        report, status = report_for_path(directory / name, profile="kit", matlib=library)
-        if status:
-            raise ValueError(f"{name}: {report['findings']}")
-        profiles[name] = report["profile"], report.get("finishes")
+    profiles = validate_parts(kit, directory, processor, library)
 
     manifest = parse_json((directory / MANIFEST).read_bytes())
     compiled = None
@@ -290,9 +314,18 @@ def admit(kit, directory, checker, processor, library_args=None):
         # A fresh directory prevents both stale output and collisions between
         # identically named LODs in different producer subdirectories.
         with tempfile.TemporaryDirectory(dir=directory.parent) as work:
-            output = Path(work) / "part.lmesh"
+            output = Path(work) / ("part.lmorph" if profile == "morph" else "part.lmesh")
             subprocess.run([processor, directory / name, output, "--kit", *options], check=True)
             try:
+                if profile == "morph":
+                    from kit_geometry import lmor
+                    source = directory / name
+                    decoded = parse_glb_bytes(source.read_bytes(), kit=True, processor=processor)
+                    expected, _ = lmor(Validator(source, *decoded, "morph"))
+                    if file_digest(output) != expected:
+                        raise ValueError("compiled morph digest mismatch")
+                    print(f"{name}: LMOR")
+                    continue
                 info = mesh_info(output.read_bytes())
                 if info["format"] != {"static": "LMSH", "skinned": "LMS2"}[profile]:
                     raise ValueError("compiled mesh profile mismatch")
@@ -325,7 +358,7 @@ def main():
         if action == "admit":
             command.add_argument("--matlib", nargs=3, metavar=("DIR", "SHA256", "REGISTRY"))
             command.add_argument("--checker", type=Path, help="world_content_kit_test binary, required for Atlas")
-            command.add_argument("--processor", type=Path, required=True, help="asset_processor binary")
+        command.add_argument("--processor", type=Path, required=action == "admit", help="asset_processor binary")
     args = parser.parse_args()
     if args.action == "pack":
         pack(args.source, args.output)
@@ -338,7 +371,8 @@ def main():
         parser.error(f"unknown bundle {args.bundle}")
     for name in ([args.bundle] if args.bundle else kits):
         kit = kits[name]
-        directory = fetch(kit, args.root, args.cache, offline=args.offline, archive=args.archive)
+        directory = fetch(kit, args.root, args.cache, offline=args.offline, archive=args.archive,
+                          processor=args.processor)
         print(f"Verified {name} at {directory}", flush=True)
         if args.action == "admit":
             compiled = admit(kit, directory, args.checker, args.processor, args.matlib)

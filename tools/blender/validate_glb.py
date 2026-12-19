@@ -8,7 +8,9 @@ import math
 import os
 import re
 import struct
+import subprocess
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
@@ -1238,7 +1240,8 @@ def parse_glb(path: Path) -> tuple[dict[str, Any], bytes]:
 
 
 def parse_glb_bytes(
-    data: bytes, *, json_loader: Callable[[str], Any] = json.loads
+    data: bytes, *, json_loader: Callable[[str], Any] = json.loads,
+    kit: bool = False, processor: Path | None = None,
 ) -> tuple[dict[str, Any], bytes]:
     """Parse the same immutable bytes used for a file digest."""
     if len(data) < 12:
@@ -1279,6 +1282,11 @@ def parse_glb_bytes(
     binary_chunks = [payload for chunk_type, payload in chunks if chunk_type == BIN_CHUNK]
     if len(binary_chunks) != 1:
         raise GlbError("GLB must contain exactly one binary chunk")
+    used = document.get("extensionsUsed", [])
+    if kit and isinstance(used, list) and any(
+        name in used for name in ("EXT_meshopt_compression", "KHR_mesh_quantization")
+    ):
+        return _decode_kit_geometry(data, processor, json_loader)
     buffers = document.get("buffers", [])
     if not isinstance(buffers, list) or len(buffers) != 1 or not isinstance(buffers[0], dict):
         raise GlbError("GLB must declare exactly one buffer")
@@ -1290,9 +1298,27 @@ def parse_glb_bytes(
     return document, binary_chunks[0][:byte_length]
 
 
-def report_for_path(path: Path, profile: str = "ordinary", matlib=None) -> tuple[dict[str, Any], int]:
+def _decode_kit_geometry(data, processor, json_loader):
+    """Use the importer on the immutable input, then run all ordinary profile checks."""
+    tool = processor or os.environ.get("LUMINUMBRA_ASSET_PROCESSOR", "asset_processor")
+    with tempfile.TemporaryDirectory() as work:
+        source = Path(work) / "source.glb"
+        decoded = Path(work) / "decoded.glb"
+        source.write_bytes(data)
+        try:
+            result = subprocess.run([tool, source, decoded, "--decode-kit"], capture_output=True)
+        except OSError as error:
+            raise GlbError(f"Set LUMINUMBRA_ASSET_PROCESSOR for compressed kits: {error}") from error
+        if result.returncode:
+            raise GlbError(result.stderr.decode("utf-8", errors="replace").strip() or "meshopt.decode")
+        return parse_glb_bytes(decoded.read_bytes(), json_loader=json_loader)
+
+
+def report_for_path(path: Path, profile: str = "ordinary", matlib=None, *,
+                    processor: Path | None = None) -> tuple[dict[str, Any], int]:
     try:
-        document, binary = parse_glb(path)
+        document, binary = parse_glb_bytes(path.read_bytes(), kit=profile in ("kit", "morph"),
+                                           processor=processor)
     except (OSError, GlbError) as error:
         finding = {
             "rule_id": "glb.invalid",

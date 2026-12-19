@@ -19,7 +19,7 @@ prop kit has its own ID.
 
 | Path | Reviewed contents |
 | --- | --- |
-| `parts-library/manifests/<key>.json` | Exact LF bytes of the closed `luminumbra.asset_kit.v1` or static prop `luminumbra.asset_kit.v2` manifest |
+| `parts-library/manifests/<key>.json` | Exact LF bytes of the closed `luminumbra.asset_kit.v1` or `luminumbra.asset_kit.v2` manifest |
 | `parts-library/manifests/<key>.sound.json` | Optional producer bindings with a separate `part_sound` byte size and SHA-256 in `parts-library/pins.json` |
 | `parts-library/bundles.json` | Per-key luminumbra-game release URL ending in `/releases/download/parts-<key>/<key>.zip`, byte size and SHA-256 |
 | `parts-library/pins.json` | Independent `world_content_sha256` and a `members` map of relative names to byte sizes and SHA-256 values |
@@ -271,6 +271,56 @@ renders 16,000 trees from ground, aerial and oblique poses at 256 × 256.
 It compares fragment shader invocations with the existing selector on the
 same assets where pipeline statistics are available. Repeat qualification
 with production inputs before enabling a replacement.
+
+## Meshopt release candidates {#parts-meshopt}
+
+Build `asset_processor` and use an admitted source key. The fixture is
+generated locally on a cold cache. A different reviewed catalog can be
+selected with `--library` and a pinned local ZIP with `--archive`.
+
+```sh
+python3 -I -B tools/assets/meshopt_bundle.py atlas-fixture-v1 build/candidate.zip \
+  --processor build/release/bin/asset_processor
+```
+
+The tool verifies the source ZIP, every member and the committed manifest.
+It encodes each distinct part once, updates the manifest's GLB digests,
+validates and compiles the candidate parts and checks the resulting ZIP
+against the reported member sizes and SHA-256 values. The JSON report also
+gives the before and after byte counts and SHA-256 of the new ZIP. Keep
+the original delivery. The tool creates a new file and never writes to the
+catalog. Use a new key and review the new member, ZIP and world pins as
+described below. Preserve any independent sound pin.
+
+The [geometry contract](@ref prop-kit-meshopt) specifies attribute error
+limits. The release encoder uses meshoptimizer 0.22, ordered accessors,
+compact sorted JSON, fixed ZIP metadata and DEFLATE. The ordinary `pack`
+command keeps the original stored ZIP format. Both formats pin the exact
+stored ZIP and each complete member, including stream bytes, padding and
+extras. On fetch, supply `--processor` or set `LUMINUMBRA_ASSET_PROCESSOR`
+for compressed parts. Only the original pinned bytes enter the cache.
+Decoding is temporary, including on a cache hit.
+
+The reviewed catalog currently contains one synthetic kit. Its three
+triangles illustrate the cost of the extension metadata. All counts below
+are bytes, including the complete ZIP headers in the last column.
+
+| `atlas-fixture-v1` | `far.glb` | `near.glb` | `manifest.json` | ZIP |
+| --- | ---: | ---: | ---: | ---: |
+| Reviewed original | 896 | 932 | 2,141 | 4,275 |
+| Original geometry, compact manifest and DEFLATE | 896 | 932 | 1,852 | 1,448 |
+| Quantized meshopt candidate, compact manifest and DEFLATE | 1,832 | 1,840 | 1,852 | 1,861 |
+
+Packaging accounts for the saving on these two tiny parts. The
+`WorldContentKitMeshopt` test separately checks that a 1,024-vertex grid
+shrinks before ZIP compression and pins the entire fixture candidate ZIP
+to SHA-256 `4c453d31b9f2e5985cdab5a4a94fc87df0e34e7fb9b32e13393ea833591149a6`.
+
+For a prop-only v2 delivery, `world_content_sha256` holds the reviewed
+`AssetKitDigest` of the canonical manifest. The checker uses `LoadAssetKit`
+with the shipped physical material registry. A kit with biome bindings
+continues to use the full Atlas projection. Use distinct GLBs for morph
+and ordinary parts, even when two parts share a mesh.
 
 ## Publish a production version
 
