@@ -254,7 +254,7 @@ TEST(GroundCoverTable, SharedBiomeEdgesBlendDensityAcrossAdjacentColumns) {
     // One sparse and one dense side of a biome edge, sampled by both columns.
     const auto column = [&](int x) {
         Column tile{{x, 0}, {static_cast<float>(x) * extent, 0, 0}, extent, biome, 0};
-        tile.sample_density([extent](float wx, float) { return wx < extent ? 0.05f : 0.6f; });
+        tile.sample_density([](float wx, float) { return wx < extent ? 0.05f : 0.6f; });
         return tile;
     };
     const auto left = column(0), right = column(1);
