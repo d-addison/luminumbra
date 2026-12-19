@@ -65,7 +65,7 @@ std::set<RegionKey> CapturedOwners(const FieldPageState& fields) {
         const std::int32_t x = key.x * FieldPageState::kPageCells;
         const std::int32_t z = key.z * FieldPageState::kPageCells;
         constexpr std::int32_t last = FieldPageState::kPageCells - 1;
-        for (const auto [dx, dz] :
+        for (const auto& [dx, dz] :
              {std::pair<std::int32_t, std::int32_t>{0, 0}, {last, 0}, {0, last}, {last, last}}) {
             owners.insert(FieldPageState::region_of_cell(x + dx, z + dz));
         }
@@ -204,10 +204,10 @@ nlohmann::json CaptureSnapshotOf(const StormReloadAccess& session) {
         probes.push_back(ProbeJson(
             session, std::bit_cast<float>(storm.center_x), std::bit_cast<float>(storm.center_z)));
     }
-    for (const auto [dx, dz] : {std::pair<float, float>{0.0f, 0.0f},
-                                {kProbeSpacing, 0.0f},
-                                {0.0f, kProbeSpacing},
-                                {-kProbeSpacing, -kProbeSpacing}}) {
+    for (const auto& [dx, dz] : {std::pair<float, float>{0.0f, 0.0f},
+                                 {kProbeSpacing, 0.0f},
+                                 {0.0f, kProbeSpacing},
+                                 {-kProbeSpacing, -kProbeSpacing}}) {
         probes.push_back(ProbeJson(session, anchor.x + dx, anchor.z + dz));
     }
 

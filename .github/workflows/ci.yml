@@ -4,7 +4,8 @@ on:
   push:
     branches: [main, devel]
   pull_request:
-    types: [opened, synchronize, reopened, ready_for_review, converted_to_draft, labeled, unlabeled]
+    # No job reads PR labels, so label changes never start or cancel a run.
+    types: [opened, synchronize, reopened, ready_for_review, converted_to_draft]
     branches: [main, devel]
   workflow_dispatch:
     inputs:
@@ -58,6 +59,8 @@ jobs:
       needs_python: ${{ steps.paths.outputs.needs_python }}
       needs_heavy: ${{ steps.paths.outputs.needs_heavy }}
       heavy_reason: ${{ steps.paths.outputs.heavy_reason }}
+      # Static analysis and the GNS probe skip documentation and reviewed Python PRs.
+      needs_native: ${{ steps.native-paths.outputs.needs_native }}
     steps:
       - name: Check out repository and PR history
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -107,6 +110,42 @@ jobs:
             fi
           else
             all_lanes
+          fi
+      - name: Classify native analysis paths
+        id: native-paths
+        env:
+          CI_EVENT: ${{ github.event_name }}
+          CI_REPOSITORY: ${{ github.repository }}
+          CI_HEAD_REPOSITORY: ${{ github.event.pull_request.head.repo.full_name }}
+          CI_BASE_REF: ${{ github.base_ref }}
+          CI_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          CI_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          # Load policy from the base; old or invalid policy keeps native lanes on.
+          # Only documentation and reviewed Python PRs route these lanes to a skip.
+          all_native() {
+            echo 'needs_native=true' >> "$GITHUB_OUTPUT"
+          }
+          if [ "$CI_EVENT" != pull_request ] || [ "$CI_BASE_REF" != devel ] || [ -z "$CI_BASE_SHA" ] ||
+             [ -z "$CI_HEAD_SHA" ] || [ -z "$CI_REPOSITORY" ] || [ -z "$CI_HEAD_REPOSITORY" ] ||
+             [ "$CI_REPOSITORY" != "$CI_HEAD_REPOSITORY" ]; then
+            all_native
+          elif ! git diff --quiet "$CI_BASE_SHA" "$CI_HEAD_SHA" -- tools/ci/ .github/workflows/ scripts/; then
+            all_native
+          elif git show "$CI_BASE_SHA:tools/ci/ci_paths.py" > "$RUNNER_TEMP/trusted-native-paths.py"; then
+            rm -f "$RUNNER_TEMP/classified-native-paths.txt"
+            if GITHUB_OUTPUT="$RUNNER_TEMP/classified-native-paths.txt" python3 -I -B "$RUNNER_TEMP/trusted-native-paths.py" classify-native --root "$GITHUB_WORKSPACE" &&
+               python3 -I -B -c '
+          import pathlib, sys
+          rows = pathlib.Path(sys.argv[1]).read_text().splitlines()
+          assert rows in (["needs_native=true"], ["needs_native=false"])
+          ' "$RUNNER_TEMP/classified-native-paths.txt"; then
+              cat "$RUNNER_TEMP/classified-native-paths.txt" >> "$GITHUB_OUTPUT"
+            else
+              all_native
+            fi
+          else
+            all_native
           fi
 
 
@@ -527,7 +566,7 @@ jobs:
   gns-compile-probe:
     name: GNS transport / compile probe
     needs: changes
-    if: ${{ !cancelled() && needs.changes.outputs.needs_cpp != 'false' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) }}
+    if: ${{ !cancelled() && needs.changes.outputs.needs_native != 'false' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) }}
     runs-on: ubuntu-24.04
     # Building GameNetworkingSockets from source (FetchContent + protobuf
     # codegen) is several minutes on top of the project build, well past the
@@ -1066,7 +1105,7 @@ jobs:
   tidy-shard:
     name: Static analysis / clang-tidy shard ${{ matrix.shard }}/6
     needs: changes
-    if: ${{ !cancelled() && needs.changes.outputs.needs_cpp != 'false' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) }}
+    if: ${{ !cancelled() && needs.changes.outputs.needs_native != 'false' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) }}
     runs-on: ubuntu-24.04
     # The gate analyses every first-party translation unit across src/, test/
     # and tools/ plus their headers. Six standard hosted runners partition that
@@ -1144,7 +1183,7 @@ jobs:
         env:
           TIDY_SHARD_RESULT: ${{ needs.tidy-shard.result }}
           CI_PATHS_RESULT: ${{ needs.changes.result }}
-          NEEDS_CPP: ${{ needs.changes.outputs.needs_cpp }}
+          NEEDS_CPP: ${{ needs.changes.outputs.needs_native }}
         run: |
           if [[ "$CI_PATHS_RESULT" == 'success' && "$NEEDS_CPP" == 'false' && "$TIDY_SHARD_RESULT" == 'skipped' ]]; then
             message="route: skipped (clang-tidy not needed by Classify changed paths)"

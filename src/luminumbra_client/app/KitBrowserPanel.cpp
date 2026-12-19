@@ -138,7 +138,8 @@ void KitBrowserPanel::Draw() {
                             if (ImGui::Button("Place"))
                                 message = browser.Place()
                                               ? "Placed through the host placement path."
-                                              : "Placement refused by the host.";
+                                              : "Placement refused by the host. The log "
+                                                "names the reason.";
                             if (browser.Active())
                                 ImGui::TextWrapped("Rotation is preview only.");
                         } else if (browser.Placeable()) {

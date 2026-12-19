@@ -36,8 +36,8 @@ bool PreviewImage::ensure(int width, int height) {
     const bool rgb = m_use == PreviewUse::TerrainSlice;
     bool ok = false;
     if (texture()) {
-        using Extent = RenderResourceRegistry::TargetExtent;
-        const std::array extents{Extent{"color", w, h}, Extent{"depth", w, h}};
+        using TargetExtent = RenderResourceRegistry::TargetExtent;
+        const std::array extents{TargetExtent{"color", w, h}, TargetExtent{"depth", w, h}};
         ok = m_resources.replace_targets(std::span(extents).first(world ? 2u : 1u));
     } else {
         TextureDesc desc;
