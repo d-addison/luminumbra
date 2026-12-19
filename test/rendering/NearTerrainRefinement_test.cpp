@@ -1571,9 +1571,9 @@ TEST(NearTerrainUpload, SettingDefaultsAndPersistenceRoundTrip) {
             settings.base_preset = preset;
             settings.preset_revision = revision;
             ASSERT_TRUE(ResolveGraphics(settings, {}, resolved, error));
-            const bool enabled =
-                revision == kGraphicsPresetRevision &&
-                (preset == GraphicsPreset::High || preset == GraphicsPreset::Ultra);
+            // Revision 4 introduced refinement on High and Ultra; later revisions keep it.
+            const bool enabled = revision >= 4 && (preset == GraphicsPreset::High ||
+                                                   preset == GraphicsPreset::Ultra);
             EXPECT_EQ(resolved.values.terrain_near_refinement, enabled);
         }
     }

@@ -51,12 +51,10 @@ TEST(FarWorldFog, IndependentCompositionIncludesFroxelColorAndRetainsZeroFogColo
     const auto result = ComposeFinalFog(1, color, true, volume, 0.95f * radius, true);
     const double composed = std::min(0.94 * 0.25 + 0.75, 0.94);
     EXPECT_NEAR(result.a, 1 - (1 - composed) * 0.5, 1e-6);
+    // Froxel radiance stays scene-linear; only the post pass maps to display.
     for (int channel = 0; channel < 3; ++channel) {
         const double v = volume[channel];
-        const double mapped =
-            std::pow(v * (2.51 * v + 0.03) / (v * (2.43 * v + 0.59) + 0.14), 1.0 / 2.2);
-        EXPECT_NEAR(
-            result[channel], (color[channel] * 0.94 * 0.25 + mapped * 0.75) / composed, 1e-6);
+        EXPECT_NEAR(result[channel], (color[channel] * 0.94 * 0.25 + v * 0.75) / composed, 1e-6);
     }
     EXPECT_EQ(ComposeFinalFog(0, color, true, {0, 0, 0, 1}, radius, true), glm::vec4(color, 1));
     // Evaluation might be clamped to 1000 m; the raw 20 km ray still fades fully.
