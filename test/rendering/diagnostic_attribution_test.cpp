@@ -357,7 +357,7 @@ TEST(DiagnosticAttribution, DefaultShaderTextIsUnchangedWithoutTheVariant) {
     // Record consumers and the shared flat record index extend the shader contract.
     // Re-pinned for the matte grass and dry soil roughness floor in terrainSurface.
     EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(Read("res/shaders/g_buffer.frag"))),
-              0x2c223955486946dull);
+              0x2b56f959d0512b4dull);
     // Re-pinned for the elevation-driven twilight exposure and grass tint.
     EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(Read("res/shaders/foliage.frag"))),
               0xf32bbf0570bc103aull);

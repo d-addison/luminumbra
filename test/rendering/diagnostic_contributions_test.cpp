@@ -976,7 +976,7 @@ TEST(DiagnosticContributions, CaptureOffLightingAndGBufferKeepEveryOriginalByte)
     // Pin the production source outside additive diagnostic instrumentation. Re-pinned for
     // the matte grass and dry soil roughness floor in terrainSurface.
     EXPECT_EQ(Hash(CaptureOff(Source("res/shaders/g_buffer.frag"), "#ifdef LUMIN_DIAG_SURFACE\n")),
-              0xb3d1374bdedf535cULL);
+              0x8b2d8c8b1417a0eULL);
 }
 
 TEST(DiagnosticContributions, UnsupportedAndStaleInputsAreHatchedWithoutSamplingGuessedPlanes) {
