@@ -1,5 +1,5 @@
 #include "app/KitBrowser.h"
-#include "app/KitItemPlacement.h"
+#include "luminumbra_common/game/KitItemPlacement.h"
 #include "persistence/WorldPersistenceRoundtrip.h"
 #include "world/GroundObjectStore.h"
 
@@ -16,6 +16,11 @@ using namespace Luminumbra;
 using Client::App::KitBrowser;
 namespace fs = std::filesystem;
 const fs::path fixture = KIT_BROWSER_FIXTURE;
+
+// The host adapter from the engine request to the game's join.
+luminumbra::game::KitPartRequest Part(const Client::App::KitPlacement& request) {
+    return {request.bundle, request.part, request.pin, request.position};
+}
 
 void Load(KitBrowser& browser) {
     browser.Load(fixture / "library",
@@ -205,7 +210,7 @@ luminumbra::game::PinnedKitParts Pins() {
 }
 
 TEST(KitBrowser, PlaceSpawnsTheItemThatRendersTheSelectedPinnedPart) {
-    using Client::App::KitItemJoin;
+    using luminumbra::game::KitItemJoin;
     const auto pinned = nlohmann::json::parse(std::ifstream(fixture / "library/pins.json"))
                             .at("salvage-v1")
                             .at("members")
@@ -216,7 +221,7 @@ TEST(KitBrowser, PlaceSpawnsTheItemThatRendersTheSelectedPinnedPart) {
     std::vector<std::pair<std::uint32_t, glm::dvec3>> spawned;
     std::vector<std::string> refusals;
     auto items = Items({{"tin-cup", "salvage-v1:tin_cup"}});
-    const auto place = Client::App::PlaceKitItems(
+    const auto place = luminumbra::game::PlaceKitItems(
         [&] { return KitItemJoin(items, Pins()); },
         [&](const luminumbra::game::ItemDefinition& item, const glm::dvec3& position) {
             spawned.emplace_back(item.type, position);
@@ -225,7 +230,7 @@ TEST(KitBrowser, PlaceSpawnsTheItemThatRendersTheSelectedPinnedPart) {
         [&](const std::string& reason) { refusals.push_back(reason); });
     KitBrowser browser([&](const Client::App::KitPlacement& request) {
         requests.push_back(request);
-        return place(request);
+        return place(Part(request));
     });
     Load(browser);
     browser.Select("salvage-v1", "tin_cup");
@@ -263,30 +268,30 @@ TEST(KitBrowser, PlaceSpawnsTheItemThatRendersTheSelectedPinnedPart) {
     refused("unpinned kit: tin-cup names salvage-v2:tin_cup");
     // The world spawn path may refuse too.
     items = Items({{"tin-cup", "salvage-v1:tin_cup"}});
-    const auto reject = Client::App::PlaceKitItems(
+    const auto reject = luminumbra::game::PlaceKitItems(
         [&] { return KitItemJoin(items, Pins()); },
         [](const luminumbra::game::ItemDefinition&, const glm::dvec3&) { return false; },
         [&](const std::string& reason) { refusals.push_back(reason); });
     Client::App::KitPlacement request = requests[0];
-    EXPECT_FALSE(reject(request));
+    EXPECT_FALSE(reject(Part(request)));
     EXPECT_EQ(refusals.back(), "The world refused to place tin-cup.");
     // A request whose pin differs from the reviewed library is not joined.
     request.pin = std::string(64, '0');
-    EXPECT_FALSE(place(request));
+    EXPECT_FALSE(place(Part(request)));
     EXPECT_EQ(refusals.back(), "Kit salvage-v1 differs from the reviewed parts library pin.");
     request = requests[0];
     request.bundle = "pantry-v1";
-    EXPECT_FALSE(place(request));
+    EXPECT_FALSE(place(Part(request)));
     EXPECT_EQ(refusals.back(), "Kit pantry-v1 is not pinned in the parts library.");
     request = requests[0];
     request.part = "glass_pot";
-    EXPECT_FALSE(place(request));
+    EXPECT_FALSE(place(Part(request)));
     EXPECT_EQ(refusals.back(), "Pinned kit has no part salvage-v1:glass_pot.");
 }
 
 TEST(KitBrowser, RuntimeRootJoinLoadsTheReviewedLibraryAndShippedItems) {
     // The client handler loads the runtime root. Shipped engine items render no kit part.
-    const auto join = Client::App::KitItemJoin::Load(LUMINUMBRA_SOURCE_ROOT);
+    const auto join = luminumbra::game::KitItemJoin::Load(LUMINUMBRA_SOURCE_ROOT);
     Client::App::KitPlacement request{
         "atlas-fixture-v1",
         "atlas",
@@ -294,7 +299,7 @@ TEST(KitBrowser, RuntimeRootJoinLoadsTheReviewedLibraryAndShippedItems) {
         "d306d53e2d83aec67d964603f7171be6784bb1dbe5e1390c5480e6b3514358df",
         {}};
     try {
-        (void)join.Resolve(request);
+        (void)join.Resolve(Part(request));
         ADD_FAILURE() << "Expected a refusal";
     } catch (const std::invalid_argument& error) {
         EXPECT_STREQ(error.what(), "No game item renders atlas-fixture-v1:fern.");

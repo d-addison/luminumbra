@@ -30,7 +30,6 @@ __declspec(dllexport) extern const int AmdPowerXpressRequestHighPerformance = 1;
 #include "app/HangWatchdog.h"
 #include "app/InputCallbacks.h"
 #include "app/KitBrowserPanel.h"
-#include "app/KitItemPlacement.h"
 #include "app/MenuScreens.h"
 #include "app/ProcgenPalettes.h"
 #include "app/QualificationBake.h"
@@ -4155,19 +4154,20 @@ int main(int argc, char* argv[]) {
     AuthoringPreview authoringPreview;
     // Place spawns the game item whose render reference names the pinned part, through the
     // ground object path, with the same rules as any other ground spawn.
-    KitBrowserPanel kitBrowser(
-        root_dir,
-        PlaceKitItems([&] { return KitItemJoin::Load(root_dir); },
-                      [&](const luminumbra::game::ItemDefinition& item, const glm::dvec3& at) {
-                          return gameSession &&
-                                 gameSession->SpawnGroundObject(item.type,
-                                                                Luminumbra::Vec3(glm::vec3(at)),
-                                                                item.despawn_after,
-                                                                item.payload) != 0;
-                      },
-                      [](const std::string& reason) {
-                          LUMINUMBRA_CORE_WARN("Kit browser placement refused: {}", reason);
-                      }));
+    const auto placeKitItem = luminumbra::game::PlaceKitItems(
+        [&] { return luminumbra::game::KitItemJoin::Load(root_dir); },
+        [&](const luminumbra::game::ItemDefinition& item, const glm::dvec3& at) {
+            return gameSession && gameSession->SpawnGroundObject(item.type,
+                                                                 Luminumbra::Vec3(glm::vec3(at)),
+                                                                 item.despawn_after,
+                                                                 item.payload) != 0;
+        },
+        [](const std::string& reason) {
+            LUMINUMBRA_CORE_WARN("Kit browser placement refused: {}", reason);
+        });
+    KitBrowserPanel kitBrowser(root_dir, [placeKitItem](const KitPlacement& request) {
+        return placeKitItem({request.bundle, request.part, request.pin, request.position});
+    });
     widgetServices["assets.kits"] = kitBrowser.Widget(worldAvailable);
     widgetServices["assets.models"] = {{}, [&](Developer::DeveloperFrameAdapter&) {
                                            authoring.Models();
