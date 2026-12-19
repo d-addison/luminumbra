@@ -1059,6 +1059,17 @@ def cmake_xvfb_commands(source):
             yield command
 
 
+def cmake_xvfb_run_variables(source):
+    """Variables set by find_program(<VAR> xvfb-run) carry xvfb-run argv semantics."""
+    source = re.sub(r"(?m)#.*$", "", source)
+    names = set()
+    for match in re.finditer(r"\bfind_program\s*\(([^)]*)\)", source, re.IGNORECASE):
+        tokens = shlex.split(match[1])
+        if len(tokens) > 1 and "xvfb-run" in tokens[1:]:
+            names.add("${" + tokens[0] + "}")
+    return names
+
+
 def aggregate_invalid_expression(producer):
     expression = ("needs.changes.result != 'success' || "
                   f"(needs.{producer}.result != 'success' && needs.{producer}.result != 'skipped')")
@@ -1080,7 +1091,7 @@ def evaluate_condition(expression, dependencies, *, cancelled=False, failed=None
     evaluation it is the current job's cancellation, which can still be false
     when a job condition kept it running during workflow cancellation.
     """
-    expression = (expression or "success()").removeprefix("${{ ").removesuffix(" }}")
+    expression = asan_condition(expression or "success()").removeprefix("${{ ").removesuffix(" }}")
     if failed is None:
         failed = "failure" in dependencies.values()
     status = {"always": True, "cancelled": cancelled, "failure": failed,
@@ -1091,6 +1102,7 @@ def evaluate_condition(expression, dependencies, *, cancelled=False, failed=None
     expression = re.sub(r"needs\.([\w-]+)\.result",
                         lambda match: repr(dependencies[match[1]]), expression)
     expression = expression.replace("needs.changes.outputs.needs_cpp", repr("true"))
+    expression = expression.replace("needs.changes.outputs.needs_native", repr("true"))
     expression = expression.replace("github.event_name", repr("pull_request"))
     expression = re.sub(r"!(?!=)", "not ", expression)
     expression = expression.replace("== false", "== False").replace("&&", " and ").replace("||", " or ")
@@ -1105,6 +1117,11 @@ def native_jobs(workflows):
     return {**ci, **{key: value for key, value in daily.items() if key.startswith("windows-")}}
 
 
+def asan_condition(expression):
+    """Assume an admitted ci:asan event; WorkflowRunnerEfficiencyPolicyTests owns the label grid."""
+    return expression.replace("(" + ASAN_ADMISSION + ") && (", "(")
+
+
 def windows_condition(expression):
     """Assume an authorized event while exercising the existing route/cancellation grid."""
     return expression.replace("(" + WINDOWS_GUARD + ") && (", "(")
@@ -1113,7 +1130,7 @@ def windows_condition(expression):
 def guarded_jobs(workflows):
     for filename, (job_id, check_name) in GUARDED.items():
         yield filename, job_id, check_name, jobs(workflows[filename])[job_id]
-    yield ("asan.yml", "asan-shard", "Linux / GCC ASan shard ${{ matrix.shard }}/3",
+    yield ("asan.yml", "asan-shard", "Linux / GCC ASan shard ${{ matrix.shard }}/5",
            jobs(workflows["asan.yml"])["asan-shard"])
     ci = jobs(workflows["ci.yml"])
     for job_id in ("linux", "python-contracts"):
@@ -1588,9 +1605,10 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
             source = path.read_text(encoding="utf-8")
             if "xvfb" not in source.lower():
                 continue
+            wrappers = cmake_xvfb_run_variables(source)
             for command in cmake_xvfb_commands(source):
                 with self.subTest(path=path.relative_to(ROOT), command=command):
-                    if command[0].rsplit("/", 1)[-1] == "xvfb-run":
+                    if command[0].rsplit("/", 1)[-1] == "xvfb-run" or command[0] in wrappers:
                         self.assertTrue(xvfb_run_has_noreset(command))
                     else:
                         self.assertIn("-noreset", command)
@@ -1614,6 +1632,17 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
         self.assertFalse(xvfb_run_has_noreset(['xvfb-run', '--', 'ctest', '-s', '-noreset']))
         with self.assertRaises(ValueError):
             list(xvfb_run_commands('xvfb-run -s "unfinished'))
+
+    def test_xvfb_detector_resolves_cmake_xvfb_run_variables(self):
+        source = ('find_program(LOCAL_XVFB_RUN xvfb-run)\nfind_program(LOCAL_XVFB Xvfb)\n'
+                  '# find_program(IGNORED_XVFB_RUN xvfb-run)\n')
+        self.assertEqual(cmake_xvfb_run_variables(source), {"${LOCAL_XVFB_RUN}"})
+        good, = cmake_xvfb_commands(
+            'add_test(NAME A COMMAND "${LOCAL_XVFB_RUN}" -a -s "-screen 0 64x64x24 -noreset" t)')
+        self.assertTrue(xvfb_run_has_noreset(good))
+        self.assertNotIn("-noreset", good)
+        bad, = cmake_xvfb_commands('add_test(NAME A COMMAND "${LOCAL_XVFB_RUN}" -a t -noreset)')
+        self.assertFalse(xvfb_run_has_noreset(bad))
 
     def test_xvfb_detector_reads_only_workflow_run_scalars(self):
         for scalar in ('|', '|-', '|+', '>', '>-', '>+'):
@@ -1732,7 +1761,10 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
                     self.assertEqual(bool(eval(condition, {"__builtins__": {}}, {})),
                                      ref in ("refs/heads/devel", "refs/heads/main"))
         self.assertEqual(value(daily, "group", 2),
-                         "windows-daily-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}")
+                         "windows-daily-${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && "
+                         "contains(github.event.pull_request.labels.*.name, 'windows-proof') && "
+                         "(github.event.action != 'labeled' || github.event.label.name == 'windows-proof') && "
+                         "format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}")
         self.assertEqual(value(daily, "cancel-in-progress", 2), "${{ github.event_name == 'pull_request' }}")
         for workflow in (daily, reusable):
             for job_id, job in jobs(workflow).items():
@@ -1742,10 +1774,19 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
                     self.assertEqual(value(job, "runs-on", 4), "${{ fromJSON(inputs.runner) }}")
                 for event in ("pull_request", "schedule", "workflow_dispatch"):
                     for head_repo in ("owner/repo", "fork/repo", ""):
-                        for labels in ([], ["windows-proof"], ["unrelated"]):
+                        for labels, action, label in (([], "synchronize", ""), (["windows-proof"], "synchronize", ""),
+                                                      (["unrelated"], "synchronize", ""),
+                                                      (["windows-proof"], "labeled", "windows-proof"),
+                                                      (["windows-proof", "unrelated"], "labeled", "unrelated")):
+                            if event != "pull_request":
+                                # Only pull_request payloads carry an action or label.
+                                if action == "labeled":
+                                    continue
+                                action = ""
                             for classification, head_sha in (("success", "a" * 40), ("success", ""), ("failure", ""), ("cancelled", ""), ("skipped", "")):
                                 expression = condition.removeprefix("${{ ").removesuffix(" }}")
                                 for key, replacement in (
+                                        ("github.event.action", action), ("github.event.label.name", label),
                                         ("contains(github.event.pull_request.labels.*.name, 'windows-proof')", "windows-proof" in labels),
                                         ("github.event.pull_request.head.repo.full_name", head_repo),
                                         ("github.event.pull_request.draft", False),
@@ -1759,11 +1800,15 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
                                 expression = expression.replace("always()", "True").replace("cancelled()", "False")
                                 expression = re.sub(r"!(?!=)", "not ", expression).replace("&&", " and ").replace("||", " or ").replace("== false", "== False")
                                 expected = event != "pull_request" or (head_repo == "owner/repo" and "windows-proof" in labels)
+                                if workflow == daily and event == "pull_request" and action == "labeled":
+                                    # Only adding windows-proof itself admits a label event.
+                                    expected = expected and label == "windows-proof"
                                 if job_id in ("windows-msvc", "windows-ucrt64", "windows-msvc-python-contracts"):
                                     expected = expected and classification == "success" and bool(head_sha)
                                 if job_id == "report" and event == "pull_request":
                                     expected = False
-                                with self.subTest(job=job_id, event=event, head=head_repo, labels=labels, classification=classification, head_sha=head_sha):
+                                with self.subTest(job=job_id, event=event, head=head_repo, labels=labels, action=action,
+                                                  label=label, classification=classification, head_sha=head_sha):
                                     self.assertEqual(bool(eval(expression, {"__builtins__": {}}, {})), expected)
 
     def test_daily_windows_checkout_prerequisites_and_local_caches(self):
@@ -2334,6 +2379,27 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
                 self.assertEqual(enabled, 2, f"fast configures leave {target} disabled ({option})")
         self.assertIn("LUMINUMBRA_RECOVERY_LAB", gated)
 
+    def test_wide_strict_selections_feed_a_bounded_matrix_on_pr_and_push(self):
+        blocks = jobs(self.workflows["ci.yml"])
+        fast = blocks["fast-compile"]
+        plan = next(step for step in steps(fast) if "strict_ratchet.py" in step)
+        self.assertIn('--shard-output "$GITHUB_OUTPUT"', plan)
+        self.assertEqual(value(plan, "if", 8), "steps.route.outputs.native != 'false'")
+        self.assertEqual(value(plan, "id", 8), "strict")
+        self.assertIn("matrix: ${{ steps.strict.outputs.matrix }}", fast)
+        self.assertIn("sharded: ${{ steps.strict.outputs.sharded }}", fast)
+        worker = blocks["strict-shard"]
+        self.assertEqual(value(worker, "needs", 4), "fast-compile")
+        self.assertEqual(value(worker, "if", 4), "needs.fast-compile.outputs.sharded == 'true'")
+        self.assertEqual(value(worker, "timeout-minutes", 4), "35")
+        self.assertIn("fail-fast: false", worker)
+        self.assertIn("matrix: ${{ fromJSON(needs.fast-compile.outputs.matrix) }}", worker)
+        self.assertIn("SHARD: ${{ toJSON(matrix) }}", worker)
+        self.assertIn('strict_ratchet.py --shard "$SHARD"', worker)
+        self.assertIn("--jobs 2 --time-budget-seconds 600", worker)
+        self.assertNotIn("--max-pairs", worker + plan)
+        self.assertNotIn("continue-on-error", worker)
+
     def test_fast_lane_has_bounded_caches_and_no_required_consumers(self):
         blocks = jobs(self.workflows["ci.yml"])
         fast = blocks["fast-compile"]
@@ -2347,7 +2413,7 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
         self.assertTrue(all("path: scratch/fast-deps\n" in step for step in cache_steps))
         self.assertIn("Advisory during warning and duration calibration; never a required gate.", fast)
         for name, job in blocks.items():
-            if name != "fast-compile":
+            if name not in ("fast-compile", "strict-shard"):
                 self.assertNotIn("fast-compile", value(job, "needs", 4) or "")
         for workflow in ("asan.yml", "performance.yml"):
             self.assertNotIn("fast-compile", self.workflows[workflow])
@@ -2576,7 +2642,8 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
         # Pin literal check names and existing limits and gates.
         expected = {
             "python-floor": "7bbacdb9a64d0e45abd547adb151899b5a5082a3dce173f41a44df31747338fb",
-            "changes": "ee44cbd3bd4de35af5c4fe902e02b3db0aaafdde796dfa739e30f22b4122e833",
+            # Adds the base-loaded native route used by Static analysis and the GNS probe.
+            "changes": "baf3c8cd5f15f8167705406754147ddfa80ff245387783b09903e9078528d736",
             # Qualification target partitions and their required-name aggregate.
             "linux-gcc-build-1": "202328720fec33624cb1df7c270a73c5179c8d00e569df41389d7ad4754d2f3a",
             "linux-gcc-build-2": "29771dacf7c588431c3023b5e4d9e49daefbd90c9d9d6700544b0015603daf0f",
@@ -2584,18 +2651,18 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
             "linux-gcc-build-4": "a26c04d89602aa989f405ad25882264780f16c120f79c2bce6d3aa83ceef2d50",
             "linux": "7f7eb135cb08f6c0817776c43396d251607eb8a520016ce2da89e5be936e2b1b",
             "anomaly-sweep": "16867a2130cf5cecb95c76398e2190beb058d2747691e48e2090f4c6eda1968b",
-            "gns-compile-probe": "575722fb974bf4b37654b7a243ede0ce6bf87d056aa8c1f43fa96498a407190e",
+            "gns-compile-probe": "4c0d54cca4cd27da880f9d8382d0b0c96cc171116356b81a8c6dd8ab3b3c4493",
             "diligent-rhi": "ea6ad46e5b061285edf2d0acb7320aead421718c55781555d3723a9e5a05642f",
             "linux-result": "54406ca920e7abcac46da370da16433f9ae942b2f14bacad5c906058871ed632",
             "lint": "3650ef9db8a0b1f296fa4f85cf09dd4dc268244caf704c6cca85fc031065a14e",
-            "tidy-shard": "eae1dd3e43413c2356ec2441a21a173454d39fcdfaa64b36e44ce7daa46b88c4",
-            "tidy": "9c7e37ba07488aefd7232a216a927229f1a0a7b83820f4439187f1972f057ad8",
+            "tidy-shard": "f86a486d17655b35c0b1acae667d25703620cc829a1553147c3b9100a32af0c4",
+            "tidy": "7dd58d7be29debd66dcc051f71544fed6155e3b97ac7b6d14653484997f9a19b",
             # Includes the literal array check against the integration base.
             "public-tree": "ad108c0acd8a7ddfaab03e718755c28a2b46777ad8ddf564878708411198f2e4",
         }
         actual = jobs(self.workflows["ci.yml"])
         self.assertTrue(all(not key.startswith("windows-") for key in actual))
-        self.assertEqual(set(actual), set(expected) | {"fast-compile", "python-contracts"})
+        self.assertEqual(set(actual), set(expected) | {"fast-compile", "strict-shard", "python-contracts"})
         for name, digest in expected.items():
             self.assertEqual(hashlib.sha256(actual[name].encode()).hexdigest(), digest, name)
         builder = jobs((ROOT / ".github/workflows/linux-gcc-qualification-build.yml").read_text(encoding="utf-8"))["build"]
@@ -2718,8 +2785,9 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
                 pr = re.split(r"\n  (?=\S)", workflow.split("  pull_request:\n", 1)[1], maxsplit=1)[0]
                 self.assertEqual(
                     value(pr, "types", 4),
-                    ("[opened, synchronize, reopened, ready_for_review, converted_to_draft, labeled, unlabeled]"
-                     if filename == "ci.yml" else
+                    # ASan adds labeled for its ci:asan opt-in; no other PR route reads labels.
+                    ("[opened, synchronize, reopened, ready_for_review, converted_to_draft, labeled]"
+                     if filename == "asan.yml" else
                      "[opened, synchronize, reopened, ready_for_review, converted_to_draft]"),
                 )
                 self.assertEqual(value(pr, "branches", 4), "[main, devel]")
@@ -2750,6 +2818,9 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
                         "toJSON(github.event.pull_request.draft) != 'false' || "
                         "needs.fast-lane.result == 'success')"
                     )
+                if filename == "asan.yml":
+                    # Pull requests run ASan only with the ci:asan label.
+                    condition = "(" + ASAN_ADMISSION + ") && (" + condition + ")"
                 self.assertEqual(value(job, "if", 4), ci_event_condition(condition) if filename == "ci.yml" else "${{ " + condition + " }}")
                 self.assertIsNone(value(job, "continue-on-error", 4))
                 guard = steps(job)[0]
@@ -2828,11 +2899,12 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
 
     def test_other_heavy_jobs_still_skip_drafts_and_keep_routed_skips(self):
         ci = native_jobs(self.workflows)
-        for job_id in ("gns-compile-probe", "diligent-rhi", "tidy-shard"):
+        # Static analysis and the GNS probe follow the narrower native route.
+        for job_id, route in (("gns-compile-probe", "needs_native"), ("diligent-rhi", "needs_cpp"), ("tidy-shard", "needs_native")):
             with self.subTest(job=job_id):
                 self.assertEqual(value(ci[job_id], "needs", 4), "changes")
                 self.assertEqual(value(ci[job_id], "if", 4),
-                                 ci_event_condition("!cancelled() && needs.changes.outputs.needs_cpp != 'false' && (" + READY + ")"))
+                                 ci_event_condition(f"!cancelled() && needs.changes.outputs.{route} != 'false' && (" + READY + ")"))
         self.assertEqual(value(ci["windows-msvc"], "needs", 4), "changes")
         self.assertEqual(value(ci["windows-msvc"], "if", 4), "${{ (" + WINDOWS_GUARD + ") && (needs.changes.result == 'success' && needs.changes.outputs.head_sha != '' && !cancelled() && (needs.changes.outputs.needs_cpp != 'false' || needs.changes.outputs.needs_python != 'false') && (" + READY + ")) }}")
         self.assertEqual(value(ci["tidy"], "needs", 4), "[changes, tidy-shard]")
@@ -2872,6 +2944,7 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
 
     @staticmethod
     def asan_route_condition(condition, event, draft, cpp, dependencies, cancelled=False):
+        condition = asan_condition(condition)
         for key, item in (("toJSON(github.event.pull_request.draft)", draft),
                           ("github.event_name", event),
                           ("needs.changes.outputs.needs_cpp", cpp)):
@@ -2953,13 +3026,13 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
         blocks = jobs(workflow)
         self.assertEqual(set(blocks), {"changes", "fast-lane", "asan-shard", "asan"})
         shard, aggregate = blocks["asan-shard"], blocks["asan"]
-        self.assertEqual(value(shard, "name", 4), "Linux / GCC ASan shard ${{ matrix.shard }}/3")
+        self.assertEqual(value(shard, "name", 4), "Linux / GCC ASan shard ${{ matrix.shard }}/5")
         self.assertEqual(value(shard, "needs", 4), "[changes, fast-lane]")
-        self.assertEqual(value(shard, "if", 4), "${{ !cancelled() && ((github.event_name == 'pull_request' && toJSON(github.event.pull_request.draft) != 'false') || needs.changes.outputs.needs_cpp != 'false') && (github.event_name != 'pull_request' || toJSON(github.event.pull_request.draft) != 'false' || needs.fast-lane.result == 'success') }}")
+        self.assertEqual(value(shard, "if", 4), "${{ (" + ASAN_ADMISSION + ") && (!cancelled() && ((github.event_name == 'pull_request' && toJSON(github.event.pull_request.draft) != 'false') || needs.changes.outputs.needs_cpp != 'false') && (github.event_name != 'pull_request' || toJSON(github.event.pull_request.draft) != 'false' || needs.fast-lane.result == 'success')) }}")
         self.assertEqual(value(shard, "runs-on", 4), "ubuntu-24.04")
         self.assertEqual(value(shard, "timeout-minutes", 4), "90")
         self.assertEqual(value(shard, "fail-fast", 6), "false")
-        self.assertEqual(value(shard, "shard", 8), "[1, 2, 3]")
+        self.assertEqual(value(shard, "shard", 8), "[1, 2, 3, 4, 5]")
         self.assertIsNone(value(shard, "continue-on-error", 4))
         self.assertEqual(steps(shard)[0], steps(aggregate)[0])
         self.assertEqual(value(aggregate, "timeout-minutes", 4), "5")
@@ -3042,8 +3115,8 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
         spec.loader.exec_module(planner)
         block = jobs(self.workflows["asan.yml"])["asan-shard"]
         self.assertEqual(value(block, "shard", 8), str(list(planner.shard_ids("asan"))))
-        for old, new in (("shard: [1, 2, 3]", "shard: [1, 2]"),
-                         ("matrix.shard }}/3", "matrix.shard }}/2")):
+        for old, new in (("shard: [1, 2, 3, 4, 5]", "shard: [1, 2, 3]"),
+                         ("matrix.shard }}/5", "matrix.shard }}/3")):
             case = type(self)("test_asan_matrix_and_aggregate_preserve_limits_coverage_and_evidence")
             case.workflows = {**self.workflows, "asan.yml": self.workflows["asan.yml"].replace(old, new)}
             result = unittest.TestResult()
@@ -3971,7 +4044,7 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
                         continue
                     with self.subTest(workflow=filename, job=job_id, condition=condition):
                         self.assertLessEqual(set(re.findall(r"needs\.([\w-]+)\.", condition)), declared)
-                        functions = set(re.findall(r"\b(\w+)\(", windows_condition(condition)))
+                        functions = set(re.findall(r"\b(\w+)\(", asan_condition(windows_condition(condition))))
                         self.assertLessEqual(functions, {"always", "cancelled", "failure", "success"})
                         self.assertNotIn("steps.", value(job, "if", 4))
 
@@ -4219,6 +4292,11 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
                     expected_cancellation = cancellation.replace(
                         "${{ ", "${{ !(github.event_name == 'pull_request' && github.event.action == 'edited' && "
                         "!github.event.changes.base) && ", 1)
+                if filename == "asan.yml":
+                    # Unrelated label events run alone and cannot cancel an admitted ci:asan run.
+                    expected_group = group.replace("${{ ", "${{ github.event_name == 'pull_request' && "
+                                                   "github.event.action == 'labeled' && github.event.label.name != 'ci:asan' && "
+                                                   "format('{0}-label-{1}', github.workflow, github.run_id) || ", 1)
                 self.assertEqual(value(workflow, "group", 2), expected_group)
                 self.assertEqual(value(workflow, "cancel-in-progress", 2), expected_cancellation)
 
@@ -4308,7 +4386,7 @@ class WorkflowRequiredAggregatePolicyTests(WorkflowPolicyFixture, unittest.TestC
 
     @staticmethod
     def aggregate_condition(expression, shard_id, cancelled, changes, shard, event="pull_request", step=False):
-        expression = windows_condition(expression).removeprefix("${{ ").removesuffix(" }}")
+        expression = asan_condition(windows_condition(expression)).removeprefix("${{ ").removesuffix(" }}")
         status = {"always": True, "cancelled": cancelled,
                   "success": not cancelled and (step or changes == shard == "success"),
                   "failure": not step and "failure" in (changes, shard)}
@@ -4318,6 +4396,7 @@ class WorkflowRequiredAggregatePolicyTests(WorkflowPolicyFixture, unittest.TestC
                           ("needs.fast-lane.result", "success"),
                           ("needs.python-contracts.result", "success"),
                           ("needs.anomaly-sweep.result", "success"), ("needs.changes.outputs.needs_cpp", "true"),
+                          ("needs.changes.outputs.needs_native", "true"),
                           ("needs.windows-msvc-python-contracts.result", "success"),
                           ("github.event_name", event), ("github.event.pull_request.draft", False)):
             rendered = rendered.replace(key, repr(item))
@@ -4390,7 +4469,8 @@ class WorkflowRequiredAggregatePolicyTests(WorkflowPolicyFixture, unittest.TestC
             for key, expression in (
                 (result_key, "${{ needs." + shard_id + ".result }}"),
                 ("CI_PATHS_RESULT", "${{ needs.changes.result }}"),
-                ("NEEDS_CPP", "${{ needs.changes.outputs.needs_cpp }}"),
+                # clang-tidy reads the narrower native route.
+                ("NEEDS_CPP", "${{ needs.changes.outputs.needs_" + ("cpp" if job_id == "asan" else "native") + " }}"),
             ):
                 self.assertEqual(value(verdict, key, 10), expression)
             aggregates.append((job_id, shard_id, aggregate, result_key, (refusal, verdict)))
@@ -4750,6 +4830,8 @@ class WorkflowBaseEditPolicyTests(unittest.TestCase):
             "github.workflow": "CI", "github.run_id": run_id, "github.sha": "same-sha",
             "matrix.shard": 1, "inputs.qualification_capture": False,
             "needs.changes.outputs.needs_cpp": cpp,
+            # Static analysis and the GNS probe follow the native route on the same axis.
+            "needs.changes.outputs.needs_native": cpp,
             "needs.changes.outputs.needs_python": "false",
             **{f"needs.{job}.result": result for job in (
                 "changes", "linux", "python-contracts", "anomaly-sweep", "windows-msvc", "windows-ucrt64", "tidy-shard")},
@@ -4792,7 +4874,7 @@ class WorkflowBaseEditPolicyTests(unittest.TestCase):
         workflow = self.retarget_workflow()
         trigger = workflow.split("\non:\n", 1)[1].split("\npermissions:", 1)[0]
         expected = ["opened", "synchronize", "reopened", "ready_for_review",
-                    "converted_to_draft", "labeled", "unlabeled", "edited"]
+                    "converted_to_draft", "edited"]
         self.assertEqual(trigger.strip(), "pull_request:\n    types: [" + ", ".join(expected) + "]")
         ci_trigger = self.workflow.split("  pull_request:\n", 1)[1].split("  workflow_dispatch:", 1)[0]
         self.assertEqual(set(value(ci_trigger, "types", 4).strip("[]").split(", ")),
@@ -6089,9 +6171,22 @@ class WorkflowAttributionPolicyTests(unittest.TestCase):
         reference = reference.split("      - name: Classify server performance paths\n", 1)[0]
         reference = reference.replace(
             "      needs_server_perf: ${{ steps.server-paths.outputs.needs_server_perf }}\n", "", 1)
+        native_steps = {}
         for filename in ("ci.yml", "asan.yml", "ucrt-attribution.yml"):
             workflow = (ROOT / ".github/workflows" / filename).read_text(encoding="utf-8")
             classifier = jobs(workflow)["changes"]
+            # The native route is one extra trusted step; the shared classifier stays identical.
+            classifier, _, native = classifier.partition("      - name: Classify native analysis paths\n")
+            if native:
+                native_steps[filename] = native.split("\n  #", 1)[0].strip()
+            classifier = classifier.replace(
+                "      # Static analysis and the GNS probe skip documentation and reviewed Python PRs.\n"
+                "      needs_native: ${{ steps.native-paths.outputs.needs_native }}\n", "", 1).replace(
+                "    # PRs run ASan only with the ci:asan label; other events always run.\n"
+                "    if: ${{ (" + ASAN_ADMISSION + ") && (!cancelled()) }}\n", "", 1).replace(
+                "      # Documentation and reviewed Python cannot change sanitizer results.\n"
+                "      needs_cpp: ${{ steps.native-paths.outputs.needs_native == 'false' && 'false' || steps.paths.outputs.needs_cpp }}\n",
+                "      needs_cpp: ${{ steps.paths.outputs.needs_cpp }}\n", 1)
             with self.subTest(workflow=filename):
                 if filename == "ci.yml":
                     self.assertNotIn("      - name: Classify UCRT64 paths\n", classifier)
@@ -6101,11 +6196,13 @@ class WorkflowAttributionPolicyTests(unittest.TestCase):
                 self.assertEqual(classifier.split("\n  #", 1)[0].strip(), reference.strip())
                 for output in ("needs_cpp", "needs_python"):
                     self.assertEqual(value(classifier, output, 6), value(reference, output, 6))
+        self.assertEqual(set(native_steps), {"ci.yml", "asan.yml"})
+        self.assertEqual(native_steps["ci.yml"], native_steps["asan.yml"])
         # Required checks already report path-routed skips without changing names.
         ci = jobs((ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"))
-        for job_id in ("gns-compile-probe", "diligent-rhi"):
+        for job_id, route in (("gns-compile-probe", "needs_native"), ("diligent-rhi", "needs_cpp")):
             self.assertEqual(value(ci[job_id], "needs", 4), "changes")
-            self.assertIn("needs.changes.outputs.needs_cpp != 'false'", value(ci[job_id], "if", 4))
+            self.assertIn(f"needs.changes.outputs.{route} != 'false'", value(ci[job_id], "if", 4))
         runner = jobs(performance)["runner-contract"]
         self.assertEqual(value(runner, "name", 4), "Runner contract / ${{ matrix.os }}")
         self.assertEqual(value(runner, "os", 8), "[ubuntu-24.04, windows-2025, macos-15]")
@@ -6638,7 +6735,7 @@ class WorkflowReleaseRecordsPolicyTests(unittest.TestCase):
         # Bootstrap-sensitive: main must install these exact release-cut bytes.
         release_cut = (ROOT / ".github/workflows/release-cut.yml").read_text(encoding="utf-8")
         self.assertEqual(hashlib.sha256(release_cut.encode()).hexdigest(),
-                         "7835fb23b0f78683b21e151d0d795e884077dfeeee86e2b31dda926c66fc1886")
+                         "1effc0948b2833cfca5cd31a2afe679bee32dd5d121cd41a9fb276d9fb8d2002")
         # The privileged cut job proves the decided commit is on main before it checks it out:
         # the sha arrives through env, must be exactly 40 lowercase hex, and the repository-bound
         # compare API must report it identical to or behind main, failing the job otherwise.
@@ -8337,6 +8434,258 @@ class WorkflowWindowsPythonBoundaryPolicyTests(unittest.TestCase):
         self.assertEqual(list(selected_python_command_variables('printf "%s" "$CI_PYTHON_BASH"')), [])
 
 
+ASAN_LABEL = "ci:asan"
+ASAN_ADMISSION = ("github.event_name != 'pull_request' || (contains(github.event.pull_request.labels.*.name, 'ci:asan') && "
+                  "(github.event.action != 'labeled' || github.event.label.name == 'ci:asan'))")
+# Every check the devel ruleset requires; each must keep a producing job name.
+REQUIRED_DEVEL_CHECKS = (
+    "Linux / GCC", "Public tree / inventory honesty", "Format changed files", "Build Doxygen reference",
+    "Runner contract / ubuntu-24.04", "Runner contract / windows-2025", "Runner contract / macos-15",
+    "Preview frame / software OpenGL", "Static analysis / clang-tidy", "GNS transport / compile probe",
+    "Diligent RHI / software GL", "Base retarget / fresh CI required",
+)
+
+
+def actions_eval(expression, context):
+    """Evaluate an Actions expression against explicit context values.
+
+    Unknown context names raise KeyError, so a test must name every input the
+    expression reads. && and || keep Actions' operand-returning semantics.
+    """
+    expression = expression.strip()
+    if expression.count("${{") > 1 or (expression.count("${{") == 1 and not
+                                        (expression.startswith("${{") and expression.endswith("}}"))):
+        # A template such as group: name-${{ expr }} interpolates each value as text.
+        return re.sub(r"\$\{\{(.*?)\}\}", lambda match: str(actions_eval(match[1], context)), expression)
+    if expression.startswith("${{") and expression.endswith("}}"):
+        expression = expression[3:-2]
+    functions = {
+        "contains": lambda items, item: (item.lower() in [str(entry).lower() for entry in items]
+                                         if isinstance(items, list) else str(item).lower() in str(items).lower()),
+        "format": lambda text, *args: re.sub(r"\{(\d+)\}", lambda match: str(args[int(match[1])]), text),
+        "toJSON": lambda item: json.dumps(item), "fromJSON": json.loads,
+        "always": lambda: True, "cancelled": lambda: context.get("cancelled()", False),
+        "success": lambda: not context.get("cancelled()", False), "failure": lambda: False,
+    }
+    output = []
+    for token in re.finditer(r"'(?:[^']|'')*'|&&|\|\||==|!=|!|\(|\)|,|[A-Za-z_][\w.*-]*|\d+|\s+", expression):
+        text = token[0]
+        if text.startswith("'"):
+            output.append(repr(text[1:-1].replace("''", "'")))
+        elif text in ("&&", "||", "!"):
+            output.append({"&&": " and ", "||": " or ", "!": " not "}[text])
+        elif text in ("true", "false", "null"):
+            output.append({"true": "True", "false": "False", "null": "None"}[text])
+        elif re.match(r"[A-Za-z_]", text):
+            following = expression[token.end():].lstrip()
+            if following.startswith("(") and text in functions:
+                output.append(f"__functions[{text!r}]")
+            else:
+                output.append(f"__context[{text!r}]")
+        else:
+            output.append(text)
+    return eval("".join(output), {"__builtins__": {}},
+                {"__functions": functions, "__context": context})
+
+
+def workflow_triggers(workflow):
+    return workflow.split("\non:\n", 1)[1].split("\npermissions:", 1)[0]
+
+
+class WorkflowRunnerEfficiencyPolicyTests(unittest.TestCase):
+    """Pin the PR routing that keeps hosted runner minutes on useful work."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.workflows = {path.name: path.read_text(encoding="utf-8") for path in workflow_files(ROOT)}
+
+    def test_actions_eval_matches_actions_operators(self):
+        context = {"github.event_name": "push", "github.ref": "refs/heads/devel", "github.run_id": 7,
+                   "github.event.pull_request.labels.*.name": ["CI:ASAN"]}
+        self.assertEqual(actions_eval("${{ github.event_name == 'push' && format('{0}-{1}', 'a', github.run_id) || 'b' }}",
+                                      context), "a-7")
+        self.assertEqual(actions_eval("x-${{ github.run_id }}-${{ github.event_name }}", context), "x-7-push")
+        self.assertTrue(actions_eval("contains(github.event.pull_request.labels.*.name, 'ci:asan')", context))
+        self.assertFalse(actions_eval("!(github.ref == 'refs/heads/devel')", context))
+        with self.assertRaises(KeyError):
+            actions_eval("github.event.action == 'labeled'", context)
+
+    def asan_context(self, event, labels=(), action="synchronize", label="", ref=None):
+        return {"github.event_name": event, "github.event.pull_request.labels.*.name": list(labels),
+                "github.event.action": action if event == "pull_request" else "",
+                "github.event.label.name": label, "github.workflow": "AddressSanitizer",
+                "github.ref": ref or ("refs/pull/example/merge" if event == "pull_request" else "refs/heads/devel"),
+                "github.sha": "a" * 40, "github.run_id": 123}
+
+    def test_asan_pull_requests_run_only_with_the_opt_in_label(self):
+        workflow = self.workflows["asan.yml"]
+        triggers = workflow_triggers(workflow)
+        self.assertEqual(re.findall(r"^  ([\w_]+):", triggers, re.MULTILINE),
+                         ["push", "pull_request", "workflow_dispatch"])
+        self.assertIn("  push:\n    branches: [main, devel]\n", triggers)
+        pr = triggers.split("  pull_request:\n", 1)[1].split("  workflow_dispatch:", 1)[0]
+        self.assertEqual(value(pr, "types", 4),
+                         "[opened, synchronize, reopened, ready_for_review, converted_to_draft, labeled]")
+        self.assertEqual(value(pr, "branches", 4), "[main, devel]")
+        blocks = jobs(workflow)
+        self.assertEqual(set(blocks), {"changes", "fast-lane", "asan-shard", "asan"})
+        for job_id, job in blocks.items():
+            condition = value(job, "if", 4)
+            with self.subTest(job=job_id):
+                self.assertTrue(condition.startswith("${{ (" + ASAN_ADMISSION + ") && ("), condition)
+        for event, labels, action, label in product(
+                ("push", "workflow_dispatch", "schedule", "pull_request"),
+                ((), (ASAN_LABEL,), ("other", ASAN_LABEL), ("other",)),
+                ("opened", "synchronize", "reopened", "ready_for_review", "converted_to_draft", "labeled"),
+                (ASAN_LABEL, "other")):
+            context = self.asan_context(event, labels, action, label if action == "labeled" else "")
+            expected = event != "pull_request" or (ASAN_LABEL in labels and (action != "labeled" or label == ASAN_LABEL))
+            with self.subTest(event=event, labels=labels, action=action, label=label):
+                self.assertEqual(bool(actions_eval(ASAN_ADMISSION, context)), expected)
+
+    def test_asan_unrelated_label_events_never_cancel_a_running_pr_run(self):
+        workflow = self.workflows["asan.yml"]
+        group, cancel = value(workflow, "group", 2), value(workflow, "cancel-in-progress", 2)
+        pr = self.asan_context("pull_request", (ASAN_LABEL,))
+        self.assertEqual(actions_eval(group, pr), "AddressSanitizer-refs/pull/example/merge")
+        self.assertTrue(actions_eval(cancel, pr))
+        labeled = self.asan_context("pull_request", (ASAN_LABEL,), "labeled", ASAN_LABEL)
+        self.assertEqual(actions_eval(group, labeled), "AddressSanitizer-refs/pull/example/merge")
+        for labels in ((ASAN_LABEL, "other"), ("other",)):
+            unrelated = self.asan_context("pull_request", labels, "labeled", "other")
+            self.assertEqual(actions_eval(group, unrelated), "AddressSanitizer-label-123")
+        # Push, main and manual grouping stay exactly as before.
+        self.assertEqual(actions_eval(group, self.asan_context("push")), "AddressSanitizer-refs/heads/devel-push")
+        self.assertFalse(actions_eval(cancel, self.asan_context("push")))
+        self.assertEqual(actions_eval(group, self.asan_context("push", ref="refs/heads/main")),
+                         "AddressSanitizer-refs/heads/main-" + "a" * 40 + "-123")
+        self.assertEqual(actions_eval(group, self.asan_context("workflow_dispatch")), "AddressSanitizer-manual-123")
+        self.assertFalse(actions_eval(cancel, self.asan_context("workflow_dispatch")))
+
+    def test_asan_native_route_feeds_the_existing_path_gate(self):
+        changes = jobs(self.workflows["asan.yml"])["changes"]
+        self.assertEqual(value(changes, "needs_cpp", 6),
+                         "${{ steps.native-paths.outputs.needs_native == 'false' && 'false' || steps.paths.outputs.needs_cpp }}")
+        self.assertIn("      - name: Classify native analysis paths\n        id: native-paths\n", changes)
+        for native, cpp, expected in (("false", "true", "false"), ("true", "true", "true"), ("", "true", "true"),
+                                      ("true", "false", "false"), ("false", "false", "false")):
+            rendered = value(changes, "needs_cpp", 6)
+            context = {"steps.native-paths.outputs.needs_native": native, "steps.paths.outputs.needs_cpp": cpp}
+            with self.subTest(native=native, cpp=cpp):
+                self.assertEqual(actions_eval(rendered, context), expected)
+
+    def test_ci_pull_request_runs_ignore_label_changes(self):
+        ci = self.workflows["ci.yml"]
+        pr = ci.split("  pull_request:\n", 1)[1].split("  workflow_dispatch:", 1)[0]
+        types = value(pr, "types", 4).strip("[]").split(", ")
+        self.assertEqual(types, ["opened", "synchronize", "reopened", "ready_for_review", "converted_to_draft"])
+        # Label events may only return once a job reads labels again.
+        self.assertNotRegex(ci, r"github\.event\.label\b|pull_request\.labels")
+        retarget = workflow_triggers(self.workflows["base-retarget.yml"])
+        self.assertEqual(retarget.strip(), "pull_request:\n    types: [" + ", ".join(types + ["edited"]) + "]")
+        self.assertEqual(base_match.CI_EVENTS, frozenset(types))
+
+    def test_heavy_jobs_skip_native_inert_prs_and_required_checks_still_report(self):
+        ci = jobs(self.workflows["ci.yml"])
+        changes = ci["changes"]
+        self.assertEqual(value(changes, "needs_native", 6), "${{ steps.native-paths.outputs.needs_native }}")
+        self.assertIn("      - name: Classify native analysis paths\n        id: native-paths\n", changes)
+        names = set()
+        for filename, workflow in self.workflows.items():
+            for job in jobs(workflow).values():
+                name = value(job, "name", 4) or ""
+                for os_name in ("ubuntu-24.04", "windows-2025", "macos-15"):
+                    names.add(name.replace("${{ matrix.os }}", os_name))
+        self.assertEqual([check for check in REQUIRED_DEVEL_CHECKS if check not in names], [])
+        for job_id in ("tidy-shard", "gns-compile-probe"):
+            condition = value(ci[job_id], "if", 4)
+            with self.subTest(job=job_id):
+                self.assertIn("needs.changes.outputs.needs_native != 'false'", condition)
+                self.assertNotIn("needs_cpp", condition)
+                for event, native, draft, expected in (
+                        ("pull_request", "false", False, False), ("pull_request", "true", False, True),
+                        ("pull_request", "", False, True), ("push", "true", None, True),
+                        ("pull_request", "false", True, False)):
+                    context = {"github.event_name": event, "needs.changes.outputs.needs_native": native,
+                               "github.event.pull_request.draft": draft}
+                    self.assertEqual(bool(actions_eval(condition, context)), expected)
+        # Linux / GCC keeps the broader needs_cpp step route.
+        self.assertIn("needs.changes.outputs.needs_cpp != 'false'", ci["linux"])
+        self.assertNotIn("needs_native", ci["linux"])
+        aggregate = ci["tidy"]
+        step = next(item for item in steps(aggregate) if "Require all clang-tidy shards to pass" in item)
+        self.assertEqual(value(step, "NEEDS_CPP", 10), "${{ needs.changes.outputs.needs_native }}")
+        context = {"cancelled()": False, "needs.changes.result": "success", "needs.tidy-shard.result": "skipped",
+                   "github.event_name": "pull_request", "github.event.pull_request.draft": False}
+        self.assertTrue(actions_eval(value(aggregate, "if", 4), context))
+        with tempfile.TemporaryDirectory() as directory:
+            summary = Path(directory) / "summary"
+            result = subprocess.run([BASH, "-e", "-o", "pipefail", "-c", value(step, "run", 8)],
+                                    env=dict(os.environ, TIDY_SHARD_RESULT="skipped", CI_PATHS_RESULT="success",
+                                             NEEDS_CPP="false", GITHUB_STEP_SUMMARY=summary.as_posix()),
+                                    capture_output=True, text=True, timeout=HANG_GUARD_SECONDS)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("route: skipped", result.stdout)
+
+    def daily_context(self, event, head_repo="owner/repo", labels=("windows-proof",), action="synchronize", label=""):
+        return {"github.event_name": event, "github.event.pull_request.head.repo.full_name": head_repo,
+                "github.repository": "owner/repo", "github.event.pull_request.labels.*.name": list(labels),
+                "github.event.action": action if event == "pull_request" else "",
+                "github.event.label.name": label, "github.event.pull_request.number": 42,
+                "github.run_id": 99, "github.ref": "refs/heads/devel"}
+
+    def test_windows_proof_runs_only_for_its_label_and_never_cancels_on_other_events(self):
+        daily = self.workflows["windows-daily.yml"]
+        group, cancel = value(daily, "group", 2), value(daily, "cancel-in-progress", 2)
+        build, hosted = jobs(daily)["build"], jobs(daily)["hosted-msvc"]
+        for event, head_repo, labels, action, label in product(
+                ("schedule", "workflow_dispatch", "pull_request"), ("owner/repo", "fork/repo"),
+                ((), ("windows-proof",), ("windows-proof", "other"), ("other",)),
+                ("synchronize", "reopened", "ready_for_review", "labeled"), ("windows-proof", "other")):
+            context = self.daily_context(event, head_repo, labels, action, label if action == "labeled" else "")
+            proof = event == "pull_request" and head_repo == "owner/repo" and "windows-proof" in labels and (
+                action != "labeled" or label == "windows-proof")
+            with self.subTest(event=event, head=head_repo, labels=labels, action=action, label=label):
+                self.assertEqual(actions_eval(group, context),
+                                 "windows-daily-pr-42" if proof else "windows-daily-run-99")
+                for job in (build, hosted):
+                    self.assertEqual(bool(actions_eval(value(job, "if", 4), context)),
+                                     event != "pull_request" or proof)
+        self.assertEqual(cancel, "${{ github.event_name == 'pull_request' }}")
+
+    def test_self_hosted_jobs_never_run_fork_pull_requests(self):
+        loaded_workflows = {name: load_yaml(workflow) for name, workflow in self.workflows.items()}
+
+        def events(loaded):
+            declared = loaded.get("on", loaded.get(True))
+            return [declared] if isinstance(declared, str) else list(declared or ())
+
+        # A reusable workflow inherits the caller's pull_request context.
+        pr_workflows = {name for name, loaded in loaded_workflows.items() if "pull_request" in events(loaded)}
+        for name in sorted(pr_workflows):
+            for job in (loaded_workflows[name].get("jobs") or {}).values():
+                called = str(job.get("uses", ""))
+                if called.startswith("./.github/workflows/"):
+                    pr_workflows.add(called.rsplit("/", 1)[1])
+        self.assertIn("windows-build.yml", pr_workflows)
+        for filename in sorted(pr_workflows):
+            loaded = loaded_workflows[filename]
+            for job_id, job in (loaded.get("jobs") or {}).items():
+                runner = json.dumps([job.get("runs-on"), (job.get("with") or {}).get("runner")])
+                if "self-hosted" not in runner and "inputs.runner" not in runner:
+                    continue
+                condition = str(job.get("if", ""))
+                context = {"github.event_name": "pull_request", "github.repository": "owner/repo",
+                           "github.event.pull_request.head.repo.full_name": "fork/repo",
+                           "github.event.pull_request.labels.*.name": ["windows-proof", ASAN_LABEL],
+                           "github.event.action": "synchronize", "github.event.label.name": "",
+                           "github.ref": "refs/heads/devel", "cancelled()": False}
+                with self.subTest(workflow=filename, job=job_id):
+                    expression = re.sub(r"needs\.[\w-]+\.(?:result|outputs\.[\w-]+)", "'success'", condition)
+                    expression = re.sub(r"inputs\.[\w-]+", "true", expression)
+                    self.assertFalse(actions_eval(expression, context))
+
+
 # Keep launch-heavy cases separate without changing any case or subtest.
 # Selection scans the finite unittest roster once; no subprocess is started here.
 POLICY_ROUTE_CASE = "WorkflowDraftPolicyTests.test_native_aggregates_preserve_route_checks"
@@ -8400,6 +8749,7 @@ POLICY_CLASS_PARTITIONS = {
     "WorkflowPartitionSelectionTests": "27",
     "WorkflowShellTests": "4",
     "WorkflowShellDiagnosticTests": "5",
+    "WorkflowRunnerEfficiencyPolicyTests": "0",
 }
 
 

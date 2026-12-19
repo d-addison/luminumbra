@@ -17,7 +17,7 @@ import xml.etree.ElementTree as ET
 
 PROFILES = {"asan": ("debug-asan", 2, 300), "gcc": ("release", 4, 180),
             "msvc": ("release", 4, 180), "ucrt64": ("release", 4, 360)}
-SHARD_COUNTS = {"asan": 3, "gcc": 3, "msvc": 2, "ucrt64": 2}
+SHARD_COUNTS = {"asan": 5, "gcc": 3, "msvc": 2, "ucrt64": 2}
 ASAN_SUITES = ("SimBudgetWorldParity.", "AmbientDeterminismReceipt.")
 FLOORS = {"gcc": 2340, "msvc": 2320, "ucrt64": 2320, "asan": 2320}
 HEAVY_NAMES = frozenset(
@@ -186,7 +186,7 @@ def shard_ids(profile):
 
 
 def _asan_weights(all_tests, timings):
-    """Seconds per test: observed timing, else the CTest COST, else one second."""
+    """Prefer observed seconds, then CTest COST, then the test kind's default."""
     require(isinstance(timings, dict) and all(isinstance(key, str) and
             isinstance(value, (int, float)) and not isinstance(value, bool) and
             0 < value <= sys.float_info.max for key, value in timings.items()), "invalid timings")
@@ -195,7 +195,11 @@ def _asan_weights(all_tests, timings):
         cost = next((prop["value"] for prop in test.get("properties", []) if prop["name"] == "COST"), 0)
         require(isinstance(cost, (int, float)) and not isinstance(cost, bool) and
                 0 <= cost <= sys.float_info.max, "invalid CTest COST")
-        weights[test["name"]] = timings.get(test["name"], cost or 1)
+        # The timing file starts at four seconds. In the December 2026 ASan
+        # reports, unlisted GoogleTest cases below that cut averaged 0.25 s.
+        # Charging a second for each of thousands of them buries the lock cost.
+        gtest = any(arg.startswith("--gtest_filter=") for arg in test.get("command", ()))
+        weights[test["name"]] = timings.get(test["name"], cost or (0.25 if gtest else 1))
     return weights
 
 
@@ -242,35 +246,40 @@ def asan_forecast(all_tests, parts, timings=None):
 def asan_forecast_text(all_tests, parts, timings=None, shard=None):
     lines = ["ASan predicted shard wall time (max of summed/parallel, longest test, longest lock chain):"]
     for index, (count, total, chain, lock, wall) in enumerate(asan_forecast(all_tests, parts, timings), 1):
-        held = f", longest lock chain {chain:.0f} s on {lock}" if lock else ""
+        held = f", longest lock chain {chain:.0f} s" + (f" on {lock}" if lock else "")
         lines.append(f"  shard {index}/{len(parts)}{' (this job)' if index == shard else ''}: "
                      f"predicted wall {wall:.0f} s ({wall / 60:.1f} min), {count} tests, summed {total:.0f} s{held}")
     return "\n".join(lines)
 
 
-def _asan_place(items, count, parallel, cap):
-    """Place groups by lowest summed load, never letting one lock chain exceed cap.
+def _asan_place(items, count, parallel, cap=math.inf, *, balance_locks=False):
+    """Place whole groups by load or by the chains they extend.
 
-    Returns (owner per item, worst estimated wall time), or None when no shard
-    can take some group under the cap.
+    Score by worst wall time, then longest lock chain, then largest total.
+    Return None when no shard can take some group under the cap.
     """
-    state = [[0.0, 0.0, {}] for _ in range(count)]
+    loads = [0.0] * count
+    held = [{} for _ in range(count)]
     owners = []
-    for total, longest, chains, _ in items:
-        allowed = [index for index in range(count)
-                   if all(state[index][2].get(lock, 0.0) + chain <= cap for lock, chain in chains.items())]
-        if not allowed:
-            return None
-        owner = min(allowed, key=lambda index: (state[index][0], index))
-        shard = state[owner]
-        shard[0] += total
-        shard[1] = max(shard[1], longest)
+    for total, _, chains, _ in items:
+        if chains:
+            candidates = []
+            for index, current in enumerate(held):
+                chain = max(current.get(lock, 0.0) + seconds for lock, seconds in chains.items())
+                if chain <= cap:
+                    candidates.append((chain if balance_locks else 0, loads[index], index))
+            if not candidates:
+                return None
+            owner = min(candidates)[2]
+        else:
+            owner = min(range(count), key=loads.__getitem__)
+        loads[owner] += total
         for lock, chain in chains.items():
-            shard[2][lock] = shard[2].get(lock, 0.0) + chain
+            held[owner][lock] = held[owner].get(lock, 0.0) + chain
         owners.append(owner)
-    worst = max(_wall_estimate(load, tallest, max(held.values(), default=0.0), parallel)
-                for load, tallest, held in state)
-    return owners, worst
+    peak = max((seconds for current in held for seconds in current.values()), default=0.0)
+    worst = _wall_estimate(max(loads), max(item[1] for item in items), peak, parallel)
+    return owners, (worst, peak, max(loads))
 
 
 def _partition_asan(all_tests, eligible, groups, timings):
@@ -288,28 +297,35 @@ def _partition_asan(all_tests, eligible, groups, timings):
         items.append((total, longest, chains, group))
     require(all(math.isfinite(item[0]) for item in items), "invalid group cost")
     items.sort(key=lambda item: (-item[0], item[3]))
-    # Tests holding one RESOURCE_LOCK serialize, so a lock chain costs its full
-    # length, not its share of the summed time. Place by lowest summed load as
-    # before, then retry with a shrinking cap on any one lock chain and keep the
-    # placement with the lowest estimated wall time. The uncapped attempt comes
-    # first and ties keep it, so rosters without locks place exactly as by load.
-    best = _asan_place(items, SHARD_COUNTS["asan"], parallel, math.inf)
+    count = SHARD_COUNTS["asan"]
     shape = {}
     for _, _, chains, _ in items:
         for lock, chain in chains.items():
             shape[lock] = shape.get(lock, 0.0) + chain
+    # Spread each lock's expensive groups before the many short tests can
+    # hide an uneven distribution behind equal totals. Prefer this placement
+    # on exact ties. Unlocked work always goes to the least loaded shard.
+    best, score = _asan_place(items, count, parallel, balance_locks=True)
     if shape:
         high = max(shape.values())
         low = max(max(chains.values(), default=0.0) for _, _, chains, _ in items)
-        low = max(low, high / SHARD_COUNTS["asan"], 1e-9)
+        low = max(low, high / count)
+        # Load-first placement with progressively tighter caps can improve
+        # the wall time if one shard already has a large unlocked suite.
+        average = sum(item[0] for item in items) / count
         steps = 24
         for step in range(steps + 1):
+            # The longest individual test is fixed. Reaching both other
+            # lower bounds proves no further placement can improve the score.
+            _, peak, load = score
+            if peak <= low and load <= average:
+                break
             cap = high * (low / high) ** (step / steps) if high > low else high
-            attempt = _asan_place(items, SHARD_COUNTS["asan"], parallel, cap)
-            if attempt is not None and attempt[1] < best[1]:
-                best = attempt
+            attempt = _asan_place(items, count, parallel, cap)
+            if attempt is not None and attempt[1] < score:
+                best, score = attempt
     owners = {}
-    for owner, (_, _, _, group) in zip(best[0], items):
+    for owner, (_, _, _, group) in zip(best, items):
         owners.update((name, owner) for name in group)
     assignments = [[name for name in eligible if owners[name] == owner] for owner in range(SHARD_COUNTS["asan"])]
     validate_union(eligible, assignments)

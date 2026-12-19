@@ -7,6 +7,7 @@
 #include "core/EngineVersion.h"
 #include "core/StrictNumeric.h"
 #include "debug/widgets/DeveloperWidgetUi.h"
+#include "input/UiInputSettings.h"
 #include "luminumbra_common/core/CaptureContentPaths.h"
 #include "luminumbra_common/core/FramePacing.h"
 #include "rendering/PixelIo.h"
@@ -388,13 +389,11 @@ void RmlUiManager::Update() {
             m_lastWidth = width;
             m_lastHeight = height;
         }
-        // Preserve the user multiplier independently of the viewport scale.
-        const float density = std::max(
-            0.875f,
-            std::min(static_cast<float>(width) / 1040.0f, static_cast<float>(height) / 720.0f));
-        const float user = m_settingsBridge.GetUiScale ? m_settingsBridge.GetUiScale() : 1.0f;
-        if (m_density != density * user) {
-            m_density = density * user;
+        const Input::UiInputSettings settings{
+            .ui_scale = m_settingsBridge.GetUiScale ? m_settingsBridge.GetUiScale() : 1.0f};
+        const float density = settings.Density(width, height);
+        if (m_density != density) {
+            m_density = density;
             m_context->SetDensityIndependentPixelRatio(m_density);
         }
         ProcessDocumentLoadRequest();
@@ -2114,31 +2113,6 @@ bool RmlUiManager::HasTextInputFocus() const {
     const auto type = focus->GetAttribute<Rml::String>("type", "text");
     return type == "text" || type == "password" || type == "number" || type == "search" ||
            type == "email" || type == "url" || type == "tel";
-}
-
-void RmlUiManager::PollController(bool enabled) {
-    GLFWgamepadstate state{};
-    unsigned pressed = 0;
-    constexpr std::pair<int, int> mapping[] = {{GLFW_GAMEPAD_BUTTON_DPAD_UP, GLFW_KEY_UP},
-                                               {GLFW_GAMEPAD_BUTTON_DPAD_DOWN, GLFW_KEY_DOWN},
-                                               {GLFW_GAMEPAD_BUTTON_DPAD_LEFT, GLFW_KEY_LEFT},
-                                               {GLFW_GAMEPAD_BUTTON_DPAD_RIGHT, GLFW_KEY_RIGHT},
-                                               {GLFW_GAMEPAD_BUTTON_A, GLFW_KEY_ENTER},
-                                               {GLFW_GAMEPAD_BUTTON_B, GLFW_KEY_ESCAPE},
-                                               {GLFW_GAMEPAD_BUTTON_RIGHT_BUMPER, GLFW_KEY_TAB}};
-    if (enabled && glfwGetGamepadState(GLFW_JOYSTICK_1, &state)) {
-        for (const auto& [button, key] : mapping) {
-            const auto mask = 1u << static_cast<unsigned>(button);
-            if (state.buttons[button] != GLFW_PRESS)
-                continue;
-            pressed |= mask;
-            if (!(m_padButtons & mask)) {
-                KeyCallback(m_window, key, 0, GLFW_PRESS, 0);
-                KeyCallback(m_window, key, 0, GLFW_RELEASE, 0);
-            }
-        }
-    }
-    m_padButtons = pressed;
 }
 
 // --- Static GLFW Callbacks ---

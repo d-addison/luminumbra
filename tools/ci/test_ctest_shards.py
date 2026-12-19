@@ -27,6 +27,12 @@ SPEC = importlib.util.spec_from_file_location("ctest_shards", Path(__file__).wit
 shards = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(shards)
 
+# The live shard widths, captured before any test narrows a profile.
+LIVE_SHARD_COUNTS = dict(shards.SHARD_COUNTS)
+# Planner mechanics below use small synthetic rosters pinned to the historical
+# three-shard ASan width; LIVE_SHARD_COUNTS and the live-width tests cover five.
+SYNTHETIC_ASAN_SHARDS = 3
+
 # The heavy-only selection holds two tests, so any profile with more shards than
 # that cannot give every shard work and refuses the plan.
 HEAVY_REFUSING = frozenset(profile for profile, count in shards.SHARD_COUNTS.items()
@@ -45,6 +51,9 @@ def test(name, **properties):
 
 class CTestShardTests(unittest.TestCase):
     def setUp(self):
+        width = patch.dict(shards.SHARD_COUNTS, asan=SYNTHETIC_ASAN_SHARDS)
+        width.start()
+        self.addCleanup(width.stop)
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
@@ -145,6 +154,7 @@ class CTestShardTests(unittest.TestCase):
                 self.assertEqual(output.read_bytes(), sentinel)
 
     def test_policy_cli_publication_and_resolved_execution_preserve_fixture_contract(self):
+        self.use_live_asan_width()
         output = self.root / "step-output"
         sentinel = b"sentinel=retained\nprefab=true\n"
         resolved = self.root.resolve()
@@ -874,6 +884,84 @@ class CTestShardTests(unittest.TestCase):
         self.assertEqual(unlocked, self.summed_only_placement(free, timings)[0])
         self.assertEqual([row[2] for row in shards.asan_forecast(free, unlocked, timings)], [0, 0, 0])
 
+    def test_asan_spreads_a_chain_that_greedy_load_caps_cannot_fit(self):
+        # The 5-second free case takes a slot before the two equally expensive
+        # lock holders. Greedy placement then cannot fit the final locked pair
+        # under a cap of 12, even though the chain divides exactly three ways.
+        timings = dict(zip("ABCDEFGHIJ", (4, 5, 3, 6, 5, 5, 1, 9, 2, 2)))
+        rows = [test(name, RESOURCE_LOCK=["luminumbra_gl_context"]) if name not in "BG" else test(name)
+                for name in timings]
+        summed, _ = self.summed_only_placement(rows, timings)
+        self.assertEqual(max(row[4] for row in shards.asan_forecast(rows, summed, timings)), 15)
+        parts = shards.partition(rows, list(timings), "asan", timings)
+        self.assertEqual([(row[2], row[4]) for row in shards.asan_forecast(rows, parts, timings)],
+                         [(12, 12)] * 3)
+        self.assertEqual(parts, self.relationship_oracle(rows, list(timings), "asan", timings))
+
+    def test_asan_render_fixture_and_sparse_timing_forecast(self):
+        # Ask CTest for the actual runner locks, implicit setup dependencies and
+        # synthetic asset roots. The imported target is never built or run.
+        source = (ROOT / "test/CMakeLists.txt").read_text(encoding="utf-8")
+        registrations = source[source.index("# Ordinary test lanes need no downloaded game art."):]
+        (self.root / "CMakeLists.txt").write_text(
+            'cmake_minimum_required(VERSION 3.20)\nproject(RenderShards LANGUAGES NONE)\nenable_testing()\n'
+            'set(LUMINUMBRA_ENABLE_ASAN ON)\n'
+            f'set(Python3_EXECUTABLE [=[{Path(sys.executable).as_posix()}]=])\n'
+            'add_executable(luminumbra_client_app IMPORTED)\n'
+            'set_target_properties(luminumbra_client_app PROPERTIES IMPORTED_LOCATION "${Python3_EXECUTABLE}")\n'
+            + registrations, encoding="utf-8")
+        build = self.root / "build"
+        subprocess.run(["cmake", "-S", str(self.root), "-B", str(build), "-G", "Ninja"],
+                       capture_output=True, check=True, timeout=CMAKE_CONFIGURE_GUARD_SECONDS)
+        result = subprocess.run(["ctest", "--test-dir", str(build), "--show-only=json-v1"],
+                                capture_output=True, check=True, timeout=HANG_GUARD_SECONDS)
+        rows = shards.inventory(json.loads(result.stdout))
+        props = {row["name"]: {p["name"]: p["value"] for p in row["properties"]} for row in rows}
+        setups = {row["name"]: row["command"][-1] for row in rows if "FIXTURES_SETUP" in props[row["name"]]}
+        runners = [row for row in rows if "--assets" in row["command"]]
+        self.assertEqual(len(runners), 18)
+        self.assertEqual(len(setups), 3)
+        self.assertEqual(len(set(setups.values())), 3)
+        for row in runners:
+            properties = props[row["name"]]
+            setup, = properties["DEPENDS"]
+            self.assertEqual(properties["FIXTURES_REQUIRED"], props[setup]["FIXTURES_SETUP"])
+            self.assertEqual(row["command"][row["command"].index("--assets") + 1], setups[setup])
+            self.assertEqual(properties["RESOURCE_LOCK"], ["luminumbra_gl_context"])
+            self.assertGreater(properties["COST"], 0)
+
+        # Like asan_timings.json, only a few hundred tests have observations.
+        # Freeze the runner seconds in registration order, including four gaps.
+        seconds = (68, 35, 36, 22, 14, 4, 4, None, None, None, None, 9, 11, 4, 35, 19, 56, 63)
+        timings = {row["name"]: cost for row, cost in zip(runners, seconds) if cost}
+        # The parity suite and a second lock each form a large, indivisible
+        # group. Together they steer sum-only placement onto the third shard.
+        rows.extend(test(name, COST=830, LABELS=["heavy"]) for name in sorted(shards.HEAVY_NAMES))
+        timings.update(dict(zip(sorted(shards.HEAVY_NAMES), (288, 77))))
+        for index in range(48):
+            name = f"Offline{index}"
+            rows.append(test(name, RESOURCE_LOCK=["source"]))
+            timings[name] = 8
+        for index in range(9460):
+            name = f"Native.Case{index:04}"
+            row = test(name, RESOURCE_LOCK=["luminumbra_gl_context"]) if index < 1260 else test(name)
+            row["command"].append("--gtest_filter=" + name)
+            rows.append(row)
+            if index < 60 or 1260 <= index < 1660:
+                timings[name] = 10
+        rows.extend(test(f"Script{index}") for index in range(600))
+        names = [row["name"] for row in rows]
+        parts = shards.partition(rows, names, "asan", timings)
+        shards.validate_union(names, parts)
+        for part in map(set, parts):
+            self.assertEqual(len(part & setups.keys()), 1)
+            for name in part & props.keys():
+                self.assertTrue(set(props[name].get("DEPENDS", [])) <= part)
+        forecast = shards.asan_forecast(rows, parts, timings)
+        # 8,586 total seconds at parallel 2, with 1,284 on the GL lock.
+        self.assertEqual([row[4] for row in forecast], [1431] * 3)
+        self.assertEqual([row[2] for row in forecast], [428] * 3)
+
     def test_asan_forecast_is_the_larger_of_chain_summed_share_and_longest_test(self):
         gl = ["luminumbra_gl_context"]
         rows = [test("ChainA", RESOURCE_LOCK=gl), test("ChainB", RESOURCE_LOCK=gl), test("Wide0"), test("Wide1"),
@@ -885,10 +973,14 @@ class CTestShardTests(unittest.TestCase):
                          [(2, 600, 600, "luminumbra_gl_context", 600),
                           (4, 400, 0.0, "", 200),
                           (1, 900, 0.0, "", 900)])
+        lines = shards.asan_forecast_text(rows, parts, timings).splitlines()
+        self.assertIn("longest lock chain 600 s on luminumbra_gl_context", lines[1])
+        self.assertIn("longest lock chain 0 s", lines[2])
         with self.assertRaisesRegex(ValueError, "invalid timings"):
             shards.asan_forecast(rows, parts, {"ChainA": 0})
 
     def test_asan_plan_cli_prints_the_predicted_wall_time_of_every_shard(self):
+        self.use_live_asan_width()
         rows = self.policy_roster("asan") + self.locked_chain_rows()
         timing_path = self.root / "timings.json"
         timing_path.write_text(json.dumps(self.LOCKED_CHAIN_TIMINGS), encoding="utf-8")
@@ -904,7 +996,7 @@ class CTestShardTests(unittest.TestCase):
             manifest = shards.read_json(self.root / "ctest.partition.json")
             expected = shards.asan_forecast_text(rows, manifest["partitions"], self.LOCKED_CHAIN_TIMINGS, shard)
             self.assertIn(expected, result.stdout)
-            self.assertEqual(result.stdout.count("predicted wall"), 3)
+            self.assertEqual(result.stdout.count("predicted wall"), LIVE_SHARD_COUNTS["asan"])
             self.assertIn("(this job)", result.stdout.splitlines()[shard])
         self.assertEqual(len({text.replace(" (this job)", "") for text in outputs.values()}), 1)
         gcc = self.write_plan(self.root / "gcc", 1, tests=self.policy_roster("gcc"), profile="gcc")
@@ -1000,6 +1092,7 @@ class CTestShardTests(unittest.TestCase):
         shards.validate_union(names, parts)
 
     def test_asan_workflow_timings_reach_cli_plans_and_evidence(self):
+        self.use_live_asan_width()
         workflow = (ROOT / ".github/workflows/asan.yml").read_text(encoding="utf-8")
         command = shlex.split(next(line.strip() for line in workflow.splitlines()
                                   if line.strip().startswith("python3 tools/ci/ctest_shards.py plan ")))
@@ -1270,7 +1363,9 @@ class CTestShardTests(unittest.TestCase):
             self.assertEqual({path: path.read_bytes() for path in self.root.iterdir()}, before)
 
     def test_every_profile_partitions_into_its_planned_count_of_nonempty_shards(self):
-        self.assertEqual(shards.SHARD_COUNTS, {"asan": 3, "gcc": 3, "msvc": 2, "ucrt64": 2})
+        # ASan runs five shards so the worst shard's test phase leaves the 90-minute job limit headroom.
+        self.assertEqual(LIVE_SHARD_COUNTS, {"asan": 5, "gcc": 3, "msvc": 2, "ucrt64": 2})
+        self.use_live_asan_width()
         for profile in shards.PROFILES:
             tests = self.policy_roster(profile)
             names = [row["name"] for row in tests]
@@ -1765,6 +1860,10 @@ class CTestShardTests(unittest.TestCase):
         self.assertNotIn("-I", invoke.call_args_list[1].args[0])
         self.assertIn("--show-only=json-v1", invoke.call_args_list[0].args[0])
 
+    def use_live_asan_width(self):
+        # Subprocess CLI runs always plan at the live width; keep in-process checks aligned.
+        shards.SHARD_COUNTS["asan"] = LIVE_SHARD_COUNTS["asan"]
+
     def test_cli_missing_suite_and_invalid_shard_refuse_without_mutation(self):
         for file in ("ctest.all.json", "ctest.inventory.json"):
             (self.root / file).write_text(json.dumps({"tests": self.tests}), encoding="utf-8")
@@ -1773,7 +1872,9 @@ class CTestShardTests(unittest.TestCase):
                                     (["--shard", "0", "--profile", "asan"], 1),
                                     (["--shard", "3", "--profile", "msvc"], 1),
                                     (["--shard", "3", "--profile", "ucrt64"], 1),
-                                    (["--shard", "4"], 2)):
+                                    (["--shard", "4"], 1),
+                                    # argparse admits shards up to the widest live profile.
+                                    (["--shard", str(max(LIVE_SHARD_COUNTS.values()) + 1)], 2)):
             result = subprocess.run([sys.executable, "-I", "-B", script, "plan", "--directory", str(self.root),
                                      *arguments], capture_output=True, text=True, timeout=HANG_GUARD_SECONDS, encoding="utf-8")
             self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
@@ -2765,17 +2866,18 @@ runpy.run_path(script, run_name='__main__', init_globals={'OwnedCases': OwnedCas
                 components.append(tuple(sorted(component)))
         owners = {}
         if profile == "asan":
-            weights = {row["name"]: (timings or {}).get(row["name"], next(
-                (prop["value"] for prop in row.get("properties", []) if prop["name"] == "COST"), 1) or 1)
-                       for row in rows}
+            weights = {}
             held = {}
             for row in rows:
+                fallback = 0.25 if any(arg.startswith("--gtest_filter=") for arg in row["command"]) else 1
+                cost = next((prop["value"] for prop in row.get("properties", []) if prop["name"] == "COST"), 0)
+                weights[row["name"]] = (timings or {}).get(row["name"], cost or fallback)
                 for prop in row.get("properties", []):
                     if prop["name"] == "RESOURCE_LOCK":
                         held[row["name"]] = set(prop["value"])
             ordered = sorted(components, key=lambda group: (-sum(weights[name] for name in group), group))
 
-            def place(cap):
+            def place(cap, spread=False):
                 loads, chains, tallest = [0.0] * 3, [{} for _ in range(3)], [0.0] * 3
                 chosen = {}
                 for component in ordered:
@@ -2787,18 +2889,22 @@ runpy.run_path(script, run_name='__main__', init_globals={'OwnedCases': OwnedCas
                                    if all(chains[index].get(lock, 0.0) + value <= cap for lock, value in own.items())]
                     if not open_shards:
                         return None
-                    owner = min(open_shards, key=lambda index: (loads[index], index))
+                    def priority(index):
+                        chain = max((chains[index].get(lock, 0.0) + value for lock, value in own.items()), default=0)
+                        return (chain if spread else 0, loads[index], index)
+
+                    owner = min(open_shards, key=priority)
                     chosen.update((name, owner) for name in component)
                     loads[owner] += sum(weights[name] for name in component)
                     tallest[owner] = max([tallest[owner], *(weights[name] for name in component)])
                     for lock, value in own.items():
                         chains[owner][lock] = chains[owner].get(lock, 0.0) + value
                 wall = max(max(loads[index] / 2, tallest[index], *chains[index].values(), 0.0) for index in range(3))
-                return wall, chosen
+                peak = max((value for chain in chains for value in chain.values()), default=0)
+                return (wall, peak, max(loads)), chosen
 
-            # Independent restatement: uncapped by-load placement, then caps from
-            # the full lock chain down to a third of it; the lowest wall wins.
-            best = place(float("inf"))
+            # Try spreading by lock, then cap the load-first placement.
+            best = place(float("inf"), spread=True)
             totals = {}
             for component in ordered:
                 for name in component:
@@ -2813,7 +2919,7 @@ runpy.run_path(script, run_name='__main__', init_globals={'OwnedCases': OwnedCas
                         for lock in held.get(name, ()):
                             own[lock] = own.get(lock, 0.0) + weights[name]
                     widest = max([widest, *own.values()])
-                low = max(high / 3, widest, 1e-9)
+                low = max(high / 3, widest)
                 for step in range(25):
                     attempt = place(high * (low / high) ** (step / 24) if high > low else high)
                     if attempt is not None and attempt[0] < best[0]:

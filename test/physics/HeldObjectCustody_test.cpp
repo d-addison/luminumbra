@@ -592,10 +592,18 @@ void CheckDrop(bool downed) {
 
 void CheckMovingOccupant() {
     Course c;
+    // Approach across the drop lane, prone under the carried parcel. The
+    // old diagonal standing route now hits the carrier before the drop.
+    auto& npc = *c.registry.Find(kNpc);
+    auto start = npc.ledger.state();
+    start.position_mm[2] = 600;
+    start.posture = static_cast<std::uint8_t>(Stance::Prone);
+    npc.ledger = IntentLedger(start, c.profile->verbs);
+    npc.shapes = c.stances.sets[2];
     c.Tick({Action(1, verbs::kGrab, kParcel)});
-    // This later key moves from (-500,0,0) to the drop point during
-    // the current tick. Looking only at its Read pose would miss it.
-    c.registry.Find(kNpc)->pending.push_back({1, kDown, {19500, 0, 18000}});
+    // Looking only at the Read pose would miss this later key's occupancy.
+    EXPECT_EQ(c.State(kNpc).position_mm[0], -500);
+    c.registry.Find(kNpc)->pending.push_back({1, kDown, {19500, 0, 0}});
     c.Tick({Address(2, HandVerb::Drop, 1)});
     EXPECT_EQ(c.State(kNpc).position_mm[0], 150);
     EXPECT_EQ(c.State(kNpc).position_mm[2], 600);

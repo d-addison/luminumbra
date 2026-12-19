@@ -4,6 +4,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include <algorithm>
 #include <cmath>
 #include <map>
 #include <set>
@@ -84,6 +85,7 @@ GroundCover GroundCover::Compile(const Json& document,
                     variants.size() <= 256 - table.cards.size(),
                 "invalid cover variants " + key);
         CoverKey group{table.cards.size(), variants.size(), Positive(profile, "weight"), 0};
+        float clearance = 0;
         for (const auto& variant : variants) {
             auto card = Card(variant, key);
             card.part = part;
@@ -107,8 +109,13 @@ GroundCover GroundCover::Compile(const Json& document,
             // for both packers, including the zero-wind fast path.
             card.tip_weight = std::round(wind[1] * 255.0f) / 255.0f;
             card.sways = card.tip_weight > 0;
+            clearance = std::max(clearance, 1.2f * (card.half_width + 0.45f * card.height));
             table.cards.push_back(std::move(card));
         }
+        // Reserve room for the largest shape in the key. Reweighting the
+        // variants must not add or remove anchors along the spawn route.
+        for (auto i = group.first; i < table.cards.size(); ++i)
+            table.cards[i].route_clearance = clearance;
         Require(std::isfinite(group.variant_weight), "variant weight overflow " + key);
         groups.emplace(key, group);
     }

@@ -25,6 +25,12 @@ run, replay, and network comparisons meaningful. Work may execute concurrently,
 but availability and activation of authoritative state must be derived from
 deterministic inputs rather than wall-clock completion order.
 
+Paired server smoke runs can enforce an operator profile against deterministic
+per-tick work and peak CPU payload bytes. Sampling occurs after activation and
+water publication. The profile checks read completed work and leave simulation
+order, save bytes and hashes unchanged. The separate scheduler configuration
+retains its existing authority and compatibility rules.
+
 The common engine groups functionality by responsibility:
 
 - `world/` owns spatial data: chunks, meshing, biome/erosion tables, far-LOD

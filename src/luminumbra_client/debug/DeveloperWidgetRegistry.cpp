@@ -374,6 +374,13 @@ std::vector<WidgetDef> BuiltinDeveloperWidgets() {
         false,
         -1,
         false);
+    add("world.regions",
+        "Region ledger",
+        "Inspection",
+        "Inspect active, reduced and frozen regions, field pages and water cursors",
+        false,
+        -1,
+        false);
     add("world.creature_labels",
         "Creature labels",
         "Inspection",
@@ -408,6 +415,13 @@ std::vector<WidgetDef> BuiltinDeveloperWidgets() {
         "Materials and textures",
         "Assets",
         "Inspect surface properties and texture bindings",
+        false,
+        -1,
+        false);
+    add("assets.kits",
+        "Kit browser",
+        "Assets",
+        "Preview pinned parts, LODs and finish classes in the current world",
         false,
         -1,
         false);

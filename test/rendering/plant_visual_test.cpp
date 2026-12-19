@@ -34,7 +34,7 @@ entt::entity Plant(entt::registry& registry) {
     registry.emplace<C::TransformComponent>(plant).position = {0, 0, 0};
     registry.emplace<C::PlantGenomeComponent>(plant).genes.fill(0.5f);
     auto& growth = registry.emplace<C::PlantGrowthComponent>(plant);
-    growth.species_id = F::SpeciesId16("wheat");
+    growth.species_id = F::SpeciesId16("annual");
     growth.stage = static_cast<std::uint8_t>(C::PlantStage::Mature);
     registry.emplace<C::GrazeableComponent>(plant);
     return plant;
@@ -50,7 +50,7 @@ protected:
         ASSERT_NO_FATAL_FAILURE(FoliageRebuildTest::SetUp());
         ASSERT_TRUE(state.live.load(palette));
         pass.init_buffers();
-        ASSERT_NE(pass.vertex_buffer(), 0u);
+        ASSERT_TRUE(pass.has_buffers());
     }
     void TearDown() override {
         pass.destroy_buffers();
@@ -64,13 +64,7 @@ protected:
     // The trace keeps the growth stage and topology fixed. Inspect the actual
     // world-space vertices so a cache-key change alone cannot satisfy it.
     std::vector<PlantProcgenPass::Vertex> Vertices() const {
-        const auto vertices = pass.vertex_buffer();
-        GLint bytes = 0;
-        glGetNamedBufferParameteriv(vertices, GL_BUFFER_SIZE, &bytes);
-        std::vector<PlantProcgenPass::Vertex> mesh(static_cast<std::size_t>(bytes) /
-                                                   sizeof(PlantProcgenPass::Vertex));
-        glGetNamedBufferSubData(
-            vertices, 0, static_cast<GLsizeiptr>(mesh.size() * sizeof(mesh.front())), mesh.data());
+        auto mesh = pass.read_vertex_store();
         EXPECT_EQ(glGetError(), GL_NO_ERROR);
         return mesh;
     }
@@ -161,7 +155,7 @@ TEST_F(PlantVisualTest, ReloadReproducesUploadedVerticesDespiteDifferentHandles)
 TEST_F(PlantVisualTest, SpeciesAndBandSelectTheProfileAndShareOneCoverSound) {
     F::SpeciesRegistry species;
     std::vector<std::string> errors;
-    ASSERT_EQ(species.LoadFromDirectory(palette.parent_path() / "species", errors), 6u);
+    ASSERT_EQ(species.LoadFromDirectory(palette.parent_path() / "species", errors), 2u);
     ASSERT_TRUE(errors.empty());
     ASSERT_EQ(species.all().size(), state.live.profiles.size());
     const auto kit = nlohmann::json::parse(
@@ -196,12 +190,12 @@ TEST_F(PlantVisualTest, SpeciesAndBandSelectTheProfileAndShareOneCoverSound) {
         ASSERT_EQ(Bake(), 1u);
         EXPECT_NEAR(Height(), healthy * profile.scale[0], 1e-5f);
     }
-    growth.species_id = F::SpeciesId16("wheat");
+    growth.species_id = F::SpeciesId16("annual");
     ASSERT_EQ(Bake(), 1u);
-    const auto wheat = Height();
-    growth.species_id = F::SpeciesId16("maize");
+    const auto annual = Height();
+    growth.species_id = F::SpeciesId16("perennial");
     ASSERT_EQ(Bake(), 1u);
-    EXPECT_NE(Height(), wheat);
+    EXPECT_NE(Height(), annual);
 
     // A promoted plant can lack grazing state. Keep its original stage and
     // colors even when a cover profile exists for the species.

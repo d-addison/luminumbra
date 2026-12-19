@@ -54,6 +54,14 @@ up to 64 to the stereo mix. Contacts, footsteps, warnings and events take
 priority, then lower site IDs win ties. Other spatial calls use their handle
 as the ID. A displaced loop can resume when capacity returns.
 
+## Atlas surface and cover fixtures
+
+Each of the nine scatter keys in `data/common/foliage/scatter_set.json`
+has two rooted card shapes. These are hand-authored stand-ins. The kit GLBs
+encode distance levels and do not count as producer variations. The selection
+test checks all 18 shapes without changing key shares or candidate density.
+The full-ring test counts submitted triangles and draws on both paths.
+
 ## Living plant variants
 
 The pinned `atlas-fixture-v1` shares `near.glb` and `far.glb` across scatter
@@ -72,8 +80,9 @@ patch rustle across bands and distance levels.
 | `sungourd` | `scrub` |
 | `wheat` | `tuft` |
 
-Until those variants arrive, the client uses procedural stand-ins from
-`plant_visual` in `data/common/foliage/scatter_set.json`. Each
+The client uses procedural stand-ins from `plant_visual` in the selected
+`scatter_set.json`. The [optional foliage pack](@ref optional-foliage-profiles)
+supplies authored mappings. The engine palette maps two synthetic species. Each
 `luminumbra.plant_visual.v1` row names a species and a cover profile.
 Its three scale factors apply to the plant's current growth stage. Standing
 biomass below 25% selects grazed, 25% to below 75% selects recovering, and
@@ -101,9 +110,10 @@ Extraction stages under `--root` (default `build/parts-library/`) and publishes
 `<key>/<sha256>/` only after the exact inventory and hashes pass.
 
 CTest runs the bundle controls and admits every kit. It validates each distinct
-GLB with `tools/blender/validate_glb.py`, calls `LoadWorldContentKit` with the
+GLB against the [kit GLB profile](@ref prop-kit-glb-profiles) with
+`tools/blender/validate_glb.py --profile kit`, calls `LoadWorldContentKit` with the
 shipping Atlas table, bindings and reviewed pin, then reads back the mesh and
-any clips produced by `asset_processor`. No Blender installation is required.
+any clips produced by `asset_processor` with `--kit`. No Blender installation is required.
 For each pinned sound file, the checker joins the candidate to the shipping
 bank and runs `PartAudio.*` against those bindings. The suite uses temporary
 mono PCM and the null device at 48 kHz with 480 frames per callback. It

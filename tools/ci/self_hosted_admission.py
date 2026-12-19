@@ -4,8 +4,8 @@
 The caller supplies host-owned launch policy, never workflow environment or paths.
 The authenticated listener sends one length-prefixed normalized assignment and
 half-closes the channel. The worker adapter reads that exact assignment on stdin.
-No stock runner hook calls this module; installation requires a listener adapter.
-The caller owns cancellation, descendant containment and reaping after launch.
+No stock runner hook calls this module. self_hosted_listener.py supplies the
+one-shot supervisor, including cancellation, containment and reaping.
 """
 
 from dataclasses import dataclass
@@ -65,6 +65,22 @@ def valid_job_id(value):
             and value != "00000000-0000-0000-0000-000000000000")
 
 
+def absolute_path(value):
+    require(type(value) is str and 1 < len(value) <= 4096 and value.isprintable(), "invalid host path")
+    path = PurePosixPath(value)
+    require(path.root == "/" and str(path) == value and ".." not in path.parts
+            and len(path.parts) <= 64, "canonical absolute path required")
+    return path
+
+
+def validate_command(command):
+    require(isinstance(command, tuple) and 1 <= len(command) <= 64, "invalid worker command")
+    # At most 64 arguments of 4096 characters; no shell or PATH lookup occurs.
+    require(all(type(arg) is str and 0 < len(arg) <= 4096 and "\0" not in arg for arg in command),
+            "invalid worker arguments")
+    absolute_path(command[0])
+
+
 def validate_plan(plan):
     require(type(plan.enabled) is str and plan.enabled.lower() == "true", "LUM_SELF_HOSTED is off")
     require(valid_job_id(plan.job_id) and positive_integer(plan.run_id) and positive_integer(plan.run_attempt),
@@ -74,13 +90,7 @@ def validate_plan(plan):
     require(positive_integer(plan.worker_uid) and plan.worker_uid < 2**31
             and plan.worker_uid != plan.listener_uid, "worker account must be separate")
     require(positive_integer(plan.worker_gid) and plan.worker_gid < 2**31, "invalid worker group")
-    require(isinstance(plan.command, tuple) and 1 <= len(plan.command) <= 64, "invalid worker command")
-    # At most 64 arguments of 4096 characters; no shell or PATH lookup occurs.
-    require(all(type(arg) is str and 0 < len(arg) <= 4096 and "\0" not in arg for arg in plan.command),
-            "invalid worker arguments")
-    path = PurePosixPath(plan.command[0])
-    require(path.root == "/" and str(path) == plan.command[0] and ".." not in path.parts
-            and len(path.parts) <= 64, "worker requires a canonical absolute path")
+    validate_command(plan.command)
 
 
 def unique_object(pairs):
@@ -95,13 +105,17 @@ def invalid_constant(_value):
     raise Denied("non-JSON number")
 
 
-def validate_assignment(data, plan):
+def parse_json(data):
     require(0 < len(data) <= MAX_JSON, "invalid assignment size")
     try:
-        assignment = json.loads(data.decode("utf-8"), object_pairs_hook=unique_object,
-                                parse_constant=invalid_constant)
+        return json.loads(data.decode("utf-8"), object_pairs_hook=unique_object,
+                          parse_constant=invalid_constant)
     except (ValueError, RecursionError) as error:
         raise Denied("invalid assignment JSON") from error
+
+
+def validate_assignment(data, plan):
+    assignment = parse_json(data)
     require(type(assignment) is dict and set(assignment) == ASSIGNMENT_FIELDS, "unknown or missing metadata")
     require(all(assignment[field] == getattr(plan, field) for field in IDENTITY_FIELDS), "assignment binding mismatch")
     require(valid_job_id(assignment["job_id"]), "invalid job id")
@@ -132,12 +146,13 @@ def remaining(deadline):
     return value
 
 
-def receive_assignment(channel, plan, deadline):
+def peer_credentials(channel):
     require(channel.family == socket.AF_UNIX and channel.type == socket.SOCK_STREAM, "private Unix stream required")
     credentials = channel.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
-    pid, uid, gid = struct.unpack("3i", credentials)
-    require((pid, uid) == (plan.listener_pid, plan.listener_uid) and gid != plan.worker_gid, "unauthenticated listener")
+    return struct.unpack("3i", credentials)
 
+
+def receive_frame(channel, deadline):
     def read_exact(size):
         data = bytearray()
         # Each successful read consumes at least one byte of the 64 KiB budget.
@@ -153,33 +168,47 @@ def receive_assignment(channel, plan, deadline):
     data = read_exact(size)
     channel.settimeout(remaining(deadline))
     require(channel.recv(1) == b"", "multiple assignments on one channel")
+    return data
+
+
+def receive_assignment(channel, plan, deadline):
+    pid, uid, gid = peer_credentials(channel)
+    require((pid, uid) == (plan.listener_pid, plan.listener_uid) and gid != plan.worker_gid, "unauthenticated listener")
+    data = receive_frame(channel, deadline)
     validate_assignment(data, plan)
     return data
 
 
-def open_worker(path):
+def open_protected(path, *, directory=False, executable=False):
     # Retain directory descriptors and open each component without symlinks.
     # All ancestors and the ELF worker must be root-owned and job-unwritable.
+    parts = absolute_path(path).parts[1:]
     descriptor = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
     try:
-        parts = PurePosixPath(path).parts[1:]
         for index, part in enumerate(parts):
             parent = os.fstat(descriptor)
-            require(parent.st_uid == 0 and not parent.st_mode & 0o022, "unprotected worker directory")
+            require(parent.st_uid == 0 and not parent.st_mode & 0o022, "unprotected parent directory")
             flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
-            if index + 1 < len(parts):
+            if directory or index + 1 < len(parts):
                 flags |= os.O_DIRECTORY
             child = os.open(part, flags, dir_fd=descriptor)
             os.close(descriptor)
             descriptor = child
         info = os.fstat(descriptor)
-        require(stat.S_ISREG(info.st_mode) and info.st_uid == 0 and not info.st_mode & 0o6022
-                and info.st_mode & 0o111, "unprotected worker executable")
-        require(os.read(descriptor, 4) == b"\x7fELF", "native ELF worker required")
+        expected = stat.S_ISDIR if directory else stat.S_ISREG
+        require(expected(info.st_mode) and info.st_uid == 0 and not info.st_mode & 0o022,
+                "unprotected host path")
+        if executable:
+            require(not info.st_mode & 0o6000 and info.st_mode & 0o111, "unprotected worker executable")
+            require(os.read(descriptor, 4) == b"\x7fELF", "native ELF worker required")
         return descriptor
     except BaseException:
         os.close(descriptor)
         raise
+
+
+def open_worker(path):
+    return open_protected(path, executable=True)
 
 
 def launch(channel, plan):
@@ -193,6 +222,14 @@ def launch(channel, plan):
     validate_plan(plan)
     deadline = time.monotonic() + ADMISSION_SECONDS
     data = receive_assignment(channel, plan, deadline)
+    return spawn_worker(data, plan, deadline)
+
+
+def spawn_worker(data, plan, deadline, *, before_spawn=None, cgroup_fd=None):
+    """Trusted callers only. Both ingress paths share the final validation and exec."""
+    require(sys.platform == "linux" and os.geteuid() == 0, "privileged Linux supervisor required")
+    validate_plan(plan)
+    validate_assignment(data, plan)
     worker = open_worker(plan.command[0])
     try:
         # A sealed, anonymous file binds the admitted bytes to this worker only.
@@ -203,10 +240,24 @@ def launch(channel, plan):
             os.lseek(assignment_fd, 0, os.SEEK_SET)
             fcntl.fcntl(assignment_fd, fcntl.F_ADD_SEALS,
                         fcntl.F_SEAL_WRITE | fcntl.F_SEAL_GROW | fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_SEAL)
+
+            def enter_cgroup():
+                # Single-threaded supervisor only. Use the already-open control
+                # before exec so even the first fork inherits containment.
+                if os.write(cgroup_fd, b"0") != 1:
+                    raise OSError("cgroup attach failed")
+                os.close(cgroup_fd)
+                remaining(deadline)
+
+            if before_spawn is not None:
+                before_spawn()
             remaining(deadline)
+            descriptors = (worker,) if cgroup_fd is None else (worker, cgroup_fd)
             return subprocess.Popen(plan.command, executable=f"/proc/self/fd/{worker}",
                                     stdin=assignment_fd, cwd="/", env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"},
-                                    close_fds=True, pass_fds=(worker,), start_new_session=True,
+                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                    close_fds=True, pass_fds=descriptors, start_new_session=True,
+                                    preexec_fn=enter_cgroup if cgroup_fd is not None else None,
                                     user=plan.worker_uid, group=plan.worker_gid, extra_groups=(), umask=0o077)
         finally:
             os.close(assignment_fd)

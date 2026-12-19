@@ -10,10 +10,10 @@
 //             and take the impulses queued by the previous step
 //   Decide    turn the resolved intent into a wanted velocity and a cost
 //   Propose   add the queued impulses to the wanted velocity
-//   Sweep     integrate and constrain against the frozen candidate view
+//   Sweep     constrain against the frozen world and each neighbour's proposed path
 //   PoseBegin pose digest at the tick's start boundary
 //   PoseEnd   pose digest at the settled end boundary
-//   Contacts  resolve neighbour pairs; their impulses wait for the next step
+//   Contacts  evaluate contacts and queue pair impulses for the next step
 //   Settle    debit the cost once and validate the state that would publish
 //   Publish   commit every ledger, then publish one settled record per body
 //
