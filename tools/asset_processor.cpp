@@ -40,6 +40,7 @@
 #include "stb_image_resize2.h"
 
 #include "kit/KitFinish.h"
+#include "kit/KitTextures.h"
 #include "kit/MorphImport.h"
 #include "luminumbra_common/animation/BodyRootPath.h"
 #include "luminumbra_common/animation/RigCompanion.h"
@@ -1392,8 +1393,8 @@ bool process_skinned_gltf(cgltf_data* data,
 //                     halve (floored, min 1) per level, box-filtered from the
 //                     previous level. Layout matches glTexSubImage3D upload.
 //
-// The engine's public texture ABI is .ltex; KTX2 is intentionally outside the
-// supported importer and runtime formats.
+// Ordinary textures retain the .ltex ABI. Kit KTX2 sidecars have an independent
+// encoder and runtime path.
 // ----------------------------------------------------------------------------
 
 constexpr uint32_t kLtexMagic = 0x5845544C; // 'LTEX' little-endian
@@ -1808,7 +1809,8 @@ static bool ProcessMesh(const std::string& input_path, const std::string& output
     }
 
     if (kit) {
-        if (!Luminumbra::Kit::ValidateKitMaterials(*data)) {
+        if (!Luminumbra::Kit::ValidateKitMaterials(*data) ||
+            !Luminumbra::Kit::WriteKitTextures(*data, output_path)) {
             cgltf_free(data);
             return false;
         }
@@ -2023,6 +2025,8 @@ void process_gltf(const std::string& input_path, const std::string& output_path)
 }
 
 int main(int argc, char* argv[]) {
+    if (argc > 1 && std::string_view(argv[1]) == "--decode-ktx2")
+        return Luminumbra::Kit::TextureCommand(argc, argv) ? 0 : 1;
     g_only_primitive = -1;
     g_max_tris = 0;
     if (argc < 3) {
@@ -2074,10 +2078,13 @@ int main(int argc, char* argv[]) {
                 << "Error: The static morph profile accepts no LOD/texture/primitive switches\n";
             return 1;
         }
-        return process_morph_gltf_checked(
-                   argv[1], output_path, kit ? Luminumbra::Kit::ValidateKitMaterials : nullptr)
-                   ? 0
-                   : 1;
+        MorphMaterialCheck check;
+        if (kit)
+            check = [&](const cgltf_data& data) {
+                return Luminumbra::Kit::ValidateKitMaterials(data) &&
+                       Luminumbra::Kit::WriteKitTextures(data, output_path);
+            };
+        return process_morph_gltf_checked(argv[1], output_path, check) ? 0 : 1;
     }
 
     if (ends_with(output_path, ".ltex")) {
