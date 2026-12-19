@@ -29,7 +29,13 @@ CONSUMERS = {
     "ci.yml": ("python-contracts python-floor linux anomaly-sweep gns-compile-probe "
                "diligent-rhi lint fast-compile strict-shard tidy-shard public-tree"),
     "asan.yml": "fast-lane asan-shard",
+    "blender-authoring.yml": "contracts",
+    "devel-compile.yml": "compile",
+    "docs.yml": "doxygen",
+    "game-assets.yml": "acquire",
     "linux-gcc-qualification-build.yml": "build",
+    "performance.yml": "runner-contract preview-frame server-smoke-comparison qualification-capture",
+    "release.yml": "source binary-linux",
 }
 
 

@@ -65,8 +65,11 @@ jobs:
               --rules "${RUNNER_TEMP}/release-rules.json" \
               --branch "${RUNNER_TEMP}/release-branch.json" \
               --statuses "${RUNNER_TEMP}/release-statuses.json"
-      - name: Build source archive, SBOM, and checksums
+      - name: Select pinned Linux toolchain
         shell: bash
+        run: python3 -I -B tools/ci/image/runner.py select
+      - name: Build source archive, SBOM, and checksums
+        shell: python3 -I -B tools/ci/image/runner.py --pipefail run {0}
         run: |
           set -euo pipefail
           mkdir -p dist
@@ -82,14 +85,21 @@ jobs:
           sha256sum "luminumbra-${GITHUB_REF_NAME#v}-source.tar.gz" \
             "luminumbra-${GITHUB_REF_NAME#v}-source.spdx.json" > SHA256SUMS
       - name: Create isolated SBOM validator
-        run: python3 -m venv "${RUNNER_TEMP}/sbom-validator"
+        shell: python3 -I -B tools/ci/image/runner.py run {0}
+        run: |
+          if [ -d /opt/requirements-sbom ]; then
+            ln -s /opt/requirements-sbom "$RUNNER_TEMP/sbom-validator"
+          else
+            python3 -m venv "$RUNNER_TEMP/sbom-validator"
+          fi
       - name: Install SBOM validator dependencies
+        if: env.CI_TOOLCHAIN_IMAGE == ''
         uses: ./tools/ci/packages
         with:
           list: pip/requirements-sbom.txt
           python: ${{ runner.temp }}/sbom-validator/bin/python
       - name: Validate SPDX schema, semantics, and source archive bytes
-        shell: bash
+        shell: python3 -I -B tools/ci/image/runner.py --pipefail run {0}
         run: |
           set -euo pipefail
           # Exact tagged commit's committer time, as in the build step.
@@ -142,9 +152,16 @@ jobs:
     permissions:
       id-token: write
       attestations: write
+    defaults:
+      run:
+        shell: python3 -I -B tools/ci/image/runner.py run {0}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Select pinned Linux toolchain
+        shell: bash
+        run: python3 -I -B tools/ci/image/runner.py select
       - name: Install build dependencies
+        if: env.CI_TOOLCHAIN_IMAGE == ''
         uses: ./tools/ci/packages
         with:
           list: apt/release.txt
@@ -152,9 +169,11 @@ jobs:
         uses: ./tools/ci/sources
         with:
           profile: core
+      - name: Acquire runtime assets for packaging
+        shell: bash
+        run: python3 -I -B tools/assets/acquire.py
       - name: Build and validate package
         run: |
-          python3 -I -B tools/assets/acquire.py
           python3 -I -B tools/ci/rmlui_source.py init --root build/package
           cmake -S . -B build/package "-DPython3_EXECUTABLE=$(python3 -I -B -c 'import sys; print(sys.executable)')" -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF -DENABLE_BINARY_RELEASES=ON -DLUMINUMBRA_WARNINGS_AS_ERRORS=ON -C scratch/offline-init.cmake
           cmake --build build/package --target package --parallel 4
@@ -164,7 +183,7 @@ jobs:
           cd build/package
           sha256sum luminumbra-*.tar.gz luminumbra-linux.spdx.json > SHA256SUMS-linux
       - name: Verify staged binary identity
-        shell: bash
+        shell: python3 -I -B tools/ci/image/runner.py --pipefail run {0}
         run: |
           set -euo pipefail
           python3 -I -B tools/release/check_binary_identity.py --root build/stage --version "${GITHUB_REF_NAME#v}" --commit "$GITHUB_SHA"
