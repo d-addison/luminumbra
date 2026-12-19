@@ -3,6 +3,7 @@
 
 #include "PrefabDigest.h"
 #include "PrefabValidation.h"
+#include "WearFinish.h"
 #include "core/FilesystemPath.h"
 
 #include <algorithm>
@@ -138,16 +139,20 @@ std::shared_ptr<const PrefabMesh> Mesh(std::vector<std::uint8_t> bytes, const Js
     Fields(entry, {"format", "vertices", "triangles", "joints", "bytes", "sha256"});
     auto mesh = std::make_shared<PrefabMesh>();
     Reader reader(bytes);
-    Require(reader.Unsigned() == 0x48534d4c, "Expected static LMSH geometry");
+    const auto magic = reader.Unsigned();
+    Require(magic == 0x48534d4c || magic == 0x33534d4c, "Expected static LMSH or LMS3 geometry");
+    mesh->has_wear = magic == 0x33534d4c;
     mesh->vertex_count = reader.Unsigned();
     mesh->index_count = reader.Unsigned();
     for (int i = 0; i < 3; ++i)
         reader.Float();
     Require(reader.Float() >= 0, "Invalid compiled bounding sphere");
     Require(mesh->vertex_count > 0 && mesh->index_count > 0 && mesh->index_count % 3 == 0 &&
-                bytes.size() == 28ull + 32ull * mesh->vertex_count + 4ull * mesh->index_count,
+                bytes.size() == 28ull + (mesh->has_wear ? 36ull : 32ull) * mesh->vertex_count +
+                                    4ull * mesh->index_count,
             "Invalid compiled mesh extent");
-    Require(entry.at("format") == "LMSH" && entry.at("vertices") == mesh->vertex_count &&
+    Require(entry.at("format") == (mesh->has_wear ? "LMS3" : "LMSH") &&
+                entry.at("vertices") == mesh->vertex_count &&
                 entry.at("triangles") == mesh->index_count / 3 && entry.at("joints") == 0,
             "Compiled mesh metrics disagree with manifest");
     for (std::uint32_t v = 0; v < mesh->vertex_count; ++v) {
@@ -208,7 +213,14 @@ std::shared_ptr<const PrefabMaterial>
 Material(const Json& value,
          const std::map<std::string, std::shared_ptr<const PrefabTexture>>& textures,
          std::set<std::string>& referenced) {
-    Fields(value,
+    // `wear` is optional so every existing material stays valid unchanged.
+    Json fixed = value;
+    Json wear;
+    if (fixed.is_object() && fixed.contains("wear")) {
+        wear = ResolveWear(fixed.at("wear"));
+        fixed.erase("wear");
+    }
+    Fields(fixed,
            {"base_color",
             "metallic",
             "roughness",
@@ -231,6 +243,8 @@ Material(const Json& value,
     Require(maps.is_object() && maps.size() <= 5, "Invalid material texture map");
     auto material = std::make_shared<PrefabMaterial>();
     material->properties = value;
+    if (!wear.is_null())
+        material->properties["wear"] = wear; // Resolved: every knob present.
     Json common_coordinates;
     for (const auto& [role, map] : maps.items()) {
         const bool srgb = role == "baseColorTexture" || role == "emissiveTexture";

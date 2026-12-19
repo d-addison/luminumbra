@@ -19,10 +19,12 @@ struct PrefabBounds {
 };
 
 struct PrefabMesh {
-    std::vector<std::uint8_t> bytes; // Validated, owned LMSH snapshot; no later disk access.
+    std::vector<std::uint8_t>
+        bytes; // Validated, owned LMSH or LMS3 snapshot; no later disk access.
     PrefabBounds bounds;
     std::uint32_t vertex_count = 0;
     std::uint32_t index_count = 0;
+    bool has_wear = false; // LMS3: four wear bytes per vertex follow the indices.
 };
 
 struct PrefabTexture {
