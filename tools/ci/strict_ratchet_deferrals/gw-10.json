@@ -1,1 +1,0 @@
-{"schema": 1, "full_tree_inputs": "e99c1ac6f8ce29a5e57281647a799ff0fad252444daee4d1b8d64fa533141510", "reason": "The waterfall change edits the render pipeline and two passes, so the selection fans out to 1020 compiler-unit pairs. The pairs checked in the fast lane passed strict checks. The required GCC, clang and ASan builds compile every unit."}

@@ -1,1 +1,0 @@
-{"schema": 1, "selection": "f9f6c1eeb716dca027c910e101fb1b6407f9e28250c353490b3536e46b8a4784", "reason": "The box decal pass layer changes the render pipeline header, which selects 140 compiler-unit pairs; the changed sources are covered by the per-file ratchet and clang-tidy jobs."}
