@@ -1812,6 +1812,11 @@ static bool ProcessMesh(const std::string& input_path, const std::string& output
         return false;
     }
 
+    if (kit && output_path.ends_with(".finishes.json")) {
+        const bool ok = Luminumbra::Kit::CompileKitMaterials(*data, output_path);
+        cgltf_free(data);
+        return ok;
+    }
     if (kit) {
         if (!Luminumbra::Kit::ValidateKitMaterials(*data)) {
             cgltf_free(data);
@@ -2059,7 +2064,8 @@ int main(int argc, char* argv[]) {
                      "<output.lmesh|output.ltex|output.lmorph> "
                      "[target_size] [--preview-png] [--max-tris N]"
                   << std::endl;
-        std::cerr << "  --kit: enforce kit GLB material rules for mesh or morph output\n";
+        std::cerr << "  --kit: enforce kit material rules for mesh or morph output, or compile "
+                     "material bindings to .finishes.json\n";
         std::cerr << "  --max-tris N: for.lmesh output, simplify toward N triangles, bounded by "
                      "topology and error (LOD0)"
                   << std::endl;
@@ -2206,6 +2212,10 @@ int main(int argc, char* argv[]) {
             std::cerr << "Error: unrecognized argument '" << arg << "'" << std::endl;
             return 1;
         }
+    }
+    if (output_path.ends_with(".finishes.json") && (!kit || argc != 4)) {
+        ImportError("kit.finish", "Finish readback requires only --kit.");
+        return 1;
     }
     g_max_tris = max_tris;
     if (!ProcessMesh(argv[1], output_path, kit))
