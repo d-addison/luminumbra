@@ -3142,6 +3142,7 @@ bool member_path_allowed(std::string_view relative_path) {
         relative_path == "chunks/region/plant-entities.json" ||
         relative_path == "chunks/region/plant-identities.json" ||
         relative_path == "chunks/region/creature-entities.json" ||
+        relative_path == "chunks/region/container-state.ctn" ||
         relative_path == SimulationPendingState::kMember ||
         relative_path == "chunks/region/ground-objects.json" ||
         relative_path == "chunks/region/field-pages.fpg" ||

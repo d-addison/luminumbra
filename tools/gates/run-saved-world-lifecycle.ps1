@@ -574,7 +574,7 @@ try {
                         $ancestor = [System.IO.Path]::GetDirectoryName($PackageAbs)
                         while ($null -ne $ancestor -and $ancestor.Length -gt 0) {
                             if ((Test-Path -LiteralPath (Join-Path $ancestor "res/shaders/g_buffer.vert")) -and
-                                (Test-Path -LiteralPath (Join-Path $ancestor "data/audio/music.bank.json")) -and
+                                (Test-Path -LiteralPath (Join-Path $ancestor "data/common/albedo_calibration_reference.json")) -and
                                 (Test-Path -LiteralPath (Join-Path $ancestor "worlds/atlas/presets/default.json"))) {
                                 throw "missing-preset would redirect the native runtime root to an ancestor; use an isolated disposable package"
                             }

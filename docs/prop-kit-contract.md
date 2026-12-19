@@ -75,6 +75,85 @@ binding needs every part. The loader takes a `KitLoadOptions` resolver for mater
 IDs, so a prop with no resolver is refused. `tools/assets/asset_kit.py` mirrors the
 loader and its refusal messages; a parity test keeps them aligned.
 
+## Static prop LODs {#prop-kit-generated-lods}
+
+A standalone v2 static prop kit can ship **LOD0 only**. Generation runs at
+admission. Each prop still resolves to four mesh files. This profile covers
+rigid triangle geometry. Keep the existing authored paths for skinned or
+morph pieces, rig sidecars and canopy kits.
+
+### Producer delivery
+
+In the pinned `manifest.json`, set `parts[i].lods` to the authored levels
+only, in order from zero. This example shows the field for a single bake.
+
+```json
+{"lods": [{"level": 0, "glb": "parts/cup/lod0.glb"}]}
+```
+
+For an authored LOD1 append `{"level": 1, "glb": "parts/cup/lod1.glb"}`.
+Levels must stay contiguous. An entry always wins, including its own UVs,
+materials and atlases. The compiler only fills the remaining suffix, always
+from LOD0. Four entries disable generation. A missing, unpinned or invalid
+authored file fails admission. Never list placeholder files or generated
+rows in the delivery. Remove omitted GLBs from the bundle, `glbs` and member
+pins unless another part uses them. Re-pin the changed manifest and archive.
+
+| Producer measurement | Authored level | Omitted level |
+| --- | --- | --- |
+| Triangle count and budget | Keep the measured count and approved budget | Omit both. Admission measures compiled indices and applies the table below |
+| UV atlas, resolution and measured texel density | Keep the level's own maps and measurements | Omit the bake, atlas and density fields. Sample the LOD0 material and atlas mip chain |
+| Finish class and limits | Keep each material's `extras.luminumbra_material_class` and the level's finish checks | Omit per-level finish records. Inherit the validated LOD0 material |
+| Geometric error and generator version | No generator fields | The engine writes `error_ppm` and `generator_version` |
+
+These measurements in the producer's bake report stay outside the closed
+`luminumbra.asset_kit.v2` input. Its exact LOD row keys remain `level` and
+`glb`. No change to `prop`, sockets, physical material IDs or fracture files.
+The [finish limits](@ref prop-kit-finish) still apply to the retained bake,
+including the per-image pixel cap. See the [export steps](@ref parts-static-lods).
+
+### Generator version 1
+
+| Generated level | Maximum triangles as a share of LOD0 | Maximum relative object-space error | Protected edges |
+| --- | --- | --- | --- |
+| 1 | 60% | 5,000 ppm (0.5%) | All borders, UV seams and material boundaries |
+| 2 | 35% | 10,000 ppm (1%) | Same |
+| 3 | 20% | 20,000 ppm (2%) | Same |
+
+Count indexed triangles over the selected scene including repeated instances.
+Round each part cap down with a minimum of one triangle. Simplify each
+primitive independently in baked object space. The error is meshoptimizer
+0.22's geometric quadric error relative to the largest referenced axis
+extent of that primitive. Record the worst primitive value rounded **up**
+to parts per million. This metric estimates geometric error and gives no
+screen-space guarantee. Split indexed vertices at UV seams. The compiler
+locks both endpoints of each unpaired edge before simplification and checks
+the directed boundary edges again afterward, separately for every draw. It
+retains original positions, normals and selected UVs. An empty draw, changed
+boundary, excessive error or excess triangle count refuses the chain. If
+locks or curvature prevent reduction, adjust the topology or supply the
+affected levels as authored GLBs.
+
+### Compiled kit manifest
+
+`kit.lods.json` is a derived build artifact, separate from the immutable
+source inventory. Its fields are `schema` (`luminumbra.kit_lods.v1`),
+`kit_id`, `asset_kit_sha256` (the reviewed canonical source digest) and
+`parts`, a map from part ID to four ordered rows. Every row contains
+`level`, `mesh`, `sha256` of the compiled bytes, `triangles`, `generated`
+(boolean) and `material_glb` (the original GLB key for the level's material
+and atlas). A generated row always references the LOD0 GLB and adds integer
+`generator_version` (1), integer `error_ppm` and ordered `draws`. Each draw
+gives its LOD0 `material` index (−1 for the default) and exclusive cumulative
+`index_end` in the compiled index buffer. No generator fields appear on an
+authored row.
+
+The base file is `<id>.lmesh`. Levels 1 through 3 use `<id>.lodN.lmesh`
+through the existing `LodMeshPath` convention. LOD3 remains geometry for
+the mesh fallback and impostor bake. This adds no runtime generation, extra
+distance band or change to when an impostor replaces a mesh. The rendering
+limits [below](@ref prop-kit-renderer-status) still apply.
+
 ## GLB profiles {#prop-kit-glb-profiles}
 
 Use `python3 -B tools/blender/validate_glb.py --profile kit part.glb` before
@@ -85,6 +164,51 @@ conversion for each GLB. For ordinary meshes omit both switches.
 All profiles require the exact `TEXCOORD_n` named by `baseColorTexture.texCoord`,
 defaulting to `TEXCOORD_0` even without a base colour texture. Bake static poses
 and remove all animation clips from static parts. Skinned parts can carry clips.
+
+### Compressed kit geometry {#prop-kit-meshopt}
+
+The `kit` and `morph` profiles accept `EXT_meshopt_compression` and
+`KHR_mesh_quantization`. Declare both in `extensionsUsed` when using both.
+Quantization must also appear in `extensionsRequired`. Put all stored bytes
+in GLB buffer 0. A second, URI-free buffer can describe the decoded space
+only when compression is required. Only compressed views may reference it.
+An embedded fallback in buffer 0 is also allowed. The compressed stream
+always wins and a decode error refuses the part.
+
+Use `ATTRIBUTES` for vertex streams and `INDICES` or `TRIANGLES` for 16-bit
+or 32-bit indices. Omit `filter` or use `NONE`. The stream must fit buffer 0
+and decode to exactly `count * byteStride` bytes. Keep the expanded GLB,
+including the stored data, unpacked views and float copies, within 512 MiB
+and respect the existing 256 MiB morph limit. Use dense, four-byte-aligned
+vertex records. Positions and UVs admit signed and unsigned bytes and shorts,
+normalized or raw. Normals and tangents require normalized signed integers
+or floats. Morph deltas stay dense float VEC3s.
+
+The release encoder rounds to the nearest 16-bit normalized integer, with
+ties away from zero and zero-filled padding. These are maximum absolute
+errors per component against the source float32 accessor after decoding to
+float32, before node transforms and normal renormalization.
+
+| Attribute | Encoding | Maximum error |
+| --- | --- | --- |
+| POSITION | UNORM16 in [0, 1], otherwise SNORM16 in [-1, 1] | 0.0000077 m unsigned, 0.0000153 m signed in mesh space |
+| NORMAL | SNORM16 in [-1, 1] | 0.0000153 |
+| TANGENT including handedness | SNORM16 in [-1, 1] | 0.0000153 |
+| TEXCOORD_n | UNORM16 in [0, 1], otherwise SNORM16 in [-1, 1] | 0.0000077 unsigned, 0.0000153 signed |
+| Triangle indices, skin data, morph deltas and other attributes | Lossless | 0 |
+
+A component outside the listed domains keeps that entire accessor in
+float32 with zero error. This preserves tiled UVs and avoids changing node
+transforms, sockets or inverse binds. The index sequence codec preserves
+corner order. Images and material declarations stay with the part.
+
+Set `LUMINUMBRA_ASSET_PROCESSOR` to the built `asset_processor` executable or
+put it on PATH when running `tools/blender/validate_glb.py --profile kit`
+or `--profile morph` on an encoded file. The validator calls the same native
+decoder as `asset_processor part.glb part.lmesh --kit`. Both run the normal
+geometry and material checks on decoded data, including texture coverage
+with decoded UVs. Ordinary validation stays standalone. See the
+[release procedure](@ref parts-meshopt) for packing and pins.
 
 ### Surface finishes {#prop-kit-finish}
 
@@ -128,7 +252,8 @@ in `data/common/physical_materials.json`. A class never assigns a terrain ID.
 | `pearlescent` for pearl, nacre or iridescent shell | 0 | 0.10–0.55 / 0 | 0.02–0.95 | S and optional iridescence. Angle-dependent three-wavelength interference tint in the reflection |
 | `sheen` for cloth, velvet, moss and dust | 0 | 0.40–1 / 0.25 | 0.005–0.90 | S and required sheen. Linear RGB in [0,1] with peak ≥ 0.05, roughness 0.10–1. Tinted grazing fibre lobe |
 | `thin_translucent` for leaves, petals, skin and wax | 0 | 0.20–0.95 / 0.10 | 0.005–0.90 | S and optional diffuse transmission. Share diffuse energy between front and back hemispheres |
-| `polished_metal` for buffed bare conductors | 1 | 0.05–0.35 / 0.05 | 0.35–1 | No extensions. Base RGB is the normal-incidence reflection colour, no diffuse lobe |
+| `subsurface` for wax, skin, fleshy petals and fruit | 0 | 0.20–0.95 / 0.10 | 0.005–0.90 | S, optional volume and diffuse transmission. Wrapped diffuse and tinted backlight |
+| `polished_metal` for buffed bare conductors | 1 | 0.05–0.35 / 0.05 | 0.35–1 | No reflection extensions. Base RGB is the normal-incidence reflection colour, no diffuse lobe |
 | `brushed_metal` for directional tool marks | 1 | 0.15–0.65 / 0.10 | 0.35–1 | Optional anisotropy. Stretch the direct GGX highlight along the rotated UV tangent, use average roughness for sky light |
 
 Extension names in the table omit the `KHR_materials_` prefix. S permits
@@ -146,8 +271,8 @@ admitted sheen and glass coat fields still have no effect on lighting.
 
 For new finishes use constant extension factors only. Leave specular colour
 white. Omit all extension maps and unlisted fields. A missing optional layer
-uses the class preset below. Inside a supplied extension glTF defaults apply,
-so zero strength or zero layer roughness fails the corresponding lower bound.
+uses the class preset below. Inside a supplied extension glTF defaults apply.
+The limits can require explicit values, including finite attenuation distance.
 
 - Eye preset uses clearcoat weight 1 and roughness 0.08. On eyes and
   pearls a map may include mirror-smooth patches down to zero. The median
@@ -164,11 +289,25 @@ so zero strength or zero layer roughness fails the corresponding lower bound.
   uses `diffuseTransmissionFactor` 0.05–0.80, preset 0.35. Base colour
   tints both sides. Use MASK for holes. The sheet still writes depth.
 
+For `subsurface`, use the same diffuse transmission fraction as the sheet.
+The optional `KHR_materials_volume` supplies a constant optical path.
+When present it requires `thicknessFactor` in [0.001, 0.1] and
+`attenuationDistance` in [0.001, 1], both in metres at authored scale.
+Apply object scale before export. The scatter tint is linear
+`attenuationColor` in [0.01, 1] per channel, default white.
+Omitting the volume selects 0.01 m, 0.02 m and [1, 0.4, 0.2].
+Use OPAQUE or MASK. No thickness map, specular transmission or refraction.
+
+The sheet keeps its sharp cosine boundary. Subsurface spreads the front
+diffuse lobe across the terminator with a normalised wrap of 0.45.
+Backlighting uses the transmitted fraction times
+`attenuationColor ^ (thicknessFactor / attenuationDistance)` per channel.
+This approximates scattering locally at one depth. There is no transport
+between pixels, measurement of exit surfaces or diffusion through shadows.
+
 The eye and general coat share a shader because the deferred surface has one
-normal and one depth. There is no second refracting iris plane. Wax and soft
-tissue use the sheet approximation because there is no thickness or subsurface
-diffusion buffer. Nacre uses one effective film to approximate stacked
-layers. The sky is hemispherical, so no class promises a mirrored scene.
+normal and one depth. There is no second refracting iris plane. Nacre uses
+one effective film to approximate stacked layers. The sky is hemispherical, so no class promises a mirrored scene.
 
 Use explicit factors. glTF defaults metallic and roughness to 1 and base colour
 to white. For textures, multiply the factors by the green (roughness) and blue
@@ -186,8 +325,8 @@ median averages the middle two samples. Keep coverage within 67,108,864 texel
 visits per material, including repeated triangles and colour checks.
 
 Only the kit and morph admission profiles allow the listed material
-extensions. Other extensions, including `KHR_materials_transmission` and
-`KHR_materials_emissive_strength`, remain outside these profiles. Keep
+extensions and the [emission layer](@ref prop-kit-emission). Other material extensions,
+including `KHR_materials_transmission`, remain outside these profiles. Keep
 `tools/blender/kit_finish.py` and `tools/blender/kit_finish.json` beside
 the validator for kit checks. The processor embeds the same JSON limits
 at build time.
@@ -216,29 +355,44 @@ for supported node connections.
 | `pearlescent` | Nacre, M 0, R 0.23 for tideback. Use the preset or export a constant iridescence layer with maximum thickness 100–800 nm |
 | `sheen` | Velvet, dust or moss, M 0, R 0.80. Use Sheen Weight 1, a coloured Sheen Tint and Sheen Roughness 0.10–1. Check the exported linear RGB peak is at least 0.05 |
 | `thin_translucent` | Leaf, petal or soft wax, M 0, R 0.55. Disable backface culling for a sheet. Use the 0.35 preset when the exporter lacks diffuse transmission. Leave volume and specular transmission off |
+| `subsurface` | Balm wax, M 0, R 0.55. Omit volume for the warm wax preset. For a lilac portrait use R 0.65, thickness 0.006 m, attenuation distance 0.012 m and tint [0.75, 0.4, 1]. Check exported factors, since the renderer uses no Blender skin nodes |
 | `polished_metal` | Buffed metal, M 1, R 0.05–0.35, Y ≥ 0.35. Use the conductor reflection colour for Base Color |
 | `brushed_metal` | Satin metal, M 1, R 0.15–0.65, Y ≥ 0.35. Align UV +U with the highlight stretch. Use the preset or set Anisotropic 0.10–1 and verify the exported rotation in radians |
 
 The four tideback materials can use their existing roughness maps with just
 the class declarations, subject to the measured limits. The legacy default
-still applies if a declaration is missing. Use core emission on any of these
-surfaces for a lamp. A separate emissive class would prevent combining a
-light source with a finish. For smoked or coloured glass use core BLEND and
-the glass profile. OIT composites colour and coverage without simulating
-refraction, dispersion or a participating volume. Subsurface portraits and
-wax can only approximate backlighting with `thin_translucent`.
+still applies if a declaration is missing. For smoked or coloured glass use
+core BLEND and the glass profile. OIT composites colour and coverage without
+simulating refraction, dispersion or a participating volume.
+
+For a lantern, start with a matte housing at M 0, R 0.75. Paint an sRGB
+emission mask with black around the apertures. Use linear Emission Color
+[1, 0.55, 0.2] times the mask and Strength 3. Check for the following
+fields on the exported material, replacing 0 with the actual mask index.
+
+```json
+{
+  "emissiveFactor": [1, 0.55, 0.2],
+  "emissiveTexture": {"index": 0},
+  "extensions": {"KHR_materials_emissive_strength": {"emissiveStrength": 3}}
+}
+```
 
 For a static prefab, retain persistent IDs in `extras` on nodes
 (`luminumbra.object_id`), meshes (`luminumbra.asset_id`) and materials
 (`luminumbra.material_id`). Use one UV set across the material's maps and
-bake texture transforms into the UVs. A new finish opts the entire GLB into
-kit material checks. Inspect the resolved defaults in material index order
-with `asset_processor part.glb part.finishes.json --kit`. For parts using
-new finishes, the parts library compares this `luminumbra.kit_finishes.v1`
+bake texture transforms into the UVs. A new finish or explicit emission strength opts
+the entire GLB into kit material checks. Inspect the resolved defaults in material index order
+with `asset_processor part.glb part.finishes.json --kit`. For parts with emission
+or new finishes the parts library compares this `luminumbra.kit_finishes.v1`
 table against the validator's `finishes` report and refuses a mismatch.
 The `glb-static-prefab-v1` compiler runs the processor on the original GLB before
 splitting primitives and binds each new finish to its persistent material
-ID in `prefab.json`. This keeps the mesh and morph byte formats unchanged.
+ID in `prefab.json`. The readback keeps authored `emissiveFactor` and
+`emissiveTexture` fields and resolves either strength input to `emissiveStrength`.
+The prefab stores the factor as `emissive`, the mask as an sRGB texture binding
+and the optional scalar as `emissive_strength` alongside the surface finish.
+A missing scalar preserves the previous unit multiplier.
 
 ### Glass
 
@@ -255,15 +409,29 @@ Glass is core glTF `alphaMode: BLEND` on a material named `glass` or
 - There is no sort key to author. The engine's glass path is order independent
   (weighted blended OIT), and glass does not write depth.
 
-### Emission
+### Emission {#prop-kit-emission}
 
-Core `emissiveFactor` (three finite numbers in [0, 1]) and `emissiveTexture` are
-admitted. Intensity above 1 cannot be expressed in core glTF, so it travels as
-`materials[i].extras.luminumbra_emission = {"intensity": n}` with `n` in [0, 8].
-This is the same range as the planned `luminumbra.emission.v1` in
-[world content layers](plans/world-content-layers.md), which will carry it by part
-and material. An intensity needs a non-zero factor or a texture to scale, and an
-unknown `luminumbra_*` extras key is refused.
+Emission layers over any surface without changing its reflectance limits.
+Multiply linear `emissiveFactor` (three numbers in [0, 1], default black)
+by the sRGB-decoded `emissiveTexture` (default white) and one strength.
+Use `KHR_materials_emissive_strength` with only `emissiveStrength`
+(default 1), or `materials[i].extras.luminumbra_emission = {"intensity": n}`.
+Supplying both is an error. Explicit strengths must be finite in [0, 8].
+A positive strength needs a non-zero factor or a texture. Always set a
+non-zero factor when painting a glow mask. Unknown `luminumbra_*` keys fail.
+
+The ceiling matches the emissive LUT scale and planned
+`luminumbra.emission.v1` in [world content layers](plans/world-content-layers.md).
+A white factor and mask at strength 1 reach unit linear intensity.
+Only the portion above a peak channel of 1 feeds bloom. The filter gathers
+12 neighbouring authored texels within two pixels and adds 8% of the
+weighted excess with the original hue. It preserves the studio background,
+coverage and ordinary world surfaces.
+The HDR contribution and halo share exposure before filmic tone mapping.
+Keep bright areas small because the display curve compresses the top end.
+Static materials have no authored night or flicker controller. Pulse profiles,
+night gating, nearby lights and sound remain follow-ups for the part and
+material version binding.
 
 ### Static morph targets
 
@@ -437,15 +605,19 @@ processor drops it; format checks and the renderer consumer are planned.
 
 ## What the renderer draws today {#prop-kit-renderer-status}
 
-The static prefab pass supports all eight new finishes on OPAQUE and MASK
-draws. It packs the layer into the two spare static normal channels and the
+The static prefab pass supports the listed non-glass finishes and emission
+on OPAQUE and MASK draws. It packs the layer into the two spare static normal channels and the
 half-float authored tag. Tags 256–2047 identify the finish and carry one
-byte of data. World tag 0 and legacy static tag 1 keep their encodings.
+byte of data. Subsurface uses even tags 2048–2558 because the half-float
+spacing doubles at 2048. It stores five bits per attenuated colour channel,
+five for the diffuse split and four for reflectance. World tag 0 and legacy
+static tag 1 keep their encodings.
 The lighting pass decodes the layer before interpreting marker or terrain
 fields. It uses the surface normal for direct and hemispherical lighting.
 Layer values are quantised for shading, including five bits per sheen
-component and four to eight bits for dielectric reflectance. Emissive RGB,
-motion vectors, existing attachments and mesh layouts stay unchanged.
+component and four to eight bits for dielectric reflectance. The existing
+RGBA16F authored target carries linear HDR emission in RGB. Motion vectors,
+attachment layouts and mesh bytes stay unchanged.
 
 The following integration limits still apply.
 
@@ -457,8 +629,176 @@ The following integration limits still apply.
   `alphaMode` for the `.lmesh` path. A `glass` kit prop therefore renders opaque or
   not at all until a renderer slice routes blended kit meshes through the OIT pass.
   The engine does not substitute an opaque or masked stand-in.
-- Emission is partly drawn. The static prefab path uploads `emissiveFactor` in
-  [0, 1]; the `.lmesh` path reads only the base colour texture. Intensity above 1
-  needs the emission route described in the world content layers plan.
+- Standalone LMSH stores geometry and the base UV set. It has no material
+  emission payload. When the LMS3 kit mesh reader lands, bind its authored
+  factor, mask and strength to the same `StaticMaterial` fields. Apply strength
+  exactly once at draw submission. The prefab route already does this.
 - Morph targets are compiled by `asset_processor` into `.lmorph` and evaluated on
   the CPU, but no kit part is wired to that path yet.
+- Deferred decals and prop stamps (maker marks, glyphs, cracks, repairs, scorch,
+  splatter) have a renderer pass and a placement contract, described in
+  [deferred decals](@ref decals). Nothing feeds live part state to that pass yet.
+
+## Shared material library v1 {#prop-kit-matlib}
+
+A release of `luminumbra.matlib.v1` owns the tile bytes for many parts and
+LODs. A part owns its UVs. This follows the [prop surface plan](@ref prop-render)
+and the producer's per-material finish declarations. The static importer
+normally flattens materials, so the compiler preserves indexed draw ranges
+beside the mesh. The renderer can keep their order and change the layer number
+within a single [OpenGL array texture](https://wikis.khronos.org/opengl/Array_Texture).
+This also works on the software renderer without a bindless extension.
+
+### Release and map contract
+
+The closed UTF-8 `matlib.json` (up to 1 MiB, unique keys) follows
+`docs/schemas/matlib.v1.schema.json`. Supply `schema`, `version` (numeric
+major.minor.patch), `edge` (square resolution, power of two 4 through 2048)
+and 1–63 `materials` sorted by unique `id`. Use the kit ID grammar for
+all identifiers. A release has a single edge and at most 16,777,216 texels
+summed over its entries. Split larger catalogues by independently pinned
+release. SHA-256 values are lowercase hex over exact bytes. Review the
+manifest digest separately from the kit and pin the archive and every member
+as described in [library publication](@ref parts-matlib). Issue a fresh
+version for any byte change. Increment patch for corrections, minor for
+additions and major for removed IDs or changed UV or channel semantics.
+Never reassign an ID. The schema tag changes for incompatible formats.
+
+| Entry field | Producer contract |
+| --- | --- |
+| `id`, `family`, `finish_class` | Stable surface ID, grouping ID and enabled [kit class](@ref prop-kit-finish). A family can contain several classes. |
+| `physical_material_id` | Existing opaque [physical registry](@ref prop-kit-physical-materials) ID, also the acoustic link. Use the same ID for the prop material or its named slot. Rendering never changes contact or save state. |
+| `texels_per_m`, `repeat_m` | Positive density and horizontal repeat distance. Their product must match the edge within 1%. A square tile repeats at that distance on both axes. |
+| `maps` | Digests keyed by `base_color`, `normal`, `orm` and optionally `height`. Files are named `<id>.<key>.rgb8` except `<id>.height.r8`. |
+| `strips` (optional) | Makes the entry a trim sheet. Give 1–32 bands in increasing row order, each with a unique `id`, zero-based `first_row` and `rows` of at least two. Partition the entire height without gaps or overlaps. |
+
+Supply tightly packed headerless bytes, top row first, no padding. Base RGB
+is sRGB. Normal is linear tangent-space XYZ encoded as 0–255 for −1 to +1
+with positive Z and +Y green. Linear ORM stores occlusion, perceptual
+roughness and metallic in RGB. Height is linear relative height from 0 to
+255, reserved for later use. No alpha or displacement. These conventions
+follow [glTF PBR](https://www.khronos.org/gltf/pbr). Check finish percentiles
+and per-texel luminance on every tile or individual strip, including areas
+unused by a given mesh. Dielectrics have zero metallic response. The mean
+linear luminance must also lie in the physical row's band. A missing map,
+bad extent, changed byte, unknown physical ID or disabled finish refuses the
+generation before any draw.
+
+### Part references and UVs
+
+Export an opaque static kit GLB with an explicit material on every primitive,
+no baked textures, extensions, factors or emission. Each material carries
+only a name, optional explicit OPAQUE mode and these two extras. Replace the
+example digest with the independently approved manifest SHA-256.
+
+```json
+{
+  "name": "rail",
+  "extras": {
+    "luminumbra_material_class": "matte_dielectric",
+    "luminumbra_matlib": {
+      "id": "wood_raw",
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+    }
+  }
+}
+```
+
+Use one library generation per GLB. Match the class exactly on every LOD.
+Use float `TEXCOORD_0` in repeats, with seams split at hard edges and
+non-degenerate charts. Tile U and V may go outside the unit square. For a
+sheet add `strip` with the band ID inside `luminumbra_matlib`. Repeat U,
+keep local V in [0, 1] and split vertices between bands. V maps to the
+centres of the first and last row of that band. The sampler stays at level
+zero on trims to prevent bleed. Match edge colours and normals in each
+repeating direction. Reject a strip on a tile or an unnamed strip on a
+sheet. Keep skinned, morph, blended and embedded materials in separate GLBs
+under their existing profiles.
+
+### V1 catalogue plan {#prop-kit-matlib-catalogue}
+
+These are production targets for the Blender producer. The engine ships no
+production tiles. Start at 512 texels/m for props and 1024 texels/m for narrow
+trims. Numbers below are target median roughnesses, subject to the enabled
+class and physical band. Hold any class absent from the finish table until
+its lane admits it. Do not approximate gloss with matte.
+
+| Family | Material IDs in target order | Class and roughness | Physical targets |
+| --- | --- | --- | --- |
+| Wood | `wood_raw`, `wood_weathered`, `wood_polished`, `wood_painted` | matte 0.80, matte 0.88, glossy dielectric 0.32, matte 0.70 | `wood_dry` |
+| Stone | `stone_rough`, `stone_dressed`, `stone_polished`, `stone_salt_crusted` | matte 0.85, matte 0.72, glossy dielectric 0.28, matte 0.79 | `stone` |
+| Copper | `copper_polished`, `copper_brushed`, `copper_worn`, `copper_corroded` | polished metal 0.20, brushed metal 0.40, painted worn metal 0.60 and 0.78 | `copper` |
+| Bronze | `bronze_polished`, `bronze_brushed`, `bronze_worn`, `bronze_corroded` | same four metal targets | `alloy` |
+| Iron | `iron_polished`, `iron_brushed`, `iron_worn`, `iron_corroded` | same four metal targets | `steel`, oxide crust `rusted_steel` |
+| Steel | `steel_polished`, `steel_brushed`, `steel_worn`, `steel_corroded` | same four metal targets | `steel`, oxide crust `rusted_steel` |
+| Fibres and hide | `cloth_woven`, `leather_grain`, `rope_twisted`, `thatch_dry` | matte 0.84, 0.70, 0.82, 0.87 | `cloth`, `leather`, `rope`, `thatch` |
+| Fired and built | `ceramic_fired`, `glaze_salvaged`, `plaster_lime` | matte 0.74, glossy dielectric 0.23, matte 0.86 | `fired_clay`, `fired_clay`, `stone` |
+| Organic | `wax_balm`, `bone_dry`, `chitin_shell` | glossy dielectric 0.45, matte 0.72, glossy dielectric 0.45 | `wax`, `bone`, `gourd_shell` |
+| Trims | `wood_trim` with `rail` and `bead`, `copper_trim` with `rim` and `strap` | matte 0.78, painted worn metal 0.60 | `wood_dry`, `copper` |
+
+For soils, match the five textured layers in `data/common/materials.json`
+and the linear bands in `data/common/albedo_calibration_reference.json`.
+Use the edge divided by repeat metres as the density. Keep terrain IDs,
+weights and world generation unchanged.
+
+| Matte ID | Terrain byte / layer | Repeat m | Roughness | Physical target |
+| --- | --- | --- | --- | --- |
+| `soil_stone` | Stone 1 / 0 | 4 | 0.85 | `stone` |
+| `soil_earth` | Soil 2 / 1 | 3 | 0.90 | `soil` |
+| `soil_grass` | Grass 3 / 2 | 3 | 0.80 | `soil` |
+| `soil_sand` | Sand 4 / 3 | 2.5 | 0.75 | `sand`, whose 0.30–0.45 band holds dry sand above the soil limit of 0.25 |
+| `soil_deepslate` | Deepslate 5 / 4 | 4 | 0.95 | `stone` |
+
+## Edge wear, grime and layering {#prop-kit-wear}
+
+Kit props can draw procedural wear from the baked channel described in
+[Baked wear channel](@ref static-mesh-wear). The compiled static prefab path
+reads LMS3 meshes and applies the shared include `res/shaders/static_wear.glsl`
+once, just before the G-buffer write in `static_asset.frag`. The effect needs both
+a mesh with bake data and a material whose `wear` object is enabled. A mesh without
+bake data, or a material without a `wear` object (or with `"enabled": false`),
+draws exactly as before: the shader leaves the base values untouched.
+
+The include does four things to the base albedo, roughness, metallic and occlusion:
+
+- Edge wear. The convex byte, scaled by `edge_gain` and thresholded at
+  `edge_threshold`, exposes a second layer (`layer_albedo`, `layer_roughness`,
+  `layer_metallic`), for example bare metal under paint.
+- Layering. The coverage is height blended: the relief byte moves the threshold, by
+  `layer_height_influence`, so raised areas wear first, and `layer_contrast` sharpens
+  the transition. A contrast of 1 is a plain linear blend.
+- Grime. The larger of the concave byte and the closed part of the cavity, scaled by
+  `grime_gain` and thresholded at `grime_threshold`, tints toward `grime_color` and
+  adds `grime_roughness`. `cavity_ao` mixes the cavity into the occlusion value.
+- Macro tint. A world-space noise at `macro_scale` cycles per meter changes the
+  albedo by at most `1.5 * macro_amplitude` per channel, so large surfaces stop
+  looking uniform without a texture.
+
+Knobs live in the prefab material `wear` object. `finish_class` picks the defaults
+from the table in `src/luminumbra_common/authoring/WearFinish.h`, and any other key overrides
+one default:
+
+| Finish class | Edge wear | Grime | Macro tint |
+|--------------|-----------|-------|------------|
+| `matte_dielectric` | light, rough chips | medium | 0.06 |
+| `painted_worn_metal` | strong, bare metal | strong | 0.08 |
+| `glass` | disabled | disabled | 0 |
+
+A producer disables the effect by omitting `wear`, by writing `"enabled": false`,
+or by not passing `--bake-wear`. It overrides a class default by naming the key,
+for example `{"finish_class": "painted_worn_metal", "edge_gain": 0.4}`. Unknown keys
+and out-of-range values are refused at load time like every other material key.
+
+## Surface weather at runtime {#prop-kit-surface-weather}
+
+Author kit textures for a clean, dry surface. Keep intrinsic colour, grain and
+permanent wear. Leave rain, standing water, accumulated dust and living moss to
+the [runtime surface model](@ref surface-weather). The physical material's
+optional `wetness.retention` runs from 0 for sealed surfaces to 1 for absorbent
+surfaces. Omitted values in a v1 registry default to 0.5.
+
+The `water_retention` table in `tools/blender/kit_finish.json` supplies defaults
+for surfaces without a physical binding. The initial values are 0.65 for
+`matte_dielectric`, 0.08 for `painted_worn_metal` and 0 for `glass`.
+The client reads these defaults at configure time. Changing the registry
+changes its content digest. Regenerate any kit pin that covers the edited data.

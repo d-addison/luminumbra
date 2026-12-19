@@ -89,8 +89,9 @@ set(CLIENT_INTERNAL_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/rendering/FarVolumeBuildQueue.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/FarVolumeUpload.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/FarVolumeGpuBackend.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/rendering/FarVolumeGlBackend.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/rendering/FarWorldReplayGl.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/FarUpload.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/FarDraw.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/FarWorldReplay.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/FarWorldDiagnostics.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/FarWorldSessionController.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/FarWorldRenderer.cpp
@@ -102,6 +103,7 @@ set(CLIENT_INTERNAL_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/rendering/passes/FarWorldPassUniforms.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/FarVolumeResidency.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/FoliageSurface.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/DecalStampInstances.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/FrameScan.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/CaptureVerdict.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/FrameHealth.cpp
@@ -128,6 +130,7 @@ set(CLIENT_INTERNAL_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/TerrainPool.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/PlantDraw.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/FoliageDraw.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/DecalBoxDraw.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/DecalDraw.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/ImGuiBackend.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/InspectorImage.cpp
@@ -171,6 +174,7 @@ set(CLIENT_INTERNAL_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/rendering/passes/FroxelPass.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/passes/GlassOitPass.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/passes/PlantProcgenPass.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/passes/DecalBoxPass.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/passes/GroundDecalPass.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/passes/GodRaysPass.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/passes/DebugViewPass.cpp

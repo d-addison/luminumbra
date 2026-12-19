@@ -337,6 +337,31 @@ linear relative luminance Y and require (brighter Y + 0.05)/(darker Y + 0.05)
 ≥1.5 on ≥95% of sampled edge pairs in every view, with <1% clipped route
 pixels. Fail a washed-out or black route even if the crystal is visible.
 
+### Emission handoff {#atlas-emission-handoff}
+
+Keep kit and sound schemas closed. Supply the glow separately for each part.
+The first admitted optical role is `LuminCrystal` on a kit prop with physical
+material `glass`. Each GLB needs an sRGB `emissiveTexture` in its compiled
+material. Lum resolves these to immutable mask identities in kit LOD order
+before calling `AdmitEmission` in `src/luminumbra_client/rendering/AtlasEmission.h`.
+The generated example in `test/rendering/AtlasGlowFixture.h` shows the full
+`luminumbra.emission.v1` row and a synthetic bank. A single linear RGB factor,
+intensity, aether response, radius in metres, pulse amplitude and frequency
+in Hz cover the whole chain. Omit the hum object for silence. A supplied hum
+requires acoustic version 1, a binding ID and a dedicated spatial event in
+`sfx_main`. Supply the optional recordings separately.
+
+For a presentation snapshot, call `material(lod, seconds)` with the same
+presentation clock for all levels and retain the instance ID across switches.
+The deferred pass reads the linear masked radiance and the field response
+from attachment 5. The game selects eight nearby landmarks across authored
+draws and cave crystals. It ducks the nearest hum on player footsteps.
+The `atlas_features_test` target checks admission, field identity, sound and
+selection. With `LUMINUMBRA_ENABLE_STATIC_PREVIEW` enabled, the
+`StaticPreviewSoftwareGL` test also checks HDR readback and tone-mapped
+step patches under fixed night and cave lighting. These generated patches
+cover the rendering contract. A production pack still needs route captures.
+
 ## 5. Liquids, bodies and waterfalls
 
 **Today.** `SHIELD_WorldSystem::WaterLevelAt` supplies generated levels.
@@ -393,6 +418,41 @@ Both are derived views. Keep the fixed-point solver, scheduled crests, water
 records and hazard rules unchanged. New fluids, buoyancy, damage or new
 authoritative sources require the scoped rules and codec review above.
 
+### Liquid survey and waterfall handoff {#atlas-liquid-handoff}
+
+Running `terrain_report OUTPUT.json` also writes `OUTPUT.json.liquid.jsonl`.
+Key each row by preset, seed and signed XZ metres. The pitch is 8 m, with
+component roots in signed lattice indices. A null root identifies dry land.
+Bed and level are millimetres, including negative elevations. Live observations
+read resident fixed-point depth even when it is zero. The generated river
+current is a downhill direction at a reference speed of 1 m/s. A live
+column uses its flow mirror. Supply reference water materials, shore shapes
+and a matching positive XZ convention.
+
+The diagnostic builds a closed volume. Its exposed-face visitor omits beds,
+buried banks and boundary caps. The existing near and far draws still own
+their surface uploads. Stream audio caches one listening tile and positions
+the loop at the nearest wet-to-dry edge within 14 m. Changes to the resident
+depth invalidate the tile even when the edit epoch stays constant. Run the
+`AtlasLiquid` tests for seam, edit, immersion and topology controls.
+
+`AtlasFall.MountainsDefaultLattice` uses the visual test's Mountains loader
+and seed 424242. On the inclusive square from −768 to +768 m, the default
+4 m spacing yields 385 × 385 samples per pass. The 99 sites include 38
+perched outlets. The largest drop measures 10.7685 m, which rounds to the
+reported 10.77 m. The sorted `HashWaterfallSites` digest is
+`1234813006662172798`. Turning off rivers and lakes yields no sites.
+The live selection keeps up to 32 wet, supported crests in distance order,
+breaking ties by crest coordinates. Only those sites drive the sheet draws,
+shared spray pool and nearest audible roar.
+
+Supply distinct compiled sheet and foam IDs, an alpha-blended splash
+profile without secondary splashes and a spatial roar event. The generated
+example in `test/rendering/atlas_fall_test.cpp` checks the binding contract.
+Keep maximum pool opacity at or below the current shader's 0.86 so the
+landing remains visible. The shipped shader and sound continue to serve
+as the defaults until a production pack is available.
+
 ## 6. Caves and dressing
 
 **Today.** `common/systems/SHIELD_WorldSystem.{h,cpp}` combines cheese,
@@ -438,6 +498,38 @@ clusters, ≤0.2 ms combined main-thread adoption and ≤0.25 ms added GPU.
 No synchronous world scan. Derived routes and cosmetic sockets are disposable.
 Any change to SDF, collision or persistent resources follows the appropriate
 generation, mesher or authority path, with old saves preserved.
+
+### Controller prerequisite for the entrance survey {#atlas-cave-collision-prerequisite}
+
+The current controller receives one Jolt heightfield elevation per XZ
+sample through `SHIELD_WorldSystem::sample_simulation_collision` and
+`src/luminumbra_common/systems/PhysicsSystem.cpp`. The overlay in
+`src/luminumbra_common/world/TerrainCollision.h` keeps the upper surface.
+A cave floor with a solid roof above it has no separate collision surface.
+Do not advertise a route or emit passage sockets from air clearance alone.
+
+A support probe used the largest surface break within 768 m of the origin
+for each shipped preset and seed. Each 32 m cube began 16 m west and south
+of the integer opening centre and 28 m below its floored terrain height.
+At integer XZ positions the probe stepped down by 0.5 m, requiring solid
+roof, seven consecutive air samples, dry feet and head, then a solid floor.
+The standing capsule is 2.6 m tall. The table counts candidate floor samples
+and those with collision within one 0.7 m step of the lowest air sample.
+
+| Preset | Seed | Dry roofed samples | Supported |
+|---|---:|---:|---:|
+| Caverns | 424242 | 0 | 0 |
+| Caverns | 8675309 | 102 | 0 |
+| Caverns | 1337 | 15 | 0 |
+| Cave Dense | 424242 | 0 | 0 |
+| Cave Dense | 8675309 | 23 | 0 |
+| Cave Dense | 1337 | 10 | 0 |
+
+These bounded checks establish a missing prerequisite for a controller
+sweep. They cannot establish route length or rule out other natural
+openings. Scope multilayer collision, deterministic controller contacts,
+edit invalidation, restoration and the authority revision together before
+promoting an underground route. Preserve the generated cave field.
 
 ## 7. Fauna
 

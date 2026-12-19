@@ -117,6 +117,7 @@ PYTHON_TESTS = (
     "tools/ci/test_changed_tus.py",
     "tools/ci/test_offline_deps.py",
     "tools/ci/test_glad_reproducible.py",
+    "tools/ci/test_fault_injection.py",
     "tools/ci/test_jolt_startup.py",
     "tools/ci/test_local_check_contracts.py",
     "tools/ci/test_cmake_minimum_floor.py",
@@ -196,6 +197,7 @@ PYTHON_TESTS = (
     "tools/release/test_check_binary_identity.py",
     "tools/release/test_validate_release_gates.py",
     "tools/assets/test_acquire.py",
+    "tools/assets/test_validate_prop_container.py",
     "tools/audio/test_bank_validate.py",
     "tools/persistence/test_save_receipt.py",
     "tools/persistence/test_recovery_durability_evidence.py",
@@ -223,7 +225,8 @@ PYTHON_MODULES = {
     "tools/ci/rmlui_source.py",
     "tools/ci/check_acceptance_matrix.py",
     "tools/ci/check_v03_receipt.py",
-    "tools/ci/ci_paths.py", "tools/ci/ci_shell.py", "tools/ci/hang_guard.py", "tools/ci/check_docs.py",
+    "tools/ci/ci_paths.py", "tools/ci/ci_shell.py", "tools/ci/fault_paths.py",
+    "tools/ci/hang_guard.py", "tools/ci/check_docs.py",
     "tools/ci/check_client_hidden_window.py",
     "tools/ci/check_workflow_trusted_checkout.py",
     "tools/ci/self_hosted_admission.py",
@@ -279,6 +282,7 @@ PYTHON_MODULES = {
     "tools/release/check_binary_identity.py",
     "tools/release/resolve_release_target.py",
     "tools/assets/acquire.py",
+    "tools/assets/validate_prop_container.py",
     "tools/audio/bank_validate.py", "tools/persistence/save_receipt.py",
     "tools/persistence/recovery_durability_evidence.py",
     "tools/persistence/powerloss_model.py",
@@ -474,6 +478,7 @@ def needs_cpp(path: str) -> bool:
 NATIVE_PYTHON_INPUTS = frozenset({
     "tools/assets/acquire.py", "tools/check_runtime_data_manifest.py", "tools/blender/validate_glb.py",
     "test/fixtures/fracture/make_fracture_fixture.py", "test/tools/check_audio_shutdown_contract.py",
+    "tools/assets/test_matlib.py",
 })
 SERVER_PERF_PYTHON_PREFIXES = ("tools/perf/", "tools/persistence/")
 

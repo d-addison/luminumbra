@@ -1,6 +1,6 @@
 #pragma once
 
-#include "FarVolumeGpuBackend.h"
+#include "../../FarVolumeGpuBackend.h"
 
 #include <memory>
 #include <thread>

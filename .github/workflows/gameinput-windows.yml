@@ -1,0 +1,116 @@
+name: GameInput Windows
+
+# Opt-in verification of the Windows GameInput gamepad backend. This workflow
+# is not a required check and is not part of any aggregate result.
+on:
+  workflow_dispatch:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+    branches: [main, devel]
+    paths:
+      - '.github/workflows/gameinput-windows.yml'
+      - 'cmake/gameinput.cmake'
+      - 'src/luminumbra_client/input/GameInputGamepadBackend.*'
+      - 'src/luminumbra_client/input/GamepadGate.h'
+      - 'src/luminumbra_client/input/GamepadInput.*'
+      - 'src/luminumbra_client/input/GlfwGamepadBackend.*'
+      - 'test/client/gamepad_input_test.cpp'
+      - 'test/client/gamepad_player_controller_test.cpp'
+
+permissions:
+  contents: read
+
+concurrency:
+  # Pull requests replace their own earlier run; manual runs never cancel.
+  group: ${{ github.event_name == 'pull_request' && format('{0}-pr-{1}', github.workflow, github.event.pull_request.number) || format('{0}-run-{1}', github.workflow, github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  gameinput:
+    name: Windows / GameInput backend
+    if: ${{ github.event_name != 'pull_request' || github.event.pull_request.draft == false }}
+    runs-on: windows-2025
+    timeout-minutes: 60
+    env:
+      # Official package from nuget.org; the SHA-256 is of the exact .nupkg bytes.
+      # cmake/gameinput.cmake additionally pins the extracted header and loader.
+      GAMEINPUT_VERSION: '4.1.327'
+      GAMEINPUT_NUPKG_SHA256: '356bce505e679284497f78b72c675ae69b766562651fc6b35e05dcc454eccc95'
+    steps:
+      - name: Check out candidate
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          clean: true
+          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Select Python runtime
+        id: python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.14.8'
+          architecture: x64
+          check-latest: false
+          allow-prereleases: false
+          freethreaded: false
+          update-environment: true
+      - name: Install Python test dependencies
+        uses: ./tools/ci/packages
+        with:
+          list: pip/native.txt
+          python: ${{ steps.python.outputs.python-path }}
+      - name: Stage pinned CMake dependencies
+        uses: ./tools/ci/sources
+        with:
+          profile: core
+          python: ${{ steps.python.outputs.python-path }}
+      - name: Download and verify the GameInput package
+        id: package
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dir = Join-Path $env:RUNNER_TEMP 'gameinput-package'
+          New-Item -ItemType Directory -Path $dir | Out-Null
+          $archive = Join-Path $dir 'Microsoft.GameInput.zip'
+          $uri = "https://api.nuget.org/v3-flatcontainer/microsoft.gameinput/$env:GAMEINPUT_VERSION/microsoft.gameinput.$env:GAMEINPUT_VERSION.nupkg"
+          Invoke-WebRequest -Uri $uri -OutFile $archive -MaximumRetryCount 3 -RetryIntervalSec 5
+          $actual = (Get-FileHash -Algorithm SHA256 -Path $archive).Hash.ToLowerInvariant()
+          if ($actual -ne $env:GAMEINPUT_NUPKG_SHA256) {
+            throw "Microsoft.GameInput $env:GAMEINPUT_VERSION package hash mismatch: $actual"
+          }
+          $root = Join-Path $dir 'package'
+          Expand-Archive -Path $archive -DestinationPath $root
+          "root=$root" >> $env:GITHUB_OUTPUT
+      - name: Configure and build with GameInput enabled
+        shell: pwsh
+        env:
+          CI_PYTHON_EXECUTABLE: ${{ steps.python.outputs.python-path }}
+          GAMEINPUT_ROOT: ${{ steps.package.outputs.root }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $installPath = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" `
+            -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 `
+            -property installationPath
+          if ($LASTEXITCODE -ne 0 -or -not $installPath) { throw 'Hosted MSVC installation unavailable' }
+          Import-Module "$installPath\Common7\Tools\Microsoft.VisualStudio.DevShell.dll"
+          Enter-VsDevShell -VsInstallPath $installPath -SkipAutomaticLocation -DevCmdArguments '-arch=x64 -host_arch=x64'
+          Set-Alias -Name python -Value $env:CI_PYTHON_EXECUTABLE
+          python -I -B tools/ci/rmlui_source.py init --root build/release
+          if ($LASTEXITCODE -ne 0) { throw 'RmlUi workspace initialization failed' }
+          cmake --preset release -DCMAKE_C_COMPILER=cl -DCMAKE_CXX_COMPILER=cl "-DPython3_EXECUTABLE=$env:CI_PYTHON_EXECUTABLE" -DBUILD_TESTING=ON -DLUMINUMBRA_ENABLE_GAMEINPUT=ON "-DLUMINUMBRA_GAMEINPUT_ROOT=$env:GAMEINPUT_ROOT" -C scratch/offline-init.cmake
+          if ($LASTEXITCODE -ne 0) { throw 'GameInput configure failed' }
+          cmake --build --preset release --target luminumbra_client_app gamepad_input_test gamepad_player_controller_test --parallel 4
+          if ($LASTEXITCODE -ne 0) { throw 'GameInput build failed' }
+      - name: Run gamepad tests
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          Set-Location build/release
+          & bin/gamepad_input_test.exe --gtest_output=xml:gamepad.xml
+          if ($LASTEXITCODE -ne 0) { throw 'gamepad_input_test failed' }
+          & bin/gamepad_player_controller_test.exe
+          if ($LASTEXITCODE -ne 0) { throw 'gamepad_player_controller_test failed' }
+          $backend = Select-String -Path gamepad.xml -Pattern 'name="(backend|fallback_reason)"' | ForEach-Object { $_.Line.Trim() }
+          "### GameInput startup properties" >> $env:GITHUB_STEP_SUMMARY
+          $backend | ForEach-Object { "- ``$_``" >> $env:GITHUB_STEP_SUMMARY }

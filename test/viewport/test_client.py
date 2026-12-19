@@ -17,6 +17,7 @@ import unittest
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools/ci"))
+from fault_paths import same_path
 from hang_guard import HANG_GUARD_SECONDS
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -146,7 +147,7 @@ class ClientTests(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory(prefix='viewport-client-test-')
         self.addCleanup(self.temporary.cleanup)
-        self.root = Path(self.temporary.name)
+        self.root = Path(self.temporary.name).resolve()
         self.sdk, self.project = self.root / 'sdk', self.root / 'project'
         self.sdk.mkdir(); self.project.mkdir()
         self.clients = []
@@ -804,7 +805,7 @@ except BaseException as error:
         alternate['files'][alternate['executable']] = hashlib.sha256(alternate_host).hexdigest()
         real_hash, calls = installation.file_hash, []
         def swap(path, *args, **kwargs):
-            if Path(path) == self.manifest:
+            if same_path(path, self.manifest):
                 if not calls:
                     digest = real_hash(path, *args, **kwargs)
                     calls.append(True)
@@ -817,6 +818,7 @@ except BaseException as error:
             with mock.patch.object(installation, 'file_hash', side_effect=swap):
                 digest, parsed = installation.verify_installation(
                     self.manifest, self.host, 2, expected_manifest=pin)
+            self.assertTrue(calls, "manifest swap never fired")
             self.assertEqual(digest, pin)
             self.assertEqual(parsed, json.loads(original_bytes))
         finally:
@@ -832,15 +834,21 @@ except BaseException as error:
         qualification = json.loads(self.qualification.read_text(encoding="utf-8"))
         qualification['session_sha256'] = hashlib.sha256(alternate_bytes).hexdigest()
         self.qualification.write_text(json.dumps(qualification), encoding="utf-8")
-        real_read = Path.read_bytes
+        hits = []
+        reader = installation.open_record_reader
+
+        @contextmanager
         def swap(path):
-            raw = real_read(path)
-            if path == self.native_receipt:
+            with reader(path) as stream:
+                yield stream
+            if same_path(path, self.native_receipt):
                 path.write_bytes(alternate_bytes)
-            return raw
-        with mock.patch.object(Path, 'read_bytes', swap):
+                hits.append(path)
+
+        with mock.patch.object(installation, 'open_record_reader', swap):
             with self.assertRaisesRegex(ValueError, 'Host receipt identity mismatch'):
                 installation.seal_installation(self.host, self.qualification, self.native_receipt, self.manifest)
+        self.assertTrue(hits, "host receipt swap never fired")
         self.assertFalse(self.manifest.exists())
 
     def test_seal_rejects_missing_shader_without_leaving_partial_manifest(self):

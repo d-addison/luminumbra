@@ -80,6 +80,7 @@ const std::vector<PassShaderLayout>& AllPassShaderLayouts() {
                                                   "u_occlusion",
                                                   "u_emissive"})
                              expected.samplers.push_back({name, SamplerType::Sampler2D, -1});
+                         expected.samplers.push_back({"u_matlib", SamplerType::Sampler2DArray, 5});
                          return expected;
                      }()});
 

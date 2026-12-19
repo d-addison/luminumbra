@@ -11,7 +11,6 @@
 
 namespace Luminumbra::World::Analysis {
 namespace {
-constexpr float pitch = 8;
 struct Stats {
     std::vector<float> slopes, residuals;
     std::size_t steep = 0, land = 0, connected = 0, bestIsland = 0;

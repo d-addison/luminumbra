@@ -20,6 +20,9 @@ import unittest
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from unittest import mock
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools/ci"))
+from fault_paths import same_path
+
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import fixture_hash as module  # noqa: E402
@@ -147,11 +150,11 @@ class FixtureReferenceTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "escapes root"):
                     fixture_paths.contain_path(root, path)
                 # Also exercise hosts whose absolute() collapses parent parts.
-                original = Path.absolute
-                def absolute(candidate):
-                    return Path(os.path.abspath(candidate)) if candidate == path else original(candidate)
-                with mock.patch.object(Path, "absolute", absolute), self.assertRaisesRegex(ValueError, "escapes root"):
-                    fixture_paths.contain_path(root, path)
+                with mock.patch.object(Path, "absolute", autospec=True,
+                                       side_effect=lambda candidate: Path(os.path.abspath(candidate))) as absolute:
+                    with self.assertRaisesRegex(ValueError, "escapes root"):
+                        fixture_paths.contain_path(root, path)
+                self.assertNotIn(mock.call(path), absolute.call_args_list)
             finally:
                 remove_directory_link(link)
 
@@ -272,20 +275,30 @@ class FixtureReferenceTests(unittest.TestCase):
             try:
                 self.assertEqual(resolve_reference(root, "alias/table.json"), alias / "table.json")
                 original_lstat = Path.lstat
+                original_readlink = os.readlink
                 for reparse in (False, True):
                     def status(path, *args, **kwargs):
-                        if path == alias and reparse:
+                        if same_path(path, alias, follow_symlinks=False) and reparse:
                             return types.SimpleNamespace(st_mode=stat.S_IFDIR,
                                                          st_file_attributes=0x400,
                                                          st_reparse_tag=0xFFFF)
                         return original_lstat(path, *args, **kwargs)
 
                     for failure in (PermissionError("unreadable link"), OSError(errno.EIO, "partial link")):
+                        hits = []
+                        def fail_link(path, *args, **kwargs):
+                            # Leave realpath's string probes alone. Exercise the
+                            # explicit Path read after the reparse metadata check.
+                            if isinstance(path, Path) and same_path(path, alias, follow_symlinks=False):
+                                hits.append(path)
+                                raise failure
+                            return original_readlink(path, *args, **kwargs)
                         with self.subTest(reparse=reparse, failure=failure), \
                                 mock.patch.object(Path, "lstat", status), \
-                                mock.patch.object(os, "readlink", side_effect=failure), \
+                                mock.patch.object(os, "readlink", side_effect=fail_link), \
                                 self.assertRaisesRegex(ValueError, "cannot resolve fixture reference"):
                             resolve_reference(root, "alias/table.json")
+                        self.assertTrue(hits)
             finally:
                 remove_directory_link(alias)
             directory_link(alias, alias)
@@ -377,7 +390,7 @@ class FixtureReferenceTests(unittest.TestCase):
             original_readlink = os.readlink
 
             def readlink(path, *args, **kwargs):
-                if path == alias:
+                if same_path(path, alias, follow_symlinks=False):
                     return str(root / "chain/../chain")
                 return original_readlink(path, *args, **kwargs)
 
@@ -772,7 +785,7 @@ class FixtureHashTests(unittest.TestCase):
 
             def anchored_open(name, flags, *args, **kwargs):
                 self.assertTrue(flags & os.O_NOFOLLOW)
-                if name in (path.name, path):
+                if same_path(path.parent / name, path):
                     self.assertIn(kwargs["dir_fd"], descriptors)
                     raise PermissionError("fixture is unreadable")
                 self.assertTrue(flags & os.O_DIRECTORY)
@@ -877,7 +890,7 @@ class FixtureHashTests(unittest.TestCase):
                         os.stat_result((stat.S_IFIFO,) + (0,) * 9),
                         os.stat_result((stat.S_IFSOCK,) + (0,) * 9)):
             def status(path, *args, **kwargs):
-                if path == placement:
+                if same_path(path, placement):
                     if isinstance(failure, OSError):
                         raise failure
                     return failure
@@ -940,12 +953,12 @@ class FixtureHashTests(unittest.TestCase):
                     directory_link(self.root / "common", outside)
 
             def open_descriptor(path, flags, *args, **kwargs):
-                if path in (self.root / "common/table.json", "table.json"):
+                if same_path(self.root / "common" / path, self.root / "common/table.json"):
                     swap()
                 return original_open(path, flags, *args, **kwargs)
 
             def open_stream(path, *args, **kwargs):
-                if path == self.root / "common/table.json":
+                if same_path(path, self.root / "common/table.json"):
                     swap()
                 return original_read(path, *args, **kwargs)
 
@@ -972,7 +985,7 @@ class FixtureHashTests(unittest.TestCase):
         original_open = os.open
 
         def replace(path, flags, *args, **kwargs):
-            if path in (table, table.name):
+            if same_path(table.parent / path, table):
                 table.rename(self.root / "retained.json")
                 replacement.rename(table)
             return original_open(path, flags, *args, **kwargs)
@@ -1003,7 +1016,7 @@ class FixtureHashTests(unittest.TestCase):
         try:
             for mode in (stat.S_IFIFO, stat.S_IFSOCK, stat.S_IFCHR, stat.S_IFBLK, stat.S_IFDIR):
                 def status(name, *args, **kwargs):
-                    if name == path:
+                    if same_path(name, path):
                         return os.stat_result((mode,) + (0,) * 9)
                     return original_stat(name, *args, **kwargs)
 
@@ -1199,7 +1212,7 @@ class FixtureHashTests(unittest.TestCase):
         opened_descriptors = []
 
         def swap_before_open(path, flags, *args, **kwargs):
-            if path in (table, table.name):
+            if same_path(table.parent / path, table):
                 table.unlink()
                 os.mkfifo(table)
                 self.assertTrue(flags & os.O_NONBLOCK)

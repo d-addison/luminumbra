@@ -1,6 +1,7 @@
 #include "PlantProcgenPass.h"
 #include "../DiagnosticDrawTable.h"
 #include "../GBufferTargets.h"
+#include "../SurfaceWeatherFrame.h"
 #include "core/Profiler.h"
 
 #include "rendering/Camera.h"
@@ -74,6 +75,8 @@ void PlantProcgenPass::execute(const RenderContext& ctx, const Camera& camera) {
             m_shader->setMat4("projection", projection);
         }
         draw_shader->setMat4("view", view);
+        draw_shader->setMat4("u_view", view);
+        UploadSurfaceWeather(*draw_shader, ctx.surface_weather, "wood_dry");
         draw_shader->setMat3("u_normalViewMatrix", glm::mat3(view));
         draw_shader->setFloat("u_time", ctx.time_seconds); // render-only leaf sway
         draw_shader->setFloat("u_windStrength", 1.0f);

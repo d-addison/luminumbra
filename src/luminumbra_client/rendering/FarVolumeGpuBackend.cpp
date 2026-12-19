@@ -95,6 +95,12 @@ std::unique_ptr<FarVolumeGpuAllocation> UploadFarVolumeGpu(const FarVolumeRender
                                  mesh.indices.data(),
                                  sizes.index_bytes,
                                  slot)) {
+        // The ranges are CPU-owned. Return both even when the owner context
+        // changed during acquisition, before constructing a live allocation.
+        if (!driver.ValidContext()) {
+            driver.ReleasePooledTile(slot);
+            return nullptr;
+        }
         try {
             auto pooled = std::unique_ptr<FarVolumeGlAllocation>(
                 new FarVolumeGlAllocation(driver, sizes, mesh.bounds));
@@ -106,6 +112,8 @@ std::unique_ptr<FarVolumeGpuAllocation> UploadFarVolumeGpu(const FarVolumeRender
             throw;
         }
     }
+    if (!driver.ValidContext())
+        return nullptr;
     std::uint32_t saved_vao = 0, saved_vbo = 0;
     driver.GetVertexArrayBinding(saved_vao);
     if (driver.HasError())

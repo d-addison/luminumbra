@@ -1,8 +1,8 @@
 #include "../performance/shieldrt_gl_harness.h"
-#include "rendering/FarWorldReplayGl.h"
 #include "rendering/Shader.h"
 #include "rendering/passes/ShadowPass.h"
 #include "rendering/rhi/DebugGroups.h"
+#include "rendering/rhi/Replay.h"
 #include "rhi_migration_capture.h"
 
 #include <algorithm>
@@ -408,8 +408,8 @@ TEST(RhiMigration, CascadeDepthTintRestore) {
         scene.ctx.frozen_replay = true;
         scene.input.force_full_refresh = true;
         {
-            auto access = MakeFarWorldReplayGlAccess();
-            ReplayGlGuard guard(*access);
+            auto access = Rhi::make_replay_state();
+            ReplayStateGuard guard(*access);
             scene.frame("replay", all, true, true);
         }
         scene.ctx.frozen_replay = false;

@@ -703,6 +703,59 @@
       "translucency": 0.0
     },
     {
+      "id": "sand",
+      "physics": {
+        "friction": 0.85,
+        "restitution": 0.02,
+        "density_kg_m3": 1600
+      },
+      "audio": {
+        "acoustic_class": "earth",
+        "footstep": {
+          "event": "footstep_sand",
+          "fallback": {
+            "event": "footstep_sand",
+            "gain_db": 0,
+            "pitch_ratio": 1.0
+          }
+        },
+        "impact": {
+          "event": "impact_earth",
+          "fallback": {
+            "event": "dig_sand",
+            "gain_db": -2,
+            "pitch_ratio": 1.0
+          }
+        },
+        "scrape": {
+          "event": "scrape_earth",
+          "fallback": {
+            "event": "dig_sand",
+            "gain_db": 0,
+            "pitch_ratio": 1.0
+          }
+        }
+      },
+      "acoustics": {
+        "absorption": [0.2, 0.5, 0.65],
+        "scattering": [0.35, 0.45, 0.55],
+        "transmission": [0.031, 0.012, 0.008]
+      },
+      "burn": {
+        "flammable": false
+      },
+      "wetness": {
+        "darkening": 0.5,
+        "roughness_delta": -0.15,
+        "drying_rate_per_s": 0.002
+      },
+      "break_energy_j": 20,
+      "albedo_linear_luminance": [0.3, 0.45],
+      "decal_class": "earth",
+      "transparent": false,
+      "translucency": 0.0
+    },
+    {
       "id": "soil",
       "physics": {
         "friction": 0.8,

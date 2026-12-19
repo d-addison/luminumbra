@@ -4,6 +4,7 @@
 #include "../FarTileVisibility.h"
 #include "../FarWorldReplay.h"
 #include "../GBufferTargets.h"
+#include "../SurfaceWeatherFrame.h"
 #include "../rhi/DrawResources.h"
 #include "../rhi/GBufferDraw.h"
 #include "DebugViewPass.h"
@@ -750,7 +751,7 @@ void GBufferPass::init_geometry_shader(const std::filesystem::path& root_path) {
     if (m_geometry_ladder_shader->IsValid()) {
         if (const ExpectedLayout* layout = FindPassExpectedLayout("gbuffer_geometry");
             layout && !m_geometry_ladder_shader->ValidateLayout(*layout)) {
-            m_geometry_ladder_uniforms.Cache(0);
+            m_geometry_ladder_uniforms.Cache(nullptr);
             m_geometry_ladder_shader.reset();
         }
     }
@@ -758,7 +759,7 @@ void GBufferPass::init_geometry_shader(const std::filesystem::path& root_path) {
     if (m_geometry_shader && m_geometry_shader->IsValid()) {
         if (const ExpectedLayout* layout = FindPassExpectedLayout("gbuffer_geometry");
             layout && !m_geometry_shader->ValidateLayout(*layout)) {
-            m_geometry_far_uniforms.Cache(0);
+            m_geometry_far_uniforms.Cache(nullptr);
             m_geometry_shader.reset();
         }
     }
@@ -779,7 +780,7 @@ void GBufferPass::init_instanced_static_mesh(const std::filesystem::path& root_p
     if (m_instanced_static_mesh_ladder_shader->IsValid()) {
         if (const ExpectedLayout* layout = FindPassExpectedLayout("gbuffer_static");
             layout && !m_instanced_static_mesh_ladder_shader->ValidateLayout(*layout)) {
-            m_static_ladder_uniforms.Cache(0);
+            m_static_ladder_uniforms.Cache(nullptr);
             m_instanced_static_mesh_ladder_shader.reset();
         }
     }
@@ -787,7 +788,7 @@ void GBufferPass::init_instanced_static_mesh(const std::filesystem::path& root_p
     if (m_instanced_static_mesh_shader && m_instanced_static_mesh_shader->IsValid()) {
         if (const ExpectedLayout* layout = FindPassExpectedLayout("gbuffer_static");
             layout && !m_instanced_static_mesh_shader->ValidateLayout(*layout)) {
-            m_static_far_uniforms.Cache(0);
+            m_static_far_uniforms.Cache(nullptr);
             m_instanced_static_mesh_shader.reset();
         }
     }
@@ -826,7 +827,7 @@ void GBufferPass::init_skinned_mesh(const std::filesystem::path& root_path, bool
     if (m_skinned_mesh_ladder_shader->IsValid()) {
         if (const ExpectedLayout* layout = FindPassExpectedLayout("gbuffer_skinned");
             layout && !m_skinned_mesh_ladder_shader->ValidateLayout(*layout)) {
-            m_skinned_ladder_uniforms.Cache(0);
+            m_skinned_ladder_uniforms.Cache(nullptr);
             m_skinned_mesh_ladder_shader.reset();
         }
     }
@@ -834,7 +835,7 @@ void GBufferPass::init_skinned_mesh(const std::filesystem::path& root_path, bool
     if (m_skinned_mesh_shader && m_skinned_mesh_shader->IsValid()) {
         if (const ExpectedLayout* layout = FindPassExpectedLayout("gbuffer_skinned");
             layout && !m_skinned_mesh_shader->ValidateLayout(*layout)) {
-            m_skinned_far_uniforms.Cache(0);
+            m_skinned_far_uniforms.Cache(nullptr);
             m_skinned_mesh_shader.reset();
         }
     }
@@ -869,12 +870,12 @@ void GBufferPass::reset_shaders() {
     m_bodyShader.reset();
     m_authored_pass.reset();
     // Detach the generation observers before destroying their Shader owners.
-    m_geometry_far_uniforms.Cache(0);
-    m_static_far_uniforms.Cache(0);
-    m_skinned_far_uniforms.Cache(0);
-    m_geometry_ladder_uniforms.Cache(0);
-    m_static_ladder_uniforms.Cache(0);
-    m_skinned_ladder_uniforms.Cache(0);
+    m_geometry_far_uniforms.Cache(nullptr);
+    m_static_far_uniforms.Cache(nullptr);
+    m_skinned_far_uniforms.Cache(nullptr);
+    m_geometry_ladder_uniforms.Cache(nullptr);
+    m_static_ladder_uniforms.Cache(nullptr);
+    m_skinned_ladder_uniforms.Cache(nullptr);
     m_geometry_shader.reset();
     m_instanced_static_mesh_shader.reset();
     m_tree_impostor_shader.reset();
@@ -1015,7 +1016,8 @@ GBufferDrawStats GBufferPass::execute(const RenderContext& ctx,
         if (authored) {
             DebugViewPass::unsupported_surface();
             // Established above; mesh subpasses only change bindings/culling.
-            const auto authored_caller = Rhi::authored_caller(m_gbuffer);
+            auto authored_caller = Rhi::authored_caller(m_gbuffer);
+            authored_caller.surface_weather = ctx.surface_weather;
             const auto authored_stats = m_authored_pass->Render(
                 *input.authored_view, input.authored_draws, m_gbuffer, false, &authored_caller);
             stats.authored_draws += authored_stats.draws;
@@ -1132,6 +1134,7 @@ void GBufferPass::geometry_pass_chunks(const RenderContext& ctx,
     // View rotation: triplanar normal mapping perturbs the normal in
     // world space then rotates it into view space for the octahedral G-buffer.
     shader->setMat3("u_normalViewMatrix", glm::mat3(view));
+    UploadSurfaceWeather(*shader, ctx.surface_weather, "stone");
     // live terrain is now submitted via glMultiDrawElementsIndirect
     // from the shared geometry pool; the per-draw chunk origin arrives through
     // the instanced aOrigin attribute, so the per-chunk model uniform path is
@@ -1623,6 +1626,7 @@ void GBufferPass::geometry_pass_static_meshes(const RenderContext& ctx,
                          ? std::log2((float)ctx.internal_w() / (float)ctx.screen_width)
                          : 0.0f);
     shader->setMat3("u_normalViewMatrix", glm::mat3(static_view));
+    UploadSurfaceWeather(*shader, ctx.surface_weather, "matte_dielectric");
     shader->setInt("u_skinnedAlbedoLayer", -1);
     shader->setInt("u_skinnedNormalLayer", -1);
     shader->setInt("u_alphaTest", 0); // Overridden per group below.
@@ -1806,6 +1810,16 @@ void GBufferPass::geometry_pass_static_meshes(const RenderContext& ctx,
         const float wind = texture ? batch.windStrength : (cards ? .85f : 0.f);
         const int alpha = texture ? (texture->alphaTest ? 3 : 0) : (cards ? 2 : 0);
 
+        if (const auto* frame = ctx.surface_weather) {
+            const auto* material =
+                input.static_model_tex ? input.static_model_tex(batch.basePath) : nullptr;
+            const std::string_view fallback = leaf ? "fibre" : "matte_dielectric";
+            shader->setVec4(
+                "u_surfaceResponse",
+                frame->Profile(material ? std::string_view(material->physicalMaterial) : fallback));
+            shader->setInt("u_retentionMask", texture && texture->retentionMask ? 1 : 0);
+        }
+
         DiagnosticSubmission submission{};
         std::string generated_key;
         if (capture) {
@@ -1883,6 +1897,7 @@ void GBufferPass::geometry_pass_static_meshes(const RenderContext& ctx,
         }
         const auto parameters = [&](Rhi::ProgramHandle) {
             impostor_program->setMat4("u_view", static_view);
+            UploadSurfaceWeather(*impostor_program, ctx.surface_weather, "fibre");
             impostor_program->setMat4("u_proj", static_proj);
             impostor_program->setMat4("u_prev_view_proj", ctx.prev_view_proj);
             impostor_program->setVec2("u_jitter_ndc",

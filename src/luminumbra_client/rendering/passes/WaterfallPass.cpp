@@ -1,5 +1,6 @@
 #include "WaterfallPass.h"
 #include "../DiagnosticDrawTable.h"
+#include "../FallFrame.h"
 #include "../GBufferTargets.h"
 #include "../WaterfallWater.h"
 #include "../rhi/DrawResources.h"
@@ -32,7 +33,7 @@ bool AnyLiveSheet(const std::vector<float>& live_factors) {
 }
 
 constexpr float kPoolLift = 0.10f;
-constexpr std::size_t kMaxSpray = 24;
+constexpr std::size_t kMaxSpray = Falls::limit;
 
 float SupportedHeight(const Systems::SHIELD_WorldSystem& world,
                       const glm::vec3& point,
@@ -79,25 +80,22 @@ void WaterfallPass::destroy_geometry() {
 }
 
 void WaterfallPass::update_liveness(const Systems::SHIELD_WorldSystem& world,
-                                    ParticlePass* particle_pass) {
+                                    ParticlePass* particle_pass,
+                                    glm::vec3 camera) {
     reset_draw_diagnostics();
-    // One query per baked site, including the existing two support anchors.
-    // Adoption sizes the factor storage; incomplete adoption remains silent.
+    Falls::Frame frame;
     if (m_geometry_built) {
         update_sheet_heights(world);
-        for (std::size_t i = 0; i < m_sheet_sites.size(); ++i) {
-            const float live = Rendering::LiveWaterFactorAt(world, m_sheet_sites[i]);
-            m_live_factors[i] = std::isfinite(live) ? std::clamp(live, 0.0f, 1.0f) : 0.0f;
+        for (std::size_t i = 0; i < m_sheet_sites.size(); ++i)
+            m_live_factors[i] = Rendering::LiveWaterFactorAt(world, m_sheet_sites[i]);
+        frame = Falls::Select(m_sheet_sites, m_live_factors, camera);
+        for (std::size_t i = 0; i < frame.count; ++i) {
+            auto& spray = frame.selected[i];
+            spray.foot.y = sheet_uniforms(spray.index).foot_y;
         }
     }
-    if (particle_pass) {
-        // Spray is bound to the first capped sites in baked order. Follow the
-        // uploaded pool without changing the generated sites or emitter hashes.
-        std::array<float, kMaxSpray> offsets{};
-        for (std::size_t i = 0; i < std::min(kMaxSpray, m_sheet_sites.size()); ++i)
-            offsets[i] = sheet_uniforms(i).foot_y - m_sheet_sites[i].foot.y;
-        particle_pass->set_waterfall_live_factors(m_live_factors, offsets);
-    }
+    if (particle_pass)
+        particle_pass->bind_waterfall_frame(frame.spray());
 }
 
 void WaterfallPass::update_sheet_heights(const Systems::SHIELD_WorldSystem& world) {
@@ -143,23 +141,8 @@ void WaterfallPass::reset_draw_diagnostics() {
 WaterfallPass::RoarSource WaterfallPass::SelectRoarSource(std::span<const WaterfallSite> sites,
                                                           std::span<const float> live_factors,
                                                           const glm::vec3& listener) {
-    RoarSource best;
-    float best_d2 = 400.0f * 400.0f;
-    // Bounded by the baked site set, with no world queries or allocations.
-    const auto count = std::min(sites.size(), live_factors.size());
-    for (std::size_t i = 0; i < count; ++i) {
-        const float live = live_factors[i];
-        if (!std::isfinite(live) || live <= 0.0f) {
-            continue;
-        }
-        const glm::vec3 delta = sites[i].crest - listener;
-        const float distance2 = glm::dot(delta, delta);
-        if (distance2 < best_d2) {
-            best_d2 = distance2;
-            best = {.site = &sites[i], .live_factor = std::min(live, 1.0f)};
-        }
-    }
-    return best;
+    const auto source = Falls::Nearest(sites, live_factors, listener);
+    return {.site = source.site, .live_factor = source.live_factor};
 }
 
 void WaterfallPass::execute(const RenderContext& ctx) {

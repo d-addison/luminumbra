@@ -148,7 +148,7 @@ RenderedAtlas RenderAtlas(const std::string& rootDir,
         out.err = std::string("atlas alpha coverage refused: ") + out.alpha_coverage.status();
         LUMINUMBRA_CORE_ERROR(
             "Tree impostor atlas {} refused: alpha coverage {:.6f} ({}); using mesh LODs",
-            kTreeImpostorAtlasName,
+            TreeImpostorAtlasName(),
             out.alpha_coverage.coverage,
             out.alpha_coverage.status());
         out.textures = {};

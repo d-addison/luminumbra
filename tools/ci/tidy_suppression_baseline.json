@@ -529,6 +529,18 @@
       ],
       "scope": [],
       "target": "static int g_only_primitive = - 1 ;"
+    },
+    {
+      "path": "tools/asset_processor.cpp",
+      "directive": "NOLINTNEXTLINE",
+      "checks": [
+        "cppcoreguidelines-avoid-non-const-global-variables"
+      ],
+      "patterns": [
+        "cppcoreguidelines-avoid-non-const-global-variables"
+      ],
+      "scope": [],
+      "target": "static bool g_bake_wear = false ;"
     }
   ],
   "tracked_global_tus": []

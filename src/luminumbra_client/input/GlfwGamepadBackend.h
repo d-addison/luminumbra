@@ -1,9 +1,7 @@
 #pragma once
 
 // GLFW gamepad backend: glfwGetGamepadState with GLFW's built-in SDL mapping database.
-// This is the cross-platform baseline. A Windows GameInput backend would implement
-// IGamepadBackend alongside this one and be selected at startup behind a CMake option;
-// it is intentionally not part of this change.
+// This is the cross-platform baseline and the fallback for Windows GameInput.
 
 #define GLFW_INCLUDE_NONE
 #include "input/GamepadInput.h"
@@ -11,8 +9,17 @@
 #include <GLFW/glfw3.h>
 
 #include <functional>
+#include <memory>
+#include <string>
 
 namespace Luminumbra::Client::Input {
+
+// Choose once at startup. An initialized backend owns hot-plug even with no pad attached.
+struct SelectedGamepadBackend {
+    std::unique_ptr<IGamepadBackend> backend;
+    std::string fallback_reason;
+};
+SelectedGamepadBackend CreateGamepadBackend();
 
 // Converts GLFW's axis conventions (stick +Y down, triggers -1 at rest) to the
 // IGamepadBackend contract. Exposed so the mapping is testable without a controller.

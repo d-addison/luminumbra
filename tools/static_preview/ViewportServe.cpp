@@ -359,6 +359,7 @@ int Serve(int argc, char** argv) {
                                  "static_asset.frag",
                                  "lighting_pass.vert",
                                  "lighting_pass.frag",
+                                 "surface_weather.glsl",
                                  "config_constants.gen.glsl"}) {
             const auto path = resources / "res/shaders" / name;
             inputs[path] = Hash(Read(path, 2 * 1024 * 1024));

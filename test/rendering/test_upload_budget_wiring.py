@@ -321,12 +321,17 @@ class UploadBudgetWiring(unittest.TestCase):
         update = compact(body(source, "void WaterfallPass::update_liveness("))
         self.assertEqual(source.count("Rendering::LiveWaterFactorAt("), 1)
         self.assertIn("for (std::size_t i = 0; i < m_sheet_sites.size(); ++i)", update)
-        self.assertIn("m_live_factors[i] = std::isfinite(live) ? std::clamp(live, 0.0f, 1.0f) : 0.0f;", update)
-        self.assertIn("particle_pass->set_waterfall_live_factors(m_live_factors, offsets);", update)
+        self.assertIn("frame = Falls::Select(m_sheet_sites, m_live_factors, camera);", update)
+        selection = compact(body(read(RENDERING / "FallFrame.h"), "inline Frame Select("))
+        self.assertIn("!std::isfinite(live) || live < .02f", selection)
+        self.assertIn("factors[i] = 0;", selection)
+        self.assertIn("std::min(live, 1.f)", selection)
+        self.assertIn("factors[spray.index] = spray.live;", selection)
+        self.assertIn("particle_pass->bind_waterfall_frame(frame.spray());", update)
         for allocation in ("push_back", "resize", "reserve", "assign", "new "):
             self.assertNotIn(allocation, update)
         prepare = body(self.pipeline, "void RenderPipeline::prepare_frame(")
-        self.assertLess(prepare.index("m_waterfall_pass->update_liveness(world_system, m_particle_pass.get());"),
+        self.assertLess(prepare.index("m_waterfall_pass->update_liveness(world_system, m_particle_pass.get(), camera.Position);"),
                         prepare.index("m_particle_pass->update(deltaTime);"))
         adopt = compact(body(source, "bool WaterfallPass::adopt_next("))
         self.assertIn("const auto site_index = m_adopted_spray++;", adopt)
@@ -345,17 +350,25 @@ class UploadBudgetWiring(unittest.TestCase):
         spawn = compact(body(particles, "void ParticlePass::spawn_from_emitter("))
         self.assertIn("emitter.data.spawn_rate * emitter.spawn_scale", spawn)
         self.assertIn("origin.y += emitter.landing_offset_y;", spawn)
-        self.assertIn("sheet_uniforms(i).foot_y - m_sheet_sites[i].foot.y", update)
+        self.assertIn("spray.foot.y = sheet_uniforms(spray.index).foot_y;", update)
+        rebind = compact(body(particles, "void ParticlePass::bind_waterfall_frame("))
+        self.assertIn("emitter.waterfall_site = spray.index;", rebind)
+        self.assertIn("emitter.spawn_scale = spray.live * intensity / emitter.baked_intensity;", rebind)
+        self.assertIn("particle.alive && retire[particle.emitter_index]", rebind)
+        self.assertIn("m_active_slots->erase(slot);", rebind)
+        self.assertNotIn("spawn_rate =", rebind)
 
     def test_waterfall_roar_consumes_live_selection_gain_and_repositions_on_handoff(self):
         audio = read(ROOT / "src/luminumbra_client/app/FrameAudio.cpp")
         living = compact(body(audio, "void UpdateLivingWorldAudio("))
         self.assertIn("const auto source = renderPipeline.waterfall_roar_source(pc);", living)
+        self.assertLess(living.index("renderPipeline.waterfall_roar_source(pc)"),
+                        living.index("if (audio.envTimer >= 0.5f)"))
         self.assertIn("const auto* best = source.site;", living)
         self.assertIn('SetAmbientVolume("waterfall_roar", source.gain(roar.volume));', living)
         self.assertIn("if (!roarOn || roarPosition != best->crest)", living)
         handoff = compact(body(living, "if (!roarOn || roarPosition != best->crest)"))
-        self.assertIn('PlayAmbientLoop( "waterfall_roar", best->crest, 400.0f);', handoff)
+        self.assertIn('PlayAmbientLoop("waterfall_roar", best->crest, 400.0f);', handoff)
         self.assertIn("roarPosition = best->crest;", handoff)
         self.assertIn('else if (roarOn) { audioManager->StopAmbientLoop("waterfall_roar"); roarOn = false; }', living)
         self.assertNotIn("waterfall_sites(", living)
@@ -367,9 +380,12 @@ class UploadBudgetWiring(unittest.TestCase):
         self.assertIn("return base_gain * live_factor;", header)
         select = compact(body(read(RENDERING / "passes/WaterfallPass.cpp"),
                               "WaterfallPass::RoarSource WaterfallPass::SelectRoarSource("))
-        self.assertIn("if (!std::isfinite(live) || live <= 0.0f) { continue; }", select)
-        self.assertIn("std::min(sites.size(), live_factors.size())", select)
-        self.assertIn(".live_factor = std::min(live, 1.0f)", select)
+        self.assertIn("Falls::Nearest(sites, live_factors, listener)", select)
+        nearest = compact(body(read(RENDERING / "FallFrame.h"), "Nearest(std::span<const Site>"))
+        self.assertIn("std::isfinite(factors[i]) && factors[i] >= .02f", nearest)
+        self.assertIn("std::min(sites.size(), factors.size())", nearest)
+        self.assertIn("std::min(factors[i], 1.f)", nearest)
+        self.assertNotIn("world", nearest)
         self.assertNotIn("world", select.replace("no world queries", ""))
 
     def test_static_prop_spatial_query_precedes_instance_work_and_retains_streams(self):
@@ -1867,7 +1883,7 @@ class UploadBudgetWiring(unittest.TestCase):
         self.assertIn("u_farRecords[fs_in.FarRecord]", legacy)
         self.assertEqual(fragment.count("u_farRecords["), 2)
         self.assertIn("flat out", vertex)
-        self.assertIn("PerfLever::FarPoolSplit", read(RENDERING / "FarVolumeGlBackend.cpp"))
+        self.assertIn("PerfLever::FarPoolSplit", read(RENDERING / "rhi/gl/FarUpload.cpp"))
 
     def test_waiting_ladder_defers_only_worker_drain_until_source_can_advance(self):
         session = read(ROOT / "src/luminumbra_common/world/GameSession.cpp")

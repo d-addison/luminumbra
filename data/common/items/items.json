@@ -3,6 +3,8 @@
   "items": [
     {
       "id": "farming-seed",
+      "mass_g": 1,
+      "volume_ml": 1,
       "despawn_after": 900,
       "payload": 0
     }

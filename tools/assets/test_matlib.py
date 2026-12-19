@@ -170,6 +170,26 @@ class LibraryAdmission(unittest.TestCase):
         self.repin()
         self.check("matlib.density")
 
+    def test_soil_sand_joins_the_sand_row(self):
+        # Dry sand measures about 0.35 linear luminance, above the soil
+        # row's band, so the catalogue's soil_sand tile needs its own row.
+        row = dict(id="soil_sand", family="soil", physical_material_id="soil",
+                   finish_class="matte_dielectric", texels_per_m=8, repeat_m=1, maps={})
+        maps = {"base_color": bytes((190, 154, 92)) * 64,
+                "normal": bytes((128, 128, 255)) * 64,
+                "orm": bytes((255, 192, 0)) * 64}
+        for role, data in maps.items():
+            path = self.library / f"soil_sand.{role}.rgb8"
+            path.write_bytes(data)
+            row["maps"][role] = digest(path)
+        self.manifest["materials"].insert(0, row)
+        self.repin()
+        sand = surface(self.pin, "soil_sand")
+        self.check("matlib.albedo", materials=[sand])
+        row["physical_material_id"] = "sand"
+        self.repin()
+        self.check(materials=[surface(self.pin, "soil_sand")])
+
     def test_rehashed_glossy_map_fails_even_if_unused(self):
         path = self.library / "wood_trim.orm.rgb8"
         pixels = bytearray(path.read_bytes())
@@ -222,6 +242,8 @@ class LibraryAdmission(unittest.TestCase):
         source = self.root / "part.glb"
         write_part(source, [self.material])
         kit = parts_library.Kit("seed", {}, {"part.glb": {}}, "0" * 64)
+        # Admission reads the kit schema to choose Atlas or standalone compilation.
+        (self.root / parts_library.MANIFEST).write_text('{"schema": "luminumbra.asset_kit.v1"}', encoding="utf-8")
         args = [self.library, self.pin, REGISTRY]
         with mock.patch("subprocess.run") as run:
             with self.assertRaisesRegex(ValueError, "compiled readback failed"):

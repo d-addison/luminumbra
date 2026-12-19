@@ -91,6 +91,12 @@ RECIPES = {
                   "roughness_lo": 0.55, "roughness_hi": 0.70, "metallic_lo": 0.0, "metallic_hi": 0.0},
         "specular": 0.4, "subsurface": 0.3,
     },
+    "subsurface": {
+        "ball": {"base_color": [0.80, 0.62, 0.48], "metallic": 0.0, "roughness": 0.45},
+        "cloth": {"base_a": [0.82, 0.64, 0.50], "base_b": [0.70, 0.48, 0.40],
+                  "roughness_lo": 0.40, "roughness_hi": 0.55, "metallic_lo": 0.0, "metallic_hi": 0.0},
+        "specular": 0.5, "subsurface": 1.0,
+    },
     "glass": {
         "ball": {"base_color": [0.90, 0.95, 1.00], "metallic": 0.0, "roughness": 0.05},
         "cloth": {"base_a": [0.90, 0.95, 1.00], "base_b": [0.80, 0.90, 0.95],

@@ -22,7 +22,6 @@
 #include "luminumbra_client/rendering/ExposureModel.h"
 #include "luminumbra_client/rendering/FarLodSystem.h"
 #include "luminumbra_client/rendering/FarTileVisibility.h"
-#include "luminumbra_client/rendering/FarVolumeGlBackend.h"
 #include "luminumbra_client/rendering/FarVolumeTilePool.h"
 #include "luminumbra_client/rendering/FarWorldDepthBias.h"
 #include "luminumbra_client/rendering/FarWorldHandoffRenderer.h"
@@ -59,6 +58,7 @@
 #include "luminumbra_client/rendering/passes/TaauPass.h"
 #include "luminumbra_client/rendering/passes/WaterPass.h"
 #include "luminumbra_client/rendering/passes/WaterfallPass.h"
+#include "luminumbra_client/rendering/rhi/gl/FarVolumeGlBackend.h"
 #include "luminumbra_client/rendering/rhi/gl/FrameBuffers.h"
 #include "luminumbra_client/rendering/rhi/gl/LegacyResources.h"
 #include "luminumbra_client/rendering/rhi/gl/Resources.h"
@@ -933,6 +933,7 @@ std::vector<ShaderProgramSpec> PipelineProgramSpecs() {
         {"lightning_overlay", "lightning_overlay.vert", "lightning_overlay.frag"},
         {"weather_overlay", "ssao.vert", "weather_system.frag"},
         {"debug_view", "fullscreen_tri.vert", "debug_view.frag"},
+        {"decal_box", "decal_box.vert", "decal_box.frag"},
         {"scent_decal", "fullscreen_tri.vert", "scent_decal.frag"},
         // The live particle path omits geometry; retain both registered pipelines.
         {"magical_particles_billboards", "magical_particles.vert", "magical_particles.frag"},
@@ -2103,7 +2104,7 @@ TEST(RenderSmokeTest, ShaderProgramManifestVariantsLink) {
             glDeleteProgram(gl_program);
         }
     }
-    EXPECT_EQ(linked, 72u);
+    EXPECT_EQ(linked, 73u);
     EXPECT_TRUE(DrainGlErrors().empty());
 }
 
@@ -8399,9 +8400,11 @@ TEST(RenderSmokeTest, FarLodWorkersUseImmutableSdfSnapshots) {
          "continue;",
          "const bool persistence_pending =",
          "result.tile_changed && !result.save_dir.empty() && !result.persistence_allowed;",
-         "glGenVertexArrays(1, &region.vao);",
+         "region.terrain =",
+         "Rhi::upload_far_region(result.mesh.vertices, result.mesh.indices, label_prefix);",
+         "region.water = Rhi::upload_far_region(",
          "region.persistence_pending = persistence_pending;",
-         "m_residents.emplace(key, region);"});
+         "m_residents.emplace(key, std::move(region));"});
     EXPECT_EQ(integrate.find("save_tile("), std::string_view::npos);
 
     const auto current = section(world_source,
@@ -8803,10 +8806,12 @@ public:
         glDeleteTextures(1, &lut_);
         glDeleteTextures(1, &position_);
         glDeleteFramebuffers(1, &fbo_);
-        glDeleteProgram(program_);
     }
     bool Initialize() {
-        program_ = LinkProgram({"g_buffer", "g_buffer.vert", "g_buffer.frag"});
+        const auto root = SourceRoot() / "res/shaders";
+        shader_ = std::make_unique<Shader>((root / "g_buffer.vert").string().c_str(),
+                                           (root / "g_buffer.frag").string().c_str());
+        program_ = shader_->Id();
         if (!program_)
             return false;
         glGenFramebuffers(1, &fbo_);
@@ -8870,8 +8875,8 @@ public:
         glBindBuffer(GL_SHADER_STORAGE_BUFFER, sentinel_);
         return glGetError() == GL_NO_ERROR;
     }
-    GLuint program() const {
-        return program_;
+    const Shader& program() const {
+        return *shader_;
     }
     std::uint64_t alignment() const {
         return static_cast<std::uint64_t>(alignment_);
@@ -8950,6 +8955,7 @@ private:
         return glGetUniformLocation(program_, name);
     }
     static constexpr int kEdge = 96;
+    std::unique_ptr<Shader> shader_;
     GLuint program_ = 0, fbo_ = 0, position_ = 0, lut_ = 0, sentinel_ = 0, sentinel_vao_ = 0;
     GLint alignment_ = 0;
 };

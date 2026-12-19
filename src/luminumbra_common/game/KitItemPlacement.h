@@ -61,7 +61,7 @@ inline KitItemJoin KitItemJoin::Load(const std::filesystem::path& root) {
     PinnedKitParts pinned;
     std::string error;
     if (!ItemCatalogue::load(root / ItemCatalogue::kRelativePath, catalogue, error) ||
-        !PinnedKitParts::LoadLibrary(root / "parts-library", pinned, error))
+        !PinnedKitParts::LoadPartsLibrary(root / "parts-library", pinned, error))
         throw std::invalid_argument(error);
     return {std::move(catalogue), std::move(pinned)};
 }

@@ -17,7 +17,7 @@ fallback, including when obsolete artifacts coexist with current region files.
 | World metadata | `world_info.json` declares `container_version: 2` for ordinary unindexed saves, or `container_version: 3` with `snapshotFormat: 1` for indexed saves; missing versions are obsolete |
 | Seed conversion | New worlds store `seedConversionVersion: 1` and uint32 `resolvedSeed`; both absent retains legacy conversion |
 | Terrain generation | `terrainGenerationRevision` must be the integer `1` in each world metadata file and region manifest |
-| Simulation authority | `authorityRulesRevision` must be the integer `22` in each world metadata file and region manifest |
+| Simulation authority | `authorityRulesRevision` must be the integer `23` in each world metadata file and region manifest |
 | Terrain mesher revision | New worlds store uint32 `terrainMesherRevision` (current: `kTerrainMesherRevision` in `MarchingCubes.h`); absent reads as 0 and means saved terrain meshes may predate the current mesher |
 | Region container | `chunks/region/r.<rx>.<rz>.lmr`: `LMR1` magic, little-endian `u16` container version `2`, `u16` record count, record headers and LZ4 payloads |
 | World manifest | `chunks/region/world-manifest.json`: unindexed schema `luminumbra.persistence.world_manifest.v1`, indexed schema `luminumbra.persistence.world_manifest.v2`; both use `container: "LMR1"`, `container_version: 2` |
@@ -55,11 +55,11 @@ controls whether saved meshes can be reused.
 In v0.3.3, idle scheduling history depends on simulation ownership independently
 of which chunks the renderer has streamed. Fixed-tick regional water and this
 eviction policy follow `sim.active_regions` in production. Saves in both region modes use
-`SimulationIdentityValues::kAuthorityRulesRevision`. Peers and replays use revision 22 with
+`SimulationIdentityValues::kAuthorityRulesRevision`. Peers and replays use revision 23 with
 active regions and `kNonRegionalAuthorityRulesRevision` 19 otherwise.
 
 Every present metadata file and region manifest must carry
-`authorityRulesRevision` 22. Missing and older markers require a new world.
+`authorityRulesRevision` 23. Missing and older markers require a new world.
 Malformed and future values also fail admission before chunk decoding or
 replacement. No migration is available. The snapshot index, LMR1 payloads,
 water debt and scheduler cursor encodings stay unchanged.
@@ -155,7 +155,7 @@ atomic replacement primitive as region containers. Its ARL1
 byte layout, allocation limits, checksum, absent/corrupt/future refusal rules,
 activation inputs, scheduler ordering, ecology projection and replay companion
 are specified in [Active-region ledger and scheduler](active-regions.md).
-Under [authority rules revision 22](@ref simulation-authority-compatibility),
+Under [authority rules revision 23](@ref simulation-authority-compatibility),
 the default scheduler retains edited regions through streaming eviction and
 runs regional water once per simulation tick. Profiling is deferred to
 v0.8.0 (issue #610).
@@ -913,6 +913,25 @@ for the config example and qualification gates. Saved-world far production
 authority remains fixture-only until FW S8 (v0.3.1); the renderer reports an
 explicit unavailable/refusal diagnostic.
 
+### Gamepad input {#gamepad-input}
+
+The client picks one gamepad backend at startup. GLFW is the default on all
+platforms. On Windows, `LUMINUMBRA_ENABLE_GAMEINPUT=ON` first tries GameInput
+v4. If creation or device callback registration fails, one warning gives the
+reason and the client uses GLFW for the session. An empty device list keeps
+GameInput active for hot-plug. The public header and loader are MIT licensed.
+The separately licensed runtime must be installed for GameInput and is not
+bundled. See [GameInput setup and redistribution](@ref gameinput-dependency).
+
+GLFW recognizes pads in its SDL mapping database. GameInput accepts devices
+exposing `GameInputKindGamepad`, with Guide available through system-button
+readings. A generic joystick may lack either mapping. Each backend keeps one
+primary pad until disconnect. A reconnect, even between polls, starts a new
+connection. `GamepadInput` applies dead zones, rebinding and the keyboard
+gameplay gate. Held controls on a new pad or across UI capture stay suppressed
+until released or centred. Only the resulting `GamepadFrame` enters the
+existing `PlayerController` command path.
+
 ### Developer console
 
 The ordinary and QA clients provide the same developer console in Release and
@@ -1059,6 +1078,26 @@ and performs up to 16 four-neighbour diffusion sweeps with sealed edges.
 Diffusion uses one 32-bit scratch value per cell. Save the cells and host
 configuration, excluding scratch. The game's sparse field projects each
 active window into the same `FieldChannel` kernel.
+
+### Check extraction compatibility {#sdk-extraction-fixtures}
+
+Run `ExtractionCompatibility.*` in `world_open_refusal_test`. The fixtures
+in `test/fixtures/extraction/` were captured with the game implementations
+from `9cf3675ca7` before moving the queue, behavior and grid operations.
+Both populated hosts run the same seed, one avatar, eight creatures and
+six plants. Each tick must run the physics solver exactly once. The fixtures
+pin stage order, boot bytes, authority and subsystem hashes. Each host
+also replays the recording and reopens a save. The loaded and continued
+checkpoints are independent baselines. For instance, the outer host does
+not restore the fresh ecology roster. Authority revisions 18 and 21 cover
+the outer and regional paths respectively. Both paths reject revision 14.
+
+The preset test resolves each shipped and archived preset in both historical
+and new-world modes. It includes omitted settings and canonical bytes for
+the unversioned case and revisions 6 through 9. On a mismatch, inspect the
+reported JSON changes against the intended compatibility decision. Refresh
+only the affected fixture and rerun both hosts. The field fixture also pins
+the canonical projection and `EFS1` record across a page seam.
 
 ## Embed the common engine
 

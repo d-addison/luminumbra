@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstring>
 #include <glad/glad.h>
@@ -125,6 +126,7 @@ struct GlState {
                                                                 GL_UNPACK_LSB_FIRST});
     std::array<GLint, 8> unpack_values{};
     std::array<GLint, 5> textures{}, samplers{};
+    GLint library{}, library_sampler{};
     explicit GlState(const StaticCallerState* known_caller) {
         if (known_caller) {
             raster = RasterState::QueryWithKnownDepth(known_caller->depth);
@@ -152,6 +154,9 @@ struct GlState {
         glGetIntegerv(GL_ACTIVE_TEXTURE, &active);
         blend = glIsEnabled(GL_BLEND);
         framebuffer_srgb = glIsEnabled(GL_FRAMEBUFFER_SRGB);
+        glActiveTexture(GL_TEXTURE5);
+        glGetIntegerv(GL_TEXTURE_BINDING_2D_ARRAY, &library);
+        glGetIntegeri_v(GL_SAMPLER_BINDING, 5, &library_sampler);
         for (GLuint i = 0; i < textures.size(); ++i) {
             glActiveTexture(GL_TEXTURE0 + i);
             glGetIntegerv(GL_TEXTURE_BINDING_2D, &textures[i]);
@@ -159,6 +164,9 @@ struct GlState {
         }
     }
     ~GlState() {
+        glActiveTexture(GL_TEXTURE5);
+        glBindTexture(GL_TEXTURE_2D_ARRAY, static_cast<GLuint>(library));
+        glBindSampler(5, static_cast<GLuint>(library_sampler));
         for (GLuint i = 0; i < textures.size(); ++i) {
             glActiveTexture(GL_TEXTURE0 + i);
             glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(textures[i]));
@@ -193,7 +201,8 @@ struct Residency {
     Residency& operator=(const Residency&) = delete;
 };
 struct MeshObject : Residency {
-    GLuint vao = 0, vbo = 0, ebo = 0;
+    GLuint vao = 0, vbo = 0, ebo = 0, wear_vbo = 0;
+    bool has_wear = false;
     GLsizei count = 0;
     std::shared_ptr<const StaticMesh> source;
     ~MeshObject() {
@@ -203,6 +212,8 @@ struct MeshObject : Residency {
             glDeleteBuffers(1, &vbo);
         if (ebo)
             glDeleteBuffers(1, &ebo);
+        if (wear_vbo)
+            glDeleteBuffers(1, &wear_vbo);
     }
 };
 struct TextureObject : Residency {
@@ -211,6 +222,29 @@ struct TextureObject : Residency {
     ~TextureObject() {
         if (name)
             glDeleteTextures(1, &name);
+    }
+};
+
+struct LibraryObject : Residency {
+    GLuint name = 0;
+    std::shared_ptr<const StaticTextureArray> source;
+    ~LibraryObject() {
+        if (name)
+            glDeleteTextures(1, &name);
+    }
+
+    void upload() {
+        const auto edge = static_cast<GLsizei>(source->edge);
+        const auto layers = static_cast<GLsizei>(source->layers);
+        const auto levels = static_cast<GLsizei>(std::bit_width(source->edge));
+        glCreateTextures(GL_TEXTURE_2D_ARRAY, 1, &name);
+        Gl::label_gl_object(GL_TEXTURE, name, "static_draw_pass.material_library");
+        glTextureStorage3D(name, levels, GL_RGBA8, edge, edge, layers);
+        glTextureSubImage3D(
+            name, 0, 0, 0, 0, edge, edge, layers, GL_RGBA, GL_UNSIGNED_BYTE, source->pixels.data());
+        glGenerateTextureMipmap(name);
+        glTextureParameteri(name, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+        Require(name && glGetError() == GL_NO_ERROR, "Static material library upload failed");
     }
 };
 
@@ -232,6 +266,8 @@ void validate_mesh(const StaticMesh& mesh) {
     Require(!mesh.vertices.empty() && mesh.vertices.size() <= 4000000 && !mesh.indices.empty() &&
                 mesh.indices.size() <= 12000000 && mesh.indices.size() % 3 == 0,
             "Unsupported static mesh extent");
+    Require(mesh.wear.empty() || mesh.wear.size() == mesh.vertices.size(),
+            "Static wear channel must match the vertex count");
     for (const auto& v : mesh.vertices) {
         for (const auto x : v.position)
             Value(x);
@@ -278,8 +314,18 @@ void validate_draw(const StaticDraw& draw) {
             "Unsupported static alpha mode");
     for (auto value : material.base_color)
         Require(Value(value) >= 0 && value <= 1, "Invalid base color factor");
+    Require(material.emissive_strength >= 0 && material.emissive_strength <= 8,
+            "Invalid emissive strength");
     for (auto value : material.emissive)
         Require(Value(value) >= 0 && value <= 1, "Invalid emissive factor");
+    Require(Value(material.glow_intensity) >= 0 && material.glow_intensity <= 8 &&
+                material.glow_pulse >= .9 && material.glow_pulse <= 1.1 &&
+                material.glow_response >= 0 && material.glow_response <= 1,
+            "Invalid glow profile");
+    Require(
+        (material.glow_intensity == 1 && material.glow_pulse == 1 && material.glow_response == 0) ||
+            material.textures[4].texture,
+        "Missing emission mask");
     for (auto value : {material.metallic,
                        material.roughness,
                        material.occlusion_strength,
@@ -338,6 +384,19 @@ void upload_mesh(MeshObject& result) {
                               sizeof(StaticVertex),
                               reinterpret_cast<void*>(offset));
     }
+    if (!mesh->wear.empty()) {
+        Require(mesh->wear.size() == mesh->vertices.size(), "Static wear channel size mismatch");
+        glGenBuffers(1, &result.wear_vbo);
+        glBindBuffer(GL_ARRAY_BUFFER, result.wear_vbo);
+        Gl::label_gl_object(GL_BUFFER, result.wear_vbo, "static_draw_pass.result.wear_vbo");
+        glBufferData(GL_ARRAY_BUFFER,
+                     static_cast<GLsizeiptr>(mesh->wear.size() * 4),
+                     mesh->wear.data(),
+                     GL_STATIC_DRAW);
+        glEnableVertexAttribArray(3);
+        glVertexAttribPointer(3, 4, GL_UNSIGNED_BYTE, GL_TRUE, 4, nullptr);
+        result.has_wear = true;
+    }
     Require(glGetError() == GL_NO_ERROR, "Static mesh GPU allocation/upload failed");
 }
 
@@ -377,9 +436,56 @@ struct Binding {
     TextureObject* texture;
     SamplerObject* sampler;
 };
+// Only one layer can be active. Validate direct snapshot submissions before
+// the first draw, just like the base material factors.
+glm::vec4 finish_layer(const StaticFinish& f) {
+    const auto scalar = [](double v, double low = 0, double high = 1) {
+        Require(v >= low && v <= high, "Invalid static finish factor");
+        return Value(v);
+    };
+    scalar(f.dielectric_f0, 0, .1);
+    switch (f.kind) {
+        case StaticFinishKind::Legacy:
+        case StaticFinishKind::Glossy:
+        case StaticFinishKind::Polished:
+            return glm::vec4(0);
+        case StaticFinishKind::Coat:
+            return {scalar(f.coat), scalar(f.coat_roughness, .05, .45), 0, 0};
+        case StaticFinishKind::Pearl:
+            return {scalar(f.iridescence),
+                    scalar(f.film_ior, 1.2, 1.8),
+                    scalar(f.thickness_nm, 100, 800),
+                    0};
+        case StaticFinishKind::Sheen:
+            return {scalar(f.sheen[0]),
+                    scalar(f.sheen[1]),
+                    scalar(f.sheen[2]),
+                    scalar(f.sheen_roughness, .1)};
+        case StaticFinishKind::Thin:
+            return {scalar(f.transmission), 0, 0, 0};
+        case StaticFinishKind::Subsurface: {
+            // Constant optical path. Resolve attenuation once per draw so the
+            // existing layer can carry RGB transmittance and the diffuse split.
+            const float path = scalar(f.thickness, .001, .1) / scalar(f.attenuation_distance, .001);
+            const auto tint = [&](double c) {
+                return std::pow(scalar(c, .01), path);
+            };
+            return {tint(f.attenuation_color[0]),
+                    tint(f.attenuation_color[1]),
+                    tint(f.attenuation_color[2]),
+                    scalar(f.transmission, .05, .8)};
+        }
+        case StaticFinishKind::Brushed:
+            return {scalar(f.anisotropy), scalar(f.rotation, -6.283186, 6.283186), 0, 0};
+    }
+    throw std::invalid_argument("Unknown static finish");
+}
+
 struct Prepared {
+    glm::vec4 finish{};
     MeshObject* mesh;
-    std::array<Binding, 5> bindings;
+    std::array<Binding, 5> bindings{};
+    LibraryObject* library = nullptr;
 };
 
 void submit(const StaticBatch& batch, const StaticDraw& draw, const Prepared& prepared) {
@@ -388,16 +494,57 @@ void submit(const StaticBatch& batch, const StaticDraw& draw, const Prepared& pr
     set_uniform(program, "u_model", glm::mat4(glm::make_mat4(draw.model.data())));
     set_uniform(program, "u_normal", glm::mat3(glm::make_mat3(draw.normal.data())));
     set_uniform(program, "u_baseFactor", glm::vec4(glm::make_vec4(material.base_color.data())));
-    set_uniform(program, "u_emissiveFactor", glm::vec3(glm::make_vec3(material.emissive.data())));
+    set_uniform(
+        program,
+        "u_emissiveFactor",
+        glm::vec3(glm::make_vec3(material.emissive.data())) *
+            Value(material.emissive_strength * material.glow_intensity * material.glow_pulse));
+    set_uniform(program, "u_glowResponse", Value(material.glow_response));
     set_uniform(program, "u_metallicFactor", Value(material.metallic));
     set_uniform(program, "u_roughnessFactor", Value(material.roughness));
+    set_uniform(program, "u_finishKind", static_cast<int>(material.finish.kind));
+    set_uniform(program, "u_finishF0", Value(material.finish.dielectric_f0));
+    set_uniform(program, "u_finishLayer", prepared.finish);
     set_uniform(program, "u_normalScale", Value(material.normal_scale));
     set_uniform(program, "u_occlusionStrength", Value(material.occlusion_strength));
     set_uniform(program, "u_alphaCutoff", Value(material.alpha_cutoff));
     set_uniform(program, "u_mask", material.alpha_mode == StaticAlphaMode::Mask ? 1 : 0);
     set_uniform(program, "u_doubleSided", material.double_sided ? 1 : 0);
-    set_uniform(program, "u_hasNormal", material.textures[2].texture ? 1 : 0);
-    for (size_t i = 0; i < material.textures.size(); ++i) {
+    set_uniform(program, "u_hasNormal", prepared.library || material.textures[2].texture ? 1 : 0);
+    set_uniform(program,
+                "u_matlibFirst",
+                prepared.library ? static_cast<int>(material.first_layer) + 1 : 0);
+    if (prepared.library)
+        set_uniform(program, "u_matlibStrip", material.strip_v[0], material.strip_v[1]);
+    // Wear runs only for baked meshes with an enabled material; otherwise the
+    // shader returns before touching any value.
+    const auto& wear = material.wear;
+    set_uniform(program, "u_wearActive", prepared.mesh->has_wear && wear.enabled ? 1 : 0);
+    if (prepared.mesh->has_wear && wear.enabled) {
+        set_uniform(program,
+                    "u_wearEdge",
+                    glm::vec4(Value(wear.edge_gain),
+                              Value(wear.edge_threshold),
+                              Value(wear.grime_gain),
+                              Value(wear.grime_threshold)));
+        set_uniform(program,
+                    "u_wearLayer",
+                    glm::vec4(Value(wear.layer_contrast),
+                              Value(wear.layer_height_influence),
+                              Value(wear.cavity_ao),
+                              Value(wear.macro_amplitude)));
+        set_uniform(program,
+                    "u_wearSurface",
+                    glm::vec4(Value(wear.macro_scale),
+                              Value(wear.layer_roughness),
+                              Value(wear.layer_metallic),
+                              Value(wear.grime_roughness)));
+        set_uniform(
+            program, "u_wearLayerAlbedo", glm::vec3(glm::make_vec3(wear.layer_albedo.data())));
+        set_uniform(
+            program, "u_wearGrimeColor", glm::vec3(glm::make_vec3(wear.grime_color.data())));
+    }
+    for (size_t i = 0; !prepared.library && i < material.textures.size(); ++i) {
         const auto& binding = material.textures[i];
         glActiveTexture(GL_TEXTURE0 + static_cast<GLenum>(i));
         glBindTexture(GL_TEXTURE_2D, prepared.bindings[i].texture->name);
@@ -436,6 +583,7 @@ struct StaticResources::Storage {
     TextureObject white;
     std::map<std::string_view, MeshObject> meshes;
     std::map<std::string_view, TextureObject> textures;
+    std::map<std::string_view, LibraryObject> libraries;
     std::map<SamplerKey, SamplerObject> samplers;
     // Prepared pointers refer to stable map nodes, never to caller storage.
     // Compare snapshot ownership, since revisions can repeat across scenes.
@@ -464,6 +612,7 @@ struct StaticResources::Storage {
             };
             retire(storage.meshes);
             retire(storage.textures);
+            retire(storage.libraries);
             retire(storage.samplers, true);
             if (!committed)
                 storage.prepared.clear();
@@ -480,7 +629,7 @@ struct StaticResources::Storage {
             const auto& old = *result.source;
             Require(result.source == mesh ||
                         (old.vertices.size() == mesh->vertices.size() &&
-                         old.indices == mesh->indices &&
+                         old.indices == mesh->indices && old.wear == mesh->wear &&
                          std::memcmp(old.vertices.data(),
                                      mesh->vertices.data(),
                                      old.vertices.size() * sizeof(StaticVertex)) == 0),
@@ -531,6 +680,26 @@ struct StaticResources::Storage {
         return &samplers.try_emplace(key).first->second;
     }
 
+    LibraryObject* library_for(const StaticMaterial& material) {
+        const auto& array = material.library;
+        Require(!array->identity.empty() && array->edge >= 4 && array->edge <= 2048 &&
+                    std::has_single_bit(array->edge) && array->layers >= 3 &&
+                    array->layers <= 189 && array->layers % 3 == 0 &&
+                    material.first_layer % 3 == 0 && material.first_layer <= array->layers - 3 &&
+                    array->pixels.size() == 4ull * array->edge * array->edge * array->layers,
+                "Invalid static material array");
+        const auto [offset, scale] = material.strip_v;
+        Require(offset >= 0 && scale > 0 && offset + scale <= 1, "Invalid material band");
+        auto& result = libraries.try_emplace(array->identity).first->second;
+        if (!result.source)
+            result.source = array;
+        else if (result.source != array)
+            Require(result.source->edge == array->edge && result.source->pixels == array->pixels,
+                    "Library identity reused for different bytes");
+        result.used = true;
+        return &result;
+    }
+
     void prepare(std::span<const StaticDraw> draws) {
         generation.reset();
         prepared.clear();
@@ -539,7 +708,12 @@ struct StaticResources::Storage {
             Require(draw.mesh && draw.material, "Missing static mesh/material binding");
             validate_draw(draw);
             auto& item = prepared.emplace_back();
+            item.finish = finish_layer(draw.material->finish);
             item.mesh = mesh_for(draw.mesh);
+            if (draw.material->library) {
+                item.library = library_for(*draw.material);
+                continue;
+            }
             for (size_t i = 0; i < item.bindings.size(); ++i) {
                 const auto& binding = draw.material->textures[i];
                 item.bindings[i] = {texture_for(binding.texture), sampler_for(binding.sampler)};
@@ -591,6 +765,13 @@ bool Gl::draw_static(const StaticBatch& batch) {
                 upload_mesh(*item.mesh);
                 ++batch.stats.uploaded_meshes;
             }
+            if (item.library) {
+                if (!item.library->name) {
+                    item.library->upload();
+                    ++batch.stats.uploaded_textures;
+                }
+                continue;
+            }
             for (size_t i = 0; i < item.bindings.size(); ++i) {
                 const auto& binding = item.bindings[i];
                 if (!binding.texture->name) {
@@ -619,7 +800,17 @@ bool Gl::draw_static(const StaticBatch& batch) {
     for (size_t i = 0; i < sampler_names.size(); ++i)
         set_uniform(program, sampler_names[i], static_cast<int>(i));
 
+    // Unit five is independent of all legacy bindings. Preserve draw order
+    // and keep it live across ordinary draws and changes of material index.
+    const LibraryObject* bound = nullptr;
     for (size_t i = 0; i < draws.size(); ++i) {
+        const auto* library = storage.prepared[i].library;
+        if (library && library != bound) {
+            glActiveTexture(GL_TEXTURE5);
+            glBindTexture(GL_TEXTURE_2D_ARRAY, library->name);
+            glBindSampler(5, 0);
+            bound = library;
+        }
         submit(batch, draws[i], storage.prepared[i]);
         ++batch.stats.draws;
         batch.stats.indices += draws[i].mesh->indices.size();

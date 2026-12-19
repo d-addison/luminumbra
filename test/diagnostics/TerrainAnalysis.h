@@ -9,6 +9,7 @@ namespace Luminumbra::World::Analysis {
 
 inline constexpr std::array seeds{424242, 8675309, 1337};
 inline constexpr std::size_t side = 97;
+inline constexpr int pitch = 8;
 struct Column {
     float height, slope, residual, water;
     u8 biome;

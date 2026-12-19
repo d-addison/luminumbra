@@ -363,6 +363,7 @@ WeatherSystem::WeatherSystem(const WeatherSystem& other)
     , m_anchor_wind(other.m_anchor_wind)
     , m_anchor_category(other.m_anchor_category)
     , m_last_tick(other.m_last_tick)
+    , m_surface(other.m_surface)
     , m_fieldAnchor(other.m_fieldAnchor)
     , m_constructorState(other.m_constructorState)
     , m_storm_cells(other.m_storm_cells)
@@ -418,6 +419,7 @@ WeatherSystem::WeatherSystem(WeatherSystem&& other)
     , m_anchor_wind(other.m_anchor_wind)
     , m_anchor_category(other.m_anchor_category)
     , m_last_tick(other.m_last_tick)
+    , m_surface(other.m_surface)
     , m_fieldAnchor(other.m_fieldAnchor)
     , m_constructorState(other.m_constructorState)
     , m_storm_cells(std::move(other.m_storm_cells))
@@ -933,6 +935,8 @@ void WeatherSystem::AdoptRegionalWeather(std::uint64_t tick,
                                          std::vector<StrikeEvent> strikes,
                                          bool identity_ordered,
                                          bool restoring) {
+    if (restoring)
+        m_surface = {};
     m_regionalWeatherKeyed = identity_ordered;
     m_regionalStormIndex.clear();
     m_regionalStorms.clear();
@@ -1131,6 +1135,7 @@ void WeatherSystem::UpdateFromClock(std::uint64_t tick,
         m_last_tick = tick;
         wind.Update(tick, region_anchor);
         UpdateSchedule(tick, region_anchor);
+        StepSurfaces(region_anchor);
         return;
     }
     wind.ClearStormPerturbations();
@@ -1226,6 +1231,7 @@ void WeatherSystem::RestoreContinuation(const AmbientContinuation& state, WindFi
         throw std::invalid_argument("invalid ambient continuation");
     }
     wind.RestoreContinuation(state);
+    m_surface = {};
     RebuildFields(state.tick, state.anchor);
     m_storm_cells = state.storms;
     m_strikes = state.strikes;
@@ -1242,6 +1248,7 @@ void WeatherSystem::RestoreContinuation(const AmbientContinuation& state, WindFi
 void WeatherSystem::RestoreAtTick(std::uint64_t tick,
                                   const Vec3& region_anchor,
                                   WindFieldSystem& wind) {
+    m_surface = {};
     m_hasUpdatedOrRestored = true;
     m_constructorState = false;
     if (m_schedule) {
@@ -1281,6 +1288,7 @@ void WeatherSystem::Update(std::uint64_t tick,
         m_anchor_wind =
             wind ? wind->SampleWind(Vec3(region_anchor.x, 5.0f, region_anchor.z), WindLayer::Ground)
                  : Vec2(0.0f);
+        StepSurfaces(region_anchor);
         return;
     }
     if (HasRegionalBackend())
@@ -1301,6 +1309,36 @@ void WeatherSystem::Update(std::uint64_t tick,
     } else {
         m_anchor_wind = Vec2(0.0f);
     }
+    StepSurfaces(region_anchor);
+}
+
+void WeatherSystem::StepSurfaces(const Vec3& anchor) {
+    const world::WorldClock fallback;
+    const auto& clock =
+        m_sessionBinding.session ? m_sessionBinding.session->GetWorldClock() : fallback;
+    const float phase = static_cast<float>(clock.solar_phase(m_last_tick));
+    const float daylight = std::max(0.0f, 1 - 4 * std::abs(phase - .5f));
+    // Regional weather exposes seasons rather than the legacy temperature grid.
+    const float warmth = 1 - 2 * std::abs(static_cast<float>(clock.year_phase(m_last_tick)) - .5f);
+    m_surface.Advance(m_last_tick, anchor.x, anchor.z, [&](float x, float z) {
+        const Vec3 position(x, anchor.y, z);
+        const auto sample = SampleAt(position);
+        float temperature = warmth;
+        if (!m_schedule && !HasRegionalBackend()) {
+            int lx = 0, lz = 0;
+            bool inside = false;
+            LocalCell(position, lx, lz, inside);
+            if (inside)
+                temperature = .5f + .5f * m_scratch_temperature[m_precip.index(lx, lz)];
+        }
+        const float speed =
+            DeterministicMath::Sqrt(sample.wind.x * sample.wind.x + sample.wind.y * sample.wind.y);
+        return SurfaceClimate{
+            .rain = sample.category == WeatherCategory::Snow ? 0.0f : sample.precip_intensity,
+            .temperature = temperature,
+            .wind = speed / 13.0f,
+            .sun = daylight * (sample.category == WeatherCategory::Clear ? 1.0f : .25f)};
+    });
 }
 
 WeatherCategory WeatherSystem::CategoryAt(const Vec3& world_pos) const {
@@ -1492,6 +1530,7 @@ WeatherSystem& WeatherSystem::operator=(WeatherSystem&& other) {
     m_anchor_wind = other.m_anchor_wind;
     m_anchor_category = other.m_anchor_category;
     m_last_tick = other.m_last_tick;
+    m_surface = other.m_surface;
     m_fieldAnchor = other.m_fieldAnchor;
     m_constructorState = other.m_constructorState;
     return *this;
