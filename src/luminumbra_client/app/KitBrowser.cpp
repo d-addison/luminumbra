@@ -145,6 +145,7 @@ void KitBrowser::Load(const fs::path& library,
             throw std::invalid_argument("Unexpected kit directory link");
         auto& kit = next[key];
         kit.manifest = Admit(directory, pin, data);
+        kit.pin = pin.at("members").at("manifest.json").at("sha256").get<std::string>();
         for (const auto& [id, part] : kit.manifest.parts)
             for (const auto& name : part.lodGlbs)
                 if (!kit.lods.contains(name))
@@ -256,8 +257,10 @@ KitPreview KitBrowser::Frame(const glm::dmat4& cameraToWorld, double yawDegrees,
 }
 
 bool KitBrowser::Place() {
-    if (!current.draws || !CanPlace() ||
-        !place({selectedKit, kits.at(selectedKit).manifest.kitId, selectedPart, current.pivot}))
+    if (!current.draws || !CanPlace())
+        return false;
+    const auto& kit = kits.at(selectedKit);
+    if (!place({selectedKit, kit.manifest.kitId, selectedPart, kit.pin, current.pivot}))
         return false;
     Clear();
     return true;

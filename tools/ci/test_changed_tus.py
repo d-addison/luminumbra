@@ -21,6 +21,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools/ci"))
+from fault_paths import same_path
 from hang_guard import CMAKE_CONFIGURE_GUARD_SECONDS, HANG_GUARD_SECONDS
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -128,7 +129,7 @@ class ChangedTranslationUnitsTests(unittest.TestCase):
         def metadata(path, *args, **kwargs):
             info = real_lstat(path, *args, **kwargs)
             fields = {name: getattr(info, name) for name in dir(info) if name.startswith("st_")}
-            fields["st_file_attributes"] = 0x400 if Path(path) == marked else 0
+            fields["st_file_attributes"] = 0x400 if same_path(path, marked) else 0
             return SimpleNamespace(**fields)
 
         actions = (
@@ -1230,7 +1231,7 @@ class ChangedTranslationUnitsTests(unittest.TestCase):
         is_file = Path.is_file
 
         def readable(path):
-            if path == self.src / "cstdint":
+            if same_path(path, self.src / "cstdint"):
                 raise PermissionError("unreadable header")
             return is_file(path)
 
@@ -1393,7 +1394,7 @@ class ChangedTranslationUnitsTests(unittest.TestCase):
 
         def entries(path, names=None):
             for current, children, files in frames:
-                if Path(current) == path:
+                if same_path(current, path):
                     return tuple((name, stat.S_IFLNK if name == link.name else
                                   stat.S_IFDIR if name in children else stat.S_IFREG, 1, 1)
                                  for name in sorted(children + files))
@@ -1402,9 +1403,9 @@ class ChangedTranslationUnitsTests(unittest.TestCase):
         # Model os.walk's dangling-link classification on every platform,
         # including Windows hosts without permission to create symlinks.
         with patch.object(tus, "directory_stamp", side_effect=lambda path:
-                          target_stamp if path == link else stamp), \
+                          target_stamp if same_path(path, link) else stamp), \
                 patch.object(Path, "is_symlink", autospec=True,
-                             side_effect=lambda path: path == link), \
+                             side_effect=lambda path: same_path(path, link)), \
                 patch.object(tus, "directory_entries", side_effect=entries), \
                 patch.object(tus, "walk_header_directories", side_effect=lambda *args, **kwargs: iter(frames)) as walk:
             tus.replay_arguments(entry)
@@ -2623,7 +2624,7 @@ class ChangedTranslationUnitsTests(unittest.TestCase):
             def metadata(path, *args, **kwargs):
                 info = real_lstat(path, *args, **kwargs)
                 fields = {name: getattr(info, name) for name in dir(info) if name.startswith("st_")}
-                fields["st_file_attributes"] = 0x400 if Path(path) == target else 0
+                fields["st_file_attributes"] = 0x400 if same_path(path, target) else 0
                 return SimpleNamespace(**fields)
 
             with self.subTest(target=target), \
@@ -3135,7 +3136,7 @@ class ChangedTranslationUnitsTests(unittest.TestCase):
         original_read = Path.read_bytes
         for name in (".clang-tidy", "scripts/tidy.sh", "tools/ci/check_tidy_suppressions.py"):
             def unreadable(path):
-                if path == self.root / name:
+                if same_path(path, self.root / name):
                     raise PermissionError("unreadable tidy fingerprint policy")
                 return original_read(path)
             with self.subTest(policy=name), patch.object(Path, "read_bytes", unreadable):
@@ -3833,7 +3834,7 @@ class ChangedTranslationUnitsTests(unittest.TestCase):
         # privileges. Actual resolved-path behavior is covered by the selector.
         original_is_symlink = Path.is_symlink
         def is_symlink(path):
-            return path == self.root / "scratch" or original_is_symlink(path)
+            return same_path(path, self.root / "scratch") or original_is_symlink(path)
         before = {p: p.read_bytes() for p in self.src.iterdir()}
         with patch.object(Path, "is_symlink", is_symlink):
             self.assertEqual(self.run_ci(), 1)
@@ -4287,7 +4288,7 @@ class PchEntryIdentityTests(unittest.TestCase):
         stamp = (1, 1, stat.S_IFDIR, 0, self.tick, self.tick)
 
         def names(path):
-            return sorted(node.name for node in self.nodes if node.parent == path)
+            return sorted(node.name for node in self.nodes if same_path(node.parent, path))
 
         def walk(path, **kwargs):
             children, files = [], []

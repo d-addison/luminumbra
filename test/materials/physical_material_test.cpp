@@ -132,6 +132,18 @@ TEST_F(PhysicalMaterialTest, BurnParametersSeedCombustibleComponent) {
     EXPECT_GT(thatch->ignition_radius, dry->ignition_radius);
 }
 
+TEST_F(PhysicalMaterialTest, RetentionAcceptsLegacyRowsAndRejectsInvalidValues) {
+    const auto loaded = PhysicalMaterialRegistry::Parse(registry);
+    EXPECT_GT(loaded.Find("soil")->wetness.retention, loaded.Find("steel")->wetness.retention);
+    auto legacy = Json::parse(registry);
+    legacy.at("materials").at(0).at("wetness").erase("retention");
+    const auto fallback = PhysicalMaterialRegistry::Parse(legacy.dump());
+    EXPECT_FLOAT_EQ(fallback.Materials().front().wetness.retention, 0.5f);
+    Change("/materials/0/wetness/retention", -0.01, "below range");
+    Change("/materials/0/wetness/retention", 1.01, "above range");
+    Change("/materials/0/wetness/retention", true, "expected a number");
+}
+
 TEST_F(PhysicalMaterialTest, MassFollowsDensityAndVolume) {
     const auto loaded = PhysicalMaterialRegistry::Parse(registry);
     EXPECT_FLOAT_EQ(MassKg(*loaded.Find("steel"), 0.001f), 7.85f);

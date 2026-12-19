@@ -73,6 +73,7 @@ struct WetnessResponse {
     float darkening = 0.0f;      // Fraction of albedo luminance lost when fully wet.
     float roughnessDelta = 0.0f; // Added to roughness when fully wet (negative is glossier).
     float dryingRatePerS = 0.0f; // Fraction of wetness lost per second.
+    float retention = 0.5f;      // Weight of pore water, zero for a sealed surface.
 };
 
 struct PhysicalMaterial {
