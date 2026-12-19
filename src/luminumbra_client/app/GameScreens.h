@@ -61,6 +61,7 @@ inline std::vector<UI::Parameter> SettingsParameters() {
           Choice(
               "graphics_shadow_resolution", "Shadow resolution", "2048", {"1024", "1536", "2048"}),
           Choice("graphics_volumetric_quality", "Froxel volumetrics", "1", {"0", "1"}),
+          Choice("graphics_bloom_quality", "HDR bloom", "0", {"0", "1", "2"}),
           Choice("graphics_ui_blur", "UI backdrop blur", "full", {"off", "half", "full"})});
     page("audio",
          {{"setting_audio_master", "Master volume", 1.0, 0, 1, 0.01},

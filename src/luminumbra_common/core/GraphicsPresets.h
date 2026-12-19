@@ -12,7 +12,7 @@
 namespace luminumbra::core {
 
 // Revisions are immutable: retain old tables when introducing a new revision.
-inline constexpr std::uint32_t kGraphicsPresetRevision = 4;
+inline constexpr std::uint32_t kGraphicsPresetRevision = 5;
 enum class GraphicsPreset : std::uint8_t {
     Low,
     Medium,
@@ -48,6 +48,7 @@ struct GraphicsValues {
     std::array<double, 5> shadow_splits_m = {0.1, 15.0, 40.0, 100.0, 250.0};
     int shadow_resolution = 2048;
     int volumetric_quality = 1;
+    int bloom_quality = 0; // Off, three levels, five levels.
     int grass_candidates_per_column = 8192;
     int grass_instance_cap = 262144;
     int shadow_cascades = 4;

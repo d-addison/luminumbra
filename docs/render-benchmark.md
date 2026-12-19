@@ -973,7 +973,7 @@ Select `--preset high` (default), `--preset ultra` or `--preset low` on
 `plan_qualification.py` or `run_qualification.py`. Each run covers the same 36
 workload, profile and display combinations. Use separate output directories to
 keep the cell IDs and evidence from each run together. The runner seeds an
-isolated settings overlay with graphics revision 4 and empty saved overrides.
+isolated settings overlay with graphics revision 5 and empty saved overrides.
 Quality and Performance still select session scales 1.0 and 0.67 respectively.
 The traversal's world preset and identity pins are independent of graphics.
 
