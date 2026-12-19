@@ -69,7 +69,8 @@ luminumbra_pin_fp_determinism(luminumbra_matlib)
 
 add_library(kit_finish STATIC kit/KitFinish.cpp kit/KitLibrary.cpp)
 target_include_directories(kit_finish PRIVATE "${CMAKE_SOURCE_DIR}/src" "${CMAKE_SOURCE_DIR}/include")
-target_link_libraries(kit_finish PRIVATE kit_mesh_codec)
+# KitLibrary resolves kit materials against the shared material library.
+target_link_libraries(kit_finish PRIVATE kit_mesh_codec luminumbra_matlib)
 target_include_directories(kit_finish PRIVATE "${CMAKE_BINARY_DIR}/generated/kit")
 target_include_directories(kit_finish SYSTEM PRIVATE "${CMAKE_SOURCE_DIR}/vendor/cgltf")
 target_link_libraries(kit_finish PRIVATE stb_headers nlohmann_json::nlohmann_json)
