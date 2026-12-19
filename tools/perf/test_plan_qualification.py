@@ -432,7 +432,7 @@ class CheckerEvidenceTests(MatrixTestBase):
     def bind_preset(data, preset='high'):
         data['settings'].update(graphics_preset=preset, graphics_preset_status='named')
         data['settings']['effective_render']['graphics'] = dict(
-            base_preset=preset, preset_revision=4, saved_overrides={},
+            base_preset=preset, preset_revision=5, saved_overrides={},
             session_overrides={'render_scale': data['profile']['render_scale']})
 
     def fixed_capture(self):
@@ -1329,7 +1329,7 @@ class PlannerCliTests(MatrixTestBase):
                     plan = json.loads(output.read_text(encoding='utf-8'))
                     self.assertEqual(plan['settings_overlay'], {
                         'settings_schema_version': 2,
-                        'user': {'graphics': {'base_preset': preset, 'preset_revision': 4,
+                        'user': {'graphics': {'base_preset': preset, 'preset_revision': 5,
                                               'overrides': {}}}})
                     self.assertEqual(len(plan['cells']), 36)
                     self.assertEqual({c['id'] for c in plan['cells']}, expected_ids)
@@ -1338,7 +1338,7 @@ class PlannerCliTests(MatrixTestBase):
                     for cell in plan['cells']:
                         self.assertEqual((cell['graphics_preset'], cell['preset_revision'],
                                           cell['target_fps'], cell['target_ms']),
-                                         (preset, 4, fps, limit))
+                                         (preset, 5, fps, limit))
                         self.assertEqual(cell['resolution_scale'],
                                          1.0 if cell['profile'] == 'quality' else 0.67)
                         command, checker = cell['command'], cell['checker_command']
