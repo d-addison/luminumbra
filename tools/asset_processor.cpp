@@ -49,6 +49,7 @@
 #include "luminumbra_common/animation/BodyRootPath.h"
 #include "luminumbra_common/animation/RigCompanion.h"
 #include "luminumbra_common/animation/SkinnedMeshFormat.h"
+#include "luminumbra_common/authoring/WearBake.h"
 
 using Vertex = Luminumbra::Kit::LodVertex;
 
@@ -1778,6 +1779,10 @@ static size_t g_max_tris = 0;
 // model UV lane. -1 = merge all (default, unchanged behaviour).
 // NOLINTNEXTLINE(cppcoreguidelines-avoid-non-const-global-variables)
 static int g_only_primitive = -1;
+// --bake-wear: write LMS3 (LMSH plus four wear bytes per vertex). Off by default so
+// every existing output stays byte-identical.
+// NOLINTNEXTLINE(cppcoreguidelines-avoid-non-const-global-variables)
+static bool g_bake_wear = false;
 
 static bool ProcessMesh(const std::string& input_path,
                         const std::string& output_path,
@@ -2057,6 +2062,24 @@ bool Luminumbra::Kit::WriteStaticMesh(const std::string& output_path,
                            "Compiled bounding sphere exceeds the finite mesh format.");
     }
 
+    std::vector<luminumbra::authoring::WearTexel> wear;
+    if (g_bake_wear) {
+        std::vector<std::array<float, 3>> wearPositions(unique_vertex_count);
+        std::vector<std::array<float, 3>> wearNormals(unique_vertex_count);
+        for (size_t i = 0; i < unique_vertex_count; ++i) {
+            for (size_t k = 0; k < 3; ++k) {
+                wearPositions[i][k] = optimized_vertices[i].pos[k];
+                wearNormals[i][k] = optimized_vertices[i].norm[k];
+            }
+        }
+        try {
+            wear = luminumbra::authoring::BakeWear(wearPositions, wearNormals, optimized_indices);
+        } catch (const std::exception& error) {
+            cgltf_free(data);
+            return ImportError("mesh.wear", error.what());
+        }
+    }
+
     std::ofstream outFile(output_path, std::ios::binary);
     if (!outFile) {
         std::cerr << "Error: Could not open output file " << output_path << std::endl;
@@ -2064,7 +2087,8 @@ bool Luminumbra::Kit::WriteStaticMesh(const std::string& output_path,
     }
 
     LMeshHeader header;
-    header.magic = *reinterpret_cast<const uint32_t*>("LMSH");
+    header.magic = g_bake_wear ? luminumbra::authoring::kWearMeshMagic
+                               : *reinterpret_cast<const uint32_t*>("LMSH");
     header.vertexCount = (uint32_t)unique_vertex_count;
     header.indexCount = (uint32_t)optimized_indices.size();
     memcpy(header.boundingSphere, sphere, sizeof(sphere));
@@ -2074,6 +2098,10 @@ bool Luminumbra::Kit::WriteStaticMesh(const std::string& output_path,
                   static_cast<std::streamsize>(unique_vertex_count * sizeof(Vertex)));
     outFile.write(reinterpret_cast<const char*>(optimized_indices.data()),
                   static_cast<std::streamsize>(optimized_indices.size() * sizeof(uint32_t)));
+    if (g_bake_wear) {
+        outFile.write(reinterpret_cast<const char*>(wear.data()),
+                      static_cast<std::streamsize>(wear.size() * sizeof(wear[0])));
+    }
     outFile.close();
     if (!outFile || !bindings.Write(output_path, library.pin, optimized_indices.size())) {
         cgltf_free(data);
@@ -2094,8 +2122,16 @@ void process_gltf(const std::string& input_path, const std::string& output_path)
 int main(int argc, char* argv[]) {
     g_only_primitive = -1;
     g_max_tris = 0;
-    if (argc == 6 && std::string_view(argv[3]) == "--kit-manifest")
-        return Luminumbra::Kit::CompileKit(argv[1], argv[2], argv[4], argv[5], ProcessMesh) ? 0 : 1;
+    g_bake_wear = false;
+    if (argc == 6 && std::string_view(argv[3]) == "--kit-manifest") {
+        const Luminumbra::Kit::MeshCompiler compile = [](const std::string& input,
+                                                         const std::string& output,
+                                                         bool kit,
+                                                         Luminumbra::Kit::LodBuild* lods) {
+            return ProcessMesh(input, output, kit, lods);
+        };
+        return Luminumbra::Kit::CompileKit(argv[1], argv[2], argv[4], argv[5], compile) ? 0 : 1;
+    }
     if (argc < 3) {
         std::cerr << "Usage: AssetProcessor.exe <input.glb|input.png> "
                      "<output.lmesh|output.ltex|output.lmorph> "
@@ -2259,6 +2295,8 @@ int main(int argc, char* argv[]) {
             kit = true;
         } else if (arg == "--emit-lods") {
             emit_lods = true;
+        } else if (arg == "--bake-wear") {
+            g_bake_wear = true;
         } else {
             std::cerr << "Error: unrecognized argument '" << arg << "'" << std::endl;
             return 1;

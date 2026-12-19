@@ -821,4 +821,152 @@ TEST_F(StaticPreviewRender, TerrainSnowPreservesAuthoredMaterialButStillAffectsL
     context.snow_cover = 0;
     EXPECT_NE(render(), legacy_snow);
 }
+// Edge wear, grime, layering and macro tint (baked wear channel). Texel order is
+// convex, concave, cavity (255 = open), relief (128 = flat).
+using WearTexel = std::array<std::uint8_t, 4>;
+constexpr WearTexel kNeutralWear{0, 0, 255, 128};
+std::shared_ptr<StaticMesh> WearQuad(const std::string& identity, WearTexel texel) {
+    auto mesh = Quad();
+    mesh->identity = identity;
+    mesh->wear.assign(mesh->vertices.size(), texel);
+    return mesh;
+}
+StaticWearKnobs WearKnobs() {
+    StaticWearKnobs knobs;
+    knobs.enabled = true;
+    knobs.edge_gain = 1;
+    knobs.edge_threshold = .2;
+    knobs.grime_gain = 1;
+    knobs.grime_threshold = .2;
+    knobs.layer_albedo = {.9, .9, .9};
+    knobs.layer_roughness = .5;
+    knobs.layer_metallic = 0;
+    knobs.grime_color = {.2, .2, .2};
+    knobs.grime_roughness = .2;
+    knobs.layer_contrast = 2;
+    knobs.layer_height_influence = .5;
+    knobs.cavity_ao = .5;
+    knobs.macro_amplitude = 0;
+    knobs.macro_scale = 1.5;
+    return knobs;
+}
+std::shared_ptr<StaticMaterial> WearMaterial(const StaticWearKnobs& knobs) {
+    auto material = Material();
+    material->base_color = {.3, .3, .3, 1};
+    material->wear = knobs;
+    return material;
+}
+std::uint64_t WearRed(StaticRenderer& renderer,
+                      const std::string& identity,
+                      WearTexel texel,
+                      const StaticWearKnobs& knobs) {
+    return Sum(renderer.Render(View(), Scene(WearMaterial(knobs), WearQuad(identity, texel))), 0);
+}
+TEST_F(StaticPreviewRender, WearOffRendersByteIdenticalToTheUnwornMaterial) {
+    const auto plain = renderer->Render(View(), Scene(WearMaterial({}), Quad()));
+    // Enabled knobs on a mesh without bake data change nothing.
+    const auto unbaked = renderer->Render(View(), Scene(WearMaterial(WearKnobs()), Quad()));
+    EXPECT_EQ(unbaked.rgba8, plain.rgba8);
+    // A baked mesh under a material that does not enable wear changes nothing either.
+    const auto disabled =
+        renderer->Render(View(), Scene(WearMaterial({}), WearQuad("disabled", {255, 255, 0, 255})));
+    EXPECT_EQ(disabled.rgba8, plain.rgba8);
+    auto off = WearKnobs();
+    off.enabled = false;
+    const auto flagged =
+        renderer->Render(View(), Scene(WearMaterial(off), WearQuad("flagged", {255, 255, 0, 255})));
+    EXPECT_EQ(flagged.rgba8, plain.rgba8);
+    // Neutral bake data with macro tint off is a no-op even when wear is on.
+    const auto neutral = renderer->Render(
+        View(), Scene(WearMaterial(WearKnobs()), WearQuad("neutral", kNeutralWear)));
+    EXPECT_EQ(neutral.rgba8, plain.rgba8);
+}
+TEST_F(StaticPreviewRender, ConvexEdgesExposeTheWearLayerWithinMeasuredLimits) {
+    const auto base = WearRed(*renderer, "edge-none", kNeutralWear, WearKnobs());
+    const auto full = WearRed(*renderer, "edge-full", {255, 0, 255, 128}, WearKnobs());
+    auto half_knobs = WearKnobs();
+    half_knobs.edge_gain = .55;
+    const auto half = WearRed(*renderer, "edge-half", {255, 0, 255, 128}, half_knobs);
+    auto weak = WearKnobs();
+    weak.edge_gain = 0;
+    const auto none = WearRed(*renderer, "edge-gain-zero", {255, 0, 255, 128}, weak);
+    EXPECT_EQ(none, base);
+    // Measured on software GL: the exposed layer lifts the whole-frame red sum by
+    // about 1.32x at full gain and about 1.26x at half gain (the lit quad is a
+    // fraction of the frame); the limits leave room for rasterizer differences.
+    EXPECT_GT(half * 100, base * 115);
+    EXPECT_LT(half * 100, base * 140);
+    EXPECT_GT(full, half);
+    EXPECT_GT(full * 100, base * 125);
+    EXPECT_LT(full * 100, base * 150);
+}
+TEST_F(StaticPreviewRender, CrevicesDarkenWithGrimeWithinMeasuredLimits) {
+    const auto base = WearRed(*renderer, "grime-none", kNeutralWear, WearKnobs());
+    const auto grime = WearRed(*renderer, "grime-full", {0, 255, 30, 128}, WearKnobs());
+    auto no_gain = WearKnobs();
+    no_gain.grime_gain = 0;
+    no_gain.cavity_ao = 0;
+    EXPECT_EQ(WearRed(*renderer, "grime-gain-zero", {0, 255, 30, 128}, no_gain), base);
+    // Measured: full crevice grime keeps about 40 percent of the unworn frame sum.
+    EXPECT_GT(grime * 100, base * 30);
+    EXPECT_LT(grime * 100, base * 50);
+    // Grime never touches an exposed edge layer.
+    const auto edge = WearRed(*renderer, "grime-edge", {255, 255, 30, 128}, WearKnobs());
+    const auto edge_only = WearRed(*renderer, "grime-edge-only", {255, 0, 255, 128}, WearKnobs());
+    EXPECT_GT(edge, grime * 2);
+    EXPECT_GT(edge * 100, edge_only * 95);
+}
+TEST_F(StaticPreviewRender, ReliefHeightBlendWearsRaisedAreasFirst) {
+    const WearTexel raised{140, 0, 255, 255};
+    const WearTexel sunken{140, 0, 255, 1};
+    auto knobs = WearKnobs();
+    knobs.layer_height_influence = 1;
+    knobs.layer_contrast = 4;
+    const auto high = WearRed(*renderer, "relief-high", raised, knobs);
+    const auto low = WearRed(*renderer, "relief-low", sunken, knobs);
+    EXPECT_GT(high, low);
+    // Measured: the raised texel is worn through, the sunken one stays unworn.
+    EXPECT_GT(high * 100, WearRed(*renderer, "relief-neutral", kNeutralWear, knobs) * 125);
+    EXPECT_EQ(low, WearRed(*renderer, "relief-neutral-low", kNeutralWear, knobs));
+    knobs.layer_height_influence = 0;
+    EXPECT_EQ(WearRed(*renderer, "relief-high-flat", raised, knobs),
+              WearRed(*renderer, "relief-low-flat", sunken, knobs));
+}
+TEST_F(StaticPreviewRender, MacroTintVariesAcrossTheSurfaceAndStaysBounded) {
+    const auto plain = renderer->Render(View(), Scene(WearMaterial(WearKnobs()), Quad()));
+    double previous_total = 0;
+    for (const double amplitude : {.1, .2}) {
+        auto knobs = WearKnobs();
+        knobs.macro_amplitude = amplitude;
+        knobs.macro_scale = 1.5;
+        const auto tinted =
+            renderer->Render(View(),
+                             Scene(WearMaterial(knobs),
+                                   WearQuad("macro-" + std::to_string(amplitude), kNeutralWear)));
+        ASSERT_EQ(tinted.coverage8, plain.coverage8);
+        size_t changed = 0;
+        double total = 0;
+        for (size_t i = 0; i < plain.coverage8.size(); ++i) {
+            if (!plain.coverage8[i])
+                continue;
+            for (size_t channel = 0; channel < 3; ++channel) {
+                const double before = plain.rgba8[i * 4 + channel];
+                const double after = tinted.rgba8[i * 4 + channel];
+                // Lighting is monotonic and sublinear in albedo, so the bound is the
+                // albedo bound: 1.5 * amplitude of the untinted value, plus rounding.
+                EXPECT_LE(std::abs(after - before), before * 1.5 * amplitude + 2) << i;
+                total += std::abs(after - before);
+            }
+            changed += tinted.rgba8[i * 4] != plain.rgba8[i * 4];
+        }
+        // Measured: about 82 percent of covered pixels change, and the summed change
+        // doubles with the amplitude.
+        EXPECT_GT(changed * 100, Coverage(plain) * 70) << amplitude;
+        if (previous_total > 0) {
+            EXPECT_GT(total, previous_total * 1.7);
+            EXPECT_LT(total, previous_total * 2.2);
+        }
+        previous_total = total;
+    }
+}
 } // namespace

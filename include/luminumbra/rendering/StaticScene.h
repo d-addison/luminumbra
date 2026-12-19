@@ -25,6 +25,9 @@ struct StaticMesh {
     std::vector<StaticVertex> vertices;
     std::vector<std::uint32_t> indices;
     StaticBounds bounds;
+    // Baked wear texel per vertex (convex, concave, cavity, relief); empty when the
+    // compiled mesh carries no wear channel.
+    std::vector<std::array<std::uint8_t, 4>> wear;
 };
 enum class StaticEncoding {
     Linear,
@@ -92,6 +95,17 @@ struct StaticTextureArray {
     std::vector<std::uint8_t> pixels;
 };
 
+// Edge wear, grime, layering and macro tint knobs, fully resolved by the loader.
+// Disabled knobs leave the draw byte-identical to a material without wear.
+struct StaticWearKnobs {
+    bool enabled = false;
+    double edge_gain = 0, edge_threshold = 0.4, grime_gain = 0, grime_threshold = 0.3;
+    std::array<double, 3> layer_albedo{1, 1, 1};
+    double layer_roughness = 1, layer_metallic = 0;
+    std::array<double, 3> grime_color{1, 1, 1};
+    double grime_roughness = 0, layer_contrast = 1, layer_height_influence = 0;
+    double cavity_ao = 0, macro_amplitude = 0, macro_scale = 1;
+};
 struct StaticMaterial {
     std::string identity;
     std::array<double, 4> base_color{1, 1, 1, 1};
@@ -106,6 +120,7 @@ struct StaticMaterial {
     std::uint32_t first_layer = 0;
     std::array<float, 2> strip_v{0, 1}; // Offset and scale. Identity means a repeating tile.
     double emissive_strength = 1;
+    StaticWearKnobs wear;
 };
 
 // Immutable validated generation, loaded by the real pinned PrefabAsset reader.

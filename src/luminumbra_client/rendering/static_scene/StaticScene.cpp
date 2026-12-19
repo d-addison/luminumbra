@@ -88,6 +88,16 @@ std::shared_ptr<const StaticMesh> DecodeMesh(const Authoring::PrefabMesh& raw,
     mesh->indices.resize(raw.index_count);
     for (std::size_t i = 0; i < mesh->indices.size(); ++i)
         mesh->indices[i] = Word(raw.bytes, 28 + std::size_t(raw.vertex_count) * 32 + i * 4);
+    if (raw.has_wear) {
+        const std::size_t wear_offset =
+            28 + std::size_t(raw.vertex_count) * 32 + std::size_t(raw.index_count) * 4;
+        Require(raw.bytes.size() == wear_offset + std::size_t(raw.vertex_count) * 4,
+                "Static wear channel has the wrong extent");
+        mesh->wear.resize(raw.vertex_count);
+        for (std::size_t i = 0; i < mesh->wear.size(); ++i)
+            for (std::size_t k = 0; k < 4; ++k)
+                mesh->wear[i][k] = raw.bytes[wear_offset + i * 4 + k];
+    }
     return mesh;
 }
 std::shared_ptr<const StaticTexture> DecodeTexture(const Authoring::PrefabTexture& raw,
@@ -197,7 +207,8 @@ std::shared_ptr<const StaticPrefab> StaticPrefab::Load(const std::string& projec
             if (!impl->meshes.contains(draw.mesh_file)) {
                 const auto& raw = *draw.mesh;
                 impl->decoded_bytes += std::size_t(raw.vertex_count) * sizeof(StaticVertex) +
-                                       std::size_t(raw.index_count) * sizeof(std::uint32_t);
+                                       std::size_t(raw.index_count) * sizeof(std::uint32_t) +
+                                       (raw.has_wear ? std::size_t(raw.vertex_count) * 4 : 0);
                 Require(impl->decoded_bytes <= kByteLimit,
                         "Static prefab decoded byte budget exceeded");
                 impl->meshes.emplace(draw.mesh_file,
@@ -223,6 +234,25 @@ std::shared_ptr<const StaticPrefab> StaticPrefab::Load(const std::string& projec
             material->alpha_mode = properties.at("alpha_mode") == "MASK" ? StaticAlphaMode::Mask
                                                                          : StaticAlphaMode::Opaque;
             material->double_sided = properties.at("double_sided").get<bool>();
+            if (properties.contains("wear")) {
+                const auto& wear = properties.at("wear");
+                auto& knobs = material->wear;
+                knobs.enabled = wear.at("enabled").get<bool>();
+                knobs.edge_gain = wear.at("edge_gain").get<double>();
+                knobs.edge_threshold = wear.at("edge_threshold").get<double>();
+                knobs.grime_gain = wear.at("grime_gain").get<double>();
+                knobs.grime_threshold = wear.at("grime_threshold").get<double>();
+                knobs.layer_albedo = Values<3>(wear.at("layer_albedo"));
+                knobs.layer_roughness = wear.at("layer_roughness").get<double>();
+                knobs.layer_metallic = wear.at("layer_metallic").get<double>();
+                knobs.grime_color = Values<3>(wear.at("grime_color"));
+                knobs.grime_roughness = wear.at("grime_roughness").get<double>();
+                knobs.layer_contrast = wear.at("layer_contrast").get<double>();
+                knobs.layer_height_influence = wear.at("layer_height_influence").get<double>();
+                knobs.cavity_ao = wear.at("cavity_ao").get<double>();
+                knobs.macro_amplitude = wear.at("macro_amplitude").get<double>();
+                knobs.macro_scale = wear.at("macro_scale").get<double>();
+            }
             for (double value : {material->metallic,
                                  material->roughness,
                                  material->normal_scale,

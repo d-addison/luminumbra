@@ -42,6 +42,11 @@ EXPECTED_CASES = frozenset({
         "UnsupportedMaterialRefusesAndDoesNotConsumeFrameSequence",
         "RepeatedFailedUploadsReleaseResourcesAndPreserveSuccessfulCache",
         "TerrainSnowPreservesAuthoredMaterialButStillAffectsLegacySurface",
+        "WearOffRendersByteIdenticalToTheUnwornMaterial",
+        "ConvexEdgesExposeTheWearLayerWithinMeasuredLimits",
+        "CrevicesDarkenWithGrimeWithinMeasuredLimits",
+        "ReliefHeightBlendWearsRaisedAreasFirst",
+        "MacroTintVariesAcrossTheSurfaceAndStaysBounded",
     )
 })
 

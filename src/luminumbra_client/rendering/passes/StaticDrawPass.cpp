@@ -84,7 +84,7 @@ struct StaticDrawPass::Impl {
         }
         const auto mesh_bytes = unique_bytes(meshes, [](const StaticMesh& mesh) {
             return mesh.vertices.size() * sizeof(StaticVertex) +
-                   mesh.indices.size() * sizeof(std::uint32_t);
+                   mesh.indices.size() * sizeof(std::uint32_t) + mesh.wear.size() * 4;
         });
         auto texture_bytes = unique_bytes(textures, [](const StaticTexture& texture) {
             std::uint64_t bytes = 0;
