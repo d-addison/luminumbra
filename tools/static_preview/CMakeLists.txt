@@ -83,6 +83,7 @@ install(FILES "${STATIC_PREVIEW_ROOT}/res/shaders/static_asset.vert"
               "${STATIC_PREVIEW_ROOT}/res/shaders/lighting_pass.vert"
               "${STATIC_PREVIEW_ROOT}/res/shaders/lighting_pass.frag"
               "${STATIC_PREVIEW_ROOT}/res/shaders/config_constants.gen.glsl"
+              "${STATIC_PREVIEW_ROOT}/res/shaders/far_world_position.glsl"
     DESTINATION share/luminumbra-static/res/shaders COMPONENT StaticPreview)
 if(BUILD_TESTING AND NOT CMAKE_SOURCE_DIR STREQUAL STATIC_PREVIEW_ROOT)
     add_executable(render_view_test "${STATIC_PREVIEW_ROOT}/test/rendering/render_view_test.cpp")
@@ -158,7 +159,8 @@ list(APPEND PREVIEW_IDENTITY_INPUTS ${PREVIEW_SOURCES} "${CMAKE_CURRENT_LIST_FIL
     "${STATIC_PREVIEW_ROOT}/include/luminumbra/core/Types.h"
     "${STATIC_PREVIEW_ROOT}/tools/prefab_runtime/CMakeLists.txt"
     "${STATIC_PREVIEW_ROOT}/tools/static_scene/CMakeLists.txt")
-foreach(shader IN ITEMS static_asset.vert static_asset.frag lighting_pass.vert lighting_pass.frag config_constants.gen.glsl)
+foreach(shader IN ITEMS static_asset.vert static_asset.frag lighting_pass.vert lighting_pass.frag config_constants.gen.glsl
+                       far_world_position.glsl)
     list(APPEND PREVIEW_IDENTITY_INPUTS "${STATIC_PREVIEW_ROOT}/res/shaders/${shader}")
 endforeach()
 list(SORT PREVIEW_IDENTITY_INPUTS)
@@ -246,5 +248,20 @@ if(BUILD_TESTING)
             COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/run_software_gl.py"
                 --binary "$<TARGET_FILE:static_preview_render_test>" --xvfb "${STATIC_PREVIEW_XVFB}")
         set_tests_properties(StaticPreviewSoftwareGL PROPERTIES LABELS "rendering;authoring;software-gl" TIMEOUT 200)
+    endif()
+    add_executable(shaderball_render_test "${STATIC_PREVIEW_ROOT}/test/rendering/shaderball_render_test.cpp")
+    target_link_libraries(shaderball_render_test PRIVATE luminumbra_render_static gtest_main glm glad entt nlohmann_json)
+    target_include_directories(shaderball_render_test PRIVATE
+        "${STATIC_PREVIEW_ROOT}/src/luminumbra_client" "${STATIC_PREVIEW_ROOT}/src/luminumbra_common")
+    target_compile_definitions(shaderball_render_test PRIVATE STATIC_PREVIEW_RESOURCE_ROOT="${STATIC_PREVIEW_ROOT}")
+    if(COMMAND luminumbra_configure_first_party_target)
+        luminumbra_configure_first_party_target(shaderball_render_test)
+    endif()
+    if(UNIX AND NOT APPLE)
+        add_test(NAME ShaderBallSoftwareGL
+            COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/run_software_gl.py"
+                --binary "$<TARGET_FILE:shaderball_render_test>" --xvfb "${STATIC_PREVIEW_XVFB}"
+                --profile shaderball)
+        set_tests_properties(ShaderBallSoftwareGL PROPERTIES LABELS "rendering;authoring;software-gl" TIMEOUT 200)
     endif()
 endif()

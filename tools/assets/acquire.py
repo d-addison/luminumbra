@@ -63,11 +63,45 @@ def validate_identity(item: dict) -> None:
         raise ValueError("Invalid asset size or SHA-256 in manifest")
 
 
+MATLIB = "luminumbra.matlib.v1"
+SEED = "fixture:matlib-seed"
+
+
+def matlib_url(version):
+    key = f"matlib-v{version}"
+    return f"https://github.com/d-addison/luminumbra-game/releases/download/{key}/{key}.tar.gz"
+
+
+def verify_library(root, pack, files):
+    if pack.get("kind") != MATLIB:
+        return
+    manifest = json.loads((root / "matlib.json").read_bytes())
+    if manifest.get("schema") != MATLIB or manifest.get("version") != pack["version"]:
+        raise ValueError("Wrong material library generation")
+    members = {"matlib.json"}
+    for entry in manifest["materials"]:
+        for role, pin in entry["maps"].items():
+            extension = "r8" if role == "height" else "rgb8"
+            path = f"{entry['id']}.{role}.{extension}"
+            if path in members or files.get(path, {}).get("sha256") != pin:
+                raise ValueError("Material map pin mismatch")
+            members.add(path)
+    if members != files.keys():
+        raise ValueError("Unexpected material library members")
+
+
 def validate_pack(pack: dict) -> dict[str, dict]:
     relative_path(pack["install_dir"])
     archive = pack["archive"]
     validate_identity(archive)
-    if not archive["url"].startswith("https://"):
+    if pack.get("kind") == MATLIB:
+        version = pack["version"]
+        seed = archive["url"] == SEED
+        location = "build/matlib-seed" if seed else f"game-assets/matlib/{version}"
+        if (not re.fullmatch(r"(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}", version)
+                or pack["install_dir"] != location or (not seed and archive["url"] != matlib_url(version))):
+            raise ValueError("Invalid versioned material library release")
+    elif not archive["url"].startswith("https://"):
         raise ValueError("Asset archive URL must use HTTPS")
     expanded = archive["uncompressed_size"]
     if type(expanded) is not int or not 0 < expanded <= MAX_PACK_BYTES:
@@ -84,6 +118,8 @@ def validate_pack(pack: dict) -> dict[str, dict]:
         files[item["path"]] = item
     if sum(item["size"] for item in files.values()) > expanded:
         raise ValueError("Required files exceed the archive limit")
+    if pack.get("kind") == MATLIB and files.get("matlib.json", {}).get("size", MAX_PACK_BYTES) > 1 << 20:
+        raise ValueError("Missing or oversized material library manifest")
     return files
 
 
@@ -135,7 +171,7 @@ def acquire_archive(pack: dict, cache: Path, offline: bool, local: Path | None) 
     destination = checked_path(cache, archive["sha256"] + ".tar.gz")
     if matches(destination, archive):
         return destination
-    if local is None and offline:
+    if local is None and (offline or archive["url"] == SEED):
         raise ValueError(f"Verified offline archive unavailable: {destination}")
     temporary = cache / (".download-" + uuid.uuid4().hex)
     try:
@@ -198,6 +234,7 @@ def install(pack: dict, root: Path, cache: Path, *, offline=False, local=None, r
     if destination.exists():
         try:
             verify_install(destination, files)
+            verify_library(destination, pack, files)
             return destination
         except ValueError:
             if not repair:
@@ -208,6 +245,7 @@ def install(pack: dict, root: Path, cache: Path, *, offline=False, local=None, r
     previous = None
     try:
         extract_verified(archive, staging, pack, files)
+        verify_library(staging, pack, files)
         if destination.exists():
             previous = destination.with_name(destination.name + ".corrupt-" + uuid.uuid4().hex)
             os.replace(destination, previous)
@@ -239,7 +277,12 @@ def main() -> int:
         manifest = json.loads(args.manifest.read_text(encoding="utf-8"))
         if manifest["schema"] != "luminumbra.game.asset-packs.v1":
             raise ValueError("Unsupported asset manifest schema")
-        pack = manifest["packs"][args.pack]
+        if args.pack == "matlib-seed":
+            pack = manifest["fixtures"][args.pack]
+            if pack["archive"]["url"] != SEED:
+                raise ValueError("Material seed is offline only")
+        else:
+            pack = manifest["packs"][args.pack]
         destination = install(pack, args.root, args.cache, offline=args.offline,
                               local=args.archive, repair=args.repair)
         print(f"Verified {args.pack} {pack['version']}: {destination}")
