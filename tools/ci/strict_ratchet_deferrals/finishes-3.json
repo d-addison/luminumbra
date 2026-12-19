@@ -1,1 +1,0 @@
-{"schema": 1, "full_tree_inputs": "85bb1b7a6119dd8bbe4ea6f34851d30f80f460735ff51fb28787fded378e74df", "reason": "The change to the shared shaders and static draw selects the full client tree for the strict ratchet; existing clang-tidy findings in the files outside the finish shading path were not analyzed and are tracked by the ratchet."}

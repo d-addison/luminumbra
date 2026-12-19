@@ -26,6 +26,7 @@
 #include <deque>
 #include <filesystem>
 #include <fstream>
+#include <glad/glad.h>
 #include <ios>
 #include <iterator>
 #include <latch>
