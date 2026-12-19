@@ -215,6 +215,7 @@ endif()
 
 target_link_libraries(asset_processor_round_trip_test PRIVATE
     kit_finish
+    luminumbra_matlib
     gtest_main
     stb_headers
     luminumbra_common
@@ -780,6 +781,8 @@ luminumbra_configure_first_party_target(decal_stamps_test)
 add_test(NAME DecalStamps COMMAND decal_stamps_test)
 add_test(NAME BlenderExportParityPython COMMAND "${Python3_EXECUTABLE}" -B
     ${CMAKE_SOURCE_DIR}/tools/blender/test_check_export_parity.py)
+add_test(NAME WorldContentKitMaterialLibrary COMMAND "${Python3_EXECUTABLE}" -I -B
+    "${CMAKE_SOURCE_DIR}/tools/assets/test_matlib.py" --processor "$<TARGET_FILE:asset_processor>")
 add_test(NAME WorldContentKitPartAdmission COMMAND "${Python3_EXECUTABLE}" -B
     "${CMAKE_SOURCE_DIR}/tools/blender/test_part_admission.py" --processor "$<TARGET_FILE:asset_processor>")
 add_test(NAME BlenderQualifyExportsPython COMMAND "${Python3_EXECUTABLE}" -B
