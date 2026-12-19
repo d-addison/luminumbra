@@ -6518,6 +6518,55 @@ class DeferredRasterDiagnosticWiring(unittest.TestCase):
         client = read(CLIENT / "main_client.cpp")
         self.assertIn("renderPipeline.set_debug_view(", client)
 
+    def test_linear_scene_reaches_one_mandatory_display_transform(self):
+        for name in ("lighting_pass", "foliage", "skybox", "volumetric_lighting",
+                     "water", "glass_oit", "taau_resolve"):
+            with self.subTest(shader=name):
+                source = read(ROOT / "res/shaders" / (name + ".frag"))
+                if name == "skybox":
+                    # The dome authors its colour on the fitted curve, then writes
+                    # the radiance post.frag maps back to it. It never presents.
+                    self.assertNotIn("u_exposure", source)
+                    self.assertIn("FragColor = vec4(radianceForDisplay(skyColor)", source)
+                    continue
+                self.assertNotRegex(source, r"u_exposure|2\.51\s*\*|1\.0\s*/\s*2\.2")
+        post = read(ROOT / "res/shaders/post.frag")
+        grade = block(post, "vec3 gradeForDisplay(vec3 color) {")
+        order = ["float gradeLuma", "color *= u_lightWarmth", "color = pow(color",
+                 "color = max(color, vec3(4.0 / 255.0))"]
+        offsets = [grade.index(term) for term in order]
+        self.assertEqual(offsets, sorted(offsets))
+        main = block(post, "void main()")
+        # Cleared sky depth gets exposure and the curve only; everything else is graded.
+        order = ["color *= u_exposure", "2.51 * color", "texelFetch(u_sceneDepth",
+                 "if (skyDome) {", "color = gradeForDisplay(color);", "texture(u_lookLut"]
+        offsets = [main.index(term) for term in order]
+        self.assertEqual(offsets, sorted(offsets))
+        self.assertIn(".r == 0.0;", main)
+        host = read(CLIENT / "rendering/passes/PostPass.h")
+        self.assertNotIn("FinalBlitPass{}", host)
+        self.assertIn('"u_bloomStage"', host)
+        self.assertIn('{"u_sceneDepth", inputs.sampled_depth, Rhi::ViewDimension::Image2D, true}',
+                      host)
+        self.assertIn('{"u_skyDomeUngraded", !ctx.static_studio && '
+                      'registry.valid(inputs.sampled_depth) ? 1 : 0}', " ".join(host.split()))
+        pipeline = read(CLIENT / "rendering/RenderPipeline.cpp")
+        final = block(pipeline, "void RenderPipeline::execute_stage_final_blit(")
+        self.assertIn("ctx.exposure = m_frame_lighting_ctx.exposure;", final)
+        self.assertIn("m_bloom_quality", final)
+        preview = read(CLIENT / "rendering/static_preview/StaticRenderer.cpp")
+        self.assertLess(preview.index("impl.post.execute("), preview.index("glReadPixels("))
+
+    def test_gbuffer_finish_codec_preserves_legacy_channels(self):
+        static = read(ROOT / "res/shaders/static_asset.frag")
+        self.assertIn('#include "gbuffer_finish.glsl"', static)
+        self.assertIn('#include "gbuffer_finish.glsl"', self.lighting)
+        for name in ("static_asset", "g_buffer"):
+            source = read(ROOT / "res/shaders" / (name + ".frag"))
+            self.assertIn("filteredRoughness(", source)
+        self.assertIn("specularOcclusion(", self.lighting)
+        self.assertIn("diagnosticSpecular + ambientSpecular * skyVis", self.lighting)
+
     def test_off_shader_bytes_keep_the_fixed_production_oracles(self):
         def without_guard(source, guard):
             pattern = re.compile(r"^#ifdef " + guard + r"\n(.*?)^#endif\n", re.M | re.S)
