@@ -15,17 +15,27 @@ def select_glb_scene(document, scenes):
 
 
 FINISH_EXTENSIONS = frozenset("KHR_materials_" + name for name in (
-    "specular", "ior", "clearcoat", "sheen", "iridescence", "diffuse_transmission", "anisotropy"))
+    "specular", "ior", "clearcoat", "sheen", "iridescence", "diffuse_transmission", "anisotropy",
+    "volume", "emissive_strength"))
 FINISH_KEY = "luminumbra_material_class"
 LEGACY_FINISHES = ("matte_dielectric", "painted_worn_metal", "glass")
 
 
 def has_kit_finishes(document):
     materials = document.get("materials")
-    return isinstance(materials, list) and any(
-        isinstance(m, dict) and isinstance(m.get("extras"), dict)
-        and FINISH_KEY in m["extras"] and m["extras"][FINISH_KEY] not in LEGACY_FINISHES
-        for m in materials)
+    if not isinstance(materials, list):
+        return False
+    for material in materials:
+        if not isinstance(material, dict):
+            continue
+        extras = material.get("extras")
+        if isinstance(extras, dict) and ("luminumbra_emission" in extras or
+                (FINISH_KEY in extras and extras[FINISH_KEY] not in LEGACY_FINISHES)):
+            return True
+        extensions = material.get("extensions")
+        if isinstance(extensions, dict) and "KHR_materials_emissive_strength" in extensions:
+            return True
+    return False
 
 
 def validate_glb(data, *, prefab=False):
@@ -116,8 +126,10 @@ def texture_info(data):
 def mesh_info(data):
     reader = Reader(data)
     magic, = reader.take("4s")
-    require(magic in (b"LMSH", b"LMS2"), "output.format", "Unknown mesh format.")
+    require(magic in (b"LMSH", b"LMS2", b"LMS3"), "output.format", "Unknown mesh format.")
     skinned = magic == b"LMS2"
+    # LMS3 is LMSH plus four wear bytes per vertex after the indices.
+    wear = magic == b"LMS3"
     if skinned:
         version, vertices, indices, joints = reader.take("4I")
         require(version == 1 and 1 <= joints <= 256, "output.skin", "Unsupported LMS2 palette.")
@@ -128,7 +140,7 @@ def mesh_info(data):
     finite(sphere)
     require(sphere[3] >= 0 and vertices > 0 and indices > 0 and indices % 3 == 0,
             "output.mesh", "Invalid mesh counts or bounding sphere.")
-    reader.extent(vertices * (40 if skinned else 32) + indices * 4 + joints * 112)
+    reader.extent(vertices * (40 if skinned else 36 if wear else 32) + indices * 4 + joints * 112)
     for _ in range(vertices):
         finite(reader.take("8f"))
         if skinned:
@@ -137,6 +149,8 @@ def mesh_info(data):
                     "output.weights", "Invalid compiled influence indices/weights.")
     for _ in range(indices):
         require(reader.take("I")[0] < vertices, "output.index", "Mesh index is out of bounds.")
+    for _ in range(vertices if wear else 0):
+        reader.take("4B")
     names = set()
     for index in range(joints):
         name, parent = reader.take("Ii")

@@ -19,6 +19,9 @@ import types
 from unittest import mock
 import unittest
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools/ci"))
+from fault_paths import same_path
+
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import plan_qualification as planner  # noqa: E402
@@ -1507,7 +1510,7 @@ class ProcessRunnerTests(MatrixTestBase):
 
         def path_stat(path, *args, **kwargs):
             metadata = original_stat(path, *args, **kwargs)
-            if not isinstance(path, int) and Path(path) == executable:
+            if not isinstance(path, int) and same_path(path, executable):
                 # Path and descriptor stat can report different ctime values
                 # for the same unchanged executable on Windows.
                 values = {name: getattr(metadata, name) for name in (
@@ -1593,7 +1596,7 @@ class ProcessRunnerTests(MatrixTestBase):
         finalize = mock.Mock()
 
         def unlink(path, *args, **kwargs):
-            if path == self.artifact:
+            if same_path(path, self.artifact):
                 raise failure
             return original_unlink(path, *args, **kwargs)
 
@@ -1622,7 +1625,7 @@ class ProcessRunnerTests(MatrixTestBase):
             return identity(path)
 
         def publish(path, payload):
-            if path == self.receipt:
+            if same_path(path, self.receipt):
                 with self.assertRaises(FileExistsError):
                     with runner._output_locks((self.artifact,)):
                         self.fail('output lock released before receipt publication')
@@ -1848,7 +1851,7 @@ Path(sys.argv[1]).write_text("{}", encoding="utf-8")
         def interleave(path, payload):
             nonlocal interleaved
             original_write(path, payload)
-            if path == self.retained and not interleaved:
+            if same_path(path, self.retained) and not interleaved:
                 interleaved = True
                 # Inject the competing invocation exactly between capture and
                 # receipt publication, without scheduling or clock assumptions.
@@ -2082,7 +2085,7 @@ Path(sys.argv[1]).write_text("{}", encoding="utf-8")
                          stat.S_IFCHR, stat.S_IFBLK):
                 with self.subTest(output=output.name, kind=kind):
                     def metadata(path, *args, **kwargs):
-                        if path == sidecar:
+                        if same_path(path, sidecar):
                             return types.SimpleNamespace(st_mode=kind, st_nlink=1)
                         return lstat(path, *args, **kwargs)
 
@@ -2338,7 +2341,7 @@ Path(sys.argv[1]).write_text("{}", encoding="utf-8")
                 def resolve_alias(path, **kwargs):
                     # A short-name mapping exists only while its leaf exists;
                     # unlink/recreate would turn it into a different destination.
-                    if Path(path) == alias and alias.exists():
+                    if same_path(path, alias) and alias.exists():
                         return destination
                     return resolve(path, **kwargs)
 
@@ -2480,7 +2483,7 @@ Path(sys.argv[1]).write_text("{}", encoding="utf-8")
                 owners = []
 
                 def open_after_contender(path, flags, mode=0o777):
-                    if Path(path) == sidecar and flags & os.O_EXCL:
+                    if same_path(path, sidecar) and flags & os.O_EXCL:
                         owner = cleanup.enter_context(os.fdopen(native_open(path, flags, mode),
                                                                  'r+b'))
                         owners.append(owner)

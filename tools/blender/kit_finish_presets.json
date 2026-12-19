@@ -406,6 +406,47 @@
         "Transmission Weight": 0.0
       }
     },
+    "subsurface": {
+      "ball": {
+        "base_color": [0.8, 0.62, 0.48],
+        "metallic": 0.0,
+        "roughness": 0.45
+      },
+      "cloth": {
+        "base_a": [0.82, 0.64, 0.5],
+        "base_b": [0.7, 0.48, 0.4],
+        "metallic_hi": 0.0,
+        "metallic_lo": 0.0,
+        "roughness_hi": 0.55,
+        "roughness_lo": 0.4
+      },
+      "limits": {
+        "layers": ["specular", "ior", "sheet", "volume"],
+        "luminance_max": 0.9,
+        "luminance_min": 0.005,
+        "metallic_max": 0,
+        "roughness_median_max": 0.95,
+        "roughness_median_min": 0.2,
+        "roughness_p5_min": 0.1
+      },
+      "material_property": {
+        "luminumbra_material_class": "subsurface"
+      },
+      "node_group": "LUM_Finish_subsurface",
+      "principled": {
+        "Base Color": [0.8, 0.62, 0.48, 1.0],
+        "Coat Roughness": 0.03,
+        "Coat Weight": 0.0,
+        "IOR": 1.5,
+        "Metallic": 0.0,
+        "Roughness": 0.45,
+        "Sheen Roughness": 0.5,
+        "Sheen Weight": 0.0,
+        "Specular IOR Level": 0.5,
+        "Subsurface Weight": 1.0,
+        "Transmission Weight": 0.0
+      }
+    },
     "thin_translucent": {
       "ball": {
         "base_color": [0.55, 0.5, 0.3],

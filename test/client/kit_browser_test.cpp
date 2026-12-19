@@ -183,11 +183,17 @@ TEST(KitBrowser, PropsWithoutAHostHandlerPreviewButNeverPlace) {
 luminumbra::game::ItemCatalogue
 Items(const std::vector<std::pair<std::string, std::string>>& rendered) {
     std::vector<nlohmann::json> entries;
-    entries.push_back({{"id", "farming-seed"}, {"despawn_after", 900}, {"payload", 0}});
+    entries.push_back({{"id", "farming-seed"},
+                       {"despawn_after", 900},
+                       {"payload", 0},
+                       {"mass_g", 7},
+                       {"volume_ml", 11}});
     for (const auto& [id, model] : rendered)
         entries.push_back({{"id", id},
                            {"despawn_after", 60},
                            {"payload", 5},
+                           {"mass_g", 180},
+                           {"volume_ml", 250},
                            {"render", {{"model_id", model}, {"material_id", 1}}}});
     std::sort(entries.begin(), entries.end(), [](const auto& a, const auto& b) {
         return a.at("id").template get<std::string>() < b.at("id").template get<std::string>();
@@ -204,7 +210,8 @@ Items(const std::vector<std::pair<std::string, std::string>>& rendered) {
 luminumbra::game::PinnedKitParts Pins() {
     luminumbra::game::PinnedKitParts pins;
     std::string error;
-    EXPECT_TRUE(luminumbra::game::PinnedKitParts::LoadLibrary(fixture / "library", pins, error))
+    EXPECT_TRUE(
+        luminumbra::game::PinnedKitParts::LoadPartsLibrary(fixture / "library", pins, error))
         << error;
     return pins;
 }

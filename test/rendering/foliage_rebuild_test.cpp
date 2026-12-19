@@ -2267,7 +2267,7 @@ TEST_F(FoliagePaletteReloadTest, DrawUniformCacheSurvivesReloadResetAndInvalidSh
             const RebuildGlCalls calls;
             pass.init_shader(LUMINUMBRA_SOURCE_ROOT);
             ASSERT_TRUE(pass.shader()->IsValid());
-            EXPECT_EQ(calls.uniform_queries(), 23u);
+            EXPECT_EQ(calls.uniform_queries(), 33u);
         }
         for (int draw = 0; draw < 4; ++draw) {
             SCOPED_TRACE(draw);
@@ -2291,7 +2291,7 @@ TEST_F(FoliagePaletteReloadTest, DrawUniformCacheSurvivesReloadResetAndInvalidSh
                 const RebuildGlCalls calls;
                 pass.execute(context, camera);
                 EXPECT_EQ(pass.last_draw_calls(), 1u);
-                EXPECT_EQ(calls.uniform_queries(), draw == 1 ? 23u : 0u);
+                EXPECT_EQ(calls.uniform_queries(), draw == 1 ? 33u : 0u);
             }
             ExpectUniformsMatchNamedSetters(pass, context, camera);
         }

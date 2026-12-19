@@ -24,6 +24,15 @@ generates four mock JSON schemas with examples, and builds a local extension ZIP
 `--require-schemas` makes missing schema validation fail. A viewport-only invocation
 records `NOT_IMPLEMENTED` and returns failure because it executes no tests.
 
+## Static prop exports
+
+For a standalone `luminumbra.asset_kit.v2` static prop, export and bake
+LOD0 once. Keep the material extras and UV seams, omit LOD1–3 passes and
+remove their files, manifest rows and pins. An authored prefix through any
+level takes precedence. Follow `docs/parts-library.md` for package and preview
+commands and `docs/prop-kit-contract.md` for the generated LOD limits. The
+engine processor performs this work during admission, outside the probes.
+
 ## Fixtures and evidence
 
 | Suite | Available evidence | Limits |

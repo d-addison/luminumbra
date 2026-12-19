@@ -8,7 +8,9 @@ import math
 import os
 import re
 import struct
+import subprocess
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
@@ -30,7 +32,6 @@ MORPH_BASE_ATTRIBUTES = ("POSITION", "NORMAL", "TEXCOORD_0")
 GLASS_MATERIAL_NAME = re.compile(r"glass(_[a-z0-9]+)*")
 ALPHA_MODES = ("OPAQUE", "MASK", "BLEND")
 EMISSION_SIDECAR_KEY = "luminumbra_emission"
-MAX_EMISSION_INTENSITY = 8.0
 
 COMPONENTS = {
     5120: ("b", 1),
@@ -480,9 +481,8 @@ class Validator:
                 )
             if glass:
                 self._validate_glass(label, material, mode)
-            self._validate_emission(label, material, texture_count)
-            if self.finish:
-                self.finish.validate(self, index, label, material, glass)
+            emission = self._validate_emission(label, material, texture_count)
+            self.finish.validate(self, index, label, material, glass, emission)
 
     def _validate_glass(self, label: str, material: dict[str, Any], mode: Any) -> None:
         # Glass is real alpha blending, never an opaque or masked stand-in. The renderer blends
@@ -517,68 +517,54 @@ class Validator:
                 "texture the alpha channel may carry the coverage instead and the factor may be 1",
             )
 
-    def _validate_emission(self, label: str, material: dict[str, Any], texture_count: int) -> None:
-        factor = material.get("emissiveFactor")
+    def _validate_emission(self, label: str, material: dict[str, Any], texture_count: int) -> dict[str, Any]:
+        record = {}
         emissive = False
-        if factor is not None:
-            ok = (
-                isinstance(factor, list)
-                and len(factor) == 3
-                and all(
-                    isinstance(v, (int, float))
-                    and not isinstance(v, bool)
-                    and math.isfinite(v)
-                    and 0.0 <= v <= 1.0
-                    for v in factor
-                )
-            )
-            if not ok:
-                self.add(
-                    "material.emissive_factor",
-                    f"{label}: emissiveFactor must be three finite numbers in [0, 1]",
-                )
+        if "emissiveFactor" in material:
+            factor = material["emissiveFactor"]
+            if not (isinstance(factor, list) and len(factor) == 3 and all(map(self.finish.unit, factor))):
+                self.add("material.emissive_factor", f"{label}: expected three finite numbers in [0, 1]")
             else:
-                emissive = any(v > 0.0 for v in factor)
-        texture = material.get("emissiveTexture")
-        if texture is not None:
+                record["emissiveFactor"] = factor
+                emissive = any(v > 0 for v in factor)
+        if "emissiveTexture" in material:
+            texture = material["emissiveTexture"]
             index = texture.get("index") if isinstance(texture, dict) else None
-            if not isinstance(index, int) or isinstance(index, bool) or not 0 <= index < texture_count:
-                self.add(
-                    "material.emissive_texture",
-                    f"{label}: emissiveTexture must reference an existing texture",
-                )
+            if type(index) is not int or not 0 <= index < texture_count:
+                self.add("material.emissive_texture", f"{label}: expected an existing texture")
             else:
+                record["emissiveTexture"] = texture
                 emissive = True
+
         extras = material.get("extras")
-        if not isinstance(extras, dict):
-            return
+        extras = extras if isinstance(extras, dict) else {}
         for key in sorted(extras):
             if key.startswith("luminumbra_") and key not in (EMISSION_SIDECAR_KEY, self.finish.CLASS_KEY):
                 self.add("material.extras_unknown", f"{label}: unknown sidecar field {key!r}")
-        if EMISSION_SIDECAR_KEY not in extras:
-            return
-        sidecar = extras[EMISSION_SIDECAR_KEY]
-        intensity = sidecar.get("intensity") if isinstance(sidecar, dict) else None
-        valid = (
-            isinstance(sidecar, dict)
-            and set(sidecar) == {"intensity"}
-            and isinstance(intensity, (int, float))
-            and not isinstance(intensity, bool)
-            and math.isfinite(intensity)
-            and 0.0 <= intensity <= MAX_EMISSION_INTENSITY
-        )
-        if not valid:
-            self.add(
-                "material.emission_sidecar",
-                f"{label}: extras.{EMISSION_SIDECAR_KEY} must be exactly "
-                f'{{"intensity": n}} with a finite n in [0, {MAX_EMISSION_INTENSITY:g}]',
-            )
-        elif intensity > 0.0 and not emissive:
-            self.add(
-                "material.emission_without_emissive",
-                f"{label}: an emission intensity needs a non-zero emissiveFactor or an "
-                "emissiveTexture to scale",
-            )
+        layer = self.finish.TABLE["emission"]
+        low, high, default = layer["strength"]
+        extensions = material.get("extensions", {})
+        if isinstance(extensions, dict) and layer["extension"] in extensions:
+            payload = extensions[layer["extension"]]
+            rule = "material.emissive_strength"
+            if (EMISSION_SIDECAR_KEY in extras or not isinstance(payload, dict)
+                    or payload.keys() - {"emissiveStrength"}):
+                self.add(rule, f"{label}: use only emissiveStrength or the intensity extra")
+                return {}
+            strength = payload.get("emissiveStrength", default)
+        elif EMISSION_SIDECAR_KEY in extras:
+            payload = extras[EMISSION_SIDECAR_KEY]
+            rule = "material.emission_sidecar"
+            strength = payload["intensity"] if isinstance(payload, dict) and set(payload) == {"intensity"} else None
+        else:
+            return record
+        if type(strength) not in (float, int) or not low <= strength <= high:
+            self.add(rule, f"{label}: expected a finite emission strength in [{low}, {high}]")
+        elif strength > 0 and not emissive:
+            self.add("material.emission_without_emissive",
+                     f"{label}: positive strength needs a non-zero emissiveFactor or an emissiveTexture")
+        record["emissiveStrength"] = strength
+        return record
 
     # ----- static morph subset ("morph" profile) -----------------------------------------------
 
@@ -1238,7 +1224,8 @@ def parse_glb(path: Path) -> tuple[dict[str, Any], bytes]:
 
 
 def parse_glb_bytes(
-    data: bytes, *, json_loader: Callable[[str], Any] = json.loads
+    data: bytes, *, json_loader: Callable[[str], Any] = json.loads,
+    kit: bool = False, processor: Path | None = None,
 ) -> tuple[dict[str, Any], bytes]:
     """Parse the same immutable bytes used for a file digest."""
     if len(data) < 12:
@@ -1279,6 +1266,11 @@ def parse_glb_bytes(
     binary_chunks = [payload for chunk_type, payload in chunks if chunk_type == BIN_CHUNK]
     if len(binary_chunks) != 1:
         raise GlbError("GLB must contain exactly one binary chunk")
+    used = document.get("extensionsUsed", [])
+    if kit and isinstance(used, list) and any(
+        name in used for name in ("EXT_meshopt_compression", "KHR_mesh_quantization")
+    ):
+        return _decode_kit_geometry(data, processor, json_loader)
     buffers = document.get("buffers", [])
     if not isinstance(buffers, list) or len(buffers) != 1 or not isinstance(buffers[0], dict):
         raise GlbError("GLB must declare exactly one buffer")
@@ -1290,9 +1282,27 @@ def parse_glb_bytes(
     return document, binary_chunks[0][:byte_length]
 
 
-def report_for_path(path: Path, profile: str = "ordinary", matlib=None) -> tuple[dict[str, Any], int]:
+def _decode_kit_geometry(data, processor, json_loader):
+    """Use the importer on the immutable input, then run all ordinary profile checks."""
+    tool = processor or os.environ.get("LUMINUMBRA_ASSET_PROCESSOR", "asset_processor")
+    with tempfile.TemporaryDirectory() as work:
+        source = Path(work) / "source.glb"
+        decoded = Path(work) / "decoded.glb"
+        source.write_bytes(data)
+        try:
+            result = subprocess.run([tool, source, decoded, "--decode-kit"], capture_output=True)
+        except OSError as error:
+            raise GlbError(f"Set LUMINUMBRA_ASSET_PROCESSOR for compressed kits: {error}") from error
+        if result.returncode:
+            raise GlbError(result.stderr.decode("utf-8", errors="replace").strip() or "meshopt.decode")
+        return parse_glb_bytes(decoded.read_bytes(), json_loader=json_loader)
+
+
+def report_for_path(path: Path, profile: str = "ordinary", matlib=None, *,
+                    processor: Path | None = None) -> tuple[dict[str, Any], int]:
     try:
-        document, binary = parse_glb(path)
+        document, binary = parse_glb_bytes(path.read_bytes(), kit=profile in ("kit", "morph"),
+                                           processor=processor)
     except (OSError, GlbError) as error:
         finding = {
             "rule_id": "glb.invalid",
@@ -1320,9 +1330,8 @@ def report_for_validator(validator: Validator) -> tuple[dict[str, Any], int]:
         "validation_profile": validator.profile,
         "findings": validator.findings,
     }
-    # Keep legacy reports stable. A layered kit also supplies an independent
-    # expected readback for every slot, including class-only legacy slots.
-    if report["valid"] and any("layers" in validator.finish.TABLE["classes"][record["class"]]
+    # Check every slot when a kit uses a layered surface or authored emission.
+    if report["valid"] and any(len(record) > 1 or "layers" in validator.finish.TABLE["classes"][record["class"]]
                                for record in validator.finish_records):
         report["finishes"] = {"schema": "luminumbra.kit_finishes.v1", "materials": validator.finish_records}
     return report, 0 if report["valid"] else 1

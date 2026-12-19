@@ -1,6 +1,5 @@
 #include "luminumbra_client/app/WindowModeControls.h"
 #include "luminumbra_client/rendering/Camera.h"
-#include "luminumbra_client/rendering/FarVolumeGlBackend.h"
 #include "luminumbra_client/rendering/FarWorldRenderer.h"
 #include "luminumbra_client/rendering/FrameScan.h"
 #include "luminumbra_client/rendering/PixelIo.h"
@@ -9,6 +8,8 @@
 #include "luminumbra_client/rendering/UploadBudget.h"
 #include "luminumbra_client/rendering/passes/ChunkGeometryPool.h"
 #include "luminumbra_client/rendering/passes/FarWorldPassUniforms.h"
+#include "luminumbra_client/rendering/rhi/FarDraw.h"
+#include "luminumbra_client/rendering/rhi/gl/FarVolumeGlBackend.h"
 #include "luminumbra_common/core/FilesystemPath.h"
 #include "luminumbra_common/game/PhotoMode.h"
 #include "luminumbra_common/systems/PhysicsSystem.h"
@@ -382,7 +383,7 @@ TEST_F(FarWorldWaterGl, ProductionUploadedSeaPixelsOwnershipArrivalAndActualSubm
     JobSystem jobs;
     jobs.startup(2);
     FarWorldRenderer renderer(FarWorldMode::Ladder);
-    renderer.InstallBackend(std::make_unique<FarVolumeGlDriver>());
+    renderer.InstallBackend(Rhi::make_far_volume_driver());
     ASSERT_EQ(renderer.BindFixture(
                   jobs, std::make_shared<const Sea>(), 1, 1, FarWorldDevelopmentLimits()),
               FarWorldRefusal::None);
@@ -537,7 +538,7 @@ protected:
         JobSystem jobs;
         jobs.startup(2);
         FarWorldRenderer renderer(FarWorldMode::Ladder);
-        renderer.InstallBackend(std::make_unique<FarVolumeGlDriver>());
+        renderer.InstallBackend(Rhi::make_far_volume_driver());
         ASSERT_EQ(renderer.BindFixture(
                       jobs, std::make_shared<const Sea>(), 1, 1, FarWorldDevelopmentLimits()),
                   FarWorldRefusal::None);

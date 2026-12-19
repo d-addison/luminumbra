@@ -628,11 +628,18 @@ class NamedPassWiring(unittest.TestCase):
         self.assertIn('m_palette.create()', block(geometry, 'void GBufferPass::init_skinned_mesh('))
         self.assertIn('"skinned_mesh.joint_palette"', block(adapter, 'void JointPalette::create('))
         far = read(CLIENT / 'rendering/FarLodSystem.cpp')
-        terrain = far.index('PassGl::ScopedDebugGroup group("far_lod")')
-        water = far.index('PassGl::ScopedDebugGroup water_group("far_water")', terrain)
-        self.assertIn('glDrawElements', far[terrain:water])
-        self.assertIn('glDrawElements', far[water:])
-        self.assertIn('label_prefix + ".water.vao"', far)
+        terrain = far.index('Rhi::ScopedDebugGroup group("far_lod")')
+        water = far.index('Rhi::ScopedDebugGroup water_group("far_water")', terrain)
+        self.assertIn('pass.draw(region.terrain, region.element_count,', far[terrain:water])
+        self.assertIn('pass.draw(region.water, region.water_element_count,', far[water:])
+        adapter = read(CLIENT / 'rendering/rhi/gl/FarDraw.cpp')
+        submit = block(adapter, "void FarRegionPass::draw(")
+        self.assertRegex(submit, r'AttributedGl::Submit\(\s*glDrawElements,')
+        self.assertIn("Rhi::make_far_volume_driver()", read(CLIENT / "rendering/RenderPipeline.cpp"))
+        upload = read(CLIENT / 'rendering/rhi/gl/FarUpload.cpp')
+        self.assertIn('label_prefix + ".water"', far)
+        self.assertIn('region.water = Rhi::upload_far_region(', far)
+        self.assertIn('label + ".vao"', upload)
 
     def test_paired_timing_tracks_the_normal_swap_and_rejects_software_timestamps(self):
         main = read(CLIENT / 'main_client.cpp')
@@ -804,10 +811,10 @@ class NamedPassWiring(unittest.TestCase):
         deferred = {
             ('rendering/rhi/gl/Timestamps.cpp', 'Queries', 'ids'):
                 ('label_gl_object(GL_QUERY, ids[i], "gpu.timestamp")', 'create labels every materialised query'),
-            ('rendering/FarVolumeGlBackend.cpp', 'VertexArrays', 'name'):
+            ('rendering/rhi/gl/FarUpload.cpp', 'VertexArrays', 'name'):
                 ('label_gl_object(GL_VERTEX_ARRAY, static_cast<GLuint>(binding), "far_volume.tile.vao")',
                  'driver labels during initial layout setup'),
-            ('rendering/FarVolumeGlBackend.cpp', 'Buffers', 'name'):
+            ('rendering/rhi/gl/FarUpload.cpp', 'Buffers', 'name'):
                 ('label_gl_object(GL_BUFFER, static_cast<GLuint>(binding),', 'driver labels during upload'),
         }
         used = set()
@@ -1486,6 +1493,8 @@ class ProgramCreationCoverage(unittest.TestCase):
             ("startup", "rendering/RenderPipeline.cpp", 'RenderPipeline::init_shaders', 'm_particle_pass->init_shader('),
         ('rendering/passes/GroundDecalPass.cpp', 'GroundDecalPass::init_shader'):
             ("startup", "rendering/RenderPipeline.cpp", 'RenderPipeline::init_shaders', 'm_ground_decal_pass->init_shader('),
+        ('rendering/passes/DecalBoxPass.cpp', 'DecalBoxPass::init_shader'):
+            ("startup", "rendering/RenderPipeline.cpp", 'RenderPipeline::init_shaders', 'm_decal_box_pass->init_shader('),
         ('rendering/passes/GodRaysPass.cpp', 'GodRaysPass::init_shader'):
             ("startup", "rendering/RenderPipeline.cpp", 'RenderPipeline::init_shaders', 'm_god_rays_pass->init_shader('),
         ('rendering/passes/AerialPass.cpp', 'AerialPass::init_shader'):
@@ -5637,7 +5646,7 @@ class WeatherOverlayContributorTests(unittest.TestCase):
         draw = draw.replace("draw_shader->", "m_weather_shader->")
         original = "{" + re.sub(r"\s+", "", draw) + "}"
         self.assertEqual(hashlib.sha256(original.encode()).hexdigest(),
-                         "ca5f5ebbfc1f0d0336155606ecd8e9220164bc868cd954dbae1e5c907e03adad")
+                         "3bb69638de5d081e3284b8bb22415cfc80ac72c4e428ea58e575db65a08aacdb")
 
     def test_inactive_weather_and_missing_resources_skip_before_capture_setup(self):
         source = read(CLIENT / "rendering/passes/SkyboxPass.cpp")
@@ -5709,7 +5718,7 @@ class TreeImpostorCoverageWiringTest(unittest.TestCase):
         self.assertIn("MeasureImpostorCoverage(out.rgba, atlas, atlas, n)", compact(render))
         self.assertIn("out.ok = out.alpha_coverage.usable();", render)
         refusal = block(render, "if (!out.ok)")
-        for required in ("LUMINUMBRA_CORE_ERROR", "kTreeImpostorAtlasName",
+        for required in ("LUMINUMBRA_CORE_ERROR", "TreeImpostorAtlasName()",
                          "out.alpha_coverage.coverage", "out.textures = {};"):
             self.assertIn(required, refusal)
         self.assertIn("DeleteImpostorTextures(albedo, normal);", block(adapter, "~Colors()"))
@@ -5782,7 +5791,7 @@ class TreeImpostorCoverageWiringTest(unittest.TestCase):
     def test_live_capture_serializes_measured_coverage_and_refusal(self):
         live = compact(read(CLIENT / "rendering/CaptureManifestLive.cpp"))
         self.assertIn("const auto& atlas = pipeline.tree_impostor_coverage();", live)
-        for key, value in (("atlas", "std::string(kTreeImpostorAtlasName)"),
+        for key, value in (("atlas", "TreeImpostorAtlasName()"),
                            ("alpha_coverage", "atlas.coverage"),
                            ("alpha_refused", "atlas.refused()"),
                            ("alpha_status", "std::string(atlas.status())"),
@@ -6302,7 +6311,7 @@ class DeferredRasterDiagnosticWiring(unittest.TestCase):
         self.assertIn("glPolygonMode(GL_FRONT_AND_BACK, view == Overdraw ? GL_FILL : GL_LINE);", attach)
         self.assertIn("DebugViewPass::replay_depth_policy();", attach)
         self.assertIn("glDepthMask(GL_FALSE);", block(self.debug, "void DebugViewPass::replay_depth_policy()"))
-        self.assertLess(attach.index("std::make_unique<ReplayGlGuard>"),
+        self.assertLess(attach.index("std::make_unique<ReplayStateGuard>"),
                         attach.index("glPolygonMode("))
         self.assertIn('entry.shader->setInt("u_surfaceMode", view == Wireframe ? RawFinite : view);',
                       self.debug)
@@ -6318,7 +6327,7 @@ class DeferredRasterDiagnosticWiring(unittest.TestCase):
                         chunks.index("DebugViewPass::replay_depth_policy();"))
         self.assertIn("replay.a >= texelFetch(gDepth, pixel, 0).r", self.overlay)
         execute = block(self.debug, "void DebugViewPass::execute(")
-        self.assertIn("overlay_guard = std::make_unique<ReplayGlGuard>", execute)
+        self.assertIn("overlay_guard = std::make_unique<ReplayStateGuard>", execute)
         self.assertIn("GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ZERO, GL_ONE", execute)
         pipeline = read(CLIENT / "rendering/RenderPipeline.cpp")
         dispatch = block(pipeline, "void RenderPipeline::dispatch_stages(")
@@ -6529,9 +6538,9 @@ class DeferredRasterDiagnosticWiring(unittest.TestCase):
             return value
 
         self.assertEqual(fingerprint(without_guard(self.lighting, "LUMIN_DIAG_CONTRIBUTIONS")),
-                         0xf8b1160e089886b8)
+                         0xe16c14d89c3b8296)
         self.assertEqual(fingerprint(without_guard(self.fragment, "LUMIN_DIAG_SURFACE")),
-                         0x3d5ca3de53de73d2)
+                         0xfa93adfc31c57ab0)
 
     def test_twilight_mist_density_retains_one_day_envelope(self):
         aerial = read(ROOT / "res/shaders/volumetric_lighting.frag")
@@ -6965,7 +6974,7 @@ class LaterDiagnosticSubmissionWiring(unittest.TestCase):
     def test_plant_and_decal_keep_shipping_shaders_when_disabled(self):
         import hashlib
         for name, expected in (
-                ("plant_procgen", "97a57f4bf781d8007157aa28bdde3efd6cc4cbd5b81d5b52a3e799727678d7b1"),
+                ("plant_procgen", "928d599df7e233bd8382ab41b4349145b89574b671c84a4d37d30f71eecff172"),
                 ("scent_decal", "00536af5f2a9d77d493e4ebbe4accfd3bf0301d9882e9c36a5cba1a75d4d755e")):
             path = f"res/shaders/{name}.frag"
             source = read(ROOT / path)
@@ -6976,7 +6985,7 @@ class LaterDiagnosticSubmissionWiring(unittest.TestCase):
 
     def test_disabled_submissions_preserve_original_uniforms_and_draw_arguments(self):
         # Pin the entire immediate writer, including both diagnostic and ordinary paths.
-        for name, expected in (("PlantProcgenPass", 0xf2dfb2dd852d2f41),
+        for name, expected in (("PlantProcgenPass", 0xe3221074e12d5be0),
                                ("GroundDecalPass", 0x89f53aa5090b2348)):
             source = read(CLIENT / f"rendering/passes/{name}.cpp")
             draw = "{" + block(source, f"void {name}::execute(") + "}"
@@ -7837,7 +7846,7 @@ class PassCallerStateContract(unittest.TestCase):
         adapter = read(CLIENT / "rendering/rhi/gl/TerrainPool.cpp")
         self.assertNotIn("GL_CULL_FACE", terrain + block(adapter, "void TerrainStream::submit(")
                          + block(adapter, "void SubmitDiagnosticTerrainBucket("))
-        for filename in ("FarLodSystem.cpp", "FarVolumeGlBackend.cpp"):
+        for filename in ("FarLodSystem.cpp", "rhi/gl/FarDraw.cpp"):
             source = read(CLIENT / f"rendering/{filename}")
             self.assertNotRegex(source, r"gl(?:Enable|Disable)\s*\(GL_CULL_FACE\)")
         replay = block(pipeline, "bool RenderPipeline::render_far_world_off_pair(")

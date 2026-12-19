@@ -21,6 +21,16 @@ EXPECTED_CASES = frozenset({
         "ProductionBackgroundDepthCoverageAndShaderBindingsAgree",
         "OrthographicDepthKeepsApparentSizeAndNearestSurfaceWins",
         "OrthographicPanZoomAndResizeChangeActualCoverage",
+        "GlossyDielectricSpecularLevelControlsHighlight",
+        "ClearcoatAddsSeparateLobeOverRoughBase",
+        "EyeKeepsDarkPupilOutsideCornealGlint",
+        "PearlFilmChangesHighlightHue",
+        "SheenTintsTheGrazingFibreLobe",
+        "ThinSheetTransfersDiffuseEnergyToBacklight",
+        "PolishedConductorRetainsSharpReflection",
+        "BrushedConductorHighlightFollowsUvRotation",
+        "MaskedHdrTileBloomsAcrossTheUnlitEdge",
+        "SubsurfaceSphereWrapsTheTerminatorAndTransmitsTintedBacklight",
         "OrthographicSpecularUsesParallelRaysAndPerspectiveRestoresPointEye",
         "DistantAuthoredPositionsRemainFiniteBeyondBinary16Range",
         "TransformUpdatesReuseImmutableMeshAndChangeActualPixels",
@@ -32,6 +42,11 @@ EXPECTED_CASES = frozenset({
         "UnsupportedMaterialRefusesAndDoesNotConsumeFrameSequence",
         "RepeatedFailedUploadsReleaseResourcesAndPreserveSuccessfulCache",
         "TerrainSnowPreservesAuthoredMaterialButStillAffectsLegacySurface",
+        "WearOffRendersByteIdenticalToTheUnwornMaterial",
+        "ConvexEdgesExposeTheWearLayerWithinMeasuredLimits",
+        "CrevicesDarkenWithGrimeWithinMeasuredLimits",
+        "ReliefHeightBlendWearsRaisedAreasFirst",
+        "MacroTintVariesAcrossTheSurfaceAndStaysBounded",
     )
 })
 
@@ -71,7 +86,7 @@ def main():
     destination.add_argument('--output')
     # Repeatable registrations get a fresh child directory per invocation.
     destination.add_argument('--output-parent')
-    parser.add_argument('--profile', choices=('static-preview', 'shader-scenes', 'shaderball'), default='static-preview')
+    parser.add_argument('--profile', choices=('static-preview', 'shader-scenes', 'shaderball', 'matlib'), default='static-preview')
     args = parser.parse_args()
     if args.output:
         output = Path(args.output)
@@ -124,6 +139,8 @@ def main():
             root = ET.parse(output / 'tests.xml').getroot()
             expected = {'shader-scenes': SHADER_CASES, 'shaderball': SHADERBALL_CASES}.get(
                 args.profile, EXPECTED_CASES)
+            if args.profile == 'matlib':
+                expected = {('MaterialLibraryGL', 'SharedPartsAndLinearTile')}
             validate_report(root, expected)
             if args.profile == 'shaderball':
                 # The capture only writes planes; the band check is the pass/fail detector.

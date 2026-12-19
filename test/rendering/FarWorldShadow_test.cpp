@@ -8,10 +8,10 @@
 // software-GL lane. Pure surface-tag quantization remains in common_tests.
 #include "TerrainCullingTestPeer.h"
 #include "luminumbra_client/rendering/Camera.h"
-#include "luminumbra_client/rendering/FarVolumeGlBackend.h"
 #include "luminumbra_client/rendering/FarWorldRenderer.h"
 #include "luminumbra_client/rendering/RenderInputs.h"
 #include "luminumbra_client/rendering/Shader.h"
+#include "luminumbra_client/rendering/rhi/gl/FarVolumeGlBackend.h"
 
 #define GLFW_INCLUDE_NONE
 #include <GLFW/glfw3.h>

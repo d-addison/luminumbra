@@ -419,7 +419,8 @@ struct Duel {
         : rig(std::move(geometry)) {
         std::string error;
         if (!ItemCatalogue::parse(
-                R"({"schema":"luminumbra.game.items.v1","items":[{"id":"blade","despawn_after":900,"payload":42}]})"
+                R"({"schema":"luminumbra.game.items.v1","items":[{"id":"blade",)"
+                R"("mass_g":4000,"volume_ml":500,"despawn_after":900,"payload":42}]})"
                 "\n",
                 items,
                 error) ||

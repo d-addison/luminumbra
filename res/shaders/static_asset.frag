@@ -1,4 +1,6 @@
 #version 450 core
+#include "static_wear.glsl"
+#include "surface_weather.glsl"
 layout(location = 0) out vec3 gPosition;
 layout(location = 1) out vec4 gNormalMaterial;
 layout(location = 2) out vec4 gAlbedoRoughness;
@@ -14,6 +16,9 @@ in vec3 worldPosition;
 in vec3 worldNormal;
 in vec3 viewPosition;
 in vec2 rawUv;
+layout(binding = 5) uniform sampler2DArray u_matlib;
+uniform int u_matlibFirst; // One-based. Zero selects the original 2D samplers.
+uniform vec2 u_matlibStrip;
 uniform sampler2D u_baseColor;
 uniform sampler2D u_metallicRoughness;
 uniform sampler2D u_normalMap;
@@ -23,6 +28,7 @@ uniform mat3 u_uv[5];
 uniform mat3 u_normalView;
 uniform vec4 u_baseFactor;
 uniform vec3 u_emissiveFactor;
+uniform float u_glowResponse;
 uniform float u_metallicFactor;
 uniform float u_roughnessFactor;
 uniform float u_normalScale;
@@ -31,21 +37,86 @@ uniform float u_alphaCutoff;
 uniform int u_mask;
 uniform int u_doubleSided;
 uniform int u_hasNormal;
+uniform int u_finishKind;
+uniform float u_finishF0;
+uniform vec4 u_finishLayer;
 vec2 sampleUv(int index) { return (u_uv[index] * vec3(rawUv, 1.0)).xy; }
 vec2 octahedral(vec3 n) {
     n /= abs(n.x) + abs(n.y) + abs(n.z);
     vec2 signNotZero = vec2(n.x >= 0.0 ? 1.0 : -1.0, n.y >= 0.0 ? 1.0 : -1.0);
     return n.z >= 0.0 ? n.xy : (1.0 - abs(n.yx)) * signNotZero;
 }
+vec3 libraryMap(int role) {
+    vec3 uv = vec3(rawUv, float(u_matlibFirst - 1 + role));
+    if (u_matlibStrip.y < 1.0) {
+        uv.y = u_matlibStrip.x + clamp(uv.y, 0.0, 1.0) * u_matlibStrip.y;
+        return textureLod(u_matlib, uv, 0.0).rgb;
+    }
+    return texture(u_matlib, uv).rgb;
+}
+
+// The two unused static normal bytes plus eight exact integer bits in the
+// half-float authored tag. Tags 0 (world) and 1 (legacy static) stay intact.
+// No extra MRT, sampler, motion-vector or emissive RGB channel is needed.
+uint quantize(float value, uint top) {
+    return uint(round(clamp(value, 0.0, 1.0) * float(top)));
+}
+
+vec3 brushAxis(vec3 normal) {
+    vec3 dx = dFdx(worldPosition), dy = dFdy(worldPosition);
+    vec2 du = dFdx(rawUv), dv = dFdy(rawUv);
+    vec3 t = dx * dv.y - dy * du.y;
+    t -= normal * dot(normal, t);
+    if (dot(t,t) < 1e-16) {
+        vec3 axis = abs(normal.z) < .9 ? vec3(0,0,1) : vec3(0,1,0);
+        t = cross(axis, normal);
+    }
+    t = normalize(t);
+    vec3 b = cross(normal, t);
+    if (dot(b, dy * du.x - dx * dv.x) < 0.0) b = -b;
+    float angle = u_finishLayer.y;
+    return t * cos(angle) + b * sin(angle);
+}
+
+void writeFinish(vec3 normal) {
+    vec4 layer = u_finishLayer;
+    float reflectance = u_finishF0 * 10.0;
+    uint bits = quantize(reflectance, 255u);
+    if (u_finishKind == 2) { // Coat, including cornea
+        bits |= (quantize(layer.x, 255u) << 8) | (quantize(layer.y, 255u) << 16);
+    } else if (u_finishKind == 3) { // Pearl: F0, strength, film IOR, thickness
+        bits = quantize(reflectance, 63u) | (quantize(layer.x, 63u) << 6)
+             | (quantize((layer.y - 1.2) / .6, 15u) << 12)
+             | (quantize((layer.z - 100.0) / 700.0, 255u) << 16);
+    } else if (u_finishKind == 4 || u_finishKind == 8) {
+        // RGB555 and a five-bit scalar (sheen/roughness or attenuation/transmission).
+        bits = quantize(layer.r, 31u) | (quantize(layer.g, 31u) << 5)
+             | (quantize(layer.b, 31u) << 10) | (quantize(layer.a, 31u) << 15)
+             | (quantize(reflectance, 15u) << 20);
+    } else if (u_finishKind == 5) {
+        bits |= quantize(layer.x, 255u) << 8;
+    } else if (u_finishKind == 7) { // Brushed: octahedral tangent and strength
+        vec2 axis = octahedral(u_normalView * brushAxis(normal)) * .5 + .5;
+        bits = quantize(layer.x, 255u) | (quantize(axis.x, 255u) << 8)
+             | (quantize(axis.y, 255u) << 16);
+    }
+    gNormalMaterial.ba = vec2((bits >> 8) & 255u, bits >> 16) / 255.0;
+    // Binary16 spacing doubles at 2048. Use even tags for subsurface so
+    // the low tint bit round-trips just like the existing layers.
+    uint stride = u_finishKind == 8 ? 2u : 1u;
+    gAuthoredSurface.a = float(u_finishKind * 256) + float((bits & 255u) * stride);
+}
+
 void main() {
-    vec4 base = texture(u_baseColor, sampleUv(0)) * u_baseFactor;
+    bool sharedTile = u_matlibFirst != 0;
+    vec4 base = (sharedTile ? vec4(libraryMap(0), 1.0) : texture(u_baseColor, sampleUv(0))) * u_baseFactor;
     if (u_mask != 0 && base.a < u_alphaCutoff) discard;
-    vec3 mr = texture(u_metallicRoughness, sampleUv(1)).rgb;
+    vec3 mr = sharedTile ? libraryMap(2) : texture(u_metallicRoughness, sampleUv(1)).rgb;
     vec3 normal = normalize(worldNormal);
     // Derive tangent orientation from the compiler-selected RAW UVs. Texture
     // offset/rotation/scale only controls sampling, never the surface tangent basis.
     if (u_hasNormal != 0) {
-        vec3 tangentNormal = texture(u_normalMap, sampleUv(2)).xyz * 2.0 - 1.0;
+        vec3 tangentNormal = (sharedTile ? libraryMap(1) : texture(u_normalMap, sampleUv(2)).xyz) * 2.0 - 1.0;
         tangentNormal.xy *= u_normalScale;
         vec3 dp1 = dFdx(worldPosition), dp2 = dFdy(worldPosition);
         vec2 duv1 = dFdx(rawUv), duv2 = dFdy(rawUv);
@@ -63,12 +134,22 @@ void main() {
     if (u_doubleSided != 0 && !gl_FrontFacing) normal = -normal;
     gPosition = viewPosition;
     gNormalMaterial = vec4(octahedral(normalize(u_normalView * normal)) * .5 + .5, 0.0, 0.0);
-    gAlbedoRoughness = vec4(base.rgb, mr.g * u_roughnessFactor);
-    float ao = mix(1.0, texture(u_occlusion, sampleUv(3)).r, u_occlusionStrength);
-    gMetallicAO = vec2(mr.b * u_metallicFactor, ao);
+    vec3 albedo = base.rgb;
+    float roughness = mr.g * u_roughnessFactor;
+    float metallic = mr.b * u_metallicFactor;
+    float ao = mix(1.0, sharedTile ? mr.r : texture(u_occlusion, sampleUv(3)).r, u_occlusionStrength);
+    applyStaticWear(worldPosition, albedo, roughness, metallic, ao);
+    gAlbedoRoughness = vec4(albedo, roughness);
+    gMetallicAO = vec2(metallic, ao);
+    applySurfaceWeather(gAlbedoRoughness, worldPosition,
+                        normalize(worldNormal).y * (u_doubleSided != 0 && !gl_FrontFacing ? -1.0 : 1.0),
+                        ao, u_surfaceResponse, 1.0, false);
     // The first static profile has no temporal history; its caller refuses TAAU.
     gMotionVector = vec2(0.0);
-    gAuthoredSurface = vec4(texture(u_emissive, sampleUv(4)).rgb * u_emissiveFactor, 1.0);
+    gAuthoredSurface = vec4(sharedTile ? vec3(0.0) : texture(u_emissive, sampleUv(4)).rgb * u_emissiveFactor,
+                            1.0 + u_glowResponse);
+    // A finish tag replaces the glow response lane; finish materials keep the authored factor.
+    if (u_finishKind != 0) writeFinish(normal);
 #ifdef LUMIN_DIAG_IDS
     gDiagnosticIds = u_diagnosticIds;
 #endif

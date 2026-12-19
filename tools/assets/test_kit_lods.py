@@ -1,0 +1,266 @@
+"""End-to-end static prop LOD controls, including the pinned parts-library path."""
+
+import argparse
+from collections import Counter
+import copy
+import hashlib
+import json
+from pathlib import Path
+import struct
+import subprocess
+import sys
+import tempfile
+import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import parts_library as parts
+from fixtures.make_fixtures import GlbBuilder, write_glb
+from test_part_admission import surface, texture
+
+PROCESSOR = None
+REGISTRY = parts.ROOT / "data/common/physical_materials.json"
+CAPS = (100, 60, 35, 20)
+ERRORS = (0, 5000, 10000, 20000)
+
+
+def panel(path, n=16):
+    """Three curved patches. Split UVs at x=1 and glass at x=2 (same UV on both sides)."""
+    builder = GlbBuilder()
+    primitives = []
+    for patches in ((0, 1), (2,)):
+        positions, normals, uvs, indices = [], [], [], []
+        for patch in patches:
+            start = len(positions) // 3
+            for j in range(n + 1):
+                for i in range(n + 1):
+                    x, y = i / n, j / n
+                    positions.extend((patch + x, y, (x * (1 - x) + y * (1 - y)) / 8))
+                    normals.extend((0, 0, 1))
+                    uvs.extend(((x + int(patch == 2)) / 2, y))
+                    if i < n and j < n:
+                        a = start + j * (n + 1) + i
+                        b = a + n + 1
+                        indices.extend((a, a + 1, b, b, a + 1, b + 1))
+        count = len(positions) // 3
+        attrs = {"POSITION": builder.accessor("f", positions, "VEC3", 5126, count=count),
+                 "NORMAL": builder.accessor("f", normals, "VEC3", 5126, count=count),
+                 "TEXCOORD_0": builder.accessor("f", uvs, "VEC2", 5126, count=count)}
+        index = builder.accessor("I", indices, "SCALAR", 5125, count=len(indices))
+        primitives.append(dict(attributes=attrs, indices=index, material=len(primitives)))
+    glass = dict(surface("glass"), name="glass_panel", alphaMode="BLEND")
+    glass["pbrMetallicRoughness"]["baseColorFactor"][3] = .5
+    doc = dict(asset={"version": "2.0"}, buffers=[{}], bufferViews=builder.views,
+               accessors=builder.accessors, meshes=[{"primitives": primitives}],
+               nodes=[{"mesh": 0}], scenes=[{"nodes": [0]}], scene=0,
+               materials=[surface("matte_dielectric"), glass])
+    write_glb(path, *texture((doc, bytes(builder.binary)), "baseColorTexture", [(150, 150, 150)]))
+
+
+def mesh(path):
+    data = path.read_bytes()
+    info = parts.mesh_info(data)
+    vertices = list(struct.iter_unpack("<8f", data[28:28 + 32 * info["vertices"]]))
+    faces = list(struct.iter_unpack("<3I", data[28 + 32 * info["vertices"]:]))
+    return vertices, faces
+
+
+def boundaries(vertices, faces):
+    # Compare directed edges using the actual vertex tuples, separately per material.
+    edges = Counter()
+    for face in faces:
+        triangle = [vertices[i] for i in face]
+        glass = all(v[0] >= 2 for v in triangle)
+        if not glass and any(v[0] > 2 for v in triangle):
+            raise AssertionError("triangle crosses material boundary")
+        for i, v in enumerate(triangle):
+            edges[glass, triangle[i - 1], v] += 1
+    return edges - Counter({(m, b, a): n for (m, a, b), n in edges.items()})
+
+
+def identity(path):
+    return {"size": path.stat().st_size, "sha256": parts.file_digest(path)}
+
+
+class KitLods(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        # Plain unittest discovery over tools/assets imports this module without
+        # --processor; the WorldContentKitLodGeneration CTest always passes it.
+        if PROCESSOR is None:
+            raise unittest.SkipTest("needs --processor (run by the WorldContentKitLodGeneration CTest)")
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.source = self.root / "source"
+        self.source.mkdir()
+        self.base = self.source / "panel.glb"
+        panel(self.base)
+
+    def emit(self, *options):
+        return subprocess.run([PROCESSOR, self.base, self.root / "panel.lmesh", "--kit",
+                               "--emit-lods", *options], capture_output=True, text=True)
+
+    def test_missing_levels_and_seams(self):
+        result = self.emit()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue((self.root / "panel.lod3.lmesh").is_file(), "missing LOD3")
+        reference = self.root / "reference.lmesh"
+        subprocess.run([PROCESSOR, self.base, reference, "--kit"], check=True)
+        self.assertEqual((self.root / "panel.lmesh").read_bytes(), reference.read_bytes())
+        vertices, faces = mesh(self.root / "panel.lmesh")
+        self.assertEqual(len(faces), 1536)
+        edges = boundaries(vertices, faces)
+        self.assertEqual(len(edges), 192)
+        for level in (1, 2, 3):
+            coarse, triangles = mesh(self.root / f"panel.lod{level}.lmesh")
+            self.assertGreater(len(triangles), 0)
+            self.assertLessEqual(len(triangles), len(faces) * CAPS[level] // 100)
+            self.assertTrue(set(coarse) <= set(vertices))
+            self.assertEqual(boundaries(coarse, triangles), edges)
+
+    def test_locked_budget_is_not_best_effort(self):
+        panel(self.base, 2)
+        result = self.emit()
+        self.assertNotEqual(result.returncode, 0, "protected edges prevent the requested reduction")
+        self.assertIn("kit.lod.budget", result.stderr)
+        self.assertFalse(list(self.root.glob("*.lmesh")))
+        kit, tree = self.bundle()
+        rejected = self.compile(tree, "locked", kit.world_content_sha256)
+        self.assertNotEqual(rejected.returncode, 0)
+        self.assertIn("kit.lod.budget", rejected.stderr)
+        self.assertFalse((self.root / "locked/kit.lods.json").exists())
+
+    def test_ordinary_lod_export_keeps_two_variants(self):
+        subprocess.run([PROCESSOR, self.base, self.root / "tree.lmesh", "--emit-lods"], check=True)
+        self.assertEqual(sorted(p.name for p in self.root.glob("*.lmesh")),
+                         ["tree.lmesh", "tree.lod1.lmesh", "tree.lod2.lmesh"])
+
+    def test_kit_cannot_decimate_its_reference(self):
+        result = self.emit("--max-tris", "100")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("kit.lod", result.stderr)
+
+    def bundle(self, levels=1):
+        doc = json.loads((parts.ROOT / "test/fixtures/world_content/prop_kit.json").read_bytes())
+        part = doc["parts"][0]
+        del part["prop"]["fracture"]
+        part["id"] = "panel"
+        part["prop"]["material_slots"] = {"part": "steel", "glass_panel": "glass"}
+        part["lods"] = [{"level": 0, "glb": "panel.glb"}]
+        for level in range(1, levels):
+            name = f"custom{level}.glb"
+            panel(self.source / name, (0, 11, 8, 6)[level])
+            part["lods"].append({"level": level, "glb": name})
+        doc["glbs"] = {p.name: parts.file_digest(p) for p in self.source.glob("*.glb")}
+        raw = json.dumps(doc, sort_keys=True, separators=(",", ":")).encode()
+        (self.source / "manifest.json").write_bytes(raw)
+        library = self.root / "library"
+        (library / "manifests").mkdir(parents=True)
+        name = "panels-v1"
+        (library / "manifests" / f"{name}.json").write_bytes(raw)
+        archive = self.root / "panels.zip"
+        parts.pack(self.source, archive)
+        pins = dict(world_content_sha256=hashlib.sha256(raw).hexdigest(),
+                    members={p.name: identity(p) for p in self.source.iterdir()})
+        (library / "pins.json").write_bytes(json.dumps({name: pins}).encode())
+        entry = dict(identity(archive), url=parts.release_url(name))
+        (library / "bundles.json").write_bytes(json.dumps({name: entry}).encode())
+        kit = parts.catalog(library)[name]
+        tree = parts.fetch(kit, self.root / "installed", self.root / "cache", offline=True, archive=archive)
+        return kit, tree
+
+    def compile(self, source, name, pin):
+        return subprocess.run([PROCESSOR, source, self.root / name, "--kit-manifest", pin, REGISTRY],
+                              capture_output=True, text=True)
+
+    def test_byte_replay_and_measured_budget(self):
+        kit, tree = self.bundle()
+        pin = kit.world_content_sha256
+        outputs = []
+        for name in ("one", "two"):
+            result = self.compile(tree, name, pin)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            outputs.append({p.name: p.read_bytes() for p in (self.root / name).iterdir()})
+        self.assertEqual(outputs[0], outputs[1])
+        source = json.loads((tree / "manifest.json").read_bytes())
+        directory = self.root / "one"
+        doc = parts.kit_lods.readback(directory, source, pin)
+        rows = doc["parts"]["panel"]
+        for row in rows[1:]:
+            self.assertEqual([d["material"] for d in row["draws"]], [0, 1])
+            vertices, faces = mesh(directory / row["mesh"])
+            split = row["draws"][0]["index_end"] // 3
+            self.assertTrue(all(vertices[i][0] <= 2 for tri in faces[:split] for i in tri))
+            self.assertTrue(all(vertices[i][0] >= 2 for tri in faces[split:] for i in tri))
+        for change, reason in (({"error_ppm": 5001}, "budget"),
+                               ({"generator_version": 2}, "version"),
+                               ({"generated": False}, "provenance"),
+                               ({"draws": []}, "material draws"),
+                               ({"triangles": 1}, "readback")):
+            bad = copy.deepcopy(doc)
+            bad["parts"]["panel"][1].update(change)
+            (directory / "kit.lods.json").write_bytes(json.dumps(bad).encode())
+            with self.assertRaisesRegex(ValueError, reason):
+                parts.kit_lods.readback(directory, source, pin)
+
+    def test_pins_and_missing_authored_member(self):
+        kit, tree = self.bundle(2)
+        wrong = self.compile(tree, "wrong", "0" * 64)
+        self.assertNotEqual(wrong.returncode, 0)
+        self.assertIn("asset kit digest mismatch", wrong.stderr)
+        (tree / "custom1.glb").unlink()
+        missing = self.compile(tree, "missing", kit.world_content_sha256)
+        self.assertNotEqual(missing.returncode, 0)
+        self.assertIn("inventory mismatch", missing.stderr)
+        self.assertFalse((self.root / "missing/kit.lods.json").exists())
+
+    def test_admission_and_vector(self):
+        kit, tree = self.bundle()
+        first = parts.admit(kit, tree, None, PROCESSOR)
+        second = parts.admit(kit, tree, None, PROCESSOR)
+        self.assertEqual(first, second)
+        rows = first["parts"]["panel"]
+        self.assertEqual([r["level"] for r in rows], [0, 1, 2, 3])
+        self.assertFalse(rows[0]["generated"])
+        for level, row in enumerate(rows[1:], 1):
+            self.assertTrue(row["generated"])
+            self.assertEqual(row["generator_version"], 1)
+            self.assertEqual(row["material_glb"], "panel.glb")
+            self.assertGreater(row["error_ppm"], 0)
+            self.assertLessEqual(row["error_ppm"], ERRORS[level])
+            self.assertLessEqual(row["triangles"], rows[0]["triangles"] * CAPS[level] // 100)
+        # Reviewed v1 byte vector for the three-patch panel. A new simplifier,
+        # ordering or floating-point contract requires an explicit version review.
+        self.assertEqual([(r["triangles"], r["error_ppm"]) for r in rows[1:]],
+                         [(920, 691), (536, 935), (306, 2389)])
+        self.assertEqual([r["sha256"] for r in rows[1:]], [
+            "84a3eaa3191485c3abc8f7e90575b3196a4a195f9093a2038275b40b256d81ea",
+            "b5b59a78677a8bbb206eab0a1d4b4264d1e685885ff3dba5e2a926427fa2383b",
+            "2c26baedb4ffee8a0f4c4518eadb0df4be0bf788ad0045f67a16e4620feaf2b9"])
+        self.assertEqual({p.name for p in tree.iterdir()}, set(kit.members))
+
+    def test_authored_wins(self):
+        kit, tree = self.bundle(2)
+        rows = parts.admit(kit, tree, None, PROCESSOR)["parts"]["panel"]
+        self.assertEqual([r["generated"] for r in rows], [False, False, True, True])
+        output = self.root / "expected.lmesh"
+        subprocess.run([PROCESSOR, tree / "custom1.glb", output, "--kit"], check=True)
+        self.assertEqual(rows[1]["sha256"], parts.file_digest(output))
+        self.assertEqual(rows[1]["material_glb"], "custom1.glb")
+        self.assertNotIn("generator_version", rows[1])
+        self.assertEqual(rows[2]["material_glb"], "panel.glb")
+
+    def test_fully_authored(self):
+        kit, tree = self.bundle(4)
+        rows = parts.admit(kit, tree, None, PROCESSOR)["parts"]["panel"]
+        self.assertEqual([r["generated"] for r in rows], [False] * 4)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--processor", type=Path, required=True)
+    args, rest = parser.parse_known_args()
+    PROCESSOR = args.processor
+    unittest.main(argv=[sys.argv[0], *rest])

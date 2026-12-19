@@ -1,5 +1,7 @@
 #pragma once
 
+#include "containers/ContainerTypes.h"
+
 #include <cstdint>
 #include <filesystem>
 #include <map>
@@ -27,6 +29,9 @@ struct ItemRender {
 struct ItemDefinition {
     std::string id;
     std::uint32_t type = 0;
+    std::string container_id; // Derived stack key. The saved type still hashes id.
+    std::uint32_t mass_g = 0;
+    std::uint32_t volume_ml = 0;
     std::uint32_t despawn_after = 0;
     std::uint32_t payload = 0;
     std::optional<ItemRender> render;
@@ -53,7 +58,7 @@ public:
     // directory. Every manifest must match the size and SHA-256 recorded for the kit's
     // `manifest.json` member. Transactional: failure leaves out unchanged.
     static bool
-    LoadLibrary(const std::filesystem::path& library, PinnedKitParts& out, std::string& error);
+    LoadPartsLibrary(const std::filesystem::path& library, PinnedKitParts& out, std::string& error);
     // The manifest pin of a kit key, or null when the kit is not pinned.
     [[nodiscard]] const std::string* Pin(std::string_view key) const;
     [[nodiscard]] bool Contains(std::string_view key, std::string_view part) const;
@@ -83,10 +88,14 @@ public:
     // without pins has none, so it refuses every render reference.
     [[nodiscard]] bool ValidateGameAdmission(const PinnedKitParts& pinned,
                                              std::string& error) const;
+    [[nodiscard]] const Luminumbra::Containers::ItemTraitsTable& ContainerTraits() const {
+        return m_containerTraits;
+    }
     [[nodiscard]] bool ValidateGameAdmission(std::string& error) const;
 
 private:
     std::map<std::string, ItemDefinition, std::less<>> m_items;
     std::map<std::uint32_t, std::string> m_types;
+    Luminumbra::Containers::ItemTraitsTable m_containerTraits;
 };
 } // namespace luminumbra::game

@@ -5,6 +5,7 @@
 #include "../components/CreatureComponents.h"
 #include "../components/CropLifecycleComponents.h"
 #include "../components/ForagingComponents.h"
+#include "../containers/ContainerPersistence.h"
 #include "../core/ModuleRegistry.h"
 #include "../core/PhaseScheduler.h"
 #include "../core/SystemConfig.h"
@@ -633,6 +634,7 @@ struct GameSession::LoadedWorldState {
     bool requires_index = false;
     Ecs::EntityRegistrySnapshot plants;
     luminumbra::ai::CreatureSnapshot creatures;
+    Containers::ContainerSnapshot containers;
     std::shared_ptr<Persistence::OwnerContinuation> continuation;
     bool FinishBodyAdmission(const WorldPreparationOptions& options,
                              bool resetting_clock,
@@ -2093,7 +2095,8 @@ GameSession::WorldPreparationOptions GameSession::CaptureWorldPreparationOptions
             .owner_preset_identity = m_presetContentHash.substr(0, 16),
             .owner_roster_count = m_ownerRosterCount,
             .owner_moving_anchor = m_ownerMovingAnchor,
-            .owner_water_smoke = m_ownerWaterSmoke};
+            .owner_water_smoke = m_ownerWaterSmoke,
+            .container_tables = m_containerTables};
 }
 
 std::vector<IVec3> GameSession::TakeInitialChunkLoadList() {
@@ -6358,6 +6361,7 @@ GameSession::CaptureAuthorityHashes(const std::string& entity_snapshot_json,
             runtime.ecology =
                 authority.FoldEcology(luminumbra::ai::ComputeEcologySubHash(m_registry));
             runtime.plant = ComputePlantSubHash();
+            runtime.containers = Containers::CanonicalContainerState(m_registry);
         }
         return Persistence::CaptureAuthorityHashes(
             state, cursor, projection, entity_snapshot_json, runtime, parts, requested, work);
@@ -7106,12 +7110,14 @@ struct SavePayloadRemovals {
     bool energy;
     bool ground_objects;
     bool creatures;
+    bool containers;
 };
 
 bool AdmitSavePayloadRemovals(const fs::path& directory, const SavePayloadRemovals& removals) {
-    // Four optional payloads; no world or directory traversal is added here.
-    const std::array<std::pair<bool, fs::path>, 4> members{{
+    // Five optional payloads; no world or directory traversal is added here.
+    const std::array<std::pair<bool, fs::path>, 5> members{{
         {removals.creatures, directory / luminumbra::ai::kCreaturePath},
+        {removals.containers, directory / Containers::kContainerStatePath},
         {removals.field_pages, Persistence::WorldSaveService::field_pages_path(directory)},
         {removals.energy, directory / "aether_state.efs"},
         {removals.ground_objects, Persistence::WorldSaveService::ground_objects_path(directory)},
@@ -7212,6 +7218,32 @@ bool PublishCreatureMember(const fs::path& save_dir,
         save_dir, luminumbra::ai::kCreaturePath, bytes, errors);
 }
 
+// Guards the container member in the active save transaction when this save changes it. A save
+// outside any transaction (legacy single-region worlds) writes through its own scope instead.
+bool ProtectContainerMember(const fs::path& save_dir,
+                            bool remove,
+                            const std::string& bytes,
+                            std::vector<std::string>* errors) {
+    if (!remove && bytes.empty())
+        return true;
+    auto* transaction = Persistence::SaveTransaction::active_for(save_dir);
+    return !transaction || transaction->protect({Containers::kContainerStatePath}, errors);
+}
+
+// Removes or rewrites the container member; a save does at most one of the two.
+bool PublishContainerMember(const fs::path& save_dir,
+                            bool remove,
+                            const std::string& bytes,
+                            std::vector<std::string>* errors) {
+    if (remove)
+        return Persistence::WorldSaveService::remove_member(
+            save_dir, Containers::kContainerStatePath, errors);
+    if (bytes.empty())
+        return true;
+    return Persistence::WorldSaveService::write_member_bytes(
+        save_dir, Containers::kContainerStatePath, bytes, errors);
+}
+
 // Captures the simulation-pending member for a save. Sets exactly one of the outputs when the
 // member must be written or removed. Returns false when capture refuses.
 bool CapturePendingMember(const fs::path& save_dir,
@@ -7301,6 +7333,50 @@ bool GameSession::PrepareCreatureSave(const std::filesystem::path& save_dir,
         }
     } catch (const std::exception& error) {
         LUMINUMBRA_CORE_ERROR("Creature save refused: {}", error.what());
+        return false;
+    }
+    return true;
+}
+
+bool GameSession::PrepareContainerSave(const std::filesystem::path& save_dir,
+                                       const Ecs::EntityRegistrySnapshot& plants,
+                                       std::string& bytes,
+                                       bool& remove) {
+    try {
+        const auto snapshot = Containers::BuildContainerSnapshot(m_registry);
+        bytes = Containers::SerializeContainerSnapshot(snapshot);
+        if (bytes.empty()) {
+            // Zero containers write nothing; a stale member must not resurrect old state.
+            remove =
+                !Persistence::SavedInputFile(save_dir / Containers::kContainerStatePath).missing();
+            return true;
+        }
+        if (m_containerTables) {
+            Containers::ContainerSnapshot checked;
+            std::string error;
+            if (!Containers::LoadContainerSnapshot(bytes,
+                                                   m_containerTables->definitions,
+                                                   m_containerTables->items,
+                                                   checked,
+                                                   error)) {
+                LUMINUMBRA_CORE_ERROR("Container save refused: {}", error);
+                return false;
+            }
+        }
+        if (m_activeRegionsEnabled) {
+            // The save must not publish identities its own load would refuse.
+            const auto creatures = m_creatureOwners.empty()
+                                       ? luminumbra::ai::CreatureSnapshot{}
+                                       : luminumbra::ai::BuildCreatureSnapshot(m_registry);
+            const std::string refusal = Persistence::ValidateContainerIdentities(
+                snapshot, m_activeRegionLedger, m_groundObjects, plants, creatures);
+            if (!refusal.empty()) {
+                LUMINUMBRA_CORE_ERROR("Container save refused: {}", refusal);
+                return false;
+            }
+        }
+    } catch (const std::exception& error) {
+        LUMINUMBRA_CORE_ERROR("Container save refused: {}", error.what());
         return false;
     }
     return true;
@@ -7470,6 +7546,10 @@ bool GameSession::SaveWorldStateToImpl(const std::filesystem::path& save_dir,
         bool remove_creatures = false;
         if (!PrepareCreatureSave(save_dir, plant_snapshot, creature_bytes, remove_creatures))
             return false;
+        std::string container_bytes;
+        bool remove_containers = false;
+        if (!PrepareContainerSave(save_dir, plant_snapshot, container_bytes, remove_containers))
+            return false;
 
         const auto acknowledge =
             Persistence::WorldSaveService::chunk_save_acknowledgement(state.snapshot_chunks());
@@ -7582,6 +7662,7 @@ bool GameSession::SaveWorldStateToImpl(const std::filesystem::path& save_dir,
             .ground_objects = m_activeRegionsEnabled && write_metadata && !m_transientWorld &&
                               m_groundObjects.empty() && m_simulationEventBus.next_sequence() == 0,
             .creatures = remove_creatures,
+            .containers = remove_containers,
         };
         if (!AdmitSavePayloadRemovals(save_dir, removals)) {
             return false;
@@ -7611,6 +7692,8 @@ bool GameSession::SaveWorldStateToImpl(const std::filesystem::path& save_dir,
         }
         if (!ProtectCreatureMember(save_dir, remove_creatures, creature_bytes, &errors))
             return false;
+        if (!ProtectContainerMember(save_dir, remove_containers, container_bytes, &errors))
+            return false;
         if (!PublishPendingMember(save_dir, remove_pending, pending_bytes, &errors))
             return false;
         bool ok = true;
@@ -7630,6 +7713,8 @@ bool GameSession::SaveWorldStateToImpl(const std::filesystem::path& save_dir,
             ok = prepared_plants.publish(save_dir, &errors);
         if (ok)
             ok = PublishCreatureMember(save_dir, remove_creatures, creature_bytes, &errors);
+        if (ok)
+            ok = PublishContainerMember(save_dir, remove_containers, container_bytes, &errors);
         if (ok && write_fields)
             ok = prepared_fields.publish(save_dir, &errors);
         if (ok && prepared_energy.state.has_value()) {
@@ -7923,6 +8008,84 @@ bool CompatibleControllerGroup(const GameSession::WorldPreparationOptions& optio
         return !descriptor.biped;
     return descriptor.biped && options.body_plan->avatars.size() == saved.avatars.size();
 }
+
+// Decodes the saved owner continuation from world metadata, if present, and checks that it
+// matches the requested load options. A continuation refusal never invalidates live state.
+bool AdmitSavedOwnerContinuation(const GameSession::WorldPreparationOptions& options,
+                                 const nlohmann::json& metadata,
+                                 bool weather_scheduled,
+                                 std::shared_ptr<Persistence::OwnerContinuation>& continuation,
+                                 bool& input_refused,
+                                 std::string& error) {
+    if (!metadata.contains("owner_continuation"))
+        return true;
+    continuation = std::make_shared<Persistence::OwnerContinuation>();
+    input_refused = true; // Continuation refusals never invalidate live state.
+    const auto& value = metadata.at("owner_continuation");
+    if (!options.owner_continuation || !value.is_string() ||
+        !Persistence::DecodeOwnerContinuation(value.get_ref<const std::string&>(), *continuation)) {
+        error = "Saved-input admission refused: unsupported or invalid owner continuation.";
+        return false;
+    }
+    if (continuation->version == 1) {
+        error = "Saved-input admission refused: legacy owner continuation v1 lacks exact "
+                "ambient and resident state.";
+        return false;
+    }
+    if (!CompatibleControllerGroup(options, *continuation)) {
+        error = "Saved-input admission refused: incompatible exact controller.";
+        return false;
+    }
+    if (continuation->ambient.has_value() != (!options.active_regions && !weather_scheduled) ||
+        continuation->world_seed != options.owner_world_seed ||
+        continuation->preset_identity != options.owner_preset_identity ||
+        (options.owner_roster_count &&
+         continuation->avatars.size() != *options.owner_roster_count) ||
+        continuation->moving_anchor != options.owner_moving_anchor ||
+        continuation->water_smoke != options.owner_water_smoke) {
+        error = "Saved-input admission refused: unsupported, invalid or conflicting owner "
+                "continuation.";
+        return false;
+    }
+    return true;
+}
+
+// Reads world_info.json for owner admission: the terrain mesher revision, the body spawn for
+// body loads and the saved owner continuation. Refusals set `input_refused` where the
+// caller must keep the live session intact.
+bool ReadSavedOwnerMetadata(const fs::path& save_dir,
+                            const GameSession::WorldPreparationOptions& options,
+                            bool resetting_clock,
+                            const std::stop_token& stop,
+                            bool weather_scheduled,
+                            std::uint32_t& terrain_mesher_revision,
+                            std::shared_ptr<Persistence::OwnerContinuation>& continuation,
+                            bool& input_refused,
+                            Vec3& spawn,
+                            std::string& error) {
+    nlohmann::json metadata;
+    bool missing = false;
+    if (!Persistence::ReadSavedJson(save_dir / "world_info.json",
+                                    Persistence::SavedInputLimits::kMetadataBytes,
+                                    metadata,
+                                    missing,
+                                    true,
+                                    nullptr,
+                                    stop)) {
+        input_refused = true;
+        error = "Saved-input admission refused: unreadable owner metadata.";
+        return false;
+    }
+    if (!missing)
+        terrain_mesher_revision = ReadTerrainMesherRevision(metadata);
+    if (options.body_plan) {
+        input_refused = true;
+        if (!ReadBodySpawn(options, metadata, missing, resetting_clock, spawn, error))
+            return false;
+    }
+    return missing || AdmitSavedOwnerContinuation(
+                          options, metadata, weather_scheduled, continuation, input_refused, error);
+}
 } // namespace
 
 bool GameSession::LoadedWorldState::FinishBodyAdmission(const WorldPreparationOptions& options,
@@ -8034,61 +8197,17 @@ bool GameSession::ReadPreparedWorldState(
         return false;
     }
     Vec3 spawn{};
-    {
-        nlohmann::json metadata;
-        bool missing = false;
-        if (!Persistence::ReadSavedJson(save_dir / "world_info.json",
-                                        Persistence::SavedInputLimits::kMetadataBytes,
-                                        metadata,
-                                        missing,
-                                        true,
-                                        nullptr,
-                                        stop)) {
-            state.input_refused = true;
-            error = "Saved-input admission refused: unreadable owner metadata.";
-            return false;
-        }
-        if (!missing)
-            state.terrain_mesher_revision = ReadTerrainMesherRevision(metadata);
-        if (options.body_plan) {
-            state.input_refused = true;
-            if (!ReadBodySpawn(options, metadata, missing, resetting_clock, spawn, error))
-                return false;
-        }
-        if (!missing && metadata.contains("owner_continuation")) {
-            state.continuation = std::make_shared<Persistence::OwnerContinuation>();
-            state.input_refused = true; // Continuation refusals never invalidate live state.
-            const auto& value = metadata.at("owner_continuation");
-            if (!options.owner_continuation || !value.is_string() ||
-                !Persistence::DecodeOwnerContinuation(value.get_ref<const std::string&>(),
-                                                      *state.continuation)) {
-                error = "Saved-input admission refused: unsupported or invalid owner continuation.";
-                return false;
-            }
-            if (state.continuation->version == 1) {
-                error = "Saved-input admission refused: legacy owner continuation v1 lacks exact "
-                        "ambient and resident state.";
-                return false;
-            }
-            if (!CompatibleControllerGroup(options, *state.continuation)) {
-                error = "Saved-input admission refused: incompatible exact controller.";
-                return false;
-            }
-            if (state.continuation->ambient.has_value() !=
-                    (!options.active_regions && !state.weather_schedule) ||
-                state.continuation->world_seed != options.owner_world_seed ||
-                state.continuation->preset_identity != options.owner_preset_identity ||
-                (options.owner_roster_count &&
-                 state.continuation->avatars.size() != *options.owner_roster_count) ||
-                state.continuation->moving_anchor != options.owner_moving_anchor ||
-                state.continuation->water_smoke != options.owner_water_smoke) {
-                state.input_refused = true;
-                error = "Saved-input admission refused: unsupported, invalid or conflicting owner "
-                        "continuation.";
-                return false;
-            }
-        }
-    }
+    if (!ReadSavedOwnerMetadata(save_dir,
+                                options,
+                                resetting_clock,
+                                stop,
+                                state.weather_schedule != nullptr,
+                                state.terrain_mesher_revision,
+                                state.continuation,
+                                state.input_refused,
+                                spawn,
+                                error))
+        return false;
     // Continuations retain exactly the quiesced resident set, including empty.
     // Ordinary regional loads retain the bounded 25-by-25 spawn footprint.
     std::unordered_set<ChunkID> wanted;
@@ -8124,6 +8243,7 @@ bool GameSession::ReadPreparedWorldState(
             error.find("far overlay") != std::string::npos ||
             error.starts_with("inconsistent snapshot: aether_state.efs") ||
             error.find("Corrupt creature authority:") == 0 ||
+            error.find("Corrupt container authority:") == 0 ||
             error.find(luminumbra::ai::kCreaturePath) != std::string::npos ||
             error.find("Corrupt plant authority:") == 0;
         for (const std::string& diagnostic : errors)
@@ -8266,6 +8386,49 @@ bool GameSession::ReadPreparedWorldState(
                     "from explicit override.";
             return false;
         }
+    }
+
+    if (cancelled())
+        return false;
+    if (const Persistence::SavedInputFile input(save_dir / Containers::kContainerStatePath);
+        !input.missing()) {
+        // Present state is admitted whole or refused: a world must not lose containers silently.
+        state.input_refused = true;
+        std::string bytes;
+        std::string detail;
+        if (!options.container_tables) {
+            error = "Saved-input admission refused: container state requires container tables.";
+            return false;
+        }
+        if (!input.read(bytes, Containers::kMaxPersistedBytes, stop)) {
+            if (cancelled())
+                return false;
+            error = "Saved-input admission refused: unreadable container state.";
+            return false;
+        }
+        if (!Containers::ValidateContainerMemberFraming(bytes, detail) ||
+            !Containers::LoadContainerSnapshot(bytes,
+                                               options.container_tables->definitions,
+                                               options.container_tables->items,
+                                               state.containers,
+                                               detail)) {
+            error = "Saved-input admission refused: " + detail;
+            return false;
+        }
+        // A regional session draws container ids from its ledger, so they are admitted against it
+        // even when the save carried no ledger of its own (the save service checked the rest).
+        if (state.ledger) {
+            auto refusal = Persistence::ValidateContainerIdentities(state.containers,
+                                                                    *state.ledger,
+                                                                    state.ground_objects,
+                                                                    state.plants,
+                                                                    state.creatures);
+            if (!refusal.empty()) {
+                error = std::move(refusal);
+                return false;
+            }
+        }
+        state.input_refused = false;
     }
 
     if (options.active_regions && !options.aether_state &&
@@ -8474,7 +8637,9 @@ bool GameSession::AdmitRosterReplacement(LoadedWorldState& saved) {
             if (held.retained && !ids.insert(held.retained->id).second)
                 return refuse();
     for (const auto entity : m_registry.view<const Components::SimulationIdentityComponent>()) {
+        // Live containers are reconciled against the saved container snapshot on adoption.
         if (m_registry.all_of<Components::PlantTag>(entity) ||
+            m_registry.all_of<Containers::ContainerComponent>(entity) ||
             (m_activeRegionsEnabled &&
              m_registry.all_of<Components::CreatureComponent, Components::CreatureRegionComponent>(
                  entity)))
@@ -8609,6 +8774,7 @@ void GameSession::AdoptWorldStateFrom(const fs::path& save_dir, LoadedWorldState
                                                                   : m_windFieldSystem.get());
         }
     }
+    Containers::ReplaceContainerSnapshot(m_registry, saved.containers);
     auto& loaded = saved.chunks;
     std::size_t adopted = 0;
     std::size_t remeshed_for_revision = 0;

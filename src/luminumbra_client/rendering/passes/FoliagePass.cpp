@@ -2,6 +2,7 @@
 #include "../FarWorldReplay.h"
 #include "../FoliageGroundMesh.h"
 #include "../FoliageGroundWork.h"
+#include "../SurfaceWeatherFrame.h"
 #include "luminumbra_common/core/CaptureContentPaths.h"
 #include "luminumbra_common/core/IntegerPrimitives.h"
 #include "rendering/rhi/DebugGroups.h"
@@ -1796,7 +1797,8 @@ FoliagePass::execute(const RenderContext& ctx, const Camera& camera, const Calle
                           .fade_start = m_fade_start_m,
                           .fade_end = m_fade_end_m,
                           .cull_enabled = caller.cull_enabled != 0,
-                          .instance_limit = m_draw_instance_limit};
+                          .instance_limit = m_draw_instance_limit,
+                          .surface_weather = ctx.surface_weather};
     if (m_gpu_active) {
         draw.indirect = Rhi::FoliageIndirect{
             m_blade_ssbo.handle(), m_count_ssbo.handle(), kGrassDrawCommandOffsetBytes};

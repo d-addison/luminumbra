@@ -13,12 +13,13 @@ test operation with no startup, simulation or save dependency.
 
 ## Stored inputs
 
-Each version has a distinct key such as `atlas-v1.0.0`. Its manifest still
-uses `kit_id` of `atlas` to match `data/common/atlas_content.json`.
+Each version has a distinct key such as `atlas-v1.0.0`. Atlas manifests
+use `kit_id` of `atlas` to match `data/common/atlas_content.json`. A standalone
+prop kit has its own ID.
 
 | Path | Reviewed contents |
 | --- | --- |
-| `parts-library/manifests/<key>.json` | Exact LF bytes of the closed `luminumbra.asset_kit.v1` manifest |
+| `parts-library/manifests/<key>.json` | Exact LF bytes of the closed `luminumbra.asset_kit.v1` or `luminumbra.asset_kit.v2` manifest |
 | `parts-library/manifests/<key>.sound.json` | Optional producer bindings with a separate `part_sound` byte size and SHA-256 in `parts-library/pins.json` |
 | `parts-library/bundles.json` | Per-key luminumbra-game release URL ending in `/releases/download/parts-<key>/<key>.zip`, byte size and SHA-256 |
 | `parts-library/pins.json` | Independent `world_content_sha256` and a `members` map of relative names to byte sizes and SHA-256 values |
@@ -30,6 +31,47 @@ The unpublished `atlas-fixture-v1` uses the same URL convention on the
 engine repository; `parts_library.py` refuses any other host for either kind.
 Its local source is generated from `test/fixtures/world_content/` without
 network access.
+
+## Export a static prop once {#parts-static-lods}
+
+1. Keep the Blender LOD0 pass, material extras, split UV islands and atlas
+   bake. Disable the LOD1–3 decimation, unwrap, bake and GLB export passes.
+   Keep only the authored rows and measurements described in the
+   [static prop contract](@ref prop-kit-generated-lods). To retain a custom
+   level, export through that level and list each file in order from LOD0.
+2. Validate each exported GLB and preview the generated meshes. Use an
+   output directory outside the delivery. Run these commands from the
+   engine root with the processor on the path and an existing `build/preview`
+   directory.
+
+   ```sh
+   python3 -B tools/blender/validate_glb.py --profile kit export/parts/cup/lod0.glb
+   asset_processor export/parts/cup/lod0.glb build/preview/cup.lmesh --kit --emit-lods
+   python3 -B tools/assets/asset_kit.py export/manifest.json --glb-dir export \
+     --materials data/common/physical_materials.json
+   ```
+
+   Single-file preview assumes there are no overrides. For mixed or fully
+   authored chains use the manifest command below. Inspect boundaries and
+   the shared atlas at each level. A refusal for a locked mesh requires
+   topology changes or authored levels.
+3. Package and pin the source as usual. For standalone static prop bundles,
+   `world_content_sha256` holds `AssetKitDigest(manifest)`, the SHA-256 of the
+   engine's compact key-sorted v2 document. Props obtain sound from physical
+   materials and have no `part_sound` file. Keep the separate exact file pins.
+   `parts_library.py admit` calls the native `LoadAssetKit` path, checks the
+   compiled hashes, triangle counts, errors and material ranges and prints the
+   compiled manifest. To keep the files, compile the verified snapshot into
+   a fresh directory using the independently reviewed digest.
+
+   ```sh
+   python3 -B tools/assets/parts_library.py admit "$key" --archive "$zip" --offline --processor "$processor"
+   asset_processor "$verified_dir" build/compiled-props --kit-manifest \
+     "$world_content_sha256" data/common/physical_materials.json
+   ```
+
+   Only use a successful build with its `kit.lods.json`. Keep it and all
+   compiled meshes out of the producer ZIP.
 
 ## Part sounds
 
@@ -61,6 +103,13 @@ has two rooted card shapes. These are hand-authored stand-ins. The kit GLBs
 encode distance levels and do not count as producer variations. The selection
 test checks all 18 shapes without changing key shares or candidate density.
 The full-ring test counts submitted triangles and draws on both paths.
+
+`test/fixtures/world_content/terrain_layers.json` records the approved material
+bytes, texture and normal layers, scale and sound IDs for the five surfaces.
+The Atlas tests compare all four roles per biome to the registry and the
+admitted kit, then sample the shipped texture plates through the live and far
+G-buffer paths. They use the existing calibrated plates pending delivery of
+producer material samples. The fixture adds no runtime textures.
 
 ## Living plant variants
 
@@ -98,7 +147,7 @@ A game item links to a kit part through `render.model_id` in
 `atlas-fixture-v1:fern`, using the versioned bundle key and the asset kit part
 grammar. Each half is at most 64 bytes. Parsing refuses any other form.
 Game admission (`ItemCatalogue::ValidateGameAdmission`) then resolves the
-reference against `PinnedKitParts::LoadLibrary`, which reads `pins.json` and
+reference against `PinnedKitParts::LoadPartsLibrary`, which reads `pins.json` and
 the reviewed `manifests/<key>.json`. That manifest must match the size and
 SHA-256 recorded for the kit's `manifest.json` member. Admission refuses a
 key without a recorded pin and a part ID that the pinned manifest lacks. It
@@ -124,7 +173,7 @@ fails unless an explicit `--archive` supplies the ZIP. Each hit is verified.
 Extraction stages under `--root` (default `build/parts-library/`) and publishes
 `<key>/<sha256>/` only after the exact inventory and hashes pass.
 
-CTest runs the bundle controls and admits every kit. It validates each distinct
+CTest runs the bundle controls and admits every kit. For Atlas it validates each distinct
 GLB against the [kit GLB profile](@ref prop-kit-glb-profiles) with
 `tools/blender/validate_glb.py --profile kit`, calls `LoadWorldContentKit` with the
 shipping Atlas table, bindings and reviewed pin, then reads back the mesh and
@@ -135,6 +184,52 @@ mono PCM and the null device at 48 kHz with 480 frames per callback. It
 checks both ears on the first mix, LOD continuity, wetness, biome response,
 overload in both submission orders, complete allocation-free callbacks,
 missing clips and replay hashes with playback disabled.
+
+## Kit turntables {#parts-kit-turntable}
+
+On Linux, `WorldContentKitTurntable` fetches each reviewed bundle and writes
+`test-artifacts/kit-turntables/<key>/` in the build tree. Open `contact.png`
+in the Linux GCC test evidence artifact. Each part has four rows in manifest
+order. The top two show neutral studio light at 15° and 45° elevation. The
+bottom two repeat those views at dawn with the production sky LUT, direct
+sun and sky ambient. Columns start at +Z and orbit toward +X in 45° steps.
+The orthographic frame stays fixed around the transformed LOD0 bounds.
+Backs and edges of single-sided cards can be empty.
+
+For a closer look, open `<part>/dawn-15-090.png` or another full 192 × 192
+frame beside `<part>/part.json`. Compare matching views and renderer versions
+across deliveries. The sidecar records the archive and manifest pins, GLB
+hash and compiled triangle count for each LOD, LOD0 bounds, material names
+and finish classes, light settings, the GL renderer and each PNG digest.
+
+| Measurement | Interpretation |
+| --- | --- |
+| `coverage` | Depth-covered pixels divided by frame area. Each rig needs at least one view with 2% coverage. |
+| `luminance` | Minimum, mean and maximum Rec. 709 weighted RGB after reversing the lighting pass's 2.2 gamma. |
+| `saturation` | Minimum, mean and maximum HSV saturation in the delivered PNG. Both distributions exclude the background and are null for empty views. |
+| Frame `specular_peak` | Brightest pre-grade specular contribution on the visible mesh. It can be zero for an individual angle. |
+| Material `specular_peak` and `specular_off_axis` | The same finish on a flat sample under unit light at normal incidence and 60° off axis. A peak must exceed the off-axis value by 10%, or exceed four times that value for glossy finishes with roughness factor at most 0.5. A matte dielectric peak above 0.18 also fails. |
+
+The gate rejects inverted normals, non-finite inputs or lighting, missing
+maps, magenta fallback pixels and surfaces at the shader's black floor.
+The static compiler and renderer support opaque and cutout materials.
+A BLEND material fails explicitly until static mesh glass can use OIT.
+Material-free fixture geometry gets a neutral matte finish. Repeated GLB
+hashes reuse one capture within a kit.
+
+To reproduce one kit on Linux with Mesa llvmpipe and Xvfb, run
+
+```sh
+cmake --build --preset release --target kit_turntable --parallel 2
+python3 -I -B tools/assets/kit_turntable.py atlas-fixture-v1 \
+  --renderer build/release/bin/kit_turntable --processor build/release/bin/asset_processor \
+  --output build/release/test-artifacts/kit-turntables
+ctest --preset release -R '^WorldContentKitTurntable' --no-tests=error --output-on-failure
+```
+
+Omit the bundle key for every pin. `WorldContentKitTurntableControls` runs
+the renderer twice on the same textured v2 prop and compares every PNG,
+the contact sheet and the sidecar byte for byte.
 
 ## Canopy qualification {#parts-canopy}
 
@@ -183,6 +278,56 @@ renders 16,000 trees from ground, aerial and oblique poses at 256 × 256.
 It compares fragment shader invocations with the existing selector on the
 same assets where pipeline statistics are available. Repeat qualification
 with production inputs before enabling a replacement.
+
+## Meshopt release candidates {#parts-meshopt}
+
+Build `asset_processor` and use an admitted source key. The fixture is
+generated locally on a cold cache. A different reviewed catalog can be
+selected with `--library` and a pinned local ZIP with `--archive`.
+
+```sh
+python3 -I -B tools/assets/meshopt_bundle.py atlas-fixture-v1 build/candidate.zip \
+  --processor build/release/bin/asset_processor
+```
+
+The tool verifies the source ZIP, every member and the committed manifest.
+It encodes each distinct part once, updates the manifest's GLB digests,
+validates and compiles the candidate parts and checks the resulting ZIP
+against the reported member sizes and SHA-256 values. The JSON report also
+gives the before and after byte counts and SHA-256 of the new ZIP. Keep
+the original delivery. The tool creates a new file and never writes to the
+catalog. Use a new key and review the new member, ZIP and world pins as
+described below. Preserve any independent sound pin.
+
+The [geometry contract](@ref prop-kit-meshopt) specifies attribute error
+limits. The release encoder uses meshoptimizer 0.22, ordered accessors,
+compact sorted JSON, fixed ZIP metadata and DEFLATE. The ordinary `pack`
+command keeps the original stored ZIP format. Both formats pin the exact
+stored ZIP and each complete member, including stream bytes, padding and
+extras. On fetch, supply `--processor` or set `LUMINUMBRA_ASSET_PROCESSOR`
+for compressed parts. Only the original pinned bytes enter the cache.
+Decoding is temporary, including on a cache hit.
+
+The reviewed catalog currently contains one synthetic kit. Its three
+triangles illustrate the cost of the extension metadata. All counts below
+are bytes, including the complete ZIP headers in the last column.
+
+| `atlas-fixture-v1` | `far.glb` | `near.glb` | `manifest.json` | ZIP |
+| --- | ---: | ---: | ---: | ---: |
+| Reviewed original | 896 | 932 | 2,141 | 4,275 |
+| Original geometry, compact manifest and DEFLATE | 896 | 932 | 1,852 | 1,448 |
+| Quantized meshopt candidate, compact manifest and DEFLATE | 1,832 | 1,840 | 1,852 | 1,861 |
+
+Packaging accounts for the saving on these two tiny parts. The
+`WorldContentKitMeshopt` test separately checks that a 1,024-vertex grid
+shrinks before ZIP compression and pins the entire fixture candidate ZIP
+to SHA-256 `4c453d31b9f2e5985cdab5a4a94fc87df0e34e7fb9b32e13393ea833591149a6`.
+
+For a prop-only v2 delivery, `world_content_sha256` holds the reviewed
+`AssetKitDigest` of the canonical manifest. The checker uses `LoadAssetKit`
+with the shipped physical material registry. A kit with biome bindings
+continues to use the full Atlas projection. Use distinct GLBs for morph
+and ordinary parts, even when two parts share a mesh.
 
 ## Publish a production version
 
@@ -237,3 +382,111 @@ with production inputs before enabling a replacement.
 
 Retain earlier releases and their matching metadata for rollback. Never
 overwrite a published asset or refresh pins automatically.
+
+## Shared library handoff and release {#parts-matlib}
+
+The [material and trim contract](@ref prop-kit-matlib) defines the exported
+bytes, UVs and [catalogue targets](@ref prop-kit-matlib-catalogue). A library
+is a separate release dependency. Keep every kit ZIP, its GLB pins and its
+world content digest intact. No game library is pinned yet.
+
+### Blender producer handoff
+
+1. Deliver a directory containing only `matlib.json` and the named raw maps.
+   Export RGB base colour in sRGB and normal, ORM and optional R height as
+   non-colour data. Pack roughness into green, metallic into blue and AO into
+   red. Check opposing tile edges at the authored repeat distance. For trims,
+   review the full strip layout and a rail crossing the U seam. Supply sample
+   measurements, intended physical and acoustic joins, MIT licence review,
+   input attribution and exporter receipts outside the directory.
+2. Once the manifest digest is reviewed, assign the reference and explicit
+   class on **each** glTF material. Use the same material name as the prop's
+   physical slot, or its default physical ID when no slot overrides it. Strip
+   Blender's embedded images, PBR factors and unused material blocks. Export
+   separate GLBs for legacy materials. Check all LODs and put the final GLB
+   hashes in the kit manifest. Re-export any kit moving to another library pin.
+3. Run the following checks with the reviewed digest in `pin` and
+   `lib=build/producer-matlib`. Use the physical registry from the target
+   engine, never a replacement supplied by the library. The GLB validator
+   needs the sibling `tools/assets` and `tools/blender` modules for this profile.
+
+   ```sh
+   registry=data/common/physical_materials.json
+   python3 -B tools/assets/matlib.py "$lib" "$pin" "$registry"
+   python3 -B tools/blender/validate_glb.py --profile kit build/producer/part.glb \
+     --matlib "$lib" "$pin" "$registry"
+   python3 -B tools/assets/asset_kit.py build/producer/manifest.json \
+     --glb-dir build/producer --materials "$registry" --matlib "$lib" "$pin"
+   build/release/bin/asset_processor build/producer/part.glb build/part.lmesh \
+     --kit --matlib "$lib" "$pin" "$registry"
+   ```
+
+   For the Atlas qualification command also append
+   `--matlib "$lib" "$pin" "$registry"` to `parts_library.py admit`.
+   Legacy parts retain the existing finish checks. For multi-material
+   reduction, compile each primitive separately with `--primitive` before
+   setting a triangle budget that would merge material ranges.
+
+### Publish and acquire
+
+1. Use a fresh numeric version, for example `version=1.0.0`, and set
+   `key=matlib-v$version`. Stage the exact checked directory and run
+   `python3 -B tools/assets/matlib.py "$lib" "$pin" "$registry" --pack "build/$key.tar.gz"`.
+   The tool uses sorted, regular USTAR members and a fixed gzip header.
+   Inspect the printed measurements against the independent review. Record
+   the approved entry under `packs` in `config/game-asset-packs.json` using
+   the versioned key. Keep `kind` equal to `luminumbra.matlib.v1`. Verify
+   the archive and expanded sizes, URL, version, install directory and all
+   member sizes and SHA-256 values including the manifest. Both sizes must
+   fit 512 MiB. Never derive the expected pin from an incoming GLB.
+2. Test the candidate with a clean cache before publishing. The reviewed
+   `files` entry for `matlib.json` supplies the pin used throughout.
+
+   ```sh
+   check=$(mktemp -d build/matlib-check.XXXXXX)
+   python3 -B tools/assets/acquire.py --pack "$key" --offline --archive "build/$key.tar.gz" \
+     --root "$check" --cache "$check/cache"
+   python3 -B tools/assets/matlib.py "$check/game-assets/matlib/$version" "$pin" "$registry"
+   ```
+
+3. The game release owner publishes the tested archive as the asset
+   `matlib-v<version>.tar.gz` on the matching `matlib-v<version>` tag of
+   luminumbra-game. Use the approved revision, attribution and release
+   procedure above. Reacquire by key into a second empty cache, repeat
+   qualification and land the reviewed pins together. Retain older
+   generations for rollback. Keep production bytes out of the engine tree.
+
+### Runtime and deterministic qualification
+
+Distribute the compiled `.lmesh` and its `.lmesh.matlib.json` together.
+The companion records the library digest, mesh digest and ordered index
+counts with a material and optional strip per range. Use a fresh output
+directory and publish only a successful conversion. Load one
+`Rendering::MaterialLibrary` per pinned generation with `Load(directory,
+manifest_sha256, physical_registry)`. Call `LoadPart(mesh, instance)` to
+obtain identity-placed static draws and retain those draws for reuse.
+Apply placement, bounds and inverse transpose as for any static snapshot.
+`Resolve(id, strip)` exposes the shared material, finish and physical ID.
+No file access takes place during draw submission. The first use uploads
+one linear array and subsequent snapshots reuse it while resident. A
+generation switch can require another binding. Base colour is decoded to
+linear RGBA8 like the other roles, which costs some precision in dark tones;
+issue #2764 tracks a separate sRGB base-colour array. The existing placement
+system remains responsible for submitting the snapshot, and kit placement
+does not route parts through the library yet; issue #2763 tracks that.
+
+To reproduce offline with synthetic content, use a clean working directory
+under `build` and the fixture-only pin in the `fixtures` section.
+
+```sh
+python3 -I -B tools/assets/make_matlib_seed.py build/seed-source --archive build/seed.tar.gz
+python3 -I -B tools/assets/acquire.py --pack matlib-seed --offline --archive build/seed.tar.gz
+python3 -I -B tools/assets/test_matlib.py --processor build/release/bin/asset_processor
+```
+
+With testing and `LUMINUMBRA_ENABLE_STATIC_PREVIEW` enabled on Linux, build
+`matlib_render_test` and run `MaterialLibrarySoftwareGL` under CTest.
+The test compiles a generated GLB, counts the driver's array uploads and
+bindings for 16 parts and reads mean linear colour and roughness from the
+production G-buffer under llvmpipe. Repeat the producer and appearance
+checks on real art before promotion.

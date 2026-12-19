@@ -16,20 +16,6 @@
       "count": 1
     },
     {
-      "tu": "src/luminumbra_client/rendering/FarWorldReplayGl.cpp",
-      "compiler": "clang",
-      "file": "src/luminumbra_client/rendering/FarWorldReplayGl.cpp",
-      "option": "sign-conversion",
-      "count": 11
-    },
-    {
-      "tu": "src/luminumbra_client/rendering/FarWorldReplayGl.cpp",
-      "compiler": "gcc",
-      "file": "src/luminumbra_client/rendering/FarWorldReplayGl.cpp",
-      "option": "sign-conversion",
-      "count": 67
-    },
-    {
       "tu": "src/luminumbra_client/rendering/PixelIo.cpp",
       "compiler": "clang",
       "file": "src/luminumbra_client/rendering/PixelIo.cpp",

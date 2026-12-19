@@ -34,7 +34,7 @@ struct ImpostorBakeResult {
 //   <outBasePath>            -> the atlas as a binary PPM (RGB; tree on a keyed background)
 //   <outBasePath>.json       -> { atlas_size, grid, mean_coverage, min_coverage, per-tile coverage
 //   }
-// rootDir contains the acquired game-assets/tree-small-02/1.0.0 pack. The pipeline
+// rootDir contains the acquired pinned game-assets/tree-small-02/<version> pack. The pipeline
 // supplies each part's albedo, normal and surface maps and authored opacity cutoff.
 // The companion _normal PPM exposes packed normal-RG / roughness-B channels.
 // Requires a current GL context.

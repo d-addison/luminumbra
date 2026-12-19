@@ -18,6 +18,7 @@
 #include "GBuffer.h"           // GBuffer (extracted)
 #include "GraphicsRuntimeConfig.h"
 #include "ImpostorCoverage.h"
+#include "Landmarks.h"
 #include "Mesh.h"
 #include "NearTerrainRefinement.h"
 #include "RenderContext.h"    // pass contract (make_ssao_context returns by value)
@@ -30,6 +31,7 @@
 #include "ShadowMap.h"              // ShadowMap (extracted)
 #include "SkyAtmosphereLut.h"       //  Hillaire 2020 scattering LUTs
 #include "StaticModelTex.h"         // StaticModelTex hoisted to namespace scope
+#include "SurfaceWeatherFrame.h"
 #include "TerrainStreamRing.h"
 #include "TerrainSubmit.h"       // SubmitTerrainChunksFn + TerrainSubmitStats
 #include "TransientTargetPool.h" // transient render-target plan + diagnostic
@@ -69,6 +71,11 @@ namespace Luminumbra::Systems {
 class SHIELD_WorldSystem;
 struct TerrainGenParams;
 } // namespace Luminumbra::Systems
+namespace Luminumbra::Materials {
+class DecalManifest;
+enum class DecalQuality : std::uint8_t;
+} // namespace Luminumbra::Materials
+
 namespace Luminumbra::Rendering {
 struct Canopy;
 struct CanopySource;
@@ -90,6 +97,8 @@ struct GpuPassTimer;
 class PlantProcgenPass;
 class FarLodSystem;
 class GroundDecalPass;
+class DecalBoxPass;
+struct DecalWorldInstance;
 class DebugViewPass;
 class PostPass;
 class AerialPass;
@@ -726,6 +735,9 @@ public:
     std::span<const glm::vec4> terrain_origins() const {
         return {m_mdi_origin_scratch.data(), m_mdi_origin_scratch.size()};
     }
+    std::span<const Landmark> prepared_landmarks() const {
+        return m_landmarks;
+    }
     std::span<const PointLight> prepared_point_lights() const {
         return m_point_lights_this_frame;
     }
@@ -1201,6 +1213,12 @@ public:
     // push the one-way scent snapshot for the pheromone ground decal.
     // Defined in the.cpp (GroundDecalPass is forward-declared here). Render-only.
     void UpdateScentDecals(const ScentFieldRenderMirror& mirror);
+    // Render-only instanced box decals (docs/decals.md, {#decals}). The caller derives the
+    // instances from retained part state each frame; nothing here is saved or replicated.
+    // Defined in the .cpp (DecalBoxPass is forward-declared here). An empty list, or a quality of
+    // Off, issues no GL call, so scenes without decals render byte-identically.
+    void SetDecalInstances(std::vector<DecalWorldInstance> instances);
+    void SetDecalQuality(Materials::DecalQuality quality);
     // Render-only G-buffer debug visualizer (DebugViewPass::Mode; 0 = off, normal render).
     // Diagnostic only: never touches sim state or world_hash. Default-OFF.
     void set_debug_view(int mode);
@@ -1686,6 +1704,9 @@ private:
     float m_weather_intensity = 0.0f;
     // SIM-DRIVEN weather render state (one-way from WeatherSystem).
     WeatherRenderState m_weather_state;
+    SurfaceWeatherFrame m_surfaceWeather;
+    void prepare_surface_weather(const Camera& camera);
+    void load_surface_profiles();
     // render-only cloud layer state + the wind-advection scroll
     // phase. Live scroll integrates negative wind velocity; captures replace it
     // using m_cloud_phase from the presentation clock. Both are render-only
@@ -1748,6 +1769,9 @@ private:
     std::unique_ptr<FoliagePass> m_foliage_pass;            //
     std::unique_ptr<PlantProcgenPass> m_plant_procgen_pass; //  (flag-gated)
     std::unique_ptr<GroundDecalPass> m_ground_decal_pass; //   pheromone trail (enabled by default)
+    std::unique_ptr<DecalBoxPass> m_decal_box_pass;       // instanced box decals (docs/decals.md)
+    std::unique_ptr<Materials::DecalManifest>
+        m_decal_manifest; // pass borrows it; outlives the pass
     std::unique_ptr<DebugViewPass>
         m_debug_view_pass; // render-only G-buffer debug overlay (default-OFF)
     std::unique_ptr<PostPass> m_post_pass;
@@ -1908,14 +1932,6 @@ private:
     // render-only snow ground cover (0 = byte-identical default).
     float m_snowCover = 0.0f;
     size_t m_terrain_texture_fallback_layers = 0;
-    // Resolution the terrain albedo/normal arrays are allocated at.: raised
-    // 256 -> 1024. The repo already ships full AmbientCG 2K CC0 PBR sets per material
-    // (Rock028/Ground048/Grass003/Ground087/Gravel040) but the runtime had been
-    // loading 256px.ltex plates that threw away the near-ground micro-detail the
-    // visual-fidelity  fidelity floor wants. The 1024.ltex are regenerated from the 2K Color/
-    // NormalGL PNGs (16x the texels). VRAM: 1024^2 x 5 layers x 4 B x 2 arrays = 42 MB
-    // (trivial on the 16 GB RTX 5070 Ti target).
-    static constexpr int kTerrainTextureResolution = 1024;
 
     // Emissive intensity LUT scale. The RGBA8 material LUT stores
     // emissive_intensity normalized by this ceiling; the lighting pass rescales.
@@ -2138,6 +2154,7 @@ private:
     ScratchVector<LightCandidate> m_light_candidate_scratch{
         RenderScratchAllocator<LightCandidate>(m_preparation_scratch_allocations)};
     std::vector<PointLight> m_point_lights_this_frame;
+    std::vector<Landmark> m_landmarks;
     const int MAX_POINT_LIGHTS = 32;
 
     void gather_lights(entt::registry& registry, const glm::vec3& camera_pos);

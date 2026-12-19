@@ -1,4 +1,5 @@
 #version 450 core
+#include "surface_weather.glsl"
 
 #ifdef LUMIN_DIAG_IDS
 layout (location = 6) out uvec4 gDiagnosticIds;
@@ -747,6 +748,7 @@ void main()
     vec3 worldN = normalize(fs_in.WorldNormal);
     float coverage = dot(fs_in.GroundWeights, vec4(1.0)) + fs_in.DeepslateWeight;
     bool naturalCoverage = coverage > 0.999 && fs_in.MaterialID >= 1u && fs_in.MaterialID <= 5u;
+    float retentionMask = 1.0;
     bool textured = false;
     if (proceduralLeaf || u_leafSurface == 1) {
         // The same leaf reflectance at every mesh LOD avoids a bright green
@@ -776,7 +778,8 @@ void main()
 #ifdef LUMIN_DIAG_SURFACE
             diagnosticRecordMip(diagnosticUvMips.z);
 #endif
-            vec3 surface = sampleBias(u_staticSurface, vec3(fs_in.UV, float(u_staticSurfaceLayer))).rgb;
+            vec4 surface = sampleBias(u_staticSurface, vec3(fs_in.UV, float(u_staticSurfaceLayer)));
+            if (u_retentionMask != 0) retentionMask = surface.a;
             ao = surface.r;
             roughness = surface.g;
             metallic = surface.b * u_staticMetallicFactor;
@@ -900,6 +903,13 @@ void main()
     gNormalMaterial = vec4(encoded_normal * 0.5 + 0.5, 0.0, material_id_normalized);
 
     gAlbedoRoughness = vec4(albedo * fs_in.Tint, roughness);
+    if (fs_in.MaterialID != 200u) {
+        vec4 weights = fs_in.GroundWeights + vec4(fs_in.DeepslateWeight, 0.0, 0.0, 0.0);
+        float side = (proceduralLeaf || u_staticDoubleSided == 1) && !gl_FrontFacing ? -1.0 : 1.0;
+        applySurfaceWeather(gAlbedoRoughness, fs_in.WorldPos, side * normalize(fs_in.WorldNormal).y,
+                            ao, naturalCoverage ? u_surfaceGround * (weights / coverage) : u_surfaceResponse,
+                            retentionMask, naturalCoverage);
+    }
 #ifdef LUMIN_DIAG_IDS
     gDiagnosticIds = u_diagnosticIds;
 #endif

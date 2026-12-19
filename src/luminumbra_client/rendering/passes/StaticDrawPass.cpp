@@ -2,6 +2,7 @@
 #include "../DiagnosticDrawTable.h"
 #include "../GBufferTargets.h"
 #include "../Shader.h"
+#include "../SurfaceWeatherFrame.h"
 #include "../rhi/DebugGroups.h"
 #include "../rhi/GraphicsDevice.h"
 #include "../rhi/StaticDraw.h"
@@ -53,6 +54,7 @@ struct StaticDrawPass::Impl {
                     "Static material sampler missing or wrong type");
             layout.samplers.push_back({name, SamplerType::Sampler2D, -1});
         }
+        layout.samplers.push_back({"u_matlib", SamplerType::Sampler2DArray, 5});
         Require(shader.ValidateLayout(layout), "Static material sampler layout mismatch");
     }
     Shader shader;
@@ -61,11 +63,13 @@ struct StaticDrawPass::Impl {
     std::vector<const StaticDraw*> previous_keys, keys;
     std::vector<const StaticMesh*> meshes;
     std::vector<const StaticTexture*> textures;
+    std::vector<const StaticTextureArray*> libraries;
 
     std::size_t prepare(const StaticDrawSnapshot& snapshot) {
         keys.clear();
         meshes.clear();
         textures.clear();
+        libraries.clear();
         keys.reserve(snapshot.draws.size());
         meshes.reserve(snapshot.draws.size());
         textures.reserve(snapshot.draws.size() * 5);
@@ -73,19 +77,25 @@ struct StaticDrawPass::Impl {
             Require(draw.mesh && draw.material, "Missing static mesh/material binding");
             keys.push_back(&draw);
             meshes.push_back(draw.mesh.get());
+            if (draw.material->library)
+                libraries.push_back(draw.material->library.get());
             for (const auto& binding : draw.material->textures)
                 if (binding.texture)
                     textures.push_back(binding.texture.get());
         }
         const auto mesh_bytes = unique_bytes(meshes, [](const StaticMesh& mesh) {
             return mesh.vertices.size() * sizeof(StaticVertex) +
-                   mesh.indices.size() * sizeof(std::uint32_t);
+                   mesh.indices.size() * sizeof(std::uint32_t) + mesh.wear.size() * 4;
         });
-        const auto texture_bytes = unique_bytes(textures, [](const StaticTexture& texture) {
+        auto texture_bytes = unique_bytes(textures, [](const StaticTexture& texture) {
             std::uint64_t bytes = 0;
             for (const auto& mip : texture.mips)
                 bytes += mip.rgba8.size();
             return bytes;
+        });
+        texture_bytes += unique_bytes(libraries, [](const StaticTextureArray& array) {
+            // Full square mip chain including the terminal 1x1 level.
+            return (4ull * array.pixels.size() - 4ull * array.layers) / 3;
         });
         Require(mesh_bytes + texture_bytes <= 512ull * 1024 * 1024,
                 "Static draw resource set exceeds 512 MiB");
@@ -134,7 +144,17 @@ StaticDrawStats StaticDrawPass::Render(const RenderView& view,
     }
     auto& shader = *selected_shader;
     std::string mesh_key;
+    const auto* surface = caller ? caller->surface_weather : nullptr;
+    bool first_draw = true;
     const auto write_identity = [&](const StaticDraw& draw) {
+        // The batch binds its program before this per-draw callback.
+        if (first_draw) {
+            UploadSurfaceWeather(shader, surface, "matte_dielectric");
+            first_draw = false;
+        }
+        if (surface)
+            shader.setVec4("u_surfaceResponse",
+                           surface->Profile(draw.material_id, draw.material->metallic > 0.5));
         if (capture) {
             const auto& identity = draw.mesh->identity;
             constexpr std::string_view mesh_prefix = "authored/";

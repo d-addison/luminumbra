@@ -6,6 +6,7 @@ import hashlib
 from .contracts import ID, MAX_DOCUMENT, MAX_OUTPUT, MAX_SNAPSHOT, PREFAB_PROFILE, canonical, digest, require
 from .formats import FINISH_EXTENSIONS, FINISH_KEY, LEGACY_FINISHES, has_kit_finishes, validate_glb
 
+EMISSION_FIELDS = ("emissiveStrength", "emissiveFactor", "emissiveTexture")
 PROFILE = PREFAB_PROFILE
 SCHEMA = "luminumbra.asset.prefab.v1"
 IDENTITY = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]
@@ -173,6 +174,16 @@ class PrefabPlan:
                     and (record["class"] == kind if kind is not None
                          else record["class"] in ("matte_dielectric", "glass")),
                     "output.finish", "Compiled finish class differs from source.", key)
+            # Emission is independent of class, including for implicit matte slots.
+            strength = source.get("extensions", {}).get("KHR_materials_emissive_strength")
+            sidecar = source["extras"].get("luminumbra_emission")
+            expected = {k: source[k] for k in ("emissiveFactor", "emissiveTexture") if k in source}
+            if strength is not None:
+                expected["emissiveStrength"] = strength.get("emissiveStrength", 1)
+            elif sidecar is not None:
+                expected["emissiveStrength"] = sidecar.get("intensity")
+            require({k: record[k] for k in EMISSION_FIELDS if k in record} == expected,
+                    "output.finish", "Compiled emission differs from source.", key)
             if kind not in LEGACY_FINISHES and kind is not None:
                 for layer in source.get("extensions", {}).values():
                     require(all(record.get(k) == v for k, v in layer.items()),
@@ -182,7 +193,9 @@ class PrefabPlan:
             bindings[key] = record
         for key, record in bindings.items():
             if record["class"] not in LEGACY_FINISHES:
-                self.materials[key]["finish"] = record
+                self.materials[key]["finish"] = {k: v for k, v in record.items() if k not in EMISSION_FIELDS}
+            if "emissiveStrength" in record:
+                self.materials[key]["emissive_strength"] = record["emissiveStrength"]
 
     def add_task(self, identity_data, kind, payload, arguments, signature=None):
         key = digest(canonical(identity_data))

@@ -2040,7 +2040,7 @@ TEST_P(SavedWorldPresetTest, UnmarkedLegacySaveUsesFrozenPresetAndEmbedsItOnResa
     WriteSavedPresetTestJson(save / "world_info.json",
                              {{"container_version", 2},
                               {"terrainGenerationRevision", 1},
-                              {"authorityRulesRevision", 22},
+                              {"authorityRulesRevision", 23},
                               {"worldType", "default"}});
     ASSERT_TRUE(Luminumbra::Test::PublishIndexedSave(save, [] { return true; }));
     const auto before = SavedPresetTestDiskBytes(Root().path());
@@ -4319,7 +4319,7 @@ TEST(GameSessionHeadlessWorldTest, ExplicitlyDisabledKeepsLegacyMetadataBytesAnd
         {"terrainMesherRevision", 1},
         {"renderCalendar", WorldClock(0, Luminumbra::world::WorldCalendar{}).calendar_metadata()},
         {"terrainGenerationRevision", 1},
-        {"authorityRulesRevision", 22},
+        {"authorityRulesRevision", 23},
         {"presetFormat", 1},
         {"presetIdentity",
          P::StableChecksum(
@@ -10335,7 +10335,7 @@ void WriteSessionFieldInput(const GameSession& session,
     ledger.mark_edited(kFieldOwner, session.GetWorldClock());
     nlohmann::json metadata = {{"container_version", P::WorldSaveService::kContainerVersion},
                                {"terrainGenerationRevision", 1},
-                               {"authorityRulesRevision", 22}};
+                               {"authorityRulesRevision", 23}};
     session.GetWorldClock().write_metadata(metadata);
     // Field pages are indexed-envelope members, so the fixture is committed through a transaction.
     P::WorldSaveService::SaveFactsScope facts(directory);
@@ -10735,7 +10735,7 @@ void LoadScheduledFieldFixture(GameSession& session,
     fs::create_directories(input);
     nlohmann::json metadata = {{"container_version", P::WorldSaveService::kContainerVersion},
                                {"terrainGenerationRevision", 1},
-                               {"authorityRulesRevision", 22}};
+                               {"authorityRulesRevision", 23}};
     WorldClock(ledger.tick()).write_metadata(metadata);
     {
         P::WorldSaveService::SaveFactsScope facts(input);
@@ -14915,7 +14915,7 @@ void CheckLegacyEnergyCapacityAdmission(bool oversized) {
     fs::create_directories(input);
     nlohmann::json metadata = {{"container_version", P::WorldSaveService::kContainerVersion},
                                {"terrainGenerationRevision", 1},
-                               {"authorityRulesRevision", 22}};
+                               {"authorityRulesRevision", 23}};
     WorldClock(31).write_metadata(metadata);
     ASSERT_TRUE(
         P::WorldSaveService::write_file_durably(input / "world_info.json", metadata.dump()));
@@ -19587,7 +19587,7 @@ void CheckPlantOnlyHistoryLoad(
     fs::create_directories(input);
     nlohmann::json metadata = {{"container_version", P::WorldSaveService::kContainerVersion},
                                {"terrainGenerationRevision", 1},
-                               {"authorityRulesRevision", 22}};
+                               {"authorityRulesRevision", 23}};
     clock.write_metadata(metadata);
     auto snapshot = Foliage::BuildPlantEntitySnapshot(plants, ledger.next_persistent_id());
     {
@@ -19736,7 +19736,7 @@ void CheckStampedHistoryLoad(StampEvidence evidence) {
     // Saves without the terrain generation marker are refused as obsolete.
     nlohmann::json metadata = {{"container_version", P::WorldSaveService::kContainerVersion},
                                {"terrainGenerationRevision", 1},
-                               {"authorityRulesRevision", 22}};
+                               {"authorityRulesRevision", 23}};
     clock.write_metadata(metadata);
     const auto snapshot = Foliage::BuildPlantEntitySnapshot(plants, ledger.next_persistent_id());
     {

@@ -17,7 +17,7 @@
 #include "luminumbra_common/core/JobSystem.h"
 #include "luminumbra_common/world/FarLodStore.h"
 
-#include <glad/glad.h>
+#include "rhi/FarUpload.h"
 #include <glm/glm.hpp>
 
 #include <array>
@@ -337,15 +337,11 @@ private:
         World::FarLodTier tier = World::FarLodTier::F1;
         int rx = 0;
         int rz = 0;
-        GLuint vao = 0;
-        GLuint vbo = 0;
-        GLuint ebo = 0;
+        Rhi::FarRegionMesh terrain;
         u32 element_count = 0;
         // optional flat water sheet for this region
         // (present only when the tile carries water-flagged samples).
-        GLuint water_vao = 0;
-        GLuint water_vbo = 0;
-        GLuint water_ebo = 0;
+        Rhi::FarRegionMesh water;
         u32 water_element_count = 0;
         glm::vec3 aabb_min{0.0f};
         glm::vec3 aabb_max{0.0f};

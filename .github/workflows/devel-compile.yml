@@ -35,10 +35,17 @@ jobs:
       CCACHE_COMPILERCHECK: content
       CCACHE_MAXSIZE: 400M
       CCACHE_SLOPPINESS: pch_defines,time_macros
+    defaults:
+      run:
+        shell: python3 -I -B tools/ci/image/runner.py run {0}
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Select pinned Linux toolchain
+        shell: bash
+        run: python3 -I -B tools/ci/image/runner.py select
       - name: Install build dependencies
+        if: env.CI_TOOLCHAIN_IMAGE == ''
         uses: ./tools/ci/packages
         with:
           list: apt/build.txt

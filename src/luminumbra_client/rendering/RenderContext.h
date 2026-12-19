@@ -38,7 +38,9 @@ struct GBufferSamples;
 class Camera;
 class RenderView;
 
+struct SurfaceWeatherFrame;
 struct RenderContext {
+    const SurfaceWeatherFrame* surface_weather = nullptr;
     // Frame / camera / time.
     u64 frame_index = 0;
     bool frozen_replay = false; // No queries, readbacks or evidence publication.

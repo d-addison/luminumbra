@@ -2,6 +2,7 @@
 
 ## v0.3.2 — in preparation
 
+- Add instanced oriented-box deferred decals and data-driven prop stamps with a schema-validated manifest, receiver classes, a per-frame cap and a quality setting; scenes without decals render byte-identically (issue #2748, see docs/decals.md).
 - Reduce volumetric tile render vertices from 28 to 12 bytes and optimize terrain triangle/cache order (issue #1418).
 - Refuse scheduled-weather recording and lockstep workloads that LREC1 versions 7/8 cannot reconstruct, and reject non-default workload options during scheduled playback (issue #1152).
 - Prewarm the luminance meter program and reduction buffer during world entry so enabling metered exposure later avoids a shader compile hitch (issue #1416).

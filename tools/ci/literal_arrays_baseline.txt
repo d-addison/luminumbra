@@ -4,10 +4,6 @@ src/luminumbra_client/app/GroundCoverHull.h octahedronFaces
 src/luminumbra_client/core/RuntimeScenarioConfig.cpp flags
 src/luminumbra_client/core/scenarios/CreatureSliceSmoke.cpp probes
 src/luminumbra_client/rendering/CaptureFeatureProfile.cpp kModes
-src/luminumbra_client/rendering/FarWorldReplayGl.cpp kBufferBindings
-src/luminumbra_client/rendering/FarWorldReplayGl.cpp kBufferTargets
-src/luminumbra_client/rendering/FarWorldReplayGl.cpp kEnables
-src/luminumbra_client/rendering/FarWorldReplayGl.cpp kUnpackNames
 src/luminumbra_client/rendering/ProgramBinaryCache.cpp constants
 src/luminumbra_client/rendering/ProgramBinaryCache.cpp m_state
 src/luminumbra_client/rendering/RenderPipeline.cpp required_passes

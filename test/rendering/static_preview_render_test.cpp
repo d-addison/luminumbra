@@ -1,3 +1,5 @@
+#include "AtlasGlowFixture.h"
+#include "RouteReadability.h"
 #include "core/Environment.h"
 #include "rendering/GBufferTargets.h"
 #include "rendering/RenderResourceRegistry.h"
@@ -5,6 +7,7 @@
 #include "rhi_7a_fixture.h"
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <glad/glad.h>
 #include <glm/ext/matrix_clip_space.hpp>
 #include <glm/gtc/type_ptr.hpp>
@@ -304,6 +307,231 @@ TEST_F(StaticPreviewRender, OrthographicPanZoomAndResizeChangeActualCoverage) {
     EXPECT_EQ(Coverage(larger), 4 * Coverage(baseline));
     EXPECT_EQ(larger.coverage8.size(), 4 * baseline.coverage8.size());
 }
+// Fixed studio key (-.35, .55, .75) and sky. Orthographic rays make the
+// centre pixel a repeatable BRDF probe without camera-distance variation.
+constexpr std::array<float, 3> Halfway{-.188f, .295f, .937f};
+using Pixel = std::array<int, 3>;
+Pixel Tile(StaticRenderer& renderer,
+           StaticFinish finish,
+           std::array<float, 3> normal = Halfway,
+           double roughness = .5,
+           double grey = .08,
+           double metallic = 0) {
+    auto mesh = Quad();
+    mesh->identity = "tile";
+    for (auto& vertex : mesh->vertices) {
+        vertex.normal = normal;
+        vertex.uv = {vertex.position[0], vertex.position[1]};
+    }
+    for (float axis : normal)
+        mesh->identity += ":" + std::to_string(axis);
+    auto material = Material();
+    material->metallic = metallic;
+    material->base_color = {grey, grey, grey, 1};
+    material->roughness = roughness;
+    material->finish = finish;
+    const auto frame = renderer.Render(OrthographicView(), Scene(material, mesh));
+    constexpr size_t center = 60 * 160 + 80;
+    EXPECT_EQ(frame.coverage8[center], 1);
+    return {frame.rgba8[4 * center], frame.rgba8[4 * center + 1], frame.rgba8[4 * center + 2]};
+}
+
+TEST_F(StaticPreviewRender, GlossyDielectricSpecularLevelControlsHighlight) {
+    StaticFinish finish{.kind = StaticFinishKind::Glossy};
+    const auto bright = Tile(*renderer, finish);
+    finish.dielectric_f0 = .01;
+    EXPECT_GT(bright[0], Tile(*renderer, finish)[0] + 20);
+}
+
+TEST_F(StaticPreviewRender, ClearcoatAddsSeparateLobeOverRoughBase) {
+    StaticFinish finish{.kind = StaticFinishKind::Coat, .coat = .8, .coat_roughness = .25};
+    EXPECT_GT(Tile(*renderer, finish, Halfway, .8)[0], Tile(*renderer, {}, Halfway, .8)[0] + 60);
+    const auto shoulder = Tile(*renderer, finish, {0, 0, 1}, .8);
+    EXPECT_LT(shoulder[0], Tile(*renderer, finish, Halfway, .8)[0] - 60);
+}
+
+TEST_F(StaticPreviewRender, EyeKeepsDarkPupilOutsideCornealGlint) {
+    StaticFinish eye{.kind = StaticFinishKind::Coat, .coat = 1, .coat_roughness = .08};
+    const auto peak = Tile(*renderer, eye, Halfway, .7, .002);
+    EXPECT_GT(peak[0], 230);
+    EXPECT_LT(Tile(*renderer, eye, {0, 0, 1}, .7, .002)[0], 65);
+}
+
+TEST_F(StaticPreviewRender, PearlFilmChangesHighlightHue) {
+    StaticFinish pearl{.kind = StaticFinishKind::Pearl, .iridescence = 1};
+    const auto first = Tile(*renderer, pearl, Halfway, .45);
+    pearl.thickness_nm = 270;
+    const auto second = Tile(*renderer, pearl, Halfway, .45);
+    EXPECT_GT(std::abs((first[0] - first[2]) - (second[0] - second[2])), 12);
+}
+
+TEST_F(StaticPreviewRender, SheenTintsTheGrazingFibreLobe) {
+    StaticFinish velvet{.kind = StaticFinishKind::Sheen, .sheen = {.9, .04, .04}};
+    const auto grazing = Tile(*renderer, velvet, {-.98f, 0, .2f}, .8);
+    const auto front = Tile(*renderer, velvet, {0, 0, 1}, .8);
+    EXPECT_GT(grazing[0] - grazing[1], front[0] - front[1] + 15);
+}
+
+TEST_F(StaticPreviewRender, ThinSheetTransfersDiffuseEnergyToBacklight) {
+    StaticFinish thin{.kind = StaticFinishKind::Thin, .transmission = .65};
+    constexpr std::array<float, 3> backlit{.75f, -.6f, .28f};
+    EXPECT_GT(Tile(*renderer, thin, backlit)[0], Tile(*renderer, {}, backlit)[0] + 20);
+    EXPECT_LT(Tile(*renderer, thin, {0, 0, 1})[0], Tile(*renderer, {}, {0, 0, 1})[0] - 5);
+}
+
+TEST_F(StaticPreviewRender, PolishedConductorRetainsSharpReflection) {
+    StaticFinish metal{.kind = StaticFinishKind::Polished};
+    const auto peak = Tile(*renderer, metal, Halfway, .05, .5, 1);
+    EXPECT_GT(peak[0], 240);
+    EXPECT_GT(peak[0], Tile(*renderer, metal, {0, 0, 1}, .05, .5, 1)[0] + 100);
+}
+
+TEST_F(StaticPreviewRender, BrushedConductorHighlightFollowsUvRotation) {
+    StaticFinish metal{.kind = StaticFinishKind::Brushed, .anisotropy = .9};
+    constexpr std::array<float, 3> shoulder{.14f, .295f, .945f};
+    const auto along = Tile(*renderer, metal, shoulder, .25, .5, 1);
+    metal.rotation = 1.57079632679;
+    const auto across = Tile(*renderer, metal, shoulder, .25, .5, 1);
+    EXPECT_GT(along[0], across[0] + 35);
+}
+
+TEST_F(StaticPreviewRender, MaskedHdrTileBloomsAcrossTheUnlitEdge) {
+    auto mesh = Quad();
+    for (auto& v : mesh->vertices)
+        v.uv[0] = .5f * (v.position[0] + 1);
+    auto lamp = Material();
+    lamp->base_color = {.04, .04, .04, 1};
+    lamp->emissive = {1, 1, 0};
+    lamp->textures[4].texture =
+        Texture("glow-mask", {255, 128, 0, 255, 0, 0, 0, 255}, StaticEncoding::Srgb);
+    const auto render = [&](double strength) {
+        auto m = std::make_shared<StaticMaterial>(*lamp);
+        m->emissive_strength = strength;
+        return renderer->Render(OrthographicView(), Scene(m, mesh));
+    };
+    // The production renderer leaves its geometry target bound for depth readback.
+    const auto hdr = [](int x) {
+        std::array<float, 4> value{};
+        glReadBuffer(GL_COLOR_ATTACHMENT5);
+        glReadPixels(x, 60, 1, 1, GL_RGBA, GL_FLOAT, value.data());
+        glReadBuffer(GL_COLOR_ATTACHMENT0);
+        EXPECT_EQ(glGetError(), GL_NO_ERROR);
+        return value;
+    };
+    const auto red = [](const StaticFrame& frame, size_t x) {
+        const size_t pixel = 60 * 160 + x;
+        EXPECT_EQ(frame.coverage8[pixel], 1);
+        return static_cast<int>(frame.rgba8[4 * pixel]);
+    };
+    const auto off = render(0);
+    EXPECT_FLOAT_EQ(hdr(79)[0], 0);
+    const auto unit = render(1);
+    EXPECT_FLOAT_EQ(hdr(79)[0], 1);
+    EXPECT_EQ(red(unit, 80), red(off, 80));
+    const auto medium = render(3);
+    EXPECT_FLOAT_EQ(hdr(79)[0], 3);
+    const auto bright = render(8);
+    const auto source = hdr(79);
+    EXPECT_FLOAT_EQ(source[0], 8);
+    EXPECT_NEAR(source[1], 8 * .216, .02); // sRGB mid-grey mask, decoded once
+    EXPECT_FLOAT_EQ(source[2], 0);
+    EXPECT_FLOAT_EQ(hdr(80)[0], 0);
+    const int halo = red(bright, 80) - red(off, 80);
+    RecordProperty("hdr_red", std::to_string(source[0]));
+    RecordProperty("bloom_red_delta", halo);
+    EXPECT_GT(red(medium, 80), red(unit, 80) + 5);
+    EXPECT_GT(red(bright, 80), red(medium, 80) + 5);
+    EXPECT_GT(halo, 20);
+    EXPECT_GT(red(bright, 80), red(bright, 81));
+    EXPECT_EQ(red(bright, 88), red(off, 88));
+    EXPECT_THROW(render(8.01), std::invalid_argument);
+}
+
+std::shared_ptr<StaticMesh> Sphere() {
+    auto mesh = std::make_shared<StaticMesh>();
+    mesh->identity = "scatter-sphere";
+    constexpr unsigned slices = 96, rows = 48;
+    for (unsigned j = 0; j <= rows; ++j) {
+        const float latitude = glm::radians(180.f * static_cast<float>(j) / rows - 90.f);
+        for (unsigned i = 0; i <= slices; ++i) {
+            const float angle = glm::radians(360.f * static_cast<float>(i) / slices);
+            const float x = std::cos(latitude) * std::sin(angle), y = std::sin(latitude),
+                        z = std::cos(latitude) * std::cos(angle);
+            mesh->vertices.push_back({{x, y, z - 3}, {x, y, z}, {}});
+            if (i && j) {
+                const unsigned b = j * (slices + 1) + i;
+                const unsigned a = b - slices - 2;
+                mesh->indices.insert(mesh->indices.end(), {a, a + 1, b, a, b, b - 1});
+            }
+        }
+    }
+    return mesh;
+}
+
+TEST_F(StaticPreviewRender, SubsurfaceSphereWrapsTheTerminatorAndTransmitsTintedBacklight) {
+    const auto mesh = Sphere();
+    const auto render = [&](StaticFinish finish) {
+        auto m = Material();
+        m->base_color = {.32, .32, .32, 1};
+        m->finish = finish;
+        return renderer->Render(OrthographicView(1.25), Scene(m, mesh));
+    };
+    const auto matte = render({});
+    StaticFinish wax{.kind = StaticFinishKind::Subsurface, .transmission = .45};
+    wax.attenuation_color = {.87, .2, .08};
+    wax.thickness = .01;
+    wax.attenuation_distance = .01;
+    const auto scatter = render(wax);
+    // RGB555 starts with R=27, G=6. The odd low byte must survive the
+    // binary16 spacing change, including on a tag beyond the old range.
+    std::array<float, 4> authored{};
+    glReadBuffer(GL_COLOR_ATTACHMENT5);
+    glReadPixels(80, 60, 1, 1, GL_RGBA, GL_FLOAT, authored.data());
+    glReadBuffer(GL_COLOR_ATTACHMENT0);
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+    EXPECT_FLOAT_EQ(authored[3], 2048 + 2 * (27 + 6 * 32));
+    const auto sheet = render({.kind = StaticFinishKind::Thin, .transmission = .45});
+    wax.thickness = .1;
+    const auto thick = render(wax);
+    // Orthographic radius 48. Group pixels by the analytic surface normal and
+    // studio key direction, independent of the shader's compressed normals.
+    const auto band = [&](const StaticFrame& frame, float low, float high, size_t channel) {
+        const auto light = glm::normalize(glm::vec3(-.35f, .55f, .75f));
+        int sum = 0, count = 0;
+        for (size_t p = 0; p < frame.coverage8.size(); ++p) {
+            if (!frame.coverage8[p])
+                continue;
+            const float x = (static_cast<float>(p % 160) - 79.5f) / 48;
+            const float y = (static_cast<float>(p / 160) - 59.5f) / 48;
+            const float z2 = 1 - x * x - y * y;
+            if (z2 < .02f)
+                continue;
+            const float nl = glm::dot(light, glm::vec3(x, y, std::sqrt(z2)));
+            if (nl < low || nl > high)
+                continue;
+            sum += frame.rgba8[4 * p + channel];
+            ++count;
+        }
+        EXPECT_GT(count, 20);
+        return sum / std::max(1, count);
+    };
+    const auto edge = [&](const StaticFrame& f) {
+        return band(f, -.08f, 0, 0);
+    };
+    const auto back = [&](const StaticFrame& f) {
+        return band(f, -.55f, -.40f, 0);
+    };
+    RecordProperty("terminator_red_delta", edge(scatter) - edge(matte));
+    RecordProperty("backlight_red_delta", back(scatter) - back(matte));
+    EXPECT_GT(edge(scatter), edge(matte) + 10);
+    EXPECT_GT(edge(scatter), edge(sheet) + 5);
+    EXPECT_GT(back(scatter), back(matte) + 10);
+    EXPECT_GT(back(scatter), back(thick) + 5);
+    EXPECT_GT(back(scatter), band(scatter, -.55f, -.40f, 2) + 10);
+    wax.thickness = 0;
+    EXPECT_THROW(render(wax), std::invalid_argument);
+}
+
 TEST_F(StaticPreviewRender, OrthographicSpecularUsesParallelRaysAndPerspectiveRestoresPointEye) {
     auto material = Material();
     material->metallic = 1;
@@ -465,6 +693,30 @@ TEST_F(StaticPreviewRender, AuthoredRgbEmissionAndMaterialOcclusionReachProducti
     const auto glow = renderer->Render(View(), changed);
     EXPECT_GT(Sum(glow, 0), Sum(dark, 0));
     EXPECT_EQ(glow.depth32f, dark.depth32f);
+    Luminumbra::TestSupport::GlowFixture fixture;
+    double previous = -1;
+    for (int intensity : {0, 1, 3, 8}) {
+        fixture.profile["intensity"] = intensity;
+        const auto profile = fixture.admit();
+        double near_total = 0;
+        for (std::size_t lod : {0u, 1u}) {
+            auto bound = std::make_shared<StaticMaterial>(profile.material(lod, 0));
+            const auto frame = renderer->Render(View(), Scene(bound));
+            const auto count = Coverage(frame);
+            ASSERT_GT(count, 1000u);
+            std::vector<float> hdr(frame.coverage8.size());
+            glReadBuffer(GL_COLOR_ATTACHMENT5);
+            glReadPixels(0, 0, 160, 120, GL_RED, GL_FLOAT, hdr.data());
+            const auto total = std::accumulate(hdr.begin(), hdr.end(), 0.);
+            if (lod == 0) {
+                EXPECT_GT(total, previous);
+                EXPECT_NEAR(total / static_cast<double>(count), .1 * intensity, .001);
+                previous = near_total = total;
+            } else {
+                EXPECT_NEAR(total, near_total, .1 * near_total);
+            }
+        }
+    }
     auto ao = Material();
     ao->textures[3].texture = Texture("ao", {0, 0, 0, 255});
     changed = std::make_shared<StaticDrawSnapshot>(*scene);
@@ -594,5 +846,230 @@ TEST_F(StaticPreviewRender, TerrainSnowPreservesAuthoredMaterialButStillAffectsL
     const auto legacy_snow = render();
     context.snow_cover = 0;
     EXPECT_NE(render(), legacy_snow);
+
+    // The authored buffer stores linear radiance and 1 + the field response.
+    // A uniform field must only brighten the explicitly responsive surface.
+    context.sun.color = glm::vec3(0);
+    context.sky_ambient_color = glm::vec3(.08f);
+    context.aether_world_origin = {-8, -8};
+    context.aether_cell_size = 16;
+    context.aether_extent = 1;
+    GLuint field = 0;
+    glCreateTextures(GL_TEXTURE_2D, 1, &field);
+    glTextureStorage2D(field, 1, GL_R32F, 1, 1);
+    const float energy = 1;
+    glClearTexImage(field, 0, GL_RED, GL_FLOAT, &energy);
+    context.aether_field = adopt_texture(field);
+    const auto field_pair = [&](float response, float radiance) {
+        const GLfloat glow[]{radiance, 0, 0, 1 + response};
+        glClearTexImage(gbuffer.authored_texture, 0, GL_RGBA, GL_FLOAT, glow);
+        context.aether_active = false;
+        auto off = render();
+        context.aether_active = true;
+        return std::pair{off, render()};
+    };
+    const auto soil = field_pair(0, 0);
+    EXPECT_EQ(soil.first, soil.second);
+    auto prior = soil;
+    for (const auto level : {.03f, .09f, .24f}) {
+        const auto current = field_pair(1, level);
+        EXPECT_GT(current.first[0], prior.first[0]);
+        EXPECT_GT(current.second[0], prior.second[0]);
+        prior = current;
+    }
+    const auto unresponsive = field_pair(0, .09f);
+    EXPECT_EQ(unresponsive.first, unresponsive.second);
+    const auto crystal = field_pair(1, .09f);
+    EXPECT_GT(crystal.second[0], crystal.first[0]) << "authored field response";
+    // Controller-facing step risers and adjacent flat ground patches under
+    // night sky and a roofed local lantern. Mark a full row on each side.
+    using namespace Luminumbra::TestSupport;
+    glClearTexImage(gbuffer.authored_texture, 0, GL_RGBA, GL_FLOAT, authored);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, gbuffer.fbo_id);
+    glEnable(GL_SCISSOR_TEST);
+    glScissor(0, 0, width, height / 2);
+    const GLfloat riser[]{.5f, .5f, 0, 0};
+    glClearBufferfv(GL_COLOR, 1, riser);
+    glDisable(GL_SCISSOR_TEST);
+    const std::vector<PointLight> lights{{{0, 2, -2.85f}, 6, {.7f, .9f, 1.f}, 5}};
+    context.point_lights = &lights;
+    for (bool cave : {false, true}) {
+        context.sky_ambient_color = glm::vec3(cave ? .01f : .12f);
+        const auto route = [&](float reflectance) {
+            const GLfloat stone[]{reflectance, reflectance, reflectance, .8f};
+            glClearTexImage(gbuffer.albedo_texture, 0, GL_RGBA, GL_FLOAT, stone);
+            render();
+            std::array<RoutePixel, width> top{}, edge{};
+            glReadPixels(0, height / 2 + 1, width, 1, GL_RGBA, GL_UNSIGNED_BYTE, top.data());
+            glReadPixels(0, height / 2 - 1, width, 1, GL_RGBA, GL_UNSIGNED_BYTE, edge.data());
+            std::vector<StepPair> pairs;
+            for (std::size_t x = 0; x < width; ++x)
+                pairs.push_back({edge[x], top[x]});
+            return pairs;
+        };
+        const auto pairs = route(.2f);
+        EXPECT_TRUE(Readable(pairs))
+            << cave << " " << int(pairs[0].step[0]) << " " << int(pairs[0].ground[0]);
+        auto clipped = pairs;
+        for (std::size_t i = 0; i < 4; ++i)
+            clipped[i].ground = {255, 255, 255, 255};
+        EXPECT_FALSE(Readable(clipped));
+        auto washed = pairs;
+        for (auto& pair : washed)
+            pair.step = pair.ground;
+        EXPECT_FALSE(Readable(washed));
+        for (auto& pair : washed)
+            pair = {{0, 0, 0, 255}, {0, 0, 0, 255}};
+        EXPECT_FALSE(Readable(washed));
+    }
+    glDeleteTextures(1, &field);
+}
+// Edge wear, grime, layering and macro tint (baked wear channel). Texel order is
+// convex, concave, cavity (255 = open), relief (128 = flat).
+using WearTexel = std::array<std::uint8_t, 4>;
+constexpr WearTexel kNeutralWear{0, 0, 255, 128};
+std::shared_ptr<StaticMesh> WearQuad(const std::string& identity, WearTexel texel) {
+    auto mesh = Quad();
+    mesh->identity = identity;
+    mesh->wear.assign(mesh->vertices.size(), texel);
+    return mesh;
+}
+StaticWearKnobs WearKnobs() {
+    StaticWearKnobs knobs;
+    knobs.enabled = true;
+    knobs.edge_gain = 1;
+    knobs.edge_threshold = .2;
+    knobs.grime_gain = 1;
+    knobs.grime_threshold = .2;
+    knobs.layer_albedo = {.9, .9, .9};
+    knobs.layer_roughness = .5;
+    knobs.layer_metallic = 0;
+    knobs.grime_color = {.2, .2, .2};
+    knobs.grime_roughness = .2;
+    knobs.layer_contrast = 2;
+    knobs.layer_height_influence = .5;
+    knobs.cavity_ao = .5;
+    knobs.macro_amplitude = 0;
+    knobs.macro_scale = 1.5;
+    return knobs;
+}
+std::shared_ptr<StaticMaterial> WearMaterial(const StaticWearKnobs& knobs) {
+    auto material = Material();
+    material->base_color = {.3, .3, .3, 1};
+    material->wear = knobs;
+    return material;
+}
+std::uint64_t WearRed(StaticRenderer& renderer,
+                      const std::string& identity,
+                      WearTexel texel,
+                      const StaticWearKnobs& knobs) {
+    return Sum(renderer.Render(View(), Scene(WearMaterial(knobs), WearQuad(identity, texel))), 0);
+}
+TEST_F(StaticPreviewRender, WearOffRendersByteIdenticalToTheUnwornMaterial) {
+    const auto plain = renderer->Render(View(), Scene(WearMaterial({}), Quad()));
+    // Enabled knobs on a mesh without bake data change nothing.
+    const auto unbaked = renderer->Render(View(), Scene(WearMaterial(WearKnobs()), Quad()));
+    EXPECT_EQ(unbaked.rgba8, plain.rgba8);
+    // A baked mesh under a material that does not enable wear changes nothing either.
+    const auto disabled =
+        renderer->Render(View(), Scene(WearMaterial({}), WearQuad("disabled", {255, 255, 0, 255})));
+    EXPECT_EQ(disabled.rgba8, plain.rgba8);
+    auto off = WearKnobs();
+    off.enabled = false;
+    const auto flagged =
+        renderer->Render(View(), Scene(WearMaterial(off), WearQuad("flagged", {255, 255, 0, 255})));
+    EXPECT_EQ(flagged.rgba8, plain.rgba8);
+    // Neutral bake data with macro tint off is a no-op even when wear is on.
+    const auto neutral = renderer->Render(
+        View(), Scene(WearMaterial(WearKnobs()), WearQuad("neutral", kNeutralWear)));
+    EXPECT_EQ(neutral.rgba8, plain.rgba8);
+}
+TEST_F(StaticPreviewRender, ConvexEdgesExposeTheWearLayerWithinMeasuredLimits) {
+    const auto base = WearRed(*renderer, "edge-none", kNeutralWear, WearKnobs());
+    const auto full = WearRed(*renderer, "edge-full", {255, 0, 255, 128}, WearKnobs());
+    auto half_knobs = WearKnobs();
+    half_knobs.edge_gain = .55;
+    const auto half = WearRed(*renderer, "edge-half", {255, 0, 255, 128}, half_knobs);
+    auto weak = WearKnobs();
+    weak.edge_gain = 0;
+    const auto none = WearRed(*renderer, "edge-gain-zero", {255, 0, 255, 128}, weak);
+    EXPECT_EQ(none, base);
+    // Measured on software GL: the exposed layer lifts the whole-frame red sum by
+    // about 1.32x at full gain and about 1.26x at half gain (the lit quad is a
+    // fraction of the frame); the limits leave room for rasterizer differences.
+    EXPECT_GT(half * 100, base * 115);
+    EXPECT_LT(half * 100, base * 140);
+    EXPECT_GT(full, half);
+    EXPECT_GT(full * 100, base * 125);
+    EXPECT_LT(full * 100, base * 150);
+}
+TEST_F(StaticPreviewRender, CrevicesDarkenWithGrimeWithinMeasuredLimits) {
+    const auto base = WearRed(*renderer, "grime-none", kNeutralWear, WearKnobs());
+    const auto grime = WearRed(*renderer, "grime-full", {0, 255, 30, 128}, WearKnobs());
+    auto no_gain = WearKnobs();
+    no_gain.grime_gain = 0;
+    no_gain.cavity_ao = 0;
+    EXPECT_EQ(WearRed(*renderer, "grime-gain-zero", {0, 255, 30, 128}, no_gain), base);
+    // Measured: full crevice grime keeps about 40 percent of the unworn frame sum.
+    EXPECT_GT(grime * 100, base * 30);
+    EXPECT_LT(grime * 100, base * 50);
+    // Grime never touches an exposed edge layer.
+    const auto edge = WearRed(*renderer, "grime-edge", {255, 255, 30, 128}, WearKnobs());
+    const auto edge_only = WearRed(*renderer, "grime-edge-only", {255, 0, 255, 128}, WearKnobs());
+    EXPECT_GT(edge, grime * 2);
+    EXPECT_GT(edge * 100, edge_only * 95);
+}
+TEST_F(StaticPreviewRender, ReliefHeightBlendWearsRaisedAreasFirst) {
+    const WearTexel raised{140, 0, 255, 255};
+    const WearTexel sunken{140, 0, 255, 1};
+    auto knobs = WearKnobs();
+    knobs.layer_height_influence = 1;
+    knobs.layer_contrast = 4;
+    const auto high = WearRed(*renderer, "relief-high", raised, knobs);
+    const auto low = WearRed(*renderer, "relief-low", sunken, knobs);
+    EXPECT_GT(high, low);
+    // Measured: the raised texel is worn through, the sunken one stays unworn.
+    EXPECT_GT(high * 100, WearRed(*renderer, "relief-neutral", kNeutralWear, knobs) * 125);
+    EXPECT_EQ(low, WearRed(*renderer, "relief-neutral-low", kNeutralWear, knobs));
+    knobs.layer_height_influence = 0;
+    EXPECT_EQ(WearRed(*renderer, "relief-high-flat", raised, knobs),
+              WearRed(*renderer, "relief-low-flat", sunken, knobs));
+}
+TEST_F(StaticPreviewRender, MacroTintVariesAcrossTheSurfaceAndStaysBounded) {
+    const auto plain = renderer->Render(View(), Scene(WearMaterial(WearKnobs()), Quad()));
+    double previous_total = 0;
+    for (const double amplitude : {.1, .2}) {
+        auto knobs = WearKnobs();
+        knobs.macro_amplitude = amplitude;
+        knobs.macro_scale = 1.5;
+        const auto tinted =
+            renderer->Render(View(),
+                             Scene(WearMaterial(knobs),
+                                   WearQuad("macro-" + std::to_string(amplitude), kNeutralWear)));
+        ASSERT_EQ(tinted.coverage8, plain.coverage8);
+        size_t changed = 0;
+        double total = 0;
+        for (size_t i = 0; i < plain.coverage8.size(); ++i) {
+            if (!plain.coverage8[i])
+                continue;
+            for (size_t channel = 0; channel < 3; ++channel) {
+                const double before = plain.rgba8[i * 4 + channel];
+                const double after = tinted.rgba8[i * 4 + channel];
+                // Lighting is monotonic and sublinear in albedo, so the bound is the
+                // albedo bound: 1.5 * amplitude of the untinted value, plus rounding.
+                EXPECT_LE(std::abs(after - before), before * 1.5 * amplitude + 2) << i;
+                total += std::abs(after - before);
+            }
+            changed += tinted.rgba8[i * 4] != plain.rgba8[i * 4];
+        }
+        // Measured: about 82 percent of covered pixels change, and the summed change
+        // doubles with the amplitude.
+        EXPECT_GT(changed * 100, Coverage(plain) * 70) << amplitude;
+        if (previous_total > 0) {
+            EXPECT_GT(total, previous_total * 1.7);
+            EXPECT_LT(total, previous_total * 2.2);
+        }
+        previous_total = total;
+    }
 }
 } // namespace

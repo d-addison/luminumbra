@@ -80,10 +80,12 @@ install(FILES "${STATIC_PREVIEW_ROOT}/include/luminumbra/rendering/RenderView.h"
     DESTINATION include/luminumbra/rendering COMPONENT StaticPreview)
 install(FILES "${STATIC_PREVIEW_ROOT}/res/shaders/static_asset.vert"
               "${STATIC_PREVIEW_ROOT}/res/shaders/static_asset.frag"
+              "${STATIC_PREVIEW_ROOT}/res/shaders/static_wear.glsl"
               "${STATIC_PREVIEW_ROOT}/res/shaders/lighting_pass.vert"
               "${STATIC_PREVIEW_ROOT}/res/shaders/lighting_pass.frag"
               "${STATIC_PREVIEW_ROOT}/res/shaders/config_constants.gen.glsl"
               "${STATIC_PREVIEW_ROOT}/res/shaders/far_world_position.glsl"
+              "${STATIC_PREVIEW_ROOT}/res/shaders/surface_weather.glsl"
     DESTINATION share/luminumbra-static/res/shaders COMPONENT StaticPreview)
 if(BUILD_TESTING AND NOT CMAKE_SOURCE_DIR STREQUAL STATIC_PREVIEW_ROOT)
     add_executable(render_view_test "${STATIC_PREVIEW_ROOT}/test/rendering/render_view_test.cpp")
@@ -153,14 +155,15 @@ list(APPEND PREVIEW_IDENTITY_INPUTS ${PREVIEW_SOURCES} "${CMAKE_CURRENT_LIST_FIL
     "${STATIC_PREVIEW_ROOT}/src/luminumbra_common/persistence/ExclusiveRename.h"
     "${STATIC_PREVIEW_ROOT}/src/luminumbra_common/persistence/PublicationDirectoryScan.h"
     "${STATIC_PREVIEW_ROOT}/src/luminumbra_common/persistence/PublicationFilesystem.h"
+    "${STATIC_PREVIEW_ROOT}/src/luminumbra_common/systems/SurfaceWeather.h"
     "${STATIC_PREVIEW_ROOT}/src/luminumbra_common/world/FarHorizon.h"
     "${STATIC_PREVIEW_ROOT}/src/luminumbra_common/world/FarTierTable.h"
     "${STATIC_PREVIEW_ROOT}/src/luminumbra_common/world/FarWantedSet.h"
     "${STATIC_PREVIEW_ROOT}/include/luminumbra/core/Types.h"
     "${STATIC_PREVIEW_ROOT}/tools/prefab_runtime/CMakeLists.txt"
     "${STATIC_PREVIEW_ROOT}/tools/static_scene/CMakeLists.txt")
-foreach(shader IN ITEMS static_asset.vert static_asset.frag lighting_pass.vert lighting_pass.frag config_constants.gen.glsl
-                       far_world_position.glsl)
+foreach(shader IN ITEMS static_asset.vert static_asset.frag static_wear.glsl surface_weather.glsl lighting_pass.vert lighting_pass.frag
+                       config_constants.gen.glsl far_world_position.glsl)
     list(APPEND PREVIEW_IDENTITY_INPUTS "${STATIC_PREVIEW_ROOT}/res/shaders/${shader}")
 endforeach()
 list(SORT PREVIEW_IDENTITY_INPUTS)
@@ -237,7 +240,8 @@ if(BUILD_TESTING)
     add_executable(static_preview_render_test "${STATIC_PREVIEW_ROOT}/test/rendering/static_preview_render_test.cpp")
     target_link_libraries(static_preview_render_test PRIVATE luminumbra_render_static gtest_main glm glad entt nlohmann_json)
     target_include_directories(static_preview_render_test PRIVATE
-        "${STATIC_PREVIEW_ROOT}/src/luminumbra_client" "${STATIC_PREVIEW_ROOT}/src/luminumbra_common")
+        "${STATIC_PREVIEW_ROOT}/src/luminumbra_client" "${STATIC_PREVIEW_ROOT}/src"
+        "${STATIC_PREVIEW_ROOT}/src/luminumbra_common")
     target_compile_definitions(static_preview_render_test PRIVATE STATIC_PREVIEW_RESOURCE_ROOT="${STATIC_PREVIEW_ROOT}")
     if(COMMAND luminumbra_configure_first_party_target)
         luminumbra_configure_first_party_target(static_preview_render_test)
@@ -252,7 +256,8 @@ if(BUILD_TESTING)
     add_executable(shaderball_render_test "${STATIC_PREVIEW_ROOT}/test/rendering/shaderball_render_test.cpp")
     target_link_libraries(shaderball_render_test PRIVATE luminumbra_render_static gtest_main glm glad entt nlohmann_json)
     target_include_directories(shaderball_render_test PRIVATE
-        "${STATIC_PREVIEW_ROOT}/src/luminumbra_client" "${STATIC_PREVIEW_ROOT}/src/luminumbra_common")
+        "${STATIC_PREVIEW_ROOT}/src/luminumbra_client" "${STATIC_PREVIEW_ROOT}/src"
+        "${STATIC_PREVIEW_ROOT}/src/luminumbra_common")
     target_compile_definitions(shaderball_render_test PRIVATE STATIC_PREVIEW_RESOURCE_ROOT="${STATIC_PREVIEW_ROOT}")
     if(COMMAND luminumbra_configure_first_party_target)
         luminumbra_configure_first_party_target(shaderball_render_test)

@@ -26,10 +26,9 @@ from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from unittest import mock
-sys.path.append(str(Path(__file__).resolve().parents[2] / "tools" / "ci"))
-from hang_guard import HANG_GUARD_SECONDS  # noqa: E402
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools/ci"))
+from fault_paths import same_path
 from hang_guard import HANG_GUARD_SECONDS
 
 SCRIPT = Path(__file__).resolve().with_name("repeat_qualification.py")
@@ -1506,7 +1505,7 @@ class RunDirectoryAndSnapshotTest(unittest.TestCase):
         real_stat = Path.stat
 
         def selective_stat(path, *args, **kwargs):
-            if path == denied:
+            if same_path(path, denied):
                 raise PermissionError("inspection denied")
             return real_stat(path, *args, **kwargs)
 
@@ -1523,7 +1522,7 @@ class RunDirectoryAndSnapshotTest(unittest.TestCase):
         real_scandir = os.scandir
 
         def selective_scandir(path):
-            if Path(path) == denied:
+            if same_path(path, denied):
                 raise PermissionError(13, "traversal denied", str(denied))
             return real_scandir(path)
 
@@ -1560,7 +1559,7 @@ class RunDirectoryAndSnapshotTest(unittest.TestCase):
         real_stat = Path.stat
 
         def selective_stat(path, *args, **kwargs):
-            if path == denied:
+            if same_path(path, denied):
                 raise PermissionError("settle inspection denied")
             return real_stat(path, *args, **kwargs)
 
@@ -1895,7 +1894,7 @@ class DumpSettleTest(unittest.TestCase):
         # Model Windows deferring all file times until its writer closes. The
         # sampled ends and metadata deliberately remain identical throughout.
         with mock.patch.object(Path, "stat", lambda candidate, *a, **kw:
-                               original_stat if candidate == path else real_stat(candidate, *a, **kw)):
+                               original_stat if same_path(candidate, path) else real_stat(candidate, *a, **kw)):
             settled = self.settle(probe=probe, pause=rewrite)
         self.assertEqual(observed, [False, False, False, True, True])
         self.assertEqual(self.now, 4.0)
@@ -2155,7 +2154,7 @@ class DumpSettleTest(unittest.TestCase):
         real_stat = Path.stat
 
         def temporarily_denied(candidate, *args, **kwargs):
-            if candidate == path and self.now < rq.DUMP_EMPTY_GRACE_SECONDS + 1.0:
+            if same_path(candidate, path) and self.now < rq.DUMP_EMPTY_GRACE_SECONDS + 1.0:
                 raise PermissionError("dump inspection temporarily denied")
             return real_stat(candidate, *args, **kwargs)
 
@@ -2185,7 +2184,7 @@ class DumpSettleTest(unittest.TestCase):
         real_stat = Path.stat
 
         def denied(candidate, *args, **kwargs):
-            if candidate == path:
+            if same_path(candidate, path):
                 raise PermissionError("dump inspection denied")
             return real_stat(candidate, *args, **kwargs)
 
@@ -2252,7 +2251,7 @@ class DumpSettleTest(unittest.TestCase):
         real_stat = Path.stat
 
         def denied_stat(path, *args, **kwargs):
-            if path == old:
+            if same_path(path, old):
                 raise PermissionError("baseline inspection denied")
             return real_stat(path, *args, **kwargs)
 
@@ -2293,7 +2292,7 @@ class DumpSettleTest(unittest.TestCase):
         real_stat = Path.stat
 
         def denied_stat(path, *args, **kwargs):
-            if path == old:
+            if same_path(path, old):
                 raise PermissionError("baseline inspection denied")
             return real_stat(path, *args, **kwargs)
 
@@ -2336,18 +2335,18 @@ class DumpSettleTest(unittest.TestCase):
                     child_ran = False
 
                     def selective_stat(path, *args, **kwargs):
-                        if not child_ran and failure == "stat" and path == folder:
+                        if not child_ran and failure == "stat" and same_path(path, folder):
                             raise PermissionError("baseline inspection denied")
                         return real_stat(path, *args, **kwargs)
 
                     def selective_iterdir(path):
-                        if not child_ran and failure == "enumeration" and path == folder:
+                        if not child_ran and failure == "enumeration" and same_path(path, folder):
                             raise PermissionError("baseline enumeration denied")
                         return real_iterdir(path)
 
                     def selective_scandir(path):
                         blocked = denied if failure == "partial" else folder
-                        if not child_ran and failure != "stat" and Path(path) == blocked:
+                        if not child_ran and failure != "stat" and same_path(path, blocked):
                             raise PermissionError(13, "baseline traversal denied", str(blocked))
                         return real_scandir(path)
 
@@ -2428,7 +2427,7 @@ class DumpSettleTest(unittest.TestCase):
         with path.open("r+b") as handle:
             handle.write(b"rewritten")
         with mock.patch.object(Path, "stat", lambda candidate, *a, **kw:
-                               original_stat if candidate == path else real_stat(candidate, *a, **kw)):
+                               original_stat if same_path(candidate, path) else real_stat(candidate, *a, **kw)):
             after = rq.snapshot_files(self.folder, False)
         self.assertEqual(rq.changed_files(before, after), [str(path)])
 
@@ -2491,7 +2490,7 @@ class DumpSettleTest(unittest.TestCase):
                             os.utime(path, ns=(original_stat.st_atime_ns, original_stat.st_mtime_ns))
                             # Model deferred change times as well as a restored mtime.
                             with mock.patch.object(Path, "stat", lambda candidate, *a, **kw:
-                                                   original_stat if candidate == path else
+                                                   original_stat if same_path(candidate, path) else
                                                    real_stat(candidate, *a, **kw)):
                                 with self.track_reads() as reads:
                                     after = self.ordered_snapshot(list(reversed(first)), recursive, before)
@@ -2631,7 +2630,7 @@ class DumpSettleTest(unittest.TestCase):
         real_open = Path.open
 
         def denied(candidate, *args, **kwargs):
-            if candidate == path:
+            if same_path(candidate, path):
                 raise PermissionError("baseline read denied")
             return real_open(candidate, *args, **kwargs)
 
@@ -3067,7 +3066,7 @@ class DumpCopyTest(unittest.TestCase):
 
                 with mock.patch.object(rq, "SNAPSHOT_FILE_READ_BYTES", 8), \
                         mock.patch.object(Path, "stat", lambda candidate, *args, **kwargs:
-                                          original_stat if candidate == path else
+                                          original_stat if same_path(candidate, path) else
                                           real_stat(candidate, *args, **kwargs)), \
                         mock.patch.object(rq.os, "fstat", side_effect=lambda descriptor:
                                           original_stat if descriptor in descriptors else real_fstat(descriptor)), \
@@ -3110,7 +3109,7 @@ class DumpCopyTest(unittest.TestCase):
 
             errors = []
             with mock.patch.object(Path, "stat", lambda candidate, *args, **kwargs:
-                                   concealed if candidate == path else real_stat(candidate, *args, **kwargs)):
+                                   concealed if same_path(candidate, path) else real_stat(candidate, *args, **kwargs)):
                 self.assertEqual(self.collect(after, opener=open_source, errors=errors, deadline=1.5), [])
         self.assertEqual(self.now, 1.5)
         self.assertEqual(len(errors), 1)
@@ -3162,7 +3161,7 @@ class DumpCopyTest(unittest.TestCase):
         with mock.patch.object(rq, "SNAPSHOT_FILE_READ_BYTES", 8), \
                 mock.patch.object(rq, "COPY_CHUNK_BYTES", 8), \
                 mock.patch.object(Path, "stat", lambda candidate, *args, **kwargs:
-                                  original_stat if candidate == path else
+                                  original_stat if same_path(candidate, path) else
                                   real_stat(candidate, *args, **kwargs)), \
                 mock.patch.object(rq.os, "fstat", side_effect=lambda descriptor:
                                   original_stat if descriptor in source_descriptors else
@@ -4194,7 +4193,7 @@ class QualificationSafetyTest(HarnessTestCase):
         real_stat = Path.stat
 
         def selective_stat(path, *args, **kwargs):
-            if path == denied:
+            if same_path(path, denied):
                 raise PermissionError("inspection denied")
             return real_stat(path, *args, **kwargs)
 
@@ -4223,7 +4222,7 @@ class QualificationSafetyTest(HarnessTestCase):
         real_mkdir = Path.mkdir
 
         def selective_mkdir(path, *args, **kwargs):
-            if path == folder:
+            if same_path(path, folder):
                 raise PermissionError("dump mkdir denied")
             return real_mkdir(path, *args, **kwargs)
 

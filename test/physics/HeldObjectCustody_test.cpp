@@ -148,7 +148,8 @@ struct Course {
         : reverse(reversed) {
         std::string error;
         if (!ItemCatalogue::parse(
-                R"({"schema":"luminumbra.game.items.v1","items":[{"id":"parcel","despawn_after":900,"payload":42}]})"
+                R"({"schema":"luminumbra.game.items.v1","items":[{"id":"parcel",)"
+                R"("mass_g":20000,"volume_ml":30000,"despawn_after":900,"payload":42}]})"
                 "\n",
                 catalogue,
                 error))

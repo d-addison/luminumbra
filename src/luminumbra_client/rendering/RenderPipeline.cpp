@@ -5,9 +5,7 @@
 #include "DiagnosticReadback.h"
 #include "ExposureModel.h" //  rendering: SelectRenderExposure (manual EV precedence)
 #include "FarLodSystem.h"
-#include "FarVolumeGlBackend.h"
 #include "FarWorldReplay.h"
-#include "FarWorldReplayGl.h"
 #include "FarWorldSessionController.h"
 #include "FroxelGrid.h" // froxel volume extent for the transient target plan
 #include "GBufferTargets.h"
@@ -22,7 +20,8 @@
 #include "RenderSystem.h"
 #include "RenderingDefaults.h"
 #include "SceneRenderScale.h"
-#include "SunLightModel.h"  //  rendering: SunIrradiance (transmittance-coupled sun magnitude)
+#include "SunLightModel.h" //  rendering: SunIrradiance (transmittance-coupled sun magnitude)
+#include "TerrainLayers.h"
 #include "TimeOfDayModel.h" // Pure time-of-day policy helpers.
 #include "UploadBudget.h"
 #include "WeatherOverlayModel.h"
@@ -39,12 +38,14 @@
 #include "luminumbra_common/core/DeterministicMath.h"
 #include "luminumbra_common/core/Environment.h"
 #include "luminumbra_common/core/GraphicsPresets.h"
+#include "luminumbra_common/materials/PhysicalMaterial.h"
 #include "luminumbra_common/persistence/CreatedWorldArtifacts.h"
 #include "luminumbra_common/systems/SHIELD_WorldSystem.h"
 #include "luminumbra_common/world/Chunk.h"
 #include "luminumbra_common/world/NearTerrainMeshSnapshot.h"
 #include "passes/AerialPass.h"
 #include "passes/DebugViewPass.h" // render-only G-buffer debug visualizer (default-OFF)
+#include "passes/DecalBoxPass.h"  // instanced oriented-box deferred decals (default-OFF)
 #include "passes/FoliagePass.h"
 #include "passes/FroxelPass.h"
 #include "passes/GBufferPass.h"
@@ -69,6 +70,8 @@
 #include "rendering/Shader.h"
 #include "rendering/TreeImpostorPolicy.h"
 #include "rendering/rhi/gl/Resources.h"
+#include "rhi/FarDraw.h"
+#include "rhi/Replay.h"
 #include <GLFW/glfw3.h>
 #include <algorithm>
 #include <array>
@@ -223,6 +226,7 @@ RenderPipeline::RenderPipeline()
     , m_foliage_pass(std::make_unique<FoliagePass>())
     , m_plant_procgen_pass(std::make_unique<PlantProcgenPass>())
     , m_ground_decal_pass(std::make_unique<GroundDecalPass>())
+    , m_decal_box_pass(std::make_unique<DecalBoxPass>())
     , m_debug_view_pass(std::make_unique<DebugViewPass>())
     , m_post_pass(std::make_unique<PostPass>())
     , m_aerial_pass(std::make_unique<AerialPass>())
@@ -326,6 +330,17 @@ void RenderPipeline::UpdateScentDecals(const ScentFieldRenderMirror& mirror) {
         m_ground_decal_pass->update_scent(mirror);
 }
 
+// Box decals: render-only, derived from retained part state each frame (docs/decals.md).
+void RenderPipeline::SetDecalInstances(std::vector<DecalWorldInstance> instances) {
+    if (m_decal_box_pass)
+        m_decal_box_pass->set_instances(std::move(instances));
+}
+
+void RenderPipeline::SetDecalQuality(Materials::DecalQuality quality) {
+    if (m_decal_box_pass)
+        m_decal_box_pass->set_quality(quality);
+}
+
 // Render-only debug-view override (0 = off). Never feeds world_hash.
 void RenderPipeline::set_debug_view(int mode) {
     if (m_debug_view_pass)
@@ -401,7 +416,7 @@ bool RenderPipeline::startup(u32 screen_width,
     try {
         // startup runs after successful GL loading, with the client context
         // current. Never capture a GL context in the independent constructor.
-        m_far_world->InstallBackend(std::make_unique<FarVolumeGlDriver>());
+        m_far_world->InstallBackend(Rhi::make_far_volume_driver());
         set_default_shadow_cascade_splits(m_shadow_pass->shadow_map());
 
         init_shaders();
@@ -426,8 +441,23 @@ bool RenderPipeline::startup(u32 screen_width,
         m_foliage_pass->use_rendered_ground();
         m_plant_procgen_pass->init_buffers(); //  dedicated procgen plant VAO/VBO/EBO
         m_ground_decal_pass->init_buffers();  // decal VAO + lazy scent texture
-        m_debug_view_pass->init_buffers();    // render-only debug-view VAO (default-OFF)
+        m_decal_box_pass->init_buffers();     // box-decal VAO, instance UBO, atlas
+        if (!m_decal_manifest) {
+            // Optional data: a missing or invalid manifest leaves the pass inactive, which
+            // issues no GL call (the scene stays byte-identical).
+            try {
+                m_decal_manifest =
+                    std::make_unique<Materials::DecalManifest>(Materials::DecalManifest::LoadFile(
+                        (m_root_path / "data/common/decal_stamps.json").string()));
+            } catch (const std::invalid_argument&) {
+                m_decal_manifest.reset();
+            }
+        }
+        if (m_decal_manifest)
+            m_decal_box_pass->configure(*m_decal_manifest);
+        m_debug_view_pass->init_buffers(); // render-only debug-view VAO (default-OFF)
         load_material_texture_lut();
+        load_surface_profiles();
         init_terrain_textures();
         init_skinned_texture_array();
         if (m_staticModelContentEnabled)
@@ -1151,6 +1181,7 @@ RenderContext RenderPipeline::make_ground_decal_context(const Camera& camera) {
 // per-frame wall-clock snapshot that feeds u_time leaf sway). Render-only.
 RenderContext RenderPipeline::make_plant_context() {
     RenderContext ctx;
+    ctx.surface_weather = &m_surfaceWeather;
     ctx.frozen_replay = m_far_world_paired;
     ctx.set_gbuffer_depth_contract(m_frame_far_selection.effective == FarWorldMode::Ladder,
                                    m_frame_prepared.projection,
@@ -1196,6 +1227,7 @@ RenderContext RenderPipeline::make_particle_context(const Camera& camera) {
 // sun/ambient/moon/cloud light state, screen, per-frame time for shader sway).
 RenderContext RenderPipeline::make_foliage_context(const Camera& camera) {
     RenderContext ctx;
+    ctx.surface_weather = &m_surfaceWeather;
     ctx.frozen_replay = m_far_world_paired;
     ctx.camera = &camera;
     ctx.screen_width = m_screen_width;
@@ -1339,6 +1371,7 @@ RenderContext RenderPipeline::make_lighting_context(const Camera& camera) {
 // skybox_draws bump rides ctx.skybox_draw_counter (Group M out-pointer).
 RenderContext RenderPipeline::make_skybox_context(const Camera& camera) {
     RenderContext ctx;
+    ctx.surface_weather = &m_surfaceWeather;
     ctx.frozen_replay = m_far_world_paired;
     ctx.set_gbuffer_depth_contract(m_frame_far_selection.effective == FarWorldMode::Ladder,
                                    m_frame_prepared.projection,
@@ -1507,6 +1540,7 @@ RenderContext RenderPipeline::make_luminance_meter_context() {
 RenderContext RenderPipeline::make_gbuffer_context(const Camera& camera,
                                                    const glm::vec4 frustum_planes[6]) {
     RenderContext ctx;
+    ctx.surface_weather = &m_surfaceWeather;
     ctx.frozen_replay = m_far_world_paired;
     ctx.set_gbuffer_depth_contract(m_frame_far_selection.effective == FarWorldMode::Ladder,
                                    m_frame_prepared.projection,
@@ -2868,6 +2902,9 @@ void RenderPipeline::finish_gpu_pass_timer_frame() {
 
 void RenderPipeline::gather_lights(entt::registry& registry, const glm::vec3& camera_pos) {
     m_point_lights_this_frame.clear();
+    m_landmarks.clear();
+    if (m_authored_draws)
+        OfferAuthoredLights(m_landmarks, *m_authored_draws, camera_pos);
     auto view =
         registry
             .view<const Components::TransformComponent, const Components::PointLightComponent>();
@@ -2886,9 +2923,17 @@ void RenderPipeline::gather_lights(entt::registry& registry, const glm::vec3& ca
         light.color = light_data.color;
         light.radius = light_data.radius;
         light.intensity = light_data.intensity;
+        if (const auto* cave = registry.try_get<CaveLightSite>(entity)) {
+            OfferLandmark(m_landmarks, {cave->site, light, {}}, camera_pos);
+            continue;
+        }
         const glm::vec3 d =
             glm::vec3(light.position.x, light.position.y, light.position.z) - camera_pos;
         cands.push_back({light, glm::dot(d, d)});
+    }
+    for (const auto& landmark : m_landmarks) {
+        const auto delta = landmark.light.position - camera_pos;
+        cands.push_back({landmark.light, glm::dot(delta, delta)});
     }
     if (static_cast<int>(cands.size()) > MAX_POINT_LIGHTS) {
         std::nth_element(
@@ -3066,7 +3111,8 @@ void RenderPipeline::render_frame(entt::registry& registry,
         diagnostic_frame && scope && !deferred_only_capture) {
         if ((m_plant_procgen_pass && m_plant_procgen_pass->enabled() &&
              m_plant_procgen_pass->index_count() > 0) ||
-            (m_ground_decal_pass && m_ground_decal_pass->active())) {
+            (m_ground_decal_pass && m_ground_decal_pass->active()) ||
+            (m_decal_box_pass && m_decal_box_pass->active())) {
             scope->unsupported("later_deferred_contributors");
         }
         // Forward contributors are not represented by the deferred surface plane.
@@ -3167,7 +3213,7 @@ bool RenderPipeline::render_far_world_off_pair(const Camera& camera) {
                        history_matches) != FarReplayRefusal::None)
         return false;
     static_assert(std::is_nothrow_swappable_v<RenderContext>);
-    auto gl = MakeFarWorldReplayGlAccess();
+    auto state = Rhi::make_replay_state();
     std::unique_ptr<RenderView> authored_view;
     bool replay_ready = false;
     const ReplayRollback release_replay(
@@ -3182,7 +3228,7 @@ bool RenderPipeline::render_far_world_off_pair(const Camera& camera) {
         }
     });
     RunFarWorldReplay(
-        *gl,
+        *state,
         [this, &authored_view] {
             // Allocate/copy before begin. Rollback uses swaps and scalar assignments only.
             return [this,
@@ -3436,7 +3482,7 @@ void RenderPipeline::prepare_frame(entt::registry& registry,
         m_taau_jitter_ndc = glm::vec2(0.0f);
     }
 
-    m_waterfall_pass->update_liveness(world_system, m_particle_pass.get());
+    m_waterfall_pass->update_liveness(world_system, m_particle_pass.get(), camera.Position);
 
     // particle MOTION advances in prepare (once per frame), so the
     // dispatch below only draws — running dispatch twice must not double-advance
@@ -3666,7 +3712,75 @@ void RenderPipeline::execute_stage_shadow(const Camera& camera) {
                static_cast<GLsizei>(m_internal_height)); // scene renders at internal res
 }
 
+void RenderPipeline::load_surface_profiles() {
+    auto& frame = m_surfaceWeather;
+    frame.profiles.clear();
+    const auto finish = [&](const char* name, double retention) {
+        frame.profiles[name] = glm::vec4(static_cast<float>(retention), 0.32f, -0.20f, 0.004f);
+    };
+    finish("matte_dielectric", LUMINUMBRA_RETENTION_matte_dielectric);
+    finish("painted_worn_metal", LUMINUMBRA_RETENTION_painted_worn_metal);
+    finish("glass", LUMINUMBRA_RETENTION_glass);
+    Filesystem::ContentInput input(m_root_path / "data/common/physical_materials.json");
+    if (input) {
+        const std::string bytes(std::istreambuf_iterator<char>(input), {});
+        const auto registry = Materials::PhysicalMaterialRegistry::Parse(bytes);
+        for (const auto& material : registry.Materials()) {
+            const auto& wet = material.wetness;
+            frame.profiles[material.id] = {
+                wet.retention, wet.darkening, wet.roughnessDelta, wet.dryingRatePerS};
+        }
+    }
+    frame.ground = glm::mat4(frame.Profile("stone"),
+                             frame.Profile("soil"),
+                             frame.Profile("fibre"),
+                             frame.Profile("soil"));
+}
+
+void RenderPipeline::prepare_surface_weather(const Camera& camera) {
+    const auto weather =
+        ResolveWeatherOverlayState(m_weather_state, m_weather_type, m_weather_intensity);
+    auto& frame = m_surfaceWeather;
+    frame.Prepare(weather.surface, weather.wetness);
+    frame.roof = glm::vec4(0);
+    if (!weather.surface.tick && weather.wetness <= 0.0f)
+        return;
+
+    // Coarse top-down sky visibility near the viewer. World-space samples
+    // stay registered as the camera rotates. AO handles smaller crevices.
+    constexpr float step = 3.0f;
+    const float left = (std::floor(camera.Position.x / step) - 1.5f) * step;
+    const float top = (std::floor(camera.Position.z / step) - 1.5f) * step;
+    frame.roof = {left, top, 1 / step, 1};
+    for (int row = 0; row < 4; ++row) {
+        for (int col = 0; col < 4; ++col) {
+            const float x = left + step * static_cast<float>(col);
+            const float z = top + step * static_cast<float>(row);
+            frame.heights[row][col] = m_frame_prepared.world_system->GetTerrainHeightAt(x, z);
+        }
+    }
+    if (m_authored_draws) {
+        for (const auto& draw : m_authored_draws->draws) {
+            const auto& box = draw.world_bounds;
+            if (box.maximum[0] < left || box.maximum[2] < top || box.minimum[0] > left + 3 * step ||
+                box.minimum[2] > top + 3 * step)
+                continue;
+            for (int row = 0; row < 4; ++row) {
+                for (int col = 0; col < 4; ++col) {
+                    const float x = left + step * static_cast<float>(col);
+                    const float z = top + step * static_cast<float>(row);
+                    if (box.minimum[0] <= x && x <= box.maximum[0] && box.minimum[2] <= z &&
+                        z <= box.maximum[2])
+                        frame.heights[row][col] =
+                            std::max(frame.heights[row][col], static_cast<float>(box.maximum[1]));
+                }
+            }
+        }
+    }
+}
+
 void RenderPipeline::execute_stage_gbuffer(const Camera& camera) {
+    prepare_surface_weather(camera);
     entt::registry& registry = *m_frame_prepared.registry;
     glm::vec4 frustum_planes[6];
     std::memcpy(frustum_planes, m_frame_prepared.frustum_planes, sizeof(frustum_planes));
@@ -3873,6 +3987,13 @@ void RenderPipeline::execute_stage_ground_decals(const Camera& camera) {
             GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1, GL_COLOR_ATTACHMENT2, GL_COLOR_ATTACHMENT3};
         glDrawBuffers(4, gd_restore);
         glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    }
+    // Box decals: albedo + reoriented normal + roughness delta (docs/decals.md, {#decals}).
+    // active() is false for an empty set or quality Off, so such scenes issue no GL call here.
+    if (m_decal_box_pass && m_decal_box_pass->active()) {
+        PreserveReplayObject(ReplayObjectKind::Framebuffer, m_gbuffer_pass->gbuffer().fbo_id);
+        m_decal_box_pass->execute(
+            make_ground_decal_context(camera), m_gbuffer_pass->gbuffer(), camera.GetViewMatrix());
     }
 }
 
@@ -4885,6 +5006,7 @@ void RenderPipeline::init_shaders() {
     m_foliage_pass->init_compute(m_root_path); //  #4: GPU grass scatter (graceful CPU fallback)
     m_plant_procgen_pass->init_shader(m_root_path); //  procedural plant G-buffer shader
     m_ground_decal_pass->init_shader(m_root_path);  // pheromone decal shader
+    m_decal_box_pass->init_shader(m_root_path);     // box decal shader
     m_debug_view_pass->init_shader(m_root_path);    // render-only G-buffer debug shader
     m_shadow_pass->init_shader(m_root_path);
     m_ssao_pass->init_shaders(m_root_path);
@@ -5284,6 +5406,9 @@ void RenderPipeline::cleanup_gpu_resources() {
     if (m_ground_decal_pass) {
         m_ground_decal_pass->destroy_buffers();
     } //
+    if (m_decal_box_pass) {
+        m_decal_box_pass->destroy_buffers();
+    }
     if (m_debug_view_pass) {
         m_debug_view_pass->destroy_buffers();
     } // render-only debug view
@@ -5344,6 +5469,9 @@ void RenderPipeline::cleanup_gpu_resources() {
     if (m_ground_decal_pass) {
         m_ground_decal_pass->reset_shader();
     } //
+    if (m_decal_box_pass) {
+        m_decal_box_pass->reset_shader();
+    }
     if (m_debug_view_pass) {
         m_debug_view_pass->reset_shader();
     } // render-only debug view
@@ -6100,25 +6228,7 @@ void RenderPipeline::init_terrain_textures() {
     // the whole terrain set stays far inside the 96 MB residency budget. Texture
     // arrays (not bindless) per documented design.
     //
-    // Layer order matches the material LUT texture_layer/normal_layer columns:
-    //   layer 0 Stone, 1 Soil, 2 Grass, 3 Sand, 4 Deepslate.
-    struct TerrainLayerAssets {
-        const char* albedo;
-        const char* normal;
-    };
-    const std::array<TerrainLayerAssets, 5> assets = {{
-        {"data/textures/terrain/rock/rock_albedo_1024.ltex",
-         "data/textures/terrain/rock/rock_normal_1024.ltex"},
-        {"data/textures/terrain/soil/soil_albedo_1024.ltex",
-         "data/textures/terrain/soil/soil_normal_1024.ltex"},
-        {"data/textures/terrain/grass/grass_albedo_1024.ltex",
-         "data/textures/terrain/grass/grass_normal_1024.ltex"},
-        {"data/textures/terrain/sand/sand_albedo_1024.ltex",
-         "data/textures/terrain/sand/sand_normal_1024.ltex"},
-        {"data/textures/terrain/deepslate/deepslate_albedo_1024.ltex",
-         "data/textures/terrain/deepslate/deepslate_normal_1024.ltex"},
-    }};
-
+    const auto& assets = kTerrainLayers;
     const int res = kTerrainTextureResolution;
     const int layer_count = static_cast<int>(assets.size());
     m_terrain_texture_fallback_layers = 0;
@@ -6263,13 +6373,6 @@ void RenderPipeline::init_terrain_textures() {
     // order matches albedo/normal. A missing layer falls back to flat 0.85
     // (the design roughness default) and clears m_terrainRoughnessValid so the
     // shader keeps the per-material scalar rather than a wrong constant.
-    const std::array<const char*, 5> roughness_assets = {{
-        "data/textures/terrain/rock/rock_roughness_1024.ltex",
-        "data/textures/terrain/soil/soil_roughness_1024.ltex",
-        "data/textures/terrain/grass/grass_roughness_1024.ltex",
-        "data/textures/terrain/sand/sand_roughness_1024.ltex",
-        "data/textures/terrain/deepslate/deepslate_roughness_1024.ltex",
-    }};
     glGenTextures(1, &m_terrainRoughnessArray);
 
     glBindTexture(GL_TEXTURE_2D_ARRAY, m_terrainRoughnessArray);
@@ -6287,7 +6390,7 @@ void RenderPipeline::init_terrain_textures() {
     int roughness_fallbacks = 0;
     for (int i = 0; i < layer_count; ++i) {
         LtexCpuImage img;
-        if (load_ltex_cpu_image(m_root_path / roughness_assets[static_cast<size_t>(i)], img) &&
+        if (load_ltex_cpu_image(m_root_path / assets[static_cast<size_t>(i)].roughness, img) &&
             img.width == static_cast<uint32_t>(res) && img.height == static_cast<uint32_t>(res) &&
             img.channels == 4u) {
             glTexSubImage3D(GL_TEXTURE_2D_ARRAY,
@@ -6316,7 +6419,7 @@ void RenderPipeline::init_terrain_textures() {
                             flat.data());
             ++roughness_fallbacks;
             LUMINUMBRA_CORE_ERROR("Terrain roughness: failed to load.ltex layer '{}'",
-                                  roughness_assets[static_cast<size_t>(i)]);
+                                  assets[static_cast<size_t>(i)].roughness);
         }
     }
     glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
@@ -6603,6 +6706,9 @@ void RenderPipeline::register_static_model_textures() {
             tex.alphaTest = m.value("alpha_test", false);
             tex.doubleSided = m.value("double_sided", tex.alphaTest);
             tex.metallicFactor = std::clamp(m.value("metallic_factor", 1.0f), 0.0f, 1.0f);
+            tex.physicalMaterial = m.value("physical_material",
+                                           m.value("finish", tex.alphaTest ? "fibre" : "wood_dry"));
+            tex.retentionMask = m.value("retention_mask", false);
             m_staticModelTextures[mesh] = tex;
         }
         LUMINUMBRA_CORE_INFO("Static-model textures registered ({} models).",
@@ -6804,11 +6910,7 @@ void RenderPipeline::init_material_lut() {
         const int tl = m_material_texture_lut.texture_layer[static_cast<size_t>(id)];
         const int nl = m_material_texture_lut.normal_layer[static_cast<size_t>(id)];
         const float tiling = m_material_texture_lut.tiling[static_cast<size_t>(id)];
-        const bool has_tex = tl >= 0;
-        row1(id) = glm::vec4(has_tex ? static_cast<float>(tl) / 255.0f : 0.0f,
-                             (nl >= 0) ? static_cast<float>(nl) / 255.0f : 0.0f,
-                             glm::clamp(tiling / 64.0f, 0.0f, 1.0f),
-                             has_tex ? 1.0f : 0.0f);
+        row1(id) = TerrainTextureRow(tl, nl, tiling);
         const float ei = m_material_texture_lut.emissive_intensity[static_cast<size_t>(id)];
         //  row2.G carries the per-material albedo multiplier
         // (default 1.0). The G-buffer samples it and scales the baked textured

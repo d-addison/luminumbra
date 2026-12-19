@@ -7,6 +7,7 @@
 #include "luminumbra_client/rendering/ExposureModel.h"
 #include "luminumbra_client/rendering/SunLightModel.h"
 #include "luminumbra_client/rendering/TimeOfDayModel.h"
+#include "luminumbra_common/systems/SurfaceWeather.h"
 
 #include <algorithm>
 #include <array>
@@ -19,6 +20,7 @@
 #include <fstream>
 #include <ios>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -162,8 +164,33 @@ protected:
         }
         return shader;
     }
+    // Production Shader.cpp expands quoted includes before compilation. Each included file
+    // is read through Source(), so the capture records it like any other consumed input.
+    static std::string ExpandIncludes(const std::string& source) {
+        constexpr std::string_view directive = "#include \"";
+        std::string expanded;
+        std::size_t cursor = 0;
+        while (cursor < source.size()) {
+            std::size_t end = source.find('\n', cursor);
+            if (end == std::string::npos) {
+                end = source.size();
+            }
+            const std::string_view line(source.data() + cursor, end - cursor);
+            const std::size_t close = line.find('"', directive.size());
+            if (line.substr(0, directive.size()) == directive && close != std::string_view::npos) {
+                const std::string name(line.substr(directive.size(), close - directive.size()));
+                expanded += Source("res/shaders/" + name);
+                expanded += '\n';
+            } else {
+                expanded.append(line);
+                expanded += '\n';
+            }
+            cursor = end + 1;
+        }
+        return expanded;
+    }
     static GLuint Compile(GLenum stage, const std::string& filename) {
-        return CompileSource(stage, Source("res/shaders/" + filename), filename);
+        return CompileSource(stage, ExpandIncludes(Source("res/shaders/" + filename)), filename);
     }
     static GLuint Link(GLuint vertex, GLuint fragment = 0) {
         const GLuint linkedProgram = glCreateProgram();
@@ -561,6 +588,88 @@ TEST_F(ShaderScene, MaterialLinearReferenceAndOcclusionBlend) {
     ASSERT_EQ(glGetError(), GL_NO_ERROR);
     ASSERT_FALSE(HasFailure());
     Save("material", pixels);
+    // Keep the original reference dry. The same framebuffer and texel are now
+    // measured before lighting, including roughness which the RGB image omits.
+    glReadBuffer(GL_COLOR_ATTACHMENT2);
+    glDisableVertexAttribArray(1);
+    const auto tile =
+        [&](float up, float retention, float film, float pores, float dust = 0, float moss = 0) {
+            glVertexAttrib3f(1, 0, up, up == 0 ? 1.0f : 0.0f);
+            glUniform4f(glGetUniformLocation(program, "u_surfaceHistory"), film, pores, dust, moss);
+            glUniform4f(
+                glGetUniformLocation(program, "u_surfaceResponse"), retention, .4f, -.2f, .004f);
+            glDrawArrays(GL_TRIANGLES, 0, 3);
+            std::array<float, 4> result{};
+            glReadPixels(64, 64, 1, 1, GL_RGBA, GL_FLOAT, result.data());
+            return result;
+        };
+    glUniform1f(Uniform("u_occlusionStrength"), 0);
+    glUniform1f(Uniform("u_roughnessFactor"), 1);
+    // Capture one tile through the actual fixed-tick weather model. Each
+    // phase keeps the same lighting, texture and geometric normal.
+    Luminumbra::Systems::SurfaceHistory history;
+    const auto capture = [&](const char* label) {
+        const auto sample = tile(1, 1, history.film, history.pores, history.dust, history.moss);
+        glReadPixels(0, 0, Size, Size, GL_RGB, GL_FLOAT, pixels.data());
+        Save(label, pixels);
+        return sample;
+    };
+    const auto dry = capture("surface-dry");
+    for (int tick = 0; tick < 360; ++tick)
+        history.Step({.rain = 1});
+    const auto wet = capture("surface-rain");
+    for (int tick = 0; tick < 600; ++tick)
+        history.Step({.temperature = 1, .wind = 1, .sun = 1});
+    const auto drying = capture("surface-drying");
+    const auto sealed = tile(1, 0, 1, 1);
+    const float darkening = 1 - wet[0] / dry[0];
+    const float gloss = dry[3] - wet[3];
+    RecordProperty("darkening", std::to_string(darkening));
+    RecordProperty("roughness_drop", std::to_string(gloss));
+    EXPECT_GT(darkening, .25f);
+    EXPECT_LE(darkening, .45f);
+    EXPECT_GT(gloss, .12f);
+    EXPECT_LE(gloss, .30f);
+    RecordProperty("porous_sealed_albedo_difference", std::to_string(sealed[0] - wet[0]));
+    RecordProperty("porous_sealed_roughness_difference", std::to_string(sealed[3] - wet[3]));
+    EXPECT_GT(sealed[0] - wet[0], .015f);
+    EXPECT_GT(sealed[3] - wet[3], .04f);
+    EXPECT_GT(drying[0], wet[0]);
+    EXPECT_LT(drying[0], dry[0]);
+    EXPECT_GT(drying[3], wet[3]);
+    EXPECT_LT(drying[3], dry[3]);
+    EXPECT_EQ(tile(-1, 1, 1, 1), dry);
+    EXPECT_EQ(tile(1, 1, 0, 0), dry);
+    // The regional sample overrides a dry global history inside its
+    // window and falls back to global away from the anchor.
+    std::array<float, 16> rain{};
+    rain.fill(1);
+    glUniformMatrix4fv(Uniform("u_surfaceFilm"), 1, GL_FALSE, rain.data());
+    glUniform3f(Uniform("u_surfaceGrid"), -1, -1, 1);
+    EXPECT_EQ(tile(1, 1, 0, 0), wet);
+    glUniform3f(Uniform("u_surfaceGrid"), 10, 10, 1);
+    EXPECT_EQ(tile(1, 1, 0, 0), dry);
+    glUniform3f(Uniform("u_surfaceGrid"), 0, 0, 0);
+    const auto dusty = tile(1, 1, 0, 0, 1);
+    RecordProperty("dust_red_gain", std::to_string(dusty[0] - dry[0]));
+    EXPECT_GT(dusty[0], dry[0] + .01f);
+    EXPECT_LT(dusty[0], dry[0] + .06f);
+    EXPECT_EQ(tile(0, 1, 0, 0, 1), dry);
+    EXPECT_EQ(tile(1, 1, 1, 1, 1), wet);
+    EXPECT_EQ(tile(0, 1, 1, 1, 0, 1), tile(0, 1, 1, 1));
+    glUniform1f(Uniform("u_occlusionStrength"), 1);
+    const auto shaded = tile(0, 1, 1, 1);
+    const auto mossy = tile(0, 1, 1, 1, 0, 1);
+    RecordProperty("moss_blue_drop", std::to_string(shaded[2] - mossy[2]));
+    EXPECT_LT(mossy[2], shaded[2] - .01f);
+    EXPECT_GT(mossy[2], shaded[2] * .81f);
+    EXPECT_EQ(tile(-1, 1, 1, 1, 0, 1), dry);
+    EXPECT_EQ(tile(0, 1, 0, 0, 0, 1), dry);
+    glUniform4f(glGetUniformLocation(program, "u_surfaceRoof"), -1, -1, 2, 1);
+    constexpr auto roof = std::to_array<float>({5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5});
+    glUniformMatrix4fv(glGetUniformLocation(program, "u_surfaceHeights"), 1, GL_FALSE, roof.data());
+    EXPECT_EQ(tile(1, 1, 1, 1), dry);
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
     ASSERT_FALSE(HasFatalFailure());
     ResetTargets();
     NormalDecode();
@@ -786,6 +895,33 @@ TEST_F(ShaderScene, TerrainMaterialTransition) {
     ASSERT_EQ(glGetError(), GL_NO_ERROR);
     ASSERT_FALSE(HasFailure());
     Save("terrain-blend", pixels);
+    // Use the production terrain blend with the same dry reflectance on
+    // adjacent faces. Only the orientation and water history change.
+    glActiveTexture(GL_TEXTURE0);
+    for (std::size_t id = 1; id <= 5; ++id) {
+        lut[4 * id + 1] = .8f;
+        lut[4 * id + 2] = 1;
+    }
+    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 256, 4, GL_RGBA, GL_FLOAT, lut.data());
+    const auto roughness = [&](float y, float z, float water) {
+        glVertexAttrib3f(1, 0, y, z);
+        glUniform4f(glGetUniformLocation(program, "u_surfaceHistory"), water, water, 0, 0);
+        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+        std::array<float, 4> result{};
+        glReadPixels(64, 64, 1, 1, GL_RGBA, GL_FLOAT, result.data());
+        return result[3];
+    };
+    const float pool = roughness(1, 0, 1);
+    const float steep = roughness(.6f, .8f, 1);
+    RecordProperty("flat_roughness", std::to_string(pool));
+    RecordProperty("steep_roughness", std::to_string(steep));
+    EXPECT_GE(pool, .05f);
+    EXPECT_LE(pool, .12f);
+    EXPECT_GT(steep, .5f);
+    EXPECT_LT(steep, .8f);
+    EXPECT_GT(roughness(1, 0, .4f), .5f);
+    EXPECT_FLOAT_EQ(roughness(1, 0, 0), .8f);
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
     ASSERT_FALSE(HasFatalFailure());
 
     // Across the pond bank, Soil gives way to Grass along X. World Y spans
@@ -1029,6 +1165,34 @@ void ShaderScene::ShrubLeafReflectanceCutoutAndScaledNormals() {
     ASSERT_FALSE(HasFailure());
     Save("shrub-leaf", albedo);
     Save("shrub-normal", normals);
+
+    // Reuse the instanced UV path. With only pore water remaining, an
+    // opted-in black mask seals the tile. Unused alpha must have no effect.
+    glViewport(0, 0, Size, Size);
+    glReadBuffer(GL_COLOR_ATTACHMENT2);
+    glVertexAttrib3f(1, 0, 1, 0);
+    glUniform1i(Uniform("u_leafSurface"), 0);
+    glUniform1i(Uniform("u_alphaTest"), 0);
+    glUniform1i(Uniform("u_skinnedAlbedoLayer"), 0);
+    glUniform4f(Uniform("u_surfaceResponse"), 1, .4f, -.2f, .004f);
+    glActiveTexture(GL_TEXTURE1);
+    const auto masked = [&](float mask, bool enabled) {
+        const std::array<float, 4> texel{1, .75f, 0, mask};
+        glTexSubImage3D(GL_TEXTURE_2D_ARRAY, 0, 0, 0, 0, 1, 1, 1, GL_RGBA, GL_FLOAT, texel.data());
+        glUniform1i(Uniform("u_retentionMask"), enabled ? 1 : 0);
+        glDrawArraysInstanced(GL_TRIANGLE_STRIP, 0, 4, 1);
+        std::array<float, 4> result{};
+        glReadPixels(64, 64, 1, 1, GL_RGBA, GL_FLOAT, result.data());
+        return result;
+    };
+    const auto dry = masked(0, false);
+    glUniform4f(Uniform("u_surfaceHistory"), 0, 1, 0, 0);
+    const auto porous = masked(1, true);
+    EXPECT_EQ(masked(0, true), dry);
+    EXPECT_EQ(masked(0, false), porous);
+    EXPECT_GT(dry[0] - porous[0], .25f);
+    EXPECT_GT(dry[3] - porous[3], .1f);
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
 }
 
 TEST_F(ShaderScene, NightSkyHorizonAndRadialStars) {
@@ -1621,6 +1785,10 @@ void ShaderScene::GrassPrefixParity() {
 }
 
 TEST_F(ShaderScene, GrassHasSeparatedBladesAndClutterHasCutoutCorners) {
+    const auto plants = Link(Compile(GL_VERTEX_SHADER, "plant_procgen.vert"),
+                             Compile(GL_FRAGMENT_SHADER, "plant_procgen.frag"));
+    ASSERT_NE(plants, 0u);
+    glDeleteProgram(plants);
     program = Link(Compile(GL_VERTEX_SHADER, "foliage.vert"),
                    Compile(GL_FRAGMENT_SHADER, "foliage.frag"));
     ASSERT_NE(program, 0u);
@@ -1655,7 +1823,7 @@ TEST_F(ShaderScene, GrassHasSeparatedBladesAndClutterHasCutoutCorners) {
     ASSERT_EQ(glCheckFramebufferStatus(GL_FRAMEBUFFER), GL_FRAMEBUFFER_COMPLETE);
     glDisable(GL_CULL_FACE);
     glViewport(0, 0, Size, Size);
-    // Three fixed draws, each with 12 vertices and a 128-square RGBA readback.
+    // Four fixed draws, each with 12 vertices and a 128-square RGBA readback.
     std::array<float, PixelCount * 4> pixels{};
     const auto alpha = [&pixels](int x, int y) {
         return pixels[(static_cast<std::size_t>(y) * Size + static_cast<std::size_t>(x)) * 4 + 3];
@@ -1697,6 +1865,14 @@ TEST_F(ShaderScene, GrassHasSeparatedBladesAndClutterHasCutoutCorners) {
         }
     }
 
+    const auto centre = (64 * Size + 64) * 4;
+    const float dryGreen = pixels[centre + 1];
+    glUniform4f(Uniform("u_surfaceResponse"), 1, .4f, -.2f, .004f);
+    glUniform4f(Uniform("u_surfaceHistory"), 1, 1, 0, 0);
+    draw(0);
+    EXPECT_LT(pixels[centre + 1], dryGreen * .95f);
+    EXPECT_GT(alpha(64, 64), .9f);
+    EXPECT_EQ(alpha(18, 18), 0);
     glUniform3f(Uniform("u_cameraPos"), 0, 0, 30);
     draw(1);
     ASSERT_FALSE(HasFailure());

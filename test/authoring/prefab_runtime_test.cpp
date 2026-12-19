@@ -502,4 +502,77 @@ TEST_F(PrefabRuntimeTest, Full4096NodeChainIsIterativeAndBounded) {
     Publish();
     EXPECT_THROW(Load(), std::runtime_error);
 }
+// The wear channel is additive: plain LMSH prefabs stay valid, LMS3 prefabs carry
+// four extra bytes per vertex and a material may carry a validated `wear` object.
+TEST_F(PrefabRuntimeTest, PlainLmshMeshAndWearlessMaterialReportNoWear) {
+    const auto asset = Load();
+    const auto& draw = asset->nodes()[1].draws[0];
+    EXPECT_FALSE(draw.mesh->has_wear);
+    EXPECT_FALSE(draw.material->properties.contains("wear"));
+}
+
+TEST_F(PrefabRuntimeTest, LoadsBakedWearMeshAndResolvesFinishClassDefaults) {
+    auto& mesh = files[kMesh];
+    mesh[0] = 'L';
+    mesh[1] = 'M';
+    mesh[2] = 'S';
+    mesh[3] = '3';
+    for (unsigned byte : {255, 0, 255, 128, 0, 255, 100, 128, 0, 0, 255, 128})
+        Unsigned(mesh, byte, 1);
+    manifest["outputs"][kMesh]["format"] = "LMS3";
+    descriptor["materials"]["mat.copper"]["wear"] = {{"finish_class", "painted_worn_metal"},
+                                                     {"edge_gain", 0.4}};
+    Publish();
+    const auto asset = Load();
+    const auto& draw = asset->nodes()[1].draws[0];
+    EXPECT_TRUE(draw.mesh->has_wear);
+    EXPECT_EQ(draw.mesh->bytes, mesh);
+    const auto& wear = draw.material->properties.at("wear");
+    EXPECT_EQ(wear.at("edge_gain"), 0.4);
+    EXPECT_EQ(wear.at("layer_metallic"), 1.0);
+    EXPECT_EQ(wear.at("layer_contrast"), 3.0);
+    EXPECT_TRUE(wear.at("enabled").get<bool>());
+    // Every other key of the authored material is untouched.
+    EXPECT_EQ(draw.material->properties.at("roughness"), 0.3);
+}
+
+TEST_F(PrefabRuntimeTest, RefusesMalformedWearMeshesAndMaterials) {
+    const auto original_files = files;
+    const auto original_manifest = manifest;
+    const auto original_descriptor = descriptor;
+    auto baked = files[kMesh];
+    baked[3] = '3';
+    for (unsigned byte : {255, 0, 255, 128, 0, 255, 100, 128, 0, 0, 255, 128})
+        Unsigned(baked, byte, 1);
+    // LMS3 bytes under an LMSH manifest entry.
+    files[kMesh] = baked;
+    Publish();
+    EXPECT_THROW(Load(), std::runtime_error);
+    // LMS3 bytes that are one wear byte short.
+    manifest["outputs"][kMesh]["format"] = "LMS3";
+    files[kMesh] = baked;
+    files[kMesh].pop_back();
+    Publish();
+    EXPECT_THROW(Load(), std::runtime_error);
+    // LMSH bytes under an LMS3 manifest entry.
+    files = original_files;
+    manifest = original_manifest;
+    manifest["outputs"][kMesh]["format"] = "LMS3";
+    Publish();
+    EXPECT_THROW(Load(), std::runtime_error);
+    // Unknown wear key, out-of-range value, unknown finish class and a bad color.
+    for (const Json& wear : {Json{{"sparkle", 1}},
+                             Json{{"edge_gain", 2}},
+                             Json{{"finish_class", "chrome"}},
+                             Json{{"grime_color", {1, 2}}},
+                             Json{{"enabled", 1}},
+                             Json("on")}) {
+        files = original_files;
+        manifest = original_manifest;
+        descriptor = original_descriptor;
+        descriptor["materials"]["mat.copper"]["wear"] = wear;
+        Publish();
+        EXPECT_THROW(Load(), std::runtime_error) << wear.dump();
+    }
+}
 } // namespace

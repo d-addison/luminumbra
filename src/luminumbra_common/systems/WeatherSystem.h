@@ -1,6 +1,7 @@
 #pragma once
 
 #include "AmbientContinuation.h"
+#include "SurfaceWeather.h"
 
 // deterministic weather core (sim-authoritative).
 //
@@ -229,6 +230,11 @@ public:
     // Full replicated sample (category + precip + nearest-storm + advected wind).
     [[nodiscard]] WeatherSample SampleAt(const Vec3& world_pos) const;
 
+    // Presentation history is derived from completed weather ticks only.
+    [[nodiscard]] const SurfaceWeather& SurfaceState() const noexcept {
+        return m_surface;
+    }
+
     // The active storm cells (canonical order: spawn order, stable across the
     // tick). Consumed by  (strike schedule) +  (precip emitters).
     [[nodiscard]] const std::vector<StormCell>& StormCells() const;
@@ -367,6 +373,8 @@ private:
     Vec2 m_anchor_wind = Vec2(0.0f);
     WeatherCategory m_anchor_category = WeatherCategory::Clear;
     std::uint64_t m_last_tick = 0;
+    SurfaceWeather m_surface;
+    void StepSurfaces(const Vec3& anchor);
     Vec3 m_fieldAnchor{};
     bool m_constructorState = true; // emission-only tick zero, independent of schedule locking
 

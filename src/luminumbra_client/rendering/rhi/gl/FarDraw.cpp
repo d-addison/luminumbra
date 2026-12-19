@@ -1,11 +1,15 @@
+#include "../FarDraw.h"
+#include "../../DiagnosticDrawTable.h"
+#include "../../FarWorldSelection.h"
+#include "../../GBufferTargets.h"
+#include "../../PerfLeverEnvironment.h"
+#include "../../passes/PassGlHelpers.h"
+#include "../Program.h"
+#include "FarTilePool.h"
 #include "FarVolumeGlBackend.h"
-#include "DiagnosticDrawTable.h"
-#include "FarVolumeTilePool.h"
-#include "FarWorldSelection.h"
-#include "GBufferTargets.h"
-#include "PerfLeverEnvironment.h"
-#include "passes/PassGlHelpers.h"
+#include "LegacyResources.h"
 #include "rendering/AttributedGl.h"
+#include <cmath>
 
 #include <glad/glad.h>
 #define GLFW_INCLUDE_NONE
@@ -36,35 +40,6 @@ static_assert(std::is_same_v<GLuint, std::uint32_t>);
 static_assert(std::numeric_limits<GLsizeiptr>::max() == std::numeric_limits<std::intptr_t>::max());
 static_assert(std::numeric_limits<GLsizei>::max() == std::numeric_limits<std::int32_t>::max());
 static_assert(std::numeric_limits<GLint64>::max() == std::numeric_limits<std::int64_t>::max());
-
-// Bounds the unbind drain against a lost context that keeps reporting an error.
-constexpr unsigned kMaxDrainedGlErrors = 8;
-
-GLenum Target(FarVolumeBufferKind kind) noexcept {
-    return kind == FarVolumeBufferKind::Vertex ? GL_ARRAY_BUFFER : GL_ELEMENT_ARRAY_BUFFER;
-}
-bool FunctionsLoaded() noexcept {
-    return glGetError && glGetIntegerv && glGenVertexArrays && glGenBuffers &&
-           glDeleteVertexArrays && glDeleteBuffers && glBindVertexArray && glBindBuffer &&
-           glBufferData && glGetBufferParameteri64v && glVertexAttribPointer &&
-           glVertexAttribIPointer && glEnableVertexAttribArray && glDrawElements;
-}
-FarVolumeGlPoolConfig SelectPool(FarVolumeGlPoolConfig config) noexcept {
-    if (!PerformanceLevers().Enabled(PerfLever::FarPoolSplit) &&
-        config.vertex_pool_bytes == kFarVolumeVertexPoolBytes &&
-        config.index_pool_bytes == kFarVolumeIndexPoolBytes) {
-        config.vertex_pool_bytes = 64 * 1024 * 1024;
-        config.index_pool_bytes = 32 * 1024 * 1024;
-    }
-    return config;
-}
-bool PoolFunctionsLoaded() noexcept {
-    return glCreateBuffers && glNamedBufferStorage && glNamedBufferSubData &&
-           glGetNamedBufferParameteri64v && glCreateVertexArrays && glVertexArrayVertexBuffer &&
-           glVertexArrayElementBuffer && glVertexArrayAttribFormat && glVertexArrayAttribIFormat &&
-           glVertexArrayAttribBinding && glEnableVertexArrayAttrib && glBindBufferRange &&
-           glDrawElementsBaseVertex;
-}
 
 // Only standalone draws outside a renderer-owned pass have to discover and
 // restore arbitrary caller bindings. Both storage layouts share this snapshot.
@@ -101,192 +76,6 @@ struct StandaloneTileBindings {
     }
 };
 } // namespace
-
-struct FarVolumeGlDriver::TilePool {
-    GLuint vertex_buffer = 0, index_buffer = 0, vao = 0;
-    // A released tile may still be in flight. Only CPU-write virgin bytes.
-    // On reuse, GL orders SubData against prior draws without a client wait,
-    // fence per tile, or a deferred release queue. Each store tracks its own end.
-    struct GeometryStore {
-        std::byte* mapped = nullptr;
-        std::uint64_t written_end = 0;
-
-        bool Create(GLuint buffer, std::uint64_t bytes) noexcept {
-            const auto size = static_cast<GLsizeiptr>(bytes);
-            constexpr GLbitfield flags =
-                GL_MAP_WRITE_BIT | GL_MAP_PERSISTENT_BIT | GL_MAP_COHERENT_BIT;
-            // The same geometry feeds vertex fetch and fragment SSBO reads for
-            // many frames. Keep coherent mapping as an independent comparison.
-            const bool persistent = !PerformanceLevers().Enabled(PerfLever::FarUnmappedGeometry) &&
-                                    glMapNamedBufferRange && glUnmapNamedBuffer;
-            glNamedBufferStorage(
-                buffer, size, nullptr, GL_DYNAMIC_STORAGE_BIT | (persistent ? flags : 0u));
-            GLint64 actual = 0;
-            glGetNamedBufferParameteri64v(buffer, GL_BUFFER_SIZE, &actual);
-            if (actual != size)
-                return false;
-            if (persistent)
-                mapped = static_cast<std::byte*>(glMapNamedBufferRange(buffer, 0, size, flags));
-            return !persistent || mapped;
-        }
-
-        void Upload(GLuint buffer, FarTileRange range, const void* data) noexcept {
-            if (mapped && range.offset >= written_end) {
-                std::memcpy(mapped + range.offset, data, static_cast<std::size_t>(range.bytes));
-            } else {
-                glNamedBufferSubData(buffer,
-                                     static_cast<GLintptr>(range.offset),
-                                     static_cast<GLsizeiptr>(range.bytes),
-                                     data);
-            }
-            written_end = std::max(written_end, range.offset + range.bytes);
-        }
-    } vertex_store, index_store;
-    // OpenGL's tightly packed 20-byte DrawElementsIndirectCommand layout.
-    struct DrawElementsIndirectCommand {
-        std::uint32_t count = 0, instance_count = 1, first_index = 0;
-        std::int32_t base_vertex = 0;
-        std::uint32_t base_instance = 0;
-    };
-    static_assert(sizeof(DrawElementsIndirectCommand) == 20);
-    GLuint record_buffer = 0, instance_index_buffer = 0, command_buffer = 0;
-    // Fixed storage for at most the shared far draw bound; never grows per frame.
-    std::array<FarDrawRecord, kFarDrawRecordCapacity> records{};
-    std::array<DrawElementsIndirectCommand, kFarDrawRecordCapacity> commands{};
-    std::size_t staged_count = 0, uploaded_count = 0;
-    std::size_t command_count = 0, uploaded_commands = 0;
-    // Prefixes for which the CPU mirrors still match the GL stores. Invalidate
-    // at the first edit, even if staging is abandoned or an upload fails.
-    std::size_t resident_records = 0, resident_commands = 0;
-    bool staging = false;
-    FarTileRangeAllocator vertices, indices;
-    const std::uint64_t vertex_granule, index_granule;
-
-    TilePool(const FarVolumeGlPoolConfig& config, std::uint64_t alignment)
-        : vertices(config.vertex_pool_bytes,
-                   FarTilePoolGranule(sizeof(FarTileVertex), alignment),
-                   config.max_tiles)
-        , indices(config.index_pool_bytes,
-                  FarTilePoolGranule(sizeof(std::uint32_t), alignment),
-                  config.max_tiles)
-        , vertex_granule(FarTilePoolGranule(sizeof(FarTileVertex), alignment))
-        , index_granule(FarTilePoolGranule(sizeof(std::uint32_t), alignment)) {}
-
-    void DeleteRecordObjects() noexcept {
-        if (command_buffer) {
-            glDeleteBuffers(1, &command_buffer);
-            command_buffer = 0;
-        }
-        if (record_buffer) {
-            glDeleteBuffers(1, &record_buffer);
-            record_buffer = 0;
-        }
-        if (instance_index_buffer) {
-            glDeleteBuffers(1, &instance_index_buffer);
-            instance_index_buffer = 0;
-        }
-    }
-    void DeleteObjects() noexcept {
-        DeleteRecordObjects();
-        if (vao)
-            glDeleteVertexArrays(1, &vao);
-        if (vertex_store.mapped)
-            glUnmapNamedBuffer(vertex_buffer);
-        if (index_store.mapped)
-            glUnmapNamedBuffer(index_buffer);
-        if (vertex_buffer)
-            glDeleteBuffers(1, &vertex_buffer);
-        if (index_buffer)
-            glDeleteBuffers(1, &index_buffer);
-    }
-};
-
-FarVolumeGlDriver::FarVolumeGlDriver(const FarVolumeGlPoolConfig& config) noexcept
-    : pool_config_(SelectPool(config))
-    , context_(glfwGetCurrentContext())
-    , owner_(std::this_thread::get_id()) {}
-
-FarVolumeGlDriver::~FarVolumeGlDriver() noexcept {
-    if (pool_) {
-        if (pool_->vertices.live_count() || pool_->indices.live_count())
-            std::terminate();
-        if (ValidContext())
-            pool_->DeleteObjects();
-    }
-    ReleaseLiveOwnership();
-}
-
-bool FarVolumeGlDriver::CreatePool() noexcept {
-    pool_failed_ = true;
-    if (!PoolFunctionsLoaded() || !pool_config_.max_tiles ||
-        pool_config_.vertex_pool_bytes >
-            static_cast<std::uint64_t>(std::numeric_limits<GLsizeiptr>::max()) ||
-        pool_config_.index_pool_bytes >
-            static_cast<std::uint64_t>(std::numeric_limits<GLsizeiptr>::max()))
-        return false;
-    std::unique_ptr<TilePool> created;
-    const auto refuse = [&] {
-        if (created)
-            created->DeleteObjects();
-        for (unsigned drained = 0; drained < kMaxDrainedGlErrors && HasError(); ++drained) {}
-        return false;
-    };
-    GLint alignment = 0;
-    glGetIntegerv(GL_SHADER_STORAGE_BUFFER_OFFSET_ALIGNMENT, &alignment);
-    if (HasError() || alignment <= 0 || alignment > 256)
-        return refuse();
-    try {
-        created = std::make_unique<TilePool>(pool_config_, static_cast<std::uint64_t>(alignment));
-    } catch (...) {
-        return refuse();
-    }
-    const auto vertex_capacity = created->vertices.capacity_bytes();
-    const auto index_capacity = created->indices.capacity_bytes();
-    if (!vertex_capacity || !index_capacity)
-        return refuse();
-    glCreateBuffers(1, &created->vertex_buffer);
-    Luminumbra::Rendering::PassGl::label_gl_object(
-        GL_BUFFER, created->vertex_buffer, "far_volume_gl_backend.created.vertex_buffer");
-    glCreateBuffers(1, &created->index_buffer);
-    Luminumbra::Rendering::PassGl::label_gl_object(
-        GL_BUFFER, created->index_buffer, "far_volume_gl_backend.created.index_buffer");
-    if (HasError() || !created->vertex_buffer || !created->index_buffer)
-        return refuse();
-    if (!created->vertex_store.Create(created->vertex_buffer, vertex_capacity) ||
-        !created->index_store.Create(created->index_buffer, index_capacity) || HasError())
-        return refuse();
-    glCreateVertexArrays(1, &created->vao);
-    Luminumbra::Rendering::PassGl::label_gl_object(
-        GL_VERTEX_ARRAY, created->vao, "far_volume_gl_backend.created.vao");
-    if (HasError() || !created->vao)
-        return refuse();
-    glVertexArrayVertexBuffer(
-        created->vao, 0, created->vertex_buffer, 0, static_cast<GLsizei>(sizeof(FarTileVertex)));
-    glVertexArrayElementBuffer(created->vao, created->index_buffer);
-    glVertexArrayAttribFormat(created->vao,
-                              0,
-                              3,
-                              GL_UNSIGNED_SHORT,
-                              GL_FALSE,
-                              static_cast<GLuint>(offsetof(FarTileVertex, position)));
-    glVertexArrayAttribFormat(
-        created->vao, 1, 2, GL_BYTE, GL_TRUE, static_cast<GLuint>(offsetof(FarTileVertex, normal)));
-    glVertexArrayAttribIFormat(created->vao,
-                               2,
-                               1,
-                               GL_UNSIGNED_INT,
-                               static_cast<GLuint>(offsetof(FarTileVertex, material)));
-    for (GLuint attribute = 0; attribute < 3; ++attribute) {
-        glVertexArrayAttribBinding(created->vao, attribute, 0);
-        glEnableVertexArrayAttrib(created->vao, attribute);
-    }
-    if (HasError())
-        return refuse();
-    CreateFarDrawRecords(*created);
-    pool_ = std::move(created);
-    pool_failed_ = false;
-    return true;
-}
 
 void FarVolumeGlDriver::CreateFarDrawRecords(TilePool& created) noexcept {
     // Failure disables only this optional route; ordinary pooled draws survive.
@@ -522,52 +311,6 @@ bool FarVolumeGlDriver::DrawOwnedPooledTileRecord(const FarVolumePoolSlot& slot,
     return true;
 }
 
-bool FarVolumeGlDriver::AcquirePooledTile(const void* vertices,
-                                          std::uint64_t vertex_bytes,
-                                          const void* indices,
-                                          std::uint64_t index_bytes,
-                                          FarVolumePoolSlot& slot) noexcept {
-    if (!ValidContext() || !vertices || !indices || !vertex_bytes || !index_bytes ||
-        vertex_bytes % sizeof(FarTileVertex) != 0 || index_bytes % sizeof(std::uint32_t) != 0 ||
-        !pool_config_.vertex_pool_bytes || !pool_config_.index_pool_bytes || pool_failed_ ||
-        (!pool_ && !CreatePool()))
-        return false;
-    FarTileRange vertex_range, index_range;
-    if (!pool_->vertices.Allocate(vertex_bytes, vertex_range))
-        return false;
-    if (!pool_->indices.Allocate(index_bytes, index_range)) {
-        pool_->vertices.Release(vertex_range);
-        return false;
-    }
-    const auto base_vertex = vertex_range.offset / sizeof(FarTileVertex);
-    if (base_vertex > static_cast<std::uint64_t>(std::numeric_limits<std::int32_t>::max())) {
-        pool_->vertices.Release(vertex_range);
-        pool_->indices.Release(index_range);
-        return false;
-    }
-    pool_->vertex_store.Upload(pool_->vertex_buffer, vertex_range, vertices);
-    pool_->index_store.Upload(pool_->index_buffer, index_range, indices);
-    if (HasError()) {
-        pool_->vertices.Release(vertex_range);
-        pool_->indices.Release(index_range);
-        for (unsigned drained = 0; drained < kMaxDrainedGlErrors && HasError(); ++drained) {}
-        return false;
-    }
-    slot = {vertex_range.offset,
-            vertex_bytes,
-            index_range.offset,
-            index_bytes,
-            static_cast<std::int32_t>(base_vertex)};
-    return true;
-}
-
-void FarVolumeGlDriver::ReleasePooledTile(const FarVolumePoolSlot& slot) noexcept {
-    if (!pool_)
-        return;
-    pool_->vertices.Release({slot.vertex_offset, slot.vertex_bytes});
-    pool_->indices.Release({slot.index_offset, slot.index_bytes});
-}
-
 bool FarVolumeGlDriver::ValidPoolSlot(const FarVolumePoolSlot& slot,
                                       std::int32_t index_count) const noexcept {
     if (!pool_ || !slot.valid() || index_count <= 0 ||
@@ -750,84 +493,6 @@ void FarVolumeGlDriver::ReleaseLiveOwnership() noexcept {
     ownership_buffer_ = 0;
 }
 
-bool FarVolumeGlDriver::ValidContext() const noexcept {
-    return context_ && std::this_thread::get_id() == owner_ &&
-           glfwGetCurrentContext() == context_ && FunctionsLoaded();
-}
-bool FarVolumeGlDriver::HasError() noexcept {
-    return glGetError() != GL_NO_ERROR;
-}
-void FarVolumeGlDriver::GetVertexArrayBinding(std::uint32_t& name) noexcept {
-    GLint binding = 0;
-    glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &binding);
-    name = static_cast<std::uint32_t>(binding);
-}
-void FarVolumeGlDriver::GetVertexBufferBinding(std::uint32_t& name) noexcept {
-    GLint binding = 0;
-    glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &binding);
-    name = static_cast<std::uint32_t>(binding);
-}
-void FarVolumeGlDriver::CreateVertexArray(std::uint32_t& name) noexcept {
-    glGenVertexArrays(1, &name);
-}
-void FarVolumeGlDriver::CreateBuffer(std::uint32_t& name) noexcept {
-    glGenBuffers(1, &name);
-}
-void FarVolumeGlDriver::DeleteVertexArray(std::uint32_t name) noexcept {
-    glDeleteVertexArrays(1, &name);
-}
-void FarVolumeGlDriver::DeleteBuffer(std::uint32_t name) noexcept {
-    glDeleteBuffers(1, &name);
-}
-void FarVolumeGlDriver::BindVertexArray(std::uint32_t name) noexcept {
-    glBindVertexArray(name);
-}
-void FarVolumeGlDriver::BindBuffer(FarVolumeBufferKind kind, std::uint32_t name) noexcept {
-    glBindBuffer(Target(kind), name);
-}
-void FarVolumeGlDriver::UploadBuffer(FarVolumeBufferKind kind,
-                                     std::intptr_t bytes,
-                                     const void* data) noexcept {
-    glBufferData(Target(kind), static_cast<GLsizeiptr>(bytes), data, GL_STATIC_DRAW);
-    if (glObjectLabel) {
-        GLint binding = 0;
-        glGetIntegerv(kind == FarVolumeBufferKind::Vertex ? GL_ARRAY_BUFFER_BINDING
-                                                          : GL_ELEMENT_ARRAY_BUFFER_BINDING,
-                      &binding);
-        PassGl::label_gl_object(GL_BUFFER,
-                                static_cast<GLuint>(binding),
-                                kind == FarVolumeBufferKind::Vertex ? "far_volume.tile.vertices"
-                                                                    : "far_volume.tile.indices");
-    }
-}
-void FarVolumeGlDriver::GetBufferBytes(FarVolumeBufferKind kind, std::int64_t& bytes) noexcept {
-    GLint64 actual = 0;
-    glGetBufferParameteri64v(Target(kind), GL_BUFFER_SIZE, &actual);
-    bytes = static_cast<std::int64_t>(actual);
-}
-void FarVolumeGlDriver::SetAttribute(FarVolumeVertexAttribute attribute,
-                                     std::int32_t stride,
-                                     std::size_t offset) noexcept {
-    // Label only during initial layout setup, never on a draw or binding restore.
-    if (attribute == FarVolumeVertexAttribute::Position && glObjectLabel) {
-        GLint binding = 0;
-        glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &binding);
-        PassGl::label_gl_object(
-            GL_VERTEX_ARRAY, static_cast<GLuint>(binding), "far_volume.tile.vao");
-    }
-    const auto location = static_cast<GLuint>(attribute);
-    const auto* pointer = reinterpret_cast<const void*>(offset);
-    if (attribute == FarVolumeVertexAttribute::Material)
-        glVertexAttribIPointer(location, 1, GL_UNSIGNED_INT, static_cast<GLsizei>(stride), pointer);
-    else if (attribute == FarVolumeVertexAttribute::Position)
-        glVertexAttribPointer(
-            location, 3, GL_UNSIGNED_SHORT, GL_FALSE, static_cast<GLsizei>(stride), pointer);
-    else
-        glVertexAttribPointer(location, 2, GL_BYTE, GL_TRUE, static_cast<GLsizei>(stride), pointer);
-}
-void FarVolumeGlDriver::EnableAttribute(FarVolumeVertexAttribute attribute) noexcept {
-    glEnableVertexAttribArray(static_cast<GLuint>(attribute));
-}
 FarWorldDiagnosticDraw::FarWorldDiagnosticDraw(GBufferDiagnosticCapture* capture,
                                                const Shader* variant) noexcept
     : capture_(capture)
@@ -1086,4 +751,137 @@ bool FarVolumeGlDriver::DrawPooledTile(const FarVolumePoolSlot& slot,
     diagnostic.submitted = success && restored;
     return diagnostic.submitted;
 }
+
+namespace Rhi {
+std::unique_ptr<FarVolumeGpuDriver> make_far_volume_driver() {
+    return std::make_unique<FarVolumeGlDriver>();
+}
+
+FarRegionPass::FarRegionPass(ProgramHandle program, float inner_radius)
+    : program_(program) {
+    glEnable(GL_POLYGON_OFFSET_FILL);
+    glPolygonOffset(-2.0f, -4.0f);
+    set_uniform(program_, "u_farClipInnerRadius", inner_radius);
+    glEnable(GL_CLIP_DISTANCE0);
+}
+
+FarRegionPass::~FarRegionPass() {
+    glBindVertexArray(0);
+    glDisable(GL_POLYGON_OFFSET_FILL);
+    glPolygonOffset(0.0f, 0.0f);
+    glDisable(GL_CLIP_DISTANCE0);
+    set_uniform(program_, "u_farClipInnerRadius", 0.0f);
+    set_uniform(program_, "u_farClipNearRadius", 0.0f);
+    set_uniform(program_, "u_farClipFarRadius", 0.0f);
+    set_uniform(program_, "u_farPreviewInnerRadius", 0.0f);
+}
+
+void FarRegionPass::draw(const FarRegionMesh& mesh, u32 count, ParameterWriter identity) const {
+    bind_far_region(mesh);
+    identity(program_);
+    AttributedGl::Submit(glDrawElements,
+                         GLenum{GL_TRIANGLES},
+                         static_cast<GLsizei>(count),
+                         GLenum{GL_UNSIGNED_INT},
+                         nullptr);
+}
+
+void FarParameters::CacheLocations(ProgramHandle handle) noexcept {
+    *this = {};
+    program_ = handle;
+    const auto program = Gl::program_name(handle);
+    if (!program)
+        return;
+    records_ = glGetUniformLocation(program, "u_farUseRecords");
+    using_records_ = false;
+    ladder_ = glGetUniformLocation(program, "u_farWorldLadder");
+    bias_ = glGetUniformLocation(program, "u_farRayBiasMeters");
+    near_ = glGetUniformLocation(program, "u_farClipNearRadius");
+    far_ = glGetUniformLocation(program, "u_farClipFarRadius");
+    instance_ = glGetUniformLocation(program, "u_useInstanceOrigin");
+    outer_ = glGetUniformLocation(program, "u_farOuterRadius");
+    edge_ = glGetUniformLocation(program, "u_farTileEdge");
+    arrival_ = glGetUniformLocation(program, "u_farArrivalEligible");
+    finer_outer_ = glGetUniformLocation(program, "u_farFinerOuterRadius");
+    children_ = glGetUniformLocation(program, "u_farChildY[0]");
+    chunk_ = glGetUniformLocation(program, "u_farOriginChunk");
+    remainder_ = glGetUniformLocation(program, "u_farOriginRemainder");
+    count_ = glGetUniformLocation(program, "u_farLiveCellCount");
+    relative_ = glGetUniformLocation(program, "u_farRelativeOrigin");
+    world_ = glGetUniformLocation(program, "u_farWorldOrigin");
+}
+void FarParameters::Reset() noexcept {
+    const auto program = Gl::program_name(program_);
+    if (!program)
+        return;
+    glProgramUniform1i(program, records_, 0);
+    using_records_ = false;
+    glProgramUniform1i(program, ladder_, 0);
+    glProgramUniform1f(program, bias_, 0);
+    glProgramUniform1i(program, count_, 0);
+    glProgramUniform1i(program, arrival_, 0);
+    glProgramUniform1f(program, near_, 0);
+    glProgramUniform1f(program, far_, 0);
+}
+void FarParameters::UseInstanceOrigin(bool enabled) noexcept {
+    const auto program = Gl::program_name(program_);
+    if (program)
+        glProgramUniform1i(program, instance_, enabled ? 1 : 0);
+}
+void FarParameters::Begin() noexcept {
+    // One origin-mode transition at the boundary after live MDI, for either
+    // selected far renderer. Ladder never inherits the live instance attribute.
+    UseInstanceOrigin(false);
+    first_ = true;
+    tier_edge_ = 0;
+}
+bool FarParameters::Prepare(const FarWorldDrawCommand& command) noexcept {
+    const auto program = Gl::program_name(program_);
+    if (!program || !std::isfinite(command.view_ray_bias_meters) ||
+        command.view_ray_bias_meters < 0 || command.live_cell_count < 0 ||
+        command.live_cell_count > static_cast<std::int32_t>(kFarWorldLiveCellLimit))
+        return false;
+    if (first_) {
+        glProgramUniform1i(program, ladder_, 1);
+        glProgramUniform1f(program, near_, static_cast<float>(kFarWorldInnerRadiusMeters));
+        glProgramUniform1f(program, far_, 0);
+        glProgramUniform1i(program, count_, command.live_cell_count);
+        first_ = false;
+    }
+    if (using_records_ != command.use_draw_record) {
+        if (records_ < 0)
+            return false;
+        using_records_ = command.use_draw_record;
+        glProgramUniform1i(program, records_, using_records_ ? 1 : 0);
+    }
+    if (using_records_)
+        return true;
+    // Residency visits tier-contiguous V5 -> V1. Spacing, edge and radii are
+    // tier invariants; every tile still uploads its exact origin/arrival spans.
+    if (tier_edge_ != command.tile_edge_meters) {
+        tier_edge_ = command.tile_edge_meters;
+        glProgramUniform1f(program, edge_, tier_edge_);
+        glProgramUniform1f(
+            program, outer_, static_cast<float>(command.horizontal_outer_clip_meters));
+        glProgramUniform1f(program, finer_outer_, FarWorldFinerOuterRadius(tier_edge_));
+        glProgramUniform1f(program, bias_, static_cast<float>(command.view_ray_bias_meters));
+    }
+    glProgramUniform1i(program, arrival_, command.arrival_eligible ? 1 : 0);
+    // Flatten without relying on padding between nested std::array objects.
+    GLfloat spans[8]{};
+    for (std::size_t i = 0; i < command.child_local_y_spans.size(); ++i) {
+        spans[2 * i] = command.child_local_y_spans[i][0];
+        spans[2 * i + 1] = command.child_local_y_spans[i][1];
+    }
+    glProgramUniform2fv(program, children_, 4, spans);
+    glProgramUniform3iv(program, chunk_, 1, command.origin_chunk.data());
+    glProgramUniform3fv(program, remainder_, 1, command.origin_remainder.data());
+    glProgramUniform3fv(program, relative_, 1, command.relative_origin.data());
+    glProgramUniform3fv(program, world_, 1, command.world_origin.data());
+    return true;
+}
+bool FarParameters::SupportsRecords() const noexcept {
+    return records_ >= 0 && Gl::program_name(program_);
+}
+} // namespace Rhi
 } // namespace Luminumbra::Rendering

@@ -23,6 +23,7 @@ sys.path.insert(0, str(AUTHORING / 'service'))
 from luminumbra_author import contracts, file_io, meshgen_jobs
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools/ci"))
+from fault_paths import same_path
 from hang_guard import HANG_GUARD_SECONDS
 
 
@@ -69,7 +70,7 @@ class SharedFileIOTests(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory(prefix='shared-publication-')
         self.addCleanup(self.temporary.cleanup)
-        self.root = Path(self.temporary.name)
+        self.root = Path(self.temporary.name).resolve()
         self.target = self.root / 'current.json'
         self.old, self.new = {'revision': 1}, {'revision': 2}
         contracts.atomic_json(self.target, self.old)
@@ -88,7 +89,7 @@ class SharedFileIOTests(unittest.TestCase):
                 observed = []
                 def disappear(path, *args, **kwargs):
                     info = original(path, *args, **kwargs)
-                    if path == transient:
+                    if same_path(path, transient):
                         observed.append(path)
                         (path.rmdir if ancestor else path.unlink)()
                     return info
@@ -119,7 +120,7 @@ class SharedFileIOTests(unittest.TestCase):
                 observed = []
                 def disappear(path, *args, **kwargs):
                     info = original(path, *args, **kwargs)
-                    if path == self.target:
+                    if same_path(path, self.target):
                         observed.append(path)
                         if len(observed) == 2:  # After safe_path, at destination validation.
                             if error is not None: raise error

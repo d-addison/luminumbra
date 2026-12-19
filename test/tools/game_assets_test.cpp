@@ -14,10 +14,13 @@ namespace {
 namespace fs = std::filesystem;
 using namespace Luminumbra::Client::App;
 
+constexpr char kTreePack[] = "game-assets/tree-small-02/1.0.0";
+
 class GameAssets : public ::testing::Test {
 protected:
     fs::path root;
     nlohmann::json manifest;
+    std::string treePack = kTreePack;
 
     void SetUp() override {
         root = Luminumbra::TestSupport::CreateUniqueTempDirectory("luminumbra-game-assets-");
@@ -35,10 +38,11 @@ protected:
     void writeManifest() {
         write("config/game-asset-packs.json", manifest.dump());
     }
-    void makePack() {
+    void makePack(const std::string& version = "1.0.0") {
+        treePack = "game-assets/tree-small-02/" + version;
         auto files = nlohmann::json::array();
         auto add = [&](const std::string& relative) {
-            const auto path = fs::path(kTreePackDirectory) / relative;
+            const auto path = fs::path(treePack) / relative;
             write(path, "fixture");
             files.push_back(
                 {{"path", relative}, {"size", 7}, {"sha256", AssetFileSha256(root / path)}});
@@ -49,11 +53,10 @@ protected:
         for (const std::string part : {"trunk", "branch", "leaves"})
             for (const std::string map : {"albedo", "normal", "arm"})
                 add("data/textures/models/tree_" + part + "_" + map + "_512.ltex");
-        manifest = {
-            {"schema", "luminumbra.game.asset-packs.v1"},
-            {"packs",
-             {{"tree-small-02-runtime",
-               {{"version", "1.0.0"}, {"install_dir", kTreePackDirectory}, {"files", files}}}}}};
+        manifest = {{"schema", "luminumbra.game.asset-packs.v1"},
+                    {"packs",
+                     {{"tree-small-02-runtime",
+                       {{"version", version}, {"install_dir", treePack}, {"files", files}}}}}};
         writeManifest();
     }
 };
@@ -75,8 +78,7 @@ TEST_F(GameAssets, Sha256MatchesPublishedVectorsIncludingPaddingBoundaries) {
 TEST_F(GameAssets, CompletePackVerifiesAndSameLengthCorruptionIsRefused) {
     makePack();
     EXPECT_TRUE(VerifyGameAssets(root).empty());
-    const fs::path mesh =
-        fs::path(kTreePackDirectory) / "data/models/trees/tree_small_02_trunk.lmesh";
+    const fs::path mesh = fs::path(treePack) / "data/models/trees/tree_small_02_trunk.lmesh";
     write(mesh, "changed");
     const auto refusal = VerifyGameAssets(root);
     EXPECT_NE(refusal.find("corrupt"), std::string::npos);
@@ -117,12 +119,61 @@ TEST_F(GameAssets, OptionalFoliageMustBeCompleteAndPinnedWhenPresent) {
     EXPECT_FALSE(VerifyGameAssets(root).empty());
 }
 
+// A new pack release is pinned by data alone: the client follows the pin's version.
+TEST_F(GameAssets, RepinnedPacksAreFollowedWithoutCodeChanges) {
+    EXPECT_EQ(TreePackId(root), kDefaultTreePackId);
+    makePack("1.1.0");
+    EXPECT_TRUE(VerifyGameAssets(root).empty());
+    EXPECT_EQ(TreePackId(root), "tree-small-02/1.1.0");
+
+    const fs::path pack = "game-assets/foliage/1.2.3";
+    const auto base = pack / "data/common/foliage";
+    auto files = nlohmann::json::array();
+    for (const std::string name : {"species/fixture.json", "scatter_set.json"}) {
+        write(base / name, "fixture");
+        files.push_back({{"path", "data/common/foliage/" + name},
+                         {"size", 7},
+                         {"sha256", AssetFileSha256(root / base / name)}});
+    }
+    manifest["packs"]["foliage-profiles"] = {
+        {"version", "1.2.3"}, {"install_dir", pack.generic_string()}, {"files", files}};
+    writeManifest();
+    EXPECT_TRUE(VerifyGameAssets(root).empty());
+    EXPECT_EQ(FoliageDirectory(root), root / base);
+}
+
+TEST_F(GameAssets, PinVersionAndInstallDirectoryMustAgree) {
+    makePack("1.1.0");
+    auto& pack = manifest["packs"]["tree-small-02-runtime"];
+    for (const std::string dir : {"game-assets/tree-small-02/1.0.0",
+                                  "game-assets/other/1.1.0",
+                                  "game-assets/tree-small-02/1.1.0/.."}) {
+        pack["install_dir"] = dir;
+        writeManifest();
+        EXPECT_NE(VerifyGameAssets(root).find("Unsupported"), std::string::npos) << dir;
+        EXPECT_EQ(TreePackId(root), kDefaultTreePackId) << dir;
+    }
+    for (const std::string version : {"1.1", "1.01.0", "1.1.0-rc1", "01.1.0", "1.1.0.0", ""}) {
+        pack["version"] = version;
+        pack["install_dir"] = "game-assets/tree-small-02/" + version;
+        writeManifest();
+        EXPECT_NE(VerifyGameAssets(root).find("Unsupported"), std::string::npos) << version;
+    }
+}
+
+TEST_F(GameAssets, InstalledFoliageWithoutAPinIsRefused) {
+    makePack();
+    write("game-assets/foliage/1.4.0/data/common/foliage/scatter_set.json", "fixture");
+    EXPECT_NE(VerifyGameAssets(root).find("not pinned"), std::string::npos);
+    EXPECT_EQ(FoliageDirectory(root), root / "data/common/foliage");
+}
+
 TEST_F(GameAssets, MissingManifestOrLodCannotBecomeAValidPack) {
     EXPECT_FALSE(VerifyGameAssets(root).empty());
     makePack();
     auto& files = manifest["packs"]["tree-small-02-runtime"]["files"];
     files[1]["path"] = "extra";
-    write(fs::path(kTreePackDirectory) / "extra", "fixture");
+    write(fs::path(treePack) / "extra", "fixture");
     writeManifest();
     EXPECT_NE(VerifyGameAssets(root).find("omits a required tree mesh LOD"), std::string::npos);
 }

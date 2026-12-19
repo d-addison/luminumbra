@@ -234,6 +234,81 @@ TEST_F(StaticSceneTest, CompiledEyePreservesSpecularCoatAndRejectsInvalidBinding
     EXPECT_THROW(Load(), std::runtime_error);
 }
 
+TEST_F(StaticSceneTest, CompiledWaxAndEmissionRemainIndependentAndBounded) {
+    auto& material = descriptor["materials"]["mat.copper"];
+    material["metallic"] = 0;
+    material["emissive_strength"] = 8;
+    auto& finish = material["finish"];
+    finish = {{"class", "subsurface"},
+              {"ior", 1.5},
+              {"specularFactor", 1},
+              {"specularColorFactor", {1, 1, 1}},
+              {"thicknessFactor", .014},
+              {"attenuationDistance", .04},
+              {"attenuationColor", {.95, .6, .3}},
+              {"diffuseTransmissionFactor", .48}};
+    Publish();
+    StaticScene scene;
+    scene.Replace(
+        "wax", StaticPrefab::Load(project.string(), kGeneration, digest), kStaticIdentity, 0);
+    const auto snapshot = scene.Snapshot();
+    ASSERT_FALSE(snapshot->draws.empty());
+    const auto& decoded = *snapshot->draws.front().material;
+    EXPECT_DOUBLE_EQ(decoded.emissive_strength, 8);
+    EXPECT_DOUBLE_EQ(decoded.emissive[2], .3);
+    EXPECT_EQ(decoded.finish.kind, StaticFinishKind::Subsurface);
+    EXPECT_DOUBLE_EQ(decoded.finish.thickness, .014);
+    EXPECT_DOUBLE_EQ(decoded.finish.attenuation_distance, .04);
+    EXPECT_DOUBLE_EQ(decoded.finish.attenuation_color[1], .6);
+    EXPECT_DOUBLE_EQ(decoded.finish.transmission, .48);
+    for (auto key : {"thicknessFactor", "attenuationDistance", "diffuseTransmissionFactor"}) {
+        const auto saved = finish.at(key);
+        finish[key] = 0;
+        Publish();
+        EXPECT_THROW(Load(), std::runtime_error);
+        finish[key] = saved;
+    }
+    finish["attenuationColor"][1] = 1.1;
+    Publish();
+    EXPECT_THROW(Load(), std::runtime_error);
+    finish["attenuationColor"][1] = .6;
+    material["emissive_strength"] = 9;
+    Publish();
+    EXPECT_THROW(Load(), std::runtime_error);
+}
+
+TEST_F(StaticSceneTest, WearBytesAndResolvedKnobsReachTheRenderDescription) {
+    // Unbaked meshes and wearless materials keep the neutral description.
+    {
+        auto asset = StaticPrefab::Load(project.string(), kGeneration, digest);
+        StaticScene scene;
+        scene.Replace("instance.plain", asset, kStaticIdentity, 0);
+        const auto& draw = scene.Snapshot()->draws[0];
+        EXPECT_TRUE(draw.mesh->wear.empty());
+        EXPECT_FALSE(draw.material->wear.enabled);
+    }
+    auto& mesh = files[kMesh];
+    mesh[3] = '3';
+    for (unsigned byte : {255, 0, 255, 128, 0, 255, 100, 128, 0, 0, 255, 1})
+        Unsigned(mesh, byte, 1);
+    manifest["outputs"][kMesh]["format"] = "LMS3";
+    descriptor["materials"]["mat.copper"]["wear"] = {{"finish_class", "painted_worn_metal"},
+                                                     {"layer_albedo", {0.25, 0.5, 0.75}},
+                                                     {"macro_amplitude", 0.2}};
+    Publish();
+    auto asset = StaticPrefab::Load(project.string(), kGeneration, digest);
+    StaticScene scene;
+    scene.Replace("instance.worn", asset, kStaticIdentity, 0);
+    const auto& draw = scene.Snapshot()->draws[0];
+    ASSERT_EQ(draw.mesh->wear.size(), 3u);
+    EXPECT_EQ(draw.mesh->wear[0], (std::array<std::uint8_t, 4>{255, 0, 255, 128}));
+    EXPECT_EQ(draw.mesh->wear[2], (std::array<std::uint8_t, 4>{0, 0, 255, 1}));
+    EXPECT_TRUE(draw.material->wear.enabled);
+    EXPECT_DOUBLE_EQ(draw.material->wear.edge_gain, 1.0);
+    EXPECT_DOUBLE_EQ(draw.material->wear.layer_metallic, 1.0);
+    EXPECT_DOUBLE_EQ(draw.material->wear.macro_amplitude, 0.2);
+    EXPECT_EQ(draw.material->wear.layer_albedo, (std::array<double, 3>{0.25, 0.5, 0.75}));
+}
 TEST_F(StaticSceneTest, InlineCutoffMipBytesAndAuthoredMaterialSurviveDecoding) {
     namespace Fixture = Luminumbra::TestSupport::InlineTexture;
     for (const auto& sample : Fixture::kCutoffs) {

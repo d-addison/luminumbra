@@ -50,12 +50,19 @@ void CheckExtensions(const Json& value,
             CheckExtensions(child, allowed, materials, &value == &materials);
 }
 
-void CheckEmission(const Json& material, const Json& extras, size_t textureCount) {
+// Resolve the common overlay once, before the class-specific allowlist.
+void CompileEmission(const Json& material,
+                     const Json& extras,
+                     size_t textureCount,
+                     const Json& layer,
+                     Json& extensions,
+                     Json& record) {
     bool emissive = false;
     if (material.contains("emissiveFactor")) {
         const auto& f = material.at("emissiveFactor");
         Check(f.is_array() && f.size() == 3 && std::all_of(f.begin(), f.end(), Unit),
               "material.emissive_factor");
+        record["emissiveFactor"] = f;
         emissive = std::any_of(f.begin(), f.end(), [](const Json& v) { return v > 0; });
     }
     if (material.contains("emissiveTexture")) {
@@ -63,22 +70,36 @@ void CheckEmission(const Json& material, const Json& extras, size_t textureCount
         Check(texture.contains("index") && texture.at("index").is_number_unsigned() &&
                   texture.at("index") < textureCount,
               "material.emissive_texture");
+        record["emissiveTexture"] = texture;
         emissive = true;
     }
-    if (!extras.is_object())
-        return;
     for (const auto& key : extras.items())
         Check(!key.key().starts_with("luminumbra_") || key.key() == "luminumbra_emission" ||
                   key.key() == "luminumbra_material_class",
               "material.extras_unknown");
-    if (extras.contains("luminumbra_emission")) {
+    const auto key = layer.at("extension").get<std::string>();
+    const auto& range = layer.at("strength");
+    const bool hasExtension = extensions.contains(key);
+    Json strength;
+    if (hasExtension) {
+        const auto& payload = extensions.at(key);
+        Check(
+            !extras.contains("luminumbra_emission") && payload.is_object() &&
+                (payload.empty() || (payload.size() == 1 && payload.contains("emissiveStrength"))),
+            "material.emissive_strength");
+        strength = payload.value("emissiveStrength", range.at(2));
+        extensions.erase(key);
+    } else if (extras.contains("luminumbra_emission")) {
         const auto& sidecar = extras.at("luminumbra_emission");
-        Check(sidecar.size() == 1 && sidecar.contains("intensity") &&
-                  sidecar.at("intensity").is_number() && sidecar.at("intensity") >= 0 &&
-                  sidecar.at("intensity") <= 8,
-              "material.emission_sidecar");
-        Check(emissive || sidecar.at("intensity") == 0, "material.emission_without_emissive");
+        Check(sidecar.size() == 1 && sidecar.contains("intensity"), "material.emission_sidecar");
+        strength = sidecar.at("intensity");
+    } else {
+        return;
     }
+    Check(strength.is_number() && strength >= range.at(0) && strength <= range.at(1),
+          hasExtension ? "material.emissive_strength" : "material.emission_sidecar");
+    Check(emissive || strength == 0, "material.emission_without_emissive");
+    record["emissiveStrength"] = strength;
 }
 
 struct Map {
@@ -337,7 +358,8 @@ void CheckFinish(const cgltf_data& data,
     }
 }
 
-// Each field descriptor is [inclusive minimum, inclusive maximum, glTF default].
+// Each descriptor is [minimum, maximum, default]. An out-of-range default
+// requires an explicit value (including a finite volume attenuation distance).
 // The class preset only applies when the entire extension is absent.
 void CompileLayers(const Json& table, const Json& limits, const Json& extensions, Json& record) {
     const auto& layers = table.at("layers");
@@ -395,7 +417,6 @@ Json CheckMaterial(const cgltf_data& data, size_t index, const Json& material, c
     Check(mode != "BLEND" || glass, "material.blend_not_glass");
 
     const auto extras = material.value("extras", Json::object());
-    CheckEmission(material, extras, data.textures_count);
     const auto kind = extras.contains("luminumbra_material_class")
                           ? extras.at("luminumbra_material_class")
                           : (glass ? Json("glass") : table.at("default"));
@@ -404,8 +425,10 @@ Json CheckMaterial(const cgltf_data& data, size_t index, const Json& material, c
               (kind == "glass") == glass,
           "material.class");
     const auto& limits = classes.at(kind.get<std::string>());
-    const auto extensions = material.value("extensions", Json::object());
+    auto extensions = material.value("extensions", Json::object());
     Json record = {{"class", kind}};
+    CompileEmission(
+        material, extras, data.textures_count, table.at("emission"), extensions, record);
     if (limits.contains("layers")) {
         CompileLayers(table, limits, extensions, record);
     } else {
@@ -453,6 +476,7 @@ bool CompileKitMaterials(const cgltf_data& data, const std::string& output) {
         const auto& materials = doc.contains("materials") ? doc.at("materials") : empty;
         Check(materials.is_array() && materials.size() == data.materials_count, "material.invalid");
         Json allowed = table.at("legacy_extensions");
+        allowed.push_back(table.at("emission").at("extension"));
         const auto& classes = table.at("classes");
         for (const auto& material : materials) {
             if (!material.contains("extras"))

@@ -14,6 +14,9 @@ import types
 import unittest
 from unittest import mock
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools/ci"))
+from fault_paths import same_path
+
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import capture_sim_budget as capture
@@ -929,7 +932,7 @@ class ComparisonFixtureTest(unittest.TestCase):
                 write_text = Path.write_text
 
                 def fail_receipt_write(path, *args, **kwargs):
-                    if path == receipt:
+                    if same_path(path, receipt):
                         path.write_bytes(b'partial receipt')
                         raise OSError("receipt write failed")
                     return write_text(path, *args, **kwargs)

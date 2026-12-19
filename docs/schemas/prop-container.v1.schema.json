@@ -1,0 +1,64 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Luminumbra placeable prop container",
+  "description": "Optional `container` object on a placeable prop part in a kit. Mirrors the strict C++ parser (ParseContainerDefinition) and tools/assets/validate_prop_container.py.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["slots", "max_mass_g", "max_volume_ml", "access"],
+  "properties": {
+    "slots": {"type": "integer", "minimum": 1, "maximum": 64},
+    "max_mass_g": {"type": "integer", "minimum": 1, "maximum": 1099511627776},
+    "max_volume_ml": {"type": "integer", "minimum": 1, "maximum": 1099511627776},
+    "allowed_tags": {"$ref": "#/$defs/tag_list"},
+    "denied_tags": {"$ref": "#/$defs/tag_list"},
+    "access": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["frame"],
+      "properties": {
+        "frame": {"$ref": "#/$defs/node_name"},
+        "radius_mm": {"type": "integer", "minimum": 1, "maximum": 10000, "default": 1500}
+      }
+    },
+    "articulation": {"$ref": "#/$defs/node_name"},
+    "settle_ticks": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "open": {"type": "integer", "minimum": 0, "maximum": 120},
+        "close": {"type": "integer", "minimum": 0, "maximum": 120}
+      }
+    },
+    "cues": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "open": {"$ref": "#/$defs/cue"},
+        "close": {"$ref": "#/$defs/cue"},
+        "refuse": {"$ref": "#/$defs/cue"},
+        "lock": {"$ref": "#/$defs/cue"}
+      }
+    },
+    "lockable": {"type": "boolean", "default": false}
+  },
+  "$comment": "Cross-field rules JSON Schema cannot express: a tag may not appear in both allowed_tags and denied_tags; a non-zero settle_ticks value requires an articulation node.",
+  "$defs": {
+    "id": {"type": "string", "pattern": "^[a-z][a-z0-9_]{0,63}$"},
+    "tag": {"type": "string", "pattern": "^[a-z][a-z0-9_]{0,31}$"},
+    "node_name": {"type": "string", "pattern": "^[A-Za-z0-9_.:-]{1,64}$"},
+    "tag_list": {
+      "type": "array",
+      "maxItems": 16,
+      "uniqueItems": true,
+      "items": {"$ref": "#/$defs/tag"}
+    },
+    "cue": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "event": {"$ref": "#/$defs/id"},
+        "fallback": {"$ref": "#/$defs/id"}
+      }
+    }
+  }
+}

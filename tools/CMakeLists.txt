@@ -53,15 +53,47 @@ file(SHA256 "${kit_finish_template}" kit_finish_template_digest)
 configure_file("${kit_finish_template}" "${kit_finish_header}" @ONLY)
 file(SHA256 "${kit_finish_header}" kit_finish_header_digest)
 file(WRITE "${kit_finish_header}.sha256" "${kit_finish_template_digest}\n${kit_finish_header_digest}\n")
-add_library(kit_finish STATIC kit/KitFinish.cpp)
+add_library(kit_mesh_codec STATIC kit/KitMeshCodec.cpp)
+target_include_directories(kit_mesh_codec SYSTEM PRIVATE "${CMAKE_SOURCE_DIR}/vendor/cgltf")
+target_link_libraries(kit_mesh_codec PRIVATE meshoptimizer nlohmann_json::nlohmann_json)
+luminumbra_configure_first_party_target(kit_mesh_codec)
+luminumbra_pin_fp_determinism(kit_mesh_codec)
+
+add_library(luminumbra_matlib STATIC
+    "${CMAKE_SOURCE_DIR}/src/luminumbra_client/rendering/static_scene/MaterialLibrary.cpp")
+target_include_directories(luminumbra_matlib PRIVATE
+    "${CMAKE_BINARY_DIR}/generated/kit" "${CMAKE_SOURCE_DIR}/include" "${CMAKE_SOURCE_DIR}/src")
+target_link_libraries(luminumbra_matlib PRIVATE nlohmann_json::nlohmann_json)
+luminumbra_configure_first_party_target(luminumbra_matlib)
+luminumbra_pin_fp_determinism(luminumbra_matlib)
+
+add_library(kit_finish STATIC kit/KitFinish.cpp kit/KitLibrary.cpp)
+target_include_directories(kit_finish PRIVATE "${CMAKE_SOURCE_DIR}/src" "${CMAKE_SOURCE_DIR}/include")
+# KitLibrary resolves kit materials against the shared material library.
+target_link_libraries(kit_finish PRIVATE kit_mesh_codec luminumbra_matlib)
 target_include_directories(kit_finish PRIVATE "${CMAKE_BINARY_DIR}/generated/kit")
 target_include_directories(kit_finish SYSTEM PRIVATE "${CMAKE_SOURCE_DIR}/vendor/cgltf")
 target_link_libraries(kit_finish PRIVATE stb_headers nlohmann_json::nlohmann_json)
 luminumbra_configure_first_party_target(kit_finish)
 luminumbra_pin_fp_determinism(kit_finish)
 
+# The simplifier itself computes collapse costs, including tie breaks.
+if(MSVC)
+    target_compile_options(meshoptimizer PRIVATE /fp:precise)
+else()
+    target_compile_options(meshoptimizer PRIVATE -ffp-contract=off)
+endif()
+add_library(kit_lod STATIC kit/KitLod.cpp kit/KitLodManifest.cpp
+    "${CMAKE_SOURCE_DIR}/src/luminumbra_client/app/WorldContentKit.cpp"
+    "${CMAKE_SOURCE_DIR}/src/luminumbra_common/materials/PhysicalMaterial.cpp")
+target_include_directories(kit_lod PRIVATE "${CMAKE_SOURCE_DIR}/src")
+target_link_libraries(kit_lod PRIVATE meshoptimizer nlohmann_json::nlohmann_json)
+luminumbra_configure_first_party_target(kit_lod)
+luminumbra_pin_fp_determinism(kit_lod)
+
 add_executable(asset_processor
     asset_processor.cpp
+    "${CMAKE_SOURCE_DIR}/src/luminumbra_common/materials/PhysicalMaterial.cpp"
     morph_asset_processor.cpp
     "${CMAKE_SOURCE_DIR}/src/luminumbra_common/animation/BodyRootPath.cpp"
     "${CMAKE_SOURCE_DIR}/src/luminumbra_common/animation/MorphMesh.cpp"
@@ -80,7 +112,7 @@ target_include_directories(asset_processor SYSTEM PRIVATE
 )
 # Vendor headers are SYSTEM includes: third-party code (stb, meshoptimizer)
 # is not held to the project's -Werror warning policy.
-target_link_libraries(asset_processor PRIVATE kit_finish meshoptimizer stb_headers nlohmann_json::nlohmann_json)
+target_link_libraries(asset_processor PRIVATE kit_lod kit_finish luminumbra_matlib meshoptimizer stb_headers nlohmann_json::nlohmann_json)
 
 # CPU-only station discovery uses the common query surface without a server lifecycle.
 add_executable(luminumbra_station_discovery station_discovery.cpp HydroDomain.cpp)
@@ -134,6 +166,27 @@ endif()
 if(LUMINUMBRA_ENABLE_STATIC_PREVIEW)
     add_subdirectory(static_scene)
     add_subdirectory(static_preview)
+endif()
+
+# The Linux admission shard already runs under software GL. Share the client
+# library there. Standalone inspection builds can avoid building the game.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND (LUMINUMBRA_BUILD_TOOLS OR BUILD_TESTING))
+    add_executable(kit_turntable kit/Turntable.cpp)
+    add_dependencies(kit_turntable asset_processor)
+    target_include_directories(kit_turntable PRIVATE ../src ../src/luminumbra_client ../src/luminumbra_common ../include)
+    if(TARGET luminumbra_render_static)
+        target_sources(kit_turntable PRIVATE ../src/luminumbra_client/rendering/rhi/gl/AsyncReadbackRing.cpp)
+        target_compile_definitions(kit_turntable PRIVATE LUMINUMBRA_TURNTABLE_STANDALONE)
+        target_link_libraries(kit_turntable PRIVATE luminumbra_render_static glad glm spdlog entt nlohmann_json)
+    else()
+        target_sources(kit_turntable PRIVATE
+            ../src/luminumbra_common/authoring/PrefabScene.cpp
+            ../src/luminumbra_client/rendering/static_scene/StaticScene.cpp
+            ../src/luminumbra_client/rendering/static_preview/StaticRenderer.cpp)
+        target_link_libraries(kit_turntable PRIVATE luminumbra_client ${CMAKE_DL_LIBS})
+    endif()
+    luminumbra_configure_first_party_target(kit_turntable)
+    luminumbra_pin_fp_determinism(kit_turntable)
 endif()
 
 if(BUILD_TESTING)
@@ -2603,7 +2656,7 @@ if(LUMINUMBRA_BUILD_TOOLS OR BUILD_TESTING)
         ../src/luminumbra_common/authoring/PrefabDigest.cpp)
     target_include_directories(kit_loader PRIVATE ../src)
     target_include_directories(kit_loader SYSTEM PRIVATE ../vendor/cgltf)
-    target_link_libraries(kit_loader PRIVATE nlohmann_json)
+    target_link_libraries(kit_loader PRIVATE nlohmann_json kit_mesh_codec)
     luminumbra_configure_first_party_target(kit_loader)
     luminumbra_pin_fp_determinism(kit_loader)
 endif()

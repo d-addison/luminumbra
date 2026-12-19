@@ -57,11 +57,13 @@ struct TreeScene {
             fs::create_directories((root / key).parent_path());
             fs::copy_file(CanopyTest::directory / files[i], root / key);
             const int layer = static_cast<int>(i);
-            materials.parts[i] = {.albedoLayer = layer,
-                                  .normalLayer = 2 - layer,
-                                  .surfaceLayer = layer,
-                                  .alphaTest = i == 2,
-                                  .doubleSided = i != 0};
+            auto& part = materials.parts[i];
+            part = {};
+            part.albedoLayer = layer;
+            part.normalLayer = 2 - layer;
+            part.surfaceLayer = layer;
+            part.alphaTest = i == 2;
+            part.doubleSided = i != 0;
             TerrainCullingTestPeer::TreeMaterial(*pipeline,
                                                  key,
                                                  materials.parts[i],
