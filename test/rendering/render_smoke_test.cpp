@@ -3192,8 +3192,9 @@ void CompileCanopyProbeProgram(GLuint& program) {
         << diagnostic;
     const auto begin = source.find("float computeSkyVisibility(");
     ASSERT_NE(begin, std::string::npos);
-    const auto end = source.find("void main()", begin);
-    ASSERT_NE(end, std::string::npos);
+    const auto close = source.find("\n}\n", begin);
+    ASSERT_NE(close, std::string::npos);
+    const auto end = close + 3;
     // Compile the shipping march and position decoder with controlled geometry.
     std::string fragmentSource = R"(#version 450 core
 out vec4 FragColor;
@@ -13076,7 +13077,36 @@ TEST(RenderSmokeTest, FarWorldProductionDefineInjectionHandlesHeadersAndReload) 
                 const auto defines = ladder
                                          ? std::vector<std::string>{"LUMINUMBRA_FAR_WORLD_LADDER 1"}
                                          : std::vector<std::string>{};
-                std::string expected = fragment, diagnostic;
+                std::string expected, diagnostic;
+                {
+                    std::size_t pos = 0;
+                    while (pos < fragment.size()) {
+                        const auto eol = fragment.find('\n', pos);
+                        const bool has_nl = eol != std::string::npos;
+                        const auto line_end = has_nl ? eol : fragment.size();
+                        std::string_view line(fragment.data() + pos, line_end - pos);
+                        if (has_nl && line.ends_with('\r'))
+                            line.remove_suffix(1);
+                        constexpr std::string_view inc = "#include \"";
+                        const auto inc_pos = line.find(inc);
+                        if (inc_pos != std::string_view::npos) {
+                            const auto q = line.find('"', inc_pos + inc.size());
+                            if (q != std::string_view::npos) {
+                                const std::string inc_name(
+                                    line.substr(inc_pos + inc.size(), q - (inc_pos + inc.size())));
+                                expected += ReadTextFile(sources.directory / inc_name);
+                                if (has_nl && !expected.ends_with('\n'))
+                                    expected.push_back('\n');
+                                pos = has_nl ? eol + 1 : fragment.size();
+                                continue;
+                            }
+                        }
+                        expected.append(fragment, pos, line_end - pos);
+                        if (has_nl)
+                            expected.push_back('\n');
+                        pos = has_nl ? eol + 1 : fragment.size();
+                    }
+                }
                 ASSERT_TRUE(InjectShaderDefines(expected, defines, diagnostic)) << diagnostic;
                 Shader shader(
                     vertex_path.string().c_str(), fragment_path.string().c_str(), {}, defines);

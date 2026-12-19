@@ -203,8 +203,8 @@ struct SheetScene {
         pass.begin_adoption(bake());
         EXPECT_FALSE(glIsBuffer(abandoned));
         SheetProbe::writes.clear();
-        for (unsigned i = 0; i < 24; ++i) {
-            ASSERT_EQ(pass.adopt_next(&particles, LUMINUMBRA_SOURCE_ROOT), i == 23);
+        for (unsigned i = 0; i < 32; ++i) {
+            ASSERT_EQ(pass.adopt_next(&particles, LUMINUMBRA_SOURCE_ROOT), i == 31);
             particles.rebuild_emitter_descriptors(777, 1);
             EXPECT_EQ(particles.emitter_descriptors().size(), i + 1);
             ASSERT_EQ(SheetProbe::writes.size(), std::min(i + 1, 2u));
@@ -385,12 +385,13 @@ TEST(RhiMigration, SheetRangesAndSpray) {
               (std::vector<SheetProbe::Range>{{scene.second, 0, 288}, {scene.first, 288, 288}}));
     scene.pages("moved", 1);
     scene.particles.update(.25f);
-    ASSERT_EQ(scene.particles.frame_instance_count(), 20u);
-    std::vector<ParticlePass::InstanceRecord> spray(20);
+    // Unified waterfall selection drives spray for both live sites (1 and kPage).
+    ASSERT_EQ(scene.particles.frame_instance_count(), 40u);
+    std::vector<ParticlePass::InstanceRecord> spray(40);
     auto bytes = std::as_writable_bytes(std::span(spray));
     glGetNamedBufferSubData(
         scene.particles.instance_buffer(0), 0, static_cast<GLsizeiptr>(bytes.size()), bytes.data());
-    capture.plane("spray", 20, 1, "Instance24", bytes.size(), bytes);
+    capture.plane("spray", 40, 1, "Instance24", bytes.size(), bytes);
     scene.frame("moved", true);
     EXPECT_NE(scene.pixels, before);
     const auto moved = scene.pixels;

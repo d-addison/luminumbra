@@ -3,6 +3,7 @@
 #include "../../FarWorldReplay.h"
 #include "../../FoliageEvidence.h"
 #include "../../RenderContext.h"
+#include "../../SurfaceWeatherFrame.h"
 #include "../AsyncReadbackRing.h"
 #include "../Program.h"
 #include "Compute.h"
@@ -93,6 +94,16 @@ struct Bindings {
         int cloud_plane_height = -1;
         int cloud_shadow_strength = -1;
         int cloud_sun_dir = -1;
+        int surface_history = -1;
+        int surface_grid = -1;
+        int surface_response = -1;
+        int surface_ground = -1;
+        int surface_roof = -1;
+        int surface_heights = -1;
+        int surface_film = -1;
+        int surface_pores = -1;
+        int surface_dust = -1;
+        int surface_moss = -1;
     } m_draw_uniforms;
 
     void cache_draw_uniforms(ProgramHandle next, GLuint program) {
@@ -127,6 +138,16 @@ struct Bindings {
             .cloud_plane_height = glGetUniformLocation(program, "u_cloudPlaneHeight"),
             .cloud_shadow_strength = glGetUniformLocation(program, "u_cloudShadowStrength"),
             .cloud_sun_dir = glGetUniformLocation(program, "u_cloudSunDir"),
+            .surface_history = glGetUniformLocation(program, "u_surfaceHistory"),
+            .surface_grid = glGetUniformLocation(program, "u_surfaceGrid"),
+            .surface_response = glGetUniformLocation(program, "u_surfaceResponse"),
+            .surface_ground = glGetUniformLocation(program, "u_surfaceGround"),
+            .surface_roof = glGetUniformLocation(program, "u_surfaceRoof"),
+            .surface_heights = glGetUniformLocation(program, "u_surfaceHeights"),
+            .surface_film = glGetUniformLocation(program, "u_surfaceFilm"),
+            .surface_pores = glGetUniformLocation(program, "u_surfacePores"),
+            .surface_dust = glGetUniformLocation(program, "u_surfaceDust"),
+            .surface_moss = glGetUniformLocation(program, "u_surfaceMoss"),
         };
     }
 
@@ -161,6 +182,31 @@ struct Bindings {
         glUniform1f(m_draw_uniforms.cloud_plane_height, cloud.plane_height);
         glUniform1f(m_draw_uniforms.cloud_shadow_strength, cloud.shadow_strength);
         glUniform3fv(m_draw_uniforms.cloud_sun_dir, 1, glm::value_ptr(cloud.sun_travel_dir));
+
+        const auto* surface = draw.surface_weather;
+        const glm::vec4 history = surface ? surface->history : glm::vec4(0);
+        const glm::vec3 grid = surface ? surface->grid : glm::vec3(0);
+        glUniform4fv(m_draw_uniforms.surface_history, 1, glm::value_ptr(history));
+        glUniform3fv(m_draw_uniforms.surface_grid, 1, glm::value_ptr(grid));
+        if (surface) {
+            const glm::vec4 profile = surface->Profile("fibre");
+            glUniform4fv(m_draw_uniforms.surface_response, 1, glm::value_ptr(profile));
+            glUniformMatrix4fv(
+                m_draw_uniforms.surface_ground, 1, GL_FALSE, glm::value_ptr(surface->ground));
+            glUniform4fv(m_draw_uniforms.surface_roof, 1, glm::value_ptr(surface->roof));
+            glUniformMatrix4fv(
+                m_draw_uniforms.surface_heights, 1, GL_FALSE, glm::value_ptr(surface->heights));
+            if (surface->grid.z > 0) {
+                glUniformMatrix4fv(
+                    m_draw_uniforms.surface_film, 1, GL_FALSE, glm::value_ptr(surface->film));
+                glUniformMatrix4fv(
+                    m_draw_uniforms.surface_pores, 1, GL_FALSE, glm::value_ptr(surface->pores));
+                glUniformMatrix4fv(
+                    m_draw_uniforms.surface_dust, 1, GL_FALSE, glm::value_ptr(surface->dust));
+                glUniformMatrix4fv(
+                    m_draw_uniforms.surface_moss, 1, GL_FALSE, glm::value_ptr(surface->moss));
+            }
+        }
     }
 };
 

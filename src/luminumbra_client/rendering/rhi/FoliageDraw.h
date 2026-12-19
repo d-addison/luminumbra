@@ -9,6 +9,7 @@ namespace Luminumbra::Rendering {
 struct FoliageQualificationEvidence;
 struct CloudRenderState;
 struct DirectionalLight;
+struct SurfaceWeatherFrame;
 struct RenderContext;
 
 namespace Rhi {
@@ -92,6 +93,7 @@ struct FoliageDraw {
     std::size_t instance_limit;
     std::optional<FoliageIndirect> indirect{};
     std::optional<FoliageFeedback> feedback{};
+    const SurfaceWeatherFrame* surface_weather = nullptr;
 };
 
 struct FoliageResult {

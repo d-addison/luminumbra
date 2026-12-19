@@ -1776,9 +1776,6 @@ FoliagePass::execute(const RenderContext& ctx, const Camera& camera, const Calle
         m_evidence_queries->queries.begin_pass(8); // Foliage pass timestamp index.
     }
 
-    // Uniforms are program state; the device binds the same program to draw.
-    m_shader->use();
-    UploadSurfaceWeather(*m_shader, ctx.surface_weather, "fibre");
     const glm::mat4 projection = ReversedZPerspective(glm::radians(camera.Zoom),
                                                       static_cast<float>(ctx.screen_width) /
                                                           static_cast<float>(ctx.screen_height),
@@ -1800,7 +1797,8 @@ FoliagePass::execute(const RenderContext& ctx, const Camera& camera, const Calle
                           .fade_start = m_fade_start_m,
                           .fade_end = m_fade_end_m,
                           .cull_enabled = caller.cull_enabled != 0,
-                          .instance_limit = m_draw_instance_limit};
+                          .instance_limit = m_draw_instance_limit,
+                          .surface_weather = ctx.surface_weather};
     if (m_gpu_active) {
         draw.indirect = Rhi::FoliageIndirect{
             m_blade_ssbo.handle(), m_count_ssbo.handle(), kGrassDrawCommandOffsetBytes};
