@@ -16,7 +16,7 @@ struct TerrainCullingTestPeer {
     // Seed the public tree bake hosts without starting the whole pipeline.
     static void TreeMaterial(RenderPipeline& pipeline,
                              const std::string& key,
-                             StaticModelTex texture,
+                             const StaticModelTex& texture,
                              u32 albedo,
                              u32 normal,
                              u32 surface) {

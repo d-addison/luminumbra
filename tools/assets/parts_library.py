@@ -295,14 +295,17 @@ def admit(kit, directory, checker, processor, library_args=None):
         # pin. The processor compiles all render levels in one clean directory.
         if kit.part_sound is not None:
             raise ValueError("prop audio comes from physical materials")
-        with tempfile.TemporaryDirectory(dir=directory.parent) as work:
-            subprocess.run([processor, directory, work, "--kit-manifest", kit.world_content_sha256,
-                            ROOT / "data/common/physical_materials.json"], check=True)
-            compiled = kit_lods.readback(Path(work), manifest, kit.world_content_sha256)
-        # Fracture GLBs still go through individual compilation and readback.
-        for part in manifest["parts"]:
-            for lod in part["lods"]:
-                profiles.pop(lod["glb"], None)
+        # LOD generation needs static geometry. Morph props keep their single
+        # level and go through individual compilation and readback below.
+        if all(not part["prop"].get("morph", False) for part in manifest["parts"]):
+            with tempfile.TemporaryDirectory(dir=directory.parent) as work:
+                subprocess.run([processor, directory, work, "--kit-manifest", kit.world_content_sha256,
+                                ROOT / "data/common/physical_materials.json"], check=True)
+                compiled = kit_lods.readback(Path(work), manifest, kit.world_content_sha256)
+            # Fracture GLBs still go through individual compilation and readback.
+            for part in manifest["parts"]:
+                for lod in part["lods"]:
+                    profiles.pop(lod["glb"], None)
     else:
         if checker is None:
             raise ValueError("Atlas admission requires --checker world_content_kit_test")

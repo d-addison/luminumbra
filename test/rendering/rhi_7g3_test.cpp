@@ -136,12 +136,14 @@ struct Forest : DeferredScene {
             array({Color{71, 191, 24, 255}, Color{86, 179, 92, 255}, Color{99, 148, 122, 255}});
         for (std::size_t i = 0; i < 3; ++i) {
             const auto layer = static_cast<int>(i);
-            materials.parts[i] = {.albedoLayer = layer,
-                                  .normalLayer = 2 - layer,
-                                  .surfaceLayer = layer,
-                                  .alphaTest = i == 2,
-                                  .doubleSided = i != 0,
-                                  .metallicFactor = .5f};
+            auto& part = materials.parts[i];
+            part = {};
+            part.albedoLayer = layer;
+            part.normalLayer = 2 - layer;
+            part.surfaceLayer = layer;
+            part.alphaTest = i == 2;
+            part.doubleSided = i != 0;
+            part.metallicFactor = .5f;
         }
         input.static_model_tex = [this](const std::string& key) -> const StaticModelTex* {
             for (std::size_t i = 0; i < 3; ++i)

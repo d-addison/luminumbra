@@ -4,6 +4,7 @@ Its diff once used pathspecs like tools/**/*.cpp, which without glob magic need 
 subdirectory, so a file directly under tools/ or src/ passed locally while CI's
 full-tree check refused it.
 """
+import importlib.util
 import os
 import shutil
 import subprocess
@@ -12,6 +13,9 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
+_SPEC = importlib.util.spec_from_file_location("ci_shell", ROOT / "tools/ci/ci_shell.py")
+ci_shell = importlib.util.module_from_spec(_SPEC)
+_SPEC.loader.exec_module(ci_shell)
 DIFF_TOOLS = ("clang-format-diff", "clang-format-diff-18", "clang-format-diff-17")
 FORMATTED = '#include "a.h"\n#include "b.h"\n\nint value = 0;\n'
 UNSORTED = '#include "b.h"\n#include "a.h"\n\nint value = 0;\n'
@@ -39,7 +43,9 @@ class ChangedFormatTests(unittest.TestCase):
             subprocess.run(["git", "-C", str(self.tmp), *command], check=True, env=self.env)
 
     def lint(self) -> subprocess.CompletedProcess:
-        return subprocess.run(["bash", str(self.tmp / "scripts/lint.sh"), "--format-only", "--changed-from", "HEAD"],
+        argv = [ci_shell.bash_executable(), str(self.tmp / "scripts/lint.sh"),
+                "--format-only", "--changed-from", "HEAD"]
+        return subprocess.run(argv,
                               cwd=self.tmp, env=self.env, capture_output=True, text=True, timeout=60)
 
     def test_clean_change_passes(self):
