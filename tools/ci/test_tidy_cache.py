@@ -24,7 +24,9 @@ import unittest
 from types import SimpleNamespace
 from pathlib import Path
 from unittest.mock import MagicMock, patch
-sys.path.append(str(Path(__file__).resolve().parent))
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from fault_paths import same_path
 from hang_guard import HANG_GUARD_SECONDS  # noqa: E402
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -1390,7 +1392,7 @@ class ToolIdentityTests(unittest.TestCase):
         safety_content = "before"
 
         def content(path):
-            return safety_content if path == MODULE._PATH_SPEC.origin else "unchanged"
+            return safety_content if same_path(path, MODULE._PATH_SPEC.origin) else "unchanged"
 
         with patch.object(MODULE, "sha256_file", side_effect=content):
             before = MODULE.combined_tool_hash([])
