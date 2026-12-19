@@ -1331,13 +1331,6 @@ static void UpdateFoliageScatter(ClientAppContext& g_app,
     }
 }
 
-// Startup and upload-only waits have no world selection to report. A retained
-// snapshot can only establish coverage for the frame that actually drew it.
-static bool HasCurrentFarFrame(const Luminumbra::Rendering::RenderPipeline& pipeline) {
-    const auto& diagnostic = pipeline.far_world_diagnostic();
-    return diagnostic.captured && diagnostic.frame == pipeline.far_world_render_frame();
-}
-
 // Entry/capture only: the local query visits at most (2 * 12 + 1)^2 columns.
 // No world-store traversal or allocation is added to the simulation tick path.
 static Luminumbra::Client::WorldPresentationReadiness
@@ -1352,8 +1345,7 @@ ObserveWorldPresentation(const Luminumbra::Systems::SHIELD_WorldSystem& world,
     // Not `far`: <windows.h> defines `far` (and `near`) as empty macros.
     const auto far_world = pipeline.far_world_reporting_state();
     bool horizon = far_world.coverage_settled;
-    if (HasCurrentFarFrame(pipeline) &&
-        far_world.selection.effective == Luminumbra::Rendering::FarWorldMode::Legacy) {
+    if (far_world.selection.effective == Luminumbra::Rendering::FarWorldMode::Legacy) {
         if (!far_world.selection.advance) {
             horizon = true; // Explicitly disabled optional far terrain.
         } else if (const auto* legacy = pipeline.legacy_far_compatibility()) {
@@ -2959,6 +2951,7 @@ int main(int argc, char* argv[]) {
             previous_far_report = state;
         }
     };
+    report_far_transition();
     // set the sky-LUT GPU flag BEFORE startup so the one-shot precompute
     // (init_sky_lut, inside startup) takes the GPU compute path. render.sky_lut_gpu, default OFF.
     renderPipeline.set_sky_lut_gpu_enabled(
@@ -7354,9 +7347,8 @@ int main(int argc, char* argv[]) {
                             // the admitted spawn band. Preparation never streams.
                             gameSession->GetMetadata().spawnPoint,
                             presentation_radius(),
-                            Luminumbra::Client::InitializeTimelapseWater(
-                                scenario_config.networked_session_smoke(),
-                                gameSession->ActiveRegionsEnabled()));
+                            /*initialize_capture_water=*/
+                            !scenario_config.networked_session_smoke());
                     if (timelapse_waiting) {
                         gameSession->GetWorldSystem()->sync_water_authority();
                     }
@@ -8091,11 +8083,7 @@ int main(int argc, char* argv[]) {
             world_entry.loading_painted();
         const auto benchmark_present_end = benchmark_v3 ? std::chrono::steady_clock::now()
                                                         : std::chrono::steady_clock::time_point{};
-        const bool far_frame_drawn =
-            (currentState == GameState::IN_GAME || currentState == GameState::WORLD_LOADING) &&
-            HasCurrentFarFrame(renderPipeline);
-        if (far_frame_drawn)
-            report_far_transition();
+        report_far_transition();
         // runtime telemetry ( implementation note): localize slideshow-on-move frames. Logs the
         // phase split for any frame slower than ~30 fps. sim = TickSimulation
         // (physics+ecology), stream = SHIELD_WorldSystem::update, render = render_frame CPU,
@@ -8189,12 +8177,8 @@ int main(int argc, char* argv[]) {
                     slow_uploads.water_upload_failures,
                     slow_uploads.water_budget.elapsed_ms,
                     Luminumbra::Rendering::FarWorldModeName(slow_far.selection.requested),
-                    far_frame_drawn
-                        ? Luminumbra::Rendering::FarWorldModeName(slow_far.selection.effective)
-                        : "pending",
-                    far_frame_drawn
-                        ? Luminumbra::Rendering::FarWorldRefusalName(slow_far.selection.refusal)
-                        : "None",
+                    Luminumbra::Rendering::FarWorldModeName(slow_far.selection.effective),
+                    Luminumbra::Rendering::FarWorldRefusalName(slow_far.selection.refusal),
                     Luminumbra::Rendering::FarWorldReportSuppressed(slow_far),
                     Luminumbra::Rendering::FarWorldSubmissionRefusalName(
                         slow_far.submission_refusal),
