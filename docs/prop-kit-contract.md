@@ -350,3 +350,43 @@ Admission is not rendering. As of this contract:
   needs the emission route described in the world content layers plan.
 - Morph targets are compiled by `asset_processor` into `.lmorph` and evaluated on
   the CPU, but no kit part is wired to that path yet.
+
+## Edge wear, grime and layering {#prop-kit-wear}
+
+Kit props can draw procedural wear from the baked channel described in
+[Baked wear channel](@ref static-mesh-wear). The compiled static prefab path
+reads LMS3 meshes and applies the shared include `res/shaders/static_wear.glsl`
+once, just before the G-buffer write in `static_asset.frag`. The effect needs both
+a mesh with bake data and a material whose `wear` object is enabled. A mesh without
+bake data, or a material without a `wear` object (or with `"enabled": false`),
+draws exactly as before: the shader leaves the base values untouched.
+
+The include does four things to the base albedo, roughness, metallic and occlusion:
+
+- Edge wear. The convex byte, scaled by `edge_gain` and thresholded at
+  `edge_threshold`, exposes a second layer (`layer_albedo`, `layer_roughness`,
+  `layer_metallic`), for example bare metal under paint.
+- Layering. The coverage is height blended: the relief byte moves the threshold, by
+  `layer_height_influence`, so raised areas wear first, and `layer_contrast` sharpens
+  the transition. A contrast of 1 is a plain linear blend.
+- Grime. The larger of the concave byte and the closed part of the cavity, scaled by
+  `grime_gain` and thresholded at `grime_threshold`, tints toward `grime_color` and
+  adds `grime_roughness`. `cavity_ao` mixes the cavity into the occlusion value.
+- Macro tint. A world-space noise at `macro_scale` cycles per meter changes the
+  albedo by at most `1.5 * macro_amplitude` per channel, so large surfaces stop
+  looking uniform without a texture.
+
+Knobs live in the prefab material `wear` object. `finish_class` picks the defaults
+from the table in `src/luminumbra_common/authoring/WearFinish.h`, and any other key overrides
+one default:
+
+| Finish class | Edge wear | Grime | Macro tint |
+|--------------|-----------|-------|------------|
+| `matte_dielectric` | light, rough chips | medium | 0.06 |
+| `painted_worn_metal` | strong, bare metal | strong | 0.08 |
+| `glass` | disabled | disabled | 0 |
+
+A producer disables the effect by omitting `wear`, by writing `"enabled": false`,
+or by not passing `--bake-wear`. It overrides a class default by naming the key,
+for example `{"finish_class": "painted_worn_metal", "edge_gain": 0.4}`. Unknown keys
+and out-of-range values are refused at load time like every other material key.

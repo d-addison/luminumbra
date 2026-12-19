@@ -793,6 +793,10 @@ byte-exactly. These replays verified renderer `llvmpipe (LLVM 20.1.2, 256 bits)`
 GL 4.5 core, Mesa 25.2.8; they do not claim native target execution or qualify
 the D-lane runtime bundle metric.
 
+The scene harness expands quoted `#include` lines the way `Shader.cpp` does, reading each
+included file through the same recorded `Source()` path, so `static_wear.glsl` is a
+hashed scene input beside `static_asset.frag`.
+
 To compare or regenerate, first configure the existing opt-in scene target with
 `LUMINUMBRA_SHADER_SCENES=ON` and build `shader_scene_render_test`. Capture to a
 fresh directory using the existing runner (replace the example binary path with
