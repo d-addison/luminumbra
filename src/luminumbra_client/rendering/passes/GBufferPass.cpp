@@ -519,6 +519,11 @@ Shader* RefusedImpostorProgram(Shader* base, GBufferDiagnosticCapture* capture) 
     return base;
 }
 
+void SetSpecularAntialiasing(const Shader& shader, const SpecularAntialiasing& settings) {
+    shader.setFloat("u_specularAaVariance", settings.variance);
+    shader.setFloat("u_specularAaThreshold", settings.threshold);
+}
+
 } // namespace
 
 void GBufferPass::bind_canopy(std::shared_ptr<const Canopy> tree) {
@@ -1012,7 +1017,8 @@ GBufferDrawStats GBufferPass::execute(const RenderContext& ctx,
         if (authored) {
             DebugViewPass::unsupported_surface();
             // Established above; mesh subpasses only change bindings/culling.
-            const auto authored_caller = Rhi::authored_caller(m_gbuffer);
+            auto authored_caller = Rhi::authored_caller(m_gbuffer);
+            authored_caller.specular_aa = m_specular_aa;
             const auto authored_stats = m_authored_pass->Render(
                 *input.authored_view, input.authored_draws, m_gbuffer, false, &authored_caller);
             stats.authored_draws += authored_stats.draws;
@@ -1141,6 +1147,7 @@ void GBufferPass::geometry_pass_chunks(const RenderContext& ctx,
     shader->setInt("u_skinnedAlbedoLayer", -1);
     shader->setInt("u_skinnedNormalLayer", -1);
     shader->setInt("u_terrainRoughnessValid", ctx.terrain_roughness_valid);
+    SetSpecularAntialiasing(*shader, m_specular_aa);
     shader->setInt("u_macroRockOverlay", 1); // terrain keeps the macro rock overlay
 
     // Live-terrain submit via the shared callback (wraps
@@ -1635,6 +1642,7 @@ void GBufferPass::geometry_pass_static_meshes(const RenderContext& ctx,
     shader->setFloat("u_prevTime", ctx.prev_time);
     shader->setFloat("u_windStrength", 0.0f); // per-group override below
     shader->setInt("u_terrainRoughnessValid", ctx.terrain_roughness_valid);
+    SetSpecularAntialiasing(*shader, m_specular_aa);
     prepare_static_props(registry, ctx.frozen_replay);
     // groups carry the material id (per-group uniform). tree rendering: each
     // instance picks a LOD bucket from its camera distance (SelectTreeLod) and the
@@ -2013,6 +2021,7 @@ void GBufferPass::geometry_pass_skinned_meshes(const RenderContext& ctx,
     shader->setInt("u_skinnedAlbedoLayer", stage.samples.skin ? ctx.skinned_albedo_layer : -1);
     shader->setInt("u_skinnedNormalLayer", stage.samples.skin ? ctx.skinned_normal_layer : -1);
     shader->setInt("u_terrainRoughnessValid", ctx.terrain_roughness_valid);
+    SetSpecularAntialiasing(*shader, m_specular_aa);
 
     for (auto entity : view) {
         auto const& transform = view.get<const Components::TransformComponent>(entity);

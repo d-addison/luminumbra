@@ -4788,6 +4788,8 @@ bool RenderPipeline::apply_graphics(const luminumbra::core::ResolvedGraphics& re
     m_farlod->set_horizon(config.far_radius_m, config.far_outer_clip_m);
     set_volumetric_quality(config.volumetric_quality);
     m_bloom_quality = config.bloom_quality;
+    m_gbuffer_pass->set_specular_antialiasing(
+        {.variance = config.specular_aa_variance, .threshold = config.specular_aa_threshold});
     m_ui_blur = config.ui_blur;
     if (m_near_terrain_refinement.set_enabled(resolved.values.terrain_near_refinement)) {
         m_taau_pass->invalidate_history();
@@ -4810,6 +4812,8 @@ GraphicsRuntimeConfig RenderPipeline::graphics_runtime_config() const {
             .shadow_resolution = static_cast<int>(m_shadow_pass->shadow_map().resolution),
             .volumetric_quality = m_volumetric_quality,
             .bloom_quality = m_bloom_quality,
+            .specular_aa_variance = m_gbuffer_pass->specular_antialiasing().variance,
+            .specular_aa_threshold = m_gbuffer_pass->specular_antialiasing().threshold,
             .grass_enabled = m_foliage_pass->enabled(),
             .ui_blur = m_ui_blur};
 }
