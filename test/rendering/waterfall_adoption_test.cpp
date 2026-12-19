@@ -1025,10 +1025,10 @@ TEST(WaterfallAdoption, FailedPageStorageDoesNotPublishOrAdvanceAndCanRetry) {
     EXPECT_EQ(capture.deleted_buffers, 1u);
     EXPECT_EQ(capture.deleted_arrays, 1u);
     capture.fail_storage = false;
-    for (unsigned site = 1; site < 24; ++site)
-        EXPECT_EQ(pass.adopt_next(&particles, root), site == 23);
+    for (unsigned site = 1; site < 32; ++site)
+        EXPECT_EQ(pass.adopt_next(&particles, root), site == 31);
     particles.rebuild_emitter_descriptors(777, 1);
-    EXPECT_EQ(particles.emitter_descriptors().size(), 24u);
+    EXPECT_EQ(particles.emitter_descriptors().size(), 32u);
     EXPECT_EQ(capture.writes, (std::vector<std::size_t>{227 * 288, 288}));
     EXPECT_EQ(capture.received, original);
     pass.destroy_geometry();
@@ -1264,13 +1264,13 @@ TEST(WaterfallAdoption, AddsOneSprayPerFrameInSiteOrderWithExistingCap) {
     UploadCapture capture;
     WaterfallPass pass;
     ParticlePass particles;
-    auto geometry = Geometry(30);
+    auto geometry = Geometry(40);
     for (std::size_t index = 0; index < geometry.sites.size(); ++index)
         geometry.sites[index].foot.x = static_cast<float>(index);
     pass.begin_adoption(std::move(geometry));
     const auto root = std::filesystem::path(LUMINUMBRA_SOURCE_ROOT);
-    for (std::size_t frame = 0; frame < 24; ++frame) {
-        EXPECT_EQ(pass.adopt_next(&particles, root), frame == 23);
+    for (std::size_t frame = 0; frame < 32; ++frame) {
+        EXPECT_EQ(pass.adopt_next(&particles, root), frame == 31);
         particles.rebuild_emitter_descriptors(123, 0);
         ASSERT_EQ(particles.emitter_descriptors().size(), frame + 1);
         EXPECT_EQ(particles.emitter_descriptors().back().origin_region[0],
@@ -1368,12 +1368,12 @@ TEST(WaterfallAdoption, RepeatedLoadCyclesReplaceSprayAndKeepOtherEmitters) {
                                                glm::vec3(-50.0f, 0.0f, 0.0f));
     ASSERT_NE(sparkle, ParticlePass::kInvalidEmitter);
     for (unsigned cycle = 0; cycle < 6; ++cycle) {
-        auto geometry = Geometry(30);
+        auto geometry = Geometry(40);
         for (auto& site : geometry.sites)
             site.foot.x = static_cast<float>(100 + cycle);
         pass.begin_adoption(std::move(geometry));
-        for (unsigned frame = 0; frame < 24; ++frame) {
-            EXPECT_EQ(pass.adopt_next(&particles, root), frame == 23);
+        for (unsigned frame = 0; frame < 32; ++frame) {
+            EXPECT_EQ(pass.adopt_next(&particles, root), frame == 31);
             // Interleave weather and a splash template with spray so replacement
             // also exercises the cached indices of surviving emitters.
             if (cycle == 0 && frame == 0) {
@@ -1389,7 +1389,7 @@ TEST(WaterfallAdoption, RepeatedLoadCyclesReplaceSprayAndKeepOtherEmitters) {
         particles.set_precipitation(particle_root, glm::vec3(0.0f), 1.0f, 1.0f);
         EXPECT_TRUE(pass.adopt_next(&particles, root));
         particles.rebuild_emitter_descriptors(123, 0);
-        ASSERT_EQ(particles.emitter_descriptors().size(), 28u);
+        ASSERT_EQ(particles.emitter_descriptors().size(), 36u);
         EXPECT_EQ(particles.emitter_descriptors().front().id, sparkle);
         EXPECT_EQ(particles.emitter_descriptors().front().origin_region[0], -50000);
     }

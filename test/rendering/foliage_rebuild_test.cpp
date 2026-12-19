@@ -2267,8 +2267,9 @@ TEST_F(FoliagePaletteReloadTest, DrawUniformCacheSurvivesReloadResetAndInvalidSh
             const RebuildGlCalls calls;
             pass.init_shader(LUMINUMBRA_SOURCE_ROOT);
             ASSERT_TRUE(pass.shader()->IsValid());
-            // Foliage no longer queries u_exposure; the post pass applies exposure.
-            EXPECT_EQ(calls.uniform_queries(), 22u);
+            // Foliage no longer queries u_exposure (post pass applies it), plus 10 cached
+            // surface-weather uniforms.
+            EXPECT_EQ(calls.uniform_queries(), 32u);
         }
         for (int draw = 0; draw < 4; ++draw) {
             SCOPED_TRACE(draw);
@@ -2292,7 +2293,7 @@ TEST_F(FoliagePaletteReloadTest, DrawUniformCacheSurvivesReloadResetAndInvalidSh
                 const RebuildGlCalls calls;
                 pass.execute(context, camera);
                 EXPECT_EQ(pass.last_draw_calls(), 1u);
-                EXPECT_EQ(calls.uniform_queries(), draw == 1 ? 22u : 0u);
+                EXPECT_EQ(calls.uniform_queries(), draw == 1 ? 32u : 0u);
             }
             ExpectUniformsMatchNamedSetters(pass, context, camera);
         }

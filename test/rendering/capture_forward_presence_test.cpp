@@ -279,8 +279,35 @@ TEST(ForwardPresenceJoin, BoundsAndInvalidSubmissionsRefuseWithoutAliasingDraws)
 }
 
 std::string ReadSource(std::string_view relative) {
-    std::ifstream input(std::filesystem::path(LUMINUMBRA_SOURCE_ROOT) / relative, std::ios::binary);
-    return {std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
+    const auto full = std::filesystem::path(LUMINUMBRA_SOURCE_ROOT) / relative;
+    std::ifstream input(full, std::ios::binary);
+    std::string raw{std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
+    if (!relative.starts_with("res/shaders/"))
+        return raw;
+    std::string expanded;
+    const auto dir = std::filesystem::path(relative).parent_path();
+    std::size_t pos = 0;
+    while (pos < raw.size()) {
+        const auto eol = raw.find('\n', pos);
+        const bool has_nl = eol != std::string::npos;
+        const auto line_end = has_nl ? eol : raw.size();
+        std::string_view line(raw.data() + pos, line_end - pos);
+        if (has_nl && line.ends_with('\r'))
+            line.remove_suffix(1);
+        constexpr std::string_view inc = "#include \"";
+        if (line.starts_with(inc) && line.size() > inc.size() + 1 && line.ends_with('"')) {
+            const std::string name(line.substr(inc.size(), line.size() - inc.size() - 1));
+            expanded += ReadSource((dir / name).generic_string());
+            if (has_nl && !expanded.ends_with('\n'))
+                expanded.push_back('\n');
+        } else {
+            expanded.append(raw, pos, line_end - pos);
+            if (has_nl)
+                expanded.push_back('\n');
+        }
+        pos = has_nl ? eol + 1 : raw.size();
+    }
+    return expanded;
 }
 
 std::string WhitespaceFree(std::string source) {

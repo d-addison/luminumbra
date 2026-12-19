@@ -3249,8 +3249,9 @@ void CompileCanopyProbeProgram(GLuint& program) {
         << diagnostic;
     const auto begin = source.find("float computeSkyVisibility(");
     ASSERT_NE(begin, std::string::npos);
-    const auto end = source.find("void main()", begin);
-    ASSERT_NE(end, std::string::npos);
+    const auto close = source.find("\n}\n", begin);
+    ASSERT_NE(close, std::string::npos);
+    const auto end = close + 3;
     // Compile the shipping march and position decoder with controlled geometry.
     std::string fragmentSource = R"(#version 450 core
 out vec4 FragColor;
