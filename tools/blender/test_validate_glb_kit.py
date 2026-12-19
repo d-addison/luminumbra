@@ -186,11 +186,12 @@ class EmissionTests(unittest.TestCase):
         self.check({"name": "lamp", "extras": {"luminumbra_glow": {}}}, {"material.extras_unknown"})
         self.check({"name": "lamp", "extras": {"blender": {"anything": 1}}}, set())
 
-    def test_emissive_strength_extension_stays_refused(self) -> None:
+    def test_emissive_strength_is_kit_only(self) -> None:
         document, binary = with_material({
             "name": "lamp", "emissiveFactor": [1, 1, 1],
             "extensions": {"KHR_materials_emissive_strength": {"emissiveStrength": 5}}})
-        self.assertIn("extension.unsupported", rules(document, binary, "kit"))
+        self.assertEqual(rules(document, binary, "kit"), set())
+        self.assertIn("extension.unsupported", rules(document, binary, "ordinary"))
 
 
 class MorphTests(unittest.TestCase):

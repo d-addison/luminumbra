@@ -309,6 +309,8 @@ void validate_draw(const StaticDraw& draw) {
             "Unsupported static alpha mode");
     for (auto value : material.base_color)
         Require(Value(value) >= 0 && value <= 1, "Invalid base color factor");
+    Require(material.emissive_strength >= 0 && material.emissive_strength <= 8,
+            "Invalid emissive strength");
     for (auto value : material.emissive)
         Require(Value(value) >= 0 && value <= 1, "Invalid emissive factor");
     for (auto value : {material.metallic,
@@ -408,7 +410,53 @@ struct Binding {
     TextureObject* texture;
     SamplerObject* sampler;
 };
+// Only one layer can be active. Validate direct snapshot submissions before
+// the first draw, just like the base material factors.
+glm::vec4 finish_layer(const StaticFinish& f) {
+    const auto scalar = [](double v, double low = 0, double high = 1) {
+        Require(v >= low && v <= high, "Invalid static finish factor");
+        return Value(v);
+    };
+    scalar(f.dielectric_f0, 0, .1);
+    switch (f.kind) {
+        case StaticFinishKind::Legacy:
+        case StaticFinishKind::Glossy:
+        case StaticFinishKind::Polished:
+            return glm::vec4(0);
+        case StaticFinishKind::Coat:
+            return {scalar(f.coat), scalar(f.coat_roughness, .05, .45), 0, 0};
+        case StaticFinishKind::Pearl:
+            return {scalar(f.iridescence),
+                    scalar(f.film_ior, 1.2, 1.8),
+                    scalar(f.thickness_nm, 100, 800),
+                    0};
+        case StaticFinishKind::Sheen:
+            return {scalar(f.sheen[0]),
+                    scalar(f.sheen[1]),
+                    scalar(f.sheen[2]),
+                    scalar(f.sheen_roughness, .1)};
+        case StaticFinishKind::Thin:
+            return {scalar(f.transmission), 0, 0, 0};
+        case StaticFinishKind::Subsurface: {
+            // Constant optical path. Resolve attenuation once per draw so the
+            // existing layer can carry RGB transmittance and the diffuse split.
+            const float path = scalar(f.thickness, .001, .1) / scalar(f.attenuation_distance, .001);
+            const auto tint = [&](double c) {
+                return std::pow(scalar(c, .01), path);
+            };
+            return {tint(f.attenuation_color[0]),
+                    tint(f.attenuation_color[1]),
+                    tint(f.attenuation_color[2]),
+                    scalar(f.transmission, .05, .8)};
+        }
+        case StaticFinishKind::Brushed:
+            return {scalar(f.anisotropy), scalar(f.rotation, -6.283186, 6.283186), 0, 0};
+    }
+    throw std::invalid_argument("Unknown static finish");
+}
+
 struct Prepared {
+    glm::vec4 finish{};
     MeshObject* mesh;
     std::array<Binding, 5> bindings{};
     LibraryObject* library = nullptr;
@@ -420,9 +468,14 @@ void submit(const StaticBatch& batch, const StaticDraw& draw, const Prepared& pr
     set_uniform(program, "u_model", glm::mat4(glm::make_mat4(draw.model.data())));
     set_uniform(program, "u_normal", glm::mat3(glm::make_mat3(draw.normal.data())));
     set_uniform(program, "u_baseFactor", glm::vec4(glm::make_vec4(material.base_color.data())));
-    set_uniform(program, "u_emissiveFactor", glm::vec3(glm::make_vec3(material.emissive.data())));
+    set_uniform(program,
+                "u_emissiveFactor",
+                glm::vec3(glm::make_vec3(material.emissive.data()) * material.emissive_strength));
     set_uniform(program, "u_metallicFactor", Value(material.metallic));
     set_uniform(program, "u_roughnessFactor", Value(material.roughness));
+    set_uniform(program, "u_finishKind", static_cast<int>(material.finish.kind));
+    set_uniform(program, "u_finishF0", Value(material.finish.dielectric_f0));
+    set_uniform(program, "u_finishLayer", prepared.finish);
     set_uniform(program, "u_normalScale", Value(material.normal_scale));
     set_uniform(program, "u_occlusionStrength", Value(material.occlusion_strength));
     set_uniform(program, "u_alphaCutoff", Value(material.alpha_cutoff));
@@ -598,6 +651,7 @@ struct StaticResources::Storage {
             Require(draw.mesh && draw.material, "Missing static mesh/material binding");
             validate_draw(draw);
             auto& item = prepared.emplace_back();
+            item.finish = finish_layer(draw.material->finish);
             item.mesh = mesh_for(draw.mesh);
             if (draw.material->library) {
                 item.library = library_for(*draw.material);

@@ -70,7 +70,8 @@ enum class StaticFinishKind {
     Sheen,
     Thin,
     Polished,
-    Brushed
+    Brushed,
+    Subsurface
 };
 struct StaticFinish {
     StaticFinishKind kind = StaticFinishKind::Legacy;
@@ -81,6 +82,8 @@ struct StaticFinish {
     double iridescence = .65, film_ior = 1.3, thickness_nm = 400;
     double transmission = .35;
     double anisotropy = .65, rotation = 0;
+    double thickness = .01, attenuation_distance = .02; // Metres at authored scale.
+    std::array<double, 3> attenuation_color{1, .4, .2};
 };
 // Linear RGBA8, three consecutive layers per entry (base, normal, ORM).
 struct StaticTextureArray {
@@ -102,6 +105,7 @@ struct StaticMaterial {
     std::shared_ptr<const StaticTextureArray> library;
     std::uint32_t first_layer = 0;
     std::array<float, 2> strip_v{0, 1}; // Offset and scale. Identity means a repeating tile.
+    double emissive_strength = 1;
 };
 
 // Immutable validated generation, loaded by the real pinned PrefabAsset reader.

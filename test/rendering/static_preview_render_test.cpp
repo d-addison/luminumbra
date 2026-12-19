@@ -5,6 +5,7 @@
 #include "rhi_7a_fixture.h"
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <glad/glad.h>
 #include <glm/ext/matrix_clip_space.hpp>
 #include <glm/gtc/type_ptr.hpp>
@@ -304,6 +305,231 @@ TEST_F(StaticPreviewRender, OrthographicPanZoomAndResizeChangeActualCoverage) {
     EXPECT_EQ(Coverage(larger), 4 * Coverage(baseline));
     EXPECT_EQ(larger.coverage8.size(), 4 * baseline.coverage8.size());
 }
+// Fixed studio key (-.35, .55, .75) and sky. Orthographic rays make the
+// centre pixel a repeatable BRDF probe without camera-distance variation.
+constexpr std::array<float, 3> Halfway{-.188f, .295f, .937f};
+using Pixel = std::array<int, 3>;
+Pixel Tile(StaticRenderer& renderer,
+           StaticFinish finish,
+           std::array<float, 3> normal = Halfway,
+           double roughness = .5,
+           double grey = .08,
+           double metallic = 0) {
+    auto mesh = Quad();
+    mesh->identity = "tile";
+    for (auto& vertex : mesh->vertices) {
+        vertex.normal = normal;
+        vertex.uv = {vertex.position[0], vertex.position[1]};
+    }
+    for (float axis : normal)
+        mesh->identity += ":" + std::to_string(axis);
+    auto material = Material();
+    material->metallic = metallic;
+    material->base_color = {grey, grey, grey, 1};
+    material->roughness = roughness;
+    material->finish = finish;
+    const auto frame = renderer.Render(OrthographicView(), Scene(material, mesh));
+    constexpr size_t center = 60 * 160 + 80;
+    EXPECT_EQ(frame.coverage8[center], 1);
+    return {frame.rgba8[4 * center], frame.rgba8[4 * center + 1], frame.rgba8[4 * center + 2]};
+}
+
+TEST_F(StaticPreviewRender, GlossyDielectricSpecularLevelControlsHighlight) {
+    StaticFinish finish{.kind = StaticFinishKind::Glossy};
+    const auto bright = Tile(*renderer, finish);
+    finish.dielectric_f0 = .01;
+    EXPECT_GT(bright[0], Tile(*renderer, finish)[0] + 20);
+}
+
+TEST_F(StaticPreviewRender, ClearcoatAddsSeparateLobeOverRoughBase) {
+    StaticFinish finish{.kind = StaticFinishKind::Coat, .coat = .8, .coat_roughness = .25};
+    EXPECT_GT(Tile(*renderer, finish, Halfway, .8)[0], Tile(*renderer, {}, Halfway, .8)[0] + 60);
+    const auto shoulder = Tile(*renderer, finish, {0, 0, 1}, .8);
+    EXPECT_LT(shoulder[0], Tile(*renderer, finish, Halfway, .8)[0] - 60);
+}
+
+TEST_F(StaticPreviewRender, EyeKeepsDarkPupilOutsideCornealGlint) {
+    StaticFinish eye{.kind = StaticFinishKind::Coat, .coat = 1, .coat_roughness = .08};
+    const auto peak = Tile(*renderer, eye, Halfway, .7, .002);
+    EXPECT_GT(peak[0], 230);
+    EXPECT_LT(Tile(*renderer, eye, {0, 0, 1}, .7, .002)[0], 65);
+}
+
+TEST_F(StaticPreviewRender, PearlFilmChangesHighlightHue) {
+    StaticFinish pearl{.kind = StaticFinishKind::Pearl, .iridescence = 1};
+    const auto first = Tile(*renderer, pearl, Halfway, .45);
+    pearl.thickness_nm = 270;
+    const auto second = Tile(*renderer, pearl, Halfway, .45);
+    EXPECT_GT(std::abs((first[0] - first[2]) - (second[0] - second[2])), 12);
+}
+
+TEST_F(StaticPreviewRender, SheenTintsTheGrazingFibreLobe) {
+    StaticFinish velvet{.kind = StaticFinishKind::Sheen, .sheen = {.9, .04, .04}};
+    const auto grazing = Tile(*renderer, velvet, {-.98f, 0, .2f}, .8);
+    const auto front = Tile(*renderer, velvet, {0, 0, 1}, .8);
+    EXPECT_GT(grazing[0] - grazing[1], front[0] - front[1] + 15);
+}
+
+TEST_F(StaticPreviewRender, ThinSheetTransfersDiffuseEnergyToBacklight) {
+    StaticFinish thin{.kind = StaticFinishKind::Thin, .transmission = .65};
+    constexpr std::array<float, 3> backlit{.75f, -.6f, .28f};
+    EXPECT_GT(Tile(*renderer, thin, backlit)[0], Tile(*renderer, {}, backlit)[0] + 20);
+    EXPECT_LT(Tile(*renderer, thin, {0, 0, 1})[0], Tile(*renderer, {}, {0, 0, 1})[0] - 5);
+}
+
+TEST_F(StaticPreviewRender, PolishedConductorRetainsSharpReflection) {
+    StaticFinish metal{.kind = StaticFinishKind::Polished};
+    const auto peak = Tile(*renderer, metal, Halfway, .05, .5, 1);
+    EXPECT_GT(peak[0], 240);
+    EXPECT_GT(peak[0], Tile(*renderer, metal, {0, 0, 1}, .05, .5, 1)[0] + 100);
+}
+
+TEST_F(StaticPreviewRender, BrushedConductorHighlightFollowsUvRotation) {
+    StaticFinish metal{.kind = StaticFinishKind::Brushed, .anisotropy = .9};
+    constexpr std::array<float, 3> shoulder{.14f, .295f, .945f};
+    const auto along = Tile(*renderer, metal, shoulder, .25, .5, 1);
+    metal.rotation = 1.57079632679;
+    const auto across = Tile(*renderer, metal, shoulder, .25, .5, 1);
+    EXPECT_GT(along[0], across[0] + 35);
+}
+
+TEST_F(StaticPreviewRender, MaskedHdrTileBloomsAcrossTheUnlitEdge) {
+    auto mesh = Quad();
+    for (auto& v : mesh->vertices)
+        v.uv[0] = .5f * (v.position[0] + 1);
+    auto lamp = Material();
+    lamp->base_color = {.04, .04, .04, 1};
+    lamp->emissive = {1, 1, 0};
+    lamp->textures[4].texture =
+        Texture("glow-mask", {255, 128, 0, 255, 0, 0, 0, 255}, StaticEncoding::Srgb);
+    const auto render = [&](double strength) {
+        auto m = std::make_shared<StaticMaterial>(*lamp);
+        m->emissive_strength = strength;
+        return renderer->Render(OrthographicView(), Scene(m, mesh));
+    };
+    // The production renderer leaves its geometry target bound for depth readback.
+    const auto hdr = [](int x) {
+        std::array<float, 4> value{};
+        glReadBuffer(GL_COLOR_ATTACHMENT5);
+        glReadPixels(x, 60, 1, 1, GL_RGBA, GL_FLOAT, value.data());
+        glReadBuffer(GL_COLOR_ATTACHMENT0);
+        EXPECT_EQ(glGetError(), GL_NO_ERROR);
+        return value;
+    };
+    const auto red = [](const StaticFrame& frame, size_t x) {
+        const size_t pixel = 60 * 160 + x;
+        EXPECT_EQ(frame.coverage8[pixel], 1);
+        return static_cast<int>(frame.rgba8[4 * pixel]);
+    };
+    const auto off = render(0);
+    EXPECT_FLOAT_EQ(hdr(79)[0], 0);
+    const auto unit = render(1);
+    EXPECT_FLOAT_EQ(hdr(79)[0], 1);
+    EXPECT_EQ(red(unit, 80), red(off, 80));
+    const auto medium = render(3);
+    EXPECT_FLOAT_EQ(hdr(79)[0], 3);
+    const auto bright = render(8);
+    const auto source = hdr(79);
+    EXPECT_FLOAT_EQ(source[0], 8);
+    EXPECT_NEAR(source[1], 8 * .216, .02); // sRGB mid-grey mask, decoded once
+    EXPECT_FLOAT_EQ(source[2], 0);
+    EXPECT_FLOAT_EQ(hdr(80)[0], 0);
+    const int halo = red(bright, 80) - red(off, 80);
+    RecordProperty("hdr_red", std::to_string(source[0]));
+    RecordProperty("bloom_red_delta", halo);
+    EXPECT_GT(red(medium, 80), red(unit, 80) + 5);
+    EXPECT_GT(red(bright, 80), red(medium, 80) + 5);
+    EXPECT_GT(halo, 20);
+    EXPECT_GT(red(bright, 80), red(bright, 81));
+    EXPECT_EQ(red(bright, 88), red(off, 88));
+    EXPECT_THROW(render(8.01), std::invalid_argument);
+}
+
+std::shared_ptr<StaticMesh> Sphere() {
+    auto mesh = std::make_shared<StaticMesh>();
+    mesh->identity = "scatter-sphere";
+    constexpr unsigned slices = 96, rows = 48;
+    for (unsigned j = 0; j <= rows; ++j) {
+        const float latitude = glm::radians(180.f * static_cast<float>(j) / rows - 90.f);
+        for (unsigned i = 0; i <= slices; ++i) {
+            const float angle = glm::radians(360.f * static_cast<float>(i) / slices);
+            const float x = std::cos(latitude) * std::sin(angle), y = std::sin(latitude),
+                        z = std::cos(latitude) * std::cos(angle);
+            mesh->vertices.push_back({{x, y, z - 3}, {x, y, z}, {}});
+            if (i && j) {
+                const unsigned b = j * (slices + 1) + i;
+                const unsigned a = b - slices - 2;
+                mesh->indices.insert(mesh->indices.end(), {a, a + 1, b, a, b, b - 1});
+            }
+        }
+    }
+    return mesh;
+}
+
+TEST_F(StaticPreviewRender, SubsurfaceSphereWrapsTheTerminatorAndTransmitsTintedBacklight) {
+    const auto mesh = Sphere();
+    const auto render = [&](StaticFinish finish) {
+        auto m = Material();
+        m->base_color = {.32, .32, .32, 1};
+        m->finish = finish;
+        return renderer->Render(OrthographicView(1.25), Scene(m, mesh));
+    };
+    const auto matte = render({});
+    StaticFinish wax{.kind = StaticFinishKind::Subsurface, .transmission = .45};
+    wax.attenuation_color = {.87, .2, .08};
+    wax.thickness = .01;
+    wax.attenuation_distance = .01;
+    const auto scatter = render(wax);
+    // RGB555 starts with R=27, G=6. The odd low byte must survive the
+    // binary16 spacing change, including on a tag beyond the old range.
+    std::array<float, 4> authored{};
+    glReadBuffer(GL_COLOR_ATTACHMENT5);
+    glReadPixels(80, 60, 1, 1, GL_RGBA, GL_FLOAT, authored.data());
+    glReadBuffer(GL_COLOR_ATTACHMENT0);
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+    EXPECT_FLOAT_EQ(authored[3], 2048 + 2 * (27 + 6 * 32));
+    const auto sheet = render({.kind = StaticFinishKind::Thin, .transmission = .45});
+    wax.thickness = .1;
+    const auto thick = render(wax);
+    // Orthographic radius 48. Group pixels by the analytic surface normal and
+    // studio key direction, independent of the shader's compressed normals.
+    const auto band = [&](const StaticFrame& frame, float low, float high, size_t channel) {
+        const auto light = glm::normalize(glm::vec3(-.35f, .55f, .75f));
+        int sum = 0, count = 0;
+        for (size_t p = 0; p < frame.coverage8.size(); ++p) {
+            if (!frame.coverage8[p])
+                continue;
+            const float x = (static_cast<float>(p % 160) - 79.5f) / 48;
+            const float y = (static_cast<float>(p / 160) - 59.5f) / 48;
+            const float z2 = 1 - x * x - y * y;
+            if (z2 < .02f)
+                continue;
+            const float nl = glm::dot(light, glm::vec3(x, y, std::sqrt(z2)));
+            if (nl < low || nl > high)
+                continue;
+            sum += frame.rgba8[4 * p + channel];
+            ++count;
+        }
+        EXPECT_GT(count, 20);
+        return sum / std::max(1, count);
+    };
+    const auto edge = [&](const StaticFrame& f) {
+        return band(f, -.08f, 0, 0);
+    };
+    const auto back = [&](const StaticFrame& f) {
+        return band(f, -.55f, -.40f, 0);
+    };
+    RecordProperty("terminator_red_delta", edge(scatter) - edge(matte));
+    RecordProperty("backlight_red_delta", back(scatter) - back(matte));
+    EXPECT_GT(edge(scatter), edge(matte) + 10);
+    EXPECT_GT(edge(scatter), edge(sheet) + 5);
+    EXPECT_GT(back(scatter), back(matte) + 10);
+    EXPECT_GT(back(scatter), back(thick) + 5);
+    EXPECT_GT(back(scatter), band(scatter, -.55f, -.40f, 2) + 10);
+    wax.thickness = 0;
+    EXPECT_THROW(render(wax), std::invalid_argument);
+}
+
 TEST_F(StaticPreviewRender, OrthographicSpecularUsesParallelRaysAndPerspectiveRestoresPointEye) {
     auto material = Material();
     material->metallic = 1;

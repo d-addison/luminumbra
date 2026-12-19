@@ -252,7 +252,8 @@ in `data/common/physical_materials.json`. A class never assigns a terrain ID.
 | `pearlescent` for pearl, nacre or iridescent shell | 0 | 0.10–0.55 / 0 | 0.02–0.95 | S and optional iridescence. Angle-dependent three-wavelength interference tint in the reflection |
 | `sheen` for cloth, velvet, moss and dust | 0 | 0.40–1 / 0.25 | 0.005–0.90 | S and required sheen. Linear RGB in [0,1] with peak ≥ 0.05, roughness 0.10–1. Tinted grazing fibre lobe |
 | `thin_translucent` for leaves, petals, skin and wax | 0 | 0.20–0.95 / 0.10 | 0.005–0.90 | S and optional diffuse transmission. Share diffuse energy between front and back hemispheres |
-| `polished_metal` for buffed bare conductors | 1 | 0.05–0.35 / 0.05 | 0.35–1 | No extensions. Base RGB is the normal-incidence reflection colour, no diffuse lobe |
+| `subsurface` for wax, skin, fleshy petals and fruit | 0 | 0.20–0.95 / 0.10 | 0.005–0.90 | S, optional volume and diffuse transmission. Wrapped diffuse and tinted backlight |
+| `polished_metal` for buffed bare conductors | 1 | 0.05–0.35 / 0.05 | 0.35–1 | No reflection extensions. Base RGB is the normal-incidence reflection colour, no diffuse lobe |
 | `brushed_metal` for directional tool marks | 1 | 0.15–0.65 / 0.10 | 0.35–1 | Optional anisotropy. Stretch the direct GGX highlight along the rotated UV tangent, use average roughness for sky light |
 
 Extension names in the table omit the `KHR_materials_` prefix. S permits
@@ -270,8 +271,8 @@ admitted sheen and glass coat fields still have no effect on lighting.
 
 For new finishes use constant extension factors only. Leave specular colour
 white. Omit all extension maps and unlisted fields. A missing optional layer
-uses the class preset below. Inside a supplied extension glTF defaults apply,
-so zero strength or zero layer roughness fails the corresponding lower bound.
+uses the class preset below. Inside a supplied extension glTF defaults apply.
+The limits can require explicit values, including finite attenuation distance.
 
 - Eye preset uses clearcoat weight 1 and roughness 0.08. On eyes and
   pearls a map may include mirror-smooth patches down to zero. The median
@@ -288,11 +289,25 @@ so zero strength or zero layer roughness fails the corresponding lower bound.
   uses `diffuseTransmissionFactor` 0.05–0.80, preset 0.35. Base colour
   tints both sides. Use MASK for holes. The sheet still writes depth.
 
+For `subsurface`, use the same diffuse transmission fraction as the sheet.
+The optional `KHR_materials_volume` supplies a constant optical path.
+When present it requires `thicknessFactor` in [0.001, 0.1] and
+`attenuationDistance` in [0.001, 1], both in metres at authored scale.
+Apply object scale before export. The scatter tint is linear
+`attenuationColor` in [0.01, 1] per channel, default white.
+Omitting the volume selects 0.01 m, 0.02 m and [1, 0.4, 0.2].
+Use OPAQUE or MASK. No thickness map, specular transmission or refraction.
+
+The sheet keeps its sharp cosine boundary. Subsurface spreads the front
+diffuse lobe across the terminator with a normalised wrap of 0.45.
+Backlighting uses the transmitted fraction times
+`attenuationColor ^ (thicknessFactor / attenuationDistance)` per channel.
+This approximates scattering locally at one depth. There is no transport
+between pixels, measurement of exit surfaces or diffusion through shadows.
+
 The eye and general coat share a shader because the deferred surface has one
-normal and one depth. There is no second refracting iris plane. Wax and soft
-tissue use the sheet approximation because there is no thickness or subsurface
-diffusion buffer. Nacre uses one effective film to approximate stacked
-layers. The sky is hemispherical, so no class promises a mirrored scene.
+normal and one depth. There is no second refracting iris plane. Nacre uses
+one effective film to approximate stacked layers. The sky is hemispherical, so no class promises a mirrored scene.
 
 Use explicit factors. glTF defaults metallic and roughness to 1 and base colour
 to white. For textures, multiply the factors by the green (roughness) and blue
@@ -310,9 +325,8 @@ median averages the middle two samples. Keep coverage within 67,108,864 texel
 visits per material, including repeated triangles and colour checks.
 
 Only the kit and morph admission profiles allow the listed material
-extensions. Other material extensions, including
-`KHR_materials_transmission` and `KHR_materials_emissive_strength`, remain
-outside these profiles. Keep
+extensions and the [emission layer](@ref prop-kit-emission). Other material extensions,
+including `KHR_materials_transmission`, remain outside these profiles. Keep
 `tools/blender/kit_finish.py` and `tools/blender/kit_finish.json` beside
 the validator for kit checks. The processor embeds the same JSON limits
 at build time.
@@ -341,29 +355,44 @@ for supported node connections.
 | `pearlescent` | Nacre, M 0, R 0.23 for tideback. Use the preset or export a constant iridescence layer with maximum thickness 100–800 nm |
 | `sheen` | Velvet, dust or moss, M 0, R 0.80. Use Sheen Weight 1, a coloured Sheen Tint and Sheen Roughness 0.10–1. Check the exported linear RGB peak is at least 0.05 |
 | `thin_translucent` | Leaf, petal or soft wax, M 0, R 0.55. Disable backface culling for a sheet. Use the 0.35 preset when the exporter lacks diffuse transmission. Leave volume and specular transmission off |
+| `subsurface` | Balm wax, M 0, R 0.55. Omit volume for the warm wax preset. For a lilac portrait use R 0.65, thickness 0.006 m, attenuation distance 0.012 m and tint [0.75, 0.4, 1]. Check exported factors, since the renderer uses no Blender skin nodes |
 | `polished_metal` | Buffed metal, M 1, R 0.05–0.35, Y ≥ 0.35. Use the conductor reflection colour for Base Color |
 | `brushed_metal` | Satin metal, M 1, R 0.15–0.65, Y ≥ 0.35. Align UV +U with the highlight stretch. Use the preset or set Anisotropic 0.10–1 and verify the exported rotation in radians |
 
 The four tideback materials can use their existing roughness maps with just
 the class declarations, subject to the measured limits. The legacy default
-still applies if a declaration is missing. Use core emission on any of these
-surfaces for a lamp. A separate emissive class would prevent combining a
-light source with a finish. For smoked or coloured glass use core BLEND and
-the glass profile. OIT composites colour and coverage without simulating
-refraction, dispersion or a participating volume. Subsurface portraits and
-wax can only approximate backlighting with `thin_translucent`.
+still applies if a declaration is missing. For smoked or coloured glass use
+core BLEND and the glass profile. OIT composites colour and coverage without
+simulating refraction, dispersion or a participating volume.
+
+For a lantern, start with a matte housing at M 0, R 0.75. Paint an sRGB
+emission mask with black around the apertures. Use linear Emission Color
+[1, 0.55, 0.2] times the mask and Strength 3. Check for the following
+fields on the exported material, replacing 0 with the actual mask index.
+
+```json
+{
+  "emissiveFactor": [1, 0.55, 0.2],
+  "emissiveTexture": {"index": 0},
+  "extensions": {"KHR_materials_emissive_strength": {"emissiveStrength": 3}}
+}
+```
 
 For a static prefab, retain persistent IDs in `extras` on nodes
 (`luminumbra.object_id`), meshes (`luminumbra.asset_id`) and materials
 (`luminumbra.material_id`). Use one UV set across the material's maps and
-bake texture transforms into the UVs. A new finish opts the entire GLB into
-kit material checks. Inspect the resolved defaults in material index order
-with `asset_processor part.glb part.finishes.json --kit`. For parts using
-new finishes, the parts library compares this `luminumbra.kit_finishes.v1`
+bake texture transforms into the UVs. A new finish or explicit emission strength opts
+the entire GLB into kit material checks. Inspect the resolved defaults in material index order
+with `asset_processor part.glb part.finishes.json --kit`. For parts with emission
+or new finishes the parts library compares this `luminumbra.kit_finishes.v1`
 table against the validator's `finishes` report and refuses a mismatch.
 The `glb-static-prefab-v1` compiler runs the processor on the original GLB before
 splitting primitives and binds each new finish to its persistent material
-ID in `prefab.json`. This keeps the mesh and morph byte formats unchanged.
+ID in `prefab.json`. The readback keeps authored `emissiveFactor` and
+`emissiveTexture` fields and resolves either strength input to `emissiveStrength`.
+The prefab stores the factor as `emissive`, the mask as an sRGB texture binding
+and the optional scalar as `emissive_strength` alongside the surface finish.
+A missing scalar preserves the previous unit multiplier.
 
 ### Glass
 
@@ -380,15 +409,29 @@ Glass is core glTF `alphaMode: BLEND` on a material named `glass` or
 - There is no sort key to author. The engine's glass path is order independent
   (weighted blended OIT), and glass does not write depth.
 
-### Emission
+### Emission {#prop-kit-emission}
 
-Core `emissiveFactor` (three finite numbers in [0, 1]) and `emissiveTexture` are
-admitted. Intensity above 1 cannot be expressed in core glTF, so it travels as
-`materials[i].extras.luminumbra_emission = {"intensity": n}` with `n` in [0, 8].
-This is the same range as the planned `luminumbra.emission.v1` in
-[world content layers](plans/world-content-layers.md), which will carry it by part
-and material. An intensity needs a non-zero factor or a texture to scale, and an
-unknown `luminumbra_*` extras key is refused.
+Emission layers over any surface without changing its reflectance limits.
+Multiply linear `emissiveFactor` (three numbers in [0, 1], default black)
+by the sRGB-decoded `emissiveTexture` (default white) and one strength.
+Use `KHR_materials_emissive_strength` with only `emissiveStrength`
+(default 1), or `materials[i].extras.luminumbra_emission = {"intensity": n}`.
+Supplying both is an error. Explicit strengths must be finite in [0, 8].
+A positive strength needs a non-zero factor or a texture. Always set a
+non-zero factor when painting a glow mask. Unknown `luminumbra_*` keys fail.
+
+The ceiling matches the emissive LUT scale and planned
+`luminumbra.emission.v1` in [world content layers](plans/world-content-layers.md).
+A white factor and mask at strength 1 reach unit linear intensity.
+Only the portion above a peak channel of 1 feeds bloom. The filter gathers
+12 neighbouring authored texels within two pixels and adds 8% of the
+weighted excess with the original hue. It preserves the studio background,
+coverage and ordinary world surfaces.
+The HDR contribution and halo share exposure before filmic tone mapping.
+Keep bright areas small because the display curve compresses the top end.
+Static materials have no authored night or flicker controller. Pulse profiles,
+night gating, nearby lights and sound remain follow-ups for the part and
+material version binding.
 
 ### Static morph targets
 
@@ -562,15 +605,19 @@ processor drops it; format checks and the renderer consumer are planned.
 
 ## What the renderer draws today {#prop-kit-renderer-status}
 
-The static prefab pass supports all eight new finishes on OPAQUE and MASK
-draws. It packs the layer into the two spare static normal channels and the
+The static prefab pass supports the listed non-glass finishes and emission
+on OPAQUE and MASK draws. It packs the layer into the two spare static normal channels and the
 half-float authored tag. Tags 256–2047 identify the finish and carry one
-byte of data. World tag 0 and legacy static tag 1 keep their encodings.
+byte of data. Subsurface uses even tags 2048–2558 because the half-float
+spacing doubles at 2048. It stores five bits per attenuated colour channel,
+five for the diffuse split and four for reflectance. World tag 0 and legacy
+static tag 1 keep their encodings.
 The lighting pass decodes the layer before interpreting marker or terrain
 fields. It uses the surface normal for direct and hemispherical lighting.
 Layer values are quantised for shading, including five bits per sheen
-component and four to eight bits for dielectric reflectance. Emissive RGB,
-motion vectors, existing attachments and mesh layouts stay unchanged.
+component and four to eight bits for dielectric reflectance. The existing
+RGBA16F authored target carries linear HDR emission in RGB. Motion vectors,
+attachment layouts and mesh bytes stay unchanged.
 
 The following integration limits still apply.
 
@@ -582,9 +629,10 @@ The following integration limits still apply.
   `alphaMode` for the `.lmesh` path. A `glass` kit prop therefore renders opaque or
   not at all until a renderer slice routes blended kit meshes through the OIT pass.
   The engine does not substitute an opaque or masked stand-in.
-- Emission is partly drawn. The static prefab path uploads `emissiveFactor` in
-  [0, 1]; the `.lmesh` path reads only the base colour texture. Intensity above 1
-  needs the emission route described in the world content layers plan.
+- Standalone LMSH stores geometry and the base UV set. It has no material
+  emission payload. When the LMS3 kit mesh reader lands, bind its authored
+  factor, mask and strength to the same `StaticMaterial` fields. Apply strength
+  exactly once at draw submission. The prefab route already does this.
 - Morph targets are compiled by `asset_processor` into `.lmorph` and evaluated on
   the CPU, but no kit part is wired to that path yet.
 

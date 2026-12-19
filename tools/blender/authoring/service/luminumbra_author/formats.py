@@ -15,17 +15,27 @@ def select_glb_scene(document, scenes):
 
 
 FINISH_EXTENSIONS = frozenset("KHR_materials_" + name for name in (
-    "specular", "ior", "clearcoat", "sheen", "iridescence", "diffuse_transmission", "anisotropy"))
+    "specular", "ior", "clearcoat", "sheen", "iridescence", "diffuse_transmission", "anisotropy",
+    "volume", "emissive_strength"))
 FINISH_KEY = "luminumbra_material_class"
 LEGACY_FINISHES = ("matte_dielectric", "painted_worn_metal", "glass")
 
 
 def has_kit_finishes(document):
     materials = document.get("materials")
-    return isinstance(materials, list) and any(
-        isinstance(m, dict) and isinstance(m.get("extras"), dict)
-        and FINISH_KEY in m["extras"] and m["extras"][FINISH_KEY] not in LEGACY_FINISHES
-        for m in materials)
+    if not isinstance(materials, list):
+        return False
+    for material in materials:
+        if not isinstance(material, dict):
+            continue
+        extras = material.get("extras")
+        if isinstance(extras, dict) and ("luminumbra_emission" in extras or
+                (FINISH_KEY in extras and extras[FINISH_KEY] not in LEGACY_FINISHES)):
+            return True
+        extensions = material.get("extensions")
+        if isinstance(extensions, dict) and "KHR_materials_emissive_strength" in extensions:
+            return True
+    return False
 
 
 def validate_glb(data, *, prefab=False):
