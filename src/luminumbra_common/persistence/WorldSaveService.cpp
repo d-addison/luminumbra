@@ -1,4 +1,5 @@
 #include "WorldSaveService.h"
+#include "AuthorityContributor.h"
 #include "CreatedWorldArtifacts.h"
 #include "PublicationFilesystem.h"
 #include "RecoveryDurability.h"
@@ -8,6 +9,7 @@
 #include "SimulationPendingState.h"
 #include "WorldSaveEncoding.h"
 #include "ai/CreaturePersistence.h"
+#include "containers/ContainerPersistence.h"
 #include "core/Profiler.h"
 #include "core/SystemConfig.h"
 #include "systems/WeatherSystem.h"
@@ -4219,6 +4221,7 @@ WorldPersistenceInventory ReadWorldPersistenceInventory(const std::filesystem::p
             entry_path == WorldSaveService::plant_entities_path(save_dir) ||
             entry_path == WorldSaveService::plant_identities_path(save_dir) ||
             entry_path == save_dir / luminumbra::ai::kCreaturePath ||
+            entry_path == save_dir / Luminumbra::Containers::kContainerStatePath ||
             entry_path == save_dir / SimulationPendingState::kMember ||
             entry_path == WorldSaveService::ground_objects_path(save_dir) ||
             entry_path == WorldSaveService::field_pages_path(save_dir) ||
@@ -4965,6 +4968,7 @@ std::string VerifySnapshotIndex(const std::filesystem::path& save_dir,
                                               "chunks/region/plant-identities.json",
                                               "chunks/region/ground-objects.json",
                                               luminumbra::ai::kCreaturePath,
+                                              Luminumbra::Containers::kContainerStatePath,
                                               "chunks/region/field-pages.fpg",
                                               "chunks/region/active-regions.arl"};
     std::set<std::string> listed;
@@ -6656,6 +6660,45 @@ std::uint64_t HashRegionDigestChunks(const std::vector<std::shared_ptr<Chunk>>& 
                                      const std::string& field_page_bytes);
 } // namespace
 
+namespace {
+
+// Process-local view of the container state bytes, registered under the container
+// contributor id so the composite hash folds them through the shared registry suffix.
+class RuntimeContainerContributor final : public IAuthorityStateContributor {
+public:
+    explicit RuntimeContainerContributor(std::string_view state)
+        : m_state(state) {}
+    [[nodiscard]] std::string_view contributor_id() const noexcept override {
+        return Containers::ContainerAuthorityContributor::kId;
+    }
+    [[nodiscard]] std::string_view canonical_state() const noexcept override {
+        return m_state;
+    }
+
+private:
+    std::string_view m_state;
+};
+
+// Empty container state reproduces the seven-slot legacy composite byte for byte.
+std::string ComposeCompositeWorldHash(const std::string& chunk,
+                                      const AuthorityRuntimeHashes& runtime) {
+    const RuntimeContainerContributor containers(runtime.containers);
+    AuthorityContributorRegistry contributors;
+    if (!contributors.Register(containers)) {
+        throw std::logic_error("container authority contributor registration refused");
+    }
+    return ComposeWorldHash(chunk,
+                            runtime.wind,
+                            runtime.weather,
+                            runtime.aether,
+                            runtime.scent,
+                            runtime.ecology,
+                            runtime.plant,
+                            contributors);
+}
+
+} // namespace
+
 AuthorityCaptureResult
 CaptureAuthorityHashes(const WorldStreamingState& state,
                        std::optional<std::uint64_t> water_sim_cursor,
@@ -6713,13 +6756,7 @@ CaptureAuthorityHashes(const WorldStreamingState& state,
     return {AuthorityCaptureStatus::Ready,
             AuthorityHashCapture{streamed,
                                  chunk,
-                                 want_composite ? ComposeWorldHash(chunk,
-                                                                   runtime.wind,
-                                                                   runtime.weather,
-                                                                   runtime.aether,
-                                                                   runtime.scent,
-                                                                   runtime.ecology,
-                                                                   runtime.plant)
+                                 want_composite ? ComposeCompositeWorldHash(chunk, runtime)
                                                 : std::string(),
                                  std::move(sub)}};
 } catch (const std::exception&) {
@@ -8449,6 +8486,8 @@ bool WorldSaveService::member_digest_cancellable(const std::filesystem::path& sa
             maximum = SavedInputLimits::kPlantFileBytes;
         else if (relative == luminumbra::ai::kCreaturePath)
             maximum = luminumbra::ai::kMaxStampedCreatureBytes;
+        else if (relative == Luminumbra::Containers::kContainerStatePath)
+            maximum = Luminumbra::Containers::kMaxPersistedBytes;
         else if (relative == "chunks/region/ground-objects.json")
             maximum = world::GroundObjectStore::kMaxFileBytes;
         else if (relative == world::FieldPageState::kRelativePath)
@@ -8530,6 +8569,11 @@ bool WorldSaveService::member_digest_cancellable(const std::filesystem::path& sa
                 error = "Corrupt creature authority: empty creature member.";
                 return false;
             }
+        } else if (relative == Luminumbra::Containers::kContainerStatePath) {
+            // Framing only: records are validated against the session's definition and item
+            // tables when the world is opened, which the index digest cannot see.
+            if (!Luminumbra::Containers::ValidateContainerMemberFraming(member_bytes, error))
+                return false;
         } else if (relative == "chunks/region/ground-objects.json") {
             world::GroundObjectStore objects;
             const std::uint64_t no_id_limit = std::numeric_limits<std::uint64_t>::max();
@@ -10389,7 +10433,47 @@ WorldSaveService::chunk_save_acknowledgement(const std::vector<std::shared_ptr<C
     };
 }
 
+std::string ValidateContainerIdentities(const Containers::ContainerSnapshot& containers,
+                                        const world::ActiveRegionLedger& ledger,
+                                        const world::GroundObjectStore& ground,
+                                        const Ecs::EntityRegistrySnapshot& plants,
+                                        const luminumbra::ai::CreatureSnapshot& creatures) {
+    std::set<std::uint64_t> ids;
+    for (const auto& [id, object] : ground.objects())
+        ids.insert(id);
+    // Legacy plant entity ids are runtime handles, not shared persistent identities.
+    if (plants.persistent_identity) {
+        for (const auto& plant : plants.entities)
+            ids.insert(plant.entity_id);
+    }
+    for (const auto& creature : creatures.entities)
+        ids.insert(creature.id);
+    for (const auto& record : containers.containers) {
+        if (record.id >= ledger.next_persistent_id() || !ids.insert(record.id).second)
+            return "Corrupt container authority: duplicate or unallocated container ID.";
+    }
+    return {};
+}
+
 namespace {
+// Reads the framing of a regional world's container member and admits its identities against
+// the loaded region, ground, plant and creature authority. Returns the refusal, or an empty
+// string when valid; definition and item tables are checked when the session opens the world.
+std::string LoadSavedContainerIdentities(const SavedInputFile& input,
+                                         const world::ActiveRegionLedger& ledger,
+                                         const world::GroundObjectStore& ground,
+                                         const Ecs::EntityRegistrySnapshot& plants,
+                                         const luminumbra::ai::CreatureSnapshot& roster,
+                                         const std::stop_token& stop) {
+    std::string bytes, error;
+    Containers::ContainerSnapshot containers;
+    if (!input.read(bytes, Containers::kMaxPersistedBytes, stop))
+        return "Corrupt container authority: unreadable container state.";
+    if (!Containers::ValidateContainerMemberFraming(bytes, error, &containers))
+        return "Corrupt container authority: " + error;
+    return ValidateContainerIdentities(containers, ledger, ground, plants, roster);
+}
+
 // Reads and validates the saved creature roster against the loaded region,
 // ground and plant authority. Returns the refusal, or an empty string when valid.
 std::string LoadSavedCreatureRoster(const SavedInputFile& input,
@@ -10411,6 +10495,26 @@ std::string LoadSavedCreatureRoster(const SavedInputFile& input,
             return "Corrupt creature authority: unpopulated owner.";
     }
     return {};
+}
+
+// Loads the saved creature roster, then checks container identities against it.
+// A null container input means the world keeps no regional containers.
+std::string LoadSavedRosterAndContainers(const SavedInputFile& creature_input,
+                                         const SavedInputFile* container_input,
+                                         const world::ActiveRegionLedger& ledger,
+                                         const world::GroundObjectStore& ground,
+                                         const Ecs::EntityRegistrySnapshot& plants,
+                                         const std::stop_token& stop,
+                                         luminumbra::ai::CreatureSnapshot& roster) {
+    if (!creature_input.missing()) {
+        std::string error =
+            LoadSavedCreatureRoster(creature_input, ledger, ground, plants, stop, roster);
+        if (!error.empty())
+            return error;
+    }
+    if (container_input == nullptr)
+        return {};
+    return LoadSavedContainerIdentities(*container_input, ledger, ground, plants, roster, stop);
 }
 } // namespace
 
@@ -10788,7 +10892,12 @@ bool WorldSaveService::load_world_impl(WorldStreamingState& state,
                 !ValidateRegionalEnergy(save_dir, ledger, &errors, stop))
                 return reject("");
             const SavedInputFile creature_input(save_dir / luminumbra::ai::kCreaturePath);
-            if (indexed || !creature_input.missing() ||
+            const SavedInputFile container_input(save_dir / Containers::kContainerStatePath);
+            // Only a regional world draws container ids from the ledger's allocator.
+            const bool regional_containers =
+                !container_input.missing() &&
+                PublicationFilesystem::exists(active_regions_path(save_dir));
+            if (indexed || regional_containers || !creature_input.missing() ||
                 !SavedInputFile(plant_entities_path(save_dir)).missing() ||
                 !SavedInputFile(plant_identities_path(save_dir)).missing()) {
                 Ecs::EntityRegistrySnapshot plants;
@@ -10807,12 +10916,16 @@ bool WorldSaveService::load_world_impl(WorldStreamingState& state,
                 if (!luminumbra::foliage::ValidatePlantEntitySnapshot(
                         plants, ledger, ground, plant_error))
                     return reject(plant_error);
-                if (!creature_input.missing()) {
-                    const auto creature_error = LoadSavedCreatureRoster(
-                        creature_input, ledger, ground, plants, stop, roster);
-                    if (!creature_error.empty())
-                        return reject(creature_error);
-                }
+                const std::string identity_error =
+                    LoadSavedRosterAndContainers(creature_input,
+                                                 regional_containers ? &container_input : nullptr,
+                                                 ledger,
+                                                 ground,
+                                                 plants,
+                                                 stop,
+                                                 roster);
+                if (!identity_error.empty())
+                    return reject(identity_error);
             }
         }
         if (stop.stop_requested())

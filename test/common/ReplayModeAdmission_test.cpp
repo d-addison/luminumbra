@@ -1133,12 +1133,12 @@ TEST_F(ReplayModeAdmission, RegionalCadenceRejectsIncompatibleAuthority) {
         return;
     EXPECT_EQ(replay::kLrec1BootVersion, 5u);
     EXPECT_EQ(recorded->header.version, replay::kLrec1BootVersion);
-    EXPECT_EQ(recorded->header.authority_boot->authority_rules_revision, 22u);
+    EXPECT_EQ(recorded->header.authority_boot->authority_rules_revision, 23u);
     EXPECT_TRUE(ReplayRunnerConfigFrom(options, recorded->header).has_value());
     ASSERT_EQ(RunReplay(options), 0) << logs.str();
     // All historical enabled identities are readable, but cannot select the
     // current authority. A mismatched descriptor alone must also refuse.
-    for (unsigned mutation = 0; mutation < 17; ++mutation) {
+    for (unsigned mutation = 0; mutation < 18; ++mutation) {
         SCOPED_TRACE(mutation);
         auto changed = *recorded;
         if (!changed.header.authority_boot) {
@@ -1212,11 +1212,16 @@ TEST_F(ReplayModeAdmission, RegionalCadenceRejectsIncompatibleAuthority) {
             changed.header.system_config_identity = "85ad75eb0241b724";
             boot.system_config_identity = changed.header.system_config_identity;
             boot.authority_rules_revision = 20;
-        } else {
+        } else if (mutation == 16) {
             // Revision 21 predates source-inclusive water activity and edited-terrain settling.
             changed.header.system_config_identity = "150e44861315f399";
             boot.system_config_identity = changed.header.system_config_identity;
             boot.authority_rules_revision = 21;
+        } else {
+            // Revision 22 predates container state in the world hash.
+            changed.header.system_config_identity = "20d5aab174fec48e";
+            boot.system_config_identity = changed.header.system_config_identity;
+            boot.authority_rules_revision = 22;
         }
         EXPECT_FALSE(ReplayRunnerConfigFrom(options, changed.header).has_value());
         if (mutation == 4) {

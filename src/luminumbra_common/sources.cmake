@@ -10,6 +10,12 @@ set(COMMON_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/ai/CreaturePersistence.cpp
     ${CMAKE_CURRENT_LIST_DIR}/ai/DistantPolicy.cpp
 
+    # Prop containers (opt-in; zero instances do zero work)
+    ${CMAKE_CURRENT_LIST_DIR}/containers/ContainerTypes.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/containers/ContainerOps.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/containers/ContainerPersistence.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/containers/ContainerReplication.cpp
+
     # Destruction
     ${CMAKE_CURRENT_LIST_DIR}/destruction/FractureSet.cpp
     ${CMAKE_CURRENT_LIST_DIR}/destruction/DebrisWorld.cpp

@@ -1,7 +1,7 @@
 {
   "id": "sim.stable-identity-v2",
   "source": "docs/distant-world.md#stable-simulation-identity",
-  "statement": "Issue #629 uses the shared allocator, indexed plant v2 snapshots and stable plant projections under authority revision 22 in both region modes (19 without active regions). Pre-v2 saves refuse without conversion. Complete ecology traversal and projection activation remain separate work.",
+  "statement": "Issue #629 uses the shared allocator, indexed plant v2 snapshots and stable plant projections under authority revision 23 in both region modes (19 without active regions). Pre-v2 saves refuse without conversion. Complete ecology traversal and projection activation remain separate work.",
   "status": "partial",
   "evidence": [
     {

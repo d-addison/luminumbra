@@ -1,0 +1,1 @@
+{"schema": 1, "full_tree_inputs": "e51af88c44ee71a4f41e3cba75fd90a4632c75fa320349036069df8918ad1cb2", "reason": "The prop v2 integration batch edits CMake source lists, which select all 1066 compiler-unit pairs. The changed sources are covered by the per-file ratchet and the strict clang-tidy jobs in CI."}
