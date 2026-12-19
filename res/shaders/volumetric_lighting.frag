@@ -37,6 +37,9 @@ uniform float u_aerialMaxDistance = 1600.0;
 // warmth blend (0 = raw sky-view hue -> bluer/crisp aerial; 1 = warmed land
 // veil with b clamped <= g -> warm hazy depth without blue-tinting ground).
 uniform float u_inscatterStrength = 60.0;
+// Sky in-scatter shares the dome's exposure exemption: post.frag multiplies by
+// this value, so the veil colour divides it out and meets the dome at the horizon.
+uniform float u_displayExposure = 1.0;
 uniform float u_atmosphereWarmth = 1.0;
 uniform float u_stormIntensity = 0.0;
 // VALLEY / GROUND FOG: a ground-hugging mist layer that pools in low terrain and
@@ -96,7 +99,7 @@ vec3 sunTransmittance(float cosZenith) {
     return texture(u_transmittanceLut, vec2(u, 0.0)).rgb;
 }
 
-// The display-space mist may desaturate the veil, but cannot add illumination.
+// The mist may desaturate the veil, but cannot add illumination.
 // Preserve the authored day colour whenever the sky can actually light it.
 vec3 litValleyMist(vec3 inscatter, vec3 hue) {
     const vec3 weights = vec3(0.2126, 0.7152, 0.0722);
@@ -113,7 +116,7 @@ float aerialLitOpacity(float skyLuminance) {
     return smoothstep(0.01, 0.08, skyLuminance);
 }
 
-// Mirrors FarWorldFog.h, including the two historical caps and display mapping.
+// Mirrors FarWorldFog.h, including the two historical caps. Output stays linear.
 float aerialOuterFade(float rayDistance, float outerRadius) {
     return 1.0 - smoothstep(0.9 * outerRadius, outerRadius, rayDistance);
 }
@@ -123,8 +126,6 @@ vec4 composeFinalFog(float analyticFog, vec3 inscatter, bool froxelOn,
     float fog = min(analyticFog, 0.94);
     if (froxelOn) {
         vec3 fxL = fx.rgb;
-        fxL = fxL * (2.51 * fxL + 0.03) / (fxL * (2.43 * fxL + 0.59) + 0.14);
-        fxL = pow(max(fxL, vec3(0.0)), vec3(1.0 / 2.2));
         float fxFog = clamp(1.0 - fx.a, 0.0, 1.0);
         vec3 blended_num = inscatter * fog * fx.a + fxL * fxFog;
         float outFog = clamp(fog * fx.a + fxFog, 0.0, 0.94);
@@ -222,8 +223,8 @@ void main() {
     groundFog *= clamp(u_skyDayFactor, 0.0, 1.0);
     fog = max(fog, clamp(groundFog, 0.0, 0.9));
 
-    // In-scatter color from the shared sky scattering, scaled into the HDR
-    // display range. Apply the dome's radiance envelope once to the colour.
+    // In-scatter color from the shared sky scattering, as HDR radiance.
+    // Apply the dome's radiance envelope once to the colour.
     vec3 inscatter = sampleSkyInscatter(viewDir) * u_inscatterStrength;
     inscatter *= clamp(u_skyDayFactor, 0.0, 1.0);
     float skyLuminance = dot(inscatter, vec3(0.2126, 0.7152, 0.0722));
@@ -252,24 +253,17 @@ void main() {
     // read with cooler atmospheric blue when the look calls for it.
     inscatter = mix(rawInscatter, inscatter, clamp(u_atmosphereWarmth, 0.0, 1.0));
 
-    //  horizon blowout fix: this pass composites OVER the lighting FBO, which
-    // is already tonemapped + gamma display-space (sRGB 0..1), but `inscatter` is
-    // HDR-linear radiance (sky-view * strength). Compositing it raw drove distant
-    // terrain past pure white ("overpaying in the distance"). Map the in-scatter
-    // through the SAME filmic tonemap + gamma so it lands in display range and
-    // matches the sky dome's horizon brightness — distant terrain now fades INTO
-    // the sky instead of over-brightening past it.
-    inscatter = inscatter * (2.51 * inscatter + 0.03) /
-                (inscatter * (2.43 * inscatter + 0.59) + 0.14);
-    inscatter = pow(max(inscatter, vec3(0.0)), vec3(1.0 / 2.2));
+    // This pass composites over the scene-linear lighting target, so the
+    // in-scatter stays HDR radiance. post.frag maps terrain, haze and the sky
+    // dome through the same filmic curve, so distance fades into the horizon.
 
-    // Mist shares the mapped sky luminance rather than adding a constant pale
+    // Mist shares the sky in-scatter luminance rather than adding a constant pale
     // light source as the ground darkens. Its pale hue remains palette-coherent.
     float mistAmt = clamp(groundFog / 0.9, 0.0, 1.0);
     vec3 mistColor = litValleyMist(inscatter, aHue);
     inscatter = mix(inscatter, mistColor, mistAmt * 0.7);
     // This veil is composited after the weather overlay. A storm deck blocks
-    // the low sun's tint. Preserve the lit mist's display luma and opacity.
+    // the low sun's tint. Preserve the lit mist's luma and opacity.
     if (u_stormIntensity > 0.0) {
         float luma = dot(inscatter, vec3(0.2126, 0.7152, 0.0722));
         inscatter = mix(inscatter, vec3(luma), smoothstep(0.0, 1.0, u_stormIntensity));
@@ -286,4 +280,5 @@ void main() {
     fog *= aerialLitOpacity(skyLuminance);
     FragColor = composeFinalFog(fog, inscatter, u_volumetricMode == 1,
                                fx, rawRayDistance, u_farWorldLadder != 0);
+    FragColor.rgb /= max(u_displayExposure, 1e-4);
 }

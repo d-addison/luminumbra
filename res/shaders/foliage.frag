@@ -35,8 +35,8 @@
 //   3) Sun-weighted: the GREEN-hued direct sun term (albedo/PI * sunRadiance) is
 //      what lifts the daytime grass; u_sunColor is pre-scaled by sun intensity/
 //      transmittance on the CPU so it collapses to ~0 at night.
-//   * filmic tonemap + 1/2.2 gamma, identical to lighting_pass.frag, so the lit
-//     blade lands in the same sRGB space as the surrounding tonemapped terrain.
+//   * scene-linear HDR output, like lighting_pass.frag; post.frag applies the
+//     one exposure, filmic curve, grade and gamma to grass and terrain together.
 //
 // A base-to-tip ambient-occlusion gradient (darker root, lighter tip) keeps the
 // field from reading as a flat single hue, WITHOUT adding any light of its own.
@@ -64,7 +64,6 @@ uniform vec3  u_ambientColor;  // == u_skyAmbientColor (already PI-scaled)
 uniform vec3  u_moonDir;        // toward-light dir of the moon (anti-sun)
 uniform vec3  u_moonRadiance;   // includes horizon attenuation
 uniform float u_moonIllum;
-uniform float u_exposure = 1.0;
 
 // projected cloud cast-shadow uniforms, mirroring the
 // lighting pass so a storm-overcast cell darkens the blades like the terrain.
@@ -273,22 +272,8 @@ void main() {
     moonFill = mix(moonFill, moonLuma * vec3(0.70, 0.80, 1.05), 0.55);
     color += moonFill * (nightFactor * ao) * (1.0 - lightLoss);
 
-    // Filmic tonemap + gamma, byte-identical to lighting_pass.frag, so the lit
-    // blade lands in the same sRGB space as the surrounding tonemapped terrain
-    // (the lighting FBO this pass blends into is already tonemapped).
-    // Preserve the authored daylight grass grade; follow scene exposure at night.
-    color *= mix(1.0, u_exposure, nightExposure);
-    color = color * (2.51 * color + 0.03) / (color * (2.43 * color + 0.59) + 0.14);
-    color = pow(color, vec3(1.0 / 2.2));
-
-    // tiny black floor so dense dark-rooted foliage (raised scatter density)
-    // never renders a PURE-black (<=2/255) pixel. The PlayerView void-cluster gate
-    // flags contiguous max(r,g,b)<=2 regions as geometry holes; a clump of deep-shadow
-    // foliage roots at the camera's feet is NOT a hole, so lift it just above the
-    // threshold (~3.5/255, imperceptible) to avoid the false positive without masking
-    // a real void (foliage is opaque cover, not a gap to the cleared framebuffer).
-    color = max(color, vec3(3.5 / 255.0));
-
+    // Scene-linear radiance: the lighting target this pass blends into is linear
+    // HDR, and post.frag owns the display transform and the black floor.
     FragColor = vec4(color, alpha);
 #ifdef LUMIN_DIAG_IDS
     gDiagnosticIds = u_diagnosticIds;
