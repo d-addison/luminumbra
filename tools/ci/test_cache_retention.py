@@ -506,7 +506,7 @@ class CacheRetentionTests(unittest.TestCase):
     def test_compiler_cache_caps_match_each_lane(self):
         for workflow, job, build_cap, save_cap in (
             ("ci", "linux", "500M", "400M"),
-            ("asan", "asan-shard", "1200M", "1200M"),
+            ("asan", "asan-shard", "3G", "1500M"),
             ("ci", "diligent-rhi", "500M", "350M"),
             ("windows-build", "windows-msvc", "4G", None),
             ("windows-build", "windows-ucrt64", "1200M", None),
@@ -522,16 +522,21 @@ class CacheRetentionTests(unittest.TestCase):
         # The five hosted lanes; daily Windows keeps its caches on the runner's disk.
         sizes = {
             "linux-x64-gcc-ccache-": 400_000_000,
-            "linux-x64-gcc-asan-ccache-": 1_200_000_000,
+            "linux-x64-gcc-asan-ccache-": 1_500_000_000,
             "diligent-rhi-linux-x64-gcc-ccache-": 350_000_000,
             "perf-linux-x64-gcc-ccache-": 250_000_000,
             "perf-paired-linux-x64-gcc-": 250_000_000,
         }
+        # Each hosted save cap holds one full build of its lane.
+        for (workflow, job), full_build in FULL_BUILD_BYTES.items():
+            text = (ROOT / f".github/workflows/{workflow}.yml").read_text(encoding="utf-8")
+            self.assertIn(job_cache_cap(text, job, SAVE_STEP), sizes.values())
+            self.assertGreaterEqual(job_cache_cap(text, job, SAVE_STEP), full_build)
         self.assertEqual(self.budget, 9_500_000_000)
         generation_size = sum(sizes.values())
-        self.assertEqual(generation_size, 2_450_000_000)
-        self.assertEqual(2 * generation_size, 4_900_000_000)
-        self.assertEqual(self.budget - 2 * generation_size, 4_600_000_000)
+        self.assertEqual(generation_size, 2_750_000_000)
+        self.assertEqual(2 * generation_size, 5_500_000_000)
+        self.assertEqual(self.budget - 2 * generation_size, 4_000_000_000)
         for refs in (("refs/heads/devel",), ("refs/heads/main", "refs/heads/devel")):
             with self.subTest(refs=refs):
                 # Five lanes, at most two branches and two generations each.
@@ -605,7 +610,7 @@ class CacheRetentionTests(unittest.TestCase):
         restore = shard.split("      - name: Restore compiler cache\n", 1)[1].split("      - name:", 1)[0]
         self.assertNotIn("matrix.shard", restore)
         self.assertIn("            linux-x64-gcc-asan-ccache-\n", restore)
-        self.assertIn("CCACHE_MAXSIZE: 1200M", shard)
+        self.assertEqual(job_cache_cap(workflow, "asan-shard"), ccache_size_bytes("3G"))
         for name in ("Clean compiler cache before saving", "Save compiler cache"):
             step = shard.split(f"      - name: {name}\n", 1)[1].split("      - name:", 1)[0]
             condition = step.splitlines()[0].strip()
@@ -635,10 +640,18 @@ class CacheRetentionTests(unittest.TestCase):
 # These calls used 62,724 KiB after eviction on 18e2328468 with Jolt LTO off.
 # Round up to 70 MB for both PCHs and the 322 objects that consume them.
 PCH_BUILD_BYTES = 70_000_000
+# Debug ASan tree, a measured lower bound. Each shard of devel run 50288743536
+# (1587 cacheable calls, 1138 MB restored) ended at "Cache size (GB): 1.3 / 1.2
+# (109.6%)" after 701 cleanups, with 17.8-19.5% hits and 46-54 minute builds.
+# The cache never held the whole tree, so its full size is at least 1.3 GB.
+# If the cleanups report warns again, measure a cold ASan build and raise this.
+ASAN_BUILD_BYTES = 1_300_000_000
 FULL_BUILD_BYTES = {
     ("ci", "linux"): 141_000_000 + PCH_BUILD_BYTES,
     ("ci", "diligent-rhi"): 157_200_000 + PCH_BUILD_BYTES,
+    ("asan", "asan-shard"): ASAN_BUILD_BYTES,
 }
+SAVE_STEP = "Clean compiler cache before saving"
 # Restored generation + one full build of misses.
 NO_CLEANUP_FACTOR = 2
 _SIZE_UNITS = {"": 1, "k": 1000, "K": 1000, "M": 1000**2, "G": 1000**3, "T": 1000**4,
@@ -758,31 +771,38 @@ def compiler_cache_budget_violations(sources):
             if not terms & required:
                 problems.append(f"{path}: {name}: cache save is not gated to "
                                 f"{' or '.join(sorted(required))}")
-    ci = sources[".github/workflows/ci.yml"]
+    def lane_text(workflow):
+        return sources[f".github/workflows/{workflow}.yml"]
+
     for (workflow, job), full_build in sorted(FULL_BUILD_BYTES.items()):
-        cap = job_cache_cap(sources[f".github/workflows/{workflow}.yml"], job)
+        cap = job_cache_cap(lane_text(workflow), job)
         if cap is None or cap < NO_CLEANUP_FACTOR * full_build:
             problems.append(f"{workflow}/{job}: CCACHE_MAXSIZE {cap} is below {NO_CLEANUP_FACTOR} x "
                             f"the {full_build}-byte full build budget")
-    devel_cap = job_cache_cap(sources[".github/workflows/devel-compile.yml"], "compile")
-    linux_cap = job_cache_cap(ci, "linux", "Clean compiler cache before saving")
+    devel_cap = job_cache_cap(lane_text("devel-compile"), "compile")
+    linux_cap = job_cache_cap(lane_text("ci"), "linux", SAVE_STEP)
     if devel_cap is None or linux_cap is None or devel_cap < linux_cap:
         problems.append(f"devel-compile/compile: CCACHE_MAXSIZE {devel_cap} is below the "
                         f"{linux_cap}-byte Linux cache it restores")
-    for job in ("linux", "diligent-rhi"):
-        body = job_text(ci, job)
+    for (workflow, job), full_build in FULL_BUILD_BYTES.items():
+        body = job_text(lane_text(workflow), job)
         reset = step_named(body, "Reset compiler cache statistics") or ""
-        clean = step_named(body, "Clean compiler cache before saving") or ""
+        clean = step_named(body, SAVE_STEP) or ""
         report = step_named(body, "Report compiler cache statistics") or ""
+        lane = f"{workflow}/{job}"
         if 'date +%s > "$RUNNER_TEMP/ccache-build-start"' not in reset:
-            problems.append(f"ci/{job}: the build start is not recorded before the build")
+            problems.append(f"{lane}: the build start is not recorded before the build")
         if ("BUILD_OUTCOME: ${{ steps.build.outcome }}" not in clean
                 or '[ "$BUILD_OUTCOME" = success ]' not in clean
                 or "ccache --evict-older-than" not in clean
                 or clean.find("ccache --evict-older-than") > clean.find("ccache --cleanup")):
-            problems.append(f"ci/{job}: entries a successful build did not use are not evicted before saving")
+            problems.append(f"{lane}: entries a successful build did not use are not evicted before saving")
         if "tools/ci/ccache_report.py cleanups --label" not in report:
-            problems.append(f"ci/{job}: ccache cleanups during the build are not reported")
+            problems.append(f"{lane}: ccache cleanups during the build are not reported")
+        save_cap = job_cache_cap(lane_text(workflow), job, SAVE_STEP)
+        if save_cap is None or save_cap < full_build:
+            problems.append(f"{lane}: saved CCACHE_MAXSIZE {save_cap} cannot hold the "
+                            f"{full_build}-byte full build")
     return problems
 
 
@@ -822,17 +842,33 @@ class CompilerCacheBudgetPolicyTests(unittest.TestCase):
                           " or github.event_name != 'pull_request' or github.event_name == 'push'"])
 
     def test_caps_below_two_full_builds_are_rejected(self):
-        ci = self.sources[".github/workflows/ci.yml"]
+        self.assertEqual({workflow for workflow, _ in FULL_BUILD_BYTES}, {"ci", "asan"})
         for (workflow, job), full_build in FULL_BUILD_BYTES.items():
-            cap = job_cache_cap(ci, job)
+            path = f".github/workflows/{workflow}.yml"
+            text = self.sources[path]
+            cap = job_cache_cap(text, job)
             self.assertGreaterEqual(cap, NO_CLEANUP_FACTOR * full_build)
-            body = job_text(ci, job)
+            body = job_text(text, job)
             line = re.search(r"(?m)^      CCACHE_MAXSIZE: \S+$", body).group(0)
             too_small = f"      CCACHE_MAXSIZE: {(NO_CLEANUP_FACTOR * full_build - 1) // 1000}k"
-            with self.subTest(job=job):
-                sources = dict(self.sources, **{".github/workflows/ci.yml": ci.replace(body, body.replace(line, too_small))})
+            with self.subTest(workflow=workflow, job=job):
+                sources = dict(self.sources, **{path: text.replace(body, body.replace(line, too_small))})
                 self.assertEqual([p.split(":", 1)[0] for p in compiler_cache_budget_violations(sources)],
                                  [f"{workflow}/{job}"])
+
+    def test_save_caps_below_one_full_build_are_rejected(self):
+        for (workflow, job), full_build in FULL_BUILD_BYTES.items():
+            path = f".github/workflows/{workflow}.yml"
+            text = self.sources[path]
+            self.assertGreaterEqual(job_cache_cap(text, job, SAVE_STEP), full_build)
+            body = job_text(text, job)
+            clean = step_named(body, SAVE_STEP)
+            line = re.search(r"(?m)^          CCACHE_MAXSIZE: \S+$", clean).group(0)
+            too_small = f"          CCACHE_MAXSIZE: {(full_build - 1) // 1000}k"
+            with self.subTest(workflow=workflow, job=job):
+                sources = dict(self.sources, **{path: text.replace(body, body.replace(clean, clean.replace(line, too_small)))})
+                self.assertEqual(compiler_cache_budget_violations(sources), [f"{workflow}/{job}: saved CCACHE_MAXSIZE {(full_build - 1) // 1000 * 1000} "
+                                            f"cannot hold the {full_build}-byte full build"])
 
     def test_devel_compile_cap_must_hold_the_linux_cache_it_restores(self):
         devel = self.sources[".github/workflows/devel-compile.yml"]
@@ -842,14 +878,15 @@ class CompilerCacheBudgetPolicyTests(unittest.TestCase):
             "devel-compile/compile: CCACHE_MAXSIZE 300000000 is below the 400000000-byte Linux cache it restores"])
 
     def test_saving_without_evicting_unused_entries_is_rejected(self):
-        ci = self.sources[".github/workflows/ci.yml"]
-        for broken in ('date +%s > "$RUNNER_TEMP/ccache-build-start"', "ccache --evict-older-than",
-                       "BUILD_OUTCOME: ${{ steps.build.outcome }}", "tools/ci/ccache_report.py cleanups --label"):
-            with self.subTest(broken=broken):
-                self.assertEqual(ci.count(broken), 2)
-                sources = dict(self.sources, **{".github/workflows/ci.yml": ci.replace(broken, "true")})
-                self.assertEqual([p.split(":", 1)[0] for p in compiler_cache_budget_violations(sources)],
-                                 ["ci/linux", "ci/diligent-rhi"])
+        for workflow, lanes in (("ci", ["ci/linux", "ci/diligent-rhi"]), ("asan", ["asan/asan-shard"])):
+            path = f".github/workflows/{workflow}.yml"
+            text = self.sources[path]
+            for broken in ('date +%s > "$RUNNER_TEMP/ccache-build-start"', "ccache --evict-older-than",
+                           "BUILD_OUTCOME: ${{ steps.build.outcome }}", "tools/ci/ccache_report.py cleanups --label"):
+                with self.subTest(workflow=workflow, broken=broken):
+                    self.assertEqual(text.count(broken), len(lanes))
+                    sources = dict(self.sources, **{path: text.replace(broken, "true")})
+                    self.assertEqual([p.split(":", 1)[0] for p in compiler_cache_budget_violations(sources)], lanes)
 
     def test_condition_conjuncts_only_flatten_conjunctions(self):
         self.assertEqual(condition_conjuncts("${{ a && (b && (c || d)) && !(e && f) }}"),
@@ -881,6 +918,24 @@ class CompilerCacheBudgetPolicyTests(unittest.TestCase):
             "ci/diligent-rhi: the build start is not recorded before the build",
             "ci/diligent-rhi: entries a successful build did not use are not evicted before saving",
             "ci/diligent-rhi: ccache cleanups during the build are not reported",
+        ])
+
+    def test_old_asan_workflow_fails_the_policy(self):
+        # The ASan lane before it joined this policy: a 1200M cap below one debug
+        # ASan tree, so every shard ran 701 cleanups at under 20% hits (devel run
+        # 50288743536), and saves kept entries the build never used.
+        try:
+            old = subprocess.run(["git", "-C", str(ROOT), "show", "48d5c054fc:.github/workflows/asan.yml"],
+                                 capture_output=True, text=True, check=True).stdout
+        except (OSError, subprocess.CalledProcessError):
+            self.skipTest("devel 48d5c054fc is not in this clone")
+        problems = compiler_cache_budget_violations(dict(self.sources, **{".github/workflows/asan.yml": old}))
+        self.assertEqual(problems, [
+            f"asan/asan-shard: CCACHE_MAXSIZE 1200000000 is below 2 x the {ASAN_BUILD_BYTES}-byte full build budget",
+            "asan/asan-shard: the build start is not recorded before the build",
+            "asan/asan-shard: entries a successful build did not use are not evicted before saving",
+            "asan/asan-shard: ccache cleanups during the build are not reported",
+            f"asan/asan-shard: saved CCACHE_MAXSIZE 1200000000 cannot hold the {ASAN_BUILD_BYTES}-byte full build",
         ])
 
 
