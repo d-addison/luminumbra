@@ -13,11 +13,12 @@
     "comp": ["froxel_inject.comp", "froxel_integrate.comp", "grass_compact_prefix.comp", "grass_scatter.comp", "hiz_pyramid.comp", "luminance_reduce.comp"],
     "geom": ["magical_particles.geom"]
   },
-  "includes": ["config_constants.gen.glsl", "far_world_position.glsl"],
+  "includes": ["config_constants.gen.glsl", "far_world_position.glsl", "static_wear.glsl"],
   "include_edges": {
     "debug_view.frag": ["far_world_position.glsl"],
     "lighting_pass.frag": ["config_constants.gen.glsl", "far_world_position.glsl"],
     "scent_decal.frag": ["far_world_position.glsl"],
+    "static_asset.frag": ["static_wear.glsl"],
     "ssao.frag": ["far_world_position.glsl"],
     "ssao_bilateral_upsample.frag": ["far_world_position.glsl"],
     "ssao_gtao.frag": ["far_world_position.glsl"],

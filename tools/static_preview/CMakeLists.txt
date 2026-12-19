@@ -80,6 +80,7 @@ install(FILES "${STATIC_PREVIEW_ROOT}/include/luminumbra/rendering/RenderView.h"
     DESTINATION include/luminumbra/rendering COMPONENT StaticPreview)
 install(FILES "${STATIC_PREVIEW_ROOT}/res/shaders/static_asset.vert"
               "${STATIC_PREVIEW_ROOT}/res/shaders/static_asset.frag"
+              "${STATIC_PREVIEW_ROOT}/res/shaders/static_wear.glsl"
               "${STATIC_PREVIEW_ROOT}/res/shaders/lighting_pass.vert"
               "${STATIC_PREVIEW_ROOT}/res/shaders/lighting_pass.frag"
               "${STATIC_PREVIEW_ROOT}/res/shaders/config_constants.gen.glsl"
@@ -158,7 +159,7 @@ list(APPEND PREVIEW_IDENTITY_INPUTS ${PREVIEW_SOURCES} "${CMAKE_CURRENT_LIST_FIL
     "${STATIC_PREVIEW_ROOT}/include/luminumbra/core/Types.h"
     "${STATIC_PREVIEW_ROOT}/tools/prefab_runtime/CMakeLists.txt"
     "${STATIC_PREVIEW_ROOT}/tools/static_scene/CMakeLists.txt")
-foreach(shader IN ITEMS static_asset.vert static_asset.frag lighting_pass.vert lighting_pass.frag config_constants.gen.glsl)
+foreach(shader IN ITEMS static_asset.vert static_asset.frag static_wear.glsl lighting_pass.vert lighting_pass.frag config_constants.gen.glsl)
     list(APPEND PREVIEW_IDENTITY_INPUTS "${STATIC_PREVIEW_ROOT}/res/shaders/${shader}")
 endforeach()
 list(SORT PREVIEW_IDENTITY_INPUTS)

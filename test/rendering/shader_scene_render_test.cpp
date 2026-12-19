@@ -19,6 +19,7 @@
 #include <fstream>
 #include <ios>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -162,8 +163,33 @@ protected:
         }
         return shader;
     }
+    // Production Shader.cpp expands quoted includes before compilation. Each included file
+    // is read through Source(), so the capture records it like any other consumed input.
+    static std::string ExpandIncludes(const std::string& source) {
+        constexpr std::string_view directive = "#include \"";
+        std::string expanded;
+        std::size_t cursor = 0;
+        while (cursor < source.size()) {
+            std::size_t end = source.find('\n', cursor);
+            if (end == std::string::npos) {
+                end = source.size();
+            }
+            const std::string_view line(source.data() + cursor, end - cursor);
+            const std::size_t close = line.find('"', directive.size());
+            if (line.substr(0, directive.size()) == directive && close != std::string_view::npos) {
+                const std::string name(line.substr(directive.size(), close - directive.size()));
+                expanded += Source("res/shaders/" + name);
+                expanded += '\n';
+            } else {
+                expanded.append(line);
+                expanded += '\n';
+            }
+            cursor = end + 1;
+        }
+        return expanded;
+    }
     static GLuint Compile(GLenum stage, const std::string& filename) {
-        return CompileSource(stage, Source("res/shaders/" + filename), filename);
+        return CompileSource(stage, ExpandIncludes(Source("res/shaders/" + filename)), filename);
     }
     static GLuint Link(GLuint vertex, GLuint fragment = 0) {
         const GLuint linkedProgram = glCreateProgram();
