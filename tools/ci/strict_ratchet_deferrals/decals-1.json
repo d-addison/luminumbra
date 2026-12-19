@@ -1,0 +1,1 @@
+{"schema": 1, "full_tree_inputs": "97f94643b3ef655b318369299970dea00c0cd6a4415b63660cffd7b747f39a0d", "reason": "The decal stamp manifest layer changes CMake configure inputs (the runtime data manifest, the common source list and the test list), which select all 1078 compiler-unit pairs; the new common sources and test are covered by the per-file ratchet and clang-tidy jobs."}
