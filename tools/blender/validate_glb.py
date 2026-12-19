@@ -76,9 +76,11 @@ class Validator:
         document: dict[str, Any],
         binary: bytes,
         profile: str = "ordinary",
+        matlib=None,
     ):
         if profile not in PROFILES:
             raise ValueError(f"unknown validation profile {profile!r}")
+        self.matlib = matlib
         self.profile = profile
         self.finish = None
         self.finish_records: list[dict[str, Any]] = []
@@ -442,6 +444,17 @@ class Validator:
         materials = self.document.get("materials", [])
         if not isinstance(materials, list):
             self.add("material.invalid", "materials must be an array")
+            return
+        if any(isinstance(m, dict) and isinstance(m.get("extras"), dict)
+               and "luminumbra_matlib" in m["extras"] for m in materials):
+            if self.matlib is None or self.profile != "kit":
+                self.add("matlib.required", "Library parts require --profile kit and --matlib")
+                return
+            try:
+                import matlib
+                matlib.validate_part(self, materials)
+            except ValueError as error:
+                self.add(str(error), f"Library material refused: {error}")
             return
         textures = self.document.get("textures", [])
         texture_count = len(textures) if isinstance(textures, list) else 0
@@ -1301,7 +1314,7 @@ def _decode_kit_geometry(data, processor, json_loader):
         return parse_glb_bytes(decoded.read_bytes(), json_loader=json_loader)
 
 
-def report_for_path(path: Path, profile: str = "ordinary", *,
+def report_for_path(path: Path, profile: str = "ordinary", matlib=None, *,
                     processor: Path | None = None) -> tuple[dict[str, Any], int]:
     try:
         document, binary = parse_glb_bytes(path.read_bytes(), kit=profile in ("kit", "morph"),
@@ -1320,7 +1333,7 @@ def report_for_path(path: Path, profile: str = "ordinary", *,
             "validation_profile": profile,
             "findings": [finding],
         }, 1
-    return report_for_validator(Validator(path, document, binary, profile))
+    return report_for_validator(Validator(path, document, binary, profile, matlib))
 
 
 def report_for_validator(validator: Validator) -> tuple[dict[str, Any], int]:
@@ -1341,7 +1354,7 @@ def report_for_validator(validator: Validator) -> tuple[dict[str, Any], int]:
     return report, 0 if report["valid"] else 1
 
 
-USAGE = "validate_glb.py [--json] [--pretty] [--profile ordinary|kit|morph] FILE.glb"
+USAGE = "validate_glb.py [--json] [--pretty] [--profile ordinary|kit|morph] [--matlib DIR SHA256 REGISTRY] FILE.glb"
 
 
 def _usage_error(message: str) -> int:
@@ -1372,6 +1385,20 @@ def main(argv: Iterable[str] | None = None) -> int:
             return _usage_error(f"--profile must be one of {', '.join(PROFILES)}")
         profile = args[position + 1]
         del args[position : position + 2]
+    library = None
+    if "--matlib" in args:
+        pos = args.index("--matlib")
+        if profile != "kit" or pos + 3 >= len(args):
+            return _usage_error("--matlib requires --profile kit and DIR SHA256 REGISTRY")
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "assets"))
+        import matlib
+        directory, pin, registry = args[pos + 1:pos + 4]
+        del args[pos:pos + 4]
+        try:
+            library = pin, matlib.load(directory, pin, registry)[1]
+        except (ValueError, OSError, RecursionError) as error:
+            print(f"Library refused: {error}", file=sys.stderr)
+            return 1
     if len(args) != 1:
         return _usage_error("exactly one GLB path is required")
     path = Path(args[0])
@@ -1379,7 +1406,7 @@ def main(argv: Iterable[str] | None = None) -> int:
         return _usage_error("input path must end in .glb")
     if not path.is_file():
         return _usage_error(f"input file does not exist: {path}")
-    report, exit_code = report_for_path(path, profile)
+    report, exit_code = report_for_path(path, profile, library)
     json.dump(report, sys.stdout, indent=2 if pretty else None, sort_keys=True)
     sys.stdout.write("\n")
     return exit_code
