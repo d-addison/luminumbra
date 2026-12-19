@@ -358,9 +358,9 @@ TEST(DiagnosticAttribution, DefaultShaderTextIsUnchangedWithoutTheVariant) {
     // Re-pinned for the specular AA roughness widening of mapped normals.
     EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(Read("res/shaders/g_buffer.frag"))),
               0xbea6606d0685de05ull);
-    // Re-pinned for the elevation-driven twilight exposure and grass tint.
+    // Re-pinned because foliage now writes scene-linear radiance for the post pass.
     EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(Read("res/shaders/foliage.frag"))),
-              0xf32bbf0570bc103aull);
+              0xdac636f548d2a26bull);
     EXPECT_EQ(SourceHash(Read("res/shaders/instanced_mesh.vert")), 0xe283c01d1f6b9157ull);
     Contains(Body(TargetSources(), "void CreateGBufferTargets("), "Rhi::create_gbuffer(");
     const auto adapter = Read(kGBufferAdapter);
