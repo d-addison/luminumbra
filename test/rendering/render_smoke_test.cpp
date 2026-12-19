@@ -933,6 +933,7 @@ std::vector<ShaderProgramSpec> PipelineProgramSpecs() {
         {"lightning_overlay", "lightning_overlay.vert", "lightning_overlay.frag"},
         {"weather_overlay", "ssao.vert", "weather_system.frag"},
         {"debug_view", "fullscreen_tri.vert", "debug_view.frag"},
+        {"decal_box", "decal_box.vert", "decal_box.frag"},
         {"scent_decal", "fullscreen_tri.vert", "scent_decal.frag"},
         // The live particle path omits geometry; retain both registered pipelines.
         {"magical_particles_billboards", "magical_particles.vert", "magical_particles.frag"},
@@ -2103,7 +2104,7 @@ TEST(RenderSmokeTest, ShaderProgramManifestVariantsLink) {
             glDeleteProgram(gl_program);
         }
     }
-    EXPECT_EQ(linked, 72u);
+    EXPECT_EQ(linked, 73u);
     EXPECT_TRUE(DrainGlErrors().empty());
 }
 
