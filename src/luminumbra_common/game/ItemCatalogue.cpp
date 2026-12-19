@@ -1,6 +1,7 @@
 #include "ItemCatalogue.h"
 #include "StrictItemJson.h"
 #include "authoring/PrefabDigest.h"
+#include "core/JsonCompare.h"
 
 #include <fstream>
 #include <limits>
@@ -9,6 +10,7 @@
 namespace luminumbra::game {
 namespace {
 using Json = nlohmann::json;
+using Luminumbra::Core::JsonEquals;
 bool NameValid(std::string_view name) {
     if (name.empty() || name.size() > 64 || name.front() == '-' || name.back() == '-')
         return false;
@@ -166,8 +168,9 @@ bool ItemCatalogue::parse(std::string_view bytes, ItemCatalogue& out, std::strin
         // dump() also validates UTF-8 in parsed string values.
         const auto document = detail::ParseUniqueKeys(bytes);
         (void)document.dump();
-        if (!document.is_object() || document.size() != 2 || document.at("schema") != kSchema ||
-            !document.at("items").is_array() || document.at("items").size() > kMaxItems)
+        if (!document.is_object() || document.size() != 2 ||
+            !JsonEquals(document.at("schema"), kSchema) || !document.at("items").is_array() ||
+            document.at("items").size() > kMaxItems)
             throw std::invalid_argument("invalid catalogue root/schema/limit");
         ItemCatalogue candidate;
         std::string previous;

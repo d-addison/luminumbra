@@ -2357,6 +2357,27 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
                 self.assertEqual(enabled, 2, f"fast configures leave {target} disabled ({option})")
         self.assertIn("LUMINUMBRA_RECOVERY_LAB", gated)
 
+    def test_wide_strict_selections_feed_a_bounded_matrix_on_pr_and_push(self):
+        blocks = jobs(self.workflows["ci.yml"])
+        fast = blocks["fast-compile"]
+        plan = next(step for step in steps(fast) if "strict_ratchet.py" in step)
+        self.assertIn('--shard-output "$GITHUB_OUTPUT"', plan)
+        self.assertEqual(value(plan, "if", 8), "steps.route.outputs.native != 'false'")
+        self.assertEqual(value(plan, "id", 8), "strict")
+        self.assertIn("matrix: ${{ steps.strict.outputs.matrix }}", fast)
+        self.assertIn("sharded: ${{ steps.strict.outputs.sharded }}", fast)
+        worker = blocks["strict-shard"]
+        self.assertEqual(value(worker, "needs", 4), "fast-compile")
+        self.assertEqual(value(worker, "if", 4), "needs.fast-compile.outputs.sharded == 'true'")
+        self.assertEqual(value(worker, "timeout-minutes", 4), "35")
+        self.assertIn("fail-fast: false", worker)
+        self.assertIn("matrix: ${{ fromJSON(needs.fast-compile.outputs.matrix) }}", worker)
+        self.assertIn("SHARD: ${{ toJSON(matrix) }}", worker)
+        self.assertIn('strict_ratchet.py --shard "$SHARD"', worker)
+        self.assertIn("--jobs 2 --time-budget-seconds 600", worker)
+        self.assertNotIn("--max-pairs", worker + plan)
+        self.assertNotIn("continue-on-error", worker)
+
     def test_fast_lane_has_bounded_caches_and_no_required_consumers(self):
         blocks = jobs(self.workflows["ci.yml"])
         fast = blocks["fast-compile"]
@@ -2370,7 +2391,7 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
         self.assertTrue(all("path: scratch/fast-deps\n" in step for step in cache_steps))
         self.assertIn("Advisory during warning and duration calibration; never a required gate.", fast)
         for name, job in blocks.items():
-            if name != "fast-compile":
+            if name not in ("fast-compile", "strict-shard"):
                 self.assertNotIn("fast-compile", value(job, "needs", 4) or "")
         for workflow in ("asan.yml", "performance.yml"):
             self.assertNotIn("fast-compile", self.workflows[workflow])
@@ -2618,7 +2639,7 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
         }
         actual = jobs(self.workflows["ci.yml"])
         self.assertTrue(all(not key.startswith("windows-") for key in actual))
-        self.assertEqual(set(actual), set(expected) | {"fast-compile", "python-contracts"})
+        self.assertEqual(set(actual), set(expected) | {"fast-compile", "strict-shard", "python-contracts"})
         for name, digest in expected.items():
             self.assertEqual(hashlib.sha256(actual[name].encode()).hexdigest(), digest, name)
         builder = jobs((ROOT / ".github/workflows/linux-gcc-qualification-build.yml").read_text(encoding="utf-8"))["build"]

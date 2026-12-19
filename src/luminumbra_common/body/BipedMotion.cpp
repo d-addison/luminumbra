@@ -144,7 +144,7 @@ Vec3i AdvanceSegment(VelocitySegment& s,
     if (wish != Vec3i{} && !opposing)
         s.last_speed = speed;
     if (s.target != Pair(destination) || s.duration != duration || s.last != Pair(current) ||
-        s.braking != slowing) {
+        (s.braking != 0) != slowing) {
         s.start = Pair(current);
         s.target = Pair(destination);
         s.duration = static_cast<std::uint8_t>(duration);

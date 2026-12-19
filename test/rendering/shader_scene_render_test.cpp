@@ -4,6 +4,9 @@
 #include <gtest/gtest.h>
 
 #include "luminumbra_client/rendering/Camera.h"
+#include "luminumbra_client/rendering/ExposureModel.h"
+#include "luminumbra_client/rendering/SunLightModel.h"
+#include "luminumbra_client/rendering/TimeOfDayModel.h"
 
 #include <algorithm>
 #include <array>
@@ -238,20 +241,24 @@ protected:
         ASSERT_EQ(glCheckFramebufferStatus(GL_FRAMEBUFFER), GL_FRAMEBUFFER_COMPLETE);
         glViewport(0, 0, Size, Size);
     }
+    static constexpr int SkyWidth = 192;
+    static constexpr int SkyHeight = 108;
     // Three fixed production compute kernels, at most 192*108*3 floats of
     // scratch. Their march bounds are 40, 16*20 and 30 samples per texel.
-    void SkyLuts() {
+    void SkyLuts(const glm::vec3& towardSun) {
         const std::string source = Source("src/luminumbra_client/rendering/SkyAtmosphereLut.ipp");
         ASSERT_FALSE(source.empty());
         constexpr std::array<const char*, 3> kernels{
             "kTransmittanceComputeSrc", "kMultiscatterComputeSrc", "kSkyViewComputeSrc"};
-        constexpr std::array<int, 3> widths{256, 32, 192};
-        constexpr std::array<int, 3> heights{64, 32, 108};
+        constexpr std::array<int, 3> widths{256, 32, SkyWidth};
+        constexpr std::array<int, 3> heights{64, 32, SkyHeight};
         glGenTextures(static_cast<GLsizei>(textures.size()), textures.data());
         glGenBuffers(1, &vbo);
         glBindBuffer(GL_SHADER_STORAGE_BUFFER, vbo);
-        glBufferData(
-            GL_SHADER_STORAGE_BUFFER, 192 * 108 * 3 * sizeof(float), nullptr, GL_STATIC_COPY);
+        glBufferData(GL_SHADER_STORAGE_BUFFER,
+                     SkyWidth * SkyHeight * 3 * sizeof(float),
+                     nullptr,
+                     GL_STATIC_COPY);
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, vbo);
         for (std::size_t index = 0; index < kernels.size(); ++index) {
             const auto declaration = source.find(std::string("const char* ") + kernels[index]);
@@ -277,7 +284,7 @@ protected:
                 ASSERT_GE(multiscatter, 0);
                 ASSERT_GE(sun, 0);
                 glUniform1i(multiscatter, 1);
-                glUniform3f(sun, 0, -.08f, .9967949f);
+                glUniform3f(sun, towardSun.x, towardSun.y, towardSun.z);
             }
             glDispatchCompute(static_cast<GLuint>((widths[index] + 7) / 8),
                               static_cast<GLuint>((heights[index] + 7) / 8),
@@ -334,7 +341,7 @@ void main() {
 }
 )GLSL";
         if (dusk) {
-            SkyLuts();
+            SkyLuts({0, -.08f, .9967949f});
             ASSERT_FALSE(HasFatalFailure());
         } else {
             glGenTextures(static_cast<GLsizei>(textures.size()), textures.data());
@@ -780,6 +787,92 @@ TEST_F(ShaderScene, TerrainMaterialTransition) {
     ASSERT_FALSE(HasFailure());
     Save("terrain-blend", pixels);
     ASSERT_FALSE(HasFatalFailure());
+
+    // Across the pond bank, Soil gives way to Grass along X. World Y spans
+    // -1 to +1 m. Use the linear means, layers and tints from materials.json.
+    constexpr std::array<Vertex, 4> bank{
+        Vertex{{-1, -1, 0}, 2}, Vertex{{1, -1, 0}, 3}, Vertex{{-1, 1, 0}, 2}, Vertex{{1, 1, 0}, 3}};
+    glBufferSubData(GL_ARRAY_BUFFER, 0, sizeof(bank), bank.data());
+    glVertexAttrib3f(1, 0, 1, 0);
+    glUniform1i(Uniform("u_macroRockOverlay"), 1);
+    constexpr auto columns = std::to_array<glm::vec4>({
+        {0, .9f, 1, 0},
+        {0, .8f, 1, 0}, // surface properties
+        {1 / 255.f, 0, 3 / 64.f, 1},
+        {2 / 255.f, 0, 3 / 64.f, 1}, // texture layers
+        {0, 1, 0, 0},
+        {0, 1, 0, 0}, // scale
+        {1, .95f, .9f, 1},
+        {1, .96f, .9f, 1}, // tint
+    });
+    glActiveTexture(GL_TEXTURE0);
+    glTexSubImage2D(GL_TEXTURE_2D, 0, 2, 0, 2, 4, GL_RGBA, GL_FLOAT, columns.data());
+    constexpr auto layers = std::to_array<glm::vec4>({
+        {.5f, .5f, 1, 1}, // flat normal
+        {.114f, .061f, .041f, 1},
+        {.056f, .071f, .014f, 1},
+    });
+    glActiveTexture(GL_TEXTURE1);
+    glTexImage3D(GL_TEXTURE_2D_ARRAY, 0, GL_RGBA32F, 1, 1, 3, 0, GL_RGBA, GL_FLOAT, layers.data());
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    glReadPixels(0, 0, Size, Size, GL_RGB, GL_FLOAT, pixels.data());
+    ASSERT_EQ(glGetError(), GL_NO_ERROR);
+    const auto albedo = [&](std::size_t x, std::size_t y) {
+        const auto i = 3 * (y * Size + x);
+        return glm::vec3(pixels[i], pixels[i + 1], pixels[i + 2]);
+    };
+    ReleaseDraw();
+
+    // The high ecology camera starts at TOD .05 in midwinter. Read the full
+    // precision sky-view SSBO from the production kernels before RGB16F upload.
+    namespace R = Luminumbra::Rendering;
+    const auto sun = R::ComputeSunGeometry(.05f, -R::kSeasonalTiltAmplitude);
+    const auto tint = R::SeasonPaletteTint(-1);
+    SkyLuts(-sun.direction);
+    ASSERT_FALSE(HasFatalFailure());
+    std::vector<glm::vec3> sky(SkyWidth * SkyHeight);
+    static_assert(sizeof(glm::vec3) == 3 * sizeof(float));
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, vbo);
+    glGetBufferSubData(
+        GL_SHADER_STORAGE_BUFFER, 0, SkyWidth * SkyHeight * 3 * sizeof(float), sky.data());
+    ASSERT_EQ(glGetError(), GL_NO_ERROR);
+    glm::vec3 integral(0);
+    float weight = 0;
+    for (std::size_t row = 0; row < SkyHeight / 2; ++row) {
+        const float theta = (static_cast<float>(row) + .5f) / SkyHeight * glm::pi<float>();
+        const float w = std::cos(theta) * std::sin(theta);
+        for (std::size_t col = 0; col < SkyWidth; ++col) {
+            integral += sky[row * SkyWidth + col] * w;
+            weight += w;
+        }
+    }
+    const auto ambient = R::ComputeSkyAmbient(integral / weight * glm::pi<float>(),
+                                              R::NightAmbientColor(1, -sun.upFactor),
+                                              tint,
+                                              sun.sunIntensity,
+                                              sun.upFactor);
+    // Reject a missing LUT or a different daylight stimulus. The dome and
+    // atmosphere still carry the original blue-rich integral.
+    ASSERT_GT(ambient.r, 0);
+    EXPECT_NEAR(ambient.b / ambient.r, 4.05f, .05f);
+    // Flat ground receives the full hemisphere and 20% of the daytime key.
+    // Check linear diffuse light before the filmic grade.
+    // GPU initialization uses identity CPU transmittance for the direct sun.
+    const auto key =
+        R::SunBaseHue() * R::SunIrradiance(glm::vec3(1), glm::vec3(1), sun.upFactor) * tint;
+    const auto light = R::SurfaceSkyAmbient(ambient, sun.elevationRad) + .2f * key;
+    const glm::vec3 drySoil(.114f, .061f * .95f, .041f * .90f);
+    const glm::vec3 grass(.056f, .071f * .96f, .014f * .90f);
+    for (const auto y : {16u, 56u, 64u, 72u, 127u}) {
+        SCOPED_TRACE(y); // submerged, waterline and dry control
+        const glm::vec3 soil = albedo(0, y);
+        EXPECT_LT(glm::length(soil - glm::mix(drySoil, grass, .5f / Size)), 1e-5f);
+        EXPECT_LT(glm::length(albedo(64, y) - glm::mix(drySoil, grass, 64.5f / Size)), 1e-5f);
+        const auto lit = soil * light;
+        EXPECT_GE(lit.r, lit.g);
+        EXPECT_GE(lit.g, lit.b);
+    }
+    ASSERT_FALSE(HasFailure());
     ReleaseDraw();
     ShrubLeafReflectanceCutoutAndScaledNormals();
     ASSERT_FALSE(HasFatalFailure());
