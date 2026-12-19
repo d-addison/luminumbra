@@ -241,7 +241,7 @@ class BuildService:
         require(read_bounded(source_path, MAX_DOCUMENT) == files[source]
                 and read_json(source_path) == asset,
                 "revision.stale", "Sidecar changed during extraction.")
-        validate_glb(files[asset["source"]])
+        validate_glb(files[asset["source"]], prefab=asset["profile"] == PREFAB_PROFILE)
         hashes = {name: digest(data) for name, data in sorted(files.items())}
         for name, expected in asset.get("expected_dependency_hashes", {}).items():
             require(hashes[name] == expected, "revision.stale",
@@ -357,6 +357,14 @@ class BuildService:
                 raise cleanup_errors[0]
 
     def _compile_prefab(self, job_id, outputs, plan):
+        if plan.kit_finishes:
+            self._check_cancelled(job_id)
+            table = outputs / "source.finishes.json"
+            try:
+                self._invoke(job_id, outputs.parent / "source.glb", table, ["--kit"])
+                plan.bind_finishes(read_json(table))
+            finally:
+                table.unlink(missing_ok=True)
         parts = []
         for index, (name, task) in enumerate(sorted(plan.tasks.items())):
             self._check_cancelled(job_id)

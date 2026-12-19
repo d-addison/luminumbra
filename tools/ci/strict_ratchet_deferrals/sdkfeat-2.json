@@ -1,0 +1,1 @@
+{"schema": 1, "full_tree_inputs": "2ace83b2f8659ed7399e52008e0e89b9fb8e36ffe500d3b9df7654fe089a9d8e", "reason": "The SDK package CMake and the common library CMake register the field service sources, which selects every compiler unit; the new services are covered by the common-library GCC build, clang-tidy and the installed SDK package and runtime tests."}

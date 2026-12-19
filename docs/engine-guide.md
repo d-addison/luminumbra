@@ -611,7 +611,7 @@ world identity, profile, bounds and standing clearance. It refuses a spawn
 save that would orphan another owner, a shared action or a held object.
 
 The [body migration](@ref body-migration) introduces **controller scalar
-version 2** for explicitly selected bipeds. Legacy Jolt controllers still
+version 3** for explicitly selected bipeds. Legacy Jolt controllers still
 use scalar 1. Both tag double precision at bit 16 and refuse a different
 precision. The rigid scalar remains 2. The world container stays at 2,
 indexed metadata at 3 and terrain generation at 1. The outer
@@ -624,7 +624,12 @@ payload length. The payload contains the controller kind, wrapper ID, typed
 body key with generation, 16 hex digits of body identity, length-prefixed
 canonical body state, committed collision shapes, pending impulses, buffered
 offline commands, equipment masses, injury flags and optional custody
-record. Counts and lengths use 32 bits.
+record. Counts and lengths use 32 bits. Each committed shape retains its
+role, index and two segment ends. A positive radius describes a capsule.
+A zero radius marks a box with coincident ends at the centre, followed by
+three signed 64-bit half extents in millimetres and the four signed 32-bit
+components of its local rig quaternion. The loader refuses scalar 2 biped
+saves because their enclosing capsules cannot recover the authored boxes.
 A 64-bit FNV-1a checksum covers the header and payload. The limits are 4096
 bytes per canonical state, 64 KiB per scalar, 1 MiB of combined owner data
 including wrappers and terrain samples, and 1536 KiB for the encoded record.
