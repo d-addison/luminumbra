@@ -77,6 +77,28 @@ struct FakeGpu final : FarVolumeGpuAllocation {
         return allocated;
     }
 };
+
+void ExpectShortIndexRollback(const FarVolumeQueueCompletion& result,
+                              const FarVolumeQueueRequest& request,
+                              FarVolumeTierMemory& memory,
+                              FarVolumeUploadedTile& output) {
+    const auto* old = output.resource();
+    const auto old_identity = output.identity();
+    const auto bytes = Bytes(result.mesh());
+    const auto releases = std::make_shared<unsigned>(0u);
+    const auto short_index = [releases](const FarVolumeRenderMesh& mesh) {
+        return std::make_unique<FakeGpu>(Bytes(mesh) - sizeof(std::uint32_t),
+                                         [releases] { ++*releases; });
+    };
+    FarVolumeUploadError error;
+    EXPECT_FALSE(UploadFarVolume(
+        result, request.identity, request.intent, memory, bytes, short_index, output, &error));
+    EXPECT_EQ(error, FarVolumeUploadError::BackendFailure);
+    EXPECT_EQ(*releases, 1u);
+    EXPECT_EQ(output.resource(), old);
+    EXPECT_EQ(output.identity(), old_identity);
+    EXPECT_EQ(Observe(memory, 1).bytes_gpu, bytes);
+}
 } // namespace
 
 TEST(FarVolumeUpload, CombinedWetAllocationByteDebitAndWaterFailurePreserveOldPair) {
@@ -124,6 +146,7 @@ TEST(FarVolumeUpload, CombinedWetAllocationByteDebitAndWaterFailurePreserveOldPa
         EXPECT_TRUE(output.water_complete());
         const auto* old = output.resource();
         const auto old_identity = output.identity();
+        ExpectShortIndexRollback(*result, request, memory, output);
         const auto old_terrain_indices = output.terrain_indices();
         ++request.identity.bake_generation;
         request.water.reset();

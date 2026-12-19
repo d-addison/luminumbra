@@ -15,7 +15,6 @@
 #include "luminumbra_client/core/IsolationConfig.h"
 #include "luminumbra_client/core/PresentationClock.h"
 #include "luminumbra_client/rendering/Camera.h"
-#include "luminumbra_client/rendering/FarWorldReplayGl.h"
 #include "luminumbra_client/rendering/FarWorldSessionController.h"
 #include "luminumbra_client/rendering/GBufferInstanceData.h"
 #include "luminumbra_client/rendering/Mesh.h"
@@ -40,6 +39,7 @@
 #include "luminumbra_client/rendering/passes/SsaoPass.h"
 #include "luminumbra_client/rendering/passes/StaticDrawPass.h"
 #include "luminumbra_client/rendering/passes/TaauPass.h"
+#include "luminumbra_client/rendering/rhi/Replay.h"
 #include "luminumbra_client/rendering/rhi/Timestamps.h"
 #include "luminumbra_client/rendering/rhi/gl/Compute.h"
 #include "luminumbra_client/rendering/rhi/gl/Resources.h"
@@ -3284,8 +3284,8 @@ bool PrepareReplayPreservingBindings(Luminumbra::Rendering::TaauPass& pass,
     glBindBuffer(GL_PIXEL_UNPACK_BUFFER, buffer);
     bool ready = false;
     {
-        auto access = MakeFarWorldReplayGlAccess();
-        const ReplayGlGuard guard(*access);
+        auto access = Rhi::make_replay_state();
+        const ReplayStateGuard guard(*access);
         ready = pass.prepare_replay(resources);
     }
     GLint binding = 0;
@@ -3331,7 +3331,7 @@ TEST(PassContext, TaauReplayTargetBytesReturnToZeroAfterCompletionAndUnwind) {
         GLuint scratch = 0;
         try {
             const ReplayRollback release([&]() noexcept { pass.release_replay(resources); });
-            auto access = MakeFarWorldReplayGlAccess();
+            auto access = Rhi::make_replay_state();
             RunFarWorldReplay(
                 *access,
                 [] {

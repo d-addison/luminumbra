@@ -139,7 +139,7 @@ struct FakeFrame {
     TaauHistoryState history{{41, 42}, 1, true}; // post-ON
     TaauHistoryState frozen{{41, 42}, 0, false}; // ON input, reset history
     std::array<unsigned char, 4> on_pixels{7, 12, 3, 255};
-    int timers = 0, reads = 0, writes = 0;
+    int timers = 0, reads = 0, writes = 0, evidence = 0, uploads = 0;
 
     void Dispatch(FakeGl& gl, bool fail, bool fail_late) {
         EXPECT_EQ(previous_view_projection[0], 3.0f); // frozen ON temporal input
@@ -153,6 +153,10 @@ struct FakeFrame {
             ++query_ring;
             ++timers;
         }
+        if (effects.Evidence())
+            ++evidence;
+        if (selection.advance)
+            ++uploads;
         if (effects.ExposureReadback()) {
             ++readback_ring;
             ++reads;
@@ -216,6 +220,11 @@ struct FakeFrame {
 };
 void ExpectRestored(const FakeFrame& actual, const FakeFrame& on, const FakeGl& gl) {
     EXPECT_EQ(actual.trace, on.trace);
+    EXPECT_EQ(actual.evidence, on.evidence);
+    EXPECT_EQ(actual.uploads, on.uploads);
+    EXPECT_EQ(actual.reads, on.reads);
+    EXPECT_EQ(actual.timers, on.timers);
+    EXPECT_EQ(actual.writes, on.writes);
     EXPECT_EQ(actual.mdi_cursor, on.mdi_cursor);
     EXPECT_EQ(actual.jitter, on.jitter);
     EXPECT_EQ(actual.history, on.history);

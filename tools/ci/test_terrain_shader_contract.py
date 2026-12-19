@@ -105,7 +105,7 @@ class TerrainShaderContract(unittest.TestCase):
         self.assertIn("uint packedXY = u_farVertexWords[word];", fragment)
         self.assertIn("uint packedZ = u_farVertexWords[word + 1u];", fragment)
         self.assertIn("vec3(packedXY & 65535u, packedXY >> 16u, packedZ & 65535u)", fragment)
-        backend = source("src/luminumbra_client/rendering/FarVolumeGlBackend.cpp")
+        backend = source("src/luminumbra_client/rendering/rhi/gl/FarUpload.cpp")
         self.assertIn("0, 3, GL_UNSIGNED_SHORT, GL_FALSE", backend)
         self.assertIn("1, 2, GL_BYTE, GL_TRUE", backend)
         self.assertIn("location, 3, GL_UNSIGNED_SHORT, GL_FALSE", backend)
@@ -274,9 +274,12 @@ class TerrainShaderContract(unittest.TestCase):
         self.assertIn("candidate.relative_origin[i] = static_cast<float>(origin[i] - draw_camera[i]);",
                       renderer)
         uniforms = source("src/luminumbra_client/rendering/passes/FarWorldPassUniforms.cpp")
-        self.assertIn('relative_ = glGetUniformLocation(program_, "u_farRelativeOrigin");', uniforms)
-        self.assertIn("glProgramUniform3fv(program_, relative_, 1, command.relative_origin.data());",
-                      uniforms)
+        self.assertIn("parameters_.Prepare(command)", uniforms)
+        self.assertIn("generation_ != shader_->ProgramGeneration()", uniforms)
+        adapter = source("src/luminumbra_client/rendering/rhi/gl/FarDraw.cpp")
+        self.assertIn('relative_ = glGetUniformLocation(program, "u_farRelativeOrigin");', adapter)
+        self.assertIn("glProgramUniform3fv(program, relative_, 1, command.relative_origin.data());",
+                      adapter)
         self.assertIn("mat4 viewModel = view * model;", source("res/shaders/skinned_mesh.vert"))
         pass_source = source("src/luminumbra_client/rendering/passes/GBufferPass.cpp")
         for view in ("view", "static_view", "skinned_view"):

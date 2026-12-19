@@ -1,9 +1,9 @@
 #include "../performance/shieldrt_gl_harness.h"
 #include "TerrainCullingTestPeer.h"
 #include "rendering/DiagnosticDrawTable.h"
-#include "rendering/FarWorldReplayGl.h"
 #include "rendering/GBufferTargets.h"
 #include "rendering/Shader.h"
+#include "rendering/rhi/Replay.h"
 #include "rhi_migration_capture.h"
 
 #include <algorithm>
@@ -374,8 +374,8 @@ TEST(RhiMigration, BucketBaseAndOrigin) {
     Peer::TerrainMode(*pipeline, false, true);
     Pixels replay{};
     {
-        auto access = MakeFarWorldReplayGlAccess();
-        ReplayGlGuard guard(*access);
+        auto access = Rhi::make_replay_state();
+        ReplayStateGuard guard(*access);
         scene.render("replay", legacy, false, false, replay);
     }
     EXPECT_TRUE(full == replay);

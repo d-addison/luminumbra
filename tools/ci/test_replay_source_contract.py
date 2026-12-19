@@ -35,13 +35,17 @@ def read_source(path):
 
 
 def tracked_sources():
-    paths = subprocess.check_output(
-        ["git", "-C", str(ROOT), "ls-files", "-z", "--", "src", "test", "tools"])
+    # An unstaged source move leaves the old path in the index. Exclude only
+    # deletions reported by Git so a read error on a live source still fails.
+    listing = ["git", "-C", str(ROOT), "ls-files", "-z"]
+    roots = ["--", "src", "test", "tools"]
+    paths = subprocess.check_output([*listing, *roots])
+    deleted = set(subprocess.check_output([*listing, "--deleted", *roots]).split(b"\0"))
     generated = {"__pycache__", "CMakeFiles", "build", ".cache"}
     extensions = {".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".hxx",
                   ".inc", ".inl", ".ipp", ".py", ".cmake", ".sh", ".ps1"}
     for name in sorted(paths.split(b"\0")):
-        if not name:
+        if not name or name in deleted:
             continue
         path = Path(os.fsdecode(name))
         if not generated.intersection(path.parts) and (
@@ -125,6 +129,11 @@ class NamedFnvBasisContract(unittest.TestCase):
                 self.assertEqual(list(tracked_sources()), [Path("src/owned.cpp")])
                 self.test_named_digest_sites_do_not_reintroduce_the_truncated_literal()
                 source.write_bytes(basis)
+                with self.assertRaises(AssertionError):
+                    self.test_named_digest_sites_do_not_reintroduce_the_truncated_literal()
+                moved = source.rename(root / "src/moved.cpp")
+                self.assertEqual(list(tracked_sources()), [])
+                moved.rename(source)
                 with self.assertRaises(AssertionError):
                     self.test_named_digest_sites_do_not_reintroduce_the_truncated_literal()
 

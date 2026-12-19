@@ -609,7 +609,7 @@ TEST(DiagnosticAttribution, MissingProducerMetadataCannotClaimCompleteCoverage) 
     const auto pipeline = Read("src/luminumbra_client/rendering/RenderPipeline.cpp");
     Contains(pipeline, "terrain_resident_lod_unavailable");
     Contains(pipeline, "terrain_identity_draw_limit");
-    Contains(Read("src/luminumbra_client/rendering/FarVolumeGlBackend.cpp"),
+    Contains(Read("src/luminumbra_client/rendering/rhi/gl/FarDraw.cpp"),
              "ladder_backend_identity_unavailable");
     Contains(Read("src/luminumbra_client/rendering/passes/StaticDrawPass.cpp"),
              "authored_static_surface");
@@ -3105,7 +3105,7 @@ TEST(DiagnosticAttribution, LadderConsumesExactPreparedMetadataAtTheBackendDraw)
     Contains(chunks, "diagnostic_draw.prepare(command)");
     EXPECT_LT(chunks.find("if (!uniforms.Prepare(command))"),
               chunks.find("diagnostic_draw.prepare(command)"));
-    const auto targets = Read("src/luminumbra_client/rendering/FarVolumeGlBackend.cpp");
+    const auto targets = Read("src/luminumbra_client/rendering/rhi/gl/FarDraw.cpp");
     const auto prepare = Body(targets, "void FarWorldDiagnosticDraw::prepare(");
     Contains(prepare, "prepared_ = capture_ && capture_->deferred_attached()");
     Contains(prepare, "command_ = command");
@@ -3137,7 +3137,7 @@ TEST(DiagnosticAttribution, LadderConsumesExactPreparedMetadataAtTheBackendDraw)
     Contains(write, "command.diagnostic_water_indices == 0");
     Contains(write, "? DiagnosticProvenance::Sdf");
     Contains(write, ": DiagnosticProvenance::Unknown");
-    const auto draw = Body(Read("src/luminumbra_client/rendering/FarVolumeGlBackend.cpp"),
+    const auto draw = Body(Read("src/luminumbra_client/rendering/rhi/gl/FarDraw.cpp"),
                            "bool FarVolumeGlDriver::DrawIndexed(");
     Contains(draw, "success = FarWorldDiagnosticDraw::Write(index_count)");
     EXPECT_LT(draw.find("GBufferDiagnosticCapture::Current()"),
@@ -3148,7 +3148,7 @@ TEST(DiagnosticAttribution, LadderConsumesExactPreparedMetadataAtTheBackendDraw)
 }
 
 TEST(DiagnosticAttribution, LadderBackendFailuresInvalidateCaptureOnEveryReturn) {
-    const auto draw = Body(Read("src/luminumbra_client/rendering/FarVolumeGlBackend.cpp"),
+    const auto draw = Body(Read("src/luminumbra_client/rendering/rhi/gl/FarDraw.cpp"),
                            "bool FarVolumeGlDriver::DrawIndexed(");
     Contains(draw, "~DiagnosticDrawResult()");
     Contains(draw, "!submitted && capture && capture->deferred_attached()");
@@ -3162,7 +3162,7 @@ TEST(DiagnosticAttribution, LadderBackendFailuresInvalidateCaptureOnEveryReturn)
 }
 
 TEST(DiagnosticAttribution, OwnedLadderDrawPreservesCaptureWithoutQueries) {
-    const auto draw = Body(Read("src/luminumbra_client/rendering/FarVolumeGlBackend.cpp"),
+    const auto draw = Body(Read("src/luminumbra_client/rendering/rhi/gl/FarDraw.cpp"),
                            "bool FarVolumeGlDriver::DrawOwnedTile(");
     Contains(draw, "~DiagnosticDrawResult()");
     Contains(draw, "!submitted && capture && capture->deferred_attached()");
@@ -3207,7 +3207,7 @@ TEST(DiagnosticAttribution, OwnedLadderAdapterValidatesBeforeBypassingLegacyDraw
 }
 
 TEST(DiagnosticAttribution, OwnedLadderSubmissionRestoresIndexedRangesAndVaoOnce) {
-    const auto source = Read("src/luminumbra_client/rendering/FarVolumeGlBackend.cpp");
+    const auto source = Read("src/luminumbra_client/rendering/rhi/gl/FarDraw.cpp");
     const auto bind = Body(source, "bool FarVolumeGlDriver::BindLiveOwnership(");
     Contains(bind, "glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &saved_vao_)");
     Contains(bind, "glGetIntegeri_v(GL_SHADER_STORAGE_BUFFER_BINDING, 5 + i, &binding.buffer)");
@@ -3233,7 +3233,7 @@ TEST(DiagnosticAttribution, OwnedLadderSubmissionRestoresIndexedRangesAndVaoOnce
     Contains(unbind, "drained < kMaxDrainedGlErrors && HasError(); ++drained");
     Contains(unbind, "++drained_errors_");
     Before(unbind, "++drained_errors_", "capture->abort()");
-    const auto header = Read("src/luminumbra_client/rendering/FarVolumeGlBackend.h");
+    const auto header = Read("src/luminumbra_client/rendering/rhi/gl/FarVolumeGlBackend.h");
     Contains(header, "std::uint32_t drained_errors_ = 0;");
     Contains(header, "std::uint32_t TakeDrainedErrorCount() noexcept override;");
     const auto take = Body(source, "std::uint32_t FarVolumeGlDriver::TakeDrainedErrorCount(");
@@ -3324,7 +3324,11 @@ TEST(DiagnosticAttribution, LegacyTerrainAndWaterResolveResidentGenerationsSepar
         EXPECT_EQ(Count(draw, std::string("std::to_string(") + field + ")"), 2u);
     }
     EXPECT_EQ(draw.find("DiagnosticProvenance::Unsupported"), std::string::npos);
-    EXPECT_EQ(Count(draw, "glDrawElements,"), 2u);
+    EXPECT_EQ(Count(draw, "pass.draw("), 2u);
+    const auto adapter = Body(Read("src/luminumbra_client/rendering/rhi/gl/FarDraw.cpp"),
+                              "void FarRegionPass::draw(");
+    Before(adapter, "bind_far_region(", "identity(");
+    Before(adapter, "identity(", "AttributedGl::Submit(glDrawElements,");
 }
 
 TEST(DiagnosticAttribution, LadderMetadataWithoutAttachmentDoesNotSubmitOrConsumeIdentities) {
@@ -4317,7 +4321,7 @@ TEST(DiagnosticAttribution, DetachedForwardFallbackChecksLabelAndIdentityBoundsW
 }
 
 TEST(DiagnosticAttribution, OwnedPooledDrawPreservesCaptureWithoutQueries) {
-    const auto draw = Body(Read("src/luminumbra_client/rendering/FarVolumeGlBackend.cpp"),
+    const auto draw = Body(Read("src/luminumbra_client/rendering/rhi/gl/FarDraw.cpp"),
                            "bool FarVolumeGlDriver::DrawOwnedPooledTile(");
     Contains(draw, "~DiagnosticDrawResult()");
     Contains(draw, "!submitted && capture && capture->deferred_attached()");
@@ -4345,7 +4349,7 @@ TEST(DiagnosticAttribution, OwnedPooledDrawPreservesCaptureWithoutQueries) {
 }
 
 TEST(DiagnosticAttribution, LegacyPooledDrawRestoresStateBeforeCompletingCapture) {
-    const auto draw = Body(Read("src/luminumbra_client/rendering/FarVolumeGlBackend.cpp"),
+    const auto draw = Body(Read("src/luminumbra_client/rendering/rhi/gl/FarDraw.cpp"),
                            "bool FarVolumeGlDriver::DrawPooledTile(");
     Contains(draw, "~DiagnosticDrawResult()");
     Contains(draw, "!submitted && capture && capture->deferred_attached()");
@@ -4377,7 +4381,7 @@ TEST(DiagnosticAttribution, PooledAdapterRoutesBeforeLegacyErrorReads) {
 }
 
 TEST(DiagnosticAttribution, RecordDrawUsesAttributionWithoutQueries) {
-    const auto source = Read("src/luminumbra_client/rendering/FarVolumeGlBackend.cpp");
+    const auto source = Read("src/luminumbra_client/rendering/rhi/gl/FarDraw.cpp");
     const auto draw = Body(source, "bool FarVolumeGlDriver::DrawOwnedPooledTileRecord(");
     Contains(draw, "GBufferDiagnosticCapture::Current()");
     Contains(draw, "!ownership_bound_ || !record_pass_bound_");
@@ -4408,7 +4412,7 @@ TEST(DiagnosticAttribution, RecordDrawUsesAttributionWithoutQueries) {
 }
 
 TEST(DiagnosticAttribution, FarMultiDrawUsesOneAttributedSubmissionAndOneErrorRead) {
-    const auto source = Read("src/luminumbra_client/rendering/FarVolumeGlBackend.cpp");
+    const auto source = Read("src/luminumbra_client/rendering/rhi/gl/FarDraw.cpp");
     const auto draw = Body(source, "bool FarVolumeGlDriver::DrawOwnedFarDrawRecords(");
     Contains(draw, "!ownership_bound_ || !record_pass_bound_");
     Contains(draw, "draw_since_error_read_");
