@@ -4155,8 +4155,22 @@ int main(int argc, char* argv[]) {
     };
     AuthoringTools authoring(root_dir, g_systemConfig);
     AuthoringPreview authoringPreview;
-    // Kit parts have no game item join yet, so the browser previews without placement.
-    KitBrowserPanel kitBrowser(root_dir, {});
+    // Place spawns the game item whose render reference names the pinned part, through the
+    // ground object path, with the same rules as any other ground spawn.
+    const auto placeKitItem = luminumbra::game::PlaceKitItems(
+        [&] { return luminumbra::game::KitItemJoin::Load(root_dir); },
+        [&](const luminumbra::game::ItemDefinition& item, const glm::dvec3& at) {
+            return gameSession && gameSession->SpawnGroundObject(item.type,
+                                                                 Luminumbra::Vec3(glm::vec3(at)),
+                                                                 item.despawn_after,
+                                                                 item.payload) != 0;
+        },
+        [](const std::string& reason) {
+            LUMINUMBRA_CORE_WARN("Kit browser placement refused: {}", reason);
+        });
+    KitBrowserPanel kitBrowser(root_dir, [placeKitItem](const KitPlacement& request) {
+        return placeKitItem({request.bundle, request.part, request.pin, request.position});
+    });
     widgetServices["assets.kits"] = kitBrowser.Widget(worldAvailable);
     widgetServices["assets.models"] = {{}, [&](Developer::DeveloperFrameAdapter&) {
                                            authoring.Models();

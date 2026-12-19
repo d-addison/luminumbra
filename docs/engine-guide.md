@@ -1027,9 +1027,10 @@ target_link_libraries(host PRIVATE Luminumbra::Runtime Luminumbra::SimulationClo
 | --- | --- |
 | `Luminumbra::ABI` | C plugin procedure tables and the inline C++ body feature helper |
 | `Luminumbra::ModuleContracts` | C++20 declarations under `luminumbra/modules/` |
-| `Luminumbra::Runtime` | `ModuleRegistry`, `PhaseScheduler` and their execution traces |
-| `Luminumbra::SimulationClock` | Fixed ticks via `luminumbra/core/SimulationClock.h` |
+| `Luminumbra::Runtime` | `ModuleRegistry`, `LifecycleGraph`, `PhaseScheduler` and execution traces |
+| `Luminumbra::SimulationClock` | Fixed ticks and the ordered queue in `luminumbra/core/OrderedEventBus.h` |
 | `Luminumbra::Commands` | Local command dispatch via `luminumbra/core/CommandRegistry.h` |
+| `Luminumbra::Fields` | Optional integer grids in `luminumbra/core/FieldService.h` |
 
 For just the two header targets, pass `-DLUMINUMBRA_SDK_RUNTIME=OFF` at
 standalone configure time. Use the C ABI for native plugins across toolchains.
@@ -1041,6 +1042,42 @@ builds a minimal producer, relocates its installation, deletes the producer
 and builds both consumers. It runs each executable twice from an empty directory
 after removing the installation. The graphical check uses `xvfb-run` for
 window creation and pixel readback.
+
+### Register simulation services {#sdk-simulation-services}
+
+The headless example in `test/sdk/runtime_hosts/headless.cpp` binds a machine
+battery and service interval to fields of its own record. Include
+`luminumbra/core/Behavior.h` for these header-only operations. A `Resource`
+clamps each adjustment. A `Lifetime` advances to the first terminal tick and
+leaves the transition to the host. Register scored actions with a fresh
+`UtilityChoice` each evaluation. The highest finite score wins, with the
+lowest nonnegative ID breaking ties. The default budget is 256 actions.
+These bindings allocate no storage for instances. The host owns the records,
+their serialization and the policies for scoring and transitions.
+
+Use `OrderedEventBus::schedule_at` with an absolute tick or `schedule_after`
+with a clock and a delay. During catch-up pass the executing tick instead
+of the clock, which already points to the end of the frame. Drain once per
+executed tick. Events run by tick, signed lane and then sequence. The returned
+sequence can be cancelled until the due batch starts. A handler's publications
+enter the next batch. A `subscribe_when` predicate runs at delivery and can
+skip that handler. The default queue admits 16,384 records and 8 MiB of text.
+
+At a completed tick boundary, save the clock alongside the queued records
+and next sequence returned by `snapshot()`. Restore the queue with `restore()`
+and bind the same handlers in the same order. Cancellation leaves a gap
+in the sequence. The game's
+regional session already stores the queue and cursor in `SPN1`. Hosts without
+that persistence adapter must store the snapshot themselves.
+
+Link `Luminumbra::Fields` only for hosts using grids. Register up to 16 numeric
+channel IDs. An empty service allocates no cell buffers and steps zero cells.
+Each grid holds up to 1,048,576 row-major 16-bit cells. Signed adjustments
+saturate. Each step processes IDs in ascending order, applies integer decay
+and performs up to 16 four-neighbour diffusion sweeps with sealed edges.
+Diffusion uses one 32-bit scratch value per cell. Save the cells and host
+configuration, excluding scratch. The game's sparse field projects each
+active window into the same `FieldChannel` kernel.
 
 ## Embed the common engine
 

@@ -35,6 +35,7 @@
 // creature-repro+16, fire+17, soil+18, pollination+19, disease+20 taken;
 // LIFESPAN CLAIMS +22 (reserved; unused — death is a deterministic threshold).
 
+#include "../core/Behavior.h"
 #include "CreatureTickAdmission.h"
 
 #include <algorithm>
@@ -232,34 +233,14 @@ inline LifespanStats RunLifespanOnTick(entt::registry& reg,
             steps = elapsed_ticks(e);
             if (steps == 0)
                 continue;
-            // Closed-form integer path: stop at the FIRST fatal step, including
-            // already-overdue mortals and starvation (both still age once).
-            const auto* creature = reg.try_get<Comp::CreatureComponent>(e);
-            if (mortal.age_ticks >= mortal.lifespan_ticks ||
-                (creature && creature->hunger >= kStarvationHunger)) {
-                steps = 1;
-            } else {
-                steps = std::min(steps, mortal.lifespan_ticks - mortal.age_ticks);
-            }
         }
-        ++stats.aged; // entities advanced, regardless of elapsed step count
-
-        // Saturating addition, checked before adding (including UINT32_MAX).
-        mortal.age_ticks += std::min(steps, 0xFFFFFFFFu - mortal.age_ticks);
-
-        // Old-age death: reaching lifespan is fatal.
-        bool dies = mortal.age_ticks >= mortal.lifespan_ticks;
-
-        // Starvation death: only if this entity is also a creature (the brain's
-        // hunger model lives there). Reading hunger >= 1.0 as "maxed out".
-        if (!dies) {
-            if (auto* cr = reg.try_get<Comp::CreatureComponent>(e)) {
-                if (cr->hunger >= kStarvationHunger) {
-                    dies = true;
-                }
-            }
-        }
-
+        ++stats.aged;
+        constexpr core::Lifetime lifetime(&Comp::MortalComponent::age_ticks,
+                                          &Comp::MortalComponent::lifespan_ticks);
+        // Starvation is game policy. It terminates on the first elapsed tick.
+        const auto* creature = reg.try_get<Comp::CreatureComponent>(e);
+        const bool starving = creature && creature->hunger >= kStarvationHunger;
+        const bool dies = lifetime.advance(mortal, starving ? 1u : steps) || starving;
         if (dies) {
             mortal.dead = 1;
             // Reuse the existing carcass seam so the brain / markers treat the

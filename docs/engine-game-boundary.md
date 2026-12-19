@@ -63,7 +63,10 @@ dependencies added after the SDK directory finishes configuring.
 
 `InstalledSdkRuntime` builds the package from an isolated set of inputs and
 checks lifecycle order, four scheduled ticks, command dispatch, X11 drawing
-and teardown using the relocated exports. Existing mixed client, server and
+and teardown using the relocated exports. Its headless host also exercises
+the [simulation services](@ref sdk-simulation-services) with a battery,
+a maintenance interval, scored actions, cancellable events and a heat grid.
+The graphical host omits the field library. Existing mixed client, server and
 common targets still use the include baseline until game extraction finishes.
 The installed checks cover only the services listed in the SDK.
 
