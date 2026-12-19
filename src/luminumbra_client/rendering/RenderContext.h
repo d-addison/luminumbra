@@ -225,7 +225,7 @@ struct RenderContext {
         nullptr; // <- &m_last_render_pass_stats.skybox_draws (size_t)
 
     // Group N —  rendering: exposure seam slot. Sentinel 0 = "unset" → the
-    // lighting pass falls back to its static LUMIN_GRADE exposure (byte-identical today).
+    // post pass falls back to its static LUMIN_GRADE exposure.
     //  populates this with the deterministic time-of-day exposure curve;  with the
     //  metered value; photo-mode manual EV overrides. Render-only — it feeds
     // only u_exposure, never world_hash.

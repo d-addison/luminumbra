@@ -15,6 +15,9 @@ struct GraphicsRuntimeConfig {
     float far_outer_clip_m = 3050.0f;
     int shadow_resolution = 2048;
     int volumetric_quality = 1;
+    int bloom_quality = 0;
+    float specular_aa_variance = 0.15f;
+    float specular_aa_threshold = 0.2f;
     bool grass_enabled = true;
     luminumbra::core::UiBlurQuality ui_blur = luminumbra::core::UiBlurQuality::Full;
 };
@@ -26,6 +29,9 @@ inline bool operator==(const GraphicsRuntimeConfig& lhs, const GraphicsRuntimeCo
            lhs.far_outer_clip_m == rhs.far_outer_clip_m &&
            lhs.shadow_resolution == rhs.shadow_resolution &&
            lhs.volumetric_quality == rhs.volumetric_quality &&
+           lhs.bloom_quality == rhs.bloom_quality &&
+           lhs.specular_aa_variance == rhs.specular_aa_variance &&
+           lhs.specular_aa_threshold == rhs.specular_aa_threshold &&
            lhs.grass_enabled == rhs.grass_enabled && lhs.ui_blur == rhs.ui_blur;
 }
 
@@ -40,6 +46,9 @@ GraphicsRuntimeValues(const luminumbra::core::ResolvedGraphics& resolved) {
             .far_outer_clip_m = static_cast<float>(v.far_outer_clip_m),
             .shadow_resolution = v.shadow_resolution,
             .volumetric_quality = v.volumetric_quality,
+            .bloom_quality = v.bloom_quality,
+            .specular_aa_variance = static_cast<float>(v.specular_aa_variance),
+            .specular_aa_threshold = static_cast<float>(v.specular_aa_threshold),
             .grass_enabled = v.grass_enabled,
             .ui_blur = v.ui_blur};
 }

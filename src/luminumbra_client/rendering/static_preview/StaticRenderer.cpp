@@ -5,6 +5,7 @@
 #include "../passes/DebugViewPass.h"
 #include "../passes/LightingPass.h"
 #include "../passes/PassGlHelpers.h"
+#include "../passes/PostPass.h"
 #include "../passes/StaticDrawPass.h"
 #include "../rhi/ReadPixels.h"
 #include "../rhi/gl/Resources.h"
@@ -91,6 +92,8 @@ struct StaticRenderer::Impl {
     RenderResourceRegistry resources;
     GBuffer gbuffer;
     std::unique_ptr<LightingPass> lighting;
+    PostPass post;
+    Rhi::TargetHandle display;
     std::unique_ptr<StaticDrawPass> geometry;
     GLuint quad = 0, quad_buffer = 0;
     std::uint32_t width = 0, height = 0;
@@ -151,6 +154,7 @@ struct StaticRenderer::Impl {
             lighting = std::make_unique<LightingPass>();
             lighting->init_shader(Utf8Path(root));
             lighting->init_environment_brdf(resources);
+            post.init(Utf8Path(root), resources);
             if (!lighting->shader() || !lighting->shader()->IsValid())
                 throw std::runtime_error("Production lighting shader failed to compile/link");
             geometry = std::make_unique<StaticDrawPass>(Utf8Path(root));
@@ -165,6 +169,7 @@ struct StaticRenderer::Impl {
         if (window) {
             glfwMakeContextCurrent(window);
             geometry.reset();
+            post.destroy(resources);
             lighting.reset();
             resources.destroy_all_owned();
             if (quad)
@@ -187,10 +192,19 @@ struct StaticRenderer::Impl {
         if (w == width && h == height)
             return;
         DestroyGBufferTargets(gbuffer, resources);
+        resources.destroy_owned("studio.display");
         lighting->destroy_lighting_fbo(resources);
         CreateGBufferTargets(gbuffer, resources, w, h, true);
         lighting->init_lighting_fbo(resources, w, h);
-        if (!gbuffer.fbo_id || !lighting->lighting_fbo().fbo_id)
+        Rhi::create_color(resources,
+                          "studio.display",
+                          {w, h},
+                          Rhi::ColorFormat::RGBA16,
+                          Rhi::Sampling::LinearClamp,
+                          "studio.display");
+        display = Rhi::create_color_target(
+            resources, "studio.display", "studio.display", "studio.display");
+        if (!gbuffer.fbo_id || !lighting->lighting_fbo().fbo_id || !display)
             throw std::runtime_error("Static preview framebuffer allocation failed");
         width = w;
         height = h;
@@ -307,6 +321,11 @@ StaticFrame StaticRenderer::Render(const RenderView& view,
     } else {
         impl.lighting->execute(context);
     }
+    context.offscreen_active = true;
+    context.offscreen_w = impl.width;
+    context.offscreen_h = impl.height;
+    if (!impl.post.execute(context, impl.display, false))
+        throw std::runtime_error("Static preview presentation failed");
     StaticFrame frame;
     frame.sequence = impl.sequence + 1;
     frame.scene_revision = scene->revision;
@@ -317,7 +336,7 @@ StaticFrame StaticRenderer::Render(const RenderView& view,
     frame.rgba8.resize(pixels * 4);
     frame.depth32f.resize(pixels);
     frame.coverage8.resize(pixels);
-    glBindFramebuffer(GL_READ_FRAMEBUFFER, impl.lighting->lighting_fbo().fbo_id);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, Rhi::Gl::Resources::name(impl.resources, impl.display));
     glReadBuffer(GL_COLOR_ATTACHMENT0);
     glReadPixels(0, 0, gl_width, gl_height, GL_RGBA, GL_UNSIGNED_BYTE, frame.rgba8.data());
     if (inspection) {

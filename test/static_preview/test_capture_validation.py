@@ -49,7 +49,8 @@ class CaptureValidationTest(unittest.TestCase):
         self.expect={'source_commit':'2'*40,'source_dirty':False,'source_input_sha256':'3'*64,
             'executable_sha256':'4'*64,'module_sha256':'5'*64,'pid':1234,'exit_code':0,'timed_out':False,'cancelled':False,
             'project_roots':{'fixture':str(self.project)},'required_renderer':'synthetic',
-            'resources':{name:'6'*64 for name in ['static_asset.vert','static_asset.frag','lighting_pass.vert','lighting_pass.frag','surface_weather.glsl', 'config_constants.gen.glsl']}}
+            'resources':{name:'6'*64 for name in ['static_asset.vert','static_asset.frag','lighting_pass.vert','lighting_pass.frag','surface_weather.glsl','config_constants.gen.glsl',
+        'far_world_position.glsl', 'gbuffer_finish.glsl', 'specular_aa.glsl', 'ssao.vert', 'post.frag']}}
         self.capture={k:self.expect[k] for k in ['source_commit','source_dirty','source_input_sha256','executable_sha256','module_sha256','pid','resources']}
         self.capture.update(schema='luminumbra.static_preview.capture.v1',status='complete',shutdown_complete=True,visual_approved=False,
             watchdog_seconds=60,profile='static-perspective-opaque-mask-v1',generations={'fixture':{'generation_id':self.generation,'manifest_sha256':self.manifest}},frames=[])

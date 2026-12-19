@@ -1252,11 +1252,6 @@ RenderContext RenderPipeline::make_foliage_context(const Camera& camera) {
     ctx.moon_light_dir = m_moonLightDir;
     ctx.moon_radiance = MoonKeyRadiance(m_moonRadiance, m_moonUpFactor);
     ctx.moon_illumination = m_moonIllumination;
-    const float automatic =
-        (m_auto_exposure_metered && m_metered_valid) ? m_metered_exposure : m_scene_exposure;
-    ctx.exposure = SelectRenderExposure(
-        m_exposureOverride,
-        MoonScaledAutoExposure(automatic, -m_sun.direction.y, m_moonIllumination, m_moonUpFactor));
     ctx.cloud_state = m_cloud_state;
     ctx.lit_scene = adopt_fbo(GlResources::target_name(m_render_registry, "lighting_fbo"));
     return ctx;
@@ -4603,8 +4598,7 @@ void RenderPipeline::execute_stage_lightning_overlay(const Camera& camera) {
 
 void RenderPipeline::execute_stage_final_blit(const Camera& camera) {
     const float deltaTime = m_frame_prepared.delta_time;
-    // Final stage: PostPass owns the resolve/upscale. With the look LUT disabled
-    // (default) it runs the original FinalBlitPass, byte-identical to the prior blit.
+    // The resolved HDR image and history stay linear until this presentation draw.
     record_frame_stage("final_blit");
     begin_gpu_pass_timer(GpuTimerPass::FinalBlit);
     {
@@ -4626,7 +4620,8 @@ void RenderPipeline::execute_stage_final_blit(const Camera& camera) {
         ctx.screen_quad_vao = m_screen_quad_vao;
         const auto destination =
             GlResources::import_target(m_render_registry, "presentation", ctx.dest_fbo().id);
-        m_post_pass->execute(ctx, destination, m_post_lut_enabled);
+        ctx.exposure = m_frame_lighting_ctx.exposure;
+        m_post_pass->execute(ctx, destination, m_post_lut_enabled, m_bloom_quality);
     }
     m_last_render_pass_stats.final_blits++;
     end_gpu_pass_timer(GpuTimerPass::FinalBlit);
@@ -4927,6 +4922,9 @@ bool RenderPipeline::apply_graphics(const luminumbra::core::ResolvedGraphics& re
     m_foliage_pass->set_fade_distances(config.grass_fade_start_m, config.grass_fade_end_m);
     m_farlod->set_horizon(config.far_radius_m, config.far_outer_clip_m);
     set_volumetric_quality(config.volumetric_quality);
+    m_bloom_quality = config.bloom_quality;
+    m_gbuffer_pass->set_specular_antialiasing(
+        {.variance = config.specular_aa_variance, .threshold = config.specular_aa_threshold});
     m_ui_blur = config.ui_blur;
     if (m_near_terrain_refinement.set_enabled(resolved.values.terrain_near_refinement)) {
         m_taau_pass->invalidate_history();
@@ -4948,6 +4946,9 @@ GraphicsRuntimeConfig RenderPipeline::graphics_runtime_config() const {
             .far_outer_clip_m = m_farlod->outer_clip_m(),
             .shadow_resolution = static_cast<int>(m_shadow_pass->shadow_map().resolution),
             .volumetric_quality = m_volumetric_quality,
+            .bloom_quality = m_bloom_quality,
+            .specular_aa_variance = m_gbuffer_pass->specular_antialiasing().variance,
+            .specular_aa_threshold = m_gbuffer_pass->specular_antialiasing().threshold,
             .grass_enabled = m_foliage_pass->enabled(),
             .ui_blur = m_ui_blur};
 }

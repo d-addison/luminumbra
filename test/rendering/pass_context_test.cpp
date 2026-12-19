@@ -2846,6 +2846,140 @@ TEST(PassContext, AuthoredStaticDrawsRespectTerrainIsolation) {
     EXPECT_EQ(glGetError(), GL_NO_ERROR);
 }
 
+TEST(PassContext, SpecularAntialiasingSettingsReachAuthoredRoughness) {
+    HiddenGlContext gl;
+    ASSERT_TRUE(gl.ready()) << gl.error();
+    using namespace Luminumbra::Rendering;
+    using namespace luminumbra::core;
+    namespace SH = Luminumbra::Client::ScenarioHarness;
+
+    // The graphics settings are bounded overrides that reach the G-buffer pass
+    // through the pipeline's runtime configuration.
+    GraphicsSettings settings;
+    ASSERT_TRUE(SelectGraphicsPreset(settings, GraphicsPreset::High));
+    ResolvedGraphics resolved;
+    std::string error;
+    ASSERT_TRUE(ResolveGraphics(settings, {}, resolved, error)) << error;
+    EXPECT_EQ(resolved.values.specular_aa_variance, 0.15);
+    EXPECT_EQ(resolved.values.specular_aa_threshold, 0.2);
+    EXPECT_FALSE(resolved.custom);
+    for (const char* key : {"specular_aa_variance", "specular_aa_threshold"})
+        for (double invalid : {-0.01, 1.01})
+            EXPECT_FALSE(ResolveGraphics(settings, {{key, invalid}}, resolved, error)) << key;
+    settings.overrides = {{"specular_aa_variance", 1.0}, {"specular_aa_threshold", 0.0005}};
+    ASSERT_TRUE(ResolveGraphics(settings, {}, resolved, error)) << error;
+    EXPECT_TRUE(resolved.custom);
+    RenderPipeline pipeline;
+    ASSERT_TRUE(pipeline.apply_graphics(resolved));
+    const auto runtime = pipeline.graphics_runtime_config();
+    EXPECT_EQ(runtime, GraphicsRuntimeValues(resolved));
+    EXPECT_EQ(runtime.specular_aa_variance, 1.0f);
+    EXPECT_EQ(runtime.specular_aa_threshold, 0.0005f);
+
+    constexpr unsigned extent = 64;
+    RenderResourceRegistry resources;
+    GBufferPass pass;
+    struct Cleanup {
+        GBufferPass& pass;
+        RenderResourceRegistry& resources;
+        ~Cleanup() {
+            pass.reset_shaders();
+            pass.destroy_instanced_static_mesh();
+            pass.destroy_gbuffer(resources);
+        }
+    } cleanup{pass, resources};
+    pass.init_geometry_shader(LUMINUMBRA_SOURCE_ROOT);
+    pass.init_instanced_static_mesh(LUMINUMBRA_SOURCE_ROOT);
+    pass.init_gbuffer(resources, extent, extent);
+    ASSERT_NE(pass.gbuffer().fbo_id, 0u);
+
+    Camera camera({0, 0, 0}, {0, 1, 0}, -90, 0);
+    RenderViewDescription description;
+    description.width = description.height = extent;
+    description.revision = 1;
+    description.near_plane = camera.GetNearPlane();
+    description.far_plane = camera.GetFarPlane();
+    const auto view_matrix = camera.GetViewMatrix();
+    const auto projection = camera.GetProjectionMatrix(extent, extent);
+    std::copy_n(glm::value_ptr(view_matrix), 16, description.view.begin());
+    std::copy_n(glm::value_ptr(projection), 16, description.projection.begin());
+    const auto view = RenderView::Validate(description);
+    glm::vec4 planes[6];
+    for (size_t i = 0; i < 6; ++i)
+        planes[i] = glm::make_vec4(view.frustum_planes()[i].data());
+
+    // Vertex normals fan out across the quad, so the screen-space kernel sees
+    // a curved surface. The unit normal texel adds no Toksvig shortening.
+    const float bent = 0.894f, up = 0.447f;
+    auto mesh = std::make_shared<StaticMesh>();
+    mesh->identity = "specular-aa-quad";
+    mesh->vertices = {{{-1, -1, -3}, {-bent, 0, up}, {0, 0}},
+                      {{1, -1, -3}, {bent, 0, up}, {1, 0}},
+                      {{1, 1, -3}, {bent, 0, up}, {1, 1}},
+                      {{-1, 1, -3}, {-bent, 0, up}, {0, 1}}};
+    mesh->indices = {0, 1, 2, 0, 2, 3};
+    auto normal_map = std::make_shared<StaticTexture>();
+    normal_map->identity = "specular-aa-flat-normal";
+    normal_map->mips.push_back({1, 1, {128, 128, 255, 255}});
+    auto material = std::make_shared<StaticMaterial>();
+    material->identity = "specular-aa-material";
+    material->metallic = 0;
+    material->roughness = 0.2;
+    material->textures[static_cast<std::size_t>(StaticTextureRole::Normal)].texture = normal_map;
+    auto snapshot = std::make_shared<StaticDrawSnapshot>();
+    snapshot->revision = 1;
+    StaticDraw draw;
+    draw.key = {"placed", "quad", 0};
+    draw.mesh = mesh;
+    draw.material = material;
+    draw.normal = {1, 0, 0, 0, 1, 0, 0, 0, 1};
+    snapshot->draws.push_back(std::move(draw));
+
+    entt::registry entities;
+    SH::IsolationConfig isolation;
+    isolation.layer_mask = SH::IsolationLayer::Terrain;
+    RenderContext context;
+    context.camera = &camera;
+    context.registry = &resources;
+    context.screen_width = context.screen_height = extent;
+    context.frustum_planes = planes;
+    context.isolation = &isolation;
+    GBufferPassInput input;
+    input.root_path = LUMINUMBRA_SOURCE_ROOT;
+    input.authored_view = &view;
+    input.authored_draws = snapshot;
+    input.submit_terrain_chunks = [](const glm::vec4(&)[6]) {
+        return TerrainSubmitStats{};
+    };
+    glViewport(0, 0, extent, extent);
+    glDisable(GL_BLEND);
+    glDisable(GL_SCISSOR_TEST);
+    glClearColor(0, 0, 0, 0);
+    // Stored roughness at the centre of the quad for one pair of settings.
+    const auto roughness = [&](SpecularAntialiasing settings) {
+        pass.set_specular_antialiasing(settings);
+        pass.execute(context, entities, input);
+        std::array<float, 4> texel{};
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, pass.gbuffer().fbo_id);
+        glReadBuffer(GL_COLOR_ATTACHMENT2);
+        glReadPixels(extent / 2, extent / 2, 1, 1, GL_RGBA, GL_FLOAT, texel.data());
+        EXPECT_EQ(glGetError(), GL_NO_ERROR);
+        return texel[3];
+    };
+    const float factor = 0.2f, alpha_squared = factor * factor * factor * factor;
+    const float defaults = roughness({});
+    // A zero variance leaves the authored roughness untouched.
+    EXPECT_NEAR(roughness({.variance = 0.0f, .threshold = 0.2f}), factor, 0.004f);
+    EXPECT_GT(defaults, factor + 0.02f);
+    EXPECT_GT(roughness({.variance = 1.0f, .threshold = 1.0f}), defaults + 0.02f);
+    // The configured cap binds: the curvature's variance exceeds it.
+    const float capped = roughness(
+        {.variance = runtime.specular_aa_variance, .threshold = runtime.specular_aa_threshold});
+    EXPECT_NEAR(capped, std::pow(alpha_squared + 0.0005f, 0.25f), 0.004f);
+    EXPECT_LT(capped, defaults - 0.01f);
+    EXPECT_EQ(roughness({}), defaults);
+}
+
 TEST(PassContext, FoliageCappedCompactionAndIndependentRebuildAreByteStable) {
     HiddenGlContext gl;
     if (!gl.ready())

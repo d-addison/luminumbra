@@ -190,6 +190,27 @@ TEST(GraphicsPresets, CompleteUltraSnapshotPreservesShippingPresentation) {
     EXPECT_EQ(v.cave_ao_steps, cave.steps);
 }
 
+int ExpectedBloom(GraphicsPreset preset) {
+    return preset == GraphicsPreset::Low ? 0 : preset == GraphicsPreset::Medium ? 1 : 2;
+}
+
+TEST(GraphicsPresets, BloomOverrideIsBoundedAndCanDisableAnEnabledTier) {
+    GraphicsSettings settings;
+    ASSERT_TRUE(SelectGraphicsPreset(settings, GraphicsPreset::Ultra));
+    ResolvedGraphics resolved;
+    std::string error;
+    ASSERT_TRUE(ResolveGraphics(settings, {}, resolved, error));
+    EXPECT_EQ(resolved.values.bloom_quality, 2);
+    settings.overrides["bloom_quality"] = 0.0;
+    ASSERT_TRUE(ResolveGraphics(settings, {}, resolved, error));
+    EXPECT_EQ(resolved.values.bloom_quality, 0);
+    EXPECT_TRUE(resolved.custom);
+    for (double invalid : {-1.0, .5, 3.0}) {
+        EXPECT_FALSE(ResolveGraphics(settings, {{"bloom_quality", invalid}}, resolved, error));
+        EXPECT_EQ(resolved.values.bloom_quality, 0);
+    }
+}
+
 TEST(GraphicsPresets, RevisionOneAndNewSelectionsResolveTheApprovedTable) {
     struct Row {
         double scale;
@@ -231,11 +252,13 @@ TEST(GraphicsPresets, RevisionOneAndNewSelectionsResolveTheApprovedTable) {
         ASSERT_TRUE(SelectGraphicsPreset(settings, row.preset));
         ASSERT_TRUE(ResolveGraphics(settings, {}, resolved, error)) << error;
         EXPECT_EQ(settings.preset_revision, kGraphicsPresetRevision);
+        expected.bloom_quality = ExpectedBloom(row.preset);
         expected.terrain_near_refinement =
             row.preset == GraphicsPreset::High || row.preset == GraphicsPreset::Ultra;
         EXPECT_EQ(resolved.values, expected);
         EXPECT_FALSE(resolved.custom);
         settings.preset_revision = 3;
+        expected.bloom_quality = 0;
         expected.terrain_near_refinement = false;
         ASSERT_TRUE(ResolveGraphics(settings, {}, resolved, error)) << error;
         EXPECT_EQ(resolved.values, expected);
@@ -268,6 +291,7 @@ TEST(GraphicsPresets, NewSelectionsApplyApprovedVisualsAndPreserveIndependentFra
                 revision_one.preset_revision = 1;
                 ResolvedGraphics expected;
                 ASSERT_TRUE(ResolveGraphics(revision_one, {}, expected, error));
+                expected.values.bloom_quality = ExpectedBloom(preset);
                 expected.values.terrain_near_refinement =
                     preset == GraphicsPreset::High || preset == GraphicsPreset::Ultra;
                 EXPECT_EQ(resolved.values, expected.values);
@@ -288,7 +312,7 @@ TEST(GraphicsPresets, NewSelectionsApplyApprovedVisualsAndPreserveIndependentFra
 
 TEST(GraphicsPresets, SavedRevisionsRetainValuesAndBytesUntilExplicitReselection) {
     const ScopedTempFile file("graphics_", ".json");
-    for (const auto revision : {1u, 2u, 3u}) {
+    for (const auto revision : {1u, 2u, 3u, 4u}) {
         for (const auto preset : {GraphicsPreset::Low,
                                   GraphicsPreset::Medium,
                                   GraphicsPreset::High,
@@ -334,6 +358,7 @@ TEST(GraphicsPresets, SavedRevisionsRetainValuesAndBytesUntilExplicitReselection
             revision_one.preset_revision = 1;
             ResolvedGraphics expected;
             ASSERT_TRUE(ResolveGraphics(revision_one, {}, expected, error));
+            expected.values.bloom_quality = ExpectedBloom(preset);
             expected.values.terrain_near_refinement =
                 preset == GraphicsPreset::High || preset == GraphicsPreset::Ultra;
             ResolvedGraphics selected;
@@ -354,6 +379,7 @@ TEST(GraphicsPresets, SavedRevisionsRetainValuesAndBytesUntilExplicitReselection
     std::string error;
     ASSERT_TRUE(ResolveGraphics(config.user().graphics, {}, resolved, error));
     GraphicsValues refined;
+    refined.bloom_quality = ExpectedBloom(GraphicsPreset::Ultra);
     refined.terrain_near_refinement = true;
     EXPECT_EQ(resolved.values, refined);
     EXPECT_EQ(resolved.preset_revision, kGraphicsPresetRevision);
@@ -611,7 +637,7 @@ TEST(GraphicsPresets, SystemsOverridesPreserveRecoveryAndRefuseSavingOriginal) {
     const std::string documents[]{
         "{broken",
         R"({"settings_schema_version":2,"user":{}})",
-        R"({"settings_schema_version":1,"user":{"graphics":{"base_preset":"ultra","preset_revision":5,"overrides":{}}}})",
+        R"({"settings_schema_version":1,"user":{"graphics":{"base_preset":"ultra","preset_revision":6,"overrides":{}}}})",
     };
     for (const bool reload_existing : {false, true}) {
         SCOPED_TRACE(reload_existing);
@@ -816,7 +842,7 @@ TEST(GraphicsPresets, InvalidVersionedGraphicsPreserveWholeOverlayTransaction) {
         invalid["user"]["graphics"]["base_preset"] = value;
         assert_recovery(invalid);
     }
-    for (const auto& value : nlohmann::json::parse(R"([null,0,5,1.0,4294967297,-1])")) {
+    for (const auto& value : nlohmann::json::parse(R"([null,0,6,1.0,4294967297,-1])")) {
         auto invalid = document;
         invalid["user"]["graphics"]["preset_revision"] = value;
         assert_recovery(invalid);

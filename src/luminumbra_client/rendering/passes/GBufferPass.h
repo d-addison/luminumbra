@@ -4,6 +4,7 @@
 #include "../UploadBudget.h"
 #include "../rhi/GBufferDraw.h"
 #include "FarWorldPassUniforms.h"
+#include "StaticDrawPass.h" // SpecularAntialiasing settings (value member)
 
 #include "../GBuffer.h"       // GBuffer attachments (value member)
 #include "../RenderContext.h" // per-frame pass contract (RenderContext)
@@ -209,6 +210,15 @@ public:
     // Read-only diagnostic; the pointer remains valid until the next cache rebuild.
     const glm::mat4* cached_static_prop_model(entt::entity entity) const;
 
+    // Graphics settings for every G-buffer program that filters roughness,
+    // including the authored static pass.
+    void set_specular_antialiasing(const SpecularAntialiasing& settings) {
+        m_specular_aa = settings;
+    }
+    [[nodiscard]] const SpecularAntialiasing& specular_antialiasing() const {
+        return m_specular_aa;
+    }
+
 private:
     struct MeshPreparation;
     std::unique_ptr<MeshPreparation> m_mesh_preparation;
@@ -244,6 +254,7 @@ private:
         m_skinned_ladder_uniforms;
     GBuffer m_gbuffer;
     std::unique_ptr<StaticDrawPass> m_authored_pass;
+    SpecularAntialiasing m_specular_aa{};
     std::unique_ptr<Shader> m_geometry_shader;
     std::unique_ptr<Shader> m_geometry_ladder_shader;
     std::unique_ptr<Shader> m_instanced_static_mesh_shader;

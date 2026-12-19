@@ -214,6 +214,50 @@ class SkyWarmGradeTests(unittest.TestCase):
                         main.index('skyColor = mix(skyColor, vec3(1.0), clamp(discCore, 0.0, 1.0));'))
         self.assertIn('float discCore = smoothstep(0.99975, 0.99997, sunDot) '
                       '* highSun * dayFactor * smoothstep(0.05, 0.20, viewDir.y);', main)
+        # post.frag owns the single display transform, so the dome writes the
+        # radiance it maps back to the authored colour, net of surface exposure.
+        self.assertIn('FragColor = vec4(radianceForDisplay(skyColor) '
+                      '/ max(u_displayExposure, 1e-4), 1.0);', main)
+        self.assertLess(main.index('skyColor = mix(skyColor, vec3(1.0), clamp(discCore, 0.0, 1.0));'),
+                        main.index('radianceForDisplay(skyColor)'))
+        self.assertIn('vec3 radianceForDisplay(vec3 display) { '
+                      'vec3 y = pow(clamp(display, 0.0, 1.0), vec3(2.2)); '
+                      'vec3 a = 2.43 * y - 2.51; vec3 b = 0.59 * y - 0.03; vec3 c = 0.14 * y; '
+                      'vec3 root = sqrt(max(b * b - 4.0 * a * c, 0.0)); '
+                      'return mix((-b - root) / (2.0 * a), 2.0 * c / max(root - b, 1e-12), '
+                      'lessThan(b, vec3(0.0))); }', source)
+        # The reduced dome keeps display colour through the bilinear upsample;
+        # the composite applies the same inverse on sky depth only.
+        self.assertIn('if (u_displayEncoded != 0) { FragColor = vec4(skyColor, 1.0); return; }',
+                      main)
+        self.assertLess(main.index('u_displayEncoded'), main.index('radianceForDisplay(skyColor)'))
+        composite = ' '.join((ROOT / 'res/shaders/cloud_composite.frag').read_text(
+            encoding='utf-8').split())
+        helper = source[source.index('vec3 radianceForDisplay(vec3 display) {'):]
+        helper = helper[:helper.index(' }') + 2]
+        self.assertIn(helper, composite)
+        self.assertIn('vec3 display = texture(u_cloudColor, TexCoords).rgb; '
+                      'FragColor = vec4(radianceForDisplay(display) '
+                      '/ max(u_displayExposure, 1e-4), 1.0);', composite)
+        sky_pass = (ROOT / 'src/luminumbra_client/rendering/passes/SkyboxPass.cpp').read_text(
+            encoding='utf-8')
+        self.assertIn('setInt("u_displayEncoded", caller.reduced ? 1 : 0);', sky_pass)
+        self.assertIn('{{"u_displayExposure", PostPass::presented_exposure(ctx)}}', sky_pass)
+
+    def test_display_encoding_round_trips_through_post(self):
+        # Mirror radianceForDisplay, then present through post.frag's neutral
+        # transform: every authored 8-bit level, display white included, returns.
+        post = (ROOT / 'res/shaders/post.frag').read_text(encoding='utf-8')
+        self.assertIn('color * (2.51 * color + 0.03) / (color * (2.43 * color + 0.59) + 0.14)',
+                      ' '.join(post.split()))
+        for level in range(256):
+            y = (level / 255) ** 2.2
+            a, b, c = 2.43 * y - 2.51, .59 * y - .03, .14 * y
+            root = max(b * b - 4 * a * c, 0) ** .5
+            radiance = 2 * c / max(root - b, 1e-12) if b < 0 else (-b - root) / (2 * a)
+            self.assertTrue(0 <= radiance < 7.25, (level, radiance))
+            mapped = radiance * (2.51 * radiance + .03) / (radiance * (2.43 * radiance + .59) + .14)
+            self.assertEqual(round(min(mapped, 1) ** (1 / 2.2) * 255), level)
         lut = (ROOT / 'src/luminumbra_client/rendering/SkyAtmosphereLut.ipp').read_text(
             encoding='utf-8').split('const char* kTransmittanceComputeSrc', 1)[1].split(')GLSL"', 1)[0]
         for expression in ('6360000.0', '6460000.0', '8000.0', '1200.0',
@@ -1480,6 +1524,25 @@ class ShaderScenesTests(unittest.TestCase):
                                       'LABELS', 'RUN_SERIAL'):
                         self.assertNotIn(forbidden, properties)
 
+
+class IncludePinTests(unittest.TestCase):
+    def test_shader_include_must_be_pinned_with_its_includer(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            shaders = root / 'res' / 'shaders'
+            shaders.mkdir(parents=True)
+            (shaders / 'g_buffer.frag').write_text(
+                '#version 450 core\n#include "specular_aa.glsl"\n', encoding='utf-8')
+            (shaders / 'specular_aa.glsl').write_text(
+                'float helper() { return 1.0; }\n', encoding='utf-8')
+            self.assertEqual(scene.unpinned_includes(root, {'res/shaders/g_buffer.frag'}),
+                             ['res/shaders/g_buffer.frag -> res/shaders/specular_aa.glsl'])
+            self.assertEqual(scene.unpinned_includes(
+                root, {'res/shaders/g_buffer.frag', 'res/shaders/specular_aa.glsl'}), [])
+
+    def test_registered_inputs_pin_every_include(self):
+        manifest = json.loads(MANIFEST.read_text(encoding='utf-8'))
+        self.assertEqual(scene.unpinned_includes(ROOT, manifest['inputs']), [])
 
 if __name__ == '__main__':
     unittest.main()

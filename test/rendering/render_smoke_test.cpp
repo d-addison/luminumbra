@@ -53,6 +53,7 @@
 #include "luminumbra_client/rendering/passes/LightingPass.h"
 #include "luminumbra_client/rendering/passes/ParticlePass.h"
 #include "luminumbra_client/rendering/passes/PassGlHelpers.h"
+#include "luminumbra_client/rendering/passes/PostPass.h"
 #include "luminumbra_client/rendering/passes/SkyboxPass.h"
 #include "luminumbra_client/rendering/passes/SsaoPass.h"
 #include "luminumbra_client/rendering/passes/TaauPass.h"
@@ -1510,6 +1511,21 @@ GLuint BindEnvironmentBrdf(GLuint program) {
 // normalized emissive value into the LUT's row 2 for the plate's material
 // (id 1), lighting the crystal-glow path; aether_material_modulation drives
 // u_aetherMaterialModulation (0.0 == the GLSL default == multiply by 1.0).
+// One scene-linear channel presented as post.frag does at neutral exposure and
+// grade: the fitted ACES curve, then gamma, in 8-bit display levels.
+double NeutralDisplayLevel(float linear) {
+    const double c = std::max(0.0, static_cast<double>(linear));
+    const double filmic = c * (2.51 * c + 0.03) / (c * (2.43 * c + 0.59) + 0.14);
+    return 255.0 * std::pow(std::clamp(filmic, 0.0, 1.0), 1.0 / 2.2);
+}
+
+// post.frag owns the display transform. Neutral values present without a grade.
+struct DisplayGrade {
+    float exposure = 1.0f;
+    float saturation = 1.0f;
+    float contrast = 1.0f;
+};
+
 LitNoonResult LitChainNoonOnscreenSrgb(GLuint lighting_program,
                                        const std::array<float, 3>& albedo_linear,
                                        float roughness,
@@ -1520,7 +1536,8 @@ LitNoonResult LitChainNoonOnscreenSrgb(GLuint lighting_program,
                                        std::array<float, 3> light_travel = {-0.2f, 0.0f, -0.98f},
                                        bool moon_only = false,
                                        const glm::mat4& inverse_view = glm::mat4(1.0f),
-                                       const AmbientReflectionProbe* ambient_probe = nullptr) {
+                                       const AmbientReflectionProbe* ambient_probe = nullptr,
+                                       const DisplayGrade& grade = {}) {
     // 64x64 so the optional swatch dump is a reviewable PNG; the mean is the
     // same regardless of resolution (flat fragment).
     constexpr int kRes = 64;
@@ -1532,7 +1549,8 @@ LitNoonResult LitChainNoonOnscreenSrgb(GLuint lighting_program,
     glBindFramebuffer(GL_FRAMEBUFFER, fbo);
     glGenTextures(1, &color_tex);
     glBindTexture(GL_TEXTURE_2D, color_tex);
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, kRes, kRes, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+    // The lighting target is scene-linear HDR, as in the production pipeline.
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA16F, kRes, kRes, 0, GL_RGBA, GL_FLOAT, nullptr);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
     glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, color_tex, 0);
@@ -1723,11 +1741,6 @@ LitNoonResult LitChainNoonOnscreenSrgb(GLuint lighting_program,
         glUniform1f(glGetUniformLocation(lighting_program, "u_aetherActive"), 0);
         glUniform1f(glGetUniformLocation(lighting_program, "u_caveAmbientOcclusion"), 0);
         glUniform1f(glGetUniformLocation(lighting_program, "u_snowCover"), 0);
-        glUniform1f(glGetUniformLocation(lighting_program, "u_exposure"), 1);
-        glUniform1f(glGetUniformLocation(lighting_program, "u_saturation"), 1);
-        glUniform1f(glGetUniformLocation(lighting_program, "u_contrast"), 1);
-        glUniform1f(glGetUniformLocation(lighting_program, "u_splitToneStrength"), 0);
-        glUniform3f(glGetUniformLocation(lighting_program, "u_lightWarmth"), 1, 1, 1);
     }
 
     const GLfloat clear0[4] = {0, 0, 0, 1};
@@ -1736,6 +1749,29 @@ LitNoonResult LitChainNoonOnscreenSrgb(GLuint lighting_program,
     if (aether_tex != 0) {
         glDeleteTextures(1, &aether_tex);
     }
+
+    // Present the linear result through the production display transform.
+    GLuint display_fbo = 0, display_tex = 0;
+    glGenTextures(1, &display_tex);
+    glBindTexture(GL_TEXTURE_2D, display_tex);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, kRes, kRes, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+    glGenFramebuffers(1, &display_fbo);
+    glBindFramebuffer(GL_FRAMEBUFFER, display_fbo);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, display_tex, 0);
+    const GLuint post_program = LinkProgram({"post", "ssao.vert", "post.frag"});
+    EXPECT_NE(post_program, 0u);
+    glUseProgram(post_program);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, color_tex);
+    glUniform1i(glGetUniformLocation(post_program, "u_scene"), 0);
+    glUniform1i(glGetUniformLocation(post_program, "u_bloom"), 0);
+    glUniform1i(glGetUniformLocation(post_program, "u_lookLut"), 14);
+    glUniform1f(glGetUniformLocation(post_program, "u_exposure"), grade.exposure);
+    glUniform1f(glGetUniformLocation(post_program, "u_saturation"), grade.saturation);
+    glUniform1f(glGetUniformLocation(post_program, "u_contrast"), grade.contrast);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    glUseProgram(lighting_program);
+    glDeleteProgram(post_program);
 
     std::vector<unsigned char> px(static_cast<size_t>(kRes) * kRes * 4);
     glReadBuffer(GL_COLOR_ATTACHMENT0);
@@ -1779,8 +1815,10 @@ LitNoonResult LitChainNoonOnscreenSrgb(GLuint lighting_program,
     glDeleteTextures(1, &g_norm);
     glDeleteTextures(1, &g_pos);
     glDeleteTextures(1, &color_tex);
+    glDeleteTextures(1, &display_tex);
     glDeleteBuffers(1, &vbo);
     glDeleteVertexArrays(1, &vao);
+    glDeleteFramebuffers(1, &display_fbo);
     glDeleteFramebuffers(1, &fbo);
     return res;
 }
@@ -3098,14 +3136,33 @@ TEST(RenderSmokeTest, ContrastPreservesShadedMaterialDetail) {
         LinkProgram({"lighting_pass", "lighting_pass.vert", "lighting_pass.frag"});
     ASSERT_NE(program, 0u);
     glUseProgram(program);
-    glUniform1f(glGetUniformLocation(program, "u_contrast"), 1.42f);
-    glUniform1f(glGetUniformLocation(program, "u_saturation"), 1.30f);
-    glUniform1f(glGetUniformLocation(program, "u_exposure"), 1.12f);
     // Two leaf reflectances receiving ambient light, with the direct sun behind them.
-    const auto dark = LitChainNoonOnscreenSrgb(
-        program, {0.02f, 0.03f, 0.01f}, 0.85f, {}, -1.0f, 0.0f, 0.0f, {0, 0, 1});
-    const auto light = LitChainNoonOnscreenSrgb(
-        program, {0.04f, 0.06f, 0.02f}, 0.85f, {}, -1.0f, 0.0f, 0.0f, {0, 0, 1});
+    // The cinematic exposure, saturation and contrast now run in post.frag.
+    const DisplayGrade cinematic{1.12f, 1.30f, 1.42f};
+    const auto dark = LitChainNoonOnscreenSrgb(program,
+                                               {0.02f, 0.03f, 0.01f},
+                                               0.85f,
+                                               {},
+                                               -1.0f,
+                                               0.0f,
+                                               0.0f,
+                                               {0, 0, 1},
+                                               false,
+                                               glm::mat4(1.0f),
+                                               nullptr,
+                                               cinematic);
+    const auto light = LitChainNoonOnscreenSrgb(program,
+                                                {0.04f, 0.06f, 0.02f},
+                                                0.85f,
+                                                {},
+                                                -1.0f,
+                                                0.0f,
+                                                0.0f,
+                                                {0, 0, 1},
+                                                false,
+                                                glm::mat4(1.0f),
+                                                nullptr,
+                                                cinematic);
     EXPECT_GT(dark.g, 0.02f) << "shaded foliage must retain color above the black floor";
     EXPECT_GT(light.g, dark.g + 0.01f) << "different reflectances must remain distinguishable";
     glDeleteProgram(program);
@@ -3711,10 +3768,20 @@ TEST(RenderSmokeTest, ReversedDepthCloudMaskPreservesDistantGeometry) {
     glClear(GL_COLOR_BUFFER_BIT);
     const auto pixels = probe.draw();
     for (int x = 0; x < 32; ++x) {
-        // Float literals: MSVC reports an int-to-float narrowing conversion for an
-        // int ternary here, and the render tests build with warnings as errors.
-        EXPECT_FLOAT_EQ(pixels[static_cast<std::size_t>(x)].r, x < 16 ? 0.0f : 1.0f);
-        EXPECT_FLOAT_EQ(pixels[static_cast<std::size_t>(x)].g, x < 16 ? 1.0f : 0.0f);
+        const auto pixel = pixels[static_cast<std::size_t>(x)];
+        if (x >= 16) {
+            EXPECT_FLOAT_EQ(pixel.r, 1.0f);
+            EXPECT_FLOAT_EQ(pixel.g, 0.0f);
+            continue;
+        }
+        // Sky receives the radiance post.frag's fitted curve maps back to the
+        // display-encoded dome colour: here display white, near 7.2 scene units.
+        EXPECT_FLOAT_EQ(pixel.r, 0.0f);
+        EXPECT_GT(pixel.g, 7.0f);
+        EXPECT_NEAR(pixel.g * (2.51f * pixel.g + .03f) /
+                        (pixel.g * (2.43f * pixel.g + .59f) + .14f),
+                    1.0f,
+                    1e-5f);
     }
     EXPECT_EQ(glGetError(), GL_NO_ERROR);
     glDeleteProgram(program);
@@ -4727,8 +4794,10 @@ void main() {
 }
 
 // Feed explicit directions to the complete shipping fragment shader, including
-// cloud occlusion, display grade and gamma. Each draw reads only 32 float pixels.
-void CompileSkyDomeRenderProbe(const std::string& probeMain, GLuint& program) {
+// cloud occlusion and the dome grade. The dome writes scene-linear radiance, so
+// complete renders are presented as post.frag does at neutral exposure and grade:
+// the fitted ACES curve, then gamma. Each draw reads only 32 float pixels.
+void CompileSkyDomeRenderProbe(std::string probeMain, GLuint& program) {
     std::string source = ReadTextFile(SourceRoot() / "res/shaders/skybox.frag");
     const auto input = source.find("in vec3 WorldPos;");
     const auto entry = source.find("void main()");
@@ -4736,7 +4805,19 @@ void CompileSkyDomeRenderProbe(const std::string& probeMain, GLuint& program) {
     ASSERT_NE(entry, std::string::npos);
     source.replace(entry, std::string("void main()").size(), "void skyDomeMain()");
     source.replace(input, std::string("in vec3 WorldPos;").size(), "vec3 WorldPos;");
-    source += "\nuniform vec4 u_probe;\n" + probeMain;
+    const std::string dome_call = "skyDomeMain();";
+    if (const auto call = probeMain.find(dome_call); call != std::string::npos) {
+        probeMain.replace(
+            call, dome_call.size(), dome_call + " FragColor = probeDisplay(FragColor);");
+    }
+    source += R"(
+uniform vec4 u_probe;
+vec4 probeDisplay(vec4 scene) {
+    vec3 c = max(scene.rgb, vec3(0.0));
+    c = clamp(c * (2.51 * c + 0.03) / (c * (2.43 * c + 0.59) + 0.14), 0.0, 1.0);
+    return vec4(pow(c, vec3(1.0 / 2.2)), scene.a);
+}
+)" + probeMain;
     CompileSkyProbeSource(source, program);
 }
 
@@ -7230,13 +7311,13 @@ TEST(RenderSmokeTest, EmissiveCalibrationMonotonic) {
     constexpr int kRes = 16;
     constexpr float kEmissiveLutScale = 8.0f; // must match RenderPipeline::kEmissiveLutScale
 
-    // Output FBO (RGBA8: the lighting pass writes a tonemapped LDR color).
+    // Output FBO (RGBA16F: the lighting pass writes scene-linear HDR color).
     GLuint fbo = 0, color_tex = 0;
     glGenFramebuffers(1, &fbo);
     glBindFramebuffer(GL_FRAMEBUFFER, fbo);
     glGenTextures(1, &color_tex);
     glBindTexture(GL_TEXTURE_2D, color_tex);
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, kRes, kRes, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA16F, kRes, kRes, 0, GL_RGBA, GL_FLOAT, nullptr);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
     glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, color_tex, 0);
@@ -7402,12 +7483,14 @@ TEST(RenderSmokeTest, EmissiveCalibrationMonotonic) {
         glClearBufferfv(GL_COLOR, 0, clear0);
         glDrawArrays(GL_TRIANGLES, 0, 6);
 
-        std::vector<unsigned char> px(static_cast<size_t>(kRes) * kRes * 4);
+        std::vector<float> px(static_cast<size_t>(kRes) * kRes * 4);
         glReadBuffer(GL_COLOR_ATTACHMENT0);
-        glReadPixels(0, 0, kRes, kRes, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
+        glReadPixels(0, 0, kRes, kRes, GL_RGBA, GL_FLOAT, px.data());
         double lum = 0;
         for (size_t p = 0; p < static_cast<size_t>(kRes) * kRes; ++p) {
-            lum += 0.2126 * px[p * 4 + 0] + 0.7152 * px[p * 4 + 1] + 0.0722 * px[p * 4 + 2];
+            lum += 0.2126 * NeutralDisplayLevel(px[p * 4 + 0]) +
+                   0.7152 * NeutralDisplayLevel(px[p * 4 + 1]) +
+                   0.0722 * NeutralDisplayLevel(px[p * 4 + 2]);
         }
         measured[i] = lum / (static_cast<double>(kRes) * kRes);
     }
@@ -13065,6 +13148,18 @@ TEST(RenderSmokeTest, FarWorldProductionDefineInjectionHandlesHeadersAndReload) 
             std::ofstream output(fragment_path, std::ios::binary);
             output << fragment;
         }
+        // The loader splices each included file in place of its directive line.
+        auto linked = fragment;
+        for (auto at = linked.find("#include \""); at != std::string::npos;
+             at = linked.find("#include \"", at)) {
+            const auto name = at + std::string("#include \"").size();
+            const auto line_end = linked.find('\n', name);
+            ASSERT_NE(line_end, std::string::npos);
+            const auto body = ReadTextFile(sources.directory /
+                                           linked.substr(name, linked.find('"', name) - name));
+            linked.replace(at, line_end + 1 - at, body);
+            at += body.size();
+        }
         for (const char* vertex : {"g_buffer.vert", "instanced_mesh.vert", "skinned_mesh.vert"}) {
             SCOPED_TRACE(vertex);
             const auto vertex_path = sources.directory / vertex;
@@ -13076,7 +13171,7 @@ TEST(RenderSmokeTest, FarWorldProductionDefineInjectionHandlesHeadersAndReload) 
                 const auto defines = ladder
                                          ? std::vector<std::string>{"LUMINUMBRA_FAR_WORLD_LADDER 1"}
                                          : std::vector<std::string>{};
-                std::string expected = fragment, diagnostic;
+                std::string expected = linked, diagnostic;
                 ASSERT_TRUE(InjectShaderDefines(expected, defines, diagnostic)) << diagnostic;
                 Shader shader(
                     vertex_path.string().c_str(), fragment_path.string().c_str(), {}, defines);
@@ -15359,6 +15454,9 @@ TEST(RenderSmokeTest, PostLutDefaultBlitIdentityAndChannelSwapAtBothRenderScales
     pipeline.set_far_world_mode(FarWorldMode::Legacy);
     pipeline.set_far_lod_enabled(false);
     pipeline.set_taau_enabled(false);
+    // Pin presentation time so animated inputs repeat from frame to frame.
+    ComparisonClockGuard clock;
+    Luminumbra::Client::presentation_clock().set_capture_tick(0, 30);
     RenderResourceRegistry targets;
     struct Cleanup {
         RenderPipeline& pipeline;
@@ -15374,12 +15472,10 @@ TEST(RenderSmokeTest, PostLutDefaultBlitIdentityAndChannelSwapAtBothRenderScales
     desc.internal_format = GL_RGBA8;
     desc.format = GL_RGBA;
     desc.type = GL_UNSIGNED_BYTE;
-    for (const auto* name : {"actual", "reference"}) {
-        ASSERT_TRUE(targets.create_texture(name, desc));
-        FboDesc fbo;
-        fbo.attachments = {{GL_COLOR_ATTACHMENT0, name}};
-        ASSERT_TRUE(targets.create_fbo(name, fbo));
-    }
+    ASSERT_TRUE(targets.create_texture("actual", desc));
+    FboDesc fbo;
+    fbo.attachments = {{GL_COLOR_ATTACHMENT0, "actual"}};
+    ASSERT_TRUE(targets.create_fbo("actual", fbo));
     GLuint lut = 0;
     for (const auto& entry : pipeline.allocation_ledger())
         if (entry.name == "post_look_lut") {
@@ -15421,30 +15517,26 @@ TEST(RenderSmokeTest, PostLutDefaultBlitIdentityAndChannelSwapAtBothRenderScales
                           pixels.data());
         return pixels;
     };
+    // post.frag presents the scene-linear lit frame through exposure, the filmic
+    // curve and the grade, so a raw blit is no longer an oracle. The world streams
+    // in over the first frames; once two consecutive frames without the look LUT
+    // match, the scene is settled and that frame is the oracle: an identity LUT
+    // must reproduce it and a channel-swap LUT must swap its red and blue.
+    std::array<std::uint8_t, 32 * 24 * 4> reference{};
     const auto compare = [&](bool enabled, bool channel_swap) {
         pipeline.set_offscreen_target(Rhi::Gl::Resources::target_name(targets, "actual"), 32, 24);
         pipeline.render_frame(registry, world, camera, 0.0f);
-        const auto actual = read("actual");
-        // Independent oracle: exactly the previous clear + GL_LINEAR blit,
-        // reading this same frame's lit scene after the production post stage.
-        glBindFramebuffer(GL_READ_FRAMEBUFFER, pipeline.lighting_fbo().fbo_id);
-        glBindFramebuffer(GL_DRAW_FRAMEBUFFER,
-                          Rhi::Gl::Resources::target_name(targets, "reference"));
-        glClearColor(0, 0, 0, 1);
-        glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
-        glBlitFramebuffer(0,
-                          0,
-                          static_cast<GLsizei>(pipeline.internal_width()),
-                          static_cast<GLsizei>(pipeline.internal_height()),
-                          0,
-                          0,
-                          32,
-                          24,
-                          GL_COLOR_BUFFER_BIT,
-                          GL_LINEAR);
-        const auto reference = read("reference");
+        auto actual = read("actual");
         if (!enabled) {
-            EXPECT_EQ(actual, reference);
+            bool settled = false;
+            for (int frame = 0; frame < 120 && !settled; ++frame) {
+                pipeline.render_frame(registry, world, camera, 0.0f);
+                const auto next = read("actual");
+                settled = next == actual;
+                actual = next;
+            }
+            ASSERT_TRUE(settled) << "the LUT-free frame never settled";
+            reference = actual;
         } else {
             std::size_t changed_channels = 0;
             for (std::size_t index = 0; index < actual.size(); ++index) {
@@ -15484,8 +15576,10 @@ TEST(RenderSmokeTest, PostLutDefaultBlitIdentityAndChannelSwapAtBothRenderScales
         compare(true, false);
         glTextureSubImage3D(lut, 0, 0, 0, 0, 32, 32, 32, GL_RGBA, GL_FLOAT, swapped.data());
         compare(true, true);
+        const auto before = reference;
         pipeline.set_post_lut_enabled(false);
         compare(false, false);
+        EXPECT_EQ(reference, before) << "disabling the look LUT must restore the frame exactly";
     }
     pipeline.shutdown();
     EXPECT_TRUE(pipeline.allocation_ledger().empty());
@@ -16270,15 +16364,17 @@ struct ControlledSkyCapture {
         pass.execute(ctx, camera, false);
         std::vector<float> pixels(channels);
         glReadPixels(0, 0, width, height, GL_RGB, GL_FLOAT, pixels.data());
+        // The dome writes scene-linear radiance net of the presented exposure;
+        // present it as post.frag does with that exposure and a neutral grade.
+        const float exposure = PostPass::presented_exposure(ctx);
         std::vector<unsigned char> bytes(channels);
         for (std::size_t channel = 0; channel < channels; ++channel) {
-            const float value = pixels[channel];
-            if (!std::isfinite(value) || value < 0 || value > 1.000001f) {
-                ADD_FAILURE() << "sky channel out of gamut: " << value;
+            const float value = pixels[channel] * exposure;
+            if (!std::isfinite(value) || value < 0) {
+                ADD_FAILURE() << "sky channel is not finite non-negative radiance: " << value;
                 return {};
             }
-            bytes[channel] =
-                static_cast<unsigned char>(std::lround(std::clamp(value, 0.f, 1.f) * 255));
+            bytes[channel] = static_cast<unsigned char>(std::lround(NeutralDisplayLevel(value)));
         }
         EXPECT_EQ(glGetError(), GL_NO_ERROR);
         return bytes;

@@ -1,4 +1,5 @@
 #include "AerialPass.h"
+#include "PostPass.h"
 #include "core/Profiler.h"
 #include "rendering/rhi/GraphicsDevice.h"
 
@@ -81,6 +82,7 @@ void AerialPass::execute(const RenderContext& ctx) {
         {"u_aerialDensity", ctx.aerial_density},
         {"u_aerialMaxDistance", ctx.aerial_max_distance},
         {"u_inscatterStrength", ctx.inscatter_strength},
+        {"u_displayExposure", PostPass::presented_exposure(ctx)},
         {"u_atmosphereWarmth", ctx.atmosphere_warmth},
         {"u_stormIntensity", weather.storm_intensity},
         {"u_volumetricMode", froxel_on ? 1 : 0},

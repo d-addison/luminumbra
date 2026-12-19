@@ -1011,7 +1011,7 @@ class CaptureBindingTests(RunnerTestBase):
     def test_preset_capture_must_match_named_revision_and_only_profile_override(self):
         cell = next(cell for cell in matrix_lib.cells(matrix_lib.load_matrix(MATRIX_PATH))
                     if cell['id'] == SURFACE_CELL)
-        graphics = dict(base_preset='high', preset_revision=4, saved_overrides={},
+        graphics = dict(base_preset='high', preset_revision=5, saved_overrides={},
                         session_overrides={'render_scale': 1.0})
         data = dict(width=3840, height=1600, warmup_frames=400, profile={'name': 'quality'},
                     settings=dict(graphics_preset='high', graphics_preset_status='named',
@@ -2222,7 +2222,7 @@ class RealCheckerTests(RunnerTestBase):
         data = json.loads(FIXTURE_PATH.read_text(encoding='utf-8'))
         data['settings'].update(graphics_preset='high', graphics_preset_status='named')
         data['settings']['effective_render']['graphics'] = dict(
-            base_preset='high', preset_revision=4, saved_overrides={},
+            base_preset='high', preset_revision=5, saved_overrides={},
             session_overrides={'render_scale': 1.0})
         data['adapter']['renderer'] = RENDERER
         data['gl_renderer']['renderer'] = RENDERER

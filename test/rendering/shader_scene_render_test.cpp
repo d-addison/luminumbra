@@ -112,7 +112,7 @@ protected:
             glfwTerminate();
         }
     }
-    static std::string Source(const std::string& filename) {
+    static std::string RawSource(const std::string& filename) {
         std::ifstream file(std::filesystem::path(LUMINUMBRA_SOURCE_ROOT) / filename,
                            std::ios::binary);
         if (!file) {
@@ -127,7 +127,53 @@ protected:
             ADD_FAILURE() << filename << ": unreadable or oversized shader";
             return {};
         }
-        const std::string source(sourceBytes.data(), static_cast<std::size_t>(file.gcount()));
+        return std::string(sourceBytes.data(), static_cast<std::size_t>(file.gcount()));
+    }
+    // Mirrors the engine shader loader: a whole-line #include "name" is replaced by
+    // the named file from the including file's directory.
+    static std::string ExpandIncludes(const std::string& filename, int depth = 0) {
+        if (depth > 8) {
+            ADD_FAILURE() << filename << ": shader includes nest too deeply";
+            return {};
+        }
+        const std::string raw = RawSource(filename);
+        constexpr std::string_view prefix = "#include \"";
+        const std::string directory =
+            std::filesystem::path(filename).parent_path().generic_string();
+        std::string expanded;
+        std::size_t begin = 0;
+        while (begin < raw.size()) {
+            std::size_t end = raw.find('\n', begin);
+            const bool hasNewline = end != std::string::npos;
+            if (!hasNewline) {
+                end = raw.size();
+            }
+            std::string_view line(raw.data() + begin, end - begin);
+            if (line.ends_with('\r')) {
+                line.remove_suffix(1);
+            }
+            if (line.starts_with(prefix) && line.size() > prefix.size() + 1 &&
+                line.ends_with('"')) {
+                const std::string name(line.substr(prefix.size(), line.size() - prefix.size() - 1));
+                expanded += ExpandIncludes(directory + "/" + name, depth + 1);
+                if (hasNewline && !expanded.ends_with('\n')) {
+                    expanded.push_back('\n');
+                }
+            } else {
+                expanded.append(raw, begin, end - begin);
+                if (hasNewline) {
+                    expanded.push_back('\n');
+                }
+            }
+            begin = end + 1;
+        }
+        return expanded;
+    }
+    static std::string Source(const std::string& filename) {
+        const std::string source = ExpandIncludes(filename);
+        if (source.empty()) {
+            return {};
+        }
         const char* output = std::getenv("LUMINUMBRA_SHADER_SCENE_OUTPUT");
         if (output == nullptr) {
             ADD_FAILURE() << "Missing scene output directory";
@@ -164,33 +210,22 @@ protected:
         }
         return shader;
     }
-    // Production Shader.cpp expands quoted includes before compilation. Each included file
-    // is read through Source(), so the capture records it like any other consumed input.
-    static std::string ExpandIncludes(const std::string& source) {
-        constexpr std::string_view directive = "#include \"";
-        std::string expanded;
-        std::size_t cursor = 0;
-        while (cursor < source.size()) {
-            std::size_t end = source.find('\n', cursor);
-            if (end == std::string::npos) {
-                end = source.size();
-            }
-            const std::string_view line(source.data() + cursor, end - cursor);
-            const std::size_t close = line.find('"', directive.size());
-            if (line.substr(0, directive.size()) == directive && close != std::string_view::npos) {
-                const std::string name(line.substr(directive.size(), close - directive.size()));
-                expanded += Source("res/shaders/" + name);
-                expanded += '\n';
-            } else {
-                expanded.append(line);
-                expanded += '\n';
-            }
-            cursor = end + 1;
+    // Inlines each shared include once; a caller may substitute one first.
+    static std::string Expand(std::string source) {
+        for (const auto* dependency : {"far_world_position.glsl",
+                                       "config_constants.gen.glsl",
+                                       "specular_aa.glsl",
+                                       "gbuffer_finish.glsl"}) {
+            const std::string directive = std::string("#include \"") + dependency + "\"";
+            const auto pos = source.find(directive);
+            if (pos != std::string::npos)
+                source.replace(
+                    pos, directive.size(), Source(std::string("res/shaders/") + dependency));
         }
-        return expanded;
+        return source;
     }
     static GLuint Compile(GLenum stage, const std::string& filename) {
-        return CompileSource(stage, ExpandIncludes(Source("res/shaders/" + filename)), filename);
+        return CompileSource(stage, Expand(Source("res/shaders/" + filename)), filename);
     }
     static GLuint Link(GLuint vertex, GLuint fragment = 0) {
         const GLuint linkedProgram = glCreateProgram();
@@ -422,8 +457,10 @@ void main() {
         for (float& value : pixels) {
             ASSERT_TRUE(std::isfinite(value));
             ASSERT_GE(value, 0);
-            // Apply the display clamp and undo the shader's explicit gamma.
-            value = std::pow(std::min(value, 1.f), 2.2f);
+            // The dome writes HDR radiance. post.frag's fitted curve maps it to
+            // the linear display value the dome authored.
+            value = std::min(
+                value * (2.51f * value + .03f) / (value * (2.43f * value + .59f) + .14f), 1.f);
         }
         ASSERT_EQ(glGetError(), GL_NO_ERROR);
         ASSERT_FALSE(HasFailure());
@@ -469,6 +506,288 @@ void main() {
         }
     }
 };
+
+// The full static G-buffer and deferred shaders, rendered at 32 and 128 square.
+// The same triangle covers both extents. No texture mips in the reference.
+class HdrScene : public ShaderScene {
+protected:
+    static constexpr auto vertex = R"(#version 450 core
+out vec2 TexCoords, rawUv;
+out vec3 worldPosition, worldNormal, viewPosition;
+void main() {
+    TexCoords = rawUv = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2);
+    worldPosition = viewPosition = vec3(rawUv, -1.0);
+    worldNormal = vec3(0,0,1);
+    gl_Position = vec4(rawUv * 2.0 - 1.0, 0, 1);
+})";
+    std::vector<GLuint> images;
+
+    void TearDown() override {
+        if (!images.empty())
+            glDeleteTextures(static_cast<GLsizei>(images.size()), images.data());
+        ShaderScene::TearDown();
+    }
+
+    // A mipmapped image gets the full chain and trilinear minification.
+    GLuint Image(int size,
+                 const float* data = nullptr,
+                 GLenum format = GL_RGBA16F,
+                 bool mipmapped = false) {
+        GLuint image = 0;
+        glCreateTextures(GL_TEXTURE_2D, 1, &image);
+        images.push_back(image);
+        const auto levels =
+            mipmapped ? static_cast<GLsizei>(std::bit_width(static_cast<unsigned>(size))) : 1;
+        glTextureStorage2D(image, levels, format, size, size);
+        glTextureParameteri(
+            image, GL_TEXTURE_MIN_FILTER, mipmapped ? GL_LINEAR_MIPMAP_LINEAR : GL_LINEAR);
+        glTextureParameteri(image, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTextureParameteri(image, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTextureParameteri(image, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        if (data)
+            glTextureSubImage2D(image, 0, 0, 0, size, size, GL_RGBA, GL_FLOAT, data);
+        if (data && mipmapped)
+            glGenerateTextureMipmap(image);
+        return image;
+    }
+
+    // Without specular AA the G-buffer writes the authored roughness unchanged.
+    void Begin(const char* shader, bool specularAa = true) {
+        glDeleteProgram(program);
+        auto source = Source(std::string("res/shaders/") + shader);
+        const std::string directive = "#include \"specular_aa.glsl\"";
+        if (const auto pos = source.find(directive); !specularAa && pos != std::string::npos)
+            source.replace(
+                pos,
+                directive.size(),
+                "float filteredRoughness(float roughness, vec3 n, float length, bool mapped) "
+                "{ return roughness; }");
+        program = Link(CompileSource(GL_VERTEX_SHADER, vertex, "HDR triangle"),
+                       CompileSource(GL_FRAGMENT_SHADER, Expand(source), shader));
+        ASSERT_NE(program, 0u);
+        glUseProgram(program);
+        if (!vao) {
+            glGenVertexArrays(1, &vao);
+            glBindVertexArray(vao);
+            glGenFramebuffers(1, &framebuffer);
+            glBindFramebuffer(GL_FRAMEBUFFER, framebuffer);
+        }
+    }
+
+    void Bind(const char* name, GLuint unit, GLuint image) const {
+        glBindTextureUnit(unit, image);
+        glUniform1i(Uniform(name), static_cast<GLint>(unit));
+    }
+
+    void Draw(GLuint target, int size) {
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, target, 0);
+        ASSERT_EQ(glCheckFramebufferStatus(GL_FRAMEBUFFER), GL_FRAMEBUFFER_COMPLETE);
+        glViewport(0, 0, size, size);
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+        ASSERT_EQ(glGetError(), GL_NO_ERROR);
+    }
+
+    static std::vector<float> Red(GLuint image, int size) {
+        std::vector<float> result(static_cast<std::size_t>(size * size));
+        glGetTextureImage(image,
+                          0,
+                          GL_RED,
+                          GL_FLOAT,
+                          static_cast<GLsizei>(result.size() * sizeof(float)),
+                          result.data());
+        return result;
+    }
+
+    void Light(int size,
+               GLuint normal,
+               GLuint emissive,
+               GLuint target,
+               float ao = 1.f,
+               bool indirect = false,
+               bool specularAa = true) {
+        Begin("static_asset.frag", specularAa);
+        const std::array<float, 4> white{1, 1, 1, 1};
+        const auto solid = Image(1, white.data());
+        Bind("u_baseColor", 0, solid);
+        Bind("u_metallicRoughness", 1, solid);
+        Bind("u_occlusion", 2, solid);
+        Bind("u_normalMap", 3, normal ? normal : solid);
+        Bind("u_emissive", 4, emissive ? emissive : solid);
+        constexpr auto identity = std::to_array<float>({1, 0, 0, 0, 1, 0, 0, 0, 1});
+        for (int i = 0; i < 5; ++i)
+            glUniformMatrix3fv(
+                Uniform(("u_uv[" + std::to_string(i) + "]").c_str()), 1, GL_FALSE, identity.data());
+        glUniformMatrix3fv(Uniform("u_normalView"), 1, GL_FALSE, identity.data());
+        glUniform4f(Uniform("u_baseFactor"), 1, 1, 1, 1);
+        glUniform1f(Uniform("u_metallicFactor"), 1);
+        glUniform1f(Uniform("u_roughnessFactor"), .28f);
+        glUniform1f(Uniform("u_normalScale"), 1);
+        glUniform1i(Uniform("u_hasNormal"), normal ? 1 : 0);
+        if (emissive)
+            glUniform3f(Uniform("u_emissiveFactor"), 1, 1, 1);
+        std::array<GLenum, 6> buffers{};
+        std::array<GLuint, 6> surfaces{};
+        for (GLuint i = 0; i < buffers.size(); ++i) {
+            surfaces[i] = Image(size, nullptr, i == 1 || i == 2 ? GL_RGBA8 : GL_RGBA16F);
+            buffers[i] = GL_COLOR_ATTACHMENT0 + i;
+            glFramebufferTexture2D(GL_FRAMEBUFFER, buffers[i], GL_TEXTURE_2D, surfaces[i], 0);
+        }
+        glDrawBuffers(static_cast<GLsizei>(buffers.size()), buffers.data());
+        Draw(surfaces.front(), size);
+        glDrawBuffer(GL_COLOR_ATTACHMENT0);
+        for (GLuint i = 1; i < buffers.size(); ++i)
+            glFramebufferTexture2D(GL_FRAMEBUFFER, buffers[i], GL_TEXTURE_2D, 0, 0);
+
+        Begin("lighting_pass.frag");
+        Bind("gPosition", 0, surfaces[0]);
+        Bind("gNormalMaterial", 1, surfaces[1]);
+        Bind("gAlbedoRoughness", 2, surfaces[2]);
+        Bind("gMetallicAO", 3, surfaces[3]);
+        Bind("u_authoredSurface", 4, surfaces[5]);
+        Bind("u_sceneDepth", 5, solid);
+        Bind("u_environmentBrdf", 6, solid);
+        glUniform1i(Uniform("u_shadowCascades"), 7);
+        glUniform1i(Uniform("u_shadowTintCascades"), 7);
+        glUniform1i(Uniform("u_staticStudio"), 1);
+        glUniform1i(Uniform("u_authoredEnabled"), 1);
+        glUniform1i(Uniform("u_orthographic"), 1);
+        constexpr auto view =
+            std::to_array<float>({1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1});
+        glUniformMatrix4fv(Uniform("u_inverseView"), 1, GL_FALSE, view.data());
+        glUniform3f(Uniform("u_sun.direction"), 0, 0, -1);
+        if (indirect) {
+            const std::array<float, 4> material{1, ao, 0, 0};
+            Bind("gMetallicAO", 3, Image(1, material.data()));
+            glUniform3f(Uniform("u_skyAmbientColor"), 1, 1, 1);
+        } else if (normal) {
+            glUniform3f(Uniform("u_sun.color"), 1, 1, 1);
+        }
+        Draw(target, size);
+    }
+};
+
+TEST_F(HdrScene, GlossyMetalVarianceAgainstSixteenSamples) {
+    std::vector<float> normals(PixelCount * 4);
+    // Isotropic bumps about 2.7 pixels wide at the 32-square render, with
+    // drifting phases. The trilinear mip shortens the filtered normal and
+    // neighbouring pixels differ, so both variance sources see the slopes.
+    for (int y = 0; y < Size; ++y) {
+        for (int x = 0; x < Size; ++x) {
+            const auto i = 4u * static_cast<std::size_t>(y * Size + x);
+            const auto u = static_cast<float>(x), v = static_cast<float>(y);
+            const float sx = .3f * std::sin(.59f * u + .07f * v);
+            const float sy = .3f * std::sin(.53f * v + .09f * u);
+            normals[i] = .5f + .5f * sx;
+            normals[i + 1] = .5f + .5f * sy;
+            normals[i + 2] = .5f + .5f * std::sqrt(1.f - sx * sx - sy * sy);
+        }
+    }
+    constexpr int small = Size / 4;
+    const auto map = Image(Size, normals.data(), GL_RGBA16F, true);
+    // The reference averages 16 unfiltered samples per pixel of the 32-square
+    // single-sample render, which runs with and without specular AA.
+    const auto hi = Image(Size);
+    Light(Size, map, 0, hi, 1.f, false, false);
+    ASSERT_FALSE(HasFatalFailure());
+    const auto supersampled = Red(hi, Size);
+    struct Error {
+        double variance = 0, energy = 0, ratio = 0;
+    };
+    const auto measure = [&](bool specularAa) {
+        const auto lo = Image(small);
+        Light(small, map, 0, lo, 1.f, false, specularAa);
+        const auto single = Red(lo, small);
+        double reference = 0, squared = 0, bias = 0;
+        Error result;
+        for (std::size_t i = 0; i < single.size(); ++i) {
+            double mean = 0;
+            for (std::size_t y = 0; y < 4; ++y)
+                for (std::size_t x = 0; x < 4; ++x)
+                    mean += supersampled[(4 * (i / small) + y) * Size + 4 * (i % small) + x] / 16.;
+            const double error = single[i] - mean;
+            bias += error;
+            squared += error * error;
+            reference += mean * mean;
+            result.energy += mean;
+        }
+        result.variance = (squared - bias * bias / static_cast<double>(single.size())) / reference;
+        result.ratio = 1 + bias / result.energy;
+        return result;
+    };
+    const auto filtered = measure(true);
+    const auto raw = measure(false);
+    ASSERT_FALSE(HasFatalFailure());
+    RecordProperty("normalized_error_variance", std::to_string(filtered.variance));
+    RecordProperty("unfiltered_error_variance", std::to_string(raw.variance));
+    RecordProperty("mean_energy_ratio", std::to_string(filtered.ratio));
+    RecordProperty("unfiltered_energy_ratio", std::to_string(raw.ratio));
+    EXPECT_GT(filtered.energy, 1);
+    EXPECT_NEAR(filtered.ratio, 1, .45);
+    // Single-sample shading of the mip-averaged normal keeps a residual error
+    // that widening cannot remove (about 0.23 here). Without specular AA the
+    // narrow lobe aliases to about 40 times that, so both bounds fail.
+    EXPECT_LT(filtered.variance, .3);
+    EXPECT_LT(filtered.variance, .1 * raw.variance);
+}
+
+TEST_F(HdrScene, IndirectSpecularUsesViewDependentOcclusion) {
+    const auto lit = Image(1);
+    Light(1, 0, 0, lit, 1, true);
+    const float open = Red(lit, 1).front();
+    Light(1, 0, 0, lit, .5f, true);
+    const float occluded = Red(lit, 1).front();
+    EXPECT_GT(open, .1f);
+    EXPECT_NEAR(occluded / open, std::pow(1.5f, std::exp2(-16.f * .28f - 1.f)) - .5f, .002f);
+}
+
+TEST_F(HdrScene, EmissionBloomThresholdAndTonemapOnly) {
+    for (const float strength : {8.f, .75f, 1.f}) {
+        SCOPED_TRACE(strength);
+        std::vector<float> source(PixelCount * 4);
+        for (std::size_t y = 60; y < 68; ++y)
+            for (std::size_t x = 60; x < 68; ++x)
+                source[4 * (Size * y + x)] = strength;
+        const auto hdr = Image(Size);
+        Light(Size, 0, Image(Size, source.data()), hdr);
+        EXPECT_FLOAT_EQ(Red(hdr, Size)[64 * Size + 64], strength);
+        Begin("post.frag");
+        glUniform1i(Uniform("u_lookLut"), 2);
+        glUniform1f(Uniform("u_exposure"), .75f);
+        const auto render = [&](int stage, GLuint input, GLuint finer, int size, float gain) {
+            Bind("u_scene", 0, input);
+            Bind("u_bloom", 1, finer);
+            glUniform1i(Uniform("u_bloomStage"), stage);
+            glUniform1f(Uniform("u_bloomGain"), gain);
+            const auto output = Image(size);
+            Draw(output, size);
+            return output;
+        };
+        if (HasFailure())
+            return;
+        const auto off = Red(render(0, hdr, hdr, Size, 0), Size);
+        const float x = strength * .75f;
+        const float mapped = x * (2.51f * x + .03f) / (x * (2.43f * x + .59f) + .14f);
+        const float expected = std::pow(std::min(mapped, 1.f), 1.f / 2.2f);
+        EXPECT_NEAR(off[64 * Size + 64], expected, .001f);
+        std::array<GLuint, 5> levels{};
+        GLuint current = hdr;
+        for (std::size_t i = 0; i < levels.size(); ++i)
+            levels[i] = current = render(i ? 2 : 1, current, hdr, Size >> (i + 1), 0);
+        for (std::size_t i = levels.size() - 1; i > 0; --i)
+            current = render(3, current, levels[i - 1], Size >> i, 0);
+        const auto on = Red(render(0, hdr, current, Size, .08f), Size);
+        double halo = 0;
+        for (std::size_t i = 0; i < on.size(); ++i)
+            if (!source[4 * i])
+                halo += on[i] - off[i];
+        if (strength > 1) {
+            RecordProperty("halo_energy", std::to_string(halo));
+            EXPECT_GT(halo, 1);
+        } else {
+            EXPECT_EQ(on, off);
+        }
+    }
+}
 
 TEST_F(ShaderScene, MaterialLinearReferenceAndOcclusionBlend) {
     const GLuint vertex = Compile(GL_VERTEX_SHADER, "static_asset.vert");

@@ -593,7 +593,7 @@ def check_pass_groups():
                 require(body.startswith('LUMIN_PROFILE_ZONE_N("GL FinalBlitPass.execute");'),
                         "Missing final blit zone")
             elif (source.stem, entry[1]) == ("PostPass", "execute"):
-                continue  # The post entry is checked with its final blit fallback below.
+                continue  # The post entry and its bloom draws are checked below.
             else:
                 require((source.stem, "execute_external") in entries
                         and re.fullmatch(r"return execute_external\([\w, ]+\);", body),
@@ -603,14 +603,14 @@ def check_pass_groups():
     require(re.search(r'PassGl::ScopedDebugMarker \w+\("weather_overlay"\);\s*'
                       r'execute_weather_overlay\(', function_body(skybox, "SkyboxPass::execute(")),
             "Missing standalone skybox weather group")
-    # Inline post-processing either has its own label or delegates to the
-    # final blit inside the stage's final_blit group.
+    # The mandatory post draw and its bloom pyramid share one labelled group.
     post = function_body(cpp_without_comments(read(rendering / "passes/PostPass.h")),
-                         "void execute(const RenderContext& ctx, Rhi::TargetHandle destination")
-    require(("PostPass", "execute") in grouped and "FinalBlitPass{}.execute(ctx, destination);" in post
+                         "bool execute(const RenderContext& ctx,")
+    require(("PostPass", "execute") in grouped and "draw_fullscreen(" in post
+            and "m_bloom.filter(" in post
             and re.search(r'LUMIN_PROFILE_ZONE_N\("GL PostPass.execute"\);\s*'
                           r'PassGl::ScopedDebugMarker \w+\("post"\);', post),
-            "Missing post or final blit group")
+            "Missing post group")
     require(grouped - {("PostPass", "execute")} <= entries, "Unrecognized pass definition")
     capture = function_body(pipeline, "bool RenderPipeline::capture_ssao_parity(")
     for method, label in (("execute_ssao", "ssao"), ("execute_blur", "ssao_blur")):

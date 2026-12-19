@@ -23,7 +23,9 @@ const std::vector<PassShaderLayout>& AllPassShaderLayouts() {
                          ExpectedLayout expected;
                          expected.pass_name = "post";
                          expected.samplers = {{"u_scene", SamplerType::Sampler2D, -1},
-                                              {"u_lookLut", SamplerType::Sampler3D, -1}};
+                                              {"u_bloom", SamplerType::Sampler2D, -1},
+                                              {"u_lookLut", SamplerType::Sampler3D, -1},
+                                              {"u_sceneDepth", SamplerType::Sampler2D, -1}};
                          return expected;
                      }()});
 
