@@ -120,6 +120,13 @@
       "source": "Luminumbra first-party runtime data"
     },
     {
+      "bytes": 3894,
+      "license": "MIT",
+      "path": "data/common/decal_stamps.json",
+      "sha256": "a4d37aad3aa339a8c1f5db045bd1a9e9693e03d8e171b50c20bd0b666432e848",
+      "source": "Luminumbra first-party runtime data"
+    },
+    {
       "bytes": 6529,
       "license": "MIT",
       "path": "data/common/foliage/scatter_set.json",
