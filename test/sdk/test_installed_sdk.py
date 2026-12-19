@@ -31,11 +31,12 @@ PUBLIC_HEADERS = {
 }
 CORE = "src/luminumbra_common/core/"
 RUNTIME_HEADERS = {f"include/luminumbra/core/{name}.h": CORE + name + ".h"
-                   for name in ("SimulationClock", "CommandRegistry")}
+                   for name in ("SimulationClock", "CommandRegistry", "OrderedEventBus", "Behavior", "FieldService")}
 ARCHIVES = {
     "luminumbra_runtime": ("LifecycleGraph", "ModuleRegistry", "PhaseScheduler"),
     "luminumbra_simulation_clock": ("SimulationClock",),
     "luminumbra_commands": ("CommandRegistry",),
+    "luminumbra_fields": ("FieldService",),
 }
 RUNTIME_INPUTS = (*RUNTIME_HEADERS.values(), CORE + "LifecycleGraph.h",
                   *(CORE + name + ".cpp" for units in ARCHIVES.values() for name in units))
