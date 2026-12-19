@@ -1,4 +1,5 @@
 #version 450 core
+#include "surface_weather.glsl"
 layout (location = 5) out vec4 gAuthoredSurface; // RGB emission, A material lane
 //  far-field tree impostor fragment. Selects the octahedral atlas tile from the world view
 // direction (matching OctaImpostor.h / OctaEncode), samples the albedo + normal atlases, applies
@@ -67,6 +68,8 @@ void main() {
     gNormalMaterial = vec4(encode_octahedral(viewN) * 0.5 + 0.5, 0.0, u_materialId);
     gAlbedoRoughness = vec4((alb.rgb / alb.a) * vTint, normalSample.b);
     gMetallicAO = vec2(0.0, normalSample.a);
+    applySurfaceWeather(gAlbedoRoughness, transpose(mat3(u_view)) * (vViewPos - u_view[3].xyz),
+                        worldN.y, normalSample.a, u_surfaceResponse, 1.0, false);
     vec2 current = vCurrClip.xy / vCurrClip.w - u_jitter_ndc;
     gMotionVector = vPrevClip.w > 1e-5 ? current - vPrevClip.xy / vPrevClip.w : vec2(0.0);
 }

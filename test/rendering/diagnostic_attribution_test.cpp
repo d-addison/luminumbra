@@ -360,7 +360,7 @@ TEST(DiagnosticAttribution, DefaultShaderTextIsUnchangedWithoutTheVariant) {
               0x2b56f959d0512b4dull);
     // Re-pinned for the elevation-driven twilight exposure and grass tint.
     EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(Read("res/shaders/foliage.frag"))),
-              0xf32bbf0570bc103aull);
+              0x2a07ec9fd95471b4ull);
     EXPECT_EQ(SourceHash(Read("res/shaders/instanced_mesh.vert")), 0xe283c01d1f6b9157ull);
     Contains(Body(TargetSources(), "void CreateGBufferTargets("), "Rhi::create_gbuffer(");
     const auto adapter = Read(kGBufferAdapter);
@@ -3587,7 +3587,7 @@ TEST(DiagnosticAttribution, PlantBatchWritesItsUploadedIdentityAtTheOriginalSubm
     EXPECT_EQ(Count(draw, "draw_scene(*draw)"), 1u);
     EXPECT_EQ(SourceHash(WithoutWhitespace(draw)), 0xf2dfb2dd852d2f41ull);
     const auto fragment = Read("res/shaders/plant_procgen.frag");
-    EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(fragment)), 0x51aae2dcd21b595eull);
+    EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(fragment)), 0x359792e6b6b2b51bull);
     Contains(fragment, "layout (location = 6) out uvec4 gDiagnosticIds;");
     Contains(Body(fragment, "float leafSurface("), "discard;");
     Before(Body(fragment, "void main()"), "leafSurface(uv)", "gDiagnosticIds = u_diagnosticIds;");

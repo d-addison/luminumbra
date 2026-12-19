@@ -6965,7 +6965,7 @@ class LaterDiagnosticSubmissionWiring(unittest.TestCase):
     def test_plant_and_decal_keep_shipping_shaders_when_disabled(self):
         import hashlib
         for name, expected in (
-                ("plant_procgen", "97a57f4bf781d8007157aa28bdde3efd6cc4cbd5b81d5b52a3e799727678d7b1"),
+                ("plant_procgen", "928d599df7e233bd8382ab41b4349145b89574b671c84a4d37d30f71eecff172"),
                 ("scent_decal", "00536af5f2a9d77d493e4ebbe4accfd3bf0301d9882e9c36a5cba1a75d4d755e")):
             path = f"res/shaders/{name}.frag"
             source = read(ROOT / path)
