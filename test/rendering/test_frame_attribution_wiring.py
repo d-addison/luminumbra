@@ -6538,7 +6538,7 @@ class DeferredRasterDiagnosticWiring(unittest.TestCase):
             return value
 
         self.assertEqual(fingerprint(without_guard(self.lighting, "LUMIN_DIAG_CONTRIBUTIONS")),
-                         0x9a69fc8b0b8cfe6f)
+                         0xe16c14d89c3b8296)
         self.assertEqual(fingerprint(without_guard(self.fragment, "LUMIN_DIAG_SURFACE")),
                          0xfa93adfc31c57ab0)
 

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "../FallFrame.h"
 #include "../RenderContext.h"
 #include "../RenderFrameTypes.h"
 #include "../RenderResourceRegistry.h"
@@ -254,6 +255,9 @@ public:
                                  float channel_width,
                                  std::size_t sheet_site = kInvalidEmitter);
 
+    // The camera selection can change independently of the baked descriptors.
+    void bind_waterfall_frame(std::span<const Falls::Spray> selected);
+
     // Site identity travels with the emitter through spray compaction. Unbound
     // standalone emitters retain their authored intensity; missing bound sites
     // stop spawning. Existing particles retain their remaining lifetime.
@@ -324,6 +328,9 @@ private:
         uint64_t rng_state = 0;         // xorshift state, render-only
         float spawn_scale = 1.0f;       // live presentation intensity, not authored data
         float landing_offset_y = 0.0f;
+        glm::vec3 spray_displacement{};
+        float baked_intensity = 1.0f;
+        float authored_rise = 0.0f;
         bool precip_may_have_particles = false;
         bool waterfall_spray = false;
         std::size_t waterfall_site = kInvalidEmitter;

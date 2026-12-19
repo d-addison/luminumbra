@@ -1,16 +1,22 @@
 #pragma once
 
+#include "../../../include/luminumbra/core/Types.h"
 #include "audio/IAudioManager.h"
 #include "audio/PropAudio.h"
+#include "rendering/Landmarks.h"
 
 #include <glm/glm.hpp>
 
 #include <cmath>
 #include <cstdint>
+#include <memory>
 #include <unordered_map>
 #include <utility>
 #include <vector>
 
+namespace Luminumbra::Rendering::Liquid {
+struct Body;
+}
 namespace Luminumbra::Client::App {
 
 // Client presentation cues only; never serialized or included in authority hashes.
@@ -24,6 +30,8 @@ struct PendingThunder {
 // App-owned history for one world presentation. Reset on replacement, clear or menu exit.
 struct FrameAudioState {
     PropAudio::Queue props;
+    Rendering::LandmarkHum hum;
+    float traversalCue = 0;
     std::vector<PendingThunder> pendingThunder;
     bool waterfallRoarOn = false;
     glm::vec3 waterfallRoarPosition{0.0f};
@@ -38,6 +46,8 @@ struct FrameAudioState {
     float thunderTimer = 0.0f;
     bool rainOn = false;
     bool waterOn = false;
+    glm::vec3 streamPosition{};
+    std::shared_ptr<const Rendering::Liquid::Body> streamTile;
     int sunUp = -1; // -1 uninitialized, 0 below horizon, 1 above
     std::unordered_map<std::uint32_t, std::pair<glm::vec2, float>> stride;
 
@@ -72,6 +82,7 @@ struct FrameAudioState {
     // Stop owned loops before forgetting their flags. Null audio needs only the state reset.
     void Reset(Luminumbra::Client::IAudioManager* audioManager = nullptr) {
         if (audioManager) {
+            hum.update(*audioManager, {}, false);
             audioManager->ClearPropVoices();
             if (canopyHandle)
                 audioManager->StopEvent(canopyHandle);
@@ -98,6 +109,26 @@ struct FrameAudioState {
         sleepTimer += deltaTime;
         feedTimer += deltaTime;
         colonyTimer += deltaTime;
+    }
+
+    static constexpr const char* FootstepEvent(MaterialType support, bool wet) {
+        if (wet)
+            return "footstep_water";
+        switch (support) {
+            case MaterialType::Stone:
+            case MaterialType::Deepslate:
+                return "footstep_stone";
+            case MaterialType::Soil:
+                return "footstep_soil";
+            case MaterialType::Sand:
+                return "footstep_sand";
+            case MaterialType::Water:
+                return "footstep_water";
+            case MaterialType::LuminCrystal:
+                return "footstep_crystal";
+            default:
+                return "footstep_grass";
+        }
     }
 
     // Called only on eligible live frames, preserving pause/scenario/audio-disabled gating.

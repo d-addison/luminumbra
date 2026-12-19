@@ -23,6 +23,7 @@ uniform sampler2D u_environmentBrdf;
 uniform sampler2D u_sceneDepth;
 uniform sampler2D u_authoredSurface;
 uniform int u_authoredEnabled = 0;
+uniform float u_authoredModulation = 0.0;
 uniform int u_staticStudio = 0;
 uniform vec3 u_studioBackground = vec3(0.02, 0.025, 0.03);
 
@@ -1164,7 +1165,12 @@ void main() {
         markerGlow = Albedo * (markerEmissive * 6.0 * dayFade);
     }
 
-    vec3 authoredGlow = authored ? authoredSurface.rgb + authoredBloom() : vec3(0.0);
+    // Alpha zero is legacy geometry. One preserves the original authored
+    // factor. Only the mask, never bare ground, can receive the field gain.
+    // Finish tags (256 and above) carry no glow response.
+    float response = authoredSurface.a < 256.0 ? clamp(authoredSurface.a - 1.0, 0.0, 1.0) : 0.0;
+    vec3 authoredGlow = authored ? authoredSurface.rgb *
+        (1.0 + response * clamp(aetherLocal, 0.0, 1.0) * u_authoredModulation) + authoredBloom() : vec3(0.0);
     vec3 color = ambient + Lo + crystalGlow + aetherGlow + markerGlow + authoredGlow;
 
 #ifdef LUMIN_DIAG_CONTRIBUTIONS

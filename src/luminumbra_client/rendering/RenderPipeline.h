@@ -18,6 +18,7 @@
 #include "GBuffer.h"           // GBuffer (extracted)
 #include "GraphicsRuntimeConfig.h"
 #include "ImpostorCoverage.h"
+#include "Landmarks.h"
 #include "Mesh.h"
 #include "NearTerrainRefinement.h"
 #include "RenderContext.h"    // pass contract (make_ssao_context returns by value)
@@ -733,6 +734,9 @@ public:
     }
     std::span<const glm::vec4> terrain_origins() const {
         return {m_mdi_origin_scratch.data(), m_mdi_origin_scratch.size()};
+    }
+    std::span<const Landmark> prepared_landmarks() const {
+        return m_landmarks;
     }
     std::span<const PointLight> prepared_point_lights() const {
         return m_point_lights_this_frame;
@@ -1928,14 +1932,6 @@ private:
     // render-only snow ground cover (0 = byte-identical default).
     float m_snowCover = 0.0f;
     size_t m_terrain_texture_fallback_layers = 0;
-    // Resolution the terrain albedo/normal arrays are allocated at.: raised
-    // 256 -> 1024. The repo already ships full AmbientCG 2K CC0 PBR sets per material
-    // (Rock028/Ground048/Grass003/Ground087/Gravel040) but the runtime had been
-    // loading 256px.ltex plates that threw away the near-ground micro-detail the
-    // visual-fidelity  fidelity floor wants. The 1024.ltex are regenerated from the 2K Color/
-    // NormalGL PNGs (16x the texels). VRAM: 1024^2 x 5 layers x 4 B x 2 arrays = 42 MB
-    // (trivial on the 16 GB RTX 5070 Ti target).
-    static constexpr int kTerrainTextureResolution = 1024;
 
     // Emissive intensity LUT scale. The RGBA8 material LUT stores
     // emissive_intensity normalized by this ceiling; the lighting pass rescales.
@@ -2158,6 +2154,7 @@ private:
     ScratchVector<LightCandidate> m_light_candidate_scratch{
         RenderScratchAllocator<LightCandidate>(m_preparation_scratch_allocations)};
     std::vector<PointLight> m_point_lights_this_frame;
+    std::vector<Landmark> m_landmarks;
     const int MAX_POINT_LIGHTS = 32;
 
     void gather_lights(entt::registry& registry, const glm::vec3& camera_pos);

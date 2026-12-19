@@ -28,6 +28,7 @@ uniform mat3 u_uv[5];
 uniform mat3 u_normalView;
 uniform vec4 u_baseFactor;
 uniform vec3 u_emissiveFactor;
+uniform float u_glowResponse;
 uniform float u_metallicFactor;
 uniform float u_roughnessFactor;
 uniform float u_normalScale;
@@ -145,7 +146,9 @@ void main() {
                         ao, u_surfaceResponse, 1.0, false);
     // The first static profile has no temporal history; its caller refuses TAAU.
     gMotionVector = vec2(0.0);
-    gAuthoredSurface = vec4(sharedTile ? vec3(0.0) : texture(u_emissive, sampleUv(4)).rgb * u_emissiveFactor, 1.0);
+    gAuthoredSurface = vec4(sharedTile ? vec3(0.0) : texture(u_emissive, sampleUv(4)).rgb * u_emissiveFactor,
+                            1.0 + u_glowResponse);
+    // A finish tag replaces the glow response lane; finish materials keep the authored factor.
     if (u_finishKind != 0) writeFinish(normal);
 #ifdef LUMIN_DIAG_IDS
     gDiagnosticIds = u_diagnosticIds;

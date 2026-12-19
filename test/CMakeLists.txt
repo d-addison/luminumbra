@@ -118,6 +118,17 @@ target_include_directories(terrain_analysis PUBLIC ../src ${CMAKE_CURRENT_SOURCE
 target_compile_definitions(terrain_analysis PUBLIC LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
 luminumbra_configure_first_party_target(terrain_analysis)
 
+add_executable(atlas_features_test
+    rendering/atlas_emission_test.cpp
+    rendering/atlas_fall_test.cpp
+    ../src/luminumbra_client/rendering/WaterfallDetect.cpp
+    rendering/liquid_body_test.cpp
+)
+target_include_directories(atlas_features_test PRIVATE ../src ../src/luminumbra_client)
+target_compile_definitions(atlas_features_test PRIVATE LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
+target_link_libraries(atlas_features_test PRIVATE gtest_main luminumbra_common)
+luminumbra_configure_first_party_target(atlas_features_test)
+
 add_executable(terrain_report diagnostics/terrain_report.cpp)
 target_link_libraries(terrain_report PRIVATE terrain_analysis stb_headers)
 luminumbra_configure_first_party_target(terrain_report)
@@ -1028,7 +1039,7 @@ target_link_libraries(prop_feedback_test PRIVATE gtest_main prop_audio_test_supp
 luminumbra_configure_first_party_target(prop_feedback_test)
 
 add_executable(frame_audio_state_test audio/frame_audio_state_test.cpp)
-target_include_directories(frame_audio_state_test PRIVATE ../src ../src/luminumbra_client)
+target_include_directories(frame_audio_state_test PRIVATE ../include ../src ../src/luminumbra_client)
 target_link_libraries(frame_audio_state_test PRIVATE gtest_main prop_audio_test_support glm::glm entt)
 luminumbra_configure_first_party_target(frame_audio_state_test)
 add_test(NAME FrameAudioOwnershipContract COMMAND "${Python3_EXECUTABLE}" -I -B
@@ -1392,6 +1403,7 @@ add_executable(pass_context_test
     # Evidence reuse, stable surface slots and column-local invalidation on both backends.
     rendering/foliage_rebuild_test.cpp
     rendering/ground_cover_test.cpp
+    rendering/atlas_layers_test.cpp
     rendering/plant_bake_test.cpp
     rendering/plant_visual_test.cpp
     # Includes deterministic CPU/compute work budgets, idle zero and stale results.
@@ -3266,6 +3278,7 @@ add_test(NAME TemporalMontagesPython COMMAND "${Python3_EXECUTABLE}" -I -B
 set_tests_properties(TemporalMontagesPython PROPERTIES LABELS "tools" TIMEOUT 60)
 
 set(LUMINUMBRA_GTEST_TARGETS
+    atlas_features_test
     inspector_registry_test
     lumpack_test
     content_vfs_test

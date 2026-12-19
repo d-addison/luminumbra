@@ -1758,6 +1758,13 @@
       "source": "Luminumbra test fixtures"
     },
     {
+      "bytes": 1212,
+      "license": "MIT",
+      "path": "test/fixtures/world_content/terrain_layers.json",
+      "sha256": "2eadb373952e9cd3565045cec8fd2bed8bb4390f98e10fc7a077698ef2fc3ac3",
+      "source": "Luminumbra test fixtures"
+    },
+    {
       "bytes": 2890,
       "license": "MIT",
       "path": "test/fixtures/worldgen/default-rev8.json",

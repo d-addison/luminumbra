@@ -121,6 +121,10 @@ struct StaticMaterial {
     std::array<float, 2> strip_v{0, 1}; // Offset and scale. Identity means a repeating tile.
     double emissive_strength = 1;
     StaticWearKnobs wear;
+    // Identity defaults preserve the legacy glTF emissive factor and fallback.
+    double glow_intensity = 1, glow_pulse = 1, glow_response = 0;
+    double landmark_radius = 0;
+    std::string landmark_hum;
 };
 
 // Immutable validated generation, loaded by the real pinned PrefabAsset reader.

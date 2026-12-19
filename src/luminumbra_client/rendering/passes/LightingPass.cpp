@@ -301,6 +301,12 @@ void LightingPass::execute(const RenderContext& ctx,
         lighting_shader->setInt("u_staticStudio", ctx.static_studio ? 1 : 0);
         lighting_shader->setVec3("u_studioBackground", ctx.studio_background);
         lighting_shader->setInt("u_authoredEnabled", inputs.authored ? 1 : 0);
+        // An authored mask may at most double at full field strength. The
+        // legacy material grade remains independent of this per-part limit.
+        lighting_shader->setFloat("u_authoredModulation",
+                                  inputs.authored && ctx.aether_active
+                                      ? glm::clamp(ctx.aether_material_modulation, 0.f, 1.f)
+                                      : 0.f);
         lighting_shader->setInt("u_shadowTintEnabled", inputs.tint ? 1 : 0);
         if (ctx.aether_active && ctx.aether_extent > 0) {
             const float world_span = static_cast<float>(ctx.aether_extent) * ctx.aether_cell_size;

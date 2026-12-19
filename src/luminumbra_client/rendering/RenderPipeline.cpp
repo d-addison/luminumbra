@@ -20,7 +20,8 @@
 #include "RenderSystem.h"
 #include "RenderingDefaults.h"
 #include "SceneRenderScale.h"
-#include "SunLightModel.h"  //  rendering: SunIrradiance (transmittance-coupled sun magnitude)
+#include "SunLightModel.h" //  rendering: SunIrradiance (transmittance-coupled sun magnitude)
+#include "TerrainLayers.h"
 #include "TimeOfDayModel.h" // Pure time-of-day policy helpers.
 #include "UploadBudget.h"
 #include "WeatherOverlayModel.h"
@@ -2914,6 +2915,9 @@ void RenderPipeline::finish_gpu_pass_timer_frame() {
 
 void RenderPipeline::gather_lights(entt::registry& registry, const glm::vec3& camera_pos) {
     m_point_lights_this_frame.clear();
+    m_landmarks.clear();
+    if (m_authored_draws)
+        OfferAuthoredLights(m_landmarks, *m_authored_draws, camera_pos);
     auto view =
         registry
             .view<const Components::TransformComponent, const Components::PointLightComponent>();
@@ -2932,9 +2936,17 @@ void RenderPipeline::gather_lights(entt::registry& registry, const glm::vec3& ca
         light.color = light_data.color;
         light.radius = light_data.radius;
         light.intensity = light_data.intensity;
+        if (const auto* cave = registry.try_get<CaveLightSite>(entity)) {
+            OfferLandmark(m_landmarks, {cave->site, light, {}}, camera_pos);
+            continue;
+        }
         const glm::vec3 d =
             glm::vec3(light.position.x, light.position.y, light.position.z) - camera_pos;
         cands.push_back({light, glm::dot(d, d)});
+    }
+    for (const auto& landmark : m_landmarks) {
+        const auto delta = landmark.light.position - camera_pos;
+        cands.push_back({landmark.light, glm::dot(delta, delta)});
     }
     if (static_cast<int>(cands.size()) > MAX_POINT_LIGHTS) {
         std::nth_element(
@@ -3489,7 +3501,7 @@ void RenderPipeline::prepare_frame(entt::registry& registry,
         m_taau_jitter_ndc = glm::vec2(0.0f);
     }
 
-    m_waterfall_pass->update_liveness(world_system, m_particle_pass.get());
+    m_waterfall_pass->update_liveness(world_system, m_particle_pass.get(), camera.Position);
 
     // particle MOTION advances in prepare (once per frame), so the
     // dispatch below only draws — running dispatch twice must not double-advance
@@ -6230,25 +6242,7 @@ void RenderPipeline::init_terrain_textures() {
     // the whole terrain set stays far inside the 96 MB residency budget. Texture
     // arrays (not bindless) per documented design.
     //
-    // Layer order matches the material LUT texture_layer/normal_layer columns:
-    //   layer 0 Stone, 1 Soil, 2 Grass, 3 Sand, 4 Deepslate.
-    struct TerrainLayerAssets {
-        const char* albedo;
-        const char* normal;
-    };
-    const std::array<TerrainLayerAssets, 5> assets = {{
-        {"data/textures/terrain/rock/rock_albedo_1024.ltex",
-         "data/textures/terrain/rock/rock_normal_1024.ltex"},
-        {"data/textures/terrain/soil/soil_albedo_1024.ltex",
-         "data/textures/terrain/soil/soil_normal_1024.ltex"},
-        {"data/textures/terrain/grass/grass_albedo_1024.ltex",
-         "data/textures/terrain/grass/grass_normal_1024.ltex"},
-        {"data/textures/terrain/sand/sand_albedo_1024.ltex",
-         "data/textures/terrain/sand/sand_normal_1024.ltex"},
-        {"data/textures/terrain/deepslate/deepslate_albedo_1024.ltex",
-         "data/textures/terrain/deepslate/deepslate_normal_1024.ltex"},
-    }};
-
+    const auto& assets = kTerrainLayers;
     const int res = kTerrainTextureResolution;
     const int layer_count = static_cast<int>(assets.size());
     m_terrain_texture_fallback_layers = 0;
@@ -6393,13 +6387,6 @@ void RenderPipeline::init_terrain_textures() {
     // order matches albedo/normal. A missing layer falls back to flat 0.85
     // (the design roughness default) and clears m_terrainRoughnessValid so the
     // shader keeps the per-material scalar rather than a wrong constant.
-    const std::array<const char*, 5> roughness_assets = {{
-        "data/textures/terrain/rock/rock_roughness_1024.ltex",
-        "data/textures/terrain/soil/soil_roughness_1024.ltex",
-        "data/textures/terrain/grass/grass_roughness_1024.ltex",
-        "data/textures/terrain/sand/sand_roughness_1024.ltex",
-        "data/textures/terrain/deepslate/deepslate_roughness_1024.ltex",
-    }};
     glGenTextures(1, &m_terrainRoughnessArray);
 
     glBindTexture(GL_TEXTURE_2D_ARRAY, m_terrainRoughnessArray);
@@ -6417,7 +6404,7 @@ void RenderPipeline::init_terrain_textures() {
     int roughness_fallbacks = 0;
     for (int i = 0; i < layer_count; ++i) {
         LtexCpuImage img;
-        if (load_ltex_cpu_image(m_root_path / roughness_assets[static_cast<size_t>(i)], img) &&
+        if (load_ltex_cpu_image(m_root_path / assets[static_cast<size_t>(i)].roughness, img) &&
             img.width == static_cast<uint32_t>(res) && img.height == static_cast<uint32_t>(res) &&
             img.channels == 4u) {
             glTexSubImage3D(GL_TEXTURE_2D_ARRAY,
@@ -6446,7 +6433,7 @@ void RenderPipeline::init_terrain_textures() {
                             flat.data());
             ++roughness_fallbacks;
             LUMINUMBRA_CORE_ERROR("Terrain roughness: failed to load.ltex layer '{}'",
-                                  roughness_assets[static_cast<size_t>(i)]);
+                                  assets[static_cast<size_t>(i)].roughness);
         }
     }
     glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
@@ -6937,11 +6924,7 @@ void RenderPipeline::init_material_lut() {
         const int tl = m_material_texture_lut.texture_layer[static_cast<size_t>(id)];
         const int nl = m_material_texture_lut.normal_layer[static_cast<size_t>(id)];
         const float tiling = m_material_texture_lut.tiling[static_cast<size_t>(id)];
-        const bool has_tex = tl >= 0;
-        row1(id) = glm::vec4(has_tex ? static_cast<float>(tl) / 255.0f : 0.0f,
-                             (nl >= 0) ? static_cast<float>(nl) / 255.0f : 0.0f,
-                             glm::clamp(tiling / 64.0f, 0.0f, 1.0f),
-                             has_tex ? 1.0f : 0.0f);
+        row1(id) = TerrainTextureRow(tl, nl, tiling);
         const float ei = m_material_texture_lut.emissive_intensity[static_cast<size_t>(id)];
         //  row2.G carries the per-material albedo multiplier
         // (default 1.0). The G-buffer samples it and scales the baked textured
