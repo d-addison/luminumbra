@@ -1,5 +1,6 @@
 #include "EnergyFieldState.h"
 
+#include "../core/FieldService.h"
 #include "../world/ActiveRegionLedger.h"
 #include "../world/WorldClock.h"
 
@@ -48,9 +49,11 @@ SaturatingAdd16(std::uint16_t v, std::uint32_t add, std::uint32_t& clipped) noex
 // One pinned decay step: v' = (v * (2^shift - d)) >> shift. Floor division
 // guarantees strict decrease of >= 1 once v < 2^shift / d, so the value
 // reaches EXACTLY 0 ( -2).
+constexpr core::FieldKernel kKernel{
+    kEnergyDecayShift, kEnergyDecayD, kEnergyDiffuseShift, kEnergyDiffuseIterations};
+static_assert(kKernel.valid());
 constexpr std::uint16_t DecayOnce(std::uint16_t v) noexcept {
-    constexpr std::uint32_t kMul = (1u << kEnergyDecayShift) - kEnergyDecayD;
-    return static_cast<std::uint16_t>((static_cast<std::uint32_t>(v) * kMul) >> kEnergyDecayShift);
+    return kKernel.decay(v);
 }
 
 } // namespace
@@ -225,8 +228,9 @@ void EnergyFieldState::DecayAndDiffuseWindow() {
     const int px0 = FloorDiv(m_window_ox, kEnergyPageCells);
     const int pz0 = FloorDiv(m_window_oz, kEnergyPageCells);
 
-    std::vector<std::uint16_t> win(static_cast<std::size_t>(n) * n, 0);
-    std::vector<std::uint32_t> next(static_cast<std::size_t>(n) * n, 0);
+    // Reuse a single dense channel across the sparse page projections.
+    core::FieldChannel channel(n, n, kKernel);
+    const auto win = channel.cells();
 
     for (int ch = 0; ch < m_channels; ++ch) {
         // Load the dense window for this channel (missing page == zeros).
@@ -254,53 +258,7 @@ void EnergyFieldState::DecayAndDiffuseWindow() {
             }
         }
         if (any) {
-            // Decay (one cadence step), then the pinned diffusion sweeps.
-            // SEALED window edge: an out-of-window neighbour contributes and
-            // receives nothing; the truncating outflow keeps the residue in
-            // the source, so the window total is conserved exactly (proving
-            // signal d: WindowEdgeConservation).
-            for (std::uint16_t& v : win)
-                v = DecayOnce(v);
-
-            for (int sweep = 0; sweep < kEnergyDiffuseIterations; ++sweep) {
-                std::fill(next.begin(), next.end(), 0u);
-                for (int z = 0; z < n; ++z) {
-                    for (int x = 0; x < n; ++x) {
-                        const std::size_t i =
-                            static_cast<std::size_t>(z) * n + static_cast<std::size_t>(x);
-                        const std::uint32_t v = win[i];
-                        if (v == 0)
-                            continue;
-                        const std::uint32_t out = v >> kEnergyDiffuseShift;
-                        std::uint32_t sent = 0;
-                        if (out > 0) {
-                            if (x > 0) {
-                                next[i - 1] += out;
-                                sent += out;
-                            }
-                            if (x + 1 < n) {
-                                next[i + 1] += out;
-                                sent += out;
-                            }
-                            if (z > 0) {
-                                next[i - static_cast<std::size_t>(n)] += out;
-                                sent += out;
-                            }
-                            if (z + 1 < n) {
-                                next[i + static_cast<std::size_t>(n)] += out;
-                                sent += out;
-                            }
-                        }
-                        next[i] += v - sent; // residue stays in the source
-                    }
-                }
-                // Post-sweep values provably fit uint16 (header proof:
-                // keep >= 12/16 v, inflow <= 4 * (65535 >> 4)), so this
-                // narrowing is exact — never a hidden saturation.
-                for (std::size_t i = 0; i < win.size(); ++i) {
-                    win[i] = static_cast<std::uint16_t>(next[i]);
-                }
-            }
+            channel.step();
 
             // Write back, creating pages only where nonzero values need
             // storage (diffusion spreading into a page-less area).
