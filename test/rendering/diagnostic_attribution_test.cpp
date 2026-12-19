@@ -355,9 +355,10 @@ TEST(GroundCoverContract, LeafCardsAreFiniteOutwardQuadsForSideAndPolarNormals) 
 
 TEST(DiagnosticAttribution, DefaultShaderTextIsUnchangedWithoutTheVariant) {
     // Record consumers and the shared flat record index extend the shader contract.
-    // Re-pinned for the four-contributor cap on packed ground material lanes.
+    // Re-pinned for the four-contributor cap on packed ground material lanes and the specular AA
+    // roughness widening of mapped normals.
     EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(Read("res/shaders/g_buffer.frag"))),
-              0x5d75e4690df96eebull);
+              0x396d4452d649f7e7ull);
     // Re-pinned for the elevation-driven twilight exposure and grass tint.
     EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(Read("res/shaders/foliage.frag"))),
               0xf32bbf0570bc103aull);
