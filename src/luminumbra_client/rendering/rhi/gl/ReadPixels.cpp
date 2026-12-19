@@ -77,6 +77,42 @@ bool Gl::color_attachment(u32 fbo, u32 index, Extent& extent, u32& texture) {
     extent = {static_cast<u32>(width), static_cast<u32>(height)};
     return true;
 }
+bool Gl::read_attachment(u32 fbo,
+                         u32 index,
+                         u32 width,
+                         u32 height,
+                         AttachmentFormat format,
+                         void* destination,
+                         std::size_t bytes) {
+    const bool wide = format == AttachmentFormat::RGBA32F;
+    const auto need = std::size_t{width} * height * 4 * (wide ? sizeof(float) : 1);
+    constexpr auto maximum = static_cast<u32>(std::numeric_limits<GLsizei>::max());
+    if (!fbo || !destination || !width || !height || width > maximum || height > maximum ||
+        bytes < need)
+        return false;
+    const ScopedReadBuffer read(fbo, GL_COLOR_ATTACHMENT0 + index);
+    const ScopedPack pack;
+    glReadPixels(0,
+                 0,
+                 static_cast<GLsizei>(width),
+                 static_cast<GLsizei>(height),
+                 GL_RGBA,
+                 wide ? GL_FLOAT : GL_UNSIGNED_BYTE,
+                 destination);
+    return glGetError() == GL_NO_ERROR;
+}
+bool Gl::read_texture_rgba32f(u32 texture, std::span<float> destination) {
+    constexpr auto maximum = static_cast<std::size_t>(std::numeric_limits<GLsizei>::max());
+    if (!texture || destination.empty() || destination.size_bytes() > maximum)
+        return false;
+    glGetTextureImage(texture,
+                      0,
+                      GL_RGBA,
+                      GL_FLOAT,
+                      static_cast<GLsizei>(destination.size_bytes()),
+                      destination.data());
+    return glGetError() == GL_NO_ERROR;
+}
 
 namespace {
 struct Transfer {

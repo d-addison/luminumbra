@@ -796,6 +796,19 @@ add_test(NAME WorldContentKitAdmission
             --checker "$<TARGET_FILE:world_content_kit_test>"
             --processor "$<TARGET_FILE:asset_processor>")
 
+if(TARGET kit_turntable)
+    add_dependencies(world_content_kit_test kit_turntable)
+    add_test(NAME WorldContentKitTurntableControls
+        COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/tools/assets/test_kit_turntable.py"
+                --processor "$<TARGET_FILE:asset_processor>" --renderer "$<TARGET_FILE:kit_turntable>")
+    # The existing Linux GCC test-evidence artifact includes test-artifacts.
+    add_test(NAME WorldContentKitTurntable
+        COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/tools/assets/kit_turntable.py"
+                --root "${CMAKE_BINARY_DIR}/turntable-inputs"
+                --output "${CMAKE_BINARY_DIR}/test-artifacts/kit-turntables"
+                --processor "$<TARGET_FILE:asset_processor>" --renderer "$<TARGET_FILE:kit_turntable>")
+endif()
+
 # Tree LOD selection remains independent of content acquisition.
 # under test (src/luminumbra_client/rendering/TreeLod.h) is OpenGL-free pure logic,
 # so this target needs no client lib / GL link -- just the include root + gtest.
