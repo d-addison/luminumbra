@@ -12,7 +12,7 @@ namespace {
 bool HasRuntimeAssets(const std::filesystem::path& path) {
     std::error_code ec;
     return std::filesystem::exists(path / "res/shaders/g_buffer.vert", ec) &&
-           std::filesystem::exists(path / "data/audio/music.bank.json", ec) &&
+           std::filesystem::exists(path / "data/common/albedo_calibration_reference.json", ec) &&
            std::filesystem::exists(path / "worlds/atlas/presets/default.json", ec);
 }
 
@@ -44,7 +44,7 @@ std::filesystem::path ResolveRuntimeRoot(const char* argv0,
         std::error_code error;
         bool has_files = true;
         for (const char* sentinel : {"res/shaders/g_buffer.vert",
-                                     "data/audio/music.bank.json",
+                                     "data/common/albedo_calibration_reference.json",
                                      "worlds/atlas/presets/default.json"}) {
             if (!std::filesystem::is_regular_file(explicit_root / sentinel, error) || error) {
                 has_files = false;
@@ -55,7 +55,7 @@ std::filesystem::path ResolveRuntimeRoot(const char* argv0,
             !std::filesystem::is_directory(explicit_root, error) || error || !has_files) {
             throw std::invalid_argument(
                 "--runtime-root must be an existing absolute directory containing "
-                "res/shaders/g_buffer.vert, data/audio/music.bank.json and "
+                "res/shaders/g_buffer.vert, data/common/albedo_calibration_reference.json and "
                 "worlds/atlas/presets/default.json: " +
                 explicit_root.string());
         }

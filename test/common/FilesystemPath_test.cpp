@@ -502,7 +502,7 @@ TEST(FilesystemPath, BareExecutableNameFindsRuntimeAssetsOutsideWorkingDirectory
     const InputFileRoot fixture;
     const auto package = fixture.path / "package";
     for (const char* sentinel : {"res/shaders/g_buffer.vert",
-                                 "data/audio/music.bank.json",
+                                 "data/common/albedo_calibration_reference.json",
                                  "worlds/atlas/presets/default.json"}) {
         const auto path = package / sentinel;
         fs::create_directories(path.parent_path());
@@ -562,7 +562,7 @@ TEST(FilesystemPath, ExplicitRuntimeRootBypassesDiscoveryAndRefusesIncompleteLay
     EXPECT_THROW(resolve(directory / "missing"), std::invalid_argument);
     EXPECT_THROW(resolve(directory), std::invalid_argument);
     for (const char* sentinel : {"res/shaders/g_buffer.vert",
-                                 "data/audio/music.bank.json",
+                                 "data/common/albedo_calibration_reference.json",
                                  "worlds/atlas/presets/default.json"}) {
         const auto path = directory / sentinel;
         fs::create_directories(path.parent_path());
@@ -570,7 +570,7 @@ TEST(FilesystemPath, ExplicitRuntimeRootBypassesDiscoveryAndRefusesIncompleteLay
     }
     EXPECT_EQ(resolve(directory), directory);
     for (const char* sentinel : {"res/shaders/g_buffer.vert",
-                                 "data/audio/music.bank.json",
+                                 "data/common/albedo_calibration_reference.json",
                                  "worlds/atlas/presets/default.json"}) {
         const auto path = directory / sentinel;
         fs::remove(path);

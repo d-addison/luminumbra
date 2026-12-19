@@ -37,8 +37,7 @@ std::string Id(const Json& value) {
 } // namespace
 
 std::string Canopy::Key(std::size_t role) {
-    return std::string("game-assets/") + kTreeImpostorAtlasName +
-           "/data/models/trees/tree_small_02_" + roles.at(role) + ".lmesh";
+    return TreeMeshPrefix() + roles.at(role) + ".lmesh";
 }
 
 Canopy Canopy::Compile(std::string_view document,
