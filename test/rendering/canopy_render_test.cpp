@@ -82,11 +82,10 @@ struct Stand {
         const std::array<unsigned char, 4> white{255, 255, 255, 255};
         glClearTexImage(materials.albedo, 0, GL_RGBA, GL_UNSIGNED_BYTE, white.data());
         materials.normal = materials.surface = materials.albedo;
-        materials.parts.fill({.albedoLayer = 0,
-                              .normalLayer = 0,
-                              .surfaceLayer = 0,
-                              .alphaTest = true,
-                              .doubleSided = true});
+        StaticModelTex part;
+        part.albedoLayer = part.normalLayer = part.surfaceLayer = 0;
+        part.alphaTest = part.doubleSided = true;
+        materials.parts.fill(part);
         atlas = BakeCanopyAtlas(*tree, materials);
     }
     void init(bool bound = true) {

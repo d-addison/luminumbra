@@ -3757,7 +3757,7 @@ void RenderPipeline::prepare_surface_weather(const Camera& camera) {
     auto& frame = m_surfaceWeather;
     frame.Prepare(weather.surface, weather.wetness);
     frame.roof = glm::vec4(0);
-    if (!weather.surface.tick && !weather.wetness)
+    if (!weather.surface.tick && weather.wetness <= 0.0f)
         return;
 
     // Coarse top-down sky visibility near the viewer. World-space samples

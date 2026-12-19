@@ -1978,7 +1978,6 @@ static bool ProcessMesh(const std::string& input_path,
     // through a library draw boundary. Vertex fetch preserves index order.
     if (bindings.ranges.size() > 1) {
         if (g_max_tris && optimized_indices.size() / 3 > g_max_tris) {
-            cgltf_free(data);
             return ImportError("matlib.lod", "Simplify separate material ranges with --primitive.");
         }
     } else {
@@ -2043,6 +2042,9 @@ static bool ProcessMesh(const std::string& input_path,
 
     if (!Luminumbra::Kit::WriteStaticMesh(output_path, optimized_vertices, optimized_indices))
         return false;
+    // Material bindings describe the main mesh only; LOD levels reuse its pin.
+    if (!bindings.Write(output_path, library.pin, optimized_indices.size()))
+        return ImportError("mesh.output", "Failed to write static mesh or material bindings.");
     std::cout << "Successfully processed '" << input_path << "' -> '" << output_path << "'"
               << std::endl;
     std::cout << "  - Vertices: " << master_raw_vertices.size() << " -> " << unique_vertex_count
@@ -2097,7 +2099,6 @@ bool Luminumbra::Kit::WriteStaticMesh(const std::string& output_path,
         try {
             wear = luminumbra::authoring::BakeWear(wearPositions, wearNormals, optimized_indices);
         } catch (const std::exception& error) {
-            cgltf_free(data);
             return ImportError("mesh.wear", error.what());
         }
     }
@@ -2125,10 +2126,8 @@ bool Luminumbra::Kit::WriteStaticMesh(const std::string& output_path,
                       static_cast<std::streamsize>(wear.size() * sizeof(wear[0])));
     }
     outFile.close();
-    if (!outFile || !bindings.Write(output_path, library.pin, optimized_indices.size())) {
-        cgltf_free(data);
-        return ImportError("mesh.output", "Failed to write static mesh or material bindings.");
-    }
+    if (!outFile)
+        return ImportError("mesh.output", "Failed to write static mesh.");
 
     return static_cast<bool>(outFile);
 }

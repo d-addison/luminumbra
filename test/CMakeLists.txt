@@ -118,15 +118,22 @@ target_include_directories(terrain_analysis PUBLIC ../src ${CMAKE_CURRENT_SOURCE
 target_compile_definitions(terrain_analysis PUBLIC LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
 luminumbra_configure_first_party_target(terrain_analysis)
 
+# Waterfall site detection is shared by the atlas feature and waterfall visual tests.
+add_library(waterfall_detect_test_support STATIC
+    ../src/luminumbra_client/rendering/WaterfallDetect.cpp
+)
+target_include_directories(waterfall_detect_test_support PUBLIC ../src ../src/luminumbra_client)
+target_link_libraries(waterfall_detect_test_support PUBLIC luminumbra_common)
+luminumbra_configure_first_party_target(waterfall_detect_test_support)
+
 add_executable(atlas_features_test
     rendering/atlas_emission_test.cpp
     rendering/atlas_fall_test.cpp
-    ../src/luminumbra_client/rendering/WaterfallDetect.cpp
     rendering/liquid_body_test.cpp
 )
 target_include_directories(atlas_features_test PRIVATE ../src ../src/luminumbra_client)
 target_compile_definitions(atlas_features_test PRIVATE LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
-target_link_libraries(atlas_features_test PRIVATE gtest_main luminumbra_common)
+target_link_libraries(atlas_features_test PRIVATE gtest_main waterfall_detect_test_support)
 luminumbra_configure_first_party_target(atlas_features_test)
 
 add_executable(terrain_report diagnostics/terrain_report.cpp)
@@ -1834,12 +1841,11 @@ else()
 endif()
 
 # WaterfallVisual gate. Determinism (DetectWaterfalls same-seed ->
-# same-sites) + a sheet/spray/foam render capture at a detected site. Compiles
-# the render-side WaterfallDetect.cpp directly (it depends only on
-# luminumbra_common's world queries + glm), plus a GL context for the capture.
+# same-sites) + a sheet/spray/foam render capture at a detected site. Links the
+# render-side WaterfallDetect.cpp through waterfall_detect_test_support (it
+# depends only on luminumbra_common's world queries + glm), plus a GL context.
 add_executable(waterfall_visual_test
     rendering/waterfall_visual_test.cpp
-../src/luminumbra_client/rendering/WaterfallDetect.cpp
 )
 
 target_compile_definitions(waterfall_visual_test PRIVATE
@@ -1854,7 +1860,7 @@ target_include_directories(waterfall_visual_test PRIVATE
 
 target_link_libraries(waterfall_visual_test PRIVATE
     gtest_main
-    luminumbra_common
+    waterfall_detect_test_support
     glfw
     glad
     glm
