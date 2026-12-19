@@ -19,6 +19,7 @@
 #include <fstream>
 #include <ios>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -110,7 +111,7 @@ protected:
             glfwTerminate();
         }
     }
-    static std::string Source(const std::string& filename) {
+    static std::string RawSource(const std::string& filename) {
         std::ifstream file(std::filesystem::path(LUMINUMBRA_SOURCE_ROOT) / filename,
                            std::ios::binary);
         if (!file) {
@@ -125,7 +126,53 @@ protected:
             ADD_FAILURE() << filename << ": unreadable or oversized shader";
             return {};
         }
-        const std::string source(sourceBytes.data(), static_cast<std::size_t>(file.gcount()));
+        return std::string(sourceBytes.data(), static_cast<std::size_t>(file.gcount()));
+    }
+    // Mirrors the engine shader loader: a whole-line #include "name" is replaced by
+    // the named file from the including file's directory.
+    static std::string ExpandIncludes(const std::string& filename, int depth = 0) {
+        if (depth > 8) {
+            ADD_FAILURE() << filename << ": shader includes nest too deeply";
+            return {};
+        }
+        const std::string raw = RawSource(filename);
+        constexpr std::string_view prefix = "#include \"";
+        const std::string directory =
+            std::filesystem::path(filename).parent_path().generic_string();
+        std::string expanded;
+        std::size_t begin = 0;
+        while (begin < raw.size()) {
+            std::size_t end = raw.find('\n', begin);
+            const bool hasNewline = end != std::string::npos;
+            if (!hasNewline) {
+                end = raw.size();
+            }
+            std::string_view line(raw.data() + begin, end - begin);
+            if (line.ends_with('\r')) {
+                line.remove_suffix(1);
+            }
+            if (line.starts_with(prefix) && line.size() > prefix.size() + 1 &&
+                line.ends_with('"')) {
+                const std::string name(line.substr(prefix.size(), line.size() - prefix.size() - 1));
+                expanded += ExpandIncludes(directory + "/" + name, depth + 1);
+                if (hasNewline && !expanded.ends_with('\n')) {
+                    expanded.push_back('\n');
+                }
+            } else {
+                expanded.append(raw, begin, end - begin);
+                if (hasNewline) {
+                    expanded.push_back('\n');
+                }
+            }
+            begin = end + 1;
+        }
+        return expanded;
+    }
+    static std::string Source(const std::string& filename) {
+        const std::string source = ExpandIncludes(filename);
+        if (source.empty()) {
+            return {};
+        }
         const char* output = std::getenv("LUMINUMBRA_SHADER_SCENE_OUTPUT");
         if (output == nullptr) {
             ADD_FAILURE() << "Missing scene output directory";
