@@ -70,21 +70,22 @@ class ShaderInstallClosureTests(unittest.TestCase):
         self.assertEqual(sorted(identity_shaders(text)), sorted(installed_shaders(text)))
 
     def test_detector_reports_an_uninstalled_include(self):
-        sources = {"a.frag": '#version 330\n#include "b.glsl"\n', "b.glsl": '#include "c.glsl"\n',
-                   "c.glsl": "// leaf\n"}
-        self.assertEqual(missing_includes(["a.frag"], sources.get),
-                         [("a.frag", "b.glsl"), ("b.glsl", "c.glsl")])
-        self.assertEqual(missing_includes(["a.frag", "b.glsl", "c.glsl"], sources.get), [])
+        # Fixture bodies are synthetic; the names are real shaders so reference checks resolve them.
+        top, middle, leaf = "lighting_pass.frag", "far_world_position.glsl", "config_constants.gen.glsl"
+        sources = {top: f'#version 330\n#include "{middle}"\n', middle: f'#include "{leaf}"\n', leaf: "// leaf\n"}
+        self.assertEqual(missing_includes([top], sources.get), [(middle, leaf), (top, middle)])
+        self.assertEqual(missing_includes([top, middle, leaf], sources.get), [])
 
     def test_parser_reads_only_the_shader_install_block(self):
+        first, second = "static_asset.vert", "static_asset.frag"
         text = ('install(FILES "${STATIC_PREVIEW_ROOT}/include/x/H.h"\n    DESTINATION include/x)\n'
-                'install(FILES "${STATIC_PREVIEW_ROOT}/res/shaders/a.frag"\n'
-                '              "${STATIC_PREVIEW_ROOT}/res/shaders/b.glsl"\n'
+                f'install(FILES "${{STATIC_PREVIEW_ROOT}}/res/shaders/{first}"\n'
+                f'              "${{STATIC_PREVIEW_ROOT}}/res/shaders/{second}"\n'
                 f'    DESTINATION {SHADER_DESTINATION} COMPONENT StaticPreview)\n'
-                'foreach(shader IN ITEMS a.frag b.glsl)\n'
+                f'foreach(shader IN ITEMS {first} {second})\n'
                 '    list(APPEND PREVIEW_IDENTITY_INPUTS "${STATIC_PREVIEW_ROOT}/res/shaders/${shader}")\n')
-        self.assertEqual(installed_shaders(text), ["a.frag", "b.glsl"])
-        self.assertEqual(identity_shaders(text), ["a.frag", "b.glsl"])
+        self.assertEqual(installed_shaders(text), [first, second])
+        self.assertEqual(identity_shaders(text), [first, second])
 
 
 if __name__ == "__main__":
