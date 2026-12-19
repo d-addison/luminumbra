@@ -1211,9 +1211,9 @@ void observation_record_boundaries() {
     // This template limit fits size_t, but this allocation cannot fit the
     // allocator's difference/byte bound. Refuse before attempting allocation.
     using LargeRecords = ObservationRecords<unsigned char, std::numeric_limits<std::size_t>::max()>;
-    LargeRecords small(1);
-    small.append(7);
-    require(small.at(0) == 7 && small.remaining() == 0);
+    LargeRecords small_records(1);
+    small_records.append(7);
+    require(small_records.at(0) == 7 && small_records.remaining() == 0);
     require_exception<std::invalid_argument>(
         [] { (void)LargeRecords(std::numeric_limits<std::size_t>::max()); });
     ObservationRecords<FailingObservation, 2> failing(2);

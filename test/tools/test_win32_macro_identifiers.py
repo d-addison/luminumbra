@@ -357,6 +357,43 @@ class Win32MacroIdentifiers(unittest.TestCase):
         self.assertEqual(offenders, [], "Win32 headers define these names as macros; "
                          "rename the identifiers")
 
+    def test_windows_including_tests_use_no_win32_macro_identifiers(self):
+        # Any test that directly or transitively includes <windows.h> fails on
+        # MSVC and MSYS2 if it uses Win32 macro names such as `far` or `small`.
+        include_pattern = re.compile(r'#\s*include\s*[<"]([^>"]+)[>"]')
+        windows_pattern = re.compile(r'#\s*include\s*<windows\.h>', re.IGNORECASE)
+        sources: dict[str, str] = {}
+        by_suffix: dict[str, list[str]] = {}
+        for directory in ("src", "include", "test"):
+            for path in sorted((ROOT / directory).rglob("*")):
+                if path.suffix not in SOURCE_SUFFIXES or not path.is_file():
+                    continue
+                rel = path.relative_to(ROOT).as_posix()
+                sources[rel] = path.read_text(encoding="utf-8", errors="replace")
+                parts = rel.split("/")
+                for index in range(len(parts)):
+                    by_suffix.setdefault("/".join(parts[index:]), []).append(rel)
+        windows_users = {rel for rel, text in sources.items() if windows_pattern.search(text)}
+        changed = True
+        while changed:
+            changed = False
+            for rel, text in sources.items():
+                if rel in windows_users:
+                    continue
+                for include in include_pattern.findall(text):
+                    normalized = include.replace("../", "").lstrip("./")
+                    if any(candidate in windows_users for candidate in by_suffix.get(normalized, ())):
+                        windows_users.add(rel)
+                        changed = True
+                        break
+        offenders = []
+        for rel in sorted(windows_users):
+            if not rel.startswith("test/"):
+                continue
+            offenders.extend(f"{rel}:{line}: {word}" for line, word in banned_identifiers(sources[rel]))
+        self.assertEqual(offenders, [], "tests that transitively include <windows.h> cannot use "
+                         "Win32 macro identifiers; rename them")
+
 
 if __name__ == "__main__":
     unittest.main()
