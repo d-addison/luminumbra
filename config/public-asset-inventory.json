@@ -1688,10 +1688,10 @@
       "source": "Luminumbra test fixtures"
     },
     {
-      "bytes": 2751,
+      "bytes": 3103,
       "license": "MIT",
       "path": "test/fixtures/world_content/kit_browser.py",
-      "sha256": "082483c7bbb2ab8e237856b6a56a6fc74288e9cbd7d08008c50d993fbbfddbf5",
+      "sha256": "ef8a7d9ed140e37b96c1760193ba371c35cc2f2525866b8d7300c35e77ad3701",
       "source": "Luminumbra test fixtures"
     },
     {
