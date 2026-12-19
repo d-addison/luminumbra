@@ -54,6 +54,14 @@ up to 64 to the stereo mix. Contacts, footsteps, warnings and events take
 priority, then lower site IDs win ties. Other spatial calls use their handle
 as the ID. A displaced loop can resume when capacity returns.
 
+## Atlas surface and cover fixtures
+
+Each of the nine scatter keys in `data/common/foliage/scatter_set.json`
+has two rooted card shapes. These are hand-authored stand-ins. The kit GLBs
+encode distance levels and do not count as producer variations. The selection
+test checks all 18 shapes without changing key shares or candidate density.
+The full-ring test counts submitted triangles and draws on both paths.
+
 ## Living plant variants
 
 The pinned `atlas-fixture-v1` shares `near.glb` and `far.glb` across scatter
@@ -72,8 +80,9 @@ patch rustle across bands and distance levels.
 | `sungourd` | `scrub` |
 | `wheat` | `tuft` |
 
-Until those variants arrive, the client uses procedural stand-ins from
-`plant_visual` in `data/common/foliage/scatter_set.json`. Each
+The client uses procedural stand-ins from `plant_visual` in the selected
+`scatter_set.json`. The [optional foliage pack](@ref optional-foliage-profiles)
+supplies authored mappings. The engine palette maps two synthetic species. Each
 `luminumbra.plant_visual.v1` row names a species and a cover profile.
 Its three scale factors apply to the plant's current growth stage. Standing
 biomass below 25% selects grazed, 25% to below 75% selects recovering, and

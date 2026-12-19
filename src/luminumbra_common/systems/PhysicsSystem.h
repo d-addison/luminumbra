@@ -76,6 +76,10 @@ public:
     void startup();
     void shutdown();
     void update(float delta_time);
+    // Owner-thread diagnostic across all callers, including the outer host.
+    [[nodiscard]] std::uint64_t solver_steps() const noexcept {
+        return m_solver_steps;
+    }
     struct WorkItems {
         std::uint64_t bodies = 0;
         std::uint64_t characters = 0;
@@ -473,6 +477,7 @@ private:
     void record_body_allocation(JPH::BodyID id);
     void record_body_release(JPH::BodyID id);
     WorkItems m_work_items{};
+    std::uint64_t m_solver_steps = 0;
     // Independent ownership, released only after all Jolt resources.
     std::unique_ptr<JoltRuntimeLease> m_runtime_lease;
     // Jolt core components

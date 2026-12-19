@@ -1059,6 +1059,17 @@ def cmake_xvfb_commands(source):
             yield command
 
 
+def cmake_xvfb_run_variables(source):
+    """Variables set by find_program(<VAR> xvfb-run) carry xvfb-run argv semantics."""
+    source = re.sub(r"(?m)#.*$", "", source)
+    names = set()
+    for match in re.finditer(r"\bfind_program\s*\(([^)]*)\)", source, re.IGNORECASE):
+        tokens = shlex.split(match[1])
+        if len(tokens) > 1 and "xvfb-run" in tokens[1:]:
+            names.add("${" + tokens[0] + "}")
+    return names
+
+
 def aggregate_invalid_expression(producer):
     expression = ("needs.changes.result != 'success' || "
                   f"(needs.{producer}.result != 'success' && needs.{producer}.result != 'skipped')")
@@ -1588,9 +1599,10 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
             source = path.read_text(encoding="utf-8")
             if "xvfb" not in source.lower():
                 continue
+            wrappers = cmake_xvfb_run_variables(source)
             for command in cmake_xvfb_commands(source):
                 with self.subTest(path=path.relative_to(ROOT), command=command):
-                    if command[0].rsplit("/", 1)[-1] == "xvfb-run":
+                    if command[0].rsplit("/", 1)[-1] == "xvfb-run" or command[0] in wrappers:
                         self.assertTrue(xvfb_run_has_noreset(command))
                     else:
                         self.assertIn("-noreset", command)
@@ -1614,6 +1626,17 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
         self.assertFalse(xvfb_run_has_noreset(['xvfb-run', '--', 'ctest', '-s', '-noreset']))
         with self.assertRaises(ValueError):
             list(xvfb_run_commands('xvfb-run -s "unfinished'))
+
+    def test_xvfb_detector_resolves_cmake_xvfb_run_variables(self):
+        source = ('find_program(LOCAL_XVFB_RUN xvfb-run)\nfind_program(LOCAL_XVFB Xvfb)\n'
+                  '# find_program(IGNORED_XVFB_RUN xvfb-run)\n')
+        self.assertEqual(cmake_xvfb_run_variables(source), {"${LOCAL_XVFB_RUN}"})
+        good, = cmake_xvfb_commands(
+            'add_test(NAME A COMMAND "${LOCAL_XVFB_RUN}" -a -s "-screen 0 64x64x24 -noreset" t)')
+        self.assertTrue(xvfb_run_has_noreset(good))
+        self.assertNotIn("-noreset", good)
+        bad, = cmake_xvfb_commands('add_test(NAME A COMMAND "${LOCAL_XVFB_RUN}" -a t -noreset)')
+        self.assertFalse(xvfb_run_has_noreset(bad))
 
     def test_xvfb_detector_reads_only_workflow_run_scalars(self):
         for scalar in ('|', '|-', '|+', '>', '>-', '>+'):
@@ -2334,6 +2357,27 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
                 self.assertEqual(enabled, 2, f"fast configures leave {target} disabled ({option})")
         self.assertIn("LUMINUMBRA_RECOVERY_LAB", gated)
 
+    def test_wide_strict_selections_feed_a_bounded_matrix_on_pr_and_push(self):
+        blocks = jobs(self.workflows["ci.yml"])
+        fast = blocks["fast-compile"]
+        plan = next(step for step in steps(fast) if "strict_ratchet.py" in step)
+        self.assertIn('--shard-output "$GITHUB_OUTPUT"', plan)
+        self.assertEqual(value(plan, "if", 8), "steps.route.outputs.native != 'false'")
+        self.assertEqual(value(plan, "id", 8), "strict")
+        self.assertIn("matrix: ${{ steps.strict.outputs.matrix }}", fast)
+        self.assertIn("sharded: ${{ steps.strict.outputs.sharded }}", fast)
+        worker = blocks["strict-shard"]
+        self.assertEqual(value(worker, "needs", 4), "fast-compile")
+        self.assertEqual(value(worker, "if", 4), "needs.fast-compile.outputs.sharded == 'true'")
+        self.assertEqual(value(worker, "timeout-minutes", 4), "35")
+        self.assertIn("fail-fast: false", worker)
+        self.assertIn("matrix: ${{ fromJSON(needs.fast-compile.outputs.matrix) }}", worker)
+        self.assertIn("SHARD: ${{ toJSON(matrix) }}", worker)
+        self.assertIn('strict_ratchet.py --shard "$SHARD"', worker)
+        self.assertIn("--jobs 2 --time-budget-seconds 600", worker)
+        self.assertNotIn("--max-pairs", worker + plan)
+        self.assertNotIn("continue-on-error", worker)
+
     def test_fast_lane_has_bounded_caches_and_no_required_consumers(self):
         blocks = jobs(self.workflows["ci.yml"])
         fast = blocks["fast-compile"]
@@ -2347,7 +2391,7 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
         self.assertTrue(all("path: scratch/fast-deps\n" in step for step in cache_steps))
         self.assertIn("Advisory during warning and duration calibration; never a required gate.", fast)
         for name, job in blocks.items():
-            if name != "fast-compile":
+            if name not in ("fast-compile", "strict-shard"):
                 self.assertNotIn("fast-compile", value(job, "needs", 4) or "")
         for workflow in ("asan.yml", "performance.yml"):
             self.assertNotIn("fast-compile", self.workflows[workflow])
@@ -2595,7 +2639,7 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
         }
         actual = jobs(self.workflows["ci.yml"])
         self.assertTrue(all(not key.startswith("windows-") for key in actual))
-        self.assertEqual(set(actual), set(expected) | {"fast-compile", "python-contracts"})
+        self.assertEqual(set(actual), set(expected) | {"fast-compile", "strict-shard", "python-contracts"})
         for name, digest in expected.items():
             self.assertEqual(hashlib.sha256(actual[name].encode()).hexdigest(), digest, name)
         builder = jobs((ROOT / ".github/workflows/linux-gcc-qualification-build.yml").read_text(encoding="utf-8"))["build"]

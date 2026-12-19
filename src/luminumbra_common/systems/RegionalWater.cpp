@@ -929,8 +929,11 @@ WaterKernels::Result Transaction::StepInterior(ChunkID id,
         }
         auto& entry = FindEntry(id);
         auto& grid = *entry.grid;
-        const auto result = m_source_activity ? Activity(entry).StepInterior(grid, shield, inputs)
-                                              : WaterKernels::StepInterior(grid, shield, inputs);
+        // Source-free interiors keep their existing cadence and calm accounting,
+        // even when a different chunk in the same transaction has a spring.
+        const auto result = m_source_activity && Activity(entry).cells_captured() != 0
+                                ? Activity(entry).StepInterior(grid, shield, inputs)
+                                : WaterKernels::StepInterior(grid, shield, inputs);
         Account(result, grid);
         entry.mesh_invalidated = entry.mesh_invalidated || result.water_mesh_invalidated;
         entry.interior_stepped = true;
@@ -948,7 +951,10 @@ WaterKernels::Result Transaction::StepFace(ChunkID positive, ChunkID other, bool
         auto& a = *a_entry.grid;
         auto& b = *b_entry.grid;
         if (m_source_activity) {
-            if (!Activity(a_entry).Capture(a) || !Activity(b_entry).Capture(b)) {
+            // A completed interior already owns cadence for this tick. Only
+            // border-only endpoints still need a baseline before this seam.
+            if ((!a_entry.interior_stepped && !Activity(a_entry).Capture(a)) ||
+                (!b_entry.interior_stepped && !Activity(b_entry).Capture(b))) {
                 Refuse();
             }
             const auto result = WaterKernels::StepSharedFace(a, b, is_x);
@@ -1118,12 +1124,12 @@ void Transaction::Inject(const Source& source) {
 
 void Transaction::FinishInterior(ChunkID id) {
     try {
-        if (m_source_activity) {
+        auto& entry = FindEntry(id);
+        if (m_source_activity && Activity(entry).cells_captured() != 0) {
             // Finalization is deferred until every seam and injection is staged.
-            static_cast<void>(FindEntry(id));
             return;
         }
-        auto& grid = Grid(id);
+        auto& grid = *entry.grid;
         // Only interior visits advance calm time. Later seam flux can wake either endpoint.
         if (grid.max_water_delta_last_tick < 0.0001f) {
             grid.ticks_below_threshold = std::min(grid.ticks_below_threshold, 119) + 1;
@@ -1459,11 +1465,7 @@ void WaterSystem::ExecuteRegionalPlan(const RegionalWater::Plan& plan,
                                       std::vector<world::RegionWork>& completed,
                                       std::size_t source_count) {
     RegionalWater::Transaction stage;
-    if constexpr (WaterKernels::kSourceInclusiveActivity) {
-        stage.BeginSourceActivity(ledger, tick, participants, plan.regions);
-    } else {
-        stage.Begin(ledger, tick, participants, plan.regions);
-    }
+    stage.BeginSourceActivity(ledger, tick, participants, plan.regions);
     RegionalWork result;
     result.global_windows = plan.global_windows;
     result.border_windows = plan.border_windows;

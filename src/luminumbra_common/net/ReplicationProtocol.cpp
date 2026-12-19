@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <iterator>
 #include <limits>
+#include <span>
 #include <utility>
 
 #include "LockstepSession.h"
@@ -669,6 +670,46 @@ std::optional<std::size_t> SnapshotEncodedSize(std::size_t entity_count,
 
 namespace {
 
+// Writes little-endian fields into a buffer sized up front. The snapshot
+// encoder knows its exact frame size, so it writes in place instead of
+// appending; GCC 15 reported -Wfree-nonheap-object on the inlined append path.
+class FixedWriter {
+public:
+    explicit FixedWriter(std::span<std::uint8_t> out)
+        : m_out(out) {}
+    void U8(std::uint8_t v) {
+        if (m_pos < m_out.size())
+            m_out[m_pos] = v;
+        ++m_pos;
+    }
+    void U16(std::uint16_t v) {
+        U8(static_cast<std::uint8_t>(v & 0xFF));
+        U8(static_cast<std::uint8_t>((v >> 8) & 0xFF));
+    }
+    void U32(std::uint32_t v) {
+        for (std::size_t i = 0; i < 4; ++i)
+            U8(static_cast<std::uint8_t>((v >> (8 * i)) & 0xFF));
+    }
+    void U64(std::uint64_t v) {
+        for (std::size_t i = 0; i < 8; ++i)
+            U8(static_cast<std::uint8_t>((v >> (8 * i)) & 0xFF));
+    }
+    void I16(std::int16_t v) {
+        U16(static_cast<std::uint16_t>(v));
+    }
+    void I32(std::int32_t v) {
+        U32(static_cast<std::uint32_t>(v));
+    }
+    // True when exactly the whole buffer was written.
+    [[nodiscard]] bool Complete() const {
+        return m_pos == m_out.size();
+    }
+
+private:
+    std::span<std::uint8_t> m_out;
+    std::size_t m_pos = 0;
+};
+
 template<typename EntityReader>
 std::vector<std::uint8_t> EncodeSnapshotEntities(const SnapshotMsg& m,
                                                  std::size_t entity_count,
@@ -676,32 +717,35 @@ std::vector<std::uint8_t> EncodeSnapshotEntities(const SnapshotMsg& m,
     const auto frame_size = SnapshotEncodedSize(entity_count, m.removed_ids.size());
     if (!frame_size || *frame_size > kMaxFramePayloadBytes)
         return {};
-    // Reserve only after checking the complete size, before reading any entities.
-    std::vector<std::uint8_t> p;
-    p.reserve(*frame_size);
-    PutU8(p, static_cast<std::uint8_t>(ReplMessageType::Snapshot));
-    PutU32(p, static_cast<std::uint32_t>(*frame_size - 5u));
-    PutU64(p, m.server_tick);
-    PutU32(p, m.snapshot_seq);
-    PutU32(p, m.delta_from_seq);
-    PutU64(p, m.acked_usercmd_tick);
-    PutU32(p, static_cast<std::uint32_t>(entity_count));
+    // Size only after checking the complete size, before reading any entities.
+    std::vector<std::uint8_t> p(*frame_size);
+    FixedWriter w(p);
+    w.U8(static_cast<std::uint8_t>(ReplMessageType::Snapshot));
+    w.U32(static_cast<std::uint32_t>(*frame_size - 5u));
+    w.U64(m.server_tick);
+    w.U32(m.snapshot_seq);
+    w.U32(m.delta_from_seq);
+    w.U64(m.acked_usercmd_tick);
+    w.U32(static_cast<std::uint32_t>(entity_count));
     for (std::size_t i = 0; i < entity_count; ++i) {
         const ReplEntityState& e = read_entity(i);
-        PutU32(p, e.entity_id);
-        PutI32(p, e.px_mm);
-        PutI32(p, e.py_mm);
-        PutI32(p, e.pz_mm);
-        PutI16(p, e.yaw_mrad);
-        PutU8(p, e.flags);
-        PutU16(p, e.type_id);
-        PutU8(p, e.anim_state);
-        PutU8(p, e.anim_phase);
+        w.U32(e.entity_id);
+        w.I32(e.px_mm);
+        w.I32(e.py_mm);
+        w.I32(e.pz_mm);
+        w.I16(e.yaw_mrad);
+        w.U8(e.flags);
+        w.U16(e.type_id);
+        w.U8(e.anim_state);
+        w.U8(e.anim_phase);
     }
-    PutU32(p, static_cast<std::uint32_t>(m.removed_ids.size()));
+    w.U32(static_cast<std::uint32_t>(m.removed_ids.size()));
     for (std::uint32_t id : m.removed_ids) {
-        PutU32(p, id);
+        w.U32(id);
     }
+    // The size formula and the field list must agree; refuse a mismatched frame.
+    if (!w.Complete())
+        return {};
     return p;
 }
 

@@ -50,7 +50,7 @@ protected:
         ASSERT_NO_FATAL_FAILURE(FoliageRebuildTest::SetUp());
         ASSERT_TRUE(state.live.load(palette));
         pass.init_buffers();
-        ASSERT_NE(pass.vertex_buffer(), 0u);
+        ASSERT_TRUE(pass.has_buffers());
     }
     void TearDown() override {
         pass.destroy_buffers();
@@ -64,13 +64,7 @@ protected:
     // The trace keeps the growth stage and topology fixed. Inspect the actual
     // world-space vertices so a cache-key change alone cannot satisfy it.
     std::vector<PlantProcgenPass::Vertex> Vertices() const {
-        const auto vertices = pass.vertex_buffer();
-        GLint bytes = 0;
-        glGetNamedBufferParameteriv(vertices, GL_BUFFER_SIZE, &bytes);
-        std::vector<PlantProcgenPass::Vertex> mesh(static_cast<std::size_t>(bytes) /
-                                                   sizeof(PlantProcgenPass::Vertex));
-        glGetNamedBufferSubData(
-            vertices, 0, static_cast<GLsizeiptr>(mesh.size() * sizeof(mesh.front())), mesh.data());
+        auto mesh = pass.read_vertex_store();
         EXPECT_EQ(glGetError(), GL_NO_ERROR);
         return mesh;
     }

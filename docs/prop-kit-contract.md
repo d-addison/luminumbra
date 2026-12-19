@@ -2,8 +2,9 @@
 
 This page is the producer-facing contract for placeable props: the physical
 material registry, the `prop` part kind in the asset kit, and the GLB profiles that
-admit glass, emission and static morph targets. It states what the engine validates
-today and, separately, what the renderer draws today.
+admit glass, emission and static morph targets, plus the detail budgets and LOD
+rules every kit mesh follows. It states what the engine validates today and,
+separately, what the renderer draws today.
 
 ## Physical material registry {#prop-kit-physical-materials}
 
@@ -273,6 +274,166 @@ primitive, base attributes limited to POSITION, NORMAL and TEXCOORD_0, and no
 sparse data, skin, animation, tangent, vertex colour or extra UV set. Mesh weights,
 when present, have one entry per target. The `ordinary` and `kit` profiles still
 refuse morph targets.
+
+## Detail budgets and LOD rules {#prop-kit-detail-budgets}
+
+These are the owner's budgets for every kit mesh and texture set. Today
+only the rig checker (`tools/blender/prop_rig.py`) enforces a triangle cap,
+the placed default chain, for every rigged prop. Admission,
+the generator and the renderer adopt the remaining rows in later slices;
+until then the rows are targets for producers, not admission rules. Count
+compiled indexed triangles over all visible pieces of each legal state,
+including repeated modules. Counts never decide existence, contact or
+inventory.
+
+### Triangle budgets {#prop-kit-triangle-budgets}
+
+LOD1 to LOD3 follow the 60 / 35 / 20 percent chain of LOD0, the same ratios
+the engine generator uses. Every static chain ends in a LOD4 of at most 600
+triangles (see the [far tail](@ref prop-kit-far-tail)).
+
+| Role | Tier | LOD0 / LOD1 / LOD2 / LOD3 | LOD4 | GTX 1060 tier |
+| --- | --- | --- | --- | --- |
+| Held item | Default | 30,000 / 18,000 / 10,500 / 6,000 | ≤600 | Same as desktop |
+| Held item | Hero, opt-in | 60,000 / 36,000 / 21,000 / 12,000 | ≤600 | Draws LOD1 where other tiers draw LOD0 |
+| Placed prop | Default | 12,000 / 7,200 / 4,200 / 2,400 | ≤600 | Same as desktop |
+| Placed prop | Hero, opt-in | 24,000 / 14,400 / 8,400 / 4,800 | ≤600 | One LOD coarser at every distance |
+
+A part opts into the hero tier per part. The planned field is `detail_tier`
+(`default` or `hero`). The closed `luminumbra.asset_kit.v2` schema refuses
+it until admission adopts it, so hero parts wait for that slice. Hero is for
+a few flagship items, not a whole kit.
+
+All held items in one view share a budget of **150,000 submitted triangles**,
+including every shadow pass. Held items cast shadows from LOD2. A held item
+that is dropped or placed in the world uses the placed rules and switch
+distances from then on.
+
+### Characters and creatures {#prop-kit-character-budgets}
+
+| Role | LOD0 cap | Lowest LOD |
+| --- | --- | --- |
+| Player or NPC | 50,000 | 5,000 to 8,000 |
+| Large or hero creature | 50,000 | 5,000 to 8,000 |
+| Creature or mob | 35,000 | At most 5,600 |
+
+Characters keep the 100 / 60 / 35 / 20 percent chain of their role cap and
+add a LOD4 only when LOD3 is still above the lowest-LOD target. A chain such
+as 40,000 / 20,000 / 10,000 / 4,000 fits the large-creature tier without a
+LOD4. Skin cost shrinks with each level: up to 4 influences per vertex at
+LOD0 and LOD1, 2 at LOD2 and 1 at LOD3 and LOD4 (proposed). Coarser levels
+merge leaf bones such as fingers, face and twist bones into their parents;
+the body controller work sets the bone caps per level. The placed
+representation of worn gear still meets the placed caps.
+
+### Texture sets {#prop-kit-texture-budgets}
+
+| Role | Material set | Density at LOD0 |
+| --- | --- | --- |
+| Held item, default | Up to 2,048 × 2,048 per map | 2,048 px/m |
+| Held item, hero | Up to 4,096 × 4,096 per map | 2,048 px/m or more |
+| Placed prop | Sized by density | 512 px/m |
+
+A 4k set costs about 64 MiB of video memory against about 16 MiB at 2k. On the
+6 GB tier the engine streams hero held sets one mip down. Under memory
+pressure the engine follows the player's texture pool setting, then lowers
+mips automatically, then biases LOD, and shows the state on an on-screen VRAM
+meter. It never silently drops a mesh LOD first.
+
+Compressed kit textures are KTX2 in one of two admitted forms. The
+first-party default is direct BC payloads with Zstd supercompression: BC7 for
+colour, BC5 for normals, BC4 for single-channel masks and BC6H for HDR data,
+uploaded without transcoding. Basis Universal (`KHR_texture_basisu`) is also
+admitted and is transcoded at load. The asset processor emits either form per
+kit or per texture, and admission checks that the stored format matches the
+declared map kind. Meshes may use `EXT_meshopt_compression` with
+`KHR_mesh_quantization`. Draco is not admitted. PNG and uncompressed GLB
+buffers stay admitted.
+
+### LOD error and switch distances {#prop-kit-lod-error}
+
+Each LOD has a maximum geometric deviation `e` in metres from LOD0. The
+allowed on-screen error is **2 px for world props and characters** and **1 px
+for held items and hero props**. The engine derives each switch distance from
+`e` and the live projection:
+
+`d = e × (screen_height_px / (2 × tan(fov_y / 2))) / allowed_px`
+
+At 1080p and a 60° vertical field of view this is about `467 × e` at 2 px
+and `935 × e` at 1 px. A LOD with 5 mm deviation switches at about 2.3 m as
+a world prop and 4.7 m as a held item. The field of view is the live one,
+including aiming down sights and zoom, so a 2× zoom doubles every switch
+distance. Held items stay at LOD0 while aiming down sights.
+
+A part may declare the deviation for each authored LOD as an optional
+`max_deviation_m` on its LOD row (planned, refused by the closed v2 schema
+until admission adopts it). Values are finite, positive and non-decreasing
+by level. A generated level records its own error, which the engine converts
+to metres. A LOD without a known deviation keeps today's distance selection.
+
+The generator targets about 1 px of error at each switch distance, with the
+allowed error above as the hard cap. It welds vertices first, simplifies each
+level from the previous one, accumulates error across levels, locks borders
+on modular seams and weights UVs well above normals. Every LOD is checked at
+its switch distance against LOD0 by silhouette and per-pixel difference.
+
+### Transitions {#prop-kit-lod-transitions}
+
+LODs switch hard, with a 10% distance band: move to the coarser level beyond
+1.1 × `d` and back to the finer one inside 0.9 × `d`. Hero props and the
+tree-to-impostor handover use a dithered cross-fade when temporal
+anti-aliasing is on, and the hard switch otherwise. A runtime toggle applies
+the cross-fade to every LOD change for comparison. No transition may draw a
+double shadow, double alpha or a missing blocker.
+
+### Far tail and merged proxies {#prop-kit-far-tail}
+
+The frame ceilings of 8,192 visible instances and 4 million submitted prop
+triangles average about 488 triangles per instance, so a 2,400-triangle LOD3
+cannot be the far end. The engine generator adds a **LOD4 of at most 600
+triangles** to every static chain. An authored LOD4 wins, like any authored
+level. Distant clusters of buildings and rocks draw as engine-built merged
+proxies (HLOD), one mesh and material set per cluster, until the camera
+comes close enough to need the parts. Proxies are presentation only.
+
+The renderer reports the visible-instance LOD histogram and the average
+submitted triangles per visible instance. A reference scene fails the
+quality gate when that average exceeds **800**. This is a deterministic count,
+not a timing.
+
+### Wind attribute {#prop-kit-wind}
+
+Plant, tree and grass parts carry wind weights as the glTF custom vertex
+attribute `_WIND`: `VEC4`, `UNSIGNED_BYTE`, normalized.
+
+| Channel | Meaning |
+| --- | --- |
+| R | Trunk bend weight: 0 at the base, rising to 1 toward the tip of the main stem |
+| G | Branch sway weight: 0 where the branch meets its parent, 1 at the branch tip |
+| B | Leaf or needle flutter weight |
+| A | Per-branch phase offset, 0 to 1 |
+
+Grass tufts set only R and leave G, B and A at 0. Carry `_WIND` on every LOD
+of a part; a generated LOD keeps the values of the LOD0 vertices it retains.
+The attribute is separate from the response mask wind weight in the
+[surface channels](@ref prop-render), which stays the single freedom value
+for rigid props. Plant parts ship both: `_WIND` drives the wind deformation,
+and the response mask keeps G water retention, B detail modulation and A
+transmitted-light weight. On a part that carries `_WIND`, author the response
+mask R as the largest of `_WIND` R, G and B at that vertex, so consumers that
+read only the mask, such as bakes, still see a consistent freedom value. Wood
+that sways with the canopy follows the same rule; only wood with all-zero
+`_WIND` weights keeps the rigid default (0,1,1,0). Today the kit profile checks only its vertex count and the
+processor drops it; format checks and the renderer consumer are planned.
+
+### Variety {#prop-kit-variety}
+
+- Each plant or tree species ships **3 to 5 mesh variants**, each its own
+  part ID. Each variant gets its own impostor by default.
+- Props vary per instance: tint, dirt and edge wear come from the instance
+  seed, deterministically, and never change authority state.
+- Clump-coherent grass and variance or ecotope maps are approved. Their
+  rules belong to the world variety work and add no producer rule yet.
 
 ## What the renderer draws today {#prop-kit-renderer-status}
 
