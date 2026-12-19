@@ -10,6 +10,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 import tracemalloc
 import unittest
 from unittest import mock
@@ -36,6 +37,10 @@ class RepositoryTests(unittest.TestCase):
         self.environment = mock.patch.dict(os.environ, environment, clear=True)
         self.environment.start()
         self.addCleanup(self.environment.stop)
+        # A failed fetch is retried after a pause; fixtures need not wait for it.
+        pause = mock.patch.object(time, "sleep")
+        self.sleep = pause.start()
+        self.addCleanup(pause.stop)
         self.root = Path(self.workspace.name) / "source"
         self.root.mkdir()
         self.git("init", "-q")
@@ -363,7 +368,8 @@ class RepositoryTests(unittest.TestCase):
         with mock.patch.object(gate, "git", wraps=gate.git) as calls:
             findings = gate.check(clone, fetch_missing=True, remote="nonexistent")
         self.assertEqual([f.condition for f in findings], ["UNAVAILABLE-TREE"] * 3)
-        self.assertEqual(len(self.fetch_calls(calls)), 1)
+        # One commit fetch, retried once; the failure is cached for the other links.
+        self.assertEqual(len(self.fetch_calls(calls)), gate.FETCH_ATTEMPTS)
         self.assertEqual(sum(call.args[1] == "ls-tree" for call in calls.call_args_list), 2)
         self.assertEqual(self.run_main(clone, "--fetch-missing", "--remote", "nonexistent")[0], 2)
 
@@ -408,7 +414,7 @@ class RepositoryTests(unittest.TestCase):
         with mock.patch.object(gate, "git", wraps=gate.git) as calls:
             findings = gate.check(clone, fetch_missing=True, remote="nonexistent")
         self.assertEqual([f.condition for f in findings], conditions)
-        self.assertEqual(len(self.fetch_calls(calls)), 1)
+        self.assertEqual(len(self.fetch_calls(calls)), gate.FETCH_ATTEMPTS)
         with mock.patch.object(gate, "git", wraps=gate.git) as calls:
             findings = gate.check(clone, fetch_missing=True)
         self.assertEqual([f.condition for f in findings], ["BROKEN-PIN"] * 4)
@@ -449,7 +455,7 @@ class RepositoryTests(unittest.TestCase):
         with mock.patch.object(gate, "git", wraps=gate.git) as calls:
             self.assertEqual(gate.check(clone, fetch_missing=True, remote="nonexistent"),
                              findings)
-        self.assertEqual(len(self.fetch_calls(calls)), 1)
+        self.assertEqual(len(self.fetch_calls(calls)), gate.FETCH_ATTEMPTS)
         self.assertNotEqual(gate.git(clone, "cat-file", "-e", root_tree).returncode, 0)
         with mock.patch.object(gate, "git", wraps=gate.git) as calls:
             self.assertEqual(gate.check(clone, fetch_missing=True), [])
@@ -507,7 +513,7 @@ class RepositoryTests(unittest.TestCase):
         with mock.patch.object(gate, "git", wraps=gate.git) as calls:
             findings = gate.check(clone, fetch_missing=True, remote="fixture")
         self.assertEqual([f.condition for f in findings], ["UNAVAILABLE-COMMIT"] * 2)
-        self.assertEqual(sum(call.args[1] == "fetch" for call in calls.call_args_list), 1)
+        self.assertEqual(sum(call.args[1] == "fetch" for call in calls.call_args_list), gate.FETCH_ATTEMPTS)
         self.assertEqual(self.run_main(clone, "--fetch-missing", "--remote", "fixture")[0], 2)
 
     def test_failed_fetch_with_partial_objects_stays_unavailable(self):
@@ -525,6 +531,90 @@ class RepositoryTests(unittest.TestCase):
             findings = gate.check(clone, fetch_missing=True)
         self.assertEqual([f.condition for f in findings], ["UNAVAILABLE-COMMIT"])
         self.assertEqual([f.condition for f in gate.check(clone)], ["UNAVAILABLE-COMMIT"])
+
+    # Git's error text as a throttled HTTPS fetch reports it, with planted credentials.
+    THROTTLED = (b"remote: Enumerating objects: 1, done.\n"
+                 b"fatal: unable to access 'https://x-access-token:ghs_PLANTEDSECRET0123456789abc@github.com/"
+                 b"d-addison/luminumbra/?access_token=PLANTEDQUERY': The requested URL returned error: 429\n"
+                 b"\nPlease make sure you have the correct access rights\nand the repository exists.\n")
+
+    def failing_fetch(self, replies):
+        """Patch gate.git so successive fetches fail with each stderr in turn; None runs Git."""
+        original_git = gate.git
+        replies = list(replies)
+
+        def fetch(root, *arguments, **kwargs):
+            if "fetch" in arguments[:3] and replies:
+                stderr = replies.pop(0)
+                if stderr is not None:
+                    return subprocess.CompletedProcess(["git", *arguments], 128, b"", stderr)
+            return original_git(root, *arguments, **kwargs)
+
+        return mock.patch.object(gate, "git", side_effect=fetch)
+
+    def test_failed_fetch_reports_a_sanitised_git_error(self):
+        clone = self.shallow_clone()
+        never_fetched = str(gate.check(clone)[0])
+        self.assertIn("is absent; fetch history or use --fetch-missing", never_fetched)
+        self.assertNotIn("fetch failed", never_fetched)
+        cases = (
+            (self.THROTTLED, "fetch failed: fatal: unable to access 'https://github.com/d-addison/luminumbra/"
+                             "?<redacted>': The requested URL returned error: 429 (path"),
+            (b"error: http.extraheader=AUTHORIZATION: basic UExBTlRFRA==\n"
+             b"fatal: Authorization: Bearer PLANTEDBEARER\n",
+             "fetch failed: error: http.extraheader: <redacted>; fatal: Authorization: <redacted> (path"),
+            (b"fatal: proxy https://user:PLANTEDPASSWORD@proxy.invalid:8080 refused Basic UExBTlRFRA== "
+             b"with ghp_PLANTEDTOKEN0123456789abcdef\n",
+             "fetch failed: fatal: proxy https://proxy.invalid:8080 refused Basic <redacted> with <redacted> (path"),
+            (b"fatal: remote error: \x1b[31mupload-pack: not our ref\r\n",
+             "fetch failed: fatal: remote error: [31mupload-pack: not our ref (path"),
+            (b"", "fetch failed: git exited with status 128 and no error output (path"),
+        )
+        for stderr, expected in cases:
+            with self.subTest(stderr=stderr[:40]):
+                self.sleep.reset_mock()
+                with self.failing_fetch([stderr, stderr]) as calls:
+                    findings = gate.check(clone, fetch_missing=True)
+                self.assertEqual([f.condition for f in findings], ["UNAVAILABLE-COMMIT"])
+                message = str(findings[0])
+                self.assertIn(self.first[:12] + " is absent; " + expected, message)
+                for secret in ("PLANTED", "x-access-token", "UExBTlRFRA", "Please make sure", "\x1b", "\r"):
+                    self.assertNotIn(secret, message)
+                # The failure was retried once, after a short pause, before it was reported.
+                self.assertEqual(len(self.fetch_calls(calls)), 2)
+                self.assertEqual(len(self.sleep.call_args_list), 1)
+                self.assertTrue(0 < self.sleep.call_args.args[0] <= 5)
+        with self.failing_fetch([b"fatal: " + b"x" * 5000] * 2):
+            message = str(gate.check(clone, fetch_missing=True)[0])
+        self.assertIn("fetch failed: fatal: xxx", message)
+        self.assertLess(len(message), 500)
+        with self.failing_fetch([self.THROTTLED] * 2):
+            status, output = self.run_main(clone, "--fetch-missing")
+        self.assertEqual(status, 2)
+        self.assertIn("fetch failed: fatal: unable to access 'https://github.com/d-addison/luminumbra/", output)
+        self.assertNotIn("PLANTED", output)
+
+    def test_failed_tree_fetch_reports_the_git_error(self):
+        clone = self.treeless_clone()
+        with self.failing_fetch([b"error: RPC failed; HTTP 503 curl 22\nfatal: early EOF\n"] * 2):
+            findings = gate.check(clone, fetch_missing=True)
+        self.assertEqual([f.condition for f in findings], ["UNAVAILABLE-TREE"])
+        self.assertIn("trees are unavailable; fetch failed: error: RPC failed; HTTP 503 curl 22; fatal: early EOF",
+                      str(findings[0]))
+
+    def test_a_transient_fetch_failure_is_retried_once(self):
+        clone = self.shallow_clone()
+        resolve = b"fatal: unable to access 'https://github.com/d-addison/luminumbra/': Could not resolve host\n"
+        with self.failing_fetch([resolve, None]) as calls:
+            self.assertEqual(gate.check(clone, fetch_missing=True), [])
+        self.assertEqual([call.args[1:] for call in self.fetch_calls(calls)], [FETCH + (self.first,)] * 2)
+        self.assertEqual(len(self.sleep.call_args_list), 1)
+        self.sleep.reset_mock()
+        # A first attempt that succeeds is never repeated and never waits.
+        with mock.patch.object(gate, "git", wraps=gate.git) as calls:
+            self.assertEqual(gate.check(clone, fetch_missing=True), [])
+        self.assertEqual(len(self.fetch_calls(calls)), 1)
+        self.sleep.assert_not_called()
 
     def long_history(self):
         """Give the source several commits; return the middle one that holds a nested file."""
