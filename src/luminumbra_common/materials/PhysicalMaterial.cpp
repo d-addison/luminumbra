@@ -186,7 +186,15 @@ PhysicalMaterial Material(const Json& value, const std::string& path) {
     }
 
     const Json& wet = value.at("wetness");
-    Object(wet, path + "/wetness", {"darkening", "roughness_delta", "drying_rate_per_s"});
+    if (wet.contains("retention")) {
+        Object(wet,
+               path + "/wetness",
+               {"darkening", "roughness_delta", "drying_rate_per_s", "retention"});
+        m.wetness.retention =
+            static_cast<float>(Number(wet.at("retention"), path + "/wetness/retention", 0.0, 1.0));
+    } else {
+        Object(wet, path + "/wetness", {"darkening", "roughness_delta", "drying_rate_per_s"});
+    }
     m.wetness.darkening =
         static_cast<float>(Number(wet.at("darkening"), path + "/wetness/darkening", 0.0, 1.0));
     m.wetness.roughnessDelta = static_cast<float>(

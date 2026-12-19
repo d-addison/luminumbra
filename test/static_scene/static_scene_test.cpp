@@ -200,6 +200,40 @@ TEST_F(StaticSceneTest, DecodesOwnedRawGeometryAndTrueMaterialBindings) {
     EXPECT_EQ(draw.mesh, snapshot->draws[1].mesh);
     EXPECT_EQ(draw.material, snapshot->draws[1].material);
 }
+TEST_F(StaticSceneTest, CompiledEyePreservesSpecularCoatAndRejectsInvalidBindings) {
+    auto& material = descriptor["materials"]["mat.copper"];
+    material["metallic"] = 0;
+    auto& finish = material["finish"];
+    finish = {{"class", "eye"},
+              {"ior", 1.5},
+              {"specularFactor", .5},
+              {"specularColorFactor", {1, 1, 1}},
+              {"clearcoatFactor", .9},
+              {"clearcoatRoughnessFactor", .08}};
+    Publish();
+    StaticScene scene;
+    scene.Replace(
+        "eye", StaticPrefab::Load(project.string(), kGeneration, digest), kStaticIdentity, 0);
+    const auto snapshot = scene.Snapshot();
+    ASSERT_FALSE(snapshot->draws.empty());
+    const auto& decoded = snapshot->draws.front().material->finish;
+    EXPECT_EQ(decoded.kind, StaticFinishKind::Coat);
+    EXPECT_DOUBLE_EQ(decoded.dielectric_f0, .02);
+    EXPECT_DOUBLE_EQ(decoded.coat, .9);
+    EXPECT_DOUBLE_EQ(decoded.coat_roughness, .08);
+    finish["clearcoatFactor"] = .5;
+    Publish();
+    EXPECT_THROW(Load(), std::runtime_error);
+    finish["clearcoatFactor"] = 1;
+    finish["unknown"] = 1;
+    Publish();
+    EXPECT_THROW(Load(), std::runtime_error);
+    finish.erase("unknown");
+    finish["class"] = "unknown";
+    Publish();
+    EXPECT_THROW(Load(), std::runtime_error);
+}
+
 TEST_F(StaticSceneTest, InlineCutoffMipBytesAndAuthoredMaterialSurviveDecoding) {
     namespace Fixture = Luminumbra::TestSupport::InlineTexture;
     for (const auto& sample : Fixture::kCutoffs) {
