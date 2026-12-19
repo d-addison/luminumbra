@@ -1537,7 +1537,7 @@
       "bytes": 4477,
       "license": "MIT",
       "path": "test/fixtures/extraction/outer.json",
-      "sha256": "3430ca47fec6a2a8c068880b7749a273ca81dc63000499abe3e4c255ee5f56ac",
+      "sha256": "a88bb8660d789c8e41501aa443d24a1d988af68a6e507eb95df14dfc9748868d",
       "source": "Luminumbra test fixtures"
     },
     {
@@ -1551,7 +1551,7 @@
       "bytes": 4563,
       "license": "MIT",
       "path": "test/fixtures/extraction/regional.json",
-      "sha256": "b4393c3690cda109600ed393cc79aa08b1cd88cf6a34d70eb28f06f5d351cdfe",
+      "sha256": "5d63e88241535012fcde8e66720dac875652d3a83c2a715e1a3181fa9c9bc883",
       "source": "Luminumbra test fixtures"
     },
     {

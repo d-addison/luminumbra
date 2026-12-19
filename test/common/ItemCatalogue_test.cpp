@@ -290,6 +290,8 @@ Json RenderingCatalogue(const std::string& model_id) {
     document["items"].push_back({{"id", "tin-cup"},
                                  {"despawn_after", 0},
                                  {"payload", 3},
+                                 {"mass_g", 180},
+                                 {"volume_ml", 250},
                                  {"render", {{"model_id", model_id}, {"material_id", 0}}}});
     return document;
 }
