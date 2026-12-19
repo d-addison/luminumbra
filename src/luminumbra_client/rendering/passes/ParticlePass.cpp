@@ -1,19 +1,15 @@
 #include "ParticlePass.h"
-#include "../DiagnosticDrawTable.h"
-#include "../FarWorldReplay.h"
-#include "../GBufferTargets.h"
+#include "../rhi/DrawResources.h"
 #include "core/Profiler.h"
 #include "luminumbra_common/core/CaptureContentPaths.h"
 #include "luminumbra_common/core/IntegerPrimitives.h"
-#include "rendering/AttributedGl.h"
 
 #include "../PassShaderLayouts.h" // enumerable ExpectedLayout registry
-#include "PassGlHelpers.h"
+#include "../rhi/DebugGroups.h"
 #include "core/Log.h"
 #include "rendering/Camera.h"
 #include "rendering/Shader.h"
 
-#include <GLFW/glfw3.h>
 #include <glm/gtc/matrix_transform.hpp>
 #include <nlohmann/json.hpp>
 
@@ -23,7 +19,6 @@
 #include <cstring>
 #include <fstream>
 #include <limits>
-#include <optional>
 
 namespace Luminumbra::Rendering {
 
@@ -214,80 +209,13 @@ void ParticlePass::init_buffers() {
     m_ring_head = 0;
     m_live_count = 0;
 
-    glGenVertexArrays(1, &m_vao);
-
-    glBindVertexArray(m_vao);
-    PassGl::label_gl_object(GL_VERTEX_ARRAY, m_vao, "particles.vao");
-
-    const GLbitfield storage_flags = GL_MAP_WRITE_BIT | GL_MAP_PERSISTENT_BIT | GL_MAP_COHERENT_BIT;
-    const GLsizeiptr bytes = static_cast<GLsizeiptr>(kMaxInstances * sizeof(InstanceRecord));
-
-    for (std::size_t ring = 0; ring < kRingFrames; ++ring) {
-        glGenBuffers(1, &m_instance_vbo[ring]);
-        glBindBuffer(GL_ARRAY_BUFFER, m_instance_vbo[ring]);
-        glBufferStorage(GL_ARRAY_BUFFER, bytes, nullptr, storage_flags);
-        m_instance_ptr[ring] = static_cast<InstanceRecord*>(
-            glMapBufferRange(GL_ARRAY_BUFFER, 0, bytes, storage_flags));
-        PassGl::label_gl_object(
-            GL_BUFFER, m_instance_vbo[ring], "particles.instances." + std::to_string(ring));
-    }
-
-    // Bind ring slot 0's layout into the VAO; execute rebinds the live ring
-    // slot's buffer to binding point 0 before drawing (same VAO, swapped VBO).
-    glBindBuffer(GL_ARRAY_BUFFER, m_instance_vbo[0]);
-    glVertexBindingDivisor(0, 1); // one record per instance
-
-    // location 0: pos (vec3)
-    glEnableVertexAttribArray(0);
-    glVertexAttribFormat(0, 3, GL_FLOAT, GL_FALSE, offsetof(InstanceRecord, pos));
-    glVertexAttribBinding(0, 0);
-    // location 1: size (float)
-    glEnableVertexAttribArray(1);
-    glVertexAttribFormat(1, 1, GL_FLOAT, GL_FALSE, offsetof(InstanceRecord, size));
-    glVertexAttribBinding(1, 0);
-    // location 2: color (rgba8 normalized)
-    glEnableVertexAttribArray(2);
-    glVertexAttribFormat(2, 4, GL_UNSIGNED_BYTE, GL_TRUE, offsetof(InstanceRecord, color));
-    glVertexAttribBinding(2, 0);
-    // location 3: atlas layer (uint16 -> int attrib)
-    glEnableVertexAttribArray(3);
-    glVertexAttribIFormat(3, 1, GL_UNSIGNED_SHORT, offsetof(InstanceRecord, atlas_layer));
-    glVertexAttribBinding(3, 0);
-    // location 4: rotation (snorm8 -> [-1,1], decoded to radians as angle*pi)
-    glEnableVertexAttribArray(4);
-    glVertexAttribFormat(4, 1, GL_BYTE, GL_TRUE, offsetof(InstanceRecord, rotation));
-    glVertexAttribBinding(4, 0);
-    // location 5: streak aspect (unorm8 -> [0,1], decoded as v*kMaxStreakAspect)
-    glEnableVertexAttribArray(5);
-    glVertexAttribFormat(5, 1, GL_UNSIGNED_BYTE, GL_TRUE, offsetof(InstanceRecord, streak));
-    glVertexAttribBinding(5, 0);
-
-    // The unused snorm8 code -128 tags radial ambient dust. Ordinary rotation
-    // uses [-127, 127], so every non-dust record keeps its original bytes.
-    glEnableVertexAttribArray(6);
-    glVertexAttribIFormat(6, 1, GL_BYTE, offsetof(InstanceRecord, rotation));
-    glVertexAttribBinding(6, 0);
-    glBindVertexBuffer(0, m_instance_vbo[0], 0, sizeof(InstanceRecord));
-
-    glBindVertexArray(0);
-    glBindBuffer(GL_ARRAY_BUFFER, 0);
+    m_buffers.init();
+    m_frame_instance_count = 0;
 }
 
 void ParticlePass::destroy_buffers() {
-    for (std::size_t ring = 0; ring < kRingFrames; ++ring) {
-        if (m_instance_vbo[ring]) {
-            glBindBuffer(GL_ARRAY_BUFFER, m_instance_vbo[ring]);
-            glUnmapBuffer(GL_ARRAY_BUFFER);
-            glDeleteBuffers(1, &m_instance_vbo[ring]);
-            m_instance_vbo[ring] = 0;
-            m_instance_ptr[ring] = nullptr;
-        }
-    }
-    glBindBuffer(GL_ARRAY_BUFFER, 0);
-    if (m_vao) {
-        glDeleteVertexArrays(1, &m_vao);
-        m_vao = 0;
-    }
+    m_buffers.reset();
+    m_external.clear_adopted();
     m_active_slots.reset();
     m_update_slot_visits = 0;
     m_particles.clear();
@@ -733,7 +661,7 @@ void ParticlePass::update(float dt) {
 
     // 2. Integrate motion + age, build this frame's instance records.
     m_ring_cursor = (m_ring_cursor + 1) % kRingFrames;
-    InstanceRecord* dst = m_instance_ptr[m_ring_cursor];
+    InstanceRecord* dst = m_buffers.mapping(m_ring_cursor);
     if (dst == nullptr) {
         return;
     }
@@ -877,19 +805,16 @@ void ParticlePass::update(float dt) {
 }
 
 ParticlePass::CallerState ParticlePass::CallerState::QueryExternal() {
-    return {.cull_enabled = glIsEnabled(GL_CULL_FACE)};
+    return {.cull_enabled = Rhi::culling_enabled()};
 }
 
 void ParticlePass::apply_blend_state() {
-    // Premultiplied source over the scene scaled by one minus source alpha. The
-    // lit target is float, so a negative dust alpha brightens without clamping.
-    // Particles leave the lit target's alpha channel unchanged.
-    glBlendFuncSeparate(GL_ONE, GL_ONE_MINUS_SRC_ALPHA, GL_ZERO, GL_ONE);
+    Rhi::apply_particle_blend();
 }
 
 std::size_t ParticlePass::execute_external(const RenderContext& ctx, const Camera& camera) {
     LUMIN_PROFILE_ZONE_N("GL ParticlePass.execute_external");
-    PassGl::ScopedDebugMarker group("particles");
+    Rhi::ScopedDebugMarker group("particles");
     return execute(ctx, camera, CallerState::QueryExternal());
 }
 
@@ -898,7 +823,7 @@ ParticlePass::execute(const RenderContext& ctx, const Camera& camera, const Call
     LUMIN_PROFILE_ZONE_N("GL ParticlePass.execute");
     // No-op (zero draw work) when nothing to render: keeps existing visual gates
     // byte-stable.
-    if (!m_shader || !m_shader->IsValid() || m_frame_instance_count == 0 || m_vao == 0) {
+    if (!m_shader || !m_shader->IsValid() || m_frame_instance_count == 0 || !m_buffers.handle()) {
         return 0;
     }
 
@@ -906,27 +831,8 @@ ParticlePass::execute(const RenderContext& ctx, const Camera& camera, const Call
         return 0;
     }
 
-    glBindFramebuffer(GL_FRAMEBUFFER, ctx.lit_scene.id);
-    glViewport(0,
-               0,
-               static_cast<GLsizei>(ctx.internal_w()),
-               static_cast<GLsizei>(ctx.internal_h())); // particles into the internal scene
-
-    // Transparent particles test against scene depth without writing it.
-    glEnable(GL_DEPTH_TEST);
-    glDepthMask(GL_FALSE);
-    glDepthFunc(GL_GEQUAL);
-    glEnable(GL_BLEND);
-    //  honour the emitter blend mode. The old
-    // path hardcoded additive (GL_SRC_ALPHA, GL_ONE) for EVERY emitter -- but RAIN
-    // is alpha-blended translucent water, and drawing it additively over the dark
-    // storm sky made the streaks glow/clip oddly instead of reading as a soft
-    // translucent curtain. If ANY active emitter requests alpha blending (rain /
-    // splash), use standard src-alpha transparency so the streaks composite as a
-    // translucent veil; otherwise keep additive (emissive magical sparkles). The
-    // two never coexist in a scene, so a single per-draw choice is sufficient.
-    // The fragment stage applies that choice to premultiplied colour, which also
-    // lets ambient dust scale the scene behind it instead of adding light.
+    // One batch in pool order. Rain and splash select alpha coverage in
+    // the fragment stage. Dust always scales the destination colour.
     bool any_alpha = false;
     for (const auto& e : m_active_emitters) {
         if (e.data.loaded && e.data.blend == BlendMode::AlphaBlend) {
@@ -934,114 +840,8 @@ ParticlePass::execute(const RenderContext& ctx, const Camera& camera, const Call
             break;
         }
     }
-    apply_blend_state();
-    const GLboolean cull_was_enabled = caller.cull_enabled;
-    if (cull_was_enabled) {
-        glDisable(GL_CULL_FACE);
-    }
-
-    Shader* draw_shader = m_shader.get();
-    std::optional<GBufferDiagnosticAttachment> diagnostic_attachment;
-    if (auto* capture = GBufferDiagnosticCapture::Current()) {
-        GLint color_texture = 0;
-        GLint attachment_type = 0;
-        glGetNamedFramebufferAttachmentParameteriv(ctx.lit_scene.id,
-                                                   GL_COLOR_ATTACHMENT0,
-                                                   GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE,
-                                                   &attachment_type);
-        if (attachment_type == GL_TEXTURE) {
-            glGetNamedFramebufferAttachmentParameteriv(ctx.lit_scene.id,
-                                                       GL_COLOR_ATTACHMENT0,
-                                                       GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME,
-                                                       &color_texture);
-        }
-        diagnostic_attachment.emplace(ctx.lit_scene.id,
-                                      static_cast<GLuint>(color_texture),
-                                      DiagnosticExtent{ctx.internal_w(), ctx.internal_h()});
-        draw_shader = capture->variant(draw_shader, false);
-    }
-
-    draw_shader->use();
-    const glm::mat4 projection = ReversedZPerspective(glm::radians(camera.Zoom),
-                                                      static_cast<float>(ctx.screen_width) /
-                                                          static_cast<float>(ctx.screen_height),
-                                                      camera.GetNearPlane(),
-                                                      camera.GetFarPlane());
-    const glm::mat4 view = camera.GetViewMatrix();
-    // cache the camera screen basis so next frame's
-    // update can orient rain streaks by SCREEN-projected velocity (kills the
-    // grey vertical-veil haze when looking down). update->execute run back to
-    // back on the same camera, so a one-frame-stale basis is imperceptible.
-    m_view_right = camera.Right;
-    m_view_up = camera.Up;
-    m_view_forward = camera.Front;
-    m_have_view_basis = true;
-    draw_shader->setMat4("u_view", view);
-    draw_shader->setMat4("u_projection", projection);
-    draw_shader->setVec3("u_cameraRight", camera.Right);
-    draw_shader->setVec3("u_cameraUp", camera.Up);
-    draw_shader->setVec3("u_cameraPos", camera.Position);
-    // the per-frame wall-clock SNAPSHOT (Group K ctx.time_seconds), not a
-    // live glfwGetTime read — dispatch must be bit-idempotent per prepared frame.
-    draw_shader->setFloat("u_time", ctx.time_seconds);
-    draw_shader->setVec2("u_screenSize",
-                         glm::vec2(static_cast<float>(ctx.internal_w()),
-                                   static_cast<float>(ctx.internal_h()))); // internal scene extent
-    draw_shader->setFloat("u_nearPlane", camera.GetNearPlane());
-    draw_shader->setFloat("u_farPlane", camera.GetFarPlane());
-
-    // Forward lighting: sun + ambient + the nearest few point lights.
-    draw_shader->setVec3("u_sunDirection", ctx.sun.direction);
-    draw_shader->setVec3("u_sunColor", ctx.sun.color);
-    draw_shader->setFloat("u_sunIntensity", ctx.sun.intensity);
-    draw_shader->setVec3("u_ambientColor", ctx.sky_ambient_color);
-    draw_shader->setInt("u_alphaBlendBatch", any_alpha ? 1 : 0);
-
-    // Fixed names use Shader's per-program cache, including capture variants.
-    // Shader::Reload clears it only after a successful link; replacement owns a new cache.
-    struct PointLightNames {
-        const char* position;
-        const char* color;
-        const char* radius;
-        const char* intensity;
-    };
-    static constexpr std::array<PointLightNames, 4> light_names{{
-        {"u_pointLights[0].position",
-         "u_pointLights[0].color",
-         "u_pointLights[0].radius",
-         "u_pointLights[0].intensity"},
-        {"u_pointLights[1].position",
-         "u_pointLights[1].color",
-         "u_pointLights[1].radius",
-         "u_pointLights[1].intensity"},
-        {"u_pointLights[2].position",
-         "u_pointLights[2].color",
-         "u_pointLights[2].radius",
-         "u_pointLights[2].intensity"},
-        {"u_pointLights[3].position",
-         "u_pointLights[3].color",
-         "u_pointLights[3].radius",
-         "u_pointLights[3].intensity"},
-    }};
-    const int max_lights = static_cast<int>(light_names.size());
-    int light_count = std::min(static_cast<int>(ctx.point_lights->size()), max_lights);
-    draw_shader->setInt("u_pointLightCount", light_count);
-    for (int i = 0; i < light_count; ++i) {
-        const PointLight& l = (*ctx.point_lights)[static_cast<std::size_t>(i)];
-        const auto& names = light_names[static_cast<std::size_t>(i)];
-        draw_shader->setVec3(names.position, l.position);
-        draw_shader->setVec3(names.color, l.color);
-        draw_shader->setFloat(names.radius, l.radius);
-        draw_shader->setFloat(names.intensity, l.intensity);
-    }
-
-    // Soft-particle depth read from the G-buffer depth attachment.
-    glActiveTexture(GL_TEXTURE0);
-    glBindTexture(GL_TEXTURE_2D, ctx.gbuffer_depth.id);
-    draw_shader->setInt("u_sceneDepth", 0);
-
-    // Each dust fragment can span two different cascades along the camera ray.
-    // Keep direct hosts without shadow maps on neutral, destination-only scatter.
+    auto& registry = ctx.registry ? *ctx.registry : m_external;
+    const auto inputs = Rhi::draw_inputs(ctx, registry);
     static constexpr std::array matrix_names{"u_lightSpaceMatrices[0]",
                                              "u_lightSpaceMatrices[1]",
                                              "u_lightSpaceMatrices[2]",
@@ -1050,48 +850,118 @@ ParticlePass::execute(const RenderContext& ctx, const Camera& camera, const Call
                                ctx.shadow_depth_array.id && ctx.gbuffer_normal.id &&
                                ctx.gbuffer_albedo.id && ctx.light_space_matrices &&
                                ctx.light_space_matrices->size() >= matrix_names.size();
-    draw_shader->setVec4("u_cascadeSplits", dust_lighting ? ctx.cascade_splits : glm::vec4(0));
-    if (dust_lighting) {
-        const std::array textures{
-            ctx.shadow_depth_array.id, ctx.gbuffer_normal.id, ctx.gbuffer_albedo.id};
-        glBindTextures(1, static_cast<GLsizei>(textures.size()), textures.data());
-        draw_shader->setMat4("u_dustClipToWorld",
-                             glm::inverse(view) * ctx.gbuffer_inverse_projection);
-        for (std::size_t i = 0; i < matrix_names.size(); ++i)
-            draw_shader->setMat4(matrix_names[i], (*ctx.light_space_matrices)[i]);
-    }
+    const auto write = [&](Rhi::ProgramHandle program) {
+        const glm::mat4 projection = ReversedZPerspective(glm::radians(camera.Zoom),
+                                                          static_cast<float>(ctx.screen_width) /
+                                                              static_cast<float>(ctx.screen_height),
+                                                          camera.GetNearPlane(),
+                                                          camera.GetFarPlane());
+        const glm::mat4 view = camera.GetViewMatrix();
+        // cache the camera screen basis so next frame's
+        // update can orient rain streaks by SCREEN-projected velocity (kills the
+        // grey vertical-veil haze when looking down). update->execute run back to
+        // back on the same camera, so a one-frame-stale basis is imperceptible.
+        m_view_right = camera.Right;
+        m_view_up = camera.Up;
+        m_view_forward = camera.Front;
+        m_have_view_basis = true;
+        Rhi::set_uniform(program, "u_view", view);
+        Rhi::set_uniform(program, "u_projection", projection);
+        Rhi::set_uniform(program, "u_cameraRight", camera.Right);
+        Rhi::set_uniform(program, "u_cameraUp", camera.Up);
+        Rhi::set_uniform(program, "u_cameraPos", camera.Position);
+        // the per-frame wall-clock SNAPSHOT (Group K ctx.time_seconds), not a
+        // live glfwGetTime read — dispatch must be bit-idempotent per prepared frame.
+        Rhi::set_uniform(program, "u_time", ctx.time_seconds);
+        Rhi::set_uniform(program,
+                         "u_screenSize",
+                         glm::vec2(static_cast<float>(ctx.internal_w()),
+                                   static_cast<float>(ctx.internal_h()))); // internal scene extent
+        Rhi::set_uniform(program, "u_nearPlane", camera.GetNearPlane());
+        Rhi::set_uniform(program, "u_farPlane", camera.GetFarPlane());
 
-    // Point the VAO's binding 0 at this frame's ring slot, then instanced-draw
-    // 4 verts (a quad) per particle.
-    glBindVertexArray(m_vao);
-    PreserveReplayObject(ReplayObjectKind::VertexArray, m_vao);
-    glBindVertexBuffer(0, m_instance_vbo[m_ring_cursor], 0, sizeof(InstanceRecord));
-    if (auto* capture = GBufferDiagnosticCapture::Current()) {
-        // All emitter kinds share this original batch, not separate emitter draws.
-        // The generated quad has four vertices; instance data remains in the live ring.
-        capture->write_current({.mesh_path = {},
-                                .shader_variant = "magical_particles",
-                                .chunk = {},
-                                .lod = 0,
-                                .ownership = DiagnosticOwnership::Live,
-                                .pass = DiagnosticPass::Forward,
-                                .provenance = DiagnosticProvenance::Mesh,
-                                .generated_mesh = "particles/instanced-billboards"});
-    }
-    Luminumbra::Rendering::AttributedGl::Submit(glDrawArraysInstanced,
-                                                GLenum{GL_TRIANGLE_STRIP},
-                                                0,
-                                                4,
-                                                static_cast<GLsizei>(m_frame_instance_count));
-    glBindVertexArray(0);
+        // Forward lighting: sun + ambient + the nearest few point lights.
+        Rhi::set_uniform(program, "u_sunDirection", ctx.sun.direction);
+        Rhi::set_uniform(program, "u_sunColor", ctx.sun.color);
+        Rhi::set_uniform(program, "u_sunIntensity", ctx.sun.intensity);
+        Rhi::set_uniform(program, "u_ambientColor", ctx.sky_ambient_color);
+        Rhi::set_uniform(program, "u_alphaBlendBatch", any_alpha ? 1 : 0);
 
-    glBindTextures(0, dust_lighting ? 4 : 1, nullptr);
-    if (cull_was_enabled) {
-        glEnable(GL_CULL_FACE);
-    }
-    glDisable(GL_BLEND);
-    glDepthMask(GL_TRUE);
-    glDepthFunc(GL_GREATER);
+        // Fixed names use the per-program cache, including capture variants.
+        // Shader::Reload clears it only after a successful link; replacement owns a new cache.
+        struct PointLightNames {
+            const char* position;
+            const char* color;
+            const char* radius;
+            const char* intensity;
+        };
+        static constexpr std::array<PointLightNames, 4> light_names{{
+            {"u_pointLights[0].position",
+             "u_pointLights[0].color",
+             "u_pointLights[0].radius",
+             "u_pointLights[0].intensity"},
+            {"u_pointLights[1].position",
+             "u_pointLights[1].color",
+             "u_pointLights[1].radius",
+             "u_pointLights[1].intensity"},
+            {"u_pointLights[2].position",
+             "u_pointLights[2].color",
+             "u_pointLights[2].radius",
+             "u_pointLights[2].intensity"},
+            {"u_pointLights[3].position",
+             "u_pointLights[3].color",
+             "u_pointLights[3].radius",
+             "u_pointLights[3].intensity"},
+        }};
+        const int max_lights = static_cast<int>(light_names.size());
+        int light_count = std::min(static_cast<int>(ctx.point_lights->size()), max_lights);
+        Rhi::set_uniform(program, "u_pointLightCount", light_count);
+        for (int i = 0; i < light_count; ++i) {
+            const PointLight& l = (*ctx.point_lights)[static_cast<std::size_t>(i)];
+            const auto& names = light_names[static_cast<std::size_t>(i)];
+            Rhi::set_uniform(program, names.position, l.position);
+            Rhi::set_uniform(program, names.color, l.color);
+            Rhi::set_uniform(program, names.radius, l.radius);
+            Rhi::set_uniform(program, names.intensity, l.intensity);
+        }
+
+        Rhi::set_uniform(program, "u_sceneDepth", 0);
+        Rhi::set_uniform(
+            program, "u_cascadeSplits", dust_lighting ? ctx.cascade_splits : glm::vec4(0));
+        if (dust_lighting) {
+            Rhi::set_uniform(
+                program, "u_dustClipToWorld", glm::inverse(view) * ctx.gbuffer_inverse_projection);
+            for (std::size_t i = 0; i < matrix_names.size(); ++i)
+                Rhi::set_uniform(program, matrix_names[i], (*ctx.light_space_matrices)[i]);
+        }
+    };
+    using Rhi::SampledTexture;
+    const Rhi::ParticleDraw draw{
+        .resources = registry,
+        .target = inputs.shared.scene.target,
+        .extent = {ctx.internal_w(), ctx.internal_h()},
+        .program = m_shader->handle(),
+        .geometry = m_buffers.handle(),
+        .ring = m_ring_cursor,
+        .count = m_frame_instance_count,
+        .cull_enabled = caller.cull_enabled != 0,
+        .textures = {SampledTexture{"u_sceneDepth", inputs.shared.sampled_depth},
+                     SampledTexture{"u_shadowCascades",
+                                    dust_lighting ? inputs.shadows : Rhi::TextureHandle{},
+                                    Rhi::ViewDimension::Array2D,
+                                    !dust_lighting},
+                     SampledTexture{"u_dustNormal",
+                                    dust_lighting ? inputs.normal : Rhi::TextureHandle{},
+                                    Rhi::ViewDimension::Image2D,
+                                    !dust_lighting},
+                     SampledTexture{"u_dustAlbedo",
+                                    dust_lighting ? inputs.albedo : Rhi::TextureHandle{},
+                                    Rhi::ViewDimension::Image2D,
+                                    !dust_lighting}},
+        .write = Rhi::ParameterWriter(write),
+        .diagnostic_source = m_shader.get()};
+    if (!Rhi::current_device().graphics().draw_particles(draw))
+        return 0;
     return m_frame_instance_count;
 }
 

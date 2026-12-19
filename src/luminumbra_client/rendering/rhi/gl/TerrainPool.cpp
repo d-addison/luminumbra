@@ -3,7 +3,7 @@
 #include "../../FarWorldReplay.h"
 #include "../../UploadBudget.h"
 #include "LegacyLabels.h"
-#include "ResourceTable.h"
+#include "Resources.h"
 #include "luminumbra_common/world/Chunk.h"
 
 #include <algorithm>
@@ -92,6 +92,11 @@ struct TerrainPool::Storage {
     std::array<Reuse, kMaxBlocks> reuse{};
     std::deque<Retired> retired;
 };
+
+Gl::MeshNames Gl::Resources::terrain_names(const TerrainPool& pool, GeometryHandle handle) {
+    const auto* mapping = pool.m_storage->mappings.find(handle);
+    return mapping ? MeshNames{mapping->vao, mapping->vbo, mapping->ebo} : MeshNames{};
+}
 
 TerrainPool::TerrainPool()
     : m_storage(std::make_unique<Storage>()) {
@@ -266,10 +271,8 @@ u32 TerrainPool::add_block(u32 min_vertices,
         return kInvalid;
     }
 
-    block.vao = mapping->vao;
-    block.vbo = mapping->vbo;
-    block.ebo = mapping->ebo;
-    block.geometry = m_storage->mappings.insert(block.vao, std::move(mapping));
+    const auto vao = mapping->vao;
+    block.geometry = m_storage->mappings.insert(vao, std::move(mapping));
     if (block_index == m_blocks.size())
         m_blocks.push_back(std::move(block));
     else

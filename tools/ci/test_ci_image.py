@@ -27,7 +27,7 @@ SHELL = "tools/ci/image/runner.py"
 FALLBACK = "env.CI_TOOLCHAIN_IMAGE == ''"
 CONSUMERS = {
     "ci.yml": ("python-contracts python-floor linux anomaly-sweep gns-compile-probe "
-               "diligent-rhi lint fast-compile tidy-shard public-tree"),
+               "diligent-rhi lint fast-compile strict-shard tidy-shard public-tree"),
     "asan.yml": "fast-lane asan-shard",
     "linux-gcc-qualification-build.yml": "build",
 }

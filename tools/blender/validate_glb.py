@@ -79,6 +79,7 @@ class Validator:
             raise ValueError(f"unknown validation profile {profile!r}")
         self.profile = profile
         self.finish = None
+        self.finish_records: list[dict[str, Any]] = []
         if profile in ("kit", "morph"):
             # Keep ordinary validation standalone, including vendored exporter copies.
             if not getattr(globals().get("__loader__"), "archive", None):
@@ -263,7 +264,7 @@ class Validator:
 
     def _validate_extensions(self) -> None:
         names: set[str] = set()
-        allowed = self.finish.TABLE["extensions"] if self.finish else ()
+        allowed = self.finish.extensions(self.document) if self.finish else ()
         materials = self.document.get("materials", [])
         for field in ("extensionsUsed", "extensionsRequired"):
             value = self.document.get(field, [])
@@ -1306,6 +1307,11 @@ def report_for_validator(validator: Validator) -> tuple[dict[str, Any], int]:
         "validation_profile": validator.profile,
         "findings": validator.findings,
     }
+    # Keep legacy reports stable. A layered kit also supplies an independent
+    # expected readback for every slot, including class-only legacy slots.
+    if report["valid"] and any("layers" in validator.finish.TABLE["classes"][record["class"]]
+                               for record in validator.finish_records):
+        report["finishes"] = {"schema": "luminumbra.kit_finishes.v1", "materials": validator.finish_records}
     return report, 0 if report["valid"] else 1
 
 

@@ -312,7 +312,7 @@ protected:
         save = root / "worlds/saves/fixture";
         Write(
             save / "world_info.json",
-            R"({"container_version":2,"terrainGenerationRevision":1,"authorityRulesRevision":21,"name":"Fixture","seed":"1337","worldType":"default","creationTime":1,"spawnPoint":{"x":8,"y":18,"z":8}})");
+            R"({"container_version":2,"terrainGenerationRevision":1,"authorityRulesRevision":22,"name":"Fixture","seed":"1337","worldType":"default","creationTime":1,"spawnPoint":{"x":8,"y":18,"z":8}})");
         jobs.startup(1);
         WorldStreamingState state;
         auto chunk = state.get_or_create_chunk(IVec3(0, 0, 0));
@@ -730,7 +730,7 @@ TEST_F(WorldOpenRefusal, NumericAndEmptyNewSeedsKeepTheirExistingBehavior) {
 
 TEST_F(WorldOpenRefusal, OlderAuthorityRevisionRefusedBeforeAnyChunkReadOrReplacement) {
     // The unindexed fixture has no checksums to mask the admission reason.
-    // Revision 17 wrote neither marker; revisions 18 to 20 are older than the current rules.
+    // Revision 17 wrote neither marker; revisions 18 to 21 are older than the current rules.
     // Check each control independently too.
     const auto metadata = save / "world_info.json";
     const auto manifest = WorldSaveService::world_manifest_path(save);
@@ -738,7 +738,7 @@ TEST_F(WorldOpenRefusal, OlderAuthorityRevisionRefusedBeforeAnyChunkReadOrReplac
     for (const auto& path : {metadata, manifest}) {
         const auto bytes = Read(path);
         for (const auto& revision :
-             nlohmann::json::array({nullptr, 17, 18, 19, 20, 20.0, -1, true, "21", 22})) {
+             nlohmann::json::array({nullptr, 17, 18, 19, 20, 21, 22.0, -1, true, "22", 23})) {
             SCOPED_TRACE(path.filename().string() + " " + revision.dump());
             auto document = nlohmann::json::parse(bytes);
             if (revision.is_null())
@@ -752,9 +752,9 @@ TEST_F(WorldOpenRefusal, OlderAuthorityRevisionRefusedBeforeAnyChunkReadOrReplac
             const auto inspected = Persistence::InspectSavedWorld(root, "fixture");
             const auto superseded =
                 revision.is_null() || (revision.is_number_integer() && revision.get<int>() >= 17 &&
-                                       revision.get<int>() < 21);
+                                       revision.get<int>() < 22);
             const auto reason = superseded       ? "Create a new world"
-                                : revision == 22 ? "future"
+                                : revision == 23 ? "future"
                                                  : "corrupt";
             EXPECT_NE(inspected.error.find("authority rules revision"), std::string::npos)
                 << inspected.error;
@@ -789,7 +789,7 @@ TEST_F(WorldOpenRefusal, IndexedAuthorityRevisionCheckedBeforeSnapshotFingerprin
          {directory / "world_info.json", WorldSaveService::world_manifest_path(directory)}) {
         const auto bytes = Read(path);
         auto document = nlohmann::json::parse(bytes);
-        EXPECT_EQ(document.value("authorityRulesRevision", 0), 21);
+        EXPECT_EQ(document.value("authorityRulesRevision", 0), 22);
         document.erase("authorityRulesRevision");
         Write(path, document.dump());
         const auto before = DiskBytes(directory);
@@ -5862,28 +5862,28 @@ TEST_F(WorldOpenRefusal, OwnerContinuationTransientSnapshotsRetainOwnersAndMetad
           std::string("{\"seed\":\"1337\",\"seedConversionVersion\":1,"
                       "\"resolvedSeed\":1337}"),
           std::string("{\"container_version\":2,\"terrainGenerationRevision\":1,"
-                      "\"authorityRulesRevision\":21,\"seed\":"),
+                      "\"authorityRulesRevision\":22,\"seed\":"),
           std::string("[]"),
           std::string("{\"container_version\":2,\"terrainGenerationRevision\":1,"
-                      "\"authorityRulesRevision\":21,\"seed\":\"\"}"),
+                      "\"authorityRulesRevision\":22,\"seed\":\"\"}"),
           std::string("{\"container_version\":2,\"terrainGenerationRevision\":1,"
-                      "\"authorityRulesRevision\":21,\"seed\":1337}"),
+                      "\"authorityRulesRevision\":22,\"seed\":1337}"),
           std::string("{\"container_version\":2,\"terrainGenerationRevision\":1,"
-                      "\"authorityRulesRevision\":21,\"seed\":\"1337\","
+                      "\"authorityRulesRevision\":22,\"seed\":\"1337\","
                       "\"resolvedSeed\":1337}"),
           std::string("{\"container_version\":2,\"terrainGenerationRevision\":1,"
-                      "\"authorityRulesRevision\":21,\"seed\":\"1337\","
+                      "\"authorityRulesRevision\":22,\"seed\":\"1337\","
                       "\"seedConversionVersion\":1}"),
           std::string("{\"container_version\":2,\"terrainGenerationRevision\":1,"
-                      "\"authorityRulesRevision\":21,\"seed\":\"1337\","
+                      "\"authorityRulesRevision\":22,\"seed\":\"1337\","
                       "\"seedConversionVersion\":2,"
                       "\"resolvedSeed\":1337}"),
           std::string("{\"container_version\":2,\"terrainGenerationRevision\":1,"
-                      "\"authorityRulesRevision\":21,\"seed\":\"1337\","
+                      "\"authorityRulesRevision\":22,\"seed\":\"1337\","
                       "\"seedConversionVersion\":1,"
                       "\"resolvedSeed\":1338}"),
           std::string("{\"container_version\":2,\"terrainGenerationRevision\":1,"
-                      "\"authorityRulesRevision\":21,\"seed\":\"1337\","
+                      "\"authorityRulesRevision\":22,\"seed\":\"1337\","
                       "\"seedConversionVersion\":1,"
                       "\"resolvedSeed\":4294967296}")}) {
         SCOPED_TRACE(invalid);
@@ -5903,10 +5903,10 @@ TEST_F(WorldOpenRefusal, OwnerContinuationTransientSnapshotsRetainOwnersAndMetad
     for (const auto& compatible :
          {nlohmann::json{{"container_version", WorldSaveService::kContainerVersion},
                          {"terrainGenerationRevision", 1},
-                         {"authorityRulesRevision", 21}},
+                         {"authorityRulesRevision", 22}},
           nlohmann::json{{"container_version", WorldSaveService::kContainerVersion},
                          {"terrainGenerationRevision", 1},
-                         {"authorityRulesRevision", 21},
+                         {"authorityRulesRevision", 22},
                          {"seed", "1337"},
                          {"seedConversionVersion", world::kSeedConversionVersion},
                          {"resolvedSeed", 1337u},
@@ -7940,7 +7940,7 @@ TEST_F(WorldOpenRefusal, ClockAmbientAnchorsRefuseOutOfDomainCoordinatesBeforeAd
     const auto input = root / "ambient-input";
     nlohmann::json metadata = {{"container_version", WorldSaveService::kContainerVersion},
                                {"terrainGenerationRevision", 1},
-                               {"authorityRulesRevision", 21},
+                               {"authorityRulesRevision", 22},
                                {"seed", "1337"}};
     world::WorldClock(4).write_metadata(metadata);
     GameSession live;
@@ -8046,7 +8046,7 @@ TEST_F(WorldOpenRefusal, ScheduleAdmissionIsAtomicAcrossReadersAndWriters) {
     const auto script = ShortWeatherScript();
     const nlohmann::json valid = {{"container_version", P::kScheduledWeatherMetadataVersion},
                                   {"terrainGenerationRevision", 1},
-                                  {"authorityRulesRevision", 21},
+                                  {"authorityRulesRevision", 22},
                                   {"weatherSchedule", script.canonical_bytes()},
                                   {"weatherScheduleTick", 4},
                                   {"weatherScheduleAnchor", {0.0f, 0.0f, 0.0f}}};
@@ -8400,7 +8400,7 @@ TEST_F(WorldOpenRefusal, ScheduleClockWithoutCalendarDoesNotRewindAnExistingLedg
     const auto script = ShortWeatherScript();
     const nlohmann::json metadata = {{"container_version", P::kScheduledWeatherMetadataVersion},
                                      {"terrainGenerationRevision", 1},
-                                     {"authorityRulesRevision", 21},
+                                     {"authorityRulesRevision", 22},
                                      {"weatherSchedule", script.canonical_bytes()},
                                      {"weatherScheduleTick", 4},
                                      {"weatherScheduleAnchor", {0.0f, 0.0f, 0.0f}}};
@@ -8674,7 +8674,7 @@ TEST_F(WorldOpenRefusal, ScheduledMetadataRoundTripsBothClockBackendsAndLegacyBy
         }
     }
     const std::string legacy = "{\"container_version\":2,\"terrainGenerationRevision\":1,"
-                               "\"authorityRulesRevision\":21,\"extension\":\"retained\"}\n";
+                               "\"authorityRulesRevision\":22,\"extension\":\"retained\"}\n";
     const auto output = root / "legacy-metadata";
     fs::create_directories(output);
     ASSERT_TRUE(WorldSaveService::save_metadata(legacy, output));
@@ -8687,7 +8687,7 @@ TEST_F(WorldOpenRefusal, ScheduledMetadataRoundTripsBothClockBackendsAndLegacyBy
     const nlohmann::json indexed_metadata = {
         {"container_version", WorldSaveService::kIndexedMetadataVersion},
         {"terrainGenerationRevision", 1},
-        {"authorityRulesRevision", 21},
+        {"authorityRulesRevision", 22},
         {"snapshotFormat", 1},
         {"extension", "retained"}};
     const auto indexed_bytes = indexed_metadata.dump(4) + "\n";

@@ -1,5 +1,6 @@
 #include "../performance/shieldrt_gl_harness.h"
 #include "rendering/passes/ChunkGeometryPool.h"
+#include "rendering/rhi/gl/Resources.h"
 #include "rhi_migration_capture.h"
 
 #include <algorithm>
@@ -38,7 +39,8 @@ void check_slice(const Pool& pool,
                  std::span<const u32> expected_indices,
                  MigrationCapture* capture = nullptr,
                  const std::string& label = {}) {
-    const auto& block = pool.blocks().at(a.block_index);
+    const auto block =
+        Rhi::Gl::Resources::terrain_names(pool, pool.blocks().at(a.block_index).geometry);
     const auto v = read_range<VoxelVertex>(block.vbo, a.vertex_offset, a.vertex_count);
     const auto i = read_range<u32>(block.ebo, a.index_offset, a.index_count);
     const auto bytes = std::as_bytes(std::span(v));
@@ -214,7 +216,8 @@ struct BlockRenderer {
         for (const auto handle : {left, second}) {
             ASSERT_TRUE(pool.valid_allocation(handle, 3));
             const auto& a = pool.allocation(handle);
-            glBindVertexArray(pool.blocks()[a.block_index].vao);
+            glBindVertexArray(
+                Rhi::Gl::Resources::terrain_names(pool, pool.blocks()[a.block_index].geometry).vao);
             glBindVertexBuffer(1,
                                origin_buffer,
                                static_cast<GLintptr>(a.block_index * 3 * sizeof(float)),

@@ -1,4 +1,5 @@
 #include "../support/UniqueTempPath.h"
+#include "atlas_fixture.h"
 #include "foliage_rebuild_fixture.h"
 #include "luminumbra_common/core/JobSystem.h"
 #include "luminumbra_common/world/BiomeTable.h"
@@ -49,6 +50,33 @@ protected:
         }
         EXPECT_TRUE(counts.has_value());
         return counts.value_or(FoliagePass::CountObservation{});
+    }
+
+    // Keep the framebuffer and rasterizer discard active for the optional wind probe.
+    static void CheckSubmission(FoliagePass& pass, std::size_t count, GLuint& fbo) {
+        pass.init_shader(root);
+        ASSERT_TRUE(pass.shader()->IsValid());
+        using namespace Luminumbra::Rendering;
+        glGenFramebuffers(1, &fbo);
+        glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+        glFramebufferParameteri(GL_FRAMEBUFFER, GL_FRAMEBUFFER_DEFAULT_WIDTH, 32);
+        glFramebufferParameteri(GL_FRAMEBUFFER, GL_FRAMEBUFFER_DEFAULT_HEIGHT, 32);
+        glDrawBuffer(GL_NONE);
+        glReadBuffer(GL_NONE);
+        RenderContext ctx;
+        ctx.screen_width = ctx.screen_height = 32;
+        ctx.lit_scene = {fbo, true};
+        glEnable(GL_RASTERIZER_DISCARD);
+        GLuint submitted = 0;
+        glGenQueries(1, &submitted);
+        glBeginQuery(GL_PRIMITIVES_GENERATED, submitted);
+        pass.execute(ctx, Camera(kCamera));
+        glEndQuery(GL_PRIMITIVES_GENERATED);
+        GLuint triangles = 0;
+        glGetQueryObjectuiv(submitted, GL_QUERY_RESULT, &triangles);
+        glDeleteQueries(1, &submitted);
+        EXPECT_EQ(triangles, 4 * count);
+        EXPECT_EQ(pass.last_draw_calls(), 1u);
     }
 
     static Column Tile(int x, int z, std::uint8_t biome, float density) {
@@ -138,46 +166,24 @@ TEST_F(GroundCoverTest, OnlyOrderedBiomeKeysReachBothBuffers) {
     }
     EXPECT_EQ(observed.size(), 9u);
 }
-std::string Read(const std::filesystem::path& path) {
-    std::ifstream in(path, std::ios::binary);
-    if (!in)
-        throw std::runtime_error("cannot open " + path.string());
-    return {std::istreambuf_iterator<char>(in), {}};
-}
-
+using AtlasTest::ReadAtlasFile;
 using Luminumbra::Rendering::FoliagePlacement;
 using Luminumbra::Rendering::GroundCover;
 using Json = nlohmann::json;
 
 TEST(GroundCoverTable, MatchesAdmittedPartLodsAndRustleBindingsInAtlasOrder) {
-    using namespace Luminumbra::Client::App;
     const auto atlasFile = root / "data/common/atlas_biomes.json";
     const auto atlas = Luminumbra::World::BiomeTable::Load(atlasFile);
-    const auto table = GroundCover::Compile(Json::parse(Read(palette)), &atlas, 1, {});
-    const auto pins = Json::parse(Read(root / "parts-library/pins.json"));
-    const auto nearBytes = Read(std::filesystem::path(KIT_FIXTURE_DIR) / "near.glb");
-    const auto farBytes = Read(std::filesystem::path(KIT_FIXTURE_DIR) / "far.glb");
-    const auto bytes = [](const std::string& data) {
-        return std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(data.data()),
-                                             data.size());
-    };
-    const auto kit = LoadWorldContentKit(
-        Read(atlasFile),
-        Read(root / "data/common/atlas_content.json"),
-        Read(root / "parts-library/manifests/atlas-fixture-v1.json"),
-        {{"near.glb", bytes(nearBytes)}, {"far.glb", bytes(farBytes)}},
-        pins.at("atlas-fixture-v1").at("world_content_sha256").get<std::string>());
-    const auto sounds =
-        LoadPartSounds(kit,
-                       Read(root / "parts-library/manifests/atlas-fixture-v1.sound.json"),
-                       Read(root / "data/audio/sfx_main.bank.json"));
+    const auto table = GroundCover::Compile(Json::parse(ReadAtlasFile(palette)), &atlas, 1, {});
+    const auto kit = AtlasTest::Kit();
+    const auto sounds = AtlasTest::Sounds(kit);
     std::set<std::string> seen;
     for (const auto& biome : kit.biomes) {
         const auto& row = table.row(biome.id);
         ASSERT_EQ(row.keys.size(), biome.scatterParts.size());
         for (std::size_t i = 0; i < row.keys.size(); ++i) {
             const auto& group = row.keys[i];
-            ASSERT_GE(group.count, 1u);
+            ASSERT_GE(group.count, 2u);
             for (std::size_t j = 0; j < group.count; ++j) {
                 const auto& card = table.cards.at(group.first + j);
                 seen.insert(card.name);
@@ -200,7 +206,7 @@ TEST(GroundCoverTable, MatchesAdmittedPartLodsAndRustleBindingsInAtlasOrder) {
 
 TEST(GroundCoverTable, RejectsForeignPlantMissingWindAndMovingRoot) {
     const auto atlas = Luminumbra::World::BiomeTable::Load(root / "data/common/atlas_biomes.json");
-    auto doc = Json::parse(Read(palette));
+    auto doc = Json::parse(ReadAtlasFile(palette));
     auto& biomes = doc["cover"]["biomes"];
     std::swap(biomes["desert"], biomes["tundra"]);
     EXPECT_THROW(GroundCover::Compile(doc, &atlas, 0, {}), std::invalid_argument);
@@ -218,15 +224,13 @@ TEST(GroundCoverTable, RejectsForeignPlantMissingWindAndMovingRoot) {
 
 TEST(GroundCoverTable, SyntheticVariationsDoNotChangeKeySharesOrDensity) {
     const auto atlas = Luminumbra::World::BiomeTable::Load(root / "data/common/atlas_biomes.json");
-    auto doc = Json::parse(Read(palette));
-    const auto single = GroundCover::Compile(doc, &atlas, 17, {});
-    for (auto& profile : doc["cover"]["profiles"]) {
-        auto other = profile["variants"].at(0);
-        other["weight"] = 2;
-        other["half_width"] = 0.033;
-        profile["variants"].push_back(other);
-    }
+    auto doc = Json::parse(ReadAtlasFile(palette));
     const auto multi = GroundCover::Compile(doc, &atlas, 17, {});
+    for (auto& profile : doc["cover"]["profiles"]) {
+        auto& cards = profile.at("variants");
+        cards.erase(cards.begin() + 1, cards.end());
+    }
+    const auto single = GroundCover::Compile(doc, &atlas, 17, {});
     std::set<std::size_t> choices;
     for (const auto& biome : atlas.biomes()) {
         const Column tile{{-2, 3}, {-32, 0, 48}, 16, biome.id, 1};
@@ -244,13 +248,13 @@ TEST(GroundCoverTable, SyntheticVariationsDoNotChangeKeySharesOrDensity) {
 
 TEST(GroundCoverTable, SharedBiomeEdgesBlendDensityAcrossAdjacentColumns) {
     const auto atlas = Luminumbra::World::BiomeTable::Load(root / "data/common/atlas_biomes.json");
-    const auto table = GroundCover::Compile(Json::parse(Read(palette)), &atlas, 17, {});
+    const auto table = GroundCover::Compile(Json::parse(ReadAtlasFile(palette)), &atlas, 17, {});
     const auto biome = atlas.biomes().front().id;
-    constexpr float extent = 16;
+    static constexpr float extent = 16;
     // One sparse and one dense side of a biome edge, sampled by both columns.
     const auto column = [&](int x) {
-        Column tile{{x, 0}, {x * extent, 0, 0}, extent, biome, 0};
-        tile.sample_density([extent](float wx, float) { return wx < extent ? 0.05f : 0.6f; });
+        Column tile{{x, 0}, {static_cast<float>(x) * extent, 0, 0}, extent, biome, 0};
+        tile.sample_density([](float wx, float) { return wx < extent ? 0.05f : 0.6f; });
         return tile;
     };
     const auto left = column(0), right = column(1);
@@ -403,6 +407,11 @@ TEST_F(GroundCoverTest, SaturatedRingRespectsHardBudgetsAndDoesNotBackfillEvicti
         EXPECT_EQ(counts.instances, records.size());
         RecordProperty(gpu ? "gpu_in_ring" : "cpu_in_ring", std::to_string(records.size()));
         ASSERT_GE(records.size(), 100000u);
+        GLuint fbo = 0;
+        ASSERT_NO_FATAL_FAILURE(CheckSubmission(pass, records.size(), fbo));
+        glDisable(GL_RASTERIZER_DISCARD);
+        glDeleteFramebuffers(1, &fbo);
+        ASSERT_EQ(glGetError(), GL_NO_ERROR);
         EXPECT_EQ(sizeof(Record), 36u);
         if (reference.empty())
             reference = records;
@@ -446,29 +455,8 @@ TEST_F(GroundCoverTest, OneInstancedDrawHoldsRootsWithinOneMillimeterUnderWind) 
         const auto records = Records(pass, gpu);
         constexpr int blades = 128;
         ASSERT_GE(records.size(), blades);
-        pass.init_shader(root);
-        ASSERT_TRUE(pass.shader()->IsValid());
         GLuint fbo = 0;
-        glGenFramebuffers(1, &fbo);
-        glBindFramebuffer(GL_FRAMEBUFFER, fbo);
-        glFramebufferParameteri(GL_FRAMEBUFFER, GL_FRAMEBUFFER_DEFAULT_WIDTH, 32);
-        glFramebufferParameteri(GL_FRAMEBUFFER, GL_FRAMEBUFFER_DEFAULT_HEIGHT, 32);
-        glDrawBuffer(GL_NONE);
-        glReadBuffer(GL_NONE);
-        RenderContext ctx;
-        ctx.screen_width = ctx.screen_height = 32;
-        ctx.lit_scene = {fbo, true};
-        glEnable(GL_RASTERIZER_DISCARD);
-        GLuint submitted = 0;
-        glGenQueries(1, &submitted);
-        glBeginQuery(GL_PRIMITIVES_GENERATED, submitted);
-        pass.execute(ctx, Camera(kCamera));
-        glEndQuery(GL_PRIMITIVES_GENERATED);
-        GLuint triangles = 0;
-        glGetQueryObjectuiv(submitted, GL_QUERY_RESULT, &triangles);
-        glDeleteQueries(1, &submitted);
-        EXPECT_EQ(triangles, 4 * records.size());
-        EXPECT_EQ(pass.last_draw_calls(), 1u);
+        ASSERT_NO_FATAL_FAILURE(CheckSubmission(pass, records.size(), fbo));
 
         // Probe the draw's actual VAO and vertex program independently of
         // qualification timers. Interleaved outputs are XYZ, heightT and clip.
@@ -521,7 +509,7 @@ TEST_F(GroundCoverTest, OneInstancedDrawHoldsRootsWithinOneMillimeterUnderWind) 
 }
 TEST_F(GroundCoverTest, ReloadAppliesBothVariantWeightsAndSeedToCachedSurfaces) {
     Luminumbra::TestSupport::ScopedTempFile file("cover", "scatter.json");
-    auto doc = Json::parse(Read(palette));
+    auto doc = Json::parse(ReadAtlasFile(palette));
     auto& variants = doc["cover"]["profiles"]["reed"]["variants"];
     auto second = variants.at(0);
     second["weight"] = 3;
@@ -529,7 +517,7 @@ TEST_F(GroundCoverTest, ReloadAppliesBothVariantWeightsAndSeedToCachedSurfaces) 
     // This value rounds to zero in the 8-bit wind attribute. Both backends
     // must also zero the wind words in the instance.
     second["wind"] = {0, 0.0001};
-    variants.push_back(second);
+    variants.at(1) = second;
     std::ofstream(file.Path()) << doc;
     ScopedPass cpu, gpu;
     const auto tile = Tile(0, -1, 2, 0.6f);
@@ -545,15 +533,15 @@ TEST_F(GroundCoverTest, ReloadAppliesBothVariantWeightsAndSeedToCachedSurfaces) 
         ExpectSame(cpu.pass().instances(), GpuRecords());
     };
     ASSERT_NO_FATAL_FAILURE(rebuild(palette, 424242, 1));
-    const auto single = cpu.pass().instances();
+    const auto original = cpu.pass().instances();
     ASSERT_NO_FATAL_FAILURE(rebuild(file.Path(), 424242, 2));
-    const auto multi = cpu.pass().instances();
-    ASSERT_EQ(single.size(), multi.size());
+    const auto reweighted = cpu.pass().instances();
+    ASSERT_EQ(original.size(), reweighted.size());
     std::size_t firstCount = 0, secondCount = 0;
-    for (std::size_t i = 0; i < multi.size(); ++i) {
-        const auto& r = multi[i];
-        ASSERT_EQ(single[i].pos[0], r.pos[0]);
-        ASSERT_EQ(single[i].pos[2], r.pos[2]);
+    for (std::size_t i = 0; i < reweighted.size(); ++i) {
+        const auto& r = reweighted[i];
+        ASSERT_EQ(original[i].pos[0], r.pos[0]);
+        ASSERT_EQ(original[i].pos[2], r.pos[2]);
         ASSERT_FALSE(std::abs(r.pos[0] - 8) <= 1 && r.pos[2] >= -8);
         if (r.size[1] > 0.4f) {
             if (r.color[3])
@@ -567,9 +555,9 @@ TEST_F(GroundCoverTest, ReloadAppliesBothVariantWeightsAndSeedToCachedSurfaces) 
     EXPECT_LT(secondCount, 4 * firstCount);
     ASSERT_NO_FATAL_FAILURE(rebuild(file.Path(), 0, 3));
     ASSERT_FALSE(cpu.pass().instances().empty());
-    EXPECT_NE(multi.front().pos[0], cpu.pass().instances().front().pos[0]);
+    EXPECT_NE(reweighted.front().pos[0], cpu.pass().instances().front().pos[0]);
     ASSERT_NO_FATAL_FAILURE(rebuild(palette, 424242, 4));
-    ExpectSame(single, cpu.pass().instances());
+    ExpectSame(original, cpu.pass().instances());
 }
 } // namespace
 } // namespace FoliageTest

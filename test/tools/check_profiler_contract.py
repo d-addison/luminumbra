@@ -267,8 +267,8 @@ def check_enabled_compile():
     job = workflow.split("\n  gns-compile-probe:\n", 1)[1].split("\n  diligent-rhi:", 1)[0]
     require("    runs-on: ubuntu-24.04\n" in job and "    timeout-minutes: 45\n" in job,
             "Profile qualification must retain the existing hosted runner and timeout")
-    require("!cancelled() && needs.changes.outputs.needs_cpp != 'false'" in job,
-            "Profile qualification must fail open when path classification fails")
+    require("!cancelled() && needs.changes.outputs.needs_native != 'false'" in job,
+            "Profile qualification must follow the native route and fail open when path classification fails")
     commands = []
     for step in re.split(r"(?=^      - name: )", job, flags=re.MULTILINE)[1:]:
         if "uses: ./tools/ci/packages" in step and "list: apt/gns.txt" in step:
@@ -522,7 +522,7 @@ def grouped_stage_entries(pipeline, header, scopes):
             start = 1 if body.startswith("{") else 0
             interval = function_body(body, "{") if start else body
             stop = start + len(interval)
-            require(re.match(r'\s*(?:PassGl|Rhi)::ScopedDebugGroup \w+\("' + label + r'"\);', interval),
+            require(re.match(r'\s*PassGl::ScopedDebugGroup \w+\("' + label + r'"\);', interval),
                     f"Missing named group: {executor}")
         for call in re.finditer(r"\b(m_\w+_pass)->(execute\w*)\(", body):
             require(start <= call.start() < stop, f"Ungrouped {call[0]} in {executor}")
@@ -537,8 +537,10 @@ def check_pass_groups():
     # Include attributed substeps outside the pass classes (far LOD, UI, etc.).
     timing = cpp_without_comments(read(rendering.parent / "app/GpuPassTiming.h"))
     expected = set(re.findall(r'"(\w+)"', function_body(timing, "constexpr auto groups =")))
+    # Migrated passes name the same RHI scope directly or via the PassGl alias.
+    scope = r'(?:PassGl|Rhi)::ScopedDebug'
     scopes = {label for source in rendering.parent.rglob("*.cpp")
-              for label in re.findall(r'(?:PassGl|Rhi)::ScopedDebugGroup\s+\w+\("(\w+)"\);',
+              for label in re.findall(scope + r'Group\s+\w+\("(\w+)"\);',
                                       cpp_without_comments(read(source)))}
     require(expected and expected <= scopes, f"Missing capture groups: {sorted(expected - scopes)}")
     # These labels have more than one owner, so check each use separately.
@@ -547,7 +549,7 @@ def check_pass_groups():
             ("ImpostorBake.cpp", "ImpostorBakeResult BakeTreeImpostorAtlas(", "impostor_bake"),
             ("ImpostorBake.cpp", "ImpostorAtlasTextures BakeTreeImpostorAtlasToTextures(", "impostor_bake")):
         body = function_body(cpp_without_comments(read(rendering / path)), signature)
-        require(re.match(r'\s*(?:PassGl|Rhi)::ScopedDebugGroup \w+\("' + label + r'"\);', body),
+        require(re.match(r'\s*' + scope + r'Group \w+\("' + label + r'"\);', body),
                 f"Missing {label} group in {signature}")
     grouped = grouped_stage_entries(pipeline, header, scopes)
     # Pass call sites keep the PassGl names; the scopes and GL dispatch live behind the RHI.
@@ -579,7 +581,7 @@ def check_pass_groups():
                         and body.index("ScopedDebugGroup") < body.index("timer->begin()"),
                         "Missing Hi-Z group before GPU work")
             elif (cls, method) not in grouped or cls == "FoliagePass":
-                require(re.match(r'(?:PassGl|Rhi)::ScopedDebug(?:Group|Marker) \w+\("[a-z]\w*"\);', body),
+                require(re.match(scope + r'(?:Group|Marker) \w+\("[a-z]\w*"\);', body),
                         f"Missing named group: {cls}.{method}")
 
     # Inline overloads forward to the marked external entry without issuing GL work.
