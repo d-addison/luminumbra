@@ -1,0 +1,1 @@
+{"schema": 1, "full_tree_inputs": "5a821904d644286077ee386f18e42006e3b0b46b9fcb3e15d4b90b46d860b201", "reason": "Prop containers add common sources and test registrations in CMake, which selects every client unit; the changed sources are covered by the per-file ratchet and clang-tidy jobs."}

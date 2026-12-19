@@ -3,6 +3,7 @@
 #include "authoring/PrefabDigest.h"
 #include "core/JsonCompare.h"
 
+#include <algorithm>
 #include <fstream>
 #include <limits>
 #include <stdexcept>
@@ -74,6 +75,15 @@ std::string ReadBounded(const std::filesystem::path& path, std::size_t limit) {
     if (input.bad() || (!input.eof() && input.fail()) || bytes.size() > limit)
         throw std::invalid_argument("unreadable " + path.filename().string());
     return bytes;
+}
+std::string ContainerItemId(const ItemDefinition& item) {
+    // A leading digit needs a letter even at the 64-byte limit. Types are unique in
+    // the catalogue, and NameValid forbids both '_' and '--', reserving '__' here.
+    if (item.id.front() >= '0' && item.id.front() <= '9')
+        return "item__" + std::to_string(item.type);
+    auto id = item.id;
+    std::replace(id.begin(), id.end(), '-', '_');
+    return id;
 }
 std::uint32_t U32(const Json& value) {
     if (!value.is_number_unsigned() || value.get<std::uint64_t>() > UINT32_MAX)
@@ -175,7 +185,7 @@ bool ItemCatalogue::parse(std::string_view bytes, ItemCatalogue& out, std::strin
         ItemCatalogue candidate;
         std::string previous;
         for (const auto& entry : document.at("items")) {
-            if (!entry.is_object() || entry.size() != (entry.contains("render") ? 4u : 3u))
+            if (!entry.is_object() || entry.size() != (entry.contains("render") ? 6u : 5u))
                 throw std::invalid_argument("invalid item keys");
             ItemDefinition item;
             item.id = entry.at("id").get<std::string>();
@@ -185,6 +195,8 @@ bool ItemCatalogue::parse(std::string_view bytes, ItemCatalogue& out, std::strin
             item.type = ItemTypeId(item.id);
             item.despawn_after = U32(entry.at("despawn_after"));
             item.payload = U32(entry.at("payload"));
+            item.mass_g = U32(entry.at("mass_g"));
+            item.volume_ml = U32(entry.at("volume_ml"));
             if (item.type == 0 || candidate.m_types.contains(item.type))
                 throw std::invalid_argument("zero or colliding item type");
             if (entry.contains("render")) {
@@ -198,6 +210,12 @@ bool ItemCatalogue::parse(std::string_view bytes, ItemCatalogue& out, std::strin
                         "malformed render model_id, expected a kit part as <kit key>:<part id>");
                 item.render = std::move(reference);
             }
+            item.container_id = ContainerItemId(item);
+            if (!candidate.m_containerTraits.Add(
+                    item.container_id,
+                    {item.mass_g, item.volume_ml, Luminumbra::Containers::kMaxStackCount, {}},
+                    error))
+                throw std::invalid_argument(error);
             candidate.m_types.emplace(item.type, item.id);
             candidate.m_items.emplace(item.id, std::move(item));
         }

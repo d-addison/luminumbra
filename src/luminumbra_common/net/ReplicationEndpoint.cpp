@@ -450,6 +450,12 @@ bool ReplicationServer::DrainClientInbound(ClientLink& link, FrameReceiveBudget&
             AckMsg ack;
             if (DecodeAck(frame, ack))
                 link.inbound.ApplyAck(ack);
+        } else if (type == ReplMessageType::ContainerAck) {
+            std::vector<std::uint8_t> payload;
+            Containers::ContainerAckMsg ack;
+            if (DecodeContainerFrame(frame, ReplMessageType::ContainerAck, payload) &&
+                Containers::DecodeContainerAck(payload, ack))
+                Containers::ApplyContainerAck(link.container_acked, ack);
         } else if (IsBodyReplMessageType(type)) {
             DrainBodyFrame(link, type, frame, delivery);
         }
@@ -632,6 +638,36 @@ const UsercmdMsg* ReplicationServer::LatestUsercmd(std::uint32_t client_id) cons
     if (it == m_clients.end() || !it->second.inbound.has_command())
         return nullptr;
     return &it->second.inbound.latest();
+}
+
+std::size_t
+ReplicationServer::BroadcastContainerDeltas(std::uint64_t server_tick,
+                                            const entt::registry& registry,
+                                            const Containers::ContainerReplBudgets& budgets,
+                                            const ContainerInterestFactory& interest_for) {
+    std::size_t sent = 0;
+    for (auto& [client_id, link] : m_clients) {
+        if (!link.transport || link.close_pending || link.closed)
+            continue;
+        const auto interest = interest_for ? interest_for(client_id) : Containers::InterestFilter{};
+        const auto delta = Containers::BuildContainerDelta(
+            registry, server_tick, link.container_acked, budgets, interest);
+        if (delta.empty())
+            continue;
+        const auto frame = EncodeContainerFrame(ReplMessageType::ContainerDelta,
+                                                Containers::EncodeContainerDelta(delta));
+        if (frame.empty() ||
+            frame.size() > std::min(kMaxFramePayloadBytes, link.transport->MaxFramePayloadBytes()))
+            continue;
+        if (link.transport->SendFrame(frame, FrameDelivery::Unreliable))
+            ++sent;
+    }
+    return sent;
+}
+
+const Containers::AckedRevisions* ReplicationServer::ContainerAcked(std::uint32_t client_id) const {
+    const auto it = m_clients.find(client_id);
+    return it == m_clients.end() ? nullptr : &it->second.container_acked;
 }
 
 std::uint32_t ReplicationServer::AckedSnapshotSeq(std::uint32_t client_id) const {
@@ -975,6 +1011,10 @@ void ReplicationClient::DrainInbound(FrameReceiveBudget& work) {
                     m_recon_history.erase(m_recon_history.begin());
                 }
             }
+        } else if (type == ReplMessageType::ContainerDelta) {
+            if (frame.size() <=
+                std::min(kMaxFramePayloadBytes, m_transport->MaxReceiveFramePayloadBytes()))
+                ApplyContainerFrame(frame);
         }
         if (m_body && IsBodyReplMessageType(type) &&
             BodyTagIsReliable(type) == (delivery == FrameDelivery::Reliable)) {
@@ -1012,6 +1052,61 @@ void ReplicationClient::DrainInbound(FrameReceiveBudget& work) {
         }
         // Usercmd/Ack are client->server only; ignore if echoed back.
     }
+}
+
+void ReplicationClient::ApplyContainerFrame(const std::vector<std::uint8_t>& frame) {
+    std::vector<std::uint8_t> payload;
+    Containers::ContainerDeltaMsg delta;
+    if (!DecodeContainerFrame(frame, ReplMessageType::ContainerDelta, payload) ||
+        !Containers::DecodeContainerDelta(payload, delta) || delta.empty())
+        return;
+    // Deltas are unreliable and can reorder: an older tick must not regress newer state.
+    if (delta.server_tick < m_container_last_tick)
+        return;
+    std::size_t added = 0;
+    for (const auto& state : delta.changed)
+        added += m_container_mirror.contains(state.id) ? 0 : 1;
+    if (m_container_mirror.size() + added > Containers::kMaxAckedContainers)
+        return;
+    m_container_last_tick = delta.server_tick;
+    Containers::ApplyContainerDelta(m_container_mirror, delta);
+    for (const auto& state : delta.changed) {
+        m_container_ack_removed.erase(state.id);
+        m_container_ack_changed[state.id] = state.revision;
+    }
+    for (const std::uint64_t id : delta.removed) {
+        m_container_ack_changed.erase(id);
+        m_container_ack_removed.insert(id);
+    }
+}
+
+void ReplicationClient::SendContainerAck() {
+    if (m_container_ack_changed.empty() && m_container_ack_removed.empty())
+        return;
+    // One ack frame carries at most kMaxReplRecords entries; the rest follow on later pumps.
+    Containers::ContainerAckMsg ack;
+    for (const auto& [id, revision] : m_container_ack_changed) {
+        if (ack.changed.size() + ack.removed.size() >= Containers::kMaxReplRecords)
+            break;
+        ack.changed.emplace_back(id, revision);
+    }
+    for (const std::uint64_t id : m_container_ack_removed) {
+        if (ack.changed.size() + ack.removed.size() >= Containers::kMaxReplRecords)
+            break;
+        ack.removed.push_back(id);
+    }
+    const auto frame =
+        EncodeContainerFrame(ReplMessageType::ContainerAck, Containers::EncodeContainerAck(ack));
+    if (frame.empty() ||
+        frame.size() > std::min(kMaxFramePayloadBytes, m_transport->MaxFramePayloadBytes()) ||
+        !m_transport->SendFrame(frame, FrameDelivery::Unreliable))
+        return; // Retained: the next pump retries.
+    for (const auto& [id, revision] : ack.changed) {
+        (void)revision;
+        m_container_ack_changed.erase(id);
+    }
+    for (const std::uint64_t id : ack.removed)
+        m_container_ack_removed.erase(id);
 }
 
 void ReplicationClient::ReleaseBodyReliable() {
@@ -1100,6 +1195,8 @@ void ReplicationClient::PumpInbound() {
             m_ack_pending = false;
         }
     }
+    if (!m_disconnected && !m_disconnect_pending)
+        SendContainerAck();
 }
 
 } // namespace Luminumbra::Net

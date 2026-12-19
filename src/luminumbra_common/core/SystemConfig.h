@@ -128,8 +128,9 @@ struct SimulationIdentityValues {
     // Revision 21 adds regional creature tiers, coarse steps and controller continuation.
     // Revision 22 settles objects on edited terrain. Both profiles include source
     // injection in water activity, advancing the independent off profile from 18.
-    static constexpr std::uint32_t kAuthorityRulesRevision = 22;
-    // Every revision 18, 19 and 21 rule is gated on active regions; sessions without
+    // Revision 23 adds prop container state hashing and replication.
+    static constexpr std::uint32_t kAuthorityRulesRevision = 23;
+    // Every revision 18, 19, 21 and 23 rule is gated on active regions; sessions without
     // them advance and hash exactly as under revision 17, except that revision 18
     // adds indexed plant persistence in both region modes. Revision 22 water
     // activity applies in both region modes and advances this profile to 19.

@@ -148,10 +148,10 @@
       "source": "Luminumbra first-party runtime data"
     },
     {
-      "bytes": 148,
+      "bytes": 189,
       "license": "MIT",
       "path": "data/common/items/items.json",
-      "sha256": "186f8eede4d0ffcc9ff10f9544b2ec47748afa1793195ee6bd902644ea9d3d54",
+      "sha256": "aa5888ada7ae2db93428a5167393c58f3444b4adbef724342693c4c1005e37f6",
       "source": "Luminumbra first-party runtime data"
     },
     {
@@ -1601,6 +1601,13 @@
       "license": "MIT",
       "path": "test/fixtures/historical-defaults-off.json",
       "sha256": "c7edee5e6f9e5202dd095fb94420f39edb1033f063c9c110b4dcd681cecb0aab",
+      "source": "Luminumbra test fixtures"
+    },
+    {
+      "bytes": 901,
+      "license": "MIT",
+      "path": "test/fixtures/prop_containers/container_kit.json",
+      "sha256": "f90592bfa65f8fa4571e45822a2527a80a24837a496b35c6b8cbaeb58df780cc",
       "source": "Luminumbra test fixtures"
     },
     {

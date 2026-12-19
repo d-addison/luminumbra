@@ -1,5 +1,7 @@
 #pragma once
 
+#include "containers/ContainerTypes.h"
+
 #include <cstdint>
 #include <filesystem>
 #include <map>
@@ -27,6 +29,9 @@ struct ItemRender {
 struct ItemDefinition {
     std::string id;
     std::uint32_t type = 0;
+    std::string container_id; // Derived stack key. The saved type still hashes id.
+    std::uint32_t mass_g = 0;
+    std::uint32_t volume_ml = 0;
     std::uint32_t despawn_after = 0;
     std::uint32_t payload = 0;
     std::optional<ItemRender> render;
@@ -83,10 +88,14 @@ public:
     // without pins has none, so it refuses every render reference.
     [[nodiscard]] bool ValidateGameAdmission(const PinnedKitParts& pinned,
                                              std::string& error) const;
+    [[nodiscard]] const Luminumbra::Containers::ItemTraitsTable& ContainerTraits() const {
+        return m_containerTraits;
+    }
     [[nodiscard]] bool ValidateGameAdmission(std::string& error) const;
 
 private:
     std::map<std::string, ItemDefinition, std::less<>> m_items;
     std::map<std::uint32_t, std::string> m_types;
+    Luminumbra::Containers::ItemTraitsTable m_containerTraits;
 };
 } // namespace luminumbra::game

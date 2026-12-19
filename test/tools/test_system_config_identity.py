@@ -23,7 +23,7 @@ def canonical_bytes(document, *, finite_hydrology=True, rain_scale_mm=25,
                     regional_cadence=True):
     if authority_rules_revision is None:
         active = document.get("sim", {}).get("active_regions", {}).get("enabled", True)
-        authority_rules_revision = 22 if active else 19
+        authority_rules_revision = 23 if active else 19
     result = bytearray(b"system-config:v3:" if authority_rules_revision == 3 else b"system-config:v4:")
     for key_id, key in enumerate(SCHEMA["keys"]):
         if key["section"] != "sim" and key["enum"] != "RenderCircadian":
@@ -116,7 +116,7 @@ class SystemConfigIdentityTest(unittest.TestCase):
                     document.setdefault("sim", {}).setdefault("active_regions", {})[
                         "enabled"] = regions
                     expected.extend(identity(document, authority_rules_revision=revision)
-                                    for revision in (3, 22 if regions else 19))
+                                    for revision in (3, 23 if regions else 19))
                 self.assertEqual(re.findall(r'"([0-9a-f]{16})"', literals), expected)
 
     def test_cpp_frozen_session_vectors_match_independent_encoding(self):
@@ -130,7 +130,7 @@ class SystemConfigIdentityTest(unittest.TestCase):
                             {"region_work_limit": (1 << 64) - 2},
                             {"region_hold_ticks": 31}, {"region_reduced_shift": 2}):
                 expected.extend(identity(document, authority_rules_revision=revision, **options)
-                                for revision in (3, 22 if regions else 19))
+                                for revision in (3, 23 if regions else 19))
         self.assertEqual(re.findall(r'"([0-9a-f]{16})"', table), expected)
 
     def test_literal_ctest_names_are_unique_in_each_registration_directory(self):
@@ -224,11 +224,11 @@ class SystemConfigIdentityTest(unittest.TestCase):
 
     def test_authority_rules_revision_is_bound(self):
         self.assertEqual(len(canonical_bytes(SHIPPED, authority_rules_revision=3)), 297)
-        self.assertEqual(canonical_bytes(SHIPPED)[297:301], struct.pack("<I", 22))
+        self.assertEqual(canonical_bytes(SHIPPED)[297:301], struct.pack("<I", 23))
         self.assertNotEqual(identity(SHIPPED), identity(SHIPPED, authority_rules_revision=1))
         self.assertNotEqual(identity(SHIPPED), identity(SHIPPED, authority_rules_revision=2))
         header = (ROOT / "src/luminumbra_common/core/SystemConfig.h").read_text(encoding="utf-8")
-        self.assertIn("kAuthorityRulesRevision = 22;", header)
+        self.assertIn("kAuthorityRulesRevision = 23;", header)
         self.assertIn("kNonRegionalAuthorityRulesRevision = 19;", header)
         self.assertIn("kWaterScheduleEnvelopeAuthorityRulesRevision = 13;", header)
         self.assertEqual(identity(SHIPPED, authority_rules_revision=12), "8f3c209a22e1ba6c")
@@ -261,15 +261,19 @@ class SystemConfigIdentityTest(unittest.TestCase):
                 self.assertNotEqual(identity(document), previous)
                 # Both profiles move; only the revision word differs from revision 17.
                 old = canonical_bytes(document, authority_rules_revision=17)
-                current = 22 if document is SHIPPED else 19
+                current = 23 if document is SHIPPED else 19
                 self.assertEqual(canonical_bytes(document),
                                  old[:297] + struct.pack("<I", current) + old[301:])
         self.assertEqual(identity(SHIPPED, authority_rules_revision=20), "85ad75eb0241b724")
         self.assertEqual(identity(SHIPPED, authority_rules_revision=21), "150e44861315f399")
+        self.assertEqual(identity(SHIPPED, authority_rules_revision=22), "20d5aab174fec48e")
         self.assertEqual(identity(disabled, authority_rules_revision=18), "da1805258fa4487b")
         self.assertEqual(identity(SHIPPED, authority_rules_revision=18), "c77b015c7d1db61a")
         self.assertEqual(identity(SHIPPED, authority_rules_revision=19), "817f21186553d7c7")
         self.assertNotEqual(identity(SHIPPED), "817f21186553d7c7")
+        self.assertNotEqual(identity(SHIPPED), "85ad75eb0241b724")
+        self.assertNotEqual(identity(SHIPPED), "150e44861315f399")
+        self.assertNotEqual(identity(SHIPPED), "20d5aab174fec48e")
         self.assertNotEqual(identity(SHIPPED), identity(SHIPPED, authority_rules_revision=5))
         self.assertNotEqual(identity(SHIPPED), identity(SHIPPED, authority_rules_revision=6))
         self.assertNotEqual(identity(SHIPPED), identity(SHIPPED, authority_rules_revision=7))
@@ -324,7 +328,8 @@ class SystemConfigIdentityTest(unittest.TestCase):
         self.assertEqual(identity(SHIPPED, authority_rules_revision=17), "76ed4b4f10779f45")
         self.assertEqual(identity(SHIPPED, authority_rules_revision=18), "c77b015c7d1db61a")
         self.assertEqual(identity(SHIPPED, authority_rules_revision=21), "150e44861315f399")
-        self.assertEqual(identity(SHIPPED), "20d5aab174fec48e")
+        self.assertEqual(identity(SHIPPED, authority_rules_revision=22), "20d5aab174fec48e")
+        self.assertEqual(identity(SHIPPED), "0a43814eb2168d0b")
         disabled = {"sim": {"active_regions": {"enabled": False}}}
         self.assertEqual(len(canonical_bytes(disabled)), 339)
         self.assertEqual(identity(disabled), "b796dfbcb733780a")
