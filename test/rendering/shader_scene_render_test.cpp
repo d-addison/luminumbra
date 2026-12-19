@@ -514,10 +514,13 @@ protected:
     static constexpr auto vertex = R"(#version 450 core
 out vec2 TexCoords, rawUv;
 out vec3 worldPosition, worldNormal, viewPosition;
+out vec4 wearData;
 void main() {
     TexCoords = rawUv = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2);
     worldPosition = viewPosition = vec3(rawUv, -1.0);
     worldNormal = vec3(0,0,1);
+    // Flat, unworn bake data; u_wearActive stays 0 so static_wear.glsl skips it.
+    wearData = vec4(0.0, 0.0, 1.0, 128.0 / 255.0);
     gl_Position = vec4(rawUv * 2.0 - 1.0, 0, 1);
 })";
     std::vector<GLuint> images;
@@ -778,7 +781,7 @@ TEST_F(HdrScene, EmissionBloomThresholdAndTonemapOnly) {
         const auto on = Red(render(0, hdr, current, Size, .08f), Size);
         double halo = 0;
         for (std::size_t i = 0; i < on.size(); ++i)
-            if (!source[4 * i])
+            if (source[4 * i] == 0.0f)
                 halo += on[i] - off[i];
         if (strength > 1) {
             RecordProperty("halo_energy", std::to_string(halo));

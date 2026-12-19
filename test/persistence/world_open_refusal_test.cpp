@@ -737,8 +737,23 @@ TEST_F(WorldOpenRefusal, OlderAuthorityRevisionRefusedBeforeAnyChunkReadOrReplac
     const auto original = DiskBytes(save);
     for (const auto& path : {metadata, manifest}) {
         const auto bytes = Read(path);
-        for (const auto& revision : nlohmann::json::array(
-                 {nullptr, 17, 18, 19, 19.0, 20, 20.0, 21, 21.0, 22, 22.0, -1, true, "23", 24})) {
+        for (const auto& revision : nlohmann::json::array({nullptr,
+                                                           17,
+                                                           18,
+                                                           19,
+                                                           19.0,
+                                                           20,
+                                                           20.0,
+                                                           21,
+                                                           21.0,
+                                                           22,
+                                                           22.0,
+                                                           23,
+                                                           23.0,
+                                                           -1,
+                                                           true,
+                                                           "24",
+                                                           25})) {
             SCOPED_TRACE(path.filename().string() + " " + revision.dump());
             auto document = nlohmann::json::parse(bytes);
             if (revision.is_null())
@@ -3231,7 +3246,8 @@ TEST(AuthorityHashCapture, PinsEveryLegacyOutputSlotAtZeroAndNonzeroCursor) {
                                             .scent = "scent",
                                             .ecology = "ecology",
                                             .plant = "plant",
-                                            .aether_state = "aether_state"};
+                                            .aether_state = "aether_state",
+                                            .containers = {}};
     struct Golden {
         std::uint64_t cursor;
         const char* streamed;
@@ -3326,7 +3342,8 @@ TEST(AuthorityHashCapture, RuntimeEntityCursorAndRegionalInputsSelectTheirLegacy
                                             .scent = "scent",
                                             .ecology = "ecology",
                                             .plant = "plant",
-                                            .aether_state = "state"};
+                                            .aether_state = "state",
+                                            .containers = {}};
     const std::array members{&P::AuthorityRuntimeHashes::wind,
                              &P::AuthorityRuntimeHashes::weather,
                              &P::AuthorityRuntimeHashes::aether,
