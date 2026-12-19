@@ -58,7 +58,7 @@ and `server/` abbreviate `src/luminumbra_client/`, `src/luminumbra_common/` and
 | `common/ai/CreatureTickAdmission.h`, `Capture`, `Allows`, `ElapsedTicks` and `common/world/CreatureRegions.cpp`, `AdvanceCreatureRegions`, `Demote`, `StepTravel` | Admission caches pre-motion ownership and elapsed windows for full creatures. Due distant owners have integer coarse travel, frozen owners wait. Preserve this distinction from visual LOD. |
 | `common/ai/CreaturePersistence.h`, `kCreatureSchema`, `kCreatureControllerStampBytes`, `kCreatureControllerStampNodes` and `CreaturePersistence.cpp`, `AdoptLegacyController`, `CheckController`, `BuildCreatureSnapshot`, `ApplyCreatureSnapshot` | [Creature v1](../creature-entities.md) stamps Controller participation independently of velocity. Absent legacy metadata means false. True needs LocomotionState. Compact stamp allowances are at most 63 bytes and eight nodes per record. Runtime avatar slots are excluded. |
 | `common/world/CreatureRegions.cpp`, `AdmitCreature` and `common/world/GameSession.cpp`, `AdmitSessionCreatures`, `PrepareCreatureSave`, `LoadWorldStateFrom`, `StepCreatureAvatars` | A runtime physics bridge exists. Persistent sessions refuse physical participation at admission, save and restore. Enable all three together only after reconstruction works. |
-| `common/systems/PhysicsSystem.cpp`, `ControllerSchema`, `capture_player_owner`, `restore_player_owner`, `kOwnerVersion` and `PhysicsSystem.h`, `Persistence::OwnerContinuation` | The [controller save format](@ref player-controller-save) uses scalar 1 for legacy Jolt flags and scalar 2 for isolated biped continuations. Rigid scalar 2 and the outer version 2 record retain their layouts. |
+| `common/systems/PhysicsSystem.cpp`, `ControllerSchema`, `capture_player_owner`, `restore_player_owner`, `kOwnerVersion` and `PhysicsSystem.h`, `Persistence::OwnerContinuation` | The [controller save format](@ref player-controller-save) uses scalar 1 for legacy Jolt flags and scalar 3 for isolated biped continuations. Rigid scalar 2 and the outer version 2 record retain their layouts. |
 | `common/world/GameSession.h`, `OwnerContinuationOptions::owner_continuation` and `GameSession.cpp`, `SaveWorldStateToImpl`, `CaptureOwnerContinuation` | Exact owner capture defaults off. It requires a tick boundary and a full snapshot. An explicit biped plan requires its stable registry player and ordered avatars. Legacy callers still capture the singleton when present. |
 
 ### Replication, replay and extensions
@@ -203,6 +203,18 @@ A solver or candidate overflow stops at the last certified position and
 emits a count failure. No unordered truncation. Structural shapes block
 movement, hurt volumes classify impacts, sockets position held solids and
 sensors only request actions.
+
+The shared 30 Hz step uses the same frozen proposals for both directions of
+a body pair. Contacts constrain this tick's travel and supply equal and
+opposite momentum changes for the next tick. An authored box retains its
+local centre, half extents and rotation through a turn. Its faces and edges
+participate in the sweep.
+
+On terrain up to **45° inclusive**, idle feet hold their supported position
+without a downward velocity. The solver removes inward motion on an ascent
+and snaps a supported descent down within the profile limit. Steeper faces
+leave the body unsupported and gravity drives downhill motion. A jump
+launches without ground snap and reacquires support on descent.
 
 ## Profiles and module contract {#body-features}
 
@@ -531,6 +543,20 @@ by source joint identity. Resolve once to the expanded LMS2 index and verify
 the skeleton digest over parent order, names, bind transforms and inverse
 binds. Runtime modules query roles, chains and capabilities. No runtime
 matching by English bone name, fixed humanoid index or mesh silhouette.
+
+The rig source accepts an optional `root_paths` array. Move the former
+`paths` array from `*.body_root_source.json` into `*.body_rig_source.json`
+under that key, remove the sidecar and reimport. Each entry names a declared
+`action_path`, a Boolean `loop`, cumulative integer `knots` in tick, x, y, z
+and yaw order, and an optional `clip`. A clip must match the knots before
+the importer strips its root motion.
+
+The `luminumbra.body_rig.manifest.v2` generation requires `root_paths`,
+including an empty array for rigs without paths. Each entry contains the
+authored `definition` and the baked file's `file`, `bytes` and `sha256`.
+Admission recomputes the steps and checks the companion authority digest
+and any stripped clip digest. Version 1 manifests and standalone root
+sources are refused. Review and repin the regenerated manifest for BodyKit.
 
 | Record | Contents and checks |
 | --- | --- |

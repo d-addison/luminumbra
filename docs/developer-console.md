@@ -39,6 +39,7 @@ widgets draw independently and never take focus.
 | `console.help` | Off | Unbound | Generated help |
 | `system.config` | Off | Unbound | Stage system flags and parameters, export changes |
 | `assets.models` | Off | Unbound | Static and skinned mesh inspection, pinned prefab preview |
+| `assets.kits` | Off | Unbound | Pinned kit parts in the current world |
 | `assets.materials` | Off | Unbound | Material and texture references |
 | `assets.animations` | Off | Unbound | Clip player, rig and sampled pose |
 | `render.environment` | Off | Unbound | Local solar time and weather overrides |
@@ -172,6 +173,58 @@ render-parity, render-benchmark, survey, impostor, scenario and UI screenshot/th
 runs suppress developer drawing and shortcuts without rewriting saved preferences.
 The ecology timelapse retains its explicit creature-label override. Essential
 loading and gameplay presentation keep their existing capture rules.
+
+### Kit browser {#developer-kit-browser}
+
+From the checkout used as the runtime root, build the `asset_processor` target
+and prepare the local cache. For example, with a build in `build/lane`, run
+
+```sh
+python3 -B tools/assets/parts_library.py fetch atlas-fixture-v1
+python3 -B tools/assets/prepare_kit_browser.py --processor build/lane/bin/asset_processor
+```
+
+Preparation verifies installed members against `parts-library/pins.json`, checks
+the GLBs and compiles a static prefab per distinct LOD source into
+`build/kit-browser`. Repeat after changing the pins, installed bundles or
+processor. The client checks the manifest, GLB and generated output digests
+again when loading the list and selecting a part.
+
+The preview uses the static prefab renderer's core PBR channels and
+alpha masks. Optional material extensions retain their class label.
+Skinned, morph and transparent glass LODs remain in the list with a reason
+when selected. Glass needs a transparent mesh draw to preserve its blending.
+
+In a loaded world, open F1 and enter `widget show assets.kits`. Choose a
+bundle and a part, for example **atlas-fixture-v1** and **fern**.
+**Reload pinned kits** rescans the cache. Select an LOD to force it at any
+distance. Drag **Rotation** to turn the part in front of the camera under
+the current lighting. **Finish classes** colours material slots to match the
+legend. **Bounds and pivot** draws a cyan world-space box and an orange
+origin marker. Static previews use native resolution up to 4096 pixels per
+axis with TAAU temporarily disabled. **Clear preview**, hiding the panel or
+leaving the world removes the draw and restores the rendering settings.
+
+Preview state stays outside simulation, saves and world hashes. The engine
+never names game items. For a prop part, **Place** passes the bundle key, kit
+ID, part ID and displayed pivot to a placement handler supplied by the host,
+which owns the join from kit parts to game items and applies its normal
+placement rules. The client registers no handler until that join is defined,
+so the panel reports that prop placement is unavailable. Rotation is for
+inspection only. A refused request leaves the preview active. The Atlas
+fixture has only surface and scatter parts.
+
+For a headless documentation shot, set `LUMIN_KIT_PREVIEW` in the environment
+of the scene capture process. A turntable can change `yaw` in degrees per shot.
+
+```sh
+export LUMIN_KIT_PREVIEW='{"bundle":"atlas-fixture-v1","part":"fern","lod":0,"yaw":20,"finish":false}'
+```
+
+Only scene capture reads this setting. It selects the same draw without
+opening the panel or placing anything. Invalid selections fail the capture.
+The `KitBrowserCapture` CTest uses Xvfb and Mesa llvmpipe on Linux to check
+lit pixels, depth coverage, the forced proxy and the cleared background.
 
 ### Region ledger {#developer-region-ledger}
 

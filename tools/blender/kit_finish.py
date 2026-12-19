@@ -1,4 +1,4 @@
-"""Interim kit finish checks. The native processor embeds this same JSON table."""
+"""Kit finish checks. The native processor embeds this same JSON table."""
 
 from __future__ import annotations
 
@@ -10,6 +10,20 @@ import zlib
 
 CLASS_KEY = "luminumbra_material_class"
 TABLE = json.loads(Path(__file__).with_name("kit_finish.json").read_bytes())
+
+
+def extensions(document):
+    # Preserve the old declaration allowlist for documents without new finishes.
+    allowed = set(TABLE["legacy_extensions"])
+    materials = document.get("materials")
+    if isinstance(materials, list):
+        for material in materials:
+            extras = material.get("extras") if isinstance(material, dict) else None
+            kind = extras.get(CLASS_KEY) if isinstance(extras, dict) else None
+            if isinstance(kind, str):
+                for layer in TABLE["classes"].get(kind, {}).get("layers", []):
+                    allowed.add(TABLE["layers"][layer]["extension"])
+    return allowed
 
 
 def require(ok, message):
@@ -228,8 +242,34 @@ def measure(validator, index, packed, colour, metallic, threshold):
     if packed:
         require(count, "no used metallic-roughness texels")
         median = (rank(greens, (count + 1) // 2) + rank(greens, count // 2 + 1)) / 2
-        return median, rank(greens, (5 * count + 99) // 100), rank(blues, (99 * count + 99) // 100), constant
-    return 1, 1, 0, constant
+        return (median, rank(greens, (5 * count + 99) // 100), rank(blues, 1),
+                rank(blues, (99 * count + 99) // 100), constant)
+    return 1, 1, 1, 0, constant
+
+
+def check_layers(kind, limits, extensions, refuse, record):
+    layers = [TABLE["layers"][name] for name in limits["layers"]]
+    for key in sorted(extensions.keys() - {layer["extension"] for layer in layers}):
+        refuse(key.removeprefix("KHR_materials_"), f"{kind} forbids {key}")
+    for layer in layers:
+        key = layer["extension"]
+        rule = key.removeprefix("KHR_materials_")
+        values = extensions.get(key, layer.get("preset"))
+        if not isinstance(values, dict):
+            refuse(rule, f"{kind} requires {key}")
+            continue
+        if values.keys() - layer["fields"].keys():
+            refuse(rule, f"{kind} supports only {', '.join(layer['fields'])}")
+        for name, (low, high, default) in layer["fields"].items():
+            value = values.get(name, default)
+            record[name] = value
+            if isinstance(default, list):
+                if not (isinstance(value, list) and len(value) == 3
+                        and all(unit(v) and low <= v <= high for v in value)
+                        and max(value) >= layer.get("peak_min", 0)):
+                    refuse(rule, f"invalid {name} for {kind}")
+            elif type(value) not in (float, int) or not low <= value <= high:
+                refuse(rule, f"{kind} needs {name} in [{low}, {high}]")
 
 
 def validate(validator, index, label, material, glass):
@@ -242,14 +282,20 @@ def validate(validator, index, label, material, glass):
     if not isinstance(kind, str) or kind not in TABLE["classes"] or (kind == "glass") != glass:
         return refuse("class", f"invalid {CLASS_KEY} {kind!r}, glass must also use a glass name")
     limits = TABLE["classes"][kind]
+    record = {"class": kind}
+    validator.finish_records.append(record)
     extensions = material.get("extensions", {})
     if not isinstance(extensions, dict):
         return  # Already reported by the extension walk.
-    for name in limits["forbid"]:
+    if "layers" in limits:
+        check_layers(kind, limits, extensions, refuse, record)
+    elif extensions.keys() - set(TABLE["legacy_extensions"]):
+        validator.add("extension.unsupported", f"{label}: unsupported extension for {kind}")
+    for name in limits.get("forbid", []):
         if name in extensions:
             refuse(name.removeprefix("KHR_materials_"), f"{kind} forbids {name}")
     specular = extensions.get("KHR_materials_specular")
-    if isinstance(specular, dict):
+    if "layers" not in limits and isinstance(specular, dict):
         value = specular.get("specularFactor", 1)
         maximum = limits.get("specular_max", 1)
         if not unit(value) or value > maximum:
@@ -261,8 +307,9 @@ def validate(validator, index, label, material, glass):
         return refuse("invalid", "expected pbrMetallicRoughness object")
     metallic, roughness = pbr.get("metallicFactor", 1), pbr.get("roughnessFactor", 1)
     factor = pbr.get("baseColorFactor", [1] * 4)
-    if not unit(metallic) or metallic > limits["metallic_max"]:
-        return refuse("metallic", f"{kind} needs metallicFactor in [0, {limits['metallic_max']}]")
+    minimum = limits.get("metallic_min", 0)
+    if not unit(metallic) or not minimum <= metallic <= limits["metallic_max"]:
+        return refuse("metallic", f"{kind} needs metallicFactor in [{minimum}, {limits['metallic_max']}]")
     if not unit(roughness):
         return refuse("roughness", "roughnessFactor must be in [0, 1]")
     if not isinstance(factor, list) or len(factor) != 4 or not all(map(unit, factor)):
@@ -270,7 +317,7 @@ def validate(validator, index, label, material, glass):
 
     threshold = limits.get("luminance_when_metallic_above", -1)
     colour = None
-    median, p5, p99, constant = 1, 1, 0, metallic > threshold
+    median, p5, blue_min, p99, constant = 1, 1, 1, 0, metallic > threshold
     try:
         if "baseColorTexture" in pbr:
             colour = Texture(validator, pbr["baseColorTexture"])
@@ -281,14 +328,17 @@ def validate(validator, index, label, material, glass):
                     validator.add("attribute.texcoord", f"{label}: metallicRoughnessTexture needs {packed.attribute}",
                                   mesh=mesh, primitive=primitive, attribute=packed.attribute)
                     return
-            median, p5, p99, constant = measure(validator, index, packed, colour, metallic, threshold)
+            median, p5, blue_min, p99, constant = measure(validator, index, packed, colour, metallic, threshold)
     except (KeyError, IndexError, ValueError, TypeError, struct.error, zlib.error) as error:
         return refuse("texture", f"cannot measure used texels: {error}")
+    if metallic * blue_min < minimum:
+        refuse("metallic", f"effective metallic below {minimum}")
     if p99 > limits.get("metallic_texture_p99_max", 1):
         refuse("metallic", f"metallic texture p99 {p99:g} exceeds {limits['metallic_texture_p99_max']}")
-    if roughness * median < limits["roughness_median_min"] or roughness * p5 < limits["roughness_p5_min"]:
+    upper = limits.get("roughness_median_max", 1)
+    if not limits["roughness_median_min"] <= roughness * median <= upper or roughness * p5 < limits["roughness_p5_min"]:
         refuse("roughness", f"{kind} effective roughness median {roughness * median:g}, p5 {roughness * p5:g}"
-               f" need at least {limits['roughness_median_min']} and {limits['roughness_p5_min']}")
+               f" need median in [{limits['roughness_median_min']}, {upper}] and p5 ≥ {limits['roughness_p5_min']}")
 
     low, high = limits["luminance_min"], limits.get("luminance_max", 1)
     weights = tuple(a * b for a, b in zip((.2126, .7152, .0722), factor))
