@@ -1,0 +1,74 @@
+{
+  "schema": "luminumbra.decal_stamps.v1",
+  "summary": "Deferred decal stamp manifest: receiver classes, a procedural atlas, six prop-kit stamps and per-role placement slots. Stamps are derived from part role, seed and retained state keys; nothing here is saved.",
+  "classes": ["earth", "fabric", "glass", "masonry", "metal", "organic", "wood"],
+  "atlas": {"cell_px": 64, "columns": 4},
+  "stamps": [
+    {
+      "id": "crack_hairline", "kind": "crack", "layer": "damage",
+      "receivers": ["glass", "masonry", "metal", "wood"],
+      "size_m": [0.30, 0.30], "depth_m": 0.06, "tint": [0.05, 0.05, 0.05],
+      "opacity": 0.85, "normal_strength": 1.5, "roughness_delta": 0.10,
+      "angle_fade_deg": [50.0, 80.0], "edge_fade": 0.20
+    },
+    {
+      "id": "glyph_trade_mark", "kind": "glyph", "layer": "trade",
+      "receivers": ["fabric", "masonry", "metal", "wood"],
+      "size_m": [0.12, 0.12], "depth_m": 0.04, "tint": [0.55, 0.12, 0.08],
+      "opacity": 0.90, "normal_strength": 0.4, "roughness_delta": 0.05,
+      "angle_fade_deg": [55.0, 80.0], "edge_fade": 0.10
+    },
+    {
+      "id": "maker_stamp_ring", "kind": "maker_mark", "layer": "maker",
+      "receivers": ["fabric", "metal", "wood"],
+      "size_m": [0.06, 0.06], "depth_m": 0.03, "tint": [0.30, 0.22, 0.12],
+      "opacity": 1.0, "normal_strength": 1.0, "roughness_delta": 0.0,
+      "angle_fade_deg": [60.0, 85.0], "edge_fade": 0.05
+    },
+    {
+      "id": "repair_patch", "kind": "repair", "layer": "repair",
+      "receivers": ["fabric", "metal", "wood"],
+      "size_m": [0.20, 0.16], "depth_m": 0.05, "tint": [0.72, 0.62, 0.46],
+      "opacity": 1.0, "normal_strength": 0.8, "roughness_delta": 0.15,
+      "angle_fade_deg": [50.0, 80.0], "edge_fade": 0.10
+    },
+    {
+      "id": "scorch_soot", "kind": "scorch", "layer": "damage",
+      "receivers": ["earth", "fabric", "masonry", "metal", "wood"],
+      "size_m": [0.55, 0.55], "depth_m": 0.20, "tint": [0.02, 0.02, 0.02],
+      "opacity": 0.90, "normal_strength": 0.3, "roughness_delta": 0.30,
+      "angle_fade_deg": [45.0, 75.0], "edge_fade": 0.35
+    },
+    {
+      "id": "splatter_mud", "kind": "splatter", "layer": "damage",
+      "receivers": ["earth", "fabric", "glass", "masonry", "metal", "organic", "wood"],
+      "size_m": [0.40, 0.40], "depth_m": 0.15, "tint": [0.20, 0.13, 0.08],
+      "opacity": 0.80, "normal_strength": 0.8, "roughness_delta": -0.10,
+      "angle_fade_deg": [40.0, 75.0], "edge_fade": 0.25
+    }
+  ],
+  "rules": [
+    {
+      "role": "crate_side",
+      "slots": [
+        {"id": "brand", "stamps": ["maker_stamp_ring"], "anchor": [0.0, 0.0, 0.25], "normal": [0.0, 0.0, 1.0],
+         "jitter_m": [0.04, 0.04], "roll_deg": [-6.0, 6.0], "chance_milli": 1000, "state": ""},
+        {"id": "label", "stamps": ["glyph_trade_mark"], "anchor": [0.1, 0.08, 0.25], "normal": [0.0, 0.0, 1.0],
+         "jitter_m": [0.03, 0.03], "roll_deg": [-4.0, 4.0], "chance_milli": 800, "state": ""},
+        {"id": "split", "stamps": ["crack_hairline"], "anchor": [-0.05, 0.0, 0.25], "normal": [0.0, 0.0, 1.0],
+         "jitter_m": [0.08, 0.08], "roll_deg": [-180.0, 180.0], "chance_milli": 1000, "state": "worn"},
+        {"id": "mend", "stamps": ["repair_patch"], "anchor": [0.0, -0.1, 0.25], "normal": [0.0, 0.0, 1.0],
+         "jitter_m": [0.05, 0.05], "roll_deg": [-10.0, 10.0], "chance_milli": 1000, "state": "repaired"}
+      ]
+    },
+    {
+      "role": "hull_plate",
+      "slots": [
+        {"id": "brand", "stamps": ["maker_stamp_ring"], "anchor": [0.0, 0.0, 0.05], "normal": [0.0, 0.0, 1.0],
+         "jitter_m": [0.05, 0.05], "roll_deg": [-3.0, 3.0], "chance_milli": 1000, "state": ""},
+        {"id": "burn", "stamps": ["scorch_soot", "splatter_mud"], "anchor": [0.2, 0.1, 0.05], "normal": [0.0, 0.0, 1.0],
+         "jitter_m": [0.15, 0.15], "roll_deg": [-180.0, 180.0], "chance_milli": 700, "state": "worn"}
+      ]
+    }
+  ]
+}

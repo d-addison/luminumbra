@@ -22,6 +22,7 @@ set(LUMINUMBRA_RUNTIME_DATA_MANIFEST
     "common/creatures/species/mire_lurker.json"
     "common/creatures/species/ridgeback_stalker.json"
     "common/creatures/species/tide_grazer.json"
+    "common/decal_stamps.json"
     "common/foliage/scatter_set.json"
     "common/foliage/species/annual.json"
     "common/foliage/species/perennial.json"
