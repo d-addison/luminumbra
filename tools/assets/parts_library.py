@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 from dataclasses import dataclass
 import os
 from pathlib import Path
@@ -21,6 +22,7 @@ sys.path.insert(0, str(ROOT / "tools/assets"))
 sys.path.insert(0, str(ROOT / "tools/blender"))
 sys.path.insert(0, str(ROOT / "tools/blender/authoring/service"))
 import acquire
+import kit_lods
 from luminumbra_author.contracts import file_digest, parse_json
 from luminumbra_author.formats import clip_info, mesh_info
 from validate_glb import report_for_path
@@ -262,10 +264,28 @@ def admit(kit, directory, checker, processor, library_args=None):
             raise ValueError(f"{name}: {report['findings']}")
         profiles[name] = report["profile"], report.get("finishes")
 
-    command = [checker, "--admit", directory, kit.world_content_sha256]
-    if kit.part_sound is not None:
-        command.extend(kit.part_sound)
-    subprocess.run(command, check=True)
+    manifest = parse_json((directory / MANIFEST).read_bytes())
+    compiled = None
+    if manifest["schema"] == "luminumbra.asset_kit.v2":
+        # Standalone prop bundles use LoadAssetKit and its canonical manifest
+        # pin. The processor compiles all render levels in one clean directory.
+        if kit.part_sound is not None:
+            raise ValueError("prop audio comes from physical materials")
+        with tempfile.TemporaryDirectory(dir=directory.parent) as work:
+            subprocess.run([processor, directory, work, "--kit-manifest", kit.world_content_sha256,
+                            ROOT / "data/common/physical_materials.json"], check=True)
+            compiled = kit_lods.readback(Path(work), manifest, kit.world_content_sha256)
+        # Fracture GLBs still go through individual compilation and readback.
+        for part in manifest["parts"]:
+            for lod in part["lods"]:
+                profiles.pop(lod["glb"], None)
+    else:
+        if checker is None:
+            raise ValueError("Atlas admission requires --checker world_content_kit_test")
+        command = [checker, "--admit", directory, kit.world_content_sha256]
+        if kit.part_sound is not None:
+            command.extend(kit.part_sound)
+        subprocess.run(command, check=True)
     for name, (profile, finishes) in profiles.items():
         # A fresh directory prevents both stale output and collisions between
         # identically named LODs in different producer subdirectories.
@@ -286,6 +306,7 @@ def admit(kit, directory, checker, processor, library_args=None):
             except (OSError, ValueError) as error:
                 raise ValueError(f"{name}: compiled readback failed: {error}") from error
             print(f"{name}: {info['format']}, vertices={info['vertices']}, triangles={info['triangles']}")
+    return compiled
 
 
 def main():
@@ -303,7 +324,7 @@ def main():
         command.add_argument("--offline", action="store_true")
         if action == "admit":
             command.add_argument("--matlib", nargs=3, metavar=("DIR", "SHA256", "REGISTRY"))
-            command.add_argument("--checker", type=Path, required=True, help="world_content_kit_test binary")
+            command.add_argument("--checker", type=Path, help="world_content_kit_test binary, required for Atlas")
             command.add_argument("--processor", type=Path, required=True, help="asset_processor binary")
     args = parser.parse_args()
     if args.action == "pack":
@@ -320,7 +341,9 @@ def main():
         directory = fetch(kit, args.root, args.cache, offline=args.offline, archive=args.archive)
         print(f"Verified {name} at {directory}", flush=True)
         if args.action == "admit":
-            admit(kit, directory, args.checker, args.processor, args.matlib)
+            compiled = admit(kit, directory, args.checker, args.processor, args.matlib)
+            if compiled is not None:
+                print(json.dumps(compiled, sort_keys=True, separators=(",", ":")))
 
 
 if __name__ == "__main__":

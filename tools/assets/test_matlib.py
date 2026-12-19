@@ -222,6 +222,8 @@ class LibraryAdmission(unittest.TestCase):
         source = self.root / "part.glb"
         write_part(source, [self.material])
         kit = parts_library.Kit("seed", {}, {"part.glb": {}}, "0" * 64)
+        # Admission reads the kit schema to choose Atlas or standalone compilation.
+        (self.root / parts_library.MANIFEST).write_text('{"schema": "luminumbra.asset_kit.v1"}', encoding="utf-8")
         args = [self.library, self.pin, REGISTRY]
         with mock.patch("subprocess.run") as run:
             with self.assertRaisesRegex(ValueError, "compiled readback failed"):

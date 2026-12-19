@@ -1,0 +1,56 @@
+#pragma once
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <span>
+#include <string>
+#include <vector>
+
+namespace Luminumbra::Kit {
+
+struct LodVertex {
+    float pos[3];
+    float norm[3];
+    float uv[2];
+};
+
+// Appending a primitive gives it its own indices, including along material boundaries.
+// Keep these ranges until simplification, before the static writer welds identical vertices.
+struct LodPrimitive {
+    std::size_t vertexEnd;
+    std::size_t indexEnd;
+    int material;
+};
+
+struct LodMeasurement {
+    std::size_t triangles = 0;
+    std::uint32_t errorPpm = 0;
+    std::vector<LodPrimitive> draws;
+};
+
+struct LodBuild {
+    // Manifest mode compiles the very bytes checked by LoadAssetKit.
+    std::span<const std::uint8_t> source;
+    std::size_t firstGenerated = 1;
+    std::array<LodMeasurement, 4> levels{};
+};
+
+bool WriteStaticMesh(const std::string& path,
+                     std::span<const LodVertex> vertices,
+                     std::span<const std::uint32_t> indices);
+
+bool GenerateLods(const std::string& basePath,
+                  std::span<const LodVertex> vertices,
+                  std::span<const std::uint32_t> indices,
+                  std::span<const LodPrimitive> primitives,
+                  LodBuild& build);
+
+using MeshCompiler = bool (*)(const std::string&, const std::string&, bool, LodBuild*);
+bool CompileKit(const std::string& source,
+                const std::string& destination,
+                const std::string& pin,
+                const std::string& registry,
+                MeshCompiler compile);
+
+} // namespace Luminumbra::Kit
