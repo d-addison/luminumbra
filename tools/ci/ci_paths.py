@@ -343,6 +343,8 @@ PYTHON_SELF_CHECKS = {
     "tools/assets/test_physical_materials.py": ("tools/assets/test_physical_materials.py",),
     "tools/assets/asset_kit.py": ("tools/assets/test_asset_kit.py",),
     "tools/assets/test_asset_kit.py": ("tools/assets/test_asset_kit.py",),
+    "tools/assets/matlib.py": ("tools/assets/test_matlib.py",),
+    "tools/assets/test_matlib.py": ("tools/assets/test_matlib.py",),
     "tools/blender/validate_fracture.py": ("tools/blender/test_validate_fracture.py",),
     "tools/blender/test_validate_fracture.py": ("tools/blender/test_validate_fracture.py",),
     "test/fixtures/fracture/make_fracture_fixture.py": ("tools/blender/test_validate_fracture.py",),
