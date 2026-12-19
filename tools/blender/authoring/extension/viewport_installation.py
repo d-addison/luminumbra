@@ -13,7 +13,8 @@ from .viewport.protocol import canonical, open_record_reader, require, safe_path
 SOURCE_INPUTS = 'share/luminumbra-static/source-inputs.txt'
 SHADERS = {'share/luminumbra-static/res/shaders/' + name for name in (
     'static_asset.vert', 'static_asset.frag', 'lighting_pass.vert',
-    'lighting_pass.frag', 'config_constants.gen.glsl')}
+    'lighting_pass.frag', 'config_constants.gen.glsl',
+        'far_world_position.glsl', 'gbuffer_finish.glsl', 'specular_aa.glsl', 'ssao.vert', 'post.frag')}
 MAX_FILES = 4096
 MAX_BYTES = 2 * 1024 ** 3
 

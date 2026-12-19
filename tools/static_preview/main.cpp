@@ -217,6 +217,11 @@ int main(int argc, char** argv) {
                                  "static_asset.frag",
                                  "lighting_pass.vert",
                                  "lighting_pass.frag",
+                                 "far_world_position.glsl",
+                                 "gbuffer_finish.glsl",
+                                 "specular_aa.glsl",
+                                 "ssao.vert",
+                                 "post.frag",
                                  "config_constants.gen.glsl"})
             receipt["resources"][name] =
                 Hash(Read(resources / "res/shaders" / name, 2 * 1024 * 1024));
