@@ -1,1 +1,0 @@
-{"schema": 1, "selection": "c7c64850a097dc31157e4a76d274e0a716e273cd96a89312d660e96eca48f96d", "reason": "The bloom quality setting changes the graphics presets header and the settings screen sources, which select 292 compiler-unit pairs; the changed sources are covered by the per-file ratchet and clang-tidy jobs."}

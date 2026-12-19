@@ -1,1 +1,0 @@
-{"schema": 1, "selection": "83385680d966c41693bf4c4c6de5ed13dc47fab452363cd3eb3870e81b302619", "reason": "Scene-linear lighting changes the far-world fog and foliage draw headers and re-pins the diagnostic shader hash tests, which select 138 compiler-unit pairs; the changed sources are covered by the per-file ratchet and clang-tidy jobs."}
