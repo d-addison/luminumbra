@@ -46,6 +46,8 @@ void main() {
     // offset/rotation/scale only controls sampling, never the surface tangent basis.
     if (u_hasNormal != 0) {
         vec3 tangentNormal = texture(u_normalMap, sampleUv(2)).xyz * 2.0 - 1.0;
+        if (u_hasNormal == 2)
+            tangentNormal.z = sqrt(max(0.0, 1.0 - dot(tangentNormal.xy, tangentNormal.xy)));
         tangentNormal.xy *= u_normalScale;
         vec3 dp1 = dFdx(worldPosition), dp2 = dFdy(worldPosition);
         vec2 duv1 = dFdx(rawUv), duv2 = dFdy(rawUv);

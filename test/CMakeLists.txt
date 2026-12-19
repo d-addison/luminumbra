@@ -733,6 +733,21 @@ add_test(NAME WorldContentKitPartAdmission COMMAND "${Python3_EXECUTABLE}" -B
     "${CMAKE_SOURCE_DIR}/tools/blender/test_part_admission.py" --processor "$<TARGET_FILE:asset_processor>")
 add_test(NAME WorldContentKitTextures COMMAND "${Python3_EXECUTABLE}" -B
     "${CMAKE_SOURCE_DIR}/tools/blender/test_kit_textures.py" --processor "$<TARGET_FILE:asset_processor>")
+if(TARGET luminumbra_render_static AND UNIX AND NOT APPLE)
+    add_executable(kit_texture_render_test rendering/kit_texture_render_test.cpp)
+    target_link_libraries(kit_texture_render_test PRIVATE luminumbra_render_static glm)
+    target_compile_definitions(kit_texture_render_test PRIVATE KIT_SHADER_ROOT="${CMAKE_SOURCE_DIR}")
+    luminumbra_configure_first_party_target(kit_texture_render_test)
+    add_dependencies(kit_texture_render_test asset_processor)
+    # Like the GL gtests, this uses the display CTest runs under (CI wraps CTest
+    # in one Xvfb with -noreset) and forces llvmpipe for the declared tolerance.
+    add_test(NAME WorldContentKitTextureSoftwareGL COMMAND "${Python3_EXECUTABLE}" -B
+        "${CMAKE_SOURCE_DIR}/tools/blender/test_kit_textures.py" --processor "$<TARGET_FILE:asset_processor>"
+        --render "$<TARGET_FILE:kit_texture_render_test>")
+    set_tests_properties(WorldContentKitTextureSoftwareGL PROPERTIES
+        ENVIRONMENT "LIBGL_ALWAYS_SOFTWARE=1;GALLIUM_DRIVER=llvmpipe;LUMINUMBRA_SHADER_CACHE=0"
+        LABELS "rendering;software-gl" RESOURCE_LOCK luminumbra_gl_context)
+endif()
 add_test(NAME BlenderQualifyExportsPython COMMAND "${Python3_EXECUTABLE}" -B
     "${CMAKE_SOURCE_DIR}/tools/blender/test_qualify_exports.py" --processor "$<TARGET_FILE:asset_processor>")
 
