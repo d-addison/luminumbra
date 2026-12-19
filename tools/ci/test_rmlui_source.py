@@ -37,6 +37,7 @@ from unittest import mock
 import zlib
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from fault_paths import same_path
 from hang_guard import HANG_GUARD_SECONDS
 
 MODULE_PATH = Path(__file__).with_name("rmlui_source.py")
@@ -602,7 +603,7 @@ class SourceFiles(unittest.TestCase):
                 raise KeyboardInterrupt(boundary)
             real_write(path, data)
         def unlink(path, *args, **kwargs):
-            if boundary == "admission" and path == w.admission:
+            if boundary == "admission" and same_path(path, w.admission):
                 raise KeyboardInterrupt(boundary)
             return real_unlink(path, *args, **kwargs)
         try:
@@ -1362,7 +1363,7 @@ class DeliveryRefusals(unittest.TestCase):
                         StatFields(native, st_file_attributes=M.REPARSE)):
             with self.subTest(outcome=outcome):
                 def inspect(candidate, *args, **kwargs):
-                    if Path(candidate) == path:
+                    if same_path(candidate, path):
                         if isinstance(outcome, BaseException):
                             raise outcome
                         return outcome
@@ -1621,7 +1622,7 @@ class DeliveryRefusals(unittest.TestCase):
                     final_scans += 1
                 def inspect(path, *args, **stat_kwargs):
                     info = lstat(path, *args, **stat_kwargs)
-                    if Path(path) == target and (live or not transient):
+                    if same_path(path, target) and (live or not transient):
                         return StatFields(info, st_nlink=0)
                     return info
                 with mock.patch.object(M.os, "lstat", side_effect=inspect):
@@ -1652,7 +1653,7 @@ class DeliveryRefusals(unittest.TestCase):
                     final_scans += 1
                 def inspect(path, *args, **stat_kwargs):
                     info = lstat(path, *args, **stat_kwargs)
-                    if Path(path) == target and (live or not transient):
+                    if same_path(path, target) and (live or not transient):
                         return StatFields(info, st_nlink=0)
                     return info
                 with mock.patch.object(M.os, "lstat", side_effect=inspect):
@@ -1733,7 +1734,7 @@ class DeliveryRefusals(unittest.TestCase):
                 real_lstat = os.lstat
                 def lstat(candidate):
                     info = real_lstat(candidate)
-                    if Path(candidate) == path:
+                    if same_path(candidate, path):
                         if reparse:
                             # Supply Windows metadata even on POSIX: changing the
                             # link count must not erase a native reparse refusal.
@@ -1848,7 +1849,7 @@ class DeliveryRefusals(unittest.TestCase):
                 lstat = os.lstat
                 def inspect(candidate, *args, **kwargs):
                     info = lstat(candidate, *args, **kwargs)
-                    if Path(candidate) == admin and reparse:
+                    if same_path(candidate, admin) and reparse:
                         return StatFields(info, st_file_attributes=M.REPARSE,
                                           st_reparse_tag=0xA000000C)
                     return info
@@ -1868,7 +1869,7 @@ class DeliveryRefusals(unittest.TestCase):
             (root / "kept.txt").write_bytes(b"source")
             lstat = os.lstat
             def inspect(candidate, *args, **kwargs):
-                if Path(candidate) == vanished:
+                if same_path(candidate, vanished):
                     raise FileNotFoundError("controlled missing entry")
                 return lstat(candidate, *args, **kwargs)
             with mock.patch.object(M.os, "lstat", side_effect=inspect):
@@ -1927,7 +1928,7 @@ class DeliveryRefusals(unittest.TestCase):
                 lstat = os.lstat
                 def inspect(candidate, *args, **kwargs):
                     info = lstat(candidate, *args, **kwargs)
-                    return StatFields(info, st_mode=mode, st_nlink=links) if Path(candidate) == target else info
+                    return StatFields(info, st_mode=mode, st_nlink=links) if same_path(candidate, target) else info
                 with mock.patch.object(M.os, "lstat", side_effect=inspect):
                     for live in (False, True):
                         if live and mode == stat.S_IFLNK and name.startswith(".git/"):
@@ -1949,7 +1950,7 @@ class DeliveryRefusals(unittest.TestCase):
         for links in (0, 2):
             def inspect(candidate, *args, **kwargs):
                 info = lstat(candidate, *args, **kwargs)
-                return StatFields(info, st_nlink=links) if Path(candidate) == target else info
+                return StatFields(info, st_nlink=links) if same_path(candidate, target) else info
             with self.subTest(links=links), mock.patch.object(M.os, "lstat", side_effect=inspect):
                 with mock.patch.object(M, "STORAGE_BYTES", 6):
                     self.assertEqual(set(M.inventory(root, live_git=True)), {".git/objects/tmp_obj_1"})
@@ -1957,7 +1958,7 @@ class DeliveryRefusals(unittest.TestCase):
                     with self.assertRaisesRegex(M.Refusal, "source storage bound exceeded"):
                         M.inventory(root, live_git=True)
         def vanished(candidate, *args, **kwargs):
-            if Path(candidate) == target:
+            if same_path(candidate, target):
                 raise FileNotFoundError("controlled missing entry")
             return lstat(candidate, *args, **kwargs)
         with mock.patch.object(M.os, "lstat", side_effect=vanished):
@@ -5044,7 +5045,7 @@ class FixtureCleanupCustody(unittest.TestCase):
                     real_stat = os.lstat
                     def lstat(candidate, *args, **kwargs):
                         info = real_stat(candidate, *args, **kwargs)
-                        return StatFields(info, st_file_attributes=attributes) if Path(candidate) == path else info
+                        return StatFields(info, st_file_attributes=attributes) if same_path(candidate, path) else info
                     error = PermissionError("controlled Windows removal refusal")
                     error.winerror = winerror
                     def rmtree(candidate, onerror=None):

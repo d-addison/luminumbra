@@ -75,6 +75,7 @@
       "wetness": {
         "darkening": 0.0,
         "roughness_delta": -0.3,
+        "retention": 0.03,
         "drying_rate_per_s": 0.01
       },
       "break_energy_j": 12000,
@@ -128,6 +129,7 @@
       "wetness": {
         "darkening": 0.1,
         "roughness_delta": -0.15,
+        "retention": 0.35,
         "drying_rate_per_s": 0.004
       },
       "break_energy_j": 150,
@@ -185,6 +187,7 @@
       "wetness": {
         "darkening": 0.35,
         "roughness_delta": -0.1,
+        "retention": 0.95,
         "drying_rate_per_s": 0.002
       },
       "break_energy_j": 100000,
@@ -238,6 +241,7 @@
       "wetness": {
         "darkening": 0.0,
         "roughness_delta": -0.3,
+        "retention": 0.05,
         "drying_rate_per_s": 0.01
       },
       "break_energy_j": 15000,
@@ -295,6 +299,7 @@
       "wetness": {
         "darkening": 0.3,
         "roughness_delta": -0.05,
+        "retention": 0.85,
         "drying_rate_per_s": 0.003
       },
       "break_energy_j": 5000,
@@ -348,6 +353,7 @@
       "wetness": {
         "darkening": 0.25,
         "roughness_delta": -0.2,
+        "retention": 0.6,
         "drying_rate_per_s": 0.003
       },
       "break_energy_j": 20,
@@ -401,6 +407,7 @@
       "wetness": {
         "darkening": 0.0,
         "roughness_delta": -0.2,
+        "retention": 0,
         "drying_rate_per_s": 0.012
       },
       "break_energy_j": 15,
@@ -458,6 +465,7 @@
       "wetness": {
         "darkening": 0.15,
         "roughness_delta": -0.1,
+        "retention": 0.35,
         "drying_rate_per_s": 0.004
       },
       "break_energy_j": 40,
@@ -515,6 +523,7 @@
       "wetness": {
         "darkening": 0.25,
         "roughness_delta": -0.1,
+        "retention": 0.6,
         "drying_rate_per_s": 0.002
       },
       "break_energy_j": 100000,
@@ -572,6 +581,7 @@
       "wetness": {
         "darkening": 0.0,
         "roughness_delta": -0.15,
+        "retention": 0.05,
         "drying_rate_per_s": 0.008
       },
       "break_energy_j": 90,
@@ -629,6 +639,7 @@
       "wetness": {
         "darkening": 0.3,
         "roughness_delta": -0.05,
+        "retention": 0.85,
         "drying_rate_per_s": 0.003
       },
       "break_energy_j": 100000,
@@ -682,6 +693,7 @@
       "wetness": {
         "darkening": 0.1,
         "roughness_delta": -0.1,
+        "retention": 0.25,
         "drying_rate_per_s": 0.006
       },
       "break_energy_j": 4000,
@@ -735,6 +747,7 @@
       "wetness": {
         "darkening": 0.45,
         "roughness_delta": -0.1,
+        "retention": 1,
         "drying_rate_per_s": 0.0015
       },
       "break_energy_j": 30,
@@ -788,6 +801,7 @@
       "wetness": {
         "darkening": 0.0,
         "roughness_delta": -0.3,
+        "retention": 0.04,
         "drying_rate_per_s": 0.01
       },
       "break_energy_j": 20000,
@@ -841,6 +855,7 @@
       "wetness": {
         "darkening": 0.25,
         "roughness_delta": -0.15,
+        "retention": 0.55,
         "drying_rate_per_s": 0.004
       },
       "break_energy_j": 600,
@@ -898,6 +913,7 @@
       "wetness": {
         "darkening": 0.3,
         "roughness_delta": -0.05,
+        "retention": 0.8,
         "drying_rate_per_s": 0.004
       },
       "break_energy_j": 5000,
@@ -955,6 +971,7 @@
       "wetness": {
         "darkening": 0.0,
         "roughness_delta": -0.15,
+        "retention": 0.02,
         "drying_rate_per_s": 0.006
       },
       "break_energy_j": 80,
@@ -1008,6 +1025,7 @@
       "wetness": {
         "darkening": 0.1,
         "roughness_delta": -0.05,
+        "retention": 0.75,
         "drying_rate_per_s": 0.005
       },
       "break_energy_j": 60,
@@ -1065,6 +1083,7 @@
       "wetness": {
         "darkening": 0.35,
         "roughness_delta": -0.15,
+        "retention": 0.7,
         "drying_rate_per_s": 0.003
       },
       "break_energy_j": 250,
@@ -1122,6 +1141,7 @@
       "wetness": {
         "darkening": 0.2,
         "roughness_delta": -0.2,
+        "retention": 0.85,
         "drying_rate_per_s": 0.002
       },
       "break_energy_j": 300,

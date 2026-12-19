@@ -322,10 +322,11 @@ class ShardWorkflowTests(unittest.TestCase):
                       "(needs.tidy-shard.result != 'success' && needs.tidy-shard.result != 'skipped')) "
                       "&& (" + guard + ") }}\n", aggregate)
         self.assertIn("    needs: changes\n", self.jobs["tidy-shard"])
-        self.assertIn("    if: ${{ !cancelled() && needs.changes.outputs.needs_cpp != 'false' && (" + guard + ") }}\n",
+        # Static analysis follows the native route: docs and reviewed Python skip.
+        self.assertIn("    if: ${{ !cancelled() && needs.changes.outputs.needs_native != 'false' && (" + guard + ") }}\n",
                       self.jobs["tidy-shard"])
         self.assertIn("CI_PATHS_RESULT: ${{ needs.changes.result }}", aggregate)
-        self.assertIn("NEEDS_CPP: ${{ needs.changes.outputs.needs_cpp }}", aggregate)
+        self.assertIn("NEEDS_CPP: ${{ needs.changes.outputs.needs_native }}", aggregate)
         self.assertIn("    runs-on: ubuntu-24.04\n", aggregate)
         self.assertIn("    timeout-minutes: 5\n", aggregate)
         self.assertIn("TIDY_SHARD_RESULT: ${{ needs.tidy-shard.result }}", aggregate)
