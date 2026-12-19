@@ -1059,6 +1059,17 @@ def cmake_xvfb_commands(source):
             yield command
 
 
+def cmake_xvfb_run_variables(source):
+    """Variables set by find_program(<VAR> xvfb-run) carry xvfb-run argv semantics."""
+    source = re.sub(r"(?m)#.*$", "", source)
+    names = set()
+    for match in re.finditer(r"\bfind_program\s*\(([^)]*)\)", source, re.IGNORECASE):
+        tokens = shlex.split(match[1])
+        if len(tokens) > 1 and "xvfb-run" in tokens[1:]:
+            names.add("${" + tokens[0] + "}")
+    return names
+
+
 def aggregate_invalid_expression(producer):
     expression = ("needs.changes.result != 'success' || "
                   f"(needs.{producer}.result != 'success' && needs.{producer}.result != 'skipped')")
@@ -1594,9 +1605,10 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
             source = path.read_text(encoding="utf-8")
             if "xvfb" not in source.lower():
                 continue
+            wrappers = cmake_xvfb_run_variables(source)
             for command in cmake_xvfb_commands(source):
                 with self.subTest(path=path.relative_to(ROOT), command=command):
-                    if command[0].rsplit("/", 1)[-1] == "xvfb-run":
+                    if command[0].rsplit("/", 1)[-1] == "xvfb-run" or command[0] in wrappers:
                         self.assertTrue(xvfb_run_has_noreset(command))
                     else:
                         self.assertIn("-noreset", command)
@@ -1620,6 +1632,17 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
         self.assertFalse(xvfb_run_has_noreset(['xvfb-run', '--', 'ctest', '-s', '-noreset']))
         with self.assertRaises(ValueError):
             list(xvfb_run_commands('xvfb-run -s "unfinished'))
+
+    def test_xvfb_detector_resolves_cmake_xvfb_run_variables(self):
+        source = ('find_program(LOCAL_XVFB_RUN xvfb-run)\nfind_program(LOCAL_XVFB Xvfb)\n'
+                  '# find_program(IGNORED_XVFB_RUN xvfb-run)\n')
+        self.assertEqual(cmake_xvfb_run_variables(source), {"${LOCAL_XVFB_RUN}"})
+        good, = cmake_xvfb_commands(
+            'add_test(NAME A COMMAND "${LOCAL_XVFB_RUN}" -a -s "-screen 0 64x64x24 -noreset" t)')
+        self.assertTrue(xvfb_run_has_noreset(good))
+        self.assertNotIn("-noreset", good)
+        bad, = cmake_xvfb_commands('add_test(NAME A COMMAND "${LOCAL_XVFB_RUN}" -a t -noreset)')
+        self.assertFalse(xvfb_run_has_noreset(bad))
 
     def test_xvfb_detector_reads_only_workflow_run_scalars(self):
         for scalar in ('|', '|-', '|+', '>', '>-', '>+'):
