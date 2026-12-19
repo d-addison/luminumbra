@@ -157,6 +157,9 @@ jobs:
     if: ${{ !cancelled() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
+    defaults:
+      run:
+        shell: python3 -I -B tools/ci/image/runner.py run {0}
     steps:
       - name: Reject draft pull requests
         shell: bash
@@ -170,8 +173,11 @@ jobs:
           fi
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Select pinned Linux toolchain
+        shell: bash
+        run: python3 -I -B tools/ci/image/runner.py select
       - name: Install standalone Python test dependencies
-        if: ${{ needs.changes.outputs.needs_cpp == 'false' || needs.changes.outputs.needs_python != 'false' }}
+        if: ${{ env.CI_TOOLCHAIN_IMAGE == '' && (needs.changes.outputs.needs_cpp == 'false' || needs.changes.outputs.needs_python != 'false') }}
         uses: ./tools/ci/packages
         with:
           list: apt/python.txt
@@ -186,19 +192,27 @@ jobs:
     if: ${{ !cancelled() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
+    defaults:
+      run:
+        shell: python3 -I -B tools/ci/image/runner.py --python floor run {0}
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Select pinned Linux toolchain
+        shell: bash
+        run: python3 -I -B tools/ci/image/runner.py select
       - name: Read the supported Python floor
         id: floor
         run: |
           version=$(python3 -I -B tools/ci/check_python_floor.py --print-floor)
           echo "version=$version" >> "$GITHUB_OUTPUT"
       - name: Select the floor interpreter
+        if: env.CI_TOOLCHAIN_IMAGE == ''
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ steps.floor.outputs.version }}
       - name: Install standalone Python test dependencies
+        if: env.CI_TOOLCHAIN_IMAGE == ''
         uses: ./tools/ci/packages
         with:
           list: pip/floor.txt
@@ -271,6 +285,9 @@ jobs:
       CCACHE_SLOPPINESS: pch_defines,time_macros
     outputs:
       route: ${{ steps.route.outputs.route }}
+    defaults:
+      run:
+        shell: python3 -I -B tools/ci/image/runner.py run {0}
     steps:
       - name: Reject draft pull requests
         shell: bash
@@ -285,10 +302,14 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Record job start
+        shell: bash
         run: date +%s > "$RUNNER_TEMP/job-start"
+      - name: Select pinned Linux toolchain
+        shell: bash
+        run: python3 -I -B tools/ci/image/runner.py select
       - name: Report validation route
         id: route
-        shell: bash
+        shell: python3 -I -B tools/ci/image/runner.py --pipefail run {0}
         env:
           NEEDS_CPP: ${{ needs.changes.outputs.needs_cpp }}
         run: |
@@ -304,7 +325,7 @@ jobs:
           echo "route=$route" >> "$GITHUB_OUTPUT"
       - name: Run registered local-check deadlines
         id: local-contracts
-        shell: bash
+        shell: python3 -I -B tools/ci/image/runner.py --pipefail run {0}
         env:
           LOCAL_CHECK_JUNIT: ${{ github.workspace }}/build/local-check-contracts/ctest.junit.xml
         run: |
@@ -328,7 +349,7 @@ jobs:
         if: ${{ needs.changes.outputs.needs_cpp != 'false' && (github.event_name == 'workflow_dispatch' && inputs.qualification_capture) }}
         run: python tools/ci/qualification_capture.py preflight --lane linux-gcc --expected-sha "$QUALIFICATION_EXPECTED_SHA"
       - name: Install build and test dependencies
-        if: ${{ needs.changes.outputs.needs_cpp != 'false' }}
+        if: ${{ env.CI_TOOLCHAIN_IMAGE == '' && (needs.changes.outputs.needs_cpp != 'false') }}
         uses: ./tools/ci/packages
         with:
           list: apt/build.txt
@@ -483,13 +504,16 @@ jobs:
           include-hidden-files: true
           if-no-files-found: warn
           retention-days: 14
+      - name: Acquire runtime assets for packaging
+        if: ${{ needs.changes.outputs.needs_cpp != 'false' && (github.ref_name == 'main' || github.base_ref == 'main') && ((github.event_name != 'workflow_dispatch' || inputs.qualification_capture != true) || matrix.shard == 1) }}
+        shell: bash
+        run: python3 -I -B tools/assets/acquire.py
       - name: Validate dormant and enabled Linux packaging
         if: ${{ needs.changes.outputs.needs_cpp != 'false' && (github.ref_name == 'main' || github.base_ref == 'main') && ((github.event_name != 'workflow_dispatch' || inputs.qualification_capture != true) || matrix.shard == 1) }}
         run: |
           python3 -I -B tools/ci/rmlui_source.py init --root build/package-off
           cmake -S . -B build/package-off "-DPython3_EXECUTABLE=$(python3 -I -B -c 'import sys; print(sys.executable)')" -G Ninja -DBUILD_TESTING=OFF -DENABLE_BINARY_RELEASES=OFF -C scratch/offline-init.cmake
           test ! -e build/package-off/CPackConfig.cmake
-          python3 -I -B tools/assets/acquire.py
           if [ "$CI_QUALIFICATION" = true ]; then
             # Reuse the completed target partitions; another cold package build
             # would consume the test job's headroom. Match the packaging options.
@@ -532,9 +556,15 @@ jobs:
       fail-fast: false
       matrix:
         seed: [66, 145, 153]
+    defaults:
+      run:
+        shell: python3 -I -B tools/ci/image/runner.py run {0}
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Select pinned Linux toolchain
+        shell: bash
+        run: python3 -I -B tools/ci/image/runner.py select
       - name: Download the headless sweep
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
@@ -572,10 +602,17 @@ jobs:
     # codegen) is several minutes on top of the project build, well past the
     # 15 minutes a syntax-only probe needed.
     timeout-minutes: 45
+    defaults:
+      run:
+        shell: python3 -I -B tools/ci/image/runner.py run {0}
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Select pinned Linux toolchain
+        shell: bash
+        run: python3 -I -B tools/ci/image/runner.py select
       - name: Install configure and GNS dependencies
+        if: env.CI_TOOLCHAIN_IMAGE == ''
         uses: ./tools/ci/packages
         with:
           list: apt/gns.txt
@@ -624,10 +661,17 @@ jobs:
       # As in Linux / GCC, trim to the Actions cache budget only after building.
       CCACHE_MAXSIZE: 500M
       CCACHE_SLOPPINESS: pch_defines,time_macros
+    defaults:
+      run:
+        shell: python3 -I -B tools/ci/image/runner.py run {0}
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Select pinned Linux toolchain
+        shell: bash
+        run: python3 -I -B tools/ci/image/runner.py select
       - name: Install build and test dependencies
+        if: env.CI_TOOLCHAIN_IMAGE == ''
         uses: ./tools/ci/packages
         with:
           list: apt/diligent.txt
@@ -852,12 +896,19 @@ jobs:
     name: Format changed files
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    defaults:
+      run:
+        shell: python3 -I -B tools/ci/image/runner.py run {0}
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+      - name: Select pinned Linux toolchain
+        shell: bash
+        run: python3 -I -B tools/ci/image/runner.py select
       - name: Install formatting tool
+        if: env.CI_TOOLCHAIN_IMAGE == ''
         uses: ./tools/ci/packages
         with:
           list: apt/format.txt
@@ -879,15 +930,22 @@ jobs:
       CCACHE_COMPILERCHECK: content
       CCACHE_SLOPPINESS: pch_defines,time_macros
       CCACHE_REMOTE_STORAGE: ""
+    defaults:
+      run:
+        shell: python3 -I -B tools/ci/image/runner.py run {0}
     steps:
       - name: Record the job start for the replay time budget
         # The replay budget is derived from the remaining job timeout, so setup
         # time (checkout, dependencies, configures) cannot push it past the limit.
+        shell: bash
         run: echo "CI_JOB_STARTED_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
       - name: Check out repository and comparison history
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+      - name: Select pinned Linux toolchain
+        shell: bash
+        run: python3 -I -B tools/ci/image/runner.py select
       - name: Resolve the merged comparison base
         id: compare-base
         env:
@@ -926,6 +984,7 @@ jobs:
       - name: Validate shader scene contracts
         run: python3 -I -B tools/gates/test_shader_scenes.py
       - name: Install offline shader compiler
+        if: env.CI_TOOLCHAIN_IMAGE == ''
         uses: ./tools/ci/packages
         with:
           list: apt/shader.txt
@@ -934,22 +993,25 @@ jobs:
           python3 -I -B tools/ci/test_compile_shaders.py --validator glslangValidator
           python3 -I -B tools/ci/compile_shaders.py
       - name: Install fast validation dependencies
-        if: (steps.route.outputs.native != 'false' || steps.shader-scenes.outputs.needs_shader_scenes == 'true')
+        if: env.CI_TOOLCHAIN_IMAGE == '' && (steps.route.outputs.native != 'false' || steps.shader-scenes.outputs.needs_shader_scenes == 'true')
         uses: ./tools/ci/packages
         with:
           list: apt/fast.txt
       - name: Restore fast dependency sources
         id: fast-deps
-        if: (steps.route.outputs.native != 'false' || steps.shader-scenes.outputs.needs_shader_scenes == 'true')
+        if: env.CI_TOOLCHAIN_IMAGE == '' && (steps.route.outputs.native != 'false' || steps.shader-scenes.outputs.needs_shader_scenes == 'true')
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: scratch/fast-deps
           key: sources-v1-${{ runner.os }}-core-${{ hashFiles('CMakeLists.txt', 'vendor/CMakeLists.txt', 'tools/ci/deps-lock.json', 'tools/ci/offline_deps.py', 'tools/ci/path_safety.py', 'tools/ci/jolt_startup.py', 'cmake/jolt_startup.cmake', 'cmake/patches/jolt-startup.*', 'vendor/rmlui/rmlui-6.1-source.json') }}
       - name: Populate missing fast dependency sources
-        if: (steps.route.outputs.native != 'false' || steps.shader-scenes.outputs.needs_shader_scenes == 'true') && steps.fast-deps.outputs.cache-hit != 'true'
+        if: env.CI_TOOLCHAIN_IMAGE == '' && (steps.route.outputs.native != 'false' || steps.shader-scenes.outputs.needs_shader_scenes == 'true') && steps.fast-deps.outputs.cache-hit != 'true'
         run: >-
           python3 -I -B tools/ci/offline_deps.py snapshot --profile core
           --cache scratch/fast-deps/sources --lock scratch/fast-deps/lock.json
+      - name: Read fast dependency sources from the image
+        if: env.CI_TOOLCHAIN_IMAGE != '' && (steps.route.outputs.native != 'false' || steps.shader-scenes.outputs.needs_shader_scenes == 'true')
+        run: python3 -I -B tools/ci/image/manifest.py seed
       - name: Verify and stage isolated fast dependency sources
         id: stage-deps
         if: (steps.route.outputs.native != 'false' || steps.shader-scenes.outputs.needs_shader_scenes == 'true')
@@ -967,7 +1029,7 @@ jobs:
             echo '::warning::FetchContent sources exceed the 500 MB save cap; using them only on this runner'
           fi
       - name: Save fast dependency sources
-        if: ${{ success() && github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/devel') && steps.stage-deps.outputs.cacheable == 'true' && steps.fast-deps.outputs.cache-hit != 'true' }}
+        if: ${{ env.CI_TOOLCHAIN_IMAGE == '' && (success() && github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/devel') && steps.stage-deps.outputs.cacheable == 'true' && steps.fast-deps.outputs.cache-hit != 'true') }}
         continue-on-error: true
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -1062,12 +1124,21 @@ jobs:
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.fast-compile.outputs.matrix) }}
+    # Analyze with the same pinned compilers as the fast-compile plan.
+    defaults:
+      run:
+        shell: python3 -I -B tools/ci/image/runner.py run {0}
     steps:
       - name: Record the job start
+        shell: bash
         run: echo "CI_JOB_STARTED_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Select pinned Linux toolchain
+        shell: bash
+        run: python3 -I -B tools/ci/image/runner.py select
       - name: Install fast validation dependencies
+        if: env.CI_TOOLCHAIN_IMAGE == ''
         uses: ./tools/ci/packages
         with:
           list: apt/fast.txt
@@ -1117,10 +1188,17 @@ jobs:
       fail-fast: false
       matrix:
         shard: [1, 2, 3, 4, 5, 6]
+    defaults:
+      run:
+        shell: python3 -I -B tools/ci/image/runner.py run {0}
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Select pinned Linux toolchain
+        shell: bash
+        run: python3 -I -B tools/ci/image/runner.py select
       - name: Install analysis dependencies
+        if: env.CI_TOOLCHAIN_IMAGE == ''
         uses: ./tools/ci/packages
         with:
           list: apt/tidy.txt
@@ -1250,19 +1328,27 @@ jobs:
           else
             python3 -I -B tools/ci/check_workflow_trusted_checkout.py --root "$GITHUB_WORKSPACE"
           fi
+      # Keep the trusted base checks above independent of the candidate image.
+      - name: Select pinned Linux toolchain
+        shell: bash
+        run: python3 -I -B tools/ci/image/runner.py select
       - name: Check quoted relative includes
+        shell: python3 -I -B tools/ci/image/runner.py run {0}
         run: python3 -I -B tools/ci/check_relative_includes.py --root .
       - name: Check literal array sizes against the integration base
+        shell: python3 -I -B tools/ci/image/runner.py run {0}
         env:
           BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
         run: python3 -I -B tools/ci/check_literal_arrays.py --base-ref "$BASE"
       - name: Validate publishable tree
+        shell: python3 -I -B tools/ci/image/runner.py run {0}
         run: |
           python3 -I -B test/persistence/test_world_entry_filesystem_wiring.py
           python3 tools/ci/test_validate_public_tree.py
           python3 tools/ci/test_check_docs.py
           python3 tools/ci/test_check_ctest_junit.py
           python3 tools/ci/test_workflow_policy.py
+          python3 -I -B tools/ci/test_ci_image.py
           python3 tools/ci/test_asan_shards.py
           python3 -I -B tools/ci/test_ctest_shards.py
           python3 tools/ci/test_check_acceptance_matrix.py
@@ -1280,6 +1366,7 @@ jobs:
           python3 tools/config_codegen.py --check
           python3 tools/config_codegen.py --check-constants
       - name: Generate acceptance matrix
+        shell: python3 -I -B tools/ci/image/runner.py run {0}
         run: |
           mkdir -p build
           python3 tools/ci/check_acceptance_matrix.py --write-doc build/acceptance-matrix.md --check-doc build/acceptance-matrix.md --preparation-receipt-file "$RUNNER_TEMP/acceptance-doc-custody.json"

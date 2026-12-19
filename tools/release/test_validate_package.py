@@ -471,11 +471,21 @@ class PackageTests(unittest.TestCase):
         for filename, interpreter, build in (("ci.yml", "python3", "package-linux"),
                                               ("windows-build.yml", "python", "package-windows")):
             text = (root / ".github/workflows" / filename).read_text(encoding="utf-8")
-            step = re.search(r"      - name: Validate dormant and enabled .*?packaging\n(.*?)(?=\n      -|\Z)",
-                             text, re.DOTALL)[1]
+            match = re.search(r"      - name: Validate dormant and enabled .*?packaging\n(.*?)(?=\n      -|\Z)",
+                              text, re.DOTALL)
+            step = match[1]
             acquire = interpreter + " -I -B tools/assets/acquire.py"
-            self.assertLess(step.index(acquire), step.index("cmake -S . -B build/" + build))
-            self.assertNotIn("--root", step[step.index(acquire):].splitlines()[0])
+            if acquire in step:
+                self.assertLess(step.index(acquire), step.index("cmake -S . -B build/" + build))
+                self.assertNotIn("--root", step[step.index(acquire):].splitlines()[0])
+            else:
+                # Jobs that run steps inside the toolchain image acquire on the host in
+                # the step right before packaging, under the same condition.
+                previous = text[:match.start()].rsplit("\n      - name: ", 1)[1]
+                self.assertTrue(previous.startswith("Acquire runtime assets for packaging\n"), previous)
+                self.assertEqual(re.search(r"\n        if: (.*)", previous)[1],
+                                 re.search(r"^        if: (.*)", step, re.MULTILINE)[1])
+                self.assertNotIn("--root", previous[previous.index(acquire):].splitlines()[0])
         self.assertIn('"tools/release/test_validate_package.py",',
                       (root / "tools/ci/ci_paths.py").read_text(encoding="utf-8"))
         cmake = (root / "test/CMakeLists.txt").read_text(encoding="utf-8")

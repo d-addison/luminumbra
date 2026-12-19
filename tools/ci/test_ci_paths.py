@@ -1074,11 +1074,15 @@ with open(os.environ['GITHUB_OUTPUT'], 'a', encoding="utf-8") as f:
                     r"\((needs\.changes\.outputs\.needs_cpp .*?)\)", job_condition)[1]
                 expression = condition.removeprefix("if: ").removeprefix("${{ ").removesuffix(" }}")
                 for cpp, python in product(("true", "false", "", "unknown"), repeat=2):
-                    expected = cpp == "false" or python != "false"
-                    actual = expression.replace("needs.changes.outputs.needs_cpp", repr(cpp)).replace(
-                        "needs.changes.outputs.needs_python", repr(python)).replace("||", "or")
-                    with self.subTest(job=job, step=step, cpp=cpp, python=python):
-                        self.assertEqual(eval(actual, {"__builtins__": {}}), expected)
+                    for image in ("", "pulled"):
+                        expected = cpp == "false" or python != "false"
+                        if job == "python-contracts" and step.startswith("Install") and image:
+                            expected = False
+                        actual = expression.replace("needs.changes.outputs.needs_cpp", repr(cpp)).replace(
+                            "needs.changes.outputs.needs_python", repr(python)).replace(
+                            "env.CI_TOOLCHAIN_IMAGE", repr(image)).replace("||", "or").replace("&&", "and")
+                        with self.subTest(job=job, step=step, cpp=cpp, python=python, image=image):
+                            self.assertEqual(eval(actual, {"__builtins__": {}}), expected)
             self.assertIn("tools/ci/ci_paths.py python-tests", body)
         native = re.split(r"\n  [\w-]+:\n", workflow.split("  windows-msvc:\n", 1)[1])[0]
         self.assertIn("route: ${{ steps.route.outputs.route }}", native)
@@ -1115,11 +1119,11 @@ with open(os.environ['GITHUB_OUTPUT'], 'a', encoding="utf-8") as f:
         self.assertNotIn("continue-on-error:", lane)
         self.assertNotIn("matrix.shard", lane)
         self.assertEqual(re.findall(r"^      - name: (.*)$", lane, re.MULTILINE), [
-            "Reject draft pull requests", "Check out repository",
+            "Reject draft pull requests", "Check out repository", "Select pinned Linux toolchain",
             "Install standalone Python test dependencies",
             "Run standalone Python contracts (including CTest-registered suites)",
         ])
-        self.assertEqual(lane.split("    steps:\n", 1)[1].split("      - name: Install", 1)[0],
+        self.assertEqual(lane.split("    steps:\n", 1)[1].split("      - name: Select pinned", 1)[0],
                          jobs["linux"].split("    steps:\n", 1)[1].split("      - name: Record job start", 1)[0])
         self.assertIn("uses: ./tools/ci/packages", lane)
         self.assertIn("list: apt/python.txt", lane)
