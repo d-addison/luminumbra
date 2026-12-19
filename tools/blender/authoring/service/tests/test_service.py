@@ -28,10 +28,8 @@ from luminumbra_author.formats import mesh_info, clip_info, validate_glb
 from luminumbra_author.locking import ProjectLock, WindowsFileLock
 from luminumbra_author.service import BuildService, TERMINAL
 from package import build as package_build
-sys.path.append(str(Path(__file__).resolve().parents[5] / "tools" / "ci"))
-from hang_guard import HANG_GUARD_SECONDS  # noqa: E402
-
 sys.path.insert(0, str(Path(__file__).resolve().parents[5] / "tools/ci"))
+from fault_paths import same_path
 from hang_guard import HANG_GUARD_SECONDS
 
 
@@ -380,7 +378,7 @@ class Project(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
-        self.root = Path(self.temp.name)
+        self.root = Path(self.temp.name).resolve()
         self.project = self.root / "project"
         self.project.mkdir()
         self.tools = self.root / "installed"
@@ -855,7 +853,7 @@ class Project(unittest.TestCase):
 
             def reparse(path, *args, **kwargs):
                 info = lstat(path, *args, **kwargs)
-                if path == job_path:
+                if same_path(path, job_path):
                     observed.append(path)
                     return SimpleNamespace(st_mode=info.st_mode, st_dev=info.st_dev, st_ino=info.st_ino,
                                            st_file_attributes=stat.FILE_ATTRIBUTE_REPARSE_POINT)
@@ -1309,7 +1307,7 @@ class Project(unittest.TestCase):
                 error.winerror = code
                 attempts, sleeps = [], []
                 def move(path, target):
-                    if path == directory:
+                    if same_path(path, directory):
                         attempts.append(target)
                         if len(attempts) <= 2:
                             if receipt:
@@ -1348,7 +1346,7 @@ class Project(unittest.TestCase):
         error = PermissionError(errno.EACCES, "Supervisor directory remains pinned")
         error.winerror = 32
         def move(path, target):
-            if path == directory:
+            if same_path(path, directory):
                 raise error
             return rename(path, target)
         def sleep(delay):
@@ -1385,7 +1383,7 @@ class Project(unittest.TestCase):
                 if code is not None:
                     error.winerror = code
                 def move(path, target):
-                    if path == directory:
+                    if same_path(path, directory):
                         raise error
                     return rename(path, target)
                 with patch.object(Path, "rename", move), \
@@ -1406,7 +1404,7 @@ class Project(unittest.TestCase):
         error = PermissionError(errno.EACCES, "Supervisor directory remains pinned")
         error.winerror = 32
         def move(path, target):
-            if path in directories:
+            if any(same_path(path, directory) for directory in directories):
                 if not moved and clock[0] >= 6:
                     moved.append((path, target))
                 else:
@@ -1558,27 +1556,27 @@ class Project(unittest.TestCase):
                 error = OSError("Injected quarantine failure")
 
                 def save(path, value):
-                    if path == intent and phase == "intent_before":
+                    if same_path(path, intent) and phase == "intent_before":
                         raise error
-                    if path == directory / "receipt.json" and phase == "save_during":
+                    if same_path(path, directory / "receipt.json") and phase == "save_during":
                         # Fail after writing and flushing the complete temporary receipt.
                         with patch("os.fsync", side_effect=error):
                             write(path, value)
                     write(path, value)
-                    if ((path == intent and phase == "intent_after")
-                            or (path == directory / "receipt.json" and phase == "save_after")):
+                    if ((same_path(path, intent) and phase == "intent_after")
+                            or (same_path(path, directory / "receipt.json") and phase == "save_after")):
                         raise error
 
                 def move(path, target):
-                    if path == directory and phase == "move_before":
+                    if same_path(path, directory) and phase == "move_before":
                         raise error
                     result = rename(path, target)
-                    if path == directory and phase == "move_after":
+                    if same_path(path, directory) and phase == "move_after":
                         raise error
                     return result
 
                 def create(path, *args, **kwargs):
-                    recreating = path == directory and kwargs.get("exist_ok") is True
+                    recreating = same_path(path, directory) and kwargs.get("exist_ok") is True
                     if recreating and phase == "mkdir_before":
                         raise error
                     result = mkdir(path, *args, **kwargs)
@@ -1587,10 +1585,10 @@ class Project(unittest.TestCase):
                     return result
 
                 def remove(path, *args, **kwargs):
-                    if path == intent and phase == "intent_remove_before":
+                    if same_path(path, intent) and phase == "intent_remove_before":
                         raise error
                     result = unlink(path, *args, **kwargs)
-                    if path == intent and phase == "intent_remove_after":
+                    if same_path(path, intent) and phase == "intent_remove_after":
                         raise error
                     return result
 
@@ -1631,7 +1629,7 @@ class Project(unittest.TestCase):
         write = service_module.atomic_json
 
         def fail_save(path, value):
-            if path == directory / "receipt.json":
+            if same_path(path, directory / "receipt.json"):
                 raise OSError("Injected receipt failure")
             write(path, value)
 

@@ -21,11 +21,8 @@ from luminumbra_author.meshgen_provenance import build_evidence
 from test_meshgen_config import project_fixture
 from luminumbra_author import file_io
 import sys
-sys.path.append(str(Path(__file__).resolve().parents[5] / "tools" / "ci"))
-from hang_guard import HANG_GUARD_SECONDS  # noqa: E402
-
-import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[5] / "tools/ci"))
+from fault_paths import same_path
 from hang_guard import HANG_GUARD_SECONDS
 
 
@@ -37,7 +34,7 @@ SECOND = digest(b'second')[:32]
 class CandidateStorage(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(); self.addCleanup(self.tmp.cleanup)
-        self.project = Path(self.tmp.name)
+        self.project = Path(self.tmp.name).resolve()
         self.store = CandidateStore(self.project)
         self.members = members()
 
@@ -259,12 +256,14 @@ class CandidateStorage(unittest.TestCase):
                     candidate, area = store.paths(JOB)
                     retained = store.root/'retained.bin'; retained.write_bytes(b'x')
 
+                    observed = []
                     @contextmanager
                     def retained_usage(directory):
                         with scandir(directory) as entries:
                             wrapped = []
                             for entry in entries:
-                                if Path(entry.path) == retained:
+                                if same_path(entry.path, retained):
+                                    observed.append(entry.path)
                                     info = entry.stat(follow_symlinks=False)
                                     fields = {name: getattr(info, name) for name in dir(info) if name.startswith('st_')}
                                     fields['st_size'] = used_mib*1024**2
@@ -285,6 +284,7 @@ class CandidateStorage(unittest.TestCase):
                     with patch('luminumbra_author.meshgen_candidate.os.scandir', retained_usage):
                         if cap == 64: self.refusal('candidate.limit', mutate)
                         else: mutate()
+                    self.assertTrue(observed, "retained usage injection never fired")
                     if cap == 64:
                         self.assertEqual(store._head_path(JOB).read_bytes(), head)
                         self.assertFalse(destination.exists())
@@ -704,7 +704,7 @@ ledger.commit_success(job, lambda: store.publish(job, members()))
         destination = area/'import-private'/'snapshot.glb'
         actual = self.store._write
         def replace_source(path, data, decoded=None):
-            if path == destination: (candidate/'candidate.glb').write_bytes(b'replaced after validation')
+            if same_path(path, destination): (candidate/'candidate.glb').write_bytes(b'replaced after validation')
             actual(path, data, decoded)
         with patch.object(self.store, '_write', side_effect=replace_source):
             snapshot = self.store.stage_for_import(JOB, receipt['candidate']['sha256'], receipt['candidate']['provenance_sha256'], destination)

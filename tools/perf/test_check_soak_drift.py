@@ -14,6 +14,9 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools/ci"))
+from fault_paths import same_path
+
 SCRIPT = Path(__file__).resolve().with_name("check_soak_drift.py")
 sys.path.insert(0, str(SCRIPT.parent))
 import check_soak_drift as checker
@@ -201,7 +204,7 @@ class SoakDriftTest(unittest.TestCase):
         path = self.directory / "full-capture.json"
 
         def load(requested: Path) -> dict:
-            return data if requested == path else original(requested)
+            return data if same_path(requested, path) else original(requested)
 
         with patch.object(checker, "load_json", side_effect=load), \
                 patch("sys.stderr", new_callable=io.StringIO) as error, \

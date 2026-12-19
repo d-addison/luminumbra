@@ -17,6 +17,9 @@ import tempfile
 import unittest
 from unittest import mock
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools/ci"))
+from fault_paths import same_path
+
 CHECKER = Path(__file__).with_name('check-diagnostic-capture.py')
 SPEC = importlib.util.spec_from_file_location('diagnostic_capture', CHECKER)
 checker = importlib.util.module_from_spec(SPEC)
@@ -456,7 +459,7 @@ class DiagnosticCaptureTests(unittest.TestCase):
             original = os.lstat
 
             def link_status(path, *args, **kwargs):
-                if Path(path) == link:
+                if same_path(path, link):
                     return SimpleNamespace(st_mode=stat.S_IFLNK, st_file_attributes=0)
                 return original(path, *args, **kwargs)
 
@@ -478,7 +481,7 @@ class DiagnosticCaptureTests(unittest.TestCase):
         original = os.lstat
 
         def reparse_status(path, *args, **kwargs):
-            if Path(path) == directory:
+            if same_path(path, directory):
                 return SimpleNamespace(st_mode=stat.S_IFDIR, st_file_attributes=0x400)
             return original(path, *args, **kwargs)
 
@@ -508,7 +511,7 @@ class DiagnosticCaptureTests(unittest.TestCase):
         original = os.lstat
 
         def linked_status(path, *args, **kwargs):
-            if Path(path) == unrelated:
+            if same_path(path, unrelated):
                 return SimpleNamespace(st_mode=stat.S_IFLNK, st_file_attributes=0)
             return original(path, *args, **kwargs)
 
@@ -523,7 +526,7 @@ class DiagnosticCaptureTests(unittest.TestCase):
         original = Path.resolve
 
         def resolved(path, *args, **kwargs):
-            return completion if path == alias else original(path, *args, **kwargs)
+            return completion if same_path(path, alias) else original(path, *args, **kwargs)
 
         with mock.patch.object(Path, 'resolve', resolved), contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(checker.main([str(alias)]), 0)
@@ -533,7 +536,7 @@ class DiagnosticCaptureTests(unittest.TestCase):
         original = Path.resolve
 
         def resolved(path, *args, **kwargs):
-            return self.root if path == alias else original(path, *args, **kwargs)
+            return self.root if same_path(path, alias) else original(path, *args, **kwargs)
 
         with mock.patch.object(Path, 'resolve', resolved):
             self.assertEqual(checker.discover(alias), checker.discover(self.root))
