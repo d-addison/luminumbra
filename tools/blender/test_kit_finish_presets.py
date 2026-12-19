@@ -82,7 +82,7 @@ class KitFinishPresets(unittest.TestCase):
     def test_every_engine_class_has_a_preset_with_equal_limits(self):
         self.assertEqual(set(self.document["classes"]), set(self.table["classes"]))
         self.assertEqual(self.document["default"], self.table["default"])
-        self.assertEqual(self.document["extensions"], self.table["extensions"])
+        self.assertEqual(self.document["extensions"], self.table["legacy_extensions"])
         for name, limits in self.table["classes"].items():
             self.assertEqual(self.document["classes"][name]["limits"], limits, name)
             self.assertEqual(self.document["classes"][name]["material_property"],
