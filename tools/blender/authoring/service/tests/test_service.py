@@ -1835,6 +1835,16 @@ class Formats(unittest.TestCase):
             with self.assertRaises(Refusal):
                 mesh_info(data)
 
+    def test_baked_wear_mesh_adds_four_bytes_per_vertex_and_nothing_else(self):
+        plain = triangle()
+        baked = b"LMS3" + plain[4:] + bytes((255, 0, 255, 128)) * 3
+        self.assertEqual(mesh_info(baked)["format"], "LMS3")
+        self.assertEqual(mesh_info(baked)["vertices"], 3)
+        self.assertEqual(mesh_info(baked)["triangles"], 1)
+        for data in (baked[:-1], baked + b"x", plain.replace(b"LMSH", b"LMS3", 1)):
+            with self.assertRaises(Refusal):
+                mesh_info(data)
+
     def test_glb_external_required_metadata_and_invalid_chunks(self):
         validate_glb(glb())
         for document in ({"asset": []}, {"asset": {"version": "3.0"}},
