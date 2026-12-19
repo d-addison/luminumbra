@@ -324,5 +324,60 @@
         }
       ]
     }
+  },
+  "fixtures": {
+    "matlib-seed": {
+      "kind": "luminumbra.matlib.v1",
+      "version": "0.1.0",
+      "files": [
+        {
+          "path": "matlib.json",
+          "size": 1336,
+          "sha256": "973955db9902cf7c1278756e16640568556a69459ad2908f1a86b65f24a3962d"
+        },
+        {
+          "path": "wood_raw.base_color.rgb8",
+          "size": 192,
+          "sha256": "1e175d88c73d37c152a424407bb07f969c9c5c298a4aaf6ed47a8e837ae080cb"
+        },
+        {
+          "path": "wood_raw.height.r8",
+          "size": 64,
+          "sha256": "12db1fca3d221be8882d999e758cee856b8ea8f73b0bde2ba4bef5987ddad6c9"
+        },
+        {
+          "path": "wood_raw.normal.rgb8",
+          "size": 192,
+          "sha256": "7f0694140812f1df655c0e38008103c42af623c5ad8477f4b8c3bcd313b05e1f"
+        },
+        {
+          "path": "wood_raw.orm.rgb8",
+          "size": 192,
+          "sha256": "ceac2511b394ee5be3980d7bd8379dc92bf6cf2c333b97487a09bb60b0747725"
+        },
+        {
+          "path": "wood_trim.base_color.rgb8",
+          "size": 192,
+          "sha256": "886497b5ffd2762ac36d361378cac86917a34f7c8e64e598166b6ef7ec06ae32"
+        },
+        {
+          "path": "wood_trim.normal.rgb8",
+          "size": 192,
+          "sha256": "7f0694140812f1df655c0e38008103c42af623c5ad8477f4b8c3bcd313b05e1f"
+        },
+        {
+          "path": "wood_trim.orm.rgb8",
+          "size": 192,
+          "sha256": "8f688a07b522691cdc90b8900e78091505c23c20791b5eb05b9d50aa3eef8ce2"
+        }
+      ],
+      "install_dir": "build/matlib-seed",
+      "archive": {
+        "url": "fixture:matlib-seed",
+        "size": 10263,
+        "uncompressed_size": 10240,
+        "sha256": "54fcb7af856dfbd3fe55541fffe621de81a253535c83f50f2f1d2d09d2cdb77e"
+      }
+    }
   }
 }
