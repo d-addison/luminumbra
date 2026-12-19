@@ -2088,8 +2088,8 @@ protected:
         reference.setVec3("u_moonDir", context.moon_light_dir);
         reference.setVec3("u_moonRadiance", context.moon_radiance);
         reference.setFloat("u_moonIllum", context.moon_illumination);
-        reference.setFloat("u_exposure", context.exposure);
-        for (const char* name : {"u_moonRadiance", "u_moonIllum", "u_exposure"}) {
+        EXPECT_EQ(glGetUniformLocation(pass.shader()->Id(), "u_exposure"), -1);
+        for (const char* name : {"u_moonRadiance", "u_moonIllum"}) {
             ASSERT_GE(glGetUniformLocation(pass.shader()->Id(), name), 0) << name;
         }
         const auto& cloud = context.cloud_state;
@@ -2267,7 +2267,8 @@ TEST_F(FoliagePaletteReloadTest, DrawUniformCacheSurvivesReloadResetAndInvalidSh
             const RebuildGlCalls calls;
             pass.init_shader(LUMINUMBRA_SOURCE_ROOT);
             ASSERT_TRUE(pass.shader()->IsValid());
-            EXPECT_EQ(calls.uniform_queries(), 23u);
+            // Foliage no longer queries u_exposure; the post pass applies exposure.
+            EXPECT_EQ(calls.uniform_queries(), 22u);
         }
         for (int draw = 0; draw < 4; ++draw) {
             SCOPED_TRACE(draw);
@@ -2291,7 +2292,7 @@ TEST_F(FoliagePaletteReloadTest, DrawUniformCacheSurvivesReloadResetAndInvalidSh
                 const RebuildGlCalls calls;
                 pass.execute(context, camera);
                 EXPECT_EQ(pass.last_draw_calls(), 1u);
-                EXPECT_EQ(calls.uniform_queries(), draw == 1 ? 23u : 0u);
+                EXPECT_EQ(calls.uniform_queries(), draw == 1 ? 22u : 0u);
             }
             ExpectUniformsMatchNamedSetters(pass, context, camera);
         }

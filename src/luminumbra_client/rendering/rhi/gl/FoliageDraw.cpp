@@ -85,7 +85,6 @@ struct Bindings {
         int moon_dir = -1;
         int moon_radiance = -1;
         int moon_illumination = -1;
-        int exposure = -1;
         int cloud_shadow_enabled = -1;
         int cloud_scroll_offset = -1;
         int cloud_coverage_amount = -1;
@@ -119,7 +118,6 @@ struct Bindings {
             .moon_dir = glGetUniformLocation(program, "u_moonDir"),
             .moon_radiance = glGetUniformLocation(program, "u_moonRadiance"),
             .moon_illumination = glGetUniformLocation(program, "u_moonIllum"),
-            .exposure = glGetUniformLocation(program, "u_exposure"),
             .cloud_shadow_enabled = glGetUniformLocation(program, "u_cloudShadowEnabled"),
             .cloud_scroll_offset = glGetUniformLocation(program, "u_cloudScrollOffset"),
             .cloud_coverage_amount = glGetUniformLocation(program, "u_cloudCoverageAmount"),
@@ -150,7 +148,6 @@ struct Bindings {
         glUniform3fv(m_draw_uniforms.moon_dir, 1, glm::value_ptr(ctx.moon_light_dir));
         glUniform3fv(m_draw_uniforms.moon_radiance, 1, glm::value_ptr(ctx.moon_radiance));
         glUniform1f(m_draw_uniforms.moon_illumination, ctx.moon_illumination);
-        glUniform1f(m_draw_uniforms.exposure, ctx.exposure);
 
         const auto& cloud = ctx.cloud_state;
         const bool cloud_on = cloud.enabled && cloud.shadow_enabled;
@@ -310,7 +307,6 @@ FoliageInputs foliage_inputs(const RenderContext& ctx, RenderResourceRegistry& r
             ctx.moon_light_dir,
             ctx.moon_radiance,
             ctx.moon_illumination,
-            ctx.exposure,
             ctx.cloud_state};
 }
 

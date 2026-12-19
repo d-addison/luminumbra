@@ -17,7 +17,7 @@
   "include_edges": {
     "debug_view.frag": ["far_world_position.glsl"],
     "g_buffer.frag": ["specular_aa.glsl"],
-    "lighting_pass.frag": ["config_constants.gen.glsl", "far_world_position.glsl"],
+    "lighting_pass.frag": ["config_constants.gen.glsl", "far_world_position.glsl", "gbuffer_finish.glsl"],
     "static_asset.frag": ["gbuffer_finish.glsl", "specular_aa.glsl"],
     "scent_decal.frag": ["far_world_position.glsl"],
     "ssao.frag": ["far_world_position.glsl"],
