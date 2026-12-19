@@ -494,10 +494,11 @@ void submit(const StaticBatch& batch, const StaticDraw& draw, const Prepared& pr
     set_uniform(program, "u_model", glm::mat4(glm::make_mat4(draw.model.data())));
     set_uniform(program, "u_normal", glm::mat3(glm::make_mat3(draw.normal.data())));
     set_uniform(program, "u_baseFactor", glm::vec4(glm::make_vec4(material.base_color.data())));
-    set_uniform(program,
-                "u_emissiveFactor",
-                glm::vec3(glm::make_vec3(material.emissive.data())) *
-                    Value(material.emissive_strength * material.glow_intensity * material.glow_pulse));
+    set_uniform(
+        program,
+        "u_emissiveFactor",
+        glm::vec3(glm::make_vec3(material.emissive.data())) *
+            Value(material.emissive_strength * material.glow_intensity * material.glow_pulse));
     set_uniform(program, "u_glowResponse", Value(material.glow_response));
     set_uniform(program, "u_metallicFactor", Value(material.metallic));
     set_uniform(program, "u_roughnessFactor", Value(material.roughness));
