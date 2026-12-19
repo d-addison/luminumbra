@@ -784,7 +784,7 @@ TEST(ShaderCompositingContract, CloudAndAuroraGatesCoverTheFullStormSlab) {
     ExpectContains(source, "overcastGate * stormGate");
 }
 
-TEST(ShaderCompositingContract, SkyGradesAllChannelsBeforeReservingDisplayWhiteForTheDisc) {
+TEST(ShaderCompositingContract, SkyGradesAllChannelsAndPreservesPeakRadiance) {
     const auto source = ReadShader("res/shaders/skybox.frag");
     const auto main = ExtractBlock(source, "void main()");
     const auto clouds = ExtractBlock(source, "vec3 renderClouds(");
@@ -801,15 +801,15 @@ TEST(ShaderCompositingContract, SkyGradesAllChannelsBeforeReservingDisplayWhiteF
     EXPECT_EQ(main.find("tintLuma"), std::string::npos);
     const auto powers = main.find("graded = pow(");
     const auto correction = main.find("skyColor = preserveSkyLuminance(");
-    const auto gamma = main.find("skyColor = min(pow(skyColor,");
+    const auto radiance = main.find("FragColor = vec4(skyColor * peak, 1.0)");
     const auto core = main.find("skyColor = mix(skyColor, vec3(1.0)");
     ASSERT_NE(powers, std::string::npos);
     ASSERT_NE(correction, std::string::npos);
-    ASSERT_NE(gamma, std::string::npos);
+    ASSERT_NE(radiance, std::string::npos);
     ASSERT_NE(core, std::string::npos);
     EXPECT_LT(powers, correction);
-    EXPECT_LT(correction, gamma);
-    EXPECT_LT(gamma, core);
+    EXPECT_LT(correction, core);
+    EXPECT_LT(core, radiance);
 }
 
 TEST(ShaderCompositingContract, StarsAreGatedByNightAndComposedBeforeClouds) {

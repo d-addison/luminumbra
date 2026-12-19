@@ -24,6 +24,23 @@ in vec2 TexCoords;
 
 uniform sampler2D u_cloudColor; // half-res sky dome (LINEAR filtered -> bilinear upsample)
 uniform sampler2D u_sceneDepth; // full-res G-buffer depth (D32F)
+// The reduced dome holds display colour (skybox.frag u_displayEncoded). The
+// upsample filters that colour as the full-resolution dome would show it, then
+// this pass writes the radiance net of the exposure post.frag applies.
+uniform float u_displayExposure = 1.0;
+
+// Inverse of post.frag's neutral presentation (fitted ACES curve, then gamma):
+// the HDR radiance that post.frag maps to this display colour. The curve reaches
+// one near 7.2, so display white stays finite and still feeds the bloom.
+// Each root uses the cancellation-free form for the sign of its linear term.
+vec3 radianceForDisplay(vec3 display) {
+    vec3 y = pow(clamp(display, 0.0, 1.0), vec3(2.2));
+    vec3 a = 2.43 * y - 2.51;
+    vec3 b = 0.59 * y - 0.03;
+    vec3 c = 0.14 * y;
+    vec3 root = sqrt(max(b * b - 4.0 * a * c, 0.0));
+    return mix((-b - root) / (2.0 * a), 2.0 * c / max(root - b, 1e-12), lessThan(b, vec3(0.0)));
+}
 
 void main() {
     // Only exactly cleared reversed-Z depth is sky; even the most distant
@@ -32,5 +49,6 @@ void main() {
     if (d > 0.0) {
         discard;
     }
-    FragColor = vec4(texture(u_cloudColor, TexCoords).rgb, 1.0);
+    vec3 display = texture(u_cloudColor, TexCoords).rgb;
+    FragColor = vec4(radianceForDisplay(display) / max(u_displayExposure, 1e-4), 1.0);
 }
