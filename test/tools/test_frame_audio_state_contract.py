@@ -25,6 +25,13 @@ def body(source, signature):
 
 
 class FrameAudioOwnershipContract(unittest.TestCase):
+    def test_footstep_uses_live_wetness_at_the_support_and_one_voice(self):
+        frame = body(read(APP / "FrameAudio.cpp"), "void UpdatePlayerFootsteps(")
+        self.assertIn("fws->SurfaceVertexMaterial(fp.x, fp.z, fth)", frame)
+        self.assertIn("fws->IsUnderwater(contact)", frame)
+        self.assertIn("FrameAudioState::FootstepEvent(support,", frame)
+        self.assertEqual(frame.count("audioManager->PlayOneShot("), 1)
+
     def test_plant_visual_changes_never_request_contact_voices(self):
         # Only the patch sampled at the listener owns a rustle. A band change
         # or a leaf emitted into the plant batch must never request playback.
