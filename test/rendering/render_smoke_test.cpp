@@ -13059,6 +13059,18 @@ TEST(RenderSmokeTest, FarWorldProductionDefineInjectionHandlesHeadersAndReload) 
             std::ofstream output(fragment_path, std::ios::binary);
             output << fragment;
         }
+        // The loader splices each included file in place of its directive line.
+        auto linked = fragment;
+        for (auto at = linked.find("#include \""); at != std::string::npos;
+             at = linked.find("#include \"", at)) {
+            const auto name = at + std::string("#include \"").size();
+            const auto line_end = linked.find('\n', name);
+            ASSERT_NE(line_end, std::string::npos);
+            const auto body = ReadTextFile(sources.directory /
+                                           linked.substr(name, linked.find('"', name) - name));
+            linked.replace(at, line_end + 1 - at, body);
+            at += body.size();
+        }
         for (const char* vertex : {"g_buffer.vert", "instanced_mesh.vert", "skinned_mesh.vert"}) {
             SCOPED_TRACE(vertex);
             const auto vertex_path = sources.directory / vertex;
@@ -13070,7 +13082,7 @@ TEST(RenderSmokeTest, FarWorldProductionDefineInjectionHandlesHeadersAndReload) 
                 const auto defines = ladder
                                          ? std::vector<std::string>{"LUMINUMBRA_FAR_WORLD_LADDER 1"}
                                          : std::vector<std::string>{};
-                std::string expected = fragment, diagnostic;
+                std::string expected = linked, diagnostic;
                 ASSERT_TRUE(InjectShaderDefines(expected, defines, diagnostic)) << diagnostic;
                 Shader shader(
                     vertex_path.string().c_str(), fragment_path.string().c_str(), {}, defines);
