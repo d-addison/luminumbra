@@ -6165,7 +6165,10 @@ class DeferredRasterDiagnosticWiring(unittest.TestCase):
             self.assertLess(schedule.index('{"skybox"'), schedule.index('{"' + consumer + '"'))
         composite = read(ROOT / "res/shaders/cloud_composite.frag")
         self.assertIn("if (d > 0.0)", composite)
-        self.assertIn("FragColor = vec4(texture(u_cloudColor, TexCoords).rgb, 1.0);", composite)
+        # The reduced dome is display-encoded; the composite writes its radiance.
+        self.assertIn("vec3 display = texture(u_cloudColor, TexCoords).rgb;", composite)
+        self.assertIn("FragColor = vec4(radianceForDisplay(display) / max(u_displayExposure, 1e-4)"
+                      ", 1.0);", composite)
 
     def test_cascade_observation_matches_actual_selector_at_every_split(self):
         selector = block(self.lighting, "float CalculateShadow(")
@@ -6492,6 +6495,55 @@ class DeferredRasterDiagnosticWiring(unittest.TestCase):
         client = read(CLIENT / "main_client.cpp")
         self.assertIn("renderPipeline.set_debug_view(", client)
 
+    def test_linear_scene_reaches_one_mandatory_display_transform(self):
+        for name in ("lighting_pass", "foliage", "skybox", "volumetric_lighting",
+                     "water", "glass_oit", "taau_resolve"):
+            with self.subTest(shader=name):
+                source = read(ROOT / "res/shaders" / (name + ".frag"))
+                if name == "skybox":
+                    # The dome authors its colour on the fitted curve, then writes
+                    # the radiance post.frag maps back to it. It never presents.
+                    self.assertNotIn("u_exposure", source)
+                    self.assertIn("FragColor = vec4(radianceForDisplay(skyColor)", source)
+                    continue
+                self.assertNotRegex(source, r"u_exposure|2\.51\s*\*|1\.0\s*/\s*2\.2")
+        post = read(ROOT / "res/shaders/post.frag")
+        grade = block(post, "vec3 gradeForDisplay(vec3 color) {")
+        order = ["float gradeLuma", "color *= u_lightWarmth", "color = pow(color",
+                 "color = max(color, vec3(4.0 / 255.0))"]
+        offsets = [grade.index(term) for term in order]
+        self.assertEqual(offsets, sorted(offsets))
+        main = block(post, "void main()")
+        # Cleared sky depth gets exposure and the curve only; everything else is graded.
+        order = ["color *= u_exposure", "2.51 * color", "texelFetch(u_sceneDepth",
+                 "if (skyDome) {", "color = gradeForDisplay(color);", "texture(u_lookLut"]
+        offsets = [main.index(term) for term in order]
+        self.assertEqual(offsets, sorted(offsets))
+        self.assertIn(".r == 0.0;", main)
+        host = read(CLIENT / "rendering/passes/PostPass.h")
+        self.assertNotIn("FinalBlitPass{}", host)
+        self.assertIn('"u_bloomStage"', host)
+        self.assertIn('{"u_sceneDepth", inputs.sampled_depth, Rhi::ViewDimension::Image2D, true}',
+                      host)
+        self.assertIn('{"u_skyDomeUngraded", !ctx.static_studio && '
+                      'registry.valid(inputs.sampled_depth) ? 1 : 0}', " ".join(host.split()))
+        pipeline = read(CLIENT / "rendering/RenderPipeline.cpp")
+        final = block(pipeline, "void RenderPipeline::execute_stage_final_blit(")
+        self.assertIn("ctx.exposure = m_frame_lighting_ctx.exposure;", final)
+        self.assertIn("m_bloom_quality", final)
+        preview = read(CLIENT / "rendering/static_preview/StaticRenderer.cpp")
+        self.assertLess(preview.index("impl.post.execute("), preview.index("glReadPixels("))
+
+    def test_gbuffer_finish_codec_preserves_legacy_channels(self):
+        static = read(ROOT / "res/shaders/static_asset.frag")
+        self.assertIn('#include "gbuffer_finish.glsl"', static)
+        self.assertIn('#include "gbuffer_finish.glsl"', self.lighting)
+        for name in ("static_asset", "g_buffer"):
+            source = read(ROOT / "res/shaders" / (name + ".frag"))
+            self.assertIn("filteredRoughness(", source)
+        self.assertIn("specularOcclusion(", self.lighting)
+        self.assertIn("diagnosticSpecular + ambientSpecular * skyVis", self.lighting)
+
     def test_off_shader_bytes_keep_the_fixed_production_oracles(self):
         def without_guard(source, guard):
             pattern = re.compile(r"^#ifdef " + guard + r"\n(.*?)^#endif\n", re.M | re.S)
@@ -6506,9 +6558,9 @@ class DeferredRasterDiagnosticWiring(unittest.TestCase):
             return value
 
         self.assertEqual(fingerprint(without_guard(self.lighting, "LUMIN_DIAG_CONTRIBUTIONS")),
-                         0xf8b1160e089886b8)
+                         0x2a3f47015d610a8b)
         self.assertEqual(fingerprint(without_guard(self.fragment, "LUMIN_DIAG_SURFACE")),
-                         0xb3d1374bdedf535c)
+                         0xfee360da07dc1a06)
 
     def test_twilight_mist_density_retains_one_day_envelope(self):
         aerial = read(ROOT / "res/shaders/volumetric_lighting.frag")
@@ -6679,7 +6731,10 @@ class FroxelShadowFetchBudget(unittest.TestCase):
         self.assertRegex(revision4, r"auto values\s*=\s*kRevision1;")
         self.assertNotIn("volumetric_quality", revision4)
         header = read(ROOT / "src/luminumbra_common/core/GraphicsPresets.h")
-        self.assertRegex(header, r"kGraphicsPresetRevision\s*=\s*4;")
+        revision5 = block(presets, "constexpr auto kRevision5")
+        self.assertRegex(revision5, r"auto values\s*=\s*kRevision4;")
+        self.assertNotIn("volumetric_quality", revision5)
+        self.assertRegex(header, r"kGraphicsPresetRevision\s*=\s*5;")
         validation = re.findall(r'if \(key == "volumetric_quality" && (.*?)\)\s*\{', presets)
         self.assertEqual(validation, ["(*number == 0.0 || *number == 1.0)"],
                          "A new volumetric quality level needs its own row in the froxel "

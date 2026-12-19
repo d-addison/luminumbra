@@ -4355,10 +4355,10 @@ class NightLightingSourceTests(unittest.TestCase):
                 'RenderContext RenderPipeline::' + following + '(', 1)[0]
             self.assertIn('ctx.moon_radiance = MoonKeyRadiance(m_moonRadiance, m_moonUpFactor)', body)
             self.assertIn('ctx.moon_illumination = m_moonIllumination', body)
-            self.assertIn('m_auto_exposure_metered && m_metered_valid', body)
-            self.assertIn('ctx.exposure = SelectRenderExposure(', body)
-            self.assertIn('MoonScaledAutoExposure(', body)
-            self.assertIn('-m_sun.direction.y, m_moonIllumination, m_moonUpFactor)', body)
+        self.assertIn('m_auto_exposure_metered && m_metered_valid', body)
+        self.assertIn('ctx.exposure = SelectRenderExposure(', body)
+        self.assertIn('MoonScaledAutoExposure(', body)
+        self.assertIn('-m_sun.direction.y, m_moonIllumination, m_moonUpFactor)', body)
         self.assertIn('NightAmbientColor(m_moonIllumination, m_moonUpFactor)', source)
         self.assertNotIn('kStarlightFrac', source)
 
@@ -4394,10 +4394,11 @@ class NightLightingSourceTests(unittest.TestCase):
             self.assertNotIn('const vec3 kMoonColor', source)
         foliage = (ROOT / 'res/shaders/foliage.frag').read_text(encoding='utf-8')
         self.assertIn('float nightExposure = smoothstep(0.0, 0.32, u_sunDirection.y);', foliage)
-        self.assertIn('color *= mix(1.0, u_exposure, nightExposure);', foliage)
+        self.assertNotIn('u_exposure', foliage)
+        self.assertIn('ctx.exposure = m_frame_lighting_ctx.exposure;', read(RENDERING / 'RenderPipeline.cpp'))
         source = read(RENDERING / 'rhi/gl/FoliageDraw.cpp')
         for field, uniform in (('moon_radiance', 'u_moonRadiance'),
-                               ('moon_illumination', 'u_moonIllum'), ('exposure', 'u_exposure')):
+                               ('moon_illumination', 'u_moonIllum')):
             self.assertIn(f'.{field} = glGetUniformLocation(program, "{uniform}")', source)
             self.assertIn(f'm_draw_uniforms.{field}', source)
             self.assertIn(f'ctx.{field}', source)
@@ -4411,7 +4412,7 @@ class NightLightingSourceTests(unittest.TestCase):
         self.assertIn('ambient *= (1.0 - 0.9 * lightLoss);', foliage)
         # Both paths consume the bounded CPU ambient; weather may attenuate it,
         # but the disappearance of the solar key must never erase it entirely.
-        self.assertIn('vec3 ambient = (ambientDiffuse + ambientSpecular) * ao * skyVis;', deferred)
+        self.assertIn('vec3 ambient = (ambientDiffuse * ao + ambientSpecular) * skyVis;', deferred)
 
 
 

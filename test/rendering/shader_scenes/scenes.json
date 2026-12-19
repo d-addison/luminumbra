@@ -139,25 +139,25 @@
     "res/shaders/waterfall.frag": "5a1ff0179761195421856e35c7bfd346d9937b1326d19e5fc78c33d123458b38"
   },
   "inputs": {
-    "res/shaders/foliage.frag": "749802ec54d4c7ec177a915e5d872d0b180ca1705678f0e776ef489b14f17cfa",
+    "res/shaders/foliage.frag": "2de058ca306c2dd7233c8ce61b80ab4648153c8473cd566181e2a24e2d76f304",
     "res/shaders/foliage.vert": "98ad6f80c47a4a6d4e88b6cc3b3155ad46068d8f510a4fed801f0353ee22463e",
-    "res/shaders/g_buffer.frag": "e6cccf652d27ad98070e0407615d03a1e3484cefcedb135ddcc7291b17fffa62",
+    "res/shaders/g_buffer.frag": "605800fa25ad1823f33d8b06d7c5f418cd6e574c6f49e0aa61dd082b95b7889c",
     "res/shaders/g_buffer.vert": "43b14a9da642b0227de16a34d5776c18f3c6ce786ce8546c1b7ea872caef0555",
     "res/shaders/grass_compact_prefix.comp": "efcb77ed4b0f514887b79883345b16e7485dbbb9317ce607db3344413b5a1203",
     "res/shaders/grass_scatter.comp": "57933ce602c8ecf78da93c6f71d3b2021d6b2ac8091aa60f6c052481651066da",
     "res/shaders/instanced_mesh.vert": "a39199c3dd24fbd3d88645da1d0a74abfc368d3974bd231b0f8e730e4da50217",
-    "res/shaders/lighting_pass.frag": "e2dddf3b16960ae7280c2a15fb2697ada2a9ac556af2b221dadc0cab5ae5c73a",
+    "res/shaders/lighting_pass.frag": "32bc588d8cd7cd40cb0e2d818ad600bf54fcdf8cb84f6fe62bfb7b4b2fc4f36b",
     "res/shaders/magical_particles.frag": "512f0b9879ef3ded2d3b082bebfe72571bd190c5264960f5d336f5fa9241f5a0",
-    "res/shaders/skybox.frag": "883e2a90a1ff4ffc6e4b27af8e5666095feb44d4296ab2c78c80c48c9a93cec4",
+    "res/shaders/skybox.frag": "634fa3ab88283e42a8b3ba6ae765d99b2e19c5d1d5cffbc443fded4d653a1dd2",
     "res/shaders/ssao.vert": "f5c6db443362910b98714dd5dcfb5bc1c54e4e23e4a87f1cfc043f07ee01777c",
-    "res/shaders/static_asset.frag": "38945ff338541c021f1b4d736648794cc556ce09183d520d76a28e7843e08d2c",
+    "res/shaders/static_asset.frag": "4235474e6955efdbe4d97dc878d8fda88a3c9424761f8b6365bf529f87991d03",
     "res/shaders/static_asset.vert": "3c6ca3b3154e0f28bbecd1c5fa2048b09e6623a1a58823b64d6a01e5f78e475d",
     "res/shaders/taau_resolve.frag": "c549bb470d85835c64cf1d6f70f1f3c540afe0df6ba2b9701a92e5bf937a92d2",
     "res/shaders/tree_impostor.frag": "a706932d49c134649931395c699d3e9b664560fd763d01de5c695aef5b95fca6",
     "res/shaders/tree_impostor.vert": "3448e60f012fc24a727f40b5dbb7b5dc2c544bf45366db714624a991e50f0591",
     "src/luminumbra_client/rendering/Camera.h": "344243b893587f9dbf5a471d21ddb9c7e8cbf78cd32b633b35dcfca423837403",
     "src/luminumbra_client/rendering/SkyAtmosphereLut.ipp": "e8a00f5e3de65968c47d271612c2d049c19a47d8dc8e6df2869f81489acb0ef9",
-    "test/rendering/shader_scene_render_test.cpp": "baf81b6007b86d548c1ee17c66682b1fee84aef757779f129a5ab58615662f45"
+    "test/rendering/shader_scene_render_test.cpp": "9def91db8fe8fb367079e8631db94c26c677fd59771fdc7f31a5d117568edec8"
   },
   "reference_capture": {
     "material": {
@@ -208,7 +208,7 @@
   "regression_inputs": {
     "res/shaders/froxel_inject.comp": "8579225e25e0fa6ad760d9ee92e77829609c9e5dd5b24e2f277eeb147a96752a",
     "res/shaders/water.frag": "8c62480441f158dfd9966e145d9418772fd0c5b5206006280ebff4c1951e448b",
-    "res/shaders/volumetric_lighting.frag": "8537a402c5358f113390d97e947f737a31e984fdd43d5e8586e015e8233ba0f9"
+    "res/shaders/volumetric_lighting.frag": "573ea438ab00f988b5af191c31875069f32f0eb70a28e38c842cae166087afeb"
   },
   "schema": 3,
   "size": [
