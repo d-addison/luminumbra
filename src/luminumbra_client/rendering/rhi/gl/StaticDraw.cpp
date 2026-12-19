@@ -6,6 +6,7 @@
 #include "../../passes/StaticDrawPass.h"
 #include "../Program.h"
 #include "../RasterState.h"
+#include "KitTexture.h"
 #include "LegacyLabels.h"
 #include "LegacyResources.h"
 
@@ -285,14 +286,24 @@ void validate_mesh(const StaticMesh& mesh) {
 void validate_texture(const StaticTexture& texture) {
     Require(texture.encoding == StaticEncoding::Linear || texture.encoding == StaticEncoding::Srgb,
             "Unsupported static texture encoding");
+    Require(texture.storage == StaticStorage::Rgba8 || texture.storage == StaticStorage::Bc7 ||
+                ((texture.storage == StaticStorage::Bc5 || texture.storage == StaticStorage::Bc4) &&
+                 texture.encoding == StaticEncoding::Linear) ||
+                (texture.storage == StaticStorage::Bc1 && texture.encoding == StaticEncoding::Srgb),
+            "Unsupported static texture storage");
     Require(texture.mips.size() <= 15, "Too many static texture mips");
     std::uint32_t width = texture.mips.front().width, height = texture.mips.front().height;
     Require(width > 0 && height > 0 && width <= 16384 && height <= 16384,
             "Unsupported static texture extent");
     for (size_t i = 0; i < texture.mips.size(); ++i) {
         const auto& mip = texture.mips[i];
-        Require(mip.width == width && mip.height == height &&
-                    mip.rgba8.size() == 4ull * width * height,
+        const auto blockBytes =
+            texture.storage == StaticStorage::Bc1 || texture.storage == StaticStorage::Bc4 ? 8u
+                                                                                           : 16u;
+        const auto size = texture.storage == StaticStorage::Rgba8
+                              ? 4ull * width * height
+                              : ((width + 3) / 4) * ((height + 3) / 4) * blockBytes;
+        Require(mip.width == width && mip.height == height && mip.rgba8.size() == size,
                 "Static texture mip extent mismatch");
         if (i + 1 == texture.mips.size())
             Require(width == 1 && height == 1, "Incomplete static texture mip chain");
@@ -405,20 +416,7 @@ void upload_texture(TextureObject& result) {
     glGenTextures(1, &result.name);
     glBindTexture(GL_TEXTURE_2D, result.name);
     Gl::label_gl_object(GL_TEXTURE, result.name, "static_draw_pass.texture");
-    for (size_t i = 0; i < texture->mips.size(); ++i) {
-        const auto& mip = texture->mips[i];
-        glTexImage2D(GL_TEXTURE_2D,
-                     static_cast<GLint>(i),
-                     texture->encoding == StaticEncoding::Srgb ? GL_SRGB8_ALPHA8 : GL_RGBA8,
-                     static_cast<GLsizei>(mip.width),
-                     static_cast<GLsizei>(mip.height),
-                     0,
-                     GL_RGBA,
-                     GL_UNSIGNED_BYTE,
-                     mip.rgba8.data());
-    }
-    glTexParameteri(
-        GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, static_cast<GLint>(texture->mips.size() - 1));
+    Gl::UploadStaticTexture(*texture);
     Require(glGetError() == GL_NO_ERROR, "Static texture GPU allocation/upload failed");
 }
 
@@ -509,7 +507,14 @@ void submit(const StaticBatch& batch, const StaticDraw& draw, const Prepared& pr
     set_uniform(program, "u_alphaCutoff", Value(material.alpha_cutoff));
     set_uniform(program, "u_mask", material.alpha_mode == StaticAlphaMode::Mask ? 1 : 0);
     set_uniform(program, "u_doubleSided", material.double_sided ? 1 : 0);
-    set_uniform(program, "u_hasNormal", prepared.library || material.textures[2].texture ? 1 : 0);
+    // Library tiles carry RGB normals; kit BC5 normals store only XY.
+    const auto& normal = material.textures[2].texture;
+    set_uniform(program,
+                "u_hasNormal",
+                prepared.library                        ? 1
+                : !normal                               ? 0
+                : normal->storage == StaticStorage::Bc5 ? 2
+                                                        : 1);
     set_uniform(program,
                 "u_matlibFirst",
                 prepared.library ? static_cast<int>(material.first_layer) + 1 : 0);
@@ -649,7 +654,8 @@ struct StaticResources::Storage {
             result.source = texture;
         } else {
             const auto& old = *result.source;
-            Require(old.encoding == texture->encoding && old.mips.size() == texture->mips.size(),
+            Require(old.encoding == texture->encoding && old.storage == texture->storage &&
+                        old.mips.size() == texture->mips.size(),
                     "Static texture identity reused with a different format");
             if (result.source != texture)
                 for (size_t i = 0; i < old.mips.size(); ++i)

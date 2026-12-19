@@ -8,6 +8,7 @@
 #include "../passes/PostPass.h"
 #include "../passes/StaticDrawPass.h"
 #include "../rhi/ReadPixels.h"
+#include "../rhi/gl/KitTexture.h"
 #include "../rhi/gl/Resources.h"
 #include <glad/glad.h>
 #include <glm/gtc/type_ptr.hpp>
@@ -236,6 +237,19 @@ std::string StaticRenderer::ModulePath() {
     return std::filesystem::canonical(info.dli_fname).string();
 #endif
 }
+void StaticRenderer::LoadKitTextures(StaticMaterial& material,
+                                     const std::string& mesh,
+                                     std::size_t material_index,
+                                     bool force_rgba8) {
+    if (std::this_thread::get_id() != m_impl->owner)
+        throw std::runtime_error("Static renderer must be used on its owning thread");
+    glfwMakeContextCurrent(m_impl->window);
+    Kit::LoadTextures(material,
+                      Utf8Path(mesh),
+                      material_index,
+                      force_rgba8 ? Kit::TextureSupport{} : Rhi::Gl::KitTextureSupport());
+}
+
 StaticFrame StaticRenderer::Render(const RenderView& view,
                                    const std::shared_ptr<const StaticDrawSnapshot>& scene,
                                    const StaticRenderOptions& options,

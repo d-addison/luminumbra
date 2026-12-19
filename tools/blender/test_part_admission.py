@@ -51,7 +51,7 @@ def texture(fixture, slot, pixels, *, coord=0, width=None):
 
     rows = b"".join(b"\0" + b"".join(bytes(pixel) for pixel in pixels[i:i + width])
                     for i in range(0, len(pixels), width))
-    header = struct.pack(">IIBBBBB", width, len(pixels) // width, 8, 2, 0, 0, 0)
+    header = struct.pack(">IIBBBBB", width, len(pixels) // width, 8, 6 if len(pixels[0]) == 4 else 2, 0, 0, 0)
     png = (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header)
            + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b""))
     binary += b"\0" * (-len(binary) % 4)

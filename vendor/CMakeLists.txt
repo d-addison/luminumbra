@@ -283,3 +283,6 @@ foreach(_common_dependency IN ITEMS
       "$<TARGET_PROPERTY:${_common_dependency},INTERFACE_INCLUDE_DIRECTORIES>")
   endif()
 endforeach()
+
+# Kit KTX2 encoder and transcoder (pinned source; see vendor/basisu/CMakeLists.txt).
+add_subdirectory(basisu)

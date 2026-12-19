@@ -33,14 +33,24 @@ enum class StaticEncoding {
     Linear,
     Srgb
 };
+enum class StaticStorage {
+    Rgba8,
+    Bc1,
+    Bc5,
+    Bc7,
+    Bc4,
+    Bc6h,
+    Rgba16f // Half-float RGBA, the CPU fallback for BC6H.
+};
 struct StaticMip {
     std::uint32_t width = 0, height = 0;
-    std::vector<std::uint8_t> rgba8;
+    std::vector<std::uint8_t> rgba8; // Packed pixels or 4x4 blocks according to storage.
 };
 struct StaticTexture {
     std::string identity; // Includes generation manifest, member and encoding.
     StaticEncoding encoding = StaticEncoding::Linear;
     std::vector<StaticMip> mips; // Exact complete authored chain; no regeneration.
+    StaticStorage storage = StaticStorage::Rgba8;
 };
 struct StaticSampler {
     std::uint32_t wrap_s = 10497, wrap_t = 10497;

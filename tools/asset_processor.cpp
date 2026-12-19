@@ -45,6 +45,7 @@
 #include "kit/KitLod.h"
 #include "kit/KitMeshCodec.h"
 #include "kit/KitLibrary.h"
+#include "kit/KitTextures.h"
 #include "kit/MorphImport.h"
 #include "luminumbra_common/animation/BodyRootPath.h"
 #include "luminumbra_common/animation/RigCompanion.h"
@@ -1394,8 +1395,8 @@ bool process_skinned_gltf(cgltf_data* data,
 //                     halve (floored, min 1) per level, box-filtered from the
 //                     previous level. Layout matches glTexSubImage3D upload.
 //
-// The engine's public texture ABI is .ltex; KTX2 is intentionally outside the
-// supported importer and runtime formats.
+// Ordinary textures retain the .ltex ABI. Kit KTX2 sidecars have an independent
+// encoder and runtime path.
 // ----------------------------------------------------------------------------
 
 constexpr uint32_t kLtexMagic = 0x5845544C; // 'LTEX' little-endian
@@ -1784,6 +1785,21 @@ static int g_only_primitive = -1;
 // NOLINTNEXTLINE(cppcoreguidelines-avoid-non-const-global-variables)
 static bool g_bake_wear = false;
 
+// --texture-mode bc|basis selects the kit texture payload. Direct BC is the
+// first-party default; Basis Universal stays available per part.
+// NOLINTNEXTLINE(cppcoreguidelines-avoid-non-const-global-variables)
+static Luminumbra::Kit::TextureMode g_texture_mode = Luminumbra::Kit::TextureMode::Bc;
+
+static bool ParseTextureMode(const std::string& value) {
+    if (value == "bc" || value == "basis") {
+        g_texture_mode =
+            value == "bc" ? Luminumbra::Kit::TextureMode::Bc : Luminumbra::Kit::TextureMode::Basis;
+        return true;
+    }
+    std::cerr << "Error: --texture-mode needs bc or basis" << std::endl;
+    return false;
+}
+
 static bool ProcessMesh(const std::string& input_path,
                         const std::string& output_path,
                         bool kit,
@@ -1844,6 +1860,12 @@ static bool ProcessMesh(const std::string& input_path,
             return ImportError("matlib.stale",
                                "Choose an output without an old library companion.");
         }
+    }
+    // Library-bound parts sample shared tiles and carry no textures of their own.
+    if (kit && bindings.references.empty() &&
+        !Luminumbra::Kit::WriteKitTextures(*data, output_path, g_texture_mode)) {
+        cgltf_free(data);
+        return false;
     }
     if (!kit) {
         for (size_t i = 0; i < data->extensions_required_count; ++i) {
@@ -2120,6 +2142,9 @@ void process_gltf(const std::string& input_path, const std::string& output_path)
 }
 
 int main(int argc, char* argv[]) {
+    if (argc > 1 && (std::string_view(argv[1]) == "--decode-ktx2" ||
+                     std::string_view(argv[1]) == "--encode-ktx2"))
+        return Luminumbra::Kit::TextureCommand(argc, argv) ? 0 : 1;
     g_only_primitive = -1;
     g_max_tris = 0;
     g_bake_wear = false;
@@ -2144,6 +2169,9 @@ int main(int argc, char* argv[]) {
         std::cerr << "  --kit: enforce kit material rules for mesh or morph output, or compile "
                      "material bindings to .finishes.json\n";
         std::cerr << "  --encode-kit or --decode-kit: transcode kit geometry to a GLB\n";
+        std::cerr << "  --texture-mode bc|basis: with --kit, write direct BC (default) or Basis "
+                     "Universal KTX2 maps\n";
+        std::cerr << "  --decode-ktx2|--encode-ktx2 KIND INPUT OUTPUT: transcode one kit map\n";
         std::cerr << "  --max-tris N: for.lmesh output, simplify toward N triangles, bounded by "
                      "topology and error (LOD0)"
                   << std::endl;
@@ -2188,16 +2216,21 @@ int main(int argc, char* argv[]) {
     }
 
     if (ends_with(output_path, ".lmorph")) {
-        const bool kit = argc == 4 && std::string(argv[3]) == "--kit";
+        const bool kit = (argc == 4 || argc == 6) && std::string(argv[3]) == "--kit";
+        if (argc == 6 && (std::string(argv[4]) != "--texture-mode" || !ParseTextureMode(argv[5])))
+            return 1;
         if (argc != 3 && !kit) {
             std::cerr
                 << "Error: The static morph profile accepts no LOD/texture/primitive switches\n";
             return 1;
         }
-        return process_morph_gltf_checked(
-                   argv[1], output_path, kit ? Luminumbra::Kit::ValidateKitMaterials : nullptr)
-                   ? 0
-                   : 1;
+        MorphMaterialCheck check;
+        if (kit)
+            check = [&](const cgltf_data& data) {
+                return Luminumbra::Kit::ValidateKitMaterials(data) &&
+                       Luminumbra::Kit::WriteKitTextures(data, output_path, g_texture_mode);
+            };
+        return process_morph_gltf_checked(argv[1], output_path, check) ? 0 : 1;
     }
 
     if (ends_with(output_path, ".ltex")) {
@@ -2271,6 +2304,7 @@ int main(int argc, char* argv[]) {
     // a render-only optimization and does not change the LOD0 output.
     Luminumbra::Kit::LibraryOptions library;
     bool kit = false;
+    bool texture_mode = false;
     bool emit_lods = false;
     for (int a = 3; a < argc; ++a) {
         const std::string arg = argv[a];
@@ -2293,6 +2327,10 @@ int main(int argc, char* argv[]) {
             a += 3;
         } else if (arg == "--kit") {
             kit = true;
+        } else if (arg == "--texture-mode" && a + 1 < argc) {
+            if (!ParseTextureMode(argv[++a]))
+                return 1;
+            texture_mode = true;
         } else if (arg == "--emit-lods") {
             emit_lods = true;
         } else if (arg == "--bake-wear") {
@@ -2304,6 +2342,10 @@ int main(int argc, char* argv[]) {
     }
     if (output_path.ends_with(".finishes.json") && (!kit || argc != 4)) {
         ImportError("kit.finish", "Finish readback requires only --kit.");
+        return 1;
+    }
+    if (texture_mode && !kit) {
+        std::cerr << "Error: --texture-mode needs --kit" << std::endl;
         return 1;
     }
     if (kit && emit_lods) {

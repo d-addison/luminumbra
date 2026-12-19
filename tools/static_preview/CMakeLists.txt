@@ -1,5 +1,5 @@
 get_filename_component(STATIC_PREVIEW_ROOT "${CMAKE_CURRENT_LIST_DIR}/../.." ABSOLUTE)
-foreach(dependency IN ITEMS luminumbra_prefab_runtime luminumbra_static_scene glad glfw spdlog)
+foreach(dependency IN ITEMS kit_texture basisu_transcoder basisu_encoder luminumbra_prefab_runtime luminumbra_static_scene glad glfw spdlog)
     set_property(TARGET ${dependency} PROPERTY POSITION_INDEPENDENT_CODE ON)
 endforeach()
 # This independent image compiles the exact production units below. The game
@@ -50,7 +50,7 @@ target_include_directories(luminumbra_render_static PUBLIC
     "$<BUILD_INTERFACE:${STATIC_PREVIEW_ROOT}/include>" "$<INSTALL_INTERFACE:include>"
     PRIVATE "${STATIC_PREVIEW_ROOT}/src/luminumbra_client" "${STATIC_PREVIEW_ROOT}/src"
             "${STATIC_PREVIEW_ROOT}/src/luminumbra_common")
-target_link_libraries(luminumbra_render_static PRIVATE luminumbra_prefab_runtime
+target_link_libraries(luminumbra_render_static PRIVATE luminumbra_prefab_runtime kit_texture
     glad glfw spdlog glm ${CMAKE_DL_LIBS})
 set_target_properties(luminumbra_render_static PROPERTIES WINDOWS_EXPORT_ALL_SYMBOLS ON
     EXPORT_NAME StaticPreview)
@@ -125,6 +125,11 @@ if(NOT PREVIEW_STATUS STREQUAL "")
 endif()
 get_target_property(PREVIEW_SOURCES luminumbra_render_static SOURCES)
 file(GLOB_RECURSE PREVIEW_IDENTITY_INPUTS CONFIGURE_DEPENDS
+    "${STATIC_PREVIEW_ROOT}/src/luminumbra_client/rendering/kit/KitTexture.cpp"
+    "${STATIC_PREVIEW_ROOT}/vendor/basisu/transcoder/*"
+    "${STATIC_PREVIEW_ROOT}/vendor/basisu/encoder/*"
+    "${STATIC_PREVIEW_ROOT}/vendor/basisu/zstd/*"
+    "${STATIC_PREVIEW_ROOT}/vendor/basisu/CMakeLists.txt"
     "${STATIC_PREVIEW_ROOT}/include/luminumbra/rendering/*.h"
     "${STATIC_PREVIEW_ROOT}/src/luminumbra_common/authoring/*.cpp"
     "${STATIC_PREVIEW_ROOT}/src/luminumbra_common/authoring/*.h"

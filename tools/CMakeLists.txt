@@ -67,9 +67,17 @@ target_link_libraries(luminumbra_matlib PRIVATE nlohmann_json::nlohmann_json)
 luminumbra_configure_first_party_target(luminumbra_matlib)
 luminumbra_pin_fp_determinism(luminumbra_matlib)
 
-add_library(kit_finish STATIC kit/KitFinish.cpp kit/KitLibrary.cpp)
+add_library(kit_texture STATIC
+    ../src/luminumbra_client/rendering/kit/KitTexture.cpp
+    ../src/luminumbra_common/authoring/PrefabDigest.cpp)
+target_include_directories(kit_texture PUBLIC ../include ../src/luminumbra_client PRIVATE ../src)
+target_link_libraries(kit_texture PRIVATE basisu_encoder nlohmann_json::nlohmann_json)
+luminumbra_configure_first_party_target(kit_texture)
+luminumbra_pin_fp_determinism(kit_texture)
+
+add_library(kit_finish STATIC kit/KitFinish.cpp kit/KitLibrary.cpp kit/KitTextures.cpp)
 target_include_directories(kit_finish PRIVATE "${CMAKE_SOURCE_DIR}/src" "${CMAKE_SOURCE_DIR}/include")
-target_link_libraries(kit_finish PRIVATE kit_mesh_codec)
+target_link_libraries(kit_finish PUBLIC kit_texture PRIVATE kit_mesh_codec basisu_encoder)
 target_include_directories(kit_finish PRIVATE "${CMAKE_BINARY_DIR}/generated/kit")
 target_include_directories(kit_finish SYSTEM PRIVATE "${CMAKE_SOURCE_DIR}/vendor/cgltf")
 target_link_libraries(kit_finish PRIVATE stb_headers nlohmann_json::nlohmann_json)
@@ -97,7 +105,6 @@ add_executable(asset_processor
     "${CMAKE_SOURCE_DIR}/src/luminumbra_common/animation/BodyRootPath.cpp"
     "${CMAKE_SOURCE_DIR}/src/luminumbra_common/animation/MorphMesh.cpp"
     "${CMAKE_SOURCE_DIR}/src/luminumbra_common/animation/RigCompanion.cpp"
-    "${CMAKE_SOURCE_DIR}/src/luminumbra_common/authoring/PrefabDigest.cpp"
     "${CMAKE_SOURCE_DIR}/src/luminumbra_common/core/FilesystemPath.cpp"
 )
 

@@ -91,6 +91,8 @@ class Validator:
                     sys.path.insert(0, here)
             import kit_finish
             self.finish = kit_finish
+        self.processor = None
+        self.basis_images = {}
         self.source = source
         self.document = document
         self.binary = binary
@@ -269,26 +271,34 @@ class Validator:
         names: set[str] = set()
         allowed = self.finish.extensions(self.document) if self.finish else ()
         materials = self.document.get("materials", [])
+        textures = self.document.get("textures", [])
+        basis = ("KHR_texture_basisu",) if self.finish else ()
         for field in ("extensionsUsed", "extensionsRequired"):
             value = self.document.get(field, [])
             if isinstance(value, list):
-                names.update(item for item in value if isinstance(item, str) and item not in allowed)
+                names.update(item for item in value if isinstance(item, str) and item not in allowed and item not in basis)
 
-        def visit(value: Any, *, material: bool = False) -> None:
+        def visit(value: Any, *, material: bool = False, texture: bool = False) -> None:
             if isinstance(value, dict):
                 extensions = value.get("extensions")
                 if isinstance(extensions, dict):
                     names.update(name for name, payload in extensions.items()
-                                 if not material or name not in allowed or not isinstance(payload, dict))
+                                 if not ((material and name in allowed) or (texture and name in basis))
+                                 or not isinstance(payload, dict))
                 elif "extensions" in value:
                     self.add("extension.unsupported", "extensions must be an object")
                 for child in value.values():
                     visit(child)
             elif isinstance(value, list):
                 for child in value:
-                    visit(child, material=value is materials)
+                    visit(child, material=value is materials, texture=value is textures)
 
         visit(self.document)
+        if self.finish and isinstance(textures, list) and any(
+                isinstance(tex, dict) and isinstance(tex.get("extensions"), dict)
+                and "KHR_texture_basisu" in tex["extensions"] for tex in textures):
+            import kit_basis
+            kit_basis.prepare(self)
         for name in sorted(names):
             self.add(
                 "extension.unsupported",
@@ -1317,8 +1327,9 @@ def report_for_path(path: Path, profile: str = "ordinary", matlib=None, *,
             "validation_profile": profile,
             "findings": [finding],
         }, 1
-    return report_for_validator(Validator(path, document, binary, profile, matlib))
-
+    validator = Validator(path, document, binary, profile, matlib)
+    validator.processor = processor
+    return report_for_validator(validator)
 
 def report_for_validator(validator: Validator) -> tuple[dict[str, Any], int]:
     """Run the CLI profile on already decoded bytes, preserving the accessor cache."""

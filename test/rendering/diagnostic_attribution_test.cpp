@@ -3076,7 +3076,7 @@ TEST(DiagnosticAttribution, AuthoredSurfacesAttributeImmutableMeshesAtTheOrigina
     EXPECT_EQ(Count(adapter, "glDrawElements,"), 1u);
     const auto fragment = Read("res/shaders/static_asset.frag");
     // Re-pinned for the specular AA roughness widening of mapped normals.
-    EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(fragment)), 0xe503ebc9b5f580adull);
+    EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(fragment)), 0x044bf6acd7907c14ull);
     Contains(fragment,
              "#ifdef LUMIN_DIAG_IDS\nlayout (location = 6) out uvec4 gDiagnosticIds;\n"
              "uniform uvec4 u_diagnosticIds;\n#endif");

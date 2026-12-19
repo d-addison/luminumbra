@@ -119,6 +119,10 @@ void main() {
     float texelLength = 1.0;
     if (u_hasNormal != 0) {
         vec3 tangentNormal = (sharedTile ? libraryMap(1) : texture(u_normalMap, sampleUv(2)).xyz) * 2.0 - 1.0;
+        // BC5 kit normals store XY only, so their rebuilt Z is unit length and
+        // only the screen-space term of specular AA widens them.
+        if (!sharedTile && u_hasNormal == 2)
+            tangentNormal.z = sqrt(max(0.0, 1.0 - dot(tangentNormal.xy, tangentNormal.xy)));
         // Mip-filtered normals shorten where texels disagree (Toksvig).
         texelLength = length(tangentNormal);
         tangentNormal.xy *= u_normalScale;
