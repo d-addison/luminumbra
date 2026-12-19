@@ -1481,5 +1481,25 @@ class ShaderScenesTests(unittest.TestCase):
                         self.assertNotIn(forbidden, properties)
 
 
+
+class IncludePinTests(unittest.TestCase):
+    def test_shader_include_must_be_pinned_with_its_includer(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            shaders = root / 'res' / 'shaders'
+            shaders.mkdir(parents=True)
+            (shaders / 'scene.frag').write_text('#version 450 core\n#include "helper.glsl"\n',
+                                                encoding='utf-8')
+            (shaders / 'helper.glsl').write_text('float helper() { return 1.0; }\n',
+                                                 encoding='utf-8')
+            self.assertEqual(scene.unpinned_includes(root, {'res/shaders/scene.frag'}),
+                             ['res/shaders/scene.frag -> res/shaders/helper.glsl'])
+            self.assertEqual(scene.unpinned_includes(
+                root, {'res/shaders/scene.frag', 'res/shaders/helper.glsl'}), [])
+
+    def test_registered_inputs_pin_every_include(self):
+        manifest = json.loads(MANIFEST.read_text(encoding='utf-8'))
+        self.assertEqual(scene.unpinned_includes(ROOT, manifest['inputs']), [])
+
 if __name__ == '__main__':
     unittest.main()
