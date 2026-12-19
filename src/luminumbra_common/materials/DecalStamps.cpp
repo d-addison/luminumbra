@@ -1,6 +1,7 @@
 #include "DecalStamps.h"
 
 #include "../authoring/PrefabDigest.h"
+#include "../core/JsonCompare.h"
 #include "../persistence/SavedInputLimits.h"
 
 #include <algorithm>
@@ -291,7 +292,7 @@ DecalManifest DecalManifest::Parse(std::string_view bytes) {
         Refuse("/", error.what());
     }
     Object(document, "", {"schema", "summary", "classes", "atlas", "stamps", "rules"});
-    Require(document.at("schema").is_string() && document.at("schema") == kDecalStampsSchema,
+    Require(::Luminumbra::Core::JsonEquals(document.at("schema"), kDecalStampsSchema),
             "/schema",
             "unsupported schema");
     Require(document.at("summary").is_string() &&
