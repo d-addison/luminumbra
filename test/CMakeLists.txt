@@ -770,6 +770,14 @@ target_include_directories(physical_material_test PRIVATE ../src)
 target_link_libraries(physical_material_test PRIVATE gtest_main luminumbra_common)
 luminumbra_configure_first_party_target(physical_material_test)
 add_test(NAME PhysicalMaterial COMMAND physical_material_test)
+
+# Deferred decals: manifest schema, deterministic stamp placement, per-frame cap, atlas bake.
+add_executable(decal_stamps_test materials/decal_stamps_test.cpp)
+target_compile_definitions(decal_stamps_test PRIVATE LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
+target_include_directories(decal_stamps_test PRIVATE ../src)
+target_link_libraries(decal_stamps_test PRIVATE gtest_main luminumbra_common)
+luminumbra_configure_first_party_target(decal_stamps_test)
+add_test(NAME DecalStamps COMMAND decal_stamps_test)
 add_test(NAME BlenderExportParityPython COMMAND "${Python3_EXECUTABLE}" -B
     ${CMAKE_SOURCE_DIR}/tools/blender/test_check_export_parity.py)
 add_test(NAME WorldContentKitPartAdmission COMMAND "${Python3_EXECUTABLE}" -B
