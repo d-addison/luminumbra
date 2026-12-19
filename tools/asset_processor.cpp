@@ -11,6 +11,7 @@
 #include <fstream>
 #include <iostream>
 #include <iterator>
+#include <nlohmann/json.hpp>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -41,6 +42,7 @@
 #define STB_IMAGE_RESIZE_IMPLEMENTATION
 #include "stb_image_resize2.h"
 
+#include "KitGlassImport.h"
 #include "kit/KitFinish.h"
 #include "kit/KitLibrary.h"
 #include "kit/KitLod.h"
@@ -50,16 +52,10 @@
 #include "luminumbra_common/animation/BodyRootPath.h"
 #include "luminumbra_common/animation/RigCompanion.h"
 #include "luminumbra_common/animation/SkinnedMeshFormat.h"
+#include "luminumbra_common/authoring/StaticMeshFormat.h"
 #include "luminumbra_common/authoring/WearBake.h"
 
 using Vertex = Luminumbra::Kit::LodVertex;
-
-struct LMeshHeader {
-    uint32_t magic;
-    uint32_t vertexCount;
-    uint32_t indexCount;
-    float boundingSphere[4];
-};
 
 namespace {
 
@@ -69,6 +65,11 @@ using luminumbra::animation::kMaxJointsPerSkeleton;
 using luminumbra::animation::Lms2Header;
 using luminumbra::animation::Lms2Joint;
 using luminumbra::animation::SkinnedVertexData;
+using Luminumbra::Authoring::LMeshAlphaMode;
+using Luminumbra::Authoring::LMeshGlass;
+using Luminumbra::Authoring::LMeshHeader;
+using Luminumbra::Authoring::LMeshMaterial;
+namespace GlassImport = Luminumbra::KitGlassImport;
 
 // Use a common denominator for all four remainders. Subtracting independently
 // rounded fractions would break ties (for example, weights 1, 1, 3, 4).
@@ -326,11 +327,70 @@ bool ValidateStaticLocal(const ImportMatrix& local, size_t index) {
     return true;
 }
 
+// Ordinary geometry still uses LMSH. For a kit part keep the authored factors
+// separate so a scalar above one never gets clamped into core glTF RGB.
+bool StaticMaterialFor(const cgltf_material* source, LMeshMaterial& result, bool kit) {
+    if (!source)
+        return true;
+    if (source->has_emissive_strength && !kit)
+        return ImportError("material.extension", "Use luminumbra_emission for kit intensity.");
+    if (source->alpha_mode == cgltf_alpha_mode_blend)
+        result.alpha_mode = LMeshAlphaMode::Blend;
+    else if (source->alpha_mode == cgltf_alpha_mode_mask)
+        result.alpha_mode = LMeshAlphaMode::Mask;
+
+    std::copy_n(source->emissive_factor, 3, result.emissive.begin());
+    const bool emits =
+        result.emissive != std::array<float, 3>{} || source->emissive_texture.texture;
+    result.emission_intensity = emits ? 1.f : 0.f;
+    if (source->has_emissive_strength) {
+        const float intensity = source->emissive_strength.emissive_strength;
+        if (!(intensity >= 0.f && intensity <= 8.f) || (intensity > 0.f && !emits))
+            return ImportError("material.emissive_strength",
+                               "Expected emissiveStrength in [0,8] and an emission source.");
+        result.emission_intensity = intensity;
+        if (intensity > 0.f && result.emissive == std::array<float, 3>{})
+            result.emissive.fill(1.f);
+    }
+    if (source->extras.data) {
+        const char* p = source->extras.data;
+        while (*p && std::isspace(static_cast<unsigned char>(*p)))
+            ++p;
+        if (*p == '{') {
+            const auto extras = nlohmann::json::parse(p, nullptr, false);
+            if (extras.is_discarded() || !extras.is_object())
+                return ImportError("material.extras", "Invalid material extras.");
+            if (extras.contains("luminumbra_emission")) {
+                const auto& emission = extras.at("luminumbra_emission");
+                if (!emission.is_object() || emission.size() != 1 ||
+                    !emission.contains("intensity") || !emission.at("intensity").is_number())
+                    return ImportError("material.emission", "Expected a single numeric intensity.");
+                const double intensity = emission.at("intensity").get<double>();
+                if (!(intensity >= 0 && intensity <= 8) || (intensity > 0 && !emits))
+                    return ImportError("material.emission",
+                                       "Expected intensity in [0,8] and an emission source.");
+                result.emission_intensity = static_cast<float>(intensity);
+                if (intensity > 0 && result.emissive == std::array<float, 3>{})
+                    result.emissive.fill(1.f); // Texture-only kit emission.
+            }
+        }
+    }
+    if (emits || result.alpha_mode != LMeshAlphaMode::Opaque) {
+        result.alpha_cutoff = source->alpha_cutoff;
+        if (source->has_pbr_metallic_roughness)
+            std::copy_n(
+                source->pbr_metallic_roughness.base_color_factor, 4, result.base_color.begin());
+    }
+    return result.valid() ||
+           ImportError("material.factor", "Expected finite material factors in [0,1].");
+}
+
 bool AppendStaticPrimitive(const cgltf_primitive& primitive,
                            const StaticInstance& instance,
                            size_t primitiveIndex,
                            std::vector<Vertex>& vertices,
-                           std::vector<uint32_t>& indices) {
+                           std::vector<uint32_t>& indices,
+                           int glassUv = -1) {
     const std::string owner = instance.nodeIndex == SIZE_MAX
                                   ? "mesh library"
                                   : "node " + std::to_string(instance.nodeIndex);
@@ -352,6 +412,8 @@ bool AppendStaticPrimitive(const cgltf_primitive& primitive,
         wantedUv = color->has_transform && color->transform.has_texcoord ? color->transform.texcoord
                                                                          : color->texcoord;
     }
+    if (glassUv >= 0)
+        wantedUv = glassUv;
     const cgltf_accessor *position = nullptr, *normal = nullptr, *uv = nullptr;
     for (size_t i = 0; i < primitive.attributes_count; ++i) {
         const auto& attr = primitive.attributes[i];
@@ -1800,11 +1862,104 @@ static bool ParseTextureMode(const std::string& value) {
     return false;
 }
 
+static bool WriteStaticMeshFile(const std::string& output_path,
+                                std::span<const Vertex> optimized_vertices,
+                                std::span<const uint32_t> optimized_indices,
+                                const LMeshMaterial& material,
+                                const LMeshGlass& glass) {
+    const size_t unique_vertex_count = optimized_vertices.size();
+    float min_ext[3] = {FLT_MAX, FLT_MAX, FLT_MAX};
+    float max_ext[3] = {-FLT_MAX, -FLT_MAX, -FLT_MAX};
+
+    for (const auto& v : optimized_vertices) {
+        min_ext[0] = std::min(min_ext[0], v.pos[0]);
+        min_ext[1] = std::min(min_ext[1], v.pos[1]);
+        min_ext[2] = std::min(min_ext[2], v.pos[2]);
+        max_ext[0] = std::max(max_ext[0], v.pos[0]);
+        max_ext[1] = std::max(max_ext[1], v.pos[1]);
+        max_ext[2] = std::max(max_ext[2], v.pos[2]);
+    }
+
+    float sphere[4];
+    sphere[0] = (min_ext[0] + max_ext[0]) / 2.0f;
+    sphere[1] = (min_ext[1] + max_ext[1]) / 2.0f;
+    sphere[2] = (min_ext[2] + max_ext[2]) / 2.0f;
+
+    float dx = max_ext[0] - sphere[0];
+    float dy = max_ext[1] - sphere[1];
+    float dz = max_ext[2] - sphere[2];
+    sphere[3] = sqrtf(dx * dx + dy * dy + dz * dz);
+
+    if (!std::all_of(
+            std::begin(sphere), std::end(sphere), [](float v) { return std::isfinite(v); })) {
+        return ImportError("mesh.bounds",
+                           "Compiled bounding sphere exceeds the finite mesh format.");
+    }
+
+    const bool has_material = material != LMeshMaterial{} || glass.transmission > 0;
+    if (g_bake_wear && has_material) {
+        return ImportError(
+            "mesh.wear",
+            "Cannot combine --bake-wear (LMS3) with kit material or glass trailer (LMS4).");
+    }
+
+    std::vector<luminumbra::authoring::WearTexel> wear;
+    if (g_bake_wear) {
+        std::vector<std::array<float, 3>> wearPositions(unique_vertex_count);
+        std::vector<std::array<float, 3>> wearNormals(unique_vertex_count);
+        for (size_t i = 0; i < unique_vertex_count; ++i) {
+            for (size_t k = 0; k < 3; ++k) {
+                wearPositions[i][k] = optimized_vertices[i].pos[k];
+                wearNormals[i][k] = optimized_vertices[i].norm[k];
+            }
+        }
+        try {
+            wear = luminumbra::authoring::BakeWear(wearPositions, wearNormals, optimized_indices);
+        } catch (const std::exception& error) {
+            return ImportError("mesh.wear", error.what());
+        }
+    }
+
+    std::ofstream outFile(output_path, std::ios::binary);
+    if (!outFile) {
+        std::cerr << "Error: Could not open output file " << output_path << std::endl;
+        return false;
+    }
+
+    LMeshHeader header;
+    header.magic = g_bake_wear    ? luminumbra::authoring::kWearMeshMagic
+                   : has_material ? Luminumbra::Authoring::kLMeshMagic
+                                  : Luminumbra::Authoring::kLMeshLegacyMagic;
+    header.vertexCount = (uint32_t)unique_vertex_count;
+    header.indexCount = (uint32_t)optimized_indices.size();
+    memcpy(header.boundingSphere, sphere, sizeof(sphere));
+
+    outFile.write(reinterpret_cast<const char*>(&header), sizeof(LMeshHeader));
+    outFile.write(reinterpret_cast<const char*>(optimized_vertices.data()),
+                  static_cast<std::streamsize>(unique_vertex_count * sizeof(Vertex)));
+    outFile.write(reinterpret_cast<const char*>(optimized_indices.data()),
+                  static_cast<std::streamsize>(optimized_indices.size() * sizeof(uint32_t)));
+    if (g_bake_wear) {
+        outFile.write(reinterpret_cast<const char*>(wear.data()),
+                      static_cast<std::streamsize>(wear.size() * sizeof(wear[0])));
+    } else if (has_material) {
+        outFile.write(reinterpret_cast<const char*>(&material), sizeof(material));
+        if (glass.transmission > 0)
+            outFile.write(reinterpret_cast<const char*>(&glass), sizeof(glass));
+    }
+    outFile.close();
+    if (!outFile)
+        return ImportError("mesh.output", "Failed to write static mesh.");
+
+    return static_cast<bool>(outFile);
+}
+
 static bool ProcessMesh(const std::string& input_path,
                         const std::string& output_path,
                         bool kit,
                         Luminumbra::Kit::LodBuild* lods = nullptr,
-                        const Luminumbra::Kit::LibraryOptions& library = {}) {
+                        const Luminumbra::Kit::LibraryOptions& library = {},
+                        bool emit_lods = false) {
     cgltf_options options = {};
     cgltf_data* data = nullptr;
     const auto parsed = lods && !lods->source.empty()
@@ -1869,7 +2024,9 @@ static bool ProcessMesh(const std::string& input_path,
     }
     if (!kit) {
         for (size_t i = 0; i < data->extensions_required_count; ++i) {
-            if (std::strcmp(data->extensions_required[i], "KHR_texture_transform") != 0) {
+            const std::string_view name(data->extensions_required[i]);
+            if (name != "KHR_texture_transform" && name != GlassImport::kTransmission &&
+                name != GlassImport::kIor && name != GlassImport::kVolume) {
                 ImportError("extension.unsupported", data->extensions_required[i]);
                 cgltf_free(data);
                 return false;
@@ -1878,7 +2035,7 @@ static bool ProcessMesh(const std::string& input_path,
     }
 
     // Skinned assets take the LMS2 path; unskinned input continues through the
-    // LMSH writer below. Identity geometry retains its existing byte layout;
+    // static writer below. Identity geometry retains its existing byte layout;
     // scene instances and transforms are now baked into the static geometry.
     if (data->skins_count > 0) {
         std::vector<const cgltf_node*> selected;
@@ -1901,6 +2058,12 @@ static bool ProcessMesh(const std::string& input_path,
         }
     }
 
+    std::vector<GlassImport::Material> optics(data->materials_count);
+    if (!GlassImport::Read({data->json, data->json_size}, data->textures_count, optics, kit)) {
+        cgltf_free(data);
+        return ImportError("material.glass_volume",
+                           "Invalid static glass extensions, maps or factors.");
+    }
     std::vector<StaticInstance> instances;
     if (!CollectStaticInstances(data, instances)) {
         cgltf_free(data);
@@ -1909,6 +2072,10 @@ static bool ProcessMesh(const std::string& input_path,
     std::vector<Vertex> master_raw_vertices;
     std::vector<uint32_t> master_indices;
     std::vector<Luminumbra::Kit::LodPrimitive> primitives;
+    LMeshMaterial material;
+    LMeshGlass glass;
+    bool selected_material = false;
+    const bool embed_material = !kit && !emit_lods && bindings.references.empty();
     // --primitive keeps identifying a source mesh primitive, independently of
     // node traversal order. Every selected instance of that primitive is baked.
     std::vector<size_t> primitiveOffsets(data->meshes_count, 0);
@@ -1925,11 +2092,33 @@ static bool ProcessMesh(const std::string& input_path,
                 bindings.ranges.push_back({cgltf_material_index(data, primitive.material),
                                            primitive.indices ? primitive.indices->count : 0});
             }
+            LMeshMaterial part;
+            const auto* source = instance.mesh->primitives[i].material;
+            const auto properties =
+                source ? optics[cgltf_material_index(data, source)] : GlassImport::Material{};
+            if (!StaticMaterialFor(source, part, kit)) {
+                cgltf_free(data);
+                return false;
+            }
+            if (properties.optics.transmission > 0 && part.base_color[3] <= 0) {
+                cgltf_free(data);
+                return ImportError("material.glass_volume", "Expected positive glass coverage.");
+            }
+            if (embed_material && selected_material &&
+                (part != material || properties.optics != glass)) {
+                cgltf_free(data);
+                return ImportError("material.mixed",
+                                   "Use --primitive to compile distinct kit materials separately.");
+            }
+            material = part;
+            glass = properties.optics;
+            selected_material = true;
             if (!AppendStaticPrimitive(instance.mesh->primitives[i],
                                        instance,
                                        primitiveIndex,
                                        master_raw_vertices,
-                                       master_indices)) {
+                                       master_indices,
+                                       properties.uv)) {
                 cgltf_free(data);
                 return false;
             }
@@ -2040,7 +2229,10 @@ static bool ProcessMesh(const std::string& input_path,
                   << g_max_tris << ", rel error " << result_error << ")" << std::endl;
     }
 
-    if (!Luminumbra::Kit::WriteStaticMesh(output_path, optimized_vertices, optimized_indices))
+    const LMeshMaterial write_material = embed_material ? material : LMeshMaterial{};
+    const LMeshGlass write_glass = embed_material ? glass : LMeshGlass{};
+    if (!WriteStaticMeshFile(
+            output_path, optimized_vertices, optimized_indices, write_material, write_glass))
         return false;
     // Material bindings describe the main mesh only; LOD levels reuse its pin.
     if (!bindings.Write(output_path, library.pin, optimized_indices.size()))
@@ -2057,79 +2249,7 @@ static bool ProcessMesh(const std::string& input_path,
 bool Luminumbra::Kit::WriteStaticMesh(const std::string& output_path,
                                       std::span<const LodVertex> optimized_vertices,
                                       std::span<const uint32_t> optimized_indices) {
-    const size_t unique_vertex_count = optimized_vertices.size();
-    float min_ext[3] = {FLT_MAX, FLT_MAX, FLT_MAX};
-    float max_ext[3] = {-FLT_MAX, -FLT_MAX, -FLT_MAX};
-
-    for (const auto& v : optimized_vertices) {
-        min_ext[0] = std::min(min_ext[0], v.pos[0]);
-        min_ext[1] = std::min(min_ext[1], v.pos[1]);
-        min_ext[2] = std::min(min_ext[2], v.pos[2]);
-        max_ext[0] = std::max(max_ext[0], v.pos[0]);
-        max_ext[1] = std::max(max_ext[1], v.pos[1]);
-        max_ext[2] = std::max(max_ext[2], v.pos[2]);
-    }
-
-    float sphere[4];
-    sphere[0] = (min_ext[0] + max_ext[0]) / 2.0f;
-    sphere[1] = (min_ext[1] + max_ext[1]) / 2.0f;
-    sphere[2] = (min_ext[2] + max_ext[2]) / 2.0f;
-
-    float dx = max_ext[0] - sphere[0];
-    float dy = max_ext[1] - sphere[1];
-    float dz = max_ext[2] - sphere[2];
-    sphere[3] = sqrtf(dx * dx + dy * dy + dz * dz);
-
-    if (!std::all_of(
-            std::begin(sphere), std::end(sphere), [](float v) { return std::isfinite(v); })) {
-        return ImportError("mesh.bounds",
-                           "Compiled bounding sphere exceeds the finite mesh format.");
-    }
-
-    std::vector<luminumbra::authoring::WearTexel> wear;
-    if (g_bake_wear) {
-        std::vector<std::array<float, 3>> wearPositions(unique_vertex_count);
-        std::vector<std::array<float, 3>> wearNormals(unique_vertex_count);
-        for (size_t i = 0; i < unique_vertex_count; ++i) {
-            for (size_t k = 0; k < 3; ++k) {
-                wearPositions[i][k] = optimized_vertices[i].pos[k];
-                wearNormals[i][k] = optimized_vertices[i].norm[k];
-            }
-        }
-        try {
-            wear = luminumbra::authoring::BakeWear(wearPositions, wearNormals, optimized_indices);
-        } catch (const std::exception& error) {
-            return ImportError("mesh.wear", error.what());
-        }
-    }
-
-    std::ofstream outFile(output_path, std::ios::binary);
-    if (!outFile) {
-        std::cerr << "Error: Could not open output file " << output_path << std::endl;
-        return false;
-    }
-
-    LMeshHeader header;
-    header.magic = g_bake_wear ? luminumbra::authoring::kWearMeshMagic
-                               : *reinterpret_cast<const uint32_t*>("LMSH");
-    header.vertexCount = (uint32_t)unique_vertex_count;
-    header.indexCount = (uint32_t)optimized_indices.size();
-    memcpy(header.boundingSphere, sphere, sizeof(sphere));
-
-    outFile.write(reinterpret_cast<const char*>(&header), sizeof(LMeshHeader));
-    outFile.write(reinterpret_cast<const char*>(optimized_vertices.data()),
-                  static_cast<std::streamsize>(unique_vertex_count * sizeof(Vertex)));
-    outFile.write(reinterpret_cast<const char*>(optimized_indices.data()),
-                  static_cast<std::streamsize>(optimized_indices.size() * sizeof(uint32_t)));
-    if (g_bake_wear) {
-        outFile.write(reinterpret_cast<const char*>(wear.data()),
-                      static_cast<std::streamsize>(wear.size() * sizeof(wear[0])));
-    }
-    outFile.close();
-    if (!outFile)
-        return ImportError("mesh.output", "Failed to write static mesh.");
-
-    return static_cast<bool>(outFile);
+    return WriteStaticMeshFile(output_path, optimized_vertices, optimized_indices, {}, {});
 }
 
 bool process_gltf_checked(const std::string& input_path, const std::string& output_path) {
@@ -2360,7 +2480,7 @@ int main(int argc, char* argv[]) {
         std::cerr << "Error: --matlib requires --kit" << std::endl;
         return 1;
     }
-    if (!ProcessMesh(argv[1], output_path, kit, nullptr, library))
+    if (!ProcessMesh(argv[1], output_path, kit, nullptr, library, emit_lods))
         return 1;
 
     if (emit_lods) {
@@ -2383,7 +2503,7 @@ int main(int argc, char* argv[]) {
             const std::string lod_path = stem + ".lod" + std::to_string(lod) + kExt;
             std::cout << "Emitting LOD" << lod << " (target " << g_max_tris << " tris) -> '"
                       << lod_path << "'" << std::endl;
-            if (!ProcessMesh(argv[1], lod_path, kit, nullptr, library))
+            if (!ProcessMesh(argv[1], lod_path, kit, nullptr, library, emit_lods))
                 return 1;
         }
     }

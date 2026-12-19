@@ -873,6 +873,7 @@ void GBufferPass::destroy_skinned_mesh() {
 void GBufferPass::reset_shaders() {
     m_bodyCaster = nullptr;
     m_bodyShader.reset();
+    m_static_glass = {};
     m_authored_pass.reset();
     // Detach the generation observers before destroying their Shader owners.
     m_geometry_far_uniforms.Cache(nullptr);
@@ -935,6 +936,8 @@ GBufferDrawStats GBufferPass::execute(const RenderContext& ctx,
             }
         };
     ReplayRollback rollback(std::move(restore));
+    // Only publish glass for a successfully prepared, visible authored layer.
+    m_static_glass = {};
     GBufferDrawStats stats;
     // Direct pass hosts need not populate ctx.registry. Never let a missing
     // or retired offscreen target fall through to a window draw.
@@ -1026,6 +1029,7 @@ GBufferDrawStats GBufferPass::execute(const RenderContext& ctx,
             authored_caller.specular_aa = m_specular_aa;
             const auto authored_stats = m_authored_pass->Render(
                 *input.authored_view, input.authored_draws, m_gbuffer, false, &authored_caller);
+            m_static_glass = authored_stats.glass;
             stats.authored_draws += authored_stats.draws;
             stats.authored_indices += authored_stats.indices;
         }

@@ -17,9 +17,6 @@
 namespace Luminumbra::Rendering {
 namespace {
 
-constexpr uint32_t kLMeshMagic = static_cast<uint32_t>('L') | (static_cast<uint32_t>('M') << 8) |
-                                 (static_cast<uint32_t>('S') << 16) |
-                                 (static_cast<uint32_t>('H') << 24);
 std::atomic<std::uint64_t>& MeshFileReads() {
     static std::atomic<std::uint64_t> count{0};
     return count;
@@ -116,13 +113,6 @@ Filesystem::ContentInput OpenMeshFile(const std::string& path,
 
 } // namespace
 
-struct LMeshHeader {
-    uint32_t magic;
-    uint32_t vertexCount;
-    uint32_t indexCount;
-    float boundingSphere[4];
-};
-
 std::uint64_t MeshLoader::file_read_count() {
     return MeshFileReads().load(std::memory_order_relaxed);
 }
@@ -145,13 +135,14 @@ std::unique_ptr<MeshPayload> MeshLoader::Read(const std::string& path, bool opti
         return nullptr;
     }
 
+    using Authoring::LMeshHeader;
     LMeshHeader header;
     inFile.read(reinterpret_cast<char*>(&header), sizeof(LMeshHeader));
     if (!inFile) {
         LUMINUMBRA_CORE_ERROR("Failed to read mesh header: {}", resolvedPath.string());
         return nullptr;
     }
-    if (header.magic != kLMeshMagic) {
+    if (header.magic != Authoring::kLMeshLegacyMagic && header.magic != Authoring::kLMeshMagic) {
         LUMINUMBRA_CORE_ERROR("Invalid mesh file format for: {}", resolvedPath.string());
         return nullptr;
     }
@@ -163,7 +154,8 @@ std::unique_ptr<MeshPayload> MeshLoader::Read(const std::string& path, bool opti
     const auto vertexBytes = static_cast<std::uintmax_t>(header.vertexCount) * sizeof(Vertex);
     const auto indexBytes = static_cast<std::uintmax_t>(header.indexCount) * sizeof(uint32_t);
     const auto expectedSize =
-        static_cast<std::uintmax_t>(sizeof(LMeshHeader)) + vertexBytes + indexBytes;
+        static_cast<std::uintmax_t>(sizeof(LMeshHeader)) + vertexBytes + indexBytes +
+        (header.magic == Authoring::kLMeshMagic ? sizeof(Authoring::LMeshMaterial) : 0);
 
     // Measure and consume the same stream; never stat/reopen the pathname.
     const auto payloadStart = inFile.tellg();
@@ -173,7 +165,11 @@ std::unique_ptr<MeshPayload> MeshLoader::Read(const std::string& path, bool opti
     std::size_t uploadBytes = 0;
     const auto maximumRead =
         static_cast<std::uintmax_t>(std::numeric_limits<std::streamsize>::max());
-    if (!inFile || actualSize < 0 || static_cast<std::uintmax_t>(actualSize) != expectedSize ||
+    const bool has_glass =
+        header.magic == Authoring::kLMeshMagic &&
+        static_cast<std::uintmax_t>(actualSize) == expectedSize + sizeof(Authoring::LMeshGlass);
+    if (!inFile || actualSize < 0 ||
+        (!has_glass && static_cast<std::uintmax_t>(actualSize) != expectedSize) ||
         vertexBytes > maximumRead || indexBytes > maximumRead ||
         !mesh_upload_bytes(header.vertexCount, sizeof(Vertex), header.indexCount, uploadBytes)) {
         LUMINUMBRA_CORE_ERROR("Mesh file size mismatch for: {}", resolvedPath.string());
@@ -195,6 +191,11 @@ std::unique_ptr<MeshPayload> MeshLoader::Read(const std::string& path, bool opti
     }
 
     auto payload = std::make_unique<MeshPayload>();
+    if (!Authoring::ReadLMeshMaterial(inFile, header.magic, payload->material) ||
+        (has_glass && !Authoring::ReadLMeshGlass(inFile, payload->material, payload->glass))) {
+        LUMINUMBRA_CORE_ERROR("Invalid compiled mesh material: {}", resolvedPath.string());
+        return nullptr;
+    }
     payload->vertices = std::move(vertices);
     payload->indices = std::move(indices);
     payload->boundingSphere = {header.boundingSphere[0],
@@ -314,6 +315,8 @@ std::unique_ptr<Mesh> MeshLoader::Adopt(const MeshPayload& payload) {
     auto mesh = std::make_unique<Mesh>(std::move(geometry));
     mesh->indexCount = static_cast<uint32_t>(payload.indices.size());
     mesh->jointCount = payload.jointCount;
+    mesh->material = payload.material;
+    mesh->glass = payload.glass;
     mesh->boundingSphere = payload.boundingSphere;
     if (skinned) {
         LUMINUMBRA_CORE_INFO("Loaded skinned mesh '{}' ({} verts, {} indices, {} joints)",

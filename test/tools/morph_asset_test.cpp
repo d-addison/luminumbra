@@ -1,4 +1,5 @@
 #include "luminumbra_common/animation/MorphMesh.h"
+#include "luminumbra_common/authoring/StaticMeshFormat.h"
 
 #include "../support/UniqueTempPath.h"
 
@@ -143,6 +144,160 @@ protected:
         EXPECT_EQ(Read(directory / "mesh.lmorph"), sentinel);
     }
 };
+
+TEST_F(MorphAssetTest, StaticKitMaterialPreservesBlendAndEmission) {
+    Fixture fixture;
+    auto& mesh = fixture.document["meshes"][0];
+    mesh.erase("weights");
+    fixture.document["nodes"][0].erase("weights");
+    auto& primitive = mesh["primitives"][0];
+    primitive.erase("targets");
+    primitive["material"] = 0;
+    auto& material = fixture.document["materials"][0];
+    material = {{"name", "glass_blue"},
+                {"alphaMode", "BLEND"},
+                {"pbrMetallicRoughness", {{"baseColorFactor", {.25, .5, 1, .375}}}},
+                {"emissiveFactor", {.5, .25, 0}},
+                {"extras", {{"luminumbra_emission", {{"intensity", 3}}}}}};
+    const auto input = directory / "source.glb";
+    const auto output = directory / "mesh.lmesh";
+    fixture.Write(input);
+    ASSERT_TRUE(process_gltf_checked(input.string(), output.string()));
+    const auto bytes = Read(output);
+    using namespace Luminumbra::Authoring;
+    LMeshHeader header{};
+    std::ifstream file(output, std::ios::binary);
+    ASSERT_TRUE(file.read(reinterpret_cast<char*>(&header), sizeof(header)));
+    ASSERT_EQ(header.magic, kLMeshMagic);
+    const auto geometry_bytes =
+        sizeof(header) + 32ull * header.vertexCount + 4ull * header.indexCount;
+    ASSERT_EQ(bytes.size(), geometry_bytes + sizeof(LMeshMaterial));
+    file.seekg(static_cast<std::streamoff>(geometry_bytes));
+    LMeshMaterial decoded;
+    ASSERT_TRUE(ReadLMeshMaterial(file, header.magic, decoded));
+    file.close();
+    EXPECT_EQ(decoded.alpha_mode, LMeshAlphaMode::Blend);
+    EXPECT_EQ(decoded.base_color, (std::array<float, 4>{.25f, .5f, 1, .375f}));
+    EXPECT_EQ(decoded.emissive, (std::array<float, 3>{.5f, .25f, 0}));
+    EXPECT_EQ(decoded.emission_intensity, 3);
+    material["extras"]["luminumbra_emission"]["intensity"] = 9;
+    fixture.Write(input);
+    EXPECT_FALSE(process_gltf_checked(input.string(), output.string()));
+    EXPECT_EQ(Read(output), bytes);
+
+    material.erase("extras");
+    material["alphaMode"] = "MASK";
+    material["alphaCutoff"] = .375;
+    fixture.Write(input);
+    ASSERT_TRUE(process_gltf_checked(input.string(), output.string()));
+    file.open(output, std::ios::binary);
+    ASSERT_TRUE(file.seekg(static_cast<std::streamoff>(geometry_bytes)));
+    ASSERT_TRUE(ReadLMeshMaterial(file, kLMeshMagic, decoded));
+    EXPECT_EQ(decoded.alpha_mode, LMeshAlphaMode::Mask);
+    EXPECT_EQ(decoded.alpha_cutoff, .375f);
+    EXPECT_EQ(decoded.emission_intensity, 1);
+    file.close();
+
+    auto plain = primitive;
+    plain.erase("material");
+    mesh["primitives"].push_back(plain);
+    fixture.Write(input);
+    EXPECT_FALSE(process_gltf_checked(input.string(), output.string()));
+
+    mesh["primitives"] = Json::array({plain});
+    fixture.Write(input);
+    ASSERT_TRUE(process_gltf_checked(input.string(), output.string()));
+    EXPECT_EQ(Read(output).size(), geometry_bytes);
+    file.open(output, std::ios::binary);
+    ASSERT_TRUE(file.read(reinterpret_cast<char*>(&header), sizeof(header)));
+    ASSERT_EQ(header.magic, kLMeshLegacyMagic);
+    ASSERT_TRUE(ReadLMeshMaterial(file, header.magic, decoded));
+    EXPECT_EQ(decoded.alpha_mode, LMeshAlphaMode::Opaque);
+    EXPECT_EQ(decoded.emissive, (std::array<float, 3>{}));
+    EXPECT_EQ(decoded.emission_intensity, 0);
+}
+
+TEST_F(MorphAssetTest, RefractiveKitGlassRequiresValidOpticsAndPreservesLms4) {
+    Fixture fixture;
+    auto& mesh = fixture.document["meshes"][0];
+    mesh.erase("weights");
+    fixture.document["nodes"][0].erase("weights");
+    auto& primitive = mesh["primitives"][0];
+    primitive.erase("targets");
+    primitive["material"] = 0;
+    auto& material = fixture.document["materials"][0];
+    material = {{"name", "glass_lens"},
+                {"alphaMode", "BLEND"},
+                {"pbrMetallicRoughness", {{"metallicFactor", 0}, {"roughnessFactor", .625}}},
+                {"extensions",
+                 {{"KHR_materials_transmission", {{"transmissionFactor", .75}}},
+                  {"KHR_materials_ior", {{"ior", 1.625}}},
+                  {"KHR_materials_volume",
+                   {{"thicknessFactor", .25},
+                    {"attenuationDistance", .5},
+                    {"attenuationColor", {.125, .5, 1}}}}}}};
+    fixture.document["extensionsUsed"] = {
+        "KHR_materials_transmission", "KHR_materials_ior", "KHR_materials_volume"};
+    fixture.document["extensionsRequired"] = {"KHR_materials_volume"};
+    // The standalone writer preserves the map selectors. Image data belongs
+    // to the texture compiler. In particular a thickness-only map selects UV1.
+    fixture.document["images"] = {{{"uri", "width.png"}}};
+    fixture.document["textures"] = {{{"source", 0}}};
+    material["extensions"]["KHR_materials_volume"]["thicknessTexture"] = {{"index", 0},
+                                                                          {"texCoord", 1}};
+    auto& attributes = primitive["attributes"];
+    attributes["TEXCOORD_1"] = attributes.at("TEXCOORD_0");
+    attributes.erase("TEXCOORD_0");
+    const auto input = directory / "source.glb";
+    const auto output = directory / "mesh.lmesh";
+    auto compile = [&] {
+        fixture.Write(input);
+        return process_gltf_checked(input.string(), output.string());
+    };
+    EXPECT_TRUE(compile());
+    fixture.document.erase("extensionsRequired");
+    ASSERT_TRUE(compile());
+    const auto bytes = Read(output);
+    using namespace Luminumbra::Authoring;
+    LMeshHeader header{};
+    std::ifstream file(output, std::ios::binary);
+    ASSERT_TRUE(file.read(reinterpret_cast<char*>(&header), sizeof(header)));
+    ASSERT_EQ(header.magic, kLMeshMagic);
+    const auto start = sizeof(header) + 32ull * header.vertexCount + 4ull * header.indexCount;
+    ASSERT_EQ(bytes.size(), start + sizeof(LMeshMaterial) + sizeof(LMeshGlass));
+    file.seekg(static_cast<std::streamoff>(start));
+    LMeshMaterial decoded;
+    LMeshGlass volume;
+    ASSERT_TRUE(ReadLMeshMaterial(file, header.magic, decoded));
+    ASSERT_TRUE(ReadLMeshGlass(file, decoded, volume));
+    EXPECT_EQ(volume.ior, 1.625f);
+    EXPECT_EQ(volume.transmission, .75f);
+    EXPECT_EQ(volume.thickness, .25f);
+    EXPECT_EQ(volume.roughness, .625f);
+    EXPECT_EQ(volume.attenuation_color, (std::array<float, 3>{.125f, .5f, 1}));
+    EXPECT_EQ(volume.attenuation_distance, .5f);
+    EXPECT_EQ(volume.maps, (std::array<std::uint32_t, 5>{0, 0, 0, 1, 0}));
+    file.close();
+    auto& extensions = material["extensions"];
+    const auto refuse = [&](Json& field, const Json& invalid) {
+        const auto saved = field;
+        field = invalid;
+        EXPECT_FALSE(compile());
+        EXPECT_EQ(Read(output), bytes);
+        field = saved;
+    };
+    refuse(extensions["KHR_materials_ior"]["ior"], 2.501);
+    refuse(extensions["KHR_materials_ior"]["ior"], "1.5");
+    refuse(extensions["KHR_materials_volume"]["thicknessFactor"], -1);
+    refuse(extensions["KHR_materials_volume"]["thicknessFactor"], 2.01);
+    refuse(extensions["KHR_materials_volume"]["thicknessTexture"]["texCoord"], 2);
+    refuse(extensions["KHR_materials_volume"]["attenuationDistance"], 0);
+    refuse(extensions["KHR_materials_volume"]["attenuationColor"], {0, 1, 2});
+    refuse(extensions["KHR_materials_transmission"]["transmissionFactor"], 1.1);
+    extensions["KHR_materials_dispersion"] = {{"dispersion", .1}};
+    EXPECT_FALSE(compile());
+    EXPECT_EQ(Read(output), bytes);
+}
 
 TEST_F(MorphAssetTest, CompilesLoadsAndEvaluatesActualTwoTargetGeometry) {
     Fixture fixture;

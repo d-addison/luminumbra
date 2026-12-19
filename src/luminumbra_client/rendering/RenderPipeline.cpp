@@ -3114,7 +3114,7 @@ void RenderPipeline::render_frame(entt::registry& registry,
         // Until separate planes exist, their presence prevents complete publication.
         if (m_last_render_pass_stats.water_draws || m_last_render_pass_stats.foliage_draws ||
             m_last_render_pass_stats.particle_draws || !m_glass_pane_items.empty() ||
-            m_capture_waterfall_geometry) {
+            m_gbuffer_pass->static_glass() || m_capture_waterfall_geometry) {
             scope->unsupported("forward_contributors");
         }
     }
@@ -3189,11 +3189,13 @@ bool RenderPipeline::render_far_world_off_pair(const Camera& camera) {
         return false;
     // Frozen dispatch cannot initialize glass resources omitted by an earlier frame.
     // Refuse before detaching attribution or mutating the prepared frame and GL state.
-    if (!m_glass_pane_items.empty() &&
+    if (!m_glass_pane_items.empty() && !m_glass_quad_vao) {
+        return false;
+    }
+    if ((!m_glass_pane_items.empty() || m_gbuffer_pass->static_glass()) &&
         (!m_glass_oit_pass->has_targets() || !m_glass_oit_pass->accum_shader() ||
          !m_glass_oit_pass->accum_shader()->IsValid() || !m_glass_oit_pass->resolve_shader() ||
-         !m_glass_oit_pass->resolve_shader()->IsValid() || !m_glass_quad_vao ||
-         !m_screen_quad_vao)) {
+         !m_glass_oit_pass->resolve_shader()->IsValid() || !m_screen_quad_vao)) {
         return false;
     }
     const bool history_matches = m_taau_enabled == m_far_world_pair_taau_enabled &&
@@ -4117,7 +4119,8 @@ Rendering::RenderGraphPlan RenderPipeline::plan_frame_passes() const {
     static const std::vector<std::string> kOrder = kGraph.schedule();
     Rendering::FrameGraphFacts facts;
     facts.water_has_draws = !m_frame_water_input.draw_items.empty();
-    facts.glass_has_work = !m_glass_pane_items.empty() && m_glass_quad_vao != 0;
+    facts.glass_has_work =
+        (!m_glass_pane_items.empty() && m_glass_quad_vao != 0) || m_gbuffer_pass->static_glass();
     // The resolve stage needs the fullscreen quad and a usable shader. A resolve shader that
     // exists but failed to build can never run; a missing one is still created lazily by the
     // accumulation stage, so it does not count as unavailable.
@@ -4299,6 +4302,7 @@ void RenderPipeline::execute_stage_glass_oit_accum(const Camera& camera) {
     GlassOitPassInput input;
     input.glass_items = &m_glass_pane_items;
     input.glass_vao = m_glass_quad_vao;
+    input.meshes = m_gbuffer_pass->static_glass();
     input.root_path = m_root_path;
     // The reveal target reuses the SSAO raw texture when the frame graph shows their lifetimes
     // do not overlap. Offered every frame because a resize recreates the texture.
@@ -4306,6 +4310,10 @@ void RenderPipeline::execute_stage_glass_oit_accum(const Camera& camera) {
     m_glass_oit_pass->set_borrowed_reveal_target(
         reveal_reuses_ssao ? GlResources::texture_name(m_render_registry, "ssao_raw") : 0u);
     m_glass_oit_pass->execute_accum(ctx, input);
+    if (input.meshes && m_glass_oit_pass->accumulated()) {
+        m_last_render_pass_stats.authored_draws += input.meshes.draws;
+        m_last_render_pass_stats.authored_indices_drawn += input.meshes.indices;
+    }
 }
 
 void RenderPipeline::execute_stage_glass_oit_resolve(const Camera& camera) {
@@ -4319,6 +4327,7 @@ void RenderPipeline::execute_stage_glass_oit_resolve(const Camera& camera) {
     GlassOitPassInput input;
     input.glass_items = &m_glass_pane_items;
     input.glass_vao = m_glass_quad_vao;
+    input.meshes = m_gbuffer_pass->static_glass();
     input.root_path = m_root_path;
     m_glass_oit_pass->execute_resolve(ctx, input);
 }

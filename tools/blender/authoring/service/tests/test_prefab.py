@@ -39,6 +39,34 @@ class PrefabContracts(unittest.TestCase):
                 self.assertEqual(selector["texCoord"], 1)
                 self.assertNotIn("extensions", selector)
 
+    def test_refractive_material_pins_linear_maps_even_without_base_texture(self):
+        document, binary = fixture()
+        glass = document["materials"][1]
+        glass.update(name="glass_smoked", alphaMode="BLEND", doubleSided=False)
+        pbr = glass["pbrMetallicRoughness"]
+        pbr["metallicFactor"] = 0
+        del glass["normalTexture"]
+        info = pbr.pop("baseColorTexture")
+        glass["extensions"] = {
+            "KHR_materials_transmission": {"transmissionFactor": .8, "transmissionTexture": info},
+            "KHR_materials_volume": {"thicknessFactor": .25, "thicknessTexture": info,
+                                     "attenuationDistance": .5, "attenuationColor": [.3, .4, .5]}}
+        document["extensionsRequired"] = list(glass["extensions"])
+        document["extensionsUsed"].extend(glass["extensions"])
+        plan = PrefabPlan(encode_glb(document, binary), "fixture.prefab")
+        material = plan.materials["fixture.leaf"]
+        self.assertEqual(material["glass"], {"schema": "luminumbra.glass.v1", "ior": 1.5,
+                                            "transmission": .8, "thickness": .25,
+                                            "attenuation_color": [.3, .4, .5], "attenuation_distance": .5})
+        for name in ("thicknessTexture", "transmissionTexture"):
+            texture = material["textures"][name]
+            self.assertEqual(texture["encoding"], "linear")
+            self.assertEqual(texture["coordinates"]["set"], 1)
+            self.assertEqual(plan.tasks[texture["file"]]["arguments"], ["--linear"])
+        glass["extensions"]["KHR_materials_volume"]["attenuationDistance"] = 0
+        with self.assertRaises(Refusal):
+            PrefabPlan(encode_glb(document, binary), "fixture.prefab")
+
     def test_refuses_ambiguous_or_unfaithful_authored_content(self):
         def bad_uv(d):
             d["materials"][1]["normalTexture"]["extensions"]["KHR_texture_transform"]["offset"]=[.5,0]

@@ -1,4 +1,5 @@
 #pragma once
+#include "luminumbra_common/authoring/StaticMeshFormat.h"
 #include "rhi/SceneDraw.h"
 #include <cstddef>
 #include <cstdint>
@@ -45,7 +46,9 @@ public:
     // Non-zero only for skinned (LMS2) meshes: the joint palette uploaded to
     // the skinning SSBO must carry exactly this many mat4s.
     uint32_t jointCount = 0;
-    glm::vec4 boundingSphere; // x, y, z, radius
+    Authoring::LMeshMaterial material;
+    Authoring::LMeshGlass glass; // Zero transmission for legacy mesh records.
+    glm::vec4 boundingSphere;    // x, y, z, radius
 };
 
 // CPU-only ownership: safe to prepare and destroy on a JobSystem worker.
@@ -56,6 +59,8 @@ struct MeshPayload {
     std::vector<uint32_t> indices;
     glm::vec4 boundingSphere{0.0f};
     uint32_t jointCount = 0;
+    Authoring::LMeshMaterial material;
+    Authoring::LMeshGlass glass; // Zero transmission for legacy mesh records.
     std::string resolvedPath;
 
     std::size_t upload_bytes() const;

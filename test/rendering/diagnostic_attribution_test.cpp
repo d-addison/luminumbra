@@ -3067,8 +3067,10 @@ TEST(DiagnosticAttribution, AuthoredSurfacesAttributeImmutableMeshesAtTheOrigina
     Contains(render, ".lod = 0");
     Contains(render, ".ownership = DiagnosticOwnership::Live");
     EXPECT_LT(render.find("identity.empty()"), render.find("mesh_key.reserve("));
-    Contains(render, "Rhi::StaticIdentity(write_identity)");
-    EXPECT_LT(render.find("capture->write("), render.find("Rhi::StaticIdentity(write_identity)"));
+    Contains(render, "Rhi::StaticIdentity(write_deferred)");
+    Contains(render, "stats.glass.write_identity");
+    Contains(render, ".shader_variant = \"glass_oit\"");
+    EXPECT_LT(render.find("capture->write("), render.find("Rhi::StaticIdentity(write_deferred)"));
     Contains(render, "current_device().graphics().draw_static(batch)");
     const auto adapter = Read("src/luminumbra_client/rendering/rhi/gl/StaticDraw.cpp");
     const auto submit = Body(adapter, "void submit(");
@@ -3808,12 +3810,13 @@ TEST(DiagnosticAttribution, GlassAttributesEachPaneBeforeOitResolveWithoutReplac
     Contains(entry, "PaneCoverageRefusal pane_coverage;");
     Before(entry, "graphics().draw_glass(", "pane_coverage.disarm();");
     Contains(Body(source, "class PaneCoverageRefusal"), "\"glass_accumulation_unavailable\"");
-    EXPECT_EQ(SourceHash(WithoutWhitespace(entry + draw)), 0x66a517b94a31ae5ull);
-    EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(shader)), 0x65ad88713c0671a3ull);
+    // Re-pinned for static kit glass and refractive glass slab refraction/blur/absorption.
+    EXPECT_EQ(SourceHash(WithoutWhitespace(entry + draw)), 0x9106bb4b56f8cb42ull);
+    EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(shader)), 0x244972f865ee8776ull);
     const auto resolve = Body(source, "void GlassOitPass::execute_resolve(") +
                          Body(adapter, "bool Gl::resolve_glass(");
     EXPECT_EQ(resolve.find("Diagnostic"), std::string::npos);
-    EXPECT_EQ(SourceHash(WithoutWhitespace(resolve)), 0xe50f540ce1c22518ull);
+    EXPECT_EQ(SourceHash(WithoutWhitespace(resolve)), 0x614fe76a828d9778ull);
 }
 
 namespace {

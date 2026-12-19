@@ -292,9 +292,10 @@ def validate(validator, index, label, material, glass, emission):
     if not isinstance(extensions, dict):
         return  # Already reported by the extension walk.
     extensions = {k: v for k, v in extensions.items() if k != TABLE["emission"]["extension"]}
+    glass_extensions = validator._glass_accepted.get(id(material), set()) if glass else set()
     if "layers" in limits:
         check_layers(kind, limits, extensions, refuse, record)
-    elif extensions.keys() - set(TABLE["legacy_extensions"]):
+    elif extensions.keys() - set(TABLE["legacy_extensions"]) - glass_extensions:
         validator.add("extension.unsupported", f"{label}: unsupported extension for {kind}")
     for name in limits.get("forbid", []):
         if name in extensions:
