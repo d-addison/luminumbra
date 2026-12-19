@@ -31,12 +31,63 @@ uniform float u_alphaCutoff;
 uniform int u_mask;
 uniform int u_doubleSided;
 uniform int u_hasNormal;
+uniform int u_finishKind;
+uniform float u_finishF0;
+uniform vec4 u_finishLayer;
 vec2 sampleUv(int index) { return (u_uv[index] * vec3(rawUv, 1.0)).xy; }
 vec2 octahedral(vec3 n) {
     n /= abs(n.x) + abs(n.y) + abs(n.z);
     vec2 signNotZero = vec2(n.x >= 0.0 ? 1.0 : -1.0, n.y >= 0.0 ? 1.0 : -1.0);
     return n.z >= 0.0 ? n.xy : (1.0 - abs(n.yx)) * signNotZero;
 }
+// The two unused static normal bytes plus eight exact integer bits in the
+// half-float authored tag. Tags 0 (world) and 1 (legacy static) stay intact.
+// No extra MRT, sampler, motion-vector or emissive RGB channel is needed.
+uint quantize(float value, uint top) {
+    return uint(round(clamp(value, 0.0, 1.0) * float(top)));
+}
+
+vec3 brushAxis(vec3 normal) {
+    vec3 dx = dFdx(worldPosition), dy = dFdy(worldPosition);
+    vec2 du = dFdx(rawUv), dv = dFdy(rawUv);
+    vec3 t = dx * dv.y - dy * du.y;
+    t -= normal * dot(normal, t);
+    if (dot(t,t) < 1e-16) {
+        vec3 axis = abs(normal.z) < .9 ? vec3(0,0,1) : vec3(0,1,0);
+        t = cross(axis, normal);
+    }
+    t = normalize(t);
+    vec3 b = cross(normal, t);
+    if (dot(b, dy * du.x - dx * dv.x) < 0.0) b = -b;
+    float angle = u_finishLayer.y;
+    return t * cos(angle) + b * sin(angle);
+}
+
+void writeFinish(vec3 normal) {
+    vec4 layer = u_finishLayer;
+    float reflectance = u_finishF0 * 10.0;
+    uint bits = quantize(reflectance, 255u);
+    if (u_finishKind == 2) { // Coat, including cornea
+        bits |= (quantize(layer.x, 255u) << 8) | (quantize(layer.y, 255u) << 16);
+    } else if (u_finishKind == 3) { // Pearl: F0, strength, film IOR, thickness
+        bits = quantize(reflectance, 63u) | (quantize(layer.x, 63u) << 6)
+             | (quantize((layer.y - 1.2) / .6, 15u) << 12)
+             | (quantize((layer.z - 100.0) / 700.0, 255u) << 16);
+    } else if (u_finishKind == 4) { // Sheen: RGB555, roughness, F0
+        bits = quantize(layer.r, 31u) | (quantize(layer.g, 31u) << 5)
+             | (quantize(layer.b, 31u) << 10) | (quantize(layer.a, 31u) << 15)
+             | (quantize(reflectance, 15u) << 20);
+    } else if (u_finishKind == 5) {
+        bits |= quantize(layer.x, 255u) << 8;
+    } else if (u_finishKind == 7) { // Brushed: octahedral tangent and strength
+        vec2 axis = octahedral(u_normalView * brushAxis(normal)) * .5 + .5;
+        bits = quantize(layer.x, 255u) | (quantize(axis.x, 255u) << 8)
+             | (quantize(axis.y, 255u) << 16);
+    }
+    gNormalMaterial.ba = vec2((bits >> 8) & 255u, bits >> 16) / 255.0;
+    gAuthoredSurface.a = float(u_finishKind * 256) + float(bits & 255u);
+}
+
 void main() {
     vec4 base = texture(u_baseColor, sampleUv(0)) * u_baseFactor;
     if (u_mask != 0 && base.a < u_alphaCutoff) discard;
@@ -69,6 +120,7 @@ void main() {
     // The first static profile has no temporal history; its caller refuses TAAU.
     gMotionVector = vec2(0.0);
     gAuthoredSurface = vec4(texture(u_emissive, sampleUv(4)).rgb * u_emissiveFactor, 1.0);
+    if (u_finishKind != 0) writeFinish(normal);
 #ifdef LUMIN_DIAG_IDS
     gDiagnosticIds = u_diagnosticIds;
 #endif
