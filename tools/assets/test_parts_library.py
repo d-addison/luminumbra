@@ -266,6 +266,29 @@ class PartsLibraryTest(unittest.TestCase):
                 parts.admit(self.kit, self.source, "checker", "processor")
             run.assert_not_called()
 
+    def test_kit_readback_checks_resolved_finish_factors(self):
+        document, binary = make_document(skinned=False)
+        document["materials"] = [{"extras": {"luminumbra_material_class": "eye"},
+                                  "pbrMetallicRoughness": {"metallicFactor": 0, "roughnessFactor": .105,
+                                                          "baseColorFactor": [.1, .1, .1, 1]}}]
+        document["meshes"][0]["primitives"][0]["material"] = 0
+        write_glb(self.source / "near.glb", document, binary)
+        record = {"class": "eye", "ior": 1.5, "specularFactor": 1, "specularColorFactor": [1, 1, 1],
+                  "clearcoatFactor": 1, "clearcoatRoughnessFactor": .08}
+
+        def compile_part(command, **kwargs):
+            if command[0] == "processor" and command[2].suffix == ".lmesh":
+                command[2].touch()
+            elif command[0] == "processor":
+                command[2].write_text(json.dumps({"schema": "luminumbra.kit_finishes.v1", "materials": [record]}), encoding="utf-8")
+
+        with mock.patch("subprocess.run", side_effect=compile_part), mock.patch.object(
+                parts, "mesh_info", return_value={"format": "LMSH", "vertices": 3, "triangles": 1}):
+            parts.admit(self.kit, self.source, "checker", "processor")
+            record["clearcoatRoughnessFactor"] = .12
+            with self.assertRaisesRegex(ValueError, "compiled readback failed.*finish"):
+                parts.admit(self.kit, self.source, "checker", "processor")
+
     def test_successful_processor_must_emit_readable_mesh(self):
         def compile_mesh(command, **kwargs):
             if command[0] == "processor":
