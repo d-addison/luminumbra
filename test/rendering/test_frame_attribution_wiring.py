@@ -1543,9 +1543,9 @@ class ProgramCreationCoverage(unittest.TestCase):
         ('rendering/passes/LightingPass.cpp', 'LightingPass::prepare_contributions'):
             ("exempt", 'Opt-in LUMIN_DIAG_CONTRIBUTIONS variant; developer diagnostics are off by default.'),
         ('rendering/passes/GBufferPass.cpp', 'GBufferPass::execute'):
-            ("exempt", 'Dormant authored static draws: set_authored_static_draws has no production caller, pinned below.'),
+            ("exempt", 'Authored static draws are fed only by the developer kit browser or its opt-in scene capture, pinned below.'),
         ('rendering/passes/StaticDrawPass.cpp', 'StaticDrawPass::Impl::Impl'):
-            ("exempt", 'Dormant authored static draws in shipped play; static preview constructs this eagerly at startup.'),
+            ("exempt", 'Developer kit browser builds this on its first preview, never in shipped play; static preview constructs it eagerly at startup.'),
         ('rendering/static_preview/StaticRenderer.cpp', 'StaticRenderer::Impl::Impl'):
             ("exempt", 'Static preview eagerly builds its program in its renderer constructor, outside the world frame loop.'),
         ('rendering/rhi/gl/AtlasBake.cpp', 'CompileBakeProgram'):
@@ -1616,7 +1616,12 @@ class ProgramCreationCoverage(unittest.TestCase):
         self.assertLess(startup.index("prewarm_lazy_programs();"), startup.index("init_sky_lut();"))
         self.assertLess(startup.index("init_sky_lut();"), startup.index("m_started = true;"))
 
-    def test_authored_static_draws_remain_dormant_in_production(self):
+    def test_authored_static_draws_are_fed_only_by_the_developer_kit_browser(self):
+        # Authored draws build StaticDrawPass lazily, so they get no world-entry prewarm.
+        # Their only feed is the developer kit browser: a visible console panel under
+        # DeveloperUiAllowed, or an explicit LUMIN_KIT_PREVIEW scene capture. A new
+        # caller must decide its world-entry prewarm instead of joining this exemption.
+        panel_file = "src/luminumbra_client/app/KitBrowserPanel.cpp"
         references = []
         for path in sorted((ROOT / "src").rglob("*")):
             if path.suffix in (".h", ".hh", ".hpp", ".hxx", ".c", ".cc", ".cpp", ".cxx",
@@ -1624,12 +1629,30 @@ class ProgramCreationCoverage(unittest.TestCase):
                 source = mask_cpp(read(path))
                 for match in re.finditer(r"\bset_authored_static_draws\s*\(", source):
                     references.append((path.relative_to(ROOT).as_posix(), source, match.start()))
-        self.assertEqual(len(references), 1,
+        files = sorted({file for file, _, _ in references})
+        self.assertEqual(files, [panel_file, "src/luminumbra_client/rendering/RenderPipeline.h"],
                          "set_authored_static_draws gained a caller under src/: decide its world-entry prewarm")
-        file, source, position = references[0]
-        self.assertEqual(file, "src/luminumbra_client/rendering/RenderPipeline.h")
+        declarations = [(source, position) for file, source, position in references
+                        if file.endswith("RenderPipeline.h")]
+        self.assertEqual(len(declarations), 1)
+        source, position = declarations[0]
         self.assertRegex(source[max(0, position - 8):position], r"void\s+$")
         self.assertIn("m_authored_draws =", block(source, "void set_authored_static_draws("))
+        panel = mask_cpp(read(ROOT / panel_file))
+        # Feeding happens in Submit only; Restore clears the draws again.
+        self.assertIn("renderer.set_authored_static_draws(frame.draws);",
+                      block(panel, "void KitBrowserPanel::Submit("))
+        self.assertIn("renderer.set_authored_static_draws({});",
+                      block(panel, "void KitBrowserPanel::Restore("))
+        begin = compact(block(panel, "void KitBrowserPanel::BeginFrame("))
+        self.assertIn("if (!visible && !capture && browser.Active()) Stop();", begin)
+        self.assertIn("if (sceneCapture && !capture) { if (const auto setting = Core::ReadEnvironment(", begin)
+        self.assertIn('Core::ReadEnvironment("LUMIN_KIT_PREVIEW")', read(ROOT / panel_file))
+        main = compact(read(CLIENT / "main_client.cpp"))
+        self.assertEqual(main.count("kitBrowser.BeginFrame("), 1)
+        self.assertIn("kitBrowser.BeginFrame(renderPipeline, currentState == GameState::IN_GAME && "
+                      "DeveloperUiAllowed(g_app) && developerConsole.Widgets().Visible(\"assets.kits\"), "
+                      "currentState == GameState::IN_GAME && g_app.capture.scene_active);", main)
 
     def test_scanner_masks_literals_and_attributes_lambdas_and_constructor_members(self):
         source = r'''// std::make_unique<Shader>(ignored);
@@ -8137,8 +8160,16 @@ class SweepCameraInputWiring(unittest.TestCase):
         self.assertIn("player->ClearQueuedLiveInput();", changed)
         for signature in ("void mouse_callback(", "void scroll_callback("):
             callback = compact(block(callbacks, signature))
-            self.assertIn("if (bindings.router && !bindings.router->GameplayMouseAllowed()) "
-                          "return;", callback)
+            owner = ("const auto owner = bindings.router ? bindings.router->PointerOwner() : "
+                     "InputOwner::Gameplay;")
+            gate = "if (owner != InputOwner::Gameplay && owner != InputOwner::PhotoTools) return;"
+            self.assertIn(owner, callback)
+            self.assertIn(gate, callback)
+            self.assertLess(callback.index(owner), callback.index(gate))
+            self.assertLess(callback.index(gate), callback.index("ProcessMouse"))
+        router = read(CLIENT / "app/UiInputRouter.cpp")
+        self.assertIn("return m_gameplayInputHeld ? InputOwner::Unfocused : Owner();",
+                      compact(block(router, "InputOwner UiInputRouter::PointerOwner(")))
         self.assertIn("g_playerController->SetLiveInputGate(", loop)
         self.assertIn("uiInputRouter.GameplayKeyAllowed(key)", loop)
 

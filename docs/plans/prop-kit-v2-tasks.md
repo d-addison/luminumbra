@@ -32,6 +32,9 @@ failure, empty trace or changed baseline is no proof. Record independent
 pins, commands, seed, build, scheduled inputs, actual/limit counts, worst
 sample and repeat-run digest. Use [count budgets](@ref prop-budgets) and
 [feel checks](@ref prop-feel) throughout. Native timing belongs to v0.8.0.
+Model detail work (budgets, LOD error, the LOD4 tail, merged proxies and
+variety) follows the [detail budgets](@ref prop-kit-detail-budgets) and is
+tracked outside these 36 issues.
 
 Areas use the path abbreviations in [engineering evidence](@ref prop-evidence).
 New areas are proposals. Production models, lore, mappings and evidence stay
@@ -370,7 +373,7 @@ landing. Never reserve a future revision number in advance.
 - **Areas** `client/rendering/` instance passes, `TreeLod.h` companion, `FarWorldSessionController.*`, regional view source and count fixtures.
 - **Detector** `PropHandoffCounts` follows each ID through activation, occlusion, eviction and return, counting draws, triangles, bytes and stale completions.
 - **Red** Duplicate a handoff draw, show an intact distant ruin, exceed an upload limit or change authority with the camera.
-- **Green** A bounded synthetic traversal stays within each count, idle uploads reach zero and switch error stays ≤2 px. Camera and device permutations preserve the same authority trace.
+- **Green** A bounded synthetic traversal stays within each count, idle uploads reach zero and switch error stays within 2 px for world props and 1 px for held and hero items. Camera and device permutations preserve the same authority trace.
 - **Revision** None.
 
 ### D4 • Activate the common tick, save, replay and authority profile

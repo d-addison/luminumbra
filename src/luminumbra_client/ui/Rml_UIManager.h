@@ -160,7 +160,6 @@ public:
     void PushScreen(const std::string& path, const std::string& focus = {});
     void ReplaceScreen(const std::string& path);
     bool Back();
-    void PollController(bool enabled);
     void ApplyTheme();
     bool SetThemeId(const std::string& id);
     const UI::Theme& CurrentTheme() const {
@@ -367,7 +366,6 @@ private:
     std::optional<UI::ScreenStack> m_pendingStack;
     std::map<std::string, UI::Value> m_checkpoint;
     bool m_syncing = false;
-    unsigned m_padButtons = 0;
     void QueueScreen(UI::ScreenStack next);
     void Checkpoint();
     void GenerateSettings(Rml::ElementDocument* document);
